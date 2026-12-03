@@ -57,7 +57,7 @@
     "autoprefixer": "^10.4.21",
     "esbuild": "^0.28.0",
     "eslint": "^9.39.5",
-    "globals": "^14.0.0",
+    "globals": "^17.14.0",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
     "typescript": "npm:@typescript/typescript6@^6.0.2",
