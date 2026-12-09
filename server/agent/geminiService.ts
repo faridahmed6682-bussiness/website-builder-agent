@@ -2893,13 +2893,28 @@ export async function runOmoCoordinate(
   // parts that cannot be independent) keeps the turn on the serial path.
   let planText: string | null = null;
   const plannerUser = `Task: ${task}\n${context ? `Context: ${context}\n` : ''}${workspaceSnapshot}\n\nRespond in exactly three sections:\nARCHITECTURE: Provide a concise, concrete architectural specification (target files, components/routes, data flow, and verification criteria). Keep it under 180 words.\nFILE OPERATIONS: List the exact files to create/edit via write_to_file or replace_file_content, and exact packages/commands if needed. Keep under 160 words.\nPARTS: Split the work into 2-4 balanced independent parts that can be built in parallel (aim for 2-5 files per part; never pile 7+ files into one part while another has 1-2). Each part is a disjoint set of files — no file in two parts, and no part depends on another part's output. For a fresh React/TypeScript build the PARTS split MUST also include the scaffold files (package.json, vite.config.ts, tsconfig.json, index.html, src/main.tsx, src/index.css) as Part 1, while placing types/data/components/pages evenly across Parts 2-4. If the build is a single file or the parts cannot be independent, write "PARTS: none". Format exactly:\nPARTS:\n1. <short title> — files: <path1>, <path2>\n2. <short title> — files: <path3>`;
+  // S03 F5: honour turn cancellation + the turn deadline. A user Stop
+  // during the up-to-30 s planner call used to run it to completion and
+  // the plan was then used anyway. Skip the call when already cancelled
+  // or past the deadline, cap its timeout at the remaining turn budget,
+  // and abort it mid-flight when isCancelled() trips (polled — execCtx
+  // carries a check, not a signal). A skip/abort leaves planText null,
+  // so the planner_failed path below reports it honestly.
+  const plannerCancelled = (): boolean => execCtx?.isCancelled?.() === true;
+  const turnRemainingMs = (): number => (execCtx?.turnDeadlineMs ? execCtx.turnDeadlineMs - Date.now() : Number.POSITIVE_INFINITY);
+  const plannerAbort = new AbortController();
+  const plannerCancelTimer = setInterval(() => { if (plannerCancelled()) plannerAbort.abort(); }, 250);
   try {
+    if (plannerCancelled() || turnRemainingMs() <= 0) {
+      throw new Error('OmO planner skipped — turn cancelled or turn deadline reached.');
+    }
     const { text, model, usage } = await chatOnce({
       system: OMO_PLANNER_SYSTEM,
       user: plannerUser,
       chain: cheapChain(),
       maxTokens: OMO_PLAN_MAX_TOKENS,
-      timeoutMs: OMO_PLAN_TIMEOUT_MS,
+      timeoutMs: Math.min(OMO_PLAN_TIMEOUT_MS, Math.max(turnRemainingMs(), 1)),
+      signal: plannerAbort.signal,
       // R1 M2: the planner runs on the calling pairing's own keys (+
       // shared env keys), like every other turn-scoped router call.
       ownerKey: modelToolOwnerKey(execCtx),
@@ -2924,6 +2939,8 @@ export async function runOmoCoordinate(
     }
   } catch (e) {
     console.warn('OmO cheap planner call failed — no plan produced:', e);
+  } finally {
+    clearInterval(plannerCancelTimer);
   }
 
   // Split the single plan into the Architect spec and the Executor file list.

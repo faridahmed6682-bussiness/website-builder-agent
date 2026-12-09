@@ -460,7 +460,10 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
       if (bodyTimer) clearTimeout(bodyTimer);
     }
     if (!response.ok) {
-      throw new Error(`Embedded router failed (HTTP ${String(response.status)}): ${text.slice(0, 200)}`);
+      // S03 F4: scrub key-shaped material like the external path (R5 M1)
+      // — the router passes upstream provider error text through as the
+      // response body, so the raw text must not ride out unscrubbed.
+      throw new Error(`Embedded router failed (HTTP ${String(response.status)}): ${scrubKeyMaterial(text).slice(0, 200)}`);
     }
     // ORC-M7: a SyntaxError from JSON.parse is a clean error here, not a
     // raw SyntaxError — mirroring the external path's model-failure
@@ -473,6 +476,14 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
       throw new Error('Embedded router returned unparseable JSON');
     }
     const out = extractContent(body);
+    // S03 F3: an empty reply is a model failure, not a success — like
+    // unparseable JSON (M3) it must not be returned as an answer. The
+    // embedded router already walked its own chain, so there is no next
+    // model to try here; throw a readable error instead (callers that
+    // tolerate failure fall back, as they do for unparseable JSON).
+    if (!out.trim()) {
+      throw new Error('Embedded router returned an empty reply');
+    }
     const usage = extractUsage(body);
     return { text: out, model: usedModel, usage };
   }
@@ -589,6 +600,15 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
           break; // next model
         }
         const out = extractContent(body);
+        // S03 F3: an empty reply is a model failure, not a success — like
+        // unparseable JSON (M3 above) it must not be credited as a success
+        // nor returned as an answer; record the failure and try the next
+        // model instead (vision.ts used to have to guard this per-caller).
+        if (!out.trim()) {
+          recordModelFailure(model, res.status, null, 'empty reply');
+          lastErr = new Error(`Model ${model} returned an empty reply; trying next in chain.`);
+          break; // next model
+        }
         recordModelSuccess(model);
         // Provider-reported usage when present (real numbers for the UI);
         // callers fall back to estimates when it is absent.
@@ -596,6 +616,14 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
         return { text: out, model, usage };
       } catch (err) {
         if (caughtName(err) === 'AbortError') {
+          // S03 F1: a caller abort (user Stop) is NOT a model timeout.
+          // Rethrow at once, without recording a 408 failure and without
+          // walking the chain — every further model would abort the same
+          // way and collect a spurious 60 s cooldown, and the caller
+          // would report a timeout instead of a Stop. Only a timeout
+          // abort (the per-attempt controller, or the body-read timer —
+          // neither sets opts.signal) records a 408 and moves on.
+          if (opts.signal?.aborted) throw err;
           recordModelFailure(model, 408);
           lastErr = new Error(`Model ${model} timed out after ${String(attemptTimeoutMs)}ms; trying next in chain.`);
           break; // next model (don't retry a timeout with/without effort)
