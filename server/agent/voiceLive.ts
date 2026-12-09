@@ -257,16 +257,23 @@ export const VOICE_LIVE_MAX_TRANSCRIPT_LINE_CHARS = 8 * 1024;
  * part.text, inputTranscription, outputTranscription):
  *  - cumulative: the new fragment already contains everything so far
  *    -> it REPLACES the pending text instead of appending to it;
- *  - exact re-send: the fragment is already the pending tail (longer
- *    than one char) -> drop it.
- * A genuine repeat inside one turn still appends: a real continuation
- * carries its leading space/punctuation, so it is never exactly the
- * pending tail. */
-export function appendCappedTranscript(current: string, addition: string): string {
+ *  - exact re-send: the fragment re-delivers the immediately-previous
+ *    fragment (the same chunk twice in a row) -> drop it.
+ * S18 L3: the old exact-tail drop compared against the pending text
+ * alone, which also drops a genuine repeated word — a chunk boundary
+ * falling just after a space makes the next fragment exactly the
+ * repeated word (with its leading space, or the previous fragment
+ * carrying the trailing space). The only thing that distinguishes a
+ * re-send from a genuine repeat is the previous fragment, so callers
+ * pass it as `lastAddition` and the tail is dropped only when the
+ * fragment re-delivers exactly that chunk. Without a previous
+ * fragment (direct callers / legacy probes) the old behaviour is
+ * kept: an exact tail is dropped. */
+export function appendCappedTranscript(current: string, addition: string, lastAddition?: string): string {
   if (!addition) return current;
   if (current.endsWith('…[turn transcript truncated]')) return current;
   if (addition.startsWith(current)) return capTranscriptText(addition);
-  if (addition.length > 1 && current.endsWith(addition)) return current;
+  if (addition.length > 1 && current.endsWith(addition) && (lastAddition === undefined || addition === lastAddition)) return current;
   return capTranscriptText(current + addition);
 }
 
@@ -738,8 +745,20 @@ export class VoiceLiveSession {
   private resolvedGoogleSub: string | null | undefined;
   private userLines: string[] = [];
   private assistantLines: string[] = [];
+  /** S18 L2: per-line turn sequence (this.turnSeq at flush time) —
+   * the two sides are appended independently, so only a shared order
+   * recovers true chronological order for the intent gate (see
+   * buildHistoryForGate). Spliced in step with the line arrays. */
+  private userLineSeq: number[] = [];
+  private assistantLineSeq: number[] = [];
   private pendingUser = '';
   private pendingAssistant = '';
+  /** S18 L3: the last fragment appended to each pending turn — the
+   * exact-tail dedupe in appendCappedTranscript drops a fragment
+   * only when it re-delivers this one. Reset with the pending text
+   * in flushTurn. */
+  private lastUserFragment = '';
+  private lastAssistantFragment = '';
   /** R1 voice H1: per-session final-transcript counter, fed into
    * voiceTurnId so identical repeated utterances get distinct ids. */
   private turnSeq = 0;
@@ -949,6 +968,24 @@ export class VoiceLiveSession {
           }
           this.leasedKey = key;
           this.leasedKeyReserved = reserveSupported;
+          // S18 L1: close() (client disconnect, End, watchdog
+          // failSetup) may have run during the lease/reserve awaits
+          // above — dialling a Live session for a closed session
+          // wastes a connect plus a key lease held up to the attempt
+          // timeout. Re-check before attemptConnect; refund and
+          // release what was just taken, then exit like the
+          // post-attempt closed branch. Single-refund is safe here:
+          // close() ran before leasedKey/leasedKeyReserved were set,
+          // so it could not have refunded this reservation, and the
+          // flag is cleared synchronously before the refund await.
+          if (this.isClosed()) {
+            if (this.leasedKeyReserved) {
+              this.leasedKeyReserved = false;
+              await this.deps.keyStore.refundDailyUse?.(key).catch(() => undefined);
+            }
+            await this.releaseLease();
+            return { ok: false, code: 'closed', message: 'Session closed.' };
+          }
           triedAny = true;
           const attempt = await this.attemptConnect(key, model, deadline);
           if (!attempt.ok) {
@@ -1063,8 +1100,15 @@ export class VoiceLiveSession {
         resolve(result);
       };
       this.setupWaiter = settle;
-      void this.deps
-        .connectLive({
+      // S18 L4: connectLive may throw synchronously (a future SDK
+      // change, or an injected connectLive) — without this the throw
+      // rejects attemptConnect, escapes connectWithFailover/start()
+      // uncaught, and server.ts exits(1) on the unhandled rejection.
+      // Settle the attempt as failed instead, so failover proceeds
+      // to the next key/model like any other connect failure.
+      let liveConnect: Promise<LiveSessionHandle>;
+      try {
+        liveConnect = this.deps.connectLive({
           apiKey,
           model,
           config: this.liveConfig(),
@@ -1112,7 +1156,18 @@ export class VoiceLiveSession {
               }
             },
           },
-        })
+        });
+      } catch (err: unknown) {
+        const classified = classifyLiveError(err);
+        settle({
+          ok: false,
+          status: classified.status,
+          message: classified.message,
+          ...(classified.isModelError ? { isModelError: true } : {}),
+        });
+        return;
+      }
+      void liveConnect
         .then((handle) => {
           // R3 voice R3-2: the connect may resolve AFTER close() ran
           // (the user taps End during the 20 s setup window, or the
@@ -1226,10 +1281,14 @@ export class VoiceLiveSession {
       // R3 MEMORY M3: pending text is capped per turn (see
       // appendCappedTranscript) — the old `+=` grew without bound
       // while a turn never completed.
-      if (part.text) this.pendingAssistant = appendCappedTranscript(this.pendingAssistant, part.text);
+      if (part.text) {
+        this.pendingAssistant = appendCappedTranscript(this.pendingAssistant, part.text, this.lastAssistantFragment);
+        this.lastAssistantFragment = part.text;
+      }
     }
     if (sc.inputTranscription?.text) {
-      this.pendingUser = appendCappedTranscript(this.pendingUser, sc.inputTranscription.text);
+      this.pendingUser = appendCappedTranscript(this.pendingUser, sc.inputTranscription.text, this.lastUserFragment);
+      this.lastUserFragment = sc.inputTranscription.text;
       // Audit A20 user bar #2 (live call like Muse AI): the user's words
       // must appear in the UI AS they speak, not only when the turn
       // completes — emit the running turn as an interim transcript. The
@@ -1237,7 +1296,8 @@ export class VoiceLiveSession {
       this.sendToBrowser({ type: 'transcript', role: 'user', text: this.pendingUser, final: false });
     }
     if (sc.outputTranscription?.text) {
-      this.pendingAssistant = appendCappedTranscript(this.pendingAssistant, sc.outputTranscription.text);
+      this.pendingAssistant = appendCappedTranscript(this.pendingAssistant, sc.outputTranscription.text, this.lastAssistantFragment);
+      this.lastAssistantFragment = sc.outputTranscription.text;
       // Same live treatment for the model's reply text (bar #3): the
       // reply appears as it is spoken, then the final replaces it.
       this.sendToBrowser({ type: 'transcript', role: 'model', text: this.pendingAssistant, final: false });
@@ -1307,25 +1367,33 @@ export class VoiceLiveSession {
     const assistant = truncateTranscriptLine(this.pendingAssistant.trim());
     this.pendingUser = '';
     this.pendingAssistant = '';
+    this.lastUserFragment = '';
+    this.lastAssistantFragment = '';
     if (user) {
+      this.turnSeq += 1;
       this.userLines.push(user);
+      this.userLineSeq.push(this.turnSeq);
       // R2 MEMORY F9: cap the transcript (see VOICE_LIVE_MAX_TRANSCRIPT_TURNS).
       if (this.userLines.length > VOICE_LIVE_MAX_TRANSCRIPT_TURNS) {
-        this.userLines.splice(0, this.userLines.length - VOICE_LIVE_MAX_TRANSCRIPT_TURNS);
+        const drop = this.userLines.length - VOICE_LIVE_MAX_TRANSCRIPT_TURNS;
+        this.userLines.splice(0, drop);
+        this.userLineSeq.splice(0, drop);
       }
       // Audit A20 M77: every final transcript carries its dedupe key
       // (R1 voice H1: with the per-session turn counter, so a repeated
       // identical utterance is a new turn, not a replay).
-      this.turnSeq += 1;
       this.sendToBrowser({ type: 'transcript', role: 'user', text: user, final: true, turnId: voiceTurnId(this.id, 'user', user, this.turnSeq) });
       this.currentUserTurnParts.push(user);
     }
     if (assistant) {
-      this.assistantLines.push(assistant);
-      if (this.assistantLines.length > VOICE_LIVE_MAX_TRANSCRIPT_TURNS) {
-        this.assistantLines.splice(0, this.assistantLines.length - VOICE_LIVE_MAX_TRANSCRIPT_TURNS);
-      }
       this.turnSeq += 1;
+      this.assistantLines.push(assistant);
+      this.assistantLineSeq.push(this.turnSeq);
+      if (this.assistantLines.length > VOICE_LIVE_MAX_TRANSCRIPT_TURNS) {
+        const drop = this.assistantLines.length - VOICE_LIVE_MAX_TRANSCRIPT_TURNS;
+        this.assistantLines.splice(0, drop);
+        this.assistantLineSeq.splice(0, drop);
+      }
       this.sendToBrowser({ type: 'transcript', role: 'model', text: assistant, final: true, turnId: voiceTurnId(this.id, 'model', assistant, this.turnSeq) });
       if (this.expectingDelivery) {
         this.deliveredAssistantLines.add(assistant);
@@ -1348,22 +1416,26 @@ export class VoiceLiveSession {
     }
   }
 
-  /** History for the intent gate: the call's turns so far, interleaved
-   * per side in order (best available — the transcript keeps one list
-   * per side). Capped to the last 12 turns; only the mid-task
-   * confirmation check reads it. */
+  /** History for the intent gate: the call's turns so far, in true
+   * chronological order (S18 L2: the two sides are appended
+   * independently — barge-ins add user-only lines, deliveries add
+   * assistant-only lines, a model greeting adds an assistant line
+   * with no user line — so the old index-interleaving misordered
+   * them and a stale model question could sort after the user's
+   * later answer, flipping the mid-task confirmation check). Each
+   * line carries the turn sequence it was flushed with, so the merge
+   * below restores call order. Capped to the last 12 turns; only the
+   * mid-task confirmation check reads it. */
   private buildHistoryForGate(): HistoryTurn[] {
-    const history: HistoryTurn[] = [];
-    const n = Math.max(this.userLines.length, this.assistantLines.length);
-    for (let i = 0; i < n; i += 1) {
-      if (i < this.userLines.length) {
-        history.push({ role: 'user', parts: [{ text: this.userLines[i] }] });
-      }
-      if (i < this.assistantLines.length) {
-        history.push({ role: 'model', parts: [{ text: this.assistantLines[i] }] });
-      }
-    }
-    return history.slice(-12);
+    const turns: { seq: number; role: 'user' | 'model'; text: string }[] = [];
+    this.userLines.forEach((text, i) => {
+      turns.push({ seq: this.userLineSeq[i] ?? 0, role: 'user', text });
+    });
+    this.assistantLines.forEach((text, i) => {
+      turns.push({ seq: this.assistantLineSeq[i] ?? 0, role: 'model', text });
+    });
+    turns.sort((a, b) => a.seq - b.seq);
+    return turns.slice(-12).map(({ role, text }) => ({ role, parts: [{ text }] }));
   }
 
   /** Forward one progress event from an executed turn to the browser, so
@@ -1824,7 +1896,16 @@ export function attachVoiceLive(
         liveSessions.delete(session);
         void session.close('client-error');
       });
-      void session.start();
+      // S18 L4: start() is awaited nowhere — a rejection here used to
+      // float up as an unhandled rejection and exit the server via
+      // server.ts's handler. attemptConnect now settles sync connectLive
+      // throws as attempt failures, but never let a future throw in the
+      // setup path (e.g. createScopedLiveKeyStore) crash the server:
+      // log it and close the session instead.
+      void session.start().catch((err: unknown) => {
+        console.error('[voice-live] session start failed:', err instanceof Error ? err.message : String(err));
+        void session.close('start-failed');
+      });
     });
   });
   const handle = { closeAll: closeAllVoiceLiveSessions, activeCount: activeVoiceLiveCount };

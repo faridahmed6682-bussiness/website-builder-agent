@@ -49,6 +49,23 @@ export interface LiveScreencastProxyOptions {
  * that here instead. */
 
 export function buildWorkerStreamUrl(workerUrl: string, sessionId: string, apiKey: string): string {
+  // S18 H1: the worker URL comes from env (or a recorded secondary
+  // worker base) and used to be trusted blindly — a schemeless value
+  // like `localhost:8080` sailed through the string replace below and
+  // made `new WebSocket()` throw synchronously inside the upgrade
+  // callback, which floated up as an unhandled rejection and exited
+  // the server (server.ts exits(1) on unhandledRejection). Validate
+  // here so a bad URL fails loudly at build time, where the caller
+  // can answer 1011 / SSE fallback instead of crashing.
+  let parsed: URL;
+  try {
+    parsed = new URL(workerUrl);
+  } catch {
+    throw new Error('Invalid browser worker URL: not a valid URL');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Invalid browser worker URL: scheme must be http or https');
+  }
   const base = workerUrl.replace(/\/$/, '');
   const wsBase = base.replace(/^http:/, 'ws:').replace(/^https:/, 'wss:');
   return `${wsBase}/api/live/${encodeURIComponent(sessionId)}/stream?key=${encodeURIComponent(apiKey)}`;
@@ -286,8 +303,29 @@ export function attachLiveScreencast(
       // never opened the worker WS and the panel silently fell back
       // to ~600 ms SSE polling. workerBaseForLiveSession returns the
       // recorded worker, else the primary (pre-fix sessions).
-      const workerUrl = buildWorkerStreamUrl(workerBaseForLiveSession(cfg, sessionId), sessionId, cfg.apiKey);
-      const workerWs = new WebSocket(workerUrl);
+      // S18 H1: both the URL build (invalid worker URL) and the
+      // WebSocket constructor (invalid URL) throw synchronously — with
+      // no catch here the throw escaped handleUpgrade as a floating
+      // rejection and server.ts exited(1), leaking the stream slot
+      // acquired above. Answer 1011 instead so the panel falls back
+      // to SSE polling, and release the slot. (The browser socket's
+      // 'close' handler is not attached yet at this point, so the
+      // teardown below is done explicitly.)
+      let workerWs: WebSocket;
+      try {
+        const workerUrl = buildWorkerStreamUrl(workerBaseForLiveSession(cfg, sessionId), sessionId, cfg.apiKey);
+        workerWs = new WebSocket(workerUrl);
+      } catch {
+        releaseLiveStreamSlot(ownerKey, sessionId, 'ws');
+        activeSockets.delete(ws);
+        socketOwners.delete(ws);
+        try {
+          ws.close(1011, 'Worker stream unavailable');
+        } catch {
+          /* already closed */
+        }
+        return;
+      }
       let workerOpen = false;
       let stopKeepAlive: (() => void) | null = null;
       // Worker never answered — close the browser socket so the panel
@@ -371,6 +409,14 @@ export function attachLiveScreencast(
   };
 
   httpServer.on('upgrade', (req, socket, head) => {
-    void handleUpgrade(req, socket, head);
+    // S18 H1: never let a throw inside the screencast upgrade path
+    // become a floating rejection — server.ts exits(1) on unhandled
+    // rejections (ERR-M5, deliberate, asserted by test-err-fixes.ts),
+    // so the crash is fixed at this source, not by weakening that
+    // handler. The per-branch handling above answers the client;
+    // this only logs anything unexpected.
+    void handleUpgrade(req, socket, head).catch((err: unknown) => {
+      console.error('[live-screencast] upgrade failed:', err instanceof Error ? err.message : String(err));
+    });
   });
 }

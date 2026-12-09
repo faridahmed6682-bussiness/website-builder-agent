@@ -85,6 +85,7 @@ const {
 const {
   attachLiveScreencast,
   closeAllLiveScreencasts,
+  activeLiveStreamSlotCount,
   buildWorkerStreamUrl,
   LIVE_SCREENCAST_WS_PATH,
 } = await import('../liveScreencastProxy.ts');
@@ -182,6 +183,18 @@ await check('buildWorkerStreamUrl: http -> ws, session id + key encoded', () => 
 await check('buildWorkerStreamUrl: https -> wss', () => {
   const url = buildWorkerStreamUrl('https://worker.example', 's1', 'k');
   assert.strictEqual(url, 'wss://worker.example/api/live/s1/stream?key=k');
+});
+
+// S18 H1: a schemeless or non-http(s) worker URL must fail loudly at
+// build time — it used to sail through the string replace and make
+// `new WebSocket()` throw inside the upgrade callback, which floated
+// up as an unhandled rejection and exited the whole server.
+await check('buildWorkerStreamUrl: schemeless URL throws (S18 H1)', () => {
+  assert.throws(() => buildWorkerStreamUrl('localhost:8080', 's1', 'k'), /Invalid browser worker URL/);
+});
+
+await check('buildWorkerStreamUrl: non-http(s) scheme throws (S18 H1)', () => {
+  assert.throws(() => buildWorkerStreamUrl('ftp://worker.example', 's1', 'k'), /Invalid browser worker URL/);
 });
 
 // ---------------------------------------------------------------------------
@@ -361,6 +374,22 @@ await check('proxy: worker WS down -> browser socket closes (SSE fallback signal
   const client = await connectClient(testServer.url, `?sessionId=${TEST_SESSION_ID}&token=${TEST_SERVER_TOKEN}`);
   await waitFor(() => client.closeCode !== null, 5000, 'browser socket close');
   assert.strictEqual(client.closeCode, 1011);
+  process.env.BROWSER_WORKER_URL = fakeWorker.url;
+});
+
+// S18 H1: a malformed worker URL (no scheme — the exact typo that used
+// to throw inside the upgrade callback, float up as an unhandled
+// rejection and exit the whole server) must close the browser socket
+// with 1011 so the panel falls back to SSE polling, release the
+// stream slot, and leave the server process alive (this test file
+// still running is the proof of that last part).
+await check('proxy: malformed worker URL -> browser socket closes 1011, slot released, server alive (S18 H1)', async () => {
+  process.env.BROWSER_WORKER_URL = 'localhost:8080';
+  const slotsBefore = activeLiveStreamSlotCount();
+  const client = await connectClient(testServer.url, `?sessionId=${TEST_SESSION_ID}&token=${TEST_SERVER_TOKEN}`);
+  await waitFor(() => client.closeCode !== null, 5000, 'browser socket close');
+  assert.strictEqual(client.closeCode, 1011);
+  assert.strictEqual(activeLiveStreamSlotCount(), slotsBefore, 'the stream slot must be released on worker-URL failure');
   process.env.BROWSER_WORKER_URL = fakeWorker.url;
 });
 

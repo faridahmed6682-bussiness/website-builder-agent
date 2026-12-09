@@ -1081,6 +1081,20 @@ async function main(): Promise<void> {
   check('appendCappedTranscript: empty addition is a no-op (L4)', () => {
     assert.strictEqual(appendCappedTranscript('আমি', ''), 'আমি');
   });
+  // S18 L3: a genuine repeated word must append when it differs from
+  // the immediately-previous fragment (the chunk boundary fell just
+  // after a space, so the repeat is exactly the pending tail) — while
+  // an exact re-delivery of the previous fragment is still dropped.
+  check('appendCappedTranscript: genuine repeat appends when it differs from the previous fragment (S18 L3)', () => {
+    assert.strictEqual(appendCappedTranscript('hello world ', 'world', 'world '), 'hello world world');
+    assert.strictEqual(appendCappedTranscript('hello world', ' world', 'world'), 'hello world world');
+  });
+  check('appendCappedTranscript: exact re-delivery of the previous fragment is still dropped (S18 L3)', () => {
+    assert.strictEqual(
+      appendCappedTranscript('আমি একটি দোকান বানাতে চাই', 'বানাতে চাই', 'বানাতে চাই'),
+      'আমি একটি দোকান বানাতে চাই',
+    );
+  });
 
   // 14. R3 voice R3-2: a connectLive that resolves AFTER close() must
   //     not orphan the Gemini Live handle. The browser socket dies
@@ -1126,6 +1140,173 @@ async function main(): Promise<void> {
         assert.strictEqual(recorder.saved.length, 0);
         assert.strictEqual(recorder.recorded.length, 0);
       });
+    } finally {
+      await t.close();
+    }
+  }
+
+  // 15. S18 L4: a connectLive that throws SYNCHRONOUSLY must fail the
+  //     attempt like any other connect failure — not reject start()
+  //     uncaught (which used to float up as an unhandled rejection
+  //     and exit the server via server.ts's handler). Every attempt
+  //     throws here, so the session ends in a setup-timeout error
+  //     with push-to-talk fallback, the lease released, and this
+  //     test process still alive.
+  {
+    const store = new FakeKeyStore(keys);
+    const recorder = new FakeRecorder();
+    let syncThrows = 0;
+    const throwingConnect: LiveConnectFn = () => {
+      syncThrows += 1;
+      throw new Error('sync connect boom');
+    };
+    const t = await startTestServer({
+      watchdogMs: 300,
+      retryDelaysMs: [50],
+      listKeys: () => Promise.resolve([...keys]),
+      keyStore: store,
+      connectLive: throwingConnect,
+      recorder,
+    });
+    try {
+      const client = await connectClient(t.url, '?token=' + TEST_TOKEN);
+      await waitFor(() => client.messages.some((m) => (m as { type?: string }).type === 'error'), 5000, 'setup error');
+      const err = client.messages.find((m) => (m as { type?: string }).type === 'error') as {
+        code?: string;
+        fallback?: string;
+      };
+      check('sync-throwing connectLive is caught: attempts fail, session errors with fallback (S18 L4)', () => {
+        assert.ok(syncThrows >= 1, 'the throwing connect must actually have run');
+        assert.strictEqual(err.code, 'setup-timeout');
+        assert.strictEqual(err.fallback, 'push-to-talk');
+      });
+      await waitFor(() => client.closeCode !== null, 5000, 'browser socket closed after setup failure');
+      check('sync-throwing connectLive leaves no key leased (S18 L4)', () => {
+        assert.strictEqual(store.leased.size, 0);
+      });
+    } finally {
+      await t.close();
+    }
+  }
+
+  // 16. S18 L1: close() running during the lease/reserve awaits must
+  //     not leave the failover loop dialling a Live session for a
+  //     closed session. The lease is gated: the browser socket closes
+  //     while lease() is still pending, the gate is released only
+  //     after the session has closed — attemptConnect must never run
+  //     and the lease must be released.
+  {
+    const store = new FakeKeyStore(keys);
+    const recorder = new FakeRecorder();
+    const factory = new FakeLiveFactory(() => new Promise<void>(() => undefined));
+    let releaseLeaseGate: () => void = () => undefined;
+    const leaseGate = new Promise<void>((resolve) => {
+      releaseLeaseGate = resolve;
+    });
+    let leaseEntered = false;
+    const origLease = store.lease.bind(store);
+    store.lease = async (key, holder) => {
+      leaseEntered = true;
+      await leaseGate;
+      return origLease(key, holder);
+    };
+    const t = await startTestServer({
+      watchdogMs: 5000,
+      retryDelaysMs: [50],
+      listKeys: () => Promise.resolve([...keys]),
+      keyStore: store,
+      connectLive: factory.connect,
+      recorder,
+    });
+    try {
+      const client = await connectClient(t.url, '?token=' + TEST_TOKEN);
+      await waitFor(() => leaseEntered, 5000, 'failover loop entered lease()');
+      // End the call while the lease is still pending.
+      client.ws.close();
+      await waitFor(() => activeVoiceLiveCount() === 0, 5000, 'session closed');
+      // Only now does the lease resolve — for a session that is
+      // already closed.
+      releaseLeaseGate();
+      await waitFor(() => store.leaseCalls.length >= 1, 5000, 'gated lease resolved');
+      await new Promise((r) => setTimeout(r, 300));
+      check('no Live connect is dialled for a session closed during lease (S18 L1)', () => {
+        assert.strictEqual(factory.calls.length, 0);
+      });
+      check('the lease taken for a closed session is released (S18 L1)', () => {
+        assert.strictEqual(store.leased.size, 0);
+      });
+    } finally {
+      await t.close();
+    }
+  }
+
+  // 17. S18 L2: history for the intent gate must be in true call
+  //     order. The model greets with a question (assistant-only
+  //     line), the user answers casually (user-only line) — the old
+  //     index-interleaving built [user answer, model question], so
+  //     the stale model question sorted after the user's later
+  //     answer and the gate read it as the last turn. The history
+  //     handed to executeTurn for the user's answer must be
+  //     [model greeting, user answer].
+  {
+    const store = new FakeKeyStore(keys);
+    const recorder = new FakeRecorder();
+    const factory = new FakeLiveFactory((call) => {
+      call.callbacks.onopen?.();
+    });
+    const turnCalls: Array<{
+      text: string;
+      history: Array<{ role?: string; parts?: Array<{ text?: string } | string> }>;
+    }> = [];
+    const t = await startTestServer({
+      watchdogMs: 5000,
+      retryDelaysMs: [50],
+      listKeys: () => Promise.resolve([...keys]),
+      keyStore: store,
+      connectLive: factory.connect,
+      recorder,
+      executeTurn: async (req) => {
+        turnCalls.push({ text: req.text, history: req.history ?? [] });
+        return { handled: false };
+      },
+    });
+    try {
+      const client = await connectClient(t.url, '?token=' + TEST_TOKEN);
+      await waitFor(() => factory.calls.length >= 1, 5000, 'connect attempt');
+      driveSetup(factory.calls[0]);
+      await waitFor(() => client.messages.some((m) => (m as { type?: string }).type === 'ready'), 5000, 'ready');
+      const call = factory.calls[0];
+      // Model greets with a question — assistant-only line.
+      call.callbacks.onmessage({
+        serverContent: { outputTranscription: { text: 'আপনি কী করতে চান?' }, turnComplete: true },
+      });
+      await waitFor(
+        () =>
+          client.messages.filter(
+            (m) => (m as { type?: string }).type === 'transcript' && (m as { final?: boolean }).final === true,
+          ).length >= 1,
+        5000,
+        'model greeting transcript',
+      );
+      // User answers casually — user-only line.
+      call.callbacks.onmessage({
+        serverContent: { inputTranscription: { text: 'না, ধন্যবাদ' }, turnComplete: true },
+      });
+      await waitFor(() => turnCalls.length >= 1, 5000, 'user turn executed');
+      check('gate history keeps true call order: model greeting before user answer (S18 L2)', () => {
+        const history = turnCalls[0].history;
+        assert.strictEqual(history.length, 2);
+        const textOf = (turn: { parts?: Array<{ text?: string } | string> }): string => {
+          const part = turn.parts?.[0];
+          return typeof part === 'string' ? part : (part?.text ?? '');
+        };
+        assert.strictEqual(history[0].role, 'model');
+        assert.strictEqual(textOf(history[0]), 'আপনি কী করতে চান?');
+        assert.strictEqual(history[1].role, 'user');
+        assert.strictEqual(textOf(history[1]), 'না, ধন্যবাদ');
+      });
+      client.ws.close();
+      await waitFor(() => activeVoiceLiveCount() === 0, 5000, 'session count back to 0');
     } finally {
       await t.close();
     }
