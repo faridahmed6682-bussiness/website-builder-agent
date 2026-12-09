@@ -322,28 +322,35 @@ function scrubOptionalText(v: unknown, maxLen = 4000): string | undefined {
 }
 
 function sanitizeRecordForDisk(record: PersistedTurnRecord): PersistedTurnRecord {
+  // Slice-01 L3: every array field defaults to [] — loadTurnCheckpoint
+  // validates only turnId/sessionId and casts the rest, so a checkpoint
+  // whose JSON lacks an array (hand-written, corrupt, or pre-dating a
+  // field) used to make this throw synchronously, before
+  // saveTurnCheckpoint's .catch, breaking markTurnCheckpointInterrupted
+  // / interruptStaleRunningCheckpoint (500 on the stream route) and
+  // leaving the record 'running' on disk at every boot.
   return {
     ...record,
     prompt: scrubText(record.prompt, 8000),
     actionLog: record.actionLog ? scrubText(record.actionLog, 1000) : null,
-    activityLogs: record.activityLogs.slice(-MAX_ACTIVITY_LOGS).map((l) => scrubText(l, 1000)),
-    actionSteps: record.actionSteps.slice(-MAX_ACTION_STEPS).map((s) => ({
+    activityLogs: (record.activityLogs ?? []).slice(-MAX_ACTIVITY_LOGS).map((l) => scrubText(l, 1000)),
+    actionSteps: (record.actionSteps ?? []).slice(-MAX_ACTION_STEPS).map((s) => ({
       ...s,
       label: scrubText(s.label, 300),
       detail: scrubOptionalText(s.detail, 1000),
       details: scrubOptionalText(s.details, 1000),
       output: scrubOptionalText(s.output, 2000),
     })),
-    modifiedFiles: [...record.modifiedFiles].slice(0, 200),
+    modifiedFiles: [...(record.modifiedFiles ?? [])].slice(0, 200),
     committedText: scrubText(record.committedText, 40000),
-    failedApis: record.failedApis.slice(-50).map((f) => ({
+    failedApis: (record.failedApis ?? []).slice(-50).map((f) => ({
       ...f,
       keyName: scrubText(f.keyName, 120),
       reason: scrubText(f.reason, 400),
     })),
-    doneFiles: [...record.doneFiles].slice(0, 200),
-    pendingFiles: [...record.pendingFiles].slice(0, 200),
-    failedFiles: [...record.failedFiles].slice(0, 200),
+    doneFiles: [...(record.doneFiles ?? [])].slice(0, 200),
+    pendingFiles: [...(record.pendingFiles ?? [])].slice(0, 200),
+    failedFiles: [...(record.failedFiles ?? [])].slice(0, 200),
     finalError: scrubOptionalText(record.finalError, 2000),
     terminalEvent: record.terminalEvent
       ? {
@@ -520,6 +527,9 @@ export function checkpointAgeMs(
 
 /** Human-readable age, e.g. `25.0h` or `3.2d`, for boot logs and the stale note. */
 export function formatCheckpointAgeMs(ageMs: number): string {
+  // Slice-01 L3 companion: a non-finite age (both timestamps missing)
+  // used to render as "NaNh" in the stale note.
+  if (!Number.isFinite(ageMs)) return 'unknown';
   if (ageMs >= 2 * 24 * 60 * 60 * 1000) return `${(ageMs / (24 * 60 * 60 * 1000)).toFixed(1)}d`;
   return `${(ageMs / (60 * 60 * 1000)).toFixed(1)}h`;
 }
@@ -742,6 +752,24 @@ export function createActiveTurn(params: {
   const safeSession = sanitizeCheckpointSessionId(params.sessionId || 'default');
   const now = Date.now();
   const turnId = params.turnId || `turn_${crypto.randomUUID().replace(/-/g, '')}`;
+  // Slice-01 M2: one live turn per session. A second createActiveTurn
+  // for a session with a running turn used to displace it in
+  // latestTurnBySession while the old turn kept its debounced save
+  // timer and kept checkpointing to the same per-session file — so the
+  // older turn's save could land after the newer turn's finalize and
+  // leave a stale 'running' record on disk. Reject the second turn
+  // instead: the live turn is untouched, and the caller reports the
+  // error (chat route -> 500 JSON; voice runner -> error result).
+  // A resume is unaffected: boot resume skips sessions with a live
+  // turn, and an explicit resume reuses the interrupted turn's id only
+  // once the old turn is gone.
+  const existing = latestTurnBySession.get(safeSession);
+  if (existing && existing.record.status === 'running') {
+    throw new Error(
+      `A turn is already running for this session (turn ${existing.record.turnId}); ` +
+        'wait for it to finish or stop it before starting another.',
+    );
+  }
   const record: PersistedTurnRecord = {
     turnId,
     sessionId: params.sessionId || 'default',
@@ -947,7 +975,31 @@ export function emitTurnEvent(turn: ActiveTurn, data: Record<string, unknown>): 
         };
         const idx = rec.actionSteps.findIndex((x) => x.id === stepId);
         if (idx >= 0) {
-          rec.actionSteps[idx] = { ...rec.actionSteps[idx], ...step };
+          // Slice-01 L2: merge ONLY the fields this update carries.
+          // Spreading the fully-defaulted `step` above would overwrite
+          // stored values with undefined (and reset label to 'Step')
+          // on a partial update — the id-based update pattern is the
+          // API's own design and emitActionStep's options are all
+          // optional, so a partial update is easy to write. `details`
+          // follows `detail` when only the latter is sent, mirroring
+          // the create path below.
+          const patch: Partial<TurnActionStep> = {};
+          if (typeof s.kind === 'string') patch.kind = s.kind;
+          if (typeof s.label === 'string') patch.label = scrubText(s.label, 300);
+          if (typeof s.detail === 'string') patch.detail = scrubOptionalText(s.detail, 1000);
+          if (typeof s.details === 'string' || typeof s.detail === 'string') {
+            patch.details = scrubOptionalText(s.details ?? s.detail, 1000);
+          }
+          if (typeof s.output === 'string') patch.output = scrubOptionalText(s.output, 2000);
+          if (typeof s.status === 'string') {
+            patch.status = s.status === 'running' || s.status === 'error' ? s.status : 'done';
+          }
+          if (typeof s.toolName === 'string') patch.toolName = s.toolName;
+          if (typeof s.filePath === 'string') patch.filePath = s.filePath;
+          if (typeof s.durationSec === 'number') patch.durationSec = s.durationSec;
+          if (typeof s.isError === 'boolean') patch.isError = s.isError;
+          if (typeof s.timestamp === 'number') patch.timestamp = s.timestamp;
+          rec.actionSteps[idx] = { ...rec.actionSteps[idx], ...patch };
         } else {
           rec.actionSteps.push(step);
           if (rec.actionSteps.length > MAX_ACTION_STEPS) {

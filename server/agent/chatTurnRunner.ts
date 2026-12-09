@@ -40,7 +40,18 @@ export interface RunChatTurnOptions {
   /** Every parsed SSE event, forwarded as it arrives (progress,
    * live_browser, preview_ready, ...). */
   onEvent?: (event: ChatTurnEvent) => void;
+  /** Safety net for a turn that never ends the response (slice-01
+   * L4): the promise resolves with a timeout error instead of hanging
+   * the caller forever. Defaults to 30 minutes — a coding turn can
+   * legitimately run long; this only bounds a turn that never
+   * finalises. Pass 0 or a negative number to disable. Note the
+   * timeout resolves the caller's promise; it does not cancel the
+   * turn itself (no cancel handle exists on this path). */
+  timeoutMs?: number;
 }
+
+/** Default safety-net timeout for runChatTurnAsText (see above). */
+export const DEFAULT_CHAT_TURN_TIMEOUT_MS = 30 * 60 * 1000;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -66,6 +77,33 @@ export async function runChatTurnAsText(
     let previewUrl: string | undefined;
     let lastError: string | undefined;
     let finished = false;
+
+    // Slice-01 L4: the promise used to resolve only via fakeRes.end()
+    // or a handleOrchestratedChat rejection, so a turn that never ended
+    // the response hung the caller (the voice bridge awaits this with
+    // no timeout of its own) forever. The timer is cleared on every
+    // normal resolve path below.
+    const timeoutMs = options.timeoutMs ?? DEFAULT_CHAT_TURN_TIMEOUT_MS;
+    let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearTurnTimeout = () => {
+      if (timeoutTimer !== undefined) {
+        clearTimeout(timeoutTimer);
+        timeoutTimer = undefined;
+      }
+    };
+    if (timeoutMs > 0) {
+      timeoutTimer = setTimeout(() => {
+        if (finished) return;
+        finished = true;
+        timeoutTimer = undefined;
+        resolve({
+          text: (doneText ?? chunks.join('')).slice(0, 8000),
+          ...(previewUrl ? { previewUrl } : {}),
+          error: `Turn timed out after ${Math.round(timeoutMs / 1000)}s without finishing`,
+        });
+      }, timeoutMs);
+      timeoutTimer.unref?.();
+    }
 
     type Listener = () => void;
     const handlers: Record<string, Listener[]> = {};
@@ -117,6 +155,7 @@ export async function runChatTurnAsText(
       end() {
         if (finished) return;
         finished = true;
+        clearTurnTimeout();
         for (const fn of (handlers.finish as Listener[] | undefined) ?? []) {
           try {
             fn();
@@ -135,6 +174,7 @@ export async function runChatTurnAsText(
     void handleOrchestratedChat(req, fakeRes).catch((err: unknown) => {
       if (finished) return;
       finished = true;
+      clearTurnTimeout();
       resolve({ text: '', error: errText(err).slice(0, 500) });
     });
   });

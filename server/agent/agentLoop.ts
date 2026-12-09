@@ -68,12 +68,23 @@ export function stableStringify(value: unknown): string {
     if (v === null || typeof v !== 'object') return v;
     if (seen.has(v)) return '[circular]';
     seen.add(v);
-    if (Array.isArray(v)) return v.map(walk);
-    const out: Record<string, unknown> = {};
-    const record = v as Record<string, unknown>;
-    for (const k of Object.keys(record).sort()) {
-      out[k] = walk(record[k]);
+    let out: unknown;
+    if (Array.isArray(v)) {
+      out = v.map(walk);
+    } else {
+      const record = v as Record<string, unknown>;
+      const sorted: Record<string, unknown> = {};
+      for (const k of Object.keys(record).sort()) {
+        sorted[k] = walk(record[k]);
+      }
+      out = sorted;
     }
+    // Path-scoped cycle detection (slice-01 L1): `seen` tracks only
+    // the objects on the current walk path. A shared (non-circular)
+    // reference must stringify fully at every occurrence — without
+    // the delete, the second occurrence rendered as '[circular]' and
+    // two different arg objects could fingerprint identically.
+    seen.delete(v);
     return out;
   };
   const walked = walk(value);
@@ -174,6 +185,23 @@ const REPLACE_CHUNK_SLOTS: readonly ToolArgSlot[] = [
   END_LINE_SLOT,
 ];
 
+/** Shared by `move` (plain move) and `move_file` (type-aware move):
+ * the two tools take the same SourcePath/DestinationPath slots, so a
+ * lowercase spelling must canonicalise for both (slice-01 M1). */
+const MOVE_SLOTS: readonly ToolArgSlot[] = [
+  { primary: 'SourcePath', aliases: ['sourcePath'], kind: 'string' },
+  { primary: 'DestinationPath', aliases: ['destinationPath'], kind: 'string' },
+];
+/** `rename_symbol` reads File/Symbol/NewName case-sensitively
+ * (geminiService.ts) — the File slot also accepts the filePath/path
+ * spellings; Symbol/NewName need no extra alias (key matching is
+ * already case-insensitive, so `symbol`/`newName` match). */
+const RENAME_SYMBOL_SLOTS: readonly ToolArgSlot[] = [
+  { primary: 'File', aliases: ['filePath', 'path'], kind: 'string' },
+  { primary: 'Symbol', aliases: [], kind: 'string' },
+  { primary: 'NewName', aliases: [], kind: 'string' },
+];
+
 const TOOL_ARG_SLOTS: Record<string, readonly ToolArgSlot[] | undefined> = {
   view_file: [ABSOLUTE_PATH_SLOT],
   fileRead: [ABSOLUTE_PATH_SLOT],
@@ -209,10 +237,9 @@ const TOOL_ARG_SLOTS: Record<string, readonly ToolArgSlot[] | undefined> = {
   delete_dir: [DIRECTORY_PATH_SLOT, FORCE_SLOT],
   list_dir: [DIRECTORY_PATH_SLOT],
   listDir: [DIRECTORY_PATH_SLOT],
-  move: [
-    { primary: 'SourcePath', aliases: ['sourcePath'], kind: 'string' },
-    { primary: 'DestinationPath', aliases: ['destinationPath'], kind: 'string' },
-  ],
+  move: MOVE_SLOTS,
+  move_file: MOVE_SLOTS,
+  rename_symbol: RENAME_SYMBOL_SLOTS,
   read_multiple_files: [FILE_PATHS_SLOT],
   compute_file_diff: [TARGET_FILE_SLOT, PROPOSED_CONTENT_SLOT],
   debug_error_analysis: [TARGET_FILE_SLOT, ERROR_MESSAGE_SLOT],
