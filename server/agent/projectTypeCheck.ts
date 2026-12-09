@@ -86,6 +86,10 @@ export interface ProjectCheckResult {
    * install call needs. Empty when there is no package.json (nothing
    * declared means nothing is "unlisted"). */
   unlistedDependencies?: string[];
+  /** Slice-12 Finding 2: set when the project held more code files
+   * than MAX_CHECKED_FILES, so files past the cap were not checked.
+   * Absent (falsy) when nothing was dropped. */
+  truncated?: boolean;
 }
 
 interface ExportSummary {
@@ -294,9 +298,11 @@ function resolveLocalAliasTarget(
   const cleanSpec = specifier.split('?')[0].split('#')[0];
   // Check explicit tsconfig paths patterns (longest prefix first)
   const patterns = Object.keys(tsPaths.paths).sort((a, b) => b.length - a.length);
+  let matchedAnyPattern = false;
   for (const pattern of patterns) {
     const match = matchesTsPathPattern(cleanSpec, pattern);
     if (!match.matched) continue;
+    matchedAnyPattern = true;
     for (const targetPattern of tsPaths.paths[pattern]) {
       const substituted = targetPattern.replace('*', match.wildcard).replace(/^\.\//, '');
       const joined = tsPaths.baseUrlRel === '.'
@@ -307,8 +313,13 @@ function resolveLocalAliasTarget(
         if (resolved) return { isAlias: true, resolved };
       }
     }
-    return { isAlias: true, resolved: null };
+    // Slice-12 Finding 4: a matching pattern whose substitutions all
+    // fail to resolve must NOT end the search — TypeScript tries each
+    // matching pattern in turn (longest prefix first) and only gives up
+    // once every matching pattern is exhausted. Fall through to the
+    // next pattern instead of reporting a false MISSING_IMPORT.
   }
+  if (matchedAnyPattern) return { isAlias: true, resolved: null };
 
   // Conventional Vite/TS `@/` or `~/` local alias (never a valid npm package)
   if (cleanSpec.startsWith('@/') || cleanSpec.startsWith('~/')) {
@@ -441,9 +452,11 @@ function parseExportsAndImports(relPosix: string, code: string): { exports: Expo
     if (hasExportModifier(stmt)) {
       if (hasDefaultModifier(stmt)) {
         exports.hasDefault = true;
-        if ((ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) && stmt.name) {
-          exports.named.add(stmt.name.text);
-        }
+        // Slice-12 Finding 3: `export default function foo` / `export
+        // default class Foo` exports ONLY the default binding — `foo`
+        // is a local name, not a named export (`import { foo }` is a
+        // TS2305 error). Do NOT add stmt.name to exports.named here,
+        // or a genuinely broken named import is never flagged.
       } else if (
         ts.isFunctionDeclaration(stmt) ||
         ts.isClassDeclaration(stmt) ||
@@ -895,9 +908,11 @@ function runInProcessTypeCheck(
  * called up to three times per build turn (compile_applet, lint_applet,
  * Sandpack verify) over identical files, and the in-process TS program
  * is the expensive part. Cache keyed by project dir + the mtime/size of
- * every checked file plus package.json/tsconfig.json, so a repeat call
- * with unchanged files returns the same result without re-running the
- * program. Any edit changes the fingerprint and re-runs the check.
+ * every walked file (code AND non-code — import resolution targets
+ * assets too, so the fingerprint must see them; Slice-12 Finding 1)
+ * plus package.json/tsconfig.json, so a repeat call with unchanged
+ * files returns the same result without re-running the program. Any
+ * edit changes the fingerprint and re-runs the check.
  * Exported clear function is for tests.
  */
 interface ProjectCheckCacheEntry {
@@ -1124,10 +1139,8 @@ export async function checkProjectImportsAndTypes(
   const allRelFiles: string[] = [];
 
   const walk = async (dir: string, prefix: string): Promise<void> => {
-    if (allRelFiles.length >= MAX_CHECKED_FILES) return;
     const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
     for (const entry of entries) {
-      if (allRelFiles.length >= MAX_CHECKED_FILES) break;
       if (entry.name.startsWith('.')) continue;
       if (entry.isDirectory() && IGNORED_DIRS.has(entry.name)) continue;
       const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
@@ -1140,14 +1153,29 @@ export async function checkProjectImportsAndTypes(
   };
 
   await walk(resolvedDir, '');
-  const codeRelFiles = allRelFiles.filter((f) => isCodeFile(f) && !isConfigOrToolFile(f));
+  // Slice-12 Finding 2: the old walk stopped as soon as 80 files OF ANY
+  // KIND were collected, so in an asset-heavy project genuine .ts/.tsx
+  // files past the cap were silently never checked while the result
+  // still reported ok: true. The cap now applies to code files only,
+  // after filtering — and when it drops code files the result carries
+  // truncated: true so callers can see the check was partial.
+  const allCodeRelFiles = allRelFiles.filter((f) => isCodeFile(f) && !isConfigOrToolFile(f));
+  const truncated = allCodeRelFiles.length > MAX_CHECKED_FILES;
+  const codeRelFiles = truncated ? allCodeRelFiles.slice(0, MAX_CHECKED_FILES) : allCodeRelFiles;
   if (codeRelFiles.length === 0) {
     return { ok: true, filesChecked: 0, issues: [], typeCheckRan: false, unlistedDependencies: [] };
   }
 
   // M9: share one result across compile_applet / lint_applet /
   // Sandpack-check in the same turn when nothing changed.
-  const fingerprint = fingerprintProjectFiles(resolvedDir, codeRelFiles);
+  // Slice-12 Finding 1: the fingerprint used to cover code files only,
+  // so creating/deleting an imported asset (./logo.svg, ./styles.css,
+  // ./data.json) — or editing a referenced tsconfig such as
+  // tsconfig.node.json — left the fingerprint identical and re-verify
+  // replayed the stale verdict. Fingerprint the full walked file set
+  // plus every tsconfig merged in by readMergedTsConfigJson.
+  const { extraTsConfigFiles } = readMergedTsConfigJson(resolvedDir);
+  const fingerprint = fingerprintProjectFiles(resolvedDir, [...allRelFiles, ...extraTsConfigFiles]);
   const cached = projectCheckCache.get(resolvedDir);
   if (cached && cached.fingerprint === fingerprint) return cached.result;
 
@@ -1305,6 +1333,7 @@ export async function checkProjectImportsAndTypes(
     issues,
     typeCheckRan,
     unlistedDependencies: [...unlistedDeps],
+    ...(truncated ? { truncated: true } : {}),
     ...(typeCheckError !== undefined ? { typeCheckError } : {}),
   };
   setProjectCheckCache(resolvedDir, { fingerprint, result });
