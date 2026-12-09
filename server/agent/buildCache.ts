@@ -85,8 +85,18 @@ async function doLoadCache(): Promise<void> {
         if (typeof v !== 'object' || v === null) continue;
         const entry = v as Partial<BuildCacheEntry>;
         if (typeof entry.html !== 'string' || typeof entry.reply !== 'string') continue;
-        if (now - (entry.createdAt ?? 0) > BUILD_CACHE_MAX_AGE_MS) continue; // expired
-        entries.set(k, entry as BuildCacheEntry);
+        // S14 F2: a hand-edited / corrupt cache file can carry a
+        // non-numeric createdAt — `now - '...'` is NaN, and
+        // `NaN > BUILD_CACHE_MAX_AGE_MS` is false, so the entry would
+        // never expire. Drop rows with no usable createdAt (best-effort
+        // cache; the writer always stamps a numeric createdAt).
+        if (typeof entry.createdAt !== 'number' || !Number.isFinite(entry.createdAt)) continue;
+        if (now - entry.createdAt > BUILD_CACHE_MAX_AGE_MS) continue; // expired
+        // S14 F2: the map is keyed by the JSON key `k`, but eviction
+        // used to delete by the entry's own `key` field — repair it
+        // here so a mismatched `key` in the file can never desync the
+        // two and stall eviction.
+        entries.set(k, { ...entry, key: k } as BuildCacheEntry);
       }
     }
     // Enforce the entry bound on load (oldest-served first out).
@@ -136,23 +146,43 @@ function trimToMaxEntries(): void {
     entries.size > BUILD_CACHE_MAX_ENTRIES ||
     cacheTotalBytes() > BUILD_CACHE_MAX_TOTAL_BYTES
   ) {
-    const sorted = [...entries.values()].sort((a, b) => (a.lastServedAt || a.createdAt || 0) - (b.lastServedAt || b.createdAt || 0));
+    // S14 F2: sort/delete by MAP key — the old code deleted by
+    // `victim.key`, which is a no-op when a stored entry's `key` field
+    // doesn't match its map key, so the loop condition never changed
+    // and the synchronous while loop spun forever, hanging the server.
+    const sorted = [...entries.entries()].sort(([, a], [, b]) => (a.lastServedAt || a.createdAt || 0) - (b.lastServedAt || b.createdAt || 0));
     const victim = sorted.at(0);
     if (!victim) break;
-    entries.delete(victim.key);
+    entries.delete(victim[0]);
   }
 }
 
 let saveTimer: NodeJS.Timeout | null = null;
+/** A persist currently running (if any) — flushBuildCache awaits it so
+ * shutdown never exits underneath a write already in flight. */
+let saveInFlight: Promise<void> | null = null;
+
+async function persistCache(): Promise<void> {
+  const p = (async () => {
+    await fs.mkdir(DATA_DIR, { recursive: true });
+    // R2 MEMORY F3: compact JSON — the old pretty-print
+    // (JSON.stringify(..., null, 2)) roughly doubled the transient
+    // string on every persist of a ~100 MB cache.
+    await fs.writeFile(CACHE_FILE, JSON.stringify(Object.fromEntries(entries)), 'utf-8');
+  })();
+  saveInFlight = p;
+  try {
+    await p;
+  } finally {
+    if (saveInFlight === p) saveInFlight = null;
+  }
+}
+
 function saveCacheSoon(): void {
   if (saveTimer) return;
   saveTimer = setTimeout(() => {
     saveTimer = null;
-    fs.mkdir(DATA_DIR, { recursive: true })
-      // R2 MEMORY F3: compact JSON — the old pretty-print
-      // (JSON.stringify(..., null, 2)) roughly doubled the transient
-      // string on every persist of a ~100 MB cache.
-      .then(() => fs.writeFile(CACHE_FILE, JSON.stringify(Object.fromEntries(entries)), 'utf-8'))
+    persistCache()
       // LOW bug (silent write failure): the old `.catch(() => {})` dropped
       // cache data without a trace. Log it as an error.
       .catch((e: unknown) => { console.error('[build-cache] Failed to persist cache:', e); });
@@ -160,12 +190,32 @@ function saveCacheSoon(): void {
   saveTimer.unref();
 }
 
+/** S14 F5: flush a pending debounced persist immediately. Called from
+ * server.ts graceful shutdown (SIGTERM/SIGINT) so a build cached within
+ * ~5 s of a redeploy is not silently lost; also awaits a persist
+ * already in flight. No-op when nothing is pending. Throws on write
+ * failure — callers that must not fail (shutdown) catch it. */
+export async function flushBuildCache(): Promise<void> {
+  if (saveTimer) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    await persistCache();
+    return;
+  }
+  if (saveInFlight) await saveInFlight;
+}
+
 /** Exact hit: returns the entry (bumping hits / lastServedAt) or null. */
 export async function getBuildCacheEntry(key: string): Promise<BuildCacheEntry | null> {
   await loadCache();
   const entry = entries.get(key);
   if (!entry) { CACHE_STATS.misses++; return null; }
-  if (Date.now() - entry.createdAt > BUILD_CACHE_MAX_AGE_MS) {
+  // S14 F2: coerce createdAt — a non-numeric value makes the subtraction
+  // NaN and `NaN > MAX_AGE` false, so the entry would never expire.
+  // (doLoadCache drops such rows, but a set() caller passes createdAt
+  // straight through, so guard here too; 0 means "expired".)
+  const createdAt = typeof entry.createdAt === 'number' && Number.isFinite(entry.createdAt) ? entry.createdAt : 0;
+  if (Date.now() - createdAt > BUILD_CACHE_MAX_AGE_MS) {
     entries.delete(key);
     saveCacheSoon();
     CACHE_STATS.misses++;
@@ -196,8 +246,10 @@ export async function setBuildCacheEntry(entry: BuildCacheEntry): Promise<boolea
   trimToMaxEntries();
   if (!entries.has(entry.key) && entries.size >= BUILD_CACHE_MAX_ENTRIES) {
     // trimToMaxEntries only shrinks when over the bound; make room first.
-    const oldest = [...entries.values()].sort((a, b) => (a.lastServedAt || a.createdAt || 0) - (b.lastServedAt || b.createdAt || 0)).at(0);
-    if (oldest) entries.delete(oldest.key);
+    // S14 F2: delete by map key, same as trimToMaxEntries — deleting by
+    // the entry's own `key` field is a no-op when the two disagree.
+    const oldest = [...entries.entries()].sort(([, a], [, b]) => (a.lastServedAt || a.createdAt || 0) - (b.lastServedAt || b.createdAt || 0)).at(0);
+    if (oldest) entries.delete(oldest[0]);
   }
   const prev = entries.get(entry.key);
   entries.set(entry.key, {

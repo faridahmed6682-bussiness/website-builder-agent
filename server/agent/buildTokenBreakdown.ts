@@ -19,7 +19,7 @@
 // No new accounting system: every number here is summed from the existing
 // UsageStep list / byAgent aggregates in usage.ts.
 
-import type { AgentName, UsageTotals } from './usage.ts';
+import { finiteNum, knownAgent, type AgentName, type UsageTotals } from './usage.ts';
 
 /** Agent rows in the breakdown, in build-pipeline order. */
 export const BREAKDOWN_AGENTS: AgentName[] = [
@@ -77,26 +77,38 @@ export function buildTokenBreakdown(totals: UsageTotals): BuildTokenBreakdown {
   let cachedTokens = 0;
   if (totals.byAgentPc || totals.byAgentCached) {
     for (const a of BREAKDOWN_AGENTS) {
-      const pc = totals.byAgentPc?.[a];
-      const cached = totals.byAgentCached?.[a] ?? 0;
-      byAgent[a].requests = totals.byAgent[a].requests;
-      byAgent[a].promptTokens = pc?.promptTokens ?? 0;
-      byAgent[a].completionTokens = pc?.completionTokens ?? 0;
+      const pc = totals.byAgentPc?.[a] as { promptTokens?: unknown; completionTokens?: unknown } | undefined;
+      const cached = finiteNum(totals.byAgentCached?.[a]);
+      // S14 F4: a persisted / hand-built totals object can carry a
+      // partial byAgentPc without byAgent (or with a partial one) —
+      // never dereference a missing agent bucket (usage.ts
+      // byAgentPromptCompletion guards the same shape). Read through
+      // possibly-undefined buckets so a missing agent reads as 0.
+      const bucket = totals.byAgent?.[a] as { requests?: unknown } | undefined;
+      byAgent[a].requests = finiteNum(bucket?.requests);
+      byAgent[a].promptTokens = finiteNum(pc?.promptTokens);
+      byAgent[a].completionTokens = finiteNum(pc?.completionTokens);
       byAgent[a].cachedTokens = cached;
       byAgent[a].totalTokens = byAgent[a].promptTokens + byAgent[a].completionTokens;
       cachedTokens += cached;
     }
   } else {
     for (const s of totals.steps) {
-      // Steps loaded from disk JSON may carry an agent name this version
-      // does not know — fall back to 'main' instead of crashing.
-      const a: AgentName = s.agent in byAgent ? s.agent : 'main';
-      byAgent[a].requests += s.requests;
-      byAgent[a].promptTokens += s.promptTokens;
-      byAgent[a].completionTokens += s.completionTokens;
-      byAgent[a].cachedTokens += s.cachedTokens ?? 0;
-      byAgent[a].totalTokens += s.promptTokens + s.completionTokens;
-      cachedTokens += s.cachedTokens ?? 0;
+      // S14 F3: steps loaded from disk JSON may carry an agent name this
+      // version does not know — fall back to 'main' instead of crashing.
+      // The old `in` test consulted the prototype chain: '__proto__'
+      // wrote .requests/.tokens onto Object.prototype for the life of
+      // the process (usage.ts R3 L2 fixed the same class with
+      // knownAgent). Allow-list here too, and coerce numerics with
+      // finiteNum so string values from disk concatenate instead of
+      // adding (usage.ts R4 M1).
+      const a: AgentName = knownAgent(typeof s.agent === 'string' ? s.agent : '');
+      byAgent[a].requests += finiteNum(s.requests);
+      byAgent[a].promptTokens += finiteNum(s.promptTokens);
+      byAgent[a].completionTokens += finiteNum(s.completionTokens);
+      byAgent[a].cachedTokens += finiteNum(s.cachedTokens);
+      byAgent[a].totalTokens += finiteNum(s.promptTokens) + finiteNum(s.completionTokens);
+      cachedTokens += finiteNum(s.cachedTokens);
     }
   }
   // Totals carry the authoritative cached sum (usageTotals sums the full

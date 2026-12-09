@@ -9682,7 +9682,12 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
         await fs.mkdir(path.dirname(absPreview), { recursive: true });
         await fs.writeFile(absPreview, hit.html, 'utf-8');
       } catch { /* preview restore failed — client still gets HTML via preview_ready */ }
-      const cachedPreviewUrl = hit.previewUrl || `/${sessionPreviewTarget}`;
+      // S14 F1: the stored previewUrl is the ORIGINATING session's path,
+      // but the HTML was just written to THIS session's file above — so
+      // always serve this session's target. A cross-session hit used to
+      // send the original session's URL, pointing the iframe at another
+      // session's preview file (stale/wrong once that file is rebuilt).
+      const cachedPreviewUrl = `/${sessionPreviewTarget}`;
       sendEvent({ type: 'action', action: '⚡ Cached build — আগের তৈরি সাইটটি ক্যাশ থেকে দেওয়া হচ্ছে, কোনো মডেল কল হয়নি।' });
       sendEvent({ type: 'text', text: hit.reply });
       finalAssistantText = hit.reply;

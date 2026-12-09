@@ -117,6 +117,7 @@ import { attachVoiceLive, closeAllVoiceLiveSessions, closeVoiceLiveSessionsForOw
 import { registerPairing, removePairing, revokePairing, listPairings, adoptOwnerPairing, isPairingRevoked, isOwnerPairing, getOwnerPairingIds, ensurePairingRegistryReady, flushPairingRegistryToCloud } from './server/agent/pairingRegistry.ts';
 import { attachLiveScreencast, closeLiveScreencastsForOwner, acquireLiveStreamSlot, releaseLiveStreamSlot } from './server/agent/liveScreencastProxy.ts';
 import { flushStoreSave } from './server/agent/nexusStore.ts';
+import { flushBuildCache } from './server/agent/buildCache.ts';
 import { handleVoiceSpeak, TTS_MODELS } from './server/agent/voiceTts.ts';
 import { createVoiceTurnExecutor } from './server/agent/voiceTaskBridge.ts';
 import { fetchAllowlisted, isSsrfRefusal } from './server/agent/ssrfFetch.ts';
@@ -6527,6 +6528,13 @@ service cloud.firestore {
       await withTimeout(flushPersistedUsage(), 'flush persisted usage');
     } catch (e) {
       console.error('[shutdown] Failed to flush persisted usage:', e);
+    }
+    // S14 F5: flush the debounced build-cache persist too, or a build
+    // cached within ~5 s of a redeploy is silently lost.
+    try {
+      await withTimeout(flushBuildCache(), 'flush build cache');
+    } catch (e) {
+      console.error('[shutdown] Failed to flush build cache:', e);
     }
     httpServer.close(() => {
       console.log('[shutdown] HTTP server closed.');

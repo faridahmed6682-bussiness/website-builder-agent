@@ -61,8 +61,10 @@ export const AGENT_NAMES: AgentName[] = ['planner', 'coder', 'reviewer', 'tester
  * and `byAgent['__proto__']` is Object.prototype, so the `+=` wrote
  * .requests/.tokens onto Object.prototype for the life of the process.
  * An allow-list test never touches the prototype; unknown names fall
- * back to 'main' exactly as the old `in` fallback intended. */
-function knownAgent(agent: string): AgentName {
+ * back to 'main' exactly as the old `in` fallback intended. Exported
+ * for buildTokenBreakdown.ts (S14 F3), which had the same `in` bug in
+ * its own fallback branch. */
+export function knownAgent(agent: string): AgentName {
   return (AGENT_NAMES as string[]).includes(agent) ? (agent as AgentName) : 'main';
 }
 
@@ -71,8 +73,9 @@ function knownAgent(agent: string): AgentName {
  * non-finite values, which silently corrupt totals (`totalRequests`
  * becomes `"03"` by string concatenation). Coerce numeric strings to
  * numbers and map anything non-finite to 0, so every total stays a
- * number. */
-function finiteNum(v: unknown): number {
+ * number. Exported for buildTokenBreakdown.ts (S14 F3/F4), which reads
+ * the same untrusted shapes. */
+export function finiteNum(v: unknown): number {
   const n = typeof v === 'number' ? v : Number(v);
   return Number.isFinite(n) ? n : 0;
 }

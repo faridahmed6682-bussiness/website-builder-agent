@@ -33,6 +33,11 @@ const ORIGINAL_CWD = process.cwd();
 process.chdir(TMP_DIR);
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
+// Run helper subprocesses through tsx's real CLI entry point, not the
+// node_modules/.bin/tsx shim: the shim's bundled chunks live in
+// tsx/dist, and a hardlinked node_modules can leave the shim unable to
+// resolve them (ERR_MODULE_NOT_FOUND for .bin/package-*.mjs).
+const TSX_CLI = path.join(REPO_ROOT, 'node_modules', 'tsx', 'dist', 'cli.mjs');
 const {
   normalizeBuildPrompt,
   buildCacheKey,
@@ -40,6 +45,7 @@ const {
   setBuildCacheEntry,
   buildCacheStats,
   buildCacheTotalBytes,
+  flushBuildCache,
   BUILD_CACHE_MAX_ENTRIES,
   BUILD_CACHE_MAX_AGE_MS,
   BUILD_CACHE_MAX_HTML_BYTES,
@@ -208,6 +214,17 @@ try {
     assert.strictEqual(await fs.readFile(cacheFile, 'utf-8'), beforeContent, 'cache content must be unchanged by a hit');
   });
 
+  await check('S14 F5: flushBuildCache persists a pending set immediately (no 5 s wait)', async () => {
+    const key = buildCacheKey('flush prompt', 'm1', 'coding');
+    assert.strictEqual(await setBuildCacheEntry(makeEntry(key, { prompt: 'flush prompt' })), true);
+    // The set only schedules a debounced save (~5 s out) — flush now.
+    await flushBuildCache();
+    const cacheFile = path.join(TMP_DIR, 'data', 'build-cache.json');
+    const content = await fs.readFile(cacheFile, 'utf-8');
+    assert.ok(content.includes(key), 'flushed file must contain the just-set entry');
+    assert.ok(content.includes('flush prompt'), 'flushed file must contain the entry prompt');
+  });
+
   await check('expired entry is dropped on load, fresh entry survives (fresh process)', async () => {
     // Let any pending debounced save from the checks above flush first,
     // or it would overwrite the fixture file below.
@@ -227,11 +244,45 @@ try {
       'console.log(JSON.stringify({ expiredNull: expired === null, freshHtml: fresh?.html ?? null }));',
       '',
     ].join('\n'), 'utf-8');
-    const tsxBin = path.join(REPO_ROOT, 'node_modules', '.bin', 'tsx');
-    const out = execFileSync(tsxBin, [helper], { cwd: TMP_DIR, encoding: 'utf-8', timeout: 60000 });
+    const out = execFileSync(process.execPath, [TSX_CLI, helper], { cwd: TMP_DIR, encoding: 'utf-8', timeout: 60000 });
     const parsed = JSON.parse(out.trim().split('\n').pop() ?? '{}') as { expiredNull?: boolean; freshHtml?: string | null };
     assert.strictEqual(parsed.expiredNull, true, `expired entry must be dropped on load, got: ${out}`);
     assert.strictEqual(parsed.freshHtml, '<p>fresh</p>', `fresh entry must survive load, got: ${out}`);
+  });
+
+  await check('S14 F2: mismatched entry.key + string createdAt on load — eviction terminates, bad rows dropped (fresh process)', async () => {
+    // Let any pending debounced save from the checks above flush first,
+    // or it would overwrite the fixture file below.
+    await sleep(6000);
+    const now = Date.now();
+    // 21 entries whose stored `key` field disagrees with their JSON key:
+    // the old trimToMaxEntries deleted by victim.key (a no-op here), so
+    // the while loop never terminated and the process hung. With the fix
+    // the load repairs the key, eviction deletes by map key, and the
+    // subprocess exits promptly with the count capped at 20.
+    const fixture: Record<string, unknown> = {};
+    for (let i = 0; i < 21; i++) {
+      fixture[`key-${String(i)}`] = makeEntry('wrong-key-inside', { createdAt: now, html: `<p>${String(i)}</p>` });
+    }
+    // A string createdAt makes `now - createdAt` NaN, so the old expiry
+    // test (`NaN > MAX_AGE` is false) kept the row forever — it must be
+    // dropped on load now.
+    fixture['string-created'] = makeEntry('string-created', { createdAt: 'yesterday' as unknown as number });
+    const cacheFile = path.join(TMP_DIR, 'data', 'build-cache.json');
+    await fs.writeFile(cacheFile, JSON.stringify(fixture), 'utf-8');
+    const helper = path.join(TMP_DIR, 's14-load-check.mts');
+    await fs.writeFile(helper, [
+      `import { getBuildCacheEntry, buildCacheStats } from ${JSON.stringify(path.join(REPO_ROOT, 'server', 'agent', 'buildCache.ts'))};`,
+      'const newest = await getBuildCacheEntry("key-20");',
+      'const badRow = await getBuildCacheEntry("string-created");',
+      'console.log(JSON.stringify({ entries: buildCacheStats().entries, newestHtml: newest?.html ?? null, badRowNull: badRow === null }));',
+      '',
+    ].join('\n'), 'utf-8');
+    const out = execFileSync(process.execPath, [TSX_CLI, helper], { cwd: TMP_DIR, encoding: 'utf-8', timeout: 60000 });
+    const parsed = JSON.parse(out.trim().split('\n').pop() ?? '{}') as { entries?: number; newestHtml?: string | null; badRowNull?: boolean };
+    assert.strictEqual(parsed.entries, BUILD_CACHE_MAX_ENTRIES, `eviction must cap entries at 20, got: ${out}`);
+    assert.strictEqual(parsed.newestHtml, '<p>20</p>', `newest entry must survive load, got: ${out}`);
+    assert.strictEqual(parsed.badRowNull, true, `string-createdAt row must be dropped on load, got: ${out}`);
   });
 } finally {
   process.chdir(ORIGINAL_CWD);
