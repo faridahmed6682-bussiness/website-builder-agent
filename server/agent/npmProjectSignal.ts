@@ -31,15 +31,22 @@
  *       react-router-dom / axios cannot be validated that way — gating
  *       it is strictly better than the old TS-dump.
  *   (b) vite.config.* at the session root: a coder-written Vite entry
- *       proves npm intent. The Sandpack deployer prompt tells the model
- *       to write package.json + index.html + src/index.css +
- *       src/main.tsx + src/App.tsx (websiteDeployer.ts:430-440) — it
- *       never asks for vite.config.ts, so a Sandpack session has none
- *       unless the template put it there (in which case package.json
- *       exists too — signal (c) — because the template writes
- *       package.json first). A vite.config.* with no package.json can
- *       only be coder-written, and it only makes sense for a Vite dev
- *       server / npm build, never for Sandpack (which ignores it).
+ *       proves npm intent. This is the WEAKEST of the three signals,
+ *       and the proof wording matters: the Sandpack deployer prompt
+ *       tells the model to write package.json + index.html +
+ *       src/index.css + src/main.tsx + src/App.tsx
+ *       (websiteDeployer.ts:430-440) and never asks for vite.config.ts
+ *       — but the PLANNER prompt lists vite.config.ts as a Part 1
+ *       scaffold file for every fresh React build
+ *       (geminiService.ts:2887), so a session built through the
+ *       parallel path may carry one even when the deployer prompt did
+ *       not ask for it. Signal (b) is kept anyway: Sandpack ignores
+ *       vite.config.* entirely, and the template writes package.json
+ *       first, so a lone vite.config.* with no package.json still only
+ *       makes sense for a Vite dev server / npm build — but (b) alone
+ *       never stands in for the other halves, and the stub path
+ *       (ensureScaffold.ts, audit fix H2) requires (b) or (a), never
+ *       package.json-exists alone.
  *   (c) package.json already exists: already npm — gates already
  *       return null, kept here so the discriminator alone answers
  *       "does this session need server-side npm treatment?".
@@ -72,10 +79,18 @@ export const SANDPACK_IMPLICIT_PACKAGES = new Set(['react', 'react-dom']);
 
 const VITE_CONFIG_BASENAMES = new Set(['vite.config.ts', 'vite.config.js', 'vite.config.mjs']);
 
-const CODE_EXTENSIONS = new Set(['.ts', '.tsx', '.js', '.jsx']);
+const CODE_EXTENSIONS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.mts', '.cts']);
 const SKIP_DIRS = new Set(['node_modules', '.git', 'dist']);
-/** Same bounds the existing gate scans use: first 50 files, 8KB head each. */
-const MAX_SCAN_FILES = 50;
+/**
+ * Scan bounds (audit fix M2): first 200 code files — the same cap
+ * `listFilesWithExtension` uses (geminiService.ts:2226) — with an 8KB
+ * head per file (the same head slice the compile/lint gates read).
+ * The old comment claimed these were "the same bounds the existing
+ * gate scans use"; the file cap was in fact 50, so a beyond-react
+ * import in the 51st file (or in a .mjs file, then unscanned) was a
+ * false negative.
+ */
+const MAX_SCAN_FILES = 200;
 const MAX_HEAD_BYTES = 8192;
 
 /** Node builtins — a `from 'fs'` import is not an npm dependency. */
@@ -96,15 +111,193 @@ export interface NpmProjectSignal {
   beyondReactImports: string[];
 }
 
-const IMPORT_SPEC_RE = /(?:from\s+|import\s+|require\(\s*|import\(\s*)['"]([^'"]+)['"]/g;
+/**
+ * Extract the module specifiers a code head actually imports — `from
+ * 'x'`, side-effect `import 'x'`, `require('x')`, `import('x')` —
+ * while IGNORING specifier-like text inside comments and string
+ * literals (audit fix L4: the old import regex matched a comment
+ * containing `from 'axios'` and classified a react-only session as
+ * real-npm). A small tokenizer instead of a regex: comments
+ * (`//`, `/* *\/`) and string literals (`'...'`, `"..."`, `` `...` ``)
+ * are skipped as non-code, and a specifier is only captured when it
+ * directly follows `from` / `import` / `require` in code position
+ * (a `.import(`/`.require(` property access is not a keyword use).
+ * Known limitation, accepted deliberately: a template literal is
+ * skipped opaquely, so a dynamic `import('x')` whose literal sits
+ * inside a `${ ... }` interpolation is not seen — such a specifier is
+ * in practice a variable there, never a bare literal worth gating on.
+ */
+export function extractImportSpecifiers(code: string): string[] {
+  const specs: string[] = [];
+  const n = code.length;
+  let i = 0;
+  const isIdChar = (c: string): boolean => /[A-Za-z0-9_$]/.test(c);
+  // Skip whitespace AND comments (a comment may sit between a keyword
+  // and its specifier: `from /* note *\/ 'axios'`).
+  const skipWsAndComments = (): void => {
+    for (;;) {
+      while (i < n && /\s/.test(code[i] as string)) i++;
+      if (code.startsWith('//', i)) {
+        const nl = code.indexOf('\n', i);
+        i = nl === -1 ? n : nl + 1;
+        continue;
+      }
+      if (code.startsWith('/*', i)) {
+        const end = code.indexOf('*/', i + 2);
+        i = end === -1 ? n : end + 2;
+        continue;
+      }
+      return;
+    }
+  };
+  // Read a quoted string starting at i (code[i] is the quote). Returns
+  // the content, or null when unterminated (head slice cut it off).
+  const readString = (): string | null => {
+    const quote = code[i] as string;
+    let j = i + 1;
+    let out = '';
+    while (j < n) {
+      const c = code[j] as string;
+      if (c === '\\') {
+        out += code.slice(j, j + 2);
+        j += 2;
+        continue;
+      }
+      if (c === quote) {
+        i = j + 1;
+        return out;
+      }
+      if (c === '\n' && quote !== '`') {
+        i = j;
+        return null;
+      }
+      out += c;
+      j++;
+    }
+    i = j;
+    return null;
+  };
+  while (i < n) {
+    const ch = code[i] as string;
+    if (/\s/.test(ch)) {
+      i++;
+      continue;
+    }
+    if (code.startsWith('//', i)) {
+      const nl = code.indexOf('\n', i);
+      i = nl === -1 ? n : nl + 1;
+      continue;
+    }
+    if (code.startsWith('/*', i)) {
+      const end = code.indexOf('*/', i + 2);
+      i = end === -1 ? n : end + 2;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      readString();
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(ch)) {
+      let j = i;
+      while (j < n && isIdChar(code[j] as string)) j++;
+      const word = code.slice(i, j);
+      const prev = i > 0 ? (code[i - 1] as string) : '';
+      i = j;
+      if (prev === '.') continue; // `obj.import(` / `obj.require(` — not a keyword use
+      if (word !== 'from' && word !== 'import' && word !== 'require') continue;
+      skipWsAndComments();
+      // `import('x')` / `require('x')`: keyword, then `(`.
+      if ((word === 'import' || word === 'require') && code[i] === '(') {
+        i++;
+        skipWsAndComments();
+      }
+      const q = code[i];
+      if (q === "'" || q === '"') {
+        const spec = readString();
+        if (spec !== null) specs.push(spec);
+      }
+      continue;
+    }
+    i++;
+  }
+  return specs;
+}
 
-/** Bare-specifier package root (`@scope/name` keeps both segments), or null for relative/absolute/builtin specifiers. */
+/**
+ * Bare-specifier package root (`@scope/name` keeps both segments), or
+ * null for relative/absolute/builtin specifiers — and (audit fix H3)
+ * for specifiers that are never valid npm packages at all:
+ * `@/...` (a bare `@` scope with no package name — the conventional
+ * path alias, mirroring projectTypeCheck.ts `resolveLocalAliasTarget`),
+ * `~/...` (same), and the `virtual:` / `data:` / `http(s):` schemes.
+ */
 export function barePackageRoot(spec: string): string | null {
   if (!spec || spec.startsWith('.') || spec.startsWith('/') || spec.startsWith('#')) return null;
   if (spec.startsWith('node:')) return null;
+  if (spec === '@' || spec.startsWith('@/') || spec.startsWith('~/')) return null;
+  if (
+    spec.startsWith('virtual:') ||
+    spec.startsWith('data:') ||
+    spec.startsWith('http://') ||
+    spec.startsWith('https://')
+  ) {
+    return null;
+  }
   const parts = spec.split('/');
   if (spec.startsWith('@')) return parts.length >= 2 && parts[0] !== '' && parts[1] !== '' ? `${parts[0]}/${parts[1]}` : null;
   return parts[0] ?? null;
+}
+
+/**
+ * Path-alias prefixes for a session (audit fix H3, second half): the
+ * literal prefixes of the session tsconfig.json `compilerOptions.paths`
+ * keys (`@/*` -> `@/`, `components/*` -> `components/`), plus the
+ * conventional `@/` / `~/` aliases. A specifier starting with one of
+ * these prefixes resolves to local code, not an npm package. The
+ * prefix keeps its trailing `/`, so `@/` never also matches the
+ * scoped package `@tanstack/react-query`. A missing/unparseable
+ * tsconfig degrades to the conventional aliases only.
+ */
+export async function loadAliasPrefixes(sessionDir: string): Promise<string[]> {
+  const prefixes = new Set<string>(['@/', '~/']);
+  try {
+    const raw = await fs.readFile(path.join(sessionDir, 'tsconfig.json'), 'utf-8');
+    const parsed: unknown = JSON.parse(raw);
+    const paths =
+      parsed !== null && typeof parsed === 'object'
+        ? (parsed as Record<string, unknown>).compilerOptions
+        : undefined;
+    const map =
+      paths !== null && typeof paths === 'object'
+        ? (paths as Record<string, unknown>).paths
+        : undefined;
+    if (map !== null && typeof map === 'object') {
+      for (const key of Object.keys(map as Record<string, unknown>)) {
+        const star = key.indexOf('*');
+        // Pattern key (`@/*`): the literal part before `*` is the
+        // prefix. Exact key (`@components`): the key itself, matched
+        // only as a whole specifier (handled by the caller via the
+        // trailing-slash rule — stored bare, see isAliasSpecifier).
+        const literal = star === -1 ? key : key.slice(0, star);
+        if (literal.length > 0) prefixes.add(literal);
+      }
+    }
+  } catch {
+    /* no tsconfig — conventional aliases only */
+  }
+  return [...prefixes];
+}
+
+/** True when a specifier resolves through a configured path alias (local code, not npm). */
+export function isAliasSpecifier(spec: string, aliasPrefixes: string[]): boolean {
+  for (const prefix of aliasPrefixes) {
+    if (prefix.endsWith('/')) {
+      if (spec.startsWith(prefix)) return true;
+    } else if (spec === prefix || spec.startsWith(`${prefix}/`)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 async function pathExists(abs: string): Promise<boolean> {
@@ -153,6 +346,19 @@ export async function npmProjectSignal(sessionDir: string): Promise<NpmProjectSi
   if (await pathExists(path.join(sessionDir, 'package.json'))) {
     return { isRealNpmProject: true, reason: 'package-json', beyondReactImports: [] };
   }
+  return npmProjectSignalExcludingPackageJson(sessionDir);
+}
+
+/**
+ * The discriminator WITHOUT signal (c) (audit fix H2): vite.config.*
+ * or a beyond-react import in code only — a package.json on disk must
+ * NOT count. `ensureScaffold` uses this for the stub path, where the
+ * stub package.json itself would otherwise satisfy (c) and let a
+ * Sandpack session's install stub merge the full template.
+ */
+export async function npmProjectSignalExcludingPackageJson(sessionDir: string): Promise<NpmProjectSignal> {
+  const none: NpmProjectSignal = { isRealNpmProject: false, reason: 'none', beyondReactImports: [] };
+  if (!sessionDir) return none;
   for (const name of VITE_CONFIG_BASENAMES) {
     if (await pathExists(path.join(sessionDir, name))) {
       return { isRealNpmProject: true, reason: 'vite-config', beyondReactImports: [] };
@@ -165,6 +371,7 @@ export async function npmProjectSignal(sessionDir: string): Promise<NpmProjectSi
   } catch {
     return none;
   }
+  const aliasPrefixes = await loadAliasPrefixes(sessionDir);
   for (const f of files) {
     let head: string;
     try {
@@ -172,10 +379,9 @@ export async function npmProjectSignal(sessionDir: string): Promise<NpmProjectSi
     } catch {
       continue;
     }
-    IMPORT_SPEC_RE.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    while ((m = IMPORT_SPEC_RE.exec(head)) !== null) {
-      const root = barePackageRoot(m[1]);
+    for (const spec of extractImportSpecifiers(head)) {
+      if (isAliasSpecifier(spec, aliasPrefixes)) continue;
+      const root = barePackageRoot(spec);
       if (!root) continue;
       if (SANDPACK_IMPLICIT_PACKAGES.has(root)) continue;
       if (NODE_BUILTINS.has(root)) continue;

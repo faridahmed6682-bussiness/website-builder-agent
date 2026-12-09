@@ -5423,11 +5423,19 @@ async function verifySandpackReactProject(
   // BVF compile (plan §3 step 2): without package.json the checker
   // cannot know which deps are declared, so it emits a TS dump that
   // goes stale the moment an install lands. Report the missing
-  // package.json instead of re-emitting the stale dump.
-  const crossFileCheck = pkgEntry
-    ? await checkProjectImportsAndTypes(sessionDirAbs)
-    : null;
-  if (!pkgEntry) {
+  // package.json instead of re-emitting the stale dump — BUT only for
+  // a REAL-NPM session (audit fix H1: this was the 4th gate site the
+  // Gap A discriminator missed, so EVERY Sandpack session failed
+  // verify_live_preview here). The two-half test is the function's own
+  // React entry condition above (hasReactSource / hasReactPackage)
+  // plus `isRealNpmProject` (a beyond-react import or vite.config.*):
+  // a Sandpack-only session runs the checker instead, which already
+  // handles a missing package.json (unlisted-dep detection off,
+  // react/react-dom TS2307 suppressed — projectTypeCheck.ts:837,1211).
+  const isRealNpm = await isRealNpmProject(sessionDirAbs);
+  const crossFileCheck =
+    pkgEntry || !isRealNpm ? await checkProjectImportsAndTypes(sessionDirAbs) : null;
+  if (!pkgEntry && isRealNpm) {
     jsSyntaxErrors.push({
       url: `/${sessionDirRel}`,
       error: NO_PACKAGE_JSON_COMPILE_MESSAGE,

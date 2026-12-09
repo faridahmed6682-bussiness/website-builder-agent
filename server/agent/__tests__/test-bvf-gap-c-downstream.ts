@@ -33,8 +33,12 @@
  * projects/<session>/package.json, (b) parseCoderOutput with an
  * allowed list lacking it returned nothing for the block
  * (resolveAllowedPath: no exact match, no basename hit), and (c)
- * mergePart wrote nothing — the file never reached disk. Every check
- * below fails on that shape and passes on the fixed code.
+ * mergePart wrote nothing — the file never reached disk. The (a) /
+ * (b) / (c) checks below fail on that shape and pass on the fixed
+ * code. The (§d) refusal checks do NOT fail pre-fix — they pass by
+ * design, pinning the guard that makes the positive flow safe — and
+ * the (§5 step 5) [memory] checks likewise pin adjacent
+ * instrumentation rather than the pre-fix shape.
  *
  * Also pinned here (BVF §5 step 5, trivial via this harness): the
  * per-parallel-coder-spawn `[memory]` lines. The spawn instrumentation

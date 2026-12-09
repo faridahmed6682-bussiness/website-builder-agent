@@ -47,7 +47,7 @@ const {
   missingReactScaffold,
 } = await import('../geminiService.ts');
 const { ensureScaffold, ensureScaffoldForInstall } = await import('../ensureScaffold.ts');
-const { npmProjectSignal, isRealNpmProject, barePackageRoot } = await import('../npmProjectSignal.ts');
+const { npmProjectSignal, npmProjectSignalExcludingPackageJson, isRealNpmProject, barePackageRoot, extractImportSpecifiers } = await import('../npmProjectSignal.ts');
 
 const failures: string[] = [];
 let total = 0;
@@ -226,6 +226,105 @@ await check('barePackageRoot roots specifiers correctly', () => {
   assert.equal(barePackageRoot('node:fs'), null);
   assert.equal(barePackageRoot(''), null);
 });
+await check('H3: barePackageRoot returns null for path aliases and non-npm schemes', () => {
+  assert.equal(barePackageRoot('@/components/Button'), null, '@/ is a path alias, not a bare @ scope');
+  assert.equal(barePackageRoot('@/'), null);
+  assert.equal(barePackageRoot('~/utils/format'), null, '~/ is a path alias');
+  assert.equal(barePackageRoot('virtual:foo'), null);
+  assert.equal(barePackageRoot('data:text/plain,hello'), null);
+  assert.equal(barePackageRoot('https://example.com/x.js'), null);
+  assert.equal(barePackageRoot('http://example.com/x.js'), null);
+  assert.equal(barePackageRoot('@tanstack/react-query'), '@tanstack/react-query', 'a real scoped package still roots');
+});
+await check('H3: session importing only react + @/components/Button is NOT real-npm', async () => {
+  const dir = await makeSession('disc-alias-at', {
+    'src/App.tsx': `import React from 'react';\nimport { Button } from '@/components/Button';\nexport default function App() { return <Button />; }\n`,
+    'src/components/Button.tsx': `export function Button() { return <button>go</button>; }\n`,
+  });
+  assert.equal(await isRealNpmProject(dir), false);
+});
+await check('H3: tsconfig paths alias is skipped; same import without the alias IS beyond-react', async () => {
+  const withAlias = await makeSession('disc-alias-tsconfig', {
+    'tsconfig.json': JSON.stringify({ compilerOptions: { baseUrl: '.', paths: { '@lib/*': ['./src/lib/*'] } } }),
+    'src/App.tsx': `import { fmt } from '@lib/format';\nexport default function App() { void fmt; return <h1>x</h1>; }\n`,
+  });
+  assert.equal(await isRealNpmProject(withAlias), false);
+  const withoutAlias = await makeSession('disc-alias-no-tsconfig', {
+    'src/App.tsx': `import { fmt } from '@lib/format';\nexport default function App() { void fmt; return <h1>x</h1>; }\n`,
+  });
+  const sig = await npmProjectSignal(withoutAlias);
+  assert.equal(sig.isRealNpmProject, true);
+  assert.deepEqual(sig.beyondReactImports, ['@lib/format']);
+});
+await check('H3: npmProjectSignalExcludingPackageJson ignores package.json-exists', async () => {
+  const dir = await makeSession('disc-excl-pkg', {
+    'package.json': JSON.stringify({ name: 'disc-excl-pkg', private: true, version: '0.0.0', dependencies: {} }),
+    'src/App.tsx': SANDPACK_FILES['src/App.tsx'],
+  });
+  assert.equal((await npmProjectSignal(dir)).reason, 'package-json');
+  assert.deepEqual(await npmProjectSignalExcludingPackageJson(dir), { isRealNpmProject: false, reason: 'none', beyondReactImports: [] });
+  const withVite = await makeSession('disc-excl-vite', {
+    'package.json': JSON.stringify({ name: 'disc-excl-vite', private: true, version: '0.0.0', dependencies: {} }),
+    'vite.config.ts': `import { defineConfig } from 'vite';\nexport default defineConfig({});\n`,
+    'src/App.tsx': SANDPACK_FILES['src/App.tsx'],
+  });
+  assert.equal((await npmProjectSignalExcludingPackageJson(withVite)).reason, 'vite-config');
+});
+await check('M2: beyond-react import in the 51st code file IS seen (cap is 200)', async () => {
+  const files: Record<string, string> = {};
+  for (let n = 1; n <= 50; n++) {
+    files[`src/f${String(n).padStart(2, '0')}.ts`] = `export const f${n} = ${n};\n`;
+  }
+  files['src/z51.ts'] = `import axios from 'axios';\nexport const client = axios;\n`;
+  const dir = await makeSession('disc-51st-file', files);
+  const sig = await npmProjectSignal(dir);
+  assert.equal(sig.isRealNpmProject, true);
+  assert.deepEqual(sig.beyondReactImports, ['axios']);
+});
+await check('M2: beyond-react import in a .mjs file IS seen', async () => {
+  const dir = await makeSession('disc-mjs', {
+    'src/App.tsx': SANDPACK_FILES['src/App.tsx'],
+    'src/util.mjs': `import axios from 'axios';\nexport const client = axios;\n`,
+  });
+  const sig = await npmProjectSignal(dir);
+  assert.equal(sig.isRealNpmProject, true);
+  assert.deepEqual(sig.beyondReactImports, ['axios']);
+});
+await check('M2: beyond-react import in .cjs/.mts/.cts files IS seen', async () => {
+  for (const [name, ext] of [['cjs', '.cjs'], ['mts', '.mts'], ['cts', '.cts']] as const) {
+    const dir = await makeSession(`disc-${name}`, {
+      'src/App.tsx': SANDPACK_FILES['src/App.tsx'],
+      [`src/util${ext}`]: `import axios from 'axios';\nexport const client = axios;\n`,
+    });
+    assert.equal(await isRealNpmProject(dir), true, `${ext} import must discriminate`);
+  }
+});
+await check('L4: extractImportSpecifiers ignores comments and string literals', () => {
+  assert.deepEqual(extractImportSpecifiers(`// import axios from 'axios'\nimport React from 'react';\n`), ['react']);
+  assert.deepEqual(
+    extractImportSpecifiers(`/* import { x } from 'axios'; */\nconst s = "from 'axios'";\nimport { y } from 'lucide-react';\n`),
+    ['lucide-react'],
+  );
+  assert.deepEqual(
+    extractImportSpecifiers("const doc = `import axios from 'axios'`;\nimport axios from 'axios';\n"),
+    ['axios'],
+  );
+  assert.deepEqual(extractImportSpecifiers(`const load = async () => import('axios');\n`), ['axios']);
+  assert.deepEqual(extractImportSpecifiers(`const axios = require('axios');\n`), ['axios']);
+  assert.deepEqual(extractImportSpecifiers(`obj.import('not-a-spec');\nimport 'side-effect-pkg';\n`), ['side-effect-pkg']);
+});
+await check('L4: a comment containing from \'axios\' does NOT make a react-only session real-npm', async () => {
+  const dir = await makeSession('disc-comment-fp', {
+    'src/App.tsx': `import React from 'react';\n// TODO: switch to axios later — from 'axios'\nexport default function App() { return <h1>Shop</h1>; }\n`,
+  });
+  assert.equal(await isRealNpmProject(dir), false);
+});
+await check('L4: a string literal containing an import does NOT make a react-only session real-npm', async () => {
+  const dir = await makeSession('disc-string-fp', {
+    'src/App.tsx': `import React from 'react';\nconst example = "import axios from 'axios'";\nexport default function App() { void example; return <h1>Shop</h1>; }\n`,
+  });
+  assert.equal(await isRealNpmProject(dir), false);
+});
 
 // ---------------------------------------------------------------- B. Sandpack regression
 console.log('B — Sandpack regression (react imports only, no package.json):');
@@ -313,6 +412,22 @@ await check('ensureScaffoldForInstall on a real-npm session returns template', a
   const dir = await makeSession('npm-install-scaffold', NPM_FILES);
   assert.equal(await ensureScaffoldForInstall(dir, 'npm-install-scaffold'), 'template');
   assert.equal(await exists(path.join(dir, 'vite.config.ts')), true, 'template path creates the full bundle');
+});
+
+// ---------------------------------------------------------------- D. H1: verify_live_preview (4th gate site)
+console.log('D — H1: verify_live_preview on a Sandpack session (no package.json):');
+await check('verify_live_preview on a react-only Sandpack session does NOT report the no-package.json error', async () => {
+  await makeSession('sandpack-preview', SANDPACK_FILES);
+  const r = await tool('verify_live_preview', {}, { sessionId: 'sandpack-preview' });
+  assert.equal(r.isSandpackReact, true, `must stay on the Sandpack path, got: ${JSON.stringify(r)}`);
+  assert.equal(r.ok, true, `Sandpack preview must verify clean, got: ${JSON.stringify(r)}`);
+  assert.doesNotMatch(JSON.stringify(r.jsSyntaxErrors ?? []), /no package\.json/, 'must not report the no-package.json error');
+});
+await check('verify_live_preview on a real-npm session (beyond-react import, no package.json) DOES report it', async () => {
+  await makeSession('npm-preview', NPM_FILES);
+  const r = await tool('verify_live_preview', {}, { sessionId: 'npm-preview' });
+  assert.equal(r.ok, false, `real-npm preview must fail, got: ${JSON.stringify(r)}`);
+  assert.match(JSON.stringify(r.jsSyntaxErrors ?? []), /no package\.json/, 'must report the missing package.json');
 });
 
 summary();

@@ -43,6 +43,7 @@ const {
   ensureMinimalPackageJson,
   minimalPackageJson,
   isMinimalPackageJson,
+  isScriptOnlyStub,
   isInstallGrownStub,
   mergeTemplatePackageJson,
 } = await import('../ensureScaffold.ts');
@@ -205,6 +206,100 @@ try {
     assert.equal(await isInstallGrownStub(dir, readJson(path.join(dir, 'package.json')), 'grown-v1-lock'), true);
   });
 
+  // --- Audit fix L1: v2/v3 lockfile root is authoritative -----------------
+  await check('L1: lockfile packages[""] naming another session is NOT a grown stub even when top-level name/version match', async () => {
+    // Pre-fix the detector fell through to the top-level name/version
+    // after the root check failed, so this shape returned true.
+    const dir = makeSession('grown-l1-root', {
+      'package.json': JSON.stringify({ ...stubPkg('grown-l1-root'), dependencies: { 'is-odd': '^3.0.1' } }),
+      'package-lock.json': JSON.stringify({
+        name: 'grown-l1-root',
+        version: '0.0.0',
+        lockfileVersion: 3,
+        packages: { '': { name: 'someone-else', version: '0.0.0' } },
+      }),
+    });
+    assert.equal(await isInstallGrownStub(dir, readJson(path.join(dir, 'package.json')), 'grown-l1-root'), false);
+  });
+
+  // --- Audit fix M1(a): script-only stub ----------------------------------
+  await check('M1(a): stub + a non-build script is a script-only stub (isMinimal stays strict)', async () => {
+    const dir = makeSession('script-only-yes', {
+      'package.json': JSON.stringify({ ...stubPkg('script-only-yes'), scripts: { dev: 'vite' } }),
+      'src/App.tsx': "import isOdd from 'is-odd';\nexport default function App() { return <div>{String(isOdd(3))}</div>; }\n",
+    });
+    const pkg = readJson(path.join(dir, 'package.json'));
+    assert.equal(isMinimalPackageJson(pkg, 'script-only-yes'), false, 'the pure detector still rejects any script');
+    assert.equal(await isScriptOnlyStub(dir, pkg, 'script-only-yes'), true);
+  });
+
+  await check('M1(a): stub + a build script is NOT a script-only stub', async () => {
+    const dir = makeSession('script-only-build', {
+      'package.json': JSON.stringify({ ...stubPkg('script-only-build'), scripts: { build: 'vite build' } }),
+    });
+    assert.equal(await isScriptOnlyStub(dir, readJson(path.join(dir, 'package.json')), 'script-only-build'), false);
+  });
+
+  await check('M1(a): stub + a non-build script but a vite.config.ts on disk is NOT a script-only stub', async () => {
+    const dir = makeSession('script-only-viteconfig', {
+      'package.json': JSON.stringify({ ...stubPkg('script-only-viteconfig'), scripts: { dev: 'vite' } }),
+      'vite.config.ts': '// hand-written vite config\n',
+    });
+    assert.equal(await isScriptOnlyStub(dir, readJson(path.join(dir, 'package.json')), 'script-only-viteconfig'), false);
+  });
+
+  await check('M1(a): grown stub + a non-build script + matching lockfile IS a grown stub', async () => {
+    const dir = makeSession('grown-script-dev', {
+      'package.json': JSON.stringify({ ...stubPkg('grown-script-dev'), dependencies: { 'is-odd': '^3.0.1' }, scripts: { dev: 'vite' } }),
+      'package-lock.json': JSON.stringify({
+        name: 'grown-script-dev',
+        version: '0.0.0',
+        lockfileVersion: 3,
+        packages: { '': { name: 'grown-script-dev', version: '0.0.0', dependencies: { 'is-odd': '^3.0.1' } } },
+      }),
+    });
+    assert.equal(await isInstallGrownStub(dir, readJson(path.join(dir, 'package.json')), 'grown-script-dev'), true);
+  });
+
+  // --- Audit fix M1(b): grown stub without a lockfile ----------------------
+  await check('M1(b): grown stub with NO lockfile but the dep installed under node_modules IS a grown stub', async () => {
+    const dir = makeSession('grown-nolock-nm', {
+      'package.json': JSON.stringify({ ...stubPkg('grown-nolock-nm'), dependencies: { 'is-odd': '^3.0.1' } }),
+      'node_modules/is-odd/package.json': JSON.stringify({ name: 'is-odd', version: '3.0.1' }),
+    });
+    assert.equal(await isInstallGrownStub(dir, readJson(path.join(dir, 'package.json')), 'grown-nolock-nm'), true);
+  });
+
+  await check('M1(b): grown stub with NO lockfile and NO installed dep is still NOT a grown stub (hand-written)', async () => {
+    // Same shape as the pre-existing check above, but with the
+    // node_modules evidence absent the lockfile-less fallback must not
+    // fire — otherwise test-scaffold-generation test 5 would merge.
+    const dir = makeSession('grown-nolock-nonm', {
+      'package.json': JSON.stringify({ ...stubPkg('grown-nolock-nonm'), dependencies: { react: '^19.0.0' } }),
+    });
+    assert.equal(await isInstallGrownStub(dir, readJson(path.join(dir, 'package.json')), 'grown-nolock-nonm'), false);
+  });
+
+  // --- Audit fix M1(c): renamed stub stays unmerged (documented) ---------
+  await check('M1(c): renamed stub (name changed, deps + matching lockfile) is NOT a grown stub', async () => {
+    // The name conjunct is the only writer fingerprint: after a rename
+    // the file is indistinguishable from a hand-written package.json
+    // that was npm-installed, so it stays unmerged by design.
+    const dir = makeSession('renamed-stub', {
+      'package.json': JSON.stringify({ name: 'my-renamed-app', private: true, version: '0.0.0', dependencies: { 'is-odd': '^3.0.1' } }),
+      'package-lock.json': JSON.stringify({
+        name: 'my-renamed-app',
+        version: '0.0.0',
+        lockfileVersion: 3,
+        packages: { '': { name: 'my-renamed-app', version: '0.0.0', dependencies: { 'is-odd': '^3.0.1' } } },
+      }),
+      'src/App.tsx': "import isOdd from 'is-odd';\nexport default function App() { return <div>{String(isOdd(3))}</div>; }\n",
+    });
+    assert.equal(await isInstallGrownStub(dir, readJson(path.join(dir, 'package.json')), 'renamed-stub'), false);
+    const res = await ensureScaffold({ sessionDir: dir, sessionId: 'renamed-stub', planText: REACT_PLAN });
+    assert.deepEqual(res.created, [], 'a renamed stub must not gain the template bundle');
+  });
+
   // --- Merge rules (pure) -------------------------------------------------
   await check('mergeTemplatePackageJson: preserves installed deps, adds template fields only where absent', () => {
     const template = {
@@ -285,15 +380,19 @@ try {
 
   // --- (b) A real package.json is never upgraded ---------------------------
   await check('ensureScaffold merges the template into a devDeps-grown stub, preserving the installed devDep version', async () => {
+    // Audit fix H2: a stub merges only with an npm signal EXCLUDING
+    // package.json-exists, so this fixture's App.tsx imports is-odd
+    // (declared in dependencies) — a react-only App.tsx would no
+    // longer merge, and the stub would stay shadowed by design.
     const dir = makeSession('stub-dev-grown', {
-      'package.json': JSON.stringify({ ...stubPkg('stub-dev-grown'), devDependencies: { vite: '^5.0.0' } }),
+      'package.json': JSON.stringify({ ...stubPkg('stub-dev-grown'), dependencies: { 'is-odd': '^3.0.1' }, devDependencies: { vite: '^5.0.0' } }),
       'package-lock.json': JSON.stringify({
         name: 'stub-dev-grown',
         version: '0.0.0',
         lockfileVersion: 3,
-        packages: { '': { name: 'stub-dev-grown', version: '0.0.0', devDependencies: { vite: '^5.0.0' } } },
+        packages: { '': { name: 'stub-dev-grown', version: '0.0.0', dependencies: { 'is-odd': '^3.0.1' }, devDependencies: { vite: '^5.0.0' } } },
       }),
-      'src/App.tsx': 'export default function App() { return <div/>; }\n',
+      'src/App.tsx': "import isOdd from 'is-odd';\n\nexport default function App() { return <div>{isOdd(3) ? 'odd' : 'even'}</div>; }\n",
     });
     const res = await ensureScaffold({ sessionDir: dir, sessionId: 'stub-dev-grown', planText: REACT_PLAN });
     assert.equal(res.isReact, true);
@@ -304,6 +403,69 @@ try {
     assert.equal((pkg.devDependencies as Record<string, string>).vite, '^5.0.0', 'installed devDep version wins over the template');
     assert.ok((pkg.scripts as Record<string, string>).build, 'build script added by the merge');
     assert.ok((pkg.dependencies as Record<string, string>).react, 'template react dep added');
+  });
+
+  // --- Audit fix H2: a Sandpack install stub must NOT merge ---------------
+  await check('H2: Sandpack session + grown stub of an UNIMPORTED package -> ensureScaffold creates nothing, preview stays Sandpack', async () => {
+    // The install stub grew (is-odd declared + matching lockfile) but
+    // the code imports only react/react-dom, so there is no npm signal
+    // EXCLUDING package.json-exists. Pre-fix this merged the full
+    // template: the template tsconfig (strict:true) flipped Sandpack
+    // compile/lint to strict mode and the merged build script tripped
+    // VER-H1, abandoning Sandpack verification.
+    const sessionId = 'sandpack-unimported';
+    const dir = makeSession(sessionId, {
+      'package.json': JSON.stringify({ ...stubPkg(sessionId), dependencies: { 'is-odd': '^3.0.1' } }),
+      'package-lock.json': JSON.stringify({
+        name: sessionId,
+        version: '0.0.0',
+        lockfileVersion: 3,
+        packages: { '': { name: sessionId, version: '0.0.0', dependencies: { 'is-odd': '^3.0.1' } } },
+      }),
+      'src/App.tsx': "import React from 'react';\nexport default function App() { return <h1>Shop</h1>; }\n",
+      'src/main.tsx': "import React from 'react';\nimport { createRoot } from 'react-dom/client';\nimport App from './App';\ncreateRoot(document.getElementById('root')!).render(<App />);\n",
+      'src/index.css': 'h1 { color: navy; }\n',
+    });
+    const before = fs.readFileSync(path.join(dir, 'package.json'), 'utf-8');
+    const res = await ensureScaffold({ sessionDir: dir, sessionId, planText: REACT_PLAN });
+    assert.equal(res.isReact, true);
+    assert.deepEqual(res.created, [], 'no template file may be merged into a Sandpack install stub');
+    assert.equal(fs.readFileSync(path.join(dir, 'package.json'), 'utf-8'), before, 'stub package.json must be byte-identical');
+    assert.equal(fs.existsSync(path.join(dir, 'vite.config.ts')), false, 'no vite.config.ts may appear');
+    assert.equal(fs.existsSync(path.join(dir, 'tsconfig.json')), false, 'no tsconfig.json may appear');
+    const preview = await executeServerTool('verify_live_preview', {}, undefined, { sessionId }) as Record<string, unknown>;
+    assert.equal(preview.isSandpackReact, true, `preview must stay on the Sandpack path, got ${JSON.stringify(preview)}`);
+    assert.equal(preview.ok, true, `Sandpack preview must verify clean, got ${JSON.stringify(preview)}`);
+    assert.doesNotMatch(JSON.stringify(preview.jsSyntaxErrors ?? []), /no package\.json/, 'preview must not report the no-package.json error');
+  });
+
+  // --- Audit fix M1(a)/(b) at the ensureScaffold level --------------------
+  await check('M1(a): ensureScaffold merges a script-only stub (existing dev script wins, build added)', async () => {
+    const dir = makeSession('stub-script-merge', {
+      'package.json': JSON.stringify({ ...stubPkg('stub-script-merge'), scripts: { dev: 'vite --port 4000' } }),
+      'src/App.tsx': "import isOdd from 'is-odd';\n\nexport default function App() { return <div>{String(isOdd(3))}</div>; }\n",
+    });
+    const res = await ensureScaffold({ sessionDir: dir, sessionId: 'stub-script-merge', planText: REACT_PLAN });
+    assert.ok(res.created.includes('package.json'), 'script-only stub package.json must be merged');
+    assert.ok(res.created.includes('vite.config.ts'), 'vite.config.ts must now exist');
+    assert.ok(res.created.includes('tsconfig.json'), 'tsconfig.json must now exist');
+    const pkg = readJson(path.join(dir, 'package.json'));
+    assert.equal((pkg.scripts as Record<string, string>).dev, 'vite --port 4000', 'existing dev script wins per-key');
+    assert.ok((pkg.scripts as Record<string, string>).build, 'build script added by the merge');
+  });
+
+  await check('M1(b): ensureScaffold merges a lockfile-less grown stub when the dep is installed under node_modules', async () => {
+    const dir = makeSession('stub-nolock-merge', {
+      'package.json': JSON.stringify({ ...stubPkg('stub-nolock-merge'), dependencies: { 'is-odd': '^3.0.1' } }),
+      'node_modules/is-odd/package.json': JSON.stringify({ name: 'is-odd', version: '3.0.1' }),
+      'src/App.tsx': "import isOdd from 'is-odd';\n\nexport default function App() { return <div>{String(isOdd(3))}</div>; }\n",
+    });
+    const res = await ensureScaffold({ sessionDir: dir, sessionId: 'stub-nolock-merge', planText: REACT_PLAN });
+    assert.ok(res.created.includes('package.json'), 'lockfile-less grown stub package.json must be merged');
+    assert.ok(res.created.includes('vite.config.ts'), 'vite.config.ts must now exist');
+    assert.ok(res.created.includes('tsconfig.json'), 'tsconfig.json must now exist');
+    const pkg = readJson(path.join(dir, 'package.json'));
+    assert.equal((pkg.dependencies as Record<string, string>)['is-odd'], '^3.0.1', 'installed dep preserved by the merge');
   });
 
   await check('ensureScaffold never upgrades a real package.json with deps + scripts', async () => {
