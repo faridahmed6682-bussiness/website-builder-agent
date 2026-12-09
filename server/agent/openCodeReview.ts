@@ -4,14 +4,24 @@
 // (Alibaba's project — identified by that URL and licence, not by name
 // alone; there are unrelated projects with similar names.)
 //
-// Delegation mode: OCR controls file selection, bundling and rule matching
-// (`ocr delegate preview` + `ocr delegate rule <files...>`); the site's own
-// agent does the review judgement with its existing free models (Gemini /
-// OpenRouter free). No separate LLM configuration or API key is needed in
-// OCR, and no paid endpoint is ever pointed at. OCR is a SECOND reviewer
-// alongside the existing reviewer pass — never a replacement — and it is
-// not a SAST scanner, so the separate security scan (security-audit skill)
-// stays in place.
+// DEAD CODE — DO NOT RE-WIRE. OCR delegation was REMOVED from the
+// product (R1 H4): no production caller exists, the routing matrix no
+// longer directs the model to the open-code-review-delegate skill, and
+// that skill says NOT AVAILABLE. This module is kept ONLY because
+// scripts/ocr-delegation-proof.mts pins its delegation commands and
+// version floor (a regression guard that the removal stays complete);
+// nothing in production imports or calls it, and `ocrReviewBriefSection`
+// is never appended to any reviewer-pass brief. If delegation is ever
+// reconsidered, re-derive it from the R1 H4 decision — do not simply
+// re-wire this module believing it is the live review path.
+//
+// What the module did, for the record: OCR controlled file selection,
+// bundling and rule matching (`ocr delegate preview` + `ocr delegate
+// rule <files...>`); the site's own agent did the review judgement with
+// its existing free models (Gemini / OpenRouter free). No separate LLM
+// configuration or API key is needed in OCR, and no paid endpoint is
+// ever pointed at. It was never a SAST scanner, so the separate
+// security scan (security-audit skill) stays in place.
 //
 // The CLI is a Go binary and may be absent. Every function here degrades
 // gracefully: binary missing, version too old, or a failing delegate
@@ -121,6 +131,11 @@ export interface OcrDelegationResult {
   note: string;
 }
 
+/** A line in `ocr delegate preview` output counts as a file only with a
+ * path separator or a known source-file extension — so a version-like
+ * line ("1.11.1") is not mistaken for a selected file. */
+const DELEGATE_FILE_EXT_RE = /\.(tsx?|jsx?|mts|cts|js|css|scss|html|json|md|py|go|java|kt|kts|rs|c|cc|cpp|h|hpp|vue|svelte|yaml|yml|toml|xml|sh)$/i;
+
 function parseDelegateFiles(stdout: string): string[] {
   const trimmed = stdout.trim();
   if (!trimmed) return [];
@@ -138,10 +153,15 @@ function parseDelegateFiles(stdout: string): string[] {
     // Not JSON — fall through to line parsing.
   }
   // Line-based fallback: keep lines that look like repo file paths.
+  // L2 quirk (slice 11): the old test was "contains / or ." — a bare
+  // version-like line in non-JSON preview output (e.g. "1.11.1") counted
+  // as a file and was passed to `ocr delegate rule`, which then failed
+  // and returned the bogus entry with empty rules. A line now counts
+  // only with a real path separator or a known source-file extension.
   return trimmed
     .split('\n')
     .map((l) => l.trim().replace(/^[*-]\s+/, ''))
-    .filter((l) => l.length > 0 && !/\s/.test(l) && (l.includes('/') || l.includes('.')));
+    .filter((l) => l.length > 0 && !/\s/.test(l) && (l.includes('/') || DELEGATE_FILE_EXT_RE.test(l)));
 }
 
 /**
@@ -228,6 +248,10 @@ export async function runOcrDelegation(opts: { cwd: string }): Promise<OcrDelega
 /**
  * Short section appended to the reviewer-pass brief when delegation ran.
  * Empty when OCR was unavailable — the brief is unchanged then.
+ * DEAD CODE (L2, slice 11): delegation was removed (R1 H4) and no
+ * production caller ever calls this — kept only so the pinned proof
+ * script (scripts/ocr-delegation-proof.mts) can assert the removal
+ * stays complete. Do not re-wire it into the reviewer brief.
  */
 export function ocrReviewBriefSection(result: OcrDelegationResult): string {
   if (!result.available || result.files.length === 0) return '';

@@ -9732,8 +9732,17 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
   if (imageBase64 && (!isConversationalPrompt || asksAboutImage(initialLastMessage))) {
     try {
       sendEvent({ type: 'action', action: '🖼️ Image received — describing the design...' });
-      const { brief, model, usage: visionUsage } = await describeImage(imageBase64, imageMime || 'image/jpeg');
-      lastMessage += `\n\n[IMAGE DESIGN BRIEF — the user uploaded a design image. Build a site matching this design:\n${brief}]`;
+      // H1 (slice 11, A20 M16): the casual branch (a conversational turn
+      // that only asks about the image — "what's in this image?") must
+      // take the cheap browser-vision path, not the Hydrogen build-brief
+      // chain: pass forBuild: false, and label the appended text as a
+      // description, not a build brief — the casual turn is told to
+      // ANSWER about the image, not to build a site from it. Build
+      // turns keep the planning chain and the build-brief label.
+      const { brief, model, usage: visionUsage } = await describeImage(imageBase64, imageMime || 'image/jpeg', { forBuild: !isConversationalPrompt });
+      lastMessage += isConversationalPrompt
+        ? `\n\n[IMAGE DESCRIPTION — the user uploaded an image and asked about it:\n${brief}]`
+        : `\n\n[IMAGE DESIGN BRIEF — the user uploaded a design image. Build a site matching this design:\n${brief}]`;
       addLlmStep(usageLedger, { kind: 'vision', agent: 'vision', model, tier: costTierOfModel(model), promptTokens: visionUsage?.prompt_tokens ?? 1000, completionTokens: visionUsage?.completion_tokens ?? estimateTokens(brief), estimated: !visionUsage, note: visionUsage ? 'vision description (provider-reported)' : 'vision description (image tokens estimated)' });
     } catch (err: unknown) {
       sendEvent({ type: 'action', action: `⚠️ Could not describe the uploaded image (${scrubKeyMaterial(errMsgText(err, 'Unknown error')).slice(0, 120)}). Building from your text instead.` });

@@ -47,6 +47,12 @@ export async function describeImage(
   mime = 'image/jpeg',
   opts: { forBuild?: boolean } = {},
 ): Promise<ImageBrief> {
+  // L1 (slice 11): an empty image used to be sent text-only (chatOnce
+  // attaches the image only when imageBase64 is truthy) and the model
+  // could then hallucinate a brief from the "describe this image"
+  // prompt alone. Fail fast instead — the contract is "throws when no
+  // model answers", and no image means no answer is possible.
+  if (!imageBase64 || !imageBase64.trim()) throw new Error('No image provided to describe.');
   const forBuild = opts.forBuild !== false;
   const visionPref = getPreferredModelForTask('vision');
   const baseChain = forBuild ? planningChain() : browserVisionChain();
@@ -129,16 +135,21 @@ export function isVisionRefusal(text: string): boolean {
 
 /** Browser-accuracy (Item 3) — is this URL / page text a sign-in page?
  * URL markers (/login, /signin, /auth, /account, /oauth) or visible-text
- * markers (sign in / log in / password / "continue with"). Used to
- * route login pages to the text-first path (describe from the live tab's
- * DOM text) instead of sending a screenshot to Gemini at all.
- * Description only — no caller of this ever reads, types, or submits
- * credentials; login pages are describe-only. */
-const LOGIN_URL_RE = /\/(login|log-in|sign-?in|signin|auth|oauth|account|session|signup|sign-up|register|challenge|otp|verify|verification|reset-password|forgot-password)\b/i;
+ * markers (sign in / log in / "continue with"). Used to route login
+ * pages to the text-first path (describe from the live tab's DOM text)
+ * instead of sending a screenshot to Gemini at all.
+ * L3 (slice 11): `session` is NOT a login marker — it matched
+ * non-login paths such as /sessions/keynote — and a bare `password`
+ * mention is not one either (a blog post about password managers, a
+ * help article): `password` counts only inside a real login marker
+ * ("forgot your password", "sign in with your password"), which the
+ * markers below already cover. Description only — no caller of this
+ * ever reads, types, or submits credentials; login pages are
+ * describe-only. */
+const LOGIN_URL_RE = /\/(login|log-in|sign-?in|signin|auth|oauth|account|signup|sign-up|register|challenge|otp|verify|verification|reset-password|forgot-password)\b/i;
 const LOGIN_TEXT_RES = [
   /\bsign in\b/i,
   /\blog ?in\b/i,
-  /\bpassword\b/i,
   /continue with (google|facebook|apple|github|email)/i,
   /forgot (your )?password/i,
   // BRW-M6: sign-up / challenge / OTP pages are login pages too.
@@ -262,6 +273,17 @@ Start your reply with exactly PASS if there are no defects. Otherwise start with
  * Exported for tests. */
 const VISUAL_QA_DEFECT_RE = /\b(clipped|clip|overlap(?:s|ping|ped)?|broken|cut off|cutoff|unreadable|misalign\w*|overflow\w*|defect\w*|issue\w*|problem\w*|blank|missing|cropped|scroll\w*|hidden|truncated|distorted|garbled|not visible|invisible)\b/i;
 
+// M1 (slice 11): a defect word NEGATED by the verdict itself is not a
+// defect — "PASS, no issues found" and "PASS — page scrolls smoothly"
+// used to fail because VISUAL_QA_DEFECT_RE matched `issues` / `scrolls`
+// in the caveat. Strip negated defect mentions ("no/without/zero/none/
+// not + defect word", e.g. "no defects", "not clipped") and praised
+// scrolling ("scrolls smoothly") before the defect test. A real defect
+// named alongside a negation ("no issues, but the footer is clipped")
+// still fails: only the negated span is removed.
+const NEGATED_DEFECT_RE = /\b(no|without|zero|none|not)\b[^,.;]{0,40}?\b(defect\w*|issue\w*|problem\w*|clipped|clip|overlap\w*|broken|overflow\w*|scroll\w*|missing|blank|hidden|truncated|distorted|garbled|unreadable|misalign\w*|cropped|cut\s*off|cutoff)\b/gi;
+const PRAISED_SCROLL_RE = /\b(scroll\w*|overflow\w*)\s+(smoothly|fine|well|correctly|normally|as expected)\b/gi;
+
 export function parseVisualQAVerdict(raw: string): { passed: boolean; findings: string } {
   const text = (raw || '').trim();
   if (!text) return { passed: false, findings: 'empty verdict' };
@@ -272,7 +294,8 @@ export function parseVisualQAVerdict(raw: string): { passed: boolean; findings: 
     // Substantive text after a PASS prefix: fail when it names a
     // defect ("PASS, but the footer text is clipped"), otherwise a
     // clean pass with a harmless caveat.
-    if (VISUAL_QA_DEFECT_RE.test(rest)) return { passed: false, findings: rest };
+    const cleaned = rest.replace(NEGATED_DEFECT_RE, '').replace(PRAISED_SCROLL_RE, '');
+    if (VISUAL_QA_DEFECT_RE.test(cleaned)) return { passed: false, findings: rest };
     return { passed: true, findings: '' };
   }
   const findings = text.replace(/^ISSUES:\s*/i, '').trim() || text;

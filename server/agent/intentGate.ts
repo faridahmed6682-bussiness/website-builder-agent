@@ -149,7 +149,16 @@ const CASUAL_QUESTION_RE =
 
 const CONFIRM_RE = /^(yes|yeah|yep|sure|go ahead|continue|proceed|resume|retry|try again|finish it|do it|ok|okay|হ্যাঁ|হ্যা|হুম|ঠিক আছে|এগিয়ে যাও|করো|চালিয়ে যাও|আবার চেষ্টা করো|পরের ধাপ করো|বাকি কাজ করো|বাকিগুলো করো|হ্যাঁ করো)[!?.।\s]*$/i;
 
-const URL_OR_CODE_RE = /https?:\/\/|```|[a-z0-9_-]+\.(tsx?|jsx?|html|css|json|py|md)\b|[/\\][\w.-]+/i;
+// M2 (slice 11): the old bare-slash alternative `[/\\][\w.-]+` matched
+// any "/" followed by word characters — "and/or", "yes/no", "50/50",
+// "12/25", "A/B testing" all routed to the full agent loop as file
+// paths. A slash now counts only as a real path: two or more
+// slash-separated segments ("src/components/Button", "/usr/local/bin",
+// "C:\Users\me\doc.txt") or a bare domain with a path
+// ("example.com/page"). Single-slash casual phrasing no longer matches;
+// single-segment files ("src/index.ts") are already caught by the
+// filename-extension alternative.
+const URL_OR_CODE_RE = /https?:\/\/|```|[a-z0-9_-]+\.(tsx?|jsx?|html|css|json|py|md)\b|\b[\w-]+(?:\.[\w-]+)+[/\\][\w./-]*|(?:[/\\][\w.-]+){2,}/i;
 
 export type HistoryTurn = { role?: string; parts?: Array<{ text?: string } | string>; text?: string; content?: string };
 
@@ -218,7 +227,15 @@ function historyEndsWithQuestion(h: HistoryTurn[]): boolean {
 // non-Bengali letters), never as bare substrings — "আজব" is not "আজ",
 // "বাদাম" is not "দাম", "এখনও" is not "এখন", "খবরদার" is not "খবর".
 const CURRENT_TIME_EN_RE =
-  /\b(today|now|latest|current|tonight|tomorrow|yesterday|live|update|updates|updated|this week|this month)\b/i;
+  /\b(today|now|latest|current|tonight|tomorrow|yesterday|update|updates|updated|this week|this month)\b/i;
+// M3 (slice 11): bare `live` was a time word here, but it is also a
+// verb — "where do you live?" / "I live in Dhaka" routed to the agent
+// loop as time-sensitive. `live` is a recency signal only next to a
+// live-content noun ("live score / update / news / stream", "going
+// live", or the noun-then-live shape "is the match live?"). Bare
+// `live` no longer fires; the collocation below replaces it.
+const LIVE_RECENCY_RE =
+  /\blive\s+(score|scores|update|updates|news|weather|price|prices|result|results|stock|stocks|stream|coverage|feed|broadcast|blog|match|game)\b|\bgoing\s+live\b|\b(score|scores|match|game|stream|news|weather|price|prices|result|results|stock|stocks|update|updates)\b[^.?!]{0,30}?\blive\b/i;
 const CURRENT_TIME_BN = new Set([
   'আজ', 'আজকের', 'এখন', 'এখনকার', 'সর্বশেষ', 'বর্তমান', 'আগামীকাল', 'আগামীকালের', 'গতকাল', 'গতকালের', 'লাইভ', 'আপডেট',
 ]);
@@ -305,8 +322,12 @@ function bengaliTokens(text: string): string[] {
  */
 export function isCurrentQuestion(prompt: string): boolean {
   const bn = bengaliTokens(prompt);
-  const hasOtherTimeWord = /\b(today|now|latest|current|tonight|tomorrow|yesterday|live|this week|this month)\b/i.test(prompt);
+  const hasOtherTimeWord = /\b(today|now|latest|current|tonight|tomorrow|yesterday|this week|this month)\b/i.test(prompt);
   if (hasOtherTimeWord) return true;
+  // M3 (slice 11): `live` as a recency signal only in the collocation
+  // above — "live score" stays time-sensitive, "where do you live?"
+  // does not.
+  if (LIVE_RECENCY_RE.test(prompt)) return true;
   // R4 M2: Bengali time tokens — but a bare আপডেট in a Bengali
   // pure-definition question ("আপডেট মানে কি", "আপডেট কি") is the
   // TOPIC, not a recency signal, mirroring the English R3 M1
