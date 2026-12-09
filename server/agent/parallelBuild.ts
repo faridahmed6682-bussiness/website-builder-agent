@@ -85,6 +85,11 @@ export function parallelCoderMaxTokensForPart(fileCount: number): number {
 }
 /** Per-worker call timeout — inside chatOnce's 5s..120s clamp. */
 export const PARALLEL_CODER_TIMEOUT_MS = 90000;
+/** H1: view_file caps a read with no range args at 160 lines, so the
+ * merge-path Aider read passes an explicit EndLine past any real file —
+ * an EndLine arg disables the cap entirely (geminiService.ts), and the
+ * stripper tolerates the trailer if a capped read ever slips through. */
+const AIDER_MERGE_VIEW_END_LINE = 1000000;
 
 /** Architecture for one build (M31): the plan's ARCHITECTURE: section —
  * design tokens, file specs, verification criteria — not a blind
@@ -1621,7 +1626,7 @@ export async function runParallelCoders(opts: {
             try {
               const viewed = await executeServerTool(
                 'view_file',
-                { AbsolutePath: sessionTargetFile(f) },
+                { AbsolutePath: sessionTargetFile(f), EndLine: AIDER_MERGE_VIEW_END_LINE },
                 (a) => opts.sendEvent?.({ type: 'action', action: a }),
                 opts.execCtx,
               );

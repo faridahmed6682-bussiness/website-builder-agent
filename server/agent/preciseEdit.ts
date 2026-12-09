@@ -29,6 +29,7 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { canonicalInside } from './pathSafety.ts';
 import type {
   ClassDeclaration,
   EnumDeclaration,
@@ -96,15 +97,18 @@ interface AstGrepJsonMatch {
   lines?: unknown;
 }
 
-/** True when the ast-grep binary answers `--version`. Cached per process. */
-let astGrepAvailableCache: boolean | null = null;
+/** True when the ast-grep binary answers `--version`. Only a `true`
+ * result is cached per process (L3): a cached `false` would keep
+ * reporting unavailable forever if the binary is installed after
+ * process start, so a failed probe is retried on the next call. */
+let astGrepAvailableCache = false;
 export async function isAstGrepAvailable(): Promise<boolean> {
-  if (astGrepAvailableCache !== null) return astGrepAvailableCache;
+  if (astGrepAvailableCache) return true;
   try {
     await execFilePromise(AST_GREP_BIN, ['--version'], { timeout: 10000 });
     astGrepAvailableCache = true;
   } catch {
-    astGrepAvailableCache = false;
+    // Not cached — a later install is picked up without a restart.
   }
   return astGrepAvailableCache;
 }
@@ -128,16 +132,24 @@ function astGrepArgs(
   return args;
 }
 
-function parseAstGrepJson(stdout: string): AstGrepMatch[] {
+/**
+ * Parse ast-grep `--json` output. `malformed` is true when the output
+ * is present but is not parseable JSON (or not an array) — the caller
+ * reports that as a skipped search instead of silently returning zero
+ * matches (L2), so a format drift in the binary can never look like
+ * "pattern genuinely matched nothing". Empty output is zero matches,
+ * not malformed: ast-grep prints nothing when nothing matches.
+ */
+function parseAstGrepJson(stdout: string): { matches: AstGrepMatch[]; malformed: boolean } {
   const trimmed = stdout.trim();
-  if (!trimmed) return [];
+  if (!trimmed) return { matches: [], malformed: false };
   let parsed: unknown;
   try {
     parsed = JSON.parse(trimmed) as unknown;
   } catch {
-    return [];
+    return { matches: [], malformed: true };
   }
-  if (!Array.isArray(parsed)) return [];
+  if (!Array.isArray(parsed)) return { matches: [], malformed: true };
   const out: AstGrepMatch[] = [];
   for (const raw of parsed as unknown[]) {
     if (typeof raw !== 'object' || raw === null) continue;
@@ -154,7 +166,7 @@ function parseAstGrepJson(stdout: string): AstGrepMatch[] {
       lineText: typeof item.lines === 'string' ? item.lines : '',
     });
   }
-  return out;
+  return { matches: out, malformed: false };
 }
 
 /**
@@ -168,13 +180,18 @@ export async function runAstGrepSearch(opts: {
   lang?: string;
   target: string;
   cwd: string;
+  /** Cap on returned matches (default 100). The rewrite path passes
+   * Infinity so its changed-files list is complete (L1). */
+  maxMatches?: number;
 }): Promise<AstGrepSearchResult> {
   const pattern = opts.pattern.trim();
   if (!pattern) {
     return { available: true, pattern: opts.pattern, count: 0, matches: [], skipped: true, reason: 'Pattern is required.' };
   }
   const targetAbs = path.resolve(opts.cwd, opts.target);
-  if (!isPathInsideDir(opts.cwd, targetAbs)) {
+  // M2: canonical, not lexical — a symlinked target escaping the root
+  // must be refused even when the lexical path looks inside it.
+  if (!canonicalInside(opts.cwd, targetAbs)) {
     return { available: true, pattern, count: 0, matches: [], skipped: true, reason: 'Search path is outside the working directory.' };
   }
   let stdout: string;
@@ -197,8 +214,12 @@ export async function runAstGrepSearch(opts: {
     }
     return { available: true, pattern, count: 0, matches: [], skipped: true, reason: `ast-grep failed: ${capText(errText(err), 300)}` };
   }
-  const matches = parseAstGrepJson(stdout);
-  return { available: true, pattern, count: matches.length, matches: matches.slice(0, 100) };
+  const { matches, malformed } = parseAstGrepJson(stdout);
+  if (malformed) {
+    return { available: true, pattern, count: 0, matches: [], skipped: true, reason: 'ast-grep returned output that could not be parsed as JSON — the search was not performed (format drift in the binary?). Use grep_search for a text search instead.' };
+  }
+  const maxMatches = opts.maxMatches ?? 100;
+  return { available: true, pattern, count: matches.length, matches: matches.slice(0, maxMatches) };
 }
 
 export interface AstGrepRewriteResult {
@@ -229,7 +250,10 @@ export async function runAstGrepRewrite(opts: {
   if (!pattern || !rewrite) {
     return { available: true, pattern, rewrite, applied: 0, changedFiles: [], skipped: true, reason: 'Pattern and Rewrite are both required.' };
   }
-  const before = await runAstGrepSearch({ pattern, lang: opts.lang, target: opts.target, cwd: opts.cwd });
+  // L1: the pre-rewrite search is uncapped, so `changedFiles` below
+  // lists every file that matched — the tool-facing search still caps
+  // its own `matches` at 100, but this internal call must not.
+  const before = await runAstGrepSearch({ pattern, lang: opts.lang, target: opts.target, cwd: opts.cwd, maxMatches: Number.POSITIVE_INFINITY });
   if (!before.available || before.skipped) {
     return { available: before.available, pattern, rewrite, applied: 0, changedFiles: [], skipped: true, reason: before.reason };
   }
@@ -237,7 +261,9 @@ export async function runAstGrepRewrite(opts: {
     return { available: true, pattern, rewrite, applied: 0, changedFiles: [] };
   }
   const targetAbs = path.resolve(opts.cwd, opts.target);
-  if (!isPathInsideDir(opts.cwd, targetAbs)) {
+  // M2: canonical, not lexical — a symlinked directory target escaping
+  // the root must be refused before any file is rewritten through it.
+  if (!canonicalInside(opts.cwd, targetAbs)) {
     return { available: true, pattern, rewrite, applied: 0, changedFiles: [], skipped: true, reason: 'Rewrite path is outside the working directory.' };
   }
   let stderr = '';
@@ -275,12 +301,18 @@ export async function runAstGrepRewrite(opts: {
 type TsMorphModule = typeof import('ts-morph');
 
 let tsMorphPromise: Promise<TsMorphModule | null> | null = null;
-/** Dynamic import only — ts-morph is never loaded until a tool needs it. */
+/** Dynamic import only — ts-morph is never loaded until a tool needs it.
+ * L3: a failed import is NOT cached — the promise is cleared so a
+ * later call retries (ts-morph may become loadable after process
+ * start); only a successful import is kept. */
 function loadTsMorph(): Promise<TsMorphModule | null> {
   if (!tsMorphPromise) {
     tsMorphPromise = import('ts-morph').then(
       (mod) => mod,
-      () => null,
+      () => {
+        tsMorphPromise = null;
+        return null;
+      },
     );
   }
   return tsMorphPromise;
@@ -311,12 +343,41 @@ async function findTsConfig(startDir: string, rootDir: string): Promise<string |
 interface LoadedProject {
   project: TsMorphProject;
   scopeDir: string;
+  /** M3: true when the no-tsconfig fallback could only scope to the
+   * target file's own directory (no session project dir — rootDir is
+   * the process cwd). Callers surface this in the result note so a
+   * rename/move never reports success while references elsewhere
+   * were never considered. */
+  scopeNarrowed: boolean;
+}
+
+/** M5: refuse when the loaded program contains any source file
+ * outside rootDir — project.save() would otherwise write it. The
+ * tsconfig branch pulls files in via `include` / references; the
+ * no-tsconfig branch can pull one in through a symlinked file inside
+ * the scope. Throws; callers turn it into success:false. */
+function assertProgramInsideRoot(project: TsMorphProject, rootDir: string, tsConfig?: string): void {
+  const outside = project
+    .getSourceFiles()
+    .map((sf) => sf.getFilePath())
+    .filter((p) => !canonicalInside(rootDir, p));
+  if (outside.length === 0) return;
+  const shown = outside.slice(0, 3).join(', ');
+  const extra = outside.length > 3 ? ` (+${String(outside.length - 3)} more)` : '';
+  const via = tsConfig ? `tsconfig ${path.relative(rootDir, tsConfig)} pulls in files` : 'the loaded program contains files';
+  throw new Error(`${via} outside the working directory (${shown}${extra}) — refusing to rename/move rather than write outside it.`);
 }
 
 /**
  * Load a ts-morph Project scoped to the changed package: the nearest
  * tsconfig when one exists, else the file's directory subtree (never the
  * whole workspace — that would load thousands of files for one rename).
+ *
+ * M5: a tsconfig whose program reaches outside rootDir (an `include` of
+ * `../shared`, a referenced project, …) is refused — project.save()
+ * would otherwise write files outside the working directory. The
+ * no-tsconfig branch gets the same guard for a symlinked file inside
+ * the scope pointing outside.
  */
 async function loadProject(
   tsMorph: TsMorphModule,
@@ -330,12 +391,15 @@ async function loadProject(
       tsConfigFilePath: tsConfig,
       skipAddingFilesFromTsConfig: false,
     });
-    return { project, scopeDir: path.dirname(tsConfig) };
+    assertProgramInsideRoot(project, rootDir, tsConfig);
+    return { project, scopeDir: path.dirname(tsConfig), scopeNarrowed: false };
   }
-  // No tsconfig: scope to the file's own directory subtree. The rename /
-  // move still updates every reference inside that package; references
-  // from outside the scope are reported, not silently missed — see below.
-  const scopeDir = isPathInsideDir(rootDir, fileDir) && path.resolve(rootDir) !== path.resolve(process.cwd())
+  // No tsconfig: scope to the file's own directory subtree when there
+  // is no session project dir (rootDir is the process cwd) — the rename
+  // / move still updates every reference inside that package, and the
+  // narrowing is reported in the result note (M3), not silently missed.
+  const scopeNarrowed = path.resolve(rootDir) === path.resolve(process.cwd());
+  const scopeDir = isPathInsideDir(rootDir, fileDir) && !scopeNarrowed
     ? path.resolve(rootDir)
     : fileDir;
   const project = new tsMorph.Project({
@@ -349,7 +413,10 @@ async function loadProject(
     skipAddingFilesFromTsConfig: true,
   });
   project.addSourceFilesAtPaths(`${scopeDir}/**/*.{ts,tsx,js,jsx,mts,cts,mjs,cjs}`);
-  return { project, scopeDir };
+  // Same guard as the tsconfig branch: a symlinked file inside the
+  // scope pointing outside must not be written by project.save().
+  assertProgramInsideRoot(project, rootDir);
+  return { project, scopeDir, scopeNarrowed };
 }
 
 function snapshotContents(project: TsMorphProject): Map<string, string> {
@@ -440,7 +507,9 @@ export async function renameSymbol(opts: {
     return { success: false, error: 'Symbol and NewName are identical — nothing to rename.' };
   }
   const fileAbs = path.resolve(opts.rootDir, opts.file);
-  if (!isPathInsideDir(opts.rootDir, fileAbs)) {
+  // M2: canonical, not lexical — a symlinked file escaping the root
+  // must be refused even when the lexical path looks inside it.
+  if (!canonicalInside(opts.rootDir, fileAbs)) {
     return { success: false, error: 'File is outside the working directory.' };
   }
   if (!TS_SOURCE_EXTS.has(path.extname(fileAbs).toLowerCase())) {
@@ -451,7 +520,7 @@ export async function renameSymbol(opts: {
     return { success: false, error: `ts-morph could not be loaded on this host (${TS_MORPH_TIMEOUT_NOTE}). No files were changed — use ast_grep_rewrite for a syntax-only rename instead.` };
   }
   try {
-    const { project } = await loadProject(tsMorph, fileAbs, opts.rootDir);
+    const { project, scopeDir, scopeNarrowed } = await loadProject(tsMorph, fileAbs, opts.rootDir);
     const sf = project.getSourceFile(fileAbs);
     if (!sf) {
       return { success: false, error: `File ${opts.file} is not part of the loaded TypeScript program (it may be excluded by tsconfig).` };
@@ -465,13 +534,19 @@ export async function renameSymbol(opts: {
     target.rename(newName);
     await project.save();
     const changed = changedFilesSince(project, before);
+    // M3: when the scope was narrowed (no tsconfig, no session dir),
+    // say so — references outside the file's directory were never
+    // considered, and success must not imply otherwise.
+    const scopeNote = scopeNarrowed
+      ? ` Scope: no tsconfig found and no session project directory, so the rename covered only ${path.relative(opts.rootDir, scopeDir) || '.'} — references in other directories were not checked or updated.`
+      : '';
     return {
       success: true,
       symbol,
       newName,
       referencesRenamed: references,
       changedFiles: changed.map((f) => path.relative(opts.rootDir, f).replace(/\\/g, '/')),
-      note: TS_MORPH_TIMEOUT_NOTE,
+      note: `${TS_MORPH_TIMEOUT_NOTE}${scopeNote}`,
     };
   } catch (err: unknown) {
     return { success: false, error: `rename failed: ${capText(errText(err), 500)}` };
@@ -499,7 +574,10 @@ export async function moveTsFile(opts: {
 }): Promise<MoveTsFileResult> {
   const fromAbs = path.resolve(opts.rootDir, opts.from);
   const toAbs = path.resolve(opts.rootDir, opts.to);
-  if (!isPathInsideDir(opts.rootDir, fromAbs) || !isPathInsideDir(opts.rootDir, toAbs)) {
+  // M2: canonical, not lexical — a symlinked source or destination
+  // escaping the root must be refused even when the lexical path
+  // looks inside it.
+  if (!canonicalInside(opts.rootDir, fromAbs) || !canonicalInside(opts.rootDir, toAbs)) {
     return { success: false, error: 'Source and destination must both stay inside the working directory.' };
   }
   if (fromAbs === toAbs) {
@@ -519,7 +597,7 @@ export async function moveTsFile(opts: {
     return { success: false, error: `ts-morph could not be loaded on this host (${TS_MORPH_TIMEOUT_NOTE}). No files were changed — use the \`move\` tool for a plain move (it does not update imports).` };
   }
   try {
-    const { project } = await loadProject(tsMorph, fromAbs, opts.rootDir);
+    const { project, scopeDir, scopeNarrowed } = await loadProject(tsMorph, fromAbs, opts.rootDir);
     const sf = project.getSourceFile(fromAbs);
     if (!sf) {
       return { success: false, error: `File ${opts.from} is not part of the loaded TypeScript program (it may be excluded by tsconfig).` };
@@ -529,12 +607,16 @@ export async function moveTsFile(opts: {
     sf.move(toAbs);
     await project.save();
     const changed = changedFilesSince(project, before, fromAbs, toAbs);
+    // M3: same scope-narrowing disclosure as renameSymbol.
+    const scopeNote = scopeNarrowed
+      ? ` Scope: no tsconfig found and no session project directory, so the move covered only ${path.relative(opts.rootDir, scopeDir) || '.'} — imports in other directories were not checked or updated.`
+      : '';
     return {
       success: true,
       from: opts.from,
       to: opts.to,
       changedFiles: changed.map((f) => path.relative(opts.rootDir, f).replace(/\\/g, '/')),
-      note: TS_MORPH_TIMEOUT_NOTE,
+      note: `${TS_MORPH_TIMEOUT_NOTE}${scopeNote}`,
     };
   } catch (err: unknown) {
     return { success: false, error: `move failed: ${capText(errText(err), 500)}` };

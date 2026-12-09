@@ -88,7 +88,7 @@ export interface EnsureScaffoldOptions {
  * deliberately false (unlike the stock Vite template) — coder-written
  * code often leaves an unused import behind, and the scaffold must not
  * be the thing that fails the build; compile_applet is the type gate. */
-const TEMPLATE_FILES = ['package.json', 'vite.config.ts', 'tsconfig.json', 'src/main.tsx', 'src/index.css'] as const;
+const TEMPLATE_FILES = ['package.json', 'vite.config.ts', 'tsconfig.json', 'index.html', 'src/main.tsx', 'src/App.tsx', 'src/index.css'] as const;
 
 const TEMPLATE_DIR = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -118,10 +118,17 @@ async function pathExists(abs: string): Promise<boolean> {
   }
 }
 
-/** Bounded recursive walk (skips node_modules/.git/dist) for any `.tsx` file. */
+/** Bounded recursive walk (skips node_modules/.git/dist) for any `.tsx` file.
+ * L7: the budget counts DIRECTORIES visited, not entries — a directory's
+ * entries are already listed by its parent's readdir, so counting every
+ * file against a 200 budget false-negatived React sessions with >200
+ * files before the first `.tsx` in walk order. A `.tsx` file is reported
+ * the moment it is seen, regardless of the budget. */
 async function hasTsxFile(dir: string, budget = 200): Promise<boolean> {
-  let seen = 0;
+  let dirsSeen = 0;
   const walk = async (d: string): Promise<boolean> => {
+    if (dirsSeen >= budget) return false;
+    dirsSeen++;
     let entries: import('fs').Dirent[];
     try {
       entries = await fs.readdir(d, { withFileTypes: true });
@@ -129,14 +136,10 @@ async function hasTsxFile(dir: string, budget = 200): Promise<boolean> {
       return false;
     }
     for (const e of entries) {
-      if (seen >= budget) return false;
-      seen++;
-      const abs = path.join(d, e.name);
+      if (e.isFile() && e.name.endsWith('.tsx')) return true;
       if (e.isDirectory()) {
         if (e.name === 'node_modules' || e.name === '.git' || e.name === 'dist') continue;
-        if (await walk(abs)) return true;
-      } else if (e.isFile() && e.name.endsWith('.tsx')) {
-        return true;
+        if (await walk(path.join(d, e.name))) return true;
       }
     }
     return false;
@@ -473,7 +476,17 @@ export async function ensureScaffold(opts: EnsureScaffoldOptions): Promise<Ensur
       continue;
     }
     let content = await fs.readFile(path.join(templateDir, rel), 'utf-8');
-    if (rel === 'package.json') content = content.replaceAll('__SESSION_ID__', sessionId);
+    // L4: splice the id in as a JSON string, not raw text — a session id
+    // containing `"`, `\` or a newline would otherwise produce invalid
+    // package.json and break the install the scaffold exists to protect.
+    // The placeholder sits INSIDE quotes in the template
+    // (`"name": "__SESSION_ID__"`), so the QUOTED placeholder is what
+    // gets replaced — replacing the bare token with JSON.stringify's
+    // (already quoted) output would double the quotes and break the
+    // JSON just as surely. The replacer function also keeps `$`
+    // sequences in the id literal (a string replacement would treat
+    // `$&` / `$'` specially).
+    if (rel === 'package.json') content = content.replaceAll('"__SESSION_ID__"', () => JSON.stringify(sessionId));
     await fs.mkdir(path.dirname(target), { recursive: true });
     await fs.writeFile(target, content, 'utf-8');
     created.push(rel);

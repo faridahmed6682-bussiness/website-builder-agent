@@ -17,7 +17,6 @@
 // table implementation below. Nothing here needs the precompile bundle to
 // do anything special — node builtins only, no dynamic imports.
 
-import { once } from 'node:events';
 import fs from 'node:fs/promises';
 import { deflateRawSync } from 'node:zlib';
 
@@ -70,6 +69,13 @@ function dosDateTime(d: Date): { time: number; date: number } {
   return { time, date };
 }
 
+/** True when the output stream is already torn down. `destroyed`
+ * is not on the NodeJS.WritableStream type, but every real Writable
+ * (Express res, file stream, PassThrough) exposes it. */
+function isStreamDestroyed(out: NodeJS.WritableStream): boolean {
+  return (out as { destroyed?: unknown }).destroyed === true;
+}
+
 interface CentralEntry {
   name: Buffer;
   crc: number;
@@ -102,7 +108,45 @@ export class StreamingZipWriter {
 
   private async write(chunk: Buffer): Promise<void> {
     this.offset += chunk.length;
-    if (!this.out.write(chunk)) await once(this.out, 'drain');
+    if (!this.out.write(chunk)) {
+      // L6: wait for 'drain' OR 'close'/'error'. A client disconnect
+      // destroys the stream, which emits 'close' without a later
+      // 'drain' (and without an 'error' in the no-callback write
+      // path) — waiting on 'drain' alone would hang this handler
+      // forever instead of aborting the download.
+      //
+      // A stream destroyed BEFORE this write needs the explicit
+      // check below: write() on it just returns false and emits
+      // nothing further (no 'close' — that already fired — no
+      // 'drain', no 'error'), so the listeners alone would still
+      // hang. A destroy that lands after the write is caught by the
+      // 'close'/'error' listeners (destroy emits 'close' async).
+      if (isStreamDestroyed(this.out)) {
+        throw new Error('StreamingZipWriter: output stream is destroyed (client disconnected?)');
+      }
+      await new Promise<void>((resolve, reject) => {
+        const cleanup = (): void => {
+          this.out.removeListener('drain', onDrain);
+          this.out.removeListener('close', onClose);
+          this.out.removeListener('error', onError);
+        };
+        const onDrain = (): void => {
+          cleanup();
+          resolve();
+        };
+        const onClose = (): void => {
+          cleanup();
+          reject(new Error('StreamingZipWriter: output stream closed before drain (client disconnected?)'));
+        };
+        const onError = (err: Error): void => {
+          cleanup();
+          reject(err);
+        };
+        this.out.once('drain', onDrain);
+        this.out.once('close', onClose);
+        this.out.once('error', onError);
+      });
+    }
   }
 
   /** How many entries the archive holds so far (for the count cap). */
@@ -146,6 +190,14 @@ export class StreamingZipWriter {
       method = 0;
       payload = data;
     }
+    // L5: ZIP32 stores offsets/sizes as UInt32 — past 4 GiB they wrap
+    // silently and the archive corrupts. Refuse the entry instead:
+    // the 20k-entry × 5 MiB cap allows ~100 GiB in theory, so the
+    // guard, not the caps, is what keeps the archive valid.
+    const entryBytes = 30 + nameBuf.length + payload.length;
+    if (this.offset + entryBytes > 0xffffffff) {
+      throw new Error(`StreamingZipWriter: archive would exceed the 4 GiB ZIP32 limit by adding "${name}" — refusing (ZIP64 is not supported)`);
+    }
     const { time, date } = dosDateTime(mtime);
     const header = Buffer.alloc(30);
     header.writeUInt32LE(0x04034b50, 0); // local file header signature
@@ -188,8 +240,26 @@ export class StreamingZipWriter {
     }
     if (st.isSymbolicLink()) return 'skipped-missing';
     if (!st.isFile() || st.size > ZIP_ENTRY_MAX_BYTES) return 'skipped-too-large';
-    const data = await fs.readFile(filePath);
-    await this.addBuffer(name, data, st.mtime);
+    // M4: the lstat→read window is a race — the file can be deleted
+    // (readFile throws ENOENT) or grow past the cap (addBuffer
+    // throws) between the two calls. Both degrade to the documented
+    // status return instead of throwing out of a mid-stream backup
+    // and leaving the client a truncated, corrupt partial ZIP.
+    let data: Buffer;
+    try {
+      data = await fs.readFile(filePath);
+    } catch {
+      return 'skipped-missing';
+    }
+    if (data.length > ZIP_ENTRY_MAX_BYTES) return 'skipped-too-large';
+    try {
+      await this.addBuffer(name, data, st.mtime);
+    } catch (err: unknown) {
+      // The entry-count cap can be hit between this method's own
+      // check and the add (a concurrent add during the read above).
+      if (err instanceof Error && err.message.includes('entry cap')) return 'skipped-too-many';
+      throw err;
+    }
     return 'added';
   }
 
@@ -199,7 +269,14 @@ export class StreamingZipWriter {
     if (this.finished) throw new Error('StreamingZipWriter: finish() called twice');
     this.finished = true;
     const cdOffset = this.offset;
+    // L5: the central directory + EOCD must also fit under 4 GiB —
+    // check before writing any of it, so a too-large archive fails
+    // here instead of wrapping its UInt32 sizes mid-write.
     let cdSize = 0;
+    for (const e of this.central) cdSize += 46 + e.name.length;
+    if (cdOffset + cdSize + 22 > 0xffffffff) {
+      throw new Error('StreamingZipWriter: archive would exceed the 4 GiB ZIP32 limit in the central directory — refusing (ZIP64 is not supported)');
+    }
     for (const e of this.central) {
       const h = Buffer.alloc(46);
       h.writeUInt32LE(0x02014b50, 0); // central directory signature
@@ -221,7 +298,6 @@ export class StreamingZipWriter {
       h.writeUInt32LE(e.offset, 42); // local header offset
       await this.write(h);
       await this.write(e.name);
-      cdSize += 46 + e.name.length;
     }
     const eocd = Buffer.alloc(22);
     eocd.writeUInt32LE(0x06054b50, 0); // end of central directory signature

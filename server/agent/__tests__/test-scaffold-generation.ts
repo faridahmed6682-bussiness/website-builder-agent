@@ -85,7 +85,9 @@ try {
     });
     const res = await ensureScaffold({ sessionDir: dir, sessionId: 'react-missing', planText: REACT_PLAN });
     assert.equal(res.isReact, true);
-    assert.deepEqual([...res.created].sort(), ['package.json', 'src/index.css', 'src/main.tsx', 'tsconfig.json', 'vite.config.ts']);
+    // M1: the bundle now includes index.html (Vite entry point); the
+    // fixture already has src/App.tsx, so it is skipped, not created.
+    assert.deepEqual([...res.created].sort(), ['index.html', 'package.json', 'src/index.css', 'src/main.tsx', 'tsconfig.json', 'vite.config.ts']);
     const pkg = readJson(path.join(dir, 'package.json'));
     assert.equal(pkg.name, 'react-missing');
     assert.equal(pkg.private, true);

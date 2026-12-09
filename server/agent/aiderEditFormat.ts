@@ -186,6 +186,14 @@ export function applyAiderEdits(content: string, edits: AiderEdit[]): string {
  * a 3-line header, so stripping is exact: the expected number for each
  * line is known (Showing lines S..E), and any line whose prefix does not
  * match its expected number returns null instead of corrupting content.
+ *
+ * H1: view_file caps an uncapped read at 160 lines and appends a
+ * `[... N more lines — ...]` trailer line, so a capped read has one MORE
+ * body line than the declared range. That trailer is tolerated (and
+ * dropped) here — only when the body is exactly one line over the range,
+ * so a genuine content line that happens to look like the trailer is
+ * never eaten — and its count must agree with the "Total Lines" header
+ * when that header parses.
  */
 export function stripViewFileLineNumbers(viewOutput: string): string | null {
   if (typeof viewOutput !== 'string') return null;
@@ -197,6 +205,17 @@ export function stripViewFileLineNumbers(viewOutput: string): string | null {
   const start = Number.parseInt(m[1], 10);
   const end = Number.parseInt(m[2], 10);
   const body = lines.slice(3);
+  // H1: tolerate the capped-read trailer (see docstring above).
+  if (body.length === end - start + 2) {
+    const trailer = /^\[\.\.\. (\d+) more lines/.exec(body[body.length - 1] ?? '');
+    if (!trailer) return null;
+    const totalM = /^Total Lines: (\d+)$/.exec(lines[1].trim());
+    if (totalM) {
+      const total = Number.parseInt(totalM[1], 10);
+      if (Number.parseInt(trailer[1] ?? '', 10) !== total - end) return null;
+    }
+    body.pop();
+  }
   if (body.length !== end - start + 1) return null;
   const raw: string[] = [];
   for (let k = 0; k < body.length; k++) {

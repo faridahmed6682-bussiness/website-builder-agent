@@ -296,6 +296,52 @@ check('strip: empty / too-short input returns null', () => {
   assert.strictEqual(stripViewFileLineNumbers('File Path: /x'), null);
 });
 
+// H1: a capped view_file read (file > 160 lines) appends a
+// "[... N more lines]" trailer line — the stripper tolerates (and
+// drops) exactly that one extra line, and only when its count agrees
+// with the "Total Lines" header.
+check('strip: a capped 160-line read with the "[... N more lines]" trailer strips', () => {
+  const total = 200;
+  const bodyLines: string[] = [];
+  for (let n = 1; n <= 160; n++) bodyLines.push(`${String(n)}: line ${String(n)}`);
+  const capped = [
+    'File Path: /src/big.ts',
+    `Total Lines: ${String(total)}`,
+    'Showing lines 1 to 160',
+    ...bodyLines,
+    `[... ${String(total - 160)} more lines — pass StartLine/EndLine to read specific ranges]`,
+  ].join('\n');
+  const stripped = stripViewFileLineNumbers(capped);
+  if (stripped === null) assert.fail('expected the capped read to strip');
+  assert.strictEqual(stripped.split('\n').length, 160);
+  assert.ok(stripped.startsWith('line 1\nline 2'));
+  assert.ok(stripped.endsWith('line 160'));
+});
+
+check('strip: a trailer whose count disagrees with "Total Lines" returns null', () => {
+  const capped = [
+    'File Path: /src/big.ts',
+    'Total Lines: 200',
+    'Showing lines 1 to 2',
+    '1: line 1',
+    '2: line 2',
+    '[... 999 more lines — pass StartLine/EndLine to read specific ranges]',
+  ].join('\n');
+  assert.strictEqual(stripViewFileLineNumbers(capped), null);
+});
+
+check('strip: an extra line that is NOT the trailer returns null', () => {
+  const extra = [
+    'File Path: /src/big.ts',
+    'Total Lines: 200',
+    'Showing lines 1 to 2',
+    '1: line 1',
+    '2: line 2',
+    '3: line 3',
+  ].join('\n');
+  assert.strictEqual(stripViewFileLineNumbers(extra), null);
+});
+
 // --- instructions text -------------------------------------------------------
 check('AIDER_EDIT_FORMAT_INSTRUCTIONS teaches the SEARCH/REPLACE format', () => {
   assert.ok(AIDER_EDIT_FORMAT_INSTRUCTIONS.includes('<<<<<<< SEARCH'));
