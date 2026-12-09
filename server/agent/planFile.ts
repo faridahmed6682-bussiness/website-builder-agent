@@ -167,7 +167,12 @@ export function sanityCheckPlan(planText: string, sessionId?: string | null): Pl
   // hallucinations the coder would otherwise chase. A bare filename with
   // no directory (e.g. "app.js" in prose) is ambiguous, not unsafe, and
   // is deliberately NOT flagged.
-  const tokenRe = /[`'"\s(]([A-Za-z0-9_.\-/]+\.(?:html|css|js|ts|tsx|json))\b/g;
+  // Slice 17 L2: the old delimiter class [`'"\s(] missed a path token
+  // at position 0 (no preceding character) and one preceded by `:`,
+  // `=`, `[`, `{`, or `,` — e.g. a plan starting with `/etc/passwd`,
+  // or `files: [src/../../x.ts]`. The prefix is now `(?:^|[...])` so
+  // start-of-text counts as a delimiter too. Warn-only as before.
+  const tokenRe = /(?:^|[`'"\s(:,=\[{])([A-Za-z0-9_.\-/]+\.(?:html|css|js|ts|tsx|json))\b/g;
   const bad: string[] = [];
   let tm: RegExpExecArray | null;
   while ((tm = tokenRe.exec(text))) {
@@ -182,7 +187,7 @@ export function sanityCheckPlan(planText: string, sessionId?: string | null): Pl
   }
   // Absolute / traversal paths WITHOUT a file extension (e.g. /etc/passwd)
   // never match the extension regex above — scan for them separately.
-  const unsafeRe = /[`'"\s(]((?:\/[A-Za-z0-9_.-]+)+|\.\.[A-Za-z0-9_./-]*)/g;
+  const unsafeRe = /(?:^|[`'"\s(:,=\[{])((?:\/[A-Za-z0-9_.-]+)+|\.\.[A-Za-z0-9_./-]*)/g;
   let um: RegExpExecArray | null;
   while ((um = unsafeRe.exec(text))) {
     if (!bad.includes(um[1])) bad.push(um[1]);
@@ -341,6 +346,20 @@ export interface PersistedPlan {
 }
 
 /**
+ * Atomic write (slice 17 L1): write to a unique tmp file beside the
+ * target and rename, so a crash mid-write can never leave a torn
+ * PLAN.md / tasks.md behind — the pattern every other persistence
+ * path in this slice already uses (jobs.ts, usage.ts, lessons.ts).
+ * A crash between the two writes in persistPlanFiles can still pair a
+ * new PLAN.md with stale tasks.md, but neither file itself is torn.
+ */
+async function writeFileAtomic(filePath: string, content: string): Promise<void> {
+  const tmp = `${filePath}.tmp-${String(process.pid)}-${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}`;
+  await fs.writeFile(tmp, content, 'utf-8');
+  await fs.rename(tmp, filePath);
+}
+
+/**
  * Persist PLAN.md + tasks.md into the session dir (projects/<session>/).
  * Returns null when there is no session (no dir to own the files) or no
  * plan text, or when the write fails (logged, never throws — a plan-file
@@ -362,8 +381,8 @@ export async function persistPlanFiles(
     const built = buildPlanFiles(task, planText, safe);
     const planPath = path.join(dir, 'PLAN.md');
     const tasksPath = path.join(dir, 'tasks.md');
-    await fs.writeFile(planPath, built.planMd, 'utf-8');
-    await fs.writeFile(tasksPath, built.tasksMd, 'utf-8');
+    await writeFileAtomic(planPath, built.planMd);
+    await writeFileAtomic(tasksPath, built.tasksMd);
     return { planPath, tasksPath, files: built.files, sanity: built.sanity };
   } catch (e: unknown) {
     console.warn(`[plan-file] could not persist PLAN.md/tasks.md for session ${safe}:`, e);
@@ -435,7 +454,7 @@ export async function syncPlanTasksProgress(
 
   if (changed) {
     try {
-      await fs.writeFile(tasksPath, lines.join('\n'), 'utf-8');
+      await writeFileAtomic(tasksPath, lines.join('\n'));
     } catch {
       // Non-fatal
     }

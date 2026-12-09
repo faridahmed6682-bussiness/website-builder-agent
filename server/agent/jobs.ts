@@ -138,9 +138,19 @@ async function doLoadJobs(): Promise<void> {
     // The re-queue save is NOT inside the read try/catch: a save failure
     // must never fall into `jobs = []` and wipe the in-memory list.
     if (changed) await saveJobs().catch((e: unknown) => { console.error('[jobs] Failed to persist re-queued jobs:', e); });
-  } catch {
-    // No jobs file yet (first boot) — start empty. (Corrupt JSON is
-    // handled above, inside the try, and never reaches this catch.)
+  } catch (err: unknown) {
+    // Slice 17 L3: only ENOENT means "no jobs file yet" (first boot).
+    // Any other read error (EACCES, EMFILE, EISDIR, ...) used to start
+    // empty with no backup, and the next createJob save then overwrote
+    // the existing jobs.json with the empty-then-appended list — up to
+    // 50 jobs destroyed by one transient read failure. Preserve the
+    // unreadable file first (same pattern as the corrupt-JSON branch
+    // above) and log loudly, so the job list survives.
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+      const backup = `${JOBS_FILE}.unreadable-${String(Date.now())}`;
+      await fs.rename(JOBS_FILE, backup).catch((e: unknown) => { console.error('[jobs] Could not preserve unreadable jobs.json as ' + backup + ':', e); });
+      console.error(`[jobs] jobs.json could not be read — preserved as ${backup}, starting with an empty job list:`, err);
+    }
     jobs = [];
   }
   jobsLoaded = true;
@@ -152,8 +162,24 @@ async function doLoadJobs(): Promise<void> {
  * temp file + rename (atomic on the same filesystem), and a failure THROWS
  * so callers (createJob/cancelJob) report it instead of pretending the job
  * was saved. The pump's own saves catch + log instead (a save failure must
- * not kill a running job). */
+ * not kill a running job).
+ * Slice 17 M1: saves are serialised through ONE promise chain (the
+ * usage.ts / lessons.ts saveQueue pattern) — the unique tmp name stopped
+ * the ENOENT clobber but NOT a lost update: two concurrent saves could
+ * interleave so the earlier snapshot won the rename and the later job
+ * vanished from disk (in-memory state stayed correct, so the loss only
+ * showed after a restart). The chain makes write+rename atomic with
+ * respect to other saves; the returned task still rejects to its caller
+ * while the chain itself never breaks. */
+let saveQueue: Promise<void> = Promise.resolve();
+
 async function saveJobs(): Promise<void> {
+  const task = saveQueue.then(() => saveJobsNow());
+  saveQueue = task.catch(() => {});
+  return task;
+}
+
+async function saveJobsNow(): Promise<void> {
   await fs.mkdir(DATA_DIR, { recursive: true });
   const tmp = `${JOBS_FILE}.tmp-${String(process.pid)}-${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}`;
   await fs.writeFile(tmp, JSON.stringify(jobs, null, 2), 'utf-8');

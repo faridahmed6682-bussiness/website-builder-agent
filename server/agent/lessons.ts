@@ -146,9 +146,21 @@ async function recordLessonNow(error: string, fix: string, context?: string, own
   // VER-L9: a failed persist must be LOUD, not swallowed — the old
   // `.catch(() => {})` dropped lessons silently (a full disk or a
   // permissions fault looked like "no lessons yet").
-  await fs.writeFile(tmp, next, 'utf-8').catch((err: unknown) => {
+  // Slice 17 M2: the old code caught the writeFile failure, logged it,
+  // and fell through to the rename unconditionally — a partial write
+  // (disk full / ENOSPC, the exact fault VER-L9 cites) was then
+  // promoted over the live lessons.md, destroying up to 64 KB of
+  // learned lessons while recordLesson returned normally. A failed
+  // write now aborts BEFORE the rename (best-effort tmp cleanup) and
+  // rethrows, so the caller sees the failure and the live file is
+  // untouched. The saveQueue chain logs it and keeps running.
+  try {
+    await fs.writeFile(tmp, next, 'utf-8');
+  } catch (err: unknown) {
     console.error('[lessons] Failed to persist lesson:', err instanceof Error ? err.message : String(err));
-  });
+    await fs.unlink(tmp).catch(() => {});
+    throw err;
+  }
   await fs.rename(tmp, file).catch((err: unknown) => {
     console.error('[lessons] Failed to persist lesson:', err instanceof Error ? err.message : String(err));
   });

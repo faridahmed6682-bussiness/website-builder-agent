@@ -688,8 +688,19 @@ async function doLoadPersistedTurns(): Promise<void> {
         .filter((t): t is PersistedTurnUsage => t !== null)
         .slice(-AGENT_USAGE_MAX_TURNS);
     }
-  } catch {
-    // No file yet (first boot) — start empty.
+  } catch (err: unknown) {
+    // Slice 17 L3: only ENOENT means "no file yet" (first boot). Any
+    // other read error (EACCES, EMFILE, EISDIR, ...) used to start
+    // empty with no backup, and the next persist then overwrote the
+    // existing history with the empty-then-appended list — up to 200
+    // turns destroyed by one transient read failure. Preserve the
+    // unreadable file first (same pattern as the corrupt-JSON branch
+    // above) and log loudly, so the history survives.
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+      const backup = `${AGENT_USAGE_FILE}.unreadable-${String(Date.now())}`;
+      await fs.rename(AGENT_USAGE_FILE, backup).catch((e: unknown) => { console.error('[agent-usage] Could not preserve unreadable agent-usage.json as ' + backup + ':', e); });
+      console.error(`[agent-usage] agent-usage.json could not be read — preserved as ${backup}, starting empty:`, err);
+    }
     persistedTurns = [];
   }
   persistedLoaded = true;
