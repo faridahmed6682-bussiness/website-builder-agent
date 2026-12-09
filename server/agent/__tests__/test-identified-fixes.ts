@@ -226,9 +226,12 @@ await check('verifyBuiltSite scaffolds missing package.json and Vite files for s
   const sessionId = 'session_serial_react_verify';
   const projectDir = path.join(tmpDir, 'projects', sessionId);
   await fs.promises.mkdir(path.join(projectDir, 'src'), { recursive: true });
+  // Gap A: the fixture is a real-npm session — App.tsx imports lucide-react
+  // (beyond react/react-dom), so ensureScaffold must treat it as npm, not
+  // Sandpack. A react-only App.tsx would correctly no-op here.
   await fs.promises.writeFile(
     path.join(projectDir, 'src', 'App.tsx'),
-    'export default function App() { return <main><h1>Analytics</h1></main>; }\n',
+    'import { ShoppingCart } from \'lucide-react\';\nexport default function App() { return <main><h1>Analytics</h1><ShoppingCart /></main>; }\n',
     'utf-8',
   );
   await fs.promises.writeFile(

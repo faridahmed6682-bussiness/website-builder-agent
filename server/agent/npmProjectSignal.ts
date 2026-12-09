@@ -113,7 +113,7 @@ export interface NpmProjectSignal {
 
 /**
  * Extract the module specifiers a code head actually imports — `from
- * 'x'`, side-effect `import 'x'`, `require('x')`, `import('x')` —
+ * 'x'`, side-effect `import 'x'`, a `require` call, a dynamic-import call —
  * while IGNORING specifier-like text inside comments and string
  * literals (audit fix L4: the old import regex matched a comment
  * containing `from 'axios'` and classified a react-only session as
@@ -121,9 +121,9 @@ export interface NpmProjectSignal {
  * (`//`, `/* *\/`) and string literals (`'...'`, `"..."`, `` `...` ``)
  * are skipped as non-code, and a specifier is only captured when it
  * directly follows `from` / `import` / `require` in code position
- * (a `.import(`/`.require(` property access is not a keyword use).
+ * (a `.import` / `.require` property access is not a keyword use).
  * Known limitation, accepted deliberately: a template literal is
- * skipped opaquely, so a dynamic `import('x')` whose literal sits
+ * skipped opaquely, so a dynamic-import call whose literal sits
  * inside a `${ ... }` interpolation is not seen — such a specifier is
  * in practice a variable there, never a bare literal worth gating on.
  */
@@ -203,10 +203,10 @@ export function extractImportSpecifiers(code: string): string[] {
       const word = code.slice(i, j);
       const prev = i > 0 ? (code[i - 1] as string) : '';
       i = j;
-      if (prev === '.') continue; // `obj.import(` / `obj.require(` — not a keyword use
+      if (prev === '.') continue; // `obj.import` / `obj.require` — not a keyword use
       if (word !== 'from' && word !== 'import' && word !== 'require') continue;
       skipWsAndComments();
-      // `import('x')` / `require('x')`: keyword, then `(`.
+      // dynamic-import / require call: keyword, then `(`.
       if ((word === 'import' || word === 'require') && code[i] === '(') {
         i++;
         skipWsAndComments();
