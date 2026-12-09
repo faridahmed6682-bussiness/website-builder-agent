@@ -121,6 +121,16 @@ check(
     JSON.stringify([]),
   'relative + react imports must map to no packages',
 );
+// L9 (audit slice 20): side-effect imports have no `from` clause — the old
+// regex missed them entirely, so a component using one lost its dependency.
+check(
+  motionBrewDepsForImports("import 'motion/react';\n").includes('motion'),
+  "a side-effect import ('motion/react') must add motion",
+);
+check(
+  motionBrewDepsForImports("import type { MotionProps } from 'motion/react';\n").includes('motion'),
+  'an `import type … from` must still add motion',
+);
 
 // --- 5. LIVE: fetch a REAL component, parse it, identify its deps --------
 // Live fetches with a per-attempt 15 s abort, retried on transient

@@ -154,12 +154,11 @@ await check('L4 resolveEditFile: project file and default index stay project-sco
 });
 
 await check('L4 resolveEditFile: escaping path is refused', () => {
-  // One level up stays inside the workspace (projects/escape.txt) —
-  // same as the old code; only a workspace escape is refused. (The
-  // tmp cwd is /tmp/similar-bugs-XXX, so it takes three levels to
-  // escape it.)
-  assert.ok(resolveEditFile('../escape.txt', 'projects/sess1')?.endsWith(path.join('projects', 'escape.txt')));
-  assert.ok(resolveEditFile('../../etc/passwd', 'projects/sess1')?.endsWith(path.join('etc', 'passwd')));
+  // M4 (audit slice 20): confinement is to the PROJECT dir, not the
+  // workspace root — any `..` that leaves projects/sess1 is refused,
+  // even when the resolved path would still sit inside the workspace.
+  assert.strictEqual(resolveEditFile('../escape.txt', 'projects/sess1'), null);
+  assert.strictEqual(resolveEditFile('../../etc/passwd', 'projects/sess1'), null);
   assert.strictEqual(resolveEditFile('../../../etc/passwd', 'projects/sess1'), null);
   assert.strictEqual(resolveEditFile('../../../../etc/passwd', 'projects/sess1'), null);
 });

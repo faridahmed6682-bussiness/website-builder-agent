@@ -50,7 +50,10 @@ export function isMotionBrewSlug(slug: string): boolean {
  */
 export function motionBrewDepsForImports(code: string): string[] {
   const found = new Set<string>();
-  const importRe = /^\s*import\s[^'"]*from\s*['"]([^'"]+)['"]/gm;
+  // L9 (audit slice 20): the old regex required a `from` clause, so a
+  // side-effect import (`import 'motion/react';`) never matched and its
+  // dependency was missed. The `from …` group is now optional.
+  const importRe = /^\s*import\s+(?:[^'"]*from\s*)?['"]([^'"]+)['"]/gm;
   for (const m of (code || '').matchAll(importRe)) {
     const spec = m[1];
     if (!spec || spec.startsWith('.') || spec.startsWith('/')) continue;

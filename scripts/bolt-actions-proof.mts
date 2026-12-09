@@ -14,6 +14,9 @@
 //     for build.
 //  5. The wired `bolt_actions` Nexus tool runs an artifact end-to-end into
 //     a session project dir (via executeNexusTool).
+//  6. BoltActionParser reports a >1 MB action it drops instead of emitting
+//     (onOversize / droppedOversizedActionCount) and keeps an in-flight
+//     action whose open tag arrives after >1 MB of prose.
 import assert from 'node:assert';
 import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -155,7 +158,42 @@ async function main(): Promise<void> {
     }
   });
 
-  console.log(`\n${String(passed)}/5 bolt-actions proofs passed`);
+  // L7 (audit slice 20): a >1 MB action is dropped AND REPORTED (via
+  // onOversize / droppedOversizedActionCount) instead of silently lost,
+  // and an in-flight action survives a >1 MB prefix before its open tag.
+  await ok('6. BoltActionParser: oversize action is dropped + reported, in-flight action survives', () => {
+    // (a) One action over the 1 MB cap: dropped, counted, reported, never emitted.
+    const oversize: { droppedChars: number }[] = [];
+    const seenBig: string[] = [];
+    const big = new BoltActionParser((a) => seenBig.push(a.type), (d) => oversize.push(d));
+    big.parseChunk('<boltAction type="file" filePath="big.txt">' + 'x'.repeat(1024 * 1024 + 100));
+    big.parseChunk('</boltAction>');
+    big.finish();
+    assert.deepEqual(seenBig, []);
+    assert.equal(big.droppedOversizedActionCount, 1);
+    assert.equal(oversize.length, 1);
+    assert.ok((oversize[0]?.droppedChars ?? 0) > 1024 * 1024);
+    // (b) >1 MB of prose with no open tag: cleared, NOT counted, and the
+    // next small action still parses.
+    const seenSmall: string[] = [];
+    const small = new BoltActionParser((a) => seenSmall.push(a.type));
+    small.parseChunk('y'.repeat(1024 * 1024 + 100));
+    small.parseChunk('<boltAction type="file" filePath="a.txt">hi</boltAction>');
+    small.finish();
+    assert.deepEqual(seenSmall, ['file']);
+    assert.equal(small.droppedOversizedActionCount, 0);
+    // (c) An open tag that arrives after >1 MB of prose is kept (tail from
+    // the last open tag) and the action is emitted when its close arrives.
+    const seenTail: string[] = [];
+    const tail = new BoltActionParser((a) => seenTail.push(a.type));
+    tail.parseChunk('z'.repeat(1024 * 1024) + '<boltAction type="file" filePath="b.txt">hello');
+    tail.parseChunk('</boltAction>');
+    tail.finish();
+    assert.deepEqual(seenTail, ['file']);
+    assert.equal(tail.droppedOversizedActionCount, 0);
+  });
+
+  console.log(`\n${String(passed)}/6 bolt-actions proofs passed`);
   if (process.exitCode) console.log('SOME PROOFS FAILED');
 }
 

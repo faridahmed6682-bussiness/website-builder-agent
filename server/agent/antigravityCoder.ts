@@ -180,7 +180,11 @@ function extractAntigravityErrorStatus(err: unknown, message: string): number | 
       }
     }
   }
-  const match = /\b(400|401|403|404|429|500|502|503|504)\b/.exec(message);
+  // The fallback regex must only match a number presented AS a status
+  // ("HTTP 429", "status: 500") — the old bare /\b(400|...)\b/ also
+  // matched "500 tokens" or "error 404 in file" and mis-drove key
+  // cooldown/disable decisions with a wrong status.
+  const match = /(?:statusCode|status|HTTP|code)[\s:]*\b(400|401|403|404|429|500|502|503|504)\b/i.exec(message);
   if (match) return Number(match[1]);
   if (isPermanentInvalidKeyError(undefined, message)) return 401;
   return undefined;
@@ -286,7 +290,14 @@ export function antigravityCoderFn(deps: AntigravityCoderDeps = {}): CoderFn {
         if (result.snapshotDir) {
           await collectSnapshotFiles(result.snapshotDir, result.snapshotDir, files).catch(() => undefined);
         }
-        if (result.status === "incomplete" && files.length === 0) {
+        // M1 (audit slice 20): "incomplete" throws REGARDLESS of how many
+        // files the snapshot holds — a budget-exhausted part is a failed
+        // part, so the cheap-chain retry can run. Returning the partial
+        // files as a success silently dropped whatever the agent never
+        // got to write (the old `files.length === 0` guard did exactly
+        // that). The partial files are gone with the snapshot dir, which
+        // is the price of an honest failure record.
+        if (result.status === "incomplete") {
           throw new Error(
             `Antigravity task ${result.interactionId} incomplete: the ${String(budgetTokens)}-token budget (max_total_tokens) was exhausted before the part finished; the part is recorded as failed so the cheap-chain retry can run`,
           );

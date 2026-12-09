@@ -47,6 +47,11 @@ export interface DirectEdit {
   oldText?: string;
   /** New title (set_title) or replacement text (replace_text). */
   newText: string;
+  /** Session project dir the edit is confined to (M4, audit slice 20):
+   * set by matchDirectCommand; applyDirectEdit refuses any file
+   * outside it. Absent only for hand-built commands, which fall back
+   * to the workspace-root check. */
+  projectDir?: string;
 }
 
 export interface DirectCommand {
@@ -529,7 +534,7 @@ export function matchDirectCommand(prompt: string, sessionId?: string, origin?: 
       kind: 'edit', tool: 'direct_edit', args: {},
       label: `⚡ Title → "${titleM[2]}" (direct — no model call)`,
       cacheable: false,
-      edit: { op: 'set_title', file, newText: titleM[2] },
+      edit: { op: 'set_title', file, newText: titleM[2], projectDir },
     };
   }
   // "replace text A with B" / "replace "A" with "B"" [in <file>] — literal
@@ -543,7 +548,7 @@ export function matchDirectCommand(prompt: string, sessionId?: string, origin?: 
       kind: 'edit', tool: 'direct_edit', args: {},
       label: `⚡ Replace "${replaceM[1]}" → "${replaceM[2]}" (direct — no model call)`,
       cacheable: false,
-      edit: { op: 'replace_text', file, oldText: replaceM[1], newText: replaceM[2] },
+      edit: { op: 'replace_text', file, oldText: replaceM[1], newText: replaceM[2], projectDir },
     };
   }
 
@@ -555,14 +560,19 @@ export function matchDirectCommand(prompt: string, sessionId?: string, origin?: 
  * fallback ("project dir first, then workspace root") let a routine
  * edit request silently mutate site source (e.g. the repo-root
  * README.md / server.ts / index.html) when the session project
- * lacked the file — it is gone. When the named file exists nowhere,
- * the project-dir path is returned so the error names the file the
- * user meant. Returns null when the path would escape the workspace. */
+ * lacked the file — it is gone. M4 (audit slice 20): the confinement
+ * is to the PROJECT dir, not the workspace root — the old cwd-prefix
+ * check still let `../` reach repo source (`replace … in
+ * ../../server.ts` resolved to <cwd>/server.ts and passed). When the
+ * named file exists nowhere, the project-dir path is returned so the
+ * error names the file the user meant. Returns null when the path
+ * would escape the project dir. */
 export function resolveEditFile(named: string | undefined, projectDir: string): string | null {
   const cwd = process.cwd();
+  const root = path.resolve(cwd, projectDir);
   const rel = named ? named : 'index.html';
-  const inProject = path.resolve(cwd, projectDir, rel);
-  if (!inProject.startsWith(cwd + path.sep)) return null;
+  const inProject = path.resolve(root, rel);
+  if (inProject !== root && !inProject.startsWith(root + path.sep)) return null;
   return inProject;
 }
 
@@ -572,9 +582,13 @@ export async function applyDirectEdit(cmd: DirectCommand): Promise<string> {
   const edit = cmd.edit;
   if (!edit) throw new Error('Direct edit has no edit spec.');
   const abs = path.resolve(edit.file);
-  // LOW bug: prefix check, not a directory check — confine properly.
+  // M4 (audit slice 20): confine to the session project dir the edit was
+  // resolved against — a cwd-only prefix check let `../` escape into
+  // repo source. Hand-built commands without a projectDir keep the old
+  // workspace-root check as a fallback.
   const cwd = path.resolve(process.cwd());
-  if (abs !== cwd && !abs.startsWith(cwd + path.sep)) throw new Error('Edit target is outside the workspace.');
+  const root = edit.projectDir ? path.resolve(cwd, edit.projectDir) : cwd;
+  if (abs !== root && !abs.startsWith(root + path.sep)) throw new Error('Edit target is outside the project directory.');
   let content: string;
   try {
     content = await fs.readFile(abs, 'utf-8');
@@ -660,7 +674,11 @@ async function loadPersistedCache(): Promise<void> {
         for (const e of parsed) {
           if (typeof e !== 'object' || e === null) continue;
           const entry = e as Partial<PersistedCacheEntry>;
-          if (typeof entry.key !== 'string' || !entry.result || typeof entry.at !== 'number' || typeof entry.ttlMs !== 'number') continue;
+          // L11 (audit slice 20): a cached result may legitimately be
+          // falsy ('' / 0 / false) — only a MISSING result is invalid.
+          // The old `!entry.result` dropped those on reload (in-memory
+          // hits still worked until restart).
+          if (typeof entry.key !== 'string' || !('result' in entry) || entry.result === undefined || typeof entry.at !== 'number' || typeof entry.ttlMs !== 'number') continue;
           if (now - entry.at > entry.ttlMs) continue; // expired while the server was down
           if (CACHE.size >= CACHE_MAX) break;
           CACHE.set(entry.key, { result: entry.result, at: entry.at, ttlMs: entry.ttlMs, ...(entry.mtimeMs !== undefined ? { mtimeMs: entry.mtimeMs } : {}), ...(entry.size !== undefined ? { size: entry.size } : {}) });

@@ -34,7 +34,7 @@
 // network or the SDK. The only static import from "@google/genai" is a
 // type-only import, erased at compile time.
 import { execFile } from "node:child_process";
-import { mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, open, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -60,7 +60,8 @@ export const POLL_GET_TIMEOUT_MS = 30000;
 /** Timeout for the snapshot tar download (a whole sandbox archive). */
 export const SNAPSHOT_DOWNLOAD_TIMEOUT_MS = 120000;
 /** Hard cap on the snapshot tar size — a runaway sandbox must not fill
- * the disk (checked before the bytes are written or extracted). */
+ * the disk or spike memory (enforced while streaming, before the bytes
+ * are extracted — see downloadSnapshot). */
 export const MAX_SNAPSHOT_BYTES = 200 * 1024 * 1024; // 200 MB
 /** Timeout for extracting the snapshot tar. */
 export const TAR_TIMEOUT_MS = 60000;
@@ -172,6 +173,11 @@ export type FetchLike = (
   ok: boolean;
   status: number;
   arrayBuffer(): Promise<ArrayBuffer>;
+  /** Streaming body when the implementation provides one (real fetch
+   * does); M3 reads through it so the size cap fires while downloading
+   * instead of after the whole body is buffered. Absent on mocks that
+   * only implement arrayBuffer() — those fall back to the buffered path. */
+  body?: ReadableStream<Uint8Array> | null;
 }>;
 
 export interface StartAntigravityTaskOptions {
@@ -264,13 +270,51 @@ async function downloadSnapshot(opts: {
   const stageDir = await mkdtemp(path.join(tmpdir(), "antigravity-tar-"));
   try {
     const tarPath = path.join(stageDir, "snapshot.tar");
-    const tarBytes = Buffer.from(await res.arrayBuffer());
-    if (tarBytes.byteLength > MAX_SNAPSHOT_BYTES) {
-      throw new Error(
-        `Antigravity snapshot too large: ${String(tarBytes.byteLength)} bytes exceeds the ${String(MAX_SNAPSHOT_BYTES)} byte cap for environment ${opts.environmentId}`,
-      );
+    // M3 (audit slice 20): enforce MAX_SNAPSHOT_BYTES WHILE streaming —
+    // the old `Buffer.from(await res.arrayBuffer())` materialised the
+    // whole body in memory before the cap fired, so a runaway snapshot
+    // spiked RSS by its full size on the 512 MB Render host. Streamed
+    // chunks are written straight to the staging file (memory stays
+    // flat); the running byte count aborts over the cap. Mocks without
+    // a body keep the buffered path, still capped before the write.
+    const body = res.body;
+    if (body && typeof body.getReader === "function") {
+      const handle = await open(tarPath, "w");
+      try {
+        const reader = body.getReader();
+        let totalBytes = 0;
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            totalBytes += value.byteLength;
+            if (totalBytes > MAX_SNAPSHOT_BYTES) {
+              try {
+                await reader.cancel();
+              } catch {
+                /* already closed */
+              }
+              throw new Error(
+                `Antigravity snapshot too large: ${String(totalBytes)} bytes exceeds the ${String(MAX_SNAPSHOT_BYTES)} byte cap for environment ${opts.environmentId}`,
+              );
+            }
+            await handle.write(value);
+          }
+        } finally {
+          reader.releaseLock();
+        }
+      } finally {
+        await handle.close();
+      }
+    } else {
+      const tarBytes = Buffer.from(await res.arrayBuffer());
+      if (tarBytes.byteLength > MAX_SNAPSHOT_BYTES) {
+        throw new Error(
+          `Antigravity snapshot too large: ${String(tarBytes.byteLength)} bytes exceeds the ${String(MAX_SNAPSHOT_BYTES)} byte cap for environment ${opts.environmentId}`,
+        );
+      }
+      await writeFile(tarPath, tarBytes);
     }
-    await writeFile(tarPath, tarBytes);
     // --no-same-owner: a snapshot tar carries the remote sandbox's uid/gid
     // (and a locally-built tar carries the TMPDIR group's gid — e.g. 65534
     // under a nogroup TMPDIR). Extracting as root, GNU tar tries to restore
@@ -452,11 +496,24 @@ export async function startAntigravityTask(
         throw new Error(failureMessage(current));
       }
       if (current.status === "cancelled") {
+        // L8 (audit slice 20): delete the environment on this throw path
+        // too — only "failed" did, so cancelled/requires_action runs
+        // leaked the remote sandbox until Google-side retention reaped it.
+        await deleteAntigravityEnvironment({
+          apiKey,
+          environmentId: current.environment_id ?? null,
+          clientFactory,
+        });
         throw new Error(
           `Antigravity interaction ${interactionId} was cancelled`,
         );
       }
       // requires_action: the agent needs human input this client cannot give.
+      await deleteAntigravityEnvironment({
+        apiKey,
+        environmentId: current.environment_id ?? null,
+        clientFactory,
+      });
       throw new Error(
         `Antigravity interaction ${interactionId} requires action and cannot continue unattended`,
       );

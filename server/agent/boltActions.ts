@@ -182,10 +182,24 @@ function actionFromMatch(m: RegExpExecArray): BoltAction | null {
 export class BoltActionParser {
   private buffer = '';
   private onAction: (action: BoltAction, artifactTitle: string) => void;
+  /** Called when a >1 MB action is dropped instead of emitted (L7) —
+   * the parser otherwise has no error channel to report the loss on. */
+  private onOversize?: (detail: { droppedChars: number }) => void;
+  /** How many >1 MB actions were dropped instead of emitted (L7). */
+  private droppedOversizedActions = 0;
   private artifactTitle = '';
 
-  constructor(onAction: (action: BoltAction, artifactTitle: string) => void) {
+  constructor(
+    onAction: (action: BoltAction, artifactTitle: string) => void,
+    onOversize?: (detail: { droppedChars: number }) => void,
+  ) {
     this.onAction = onAction;
+    this.onOversize = onOversize;
+  }
+
+  /** Actions over the 1 MB buffer cap dropped instead of emitted. */
+  get droppedOversizedActionCount(): number {
+    return this.droppedOversizedActions;
   }
 
   parseChunk(chunk: string): void {
@@ -203,8 +217,27 @@ export class BoltActionParser {
     // Keep only the unparsed tail (a possibly split tag) in the buffer.
     if (lastEnd > 0) this.buffer = this.buffer.slice(lastEnd);
     // Bound the buffer: a single action body larger than 1 MB is not a
-    // bolt action, it is a paste — drop the head so memory stays flat.
-    if (this.buffer.length > 1024 * 1024) this.buffer = this.buffer.slice(-1024 * 1024);
+    // bolt action, it is a paste. L7 (audit slice 20): the old
+    // `slice(-1MB)` dropped the HEAD, which could remove the action's
+    // `<boltAction …>` open tag — the closing tag then never matched
+    // and the action was silently lost. Keep the tail from the last
+    // open tag instead (an in-flight action survives); only a single
+    // action over the cap is dropped, and that loss is now reported
+    // via onOversize / droppedOversizedActionCount instead of silent.
+    if (this.buffer.length > 1024 * 1024) {
+      const lastOpen = this.buffer.lastIndexOf('<boltAction');
+      if (lastOpen > 0 && this.buffer.length - lastOpen <= 1024 * 1024) {
+        this.buffer = this.buffer.slice(lastOpen);
+      } else {
+        const droppedChars = this.buffer.length;
+        const droppedAction = lastOpen >= 0;
+        this.buffer = '';
+        if (droppedAction) {
+          this.droppedOversizedActions += 1;
+          this.onOversize?.({ droppedChars });
+        }
+      }
+    }
   }
 
   /** Flush any trailing complete action (call at end of stream). */
@@ -424,6 +457,18 @@ export class BoltActionRunner {
       throw new Error(`Refused file path (escapes the project dir): ${action.filePath}`);
     }
     await fs.mkdir(path.dirname(abs), { recursive: true });
+    // L6 (audit slice 20): the lexical check above cannot see symlinks —
+    // a symlink inside the project pointing outside would be followed
+    // by writeFile. Resolve the real parent (and the real file, when it
+    // already exists) and re-check against the real project root.
+    const realRoot = await fs.realpath(root).catch(() => root);
+    const realParent = await fs.realpath(path.dirname(abs));
+    const realAbs = await fs
+      .realpath(abs)
+      .catch(() => path.join(realParent, path.basename(abs)));
+    if (realAbs !== realRoot && !realAbs.startsWith(realRoot + path.sep)) {
+      throw new Error(`Refused file path (resolves outside the project dir): ${action.filePath}`);
+    }
     await fs.writeFile(abs, action.content || '', 'utf8');
     return { filePath: clean, bytes };
   }

@@ -228,18 +228,22 @@ function relevantResults(results: WebSearchResult[], query: string): WebSearchRe
   return [];
 }
 
-/** A20 L55: dedupe by normalised URL (lowercased, no fragment, no
- * tracking params, no trailing slash) before returning. */
+/** A20 L55: dedupe by normalised URL (no fragment, no tracking params,
+ * no trailing slash) before returning. L3 (audit slice 20): only the
+ * scheme and host are case-insensitive — the old `url.toLowerCase()`
+ * also lowercased the path, which is case-sensitive on most servers
+ * (Wikipedia/GitHub), so distinct pages collided and one was dropped.
+ * `new URL()` normalises scheme/host case itself. */
 function normalizeUrl(url: string): string {
   try {
-    const u = new URL(url.toLowerCase());
+    const u = new URL(url);
     u.hash = '';
     for (const k of [...u.searchParams.keys()]) {
       if (k.startsWith('utm_')) u.searchParams.delete(k);
     }
     return u.toString().replace(/\/$/, '');
   } catch {
-    return url.toLowerCase().replace(/\/$/, '');
+    return url.replace(/\/$/, '');
   }
 }
 

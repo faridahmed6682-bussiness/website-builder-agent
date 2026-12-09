@@ -317,4 +317,45 @@ const dynamicAt = dynamicSdkImports[0].index ?? -1;
 assert.ok(dynamicAt > factoryAt && dynamicAt < factoryEnd,
   'the dynamic SDK import must live inside defaultAntigravityClientFactory (lazy), never at module top level');
 
-console.log('antigravity-proof: all checks passed (7 groups, mocked client + mocked fetch — no live API call, no real key).');
+// --- 8. M3 (audit slice 20): snapshot downloads through a streaming body
+// (real fetch) — the tar is written chunk-by-chunk with the cap enforced
+// while streaming, and the extracted files are identical to the buffered
+// path (group 2). ---
+const s8 = newState({
+  createResult: { id: 'it-h', status: 'in_progress' },
+  getQueue: [completedInteraction('it-h')],
+});
+const streamFetchImpl = (_url: string, _init?: { headers?: Record<string, string>; signal?: AbortSignal }) => {
+  const chunks: Uint8Array[] = [];
+  for (let i = 0; i < tarBuf.length; i += 8192) {
+    chunks.push(new Uint8Array(tarBuf.subarray(i, Math.min(i + 8192, tarBuf.length))));
+  }
+  return Promise.resolve({
+    ok: true,
+    status: 200,
+    arrayBuffer: () => Promise.resolve(tarArrayBuffer()),
+    body: new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const c of chunks) controller.enqueue(c);
+        controller.close();
+      },
+    }),
+  });
+};
+const r8 = await startAntigravityTask({
+  apiKey: FAKE_KEY,
+  prompt: 'Build a shop (streamed snapshot)',
+  pollMs: 5,
+  clientFactory: () => makeMock(s8),
+  fetchImpl: streamFetchImpl,
+});
+assert.equal(r8.status, 'completed', 'streamed snapshot run completes');
+assert.deepEqual(
+  r8.files.map((f) => f.path),
+  ['index.html', 'src/app.js'],
+  'streamed snapshot tar extracted + listed, same as buffered path',
+);
+assert.deepEqual(s8.deleteCalls, ['env-123'], 'environment deleted after streamed snapshot');
+await rm(r8.snapshotDir, { recursive: true, force: true });
+
+console.log('antigravity-proof: all checks passed (8 groups, mocked client + mocked fetch — no live API call, no real key).');

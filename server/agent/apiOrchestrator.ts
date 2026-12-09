@@ -6133,14 +6133,29 @@ The server will execute it immediately and send back the result so you can conti
               cancelledDuringStream = true;
               break;
             }
+            // L1 (audit slice 20): cancel the abandoned reader before the
+            // outer catch retries in place — otherwise the first response
+            // body stays open with a still-pending read while the retry
+            // opens a fresh stream (one leaked connection per stall).
+            try { await reader.cancel(); } catch { /* already closed */ }
             throw readErr;
           }
           const { done, value } = readResult;
-          if (done) break;
-
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split('\n');
-          buffer = lines.pop() || '';
+          // L2 (audit slice 20): flush the leftover buffer at stream end —
+          // a final `data: {...}` line without a trailing newline is still
+          // a line; the old `if (done) break` dropped it (often the final
+          // text/tool-call delta). The decoder is flushed too, so a split
+          // multi-byte char at the end is not lost.
+          let lines: string[];
+          if (done) {
+            buffer += decoder.decode();
+            lines = buffer.trim() ? [buffer] : [];
+            buffer = '';
+          } else {
+            buffer += decoder.decode(value, { stream: true });
+            lines = buffer.split('\n');
+            buffer = lines.pop() || '';
+          }
 
           for (const line of lines) {
             const trimmed = line.trim();
@@ -6198,6 +6213,7 @@ The server will execute it immediately and send back the result so you can conti
             }
           }
           if (streamError) break;
+          if (done) break;
         }
         break;
       } catch (roundErr: unknown) {
@@ -7517,6 +7533,10 @@ export async function runGeminiAgentLoop(
               cancelledDuringStream = true;
               break;
             }
+            // L1 (audit slice 20): release the abandoned SDK iterator
+            // before the outer catch retries in place — otherwise the
+            // first stream stays open while the retry opens a fresh one.
+            try { await streamIter.return?.(); } catch { /* already closed */ }
             throw chunkErr;
           } finally {
             clearTimeout(stallTimer);

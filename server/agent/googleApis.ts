@@ -105,7 +105,17 @@ async function getAccessToken(): Promise<string> {
     // R-MED-4: a hung token refresh used to block the call forever.
     signal: AbortSignal.timeout(30000),
   });
-  const body = (await res.json()) as TokenResponse;
+  // L4 (audit slice 20): a non-JSON error body (HTML error page, empty
+  // body) used to make res.json() throw a raw SyntaxError before the
+  // check below could produce the actionable "token refresh failed"
+  // error. Parse defensively and throw the intended error instead.
+  let body: TokenResponse;
+  try {
+    body = (await res.json()) as TokenResponse;
+  } catch {
+    cachedAccessToken = null;
+    throw new Error(`Google token refresh failed: token endpoint returned a non-JSON response (HTTP ${String(res.status)})`);
+  }
   if (!res.ok || !body.access_token) {
     cachedAccessToken = null;
     throw new Error(`Google token refresh failed: ${body.error_description || body.error || `HTTP ${String(res.status)}`}`);
@@ -205,7 +215,10 @@ export async function gmailSend(to: string, subject: string, body: string): Prom
     method: 'POST',
     body: JSON.stringify({ raw }),
   });
-  return `Email sent to ${to} (message id: ${String(sent.id)}).`;
+  // L5 (audit slice 20): GmailSendResponse.id is optional — the old
+  // `String(sent.id)` printed "message id: undefined" when the
+  // provider omitted it. Omit the id clause instead.
+  return sent.id ? `Email sent to ${to} (message id: ${sent.id}).` : `Email sent to ${to}.`;
 }
 
 export async function gmailDraft(to: string, subject: string, body: string): Promise<string> {
@@ -214,7 +227,7 @@ export async function gmailDraft(to: string, subject: string, body: string): Pro
     method: 'POST',
     body: JSON.stringify({ message: { raw } }),
   });
-  return `Draft saved (id: ${String(draft.id)}).`;
+  return draft.id ? `Draft saved (id: ${draft.id}).` : 'Draft saved.';
 }
 
 // --- Calendar ---------------------------------------------------------------
