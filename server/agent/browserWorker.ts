@@ -94,6 +94,37 @@ function toHeaderRecord(headers: HeadersInit | undefined): Record<string, string
   return { ...headers };
 }
 
+/** S08 L-5: read at most `maxChars` of a worker error body — the
+ * full body used to be buffered via res.text() and only then sliced
+ * to 200 chars, so a huge error body was fully allocated in server
+ * RAM. The classifiers only ever see the first 200 chars of the
+ * thrown message, so a 512-char cap preserves every classification. */
+const MAX_WORKER_ERROR_BODY_CHARS = 512;
+
+async function readCappedErrorText(res: Response, maxChars = MAX_WORKER_ERROR_BODY_CHARS): Promise<string> {
+  try {
+    if (!res.body || typeof res.body.getReader !== 'function') {
+      return (await res.text()).slice(0, maxChars);
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let out = '';
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      out += decoder.decode(value, { stream: true });
+      if (out.length >= maxChars) {
+        try { await reader.cancel(); } catch { /* already closed */ }
+        break;
+      }
+    }
+    out += decoder.decode();
+    return out.slice(0, maxChars);
+  } catch {
+    return '';
+  }
+}
+
 async function workerFetch(
   cfg: WorkerConfig,
   baseUrl: string,
@@ -117,17 +148,20 @@ async function workerFetch(
       headers: { 'x-api-key': cfg.apiKey, 'Content-Type': 'application/json', ...toHeaderRecord(opts.headers) },
       signal: controller.signal,
     });
+    if (!res.ok) {
+      // S08 L-5: cap the error-body read BEFORE buffering it — the
+      // old code read the whole body via res.text() first.
+      // A20 L49: worker error detail is logged server-side only.
+      const text = await readCappedErrorText(res);
+      console.warn(`Browser worker HTTP ${String(res.status)} on ${path}: ${text.slice(0, 200)}`);
+      throw httpError(`Browser worker HTTP ${String(res.status)}: ${text.slice(0, 200)}`, res.status);
+    }
     const text = await res.text();
     let body: unknown = text;
     try {
       body = JSON.parse(text);
     } catch {
       // plain-text response
-    }
-    if (!res.ok) {
-      // A20 L49: worker error detail is logged server-side only.
-      console.warn(`Browser worker HTTP ${String(res.status)} on ${path}: ${text.slice(0, 200)}`);
-      throw httpError(`Browser worker HTTP ${String(res.status)}: ${text.slice(0, 200)}`, res.status);
     }
     return body;
   } finally {
@@ -224,7 +258,9 @@ async function workerFetchBinary(
       signal: controller.signal,
     });
     if (!res.ok) {
-      const text = await res.text().catch(() => '');
+      // S08 L-5: cap the error-body read — the old code buffered the
+      // whole body via res.text() before slicing it to 200 chars.
+      const text = await readCappedErrorText(res);
       // A20 L49: the worker's error text is logged server-side only —
       // the client-facing message is a fixed string (see
       // clientSafeErrorMessage); the body is kept on the thrown error
@@ -384,8 +420,11 @@ export function isWorkerPausedError(err: unknown): boolean {
     const code = strField(body, 'code') || strField(body, 'errorCode');
     if (code === 'paused') return true;
     const field = strField(body, 'error');
-    if (field === 'paused') return true;
-    if (field && /paused/i.test(field)) return true;
+    // S08 L-2: exact match only (case-insensitive) — a structured 409
+    // naming a different problem (e.g. 'session not paused') must not
+    // count as a pause, matching isWorkerSessionGoneError. The old
+    // /paused/i substring test classified it as paused.
+    if (field && field.trim().toLowerCase() === 'paused') return true;
     // A structured 409 naming a different problem is not a pause —
     // do not let the prose fallback below reclassify it.
     if (field) return false;
@@ -859,13 +898,21 @@ function readLiveOwnersFileSnapshot(): { owners: LiveSessionOwnersSnapshot; mtim
   }
 }
 
-/** File write only (atomic tmp-file + rename). */
+/** File write only (atomic tmp-file + rename). S08 M-3: best-effort
+ * — a disk failure is logged, never thrown, matching saveBrowseJobs.
+ * Callers include sync ownership-gate accessors and functions whose
+ * contract promises they never throw, so a throw here would turn an
+ * ownership check into a route 500 or orphan a live session. */
 function writeLiveOwnersFile(snapshot: LiveSessionOwnersSnapshot): void {
-  const file = liveSessionOwnersFilePath();
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.tmp-${String(process.pid)}`;
-  fs.writeFileSync(tmp, JSON.stringify(snapshot, null, 2), 'utf-8');
-  fs.renameSync(tmp, file);
+  try {
+    const file = liveSessionOwnersFilePath();
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const tmp = `${file}.tmp-${String(process.pid)}`;
+    fs.writeFileSync(tmp, JSON.stringify(snapshot, null, 2), 'utf-8');
+    fs.renameSync(tmp, file);
+  } catch (err: unknown) {
+    console.error('[browser] Failed to persist live-session owners (in-memory record kept):', err);
+  }
 }
 
 /** Persist the map: file synchronously + write-through to the durable
@@ -1194,6 +1241,7 @@ async function liveSessionCountFor(owner: string): Promise<number> {
     owned.map(async ([id]) => ({ id, probe: await probeLiveSession(id) })),
   );
   let dropped = 0;
+  let refreshed = false;
   for (const { id, probe } of probes) {
     // R3 S03-L7: prune on last-seen-alive, not on creation — a probe
     // that finds the session alive refreshes the record, so a
@@ -1202,14 +1250,20 @@ async function liveSessionCountFor(owner: string): Promise<number> {
     // lifetime change). Only a session-gone 404 drops a record.
     if (probe === 'alive') {
       const rec = liveSessionOwners.get(id);
-      if (rec) rec.createdAtMs = Date.now();
+      if (rec) {
+        rec.createdAtMs = Date.now();
+        // S08 L-1: persist the refresh too — the old code saved only
+        // when a record dropped, so a refresh lived in memory only
+        // and a restart pruned the session by its stale file time.
+        refreshed = true;
+      }
     }
     if (probe !== 'gone') continue;
     liveSessionOwners.delete(id);
     count--;
     dropped++;
   }
-  if (dropped > 0) saveLiveSessionOwners();
+  if (dropped > 0 || refreshed) saveLiveSessionOwners();
   return count;
 }
 
@@ -1792,6 +1846,10 @@ export function buildFindExpression(query: string, index: number): string {
       range.setStart(node, at);
       range.setEnd(node, at + q.length);
       ranges.push(range);
+      // S08 L-4: enforce the 500-match cap inside this node too — the
+      // outer guard is only re-checked between nodes, so one large
+      // text node could push thousands of Range objects.
+      if (ranges.length >= 500) break;
       from = at + q.length;
     }
   }
@@ -1857,6 +1915,15 @@ export async function livePageText(sessionId: string): Promise<LivePageText> {
 
 export interface LiveUploadInput { fileName: string; mimeType?: string; base64: string; selector?: string; }
 
+/** S08 L-3: exact decoded size of a base64 string. The old
+ * `floor(len * 3 / 4)` overestimated by the padding bytes, so a file
+ * of exactly the cap (512000 bytes → 682668 chars → estimate 512001)
+ * was wrongly rejected as too large. */
+export function base64DecodedByteLength(base64: string): number {
+  const padding = base64.endsWith('==') ? 2 : base64.endsWith('=') ? 1 : 0;
+  return Math.floor((base64.length * 3) / 4) - padding;
+}
+
 /** POST /api/live/:id/upload — set a file on the page's file input.
  * The file travels as base64 in JSON; the 500 KB cap keeps the body
  * under the worker's 1 MB express.json limit. */
@@ -1865,7 +1932,7 @@ export async function uploadLiveFile(sessionId: string, file: LiveUploadInput): 
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   if (!sessionId) throw new Error('uploadLiveFile needs a session id.');
   if (!file.base64) throw new Error('upload needs base64 file data.');
-  const approxBytes = Math.floor((file.base64.length * 3) / 4);
+  const approxBytes = base64DecodedByteLength(file.base64);
   if (approxBytes > MAX_LIVE_UPLOAD_BYTES) throw new Error('File is too large — live-tab uploads are capped at 500 KB.');
   const body = await liveSessionJsonFetch(cfg, sessionId, `/api/live/${encodeURIComponent(sessionId)}/upload`, {
     method: 'POST',
@@ -2506,13 +2573,19 @@ function loadCookieStoreClaims(): CookieStoreClaims {
 
 /** File write only (atomic tmp-file + rename) — used by the hydrate
  * step when the cloud record wins, so syncing down never triggers a
- * cloud write back. */
+ * cloud write back. S08 M-3: best-effort — a disk failure is logged,
+ * never thrown, matching saveBrowseJobs; claim/gate callers must fail
+ * safe, not throw out of a claim step. */
 function writeCookieStoreClaimsFile(snapshot: CookieStoreClaims): void {
-  const file = cookieStoreOwnersFilePath();
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.tmp-${String(process.pid)}`;
-  fs.writeFileSync(tmp, JSON.stringify(snapshot, null, 2), 'utf-8');
-  fs.renameSync(tmp, file);
+  try {
+    const file = cookieStoreOwnersFilePath();
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const tmp = `${file}.tmp-${String(process.pid)}`;
+    fs.writeFileSync(tmp, JSON.stringify(snapshot, null, 2), 'utf-8');
+    fs.renameSync(tmp, file);
+  } catch (err: unknown) {
+    console.error('[browser] Failed to persist cookie-store claims (in-memory record kept):', err);
+  }
 }
 
 function saveCookieStoreClaims(): void {
@@ -2887,7 +2960,14 @@ export async function retryPendingCookieStoreMirrors(): Promise<{ retried: numbe
   let failed = 0;
   let retried = 0;
   try {
-    for (const [key, mirror] of [...pendingCookieStoreMirrors.entries()]) {
+    // S08 M-1: replay in seq order, not Map insertion order — a
+    // same-key replacement keeps its original insertion position, so
+    // a stale DELETE could replay after a newer POST (or a stale POST
+    // resurrect a deleted sign-in) with no pending record left.
+    // At most 2 entries per store, so the sort is trivial.
+    const entries = [...pendingCookieStoreMirrors.entries()]
+      .sort((a, b) => a[1].seq - b[1].seq);
+    for (const [key, mirror] of entries) {
       // R5 M-1: the snapshot was taken at flush start — re-validate
       // each entry before replaying it. A fresher write may have
       // landed (dropping this entry) or failed (replacing it with a
@@ -3215,8 +3295,9 @@ export async function livePagePdf(sessionId: string): Promise<LivePagePdf> {
   if (!base64) throw new Error('Browser worker returned no PDF for the live page.');
   // A20 H20: reject an oversize PDF from its base64 length BEFORE
   // decoding it into a Buffer — the decode itself was the unbounded
-  // allocation.
-  if (Math.floor((base64.length * 3) / 4) > MAX_LIVE_PDF_BYTES) {
+  // allocation. S08 L-3: use the padding-correct size, so a PDF of
+  // exactly the cap is admitted.
+  if (base64DecodedByteLength(base64) > MAX_LIVE_PDF_BYTES) {
     throw httpError(`Live browser PDF exceeds the ${String(Math.round(MAX_LIVE_PDF_BYTES / 1024 / 1024))} MB cap`, 413);
   }
   const bytes = Buffer.from(base64, 'base64');

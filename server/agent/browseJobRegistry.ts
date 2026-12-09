@@ -114,10 +114,27 @@ async function doLoadBrowseJobs(): Promise<void> {
   browseJobsLoaded = true;
 }
 
+/** S08 M-2: saves run through one promise chain — two concurrent
+ * recordBrowseJob calls used to snapshot the map at different times
+ * and the last rename won, silently losing the other job's record
+ * from the file (the loss only bit after a restart, when
+ * browse_resume failed closed on a paused, resumable job). The
+ * snapshot is taken inside the chained save, so it always sees the
+ * map as of its own turn. The chain itself never rejects, so one
+ * failed save never blocks later ones; the caller still awaits (and
+ * sees) its own save. */
+let saveBrowseJobsChain: Promise<void> = Promise.resolve();
+
 /** Atomic save (tmp file + rename, like jobs.ts). Best-effort: a save
  * failure is logged, never thrown — the job already runs on the
  * worker, and a failed tool call would not help the caller. */
 async function saveBrowseJobs(): Promise<void> {
+  const run = saveBrowseJobsChain.then(() => doSaveBrowseJobs());
+  saveBrowseJobsChain = run.catch(() => undefined);
+  return run;
+}
+
+async function doSaveBrowseJobs(): Promise<void> {
   const file = browseJobsFilePath();
   const snapshot: Record<string, BrowseJobRecord> = {};
   for (const [id, rec] of browseJobs) snapshot[id] = rec;
