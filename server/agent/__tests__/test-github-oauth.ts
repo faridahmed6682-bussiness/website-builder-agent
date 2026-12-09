@@ -24,17 +24,32 @@
 import assert from 'node:assert';
 import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Response } from 'express';
-import {
+
+// H2 (audit slice 29): this test used to run the real OAuth state
+// lifecycle against the REAL data/github-oauth-states.json and then
+// unconditionally deleted it — destroying any pre-existing real
+// in-flight OAuth states. It now runs in a throwaway temp dir: the
+// module is imported AFTER chdir, so production's DATA_DIR (resolved
+// from process.cwd() at import time) points at the temp dir, and the
+// real states file is snapshotted before and proven untouched after.
+const TMP_DIR = await fs.mkdtemp(path.join(os.tmpdir(), 'wba-github-oauth-'));
+const ORIG_CWD = process.cwd();
+const REAL_STATES_FILE = path.join(ORIG_CWD, 'data', 'github-oauth-states.json');
+const realStatesBefore: string | null = await fs.readFile(REAL_STATES_FILE, 'utf-8').catch(() => null);
+process.chdir(TMP_DIR);
+
+const {
   buildAuthorizeUrl,
   consumeOAuthState,
   exchangeCodeForToken,
   getOAuthCallbackUrl,
   isOAuthConfigured,
   newOAuthState,
-} from '../githubAuth.ts';
+} = await import('../githubAuth.ts');
 
 const failures: string[] = [];
 let checks = 0;
@@ -116,7 +131,7 @@ function setEnv(key: EnvKey, value: string | undefined): void {
 
 async function main(): Promise<void> {
   const savedEnv = saveEnv();
-  const statesFile = path.join(process.cwd(), 'data', 'github-oauth-states.json');
+  const statesFile = path.join(TMP_DIR, 'data', 'github-oauth-states.json');
   try {
     // --- Server lock REMOVED (2026-12-05, user order): /api/* is
     // public — no token gate on /github/oauth/start anymore. The
@@ -234,9 +249,18 @@ async function main(): Promise<void> {
       check('an unknown state is rejected', () => {
         assert.strictEqual(unknownConsume, false);
       });
-      // b stays valid for later manual runs; leave it to expire (10 min).
+      // b stays valid in THIS test's isolated states file (10 min
+      // expiry); it is discarded with the temp dir, never with the
+      // real data/github-oauth-states.json.
       check('the second state is a non-empty value', () => {
         assert.ok(b.length > 0);
+      });
+      check('states were persisted to the isolated states file, not the real one', () => {
+        const raw = fsSync.readFileSync(statesFile, 'utf-8');
+        const parsed: unknown = JSON.parse(raw);
+        assert.ok(parsed !== null && typeof parsed === 'object', 'isolated states file must hold a JSON object');
+        assert.ok(b in (parsed as Record<string, unknown>), 'unconsumed state b must be persisted in the isolated file');
+        assert.ok(!(a in (parsed as Record<string, unknown>)), 'consumed state a must not remain in the isolated file');
       });
     }
 
@@ -326,11 +350,27 @@ async function main(): Promise<void> {
   } finally {
     restoreEnv(savedEnv);
     restoreFetch();
-    await fs.rm(statesFile, { force: true }).catch(() => {});
+    // No deletion of any states file here: the isolated temp dir is
+    // removed after main() returns (below), and the REAL
+    // data/github-oauth-states.json must never be touched by this test.
   }
 }
 
-main().catch((err: unknown) => {
-  console.log(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
-  process.exitCode = 1;
-});
+main()
+  .catch((err: unknown) => {
+    console.log(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+    process.exitCode = 1;
+  })
+  .finally(async () => {
+    // Prove the real states file survived this test byte-identical —
+    // the old finally deleted it unconditionally.
+    const realStatesAfter: string | null = await fs
+      .readFile(REAL_STATES_FILE, 'utf-8')
+      .catch(() => null);
+    if (realStatesAfter !== realStatesBefore) {
+      console.error('FAIL: the real data/github-oauth-states.json changed during this test');
+      process.exitCode = 1;
+    }
+    process.chdir(ORIG_CWD);
+    await fs.rm(TMP_DIR, { recursive: true, force: true });
+  });

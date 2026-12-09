@@ -117,13 +117,28 @@ check('N1: proof closes the Export menu afterwards, and the Send / VoiceCall pin
 
 // --- N2: SandpackPreview Console toggle is py-1 (24.5px) ------------------
 check('N2: Console toggle is py-1 (24.5px), not py-0.5 (20.5px)', () => {
-  // The button inherits text-[11px] from the footer bar (line-height
-  // 16.5px): py-1 gives 8 + 16.5 = 24.5px; the old py-0.5 gave
-  // 4 + 16.5 = 20.5px, 3.5px under the 24px floor. The footer bar is
-  // h-8 (32px), so the 24.5px button still fits centred in it.
-  assert.ok(16.5 + 8 >= 24, 'py-1 Console toggle must clear the 24px floor');
-  assert.ok(16.5 + 4 < 24, 'negative control: old py-0.5 toggle (20.5px) must miss the floor');
-  assert.ok(16.5 + 8 <= 32, 'py-1 toggle must still fit the h-8 footer bar');
+  // M1 (audit slice 29): the old version asserted literal arithmetic
+  // (16.5 + 8 >= 24) against itself — it could pass while production
+  // missed the floor. Every input is now READ OUT OF SandpackPreview
+  // source: the toggle's py-1, the footer bar's text-[11px] (whose
+  // line-height is 11px x the documented 1.5 leading factor = 16.5px)
+  // and h-8. A production change to any of them moves the numbers and
+  // fails here. The old py-0.5 (4px total) stays a documented pre-fix
+  // constant for the negative control — the class is gone from source.
+  const toggleMatch = sandpackSrc.match(/'inline-flex items-center gap-1 px-2 py-([\d.]+) rounded-md/);
+  assert.ok(toggleMatch?.[1], 'Console toggle class (py-N) must exist in SandpackPreview source');
+  const togglePadPx = Number(toggleMatch[1]) * 4 * 2; // py-1 = 4px top + 4px bottom
+  const footerFontMatch = sandpackSrc.match(/className="h-8 border-t border-slate-800\/80 bg-\[#18191d\] px-3 flex items-center justify-between text-\[(\d+)px\]/);
+  assert.ok(footerFontMatch?.[1], 'footer bar class (text-[Npx]) must exist in SandpackPreview source');
+  const lineHeightPx = Number(footerFontMatch[1]) * 1.5;
+  const footerMatch = sandpackSrc.match(/className="h-(\d+) border-t border-slate-800\/80 bg-\[#18191d\]/);
+  assert.ok(footerMatch?.[1], 'footer bar class (h-N) must exist in SandpackPreview source');
+  const footerPx = Number(footerMatch[1]) * 4;
+  const togglePx = lineHeightPx + togglePadPx;
+  assert.strictEqual(togglePx, 24.5, 'py-1 Console toggle must be 24.5px tall');
+  assert.ok(togglePx >= 24, 'py-1 Console toggle must clear the 24px floor');
+  assert.ok(togglePx <= footerPx, 'py-1 toggle must still fit the h-8 footer bar');
+  assert.ok(lineHeightPx + 4 < 24, 'negative control: old py-0.5 toggle (20.5px) must miss the floor');
   mustContain(sandpackSrc, "'inline-flex items-center gap-1 px-2 py-1 rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0'", 'Console toggle is py-1');
   mustNotContain(sandpackSrc, 'px-2 py-0.5 rounded-md', 'no py-0.5 Console toggle may remain');
 });

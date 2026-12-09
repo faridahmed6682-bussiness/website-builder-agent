@@ -31,6 +31,10 @@ import { tmpdir } from 'node:os';
 
 const failures: string[] = [];
 let checks = 0;
+// L2 (audit slice 29): checks that SKIP (M73 when the build never
+// ran) are recorded here and printed in the summary — a PASS with a
+// skip must not read as full coverage.
+const skipped: string[] = [];
 
 async function check(name: string, fn: () => Promise<void> | void): Promise<void> {
   checks += 1;
@@ -39,6 +43,11 @@ async function check(name: string, fn: () => Promise<void> | void): Promise<void
   } catch (err) {
     failures.push(`${name}: ${err instanceof Error ? err.message : String(err)}`);
   }
+}
+
+function skip(note: string): void {
+  skipped.push(note);
+  console.log(`  (SKIP: ${note})`);
 }
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
@@ -683,7 +692,11 @@ await check('L86 static: history prune resolves on transaction.oncomplete', () =
 await check('M73: the production build emits a navigation fallback (verified, no fix needed)', () => {
   const swPath = path.join(repoRoot, 'dist', 'sw.js');
   if (!existsSync(swPath)) {
-    console.log('  (skip: dist/sw.js not built in this checkout — run npm run build to verify)');
+    // L2: the skip is honest ONLY when the build never ran (no
+    // dist/ at all). If dist/index.html exists, the build DID run
+    // and a missing sw.js is a real defect — failing, not skipping.
+    assert.ok(!existsSync(path.join(repoRoot, 'dist', 'index.html')), 'dist/index.html exists but dist/sw.js does not — the build ran without emitting a service worker, which is a real failure, not a skip');
+    skip('M73: dist/sw.js not built in this checkout — run npm run build to verify');
     return;
   }
   const sw = readFileSync(swPath, 'utf-8');
@@ -700,3 +713,7 @@ if (failures.length > 0) {
   process.exit(1);
 }
 console.log(`${String(checks)}/${String(checks)} checks passed`);
+if (skipped.length > 0) {
+  console.log(`${String(skipped.length)} skipped (not verified in this run — see SKIP lines above):`);
+  for (const note of skipped) console.log(`  - ${note}`);
+}

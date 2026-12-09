@@ -9,8 +9,9 @@
 //     ONE server contract (audit A20 C3): transcript/speaking/
 //     interrupted/turn-complete/status/ended/error — the old
 //     user_transcript/assistant_transcript dialect is rejected
-//   - WS URL shape (wss on https, token only when stored, conversationId
-//     threaded for the open chat — audit A20 H34)
+//   - WS URL shape (wss on https, NO token is ever passed — lock
+//     removed 2026-12-05, audit A20 H34; conversationId threaded for
+//     the open chat)
 //   - PCM base64 round-trip, 48k -> 16k downsample, 8k -> 16k upsample,
 //     RMS level; bad sample rates are dropped (audit A20 L87/L89)
 //   - Ready flow: transcripts, model audio, speaking state, mute, End
@@ -305,18 +306,36 @@ async function main(): Promise<void> {
     assert.ok(msg !== null && !('key' in msg) && !('token' in msg));
   });
 
-  // 2. WS URL shape.
+  // 2. WS URL shape. L1 (audit slice 29): §2 used to pin
+  // token-appending as if it were live behaviour, while §11 pins the
+  // opposite (no token is ever passed) — the two read as one file
+  // disagreeing with itself. The truth, per liveCall.ts: the token
+  // parameter stays only so the signature is unchanged, and the ONE
+  // production caller (connectOnce) always passes ''. The helper
+  // assertions below therefore pin the legacy parameter's URL
+  // building only; the check after them pins the production
+  // invariant — a single call site, always ''.
   check('ws url is wss on https, plain path, no token when none stored', () => {
     const url = buildLiveWsUrl('https://example.onrender.com', '');
     assert.strictEqual(url, 'wss://example.onrender.com/api/voice/live');
   });
-  check('ws url is ws on http and appends token once', () => {
+  check('ws url is ws on http and appends token once (legacy parameter only)', () => {
     const url = buildLiveWsUrl('http://localhost:3000', 'tok123');
     assert.strictEqual(url, 'ws://localhost:3000/api/voice/live?token=tok123');
   });
   check('ws url threads the conversationId (H34)', () => {
     const url = buildLiveWsUrl('https://example.onrender.com', 'tok123', 'chat-42');
     assert.strictEqual(url, 'wss://example.onrender.com/api/voice/live?token=tok123&conversationId=chat-42');
+  });
+  check('the only production caller of buildLiveWsUrl passes no token (lock removed)', () => {
+    const src = fs.readFileSync(
+      path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'liveCall.ts'),
+      'utf8',
+    );
+    const callSites = [...src.matchAll(/buildLiveWsUrl\(/g)];
+    assert.strictEqual(callSites.length, 2, `expected 2 buildLiveWsUrl mentions (definition + one caller), got ${String(callSites.length)}`);
+    assert.ok(src.includes("buildLiveWsUrl(this.origin, '', this.conversationId)"), 'the single caller must pass an empty token');
+    assert.ok(!src.includes('getServerToken'), 'liveCall.ts must not read a stored server token anymore');
   });
 
   // 3. PCM helpers.
@@ -1014,7 +1033,16 @@ async function main(): Promise<void> {
         events.push(`play-${String(this.playIndex)}`);
         setTimeout(() => { this.onended?.(); }, 60);
       }
-      stop(): void { this.onended = null; }
+      stop(): void {
+        // Like the real AudioBufferSourceNode, stop() FIRES onended
+        // (it does not null it) — speakReply's playback promise
+        // resolves on it. The old fake nulled onended here, baking
+        // the production hang into the test double (M5, audit
+        // slice 29).
+        const cb = this.onended;
+        this.onended = null;
+        cb?.();
+      }
     }
     // Buffers/sources the stubbed context creates — section-level
     // arrays, so the test reads them without aliasing `this` out of the
@@ -1075,23 +1103,36 @@ async function main(): Promise<void> {
         assert.deepStrictEqual(events, ['fetch-0', 'fetch-1', 'play-0', 'fetch-2', 'play-1', 'play-2']);
       });
       // Stopping mid-reply: chunk 2 must never be fetched — the
-      // lookahead is exactly one chunk. NOTE: the stopped speakReply
-      // never settles (pre-existing wart: stopSpeaking nulls onended,
-      // so the playback promise hangs) — race it with a timeout
-      // instead of awaiting it.
+      // lookahead is exactly one chunk. M5 (audit slice 29): the old
+      // test waited a fixed 35 ms and then raced the stopped
+      // speakReply against a 200 ms timeout it ignored — two
+      // sequential 10 ms fetches had to land inside a ~35 ms window
+      // (a ~15 ms margin that flakes under load), and the timeout
+      // hid the production wart that a stopped speakReply never
+      // settled. Now the test waits for the lookahead to LAND
+      // (both fetches issued, playback started — polled with a
+      // generous deadline, not a fixed sleep) and then asserts the
+      // stopped speakReply SETTLES.
       fetchCalls.length = 0;
       events.length = 0;
       const playedBefore = fakeSources.length;
       const stopped = speakReply(reply);
-      await sleep(35);
+      const stopDeadline = Date.now() + 5000;
+      while (!(fetchCalls.length === 2 && events.includes(`play-${String(playedBefore)}`))) {
+        if (Date.now() > stopDeadline) throw new Error('one-chunk lookahead did not land before the stop deadline');
+        await sleep(5);
+      }
       stopSpeaking();
-      await Promise.race([stopped, sleep(200).then(() => 'timeout')]);
+      const settled = await Promise.race([stopped.then(() => 'settled' as const), sleep(2000).then(() => 'timeout' as const)]);
       check('stopping mid-reply never fetches past the one-chunk lookahead (N4)', () => {
         assert.strictEqual(fetchCalls.length, 2, 'only chunks 0 (playing) + 1 (prefetched) may be fetched');
         // playIndex counts from the shared context's earlier sources,
         // so the stopped call's first playback is play-<playedBefore>.
         assert.deepStrictEqual(events, ['fetch-0', 'fetch-1', `play-${String(playedBefore)}`], 'no fetch-2, no play-1');
         assert.strictEqual(fakeSources.length - playedBefore, 1, 'only chunk 0 played');
+      });
+      check('a stopped speakReply settles instead of hanging (M5)', () => {
+        assert.strictEqual(settled, 'settled', 'stopped speakReply must resolve after stopSpeaking(), not hang forever');
       });
       stopSpeaking();
       // R3 voice R3-4: a chunk-0 fetch failure must not spend chunk 1's

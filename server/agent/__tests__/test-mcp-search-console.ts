@@ -24,14 +24,15 @@
 //
 // No live services: a FakeFirestore stands in for the Admin SDK
 // handle, and the spawned server is a local stub until the dep is
-// installed. Two checks are CONDITIONAL on integration state and
-// print SKIP instead of failing when the precondition is absent:
-//   - the Firestore round-trip (configRoutes does not know the
-//     'search-console' id until the coordinator adds it);
-//   - the live drift check (the package is not in node_modules
-//     until the coordinator adds the dep + installs).
-// Both become real checks automatically once integrated — a skip
-// line in the output says which precondition was missing.
+// installed.
+//
+// L2 (audit slice 29): the header used to claim two checks were
+// CONDITIONAL and printed SKIP when their precondition was absent —
+// that is stale. Both preconditions are now met (the coordinator
+// wired 'search-console' into configRoutes and added the dep), the
+// live drift check asserts the entry must resolve (a missing entry
+// is a real failure, not a skip), and the dead skip() helper is
+// gone. No conditional skips remain in this file.
 
 import assert from 'node:assert';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
@@ -142,7 +143,6 @@ const DUMMY_SITE_URL = 'sc-domain:example.com';
 const DUMMY_SITE_URLS = 'sc-domain:example.com,https://example.com/';
 
 const failures: string[] = [];
-const skipped: string[] = [];
 let checks = 0;
 
 async function check(name: string, fn: () => void | Promise<void>): Promise<void> {
@@ -152,11 +152,6 @@ async function check(name: string, fn: () => void | Promise<void>): Promise<void
   } catch (err) {
     failures.push(`${name}: ${err instanceof Error ? err.message : String(err)}`);
   }
-}
-
-function skip(note: string): void {
-  skipped.push(note);
-  console.log(`SKIP: ${note}`);
 }
 
 /** Minimal JSON-RPC-over-stdio client for a spawned MCP server.
@@ -905,10 +900,6 @@ async function main(): Promise<void> {
   }
 
   console.log(`\n${String(checks - failures.length)}/${String(checks)} checks passed.`);
-  if (skipped.length > 0) {
-    console.log(`${String(skipped.length)} skipped (pre-integration, become real checks after the coordinator wires the server):`);
-    for (const note of skipped) console.log(`  - ${note}`);
-  }
   if (failures.length > 0) {
     console.error('FAILURES:');
     for (const f of failures) console.error(`  - ${f}`);

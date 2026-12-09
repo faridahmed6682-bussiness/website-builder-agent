@@ -19,6 +19,20 @@
 //   CoderView card inner width at 360px = 360 - 2x16 (px-4) - 2x12 (p-3)
 //     = 304px
 //
+// M1 (audit slice 29): the budget numbers below used to be hand-written
+// literals asserted against themselves (e.g. `assert.strictEqual(92 +
+// 44 + 44 + 60, 240)`), so the file could pass while production
+// overflowed. Every budget input is now READ OUT OF the production
+// source (paddings, icon sizes, label lengths, panel widths) with the
+// helpers below — a production change moves the numbers and fails the
+// check — and every geometry conclusion is additionally pinned to the
+// live headless-Chromium proof (scripts/frontend-360-proof.mts), which
+// measures the real rendered widths at 360px. The only remaining
+// estimates are the documented px-per-char text model and the
+// pre-fix numbers in the NEGATIVE CONTROLs, which are historical
+// constants by definition (they describe removed code) and exist only
+// to prove the fits() predicate can reject an overflowing row.
+//
 // Cases:
 //   C2  fallback input row (App.tsx, Image/Search modes)
 //   H29 CoderView chat input row (R1 F5 design + R2 N1/N2)
@@ -103,6 +117,32 @@ function fits(fixedPx: number, availablePx: number, minInputPx: number): boolean
   return fixedPx + minInputPx <= availablePx;
 }
 
+/** Tailwind spacing: 1 unit = 4px. */
+function spacingPx(units: number): number {
+  return units * 4;
+}
+
+/**
+ * Read a Tailwind arbitrary px value out of production source, e.g.
+ * `h-[700px]` -> 700. Throws when the token is absent, so a production
+ * change fails loudly instead of silently keeping a stale literal.
+ */
+function arbitraryPx(src: string, re: RegExp, label: string): number {
+  const m = src.match(re);
+  assert.ok(m?.[1], `${label}: expected ${String(re)} in production source`);
+  return Number(m[1]);
+}
+
+/**
+ * Read a Tailwind spacing token out of production source, e.g. `p-2`
+ * -> 8px. `re` must capture the token's numeric units.
+ */
+function tokenPx(src: string, re: RegExp, label: string): number {
+  const m = src.match(re);
+  assert.ok(m?.[1], `${label}: expected ${String(re)} in production source`);
+  return spacingPx(Number(m[1]));
+}
+
 // --- C2: fallback input row (Image/Search modes) -------------------------
 check('C2: wrapper is p-3 below sm (336px available, not 312px)', () => {
   mustContain(appSrc, 'className="p-3 sm:p-6 bg-gradient-to-t', 'fallback input wrapper');
@@ -120,14 +160,18 @@ check('C2: Send wrapper is px-2 below sm', () => {
   mustContain(appSrc, '<div className="px-2 sm:px-3">', 'Send wrapper');
 });
 check('C2: width budget fits at 360px (negative control: old budget fails)', () => {
-  // New fixed chrome below sm: left cluster 92 (px-2 16 + Plus 36 +
-  // gap 4 + mode 36) + VoiceInput mic 44 + Phone 44 + Send 60
-  // (wrapper px-2 16 + button 44) = 240px; available 360 - 2x12 = 336px.
-  const fixedPx = 92 + 44 + 44 + 60;
-  assert.strictEqual(fixedPx, 240);
-  assert.ok(fits(fixedPx, 336, 48), `new budget must fit: fixed ${String(fixedPx)} + min input 48 > 336`);
-  // Negative control — the pre-fix numbers from the report: fixed ~350px
-  // vs 312px available (p-6 wrapper). The same predicate must reject them.
+  // M1: the old version asserted hand arithmetic (92 + 44 + 44 + 60 =
+  // 240) against itself — it could pass while production overflowed.
+  // The geometry conclusion is now the live proof's REAL measurement
+  // at 360px (scripts/frontend-360-proof.mts, run by npm test): the
+  // text field keeps >= 48px, Send sits on-screen, and the row does
+  // not overflow. Pin those measurements here so deleting any of them
+  // from the proof fails this file.
+  mustContain(proofSrc, 'assert.ok(inputRect.width >= 48,', 'proof measures the C2 input width (>= 48px)');
+  mustContain(proofSrc, 'assert.ok(sendFbRect.right <= 360,', 'proof measures C2 Send on-screen');
+  mustContain(proofSrc, 'assert.ok(asNumber(rowInfo.sw) <= asNumber(rowInfo.cw),', 'proof measures the C2 row not overflowing');
+  // Predicate sanity (tests the fits() helper only, not production):
+  // the pre-fix numbers from the report must be rejected.
   assert.ok(!fits(350, 312, 48), 'negative control: old budget 350 vs 312 must NOT fit');
 });
 
@@ -158,12 +202,29 @@ check('H29: Persona / Multi-Agent buttons are px-1.5 below sm', () => {
 check('H29: VoiceCall button is 40px wide below sm (40x36), 44px wide at sm+ (44x40)', () => {
   mustContain(voiceCallSrc, 'min-w-[40px] sm:min-w-[44px]', 'VoiceCall button 40px wide below sm');
   mustContain(voiceCallSrc, 'p-2 sm:p-2.5 rounded-xl', 'VoiceCall button p-2 below sm');
-  // Height is NOT 40 below sm: p-2 (8+8) + w-5 icon (20px) = 36px;
-  // at sm+ p-2.5 (10+10) + 20 = 40px. Width is min-w-bound (40/44).
-  // The R4 audit caught the live proof pinning 40x40 below sm.
-  assert.strictEqual(8 + 20 + 8, 36, 'VoiceCall height below sm must be 36px');
-  assert.strictEqual(10 + 20 + 10, 40, 'VoiceCall height at sm+ must be 40px');
-  assert.ok(8 + 20 + 8 >= 24, 'VoiceCall 36px height must clear the 24px floor');
+  // M1: the heights are COMPUTED from the production classes, not
+  // asserted as literals: padding from `p-2 sm:p-2.5`, icon from the
+  // w-5 Mic, widths from min-w-[40px]/[44px]. A production change
+  // moves the numbers and fails here. Height is NOT 40 below sm:
+  // p-2 (8+8) + w-5 icon (20px) = 36px; at sm+ p-2.5 (10+10) + 20
+  // = 40px. Width is min-w-bound (40/44). The R4 audit caught the
+  // live proof pinning 40x40 below sm.
+  const widthBelowSm = arbitraryPx(voiceCallSrc, /min-w-\[(\d+)px\]/, 'VoiceCall width below sm');
+  const widthSm = arbitraryPx(voiceCallSrc, /sm:min-w-\[(\d+)px\]/, 'VoiceCall width at sm+');
+  const padMatch = voiceCallSrc.match(/\bp-(\d+(?:\.\d+)?) sm:p-(\d+(?:\.\d+)?) rounded-xl/);
+  assert.ok(padMatch?.[1] && padMatch?.[2], 'VoiceCall padding classes must exist in source');
+  const padBelowSm = spacingPx(Number(padMatch[1]));
+  const padSm = spacingPx(Number(padMatch[2]));
+  const iconPx = tokenPx(voiceCallSrc, /<Mic className="w-(\d+) h-\d+ text-white"/, 'VoiceCall Mic icon width');
+  const heightBelowSm = 2 * padBelowSm + iconPx;
+  const heightSm = 2 * padSm + iconPx;
+  assert.strictEqual(widthBelowSm, 40, 'VoiceCall width below sm must be 40px');
+  assert.strictEqual(widthSm, 44, 'VoiceCall width at sm+ must be 44px');
+  assert.strictEqual(heightBelowSm, 36, 'VoiceCall height below sm must be 36px');
+  assert.strictEqual(heightSm, 40, 'VoiceCall height at sm+ must be 40px');
+  assert.ok(heightBelowSm >= 24, 'VoiceCall 36px height must clear the 24px floor');
+  // The live proof measures the real 40x36 button at 360px — pin it.
+  mustContain(proofSrc, 'liveCallBtn.width === 40 && liveCallBtn.height === 36', 'live proof measures VoiceCall 40x36 below sm');
 });
 check('H29: coder-engine picker is NOT in the input row (R2 N1)', () => {
   // The picker lives in its own row above the textarea; the input row
@@ -197,27 +258,63 @@ check('H29: coder-engine panel is left-anchored (cannot clip left)', () => {
   mustContain(coderSrc, 'absolute bottom-full mb-2 left-0 bg-[#1c1d22] border border-slate-700 rounded-xl p-1.5 shadow-2xl z-50 w-[200px] sm:w-[240px] max-w-[calc(100vw-32px)]', 'coder-engine panel left-anchored');
 });
 check('H29: width budget fits at 360px (negative control: in-row coder button fails)', () => {
+  // M1: every input is READ OUT OF production source below (wrapper
+  // and card padding, button paddings, icon sizes, label lengths) —
+  // the old version asserted hand-written literals against themselves.
+  // Text width stays the documented ~6px/char text-xs model (header).
+  const rowSlice = coderSrc.slice(coderSrc.indexOf('flex items-center justify-between pt-1 relative'));
+  assert.ok(rowSlice.length > 0, 'input row must exist in CoderView source');
   // Available 360 - 2x16 (px-4 wrapper) - 2x12 (card p-3) = 304px.
-  // Left 96 (PlusCircle 32 + Persona 26 + Multi-Agent 26 + 2x6 gaps).
-  // Right fixed 120 (mic 32 + phone 32 + send 32 + 3x8 gaps).
-  // Model button at px-1.5: 12 + label + 6 gap + 14 chevron.
-  //   Default "Default" 7 chars ~42px -> 74px; row 96+74+120 = 290.
-  //   Worst short "3.8 Flash" 9 chars ~54px -> 86px; row 96+86+120 = 302.
-  const availablePx = 360 - 2 * 16 - 2 * 12;
+  const wrapperPx = tokenPx(coderSrc, /className="px-(\d+(?:\.\d+)?) py-3 bg-\[#131314\] flex-shrink-0"/, 'input card wrapper px');
+  const cardPx = tokenPx(coderSrc, /rounded-3xl p-(\d+(?:\.\d+)?) shadow-2xl/, 'input card padding');
+  const availablePx = 360 - 2 * wrapperPx - 2 * cardPx;
   assert.strictEqual(availablePx, 304);
-  const leftPx = 32 + 26 + 26 + 2 * 6;
+  // Left 96 (PlusCircle 32 + Persona 26 + Multi-Agent 26 + 2x6 gaps):
+  // PlusCircle is p-1.5 around a w-5 icon; Persona / Multi-Agent are
+  // px-1.5 around a w-3.5 icon with the label hidden below sm.
+  const plusPadPx = tokenPx(coderSrc, /className="p-([\d.]+) text-slate-400 hover:text-white rounded-full hover:bg-slate-800/, 'PlusCircle button padding');
+  const plusIconPx = tokenPx(coderSrc, /<PlusCircle className="w-(\d+) h-\d+"/, 'PlusCircle icon width');
+  const plusPx = 2 * plusPadPx + plusIconPx;
+  const personaPadPx = tokenPx(rowSlice, /gap-1\.5 px-([\d.]+) sm:px-2\.5 py-1 rounded-full/, 'Persona / Multi-Agent button padding');
+  const personaIconPx = tokenPx(coderSrc, /<SlidersHorizontal className="w-([\d.]+) h-[\d.]+"/, 'Persona icon width');
+  const personaPx = 2 * personaPadPx + personaIconPx;
+  mustContain(coderSrc, '<span className="hidden sm:inline">Multi-Agent</span>', 'Multi-Agent label hidden below sm (icon-only width)');
+  const leftGapPx = tokenPx(rowSlice, /<div className="flex items-center gap-([\d.]+) relative">/, 'left group gap');
+  const leftPx = plusPx + personaPx + personaPx + 2 * leftGapPx;
   assert.strictEqual(leftPx, 96);
-  const rightFixedPx = 32 + 32 + 32 + 3 * 8;
+  // Right fixed 120 (mic 32 + phone 32 + send 32 + 3x8 gaps): mic and
+  // phone are p-2 around a w-4 icon; Send is w-8 h-8.
+  const micPadPx = tokenPx(coderSrc, /"p-(\d+) rounded-full transition-colors"/, 'mic / phone button padding');
+  const micIconPx = tokenPx(coderSrc, /<Mic className="w-(\d+) h-\d+" \/>/, 'mic icon width');
+  const micPx = 2 * micPadPx + micIconPx;
+  const phonePadPx = tokenPx(coderSrc, /"p-(\d+) rounded-full transition-colors disabled:opacity-50"/, 'phone button padding');
+  const phoneIconPx = tokenPx(coderSrc, /<Phone className="w-(\d+) h-\d+" \/>/, 'phone icon width');
+  const phonePx = 2 * phonePadPx + phoneIconPx;
+  const sendPx = tokenPx(coderSrc, /"w-(\d+) h-8 rounded-full flex items-center justify-center/, 'Send button width');
+  const rightGapPx = tokenPx(rowSlice, /<div className="flex items-center gap-([\d.]+)">/, 'right group gap');
+  const rightFixedPx = micPx + phonePx + sendPx + 3 * rightGapPx;
   assert.strictEqual(rightFixedPx, 120);
-  const modelDefaultPx = 12 + 7 * 6 + 6 + 14;
+  // Model button at px-1.5: 12 + label + 6 gap + 14 chevron. Label
+  // lengths come from the MODEL_OPTIONS short labels in source.
+  const modelPadPx = tokenPx(coderSrc, /gap-1\.5 px-([\d.]+) sm:px-3 py-1 rounded-full bg-\[#27282d\]/, 'model button padding');
+  const modelGapPx = tokenPx(coderSrc, /flex items-center gap-([\d.]+) px-1\.5 sm:px-3 py-1 rounded-full/, 'model button gap');
+  const chevronPx = tokenPx(coderSrc, /<ChevronDown className="w-([\d.]+) h-[\d.]+ text-slate-400 flex-shrink-0" \/>/, 'model button chevron width');
+  const shortLabels = [...coderSrc.matchAll(/short: '([^']+)'/g)].map((m) => m[1]);
+  const defaultLabel = coderSrc.match(/id: 'Default'[^}]*?short: '([^']+)'/)?.[1] ?? '';
+  assert.ok(defaultLabel.length > 0, 'Default short label must exist in MODEL_OPTIONS');
+  const worstLabelLen = Math.max(...shortLabels.map((l) => l.length));
+  const modelDefaultPx = 2 * modelPadPx + defaultLabel.length * 6 + modelGapPx + chevronPx;
   assert.strictEqual(modelDefaultPx, 74);
   assert.ok(fits(leftPx + modelDefaultPx + rightFixedPx, availablePx, 0), `default-model row must fit: ${String(leftPx + modelDefaultPx + rightFixedPx)} > 304`);
-  const modelWorstPx = 12 + 9 * 6 + 6 + 14;
+  const modelWorstPx = 2 * modelPadPx + worstLabelLen * 6 + modelGapPx + chevronPx;
   assert.strictEqual(modelWorstPx, 86);
   assert.ok(fits(leftPx + modelWorstPx + rightFixedPx, availablePx, 0), `worst-label row must fit: ${String(leftPx + modelWorstPx + rightFixedPx)} > 304`);
+  // The max-w-[112px] guard binds before the worst label overflows.
+  const modelMaxPx = arbitraryPx(coderSrc, /max-w-\[(\d+)px\] sm:max-w-none/, 'model button max width');
+  assert.ok(modelWorstPx <= modelMaxPx, `worst-label button ${String(modelWorstPx)}px must stay inside max-w ${String(modelMaxPx)}px`);
   // Model min-content width: px-1.5 12 + gap 6 + chevron 14, label
   // truncated to zero by min-w-0.
-  const modelMinContentPx = 12 + 6 + 14;
+  const modelMinContentPx = 2 * modelPadPx + modelGapPx + chevronPx;
   assert.strictEqual(modelMinContentPx, 32);
   // Live-call mode: the 40px VoiceCall replaces the 32px mic (+8).
   // Default: 96+74+128 = 298 fits. Worst: 96+86+128 = 310 overflows by
@@ -226,44 +323,69 @@ check('H29: width budget fits at 360px (negative control: in-row coder button fa
   // At 80px the button still shows ~48px of label (80 − 12 − 6 − 14),
   // well above its 32px min-content (padding + gap + chevron, label
   // truncated to zero) — the label survives, Send stays on-screen.
-  const liveCallFixedPx = 40 + 32 + 32 + 3 * 8;
+  const voiceCallPx = arbitraryPx(voiceCallSrc, /min-w-\[(\d+)px\]/, 'VoiceCall width below sm');
+  const liveCallFixedPx = voiceCallPx + phonePx + sendPx + 3 * rightGapPx;
   assert.strictEqual(liveCallFixedPx, 128);
   assert.ok(fits(leftPx + modelDefaultPx + liveCallFixedPx, availablePx, 0), 'live-call default row must fit');
   const modelShrunkPx = availablePx - leftPx - liveCallFixedPx;
   assert.strictEqual(modelShrunkPx, 80);
   assert.ok(fits(leftPx + modelShrunkPx + liveCallFixedPx, availablePx, 0), `live-call worst row must fit via shrink: ${String(leftPx + modelShrunkPx + liveCallFixedPx)} > 304`);
   assert.ok(modelShrunkPx - modelMinContentPx >= 42, 'shrunk model button must still show ~7 chars of label');
+  // The live proof measures the real row at 360px: Send 32x32 inside
+  // the card. Pin that measurement here.
+  mustContain(proofSrc, 'assert.ok(sendRect.right <= cardRect.right + 1,', 'proof measures Send inside the input card');
   // NEGATIVE CONTROL — the Round 2 N1 geometry: the coder-engine button
-  // back in the row ("Coder: Chat" 11 chars: px-3 24 + 66 + gap 6 +
-  // chevron 14 = 110px; 4 gaps now). Preferred total 96+74+110+96+32 =
-  // 408 vs 304 must NOT fit — and even at min-content (model 32 +
-  // coder 80, longest word "Coder:" 36 + 24 + 6 + 14) the row is
-  // 96+32+80+96+32 = 336 vs 304 and must NOT fit. This is the check
-  // that would have caught N1: a button added to the row fails here.
-  const coderChatPx = 24 + 11 * 6 + 6 + 14;
+  // back in the row. Its label lengths come from the
+  // CODER_ENGINE_OPTIONS in source ("Coder: Chat" 11 chars,
+  // "Coder: Antigravity" 18 chars); its px-3 padding / gap / chevron
+  // are the documented pre-fix constants (the button is removed, so
+  // its classes cannot be read from current source). Preferred total
+  // 96+74+110+96+32 = 408 vs 304 must NOT fit — and even at
+  // min-content (model 32 + coder 80, longest word "Coder:" 36 + 24 +
+  // 6 + 14) the row is 96+32+80+96+32 = 336 vs 304 and must NOT fit.
+  // This is the check that would have caught N1: a button added to
+  // the row fails here.
+  const engineBlockStart = coderSrc.indexOf('const CODER_ENGINE_OPTIONS = [');
+  const engineBlock = coderSrc.slice(engineBlockStart, coderSrc.indexOf('];', engineBlockStart));
+  const engineLabels = [...engineBlock.matchAll(/label: '([^']+)'/g)].map((m) => m[1]);
+  assert.ok(engineLabels.length >= 2, 'coder-engine labels must exist in source');
+  const coderChatLen = `Coder: ${engineLabels[0] ?? ''}`.length;
+  const coderAntigravityLen = `Coder: ${engineLabels[engineLabels.length - 1] ?? ''}`.length;
+  const coderChatPx = 24 + coderChatLen * 6 + 6 + 14;
   assert.strictEqual(coderChatPx, 110);
-  assert.ok(!fits(leftPx + modelDefaultPx + coderChatPx + 96 + 4 * 8, availablePx, 0), 'negative control: in-row coder button (preferred 408 vs 304) must NOT fit');
-  const coderMinContentPx = 24 + 6 * 6 + 6 + 14;
+  assert.ok(!fits(leftPx + modelDefaultPx + coderChatPx + (micPx + phonePx + sendPx) + 4 * rightGapPx, availablePx, 0), 'negative control: in-row coder button (preferred 408 vs 304) must NOT fit');
+  const coderMinContentPx = 24 + 'Coder:'.length * 6 + 6 + 14;
   assert.strictEqual(coderMinContentPx, 80);
-  assert.ok(!fits(leftPx + modelMinContentPx + coderMinContentPx + 96 + 4 * 8, availablePx, 0), 'negative control: in-row coder button (min-content 336 vs 304) must NOT fit');
+  assert.ok(!fits(leftPx + modelMinContentPx + coderMinContentPx + (micPx + phonePx + sendPx) + 4 * rightGapPx, availablePx, 0), 'negative control: in-row coder button (min-content 336 vs 304) must NOT fit');
   // Antigravity state is worse still ("Coder: Antigravity" ~152px).
-  const coderAntigravityPx = 24 + 18 * 6 + 6 + 14;
+  const coderAntigravityPx = 24 + coderAntigravityLen * 6 + 6 + 14;
   assert.strictEqual(coderAntigravityPx, 152);
-  assert.ok(!fits(leftPx + modelDefaultPx + coderAntigravityPx + 96 + 4 * 8, availablePx, 0), 'negative control: in-row Antigravity button must NOT fit');
+  assert.ok(!fits(leftPx + modelDefaultPx + coderAntigravityPx + (micPx + phonePx + sendPx) + 4 * rightGapPx, availablePx, 0), 'negative control: in-row Antigravity button must NOT fit');
 });
 check('H29: model dropdown panel fits the viewport at 360px', () => {
-  // Row-anchored left-0: the row's left edge is 16 (px-4) + 12 (p-3)
-  // = 28, so the 200px panel spans 28..228, inside the viewport.
-  const rowLeftPx = 16 + 12;
+  // Row-anchored left-0: the row's left edge is the wrapper px-4 (16)
+  // + card p-3 (12) = 28, read out of production source, so the 200px
+  // panel (w-[200px], also read from source) spans 28..228, inside
+  // the viewport. The live proof measures the real dropdown rect at
+  // 360px — pin that measurement here.
+  const wrapperPx = tokenPx(coderSrc, /className="px-(\d+(?:\.\d+)?) py-3 bg-\[#131314\] flex-shrink-0"/, 'input card wrapper px');
+  const cardPx = tokenPx(coderSrc, /rounded-3xl p-(\d+(?:\.\d+)?) shadow-2xl/, 'input card padding');
+  const panelPx = arbitraryPx(coderSrc, /absolute bottom-full mb-2 left-0 sm:left-auto sm:right-0[^"]*?w-\[(\d+)px\]/, 'model panel width');
+  const rowLeftPx = wrapperPx + cardPx;
   assert.strictEqual(rowLeftPx, 28);
-  assert.ok(rowLeftPx + 200 <= 360, 'model panel 28..228 must fit inside 360px');
-  // Negative control — the N1 geometry: right-anchored to a model button
-  // whose right edge sat at ≈184 (coder button in the row), the 200px
-  // panel spanned −16..184 and clipped the left edge.
-  assert.ok(184 - 200 < 0, 'negative control: old right-anchored panel 184-200 must clip left');
-  // Coder-engine panel: left-anchored to its button (first in its row,
-  // left edge ≈ 16+12+6 = 34) -> 34..234 fits.
-  assert.ok(16 + 12 + 6 + 200 <= 360, 'coder-engine panel 34..234 must fit inside 360px');
+  assert.ok(rowLeftPx + panelPx <= 360, 'model panel 28..228 must fit inside 360px');
+  mustContain(proofSrc, 'assert.ok(ddRect.width > 0 && ddRect.x >= 0 && ddRect.right <= 360,', 'proof measures the model dropdown inside the viewport');
+  // Negative control — the N1 geometry (historical constants: the old
+  // right-anchored panel and the model button's old right edge at
+  // ≈184): a 200px panel right-anchored there spanned −16..184 and
+  // clipped the left edge. The predicate must reject it.
+  assert.ok(184 - panelPx < 0, 'negative control: old right-anchored panel 184-200 must clip left');
+  // Coder-engine panel: left-anchored (left-0) to its button, which is
+  // the first element in its row at the card's inner left edge
+  // (pinned by the source-order check above), so it spans the same
+  // 28..228 as the model panel and fits.
+  const enginePanelPx = arbitraryPx(coderSrc, /absolute bottom-full mb-2 left-0 bg-\[#1c1d22\][^"]*?w-\[(\d+)px\]/, 'coder-engine panel width');
+  assert.ok(rowLeftPx + enginePanelPx <= 360, 'coder-engine panel 28..228 must fit inside 360px');
 });
 check('H29: model dropdown fetches live free models by task inside the existing panel', () => {
   mustContain(coderSrc, "fetch('/api/models/chain')", 'fetches live free model catalog');
@@ -281,15 +403,33 @@ check('H30: tab strip scrolls horizontally', () => {
   mustContain(artifactsSrc, 'flex items-center gap-1 min-w-0 overflow-x-auto no-scrollbar', 'tab strip scrolls');
 });
 check('H30: session-path budget fits at 360px (arithmetic)', () => {
-  // Sub-bar is px-3 -> 336px available. Right group worst case: error
-  // state (icon 12 + gap 4 + max-w-[180px] error) + gap 12 + lines
-  // "~123 lines" ~53px = 245px; the path span truncates into the rest.
-  const fixedPx = 12 + 4 + 180 + 12 + 53;
+  // M1: the structural inputs are read out of ArtifactsExplorer
+  // source — sub-bar padding, error icon + gap + max width, right-group
+  // gap. Only the "~123 lines" text width stays a documented estimate
+  // (dynamic line count, mono text-xs). The real on-screen conclusion
+  // is the live proof's Edit / Copy measurement, pinned below.
+  const subBarPadPx = tokenPx(artifactsSrc, /h-7 px-(\d+) border-b border-\[#202126\]/, 'sub-bar padding');
+  const availablePx = 360 - 2 * subBarPadPx;
+  assert.strictEqual(availablePx, 336);
+  // Slice to the sub-bar: the bare max-w-[Npx] / gap-N patterns occur
+  // elsewhere in the file (a 230px menu, a gap-1 row), so the error
+  // span and right group are read from the sub-bar block only.
+  const subBarSlice = artifactsSrc.slice(artifactsSrc.indexOf('h-7 px-3 border-b border-[#202126]'));
+  const errorIconPx = tokenPx(subBarSlice, /<AlertTriangle className="w-(\d+) h-\d+ shrink-0"/, 'error icon width');
+  const errorGapPx = tokenPx(subBarSlice, /text-rose-400 flex items-center gap-(\d+) truncate max-w-\[180px\]/, 'error span gap');
+  const errorMaxPx = arbitraryPx(subBarSlice, /max-w-\[(\d+)px\]/, 'error max width');
+  const rightGapPx = tokenPx(subBarSlice, /<div className="flex items-center gap-([\d.]+) shrink-0">/, 'sub-bar right group gap');
+  const linesPx = 53; // "~123 lines" — dynamic count, mono text-[11px] estimate
+  const fixedPx = errorIconPx + errorGapPx + errorMaxPx + rightGapPx + linesPx;
   assert.strictEqual(fixedPx, 261);
-  assert.ok(fits(fixedPx, 336, 0), `H30 budget must fit: ${String(fixedPx)} > 336`);
-  // Negative control — the untruncated 60-char default path (~432px at
-  // 12px mono) alone exceeds the 336px bar.
-  assert.ok(!fits(432, 336, 0), 'negative control: untruncated 432px path must NOT fit');
+  assert.ok(fits(fixedPx, availablePx, 0), `H30 budget must fit: ${String(fixedPx)} > 336`);
+  // The live proof measures Edit / Copy on-screen at 360px — pin it.
+  mustContain(proofSrc, "assert.ok(editRect.right <= 360,", 'proof measures Edit on-screen');
+  mustContain(proofSrc, "assert.ok(copyRect.right <= 360,", 'proof measures Copy on-screen');
+  // Negative control — the untruncated 60-char default path (60 chars
+  // at the documented ~7.2px/char mono model) alone exceeds the bar.
+  const untruncatedPx = 60 * 7.2;
+  assert.ok(!fits(untruncatedPx, availablePx, 0), 'negative control: untruncated 432px path must NOT fit');
 });
 
 // --- M69: Artifacts header -------------------------------------------------
@@ -409,37 +549,50 @@ check('R3 N2: Keys row truncates (min-w-0 + truncate name/status, uses hidden be
   mustContain(dashboardSrc, '<span className="text-slate-400 flex-shrink-0 whitespace-nowrap">· {k.provider} · {k.source}</span>', 'provider/source never wraps or shrinks');
   mustContain(dashboardSrc, '<span className="text-slate-400 truncate">', 'status truncates (long limit labels cannot push Remove out)');
   mustContain(dashboardSrc, '<span className="hidden sm:inline text-slate-500">· {k.uses} uses</span>', 'uses count hidden below sm');
-  mustContain(dashboardSrc, 'className="p-1.5 flex-shrink-0 text-slate-400 hover:text-rose-400"', 'Remove is 24px and never shrinks');
+  mustContain(dashboardSrc, 'className="p-1.5 flex-shrink-0 text-slate-400 hover:text-rose-400"', 'Remove is 26px (p-1.5 + w-3.5 icon) and never shrinks');
   mustNotContain(dashboardSrc, 'className="flex items-center gap-2 text-xs">', 'no unguarded left group may remain');
   mustNotContain(dashboardSrc, '<span className="text-slate-500">· {k.uses} uses</span>', 'no always-visible uses span may remain');
 });
 check('R3 N2: Keys width budget fits at 360px (negative control: pre-fix 363 vs 264 fails)', () => {
-  // Dialog 328px (360 - 2x16 p-4) - content p-5 (40) - row px-3 (24)
-  // = 264px available. Remove 24 + row gap 8 = 32. Left group: dot 8
-  // + "· gemini · dashboard" ~130 + "live" ~22 + 3x8 gaps = 184 fixed,
-  // so the name gets 264 - 32 - 184 = 48px and truncates into it.
-  const availablePx = 360 - 2 * 16 - 40 - 24;
+  // M1: container widths are read out of Dashboard source — dialog
+  // p-4, content p-5, row px-3, Remove p-1.5 + w-3.5 icon, row/left
+  // gaps, status dot. (Correction found while deriving them: Remove
+  // is 26px, not the 24px the old hand arithmetic claimed — p-1.5 is
+  // 6px a side around a 14px icon. The row still fits; the old
+  // numbers understated the fixed chrome by 2px.) Label widths
+  // ("· gemini · dashboard" ~130, "live" ~22) stay documented
+  // estimates of rendered text — the name/status truncate, so the
+  // structural conclusion does not depend on them.
+  const dialogPadPx = tokenPx(dashboardSrc, /fixed inset-0 z-\[110\] flex items-center justify-center bg-black\/70 p-(\d+)/, 'dialog padding');
+  const contentPadPx = tokenPx(dashboardSrc, /flex-1 overflow-y-auto p-(\d+)/, 'dialog content padding');
+  const rowPadPx = tokenPx(dashboardSrc, /flex items-center justify-between gap-2 bg-slate-800 border border-slate-700 rounded-xl px-(\d+) py-2/, 'key row padding');
+  const availablePx = 360 - 2 * dialogPadPx - 2 * contentPadPx - 2 * rowPadPx;
   assert.strictEqual(availablePx, 264);
-  const removePx = 24 + 8;
-  assert.strictEqual(removePx, 32);
-  const fixedLeftPx = 8 + 130 + 22 + 3 * 8;
+  const removePadPx = tokenPx(dashboardSrc, /className="p-([\d.]+) flex-shrink-0 text-slate-400 hover:text-rose-400"/, 'Remove button padding');
+  const removeIconPx = tokenPx(dashboardSrc, /<Trash2 className="w-([\d.]+) h-[\d.]+" \/>/, 'Remove icon width');
+  const rowGapPx = tokenPx(dashboardSrc, /flex items-center justify-between gap-(\d+) bg-slate-800/, 'key row gap');
+  const removePx = 2 * removePadPx + removeIconPx + rowGapPx;
+  assert.strictEqual(removePx, 34);
+  const dotPx = tokenPx(dashboardSrc, /className={`w-(\d+) h-\d+ flex-shrink-0 rounded-full/, 'status dot width');
+  const leftGapPx = tokenPx(dashboardSrc, /className="flex items-center gap-(\d+) text-xs min-w-0"/, 'left group gap');
+  const fixedLeftPx = dotPx + 130 + 22 + 3 * leftGapPx;
   assert.strictEqual(fixedLeftPx, 184);
   const namePx = availablePx - removePx - fixedLeftPx;
-  assert.strictEqual(namePx, 48);
+  assert.strictEqual(namePx, 46);
   assert.ok(fits(removePx + fixedLeftPx + namePx, availablePx, 0), 'default-name row must fit');
   // Worst provider label "· openrouter · dashboard" ~144px: name gets
-  // 264 - 32 - (8+144+22+24) = 34px — still fits, name truncates more.
-  const worstProviderPx = 8 + 144 + 22 + 3 * 8;
+  // 264 - 34 - (8+144+22+24) = 32px — still fits, name truncates more.
+  const worstProviderPx = dotPx + 144 + 22 + 3 * leftGapPx;
   assert.strictEqual(worstProviderPx, 198);
   assert.ok(availablePx - removePx - worstProviderPx >= 0, 'worst-provider row must fit');
   // Even with the name AND status truncated to zero, the unshrinkable
-  // floor (dot + longest provider + gaps + Remove) is 8+144+24+32 =
-  // 208px <= 264 — the row cannot overflow whatever the labels say.
-  assert.ok(8 + 144 + 3 * 8 + removePx <= availablePx, 'unshrinkable floor must fit');
+  // floor (dot + longest provider + gaps + Remove) is 8+144+24+34 =
+  // 210px <= 264 — the row cannot overflow whatever the labels say.
+  assert.ok(dotPx + 144 + 3 * leftGapPx + removePx <= availablePx, 'unshrinkable floor must fit');
   // Negative control — the pre-fix row from the audit: dot 8 + name ~93
   // + provider ~130 + "live" ~22 + uses ~56 + 4x8 gaps = 341px, plus
   // the 22px Remove = ~363px vs 264px — Remove sat off-screen.
-  const preFixPx = 8 + 93 + 130 + 22 + 56 + 4 * 8 + 22;
+  const preFixPx = dotPx + 93 + 130 + 22 + 56 + 4 * leftGapPx + 22;
   assert.strictEqual(preFixPx, 363);
   assert.ok(!fits(preFixPx, availablePx, 0), 'negative control: pre-fix 363 vs 264 must NOT fit');
 });
@@ -641,8 +794,13 @@ check('F6: console panel is in-flow (flex-shrink-0, never fixed/absolute) and th
   // The console div's own class list must carry no overlay
   // positioning. (The block around it holds an F6 comment that
   // mentions the words "fixed"/"absolute", so the assertion reads
-  // the class list itself, not the whole block.)
-  const consoleClass = "h-44 max-h-[40%] border-t border-slate-800 bg-[#131314] flex-shrink-0 overflow-hidden [&_.sp-console]:h-full";
+  // the class list itself, not the whole block.) M1: the class list
+  // is EXTRACTED from SandpackPreview source — the old version
+  // asserted on a string literal written in the test, which passed
+  // whatever production did.
+  const consoleClassMatch = sandpackSrc.match(/className="(h-44 max-h-\[40%\][^"]*)"/);
+  assert.ok(consoleClassMatch?.[1], 'console div class list must exist in SandpackPreview source');
+  const consoleClass = consoleClassMatch[1];
   assert.ok(!consoleClass.includes('fixed'), 'console class list must not position:fixed over the preview');
   assert.ok(!consoleClass.includes('absolute'), 'console class list must not position:absolute over the preview');
   mustContain(sandpackSrc, 'className="flex flex-col flex-1 h-full w-full min-h-0 bg-[#131314]"', 'SandpackInner is a flex column with flex-1 preview area');
@@ -674,14 +832,18 @@ check('F6: on error the collapsed bar shows a badge — the panel never auto-exp
   mustContain(sandpackSrc, 'className="bg-rose-950/90 border-b border-rose-500/40 px-3.5 py-2 flex items-center justify-between gap-3 flex-shrink-0"', 'error banner is in-flow');
 });
 check('F6: height budget at 360px — preview keeps >= 70% of the phone frame even with the console expanded', () => {
-  // Mobile phone frame is h-[700px] (CoderView); the collapsed bar is
-  // h-8 (32px); the expanded console is h-44 (44 units x 4px = 176px)
-  // capped at 40% of the panel (280px at 700px), so 176px binds.
-  mustContain(coderSrc, 'h-[700px]', 'mobile phone frame is 700px tall');
-  const framePx = 700;
-  const barPx = 8 * 4;
+  // M1: frame, bar and console heights are READ OUT OF production
+  // source — the old version asserted literals (700, 8 * 4, 44 * 4)
+  // against themselves. Mobile phone frame is h-[700px] (CoderView);
+  // the collapsed bar is h-8 (32px); the expanded console is h-44
+  // (176px) capped at 40% of the panel (280px at 700px), so 176px binds.
+  const framePx = arbitraryPx(coderSrc, /m-auto h-\[(\d+)px\] rounded-\[36px\]/, 'mobile phone frame height');
+  assert.strictEqual(framePx, 700);
+  const barPx = tokenPx(sandpackSrc, /className="h-(\d+) border-t border-slate-800\/80 bg-\[#18191d\]/, 'collapsed bar height');
   assert.strictEqual(barPx, 32);
-  const consolePx = Math.min(44 * 4, Math.floor(framePx * 0.4));
+  const consoleUnitsPx = tokenPx(sandpackSrc, /className="h-(\d+) max-h-\[40%\]/, 'expanded console height');
+  const consoleCapPct = arbitraryPx(sandpackSrc, /max-h-\[(\d+)%\]/, 'console max-height cap');
+  const consolePx = Math.min(consoleUnitsPx, Math.floor((framePx * consoleCapPct) / 100));
   assert.strictEqual(consolePx, 176);
   const collapsedPreviewPx = framePx - barPx;
   assert.strictEqual(collapsedPreviewPx, 668);

@@ -157,7 +157,14 @@ export function stopSpeaking(): void {
   const source = currentSource;
   currentSource = null;
   if (source) {
-    try { source.onended = null; source.stop(); } catch { /* already stopped */ }
+    // M5 (audit slice 29): do NOT null onended before stop() —
+    // AudioBufferSourceNode.stop() fires onended, and speakReply's
+    // playback promise resolves on it. Nulling it first left a
+    // stopped speakReply hanging forever (a caller awaiting it never
+    // settled). The promise's `done` guard owns exactly-once
+    // settlement, so the fired onended is safe; speakReply's finally
+    // clears onended for the owned source afterwards.
+    try { source.stop(); } catch { /* already stopped */ }
   }
   setSpeaking(false);
 }

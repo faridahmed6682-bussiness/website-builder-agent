@@ -98,6 +98,42 @@ function errText(r: unknown): string {
 }
 
 // ---------------------------------------------------------------------------
+// M3 (audit slice 29): the H40/M85 "no key material" checks used to
+// assert exactly ONE fake key value plus a three-name filename ban —
+// a backup leaking a different secret (any other key value, or the
+// same Firebase key under another filename) passed. The checks below
+// now scan every archived/cloned/snapshotted file's CONTENT against
+// generic secret shapes (any Google/Groq/GitHub key, any PEM key, any
+// apiKey/client_secret/SECRET assignment), and gate every filename
+// through production's own deny lists (isSecretBasename /
+// isArchiveExcludedBasename) instead of a hand-kept three-name list.
+// The fake Firebase key is still asserted explicitly too — it proves
+// the generic AIza pattern fires on a real key-shaped value.
+// ---------------------------------------------------------------------------
+const SECRET_CONTENT_PATTERNS: Array<{ re: RegExp; label: string }> = [
+  { re: /AIza[0-9A-Za-z_-]{10,}/, label: 'Google API key (AIza…)' },
+  { re: /sk-[A-Za-z0-9]{10,}/, label: 'sk- secret key' },
+  { re: /gsk_[A-Za-z0-9]{10,}/, label: 'Groq key (gsk_…)' },
+  { re: /ghp_[A-Za-z0-9]{10,}/, label: 'GitHub PAT (ghp_…)' },
+  { re: /-----BEGIN [A-Z ]*PRIVATE KEY-----/, label: 'PEM private key' },
+  { re: /\bapiKey\s*[:=]/, label: 'apiKey assignment' },
+  { re: /client_secret\s*[:=]/i, label: 'client_secret assignment' },
+  { re: /\bSECRET\s*=/, label: 'SECRET= assignment' },
+];
+
+function assertNoKeyMaterial(content: string, where: string): void {
+  for (const { re, label } of SECRET_CONTENT_PATTERNS) {
+    assert.strictEqual(re.test(content), false, `${where} must not contain key material (${label})`);
+  }
+}
+
+function assertNotSecretFile(name: string, where: string): void {
+  const base = name.split('/').pop() || '';
+  assert.strictEqual(isSecretBasename(base), false, `${where}: ${name} is a secret file by production's deny list`);
+  assert.strictEqual(isArchiveExcludedBasename(name), false, `${where}: ${name} is archive-excluded by production's deny list`);
+}
+
+// ---------------------------------------------------------------------------
 // H1 — OPTIONS no longer bypasses server auth (SUPERSEDED 2026-12-05 by
 // the server-lock removal, user order "হ্যাঁ, তালা খুলে দাও"): there is
 // no server token anymore, so /api/* is public and the old
@@ -242,9 +278,10 @@ await check('H40: backup ZIP of a Firebase-wired project has no key material', a
   const entries = zip.getEntries();
   const names = entries.map((e) => e.entryName);
   for (const name of names) {
-    const base = name.split('/').pop() || '';
-    assert.strictEqual(base === 'firebase.js' || base === '.env' || base === '.env.staging', false, `${name} must not be in the backup`);
-    assert.strictEqual(zip.readAsText(name).includes(FAKE_FIREBASE_KEY), false, `${name} must not contain the Firebase apiKey`);
+    assertNotSecretFile(name, 'backup ZIP');
+    const content = zip.readAsText(name);
+    assertNoKeyMaterial(content, `backup ZIP entry ${name}`);
+    assert.strictEqual(content.includes(FAKE_FIREBASE_KEY), false, `${name} must not contain the Firebase apiKey`);
   }
   assert.ok(names.some((n) => n === 'projects/session_a/app.js'), 'app.js must still be backed up');
   assert.ok(names.some((n) => n === 'projects/session_a/style.css'), 'style.css must still be backed up');
@@ -258,23 +295,53 @@ await check('H40/M85: clone drops secret + Firebase files', async () => {
   await assert.rejects(fs.stat(path.join(dest, '.env.staging')));
   const appJs = await fs.readFile(path.join(dest, 'app.js'), 'utf-8');
   assert.ok(appJs.includes('shop'));
+  // M3: the filename bans above are not the whole property — every
+  // cloned file's name AND content must be key-free, so a secret
+  // smuggled under another name (or a key pasted into an app file)
+  // fails here instead of passing on a three-name list.
+  const clonedNames: string[] = [];
+  const walkClone = async (dir: string): Promise<void> => {
+    for (const e of await fs.readdir(dir, { withFileTypes: true })) {
+      const fp = path.join(dir, e.name);
+      if (e.isDirectory()) await walkClone(fp);
+      else clonedNames.push(fp);
+    }
+  };
+  await walkClone(dest);
+  assert.ok(clonedNames.length > 0, 'clone must contain files to scan');
+  for (const fp of clonedNames) {
+    assertNotSecretFile(fp, 'clone');
+    assertNoKeyMaterial(await fs.readFile(fp, 'utf-8'), `cloned file ${path.relative(dest, fp)}`);
+  }
 });
 await check('M85: version snapshot drops secret + Firebase files', async () => {
   const version = await createVersion('session_a', 'a20 test');
   assert.ok(version, 'snapshot must be created');
   const snapDir = path.join(TMP_DIR, 'data', 'versions', 'session_a', version.id);
   const names: string[] = [];
+  const snapPaths: string[] = [];
   const walk = async (dir: string): Promise<void> => {
     for (const e of await fs.readdir(dir, { withFileTypes: true })) {
       const fp = path.join(dir, e.name);
       if (e.isDirectory()) await walk(fp);
-      else names.push(e.name);
+      else {
+        names.push(e.name);
+        snapPaths.push(fp);
+      }
     }
   };
   await walk(snapDir);
   assert.ok(names.includes('index.html'), 'index.html must be snapshotted');
   for (const banned of ['firebase.js', '.env', '.env.staging']) {
     assert.strictEqual(names.includes(banned), false, `${banned} must not be snapshotted`);
+  }
+  // M3: same as the backup/clone checks — every snapshotted file's
+  // name AND content must be key-free, not just index.html's content
+  // against one fake value.
+  assert.ok(snapPaths.length > 0, 'snapshot must contain files to scan');
+  for (const fp of snapPaths) {
+    assertNotSecretFile(fp, 'version snapshot');
+    assertNoKeyMaterial(await fs.readFile(fp, 'utf-8'), `snapshot file ${path.relative(snapDir, fp)}`);
   }
   const indexHtml = await fs.readFile(path.join(snapDir, 'index.html'), 'utf-8');
   assert.strictEqual(indexHtml.includes(FAKE_FIREBASE_KEY), false);

@@ -99,6 +99,20 @@ function check(name: string, fn: () => void | Promise<void>): Promise<void> {
     });
 }
 
+/**
+ * L3 (audit slice 29): poll `cond` until true or the deadline passes,
+ * throwing on timeout. Sibling files use 5–60 s deadlines for async
+ * stage transitions (test-r2-deploy.ts waitForDeployTerminal 60 s;
+ * test-voice-live.ts waitFor 5 s) — a 1 s bound flakes under load.
+ */
+async function waitFor(cond: () => boolean, timeoutMs: number, what: string): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!cond()) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
 // ---------------------------------------------------------------------------
 // H1 — chat/session ownership (the registry all route checks use).
 // ---------------------------------------------------------------------------
@@ -327,11 +341,11 @@ await check('H6: legacy record is visible to legacy only', async () => {
 });
 await check('H6: deploy with no session refuses (no shared-root fallback)', async () => {
   // startDeploy resolves with the job; the failure lands on the job
-  // itself (stage 'error') — poll briefly for the terminal stage.
+  // itself (stage 'error') — wait up to 5 s for the terminal stage
+  // (L3: the old 50x20 ms poll gave the async deploy path 1 s max,
+  // a false failure under load).
   const job = await startDeploy({ repo: 'owner/repo-legacy' });
-  for (let i = 0; i < 50 && job.stage !== 'error' && job.stage !== 'setup-needed'; i++) {
-    await new Promise((r) => setTimeout(r, 20));
-  }
+  await waitFor(() => job.stage === 'error' || job.stage === 'setup-needed', 5000, 'deploy job to reach a terminal stage');
   assert.strictEqual(job.stage, 'error', `deploy without a session must end in error, got ${job.stage}`);
   assert.ok((job.error || '').includes('No built project found yet'), `unexpected deploy error: ${job.error || job.message}`);
 });

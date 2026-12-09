@@ -139,6 +139,10 @@ const DUMMY_HOST = 'sentry.example.com';
 
 const failures: string[] = [];
 let checks = 0;
+// L2 (audit slice 29): checks that SKIP (live drift when the package
+// is not installed) are recorded here and printed in the summary —
+// a PASS with skips must not read as full coverage.
+const skipped: string[] = [];
 
 async function check(name: string, fn: () => void | Promise<void>): Promise<void> {
   checks += 1;
@@ -147,6 +151,11 @@ async function check(name: string, fn: () => void | Promise<void>): Promise<void
   } catch (err) {
     failures.push(`${name}: ${err instanceof Error ? err.message : String(err)}`);
   }
+}
+
+function skip(note: string): void {
+  skipped.push(note);
+  console.log(`  (SKIP: ${note})`);
 }
 
 /** Minimal JSON-RPC-over-stdio client for the spawned MCP server. */
@@ -550,7 +559,12 @@ async function main(): Promise<void> {
     await check('live drift: --skills inspect lists exactly the 54 read-only tools, no write tools', async () => {
       const entry = liveEntryPoint();
       if (!entry) {
-        console.log('  (SKIP: @sentry/mcp-server not installed and no verification copy in /tmp — install is the coordinator step)');
+        // The skip is honest ONLY when the package is genuinely not
+        // installed — if it were installed, liveEntryPoint() would
+        // have returned it, so a null here for any other reason must
+        // fail instead of passing silently.
+        assert.equal(resolveSentryEntryPoint(), null, 'live drift skip is only honest when @sentry/mcp-server is not installed');
+        skip('live drift --skills inspect: @sentry/mcp-server not installed and no verification copy in /tmp — install is the coordinator step');
         return;
       }
       const env = { SENTRY_AUTH_TOKEN: DUMMY_TOKEN };
@@ -576,7 +590,8 @@ async function main(): Promise<void> {
     await check('live drift: default skill set (no --skills) DOES list the excluded tools — the flag matters', async () => {
       const entry = liveEntryPoint();
       if (!entry) {
-        console.log('  (SKIP: @sentry/mcp-server not installed and no verification copy in /tmp — install is the coordinator step)');
+        assert.equal(resolveSentryEntryPoint(), null, 'live drift skip is only honest when @sentry/mcp-server is not installed');
+        skip('live drift default set: @sentry/mcp-server not installed and no verification copy in /tmp — install is the coordinator step');
         return;
       }
       const listed = await listToolsViaStdio('node', [entry], { SENTRY_AUTH_TOKEN: DUMMY_TOKEN }, 30_000);
@@ -598,6 +613,10 @@ async function main(): Promise<void> {
     process.exit(1);
   }
   console.log(`test-mcp-sentry: ${String(checks)}/${String(checks)} checks passed`);
+  if (skipped.length > 0) {
+    console.log(`${String(skipped.length)} skipped (live drift not verified in this run — see SKIP lines above):`);
+    for (const note of skipped) console.log(`  - ${note}`);
+  }
 }
 
 await main();

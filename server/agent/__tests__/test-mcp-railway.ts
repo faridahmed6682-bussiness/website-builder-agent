@@ -110,6 +110,10 @@ const OTHER_TOKEN = 'railway-dummy-api-token-for-tests-only-0002';
 
 const failures: string[] = [];
 let checks = 0;
+// L2 (audit slice 29): checks that SKIP (live drift when the CLI is
+// not installed) are recorded here and printed in the summary — a
+// PASS with skips must not read as full coverage.
+const skipped: string[] = [];
 
 async function check(name: string, fn: () => void | Promise<void>): Promise<void> {
   checks += 1;
@@ -118,6 +122,11 @@ async function check(name: string, fn: () => void | Promise<void>): Promise<void
   } catch (err) {
     failures.push(`${name}: ${err instanceof Error ? err.message : String(err)}`);
   }
+}
+
+function skip(note: string): void {
+  skipped.push(note);
+  console.log(`  (SKIP: ${note})`);
 }
 
 /** Minimal JSON-RPC-over-stdio client for the spawned MCP server. */
@@ -627,6 +636,8 @@ async function main(): Promise<void> {
     await check('LIVE: real server spawns and lists exactly the 47 tools (dummy token)', async () => {
       if (!live) {
         assert.equal(railwayEntryPointExists(), false, 'skip is only honest when the package is absent');
+        assert.strictEqual((process.env.RAILWAY_MCP_TEST_CLI || '').trim(), '', 'skip is only honest when no test CLI is configured (a set-but-missing RAILWAY_MCP_TEST_CLI must fail, not skip)');
+        skip('LIVE tool listing: @railway/cli not installed and no test CLI configured');
         return;
       }
       // Generous timeout: cold-starting the CLI took ~6s in probes.
@@ -653,7 +664,16 @@ async function main(): Promise<void> {
     });
 
     await check('LIVE: whoami with a dummy token fails honestly on auth (token path is used)', async () => {
-      if (!live) return; // Same skip basis as the listing check.
+      if (!live) {
+        // Same skip basis as the listing check — and it must be the
+        // SAME basis: the package absent and no test-CLI override
+        // configured. A RAILWAY_MCP_TEST_CLI pointing at a missing
+        // file is a misconfiguration, not a skip reason.
+        assert.equal(railwayEntryPointExists(), false, 'skip is only honest when the package is absent');
+        assert.strictEqual((process.env.RAILWAY_MCP_TEST_CLI || '').trim(), '', 'skip is only honest when no test CLI is configured (a set-but-missing RAILWAY_MCP_TEST_CLI must fail, not skip)');
+        skip('LIVE whoami: @railway/cli not installed and no test CLI configured');
+        return;
+      }
       const res = await callToolViaStdio(live.command, live.args, { RAILWAY_API_TOKEN: DUMMY_TOKEN }, 'whoami', 60000);
       const text = JSON.stringify(res);
       assert.ok(!text.includes(DUMMY_TOKEN), 'the auth error must never echo the token');
@@ -677,7 +697,11 @@ async function main(): Promise<void> {
       // package files are executed) — only when a test CLI binary
       // is available.
       const cli = (process.env.RAILWAY_MCP_TEST_CLI || '').trim();
-      if (!cli || !fs.existsSync(cli)) return;
+      if (!cli) {
+        skip('LIVE node-wrapper: no RAILWAY_MCP_TEST_CLI configured');
+        return;
+      }
+      assert.ok(fs.existsSync(cli), `RAILWAY_MCP_TEST_CLI points at a missing file: ${cli} — fix the override instead of skipping`);
       const wrapperPath = path.join(os.tmpdir(), `railway-wrapper-test-${process.pid}.mjs`);
       fs.writeFileSync(
         wrapperPath,
@@ -761,6 +785,10 @@ async function main(): Promise<void> {
     process.exit(1);
   }
   console.log(`test-mcp-railway: ${String(checks)}/${String(checks)} checks passed`);
+  if (skipped.length > 0) {
+    console.log(`${String(skipped.length)} skipped (live drift not verified in this run — see SKIP lines above):`);
+    for (const note of skipped) console.log(`  - ${note}`);
+  }
 }
 
 await main();
