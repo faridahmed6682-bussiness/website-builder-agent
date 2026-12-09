@@ -40,19 +40,18 @@
 // in production.
 //
 // SCOPING — read-only, ownerOnly: false: any SIGNED-IN user gets the
-// tool; a signed-out visitor gets zero MCP tools (the gate below
-// returns no tools when signedIn is false). The client derives
+// tool; a signed-out visitor gets zero MCP tools (server/mcp/tools.ts
+// gates this — the per-server turn gate that used to live here was
+// removed as dead code, audit slice 21 L6). The client derives
 // "signed in" from the verified Google identity for the turn's pairing
-// (getGoogleIdentity) — this file takes it as an explicit boolean so
-// the gate stays pure and testable without Firestore.
+// (getGoogleIdentity).
 //
 // FAILURE ISOLATION — a dead Sequential Thinking server (bad entry
 // point, spawn failure, tools/list timeout) must never break a turn or
-// boot: the gate returns { available: false } and the client proceeds
-// without the tool. listSequentialThinkingMcpTools() never throws —
-// it reports a listing failure as { tools: [], error } instead.
+// boot: the client proceeds without the tool.
+// listSequentialThinkingMcpTools() never throws — it reports a listing
+// failure as { tools: [], error } instead.
 import fs from 'node:fs';
-import { isMcpServerEnabledForUser } from '../config.ts';
 import { resolveServerEntry } from '../resolveEntry.ts';
 import type { McpServerDef } from '../types.ts';
 
@@ -182,66 +181,9 @@ export async function listSequentialThinkingMcpTools(options?: {
 }
 
 // ---------------------------------------------------------------------------
-// Turn gate — the single decision the MCP client calls per turn
+// Turn gating — REMOVED (audit slice 21, L6). This module used to carry
+// a per-server turn gate (getSequentialThinkingMcpToolsForTurn) that
+// duplicated the production path in server/mcp/tools.ts (getMcpTools /
+// executeMcpTool) but was never called in production, so the two could
+// drift silently. Turn scoping lives in tools.ts only now.
 // ---------------------------------------------------------------------------
-
-export type SequentialThinkingMcpAvailability = 'ok' | 'signed-out' | 'disabled';
-
-export interface SequentialThinkingMcpTurnGate {
-  available: boolean;
-  reason: SequentialThinkingMcpAvailability;
-  /** mcp_sequential_thinking_* tool names when available, otherwise []. */
-  tools: string[];
-}
-
-export interface SequentialThinkingMcpTurnContext {
-  /** True when the turn has a verified signed-in Google identity.
-   * The client derives this from getGoogleIdentity() for the turn's
-   * pairing — a signed-out visitor is never signed in. */
-  signedIn: boolean;
-  /** Verified Firebase uid, for the per-user enabled toggle. Null
-   * (no verified identity) is disabled (H5) — env defaults are
-   * never served without a uid. */
-  uid?: string | null;
-}
-
-export interface SequentialThinkingMcpTurnGateDeps {
-  /** Override for tests: the enabled flag without touching config/env. */
-  enabledOverride?: boolean;
-}
-
-/**
- * Decide whether this turn gets the Sequential Thinking tool, in
- * order: signed in? → enabled for this user? Any "no" yields zero
- * tools and a reason — the server stays down and the turn proceeds
- * without it. Never throws (an enabled-check failure falls back to
- * the def default, true — hiding a read-only server on a transient
- * config blip would be the F11 failure mode), never touches the
- * network, never needs a credential. A signed-out visitor gets no MCP
- * tools at all (per the task's scoping rule); a signed-in non-owner
- * DOES get this read-only tool (ownerOnly is false — unlike the
- * GitHub/Supabase servers).
- */
-export async function getSequentialThinkingMcpToolsForTurn(
-  ctx: SequentialThinkingMcpTurnContext,
-  deps?: SequentialThinkingMcpTurnGateDeps,
-): Promise<SequentialThinkingMcpTurnGate> {
-  const none = (reason: SequentialThinkingMcpAvailability): SequentialThinkingMcpTurnGate => ({
-    available: false,
-    reason,
-    tools: [],
-  });
-  if (!ctx.signedIn) return none('signed-out');
-  let enabled: boolean;
-  if (deps?.enabledOverride !== undefined) {
-    enabled = deps.enabledOverride;
-  } else {
-    try {
-      enabled = await isMcpServerEnabledForUser(ctx.uid ?? null, sequentialThinkingDef);
-    } catch {
-      enabled = sequentialThinkingDef.defaultEnabled;
-    }
-  }
-  if (!enabled) return none('disabled');
-  return { available: true, reason: 'ok', tools: sequentialThinkingMcpToolNames() };
-}

@@ -125,8 +125,6 @@ const {
   buildSearchConsoleSpawn,
   buildSearchConsoleSpawnArgs,
   buildSearchConsoleSpawnEnv,
-  isSearchConsoleMcpAllowedForTurn,
-  searchConsoleToolNamesForTurn,
   prefixSearchConsoleToolName,
   scrubSearchConsoleSecrets,
 } = await import('../../mcp/servers/search-console.ts');
@@ -765,6 +763,49 @@ async function main(): Promise<void> {
       });
     });
 
+    // L1 (audit slice 21): a partial stored trio must NEVER be
+    // completed from env — the credential read layer merges env over
+    // the doc, so without the stored-fields filter in
+    // readSearchConsoleMcpConfig the resolver would see a mixed trio
+    // as complete and spawn against it. Env must supply the whole
+    // trio or nothing.
+    await check('L1: partial stored trio is not completed from env (no mixed halves)', async () => {
+      const encId = await encryptSecretString(DUMMY_CLIENT_ID);
+      const encSecret = await encryptSecretString(DUMMY_CLIENT_SECRET);
+      fakeDb.store.set(`nexus_users/${UID}/mcp/search-console`, {
+        ownerUid: UID,
+        serverId: 'search-console',
+        schemaVersion: 1,
+        enabled: true,
+        credentials: { clientId: encId, clientSecret: encSecret },
+        updatedAtMs: Date.now(),
+      });
+      process.env.GSC_REFRESH_TOKEN = DUMMY_REFRESH_TOKEN;
+      try {
+        const read = await readSearchConsoleMcpConfig(UID);
+        assert.ok(read);
+        assert.equal(read!.clientId, DUMMY_CLIENT_ID, 'stored client id reads');
+        assert.equal(read!.clientSecret, DUMMY_CLIENT_SECRET, 'stored client secret reads');
+        assert.equal(read!.refreshToken, undefined, 'env refresh token must not complete the stored trio');
+        assert.equal(hasSearchConsoleTrio(read), false, 'partial stored trio is not a trio');
+        const resolved = await resolveSearchConsoleConfigForTurn(UID);
+        assert.ok(resolved);
+        assert.equal(resolved!.partialTrio, true, 'env supplying only the missing third reads as a partial trio');
+        assert.equal(buildSearchConsoleSpawn(resolved), null, 'no spawn from a mixed trio');
+        const { searchConsoleDef } = await import('../../mcp/registry.ts');
+        assert.equal(await searchConsoleDef.resolveCredentials!({ uid: UID, pairingId: null }), null, 'hook must not spawn a mixed trio');
+      } finally {
+        delete process.env.GSC_REFRESH_TOKEN;
+        fakeDb.store.delete(`nexus_users/${UID}/mcp/search-console`);
+        await writeSearchConsoleMcpConfig(UID, {
+          enabled: false,
+          clientId: DUMMY_CLIENT_ID,
+          clientSecret: DUMMY_CLIENT_SECRET,
+          refreshToken: DUMMY_REFRESH_TOKEN,
+        });
+      }
+    });
+
     await check('encryption helpers: round-trip, wrong shape -> null', async () => {
       const enc = await encryptSecretString(DUMMY_REFRESH_TOKEN);
       assert.equal(typeof enc, 'string');
@@ -775,33 +816,12 @@ async function main(): Promise<void> {
       assert.equal(await decryptSecretString(''), null);
     });
 
-    await check('owner gating: signed-out / non-owner -> zero tools; admin -> full list', () => {
-      const names = [
-        'mcp_search_console_gsc_list_sites',
-        'mcp_search_console_gsc_query_search_analytics',
-        'other_tool',
-      ];
-      assert.deepEqual(searchConsoleToolNamesForTurn(names, null), []);
-      assert.deepEqual(searchConsoleToolNamesForTurn(names, undefined), []);
-      assert.deepEqual(searchConsoleToolNamesForTurn(names, { email: null }), []);
-      assert.deepEqual(
-        searchConsoleToolNamesForTurn(names, { email: 'someone@example.com' }),
-        [],
-        'non-owner signed-in user gets none',
-      );
-      assert.equal(isSearchConsoleMcpAllowedForTurn({ email: 'someone@example.com' }), false);
-      assert.equal(isSearchConsoleMcpAllowedForTurn({ email: null }), false);
-      // The two centralized admins (googleSignIn.ts ADMIN_EMAILS).
-      for (const admin of ['faridahmed6682@gmail.com', 'foridahmed6682@gmail.com']) {
-        assert.equal(isSearchConsoleMcpAllowedForTurn({ email: admin }), true);
-        assert.deepEqual(searchConsoleToolNamesForTurn(names, { email: admin }), [
-          'mcp_search_console_gsc_list_sites',
-          'mcp_search_console_gsc_query_search_analytics',
-        ]);
-      }
-      // Pairing-owner gate also allows (isOwnerRequest, server/auth.ts).
-      assert.equal(isSearchConsoleMcpAllowedForTurn({ email: null, isOwnerRequest: true }), true);
-      assert.equal(isSearchConsoleMcpAllowedForTurn({ email: 'someone@example.com', isOwnerRequest: false }), false);
+    // Owner gating REMOVED (audit slice 21, L6): the per-server owner
+    // gate (isSearchConsoleMcpAllowedForTurn /
+    // searchConsoleToolNamesForTurn) was dead code in production —
+    // turn scoping lives in server/mcp/tools.ts, covered by
+    // test-mcp-client.ts. Only the prefix helper remains here.
+    await check('tool naming: prefix helper namespaces raw tool names', () => {
       assert.equal(prefixSearchConsoleToolName('gsc_list_sites'), `${MCP_SEARCH_CONSOLE_TOOL_PREFIX}gsc_list_sites`);
     });
 
@@ -832,11 +852,8 @@ async function main(): Promise<void> {
       assert.ok(!stderr.includes(DUMMY_REFRESH_TOKEN), 'server stderr must never contain the token');
       assert.ok(!stderr.includes(DUMMY_CLIENT_SECRET), 'server stderr must never contain the secret');
       const prefixed = names.map(prefixSearchConsoleToolName);
-      assert.equal(
-        searchConsoleToolNamesForTurn(prefixed, { email: 'faridahmed6682@gmail.com' }).length,
-        names.length,
-      );
-      assert.deepEqual(searchConsoleToolNamesForTurn(prefixed, { email: 'someone@example.com' }), []);
+      assert.equal(prefixed.length, names.length);
+      assert.ok(prefixed.every((n) => n.startsWith(MCP_SEARCH_CONSOLE_TOOL_PREFIX)), 'every prefixed name must carry the prefix');
     });
 
     await check('read-only, tested: write-tool calls answer -32602 Tool not found', async () => {

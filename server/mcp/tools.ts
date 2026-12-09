@@ -45,6 +45,7 @@ import { isMcpServerEnabledForUser } from './config.ts';
 import { getServerDef, listServerDefs } from './registry.ts';
 import { isGitHubWriteTool, isGitHubWriteAllowed, resolveGitHubAllowedRepos } from './servers/github.ts';
 import { isSupabaseWriteTool, isSupabaseWriteEnabledForTurn } from './servers/supabase.ts';
+import { isSentryWriteTool } from './servers/sentry.ts';
 import { isStripeWriteTool, isStripeWriteEnabledForTurn } from './servers/stripe.ts';
 import {
   isRailwayDestructiveTool,
@@ -125,9 +126,26 @@ function rateLimitKey(pairingId: string, serverId: string): string {
   return `${pairingId}::${serverId}`;
 }
 
+/** Drop every rate-limit entry whose whole window has expired, so a
+ * (pairing, server) key that stops calling does not stay in the map
+ * for the process lifetime (L5, audit slice 21 — the old code only
+ * pruned a key's array when that key was checked again, and never
+ * deleted the entry). The map is bounded by the (pairing, server)
+ * pairs that actually call, so the sweep is a handful of entries. */
+function pruneExpiredRateLimitEntries(nowMs: number): void {
+  const cutoff = nowMs - MCP_CALL_RATE_WINDOW_MS;
+  for (const [key, stamps] of callTimestamps) {
+    if (!stamps.some((t) => t > cutoff)) callTimestamps.delete(key);
+  }
+}
+
 /** True when this call is within budget (and the attempt is
  * recorded). False when the caller is over budget. */
 export function checkMcpCallRateLimit(pairingId: string, serverId: string, nowMs = Date.now()): boolean {
+  // L5: prune expired entries first — a key whose window expired
+  // since its last call is gone before this key's window is judged,
+  // so abandoned keys never accumulate.
+  pruneExpiredRateLimitEntries(nowMs);
   const key = rateLimitKey(pairingId, serverId);
   const cutoff = nowMs - MCP_CALL_RATE_WINDOW_MS;
   const kept = (callTimestamps.get(key) ?? []).filter((t) => t > cutoff);
@@ -143,6 +161,12 @@ export function checkMcpCallRateLimit(pairingId: string, serverId: string, nowMs
 /** Test-only: drop all rate-limit state. Production never calls it. */
 export function resetMcpCallRateLimitsForTests(): void {
   callTimestamps.clear();
+}
+
+/** Test-only: how many (pairing, server) keys the rate-limit map
+ * currently holds. Production never calls it. */
+export function mcpRateLimitMapSizeForTests(): number {
+  return callTimestamps.size;
 }
 
 /** One audit line per MCP tool call outcome: pairing (first 8 chars
@@ -365,6 +389,14 @@ export function mcpToOpenAITools(declarations: FunctionDeclaration[]): Array<Rec
  *   for the turn (per-user doc writeEnabled or
  *   STRIPE_MCP_ALLOW_WRITES=1). The proxy has no --read-only flag,
  *   so this gate is the only backstop.
+ * - Sentry write tools (onboarding_status_update,
+ *   submit_feedback_to_sentry_team — the two mutating tools the
+ *   --skills inspect listing contains) are ALWAYS refused: Sentry
+ *   has no write opt-in, so there is no turn in which the model may
+ *   call them — same always-refuse shape as GitHub's
+ *   create_repository. The other 24 write-capable Sentry tools never
+ *   reach a call (the --skills inspect spawn flag keeps them
+ *   unlisted), so this gate only has to cover the two listed ones.
  * - Railway destructive tools (delete/remove/redeploy/scale/...)
  *   run only when the turn's user message explicitly asked for that
  *   action (see isRailwayDestructiveExplicitlyRequested); `deploy`
@@ -502,6 +534,16 @@ export async function executeMcpTool(
       logMcpCall(pairingId, parsed.serverId, realToolName, false, 'refused=stripe-read-only');
       return { error: 'Stripe is in read-only mode — enable writes in Keys → MCP Servers (Stripe) or STRIPE_MCP_ALLOW_WRITES=1 first.' };
     }
+  }
+  // H3: Sentry write gate — always refused. The --skills inspect
+  // listing contains two mutating tools (onboarding_status_update,
+  // submit_feedback_to_sentry_team); Sentry has no write opt-in, so
+  // no turn may call them — the server is read-only by construction
+  // and this gate is what makes that true for the two that leak
+  // through the listing (see SENTRY_MCP_WRITE_TOOLS).
+  if (parsed.serverId === 'sentry' && isSentryWriteTool(realToolName)) {
+    logMcpCall(pairingId, parsed.serverId, realToolName, false, 'refused=sentry-read-only');
+    return { error: 'Sentry is read-only — this tool mutates Sentry state and cannot be called from the agent.' };
   }
   // H3: Railway destructive gate — a destructive tool runs only when
   // the USER's own message in this turn explicitly asked for that

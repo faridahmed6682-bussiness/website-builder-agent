@@ -271,6 +271,45 @@ await check('POST validation: github credentials 400, unknown server 400', async
 });
 
 // ---------------------------------------------------------------------------
+// 5b. M2 + L4: Search Console site shapes and the Railway token shape
+//     are validated at the route, not only in the per-server writers
+//     the route never calls.
+// ---------------------------------------------------------------------------
+await check('POST validation: search-console siteUrl/siteUrls + railway token shape', async () => {
+  // M2: a bare hostname as the default property is refused.
+  const badSite = await api('POST', OWNER_PAIRING, { serverId: 'search-console', credentials: { siteUrl: 'example.com' } });
+  assert.strictEqual(badSite.status, 400, `bare hostname must 400: ${badSite.text}`);
+  // M2: a garbage allow-list entry is refused.
+  const badList = await api('POST', OWNER_PAIRING, { serverId: 'search-console', credentials: { siteUrls: 'garbage' } });
+  assert.strictEqual(badList.status, 400, `garbage allow-list must 400: ${badList.text}`);
+  // M2: a missing trailing slash is refused.
+  const noSlash = await api('POST', OWNER_PAIRING, { serverId: 'search-console', credentials: { siteUrl: 'https://example.com' } });
+  assert.strictEqual(noSlash.status, 400, `missing trailing slash must 400: ${noSlash.text}`);
+  // M2: a default property outside the allow-list is refused.
+  const outside = await api('POST', OWNER_PAIRING, {
+    serverId: 'search-console',
+    credentials: { siteUrl: 'sc-domain:other.com', siteUrls: 'https://example.com/' },
+  });
+  assert.strictEqual(outside.status, 400, `default outside allow-list must 400: ${outside.text}`);
+  // M2: a valid pair saves.
+  const ok = await api('POST', OWNER_PAIRING, {
+    serverId: 'search-console',
+    credentials: { siteUrl: 'https://example.com/', siteUrls: 'https://example.com/, sc-domain:other.com' },
+  });
+  assert.strictEqual(ok.status, 200, `valid site pair must save: ${ok.text}`);
+  store.delete(`nexus_users/${OWNER_UID}/mcp/search-console`);
+  // L4: a Railway token with spaces, and one under 8 chars, are refused.
+  const spaced = await api('POST', OWNER_PAIRING, { serverId: 'railway', credentials: { apiToken: 'has space token here' } });
+  assert.strictEqual(spaced.status, 400, `spaced token must 400: ${spaced.text}`);
+  const short = await api('POST', OWNER_PAIRING, { serverId: 'railway', credentials: { apiToken: 'short' } });
+  assert.strictEqual(short.status, 400, `short token must 400: ${short.text}`);
+  const railOk = await api('POST', OWNER_PAIRING, { serverId: 'railway', credentials: { apiToken: 'valid-token-12345678' } });
+  assert.strictEqual(railOk.status, 200, `valid Railway token must save: ${railOk.text}`);
+  store.delete(`nexus_users/${OWNER_UID}/mcp/railway`);
+  assert.strictEqual(store.has(`nexus_users/${OWNER_UID}/mcp/search-console`), false, 'rejected saves must not create docs');
+});
+
+// ---------------------------------------------------------------------------
 // 6. A disabled server reports as disabled; an enabled-only update
 //    keeps stored credentials (merge, not replace).
 // ---------------------------------------------------------------------------
@@ -332,6 +371,55 @@ await check('env defaults: SUPABASE_* counts as configured', async () => {
   assert.ok(!get.text.includes('env-fake-token-abc'), 'env token must never leak into the payload');
   delete process.env.SUPABASE_ACCESS_TOKEN;
   delete process.env.SUPABASE_PROJECT_REF;
+});
+
+// ---------------------------------------------------------------------------
+// 9b. L2: a partial env credential is NOT "configured" —
+//     credentialsSet must mean the server can actually spawn.
+// ---------------------------------------------------------------------------
+await check('env defaults: partial env credentials do not count as configured', async () => {
+  // Supabase project ref with no token.
+  process.env.SUPABASE_PROJECT_REF = 'envref1234567890abcd';
+  try {
+    const get = await api('GET', OWNER_PAIRING);
+    assert.strictEqual(serverById(get.json, 'supabase').credentialsSet, false, 'project ref alone is not a usable credential');
+    assert.strictEqual(serverById(get.json, 'supabase').needsCredentials, true);
+  } finally {
+    delete process.env.SUPABASE_PROJECT_REF;
+  }
+  // Sentry host with no token.
+  process.env.SENTRY_HOST = 'sentry.example.com';
+  try {
+    const get = await api('GET', OWNER_PAIRING);
+    assert.strictEqual(serverById(get.json, 'sentry').credentialsSet, false, 'host alone is not a usable credential');
+    assert.strictEqual(serverById(get.json, 'sentry').needsCredentials, true);
+  } finally {
+    delete process.env.SENTRY_HOST;
+  }
+  // Search Console site URL with no OAuth trio.
+  process.env.GSC_SITE_URL = 'https://example.com/';
+  try {
+    const get = await api('GET', OWNER_PAIRING);
+    assert.strictEqual(serverById(get.json, 'search-console').credentialsSet, false, 'site URL alone is not a usable credential');
+    assert.strictEqual(serverById(get.json, 'search-console').needsCredentials, true);
+  } finally {
+    delete process.env.GSC_SITE_URL;
+  }
+  // A partial trio is not usable either; the full trio is.
+  process.env.GSC_CLIENT_ID = '1234567890-abc.apps.googleusercontent.com';
+  process.env.GSC_CLIENT_SECRET = 'gsc-secret';
+  try {
+    const partial = await api('GET', OWNER_PAIRING);
+    assert.strictEqual(serverById(partial.json, 'search-console').credentialsSet, false, 'a partial trio is not usable');
+    process.env.GSC_REFRESH_TOKEN = '1//refresh-token';
+    const full = await api('GET', OWNER_PAIRING);
+    assert.strictEqual(serverById(full.json, 'search-console').credentialsSet, true, 'the full trio counts as configured');
+    assert.strictEqual(serverById(full.json, 'search-console').needsCredentials, false);
+  } finally {
+    delete process.env.GSC_CLIENT_ID;
+    delete process.env.GSC_CLIENT_SECRET;
+    delete process.env.GSC_REFRESH_TOKEN;
+  }
 });
 
 // ---------------------------------------------------------------------------

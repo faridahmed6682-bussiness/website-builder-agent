@@ -119,8 +119,6 @@ const {
   buildSentrySpawn,
   buildSentrySpawnArgs,
   buildSentrySpawnEnv,
-  isSentryMcpAllowedForTurn,
-  sentryToolNamesForTurn,
   prefixSentryToolName,
   scrubSentrySecrets,
 } = await import('../../mcp/servers/sentry.ts');
@@ -459,40 +457,32 @@ async function main(): Promise<void> {
       fakeDb.store.delete(`nexus_users/${UID}/mcp/sentry`);
     });
 
-    await check('owner gating: signed-out / non-owner -> zero tools; admin -> full list', () => {
-      assert.equal(isSentryMcpAllowedForTurn(null), false);
-      assert.equal(isSentryMcpAllowedForTurn(undefined), false);
-      assert.equal(isSentryMcpAllowedForTurn({}), false);
-      assert.equal(isSentryMcpAllowedForTurn({ email: null }), false);
-      assert.equal(isSentryMcpAllowedForTurn({ email: 'someone@example.com' }), false);
-      assert.equal(isSentryMcpAllowedForTurn({ email: 'someone@example.com', isOwnerRequest: false }), false);
-      for (const admin of ['faridahmed6682@gmail.com', 'foridahmed6682@gmail.com']) {
-        assert.equal(isSentryMcpAllowedForTurn({ email: admin }), true, `${admin} is admin`);
-      }
-      // Pairing-owner gate also allows (isOwnerRequest, server/auth.ts).
-      assert.equal(
-        isSentryMcpAllowedForTurn({ email: 'someone@example.com', isOwnerRequest: true }),
-        true,
-      );
+    // Owner gating REMOVED (audit slice 21, L6): the per-server owner
+    // gate (isSentryMcpAllowedForTurn / sentryToolNamesForTurn) was
+    // dead code in production — turn scoping lives in
+    // server/mcp/tools.ts, covered by test-mcp-client.ts (including
+    // the M1 call-time refusal of the two mutating tools). Only the
+    // prefix helper remains here.
+    await check('tool naming: prefix helper namespaces raw tool names', () => {
       const names = SENTRY_MCP_INSPECT_TOOLS.map((t) => prefixSentryToolName(t));
       assert.equal(names.length, 54);
-      assert.deepEqual(sentryToolNamesForTurn(names, null), []);
-      assert.deepEqual(sentryToolNamesForTurn(names, { email: 'someone@example.com' }), []);
-      assert.deepEqual(
-        sentryToolNamesForTurn(names, { email: 'faridahmed6682@gmail.com' }),
-        names,
-      );
-      // Non-Sentry names never pass the prefix filter, even for an owner.
-      assert.deepEqual(
-        sentryToolNamesForTurn(['mcp_supabase_execute_sql', 'search_issues'], { email: 'faridahmed6682@gmail.com' }),
-        [],
-      );
+      assert.ok(names.every((n) => n.startsWith(MCP_SENTRY_TOOL_PREFIX)));
       assert.equal(prefixSentryToolName('find_issues'), 'mcp_sentry_find_issues');
     });
 
-    await check('write tools: this spawn exposes none; the excluded set is the refusal set', () => {
-      assert.deepEqual(SENTRY_MCP_WRITE_TOOLS, []);
+    await check('write tools: the two mutating tools in the inspect listing are gated; the excluded set stays unlisted', () => {
+      // M1 (audit slice 21): the --skills inspect listing contains two
+      // mutating tools — they stay in the 54-tool inspect set (the
+      // live server really lists them) but they ARE write tools and
+      // are refused at call time in tools.ts (no Sentry write opt-in
+      // exists, so the refusal is unconditional).
+      assert.deepEqual([...SENTRY_MCP_WRITE_TOOLS], ['onboarding_status_update', 'submit_feedback_to_sentry_team']);
+      for (const tool of SENTRY_MCP_WRITE_TOOLS) {
+        assert.equal(isSentryWriteTool(tool), true, `${tool} must be a write tool`);
+        assert.equal(isSentryInspectTool(tool), true, `${tool} is still in the live inspect listing`);
+      }
       for (const tool of SENTRY_MCP_INSPECT_TOOLS) {
+        if ((SENTRY_MCP_WRITE_TOOLS as readonly string[]).includes(tool)) continue;
         assert.equal(isSentryWriteTool(tool), false, `${tool} must not be a write tool`);
         assert.equal(isSentryInspectTool(tool), true);
       }
@@ -502,7 +492,9 @@ async function main(): Promise<void> {
       }
       assert.equal(SENTRY_MCP_WRITE_TOOLS_EXCLUDED_BY_SKILL.length, 25);
       assert.equal(SENTRY_MCP_INSPECT_TOOLS.length, 54);
-      // No overlap between the two sets.
+      // No overlap between the inspect set and the excluded set
+      // (the two write tools live in BOTH the inspect set and the
+      // write set — that overlap is the M1 fix, not a leak).
       const inspect = new Set(SENTRY_MCP_INSPECT_TOOLS);
       for (const tool of SENTRY_MCP_WRITE_TOOLS_EXCLUDED_BY_SKILL) {
         assert.ok(!inspect.has(tool), `${tool} in both sets`);

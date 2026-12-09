@@ -38,6 +38,8 @@ import {
   mcpToOpenAITools,
   checkMcpCallRateLimit,
   resetMcpCallRateLimitsForTests,
+  mcpRateLimitMapSizeForTests,
+  MCP_CALL_RATE_WINDOW_MS,
   listServerDefs,
   getServerDef,
   resolveServerEntry,
@@ -100,6 +102,14 @@ const STUB_TOOLS: Record<string, Array<{ name: string; description: string }>> =
   stripe: [
     { name: 'stripe_api_read', description: 'Read from Stripe.' },
     { name: 'stripe_api_write', description: 'Write to Stripe.' },
+  ],
+  // M1 (audit slice 21): the Sentry inspect listing contains two
+  // mutating tools — the stub lists them so the call-time gate can
+  // be exercised (read tool succeeds, mutating tools are refused).
+  sentry: [
+    { name: 'find_issues', description: 'Find issues.' },
+    { name: 'onboarding_status_update', description: 'Update onboarding status.' },
+    { name: 'submit_feedback_to_sentry_team', description: 'Submit feedback.' },
   ],
   railway: [
     { name: 'list_services', description: 'List Railway services.' },
@@ -262,6 +272,9 @@ try {
       'mcp_railway_deploy',
       'mcp_railway_list_services',
       'mcp_railway_remove_service',
+      'mcp_sentry_find_issues',
+      'mcp_sentry_onboarding_status_update',
+      'mcp_sentry_submit_feedback_to_sentry_team',
       'mcp_sequential_thinking_sequentialthinking',
       'mcp_stripe_stripe_api_read',
       'mcp_stripe_stripe_api_write',
@@ -450,6 +463,27 @@ try {
     resetMcpCallRateLimitsForTests();
   });
 
+  // L5 (audit slice 21): expired rate-limit entries are pruned, so
+  // a (pairing, server) key that stops calling does not stay in the
+  // map for the process lifetime.
+  await check('L5: expired rate-limit entries are pruned from the map', () => {
+    resetMcpCallRateLimitsForTests();
+    const t0 = Date.now();
+    assert.equal(checkMcpCallRateLimit('pair-a', 'github', t0), true);
+    assert.equal(checkMcpCallRateLimit('pair-b', 'github', t0), true);
+    assert.equal(mcpRateLimitMapSizeForTests(), 2);
+    // A call for a third key after both windows expired prunes the
+    // abandoned keys instead of leaving them in the map.
+    assert.equal(checkMcpCallRateLimit('pair-c', 'github', t0 + MCP_CALL_RATE_WINDOW_MS + 1), true);
+    assert.equal(mcpRateLimitMapSizeForTests(), 1, 'only the live key remains');
+    // The budget itself still works across the prune: 100 calls in
+    // a fresh window pass, the 101st is refused.
+    resetMcpCallRateLimitsForTests();
+    for (let i = 0; i < 100; i += 1) assert.equal(checkMcpCallRateLimit('pair-a', 'github', t0), true);
+    assert.equal(checkMcpCallRateLimit('pair-a', 'github', t0), false);
+    resetMcpCallRateLimitsForTests();
+  });
+
   // M2 (MCP audit): a server that dies mid-turn is marked down on the
   // failed call instead of staying 'ready' so every later call pays
   // another full timeout.
@@ -471,6 +505,21 @@ try {
   await check('stub: non-owner call to a write server is refused at call time', async () => {
     const res = await executeMcpTool('mcp_github_create_issue', {}, USER_CTX, { ...userDeps, manager: stub });
     assert.ok(String(res.error ?? '').includes('owner-only'), JSON.stringify(res));
+  });
+
+  // M1 (audit slice 21): the two mutating tools the Sentry inspect
+  // listing contains are refused at call time even for the owner;
+  // the read tool next to them still round-trips.
+  await check('M1: Sentry mutating tools are refused at call time even for the owner', async () => {
+    resetMcpCallRateLimitsForTests();
+    const read = await executeMcpTool('mcp_sentry_find_issues', { input: 'hi' }, OWNER_CTX, { ...ownerDeps, manager: stub });
+    assert.ok(!read.error, JSON.stringify(read));
+    assert.ok(String(read.content).startsWith('stub-sentry:find_issues:'), JSON.stringify(read));
+    for (const tool of ['mcp_sentry_onboarding_status_update', 'mcp_sentry_submit_feedback_to_sentry_team']) {
+      const refused = await executeMcpTool(tool, { input: 'hi' }, OWNER_CTX, { ...ownerDeps, manager: stub });
+      assert.ok(String(refused.error ?? '').includes('read-only'), JSON.stringify(refused));
+    }
+    resetMcpCallRateLimitsForTests();
   });
 
   await check('stub: signed-out call is refused', async () => {
@@ -508,10 +557,21 @@ try {
       const listed = await timed.listTools(def, 'owner-uid-1', OWNER_CTX.pairingId);
       assert.ok(listed.length >= 1);
       assert.strictEqual(timed.statusSnapshot('owner-uid-1').find((s) => s.serverId === 'context7')?.status, 'ready');
+      // L7 (audit slice 21): a SECOND idle runtime pins the
+      // fire-and-forget race — the old eviction deleted the first
+      // idle runtime synchronously but only reached the second after
+      // awaiting the first close, so statusSnapshot reported the
+      // second as `ready` on that call. Both must read 'down'.
+      const seqDef = getServerDef('sequential-thinking');
+      assert.ok(seqDef);
+      const seqListed = await timed.listTools(seqDef, 'owner-uid-1', OWNER_CTX.pairingId);
+      assert.ok(seqListed.length >= 1);
+      assert.strictEqual(timed.statusSnapshot('owner-uid-1').find((s) => s.serverId === 'sequential-thinking')?.status, 'ready');
       nowMs += 600_000 + 1_000;
-      // statusSnapshot runs the eviction sweep: the idle runtime is
-      // closed and reads as 'down' again.
+      // statusSnapshot runs the eviction sweep: the idle runtimes are
+      // closed and read as 'down' again.
       assert.strictEqual(timed.statusSnapshot('owner-uid-1').find((s) => s.serverId === 'context7')?.status, 'down');
+      assert.strictEqual(timed.statusSnapshot('owner-uid-1').find((s) => s.serverId === 'sequential-thinking')?.status, 'down');
     } finally {
       await timed.closeAll();
     }

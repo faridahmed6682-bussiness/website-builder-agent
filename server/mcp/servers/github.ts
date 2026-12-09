@@ -5,8 +5,12 @@
 // per-user over stdio with `node <entry>` — NEVER npx, never a runtime
 // download. Slice A owns the MCP client core (server/mcp/: registry,
 // client, types); this file owns the GitHub server definition, its auth
-// wiring, its per-user config, and the owner-only turn gate the client
-// calls before registering any mcp_github_* tool. The McpServerDef
+// wiring and its per-user config. Turn scoping (which turns get
+// mcp_github_* tools) lives in ONE place — server/mcp/tools.ts
+// (getMcpTools / executeMcpTool) — not in a per-server gate here: the
+// per-server gate this file used to carry was dead code in production
+// and could drift from the production path, so it was removed
+// (audit slice 21, L6). The McpServerDef
 // interface below is a local stand-in for slice A's final type — same
 // field names and values as the contract; the coordinator reconciles
 // any deviation at integration.
@@ -24,14 +28,14 @@
 // spawn env is built per-user at spawn time from getGitHubToken()
 // (the same encrypted, per-pairing stored token the push path uses) —
 // no new secret, no static PAT in env, no token ever stored in the MCP
-// config. When GitHub is not connected the gate reports 'not-connected'
-// and the server simply stays down; nothing crashes.
+// config. When GitHub is not connected the server simply stays down;
+// nothing crashes.
 //
 // SECURITY: the token is handed to the spawned process only, in memory,
 // and is never logged, never put in an error message, and never written
 // to any file. A non-owner can never reach another user's token or
-// tools: the turn gate requires owner/admin (centralized isAdmin() /
-// isOwnerRequest()) AND a connected token for that turn's own pairing,
+// tools: the production gate in server/mcp/tools.ts requires
+// owner/admin AND a connected token for that turn's own pairing,
 // and the spawned server receives ONLY that user's token.
 //
 // Config: per-user Firestore nexus_users/{uid}/mcp/github { enabled }.
@@ -45,8 +49,6 @@ import { fileURLToPath } from 'node:url';
 import { getGitHubToken, normalizePairingId } from '../../agent/githubAuth.ts';
 import type { GitHubTokenSource } from '../../agent/githubAuth.ts';
 import { getFirestoreDb } from '../../agent/durableMemory.ts';
-import { isOwnerRequest } from '../../auth.ts';
-import { isAdmin } from '../../agent/googleSignIn.ts';
 import { readMcpConfigDoc } from '../configRoutes.ts';
 import type { McpServerDef } from '../types.ts';
 
@@ -308,33 +310,6 @@ export const GITHUB_MCP_NOT_CONNECTED_MESSAGE =
   'GitHub MCP is off — GitHub is not connected. Connect GitHub once (OAuth or PAT) and enable it, then try again.';
 
 // ---------------------------------------------------------------------------
-// Owner gate — only the owner/admin ever gets mcp_github_* tools
-// ---------------------------------------------------------------------------
-
-export interface GitHubMcpTurnContext {
-  /** The turn's HTTP request (for the pairing-based owner check). */
-  req?: { headers: { cookie?: string | string[] } };
-  /** Verified Google email of the signed-in user, if any. */
-  email?: string | null;
-  /** The turn's pairing id (selects whose stored token is used). */
-  pairingId?: string | null;
-  /** Verified Firebase uid, for the per-user config lookup. */
-  googleSub?: string | null;
-}
-
-/**
- * Owner/admin test for the GitHub MCP gate, using the centralized
- * checks: isOwnerRequest() (pairing recorded as an owner pairing) or
- * isAdmin() (verified Google email of a main admin). A signed-out
- * visitor or a non-owner signed-in user is never the owner.
- */
-export function isGitHubMcpOwner(ctx: GitHubMcpTurnContext): boolean {
-  if (ctx.req && isOwnerRequest(ctx.req)) return true;
-  if (isAdmin(ctx.email)) return true;
-  return false;
-}
-
-// ---------------------------------------------------------------------------
 // Config — per-user Firestore nexus_users/{uid}/mcp/github { enabled }
 // ---------------------------------------------------------------------------
 
@@ -411,86 +386,4 @@ export async function writeGitHubMcpConfig(
   const resolved = resolveConfigStore(store);
   if (!resolved) throw new Error('GitHub MCP config store is unavailable (Firestore is not configured).');
   await resolved.write(uid, cfg);
-}
-
-/** Env default for the enabled flag: MCP_GITHUB_ENABLED=1/true/yes. */
-export function githubMcpEnabledByEnv(): boolean {
-  const v = (process.env.MCP_GITHUB_ENABLED || '').trim().toLowerCase();
-  return v === '1' || v === 'true' || v === 'yes';
-}
-
-/** Effective enabled flag: per-user config wins, env default otherwise. */
-export async function isGitHubMcpEnabled(
-  uid: string | null | undefined,
-  store?: GitHubMcpConfigStoreParam,
-): Promise<boolean> {
-  const cfg = await readGitHubMcpConfig(uid, store);
-  if (cfg) return cfg.enabled;
-  return githubMcpEnabledByEnv();
-}
-
-// ---------------------------------------------------------------------------
-// Turn gate — the single decision the MCP client calls per turn
-// ---------------------------------------------------------------------------
-
-export type GitHubMcpAvailability = 'ok' | 'not-owner' | 'disabled' | 'not-connected';
-
-export interface GitHubMcpTurnGate {
-  available: boolean;
-  reason: GitHubMcpAvailability;
-  /** mcp_github_* tool names when available, otherwise []. */
-  tools: string[];
-  /** Per-user spawn env when available, otherwise null. Held in memory
-   * for the spawn call only — never log it (it carries the token). */
-  spawnEnv: Record<string, string> | null;
-}
-
-export interface GitHubMcpTurnGateDeps {
-  /** Override for tests: resolves the token without touching storage. */
-  tokenResolver?: (pairingId: string | null) => Promise<GitHubMcpToken | null>;
-  /** Override for tests: the config store. */
-  configStore?: GitHubMcpConfigStore | null;
-}
-
-/**
- * Decide whether this turn gets GitHub MCP tools, in order:
- * owner/admin? → enabled for this user? → pairing present? → GitHub
- * connected for this pairing? Any "no" yields zero tools and a reason
- * — the server stays down and the turn proceeds without it. Never
- * throws, never logs a token, and never returns another user's token:
- * the spawn env carries ONLY this turn's own resolved token.
- *
- * F4: the pairing check runs BEFORE any token resolution, so a
- * caller-supplied admin email alone can never yield tools — a turn
- * with no pairing has no identity to scope a token to, and
- * getGitHubToken(null) would otherwise fall back to the legacy/env
- * token. A null, omitted, or malformed pairing reports
- * 'not-connected' (no token can be resolved for it) with zero tools
- * — malformed ids are validated with normalizePairingId, not just
- * truthiness-checked, because getGitHubToken treats a malformed id
- * as legacy and would return the legacy/env token for it.
- */
-export async function getGitHubMcpToolsForTurn(
-  ctx: GitHubMcpTurnContext,
-  deps?: GitHubMcpTurnGateDeps,
-): Promise<GitHubMcpTurnGate> {
-  const none = (reason: GitHubMcpAvailability): GitHubMcpTurnGate => ({
-    available: false,
-    reason,
-    tools: [],
-    spawnEnv: null,
-  });
-  if (!isGitHubMcpOwner(ctx)) return none('not-owner');
-  const enabled = await isGitHubMcpEnabled(ctx.googleSub, deps?.configStore);
-  if (!enabled) return none('disabled');
-  if (normalizePairingId(ctx.pairingId ?? null) === null) return none('not-connected');
-  const resolver = deps?.tokenResolver ?? resolveGitHubMcpToken;
-  const resolved = await resolver(ctx.pairingId ?? null);
-  if (!resolved) return none('not-connected');
-  return {
-    available: true,
-    reason: 'ok',
-    tools: githubMcpToolNames(),
-    spawnEnv: buildGitHubMcpEnv(resolved.token),
-  };
 }

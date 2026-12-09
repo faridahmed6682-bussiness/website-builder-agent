@@ -102,8 +102,6 @@ const {
   buildSupabaseSpawn,
   buildSupabaseSpawnArgs,
   buildSupabaseSpawnEnv,
-  isSupabaseMcpAllowedForTurn,
-  supabaseToolNamesForTurn,
   prefixSupabaseToolName,
   scrubSupabaseSecrets,
 } = await import('../../mcp/servers/supabase.ts');
@@ -382,6 +380,58 @@ async function main(): Promise<void> {
       }
     });
 
+    // M3 (audit slice 21): the env-token fall-through must preserve
+    // the stored projectRef — the spawn must carry --project-ref for
+    // the owner's stored project, not run ref-less (or against the
+    // env ref). Reached when the stored token cannot be decrypted
+    // while the stored projectRef still can: the doc read succeeds,
+    // the token decrypt fails, so the read layer falls through to
+    // the env token (readMcpCredentialsForSpawn merges env in) while
+    // the stored projectRef overrides the env ref — and the
+    // resolver's fall-through branch (M3 fix) preserves that stored
+    // ref on the same path. The end-to-end assertion below is the
+    // M3 behaviour: spawn carries --project-ref for the stored ref.
+    await check('M3: doc without usable token + stored projectRef falls through to env token, keeps stored ref', async () => {
+      fakeDb.store.delete(`nexus_users/${UID}/mcp/supabase`);
+      const encRef = await encryptSecretString(DUMMY_REF);
+      fakeDb.store.set(`nexus_users/${UID}/mcp/supabase`, {
+        ownerUid: UID,
+        serverId: 'supabase',
+        schemaVersion: 1,
+        enabled: true,
+        credentials: { accessToken: 'corrupt-not-json', projectRef: encRef },
+        updatedAtMs: Date.now(),
+      });
+      process.env.SUPABASE_ACCESS_TOKEN = DUMMY_TOKEN;
+      process.env.SUPABASE_PROJECT_REF = 'envref00000000000000';
+      try {
+        const read = await readSupabaseMcpConfig(UID);
+        assert.ok(read);
+        // The read layer merges env in, so a corrupt stored token is
+        // skipped and the env token fills in (it does NOT read as
+        // "no token" while an env token exists); the stored
+        // projectRef still overrides the env ref.
+        assert.equal(read!.accessToken, DUMMY_TOKEN, 'corrupt stored token falls through to the env token at read time');
+        assert.equal(read!.projectRef, DUMMY_REF, 'stored projectRef still decrypts and overrides the env ref');
+        const resolved = await resolveSupabaseConfigForTurn(UID);
+        assert.ok(resolved);
+        assert.equal(resolved!.accessToken, DUMMY_TOKEN, 'token falls through to env');
+        assert.equal(resolved!.projectRef, DUMMY_REF, 'stored projectRef governs over the env ref');
+        const args = buildSupabaseSpawnArgs(resolved!);
+        assert.ok(args.includes('--project-ref'), 'spawn must carry --project-ref');
+        assert.equal(args[args.indexOf('--project-ref') + 1], DUMMY_REF);
+      } finally {
+        delete process.env.SUPABASE_ACCESS_TOKEN;
+        delete process.env.SUPABASE_PROJECT_REF;
+        fakeDb.store.delete(`nexus_users/${UID}/mcp/supabase`);
+        await writeSupabaseMcpConfig(UID, {
+          enabled: true,
+          accessToken: DUMMY_TOKEN,
+          projectRef: DUMMY_REF,
+        });
+      }
+    });
+
     // H5: a null uid resolves to no config at all — env credentials
     // are never served without a verified identity.
     await check('H5: null uid resolves to null even with env credentials', async () => {
@@ -486,29 +536,12 @@ async function main(): Promise<void> {
       assert.equal(await decryptSecretString(''), null);
     });
 
-    await check('owner gating: signed-out / non-owner -> zero tools; admin -> full list', () => {
-      const names = ['mcp_supabase_execute_sql', 'mcp_supabase_list_tables', 'other_tool'];
-      assert.deepEqual(supabaseToolNamesForTurn(names, null), []);
-      assert.deepEqual(supabaseToolNamesForTurn(names, undefined), []);
-      assert.deepEqual(supabaseToolNamesForTurn(names, { email: null }), []);
-      assert.deepEqual(
-        supabaseToolNamesForTurn(names, { email: 'someone@example.com' }),
-        [],
-        'non-owner signed-in user gets none',
-      );
-      assert.equal(isSupabaseMcpAllowedForTurn({ email: 'someone@example.com' }), false);
-      assert.equal(isSupabaseMcpAllowedForTurn({ email: null }), false);
-      // The two centralized admins (googleSignIn.ts ADMIN_EMAILS).
-      for (const admin of ['faridahmed6682@gmail.com', 'foridahmed6682@gmail.com']) {
-        assert.equal(isSupabaseMcpAllowedForTurn({ email: admin }), true);
-        assert.deepEqual(supabaseToolNamesForTurn(names, { email: admin }), [
-          'mcp_supabase_execute_sql',
-          'mcp_supabase_list_tables',
-        ]);
-      }
-      // Pairing-owner gate also allows (isOwnerRequest, server/auth.ts).
-      assert.equal(isSupabaseMcpAllowedForTurn({ email: null, isOwnerRequest: true }), true);
-      assert.equal(isSupabaseMcpAllowedForTurn({ email: 'someone@example.com', isOwnerRequest: false }), false);
+    // Owner gating REMOVED (audit slice 21, L6): the per-server owner
+    // gate (isSupabaseMcpAllowedForTurn / supabaseToolNamesForTurn)
+    // was dead code in production — turn scoping lives in
+    // server/mcp/tools.ts, covered by test-mcp-client.ts. Only the
+    // prefix helper remains here.
+    await check('tool naming: prefix helper namespaces raw tool names', () => {
       assert.equal(prefixSupabaseToolName('execute_sql'), `${MCP_SUPABASE_TOOL_PREFIX}execute_sql`);
     });
 
@@ -538,12 +571,11 @@ async function main(): Promise<void> {
       assert.ok(names.includes('list_tables'), 'list_tables present');
       assert.ok(!stderr.includes(DUMMY_TOKEN), 'server stderr must never contain the token');
       // The registry prefix is applied by slice A, not the server: the
-      // raw names are unprefixed, the prefixed form gates cleanly.
+      // raw names are unprefixed, the prefixed form carries the
+      // mcp_supabase_ prefix on every tool.
       const prefixed = names.map(prefixSupabaseToolName);
-      assert.ok(
-        supabaseToolNamesForTurn(prefixed, { email: 'faridahmed6682@gmail.com' }).length === names.length,
-      );
-      assert.deepEqual(supabaseToolNamesForTurn(prefixed, { email: 'someone@example.com' }), []);
+      assert.equal(prefixed.length, names.length);
+      assert.ok(prefixed.every((n) => n.startsWith(MCP_SUPABASE_TOOL_PREFIX)), 'every prefixed name must carry the prefix');
     });
 
     // F1 (drift-proof): the write list must match the installed

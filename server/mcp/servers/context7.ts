@@ -46,19 +46,17 @@
 // input, never be stored in a config doc, and never be logged.
 //
 // SCOPING — read-only, ownerOnly: false: any SIGNED-IN user gets the
-// tools; a signed-out visitor gets zero MCP tools (the gate below
-// returns no tools when signedIn is false). The client derives
+// tools; a signed-out visitor gets zero MCP tools (server/mcp/tools.ts
+// gates this — the per-server turn gate that used to live here was
+// removed as dead code, audit slice 21 L6). The client derives
 // "signed in" from the verified Google identity for the turn's pairing
-// (getGoogleIdentity) — this file takes it as an explicit boolean so
-// the gate stays pure and testable without Firestore.
+// (getGoogleIdentity).
 //
 // FAILURE ISOLATION — a dead Context7 server (bad entry point, spawn
 // failure, tools/list timeout) must never break a turn or boot: the
-// gate returns { available: false } and the client proceeds without
-// the tools. listContext7McpTools() never throws — it reports a
-// listing failure as { tools: [], error } instead.
+// client proceeds without the tools. listContext7McpTools() never
+// throws — it reports a listing failure as { tools: [], error } instead.
 import fs from 'node:fs';
-import { isMcpServerEnabledForUser } from '../config.ts';
 import { resolveServerEntry } from '../resolveEntry.ts';
 import type { McpServerDef } from '../types.ts';
 
@@ -184,66 +182,9 @@ export async function listContext7McpTools(options?: {
 }
 
 // ---------------------------------------------------------------------------
-// Turn gate — the single decision the MCP client calls per turn
+// Turn gating — REMOVED (audit slice 21, L6). This module used to carry
+// a per-server turn gate (getContext7McpToolsForTurn) that duplicated
+// the production path in server/mcp/tools.ts (getMcpTools /
+// executeMcpTool) but was never called in production, so the two could
+// drift silently. Turn scoping lives in tools.ts only now.
 // ---------------------------------------------------------------------------
-
-export type Context7McpAvailability = 'ok' | 'signed-out' | 'disabled';
-
-export interface Context7McpTurnGate {
-  available: boolean;
-  reason: Context7McpAvailability;
-  /** mcp_context7_* tool names when available, otherwise []. */
-  tools: string[];
-}
-
-export interface Context7McpTurnContext {
-  /** True when the turn has a verified signed-in Google identity.
-   * The client derives this from getGoogleIdentity() for the turn's
-   * pairing — a signed-out visitor is never signed in. */
-  signedIn: boolean;
-  /** Verified Firebase uid, for the per-user enabled toggle. Null
-   * (no verified identity) is disabled (H5) — env defaults are
-   * never served without a uid. */
-  uid?: string | null;
-}
-
-export interface Context7McpTurnGateDeps {
-  /** Override for tests: the enabled flag without touching config/env. */
-  enabledOverride?: boolean;
-}
-
-/**
- * Decide whether this turn gets Context7 tools, in order:
- * signed in? → enabled for this user? Any "no" yields zero tools and
- * a reason — the server stays down and the turn proceeds without it.
- * Never throws (an enabled-check failure falls back to the def
- * default, true — hiding a read-only server on a transient config
- * blip would be the F11 failure mode), never touches the network,
- * never needs a credential. A signed-out visitor gets no MCP tools at
- * all (per the task's scoping rule); a signed-in non-owner DOES get
- * these read-only tools (ownerOnly is false — unlike the
- * GitHub/Supabase servers).
- */
-export async function getContext7McpToolsForTurn(
-  ctx: Context7McpTurnContext,
-  deps?: Context7McpTurnGateDeps,
-): Promise<Context7McpTurnGate> {
-  const none = (reason: Context7McpAvailability): Context7McpTurnGate => ({
-    available: false,
-    reason,
-    tools: [],
-  });
-  if (!ctx.signedIn) return none('signed-out');
-  let enabled: boolean;
-  if (deps?.enabledOverride !== undefined) {
-    enabled = deps.enabledOverride;
-  } else {
-    try {
-      enabled = await isMcpServerEnabledForUser(ctx.uid ?? null, context7Def);
-    } catch {
-      enabled = context7Def.defaultEnabled;
-    }
-  }
-  if (!enabled) return none('disabled');
-  return { available: true, reason: 'ok', tools: context7McpToolNames() };
-}

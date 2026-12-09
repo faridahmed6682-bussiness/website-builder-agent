@@ -101,8 +101,8 @@
 // write-capable ones.
 //
 // Slice A owns the registry/client/types under server/mcp/; this
-// module owns the Search Console def + its auth wiring + the
-// owner-only turn gate. The def is slice A's canonical McpServerDef
+// module owns the Search Console def + its auth wiring. Turn
+// scoping lives in server/mcp/tools.ts. The def is slice A's canonical McpServerDef
 // (server/mcp/types.ts); the registry adapts it and wires the
 // per-user credential hook (resolveCredentials) to the functions
 // below. The client (server/mcp/client.ts) spawns it per user;
@@ -127,7 +127,6 @@
 //     around it.
 import fs from 'node:fs';
 import path from 'node:path';
-import { isAdmin } from '../../agent/googleSignIn.ts';
 import {
   readMcpConfigDoc,
   readMcpCredentialsForSpawn,
@@ -388,11 +387,22 @@ export async function readSearchConsoleMcpConfig(
   const doc = await readMcpConfigDoc(clean, SEARCH_CONSOLE_MCP_ID).catch(() => null);
   if (!doc) return null;
   const creds = await readMcpCredentialsForSpawn(clean, SEARCH_CONSOLE_MCP_ID).catch(() => null);
+  // L1 (audit slice 21): readMcpCredentialsForSpawn merges env over
+  // the doc, so a partial stored trio used to arrive here already
+  // completed from env — and hasSearchConsoleTrio(userConfig) in
+  // resolveSearchConsoleConfigForTurn then returned true for the
+  // mixed trio, defeating the "never mix halves" guard (it was dead
+  // code in practice). Only trio fields actually STORED in the doc
+  // count as user-config; env completion happens in the resolver,
+  // whole-trio or not at all. Site fields are not credentials and
+  // the resolver preserves the doc's sites over env's anyway, so
+  // they keep the merged read.
+  const storedFields = new Set(Object.keys(doc.credentials ?? {}));
   return {
     enabled: doc.enabled,
-    ...(creds?.clientId ? { clientId: creds.clientId } : {}),
-    ...(creds?.clientSecret ? { clientSecret: creds.clientSecret } : {}),
-    ...(creds?.refreshToken ? { refreshToken: creds.refreshToken } : {}),
+    ...(storedFields.has('clientId') && creds?.clientId ? { clientId: creds.clientId } : {}),
+    ...(storedFields.has('clientSecret') && creds?.clientSecret ? { clientSecret: creds.clientSecret } : {}),
+    ...(storedFields.has('refreshToken') && creds?.refreshToken ? { refreshToken: creds.refreshToken } : {}),
     ...(creds?.siteUrl ? { siteUrl: creds.siteUrl } : {}),
     ...(creds?.siteUrls ? { siteUrls: creds.siteUrls } : {}),
     source: 'user-config',
@@ -607,39 +617,13 @@ export function buildSearchConsoleSpawn(config: SearchConsoleMcpConfig | null): 
 }
 
 // ---------------------------------------------------------------------------
-// Owner gating — Search Console data is the owner's business data,
-// so owner/admin only even though the server is read-only
+// Owner gating — REMOVED (audit slice 21, L6). This module used to carry
+// a per-server owner gate (isSearchConsoleMcpAllowedForTurn /
+// searchConsoleToolNamesForTurn) that duplicated the production path in
+// server/mcp/tools.ts (getMcpTools / executeMcpTool + isMcpOwnerTurn)
+// but was never called in production, so the two could drift silently.
+// Turn scoping lives in tools.ts only now.
 // ---------------------------------------------------------------------------
-
-export interface SearchConsoleTurnIdentity {
-  /** Verified Google email (from the ID token), or null when signed out. */
-  email?: string | null;
-  /** True when the request passed the centralized pairing-owner gate
-   * (isOwnerRequest, server/auth.ts). */
-  isOwnerRequest?: boolean;
-}
-
-/** True only for an owner/admin turn. Signed-out visitors and
- * non-owner signed-in users get false — and therefore zero
- * mcp_search_console_* tools and never another user's Search
- * Console credentials. */
-export function isSearchConsoleMcpAllowedForTurn(identity: SearchConsoleTurnIdentity | null | undefined): boolean {
-  if (!identity) return false;
-  if (identity.isOwnerRequest === true) return true;
-  return isAdmin(identity.email);
-}
-
-/** Filter a turn's Search Console tool names through the owner gate:
- * the full list for an owner/admin, [] for everyone else. Tool
- * names arrive with the mcp_search_console_ prefix already applied
- * by the registry. */
-export function searchConsoleToolNamesForTurn(
-  toolNames: readonly string[],
-  identity: SearchConsoleTurnIdentity | null | undefined,
-): string[] {
-  if (!isSearchConsoleMcpAllowedForTurn(identity)) return [];
-  return toolNames.filter((n) => n.startsWith(MCP_SEARCH_CONSOLE_TOOL_PREFIX));
-}
 
 /** Prefix one raw server tool name (e.g. gsc_list_sites) for registration. */
 export function prefixSearchConsoleToolName(rawName: string): string {

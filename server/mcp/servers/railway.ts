@@ -125,7 +125,8 @@
 // user asks, never as a side effect.
 //
 // Slice ownership: this module owns the Railway def + its auth
-// wiring + the owner-only turn gate + the destructive gate. The
+// wiring + the destructive gate (turn scoping lives in
+// server/mcp/tools.ts). The
 // registry (server/mcp/registry.ts), types (McPServerId /
 // McpRequiresAuth unions), configRoutes (MCP_SERVERS UI entry +
 // isMcpServerId) and tools.ts (call-time gate wiring) are owned by
@@ -137,7 +138,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { sessionDirFor } from '../../agent/ensureScaffold.ts';
 import { isOwnerRequest } from '../../auth.ts';
-import { isAdmin } from '../../agent/googleSignIn.ts';
 import { getFirestoreDb } from '../../agent/durableMemory.ts';
 import { encryptSecretString, decryptSecretString } from '../../agent/userKeyPools.ts';
 import { resolveServerEntry } from '../resolveEntry.ts';
@@ -914,36 +914,13 @@ export function buildRailwaySpawn(config: RailwayMcpConfig | null): RailwaySpawn
 }
 
 // ---------------------------------------------------------------------------
-// Owner gating — write-capable + destructive tools, so owner/admin only
+// Owner gating — REMOVED (audit slice 21, L6). This module used to carry
+// a per-server owner gate (isRailwayMcpAllowedForTurn /
+// railwayToolNamesForTurn) that duplicated the production path in
+// server/mcp/tools.ts (getMcpTools / executeMcpTool + isMcpOwnerTurn)
+// but was never called in production, so the two could drift silently.
+// Turn scoping lives in tools.ts only now.
 // ---------------------------------------------------------------------------
-
-export interface RailwayTurnIdentity {
-  /** Verified Google email (from the ID token), or null when signed out. */
-  email?: string | null;
-  /** True when the request passed the centralized pairing-owner gate
-   * (isOwnerRequest, server/auth.ts). */
-  isOwnerRequest?: boolean;
-}
-
-/** True only for an owner/admin turn. Signed-out visitors and non-owner
- * signed-in users get false — and therefore zero mcp_railway_* tools
- * and never another user's Railway credentials. */
-export function isRailwayMcpAllowedForTurn(identity: RailwayTurnIdentity | null | undefined): boolean {
-  if (!identity) return false;
-  if (identity.isOwnerRequest === true) return true;
-  return isAdmin(identity.email);
-}
-
-/** Filter a turn's Railway tool names through the owner gate: the full
- * list for an owner/admin, [] for everyone else. Tool names arrive with
- * the mcp_railway_ prefix already applied by the registry. */
-export function railwayToolNamesForTurn(
-  toolNames: readonly string[],
-  identity: RailwayTurnIdentity | null | undefined,
-): string[] {
-  if (!isRailwayMcpAllowedForTurn(identity)) return [];
-  return toolNames.filter((n) => n.startsWith(MCP_RAILWAY_TOOL_PREFIX));
-}
 
 /** Prefix one raw server tool name (e.g. list_projects) for registration. */
 export function prefixRailwayToolName(rawName: string): string {

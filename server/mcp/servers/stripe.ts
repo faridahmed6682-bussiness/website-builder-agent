@@ -118,15 +118,14 @@
 // established by the Supabase slice.)
 //
 // Slice A owns the registry/client/types under server/mcp/; this
-// module owns the Stripe def + its auth wiring + the owner-only
-// turn gate. The def is slice A's canonical McpServerDef
+// module owns the Stripe def + its auth wiring. Turn scoping
+// lives in server/mcp/tools.ts. The def is slice A's canonical McpServerDef
 // (server/mcp/types.ts); the registry adapts it and wires the
 // per-user credential hook (resolveCredentials) to the functions
 // below. The client (server/mcp/client.ts) spawns it per user;
 // a non-owner turn never reaches the spawn path at all.
 import fs from 'node:fs';
 import path from 'node:path';
-import { isAdmin } from '../../agent/googleSignIn.ts';
 import {
   readMcpConfigDoc,
   readMcpCredentialsForSpawn,
@@ -649,36 +648,13 @@ export function buildStripeSpawn(
 }
 
 // ---------------------------------------------------------------------------
-// Owner gating — write-capable tools over REAL MONEY, so owner/admin only
+// Owner gating — REMOVED (audit slice 21, L6). This module used to carry
+// a per-server owner gate (isStripeMcpAllowedForTurn /
+// stripeToolNamesForTurn) that duplicated the production path in
+// server/mcp/tools.ts (getMcpTools / executeMcpTool + isMcpOwnerTurn)
+// but was never called in production, so the two could drift silently.
+// Turn scoping lives in tools.ts only now.
 // ---------------------------------------------------------------------------
-
-export interface StripeTurnIdentity {
-  /** Verified Google email (from the ID token), or null when signed out. */
-  email?: string | null;
-  /** True when the request passed the centralized pairing-owner gate
-   * (isOwnerRequest, server/auth.ts). */
-  isOwnerRequest?: boolean;
-}
-
-/** True only for an owner/admin turn. Signed-out visitors and
- * non-owner signed-in users get false — and therefore zero
- * mcp_stripe_* tools and never another user's Stripe key. */
-export function isStripeMcpAllowedForTurn(identity: StripeTurnIdentity | null | undefined): boolean {
-  if (!identity) return false;
-  if (identity.isOwnerRequest === true) return true;
-  return isAdmin(identity.email);
-}
-
-/** Filter a turn's Stripe tool names through the owner gate: the full
- * list for an owner/admin, [] for everyone else. Tool names arrive
- * with the mcp_stripe_ prefix already applied by the registry. */
-export function stripeToolNamesForTurn(
-  toolNames: readonly string[],
-  identity: StripeTurnIdentity | null | undefined,
-): string[] {
-  if (!isStripeMcpAllowedForTurn(identity)) return [];
-  return toolNames.filter((n) => n.startsWith(MCP_STRIPE_TOOL_PREFIX));
-}
 
 /** Prefix one raw server tool name (e.g. stripe_api_write) for registration. */
 export function prefixStripeToolName(rawName: string): string {

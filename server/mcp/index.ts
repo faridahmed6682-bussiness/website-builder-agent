@@ -62,6 +62,7 @@ export {
   getMcpStatusSnapshot,
   checkMcpCallRateLimit,
   resetMcpCallRateLimitsForTests,
+  mcpRateLimitMapSizeForTests,
   type McpTurnContext,
   type McpToolsDeps,
 } from './tools.ts';

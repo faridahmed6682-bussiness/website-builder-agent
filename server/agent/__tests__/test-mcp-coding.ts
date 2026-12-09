@@ -39,7 +39,6 @@ import {
   context7McpToolNames,
   isContext7McpTool,
   listContext7McpTools,
-  getContext7McpToolsForTurn,
 } from '../../mcp/servers/context7.ts';
 import {
   sequentialThinkingDef,
@@ -51,7 +50,6 @@ import {
   sequentialThinkingMcpToolNames,
   isSequentialThinkingMcpTool,
   listSequentialThinkingMcpTools,
-  getSequentialThinkingMcpToolsForTurn,
 } from '../../mcp/servers/sequential-thinking.ts';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
@@ -202,64 +200,15 @@ await check('failure isolation: crashing server reports, never throws', async ()
   }
 });
 
-// --- scoping: signed-out → zero tools; signed-in → read-only tools ---------
-
-await check('scoping: signed-out visitor gets zero coding MCP tools', async () => {
-  const ctx7 = await getContext7McpToolsForTurn({ signedIn: false });
-  assert.strictEqual(ctx7.available, false);
-  assert.strictEqual(ctx7.reason, 'signed-out');
-  assert.deepStrictEqual(ctx7.tools, []);
-  const seq = await getSequentialThinkingMcpToolsForTurn({ signedIn: false });
-  assert.strictEqual(seq.available, false);
-  assert.strictEqual(seq.reason, 'signed-out');
-  assert.deepStrictEqual(seq.tools, []);
-});
-
-await check('scoping: signed-in user gets the read-only coding tools', async () => {
-  const ctx7 = await getContext7McpToolsForTurn({ signedIn: true }, { enabledOverride: true });
-  assert.strictEqual(ctx7.available, true);
-  assert.strictEqual(ctx7.reason, 'ok');
-  assert.deepStrictEqual(ctx7.tools, context7McpToolNames());
-  const seq = await getSequentialThinkingMcpToolsForTurn({ signedIn: true }, { enabledOverride: true });
-  assert.strictEqual(seq.available, true);
-  assert.strictEqual(seq.reason, 'ok');
-  assert.deepStrictEqual(seq.tools, sequentialThinkingMcpToolNames());
-});
-
-await check('scoping: disabled server gives zero tools to a signed-in user', async () => {
-  const ctx7 = await getContext7McpToolsForTurn({ signedIn: true }, { enabledOverride: false });
-  assert.strictEqual(ctx7.available, false);
-  assert.strictEqual(ctx7.reason, 'disabled');
-  assert.deepStrictEqual(ctx7.tools, []);
-  const seq = await getSequentialThinkingMcpToolsForTurn({ signedIn: true }, { enabledOverride: false });
-  assert.strictEqual(seq.available, false);
-  assert.strictEqual(seq.reason, 'disabled');
-  assert.deepStrictEqual(seq.tools, []);
-});
-
-await check('scoping: default path (signed-in uid, no override, no env) enables read-only servers', async () => {
-  // Firestore disabled above + no MCP_*_ENABLED env + no per-user doc →
-  // the def default (true) applies, so a signed-in user gets the tools.
-  // H5: the default needs a VERIFIED uid — a null uid (no identity)
-  // is disabled, never defaulted on.
-  const ctx7 = await getContext7McpToolsForTurn({ signedIn: true, uid: 'test-user-uid' });
-  assert.strictEqual(ctx7.available, true, 'context7 must default on');
-  assert.deepStrictEqual(ctx7.tools, context7McpToolNames());
-  const seq = await getSequentialThinkingMcpToolsForTurn({ signedIn: true, uid: 'test-user-uid' });
-  assert.strictEqual(seq.available, true, 'sequential-thinking must default on');
-  assert.deepStrictEqual(seq.tools, sequentialThinkingMcpToolNames());
-});
-
-await check('scoping: H5 — a signed-in turn with no uid gets no tools', async () => {
-  const ctx7 = await getContext7McpToolsForTurn({ signedIn: true, uid: null });
-  assert.strictEqual(ctx7.available, false);
-  assert.strictEqual(ctx7.reason, 'disabled');
-  assert.deepStrictEqual(ctx7.tools, []);
-  const seq = await getSequentialThinkingMcpToolsForTurn({ signedIn: true, uid: null });
-  assert.strictEqual(seq.available, false);
-  assert.strictEqual(seq.reason, 'disabled');
-  assert.deepStrictEqual(seq.tools, []);
-});
+// --- scoping: REMOVED (audit slice 21, L6) ----------------------------
+// The per-server turn gates (getContext7McpToolsForTurn /
+// getSequentialThinkingMcpToolsForTurn) were dead code in production —
+// the production path is server/mcp/tools.ts (getMcpTools /
+// executeMcpTool), covered by test-mcp-client.ts ('stub: signed-out
+// gets zero MCP tools', 'stub: non-owner gets read-only servers only',
+// 'stub: owner gets all enabled servers', 'stub: disabled server
+// contributes zero tools'). The checks that exercised only the dead
+// gates lived here and are removed with them, not re-pointed.
 
 // --- registry membership (soft: sibling slices still landing) --------------
 

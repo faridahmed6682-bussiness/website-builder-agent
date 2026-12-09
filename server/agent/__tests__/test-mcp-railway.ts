@@ -95,8 +95,6 @@ const {
   buildRailwaySpawn,
   buildRailwaySpawnArgs,
   buildRailwaySpawnEnv,
-  isRailwayMcpAllowedForTurn,
-  railwayToolNamesForTurn,
   prefixRailwayToolName,
   scrubRailwaySecrets,
   RAILWAY_MCP_UI_NOTE,
@@ -561,29 +559,12 @@ async function main(): Promise<void> {
       }
     });
 
-    await check('owner gating: signed-out / non-owner -> zero tools; admin -> full list', () => {
-      const names = ['mcp_railway_list_projects', 'mcp_railway_deploy', 'other_tool'];
-      assert.deepEqual(railwayToolNamesForTurn(names, null), []);
-      assert.deepEqual(railwayToolNamesForTurn(names, undefined), []);
-      assert.deepEqual(railwayToolNamesForTurn(names, { email: null }), []);
-      assert.deepEqual(
-        railwayToolNamesForTurn(names, { email: 'someone@example.com' }),
-        [],
-        'non-owner signed-in user gets none',
-      );
-      assert.equal(isRailwayMcpAllowedForTurn({ email: 'someone@example.com' }), false);
-      assert.equal(isRailwayMcpAllowedForTurn({ email: null }), false);
-      // The two centralized admins (googleSignIn.ts ADMIN_EMAILS).
-      for (const admin of ['faridahmed6682@gmail.com', 'foridahmed6682@gmail.com']) {
-        assert.equal(isRailwayMcpAllowedForTurn({ email: admin }), true);
-        assert.deepEqual(railwayToolNamesForTurn(names, { email: admin }), [
-          'mcp_railway_list_projects',
-          'mcp_railway_deploy',
-        ]);
-      }
-      // Pairing-owner gate also allows (isOwnerRequest, server/auth.ts).
-      assert.equal(isRailwayMcpAllowedForTurn({ email: null, isOwnerRequest: true }), true);
-      assert.equal(isRailwayMcpAllowedForTurn({ email: 'someone@example.com', isOwnerRequest: false }), false);
+    // Owner gating REMOVED (audit slice 21, L6): the per-server owner
+    // gate (isRailwayMcpAllowedForTurn / railwayToolNamesForTurn) was
+    // dead code in production — turn scoping lives in
+    // server/mcp/tools.ts, covered by test-mcp-client.ts. Only the
+    // prefix helper remains here.
+    await check('tool naming: prefix helper namespaces raw tool names', () => {
       assert.equal(prefixRailwayToolName('list_projects'), `${MCP_RAILWAY_TOOL_PREFIX}list_projects`);
     });
 
@@ -649,11 +630,8 @@ async function main(): Promise<void> {
       // server: the raw names are unprefixed, the prefixed form
       // gates cleanly.
       const prefixed = names.map(prefixRailwayToolName);
-      assert.equal(
-        railwayToolNamesForTurn(prefixed, { email: 'faridahmed6682@gmail.com' }).length,
-        names.length,
-      );
-      assert.deepEqual(railwayToolNamesForTurn(prefixed, { email: 'someone@example.com' }), []);
+      assert.equal(prefixed.length, names.length);
+      assert.ok(prefixed.every((n) => n.startsWith(MCP_RAILWAY_TOOL_PREFIX)), 'every prefixed name must carry the prefix');
       // Destructive tools carry NO `confirm` input in the live
       // 5.77.2 schemas — the site's call-time gate is the only
       // backstop, so this pins that fact.

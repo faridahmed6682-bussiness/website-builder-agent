@@ -183,13 +183,23 @@ export class McpClientManager {
   /** Idle eviction (low b): close + drop every runtime idle longer
    * than MCP_IDLE_TTL_MS. Lazy sweep — called at the top of the
    * public entry points, never on a timer, so no process holds a
-   * keep-alive. A runtime mid-start is never evicted. */
+   * keep-alive. A runtime mid-start is never evicted. L7 (audit
+   * slice 21): the map deletion happens synchronously, BEFORE the
+   * first await — statusSnapshot calls this fire-and-forget, so an
+   * idle runtime used to be reported as `ready` on that call because
+   * the snapshot was built before the async eviction completed. The
+   * closes still await below; only the deletion (what the snapshot
+   * reads) is synchronous. */
   private async evictIdleRuntimes(): Promise<void> {
     const now = this.nowFn();
+    const toClose: ServerRuntime[] = [];
     for (const [key, rt] of [...this.runtimes.entries()]) {
       if (rt.status === 'starting' || rt.startPromise) continue;
       if (now - rt.lastUsedMs < MCP_IDLE_TTL_MS) continue;
       this.runtimes.delete(key);
+      toClose.push(rt);
+    }
+    for (const rt of toClose) {
       await this.closeRuntime(rt).catch(() => undefined);
       rt.status = 'down';
     }

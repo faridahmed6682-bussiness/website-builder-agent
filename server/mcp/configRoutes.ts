@@ -488,17 +488,34 @@ async function serverStatus(
   const def = mcpServerDef(serverId);
   const doc = uid ? await readMcpConfigDoc(uid, serverId) : null;
   const enabled = doc ? doc.enabled : mcpEnvDefaultEnabled(serverId);
+  // L2 (audit slice 21): credentialsSet must mean "usable" — a
+  // partial env credential (SUPABASE_PROJECT_REF with no token,
+  // SENTRY_HOST with no token, GSC_SITE_URL with no trio) used to
+  // report credentialsSet: true and needsCredentials: false while
+  // the server could not spawn. Each server now checks for the
+  // fields its spawn actually needs, counting a stored field (key
+  // present in the doc — values are ciphertext, presence is
+  // enough) or an env-supplied one. Stripe/Railway have a single
+  // token field, so any field present already means usable.
+  const storedFields = new Set(Object.keys(doc?.credentials ?? {}));
+  const envCreds = mcpEnvCredentials(serverId);
   let credentialsSet = false;
   if (serverId === 'supabase') {
-    credentialsSet = Boolean(doc?.credentials && Object.keys(doc.credentials).length > 0)
-      || Object.keys(mcpEnvCredentials('supabase')).length > 0;
+    credentialsSet = storedFields.has('accessToken') || envCreds.accessToken !== undefined;
   } else if (serverId === 'github') {
-    credentialsSet = Boolean(doc?.credentials && Object.keys(doc.credentials).length > 0) || githubConnected;
+    credentialsSet = storedFields.size > 0 || githubConnected;
+  } else if (serverId === 'sentry') {
+    credentialsSet = storedFields.has('accessToken') || envCreds.accessToken !== undefined;
+  } else if (serverId === 'search-console') {
+    // The OAuth trio must be complete — counting the merged set
+    // (stored + env), which is what the spawn path reads.
+    credentialsSet = ['clientId', 'clientSecret', 'refreshToken'].every(
+      (f) => storedFields.has(f) || envCreds[f] !== undefined,
+    );
   } else {
-    // Stripe, Sentry, Search Console, Railway: a stored credential
-    // (any field) or an env-supplied one counts as configured.
-    credentialsSet = Boolean(doc?.credentials && Object.keys(doc.credentials).length > 0)
-      || Object.keys(mcpEnvCredentials(serverId)).length > 0;
+    // Stripe, Railway: a stored credential (any field) or an
+    // env-supplied one counts as configured.
+    credentialsSet = storedFields.size > 0 || Object.keys(envCreds).length > 0;
   }
   return {
     id: def.id,
@@ -702,6 +719,20 @@ export function registerMcpConfigRoutes(app: Express): void {
                 return res.status(400).json({ error: 'Sentry host must be a bare hostname, e.g. sentry.example.com.' });
               }
             }
+            if (serverId === 'railway' && field === 'apiToken') {
+              // L4 (audit slice 21): the route checked the other
+              // servers' token shapes but not Railway's — a token
+              // with spaces saved here persisted and failed only at
+              // spawn time. Mirror isValidRailwayApiToken in
+              // servers/railway.ts (kept inline to avoid an import
+              // cycle): 8–512 chars, no whitespace. The generic
+              // >512 check above already ran, so only the lower
+              // bound and the whitespace check remain here.
+              const token = value.trim();
+              if (token.length < 8 || /\s/.test(token)) {
+                return res.status(400).json({ error: 'The Railway API token must be a single token string (no spaces, at least 8 characters).' });
+              }
+            }
             if (serverId === 'search-console' && field === 'clientId') {
               if (!/^[A-Za-z0-9_-]+\.apps\.googleusercontent\.com$/.test(value.trim())) {
                 return res.status(400).json({ error: 'The Google OAuth client ID must end with ".apps.googleusercontent.com".' });
@@ -734,6 +765,40 @@ export function registerMcpConfigRoutes(app: Express): void {
             const missing = trio.filter((f) => !present.has(f));
             if (hasAnyTrio && missing.length > 0) {
               return res.status(400).json({ error: `Search Console needs all three OAuth fields together — client ID, client secret and refresh token. Missing: ${missing.join(', ')}.` });
+            }
+          }
+          if (serverId === 'search-console' && (credentials.siteUrl !== undefined || credentials.siteUrls !== undefined)) {
+            // M2 (audit slice 21): the route validated the OAuth
+            // trio/clientId shapes but never siteUrl/siteUrls — a
+            // bad property saved here with { success: true } and
+            // failed only at spawn/query time (the upstream refuses
+            // a bare hostname / enforces the allow-list). Validate
+            // the MERGED set (this save + what is already stored,
+            // decrypted): each property must be a valid Search
+            // Console property, and the default property must be
+            // one of the allow-listed properties — the same rules
+            // writeSearchConsoleMcpConfig enforces. Scoped to saves
+            // that touch a site field, so a bad env site value
+            // cannot block an unrelated save. The validators are
+            // imported lazily, not statically:
+            // servers/search-console.ts imports this file, so a
+            // static import would close the cycle (same pattern as
+            // the client.ts lazy import below).
+            const { isSearchConsoleSiteUrl, parseSearchConsoleSiteUrls } = await import('./servers/search-console.ts');
+            const storedCreds = await readMcpCredentialsForSpawn(identity.uid, serverId).catch(() => null);
+            const mergedSiteUrl = (credentials.siteUrl ?? storedCreds?.siteUrl ?? '').trim();
+            const mergedSiteUrlsRaw = (credentials.siteUrls ?? storedCreds?.siteUrls ?? '').trim();
+            if (mergedSiteUrl && !isSearchConsoleSiteUrl(mergedSiteUrl)) {
+              return res.status(400).json({ error: 'The default Search Console property must be sc-domain:example.com or https://example.com/ (with trailing slash).' });
+            }
+            let mergedSiteUrls: string[];
+            try {
+              mergedSiteUrls = parseSearchConsoleSiteUrls(mergedSiteUrlsRaw);
+            } catch (err) {
+              return res.status(400).json({ error: errorMessage(err) });
+            }
+            if (mergedSiteUrl && mergedSiteUrls.length > 0 && !mergedSiteUrls.includes(mergedSiteUrl)) {
+              return res.status(400).json({ error: 'The default Search Console property must be one of the allow-listed properties.' });
             }
           }
         }

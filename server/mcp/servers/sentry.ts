@@ -3,9 +3,12 @@
 // The Sentry MCP server (@sentry/mcp-server 4.6.0) gives the agent
 // read-only error-tracking tools — find/get/search issues, events,
 // traces, logs, replays, releases, monitors, dashboards — over stdio.
-// It is READ-ONLY by construction (see the skill choice below), so no
-// call-time write gate is needed; it is still owner-only, because the
-// token belongs to the owner's Sentry account and the site is public.
+// It is READ-ONLY by construction (see the skill choice below) except
+// for two mutating tools the inspect skill also lists
+// (onboarding_status_update, submit_feedback_to_sentry_team), which
+// are refused at call time in tools.ts (SENTRY_MCP_WRITE_TOOLS); it
+// is still owner-only, because the token belongs to the owner's
+// Sentry account and the site is public.
 //
 // VERIFIED LIVE 2026-12-07 (do not re-derive from memory — re-list if
 // the pinned version changes):
@@ -46,9 +49,12 @@
 //   add/remove team from project). The brief's "inspect+seer default;
 //   triage/project-management opt-in" does NOT hold for 4.6.0.
 //   This server therefore spawns with --skills inspect ONLY: 54 tools
-//   live-listed, every one read-only (verified: the 54-tool set
-//   contains zero of the 25 tools the default set adds — see
-//   SENTRY_MCP_WRITE_TOOLS_EXCLUDED_BY_SKILL). `find_dsns` is also
+//   live-listed, 52 of them read-only — the other two,
+//   onboarding_status_update and submit_feedback_to_sentry_team, are
+//   mutating, so they are refused at call time (SENTRY_MCP_WRITE_TOOLS
+//   + tools.ts) instead of being callable as ordinary read tools.
+//   The 54-tool set contains zero of the 25 tools the default set
+//   adds — see SENTRY_MCP_WRITE_TOOLS_EXCLUDED_BY_SKILL. `find_dsns` is also
 //   excluded (project-management skill; DSNs are ingest keys).
 //   AI search tools (search_errors, search_traces, search_logs,
 //   search_issues, analyze_issue_with_seer) need a SEPARATE LLM
@@ -61,8 +67,9 @@
 //   key is a separate decision for the owner, never done silently.
 //   The drift test in test-mcp-sentry.ts re-lists the live server on
 //   every run and fails if the pinned package adds, renames or drops
-//   a tool in the inspect set, or if a write tool ever appears in it,
-//   so this list cannot silently rot.
+//   a tool in the inspect set, or if a write tool outside
+//   SENTRY_MCP_WRITE_TOOLS ever appears in it, so this list cannot
+//   silently rot.
 //
 // Config sources (in precedence order, owner-only):
 //   1. Per-user Firestore doc nexus_users/{uid}/mcp/sentry — owned
@@ -91,15 +98,14 @@
 // (pairing owner). A signed-out visitor or a non-owner gets zero tools
 // and never another user's Sentry credentials.
 //
-// This module owns the Sentry def + its auth wiring + the owner-only
-// turn gate. The def is slice A's canonical McpServerDef
+// This module owns the Sentry def + its auth wiring. Turn scoping
+// lives in server/mcp/tools.ts. The def is slice A's canonical McpServerDef
 // (server/mcp/types.ts); the registry adapts it and wires the
 // per-user credential hook (resolveCredentials) to the functions
 // below. The client (server/mcp/client.ts) spawns it per user;
 // a non-owner turn never reaches the spawn path at all.
 import fs from 'node:fs';
 import path from 'node:path';
-import { isAdmin } from '../../agent/googleSignIn.ts';
 import {
   readMcpConfigDoc,
   readMcpCredentialsForSpawn,
@@ -139,7 +145,7 @@ export const SENTRY_MCP_DEF: McpServerDef = {
   id: SENTRY_MCP_ID,
   name: 'Sentry',
   description:
-    'Sentry MCP server: read-only error tracking — find and inspect issues, events, traces, logs, replays, releases and monitors for the owner\'s Sentry projects. Read-only (inspect skill only); owner-only.',
+    'Sentry MCP server: read-only error tracking — find and inspect issues, events, traces, logs, replays, releases and monitors for the owner\'s Sentry projects. The inspect skill\'s two mutating tools (onboarding_status_update, submit_feedback_to_sentry_team) are refused at call time; owner-only.',
   transport: 'stdio',
   command: 'node',
   packageName: '@sentry/mcp-server',
@@ -187,7 +193,10 @@ export function sentryEntryPointExists(): boolean {
 
 /** The 54 tools the server lists with `--skills inspect` (no LLM key).
  * Live tools/list, 2026-12-07, dummy token, sentry.io default host.
- * Every one is read-only. The drift test re-lists the live server and
+ * 52 of them are read-only; the other two — 'onboarding_status_update'
+ * and 'submit_feedback_to_sentry_team' — MUTATE (an update and a
+ * submit), so they are also in SENTRY_MCP_WRITE_TOOLS and refused at
+ * call time in tools.ts. The drift test re-lists the live server and
  * fails if this set changes, so an upstream tool rename/add/drop is
  * caught instead of silently changing what the agent can do. */
 export const SENTRY_MCP_INSPECT_TOOLS: readonly string[] = Object.freeze([
@@ -286,16 +295,26 @@ export const SENTRY_MCP_WRITE_TOOLS_EXCLUDED_BY_SKILL: readonly string[] = Objec
   'update_uptime_monitor',
 ]);
 
-/** Write tools this server's spawn can ever expose: NONE. The spawn
- * is --skills inspect, so the upstream server never lists a write
- * tool. Kept (empty) for symmetry with the other servers' call-time
- * gates in tools.ts: isSentryWriteTool is always false, and the drift
- * test — not a runtime gate — is the backstop that proves it stays
- * that way for the pinned version. */
-export const SENTRY_MCP_WRITE_TOOLS: readonly string[] = Object.freeze([]);
+/** Write tools this server's spawn can expose: exactly the two
+ * mutating tools the inspect skill lists — 'onboarding_status_update'
+ * (updates an onboarding-status flag) and
+ * 'submit_feedback_to_sentry_team' (submits a feedback message).
+ * They stay in SENTRY_MCP_INSPECT_TOOLS (the live listing really
+ * contains them — the drift test pins the 54-tool set), but they are
+ * refused at call time in tools.ts: there is no owner write opt-in
+ * for Sentry, so they are refused always, like GitHub's
+ * create_repository. The other 24 write-capable tools the default
+ * skill set adds never reach a call: the --skills inspect spawn flag
+ * keeps them unlisted (see SENTRY_MCP_WRITE_TOOLS_EXCLUDED_BY_SKILL)
+ * and the drift test proves no write tool ever leaks into the
+ * inspect listing. */
+export const SENTRY_MCP_WRITE_TOOLS: readonly string[] = Object.freeze([
+  'onboarding_status_update',
+  'submit_feedback_to_sentry_team',
+]);
 
-export function isSentryWriteTool(_toolName: string): boolean {
-  return false;
+export function isSentryWriteTool(toolName: string): boolean {
+  return (SENTRY_MCP_WRITE_TOOLS as readonly string[]).includes(toolName);
 }
 
 export function isSentryInspectTool(toolName: string): boolean {
@@ -528,36 +547,13 @@ export function buildSentrySpawn(config: SentryMcpConfig | null): SentrySpawnSpe
 }
 
 // ---------------------------------------------------------------------------
-// Owner gating — the token belongs to the owner's Sentry account
+// Owner gating — REMOVED (audit slice 21, L6). This module used to carry
+// a per-server owner gate (isSentryMcpAllowedForTurn /
+// sentryToolNamesForTurn) that duplicated the production path in
+// server/mcp/tools.ts (getMcpTools / executeMcpTool + isMcpOwnerTurn)
+// but was never called in production, so the two could drift silently.
+// Turn scoping lives in tools.ts only now.
 // ---------------------------------------------------------------------------
-
-export interface SentryTurnIdentity {
-  /** Verified Google email (from the ID token), or null when signed out. */
-  email?: string | null;
-  /** True when the request passed the centralized pairing-owner gate
-   * (isOwnerRequest, server/auth.ts). */
-  isOwnerRequest?: boolean;
-}
-
-/** True only for an owner/admin turn. Signed-out visitors and non-owner
- * signed-in users get false — and therefore zero mcp_sentry_* tools
- * and never another user's Sentry credentials. */
-export function isSentryMcpAllowedForTurn(identity: SentryTurnIdentity | null | undefined): boolean {
-  if (!identity) return false;
-  if (identity.isOwnerRequest === true) return true;
-  return isAdmin(identity.email);
-}
-
-/** Filter a turn's Sentry tool names through the owner gate: the full
- * list for an owner/admin, [] for everyone else. Tool names arrive with
- * the mcp_sentry_ prefix already applied by the registry. */
-export function sentryToolNamesForTurn(
-  toolNames: readonly string[],
-  identity: SentryTurnIdentity | null | undefined,
-): string[] {
-  if (!isSentryMcpAllowedForTurn(identity)) return [];
-  return toolNames.filter((n) => n.startsWith(MCP_SENTRY_TOOL_PREFIX));
-}
 
 /** Prefix one raw server tool name (e.g. find_issues) for registration. */
 export function prefixSentryToolName(rawName: string): string {

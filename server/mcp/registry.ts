@@ -86,6 +86,14 @@ export const supabaseDef: McpServerDef = {
     // buildSupabaseSpawnArgs returns [entry, ...flags] — the client
     // supplies the entry itself, so only the flags are kept.
     const fullArgs = buildSupabaseSpawnArgs(cfg);
+    // L3 (audit slice 21): a [] here means the entry point is gone
+    // (re-resolved after the client already resolved it in
+    // startInner). Treating [] as "no flags" would spawn with no
+    // --read-only — the only enforcement for this server — so a
+    // missing entry refuses the spawn instead of degrading to an
+    // unflagged one. (A bare [entry] is fine: no flags are needed
+    // when writes are explicitly on.)
+    if (fullArgs.length === 0) return null;
     return { env: buildSupabaseSpawnEnv(cfg), args: fullArgs.slice(1) };
   },
 };
@@ -112,6 +120,13 @@ export const sentryDef: McpServerDef = {
     // buildSentrySpawnArgs returns [entry, ...flags] — the client
     // supplies the entry itself, so only the flags are kept.
     const fullArgs = buildSentrySpawnArgs(cfg);
+    // L3 (audit slice 21): a [] here means the entry point is gone.
+    // Treating [] as "no flags" would spawn with no --skills inspect
+    // — the only read-only enforcement for this server, since Sentry
+    // has no call-time backstop for the 24 triage/project-management
+    // tools the default skill set adds — so a missing entry refuses
+    // the spawn instead of degrading to an unflagged one.
+    if (fullArgs.length === 0) return null;
     return { env: buildSentrySpawnEnv(cfg), args: fullArgs.slice(1) };
   },
 };

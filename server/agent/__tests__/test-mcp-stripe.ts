@@ -128,8 +128,6 @@ const {
   buildStripeSpawn,
   buildStripeSpawnArgs,
   buildStripeSpawnEnv,
-  isStripeMcpAllowedForTurn,
-  stripeToolNamesForTurn,
   prefixStripeToolName,
   scrubStripeSecrets,
 } = await import('../../mcp/servers/stripe.ts');
@@ -468,42 +466,17 @@ async function main(): Promise<void> {
       }
     });
 
-    await check('owner gating: signed-out / non-owner -> zero tools; admin -> full list', () => {
-      const names = [
-        'mcp_stripe_stripe_api_read',
-        'mcp_stripe_stripe_api_write',
-        'mcp_stripe_send_money',
-        'other_tool',
-      ];
-      assert.deepEqual(stripeToolNamesForTurn(names, null), []);
-      assert.deepEqual(stripeToolNamesForTurn(names, undefined), []);
-      assert.deepEqual(stripeToolNamesForTurn(names, { email: null }), []);
-      assert.deepEqual(
-        stripeToolNamesForTurn(names, { email: 'someone@example.com' }),
-        [],
-        'non-owner signed-in user gets none',
-      );
-      assert.equal(isStripeMcpAllowedForTurn({ email: 'someone@example.com' }), false);
-      assert.equal(isStripeMcpAllowedForTurn({ email: null }), false);
-      // The two centralized admins (googleSignIn.ts ADMIN_EMAILS).
-      for (const admin of ['faridahmed6682@gmail.com', 'foridahmed6682@gmail.com']) {
-        assert.equal(isStripeMcpAllowedForTurn({ email: admin }), true);
-        assert.deepEqual(stripeToolNamesForTurn(names, { email: admin }), [
-          'mcp_stripe_stripe_api_read',
-          'mcp_stripe_stripe_api_write',
-          'mcp_stripe_send_money',
-        ]);
-      }
-      // Pairing-owner gate also allows (isOwnerRequest, server/auth.ts).
-      assert.equal(isStripeMcpAllowedForTurn({ email: null, isOwnerRequest: true }), true);
-      assert.equal(isStripeMcpAllowedForTurn({ email: 'someone@example.com', isOwnerRequest: false }), false);
+    // Owner gating REMOVED (audit slice 21, L6): the per-server owner
+    // gate (isStripeMcpAllowedForTurn / stripeToolNamesForTurn) was
+    // dead code in production — turn scoping lives in
+    // server/mcp/tools.ts, covered by test-mcp-client.ts. Only the
+    // prefix helper remains here.
+    await check('tool naming: prefix helper namespaces raw tool names', () => {
       assert.equal(prefixStripeToolName('stripe_api_write'), `${MCP_STRIPE_TOOL_PREFIX}stripe_api_write`);
-      // The full registered list for an owner is exactly the 16 tools.
+      // The full registered list is exactly the 16 tools.
       const allPrefixed = STRIPE_MCP_TOOLS.map(prefixStripeToolName);
-      assert.equal(
-        stripeToolNamesForTurn(allPrefixed, { email: 'faridahmed6682@gmail.com' }).length,
-        16,
-      );
+      assert.equal(allPrefixed.length, 16);
+      assert.ok(allPrefixed.every((n) => n.startsWith(MCP_STRIPE_TOOL_PREFIX)));
     });
 
     await check('no credential in logs: scrubber removes key, env assignment, rk_/sk_ shape', () => {
@@ -590,7 +563,6 @@ async function main(): Promise<void> {
       // of throwing, so the agent continues without Stripe tools.
       assert.equal(await resolveStripeConfigForTurn(UID), null);
       assert.equal(await isStripeWriteEnabledForTurn(UID), false);
-      assert.deepEqual(stripeToolNamesForTurn(['mcp_stripe_stripe_api_read'], null), []);
     });
   } finally {
     setMcpConfigDbForTests(null);

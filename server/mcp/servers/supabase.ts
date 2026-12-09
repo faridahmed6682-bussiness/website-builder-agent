@@ -51,8 +51,8 @@
 // locations are the ones above.)
 //
 // Slice A owns the registry/client/types under server/mcp/; this
-// module owns the Supabase def + its auth wiring + the owner-only
-// turn gate. The def is slice A's canonical McpServerDef
+// module owns the Supabase def + its auth wiring. Turn scoping
+// lives in server/mcp/tools.ts. The def is slice A's canonical McpServerDef
 // (server/mcp/types.ts); the registry adapts it and wires the
 // per-user credential hook (resolveCredentials) to the functions
 // below. The client (server/mcp/client.ts) spawns it per user;
@@ -63,7 +63,6 @@
 // behaviour.
 import fs from 'node:fs';
 import path from 'node:path';
-import { isAdmin } from '../../agent/googleSignIn.ts';
 import {
   readMcpConfigDoc,
   readMcpCredentialsForSpawn,
@@ -323,7 +322,12 @@ export async function resolveSupabaseConfigForTurn(
     // whether the spawn may write.
     const env = readSupabaseEnvConfig();
     if (!env.accessToken) return { enabled: true, readOnly: userConfig.readOnly, source: 'none' };
-    return { ...env, readOnly: userConfig.readOnly };
+    // M3 (audit slice 21): the doc's projectRef still governs — env
+    // supplies the token only. Dropping it here would spawn without
+    // --project-ref, against the wrong/default project scope (the
+    // same fall-through preserves Sentry's host and Search Console's
+    // siteUrl/siteUrls).
+    return { ...env, ...(userConfig.projectRef ? { projectRef: userConfig.projectRef } : {}), readOnly: userConfig.readOnly };
   }
   const env = readSupabaseEnvConfig();
   return env.accessToken ? env : null;
@@ -422,36 +426,13 @@ export function buildSupabaseSpawn(config: SupabaseMcpConfig | null): SupabaseSp
 }
 
 // ---------------------------------------------------------------------------
-// Owner gating — write-capable tools, so owner/admin only
+// Owner gating — REMOVED (audit slice 21, L6). This module used to carry
+// a per-server owner gate (isSupabaseMcpAllowedForTurn /
+// supabaseToolNamesForTurn) that duplicated the production path in
+// server/mcp/tools.ts (getMcpTools / executeMcpTool + isMcpOwnerTurn)
+// but was never called in production, so the two could drift silently.
+// Turn scoping lives in tools.ts only now.
 // ---------------------------------------------------------------------------
-
-export interface SupabaseTurnIdentity {
-  /** Verified Google email (from the ID token), or null when signed out. */
-  email?: string | null;
-  /** True when the request passed the centralized pairing-owner gate
-   * (isOwnerRequest, server/auth.ts). */
-  isOwnerRequest?: boolean;
-}
-
-/** True only for an owner/admin turn. Signed-out visitors and non-owner
- * signed-in users get false — and therefore zero mcp_supabase_* tools
- * and never another user's Supabase credentials. */
-export function isSupabaseMcpAllowedForTurn(identity: SupabaseTurnIdentity | null | undefined): boolean {
-  if (!identity) return false;
-  if (identity.isOwnerRequest === true) return true;
-  return isAdmin(identity.email);
-}
-
-/** Filter a turn's Supabase tool names through the owner gate: the full
- * list for an owner/admin, [] for everyone else. Tool names arrive with
- * the mcp_supabase_ prefix already applied by the registry. */
-export function supabaseToolNamesForTurn(
-  toolNames: readonly string[],
-  identity: SupabaseTurnIdentity | null | undefined,
-): string[] {
-  if (!isSupabaseMcpAllowedForTurn(identity)) return [];
-  return toolNames.filter((n) => n.startsWith(MCP_SUPABASE_TOOL_PREFIX));
-}
 
 /** Prefix one raw server tool name (e.g. execute_sql) for registration. */
 export function prefixSupabaseToolName(rawName: string): string {
