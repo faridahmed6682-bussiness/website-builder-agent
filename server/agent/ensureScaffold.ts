@@ -23,7 +23,21 @@
  *   absent. A Sandpack-only React session (.tsx files, react/react-dom
  *   imports only) is a no-op — it compiles in-browser and must not
  *   gain a template bundle. A plain-HTML plan is a no-op, and a session
- *   that already owns a `package.json` keeps its own scaffold story.
+ *   that already owns a real `package.json` keeps its own scaffold story.
+ *   GAP-B (2026-12-10): a minimal/stub `package.json` counts as
+ *   STILL-MISSING. The install path writes a minimal stub
+ *   (`ensureMinimalPackageJson`) when the session is not yet provably
+ *   React; if the model then writes `.tsx` files, the old
+ *   presence-only gate saw `package.json` and skipped, so the session
+ *   never got vite.config.ts / tsconfig.json / scripts and `run_build`
+ *   failed with "no build script". A stub is now detected
+ *   (`isMinimalPackageJson`, or an install-grown stub —
+ *   `isInstallGrownStub`) and the template is MERGED in: declared
+ *   dependencies are preserved, template scripts / devDependencies /
+ *   fields are added only where absent, and the other template files
+ *   are created only if absent. A real `package.json` (scripts,
+ *   devDependencies, non-0.0.0 version, or deps with no install
+ *   fingerprint) is still never touched.
  * - `ensureScaffoldForInstall` (install path): before `npm install`
  *   runs, the session dir must own a `package.json` or npm walks up to
  *   the repo root. Template first when the session is a real-npm React
@@ -132,24 +146,160 @@ export async function isReactSession(sessionDir: string, planText?: string): Pro
   return hasTsxFile(sessionDir);
 }
 
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return !!v && typeof v === 'object' && !Array.isArray(v);
+}
+
+/** A section (`dependencies` / `scripts` / `devDependencies`) counts as empty when absent or an empty object. */
+function isEmptySection(v: unknown): boolean {
+  return v === undefined || (isRecord(v) && Object.keys(v).length === 0);
+}
+
+/** Parse a JSON object file, or null when absent / unparseable / not an object. */
+async function readJsonObject(abs: string): Promise<Record<string, unknown> | null> {
+  try {
+    const parsed: unknown = JSON.parse(await fs.readFile(abs, 'utf-8'));
+    return isRecord(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * GAP-B stub detector (pristine stub): true only for the exact shape
+ * `minimalPackageJson` writes — `{ name: <sessionId>, private: true,
+ * version: "0.0.0", dependencies: {} }` — with no scripts and no
+ * devDependencies. Every conjunct is load-bearing against false
+ * positives on a real package.json:
+ *
+ * - `name === sessionId`: a package.json written for any other project
+ *   (or renamed by the model) is never a stub.
+ * - `private === true` + `version === "0.0.0"`: the writer's exact
+ *   markers; a published/versioned package never matches.
+ * - `dependencies` empty, `scripts` empty, `devDependencies` empty:
+ *   any declared dependency, any script, or any devDependency means
+ *   the file carries real content of its own and is NOT a pristine
+ *   stub (a stub that gained dependencies through `npm install` is
+ *   the separate `isInstallGrownStub` case, which needs the install
+ *   fingerprint below — content alone cannot tell it apart from a
+ *   hand-written package.json with deps).
+ */
+export function isMinimalPackageJson(pkg: unknown, sessionId: string): boolean {
+  if (!isRecord(pkg)) return false;
+  if (pkg.name !== sessionId) return false;
+  if (pkg.private !== true) return false;
+  if (pkg.version !== '0.0.0') return false;
+  if (!isEmptySection(pkg.dependencies)) return false;
+  if (!isEmptySection(pkg.scripts)) return false;
+  if (!isEmptySection(pkg.devDependencies)) return false;
+  return true;
+}
+
+/**
+ * GAP-B grown-stub detector: a minimal stub that has since gained
+ * dependencies through `npm install` (the serial-path shadowing
+ * route — install runs before any `.tsx` exists, the stub is written,
+ * npm records the installed package in `dependencies`).
+ *
+ * Same stub-shape conjuncts as `isMinimalPackageJson` (name /
+ * private / version / no scripts) but with NON-EMPTY `dependencies`
+ * and/or `devDependencies` — growth may land in either section:
+ * `install_applet_package` with `IsDevDependency` installs with `-D`,
+ * so a stub can grow devDependencies only — plus the install
+ * fingerprint that keeps this from ever matching a hand-written
+ * package.json with deps: `npm install` writes `package-lock.json`
+ * whose root entry (`packages[""]`) mirrors the package.json it
+ * installed from, so the lockfile root must name this session at
+ * version `0.0.0` (lockfileVersion 1 has no `packages` map — there
+ * the lockfile's own top-level name/version is the root entry). A
+ * model/user-written package.json with dependencies and no such
+ * lockfile (the pre-existing test-scaffold-generation test 5 fixture)
+ * returns false and is left alone.
+ */
+export async function isInstallGrownStub(
+  sessionDir: string,
+  pkg: unknown,
+  sessionId: string,
+): Promise<boolean> {
+  if (!isRecord(pkg)) return false;
+  if (pkg.name !== sessionId) return false;
+  if (pkg.private !== true) return false;
+  if (pkg.version !== '0.0.0') return false;
+  if (!isEmptySection(pkg.scripts)) return false;
+  // Growth may land in `dependencies` (plain install) or in
+  // `devDependencies` (`install_applet_package` with IsDevDependency /
+  // `-D`) — either counts, but at least one section must be non-empty:
+  // an untouched stub is the pristine case, not this one.
+  const hasDeps = isRecord(pkg.dependencies) && Object.keys(pkg.dependencies).length > 0;
+  const hasDevDeps = isRecord(pkg.devDependencies) && Object.keys(pkg.devDependencies).length > 0;
+  if (!hasDeps && !hasDevDeps) return false;
+  const lock = await readJsonObject(path.join(sessionDir, 'package-lock.json'));
+  if (!lock) return false;
+  const root = isRecord(lock.packages) ? lock.packages[''] : undefined;
+  if (isRecord(root) && root.name === sessionId && root.version === '0.0.0') return true;
+  // lockfileVersion 1 (npm ≤6 / --lockfile-version=1): no `packages`
+  // map — the root entry is the lockfile's own top-level name/version.
+  return lock.name === sessionId && lock.version === '0.0.0';
+}
+
+/**
+ * GAP-B template merge for a stub `package.json`: start from the
+ * existing (stub) object and add template fields only where absent —
+ * never clobber an existing value. `dependencies` / `devDependencies` /
+ * `scripts` merge per-key with the existing entries winning, so an
+ * already-installed dependency (and its installed version) survives
+ * and the template's react / react-dom / vite / typescript / scripts
+ * fill in around it. Fields the template does not know (a hand-added
+ * `type`, custom top-level keys) are preserved untouched.
+ */
+export function mergeTemplatePackageJson(
+  existing: Record<string, unknown>,
+  template: Record<string, unknown>,
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = { ...existing };
+  for (const [key, templateValue] of Object.entries(template)) {
+    if (key === 'dependencies' || key === 'devDependencies' || key === 'scripts') {
+      const existingSection = isRecord(merged[key]) ? (merged[key] as Record<string, unknown>) : {};
+      const templateSection = isRecord(templateValue) ? templateValue : {};
+      merged[key] = { ...templateSection, ...existingSection };
+    } else if (!(key in merged)) {
+      merged[key] = templateValue;
+    }
+  }
+  return merged;
+}
+
 /**
  * Template-or-nothing scaffold step (orchestrator path). No-op for a
- * non-React plan and for a session that already has a `package.json`;
- * never overwrites an existing file. Gap A: also a no-op for a
+ * non-React plan and for a session that already has a real
+ * `package.json`; never overwrites an existing file. Gap A: also a no-op for a
  * Sandpack-only React session — the React half (isReactSession) holds
  * but the npm half (isRealNpmProject) does not, so no template bundle
  * is injected into a session that compiles in-browser. `isReact` stays
  * true for such a session (it IS React); only `created` is empty, and
  * all three orchestrator call sites consume `created` only.
+ * GAP-B: a minimal/stub `package.json` (pristine, or install-grown) counts as
+ * still-missing — the template is merged into it (see
+ * `mergeTemplatePackageJson`) and the remaining template files are
+ * created where absent. A merged `package.json` is reported in
+ * `created`: its template content (scripts / devDependencies) is new
+ * scaffold content, and callers route `created` into writtenFiles /
+ * mutatedFiles / file_modified events.
  */
 export async function ensureScaffold(opts: EnsureScaffoldOptions): Promise<EnsureScaffoldResult> {
   const { sessionDir, sessionId, planText } = opts;
   const templateDir = opts.templateDir ?? TEMPLATE_DIR;
   const isReact = await isReactSession(sessionDir, planText);
   if (!isReact) return { isReact: false, created: [], skippedExisting: [] };
-  // The gate is `package.json` absence: a session that already owns one
-  // has its own scaffold story — do not second-guess it by adding files.
-  if (await pathExists(path.join(sessionDir, 'package.json'))) {
+  // The gate is `package.json` absence — EXCEPT a stub counts as
+  // still-missing (GAP-B): a session that already owns a REAL
+  // package.json has its own scaffold story and is not second-guessed.
+  const pkgPath = path.join(sessionDir, 'package.json');
+  const existingPkg = await readJsonObject(pkgPath);
+  const isStub = existingPkg !== null && isMinimalPackageJson(existingPkg, sessionId);
+  const isGrownStub =
+    existingPkg !== null && !isStub && (await isInstallGrownStub(sessionDir, existingPkg, sessionId));
+  if (existingPkg !== null && !isStub && !isGrownStub) {
     const skippedExisting: string[] = [];
     for (const rel of TEMPLATE_FILES) {
       if (await pathExists(path.join(sessionDir, rel))) skippedExisting.push(rel);
@@ -164,8 +314,24 @@ export async function ensureScaffold(opts: EnsureScaffoldOptions): Promise<Ensur
   }
   const created: string[] = [];
   const skippedExisting: string[] = [];
+  // The merge needs the template package.json parsed (name placeholder
+  // resolved). Read it once; a failure throws and the callers are
+  // fail-soft, same as a template read failure on the absent path.
+  const templatePkg: Record<string, unknown> | null =
+    isStub || isGrownStub
+      ? (JSON.parse(
+          (await fs.readFile(path.join(templateDir, 'package.json'), 'utf-8')).replaceAll('__SESSION_ID__', sessionId),
+        ) as Record<string, unknown>)
+      : null;
   for (const rel of TEMPLATE_FILES) {
     const target = path.join(sessionDir, rel);
+    if (rel === 'package.json' && (isStub || isGrownStub) && templatePkg) {
+      const merged = mergeTemplatePackageJson(existingPkg as Record<string, unknown>, templatePkg);
+      await fs.mkdir(path.dirname(target), { recursive: true });
+      await fs.writeFile(target, `${JSON.stringify(merged, null, 2)}\n`, 'utf-8');
+      created.push(rel);
+      continue;
+    }
     if (await pathExists(target)) {
       skippedExisting.push(rel);
       continue;
@@ -205,6 +371,12 @@ export type InstallScaffoldResult = 'template' | 'minimal' | 'exists';
  * here on the minimal `package.json` the install needs as its prefix.
  * A template read failure also falls back to minimal — an install must
  * never fail for want of a scaffold file.
+ * GAP-B note: when a `package.json` already exists (even a stub) this
+ * returns 'exists' without upgrading it — the install only needs a
+ * package.json to anchor npm. Upgrading a stub to the full template
+ * is `ensureScaffold`'s job and happens at the post-coder / serial
+ * turn-end / verify scaffold checks, once the session is provably
+ * React.
  */
 export async function ensureScaffoldForInstall(
   sessionDir: string,
