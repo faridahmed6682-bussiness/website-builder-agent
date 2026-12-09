@@ -116,6 +116,19 @@ export async function loadStore(): Promise<NexusStoreShape> {
     parsed = null; // no store file yet — start empty
   }
   cache = { ...EMPTY, ...(parsed || {}) };
+  // S19 F7: the spread above accepted any parsed shape — a store file
+  // that parses but has e.g. goals: "x" or vectorStore: 42 was kept,
+  // and the first real operation then threw (store.goals.push is not a
+  // function) on every call until the file was hand-edited. Validate
+  // each field and fall back to EMPTY for any bad one, mirroring the
+  // corrupt-JSON recovery above.
+  const badFields: string[] = [];
+  if (!Array.isArray(cache.goals)) { cache.goals = []; badFields.push('goals'); }
+  if (!Array.isArray(cache.reminders)) { cache.reminders = []; badFields.push('reminders'); }
+  if (!Array.isArray(cache.watches)) { cache.watches = []; badFields.push('watches'); }
+  if (!Array.isArray(cache.vectorStore)) { cache.vectorStore = []; badFields.push('vectorStore'); }
+  if (typeof cache.deshCache !== 'object' || cache.deshCache === null || Array.isArray(cache.deshCache)) { cache.deshCache = {}; badFields.push('deshCache'); }
+  if (badFields.length) console.error(`[nexus-store] nexus-store.json has wrong-typed field(s) (${badFields.join(', ')}) — starting those fields empty.`);
   pruneDeshCache(cache);
   enforceNexusStoreCaps(cache);
   if (cache.vectorStore.length > MAX_VECTOR_ENTRIES) cache.vectorStore = cache.vectorStore.slice(-MAX_VECTOR_ENTRIES);

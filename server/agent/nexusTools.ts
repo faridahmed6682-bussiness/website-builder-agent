@@ -59,6 +59,14 @@ function isStringArray(v: unknown): v is string[] {
   return Array.isArray(v) && v.every((x) => typeof x === 'string');
 }
 
+/** Remove every occurrence of a secret from text (split/join, so no
+ * regex-escaping issues). Used on tool-error text so a credential can
+ * never leak through an error message. */
+function scrubSecret(text: string, secret: string): string {
+  if (!secret) return text;
+  return text.split(secret).join('[REDACTED]');
+}
+
 /** Error message for a caught value (Octokit errors also carry .status). */
 function errMsg(err: unknown): string {
   if (err instanceof Error) return err.message;
@@ -83,7 +91,13 @@ function recordGet<T>(rec: Record<string, T>, key: string): T | undefined {
 }
 
 function errStatus(err: unknown): number | undefined {
-  return isRecord(err) && typeof errStatus(err) === 'number' ? errStatus(err) : undefined;
+  // S19 F1: the old body called itself with the same argument and never
+  // read err.status, so any object-shaped error (e.g. an Octokit
+  // RequestError) recursed until RangeError. Read .status once, like
+  // errStatusNum in apiOrchestrator.ts.
+  if (!isRecord(err) && !(err instanceof Error)) return undefined;
+  const s = (err as { status?: unknown }).status;
+  return typeof s === 'number' ? s : undefined;
 }
 
 /** Optional string field of a loosely-shaped JSON record. */
@@ -455,14 +469,19 @@ function cosine(a: number[], b: number[]): number {
   return s;
 }
 
-async function vectorSearch(queryText: string, topK = 5): Promise<Array<{ entry: VectorEntry; score: number }>> {
-  const store = await loadStore();
-  if (!store.vectorStore.length) return [];
+/** Score a set of vector entries against a query (pure — no store I/O). */
+function scoreVectorEntries(entries: VectorEntry[], queryText: string, topK = 5): Array<{ entry: VectorEntry; score: number }> {
   const q = hashEmbed(queryText);
-  const scored = store.vectorStore
+  const scored = entries
     .filter((e) => e.embedding.length === VECTOR_DIMS)
     .map((e) => ({ entry: e, score: cosine(q, e.embedding) }));
   return scored.sort((a, b) => b.score - a.score).slice(0, topK);
+}
+
+async function vectorSearch(queryText: string, topK = 5): Promise<Array<{ entry: VectorEntry; score: number }>> {
+  const store = await loadStore();
+  if (!store.vectorStore.length) return [];
+  return scoreVectorEntries(store.vectorStore, queryText, topK);
 }
 
 // ---------------------------------------------------------------------------
@@ -832,7 +851,7 @@ export const nexusTools: FunctionDeclaration[] = [
   },
   {
     name: 'github_import',
-    description: 'Import a public GitHub repo into the workspace: clones its file tree via the GitHub API (no git CLI), up to 200 files / 200 KB each / 10 MB total, into projects/import_<repo>_<time>/. Then inspect and work on it with the file tools. Works without a token for public repos; a connected token raises rate limits.',
+    description: 'Import a public GitHub repo into the workspace: shallow-clones it with git (depth 1), up to 200 files / 200 KB each / 10 MB total (imports over the limits are refused and nothing is kept), into projects/import_<repo>_<time>/. Then inspect and work on it with the file tools. Works without a token for public repos; a connected token raises rate limits.',
     parameters: { type: Type.OBJECT, properties: {
       repoUrl: S('GitHub repo URL or owner/repo, e.g. https://github.com/facebook/react or tashfeenahmed/freellmapi.'),
     }, required: ['repoUrl'] },
@@ -903,7 +922,7 @@ export const nexusTools: FunctionDeclaration[] = [
   },
   {
     name: 'vector_store',
-    description: 'Small vector store over the local corpus (hash embeddings, 128 dims — lexical similarity, not meaning; persisted to disk). Actions: add (id+text), search (query), list, remove (id), clear. On search, the store is rebuilt from local_rag passages first.',
+    description: 'Small vector store over the local corpus (hash embeddings, 128 dims — lexical similarity, not meaning; persisted to disk). Actions: add (id+text), search (query), list, remove (id), clear. On search, local_rag passages are scored alongside the stored entries without modifying the store.',
     parameters: { type: Type.OBJECT, properties: {
       action: S('add | search | list | remove | clear.'),
       id: S('Entry id (add/remove).'), text: S('Text to store (add).'),
@@ -1378,18 +1397,27 @@ async function execGithubRelease(args: ToolArgs, pairingId?: string | null): Pro
     const owner = toolString(args.owner);
     const repo = toolString(args.repo);
     const tag = toolString(args.tag);
+    // S19 F3: validate the asset BEFORE creating the release — the old
+    // order published the release/tag first, so a bad asset (outside the
+    // workspace, missing, or over the cap) left an orphan public release
+    // and a retry then failed because the tag already existed.
+    let assetBuf: Buffer | null = null;
+    let assetName = '';
+    if (args.assetPath) {
+      const filePath = path.resolve(process.cwd(), toolString(args.assetPath));
+      if (!filePath.startsWith(path.resolve(process.cwd()))) return { error: 'assetPath must be inside the workspace.' };
+      assetBuf = await fs.readFile(filePath);
+      if (assetBuf.length > 100 * 1024 * 1024) return { error: 'Asset is too large (100 MB cap for uploads through this tool).' };
+      assetName = toolString(args.assetName, path.basename(filePath));
+    }
     const { data: rel } = await octokit.rest.repos.createRelease({
       owner, repo, tag_name: tag,
       name: args.name ? toolString(args.name) : tag,
       body: args.body ? toolString(args.body) : undefined,
     });
     let assetMsg = '';
-    if (args.assetPath) {
-      const filePath = path.resolve(process.cwd(), toolString(args.assetPath));
-      if (!filePath.startsWith(path.resolve(process.cwd()))) return { error: 'assetPath must be inside the workspace.' };
-      const buf = await fs.readFile(filePath);
-      if (buf.length > 100 * 1024 * 1024) return { error: 'Asset is too large (100 MB cap for uploads through this tool).' };
-      const assetName = toolString(args.assetName, path.basename(filePath));
+    if (assetBuf) {
+      const buf = assetBuf;
       // Octokit's generated types declare this binary body as `string`
       // (OpenAPI: application/octet-stream), but the endpoint needs the
       // raw bytes and fetch accepts a Buffer as the body — the cast only
@@ -1422,12 +1450,20 @@ async function execGithubCodeSearch(args: ToolArgs, pairingId?: string | null): 
   }
 }
 
+/** S19 F4: the limits the github_import declaration promises. */
+const IMPORT_MAX_FILES = 200;
+const IMPORT_MAX_FILE_BYTES = 200 * 1024;
+const IMPORT_MAX_TOTAL_BYTES = 10 * 1024 * 1024;
+
 async function execGithubImport(args: ToolArgs, pairingId?: string | null): Promise<ToolResult> {
   const repoUrl = toolString(args.repoUrl, '');
   let owner: string, repo: string;
   try { ({ owner, repo } = parseOwnerRepo(repoUrl)); } catch (err: unknown) { return { error: errMsg(err) }; }
+  // S19 F2: the token lives here (outside the try) only so the catch can
+  // scrub it out of any error text. It is NEVER put in a URL or argv.
+  let token = '';
   try {
-    const token = await resolveGitHubToken(undefined, pairingId ?? null).catch(() => '');
+    token = await resolveGitHubToken(undefined, pairingId ?? null).catch(() => '');
     const importId = `import_${repo}_${Date.now().toString(36)}`;
     // Clone-ownership (live 2026-12-06 ~04:17): the import used to
     // create projects/import_<repo>_<time>/ with NO ownership record,
@@ -1448,25 +1484,59 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
     const destDir = path.resolve(process.cwd(), 'projects', importId);
     await fs.mkdir(destDir, { recursive: true });
 
-    const cloneUrl = token
-      ? `https://x-access-token:${token}@github.com/${owner}/${repo}.git`
-      : `https://github.com/${owner}/${repo}.git`;
-
-    await execFilePromise('git', ['clone', '--depth', '1', cloneUrl, destDir], { timeout: 60000 });
+    // S19 F2: never embed the token in the clone URL or argv — Node's
+    // execFile failure message embeds the invoked command line, so a
+    // failed clone used to return the live token in the tool error, and
+    // the token was also visible in /proc/<pid>/cmdline while cloning.
+    // Authenticate via git config passed through the environment
+    // (GIT_CONFIG_COUNT/KEY/VALUE): env is not part of the command
+    // line, so it can never surface in an execFile error message, and
+    // the argv shape stays `clone --depth 1 <url> <dest>` (the fake-git
+    // ownership test relies on that order). The catch below scrubs the
+    // token (and its base64 form) out of any error text as a backstop.
+    const cloneUrl = `https://github.com/${owner}/${repo}.git`;
+    const authHeader = token ? `Basic ${Buffer.from(`x-access-token:${token}`).toString('base64')}` : '';
+    const cloneEnv = token
+      ? {
+          ...process.env,
+          GIT_CONFIG_COUNT: '1',
+          GIT_CONFIG_KEY_0: 'http.https://github.com/.extraheader',
+          GIT_CONFIG_VALUE_0: `Authorization: ${authHeader}`,
+        }
+      : process.env;
+    await execFilePromise('git', ['clone', '--depth', '1', cloneUrl, destDir], { timeout: 60000, env: cloneEnv });
     // Remove .git so it's a working directory for the agent
     await fs.rm(path.join(destDir, '.git'), { recursive: true, force: true }).catch(() => {});
 
-    // Count imported files
+    // S19 F4: enforce the limits the tool declaration promises
+    // (200 files / 200 KB each / 10 MB total). The old code counted
+    // files only and reported "No size or file count limits applied."
     let importedCount = 0;
+    let importedBytes = 0;
+    let limitBreach: string | null = null;
     const walk = async (dir: string) => {
       const entries = await fs.readdir(dir, { withFileTypes: true });
       for (const e of entries) {
+        if (limitBreach) return;
         if (e.name === 'node_modules' || e.name === '.git') continue;
-        if (e.isDirectory()) await walk(path.join(dir, e.name));
-        else importedCount++;
+        const abs = path.join(dir, e.name);
+        if (e.isDirectory()) await walk(abs);
+        else {
+          let size = 0;
+          try { size = (await fs.stat(abs)).size; } catch { /* unreadable file: count it, skip its bytes */ }
+          if (size > IMPORT_MAX_FILE_BYTES) { limitBreach = `file ${e.name} is over the 200 KB per-file limit`; return; }
+          importedCount++;
+          importedBytes += size;
+          if (importedCount > IMPORT_MAX_FILES) { limitBreach = 'over the 200-file limit'; return; }
+          if (importedBytes > IMPORT_MAX_TOTAL_BYTES) { limitBreach = 'over the 10 MB total limit'; return; }
+        }
       }
     };
     await walk(destDir);
+    if (limitBreach) {
+      await fs.rm(destDir, { recursive: true, force: true }).catch(() => {});
+      return { error: `GitHub import refused: ${owner}/${repo} is ${limitBreach} (200 files / 200 KB each / 10 MB total). Nothing was kept.` };
+    }
 
     // Loud backstop: never report a successful import the requesting
     // browser cannot actually open. If the ownership claim above did
@@ -1480,10 +1550,16 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
 
     return {
       success: true,
-      message: `Successfully cloned and imported full repository ${owner}/${repo} (${String(importedCount)} files) into ${path.relative(process.cwd(), destDir)}/. No size or file count limits applied. Ready for work.`,
+      message: `Successfully cloned and imported full repository ${owner}/${repo} (${String(importedCount)} files, ${String(Math.round(importedBytes / 1024))} KB total — within the 200-file / 200 KB-per-file / 10 MB limits) into ${path.relative(process.cwd(), destDir)}/. Ready for work.`,
     };
   } catch (err: unknown) {
-    return { error: `Git clone import failed for ${owner}/${repo}: ${errMsg(err)}` };
+    // S19 F2 backstop: scrub the token (raw and base64 forms) out of any
+    // error text before it is returned as a tool result.
+    const msg = errMsg(err);
+    const scrubbed = token
+      ? scrubSecret(scrubSecret(msg, token), Buffer.from(`x-access-token:${token}`).toString('base64'))
+      : msg;
+    return { error: `Git clone import failed for ${owner}/${repo}: ${scrubbed}` };
   }
 }
 
@@ -1829,25 +1905,20 @@ async function execVectorStore(args: ToolArgs, execCtx?: LiveExecCtx): Promise<T
   if (action === 'search') {
     const query = toolString(args.query, '').trim();
     if (!query) return { error: 'vector_store search needs a query.' };
-    // Rebuild from local_rag passages first (Nexus-ai6 behaviour).
-    // R2 S01 H-1: the rebuild is ownership-scoped (see collectRagPassages).
+    // S19 F5: search is a read — it must not mutate the persisted store.
+    // The old code merged every local_rag passage into store.vectorStore
+    // as rag:* entries and then capped the store at 200, evicting the
+    // user's own oldest entries and persisting the eviction. Score the
+    // passages ephemerally alongside the stored entries instead; the
+    // positional rag:* ids also went stale when the corpus changed,
+    // which the ephemeral rebuild avoids entirely.
     const passages = await collectRagPassages(execCtx);
-    // R2 MEMORY F7: the old loop ran store.vectorStore.some() — an
-    // O(n) scan — per passage (O(n²) per search) and never re-enforced
-    // the 200 cap in memory, so stale rag:* entries accumulated until
-    // the next save/restart. One Set lookup per passage, then cap.
-    const seenIds = new Set(store.vectorStore.map((e) => e.id));
-    for (const [i, p] of passages.entries()) {
-      const id = `rag:${String(i)}`;
-      if (!seenIds.has(id)) {
-        seenIds.add(id);
-        store.vectorStore.push({ id, text: p.text, embedding: hashEmbed(p.text), metadata: { source: p.source } });
-      }
-    }
-    enforceVectorStoreCap(store);
-    saveStoreSoon();
-    if (!store.vectorStore.length) return { success: true, message: 'Vector store is empty.' };
-    const hits = await vectorSearch(query, Math.min(Math.max(Number(args.topK) || 5, 1), 10));
+    const ragEntries: VectorEntry[] = passages.map((p, i) => ({
+      id: `rag:${String(i)}`, text: p.text, embedding: hashEmbed(p.text), metadata: { source: p.source },
+    }));
+    const candidates = [...store.vectorStore, ...ragEntries];
+    if (!candidates.length) return { success: true, message: 'Vector store is empty.' };
+    const hits = scoreVectorEntries(candidates, query, Math.min(Math.max(Number(args.topK) || 5, 1), 10));
     if (!hits.length) return { success: true, message: 'No hits.' };
     return { success: true, message: hits.map((h, i) => `${String(i + 1)}. [${h.score.toFixed(2)}] [${h.entry.metadata.source || h.entry.id}]\n   ${h.entry.text.slice(0, 300)}`).join('\n') };
   }
@@ -3099,12 +3170,20 @@ async function execScheduledBrowse(args: ToolArgs): Promise<ToolResult> {
     if (!url) return { error: 'scheduled_browse add needs a url.' };
     const interval = Math.max(15, Number(args.intervalMinutes) || 60);
     if (kind === 'price' && args.targetPrice === undefined) return { error: 'A price watch needs targetPrice.' };
+    // S19 F6: Number("abc") is NaN, which is not undefined, so the old
+    // code created a watch that could never fire (price <= NaN is always
+    // false) and listed it as target ≤ ৳NaN. Reject non-finite/negative.
+    let targetPrice: number | undefined;
+    if (kind === 'price') {
+      targetPrice = Number(args.targetPrice);
+      if (!Number.isFinite(targetPrice) || targetPrice < 0) return { error: 'targetPrice must be a finite number ≥ 0.' };
+    }
     if (kind === 'offer' && !args.keyword) return { error: 'An offer watch needs a keyword.' };
     const watch = {
       id: newId('watch'), url, kind,
       selector: 'body',
       keyword: args.keyword ? toolString(args.keyword) : undefined,
-      targetPrice: args.targetPrice !== undefined ? Number(args.targetPrice) : undefined,
+      targetPrice,
       intervalMinutes: interval, createdAt: new Date().toISOString(),
     };
     store.watches.push(watch);
