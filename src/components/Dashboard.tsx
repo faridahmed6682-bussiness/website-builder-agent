@@ -7,6 +7,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { X, Key, BarChart3, Link2, FolderOpen, Clock, Plus, Trash2, Play, ExternalLink, Loader2, Copy, ChevronRight, ArrowLeft, MessageSquare } from 'lucide-react';
 import { DeployButton } from './DeployButton';
+import { parseJsonSafe } from './SecretsModal';
 import { GoogleSignInButton } from './GoogleSignInButton';
 import type { GoogleAuthState } from '../lib/useGoogleAuth';
 import { getFreshGoogleIdToken } from '../lib/useGoogleAuth';
@@ -145,6 +146,19 @@ function errorMessage(err: unknown): string {
   if (err instanceof Error) return err.message;
   if (typeof err === 'string') return err;
   return 'Unknown error';
+}
+
+// S25 M1: every tab fetch used to call r.json() unchecked — Render's
+// free-plan proxy answers with an HTML wake-up page while the service
+// is asleep, and the SyntaxError surfaced verbatim as the Dashboard
+// error. parseJsonSafe returns null for a non-JSON body, so say plainly
+// the server is waking up instead of showing parser noise. A JSON
+// error body still surfaces the server's own message.
+async function loadJson(res: Response): Promise<unknown> {
+  const data = await parseJsonSafe(res);
+  if (data === null) throw new Error('The server is waking up — please try again in a few seconds.');
+  if (!res.ok) throw new Error((isRecord(data) ? asString(data.error) : undefined) || `Request failed (HTTP ${String(res.status)})`);
+  return data;
 }
 
 function isProviderKey(value: unknown): value is ProviderKey {
@@ -324,48 +338,56 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
   const selectedJob = selectedJobId ? jobs.find((j) => j.id === selectedJobId) ?? null : null;
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError(null);
+  // S25 L4: the 5 s Jobs poll used to call load() directly, which set
+  // `loading` true on every tick and flashed the "Loading…" line even
+  // though only a background refresh happened. A background load skips
+  // the loading indicator only — failures still surface, and a
+  // successful tick clears a stale poll error.
+  const load = useCallback(async (background = false) => {
+    if (!background) {
+      setLoading(true);
+      setError(null);
+    }
     try {
       if (tab === 'keys') {
         const r = await fetch('/api/router/keys');
-        const d: unknown = await r.json();
+        const d: unknown = await loadJson(r);
         setKeys(asProviderKeys(isRecord(d) ? d.keys : undefined));
       } else if (tab === 'usage') {
         const r = await fetch('/api/router/usage');
-        setUsage(asRouterUsage(await r.json()));
+        setUsage(asRouterUsage(await loadJson(r)));
         // Per-agent usage (main-loop turns) — a failure here must not hide
         // the router usage above, so it has its own try/catch.
         try {
           const ar = await fetch('/api/agent-usage');
-          setAgentUsage(asAgentUsage(await ar.json()));
+          setAgentUsage(asAgentUsage(await loadJson(ar)));
         } catch { setAgentUsage(null); }
       } else if (tab === 'chain') {
         const r = await fetch(`/api/models/chain?task=${chainTask}`);
-        setChain(asChainResponse(await r.json()));
+        setChain(asChainResponse(await loadJson(r)));
       } else if (tab === 'projects') {
         const r = await fetch('/api/projects');
-        const d: unknown = await r.json();
+        const d: unknown = await loadJson(r);
         setProjects(asProjectRows(isRecord(d) ? d.projects : undefined));
       } else {
         // Tab is the 5-way union above and the four cases are handled,
         // so this branch is always 'jobs' — no comparison needed.
         const r = await fetch('/api/jobs');
-        const d: unknown = await r.json();
+        const d: unknown = await loadJson(r);
         setJobs(asJobRows(isRecord(d) ? d.jobs : undefined));
       }
+      if (background) setError(null);
     } catch (e: unknown) {
       setError(errorMessage(e));
     } finally {
-      setLoading(false);
+      if (!background) setLoading(false);
     }
   }, [tab, chainTask]);
 
   useEffect(() => { if (open) void load(); }, [open, load]);
   useEffect(() => {
     if (!open || tab !== 'jobs') return;
-    const t = setInterval(() => { void load(); }, 5000);
+    const t = setInterval(() => { void load(true); }, 5000);
     return () => { clearInterval(t); };
   }, [open, tab, load]);
 
@@ -388,8 +410,17 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
   const removeKey = async (id: string) => {
     // C-LOW-17: confirm before a destructive delete.
     if (!window.confirm('Remove this provider key? This cannot be undone.')) return;
-    await fetch(`/api/router/keys/${id}`, { method: 'DELETE' });
-    void load();
+    // S25 L6: the DELETE result used to be ignored entirely — a failed
+    // delete was only discoverable because the key reappeared after
+    // the refresh. Surface the failure instead of reloading over it.
+    try {
+      const res = await fetch(`/api/router/keys/${id}`, { method: 'DELETE' });
+      const d: unknown = await parseJsonSafe(res);
+      if (!res.ok) throw new Error((isRecord(d) ? asString(d.error) : undefined) || 'Could not remove the key — please try again.');
+      void load();
+    } catch (e: unknown) {
+      setError(errorMessage(e));
+    }
   };
 
   // ---- Bulk key entry: paste many keys at once, one per line -------------
@@ -505,7 +536,13 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
       // server falls back exactly as before. The token is never logged,
       // never put in the body, and never stored.
       const idToken = await getFreshGoogleIdToken();
-      await fetch('/api/jobs', {
+      // S25 M2: the POST result used to be ignored and there was no
+      // catch at all — a failed queue (4xx/5xx, or the server asleep)
+      // still cleared the prompt, showed no error, and queued nothing,
+      // and a thrown fetch became an unhandled rejection at the
+      // `void createJob()` call site. Only clear the prompt once the
+      // server has accepted the job; surface the failure otherwise.
+      const res = await fetch('/api/jobs', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -516,8 +553,18 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
           ...(currentSessionId ? { sessionId: currentSessionId } : {}),
         }),
       });
+      const d: unknown = await parseJsonSafe(res);
+      if (!res.ok) {
+        throw new Error(
+          d === null
+            ? 'The server is waking up — your job was not queued. Please try again in a few seconds.'
+            : (isRecord(d) ? asString(d.error) : undefined) || 'Could not queue the job — please try again.',
+        );
+      }
       setJobPrompt('');
       void load();
+    } catch (e: unknown) {
+      setError(errorMessage(e));
     } finally {
       setCreatingJob(false);
     }
@@ -644,14 +691,25 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
     const map = new Map<string, AgentRow>();
     for (const t of usage.turns ?? []) {
       for (const [agent, row] of agentRowsForTurn(t)) {
+        // S25 L5: the accumulator used to drop row.tokens — a legacy
+        // turn whose byAgent row carries a total in `tokens` but 0 in
+        // `in`/`out` (no byAgentPc split) rendered as 0 tok. Carry the
+        // total through when the row has one, and sort on the same value
+        // the row renders. Only a positive total counts: agentRowsForTurn
+        // defaults a byAgent row's tokens to 0 when the server sent none,
+        // and carrying that 0 into a.tokens would mask the render's
+        // `tokens ?? (in + out)` fallback for an agent that also has
+        // steps-only turns (or a byAgentPc split) contributing in/out.
         const a = map.get(agent) || { in: 0, out: 0, models: new Set<string>(), estimated: false, requests: 0 };
         a.in += row.in; a.out += row.out; a.requests += row.requests;
+        if (row.tokens !== undefined && row.tokens > 0) a.tokens = (a.tokens ?? 0) + row.tokens;
         row.models.forEach((m) => a.models.add(m));
         if (row.estimated) a.estimated = true;
         map.set(agent, a);
       }
     }
-    return [...map.entries()].sort((a, b) => (b[1].in + b[1].out) - (a[1].in + a[1].out));
+    const totalOf = (a: AgentRow): number => a.tokens ?? (a.in + a.out);
+    return [...map.entries()].sort((a, b) => totalOf(b[1]) - totalOf(a[1]));
   };
 
   if (!open) return null;

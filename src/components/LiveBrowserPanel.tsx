@@ -371,6 +371,9 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     moved: boolean; startPageX: number; startPageY: number;
   } | null>(null);
   const lastTouchScrollAtRef = useRef(0);
+  // S25 M3: mouse-wheel scroll throttle (last wheel event sent, ms) —
+  // the mirror of lastTouchScrollAtRef above.
+  const lastWheelAtRef = useRef(0);
   // Wake-retry bookkeeping: how many reconnect attempts the current
   // connect has used while the worker wakes up, and the pending retry
   // timer (cleared on tab change / unmount so a dead tab never reconnects).
@@ -1247,6 +1250,13 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
 
   const handleWheel = (e: React.WheelEvent) => {
     if (!activeTabId || userInputLocked) return;
+    // S25 M3: a trackpad scroll emits dozens of wheel events per second
+    // and each one used to become a fire-and-forget POST to the worker.
+    // Throttle to ~1 per 50 ms, like the touch-drag scroll above —
+    // hover is throttled the same way at ~1 per 150 ms.
+    const now = Date.now();
+    if (now - lastWheelAtRef.current < 50) return;
+    lastWheelAtRef.current = now;
     // Include the pointer position — the worker wheels at x/y.
     const pt = pageCoordsFromEvent(e) || { x: 683, y: 384 };
     void sendInput({ type: 'scroll', x: pt.x, y: pt.y, deltaX: Math.round(e.deltaX), deltaY: Math.round(e.deltaY) });
@@ -1271,6 +1281,11 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       } else {
         const started = await postLive('start', { url });
         const sessionId = typeof started.sessionId === 'string' ? started.sessionId : '';
+        // S25 L1: a 200 without a sessionId used to add a tab with id
+        // '' — the stream effect treats '' as falsy, so the frame area
+        // showed neither the empty state nor an error, with no way to
+        // recover except closing the tab. Same guard as handleRestoreTab.
+        if (!sessionId) throw new Error('The browser worker did not return a session.');
         const startedUrl = typeof started.url === 'string' ? started.url : undefined;
         const tab: LiveBrowserSession = { id: sessionId, url: startedUrl || url, ...(started.createdOnSecondary === true ? { createdOnSecondary: true as const } : {}) };
         onTabsChange((prev) => [...prev, tab]);
@@ -1297,6 +1312,8 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       const url = urlInput.trim() || undefined;
       const started = await postLive('start', { ...(url ? { url } : {}) });
       const sessionId = typeof started.sessionId === 'string' ? started.sessionId : '';
+      // S25 L1: same guard as handleGo above — never add a tab with id ''.
+      if (!sessionId) throw new Error('The browser worker did not return a session.');
       const startedUrl = typeof started.url === 'string' ? started.url : undefined;
       const tab: LiveBrowserSession = { id: sessionId, url: startedUrl || url, ...(started.createdOnSecondary === true ? { createdOnSecondary: true as const } : {}) };
       // C-MED-8: functional upsert (see handleGo).

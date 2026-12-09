@@ -185,10 +185,18 @@ export function prepareSandpackConfig(
   if (!entry) {
     const appPath = APP_CANDIDATES.find((c) => c in normalized);
     if (appPath) {
-      const importRel = `.${appPath.replace(/\.(tsx|jsx)$/i, '')}`;
+      // S25 L3: the synthetic mount used to overwrite the user's own
+      // /index.tsx unconditionally — a project whose server-reported
+      // entry was an App file but which also had a real /index.tsx
+      // (providers, error boundary, custom mount) silently lost it.
+      // Only synthesize when no /index.tsx exists yet, like the
+      // sibling fallback branch below; otherwise the user's file is
+      // the entry.
       const synthEntry = '/index.tsx';
-      sandpackFiles[synthEntry] = {
-        code: `import React from "react";
+      if (!(synthEntry in sandpackFiles)) {
+        const importRel = `.${appPath.replace(/\.(tsx|jsx)$/i, '')}`;
+        sandpackFiles[synthEntry] = {
+          code: `import React from "react";
 import { createRoot } from "react-dom/client";
 import App from "${importRel}";
 
@@ -201,8 +209,9 @@ if (rootEl) {
   );
 }
 `,
-        hidden: true,
-      };
+          hidden: true,
+        };
+      }
       entry = synthEntry;
     } else {
       entry = '/index.tsx';

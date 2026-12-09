@@ -516,7 +516,11 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    // S25 L7: revoking the blob URL synchronously after click() can
+    // cancel the download before the browser has started fetching it
+    // (notably Firefox). Delay the revoke, like the LiveBrowserPanel
+    // PDF download does (5 s there).
+    setTimeout(() => { URL.revokeObjectURL(url); }, 5000);
     setExportMenuOpen(false);
   };
 

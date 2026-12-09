@@ -51,12 +51,22 @@ export const PWAInstallButton: React.FC = () => {
 
   const handleInstallClick = async () => {
     if (deferredPrompt) {
-      await deferredPrompt.prompt();
-      const { outcome } = await deferredPrompt.userChoice;
-      if (outcome === 'accepted') {
-        setIsInstalled(true);
+      // S25 L8: prompt() / userChoice can reject (e.g. the prompt was
+      // dismissed by the browser), and the call site voids this promise
+      // — a rejection used to be unhandled and the user saw nothing.
+      // Fall back to the manual-install guide so the failure is visible
+      // and the user still has a path to install.
+      try {
+        await deferredPrompt.prompt();
+        const { outcome } = await deferredPrompt.userChoice;
+        if (outcome === 'accepted') {
+          setIsInstalled(true);
+        }
+        setDeferredPrompt(null);
+      } catch {
+        setDeferredPrompt(null);
+        setShowGuideModal(true);
       }
-      setDeferredPrompt(null);
       return;
     }
     setShowGuideModal(true);

@@ -176,7 +176,14 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
         if (TERMINAL.has(j.stage)) {
           if (timer.current) clearInterval(timer.current);
         }
-      } catch { /* ignore */ }
+      } catch {
+        // S25 L2 (mirror of resumeJobPoll): a thrown tick used to be
+        // ignored, leaving the 2 s interval running forever while
+        // offline on a stage that would never advance. Stop polling and
+        // say the status was lost, so Deploy can be pressed again.
+        if (timer.current) clearInterval(timer.current);
+        setError('Deploy status was lost (the server may be down) — press Deploy again.');
+      }
     };
     timer.current = setInterval(() => { void tick(); }, 2000);
   };
@@ -207,7 +214,15 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
       const j = (await r.json()) as DeployJob;
       rememberJob(j);
       if (!TERMINAL.has(j.stage)) poll(jobId);
-    } catch { /* leave the last known job — the user can retry Deploy */ }
+    } catch {
+      // S25 L2: a thrown re-fetch (network / server down) used to leave
+      // the stale non-terminal job in place, which kept Deploy disabled
+      // until a page reload — the "retry" the old comment promised was
+      // unreachable. Clear the job and say the status could not be read,
+      // so Deploy is usable again (mirrors the non-OK branches above).
+      setJob(null);
+      setError('Deploy status could not be read (the server may be down) — press Deploy again.');
+    }
   };
 
   const deploy = async () => {
