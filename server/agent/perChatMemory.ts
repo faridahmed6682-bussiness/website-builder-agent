@@ -21,14 +21,14 @@ import fs from 'fs/promises';
 import path from 'path';
 import crypto from 'node:crypto';
 import { readChatFileRaw } from './memory.ts';
-import type { Firestore } from 'firebase-admin/firestore';
+import type { Firestore, Transaction } from 'firebase-admin/firestore';
 import {
   getFirestoreDb,
   getCloudUid,
   isCloudEnabled,
   listCloudConversations,
 } from './durableMemory.ts';
-import { ensureSessionAccess, ownerMatches } from './sessionOwnership.ts';
+import { ensureSessionAccess, isOwnerKey, ownerMatches } from './sessionOwnership.ts';
 import { chatOnce, cheapChain } from './llmClient.ts';
 
 // ---------------------------------------------------------------------------
@@ -89,6 +89,13 @@ const SUMMARY_LAG_TURNS = 5;
 const MAX_DECISIONS = 50;
 const MAX_WORK_DONE = 50;
 const MAX_OPEN_ITEMS = 20;
+/** Max summary length on read (L4): mirrors memory.ts
+ * CHAT_MAX_SUMMARY_CHARS — an oversized cloud/app-written summary
+ * must not flow uncapped into the model prompt. */
+const MAX_SUMMARY_CHARS = 8 * 1024;
+/** Max length of one caller-supplied decision / open-item string
+ * (L8): mirrors the 500-char cap `outcome` already has. */
+const MAX_DECISION_CHARS = 500;
 
 // ---------------------------------------------------------------------------
 // Local fallback
@@ -147,7 +154,10 @@ function toPerChatMemory(conversationId: string, data: unknown): PerChatMemory |
   // write path prepends), so slice(0, MAX) keeps the newest entries.
   return {
     conversationId: typeof d.conversationId === 'string' ? d.conversationId : conversationId,
-    summary: str(d.summary),
+    // L4: the summary was the one uncapped field here (the L92
+    // comment claimed caps were enforced on read, but summary came
+    // back verbatim).
+    summary: str(d.summary).slice(0, MAX_SUMMARY_CHARS),
     decisions: Array.isArray(d.decisions)
       ? (d.decisions as Array<Record<string, unknown>>)
           .filter((x) => typeof x.text === 'string')
@@ -195,10 +205,21 @@ function assertPerChatAccess(conversationId: string, ownerKey?: string): boolean
 
 /** True when the caller may see a stored record: its pairing stamp (or
  * 'legacy' when unstamped — pre-stamp records are the owner's) must
- * match the caller under the session-ownership rule (M80). */
+ * match the caller under the session-ownership rule (M80).
+ *
+ * F3: owner pairings are all the same human owner — a record stamped
+ * with any owner pairing is visible to the legacy owner and to any
+ * other owner pairing, not just to the pairing that wrote it. The old
+ * one-way rule (legacy matches an owner pairing, never the reverse)
+ * made a phone-recorded turn invisible to the legacy browser, whose
+ * next turn then overwrote and destroyed it. A non-owner pairing's
+ * record stays private, and a non-owner caller never gains an owner
+ * record. */
 function pairingAllows(record: PerChatMemory, ownerKey?: string): boolean {
   const caller = ownerKey || 'legacy';
-  return ownerMatches(record.pairing || 'legacy', caller);
+  if (ownerMatches(record.pairing || 'legacy', caller)) return true;
+  const stamp = record.pairing || 'legacy';
+  return isOwnerKey(stamp) && isOwnerKey(caller);
 }
 
 // ---------------------------------------------------------------------------
@@ -297,14 +318,11 @@ async function writeCloudMemory(memory: PerChatMemory): Promise<void> {
     const uid = getCloudUid();
     if (!db || !uid) return;
     const ref = memoryRef(db, uid, memory.conversationId);
-    const current = await readCloudMemory(memory.conversationId);
-    // Last-writer-wins: never blind-overwrite from a stale read.
-    if (current && current.updatedAtMs >= memory.updatedAtMs) return;
     // L92: cap before set, like the read path — an oversized record
     // must never land in the cloud uncapped either.
     const data: Record<string, unknown> = {
       conversationId: memory.conversationId,
-      summary: memory.summary,
+      summary: memory.summary.slice(0, MAX_SUMMARY_CHARS),
       decisions: memory.decisions.slice(0, MAX_DECISIONS),
       workDone: memory.workDone.slice(0, MAX_WORK_DONE).map((w) => clean({ ...w })),
       openItems: memory.openItems.slice(0, MAX_OPEN_ITEMS),
@@ -314,7 +332,27 @@ async function writeCloudMemory(memory: PerChatMemory): Promise<void> {
       schemaVersion: 1,
       pairing: memory.pairing,
     };
-    await ref.set(clean(data), { merge: true });
+    const cleanData = clean(data);
+    // L6: the last-writer-wins guard must be atomic with the write —
+    // the old read-then-write let two concurrent writers both pass
+    // the guard and the older set win. Handles without runTransaction
+    // (the in-memory test fakes) keep the old path.
+    if (typeof db.runTransaction === 'function') {
+      await db.runTransaction(async (tx: Transaction) => {
+        const snap = await tx.get(ref);
+        const current = snap.exists
+          ? toPerChatMemory(memory.conversationId, snap.data() ?? {})
+          : null;
+        // Last-writer-wins: never blind-overwrite from a stale read.
+        if (current && current.updatedAtMs >= memory.updatedAtMs) return;
+        tx.set(ref, cleanData, { merge: true });
+      });
+      return;
+    }
+    const current = await readCloudMemory(memory.conversationId);
+    // Last-writer-wins: never blind-overwrite from a stale read.
+    if (current && current.updatedAtMs >= memory.updatedAtMs) return;
+    await ref.set(cleanData, { merge: true });
   } catch {
     // best-effort — never throws
   }
@@ -332,7 +370,13 @@ export async function savePerChatMemory(memory: PerChatMemory, ownerKey?: string
   try {
     const owner = ownerKey || 'legacy';
     if (!assertPerChatAccess(memory.conversationId, owner)) return;
-    const stamped: PerChatMemory = { ...memory, pairing: owner };
+    // F3: an owner pairing's record is stamped 'legacy' (the shared
+    // owner pool — the same re-homing durableMemory applies to facts),
+    // never with the writer's own pairing id. The old stamp made the
+    // record invisible to the legacy browser, whose next turn then
+    // overwrote it. A non-owner pairing keeps its own stamp (its
+    // records stay private to it).
+    const stamped: PerChatMemory = { ...memory, pairing: isOwnerKey(owner) ? 'legacy' : owner };
     const local = await readLocalMemory(stamped.conversationId);
     if (!local || stamped.updatedAtMs > local.updatedAtMs) {
       await writeLocalMemory(stamped);
@@ -510,6 +554,29 @@ async function newTurnsText(conversationId: string, summarizedUpToMs: number): P
   }
 }
 
+/** L3: max `at` of the fresh turns the summariser was actually fed —
+ * the last 20 turns newer than summarizedUpToMs in the local chat
+ * file (exactly newTurnsText's selection), or null when the file
+ * holds none — e.g. the route call ran before saveChatTurn, so the
+ * summary was written from this turn's own text and wall-clock now
+ * is the honest mark. The old code stamped `now`, which also marked
+ * turns the summariser never saw (a turn saved between the prompt
+ * build and the refresh, or any turn past the last 20) as summarised,
+ * filtering them out of every future summary forever. */
+async function maxFedTurnAt(conversationId: string, summarizedUpToMs: number): Promise<number | null> {
+  try {
+    const raw = await readChatFileRaw(conversationId);
+    if (raw === null) return null;
+    const msgs = parseLocalChatMessages(raw);
+    if (!msgs) return null;
+    const fresh = msgs.filter((m) => (m.at || 0) > summarizedUpToMs).slice(-20);
+    if (fresh.length === 0) return null;
+    return Math.max(...fresh.map((m) => m.at || 0));
+  } catch {
+    return null;
+  }
+}
+
 async function defaultSummarizer(prompt: string): Promise<string> {
   const { text } = await chatOnce({
     system: 'You summarise a chat concisely. Reply with only the summary.',
@@ -568,7 +635,9 @@ export async function refreshSummary(
     return {
       ...memory,
       summary: next,
-      summarizedUpToMs: now,
+      // L3: mark only up to the turns actually fed (see
+      // maxFedTurnAt) — never wall-clock now.
+      summarizedUpToMs: (await maxFedTurnAt(memory.conversationId, memory.summarizedUpToMs)) ?? now,
       summarizedTurnCount: totalTurns,
       updatedAtMs: Math.max(now, memory.updatedAtMs + 1),
     };
@@ -620,7 +689,17 @@ async function recordChatTurnLocked(
     const current = (await loadPerChatMemory(conversationId, owner)) ?? emptyMemory(conversationId);
     const tools = (turn.toolsUsed || []).map((t) => t.trim()).filter(Boolean);
     const files = (turn.filesChanged || []).map((f) => f.trim()).filter(Boolean);
-    const decisions = (turn.decisions || []).map((d) => d.trim()).filter(Boolean);
+    // L8: caller-supplied decisions / open items are capped per string
+    // (500 chars, like `outcome` below) — a multi-MB decision used to
+    // be stored verbatim in the .memory.json, fed whole into the model
+    // prompt, and pushed to Firestore, where a >1 MB write fails
+    // silently while the local file keeps growing.
+    const decisions = (turn.decisions || [])
+      .map((d) => d.trim().slice(0, MAX_DECISION_CHARS))
+      .filter(Boolean);
+    const openItems = (turn.openItems || [])
+      .map((t) => t.trim().slice(0, MAX_DECISION_CHARS))
+      .filter(Boolean);
     const hasWork = tools.length > 0 || files.length > 0 || decisions.length > 0;
 
     // Total turns: explicit override (tests) > local chat file > prior count + 1.
@@ -651,7 +730,7 @@ async function recordChatTurnLocked(
         ].slice(0, MAX_DECISIONS),
         openItems:
           turn.openItems !== undefined
-            ? [...turn.openItems.map((t) => t.trim()).filter(Boolean)].slice(0, MAX_OPEN_ITEMS)
+            ? [...openItems].slice(0, MAX_OPEN_ITEMS)
             : current.openItems,
         updatedAtMs: Math.max(now, current.updatedAtMs + 1),
       };

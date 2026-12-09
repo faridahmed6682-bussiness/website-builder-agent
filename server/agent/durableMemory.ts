@@ -33,7 +33,7 @@ import {
   initializeApp,
   type App,
 } from 'firebase-admin';
-import { getFirestore, type Firestore, type QueryDocumentSnapshot, type QuerySnapshot } from 'firebase-admin/firestore';
+import { getFirestore, type Firestore, type QueryDocumentSnapshot, type QuerySnapshot, type Transaction } from 'firebase-admin/firestore';
 import fs from 'fs/promises';
 import path from 'path';
 import crypto from 'node:crypto';
@@ -376,15 +376,54 @@ async function readOwnerMemoryFacts(owner: string): Promise<string[]> {
   return (await readMemoryFactsFile(memoryFileForOwner(owner))).facts;
 }
 
+/** Local copy of the memory-file byte budget (memory.ts
+ * USER_MEMORY_MAX_BYTES / USER_MEMORY_MAX_LINE_CHARS — this module
+ * must not import memory.ts, so the values are duplicated here; keep
+ * them in step). */
+const LOCAL_MEMORY_MAX_BYTES = 512 * 1024;
+const LOCAL_MEMORY_MAX_LINE_CHARS = 8 * 1024;
+
+/** Trim memory text to the byte budget, oldest fact lines first —
+ * the same rule as memory.ts trimUserMemoryToBudget. */
+function trimMemoryTextToBudget(content: string): string {
+  if (Buffer.byteLength(content, 'utf-8') <= LOCAL_MEMORY_MAX_BYTES) return content;
+  const lines = content.split('\n');
+  while (lines.length > 1 && Buffer.byteLength(lines.join('\n'), 'utf-8') > LOCAL_MEMORY_MAX_BYTES) {
+    const factIdx = lines.findIndex((l) => l.startsWith('- '));
+    if (factIdx === -1) lines.shift();
+    else lines.splice(factIdx, 1);
+  }
+  let out = lines.join('\n');
+  if (Buffer.byteLength(out, 'utf-8') > LOCAL_MEMORY_MAX_BYTES) {
+    const bytes = Buffer.from(out, 'utf-8');
+    out = bytes.subarray(bytes.length - LOCAL_MEMORY_MAX_BYTES).toString('utf-8');
+  }
+  return out;
+}
+
 async function appendLocalMemoryFacts(texts: string[], owner = 'legacy'): Promise<number> {
   if (texts.length === 0) return 0;
   try {
     await fs.mkdir(DATA_DIR, { recursive: true });
-    const current = await readMemoryFactsFile(memoryFileForOwner(owner));
+    const file = memoryFileForOwner(owner);
+    const current = await readMemoryFactsFile(file);
     const have = new Set(current.facts);
-    const fresh = texts.map((t) => t.trim()).filter((t) => t && !have.has(t));
+    // F7: a single fact is capped (a runaway cloud fact cannot jump
+    // the budget in one append), and the write goes through the byte
+    // budget — the old raw appendFile grew data/memory.md without
+    // bound on the sync path, defeating the 512 KB bound that
+    // trimUserMemoryToBudget enforces on the local paths.
+    const fresh = texts
+      .map((t) => t.trim().slice(0, LOCAL_MEMORY_MAX_LINE_CHARS))
+      .filter((t) => t && !have.has(t));
     if (fresh.length === 0) return 0;
-    await fs.appendFile(memoryFileForOwner(owner), fresh.map((t) => `- ${t}\n`).join(''), 'utf-8');
+    let raw = '';
+    try {
+      raw = await fs.readFile(file, 'utf-8');
+    } catch { /* no file yet — start empty */ }
+    if (raw && !raw.endsWith('\n')) raw += '\n';
+    const next = trimMemoryTextToBudget(`${raw}${fresh.map((t) => `- ${t}\n`).join('')}`);
+    await fs.writeFile(file, next, 'utf-8');
     return fresh.length;
   } catch {
     return 0;
@@ -409,7 +448,11 @@ async function readLocalChat(id: string): Promise<LocalChat | null> {
     try {
       const raw = await fs.readFile(file, 'utf-8');
       const chat: unknown = JSON.parse(raw);
-      if (!chat || typeof chat !== 'object' || !Array.isArray((chat as { messages?: unknown }).messages)) return null;
+      // L2: a hash file that parses but has the wrong shape (e.g. a
+      // truncated write) must NOT hide the legacy file — the old
+      // `return null` here skipped the fallback the catch below
+      // exists for. Fall through and try the legacy file next.
+      if (!chat || typeof chat !== 'object' || !Array.isArray((chat as { messages?: unknown }).messages)) continue;
       return chat as LocalChat;
     } catch {
       // try the legacy filename next
@@ -543,14 +586,18 @@ export async function getStatus(ownerKey?: string): Promise<MemoryStatus> {
     const cloudUid = getUid();
     if (!db || !cloudUid) return fallback;
     try {
-      const convsSnap = await conversationsRef(db, cloudUid).get();
+      // L7: count through the capped conversation list instead of an
+      // unbounded .get() on the whole collection.
+      const cloudConvs = await listCloudConversations();
       // Cloud facts are filtered to the caller's pairing (listFacts);
       // cloud conversations belong to the owner and are counted for
       // the owner only — the legacy key or any owner pairing (R2 L2-R:
       // the old `owner === 'legacy'` gate reported 0 to a re-paired
       // owner pairing; isOwnerKey draws the same line as facts do).
       // A foreign pairing still gets 0 here, exactly as before.
-      const visibleFacts = await listFacts(owner);
+      // F6: a degraded facts read reports the LOCAL fact count, not
+      // 0 — the cloud being down must not look like an empty memory.
+      const { facts: visibleFacts, degraded: factsDegraded } = await listFactsPaged(owner);
       // S18-L1 (R1): the owner's Firestore uid is an exact
       // cross-pairing identifier — it is returned only to the legacy
       // owner, like the handoff-status fix. A second pairing gets
@@ -561,7 +608,7 @@ export async function getStatus(ownerKey?: string): Promise<MemoryStatus> {
         configured: true,
         uidLinked: owner === 'legacy',
         uid: owner === 'legacy' ? cloudUid : null,
-        counts: { facts: visibleFacts.length, conversations: isOwnerKey(owner) ? convsSnap.size : 0 },
+        counts: { facts: factsDegraded ? localFacts.length : visibleFacts.length, conversations: isOwnerKey(owner) ? cloudConvs.length : 0 },
         lastSyncAtMs,
       };
     } catch {
@@ -654,6 +701,12 @@ export async function readIdentityDocRaw(): Promise<Record<string, unknown> | nu
  * newer than the cloud doc's updatedAtMs (last-writer-wins per the design
  * doc). userFacts are capped to the newest 200 by updatedAtMs, summaries
  * to the newest 20. No-op when cloud is disabled or the patch is stale.
+ *
+ * L6: the guard + write run in a Firestore transaction, so two
+ * concurrent writers cannot both read the same current doc, both pass
+ * the guard, and let the older set win. Handles without
+ * runTransaction (the in-memory test fakes) keep the old
+ * read-then-write — single-threaded there, and the guard still holds.
  */
 export async function writeIdentityDoc(patch: Partial<IdentityDoc> & { updatedAtMs: number }): Promise<void> {
   try {
@@ -662,8 +715,6 @@ export async function writeIdentityDoc(patch: Partial<IdentityDoc> & { updatedAt
     if (!db || !uid) return;
     if (typeof patch.updatedAtMs !== 'number') return;
     const ref = identityRef(db, uid);
-    const current = await readIdentityDoc();
-    if (current && current.updatedAtMs >= patch.updatedAtMs) return; // stale — keep cloud
     const data: Record<string, unknown> = { ...patch };
     if (Array.isArray(patch.userFacts)) {
       data.userFacts = [...patch.userFacts]
@@ -677,7 +728,19 @@ export async function writeIdentityDoc(patch: Partial<IdentityDoc> & { updatedAt
     }
     data.schemaVersion = 1;
     data.ownerUid = uid;
-    await ref.set(clean(data), { merge: true });
+    const cleanData = clean(data);
+    if (typeof db.runTransaction === 'function') {
+      await db.runTransaction(async (tx: Transaction) => {
+        const snap = await tx.get(ref);
+        const current = snap.exists ? toIdentityDoc(snap.data() ?? {}, uid) : null;
+        if (current && current.updatedAtMs >= patch.updatedAtMs) return; // stale — keep cloud
+        tx.set(ref, cleanData, { merge: true });
+      });
+      return;
+    }
+    const current = await readIdentityDoc();
+    if (current && current.updatedAtMs >= patch.updatedAtMs) return; // stale — keep cloud
+    await ref.set(cleanData, { merge: true });
   } catch {
     // best-effort — never throws
   }
@@ -769,12 +832,18 @@ export async function migrateOwnerPairingFactsToLegacy(ownerKey = 'legacy'): Pro
   return moved;
 }
 
-export async function upsertFact(fact: Fact): Promise<void> {
+/**
+ * F6: reports whether the write landed — syncUp gates its counts on
+ * this instead of counting a swallowed failure as synced. Returns
+ * false when cloud is disabled, the fact is invalid, or the write
+ * failed. Never throws.
+ */
+export async function upsertFact(fact: Fact): Promise<boolean> {
   try {
     const db = getDb();
     const uid = getUid();
-    if (!db || !uid) return;
-    if (!fact.id || typeof fact.text !== 'string') return;
+    if (!db || !uid) return false;
+    if (!fact.id || typeof fact.text !== 'string') return false;
     await factsRef(db, uid)
       .doc(fact.id)
       .set(
@@ -786,6 +855,27 @@ export async function upsertFact(fact: Fact): Promise<void> {
         }),
         { merge: true },
       );
+    return true;
+  } catch {
+    // best-effort — never throws
+    return false;
+  }
+}
+
+/**
+ * F2: delete one cloud fact by id — the missing half of
+ * setUserMemory. Without this, a fact deleted from the local file
+ * was re-merged from Firestore on the next read and the user's edit
+ * was silently undone. setUserMemory calls this for every cloud fact
+ * absent from the new content. No-op when cloud is disabled or the
+ * doc is absent. Never throws.
+ */
+export async function deleteFact(factId: string): Promise<void> {
+  try {
+    const db = getDb();
+    const uid = getUid();
+    if (!db || !uid || !factId) return;
+    await factsRef(db, uid).doc(factId).delete();
   } catch {
     // best-effort — never throws
   }
@@ -805,28 +895,52 @@ function toConversation(id: string, data: Record<string, unknown>): CloudConvers
   };
 }
 
-export async function listCloudConversations(): Promise<CloudConversation[]> {
+/**
+ * L7: the conversation list is bounded (newest 500, like the
+ * 500-message site cap) instead of fetching the whole collection —
+ * the app side may have written far more than the site ever lists.
+ * The `degraded` flag tells callers a failure apart from an empty
+ * cloud, so a sync never treats "cloud is down" as "nothing to
+ * sync" (F6). listCloudConversations keeps the old shape for
+ * existing callers.
+ */
+export async function listCloudConversationsDetailed(): Promise<{
+  conversations: CloudConversation[];
+  degraded: boolean;
+}> {
   try {
     const db = getDb();
     const uid = getUid();
-    if (!db || !uid) return [];
-    const snap = await conversationsRef(db, uid).get();
+    if (!db || !uid) return { conversations: [], degraded: false };
+    const snap = await conversationsRef(db, uid).orderBy('updatedAtMs', 'desc').limit(500).get();
     const out = snap.docs.map((d) => toConversation(d.id, d.data()));
     out.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
-    return out;
+    return { conversations: out, degraded: false };
   } catch {
-    return [];
+    return { conversations: [], degraded: true };
   }
 }
 
-export async function getCloudMessages(conversationId: string): Promise<CloudMessage[]> {
+export async function listCloudConversations(): Promise<CloudConversation[]> {
+  return (await listCloudConversationsDetailed()).conversations;
+}
+
+/** L7 + F6: like listCloudConversationsDetailed, for one
+ * conversation's messages — newest 500 (the merge caps at 500
+ * anyway), with a degraded flag instead of a silent []. */
+export async function getCloudMessagesDetailed(conversationId: string): Promise<{
+  messages: CloudMessage[];
+  degraded: boolean;
+}> {
   try {
     const db = getDb();
     const uid = getUid();
-    if (!db || !uid || !conversationId) return [];
+    if (!db || !uid || !conversationId) return { messages: [], degraded: false };
     const snap = await conversationsRef(db, uid)
       .doc(conversationId)
       .collection('messages')
+      .orderBy('createdAtMs', 'desc')
+      .limit(500)
       .get();
     const out: CloudMessage[] = snap.docs.map((d) => {
       const data = d.data();
@@ -840,18 +954,23 @@ export async function getCloudMessages(conversationId: string): Promise<CloudMes
       });
     });
     out.sort((a, b) => a.createdAtMs - b.createdAtMs);
-    return out;
+    return { messages: out, degraded: false };
   } catch {
-    return [];
+    return { messages: [], degraded: true };
   }
 }
 
-export async function upsertCloudConversation(conv: CloudConversation): Promise<void> {
+export async function getCloudMessages(conversationId: string): Promise<CloudMessage[]> {
+  return (await getCloudMessagesDetailed(conversationId)).messages;
+}
+
+/** F6: reports whether the write landed (see upsertFact). */
+export async function upsertCloudConversation(conv: CloudConversation): Promise<boolean> {
   try {
     const db = getDb();
     const uid = getUid();
-    if (!db || !uid) return;
-    if (!conv.id) return;
+    if (!db || !uid) return false;
+    if (!conv.id) return false;
     await conversationsRef(db, uid)
       .doc(conv.id)
       .set(
@@ -863,17 +982,20 @@ export async function upsertCloudConversation(conv: CloudConversation): Promise<
         }),
         { merge: true },
       );
+    return true;
   } catch {
     // best-effort — never throws
+    return false;
   }
 }
 
-export async function upsertCloudMessage(conversationId: string, msg: CloudMessage): Promise<void> {
+/** F6: reports whether the write landed (see upsertFact). */
+export async function upsertCloudMessage(conversationId: string, msg: CloudMessage): Promise<boolean> {
   try {
     const db = getDb();
     const uid = getUid();
-    if (!db || !uid) return;
-    if (!conversationId || !msg.id) return;
+    if (!db || !uid) return false;
+    if (!conversationId || !msg.id) return false;
     await conversationsRef(db, uid)
       .doc(conversationId)
       .collection('messages')
@@ -886,8 +1008,10 @@ export async function upsertCloudMessage(conversationId: string, msg: CloudMessa
           createdAtMs: msg.createdAtMs || Date.now(),
         }),
       );
+    return true;
   } catch {
     // best-effort — never throws
+    return false;
   }
 }
 
@@ -965,15 +1089,28 @@ export async function syncDown(ownerKey = 'legacy'): Promise<SyncDownResult> {
     if (!db || !uid) return zero;
     const out: SyncDownResult = { ...zero };
 
+    // F6: a cloud outage must never read as "the cloud is empty".
+    // Every cloud read below reports degraded; when any of them is
+    // degraded the merge for that section is skipped, the counts stay
+    // 0, and lastSyncAtMs does NOT advance — a failed sync is
+    // distinguishable from a successful empty one, and the next sync
+    // retries instead of believing the work is done.
+    let degraded = false;
+
     // Facts first — cheap, independent of conversations.
-    const cloudFacts = await listFacts(owner);
-    const localFacts = await readOwnerMemoryFacts(owner);
-    const have = new Set(localFacts);
-    const fresh = cloudFacts.map((f) => f.text.trim()).filter((t) => t && !have.has(t));
-    out.facts = await appendLocalMemoryFacts(fresh, owner);
+    const { facts: cloudFacts, degraded: factsDegraded } = await listFactsPaged(owner);
+    if (factsDegraded) {
+      degraded = true;
+    } else {
+      const localFacts = await readOwnerMemoryFacts(owner);
+      const have = new Set(localFacts);
+      const fresh = cloudFacts.map((f) => f.text.trim()).filter((t) => t && !have.has(t));
+      out.facts = await appendLocalMemoryFacts(fresh, owner);
+    }
 
     // Conversations + messages.
-    const cloudConvs = await listCloudConversations();
+    const { conversations: cloudConvs, degraded: convsDegraded } = await listCloudConversationsDetailed();
+    if (convsDegraded) degraded = true;
     for (const conv of cloudConvs) {
       const local = await readLocalChat(conv.id);
       if (local) {
@@ -996,7 +1133,14 @@ export async function syncDown(ownerKey = 'legacy'): Promise<SyncDownResult> {
           // newest, so the cap cannot eat it); a failed cloud fetch
           // yields no new messages, so it simply skips.
           try {
-            const cloudMessages = await getCloudMessages(conv.id);
+            const { messages: cloudMessages, degraded: msgsDegraded } = await getCloudMessagesDetailed(conv.id);
+            if (msgsDegraded) {
+              // F6: the cloud fetch failed — do not merge against an
+              // empty stand-in, and do not advance lastSyncAtMs.
+              degraded = true;
+              out.skipped++;
+              continue;
+            }
             const localDerivedIds = new Set(local.messages.map((m) => localMessageToCloudId(m)));
             const newCloud = cloudMessages.filter((cm) => !localDerivedIds.has(cm.id));
             if (newCloud.length > 0) {
@@ -1030,7 +1174,15 @@ export async function syncDown(ownerKey = 'legacy'): Promise<SyncDownResult> {
           out.skipped++;
           continue;
         }
-        const cloudMessages = await getCloudMessages(conv.id);
+        const { messages: cloudMessages, degraded: msgsDegraded } = await getCloudMessagesDetailed(conv.id);
+        if (msgsDegraded) {
+          // F6: without the cloud messages the merge would write the
+          // local turns under the cloud's newer timestamp and the
+          // cloud's turns would look already-synced — skip instead.
+          degraded = true;
+          out.skipped++;
+          continue;
+        }
         const merged = mergeLocalAndCloudMessages(local.messages, cloudMessages);
         const chat: LocalChat = {
           id: conv.id,
@@ -1053,7 +1205,14 @@ export async function syncDown(ownerKey = 'legacy'): Promise<SyncDownResult> {
       // New local file: claim it for the caller before writing, so the
       // import is owned instead of landing as unclaimed/legacy data.
       claimSession(conv.id, owner);
-      const cloudMessages = await getCloudMessages(conv.id);
+      const { messages: cloudMessages, degraded: msgsDegraded } = await getCloudMessagesDetailed(conv.id);
+      if (msgsDegraded) {
+        // F6: a new local file with no messages is a phantom import —
+        // skip it and retry next sync instead.
+        degraded = true;
+        out.skipped++;
+        continue;
+      }
       const kept = cloudMessages.slice(-500);
       const chat: LocalChat = {
         id: conv.id,
@@ -1070,7 +1229,10 @@ export async function syncDown(ownerKey = 'legacy'): Promise<SyncDownResult> {
         out.skipped++;
       }
     }
-    lastSyncAtMs = Date.now();
+    // F6: lastSyncAtMs advances only on a clean sync — a degraded run
+    // leaves it where it was, so the status still shows the last time
+    // a sync actually succeeded.
+    if (!degraded) lastSyncAtMs = Date.now();
     return out;
   } catch {
     return zero;
@@ -1116,57 +1278,92 @@ export async function syncUp(ownerKey = 'legacy'): Promise<SyncUpResult> {
     // their pairing: owner stamp below until a later run re-homes
     // them; listFacts already shows both to any owner pairing.
     await migrateOwnerPairingFactsToLegacy(owner);
+    // F6: same degraded discipline as syncDown — a failed cloud read
+    // is not an empty cloud, a failed upsert is not a synced row, and
+    // lastSyncAtMs advances only when nothing failed.
+    let degraded = false;
+    let failed = false;
     const localFacts = await readMemoryFactsFile(memoryFileForOwner(owner));
-    const cloudFacts = await listFacts(owner);
-    const cloudById = new Map(cloudFacts.map((f) => [f.id, f]));
-    const cloudByText = new Map(cloudFacts.map((f) => [f.text, f]));
-    for (const text of localFacts.facts) {
-      const id = factIdForText(text);
-      const existing = cloudById.get(id) || cloudByText.get(text);
-      // Same text already in the cloud — nothing changed, no bump (L95).
-      if (existing) continue;
-      await upsertFact({
-        id,
-        text,
-        createdAtMs: localFacts.mtimeMs,
-        updatedAtMs: localFacts.mtimeMs,
-        // R1 H3: stamp the writer's pairing (mirrors
-        // memory.ts appendUserMemory) instead of defaulting to
-        // 'legacy' — the fact belongs to this owner pairing.
-        pairing: owner,
-      });
-      out.facts++;
+    const { facts: cloudFacts, degraded: factsDegraded } = await listFactsPaged(owner);
+    if (factsDegraded) {
+      degraded = true;
+    } else {
+      const cloudById = new Map(cloudFacts.map((f) => [f.id, f]));
+      const cloudByText = new Map(cloudFacts.map((f) => [f.text, f]));
+      for (const text of localFacts.facts) {
+        const id = factIdForText(text);
+        const existing = cloudById.get(id) || cloudByText.get(text);
+        // Same text already in the cloud — nothing changed, no bump (L95).
+        if (existing) continue;
+        if (
+          await upsertFact({
+            id,
+            text,
+            createdAtMs: localFacts.mtimeMs,
+            updatedAtMs: localFacts.mtimeMs,
+            // R1 H3: stamp the writer's pairing (mirrors
+            // memory.ts appendUserMemory) instead of defaulting to
+            // 'legacy' — the fact belongs to this owner pairing.
+            pairing: owner,
+          })
+        ) {
+          out.facts++;
+        } else {
+          failed = true;
+        }
+      }
     }
 
     // Conversations + messages (caller's own chats only — H36).
     const localChats = (await listLocalChats()).filter(
       (c) => ownerMatches(getSessionOwner(c.id) ?? 'legacy', owner),
     );
-    const cloudConvs = await listCloudConversations();
-    const cloudByConvId = new Map(cloudConvs.map((c) => [c.id, c]));
-    for (const chat of localChats) {
-      const existing = cloudByConvId.get(chat.id);
-      const isScheduled = existing?.isScheduled === true;
-      if (!existing || chat.updatedAt > existing.updatedAtMs) {
-        await upsertCloudConversation({
-          id: chat.id,
-          title: chat.title || 'Untitled chat',
-          createdAtMs: chat.createdAt,
-          updatedAtMs: chat.updatedAt,
-          isScheduled,
-        });
-        out.conversations++;
-      }
-      const cloudMessages = await getCloudMessages(chat.id);
-      const cloudIds = new Set(cloudMessages.map((m) => m.id));
-      for (const m of chat.messages) {
-        const cloudMsg = localToCloudMessage(m);
-        if (cloudIds.has(cloudMsg.id)) continue;
-        await upsertCloudMessage(chat.id, cloudMsg);
-        out.messages++;
+    const { conversations: cloudConvs, degraded: convsDegraded } = await listCloudConversationsDetailed();
+    if (convsDegraded) {
+      degraded = true;
+    } else {
+      const cloudByConvId = new Map(cloudConvs.map((c) => [c.id, c]));
+      for (const chat of localChats) {
+        const existing = cloudByConvId.get(chat.id);
+        const isScheduled = existing?.isScheduled === true;
+        if (!existing || chat.updatedAt > existing.updatedAtMs) {
+          if (
+            await upsertCloudConversation({
+              id: chat.id,
+              title: chat.title || 'Untitled chat',
+              createdAtMs: chat.createdAt,
+              updatedAtMs: chat.updatedAt,
+              isScheduled,
+            })
+          ) {
+            out.conversations++;
+          } else {
+            failed = true;
+          }
+        }
+        const { messages: cloudMessages, degraded: msgsDegraded } = await getCloudMessagesDetailed(chat.id);
+        if (msgsDegraded) {
+          // Without the cloud message list, every local message looks
+          // unsynced — attempting them all would count failures as
+          // syncs (the upsert guard below would catch it, but the
+          // write storm is pointless). Skip this chat's messages.
+          degraded = true;
+          continue;
+        }
+        const cloudIds = new Set(cloudMessages.map((m) => m.id));
+        for (const m of chat.messages) {
+          const cloudMsg = localToCloudMessage(m);
+          if (cloudIds.has(cloudMsg.id)) continue;
+          if (await upsertCloudMessage(chat.id, cloudMsg)) {
+            out.messages++;
+          } else {
+            failed = true;
+          }
+        }
       }
     }
-    lastSyncAtMs = Date.now();
+    // F6: lastSyncAtMs advances only on a clean sync.
+    if (!degraded && !failed) lastSyncAtMs = Date.now();
     return out;
   } catch {
     return zero;

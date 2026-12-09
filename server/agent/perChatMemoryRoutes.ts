@@ -31,13 +31,21 @@ function parseTurn(body: unknown): ChatTurn | null {
   if (!turn || typeof turn !== 'object') return null;
   const strArr = (v: unknown): string[] | undefined =>
     Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : undefined;
+  // L8: caller-supplied decisions / open items are capped per string
+  // (500 chars, like the record path's `outcome` cap) — the route is
+  // public, and an uncapped multi-MB string would be stored verbatim
+  // in the .memory.json and fed whole into the model prompt.
+  const cappedStrArr = (v: unknown): string[] | undefined => {
+    const arr = strArr(v);
+    return arr ? arr.map((s) => s.slice(0, 500)) : undefined;
+  };
   return {
     userText: typeof turn.userText === 'string' ? turn.userText : '',
     assistantText: typeof turn.assistantText === 'string' ? turn.assistantText : '',
     toolsUsed: strArr(turn.toolsUsed),
     filesChanged: strArr(turn.filesChanged),
-    decisions: strArr(turn.decisions),
-    openItems: strArr(turn.openItems),
+    decisions: cappedStrArr(turn.decisions),
+    openItems: cappedStrArr(turn.openItems),
   };
 }
 

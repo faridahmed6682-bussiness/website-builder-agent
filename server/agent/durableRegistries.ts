@@ -186,6 +186,32 @@ export function firestoreMirror<T>(
   };
 }
 
+/**
+ * F8: wrap a mirror so its `save` is a no-op until its `load` has
+ * settled once (see initDurableRegistries). `load` passes through
+ * untouched — the hydrate needs it — and flips the gate in `finally`
+ * so a throwing load still opens it (a failed load means the cloud
+ * is unreachable, and the mirror's own save is best-effort anyway).
+ * Null mirrors pass through as null.
+ */
+export function saveGatedMirror<T>(mirror: CloudMirror<T> | null): CloudMirror<T> | null {
+  if (!mirror) return null;
+  let loadSettled = false;
+  return {
+    async load(): Promise<{ updatedAtMs: number; data: T } | null> {
+      try {
+        return await mirror.load();
+      } finally {
+        loadSettled = true;
+      }
+    },
+    async save(data: T, updatedAtMs: number): Promise<void> {
+      if (!loadSettled) return;
+      await mirror.save(data, updatedAtMs);
+    },
+  };
+}
+
 /** Install the Firestore mirrors on all four registries and hydrate
  * each one (cloud-first merge). Best-effort and bounded: a hung
  * Firestore read cannot block boot — the whole step races a 15 s
@@ -193,13 +219,33 @@ export function firestoreMirror<T>(
  * (the cookie routes retry lazily; live sessions retry on next touch).
  * Never throws. Returns how many registries hydrated from a cloud
  * record (0 when the cloud is unconfigured — the normal local-dev
- * case). */
+ * case).
+ *
+ * F8: a mirror's `save` is gated until that registry's cloud `load`
+ * has settled once. The mirrors used to be installed live before
+ * hydration, so a claim landing while a hydrate was still waiting on
+ * a hung Firestore pushed the stale file snapshot (which the
+ * not-yet-finished hydrate would have replaced with newer cloud
+ * data) straight to Firestore and rolled the cloud registry back.
+ * While the gate is closed the file still holds the write, and the
+ * hydrate's own merge pushes a strictly-newer file up — so a dropped
+ * save is never lost, it is adopted on the next hydrate. The gate
+ * opens exactly when `load` settles because the hydrate's merge
+ * (cache + file write) runs synchronously right after that await,
+ * so no other code can interleave a stale save between the load
+ * resolving and the merge landing; the hydrate's own file-wins
+ * push-up (which calls `save` after its `load`) still goes through.
+ * Residual narrow race: a claim landing between the hydrate's file
+ * read and its load resolving is dropped from the cloud save and can
+ * be overwritten in the file by a cloud-wins merge — the record is
+ * re-derivable (first-use claim on next use), unlike a rolled-back
+ * registry. */
 export async function initDurableRegistries(): Promise<{ hydratedFromCloud: number }> {
   const mirrors = {
-    cookieClaims: firestoreMirror(COOKIE_STORE_OWNERS_DOC, validateCookieStoreClaims),
-    sessionOwners: firestoreMirror(SESSION_OWNERS_DOC, validateSessionOwners),
-    pairings: firestoreMirror(PAIRING_REGISTRY_DOC, validatePairingRegistry),
-    liveSessions: firestoreMirror(LIVE_SESSION_OWNERS_DOC, validateLiveSessionOwners),
+    cookieClaims: saveGatedMirror(firestoreMirror(COOKIE_STORE_OWNERS_DOC, validateCookieStoreClaims)),
+    sessionOwners: saveGatedMirror(firestoreMirror(SESSION_OWNERS_DOC, validateSessionOwners)),
+    pairings: saveGatedMirror(firestoreMirror(PAIRING_REGISTRY_DOC, validatePairingRegistry)),
+    liveSessions: saveGatedMirror(firestoreMirror(LIVE_SESSION_OWNERS_DOC, validateLiveSessionOwners)),
   };
   setCookieStoreOwnersMirror(mirrors.cookieClaims);
   setSessionOwnersMirror(mirrors.sessionOwners);

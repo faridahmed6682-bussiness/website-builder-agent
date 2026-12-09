@@ -97,9 +97,19 @@ async function pruneChatImages(): Promise<void> {
   let remaining = sized.length;
   for (const entry of sized) {
     if (remaining <= CHAT_IMAGES_MAX_FILES && total <= CHAT_IMAGES_MAX_BYTES) break;
-    await fs.unlink(path.join(CHAT_IMAGES_DIR, entry.name)).catch(() => {});
-    total -= entry.size;
-    remaining--;
+    // L5: a failed delete used to count as deleted (total/remaining
+    // decremented anyway), so pruning could stop early with the
+    // directory still over budget. Decrement only on success — a
+    // failed delete leaves the accounting untouched and the next
+    // (newer) file is tried instead.
+    const deleted = await fs.unlink(path.join(CHAT_IMAGES_DIR, entry.name)).then(
+      () => true,
+      () => false,
+    );
+    if (deleted) {
+      total -= entry.size;
+      remaining--;
+    }
   }
 }
 
@@ -161,6 +171,36 @@ const DEFAULT_MEMORY = `# User memory — durable facts about the user (plain te
 
 async function ensureDataDir(): Promise<void> {
   await fs.mkdir(DATA_DIR, { recursive: true });
+}
+
+// ---------------------------------------------------------------------------
+// Serialised whole-file writes (F5)
+// ---------------------------------------------------------------------------
+// saveChatTurn / appendUserMemory / setUserMemory are read-modify-write
+// of a whole file with no lock: two concurrent calls load the same
+// base, each appends its own turn/fact, and the second write silently
+// overwrites the first's. Same shape perChatMemory already fixed with
+// its per-conversation queue (M81) — this is the same chain, keyed by
+// chat id for chat history and by owner for the memory file (a set and
+// an append to the SAME file must serialise against each other too,
+// or a set's cloud-fact delete (F2) races an append's cloud upsert).
+// The chain tail never rejects, so a failed write cannot poison later
+// ones. Lock keys are in-memory only; nothing here is re-entrant.
+const memoryWriteQueues = new Map<string, Promise<unknown>>();
+
+function withMemoryWriteLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = memoryWriteQueues.get(key) ?? Promise.resolve();
+  const task = prev.then(() => fn());
+  const tail = task.then(
+    () => undefined,
+    () => undefined,
+  );
+  memoryWriteQueues.set(key, tail);
+  const cleanup = (): void => {
+    if (memoryWriteQueues.get(key) === tail) memoryWriteQueues.delete(key);
+  };
+  task.then(cleanup, cleanup);
+  return task;
 }
 
 // ---------------------------------------------------------------------------
@@ -254,42 +294,70 @@ export async function appendUserMemory(line: string, ownerKey?: string): Promise
   if (!clean) return;
   const owner = ownerKeyForPairing(ownerKey ?? null);
   const file = memoryFileFor(owner);
-  const current = await readUserMemory(owner);
-  // L94: exact-line dedupe (see factLineSet) — a fact that is a
-  // substring of an existing line is still a new fact.
-  if (factLineSet(current).has(clean)) return; // already recorded
-  // R4 F-02: rewrite (not appendFile) through the byte budget, so the
-  // file can never exceed USER_MEMORY_MAX_BYTES — oldest facts trim out.
-  const next = trimUserMemoryToBudget(`${current.endsWith('\n') ? current : `${current}\n`}- ${clean}\n`);
-  await ensureDataDir();
-  await fs.writeFile(file, next, 'utf-8');
-  // Durable-memory write-through (chat-agent SITE phase): the same fact is
-  // also upserted to Firestore when cloud is enabled. Best-effort — a
-  // cloud failure never breaks the local save. The fact is stamped with
-  // the caller's pairing (S18-H3) so it is never read into another
-  // pairing's turns.
-  try {
-    const dm = await import('./durableMemory.ts');
-    if (dm.isCloudEnabled()) {
-      const now = Date.now();
-      await dm.upsertFact({
-        id: dm.factIdForText(clean),
-        text: clean,
-        createdAtMs: now,
-        updatedAtMs: now,
-        pairing: owner,
-      });
-    }
-  } catch { /* cloud unavailable — local save stands */ }
+  // F5: serialised per owner (see withMemoryWriteLock) — a concurrent
+  // turn's append must not overwrite this fact, or vice versa.
+  return withMemoryWriteLock(`memory:${owner}`, async () => {
+    const current = await readUserMemory(owner);
+    // L94: exact-line dedupe (see factLineSet) — a fact that is a
+    // substring of an existing line is still a new fact.
+    if (factLineSet(current).has(clean)) return; // already recorded
+    // R4 F-02: rewrite (not appendFile) through the byte budget, so the
+    // file can never exceed USER_MEMORY_MAX_BYTES — oldest facts trim out.
+    const next = trimUserMemoryToBudget(`${current.endsWith('\n') ? current : `${current}\n`}- ${clean}\n`);
+    await ensureDataDir();
+    await fs.writeFile(file, next, 'utf-8');
+    // Durable-memory write-through (chat-agent SITE phase): the same fact is
+    // also upserted to Firestore when cloud is enabled. Best-effort — a
+    // cloud failure never breaks the local save. The fact is stamped with
+    // the caller's pairing (S18-H3) so it is never read into another
+    // pairing's turns.
+    try {
+      const dm = await import('./durableMemory.ts');
+      if (dm.isCloudEnabled()) {
+        const now = Date.now();
+        await dm.upsertFact({
+          id: dm.factIdForText(clean),
+          text: clean,
+          createdAtMs: now,
+          updatedAtMs: now,
+          pairing: owner,
+        });
+      }
+    } catch { /* cloud unavailable — local save stands */ }
+  });
 }
 
 export async function setUserMemory(content: string, ownerKey?: string): Promise<void> {
   const owner = ownerKeyForPairing(ownerKey ?? null);
-  await ensureDataDir();
-  // R4 F-02: a whole-file set is trimmed to the budget (newest kept) —
-  // the POST /api/memory route additionally rejects payloads over the
-  // budget with 413 instead of silently trimming a user's paste.
-  await fs.writeFile(memoryFileFor(owner), trimUserMemoryToBudget(content), 'utf-8');
+  // F5: same per-owner lock as appendUserMemory — a set racing an
+  // append to the same file would otherwise lose one of the writes.
+  return withMemoryWriteLock(`memory:${owner}`, async () => {
+    await ensureDataDir();
+    // R4 F-02: a whole-file set is trimmed to the budget (newest kept) —
+    // the POST /api/memory route additionally rejects payloads over the
+    // budget with 413 instead of silently trimming a user's paste.
+    const trimmed = trimUserMemoryToBudget(content);
+    await fs.writeFile(memoryFileFor(owner), trimmed, 'utf-8');
+    // F2: a fact deleted from the local file must also be deleted from
+    // Firestore — otherwise readUserMemory re-merges it from the cloud
+    // on the next read (and the next appendUserMemory persists it back
+    // into the local file), so the user's edit is silently undone.
+    // The submitted content is the merged view the UI showed, so any
+    // cloud fact absent from it was deliberately removed. Best-effort
+    // and fail-closed: when the cloud read fails, listFacts returns []
+    // and nothing is deleted.
+    try {
+      const dm = await import('./durableMemory.ts');
+      if (dm.isCloudEnabled()) {
+        const keep = factLineSet(trimmed);
+        const cloudFacts = await dm.listFacts(owner);
+        for (const fact of cloudFacts) {
+          const text = (fact.text || '').trim();
+          if (text && !keep.has(text)) await dm.deleteFact(fact.id);
+        }
+      }
+    } catch { /* cloud unavailable — local save stands */ }
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -383,59 +451,64 @@ function titleFrom(text: string): string {
  * pretty-print roughly doubled the per-turn stringify cost). */
 export async function saveChatTurn(sessionId: string, userText: string, assistantText: string, image?: string): Promise<void> {
   if (!sessionId) return;
-  await fs.mkdir(CHATS_DIR, { recursive: true });
-  const now = Date.now();
-  const existing = await loadChat(sessionId);
-  const chat: StoredChat = existing || {
-    id: safeSessionId(sessionId),
-    title: titleFrom(userText),
-    createdAt: now,
-    updatedAt: now,
-    messages: [],
-  };
-  // R2 MEMORY F4: an attached image is stored as a file, never inline
-  // base64 — a few pasted screenshots used to bloat the history file
-  // by megabytes and get re-parsed on every turn.
-  let imageRef: string | undefined;
-  if (image) imageRef = (await storeChatImage(sessionId, image)) ?? undefined;
-  const push = (m: ChatMessage) => {
-    const prev = chat.messages.at(-1);
-    // MEM-L1: dedupe ONLY a same-message retry — an identical message
-    // arriving within a few seconds of the previous one (a double-submit
-    // or a retried save). The old stored-text equality dropped a genuine
-    // repeat the user sent minutes or hours later. A missing timestamp
-    // never dedupes (NaN < window is false).
-    if (prev && prev.role === m.role && prev.text === m.text && now - prev.at < 5000) return; // dedupe retries
-    chat.messages.push(m);
-  };
-  push({ role: 'user', text: truncateStoredText(userText), at: now, ...(imageRef ? { image: imageRef } : {}) });
-  push({ role: 'model', text: truncateStoredText(assistantText), at: now });
-  // Cap history at 500 messages (oldest dropped) so the file stays small.
-  // R3 MEMORY L3: a dropped message's image file goes with it — the old
-  // code left orphaned files in data/chat-images/ forever.
-  if (chat.messages.length > 500) {
-    const dropped = chat.messages.slice(0, chat.messages.length - 500);
-    chat.messages = chat.messages.slice(-500);
+  // F5: serialised per session (see withMemoryWriteLock) — two
+  // concurrent turns for one session used to load the same base file
+  // and the second write overwrote the first's turn.
+  return withMemoryWriteLock(`chat:${sessionId}`, async () => {
+    await fs.mkdir(CHATS_DIR, { recursive: true });
+    const now = Date.now();
+    const existing = await loadChat(sessionId);
+    const chat: StoredChat = existing || {
+      id: safeSessionId(sessionId),
+      title: titleFrom(userText),
+      createdAt: now,
+      updatedAt: now,
+      messages: [],
+    };
+    // R2 MEMORY F4: an attached image is stored as a file, never inline
+    // base64 — a few pasted screenshots used to bloat the history file
+    // by megabytes and get re-parsed on every turn.
+    let imageRef: string | undefined;
+    if (image) imageRef = (await storeChatImage(sessionId, image)) ?? undefined;
+    const push = (m: ChatMessage) => {
+      const prev = chat.messages.at(-1);
+      // MEM-L1: dedupe ONLY a same-message retry — an identical message
+      // arriving within a few seconds of the previous one (a double-submit
+      // or a retried save). The old stored-text equality dropped a genuine
+      // repeat the user sent minutes or hours later. A missing timestamp
+      // never dedupes (NaN < window is false).
+      if (prev && prev.role === m.role && prev.text === m.text && now - prev.at < 5000) return; // dedupe retries
+      chat.messages.push(m);
+    };
+    push({ role: 'user', text: truncateStoredText(userText), at: now, ...(imageRef ? { image: imageRef } : {}) });
+    push({ role: 'model', text: truncateStoredText(assistantText), at: now });
+    // Cap history at 500 messages (oldest dropped) so the file stays small.
+    // R3 MEMORY L3: a dropped message's image file goes with it — the old
+    // code left orphaned files in data/chat-images/ forever.
+    if (chat.messages.length > 500) {
+      const dropped = chat.messages.slice(0, chat.messages.length - 500);
+      chat.messages = chat.messages.slice(-500);
+      for (const m of dropped) await deleteChatImage(m.image);
+    }
+    chat.updatedAt = now;
+    // Whole-file byte budget: drop oldest messages until the serialised
+    // file fits (always keep at least the last 2) — and delete their
+    // image files too (R3 MEMORY L3).
+    const { serialised, dropped } = trimChatToBudget(chat);
     for (const m of dropped) await deleteChatImage(m.image);
-  }
-  chat.updatedAt = now;
-  // Whole-file byte budget: drop oldest messages until the serialised
-  // file fits (always keep at least the last 2) — and delete their
-  // image files too (R3 MEMORY L3).
-  const { serialised, dropped } = trimChatToBudget(chat);
-  for (const m of dropped) await deleteChatImage(m.image);
-  // MEM-L2 follow-up: the first hash-file write retires the pre-hash
-  // legacy file — otherwise one chat lives in two files and listChats
-  // returns it twice. Best-effort: a leftover legacy file is stale
-  // data, never a reason to fail the turn.
-  // F1: the unlink is gated on the hash-file write having succeeded —
-  // the legacy file is the only copy of a pre-hash chat, and unlinking
-  // it after a failed write would delete that only copy.
-  const hashWritten = await fs.writeFile(chatPath(sessionId), serialised, 'utf-8').then(
-    () => true,
-    () => false,
-  );
-  if (hashWritten) await fs.unlink(legacyChatPath(sessionId)).catch(() => {});
+    // MEM-L2 follow-up: the first hash-file write retires the pre-hash
+    // legacy file — otherwise one chat lives in two files and listChats
+    // returns it twice. Best-effort: a leftover legacy file is stale
+    // data, never a reason to fail the turn.
+    // F1: the unlink is gated on the hash-file write having succeeded —
+    // the legacy file is the only copy of a pre-hash chat, and unlinking
+    // it after a failed write would delete that only copy.
+    const hashWritten = await fs.writeFile(chatPath(sessionId), serialised, 'utf-8').then(
+      () => true,
+      () => false,
+    );
+    if (hashWritten) await fs.unlink(legacyChatPath(sessionId)).catch(() => {});
+    });
 }
 
 /** Serialise a chat within the whole-file byte budget, dropping oldest
@@ -470,20 +543,25 @@ function trimChatToBudget(chat: StoredChat): { serialised: string; dropped: Chat
  * as saveChatTurn before writing. */
 export async function updateChatSummary(sessionId: string, summary: string, upTo: number): Promise<void> {
   if (!sessionId) return;
-  const chat = await loadChat(sessionId);
-  if (!chat) return;
-  chat.summary = summary.slice(0, CHAT_MAX_SUMMARY_CHARS);
-  chat.summaryUpTo = upTo;
-  chat.updatedAt = Date.now();
-  const { serialised, dropped } = trimChatToBudget(chat);
-  for (const m of dropped) await deleteChatImage(m.image);
-  // MEM-L2 follow-up: retire the legacy file on first hash-file write (see saveChatTurn).
-  // F1: gated on the hash-file write succeeding — see saveChatTurn.
-  const hashWritten = await fs.writeFile(chatPath(sessionId), serialised, 'utf-8').then(
-    () => true,
-    () => false,
-  );
-  if (hashWritten) await fs.unlink(legacyChatPath(sessionId)).catch(() => {});
+  // F5: same per-session lock as saveChatTurn — this is a
+  // read-modify-write of the same file, and a summary racing a turn
+  // used to lose one of the two writes.
+  return withMemoryWriteLock(`chat:${sessionId}`, async () => {
+    const chat = await loadChat(sessionId);
+    if (!chat) return;
+    chat.summary = summary.slice(0, CHAT_MAX_SUMMARY_CHARS);
+    chat.summaryUpTo = upTo;
+    chat.updatedAt = Date.now();
+    const { serialised, dropped } = trimChatToBudget(chat);
+    for (const m of dropped) await deleteChatImage(m.image);
+    // MEM-L2 follow-up: retire the legacy file on first hash-file write (see saveChatTurn).
+    // F1: gated on the hash-file write succeeding — see saveChatTurn.
+    const hashWritten = await fs.writeFile(chatPath(sessionId), serialised, 'utf-8').then(
+      () => true,
+      () => false,
+    );
+    if (hashWritten) await fs.unlink(legacyChatPath(sessionId)).catch(() => {});
+  });
 }
 
 /** List stored chats, newest first. When ownerKey is given, only that
@@ -503,8 +581,18 @@ export async function listChats(ownerKey?: string): Promise<Array<{ id: string; 
     const byId = new Map<string, { file: string; hash: boolean; chat: StoredChat }>();
     for (const f of files) {
       if (!f.endsWith('.json')) continue;
+      // F1 (Critical): per-chat memory files (<stem>.memory.json) live
+      // in this directory — they parse as JSON but have no id / title /
+      // messages, so the output loop below dereferenced
+      // chat.messages.length, threw, and the outer catch returned []
+      // for EVERY chat after any turn with work. Skip them, and skip
+      // any file whose shape is not a chat (a non-chat JSON file must
+      // never make the whole listing fail).
+      if (f.endsWith('.memory.json')) continue;
       try {
         const chat = JSON.parse(await fs.readFile(path.join(CHATS_DIR, f), 'utf-8')) as StoredChat;
+        if (typeof chat.id !== 'string' || !chat.id) continue;
+        if (!Array.isArray(chat.messages)) continue;
         const prev = byId.get(chat.id);
         const isHashFile = /-[0-9a-f]{12}\.json$/.test(f);
         if (
@@ -640,7 +728,17 @@ export async function cloneProject(sourceId: string, ownerKey?: string): Promise
   let hasDir = false;
   try { hasDir = (await fs.stat(srcDir)).isDirectory(); } catch { /* no project dir */ }
   if (!hasDir && !srcChat) return null;
-  const newId = `${safe}-copy-${String(Date.now())}`.slice(0, 80);
+  // F4: the uniqueness suffix (timestamp + random) must never be
+  // truncated — the old `${safe}-copy-${Date.now()}`.slice(0, 80)
+  // truncated the timestamp for safe.length >= 62, and for
+  // safe.length >= 74 no timestamp digit survived, so every clone of
+  // that source got the identical id and overwrote the previous clone;
+  // at safe.length === 80 the "clone" id equalled the source id and
+  // the clone overwrote its own source. Slice the PREFIX, keep the
+  // suffix whole (the random part also makes two clones in the same
+  // millisecond distinct, which the timestamp alone did not).
+  const suffix = `-copy-${String(Date.now())}-${Math.random().toString(36).slice(2, 10)}`;
+  const newId = `${safe.slice(0, Math.max(0, 80 - suffix.length))}${suffix}`;
   // Claim the clone BEFORE any file exists for it: claimSession refuses
   // sessions that already have stored data (they belong to legacy), so
   // claiming after the copy would leave the clone legacy-owned.
@@ -798,7 +896,17 @@ export async function streamBackup(out: NodeJS.WritableStream, ownerKey?: string
   const zip = new StreamingZipWriter(out);
   const skipped: string[] = [];
   const memory = await readUserMemory(ownerKey);
-  await zip.addBuffer('memory.md', Buffer.from(memory, 'utf-8'));
+  // L1: the merged memory text is the 512 KB-trimmed local file PLUS
+  // unbounded cloud facts (see F7), so it can exceed the 5 MB
+  // per-entry cap — the old unguarded addBuffer threw, the response
+  // was destroyed mid-stream (headers already sent) and the user got
+  // a corrupt zip instead of a backup. Degrade like oversized files:
+  // leave memory.md out and list it in _skipped-large-files.txt.
+  try {
+    await zip.addBuffer('memory.md', Buffer.from(memory, 'utf-8'));
+  } catch {
+    skipped.push('memory.md (over the 5 MB per-file limit — left out of this backup)');
+  }
   try {
     const chats = await fs.readdir(CHATS_DIR);
     // MEM-L2: the owned set is built from the STORED chat.id inside each
@@ -854,16 +962,22 @@ export async function streamBackup(out: NodeJS.WritableStream, ownerKey?: string
     await addVersionsDirToZip(zip, p.sessionId, skipped);
   }
   if (skipped.length > 0) {
-    await zip.addBuffer(
-      '_skipped-large-files.txt',
-      Buffer.from(
-        StreamingZipWriter.skippedListText(
-          `These files were over the ${String(ZIP_ENTRY_MAX_BYTES / 1024 / 1024)} MB per-file limit, or past the ${String(ZIP_MAX_ENTRIES)}-entry archive cap, and were left out of this backup:`,
-          skipped,
+    // L1: the skipped-list entry itself is an addBuffer — guard it
+    // too, so a failure there can never destroy the backup either
+    // (its body is bounded by skippedListText, so this is defence in
+    // depth only).
+    try {
+      await zip.addBuffer(
+        '_skipped-large-files.txt',
+        Buffer.from(
+          StreamingZipWriter.skippedListText(
+            `These files were over the ${String(ZIP_ENTRY_MAX_BYTES / 1024 / 1024)} MB per-file limit, or past the ${String(ZIP_MAX_ENTRIES)}-entry archive cap, and were left out of this backup:`,
+            skipped,
+          ),
+          'utf-8',
         ),
-        'utf-8',
-      ),
-    );
+      );
+    } catch { /* the archive without the list is still a valid backup */ }
   }
   await zip.finish();
 }
