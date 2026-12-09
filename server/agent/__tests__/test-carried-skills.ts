@@ -121,7 +121,7 @@ await check('Item 1: BUILD_FIX_ONLY_SKILLS gates pocock-tdd, pocock-diagnosing-b
   }).map((s) => s.name);
   assert.ok(researchMatched.includes('pocock-research'), `Expected pocock-research on plain research turn, got: ${researchMatched.join(', ')}`);
 
-  const grillMatched = matchSkillsForPrompt('grill this plan and stress-test the design decisions', 5, {
+  const grillMatched = matchSkillsForPrompt('grill me with a relentless interview of this design tree', 5, {
     isBuildOrFix: false,
   }).map((s) => s.name);
   assert.ok(grillMatched.includes('pocock-grilling'), `Expected pocock-grilling on plain grilling turn, got: ${grillMatched.join(', ')}`);

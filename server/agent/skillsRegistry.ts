@@ -7938,7 +7938,7 @@ Motion Brew (https://motion-brew.com) is a FREE library of 100 animated React co
     name: 'pocock-grilling',
     category: 'pocock',
     description: 'Grill the user relentlessly about a plan, decision, or idea until shared understanding is reached, working a design tree in rounds.',
-    triggers: ['grilling', 'grill me', 'grill', 'stress-test', 'stress test', 'design tree', 'relentless interview'],
+    triggers: ['grilling', 'grill me', 'grill', 'stress-test', 'stress test', 'design tree', 'relentless interview', 'poke holes'],
     instructions: `# Pocock Grilling
 1. Interview the user in rounds across the design tree frontier, one recommended answer per question, until every branch is settled and confirmed.
 2. Full verbatim text: server/agent/skills/pocock/grilling/SKILL.md — read it with view_file before following this skill.`
