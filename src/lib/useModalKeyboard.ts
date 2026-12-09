@@ -125,9 +125,12 @@ export function useModalKeyboard(
     triggerAtOpenRef.current = triggerRef.current ?? (document.activeElement as HTMLElement | null);
     const dialog = dialogRef.current;
     if (dialog) {
+      // Reuse collectFocusable for the fallback so a disabled (or
+      // hidden) first control is never picked — focusing a disabled
+      // control is a no-op and would leave focus outside the dialog.
       const target =
         dialog.querySelector<HTMLElement>('[data-modal-autofocus]') ??
-        dialog.querySelector<HTMLElement>('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])');
+        collectFocusable(dialog)[0];
       (target ?? dialog).focus();
     }
     // R3 S05 F6: register in the open-modal stack so Escape closes only

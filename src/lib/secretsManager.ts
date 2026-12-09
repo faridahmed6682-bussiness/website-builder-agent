@@ -299,7 +299,18 @@ async function persistKeyListAndSync(
   storageKey: string,
   keys: KeyConfig[],
 ): Promise<{ ok: boolean; rejected: SyncRejectedItem[]; error?: string }> {
-  localStorage.setItem(storageKey, JSON.stringify(keys));
+  try {
+    localStorage.setItem(storageKey, JSON.stringify(keys));
+  } catch (err: unknown) {
+    // Quota exhaustion / blocked storage: report failure in the return
+    // value (as this function's type promises) instead of rejecting, so
+    // callers such as SecretsModal's bulk-add can clear their busy state.
+    return {
+      ok: false,
+      rejected: [],
+      error: err instanceof Error ? err.message : 'Failed to save local API keys.',
+    };
+  }
   try {
     const res = await fetch('/api/secrets', {
       method: 'POST',

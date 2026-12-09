@@ -152,7 +152,14 @@ export async function restoreSessionFilesToDisk(
     });
     if (!res.ok) return { success: false };
     const data: unknown = await res.json().catch(() => ({}));
-    return { success: true, restoredCount: (data as { restoredCount?: number }).restoredCount };
+    // A 200 with a JSON `null` body is a successful restore with no
+    // count — reading `.restoredCount` off null would throw and
+    // misreport it as failure, so guard the shape first.
+    const restoredCount =
+      data !== null && typeof data === 'object'
+        ? (data as { restoredCount?: number }).restoredCount
+        : undefined;
+    return { success: true, restoredCount };
   } catch {
     return { success: false };
   }

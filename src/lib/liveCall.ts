@@ -721,7 +721,14 @@ export class LiveCallClient {
       const pcm = decodePcm16Base64(msg.data);
       if (!pcm) return;
       // Gemini Live audio is 24 kHz unless the proxy says otherwise.
-      this.audioImpl?.playAudio(pcm, msg.sampleRate ?? 24000);
+      // playAudio throws when the browser has no AudioContext — guard
+      // it so one bad frame cannot throw out of the socket's onmessage
+      // handler as an uncaught exception.
+      try {
+        this.audioImpl?.playAudio(pcm, msg.sampleRate ?? 24000);
+      } catch (err) {
+        console.warn('[liveCall] incoming audio playback failed:', err);
+      }
       return;
     }
     if (msg.type === 'speaking') {

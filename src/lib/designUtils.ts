@@ -80,6 +80,22 @@ export function generatePalette(baseHex: string, count = 5): string[] {
     if (out.length >= count) break;
     if (!out.includes(c)) out.push(c);
   }
+  // Achromatic bases collapse the hue-based scheme (white yields only
+  // 3 distinct colours), so pad with lightness steps and saturated hue
+  // variants of the base until `count` is reached, as documented.
+  for (let k = 1; out.length < count && k <= 20; k += 1) {
+    const dl = 0.08 * k;
+    const extra = [
+      hslToHex(h, s, Math.min(l + dl, 0.97)),
+      hslToHex(h, s, Math.max(l - dl, 0.03)),
+      hslToHex(h + 120 * k, Math.max(s, 0.35), l),
+      hslToHex(h - 120 * k, Math.max(s, 0.35), l),
+    ];
+    for (const c of extra) {
+      if (out.length >= count) break;
+      if (!out.includes(c)) out.push(c);
+    }
+  }
   return out;
 }
 
