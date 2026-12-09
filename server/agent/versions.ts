@@ -297,29 +297,53 @@ export async function createVersion(sessionId: string, labelText?: string): Prom
       if (newest && newest.fingerprint === fingerprint) return existing[0]; // unchanged — no duplicate
     }
     let versionId = String(Date.now());
-    // Same-millisecond double snapshot (two turns finishing together)
-    // must not merge into one directory — bump until the dir is fresh.
-    let dirTaken = true;
-    while (dirTaken) {
+    // S22-L1: claim the directory atomically — the old stat-then-create
+    // check-then-act let two same-millisecond snapshots both observe
+    // the dir as free and copy into it concurrently, interleaving files
+    // and overwriting each other's meta.json. mkdir without `recursive`
+    // is exclusive: EEXIST means taken, anything else is a real error.
+    await fs.mkdir(sessionVersionsDir(sessionId), { recursive: true });
+    let dest: string;
+    for (;;) {
+      dest = versionDir(sessionId, versionId);
+      if (!isPathInside(VERSIONS_DIR, dest)) return null;
       try {
-        await fs.stat(versionDir(sessionId, versionId));
-        versionId = String(Number(versionId) + 1);
-      } catch {
-        dirTaken = false;
+        await fs.mkdir(dest);
+        break;
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code === 'EEXIST') {
+          versionId = String(Number(versionId) + 1);
+          continue;
+        }
+        throw e;
       }
     }
-    const dest = versionDir(sessionId, versionId);
-    if (!isPathInside(VERSIONS_DIR, dest)) return null;
-    const { files: copied, sizeBytes } = await copyDirRecursive(src, dest);
+    await copyDirRecursive(src, dest);
+    // S22-L2: fingerprint the COPIED snapshot, not the pre-copy walk —
+    // the old code fingerprinted the first walk and stored it with the
+    // second walk's bytes, so a file changed in between got a stored
+    // fingerprint describing content that is not in the snapshot. The
+    // file count and byte total come from the same snapshot walk, so
+    // the meta describes exactly what is on disk.
+    const snapshotFiles = await walkDir(dest, dest);
+    const snapshotFingerprint = await fingerprintOf(snapshotFiles);
     const meta: VersionMeta = {
       id: versionId,
       createdAt: Date.now(),
       label: labelFrom(labelText),
-      files: copied,
-      sizeBytes,
-      fingerprint,
+      files: snapshotFiles.length,
+      sizeBytes: snapshotFiles.reduce((sum, f) => sum + f.size, 0),
+      fingerprint: snapshotFingerprint,
     };
-    await fs.writeFile(metaPath(sessionId, versionId), JSON.stringify(meta, null, 2), 'utf-8');
+    // S22-L3: a failed meta write used to leave an orphan version dir
+    // (files, no meta) that listVersions skips and no pruner ever
+    // cleans up. Remove the dir so a failed snapshot leaves nothing.
+    try {
+      await fs.writeFile(metaPath(sessionId, versionId), JSON.stringify(meta, null, 2), 'utf-8');
+    } catch (e) {
+      await fs.rm(dest, { recursive: true, force: true }).catch(() => {});
+      throw e;
+    }
     await pruneOldVersions(sessionId).catch(() => {});
     await pruneGlobalVersions(sessionId, versionId).catch(() => {});
     const pub: ProjectVersion = {
@@ -442,21 +466,37 @@ export async function restoreVersion(sessionId: string, versionId: string): Prom
     } catch { /* the keep dir is already gone */ }
     throw new Error(`Restore aborted: could not preserve the project's snapshot-excluded files (${e instanceof Error ? e.message : String(e)}). Nothing was changed.`);
   }
+  // S22-M5: stage the snapshot copy in a temp sibling dir, then swap it
+  // into place with renames — the old code deleted the live dir FIRST
+  // and copied into it, so a copy failure mid-restore (disk full, a
+  // file vanishing, permission error) left the live project
+  // half-populated with no rollback. Now a copy failure leaves the live
+  // project untouched, and a failed swap rolls the old dir back.
+  const rand = `${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}`;
+  const tmpDir = path.join(PROJECTS_DIR, `.restore-tmp-${sessionId}-${rand}`);
+  const backupDir = path.join(PROJECTS_DIR, `.restore-backup-${sessionId}-${rand}`);
   try {
-    // Replace wholesale: remove the live dir, then copy the snapshot back
-    // (skipping the snapshot's own meta file — it is not a project file).
-    await fs.rm(dest, { recursive: true, force: true });
-    await fs.mkdir(dest, { recursive: true });
+    await fs.mkdir(tmpDir, { recursive: true });
     const entries = await fs.readdir(src, { withFileTypes: true });
     for (const e of entries) {
       if (e.name === META_FILENAME) continue;
       const s = path.join(src, e.name);
-      const d = path.join(dest, e.name);
+      const d = path.join(tmpDir, e.name);
       if (e.isDirectory()) {
         await copyDirRecursive(s, d);
       } else if (e.isFile()) {
         await fs.copyFile(s, d);
       }
+    }
+    // Swap: live -> backup, staged -> live. Same-filesystem renames,
+    // so there is no half-restored window.
+    await fs.rename(dest, backupDir);
+    try {
+      await fs.rename(tmpDir, dest);
+    } catch (swapErr) {
+      // Roll the live dir back — the restore failed, the old state returns.
+      await fs.rename(backupDir, dest).catch(() => {});
+      throw swapErr;
     }
     // Move the preserved entries back (the snapshot cannot contain them
     // by construction, so there is nothing to overwrite).
@@ -466,6 +506,31 @@ export async function restoreVersion(sessionId: string, versionId: string): Prom
       await fs.mkdir(path.dirname(to), { recursive: true });
       await fs.rename(from, to);
     }
+    // Old live state no longer needed.
+    await fs.rm(backupDir, { recursive: true, force: true }).catch(() => {});
+  } catch (e) {
+    // Copy/swap failure: the live project was never touched (the copy
+    // staged in tmpDir) or was rolled back above. Move the kept entries
+    // back into it and clean up the staging dirs — but NEVER delete the
+    // backup while the live dir is missing: it IS the live project.
+    for (const rel of kept.reverse()) {
+      try {
+        await fs.mkdir(path.dirname(path.join(dest, rel)), { recursive: true });
+        await fs.rename(path.join(keepDir, rel), path.join(dest, rel));
+      } catch { /* best effort — the keep dir below names where it is */ }
+    }
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    try {
+      const destExists = await fs.stat(dest).then(() => true).catch(() => false);
+      if (destExists) {
+        await fs.rm(backupDir, { recursive: true, force: true }).catch(() => {});
+      } else if (await fs.stat(backupDir).then(() => true).catch(() => false)) {
+        console.error(`[versions] Restore of ${sessionId} failed mid-swap — live project preserved in ${backupDir} — move it back by hand.`);
+      }
+      // else: the swap never started (the live dir was already missing
+      // and no backup was made) — nothing to preserve, nothing to log.
+    } catch { /* backup already gone */ }
+    throw e;
   } finally {
     // The keep dir must be empty now; if a move-back failed, NEVER
     // delete it — it holds live user data. Log its path for recovery.

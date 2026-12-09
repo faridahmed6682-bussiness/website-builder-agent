@@ -49,6 +49,7 @@ import {
   getAllModelsByTask,
   getTaskModelPreferences,
   setTaskModelPreference,
+  setTaskModelPreferences,
   listProviderKeys,
   type TaskKind,
 } from './server/agent/modelChain.ts';
@@ -542,6 +543,49 @@ function resolvePort(): number {
 // instance. Callers report `truncated: true` when the cap bites.
 const FETCH_BODY_LIMIT = 1024 * 1024;
 
+// S22-H1: stream a fetch body with a hard BYTE cap instead of
+// response.text(). response.text() buffers the entire body before any
+// slice is applied, so a multi-hundred-MB response from an allowlisted
+// host was held as a string (+ the JSON serialisation copy) against a
+// 512 MB instance. The reader is cancelled the moment the cap bites,
+// so the rest of the body is never downloaded or buffered. The cap is
+// in bytes now, not UTF-16 code units (the old `string.length` slice).
+async function readCappedFetchBody(response: globalThis.Response): Promise<{ text: string; truncated: boolean }> {
+  const reader = response.body?.getReader();
+  if (!reader) return { text: '', truncated: false };
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let truncated = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > FETCH_BODY_LIMIT) {
+        // Keep only the bytes up to the cap, then stop the download.
+        chunks.push(value.subarray(0, value.byteLength - (total - FETCH_BODY_LIMIT)));
+        truncated = true;
+        break;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    // Cancel the stream so the server stops downloading the rest of the
+    // body (and releases the connection) instead of draining it.
+    await reader.cancel().catch(() => {});
+  }
+  return { text: Buffer.concat(chunks).toString('utf-8'), truncated };
+}
+
+// S22-H2: bulk key verification bounds — one request may carry thousands
+// of keys inside the 2 MB body limit, and each is a sequential live
+// provider call (quota burn) with no deadline (requestTimeout = 0), so
+// a bulk paste could run for tens of minutes after the client left.
+// At most this many NEW keys are verified per request; keys already in
+// the pool skip verification and do not count.
+const MAX_KEY_VERIFY_BATCH = 50;
+
 // ---- Phase 4A: verify-on-save -------------------------------------------
 // A key whose value has never been seen is verified against its provider
 // before it is persisted; a bad key is rejected with a plain-words reason
@@ -596,10 +640,18 @@ export async function verifyNewSecretsKeys(
   knownValues: Set<string>,
   verify: VerifyKeyFn = testApiKey,
   googleSub?: string | null,
+  // S22-H2: `signal` aborts the loop when the client disconnects (the
+  // route wires it to the response close); the verify count is capped
+  // at MAX_KEY_VERIFY_BATCH live provider calls per request — extra new
+  // keys are rejected, never verified.
+  opts?: { signal?: AbortSignal },
 ): Promise<{ accepted: KeyConfig[]; rejected: RejectedSecretKey[] }> {
   const accepted: KeyConfig[] = [];
   const rejected: RejectedSecretKey[] = [];
+  let verifiedCount = 0;
   for (const k of incoming) {
+    // Client left — stop burning provider quota on a dead request.
+    if (opts?.signal?.aborted) return { accepted, rejected };
     // Phase 5: normalize the project label before anything else — an
     // invalid label is rejected even for a key already in the pool, and a
     // valid label is stored trimmed (blank means no label).
@@ -624,6 +676,14 @@ export async function verifyNewSecretsKeys(
       continue;
     }
     if (knownValues.has(value)) { accepted.push(k); continue; }
+    // S22-H2: bound the live provider calls per request — a 2 MB body
+    // can carry thousands of new keys. Keys past the cap are rejected
+    // with a plain-words reason instead of being verified.
+    if (verifiedCount >= MAX_KEY_VERIFY_BATCH) {
+      rejected.push({ provider: k.provider, name: k.name || '', reason: `Too many new keys in one save — at most ${String(MAX_KEY_VERIFY_BATCH)} new keys are verified per save. Save the rest in a second batch.` });
+      continue;
+    }
+    verifiedCount++;
     let ok = false;
     try {
       const result = await verify(k.provider, value, k.model, k.baseUrl);
@@ -2575,7 +2635,27 @@ export async function startServer() {
       const keys = parseKeyConfigs(rawKeys);
       const current = await loadSecrets(googleSub ?? undefined);
       const knownValues = new Set(current.map((k) => (k.apiKey || '').trim()).filter(Boolean));
-      const { accepted, rejected } = await verifyNewSecretsKeys(keys, knownValues, testApiKey, googleSub);
+      // S22-H2: throttle — saving verifies every NEW key against its
+      // provider live, so a save with new keys shares the key-test
+      // budget (10/min per pairing/IP, same bucket as test-key).
+      // Checked after the restore gate, so refused restores never
+      // consume budget; a save with no new keys verifies nothing and
+      // is never throttled.
+      const hasNewKey = keys.some((k) => { const v = (k.apiKey || '').trim(); return Boolean(v) && !knownValues.has(v); });
+      if (hasNewKey) {
+        const throttle = testKeyThrottleCheck(req);
+        if (!throttle.allowed) {
+          res.setHeader('Retry-After', String(throttle.retryAfterSeconds));
+          return res.status(429).json({ error: 'Too many key saves — please wait a minute and try again.' });
+        }
+      }
+      // S22-H2: stop verifying when the client disconnects — with
+      // requestTimeout = 0 the loop would otherwise run on for tens of
+      // minutes, burning provider quota for nobody.
+      const verifyAbort = new AbortController();
+      res.on('close', () => { verifyAbort.abort(); });
+      const { accepted, rejected } = await verifyNewSecretsKeys(keys, knownValues, testApiKey, googleSub, { signal: verifyAbort.signal });
+      if (verifyAbort.signal.aborted) return; // client left; nothing to save or answer
       // S18-H7: merge, don't replace. The old code wrote exactly the
       // posted list, so one POST with [] (or with only the caller's own
       // keys) silently wiped every other pairing's secrets-panel keys.
@@ -3184,6 +3264,7 @@ export async function startServer() {
 
       let restoredCount = 0;
       let totalBytes = 0;
+      let indexRestored = false;
       const MAX_RESTORE_FILES = 120;
       const MAX_FILE_BYTES = 350 * 1024;
       const MAX_TOTAL_RESTORE_BYTES = 4 * 1024 * 1024;
@@ -3193,7 +3274,7 @@ export async function startServer() {
         if (restoredCount >= MAX_RESTORE_FILES || totalBytes >= MAX_TOTAL_RESTORE_BYTES) break;
 
         const cleanRel = rawRelPath.replace(/\\/g, '/').replace(/^\/+/, '').trim();
-        if (!cleanRel || cleanRel.includes('..')) continue;
+        if (!cleanRel || cleanRel.split('/').includes('..')) continue;
         if (isForbiddenProjectFile(cleanRel) || isForbiddenToolFile(cleanRel)) continue;
 
         const targetAbs = path.resolve(projectDir, cleanRel);
@@ -3206,15 +3287,22 @@ export async function startServer() {
         await fs.writeFile(targetAbs, contentVal, 'utf-8');
         totalBytes += byteLen;
         restoredCount++;
+        if (cleanRel === 'index.html') indexRestored = true;
       }
 
-      // If generatedHtml is present and index.html was not written or needs sync
-      if (generatedHtml) {
+      // S22-M4: sync generatedHtml only when the restore did not already
+      // write index.html — the old code unconditionally clobbered a
+      // restored (different) index.html afterwards, never counted its
+      // bytes against the total cap (up to 350 KB over), and
+      // under-reported what was written.
+      if (generatedHtml && !indexRestored) {
         const indexAbs = path.resolve(projectDir, 'index.html');
         if (isPathInside(projectDir, indexAbs)) {
           const indexByteLen = Buffer.byteLength(generatedHtml, 'utf-8');
-          if (indexByteLen <= MAX_FILE_BYTES) {
+          if (indexByteLen <= MAX_FILE_BYTES && totalBytes + indexByteLen <= MAX_TOTAL_RESTORE_BYTES) {
             await fs.writeFile(indexAbs, generatedHtml, 'utf-8');
+            totalBytes += indexByteLen;
+            restoredCount++;
             try {
               await deployHtmlFile(generatedHtml, rawId, 'index.html');
             } catch {
@@ -3289,8 +3377,13 @@ export async function startServer() {
    * never fails the write). The session comes from the request body when
    * given, else from a projects/<session>/... path. */
   async function snapshotEditedSession(sessionIdArg: unknown, relativePath: string): Promise<void> {
+    // S22-L4: the session comes from the WRITTEN path — the old code
+    // preferred the body's sessionId, so when it disagreed with the
+    // session in filePath the snapshot landed on the body session while
+    // the actually-edited session got none. The body value is only a
+    // fallback for paths outside projects/.
     const fromPath = relativePath.startsWith('projects/') ? relativePath.split('/')[1] : undefined;
-    const sessionId = typeof sessionIdArg === 'string' && sessionIdArg ? sessionIdArg : fromPath;
+    const sessionId = fromPath ?? (typeof sessionIdArg === 'string' && sessionIdArg ? sessionIdArg : undefined);
     if (!sessionId) return;
     try { await createVersion(sessionId, 'hand edit'); } catch { /* best effort */ }
   }
@@ -3392,6 +3485,11 @@ export async function startServer() {
       const oldText = strVal(body.oldText);
       const newText = strVal(body.newText);
       if (!filePath) return res.status(400).json({ error: 'filePath is required' });
+      // S22-M1: an empty oldText "matches" everywhere — 'abc'.includes('')
+      // is true and 'abc'.replace('', 'X') is 'Xabc' — so a call that
+      // omits oldText silently prepended newText to the file instead of
+      // failing. (Empty newText stays legitimate: it deletes oldText.)
+      if (!oldText) return res.status(400).json({ error: 'oldText is required' });
       // A20-H2: canonicalize before ANY check (see file-read).
       const absolutePath = canonicalizePath(path.resolve(process.cwd(), filePath));
       if (!isPathInside(process.cwd(), absolutePath)) return res.status(403).json({ error: 'Access denied' });
@@ -3523,14 +3621,19 @@ export async function startServer() {
           ['-rnE', pattern, '--exclude-dir=node_modules', '--exclude-dir=.git', '--exclude-dir=dist', '--exclude-dir=data', '--', searchRoot],
           { cwd: process.cwd(), maxBuffer: 10 * 1024 * 1024, timeout: 30_000 }
         );
-        const matches = stdout.split('\n').filter(f => f.trim() !== '').map(f => f.replace(/^\.\//, '')).slice(0, 100)
+        // S22-L5: filter FIRST, then cap — the old code sliced the first
+        // 100 raw matches and only then dropped secret/foreign files, so
+        // a search whose first 100 hits were all filtered out returned
+        // nothing even when legitimate matches existed past line 100.
+        const matches = stdout.split('\n').filter(f => f.trim() !== '').map(f => f.replace(/^\.\//, ''))
           // R1 C-2: drop any match that landed in a secret file or in
           // another pairing's data — a grep across '.' used to return raw
           // key values out of .secrets.json and other pairings' chats.
           .filter((m) => {
             const file = m.split(':')[0];
             return isToolPathReadableByOwner(file, owner) && !isForbiddenToolFile(file);
-          });
+          })
+          .slice(0, 100);
         res.json({ matches, files: Array.from(new Set(matches.map(m => m.split(':')[0]))) });
       } catch (err: unknown) {
         if (errNum(err, 'code') === 1) return res.json({ matches: [], files: [] });
@@ -3578,9 +3681,10 @@ export async function startServer() {
         if (isSsrfRefusal(err)) return res.status(400).json({ error: errMsg(err) });
         throw err;
       }
-      const raw = await response.text();
-      const truncated = raw.length > FETCH_BODY_LIMIT;
-      res.json({ data: truncated ? raw.slice(0, FETCH_BODY_LIMIT) : raw, truncated });
+      // S22-H1: stream with a hard byte cap — the old response.text()
+      // buffered the whole body before slicing it.
+      const { text: raw, truncated } = await readCappedFetchBody(response);
+      res.json({ data: raw, truncated });
     } catch (error: unknown) {
       res.status(500).json({ error: errMsg(error) });
     }
@@ -4558,17 +4662,20 @@ service cloud.firestore {
     }
     const body = bodyRecord(req);
     if (isRecord(body.preferences)) {
-      let latest = getTaskModelPreferences();
+      // S22-M6: validate the whole batch and persist once — the old
+      // per-entry loop persisted each good entry before a later bad one
+      // failed, so a 400 response left earlier changes saved.
+      const entries: Array<{ task: string; modelId: string | null | undefined }> = [];
       for (const [task, model] of Object.entries(body.preferences)) {
         const modelStr = model === null ? '' : typeof model === 'string' ? model : undefined;
         if (modelStr === undefined) {
           return res.status(400).json({ error: `Invalid model value for task "${task}".` });
         }
-        const saved = await setTaskModelPreference(task, modelStr);
-        if (!saved.ok) return res.status(400).json({ error: saved.reason });
-        latest = saved.preferences;
+        entries.push({ task, modelId: modelStr });
       }
-      return res.json({ success: true, preferences: latest });
+      const saved = await setTaskModelPreferences(entries);
+      if (!saved.ok) return res.status(400).json({ error: saved.reason });
+      return res.json({ success: true, preferences: saved.preferences });
     }
     const task = strVal(body.task).trim();
     if (!task) {
@@ -4627,6 +4734,25 @@ service cloud.firestore {
 
     // Batch bulk upload: { keys: [{ provider?, key, projectId?, group? }], group? }
     if (Array.isArray(body.keys)) {
+      // S22-H2: throttle — each row is a sequential live provider call,
+      // so a bulk paste shares the key-test budget (10/min per
+      // pairing/IP, same bucket as test-key and secrets-save).
+      const batchThrottle = testKeyThrottleCheck(req);
+      if (!batchThrottle.allowed) {
+        res.setHeader('Retry-After', String(batchThrottle.retryAfterSeconds));
+        return res.status(429).json({ error: 'Too many key batches — please wait a minute and try again.' });
+      }
+      // S22-H2: bound the batch — each row is a sequential live provider
+      // call, and a 2 MB body can carry thousands of keys. A bulk paste
+      // past the cap is refused outright instead of verifying for tens
+      // of minutes; split it into smaller pastes.
+      if (body.keys.length > MAX_KEY_VERIFY_BATCH) {
+        return res.status(400).json({ error: `At most ${String(MAX_KEY_VERIFY_BATCH)} keys per batch — split a larger paste into smaller batches.` });
+      }
+      // S22-H2: abort on client disconnect — requestTimeout = 0 lets the
+      // loop run on after the client leaves, burning quota for nobody.
+      let clientGone = false;
+      res.on('close', () => { clientGone = true; });
       const topGroup = normalizeKeyGroup(body.group);
       if (!topGroup.ok) return res.status(400).json({ error: topGroup.reason });
       const detectBatchProvider = (val: string): RouterProvider | null => {
@@ -4639,6 +4765,8 @@ service cloud.firestore {
       const rejected: Array<{ index: number; provider: string; hint: string; status: 'exists' | 'failed' | 'unrecognized'; reason: string }> = [];
       const batchSeen = new Set<string>();
       for (let i = 0; i < body.keys.length; i++) {
+        // S22-H2: the client left — stop verifying and answer nothing.
+        if (clientGone) return;
         const raw = body.keys[i];
         const row = isRecord(raw) ? raw : {};
         const rawKey = strVal(row.key).trim();
@@ -5450,8 +5578,24 @@ service cloud.firestore {
         await execFilePromise('git', ['reset', '-q', '--', ...stagedSecret], { cwd: process.cwd(), timeout: 60_000 }).catch(() => {});
         return res.status(400).json({ error: `Refusing to commit: these files hold key material and were unstaged: ${stagedSecret.join(', ')}` });
       }
-      const { stdout } = await execFilePromise('git', ['commit', '-m', message], { cwd: process.cwd(), timeout: 60_000 }).catch((e: unknown) => ({ stdout: strField(e, 'stdout') || 'Nothing to commit' }));
-      res.json({ success: true, stdout: stdout.trim() });
+      // S22-M3: only "nothing to commit" is a success — the old .catch
+      // turned EVERY commit failure (hook failure, lock, bad message)
+      // into the stdout string 'Nothing to commit' and the handler
+      // answered { success: true } regardless. A real failure is now a
+      // 500 carrying the real stdout/stderr, so the caller can tell
+      // "committed", "nothing to commit" and "commit failed" apart.
+      let commitStdout = '';
+      try {
+        ({ stdout: commitStdout } = await execFilePromise('git', ['commit', '-m', message], { cwd: process.cwd(), timeout: 60_000 }));
+      } catch (e: unknown) {
+        const errOut = strField(e, 'stdout') || '';
+        const errErr = strField(e, 'stderr') || '';
+        if (errNum(e, 'code') === 1 && /nothing to commit/i.test(`${errOut}\n${errErr}`)) {
+          return res.json({ success: true, stdout: 'Nothing to commit' });
+        }
+        return res.status(500).json({ error: `git commit failed: ${errMsg(e)}`, stdout: errOut.trim(), stderr: errErr.trim() });
+      }
+      res.json({ success: true, stdout: commitStdout.trim() });
     } catch (error: unknown) {
       res.status(500).json({ error: errMsg(error) });
     }
@@ -5496,9 +5640,10 @@ service cloud.firestore {
         throw err;
       }
       const contentType = response.headers.get('content-type') || '';
-      const rawText = await response.text();
-      const truncated = rawText.length > FETCH_BODY_LIMIT;
-      const capped = truncated ? rawText.slice(0, FETCH_BODY_LIMIT) : rawText;
+      // S22-H1: stream with a hard byte cap — the old response.text()
+      // buffered the whole body before slicing it.
+      const { text: rawText, truncated } = await readCappedFetchBody(response);
+      const capped = rawText;
       let responseData: unknown = capped;
       if (contentType.includes('application/json')) {
         try { responseData = JSON.parse(capped) as unknown; } catch { /* truncated JSON — return the capped text */ }
@@ -5601,7 +5746,11 @@ service cloud.firestore {
         return res.status(403).json({ error: 'Detecting hardcoded secrets belongs to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
       }
       const secretPatterns = [
-        /(?:api[_-]?key|secret|token|password|auth|bearer)\s*[:=]\s*['"][a-zA-Z0-9_-]{16,}['"]/gi
+        // S22-M2: no /g flag — a global regex keeps lastIndex across
+        // test() calls, so a secret on the line after a hit was
+        // systematically missed (the next line was tested from the
+        // previous match's end offset). Without /g every test starts at 0.
+        /(?:api[_-]?key|secret|token|password|auth|bearer)\s*[:=]\s*['"][a-zA-Z0-9_-]{16,}['"]/i
       ];
       const getFilesRecursively = async (dir: string): Promise<string[]> => {
         const entries = await fs.readdir(dir, { withFileTypes: true });

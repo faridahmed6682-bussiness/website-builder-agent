@@ -1465,19 +1465,36 @@ export async function setTaskModelPreference(
   task: string,
   modelId: string | null | undefined,
 ): Promise<{ ok: true; preferences: ModelPreferences } | { ok: false; reason: string }> {
+  return setTaskModelPreferences([{ task, modelId }]);
+}
+
+/** S22-M6: validate a whole batch of preference changes first, then
+ * persist ONCE. The old route called setTaskModelPreference per entry,
+ * which persisted immediately — so `POST {preferences: {coding: <ok>,
+ * bogusTask: <x>}}` returned 400 but the `coding` change had already
+ * landed and stayed. A batch with one bad entry now changes nothing. */
+export async function setTaskModelPreferences(
+  entries: Array<{ task: string; modelId: string | null | undefined }>,
+): Promise<{ ok: true; preferences: ModelPreferences } | { ok: false; reason: string }> {
   loadPreferencesSync();
-  if (!SELECTABLE_TASKS.has(task)) {
-    return { ok: false, reason: `Task "${task}" cannot store a text model override.` };
+  // Validate every entry against a scratch copy — nothing is persisted
+  // (and storedPreferences is untouched) until all entries pass.
+  const next: ModelPreferences = { ...storedPreferences };
+  for (const { task, modelId } of entries) {
+    if (!SELECTABLE_TASKS.has(task)) {
+      return { ok: false, reason: `Task "${task}" cannot store a text model override.` };
+    }
+    const t = task as SelectableTask;
+    const trimmed = typeof modelId === 'string' ? modelId.trim() : '';
+    if (!trimmed || trimmed.toLowerCase() === 'default') {
+      delete next[t];
+    } else {
+      const check = isSelectableFreeModel(trimmed);
+      if (!check.ok) return { ok: false, reason: check.reason };
+      next[t] = check.id;
+    }
   }
-  const t = task as SelectableTask;
-  const trimmed = typeof modelId === 'string' ? modelId.trim() : '';
-  if (!trimmed || trimmed.toLowerCase() === 'default') {
-    delete storedPreferences[t];
-  } else {
-    const check = isSelectableFreeModel(trimmed);
-    if (!check.ok) return { ok: false, reason: check.reason };
-    storedPreferences[t] = check.id;
-  }
+  storedPreferences = next;
   await fs.mkdir(DATA_DIR, { recursive: true });
   const toSave = getTaskModelPreferences();
   // Persist clean validated preferences atomically.
