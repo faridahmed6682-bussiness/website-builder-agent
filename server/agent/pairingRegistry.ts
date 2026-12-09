@@ -66,6 +66,7 @@ export function setPairingRegistryFileForTests(filePath: string | null): void {
   registryHydrated = false;
   registryHydratePromise = null;
   registryLastHydrateAttemptMs = 0;
+  registryWriteSeq = 0;
 }
 
 function registryFilePath(): string {
@@ -78,10 +79,19 @@ let registryCache: Record<string, PairingRecord> | null = null;
 // Same tri-state as the cookie claims (see browserWorker.ts).
 let registryMirror: CloudMirror<PairingRegistrySnapshot> | null | undefined = undefined;
 let registryHydrated = false;
-let registryHydratePromise: Promise<void> | null = null;
+let registryHydratePromise: Promise<{ settled: boolean; fromCloud: boolean }> | null = null;
 let registryLastHydrateAttemptMs = 0;
 let pendingRegistryCloudSave: Promise<void> | null = null;
-const REGISTRY_HYDRATE_RETRY_MS = 60_000;
+/** S07-H1: counts local registry writes (register/revoke/remove).
+ * A hydrate that started before a write landed must never clobber
+ * that write with a stale whole-document cloud snapshot — see
+ * hydratePairingRegistryFromCloud. */
+let registryWriteSeq = 0;
+/** S07-H1: an unsettled hydrate attempt (neither side had a record)
+ * retries after this, not after a minute — the old 60 s throttle let
+ * ensure*Ready return "ready" for a full minute without having
+ * ensured anything. */
+const REGISTRY_HYDRATE_RETRY_MS = 5_000;
 
 /** Install the cloud mirror (production: initDurableRegistries at
  * boot; tests: an in-memory fake). Pass null for explicit no-cloud. */
@@ -90,6 +100,7 @@ export function setPairingRegistryMirror(mirror: CloudMirror<PairingRegistrySnap
   registryHydrated = false;
   registryHydratePromise = null;
   registryLastHydrateAttemptMs = 0;
+  registryWriteSeq = 0;
 }
 /** Test-only alias with the ForTests naming used by the other setters. */
 export function setPairingRegistryMirrorForTests(mirror: CloudMirror<PairingRegistrySnapshot> | null): void {
@@ -148,13 +159,44 @@ function writeRegistryFile(snapshot: PairingRegistrySnapshot): void {
  * newer file is pushed UP to the cloud at once). Returns true when
  * the merge decision is final; false when neither side had a record
  * (retry later). Never throws. Returns whether the merge settled and
- * whether a cloud record supplied the registry. */
-export async function hydratePairingRegistryFromCloud(): Promise<{ settled: boolean; fromCloud: boolean }> {
+ * whether a cloud record supplied the registry.
+ *
+ * S07-H1: concurrent hydrates share one in-flight attempt (boot and a
+ * first request no longer race two whole-document overwrites), and a
+ * hydrate that finds local writes landed while the cloud read was in
+ * flight MERGES instead of overwriting: the live cache (which holds
+ * the in-boot writes) wins for ids present locally, cloud-only ids
+ * are adopted, and the merged state is pushed up. A slow boot hydrate
+ * can therefore no longer hand owner powers to a stranger (a
+ * first-pair-wins registration in the window stays recorded) nor
+ * clobber a claim written in the window. */
+export function hydratePairingRegistryFromCloud(): Promise<{ settled: boolean; fromCloud: boolean }> {
+  if (registryHydratePromise) return registryHydratePromise;
+  const attempt = runPairingRegistryHydrate()
+    .catch(() => ({ settled: false, fromCloud: false }));
+  registryHydratePromise = attempt;
+  void attempt.then((result) => {
+    if (registryHydratePromise === attempt) registryHydratePromise = null;
+    // A settled attempt — including one boot started directly, not via
+    // ensurePairingRegistryReady — marks the registry ready, so the
+    // first request does not re-read the cloud for nothing.
+    if (result.settled) registryHydrated = true;
+    // An unsettled attempt (neither side had a record) may retry
+    // after REGISTRY_HYDRATE_RETRY_MS — including one boot started,
+    // so a down Firestore is not re-read on every request.
+    if (!result.settled) registryLastHydrateAttemptMs = Date.now();
+  });
+  return attempt;
+}
+
+async function runPairingRegistryHydrate(): Promise<{ settled: boolean; fromCloud: boolean }> {
   const mirror = registryMirror;
   if (!mirror) {
     loadRegistry();
     return { settled: true, fromCloud: false };
   }
+  // S07-H1: snapshot the write counter before the (slow) cloud read.
+  const writeSeqAtStart = registryWriteSeq;
   const file = readRegistryFileSnapshot();
   let cloud: { updatedAtMs: number; data: PairingRegistrySnapshot } | null = null;
   try {
@@ -162,18 +204,46 @@ export async function hydratePairingRegistryFromCloud(): Promise<{ settled: bool
   } catch {
     cloud = null;
   }
+  if (registryWriteSeq !== writeSeqAtStart) {
+    // Local writes landed while the cloud read was in flight: never
+    // overwrite them with the stale whole-document snapshot. Merge
+    // cloud-only ids into the live cache (the file already holds the
+    // local writes) and push the merged state up, best-effort.
+    const live = loadRegistry();
+    if (cloud) {
+      let added = false;
+      for (const [id, rec] of Object.entries(cloud.data)) {
+        if (!Object.prototype.hasOwnProperty.call(live, id)) {
+          live[id] = rec;
+          added = true;
+        }
+      }
+      if (added) {
+        try {
+          writeRegistryFile(live);
+        } catch {
+          /* S07-L1: a failed file write must not break the hydrate */
+        }
+      }
+      queueRegistryCloudSave(live, Date.now());
+    }
+    return { settled: true, fromCloud: cloud !== null };
+  }
   if (cloud && (!file || cloud.updatedAtMs >= file.mtimeMs)) {
     registryCache = cloud.data;
-    writeRegistryFile(cloud.data);
+    try {
+      writeRegistryFile(cloud.data);
+    } catch {
+      /* S07-L1: "Never throws" — a disk failure here used to escape */
+    }
     return { settled: true, fromCloud: true };
   }
   if (file) {
     registryCache = file.registry;
-    try {
-      await mirror.save(file.registry, file.mtimeMs);
-    } catch {
-      /* adopt on the next hydrate — the file still holds it */
-    }
+    // S07-M1: push the newer file up through the serial save chain,
+    // not a direct mirror.save — a direct write could complete after
+    // a newer chained save and regress the cloud document.
+    queueRegistryCloudSave(file.registry, file.mtimeMs);
     return { settled: true, fromCloud: false };
   }
   registryCache = {};
@@ -181,25 +251,21 @@ export async function hydratePairingRegistryFromCloud(): Promise<{ settled: bool
 }
 
 /** Make sure the registry has been hydrated from the cloud (once per
- * process once the merge settles; an unsettled attempt retries at
- * most once a minute). Awaited at boot before listen(); the sync
- * accessors below serve from the cache after that. No-op when there
- * is no mirror. */
+ * process once the merge settles; an unsettled attempt retries after
+ * REGISTRY_HYDRATE_RETRY_MS). Awaited at boot before listen() and
+ * lazily on first touch by the pairing routes and the /api middleware
+ * (S07-H1: the sync accessors below serve from the cache, so without
+ * this a slow boot hydrate transiently serves an empty registry).
+ * No-op when there is no mirror. */
 export async function ensurePairingRegistryReady(): Promise<void> {
   if (registryHydrated || !registryMirror) return;
-  if (registryHydratePromise) {
-    await registryHydratePromise;
-    return;
+  if (!registryHydratePromise) {
+    if (Date.now() - registryLastHydrateAttemptMs < REGISTRY_HYDRATE_RETRY_MS) return;
+    registryLastHydrateAttemptMs = Date.now();
+    registryHydratePromise = hydratePairingRegistryFromCloud();
   }
-  if (Date.now() - registryLastHydrateAttemptMs < REGISTRY_HYDRATE_RETRY_MS) return;
-  registryLastHydrateAttemptMs = Date.now();
-  registryHydratePromise = hydratePairingRegistryFromCloud()
-    .catch(() => ({ settled: false, fromCloud: false }))
-    .then(({ settled }) => {
-      if (settled) registryHydrated = true;
-    });
-  await registryHydratePromise;
-  registryHydratePromise = null;
+  const { settled } = await registryHydratePromise;
+  if (settled) registryHydrated = true;
 }
 
 /** Await the latest cloud write kicked off by a registration change
@@ -223,14 +289,30 @@ function loadRegistry(): Record<string, PairingRecord> {
 
 function saveRegistry(): void {
   const snapshot = registryCache || {};
+  registryWriteSeq += 1;
   writeRegistryFile(snapshot);
   // Write-through to the durable home (fire-and-forget — the file
   // already holds it). A failed cloud save resolves, never throws.
-  if (registryMirror) {
-    pendingRegistryCloudSave = registryMirror
-      .save(JSON.parse(JSON.stringify(snapshot)) as PairingRegistrySnapshot, Date.now())
-      .catch(() => undefined);
-  }
+  // S07-M1: saves are CHAINED through pendingRegistryCloudSave, so a
+  // slow earlier save can never complete after a newer one and
+  // overwrite it in Firestore (whole-document replace is
+  // last-write-wins by completion order) — a revoke followed by a
+  // register used to be able to un-revoke after a redeploy.
+  queueRegistryCloudSave(snapshot, Date.now());
+}
+
+/** S07-M1: append one cloud save to the serial chain. The snapshot is
+ * deep-copied at queue time (with its timestamp), so each save writes
+ * exactly the state of its own call, in call order. */
+function queueRegistryCloudSave(snapshot: PairingRegistrySnapshot, updatedAtMs: number): void {
+  const mirror = registryMirror;
+  if (!mirror) return;
+  const copy = JSON.parse(JSON.stringify(snapshot)) as PairingRegistrySnapshot;
+  const prev = pendingRegistryCloudSave ?? Promise.resolve();
+  pendingRegistryCloudSave = prev
+    .catch(() => undefined)
+    .then(() => mirror.save(copy, updatedAtMs))
+    .catch(() => undefined);
 }
 
 /** Reset the in-memory cache (tests only — the file is untouched).
@@ -241,6 +323,7 @@ export function resetPairingRegistryForTests(): void {
   registryHydrated = false;
   registryHydratePromise = null;
   registryLastHydrateAttemptMs = 0;
+  registryWriteSeq = 0;
 }
 
 /** The pairing ids recorded as owners (usually one — the first

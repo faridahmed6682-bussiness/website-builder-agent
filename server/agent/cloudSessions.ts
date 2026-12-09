@@ -16,6 +16,10 @@ export interface CloudProjectFiles {
   truncated?: boolean;
   updatedAt?: number;
   isChunked?: boolean;
+  /** S07-M3: how many chunk docs a chunked save wrote, so the read
+   * path can validate contiguity instead of merging whatever chunks
+   * happen to exist (stale chunks resurrecting deleted files). */
+  chunkCount?: number;
 }
 
 export interface CloudChatMessagePart {
@@ -75,6 +79,22 @@ function getDb(): Firestore | null {
 const FIRESTORE_TIMEOUT_MS = 4_000;
 const MAX_DOC_INLINE_BYTES = 450_000;
 const CHUNK_TARGET_BYTES = 300_000;
+/** Firestore's per-document limit is 1,048,576 bytes; keep headroom
+ * for field names and encoding overhead (S07-M3: the old code never
+ * checked the main doc's total size — an unbounded generatedHtml
+ * could push it over the limit after the write had started). */
+const FIRESTORE_DOC_LIMIT_BYTES = 1_000_000;
+/** A Firestore WriteBatch holds at most 500 mutations (S07-M3). */
+const FIRESTORE_BATCH_LIMIT = 500;
+
+/** S07-M3: sizes are measured in UTF-8 BYTES, not UTF-16 code units —
+ * the old `.length` checks undercounted multibyte content (Bengali
+ * text, emoji) ~2x against Firestore's 1 MiB byte limit, so a save
+ * could pass every check and still throw on set(). */
+const utf8Encoder = new TextEncoder();
+function utf8Bytes(s: string): number {
+  return utf8Encoder.encode(s).length;
+}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
@@ -125,8 +145,8 @@ export async function listCloudSessions(uid: string): Promise<CloudSessionSummar
       summaries.push({
         id: doc.id,
         title: typeof d.title === 'string' && d.title ? d.title : 'Untitled Project',
-        createdAt: typeof d.createdAt === 'number' ? d.createdAt : Date.now(),
-        updatedAt: typeof d.updatedAt === 'number' ? d.updatedAt : Date.now(),
+        createdAt: typeof d.createdAt === 'number' ? d.createdAt : 0,
+        updatedAt: typeof d.updatedAt === 'number' ? d.updatedAt : 0,
         mode: typeof d.mode === 'string' ? d.mode : undefined,
         previewUrl: typeof d.previewUrl === 'string' ? d.previewUrl : undefined,
         hasHtml: Boolean(d.generatedHtml),
@@ -178,6 +198,7 @@ export async function getCloudSession(uid: string, sessionId: string): Promise<C
           truncated: Boolean(data.projectFiles.truncated),
           updatedAt: typeof data.projectFiles.updatedAt === 'number' ? data.projectFiles.updatedAt : undefined,
           isChunked: Boolean(data.projectFiles.isChunked),
+          chunkCount: typeof data.projectFiles.chunkCount === 'number' ? data.projectFiles.chunkCount : undefined,
         }
       : undefined;
 
@@ -186,16 +207,55 @@ export async function getCloudSession(uid: string, sessionId: string): Promise<C
       try {
         const chunksColl = fileChunksCollRef(db, cleanUid, safeSessionId);
         const chunkDocs = await withTimeout(chunksColl.orderBy('chunkIndex', 'asc').get());
-        const assembledFiles: Record<string, string> = {};
+        const byIndex = new Map<number, Record<string, string>>();
         for (const cDoc of chunkDocs.docs) {
           const cData = cDoc.data();
           if (cData && typeof cData.files === 'object' && cData.files) {
+            const idx = typeof cData.chunkIndex === 'number' ? cData.chunkIndex : -1;
+            if (idx < 0 || byIndex.has(idx)) continue;
+            const files: Record<string, string> = {};
             for (const [k, v] of Object.entries(cData.files)) {
-              if (typeof v === 'string') assembledFiles[k] = v;
+              if (typeof v === 'string') files[k] = v;
             }
+            byIndex.set(idx, files);
           }
         }
-        projectFiles.files = assembledFiles;
+        // S07-M3: validate against the declared chunk count. A failed
+        // or partial save used to reassemble into a mixed project
+        // (deleted files resurrecting from stale chunks, gaps silently
+        // dropped). When the count is known, every index
+        // 0..chunkCount-1 must be present and stale higher-index
+        // chunks are ignored; a gap means the stored project is
+        // corrupt, so report no files (truncated) rather than a wrong
+        // mix. Legacy chunked docs without a count keep the old
+        // merge-in-index-order behaviour.
+        const expected = projectFiles.chunkCount;
+        if (typeof expected === 'number') {
+          let complete = true;
+          for (let i = 0; i < expected; i++) {
+            if (!byIndex.has(i)) {
+              complete = false;
+              break;
+            }
+          }
+          if (complete) {
+            const assembledFiles: Record<string, string> = {};
+            for (let i = 0; i < expected; i++) {
+              Object.assign(assembledFiles, byIndex.get(i));
+            }
+            projectFiles.files = assembledFiles;
+          } else {
+            console.warn(`[cloudSessions] chunked session ${safeSessionId} is incomplete (expected ${String(expected)} chunks) — returning no project files instead of a mixed set.`);
+            projectFiles.files = {};
+            projectFiles.truncated = true;
+          }
+        } else {
+          const assembledFiles: Record<string, string> = {};
+          for (const idx of [...byIndex.keys()].sort((a, b) => a - b)) {
+            Object.assign(assembledFiles, byIndex.get(idx));
+          }
+          projectFiles.files = assembledFiles;
+        }
       } catch (chunkErr) {
         console.warn('[cloudSessions] reading fileChunks failed:', chunkErr);
       }
@@ -205,8 +265,8 @@ export async function getCloudSession(uid: string, sessionId: string): Promise<C
       id: snap.id,
       ownerUid: cleanUid,
       title: typeof data.title === 'string' ? data.title : 'Untitled Project',
-      createdAt: typeof data.createdAt === 'number' ? data.createdAt : Date.now(),
-      updatedAt: typeof data.updatedAt === 'number' ? data.updatedAt : Date.now(),
+      createdAt: typeof data.createdAt === 'number' ? data.createdAt : 0,
+      updatedAt: typeof data.updatedAt === 'number' ? data.updatedAt : 0,
       messages: Array.isArray(data.messages) ? data.messages : [],
       mode: typeof data.mode === 'string' ? data.mode : undefined,
       generatedHtml: typeof data.generatedHtml === 'string' ? data.generatedHtml : undefined,
@@ -248,7 +308,7 @@ export async function saveCloudSession(
 
   if (pf && pf.files && typeof pf.files === 'object') {
     const rawFilesStr = JSON.stringify(pf.files);
-    if (rawFilesStr.length > MAX_DOC_INLINE_BYTES) {
+    if (utf8Bytes(rawFilesStr) > MAX_DOC_INLINE_BYTES) {
       isChunked = true;
       let currentChunk: Record<string, string> = {};
       let currentBytes = 0;
@@ -256,7 +316,17 @@ export async function saveCloudSession(
 
       for (const [k, v] of Object.entries(pf.files)) {
         if (typeof v !== 'string') continue;
-        const entryBytes = k.length + v.length;
+        const entryBytes = utf8Bytes(k) + utf8Bytes(v);
+        // S07-M3: the splitter only breaks BETWEEN files, so one file
+        // larger than a chunk used to produce a single over-limit
+        // chunk doc whose set() threw mid-save (after the main doc was
+        // already committed) — total apparent loss of project files.
+        // Reject before any write instead, with a plain-words reason.
+        if (entryBytes > CHUNK_TARGET_BYTES) {
+          throw new Error(
+            `Project file "${k}" is too large to save to the cloud (${String(Math.round(entryBytes / 1024))} KB exceeds the ${String(Math.round(CHUNK_TARGET_BYTES / 1024))} KB per-file limit).`,
+          );
+        }
         if (currentBytes + entryBytes > CHUNK_TARGET_BYTES && Object.keys(currentChunk).length > 0) {
           chunksToWrite.push({ chunkIndex: chunkIdx++, files: currentChunk });
           currentChunk = {};
@@ -297,6 +367,7 @@ export async function saveCloudSession(
           truncated: Boolean(pf.truncated),
           updatedAt: pf.updatedAt || now,
           isChunked,
+          ...(isChunked ? { chunkCount: chunksToWrite.length } : {}),
         }
       : null,
   };
@@ -306,36 +377,36 @@ export async function saveCloudSession(
     Object.entries(payload).filter(([, v]) => v !== undefined),
   );
 
-  await withTimeout(docRef.set(cleanPayload, { merge: true }));
-
-  // Write chunks if needed
-  if (isChunked && chunksToWrite.length > 0) {
-    const chunksColl = fileChunksCollRef(db, cleanUid, safeSessionId);
-    for (const chunk of chunksToWrite) {
-      const cRef = chunksColl.doc(`chunk_${String(chunk.chunkIndex)}`);
-      await withTimeout(cRef.set(chunk));
-    }
-    // Delete any subsequent chunk docs that are no longer needed
-    try {
-      const oldChunks = await withTimeout(chunksColl.where('chunkIndex', '>=', chunksToWrite.length).get());
-      for (const od of oldChunks.docs) {
-        await od.ref.delete();
-      }
-    } catch {
-      /* ignore cleanup error */
-    }
-  } else if (!isChunked) {
-    // Clean up any stale chunks if project became small or unchunked
-    try {
-      const chunksColl = fileChunksCollRef(db, cleanUid, safeSessionId);
-      const existing = await withTimeout(chunksColl.get());
-      for (const d of existing.docs) {
-        await d.ref.delete();
-      }
-    } catch {
-      /* ignore cleanup error */
-    }
+  // S07-M3: the main doc's total size is checked BEFORE any write —
+  // generatedHtml is never chunked or bounded, so an unbounded value
+  // used to push the doc over Firestore's 1 MiB limit at set() time.
+  if (utf8Bytes(JSON.stringify(cleanPayload)) > FIRESTORE_DOC_LIMIT_BYTES) {
+    throw new Error('Session is too large to save to the cloud (exceeds the 1 MB document limit).');
   }
+
+  // S07-M3: the write is one atomic batch — main doc + new chunks +
+  // stale-chunk deletes commit together, so a mid-save failure can no
+  // longer leave a main doc declaring isChunked with a mixed set of
+  // chunks behind (the old order committed the main doc FIRST, then
+  // wrote chunks one by one, and swallowed cleanup errors). The
+  // stale-chunk list is read first; a failed read fails the save
+  // before anything is written.
+  const chunksColl = fileChunksCollRef(db, cleanUid, safeSessionId);
+  const newChunkIds = new Set(chunksToWrite.map((c) => `chunk_${String(c.chunkIndex)}`));
+  const existingChunks = await withTimeout(chunksColl.get());
+  const staleChunkDocs = existingChunks.docs.filter((d) => !newChunkIds.has(d.id));
+  if (1 + chunksToWrite.length + staleChunkDocs.length > FIRESTORE_BATCH_LIMIT) {
+    throw new Error('Project is too large to save to the cloud in one write.');
+  }
+  const batch = db.batch();
+  batch.set(docRef, cleanPayload, { merge: true });
+  for (const chunk of chunksToWrite) {
+    batch.set(chunksColl.doc(`chunk_${String(chunk.chunkIndex)}`), chunk);
+  }
+  for (const stale of staleChunkDocs) {
+    batch.delete(stale.ref);
+  }
+  await withTimeout(batch.commit());
 
   return { success: true, id: safeSessionId, updatedAt: payload.updatedAt as number };
 }
@@ -358,14 +429,19 @@ export async function deleteCloudSession(uid: string, sessionId: string): Promis
       if (d && d.ownerUid === cleanUid) {
         // Delete chunk subcollection docs
         try {
-          const chunks = await fileChunksCollRef(db, cleanUid, safeSessionId).get();
+          // S07-M4: every Firestore call in this file carries a 4 s
+          // withTimeout — the delete path used to issue three calls
+          // with no timeout, so a hung Firestore stalled the DELETE
+          // request indefinitely (the try/catch only handles
+          // rejections, never a hang).
+          const chunks = await withTimeout(fileChunksCollRef(db, cleanUid, safeSessionId).get());
           for (const c of chunks.docs) {
-            await c.ref.delete();
+            await withTimeout(c.ref.delete());
           }
         } catch {
           /* ignore */
         }
-        await docRef.delete();
+        await withTimeout(docRef.delete());
       }
     }
     return true;

@@ -64,7 +64,7 @@ import { registerMcpConfigRoutes } from './server/mcp/configRoutes.ts';
 import { getMcpStatusSnapshot } from './server/mcp/index.ts';
 import { createVersion, listVersions, restoreVersion } from './server/agent/versions.ts';
 import { readLessons } from './server/agent/lessons.ts';
-import { ensureSessionAccess, ownerKeyForPairing, ownerMatches, getSessionOwner, isOwnerKey, newSessionId, filterGitStatusForOwner, filterGitDiffForOwner } from './server/agent/sessionOwnership.ts';
+import { ensureSessionAccess, ensureSessionOwnersReady, flushSessionOwnersToCloud, ownerKeyForPairing, ownerMatches, getSessionOwner, isOwnerKey, newSessionId, filterGitStatusForOwner, filterGitDiffForOwner } from './server/agent/sessionOwnership.ts';
 import { isSecretBasename, isArchiveExcludedBasename } from './server/agent/secretDenyList.ts';
 import { canonicalizePath, canonicalInside } from './server/agent/pathSafety.ts';
 import { createJob, listJobs, getJob, cancelJob, startJobWorker, type Job } from './server/agent/jobs.ts';
@@ -114,7 +114,7 @@ import { translateLivePage, normalizeTranslateLang } from './server/agent/liveTr
 import { registerLiveTabs } from './server/agent/liveKeepAlive.ts';
 import { searchWeb } from './server/agent/webSearch.ts';
 import { attachVoiceLive, closeAllVoiceLiveSessions, closeVoiceLiveSessionsForOwner, bindVoiceConversationId, VOICE_LIVE_MODELS } from './server/agent/voiceLive.ts';
-import { registerPairing, removePairing, revokePairing, listPairings, adoptOwnerPairing, isPairingRevoked, isOwnerPairing, getOwnerPairingIds } from './server/agent/pairingRegistry.ts';
+import { registerPairing, removePairing, revokePairing, listPairings, adoptOwnerPairing, isPairingRevoked, isOwnerPairing, getOwnerPairingIds, ensurePairingRegistryReady, flushPairingRegistryToCloud } from './server/agent/pairingRegistry.ts';
 import { attachLiveScreencast, closeLiveScreencastsForOwner, acquireLiveStreamSlot, releaseLiveStreamSlot } from './server/agent/liveScreencastProxy.ts';
 import { flushStoreSave } from './server/agent/nexusStore.ts';
 import { handleVoiceSpeak, TTS_MODELS } from './server/agent/voiceTts.ts';
@@ -844,18 +844,28 @@ export async function startServer() {
   // it) and force every legacy browser to re-pair once; until the app
   // adopts the header, that close risks locking the owner out, so it
   // stays open with this warning instead of a half-close.
-  app.use('/api', (req, res, next) => {
+  // S07-H1: lazily hydrate the pairing + session-owner registries
+  // before ANY /api route reads them (the sync isPairingRevoked /
+  // ensureSessionAccess / isOwnerRequest gates below serve from the
+  // cache). Boot hydrates with a 15 s race; without this, a slow boot
+  // hydrate transiently serves an empty registry — a revoked pairing
+  // slips past this gate and a first-use claim can hand a stranger's
+  // session to the legacy owner. A no-op once hydrated (or with no
+  // cloud mirror), the same lazy-retry shape as the cookie routes.
+  app.use('/api', toAsyncHandler(async (req, res, next) => {
     const url = req.originalUrl || '';
     if (url.startsWith('/api/auth/') || url === '/api/health' || url.startsWith('/api/health?')) {
       next();
       return;
     }
+    await ensurePairingRegistryReady();
+    await ensureSessionOwnersReady();
     if (isPairingRevoked(resolvePairingId(req))) {
       res.status(403).json({ success: false, error: 'This browser pairing was revoked by the owner. Pair again to continue.' });
       return;
     }
     next();
-  });
+  }));
 
   // Pair / unpair the browser (SERVER LOCK REMOVED 2026-12-05, user
   // order: the token check below can no longer succeed — the server
@@ -892,7 +902,7 @@ export async function startServer() {
     entry.count += 1;
     return entry.count <= PAIR_THROTTLE_MAX;
   }
-  app.post('/api/auth/pair', (req, res) => {
+  app.post('/api/auth/pair', toAsyncHandler(async (req, res) => {
     if (!pairAttemptAllowed(req)) {
       return res.status(429).json({ success: false, error: 'Too many pairing attempts — please wait a few minutes and try again.' });
     }
@@ -901,6 +911,10 @@ export async function startServer() {
       return res.status(401).json({ success: false, error: 'Wrong token.', code: SERVER_AUTH_REQUIRED_CODE });
     }
     setServerAuthCookie(res);
+    // S07-H1: hydrate before any registry read — registerPairing is
+    // first-pair-wins, so pairing against a still-empty registry after
+    // a slow boot hydrate would hand owner powers to a stranger.
+    await ensurePairingRegistryReady();
     // S18-M4 (R1): a revoked pairing id must never be revived by
     // re-pairing — clear the cookie first so a fresh id is minted.
     if (isPairingRevoked(resolvePairingId(req))) clearPairingIdCookie(res);
@@ -910,6 +924,9 @@ export async function startServer() {
     // S18-M4 (R1): record the pairing server-side so the owner can list
     // and revoke it (best-effort — pairing must never fail on registry IO).
     try { registerPairing(pairingId); } catch { /* registry write failed — pairing still succeeds */ }
+    // S07-H1: wait for the cloud write to land (bounded 10 s inside
+    // flush) so a redeploy right after pairing cannot lose the record.
+    await flushPairingRegistryToCloud();
     // R4 S01 F8: return the id as well as setting the cookie — a
     // Bearer-only client (no cookie jar) stores it and presents it in
     // the x-nexus-pairing header on later calls, so it can hold owner
@@ -920,7 +937,7 @@ export async function startServer() {
     // button promise owner powers a second browser never got. isOwner is
     // read after registration, so it reflects the first-pair-wins rule.
     res.json({ success: true, pairingId, isOwner: isOwnerPairing(pairingId) });
-  });
+  }));
   // R4 S05 H1: this browser's own pairing id + owner state, so the UI
   // can tell whether it is an owner and tag itself in the pairings list.
   // Reveals only the caller's own id (already in its cookie) — never
@@ -934,48 +951,66 @@ export async function startServer() {
   // nor Google sign-in is configured. Mints the same-origin nexus_pair_id
   // cookie required by WS routes (/api/voice/live) and claims owner on first
   // local visit when no owner pairing exists yet.
-  app.post('/api/auth/local-session', (req, res) => {
+  app.post('/api/auth/local-session', toAsyncHandler(async (req, res) => {
     if (getServerAuthToken() !== null || isGoogleSignInConfigured()) {
       return res.status(403).json({
         success: false,
         error: 'Local session bootstrap is disabled when server auth or Google sign-in is configured.',
       });
     }
+    // S07-H1: hydrate before any registry read — the owner-claim below
+    // is first-pair-wins on an empty registry after a slow boot hydrate.
+    await ensurePairingRegistryReady();
     if (isPairingRevoked(resolvePairingId(req))) clearPairingIdCookie(res);
     const pairingId = setPairingIdCookie(req, res);
     try {
       if (getOwnerPairingIds().length === 0) registerPairing(pairingId);
     } catch { /* registry write failed — session cookie still set */ }
+    // S07-H1: wait for the cloud write to land (bounded 10 s inside
+    // flush) so a redeploy right after bootstrap cannot lose the record.
+    await flushPairingRegistryToCloud();
     res.json({ success: true, pairingId, isOwner: isOwnerPairing(pairingId) });
-  });
-  app.post('/api/auth/unpair', (req, res) => {
+  }));
+  app.post('/api/auth/unpair', toAsyncHandler(async (req, res) => {
     // S18-M4 (R1): unpair deletes the pairing's registry record — the id
     // no longer selects its slots if the cookie is ever replayed. (Its
     // chats/projects stay owned by the id; re-pairing mints a fresh one.)
+    // S07-H1: hydrate first so the removal targets the hydrated state,
+    // then flush so the deletion reaches the cloud (bounded 10 s).
+    await ensurePairingRegistryReady();
     try { removePairing(resolvePairingId(req) || ''); } catch { /* registry write failed — unpair still succeeds */ }
+    await flushPairingRegistryToCloud();
     clearServerAuthCookie(res);
     clearPairingIdCookie(res);
     res.json({ success: true });
-  });
+  }));
   // S18-M4 (R1): pairing registry for the owner — a second pairing
   // must never learn or revoke other pairings' ids. R3 S01 C-1/M-6:
   // owner-only means a recorded owner pairing, not "no pairing
   // cookie": a cookie-less caller is never the owner, and the owner's
   // own second browser (paired after Feature B) passes once it is an
   // owner pairing (first-pair-wins, or adopted below).
-  app.get('/api/auth/pairings', (req, res) => {
+  app.get('/api/auth/pairings', toAsyncHandler(async (req, res) => {
+    // S07-H1: hydrate before the owner gate + list read — an
+    // unhydrated registry 403s the real owner and lists nothing.
+    await ensurePairingRegistryReady();
     if (!isOwnerRequest(req)) {
       return res.status(403).json({ error: 'Pairing management belongs to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
     }
     res.json({ pairings: listPairings() });
-  });
+  }));
   app.post('/api/auth/pairings/:id/revoke', toAsyncHandler(async (req, res) => {
+    // S07-H1: hydrate before the owner gate + revoke — revoking
+    // against a still-empty registry 404s a real pairing, and the
+    // flush below makes the revocation durable in the cloud.
+    await ensurePairingRegistryReady();
     if (!isOwnerRequest(req)) {
       return res.status(403).json({ error: 'Pairing management belongs to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
     }
     const id = strVal(req.params.id);
     if (!id) return res.status(400).json({ error: 'pairing id is required' });
     if (!revokePairing(id)) return res.status(404).json({ error: 'Pairing not found or already revoked.' });
+    await flushPairingRegistryToCloud();
     // R2 L-4: revoking must also drop the pairing's live sessions — a
     // revoked browser's open voice call / screencast stream would
     // otherwise keep running after the revoke. Best-effort: the
@@ -1000,15 +1035,19 @@ export async function startServer() {
   // second browser/phone pairs (getting its own id) and the owner
   // promotes it from an already-owner browser, so Verify/Lint/Install
   // and the other owner-only routes stop 403ing it. Owner-only.
-  app.post('/api/auth/pairings/:id/adopt-owner', (req, res) => {
+  app.post('/api/auth/pairings/:id/adopt-owner', toAsyncHandler(async (req, res) => {
+    // S07-H1: hydrate before the owner gate + adopt — adopting against
+    // a still-empty registry 404s a real pairing; flush afterwards.
+    await ensurePairingRegistryReady();
     if (!isOwnerRequest(req)) {
       return res.status(403).json({ error: 'Pairing management belongs to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
     }
     const id = strVal(req.params.id);
     if (!id) return res.status(400).json({ error: 'pairing id is required' });
     if (!adoptOwnerPairing(id)) return res.status(404).json({ error: 'Pairing not found or already revoked.' });
+    await flushPairingRegistryToCloud();
     res.json({ success: true, pairings: listPairings() });
-  });
+  }));
 
   // MERGE: the embedded FreeLLMAPI-compatible router on this same service
   // (POST /v1/chat/completions, GET /v1/models, GET /v1/router/status).
@@ -1104,7 +1143,7 @@ export async function startServer() {
   // Sessions with no record but stored data belong to the legacy owner
   // (same rule as the download route); a bare /projects request has no
   // segment and passes through to the fallback handler.
-  app.use('/projects', (req, res, next) => {
+  app.use('/projects', toAsyncHandler(async (req, res, next) => {
     const segment = (req.path || '').split('/').filter(Boolean)[0];
     if (!segment) {
       next();
@@ -1113,12 +1152,18 @@ export async function startServer() {
     // R3 S01 C-1: an owner pairing may fetch legacy-owned sessions
     // (its pre-Feature-B projects); any other pairing may only fetch
     // its own.
+    // S07-H1: hydrate the session-owner registry first — getSessionOwner
+    // serves from the cache, so after a slow boot hydrate a stored
+    // session owned by another pairing reads as unclaimed ('legacy')
+    // here: an owner pairing could fetch it, while its real owner is
+    // 403d from its own files until the late hydrate lands.
+    await ensureSessionOwnersReady();
     if (!ownerMatches(getSessionOwner(segment) ?? 'legacy', ownerKeyForPairing(resolvePairingId(req)))) {
       res.status(403).send('Access denied');
       return;
     }
     next();
-  });
+  }));
 
   // Serve generated projects statically with PWA headers and fallback
   app.use('/projects', express.static(path.join(process.cwd(), 'projects'), {
@@ -3260,6 +3305,10 @@ export async function startServer() {
       await fs.mkdir(projectDir, { recursive: true });
       if (!existingOwner) {
         claimSession(rawId, callerOwner);
+        // S07-H1: wait for the cloud write to land (bounded 10 s
+        // inside flush) so a redeploy right after the claim cannot
+        // lose the session-owner record.
+        await flushSessionOwnersToCloud();
       }
 
       let restoredCount = 0;
@@ -4459,8 +4508,16 @@ service cloud.firestore {
       // revoke/adopt both 404. This sign-in route is the only live
       // registration path (POST /api/auth/pair can never succeed since
       // the lock removal).
+      // S07-H1: hydrate before the owner-exists check — on a slow
+      // boot hydrate the registry reads empty, which would both skip a
+      // legitimate registration and (for an admin) register against a
+      // stale-empty state. Flush afterwards so the record is durable.
+      await ensurePairingRegistryReady();
       try {
-        if (getOwnerPairingIds().length > 0 || identity.role === 'admin') registerPairing(pairingId);
+        if (getOwnerPairingIds().length > 0 || identity.role === 'admin') {
+          registerPairing(pairingId);
+          await flushPairingRegistryToCloud();
+        }
       } catch { /* registry write failed — sign-in still succeeds */ }
       res.json({ success: true, uid: identity.uid, email: identity.email, name: identity.name ?? null, picture: identity.picture ?? null, role: identity.role });
     } catch (err: unknown) { res.status(400).json({ success: false, error: errMsg(err) }); }
@@ -6367,8 +6424,9 @@ service cloud.firestore {
   // Firestore BEFORE listen() — after a redeploy the first request
   // must see the Firestore records, not a wiped data/ dir. Bounded
   // (15 s) and never throws: a Firestore outage degrades to the
-  // file fallback for this boot, and the cookie routes / live routes
-  // retry the hydrate lazily on first touch.
+  // file fallback for this boot, and the cookie routes / live routes /
+  // pairing routes / /api middleware / /projects middleware retry the
+  // hydrate lazily on first touch (S07-H1).
   await initDurableRegistries();
 
   // Slice B: install the Firestore mirror for turn checkpoints, so a

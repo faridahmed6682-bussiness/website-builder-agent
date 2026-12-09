@@ -106,6 +106,7 @@ export function setSessionOwnersFileForTests(filePath: string | null): void {
   ownersHydrated = false;
   ownersHydratePromise = null;
   ownersLastHydrateAttemptMs = 0;
+  ownersWriteSeq = 0;
 }
 
 function ownersFilePath(): string {
@@ -119,10 +120,19 @@ let ownersCache: Record<string, OwnerRecord> | null = null;
 // undefined = no mirror installed yet, null = explicit no-cloud.
 let ownersMirror: CloudMirror<SessionOwnersSnapshot> | null | undefined = undefined;
 let ownersHydrated = false;
-let ownersHydratePromise: Promise<void> | null = null;
+let ownersHydratePromise: Promise<{ settled: boolean; fromCloud: boolean }> | null = null;
 let ownersLastHydrateAttemptMs = 0;
 let pendingOwnersCloudSave: Promise<void> | null = null;
-const OWNERS_HYDRATE_RETRY_MS = 60_000;
+/** S07-H1: counts local registry writes (claim/prune). A hydrate that
+ * started before a write landed must never clobber that write with a
+ * stale whole-document cloud snapshot — see
+ * hydrateSessionOwnersFromCloud. */
+let ownersWriteSeq = 0;
+/** S07-H1: an unsettled hydrate attempt (neither side had a record)
+ * retries after this, not after a minute — the old 60 s throttle let
+ * ensure*Ready return "ready" for a full minute without having
+ * ensured anything. */
+const OWNERS_HYDRATE_RETRY_MS = 5_000;
 
 /** Install the cloud mirror (production: initDurableRegistries at
  * boot; tests: an in-memory fake). Pass null for explicit no-cloud. */
@@ -131,6 +141,7 @@ export function setSessionOwnersMirror(mirror: CloudMirror<SessionOwnersSnapshot
   ownersHydrated = false;
   ownersHydratePromise = null;
   ownersLastHydrateAttemptMs = 0;
+  ownersWriteSeq = 0;
 }
 /** Test-only alias with the ForTests naming used by the other setters. */
 export function setSessionOwnersMirrorForTests(mirror: CloudMirror<SessionOwnersSnapshot> | null): void {
@@ -183,13 +194,42 @@ function writeOwnersFile(snapshot: SessionOwnersSnapshot): void {
  * newer file is pushed UP to the cloud at once). Returns true when
  * the merge decision is final; false when neither side had a record
  * (retry later). Never throws. Returns whether the merge settled and
- * whether a cloud record supplied the registry. */
-export async function hydrateSessionOwnersFromCloud(): Promise<{ settled: boolean; fromCloud: boolean }> {
+ * whether a cloud record supplied the registry.
+ *
+ * S07-H1: concurrent hydrates share one in-flight attempt, and a
+ * hydrate that finds local writes landed while the cloud read was in
+ * flight MERGES instead of overwriting: the live cache (which holds
+ * the in-boot claims) wins for ids present locally, cloud-only ids
+ * are adopted, and the merged state is pushed up. A slow boot hydrate
+ * can therefore no longer clobber a session claim written in the
+ * window. */
+export function hydrateSessionOwnersFromCloud(): Promise<{ settled: boolean; fromCloud: boolean }> {
+  if (ownersHydratePromise) return ownersHydratePromise;
+  const attempt = runSessionOwnersHydrate()
+    .catch(() => ({ settled: false, fromCloud: false }));
+  ownersHydratePromise = attempt;
+  void attempt.then((result) => {
+    if (ownersHydratePromise === attempt) ownersHydratePromise = null;
+    // A settled attempt — including one boot started directly, not via
+    // ensureSessionOwnersReady — marks the registry ready, so the
+    // first request does not re-read the cloud for nothing.
+    if (result.settled) ownersHydrated = true;
+    // An unsettled attempt (neither side had a record) may retry
+    // after OWNERS_HYDRATE_RETRY_MS — including one boot started,
+    // so a down Firestore is not re-read on every request.
+    if (!result.settled) ownersLastHydrateAttemptMs = Date.now();
+  });
+  return attempt;
+}
+
+async function runSessionOwnersHydrate(): Promise<{ settled: boolean; fromCloud: boolean }> {
   const mirror = ownersMirror;
   if (!mirror) {
     loadOwners();
     return { settled: true, fromCloud: false };
   }
+  // S07-H1: snapshot the write counter before the (slow) cloud read.
+  const writeSeqAtStart = ownersWriteSeq;
   const file = readOwnersFileSnapshot();
   let cloud: { updatedAtMs: number; data: SessionOwnersSnapshot } | null = null;
   try {
@@ -197,18 +237,46 @@ export async function hydrateSessionOwnersFromCloud(): Promise<{ settled: boolea
   } catch {
     cloud = null;
   }
+  if (ownersWriteSeq !== writeSeqAtStart) {
+    // Local writes landed while the cloud read was in flight: never
+    // overwrite them with the stale whole-document snapshot. Merge
+    // cloud-only ids into the live cache (the file already holds the
+    // local writes) and push the merged state up, best-effort.
+    const live = loadOwners();
+    if (cloud) {
+      let added = false;
+      for (const [id, rec] of Object.entries(cloud.data)) {
+        if (!Object.prototype.hasOwnProperty.call(live, id)) {
+          live[id] = rec;
+          added = true;
+        }
+      }
+      if (added) {
+        try {
+          writeOwnersFile(live);
+        } catch {
+          /* S07-L1: a failed file write must not break the hydrate */
+        }
+      }
+      queueOwnersCloudSave(live, Date.now());
+    }
+    return { settled: true, fromCloud: cloud !== null };
+  }
   if (cloud && (!file || cloud.updatedAtMs >= file.mtimeMs)) {
     ownersCache = cloud.data;
-    writeOwnersFile(cloud.data);
+    try {
+      writeOwnersFile(cloud.data);
+    } catch {
+      /* S07-L1: "Never throws" — a disk failure here used to escape */
+    }
     return { settled: true, fromCloud: true };
   }
   if (file) {
     ownersCache = file.owners;
-    try {
-      await mirror.save(file.owners, file.mtimeMs);
-    } catch {
-      /* adopt on the next hydrate — the file still holds it */
-    }
+    // S07-M1: push the newer file up through the serial save chain,
+    // not a direct mirror.save — a direct write could complete after
+    // a newer chained save and regress the cloud document.
+    queueOwnersCloudSave(file.owners, file.mtimeMs);
     return { settled: true, fromCloud: false };
   }
   ownersCache = {};
@@ -216,25 +284,21 @@ export async function hydrateSessionOwnersFromCloud(): Promise<{ settled: boolea
 }
 
 /** Make sure the registry has been hydrated from the cloud (once per
- * process once the merge settles; an unsettled attempt retries at
- * most once a minute). Awaited at boot before listen(); the sync
- * accessors below serve from the cache after that. No-op when there
+ * process once the merge settles; an unsettled attempt retries after
+ * OWNERS_HYDRATE_RETRY_MS). Awaited at boot before listen() and
+ * lazily on first touch by the /api middleware (S07-H1: the sync
+ * accessors below serve from the cache, so without this a slow boot
+ * hydrate transiently serves an empty registry). No-op when there
  * is no mirror. */
 export async function ensureSessionOwnersReady(): Promise<void> {
   if (ownersHydrated || !ownersMirror) return;
-  if (ownersHydratePromise) {
-    await ownersHydratePromise;
-    return;
+  if (!ownersHydratePromise) {
+    if (Date.now() - ownersLastHydrateAttemptMs < OWNERS_HYDRATE_RETRY_MS) return;
+    ownersLastHydrateAttemptMs = Date.now();
+    ownersHydratePromise = hydrateSessionOwnersFromCloud();
   }
-  if (Date.now() - ownersLastHydrateAttemptMs < OWNERS_HYDRATE_RETRY_MS) return;
-  ownersLastHydrateAttemptMs = Date.now();
-  ownersHydratePromise = hydrateSessionOwnersFromCloud()
-    .catch(() => ({ settled: false, fromCloud: false }))
-    .then(({ settled }) => {
-      if (settled) ownersHydrated = true;
-    });
-  await ownersHydratePromise;
-  ownersHydratePromise = null;
+  const { settled } = await ownersHydratePromise;
+  if (settled) ownersHydrated = true;
 }
 
 /** Await the latest cloud write kicked off by a claim/prune (the file
@@ -252,11 +316,16 @@ export async function flushSessionOwnersToCloud(): Promise<void> {
 /** R3 MEMORY L4: the registry had no cap, no TTL, and the whole file
  * was re-serialised on every claim — one record per session ever
  * claimed, ~100 B each, forever. 5000 records ≈ 500 KB of JSON, which
- * parses in milliseconds at boot; past that the oldest records are
- * evicted on claim (records for sessions with no stored data left go
- * first — a session whose chat/project was deleted needs no record —
- * then oldest overall). A pruned record is re-derivable: the session
- * is unclaimed on next use and first-use claims it again. */
+ * parses in milliseconds at boot; past that the oldest records for
+ * sessions with no stored data left are evicted on claim (a session
+ * whose chat/project was deleted needs no record). S07-M2: records
+ * for sessions WITH stored data are NEVER evicted — evicting one
+ * flips the session to legacy ownership irreversibly (claimSession
+ * refuses sessions with stored data), so when every record has data
+ * the cap is a soft bound and the registry stays over it until a
+ * session's data is deleted. A pruned no-data record is re-derivable:
+ * the session is unclaimed on next use and first-use claims it
+ * again. */
 export const SESSION_OWNERS_MAX_RECORDS = 5000;
 
 // Test-only override for the cap (a test cannot claim 5000 sessions
@@ -273,10 +342,23 @@ export function sessionOwnerRecordCount(): number {
 }
 
 /** Evict records down to `maxRecords` (default SESSION_OWNERS_MAX_
- * RECORDS), oldest first, preferring records whose session has no
- * stored data left. Returns how many were evicted. Called on every
- * claim; the file is rewritten only when something was evicted. */
-export function pruneSessionOwners(maxRecords: number = maxRecordsOverride ?? SESSION_OWNERS_MAX_RECORDS): number {
+ * RECORDS), oldest first, among records whose session has no stored
+ * data left. `exemptId` (the session a claim just inserted) is never
+ * evicted by its own claim's prune. Returns how many were evicted.
+ * Called on every claim; the file is rewritten only when something
+ * was evicted. S07-M2: the old Pass 2 evicted oldest overall
+ * INCLUDING sessions with stored data — and its comment claimed the
+ * record "is re-created by first-use claim", which is false for
+ * exactly those sessions (claimSession refuses sessions with stored
+ * data), so each eviction permanently transferred the session to the
+ * legacy owner; and at the cap with every record holding data, Pass 1
+ * evicted the just-claimed record itself, silently voiding the claim.
+ * Both are gone: only no-data records are evicted, and the cap is
+ * soft when every record holds data. */
+export function pruneSessionOwners(
+  maxRecords: number = maxRecordsOverride ?? SESSION_OWNERS_MAX_RECORDS,
+  exemptId?: string,
+): number {
   const owners = loadOwners();
   const ids = Object.keys(owners);
   if (ids.length <= maxRecords) return 0;
@@ -293,19 +375,12 @@ export function pruneSessionOwners(maxRecords: number = maxRecordsOverride ?? SE
   const doomed = new Set<string>();
   let evicted = 0;
   const excess = ids.length - maxRecords;
-  // Pass 1: records for sessions with no stored data left.
+  // Only records for sessions with no stored data left, oldest first
+  // — never the just-claimed id, never a has-data record (see header).
   for (const rec of withAge) {
     if (evicted >= excess) break;
+    if (rec.id === exemptId) continue;
     if (!rec.hasData) {
-      doomed.add(rec.id);
-      evicted++;
-    }
-  }
-  // Pass 2: still over — oldest overall (a live session's record is
-  // re-created by first-use claim if it is ever needed again).
-  for (const rec of withAge) {
-    if (evicted >= excess) break;
-    if (!doomed.has(rec.id)) {
       doomed.add(rec.id);
       evicted++;
     }
@@ -341,12 +416,29 @@ function loadOwners(): Record<string, OwnerRecord> {
 // flushSessionOwnersToCloud()).
 function saveOwners(): void {
   const snapshot = ownersCache || {};
+  ownersWriteSeq += 1;
   writeOwnersFile(snapshot);
-  if (ownersMirror) {
-    pendingOwnersCloudSave = ownersMirror
-      .save(JSON.parse(JSON.stringify(snapshot)) as SessionOwnersSnapshot, Date.now())
-      .catch(() => undefined);
-  }
+  // S07-M1: saves are CHAINED through pendingOwnersCloudSave, so a
+  // slow earlier save can never complete after a newer one and
+  // overwrite it in Firestore (whole-document replace is
+  // last-write-wins by completion order) — a claim followed by a
+  // newer claim used to be able to lose the newer one after a
+  // redeploy.
+  queueOwnersCloudSave(snapshot, Date.now());
+}
+
+/** S07-M1: append one cloud save to the serial chain. The snapshot is
+ * deep-copied at queue time (with its timestamp), so each save writes
+ * exactly the state of its own call, in call order. */
+function queueOwnersCloudSave(snapshot: SessionOwnersSnapshot, updatedAtMs: number): void {
+  const mirror = ownersMirror;
+  if (!mirror) return;
+  const copy = JSON.parse(JSON.stringify(snapshot)) as SessionOwnersSnapshot;
+  const prev = pendingOwnersCloudSave ?? Promise.resolve();
+  pendingOwnersCloudSave = prev
+    .catch(() => undefined)
+    .then(() => mirror.save(copy, updatedAtMs))
+    .catch(() => undefined);
 }
 
 /** Reset the in-memory registry (tests only — the file is untouched).
@@ -357,6 +449,7 @@ export function resetSessionOwnershipForTests(): void {
   ownersHydrated = false;
   ownersHydratePromise = null;
   ownersLastHydrateAttemptMs = 0;
+  ownersWriteSeq = 0;
 }
 
 function sessionHasStoredData(sessionId: string): boolean {
@@ -412,7 +505,8 @@ export function claimSession(sessionId: string, ownerKey: string): void {
   // R3 MEMORY L4: keep the registry bounded. pruneSessionOwners saves
   // the file itself when it evicts anything, so the plain save below
   // runs only when nothing was pruned — one whole-file write per claim.
-  if (pruneSessionOwners() === 0) saveOwners();
+  // S07-M2: the just-claimed id is exempt from its own prune.
+  if (pruneSessionOwners(undefined, id) === 0) saveOwners();
 }
 
 /**
@@ -525,22 +619,26 @@ export function filterGitDiffForOwner(diff: string, ownerKey: string): string {
   const lines = text.split('\n');
   const kept: string[] = [];
   let section: string[] = [];
-  let sectionPath: string | null = null;
+  let sectionPaths: string[] | null = null;
   let sectionKnown = false;
   const flush = (): void => {
     if (section.length === 0) return;
-    if (sectionKnown && sectionPath !== null && isGitPathVisibleToOwner(sectionPath, ownerKey)) {
+    // S07-L2: a section is kept only when EVERY path it touches is
+    // visible to the caller — for a rename that is both the old and
+    // the new path, so a foreign file renamed into an owned path can
+    // no longer leak its old content through the new path.
+    if (sectionKnown && sectionPaths !== null && sectionPaths.every((p) => isGitPathVisibleToOwner(p, ownerKey))) {
       kept.push(...section);
     }
     section = [];
-    sectionPath = null;
+    sectionPaths = null;
     sectionKnown = false;
   };
   for (const line of lines) {
     if (headerRe.test(line)) {
       flush();
       sectionKnown = true;
-      sectionPath = gitDiffSectionPath(line);
+      sectionPaths = gitDiffSectionPaths(line);
     }
     section.push(line);
   }
@@ -548,11 +646,15 @@ export function filterGitDiffForOwner(diff: string, ownerKey: string): string {
   return kept.join('\n').replace(/\n{3,}/g, '\n\n').trim();
 }
 
-/** Workspace-relative path of one `git diff` section header, or null when
- * the header does not parse (caller drops the section). Handles
+/** Workspace-relative paths of one `git diff` section header, or null
+ * when the header does not parse (caller drops the section). Handles
  * `diff --git a/<path> b/<path>` (a/ or b/ may be /dev/null) and
- * `diff --cc <path>`, with git's C-style quoting of paths with spaces. */
-function gitDiffSectionPath(header: string): string | null {
+ * `diff --cc <path>`, with git's C-style quoting of paths with spaces.
+ * S07-L2: for a rename BOTH sides are returned — the old path and the
+ * new path — so the caller can require both to be visible; the old
+ * code returned the new path only, leaking a foreign file's content
+ * across a rename into an owned path. */
+function gitDiffSectionPaths(header: string): string[] | null {
   const unquote = (s: string): string => {
     const t = s.trim();
     if (t.length >= 2 && t.startsWith('"') && t.endsWith('"')) {
@@ -560,18 +662,21 @@ function gitDiffSectionPath(header: string): string | null {
     }
     return t;
   };
+  const strip = (p: string): string | null => {
+    const stripped = p.replace(/^[ab]\//, '');
+    return stripped === 'dev/null' || stripped === '' ? null : stripped;
+  };
   const git = header.match(/^diff --git\s+(\S+)\s+(\S+)\s*$/);
   if (git) {
-    const a = unquote(git[1]);
-    const b = unquote(git[2]);
-    const pick = b !== 'b/dev/null' && b !== '/dev/null' ? b : a;
-    const stripped = pick.replace(/^[ab]\//, '');
-    return stripped === 'dev/null' || stripped === '' ? null : stripped;
+    const a = strip(unquote(git[1]));
+    const b = strip(unquote(git[2]));
+    const paths = [a, b].filter((p): p is string => p !== null);
+    return paths.length > 0 ? paths : null;
   }
   const cc = header.match(/^diff --cc\s+(\S+)\s*$/);
   if (cc) {
     const p = unquote(cc[1]);
-    return p === '' ? null : p;
+    return p === '' ? null : [p];
   }
   return null;
 }
