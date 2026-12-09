@@ -559,6 +559,12 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
     void loadCheckpointHistory(currentSessionId);
   }, [activeCoderTab, currentSessionId, loadVersions, loadCheckpointHistory]);
   const [projectFiles, setProjectFiles] = useState<ProjectFilesPayload | null>(null);
+  // M5 (slice 26): restore-to-disk failure message — loadProjectFiles used
+  // to claim in-memory files were on disk while the restore POST failed
+  // silently. Plus a per-session guard so a failed restore is attempted
+  // once per visit instead of re-POSTing on every loadProjectFiles poll.
+  const [projectFilesRestoreError, setProjectFilesRestoreError] = useState<string | null>(null);
+  const restoreAttemptedSessionRef = useRef<string | null>(null);
   const [sandpackRuntimeError, setSandpackRuntimeError] = useState(false);
   const [sandpackShowCode, setSandpackShowCode] = useState(false);
   const [previewEngineOverride, setPreviewEngineOverride] = useState<'auto' | 'sandpack' | 'html'>('auto');
@@ -614,29 +620,71 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
         };
         setProjectFiles(nextPf);
         onProjectFilesChange?.(nextPf);
+        setProjectFilesRestoreError(null);
       } else {
         // Disk files missing (e.g. Render container restart / disk wipe).
-        // If we have persisted initialProjectFiles with real code, restore them to disk!
-        if (initialProjectFiles?.exists && Object.keys(initialProjectFiles.files || {}).length > 0) {
-          setProjectFiles(initialProjectFiles);
-          fetch(`/api/projects/${encodeURIComponent(sessionId)}/restore-files`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              files: initialProjectFiles.files,
-              generatedHtml: currentSessionHtml || undefined,
-            }),
-          }).catch(() => {});
-        } else if (currentSessionHtml) {
-          fetch(`/api/projects/${encodeURIComponent(sessionId)}/restore-files`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
+        // Restore the persisted files to disk and only claim them once
+        // the server confirms. M5 (slice 26): the old code set the
+        // in-memory files as the project state and fired the restore
+        // POST fire-and-forget (.catch(() => {})), so a failed restore
+        // left preview/artifacts/download presenting files that were
+        // not on disk. One attempt per session visit — loadProjectFiles
+        // is polled, so without the guard a failed restore would
+        // re-POST forever.
+        if (restoreAttemptedSessionRef.current !== sessionId) {
+          restoreAttemptedSessionRef.current = sessionId;
+          const hasPersistedFiles = initialProjectFiles?.exists && Object.keys(initialProjectFiles.files || {}).length > 0;
+          const restoreBody = hasPersistedFiles
+            ? { files: initialProjectFiles.files, generatedHtml: currentSessionHtml || undefined }
+            : currentSessionHtml
+              ? { files: {}, generatedHtml: currentSessionHtml }
+              : null;
+          if (restoreBody) {
+            let restored = false;
+            try {
+              const restoreRes = await fetch(`/api/projects/${encodeURIComponent(sessionId)}/restore-files`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(restoreBody),
+              });
+              restored = restoreRes.ok;
+            } catch {
+              restored = false;
+            }
+            // CLI-M1: ignore a slow restore that resolves after a session switch.
+            if (sessionId !== currentSessionIdRef.current) return;
+            if (restored) {
+              setProjectFilesRestoreError(null);
+              if (hasPersistedFiles) {
+                setProjectFiles(initialProjectFiles);
+                onProjectFilesChange?.(initialProjectFiles);
+              } else {
+                // Restored from generatedHtml only — re-read disk so the
+                // UI shows what actually landed (exists branch above).
+                void loadProjectFiles(sessionId);
+              }
+            } else {
+              setProjectFilesRestoreError('Project files could not be restored to the server — preview and download may be missing files. Ask Nexus to rebuild, or reload and retry.');
+              setProjectFiles({
+                exists: false,
+                isReactProject: false,
+                dependencies: {},
+                files: {},
+                filePaths: [],
+              });
+            }
+          } else {
+            setProjectFiles({
+              exists: false,
+              isReactProject: false,
+              dependencies: {},
               files: {},
-              generatedHtml: currentSessionHtml,
-            }),
-          }).catch(() => {});
+              filePaths: [],
+            });
+          }
         } else {
+          // Restore already tried (and failed) for this session visit —
+          // keep the honest empty state instead of re-POSTing on every poll.
           setProjectFiles({
             exists: false,
             isReactProject: false,
@@ -653,6 +701,13 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       }
     }
   }, [initialProjectFiles, currentSessionHtml, onProjectFilesChange]);
+
+  useEffect(() => {
+    // M5 (slice 26): a fresh visit to a session gets one fresh restore
+    // attempt — the guard is keyed per visit, not per session forever.
+    restoreAttemptedSessionRef.current = null;
+    setProjectFilesRestoreError(null);
+  }, [currentSessionId]);
 
   useEffect(() => {
     setPreviewEngineOverride('auto');
@@ -732,7 +787,9 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
     try {
       previewIframeRef.current?.contentWindow?.postMessage(
         { type: 'nexus-annotation-mode', enabled },
-        '*',
+        // L1 (slice 26): the preview iframe is same-origin — send to
+        // our origin, not '*'.
+        window.location.origin,
       );
     } catch { /* preview not mounted yet — iframe onLoad re-syncs */ }
   }, []);
@@ -844,6 +901,10 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
 
   useEffect(() => {
     const onMessage = (event: MessageEvent<unknown>) => {
+      // L1 (slice 26): only accept preview messages from our own origin —
+      // any other page/extension could otherwise inject a fake preview
+      // error (with its "Fix with Nexus" auto-prompt) or pre-fill chat.
+      if (event.origin !== window.location.origin) return;
       const data = event.data;
       if (!isRecord(data) || typeof data.type !== 'string') return;
       if (data.type === 'nexus-preview-error' && isPreviewErrorPayload(data.payload)) {
@@ -954,6 +1015,10 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   const handleSelectModelForTask = async (task: ModelTaskTab, modelId: string) => {
     if (task === 'voice' || task === 'tts') return;
     setModelPrefSaveError(null);
+    // M4 (slice 26): keep the previous prefs so a failed save can roll
+    // the optimistic choice back instead of showing a model the server
+    // never stored (the next refresh then reverted it silently).
+    const prevPrefs: Partial<Record<SelectableModelTask, string>> = taskModelPrefs;
     const nextPrefs: Partial<Record<SelectableModelTask, string>> = { ...taskModelPrefs };
     if (modelId === 'Default') {
       delete nextPrefs[task];
@@ -977,9 +1042,18 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       });
       const payload = await res.json().catch(() => null) as { preferences?: Partial<Record<SelectableModelTask, string>>; error?: string } | null;
       if (!res.ok) {
-        if (res.status === 400 && payload?.error) {
-          setModelPrefSaveError(payload.error);
-        }
+        // M4 (slice 26): only a 400 used to set an error — a 401/403/500
+        // (or a wake-up HTML page, payload === null) failed silently
+        // while the UI already showed the new model, which the next
+        // refresh then reverted with no explanation. Roll the optimistic
+        // preference back and say why.
+        setTaskModelPrefs(prevPrefs);
+        try {
+          localStorage.setItem('nexus_model_prefs_by_task', JSON.stringify(prevPrefs));
+        } catch { /* ignore storage errors */ }
+        setModelPrefSaveError(
+          payload?.error || `Could not save the model for ${task} (HTTP ${String(res.status)}) — the choice may revert on reload.`,
+        );
         return;
       }
       if (payload?.preferences && typeof payload.preferences === 'object') {
@@ -988,7 +1062,16 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
           localStorage.setItem('nexus_model_prefs_by_task', JSON.stringify(payload.preferences));
         } catch { /* ignore storage errors */ }
       }
-    } catch { /* keep local preference if offline */ }
+    } catch {
+      // M4: a network failure also leaves the server preference unsaved,
+      // so roll the optimistic choice back and warn instead of keeping
+      // a local-only preference that reverts on the next refresh.
+      setTaskModelPrefs(prevPrefs);
+      try {
+        localStorage.setItem('nexus_model_prefs_by_task', JSON.stringify(prevPrefs));
+      } catch { /* ignore storage errors */ }
+      setModelPrefSaveError('Could not reach the server to save the model preference — the choice may revert on reload.');
+    }
   };
   /** Coder engine options — a coder ENGINE, not a model: 'Chat' runs
    * the parallel coders on the coding chain; 'Antigravity' runs each
@@ -1223,14 +1306,17 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
         const prefix = `projects/${currentSessionId}/`;
         const rel = selectedArtifact.startsWith(prefix) ? selectedArtifact.slice(prefix.length) : selectedArtifact;
         const key = `/${rel.replace(/^\/+/, '')}`;
-        setProjectFiles((prev) => {
-          const base = prev ?? activePf;
-          if (!base) return base;
+        // L6 (slice 26): compute the next payload outside the updater
+        // and call the parent callback there — updaters must be pure
+        // (React may invoke them twice in StrictMode dev, firing the
+        // callback twice for one save).
+        const base = projectFiles ?? activePf;
+        if (base) {
           const nextFiles = { ...base.files, [key]: editedArtifactContent };
           const nextPf: ProjectFilesPayload = { ...base, files: nextFiles };
           onProjectFilesChange?.(nextPf);
-          return nextPf;
-        });
+          setProjectFiles(nextPf);
+        }
         void loadProjectFiles(currentSessionId);
       }
       // Remount the preview iframe so it re-renders the saved file.
@@ -2724,7 +2810,12 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                       // Blob URL fallback when disk files aren't present:
                       // scripts/styles inline still run as normal.
                       const blob = new Blob([currentSessionHtml], { type: 'text/html;charset=utf-8' });
-                      window.open(URL.createObjectURL(blob), '_blank');
+                      const blobUrl = URL.createObjectURL(blob);
+                      window.open(blobUrl, '_blank');
+                      // L2 (slice 26): revoke after the new tab has loaded —
+                      // the old code leaked the full HTML blob on every
+                      // click (LiveBrowserPanel revokes the same way, 60s).
+                      setTimeout(() => { URL.revokeObjectURL(blobUrl); }, 60000);
                     } else {
                       window.open(resolvedPreviewBase, '_blank');
                     }
@@ -2876,6 +2967,26 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                     <X className="w-3.5 h-3.5" />
                   </button>
                 </div>
+              </div>
+            )}
+
+            {/* M5 (slice 26): the disk restore failed — say so instead of
+                presenting in-memory files as if they were on disk. */}
+            {!isPreviewFullscreen && projectFilesRestoreError && (
+              <div className="bg-amber-500/10 border-b border-amber-500/30 px-4 py-2.5 flex items-center justify-between gap-3 flex-shrink-0">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <AlertTriangle className="w-4 h-4 text-amber-400 flex-shrink-0" />
+                  <p className="text-xs text-amber-200 leading-relaxed">{projectFilesRestoreError}</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => { setProjectFilesRestoreError(null); }}
+                  className="p-1.5 text-amber-300 hover:text-white rounded-md cursor-pointer flex-shrink-0"
+                  title="Dismiss"
+                  aria-label="Dismiss"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
               </div>
             )}
 
@@ -3078,14 +3189,14 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
               const prefix = `projects/${currentSessionId}/`;
               const rel = filePath.startsWith(prefix) ? filePath.slice(prefix.length) : filePath;
               const key = `/${rel.replace(/^\/+/, '')}`;
-              setProjectFiles((prev) => {
-                const base = prev ?? activePf;
-                if (!base) return base;
-                const nextFiles = { ...base.files, [key]: content };
-                const nextPf: ProjectFilesPayload = { ...base, files: nextFiles };
-                onProjectFilesChange?.(nextPf);
-                return nextPf;
-              });
+              // L6 (slice 26): same pure-updater fix as handleSaveArtifact
+              // — compute outside, call the parent callback, then set.
+              const base = projectFiles ?? activePf;
+              if (!base) return;
+              const nextFiles = { ...base.files, [key]: content };
+              const nextPf: ProjectFilesPayload = { ...base, files: nextFiles };
+              onProjectFilesChange?.(nextPf);
+              setProjectFiles(nextPf);
             }}
             onDownloadZip={handleDownloadZip}
             versions={versions}

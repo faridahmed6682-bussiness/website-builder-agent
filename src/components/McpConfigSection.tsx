@@ -128,7 +128,11 @@ export const McpConfigSection: React.FC<{ signedIn: boolean }> = ({ signedIn }) 
   const [servers, setServers] = useState<McpServerStatus[] | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [savingId, setSavingId] = useState<string | null>(null);
+  // M9 (slice 26): saving state is tracked PER server id. A single
+  // shared `savingId` could be cleared by a different server's save
+  // settling first, re-enabling a still-saving server's controls
+  // mid-flight and allowing a double-submit.
+  const [savingIds, setSavingIds] = useState<ReadonlySet<string>>(new Set());
   const [notice, setNotice] = useState<string | null>(null);
   const [githubLogin, setGithubLogin] = useState<string | null>(null);
   const [githubConnected, setGithubConnected] = useState<boolean | null>(null);
@@ -204,7 +208,7 @@ export const McpConfigSection: React.FC<{ signedIn: boolean }> = ({ signedIn }) 
   }, [signedIn]);
 
   const postConfig = async (serverId: string, payload: Record<string, unknown>): Promise<McpServerStatus | null> => {
-    setSavingId(serverId);
+    setSavingIds((prev) => { const next = new Set(prev); next.add(serverId); return next; });
     setNotice(null);
     setError(null);
     try {
@@ -229,7 +233,9 @@ export const McpConfigSection: React.FC<{ signedIn: boolean }> = ({ signedIn }) 
       setError(errorMessage(err));
       return null;
     } finally {
-      setSavingId(null);
+      // M9: clear only THIS server's id — another server's save may
+      // still be in flight.
+      setSavingIds((prev) => { const next = new Set(prev); next.delete(serverId); return next; });
     }
   };
 
@@ -349,12 +355,12 @@ export const McpConfigSection: React.FC<{ signedIn: boolean }> = ({ signedIn }) 
                   <button
                     type="button"
                     onClick={() => void handleToggle(server)}
-                    disabled={savingId === server.id}
+                    disabled={savingIds.has(server.id)}
                     className="p-1.5 text-slate-400 hover:text-white cursor-pointer shrink-0 disabled:opacity-50"
                     title={server.enabled ? 'Disable' : 'Enable'}
                     aria-label={server.enabled ? `Disable ${server.name}` : `Enable ${server.name}`}
                   >
-                    {savingId === server.id
+                    {savingIds.has(server.id)
                       ? <Loader2 className="w-5 h-5 animate-spin" />
                       : server.enabled
                         ? <ToggleRight className="w-5 h-5 text-emerald-400" />
@@ -405,10 +411,10 @@ export const McpConfigSection: React.FC<{ signedIn: boolean }> = ({ signedIn }) 
                         <button
                           type="button"
                           onClick={() => void handleSaveGithubRepos(server)}
-                          disabled={savingId === 'github'}
+                          disabled={savingIds.has('github')}
                           className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-lg font-semibold cursor-pointer shrink-0"
                         >
-                          {savingId === 'github' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : 'Save repos'}
+                          {savingIds.has('github') ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : 'Save repos'}
                         </button>
                       </div>
                     </div>
@@ -449,10 +455,10 @@ export const McpConfigSection: React.FC<{ signedIn: boolean }> = ({ signedIn }) 
                       <button
                         type="button"
                         onClick={() => void handleSaveCredentials(server)}
-                        disabled={savingId === server.id || !server.credentialFields.some(({ field }) => ((credentialDrafts[server.id] ?? {})[field] ?? '').trim())}
+                        disabled={savingIds.has(server.id) || !server.credentialFields.some(({ field }) => ((credentialDrafts[server.id] ?? {})[field] ?? '').trim())}
                         className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-lg font-semibold cursor-pointer"
                       >
-                        {savingId === server.id ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : `Save ${server.name} credentials`}
+                        {savingIds.has(server.id) ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : `Save ${server.name} credentials`}
                       </button>
                     </div>
                     {server.id === 'supabase' && (
@@ -461,7 +467,7 @@ export const McpConfigSection: React.FC<{ signedIn: boolean }> = ({ signedIn }) 
                           type="checkbox"
                           checked={supabaseWriteDraft ?? server.writeEnabled ?? false}
                           onChange={() => void handleToggleSupabaseWrites(server)}
-                          disabled={savingId === 'supabase'}
+                          disabled={savingIds.has('supabase')}
                           className="mt-0.5 accent-indigo-500"
                         />
                         <span>
@@ -476,7 +482,7 @@ export const McpConfigSection: React.FC<{ signedIn: boolean }> = ({ signedIn }) 
                           type="checkbox"
                           checked={stripeWriteDraft ?? server.writeEnabled ?? false}
                           onChange={() => void handleToggleStripeWrites(server)}
-                          disabled={savingId === 'stripe'}
+                          disabled={savingIds.has('stripe')}
                           className="mt-0.5 accent-indigo-500"
                         />
                         <span>
@@ -492,7 +498,7 @@ export const McpConfigSection: React.FC<{ signedIn: boolean }> = ({ signedIn }) 
                           type="checkbox"
                           checked={railwayWriteDraft ?? server.writeEnabled ?? false}
                           onChange={() => void handleToggleRailwayWrites(server)}
-                          disabled={savingId === 'railway'}
+                          disabled={savingIds.has('railway')}
                           className="mt-0.5 accent-indigo-500"
                         />
                         <span>

@@ -28,7 +28,7 @@ export const AskQuestionModal: React.FC<AskQuestionModalProps> = ({
   isSubmitting = false,
   submitError = null,
   onSubmit,
-  onSkip,
+  onSkip: onSkipProp,
 }) => {
   const [selectedMap, setSelectedMap] = useState<Record<number, string[] | undefined>>({});
   const [customMap, setCustomMap] = useState<Record<number, string | undefined>>({});
@@ -44,6 +44,16 @@ export const AskQuestionModal: React.FC<AskQuestionModalProps> = ({
       setNotes('');
     }
   }, [pendingQuestion]);
+
+  // L5 (slice 26): the local `onSkip` IS the guarded skip — it wraps the
+  // prop so EVERY skip path (Escape via the hook, backdrop, X, Skip
+  // button) is blocked while isSubmitting, exactly like the Skip button's
+  // `disabled`. A skip mid-submit used to double-submit or discard
+  // in-flight answers. Call sites keep the plain `onSkip` name.
+  const onSkip = () => {
+    if (isSubmitting) return;
+    onSkipProp();
+  };
 
   // R3 S05 F2: Escape-to-close (skips with defaults) + focus trap +
   // focus into the dialog on open + focus return on close, like the
@@ -74,11 +84,19 @@ export const AskQuestionModal: React.FC<AskQuestionModalProps> = ({
   const handleSubmit = (e: React.SyntheticEvent) => {
     e.preventDefault();
     const formatted: Record<string, string[]> = {};
+    // L4 (slice 26): answers are keyed by question TEXT, which the
+    // server hands back to the model — so the key must stay the text,
+    // not an index. But identical texts used to collapse into one key
+    // and silently drop the second answer: disambiguate repeats with
+    // a numbered suffix instead (first keeps the bare text).
+    const seen = new Map<string, number>();
     pendingQuestion.questions.forEach((q, idx) => {
       const chosen = [...(selectedMap[idx] || [])];
       const custom = (customMap[idx] || '').trim();
       if (custom) chosen.push(custom);
-      formatted[q.question] = chosen;
+      const count = (seen.get(q.question) ?? 0) + 1;
+      seen.set(q.question, count);
+      formatted[count === 1 ? q.question : `${q.question} (${String(count)})`] = chosen;
     });
     onSubmit(formatted, notes.trim());
   };

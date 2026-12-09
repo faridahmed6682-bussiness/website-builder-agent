@@ -10,6 +10,7 @@ import React, { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { X, Loader2, AlertCircle, LogOut } from 'lucide-react';
 import { useModalKeyboard } from '../lib/useModalKeyboard';
+import { parseJsonSafe, SERVER_WAKING_MESSAGE } from './SecretsModal';
 
 interface Connection {
   connected: boolean;
@@ -128,9 +129,13 @@ export const GitHubConnectButton: React.FC = () => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ token: pat.trim() }),
       });
-      const data: unknown = await res.json();
+      const data: unknown = await parseJsonSafe(res);
       if (!res.ok) {
-        const message = isRecord(data) && typeof data.error === 'string' ? data.error : 'Failed to connect';
+        // M8 (slice 26): a non-JSON reply (Render wake-up HTML) parses
+        // to null instead of throwing a raw SyntaxError at the user.
+        const message = data === null
+          ? SERVER_WAKING_MESSAGE
+          : isRecord(data) && typeof data.error === 'string' ? data.error : 'Failed to connect';
         throw new Error(message);
       }
       setPat('');
@@ -167,8 +172,12 @@ export const GitHubConnectButton: React.FC = () => {
       setNotice(message);
     } catch {
       setError('Failed to disconnect');
+    } finally {
+      // H1 (slice 26): the early `return` above used to bypass the
+      // trailing setLoading(false), leaving the button permanently
+      // disabled after a failed disconnect. finally always runs.
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   if (conn?.connected) {
@@ -190,6 +199,16 @@ export const GitHubConnectButton: React.FC = () => {
         {notice && createPortal(
           <span className="fixed bottom-24 right-4 z-50 px-3 py-2 bg-emerald-600 text-white text-xs rounded-xl shadow-lg" onClick={() => { setNotice(null); }}>
             {notice}
+          </span>,
+          document.body,
+        )}
+        {/* H1 (slice 26): a failed disconnect used to set `error` that
+            this branch never rendered — the failure was invisible while
+            the button sat disabled. Portaled like the notice so it
+            survives the phone More menu closing; click to dismiss. */}
+        {error && createPortal(
+          <span className="fixed bottom-24 right-4 z-50 px-3 py-2 bg-rose-600 text-white text-xs rounded-xl shadow-lg flex items-center gap-1.5" onClick={() => { setError(null); }}>
+            <AlertCircle className="w-3.5 h-3.5 flex-shrink-0" /> {error}
           </span>,
           document.body,
         )}

@@ -385,6 +385,7 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
                       </button>
                       <button
                         onClick={(e) => { void handleDeleteSession(e, row.id); }}
+                        disabled={sessionSwitchDisabled}
                         className="p-1.5 text-slate-500 hover:text-rose-400 rounded transition-opacity"
                         title="Delete session"
                         aria-label="Delete session"

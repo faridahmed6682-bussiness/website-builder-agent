@@ -11,6 +11,7 @@ import React, { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { Flame, X, Loader2, AlertCircle, LogOut, CloudUpload } from 'lucide-react';
 import { useModalKeyboard } from '../lib/useModalKeyboard';
+import { parseJsonSafe, SERVER_WAKING_MESSAGE } from './SecretsModal';
 
 interface FirebaseConnectionState {
   connected: boolean;
@@ -75,7 +76,10 @@ export const FirebaseConnectButton: React.FC = () => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      const data: unknown = await res.json();
+      const data: unknown = await parseJsonSafe(res);
+      // M8 (slice 26): a non-JSON reply (Render wake-up HTML) parses
+      // to null instead of throwing a raw SyntaxError at the user.
+      if (data === null) throw new Error(SERVER_WAKING_MESSAGE);
       if (!res.ok) throw new Error(errorField(data) || 'Failed to connect');
       setOpen(false);
       setText('');
@@ -89,13 +93,24 @@ export const FirebaseConnectButton: React.FC = () => {
 
   const disconnect = async () => {
     setLoading(true);
+    setError(null);
     try {
-      await fetch('/api/firebase/disconnect', { method: 'POST' });
+      const res = await fetch('/api/firebase/disconnect', { method: 'POST' });
+      // M2 (slice 26): never claim success the server did not confirm —
+      // a non-OK reply (500/403) or wake-up page leaves the token/config
+      // stored server-side, so stay connected and say why.
+      if (!res.ok) {
+        const data: unknown = await parseJsonSafe(res);
+        setError(errorField(data) || `Failed to disconnect (HTTP ${String(res.status)})`);
+        return;
+      }
       setConn({ connected: false });
-    } catch {
-      /* disconnect is best-effort — the button stays usable */
+    } catch (e: unknown) {
+      // parseJsonSafe never throws; this is a network failure.
+      setError(e instanceof Error ? e.message : 'Failed to disconnect');
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   if (conn?.connected) {
@@ -109,6 +124,16 @@ export const FirebaseConnectButton: React.FC = () => {
         <button onClick={() => void disconnect()} disabled={loading} title="Disconnect Firebase" aria-label="Disconnect Firebase" className="p-1.5 text-slate-400 hover:text-rose-400 rounded-lg transition-colors">
           <LogOut className="w-3.5 h-3.5" />
         </button>
+        {/* M2 (slice 26): a failed disconnect sets `error` — render it
+            portaled (the chip lives in the phone More menu, whose close
+            hides its whole subtree) instead of leaving the failure
+            invisible. Click to dismiss. */}
+        {error && createPortal(
+          <span className="fixed bottom-24 right-4 z-50 px-3 py-2 bg-rose-600 text-white text-xs rounded-xl shadow-lg flex items-center gap-1.5" onClick={() => { setError(null); }}>
+            <AlertCircle className="w-3.5 h-3.5 flex-shrink-0" /> {error}
+          </span>,
+          document.body,
+        )}
       </div>
     );
   }
@@ -204,7 +229,11 @@ export const AddFirebaseButton: React.FC<{ sessionId?: string | null }> = ({ ses
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ sessionId: sessionId || undefined }),
       });
-      const data: unknown = await res.json();
+      const data: unknown = await parseJsonSafe(res);
+      // M8 (slice 26): same wake-up-page guard as `connect` above — a
+      // non-JSON reply parses to null instead of throwing a raw
+      // SyntaxError at the user.
+      if (data === null) throw new Error(SERVER_WAKING_MESSAGE);
       if (!res.ok) throw new Error(errorField(data) || 'Failed to add Firebase');
       const files = isRecord(data) && Array.isArray(data.files) ? (data.files as string[]) : [];
       const needsInstall = isRecord(data) ? data.needsInstall : undefined;
@@ -231,7 +260,13 @@ export const AddFirebaseButton: React.FC<{ sessionId?: string | null }> = ({ ses
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ sessionId: sessionId || undefined }),
       });
-      const data: unknown = await res.json();
+      const data: unknown = await parseJsonSafe(res);
+      // M8 (slice 26): same wake-up-page guard as `connect` above.
+      if (data === null) {
+        setHosting('error');
+        setHostingMsg(SERVER_WAKING_MESSAGE);
+        return;
+      }
       if (isRecord(data) && data.status === 'setup-needed') {
         setHosting('setup-needed');
         const steps = Array.isArray(data.steps) ? (data.steps as string[]) : [];

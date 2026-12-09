@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { X, Github, CheckCircle, AlertCircle, Loader2, GitCommit } from 'lucide-react';
 import { useModalKeyboard } from '../lib/useModalKeyboard';
+import { parseJsonSafe, SERVER_WAKING_MESSAGE } from './SecretsModal';
 
 interface GitHubSyncModalProps {
   isOpen: boolean;
@@ -110,7 +111,14 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({ isOpen, onClos
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ token: token.trim() }),
       });
-      const data: unknown = await res.json();
+      const data: unknown = await parseJsonSafe(res);
+      // M8 (slice 26): a non-JSON reply (Render wake-up HTML) parses
+      // to null instead of throwing a raw SyntaxError at the user.
+      if (data === null) {
+        setIsError(true);
+        setStatusMessage(SERVER_WAKING_MESSAGE);
+        return;
+      }
       if (res.ok && isRecord(data)) {
         const githubUser = toGitHubUser(data);
         if (githubUser !== null) {
@@ -151,7 +159,14 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({ isOpen, onClos
           commitMessage: commitMessage.trim() || undefined,
         }),
       });
-      const data: unknown = await res.json();
+      const data: unknown = await parseJsonSafe(res);
+      // M8 (slice 26): see handleVerify — a null parse means the
+      // server never answered JSON (Render waking up).
+      if (data === null) {
+        setIsError(true);
+        setStatusMessage(SERVER_WAKING_MESSAGE);
+        return;
+      }
       if (res.ok && isRecord(data) && data.success === true) {
         setStatusMessage(asString(data.message) || `Successfully synced with ${repo}!`);
       } else {

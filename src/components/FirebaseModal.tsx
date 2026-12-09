@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { X, Flame, Shield, CheckCircle, AlertCircle, Loader2, Save } from 'lucide-react';
 import { useModalKeyboard } from '../lib/useModalKeyboard';
 import { getAllSessions } from '../lib/db';
+import { parseJsonSafe, SERVER_WAKING_MESSAGE } from './SecretsModal';
 
 interface FirebaseModalProps {
   isOpen: boolean;
@@ -125,7 +126,14 @@ export const FirebaseModal: React.FC<FirebaseModalProps> = ({ isOpen, onClose, s
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ rules, sessionId: resolvedSessionId }),
       });
-      const data: unknown = await res.json();
+      const data: unknown = await parseJsonSafe(res);
+      // M8 (slice 26): a non-JSON reply (Render wake-up HTML) parses
+      // to null instead of throwing a raw SyntaxError at the user.
+      if (data === null) {
+        setIsError(true);
+        setStatusMessage(SERVER_WAKING_MESSAGE);
+        return;
+      }
       if (res.ok) {
         setStatusMessage('Firestore security rules updated successfully.');
       } else {
@@ -155,7 +163,14 @@ export const FirebaseModal: React.FC<FirebaseModalProps> = ({ isOpen, onClose, s
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ projectId: projectId.trim() }),
       });
-      const data: unknown = await res.json();
+      const data: unknown = await parseJsonSafe(res);
+      // M8 (slice 26): see handleSaveRules — a null parse means the
+      // server never answered JSON (Render waking up).
+      if (data === null) {
+        setIsError(true);
+        setStatusMessage(SERVER_WAKING_MESSAGE);
+        return;
+      }
       if (res.ok) {
         setStatusMessage(`Firebase initialized for project: ${projectId}`);
       } else {

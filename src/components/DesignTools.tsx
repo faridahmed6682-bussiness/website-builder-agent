@@ -90,8 +90,18 @@ export const DesignTools: React.FC = () => {
   const [quality, setQuality] = useState(0.8);
   const [outInfo, setOutInfo] = useState<{ size: number; width: number; height: number; dataUrl: string } | null>(null);
   const [compressing, setCompressing] = useState(false);
+  // M7 (slice 26): image-decode failure message — without an onerror
+  // handler a bad file used to leave the compressor stuck in
+  // "Compressing" forever with nothing for the user to act on.
+  const [compressError, setCompressError] = useState<string | null>(null);
   const onPickImage = useCallback((file: File) => {
+    setCompressError(null);
     const reader = new FileReader();
+    // M7: a read failure (like a decode failure) must also say so
+    // instead of silently showing nothing.
+    reader.onerror = () => {
+      setCompressError(`Could not read "${file.name}" — the file may be unreadable. Pick a different file.`);
+    };
     reader.onload = () => {
       const dataUrl = typeof reader.result === 'string' ? reader.result : '';
       const img = new Image();
@@ -100,6 +110,12 @@ export const DesignTools: React.FC = () => {
         setSrcDataUrl(dataUrl);
         setOutInfo(null);
       };
+      // M7: a corrupt/truncated file (or a non-image picked despite
+      // accept="image/*") never fires onload — say so instead of
+      // silently showing nothing.
+      img.onerror = () => {
+        setCompressError(`Could not read "${file.name}" as an image — the file may be corrupt or not an image. Pick a different file.`);
+      };
       img.src = dataUrl;
     };
     reader.readAsDataURL(file);
@@ -107,6 +123,7 @@ export const DesignTools: React.FC = () => {
   const runCompress = useCallback(() => {
     if (!srcDataUrl || !srcInfo) return;
     setCompressing(true);
+    setCompressError(null);
     const img = new Image();
     img.onload = () => {
       const scale = Math.min(1, maxDim / Math.max(img.naturalWidth, img.naturalHeight));
@@ -130,6 +147,12 @@ export const DesignTools: React.FC = () => {
         };
         reader.readAsDataURL(blob);
       }, 'image/jpeg', quality);
+    };
+    // M7: without this, a decode failure leaves `compressing` true
+    // forever and the Compress button permanently disabled.
+    img.onerror = () => {
+      setCompressing(false);
+      setCompressError('Could not load the image for compression — the file may be corrupt. Pick the image again.');
     };
     img.src = srcDataUrl;
   }, [srcDataUrl, srcInfo, maxDim, quality]);
@@ -282,6 +305,9 @@ export const DesignTools: React.FC = () => {
               <span className="text-slate-300">{srcInfo.name} — {srcInfo.width}×{srcInfo.height} · {fmtKb(srcInfo.size)}</span>
             )}
           </div>
+          {compressError && (
+            <p className="text-rose-400 bg-rose-500/10 border border-rose-500/30 rounded-xl px-3 py-2">{compressError}</p>
+          )}
           {srcInfo && (
             <>
               <div className="flex flex-wrap items-center gap-4">

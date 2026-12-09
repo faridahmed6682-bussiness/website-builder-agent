@@ -103,6 +103,12 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({
   const recorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const recogRef = useRef<SpeechRecognitionInstance | null>(null);
+  // M6 (slice 26): re-entry guard for the MediaRecorder fallback.
+  // `state` only becomes 'listening' AFTER `await getUserMedia(...)`
+  // resolves, so a second tap during the permission prompt used to
+  // start a second recorder and orphan the first mic/stream. A ref
+  // flips synchronously, before any await.
+  const startingRef = useRef(false);
 
   const stopAll = () => {
     try { recogRef.current?.stop(); } catch { /* recognition may already be stopped */ }
@@ -168,6 +174,10 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({
     // Speaking state: tapping the mic stops the spoken reply (End),
     // it never starts a second recording over playback.
     if (speaking) { onStopSpeaking?.(); return; }
+    // M6: a tap while getUserMedia is still pending is a no-op — the
+    // first tap's recorder is already starting; starting a second one
+    // would orphan the first mic/stream.
+    if (startingRef.current) return;
     if (state === 'listening' || state === 'transcribing') { stopAll(); setState('idle'); return; }
     setError('');
     // Warm the shared AudioContext on this tap gesture — browsers block
@@ -187,7 +197,8 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({
         recog.interimResults = false;
         recog.maxAlternatives = 1;
         recog.onresult = (ev: SpeechRecognitionEvent) => {
-          const text = ev.results[0][0].transcript || '';
+          // L3 (slice 26): never dereference an empty results list.
+          const text = ev.results?.[0]?.[0]?.transcript || '';
           setState('idle');
           if (text) onTranscript(text);
         };
@@ -208,6 +219,10 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({
     // path above keeps 'bn-BD' as its default: Web Speech has no
     // auto-detect, and Bengali-first is the user's default.)
     try {
+      // M6: flip the guard synchronously, before the await — a second
+      // tap now hits the guard above instead of starting a second
+      // getUserMedia + MediaRecorder.
+      startingRef.current = true;
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       const recorder = new MediaRecorder(stream);
       recorderRef.current = recorder;
@@ -224,6 +239,8 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({
     } catch (e: unknown) {
       setError('Microphone unavailable: ' + (errorMessage(e) || 'permission denied'));
       setState('error');
+    } finally {
+      startingRef.current = false;
     }
   };
 

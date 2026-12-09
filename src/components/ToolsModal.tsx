@@ -96,6 +96,24 @@ function errorMessage(err: unknown): string {
   return 'Unknown error';
 }
 
+// H2 (slice 26): check res.ok / content-type BEFORE parsing. A server
+// error reply (HTTP 403 owner-only / 500, or Render's HTML wake-up page)
+// carries no stdout/stderr/output, so the old code reported an empty
+// success ("Command finished with no output." / "No matches found.").
+// Returns the parsed body plus an error string when the call failed.
+async function parseToolResponse(res: Response): Promise<{ body: Record<string, unknown>; error: string | null }> {
+  const ct = res.headers.get('content-type') || '';
+  if (!ct.includes('application/json')) {
+    return { body: {}, error: `Request failed (HTTP ${String(res.status)}) — the server did not answer JSON (it may be waking up; retry in a few seconds).` };
+  }
+  const data: unknown = await res.json().catch(() => null);
+  const body = isRecord(data) ? data : {};
+  if (!res.ok) {
+    return { body, error: asString(body.error) || `Request failed (HTTP ${String(res.status)})` };
+  }
+  return { body, error: null };
+}
+
 function isSkillItem(value: unknown): value is SkillItem {
   return isRecord(value) && typeof value.name === 'string';
 }
@@ -176,8 +194,8 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ command }),
       });
-      const data: unknown = await res.json();
-      const body = isRecord(data) ? data : {};
+      const { body, error } = await parseToolResponse(res);
+      if (error) { setOutput(`Error: ${error}`); return; }
       setOutput(asString(body.stdout) || asString(body.stderr) || asString(body.output) || 'Command finished with no output.');
     } catch (err: unknown) {
       setOutput(`Error: ${errorMessage(err)}`);
@@ -196,8 +214,9 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ pattern: grepPattern }),
       });
-      const data: unknown = await res.json();
-      const matches = asStringArray(isRecord(data) ? data.matches : undefined);
+      const { body, error } = await parseToolResponse(res);
+      if (error) { setOutput(`Error: ${error}`); return; }
+      const matches = asStringArray(body.matches);
       setOutput(matches && matches.length > 0 ? matches.join('\n') : 'No matches found.');
     } catch (err: unknown) {
       setOutput(`Error: ${errorMessage(err)}`);
@@ -216,8 +235,9 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ pattern: globPattern }),
       });
-      const data: unknown = await res.json();
-      const files = asStringArray(isRecord(data) ? data.files : undefined);
+      const { body, error } = await parseToolResponse(res);
+      if (error) { setOutput(`Error: ${error}`); return; }
+      const files = asStringArray(body.files);
       setOutput(files && files.length > 0 ? files.join('\n') : 'No matching files found.');
     } catch (err: unknown) {
       setOutput(`Error: ${errorMessage(err)}`);
@@ -246,8 +266,8 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
     setOutput(null);
     try {
       const res = await fetch('/api/tools/git-status', { method: 'POST' });
-      const data: unknown = await res.json();
-      const body = isRecord(data) ? data : {};
+      const { body, error } = await parseToolResponse(res);
+      if (error) { setOutput(`Error: ${error}`); return; }
       setOutput(`Branch: ${asString(body.branch) ?? ''}\nStatus:\n${asString(body.status) ?? ''}`);
     } catch (err: unknown) {
       setOutput(`Error: ${errorMessage(err)}`);
@@ -261,8 +281,8 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
     setOutput(null);
     try {
       const res = await fetch('/api/tools/git-diff', { method: 'POST' });
-      const data: unknown = await res.json();
-      const body = isRecord(data) ? data : {};
+      const { body, error } = await parseToolResponse(res);
+      if (error) { setOutput(`Error: ${error}`); return; }
       setOutput(asString(body.diff) || 'No uncommitted changes detected.');
     } catch (err: unknown) {
       setOutput(`Error: ${errorMessage(err)}`);

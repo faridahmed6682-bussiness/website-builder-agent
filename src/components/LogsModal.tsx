@@ -115,10 +115,20 @@ export const LogsModal: React.FC<LogsModalProps> = ({ isOpen, onClose, onOpenSec
 
   const clearLogs = async () => {
     try {
-      await fetch('/api/system-logs', { method: 'DELETE' });
+      const res = await fetch('/api/system-logs', { method: 'DELETE' });
+      // M3 (slice 26): only wipe the list when the server confirms the
+      // delete — the same rule fetchLogs already follows. On HTTP
+      // 403/500 the old code showed an empty list as if the logs were
+      // cleared, and the next refresh restored them.
+      if (!res.ok) {
+        setFetchError(`Could not clear logs (HTTP ${String(res.status)}) — the logs are still on the server.`);
+        return;
+      }
       setLogs([]);
+      setFetchError(null);
     } catch (err) {
       console.warn("Failed to clear logs:", err);
+      setFetchError('Could not clear logs — check the server and retry.');
     }
   };
 
