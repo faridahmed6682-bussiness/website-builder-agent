@@ -95,7 +95,19 @@ export interface CheckpointRestoreResult {
  * arrive as `/projects/<session>/booking.html`, `projects/<session>/booking.html`
  * or a bare `booking.html`. Returns '' for unsafe names (path escape). */
 export function checkpointFileName(entry: string): string {
-  const rel = (entry || '').replace(/^\/+/, '').replace(/^projects\/[^/]+\//, '');
+  // Strip a leading `projects/` prefix, then — if what follows still
+  // has a `/` — the session-id segment after it. The session-less
+  // legacy entry `projects/index.html` has no session segment, so
+  // stripping `projects/` alone must leave `index.html` (the old
+  // `^projects\/[^/]+\/` strip required a trailing `/` after the
+  // segment and returned the whole `projects/index.html` instead).
+  const stripped = (entry || '').replace(/^\/+/, '');
+  let rel = stripped;
+  if (stripped.startsWith('projects/')) {
+    const rest = stripped.slice('projects/'.length);
+    const slash = rest.indexOf('/');
+    rel = slash >= 0 ? rest.slice(slash + 1) : rest;
+  }
   if (!rel || rel.includes('..')) return '';
   return rel;
 }
@@ -137,6 +149,19 @@ const STORE_NAME = 'sessions';
 const CHECKPOINT_STORE = 'checkpoints';
 const CHECKPOINT_HISTORY_STORE = 'checkpointHistory';
 
+/** Connections opened by openDB and not yet closed — tracked so a
+ * version upgrade in another tab can close them instead of blocking
+ * forever (slice-24 L1). Every helper below closes its connection
+ * once its transaction settles; this set only ever holds connections
+ * whose transaction is still in flight. */
+const openDatabases = new Set<IDBDatabase>();
+
+/** Close one tracked connection (no-op when already closed). */
+function closeDB(db: IDBDatabase): void {
+  openDatabases.delete(db);
+  try { db.close(); } catch { /* already closed */ }
+}
+
 function openDB(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     if (typeof window === 'undefined') {
@@ -162,7 +187,22 @@ function openDB(): Promise<IDBDatabase> {
       }
     };
 
-    request.onsuccess = () => { resolve(request.result); };
+    // A version upgrade in another tab blocks while this tab holds an
+    // open connection — reject instead of hanging forever, so callers
+    // fall back (localStorage / toast) instead of sitting on an empty
+    // chat with no error and no timeout.
+    request.onblocked = () => {
+      reject(new Error('IndexedDB upgrade blocked by an open connection in another tab'));
+    };
+
+    request.onsuccess = () => {
+      const db = request.result;
+      openDatabases.add(db);
+      // If a newer version opens elsewhere, close promptly so its
+      // upgrade transaction is not blocked on this connection.
+      db.onversionchange = () => { closeDB(db); };
+      resolve(db);
+    };
     request.onerror = () => { reject(request.error ?? new Error('IndexedDB request failed')); };
   });
 }
@@ -170,19 +210,25 @@ function openDB(): Promise<IDBDatabase> {
 export async function getAllSessions(): Promise<ChatSession[]> {
   try {
     const db = await openDB();
-    return await new Promise((resolve, reject) => {
-      const transaction = db.transaction(STORE_NAME, 'readonly');
-      const store = transaction.objectStore(STORE_NAME);
-      const request = store.getAll() as IDBRequest<ChatSession[]>;
-
-      request.onsuccess = () => {
-        const results: ChatSession[] = request.result;
-        // Sort descending by updatedAt
-        results.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-        resolve(results);
-      };
-      request.onerror = () => { reject(request.error ?? new Error('IndexedDB request failed')); };
-    });
+    try {
+      return await new Promise<ChatSession[]>((resolve, reject) => {
+        const transaction = db.transaction(STORE_NAME, 'readonly');
+        const store = transaction.objectStore(STORE_NAME);
+        const request = store.getAll() as IDBRequest<ChatSession[]>;
+        let results: ChatSession[] = [];
+        request.onsuccess = () => {
+          results = request.result;
+          // Sort descending by updatedAt
+          results.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+        };
+        request.onerror = () => { reject(request.error ?? new Error('IndexedDB request failed')); };
+        // Request success is not a commit — resolve only when the
+        // transaction completes (slice-24 L2).
+        transaction.oncomplete = () => { resolve(results); };
+        transaction.onerror = () => { reject(transaction.error ?? new Error('IndexedDB request failed')); };
+        transaction.onabort = () => { reject(transaction.error ?? new Error('IndexedDB transaction aborted')); };
+      });
+    } finally { closeDB(db); }
   } catch (err) {
     console.warn('IndexedDB getAllSessions failed, falling back to localStorage:', err);
     try {
@@ -197,14 +243,19 @@ export async function getAllSessions(): Promise<ChatSession[]> {
 export async function getSession(id: string): Promise<ChatSession | null> {
   try {
     const db = await openDB();
-    return await new Promise((resolve, reject) => {
-      const transaction = db.transaction(STORE_NAME, 'readonly');
-      const store = transaction.objectStore(STORE_NAME);
-      const request = store.get(id) as IDBRequest<ChatSession | undefined>;
-
-      request.onsuccess = () => { resolve(request.result ?? null); };
-      request.onerror = () => { reject(request.error ?? new Error('IndexedDB request failed')); };
-    });
+    try {
+      return await new Promise<ChatSession | null>((resolve, reject) => {
+        const transaction = db.transaction(STORE_NAME, 'readonly');
+        const store = transaction.objectStore(STORE_NAME);
+        const request = store.get(id) as IDBRequest<ChatSession | undefined>;
+        let result: ChatSession | null = null;
+        request.onsuccess = () => { result = request.result ?? null; };
+        request.onerror = () => { reject(request.error ?? new Error('IndexedDB request failed')); };
+        transaction.oncomplete = () => { resolve(result); };
+        transaction.onerror = () => { reject(transaction.error ?? new Error('IndexedDB request failed')); };
+        transaction.onabort = () => { reject(transaction.error ?? new Error('IndexedDB transaction aborted')); };
+      });
+    } finally { closeDB(db); }
   } catch (err) {
     console.warn('IndexedDB getSession failed, checking fallback:', err);
     try {
@@ -219,14 +270,19 @@ export async function getSession(id: string): Promise<ChatSession | null> {
 export async function saveSession(session: ChatSession): Promise<void> {
   try {
     const db = await openDB();
-    await new Promise<void>((resolve, reject) => {
-      const transaction = db.transaction(STORE_NAME, 'readwrite');
-      const store = transaction.objectStore(STORE_NAME);
-      const request = store.put(session);
-
-      request.onsuccess = () => { resolve(); };
-      request.onerror = () => { reject(request.error ?? new Error('IndexedDB request failed')); };
-    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const transaction = db.transaction(STORE_NAME, 'readwrite');
+        const store = transaction.objectStore(STORE_NAME);
+        const request = store.put(session);
+        // Do NOT resolve on request success — the put is only queued
+        // until the transaction commits (slice-24 L2).
+        request.onerror = () => { reject(request.error ?? new Error('IndexedDB request failed')); };
+        transaction.oncomplete = () => { resolve(); };
+        transaction.onerror = () => { reject(transaction.error ?? new Error('IndexedDB request failed')); };
+        transaction.onabort = () => { reject(transaction.error ?? new Error('IndexedDB transaction aborted')); };
+      });
+    } finally { closeDB(db); }
     return;
   } catch (err) {
     console.warn('IndexedDB saveSession failed, saving to fallback:', err);
@@ -249,14 +305,17 @@ export async function saveSession(session: ChatSession): Promise<void> {
 export async function deleteSession(id: string): Promise<void> {
   try {
     const db = await openDB();
-    await new Promise<void>((resolve, reject) => {
-      const transaction = db.transaction(STORE_NAME, 'readwrite');
-      const store = transaction.objectStore(STORE_NAME);
-      const request = store.delete(id);
-
-      request.onsuccess = () => { resolve(); };
-      request.onerror = () => { reject(request.error ?? new Error('IndexedDB request failed')); };
-    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const transaction = db.transaction(STORE_NAME, 'readwrite');
+        const store = transaction.objectStore(STORE_NAME);
+        const request = store.delete(id);
+        request.onerror = () => { reject(request.error ?? new Error('IndexedDB request failed')); };
+        transaction.oncomplete = () => { resolve(); };
+        transaction.onerror = () => { reject(transaction.error ?? new Error('IndexedDB request failed')); };
+        transaction.onabort = () => { reject(transaction.error ?? new Error('IndexedDB transaction aborted')); };
+      });
+    } finally { closeDB(db); }
     return;
   } catch (err) {
     console.warn('IndexedDB deleteSession failed:', err);
@@ -291,23 +350,33 @@ export async function duplicateSession(source: ChatSession, newId: string, newTi
  * getCheckpoint. Overwrites the previous checkpoint for this session. */
 export async function saveCheckpoint(cp: Checkpoint): Promise<void> {
   const db = await openDB();
-  await new Promise<void>((resolve, reject) => {
-    const transaction = db.transaction(CHECKPOINT_STORE, 'readwrite');
-    const request = transaction.objectStore(CHECKPOINT_STORE).put(cp);
-    request.onsuccess = () => { resolve(); };
-    request.onerror = () => { reject(request.error ?? new Error('IndexedDB request failed')); };
-  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const transaction = db.transaction(CHECKPOINT_STORE, 'readwrite');
+      const request = transaction.objectStore(CHECKPOINT_STORE).put(cp);
+      request.onerror = () => { reject(request.error ?? new Error('IndexedDB request failed')); };
+      transaction.oncomplete = () => { resolve(); };
+      transaction.onerror = () => { reject(transaction.error ?? new Error('IndexedDB request failed')); };
+      transaction.onabort = () => { reject(transaction.error ?? new Error('IndexedDB transaction aborted')); };
+    });
+  } finally { closeDB(db); }
 }
 
 export async function getCheckpoint(sessionId: string): Promise<Checkpoint | null> {
   try {
     const db = await openDB();
-    return await new Promise((resolve, reject) => {
-      const transaction = db.transaction(CHECKPOINT_STORE, 'readonly');
-      const request = transaction.objectStore(CHECKPOINT_STORE).get(sessionId) as IDBRequest<Checkpoint | undefined>;
-      request.onsuccess = () => { resolve(request.result ?? null); };
-      request.onerror = () => { reject(request.error ?? new Error('IndexedDB request failed')); };
-    });
+    try {
+      return await new Promise<Checkpoint | null>((resolve, reject) => {
+        const transaction = db.transaction(CHECKPOINT_STORE, 'readonly');
+        const request = transaction.objectStore(CHECKPOINT_STORE).get(sessionId) as IDBRequest<Checkpoint | undefined>;
+        let result: Checkpoint | null = null;
+        request.onsuccess = () => { result = request.result ?? null; };
+        request.onerror = () => { reject(request.error ?? new Error('IndexedDB request failed')); };
+        transaction.oncomplete = () => { resolve(result); };
+        transaction.onerror = () => { reject(transaction.error ?? new Error('IndexedDB request failed')); };
+        transaction.onabort = () => { reject(transaction.error ?? new Error('IndexedDB transaction aborted')); };
+      });
+    } finally { closeDB(db); }
   } catch {
     return null;
   }
@@ -360,6 +429,7 @@ export function pruneCheckpointHistory(
  * already treat a failed checkpoint save as a toast, not a crash. */
 export async function saveCheckpointHistoryEntry(entry: CheckpointHistoryEntry): Promise<void> {
   const db = await openDB();
+  try {
   await new Promise<void>((resolve, reject) => {
     const transaction = db.transaction(CHECKPOINT_HISTORY_STORE, 'readwrite');
     const store = transaction.objectStore(CHECKPOINT_HISTORY_STORE);
@@ -385,6 +455,7 @@ export async function saveCheckpointHistoryEntry(entry: CheckpointHistoryEntry):
     transaction.oncomplete = () => { resolve(); };
     transaction.onerror = () => { reject(transaction.error ?? new Error('IndexedDB request failed')); };
   });
+  } finally { closeDB(db); }
 }
 
 /** Newest-first history for one session — [] when there is none (honest
@@ -392,12 +463,18 @@ export async function saveCheckpointHistoryEntry(entry: CheckpointHistoryEntry):
 export async function listCheckpointHistory(sessionId: string): Promise<CheckpointHistoryEntry[]> {
   try {
     const db = await openDB();
-    return await new Promise((resolve, reject) => {
-      const transaction = db.transaction(CHECKPOINT_HISTORY_STORE, 'readonly');
-      const request = transaction.objectStore(CHECKPOINT_HISTORY_STORE).index('sessionId').getAll(sessionId) as IDBRequest<CheckpointHistoryEntry[]>;
-      request.onsuccess = () => { resolve(pruneCheckpointHistory(request.result)); };
-      request.onerror = () => { reject(request.error ?? new Error('IndexedDB request failed')); };
-    });
+    try {
+      return await new Promise<CheckpointHistoryEntry[]>((resolve, reject) => {
+        const transaction = db.transaction(CHECKPOINT_HISTORY_STORE, 'readonly');
+        const request = transaction.objectStore(CHECKPOINT_HISTORY_STORE).index('sessionId').getAll(sessionId) as IDBRequest<CheckpointHistoryEntry[]>;
+        let result: CheckpointHistoryEntry[] = [];
+        request.onsuccess = () => { result = pruneCheckpointHistory(request.result); };
+        request.onerror = () => { reject(request.error ?? new Error('IndexedDB request failed')); };
+        transaction.oncomplete = () => { resolve(result); };
+        transaction.onerror = () => { reject(transaction.error ?? new Error('IndexedDB request failed')); };
+        transaction.onabort = () => { reject(transaction.error ?? new Error('IndexedDB transaction aborted')); };
+      });
+    } finally { closeDB(db); }
   } catch {
     return [];
   }
@@ -407,12 +484,16 @@ export async function listCheckpointHistory(sessionId: string): Promise<Checkpoi
 export async function deleteCheckpointHistoryEntry(key: string): Promise<void> {
   try {
     const db = await openDB();
-    await new Promise<void>((resolve, reject) => {
-      const transaction = db.transaction(CHECKPOINT_HISTORY_STORE, 'readwrite');
-      const request = transaction.objectStore(CHECKPOINT_HISTORY_STORE).delete(key);
-      request.onsuccess = () => { resolve(); };
-      request.onerror = () => { reject(request.error ?? new Error('IndexedDB request failed')); };
-    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const transaction = db.transaction(CHECKPOINT_HISTORY_STORE, 'readwrite');
+        const request = transaction.objectStore(CHECKPOINT_HISTORY_STORE).delete(key);
+        request.onerror = () => { reject(request.error ?? new Error('IndexedDB request failed')); };
+        transaction.oncomplete = () => { resolve(); };
+        transaction.onerror = () => { reject(transaction.error ?? new Error('IndexedDB request failed')); };
+        transaction.onabort = () => { reject(transaction.error ?? new Error('IndexedDB transaction aborted')); };
+      });
+    } finally { closeDB(db); }
   } catch {
     // Deleting a history entry is best-effort — a missing store or a
     // failed delete never blocks the UI.

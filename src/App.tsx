@@ -708,21 +708,58 @@ export default function App() {
             if (full && !cancelled) {
               await saveSession(full);
               if (currentSessionIdRef.current === full.id) {
-                if (full.projectFiles) {
-                  setSessionProjectFiles(full.projectFiles);
-                  projectFilesBySessionRef.current.set(full.id, full.projectFiles);
-                  void restoreSessionFilesToDisk(full.id, {
-                    files: full.projectFiles.files,
-                    generatedHtml: full.generatedHtml,
-                  });
-                }
-                if (full.modifiedFiles?.length) {
-                  setModifiedFiles(full.modifiedFiles);
-                  modifiedFilesRef.current = full.modifiedFiles;
-                }
-                if (full.actionSteps?.length) {
-                  setActionSteps(full.actionSteps);
-                  actionStepsRef.current = full.actionSteps;
+                // Slice-24 M3: apply the pulled session IN FULL, like
+                // handleSelectSession does. The old code updated only
+                // project files / modified files / action steps, so the
+                // live UI kept showing the stale local messages and
+                // HTML — and the next send persisted that stale history
+                // over the just-pulled newer copy. Skip the UI apply
+                // while a turn is running: overwriting messages
+                // mid-stream would corrupt the live turn (the DB copy
+                // above is already the newer one and loads on next
+                // select).
+                if (!isSendingRef.current) {
+                  const fullMessages = toChatMessages(full.messages);
+                  setMessages(fullMessages);
+                  setCurrentSessionTitle(full.title || 'Live Canvas');
+                  setActiveMode(isAppMode(full.mode) ? full.mode : 'general');
+                  const fullHtml = full.generatedHtml || extractHtmlFromChatMessages(fullMessages) || null;
+                  setCurrentSessionHtml(fullHtml);
+                  // Mirror handleSelectSession: honour a stored
+                  // previewUrl (e.g. a sub-page) instead of always
+                  // resetting to index.html.
+                  const fullPreviewUrl = full.previewUrl || `/projects/${full.id}/index.html`;
+                  setPreviewUrl(`${window.location.origin}${fullPreviewUrl}?t=${String(Date.now())}`);
+                  setPreviewKey((k) => k + 1);
+                  if (full.projectFiles) {
+                    setSessionProjectFiles(full.projectFiles);
+                    projectFilesBySessionRef.current.set(full.id, full.projectFiles);
+                    void restoreSessionFilesToDisk(full.id, {
+                      files: full.projectFiles.files,
+                      generatedHtml: full.generatedHtml,
+                    });
+                  } else {
+                    // No project files in the pulled copy: clear any
+                    // stale local ones, like handleSelectSession does.
+                    setSessionProjectFiles(null);
+                    if (fullHtml) {
+                      void restoreSessionFilesToDisk(full.id, { generatedHtml: fullHtml });
+                    }
+                  }
+                  if (full.modifiedFiles?.length) {
+                    setModifiedFiles(full.modifiedFiles);
+                    modifiedFilesRef.current = full.modifiedFiles;
+                  } else {
+                    setModifiedFiles([]);
+                    modifiedFilesRef.current = [];
+                  }
+                  if (full.actionSteps?.length) {
+                    setActionSteps(full.actionSteps);
+                    actionStepsRef.current = full.actionSteps;
+                  } else {
+                    setActionSteps([]);
+                    actionStepsRef.current = [];
+                  }
                 }
               }
             }
@@ -879,11 +916,22 @@ export default function App() {
     return () => { clearInterval(t); };
   }, [currentSessionId, refreshRunningJob]);
 
-  const handleCopyCode = () => {
+  const handleCopyCode = async () => {
     if (!currentSessionHtml) return;
-    void navigator.clipboard.writeText(currentSessionHtml);
-    setCopiedCode(true);
-    setTimeout(() => { setCopiedCode(false); }, 2500);
+    // Slice-24 M5: never claim success before the copy lands, and
+    // never throw when the Clipboard API is unavailable (non-secure
+    // context) — report the failure honestly instead.
+    try {
+      if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+        throw new Error('Clipboard API unavailable');
+      }
+      await navigator.clipboard.writeText(currentSessionHtml);
+      setCopiedCode(true);
+      setTimeout(() => { setCopiedCode(false); }, 2500);
+    } catch (err) {
+      console.warn('Copy code failed:', err);
+      setError('কপি করা যায়নি — ব্রাউজারের ক্লিপবোর্ড অনুমতি দিন অথবা নিরাপদ (HTTPS) সংযোগ ব্যবহার করুন।');
+    }
   };
 
   // Stop the running turn (Send button becomes Stop while loading; the
@@ -1021,23 +1069,37 @@ export default function App() {
       seenVoiceTurnIdsRef.current.add(turnId);
     }
     const message: ChatMessage = { role, parts: [{ text: trimmed }], text: trimmed, isFinished: true };
-    let sessionId = currentSessionId;
+    // Slice-24 M6: read the session ref, not the render-closure
+    // state — two rapid voice turns arriving before a re-render both
+    // saw `currentSessionId === null`, each minted a different id,
+    // and the first turn was orphaned. The ref is set synchronously
+    // below, so the second call sees the first call's session.
+    let sessionId = currentSessionIdRef.current;
     if (!sessionId) {
-      sessionId = newSessionId();
+      // Capture the new id in a const: the saveSession call below runs
+      // inside a setMessages updater closure, where TS does not carry
+      // the narrowing of the mutable `sessionId` let-binding.
+      const createdSessionId = newSessionId();
+      sessionId = createdSessionId;
       const title = generateSessionTitle(trimmed);
       setCurrentSessionId(sessionId);
       currentSessionIdRef.current = sessionId;
       setCurrentSessionTitle(title);
-      const newMessages = [...messages, message];
-      setMessages(newMessages);
-      void saveSession({
-        id: sessionId,
-        title,
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-        messages: newMessages,
-        mode: activeMode,
-      }).catch((err: unknown) => { console.warn('IndexedDB save error:', err); });
+      // Functional update, like the existing-session branch: the
+      // closure `messages` can be stale when two turns arrive in one
+      // burst, so build from the latest state, not the render snapshot.
+      setMessages(prev => {
+        const newMessages = [...prev, message];
+        void saveSession({
+          id: createdSessionId,
+          title,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+          messages: newMessages,
+          mode: activeMode,
+        }).catch((err: unknown) => { console.warn('IndexedDB save error:', err); });
+        return newMessages;
+      });
       return;
     }
     const sid: string = sessionId;
@@ -1555,6 +1617,14 @@ export default function App() {
     setActionSteps(settledSteps);
     const finalFiles = modifiedFilesRef.current;
     const finalDuration = executionDurationRef.current || 1;
+    // Slice-24 L3: a stream break schedules a re-attach BEFORE this
+    // finally runs, so a pending re-attach timer means more text for
+    // this turn is still coming. Marking the bubble finished here made
+    // the resumed text land in a second model bubble for the same
+    // turn (onUpdateText only continues an unfinished bubble). Leave
+    // it unfinished while a re-attach is pending; the re-attached
+    // stream's own turn end finalizes it. No timer => normal finish.
+    const reattachPending = streamBreakReattachTimerRef.current !== null;
     setMessages(prev => {
       const last = prev.at(-1);
       if (last && last.role === 'model') {
@@ -1565,7 +1635,7 @@ export default function App() {
             actionSteps: settledSteps,
             modifiedFiles: finalFiles,
             runDuration: finalDuration,
-            isFinished: true,
+            isFinished: reattachPending ? last.isFinished : true,
           },
         ];
       }
@@ -1583,6 +1653,11 @@ export default function App() {
               ...sess,
               messages: finalMsgs,
               generatedHtml: extractedHtml || sess.generatedHtml,
+              // Slice-24 M4: persist the session-level lists too, so a
+              // reload keeps them (plain-HTML builds never fire
+              // handleProjectFilesChange, the only previous writer).
+              modifiedFiles: finalFiles,
+              actionSteps: settledSteps,
               updatedAt: Date.now(),
             });
           }
@@ -1708,6 +1783,9 @@ export default function App() {
                 ...sess,
                 messages: updated,
                 generatedHtml: extractedHtml || sess.generatedHtml,
+                // Slice-24 M4: persist the session-level lists too.
+                modifiedFiles: files,
+                actionSteps: settledSteps,
                 updatedAt: Date.now(),
               });
             }
@@ -1979,9 +2057,16 @@ export default function App() {
         mode: activeMode,
       }).catch((err: unknown) => { console.warn("IndexedDB save error:", err); });
     } else {
+      // Slice-24 M4: persist the (just-cleared) session-level lists
+      // alongside the messages, so the stored session never keeps
+      // stale lists from the previous turn. Snapshot the refs now —
+      // the async getSession may resolve after the turn has recorded
+      // new files/steps, which finalizeTurnUI persists separately.
+      const sendModifiedFiles = [...modifiedFilesRef.current];
+      const sendActionSteps = [...actionStepsRef.current];
       getSession(sessionId).then(sess => {
         if (sess) {
-          void saveSession({ ...sess, messages: newMessages, updatedAt: Date.now() });
+          void saveSession({ ...sess, messages: newMessages, modifiedFiles: sendModifiedFiles, actionSteps: sendActionSteps, updatedAt: Date.now() });
         }
       }).catch(() => {});
     }
@@ -2087,6 +2172,10 @@ export default function App() {
     if (!sessionId) {
       sessionId = newSessionId();
       setCurrentSessionId(sessionId);
+      // Slice-24 M1: sync the ref too — the only place a new session
+      // id was created without it (the useEffect at :797 repairs it
+      // only on the next render, leaving a race window).
+      currentSessionIdRef.current = sessionId;
       setCurrentSessionTitle(template.title);
     }
     const targetPath = `projects/${sessionId}/index.html`;
@@ -2160,13 +2249,16 @@ export default function App() {
     setPreviewUrl(previewTarget.startsWith('blob:')
       ? previewTarget
       : `${previewTarget}${previewTarget.includes('?') ? '&' : '?'}t=${String(Date.now())}`);
-    setModifiedFiles(prev => {
-      const next = [...prev];
-      for (const p of (writtenPaths.length > 0 ? writtenPaths : [targetPath])) {
-        if (!next.includes(p)) next.push(p);
-      }
-      return next;
-    });
+    // Slice-24 M1: keep the ref in sync with the state — the old
+    // state-only update was silently dropped by the next
+    // recordModifiedFile, which rebuilds from the stale ref.
+    const templateModifiedFiles = Array.from(new Set([
+      ...modifiedFilesRef.current,
+      ...modifiedFiles,
+      ...(writtenPaths.length > 0 ? writtenPaths : [targetPath]),
+    ]));
+    modifiedFilesRef.current = templateModifiedFiles;
+    setModifiedFiles(templateModifiedFiles);
     setShowCodePreview(true);
     setPreviewKey(k => k + 1);
     try {
@@ -2176,6 +2268,9 @@ export default function App() {
         messages: finalMessages,
         generatedHtml: html,
         previewUrl: `/${targetPath}`,
+        // Slice-24 M4: persist the session-level lists too.
+        modifiedFiles: templateModifiedFiles,
+        actionSteps: actionStepsRef.current,
         updatedAt: Date.now(),
       });
     } catch (err) {
@@ -2380,9 +2475,18 @@ export default function App() {
   // stay as they are on disk and are reported in skippedFiles, so
   // the toast can say so honestly instead of claiming full success.
   const handleRestoreCheckpoint = async (cp: Checkpoint): Promise<CheckpointRestoreResult> => {
+    // Slice-24 M2: validate FIRST, mutate last. The old code replaced
+    // the live chat (and persisted the replacement) before discovering
+    // the restore had no HTML / no session / a failed disk write, so
+    // a failed restore still destroyed the pre-restore chat. A
+    // failure now returns before any live state is touched.
+    if (!cp.currentSessionHtml) {
+      return { written: false, reason: 'no-html' };
+    }
+    if (!cp.id) {
+      return { written: false, reason: 'no-session' };
+    }
     const cpMessages = toChatMessages(cp.messages);
-    setMessages(cpMessages);
-    setCurrentSessionHtml(cp.currentSessionHtml || null);
     // R5 L5: files added AFTER the checkpoint are in the live file
     // list but in neither the snapshot nor the checkpoint's list —
     // the old code replaced modifiedFiles with the checkpoint's and
@@ -2397,28 +2501,10 @@ export default function App() {
       const entry = liveFiles.find((e) => checkpointFileName(e) === extra);
       if (entry && !mergedModifiedFiles.includes(entry)) mergedModifiedFiles.push(entry);
     }
-    setModifiedFiles(mergedModifiedFiles);
-    modifiedFilesRef.current = mergedModifiedFiles;
-    setActionSteps(cp.actionSteps);
-    setPreviewKey((k) => k + 1);
-    if (cp.id) {
-      getSession(cp.id).then((sess) => {
-        if (sess) {
-          saveSession({
-            ...sess,
-            messages: cpMessages,
-            generatedHtml: cp.currentSessionHtml || sess.generatedHtml,
-            updatedAt: Date.now(),
-          }).catch(() => {});
-        }
-      }).catch(() => {});
-    }
-    if (!cp.currentSessionHtml) {
-      return { written: false, reason: 'no-html' };
-    }
-    if (!cp.id) {
-      return { written: false, reason: 'no-session' };
-    }
+    // Slice-24 M2 (second defect): sync actionStepsRef with the
+    // state — the old state-only update was overwritten by the next
+    // turn end, which normalizes from the stale ref.
+    const restoredSteps = cp.actionSteps ?? [];
     try {
       const res = await fetch('/api/tools/file-write', {
         method: 'POST',
@@ -2450,6 +2536,27 @@ export default function App() {
           // the index restore already succeeded, so this must not
           // turn the whole restore into a failure.
         }
+      }
+      // Disk write succeeded: only now replace the live chat and
+      // persist it, so a failed restore never destroys the chat.
+      setMessages(cpMessages);
+      setCurrentSessionHtml(cp.currentSessionHtml || null);
+      setModifiedFiles(mergedModifiedFiles);
+      modifiedFilesRef.current = mergedModifiedFiles;
+      setActionSteps(restoredSteps);
+      actionStepsRef.current = restoredSteps;
+      setPreviewKey((k) => k + 1);
+      const sess = await getSession(cp.id).catch(() => null);
+      if (sess) {
+        await saveSession({
+          ...sess,
+          messages: cpMessages,
+          generatedHtml: cp.currentSessionHtml || sess.generatedHtml,
+          // Slice-24 M4: persist the session-level lists too.
+          modifiedFiles: mergedModifiedFiles,
+          actionSteps: restoredSteps,
+          updatedAt: Date.now(),
+        }).catch(() => {});
       }
       const skippedFiles = checkpointSubPages(cp.modifiedFiles).filter((n) => !restoredFiles.includes(n));
       return { written: true, restoredFiles, skippedFiles, extraFiles };
@@ -3280,8 +3387,16 @@ export default function App() {
                   const file = e.target.files?.[0];
                   if (!file) return;
                   const reader = new FileReader();
+                  // Slice-24 L4: a corrupt/unreadable file used to
+                  // fail silently (no error handlers, no feedback).
+                  reader.onerror = () => {
+                    setError('ছবিটি পড়া যায়নি — ফাইলটি নষ্ট হতে পারে, অন্য একটি ছবি চেষ্টা করুন।');
+                  };
                   reader.onload = () => {
                     const img = new Image();
+                    img.onerror = () => {
+                      setError('ছবিটি খোলা যায়নি — ফাইলটি নষ্ট বা সমর্থিত ফরম্যাট নয়, অন্য একটি ছবি চেষ্টা করুন।');
+                    };
                     img.onload = () => {
                       const maxSide = 1024;
                       const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
