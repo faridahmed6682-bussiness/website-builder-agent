@@ -316,7 +316,12 @@ function parsePartFileList(raw: string, sessionId?: string): string[] {
   const seen = new Set<string>();
   // A "files:" label may ride along (files on the next line: `files: a, b`).
   const list = raw.replace(/^\s*files?\s*:\s*/i, '');
-  for (let tok of list.split(/[,;]|\band\b/i)) {
+  // L1: split on commas/semicolons and on the word `and` ONLY when it is
+  // whitespace-delimited. `\band\b` also splits inside hyphenated names
+  // (`salt-and-pepper.js` → `salt-` + `-pepper.js`, a phantom file), so
+  // the `and` separator must be flanked by whitespace. Padding with a
+  // space makes a leading/trailing `and` whitespace-delimited too.
+  for (let tok of ` ${list} `.split(/[,;]|\s+and\s+/i)) {
     tok = tok.trim().replace(/\s*\([^)]*\)\s*$/, '').trim();
     tok = tok.replace(/[.,;)]+$/, '').replace(/^\(+/, '').trim();
     tok = tok.replace(/^['"`]+|['"`]+$/g, '').trim();
@@ -1573,7 +1578,7 @@ export async function runParallelCoders(opts: {
     }, 15_000);
     heartbeatTimer.unref?.();
 
-    const mergePart = async (i: number, text: string, attempt: number, durationMs: number, filesOverride?: string[], groupNameOverride?: string): Promise<{ wroteAny: boolean; writeError?: string; retryableError?: string; perFileErrors: Record<string, string>; deterministicErrorFiles: string[] }> => {
+    const mergePart = async (i: number, text: string, attempt: number, durationMs: number, filesOverride?: string[], groupNameOverride?: string): Promise<{ wroteAny: boolean; allWrittenElsewhere: boolean; writeError?: string; retryableError?: string; perFileErrors: Record<string, string>; deterministicErrorFiles: string[] }> => {
       const part = parts[i];
       const files = filesOverride ?? part.files;
       const parsed = parseCoderOutput(text, part.files);
@@ -1584,6 +1589,11 @@ export async function runParallelCoders(opts: {
         aiderByFile.set(e.file, list);
       }
       let wroteAny = false;
+      // L3: a part whose files were ALL already written by an overlapping
+      // coder wrote nothing itself, but its files exist on disk — it is
+      // done, not failed. Tracked so the caller reports `done` instead
+      // of `failed` with a nonsense diagnose hint.
+      let allWrittenElsewhere = files.length > 0;
       const writtenBefore = writtenSet.size;
       let writeError: string | undefined;
       let retryableError: string | undefined;
@@ -1615,6 +1625,7 @@ export async function runParallelCoders(opts: {
           }
           continue;
         }
+        allWrittenElsewhere = false;
         let content = parsed.get(f);
         let fromAider = false;
         if (content === undefined) {
@@ -1717,7 +1728,7 @@ export async function runParallelCoders(opts: {
         withGroup(renderCompletionOutput(i, attempt), activeGroupName),
         Math.max(0.1, durationMs / 1000),
       );
-      return { wroteAny, perFileErrors, deterministicErrorFiles, ...(writeError ? { writeError } : {}), ...(retryableError ? { retryableError } : {}) };
+      return { wroteAny, allWrittenElsewhere, perFileErrors, deterministicErrorFiles, ...(writeError ? { writeError } : {}), ...(retryableError ? { retryableError } : {}) };
     };
 
     interface WorkerCallOutput {
@@ -1862,18 +1873,22 @@ export async function runParallelCoders(opts: {
               lastTextByPart[i] = item.value.text;
               const merged = await mergePart(i, item.value.text, 1, durationMs);
               const wroteAny = merged.wroteAny;
+              // L3: every file already written by an overlapping coder —
+              // the part is done (its files are on disk), not failed.
+              const doneElsewhere = !wroteAny && merged.allWrittenElsewhere;
+              const done = wroteAny || doneElsewhere;
               wroteAnyByPart[i] = wroteAny;
               retryableErrorByPart[i] = merged.retryableError;
               perFileErrorsByPart[i] = merged.perFileErrors;
               deterministicErrorFilesByPart[i] = merged.deterministicErrorFiles;
-              if (!wroteAny) {
+              if (!done) {
                 console.warn(`[parallel-build] coder ${String(i + 1)}/${String(n)} (${key.id}, ${fulfilled?.model ?? 'unknown'}) wrote nothing — ${merged.writeError ?? diagnoseCoderOutput(item.value.text, part.files).hint}`);
               }
               const firstReasons = [...new Set(Object.values(merged.perFileErrors))];
               partResults[i] = {
                 ...base,
-                status: wroteAny ? 'done' : 'failed',
-                ...(wroteAny ? {} : {
+                status: done ? 'done' : 'failed',
+                ...(done ? {} : {
                   failureReason: firstReasons.length > 0
                     ? firstReasons.join('; ')
                     : (merged.writeError ?? diagnoseCoderOutput(item.value.text, part.files).hint),
@@ -1884,8 +1899,8 @@ export async function runParallelCoders(opts: {
               const partDoneCount = part.files.filter((f) => writtenSet.has(f)).length;
               opts.sendEvent?.({
                 type: 'action',
-                action: wroteAny
-                  ? `✅ Parallel coder ${String(i + 1)}/${String(n)} finished (${String(partDoneCount)}/${String(part.files.length)} files)`
+                action: done
+                  ? `✅ Parallel coder ${String(i + 1)}/${String(n)} finished (${String(partDoneCount)}/${String(part.files.length)} files)${doneElsewhere ? ' — files written by another coder' : ''}`
                   : `⚠️ Parallel coder ${String(i + 1)}/${String(n)} wrote 0/${String(part.files.length)} files — checking retry`,
               });
             });
@@ -1914,8 +1929,12 @@ export async function runParallelCoders(opts: {
       }
 
       if (opts.isCancelled?.()) {
+        // L2: coders already ran (and may have written files) by this
+        // point, so `ran` is true — false is only for cancellation
+        // before launch (see the docstring above).
         return {
           ...empty,
+          ran: true,
           cancelled: true,
           writtenFiles,
           skippedFiles: parts.flatMap((p, i) => (partResults[i]?.status === 'done' ? [] : p.files)),
@@ -1962,14 +1981,27 @@ export async function runParallelCoders(opts: {
       // shorter than failedIdx (pool short, or a test passing fewer
       // spares), so spareKeys[p] is genuinely nullable and the retry
       // below must handle an unpinned spare.
-      const spareKeys: Array<RouterKey | undefined> = opts.spareKeys ?? await assignSpareKeys(
-        new Set(keys.map((k) => k.id)),
-        failedIdx.length,
-        leaseHolder,
-        runOwnerKey,
-        new Set(keys.map((k) => routerKeyGroup(k))),
-        runGoogleSub,
-      );
+      // M1: a key-pool READ failure while gathering spares must not
+      // discard the partial first-pass result — the retry is best-effort
+      // (its docstring: an empty list means the retry runs unpinned on
+      // the cheap chain instead of not running at all). Only a
+      // non-pool-read error still propagates. The throw-before-the-run
+      // behaviour in assignDistinctKeys is unaffected.
+      let spareKeys: Array<RouterKey | undefined>;
+      try {
+        spareKeys = opts.spareKeys ?? await assignSpareKeys(
+          new Set(keys.map((k) => k.id)),
+          failedIdx.length,
+          leaseHolder,
+          runOwnerKey,
+          new Set(keys.map((k) => routerKeyGroup(k))),
+          runGoogleSub,
+        );
+      } catch (err) {
+        if (!isKeyPoolReadFailed(err)) throw err;
+        console.error('[parallel-build] Spare-key pool read failed (KEY_POOL_READ_FAILED) — retry runs unpinned; partial first-pass result is kept.');
+        spareKeys = [];
+      }
       for (const sk of spareKeys) if (sk) leasedKeys.push(sk);
       failedIdx.forEach((i, p) => {
         const retryGroup = spareKeys[p]?.group ?? keys[i]?.group;
@@ -2131,7 +2163,11 @@ export async function runParallelCoders(opts: {
           partResults[i] = { ...partResults[i], groupName: spareGroup };
         }
         const wroteAny = merged.wroteAny;
-        if (!wroteAny) {
+        // L3 (retry): a retry file already written by another coder's
+        // retry is done, not failed.
+        const doneElsewhere = !wroteAny && merged.allWrittenElsewhere;
+        const done = wroteAny || doneElsewhere;
+        if (!done) {
           console.warn(`[parallel-build] coder ${String(i + 1)}/${String(n)} retry (${keys[i].id}, ${v.model}) wrote nothing — ${merged.writeError ?? diagnoseCoderOutput(v.text, parts[i].files).hint}`);
         }
         // M28: preserve the first attempt's reason alongside the retry's;
@@ -2151,10 +2187,10 @@ export async function runParallelCoders(opts: {
           promptTokens: prev.promptTokens + (v.usage?.prompt_tokens ?? estimateTokens(v.userPrompt)),
           completionTokens: prev.completionTokens + (v.usage?.completion_tokens ?? estimateTokens(v.text)),
           estimated: prev.estimated || !v.usage,
-          status: wroteAny ? 'done' : 'failed',
-          failureReason: wroteAny ? undefined : (prev.failureReason ? `first attempt: ${prev.failureReason}; retry: ${retryReason}` : retryReason),
+          status: done ? 'done' : 'failed',
+          failureReason: done ? undefined : (prev.failureReason ? `first attempt: ${prev.failureReason}; retry: ${retryReason}` : retryReason),
           ...(Object.keys(mergedReasons).length > 0 ? { perFileReasons: mergedReasons } : {}),
-          rawPreview: wroteAny ? undefined : v.text.slice(0, 500),
+          rawPreview: done ? undefined : v.text.slice(0, 500),
         };
       }
     }
@@ -2230,7 +2266,15 @@ export function sessionFileTarget(f: string, sessionId?: string | null): string 
   // file of `../x` (or an absolute path, or `projects/../../x`) used to
   // escape the session dir.
   const cleaned = path.posix.normalize((f || '').replace(/\\/g, '/').replace(/^\/+/, ''));
-  if (cleaned === '.' || cleaned === '..' || cleaned.startsWith('../') || path.posix.isAbsolute(cleaned)) {
+  // L4: for exactly `.` / `..` the basename IS the escape
+  // (`basename('..')` is `'..'`), so appending it verbatim clamps
+  // nothing — `projects/<s>/..` escapes the session dir and
+  // `projects/<s>/.` is a directory, not a file. Fall back to a literal
+  // file name inside the session dir instead.
+  if (cleaned === '.' || cleaned === '..') {
+    return `${base}/file`;
+  }
+  if (cleaned.startsWith('../') || path.posix.isAbsolute(cleaned)) {
     return `${base}/${path.posix.basename(cleaned)}`;
   }
   // C1: a bare `projects/<file>` (exactly two segments — the session-less
