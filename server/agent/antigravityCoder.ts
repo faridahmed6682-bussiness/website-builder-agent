@@ -39,6 +39,7 @@ import {
   DEFAULT_TIMEOUT_MS,
   startAntigravityTask,
 } from "./antigravity.ts";
+import { KARPATHY_GUIDELINES } from "./karpathyGuidelines.ts";
 import { isPermanentInvalidKeyError, keyFingerprint, leaseKey, releaseKey } from "./keyState.ts";
 import { listRouterKeys, recordRouterKeyFailure, type RouterKey } from "../router/keys.ts";
 import type { CoderFn } from "./parallelBuild.ts";
@@ -62,12 +63,19 @@ const ANTIGRAVITY_WORKSPACE_NOTE =
  * + Aider SEARCH/REPLACE) is wrong for it: pasted file contents burn
  * the token budget and the Aider format is meaningless to a workspace
  * agent. This prompt replaces opts.system wholesale; the snapshot
- * collection (not the reply) is the deliverable. */
-const ANTIGRAVITY_SYSTEM_PROMPT = [
+ * collection (not the reply) is the deliverable.
+ *
+ * Exported for the Karpathy proof test (test-karpathy-guidelines.ts):
+ * the Antigravity prompt must carry the same shared Karpathy block as
+ * the chat coder, verbatim. */
+export const ANTIGRAVITY_SYSTEM_PROMPT = [
   'You are a background Coder worker in a parallel multi-agent build. You NEVER talk to the user — the main agent does that.',
   'Write ONLY the files assigned to you, in your sandbox workspace, with their complete contents — the files in your workspace are the deliverable.',
   'Follow the shared design in the architecture spec so your files match the other parts. Do not write any file outside your assigned list.',
   'Token discipline (nonhuman): minimal correct diff, no narration, no filler, no unrequested comments/blank-line padding, and no re-printing unchanged code. Never cut validation, auth, or escaping to save tokens.',
+  // Karpathy coding guidelines (karpathyGuidelines.ts) — the same shared
+  // block the chat coder carries, so both engines follow the same rules.
+  KARPATHY_GUIDELINES,
 ].join('\n');
 
 /** PAR-M4: the chat coder's output-format reminder (`--- FILE: ---` /

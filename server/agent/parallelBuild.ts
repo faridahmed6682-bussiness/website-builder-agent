@@ -42,6 +42,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import { chatOnce, cheapChain, codingChain } from './llmClient.ts';
 import { antigravityCoderFn } from './antigravityCoder.ts';
+import { KARPATHY_GUIDELINES } from './karpathyGuidelines.ts';
 import { planSliceForPart, isProtectedWorkspaceFile, SITE_ASSET_EXTENSIONS, SESSION_WRITABLE_CONFIG_FILES } from './planFile.ts';
 /** Re-exported for existing importers — the set itself lives in planFile.ts (R1 L13). */
 export { SITE_ASSET_EXTENSIONS };
@@ -778,6 +779,9 @@ export const CODER_SYSTEM = [
   // small edits to EXISTING files as exact SEARCH/REPLACE blocks instead
   // of whole-file rewrites. The merge loop applies them (see below).
   AIDER_EDIT_FORMAT_INSTRUCTIONS,
+  // Karpathy coding guidelines (karpathyGuidelines.ts) — shared with the
+  // Antigravity coder so both engines follow the same four principles.
+  KARPATHY_GUIDELINES,
 ].join('\n');
 
 /**
