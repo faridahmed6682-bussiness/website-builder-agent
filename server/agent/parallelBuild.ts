@@ -773,6 +773,7 @@ export const CODER_SYSTEM = [
   '--- END FILE ---',
   'Rules: output ONLY the file blocks (no explanation, no markdown fences, no code in chat). Write complete, working files — never truncate or summarise. Follow the shared design in the architecture spec so your files match the other parts. Do not write any file outside your assigned list.',
   'Token discipline (nonhuman): minimal correct diff, no narration, no filler, no unrequested comments/blank-line padding, and no re-printing unchanged code. Never cut validation, auth, or escaping to save tokens.',
+  'Minimum-code ladder (ponytail): take the first rung that fully works — (1) does it need to exist, (2) already in this codebase, (3) stdlib/platform feature, (4) installed dependency, (5) one line, (6) otherwise the minimum code that works. No unrequested abstraction, wrapper, option, or "for later" code; deletion beats addition.',
   'If you cannot use that format, put each file in its own markdown code fence with the file path as the fence info string (```src/components/Navbar.tsx) — never mix formats in one reply.',
   '',
   // Aider SEARCH/REPLACE (diff-fenced — Aider's Gemini-family format):

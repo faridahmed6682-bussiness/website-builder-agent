@@ -1,6 +1,6 @@
 export interface SkillDefinition {
   name: string;
-  category: 'design' | 'migration' | 'backend' | 'ai' | 'realtime' | 'spatial' | 'workflow' | 'superpowers' | 'aitmpl' | 'voltagent' | 'anthropic' | 'aitmpl-agents' | 'agent-skills' | 'cal1888' | 'ok-skills' | 'code-review' | 'pocock' | 'nonhuman';
+  category: 'design' | 'migration' | 'backend' | 'ai' | 'realtime' | 'spatial' | 'workflow' | 'superpowers' | 'aitmpl' | 'voltagent' | 'anthropic' | 'aitmpl-agents' | 'agent-skills' | 'cal1888' | 'ok-skills' | 'code-review' | 'pocock' | 'nonhuman' | 'ponytail';
   description: string;
   triggers: string[];
   instructions: string;
@@ -5087,6 +5087,37 @@ export const CODING_SKILLS_REGISTRY: SkillDefinition[] = [
 3. Verify with \`npx tsc --noEmit\` + \`npm run build\` (site) or ktlint / Android Lint (app) before reporting done.
 4. Free models only; no keys or secrets in code, logs, or chat.
 5. Full verbatim text: server/agent/skills/ok-skills/karpathy-guidelines/SKILL.md — read it with view_file before following this skill.`
+  },
+  // ---- Ponytail (DietrichGebert/ponytail v5.3.3, MIT) ----
+  // Lazy senior dev mode: the smallest change that fully solves the task.
+  // The 6-rung reuse-first ladder is inlined here (it is short) because
+  // matched skills are pre-loaded with their registry instructions, not
+  // the inlined SKILL.md — read_skill inlines the full verbatim text.
+  // Complements karpathy-guidelines (think first, simplest, surgical,
+  // verify): ponytail adds the ladder, the shortcut: convention, and the
+  // reply footer. The ladder is also always on in the coder system
+  // prompt (websiteDeployer.ts) and in CODER_SYSTEM (parallelBuild.ts).
+  {
+    name: 'ponytail',
+    category: 'ponytail',
+    description: 'Lazy senior dev mode: the smallest change that fully solves the task — reuse-first 6-rung ladder, no unrequested abstractions, one small test for non-trivial logic.',
+    triggers: ['ponytail', 'yagni', 'simplest solution', 'over-engineering', 'overengineered', 'bloat', 'minimum code', 'shortest diff', 'less code', 'be lazy'],
+    instructions: `# Ponytail — lazy senior dev mode (DietrichGebert/ponytail v5.3.3, MIT; benchmarked: -53% code, -45% tokens, 98% of risky logic ships with a test).
+The best code is the code never written. Solve the whole problem with the least new code. Before you write, read the task and the code it touches; list every place the change must reach (callers, tests, fixtures, config, exports) and what it could break. That is scope — extra features are not.
+Take the first rung that fully works:
+1. Does it need to exist? Skip features, options and flexibility nobody asked for; name them in one line.
+2. Already in this codebase (a helper, component, service, pattern)? Use it the way the surrounding code does.
+3. Standard library or a platform feature? Use it, unless the project has its own.
+4. An installed dependency? Use it. Never add a dependency for a few lines.
+5. Can it be one line a reader gets at a glance? One line.
+6. Otherwise: the minimum code that works.
+- Be lazy about the solution, never about the change itself: finish every part the task needs, including the callers, tests and fixtures your change breaks. No abstraction, wrapper, type conversion, option, config, boilerplate or "for later" code nobody asked for. Deletion beats addition. Keep the structure the codebase already has.
+- Bug fix: before you edit, grep every caller of the function you touch, then fix the root cause once in the shared code. Code you move or merge keeps its error handling and validation.
+- Lazy code without its check is unfinished: new non-trivial logic (a branch, a loop, a parser, money or security, or a whole new script or app) leaves one small test or an assert-based self-check. A shortcut with a known limit gets a comment: \`shortcut: <the limit>, <when to upgrade>\`.
+- Never cut: validation at trust boundaries, error handling that prevents data loss, security, accessibility, anything the user asked for.
+- End your reply with one or two lines: what you skipped or did not check, and any risk the user must know.
+- Levels: lite (name the smaller option, let the user pick), full (default), ultra (also question the request before building). The user switches level by saying "ponytail lite|full|ultra" or "stop ponytail" in chat — there is no slash command in Nexus.
+- Full verbatim text: server/agent/skills/ponytail/SKILL.md — read it with view_file before following this skill.`
   },
   {
     name: 'ledger-tasks-yylo',

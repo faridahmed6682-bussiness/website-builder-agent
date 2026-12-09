@@ -16,6 +16,7 @@ const {
 } = await import('../skillsRegistry.ts');
 const { executeServerTool } = await import('../geminiService.ts');
 const { CODER_SYSTEM } = await import('../parallelBuild.ts');
+const { getNexusSystemInstruction } = await import('../websiteDeployer.ts');
 const { buildTokenBreakdown } = await import('../buildTokenBreakdown.ts');
 const { addLlmStep, newTurnUsage, usageTotals } = await import('../usage.ts');
 
@@ -121,6 +122,25 @@ await check('Item 2: buildTokenBreakdown comparison measurement across baseline 
   assert.strictEqual(nhBreakdown.totals.totalTokens, 7552);
   assert.ok(nhBreakdown.totals.completionTokens < baseBreakdown.totals.completionTokens, 'nonhuman reduces completion tokens');
   assert.ok(CODING_SKILLS_REGISTRY.some((s) => s.name === 'shadcn-admin-dashboard'));
+});
+
+await check('Item 3: ponytail skill exists, resolves via read_skill, and the ladder is wired into both coder prompts', async () => {
+  const def = getSkillByName('ponytail');
+  assert.ok(def && def.category === 'ponytail', 'Missing ponytail registry entry');
+  assert.ok(def.triggers.includes('yagni'), 'ponytail triggers must include yagni');
+  const out = (await executeServerTool('read_skill', { SkillName: 'ponytail' })) as Record<string, unknown>;
+  assert.strictEqual(out.error, undefined, 'read_skill failed for ponytail');
+  assert.strictEqual(out.fullTextIncluded, true, 'Expected fullTextIncluded for ponytail');
+  const fileOnDisk = await fs.readFile(path.resolve('server/agent/skills/ponytail', 'SKILL.md'), 'utf-8');
+  assert.ok(fileOnDisk.includes('Take the first option that fully works'), 'SKILL.md must carry the upstream ladder');
+  assert.ok(fileOnDisk.includes('DietrichGebert/ponytail'), 'SKILL.md must cite the upstream repo');
+  assert.ok(fileOnDisk.includes('shortcut:'), 'SKILL.md must carry the shortcut: convention');
+  const matched = matchSkillsForPrompt('use ponytail yagni, keep it minimal', 3, { isBuildOrFix: true }).map((s) => s.name);
+  assert.ok(matched.includes('ponytail'), `Expected ponytail matched, got: ${matched.join(', ')}`);
+  assert.ok(CODER_SYSTEM.includes('Minimum-code ladder (ponytail)'), 'CODER_SYSTEM must carry the ponytail ladder line');
+  const instruction = getNexusSystemInstruction('general');
+  assert.ok(instruction.includes('MINIMUM-CODE LADDER'), 'coder system prompt must carry the ponytail ladder section');
+  assert.ok(instruction.includes("read_skill('ponytail')"), 'coder system prompt must point at the ponytail skill');
 });
 
 console.log(`test-carried-skills: ${String(total - failures.length)}/${String(total)} checks passed`);
