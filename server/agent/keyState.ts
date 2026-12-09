@@ -258,8 +258,15 @@ export async function reserveDailyUse(provider: string, apiKey: string, ownerUid
       }
     }
     rollDayBucket(entry, now);
-    if (isSharedBudgetProvider(provider)) bumpProviderDayCount(provider, now, ownerUid);
-    else entry.usesToday++;
+    // Slice-05 L2: for a shared-budget provider the governing counter
+    // is the provider counter — but the PER-KEY usesToday must move
+    // too, or isKeyOverDailyBudget (the per-key gate) can never fire
+    // for a Groq/OpenRouter key sent via the reserve path. The
+    // already-reserved success path below must NOT bump it again.
+    if (isSharedBudgetProvider(provider)) {
+      bumpProviderDayCount(provider, now, ownerUid);
+      entry.usesToday++;
+    } else entry.usesToday++;
     entry.lastUsedAt = now;
     await writeKeyStateAtomic();
     return true;
@@ -277,10 +284,21 @@ export async function refundDailyUse(provider: string, apiKey: string, ownerUid?
     if (isSharedBudgetProvider(provider)) {
       const key = providerDayKey(provider, now, ownerUid);
       const row = providerDayCounts.get(key);
+      let changed = false;
       if (row && row.day === pacificDayString(now) && row.count > 0) {
         row.count--;
-        await writeKeyStateAtomic();
+        changed = true;
       }
+      // Slice-05 L2 (refund half): reserveDailyUse bumps the per-key
+      // usesToday for shared-budget providers too, so a refund must
+      // undo that half as well — otherwise a failed send leaves a
+      // phantom per-key use behind.
+      const entry = entries.get(mapKey(provider, keyFingerprint(apiKey), ownerUid));
+      if (entry && entry.dayBucket === pacificDayString(now) && entry.usesToday > 0) {
+        entry.usesToday--;
+        changed = true;
+      }
+      if (changed) await writeKeyStateAtomic();
       return;
     }
     const entry = entries.get(mapKey(provider, keyFingerprint(apiKey), ownerUid));
@@ -556,7 +574,17 @@ async function doLoadEntries(): Promise<void> {
     }
     providerDayCounts = nextCounts;
     if (scrubbedOnLoad) {
-      await saveEntries().catch((e: unknown) => { console.error('[key-state] Could not rewrite key-state.json after scrubbing a stored lastError:', e); });
+      // Slice-05 M1: write DIRECTLY, never via saveEntries() here.
+      // saveEntries() chains on saveQueue, and this load can run
+      // INSIDE a saveQueue task (reserveDailyUse / refundDailyUse run
+      // their whole body inside saveQueue.then(...)) — awaiting
+      // saveEntries() from there waits on saveQueue, which waits on
+      // the outer task, which waits on this load: a circular wait
+      // that never settles. The direct write is safe: entries and
+      // providerDayCounts are already assigned above, and every other
+      // writer awaits this load (entriesLoadPromise) before it can
+      // save, so no concurrent save can interleave.
+      await writeKeyStateAtomic().catch((e: unknown) => { console.error('[key-state] Could not rewrite key-state.json after scrubbing a stored lastError:', e); });
     }
   } catch {
     // No key-state file yet — start empty.
@@ -741,6 +769,16 @@ export async function recordKeyFailure(
   const now = Date.now();
   const entry = getOrCreate(provider, apiKey, ownerUid);
   const wasDisabled = entry.status === 'disabled';
+  // Slice-05 L1: a manually disabled key's diagnostic fields are its
+  // record of WHY it was disabled — the branches below overwrite
+  // lastError / limitKind / cooldownUntil / disabledReason (e.g. a
+  // 429-RPD failure would relabel it "daily limit — resets midnight
+  // Pacific" with limitKind 'rpd'). Capture them now and restore them
+  // below when the key was already disabled.
+  const prevLastError = entry.lastError;
+  const prevLimitKind = entry.limitKind;
+  const prevCooldownUntil = entry.cooldownUntil;
+  const prevDisabledReason = entry.disabledReason;
   entry.lastUsedAt = now;
   entry.consecutiveFailures++;
   const status = opts.status;
@@ -771,8 +809,18 @@ export async function recordKeyFailure(
     entry.cooldownUntil = now + 60 * 1000;
     entry.lastError = opts.message ? scrubKeyMaterial(opts.message).slice(0, 120) : `HTTP ${String(status || 'error')}`;
   }
-  // A failure never silently re-enables a manually disabled key.
-  if (wasDisabled) entry.status = 'disabled';
+  // A failure never silently re-enables a manually disabled key — and
+  // never rewrites its diagnostic fields either (Slice-05 L1): the
+  // manual disable reason / last error / park stay as the disabler
+  // left them, so the Keys tab shows why the key was disabled instead
+  // of the latest transient failure.
+  if (wasDisabled) {
+    entry.status = 'disabled';
+    entry.lastError = prevLastError;
+    entry.limitKind = prevLimitKind;
+    entry.cooldownUntil = prevCooldownUntil;
+    entry.disabledReason = prevDisabledReason;
+  }
   await saveEntries();
   return toView(entry, now);
 }
@@ -981,6 +1029,14 @@ export async function pruneKeyStates(nowMs = Date.now()): Promise<number> {
   const cutoff = nowMs - PRUNE_AFTER_MS;
   let dropped = 0;
   for (const [key, entry] of [...entries]) {
+    // Slice-05 M2: a 'disabled' (401) entry is the ONLY durable record
+    // of that key being dead — the pool doc's disabled flag is never
+    // set on a 401 and the dashboard-key save persists no disable.
+    // A disabled key is never selected, so it is necessarily idle;
+    // pruning it would resurrect it as 'live' on next sight and the
+    // monthly 401 cycle would repeat. Disabled entries are never
+    // pruned — only enableKey() / reenableIfDisabled() revive them.
+    if (entry.status === 'disabled') continue;
     const lastActivity = Math.max(entry.lastUsedAt, entry.lastSuccessAt, entry.firstSeenAt);
     if (lastActivity < cutoff) {
       entries.delete(key);

@@ -44,6 +44,12 @@ export const SECRET_BASENAMES: ReadonlySet<string> = new Set([
   '.oauth-config.json',
   'firebase-enc-key',
   'github-enc-key',
+  // Slice-05 H1: the pool-encryption key file (data/key-pool-enc-key,
+  // userKeyPools.ts) holds the raw 32-byte AES key that decrypts every
+  // pool key — it must be denied wherever it sits, like its firebase- /
+  // github-enc-key siblings. Its .corrupt-<ts> backups are covered by
+  // the 'key-pool-enc-key' prefix rule below.
+  'key-pool-enc-key',
 ]);
 
 /** Basename prefixes that are secret whatever follows them. */
@@ -61,6 +67,10 @@ const SECRET_BASENAME_PREFIXES = [
   // this is defence-in-depth, not a live leak.
   '.server-auth-token',
   '.nexus_local.db',
+  // Slice-05 H1: covers data/key-pool-enc-key.corrupt-<ts> backups
+  // (created by getOrCreateFileKey in userKeyPools.ts when the key
+  // file is corrupt) — the same variant pattern as .server-auth-token.
+  'key-pool-enc-key',
 ];
 
 /** True when `name` (a basename, or a path whose basename is used) is a secret store. */

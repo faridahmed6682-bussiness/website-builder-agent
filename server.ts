@@ -160,7 +160,7 @@ function isPathInside(dir: string, target: string): boolean {
  * with server/agent/secretDenyList.ts (the shared list — see
  * isSecretBasename); this Set is the exact-name subset for callers that
  * need a Set. */
-export const PROJECT_SECRET_FILE_NAMES = new Set(['.secrets.json', '.env', '.env.local', '.env.production', '.nexus_sticky_key.json', '.server-auth-token', 'google-services.json', '.nexus_local.db', 'router-keys.json', 'secrets.json', '.npmrc', '.netrc', 'id_rsa', 'id_ed25519', '.oauth-config.json', 'firebase-enc-key', 'github-enc-key']);
+export const PROJECT_SECRET_FILE_NAMES = new Set(['.secrets.json', '.env', '.env.local', '.env.production', '.nexus_sticky_key.json', '.server-auth-token', 'google-services.json', '.nexus_local.db', 'router-keys.json', 'secrets.json', '.npmrc', '.netrc', 'id_rsa', 'id_ed25519', '.oauth-config.json', 'firebase-enc-key', 'github-enc-key', 'key-pool-enc-key']);
 
 /** True when a /projects request must never be served: any dotfile path
  * segment (`.env`, `.secrets.json`, `.git/…`), a secret basename
@@ -197,6 +197,11 @@ const DATA_STORE_REL_PATHS = new Set([
   'data/agent-usage.json',
   'data/firebase-config.enc.json',
   'data/firebase-enc-key',
+  // Slice-05 H1: the pool-encryption key file (userKeyPools.ts) — the
+  // raw 32-byte AES key decrypting every pool key. Its .corrupt-<ts>
+  // backups are covered by the shared deny-list prefix rule
+  // (secretDenyList.ts), not by this exact-path set.
+  'data/key-pool-enc-key',
   'data/github-oauth-states.json',
   'data/deploy-services.json',
   'data/nexus-store.json',

@@ -70,7 +70,7 @@
 import crypto from 'node:crypto';
 import fs from 'fs/promises';
 import path from 'path';
-import type { Firestore } from 'firebase-admin/firestore';
+import type { Firestore, Transaction } from 'firebase-admin/firestore';
 import { getFirestoreDb } from './durableMemory.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -338,9 +338,37 @@ async function readExistingFileKey(): Promise<Buffer | null> {
   }
 }
 
+/** Slice-05 L4: the in-flight file-key generation, shared by
+ * concurrent first callers. getOrCreateFileKey's check-then-create
+ * (read → generate → write) has no exclusivity: two concurrent first
+ * calls could each generate a different 32-byte key, the last write
+ * winning and keys encrypted under the loser's key becoming
+ * undecryptable. The generation runs once, behind this promise; the
+ * ref is cleared when it settles so a later call re-reads the file
+ * (a rotated-away key is never served from a stale cache). */
+let fileKeyGeneration: Promise<Buffer> | null = null;
+
 async function getOrCreateFileKey(): Promise<Buffer> {
   const existing = await readExistingFileKey();
   if (existing) return existing;
+  if (!fileKeyGeneration) {
+    // No await between the check and the assignment, so two callers
+    // racing here cannot both start a generation.
+    fileKeyGeneration = generateFileKey().finally(() => {
+      fileKeyGeneration = null;
+    });
+  }
+  return fileKeyGeneration;
+}
+
+/** The generation half of getOrCreateFileKey: runs at most once at a
+ * time (see fileKeyGeneration above). Re-reads the file first — a
+ * concurrent process may have written a valid key after the caller's
+ * initial read — and only then treats a present-but-unparsable file
+ * as corrupt (preserved as .corrupt-<ts>, like the other stores). */
+async function generateFileKey(): Promise<Buffer> {
+  const rechecked = await readExistingFileKey();
+  if (rechecked) return rechecked;
   await fs.mkdir(DATA_DIR, { recursive: true });
   try {
     await fs.access(KEY_FILE);
@@ -534,7 +562,60 @@ async function writePool(uid: string, provider: UserKeyProvider, doc: UserKeyPoo
   const handle = getCloudHandle(uid);
   if (!handle) throw new Error('Key pools are unavailable — cloud storage is not configured.');
   const stamped: UserKeyPoolDoc = { ...doc, ownerUid: uid, provider, schemaVersion: 1, updatedAtMs: Date.now() };
-  await poolDocRef(handle.db, handle.uid, provider).set(stamped, { merge: true });
+  // Slice-05 L3: the write races the same 2500 ms rejecting timeout as
+  // the reads (Fix 3) — a hung Firestore write must fail bounded
+  // instead of hanging the API request indefinitely. A timeout
+  // rejection does not cancel an in-flight write; for these
+  // idempotent pool writes a late commit is benign.
+  await getWithReadTimeout(poolDocRef(handle.db, handle.uid, provider).set(stamped, { merge: true }));
+}
+
+/** Slice-05 M3: run a pool-doc read-modify-write inside a Firestore
+ * transaction when the handle supports it (the real Admin SDK), so
+ * two concurrent writers (two Keys-tab bulk uploads, two browser
+ * tabs, a delete racing an add) cannot silently drop each other's
+ * keys — the old read-then-`set` let the last writer win over a stale
+ * read. `mutate` must be IDEMPOTENT and derive the next doc from the
+ * doc it is handed: the SDK retries it on contention (ABORTED /
+ * UNAVAILABLE), so it may run more than once. A mutate that returns
+ * null makes no write. A plain Error thrown by `mutate` (e.g. pool
+ * full) is NOT retried by the SDK and propagates unchanged.
+ *
+ * Test doubles without runTransaction fall back to the plain
+ * read-modify-write (readPool + writePool) — the same behaviour as
+ * before, for fakes only.
+ *
+ * The whole transaction is raced against the read timeout (L3): a
+ * hung Firestore must fail bounded instead of hanging the API
+ * request. A timeout rejection does not cancel an in-flight commit —
+ * for these idempotent mutations a late commit is benign (a retried
+ * add dedupes by key id, a retried delete is a no-op). */
+async function mutatePool(
+  uid: string,
+  provider: UserKeyProvider,
+  mutate: (doc: UserKeyPoolDoc | null) => UserKeyPoolDoc | null,
+): Promise<boolean> {
+  const handle = getCloudHandle(uid);
+  if (!handle) throw new Error('Key pools are unavailable — cloud storage is not configured.');
+  const ref = poolDocRef(handle.db, handle.uid, provider);
+  if (typeof handle.db.runTransaction === 'function') {
+    return getWithReadTimeout(
+      handle.db.runTransaction(async (tx: Transaction) => {
+        const snap = await tx.get(ref);
+        const data: unknown = snap.exists ? snap.data() : null;
+        const doc = isPoolDoc(data) && data.ownerUid === uid ? data : null;
+        const next = mutate(doc);
+        if (!next) return false;
+        tx.set(ref, { ...next, ownerUid: uid, provider, schemaVersion: 1, updatedAtMs: Date.now() }, { merge: true });
+        return true;
+      }),
+    );
+  }
+  const doc = await readPool(uid, provider);
+  const next = mutate(doc);
+  if (!next) return false;
+  await writePool(uid, provider, next);
+  return true;
 }
 
 export interface AddPoolKeysInput {
@@ -562,22 +643,15 @@ export async function addKeysToPool(
   const clean = cleanUid(uid);
   if (!clean) throw new Error('A signed-in Google account is required to add keys to a pool.');
   if (!isUserKeyProvider(provider)) throw new Error('Unknown provider for key pool.');
-  const existing = (await readPool(clean, provider)) ?? {
-    ownerUid: clean,
-    provider,
-    schemaVersion: 1 as const,
-    updatedAtMs: Date.now(),
-    keys: [],
-  };
-  if (existing.keys.length >= MAX_KEYS_PER_PROVIDER) {
-    throw new Error(`This provider's pool already holds ${String(MAX_KEYS_PER_PROVIDER)} keys — delete one first.`);
-  }
-  const added: MaskedPoolKey[] = [];
+  // Validate + encrypt BEFORE the transaction: format, label and
+  // within-batch dedupe do not depend on the stored doc, so they stay
+  // outside it. Dedupe against the stored pool and the cap happen
+  // INSIDE mutatePool, against the doc the transaction read.
+  const candidates: UserPoolKeyEntry[] = [];
   const rejected: AddPoolKeysResult['rejected'] = [];
-  const seenIds = new Set(existing.keys.map((k) => k.id));
+  const seenIds = new Set<string>();
   const encKey = await getPrimaryEncryptionKey();
   const now = Date.now();
-  const nextKeys = [...existing.keys];
   for (const raw of raws) {
     const value = (raw.key || '').trim();
     const hint = `${value.slice(0, 4)}…`;
@@ -592,10 +666,6 @@ export async function addKeysToPool(
     const id = poolKeyIdForValue(value);
     if (seenIds.has(id)) {
       rejected.push({ hint, reason: 'This key is already in the pool.' });
-      continue;
-    }
-    if (nextKeys.length >= MAX_KEYS_PER_PROVIDER) {
-      rejected.push({ hint, reason: `Pool cap of ${String(MAX_KEYS_PER_PROVIDER)} keys reached.` });
       continue;
     }
     const projectId = normalizePoolLabel(raw.projectId);
@@ -617,21 +687,61 @@ export async function addKeysToPool(
       ...(group ? { group } : {}),
       addedAtMs: now,
     };
-    nextKeys.push(entry);
+    candidates.push(entry);
     seenIds.add(id);
-    added.push(toMasked(entry, provider));
   }
-  if (added.length > 0) {
-    await writePool(clean, provider, { ...existing, keys: nextKeys });
-  }
-  return { added, rejected };
+  // Slice-05 M3: the stored-doc dedupe + cap + append run inside the
+  // transaction, so a concurrent writer's keys cannot be dropped.
+  // `landed` / `blocked` are ASSIGNED (not appended) on every
+  // invocation — the SDK may retry the function, and only the final
+  // invocation's values describe the committed write.
+  let landed: MaskedPoolKey[] = [];
+  let blocked: Array<{ hint: string; reason: string }> = [];
+  await mutatePool(clean, provider, (doc) => {
+    const existing: UserKeyPoolDoc = doc ?? {
+      ownerUid: clean,
+      provider,
+      schemaVersion: 1 as const,
+      updatedAtMs: Date.now(),
+      keys: [],
+    };
+    if (existing.keys.length >= MAX_KEYS_PER_PROVIDER && candidates.length > 0) {
+      throw new Error(`This provider's pool already holds ${String(MAX_KEYS_PER_PROVIDER)} keys — delete one first.`);
+    }
+    const ids = new Set(existing.keys.map((k) => k.id));
+    const nextKeys = [...existing.keys];
+    const landedNow: MaskedPoolKey[] = [];
+    const blockedNow: Array<{ hint: string; reason: string }> = [];
+    for (const entry of candidates) {
+      if (ids.has(entry.id)) {
+        // Already present — added by this batch's earlier retry, or by
+        // a concurrent writer between validation and this write.
+        blockedNow.push({ hint: `${entry.hint}…`, reason: 'This key is already in the pool.' });
+        continue;
+      }
+      if (nextKeys.length >= MAX_KEYS_PER_PROVIDER) {
+        blockedNow.push({ hint: `${entry.hint}…`, reason: `Pool cap of ${String(MAX_KEYS_PER_PROVIDER)} keys reached.` });
+        continue;
+      }
+      nextKeys.push(entry);
+      ids.add(entry.id);
+      landedNow.push(toMasked(entry, provider));
+    }
+    landed = landedNow;
+    blocked = blockedNow;
+    if (landedNow.length === 0) return null;
+    return { ...existing, keys: nextKeys };
+  });
+  return { added: landed, rejected: [...rejected, ...blocked] };
 }
 
 /** Delete one key from this user's pool. False when the pool/key does
  * not exist (or belongs to someone else — indistinguishable by design).
  * Only the owner uid can delete: the ref is built from the token uid.
- * A pool READ failure throws KEY_POOL_READ_FAILED (it is not "not
- * found") — callers that must not fail the turn catch it explicitly. */
+ * A pool READ failure on the fallback path throws KEY_POOL_READ_FAILED
+ * (it is not "not found") — callers that must not fail the turn catch
+ * it explicitly; inside a transaction the failure surfaces as the raw
+ * Firestore error instead. */
 export async function deletePoolKey(
   uid: string | null | undefined,
   provider: UserKeyProvider,
@@ -639,12 +749,14 @@ export async function deletePoolKey(
 ): Promise<boolean> {
   const clean = cleanUid(uid);
   if (!clean || !isUserKeyProvider(provider)) return false;
-  const doc = await readPool(clean, provider);
-  if (!doc) return false;
-  const next = doc.keys.filter((k) => k.id !== keyId);
-  if (next.length === doc.keys.length) return false;
-  await writePool(clean, provider, { ...doc, keys: next });
-  return true;
+  // Slice-05 M3: delete inside the transaction, so a concurrent add
+  // cannot be dropped by a stale-read wholesale write.
+  return mutatePool(clean, provider, (doc) => {
+    if (!doc) return null;
+    const next = doc.keys.filter((k) => k.id !== keyId);
+    if (next.length === doc.keys.length) return null;
+    return { ...doc, keys: next };
+  });
 }
 
 /** Masked rows for the Keys tab — never a value, never ciphertext. */
@@ -756,7 +868,9 @@ export async function readPoolKeysForCall(uid: string | null | undefined, provid
 
 /** Mark a pool key disabled (401) or re-enable it. Only the owner uid
  * can do this — the ref is built from the token uid. A pool READ
- * failure throws KEY_POOL_READ_FAILED (it is not "no such key"). */
+ * failure on the fallback path throws KEY_POOL_READ_FAILED (it is not
+ * "no such key"); inside a transaction the failure surfaces as the raw
+ * Firestore error instead. */
 export async function setPoolKeyDisabled(
   uid: string | null | undefined,
   provider: UserKeyProvider,
@@ -765,14 +879,16 @@ export async function setPoolKeyDisabled(
 ): Promise<boolean> {
   const clean = cleanUid(uid);
   if (!clean || !isUserKeyProvider(provider)) return false;
-  const doc = await readPool(clean, provider);
-  if (!doc) return false;
-  const entry = doc.keys.find((k) => k.id === keyId);
-  if (!entry) return false;
-  if (disabled) entry.disabled = true;
-  else delete entry.disabled;
-  await writePool(clean, provider, doc);
-  return true;
+  // Slice-05 M3: disable inside the transaction, so a concurrent add
+  // cannot be dropped by a stale-read wholesale write.
+  return mutatePool(clean, provider, (doc) => {
+    if (!doc) return null;
+    const entry = doc.keys.find((k) => k.id === keyId);
+    if (!entry) return null;
+    if (disabled) entry.disabled = true;
+    else delete entry.disabled;
+    return doc;
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -785,7 +901,10 @@ export async function readPreferences(uid: string | null | undefined): Promise<U
   const handle = getCloudHandle(clean);
   if (!handle) return null;
   try {
-    const snap = await prefsDocRef(handle.db, handle.uid).get();
+    // Slice-05 L3: the read races the same 2500 ms rejecting timeout
+    // as the pool reads (Fix 3) — a hung Firestore read must fail
+    // bounded instead of hanging the API request indefinitely.
+    const snap = await getWithReadTimeout(prefsDocRef(handle.db, handle.uid).get());
     if (!snap.exists) return null;
     const data: unknown = snap.data();
     if (!data || typeof data !== 'object') return null;
@@ -814,13 +933,16 @@ export async function writePreferences(
   if (!clean) throw new Error('A signed-in Google account is required to save preferences.');
   const handle = getCloudHandle(clean);
   if (!handle) throw new Error('Key pools are unavailable — cloud storage is not configured.');
-  await prefsDocRef(handle.db, handle.uid).set({
+  // Slice-05 L3: the write races the same 2500 ms rejecting timeout
+  // as the reads (Fix 3) — a hung Firestore write must fail bounded
+  // instead of hanging the API request indefinitely.
+  await getWithReadTimeout(prefsDocRef(handle.db, handle.uid).set({
     ownerUid: clean,
     schemaVersion: 1,
     updatedAtMs: Date.now(),
     ...(prefs.defaultModel !== undefined ? { defaultModel: prefs.defaultModel } : {}),
     ...(prefs.chainOverrides !== undefined ? { chainOverrides: prefs.chainOverrides } : {}),
-  }, { merge: true });
+  }, { merge: true }));
 }
 
 // ---------------------------------------------------------------------------

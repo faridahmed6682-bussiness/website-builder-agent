@@ -39,6 +39,13 @@ const FORBIDDEN = [
   'foo.pem',
   'projects/session_123/.env',
   'cert.key',
+  // Slice-05 H1: the pool-encryption key file (data/key-pool-enc-key)
+  // holds the raw 32-byte AES key decrypting every pool key — denied
+  // by basename wherever it sits, including its .corrupt-<ts> backups.
+  'data/key-pool-enc-key',
+  'key-pool-enc-key',
+  'data/key-pool-enc-key.corrupt-1796000000000',
+  'projects/session_123/key-pool-enc-key',
 ];
 
 for (const p of FORBIDDEN) {

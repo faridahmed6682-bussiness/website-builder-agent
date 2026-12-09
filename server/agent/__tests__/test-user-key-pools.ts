@@ -65,6 +65,20 @@ class FakeFirestore {
   collection(name: string): FakeCollectionRef {
     return new FakeCollectionRef(this.store, name);
   }
+  // Slice-05 M3: the transaction path of mutatePool — a simple
+  // delegating runTransaction so the existing mutator checks exercise
+  // the transaction code (real isolation is proven separately: the
+  // fake has no concurrency control, so a lost-update race would
+  // still lose here — see the slice verification script).
+  async runTransaction<T>(fn: (tx: {
+    get: (ref: FakeDocRef) => Promise<FakeSnapshot>;
+    set: (ref: FakeDocRef, data: AnyRecord, options?: { merge?: boolean }) => Promise<void>;
+  }) => Promise<T>): Promise<T> {
+    return fn({
+      get: (ref) => ref.get(),
+      set: (ref, data, options) => ref.set(data, options),
+    });
+  }
 }
 
 // Fake Firestore whose .get() hangs (never resolves) a controlled
