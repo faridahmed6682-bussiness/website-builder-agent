@@ -1,6 +1,6 @@
 export interface SkillDefinition {
   name: string;
-  category: 'design' | 'migration' | 'backend' | 'ai' | 'realtime' | 'spatial' | 'workflow' | 'superpowers' | 'aitmpl' | 'voltagent' | 'anthropic' | 'aitmpl-agents' | 'agent-skills' | 'cal1888' | 'ok-skills' | 'code-review' | 'pocock' | 'nonhuman' | 'ponytail';
+  category: 'design' | 'migration' | 'backend' | 'ai' | 'realtime' | 'spatial' | 'workflow' | 'superpowers' | 'aitmpl' | 'voltagent' | 'anthropic' | 'aitmpl-agents' | 'agent-skills' | 'cal1888' | 'ok-skills' | 'code-review' | 'pocock' | 'addyosmani' | 'nonhuman' | 'ponytail';
   description: string;
   triggers: string[];
   instructions: string;
@@ -7943,6 +7943,70 @@ Motion Brew (https://motion-brew.com) is a FREE library of 100 animated React co
 1. Interview the user in rounds across the design tree frontier, one recommended answer per question, until every branch is settled and confirmed.
 2. Full verbatim text: server/agent/skills/pocock/grilling/SKILL.md — read it with view_file before following this skill.`
   },
+  // --- Addy Osmani agent skills (github.com/addyosmani/agent-skills, MIT) ---
+  // DEFINE → SHIP lifecycle, Gemini-native. Only the six that fit the
+  // site's planner/coder/reviewer/tester team and have no Nexus
+  // equivalent: the rest of the pack (TDD, code review, debugging,
+  // git workflow, CI/CD, security, performance, accessibility, frontend
+  // UI, docs/ADRs, API design) duplicates pocock / workflow / aitmpl
+  // skills already in this registry, and the MCP-only browser-testing
+  // skill has no Nexus equivalent. Commands (/spec, /plan, /build,
+  // /test, /review, /ship, ...) are not installed: the site has no
+  // slash-command system; the phases live in the skill bodies.
+  {
+    name: 'idea-refine',
+    category: 'addyosmani',
+    description: 'Refines raw ideas into sharp, actionable concepts through structured divergent and convergent thinking. Use when an idea is still vague, when you need to stress-test assumptions before committing to a plan, or when you want to expand options before converging on one.',
+    triggers: ['refine this idea', 'refine my idea', 'ideate', 'stress-test my plan', 'stress test my plan', 'sharpen the idea', 'idea one-pager', 'refine idea'],
+    instructions: `# AddyOsmani Idea Refine
+1. Shape a vague idea through divergent then convergent thinking and end with a concrete one-pager — only save it after the user confirms.
+2. Full verbatim text: server/agent/skills/addyosmani/idea-refine/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'spec-driven-development',
+    category: 'addyosmani',
+    description: 'Creates specs before coding. Use when starting a new project, feature, or significant change and no specification exists yet. Gated Specify → Plan → Tasks → Implement, with human review at each gate.',
+    triggers: ['spec-driven development', 'write a spec', 'specification before coding', 'spec first', 'requirements document', 'capability map', 'specify before coding', 'spec', 'prd'],
+    instructions: `# AddyOsmani Spec-Driven Development
+1. Write the spec first and get human review at each gate (Specify → Plan → Tasks → Implement); no code before the spec is approved.
+2. Full verbatim text: server/agent/skills/addyosmani/spec-driven-development/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'planning-and-task-breakdown',
+    category: 'addyosmani',
+    description: 'Breaks work into ordered tasks. Use when you have a spec or clear requirements and need to break work into implementable tasks. Use when a task feels too large to start, when you need to estimate scope, or when parallel work is possible.',
+    triggers: ['task breakdown', 'break into tasks', 'break down the work', 'implementation plan', 'task list', 'estimate scope', 'dependency graph', 'parallelize work', 'break the work into tasks'],
+    instructions: `# AddyOsmani Planning and Task Breakdown
+1. Decompose a spec into small, ordered, verifiable tasks with explicit acceptance criteria; plan first, write no code during planning.
+2. Full verbatim text: server/agent/skills/addyosmani/planning-and-task-breakdown/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'incremental-implementation',
+    category: 'addyosmani',
+    description: 'Delivers changes incrementally in thin, verifiable slices. Use when implementing any feature or change that touches more than one file, or when picking up the next task from a plan. Use when rolling a change out behind a feature flag, when you are about to write a large amount of code at once, or when a task feels too big to land in one step.',
+    triggers: ['incremental implementation', 'incrementally', 'thin slice', 'thin slices', 'vertical slice', 'vertical slices', 'small increments', 'small slices', 'implement in slices', 'feature flag rollout', 'implement incrementally', 'one slice at a time'],
+    instructions: `# AddyOsmani Incremental Implementation
+1. Build in thin vertical slices — implement one piece, test it, verify it, then expand; never write a whole feature in one pass.
+2. Full verbatim text: server/agent/skills/addyosmani/incremental-implementation/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'constraint-driven-development',
+    category: 'addyosmani',
+    description: 'Establishes a project quality bar as a written contract and stops agents quietly lowering it. Interviews the user on which dimensions matter, records the bar in CONSTRAINTS.md, and watches the diff for a weakened bar.',
+    triggers: ['set up constraints', 'define our standards', 'quality bar', 'quality gate', 'CONSTRAINTS.md', 'constraints', 'stop shipping junk', 'constraint-driven development'],
+    instructions: `# AddyOsmani Constraint-Driven Development
+1. Decide what "good enough to ship" means up front, write it down with numbers in CONSTRAINTS.md, and never weaken it to make a change pass.
+2. Full verbatim text: server/agent/skills/addyosmani/constraint-driven-development/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'shipping-and-launch',
+    category: 'addyosmani',
+    description: 'Prepares production launches. Use when preparing to deploy to production, or when asking what needs to be in place before shipping. Use when you need a pre-launch checklist, when setting up monitoring, when planning a staged rollout, or when you need a rollback strategy.',
+    triggers: ['ship to production', 'pre-launch checklist', 'launch checklist', 'go live', 'deploy to production', 'rollback plan', 'staged rollout', 'launch readiness', 'shipping and launch'],
+    instructions: `# AddyOsmani Shipping and Launch
+1. Ship safely: pre-launch checklist, monitoring in place, rollback ready, staged rollout — every launch reversible, observable, and incremental.
+2. Full verbatim text: server/agent/skills/addyosmani/shipping-and-launch/SKILL.md — read it with view_file before following this skill.`
+  },
   // --- Agent-first token discipline skill (github.com/nagisanzenin/nonhuman) ---
   {
     name: 'nonhuman',
@@ -8081,6 +8145,9 @@ export const BUILD_FIX_ONLY_SKILLS = new Set<string>([
   'pocock-tdd',
   'pocock-diagnosing-bugs',
   'pocock-implement-spec',
+  'incremental-implementation',
+  'constraint-driven-development',
+  'shipping-and-launch',
 ]);
 
 export function matchSkillsForPrompt(

@@ -5,7 +5,7 @@
 one-click deploy. Free-only — Gemini / Groq / OpenRouter free tiers, $0, no card.
 
 > **সৎ দাবি (honest claim):** this system is stronger than a single Pro plan **at building
-> work** — many providers, many good models, quotas that stack, plus 120 tools, 664 skills,> plan-first, verify-then-fix loops, memory and a multi-agent team. Raw single-model
+> work** — many providers, many good models, quotas that stack, plus 120 tools, 670 skills,> plan-first, verify-then-fix loops, memory and a multi-agent team. Raw single-model
 > frontier capability (paid Gemini Pro / Argon) is still above any single free model —
 > the win is at **system level**, not raw model level. See "Why it beats Pro" below.
 
@@ -127,7 +127,7 @@ optional external override (`FREE_LLM_API_URL` + `FREE_LLM_API_KEY`).
 
 ## 4. What the agent has — tools & skills (verified live)
 
-- **664 skills** (Nexus-hi registry + 6 new: `code-review`, `testing`,
+- **670 skills** (Nexus-hi registry + 6 new: `code-review`, `testing`,
   `security-audit`, `accessibility`, `performance-optimization`, `ponytail`, plus the  three skill-import batches that grew the registry to 649 — most entries
   are short stubs whose full text lives in their `SKILL.md` where one
   exists, inlined server-side by `read_skill` (41 registry entries have
@@ -140,7 +140,7 @@ optional external override (`FREE_LLM_API_URL` + `FREE_LLM_API_KEY`).
   allow-list** (the rest are legacy aliases, setup helpers or coordination
   protocols the model does not call — e.g. `fileRead`/`fileWrite` are aliases
   of `view_file`/`write_to_file`; `bash` is an alias of `run_command`).
-  (The live counts are `CODING_SKILLS_REGISTRY.length` (664) and  `CORE_TOOL_NAMES.size` (102), pinned by
+  (The live counts are `CODING_SKILLS_REGISTRY.length` (670) and  `CORE_TOOL_NAMES.size` (102), pinned by
   `server/agent/__tests__/test-readme-counts.ts`, which fails
   when this README's numbers drift. The per-family breakdown that used
   to sit here was deleted — it was from the original 98-tool layout
@@ -322,7 +322,7 @@ planning with 1M context.
 Pro = one provider, one frontier model, one limit — when it hits, work stops
 or throttles. This system = three providers (Gemini + Groq + OpenRouter), many
 good models, quotas that stack (10 Gemini projects + Groq + OpenRouter), plus
-120 tools, 664 skills, plan-first, verify-then-fix loops, memory — at $0.**Honest limit:** raw single-model frontier capability (paid Argon/Pro) is
+120 tools, 670 skills, plan-first, verify-then-fix loops, memory — at $0.**Honest limit:** raw single-model frontier capability (paid Argon/Pro) is
 still above any single free model. The win is system-level: more total daily
 work, no single point of failure, and the agent loop.
 
@@ -575,7 +575,7 @@ The model itself is stateless — memory comes from the system:
 
 **Verified:**
 - `npx tsc --noEmit` — 0 errors. `npm run build` — OK (PWA precache 17 entries).
-- Server boots (`node dist-server/server.js` — plain Node, not tsx); `/api/health` OK; `/api/skills` → **664 skills / 120 tools** (102 in the model-facing allow-list).- Live discovery: catalog refreshes from OpenRouter (11 free models); with
+- Server boots (`node dist-server/server.js` — plain Node, not tsx); `/api/health` OK; `/api/skills` → **670 skills / 120 tools** (102 in the model-facing allow-list).- Live discovery: catalog refreshes from OpenRouter (11 free models); with
   Gemini keys configured the coding chain starts with `gemini-4-hydrogen`
   (catalog 23 = 11 OpenRouter + 12 configured); 10/10 dummy Gemini keys live
   in pool-status with **no key values leaked**.
