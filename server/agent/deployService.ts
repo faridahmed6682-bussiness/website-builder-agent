@@ -816,17 +816,16 @@ export function startDeploy(opts: {
       }
     }
   }
-  // R2 MEMORY F10: when every job is in-flight the loop above evicts
-  // nothing and the map grows by one per deploy. Hard-cap it: evict
-  // the oldest job regardless of stage — but never the job just
-  // created (it is the newest entry, so oldest-first never hits it
-  // while the map is over the cap for any other reason).
-  while (jobs.size > 50) {
-    const oldest = jobs.keys().next().value;
-    if (oldest === undefined || oldest === job.id) break;
-    dropGuardsForJob(oldest);
-    jobs.delete(oldest);
-  }
+  // S10-L1: the old hard-cap loop here evicted the oldest job
+  // REGARDLESS of stage once all 50+ jobs were in-flight — deleting an
+  // in-flight job's record made the UI lose track of it mid-poll (GET
+  // /api/deploy/:jobId 404s) and dropped its in-flight guard, so a
+  // second Deploy click for the same repo started a parallel push +
+  // Render trigger (the double-deploy R2-H9 exists to prevent). The cap
+  // is therefore enforced over terminal jobs only (loop above); when
+  // every job is in-flight the map grows by one per deploy until jobs go
+  // terminal and are evicted. That growth is bounded by real
+  // concurrency (51 simultaneous deploys), not by a steady leak.
 
   const update = (patch: Partial<DeployJob>) => {
     Object.assign(job, patch, { updatedAt: new Date().toISOString() });
@@ -976,16 +975,25 @@ export function startDeploy(opts: {
             serviceId = reattached.id;
             serviceUrl = reattached.url || serviceUrl;
             const now = Date.now();
-            await storeDeployServiceRecord({
-              serviceId,
-              repo: repoFull,
-              branch,
-              pairingId: opts.pairingId ?? null,
-              serviceUrl,
-              createdAtMs: now,
-              updatedAtMs: now,
-              schemaVersion: 1,
-            });
+            // S10-L2: the record store must not decide this deploy's
+            // fate — the service exists and is about to be triggered, so
+            // a store failure used to skip the trigger entirely. Log
+            // and keep going; the next deploy re-attaches by name and
+            // re-stores the record.
+            try {
+              await storeDeployServiceRecord({
+                serviceId,
+                repo: repoFull,
+                branch,
+                pairingId: opts.pairingId ?? null,
+                serviceUrl,
+                createdAtMs: now,
+                updatedAtMs: now,
+                schemaVersion: 1,
+              });
+            } catch (storeErr) {
+              console.error('[deploy] Failed to store deploy service record after re-attaching to the Render service; continuing with the deploy:', storeErr);
+            }
           } else {
             update({ stage: 'deploying', message: `Creating the Render static site for ${repoFull}…` });
             const created = await createStaticSite(apiKey, { name: serviceName, repoUrl: push.repoUrl, branch });
@@ -993,16 +1001,25 @@ export function startDeploy(opts: {
             serviceUrl = created.service.url;
             deployId = created.deployId;
             const now = Date.now();
-            await storeDeployServiceRecord({
-              serviceId,
-              repo: repoFull,
-              branch,
-              pairingId: opts.pairingId ?? null,
-              serviceUrl,
-              createdAtMs: now,
-              updatedAtMs: now,
-              schemaVersion: 1,
-            });
+            // S10-L2: the record store must not decide this deploy's
+            // fate — the service exists and its first deploy is already
+            // running, so a store failure used to end the job in error
+            // and lose the deployId. Log and keep polling; the next
+            // deploy re-attaches by name and re-stores the record.
+            try {
+              await storeDeployServiceRecord({
+                serviceId,
+                repo: repoFull,
+                branch,
+                pairingId: opts.pairingId ?? null,
+                serviceUrl,
+                createdAtMs: now,
+                updatedAtMs: now,
+                schemaVersion: 1,
+              });
+            } catch (storeErr) {
+              console.error('[deploy] Failed to store deploy service record after creating the Render service; continuing to poll the running deploy:', storeErr);
+            }
           }
         }
         if (!deployId) {

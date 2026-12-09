@@ -523,6 +523,28 @@ function docStub(elements: Map<string, FakeEl>, meta: Map<string, string>): Reco
   console.log('(f) M61/M64/L71/L76/M65 deployer + library: OK');
 }
 
+// ---------------------------------------------------------------- (f2) S10-L3: title-derived slugs are deduped — duplicate titles
+// and an "Index"-titled extra page must not overwrite each other or
+// the entry page.
+// ---------------------------------------------------------------------------
+{
+  const sessionId6 = 'sess-a20-dup-slugs';
+  const multi2 = await autoDeployWebsiteFromText(
+    '```html\n<!DOCTYPE html><html><head><title>Home</title></head><body>HOME</body></html>\n```\n'
+    + '```html\n<!DOCTYPE html><html><head><title>About</title></head><body>ABOUT-ONE</body></html>\n```\n'
+    + '```html\n<!DOCTYPE html><html><head><title>About</title></head><body>ABOUT-TWO</body></html>\n```\n'
+    + '```html\n<!DOCTYPE html><html><head><title>Index</title></head><body>INDEX-PAGE</body></html>\n```',
+    sessionId6,
+  );
+  assert.equal(multi2.success, true, 'S10-L3: multi-document text with duplicate titles deploys');
+  const read6 = (name: string): string => fs.readFileSync(path.join(tmpDir, 'projects', sessionId6, name), 'utf-8');
+  assert.ok(read6('index.html').includes('HOME'), 'S10-L3: an "Index"-titled extra page must not overwrite the entry page');
+  assert.ok(read6('about.html').includes('ABOUT-ONE'), 'S10-L3: first "About" keeps about.html');
+  assert.ok(read6('about-2.html').includes('ABOUT-TWO'), 'S10-L3: second "About" goes to about-2.html, not over the first');
+  assert.ok(read6('index-2.html').includes('INDEX-PAGE'), 'S10-L3: the "Index"-titled page goes to index-2.html');
+  console.log('(f2) S10-L3 duplicate-title slugs deduped: OK');
+}
+
 // ---------------------------------------------------------------- (g) R1 M4: private pages carry noindex; public pages do not
 {
   const NOINDEX = '<meta name="robots" content="noindex">';

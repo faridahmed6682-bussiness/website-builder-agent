@@ -356,12 +356,16 @@ export function normalizeRepoRef(value: string): string {
  * only re-attached to the wrong service. The match requires the name +
  * static_site + the linked repo (normalised: scheme/host, trailing
  * .git and case are ignored) + the branch when the caller provides
- * one and the listed service carries one. Anything else (list failure,
- * no match) returns null and the caller creates a fresh service —
- * EXCEPT a transient verification failure (R4-F7): when a
- * name-matching candidate cannot be verified after one retry, this
- * THROWS instead of returning null, so the caller never creates a
- * duplicate service on a guess.
+ * one and the listed service carries one. No match returns null and
+ * the caller creates a fresh service. A LIST failure THROWS (S10-M1)
+ * instead of returning null: a swallowed list error used to be read as
+ * "no service exists", so the caller created a duplicate service (or
+ * hit a misleading 409 on the same derived name) on a transient Render
+ * error — the same guess R4-F7 refuses for the per-service check
+ * below. The same throw rule applies there: when a name-matching
+ * candidate cannot be verified after one retry, this THROWS instead of
+ * returning null, so the caller never creates a duplicate service on
+ * a guess.
  *
  * `name` may be a list of candidate names, tried in order with a
  * SINGLE list fetch: the caller passes the current (owner-qualified)
@@ -379,8 +383,14 @@ export async function findRenderServiceByName(
   let services: RenderListedService[];
   try {
     services = await listRenderServices(apiKey, fetchFn);
-  } catch {
-    return null;
+  } catch (err) {
+    // S10-M1: a list failure is NOT "no service exists" — returning null
+    // here made the caller create a duplicate service (or 409 on the
+    // same derived name) on a transient Render error. Throw so the
+    // deploy ends in an error job ("try again") instead of creating on
+    // a guess, the same rule R4-F7 applies to the verify below.
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(`Could not list Render services to check for an existing service (the Render API did not answer: ${detail}) — refusing to create a possible duplicate service. Try Deploy again.`);
   }
   const wantedRepo = opts?.repoUrl ? normalizeRepoRef(opts.repoUrl) : undefined;
   const wantedBranch = opts?.branch;

@@ -1324,11 +1324,21 @@ export async function autoDeployWebsiteFromText(
     const first = await deployHtmlFile(docs[0], sessionId);
     if (!first.success) return first;
     let extra = 0;
+    // S10-L3: slugs must be unique — two pasted documents with the same
+    // <title> used to deploy to the same filename and the second
+    // silently overwrote the first, and a page titled "Index" overwrote
+    // docs[0] (the entry page, deployed as index.html above). Reserve
+    // 'index' and suffix later collisions (-2, -3, ...).
+    const usedSlugs = new Set<string>(['index']);
     for (let i = 1; i < docs.length; i++) {
       const titleMatch = docs[i].match(/<title>([^<]+)<\/title>/i);
-      const slug = titleMatch
+      const base = titleMatch
         ? titleMatch[1].trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || `page-${String(i + 1)}`
         : `page-${String(i + 1)}`;
+      let slug = base;
+      let n = 2;
+      while (usedSlugs.has(slug)) slug = `${base}-${String(n++)}`;
+      usedSlugs.add(slug);
       const res = await deployHtmlFile(docs[i], sessionId, `${slug}.html`);
       if (res.success) extra++;
     }

@@ -200,6 +200,8 @@ const behaviour = {
   serviceById: new Map<string, Record<string, unknown> | 'missing'>(),
   /** Leading GET /v1/services/<id> calls that fail with 500 first. */
   serviceGetFailures: 0,
+  /** Leading GET /v1/services?limit=100 list calls that fail with 500 first. */
+  serviceListFailures: 0,
   /** GET /v1/services?limit=100 list items. */
   serviceList: [] as Array<Record<string, unknown>>,
   /** GET /v1/services/<id>/deploys/<dep> poll outcome. */
@@ -232,6 +234,10 @@ globalThis.fetch = (input: unknown, init?: RequestInit): Promise<Response> => {
       return Promise.resolve(jsonResponse(200, behaviour.owners));
     }
     if (url === 'https://api.render.com/v1/services?limit=100' && method === 'GET') {
+      if (behaviour.serviceListFailures > 0) {
+        behaviour.serviceListFailures -= 1;
+        return Promise.resolve(jsonResponse(500, { message: 'Server Error' }));
+      }
       return Promise.resolve(jsonResponse(200, behaviour.serviceList.map((s) => ({ service: s }))));
     }
     if (url === 'https://api.render.com/v1/services' && method === 'POST') {
@@ -366,6 +372,7 @@ function resetStores(): void {
   behaviour.serviceById.clear();
   behaviour.serviceList = [];
   behaviour.serviceGetFailures = 0;
+  behaviour.serviceListFailures = 0;
   behaviour.poll = 'live';
 }
 
@@ -720,6 +727,46 @@ await check('R4-F7: a full deploy whose re-attach cannot be verified ends in err
   const job = await startDeploy({ sessionId: 'session_test', repo: 'alice/my-shop' });
   const stage = await waitForTerminal(job.id);
   assert.equal(stage, 'error', `unverifiable re-attach must end in error, was ${stage}`);
+  const done = getDeployJob(job.id);
+  assert.ok(done?.error && /refusing to create a possible duplicate/i.test(done.error), `error must explain the refusal, was: ${done?.error || ''}`);
+  assert.equal(createdServiceNames.length, createsBefore, 'no duplicate service must have been created');
+});
+
+// ---------------------------------------------------------------------------
+// S10-M1 — a Render list failure is NOT "no service exists": it throws
+// instead of returning null, so a deploy ends in error ("try again")
+// rather than creating a duplicate service or 409ing on the same name.
+// ---------------------------------------------------------------------------
+await check('S10-M1: a failing service list makes findRenderServiceByName THROW instead of returning null', async () => {
+  resetStores();
+  behaviour.serviceListFailures = 1; // the list call 500s once
+  await assert.rejects(
+    findRenderServiceByName(
+      'k',
+      'alice-my-shop',
+      { repoUrl: 'https://github.com/alice/my-shop', branch: 'main' },
+      globalThis.fetch,
+    ),
+    (err: unknown) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      assert.ok(/refusing to create a possible duplicate/i.test(msg), `throw must refuse the duplicate, was: ${msg}`);
+      assert.ok(/Try Deploy again/.test(msg), 'throw must tell the user to retry');
+      return true;
+    },
+  );
+  assert.equal(behaviour.serviceListFailures, 0, 'the failing list call must have been attempted');
+});
+
+await check('S10-M1: a full deploy whose service list fails ends in error, not a duplicate service', async () => {
+  resetStores();
+  behaviour.serviceList = [{ id: 'srv-x', name: 'alice-my-shop', type: 'static_site', repo: 'https://github.com/alice/my-shop', branch: 'main' }];
+  behaviour.serviceListFailures = 99; // every list call 500s
+  const createsBefore = createdServiceNames.length;
+  // The push itself succeeds under the legacy env token (stubbed GitHub);
+  // the deploy then hits the failing list and must fail loudly.
+  const job = await startDeploy({ sessionId: 'session_test', repo: 'alice/my-shop' });
+  const stage = await waitForTerminal(job.id);
+  assert.equal(stage, 'error', `failed list must end in error, was ${stage}`);
   const done = getDeployJob(job.id);
   assert.ok(done?.error && /refusing to create a possible duplicate/i.test(done.error), `error must explain the refusal, was: ${done?.error || ''}`);
   assert.equal(createdServiceNames.length, createsBefore, 'no duplicate service must have been created');
