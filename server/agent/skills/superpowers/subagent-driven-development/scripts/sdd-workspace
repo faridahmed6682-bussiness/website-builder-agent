@@ -92,7 +92,18 @@ if ! owns "$dir"; then
   dir="$base/$slug-$parent"
   if ! owns "$dir"; then
     n=2
-    while ! owns "$base/$slug-$parent-$n"; do n=$((n + 1)); done
+    # owns() also fails when mkdir/marker-write fails (permissions, read-only
+    # FS, disk full) — every n then fails identically, so cap the loop
+    # instead of spinning forever and hanging the caller's tool call.
+    attempts=0
+    while ! owns "$base/$slug-$parent-$n"; do
+      n=$((n + 1))
+      attempts=$((attempts + 1))
+      if [ "$attempts" -ge 100 ]; then
+        echo "sdd-workspace: could not claim a workspace for $plan after 100 attempts" >&2
+        exit 1
+      fi
+    done
     dir="$base/$slug-$parent-$n"
   fi
 fi

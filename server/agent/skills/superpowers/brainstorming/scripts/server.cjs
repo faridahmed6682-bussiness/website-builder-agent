@@ -87,7 +87,14 @@ const randomPort = () => 49152 + Math.floor(Math.random() * 16383);
 // Prefer an explicit port, else the port this session last bound (so a restart
 // reuses it and an already-open browser tab reconnects), else a random high port.
 function preferredPort() {
-  if (process.env.BRAINSTORM_PORT) return Number(process.env.BRAINSTORM_PORT);
+  if (process.env.BRAINSTORM_PORT) {
+    const p = Number(process.env.BRAINSTORM_PORT);
+    if (Number.isInteger(p) && p > 1023 && p < 65536) return p;
+    // Unvalidated here, NaN / out-of-range would throw ERR_SOCKET_BAD_PORT
+    // synchronously at server.listen() — past the 'error' handler. Fall
+    // back to the port-file / random port instead of crashing at startup.
+    console.error(`Invalid BRAINSTORM_PORT "${process.env.BRAINSTORM_PORT}" (need an integer 1024-65535); ignoring it`);
+  }
   if (PORT_FILE) {
     try {
       const p = Number(fs.readFileSync(PORT_FILE, 'utf-8').trim());
@@ -265,16 +272,29 @@ function wrapInFrame(content) {
 }
 
 function getNewestScreen() {
-  const files = fs.readdirSync(CONTENT_DIR)
+  let files;
+  try {
+    files = fs.readdirSync(CONTENT_DIR);
+  } catch (e) {
+    // Content dir removed mid-session: no screen, not a process crash.
+    console.error('getNewestScreen: cannot list content dir:', e.message);
+    return null;
+  }
+  const ranked = files
     .filter(f => !f.startsWith('.') && f.endsWith('.html'))
     .map(f => {
       const fp = path.join(CONTENT_DIR, f);
       if (!isRegularFileInsideContentDir(fp)) return null;
-      return { path: fp, mtime: fs.statSync(fp).mtime.getTime() };
+      try {
+        return { path: fp, mtime: fs.statSync(fp).mtime.getTime() };
+      } catch (e) {
+        // File deleted between listing and stat (TOCTOU): skip it.
+        return null;
+      }
     })
     .filter(Boolean)
     .sort((a, b) => b.mtime - a.mtime);
-  return files.length > 0 ? files[0].path : null;
+  return ranked.length > 0 ? ranked[0].path : null;
 }
 
 function urlHostForHttp(host) {
@@ -405,9 +425,17 @@ function handleRequest(req, res) {
     res.end(bootstrapPage(keyFromQuery));
   } else if (req.method === 'GET' && pathname === '/') {
     const screenFile = getNewestScreen();
-    let html = screenFile
-      ? (raw => isFullDocument(raw) ? raw : wrapInFrame(raw))(fs.readFileSync(screenFile, 'utf-8'))
-      : waitingPage();
+    let html;
+    try {
+      html = screenFile
+        ? (raw => isFullDocument(raw) ? raw : wrapInFrame(raw))(fs.readFileSync(screenFile, 'utf-8'))
+        : waitingPage();
+    } catch (e) {
+      // Screen deleted between getNewestScreen() and the read: serve the
+      // waiting page instead of crashing the process with an uncaught throw.
+      console.error('GET /: cannot read screen file:', e.message);
+      html = waitingPage();
+    }
 
     if (html.includes('</body>')) {
       html = html.replace('</body>', helperInjection + '\n</body>');
@@ -429,8 +457,18 @@ function handleRequest(req, res) {
     }
     const ext = path.extname(filePath).toLowerCase();
     const contentType = MIME_TYPES[ext] || 'application/octet-stream';
+    let body;
+    try {
+      body = fs.readFileSync(filePath);
+    } catch (e) {
+      // File deleted between the existence check and the read: 404, not a crash.
+      console.error('GET /files/: cannot read file:', e.message);
+      res.writeHead(404, securityHeaders());
+      res.end('Not found');
+      return;
+    }
     res.writeHead(200, securityHeaders({ 'Content-Type': contentType }));
-    res.end(fs.readFileSync(filePath));
+    res.end(body);
   } else {
     res.writeHead(404, securityHeaders());
     res.end('Not found');
@@ -512,7 +550,13 @@ function handleMessage(text) {
   console.log(JSON.stringify({ source: 'user-event', ...event }));
   if (event && event.choice) {
     const eventsFile = path.join(STATE_DIR, 'events');
-    fs.appendFileSync(eventsFile, JSON.stringify(event) + '\n');
+    try {
+      fs.appendFileSync(eventsFile, JSON.stringify(event) + '\n');
+    } catch (e) {
+      // I/O failure (disk full, state dir removed) must not kill the
+      // process from inside the socket data handler.
+      console.error('handleMessage: cannot append event:', e.message);
+    }
   }
 }
 
@@ -685,7 +729,12 @@ function startServer() {
     });
     console.log(info);
     // server-info embeds the key — keep it owner-only.
-    fs.writeFileSync(path.join(STATE_DIR, 'server-info'), info + '\n', { mode: 0o600 });
+    try {
+      fs.writeFileSync(path.join(STATE_DIR, 'server-info'), info + '\n', { mode: 0o600 });
+    } catch (e) {
+      // Best effort only: a failed write must not kill a listening server.
+      console.error('onListen: cannot write server-info:', e.message);
+    }
   }
 
   server.on('error', (err) => {

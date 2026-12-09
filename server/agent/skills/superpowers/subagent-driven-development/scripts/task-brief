@@ -23,6 +23,10 @@ fi
 
 plan=$1
 n=$2
+# Validate the task number before it is interpolated into an output path:
+# an unvalidated $n containing '/' or '..' would escape the plan workspace
+# (task-brief creates/truncates "$dir/task-${n}-brief.md" before lookup).
+[[ "$n" =~ ^[A-Za-z0-9]+(\.[A-Za-z0-9]+)*$ ]] || { echo "bad TASK_NUMBER: $n" >&2; exit 2; }
 [ -f "$plan" ] || { echo "no such plan file: $plan" >&2; exit 2; }
 
 if [ $# -eq 3 ]; then

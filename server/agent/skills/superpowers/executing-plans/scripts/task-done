@@ -17,6 +17,10 @@ fi
 plan=$1
 n=$2
 base=$3
+# Validate the task number before it is interpolated into the log path:
+# an unvalidated $n containing '/' or '..' would write test output
+# outside the plan workspace ("$dir/task-${n}-tests.log").
+[[ "$n" =~ ^[A-Za-z0-9]+(\.[A-Za-z0-9]+)*$ ]] || { echo "bad TASK_NUMBER: $n" >&2; exit 2; }
 shift 4
 sdd="$(cd "$(dirname "$0")/../../subagent-driven-development/scripts" && pwd)"
 

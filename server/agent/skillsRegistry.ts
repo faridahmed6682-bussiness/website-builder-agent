@@ -8059,7 +8059,16 @@ export function matchesWordBoundary(text: string, needle: string): boolean {
   if (!n) return false;
   let re = wordBoundaryRegexCache.get(n);
   if (!re) {
-    re = new RegExp(`(^|[^\\p{L}\\p{N}])${escapeRegExp(n)}([^\\p{L}\\p{N}]|$)`, 'u');
+    // A trigger ending (or starting) in punctuation — e.g. 'og:' or
+    // 'better-' — already ends at a word boundary, so requiring a
+    // non-letter/non-digit after (or before) it would make it match
+    // only 'og: ' and never 'og:title' / 'better-colors'. Only
+    // word-char edges need the boundary check.
+    const startsWord = /[\p{L}\p{N}]/u.test(n[0]);
+    const endsWord = /[\p{L}\p{N}]/u.test(n[n.length - 1]);
+    const prefix = startsWord ? `(^|[^\\p{L}\\p{N}])` : '';
+    const suffix = endsWord ? `([^\\p{L}\\p{N}]|$)` : '';
+    re = new RegExp(`${prefix}${escapeRegExp(n)}${suffix}`, 'u');
     wordBoundaryRegexCache.set(n, re);
   }
   return re.test(text);
@@ -8125,7 +8134,9 @@ export function listAllSkillsSummary(): Array<{ name: string; category: string; 
     name,
     category,
     description,
-    triggers
+    // Copy: callers must not be able to mutate the registry's own
+    // triggers array (push/sort) through a returned summary.
+    triggers: [...triggers]
   }));
 }
 

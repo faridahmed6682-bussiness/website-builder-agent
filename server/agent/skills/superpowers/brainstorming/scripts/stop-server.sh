@@ -109,8 +109,10 @@ if [[ -f "$PID_FILE" ]]; then
   rm -f "$PID_FILE" "$SERVER_ID_FILE" "${STATE_DIR}/server.log"
   mark_stopped "stop-server.sh"
 
-  # Only delete ephemeral /tmp directories
-  if [[ "$SESSION_DIR" == /tmp/* ]]; then
+  # Only delete ephemeral /tmp brainstorm session dirs. The basename must
+  # be brainstorm-*: a bare "/tmp/" or "/tmp/." would otherwise match
+  # /tmp/* and rm -rf would wipe everything inside /tmp.
+  if [[ "$SESSION_DIR" == /tmp/* && "$(basename "$SESSION_DIR")" == brainstorm-* ]]; then
     rm -rf "$SESSION_DIR"
   fi
 

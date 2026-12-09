@@ -150,13 +150,26 @@ function main() {
       console.error('  Failed to render combined diagram');
     }
   } else {
-    // Render each separately
+    // Render each separately. Dedupe output names: two blocks sharing a
+    // digraph name (or colliding with a graph_N fallback) used to render
+    // to the same path, the second silently overwriting the first.
+    const usedNames = new Set();
     for (const block of blocks) {
       const svg = renderToSvg(block.content);
       if (svg) {
-        const outputPath = path.join(outputDir, `${block.name}.svg`);
+        let outName = block.name;
+        let suffix = 2;
+        while (usedNames.has(outName)) {
+          outName = `${block.name}-${suffix}`;
+          suffix += 1;
+        }
+        usedNames.add(outName);
+        if (outName !== block.name) {
+          console.error(`  Warning: duplicate diagram name "${block.name}" — writing as ${outName}.svg`);
+        }
+        const outputPath = path.join(outputDir, `${outName}.svg`);
         fs.writeFileSync(outputPath, svg);
-        console.log(`  Rendered: ${block.name}.svg`);
+        console.log(`  Rendered: ${outName}.svg`);
       } else {
         console.error(`  Failed: ${block.name}`);
       }
