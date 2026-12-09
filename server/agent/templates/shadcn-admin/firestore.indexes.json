@@ -1,0 +1,19 @@
+{
+    "fieldOverrides": [],
+    "indexes": [
+        {
+            "collectionGroup": "admin_records",
+            "fields": [
+                {
+                    "fieldPath": "userId",
+                    "order": "ASCENDING"
+                },
+                {
+                    "fieldPath": "createdAtMs",
+                    "order": "DESCENDING"
+                }
+            ],
+            "queryScope": "COLLECTION"
+        }
+    ]
+}

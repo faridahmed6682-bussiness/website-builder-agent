@@ -10,12 +10,21 @@ interface SettingsViewProps {
 
 export function SettingsView({ settings, canWrite, onSaveSettings }: SettingsViewProps) {
   const [draft, setDraft] = useState<WorkspaceSettings>(settings);
+  const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
 
+  // Only adopt remote settings while the user has no unsaved edits: a
+  // snapshot arriving from another tab/device (or the initial load landing
+  // late) must not clobber text the user is still typing.
   useEffect(() => {
-    setDraft(settings);
-  }, [settings]);
+    if (!dirty) setDraft(settings);
+  }, [settings, dirty]);
+
+  function updateDraft(next: WorkspaceSettings) {
+    setDraft(next);
+    setDirty(true);
+  }
 
   async function handleSubmit(e: SyntheticEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -23,6 +32,7 @@ export function SettingsView({ settings, canWrite, onSaveSettings }: SettingsVie
     setSaving(true);
     try {
       await onSaveSettings(draft);
+      setDirty(false);
       setMessage('Workspace settings saved.');
     } catch (err: unknown) {
       setMessage(err instanceof Error ? err.message : 'Could not save settings.');
@@ -49,7 +59,7 @@ export function SettingsView({ settings, canWrite, onSaveSettings }: SettingsVie
             id="settings-name"
             type="text"
             value={draft.workspaceName}
-            onChange={(e) => { setDraft({ ...draft, workspaceName: e.target.value }); }}
+            onChange={(e) => { updateDraft({ ...draft, workspaceName: e.target.value }); }}
             className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white focus:border-emerald-500 focus:outline-none"
           />
         </div>
@@ -64,7 +74,7 @@ export function SettingsView({ settings, canWrite, onSaveSettings }: SettingsVie
               type="text"
               maxLength={6}
               value={draft.currency}
-              onChange={(e) => { setDraft({ ...draft, currency: e.target.value.toUpperCase() }); }}
+              onChange={(e) => { updateDraft({ ...draft, currency: e.target.value.toUpperCase() }); }}
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white focus:border-emerald-500 focus:outline-none"
             />
           </div>
@@ -79,7 +89,7 @@ export function SettingsView({ settings, canWrite, onSaveSettings }: SettingsVie
               min="0"
               step="1"
               value={draft.monthlyBudgetTarget}
-              onChange={(e) => { setDraft({ ...draft, monthlyBudgetTarget: Number(e.target.value) || 0 }); }}
+              onChange={(e) => { updateDraft({ ...draft, monthlyBudgetTarget: Number(e.target.value) || 0 }); }}
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white focus:border-emerald-500 focus:outline-none"
             />
           </div>
@@ -89,7 +99,7 @@ export function SettingsView({ settings, canWrite, onSaveSettings }: SettingsVie
           <input
             type="checkbox"
             checked={draft.alertsEnabled}
-            onChange={(e) => { setDraft({ ...draft, alertsEnabled: e.target.checked }); }}
+            onChange={(e) => { updateDraft({ ...draft, alertsEnabled: e.target.checked }); }}
             className="h-4 w-4 rounded border-slate-600 bg-slate-950 text-emerald-500"
           />
           Enable threshold notifications

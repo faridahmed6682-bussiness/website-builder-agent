@@ -64,7 +64,13 @@ export default function App() {
         setLoadingRecords(false);
       },
     );
-    const unsubSettings = subscribeWorkspaceSettings(user.uid, setSettings);
+    const unsubSettings = subscribeWorkspaceSettings(
+      user.uid,
+      setSettings,
+      (errMsg) => {
+        setDataError(errMsg);
+      },
+    );
     return () => {
       unsubRecords();
       unsubSettings();

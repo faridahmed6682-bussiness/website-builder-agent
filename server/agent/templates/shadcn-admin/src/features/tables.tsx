@@ -17,6 +17,16 @@ export function TablesView({ records, currency, canWrite, onDeleteRecord }: Tabl
   const [queryText, setQueryText] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | DashboardRecord['status']>('all');
   const [sortDesc, setSortDesc] = useState(true);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+
+  async function handleDelete(id: string) {
+    setDeleteError(null);
+    try {
+      await onDeleteRecord(id);
+    } catch (err: unknown) {
+      setDeleteError(err instanceof Error ? err.message : 'Could not delete record.');
+    }
+  }
 
   const visibleRows = useMemo(() => {
     const q = queryText.trim().toLowerCase();
@@ -113,6 +123,8 @@ export function TablesView({ records, currency, canWrite, onDeleteRecord }: Tabl
         </button>
       </div>
 
+      {deleteError && <p className="text-xs text-rose-400">{deleteError}</p>}
+
       {visibleRows.length === 0 ? (
         <p className="py-8 text-center text-sm text-slate-400">No matching records found.</p>
       ) : (
@@ -141,7 +153,7 @@ export function TablesView({ records, currency, canWrite, onDeleteRecord }: Tabl
                       type="button"
                       aria-label={`Remove ${row.title}`}
                       disabled={!canWrite}
-                      onClick={() => { void onDeleteRecord(row.id); }}
+                      onClick={() => { void handleDelete(row.id); }}
                       className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-rose-400 disabled:opacity-40"
                     >
                       <Trash2 className="h-4 w-4" />

@@ -1,0 +1,30 @@
+rules_version = '2';
+
+// Firestore security rules for the shadcn-admin dashboard starter.
+// Records and settings are scoped to the signed-in user: a user can only
+// read or write documents whose owner id matches their Firebase Auth uid.
+// Publish with the Firebase CLI from the generated project directory:
+//
+//   firebase deploy --only firestore
+//
+// (or paste these rules into the Firebase console: Firestore Database >
+// Rules). Until these rules are published, a fresh project in production
+// mode denies every read/write and the dashboard shows an error banner.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /admin_records/{recordId} {
+      // Read/update/delete only the owner's own records.
+      allow read, update, delete: if request.auth != null
+        && request.auth.uid == resource.data.userId;
+      // Create only records owned by the signed-in user.
+      allow create: if request.auth != null
+        && request.auth.uid == request.resource.data.userId;
+    }
+
+    match /admin_settings/{userId} {
+      // Each user reads/writes only their own settings document.
+      allow read, write: if request.auth != null
+        && request.auth.uid == userId;
+    }
+  }
+}

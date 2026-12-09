@@ -13,8 +13,19 @@ Use `server/agent/templates/shadcn-admin/` as the clean starter structure for mu
 - `src/features/overview.tsx` — real Firestore-backed KPI & transaction overview + interactive add-record form
 - `src/features/analytics.tsx` — interactive timeframe selector + computed metric breakdown bars from live records (or honest empty state)
 - `src/features/tables.tsx` — searchable, sortable, filterable records table with CSV export
-- `src/features/settings.tsx` — workspace & threshold configuration persisted via Firestore (when signed in) or browser storage
+- `src/features/settings.tsx` — workspace & threshold configuration persisted via Firestore (when signed in)
 - `src/features/auth.tsx` — Firebase Email/Password sign-in, sign-up, and sign-out
+
+## Firebase setup (first use)
+The template ships `firestore.rules` and `firestore.indexes.json` at the
+template root. Before first use, from the generated project directory, publish
+them with `firebase deploy --only firestore` (or paste them into the Firebase
+console: Firestore Database > Rules / Indexes). Without them the dashboard
+fails on first use: the records query (`where('userId', '==', uid)` +
+`orderBy('createdAtMs', 'desc')`) needs the `admin_records (userId ASC,
+createdAtMs DESC)` composite index, and a fresh project in production mode
+denies every read/write. The rules scope `admin_records` and
+`admin_settings` to the signed-in user (`request.auth.uid`).
 
 ## Hard Rules
 - **Zero Mock Data**: Do not invent hardcoded fake rows, placeholder customers, or synthetic charts. Show honest loading, empty, and unconfigured states until the user adds real data or connects Firebase.

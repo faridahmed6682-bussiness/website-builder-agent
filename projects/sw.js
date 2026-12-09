@@ -23,11 +23,18 @@ self.addEventListener('install', (event) => {
 });
 
 self.addEventListener('activate', (event) => {
+  // Cache Storage is origin-wide, not scoped to this worker: only delete
+  // caches this worker owns (prefix `nexus-fallback-pwa-`). A bare
+  // `key !== CACHE_NAME` sweep would wipe the main app's Workbox
+  // precache/runtime caches created by vite-plugin-pwa.
   event.waitUntil(
     caches.keys().then((keys) => {
       return Promise.all(
         keys.map((key) => {
-          if (key !== CACHE_NAME) return caches.delete(key);
+          if (key !== CACHE_NAME && key.startsWith('nexus-fallback-pwa-')) {
+            return caches.delete(key);
+          }
+          return undefined;
         })
       );
     })

@@ -374,10 +374,11 @@ router are never reached (server/agent/buildCache.ts). The Live Preview shows
 a "⚡ Cached build" label and a "Rebuild anyway" button that bypasses the
 cache and builds fresh. Bounds: max 50 entries (oldest-served evicted first),
 entries expire after 7 days, builds over 2 MiB of HTML are not stored.
-needs to **see** (file contents, search results, build logs) go straight to
-the UI without being fed back to the model. Tool results are **cached** (same
-file/search twice → cached result, no model call). File ops, git status,
-list/grep, deploy triggers run as code and report to the UI directly.
+Tool results the model doesn't need to **see** (file contents, search
+results, build logs) go straight to the UI without being fed back to the
+model. Tool results are **cached** (same file/search twice → cached result,
+no model call). File ops, git status, list/grep, deploy triggers run as code
+and report to the UI directly.
 **Honest limit:** API cost can be cut ~80–90% for tool work this way, but not
 to absolute zero — whenever the model must read a tool result to write an
 answer, that call costs tokens. Design goal: no model call unless a model is
@@ -526,7 +527,8 @@ The model itself is stateless — memory comes from the system:
    service sleeps after 15 min idle, so long jobs need a keep-alive or Termux.
 5. **Voice input (Bengali first):** push-to-talk in the PWA — the browser's
    built-in speech recognition (`bn-BD`) where available, otherwise free Groq
-   Whisper (`/api/voice/transcribe`, `whisper-large-v3-turbo`, language `bn`).
+   Whisper (`/api/voice/transcribe`, `whisper-large-v3-turbo`, language
+   auto-detected — no `language` param is sent).
    The agent replies in text.
 
 ---

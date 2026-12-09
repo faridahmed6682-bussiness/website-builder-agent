@@ -122,6 +122,11 @@ export function subscribeDashboardRecords(
     onRecords([]);
     return () => {};
   }
+  // The records query is an equality filter on `userId` plus an
+  // `orderBy` on `createdAtMs`, which Firestore refuses without a
+  // composite index. The template ships it in `firestore.indexes.json`
+  // (admin_records: userId ASC, createdAtMs DESC) — deploy it with
+  // `firebase deploy --only firestore` before first use.
   const q = query(
     collection(fb.db, 'admin_records'),
     where('userId', '==', userId),
@@ -187,34 +192,44 @@ export async function removeDashboardRecord(recordId: string): Promise<void> {
 export function subscribeWorkspaceSettings(
   userId: string,
   onSettings: (settings: WorkspaceSettings) => void,
+  onError?: (message: string) => void,
 ): () => void {
   const fb = ensureFirebase();
   if (!fb) {
     onSettings(DEFAULT_WORKSPACE_SETTINGS);
     return () => {};
   }
-  return onSnapshot(doc(fb.db, 'admin_settings', userId), (snap) => {
-    if (!snap.exists()) {
-      onSettings(DEFAULT_WORKSPACE_SETTINGS);
-      return;
-    }
-    const data = snap.data() as Record<string, unknown>;
-    onSettings({
-      workspaceName:
-        typeof data.workspaceName === 'string' && data.workspaceName.trim()
-          ? data.workspaceName.trim()
-          : DEFAULT_WORKSPACE_SETTINGS.workspaceName,
-      currency:
-        typeof data.currency === 'string' && data.currency.trim()
-          ? data.currency.trim().toUpperCase()
-          : DEFAULT_WORKSPACE_SETTINGS.currency,
-      monthlyBudgetTarget:
-        typeof data.monthlyBudgetTarget === 'number' && Number.isFinite(data.monthlyBudgetTarget)
-          ? data.monthlyBudgetTarget
-          : 0,
-      alertsEnabled: typeof data.alertsEnabled === 'boolean' ? data.alertsEnabled : true,
-    });
-  });
+  return onSnapshot(
+    doc(fb.db, 'admin_settings', userId),
+    (snap) => {
+      if (!snap.exists()) {
+        onSettings(DEFAULT_WORKSPACE_SETTINGS);
+        return;
+      }
+      const data = snap.data() as Record<string, unknown>;
+      onSettings({
+        workspaceName:
+          typeof data.workspaceName === 'string' && data.workspaceName.trim()
+            ? data.workspaceName.trim()
+            : DEFAULT_WORKSPACE_SETTINGS.workspaceName,
+        currency:
+          typeof data.currency === 'string' && data.currency.trim()
+            ? data.currency.trim().toUpperCase()
+            : DEFAULT_WORKSPACE_SETTINGS.currency,
+        monthlyBudgetTarget:
+          typeof data.monthlyBudgetTarget === 'number' && Number.isFinite(data.monthlyBudgetTarget)
+            ? data.monthlyBudgetTarget
+            : 0,
+        alertsEnabled: typeof data.alertsEnabled === 'boolean' ? data.alertsEnabled : true,
+      });
+    },
+    (err) => {
+      // Mirror subscribeDashboardRecords: a permission-denied or missing
+      // rules/index failure must surface instead of silently leaving the
+      // defaults in place.
+      onError?.(err.message || 'Unable to load workspace settings from Firestore.');
+    },
+  );
 }
 
 export async function saveWorkspaceSettings(userId: string, settings: WorkspaceSettings): Promise<void> {

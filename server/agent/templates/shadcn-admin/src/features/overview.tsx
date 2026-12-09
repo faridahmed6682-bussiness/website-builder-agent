@@ -35,6 +35,16 @@ export function OverviewView({
   const [status, setStatus] = useState<DashboardRecord['status']>('active');
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+
+  async function handleDelete(id: string) {
+    setDeleteError(null);
+    try {
+      await onDeleteRecord(id);
+    } catch (err: unknown) {
+      setDeleteError(err instanceof Error ? err.message : 'Could not delete record.');
+    }
+  }
 
   const totalAmount = records.reduce((sum, r) => sum + r.amount, 0);
   const activeCount = records.filter((r) => r.status === 'active').length;
@@ -218,7 +228,7 @@ export function OverviewView({
                     type="button"
                     aria-label={`Delete ${item.title}`}
                     disabled={!canWrite}
-                    onClick={() => { void onDeleteRecord(item.id); }}
+                    onClick={() => { void handleDelete(item.id); }}
                     className="rounded-md p-1.5 text-slate-400 hover:bg-slate-800 hover:text-rose-400 disabled:opacity-40"
                   >
                     <Trash2 className="h-4 w-4" />
@@ -228,6 +238,7 @@ export function OverviewView({
             ))}
           </ul>
         )}
+        {deleteError && <p className="mt-3 text-xs text-rose-400">{deleteError}</p>}
       </section>
     </div>
   );
