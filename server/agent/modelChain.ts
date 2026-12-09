@@ -315,11 +315,23 @@ export function nextMidnightPacificMs(nowMs = Date.now()): number {
   // Wall-clock midnight at the start of tomorrow in PT, converted to UTC.
   const wallAsUTC = Date.UTC(y, mo - 1, d + 1, 0, 0, 0);
   const offFmt = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Los_Angeles', hour12: false, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
-  const parts = offFmt.formatToParts(new Date(wallAsUTC));
-  const get = (t: string) => Number(parts.find((x) => x.type === t)?.value);
-  const asUTC = Date.UTC(get('year'), get('month') - 1, get('day'), get('hour') % 24, get('minute'), get('second'));
-  const offsetMs = asUTC - wallAsUTC;
-  return wallAsUTC - offsetMs;
+  // UTC offset (ms) of a given instant, from the PT wall-clock reading
+  // of that instant reinterpreted as UTC.
+  const offsetAt = (ms: number): number => {
+    const parts = offFmt.formatToParts(new Date(ms));
+    const get = (t: string) => Number(parts.find((x) => x.type === t)?.value);
+    const asUTC = Date.UTC(get('year'), get('month') - 1, get('day'), get('hour') % 24, get('minute'), get('second'));
+    return asUTC - ms;
+  };
+  // S04 L1: the offset must be sampled AT the target midnight, not at
+  // wallAsUTC (midnight UTC = the previous PT afternoon): on the two
+  // DST-transition days the offset changes at 02:00 PT between those
+  // two instants, which made the result 1 h late in spring and 1 h
+  // early in autumn. Re-sample once at the first estimate — the
+  // estimate is within an hour of the true midnight, past the 02:00
+  // transition, so the second sample sees the post-transition offset.
+  const firstEstimate = wallAsUTC - offsetAt(wallAsUTC);
+  return wallAsUTC - offsetAt(firstEstimate);
 }
 
 /** Human status text for a limit kind. Never shows a raw 429 to the user. */
@@ -370,6 +382,16 @@ interface ModelUsage {
   dayKey: string;
   dayCount: number;
   minuteStamps: number[];
+  /** S04 M5: SERVED requests only (provider answered — success or an
+   * HTTP error response, never a timeout/transport failure). The
+   * daily/RPM caps for non-OpenRouter models are driven by these, not
+   * by the attempt counters above: attempts that never reached the
+   * provider (timeout, 5xx, transport) must not burn the daily
+   * budget or park a healthy model. OpenRouter keeps the attempt
+   * counters for its per-model RPM check (plus the persisted served
+   * pool counter and the shared served-RPM counter below). */
+  servedDayCount: number;
+  servedMinuteStamps: number[];
   cooldownUntil: number;
   dead: boolean;
   /** Parked until this timestamp (RPD: next midnight Pacific); undefined = dead for the day. */
@@ -535,6 +557,8 @@ export function noteOpenRouterServedRequest(): void {
   const today = pacificDayStringLocal();
   if (openRouterPoolDay.dayKey !== today) openRouterPoolDay = { dayKey: today, count: 0 };
   openRouterPoolDay.count++;
+  // S04 M6: the same served request counts against the shared 20 RPM window.
+  noteOpenRouterServedMinute(Date.now());
   saveOpenRouterPoolDay();
 }
 
@@ -547,10 +571,13 @@ export function openRouterPoolCountForTests(): number {
 
 /** Test-only: drop the in-memory pool cache (and the count) so the
  * next call re-reads data/openrouter-pool-day.json from disk — the
- * proof harness uses this to simulate a restart. */
+ * proof harness uses this to simulate a restart. Also clears the
+ * shared per-minute window (S04 M6), which is part of the same pool
+ * state. */
 export function resetOpenRouterPoolDayForTests(): void {
   openRouterPoolDay = { dayKey: '', count: 0 };
   openRouterPoolLoaded = false;
+  openRouterMinuteStamps = [];
 }
 
 /** True when the persisted OpenRouter shared pool is exhausted for
@@ -558,6 +585,35 @@ export function resetOpenRouterPoolDayForTests(): void {
 function openRouterPoolExhausted(): boolean {
   loadOpenRouterPoolDay();
   return openRouterPoolDay.dayKey === pacificDayStringLocal() && openRouterPoolDay.count >= 50;
+}
+
+/** S04 M6: served OpenRouter requests in the last rolling minute,
+ * SHARED across all :free models — the published 20 RPM limit is per
+ * account, not per model, so per-model checks alone let a chain of N
+ * models burst to 20*N/min before any 429 teaches it. In-memory
+ * only: a 60 s window does not need to survive a restart the way the
+ * persisted daily pool file does. */
+let openRouterMinuteStamps: number[] = [];
+
+/** S04 M6: count one served OpenRouter request against the shared
+ * per-minute window. Called from noteOpenRouterServedRequest — the
+ * single served-signal funnel (success or provider HTTP error, never
+ * a 408/transport failure). */
+function noteOpenRouterServedMinute(now: number): void {
+  openRouterMinuteStamps = openRouterMinuteStamps.filter((t) => now - t < 60000);
+  openRouterMinuteStamps.push(now);
+}
+
+/** S04 M6: served OpenRouter requests in the current rolling minute. */
+function openRouterMinuteServedCount(): number {
+  const now = Date.now();
+  openRouterMinuteStamps = openRouterMinuteStamps.filter((t) => now - t < 60000);
+  return openRouterMinuteStamps.length;
+}
+
+/** Test-only: served OpenRouter requests in the current rolling minute. */
+export function openRouterMinuteCountForTests(): number {
+  return openRouterMinuteServedCount();
 }
 
 function isOpenRouterModel(id: string): boolean {
@@ -578,7 +634,21 @@ function getUsage(id: string): ModelUsage {
   const u = usage.get(key);
   const day = todayKey();
   if (!u || u.dayKey !== day) {
-    const fresh: ModelUsage = { dayKey: day, dayCount: 0, minuteStamps: [], cooldownUntil: 0, dead: false };
+    const fresh: ModelUsage = { dayKey: day, dayCount: 0, minuteStamps: [], servedDayCount: 0, servedMinuteStamps: [], cooldownUntil: 0, dead: false };
+    // S04 M3: a still-valid RPD park (deadUntil in the future, keyed to
+    // midnight Pacific — up to 8 h after the UTC day rolls over) must
+    // survive the UTC day change, exactly as peekUsage() already does.
+    // Without this, any creating call (noteModelAttempt /
+    // recordModel*()) in the 00:00 UTC → midnight-PT window cleared
+    // the park and the model re-entered service early. The park's
+    // label/state carries over; the day counters reset for the new day.
+    if (u && u.dead && u.deadUntil && u.deadUntil > Date.now()) {
+      fresh.dead = true;
+      fresh.deadUntil = u.deadUntil;
+      fresh.lastError = u.lastError;
+      fresh.lastLimitKind = u.lastLimitKind;
+      fresh.lastLimitAt = u.lastLimitAt;
+    }
     if (!usage.has(key) && usage.size >= MODEL_USAGE_MAX_ENTRIES) {
       let victim: string | undefined;
       for (const k of usage.keys()) {
@@ -622,15 +692,30 @@ function getUsage(id: string): ModelUsage {
 function peekUsage(id: string): ModelUsage {
   const key = resolveUncataloguedModelKey(id, (candidate) => catalog.has(candidate), uncataloguedUsageKeys, false);
   const stored = usage.get(key);
-  if (!stored) return { dayKey: todayKey(), dayCount: 0, minuteStamps: [], cooldownUntil: 0, dead: false };
+  if (!stored) return { dayKey: todayKey(), dayCount: 0, minuteStamps: [], servedDayCount: 0, servedMinuteStamps: [], cooldownUntil: 0, dead: false };
   if (stored.dayKey !== todayKey() && !(stored.dead && stored.deadUntil && stored.deadUntil > Date.now())) {
-    return { dayKey: todayKey(), dayCount: 0, minuteStamps: [], cooldownUntil: 0, dead: false };
+    return { dayKey: todayKey(), dayCount: 0, minuteStamps: [], servedDayCount: 0, servedMinuteStamps: [], cooldownUntil: 0, dead: false };
   }
   return stored;
 }
 
 function pruneMinuteStamps(u: ModelUsage, now: number): void {
   u.minuteStamps = u.minuteStamps.filter((t) => now - t < 60000);
+}
+
+/** S04 M5: drop served-request stamps older than the rolling 60 s window. */
+function pruneServedStamps(u: ModelUsage, now: number): void {
+  u.servedMinuteStamps = u.servedMinuteStamps.filter((t) => now - t < 60000);
+}
+
+/** S04 M5: count one request the provider actually answered (success
+ * or an HTTP error response — the same served rule as the persisted
+ * OpenRouter pool counter). Timeouts (408) and transport failures
+ * (no status) never reached the provider and do not count. */
+function noteServedRequest(u: ModelUsage, now: number): void {
+  pruneServedStamps(u, now);
+  u.servedMinuteStamps.push(now);
+  u.servedDayCount++;
 }
 
 // ---------------------------------------------------------------------------
@@ -921,6 +1006,38 @@ export async function seedConfiguredProviderModels(skipGemini = false): Promise<
   return added;
 }
 
+/** Canonical catalog `source` value for a provider name. */
+function sourceForProvider(provider: string): string | undefined {
+  if (provider === 'gemini') return 'gemini-live';
+  if (provider === 'freellmapi') return 'freellmapi';
+  if (provider === 'openrouter') return 'openrouter';
+  return undefined;
+}
+
+/** S04 M2: drop `provider` from every catalog entry the fresh `kept`
+ * list no longer contains. `providers[]` is append-only everywhere
+ * else, and `source` is single-valued (later sources overwrite it),
+ * so the old source-based prune (`entry.source === 'openrouter'`)
+ * never fired for a model also listed by another source — the dead
+ * provider stayed in `providers[]` forever, and `providerOf()` /
+ * caps / provider-filtered chains kept routing to it. An entry whose
+ * last provider drops is deleted whole; otherwise its `source` is
+ * re-pointed at a provider it still has. Runs only on a successful
+ * fetch, like the old prune, so a failed fetch never wipes anything. */
+function pruneStaleProvider(provider: string, kept: Set<string>): void {
+  for (const [id, entry] of [...catalog]) {
+    if (!entry.providers.includes(provider) || kept.has(id)) continue;
+    entry.providers = entry.providers.filter((p) => p !== provider);
+    if (entry.providers.length === 0) {
+      catalog.delete(id);
+      continue;
+    }
+    if (entry.source === sourceForProvider(provider)) {
+      entry.source = sourceForProvider(entry.providers[0]) ?? entry.source;
+    }
+  }
+}
+
 export async function refreshCatalog(ownerKey?: string, googleSub?: string | null): Promise<{ freellmapi: number; openrouter: number; geminiLive: number; total: number; live: boolean }> {
   const counts = { freellmapi: 0, openrouter: 0, geminiLive: 0, total: 0 };
   const sources: string[] = [];
@@ -941,8 +1058,10 @@ export async function refreshCatalog(ownerKey?: string, googleSub?: string | nul
     if (geminiKeys.length) {
       liveGeminiIds = await fetchGeminiModels(geminiKeys[0]);
       let excluded = 0;
+      const keptGemini = new Set<string>();
       for (const id of liveGeminiIds) {
         if (isModelExcluded(id)) { excluded++; continue; }
+        keptGemini.add(id);
         const prev = catalog.get(id) || { id, providers: [], source: 'gemini-live' };
         if (!prev.providers.includes('gemini')) prev.providers.push('gemini');
         prev.source = 'gemini-live';
@@ -951,10 +1070,11 @@ export async function refreshCatalog(ownerKey?: string, googleSub?: string | nul
       counts.geminiLive = liveGeminiIds.length - excluded;
       if (excluded) console.log(`[model-chain] Gemini live: dropped ${String(excluded)} paid/retired models`);
       if (liveGeminiIds.length) sources.push('gemini-live');
-      // Prune stale live entries the new list no longer contains.
-      for (const [id, entry] of [...catalog]) {
-        if (entry.source === 'gemini-live' && !liveGeminiIds.includes(id)) catalog.delete(id);
-      }
+      // Prune stale live entries the new list no longer contains —
+      // provider-based (S04 M2), so a model also listed by another
+      // source loses only its 'gemini' provider instead of vanishing
+      // whole or keeping a dead provider forever.
+      pruneStaleProvider('gemini', keptGemini);
     }
   } catch (err: unknown) {
     // F12b: a pool-read failure is not a fetch failure and not an empty
@@ -985,12 +1105,12 @@ export async function refreshCatalog(ownerKey?: string, googleSub?: string | nul
     counts.freellmapi = ids.length - excluded;
     if (excluded) console.log(`[model-chain] FreeLLMAPI: dropped ${String(excluded)} paid/retired models (argon/neon/carbon/pro-preview/media/retired)`);
     if (ids.length) sources.push('freellmapi');
-    // M6: prune stale freellmapi entries the new list no longer contains —
-    // same as the gemini-live prune above. Only on a SUCCESSFUL fetch, so
-    // a failed fetch never wipes the catalog.
-    for (const [id, entry] of [...catalog]) {
-      if (entry.source === 'freellmapi' && !keptFreellmapi.has(id)) catalog.delete(id);
-    }
+    // S04 M2: prune stale freellmapi entries the new list no longer
+    // contains — provider-based (not source-based), so a model also
+    // listed by another source loses only its 'freellmapi' provider
+    // instead of vanishing whole or keeping a dead provider forever.
+    // Only on a SUCCESSFUL fetch, so a failed fetch never wipes the catalog.
+    pruneStaleProvider('freellmapi', keptFreellmapi);
   } catch (err: unknown) {
     console.warn(`[model-chain] FreeLLMAPI catalog fetch failed: ${err instanceof Error ? err.message : String(err)}`);
   }
@@ -1003,15 +1123,19 @@ export async function refreshCatalog(ownerKey?: string, googleSub?: string | nul
       keptOpenRouter.add(m.id);
       const prev = catalog.get(m.id) || { id: m.id, providers: [], source: 'openrouter', contextLength: m.contextLength };
       if (!prev.providers.includes('openrouter')) prev.providers.push('openrouter');
+      // S04 L3: refresh contextLength on the existing entry too — the
+      // creation literal above only sets it for new entries, so a model
+      // whose context window changed on OpenRouter kept the stale value
+      // in the persisted catalog indefinitely.
+      if (typeof m.contextLength === 'number') prev.contextLength = m.contextLength;
       catalog.set(m.id, prev);
     }
     counts.openrouter = models.length - excluded;
     if (excluded) console.log(`[model-chain] OpenRouter: dropped ${String(excluded)} paid/retired models`);
     if (models.length) sources.push('openrouter');
-    // M6: same stale-entry prune for openrouter (successful fetch only).
-    for (const [id, entry] of [...catalog]) {
-      if (entry.source === 'openrouter' && !keptOpenRouter.has(id)) catalog.delete(id);
-    }
+    // S04 M2: same provider-based stale-entry prune as gemini-live /
+    // freellmapi above (successful fetch only).
+    pruneStaleProvider('openrouter', keptOpenRouter);
   } catch (err: unknown) {
     console.warn(`[model-chain] OpenRouter catalog fetch failed: ${err instanceof Error ? err.message : String(err)}`);
   }
@@ -1212,6 +1336,9 @@ export function recordModelSuccess(model: string): void {
   const u = getUsage(model);
   u.cooldownUntil = 0;
   u.lastError = undefined;
+  // S04 M5: a success is a served request — it counts toward the
+  // served daily/RPM budgets (non-OpenRouter caps are served-based).
+  noteServedRequest(u, Date.now());
   // A20 (M89): one served request against the shared OpenRouter pool.
   if (isOpenRouterModel(model)) noteOpenRouterServedRequest();
 }
@@ -1225,9 +1352,22 @@ export function recordModelFailure(model: string, status?: number, retryAfter?: 
   // a transport failure (no status) never reached the provider, so it
   // does not count.
   if (isOpenRouterModel(model) && status !== undefined && status !== 408) noteOpenRouterServedRequest();
+  // S04 M5: a provider HTTP response is a served request (success or
+  // error — the provider received and counted it), so it counts
+  // toward the served daily/RPM budgets. A client-side timeout (408)
+  // or a transport failure (no status) never reached the provider.
+  if (status !== undefined && status !== 408) noteServedRequest(u, now);
   if (status === 429) {
     const ra = parseRetryAfter(retryAfter);
-    const kind = classifyRateLimit(status, message ?? u.lastError);
+    // S04 M1: classify ONLY from this failure's own message. The old
+    // `message ?? u.lastError` fallback fed the PREVIOUS failure's
+    // human label (e.g. 'daily limit — resets midnight Pacific' or
+    // 'tokens-per-minute limit — retrying in 65s') into
+    // classifyRateLimit(), which matches those strings — so a bare
+    // 429 after an earlier TPM 429 was misclassified `tpm` and parked
+    // only 65 s instead of until midnight Pacific (and vice versa).
+    // No message means 'unknown' → the short RPM cooldown.
+    const kind = classifyRateLimit(status, message);
     u.lastLimitKind = kind;
     u.lastLimitAt = now;
     if (kind === 'rpd') {
@@ -1244,15 +1384,47 @@ export function recordModelFailure(model: string, status?: number, retryAfter?: 
       u.cooldownUntil = now + waitSec * 1000;
       u.lastError = `${limitLabel(kind, waitSec)}${ra ? ` (Retry-After ${String(ra)}s)` : ''}`;
     }
-  } else if (status === 404 || status === 400) {
-    // Model not found / not valid — dead for the day (dropped from chains).
+  } else if (status === 404) {
+    // Model not found — dead for the day (dropped from chains).
     u.dead = true;
     u.deadUntil = undefined;
-    u.lastError = `HTTP ${String(status)} — model unavailable`;
+    u.lastError = 'HTTP 404 — model unavailable';
+  } else if (status === 400) {
+    // S04 H1: a 400 is NOT in general "model not found" — it is also
+    // returned for a bad prompt / safety block / rejected
+    // reasoning_effort / malformed payload / bad key. Only a 400 whose
+    // body says the MODEL id itself is at fault parks the model for
+    // the day; a request-fault 400 gets the short cooldown only, so one
+    // bad request can never remove a healthy model (e.g. Hydrogen)
+    // from every chain until the UTC day rolls over. With no message
+    // the fault is unprovable, so it is treated as request-fault.
+    if (isModelFault400(message)) {
+      u.dead = true;
+      u.deadUntil = undefined;
+      u.lastError = 'HTTP 400 — model unavailable';
+    } else {
+      u.cooldownUntil = now + 60 * 1000;
+      u.lastError = 'HTTP 400 — request rejected';
+    }
   } else {
     u.cooldownUntil = now + 60 * 1000;
     u.lastError = status ? `HTTP ${String(status)}` : 'request failed';
   }
+}
+
+/** S04 H1: true when a 400 body says the MODEL id itself is at fault
+ * (not found / unsupported / no endpoint serves it) rather than the
+ * request (bad prompt, safety block, rejected reasoning_effort, bad
+ * key, malformed payload). Only the provider's message is consulted
+ * — the raw text is never stored (recordModelFailure keeps status
+ * labels only, never the upstream body). */
+function isModelFault400(message?: string | null): boolean {
+  const m = (message ?? '').toLowerCase();
+  if (!m) return false;
+  if (/no endpoints found/.test(m)) return true;
+  if (/model[^]{0,100}(not found|not valid|unavailable|not supported|does not exist|doesn't exist|unknown|not available|no longer)/.test(m)) return true;
+  if (/(not found|does not exist|doesn't exist)[^]{0,60}model/.test(m)) return true;
+  return false;
 }
 
 function isHealthy(id: string): boolean {
@@ -1266,14 +1438,24 @@ function isHealthy(id: string): boolean {
   if (u.dead) return false;
   if (u.cooldownUntil > Date.now()) return false;
   pruneMinuteStamps(u, Date.now());
-  if (u.minuteStamps.length >= rpmCap(id)) return false;
-  // ORC-L4: the per-model dayCount park must not apply to OpenRouter
-  // models — the persisted served-count check (openRouterPoolExhausted
-  // below) is the documented authority for the shared 50/day pool, and
-  // noteModelAttempt increments dayCount per ATTEMPT (not per served
-  // request), so the park fired after 50 attempts even when the pool
-  // still had quota. Non-OpenRouter models keep the park.
-  if (!isOpenRouterModel(id) && u.dayCount >= dailyCap(id)) return false;
+  pruneServedStamps(u, Date.now());
+  if (isOpenRouterModel(id)) {
+    // Per-model attempt RPM stays as the self-throttle; the SERVED
+    // budgets below are the provider's own accounting.
+    if (u.minuteStamps.length >= rpmCap(id)) return false;
+    // S04 M6: the published OpenRouter free limit is a SHARED 20 RPM
+    // across all :free models — with N healthy models in a chain each
+    // could otherwise send 20/min (3 models = 60/min) before any 429.
+    if (openRouterMinuteServedCount() >= 20) return false;
+  } else {
+    // S04 M5: non-OpenRouter caps count SERVED requests, not attempts
+    // — timeouts / 5xx / transport failures never reached the provider
+    // and must not burn the daily budget or park a healthy model.
+    // (OpenRouter got the same treatment for its daily pool in
+    // ORC-L4; this extends the served rule to every other provider.)
+    if (u.servedMinuteStamps.length >= rpmCap(id)) return false;
+    if (u.servedDayCount >= dailyCap(id)) return false;
+  }
   if (isOpenRouterModel(id) && openRouterPoolExhausted()) {
     return false; // OpenRouter free 50/day shared pool exhausted (persisted)
   }
@@ -1498,7 +1680,11 @@ export async function setTaskModelPreferences(
   await fs.mkdir(DATA_DIR, { recursive: true });
   const toSave = getTaskModelPreferences();
   // Persist clean validated preferences atomically.
-  const tmp = `${PREFERENCES_FILE}.tmp-${String(process.pid)}`;
+  // S04 L2: the temp name must be unique per CALL, not per process —
+  // process.pid is identical for every save in the same server, so two
+  // concurrent saves shared one temp path and could persist each
+  // other's content (or fail the second rename with ENOENT).
+  const tmp = `${PREFERENCES_FILE}.tmp-${String(process.pid)}-${String(Date.now())}-${Math.random().toString(36).slice(2, 10)}`;
   await fs.writeFile(tmp, JSON.stringify(toSave, null, 2), 'utf-8');
   await fs.rename(tmp, PREFERENCES_FILE);
   storedPreferences = toSave;

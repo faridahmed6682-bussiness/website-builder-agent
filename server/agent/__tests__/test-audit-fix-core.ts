@@ -93,6 +93,7 @@ const {
   getChainForTask,
   setCatalogIdsForTests,
   noteModelAttempt,
+  recordModelSuccess,
   noteOpenRouterServedRequest,
   openRouterPoolCountForTests,
   resetOpenRouterPoolDayForTests,
@@ -755,14 +756,23 @@ await check('ORC-L4: OpenRouter attempts do not park the model; served count sti
       noteModelAttempt('test-or-model:free');
       fakeNow += 61_000;
     }
-    // Control: a plain (freellmapi) model with the same 50 attempts IS parked.
+    // S04 M5: caps count SERVED requests, not attempts — the old
+    // control (a plain model parking after 50 bare attempts) encoded
+    // the bug this slice fixes. A plain (freellmapi) model with the
+    // same 50 attempts stays in the chain; 50 SERVED requests park it.
     for (let i = 0; i < 50; i++) {
       noteModelAttempt('test-plain-model');
       fakeNow += 61_000;
     }
     const chain = getChainForTask('chat', undefined, 40).map((e) => e.model);
     assert.ok(chain.includes('test-or-model:free'), `OpenRouter model must stay in the chain after 50 attempts, got ${JSON.stringify(chain)}`);
-    assert.ok(!chain.includes('test-plain-model'), 'non-OpenRouter model must still park at its 50/day cap');
+    assert.ok(chain.includes('test-plain-model'), 'non-OpenRouter model must also stay in the chain after 50 bare attempts (S04 M5: attempts do not burn the served budget)');
+    for (let i = 0; i < 50; i++) {
+      recordModelSuccess('test-plain-model');
+      fakeNow += 61_000;
+    }
+    const chainCapped = getChainForTask('chat', undefined, 40).map((e) => e.model);
+    assert.ok(!chainCapped.includes('test-plain-model'), 'non-OpenRouter model must park at its 50/day cap after 50 served requests');
     // But 50 SERVED OpenRouter requests exhaust the persisted pool.
     for (let i = 0; i < 50; i++) noteOpenRouterServedRequest();
     assert.equal(openRouterPoolCountForTests(), 50);

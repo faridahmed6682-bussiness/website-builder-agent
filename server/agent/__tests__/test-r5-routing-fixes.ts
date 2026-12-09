@@ -49,7 +49,6 @@ const {
   setCatalogIdsForTests,
   getChainForTask,
   modelChainStatus,
-  noteModelAttempt,
   recordModelFailure,
   recordModelSuccess,
   openRouterPoolCountForTests,
@@ -82,8 +81,11 @@ await check('H1: capped and 404-parked models recover next day with no attempt i
   try {
     assert.equal(inChain('r5-capped-model'), true, 'capped model starts in chain');
     assert.equal(inChain('r5-control-model'), true, 'control model starts in chain');
-    // Hit the 50/day cap for the test provider (dailyCap 50).
-    for (let i = 0; i < 50; i++) noteModelAttempt('r5-capped-model');
+    // Hit the 50/day cap for the test provider (dailyCap 50). S04 M5:
+    // caps count SERVED requests, not attempts — bare noteModelAttempt
+    // calls no longer trip the cap (timeouts / 5xx must not burn the
+    // daily budget), so the cap is reached with 50 served successes.
+    for (let i = 0; i < 50; i++) recordModelSuccess('r5-capped-model');
     assert.equal(inChain('r5-capped-model'), false, 'capped model leaves the chain on day 1');
     assert.equal(inChain('r5-control-model'), true, 'control stays in the chain on day 1');
     // 404-park the control model ("dead for the day").

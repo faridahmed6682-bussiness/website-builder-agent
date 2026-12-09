@@ -105,17 +105,49 @@ function validateQuestions(questions: Record<string, DecisionQuestion>): void {
     if (typeof q.instructions !== 'string' || !q.instructions.trim()) {
       throw new DecisionError(`decideWithGemini: question "${key}" needs non-empty instructions`);
     }
+    if (q.type !== 'noul' && q.type !== 'choice' && q.type !== 'score') {
+      throw new DecisionError(`decideWithGemini: question "${key}" has unknown type "${String(q.type)}"`);
+    }
     if (q.type === 'choice') {
       const c = q.criteria;
-      const n = isRecord(c) ? Object.keys(c).length : 0;
+      const n = isRecord(c) && !Array.isArray(c) ? Object.keys(c).length : 0;
       if (n < 2 || n > 255) {
         throw new DecisionError(`decideWithGemini: choice question "${key}" needs 2-255 criteria options`);
+      }
+      // S04 L4: option VALUES must be non-empty strings too — a count
+      // check alone let e.g. { a: '', b: 0 } reach the network, come
+      // back 400, and (per the no-rotation rule) throw on the first key.
+      for (const [opt, desc] of Object.entries(c as Record<string, unknown>)) {
+        if (typeof desc !== 'string' || !desc.trim()) {
+          throw new DecisionError(`decideWithGemini: choice question "${key}" option "${opt}" needs a non-empty description`);
+        }
       }
     }
     if (q.type === 'score') {
       const n = Array.isArray(q.criteria) ? q.criteria.length : 0;
       if (n < 2 || n > 255) {
         throw new DecisionError(`decideWithGemini: score question "${key}" needs 2-255 criteria levels`);
+      }
+      // S04 L4: every score level must be a non-empty string.
+      for (const level of q.criteria as unknown[]) {
+        if (typeof level !== 'string' || !level.trim()) {
+          throw new DecisionError(`decideWithGemini: score question "${key}" needs non-empty string levels`);
+        }
+      }
+    }
+    if (q.type === 'noul' && q.criteria !== undefined) {
+      // S04 L4: noul criteria is { true_description?, false_description? }
+      // — never an array, and any description present must be a
+      // non-empty string. (Omitted entirely is fine: it is optional.)
+      const c = q.criteria;
+      if (!isRecord(c) || Array.isArray(c)) {
+        throw new DecisionError(`decideWithGemini: noul question "${key}" criteria must be { true_description, false_description }`);
+      }
+      for (const field of ['true_description', 'false_description'] as const) {
+        const v = (c as Record<string, unknown>)[field];
+        if (v !== undefined && (typeof v !== 'string' || !v.trim())) {
+          throw new DecisionError(`decideWithGemini: noul question "${key}" ${field} must be a non-empty string`);
+        }
       }
     }
   }
@@ -151,7 +183,17 @@ export async function decideWithGemini(opts: {
       ? await readGeminiKeysFromStores(opts.ownerKey, { googleSub: opts.googleSub })
       : await readGeminiKeysFromStores(opts.ownerKey);
   if (!keys.length) throw new DecisionError('decideWithGemini: no Gemini API key configured');
-  const timeoutMs = opts.timeoutMs ?? DECISION_DEFAULT_TIMEOUT_MS;
+  // S04 L4: clamp timeoutMs — 0 / negative / NaN used to become
+  // setTimeout(…, 0) and abort immediately, and an unbounded value
+  // could stall the turn for minutes. The existing test passes 50 ms
+  // and expects a timeout, so the floor only rejects non-positive /
+  // non-finite values (falling back to the default) instead of raising
+  // the minimum; the ceiling keeps any caller from stalling the turn
+  // past a minute. Production passes 10000 ms.
+  const rawTimeoutMs = opts.timeoutMs ?? DECISION_DEFAULT_TIMEOUT_MS;
+  const timeoutMs = Number.isFinite(rawTimeoutMs) && rawTimeoutMs > 0
+    ? Math.min(rawTimeoutMs, 60000)
+    : DECISION_DEFAULT_TIMEOUT_MS;
   const attempts = keys.slice(0, 2);
   let lastError: DecisionError | null = null;
   for (let i = 0; i < attempts.length; i++) {
@@ -176,8 +218,28 @@ export async function decideWithGemini(opts: {
       if (i + 1 < attempts.length) continue;
       throw lastError;
     }
+    // S04 M4: the timeout covers the BODY too — the old code cleared
+    // the timer as soon as headers arrived, so a stalled/trickling
+    // body hung past the advertised ceiling (the intent gate simply
+    // awaits decideWithGemini, with no outer timeout of its own).
+    // A body-read failure is a DecisionError, not a raw TypeError:
+    // an abort mid-body is a timeout (408, rotates to the next key
+    // like a fetch timeout); any other read failure is a network
+    // failure (rotates like a fetch failure).
+    let text: string;
+    try {
+      text = await res.text();
+    } catch (e) {
+      clearTimeout(timer);
+      const timedOut = e instanceof Error && e.name === 'AbortError';
+      recordModelFailure(DECISION_MODEL_ID, timedOut ? 408 : undefined);
+      lastError = timedOut
+        ? new DecisionError(`decideWithGemini: timed out after ${String(timeoutMs)}ms`)
+        : new DecisionError(`decideWithGemini: response body read failed: ${e instanceof Error ? e.message : String(e)}`);
+      if (i + 1 < attempts.length) continue;
+      throw lastError;
+    }
     clearTimeout(timer);
-    const text = await res.text();
     if (!res.ok) {
       recordModelFailure(DECISION_MODEL_ID, res.status);
       lastError = new DecisionError(`decideWithGemini: HTTP ${String(res.status)}`, res.status);
