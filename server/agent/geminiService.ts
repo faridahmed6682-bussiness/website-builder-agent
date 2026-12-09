@@ -14,6 +14,7 @@ import { countExactOccurrences } from "./aiderEditFormat.ts";
 import { isProtectedWorkspaceFile, SESSION_WRITABLE_CONFIG_FILES } from "./planFile.ts";
 import { checkProjectImportsAndTypes, invalidateProjectCheckCache, hasTypeScriptCodeFiles } from "./projectTypeCheck.ts";
 import { ensureScaffoldForInstall, verifyInstalledPackages, readDeclaredPackageNames } from "./ensureScaffold.ts";
+import { isRealNpmProject } from "./npmProjectSignal.ts";
 import { canonicalizeToolArgs } from "./agentLoop.ts";
 import { runAstGrepSearch, runAstGrepRewrite, renameSymbol, moveTsFile } from "./preciseEdit.ts";
 import { getSkillByName, suggestSkills, listAllSkillsSummary, CODING_SKILLS_REGISTRY } from "./skillsRegistry.ts";
@@ -6163,25 +6164,36 @@ async function tscRunFingerprint(projectDir: string, files: string[]): Promise<s
 export const REACT_SCAFFOLD_FILES = ['package.json', 'vite.config.ts', 'tsconfig.json'] as const;
 
 /** BVF §1 step 4 — hard gate before verify/install. A session project
- * that is React but has no package.json is a project
+ * that is a REAL NPM React project but has no package.json is a project
  * whose scaffold was never written: the old honest no-op
  * (success:true/noScript) hid that behind a 0.1s "nothing to build".
  * Returns the missing scaffold files when the gate fires, or null when
  * it does not (not a React session → keep the honest no-op;
- * package.json present → normal path). Shared by runProjectScript and
- * the install_applet_package / compile_applet entry paths so all three
- * fail the same way; exported for tests.
+ * package.json present → normal path; Sandpack-only React session →
+ * keep the honest no-op / in-process check — see below). Shared by
+ * runProjectScript and the install_applet_package / compile_applet
+ * entry paths so all three fail the same way; exported for tests.
  *
+ * TWO halves (gap A): the React signal AND the npm signal.
  * React signal, NOT bare .ts: a .tsx file is JSX and therefore React,
  * and a .ts file that imports react is too. A lone .ts file with no
- * react import is not a React project — it keeps the honest no-op. */
+ * react import is not a React project — it keeps the honest no-op.
+ * Npm signal (`isRealNpmProject`): a beyond-react bare import, a
+ * coder-written vite.config.*, or an existing package.json. A Sandpack
+ * session (.tsx files, ONLY react/react-dom imports, no package.json)
+ * has the React half but not the npm half — it compiles in-browser via
+ * the in-process checker, so gating it here would break sessions that
+ * previously compiled fine. */
 export async function missingReactScaffold(projectDir: string): Promise<string[] | null> {
   try {
     await fs.stat(path.join(projectDir, 'package.json'));
     return null;
   } catch {
-    // No package.json — only a React session (TS files present) gates.
+    // No package.json — only a real-npm React session (TS files present)
+    // gates. A Sandpack-only session has no npm signal and keeps the
+    // honest no-op / in-process check.
   }
+  if (!(await isRealNpmProject(projectDir))) return null;
   let tsFiles: string[] = [];
   try {
     tsFiles = await listFilesWithExtension(projectDir, ['.ts', '.tsx']);
@@ -6335,8 +6347,8 @@ export async function runProjectScript(
     pkg = JSON.parse(await fs.readFile(path.join(projectDir, 'package.json'), 'utf-8')) as Record<string, unknown>;
   } catch (err: unknown) {
     if (err instanceof Error && 'code' in err && (err as { code?: unknown }).code === 'ENOENT') {
-      // BVF §1 step 4: a React session (TS files, no package.json) must
-      // fail loudly here instead of the honest no-op — the scaffold was
+      // BVF §1 step 4: a real-npm React session (TS files, no
+      // package.json) must fail loudly here instead of the honest no-op — the scaffold was
       // never written and there is nothing real to verify. Non-React
       // sessions (no TS files) keep the honest no-op below.
       const missing = await missingReactScaffold(projectDir);
@@ -7768,8 +7780,10 @@ export async function executeServerTool(
           return { success: true, message: 'No TypeScript files in this session project — nothing to compile.', stdout: '' };
         }
         // BVF §1 step 4: hard gate at the entry, before either checker
-        // branch — a React session with no package.json cannot compile
-        // meaningfully. Same canonical message as the §3 step-2 fail-fast
+        // branch — a real-npm React session with no package.json cannot
+        // compile meaningfully (a Sandpack-only React session has no
+        // npm signal, so this gate lets it through to the checker).
+        // Same canonical message as the §3 step-2 fail-fast
         // inside the in-process branch (one shared helper), so the two
         // layers are indistinguishable and either one firing reports the
         // same diagnosable failure. (This entry gate fires first; the
@@ -7788,11 +7802,15 @@ export async function executeServerTool(
           // Audit 06:45: fires on a React signal only (.tsx/.jsx or a
           // react import), not on bare .ts files — a plain .ts session
           // has no npm deps to declare and proceeds to the checker.
+          // Gap A: ALSO requires the npm signal (isRealNpmProject) —
+          // a Sandpack-only React session (.tsx, react imports only)
+          // proceeds to the checker as before; only a real-npm session
+          // fails fast here.
           // No fatal tsconfig.json check (defaults cover it) and no
           // node_modules requirement (this Sandpack path is legitimate
           // once package.json exists and declares the deps).
           const hasPkgJson = await fs.stat(path.join(projectDir, 'package.json')).then((s) => s.isFile()).catch(() => false);
-          if (!hasPkgJson && (await sessionHasReactSignal(tsFiles))) {
+          if (!hasPkgJson && (await sessionHasReactSignal(tsFiles)) && (await isRealNpmProject(projectDir))) {
             return { success: false, message: NO_PACKAGE_JSON_COMPILE_MESSAGE, output: '' };
           }
           // M9: checkProjectImportsAndTypes caches per project dir +
@@ -7933,11 +7951,15 @@ export async function executeServerTool(
           // Audit 06:45: fires on a React signal only (.tsx/.jsx or a
           // react import), not on bare .ts files — a plain .ts session
           // has no npm deps to declare and proceeds to the checker.
+          // Gap A: ALSO requires the npm signal (isRealNpmProject) —
+          // a Sandpack-only React session (.tsx, react imports only)
+          // proceeds to the checker as before; only a real-npm session
+          // fails fast here.
           // No fatal tsconfig.json check (defaults cover it) and no
           // node_modules requirement (this Sandpack path is legitimate
           // once package.json exists and declares the deps).
           const hasPkgJson = await fs.stat(path.join(lintDir, 'package.json')).then((s) => s.isFile()).catch(() => false);
-          if (!hasPkgJson && (await sessionHasReactSignal(tsFiles))) {
+          if (!hasPkgJson && (await sessionHasReactSignal(tsFiles)) && (await isRealNpmProject(lintDir))) {
             return { success: false, message: NO_PACKAGE_JSON_LINT_MESSAGE, output: '' };
           }
           // M9/H7: shares compile_applet's cached result when the files

@@ -11,19 +11,26 @@
  *
  * This module is the one model-independent backstop for that cascade:
  *
- * - `ensureScaffold` (orchestrator path): for a React/TypeScript
- *   session whose `package.json` is absent, generate the scaffold from
- *   the versioned template in `server/agent/scaffold/react-vite/`
- *   (never model-generated, never overwriting an existing file). The
- *   gate fires only when the plan is React (plan text mentions React /
- *   `.tsx`, or a `.tsx` file is already on disk) AND `package.json` is
- *   absent — a plain-HTML plan is a no-op, and a session that already
- *   owns a `package.json` keeps its own scaffold story.
+ * - `ensureScaffold` (orchestrator path): for a REAL NPM
+ *   React/TypeScript session whose `package.json` is absent, generate
+ *   the scaffold from the versioned template in
+ *   `server/agent/scaffold/react-vite/` (never model-generated, never
+ *   overwriting an existing file). The gate fires only when the plan is
+ *   React (plan text mentions React / `.tsx`, or a `.tsx` file is
+ *   already on disk) AND the session shows an npm signal
+ *   (`isRealNpmProject`: a beyond-react import, a coder-written
+ *   vite.config.*, or an existing package.json) AND `package.json` is
+ *   absent. A Sandpack-only React session (.tsx files, react/react-dom
+ *   imports only) is a no-op — it compiles in-browser and must not
+ *   gain a template bundle. A plain-HTML plan is a no-op, and a session
+ *   that already owns a `package.json` keeps its own scaffold story.
  * - `ensureScaffoldForInstall` (install path): before `npm install`
  *   runs, the session dir must own a `package.json` or npm walks up to
- *   the repo root. Template first when the session is React (a `.tsx`
- *   file on disk proves it); the minimal `{ "dependencies": {} }`
- *   `package.json` is the fallback ONLY when no template applies.
+ *   the repo root. Template first when the session is a real-npm React
+ *   project; the minimal `{ "dependencies": {} }` `package.json` is the
+ *   fallback ONLY when no template applies — including Sandpack-only
+ *   React sessions, where the model explicitly asked for an install and
+ *   the minimal file is exactly the npm prefix the install needs.
  * - `verifyInstalledPackages` (post-install): never report success on
  *   exit code alone again — every installed name must exist under the
  *   session `node_modules` AND be declared in the session `package.json`.
@@ -35,6 +42,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isRealNpmProject } from './npmProjectSignal.ts';
 
 export interface EnsureScaffoldResult {
   /** True when the session is a React/TypeScript project (gate fired). */
@@ -127,7 +135,12 @@ export async function isReactSession(sessionDir: string, planText?: string): Pro
 /**
  * Template-or-nothing scaffold step (orchestrator path). No-op for a
  * non-React plan and for a session that already has a `package.json`;
- * never overwrites an existing file.
+ * never overwrites an existing file. Gap A: also a no-op for a
+ * Sandpack-only React session — the React half (isReactSession) holds
+ * but the npm half (isRealNpmProject) does not, so no template bundle
+ * is injected into a session that compiles in-browser. `isReact` stays
+ * true for such a session (it IS React); only `created` is empty, and
+ * all three orchestrator call sites consume `created` only.
  */
 export async function ensureScaffold(opts: EnsureScaffoldOptions): Promise<EnsureScaffoldResult> {
   const { sessionDir, sessionId, planText } = opts;
@@ -142,6 +155,12 @@ export async function ensureScaffold(opts: EnsureScaffoldOptions): Promise<Ensur
       if (await pathExists(path.join(sessionDir, rel))) skippedExisting.push(rel);
     }
     return { isReact: true, created: [], skippedExisting };
+  }
+  // Gap A (Sandpack discriminator): a React session with no npm signal
+  // (react/react-dom imports only, no vite.config.*, no package.json)
+  // is a Sandpack session — do not inject the npm template bundle.
+  if (!(await isRealNpmProject(sessionDir))) {
+    return { isReact: true, created: [], skippedExisting: [] };
   }
   const created: string[] = [];
   const skippedExisting: string[] = [];
@@ -180,7 +199,10 @@ export type InstallScaffoldResult = 'template' | 'minimal' | 'exists';
  * Install-path scaffold guarantee (§3 step 1): before `npm install`
  * runs, the session dir must own a `package.json` or npm walks up to
  * the nearest ancestor one (the repo root). Template first when the
- * session is React; minimal fallback only when no template applies.
+ * session is a real-npm React project; minimal fallback only when no
+ * template applies — including Sandpack-only React sessions, whose
+ * ensureScaffold call returns no created files (gap A), so they land
+ * here on the minimal `package.json` the install needs as its prefix.
  * A template read failure also falls back to minimal — an install must
  * never fail for want of a scaffold file.
  */

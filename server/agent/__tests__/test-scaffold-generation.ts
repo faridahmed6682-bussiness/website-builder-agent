@@ -74,10 +74,14 @@ const REACT_PLAN = 'ARCHITECTURE: React + TypeScript e-commerce app with Vite.\n
 const HTML_PLAN = 'ARCHITECTURE: Single-page landing site, plain HTML + JS, no framework.\nPARTS:\n1. Page — files: index.html, style.css, app.js';
 
 try {
-  // 1. Post-coder scaffold step: React session, no package.json.
-  await check('ensureScaffold creates the full bundle for a React session with no package.json', async () => {
+  // 1. Post-coder scaffold step: real-npm React session, no package.json.
+  // Gap A: the fixture must show an npm signal — App.tsx imports
+  // lucide-react (beyond react/react-dom). A react-only .tsx session is
+  // a Sandpack session and gets no template bundle (covered in
+  // test-sandpack-discriminator.ts).
+  await check('ensureScaffold creates the full bundle for a real-npm React session with no package.json', async () => {
     const dir = makeSession('react-missing', {
-      'src/App.tsx': 'export default function App() { return <div>Shop</div>; }\n',
+      'src/App.tsx': 'import { ShoppingCart } from \'lucide-react\';\nexport default function App() { return <div><ShoppingCart />Shop</div>; }\n',
     });
     const res = await ensureScaffold({ sessionDir: dir, sessionId: 'react-missing', planText: REACT_PLAN });
     assert.equal(res.isReact, true);
@@ -108,16 +112,20 @@ try {
   });
 
   // 2. React signal from disk alone (no plan text — the install path relies on this).
-  await check('ensureScaffold fires on a .tsx file on disk with no plan text', async () => {
+  // Gap A: the fixture must ALSO show an npm signal (lucide-react import)
+  // — a react-only .tsx file is a Sandpack session and gets no scaffold.
+  await check('ensureScaffold fires on a real-npm .tsx file on disk with no plan text', async () => {
     const dir = makeSession('react-disk-only', {
-      'src/App.tsx': 'export default function App() { return <div/>; }\n',
+      'src/App.tsx': 'import { ShoppingCart } from \'lucide-react\';\nexport default function App() { return <div><ShoppingCart /></div>; }\n',
     });
     const res = await ensureScaffold({ sessionDir: dir, sessionId: 'react-disk-only' });
     assert.equal(res.isReact, true);
     assert.ok(res.created.includes('package.json'));
   });
 
-  // 3. Existing files are never overwritten.
+  // 3. Existing files are never overwritten. (Gap A note: this session
+  // still scaffolds despite a react-only App.tsx, because the
+  // hand-written vite.config.ts on disk IS the npm signal.)
   await check('ensureScaffold never overwrites existing files', async () => {
     const dir = makeSession('react-partial', {
       'src/App.tsx': 'export default function App() { return <div/>; }\n',
@@ -164,9 +172,12 @@ try {
   });
 
   // 6. Install-path entry: template / minimal / exists.
-  await check('ensureScaffoldForInstall returns template for React, minimal otherwise, exists when present', async () => {
+  // Gap A: the template case must be a real-npm React session
+  // (lucide-react import); a react-only .tsx session takes the minimal
+  // path instead (covered in test-sandpack-discriminator.ts).
+  await check('ensureScaffoldForInstall returns template for real-npm React, minimal otherwise, exists when present', async () => {
     const reactDir = makeSession('inst-react', {
-      'src/App.tsx': 'export default function App() { return <div/>; }\n',
+      'src/App.tsx': 'import { ShoppingCart } from \'lucide-react\';\nexport default function App() { return <div><ShoppingCart /></div>; }\n',
     });
     assert.equal(await ensureScaffoldForInstall(reactDir, 'inst-react'), 'template');
     assert.equal(fs.existsSync(path.join(reactDir, 'vite.config.ts')), true, 'template path creates the full bundle');
@@ -244,11 +255,13 @@ try {
     assert.equal(fs.existsSync(path.join(tmpRoot, 'node_modules', 'is-odd')), false, 'repo-root node_modules must not gain is-odd');
   });
 
-  // 12. REAL INSTALL, template path: React session with no package.json —
-  // the template is generated first, then the install lands in the session.
+  // 12. REAL INSTALL, template path: real-npm React session with no
+  // package.json — the template is generated first, then the install
+  // lands in the session. (Gap A: App.tsx imports lucide-react, the npm
+  // signal; a react-only session takes the minimal path instead.)
   await check('install_applet_package (template path) generates the scaffold and lands in the session dir', async () => {
     makeSession('inst-template-live', {
-      'src/App.tsx': 'export default function App() { return <div/>; }\n',
+      'src/App.tsx': 'import { ShoppingCart } from \'lucide-react\';\nexport default function App() { return <div><ShoppingCart /></div>; }\n',
     });
     const res = await executeServerTool('install_applet_package', { PackageNames: ['is-odd'] }, undefined, { sessionId: 'inst-template-live' }) as Record<string, unknown>;
     assert.equal(res.success, true, `install must succeed, got ${JSON.stringify(res)}`);

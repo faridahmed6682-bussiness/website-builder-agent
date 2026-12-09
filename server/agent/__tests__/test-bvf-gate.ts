@@ -6,10 +6,13 @@
 // gate fires before any npm/tsc work, so nothing here touches the network.
 //
 // Covers:
-//   A. missingReactScaffold / runProjectScript — React signal (.tsx, or a
-//      .ts file importing react) with no package.json fails loudly with
-//      the canonical message; a plain-TS session (bare .ts, no react
-//      import) and a session with no TS files keep the honest no-op.
+//   A. missingReactScaffold / runProjectScript — a REAL-NPM React signal
+//      (.tsx, or a .ts file importing react, PLUS an npm signal: a
+//      beyond-react import, vite.config.*, or package.json) with no
+//      package.json fails loudly with the canonical message; a
+//      Sandpack-only React session (react imports only), a plain-TS
+//      session (bare .ts, no react import) and a session with no TS
+//      files keep the honest no-op.
 //   B. install_applet_package / compile_applet entry gates — same
 //      canonical message, npm never invoked for the gated install.
 //   C. findUnassignedScaffoldFiles + parallelBuildSummaryNote — the live
@@ -110,6 +113,12 @@ const MSG_COMPILE = `Cannot compile — this session project has no package.json
 const APP_TSX = `import React from 'react';\nexport default function App() { return <h1>Shop</h1>; }\n`;
 const PLAIN_TS = `export function add(a: number, b: number): number { return a + b; }\n`;
 const REACT_TS = `import React from 'react';\nexport const el = React.createElement('div');\n`;
+// Gap A: the gate fixtures below must be REAL-NPM sessions — the same
+// .tsx files PLUS a beyond-react import (lucide-react). A react-only
+// .tsx session is a Sandpack session and no longer gates; the Sandpack
+// no-gate behaviour is asserted in the check after the run_tests one.
+const APP_TSX_NPM = `import React from 'react';\nimport { ShoppingCart } from 'lucide-react';\nexport default function App() { return <h1><ShoppingCart />Shop</h1>; }\n`;
+const REACT_TS_NPM = `import React from 'react';\nimport { ShoppingCart } from 'lucide-react';\nexport const el = React.createElement(ShoppingCart);\n`;
 
 // ---------------------------------------------------------------- A. gate
 console.log('A — missingReactScaffold / runProjectScript:');
@@ -123,8 +132,8 @@ await check('canonical helper spells all five forms exactly', () => {
     `Cannot lint — this session project has no package.json. ${CORE}lint again.`,
   );
 });
-await check('.tsx session, no package.json -> run_build fails with canonical message', async () => {
-  const dir = await makeSession('session_gate_tsx', { 'src/App.tsx': APP_TSX });
+await check('real-npm .tsx session, no package.json -> run_build fails with canonical message', async () => {
+  const dir = await makeSession('session_gate_tsx', { 'src/App.tsx': APP_TSX_NPM });
   assert.deepEqual(await missingReactScaffold(dir), ['package.json', 'vite.config.ts', 'tsconfig.json']);
   const r = await runProjectScript('build', { sessionId: 'session_gate_tsx' });
   assert.ok(!('error' in r), JSON.stringify(r));
@@ -134,13 +143,28 @@ await check('.tsx session, no package.json -> run_build fails with canonical mes
     assert.equal((r as { noScript?: unknown }).noScript, undefined, 'gated failure must not claim noScript');
   }
 });
-await check('.tsx session, no package.json -> run_tests fails with canonical message', async () => {
-  await makeSession('session_gate_tsx_test', { 'src/App.tsx': APP_TSX });
+await check('real-npm .tsx session, no package.json -> run_tests fails with canonical message', async () => {
+  await makeSession('session_gate_tsx_test', { 'src/App.tsx': APP_TSX_NPM });
   const r = await runProjectScript('test', { sessionId: 'session_gate_tsx_test' });
   assert.ok(!('error' in r), JSON.stringify(r));
   if (!('error' in r)) {
     assert.equal(r.success, false, JSON.stringify(r));
     assert.equal(r.message, MSG_TEST, `message must be the canonical test text, got: ${String(r.message)}`);
+  }
+});
+await check('Sandpack .tsx session (react imports only), no package.json -> honest no-op preserved (gap A)', async () => {
+  // The old behaviour gated this session; gap A deliberately changes it:
+  // a react-only .tsx session is a Sandpack session, not a real-npm one,
+  // so it keeps the honest no-op (and compile_applet keeps the
+  // in-process check — covered in test-sandpack-discriminator.ts).
+  const dir = await makeSession('session_gate_sandpack', { 'src/App.tsx': APP_TSX });
+  assert.equal(await missingReactScaffold(dir), null, 'react-only .tsx session must not gate');
+  const r = await runProjectScript('build', { sessionId: 'session_gate_sandpack' });
+  assert.ok(!('error' in r), JSON.stringify(r));
+  if (!('error' in r)) {
+    assert.equal(r.success, true, JSON.stringify(r));
+    assert.equal(r.noScript, true, 'Sandpack session must keep the honest no-op');
+    assert.ok(String(r.message).includes('No package.json'), `must say there is no package.json: ${String(r.message)}`);
   }
 });
 await check('no TS files, no package.json -> honest no-op preserved', async () => {
@@ -164,8 +188,8 @@ await check('bare .ts with no react import -> honest no-op preserved (no false p
     assert.equal(r.noScript, true, 'plain-TS session must keep the honest no-op');
   }
 });
-await check('.ts importing react, no package.json -> gate fires', async () => {
-  const dir = await makeSession('session_gate_reactts', { 'src/el.ts': REACT_TS });
+await check('.ts importing react + a beyond-react package, no package.json -> gate fires', async () => {
+  const dir = await makeSession('session_gate_reactts', { 'src/el.ts': REACT_TS_NPM });
   assert.deepEqual(await missingReactScaffold(dir), ['package.json', 'vite.config.ts', 'tsconfig.json']);
   const r = await runProjectScript('build', { sessionId: 'session_gate_reactts' });
   assert.ok(!('error' in r), JSON.stringify(r));
@@ -191,14 +215,17 @@ await check('vite.config.ts present -> missing list omits it', async () => {
 
 // ---------------------------------------------------------------- B. entries
 console.log('B — install_applet_package / compile_applet entry gates:');
-await check('install on React session, no package.json -> scaffold generated, install succeeds', async () => {
+await check('install on real-npm React session, no package.json -> scaffold generated, install succeeds', async () => {
   // Integration (BVF): the install case itself creates the package.json
   // (scaffold guarantee), so the §1 step 4 gate runs AFTER generation,
   // not before it — gating first rejected the very call that creates the
   // scaffold. A React session with no package.json now installs
   // successfully; the gate remains as the post-generation backstop (it
   // fires only if the scaffold is STILL missing after generation).
-  const dir = await makeSession('session_gate_install', { 'src/App.tsx': APP_TSX });
+  // Gap A: fixture is real-npm (lucide-react import) so the template
+  // path applies; the react-only Sandpack install (minimal path) is
+  // covered in test-sandpack-discriminator.ts.
+  const dir = await makeSession('session_gate_install', { 'src/App.tsx': APP_TSX_NPM });
   const r = await tool('install_applet_package', { PackageNames: ['is-odd'] }, { sessionId: 'session_gate_install' });
   assert.equal(r.success, true, `install must succeed after scaffold generation, got: ${JSON.stringify(r)}`);
   await fsp.stat(path.join(dir, 'package.json'));
@@ -217,8 +244,8 @@ await check('install on non-React session passes the gate (not the gate error)',
   await assert.rejects(fsp.stat(path.join(dir, 'package.json')), 'no scaffold must be created for invalid input');
   await assert.rejects(fsp.stat(path.join(dir, 'node_modules')), 'npm must not have run in the session dir');
 });
-await check('compile on React session, no package.json -> canonical message, no TS dump', async () => {
-  await makeSession('session_gate_compile', { 'src/App.tsx': APP_TSX });
+await check('compile on real-npm React session, no package.json -> canonical message, no TS dump', async () => {
+  await makeSession('session_gate_compile', { 'src/App.tsx': APP_TSX_NPM });
   const r = await tool('compile_applet', {}, { sessionId: 'session_gate_compile' });
   assert.equal(r.success, false, JSON.stringify(r));
   assert.equal(r.message, MSG_COMPILE, `must be the canonical compile text, got: ${String(r.message)}`);
