@@ -40,7 +40,7 @@ import { listRouterKeys, recordRouterKeyFailure, recordRouterKeySuccess, routerK
 import { isKeyPoolReadFailed } from '../agent/userKeyPools.ts';
 import { keyFingerprint, fingerprintPrefix, reserveDailyUse, refundDailyUse } from '../agent/keyState.ts';
 import { scrubKeyMaterial } from '../agent/keyScrub.ts';
-import { callProvider, type RouterChatRequest } from './providers.ts';
+import { callProvider, NonSerializableRequestBodyError, type RouterChatRequest } from './providers.ts';
 import { isOwnerKey } from '../agent/sessionOwnership.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -49,7 +49,16 @@ const USAGE_FILE = path.join(DATA_DIR, 'router-usage.json');
 // ---------------------------------------------------------------------------
 // Model -> provider
 // ---------------------------------------------------------------------------
-export function providerOfModel(model: string): RouterProvider {
+/** L5 (slice 23): the fallback for an id the router cannot place is
+ * 'freellmapi', mirroring modelChain.providerOf — NOT 'gemini'. The
+ * old 'gemini' default sent an unrecognised id (e.g. a bare id
+ * discovered from an external FreeLLMAPI) to Gemini, where it 404'd
+ * and the `404 → break` stopped key rotation for that model. The
+ * embedded router has no FreeLLMAPI endpoint, so such ids never enter
+ * a chain (pushChain / the cold-boot filter drop them) and the turn
+ * falls through to the chain head instead. Callers must narrow the
+ * 'freellmapi' case out before using the result as a RouterProvider. */
+export function providerOfModel(model: string): RouterProvider | 'freellmapi' {
   const m = model.toLowerCase();
   if (m.endsWith(':free')) return 'openrouter';
   if (m.startsWith('openrouter/')) return 'openrouter';
@@ -57,7 +66,8 @@ export function providerOfModel(model: string): RouterProvider {
   if (/^(google\/)?gemini/.test(m) || /^gemma/.test(m) || m.startsWith('google/gemma')) return 'gemini';
   if (m.startsWith('nvidia/') || m.startsWith('particle-ai/') || m.startsWith('inclusionai/') || m.startsWith('baidu/') || m.startsWith('liquid/') || m.startsWith('recursive/')) return 'openrouter';
   if (m.startsWith('groq/')) return 'groq';
-  return 'gemini'; // bare ids are Gemini models by default
+  if (/groq/i.test(m)) return 'groq'; // modelChain.providerOf: any id naming groq is a Groq model
+  return 'freellmapi'; // unrecognised id — the external FreeLLMAPI's, not Gemini's
 }
 
 /** Cold-boot fallback list (M4 R1, F6 R2): appended when the chain holds
@@ -93,10 +103,16 @@ export function explicitModelGoesFirst(
 ): boolean {
   const catalogKnown = listCatalogIds().length > 0;
   const live = !catalogKnown || isModelLive(model);
+  // L5 (slice 23): providerOfModel returns 'freellmapi' for an id the
+  // router cannot place — such an id has no keyed provider here, so it
+  // never goes first (it falls through to the chain head instead of
+  // being sent to Gemini for a 404).
+  const provider = providerOfModel(model);
+  const keyed = provider !== 'freellmapi' && keyedProviders.has(provider);
   return (
     !isModelExcluded(model) &&
     !isNonGenerativeModel(model) &&
-    keyedProviders.has(providerOfModel(model)) &&
+    keyed &&
     !seenModels.has(model) &&
     live
   );
@@ -146,7 +162,12 @@ const usageByModel = new Map<string, ModelUsage>();
  * Shared helper: resolveUncataloguedModelKey in modelChain. */
 const uncataloguedUsageKeys = new Set<string>();
 const usageByKey = new Map<string, KeyUsage>();
-let usageLoaded = false;
+/** L3 (slice 23): the in-flight usage load, shared by concurrent
+ * callers. The old `usageLoaded` boolean was set BEFORE the async
+ * read, so a second concurrent call proceeded with an empty map and
+ * its rows were then overwritten by the first load. Awaiting one
+ * shared promise makes every caller see the loaded map. */
+let usageLoadPromise: Promise<void> | null = null;
 
 // Test-only override for the known-model set (the live catalog is
 // populated by refreshCatalog, which a unit test cannot drive). Same
@@ -192,27 +213,42 @@ function isKeyUsage(value: unknown): value is KeyUsage {
 }
 
 async function loadUsage(): Promise<void> {
-  if (usageLoaded) return;
-  usageLoaded = true;
-  try {
-    const raw = await fs.readFile(USAGE_FILE, 'utf-8');
-    const parsed: unknown = JSON.parse(raw);
-    if (!isRecord(parsed)) return;
-    for (const [k, v] of Object.entries(parsed)) {
-      // Phase 7: top-level `byKey` holds per-key attribution. A legacy
-      // file has no `byKey` — it loads with an empty per-key map and gains
-      // `byKey` on the next write. Per-model entries load untouched.
-      if (k === 'byKey') {
-        if (isRecord(v)) {
-          for (const [prefix, ku] of Object.entries(v)) {
-            if (isKeyUsage(ku)) usageByKey.set(prefix, ku);
-          }
-        }
-        continue;
+  if (usageLoadPromise) return usageLoadPromise;
+  usageLoadPromise = (async () => {
+    try {
+      const raw = await fs.readFile(USAGE_FILE, 'utf-8');
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(raw);
+      } catch (parseErr) {
+        // L3 (slice 23) / D4 (same as router-keys.json): a corrupt
+        // router-usage.json used to be silently discarded (`catch {}`
+        // → empty map) and the next save overwrote it with in-memory
+        // data — usage history lost with no trace. Preserve the corrupt
+        // file for inspection and start with empty usage.
+        const backup = `${USAGE_FILE}.corrupt-${String(Date.now())}`;
+        await fs.rename(USAGE_FILE, backup).catch((e: unknown) => { console.error('[router] Could not preserve corrupt router-usage.json as ' + backup + ':', e); });
+        console.error(`[router] router-usage.json is corrupt JSON — preserved as ${backup}, starting with empty usage:`, parseErr);
+        return;
       }
-      if (isModelUsage(v)) usageByModel.set(k, { ...v, estimated: v.estimated });
-    }
-  } catch { /* no usage yet */ }
+      if (!isRecord(parsed)) return;
+      for (const [k, v] of Object.entries(parsed)) {
+        // Phase 7: top-level `byKey` holds per-key attribution. A legacy
+        // file has no `byKey` — it loads with an empty per-key map and gains
+        // `byKey` on the next write. Per-model entries load untouched.
+        if (k === 'byKey') {
+          if (isRecord(v)) {
+            for (const [prefix, ku] of Object.entries(v)) {
+              if (isKeyUsage(ku)) usageByKey.set(prefix, ku);
+            }
+          }
+          continue;
+        }
+        if (isModelUsage(v)) usageByModel.set(k, { ...v, estimated: v.estimated });
+      }
+    } catch { /* no usage yet */ }
+  })();
+  return usageLoadPromise;
 }
 
 let saveTimer: NodeJS.Timeout | null = null;
@@ -344,7 +380,7 @@ export function estimateTokensFromChars(chars: number): number {
 // a usage chunk arrived, otherwise an estimate from the streamed content
 // (completion) and the request messages + tools (prompt). The wrapper is
 // transparent to the relay in mountRouter (it just reads response.body).
-export function meterStreamUsage(model: string, req: RouterChatRequest, upstream: Response, keyPrefix?: string): Response {
+export function meterStreamUsage(model: string, req: RouterChatRequest, upstream: Response, keyPrefix?: string, onStreamError?: (message: string) => void): Response {
   const upstreamBody = upstream.body;
   if (!upstreamBody) {
     recordUsage(model, estimateTokensFromChars(JSON.stringify(req.messages).length + JSON.stringify(req.tools ?? []).length), 0, keyPrefix);
@@ -354,6 +390,11 @@ export function meterStreamUsage(model: string, req: RouterChatRequest, upstream
   let usage: { promptTokens: number; completionTokens: number } | null = null;
   let completionChars = 0;
   let recorded = false;
+  // L1 (slice 23): whether the failure came from an upstream READ
+  // (the provider died mid-stream) as opposed to an enqueue after
+  // the consumer went away — only a read failure is a provider
+  // failure worth recording against the key.
+  let readFailed = false;
   const recordOnce = (): void => {
     if (recorded) return;
     recorded = true;
@@ -369,7 +410,20 @@ export function meterStreamUsage(model: string, req: RouterChatRequest, upstream
     async start(controller) {
       try {
         for (;;) {
-          const { done, value } = await reader.read();
+          let readResult: ReadableStreamReadResult<Uint8Array>;
+          try {
+            readResult = await reader.read();
+          } catch (readErr) {
+            // L1 (slice 23): the upstream died mid-stream. Without
+            // this the turn stays recorded as a success (recorded at
+            // headers) and the key never cools down, so the next turn
+            // retries the same key. Report it so the caller can record
+            // the failure and refund the reservation; the SSE error
+            // event below still tells the client the stream failed.
+            readFailed = true;
+            throw readErr;
+          }
+          const { done, value } = readResult;
           if (done) break;
           controller.enqueue(value);
           buffer += decoder.decode(value, { stream: true });
@@ -407,6 +461,15 @@ export function meterStreamUsage(model: string, req: RouterChatRequest, upstream
         // silently — the client saw a normal end and treated a truncated
         // reply as complete. Enqueue an SSE error event so the client
         // can tell a failed stream from a finished one.
+        // L1 (slice 23): a mid-stream upstream failure was recorded as
+        // a success at headers — report it to the caller (key cooldown
+        // + reservation refund) instead of counting a truncated reply
+        // as a served turn.
+        if (readFailed) {
+          try {
+            onStreamError?.(err instanceof Error ? err.message : 'Upstream stream failed');
+          } catch { /* failure reporting must never break the error event below */ }
+        }
         try {
           const msg = err instanceof Error ? err.message : 'Upstream stream failed';
           controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ error: { message: scrubKeyMaterial(msg).slice(0, 300), type: 'server_error' } })}\n\n`));
@@ -489,6 +552,33 @@ class RouterCodedError extends Error {
   }
 }
 
+/** L2 (slice 23): a non-JSON-serializable request body is a client
+ * bug — the /v1 mount answers 400 for this code, like NO_PROVIDER_KEYS. */
+export const INVALID_REQUEST_BODY_CODE = 'INVALID_REQUEST_BODY';
+
+/** M2 (slice 23): the daily-use bookkeeping must never break the chat
+ * path — the same rule recordRouterKeyFailure / recordRouterKeySuccess
+ * already follow ("a failed persist must never break the chat path").
+ * A failed reserve still sends (the in-memory count was already
+ * bumped before the failed write, and the success is recorded with
+ * alreadyReserved so the use is counted exactly once); a failed
+ * refund only leaks one counted use, never the turn. */
+async function reserveDailyUseSafe(provider: RouterProvider, key: string, googleSub?: string): Promise<boolean> {
+  try {
+    return await reserveDailyUse(provider, key, googleSub ?? undefined);
+  } catch (e: unknown) {
+    console.error('[router] reserveDailyUse failed — continuing without a persisted reservation:', e);
+    return true;
+  }
+}
+async function refundDailyUseSafe(provider: RouterProvider, key: string, googleSub?: string): Promise<void> {
+  try {
+    await refundDailyUse(provider, key, googleSub ?? undefined);
+  } catch (e: unknown) {
+    console.error('[router] refundDailyUse failed — one reserved use may stay counted:', e);
+  }
+}
+
 export async function routeChatCompletion(req: RouterChatRequest): Promise<RoutedResult> {
   await loadUsage();
   // NO KEYS AT ALL: answer immediately in Bengali and point at the Keys
@@ -511,9 +601,17 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
     }
     throw err;
   }
-  if (!hasKey) {
+  if (!hasKey && !req.unfiltered) {
     throw new RouterCodedError(NO_PROVIDER_KEYS_MESSAGE, NO_PROVIDER_KEYS_CODE);
   }
+  // M1 (slice 23): the gate above reads the env-only unscoped pool —
+  // the pinned 3-argument call above must keep mirroring the owner
+  // filter, so it cannot see the mount's unfiltered scope. For an
+  // unfiltered caller the gate is only advisory: the chain builder
+  // below re-decides with the full server-side pool (dashboard +
+  // secrets keys included) and raises the honest coded error itself
+  // when no provider survives, so a dashboard-only deploy no longer
+  // answers NO_PROVIDER_KEYS over HTTP while the in-process path works.
   // F11 (2026-12-06): one per-turn pool-read cache (same turn, same
   // googleSub, 60 s TTL — never shared across turns or users). The
   // chain builder and the per-model key loop below read through it, so
@@ -549,7 +647,10 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
   const keyedProviders = new Set<RouterProvider>();
   for (const p of ['gemini', 'groq', 'openrouter'] as RouterProvider[]) {
     try {
-      if ((await listRouterKeys(p, { leaseHolder: req.leaseHolder, ownerKey: req.ownerKey, googleSub: req.googleSub, poolCache })).length) keyedProviders.add(p);
+      // M1 (slice 23): thread the caller's scope — an unfiltered
+      // caller (the /v1 mount) reads the whole server-side pool, not
+      // just env keys.
+      if ((await listRouterKeys(p, { leaseHolder: req.leaseHolder, ownerKey: req.ownerKey, googleSub: req.googleSub, unfiltered: req.unfiltered, poolCache })).length) keyedProviders.add(p);
     } catch (err) {
       // F11: one provider's transient pool-doc failure must not kill a
       // turn that has healthy keys on another provider — skip it and
@@ -567,13 +668,25 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
   if (keyedProviders.size === 0 && poolReadFailed) {
     throw new RouterCodedError(KEY_POOL_READ_FAILED_MESSAGE, KEY_POOL_READ_FAILED_CODE);
   }
+  // M1 (slice 23): an unfiltered caller skipped the gate's
+  // NO_PROVIDER_KEYS throw above, so the chain builder is the
+  // definitive no-keys check for it — answer the same coded error
+  // when no provider has any key, instead of the generic "no live
+  // model" error below (which the mount would answer as a 502).
+  if (keyedProviders.size === 0 && req.unfiltered) {
+    throw new RouterCodedError(NO_PROVIDER_KEYS_MESSAGE, NO_PROVIDER_KEYS_CODE);
+  }
   const ordered: string[] = [];
   const seenModels = new Set<string>();
   const pushChain = (entries: Array<{ model: string }>) => {
     for (const e of entries) {
       if (e.model.startsWith('auto:')) continue; // router pseudo-models, not callable models
       if (seenModels.has(e.model) || isModelExcluded(e.model)) continue;
-      if (!keyedProviders.has(providerOfModel(e.model))) continue;
+      // L5 (slice 23): a 'freellmapi' id has no provider in this
+      // router — it never enters a chain (the external FreeLLMAPI path
+      // serves it), instead of being sent to Gemini for a 404.
+      const entryProvider = providerOfModel(e.model);
+      if (entryProvider === 'freellmapi' || !keyedProviders.has(entryProvider)) continue;
       seenModels.add(e.model);
       ordered.push(e.model);
     }
@@ -598,7 +711,9 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
   if (ordered.length <= 1) {
     for (const fallback of ROUTER_COLD_BOOT_MODELS) {
       if (seenModels.has(fallback) || isModelExcluded(fallback) || isNonGenerativeModel(fallback)) continue;
-      if (!keyedProviders.has(providerOfModel(fallback))) continue;
+      // L5 (slice 23): a 'freellmapi' id has no provider in this router.
+      const fallbackProvider = providerOfModel(fallback);
+      if (fallbackProvider === 'freellmapi' || !keyedProviders.has(fallbackProvider)) continue;
       seenModels.add(fallback);
       ordered.push(fallback);
     }
@@ -622,6 +737,7 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
   // keyedProviders empty + poolReadFailed throws there.)
   let attemptedAnyKey = false;
   let poolSkippedModel = false;
+  let keysEmptyMidTurn = false;
   const throwIfCallerAborted = (): void => {
     if (!req.signal?.aborted) return;
     throw req.signal.reason instanceof Error
@@ -633,9 +749,16 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
     const chainModel = ordered[modelIdx];
     model = chainModel;
     const provider = providerOfModel(model);
+    // L5 (slice 23): 'freellmapi' ids never enter `ordered` (pushChain
+    // drops them), so this is unreachable — but the type needs the
+    // narrowing before the provider can be used as a RouterProvider.
+    if (provider === 'freellmapi') continue;
     let keysForModel: Awaited<ReturnType<typeof listRouterKeys>>;
     try {
-      keysForModel = await listRouterKeys(provider, { leaseHolder: req.leaseHolder, ownerKey: req.ownerKey, googleSub: req.googleSub, poolCache });
+      // M1 (slice 23): thread the caller's scope — an unfiltered caller
+      // (the /v1 mount) reads the whole server-side pool here too, not
+      // just env keys (the chain builder above already does).
+      keysForModel = await listRouterKeys(provider, { leaseHolder: req.leaseHolder, ownerKey: req.ownerKey, googleSub: req.googleSub, unfiltered: req.unfiltered, poolCache });
     } catch (err) {
       // F11: a provider whose pool read fails mid-turn (after the chain
       // was built from its cached keys) drops just its own models —
@@ -648,7 +771,14 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
       }
       throw err;
     }
-    if (!keysForModel.length) continue;
+    if (!keysForModel.length) {
+      // L4 (slice 23): every key for this model became unselectable
+      // mid-turn (daily budget reached, leased by another turn, or
+      // disabled) — remember it so the turn ends with an honest error
+      // instead of the stale "No provider key is configured" lastErr.
+      keysEmptyMidTurn = true;
+      continue;
+    }
     // Parallel-build key pin: a worker's sticky key is tried FIRST for
     // models of its provider, then the rest in normal order (deduped).
     // Phase 6: a pin leased to another holder never reaches this list
@@ -686,7 +816,7 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
       // exactly once.
       // Health state is namespaced by the key's own account uid
       // (key.googleSub) — an env key stays in the shared namespace.
-      const reserved = await reserveDailyUse(provider, key.key, key.googleSub ?? undefined);
+      const reserved = await reserveDailyUseSafe(provider, key.key, key.googleSub ?? undefined);
       if (!reserved) {
         lastErr = new Error(`Daily budget reached for ${provider} — resets midnight Pacific.`);
         continue;
@@ -723,13 +853,28 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
           }
           // Streaming: meter the SSE (usage chunk when the provider sends
           // one, estimates otherwise) — never recordUsage(model, 0, 0).
-          return { response: meterStreamUsage(model, req, res, keyPrefix), model, provider, keyName: key.name };
+          // L1 (slice 23): the turn was recorded as a success at headers;
+          // if the upstream dies mid-stream, meterStreamUsage reports it
+          // here — cool the key down and refund the reservation, so the
+          // next turn fails over instead of retrying the same key. This
+          // fires during consumption (after this function returned), so
+          // it only ever affects the NEXT turn.
+          return {
+            response: meterStreamUsage(model, req, res, keyPrefix, (message) => {
+              recordModelFailure(model, undefined, null, message);
+              void recordRouterKeyFailure(key.id, undefined, null, message, key.googleSub ?? req.googleSub ?? undefined, key.key).catch(() => {});
+              void refundDailyUseSafe(provider, key.key, key.googleSub ?? undefined);
+            }),
+            model,
+            provider,
+            keyName: key.name,
+          };
         }
         const errText = await res.text().catch(() => '');
         const retryAfter = res.headers.get('retry-after');
         recordModelFailure(model, res.status, retryAfter, errText);
         await recordRouterKeyFailure(key.id, res.status, retryAfter, errText, key.googleSub ?? req.googleSub ?? undefined, key.key);
-        await refundDailyUse(provider, key.key, key.googleSub ?? undefined);
+        await refundDailyUseSafe(provider, key.key, key.googleSub ?? undefined);
         // R5 M1: errText is the unparsed upstream body — a provider 5xx
         // echoing the key would ride verbatim into the thrown error and
         // out through the /v1 mount catch below. Scrub at the throw
@@ -741,12 +886,17 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
         if (res.status === 404 || res.status === 400) { break; }
         // 429 / 5xx / other: try the next key, SAME model.
       } catch (err: unknown) {
+        // L2 (slice 23): a non-serializable request body is a client bug,
+        // not a provider failure — fail fast without recording a model/key
+        // failure or parking anything (callProvider throws the typed error;
+        // the mount answers 400 for its code).
+        if (err instanceof NonSerializableRequestBodyError) throw err;
         // ERR-L2: a caller abort is not a provider failure — stop the
         // failover loop at once (every remaining key would abort
         // instantly anyway) instead of recording a 408 against each
         // of them. The reservation is still refunded below.
         if (req.signal?.aborted) {
-          await refundDailyUse(provider, key.key, key.googleSub ?? undefined);
+          await refundDailyUseSafe(provider, key.key, key.googleSub ?? undefined);
           throw err;
         }
         // AbortSignal.timeout aborts with a TimeoutError, not an
@@ -756,7 +906,7 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
         const isTimeout = errName === 'AbortError' || errName === 'TimeoutError';
         recordModelFailure(model, isTimeout ? 408 : undefined, null, errMsg);
         await recordRouterKeyFailure(key.id, isTimeout ? 408 : undefined, null, errMsg, key.googleSub ?? req.googleSub ?? undefined, key.key);
-        await refundDailyUse(provider, key.key, key.googleSub ?? undefined);
+        await refundDailyUseSafe(provider, key.key, key.googleSub ?? undefined);
         lastErr = err instanceof Error ? err : new Error(String(err));
       }
     }
@@ -767,6 +917,13 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
   // attempted, lastErr already carries the honest provider error.
   if (poolSkippedModel && !attemptedAnyKey) {
     throw new RouterCodedError(KEY_POOL_READ_FAILED_MESSAGE, KEY_POOL_READ_FAILED_CODE);
+  }
+  // L4 (slice 23): no key was ever attempted because every model's keys
+  // became unselectable mid-turn (daily budget reached, leased by
+  // another turn, or disabled) — say so honestly instead of throwing
+  // the stale "No provider key is configured" lastErr.
+  if (!attemptedAnyKey && keysEmptyMidTurn) {
+    throw new Error('Provider keys exist but none is selectable right now (daily budget reached, leased by another turn, or disabled) — try again shortly.');
   }
   throw lastErr;
 }
@@ -830,6 +987,15 @@ export function mountRouter(app: Express): void {
           pinKeyId,
           pinKeyFingerprint,
           leaseHolder,
+          // M1 (slice 23): the mount holds no pairing identity — its
+          // shared ROUTER_API_KEY auth has no owner/Google dimension —
+          // so it reads the whole server-side pool (env + dashboard +
+          // secrets) by design. Without this the mount saw env keys
+          // only and answered NO_PROVIDER_KEYS on a deploy whose keys
+          // live only in the Keys tab / secrets pool. Per-account
+          // Firestore pool keys stay out of reach (they load only when
+          // a googleSub is threaded, which the mount has none of).
+          unfiltered: true,
         });
         res.setHeader('X-Served-Model', model);
         res.setHeader('X-Served-Provider', provider);
@@ -891,7 +1057,8 @@ export function mountRouter(app: Express): void {
             ? err
             : 'Router failed';
         const code = isRecord(err) ? err.code : undefined;
-        const status = code === NO_PROVIDER_KEYS_CODE || /No .* key is configured/i.test(msg) ? 400 : 502;
+        // L2 (slice 23): a non-serializable request body is a client bug — 400, like NO_PROVIDER_KEYS.
+        const status = code === NO_PROVIDER_KEYS_CODE || code === INVALID_REQUEST_BODY_CODE || /No .* key is configured/i.test(msg) ? 400 : 502;
         // R5 M1 (defence in depth): the thrown router error is scrubbed
         // where it is built, but scrub again at this client-facing
         // boundary — the catch also sees errors the key loop never built

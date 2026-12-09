@@ -64,19 +64,38 @@ export interface RouterChatRequest {
    * When threaded, listRouterKeys selects only the caller's own keys
    * (+ shared env keys) — a second pairing's turns can no longer burn
    * the owner's dashboard/secrets keys or park them with 429s. Absent
-   * for callers with no pairing identity (the /v1 HTTP mount, whose
-   * shared ROUTER_API_KEY auth has no pairing dimension — that pool
-   * stays shared by design, see apiOrchestrator's turnOwnerKey note).
+   * for callers with no pairing identity (the /v1 HTTP mount, which
+   * instead passes `unfiltered: true` below — its shared ROUTER_API_KEY
+   * auth has no pairing dimension, so the mount reads the whole
+   * server-side pool by design, see apiOrchestrator's turnOwnerKey
+   * note). Per-account Firestore pool keys are still out of reach for
+   * the mount: they are only loaded when a googleSub is threaded, and
+   * the mount has no Google identity.
    */
   ownerKey?: string;
   /**
    * Google sign-in (2026-12-06): the acting account's Firebase Auth `uid`.
    * When threaded, listRouterKeys also selects the caller's own
    * Firestore pool keys; health state is namespaced by it. Absent for
-   * callers with no Google identity (the /v1 HTTP mount — that pool
-   * stays shared by design, same as ownerKey above).
+   * callers with no Google identity (the /v1 HTTP mount — it reads the
+   * server-side pool via `unfiltered: true` instead, and per-account
+   * Firestore pool keys stay invisible there until a caller with a
+   * Google identity uses the in-process path).
    */
   googleSub?: string | null;
+  /**
+   * M1 (slice 23): read the whole server-side key pool (env +
+   * dashboard + secrets) instead of the env-only unscoped default.
+   * Reserved for server-trusted callers that hold no pairing identity
+   * — the /v1 HTTP mount, authenticated by the shared ROUTER_API_KEY.
+   * A mount on a deploy whose keys live only in the Keys tab / secrets
+   * pool used to answer NO_PROVIDER_KEYS while the in-process path
+   * worked fine. Per-account Firestore pool keys are NOT included:
+   * they load only when a googleSub is threaded, which the mount has
+   * none of. In-process callers must NOT set this — they thread their
+   * ownerKey / googleSub instead (R3 L1 fail-closed scoping).
+   */
+  unfiltered?: boolean;
   /**
    * ERR-L2: the caller's abort signal (chatOnce's timeout, or a Stop).
    * callProvider combines it with the per-call timeout bound, so an
@@ -114,6 +133,19 @@ function mapReasoningEffort(effort: string | undefined): string | undefined {
   return effort;
 }
 
+/** L2 (slice 23): the request body could not be JSON-serialised
+ * (circular `messages`/`tools`, or a `BigInt`). This is a client bug,
+ * not a provider failure — the router must fail fast with a 400
+ * instead of parking every key in the chain for 60 s. Carries the
+ * `INVALID_REQUEST_BODY` code so the /v1 mount can answer 400. */
+export class NonSerializableRequestBodyError extends Error {
+  readonly code = 'INVALID_REQUEST_BODY';
+  constructor() {
+    super('Request body is not JSON-serializable (circular structure or BigInt in messages/tools).');
+    this.name = 'NonSerializableRequestBodyError';
+  }
+}
+
 export async function callProvider(
   provider: RouterProvider,
   model: string,
@@ -147,10 +179,21 @@ export async function callProvider(
     body.tools = req.tools;
     body.tool_choice = req.tool_choice || 'auto';
   }
+  // L2 (slice 23): JSON.stringify throws synchronously on a circular
+  // body — without this guard the throw lands in the router's key-loop
+  // catch, which records a model + key failure for EVERY key and parks
+  // the whole chain. Throw the typed error instead; the router fails
+  // fast without touching any key's health state.
+  let bodyJson: string;
+  try {
+    bodyJson = JSON.stringify(body);
+  } catch {
+    throw new NonSerializableRequestBodyError();
+  }
   return fetch(endpoint, {
     method: 'POST',
     headers,
-    body: JSON.stringify(body),
+    body: bodyJson,
     // ERR-L2: combine the caller's abort with the per-call timeout
     // bound — either one cancels the provider fetch.
     signal: req.signal
