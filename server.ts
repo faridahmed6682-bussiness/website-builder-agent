@@ -33,7 +33,7 @@ import {
 } from './server/agent/geminiService.ts';
 import { CODING_SKILLS_REGISTRY, getSkillByName } from './server/agent/skillsRegistry.ts';
 import { getFirebaseStatus, storeFirebaseConfig, deleteFirebaseConfig, parseFirebaseWebConfig, parseGoogleServicesJson, addFirebaseToProject, deployFirebaseHosting } from './server/agent/firebaseConnect.ts';
-import { getGitHubConnection, getGitHubToken, isOAuthConfigured, getOAuthCallbackUrl, newOAuthState, consumeOAuthStateOwner, buildAuthorizeUrl, exchangeCodeForToken, storeGitHubToken, deleteStoredGitHubToken, getGitHubTokenReadError, disconnectGitHubToken } from './server/agent/githubAuth.ts';
+import { getGitHubConnection, getGitHubToken, getGitHubTokenWithError, isOAuthConfigured, getOAuthCallbackUrl, newOAuthState, consumeOAuthStateOwner, buildAuthorizeUrl, exchangeCodeForToken, storeGitHubToken, deleteStoredGitHubToken, disconnectGitHubToken } from './server/agent/githubAuth.ts';
 import { isGoogleSignInConfigured, verifyFirebaseIdToken, storeFirebaseIdentity, getGoogleConnection, disconnectFirebaseIdentity, getGoogleIdentity, isGoogleIdentityReadError, GOOGLE_IDENTITY_READ_FAILED, adoptLegacyIdentityForPairing } from './server/agent/googleSignIn.ts';
 import { canRestoreServerKeys, isKeyPoolReadFailed, isPoolStoreAvailable, probeKeyPoolStore } from './server/agent/userKeyPools.ts';
 import { listCloudSessions, getCloudSession, saveCloudSession, deleteCloudSession } from './server/agent/cloudSessions.ts';
@@ -3908,19 +3908,19 @@ export async function startServer() {
       // D15: a stored token that failed to decrypt used to read as plain
       // "not connected" — surface the failure so the UI can say the token
       // is unreadable and must be reconnected. (The read itself is a
-      // cheap local decrypt attempt; it populates the error state.)
+      // cheap local decrypt attempt.)
       //
-      // R4-F1: resolve through getGitHubToken, never with an inline
-      // env-var fallback — the GITHUB_TOKEN env token is the LEGACY
-      // owner's only (L-R2-10), and the old fallback reported a
+      // R4-F1: resolve through getGitHubTokenWithError, never with an
+      // inline env-var fallback — the GITHUB_TOKEN env token is the
+      // LEGACY owner's only (L-R2-10), and the old fallback reported a
       // second pairing with no stored token as connected under the
-      // owner's login. getGitHubToken performs the stored-token read
-      // (populating the D15 error state) and applies the legacy-only
-      // rule in one place.
-      const resolved = await getGitHubToken(resolvePairingId(req));
-      const readError = getGitHubTokenReadError();
-      if (readError) return res.json({ configured: false, error: readError });
-      const token = resolved?.token;
+      // owner's login. The read failure rides in the returned `error`
+      // (M1) — the old code read it from the module-level
+      // getGitHubTokenReadError() getter, which a concurrent read for
+      // another pairing could have set or cleared.
+      const resolved = await getGitHubTokenWithError(resolvePairingId(req));
+      if (resolved.error) return res.json({ configured: false, error: resolved.error });
+      const token = resolved.token?.token;
       if (!token) return res.json({ configured: false });
       const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
       const { data: user } = await octokit.rest.users.getAuthenticated();
@@ -4398,7 +4398,17 @@ service cloud.firestore {
       const meta = await storeGitHubToken(token, 'pat', resolvePairingId(req));
       res.json({ success: true, login: meta.login });
     } catch (err: unknown) {
-      res.status(400).json({ error: errMsg(err, 'Invalid token.') });
+      // L6: a 400 used to cover everything, including Octokit/network
+      // failures — a bad token and a GitHub outage looked identical.
+      // A 5xx Octokit status or a network-shaped failure is a server /
+      // upstream problem (503); only a rejected token / scope error
+      // stays a 400.
+      const message = errMsg(err, 'Invalid token.');
+      const status = (err as { status?: unknown })?.status;
+      const isServerOrNetwork =
+        (typeof status === 'number' && status >= 500) ||
+        /fetch failed|network|timeout|timed out|ECONN|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|socket hang up/i.test(message);
+      res.status(isServerOrNetwork ? 503 : 400).json({ error: message });
     }
   }));
   app.get('/api/github/connection', toAsyncHandler(async (req, res) => {
@@ -4520,7 +4530,16 @@ service cloud.firestore {
         }
       } catch { /* registry write failed — sign-in still succeeds */ }
       res.json({ success: true, uid: identity.uid, email: identity.email, name: identity.name ?? null, picture: identity.picture ?? null, role: identity.role });
-    } catch (err: unknown) { res.status(400).json({ success: false, error: errMsg(err) }); }
+    } catch (err: unknown) {
+      // L6: the outer catch used to return 400 for every error,
+      // including the storeFirebaseIdentity persistence failure
+      // ("Could not save your Google sign-in") — a server-side
+      // Firestore/file failure, not a bad client request. Persistence
+      // failures are a 500; token-verification failures stay a 400.
+      const message = errMsg(err);
+      const isPersistenceFailure = message.includes('Could not save your Google sign-in');
+      res.status(isPersistenceFailure ? 500 : 400).json({ success: false, error: message });
+    }
   }));
   app.get('/api/google/connection', toAsyncHandler(async (req, res) => {
     try {

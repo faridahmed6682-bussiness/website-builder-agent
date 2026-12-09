@@ -68,6 +68,23 @@ interface StoredTokenFile {
   meta: GitHubConnectionMeta;
 }
 
+/** One stored-token read, with its failure carried alongside the
+ * result (M1, 2026-12-09): the read error used to live in the
+ * module-level `lastTokenReadError`, so two concurrent reads for
+ * different pairings could cross-contaminate — request A (stored
+ * token undecryptable) set the error while request B reset it, and
+ * A's caller then fell through to the GITHUB_TOKEN env fallback
+ * (the D15 outcome). Callers use `error` from THIS read only; the
+ * module variable survives solely as the backwards-compatible
+ * getGitHubTokenReadError() getter for existing tests. */
+export interface StoredGitHubTokenResult {
+  token: string | null;
+  meta: GitHubConnectionMeta | null;
+  /** Why no token could be read, when known (malformed/decrypt).
+   * Null = no stored token, or the read succeeded. */
+  error: string | null;
+}
+
 // ---------------------------------------------------------------------------
 // Encryption key
 // ---------------------------------------------------------------------------
@@ -251,38 +268,38 @@ function isStoredTokenFile(value: unknown): value is StoredTokenFile {
   );
 }
 
-/** Read the encrypted token from Firestore. Null when cloud is not
- * configured, no doc exists, or the read failed (the caller then falls
- * back to the local file). A doc that exists but cannot be decrypted
- * sets lastTokenReadError and returns null without falling back — a
- * decrypt failure is a real problem, not "not connected" (D15). */
-async function readTokenFromFirestore(pairingId: string | null): Promise<{ token: string; meta: GitHubConnectionMeta } | null> {
+/** Read the encrypted token from Firestore. Null token when cloud is
+ * not configured, no doc exists, or the read failed (the caller then
+ * falls back to the local file). A doc that exists but cannot be
+ * decrypted carries `error` and returns null without falling back —
+ * a decrypt failure is a real problem, not "not connected" (D15).
+ * The error rides in the returned result (M1) — never in module
+ * state — so concurrent reads for different pairings cannot see
+ * each other's failure. */
+async function readTokenFromFirestore(pairingId: string | null): Promise<StoredGitHubTokenResult> {
   const handle = getCloudHandle();
-  if (!handle) return null;
+  if (!handle) return { token: null, meta: null, error: null };
   try {
     const snap = await tokenDocRef(handle.db, handle.uid, pairingId).get();
-    if (!snap.exists) return null;
+    if (!snap.exists) return { token: null, meta: null, error: null };
     const stored: unknown = snap.data();
     if (!isStoredTokenFile(stored)) {
-      lastTokenReadError = 'Stored GitHub token in Firestore is malformed. Reconnect GitHub.';
       console.error('[github-auth] Firestore GitHub token doc is malformed.');
-      return null;
+      return { token: null, meta: null, error: 'Stored GitHub token in Firestore is malformed. Reconnect GitHub.' };
     }
     const keys = await getDecryptionKeys();
     const token = tryDecrypt(stored, keys);
     if (token === null) {
       // D15: a stored token that cannot be decrypted used to return null
-      // silently — record the failure loudly and surface it via
-      // getGitHubTokenReadError() / /api/github/status instead.
-      lastTokenReadError = 'Stored GitHub token could not be decrypted (key changed or doc corrupt). Reconnect GitHub.';
+      // silently — record the failure loudly and surface it via the
+      // read result / /api/github/status instead.
       console.error('[github-auth] Firestore GitHub token is unreadable — decryption failed.');
-      return null;
+      return { token: null, meta: null, error: 'Stored GitHub token could not be decrypted (key changed or doc corrupt). Reconnect GitHub.' };
     }
-    lastTokenReadError = null;
-    return { token, meta: stored.meta };
+    return { token, meta: stored.meta, error: null };
   } catch (err) {
     console.error('[github-auth] Failed to read GitHub token from Firestore:', err);
-    return null;
+    return { token: null, meta: null, error: null };
   }
 }
 
@@ -407,26 +424,26 @@ export function getGitHubTokenReadError(): string | null {
   return lastTokenReadError;
 }
 
-export async function readStoredGitHubToken(pairingId?: string | null): Promise<{ token: string; meta: GitHubConnectionMeta } | null> {
+/** Read the stored token for a pairing, carrying any read failure
+ * alongside the result (M1): callers decide from THIS read's
+ * `error`, never from module state, so a concurrent read for
+ * another pairing can neither clear nor invent this read's failure.
+ * `error` is non-null only when a stored token exists but cannot be
+ * parsed/decrypted; a missing token reads as `{ token: null, error:
+ * null }`. */
+export async function readStoredGitHubTokenWithError(pairingId?: string | null): Promise<StoredGitHubTokenResult> {
   const pairing = normalizePairingId(pairingId ?? null);
-  // Per-read state: a decrypt failure for one pairing must never block
-  // another pairing's read (the error is recomputed below for THIS read).
-  lastTokenReadError = null;
   // Firestore first when configured — it survives redeploys; the local
   // file is the fallback for installs without cloud storage.
   const cloud = await readTokenFromFirestore(pairing);
-  if (cloud) return cloud;
-  // Read the error via the getter: the module variable is assigned null
-  // just above, so a direct `if (lastTokenReadError)` reads as always
-  // falsy to the type checker even though the awaited read may set it.
-  if (getGitHubTokenReadError()) return null;
+  if (cloud.token) return cloud;
+  if (cloud.error) return cloud;
   let raw: string;
   try {
     raw = await fs.readFile(tokenFileFor(pairing), 'utf-8');
   } catch {
     // No stored token yet — not an error.
-    lastTokenReadError = null;
-    return null;
+    return { token: null, meta: null, error: null };
   }
   try {
     const stored: unknown = JSON.parse(raw);
@@ -434,17 +451,24 @@ export async function readStoredGitHubToken(pairingId?: string | null): Promise<
     const keys = await getDecryptionKeys();
     const token = tryDecrypt(stored, keys);
     if (token === null) throw new Error('Decryption failed with every candidate key.');
-    lastTokenReadError = null;
-    return { token, meta: stored.meta };
+    return { token, meta: stored.meta, error: null };
   } catch (err) {
     // D15: a stored token that cannot be decrypted used to return null
     // silently — the UI just said "not connected" while a token file sat
-    // there unreadable. Record the failure loudly and surface it via
-    // getGitHubTokenReadError() / /api/github/status instead.
-    lastTokenReadError = 'Stored GitHub token could not be decrypted (key changed or file corrupt). Reconnect GitHub.';
+    // there unreadable. Record the failure loudly and surface it in the
+    // read result / /api/github/status instead.
     console.error('[github-auth] Stored GitHub token is unreadable — decryption failed:', err);
-    return null;
+    return { token: null, meta: null, error: 'Stored GitHub token could not be decrypted (key changed or file corrupt). Reconnect GitHub.' };
   }
+}
+
+export async function readStoredGitHubToken(pairingId?: string | null): Promise<{ token: string; meta: GitHubConnectionMeta } | null> {
+  const read = await readStoredGitHubTokenWithError(pairingId ?? null);
+  // Back-compat only: existing tests read the last error via
+  // getGitHubTokenReadError(). No production caller consults the
+  // module variable anymore (M1) — they use the returned `error`.
+  lastTokenReadError = read.error;
+  return read.token ? { token: read.token, meta: read.meta as GitHubConnectionMeta } : null;
 }
 
 /** R4-F3: delete the stored token. Returns true when the token is
@@ -524,9 +548,19 @@ export async function disconnectGitHubToken(pairingId?: string | null): Promise<
   if (conn.connected && conn.source === 'oauth') {
     const stored = storedAtEntry;
     if (stored) {
-      const revoked = await revokeOAuthToken(stored.token);
-      if (!revoked) {
+      const revocation = await revokeOAuthToken(stored.token);
+      // M2 (2026-12-09): a token the user already revoked in GitHub
+      // Settings answers 404 — there is nothing left to revoke, so
+      // the stored record is deleted instead of leaving disconnect
+      // permanently stuck (every retry failed the same way while
+      // status kept reporting the dead token as connected). Only a
+      // genuinely unconfirmed revocation (no OAuth App, 5xx,
+      // network failure) keeps the token and reports an error.
+      if (!revocation.revoked && !revocation.alreadyGone) {
         return { success: false, error: 'Could not revoke the GitHub OAuth token — GitHub did not confirm revocation, so the token is still valid and still stored. Try disconnecting again.' };
+      }
+      if (revocation.alreadyGone) {
+        console.error('[github-auth] GitHub OAuth token was already revoked at GitHub (404) — deleting the stored record.');
       }
     }
   }
@@ -562,44 +596,75 @@ export async function disconnectGitHubToken(pairingId?: string | null): Promise<
   }
   return { success: true };
 }
-export async function getGitHubToken(pairingId?: string | null): Promise<{ token: string; source: GitHubTokenSource } | null> {
-  const stored = await readStoredGitHubToken(pairingId ?? null);
-  if (stored) return { token: stored.token, source: stored.meta.source };
+/** Same resolution as getGitHubToken, but the stored-token read failure
+ * rides in the returned `error` (M1) instead of the module-level
+ * `lastTokenReadError` — the /api/github/status route used to read the
+ * getter after getGitHubToken, which no longer sets module state, so a
+ * stale error from another pairing/request could be reported here, or a
+ * genuine decrypt failure could surface as plain "not connected". */
+export async function getGitHubTokenWithError(pairingId?: string | null): Promise<{ token: { token: string; source: GitHubTokenSource } | null; error: string | null }> {
+  const stored = await readStoredGitHubTokenWithError(pairingId ?? null);
+  if (stored.token) return { token: { token: stored.token, source: (stored.meta as GitHubConnectionMeta).source }, error: null };
   // R3 M1 (D15): a stored token that failed to decrypt is a real
   // problem, not "not connected" — never fall through to the env token
   // here, or a push would silently deploy under the env token's
   // account while /api/github/status reports a decrypt error. The
   // caller (resolveGitHubToken) then fails loudly as "not connected".
-  if (getGitHubTokenReadError()) return null;
+  // The error comes from THIS read (M1) — never from module state.
+  if (stored.error) return { token: null, error: stored.error };
   // L-R2-10: the GITHUB_TOKEN env var is the LEGACY owner's fallback
   // only — a pairing with no stored token used to silently push with the
   // owner's env token, and /api/github/status reported that pairing as
   // connected under the owner's login. Per-pairing isolation holds only
   // when a pairing's token is its own.
-  if (normalizePairingId(pairingId ?? null) !== null) return null;
+  if (normalizePairingId(pairingId ?? null) !== null) return { token: null, error: null };
   const envToken = process.env.GITHUB_TOKEN;
-  if (envToken) return { token: envToken, source: 'env' };
-  return null;
+  if (envToken) {
+    // L7: apply the `repo` scope check to the env token too — status
+    // used to report it not-connected for lacking scope while deploys
+    // still attempted with it and failed at push time. Only a PROVEN
+    // lack of scope refuses the token; when GitHub cannot be reached
+    // (or the token is rejected here) the token is still returned and
+    // the push fails loudly if it is really unusable.
+    try {
+      const octokit = new Octokit({ auth: envToken, request: { timeout: 30_000 } });
+      const userRes = await octokit.rest.users.getAuthenticated();
+      if (tokenRepoScope(userRes.headers) === false) {
+        console.error('[github-auth] GITHUB_TOKEN env token does not have the `repo` scope — refusing it for deploys. Replace it with a token that has repo scope.');
+        return { token: null, error: null };
+      }
+    } catch {
+      // Cannot tell — fall through and return the token.
+    }
+    return { token: { token: envToken, source: 'env' }, error: null };
+  }
+  return { token: null, error: null };
+}
+
+export async function getGitHubToken(pairingId?: string | null): Promise<{ token: string; source: GitHubTokenSource } | null> {
+  return (await getGitHubTokenWithError(pairingId ?? null)).token;
 }
 
 export async function getGitHubConnection(pairingId?: string | null): Promise<
   | { connected: true; source: GitHubTokenSource; login: string; avatarUrl?: string; createdAt?: string }
   | { connected: false; error?: string }
 > {
-  const stored = await readStoredGitHubToken(pairingId ?? null);
-  if (stored) {
+  const stored = await readStoredGitHubTokenWithError(pairingId ?? null);
+  if (stored.token) {
+    const meta = stored.meta as GitHubConnectionMeta;
     return {
       connected: true,
-      source: stored.meta.source,
-      login: stored.meta.login,
-      avatarUrl: stored.meta.avatarUrl,
-      createdAt: stored.meta.createdAt,
+      source: meta.source,
+      login: meta.login,
+      avatarUrl: meta.avatarUrl,
+      createdAt: meta.createdAt,
     };
   }
   // D15: a stored token that failed to decrypt is a real problem, not
-  // "not connected" — surface it so the UI can say so.
-  if (lastTokenReadError) {
-    return { connected: false, error: lastTokenReadError };
+  // "not connected" — surface it so the UI can say so. The error comes
+  // from THIS read (M1) — never from module state.
+  if (stored.error) {
+    return { connected: false, error: stored.error };
   }
   // L-R2-10: the env fallback is legacy-only (see getGitHubToken) — a
   // pairing with no stored token is not connected, even when the owner
@@ -618,8 +683,16 @@ export async function getGitHubConnection(pairingId?: string | null): Promise<
         return { connected: false, error: 'The GITHUB_TOKEN env token does not have the `repo` scope — deploys need it. Replace it with a token that has repo scope.' };
       }
       return { connected: true, source: 'env', login: user.login, avatarUrl: user.avatar_url };
-    } catch {
-      return { connected: false };
+    } catch (err) {
+      // L7: every Octokit throw used to read as plain "not connected",
+      // so a GitHub outage reported the same as no token. Tell the two
+      // apart: a rejected token is a credential problem, anything else
+      // is GitHub being unreachable.
+      const status = (err as { status?: unknown })?.status;
+      if (status === 401 || status === 403) {
+        return { connected: false, error: 'The GITHUB_TOKEN env token was rejected by GitHub — check it is still valid.' };
+      }
+      return { connected: false, error: 'GitHub could not be reached to verify the GITHUB_TOKEN env token — try again.' };
     }
   }
   return { connected: false };
@@ -659,8 +732,20 @@ export function getOAuthCallbackUrl(reqOrigin: string, reqHost?: string): string
     // R4-F6: exact match on the bare host (port stripped) — the old
     // prefix check let `localhost.evil.com` / `127.0.0.1.evil.com`
     // count as local and steered the callback URL to an attacker host.
-    const bareHost = host.split(':')[0].toLowerCase();
-    const isLocal = bareHost === 'localhost' || bareHost === '127.0.0.1';
+    // L2: an IPv6 loopback host arrives as `[::1]:3000` — splitting on
+    // ':' turned it into `[`, which matched nothing and refused local
+    // development over IPv6. Strip brackets first, then the port, and
+    // accept `::1`. (A trailing-dot `localhost.` stays refused: the
+    // R4-F6 test pins the exact bare-host match, and the slice asks
+    // only for `::1`.)
+    let bareHost = host.toLowerCase();
+    if (bareHost.startsWith('[')) {
+      const close = bareHost.indexOf(']');
+      bareHost = close >= 0 ? bareHost.slice(1, close) : bareHost.slice(1);
+    } else {
+      bareHost = bareHost.split(':')[0];
+    }
+    const isLocal = bareHost === 'localhost' || bareHost === '127.0.0.1' || bareHost === '::1';
     if (!isLocal) {
       throw new Error('GitHub OAuth is not configured: set APP_URL (or RENDER_EXTERNAL_URL) to this site\'s public URL so the OAuth callback URL is fixed instead of trusting the request Host header.');
     }
@@ -829,12 +914,22 @@ export async function exchangeCodeForToken(code: string, redirectUri: string): P
 /**
  * Revoke an OAuth App token at GitHub (DELETE /applications/:client_id/token).
  * PATs cannot be revoked via the API — the caller must tell the user to delete
- * the PAT in GitHub Settings. Returns true when GitHub confirmed revocation.
+ * the PAT in GitHub Settings. Returns whether GitHub confirmed the
+ * revocation, and whether the token was already gone at GitHub (M2):
+ * a 404 means the user already revoked it in GitHub Settings (or it
+ * never existed) — the caller treats that as revoked and deletes the
+ * stored record instead of leaving disconnect permanently stuck.
  */
-export async function revokeOAuthToken(token: string): Promise<boolean> {
+export interface OAuthRevokeResult {
+  revoked: boolean;
+  /** True when GitHub answered 404 — the token is already gone there. */
+  alreadyGone: boolean;
+}
+
+export async function revokeOAuthToken(token: string): Promise<OAuthRevokeResult> {
   const clientId = process.env.GITHUB_OAUTH_CLIENT_ID;
   const clientSecret = process.env.GITHUB_OAUTH_CLIENT_SECRET;
-  if (!clientId || !clientSecret) return false;
+  if (!clientId || !clientSecret) return { revoked: false, alreadyGone: false };
   try {
     const basic = Buffer.from(`${clientId}:${clientSecret}`).toString('base64');
     const res = await fetch(
@@ -852,8 +947,10 @@ export async function revokeOAuthToken(token: string): Promise<boolean> {
         body: JSON.stringify({ access_token: token }),
       },
     );
-    return res.status === 204;
+    if (res.status === 204) return { revoked: true, alreadyGone: false };
+    if (res.status === 404) return { revoked: false, alreadyGone: true };
+    return { revoked: false, alreadyGone: false };
   } catch {
-    return false;
+    return { revoked: false, alreadyGone: false };
   }
 }

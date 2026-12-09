@@ -445,6 +445,17 @@ async function main(): Promise<void> {
       assert.equal(rawDoc(fakeB, pairingDocPath(PAIRING_A)), undefined);
     });
 
+    await specCheck('adopt: an empty/invalid pairing id reports no-pairing, not no-legacy-identity (L8)', HAS_STANDALONE_ADOPT, async () => {
+      const fake = freshFake();
+      fake.store.set(legacyDocPath(), legacyAdmin());
+      const result = await (adoptLegacyIdentity as AdoptLegacyIdentityFn)(
+        '',
+        profileFor(UID_A, ADMIN_EMAIL),
+      );
+      assert.equal(result.adopted, false);
+      assert.equal(result.reason, 'no-pairing');
+    });
+
     await specCheck('adopt: refuses a legacy record with a different email', HAS_STANDALONE_ADOPT, async () => {
       const fake = freshFake();
       fake.store.set(legacyDocPath(), legacyUser());

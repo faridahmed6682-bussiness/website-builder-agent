@@ -106,8 +106,21 @@ async function main(): Promise<void> {
   const savedServiceAccount = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
   try {
     await check('config: configured when FIREBASE_SERVICE_ACCOUNT_JSON is set', () => {
-      setEnv('FIREBASE_SERVICE_ACCOUNT_JSON', '{"type":"service_account","project_id":"test"}');
+      setEnv('FIREBASE_SERVICE_ACCOUNT_JSON', '{"type":"service_account","project_id":"test","private_key":"-----BEGIN PRIVATE KEY-----\\ntest\\n-----END PRIVATE KEY-----\\n","client_email":"test@test.iam.gserviceaccount.com"}');
       assert.equal(isGoogleSignInConfigured(), true);
+      setEnv('FIREBASE_SERVICE_ACCOUNT_JSON', undefined);
+      assert.equal(isGoogleSignInConfigured(), false);
+    });
+    await check('config: a JSON object without the service-account fields is not configured (L1)', () => {
+      // {} and {"foo": 1} used to report configured, while sign-in
+      // always failed because the Admin SDK cannot initialise from
+      // them — the fields a service account actually needs are required.
+      setEnv('FIREBASE_SERVICE_ACCOUNT_JSON', '{}');
+      assert.equal(isGoogleSignInConfigured(), false);
+      setEnv('FIREBASE_SERVICE_ACCOUNT_JSON', '{"type":"service_account","project_id":"test"}');
+      assert.equal(isGoogleSignInConfigured(), false);
+      setEnv('FIREBASE_SERVICE_ACCOUNT_JSON', '{"type":"service_account","project_id":"test","private_key":"-----BEGIN PRIVATE KEY-----\\ntest\\n-----END PRIVATE KEY-----\\n"}');
+      assert.equal(isGoogleSignInConfigured(), false);
       setEnv('FIREBASE_SERVICE_ACCOUNT_JSON', undefined);
       assert.equal(isGoogleSignInConfigured(), false);
     });

@@ -120,11 +120,32 @@ async function getOrCreateEncryptionKey(): Promise<Buffer> {
     if (b.length === 32) return b;
   }
   await fs.mkdir(DATA_DIR, { recursive: true });
+  let existingFile = false;
   try {
     const raw = await fs.readFile(KEY_FILE, 'utf-8');
     const b = Buffer.from(raw.trim(), 'base64');
     if (b.length === 32) return b;
-  } catch { /* fall through to generation */ }
+    // The file exists but does not decode to 32 bytes — it is corrupt,
+    // not absent. Fall through to generation below, which preserves it
+    // first (M3).
+    existingFile = true;
+  } catch (err: unknown) {
+    // ENOENT (no key file yet) means generate one below. Any other
+    // read error is also treated as "no usable key" — but the file
+    // exists, so preserve it before overwriting, as with corruption.
+    const code = isRecord(err) && typeof err.code === 'string' ? err.code : '';
+    if (code !== 'ENOENT') existingFile = true;
+  }
+  if (existingFile) {
+    // M3: the old code silently overwrote a corrupt/unparseable key
+    // file — the old key was lost, so the stored config in
+    // data/firebase-config.enc.json could never be decrypted again.
+    // Mirror githubAuth.ts (D15): preserve the corrupt file as
+    // *.corrupt-<ts> and log loudly before generating a new key.
+    const backup = `${KEY_FILE}.corrupt-${String(Date.now())}`;
+    await fs.rename(KEY_FILE, backup).catch((e: unknown) => { console.error('[firebase] Could not preserve corrupt encryption key as ' + backup + ':', e); });
+    console.error(`[firebase] Firebase encryption key file is corrupt (unparseable) — preserved as ${backup}; generating a new key. Any stored Firebase config encrypted with the old key can no longer be decrypted and must be re-pasted.`);
+  }
   const key = crypto.randomBytes(32);
   // LOW bug (silent write failure): if this write fails, the key is lost
   // on restart and every stored Firebase config becomes undecryptable.
@@ -264,7 +285,14 @@ export async function storeFirebaseConfig(config: FirebaseWebConfig): Promise<{ 
     throw new Error(test.error || 'Firebase connection test failed.');
   }
   await fs.mkdir(DATA_DIR, { recursive: true });
-  await fs.writeFile(CONFIG_FILE, JSON.stringify({ encrypted: await encryptConfig(config) }, null, 2), 'utf-8');
+  // L4: write the encrypted config 0600 and atomically (tmp file +
+  // rename, like persistOAuthStates in githubAuth.ts) — the old plain
+  // writeFile had neither the mode nor the atomicity, so a crash
+  // mid-write left a torn JSON file that read back as a decrypt error.
+  const tmp = `${CONFIG_FILE}.tmp-${String(process.pid)}-${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}`;
+  await fs.writeFile(tmp, JSON.stringify({ encrypted: await encryptConfig(config) }, null, 2), { encoding: 'utf-8', mode: 0o600 });
+  await fs.rename(tmp, CONFIG_FILE);
+  await fs.chmod(CONFIG_FILE, 0o600).catch(() => {});
   lastConfigReadError = null;
   return {
     projectId: config.projectId,
@@ -273,19 +301,24 @@ export async function storeFirebaseConfig(config: FirebaseWebConfig): Promise<{ 
   };
 }
 
-export async function readFirebaseConfig(): Promise<FirebaseWebConfig | null> {
+/** Read the stored Firebase config, carrying any read failure
+ * alongside the result (L9 — same class as githubAuth M1): the
+ * module-level `lastConfigReadError` could be reset by a concurrent
+ * successful read between this read's await and the caller's check,
+ * so a decrypt failure reported as plain "not connected". Callers
+ * use THIS read's `error`; the module variable survives solely as
+ * the backwards-compatible getFirebaseConfigReadError() getter. */
+export async function readFirebaseConfigWithError(): Promise<{ config: FirebaseWebConfig | null; error: string | null }> {
   let raw: string;
   try {
     raw = await fs.readFile(CONFIG_FILE, 'utf-8');
   } catch (err: unknown) {
     const code = isRecord(err) && typeof err.code === 'string' ? err.code : '';
     if (code === 'ENOENT') {
-      lastConfigReadError = null;
-      return null;
+      return { config: null, error: null };
     }
-    lastConfigReadError = 'Stored Firebase config file could not be read. Reconnect Firebase.';
     console.error('[firebase] Stored Firebase config file could not be read:', err);
-    return null;
+    return { config: null, error: 'Stored Firebase config file could not be read. Reconnect Firebase.' };
   }
   try {
     const parsed: unknown = JSON.parse(raw);
@@ -293,21 +326,27 @@ export async function readFirebaseConfig(): Promise<FirebaseWebConfig | null> {
       throw new Error('Malformed encrypted config file');
     }
     const config = await decryptConfig(parsed.encrypted);
-    lastConfigReadError = null;
-    return config;
+    return { config, error: null };
   } catch (err: unknown) {
-    lastConfigReadError = 'Stored Firebase config could not be decrypted (key changed or file corrupt). Reconnect Firebase.';
     console.error('[firebase] Stored Firebase config is unreadable — decryption failed:', err);
-    return null;
+    return { config: null, error: 'Stored Firebase config could not be decrypted (key changed or file corrupt). Reconnect Firebase.' };
   }
+}
+
+export async function readFirebaseConfig(): Promise<FirebaseWebConfig | null> {
+  const read = await readFirebaseConfigWithError();
+  // Back-compat only: no production caller consults the module
+  // variable anymore (L9) — they use the returned `error`.
+  lastConfigReadError = read.error;
+  return read.config;
 }
 
 /** Connected status — projectId/authDomain ONLY, never the API key. */
 export async function getFirebaseStatus(): Promise<{ connected: boolean; projectId?: string; authDomain?: string; storageBucket?: string; error?: string }> {
-  const config = await readFirebaseConfig();
+  const { config, error } = await readFirebaseConfigWithError();
   if (!config) {
-    return lastConfigReadError
-      ? { connected: false, error: lastConfigReadError }
+    return error
+      ? { connected: false, error }
       : { connected: false };
   }
   return { connected: true, projectId: config.projectId, authDomain: config.authDomain, storageBucket: config.storageBucket };
@@ -389,14 +428,14 @@ export async function addFirebaseToProject(sessionId?: string): Promise<{
   needsInstall: boolean;
   error?: string;
 }> {
-  const config = await readFirebaseConfig();
+  const { config, error: readError } = await readFirebaseConfigWithError();
   if (!config) {
     return {
       success: false,
       projectId: '',
       filesWritten: [],
       needsInstall: false,
-      error: lastConfigReadError || 'Firebase is not connected yet. Click "Connect Firebase" once and paste the Firebase web config (or google-services.json), then try again.',
+      error: readError || 'Firebase is not connected yet. Click "Connect Firebase" once and paste the Firebase web config (or google-services.json), then try again.',
     };
   }
   const dirName = sessionId ? `projects/${sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}` : 'projects';
@@ -421,21 +460,34 @@ export async function addFirebaseToProject(sessionId?: string): Promise<{
   // 2. Vite/React projects also get src/lib/firebase.ts + firebase in deps.
   let needsInstall = false;
   const pkgPath = path.join(dir, 'package.json');
+  // L3: the old try covered the package.json READ (where a missing file
+  // legitimately means "not a Vite project") AND the mkdir/writeFile
+  // calls below — so a genuine write failure was swallowed by the
+  // catch and the function still reported success with
+  // src/lib/firebase.ts missing. Only the read/parse is caught here;
+  // a write failure below returns an honest error result instead.
+  let pkg: BuiltProjectPackageJson | null = null;
   try {
     const pkgJson: unknown = JSON.parse(await fs.readFile(pkgPath, 'utf-8'));
     if (!isRecord(pkgJson)) throw new Error('package.json is not a JSON object');
-    const pkg = pkgJson as BuiltProjectPackageJson;
-    const libDir = path.join(dir, 'src', 'lib');
-    await fs.mkdir(libDir, { recursive: true });
-    await fs.writeFile(path.join(libDir, 'firebase.ts'), firebaseTsModule(config), 'utf-8');
-    filesWritten.push('src/lib/firebase.ts');
-    if (!pkg.dependencies?.firebase) {
-      pkg.dependencies = { ...(pkg.dependencies || {}), firebase: '^13.3.0' };
-      await fs.writeFile(pkgPath, JSON.stringify(pkg, null, 2), 'utf-8');
-      filesWritten.push('package.json (firebase dependency added)');
-      needsInstall = true;
-    }
+    pkg = pkgJson as BuiltProjectPackageJson;
   } catch { /* not a Vite project — the CDN module covers it */ }
+  if (pkg) {
+    try {
+      const libDir = path.join(dir, 'src', 'lib');
+      await fs.mkdir(libDir, { recursive: true });
+      await fs.writeFile(path.join(libDir, 'firebase.ts'), firebaseTsModule(config), 'utf-8');
+      filesWritten.push('src/lib/firebase.ts');
+      if (!pkg.dependencies?.firebase) {
+        pkg.dependencies = { ...(pkg.dependencies || {}), firebase: '^13.3.0' };
+        await fs.writeFile(pkgPath, JSON.stringify(pkg, null, 2), 'utf-8');
+        filesWritten.push('package.json (firebase dependency added)');
+        needsInstall = true;
+      }
+    } catch (err: unknown) {
+      return { success: false, projectId: config.projectId, filesWritten, needsInstall: false, error: `Could not write the Firebase files into ${dirName}/ (${caughtMessage(err) || 'write failed'}) — the CDN module (firebase.js) was still written.` };
+    }
+  }
   // 3. Hosting + rules files (deploy-ready).
   await fs.writeFile(path.join(dir, 'firebase.json'), JSON.stringify({ hosting: { public: '.', ignore: ['firebase.json', '**/.*', '**/node_modules/**'] } }, null, 2), 'utf-8');
   filesWritten.push('firebase.json');
@@ -458,9 +510,9 @@ export async function deployFirebaseHosting(sessionId?: string): Promise<
   | { status: 'setup-needed'; projectId: string; steps: string[] }
   | { status: 'error'; projectId: string; error: string }
 > {
-  const config = await readFirebaseConfig();
+  const { config, error: readError } = await readFirebaseConfigWithError();
   if (!config) {
-    return { status: 'error', projectId: '', error: lastConfigReadError || 'Firebase is not connected yet. Click "Connect Firebase" first.' };
+    return { status: 'error', projectId: '', error: readError || 'Firebase is not connected yet. Click "Connect Firebase" first.' };
   }
   const token = process.env.FIREBASE_TOKEN || '';
   if (!token) {

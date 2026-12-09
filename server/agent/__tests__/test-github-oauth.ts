@@ -196,6 +196,15 @@ async function main(): Promise<void> {
         'http://localhost:3000/api/github/oauth/callback',
       );
     });
+    check('IPv6 loopback is local too (L2)', () => {
+      // '[::1]:3000' used to split on ':' into '[', which matched
+      // neither localhost nor 127.0.0.1 and refused local development
+      // over IPv6 loopback.
+      assert.strictEqual(
+        getOAuthCallbackUrl('', '[::1]:3000'),
+        'http://[::1]:3000/api/github/oauth/callback',
+      );
+    });
     check('remote host without APP_URL / RENDER_EXTERNAL_URL is refused (L-R2-12)', () => {
       // A spoofed Host header used to steer the post-OAuth redirect to
       // an attacker host; the OAuth start is refused instead.

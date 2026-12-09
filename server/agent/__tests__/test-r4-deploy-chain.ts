@@ -413,12 +413,14 @@ await check('R4-F1: getGitHubToken gives a pairing with no stored token nothing,
 
 {
   const serverSrc = fsSync.readFileSync(path.join(HERE, '../../../server.ts'), 'utf-8');
-  await check('R4-F1: /api/github/status resolves via getGitHubToken, with no env-token fallback in the handler', () => {
+  await check('R4-F1: /api/github/status resolves via getGitHubTokenWithError, with no env-token fallback in the handler', () => {
     const start = serverSrc.indexOf('// GitHub Status');
     const end = serverSrc.indexOf('// Verify Personal Access Token', start);
     assert.ok(start >= 0 && end > start, 'status handler not found');
     const handler = serverSrc.slice(start, end);
-    assert.ok(handler.includes('getGitHubToken(resolvePairingId(req))'), 'status must resolve through getGitHubToken');
+    // getGitHubTokenWithError is getGitHubToken plus the per-read error
+    // (M1) — same shared resolver, same legacy-only env rule.
+    assert.ok(handler.includes('getGitHubTokenWithError(resolvePairingId(req))'), 'status must resolve through getGitHubTokenWithError');
     assert.ok(!handler.includes('process.env.GITHUB_TOKEN'), 'status handler must not read process.env.GITHUB_TOKEN');
   });
   await check('R4-F2: /api/github/sync resolves via getGitHubToken, with no env-token fallback in the handler', () => {

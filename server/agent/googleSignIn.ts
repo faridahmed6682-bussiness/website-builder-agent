@@ -128,7 +128,15 @@ export function isGoogleSignInConfigured(): boolean {
   if (!json) return false;
   try {
     const parsed: unknown = JSON.parse(json);
-    return !!parsed && typeof parsed === 'object' && !Array.isArray(parsed);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+    // L1: any JSON object used to report configured — `{}` or
+    // `{"foo": 1}` parses, so /api/google/config said ready while
+    // sign-in always failed (the Admin SDK cannot initialise from
+    // it). Require the fields a service-account credential actually
+    // needs: a non-empty `private_key` and `client_email`.
+    const rec = parsed as Record<string, unknown>;
+    return typeof rec.private_key === 'string' && !!rec.private_key.trim() &&
+      typeof rec.client_email === 'string' && !!rec.client_email.trim();
   } catch {
     return false;
   }
@@ -297,7 +305,11 @@ export function isGoogleIdentityReadError(err: unknown): boolean {
 async function writeIdentityToFirestore(identity: GoogleIdentity, docId: string): Promise<void> {
   const handle = getCloudHandle();
   if (!handle) throw new Error('Cloud storage is not configured.');
-  await identityDocRef(handle.db, handle.uid, docId).set({
+  // L5: the write used to be a bare .set() with no timeout — a hung
+  // Firestore stalled the sign-in request indefinitely. Race it
+  // through getWithReadTimeout like the reads (a timeout rejects, and
+  // persistIdentity turns that into the clean retryable persist error).
+  await getWithReadTimeout(identityDocRef(handle.db, handle.uid, docId).set({
     uid: identity.uid,
     email: identity.email,
     ...(identity.name ? { name: identity.name } : {}),
@@ -311,14 +323,16 @@ async function writeIdentityToFirestore(identity: GoogleIdentity, docId: string)
     // for a Firebase identity.
     schemaVersion: 2,
     updatedAtMs: Date.now(),
-  });
+  }));
 }
 
 async function deleteIdentityFromFirestore(docId: string): Promise<boolean> {
   const handle = getCloudHandle();
   if (!handle) return true;
   try {
-    await identityDocRef(handle.db, handle.uid, docId).delete();
+    // L5: same bound as the write — a hung .delete() used to stall
+    // disconnect indefinitely; a timeout reads as a failed delete.
+    await getWithReadTimeout(identityDocRef(handle.db, handle.uid, docId).delete());
     return true;
   } catch (err) {
     console.error('[google-signin] Failed to delete Google identity from Firestore:', err);
@@ -711,7 +725,13 @@ export interface LegacyIdentityAdoption {
 async function readRawLegacyIdentity(): Promise<unknown> {
   const handle = getCloudHandle();
   if (handle) {
-    const snap = await identityDocRef(handle.db, handle.uid, LEGACY_DOC_ID).get();
+    // L5: the raw legacy read is awaited on the sign-in path (via
+    // adoptLegacyIdentityForPairing) — a bare .get() with no timeout
+    // stalled sign-in indefinitely when Firestore hung. Race it like
+    // the typed reads; a timeout propagates like the typed read's
+    // persistent failure (the sign-in route treats adoption as
+    // best-effort and continues with the fresh verified store).
+    const snap = await getWithReadTimeout(identityDocRef(handle.db, handle.uid, LEGACY_DOC_ID).get());
     if (snap.exists) return snap.data();
   }
   try {
@@ -760,13 +780,19 @@ export async function adoptLegacyIdentity(
   profile: FirebaseIdentityProfile,
 ): Promise<{
   adopted: boolean;
-  reason?: 'no-legacy-identity' | 'pairing-identity-exists' | 'legacy-invalid' | 'email-mismatch';
+  reason?: 'no-pairing' | 'no-legacy-identity' | 'pairing-identity-exists' | 'legacy-invalid' | 'email-mismatch';
   identity: GoogleIdentity | null;
 }> {
   const result = await adoptLegacyIdentityForPairing(pairingId, { uid: profile.uid, email: profile.email });
   if (result.adopted) return { adopted: true, identity: result.identity ?? null };
-  let reason: 'no-legacy-identity' | 'pairing-identity-exists' | 'legacy-invalid' | 'email-mismatch';
+  let reason: 'no-pairing' | 'no-legacy-identity' | 'pairing-identity-exists' | 'legacy-invalid' | 'email-mismatch';
   switch (result.reason) {
+    case 'no-pairing':
+      // L8: the alias used to fall through to the default and report
+      // 'no-legacy-identity' for an empty/invalid pairing id — the
+      // real reason is that there is no pairing at all.
+      reason = 'no-pairing';
+      break;
     case 'pairing-already-has-identity':
       reason = 'pairing-identity-exists';
       break;

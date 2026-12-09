@@ -405,8 +405,9 @@ try {
     setEnv('SERVER_AUTH_TOKEN', TEST_SERVER_TOKEN);
     setEnv('GITHUB_TOKEN_ENCRYPTION_KEY', '');
     await storeGitHubToken(TEST_TOKEN_A, 'oauth');
-    // No OAuth App credentials: revokeOAuthToken returns false without
-    // ever calling GitHub — the revocation cannot be confirmed.
+    // No OAuth App credentials: revokeOAuthToken reports
+    // { revoked: false, alreadyGone: false } without ever calling
+    // GitHub — the revocation cannot be confirmed.
     setEnv('GITHUB_OAUTH_CLIENT_ID', undefined);
     setEnv('GITHUB_OAUTH_CLIENT_SECRET', undefined);
     const result = await disconnectGitHubToken();
@@ -434,6 +435,27 @@ try {
       const read = await readStoredGitHubToken();
       assert.ok(read, 'token must be kept after a failed revoke');
       assert.strictEqual(read.token, TEST_TOKEN_D);
+    } finally {
+      revokeStatus = 204;
+    }
+  });
+
+  await check('R1 M2: OAuth disconnect with a GitHub 404 on revoke deletes the token (already revoked)', async () => {
+    useCloud();
+    setEnv('SERVER_AUTH_TOKEN', TEST_SERVER_TOKEN);
+    setEnv('GITHUB_TOKEN_ENCRYPTION_KEY', '');
+    await storeGitHubToken(TEST_TOKEN_D, 'oauth');
+    setEnv('GITHUB_OAUTH_CLIENT_ID', 'test-client-id');
+    setEnv('GITHUB_OAUTH_CLIENT_SECRET', 'test-client-secret');
+    // 404 = the user already revoked the token in GitHub Settings —
+    // there is nothing left to revoke, so disconnect must delete the
+    // stored record instead of staying permanently stuck.
+    revokeStatus = 404;
+    try {
+      const result = await disconnectGitHubToken();
+      assert.strictEqual(result.success, true, 'a 404 revoke must not fail disconnect');
+      const read = await readStoredGitHubToken();
+      assert.strictEqual(read, null, 'token must be deleted after a 404 revoke');
     } finally {
       revokeStatus = 204;
     }
