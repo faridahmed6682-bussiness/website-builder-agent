@@ -49,6 +49,17 @@ async function restoreAll(): Promise<void> {
   await restoreBackup(USAGE_PATH, usageBackup);
 }
 
+// M2: run-all-tests kills this proof with SIGTERM on timeout, which skips
+// finally blocks — settle the router's 5 s debounced usage write first
+// (the in-try settle only runs if the drill reaches its end), restore,
+// then exit non-zero.
+process.once('SIGTERM', () => {
+  void (async () => {
+    await new Promise((resolve) => setTimeout(resolve, 6000));
+    await restoreAll();
+  })().finally(() => process.exit(1));
+});
+
 // --- Fake keys (obviously not real) ---------------------------------------
 process.env.GEMINI_API_KEYS = 'AIzaFAKEKEYP9EA,AIzaFAKEKEYP9EB';
 process.env.GROQ_API_KEYS = '';
@@ -91,17 +102,10 @@ const { fingerprintPrefix, keyFingerprint } = await import('../server/agent/keyS
 const { newTurnUsage, addLlmStep } = await import('../server/agent/usage.ts');
 const { refreshCatalog } = await import('../server/agent/modelChain.ts');
 
-await refreshCatalog();
-
-// A legacy router-usage.json: per-model entries at the TOP level (the
-// real file shape — see saveUsageSoon), no byKey. The router must load
-// it fine and gain byKey. Written BEFORE the router module loads
-// (loadUsage runs once per process).
-await fs.mkdir(path.dirname(USAGE_PATH), { recursive: true });
-await fs.writeFile(USAGE_PATH, JSON.stringify({
-  'gemini-3.8-flash': { requests: 7, promptTokens: 70, completionTokens: 7 },
-}, null, 2), 'utf-8');
-
+// M1: the try/finally that restores the backups starts HERE, before the
+// legacy-fixture write and the listRouterKeys asserts — the write
+// overwrites the real data/router-usage.json, so any throw after it must
+// still restore.
 let passed = 0;
 const failures: string[] = [];
 async function check(name: string, fn: () => void | Promise<void>): Promise<void> {
@@ -114,6 +118,17 @@ async function check(name: string, fn: () => void | Promise<void>): Promise<void
     console.log(`  FAIL ${name}: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
+try {
+await refreshCatalog();
+
+// A legacy router-usage.json: per-model entries at the TOP level (the
+// real file shape — see saveUsageSoon), no byKey. The router must load
+// it fine and gain byKey. Written BEFORE the router module loads
+// (loadUsage runs once per process).
+await fs.mkdir(path.dirname(USAGE_PATH), { recursive: true });
+await fs.writeFile(USAGE_PATH, JSON.stringify({
+  'gemini-3.8-flash': { requests: 7, promptTokens: 70, completionTokens: 7 },
+}, null, 2), 'utf-8');
 
 const allGemini = await listRouterKeys('gemini');
 const keyA = allGemini.find((k) => k.key === KEY_A);
@@ -123,7 +138,6 @@ assert.ok(keyB, 'expected fake key B in the router pool');
 const prefixA = fingerprintPrefix(keyFingerprint(KEY_A));
 const prefixB = fingerprintPrefix(keyFingerprint(KEY_B));
 
-try {
   // (a) Ledger step carries keyName (direct addLlmStep check).
   await check('ledger: addLlmStep with keyName stores it on the step', () => {
     const turn = newTurnUsage('p9e-ledger');
@@ -199,4 +213,9 @@ if (failures.length) {
   for (const f of failures) console.log(`  - ${f}`);
   process.exit(1);
 }
-console.log('All attribution checks passed.');
+// L1: the outer catch above sets process.exitCode = 1 on a failure path
+// where failures.length stays 0 — printing success here anyway asserts
+// a pass after a failure. Only claim success when the run really passed.
+if (!process.exitCode) {
+  console.log('All attribution checks passed.');
+}

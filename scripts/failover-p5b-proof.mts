@@ -72,6 +72,12 @@ async function restoreAll(): Promise<void> {
   }
 }
 
+// M2: run-all-tests kills this proof with SIGTERM on timeout, which skips
+// finally blocks — run the same restore, then exit non-zero.
+process.once('SIGTERM', () => {
+  void restoreAll().finally(() => process.exit(1));
+});
+
 // --- Fake keys (obviously not real) ---------------------------------------
 // No env keys: the pool in these tests is built from literal KeyConfigs so
 // every label and use count is under the test's control.

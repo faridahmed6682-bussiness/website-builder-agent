@@ -288,16 +288,33 @@ assert.equal(
   'null environment id is a no-op success',
 );
 
-// --- 7. Hermetic: no static SDK import at module top-level -------------------
+// --- 7. Hermetic: the SDK is never loaded at module import time --------
+// (a) Static imports, single- or multi-line: an import statement cannot
+// contain a semicolon, so [^;]*? confines each match to one statement
+// even when the `from '@google/genai'` lands on a later line (the old
+// line-by-line check only saw `import ...` lines). Only type-only is
+// allowed. The ^ anchor keeps prose/comments mentioning the SDK out of
+// the match.
 const moduleSrc = await readFile(
   new URL('../server/agent/antigravity.ts', import.meta.url),
   'utf-8',
 );
-for (const line of moduleSrc.split('\n')) {
-  // Only real import statements count — comments mentioning the SDK are fine.
-  if (/^\s*import\b/.test(line) && line.includes('@google/genai')) {
-    assert.match(line, /import\s+type\b/, `only a type-only SDK import allowed, found: ${line.trim()}`);
-  }
+const staticSdkImports = [...moduleSrc.matchAll(/^import\s+[^;]*?['"]@google\/genai['"]/gm)];
+assert.ok(staticSdkImports.length >= 1, 'expected the type-only SDK import to exist');
+for (const m of staticSdkImports) {
+  assert.match(m[0], /^import\s+type\b/, `only a type-only SDK import allowed, found: ${m[0].trim().slice(0, 120)}`);
 }
+// (b) Dynamic import(): the lazy load inside the default client factory
+// is the documented exception — the SDK loads at first real use, never
+// at module import time. Exactly one, inside that factory's body.
+const dynamicSdkImports = [...moduleSrc.matchAll(/import\(\s*['"]@google\/genai['"]\s*\)/g)];
+assert.equal(dynamicSdkImports.length, 1, `expected exactly one lazy dynamic SDK import, got ${String(dynamicSdkImports.length)}`);
+const factoryAt = moduleSrc.indexOf('export async function defaultAntigravityClientFactory');
+assert.ok(factoryAt >= 0, 'expected the default client factory');
+const factoryEnd = moduleSrc.indexOf('\n}\n', factoryAt);
+assert.ok(factoryEnd >= 0, 'expected the factory body to close');
+const dynamicAt = dynamicSdkImports[0].index ?? -1;
+assert.ok(dynamicAt > factoryAt && dynamicAt < factoryEnd,
+  'the dynamic SDK import must live inside defaultAntigravityClientFactory (lazy), never at module top level');
 
 console.log('antigravity-proof: all checks passed (7 groups, mocked client + mocked fetch — no live API call, no real key).');

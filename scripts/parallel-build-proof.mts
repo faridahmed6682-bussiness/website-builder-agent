@@ -196,7 +196,11 @@ const keys = await assignDistinctKeys(parts.length, runHolder);
 const coderCalls: Array<{ pinKeyId?: string; startedAt: number; endedAt: number }> = [];
 const stubCoder: CoderFn = async (o) => {
   const startedAt = Date.now();
-  await new Promise((r) => setTimeout(r, 300 + Math.random() * 200));
+  // L9: 1500-2000 ms sleeps on purpose — the overlap assertion (latest
+  // start < earliest end) has the shortest sleep as its margin, and the
+  // old 300 ms floor let a >300 ms scheduling delay on a loaded VM flip
+  // a genuinely parallel run into a false failure.
+  await new Promise((r) => setTimeout(r, 1500 + Math.random() * 500));
   const endedAt = Date.now();
   coderCalls.push({ pinKeyId: o.pinKeyId, startedAt, endedAt });
   const files = [...o.user.matchAll(/^- (projects\/\S+)$/gm)].map((m) => m[1]);
@@ -226,11 +230,10 @@ ok('all 3 workers overlap in time (not serial)', () => {
   // is the direct proof of parallelism (all three workers alive at once).
   // Wall time also covers by-design serial phases — the pre-spawn lease
   // loop and the post-run merge/write — so under load it exceeds the sum
-  // of the workers' own windows even when the workers fully overlap
-  // (measured on a loaded box: wall ~1.8s vs ~1.3s summed windows, with
-  // ~1s of that in the merge phase alone). A wall assertion would be a
-  // load-dependent performance heuristic, not a parallelism test, and it
-  // can fail while parallelism is proven — so it is removed, not relaxed.
+  // of the workers' own windows even when the workers fully overlap. A
+  // wall assertion would be a load-dependent performance heuristic, not a
+  // parallelism test, and it can fail while parallelism is proven — so it
+  // is removed, not relaxed.
 });
 ok('no two workers share a key', () => {
   const usedKeys = coderCalls.map((c) => c.pinKeyId);

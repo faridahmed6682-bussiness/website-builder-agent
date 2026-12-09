@@ -163,7 +163,12 @@ console.log(`5c. Tokens per turn: before ~${String(tokensBefore)} -> after ~${St
 const failing = await ensureRollingSummary(sessionId, () => Promise.reject(new Error('NO_PROVIDER_KEYS (simulated)')));
 // Stored summary already exists from 5b, so the state keeps it; the key
 // point is no throw and the turn can proceed with the window alone.
-assert.ok(failing.summary.length >= 0, 'fail-soft must not throw');
+// L10: the old `summary.length >= 0` was true for every string — assert
+// the actual fail-soft contract instead: the stored summary survives
+// untouched and nothing is marked refreshed.
+assert.strictEqual(failing.summary, second.summary, 'fail-soft keeps the stored summary');
+assert.strictEqual(failing.summaryUpTo, second.summaryUpTo, 'fail-soft keeps the stored summaryUpTo');
+assert.strictEqual(failing.refreshed, false, 'failed summary must not be marked refreshed');
 const freshId = 'proof-session-fresh';
 await fs.writeFile(
   path.join(tmpDir, 'data', 'chats', `${freshId}.json`),

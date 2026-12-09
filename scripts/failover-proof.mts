@@ -91,6 +91,46 @@ async function restoreRouterKeysBackup(): Promise<void> {
   } catch { /* best-effort cleanup */ }
 }
 
+// --- router-usage backup ----------------------------------------------------
+// routeChatCompletion records usage per served model and persists it to
+// data/router-usage.json on a 5 s debounce (server/router/index.ts
+// saveUsageSoon). Back it up up front and restore at the end so the proof
+// never leaves fake usage behind — or clobbers the real dashboard Usage
+// tab (the same pattern as scripts/failover-p9a-proof.mts).
+const ROUTER_USAGE_PATH = path.resolve(process.cwd(), 'data/router-usage.json');
+let routerUsageBackup: Buffer | null = null;
+let routerUsageExisted = false;
+try {
+  routerUsageBackup = await fs.readFile(ROUTER_USAGE_PATH);
+  routerUsageExisted = true;
+} catch { /* no router-usage file yet */ }
+async function restoreRouterUsageBackup(): Promise<void> {
+  try {
+    if (routerUsageExisted && routerUsageBackup) {
+      await fs.mkdir(KEY_STATE_DIR, { recursive: true });
+      await fs.writeFile(ROUTER_USAGE_PATH, routerUsageBackup);
+    } else {
+      await fs.rm(ROUTER_USAGE_PATH, { force: true });
+    }
+  } catch { /* best-effort cleanup */ }
+}
+
+// Restore every real file this proof touches. The router's usage write is
+// debounced 5 s, so wait it out FIRST — otherwise the pending write can
+// land after the restore and re-pollute the real file with fake usage.
+async function restoreAll(): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, 6000));
+  await restoreKeyStateBackup();
+  await restoreRouterKeysBackup();
+  await restoreRouterUsageBackup();
+}
+
+// M2: run-all-tests kills this proof with SIGTERM on timeout, which skips
+// finally blocks — run the same restore, then exit non-zero.
+process.once('SIGTERM', () => {
+  void restoreAll().finally(() => process.exit(1));
+});
+
 // --- Fake keys (obviously not real) ---------------------------------------
 process.env.GEMINI_API_KEYS = 'AIzaFAKEKEYONE,AIzaFAKEKEYTWO';
 process.env.GROQ_API_KEYS = 'gsk_FAKEGROQKEY';
@@ -177,6 +217,11 @@ let passed = 0;
 const ok = (name: string, fn: () => void) => { fn(); passed++; console.log(`  PASS ${name}`); };
 
 // 1. Live Gemini discovery --------------------------------------------------
+// M1: the try/finally that restores the backups starts HERE, not at
+// section 9 — sections 1-8 already mutate real state (routeChatCompletion
+// records usage, recordRouterKeyFailure parks a fake 429), and an assert
+// that throws there must still restore the real files.
+try {
 const counts = await refreshCatalog();
 console.log('catalog counts:', JSON.stringify(counts));
 ok('live Gemini fetch ingested (geminiLive=3, argon/1.5/embedding dropped)', () => {
@@ -284,7 +329,6 @@ const KS_RPD = 'gsk_FAKEKEYSTATERPD';
 const KS_RPM = 'AIzaFAKEKEYSTATERPM';
 const KS_SHARED = 'AIzaFAKEKEYSTATESHARED';
 const KS_ORCH = 'AIzaFAKEKEYSTATEORCH';
-try {
   // 9. persist -> simulated restart -> state survives
   await ksSuccess('gemini', KS_ONE);
   await ksSuccess('gemini', KS_ONE);
@@ -649,8 +693,7 @@ try {
   });
   for (const id of p5Ids) await removeRouterKey(id);
 } finally {
-  await restoreKeyStateBackup();
-  await restoreRouterKeysBackup();
+  await restoreAll();
 }
 
 globalThis.fetch = realFetch;

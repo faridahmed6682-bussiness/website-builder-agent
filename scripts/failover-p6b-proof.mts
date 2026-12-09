@@ -42,9 +42,19 @@ async function restoreBackup(filePath: string, backup: FileBackup): Promise<void
 const keyStateBackup = await takeBackup(KEY_STATE_PATH);
 const usageBackup = await takeBackup(USAGE_PATH);
 async function restoreAll(): Promise<void> {
+  // The router's usage write is debounced 5 s — wait it out FIRST, or a
+  // pending write can land after the restore and re-pollute the real
+  // router-usage.json with fake usage (the failover-p9a pattern).
+  await new Promise((resolve) => setTimeout(resolve, 6000));
   await restoreBackup(KEY_STATE_PATH, keyStateBackup);
   await restoreBackup(USAGE_PATH, usageBackup);
 }
+
+// M2: run-all-tests kills this proof with SIGTERM on timeout, which skips
+// finally blocks — run the same restore, then exit non-zero.
+process.once('SIGTERM', () => {
+  void restoreAll().finally(() => process.exit(1));
+});
 
 // --- Fake keys (obviously not real) ---------------------------------------
 process.env.GEMINI_API_KEYS = 'AIzaFAKEKEYP6BA,AIzaFAKEKEYP6BB';

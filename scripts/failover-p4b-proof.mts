@@ -66,6 +66,15 @@ async function restoreKeyStateBackup(): Promise<void> {
   } catch { /* best-effort cleanup */ }
 }
 
+// M2: run-all-tests kills this proof with SIGTERM on timeout, which skips
+// finally blocks — run the same restore, then exit non-zero.
+process.once('SIGTERM', () => {
+  void (async () => {
+    await restoreStickyBackup();
+    await restoreKeyStateBackup();
+  })().finally(() => process.exit(1));
+});
+
 // --- Fake keys (obviously not real) ----------------------------------------
 const KEY_A = 'gsk_FAKEP4BKEYAAAA';
 const KEY_B = 'gsk_FAKEP4BKEYBBBB';

@@ -68,12 +68,27 @@ for (const file of files) {
   };
   let ok = run.status === 0;
   let detail = '';
-  if (run.error) {
+  // L14: these three failure modes used to share two wrong labels — a
+  // timeout and a maxBuffer overflow both surfaced as "could not start"
+  // (both set run.error), and a signal kill (e.g. OOM-killer SIGKILL)
+  // surfaced as "timed out". Verified against spawnSync: timeout sets
+  // error.code 'ETIMEDOUT', maxBuffer sets 'ENOBUFS', a signal kill
+  // sets status null + run.signal with no error.
+  const errCode = (run.error as NodeJS.ErrnoException | undefined)?.code;
+  if (errCode === 'ENOBUFS') {
+    ok = false;
+    detail = 'output exceeded the 16 MB maxBuffer cap (the file printed too much — rerun it directly to see the full output)';
+  } else if (errCode === 'ETIMEDOUT') {
+    ok = false;
+    detail = `timed out after ${String(PER_FILE_TIMEOUT_MS / 1000)}s`;
+  } else if (run.error) {
     ok = false;
     detail = `could not start: ${run.error.message}`;
   } else if (run.status === null) {
     ok = false;
-    detail = `timed out after ${String(PER_FILE_TIMEOUT_MS / 1000)}s`;
+    detail = run.signal
+      ? `killed by signal ${run.signal} (not a timeout — e.g. OOM-killer SIGKILL)`
+      : `timed out after ${String(PER_FILE_TIMEOUT_MS / 1000)}s`;
   } else if (!ok) {
     detail = tail(run.stderr) || tail(run.stdout) || `exit ${String(run.status)}`;
   }

@@ -59,6 +59,12 @@ async function restoreBackups(): Promise<void> {
   } catch { /* best-effort cleanup */ }
 }
 
+// M2: run-all-tests kills this proof with SIGTERM on timeout, which skips
+// finally blocks — run the same restore, then exit non-zero.
+process.once('SIGTERM', () => {
+  void restoreBackups().finally(() => process.exit(1));
+});
+
 // --- Imports (after env is set) -------------------------------------------
 const { verifyNewSecretsKeys, verifyRouterKey, UNVERIFIED_KEY_MESSAGE } = await import('../server.ts');
 const { listRouterKeys, recordRouterKeyFailure, routerKeyStatus } = await import('../server/router/keys.ts');
@@ -106,6 +112,10 @@ function keyCfg(id: string, provider: 'gemini' | 'groq', apiKey: string): KeyCon
     rpmLimit: 15,
   };
 }
+
+// Router id of the key disabled in 4a — 4c looks that exact key up,
+// never just any 'limited' Gemini key.
+let disabledRouterKeyId = '';
 
 try {
   // 1. verifyNewSecretsKeys -------------------------------------------------
@@ -181,6 +191,7 @@ try {
     const keys = await listRouterKeys('gemini');
     const target = keys.find((k) => k.key === ROUTER_KEY_1);
     assert.ok(target, 'router key 1 must be listed before the 401');
+    disabledRouterKeyId = target.id;
     await recordRouterKeyFailure(target.id, 401, null, 'API key not valid');
     const state = await getKeyState('gemini', ROUTER_KEY_1);
     assert.ok(state, 'key state must exist after the 401');
@@ -201,9 +212,9 @@ try {
 
   await check('4c routerKeyStatus shows disabled router key as limited', async () => {
     const status = await routerKeyStatus();
-    const entry = status.find((k) => k.provider === 'gemini' && k.name.includes('env') && k.id.includes('gemini-env-1'));
-    // Fall back to matching by retry horizon when the id shape differs:
-    const target = entry || status.find((k) => k.provider === 'gemini' && k.status === 'limited' && k.limitLabel === INVALID_KEY_MESSAGE);
+    // Pin the exact key disabled in 4a by its router id — the old
+    // fallback passed if ANY other disabled Gemini key was 'limited'.
+    const target = status.find((k) => k.id === disabledRouterKeyId);
     assert.ok(target, 'disabled router key must appear in routerKeyStatus');
     assert.strictEqual(target.status, 'limited');
     assert.strictEqual(target.limitLabel, INVALID_KEY_MESSAGE);

@@ -121,6 +121,12 @@ async function main(): Promise<void> {
       ]);
       assert.equal(evil[0].status, 'failed');
       assert.equal(evil[1].status, 'failed');
+      // L4: the traversal target is '../../evil.txt' resolved from the
+      // project dir (<tmp>/bolt-proof-XXXX/), i.e. /evil.txt — the old
+      // check statted <tmp>/evil.txt, a path the escape could never
+      // reach, so it passed even if the runner had written outside.
+      const escapeTarget = path.resolve(dir, '..', '..', 'evil.txt');
+      await assert.rejects(stat(escapeTarget));
       await assert.rejects(stat(path.join(tmpdir(), 'evil.txt')));
     } finally {
       await rm(dir, { recursive: true, force: true });

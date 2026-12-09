@@ -88,8 +88,6 @@ const CODER_TEXT = [
 
 // --- Global fetch stub (installed BEFORE importing the server) --------------
 const realFetch = globalThis.fetch;
-let streamCalls = 0;
-let streamMainCalls = 0;
 const fetchLog: string[] = [];
 
 globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
@@ -113,12 +111,18 @@ globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit): P
   if (url.includes('api.groq.com') && url.includes('/models')) {
     return new Response(JSON.stringify({ data: [{ id: 'llama-3.3-70b-versatile' }] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
   }
-  // Gemini SDK streaming (main agent loop): odd calls -> omo_coordinate,
-  // even calls -> final summary text. Usage is provider-reported per round.
+  // Gemini SDK streaming (main agent loop): the first round invokes
+  // omo_coordinate, a follow-up round (after the tool result) returns
+  // the final summary text. Usage is provider-reported per round.
+  // L13: routed on the request content, not on a global odd/even
+  // counter — a retry or an extra round flipped the parity and the turn
+  // got the summary when it expected a tool call (or vice versa). A
+  // follow-up round carries the tool's functionResponse in its contents;
+  // the first round does not.
   if (url.includes('streamGenerateContent')) {
-    streamCalls++;
-    const isFirst = streamCalls % 2 === 1;
-    const chunk = isFirst
+    const sdkBody = typeof init?.body === 'string' ? init.body : '';
+    const isFollowUp = sdkBody.includes('functionResponse');
+    const chunk = !isFollowUp
       ? { candidates: [{ content: { role: 'model', parts: [{ functionCall: { name: 'omo_coordinate', args: { task: 'Build a three-page shop with a home page, a shop page, styles and app logic' } } }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 1200, candidatesTokenCount: 150, totalTokenCount: 1350 } }
       : { candidates: [{ content: { role: 'model', parts: [{ text: 'Built your three-page shop — home, shop, styles and app logic are live in the preview.' }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 2400, candidatesTokenCount: 220, totalTokenCount: 2620 } };
     return new Response(`data: ${JSON.stringify(chunk)}\n\n`, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
@@ -137,13 +141,17 @@ globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit): P
     // no `data:` lines, records an empty round, and the turn fails over
     // to the native Gemini loop — which is why this proof used to see
     // a phantom empty round plus a second planner call. Answer streaming
-    // calls with real OpenAI SSE: odd calls invoke omo_coordinate, even
-    // calls return the summary text, each followed by a usage chunk so
-    // the ledger records provider-reported coder steps.
+    // calls with real OpenAI SSE: the first round invokes omo_coordinate,
+    // a follow-up round (after the tool result) returns the summary text,
+    // each followed by a usage chunk so the ledger records
+    // provider-reported coder steps. L13: routed on the request content
+    // (a follow-up round carries the tool result, role 'tool'), not on
+    // a global odd/even counter that desynchronised on any retry or
+    // extra round.
     if (body.stream === true) {
-      streamMainCalls++;
-      const isFirst = streamMainCalls % 2 === 1;
-      const sse = isFirst
+      const streamMsgs = asRecordArray(body.messages);
+      const isFollowUp = streamMsgs.some((m) => asString(m.role) === 'tool');
+      const sse = !isFollowUp
         ? [
             `data: ${JSON.stringify({ choices: [{ delta: { role: 'assistant', tool_calls: [{ index: 0, id: 'call_omo_1', type: 'function', function: { name: 'omo_coordinate', arguments: JSON.stringify({ task: 'Build a three-page shop with a home page, a shop page, styles and app logic' }) } }] } }] })}`,
             `data: ${JSON.stringify({ choices: [{ delta: {} }], usage: { prompt_tokens: 1200, completion_tokens: 150 } })}`,
@@ -322,6 +330,7 @@ assert.strictEqual(pcTokens, 3 * 1800, `byAgent parallel-coder tokens must be 54
 assert.ok(asNumber(asRecord(usageByAgent.planner, 'planner').tokens) > 0, 'byAgent planner must have tokens');
 assert.ok(asNumber(asRecord(usageByAgent.coder, 'coder').tokens) > 0, 'byAgent coder must have tokens');
 assert.strictEqual(asNumber(asRecord(usageByAgent.tester, 'tester').tokens), 0, 'tester must be 0 tokens (no model calls by design)');
+assert.strictEqual(typeof usage.costUsd, 'number', 'costUsd must be present as a number (a missing field must not pass as $0.00)');
 assert.strictEqual(asNumber(usage.costUsd), 0, 'cost must stay $0.00 (free tiers only)');
 console.log(`[e2e] (a) per-agent usage OK: planner ${String(asNumber(asRecord(usageByAgent.planner, 'planner').tokens))} tok, parallel-coder ${String(pcTokens)} tok, coder ${String(asNumber(asRecord(usageByAgent.coder, 'coder').tokens))} tok, tester 0, cost $0.00`);
 
@@ -574,7 +583,15 @@ try {
   console.log('[e2e] (c) screenshot: /tmp/paperclip-e2e/dashboard-jobs-detail-360.png');
   ws.close();
 } finally {
-  browser.kill();
+  // M5: kill() is an async SIGTERM with no wait, and process.exit(0)
+  // below does not wait for children — a surviving Chromium could hold
+  // CDP 9223 and confuse the next run. Wait 1 s, then force-kill
+  // (the artifact-edit-proof pattern).
+  browser.kill('SIGTERM');
+  await new Promise((r) => setTimeout(r, 1000));
+  try {
+    if (browser.pid !== undefined) process.kill(browser.pid, 'SIGKILL');
+  } catch { /* already dead */ }
 }
 
 console.log('\npaperclip-e2e-proof: ALL PASSED');

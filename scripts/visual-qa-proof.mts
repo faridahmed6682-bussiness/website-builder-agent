@@ -92,6 +92,79 @@ function makeFetchStub(opts: { screenshot?: 'ok' | 'fail'; visionText: string; v
 // finally block below can run it even if a section throws).
 let visualQaProofCleanup: (() => Promise<void>) | null = null;
 
+// --- agent-usage backup (H2) ------------------------------------------------
+// The end-to-end turn calls recordTurnUsage, which fire-and-forget
+// persists to the real data/agent-usage.json. Back it up before the turn
+// and restore it in the cleanup below.
+let agentUsageBackup: Buffer | null = null;
+let agentUsageExisted = false;
+const AGENT_USAGE_PATH = path.resolve(process.cwd(), 'data/agent-usage.json');
+
+// H2 (router-usage): the e2e turn routes model calls through the router
+// (GEMINI_API_KEYS is set to a fake key at the top of this file), which
+// records usage to the real data/router-usage.json on a 5 s debounce —
+// back it up too, or the proof leaves fake rows in the dashboard Usage
+// tab (the failover-proof H1 pattern).
+let routerUsageBackup: Buffer | null = null;
+let routerUsageExisted = false;
+const ROUTER_USAGE_PATH = path.resolve(process.cwd(), 'data/router-usage.json');
+async function restoreRouterUsageBackup(): Promise<void> {
+  // Settle the router's 5 s debounced usage write first, or a late
+  // write re-pollutes the real file with the fake proof turn.
+  await new Promise((r) => setTimeout(r, 6000));
+  try {
+    if (routerUsageExisted && routerUsageBackup) {
+      await fs.mkdir(path.dirname(ROUTER_USAGE_PATH), { recursive: true });
+      await fs.writeFile(ROUTER_USAGE_PATH, routerUsageBackup);
+    } else {
+      await fs.rm(ROUTER_USAGE_PATH, { force: true });
+    }
+  } catch { /* best-effort cleanup */ }
+}
+
+function countOccurrences(text: string, needle: string): number {
+  let n = 0;
+  let i = 0;
+  while (true) {
+    const idx = text.indexOf(needle, i);
+    if (idx === -1) return n;
+    n++;
+    i = idx + needle.length;
+  }
+}
+async function restoreAgentUsageBackup(): Promise<void> {
+  // recordTurnUsage persists fire-and-forget: wait until this run's turn
+  // has landed on disk before restoring, or a late write re-pollutes
+  // the real file with the fake proof turn. The proof session must
+  // appear once more than it did in the backup.
+  const backupText = agentUsageBackup ? agentUsageBackup.toString('utf-8') : '';
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline) {
+    const current = await fs.readFile(AGENT_USAGE_PATH, 'utf-8').catch(() => '');
+    if (countOccurrences(current, 'visual-qa-proof-turn') > countOccurrences(backupText, 'visual-qa-proof-turn')) break;
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  try {
+    if (agentUsageExisted && agentUsageBackup) {
+      await fs.mkdir(path.dirname(AGENT_USAGE_PATH), { recursive: true });
+      await fs.writeFile(AGENT_USAGE_PATH, agentUsageBackup);
+    } else {
+      await fs.rm(AGENT_USAGE_PATH, { force: true });
+    }
+  } catch { /* best-effort cleanup */ }
+}
+
+// M2: run-all-tests kills this proof with SIGTERM on timeout, which skips
+// finally blocks — run the e2e cleanup if it was installed, then exit
+// non-zero.
+process.once('SIGTERM', () => {
+  if (visualQaProofCleanup) {
+    void visualQaProofCleanup().finally(() => process.exit(1));
+  } else {
+    process.exit(1);
+  }
+});
+
 try {
   // --- 1. No public URL -> skipped -----------------------------------------
   console.log('runVisualQA degradation:');
@@ -236,10 +309,21 @@ try {
     snapshots.set(f, await fs.readFile(path.resolve(process.cwd(), f), 'utf-8').catch(() => null));
   }
   const lessonsBefore = await fs.readFile(path.resolve(process.cwd(), 'data/lessons.md'), 'utf-8').catch(() => null);
+  try {
+    agentUsageBackup = await fs.readFile(AGENT_USAGE_PATH);
+    agentUsageExisted = true;
+  } catch { /* no agent-usage file yet */ }
+  try {
+    routerUsageBackup = await fs.readFile(ROUTER_USAGE_PATH);
+    routerUsageExisted = true;
+  } catch { /* no router-usage file yet */ }
   // Stash for the finally cleanup below.
   visualQaProofCleanup = async () => {
     for (const [f, content] of snapshots) {
       if (content !== null) await fs.writeFile(path.resolve(process.cwd(), f), content, 'utf-8').catch(() => {});
+      // L19: a tracked file that did NOT exist before the proof is
+      // removed again, not left behind with proof content.
+      else await fs.rm(path.resolve(process.cwd(), f), { force: true }).catch(() => {});
     }
     await fs.rm(path.resolve(process.cwd(), 'projects', sessionE2E), { recursive: true, force: true }).catch(() => {});
     // CHAT CLEANUP (T28 hang audit): the turn persists its chat as
@@ -259,7 +343,12 @@ try {
     await fs.rm(path.resolve(process.cwd(), 'data', 'versions', sessionE2E), { recursive: true, force: true }).catch(() => {});
     if (lessonsBefore !== null) {
       await fs.writeFile(path.resolve(process.cwd(), 'data/lessons.md'), lessonsBefore, 'utf-8').catch(() => {});
+    } else {
+      // L19: lessons.md created by the proof turn is removed again.
+      await fs.rm(path.resolve(process.cwd(), 'data/lessons.md'), { force: true }).catch(() => {});
     }
+    await restoreRouterUsageBackup();
+    await restoreAgentUsageBackup();
   };
 
   const { handleOrchestratedChat } = await import('../server/agent/apiOrchestrator.ts');
@@ -280,8 +369,11 @@ try {
       // end-of-turn summary refresh) — the old 120s bound fired on
       // loaded runs and looked like a hang, though no await in the turn
       // is unbounded (model fetches abort at 120s, gates at 30s,
-      // summariser at 30s). 300s keeps a real bound with load headroom.
-      const timer = setTimeout(() => { reject(new Error(`turn "${text}" timed out after 300s`)); }, 300_000);
+      // summariser at 30s). 240s keeps a real bound with load headroom
+      // AND stays below run-all-tests' 300 s per-file budget (M2): the
+      // proof's own bound must fire first, or the runner kills the
+      // process and the finally cleanup never runs.
+      const timer = setTimeout(() => { reject(new Error(`turn "${text}" timed out after 240s`)); }, 240_000);
       const { res, events } = makeSseSink(() => { clearTimeout(timer); resolve(events); });
       handleOrchestratedChat(
         // bypassCache: the build cache is keyed by normalised prompt, and
@@ -305,6 +397,10 @@ try {
   );
   const reviewerE2E = { n: 0 };
   const visionE2E = { n: 0 };
+  // L12: an unscripted streaming round used to be answered with a generic
+  // 'Done.' and the turn could still reach `done` and pass — count it so
+  // the final check fails instead of silently accepting an extra round.
+  let unexpectedStreaming = 0;
   const queue = [
     planCall(),
     writeCall(SMALL_HTML),
@@ -329,6 +425,7 @@ try {
       if (body.stream === true) {
         const next = queue.shift();
         if (next !== undefined) return sseResponse(next);
+        unexpectedStreaming++;
         return sseResponse(sseText('Done.'));
       }
       return new Response(JSON.stringify({
@@ -411,6 +508,7 @@ try {
 
   const eventsE2E = await runTurn(sessionE2E, 'build a tiny landing page');
   await ok('visual ISSUES fail verification -> repair round runs, fix written, re-check PASS -> done', async () => {
+    assert.equal(unexpectedStreaming, 0, `expected no unscripted streaming round, got ${String(unexpectedStreaming)}`);
     assert.equal(visionE2E.n, 2, `expected 2 vision calls (fail + re-check), got ${String(visionE2E.n)}`);
     assert.equal(reviewerE2E.n, 1, `expected 1 reviewer call (failed-and-fixed), got ${String(reviewerE2E.n)}`);
     assert.ok(

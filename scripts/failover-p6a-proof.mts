@@ -48,6 +48,12 @@ async function restoreAll(): Promise<void> {
   await restoreBackup(KEY_STATE_PATH, keyStateBackup);
 }
 
+// M2: run-all-tests kills this proof with SIGTERM on timeout, which skips
+// finally blocks — run the same restore, then exit non-zero.
+process.once('SIGTERM', () => {
+  void restoreAll().finally(() => process.exit(1));
+});
+
 const {
   leaseKey, releaseKey, getKeyLease, resetKeyStateCacheForTests,
   keyFingerprint, KEY_LEASE_TTL_MS,

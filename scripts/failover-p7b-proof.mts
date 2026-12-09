@@ -52,6 +52,17 @@ async function restoreAll(): Promise<void> {
   await restoreBackup(USAGE_PATH, usageBackup);
 }
 
+// M2: run-all-tests kills this proof with SIGTERM on timeout, which skips
+// finally blocks — settle the router's 5 s debounced usage write first
+// (the in-try settle only runs if the drill reaches its end), restore,
+// then exit non-zero.
+process.once('SIGTERM', () => {
+  void (async () => {
+    await new Promise((resolve) => setTimeout(resolve, 6000));
+    await restoreAll();
+  })().finally(() => process.exit(1));
+});
+
 // --- Fake keys (obviously not real) ---------------------------------------
 process.env.GEMINI_API_KEYS = 'AIzaFAKEKEYP7A,AIzaFAKEKEYP7B';
 process.env.GROQ_API_KEYS = '';
@@ -95,7 +106,14 @@ globalThis.fetch = (input: string | URL | Request, init?: RequestInit): Promise<
 // --- Legacy usage file (NO byKey) BEFORE the router module loads ----------
 // loadUsage runs once per process (usageLoaded flag), so the legacy file
 // must be in place before the first import of server/router/index.ts.
+// M1: the try/finally that restores the backups starts HERE, before the
+// fixture write — the write overwrites the real data/router-usage.json,
+// so any throw after it (imports included) must still restore.
 const LEGACY_MODEL = 'gemini-3.8-flash';
+let passed = 0;
+const ok = (name: string, fn: () => void) => { fn(); passed++; console.log(`  PASS ${name}`); };
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => { setTimeout(resolve, ms); });
+try {
 await fs.mkdir(path.dirname(USAGE_PATH), { recursive: true });
 await fs.writeFile(USAGE_PATH, JSON.stringify({
   [LEGACY_MODEL]: { requests: 7, promptTokens: 70, completionTokens: 35 },
@@ -105,12 +123,6 @@ const { routeChatCompletion } = await import('../server/router/index.ts');
 const { listRouterKeys } = await import('../server/router/keys.ts');
 const { keyFingerprint, fingerprintPrefix, resetKeyStateCacheForTests } = await import('../server/agent/keyState.ts');
 
-let passed = 0;
-const ok = (name: string, fn: () => void) => { fn(); passed++; console.log(`  PASS ${name}`); };
-
-const sleep = (ms: number): Promise<void> => new Promise((resolve) => { setTimeout(resolve, ms); });
-
-try {
   const geminiKeys = await listRouterKeys('gemini');
   const keyA = geminiKeys.find((k) => k.key === FAKE_A);
   const keyB = geminiKeys.find((k) => k.key === FAKE_B);

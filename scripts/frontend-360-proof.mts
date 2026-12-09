@@ -426,7 +426,19 @@ try {
   console.log(`  temp workspace kept at: ${tmp}`);
   ws.close();
 } finally {
-  browser.kill();
-  serverProc.kill();
+  // M5: kill() is an async SIGTERM with no wait, and process.exit(0)
+  // below does not wait for children — a surviving headless Chromium
+  // and/or server could hold ports 3459 / CDP 9224, so the next run can
+  // attach to a stale browser or fail the 90 s health wait. Wait 1 s
+  // after SIGTERM, then force-kill (the artifact-edit-proof pattern).
+  browser.kill('SIGTERM');
+  serverProc.kill('SIGTERM');
+  await new Promise((r) => setTimeout(r, 1000));
+  try {
+    if (browser.pid !== undefined) process.kill(browser.pid, 'SIGKILL');
+  } catch { /* already dead */ }
+  try {
+    if (serverProc.pid !== undefined) process.kill(serverProc.pid, 'SIGKILL');
+  } catch { /* already dead */ }
 }
 process.exit(0);

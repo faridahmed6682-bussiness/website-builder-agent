@@ -160,7 +160,7 @@ function sseResponse(body: string): Response {
 // extra.reviewerText overrides the reviewer's reply (default APPROVED);
 // extra.countIndexFetches/indexPath count local fetches of one page
 // (M40: the forced post-loop re-verify fetches the index a second time).
-function makeFetchStub(queue: string[], reviewerCalls: { n: number }, extra?: { reviewerText?: string; countIndexFetches?: { n: number }; indexPath?: string }) {
+function makeFetchStub(queue: string[], reviewerCalls: { n: number }, extra?: { reviewerText?: string; countIndexFetches?: { n: number }; indexPath?: string; unexpectedStreaming?: { n: number } }) {
   return async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const url = fetchInputUrl(input);
     if (url === 'https://openrouter.ai/api/v1/models') {
@@ -178,6 +178,11 @@ function makeFetchStub(queue: string[], reviewerCalls: { n: number }, extra?: { 
       if (body.stream === true) {
         const next = queue.shift();
         if (next !== undefined) return sseResponse(next);
+        // L12: an unscripted streaming round used to be answered with a
+        // generic 'Done.' and the turn could still reach `done` and pass
+        // — count it so the case fails instead of silently accepting an
+        // extra model round the proof did not script for.
+        if (extra?.unexpectedStreaming) extra.unexpectedStreaming.n++;
         return sseResponse(sseText('Done.'));
       }
       // Planner sub-call (no stream flag): canned plan text.
@@ -275,6 +280,105 @@ for (const f of tracked) {
 }
 const lessonsBefore = await fs.readFile(path.resolve(process.cwd(), 'data/lessons.md'), 'utf-8').catch(() => null);
 
+// --- agent-usage backup (H2) ------------------------------------------------
+// Every finished turn calls recordTurnUsage, which fire-and-forget
+// persists to the real data/agent-usage.json — the proof turns would
+// otherwise accumulate as fake rows in the dashboard usage history.
+// Back it up up front and restore at the end.
+const AGENT_USAGE_PATH = path.resolve(process.cwd(), 'data/agent-usage.json');
+let agentUsageBackup: Buffer | null = null;
+let agentUsageExisted = false;
+try {
+  agentUsageBackup = await fs.readFile(AGENT_USAGE_PATH);
+  agentUsageExisted = true;
+} catch { /* no agent-usage file yet */ }
+
+function countOccurrences(text: string, needle: string): number {
+  let n = 0;
+  let i = 0;
+  while (true) {
+    const idx = text.indexOf(needle, i);
+    if (idx === -1) return n;
+    n++;
+    i = idx + needle.length;
+  }
+}
+async function restoreAgentUsageBackup(): Promise<void> {
+  // recordTurnUsage persists fire-and-forget: wait until this run's turns
+  // have landed on disk before restoring, or a late write re-pollutes
+  // the real file with the fake proof turns. Each proof session must
+  // appear once more than it did in the backup.
+  const sessions = ['step8-proof-skip', 'step8-proof-fixed', 'step8-proof-large', 'step8-proof-first', 'step8-proof-m40'];
+  const backupText = agentUsageBackup ? agentUsageBackup.toString('utf-8') : '';
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline) {
+    const current = await fs.readFile(AGENT_USAGE_PATH, 'utf-8').catch(() => '');
+    if (sessions.every((s) => countOccurrences(current, s) > countOccurrences(backupText, s))) break;
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  try {
+    if (agentUsageExisted && agentUsageBackup) {
+      await fs.mkdir(path.dirname(AGENT_USAGE_PATH), { recursive: true });
+      await fs.writeFile(AGENT_USAGE_PATH, agentUsageBackup);
+    } else {
+      await fs.rm(AGENT_USAGE_PATH, { force: true });
+    }
+  } catch { /* best-effort cleanup */ }
+}
+
+// H2 (router-usage): the same turns route model calls through the router
+// (GEMINI_API_KEYS is set to a fake key at the top of this file), which
+// records usage to the real data/router-usage.json on a 5 s debounce —
+// back it up too, or the proof leaves fake rows in the dashboard Usage
+// tab (the failover-proof H1 pattern).
+const ROUTER_USAGE_PATH = path.resolve(process.cwd(), 'data/router-usage.json');
+let routerUsageBackup: Buffer | null = null;
+let routerUsageExisted = false;
+try {
+  routerUsageBackup = await fs.readFile(ROUTER_USAGE_PATH);
+  routerUsageExisted = true;
+} catch { /* no router-usage file yet */ }
+async function restoreRouterUsageBackup(): Promise<void> {
+  // Settle the router's 5 s debounced usage write first, or a late
+  // write re-pollutes the real file with the fake proof turns.
+  await new Promise((r) => setTimeout(r, 6000));
+  try {
+    if (routerUsageExisted && routerUsageBackup) {
+      await fs.mkdir(path.dirname(ROUTER_USAGE_PATH), { recursive: true });
+      await fs.writeFile(ROUTER_USAGE_PATH, routerUsageBackup);
+    } else {
+      await fs.rm(ROUTER_USAGE_PATH, { force: true });
+    }
+  } catch { /* best-effort cleanup */ }
+}
+
+// Restore every real file this proof touches; remove proof artifacts.
+// L19: a tracked file (or lessons.md) that did NOT exist before the proof
+// is removed again, not left behind with proof content.
+async function cleanup(): Promise<void> {
+  for (const [f, content] of snapshots) {
+    if (content !== null) await fs.writeFile(path.resolve(process.cwd(), f), content, 'utf-8').catch(() => {});
+    else await fs.rm(path.resolve(process.cwd(), f), { force: true }).catch(() => {});
+  }
+  for (const s of ['step8-proof-skip', 'step8-proof-fixed', 'step8-proof-large', 'step8-proof-first', 'step8-proof-m40', 'step8-proof-tmp']) {
+    await fs.rm(path.resolve(process.cwd(), 'projects', s), { recursive: true, force: true }).catch(() => {});
+    await fs.rm(path.resolve(process.cwd(), 'data', 'chats', `${s}.json`), { force: true }).catch(() => {});
+  }
+  if (lessonsBefore !== null) {
+    await fs.writeFile(path.resolve(process.cwd(), 'data/lessons.md'), lessonsBefore, 'utf-8').catch(() => {});
+  } else {
+    await fs.rm(path.resolve(process.cwd(), 'data/lessons.md'), { force: true }).catch(() => {});
+  }
+  await restoreRouterUsageBackup();
+  await restoreAgentUsageBackup();
+}
+
+// M2: run-all-tests kills this proof with SIGTERM on timeout, which skips
+// finally blocks — run the same cleanup, then exit non-zero.
+process.once('SIGTERM', () => {
+  void cleanup().finally(() => process.exit(1));
+});
+
 const realFetch = globalThis.fetch;
 try {
   // --- Case A: small clean build, session already has a build -> SKIP ------
@@ -286,13 +390,15 @@ try {
     'utf-8',
   );
   const reviewerA = { n: 0 };
+  const unexpectedA = { n: 0 };
   globalThis.fetch = makeFetchStub([
     planCall(sessionA),
     writeCall(sessionA, SMALL_HTML),
     sseText('Done — tiny page built.'),
-  ], reviewerA);
+  ], reviewerA, { unexpectedStreaming: unexpectedA });
   const eventsA = await runTurn(sessionA, 'build a tiny landing page');
   ok('A: small clean follow-up build -> reviewer skipped (0 reviewer calls)', () => {
+    assert.equal(unexpectedA.n, 0, `expected no unscripted streaming round, got ${String(unexpectedA.n)}`);
     assert.equal(reviewerA.n, 0, `expected 0 reviewer calls, got ${String(reviewerA.n)}`);
     assert.ok(eventsA.find((e) => e.type === 'done'), 'expected a done event');
     assert.ok(
@@ -310,15 +416,17 @@ try {
     'utf-8',
   );
   const reviewerB = { n: 0 };
+  const unexpectedB = { n: 0 };
   globalThis.fetch = makeFetchStub([
     planCall(sessionB),
     writeCall(sessionB, BROKEN_HTML),
     sseText('Built it.'),
     writeCall(sessionB, SMALL_HTML),
     sseText('Fixed the script error.'),
-  ], reviewerB);
+  ], reviewerB, { unexpectedStreaming: unexpectedB });
   const eventsB = await runTurn(sessionB, 'build a tiny landing page');
   ok('B: verification failed then fixed -> reviewer runs (exactly 1 reviewer call)', () => {
+    assert.equal(unexpectedB.n, 0, `expected no unscripted streaming round, got ${String(unexpectedB.n)}`);
     assert.equal(reviewerB.n, 1, `expected 1 reviewer call, got ${String(reviewerB.n)}`);
     assert.ok(eventsB.find((e) => e.type === 'done'), 'expected a done event');
     assert.ok(
@@ -336,13 +444,15 @@ try {
     'utf-8',
   );
   const reviewerC = { n: 0 };
+  const unexpectedC = { n: 0 };
   globalThis.fetch = makeFetchStub([
     planCall(sessionC),
     writeCall(sessionC, BIG_HTML),
     sseText('Done — big page built.'),
-  ], reviewerC);
+  ], reviewerC, { unexpectedStreaming: unexpectedC });
   const eventsC = await runTurn(sessionC, 'build a very long landing page');
   ok('C: large diff (55k chars) -> reviewer runs (exactly 1 reviewer call)', () => {
+    assert.equal(unexpectedC.n, 0, `expected no unscripted streaming round, got ${String(unexpectedC.n)}`);
     assert.equal(reviewerC.n, 1, `expected 1 reviewer call, got ${String(reviewerC.n)}`);
     assert.ok(eventsC.find((e) => e.type === 'done'), 'expected a done event');
   });
@@ -351,13 +461,15 @@ try {
   const sessionD = 'step8-proof-first';
   await fs.rm(path.resolve(process.cwd(), 'projects', sessionD), { recursive: true, force: true });
   const reviewerD = { n: 0 };
+  const unexpectedD = { n: 0 };
   globalThis.fetch = makeFetchStub([
     planCall(sessionD),
     writeCall(sessionD, SMALL_HTML),
     sseText('Done — tiny page built.'),
-  ], reviewerD);
+  ], reviewerD, { unexpectedStreaming: unexpectedD });
   const eventsD = await runTurn(sessionD, 'build a tiny landing page');
   ok('D: first build of session -> reviewer runs (exactly 1 reviewer call)', () => {
+    assert.equal(unexpectedD.n, 0, `expected no unscripted streaming round, got ${String(unexpectedD.n)}`);
     assert.equal(reviewerD.n, 1, `expected 1 reviewer call, got ${String(reviewerD.n)}`);
     assert.ok(eventsD.find((e) => e.type === 'done'), 'expected a done event');
   });
@@ -372,6 +484,7 @@ try {
   await fs.rm(path.resolve(process.cwd(), 'projects', sessionE), { recursive: true, force: true });
   const reviewerE = { n: 0 };
   const indexFetchesE = { n: 0 };
+  const unexpectedE = { n: 0 };
   globalThis.fetch = makeFetchStub([
     planCall(sessionE),
     writeCall(sessionE, SMALL_HTML),
@@ -381,26 +494,18 @@ try {
     reviewerText: '- the page has no footer section; add a simple footer with a copyright line',
     countIndexFetches: indexFetchesE,
     indexPath: `/projects/${sessionE}/index.html`,
+    unexpectedStreaming: unexpectedE,
   });
   const eventsE = await runTurn(sessionE, 'build a tiny landing page');
   ok('E (M40): reviewer rejection + no-write fix -> post-loop re-verify still runs', () => {
+    assert.equal(unexpectedE.n, 0, `expected no unscripted streaming round, got ${String(unexpectedE.n)}`);
     assert.equal(reviewerE.n, 1, `expected 1 reviewer call, got ${String(reviewerE.n)}`);
     assert.equal(indexFetchesE.n, 2, `expected the index page to be verified twice (in-loop + forced post-loop), got ${String(indexFetchesE.n)}`);
     assert.ok(eventsE.find((e) => e.type === 'done'), 'expected a done event');
   });
 } finally {
   globalThis.fetch = realFetch;
-  // Restore tracked files deployHtmlFile overwrote; remove proof artifacts.
-  for (const [f, content] of snapshots) {
-    if (content !== null) await fs.writeFile(path.resolve(process.cwd(), f), content, 'utf-8').catch(() => {});
-  }
-  for (const s of ['step8-proof-skip', 'step8-proof-fixed', 'step8-proof-large', 'step8-proof-first', 'step8-proof-m40', 'step8-proof-tmp']) {
-    await fs.rm(path.resolve(process.cwd(), 'projects', s), { recursive: true, force: true }).catch(() => {});
-    await fs.rm(path.resolve(process.cwd(), 'data', 'chats', `${s}.json`), { force: true }).catch(() => {});
-  }
-  if (lessonsBefore !== null) {
-    await fs.writeFile(path.resolve(process.cwd(), 'data/lessons.md'), lessonsBefore, 'utf-8').catch(() => {});
-  }
+  await cleanup();
 }
 
 console.log(`\nREVIEWER-GATE PROOF (STEP 8): ${String(passed)} checks passed, 0 failed.`);

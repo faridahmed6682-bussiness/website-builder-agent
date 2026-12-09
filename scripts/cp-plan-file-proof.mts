@@ -85,10 +85,23 @@ assert.equal(proseName.ok, true, 'bare prose filename is not flagged');
 // R1 M7: the slice is the SHARED architecture only — byte-identical across
 // parts. The per-part title lives in coderUserPrompt's YOUR PART tail, never
 // in this slice (the old code appended it here and duplicated it).
+// L11: comparing planSliceForPart(PLAN) with itself was tautological —
+// the function takes no part argument, so the same call can never
+// differ. Compare instead against a plan with the SAME architecture but
+// DIFFERENT parts/files: if the slice leaked any per-part content, the
+// two slices would differ.
+const PLAN_SAME_ARCH_OTHER_PARTS = [
+  'ARCHITECTURE: A two-page tea shop. Shared design: warm palette, system font, single-page feel per page.',
+  'FILE OPERATIONS: create projects/menu.html, projects/cart.js.',
+  'PARTS:',
+  '1. Menu — files: projects/menu.html',
+  '2. Cart — files: projects/cart.js',
+].join('\n');
 const slice1 = planSliceForPart(PLAN_2_PARTS);
-const slice2 = planSliceForPart(PLAN_2_PARTS);
+const sliceOther = planSliceForPart(PLAN_SAME_ARCH_OTHER_PARTS);
 assert.ok(slice1.architecture.includes('warm palette'), 'slice keeps the shared design');
-assert.deepStrictEqual(slice1, slice2, 'slices are byte-identical across parts');
+assert.deepStrictEqual(slice1, sliceOther, 'slices are identical for plans sharing the architecture but differing in parts/files');
+assert.deepStrictEqual(planSliceForPart(PLAN_2_PARTS), slice1, 'slice is deterministic for the same plan');
 assert.ok(!slice1.architecture.includes('YOUR PART'), 'slice never carries a part title');
 assert.ok(!slice1.architecture.includes('projects/app.js'), 'slice never carries another part\'s files');
 assert.ok(!slice1.architecture.includes('FILE OPERATIONS'), 'slice never carries the full file list');

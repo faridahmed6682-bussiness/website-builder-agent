@@ -16,6 +16,7 @@
 import assert from 'node:assert';
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs/promises';
+import net from 'node:net';
 import path from 'node:path';
 import { asBoolean, asRecord, asString } from './proof-helpers.ts';
 
@@ -34,7 +35,9 @@ assert.ok(COMPONENT.includes('<pre className="p-3 overflow-x-auto text-xs font-m
 assert.ok(COMPONENT.includes('handleStartEditingArtifact'), 'Edit toggle handler present');
 assert.ok(COMPONENT.includes('<textarea'), 'textarea editor present');
 assert.ok(COMPONENT.includes('handleSaveArtifact'), 'Save handler present');
-assert.ok(COMPONENT.includes("'/api/tools/file-write'"), 'Save calls existing /api/tools/file-write');
+// L17: the old single-quoted includes() missed a file-write call written
+// with double quotes or a template literal — match any quote style.
+assert.ok(/fetch\(\s*['"`]\/api\/tools\/file-write['"`]/.test(COMPONENT), 'Save calls existing /api/tools/file-write');
 // Preview refresh: previewKey bump + parent sync callback.
 assert.ok(COMPONENT.includes('setPreviewKey((k) => k + 1)'), 'Save bumps previewKey');
 assert.ok(COMPONENT.includes('onArtifactSaved?.(selectedArtifact, editedArtifactContent)'), 'Save notifies parent');
@@ -46,7 +49,10 @@ assert.ok(COMPONENT.includes("setArtifactSaveStatus('saved')"), 'saved status sh
 assert.ok(COMPONENT.includes("setArtifactSaveStatus('error')"), 'error status shown');
 // No provider/model call anywhere in the save path: the component's only
 // fetch calls in the artifact flow are file-read / file-write.
-const artifactFetches = [...COMPONENT.matchAll(/fetch\('([^']+)'/g)].map((m) => m[1]);
+// L17: the old /fetch\('([^']+)'/ scan collected single-quoted calls
+// only — a provider fetch with double quotes or a template literal was
+// invisible to the check. Collect every quote style.
+const artifactFetches = [...COMPONENT.matchAll(/fetch\(\s*['"`]([^'"`]+)['"`]/g)].map((m) => m[1]);
 assert.ok(artifactFetches.includes('/api/tools/file-read'), 'artifact read uses file-read');
 assert.ok(artifactFetches.includes('/api/tools/file-write'), 'artifact save uses file-write');
 assert.ok(
@@ -64,7 +70,22 @@ assert.ok(!APP.includes("if (filePath.endsWith('/index.html')) setCurrentSession
 console.log('✓ component + parent source checks pass');
 
 // --- 2. Live endpoint check (throwaway server, no keys) --------------------
-const PORT: number = 34567;
+// L17: the fixed port had no conflict handling — if 34567 was taken the
+// spawned server failed to bind and waitForServer burned the full 180 s
+// polling /api/health. Pick a free port (34567 first, then the next free
+// one) and fail fast if the server child exits during boot.
+async function pickFreePort(start: number): Promise<number> {
+  for (let port = start; port < start + 50; port++) {
+    const free = await new Promise<boolean>((resolve) => {
+      const socket = net.connect(port, '127.0.0.1');
+      socket.once('connect', () => { socket.destroy(); resolve(false); });
+      socket.once('error', () => resolve(true));
+    });
+    if (free) return port;
+  }
+  throw new Error(`no free port in ${String(start)}..${String(start + 49)}`);
+}
+const PORT: number = await pickFreePort(34567);
 const SCRATCH = 'projects/__artifact-edit-proof.txt';
 const EDITED = '<!-- edited by step-12 proof -->\n<h1>Edited artifact</h1>\n';
 
@@ -101,6 +122,12 @@ const waitForServer = async () => {
       const res = await fetch(`http://127.0.0.1:${String(PORT)}/api/health`);
       if (res.ok) return;
     } catch { /* not up yet */ }
+    // L17: fail fast when the child already exited (e.g. the port was
+    // taken after the probe, or boot failed) instead of burning the
+    // whole 180 s polling a server that will never answer.
+    if (server.exitCode !== null) {
+      throw new Error(`server exited during boot (exit ${String(server.exitCode)}); output:\n${serverOut}`);
+    }
     await new Promise((r) => setTimeout(r, 250));
   }
   throw new Error('server did not come up in 180s; output:\n' + serverOut);

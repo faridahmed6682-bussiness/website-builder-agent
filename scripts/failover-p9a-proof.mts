@@ -75,6 +75,18 @@ async function restoreRouterUsageBackup(): Promise<void> {
   } catch { /* best-effort cleanup */ }
 }
 
+// M2: run-all-tests kills this proof with SIGTERM on timeout, which skips
+// finally blocks — settle the router's 5 s debounced usage write first
+// (the in-try settle only runs if the drill reaches its end), restore
+// both files, then exit non-zero.
+process.once('SIGTERM', () => {
+  void (async () => {
+    await new Promise((resolve) => setTimeout(resolve, 6000));
+    await restoreKeyStateBackup();
+    await restoreRouterUsageBackup();
+  })().finally(() => process.exit(1));
+});
+
 // --- Fake keys (obviously not real) ---------------------------------------
 const KEY_ONE = 'AIzaFAKEKEY429ONE';
 const KEY_TWO = 'AIzaFAKEKEY429TWO';

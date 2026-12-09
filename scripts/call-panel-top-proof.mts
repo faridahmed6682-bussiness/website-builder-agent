@@ -46,10 +46,15 @@ check(
   ),
 );
 // (b) old bottom-anchored position gone from the active bar.
-const activeBar = voiceCall.slice(
-  voiceCall.indexOf('{isActive && ('),
-  voiceCall.indexOf('{error && callState'),
-);
+// L3: assert both slice markers exist first — if the second marker
+// vanished, indexOf would return -1, the slice would be '', and every
+// check below would pass vacuously on an empty string.
+const activeBarStart = voiceCall.indexOf('{isActive && (');
+const activeBarEnd = voiceCall.indexOf('{error && callState');
+check('active-bar start marker exists', activeBarStart !== -1);
+check('active-bar end marker exists after the start marker', activeBarEnd > activeBarStart);
+const activeBar = voiceCall.slice(activeBarStart, activeBarEnd);
+check('active-bar slice is non-empty', activeBar.length > 0);
 check('active call bar has no absolute bottom-full positioning', !activeBar.includes('absolute bottom-full'));
 check('active call bar has no bottom-full anchor at all', !activeBar.includes('bottom-full'));
 // (c) look unchanged.

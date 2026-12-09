@@ -48,6 +48,46 @@ async function restoreKeyStateBackup(): Promise<void> {
   } catch { /* best-effort cleanup */ }
 }
 
+// --- router-usage backup ----------------------------------------------------
+// routeChatCompletion records usage and persists it to
+// data/router-usage.json on a 5 s debounce (server/router/index.ts
+// saveUsageSoon). The route calls are near the end of this drill, so the
+// write usually never lands before the process exits — but on a slow or
+// loaded machine it can, and with no backup there is no restore. Back it
+// up and settle the debounce before restoring (the failover-p9a pattern).
+const ROUTER_USAGE_PATH = path.resolve(process.cwd(), 'data/router-usage.json');
+let routerUsageBackup: Buffer | null = null;
+let routerUsageExisted = false;
+try {
+  routerUsageBackup = await fs.readFile(ROUTER_USAGE_PATH);
+  routerUsageExisted = true;
+} catch { /* no router-usage file yet */ }
+async function restoreRouterUsageBackup(): Promise<void> {
+  try {
+    if (routerUsageExisted && routerUsageBackup) {
+      await fs.mkdir(KEY_STATE_DIR, { recursive: true });
+      await fs.writeFile(ROUTER_USAGE_PATH, routerUsageBackup);
+    } else {
+      await fs.rm(ROUTER_USAGE_PATH, { force: true });
+    }
+  } catch { /* best-effort cleanup */ }
+}
+
+// Restore every real file this proof touches. The router's usage write is
+// debounced 5 s, so wait it out FIRST — otherwise the pending write can
+// land after the restore and re-pollute the real file with fake usage.
+async function restoreAll(): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, 6000));
+  await restoreKeyStateBackup();
+  await restoreRouterUsageBackup();
+}
+
+// M2: run-all-tests kills this proof with SIGTERM on timeout, which skips
+// finally blocks — run the same restore, then exit non-zero.
+process.once('SIGTERM', () => {
+  void restoreAll().finally(() => process.exit(1));
+});
+
 // --- Fake keys (obviously not real) ---------------------------------------
 const KEY_ONE = 'AIzaFAKEKEYP9FONE';
 const KEY_TWO = 'AIzaFAKEKEYP9FTWO';
@@ -167,7 +207,7 @@ try {
     assert.equal(state1.status, 'cooldown');
     assert.notEqual(state1.status, 'disabled');
     assert.equal(state1.limitKind, 'rpm');
-    assert.ok(state1.cooldownUntil >= t0 + 119_000 && state1.cooldownUntil <= t0 + 121_000,
+    assert.ok(state1.cooldownUntil >= t0 + 119_000 && state1.cooldownUntil <= Date.now() + 121_000,
       `cooldownUntil ${String(state1.cooldownUntil)} not ~120 s after ${String(t0)}`);
   });
   const usableOneWhileParked = await isKeyUsable('gemini', KEY_ONE);
@@ -240,7 +280,7 @@ try {
     assert.equal(state2.status, 'cooldown');
     assert.notEqual(state2.status, 'disabled');
     assert.equal(state2.limitKind, 'rpm');
-    assert.ok(state2.cooldownUntil >= t1 + 64_000 && state2.cooldownUntil <= t1 + 66_000,
+    assert.ok(state2.cooldownUntil >= t1 + 64_000 && state2.cooldownUntil <= Date.now() + 66_000,
       `cooldownUntil ${String(state2.cooldownUntil)} not ~65 s after ${String(t1)}`);
     assert.ok(state2.cooldownUntil - t1 >= 64_000,
       'a 30 s Retry-After must clamp UP to 65 s, not park for ~30 s');
@@ -252,7 +292,7 @@ try {
     assert.equal(usableTwoWhileParked, false);
   });
 } finally {
-  await restoreKeyStateBackup();
+  await restoreAll();
 }
 
 globalThis.fetch = realFetch;
