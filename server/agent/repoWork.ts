@@ -229,6 +229,9 @@ export const MAX_REPO_WORK_BRANCH_LEN = 70;
  * still checks isProtectedBranch at the call site. The owner/repo
  * deliberately do NOT appear in the branch: branches live inside their
  * own repo, so the slug adds nothing and only lengthens the name.
+ * An over-long branch keeps a short hash of the full name (L-s09):
+ * a bare truncation can collide between two long tasks sharing a
+ * prefix, so the hash suffix keeps distinct inputs distinct.
  */
 export function deriveRepoWorkBranch(repo: string, issueNumber?: number, task?: string): string {
   // `repo` is part of the caller's contract (and the branch is derived
@@ -242,7 +245,15 @@ export function deriveRepoWorkBranch(repo: string, issueNumber?: number, task?: 
   if (slug) branch += `${hasIssue ? '-' : ''}${slug}`;
   else if (!hasIssue) branch += 'task';
   if (branch.length > MAX_REPO_WORK_BRANCH_LEN) {
-    branch = branch.slice(0, MAX_REPO_WORK_BRANCH_LEN).replace(/-+$/, '');
+    // L-s09: a bare truncation can collide — two different long tasks
+    // sharing a ~60-char prefix derive the identical branch, so the
+    // second run pushes onto the first run's branch and reports the
+    // first run's PR. Suffix the truncated slug with a short hash of
+    // the FULL branch, so distinct inputs stay distinct (same inputs
+    // still derive the same branch — the hash is deterministic).
+    const hash = crypto.createHash('sha256').update(branch).digest('hex').slice(0, 8);
+    const keep = MAX_REPO_WORK_BRANCH_LEN - hash.length - 1;
+    branch = `${branch.slice(0, keep).replace(/-+$/, '')}-${hash}`;
   }
   return branch;
 }
@@ -341,9 +352,34 @@ export async function collectRepoWorkPublishFiles(
   const binary: string[] = [];
   const files: Array<{ path: string; content: string }> = [];
   const utf8 = new TextDecoder('utf-8', { fatal: true });
+  // L-s09: the escape check below compares REAL paths — resolve the
+  // import dir once (it may sit under a symlinked parent) so the
+  // comparison is like-with-like. Falls back to the lexical dir when
+  // it cannot be resolved; the per-file read still fails loudly then.
+  let realImportDir: string;
+  try {
+    realImportDir = await fs.realpath(importDir);
+  } catch {
+    realImportDir = path.resolve(importDir);
+  }
   for (const rel of filesChanged) {
     const abs = path.resolve(importDir, rel);
     if (!abs.startsWith(importDir + path.sep)) {
+      throw new Error(`Repo-work publish refused: changed file escapes the project: ${rel}`);
+    }
+    // L-s09: path.resolve is lexical — a symlink inside the import
+    // dir pointing outside it passes the check above, and readFile
+    // would follow it and push outside content. Resolve symlinks and
+    // re-check against the real import dir. A missing file (or a
+    // dangling link) fails realpath and falls through to the deleted
+    // handling below, as before.
+    let realAbs = abs;
+    try {
+      realAbs = await fs.realpath(abs);
+    } catch {
+      realAbs = abs;
+    }
+    if (!realAbs.startsWith(realImportDir + path.sep)) {
       throw new Error(`Repo-work publish refused: changed file escapes the project: ${rel}`);
     }
     let buf: Buffer;
@@ -633,8 +669,10 @@ export interface RepoWorkFlowDeps {
   verify(ctx: RepoWorkFlowContext): Promise<{ ok: boolean; summary: string }>;
   /** Push to the new branch + open the PR (R2's publish module —
    * one idempotent call). Never invoked when the resumed phase is
-   * 'pushed' / 'pr-opened' / 'done' / 'failed'. */
-  publish(ctx: RepoWorkFlowContext): Promise<{ prNumber?: number; prUrl?: string }>;
+   * 'pushed' / 'pr-opened' / 'done' / 'failed'. Returns the resolved
+   * default branch when the publish step knows it (L-s09), so the
+   * flow can checkpoint the real base instead of the 'main' guess. */
+  publish(ctx: RepoWorkFlowContext): Promise<{ prNumber?: number; prUrl?: string; resolvedBaseBranch?: string }>;
 }
 
 const PHASE_ORDER: readonly RepoWorkPhase[] = Object.freeze([
@@ -810,6 +848,11 @@ export async function runRepoWorkFlow(
       const published = await deps.publish(ctx);
       if (published.prNumber !== undefined) ctx.prNumber = published.prNumber;
       if (published.prUrl !== undefined) ctx.prUrl = published.prUrl;
+      // L-s09: the publish step resolved the repo's REAL default
+      // branch — checkpoint it, so the stored baseBranch (and the
+      // 'pushed' manual-PR message that reads it) names the true
+      // base instead of the caller's 'main' guess.
+      if (published.resolvedBaseBranch) ctx.baseBranch = published.resolvedBaseBranch;
       await saveRepoWorkCheckpoint(toRepoWorkState(ctx, 'pr-opened'));
       deps.onPhase('pr-opened', 'done');
     }
@@ -848,7 +891,7 @@ export interface RepoWorkPublishModule {
       sessionId?: string;
     },
     deps?: unknown,
-  ) => Promise<{ branch: string; prNumber?: number; prUrl?: string }>;
+  ) => Promise<{ branch: string; defaultBranch?: string; prNumber?: number; prUrl?: string }>;
   assertRepoWorkPublishAllowed?: (
     repo: string,
     branch: string,

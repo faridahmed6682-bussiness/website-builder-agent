@@ -161,6 +161,20 @@ await check('M1: collectProjectDir skips firebase.js + src/lib/firebase.ts', asy
   const firebaseStat = await fs.stat(path.join(TMP_DIR, 'projects', 'session_fb', 'firebase.js'));
   assert.ok(firebaseStat.isFile(), 'firebase.js must stay in the project dir');
 });
+await check('M-s09: collectProjectDir 500-file cap records the unpushed remainder', async () => {
+  const dir = path.join(TMP_DIR, 'projects', 'session_cap');
+  await fs.mkdir(dir, { recursive: true });
+  for (let i = 0; i < 505; i++) {
+    await fs.writeFile(path.join(dir, `page-${String(i).padStart(3, '0')}.html`), `<html>page ${i}</html>\n`, 'utf-8');
+  }
+  const { files, skipped } = await collectProjectDir(dir);
+  assert.strictEqual(files.length, 500, 'the cap still holds at 500 files');
+  assert.strictEqual(skipped.length, 1, 'the drop must be reported, not silent');
+  assert.ok(
+    /over 500-file cap — 5 more file\(s\) not pushed/.test(skipped[0]),
+    `cap entry must name the remainder: ${skipped[0]}`,
+  );
+});
 await check('M1: sanitizeRepoPath blocks Firebase + secret stores, allows ordinary files', () => {
   assert.strictEqual(sanitizeRepoPath('firebase.js'), null);
   assert.strictEqual(sanitizeRepoPath('src/lib/firebase.ts'), null);

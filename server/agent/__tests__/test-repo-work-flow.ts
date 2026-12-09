@@ -235,6 +235,21 @@ try {
     }
   });
 
+  await check('derive: two long tasks sharing a prefix derive different branches (L-s09)', async () => {
+    const prefix = 'redesign the checkout flow for the storefront with a new payment step ';
+    const a = deriveRepoWorkBranch('owner/repo', undefined, `${prefix}and guest checkout`);
+    const b = deriveRepoWorkBranch('owner/repo', undefined, `${prefix}and apple pay support`);
+    assert.ok(a.length <= 70, a);
+    assert.ok(b.length <= 70, b);
+    assert.ok(/^repo-work\/[a-z0-9-]+$/.test(a), a);
+    assert.ok(/^repo-work\/[a-z0-9-]+$/.test(b), b);
+    // A bare truncation would collide these (identical 60-char
+    // prefix); the hash suffix keeps distinct long tasks distinct.
+    assert.notStrictEqual(a, b, 'truncation must not collide two distinct long tasks');
+    // Determinism still holds: the same long task re-derives the same branch.
+    assert.strictEqual(deriveRepoWorkBranch('owner/repo', undefined, `${prefix}and guest checkout`), a);
+  });
+
   await check('derive: unicode folds to ASCII, non-Latin falls back', async () => {
     assert.strictEqual(deriveRepoWorkBranch('owner/repo', undefined, 'fix café bug'), 'repo-work/fix-cafe-bug');
     assert.strictEqual(deriveRepoWorkBranch('owner/repo', undefined, 'исправить 🐛 баг'), 'repo-work/task');
@@ -599,6 +614,22 @@ try {
     await fs.mkdir(dir, { recursive: true });
     await assert.rejects(
       collectRepoWorkPublishFiles(dir, ['../outside.ts']),
+      /escapes the project/,
+    );
+  });
+
+  await check('publish-files: symlink inside the import dir pointing outside is refused (L-s09)', async () => {
+    const dir = path.join(TMP_DIR, 'pub-symlink');
+    const outside = path.join(TMP_DIR, 'pub-symlink-outside');
+    await fs.mkdir(dir, { recursive: true });
+    await fs.mkdir(outside, { recursive: true });
+    await fs.writeFile(path.join(outside, 'secret.txt'), 'outside content\n', 'utf-8');
+    await fs.writeFile(path.join(dir, 'ok.ts'), 'export const o = 1;\n', 'utf-8');
+    // Lexically inside the project, but the link target is outside —
+    // the old lexical-only check passed this and readFile followed it.
+    await fs.symlink(path.join(outside, 'secret.txt'), path.join(dir, 'link.txt'));
+    await assert.rejects(
+      collectRepoWorkPublishFiles(dir, ['ok.ts', 'link.txt']),
       /escapes the project/,
     );
   });

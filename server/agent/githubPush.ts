@@ -167,8 +167,11 @@ export async function getGitHubLogin(token: string): Promise<string> {
 
 /** Login of the account behind an already-built Octokit (R2-H4: the
  * create path in ensureRepo has the client, not the token). Returns null
- * when the lookup itself fails — the create call then stays the
- * authority and fails loudly on its own. */
+ * when the lookup itself fails. A null login is NOT a licence to create
+ * — ensureRepo fails CLOSED on it (M-s09): createForAuthenticatedUser
+ * succeeds under the token owner's account even when the requested
+ * owner differs, so a failed lookup must never be treated as "the
+ * create call will fail loudly on its own". */
 async function getAuthenticatedLogin(octokit: Octokit): Promise<string | null> {
   try {
     const { data: user } = await apiCall(() => octokit.rest.users.getAuthenticated());
@@ -202,9 +205,20 @@ export async function ensureRepo(
     // account, but every later git call uses the requested owner — asking
     // for an org (or someone else's) account used to create a stray repo
     // under the user's own name and then push at the wrong owner. Refuse
-    // before creating anything.
+    // before creating anything. M-s09: fail CLOSED when the login is
+    // unknown — a transient getAuthenticated failure (5xx / rate-limit
+    // exhausted after the apiCall retries) must not skip the guard:
+    // the create call does NOT fail when owner !== login, it succeeds
+    // and creates the repo under the token owner's account, which is
+    // exactly the stray-repo outcome this guard exists to prevent.
     const login = await getAuthenticatedLogin(octokit);
-    if (login && login !== owner) {
+    if (!login) {
+      throw new Error(
+        `Cannot create repo ${owner}/${repo}: the connected GitHub account could not be verified `
+        + '(the account lookup failed) — the repo was NOT created. Check the GitHub connection and try again.',
+      );
+    }
+    if (login !== owner) {
       throw new Error(
         `Cannot create repo ${owner}/${repo}: the connected GitHub account is "${login}", and repos can only be created under that account — use "${login}/${repo}" (or push to an existing ${owner}/${repo} instead).`,
       );
@@ -259,11 +273,18 @@ export async function pushFilesToGitHub(opts: {
 
   const repoUrl = await ensureRepo(octokit, owner, repo, Boolean(opts.isPrivate), opts.description);
 
-  // Sanitise + de-duplicate (last wins).
+  // Sanitise + de-duplicate (last wins). M-s09: files the guard blocks
+  // are recorded in `skipped` instead of vanishing — the push used to
+  // report unqualified success while the pushed tree silently lacked a
+  // file the user asked to push.
   const byPath = new Map<string, PushFileInput>();
+  const skipped: string[] = [];
   for (const f of opts.files) {
     const clean = sanitizeRepoPath(f.repoPath);
-    if (!clean) continue;
+    if (!clean) {
+      skipped.push(f.repoPath);
+      continue;
+    }
     byPath.set(clean, { ...f, repoPath: clean });
   }
   const files = [...byPath.values()];
@@ -388,7 +409,7 @@ export async function pushFilesToGitHub(opts: {
     }
     throw err;
   }
-  return { repoUrl, commitSha: newCommit.sha, commitUrl, branch, filesPushed: files.length, skipped: [] };
+  return { repoUrl, commitSha: newCommit.sha, commitUrl, branch, filesPushed: files.length, skipped };
 }
 
 /** Collect a project directory into pushable files (≤500 files, ≤1 MB each). */
@@ -396,13 +417,33 @@ export async function collectProjectDir(dir: string): Promise<{ files: PushFileI
   const files: PushFileInput[] = [];
   const skipped: string[] = [];
   const skipDirs = new Set(['.git', 'node_modules', '.nexus_sticky_key.json']);
+  // M-s09: the 500-file cap used to stop the walk with no record — a
+  // >500-file project deployed incomplete with a success message. The
+  // walk now notes where the cap stopped (capHitAt) and, after the
+  // walk, counts the pushable files that were left out so the drop is
+  // reported in `skipped` like every other drop reason.
+  let capHit = false;
+  let capHitAt = '';
+  function noteCapHit(rel: string): void {
+    if (!capHit) {
+      capHit = true;
+      capHitAt = rel;
+    }
+  }
   async function walk(current: string, rel: string) {
-    if (files.length >= 500) return;
+    if (capHit) return;
+    if (files.length >= 500) {
+      noteCapHit(rel);
+      return;
+    }
     const entries = await fs.readdir(current, { withFileTypes: true });
     for (const entry of entries) {
       // L5-cap: re-check the 500-file cap INSIDE the walk loop — the
       // entry-only check above let one readdir batch push far past 500.
-      if (files.length >= 500) return;
+      if (files.length >= 500) {
+        noteCapHit(rel);
+        return;
+      }
       const relPath = rel ? `${rel}/${entry.name}` : entry.name;
       const abs = path.join(current, entry.name);
       // R1 M1: firebase.js / firebase.ts embed the project's plaintext
@@ -437,5 +478,42 @@ export async function collectProjectDir(dir: string): Promise<{ files: PushFileI
     }
   }
   await walk(dir, '');
+  if (capHit) {
+    // Exact remainder count (readdir + stat only, no file reads):
+    // every pushable file the capped walk never reached, excluding
+    // files already pushed and files already reported in `skipped`
+    // for another reason (>1 MB, key material). A failed count still
+    // records the drop — just without the number.
+    let remaining: number | null = null;
+    try {
+      const pushed = new Set(files.map((f) => f.repoPath));
+      let count = 0;
+      async function countUnpushed(current: string, rel: string): Promise<void> {
+        const entries = await fs.readdir(current, { withFileTypes: true });
+        for (const entry of entries) {
+          const relPath = rel ? `${rel}/${entry.name}` : entry.name;
+          if (isArchiveExcludedBasename(entry.name)) continue;
+          if (entry.isDirectory()) {
+            if (!skipDirs.has(entry.name)) await countUnpushed(path.join(current, entry.name), relPath);
+          } else if (entry.isFile()) {
+            if (entry.name === '.DS_Store' || skipDirs.has(entry.name)) continue;
+            if (pushed.has(relPath)) continue;
+            const st = await fs.stat(path.join(current, entry.name));
+            if (st.size > 1024 * 1024) continue;
+            count++;
+          }
+        }
+      }
+      await countUnpushed(dir, '');
+      remaining = count;
+    } catch {
+      remaining = null;
+    }
+    skipped.push(
+      remaining !== null
+        ? `${capHitAt || '.'} (over 500-file cap — ${remaining} more file(s) not pushed)`
+        : `${capHitAt || '.'} (over 500-file cap — remaining files not pushed)`,
+    );
+  }
   return { files, skipped };
 }

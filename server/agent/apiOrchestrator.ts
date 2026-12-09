@@ -9030,7 +9030,13 @@ function buildRepoWorkStepDeps(params: RepoWorkStepDepsParams): RepoWorkFlowDeps
         // an already-existing branch.
         sessionId: ctx.sessionId,
       });
-      return { prNumber: result.prNumber, prUrl: result.prUrl };
+      return {
+        prNumber: result.prNumber,
+        prUrl: result.prUrl,
+        // L-s09: pass the resolved default branch back so the flow
+        // checkpoints the real base instead of the 'main' guess.
+        ...(result.defaultBranch ? { resolvedBaseBranch: result.defaultBranch } : {}),
+      };
     },
   };
 }

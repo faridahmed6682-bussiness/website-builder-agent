@@ -127,6 +127,28 @@ try {
     assert.strictEqual(res.prUrl, PR_URL);
   });
 
+  await check('pr: resolved default branch is returned and used when it is not main (L-s09)', async () => {
+    setAllowList('owner/repo');
+    const fake = new FakeMcp();
+    fake.respond.set(
+      'mcp_github_search_repositories',
+      { content: JSON.stringify({ items: [{ full_name: 'owner/repo', default_branch: 'master' }] }) },
+    );
+    fake.respond.set(
+      'mcp_github_create_pull_request',
+      { content: JSON.stringify({ number: 42, html_url: PR_URL }) },
+    );
+    const res = await publishRepoWorkChange(publishOpts(), publishDeps(fake));
+    assert.strictEqual(res.defaultBranch, 'master');
+    assert.strictEqual(res.prNumber, 42);
+    // The branch is created from the REAL default, and the PR opens
+    // against it — not against the caller's 'main' guess.
+    const branchCall = fake.calls[1];
+    assert.strictEqual(branchCall.args.from_branch, 'master');
+    const prCall = fake.calls[4];
+    assert.strictEqual(prCall.args.base, 'master');
+  });
+
   await check('pr: success passes branch/files/message/title/body through to MCP', async () => {
     setAllowList('owner/repo');
     const fake = new FakeMcp();

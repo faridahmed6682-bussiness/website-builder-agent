@@ -893,11 +893,16 @@ export function startDeploy(opts: {
         files,
         isPrivate: opts.isPrivate,
       });
+      // M-s09: the push guard can withhold files collectProjectDir
+      // collected (e.g. a `secret` path segment) — count those too,
+      // or the deploy would again report success while the pushed
+      // tree silently lacks a file.
+      const skippedTotal = skipped.length + push.skipped.length;
       update({
         repo: push.repoUrl.split('github.com/')[1] || repoName,
         repoUrl: push.repoUrl,
         commitUrl: push.commitUrl,
-        message: `Pushed ${String(push.filesPushed)} file(s) to GitHub.${skipped.length ? ` Skipped ${String(skipped.length)} large file(s).` : ''}`,
+        message: `Pushed ${String(push.filesPushed)} file(s) to GitHub.${skippedTotal ? ` Skipped ${String(skippedTotal)} file(s).` : ''}`,
       });
 
       // ---- 3. Render deploy ------------------------------------------------

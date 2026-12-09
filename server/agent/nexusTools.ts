@@ -1221,7 +1221,13 @@ async function execGithubPush(args: ToolArgs, pairingId?: string | null): Promis
       // C4 (2026-12-02): push with THIS pairing's token, never the legacy one.
       pairingId: pairingId ?? null,
     });
-    return { success: true, message: `Pushed ${String(result.filesPushed)} file(s): ${result.commitUrl}` };
+    // M-s09: name the files the path guard withheld — a push that
+    // silently lacked a requested file used to read as a full
+    // success ("Pushed N file(s)") with no mention of the drop.
+    const skippedNote = result.skipped.length
+      ? ` Skipped ${String(result.skipped.length)} file(s) blocked by the push guard: ${result.skipped.join(', ')}.`
+      : '';
+    return { success: true, message: `Pushed ${String(result.filesPushed)} file(s): ${result.commitUrl}${skippedNote}` };
   } catch (err: unknown) {
     return { error: errMsg(err) };
   }

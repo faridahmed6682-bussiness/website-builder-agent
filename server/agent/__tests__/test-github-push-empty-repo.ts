@@ -60,6 +60,8 @@ function jsonResponse(status: number, body: unknown): Response {
 // ran to completion instead of dying on the base-commit lookup.
 // ---------------------------------------------------------------------------
 let getRefStatus = 409;
+let repoExists = true;
+let userStatus = 200;
 const calls: string[] = [];
 
 const realFetch = globalThis.fetch;
@@ -73,7 +75,20 @@ globalThis.fetch = (input: unknown, init?: RequestInit): Promise<Response> => {
   // Repo exists (empty) — ensureRepo finds it, no create.
   const repoGet = url.match(/^https:\/\/api\.github\.com\/repos\/([^/]+)\/([^/]+)$/);
   if (repoGet && method === 'GET') {
+    if (!repoExists) return Promise.resolve(jsonResponse(404, { message: 'Not Found' }));
     return Promise.resolve(jsonResponse(200, { html_url: `https://github.com/test-user/my-shop`, default_branch: 'main' }));
+  }
+  // Authenticated-user lookup (getAuthenticatedLogin inside
+  // ensureRepo) — switched per case by userStatus.
+  if (url === 'https://api.github.com/user' && method === 'GET') {
+    if (userStatus !== 200) return Promise.resolve(jsonResponse(userStatus, { message: 'Server Error' }));
+    return Promise.resolve(jsonResponse(200, { login: 'test-user' }));
+  }
+  // Repo creation under the token owner's account — recorded so the
+  // M-s09 fail-closed check can prove it is never attempted.
+  if (url === 'https://api.github.com/user/repos' && method === 'POST') {
+    calls.push('createRepo');
+    return Promise.resolve(jsonResponse(201, { html_url: 'https://github.com/test-user/my-site' }));
   }
   // Base-commit lookup: the case under test. (Octokit calls
   // /git/ref/heads/{branch} with the ref URL-encoded, so the raw URL
@@ -147,6 +162,51 @@ try {
     assert.strictEqual(result.branch, 'main');
     assert.strictEqual(result.filesPushed, 1);
     assert.deepStrictEqual(calls, ['blob', 'tree', 'commit', 'createRef']);
+  });
+
+  await check('blocked file is reported in skipped, not silently dropped (M-s09)', async () => {
+    getRefStatus = 409;
+    repoExists = true;
+    userStatus = 200;
+    calls.length = 0;
+    const result = await pushFilesToGitHub({
+      token: TEST_GITHUB_TOKEN,
+      owner: 'test-user',
+      repo: 'my-shop',
+      branch: 'main',
+      message: 'Deploy site from Nexus AI Studio',
+      files: [
+        { repoPath: 'index.html', content: '<!doctype html><title>test</title>\n' },
+        { repoPath: 'docs/credentials-guide.md', content: '# guide\n' },
+      ],
+    });
+    assert.strictEqual(result.filesPushed, 1);
+    assert.deepStrictEqual(result.skipped, ['docs/credentials-guide.md']);
+    // Only the allowed file reached the Git Data API (one blob).
+    assert.deepStrictEqual(calls, ['blob', 'tree', 'commit', 'createRef']);
+  });
+
+  await check('repo creation fails CLOSED when the account lookup fails (M-s09)', async () => {
+    // Repo does not exist, and the getAuthenticated lookup fails
+    // transiently (500, retried by apiCall, then null). The old code
+    // skipped the owner guard on a null login and let
+    // createForAuthenticatedUser create a stray repo under the token
+    // owner's account. Now it must refuse BEFORE any create call.
+    repoExists = false;
+    userStatus = 500;
+    calls.length = 0;
+    await assert.rejects(
+      pushFilesToGitHub({
+        token: TEST_GITHUB_TOKEN,
+        owner: 'some-org',
+        repo: 'my-site',
+        branch: 'main',
+        message: 'Deploy site from Nexus AI Studio',
+        files: [{ repoPath: 'index.html', content: '<!doctype html><title>test</title>\n' }],
+      }),
+      /could not be verified/,
+    );
+    assert.ok(!calls.includes('createRepo'), 'no repo must be created when the account is unverified');
   });
 } finally {
   globalThis.fetch = realFetch;

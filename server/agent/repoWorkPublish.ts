@@ -301,6 +301,12 @@ export function isSafeRepoWorkPushPath(filePath: string): boolean {
 
 export interface RepoWorkPublishResult {
   branch: string;
+  /** The repo's real default branch, as resolved by the
+   * search_repositories lookup (falls back to the caller's
+   * baseBranch when the lookup fails). The caller checkpoints this
+   * value, not its 'main' guess, so the stored base and the
+   * 'pushed' manual-PR message name the true base (L-s09). */
+  defaultBranch: string;
   prNumber?: number;
   prUrl?: string;
 }
@@ -601,7 +607,7 @@ export async function publishRepoWorkChange(
   }
   if (existing) {
     const identity = pullRequestIdentity(existing);
-    if (identity) return { branch, ...identity };
+    if (identity) return { branch, defaultBranch, ...identity };
   }
 
   // (b) Open the PR: head = new branch, base = repo default branch.
@@ -626,7 +632,7 @@ export async function publishRepoWorkChange(
     const again = await listOpenPrsForBranch();
     if (again) {
       const identity = pullRequestIdentity(again);
-      if (identity) return { branch, ...identity };
+      if (identity) return { branch, defaultBranch, ...identity };
     }
     throw new Error(
       `Repo-work publish failed: GitHub reports a pull request already exists for branch "${branch}", `
@@ -641,5 +647,5 @@ export async function publishRepoWorkChange(
       + 'cannot confirm the PR exists, refusing to report success.',
     );
   }
-  return { branch, ...identity };
+  return { branch, defaultBranch, ...identity };
 }
