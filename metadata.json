@@ -1,13 +1,11 @@
 {
   "name": "Nexus AI",
-  "description": "Production-ready full-stack AI coding studio & website builder with 659 specialized skills, autonomous engineering pipeline, and real-time live canvas.",
-  "requestFramePermissions": [],
+  "description": "Production-ready full-stack AI coding studio & website builder with 664 specialized skills, autonomous engineering pipeline, and real-time live canvas.",  "requestFramePermissions": [],
   "majorCapabilities": [
     "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API",
     "AI Website Builder",
     "Image Generation",
     "Full-Stack Assistant",
     "Autonomous Engineering Pipeline",
-    "659 Coding Skills & Tool Harness"
-  ]
+    "664 Coding Skills & Tool Harness"  ]
 }

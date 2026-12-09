@@ -7898,6 +7898,51 @@ Motion Brew (https://motion-brew.com) is a FREE library of 100 animated React co
 1. Make illegal states unrepresentable with discriminated unions and strict boundary validation.
 2. Full verbatim text: server/agent/skills/pocock/domain-modeling/SKILL.md — read it with view_file before following this skill.`
   },
+  {
+    name: 'pocock-to-spec',
+    category: 'pocock',
+    description: 'Turn the current conversation into a spec and save it as a file: no interview, just synthesis of what was already discussed.',
+    triggers: ['to-spec', 'write a spec', 'create a spec', 'spec document', 'user stories', 'implementation decisions'],
+    instructions: `# Pocock To Spec
+1. Synthesize the conversation into a spec file (no interview) using the template in the full text; confirm test seams with the user first.
+2. Full verbatim text: server/agent/skills/pocock/to-spec/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'pocock-to-tickets',
+    category: 'pocock',
+    description: 'Break a spec or plan into tracer-bullet tickets with blocking edges, one file per ticket next to the spec.',
+    triggers: ['to-tickets', 'write tickets', 'break into tickets', 'split into tickets', 'tracer bullet', 'blocking edges', 'ticket breakdown'],
+    instructions: `# Pocock To Tickets
+1. Break the spec into vertical-slice tickets with blocking edges, quiz the user on granularity, then publish one file per ticket next to the spec.
+2. Full verbatim text: server/agent/skills/pocock/to-tickets/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'pocock-implement-spec',
+    category: 'pocock',
+    description: 'Implement a spec and its tickets on one integration branch, one worker agent per ticket, TDD per ticket, code review at the end.',
+    triggers: ['implement spec', 'implement-spec', 'implement tickets', 'integration branch', 'task graph'],
+    instructions: `# Pocock Implement Spec
+1. Work the ticket task graph on a single integration branch with one worker agent per ticket, TDD per ticket, and code review when all tickets are done.
+2. Full verbatim text: server/agent/skills/pocock/implement-spec/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'pocock-research',
+    category: 'pocock',
+    description: 'Investigate a question against high-trust primary sources and capture the findings as a Markdown file.',
+    triggers: ['research', 'investigate', 'primary sources', 'research this', 'gather docs', 'look into'],
+    instructions: `# Pocock Research
+1. Delegate the question to a background worker agent that checks primary sources only and writes cited findings to one Markdown file.
+2. Full verbatim text: server/agent/skills/pocock/research/SKILL.md — read it with view_file before following this skill.`
+  },
+  {
+    name: 'pocock-grilling',
+    category: 'pocock',
+    description: 'Grill the user relentlessly about a plan, decision, or idea until shared understanding is reached, working a design tree in rounds.',
+    triggers: ['grilling', 'grill me', 'grill', 'stress-test', 'stress test', 'design tree', 'relentless interview'],
+    instructions: `# Pocock Grilling
+1. Interview the user in rounds across the design tree frontier, one recommended answer per question, until every branch is settled and confirmed.
+2. Full verbatim text: server/agent/skills/pocock/grilling/SKILL.md — read it with view_file before following this skill.`
+  },
   // --- Agent-first token discipline skill (github.com/nagisanzenin/nonhuman) ---
   {
     name: 'nonhuman',
@@ -8035,6 +8080,7 @@ export function listAllSkillsSummary(): Array<{ name: string; category: string; 
 export const BUILD_FIX_ONLY_SKILLS = new Set<string>([
   'pocock-tdd',
   'pocock-diagnosing-bugs',
+  'pocock-implement-spec',
 ]);
 
 export function matchSkillsForPrompt(

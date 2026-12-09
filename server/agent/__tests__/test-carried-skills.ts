@@ -43,9 +43,14 @@ const POCOCK_SLUGS = [
   'improve-codebase-architecture',
   'grill-with-docs',
   'domain-modeling',
+  'to-spec',
+  'to-tickets',
+  'implement-spec',
+  'research',
+  'grilling',
 ] as const;
 
-await check('Item 1: all 7 pocock SKILL.md files exist and resolve via read_skill', async () => {
+await check('Item 1: all 12 pocock SKILL.md files exist and resolve via read_skill', async () => {
   for (const slug of POCOCK_SLUGS) {
     const skillName = `pocock-${slug}`;
     const def = getSkillByName(skillName);
@@ -58,14 +63,19 @@ await check('Item 1: all 7 pocock SKILL.md files exist and resolve via read_skil
   }
 });
 
-await check('Item 1: BUILD_FIX_ONLY_SKILLS gates pocock-tdd and pocock-diagnosing-bugs', () => {
+await check('Item 1: BUILD_FIX_ONLY_SKILLS gates pocock-tdd, pocock-diagnosing-bugs and pocock-implement-spec', () => {
   assert.ok(BUILD_FIX_ONLY_SKILLS.has('pocock-tdd'));
   assert.ok(BUILD_FIX_ONLY_SKILLS.has('pocock-diagnosing-bugs'));
+  assert.ok(BUILD_FIX_ONLY_SKILLS.has('pocock-implement-spec'));
 
   const chatPrompt = 'explain tdd red-green-refactor and diagnosing bugs root cause';
   const plainChatMatched = matchSkillsForPrompt(chatPrompt, 5, { isBuildOrFix: false }).map((s) => s.name);
   assert.ok(!plainChatMatched.includes('pocock-tdd'), 'pocock-tdd must NOT auto-load on plain chat');
   assert.ok(!plainChatMatched.includes('pocock-diagnosing-bugs'), 'pocock-diagnosing-bugs must NOT auto-load on plain chat');
+
+  const specChatPrompt = 'implement spec on integration branch from task graph tickets';
+  const specPlainMatched = matchSkillsForPrompt(specChatPrompt, 5, { isBuildOrFix: false }).map((s) => s.name);
+  assert.ok(!specPlainMatched.includes('pocock-implement-spec'), 'pocock-implement-spec must NOT auto-load on plain chat');
 
   const defaultMatched = matchSkillsForPrompt(chatPrompt, 5).map((s) => s.name);
   assert.ok(!defaultMatched.includes('pocock-tdd'), 'pocock-tdd must NOT auto-load when isBuildOrFix is omitted');
@@ -87,6 +97,34 @@ await check('Item 1: BUILD_FIX_ONLY_SKILLS gates pocock-tdd and pocock-diagnosin
     bugFixMatched.includes('pocock-diagnosing-bugs'),
     `Expected pocock-diagnosing-bugs on bug-fix turn, got: ${bugFixMatched.join(', ')}`,
   );
+
+  const specBuildMatched = matchSkillsForPrompt(
+    'implement spec on integration branch from task graph tickets',
+    3,
+    { isBuildOrFix: true },
+  ).map((s) => s.name);
+  assert.ok(
+    specBuildMatched.includes('pocock-implement-spec'),
+    `Expected pocock-implement-spec on spec-implementation build turn, got: ${specBuildMatched.join(', ')}`,
+  );
+
+  // Planning skills are NOT build-fix-gated: a spec/tickets/research ask
+  // must still match on a plain chat turn.
+  const planMatched = matchSkillsForPrompt('write a spec with user stories then break into tickets', 5, {
+    isBuildOrFix: false,
+  }).map((s) => s.name);
+  assert.ok(planMatched.includes('pocock-to-spec'), `Expected pocock-to-spec on plain planning turn, got: ${planMatched.join(', ')}`);
+  assert.ok(planMatched.includes('pocock-to-tickets'), `Expected pocock-to-tickets on plain planning turn, got: ${planMatched.join(', ')}`);
+
+  const researchMatched = matchSkillsForPrompt('research primary sources and gather docs on this api', 5, {
+    isBuildOrFix: false,
+  }).map((s) => s.name);
+  assert.ok(researchMatched.includes('pocock-research'), `Expected pocock-research on plain research turn, got: ${researchMatched.join(', ')}`);
+
+  const grillMatched = matchSkillsForPrompt('grill this plan and stress-test the design decisions', 5, {
+    isBuildOrFix: false,
+  }).map((s) => s.name);
+  assert.ok(grillMatched.includes('pocock-grilling'), `Expected pocock-grilling on plain grilling turn, got: ${grillMatched.join(', ')}`);
 });
 
 await check('Item 2: nonhuman skill exists, resolves via read_skill, and prompt discipline + security guard are wired', async () => {
