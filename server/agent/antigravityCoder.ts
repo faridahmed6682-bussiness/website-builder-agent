@@ -48,6 +48,18 @@ import type { CoderFn } from "./parallelBuild.ts";
 const SKIP_DIR_NAMES = new Set(["node_modules", ".git"]);
 /** A snapshot file bigger than this is skipped (never a website source). */
 const MAX_SNAPSHOT_FILE_BYTES = 1_000_000;
+/** Total cap on snapshot content collected per coder (memory-fix S2).
+ * A website build's snapshot is source text — even a large React
+ * scaffold (index.html, App.tsx, components, CSS) is typically well
+ * under 1 MB, so 8 MB leaves ~8x headroom while bounding per-coder
+ * string accumulation to 8 MB of content (plus the single joined copy,
+ * released promptly) instead of ~100 MB for a 100 x 1 MB snapshot.
+ * Across 4 concurrent coders that is <=32 MB of content vs ~400 MB
+ * unbounded. JS strings are UTF-16, so heap cost can approach ~2x the
+ * byte cap per copy — the cap is set low enough that even doubled, 4
+ * coders stay well inside the ~250 MB V8 heap. Exported for the
+ * memory-fix S2 test. Do NOT raise without re-measuring live heap. */
+export const MAX_SNAPSHOT_TOTAL_BYTES = 8 * 1024 * 1024;
 /** Bytes scanned for a NUL byte when deciding text vs binary. */
 const BINARY_PROBE_BYTES = 8192;
 
@@ -134,41 +146,86 @@ function isBinary(buf: Buffer): boolean {
   return false;
 }
 
+export interface SnapshotCollection {
+  /** Collected files, sorted by relative path. */
+  files: Array<{ rel: string; content: string }>;
+  /** True when the total cap cut collection short — some files omitted. */
+  truncated: boolean;
+  /** Files omitted by the total cap (per-file skips are not counted). */
+  skippedFiles: number;
+  /** Bytes of the cap-omitted files (from stat, before any read). */
+  skippedBytes: number;
+  /** Total content bytes collected. */
+  totalBytes: number;
+}
+
 /**
  * Collect the snapshot's usable text files (posix paths relative to the
  * snapshot root, sorted). Skips node_modules / .git, binaries, oversized
  * files, and anything escaping the snapshot root.
+ *
+ * Memory-fix S2: enforces MAX_SNAPSHOT_TOTAL_BYTES while collecting —
+ * once the running total would exceed the cap, remaining files are
+ * skipped (counted, never read) and `truncated` is set, so a snapshot
+ * with 100 x 1 MB files costs at most the cap, not ~100 MB of strings.
+ * Traversal is name-sorted per directory, so which files survive a
+ * truncated collection is deterministic (alphabetically first) and the
+ * final order matches the old post-hoc sort for non-truncated
+ * snapshots. The truncated result still builds (partial content beats
+ * OOM); the caller surfaces the omission in the coder result text.
+ * Exported for the memory-fix S2 test.
  */
-async function collectSnapshotFiles(
-  dir: string,
-  base: string,
-  out: Array<{ rel: string; content: string }>,
-): Promise<void> {
-  const entries = await readdir(dir, { withFileTypes: true });
-  for (const entry of entries) {
-    if (SKIP_DIR_NAMES.has(entry.name)) continue;
-    const full = path.join(dir, entry.name);
-    const rel = path.relative(base, full).split(path.sep).join("/");
-    if (rel === ".." || rel.startsWith("../") || path.isAbsolute(rel)) continue;
-    if (entry.isDirectory()) {
-      await collectSnapshotFiles(full, base, out);
-      continue;
+export async function collectSnapshotFiles(dir: string, base: string): Promise<SnapshotCollection> {
+  const files: Array<{ rel: string; content: string }> = [];
+  let totalBytes = 0;
+  let truncated = false;
+  let skippedFiles = 0;
+  let skippedBytes = 0;
+  const walk = async (d: string): Promise<void> => {
+    const entries = await readdir(d, { withFileTypes: true });
+    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (const entry of entries) {
+      if (SKIP_DIR_NAMES.has(entry.name)) continue;
+      const full = path.join(d, entry.name);
+      const rel = path.relative(base, full).split(path.sep).join("/");
+      if (rel === ".." || rel.startsWith("../") || path.isAbsolute(rel)) continue;
+      if (entry.isDirectory()) {
+        await walk(full);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      const info = await stat(full);
+      if (info.size > MAX_SNAPSHOT_FILE_BYTES) continue;
+      if (totalBytes + info.size > MAX_SNAPSHOT_TOTAL_BYTES) {
+        truncated = true;
+        skippedFiles += 1;
+        skippedBytes += info.size;
+        continue;
+      }
+      const buf = await readFile(full);
+      if (isBinary(buf)) continue;
+      totalBytes += buf.byteLength;
+      files.push({ rel, content: buf.toString("utf-8") });
     }
-    if (!entry.isFile()) continue;
-    const info = await stat(full);
-    if (info.size > MAX_SNAPSHOT_FILE_BYTES) continue;
-    const buf = await readFile(full);
-    if (isBinary(buf)) continue;
-    out.push({ rel, content: buf.toString("utf-8") });
-  }
-  out.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
+  };
+  await walk(dir);
+  files.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
+  return { files, truncated, skippedFiles, skippedBytes, totalBytes };
 }
 
-/** One "--- FILE: ---" block per snapshot file (parseCoderOutput input). */
+/** One "--- FILE: ---" block per snapshot file (parseCoderOutput input).
+ * Memory-fix S2: built in one pass instead of materialising a second
+ * full-size array of per-file block strings (the old map + join held
+ * files + blocks + joined text at once). Output is byte-identical to
+ * the old map/join form. */
 function synthesizeFileBlocks(files: Array<{ rel: string; content: string }>): string {
-  return files
-    .map((f) => `--- FILE: ${f.rel} ---\n${f.content}\n--- END FILE ---`)
-    .join("\n");
+  let out = "";
+  for (let i = 0; i < files.length; i++) {
+    if (i > 0) out += "\n";
+    const f = files[i];
+    out += `--- FILE: ${f.rel} ---\n${f.content}\n--- END FILE ---`;
+  }
+  return out;
 }
 
 function extractAntigravityErrorStatus(err: unknown, message: string): number | undefined {
@@ -286,10 +343,11 @@ export function antigravityCoderFn(deps: AntigravityCoderDeps = {}): CoderFn {
           continue;
         }
         extractedDir = result.snapshotDir;
-        const files: Array<{ rel: string; content: string }> = [];
+        let collected: SnapshotCollection | undefined;
         if (result.snapshotDir) {
-          await collectSnapshotFiles(result.snapshotDir, result.snapshotDir, files).catch(() => undefined);
+          collected = await collectSnapshotFiles(result.snapshotDir, result.snapshotDir).catch(() => undefined);
         }
+        const files = collected?.files ?? [];
         // M1 (audit slice 20): "incomplete" throws REGARDLESS of how many
         // files the snapshot holds — a budget-exhausted part is a failed
         // part, so the cheap-chain retry can run. Returning the partial
@@ -311,9 +369,23 @@ export function antigravityCoderFn(deps: AntigravityCoderDeps = {}): CoderFn {
                 cached_tokens: result.usage.total_cached_tokens,
               }
             : undefined;
-        const text = files.length > 0
+        let text = files.length > 0
           ? synthesizeFileBlocks(files)
           : (typeof result.outputText === "string" ? result.outputText : "");
+        if (collected?.truncated) {
+          // Memory-fix S2: the omission must be visible to the turn —
+          // the note sits outside any `--- FILE: ---` block, so
+          // parseCoderOutput ignores it while the turn can see files
+          // were omitted (partial content beats OOM, silently dropping
+          // files would not).
+          text += `\n--- SNAPSHOT TRUNCATED: ${String(collected.skippedFiles)} file(s) (${String(collected.skippedBytes)} bytes) omitted — snapshot content exceeded the ${String(MAX_SNAPSHOT_TOTAL_BYTES)}-byte cap; the build continues with the first ${String(files.length)} file(s) only ---`;
+        }
+        // Memory-fix S2: the per-file strings are now redundant — the
+        // joined text is the only copy the caller keeps. Drop the
+        // array's references before returning so the file contents
+        // become GC-eligible here instead of living until the adapter
+        // returns (the old shape held files + joined text at once).
+        files.length = 0;
         return {
           text,
           model: ANTIGRAVITY_MODEL,
