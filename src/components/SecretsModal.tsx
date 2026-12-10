@@ -48,6 +48,11 @@ interface SecretsModalProps {
   isOpen: boolean;
   onClose: () => void;
   onKeysUpdated?: () => void;
+  /** Part A — "Connect repo" button (Keys → MCP Servers → GitHub):
+   * dispatch an explicit repo-work turn carrying structured
+   * { repo, issueNumber?, task } params. Absent, the button is not
+   * offered (McpConfigSection hides it). */
+  onStartRepoWork?: (req: { repo: string; issueNumber?: number; task: string }) => void;
   /** Google sign-in session (user order 2026-12-06 ~00:02): the shared
    * useGoogleAuth state from App. Signed in, this modal edits the
    * account's pool; signed out (or unset), it edits the local browser
@@ -205,7 +210,7 @@ async function postTestKey(payload: Record<string, unknown>): Promise<{ res: Res
   return doPost();
 }
 
-export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onKeysUpdated, fallbackFocusSelector, googleAuth }) => {
+export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onKeysUpdated, fallbackFocusSelector, googleAuth, onStartRepoWork }) => {
   // Google sign-in pool routing (2026-12-06): signed in, every read and
   // write below goes through the SIGNED-IN ACCOUNT's pool
   // (per-account localStorage mirror + POST /api/secrets, which the
@@ -1148,7 +1153,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
               Sequential Thinking). Lives in the Keys tab because it is
               per-account credential config under the same Google identity
               as the key pool — Dashboard settings holds no credentials. */}
-          <McpConfigSection signedIn={signedIn} />
+          <McpConfigSection signedIn={signedIn} onStartRepoWork={onStartRepoWork} />
         </div>
 
         {/* Footer */}

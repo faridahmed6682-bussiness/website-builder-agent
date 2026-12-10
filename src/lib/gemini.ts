@@ -112,6 +112,11 @@ export interface ChatAIOptions {
   /** Live browser tabs open in the Browser tab (max 4) — sent with the
    * turn so the agent can drive tabs the user opened, not only its own. */
   liveTabs?: Array<{ id: string; url?: string }>;
+  /** Explicit repo-work request (Part A, Keys tab "Connect repo"
+   * button): structured { repo, issueNumber?, task } — the server
+   * validates it and runs the repo-work flow instead of parsing the
+   * message text. Only ever set by that button. */
+  repoWork?: { repo: string; issueNumber?: number; task: string };
   /** Which of liveTabs is the active (visible) one in the Browser tab. */
   activeLiveTabId?: string;
   /** Maximum quiet interval (ms) waiting for any SSE chunk (including : ping)
@@ -583,6 +588,9 @@ export async function chatWithAI(
       // tabs the user opened in the Browser tab.
       liveTabs: options?.liveTabs,
       activeLiveTabId: options?.activeLiveTabId,
+      // Part A: explicit repo-work request from the "Connect repo"
+      // button — structured params, never free-text parsing.
+      repoWork: options?.repoWork,
     }),
   });
 

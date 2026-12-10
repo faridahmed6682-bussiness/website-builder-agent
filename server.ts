@@ -513,6 +513,21 @@ export function parseOrchestratedChatRequest(body: Record<string, unknown>): Orc
     imageBase64: typeof body.imageBase64 === 'string' ? body.imageBase64 : undefined,
     imageMime: typeof body.imageMime === 'string' ? body.imageMime : undefined,
     bypassCache: typeof body.bypassCache === 'boolean' ? body.bypassCache : undefined,
+    // Part A explicit repo-work request (Keys tab "Connect repo"
+    // button): passed through structurally only — the orchestrator
+    // validates it (validateExplicitRepoWorkRequest) and throws loudly
+    // on anything malformed. A non-record, or a record without string
+    // repo/task, is dropped here, so a malformed button payload can
+    // never smuggle a repo into the turn.
+    repoWork: isRecord(body.repoWork)
+      && typeof body.repoWork.repo === 'string'
+      && typeof body.repoWork.task === 'string'
+      ? {
+        repo: body.repoWork.repo,
+        task: body.repoWork.task,
+        ...(typeof body.repoWork.issueNumber === 'number' ? { issueNumber: body.repoWork.issueNumber } : {}),
+      }
+      : undefined,
     liveTabs,
     activeLiveTabId: typeof body.activeLiveTabId === 'string' ? body.activeLiveTabId : undefined,
   };

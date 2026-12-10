@@ -276,6 +276,10 @@ export interface RepoWorkPublishOpts {
   prBody: string;
   issueNumber?: number;
   pairingId?: string | null;
+  /** Open the PR as a DRAFT (default true — a repo-work PR is never
+   * ready for review until the owner looks at it). Pass false only
+   * for an explicit ready-for-review publish. */
+  draft?: boolean;
   /** Chat session id of the repo-work run. Required for the M1
    * branch-provenance check: when create_branch reports the branch
    * already exists, the checkpoint for this session must record the
@@ -613,15 +617,18 @@ export async function publishRepoWorkChange(
   // (b) Open the PR: head = new branch, base = repo default branch.
   // The issue link lives in the PR body already (buildRepoWorkPrBody
   // emits 'Fixes #N') — no second 'Closes #N' is appended here (L1:
-  // one link, not two).
+  // one link, not two). Draft by default (opts.draft !== false): a
+  // repo-work PR is never ready for review until the owner looks at
+  // it — the create_pull_request schema supports `draft`.
   const prBody = opts.prBody;
+  const draft = opts.draft !== false;
   let created: Record<string, unknown>;
   try {
     created = await callMcp(
       d.executeMcpTool,
       ctx,
       'mcp_github_create_pull_request',
-      { owner, repo: repoName, title: opts.prTitle, body: prBody, head: branch, base: defaultBranch },
+      { owner, repo: repoName, title: opts.prTitle, body: prBody, head: branch, base: defaultBranch, draft },
       'pull-request creation',
     );
   } catch (err) {

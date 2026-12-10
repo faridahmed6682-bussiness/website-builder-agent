@@ -116,6 +116,97 @@ function cleanRemainderToTask(remainder: string, removeText: string | null): str
   return task;
 }
 
+/** File extensions that mark a `word/word.ext` slug as a file path,
+ * not a repo: "fix types/ecommerce.ts add a cart total" is a file
+ * reference, never a repo-work request for repo "types/ecommerce.ts".
+ * A real GitHub repo name CAN contain a dot (owner/my.repo), so a dot
+ * alone never rejects — only a trailing KNOWN extension, or a second
+ * dot inside the repo segment (a/b.c.d, a dotted file path), does.
+ * Applies to the bare-slug path only: an explicit github.com URL is
+ * authoritative and bypasses it, and the explicit button entry point
+ * validates through the same helper. */
+export const REPO_WORK_FILE_EXTENSIONS: ReadonlySet<string> = new Set([
+  'ts', 'tsx', 'mts', 'cts', 'js', 'jsx', 'mjs', 'cjs', 'json', 'json5',
+  'md', 'mdx', 'html', 'htm', 'css', 'scss', 'sass', 'less',
+  'py', 'rb', 'go', 'rs', 'java', 'kt', 'kts', 'swift', 'php',
+  'c', 'h', 'cpp', 'hpp', 'cs', 'dart', 'lua', 'pl', 'r', 'ex', 'exs',
+  'erl', 'hs', 'ml', 'clj', 'scala', 'groovy', 'sh', 'bash', 'zsh',
+  'ps1', 'bat', 'cmd', 'yaml', 'yml', 'toml', 'xml', 'txt', 'csv', 'sql',
+  'lock', 'png', 'jpg', 'jpeg', 'gif', 'svg', 'webp', 'ico', 'pdf',
+  'zip', 'tar', 'gz', 'mp3', 'mp4', 'mov', 'wav', 'wasm',
+  'vue', 'svelte', 'astro', 'prisma', 'graphql', 'gql', 'env', 'ini',
+  'cfg', 'conf', 'gradle', 'properties', 'tf', 'hcl', 'git',
+]);
+
+/** True when an owner/repo-name pair reads as a file path rather
+ * than a repo: the repo segment ends in a known file extension, or
+ * carries a second dot (a/b.c.d). Pass the repo name AFTER
+ * stripTrailingRepoPunct — a trailing '.'/'-' is punctuation, not
+ * an extension. */
+export function looksLikeRepoWorkFilePath(owner: string, repoName: string): boolean {
+  void owner;
+  const name = (repoName ?? '').trim();
+  const dot = name.lastIndexOf('.');
+  if (dot <= 0) return false;
+  const ext = name.slice(dot + 1).toLowerCase();
+  if (REPO_WORK_FILE_EXTENSIONS.has(ext)) return true;
+  // A second dot inside the repo segment (a/b.c.d) reads as a dotted
+  // file path, not a repo name — real dotted repos carry one dot.
+  if (name.indexOf('.') !== dot) return true;
+  return false;
+}
+
+/** The explicit repo-work request the "Connect repo" button sends
+ * (OrchestratedChatRequest.repoWork): repo + task, issue optional.
+ * Validated here, never trusted from the body. */
+export interface ExplicitRepoWorkRequest {
+  repo: string;
+  issueNumber?: number;
+  task: string;
+}
+
+/** Validate an explicit (button-sent) repo-work request. Throws a
+ * plain-words refusal on anything malformed — the turn fails loudly
+ * instead of silently becoming a chat turn or, worse, working on the
+ * wrong repo. The same file-path guard as the free-text parser
+ * applies: "types/ecommerce.ts" is a file, not a repo, even when the
+ * button sends it. */
+export function validateExplicitRepoWorkRequest(value: unknown): ExplicitRepoWorkRequest {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('Repo-work request from the button was invalid: expected a repo, issue and task.');
+  }
+  const v = value as Record<string, unknown>;
+  const repo = typeof v.repo === 'string' ? v.repo.trim() : '';
+  const task = typeof v.task === 'string' ? v.task.trim() : '';
+  const parts = repo.split('/');
+  if (parts.length !== 2
+    || !/^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/.test(parts[0])
+    || !/^[A-Za-z0-9_.-]+$/.test(parts[1])) {
+    throw new Error(
+      `Repo-work request from the button was invalid: repo must be "owner/name", got ${JSON.stringify(repo)}.`,
+    );
+  }
+  if (looksLikeRepoWorkFilePath(parts[0], parts[1])) {
+    throw new Error(
+      `Repo-work request from the button was invalid: "${repo}" looks like a file path, not a repo.`,
+    );
+  }
+  if (!task) {
+    throw new Error('Repo-work needs a task description — none was given.');
+  }
+  if (task.length > 2000) {
+    throw new Error('Repo-work task is too long — keep it under 2000 characters.');
+  }
+  let issueNumber: number | undefined;
+  if (v.issueNumber !== undefined && v.issueNumber !== null) {
+    if (typeof v.issueNumber !== 'number' || !Number.isInteger(v.issueNumber) || v.issueNumber <= 0) {
+      throw new Error('Repo-work request from the button was invalid: issueNumber must be a positive number.');
+    }
+    issueNumber = v.issueNumber;
+  }
+  return { repo: `${parts[0]}/${parts[1]}`, ...(issueNumber !== undefined ? { issueNumber } : {}), task };
+}
+
 /**
  * Parse a repo-work request out of a user prompt: an "owner/repo" slug
  * (bare, or inside a github.com URL) plus an optional issue number
@@ -178,6 +269,10 @@ export function parseRepoWorkRequest(
   let slugMatch: RegExpExecArray | null = null;
   for (const m of noUrls.matchAll(slugRe)) {
     if (REPO_WORK_OWNER_STOPWORDS.has(m[1].toLowerCase())) continue;
+    // A `word/word.ext` match is a file path, not a repo ("fix
+    // types/ecommerce.ts …" must not become repo "types/ecommerce.ts"):
+    // keep scanning for a later real slug instead of returning null.
+    if (looksLikeRepoWorkFilePath(m[1], stripTrailingRepoPunct(m[2]))) continue;
     slugMatch = m;
     break;
   }

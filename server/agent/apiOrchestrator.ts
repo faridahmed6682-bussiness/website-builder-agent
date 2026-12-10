@@ -22,6 +22,7 @@ import { ownerKeyForPairing, ownerMatches, isOwnerKey } from "./sessionOwnership
 // this file only wires the real step implementations + turn hook.
 import {
   parseRepoWorkRequest,
+  validateExplicitRepoWorkRequest,
   deriveRepoWorkBranch,
   isProtectedBranch,
   buildRepoWorkPrBody,
@@ -8513,6 +8514,14 @@ export interface OrchestratedChatRequest {
   turnId?: string;
   /** Server-internal: true when invoked automatically after a server restart. */
   resumeFromRestart?: boolean;
+  /** Explicit repo-work request from the Keys tab "Connect repo"
+   * button (Part A): { repo, issueNumber?, task } — structured
+   * params, NOT free-text prompt parsing. Set server-side from the
+   * chat body by parseOrchestratedChatRequest (server.ts); validated
+   * by validateExplicitRepoWorkRequest in the repo-work block below,
+   * which throws loudly on anything malformed. When present it wins
+   * over the free-text parse of the turn's message. */
+  repoWork?: { repo: string; issueNumber?: number; task: string };
 }
 
 export interface OrchestratedChatResponse {
@@ -9339,11 +9348,30 @@ export async function handleOrchestratedChat(
   // same prompt re-driven) or on an explicit "Continue": completed
   // phases are skipped, and the publish step is never re-run for a
   // 'pushed' / 'pr-opened' state.
-  const repoWorkParsed = parseRepoWorkRequest(initialLastMessage);
-  const repoWorkIsTrigger = !!repoWorkParsed
+  //
+  // Part A explicit entry point: the Keys tab "Connect repo" button
+  // sends structured req.repoWork ({ repo, issueNumber?, task }) with
+  // the turn. It is validated here (validateExplicitRepoWorkRequest)
+  // and, when present, it IS the request: the free-text parse of the
+  // message is never consulted, so the button never depends on prompt
+  // parsing. A malformed explicit request is captured, not thrown
+  // here — it becomes the turn's repo-work error inside the try
+  // below (error event + finishTurn), never an unhandled throw that
+  // would kill the turn without reporting.
+  let explicitRepoWork: ReturnType<typeof validateExplicitRepoWorkRequest> | null = null;
+  let explicitRepoWorkError: Error | null = null;
+  if (req.repoWork !== undefined) {
+    try {
+      explicitRepoWork = validateExplicitRepoWorkRequest(req.repoWork);
+    } catch (err: unknown) {
+      explicitRepoWorkError = err instanceof Error ? err : new Error(String(err));
+    }
+  }
+  const repoWorkParsed = explicitRepoWork ?? parseRepoWorkRequest(initialLastMessage);
+  const repoWorkIsTrigger = !!explicitRepoWork || !!explicitRepoWorkError || (!!repoWorkParsed
     && (repoWorkParsed.issueNumber !== undefined
       || /github\.com\//i.test(initialLastMessage)
-      || REPO_WORK_TRIGGER_RE.test(initialLastMessage));
+      || REPO_WORK_TRIGGER_RE.test(initialLastMessage)));
   const existingRepoWork = (repoWorkIsTrigger || req.resumeFromRestart)
     ? await loadRepoWorkCheckpoint(effectiveSessionId, req.pairingId ?? null)
     : null;
@@ -9362,6 +9390,9 @@ export async function handleOrchestratedChat(
     const targetIssue = resumeState ? resumeState.issueNumber : repoWorkParsed?.issueNumber;
     const targetTask = (resumeState?.task ?? repoWorkParsed?.task ?? '').trim();
     try {
+      // A malformed explicit (button) request fails the turn loudly
+      // here — inside the repo-work error path — never silently.
+      if (explicitRepoWorkError) throw explicitRepoWorkError;
       // Gate 1 — owner-only (isOwnerKey on the turn's owner key).
       if (!isOwnerKey(turnOwnerKey)) {
         throw new Error('Repo-work mode is owner-only — this browser is not the owner browser.');

@@ -1964,7 +1964,7 @@ export default function App() {
     };
   }, []);
 
-  const handleSend = async (overrideText?: string | React.MouseEvent, options?: { bypassCache?: boolean }) => {
+  const handleSend = async (overrideText?: string | React.MouseEvent, options?: { bypassCache?: boolean; repoWork?: { repo: string; issueNumber?: number; task: string } }) => {
     const textToSend = typeof overrideText === 'string' ? overrideText : input;
     const trimmed = (textToSend || '').trim();
     // While a live call runs, Send is Stop: it ends the call instead of
@@ -2121,6 +2121,9 @@ export default function App() {
           onLiveBrowser: handleLiveBrowser,
           liveTabs: liveBrowserTabs,
           activeLiveTabId: activeLiveBrowserTabId ?? undefined,
+          // Part A: explicit repo-work request from the "Connect repo"
+          // button — structured params, never free-text parsing.
+          repoWork: options?.repoWork,
         },
         callbacks.onFileModified,
         callbacks.onAskQuestion,
@@ -2149,6 +2152,25 @@ export default function App() {
           .finally(() => { setSpeakingMessageIndex((cur) => (cur === replyIndex ? null : cur)); });
       }
     }
+  };
+
+  /**
+   * Part A — "Connect repo" button (Keys → MCP Servers → GitHub):
+   * dispatch an EXPLICIT repo-work turn carrying structured
+   * { repo, issueNumber?, task } params — never free-text prompt
+   * parsing. The Keys modal closes so the run is visible in chat.
+   * The chat message itself is a plain label (no repo slug in it);
+   * the server runs the repo-work flow from the structured params
+   * and the usual gates still apply (owner-only, allow-list, never
+   * main/master, draft PR). The caller (McpConfigSection) adds the
+   * repo to the allow-list first when needed.
+   */
+  const handleStartRepoWork = (req: { repo: string; issueNumber?: number; task: string }) => {
+    setShowSecretsModal(false);
+    const label = req.issueNumber !== undefined
+      ? `Repo work on ${req.repo} (issue #${req.issueNumber}): ${req.task}`
+      : `Repo work on ${req.repo}: ${req.task}`;
+    void handleSend(label, { repoWork: req });
   };
 
   /**
@@ -2768,6 +2790,7 @@ export default function App() {
         <SecretsModal
           isOpen={showSecretsModal}
           onClose={() => { setShowSecretsModal(false); }}
+          onStartRepoWork={handleStartRepoWork}
           // R4 S05 L3: coding/general branch — the App header (and its
           // Settings button) is not mounted here, so the More button
           // goes first: the first fallback must be a mounted element.

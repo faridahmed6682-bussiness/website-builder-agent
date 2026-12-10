@@ -37,6 +37,7 @@ delete process.env.NEXUS_TURN_CHECKPOINTS_DIR;
 
 const {
   parseRepoWorkRequest,
+  validateExplicitRepoWorkRequest,
   deriveRepoWorkBranch,
   isProtectedBranch,
   buildRepoWorkPrBody,
@@ -48,6 +49,15 @@ const {
   runRepoWorkFlow,
 } = await import('../repoWork.ts');
 const { RESUME_STALENESS_MS } = await import('../turnState.ts');
+// Part A: the REAL publish module (mocked MCP executor only) for the
+// button-flow end-to-end check below, and the client preview helpers
+// for the parity checks.
+const { publishRepoWorkChange } = await import('../repoWorkPublish.ts');
+import type { RepoWorkPublishDeps } from '../repoWorkPublish.ts';
+import {
+  deriveRepoWorkBranchPreview,
+  buildRepoWorkPrTitlePreview,
+} from '../../../src/lib/repoWorkBranch.ts';
 
 const failures: string[] = [];
 let checks = 0;
@@ -651,6 +661,217 @@ try {
 
   await check('verify-summary: nothing skipped says passed', async () => {
     assert.strictEqual(summarizeRepoWorkVerify({ ok: true }), 'Build + tests passed.');
+  });
+
+  // -----------------------------------------------------------------------
+  // 8. Part A — explicit button entry point + client preview parity +
+  //     button-flow end-to-end (mocked MCP, TEST repo only)
+  // -----------------------------------------------------------------------
+  await check('explicit: valid request with issue passes through unchanged', async () => {
+    assert.deepStrictEqual(
+      validateExplicitRepoWorkRequest({ repo: 'owner/allowed-repo', issueNumber: 123, task: 'fix the login bug' }),
+      { repo: 'owner/allowed-repo', issueNumber: 123, task: 'fix the login bug' },
+    );
+  });
+
+  await check('explicit: task-only request (no issue) is valid', async () => {
+    assert.deepStrictEqual(
+      validateExplicitRepoWorkRequest({ repo: 'owner/repo', task: 'add a cart total' }),
+      { repo: 'owner/repo', task: 'add a cart total' },
+    );
+  });
+
+  await check('explicit: trims repo/task, drops a null issueNumber', async () => {
+    assert.deepStrictEqual(
+      validateExplicitRepoWorkRequest({ repo: '  owner/repo  ', issueNumber: null, task: '  fix it  ' }),
+      { repo: 'owner/repo', task: 'fix it' },
+    );
+  });
+
+  await check('explicit: file-path repo refused (same guard as the parser)', async () => {
+    assert.throws(
+      () => validateExplicitRepoWorkRequest({ repo: 'types/ecommerce.ts', task: 'add a cart total' }),
+      /looks like a file path/,
+    );
+  });
+
+  await check('explicit: malformed requests throw loudly, never silently become chat', async () => {
+    for (const bad of [
+      null,
+      'owner/repo',
+      {},
+      { repo: 'norepo', task: 'fix it' },
+      { repo: 'a/b/c', task: 'fix it' },
+      { repo: 'owner/repo', task: '' },
+      { repo: 'owner/repo', task: '   ' },
+      { repo: 'owner/repo', task: 'fix it', issueNumber: 0 },
+      { repo: 'owner/repo', task: 'fix it', issueNumber: -5 },
+      { repo: 'owner/repo', task: 'fix it', issueNumber: 1.5 },
+      { repo: 'owner/repo', task: 'fix it', issueNumber: '123' },
+    ]) {
+      assert.throws(() => validateExplicitRepoWorkRequest(bad), /invalid|needs a task/i, JSON.stringify(bad));
+    }
+  });
+
+  await check('preview: client branch derivation matches the server exactly', async () => {
+    const cases: Array<[string, number | undefined, string | undefined]> = [
+      ['owner/repo', 123, 'fix the login bug'],
+      ['owner/repo', undefined, 'fix the login bug'],
+      ['owner/repo', 45, ''],
+      ['owner/repo', undefined, undefined],
+      ['owner/repo', 7, 'café au lait — fix the résumé page'],
+      ['owner/repo', 9, 'a'.repeat(100)],
+      ['owner/repo', 1, 'Fix!!!   THE   thing???'],
+      ['owner/repo', 2, '日本語タスク'],
+    ];
+    for (const [repo, issue, task] of cases) {
+      assert.strictEqual(
+        deriveRepoWorkBranchPreview(repo, issue, task),
+        deriveRepoWorkBranch(repo, issue, task),
+        JSON.stringify([repo, issue, task]),
+      );
+    }
+  });
+
+  await check('preview: client PR title matches the server formula', async () => {
+    const cases: Array<[number | undefined, string | undefined]> = [
+      [123, 'fix the login bug'],
+      [undefined, 'fix the login bug'],
+      [45, ''],
+      [undefined, 'x'.repeat(200)],
+    ];
+    for (const [issue, task] of cases) {
+      const serverTitle = (issue !== undefined ? `Fix #${issue}: ${task ?? ''}` : (task ?? '')).slice(0, 120);
+      assert.strictEqual(buildRepoWorkPrTitlePreview(issue, task), serverTitle, JSON.stringify([issue, task]));
+    }
+  });
+
+  await check('wiring: orchestrator validates the explicit request before free-text parsing', async () => {
+    const orchestrator = await fs.readFile(path.join(ORIGINAL_CWD, 'server/agent/apiOrchestrator.ts'), 'utf8');
+    const explicitAt = orchestrator.indexOf('validateExplicitRepoWorkRequest(req.repoWork)');
+    const parseAt = orchestrator.indexOf('parseRepoWorkRequest(initialLastMessage)');
+    assert.ok(explicitAt !== -1, 'explicit validation call must exist');
+    assert.ok(parseAt !== -1, 'free-text parse must still exist as the fallback');
+    assert.ok(explicitAt < parseAt, 'explicit request must be validated before the free-text parse runs');
+    assert.ok(orchestrator.includes('explicitRepoWork ?? parseRepoWorkRequest'), 'explicit request must win over the parse');
+  });
+
+  await check('wiring: chat client sends repoWork with the turn; button dispatches it', async () => {
+    const gemini = await fs.readFile(path.join(ORIGINAL_CWD, 'src/lib/gemini.ts'), 'utf8');
+    assert.ok(gemini.includes('repoWork: options?.repoWork'), 'chat POST body must carry repoWork');
+    const section = await fs.readFile(path.join(ORIGINAL_CWD, 'src/components/McpConfigSection.tsx'), 'utf8');
+    assert.ok(section.includes('Connect repo & open draft PR'), 'button label must exist');
+    assert.ok(section.includes('onStartRepoWork({ repo,'), 'button must dispatch the structured request');
+    assert.ok(section.includes('deriveRepoWorkBranchPreview'), 'preview must show the derived branch before the click');
+    const modal = await fs.readFile(path.join(ORIGINAL_CWD, 'src/components/SecretsModal.tsx'), 'utf8');
+    assert.ok(modal.includes('onStartRepoWork={onStartRepoWork}'), 'modal must thread the handler into the section');
+    const app = await fs.readFile(path.join(ORIGINAL_CWD, 'src/App.tsx'), 'utf8');
+    assert.ok(app.includes('repoWork: options?.repoWork'), 'App must forward repoWork into the turn');
+    const serverEntry = await fs.readFile(path.join(ORIGINAL_CWD, 'server.ts'), 'utf8');
+    assert.ok(serverEntry.includes('repoWork: isRecord(body.repoWork)'), 'chat route must pass repoWork through');
+  });
+
+  await check('button-flow: explicit request -> flow -> draft PR, mocked MCP, TEST repo only', async () => {
+    // Regression test (1): the whole button path end to end — the
+    // explicit request the Keys tab sends, through runRepoWorkFlow
+    // with the REAL publish module, against a MOCKED GitHub MCP
+    // executor. No live GitHub, no real repo, never main: the push
+    // goes to repo-work/issue-123-fix-the-login-bug and the PR opens
+    // as a draft. A failure anywhere must surface as a failed phase,
+    // never as a partial push reported as success.
+    const explicit = validateExplicitRepoWorkRequest({
+      repo: 'owner/allowed-repo',
+      issueNumber: 123,
+      task: 'fix the login bug',
+    });
+    const branch = deriveRepoWorkBranch(explicit.repo, explicit.issueNumber, explicit.task);
+    assert.strictEqual(branch, 'repo-work/issue-123-fix-the-login-bug');
+    assert.strictEqual(isProtectedBranch(branch), false);
+
+    const mcpCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
+    const fakeExecute: NonNullable<RepoWorkPublishDeps['executeMcpTool']> = async (name, args) => {
+      mcpCalls.push({ name, args: args as Record<string, unknown> });
+      switch (name) {
+        case 'mcp_github_search_repositories':
+          return { content: JSON.stringify({ items: [{ full_name: 'owner/allowed-repo', default_branch: 'main' }] }) };
+        case 'mcp_github_create_branch':
+          return { content: JSON.stringify({ ref: `refs/heads/${branch}` }) };
+        case 'mcp_github_push_files':
+          return { content: JSON.stringify({ ref: `refs/heads/${branch}` }) };
+        case 'mcp_github_list_pull_requests':
+          return { content: JSON.stringify([]) };
+        case 'mcp_github_create_pull_request':
+          return { content: JSON.stringify({ number: 42, html_url: 'https://github.com/owner/allowed-repo/pull/42', head: { ref: branch }, base: { ref: 'main' }, state: 'open' }) };
+        default:
+          throw new Error(`unexpected MCP call: ${name}`);
+      }
+    };
+    const publishDeps: RepoWorkPublishDeps = {
+      resolveUid: async () => 'test-button-flow-uid',
+      resolveAllowedRepos: async () => ['owner/allowed-repo'],
+      executeMcpTool: fakeExecute,
+    };
+    const { calls, deps } = mockDeps({
+      publish: async (ctx) => {
+        calls.publish += 1;
+        const title = (ctx.issueNumber !== undefined ? `Fix #${ctx.issueNumber}: ${ctx.task}` : ctx.task).slice(0, 120);
+        return publishRepoWorkChange({
+          repo: ctx.repo,
+          branch: ctx.branch,
+          baseBranch: ctx.baseBranch,
+          files: [{ path: 'src/login.ts', content: 'export const x = 1;\n' }],
+          commitMessage: title,
+          prTitle: title,
+          prBody: buildRepoWorkPrBody({
+            sessionId: ctx.sessionId,
+            pairingId: ctx.pairingId,
+            repo: ctx.repo,
+            ...(ctx.issueNumber !== undefined ? { issueNumber: ctx.issueNumber } : {}),
+            task: ctx.task,
+            branch: ctx.branch,
+            baseBranch: ctx.baseBranch,
+            phase: 'tested',
+            filesChanged: [...ctx.filesChanged],
+            testSummary: ctx.testSummary,
+          }),
+          ...(ctx.issueNumber !== undefined ? { issueNumber: ctx.issueNumber } : {}),
+          pairingId: ctx.pairingId,
+          sessionId: ctx.sessionId,
+        }, publishDeps);
+      },
+    });
+    const result = await runRepoWorkFlow({
+      sessionId: 'sess_flow_button',
+      pairingId: 'aa'.repeat(16),
+      repo: explicit.repo,
+      ...(explicit.issueNumber !== undefined ? { issueNumber: explicit.issueNumber } : {}),
+      task: explicit.task,
+      branch,
+      baseBranch: 'main',
+      resumed: null,
+    }, deps);
+    assert.strictEqual(result.phase, 'done');
+    assert.strictEqual(result.prNumber, 42);
+    assert.strictEqual(result.prUrl, 'https://github.com/owner/allowed-repo/pull/42');
+    assert.deepStrictEqual(calls, { importRepo: 1, readIssue: 1, applyCodeChange: 1, verify: 1, publish: 1 });
+    // The MCP write sequence is exactly one branch + one push + one
+    // draft PR — no partial push, no duplicate PR, no repo creation.
+    assert.deepStrictEqual(mcpCalls.map((c) => c.name), [
+      'mcp_github_search_repositories',
+      'mcp_github_create_branch',
+      'mcp_github_push_files',
+      'mcp_github_list_pull_requests',
+      'mcp_github_create_pull_request',
+    ]);
+    const pushCall = mcpCalls.find((c) => c.name === 'mcp_github_push_files');
+    assert.strictEqual(pushCall?.args.branch, branch);
+    assert.notStrictEqual(pushCall?.args.branch, 'main', 'never pushes to main');
+    assert.notStrictEqual(pushCall?.args.branch, 'master', 'never pushes to master');
+    const prCall = mcpCalls.find((c) => c.name === 'mcp_github_create_pull_request');
+    assert.strictEqual(prCall?.args.draft, true, 'PR must open as a draft');
+    assert.strictEqual(prCall?.args.head, branch);
+    assert.strictEqual(prCall?.args.base, 'main');
+    assert.ok(!mcpCalls.some((c) => c.name.includes('create_repository')), 'create_repository is never called');
   });
 } finally {
   process.chdir(ORIGINAL_CWD);

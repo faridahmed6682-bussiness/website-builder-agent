@@ -80,6 +80,22 @@ enabled); writes do not, until configured:
   unaffected. `create_repository` is always refused — it names no
   existing repo, so it can never be allow-listed; create repos
   outside the agent.
+
+  **"Connect repo" (Keys → MCP Servers → GitHub).** Connecting a repo
+  is two things, and nothing else: the GitHub OAuth connection (the
+  agent acts as your GitHub account — "Connect GitHub" above the list)
+  plus an allow-list entry for that repo. There is no separate
+  "connected repo" server state — a repo is connected exactly when it
+  is in the allow-list. The **Connect repo & open draft PR** button
+  does both in one click: it adds the repo to the allow-list when
+  missing, then starts a repo-work run on it (clone → change → build
+  / tests → push to a new `repo-work/…` branch → **draft** pull
+  request, never to main/master). The button shows the repo, the
+  derived branch, and the PR title before anything runs, and the run
+  is dispatched with structured repo + task/issue params — not by
+  parsing a chat message. The usual gates still apply: owner-only,
+  allow-list re-checked at push time, `create_repository` always
+  refused.
 - **Supabase — read-only by default.** The server spawns with
   `--read-only` unless writes are explicitly enabled: per-user
   `writeEnabled` on the `mcp/supabase` doc (Keys → MCP Servers) or

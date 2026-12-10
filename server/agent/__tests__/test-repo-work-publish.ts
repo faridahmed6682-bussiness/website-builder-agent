@@ -251,6 +251,8 @@ await check('publish: push success + PR creation success, exact MCP arg shapes',
   });
 
   // create_pull_request: verified pinned-server shape (pulls.js:69-78).
+  // Part A: repo-work PRs open as DRAFTS by default (draft: true) — a
+  // repo-work PR is never ready for review until the owner looks at it.
   const pr = mock.calls[4].args as Record<string, unknown>;
   assert.deepStrictEqual(pr, {
     owner: 'faridahmed6682-bussiness',
@@ -259,6 +261,7 @@ await check('publish: push success + PR creation success, exact MCP arg shapes',
     body: 'Test PR body.',
     head: BRANCH,
     base: 'main',
+    draft: true,
   });
 
   // create_branch from the default branch (push_files cannot create one).
@@ -272,6 +275,17 @@ await check('publish: push success + PR creation success, exact MCP arg shapes',
     assert.strictEqual(ctx.googleSub, TEST_UID);
     assert.strictEqual(ctx.pairingId, TEST_PAIRING_ID);
   }
+});
+
+await check('publish: explicit draft:false opens a ready PR (override honored)', async () => {
+  const mock = mockMcp(happyScript());
+  const result = await publishRepoWorkChange(
+    { ...baseOpts(), draft: false },
+    depsWithMock(mock.executeMcpTool),
+  );
+  assert.deepStrictEqual(result, { branch: BRANCH, prNumber: 42, prUrl: PR_URL });
+  const pr = mock.calls[4].args as Record<string, unknown>;
+  assert.strictEqual(pr.draft, false);
 });
 
 await check('publish: default branch read via MCP wins over stale opts.baseBranch', async () => {

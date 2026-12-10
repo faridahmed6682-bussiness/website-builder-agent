@@ -156,6 +156,28 @@ try {
     assert.strictEqual(resumed?.phase, 'done');
   });
 
+  await check('resume: button-started draft-PR run resumed at pr-opened reports the draft PR, never re-opens', async () => {
+    // Part A: the button flow's checkpoint records the derived branch
+    // + the draft PR it opened. A resume ("Continue" / boot resume)
+    // must report that PR as-is — publish is never called again, so
+    // no second push and no second (non-draft) PR can appear.
+    const state = fullState({
+      sessionId: 'sess_resume_button_draft',
+      phase: 'pr-opened',
+      branch: 'repo-work/issue-123-fix-the-login-bug',
+      prNumber: 42,
+      prUrl: 'https://github.com/owner/allowed-repo/pull/42',
+    });
+    await saveRepoWorkCheckpoint(state);
+    const publish = countingPublish();
+    const resumed = await resumeRepoWork(state.sessionId, { publish: publish.fn });
+    assert.strictEqual(publish.calls(), 0, 'resume at pr-opened must not call publish');
+    assert.strictEqual(resumed?.phase, 'pr-opened');
+    assert.strictEqual(resumed?.branch, 'repo-work/issue-123-fix-the-login-bug');
+    assert.strictEqual(resumed?.prNumber, 42);
+    assert.strictEqual(resumed?.prUrl, 'https://github.com/owner/allowed-repo/pull/42');
+  });
+
   await check("resume: phase changed continues from that phase (next executed is 'tested')", async () => {
     const state = fullState({ sessionId: 'sess_resume_changed', phase: 'changed' });
     delete state.prNumber;

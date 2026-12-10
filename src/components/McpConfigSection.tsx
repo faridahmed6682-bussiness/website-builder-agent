@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { CheckCircle, AlertCircle, Loader2, ToggleLeft, ToggleRight, Github, Database, BookOpen, Brain, CreditCard, Bug, Search, Rocket } from 'lucide-react';
+import { deriveRepoWorkBranchPreview, buildRepoWorkPrTitlePreview, isValidRepoWorkButtonRequest } from '../lib/repoWorkBranch';
 
 // MCP servers section for the Keys tab (SecretsModal). One row per
 // server from GET /api/mcp/config: name, one-line description,
@@ -124,7 +125,13 @@ function serverIcon(id: string): React.ReactNode {
   return <Brain className="w-4 h-4 text-violet-400" />;
 }
 
-export const McpConfigSection: React.FC<{ signedIn: boolean }> = ({ signedIn }) => {
+export const McpConfigSection: React.FC<{
+  signedIn: boolean;
+  /** Part A — "Connect repo" button: dispatch an explicit repo-work
+   * turn carrying structured { repo, issueNumber?, task } params.
+   * Absent, the button is not offered. */
+  onStartRepoWork?: (req: { repo: string; issueNumber?: number; task: string }) => void;
+}> = ({ signedIn, onStartRepoWork }) => {
   const [servers, setServers] = useState<McpServerStatus[] | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -142,6 +149,12 @@ export const McpConfigSection: React.FC<{ signedIn: boolean }> = ({ signedIn }) 
   const [credentialDrafts, setCredentialDrafts] = useState<Record<string, Record<string, string>>>({});
   // H3 write controls — drafts, saved through the same POST route.
   const [githubReposDraft, setGithubReposDraft] = useState<string | null>(null);
+  // Part A "Connect repo" — repo + optional issue + task drafts for
+  // the one-click repo-work button below (GitHub block).
+  const [repoWorkRepo, setRepoWorkRepo] = useState('');
+  const [repoWorkIssue, setRepoWorkIssue] = useState('');
+  const [repoWorkTask, setRepoWorkTask] = useState('');
+  const [repoWorkBusy, setRepoWorkBusy] = useState(false);
   const [supabaseWriteDraft, setSupabaseWriteDraft] = useState<boolean | null>(null);
   const [stripeWriteDraft, setStripeWriteDraft] = useState<boolean | null>(null);
   const [railwayWriteDraft, setRailwayWriteDraft] = useState<boolean | null>(null);
@@ -272,6 +285,55 @@ export const McpConfigSection: React.FC<{ signedIn: boolean }> = ({ signedIn }) 
       setNotice(allowedRepos.length > 0
         ? `GitHub writes allowed for ${allowedRepos.length} repo(s).`
         : 'GitHub writes disabled — no repos allowed.');
+    }
+  };
+
+  /**
+   * Part A — "Connect repo & open draft PR": one click connects a repo
+   * and starts repo work on it. "Connect a repo" = the GitHub OAuth
+   * connection above + an allow-list entry for the repo — there is no
+   * separate "connected repo" server state. So: the repo is added to
+   * the allow-list first when missing (same POST as "Save repos"),
+   * then an EXPLICIT repo-work turn is dispatched carrying structured
+   * { repo, issueNumber?, task } params — never free-text prompt
+   * parsing. The server still enforces every gate (owner-only,
+   * allow-list re-check, never main/master) and opens the PR as a
+   * draft. The preview above the button shows exactly what will
+   * happen before anything runs.
+   */
+  const handleStartRepoWork = async (server: McpServerStatus) => {
+    if (!onStartRepoWork) return;
+    const repo = repoWorkRepo.trim();
+    const issueText = repoWorkIssue.trim();
+    const issueNumber = issueText === '' ? undefined : Number(issueText);
+    const task = repoWorkTask.trim();
+    if (githubConnected !== true) {
+      setError('Connect GitHub above first — repo work uses your GitHub account.');
+      return;
+    }
+    if (!isValidRepoWorkButtonRequest(repo, issueNumber, task)) {
+      setError('Enter a repo as owner/name and a task to work on (issue number is optional).');
+      return;
+    }
+    setRepoWorkBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      // Allow-list add first when the repo is not listed yet: the
+      // turn's owner + allow-list gates refuse unlisted repos.
+      const current = (githubReposDraft ?? (server.allowedRepos ?? []).join(', '))
+        .split(',').map((s) => s.trim()).filter(Boolean);
+      if (!current.some((r) => r.toLowerCase() === repo.toLowerCase())) {
+        const saved = await postConfig('github', { allowedRepos: [...current, repo] });
+        if (!saved) {
+          setError('Could not add the repo to the allow-list — repo work was not started.');
+          return;
+        }
+        setGithubReposDraft(null);
+      }
+      onStartRepoWork({ repo, ...(issueNumber !== undefined ? { issueNumber } : {}), task });
+    } finally {
+      setRepoWorkBusy(false);
     }
   };
 
@@ -418,6 +480,76 @@ export const McpConfigSection: React.FC<{ signedIn: boolean }> = ({ signedIn }) 
                         </button>
                       </div>
                     </div>
+                    {/* Part A — one-click repo-connect → draft PR. "Connect
+                        a repo" = the GitHub OAuth connection above + an
+                        allow-list entry: the button adds the repo to the
+                        list when missing, then dispatches an explicit
+                        repo-work turn (structured repo + task/issue, no
+                        prompt parsing). The preview shows exactly what
+                        will happen BEFORE anything runs: the repo, the
+                        derived branch, and the draft PR that will be
+                        opened. Nothing is pushed to main/master, ever. */}
+                    {onStartRepoWork && (
+                      <div className="pt-2 mt-1 border-t border-slate-800 space-y-2">
+                        <div className="text-[10px] text-slate-400">
+                          Connect a repo &amp; open a draft PR — the agent clones it, does the task, and opens a <span className="text-slate-200 font-semibold">draft</span> pull request.
+                        </div>
+                        <div className="flex gap-2">
+                          <input
+                            type="text"
+                            value={repoWorkRepo}
+                            onChange={(e) => { setRepoWorkRepo(e.target.value); }}
+                            placeholder="owner/repo"
+                            autoComplete="off"
+                            className="flex-1 min-w-0 bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-2 text-white font-mono text-xs focus:outline-none focus:border-indigo-500"
+                          />
+                          <input
+                            type="text"
+                            inputMode="numeric"
+                            value={repoWorkIssue}
+                            onChange={(e) => { setRepoWorkIssue(e.target.value.replace(/[^0-9]/g, '')); }}
+                            placeholder="Issue # (optional)"
+                            autoComplete="off"
+                            className="w-28 shrink-0 bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-2 text-white font-mono text-xs focus:outline-none focus:border-indigo-500"
+                          />
+                        </div>
+                        <input
+                          type="text"
+                          value={repoWorkTask}
+                          onChange={(e) => { setRepoWorkTask(e.target.value); }}
+                          placeholder="What should the agent do? e.g. fix the login bug"
+                          autoComplete="off"
+                          className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-2 text-white text-xs focus:outline-none focus:border-indigo-500"
+                        />
+                        {(() => {
+                          const issueNum = repoWorkIssue.trim() === '' ? undefined : Number(repoWorkIssue.trim());
+                          const valid = isValidRepoWorkButtonRequest(repoWorkRepo.trim(), issueNum, repoWorkTask.trim());
+                          if (!valid) return null;
+                          const branch = deriveRepoWorkBranchPreview(repoWorkRepo.trim(), issueNum, repoWorkTask.trim());
+                          const prTitle = buildRepoWorkPrTitlePreview(issueNum, repoWorkTask.trim());
+                          return (
+                            <div className="bg-slate-900/70 border border-slate-800 rounded-lg px-2.5 py-2 text-[11px] leading-relaxed text-slate-300 space-y-0.5">
+                              <div><span className="text-slate-500">Repo:</span> <span className="font-mono">{repoWorkRepo.trim()}</span></div>
+                              <div><span className="text-slate-500">Branch:</span> <span className="font-mono">{branch}</span> <span className="text-slate-500">(new branch, never main/master)</span></div>
+                              <div><span className="text-slate-500">Pull request:</span> <span className="font-mono">{prTitle}</span> <span className="text-slate-500">— draft, onto the repo&apos;s default branch</span></div>
+                            </div>
+                          );
+                        })()}
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => void handleStartRepoWork(server)}
+                            disabled={repoWorkBusy || savingId === 'github' || githubConnected !== true}
+                            className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-lg font-semibold cursor-pointer"
+                          >
+                            {repoWorkBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : 'Connect repo & open draft PR'}
+                          </button>
+                          {githubConnected !== true && (
+                            <span className="text-[10px] text-amber-300/90">Connect GitHub above first.</span>
+                          )}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
 

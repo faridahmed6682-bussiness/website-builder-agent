@@ -178,6 +178,8 @@ try {
     assert.strictEqual(prCall.args.head, 'repo-work/issue-123-fix-login-bug');
     assert.strictEqual(prCall.args.base, 'main');
     assert.ok(String(prCall.args.body).includes('Fixes #123'), String(prCall.args.body));
+    // Part A: repo-work PRs open as DRAFTS by default.
+    assert.strictEqual(prCall.args.draft, true);
   });
 
   await check('pr: duplicate PR returns the existing URL without a second create call', async () => {

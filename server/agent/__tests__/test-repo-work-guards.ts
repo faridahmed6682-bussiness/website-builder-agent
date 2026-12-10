@@ -26,6 +26,7 @@ import {
   deriveRepoWorkBranch,
   isProtectedBranch,
   buildRepoWorkPrBody,
+  looksLikeRepoWorkFilePath,
   type RepoWorkState,
 } from '../repoWork.ts';
 import { assertRepoWorkPublishAllowed, isValidGitBranchName, type RepoWorkPublishDeps } from '../repoWorkPublish.ts';
@@ -479,6 +480,52 @@ try {
       issueNumber: 9,
       task: 'see evil.com/foo/bar and fix the thing',
     });
+  });
+
+  // Part A misparse fix: a `word/word.ext` slug is a FILE PATH, not a
+  // repo — "fix types/ecommerce.ts add a cart total" must read null,
+  // never repo "types/ecommerce.ts" (verified live before the fix).
+  await check('parse: file-path slug "types/ecommerce.ts" is not a repo', async () => {
+    assert.strictEqual(parseRepoWorkRequest('fix types/ecommerce.ts add a cart total'), null);
+  });
+
+  await check('parse: file-path slugs across extensions are not repos', async () => {
+    for (const text of [
+      'fix src/components/App.tsx add a header',
+      'update server/agent/repoWork.ts add a guard',
+      'change config/settings.json add a flag',
+      'edit scripts/run-all-tests.mts add a case',
+      'fix lib/utils/helpers.py add a helper',
+      'open docs/MCP.md and fix the typo',
+    ]) {
+      assert.strictEqual(parseRepoWorkRequest(text), null, text);
+    }
+  });
+
+  await check('parse: multi-dot repo segment (a/b.c.d) is a file path, not a repo', async () => {
+    assert.strictEqual(parseRepoWorkRequest('fix a/b.c.d add the thing'), null);
+  });
+
+  await check('parse: earlier file-path slug ignored, later real repo wins', async () => {
+    assert.deepStrictEqual(parseRepoWorkRequest('fix types/ecommerce.ts in owner/repo add a cart total'), {
+      repo: 'owner/repo',
+      task: 'fix types/ecommerce.ts in add a cart total',
+    });
+  });
+
+  await check('parse: legit dotted repo name still parses (owner/my.repo)', async () => {
+    assert.deepStrictEqual(parseRepoWorkRequest('owner/my.repo fix the thing'), {
+      repo: 'owner/my.repo',
+      task: 'fix the thing',
+    });
+  });
+
+  await check('looksLikeRepoWorkFilePath: extension / second-dot rule, dotted repo allowed', async () => {
+    assert.strictEqual(looksLikeRepoWorkFilePath('types', 'ecommerce.ts'), true);
+    assert.strictEqual(looksLikeRepoWorkFilePath('a', 'b.c.d'), true);
+    assert.strictEqual(looksLikeRepoWorkFilePath('owner', 'my.repo'), false);
+    assert.strictEqual(looksLikeRepoWorkFilePath('owner', 'repo'), false);
+    assert.strictEqual(looksLikeRepoWorkFilePath('owner', 'website-builder-agent'), false);
   });
 
   await check('parse: issue #0 is not an issue (L2)', async () => {
