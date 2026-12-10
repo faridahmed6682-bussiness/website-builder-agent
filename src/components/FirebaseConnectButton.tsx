@@ -68,7 +68,16 @@ export const FirebaseConnectButton: React.FC = () => {
     setError(null);
     try {
       let payload: FirebaseConnectPayload | null = null;
-      const parsed: unknown = JSON.parse(text.trim());
+      // R2-P1-S25-L4: a malformed paste is the normal error path here —
+      // parse it on its own so the user gets a plain hint instead of
+      // the raw JSON.parse SyntaxError.
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(text.trim());
+      } catch {
+        setError('That doesn\'t look like valid JSON — paste the whole firebaseConfig object or google-services.json.');
+        return;
+      }
       if (isRecord(parsed) && (parsed.project_info || parsed.client)) payload = { googleServices: parsed };
       else payload = { config: parsed };
       const res = await fetch('/api/firebase/connect', {

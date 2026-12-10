@@ -21,14 +21,32 @@ const SUB_TABS: Array<{ id: SubTab; label: string; icon: React.ComponentType<{ c
 
 function CopyButton({ text, label }: { text: string; label?: string }) {
   const [copied, setCopied] = useState(false);
+  const [failed, setFailed] = useState(false);
   return (
     <button
-      onClick={() => { void navigator.clipboard.writeText(text); setCopied(true); setTimeout(() => { setCopied(false); }, 1500); }}
+      onClick={() => {
+        // R2-P1-S25-L6: "Copied" used to show before the clipboard write
+        // even landed — claim success only once it resolves, and say so
+        // when the write is rejected (or the API is unavailable).
+        if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+          setFailed(true);
+          setTimeout(() => { setFailed(false); }, 1500);
+          return;
+        }
+        void navigator.clipboard.writeText(text).then(() => {
+          setCopied(true);
+          setFailed(false);
+          setTimeout(() => { setCopied(false); }, 1500);
+        }).catch(() => {
+          setFailed(true);
+          setTimeout(() => { setFailed(false); }, 1500);
+        });
+      }}
       className="px-2 py-1 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 rounded-lg text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
       title={label || 'Copy'}
     >
       {copied ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
-      <span>{copied ? 'Copied' : 'Copy'}</span>
+      <span>{failed ? 'Failed' : copied ? 'Copied' : 'Copy'}</span>
     </button>
   );
 }
@@ -39,6 +57,11 @@ export const DesignTools: React.FC = () => {
   // --- Palette ---
   const [baseColor, setBaseColor] = useState('#6366f1');
   const palette = isValidHex(baseColor) ? generatePalette(normalizeHex(baseColor), 6) : [];
+  // R2-P1-S25-L6: the swatch copy gave no feedback either way — track
+  // the last copied hex (and a clipboard failure) so a tap says
+  // whether the hex actually landed.
+  const [copiedHex, setCopiedHex] = useState<string | null>(null);
+  const [paletteCopyFailed, setPaletteCopyFailed] = useState(false);
 
   // --- Favicon ---
   const [favLetter, setFavLetter] = useState('N');
@@ -193,13 +216,27 @@ export const DesignTools: React.FC = () => {
           </div>
           <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-2">
             {palette.map((c) => (
-              <button key={c} onClick={() => { void navigator.clipboard.writeText(c); }} className="rounded-xl overflow-hidden border border-slate-800 text-left cursor-pointer group" title={`${c} — click to copy`}>
+              <button key={c} onClick={() => {
+                if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+                  setPaletteCopyFailed(true);
+                  setTimeout(() => { setPaletteCopyFailed(false); }, 2000);
+                  return;
+                }
+                void navigator.clipboard.writeText(c).then(() => {
+                  setCopiedHex(c);
+                  setPaletteCopyFailed(false);
+                  setTimeout(() => { setCopiedHex((prev) => (prev === c ? null : prev)); }, 1500);
+                }).catch(() => {
+                  setPaletteCopyFailed(true);
+                  setTimeout(() => { setPaletteCopyFailed(false); }, 2000);
+                });
+              }} className="rounded-xl overflow-hidden border border-slate-800 text-left cursor-pointer group" title={`${c} — click to copy`}>
                 <div className="h-16 w-full" style={{ backgroundColor: c }} />
-                <div className="bg-slate-900 px-2 py-1.5 font-mono text-[11px] text-slate-200 group-hover:text-white">{c}</div>
+                <div className="bg-slate-900 px-2 py-1.5 font-mono text-[11px] text-slate-200 group-hover:text-white">{copiedHex === c ? 'Copied' : c}</div>
               </button>
             ))}
           </div>
-          <p className="text-slate-500 text-[11px]">Harmonious scheme: base, two analogous neighbours, complement, and light + dark shades. Click a swatch to copy its hex.</p>
+          <p className="text-slate-500 text-[11px]">{paletteCopyFailed ? <span className="text-rose-400">Copy failed — the browser blocked clipboard access.</span> : 'Harmonious scheme: base, two analogous neighbours, complement, and light + dark shades. Click a swatch to copy its hex.'}</p>
         </div>
       )}
 

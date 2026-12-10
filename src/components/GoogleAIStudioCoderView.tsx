@@ -58,6 +58,7 @@ import { TeamStatus, type AgentStatus } from './TeamStatus';
 import { LiveBrowserPanel, type LiveBrowserTabsUpdater } from './LiveBrowserPanel';
 import { SandpackPreview } from './SandpackPreview';
 import { ArtifactsExplorer } from './ArtifactsExplorer';
+import { parseJsonSafe } from './SecretsModal';
 import {
   getCheckpoint,
   saveCheckpoint,
@@ -742,7 +743,13 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
         `/api/projects/${encodeURIComponent(currentSessionId)}/versions/${encodeURIComponent(version.id)}/restore`,
         { method: 'POST' },
       );
-      const data: unknown = await res.json();
+      // R2-P1-S25-L10: a bare res.json() on Render's HTML wake-up page
+      // threw a raw SyntaxError into the notice. parseJsonSafe returns
+      // null for non-JSON, so say plainly the server is waking up.
+      // (SERVER_WAKING_MESSAGE is key-test wording — "press Test again"
+      // — so the restore path uses its own plain message instead.)
+      const data: unknown = await parseJsonSafe(res);
+      if (data === null) throw new Error('সার্ভার জেগে উঠছে — কয়েক সেকেন্ড পরে আবার চেষ্টা করুন');
       const body = isRecord(data) ? data : {};
       if (!res.ok || !asBoolean(body.success)) throw new Error(asString(body.error) || 'Restore failed.');
       // Preview remount: the iframe renders currentSessionHtml via
@@ -1504,6 +1511,11 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   };
 
   const handleDeleteHistoryEntry = async (entry: CheckpointHistoryEntry) => {
+    // R2-P1-S25-L11: a history entry is the only copy of that checkpoint
+    // snapshot — one tap on a small X used to delete it permanently with
+    // no confirm and no undo. Confirm first, as Dashboard.removeKey
+    // does for keys.
+    if (!window.confirm('Delete this checkpoint from history? This cannot be undone.')) return;
     await deleteCheckpointHistoryEntry(entry.key);
     setCheckpointHistory((prev) => prev.filter((e) => e.key !== entry.key));
   };
@@ -2063,9 +2075,24 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                           <div className="flex items-center gap-3">
                             <button
                               onClick={() => {
-                                void navigator.clipboard.writeText(m.parts[0]?.text || '');
-                                setCheckpointToast("✓ Copied to clipboard");
-                                setTimeout(() => { setCheckpointToast(null); }, 2000);
+                                // R2-P1-S25-L8: the toast used to claim
+                                // "✓ Copied to clipboard" while the write
+                                // was still pending — toast success only
+                                // once it resolves, failure on reject
+                                // (same pattern as handleCopyShareLink).
+                                const text = m.parts[0]?.text || '';
+                                if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+                                  setCheckpointToast('⚠ কপি করা যায়নি — ব্রাউজারের ক্লিপবোর্ড অনুমতি দিন');
+                                  setTimeout(() => { setCheckpointToast(null); }, 2000);
+                                  return;
+                                }
+                                void navigator.clipboard.writeText(text).then(() => {
+                                  setCheckpointToast('✓ Copied to clipboard');
+                                  setTimeout(() => { setCheckpointToast(null); }, 2000);
+                                }).catch(() => {
+                                  setCheckpointToast('⚠ কপি করা যায়নি — ব্রাউজারের ক্লিপবোর্ড অনুমতি দিন');
+                                  setTimeout(() => { setCheckpointToast(null); }, 2000);
+                                });
                               }}
                               className="p-1 hover:text-white transition-colors cursor-pointer"
                               title="Copy"

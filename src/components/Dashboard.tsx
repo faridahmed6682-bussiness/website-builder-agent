@@ -400,8 +400,10 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ provider: newProvider, key: newKey.trim() }),
       });
-      const d: unknown = await res.json();
-      if (!res.ok) throw new Error((isRecord(d) ? asString(d.error) : undefined) || 'Failed to add key');
+      // R2-P1-S25-M1: parse through loadJson() like load() does — a bare
+      // res.json() on Render's HTML wake-up page threw a raw SyntaxError
+      // before the !res.ok check ever ran.
+      await loadJson(res);
       setNewKey('');
       void load();
     } catch (e: unknown) { setError(errorMessage(e)); } finally { setLoading(false); }
@@ -502,6 +504,15 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
               };
             }
           }
+        } else {
+          // R2-P1-S25-L2: a 200 in any other shape used to leave every
+          // item "failed / যাচাই হচ্ছে…" — the placeholder says
+          // "verifying…" while the status says failed. Say plainly the
+          // reply was unexpected and point at the Keys list, where the
+          // real outcome is visible.
+          for (const item of batchItems) {
+            results[item.resultIdx] = { provider: item.provider, hint: item.hint, status: 'failed', message: 'সার্ভার অপ্রত্যাশিত উত্তর দিয়েছে — Keys তালিকায় দেখুন কী যোগ হয়েছে।' };
+          }
         }
       } catch (e: unknown) {
         const msg = errorMessage(e);
@@ -571,8 +582,24 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
   };
 
   const cancelJob = async (id: string) => {
-    await fetch(`/api/jobs/${id}/cancel`, { method: 'POST' });
-    void load();
+    // R2-P1-S25-L1: the POST result used to be ignored with no catch —
+    // a failed cancel was silent and a thrown fetch became an unhandled
+    // rejection at the `void cancelJob(...)` call sites. Mirror
+    // createJob: check the result and surface the failure.
+    try {
+      const res = await fetch(`/api/jobs/${id}/cancel`, { method: 'POST' });
+      const d: unknown = await parseJsonSafe(res);
+      if (!res.ok) {
+        throw new Error(
+          d === null
+            ? 'The server is waking up — the job was not cancelled. Please try again in a few seconds.'
+            : (isRecord(d) ? asString(d.error) : undefined) || 'Could not cancel the job — please try again.',
+        );
+      }
+      void load();
+    } catch (e: unknown) {
+      setError(errorMessage(e));
+    }
   };
 
   // Clone / remix a project (Step 14): server copies projects/<id>/ + the
@@ -624,6 +651,11 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
   // row has byAgent but no byAgentPc, the in/out split is marked
   // "detail trimmed" instead of being recomputed from the trimmed steps.
   type AgentRow = { in: number; out: number; tokens?: number; models: Set<string>; estimated: boolean; requests: number; trimmed?: boolean };
+  // R2-P1-S25-L3: the total a row renders — a trimmed row's total lives
+  // in `tokens` (in/out are 0), a split row renders in + out. Sorting
+  // the byAgent branches on in + out alone dropped a high-token
+  // trimmed agent to the bottom, contradicting the number shown.
+  const agentRowTotal = (a: AgentRow): number => (a.trimmed ? (a.tokens ?? (a.in + a.out)) : (a.in + a.out));
   const agentRowsForTurn = (turn: AgentUsageTurn): Array<[string, AgentRow]> => {
     if (turn.byAgent) {
       const map = new Map<string, AgentRow>();
@@ -646,7 +678,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
         if (s.estimated) a.estimated = true;
         map.set(s.agent, a);
       }
-      return [...map.entries()].sort((a, b) => (b[1].in + b[1].out) - (a[1].in + a[1].out));
+      return [...map.entries()].sort((a, b) => agentRowTotal(b[1]) - agentRowTotal(a[1]));
     }
     const map = new Map<string, AgentRow>();
     for (const s of turn.steps ?? []) {
@@ -686,7 +718,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
           if (s.estimated) a.estimated = true;
         }
       }
-      return [...map.entries()].sort((a, b) => (b[1].in + b[1].out) - (a[1].in + a[1].out));
+      return [...map.entries()].sort((a, b) => agentRowTotal(b[1]) - agentRowTotal(a[1]));
     }
     const map = new Map<string, AgentRow>();
     for (const t of usage.turns ?? []) {

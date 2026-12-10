@@ -8,6 +8,7 @@ import {
   AlertTriangle 
 } from 'lucide-react';
 import { useModalKeyboard } from '../lib/useModalKeyboard';
+import { parseJsonSafe } from './SecretsModal';
 
 interface LogsModalProps {
   isOpen: boolean;
@@ -101,7 +102,11 @@ export const LogsModal: React.FC<LogsModalProps> = ({ isOpen, onClose, onOpenSec
       // C-LOW-18: check res.ok BEFORE touching logs — a failed fetch must
       // never wipe the list to [] and masquerade as "no logs".
       if (!res.ok) throw new Error(`Logs request failed (HTTP ${String(res.status)})`);
-      const data: unknown = await res.json();
+      // R2-P1-S25-L13: a 200 HTML wake-up body used to throw a raw
+      // SyntaxError from res.json() into the error box. parseJsonSafe
+      // returns null for non-JSON, so say plainly the server is waking.
+      const data: unknown = await parseJsonSafe(res);
+      if (data === null) throw new Error('The server is waking up — please try again in a few seconds.');
       setLogs(toLogEntries(data));
       setFetchError(null);
     } catch (err: unknown) {

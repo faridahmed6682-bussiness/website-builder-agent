@@ -73,6 +73,13 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({ isOpen, onClos
 
   useEffect(() => {
     if (isOpen) {
+      // R2-P1-S25-L5: clear the previous session's user / repo / status
+      // on open — a failed status fetch must not leave the old
+      // "Authenticated @login" chip on screen as if current.
+      setUser(null);
+      setRepo('');
+      setStatusMessage(null);
+      setIsError(false);
       fetch('/api/github/status')
         .then((res): Promise<unknown> => res.json())
         .then(data => {
@@ -82,7 +89,10 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({ isOpen, onClos
             setRepo(asString(data.repo) || '');
           }
         })
-        .catch(() => {});
+        .catch(() => {
+          setIsError(true);
+          setStatusMessage('Could not check GitHub status — the previous sign-in may no longer be valid. Try again or reconnect.');
+        });
     }
   }, [isOpen]);
 

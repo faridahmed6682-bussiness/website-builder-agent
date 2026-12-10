@@ -728,9 +728,15 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
                   type="button"
                   onClick={() => {
                     const contentToCopy = artifactContent ?? currentSessionHtml ?? '';
-                    if (contentToCopy) void navigator.clipboard.writeText(contentToCopy);
-                    onCopyCode();
-                    setExportMenuOpen(false);
+                    if (!contentToCopy || !navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') return;
+                    // R2-P1-S25-L7: only flip to "Copied Code" once the
+                    // write lands — onCopyCode() is what sets copiedCode,
+                    // so a rejected write must not call it (and the menu
+                    // stays open for a retry).
+                    void navigator.clipboard.writeText(contentToCopy).then(() => {
+                      onCopyCode();
+                      setExportMenuOpen(false);
+                    }).catch(() => { /* no false "Copied" — the button stays honest */ });
                   }}
                   className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-xs text-slate-200 hover:bg-[#2c2f36] text-left cursor-pointer"
                 >
@@ -1086,8 +1092,14 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
                       type="button"
                       onClick={() => {
                         const contentToCopy = artifactContent ?? currentSessionHtml ?? '';
-                        if (contentToCopy) void navigator.clipboard.writeText(contentToCopy);
-                        onCopyCode();
+                        if (!contentToCopy || !navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') return;
+                        // R2-P1-S25-L7: only flip to the "Copied" check
+                        // once the write lands — onCopyCode() is what
+                        // sets copiedCode, so a rejected write must not
+                        // call it.
+                        void navigator.clipboard.writeText(contentToCopy).then(() => {
+                          onCopyCode();
+                        }).catch(() => { /* no false "Copied" — the button stays honest */ });
                       }}
                       className="p-1.5 bg-[#26282d] hover:bg-[#32343b] text-slate-200 rounded-md text-xs flex items-center gap-1 transition-colors cursor-pointer"
                       title="Copy file contents"

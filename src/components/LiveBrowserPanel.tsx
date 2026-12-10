@@ -1124,15 +1124,20 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     }
   }, [showNotice]);
 
-  const sendInput = useCallback(async (event: LiveInputEvent) => {
-    if (!activeTabId) return;
+  // R2-P1-S25-L9: returns whether the input landed, so an explicit
+  // user action (type) can keep the text on failure instead of eating
+  // it. Fire-and-forget callers ignore the boolean as before.
+  const sendInput = useCallback(async (event: LiveInputEvent): Promise<boolean> => {
+    if (!activeTabId) return false;
     try {
       await postLive('input', { sessionId: activeTabId, ...event });
       inputFailCountRef.current = 0;
       inputFailNoticedRef.current = false;
+      return true;
     } catch (err) {
       console.warn('Live browser input failed:', err);
       noteInputFailure();
+      return false;
     }
   }, [activeTabId, noteInputFailure]);
 
@@ -1396,8 +1401,16 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
 
   const handleType = async () => {
     if (!typeText || userInputLocked) return;
-    await sendInput({ type: 'type', text: typeText });
-    setTypeText('');
+    // R2-P1-S25-L9: sendInput used to swallow its own errors, so a
+    // single failed send silently ate the typed text and the notice
+    // only appeared after 3 consecutive failures. Clear only on
+    // success; on failure keep the text and say so right away.
+    const ok = await sendInput({ type: 'type', text: typeText });
+    if (ok) {
+      setTypeText('');
+    } else {
+      showNotice('Live browser input failed — take over to drive, or retry.');
+    }
   };
 
   // Enter on the page — e.g. advance Google sign-in after typing the

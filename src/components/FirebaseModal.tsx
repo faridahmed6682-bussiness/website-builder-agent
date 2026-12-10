@@ -39,6 +39,18 @@ export const FirebaseModal: React.FC<FirebaseModalProps> = ({ isOpen, onClose, s
 
   useEffect(() => {
     if (!isOpen) return;
+    // R2-P1-S25-M2: reset everything the previous session left on
+    // screen BEFORE the new fetches land — until B's rules arrive the
+    // modal showed A's rules as if they were B's, and on a failed fetch
+    // they stayed indefinitely with "Deploy Rules" enabled against B's
+    // session id (a cross-project rules overwrite). Clearing the
+    // resolved id too keeps the save button unusable until the new
+    // session is resolved.
+    setRules('');
+    setProjectId('');
+    setStatusMessage(null);
+    setIsError(false);
+    setResolvedSessionId(null);
     let cancelled = false;
     void (async () => {
       // M4: GET /api/firebase/status and /api/firebase/rules are scoped

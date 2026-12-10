@@ -141,7 +141,9 @@ export const GitHubConnectButton: React.FC = () => {
       setPat('');
       setOpen(false);
       const login = isRecord(data) && typeof data.login === 'string' ? data.login : '';
-      setNotice(`Connected as @${login}`);
+      // R2-P1-S25-L12: the server may omit the login — "Connected as @"
+      // reads as a broken connect. Fall back to a plain confirmation.
+      setNotice(login ? `Connected as @${login}` : 'GitHub connected.');
       void refresh();
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : 'Failed to connect');
