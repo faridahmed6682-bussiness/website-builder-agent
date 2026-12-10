@@ -48,7 +48,7 @@
 //   R3 N4 zero-padding icon-only buttons get a real hit area
 //   R3 N6 unpadded text controls get py-1 / py-1.5 height
 //   R3 N7 failed "Refresh Live Models" surfaces an error (no silent stale list)
-//   R4 N1 CoderView Checkpoint/Restore get py-1 (26px, like Copy/Redo)
+//   R4 N1 CoderView Checkpoint/Restore get py-1 (24px, like Copy/Redo)
 //   R4 N2 four more unpadded text controls + three error-bubble links get py-1/py-1.5
 //   R4 N3 SecretsModal per-key Test is py-1.5 (27px, was 23px)
 //   R4 N4 LiveBrowserPanel recent-address rows get py-1 (24.5px)
@@ -141,6 +141,51 @@ function tokenPx(src: string, re: RegExp, label: string): number {
   const m = src.match(re);
   assert.ok(m?.[1], `${label}: expected ${String(re)} in production source`);
   return spacingPx(Number(m[1]));
+}
+
+/**
+ * Extract the className string of an element matched out of production
+ * source. `re` must capture the class list. Throws when absent, so a
+ * production change fails loudly instead of silently keeping a stale
+ * literal. (M1, audit slice 29 round 2.)
+ */
+function classOf(src: string, re: RegExp, label: string): string {
+  const m = src.match(re);
+  assert.ok(m?.[1], `${label}: expected ${String(re)} in production source`);
+  return m[1];
+}
+
+/**
+ * Line-height (px) for the font-size token in a class list matched out
+ * of production source. Tailwind v4 (this repo's theme.css): `text-xs`
+ * (12px) pins its line-height to 1rem = 16px — NOT 12 x 1.5, which is
+ * the mistake the old R4 N1/N2 numbers made (18px). An arbitrary
+ * `text-[Npx]` sets font-size only, so it inherits the preflight 1.5
+ * leading: N x 1.5. (Same model as test-r5-frontend-fixes N2.)
+ */
+function fontLineHeightPx(classList: string, label: string): number {
+  if (/(?:^|\s)text-xs(?:\s|$)/.test(classList)) return 16;
+  const arb = classList.match(/text-\[(\d+)px\]/);
+  assert.ok(arb?.[1], `${label}: expected text-xs or text-[Npx] in ${JSON.stringify(classList)}`);
+  return Number(arb[1]) * 1.5;
+}
+
+/** Total vertical padding (px) for the py-N token in a class list matched out of production source. */
+function pyTotalPx(classList: string, label: string): number {
+  const m = classList.match(/(?:^|\s)py-([\d.]+)(?:\s|$)/);
+  assert.ok(m?.[1], `${label}: expected py-N in ${JSON.stringify(classList)}`);
+  return 2 * spacingPx(Number(m[1]));
+}
+
+/**
+ * Height (px) of a text control whose font size and padding both live
+ * in its own class list: line-height + vertical padding. For controls
+ * that inherit their font size from an ancestor, call
+ * fontLineHeightPx() on the ancestor's class list and pyTotalPx() on
+ * the control's own class list instead.
+ */
+function textControlHeightPx(classList: string, label: string): number {
+  return fontLineHeightPx(classList, label) + pyTotalPx(classList, label);
 }
 
 // --- C2: fallback input row (Image/Search modes) -------------------------
@@ -438,11 +483,56 @@ check('M69: Download All (ZIP) lives inside the Export menu', () => {
   mustContain(artifactsSrc, 'absolute right-0 top-full mt-1.5 w-52', 'Export menu right-anchored, 208px wide');
 });
 check('M69: header budget fits at 360px', () => {
-  // Code/History toggle ~172px + Refresh 26 + Export ~76 + 2x6 gaps
-  // = ~286px vs 336px available (360 - 2x12 px-3).
-  const fixedPx = 172 + 26 + 76 + 12;
-  assert.strictEqual(fixedPx, 286);
-  assert.ok(fits(fixedPx, 336, 0), `M69 budget must fit: ${String(fixedPx)} > 336`);
+  // M1 (audit slice 29, round 2): the old version asserted hand-written
+  // literals (172 + 26 + 76 + 12 = 286) against themselves — it could
+  // pass while production overflowed. Every input is now READ OUT OF
+  // ArtifactsExplorer source: header padding, toggle-button padding /
+  // gap / icon / labels, Refresh padding / icon, Export padding / gap /
+  // icon / label, and the inter-group gaps. Label width stays the
+  // documented ~6px/char text-xs short-label model (file header). The
+  // conditional History count badge ("· N") is excluded from the base
+  // budget and bounded separately below.
+  const headerStart = artifactsSrc.indexOf('h-11 border-b border-[#2a2b30] px-3');
+  const headerEnd = artifactsSrc.indexOf('{exportMenuOpen && (', headerStart);
+  assert.ok(headerStart > 0 && headerEnd > headerStart, 'Artifacts header block must exist');
+  const header = artifactsSrc.slice(headerStart, headerEnd);
+  const headerPadPx = tokenPx(header, /px-(\d+) sm:px-4/, 'header px');
+  const availablePx = 360 - 2 * headerPadPx;
+  assert.strictEqual(availablePx, 336);
+  // Code/History toggle: two buttons sharing one class (px-2.5,
+  // gap-1.5, w-3.5 icon, text-xs label) inside a p-0.5 container.
+  const toggleBtnClass = 'flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0';
+  assert.strictEqual(header.split(toggleBtnClass).length - 1, 2, 'expected Code + History toggle buttons sharing one class');
+  const toggleGapPx = tokenPx(header, /flex items-center gap-([\d.]+) px-[\d.]+ py-1 rounded-md text-xs/, 'toggle button gap');
+  const togglePadPx = tokenPx(header, /flex items-center gap-[\d.]+ px-([\d.]+) py-1 rounded-md text-xs/, 'toggle button px');
+  const toggleIconPx = tokenPx(header, /<Code2 className="w-([\d.]+) h-[\d.]+"/, 'Code icon width');
+  const codeLabel = header.match(/<span>(Code)<\/span>/)?.[1];
+  const historyLabel = header.match(/<span>(History)<\/span>/)?.[1];
+  assert.ok(codeLabel && historyLabel, 'toggle labels must exist in source');
+  const toggleBtnPx = 2 * togglePadPx + toggleIconPx + toggleGapPx;
+  const toggleContainerPx = 2 * tokenPx(header, /bg-\[#111214\] p-([\d.]+) rounded-lg/, 'toggle container padding');
+  const togglePx = 2 * toggleBtnPx + (codeLabel.length + historyLabel.length) * 6 + toggleContainerPx;
+  // Refresh: p-1.5 around a w-3.5 icon.
+  const refreshPadPx = tokenPx(header, /className="p-([\d.]+) text-slate-400 hover:text-white hover:bg-\[#26282d\] rounded-lg/, 'Refresh padding');
+  const refreshIconPx = tokenPx(header, /<RefreshCw className="w-([\d.]+) h-[\d.]+"/, 'Refresh icon width');
+  const refreshPx = 2 * refreshPadPx + refreshIconPx;
+  // Export: px-2.5 + gap-1.5 + "Export" label + w-3.5 chevron.
+  const exportGapPx = tokenPx(header, /inline-flex items-center gap-([\d.]+) px-[\d.]+ py-[\d.]+ rounded-lg text-xs/, 'Export gap');
+  const exportPadPx = tokenPx(header, /inline-flex items-center gap-[\d.]+ px-([\d.]+) py-[\d.]+ rounded-lg text-xs/, 'Export px');
+  const exportIconPx = tokenPx(header, /<ChevronDown className="w-([\d.]+) h-[\d.]+[^"]*"/, 'Export chevron width');
+  const exportLabel = header.match(/<span>(Export)<\/span>/)?.[1];
+  assert.ok(exportLabel, 'Export label must exist in source');
+  const exportPx = 2 * exportPadPx + exportGapPx + exportLabel.length * 6 + exportIconPx;
+  // Gaps: header justify-between gap-2 (left group <-> right group) +
+  // right-group gap-1.5 (Refresh <-> Export).
+  const headerGapPx = tokenPx(header, /justify-between gap-([\d.]+)/, 'header gap');
+  const rightGapPx = tokenPx(header, /flex items-center gap-([\d.]+) relative shrink-0/, 'right group gap');
+  const fixedPx = togglePx + refreshPx + exportPx + headerGapPx + rightGapPx;
+  assert.strictEqual(fixedPx, 266);
+  assert.ok(fits(fixedPx, availablePx, 0), `M69 budget must fit: ${String(fixedPx)} > 336`);
+  // Conditional History count badge ("· N", text-[11px]) adds at most
+  // one toggle gap plus 5 chars ("· 123") — the budget still fits then.
+  assert.ok(fits(fixedPx + toggleGapPx + 5 * 6, availablePx, 0), 'M69 budget must still fit with a 3-digit History count badge');
   // Negative control — pre-fix title ~273 + icon/gap 24 + button ~152
   // = ~449px vs 328px must fail.
   assert.ok(273 + 24 + 152 > 328, 'negative control: old header 449 vs 328 must NOT fit');
@@ -648,11 +738,43 @@ check('R3 N4: update-notice dismiss, clear-search and remove-image hit areas', (
 
 // --- R3 N6: unpadded text controls get height/padding ----------------------
 check('R3 N6: text controls are >= 24px tall (py-1 / py-1.5)', () => {
-  // text-xs line-height 16 + py-1 8 = 24; text-[11px] 16.5 + 8 = 24.5;
-  // text-[10px] 15 + py-1.5 12 = 27. Old: 16 / 16.5 / 15, all < 24.
-  assert.ok(16 + 8 >= 24, 'text-xs + py-1 must clear the floor');
-  assert.ok(16.5 + 8 >= 24, 'text-[11px] + py-1 must clear the floor');
-  assert.ok(15 + 12 >= 24, 'text-[10px] + py-1.5 must clear the floor');
+  // M1 (audit slice 29, round 2): the old version asserted literal
+  // arithmetic (16 + 8 >= 24 ...) against itself — it could pass while
+  // production missed the floor. Each control's py-N and font size are
+  // now READ OUT OF production source (text-xs pins a 16px line-height
+  // per Tailwind v4 theme; text-[Npx] inherits the preflight 1.5
+  // leading). The negative controls stay documented pre-fix constants
+  // (unpadded heights).
+  // Artifacts Refresh: text-xs + py-1 = 24.
+  const refreshClass = classOf(artifactsSrc, /className="(text-xs text-slate-400 hover:text-white flex items-center gap-1 cursor-pointer py-1)"/, 'Artifacts Refresh');
+  const refreshPx = textControlHeightPx(refreshClass, 'Artifacts Refresh');
+  assert.strictEqual(refreshPx, 24, 'text-xs + py-1 Refresh must be 24px');
+  assert.ok(refreshPx >= 24, 'text-xs + py-1 Refresh must clear the floor');
+  // Persona Done: text-[11px] + py-1 = 24.5.
+  const doneClass = classOf(coderSrc, /className="(text-\[11px\] text-slate-400 hover:text-white cursor-pointer py-1 px-1\.5)"/, 'Persona Done');
+  const donePx = textControlHeightPx(doneClass, 'Persona Done');
+  assert.strictEqual(donePx, 24.5, 'text-[11px] + py-1 Persona Done must be 24.5px');
+  assert.ok(donePx >= 24, 'text-[11px] + py-1 Persona Done must clear the floor');
+  // ToolsModal Copy: no own text size — it inherits text-[11px] from
+  // the output-console div; py-1 of its own. 16.5 + 8 = 24.5.
+  const consoleClass = classOf(toolsSrc, /className="(mt-4 rounded-xl bg-black\/60 border border-slate-800 p-3 font-mono text-\[11px\] relative)"/, 'ToolsModal output console');
+  const copyClass = classOf(toolsSrc, /className="(flex items-center gap-1 hover:text-slate-200 transition-colors cursor-pointer py-1)"/, 'ToolsModal Copy');
+  const consoleIdx = toolsSrc.indexOf('mt-4 rounded-xl bg-black/60 border border-slate-800 p-3 font-mono text-[11px] relative');
+  const copyIdx = toolsSrc.indexOf('flex items-center gap-1 hover:text-slate-200 transition-colors cursor-pointer py-1');
+  assert.ok(consoleIdx > 0 && copyIdx > consoleIdx, 'Copy button must sit inside the text-[11px] output console (it inherits the size)');
+  const copyPx = fontLineHeightPx(consoleClass, 'ToolsModal output console') + pyTotalPx(copyClass, 'ToolsModal Copy');
+  assert.strictEqual(copyPx, 24.5, 'inherited text-[11px] + py-1 Copy must be 24.5px');
+  assert.ok(copyPx >= 24, 'inherited text-[11px] + py-1 Copy must clear the floor');
+  // SecretsModal Refresh Live Models + Custom Model ID toggle:
+  // text-[10px] + py-1.5 = 27.
+  const liveModelsClass = classOf(secretsSrc, /className="(text-\[10px\] text-sky-400 hover:text-sky-300 flex items-center gap-1 cursor-pointer py-1\.5 px-1)"/, 'Refresh Live Models');
+  const liveModelsPx = textControlHeightPx(liveModelsClass, 'Refresh Live Models');
+  assert.strictEqual(liveModelsPx, 27, 'text-[10px] + py-1.5 Refresh Live Models must be 27px');
+  assert.ok(liveModelsPx >= 24, 'text-[10px] + py-1.5 Refresh Live Models must clear the floor');
+  const modelIdClass = classOf(secretsSrc, /className="(text-\[10px\] text-indigo-400 hover:text-indigo-300 underline cursor-pointer py-1\.5 px-1)"/, 'Custom Model ID toggle');
+  const modelIdPx = textControlHeightPx(modelIdClass, 'Custom Model ID toggle');
+  assert.strictEqual(modelIdPx, 27, 'text-[10px] + py-1.5 Custom Model ID toggle must be 27px');
+  assert.ok(modelIdPx >= 24, 'text-[10px] + py-1.5 Custom Model ID toggle must clear the floor');
   assert.ok(16 + 0 < 24, 'negative control: unpadded text-xs (16px) must miss the floor');
   assert.ok(16.5 + 0 < 24, 'negative control: unpadded text-[11px] (16.5px) must miss the floor');
   assert.ok(15 + 0 < 24, 'negative control: unpadded text-[10px] (15px) must miss the floor');
@@ -690,13 +812,24 @@ check('R3 N7: the error renders and the curated list is kept, never auto-switche
   assert.ok(!handler.slice(handler.indexOf('} catch {')).includes('setNewModel'), 'catch branch must never auto-switch the model');
 });
 
-// --- R4 N1: CoderView Checkpoint/Restore get py-1 (26px) ---------------
-check('R4 N1: Checkpoint + Restore are py-1 (26px, matching Copy/Redo)', () => {
-  // text-xs line-height 18 + py-1 8 = 26px; old unpadded 18px missed
-  // the floor by 6px while the row siblings Copy/Redo (p-1 + w-4)
-  // were exactly 24px.
-  assert.ok(18 + 8 >= 24, 'py-1 Checkpoint/Restore must clear the 24px floor');
-  assert.ok(18 + 0 < 24, 'negative control: unpadded 18px Checkpoint/Restore must miss the floor');
+// --- R4 N1: CoderView Checkpoint/Restore get py-1 (24px) ---------------
+check('R4 N1: Checkpoint + Restore are py-1 (24px, matching Copy/Redo)', () => {
+  // M1 (audit slice 29, round 2): the old version asserted literal
+  // arithmetic (18 + 8 >= 24) against itself — and the 18px was wrong
+  // besides: the buttons inherit text-xs from the action row, whose
+  // line-height Tailwind v4 pins to 1rem = 16px (not 12 x 1.5). The
+  // height is 16 + 8 = 24px — exactly the floor, matching the row
+  // siblings Copy/Redo (p-1 + w-4 = 24px). Both inputs are now READ
+  // OUT OF CoderView source.
+  const rowClass = classOf(coderSrc, /className="(pt-2 flex items-center justify-between text-xs text-slate-400 border-t border-slate-800\/40)"/, 'Checkpoint/Restore action row');
+  const btnClass = classOf(coderSrc, /className="(inline-flex items-center gap-1\.5 py-1 hover:text-white transition-colors cursor-pointer)"/, 'Checkpoint/Restore button');
+  const rowIdx = coderSrc.indexOf('pt-2 flex items-center justify-between text-xs text-slate-400 border-t border-slate-800/40');
+  const btnIdx = coderSrc.indexOf('inline-flex items-center gap-1.5 py-1 hover:text-white transition-colors cursor-pointer');
+  assert.ok(rowIdx > 0 && btnIdx > rowIdx, 'Checkpoint/Restore buttons must sit inside the text-xs action row (they inherit the size)');
+  const heightPx = fontLineHeightPx(rowClass, 'Checkpoint/Restore action row') + pyTotalPx(btnClass, 'Checkpoint/Restore button');
+  assert.strictEqual(heightPx, 24, 'py-1 Checkpoint/Restore must be 24px');
+  assert.ok(heightPx >= 24, 'py-1 Checkpoint/Restore must clear the 24px floor');
+  assert.ok(16 + 0 < 24, 'negative control: unpadded 16px Checkpoint/Restore must miss the floor');
   const hits = coderSrc.split('className="inline-flex items-center gap-1.5 py-1 hover:text-white transition-colors cursor-pointer"').length - 1;
   assert.strictEqual(hits, 2, `expected 2 padded Checkpoint/Restore buttons, got ${String(hits)}`);
   mustNotContain(coderSrc, 'className="inline-flex items-center gap-1.5 hover:text-white transition-colors cursor-pointer"', 'no unpadded Checkpoint/Restore may remain');
@@ -704,9 +837,37 @@ check('R4 N1: Checkpoint + Restore are py-1 (26px, matching Copy/Redo)', () => {
 
 // --- R4 N2: four more unpadded text controls + error-bubble links -------
 check('R4 N2: four unpadded text controls get py-1 (>= 24px)', () => {
-  // text-xs 16 + py-1 8 = 24; text-[11px] 16.5 + 8 = 24.5.
-  assert.ok(16 + 8 >= 24, 'text-xs + py-1 must clear the floor');
-  assert.ok(16.5 + 8 >= 24, 'text-[11px] + py-1 must clear the floor');
+  // M1 (audit slice 29, round 2): the old version asserted literal
+  // arithmetic (16 + 8 >= 24 ...) against itself. Each control's py-N
+  // and font size are now READ OUT OF production source (text-xs pins
+  // a 16px line-height per Tailwind v4 theme; text-[Npx] inherits the
+  // preflight 1.5 leading). The negative control stays a documented
+  // pre-fix constant (unpadded text-xs height).
+  // Dashboard "All jobs": text-xs + py-1 = 24.
+  const allJobsClass = classOf(dashboardSrc, /className="(text-xs text-sky-300 hover:text-sky-200 flex items-center gap-1 mb-3 py-1)"/, 'Dashboard "All jobs"');
+  const allJobsPx = textControlHeightPx(allJobsClass, 'Dashboard "All jobs"');
+  assert.strictEqual(allJobsPx, 24, 'text-xs + py-1 "All jobs" must be 24px');
+  assert.ok(allJobsPx >= 24, 'text-xs + py-1 "All jobs" must clear the floor');
+  // Dashboard queued-job Cancel: no own text size — it inherits
+  // text-xs from the job card; py-1 of its own. 16 + 8 = 24.
+  const cardClass = classOf(dashboardSrc, /className="(bg-slate-800 border border-slate-700 hover:border-slate-500 cursor-pointer rounded-xl px-3 py-2\.5 text-xs)"/, 'Dashboard job card');
+  const cancelClass = classOf(dashboardSrc, /className="(text-slate-400 hover:text-rose-400 mt-1 block py-1)"/, 'Dashboard job Cancel');
+  const cardIdx = dashboardSrc.indexOf('bg-slate-800 border border-slate-700 hover:border-slate-500 cursor-pointer rounded-xl px-3 py-2.5 text-xs');
+  const cancelIdx = dashboardSrc.indexOf('text-slate-400 hover:text-rose-400 mt-1 block py-1');
+  assert.ok(cardIdx > 0 && cancelIdx > cardIdx, 'job Cancel must sit inside the text-xs job card (it inherits the size)');
+  const cancelPx = fontLineHeightPx(cardClass, 'Dashboard job card') + pyTotalPx(cancelClass, 'Dashboard job Cancel');
+  assert.strictEqual(cancelPx, 24, 'inherited text-xs + py-1 job Cancel must be 24px');
+  assert.ok(cancelPx >= 24, 'inherited text-xs + py-1 job Cancel must clear the floor');
+  // FirebaseModal Deploy Rules: text-[11px] + py-1 = 24.5.
+  const deployRulesClass = classOf(firebaseModalSrc, /className="(text-amber-400 hover:text-amber-300 flex items-center gap-1 text-\[11px\] font-semibold py-1)"/, 'FirebaseModal Deploy Rules');
+  const deployRulesPx = textControlHeightPx(deployRulesClass, 'FirebaseModal Deploy Rules');
+  assert.strictEqual(deployRulesPx, 24.5, 'text-[11px] + py-1 Deploy Rules must be 24.5px');
+  assert.ok(deployRulesPx >= 24, 'text-[11px] + py-1 Deploy Rules must clear the floor');
+  // LogsModal keys link: text-[11px] + py-1 = 24.5.
+  const keysClass = classOf(logsSrc, /className="(flex items-center gap-1\.5 text-sky-400 hover:text-sky-300 font-semibold text-\[11px\] py-1)"/, 'LogsModal keys link');
+  const keysPx = textControlHeightPx(keysClass, 'LogsModal keys link');
+  assert.strictEqual(keysPx, 24.5, 'text-[11px] + py-1 keys link must be 24.5px');
+  assert.ok(keysPx >= 24, 'text-[11px] + py-1 keys link must clear the floor');
   assert.ok(16 + 0 < 24, 'negative control: unpadded text-xs (16px) must miss the floor');
   mustContain(dashboardSrc, 'className="text-xs text-sky-300 hover:text-sky-200 flex items-center gap-1 mb-3 py-1"', 'Dashboard "All jobs" back link');
   mustContain(dashboardSrc, 'className="text-slate-400 hover:text-rose-400 mt-1 block py-1"', 'Dashboard queued-job Cancel');
@@ -718,10 +879,24 @@ check('R4 N2: four unpadded text controls get py-1 (>= 24px)', () => {
   mustNotContain(logsSrc, 'className="flex items-center gap-1.5 text-sky-400 hover:text-sky-300 font-semibold text-[11px]"', 'no unpadded keys link may remain');
 });
 check('R4 N2: error-bubble links get py-1 / py-1.5 (the only way to clear the bubble)', () => {
-  // text-[11px] 16.5 + py-1 8 = 24.5; text-[10px] needs py-1.5:
-  // 15 + 12 = 27, while 15 + 8 = 23 would still miss the floor.
-  assert.ok(16.5 + 8 >= 24, 'text-[11px] + py-1 must clear the floor');
-  assert.ok(15 + 12 >= 24, 'text-[10px] + py-1.5 must clear the floor');
+  // M1 (audit slice 29, round 2): the old version asserted literal
+  // arithmetic against itself. Each link's py-N and font size are now
+  // READ OUT OF VoiceCall / VoiceInput source: text-[11px] + py-1 =
+  // 24.5; text-[10px] needs py-1.5: 15 + 12 = 27, while 15 + 8 = 23
+  // would still miss the floor. The 23px negative control stays a
+  // documented pre-fix constant.
+  const pushClass = classOf(voiceCallSrc, /className="(block mt-1\.5 text-rose-300 underline text-\[11px\] font-semibold py-1)"/, 'VoiceCall push-to-talk link');
+  const pushPx = textControlHeightPx(pushClass, 'VoiceCall push-to-talk link');
+  assert.strictEqual(pushPx, 24.5, 'text-[11px] + py-1 push-to-talk link must be 24.5px');
+  assert.ok(pushPx >= 24, 'text-[11px] + py-1 push-to-talk link must clear the floor');
+  const dismissCallClass = classOf(voiceCallSrc, /className="(block mt-1 text-rose-300 underline text-\[10px\] py-1\.5)"/, 'VoiceCall error-bubble Dismiss');
+  const dismissCallPx = textControlHeightPx(dismissCallClass, 'VoiceCall error-bubble Dismiss');
+  assert.strictEqual(dismissCallPx, 27, 'text-[10px] + py-1.5 VoiceCall Dismiss must be 27px');
+  assert.ok(dismissCallPx >= 24, 'text-[10px] + py-1.5 VoiceCall Dismiss must clear the floor');
+  const dismissInputClass = classOf(voiceSrc, /className="(block mt-1 text-rose-300 underline text-\[10px\] py-1\.5)"/, 'VoiceInput error-bubble Dismiss');
+  const dismissInputPx = textControlHeightPx(dismissInputClass, 'VoiceInput error-bubble Dismiss');
+  assert.strictEqual(dismissInputPx, 27, 'text-[10px] + py-1.5 VoiceInput Dismiss must be 27px');
+  assert.ok(dismissInputPx >= 24, 'text-[10px] + py-1.5 VoiceInput Dismiss must clear the floor');
   assert.ok(15 + 8 < 24, 'negative control: text-[10px] + py-1 (23px) must still miss the floor');
   mustContain(voiceCallSrc, 'className="block mt-1.5 text-rose-300 underline text-[11px] font-semibold py-1"', 'VoiceCall "Use push-to-talk instead"');
   mustContain(voiceCallSrc, 'className="block mt-1 text-rose-300 underline text-[10px] py-1.5"', 'VoiceCall error-bubble Dismiss');
@@ -733,10 +908,17 @@ check('R4 N2: error-bubble links get py-1 / py-1.5 (the only way to clear the bu
 
 // --- R4 N3: SecretsModal per-key Test is py-1.5 (27px, was 23px) --------
 check('R4 N3: per-key Test button is py-1.5 (27px, was 23px)', () => {
-  // text-[10px] line-height 15 + py-1.5 12 = 27px. R3 reported 24.5px
-  // using the text-[11px] line-height (16.5) by mistake; the real old
-  // height was 15 + 8 = 23px, 1px under the floor.
-  assert.ok(15 + 12 >= 24, 'py-1.5 + text-[10px] must clear the 24px floor');
+  // M1 (audit slice 29, round 2): the old version asserted literal
+  // arithmetic (15 + 12 >= 24) against itself. The inputs are now READ
+  // OUT OF SecretsModal source: text-[10px] line-height 15 + py-1.5
+  // 12 = 27px. R3 reported 24.5px using the text-[11px] line-height
+  // (16.5) by mistake; the real old height was 15 + 8 = 23px, 1px
+  // under the floor. The 23px negative control stays a documented
+  // pre-fix constant.
+  const testClass = classOf(secretsSrc, /className="(px-2\.5 py-1\.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-\[10px\] font-semibold cursor-pointer)"/, 'per-key Test button');
+  const testPx = textControlHeightPx(testClass, 'per-key Test button');
+  assert.strictEqual(testPx, 27, 'py-1.5 + text-[10px] Test button must be 27px');
+  assert.ok(testPx >= 24, 'py-1.5 + text-[10px] Test button must clear the 24px floor');
   assert.ok(15 + 8 < 24, 'negative control: old py-1 + text-[10px] (23px) must miss the floor');
   mustContain(secretsSrc, 'className="px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-[10px] font-semibold cursor-pointer"', 'per-key Test button');
   mustNotContain(secretsSrc, 'className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-[10px] font-semibold cursor-pointer"', 'no 23px Test button may remain');
@@ -744,10 +926,17 @@ check('R4 N3: per-key Test button is py-1.5 (27px, was 23px)', () => {
 
 // --- R4 N4: LiveBrowserPanel recent-address rows get py-1 (24.5px) ------
 check('R4 N4: recent-address rows are py-1 (24.5px, were 17px)', () => {
-  // text-[11px] line-height 16.5 + py-1 8 = 24.5px; old 17px rows sat
-  // 4px apart, so a missed tap landed on the WRONG address and
-  // navigated — a worse failure mode than a miss.
-  assert.ok(16.5 + 8 >= 24, 'py-1 recent-address row must clear the 24px floor');
+  // M1 (audit slice 29, round 2): the old version asserted literal
+  // arithmetic (16.5 + 8 >= 24) against itself. The inputs are now READ
+  // OUT OF LiveBrowserPanel source: text-[11px] line-height 16.5 +
+  // py-1 8 = 24.5px; old 17px rows sat 4px apart, so a missed tap
+  // landed on the WRONG address and navigated — a worse failure mode
+  // than a miss. The ~17px negative control stays a documented
+  // pre-fix constant.
+  const rowClass = classOf(browserSrc, /className="(block w-full text-left truncate text-\[11px\] text-indigo-300 hover:text-indigo-200 py-1)"/, 'recent-address row');
+  const rowPx = textControlHeightPx(rowClass, 'recent-address row');
+  assert.strictEqual(rowPx, 24.5, 'py-1 recent-address row must be 24.5px');
+  assert.ok(rowPx >= 24, 'py-1 recent-address row must clear the 24px floor');
   assert.ok(16.5 + 0 < 24, 'negative control: unpadded ~17px row must miss the floor');
   mustContain(browserSrc, 'className="block w-full text-left truncate text-[11px] text-indigo-300 hover:text-indigo-200 py-1"', 'recent-address row');
   mustNotContain(browserSrc, 'className="block w-full text-left truncate text-[11px] text-indigo-300 hover:text-indigo-200"', 'no unpadded recent-address row may remain');

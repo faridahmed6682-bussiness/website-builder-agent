@@ -1037,7 +1037,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                   The 5 s poll keeps both the list and the open detail live. */}
               {selectedJob ? (
                 <div>
-                  <button onClick={() => { setSelectedJobId(null); }} className="text-xs text-sky-300 hover:text-sky-200 flex items-center gap-1 mb-3 py-1">{/* R4 N2: py-1 (24px) — was unpadded 18px. */}
+                  <button onClick={() => { setSelectedJobId(null); }} className="text-xs text-sky-300 hover:text-sky-200 flex items-center gap-1 mb-3 py-1">{/* R4 N2: py-1 (24px) — was unpadded 16px. */}
                     <ArrowLeft className="w-3.5 h-3.5" /> All jobs
                   </button>
                   <div className="flex items-start justify-between gap-2 mb-3">
@@ -1200,7 +1200,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                         )}
                         {j.error && <p className="text-rose-400 mt-1">{j.error}</p>}
                         {j.status === 'queued' && (
-                          <button onClick={(e) => { e.stopPropagation(); void cancelJob(j.id); }} className="text-slate-400 hover:text-rose-400 mt-1 block py-1">{/* R4 N2: py-1 (24px) — was unpadded ~18px. */}Cancel</button>
+                          <button onClick={(e) => { e.stopPropagation(); void cancelJob(j.id); }} className="text-slate-400 hover:text-rose-400 mt-1 block py-1">{/* R4 N2: py-1 (24px) — was unpadded ~16px. */}Cancel</button>
                         )}
                       </div>
                     ))}

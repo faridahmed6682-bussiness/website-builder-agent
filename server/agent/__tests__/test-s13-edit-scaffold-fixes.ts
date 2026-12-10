@@ -23,14 +23,17 @@
 //   - L6: adding to a writer over a destroyed stream rejects promptly
 //     instead of hanging on 'drain' forever
 //   - L1: a rewrite with >100 matches lists every changed file
-//     (skipped when the ast-grep binary is absent)
+//     (skipped with accounting when the ast-grep binary is absent)
 
 import assert from 'node:assert';
+import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
+import { promisify } from 'node:util';
 import {
+  AST_GREP_BIN,
   isAstGrepAvailable,
   moveTsFile,
   renameSymbol,
@@ -40,8 +43,21 @@ import {
 import { ensureScaffold } from '../ensureScaffold.ts';
 import { StreamingZipWriter, ZIP_ENTRY_MAX_BYTES } from '../streamZip.ts';
 
+const execFilePromise = promisify(execFile);
+
 const failures: string[] = [];
 let checks = 0;
+
+// R2-P1-S29-L2: checks that SKIP (L1 when the ast-grep binary is
+// absent) are recorded here and printed in the summary — a PASS with
+// skips must not read as full coverage. (Same pattern as
+// test-mcp-sentry.ts.)
+const skipped: string[] = [];
+
+function skip(note: string): void {
+  skipped.push(note);
+  console.log(`  (SKIP: ${note})`);
+}
 async function check(name: string, fn: () => Promise<void>): Promise<void> {
   checks += 1;
   try {
@@ -284,7 +300,17 @@ await check('L6: adding to a writer over a destroyed stream rejects promptly', a
 // --- L1: >100 matches list every changed file (needs ast-grep) --------------
 await check('L1: rewrite with >100 matches lists every changed file', async () => {
   if (!(await isAstGrepAvailable())) {
-    console.log('    (skip: ast-grep binary not installed on this host)');
+    // R2-P1-S29-L2: the old version returned here with zero assertions,
+    // so the file reported PASS with the >100-match behaviour unverified
+    // on this host. The skip is honest ONLY when the binary is genuinely
+    // absent from PATH — a broken isAstGrepAvailable() that always
+    // returns false must fail instead. `which` is an independent PATH
+    // lookup, not a second call to the function under test.
+    await assert.rejects(
+      execFilePromise('which', [AST_GREP_BIN]),
+      'L1 skip is only honest when the ast-grep binary is absent from PATH',
+    );
+    skip('L1: rewrite with >100 matches lists every changed file (ast-grep binary not installed on this host)');
     return;
   }
   const base = await mkTmp();
@@ -306,6 +332,14 @@ await check('L1: rewrite with >100 matches lists every changed file', async () =
 if (failures.length > 0) {
   console.error(`s13-edit-scaffold-fixes: ${String(failures.length)}/${String(checks)} checks failed:`);
   for (const f of failures) console.error(`  - ${f}`);
+  if (skipped.length > 0) {
+    console.log(`${String(skipped.length)} skipped (not verified in this run — see SKIP lines above):`);
+    for (const note of skipped) console.log(`  - ${note}`);
+  }
   process.exit(1);
 }
 console.log(`s13-edit-scaffold-fixes: all ${String(checks)} checks passed`);
+if (skipped.length > 0) {
+  console.log(`${String(skipped.length)} skipped (not verified in this run — see SKIP lines above):`);
+  for (const note of skipped) console.log(`  - ${note}`);
+}

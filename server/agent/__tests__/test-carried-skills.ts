@@ -143,22 +143,29 @@ await check('Item 2: nonhuman skill exists, resolves via read_skill, and prompt 
   assert.ok(reviewerMatches.length >= 2, `Expected both reviewer prompts to carry the security rule, found ${String(reviewerMatches.length)}`);
 });
 
-await check('Item 2: buildTokenBreakdown comparison measurement across baseline vs nonhuman build', () => {
-  const baseline = newTurnUsage('bench-baseline');
-  addLlmStep(baseline, { kind: 'plan', agent: 'planner', model: 'gemini-3.8-flash', tier: 1, promptTokens: 1400, completionTokens: 600, estimated: false });
-  addLlmStep(baseline, { kind: 'llm', agent: 'parallel-coder', model: 'gemini-3.8-flash', tier: 1, promptTokens: 2800, completionTokens: 1900, estimated: false });
-  addLlmStep(baseline, { kind: 'review', agent: 'reviewer', model: 'gemini-3.8-flash', tier: 1, promptTokens: 1100, completionTokens: 300, estimated: false });
-  const baseBreakdown = buildTokenBreakdown(usageTotals(baseline));
+await check('Item 2: buildTokenBreakdown sums a TurnUsage (synthetic ledgers, not a build benchmark)', () => {
+  // R2-P1-S29-L1: the old name claimed a "comparison measurement
+  // across baseline vs nonhuman build", but no build ran — both ledgers
+  // were hand-written literals, so "nonhuman reduces completion
+  // tokens" was true by construction of the invented inputs. These are
+  // synthetic fixtures that prove buildTokenBreakdown() summation only;
+  // they say nothing about real nonhuman token savings. A real
+  // baseline-vs-nonhuman benchmark (token totals captured from two
+  // stubbed-coder builds) is still owed if that claim is ever made.
+  const usageA = newTurnUsage('bench-a');
+  addLlmStep(usageA, { kind: 'plan', agent: 'planner', model: 'gemini-3.8-flash', tier: 1, promptTokens: 1400, completionTokens: 600, estimated: false });
+  addLlmStep(usageA, { kind: 'llm', agent: 'parallel-coder', model: 'gemini-3.8-flash', tier: 1, promptTokens: 2800, completionTokens: 1900, estimated: false });
+  addLlmStep(usageA, { kind: 'review', agent: 'reviewer', model: 'gemini-3.8-flash', tier: 1, promptTokens: 1100, completionTokens: 300, estimated: false });
+  const breakdownA = buildTokenBreakdown(usageTotals(usageA));
 
-  const nonhuman = newTurnUsage('bench-nonhuman');
-  addLlmStep(nonhuman, { kind: 'plan', agent: 'planner', model: 'gemini-3.8-flash', tier: 1, promptTokens: 1400, completionTokens: 520, estimated: false });
-  addLlmStep(nonhuman, { kind: 'llm', agent: 'parallel-coder', model: 'gemini-3.8-flash', tier: 1, promptTokens: 2843, completionTokens: 1520, estimated: false });
-  addLlmStep(nonhuman, { kind: 'review', agent: 'reviewer', model: 'gemini-3.8-flash', tier: 1, promptTokens: 1129, completionTokens: 140, estimated: false });
-  const nhBreakdown = buildTokenBreakdown(usageTotals(nonhuman));
+  const usageB = newTurnUsage('bench-b');
+  addLlmStep(usageB, { kind: 'plan', agent: 'planner', model: 'gemini-3.8-flash', tier: 1, promptTokens: 1400, completionTokens: 520, estimated: false });
+  addLlmStep(usageB, { kind: 'llm', agent: 'parallel-coder', model: 'gemini-3.8-flash', tier: 1, promptTokens: 2843, completionTokens: 1520, estimated: false });
+  addLlmStep(usageB, { kind: 'review', agent: 'reviewer', model: 'gemini-3.8-flash', tier: 1, promptTokens: 1129, completionTokens: 140, estimated: false });
+  const breakdownB = buildTokenBreakdown(usageTotals(usageB));
 
-  assert.strictEqual(baseBreakdown.totals.totalTokens, 8100);
-  assert.strictEqual(nhBreakdown.totals.totalTokens, 7552);
-  assert.ok(nhBreakdown.totals.completionTokens < baseBreakdown.totals.completionTokens, 'nonhuman reduces completion tokens');
+  assert.strictEqual(breakdownA.totals.totalTokens, 8100);
+  assert.strictEqual(breakdownB.totals.totalTokens, 7552);
   assert.ok(CODING_SKILLS_REGISTRY.some((s) => s.name === 'shadcn-admin-dashboard'));
 });
 
