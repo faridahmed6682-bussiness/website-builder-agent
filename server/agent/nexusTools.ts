@@ -17,6 +17,7 @@ import crypto from 'crypto';
 import { Octokit } from 'octokit';
 import AdmZip from 'adm-zip';
 import { pushFilesToGitHub, resolveGitHubToken, sanitizeRepoPath } from './githubPush.ts';
+import { mintGitHubAppInstallationToken } from './githubAppToken.ts';
 import { runBrowseTask, runBrowseJob, getScreenshot, resumeBrowseJob, isWorkerConfigured, startLiveSession, liveAction, liveInput, getLiveFrame, getLiveSnapshot, getLiveHistory, isLiveRef, snapshotHasRef, isPoolFullError, isWorkerPausedError, liveFindText, livePageText, getLiveSessionCookies, adoptLiveSession, livePermissionLabel, liveReaderText, liveSetViewport, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, canAccessLiveSession } from './browserWorker.ts';
 import { translateLivePage, normalizeTranslateLang, TRANSLATE_TARGET_LANGS } from './liveTranslate.ts';
 import { searchWeb, formatSearchResults } from './webSearch.ts';
@@ -1461,15 +1462,50 @@ const IMPORT_MAX_FILES = 200;
 const IMPORT_MAX_FILE_BYTES = 200 * 1024;
 const IMPORT_MAX_TOTAL_BYTES = 10 * 1024 * 1024;
 
+/** Does a clone failure look like GitHub rejecting the credential (or
+ * the repo needing one)? `could not read Username` is git prompting
+ * for a username because the request was 401'd; a public repo never
+ * prompts when the request carries NO credential, so this shape means
+ * a bad credential was sent (dead stored/env token) or the repo is
+ * private and no usable credential was sent. */
+function isAuthCloneFailure(msg: string): boolean {
+  return /could not read Username|Authentication failed|401|403/i.test(msg);
+}
+
 async function execGithubImport(args: ToolArgs, pairingId?: string | null): Promise<ToolResult> {
   const repoUrl = toolString(args.repoUrl, '');
   let owner: string, repo: string;
   try { ({ owner, repo } = parseOwnerRepo(repoUrl)); } catch (err: unknown) { return { error: errMsg(err) }; }
   // S19 F2: the token lives here (outside the try) only so the catch can
   // scrub it out of any error text. It is NEVER put in a URL or argv.
+  // The minted App token is tracked separately so BOTH tokens can be
+  // scrubbed (they differ — the stored token is a PAT/OAuth token, the
+  // minted one an installation access token).
   let token = '';
+  let mintedToken = '';
+  let tokenSource: 'stored' | 'app' | 'none' = 'none';
   try {
     token = await resolveGitHubToken(undefined, pairingId ?? null).catch(() => '');
+    if (token) {
+      tokenSource = 'stored';
+    } else {
+      // Private-clone fix (live 2026-12-10 ~21:48): a pairing with no
+      // stored GitHub token used to clone bare, and a private repo then
+      // failed with git's username prompt (`could not read Username` —
+      // no terminal on Render). Fall back to a short-lived GitHub App
+      // installation token minted via the browser worker, scoped to the
+      // repos the Nexus Agent App is installed on. A mint failure is
+      // NOT fatal here: public repos still clone bare below, and a
+      // private repo then fails with the clear auth error in the catch
+      // instead of the raw git prompt failure.
+      try {
+        mintedToken = await mintGitHubAppInstallationToken(owner);
+        token = mintedToken;
+        tokenSource = 'app';
+      } catch (mintErr: unknown) {
+        console.warn(`[github-import] installation-token mint failed for ${owner}/${repo}: ${errMsg(mintErr).slice(0, 200)}`);
+      }
+    }
     const importId = `import_${repo}_${Date.now().toString(36)}`;
     // Clone-ownership (live 2026-12-06 ~04:17): the import used to
     // create projects/import_<repo>_<time>/ with NO ownership record,
@@ -1500,17 +1536,71 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
     // the argv shape stays `clone --depth 1 <url> <dest>` (the fake-git
     // ownership test relies on that order). The catch below scrubs the
     // token (and its base64 form) out of any error text as a backstop.
+    //
+    // Credential chain (live 2026-12-10 ~21:48, corrected diagnosis):
+    // a PUBLIC repo (N-Final) failed with git's username prompt, and a
+    // bare anonymous clone of it succeeds — so the clone was sending a
+    // BAD credential: GitHub 401s a bad credential even for a public
+    // repo, and git then prompts for a username. On an auth-looking
+    // failure the clone is retried down the chain — stored pairing
+    // token → minted GitHub App installation token → bare (no
+    // credential at all). A failed attempt's partial dest dir is
+    // removed before the next attempt (git refuses to clone into a
+    // non-empty dir). A non-auth failure throws immediately: retrying
+    // a network error with fewer credentials cannot help.
     const cloneUrl = `https://github.com/${owner}/${repo}.git`;
-    const authHeader = token ? `Basic ${Buffer.from(`x-access-token:${token}`).toString('base64')}` : '';
-    const cloneEnv = token
+    const cloneArgs = ['clone', '--depth', '1', cloneUrl, destDir];
+    const envForToken = (tok: string): NodeJS.ProcessEnv => (tok
       ? {
           ...process.env,
           GIT_CONFIG_COUNT: '1',
           GIT_CONFIG_KEY_0: 'http.https://github.com/.extraheader',
-          GIT_CONFIG_VALUE_0: `Authorization: ${authHeader}`,
+          GIT_CONFIG_VALUE_0: `Authorization: Basic ${Buffer.from(`x-access-token:${tok}`).toString('base64')}`,
         }
-      : process.env;
-    await execFilePromise('git', ['clone', '--depth', '1', cloneUrl, destDir], { timeout: 60000, env: cloneEnv });
+      : process.env);
+    let attemptToken = token;
+    let mintedAttempted = tokenSource === 'app';
+    let retriedBareAfterCredential = false;
+    for (;;) {
+      try {
+        await execFilePromise('git', cloneArgs, { timeout: 60000, env: envForToken(attemptToken) });
+        break;
+      } catch (cloneErr: unknown) {
+        if (!isAuthCloneFailure(errMsg(cloneErr))) throw cloneErr;
+        if (attemptToken !== '' && !mintedAttempted) {
+          // The stored token was rejected — try a minted App token
+          // before giving up on credentials (the App may be installed
+          // on this repo even though the stored token is dead).
+          mintedAttempted = true;
+          await fs.rm(destDir, { recursive: true, force: true }).catch(() => {});
+          try {
+            mintedToken = await mintGitHubAppInstallationToken(owner);
+          } catch (mintErr: unknown) {
+            console.warn(`[github-import] installation-token mint failed for ${owner}/${repo}: ${errMsg(mintErr).slice(0, 200)}`);
+            mintedToken = '';
+          }
+          if (mintedToken) {
+            token = mintedToken;
+            tokenSource = 'app';
+            attemptToken = mintedToken;
+            continue;
+          }
+          // Mint failed — fall through to the bare attempt below.
+        }
+        if (attemptToken !== '') {
+          // The credential was rejected and no better one exists (or
+          // the minted one was rejected too): retry with NO credential.
+          // A public repo clones fine bare; a private one fails again
+          // with an auth error, which the catch below turns into the
+          // clear private-repo error.
+          retriedBareAfterCredential = true;
+          await fs.rm(destDir, { recursive: true, force: true }).catch(() => {});
+          attemptToken = '';
+          continue;
+        }
+        throw cloneErr;
+      }
+    }
     // Remove .git so it's a working directory for the agent
     await fs.rm(path.join(destDir, '.git'), { recursive: true, force: true }).catch(() => {});
 
@@ -1556,15 +1646,28 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
 
     return {
       success: true,
-      message: `Successfully cloned and imported full repository ${owner}/${repo} (${String(importedCount)} files, ${String(Math.round(importedBytes / 1024))} KB total — within the 200-file / 200 KB-per-file / 10 MB limits) into ${path.relative(process.cwd(), destDir)}/. Ready for work.`,
+      message: `Successfully cloned and imported full repository ${owner}/${repo} (${String(importedCount)} files, ${String(Math.round(importedBytes / 1024))} KB total — within the 200-file / 200 KB-per-file / 10 MB limits) into ${path.relative(process.cwd(), destDir)}/. Ready for work.${retriedBareAfterCredential ? ' Note: the GitHub credential for this browser was rejected by GitHub, so this public repository was imported without credentials. If private repositories fail, reconnect GitHub in Keys or check the Nexus Agent GitHub App installation.' : ''}`,
     };
   } catch (err: unknown) {
-    // S19 F2 backstop: scrub the token (raw and base64 forms) out of any
-    // error text before it is returned as a tool result.
+    // S19 F2 backstop: scrub BOTH tokens (raw and base64 forms) out of
+    // any error text before it is returned as a tool result. The stored
+    // and minted tokens differ, so each is scrubbed in turn.
     const msg = errMsg(err);
-    const scrubbed = token
-      ? scrubSecret(scrubSecret(msg, token), Buffer.from(`x-access-token:${token}`).toString('base64'))
-      : msg;
+    const scrubbed = [token, mintedToken].reduce(
+      (acc, t) => (t ? scrubSecret(scrubSecret(acc, t), Buffer.from(`x-access-token:${t}`).toString('base64')) : acc),
+      msg,
+    );
+    // Private-clone fix: never surface git's raw credential-prompt
+    // failure (`fatal: could not read Username for 'https://github.com'`)
+    // — it reads as a broken tool, not as the real cause. An auth
+    // failure reaching here means the whole credential chain was
+    // exhausted (stored token → minted App token → bare): the repo is
+    // private (or does not exist) and no credential this browser has
+    // can read it. The bare retry already proved it is not a
+    // stale-credential problem — a public repo would have cloned bare.
+    if (isAuthCloneFailure(scrubbed)) {
+      return { error: `GitHub import failed for ${owner}/${repo}: this looks like a private repository, and GitHub is not connected for this browser — no stored GitHub token and no GitHub App installation token could be used. Connect GitHub (OAuth or a personal access token) in Keys, or make sure the Nexus Agent GitHub App is installed on ${owner}/${repo}, then try again.` };
+    }
     return { error: `Git clone import failed for ${owner}/${repo}: ${scrubbed}` };
   }
 }

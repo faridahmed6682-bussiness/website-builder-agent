@@ -633,7 +633,22 @@ export async function getGitHubTokenWithError(pairingId?: string | null): Promis
         console.error('[github-auth] GITHUB_TOKEN env token does not have the `repo` scope — refusing it for deploys. Replace it with a token that has repo scope.');
         return { token: null, error: null };
       }
-    } catch {
+    } catch (err: unknown) {
+      // Dead-token refusal (live 2026-12-10 ~21:48): a 401/403 DOES
+      // tell — the env token is expired or revoked. Returning it used
+      // to send a bad Authorization header on every clone/push, and
+      // GitHub 401s a bad credential even for PUBLIC repos, so even a
+      // public clone failed with git's username prompt. Refuse it
+      // instead: the caller falls back (mint / bare) or reports
+      // not-connected. Anything else (network unreachable, 5xx,
+      // timeout) still falls through — the token may be fine and
+      // GitHub unreachable. Same 401/403 discipline as
+      // getGitHubConnection below.
+      const status = (err as { status?: unknown })?.status;
+      if (status === 401 || status === 403) {
+        console.error(`[github-auth] GITHUB_TOKEN env token was rejected by GitHub (HTTP ${String(status)}) — it is expired or revoked. Replace it in the Render dashboard env vars.`);
+        return { token: null, error: `The GITHUB_TOKEN env token was rejected by GitHub (HTTP ${String(status)}) — it is expired or revoked. Replace it in the Render dashboard env vars.` };
+      }
       // Cannot tell — fall through and return the token.
     }
     return { token: { token: envToken, source: 'env' }, error: null };
