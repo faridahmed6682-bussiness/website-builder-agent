@@ -11,7 +11,7 @@ import { promisify } from 'util';
 const execFilePromise = promisify(execFile);
 import { fetchAllowlisted } from './ssrfFetch.ts';
 import fs from 'fs/promises';
-import { readFileSync, type Dirent } from 'fs';
+import { readFileSync, readdirSync, statSync, type Dirent } from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { Octokit } from 'octokit';
@@ -246,17 +246,29 @@ async function fetchText(url: string, timeoutMs = 20000): Promise<string> {
   }
 }
 
+/** R2-P1-S19-H1: is `candidate` inside `dir`? The old github_release
+ * check was a bare `startsWith(cwd)` with no trailing separator, so a
+ * sibling directory sharing the cwd prefix (cwd `/a/src` vs
+ * `/a/src-backup/secret.zip`) passed it. Require the exact dir or the
+ * dir plus a path separator. */
+export function isPathInsideDir(candidate: string, dir: string): boolean {
+  const root = path.resolve(dir);
+  const p = path.resolve(candidate);
+  return p === root || p.startsWith(root + path.sep);
+}
+
 export function parseOwnerRepo(input: string): { owner: string; repo: string } {
-  // R2-P1-S09 L1: anchored — accept exactly `owner/repo` or a
-  // github.com URL (optional scheme, optional www, optional trailing
-  // `.git` / `/`). Anything else — a look-alike host
-  // (github.com.evil.com), a non-GitHub host, extra path segments
-  // (owner/repo/tree/main, owner/repo/../../etc) — is rejected with
+  // R2-P1-S09 L1 + R2-P1-S19-L2 (merge-reconciled): anchored — accept
+  // exactly `owner/repo` or a github.com URL (optional scheme, optional
+  // www, optional trailing `.git` / `/`). Anything else — a look-alike
+  // host (github.com.evil.com), a non-GitHub host, extra path segments
+  // (owner/repo/tree/main), prose containing a pair — is rejected with
   // the plain-words error instead of silently parsing the wrong pair
-  // out of the middle of the string.
+  // out of the middle of the string. "." / ".." segments are rejected
+  // here instead of failing later inside git clone.
   const cleaned = input.trim().replace(/\/+$/, '').replace(/\.git$/, '');
-  const m = /^(?:https?:\/\/(?:www\.)?github\.com\/|github\.com\/)?([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/.exec(cleaned);
-  if (!m) throw new Error(`Could not parse owner/repo from "${input}". Use owner/repo or a GitHub URL.`);
+  const m = /^(?:https?:\/\/(?:www\.)?github\.com\/|(?:www\.)?github\.com\/)?([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/i.exec(cleaned);
+  if (!m || m[1] === '.' || m[1] === '..' || m[2] === '.' || m[2] === '..') throw new Error(`Could not parse owner/repo from "${input}". Use owner/repo or a GitHub URL.`);
   return { owner: m[1], repo: m[2] };
 }
 
@@ -813,20 +825,22 @@ export const nexusTools: FunctionDeclaration[] = [
   },
   {
     name: 'github_create_pr',
-    description: 'Create a GitHub pull request.',
+    description: 'Create a GitHub pull request. Draft by default (draft: true) — a draft never triggers CI or reviewer notifications until the owner marks it ready; pass draft: false to open it ready for review.',
     parameters: { type: Type.OBJECT, properties: {
       owner: S('Repo owner.'), repo: S('Repo name.'), title: S('PR title.'), body: S('PR body.'),
       head: S('Head branch (with the changes).'), base: S('Base branch (default main).'),
+      draft: B('Draft PR (default true).'),
     }, required: ['owner', 'repo', 'title', 'head'] },
   },
   {
     name: 'github_pull_request',
-    description: 'Pull requests — create a PR (so code goes through review instead of a direct push) or list open PRs. Bug-fix flow: after fixing a bug, open a PR from the fix branch, then check CI with github_actions before presenting the work as done.',
+    description: 'Pull requests — create a PR (so code goes through review instead of a direct push) or list open PRs. Bug-fix flow: after fixing a bug, open a PR from the fix branch, then check CI with github_actions before presenting the work as done. Created PRs are draft by default (draft: true); pass draft: false to open one ready for review.',
     parameters: { type: Type.OBJECT, properties: {
       action: S('"create" or "list" (default list).'),
       owner: S('Repo owner.'), repo: S('Repo name.'),
       title: S('PR title (create).'), body: S('PR body (create).'),
       head: S('Head branch with the changes (create).'), base: S('Base branch, default main (create).'),
+      draft: B('Draft PR (create; default true).'),
     }, required: ['owner', 'repo'] },
   },
   {
@@ -860,7 +874,7 @@ export const nexusTools: FunctionDeclaration[] = [
   },
   {
     name: 'github_import',
-    description: 'Import a public GitHub repo into the workspace: shallow-clones it with git (depth 1), up to 200 files / 200 KB each / 10 MB total (imports over the limits are refused and nothing is kept), into projects/import_<repo>_<time>/. Then inspect and work on it with the file tools. Works without a token for public repos; a connected token raises rate limits.',
+    description: 'Import a public GitHub repo into the workspace: shallow-clones it with git (depth 1), up to 200 files / 200 KB each / 10 MB total (the download is aborted if it passes 10 MB, and imports over the limits are refused and nothing is kept), into projects/import_<repo>_<time>/. Then inspect and work on it with the file tools. Works without a token for public repos; a connected token raises rate limits.',
     parameters: { type: Type.OBJECT, properties: {
       repoUrl: S('GitHub repo URL or owner/repo, e.g. https://github.com/facebook/react or tashfeenahmed/freellmapi.'),
     }, required: ['repoUrl'] },
@@ -1171,9 +1185,9 @@ export const nexusTools: FunctionDeclaration[] = [
   },
   {
     name: 'remind',
-    description: 'Reminders: add ("in 30 minutes :: message" or "at 18:30 :: message", Asia/Dhaka), list, or due (fired reminders to surface in chat). The server fires them while awake; on Render free the server sleeps when idle, so a reminder may fire late.',
+    description: 'Reminders: add ("in 30 minutes :: message" or "at 18:30 :: message", Asia/Dhaka), list, due (fired reminders to surface in chat), or clear (acknowledge fired reminders so due stops re-listing them). The server fires them while awake; on Render free the server sleeps when idle, so a reminder may fire late.',
     parameters: { type: Type.OBJECT, properties: {
-      action: S('add | list | due.'), input: S('For add: "in 30 minutes :: message" or "at 18:30 :: message".'),
+      action: S('add | list | due | clear.'), input: S('For add: "in 30 minutes :: message" or "at 18:30 :: message".'),
     }, required: ['action'] },
   },
   {
@@ -1307,9 +1321,42 @@ async function execGithubIssues(args: ToolArgs, kind: 'issues' | 'prs', pairingI
   }
 }
 
+/** R2-P1-S19-L5/M3: GitHub write tools used to send empty owner/repo/
+ * title/head straight to GitHub (raw 422) and to build an Octokit
+ * client with a token resolveGitHubToken throws for ("not connected"
+ * only surfaced as a raw error). Validate the required fields and the
+ * connected state first, with the same "GitHub is not connected"
+ * message execGithubRepos already uses. */
+function missingGithubField(args: ToolArgs, fields: string[]): string | null {
+  for (const f of fields) {
+    if (!toolString(args[f]).trim()) return f;
+  }
+  return null;
+}
+
+async function githubWriteToken(pairingId?: string | null): Promise<string> {
+  return resolveGitHubToken(undefined, pairingId ?? null).catch(() => '');
+}
+
+const GITHUB_NOT_CONNECTED = 'GitHub is not connected. Connect GitHub once in the UI or set GITHUB_TOKEN.';
+
+/** R2-P1-S19-M3: PRs are draft by default (repo-work policy in
+ * repoWorkPublish.ts: a repo-work PR is never ready for review until
+ * the owner looks at it). The model passes a real boolean for the
+ * boolean-typed `draft` param; a string "false" is honoured too. */
+function toolDraft(args: ToolArgs): boolean {
+  const d = args.draft;
+  if (d === undefined || d === null) return true;
+  if (typeof d === 'string') return d.trim().toLowerCase() !== 'false';
+  return Boolean(d);
+}
+
 async function execGithubCreateIssue(args: ToolArgs, pairingId?: string | null): Promise<ToolResult> {
   try {
-    const token = await resolveGitHubToken(undefined, pairingId ?? null);
+    const missing = missingGithubField(args, ['owner', 'repo', 'title']);
+    if (missing) return { error: `${missing} is required.` };
+    const token = await githubWriteToken(pairingId);
+    if (!token) return { error: GITHUB_NOT_CONNECTED };
     const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
     const { data } = await octokit.rest.issues.create({
       owner: toolString(args.owner), repo: toolString(args.repo),
@@ -1323,12 +1370,16 @@ async function execGithubCreateIssue(args: ToolArgs, pairingId?: string | null):
 
 async function execGithubCreatePr(args: ToolArgs, pairingId?: string | null): Promise<ToolResult> {
   try {
-    const token = await resolveGitHubToken(undefined, pairingId ?? null);
+    const missing = missingGithubField(args, ['owner', 'repo', 'title', 'head']);
+    if (missing) return { error: `${missing} is required.` };
+    const token = await githubWriteToken(pairingId);
+    if (!token) return { error: GITHUB_NOT_CONNECTED };
     const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
     const { data } = await octokit.rest.pulls.create({
       owner: toolString(args.owner), repo: toolString(args.repo),
       title: toolString(args.title), body: args.body ? toolString(args.body) : undefined,
       head: toolString(args.head), base: toolString(args.base, 'main'),
+      draft: toolDraft(args),
     });
     return { success: true, message: `Created pull request: ${data.html_url}` };
   } catch (err: unknown) {
@@ -1339,17 +1390,27 @@ async function execGithubCreatePr(args: ToolArgs, pairingId?: string | null): Pr
 async function execGithubPullRequest(args: ToolArgs, pairingId?: string | null): Promise<ToolResult> {
   try {
     const action = toolString(args.action, 'list');
-    const octokit = action === 'list' ? await githubClient(pairingId) : new Octokit({ auth: await resolveGitHubToken(undefined, pairingId ?? null), request: { timeout: 30_000 } });
+    // R2-P1-S19-M3: any action other than "create" used to fall through
+    // to a list — a typo like "creat" silently did the wrong operation
+    // and reported success-shaped output for it.
+    if (action !== 'create' && action !== 'list') return { error: `Unknown github_pull_request action "${action}" — use "create" or "list".` };
     const owner = toolString(args.owner);
     const repo = toolString(args.repo);
     if (action === 'create') {
+      const missing = missingGithubField(args, ['owner', 'repo', 'title', 'head']);
+      if (missing) return { error: `${missing} is required.` };
+      const token = await githubWriteToken(pairingId);
+      if (!token) return { error: GITHUB_NOT_CONNECTED };
+      const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
       const { data } = await octokit.rest.pulls.create({
         owner, repo,
         title: toolString(args.title), body: args.body ? toolString(args.body) : undefined,
         head: toolString(args.head), base: toolString(args.base, 'main'),
+        draft: toolDraft(args),
       });
       return { success: true, message: `Created pull request: ${data.html_url}` };
     }
+    const octokit = await githubClient(pairingId);
     const { data } = await octokit.rest.pulls.list({ owner, repo, state: 'open', per_page: 10 });
     if (!data.length) return { success: true, message: 'No open pull requests.' };
     return { success: true, message: data.map((p) => `• #${String(p.number)} ${p.title} (${p.head.ref} → ${p.base.ref})`).join('\n') };
@@ -1419,9 +1480,20 @@ async function execGithubRelease(args: ToolArgs, pairingId?: string | null): Pro
     let assetBuf: Buffer | null = null;
     let assetName = '';
     if (args.assetPath) {
-      const filePath = path.resolve(process.cwd(), toolString(args.assetPath));
-      if (!filePath.startsWith(path.resolve(process.cwd()))) return { error: 'assetPath must be inside the workspace.' };
-      assetBuf = await fs.readFile(filePath);
+      const workspaceRoot = path.resolve(process.cwd());
+      const filePath = path.resolve(workspaceRoot, toolString(args.assetPath));
+      // R2-P1-S19-H1: the old check was a bare startsWith(cwd) — a
+      // sibling directory sharing the cwd prefix passed it — and
+      // path.resolve does not resolve symlinks while fs.readFile follows
+      // them, so an in-workspace symlink (github_import clones preserve
+      // symlinks) could upload an arbitrary outside file to a public
+      // release. Require the trailing separator (isPathInsideDir) AND
+      // canonicalise with realpath before reading.
+      if (!isPathInsideDir(filePath, workspaceRoot)) return { error: 'assetPath must be inside the workspace.' };
+      let realPath = filePath;
+      try { realPath = await fs.realpath(filePath); } catch { /* missing file: fs.readFile below reports it */ }
+      if (!isPathInsideDir(realPath, workspaceRoot)) return { error: 'assetPath must be inside the workspace.' };
+      assetBuf = await fs.readFile(realPath);
       if (assetBuf.length > 100 * 1024 * 1024) return { error: 'Asset is too large (100 MB cap for uploads through this tool).' };
       assetName = toolString(args.assetName, path.basename(filePath));
     }
@@ -1437,12 +1509,24 @@ async function execGithubRelease(args: ToolArgs, pairingId?: string | null): Pro
       // (OpenAPI: application/octet-stream), but the endpoint needs the
       // raw bytes and fetch accepts a Buffer as the body — the cast only
       // bridges that typing gap; the value sent is unchanged.
-      const up = await octokit.rest.repos.uploadReleaseAsset({
-        owner, repo, release_id: rel.id,
-        name: assetName,
-        data: buf as unknown as string,
-        headers: { 'content-type': 'application/octet-stream', 'content-length': String(buf.length) },
-      });
+      let up;
+      try {
+        up = await octokit.rest.repos.uploadReleaseAsset({
+          owner, repo, release_id: rel.id,
+          name: assetName,
+          data: buf as unknown as string,
+          headers: { 'content-type': 'application/octet-stream', 'content-length': String(buf.length) },
+        });
+      } catch (uploadErr: unknown) {
+        // R2-P1-S19-M2 (F3 residual): a failed upload used to leave the
+        // just-published release behind, and a retry then failed on the
+        // duplicate tag. Roll the release back so a retry can succeed.
+        // The tag is left in place on purpose: deleteRelease does not
+        // remove it, a retry can reuse it, and deleting the ref could
+        // destroy a pre-existing tag the release was attached to.
+        await octokit.rest.repos.deleteRelease({ owner, repo, release_id: rel.id }).catch(() => {});
+        return { error: `Asset upload failed (${errMsg(uploadErr)}). The release was deleted so you can retry.` };
+      }
       assetMsg = ` Asset uploaded: ${up.data.browser_download_url || assetName}`;
     }
     return { success: true, message: `Release published: ${rel.html_url}${assetMsg}` };
@@ -1557,6 +1641,9 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
   let token = storedToken;
   let mintedToken = '';
   let tokenSource: 'stored' | 'app' | 'none' = 'none';
+  // R2-P1-S19-L1: destDir lives here too, so the catch can remove the
+  // partial checkout on ANY failure (see below).
+  let destDir = '';
   try {
     if (token) {
       tokenSource = 'stored';
@@ -1595,7 +1682,7 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
     // requesting browser can open its own import while any other
     // pairing is still refused.
     claimSession(importId, ownerKeyForPairing(pairingId ?? null));
-    const destDir = path.resolve(process.cwd(), 'projects', importId);
+    destDir = path.resolve(process.cwd(), 'projects', importId);
     await fs.mkdir(destDir, { recursive: true });
 
     // S19 F2: never embed the token in the clone URL or argv — Node's
@@ -1634,44 +1721,85 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
     let mintedAttempted = tokenSource === 'app';
     let retriedBareAfterCredential = false;
     for (;;) {
+      // R2-P1-S19-M1: the F4 limits were enforced only AFTER the full
+      // clone downloaded — a multi-GB repo filled the (512 MB, ephemeral)
+      // disk before the walk below ever ran. Bound the download itself:
+      // poll destDir while git runs and abort the clone the moment it
+      // passes the 10 MB total limit. The walk counts everything under
+      // destDir INCLUDING .git (the pack lands there before checkout, so
+      // skipping it would miss the disk-fill itself); the post-clone walk
+      // below stays as the backstop for the final tree. The watchdog
+      // wraps EVERY credential-chain attempt, and a limit abort returns
+      // immediately — size is not an auth failure, so retrying down the
+      // chain cannot help.
+      const abortCtl = new AbortController();
+      let cloneAbortedForLimit = false;
+      let cloneDone = false;
+      const sizeWatch = setInterval(() => {
+        if (cloneDone) return;
+        try {
+          let total = 0;
+          const du = (dir: string): boolean => {
+            let entries;
+            try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return false; }
+            for (const e of entries) {
+              const abs = path.join(dir, e.name);
+              if (e.isDirectory()) { if (du(abs)) return true; }
+              else {
+                try { total += statSync(abs).size; } catch { /* unreadable file: ignore, the walk below counts it */ }
+                if (total > IMPORT_MAX_TOTAL_BYTES) return true;
+              }
+            }
+            return false;
+          };
+          if (du(destDir)) {
+            cloneAbortedForLimit = true;
+            abortCtl.abort();
+          }
+        } catch { /* the watchdog must never break the clone */ }
+      }, 250);
+      let cloneError: unknown = null;
       try {
-        await execFilePromise('git', cloneArgs, { timeout: 60000, env: envForToken(attemptToken) });
-        break;
-      } catch (cloneErr: unknown) {
-        if (!isAuthCloneFailure(errMsg(cloneErr))) throw cloneErr;
-        if (attemptToken !== '' && !mintedAttempted) {
-          // The stored token was rejected — try a minted App token
-          // before giving up on credentials (the App may be installed
-          // on this repo even though the stored token is dead).
-          mintedAttempted = true;
-          await fs.rm(destDir, { recursive: true, force: true }).catch(() => {});
-          try {
-            mintedToken = await mintGitHubAppInstallationToken(owner);
-          } catch (mintErr: unknown) {
-            console.warn(`[github-import] installation-token mint failed for ${owner}/${repo}: ${errMsg(mintErr).slice(0, 200)}`);
-            mintedToken = '';
-          }
-          if (mintedToken) {
-            token = mintedToken;
-            tokenSource = 'app';
-            attemptToken = mintedToken;
-            continue;
-          }
-          // Mint failed — fall through to the bare attempt below.
+        await execFilePromise('git', cloneArgs, { timeout: 60000, env: envForToken(attemptToken), signal: abortCtl.signal });
+      } catch (err: unknown) { cloneError = err; } finally { cloneDone = true; clearInterval(sizeWatch); }
+      if (!cloneError) break;
+      if (cloneAbortedForLimit) {
+        await fs.rm(destDir, { recursive: true, force: true }).catch(() => {});
+        return { error: `GitHub import refused: ${owner}/${repo} is over the 10 MB total limit during download (200 files / 200 KB each / 10 MB total). Nothing was kept.` };
+      }
+      if (!isAuthCloneFailure(errMsg(cloneError))) throw cloneError;
+      if (attemptToken !== '' && !mintedAttempted) {
+        // The stored token was rejected — try a minted App token
+        // before giving up on credentials (the App may be installed
+        // on this repo even though the stored token is dead).
+        mintedAttempted = true;
+        await fs.rm(destDir, { recursive: true, force: true }).catch(() => {});
+        try {
+          mintedToken = await mintGitHubAppInstallationToken(owner);
+        } catch (mintErr: unknown) {
+          console.warn(`[github-import] installation-token mint failed for ${owner}/${repo}: ${errMsg(mintErr).slice(0, 200)}`);
+          mintedToken = '';
         }
-        if (attemptToken !== '') {
-          // The credential was rejected and no better one exists (or
-          // the minted one was rejected too): retry with NO credential.
-          // A public repo clones fine bare; a private one fails again
-          // with an auth error, which the catch below turns into the
-          // clear private-repo error.
-          retriedBareAfterCredential = true;
-          await fs.rm(destDir, { recursive: true, force: true }).catch(() => {});
-          attemptToken = '';
+        if (mintedToken) {
+          token = mintedToken;
+          tokenSource = 'app';
+          attemptToken = mintedToken;
           continue;
         }
-        throw cloneErr;
+        // Mint failed — fall through to the bare attempt below.
       }
+      if (attemptToken !== '') {
+        // The credential was rejected and no better one exists (or
+        // the minted one was rejected too): retry with NO credential.
+        // A public repo clones fine bare; a private one fails again
+        // with an auth error, which the catch below turns into the
+        // clear private-repo error.
+        retriedBareAfterCredential = true;
+        await fs.rm(destDir, { recursive: true, force: true }).catch(() => {});
+        attemptToken = '';
+        continue;
+      }
+      throw cloneError;
     }
     // Remove .git so it's a working directory for the agent
     await fs.rm(path.join(destDir, '.git'), { recursive: true, force: true }).catch(() => {});
@@ -1713,7 +1841,10 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
     // denied" on the next step and drift off to an unrelated
     // checkpoint's pending work.
     if (!ensureSessionAccess(importId, pairingId ?? null)) {
-      return { error: `Import cloned into projects/${importId}/ but this browser cannot open it (ownership check failed for this pairing). The files are on disk; ask the owner browser to open projects/${importId}/.` };
+      // R2-P1-S19-L1: same cleanup as the limit-breach path — a failed
+      // import must not litter projects/ with a partial checkout.
+      await fs.rm(destDir, { recursive: true, force: true }).catch(() => {});
+      return { error: `Import into projects/${importId}/ could not be opened by this browser (ownership check failed for this pairing). The partial import was removed; ask the owner browser to retry the import.` };
     }
 
     // R2-P1-S09 L2: bound the accumulated import dirs after every
@@ -1726,6 +1857,13 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
       message: `Successfully cloned and imported full repository ${owner}/${repo} (${String(importedCount)} files, ${String(Math.round(importedBytes / 1024))} KB total — within the 200-file / 200 KB-per-file / 10 MB limits) into ${path.relative(process.cwd(), destDir)}/. Ready for work.${retriedBareAfterCredential ? ' Note: the GitHub credential for this browser was rejected by GitHub, so this public repository was imported without credentials. If private repositories fail, reconnect GitHub in Keys or check the Nexus Agent GitHub App installation.' : ''}`,
     };
   } catch (err: unknown) {
+    // R2-P1-S19-L1: the old catch returned the scrubbed error but never
+    // removed destDir — a failed clone (private repo, wrong name,
+    // network failure, missing git) left a partial checkout including
+    // its .git plus a claimed session pointing at partial data, and
+    // repeated failures littered projects/ on a small ephemeral disk.
+    // Remove the partial checkout, matching the limit-breach path.
+    if (destDir) await fs.rm(destDir, { recursive: true, force: true }).catch(() => {});
     // S19 F2 backstop: scrub ALL THREE tokens (raw and base64 forms)
     // out of any error text before it is returned as a tool result.
     // The stored and minted tokens differ, so each is scrubbed in turn;
@@ -3279,7 +3417,18 @@ async function execRemind(args: ToolArgs): Promise<ToolResult> {
     if (!due.length) return { success: true, message: 'No fired reminders to surface.' };
     return { success: true, message: due.map((r) => `• ${r.dueAt} — ${r.message}`).join('\n') };
   }
-  return { error: 'remind action must be add | list | due.' };
+  if (action === 'clear' || action === 'ack') {
+    // R2-P1-S19-L4: fired reminders were never cleared or acknowledged,
+    // so every later `remind due` re-listed every reminder that had ever
+    // fired. Clear acknowledges them: the fired entries are removed.
+    const fired = store.reminders.filter((r) => r.fired);
+    if (!fired.length) return { success: true, message: 'No fired reminders to clear.' };
+    const firedIds = new Set(fired.map((r) => r.id));
+    store.reminders = store.reminders.filter((r) => !firedIds.has(r.id));
+    saveStoreSoon();
+    return { success: true, message: `Cleared ${String(fired.length)} fired reminder${fired.length === 1 ? '' : 's'}.` };
+  }
+  return { error: 'remind action must be add | list | due | clear.' };
 }
 
 async function execGoals(args: ToolArgs): Promise<ToolResult> {

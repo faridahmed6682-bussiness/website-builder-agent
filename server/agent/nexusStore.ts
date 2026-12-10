@@ -129,6 +129,47 @@ export async function loadStore(): Promise<NexusStoreShape> {
   if (!Array.isArray(cache.vectorStore)) { cache.vectorStore = []; badFields.push('vectorStore'); }
   if (typeof cache.deshCache !== 'object' || cache.deshCache === null || Array.isArray(cache.deshCache)) { cache.deshCache = {}; badFields.push('deshCache'); }
   if (badFields.length) console.error(`[nexus-store] nexus-store.json has wrong-typed field(s) (${badFields.join(', ')}) — starting those fields empty.`);
+  // R2-P1-S19-L3: F7 validated only the top-level arrays — a bad ENTRY
+  // (e.g. goals: [{ "title": 42 }]) was kept, and the first real
+  // operation then threw (g.title.toLowerCase is not a function) on
+  // every call until the file was hand-edited. Validate each entry's
+  // required fields/types and drop the bad ones, mirroring the
+  // field-level fallback above. (Only the fields live code reads are
+  // required: goals need title/progress, reminders id/message/dueAt/
+  // fired, watches id/url/intervalMinutes, vector entries id/text/
+  // embedding — scoreVectorEntries reads entry.embedding.length.)
+  const dropped: Record<string, number> = {};
+  const dropBad = <T>(arr: T[], ok: (e: unknown) => e is T, field: string): T[] => {
+    const kept = arr.filter(ok);
+    if (kept.length !== arr.length) dropped[field] = arr.length - kept.length;
+    return kept;
+  };
+  const isGoalEntry = (e: unknown): e is GoalEntry =>
+    typeof e === 'object' && e !== null &&
+    typeof (e as GoalEntry).title === 'string' &&
+    typeof (e as GoalEntry).progress === 'number' && Number.isFinite((e as GoalEntry).progress);
+  const isReminderEntry = (e: unknown): e is ReminderEntry =>
+    typeof e === 'object' && e !== null &&
+    typeof (e as ReminderEntry).id === 'string' &&
+    typeof (e as ReminderEntry).message === 'string' &&
+    typeof (e as ReminderEntry).dueAt === 'string' &&
+    typeof (e as ReminderEntry).fired === 'boolean';
+  const isWatchEntry = (e: unknown): e is WatchEntry =>
+    typeof e === 'object' && e !== null &&
+    typeof (e as WatchEntry).id === 'string' &&
+    typeof (e as WatchEntry).url === 'string' &&
+    typeof (e as WatchEntry).intervalMinutes === 'number' && Number.isFinite((e as WatchEntry).intervalMinutes);
+  const isVectorEntry = (e: unknown): e is VectorEntry =>
+    typeof e === 'object' && e !== null &&
+    typeof (e as VectorEntry).id === 'string' &&
+    typeof (e as VectorEntry).text === 'string' &&
+    Array.isArray((e as VectorEntry).embedding);
+  cache.goals = dropBad(cache.goals, isGoalEntry, 'goals');
+  cache.reminders = dropBad(cache.reminders, isReminderEntry, 'reminders');
+  cache.watches = dropBad(cache.watches, isWatchEntry, 'watches');
+  cache.vectorStore = dropBad(cache.vectorStore, isVectorEntry, 'vectorStore');
+  const droppedFields = Object.entries(dropped);
+  if (droppedFields.length) console.error(`[nexus-store] nexus-store.json dropped bad entries (${droppedFields.map(([f, n]) => `${f}: ${String(n)}`).join(', ')}) — those entries are gone.`);
   pruneDeshCache(cache);
   enforceNexusStoreCaps(cache);
   if (cache.vectorStore.length > MAX_VECTOR_ENTRIES) cache.vectorStore = cache.vectorStore.slice(-MAX_VECTOR_ENTRIES);
