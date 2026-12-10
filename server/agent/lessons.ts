@@ -61,7 +61,20 @@ async function ensureDataDir(): Promise<void> {
 async function readLessonsFile(file: string, seed: string): Promise<string> {
   try {
     return await fs.readFile(file, 'utf-8');
-  } catch {
+  } catch (err: unknown) {
+    // R2-P1-S17-L1: only ENOENT means "no file yet" (first boot) — the
+    // old code treated ANY read error as "no file yet" and wrote the
+    // seed over the live file, so a transient read failure (EMFILE,
+    // EACCES) at turn start wiped up to 64 KB of learned lessons. Any
+    // other read error now preserves the file as *.unreadable-<ts>
+    // (same pattern as jobs.ts / usage.ts) and returns the seed WITHOUT
+    // writing, so the live lessons survive for inspection.
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+      const backup = `${file}.unreadable-${String(Date.now())}`;
+      await fs.rename(file, backup).catch((e: unknown) => { console.error('[lessons] Could not preserve unreadable lessons file as ' + backup + ':', e); });
+      console.error(`[lessons] lessons file could not be read — preserved as ${backup}, using defaults:`, err);
+      return seed;
+    }
     await ensureDataDir();
     await fs.writeFile(file, seed, 'utf-8').catch((e: unknown) => { console.error('[lessons] Failed to persist default lessons:', e); });
     return seed;
@@ -161,8 +174,19 @@ async function recordLessonNow(error: string, fix: string, context?: string, own
     await fs.unlink(tmp).catch(() => {});
     throw err;
   }
-  await fs.rename(tmp, file).catch((err: unknown) => {
+  // R2-P1-S17-L2: a failed rename must be LOUD like a failed write
+  // (same VER-L9 / slice-17-M2 rule) — the old code caught it, logged
+  // it, and returned normally, so recordLesson resolved, the
+  // save_lesson tool reported success, and the lesson was silently
+  // lost. Rethrow so the caller sees the rejection, and unlink the
+  // orphaned tmp file (the write-failure path already does this) so
+  // repeated rename failures do not accumulate lessons*.tmp-* files.
+  try {
+    await fs.rename(tmp, file);
+  } catch (err: unknown) {
     console.error('[lessons] Failed to persist lesson:', err instanceof Error ? err.message : String(err));
-  });
+    await fs.unlink(tmp).catch(() => {});
+    throw err;
+  }
 
 }

@@ -49,7 +49,7 @@ export function isProtectedWorkspaceFile(relPath: string): boolean {
   const norm = (relPath || '').trim().replace(/\\/g, '/').replace(/^\/+/, '');
   const base = path.posix.basename(norm).toLowerCase();
   if (!PROTECTED_FILES.has(base)) return false;
-  if (SESSION_WRITABLE_CONFIG_FILES.has(base) && /^projects\/[A-Za-z0-9_-]+\/.+/.test(norm)) {
+  if (SESSION_WRITABLE_CONFIG_FILES.has(base) && /^projects\/[A-Za-z0-9_-]+\/.+/i.test(norm)) {
     return false;
   }
   return true;
@@ -70,8 +70,17 @@ export const SITE_ASSET_EXTENSIONS = new Set([
  * and bare scaffold names map to that session-target form when a
  * session id is given). */
 export function normalizePlanFile(raw: string, sessionId?: string | null): string | null {
-  const f = (raw || '').trim().replace(/^['"`]+|['"`]+$/g, '').replace(/^[/\\]+/, '');
+  let f = (raw || '').trim().replace(/^['"`]+|['"`]+$/g, '').replace(/^[/\\]+/, '');
   if (!f || f.includes('..')) return null;
+  // R2-P1-S17-M1: models write the prefix in any case (Src/App.tsx,
+  // Projects/<session>/package.json) — lowercase the projects//src/
+  // prefix exactly as parallelBuild.normalizePlanFile does, so the plan
+  // entry, the coder's file, and the tasks.md checklist all spell the
+  // same path on case-sensitive Linux. Before this, Src/App.tsx stayed
+  // verbatim in tasks.md while the coder wrote src/App.tsx, so the task
+  // never ticked off and the turn wrongly reported it as remaining work.
+  const prefix = /^(projects|src)\//i.exec(f);
+  if (prefix) f = `${prefix[1].toLowerCase()}${f.slice(prefix[1].length)}`;
   const base = (f.split('/').pop() || '').toLowerCase();
   // Session-aware (BVF §1 step 1): a bare scaffold name (package.json /
   // tsconfig.json / vite.config.ts) is a session-targeted file when a
@@ -172,7 +181,13 @@ export function sanityCheckPlan(planText: string, sessionId?: string | null): Pl
   // `=`, `[`, `{`, or `,` — e.g. a plan starting with `/etc/passwd`,
   // or `files: [src/../../x.ts]`. The prefix is now `(?:^|[...])` so
   // start-of-text counts as a delimiter too. Warn-only as before.
-  const tokenRe = /(?:^|[`'"\s(:,=\[{])([A-Za-z0-9_.\-/]+\.(?:html|css|js|ts|tsx|json))\b/g;
+  // R2-P1-S17-L3: the explicit class still missed every punctuation
+  // mark it did not list (`;`, `|`, `)`, `>`, `*` — e.g.
+  // `files;src/../../x.ts`, `a|/etc/passwd`, `see)/etc/passwd` were
+  // never matched, so no warning was emitted). The delimiter is now
+  // inverted: a token may follow start-of-text or ANY character that
+  // is not itself a token character. Same class on both regexes.
+  const tokenRe = /(?:^|[^A-Za-z0-9_.\-/])([A-Za-z0-9_.\-/]+\.(?:html|css|js|ts|tsx|json))\b/g;
   const bad: string[] = [];
   let tm: RegExpExecArray | null;
   while ((tm = tokenRe.exec(text))) {
@@ -187,7 +202,7 @@ export function sanityCheckPlan(planText: string, sessionId?: string | null): Pl
   }
   // Absolute / traversal paths WITHOUT a file extension (e.g. /etc/passwd)
   // never match the extension regex above — scan for them separately.
-  const unsafeRe = /(?:^|[`'"\s(:,=\[{])((?:\/[A-Za-z0-9_.-]+)+|\.\.[A-Za-z0-9_./-]*)/g;
+  const unsafeRe = /(?:^|[^A-Za-z0-9_.\-/])((?:\/[A-Za-z0-9_.-]+)+|\.\.[A-Za-z0-9_./-]*)/g;
   let um: RegExpExecArray | null;
   while ((um = unsafeRe.exec(text))) {
     if (!bad.includes(um[1])) bad.push(um[1]);
@@ -391,10 +406,27 @@ export async function persistPlanFiles(
 }
 
 function normalizeTaskEntry(raw: string, safeSession: string): string {
-  const cleaned = raw.trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
+  let cleaned = raw.trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
+  // R2-P1-S17-L5: reject any `..` segment — path.resolve(dir, entry)
+  // would otherwise escape the session dir in the fs.stat completion
+  // check, so a tasks.md entry like `../../package.json` (planner
+  // hallucination, or a hand-edited tasks.md) resolved to a repo-root
+  // file that exists and ticked itself done. '' never matches doneSet
+  // and is never statted (the caller guards on a truthy entry).
+  if (cleaned.split('/').includes('..')) return '';
+  // R2-P1-S17-M1 safety net: a tasks.md entry written in model case
+  // (Src/App.tsx, Projects/<session>/...) must still tick off — the
+  // completion check runs on case-sensitive Linux, so lowercase the
+  // leading projects//src/ prefix (before and after stripping the
+  // session prefix) before comparing / statting.
+  const lowerPrefix = (s: string): string => {
+    const p = /^(projects|src)\//i.exec(s);
+    return p ? `${p[1].toLowerCase()}${s.slice(p[1].length)}` : s;
+  };
+  cleaned = lowerPrefix(cleaned);
   const sessionPrefix = `projects/${safeSession}/`;
-  if (cleaned.startsWith(sessionPrefix)) return cleaned.slice(sessionPrefix.length);
-  if (cleaned.startsWith('projects/')) return cleaned.slice('projects/'.length);
+  if (cleaned.startsWith(sessionPrefix)) return lowerPrefix(cleaned.slice(sessionPrefix.length));
+  if (cleaned.startsWith('projects/')) return lowerPrefix(cleaned.slice('projects/'.length));
   return cleaned;
 }
 
@@ -422,7 +454,11 @@ export async function syncPlanTasksProgress(
   const doneSet = new Set<string>();
   for (const f of mutatedFiles) {
     if (typeof f !== 'string' || !f.trim()) continue;
-    doneSet.add(normalizeTaskEntry(f, safe));
+    // R2-P1-S17-L5: a rejected (`..`) mutated path normalises to '' —
+    // never add it: '' must never be a matchable done entry, or a `..`
+    // tasks.md entry (also '') would tick itself done via doneSet.
+    const norm = normalizeTaskEntry(f, safe);
+    if (norm) doneSet.add(norm);
   }
 
   const lines = content.split('\n');
@@ -435,7 +471,10 @@ export async function syncPlanTasksProgress(
     const rawEntry = m[2];
     if (rawEntry === '(no files named in the plan)') continue;
     const normEntry = normalizeTaskEntry(rawEntry, safe);
-    let completed = doneSet.has(normEntry);
+    // R2-P1-S17-L5: a rejected (`..`) entry normalises to '' and must
+    // never match — the falsy guard keeps it out of the doneSet lookup
+    // (and the stat below), so it stays unchecked and remaining.
+    let completed = normEntry ? doneSet.has(normEntry) : false;
     if (!completed && normEntry) {
       try {
         const st = await fs.stat(path.resolve(dir, normEntry));

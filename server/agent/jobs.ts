@@ -118,7 +118,37 @@ async function doLoadJobs(): Promise<void> {
       jobsLoaded = true;
       return;
     }
-    jobs = parsed;
+    // R2-P1-S17-L4: validate every row — a parseable array containing
+    // a null / non-object element used to be assigned unchecked, and a
+    // single bad row then threw TypeError on property access in pump
+    // (j.status), listJobs (createdAt sort) and getJob/cancelJob (j.id),
+    // killing the whole job pump and the jobs list until someone
+    // hand-edited data/jobs.json. Rows that are not objects, or lack a
+    // string id / a known status, are dropped; the dropped rows are
+    // preserved to a *.corrupt-<ts> backup like the corrupt-JSON branch
+    // above. A non-numeric createdAt is repaired to 0 (sort-safe).
+    const validJobs: Job[] = [];
+    const droppedRows: unknown[] = [];
+    for (const row of parsed) {
+      if (
+        typeof row !== 'object' || row === null || Array.isArray(row)
+        || typeof (row as Job).id !== 'string' || !(row as Job).id
+        || typeof (row as Job).status !== 'string'
+        || !['queued', 'working', 'done', 'failed'].includes((row as Job).status)
+      ) {
+        droppedRows.push(row);
+        continue;
+      }
+      const job = row as Job;
+      if (typeof job.createdAt !== 'number' || !Number.isFinite(job.createdAt)) job.createdAt = 0;
+      validJobs.push(job);
+    }
+    if (droppedRows.length > 0) {
+      const backup = `${JOBS_FILE}.corrupt-${String(Date.now())}`;
+      await fs.writeFile(backup, JSON.stringify(droppedRows, null, 2), 'utf-8').catch((e: unknown) => { console.error('[jobs] Could not preserve dropped job rows as ' + backup + ':', e); });
+      console.error(`[jobs] jobs.json contained ${String(droppedRows.length)} invalid row(s) — dropped, preserved as ${backup}.`);
+    }
+    jobs = validJobs;
     // Jobs stuck in 'working' were interrupted by a restart — re-queue them,
     // unless the user had asked to stop them: a cancelled job stays
     // cancelled instead of silently restarting.
