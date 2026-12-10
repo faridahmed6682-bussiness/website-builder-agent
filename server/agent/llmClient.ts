@@ -36,7 +36,7 @@
 // full tool output. If the cheap model makes bad tool choices, the guardrail
 // escalates that turn to an OpenRouter free model (see apiOrchestrator.ts).
 // Hydrogen is never the escalation target.
-import { getChainForTask, verifyLive, noteModelAttempt, recordModelSuccess, recordModelFailure, getPreferredModelForTask, type TaskKind } from './modelChain.ts';
+import { getChainForTask, verifyLive, noteModelAttempt, recordModelSuccess, recordModelFailure, isModelFault400, getPreferredModelForTask, type TaskKind } from './modelChain.ts';
 import { scrubKeyMaterial } from './keyScrub.ts';
 import { readCappedBodyTextOrThrow } from './cappedBody.ts';
 
@@ -427,8 +427,12 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
     // it, so a Stop cancels the in-flight provider fetch too.
     const controller = new AbortController();
     const embeddedTimeoutMs = Math.min(timeoutMs, Math.max(remainingMs(), 1));
+    // R2-P1-S03-L3: a plain Error, NOT AbortError — a router timeout
+    // must be distinguishable by name from a real caller abort (user
+    // Stop), which propagates as AbortError. The external path already
+    // does this (its timeouts are plain Errors; only a caller abort
+    // rethrows as AbortError).
     const timeoutErr = new Error(`Embedded router timed out after ${String(embeddedTimeoutMs)}ms`);
-    timeoutErr.name = 'AbortError';
     const timer = setTimeout(() => { controller.abort(timeoutErr); }, embeddedTimeoutMs);
     const signal = opts.signal ? AbortSignal.any([opts.signal, controller.signal]) : controller.signal;
     let response: Response;
@@ -453,8 +457,8 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
     }
     // ORC-M7: the body read is bounded by the same overall deadline — a
     // slow body could otherwise run past the budget after the route
-    // itself answered in time. The timer is named AbortError so a
-    // timeout here reads as a router timeout, not a crash.
+    // itself answered in time. A plain Error (R2-P1-S03-L3), not
+    // AbortError — only a real caller abort may surface as AbortError.
     let bodyTimer: ReturnType<typeof setTimeout> | undefined;
     let text: string;
     try {
@@ -463,7 +467,6 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
         new Promise<never>((_, reject) => {
           bodyTimer = setTimeout(() => {
             const err = new Error('Embedded router body read timed out');
-            err.name = 'AbortError';
             reject(err);
           }, Math.max(remainingMs(), 1));
         }),
@@ -513,13 +516,17 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
     }
     // One attempt with reasoning_effort, plus one retry without it if the
     // router rejects the value (HTTP 400) — never burn the chain on it.
+    // R2-P1-S03-L4: noteModelAttempt runs ONCE per model per chatOnce
+    // call, here — the effort retry below re-sends the same attempt,
+    // so counting inside the loop double-counted it against the
+    // per-model RPM throttle and the daily attempt count.
+    noteModelAttempt(model);
     const effortAttempts = opts.reasoningEffort ? [opts.reasoningEffort, undefined] : [undefined];
     for (const effort of effortAttempts) {
       // ORC-M7: per-attempt timeout — declared here so the catch below
       // can name it in the timeout message.
       let attemptTimeoutMs = timeoutMs;
       try {
-        noteModelAttempt(model);
         const controller = new AbortController();
         // ORC-M7: this attempt gets only the time left on the overall
         // deadline, never a fresh full timeoutMs.
@@ -568,6 +575,17 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
             lastErr = new Error(`Model ${model} rejected reasoning_effort=${effort}; retrying without it.`);
             continue; // retry same model without the effort flag
           }
+          // R2-P1-S03-L2: a 400 whose body does NOT name the model is a
+          // request fault (bad prompt / oversized image / max_tokens
+          // over the limit) — every model would reject the same
+          // request, so fail fast instead of walking the chain and
+          // 60 s-cooling down every model. Only a model-fault 400
+          // (isModelFault400) falls through to the per-model failure
+          // below. The thrown error propagates out of chatOnce via the
+          // catch below (it is neither an abort nor a transport error).
+          if (res.status === 400 && !isModelFault400(text)) {
+            throw new Error(`LLM request rejected (HTTP 400): ${scrubKeyMaterial(text).slice(0, 200)}`);
+          }
           // A20 (M91): a 401 is an auth failure, not a fatal error —
           // record the model failure and move to the next model instead
           // of aborting the whole chain (the old code threw here).
@@ -588,8 +606,14 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
           }
           // M7 (R1): 5xx/403 are transient provider failures, not fatal —
           // record the failure and try the next model, like 429/401.
-          // Only truly unrecoverable responses (below) throw.
-          if (res.status === 403 || res.status >= 500) {
+          // R2-P1-S03-L1: 402 (payment required — e.g. a retired :free
+          // id answered 402 instead of 404 after its free window) and
+          // a provider-side 408 are per-model failures too — fail over
+          // to the next model instead of aborting the whole chain.
+          // (413 stays fatal: every model would reject the same
+          // oversized request.) Only truly unrecoverable responses
+          // (below) throw.
+          if (res.status === 402 || res.status === 408 || res.status === 403 || res.status >= 500) {
             recordModelFailure(model, res.status, null, text);
             lastErr = new Error(`Model ${model} failed (${String(res.status)}); trying next in chain.`);
             break; // next model

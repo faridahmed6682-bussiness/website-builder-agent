@@ -272,6 +272,73 @@ await check('chatOnce timeout aborts the in-flight router call (5 s)', async () 
   }
 });
 
+// R2-P1-S03-L3: an embedded-router timeout must be distinguishable by
+// name from a real caller abort (user Stop). The stub fetch below is
+// faithful — it rejects with the signal's reason, like a real fetch —
+// so the error surfacing from chatOnce carries the abort reason.
+await check('R2-P1-S03-L3: embedded router timeout is a plain Error, not AbortError', async () => {
+  process.env.GEMINI_API_KEYS = 'fake-gemini-key-for-err-l2';
+  const { chatOnce } = await import('../llmClient.ts');
+  const realFetch = globalThis.fetch;
+  (globalThis as { fetch: typeof fetch }).fetch = ((_url: unknown, init?: { signal?: AbortSignal }) =>
+    new Promise<never>((_resolve, reject) => {
+      const signal = init?.signal;
+      if (!signal) return; // hang forever, no signal to abort with
+      if (signal.aborted) {
+        reject(signal.reason);
+        return;
+      }
+      signal.addEventListener('abort', () => {
+        reject(signal.reason);
+      }, { once: true });
+    })) as typeof fetch;
+  try {
+    let thrown: unknown = null;
+    try {
+      await chatOnce({ user: 'hi', chain: ['gemini-3.8-flash'], timeoutMs: 5000 });
+    } catch (err) {
+      thrown = err;
+    }
+    assert.ok(thrown instanceof Error, 'chatOnce must reject on timeout');
+    assert.notStrictEqual(thrown.name, 'AbortError', `a router timeout must not be named AbortError, got name=${thrown.name} message=${thrown.message}`);
+    assert.match(thrown.message, /timed out/i, 'the timeout error must still say it timed out');
+  } finally {
+    (globalThis as { fetch: typeof fetch }).fetch = realFetch;
+    process.env.GEMINI_API_KEYS = '';
+  }
+});
+
+await check('R2-P1-S03-L3 (negative control): a real caller abort still surfaces as AbortError', async () => {
+  process.env.GEMINI_API_KEYS = 'fake-gemini-key-for-err-l2';
+  const { chatOnce } = await import('../llmClient.ts');
+  const realFetch = globalThis.fetch;
+  (globalThis as { fetch: typeof fetch }).fetch = ((_url: unknown, init?: { signal?: AbortSignal }) =>
+    new Promise<never>((_resolve, reject) => {
+      const signal = init?.signal;
+      if (!signal) return;
+      if (signal.aborted) {
+        reject(signal.reason);
+        return;
+      }
+      signal.addEventListener('abort', () => {
+        reject(signal.reason);
+      }, { once: true });
+    })) as typeof fetch;
+  try {
+    let thrown: unknown = null;
+    try {
+      await chatOnce({ user: 'hi', chain: ['gemini-3.8-flash'], timeoutMs: 5000, signal: AbortSignal.abort() });
+    } catch (err) {
+      thrown = err;
+    }
+    assert.ok(thrown instanceof Error, 'chatOnce must reject on an aborted signal');
+    assert.strictEqual(thrown.name, 'AbortError', `a user Stop must still surface as AbortError, got name=${thrown.name} message=${thrown.message}`);
+  } finally {
+    (globalThis as { fetch: typeof fetch }).fetch = realFetch;
+    process.env.GEMINI_API_KEYS = '';
+  }
+});
+
 // ---------------------------------------------------------------- ERR-L3
 console.log('ERR-L3 — SSRF DNS timeout:');
 await check('the DNS lookup races against a 5 s timeout (source)', async () => {

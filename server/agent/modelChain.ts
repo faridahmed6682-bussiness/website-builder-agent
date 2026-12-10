@@ -1424,8 +1424,10 @@ export function recordModelFailure(model: string, status?: number, retryAfter?: 
  * request (bad prompt, safety block, rejected reasoning_effort, bad
  * key, malformed payload). Only the provider's message is consulted
  * — the raw text is never stored (recordModelFailure keeps status
- * labels only, never the upstream body). */
-function isModelFault400(message?: string | null): boolean {
+ * labels only, never the upstream body). Exported for llmClient.ts
+ * (R2-P1-S03-L2): the chain-walk needs the same test to fail a
+ * request-fault 400 fast instead of cooling down every model. */
+export function isModelFault400(message?: string | null): boolean {
   const m = (message ?? '').toLowerCase();
   if (!m) return false;
   if (/no endpoints found/.test(m)) return true;

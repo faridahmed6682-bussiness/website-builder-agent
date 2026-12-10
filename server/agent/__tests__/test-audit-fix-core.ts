@@ -92,6 +92,7 @@ const { antigravityCoderFn } = await import('../antigravityCoder.ts');
 const {
   getChainForTask,
   setCatalogIdsForTests,
+  modelChainStatus,
   noteModelAttempt,
   recordModelSuccess,
   noteOpenRouterServedRequest,
@@ -743,6 +744,121 @@ await check('ORC-M7: overall chain deadline stops the chain (faked clock)', asyn
     delete process.env.FREE_LLM_API_URL;
     delete process.env.FREE_LLM_API_KEY;
     fakeNow = Date.parse('2026-12-05T10:00:00Z');
+  }
+});
+
+await check('R2-P1-S03-L1: 402 and provider 408 fail over to the next model instead of aborting the chain', async () => {
+  process.env.FREE_LLM_API_URL = 'https://router.example.test';
+  process.env.FREE_LLM_API_KEY = 'fake-router-key';
+  let fetchCalls = 0;
+  (globalThis as { fetch: typeof fetch }).fetch = (async () => {
+    fetchCalls++;
+    if (fetchCalls === 1) return new Response('Payment Required', { status: 402 });
+    if (fetchCalls === 2) return new Response('Request Timeout', { status: 408 });
+    return new Response(JSON.stringify({ choices: [{ message: { content: 'third model answered' } }] }), { status: 200 });
+  }) as typeof fetch;
+  try {
+    const out = await chatOnce({ user: 'hi', chain: ['model-a', 'model-b', 'model-c'], timeoutMs: 5000 });
+    assert.strictEqual(out.model, 'model-c');
+    assert.strictEqual(out.text, 'third model answered');
+    assert.equal(fetchCalls, 3, `expected 3 attempts, got ${fetchCalls}`);
+  } finally {
+    globalThis.fetch = realFetch;
+    delete process.env.FREE_LLM_API_URL;
+    delete process.env.FREE_LLM_API_KEY;
+  }
+});
+
+await check('R2-P1-S03-L2: request-shaped 400 fails fast without walking the chain or cooling down any model', async () => {
+  // Distinct ids from the L1 check: L1's 402/408 failover legitimately
+  // 60 s-cools 'model-a', which would pollute this check's cooldown
+  // assertion if the same id were reused on the frozen fake clock.
+  setCatalogIdsForTests(['model-l2a', 'model-l2b']);
+  process.env.FREE_LLM_API_URL = 'https://router.example.test';
+  process.env.FREE_LLM_API_KEY = 'fake-router-key';
+  let fetchCalls = 0;
+  (globalThis as { fetch: typeof fetch }).fetch = (async () => {
+    fetchCalls++;
+    return new Response('max_tokens exceeds the maximum allowed for this request', { status: 400 });
+  }) as typeof fetch;
+  try {
+    await assert.rejects(
+      () => chatOnce({ user: 'hi', chain: ['model-l2a', 'model-l2b'], timeoutMs: 5000 }),
+      /LLM request rejected \(HTTP 400\)/,
+    );
+    assert.equal(fetchCalls, 1, `a request-fault 400 must fail fast after the first attempt, got ${fetchCalls}`);
+    const statusA = modelChainStatus().find((e) => e.model === 'model-l2a');
+    assert.ok(statusA, 'model-l2a must be in the test catalog status');
+    assert.strictEqual(statusA.cooldownRemainingSec, 0, 'no model may be cooled down by a request-fault 400');
+    assert.strictEqual(statusA.healthy, true, 'model-l2a must stay healthy after a request-fault 400');
+  } finally {
+    globalThis.fetch = realFetch;
+    delete process.env.FREE_LLM_API_URL;
+    delete process.env.FREE_LLM_API_KEY;
+    setCatalogIdsForTests(null);
+  }
+});
+
+await check('R2-P1-S03-L2 (negative control): model-fault 400 still walks to the next model', async () => {
+  process.env.FREE_LLM_API_URL = 'https://router.example.test';
+  process.env.FREE_LLM_API_KEY = 'fake-router-key';
+  let fetchCalls = 0;
+  (globalThis as { fetch: typeof fetch }).fetch = (async () => {
+    fetchCalls++;
+    if (fetchCalls === 1) return new Response('Model model-a not found', { status: 400 });
+    return new Response(JSON.stringify({ choices: [{ message: { content: 'second model answered' } }] }), { status: 200 });
+  }) as typeof fetch;
+  try {
+    const out = await chatOnce({ user: 'hi', chain: ['model-a', 'model-b'], timeoutMs: 5000 });
+    assert.strictEqual(out.model, 'model-b');
+    assert.strictEqual(out.text, 'second model answered');
+    assert.equal(fetchCalls, 2, `expected 2 attempts, got ${fetchCalls}`);
+  } finally {
+    globalThis.fetch = realFetch;
+    delete process.env.FREE_LLM_API_URL;
+    delete process.env.FREE_LLM_API_KEY;
+  }
+});
+
+await check('R2-P1-S03-L4: reasoning-effort 400 retry counts one attempt per model, not two', async () => {
+  setCatalogIdsForTests(['test-or-model:free']);
+  resetOpenRouterPoolDayForTests();
+  const savedNow = fakeNow;
+  fakeNow = Date.parse('2026-12-05T10:00:00Z');
+  process.env.FREE_LLM_API_URL = 'https://router.example.test';
+  process.env.FREE_LLM_API_KEY = 'fake-router-key';
+  let fetchCalls = 0;
+  (globalThis as { fetch: typeof fetch }).fetch = (async () => {
+    fetchCalls++;
+    // Odd calls carry reasoning_effort and are rejected; even calls
+    // (the retry without it) succeed.
+    if (fetchCalls % 2 === 1) return new Response('reasoning_effort high is not supported for this model', { status: 400 });
+    return new Response(JSON.stringify({ choices: [{ message: { content: 'answered' } }] }), { status: 200 });
+  }) as typeof fetch;
+  try {
+    // 10 calls in the same fake minute: a double-count would record
+    // 20 attempts and trip the 20 RPM self-throttle (unhealthy);
+    // one count per call records 10 and stays healthy.
+    for (let i = 0; i < 10; i++) {
+      const out = await chatOnce({ user: 'hi', chain: ['test-or-model:free'], reasoningEffort: 'high', timeoutMs: 5000 });
+      assert.strictEqual(out.text, 'answered');
+    }
+    assert.equal(fetchCalls, 20, `expected 20 fetches (10 x effort-400 + retry), got ${fetchCalls}`);
+    const status = modelChainStatus().find((e) => e.model === 'test-or-model:free');
+    assert.ok(status, 'test-or-model:free must be in the test catalog status');
+    assert.strictEqual(status.healthy, true, '10 logical attempts must not trip the 20 RPM throttle (double-count would)');
+  } finally {
+    globalThis.fetch = realFetch;
+    delete process.env.FREE_LLM_API_URL;
+    delete process.env.FREE_LLM_API_KEY;
+    setCatalogIdsForTests(null);
+    resetOpenRouterPoolDayForTests();
+    // The 10 successes persisted 10 served requests to
+    // data/openrouter-pool-day.json; resetOpenRouterPoolDayForTests
+    // only drops the in-memory cache, so the file must go too — the
+    // later ORC-L4 check counts its own 50 served requests from 0.
+    await fsp.rm(path.join(tmpRoot, 'data', 'openrouter-pool-day.json'), { force: true });
+    fakeNow = savedNow;
   }
 });
 
