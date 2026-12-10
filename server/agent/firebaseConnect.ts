@@ -111,13 +111,58 @@ interface BuiltProjectPackageJson {
 // ---------------------------------------------------------------------------
 // Encryption (AES-256-GCM; key from env or a machine-local key file)
 // ---------------------------------------------------------------------------
-async function getOrCreateEncryptionKey(): Promise<Buffer> {
+/** Parse the env encryption key, if set and valid (64-hex or base64
+ * decoding to 32 bytes). Null when unset — or when set but
+ * unparseable (the caller warns loudly about that; never silently
+ * ignore a set env key). */
+function parseEnvEncryptionKey(): Buffer | null {
   const envKey = process.env.FIREBASE_CONFIG_ENCRYPTION_KEY || '';
-  if (envKey) {
-    const b = /^[0-9a-fA-F]{64}$/.test(envKey)
-      ? Buffer.from(envKey, 'hex')
-      : Buffer.from(envKey, 'base64');
-    if (b.length === 32) return b;
+  if (!envKey) return null;
+  const b = /^[0-9a-fA-F]{64}$/.test(envKey)
+    ? Buffer.from(envKey, 'hex')
+    : Buffer.from(envKey, 'base64');
+  return b.length === 32 ? b : null;
+}
+
+/** Read the machine-local key file when it exists and parses to 32
+ * bytes. Null when absent or corrupt — never generates one (decrypt
+ * candidates only; generation lives in getOrCreateEncryptionKey). */
+async function readExistingFileKey(): Promise<Buffer | null> {
+  try {
+    const raw = await fs.readFile(KEY_FILE, 'utf-8');
+    const b = Buffer.from(raw.trim(), 'base64');
+    return b.length === 32 ? b : null;
+  } catch {
+    return null;
+  }
+}
+
+/** All candidate keys for DECRYPTING, in priority order,
+ * deduplicated — mirror githubAuth.ts getDecryptionKeys(): a config
+ * encrypted under an older key (e.g. the file key, before an env key
+ * was set) stays readable after the env key rotates. Never generates
+ * a file key — only reads one that already exists. */
+async function getDecryptionKeys(): Promise<Buffer[]> {
+  const out: Buffer[] = [];
+  const push = (b: Buffer | null): void => {
+    if (b && !out.some((x) => x.equals(b))) out.push(b);
+  };
+  push(parseEnvEncryptionKey());
+  push(await readExistingFileKey());
+  return out;
+}
+
+async function getOrCreateEncryptionKey(): Promise<Buffer> {
+  const envKey = parseEnvEncryptionKey();
+  if (envKey) return envKey;
+  if (process.env.FIREBASE_CONFIG_ENCRYPTION_KEY) {
+    // R2-P1-S06-L7: an env key that is neither 64-hex nor base64 to
+    // 32 bytes used to fall through to the machine-local file key
+    // with no log at all — configs were then silently encrypted under
+    // the file key, and fixing the env key later orphaned every
+    // stored config. Warn loudly (mirror githubAuth.ts) and keep
+    // using the file key.
+    console.error('[firebase] FIREBASE_CONFIG_ENCRYPTION_KEY is set but is not a 32-byte hex/base64 value; ignoring it and using the machine-local key file. Fix the env var — configs encrypted while it is ignored will be orphaned if the env key is later corrected.');
   }
   await fs.mkdir(DATA_DIR, { recursive: true });
   let existingFile = false;
@@ -164,15 +209,29 @@ async function encryptConfig(config: FirebaseWebConfig): Promise<string> {
 }
 
 async function decryptConfig(blob: string): Promise<FirebaseWebConfig> {
-  const key = await getOrCreateEncryptionKey();
+  // R2-P1-S06-L7: try every candidate key, not just the current one —
+  // rotating FIREBASE_CONFIG_ENCRYPTION_KEY used to permanently orphan
+  // the stored config (it was encrypted under the old key). The file
+  // key stays a candidate, so a config encrypted before the env key
+  // was set still decrypts.
+  const keys = await getDecryptionKeys();
   const buf = Buffer.from(blob, 'base64');
   const iv = buf.subarray(0, 12);
   const tag = buf.subarray(12, 28);
   const enc = buf.subarray(28);
-  const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
-  decipher.setAuthTag(tag);
-  const out = Buffer.concat([decipher.update(enc), decipher.final()]);
-  return JSON.parse(out.toString('utf-8')) as FirebaseWebConfig;
+  let lastErr: unknown = null;
+  for (const key of keys) {
+    try {
+      const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+      decipher.setAuthTag(tag);
+      const out = Buffer.concat([decipher.update(enc), decipher.final()]);
+      return JSON.parse(out.toString('utf-8')) as FirebaseWebConfig;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  if (lastErr) throw lastErr;
+  throw new Error('No Firebase encryption key is available to decrypt the stored config.');
 }
 
 // ---------------------------------------------------------------------------
@@ -200,7 +259,16 @@ export function parseGoogleServicesJson(text: string): FirebaseWebConfig | null 
   if (!isRecord(obj)) return null;
   const o = obj as GoogleServicesJson;
   const projectId = coerceToString(o.project_info?.project_id || '').trim();
-  const client = Array.isArray(o.client) ? o.client[0] : null;
+  const clients = Array.isArray(o.client) ? o.client : [];
+  // R2-P1-S06-L6: a multi-app file used to silently connect with
+  // whichever client happened to be first — an Android-restricted key
+  // could then fail the Identity Toolkit probe in a confusing way.
+  // Prefer the first client that actually carries an API key, and say
+  // loudly which client was used when there is more than one.
+  const client = clients.find((c) => coerceToString(c?.api_key?.[0]?.current_key || '').trim()) ?? clients[0] ?? null;
+  if (clients.length > 1 && client) {
+    console.warn(`[firebase] google-services.json has ${String(clients.length)} clients — using client ${String(clients.indexOf(client) + 1)} (app ${coerceToString(client?.client_info?.mobilesdk_app_id || 'unknown')}); the other clients' keys are ignored.`);
+  }
   const apiKey = coerceToString(client?.api_key?.[0]?.current_key || '').trim();
   const appId = coerceToString(client?.client_info?.mobilesdk_app_id || '').trim();
   if (!apiKey || !projectId) return null;
@@ -284,15 +352,22 @@ export async function storeFirebaseConfig(config: FirebaseWebConfig): Promise<{ 
   if (!test.ok && !/Could not reach Google/.test(test.error || '')) {
     throw new Error(test.error || 'Firebase connection test failed.');
   }
-  await fs.mkdir(DATA_DIR, { recursive: true });
-  // L4: write the encrypted config 0600 and atomically (tmp file +
-  // rename, like persistOAuthStates in githubAuth.ts) — the old plain
-  // writeFile had neither the mode nor the atomicity, so a crash
-  // mid-write left a torn JSON file that read back as a decrypt error.
-  const tmp = `${CONFIG_FILE}.tmp-${String(process.pid)}-${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}`;
-  await fs.writeFile(tmp, JSON.stringify({ encrypted: await encryptConfig(config) }, null, 2), { encoding: 'utf-8', mode: 0o600 });
-  await fs.rename(tmp, CONFIG_FILE);
-  await fs.chmod(CONFIG_FILE, 0o600).catch(() => {});
+  // R2-P1-S06-L8: a failure to persist the config is a server-side
+  // failure, not bad client input — mark it so the connect/setup
+  // routes can answer 500 (not 400) for it.
+  try {
+    await fs.mkdir(DATA_DIR, { recursive: true });
+    // L4: write the encrypted config 0600 and atomically (tmp file +
+    // rename, like persistOAuthStates in githubAuth.ts) — the old plain
+    // writeFile had neither the mode nor the atomicity, so a crash
+    // mid-write left a torn JSON file that read back as a decrypt error.
+    const tmp = `${CONFIG_FILE}.tmp-${String(process.pid)}-${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}`;
+    await fs.writeFile(tmp, JSON.stringify({ encrypted: await encryptConfig(config) }, null, 2), { encoding: 'utf-8', mode: 0o600 });
+    await fs.rename(tmp, CONFIG_FILE);
+    await fs.chmod(CONFIG_FILE, 0o600).catch(() => {});
+  } catch (err) {
+    throw new Error(`Could not save the Firebase config (${caughtMessage(err) || 'storage failure'}). Try again.`);
+  }
   lastConfigReadError = null;
   return {
     projectId: config.projectId,
@@ -352,9 +427,13 @@ export async function getFirebaseStatus(): Promise<{ connected: boolean; project
   return { connected: true, projectId: config.projectId, authDomain: config.authDomain, storageBucket: config.storageBucket };
 }
 
+/** Delete the stored Firebase config. A failed `rm` propagates
+ * (R2-P1-S06-L5) — the disconnect route maps it to a 500 instead of
+ * reporting success while the config remains stored. With
+ * `force: true` a missing file is still a silent success. */
 export async function deleteFirebaseConfig(): Promise<void> {
   lastConfigReadError = null;
-  await fs.rm(CONFIG_FILE, { force: true }).catch(() => {});
+  await fs.rm(CONFIG_FILE, { force: true });
 }
 
 // ---------------------------------------------------------------------------

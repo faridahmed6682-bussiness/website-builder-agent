@@ -269,13 +269,15 @@ function isStoredTokenFile(value: unknown): value is StoredTokenFile {
 }
 
 /** Read the encrypted token from Firestore. Null token when cloud is
- * not configured, no doc exists, or the read failed (the caller then
- * falls back to the local file). A doc that exists but cannot be
+ * not configured or no doc exists. A doc that exists but cannot be
  * decrypted carries `error` and returns null without falling back —
  * a decrypt failure is a real problem, not "not connected" (D15).
- * The error rides in the returned result (M1) — never in module
- * state — so concurrent reads for different pairings cannot see
- * each other's failure. */
+ * A READ failure carries `error` too (R2-P1-S06-M1): the stored token
+ * may be alive in Firestore but unreachable, and a null-with-no-error
+ * read used to fall through to the legacy GITHUB_TOKEN env token —
+ * the D15 wrong-account deploy, via a new path. The error rides in
+ * the returned result (M1) — never in module state — so concurrent
+ * reads for different pairings cannot see each other's failure. */
 async function readTokenFromFirestore(pairingId: string | null): Promise<StoredGitHubTokenResult> {
   const handle = getCloudHandle();
   if (!handle) return { token: null, meta: null, error: null };
@@ -298,8 +300,14 @@ async function readTokenFromFirestore(pairingId: string | null): Promise<StoredG
     }
     return { token, meta: stored.meta, error: null };
   } catch (err) {
+    // R2-P1-S06-M1: a Firestore READ failure is a real problem, not
+    // "no token" — returning error: null here let the caller fall
+    // through to the local file (normally absent) and then to the
+    // legacy env token, deploying under the wrong account during a
+    // Firestore blip. getGitHubTokenWithError refuses the env fallback
+    // whenever this read carries an error, so callers fail loudly.
     console.error('[github-auth] Failed to read GitHub token from Firestore:', err);
-    return { token: null, meta: null, error: null };
+    return { token: null, meta: null, error: 'Stored GitHub token could not be read — try again.' };
   }
 }
 
@@ -361,8 +369,10 @@ function oauthScopesFromHeaders(headers: unknown): string[] | null {
  * true (has it), false (provably lacks it), null (cannot tell —
  * fine-grained PATs and installation tokens do not expose scopes
  * through this header, so they are accepted here and fail loudly at
- * push time if they really lack access). */
-function tokenRepoScope(headers: unknown): boolean | null {
+ * push time if they really lack access). Exported for the
+ * /api/github/status route, which live-verifies the resolved token
+ * and must apply the same scope check (R2-P1-S06-L4). */
+export function tokenRepoScope(headers: unknown): boolean | null {
   const scopes = oauthScopesFromHeaders(headers);
   if (scopes === null) return null;
   return scopes.includes('repo');
@@ -541,27 +551,38 @@ export interface GitHubDisconnectResult {
  */
 export async function disconnectGitHubToken(pairingId?: string | null): Promise<GitHubDisconnectResult> {
   const conn = await getGitHubConnection(pairingId ?? null);
-  // The stored token at entry is needed only for the OAuth revoke
-  // below. The env case is decided by the POST-delete re-read (R3 M1),
-  // not by this snapshot.
+  // The stored token at entry is needed for the OAuth revoke below
+  // and for the PAT warning. The env case is decided by the POST-delete
+  // re-read (R3 M1), not by this snapshot.
   const storedAtEntry = await readStoredGitHubToken(pairingId ?? null);
-  if (conn.connected && conn.source === 'oauth') {
-    const stored = storedAtEntry;
-    if (stored) {
-      const revocation = await revokeOAuthToken(stored.token);
-      // M2 (2026-12-09): a token the user already revoked in GitHub
-      // Settings answers 404 — there is nothing left to revoke, so
-      // the stored record is deleted instead of leaving disconnect
-      // permanently stuck (every retry failed the same way while
-      // status kept reporting the dead token as connected). Only a
-      // genuinely unconfirmed revocation (no OAuth App, 5xx,
-      // network failure) keeps the token and reports an error.
-      if (!revocation.revoked && !revocation.alreadyGone) {
-        return { success: false, error: 'Could not revoke the GitHub OAuth token — GitHub did not confirm revocation, so the token is still valid and still stored. Try disconnecting again.' };
-      }
-      if (revocation.alreadyGone) {
-        console.error('[github-auth] GitHub OAuth token was already revoked at GitHub (404) — deleting the stored record.');
-      }
+  const storedSource = storedAtEntry?.meta.source;
+  // R2-P1-S06-L3: when the connection says OAuth but the stored entry
+  // could not be read, revocation cannot be confirmed — fail instead
+  // of deleting the stored copy and reporting success with a live
+  // token at GitHub and no handle left to ever revoke it with.
+  // The stored entry's own meta also decides the revoke
+  // (R2-P1-S06-L4): getGitHubConnection now live-verifies a stored
+  // token, so during a GitHub outage it reports not-connected for a
+  // stored OAuth token — the revoke must still be attempted from the
+  // stored record, or an outage would delete the token without
+  // revoking it.
+  if ((conn.connected && conn.source === 'oauth') || storedSource === 'oauth') {
+    if (!storedAtEntry) {
+      return { success: false, error: 'Could not confirm revocation of the GitHub OAuth token — the stored token could not be read, so the token is still valid and still stored. Try disconnecting again.' };
+    }
+    const revocation = await revokeOAuthToken(storedAtEntry.token);
+    // M2 (2026-12-09): a token the user already revoked in GitHub
+    // Settings answers 404 — there is nothing left to revoke, so
+    // the stored record is deleted instead of leaving disconnect
+    // permanently stuck (every retry failed the same way while
+    // status kept reporting the dead token as connected). Only a
+    // genuinely unconfirmed revocation (no OAuth App, 5xx,
+    // network failure) keeps the token and reports an error.
+    if (!revocation.revoked && !revocation.alreadyGone) {
+      return { success: false, error: 'Could not revoke the GitHub OAuth token — GitHub did not confirm revocation, so the token is still valid and still stored. Try disconnecting again.' };
+    }
+    if (revocation.alreadyGone) {
+      console.error('[github-auth] GitHub OAuth token was already revoked at GitHub (404) — deleting the stored record.');
     }
   }
   const deleted = await deleteStoredGitHubToken(pairingId ?? null);
@@ -585,7 +606,11 @@ export async function disconnectGitHubToken(pairingId?: string | null): Promise<
   const envStillLive = (after.connected && after.source === 'env') ||
     (normalizePairingId(pairingId ?? null) === null && Boolean(process.env.GITHUB_TOKEN?.trim()));
   const messages: string[] = [];
-  if (conn.connected && conn.source === 'pat') {
+  // R2-P1-S06-L4: the stored entry's meta also decides the PAT
+  // warning — getGitHubConnection now live-verifies, so during a
+  // GitHub outage it reports not-connected for a stored PAT and the
+  // warning would be lost even though the token is deleted.
+  if ((conn.connected && conn.source === 'pat') || storedSource === 'pat') {
     messages.push(PAT_DISCONNECT_MESSAGE);
   }
   if (envStillLive) {
@@ -669,6 +694,30 @@ export async function getGitHubConnection(pairingId?: string | null): Promise<
   const stored = await readStoredGitHubTokenWithError(pairingId ?? null);
   if (stored.token) {
     const meta = stored.meta as GitHubConnectionMeta;
+    // R2-P1-S06-L4: a stored token used to be reported connected from
+    // its stored meta alone — a token revoked at GitHub, or with its
+    // `repo` scope removed after connect, still read as connected
+    // until a deploy failed at push time (and /api/github/status,
+    // which live-checks, disagreed with this endpoint). Live-verify
+    // it like the env path below: a rejected token is a reconnect
+    // error, a provably scope-less token is not a usable connection,
+    // and an unreachable GitHub is reported as such instead of
+    // "connected". A missing `x-oauth-scopes` header (fine-grained
+    // PATs, installation tokens) still accepts the token — it fails
+    // loudly at push time if it really lacks access.
+    try {
+      const octokit = new Octokit({ auth: stored.token, request: { timeout: 30_000 } });
+      const userRes = await octokit.rest.users.getAuthenticated();
+      if (tokenRepoScope(userRes.headers) === false) {
+        return { connected: false, error: 'The stored GitHub token does not have the `repo` scope — deploys need it. Reconnect GitHub with a token that has repo scope.' };
+      }
+    } catch (err) {
+      const status = (err as { status?: unknown })?.status;
+      if (status === 401 || status === 403) {
+        return { connected: false, error: 'The stored GitHub token was rejected by GitHub — it may have been revoked. Reconnect GitHub.' };
+      }
+      return { connected: false, error: 'GitHub could not be reached to verify the stored GitHub token — try again.' };
+    }
     return {
       connected: true,
       source: meta.source,

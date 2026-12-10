@@ -77,17 +77,19 @@ class FakeRef {
   constructor(
     private readonly store: Map<string, unknown>,
     private readonly path: string,
+    private readonly shouldFailGet?: (() => boolean) | null,
   ) {}
 
   collection(name: string): FakeRef {
-    return new FakeRef(this.store, `${this.path}/${name}`);
+    return new FakeRef(this.store, `${this.path}/${name}`, this.shouldFailGet);
   }
 
   doc(id: string): FakeRef {
-    return new FakeRef(this.store, `${this.path}/${id}`);
+    return new FakeRef(this.store, `${this.path}/${id}`, this.shouldFailGet);
   }
 
   get(): Promise<{ exists: boolean; data: () => unknown }> {
+    if (this.shouldFailGet?.()) return Promise.reject(new Error('Firestore unavailable (test)'));
     const data = this.store.get(this.path);
     return Promise.resolve({ exists: data !== undefined, data: () => data });
   }
@@ -105,9 +107,12 @@ class FakeRef {
 
 class FakeFirestore {
   readonly store = new Map<string, unknown>();
+  /** Test hook: while set, get() rejects whenever it returns true
+   * (R2-P1-S06-M1/L3 — transient Firestore read failures). */
+  failGet: (() => boolean) | null = null;
 
   collection(name: string): FakeRef {
-    return new FakeRef(this.store, name);
+    return new FakeRef(this.store, name, () => (this.failGet?.() ?? false));
   }
 }
 
@@ -117,13 +122,28 @@ class FakeFirestore {
 // ---------------------------------------------------------------------------
 const realFetch = globalThis.fetch;
 let revokeStatus = 204;
+// R2-P1-S06-L4: the live-verify behaviour of getGitHubConnection —
+// the stubbed GET /user answers 200 with no x-oauth-scopes header by
+// default (fine-grained-PAT shape: scope unknown, accepted); the
+// checks below drive a scope-less token (x-oauth-scopes without
+// `repo`) and a rejected token (401) through these two knobs.
+let ghUserStatus = 200;
+let ghScopes: string | null = null;
 globalThis.fetch = (input: unknown, init?: RequestInit): Promise<Response> => {
   const url = input instanceof Request ? input.url : String(input);
   if (url === 'https://api.github.com/user') {
+    if (ghUserStatus !== 200) {
+      return Promise.resolve(
+        new Response(JSON.stringify({ message: 'Bad credentials' }), {
+          status: ghUserStatus,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+    }
     return Promise.resolve(
       new Response(
         JSON.stringify({ login: 'test-user', avatar_url: 'https://example.invalid/avatar.png' }),
-        { status: 200, headers: { 'content-type': 'application/json' } },
+        { status: 200, headers: { 'content-type': 'application/json', ...(ghScopes ? { 'x-oauth-scopes': ghScopes } : {}) } },
       ),
     );
   }
@@ -396,6 +416,118 @@ try {
     assert.ok(envToken, 'env fallback must still work when no stored token exists');
     assert.strictEqual(envToken.source, 'env');
     setEnv('GITHUB_TOKEN', '');
+  });
+
+  // --- R2-P1-S06-M1: a transient Firestore failure in the token read
+  // must NOT fall through to the env token — the stored token is alive
+  // but unreachable, and the old code read the failed read as "no
+  // token" and deployed under the env token's account (the D15
+  // wrong-account deploy, via a new path).
+  await check('R2-P1-S06-M1: a transient Firestore read failure refuses the env fallback', async () => {
+    useCloud();
+    setEnv('SERVER_AUTH_TOKEN', TEST_SERVER_TOKEN);
+    setEnv('GITHUB_TOKEN_ENCRYPTION_KEY', '');
+    setEnv('GITHUB_TOKEN', 'ghp_FAKEENVTOKEN');
+    await storeGitHubToken(TEST_TOKEN_A, 'oauth');
+    fake.failGet = () => true;
+    try {
+      const token = await getGitHubToken();
+      assert.strictEqual(token, null, 'env fallback must be refused when the stored-token read fails');
+      const conn = await getGitHubConnection();
+      assert.strictEqual(conn.connected, false, 'status must not report connected on a read failure');
+      assert.ok(
+        typeof conn.error === 'string' && /could not be read/i.test(conn.error),
+        `status must surface the read error, got ${String(conn.error)}`,
+      );
+      assert.strictEqual(await readStoredGitHubToken(), null, 'failed read must not return a token');
+      assert.ok(getGitHubTokenReadError(), 'a read error must be recorded for the failed read');
+    } finally {
+      fake.failGet = null;
+    }
+    // Reads restored: the stored token is readable again.
+    const read = await readStoredGitHubToken();
+    assert.ok(read, 'token must still be readable after the blip');
+    assert.strictEqual(read.token, TEST_TOKEN_A);
+    setEnv('GITHUB_TOKEN', '');
+  });
+
+  // --- R2-P1-S06-L3: when the connection says OAuth but the stored
+  // entry cannot be re-read, revocation cannot be confirmed — the
+  // disconnect must fail with the token kept, not delete the stored
+  // copy and report success with a live token at GitHub.
+  await check('R2-P1-S06-L3: OAuth disconnect fails (token kept) when the stored entry cannot be re-read', async () => {
+    useCloud();
+    setEnv('SERVER_AUTH_TOKEN', TEST_SERVER_TOKEN);
+    setEnv('GITHUB_TOKEN_ENCRYPTION_KEY', '');
+    setEnv('GITHUB_TOKEN', '');
+    await storeGitHubToken(TEST_TOKEN_A, 'oauth');
+    setEnv('GITHUB_OAUTH_CLIENT_ID', 'test-client-id');
+    setEnv('GITHUB_OAUTH_CLIENT_SECRET', 'test-client-secret');
+    revokeStatus = 204;
+    // The connection read (1st get) succeeds; the stored-entry re-read
+    // inside disconnect (2nd get) fails.
+    let getCalls = 0;
+    fake.failGet = () => ++getCalls === 2;
+    let result: { success: boolean; error?: string } | undefined;
+    try {
+      result = await disconnectGitHubToken();
+    } finally {
+      fake.failGet = null;
+    }
+    assert.ok(result, 'disconnect must return a result');
+    assert.strictEqual(result.success, false, 'unconfirmed revocation must not report success');
+    assert.ok(
+      typeof result.error === 'string' && /could not confirm revocation/i.test(result.error),
+      `error must say revocation could not be confirmed, got ${String(result.error)}`,
+    );
+    const read = await readStoredGitHubToken();
+    assert.ok(read, 'token must be kept so revocation can be retried');
+    assert.strictEqual(read.token, TEST_TOKEN_A);
+  });
+
+  // --- R2-P1-S06-L4: a stored token is live-verified on the
+  // connection path — a token revoked at GitHub, or with its `repo`
+  // scope removed after connect, must report a reconnect error
+  // instead of "connected" until a deploy fails at push time.
+  await check('R2-P1-S06-L4: a stored token without repo scope reports not connected', async () => {
+    useCloud();
+    setEnv('SERVER_AUTH_TOKEN', TEST_SERVER_TOKEN);
+    setEnv('GITHUB_TOKEN_ENCRYPTION_KEY', '');
+    setEnv('GITHUB_TOKEN', '');
+    await storeGitHubToken(TEST_TOKEN_A, 'oauth');
+    ghScopes = 'read:user';
+    try {
+      const conn = await getGitHubConnection();
+      assert.strictEqual(conn.connected, false, 'a scope-less stored token must not report connected');
+      assert.ok(
+        typeof conn.error === 'string' && /repo scope/.test(conn.error),
+        `error must name the repo scope, got ${String(conn.error)}`,
+      );
+    } finally {
+      ghScopes = null;
+    }
+    // With the scope header absent (fine-grained-PAT shape) the token
+    // is accepted again.
+    const connOk = await getGitHubConnection();
+    assert.strictEqual(connOk.connected, true, 'a token with unknown scope must still report connected');
+  });
+
+  await check('R2-P1-S06-L4: a stored token rejected by GitHub reports a reconnect error', async () => {
+    useCloud();
+    setEnv('SERVER_AUTH_TOKEN', TEST_SERVER_TOKEN);
+    setEnv('GITHUB_TOKEN_ENCRYPTION_KEY', '');
+    await storeGitHubToken(TEST_TOKEN_A, 'oauth');
+    ghUserStatus = 401;
+    try {
+      const conn = await getGitHubConnection();
+      assert.strictEqual(conn.connected, false, 'a revoked stored token must not report connected');
+      assert.ok(
+        typeof conn.error === 'string' && /rejected|revoked/i.test(conn.error),
+        `error must say the token was rejected, got ${String(conn.error)}`,
+      );
+    } finally {
+      ghUserStatus = 200;
+    }
   });
 
   // --- R1 M2: a failed OAuth revocation keeps the token and reports

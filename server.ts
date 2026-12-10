@@ -33,7 +33,7 @@ import {
 } from './server/agent/geminiService.ts';
 import { CODING_SKILLS_REGISTRY, getSkillByName } from './server/agent/skillsRegistry.ts';
 import { getFirebaseStatus, storeFirebaseConfig, deleteFirebaseConfig, parseFirebaseWebConfig, parseGoogleServicesJson, addFirebaseToProject, deployFirebaseHosting } from './server/agent/firebaseConnect.ts';
-import { getGitHubConnection, getGitHubToken, getGitHubTokenWithError, isOAuthConfigured, getOAuthCallbackUrl, newOAuthState, consumeOAuthStateOwner, buildAuthorizeUrl, exchangeCodeForToken, storeGitHubToken, deleteStoredGitHubToken, disconnectGitHubToken } from './server/agent/githubAuth.ts';
+import { getGitHubConnection, getGitHubToken, getGitHubTokenWithError, isOAuthConfigured, getOAuthCallbackUrl, newOAuthState, consumeOAuthStateOwner, buildAuthorizeUrl, exchangeCodeForToken, storeGitHubToken, deleteStoredGitHubToken, disconnectGitHubToken, tokenRepoScope } from './server/agent/githubAuth.ts';
 import { isGoogleSignInConfigured, verifyFirebaseIdToken, storeFirebaseIdentity, getGoogleConnection, disconnectFirebaseIdentity, getGoogleIdentity, isGoogleIdentityReadError, GOOGLE_IDENTITY_READ_FAILED, adoptLegacyIdentityForPairing } from './server/agent/googleSignIn.ts';
 import { canRestoreServerKeys, isKeyPoolReadFailed, isPoolStoreAvailable, probeKeyPoolStore } from './server/agent/userKeyPools.ts';
 import { listCloudSessions, getCloudSession, saveCloudSession, deleteCloudSession } from './server/agent/cloudSessions.ts';
@@ -995,8 +995,21 @@ export async function startServer() {
     // S07-H1: hydrate first so the removal targets the hydrated state,
     // then flush so the deletion reaches the cloud (bounded 10 s).
     await ensurePairingRegistryReady();
-    try { removePairing(resolvePairingId(req) || ''); } catch { /* registry write failed — unpair still succeeds */ }
+    const pairingId = resolvePairingId(req);
+    try { removePairing(pairingId || ''); } catch { /* registry write failed — unpair still succeeds */ }
     await flushPairingRegistryToCloud();
+    // R2-P1-S06-L9: mirror revoke — best-effort delete the pairing's
+    // stored GitHub token and Google identity, so orphaned credentials
+    // do not accumulate under an id nobody holds anymore (the cookie
+    // is cleared below, so re-pairing mints a fresh id and can never
+    // reclaim them). Failures are logged, not reported: unpair itself
+    // already succeeded.
+    if (pairingId) {
+      const tokenDeleted = await deleteStoredGitHubToken(pairingId).catch(() => false);
+      if (!tokenDeleted) console.warn(`[pairings] Unpaired ${pairingId}: its stored GitHub token could not be deleted (Firestore delete failed — the local file copy was kept).`);
+      const identityDisconnected = await disconnectFirebaseIdentity(pairingId).catch(() => ({ success: false }));
+      if (!identityDisconnected.success) console.warn(`[pairings] Unpaired ${pairingId}: its stored Google identity could not be deleted (the cloud store was unreachable — the sign-in is still stored).`);
+    }
     clearServerAuthCookie(res);
     clearPairingIdCookie(res);
     res.json({ success: true });
@@ -1042,6 +1055,16 @@ export async function startServer() {
     // delete is logged, not reported as a revoke failure.
     const tokenDeleted = await deleteStoredGitHubToken(id).catch(() => false);
     if (!tokenDeleted) console.warn(`[pairings] Revoked pairing ${id}: its stored GitHub token could not be deleted (Firestore delete failed — the local file copy was kept).`);
+    // R2-P1-S06-M4: revoking must also delete the pairing's stored
+    // Google identity — otherwise a revoked browser's already-queued
+    // / detached work keeps resolving the revoked pairing's uid and
+    // spending that account's key pool. Best-effort, like the token
+    // delete above: the revocation is already recorded. (The
+    // runtime isPairingRevoked enforcement in the jobs pump /
+    // runJobTurn / detached turns / boot resume belongs to slice 07,
+    // not here.)
+    const identityDisconnected = await disconnectFirebaseIdentity(id).catch(() => ({ success: false }));
+    if (!identityDisconnected.success) console.warn(`[pairings] Revoked pairing ${id}: its stored Google identity could not be deleted (the cloud store was unreachable — the sign-in is still stored).`);
     const revokedOwner = ownerKeyForPairing(id);
     for (const store of ['google', 'site'] as const) {
       if (getCookieStoreOwner(store) === revokedOwner) releaseCookieStoreOwner(store);
@@ -3940,7 +3963,16 @@ export async function startServer() {
       const token = resolved.token?.token;
       if (!token) return res.json({ configured: false });
       const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
-      const { data: user } = await octokit.rest.users.getAuthenticated();
+      const userRes = await octokit.rest.users.getAuthenticated();
+      // R2-P1-S06-L4: status live-verifies identity but never checked
+      // scope for a stored token — a scope-less stored token reported
+      // configured until a deploy failed at push time. Only a PROVEN
+      // lack of `repo` scope refuses it (a missing header means a
+      // fine-grained PAT / installation token, which is accepted).
+      if (tokenRepoScope(userRes.headers) === false) {
+        return res.json({ configured: false, error: 'The GitHub token does not have the `repo` scope — deploys need it. Reconnect GitHub with a token that has repo scope.' });
+      }
+      const { data: user } = userRes;
       res.json({
         configured: true,
         user: user.login,
@@ -4167,7 +4199,11 @@ export async function startServer() {
       const result = await storeFirebaseConfig(config);
       res.json({ success: true, projectId: result.projectId, verified: result.verified, warning: result.warning || null, message: result.verified ? `Firebase connected (project: ${result.projectId}).` : `Firebase saved for project ${result.projectId}, but the live test could not reach Google.` });
     } catch (err: unknown) {
-      res.status(400).json({ error: errMsg(err, 'Failed to connect Firebase.') });
+      // R2-P1-S06-L8: a persistence failure (config save) is a 500,
+      // not a 400 — the old code returned 400 for everything, so a
+      // disk failure looked like a malformed pasted config.
+      const message = errMsg(err, 'Failed to connect Firebase.');
+      res.status(message.includes('Could not save the Firebase config') ? 500 : 400).json({ error: message });
     }
   }));
 
@@ -4215,7 +4251,11 @@ export async function startServer() {
       return res.status(400).json({ error: 'apiKey and projectId are required.' });
     } catch (err: unknown) {
       console.error('Firebase Setup Error:', err);
-      res.status(400).json({ error: errMsg(err, 'Failed to setup Firebase.') });
+      // R2-P1-S06-L8: same 500-for-persistence rule as
+      // /api/firebase/connect — a config-save failure is server-side,
+      // not bad client input.
+      const message = errMsg(err, 'Failed to setup Firebase.');
+      res.status(message.includes('Could not save the Firebase config') ? 500 : 400).json({ error: message });
     }
   }));
 
@@ -4553,9 +4593,12 @@ service cloud.firestore {
       // ("Could not save your Google sign-in") — a server-side
       // Firestore/file failure, not a bad client request. Persistence
       // failures are a 500; token-verification failures stay a 400.
+      // R2-P1-S06-M2: a verification timeout (hung Auth backend) is
+      // likewise a retryable server-side failure, not a bad token.
       const message = errMsg(err);
       const isPersistenceFailure = message.includes('Could not save your Google sign-in');
-      res.status(isPersistenceFailure ? 500 : 400).json({ success: false, error: message });
+      const isVerificationTimeout = message.includes('Firebase ID token verification timed out');
+      res.status(isPersistenceFailure || isVerificationTimeout ? 500 : 400).json({ success: false, error: message });
     }
   }));
   app.get('/api/google/connection', toAsyncHandler(async (req, res) => {

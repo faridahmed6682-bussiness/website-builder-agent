@@ -93,6 +93,10 @@ export function roleForEmail(email: string | null | undefined): GoogleUserRole {
  * first triggers durableMemory's lazy once-guarded init; without it
  * getApps() would stay empty even with the env vars set. */
 function getAdminAuth(): Auth | null {
+  // Test-only override (setAdminAuthForTests): lets the timeout tests
+  // drive a hanging verifyIdToken / getUser with no live Firebase.
+  // undefined = unset (normal path); null = SDK unavailable.
+  if (authOverride !== undefined) return authOverride;
   getFirestoreDb();
   try {
     if (getApps().length === 0) return null;
@@ -100,6 +104,13 @@ function getAdminAuth(): Auth | null {
   } catch {
     return null;
   }
+}
+
+/** Test-only Admin Auth handle override (see getAdminAuth). Production
+ * never sets it. Pass undefined to clear the override. */
+let authOverride: Auth | null | undefined;
+export function setAdminAuthForTests(auth: Auth | null | undefined): void {
+  authOverride = auth;
 }
 
 /** True when the Firebase Admin SDK is available — i.e. sign-in can be
@@ -135,8 +146,16 @@ export function isGoogleSignInConfigured(): boolean {
     // it). Require the fields a service-account credential actually
     // needs: a non-empty `private_key` and `client_email`.
     const rec = parsed as Record<string, unknown>;
-    return typeof rec.private_key === 'string' && !!rec.private_key.trim() &&
-      typeof rec.client_email === 'string' && !!rec.client_email.trim();
+    if (typeof rec.private_key !== 'string' || !rec.private_key.trim()) return false;
+    if (typeof rec.client_email !== 'string' || !rec.client_email.trim()) return false;
+    // R2-P1-S06-L2: a non-empty garbage string in `private_key` (truncated
+    // key, pasted JWT) still reported configured, while the Admin SDK
+    // cannot initialise from it — so /api/google/config said ready and
+    // every sign-in failed. Require the key to look like a PEM block and
+    // the client email to look like a service account
+    // (@*.iam.gserviceaccount.com).
+    if (!rec.private_key.includes('-----BEGIN PRIVATE KEY-----')) return false;
+    return /^[^\s@]+@[^\s@]+\.iam\.gserviceaccount\.com$/.test(rec.client_email.trim());
   } catch {
     return false;
   }
@@ -516,7 +535,13 @@ async function revalidateStoredIdentity(identity: GoogleIdentity): Promise<Googl
   const auth = getAdminAuth();
   if (!auth) return identity;
   try {
-    const user = await auth.getUser(identity.uid);
+    // R2-P1-S06-M3: the bare getUser() used to stall this read forever
+    // when the Auth backend hung — every stored-identity consumer (turn
+    // fallback, Keys page, connection probe) funnels through here. Race
+    // it through getWithReadTimeout like the Firestore reads; a timeout
+    // lands in the transient branch below and fails OPEN on the stored
+    // identity, exactly like any other Auth failure.
+    const user = await getWithReadTimeout(auth.getUser(identity.uid));
     if (user.disabled) {
       console.warn('[google-signin] Stored Google identity belongs to a disabled Firebase account — treating as signed out.');
       return null;
@@ -581,7 +606,10 @@ export async function revalidateCheckpointUid(
   const auth = getAdminAuth();
   if (!auth) return uid;
   try {
-    const user = await auth.getUser(uid);
+    // R2-P1-S06-L1: same unbounded getUser as M3, on the resume path —
+    // race it through getWithReadTimeout; a timeout fails OPEN on the
+    // checkpointed uid via the transient branch below.
+    const user = await getWithReadTimeout(auth.getUser(uid));
     if (user.disabled) {
       console.warn('[google-signin] Checkpointed Google uid belongs to a disabled Firebase account — not trusting it for resume.');
       return null;
@@ -897,7 +925,20 @@ async function defaultVerifyIdToken(idToken: string): Promise<FirebaseIdTokenCla
   if (!auth) {
     throw new Error('Google sign-in is not configured — Firebase Admin SDK is unavailable on the server.');
   }
-  const decoded: DecodedIdToken = await auth.verifyIdToken(idToken);
+  // R2-P1-S06-M2: the bare verifyIdToken() used to stall sign-in
+  // forever when the Auth backend hung (or a cert fetch stalled) —
+  // race it through getWithReadTimeout like the Firestore reads, and
+  // rethrow a timeout as its own retryable error so the sign-in route
+  // can answer 500 (not 400) for it.
+  let decoded: DecodedIdToken;
+  try {
+    decoded = await getWithReadTimeout(auth.verifyIdToken(idToken));
+  } catch (err) {
+    if (err instanceof Error && err.message === 'Firestore read timeout') {
+      throw new Error('Firebase ID token verification timed out — the Firebase Auth backend did not answer. Try signing in again.');
+    }
+    throw err;
+  }
   return {
     uid: decoded.uid,
     email: typeof decoded.email === 'string' ? decoded.email : '',
@@ -918,6 +959,15 @@ async function defaultVerifyIdToken(idToken: string): Promise<FirebaseIdTokenCla
  *
  * - `uid` and `email` must be present — the pool key and the admin
  *   check both depend on them.
+ * - R2-P1-S06-H1: an UNVERIFIED email must never sign in as admin.
+ *   The server accepts any valid ID token for the project, not only
+ *   Google-provider tokens, and an email/password account can be
+ *   created for an admin address without verification — so a token
+ *   whose email is one of the two admin addresses is rejected unless
+ *   `email_verified` is true. Google-provider sign-ins always carry
+ *   `email_verified: true`, so the real flow is unaffected. A
+ *   non-admin unverified email still verifies (the flag rides
+ *   through); only the admin grant is gated.
  */
 export async function verifyFirebaseIdToken(idToken: string): Promise<FirebaseIdentityProfile> {
   if (!idToken || typeof idToken !== 'string') {
@@ -927,6 +977,9 @@ export async function verifyFirebaseIdToken(idToken: string): Promise<FirebaseId
   if (!claims || typeof claims !== 'object') throw new Error('Firebase ID token could not be verified.');
   if (!claims.uid) throw new Error('Firebase ID token has no uid.');
   if (!claims.email) throw new Error('Firebase ID token has no email.');
+  if (isAdmin(claims.email) && claims.email_verified !== true) {
+    throw new Error('Firebase ID token email is not verified — an unverified email cannot sign in as an admin.');
+  }
   return {
     uid: claims.uid,
     email: claims.email,

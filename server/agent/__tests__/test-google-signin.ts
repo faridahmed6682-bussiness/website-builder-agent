@@ -13,7 +13,8 @@
 //   - isGoogleSignInConfigured needs FIREBASE_SERVICE_ACCOUNT_JSON only.
 //   - verifyFirebaseIdToken: unknown / expired / tampered / missing uid /
 //     missing email all rejected; the decoded uid + email_verified ride
-//     through.
+//     through. An UNVERIFIED email is rejected for an admin address
+//     (R2-P1-S06-H1) but still verifies for a non-admin.
 //   - Admins (user order 2026-12-06 ~00:12): faridahmed6682@gmail.com
 //     and foridahmed6682@gmail.com get role 'admin'; any other email
 //     gets 'user'; the check is case-insensitive. The role is derived
@@ -27,6 +28,7 @@
 import assert from 'node:assert';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import type { Auth } from 'firebase-admin/auth';
 
 // Fake Firebase uids (test fixtures only — not real account ids).
 const UID_A = 'firebase-uid-aaa-00000000000000000001';
@@ -44,8 +46,11 @@ const {
   storeFirebaseIdentity,
   disconnectFirebaseIdentity,
   getGoogleConnection,
+  revalidateCheckpointUid,
+  setAdminAuthForTests,
   setFirebaseIdTokenVerifierForTests,
 } = await import('../googleSignIn.ts');
+const { setFirestoreReadTimeoutMsForTests } = await import('../userKeyPools.ts');
 
 const failures: string[] = [];
 let checks = 0;
@@ -68,8 +73,9 @@ function setEnv(name: string, value: string | undefined): void {
 // string selects the decoded payload. Unknown / expired / tampered
 // tokens throw, modelling the Admin SDK rejecting them; malformed
 // payloads (missing uid / missing email) are returned so the module's
-// own validation must reject them.
-setFirebaseIdTokenVerifierForTests(async (idToken: string) => {
+// own validation must reject them. Kept as a named const so the
+// timeout checks below can restore it after clearing the override.
+const stubVerifier = async (idToken: string) => {
   if (idToken === 'good-admin') {
     return { uid: UID_A, email: 'faridahmed6682@gmail.com', email_verified: true, name: 'Farid Ahmed' };
   }
@@ -82,6 +88,9 @@ setFirebaseIdTokenVerifierForTests(async (idToken: string) => {
   if (idToken === 'good-unverified') {
     return { uid: UID_A, email: 'faridahmed6682@gmail.com', email_verified: false };
   }
+  if (idToken === 'good-unverified-user') {
+    return { uid: UID_USER, email: 'someone.else@example.com', email_verified: false };
+  }
   if (idToken === 'no-uid') {
     return { uid: '', email: 'faridahmed6682@gmail.com', email_verified: true };
   }
@@ -89,7 +98,8 @@ setFirebaseIdTokenVerifierForTests(async (idToken: string) => {
     return { uid: UID_A, email: '', email_verified: true };
   }
   throw new Error('Invalid Firebase ID token.');
-});
+};
+setFirebaseIdTokenVerifierForTests(stubVerifier);
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const IDENTITY_A_FILE = path.join(DATA_DIR, `google-identity-${PAIRING_A}.json`);
@@ -124,6 +134,20 @@ async function main(): Promise<void> {
       setEnv('FIREBASE_SERVICE_ACCOUNT_JSON', undefined);
       assert.equal(isGoogleSignInConfigured(), false);
     });
+    await check('config: a malformed service-account key is not configured (R2-P1-S06-L2)', () => {
+      // A non-empty garbage string in private_key (truncated key,
+      // pasted JWT) used to report configured while the Admin SDK
+      // cannot initialise from it — and a client_email that is not a
+      // service-account address likewise. Both shapes are required.
+      setEnv('FIREBASE_SERVICE_ACCOUNT_JSON', '{"type":"service_account","project_id":"test","private_key":"not-a-pem-key","client_email":"test@test.iam.gserviceaccount.com"}');
+      assert.equal(isGoogleSignInConfigured(), false);
+      setEnv('FIREBASE_SERVICE_ACCOUNT_JSON', '{"type":"service_account","project_id":"test","private_key":"-----BEGIN PRIVATE KEY-----\\ntest\\n-----END PRIVATE KEY-----\\n","client_email":"someone@example.com"}');
+      assert.equal(isGoogleSignInConfigured(), false);
+      setEnv('FIREBASE_SERVICE_ACCOUNT_JSON', '{"type":"service_account","project_id":"test","private_key":"-----BEGIN PRIVATE KEY-----\\ntest\\n-----END PRIVATE KEY-----\\n","client_email":"test@test.iam.gserviceaccount.com"}');
+      assert.equal(isGoogleSignInConfigured(), true);
+      setEnv('FIREBASE_SERVICE_ACCOUNT_JSON', undefined);
+      assert.equal(isGoogleSignInConfigured(), false);
+    });
     await check('config: no GIS client id is consulted anymore', () => {
       setEnv('GOOGLE_SIGNIN_CLIENT_ID', 'anything.apps.googleusercontent.com');
       setEnv('FIREBASE_SERVICE_ACCOUNT_JSON', undefined);
@@ -137,9 +161,17 @@ async function main(): Promise<void> {
       assert.equal(p.email_verified, true);
       assert.equal(p.name, 'Farid Ahmed');
     });
-    await check('verify: unverified email still verifies (flag rides through)', async () => {
-      const p = await verifyFirebaseIdToken('good-unverified');
-      assert.equal(p.uid, UID_A);
+    await check('verify: unverified email is rejected for an admin address (R2-P1-S06-H1)', async () => {
+      // The old test pinned the hole as intended behaviour
+      // ('unverified email still verifies') — the stub token carries
+      // the ADMIN email with email_verified: false, and must now be
+      // rejected: an unverified-email token must never sign in as
+      // admin.
+      await assert.rejects(() => verifyFirebaseIdToken('good-unverified'), /not verified/);
+    });
+    await check('verify: unverified email still verifies for a non-admin (flag rides through)', async () => {
+      const p = await verifyFirebaseIdToken('good-unverified-user');
+      assert.equal(p.uid, UID_USER);
       assert.equal(p.email_verified, false);
     });
     for (const [token, label] of [
@@ -208,8 +240,58 @@ async function main(): Promise<void> {
       assert.equal(await getGoogleIdentity(PAIRING_A), null);
       assert.equal((await getGoogleIdentity(PAIRING_B))?.uid, UID_B);
     });
+
+    // --- Timeout bounds (R2-P1-S06-M2/M3/L1) --------------------------------
+    // A stub Admin Auth whose verifyIdToken / getUser never settle
+    // (a hung Auth backend), driven through setAdminAuthForTests with
+    // a 50 ms read timeout so the checks run fast instead of waiting
+    // out the production 2500 ms.
+    const hangingAuth = {
+      verifyIdToken: () => new Promise<never>(() => {}),
+      getUser: () => new Promise<never>(() => {}),
+    } as unknown as Auth;
+    await check('verify: a hung Auth backend times out instead of stalling sign-in (R2-P1-S06-M2)', async () => {
+      setFirebaseIdTokenVerifierForTests(null);
+      setAdminAuthForTests(hangingAuth);
+      setFirestoreReadTimeoutMsForTests(50);
+      try {
+        await assert.rejects(() => verifyFirebaseIdToken('good-admin'), /timed out/);
+      } finally {
+        setFirestoreReadTimeoutMsForTests(null);
+        setAdminAuthForTests(undefined);
+        setFirebaseIdTokenVerifierForTests(stubVerifier);
+      }
+    });
+    await check('identity: a hung Auth backend fails OPEN on the stored identity (R2-P1-S06-M3)', async () => {
+      await storeFirebaseIdentity(PAIRING_A, { uid: UID_A, email: 'faridahmed6682@gmail.com', email_verified: true });
+      setAdminAuthForTests(hangingAuth);
+      setFirestoreReadTimeoutMsForTests(50);
+      try {
+        const stored = await getGoogleIdentity(PAIRING_A);
+        assert.ok(stored, 'hung revalidation must fail open on the stored identity');
+        assert.equal(stored.uid, UID_A);
+      } finally {
+        setFirestoreReadTimeoutMsForTests(null);
+        setAdminAuthForTests(undefined);
+      }
+    });
+    await check('checkpoint: a hung Auth backend fails OPEN on the checkpointed uid (R2-P1-S06-L1)', async () => {
+      setAdminAuthForTests(hangingAuth);
+      setFirestoreReadTimeoutMsForTests(50);
+      try {
+        assert.equal(await revalidateCheckpointUid(UID_A, Date.now()), UID_A);
+      } finally {
+        setFirestoreReadTimeoutMsForTests(null);
+        setAdminAuthForTests(undefined);
+      }
+    });
   } finally {
     setFirebaseIdTokenVerifierForTests(null);
+    // Guarded: on un-fixed code this test-only export does not exist
+    // yet, and the finally must not crash before the failure summary
+    // prints (the M2/M3/L1 checks themselves fail loudly above).
+    setAdminAuthForTests?.(undefined);
+    setFirestoreReadTimeoutMsForTests(null);
     setEnv('FIREBASE_SERVICE_ACCOUNT_JSON', savedServiceAccount);
     setEnv('GOOGLE_SIGNIN_CLIENT_ID', undefined);
     for (const f of [IDENTITY_A_FILE, IDENTITY_B_FILE]) {
