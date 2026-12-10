@@ -283,7 +283,7 @@ await check('publish: explicit draft:false opens a ready PR (override honored)',
     { ...baseOpts(), draft: false },
     depsWithMock(mock.executeMcpTool),
   );
-  assert.deepStrictEqual(result, { branch: BRANCH, prNumber: 42, prUrl: PR_URL });
+  assert.deepStrictEqual(result, { branch: BRANCH, defaultBranch: 'main', prNumber: 42, prUrl: PR_URL });
   const pr = mock.calls[4].args as Record<string, unknown>;
   assert.strictEqual(pr.draft, false);
 });

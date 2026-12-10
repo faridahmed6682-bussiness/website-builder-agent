@@ -539,7 +539,7 @@ export const McpConfigSection: React.FC<{
                           <button
                             type="button"
                             onClick={() => void handleStartRepoWork(server)}
-                            disabled={repoWorkBusy || savingId === 'github' || githubConnected !== true}
+                            disabled={repoWorkBusy || savingIds.has('github') || githubConnected !== true}
                             className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-lg font-semibold cursor-pointer"
                           >
                             {repoWorkBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : 'Connect repo & open draft PR'}
