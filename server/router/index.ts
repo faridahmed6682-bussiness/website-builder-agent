@@ -119,7 +119,16 @@ export function explicitModelGoesFirst(
 }
 
 function resolveAutoModel(auto: string): string {
-  const chain = (task: TaskKind): string[] => getChainForTask(task, undefined, 8).map((e) => e.model);
+  // Merge fix (audit triage): filter router pseudo-models out of the
+  // chain — with an empty live catalog getChainForTask returns only the
+  // ROUTER_CHAINS floor (['auto:fast', 'auto:balanced']), so cheap()
+  // would return the chain tail 'auto:balanced' and the auto:smart /
+  // auto:balanced branches could return an 'auto:' alias that no
+  // provider is keyed for (slice 23 changed providerOfModel's default
+  // to 'freellmapi'). Filtering lets cheap() fall back to the
+  // hardcoded 'gemini-3.5-flash-lite' and the other branches to their
+  // hardcoded real models.
+  const chain = (task: TaskKind): string[] => getChainForTask(task, undefined, 8).map((e) => e.model).filter((m) => !m.startsWith('auto:'));
   const cheap = (): string => {
     const chat = chain('chat');
     return chat.find((id) => /flash-lite|gpt-oss-20b|lfm-3/i.test(id)) || chat[chat.length - 1] || 'gemini-3.5-flash-lite';
