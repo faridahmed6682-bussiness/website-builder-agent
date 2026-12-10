@@ -28,6 +28,24 @@ const RESOLVE_EXTENSIONS = ['.tsx', '.ts', '.jsx', '.js', '.mjs', '.json', '.css
 const MAX_CHECKED_FILES = 80;
 const MAX_DIAGNOSTICS = 25;
 
+/** D-slice (2026-12-10): wall-clock budget for one in-process check —
+ * 30 s, the same number as the tsc-subprocess timeout in the
+ * node_modules branch of compile_applet (geminiService.ts:
+ * `execFilePromise(tscBin, …, { timeout: 30000 })`). The in-process
+ * checker used to have NO timeout at all, so a pathological project
+ * could hold the verification phase open indefinitely. */
+export const PROJECT_CHECK_TIMEOUT_MS = 30_000;
+
+/** D-slice: render a timeout budget the way the tsc branch reports
+ * its own ("tsc timed out after 30s"). */
+function formatTimeoutBudget(timeoutMs: number): string {
+  if (timeoutMs >= 1000) {
+    const secs = timeoutMs / 1000;
+    return `${Number.isInteger(secs) ? String(secs) : secs.toFixed(1)}s`;
+  }
+  return `${String(timeoutMs)}ms`;
+}
+
 const NODE_BUILTINS = new Set([
   'assert', 'buffer', 'child_process', 'cluster', 'console', 'crypto', 'dgram',
   'dns', 'events', 'fs', 'http', 'http2', 'https', 'module', 'net', 'os',
@@ -57,6 +75,12 @@ export interface ProjectCheckResult {
    * verdict exists). Callers must not claim TypeScript was verified
    * when this is set — `ok` is false in that case too. */
   typeCheckError?: string;
+  /** D-slice (2026-12-10): set when the check hit its wall-clock
+   * budget (PROJECT_CHECK_TIMEOUT_MS) before a verdict existed. The
+   * check did not complete — never a pass. Callers report it with the
+   * existing `timedOut` / `typeCheckError` shapes (same as the tsc
+   * branch's timeout in compile_applet). */
+  timedOut?: boolean;
   /** Bare npm packages the code imports but package.json does not
    * declare (and node_modules does not have) — the exact names an
    * install call needs. Empty when there is no package.json (nothing
@@ -1071,8 +1095,31 @@ export async function hasTypeScriptCodeFiles(projectDir: string): Promise<boolea
 /**
  * Validate cross-file imports, named/default exports, declared dependencies, and
  * TypeScript semantics inside a session project directory.
+ *
+ * D-slice (2026-12-10): `opts.timeoutMs` (default
+ * PROJECT_CHECK_TIMEOUT_MS, 30 s) bounds the check. The deadline is
+ * enforced at every awaited phase boundary and — critically — before
+ * the synchronous `ts.createProgram` phase starts: a program already
+ * running cannot be pre-empted on this thread, so a check that already
+ * spent its budget never starts the expensive program. A timeout
+ * returns `{ ok: false, timedOut: true, typeCheckError }` (never a
+ * pass) and is never cached, so a retry re-runs the check.
  */
-export async function checkProjectImportsAndTypes(projectDir: string): Promise<ProjectCheckResult> {
+export async function checkProjectImportsAndTypes(
+  projectDir: string,
+  opts?: { timeoutMs?: number },
+): Promise<ProjectCheckResult> {
+  const timeoutMs = opts?.timeoutMs ?? PROJECT_CHECK_TIMEOUT_MS;
+  const deadlineMs = Date.now() + timeoutMs;
+  const timedOutResult = (filesChecked: number): ProjectCheckResult => ({
+    ok: false,
+    filesChecked,
+    issues: [],
+    typeCheckRan: false,
+    typeCheckError: `TypeScript check timed out after ${formatTimeoutBudget(timeoutMs)}`,
+    timedOut: true,
+    unlistedDependencies: [],
+  });
   const resolvedDir = path.resolve(projectDir);
   const allRelFiles: string[] = [];
 
@@ -1104,6 +1151,11 @@ export async function checkProjectImportsAndTypes(projectDir: string): Promise<P
   const cached = projectCheckCache.get(resolvedDir);
   if (cached && cached.fingerprint === fingerprint) return cached.result;
 
+  // D-slice: a cached verdict is free, so the budget only starts
+  // mattering once real work begins — from here on, every awaited
+  // phase checks the deadline before doing more work.
+  if (Date.now() > deadlineMs) return timedOutResult(codeRelFiles.length);
+
   const allRelSet = new Set(allRelFiles);
   let hasPkgJson = false;
   let declaredDeps = new Set<string>();
@@ -1118,6 +1170,9 @@ export async function checkProjectImportsAndTypes(projectDir: string): Promise<P
   const importMap = new Map<string, ImportEntry[]>();
 
   for (const rel of codeRelFiles) {
+    // D-slice: the file-read phase is awaited, so the deadline can
+    // fire between reads instead of only after the whole check.
+    if (Date.now() > deadlineMs) return timedOutResult(codeRelFiles.length);
     const code = await fs.readFile(path.join(resolvedDir, rel), 'utf-8').catch(() => '');
     const parsed = parseExportsAndImports(rel, code);
     exportMap.set(rel, parsed.exports);
@@ -1227,6 +1282,11 @@ export async function checkProjectImportsAndTypes(projectDir: string): Promise<P
   let typeCheckRan = false;
   let typeCheckError: string | undefined;
   try {
+    // D-slice: the budget gates the synchronous ts.createProgram
+    // phase — a program already running cannot be pre-empted on this
+    // thread, so a check that already spent its budget never starts
+    // it. (The 80-file cap bounds a program that does start.)
+    if (Date.now() > deadlineMs) return timedOutResult(codeRelFiles.length);
     const codeAbs = codeRelFiles.map((rel) => path.join(resolvedDir, rel));
     const tsIssues = runInProcessTypeCheck(resolvedDir, codeAbs, declaredDeps, allRelSet, tsPaths);
     typeCheckRan = codeRelFiles.some((f) => /\.(?:ts|tsx)$/i.test(f));

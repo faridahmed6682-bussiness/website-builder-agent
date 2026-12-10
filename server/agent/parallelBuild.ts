@@ -54,6 +54,7 @@ import { ownerKeyForPairing } from './sessionOwnership.ts';
 import { deployHtmlFile } from './websiteDeployer.ts';
 import { addLlmStep, costTierOfModel, estimateTokens, type TurnUsage } from './usage.ts';
 import { logMemoryUsage } from './memoryInstrumentation.ts';
+import { isTurnTimeLimitEnforced } from './verifyEscalation.ts';
 import {
   AIDER_EDIT_FORMAT_INSTRUCTIONS,
   applyAiderEdits,
@@ -1539,7 +1540,14 @@ export async function runParallelCoders(opts: {
         runAbort.abort(new DOMException('Cancelled by user', 'AbortError'));
         return;
       }
-      if (process.env.DISABLE_TURN_TIMEOUT !== 'true' && opts.execCtx.turnDeadlineMs && Date.now() >= opts.execCtx.turnDeadlineMs) {
+      // D-slice (2026-12-10, diagnosis §1.4): the deadline abort must
+      // go through the SAME gate as every other enforcement site
+      // (isTurnTimeLimitEnforced) — the old check read DISABLE_TURN_TIMEOUT
+      // + turnDeadlineMs inline, so any future caller that set a deadline
+      // would re-arm the coder abort even while the limit is supposed
+      // to be off (in live the limit is disabled and the deadline is
+      // deleted, so this is inert there — but it must stay inert).
+      if (isTurnTimeLimitEnforced(opts.execCtx) && opts.execCtx.turnDeadlineMs && Date.now() >= opts.execCtx.turnDeadlineMs) {
         runAbort.abort(new DOMException('Turn deadline reached', 'AbortError'));
       }
     };

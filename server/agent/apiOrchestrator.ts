@@ -72,12 +72,17 @@ import {
   type ActiveTurn,
   type FailedApiAttempt,
   type PersistedTurnRecord,
+  type TurnCompileVerdict,
 } from "./turnState.ts";
 // R1 C1/H1/M1: tool-failure escalation (OpenRouter :free, never Hydrogen),
 // verify-gated escalation decisions, and Qwen-style loop discipline
 // (duplicate-call answers + stuck-loop detection). All three modules are
 // pure / filesystem-only — no import cycles with this orchestrator.
-import { escalationDecision, verifyRepairPrompt, escalationLogLine, REPAIR_CONFIG_GUARDRAIL, finalCheckGiveUpDecision, MAX_REPAIR_ROUNDS, MAX_FINAL_ROUND_EXTENSIONS, TURN_MAX_MS, repairBudgetCheck, repairCapStopNote, type RepairBudgetCheck } from "./verifyEscalation.ts";
+import { escalationDecision, verifyRepairPrompt, escalationLogLine, REPAIR_CONFIG_GUARDRAIL, finalCheckGiveUpDecision, MAX_REPAIR_ROUNDS, MAX_FINAL_ROUND_EXTENSIONS, TURN_MAX_MS, repairBudgetCheck, repairCapStopNote, isTurnTimeLimitEnforced, type RepairBudgetCheck } from "./verifyEscalation.ts";
+// D-slice: the gate lives in verifyEscalation.ts (pure leaf module) so
+// parallelBuild.ts can call it without a module cycle; re-exported here
+// so existing importers keep working unchanged.
+export { isTurnTimeLimitEnforced };
 import {
   dedupeToolCalls,
   createLoopTracker,
@@ -312,11 +317,18 @@ export function setSharedProviderUsesForTests(provider: string, usesToday: numbe
 
 // ---------------------------------------------------------------------------
 // Per-turn cancellation (Live Browser tab "Take over" + the Stop button).
-// The frontend aborts its fetch AND POSTs /api/gemini/cancel; both land
-// here. The agent loops check isTurnCancelled at every round boundary and
-// stop issuing tool calls. A fresh turn clears its flag at start, so a
-// cancel can never leak into the next turn. A client disconnect (fetch
-// abort) marks the turn cancelled the same way — see handleOrchestratedChat.
+// The frontend aborts its fetch AND POSTs /api/gemini/cancel; only the
+// POST lands here. The agent loops check isTurnCancelled at every round
+// boundary and stop issuing tool calls. A fresh turn clears its flag at
+// start, so a cancel can never leak into the next turn. A client
+// disconnect (fetch abort / SSE close / page reload) does NOT cancel the
+// turn — there is no res.on('close') handler in this file and
+// handleOrchestratedChat registers none on the chat response; the turn
+// keeps running and a later client re-attaches to it (see server.ts
+// /api/gemini/cancel: "explicit Stop/cancel is the ONLY way a client
+// ends a turn early (SSE disconnect/page reload never cancels the
+// server turn)"). The old sentence claiming otherwise was false and
+// is corrected here (diagnosis 2026-12-10 §4.3).
 // ---------------------------------------------------------------------------
 const cancelledTurns = new Set<string>();
 const cancelledTurnIds = new Set<string>();
@@ -395,26 +407,10 @@ export function isTurnCancelledFor(execCtx: { sessionId?: string; jobId?: string
   return isTurnCancelled(execCtx.sessionId) || isJobTurnCancelled(execCtx.jobId) || (!!execCtx.turnId && cancelledTurnIds.has(execCtx.turnId));
 }
 
-/**
- * Determines whether the turn-level wall-clock time limit (TURN_MAX_MS)
- * is enforced.
- * User request: "১০ মিনিটের টার্ন সময সীমা কোন থাকবে না, যতক্ষণ কাজ শেষ করতে লাগে কাজ করতে থাকবে"
- * In live operation, turn time limits are disabled so builds, background coders,
- * and verifications run to completion without being cut off.
- * Timeouts remain active in automated test suites (NODE_ENV === 'test') or when
- * explicitly enabled via ENABLE_TURN_TIMEOUT='true' or caller-supplied turnDeadlineMs.
- */
-export function isTurnTimeLimitEnforced(execCtx?: ToolExecutionContext): boolean {
-  if (process.env.DISABLE_TURN_TIMEOUT === 'true') return false;
-  if (process.env.ENABLE_TURN_TIMEOUT === 'true') return true;
-  if (process.env.NODE_ENV === 'test') return true;
-  if (execCtx?.turnDeadlineMs !== undefined) return true;
-  return false;
-}
-
 // H4: per-round abort wiring — one AbortSignal that fires on (a) a
 // wall-clock timeout (default 120 s) or (b) the user stopping the turn
-// (Stop / Take over / client disconnect). Loops pass this signal into the
+// (Stop / Take over via POST /api/gemini/cancel — a client disconnect
+// does NOT stop it; see the cancellation block above). Loops pass this signal into the
 // round fetch / chat.sendMessageStream so Stop aborts the in-flight stream
 // immediately instead of waiting for the next round boundary. Callers MUST
 // call dispose() when the round's stream phase ends (it is called in a
@@ -2293,7 +2289,7 @@ export function formatStepResultOutput(toolName: string, toolResult: Record<stri
   return joined ? joined.slice(0, 1400) : undefined;
 }
 
-function mapToolToActionStep(toolName: string, args: unknown): { kind: ActionStepKind; label: string; detail: string; filePath?: string } {
+function mapToolToActionStep(toolName: string, args: unknown, projectDir?: string): { kind: ActionStepKind; label: string; detail: string; filePath?: string } {
   const a = isRecord(args) ? args : {};
   let kind: ActionStepKind = 'command';
   let label = 'Ran command';
@@ -2448,7 +2444,7 @@ function mapToolToActionStep(toolName: string, args: unknown): { kind: ActionSte
 
   const filePathsList = strArrField(a, 'FilePaths');
   const packageNamesList = strArrField(a, 'PackageNames');
-  const detail =
+  const derivedDetail =
     filePath ||
     strField(a, 'SkillName') ||
     (filePathsList ? filePathsList.join(', ') : '') ||
@@ -2468,6 +2464,16 @@ function mapToolToActionStep(toolName: string, args: unknown): { kind: ActionSte
     strField(a, 'text') ||
     strField(a, 'key') ||
     '';
+  // D-slice (2026-12-10, diagnosis §2.3): compile_applet takes NO
+  // parameters, so no args field can ever supply a detail — the step
+  // was output-less AND detail-less, and normalizeSettledSteps stamps
+  // the generic "Turn ended or timed out before this step completed."
+  // text onto exactly such a step at any unsuccessful settle. The
+  // session project dir is the honest detail for a project-wide
+  // compile, so the generic text can no longer misfire on it.
+  const detail =
+    derivedDetail ||
+    ((toolName === 'compile_applet' || toolName === 'compileProject') && projectDir ? projectDir : '');
 
   return { kind, label, detail, filePath };
 }
@@ -2555,7 +2561,7 @@ export async function executeToolWithLiveEvents(
   if (isTurnTimeLimitEnforced(execCtx) && execCtx.turnDeadlineMs !== undefined && Date.now() >= execCtx.turnDeadlineMs) {
     return { error: 'Turn time budget spent (10 min) — tool call not started.' };
   }
-  const mapped = mapToolToActionStep(callName, argsObj);
+  const mapped = mapToolToActionStep(callName, argsObj, execCtx.sessionId ? `projects/${execCtx.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}` : undefined);
   const stepId = `step_${String(Date.now())}_${Math.random().toString(36).slice(2, 7)}`;
   const startTime = Date.now();
   const richInputDetail = formatStepInputSummary(callName, argsObj, mapped.detail);
@@ -2676,6 +2682,20 @@ export async function executeToolWithLiveEvents(
           console.warn(`[omo] scaffold guarantee failed for ${execCtx.sessionId}: ${scaffoldErr instanceof Error ? scaffoldErr.message : String(scaffoldErr)}`);
         }
       }
+      // D-slice (2026-12-10, diagnosis §8.2.1): deterministic
+      // server-side compile, run HERE — immediately after the coders
+      // and the scaffold guarantee — instead of merely telling the
+      // model to verify. The live turn wrote 19/19 files and died at
+      // verification with no verdict because nothing server-side ever
+      // ran the checker. A failure brief goes to the model in the
+      // note below, so it repairs in the following rounds (bounded by
+      // the existing max-3 repair rounds); a pass tells it not to
+      // re-run compile_applet unless it changes files. The verdict
+      // is also on execCtx.lastCompileVerdict → the checkpoint.
+      const postCoderCompile = await runDeterministicCompileCheck(sendEvent, execCtx);
+      const compileNote = postCoderCompile.ok
+        ? ' Deterministic server-side compile check passed after the coders finished — do not re-run compile_applet unless you change files.'
+        : ` Deterministic server-side compile check FAILED after the coders finished: ${postCoderCompile.brief} Fix these errors with the file tools, then verify again — do not claim the build works until a later verification passes.`;
       const summary = {
         ran: true,
         coders: pb.parts.length,
@@ -2687,7 +2707,8 @@ export async function executeToolWithLiveEvents(
         })),
         writtenFiles: pb.writtenFiles,
         failedFiles: pb.failedFiles,
-        note: parallelBuildSummaryNote(pb, execCtx.sessionId, scaffoldCreated),
+        compileCheck: { ok: postCoderCompile.ok, brief: postCoderCompile.brief, timedOut: postCoderCompile.timedOut },
+        note: parallelBuildSummaryNote(pb, execCtx.sessionId, scaffoldCreated) + compileNote,
       };
       toolResult = {
         parallelBuild: summary,
@@ -3947,6 +3968,11 @@ export interface TurnCheckpoint {
    * turn does not get a fresh time budget. */
   turnStartedAtMs: number;
   verificationDone: boolean;
+  /** D-slice (2026-12-10): the latest deterministic server-side
+   * compile verdict this turn — set from execCtx.lastCompileVerdict
+   * by syncCheckpoint(), so a re-attach/resume reads it instead of
+   * re-running the check. */
+  compileVerdict?: TurnCompileVerdict;
   continuationNudges: number;
   reviewed: boolean;
   /** Files whose write/edit failed during the turn. */
@@ -4380,6 +4406,77 @@ export function truncateFindingsAtBullet(text: string, maxChars = 4000): string 
 // failure is a deterministic build/test failure (preview, gates, build,
 // tests — a 3rd repair round may be spent on it) or a judgement/infra
 // failure (visual QA, verification crash — the 3rd round is gated off it).
+export interface DeterministicCompileResult {
+  ok: boolean;
+  brief: string;
+  timedOut: boolean;
+}
+
+/**
+ * D-slice (2026-12-10, diagnosis §8.2): deterministic server-side
+ * compile — runs the compile_applet checker DIRECTLY, not via the
+ * model. The checker is invoked through executeToolWithLiveEvents (so
+ * the run emits a real "Built project" action step with output and a
+ * verdict, records the verdict via recordCompileVerdict, and arms the
+ * existing repeated-failure tracking), but no model round is spent
+ * asking for it: the call sites below (omo_coordinate branch after
+ * the parallel coders + scaffold, and both loops' post-loop final
+ * check) invoke this helper unconditionally on mutated files.
+ *
+ * Contract:
+ * - Where it runs: (1) in executeToolWithLiveEvents' omo_coordinate
+ *   branch, right after tryRunParallelBuild + ensureScaffold; (2) in
+ *   both agent loops' post-loop final check, before verifyBuiltSite.
+ * - Timeout: the checker itself carries it — 30 s for the tsc
+ *   subprocess branch and 30 s (PROJECT_CHECK_TIMEOUT_MS) for the
+ *   in-process checker. A timeout returns ok:false + timedOut:true
+ *   ("check did not complete"), never a pass.
+ * - Failures feed the existing repair machinery: the omo-branch
+ *   failure brief goes to the model in the tool result note, so it
+ *   repairs in the following rounds; a repeated identical failure
+ *   costs repair budget via the F1 repeatedCompileFailures count the
+ *   executor already arms; the post-loop failure becomes
+ *   lastVerificationBrief, so the turn reports honestly instead of
+ *   delivering a known-broken build silently. Max 3 repair rounds
+ *   (MAX_REPAIR_ROUNDS) still bounds all of it.
+ * - The verdict is recorded on execCtx.lastCompileVerdict and
+ *   persisted into the turn checkpoint by the loops' syncCheckpoint(),
+ *   so a re-attach/resume reads it instead of re-running the check.
+ * - A stop (isTurnCancelledFor) skips the run — a stopped turn gets
+ *   no verdict, not a stale one.
+ */
+export async function runDeterministicCompileCheck(
+  sendEvent: SseSendEvent,
+  execCtx: ToolExecutionContext,
+): Promise<DeterministicCompileResult> {
+  if (isTurnCancelledFor(execCtx)) {
+    const brief = 'Compile check skipped — the turn was stopped before verification ran.';
+    execCtx.lastCompileVerdict = { ok: false, brief, atMs: Date.now() };
+    return { ok: false, brief, timedOut: false };
+  }
+  let result: Record<string, unknown>;
+  try {
+    result = await executeToolWithLiveEvents('compile_applet', {}, sendEvent, execCtx);
+  } catch (err: unknown) {
+    // A throw must still yield a verdict, never silence: the turn
+    // ends knowing the check did not complete.
+    const brief = `Compile check did not complete — the checker threw (${err instanceof Error ? err.message : String(err)}). TypeScript was not verified.`;
+    execCtx.lastCompileVerdict = { ok: false, brief, atMs: Date.now() };
+    return { ok: false, brief, timedOut: false };
+  }
+  const timedOut = result.timedOut === true;
+  const message = strField(result, 'message') || strField(result, 'error') || '';
+  const output = strField(result, 'output') || strField(result, 'stdout') || '';
+  const ok = result.success === true;
+  const brief = ok
+    ? (message || 'Compile check passed.')
+    : timedOut
+      ? 'Compile check timed out after 30s — the check did not complete, so TypeScript was not verified (not a pass).'
+      : ([message, output ? output.slice(0, 600) : ''].filter(Boolean).join('\n').slice(0, 1000) || 'Compile check failed.');
+  execCtx.lastCompileVerdict = { ok, brief, atMs: Date.now(), ...(timedOut ? { timedOut: true } : {}) };
+  return { ok, brief, timedOut };
+}
+
 export async function verifyBuiltSite(
   targetUrl: string,
   sendEvent: SseSendEvent,
@@ -5090,6 +5187,9 @@ export async function streamOpenAICompatible(
     checkpoint.repairOutputTokens = repairOutputTokens;
     checkpoint.turnStartedAtMs = turnStartedAtMs;
     checkpoint.verificationDone = verificationDone;
+    // D-slice: the deterministic compile verdict rides the same
+    // checkpoint sync as verificationDone, so it persists to disk.
+    checkpoint.compileVerdict = execCtx.lastCompileVerdict;
     checkpoint.continuationNudges = continuationNudges;
     checkpoint.reviewed = reviewed;
     // A20-M19: cross-provider resume — the Gemini loop reads
@@ -6577,7 +6677,19 @@ The server will execute it immediately and send back the result so you can conti
     const previewTarget = systemOptions.sessionId
       ? `/projects/${systemOptions.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
       : '/projects/index.html';
-    const verification = await verifyBuiltSite(previewTarget, sendEvent, execCtx);
+    // D-slice (2026-12-10, diagnosis §8.2.1): deterministic compile
+    // FIRST — the model may never have called compile_applet, and
+    // verifyBuiltSite's type gate covers only the in-process checker,
+    // not the tsc branch. A compile failure skips the preview/build/
+    // test run (it would only re-report the same failure) and becomes
+    // the verification brief, so the turn ends with a real compile
+    // verdict instead of silence. No repair is dispatched here (no
+    // round machinery left outside the loop — see the comment above);
+    // the honest "still failing" note below reports it.
+    const finalCompile = await runDeterministicCompileCheck(sendEvent, execCtx);
+    const verification: Awaited<ReturnType<typeof verifyBuiltSite>> = finalCompile.ok
+      ? await verifyBuiltSite(previewTarget, sendEvent, execCtx)
+      : { ok: false, brief: finalCompile.brief, deterministicFailure: !finalCompile.timedOut };
     if (verification.ok) {
       verificationDone = true;
       noteVisualQaSkipped(verification);
@@ -6598,6 +6710,11 @@ The server will execute it immediately and send back the result so you can conti
       }
     }
   }
+  // D-slice: the final check above may have set verificationDone and a
+  // deterministic compile verdict — persist both before the turn ends.
+  // The per-round syncCheckpoint() calls all ran before this check, so
+  // without this the post-loop verdict would never reach the checkpoint.
+  syncCheckpoint();
   if (didMutateFiles && !verificationDone && lastVerificationBrief) {
     committedText += `\n\n[⚠️ Note: live preview verification still failing after ${String(repairRounds)} of ${String(MAX_REPAIR_ROUNDS)} repair rounds — ${lastVerificationBrief}]`;
     // R1 H1: name a parked verify escalation in the delivered note, so
@@ -6786,6 +6903,9 @@ export async function runGeminiAgentLoop(
     checkpoint.repairOutputTokens = repairOutputTokens;
     checkpoint.turnStartedAtMs = turnStartedAtMs;
     checkpoint.verificationDone = verificationDone;
+    // D-slice: the deterministic compile verdict rides the same
+    // checkpoint sync as verificationDone, so it persists to disk.
+    checkpoint.compileVerdict = execCtx.lastCompileVerdict;
     checkpoint.continuationNudges = continuationNudges;
     checkpoint.reviewed = reviewed;
     // A20-M19: cross-provider resume — the OpenAI loop reads only
@@ -7801,7 +7921,14 @@ export async function runGeminiAgentLoop(
     const previewTarget = systemOptions.sessionId
       ? `/projects/${systemOptions.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
       : '/projects/index.html';
-    const verification = await verifyBuiltSite(previewTarget, sendEvent, execCtx);
+    // D-slice (2026-12-10, diagnosis §8.2.1): deterministic compile
+    // FIRST — mirror of the OpenAI loop's final check above. A compile
+    // failure skips verifyBuiltSite and becomes the verification brief,
+    // so the turn ends with a real compile verdict instead of silence.
+    const finalCompile = await runDeterministicCompileCheck(sendEvent, execCtx);
+    const verification: Awaited<ReturnType<typeof verifyBuiltSite>> = finalCompile.ok
+      ? await verifyBuiltSite(previewTarget, sendEvent, execCtx)
+      : { ok: false, brief: finalCompile.brief, deterministicFailure: !finalCompile.timedOut };
     if (verification.ok) {
       verificationDone = true;
       noteVisualQaSkipped(verification);
@@ -7821,6 +7948,10 @@ export async function runGeminiAgentLoop(
       }
     }
   }
+  // D-slice: the final check above may have set verificationDone and a
+  // deterministic compile verdict — persist both before the turn ends
+  // (mirror of the OpenAI loop's post-final-check sync above).
+  syncCheckpoint();
   if (didMutateFiles && !verificationDone && lastVerificationBrief) {
     committedText += `\n\n[⚠️ Note: live preview verification still failing after ${String(repairRounds)} of ${String(MAX_REPAIR_ROUNDS)} repair rounds — ${lastVerificationBrief}]`;
     // R1 H1: name a parked verify escalation in the delivered note, so
@@ -9661,6 +9792,11 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
       turnCheckpoint.planCompleted = Boolean(savedCp.planCompleted);
       turnCheckpoint.skillsRead = [...(savedCp.skillsRead ?? [])];
       turnCheckpoint.verificationDone = Boolean(savedCp.verificationDone);
+      // D-slice: a resumed turn keeps the previous turn's compile
+      // verdict (and buildExecCtx seeds execCtx.lastCompileVerdict
+      // from it), so the loops do not re-run a check that already
+      // produced a verdict.
+      turnCheckpoint.compileVerdict = savedCp.compileVerdict;
       turnCheckpoint.reviewed = Boolean(savedCp.reviewed);
       turnCheckpoint.repairRounds = savedCp.repairRounds ?? 0;
       turnCheckpoint.repairOutputTokens = savedCp.repairOutputTokens ?? 0;
@@ -9738,6 +9874,10 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
       repairOutputTokens: cp.repairOutputTokens,
       turnStartedAtMs: cp.turnStartedAtMs,
       verificationDone: cp.verificationDone,
+      // D-slice: persist the deterministic compile verdict with the
+      // rest of the checkpoint (a resume reads it instead of
+      // re-running the check).
+      compileVerdict: cp.compileVerdict,
       continuationNudges: cp.continuationNudges,
       reviewed: cp.reviewed,
       geminiLastToolResults: cp.geminiLastToolResults || undefined,
@@ -10001,6 +10141,11 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           // planner, parallel coders, vision-in-the-loop) record their
           // tokens on this turn's ledger instead of dropping them.
           usageLedger,
+          // D-slice: seed the deterministic compile verdict from a
+          // restored checkpoint (undefined on a fresh turn) — the
+          // loops' syncCheckpoint() carries it back into the
+          // checkpoint, so a verdict survives key rotations.
+          lastCompileVerdict: turnCheckpoint.compileVerdict,
           llmInvoker: invoker,
           // Browse-job cancel: long worker polls check this every round so
           // a stopped turn ends the poll instead of hanging up to 10 min.
