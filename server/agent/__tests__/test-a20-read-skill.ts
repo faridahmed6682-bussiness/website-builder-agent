@@ -92,6 +92,24 @@ await check('H25: read_skill with an exact name still works', async () => {
   assert.strictEqual(out.error, undefined);
 });
 
+await check('R2-P1-S15-L2: read_skill strips YAML frontmatter (no disable-model-invocation)', async () => {
+  // The six pocock SKILL.md files open with a frontmatter block carrying
+  // `disable-model-invocation: true` (Claude Code: "the model must not
+  // invoke this skill"). Nexus DOES model-invoke them, so inlining the
+  // line verbatim contradicts what Nexus just did — inlineSkillFullText
+  // strips the whole frontmatter block instead.
+  for (const slug of ['grill-with-docs', 'implement-spec', 'implement', 'improve-codebase-architecture', 'to-spec', 'to-tickets']) {
+    const out = await executeServerTool('read_skill', { SkillName: `pocock-${slug}` });
+    assert.ok(isRecord(out), `read_skill must return an object for pocock-${slug}`);
+    assert.strictEqual(out.fullTextIncluded, true, `Expected fullTextIncluded for pocock-${slug}`);
+    const text = typeof out.instructions === 'string' ? out.instructions : '';
+    assert.ok(!text.includes('disable-model-invocation'),
+      `pocock-${slug} inlined text must not carry disable-model-invocation`);
+    assert.ok(!text.includes('---\nname: '),
+      `pocock-${slug} inlined text must not carry the raw frontmatter block`);
+  }
+});
+
 if (failures.length > 0) {
   console.error(`a20-read-skill: ${String(failures.length)}/${String(checks)} checks failed:`);
   for (const f of failures) console.error(`  - ${f}`);

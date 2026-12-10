@@ -659,12 +659,18 @@ function startServer() {
 
   function shutdown(reason) {
     console.log(JSON.stringify({ type: 'server-stopped', reason }));
-    const infoFile = path.join(STATE_DIR, 'server-info');
-    if (fs.existsSync(infoFile)) fs.unlinkSync(infoFile);
-    fs.writeFileSync(
-      path.join(STATE_DIR, 'server-stopped'),
-      JSON.stringify({ reason, timestamp: Date.now() }) + '\n'
-    );
+    // R2-P1-S15-L3: the state-dir writes must not throw mid-shutdown
+    // (the dir can be removed or the disk full while stopping) — a
+    // throw here would crash out instead of the clean process.exit(0)
+    // below. Same try/catch guard as the onListen writes.
+    try {
+      const infoFile = path.join(STATE_DIR, 'server-info');
+      if (fs.existsSync(infoFile)) fs.unlinkSync(infoFile);
+      fs.writeFileSync(
+        path.join(STATE_DIR, 'server-stopped'),
+        JSON.stringify({ reason, timestamp: Date.now() }) + '\n'
+      );
+    } catch (e) { console.error('shutdown state write failed:', e.message); }
     watcher.close();
     clearInterval(lifecycleCheck);
     // Close any upgraded WebSocket sockets so server.close() can complete and

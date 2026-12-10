@@ -10147,7 +10147,16 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
       systemOptions.preferredBuildStack = preferredBuildStack;
     }
 
-    const isBuildOrFixTurn = isBuildTurn || /\b(fix|debug|repair|diagnose|error|bug|failing|broken|test|tdd)\b|ফিক্স|ডিবাগ|ঠিক/i.test(initialLastMessage);
+    // R2-P1-S15-M1: the build/fix detector must also fire on the
+    // launch/quality phrases the BUILD_FIX_ONLY skills trigger on —
+    // 'ship to production', 'go live', 'rollback plan', 'staged
+    // rollout', 'pre-launch checklist', 'set up constraints',
+    // 'quality bar' — or shipping-and-launch and
+    // constraint-driven-development can never auto-load. (The intent
+    // gate's TASK_VERBS is deliberately NOT extended here: whether a
+    // launch phrase reaches the agent loop at all is a separate
+    // routing question.)
+    const isBuildOrFixTurn = isBuildTurn || /\b(fix|debug|repair|diagnose|error|bug|failing|broken|test|tdd|ship|launch|rollback|staged|checklist|constraints?|quality|standards?|go\s+live)\b|ফিক্স|ডিবাগ|ঠিক/i.test(initialLastMessage);
     const matchedSkills = matchSkillsForPrompt(initialLastMessage, 3, { isBuildOrFix: isBuildOrFixTurn });
     if (preferredBuildStack === 'react' && !matchedSkills.some((s) => s.name === 'frontend-developer')) {
       const feDevSkill = getSkillByName('frontend-developer');

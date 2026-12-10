@@ -5141,6 +5141,19 @@ export async function checkPreviewPage(
 // first line instead — never silently return a stub as the whole skill.
 export const SKILL_FULL_TEXT_MAX_CHARS = 32 * 1024;
 
+/** R2-P1-S15-L2: strip a leading YAML frontmatter block (`---` …
+ * `---`) from an inlined SKILL.md. Upstream files (notably the six
+ * pocock skills) carry `disable-model-invocation: true`, which means
+ * "the model must not invoke this skill" in Claude Code — but in
+ * Nexus the skill IS model-invoked (auto-matched and pre-loaded), so
+ * inlining the line verbatim hands the model an instruction
+ * contradicting what Nexus just did. Nexus has no such concept, so
+ * the whole frontmatter block is dropped, not just that one key. */
+function stripYamlFrontmatter(raw: string): string {
+  const m = raw.match(/^---\r?\n[\s\S]*?\r?\n---\r?\n/);
+  return m ? raw.slice(m[0].length) : raw;
+}
+
 export async function inlineSkillFullText(skill: {
   name: string;
   category: string;
@@ -5156,9 +5169,10 @@ export async function inlineSkillFullText(skill: {
   if (!abs.startsWith(allowedRoot + path.sep)) return { ...skill, fullTextIncluded: false };
   try {
     const raw = await fs.readFile(abs, 'utf-8');
-    const text = raw.length > SKILL_FULL_TEXT_MAX_CHARS
-      ? raw.slice(0, SKILL_FULL_TEXT_MAX_CHARS) + '\n\n[…truncated at 32 KiB — read the rest with view_file.]'
-      : raw;
+    const stripped = stripYamlFrontmatter(raw);
+    const text = stripped.length > SKILL_FULL_TEXT_MAX_CHARS
+      ? stripped.slice(0, SKILL_FULL_TEXT_MAX_CHARS) + '\n\n[…truncated at 32 KiB — read the rest with view_file.]'
+      : stripped;
     return {
       ...skill,
       instructions: `${skill.instructions}\n\n--- Full skill text (inlined server-side from ${rel}) ---\n${text}`,
@@ -7290,7 +7304,7 @@ export async function executeServerTool(
             availableSkills: listAllSkillsSummary().map(s => s.name),
           };
         }
-        // A20 (M56): ~600 of the 646 registry entries are short stubs
+        // A20 (M56): ~600 of the 670 registry entries are short stubs
         // whose real procedure lives in the referenced SKILL.md — the
         // model used to get only the stub and might act on it alone.
         // Inline the referenced SKILL.md content server-side (capped)

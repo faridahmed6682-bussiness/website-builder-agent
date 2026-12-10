@@ -7866,7 +7866,7 @@ Motion Brew (https://motion-brew.com) is a FREE library of 100 animated React co
     name: 'pocock-implement',
     category: 'pocock',
     description: 'Implement a spec or ticket with TDD seams, typecheck cadence, single-test runs, and final code review.',
-    triggers: ['implement spec', 'implement feature', 'ticket'],
+    triggers: ['implement spec', 'implement feature'],
     instructions: `# Pocock Implement
 1. Implement in vertical slices, verify typecheck and targeted tests after edits, and run code-review at completion.
 2. Full verbatim text: server/agent/skills/pocock/implement/SKILL.md — read it with view_file before following this skill.`
@@ -7929,7 +7929,7 @@ Motion Brew (https://motion-brew.com) is a FREE library of 100 animated React co
     name: 'pocock-research',
     category: 'pocock',
     description: 'Investigate a question against high-trust primary sources and capture the findings as a Markdown file.',
-    triggers: ['research', 'investigate', 'primary sources', 'research this', 'gather docs', 'look into'],
+    triggers: ['primary sources', 'research this', 'gather docs', 'look into'],
     instructions: `# Pocock Research
 1. Delegate the question to a background worker agent that checks primary sources only and writes cited findings to one Markdown file.
 2. Full verbatim text: server/agent/skills/pocock/research/SKILL.md — read it with view_file before following this skill.`
@@ -7966,7 +7966,7 @@ Motion Brew (https://motion-brew.com) is a FREE library of 100 animated React co
     name: 'spec-driven-development',
     category: 'addyosmani',
     description: 'Creates specs before coding. Use when starting a new project, feature, or significant change and no specification exists yet. Gated Specify → Plan → Tasks → Implement, with human review at each gate.',
-    triggers: ['spec-driven development', 'write a spec', 'specification before coding', 'spec first', 'requirements document', 'capability map', 'specify before coding', 'spec', 'prd'],
+    triggers: ['spec-driven development', 'write a spec', 'specification before coding', 'spec first', 'requirements document', 'capability map', 'specify before coding', 'prd'],
     instructions: `# AddyOsmani Spec-Driven Development
 1. Write the spec first and get human review at each gate (Specify → Plan → Tasks → Implement); no code before the spec is approved.
 2. Full verbatim text: server/agent/skills/addyosmani/spec-driven-development/SKILL.md — read it with view_file before following this skill.`
@@ -7993,7 +7993,7 @@ Motion Brew (https://motion-brew.com) is a FREE library of 100 animated React co
     name: 'constraint-driven-development',
     category: 'addyosmani',
     description: 'Establishes a project quality bar as a written contract and stops agents quietly lowering it. Interviews the user on which dimensions matter, records the bar in CONSTRAINTS.md, and watches the diff for a weakened bar.',
-    triggers: ['set up constraints', 'define our standards', 'quality bar', 'quality gate', 'CONSTRAINTS.md', 'constraints', 'stop shipping junk', 'constraint-driven development'],
+    triggers: ['set up constraints', 'define our standards', 'quality bar', 'quality gate', 'CONSTRAINTS.md', 'stop shipping junk', 'constraint-driven development'],
     instructions: `# AddyOsmani Constraint-Driven Development
 1. Decide what "good enough to ship" means up front, write it down with numbers in CONSTRAINTS.md, and never weaken it to make a change pass.
 2. Full verbatim text: server/agent/skills/addyosmani/constraint-driven-development/SKILL.md — read it with view_file before following this skill.`
@@ -8057,6 +8057,12 @@ const wordBoundaryRegexCache = new Map<string, RegExp>();
 export function matchesWordBoundary(text: string, needle: string): boolean {
   const n = (needle || '').toLowerCase().trim();
   if (!n) return false;
+  // R2-P1-S15-L1: the needle is lowercased above, so the text must be
+  // lowercased too — the regex has no `i` flag, and a caller passing
+  // mixed-case text ('Add OG:Image tags') would otherwise miss every
+  // trigger. The sole production caller already lowercases, but the
+  // exported helper must be correct on its own.
+  const lowerText = (text || '').toLowerCase();
   let re = wordBoundaryRegexCache.get(n);
   if (!re) {
     // A trigger ending (or starting) in punctuation — e.g. 'og:' or
@@ -8071,7 +8077,7 @@ export function matchesWordBoundary(text: string, needle: string): boolean {
     re = new RegExp(`${prefix}${escapeRegExp(n)}${suffix}`, 'u');
     wordBoundaryRegexCache.set(n, re);
   }
-  return re.test(text);
+  return re.test(lowerText);
 }
 
 /** Small Levenshtein distance (insert/delete/substitute = 1) for
@@ -8161,6 +8167,13 @@ export const BUILD_FIX_ONLY_SKILLS = new Set<string>([
   'shipping-and-launch',
 ]);
 
+/** R2-P1-S15-L4: hyphen-split name parts that are bare everyday words
+ * and therefore not a match signal on their own (see the loop in
+ * matchSkillsForPrompt). Kept to exactly the words whose bare
+ * single-word triggers this slice drops, so no other skill's
+ * name-part matching changes. */
+const GENERIC_NAME_PARTS = new Set(['research', 'spec', 'constraint']);
+
 export function matchSkillsForPrompt(
   prompt: string,
   maxSkills: number = 3,
@@ -8181,7 +8194,17 @@ export function matchSkillsForPrompt(
     const name = skill.name.toLowerCase();
     if (matchesWordBoundary(text, name)) score += 3;
     for (const part of name.split('-')) {
-      if (part.length >= 4 && matchesWordBoundary(text, part)) score += 1;
+      // R2-P1-S15-L4 (second half): dropping the bare-word triggers
+      // alone does not stop the over-fire — the hyphen-split name
+      // parts score the same words ('research' in pocock-research,
+      // 'spec' in spec-driven-development, 'constraint' in
+      // constraint-driven-development). These parts are everyday
+      // English, not a signal: 'research the best chart library' or
+      // 'fix the bug per the spec' must not pre-load the procedure.
+      // The full skill name above still scores, and the multi-word
+      // triggers ('research this', 'write a spec', 'set up
+      // constraints') still fire.
+      if (part.length >= 4 && !GENERIC_NAME_PARTS.has(part) && matchesWordBoundary(text, part)) score += 1;
     }
     return { skill, score };
   }).filter(({ score }) => score > 0);
