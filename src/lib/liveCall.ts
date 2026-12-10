@@ -325,6 +325,15 @@ export class LiveCallClient {
   private audioImpl: LiveCallAudio | null = null;
   private muted = false;
   private ended = false;
+  /** R2-P1-S18-M3: generation of the start() loop currently in
+   * flight. start() captures its own epoch; end() bumps it, so a
+   * start() still sleeping through a wake-retry after the user ended
+   * the call (and started a new one) recognises itself as stale and
+   * returns silently — its post-sleep setState('idle') used to fire
+   * into the NEW call's UI, vanishing the call bar while the new call
+   * was still live. end() already emitted 'idle' for its own call,
+   * so the stale loop has nothing left to report. */
+  private startEpoch = 0;
   /** Audit A20 M78: set when the server rejects the session as pool-full
    * before `ready` — start() then fails fast instead of wake-retrying. */
   private poolFullMessage: string | null = null;
@@ -424,6 +433,9 @@ export class LiveCallClient {
    * onError, with fallback to push-to-talk). */
   async start(): Promise<boolean> {
     if (this.state !== 'idle' && this.state !== 'error') return false;
+    // R2-P1-S18-M3: this start() run's generation — end() bumps the
+    // epoch, so every await below can tell a stale run from a live one.
+    const epoch = ++this.startEpoch;
     this.ended = false;
     // R1 voice M1: muted is NOT reset here — VoiceCall's muted state
     // survives a wake-retry, so a muted mic must stay muted when the
@@ -450,9 +462,11 @@ export class LiveCallClient {
       } catch {
         prep = { ok: false, message: LIVE_CONNECT_FAILED_MESSAGE };
       }
-      if (this.isEnded()) {
+      if (this.isEnded() || epoch !== this.startEpoch) {
+        // R2-P1-S18-M3: stale run — end() already reported 'idle'
+        // for this call, so report nothing; a new call's UI must
+        // never see this run's post-await 'idle'.
         this.cleanupAudio();
-        this.setState('idle');
         return false;
       }
       if (!prep.ok) {
@@ -463,9 +477,9 @@ export class LiveCallClient {
     }
 
     for (let attempt = 1; attempt <= this.maxAttempts; attempt += 1) {
-      if (this.isEnded()) {
+      if (this.isEnded() || epoch !== this.startEpoch) {
+        // R2-P1-S18-M3: stale run — see the prepareConnect check above.
         this.cleanupAudio();
-        this.setState('idle');
         return false;
       }
       const ready = await this.connectOnce();
@@ -476,9 +490,9 @@ export class LiveCallClient {
         this.setState('listening');
         return true;
       }
-      if (this.isEnded()) {
+      if (this.isEnded() || epoch !== this.startEpoch) {
+        // R2-P1-S18-M3: stale run — see the prepareConnect check above.
         this.cleanupAudio();
-        this.setState('idle');
         return false;
       }
       // Audit A20 M78: a full pool can never succeed until someone hangs
@@ -510,9 +524,11 @@ export class LiveCallClient {
         this.setState('waking', LIVE_WAKING_MESSAGE);
         const delay = this.wakeDelaysMs[attempt - 1] ?? 5000;
         await this.sleepFn(delay);
-        if (this.isEnded()) {
+        if (this.isEnded() || epoch !== this.startEpoch) {
+          // R2-P1-S18-M3: stale run — the wake-retry sleep resolved
+          // after end() (the exact case: end during the 5/15/30 s
+          // wait, then a new call started). Report nothing.
           this.cleanupAudio();
-          this.setState('idle');
           return false;
         }
         if (!(await this.startMic(audio))) return false;
@@ -538,6 +554,10 @@ export class LiveCallClient {
       );
       return true;
     } catch (err) {
+      // R2-P1-S18-M3: the call was ended while the mic was starting —
+      // report nothing; end() already put the UI at 'idle', and a
+      // stale 'mic denied' error must never clear a replacement call.
+      if (this.isEnded()) return false;
       const message = err instanceof Error && err.message === 'MIC_DENIED'
         ? LIVE_MIC_DENIED_MESSAGE
         : LIVE_MIC_UNAVAILABLE_MESSAGE;
@@ -552,6 +572,10 @@ export class LiveCallClient {
   end(): void {
     if (this.state === 'idle' && !this.socket) return;
     this.ended = true;
+    // R2-P1-S18-M3: invalidate any start() still awaiting (wake-retry
+    // sleep, mic start, prepareConnect) so its post-await reporting
+    // can never fire into a replacement call's UI.
+    this.startEpoch += 1;
     this.sendMessage({ type: 'end' });
     // R2 voice N2: the socket closes below, so the server's flushed
     // final for the in-progress turn can no longer arrive — promote

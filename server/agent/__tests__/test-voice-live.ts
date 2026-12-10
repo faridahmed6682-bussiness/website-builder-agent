@@ -1054,9 +1054,8 @@ async function main(): Promise<void> {
   });
 
   // 13. R1 voice L4: a cumulative fragment must not double the pending
-  //     transcript, and an exact re-send must not append twice — while a
-  //     genuine incremental continuation (and a genuine repeat, which
-  //     carries its leading space) still appends.
+  //     transcript, while a genuine incremental continuation (and a
+  //     genuine repeat) still appends.
   check('appendCappedTranscript: incremental fragments still append (L4)', () => {
     assert.strictEqual(
       appendCappedTranscript('আমি একটি দোকান ', 'বানাতে চাই'),
@@ -1069,30 +1068,27 @@ async function main(): Promise<void> {
       'আমি একটি দোকান বানাতে চাই',
     );
   });
-  check('appendCappedTranscript: exact re-send of the tail is dropped (L4)', () => {
-    assert.strictEqual(
-      appendCappedTranscript('আমি একটি দোকান বানাতে চাই', 'বানাতে চাই'),
-      'আমি একটি দোকান বানাতে চাই',
-    );
-  });
   check('appendCappedTranscript: genuine repeat with its leading space still appends (L4)', () => {
     assert.strictEqual(appendCappedTranscript('হ্যাঁ', ' হ্যাঁ'), 'হ্যাঁ হ্যাঁ');
   });
   check('appendCappedTranscript: empty addition is a no-op (L4)', () => {
     assert.strictEqual(appendCappedTranscript('আমি', ''), 'আমি');
   });
-  // S18 L3: a genuine repeated word must append when it differs from
-  // the immediately-previous fragment (the chunk boundary fell just
-  // after a space, so the repeat is exactly the pending tail) — while
-  // an exact re-delivery of the previous fragment is still dropped.
-  check('appendCappedTranscript: genuine repeat appends when it differs from the previous fragment (S18 L3)', () => {
-    assert.strictEqual(appendCappedTranscript('hello world ', 'world', 'world '), 'hello world world');
-    assert.strictEqual(appendCappedTranscript('hello world', ' world', 'world'), 'hello world world');
-  });
-  check('appendCappedTranscript: exact re-delivery of the previous fragment is still dropped (S18 L3)', () => {
+  // R2-P1-S18-L1 (regression of old S18-L3): a genuine repeated word
+  // must append even when it IS the previous fragment — the old
+  // exact-tail drop could not tell a repeat from a re-send, so it
+  // dropped the word. There is no exact-tail drop anymore: only the
+  // cumulative shape above dedupes. The finding's exact failing case:
+  // fragments "hello ", "world", "world" (the user said "world
+  // world") — the second "world" appends (spacing follows the
+  // fragments themselves, which carry no space here).
+  check('appendCappedTranscript: genuine repeat appends when it equals the previous fragment (S18 L1)', () => {
+    assert.strictEqual(appendCappedTranscript('hello world', 'world'), 'hello worldworld');
+    assert.strictEqual(appendCappedTranscript('hello world ', 'world'), 'hello world world');
+    assert.strictEqual(appendCappedTranscript('hello world', ' world'), 'hello world world');
     assert.strictEqual(
-      appendCappedTranscript('আমি একটি দোকান বানাতে চাই', 'বানাতে চাই', 'বানাতে চাই'),
-      'আমি একটি দোকান বানাতে চাই',
+      appendCappedTranscript('আমি একটি দোকান বানাতে চাই', 'বানাতে চাই'),
+      'আমি একটি দোকান বানাতে চাইবানাতে চাই',
     );
   });
 
@@ -1304,6 +1300,259 @@ async function main(): Promise<void> {
         assert.strictEqual(textOf(history[0]), 'আপনি কী করতে চান?');
         assert.strictEqual(history[1].role, 'user');
         assert.strictEqual(textOf(history[1]), 'না, ধন্যবাদ');
+      });
+      client.ws.close();
+      await waitFor(() => activeVoiceLiveCount() === 0, 5000, 'session count back to 0');
+    } finally {
+      await t.close();
+    }
+  }
+
+  // 18. R2-P1-S18-M1: a genuine repeated turn is saved at close even
+  //     when an earlier turn with the same text was executed. The user
+  //     says "হ্যাঁ" as a task turn (executed — the orchestrator saved
+  //     it) and later says "হ্যাঁ" again casually (never executed).
+  //     The old text-keyed skip dropped BOTH from the close-time save;
+  //     the seq-keyed skip keeps the second. Same shape on the model
+  //     side: the spoken delivery of the executed turn is skipped,
+  //     a later identical casual reply is not.
+  {
+    const store = new FakeKeyStore(keys);
+    const recorder = new FakeRecorder();
+    const factory = new FakeLiveFactory((call) => {
+      call.callbacks.onopen?.();
+    });
+    let executeCalls = 0;
+    const t = await startTestServer({
+      watchdogMs: 5000,
+      retryDelaysMs: [50],
+      listKeys: () => Promise.resolve([...keys]),
+      keyStore: store,
+      connectLive: factory.connect,
+      recorder,
+      executeTurn: async () => {
+        executeCalls += 1;
+        if (executeCalls === 1) return { handled: true, text: 'কাজ শেষ' };
+        return { handled: false };
+      },
+    });
+    try {
+      const client = await connectClient(t.url, '?token=' + TEST_TOKEN);
+      await waitFor(() => factory.calls.length >= 1, 5000, 'connect attempt');
+      driveSetup(factory.calls[0]);
+      await waitFor(() => client.messages.some((m) => (m as { type?: string }).type === 'ready'), 5000, 'ready');
+      const call = factory.calls[0];
+      const finalModelTexts = (): string[] =>
+        (
+          client.messages.filter(
+            (m) => (m as { type?: string }).type === 'transcript' && (m as { final?: boolean }).final === true
+              && (m as { role?: string }).role === 'model',
+          ) as Array<{ text?: string }>
+        ).map((m) => m.text ?? '');
+      // Turn 1: task "হ্যাঁ" — executed, result injected.
+      call.callbacks.onmessage({
+        serverContent: { inputTranscription: { text: 'হ্যাঁ' }, turnComplete: true },
+      });
+      await waitFor(() => executeCalls >= 1, 5000, 'first turn executed');
+      await waitFor(() => call.sentContent.length >= 1, 5000, 'result injected');
+      // The model's spoken delivery of that result.
+      call.callbacks.onmessage({
+        serverContent: { outputTranscription: { text: 'হয়ে গেছে' }, turnComplete: true },
+      });
+      await waitFor(() => finalModelTexts().includes('হয়ে গেছে'), 5000, 'delivery transcript');
+      // Turn 2: the SAME user text, casually — never executed.
+      call.callbacks.onmessage({
+        serverContent: { inputTranscription: { text: 'হ্যাঁ' }, turnComplete: true },
+      });
+      await waitFor(() => executeCalls >= 2, 5000, 'second turn executed');
+      // The model says the SAME delivery text again, casually.
+      call.callbacks.onmessage({
+        serverContent: { outputTranscription: { text: 'হয়ে গেছে' }, turnComplete: true },
+      });
+      await waitFor(() => finalModelTexts().length >= 2, 5000, 'second delivery transcript');
+      client.ws.send(JSON.stringify({ type: 'end' }));
+      await waitFor(() => recorder.saved.length >= 1, 5000, 'saveTurn called');
+      check('repeated user turn is saved at close even though the same text was executed (S18 M1)', () => {
+        assert.strictEqual(recorder.saved[0].userText, 'হ্যাঁ');
+      });
+      check('repeated model turn is saved at close even though the same text was a delivery (S18 M1)', () => {
+        assert.strictEqual(recorder.saved[0].assistantText, 'হয়ে গেছে');
+      });
+      await waitFor(() => activeVoiceLiveCount() === 0, 5000, 'session count back to 0');
+    } finally {
+      await t.close();
+    }
+  }
+
+  // 19. R2-P1-S18-M2: two quick task turns — turn B injects while turn
+  //     A's spoken delivery is still pending. Both deliveries must be
+  //     marked, so neither is saved again at close. The old single
+  //     boolean was cleared by A's flush, so B's delivery was saved a
+  //     second time (a duplicated turn in the server record).
+  {
+    const store = new FakeKeyStore(keys);
+    const recorder = new FakeRecorder();
+    const factory = new FakeLiveFactory((call) => {
+      call.callbacks.onopen?.();
+    });
+    const t = await startTestServer({
+      watchdogMs: 5000,
+      retryDelaysMs: [50],
+      listKeys: () => Promise.resolve([...keys]),
+      keyStore: store,
+      connectLive: factory.connect,
+      recorder,
+      executeTurn: async () => ({ handled: true, text: 'done' }),
+    });
+    try {
+      const client = await connectClient(t.url, '?token=' + TEST_TOKEN);
+      await waitFor(() => factory.calls.length >= 1, 5000, 'connect attempt');
+      driveSetup(factory.calls[0]);
+      await waitFor(() => client.messages.some((m) => (m as { type?: string }).type === 'ready'), 5000, 'ready');
+      const call = factory.calls[0];
+      const finalModelTexts = (): string[] =>
+        (
+          client.messages.filter(
+            (m) => (m as { type?: string }).type === 'transcript' && (m as { final?: boolean }).final === true
+              && (m as { role?: string }).role === 'model',
+          ) as Array<{ text?: string }>
+        ).map((m) => m.text ?? '');
+      call.callbacks.onmessage({
+        serverContent: { inputTranscription: { text: 'কাজ এক' }, turnComplete: true },
+      });
+      await waitFor(() => call.sentContent.length >= 1, 5000, 'first injection');
+      call.callbacks.onmessage({
+        serverContent: { inputTranscription: { text: 'কাজ দুই' }, turnComplete: true },
+      });
+      await waitFor(() => call.sentContent.length >= 2, 5000, 'second injection');
+      call.callbacks.onmessage({
+        serverContent: { outputTranscription: { text: 'প্রথম কাজ শেষ' }, turnComplete: true },
+      });
+      await waitFor(() => finalModelTexts().includes('প্রথম কাজ শেষ'), 5000, 'first delivery transcript');
+      call.callbacks.onmessage({
+        serverContent: { outputTranscription: { text: 'দ্বিতীয় কাজ শেষ' }, turnComplete: true },
+      });
+      await waitFor(() => finalModelTexts().includes('দ্বিতীয় কাজ শেষ'), 5000, 'second delivery transcript');
+      client.ws.send(JSON.stringify({ type: 'end' }));
+      await waitFor(() => activeVoiceLiveCount() === 0, 5000, 'session count back to 0');
+      await new Promise((r) => setTimeout(r, 200));
+      check('overlapping deliveries are both skipped at close, not saved twice (S18 M2)', () => {
+        assert.strictEqual(recorder.saved.length, 0);
+      });
+    } finally {
+      await t.close();
+    }
+  }
+
+  // 20. R2-P1-S18-L2: a handled turn that ERRORED ran no tool, so it
+  //     must not set calledAnyTool — otherwise the next casual "হ্যাঁ"
+  //     is routed into the full agent loop. Only a turn that completed
+  //     without error sets it.
+  {
+    const store = new FakeKeyStore(keys);
+    const recorder = new FakeRecorder();
+    const factory = new FakeLiveFactory((call) => {
+      call.callbacks.onopen?.();
+    });
+    const turnReqs: Array<{ text: string; calledAnyTool?: boolean }> = [];
+    let executeCalls = 0;
+    const t = await startTestServer({
+      watchdogMs: 5000,
+      retryDelaysMs: [50],
+      listKeys: () => Promise.resolve([...keys]),
+      keyStore: store,
+      connectLive: factory.connect,
+      recorder,
+      executeTurn: async (req) => {
+        executeCalls += 1;
+        turnReqs.push({ text: req.text, calledAnyTool: req.calledAnyTool });
+        if (executeCalls === 1) return { handled: true, error: 'কাজটি করতে গিয়ে সমস্যা হয়েছে।' };
+        if (executeCalls === 2) return { handled: false };
+        if (executeCalls === 3) return { handled: true, text: 'হয়ে গেছে' };
+        return { handled: false };
+      },
+    });
+    try {
+      const client = await connectClient(t.url, '?token=' + TEST_TOKEN);
+      await waitFor(() => factory.calls.length >= 1, 5000, 'connect attempt');
+      driveSetup(factory.calls[0]);
+      await waitFor(() => client.messages.some((m) => (m as { type?: string }).type === 'ready'), 5000, 'ready');
+      const call = factory.calls[0];
+      // Turn 1 errors before doing anything.
+      call.callbacks.onmessage({
+        serverContent: { inputTranscription: { text: 'কাজ করো' }, turnComplete: true },
+      });
+      await waitFor(() => turnReqs.length >= 1, 5000, 'errored turn executed');
+      // Turn 2: casual "হ্যাঁ" — must NOT see calledAnyTool.
+      call.callbacks.onmessage({
+        serverContent: { inputTranscription: { text: 'হ্যাঁ' }, turnComplete: true },
+      });
+      await waitFor(() => turnReqs.length >= 2, 5000, 'casual turn executed');
+      // Turn 3 completes a task.
+      call.callbacks.onmessage({
+        serverContent: { inputTranscription: { text: 'আরেকটা কাজ করো' }, turnComplete: true },
+      });
+      await waitFor(() => turnReqs.length >= 3, 5000, 'completed turn executed');
+      // Turn 4: casual "হ্যাঁ" again — NOW it must see calledAnyTool.
+      call.callbacks.onmessage({
+        serverContent: { inputTranscription: { text: 'হ্যাঁ' }, turnComplete: true },
+      });
+      await waitFor(() => turnReqs.length >= 4, 5000, 'second casual turn executed');
+      check('errored turn does not set calledAnyTool for the next turn (S18 L2)', () => {
+        assert.strictEqual(turnReqs[1]?.calledAnyTool, false);
+      });
+      check('casual turn after an error still sees no tool use (S18 L2)', () => {
+        assert.strictEqual(turnReqs[2]?.calledAnyTool, false);
+      });
+      check('completed turn sets calledAnyTool for the next turn (S18 L2)', () => {
+        assert.strictEqual(turnReqs[3]?.calledAnyTool, true);
+      });
+      client.ws.close();
+      await waitFor(() => activeVoiceLiveCount() === 0, 5000, 'session count back to 0');
+    } finally {
+      await t.close();
+    }
+  }
+
+  // 21. R2-P1-S18-L3: inbound audio is bounded and validated BEFORE
+  //     decoding — an oversize frame and malformed base64 are dropped
+  //     without reaching the Live session, while a small valid frame
+  //     still relays.
+  {
+    const store = new FakeKeyStore(keys);
+    const recorder = new FakeRecorder();
+    const factory = new FakeLiveFactory((call) => {
+      call.callbacks.onopen?.();
+    });
+    const t = await startTestServer({
+      watchdogMs: 5000,
+      retryDelaysMs: [50],
+      listKeys: () => Promise.resolve([...keys]),
+      keyStore: store,
+      connectLive: factory.connect,
+      recorder,
+    });
+    try {
+      const client = await connectClient(t.url, '?token=' + TEST_TOKEN);
+      await waitFor(() => factory.calls.length >= 1, 5000, 'connect attempt');
+      driveSetup(factory.calls[0]);
+      await waitFor(() => client.messages.some((m) => (m as { type?: string }).type === 'ready'), 5000, 'ready');
+      const call = factory.calls[0];
+      const valid = Buffer.from([1, 2, 3, 4]).toString('base64');
+      client.ws.send(JSON.stringify({ type: 'audio', data: valid }));
+      await waitFor(() => call.sentAudio.length >= 1, 5000, 'valid audio relayed');
+      check('small valid audio frame still relays (S18 L3)', () => {
+        assert.strictEqual(call.sentAudio.length, 1);
+      });
+      client.ws.send(JSON.stringify({ type: 'audio', data: '!!!not-base64!!!' }));
+      client.ws.send(JSON.stringify({ type: 'audio', data: 'A'.repeat(90000) }));
+      client.ws.send(JSON.stringify({ type: 'audio', data: 'AQIDBA' }));
+      await new Promise((r) => setTimeout(r, 300));
+      check('malformed, oversize and unpadded audio frames are dropped, never relayed (S18 L3)', () => {
+        assert.strictEqual(call.sentAudio.length, 1);
+      });
+      check('bad audio frames do not kill the session (S18 L3)', () => {
+        assert.strictEqual(client.closeCode, null);
       });
       client.ws.close();
       await waitFor(() => activeVoiceLiveCount() === 0, 5000, 'session count back to 0');

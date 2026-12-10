@@ -516,6 +516,57 @@ async function main(): Promise<void> {
     });
   }
 
+  // 5a. R2-P1-S18-M3: end() during a wake-retry sleep must not let the
+  //     stale start() loop report 'idle' afterwards. The old loop's
+  //     post-sleep setState('idle') fired into the UI after the user
+  //     had already started a NEW call, vanishing the call bar while
+  //     the new call was live (and one more mic tap then created a
+  //     third concurrent client). The stale loop must emit nothing
+  //     after end(): exactly one 'idle' (from end() itself), no error.
+  {
+    const fakes: FakeSocket[] = [];
+    const audio = new FakeAudio();
+    const { cb, handlers } = makeCallbacks();
+    let releaseSleep: () => void = () => undefined;
+    const sleepGate = new Promise<void>((resolve) => { releaseSleep = resolve; });
+    let sleepEntered = false;
+    const client = new LiveCallClient(handlers, {
+      audio,
+      socketFactory: (): WebSocket => {
+        const fake = new FakeSocket();
+        fakes.push(fake);
+        queueMicrotask(() => { fake.emitOpen(); fake.emitError(); });
+        return fake as unknown as WebSocket;
+      },
+      origin: 'https://example.onrender.com',
+      maxAttempts: 3,
+      wakeDelaysMs: [5000, 15000],
+      sleep: () => { sleepEntered = true; return sleepGate; },
+    });
+    const started = client.start();
+    for (let i = 0; i < 100 && !sleepEntered; i += 1) await sleep(10);
+    assert.ok(sleepEntered, 'wake-retry sleep entered');
+    const statesBeforeEnd = cb.states.length;
+    client.end();
+    assert.strictEqual(cb.states.length, statesBeforeEnd + 1, 'end() itself emits one state');
+    assert.strictEqual(cb.states[cb.states.length - 1], 'idle');
+    const idleCountAfterEnd = cb.states.filter((s) => s === 'idle').length;
+    // The stale start() loop's sleep now resolves — after end().
+    releaseSleep();
+    assert.strictEqual(await started, false);
+    await sleep(10);
+    check('stale start() after end() during wake-retry emits no further state (S18 M3)', () => {
+      assert.strictEqual(cb.states.length, statesBeforeEnd + 1, 'only end() itself emits a state after the wait');
+      assert.strictEqual(cb.states[cb.states.length - 1], 'idle');
+    });
+    check('stale start() emits idle exactly once, from end() (S18 M3)', () => {
+      assert.strictEqual(cb.states.filter((s) => s === 'idle').length, idleCountAfterEnd);
+    });
+    check('stale start() reports no error after end() (S18 M3)', () => {
+      assert.strictEqual(cb.errors.length, 0);
+    });
+  }
+
   // 5b. Pool-full (audit A20 M78): a pre-ready pool-full error fails fast
   //     with the server's message — one attempt, no wake-retry sleeps.
   {

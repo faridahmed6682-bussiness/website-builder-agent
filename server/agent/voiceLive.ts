@@ -253,27 +253,24 @@ export const VOICE_LIVE_MAX_TRANSCRIPT_LINE_CHARS = 8 * 1024;
  * piece of the turn), but no live call was ever run from the sandbox to
  * confirm the Live API's streaming semantics — if it ever sends
  * cumulative text, a plain `+=` doubles/garbles the transcript. Guard
- * both shapes here (this covers all three append sites — modelTurn
+ * that shape here (this covers all three append sites — modelTurn
  * part.text, inputTranscription, outputTranscription):
  *  - cumulative: the new fragment already contains everything so far
- *    -> it REPLACES the pending text instead of appending to it;
- *  - exact re-send: the fragment re-delivers the immediately-previous
- *    fragment (the same chunk twice in a row) -> drop it.
- * S18 L3: the old exact-tail drop compared against the pending text
- * alone, which also drops a genuine repeated word — a chunk boundary
- * falling just after a space makes the next fragment exactly the
- * repeated word (with its leading space, or the previous fragment
- * carrying the trailing space). The only thing that distinguishes a
- * re-send from a genuine repeat is the previous fragment, so callers
- * pass it as `lastAddition` and the tail is dropped only when the
- * fragment re-delivers exactly that chunk. Without a previous
- * fragment (direct callers / legacy probes) the old behaviour is
- * kept: an exact tail is dropped. */
-export function appendCappedTranscript(current: string, addition: string, lastAddition?: string): string {
+ *    -> it REPLACES the pending text instead of appending to it.
+ * R2-P1-S18-L1: there is deliberately NO exact-tail re-send drop
+ * anymore. The round-1 fix dropped a fragment equal to the previous
+ * one, but a genuine repeated word is textually identical to a
+ * re-send of the previous fragment ("world", "world" — the user said
+ * "world world"), so equality with the previous fragment cannot tell
+ * them apart and the repeat was dropped. The Live API streams
+ * incremental deltas, so the cumulative shape above is the only
+ * dedupable shape; a hypothetical exact re-send would double its tail
+ * instead of being dropped — that garble is the accepted trade-off
+ * for never silently dropping words the user actually spoke. */
+export function appendCappedTranscript(current: string, addition: string): string {
   if (!addition) return current;
   if (current.endsWith('…[turn transcript truncated]')) return current;
   if (addition.startsWith(current)) return capTranscriptText(addition);
-  if (addition.length > 1 && current.endsWith(addition) && (lastAddition === undefined || addition === lastAddition)) return current;
   return capTranscriptText(current + addition);
 }
 
@@ -369,6 +366,27 @@ export const VOICE_LIVE_RETRY_DELAYS_MS: readonly number[] = [3000, 7000];
 /** Largest single audio chunk accepted from the browser (~2 s of 16 kHz
  * mono PCM16). Oversize chunks are dropped, never buffered unboundedly. */
 const MAX_AUDIO_CHUNK_BYTES = 64000;
+/** Longest base64 string that can encode a chunk of
+ * MAX_AUDIO_CHUNK_BYTES (ceil(n/3)*4) — checked BEFORE decoding, so an
+ * oversize frame is never decoded into a buffer (R2-P1-S18-L3). */
+const MAX_AUDIO_CHUNK_B64_CHARS = Math.ceil(MAX_AUDIO_CHUNK_BYTES / 3) * 4;
+/** R2-P1-S18-L3: canonical base64 shape — alphabet plus up to two
+ * trailing '=' pads, length a multiple of 4. Buffer.from(str, 'base64')
+ * never throws on malformed input (it silently drops bad characters),
+ * so garbage would otherwise decode to garbage bytes and reach the
+ * Live session as audio. The browser client always emits padded
+ * canonical base64 (see encodePcm16Base64 in src/lib/voiceAudio.ts). */
+const BASE64_SHAPE = /^[A-Za-z0-9+/]+={0,2}$/;
+/** R2-P1-S18-L3: hard cap on one voice WebSocket frame (128 KB covers
+ * the worst legal audio frame — ~85 KB of base64 plus its JSON
+ * wrapper — with headroom, and bounds what one frame can ever cost
+ * the 512 MB Render instance; the `ws` default is 100 MB). */
+const VOICE_LIVE_WS_MAX_PAYLOAD_BYTES = 128 * 1024;
+/** R2-P1-S18-M2: a spoken delivery follows its injection within
+ * seconds (the injection prompt asks for 1–3 sentences), so a
+ * pending delivery older than this is stale — the model never
+ * delivered it — and must stop claiming the next assistant turn. */
+const VOICE_LIVE_DELIVERY_STALE_MS = 120_000;
 
 const VOICE_LIVE_SYSTEM_INSTRUCTION =
   'You are the voice interface of this website-builder agent. ' +
@@ -753,12 +771,6 @@ export class VoiceLiveSession {
   private assistantLineSeq: number[] = [];
   private pendingUser = '';
   private pendingAssistant = '';
-  /** S18 L3: the last fragment appended to each pending turn — the
-   * exact-tail dedupe in appendCappedTranscript drops a fragment
-   * only when it re-delivers this one. Reset with the pending text
-   * in flushTurn. */
-  private lastUserFragment = '';
-  private lastAssistantFragment = '';
   /** R1 voice H1: per-session final-transcript counter, fed into
    * voiceTurnId so identical repeated utterances get distinct ids. */
   private turnSeq = 0;
@@ -773,19 +785,41 @@ export class VoiceLiveSession {
   private turnQueue: Promise<void> = Promise.resolve();
   /** Fragments of the user's current turn, flushed across barge-in
    * boundaries (interrupted flushes the fragment spoken so far; the
-   * turn completes at turnComplete). Joined into the one task text. */
-  private currentUserTurnParts: string[] = [];
-  /** User lines the orchestrator already saved (one save per executed
-   * turn) — the close-time transcript save skips them, so the server
-   * record never holds the same user turn twice. */
-  private executedUserTexts = new Set<string>();
-  /** Assistant lines that are the spoken delivery of an executed
-   * turn's result — the orchestrator already saved the full result, so
-   * the close-time save skips the paraphrase. */
-  private deliveredAssistantLines = new Set<string>();
-  /** Set when a task result is injected into the Live session: the
-   * model's next final assistant turn is its delivery, not a new reply. */
-  private expectingDelivery = false;
+   * turn completes at turnComplete). Joined into the one task text.
+   * Each fragment carries the turnSeq its line was flushed with, so
+   * the executed-mark below keys by turn identity (R2-P1-S18-M1). */
+  private currentUserTurnParts: Array<{ text: string; seq: number }> = [];
+  /** Turn sequences of the user lines the orchestrator already saved
+   * (one save per executed turn) — the close-time transcript save
+   * skips them, so the server record never holds the same user turn
+   * twice. Keyed by turnSeq, NOT by text (R2-P1-S18-M1): a text-keyed
+   * set drops EVERY line matching an executed text, so a genuine
+   * repeated "হ্যাঁ" spoken later as a casual reply was silently
+   * dropped from the record. */
+  private executedUserSeqs = new Set<number>();
+  /** Turn sequences of the assistant lines that are the spoken
+   * delivery of an executed turn's result — the orchestrator already
+   * saved the full result, so the close-time save skips the
+   * paraphrase. Keyed by turnSeq, same reason as executedUserSeqs. */
+  private deliveredAssistantSeqs = new Set<number>();
+  /** R2-P1-S18-M2: how many injected task results are still awaiting
+   * their spoken delivery — a counter, not one boolean. Two quick
+   * task turns inject twice while the first delivery is still
+   * pending; the boolean swallowed the second delivery's mark (and a
+   * stale boolean swallowed the next casual reply). Each flush of an
+   * assistant turn consumes one pending delivery; each injection
+   * arms a stale timer that consumes one too. */
+  private pendingDeliveries = 0;
+  /** Stale timers for pending deliveries (see pendingDeliveries) —
+   * cleared on close so no timer fires into a dead session. */
+  private deliveryTimers = new Set<ReturnType<typeof setTimeout>>();
+  /** R2-P1-S18-L2: true once an earlier turn of this call actually
+   * ran a task to completion (handled with no error). Kept apart
+   * from executedUserSeqs on purpose: a turn the orchestrator
+   * errored on was still saved by it (so its user line stays
+   * executed-skipped), but it ran no tool — counting it would route
+   * the next casual "হ্যাঁ" into the full agent loop. */
+  private calledAnyTool = false;
   /** Last `action` status forwarded to the browser — consecutive
    * duplicates are dropped so the call bar does not flicker. */
   private lastActionStatus = '';
@@ -1282,13 +1316,11 @@ export class VoiceLiveSession {
       // appendCappedTranscript) — the old `+=` grew without bound
       // while a turn never completed.
       if (part.text) {
-        this.pendingAssistant = appendCappedTranscript(this.pendingAssistant, part.text, this.lastAssistantFragment);
-        this.lastAssistantFragment = part.text;
+        this.pendingAssistant = appendCappedTranscript(this.pendingAssistant, part.text);
       }
     }
     if (sc.inputTranscription?.text) {
-      this.pendingUser = appendCappedTranscript(this.pendingUser, sc.inputTranscription.text, this.lastUserFragment);
-      this.lastUserFragment = sc.inputTranscription.text;
+      this.pendingUser = appendCappedTranscript(this.pendingUser, sc.inputTranscription.text);
       // Audit A20 user bar #2 (live call like Muse AI): the user's words
       // must appear in the UI AS they speak, not only when the turn
       // completes — emit the running turn as an interim transcript. The
@@ -1296,8 +1328,7 @@ export class VoiceLiveSession {
       this.sendToBrowser({ type: 'transcript', role: 'user', text: this.pendingUser, final: false });
     }
     if (sc.outputTranscription?.text) {
-      this.pendingAssistant = appendCappedTranscript(this.pendingAssistant, sc.outputTranscription.text, this.lastAssistantFragment);
-      this.lastAssistantFragment = sc.outputTranscription.text;
+      this.pendingAssistant = appendCappedTranscript(this.pendingAssistant, sc.outputTranscription.text);
       // Same live treatment for the model's reply text (bar #3): the
       // reply appears as it is spoken, then the final replaces it.
       this.sendToBrowser({ type: 'transcript', role: 'model', text: this.pendingAssistant, final: false });
@@ -1367,8 +1398,6 @@ export class VoiceLiveSession {
     const assistant = truncateTranscriptLine(this.pendingAssistant.trim());
     this.pendingUser = '';
     this.pendingAssistant = '';
-    this.lastUserFragment = '';
-    this.lastAssistantFragment = '';
     if (user) {
       this.turnSeq += 1;
       this.userLines.push(user);
@@ -1383,7 +1412,7 @@ export class VoiceLiveSession {
       // (R1 voice H1: with the per-session turn counter, so a repeated
       // identical utterance is a new turn, not a replay).
       this.sendToBrowser({ type: 'transcript', role: 'user', text: user, final: true, turnId: voiceTurnId(this.id, 'user', user, this.turnSeq) });
-      this.currentUserTurnParts.push(user);
+      this.currentUserTurnParts.push({ text: user, seq: this.turnSeq });
     }
     if (assistant) {
       this.turnSeq += 1;
@@ -1395,15 +1424,19 @@ export class VoiceLiveSession {
         this.assistantLineSeq.splice(0, drop);
       }
       this.sendToBrowser({ type: 'transcript', role: 'model', text: assistant, final: true, turnId: voiceTurnId(this.id, 'model', assistant, this.turnSeq) });
-      if (this.expectingDelivery) {
-        this.deliveredAssistantLines.add(assistant);
-        this.expectingDelivery = false;
+      // R2-P1-S18-M2: this final turn is the spoken delivery of one
+      // pending injected result — mark THIS turn's sequence delivered
+      // and consume one pending delivery, so a second injection made
+      // while this one was pending still gets its own delivery marked.
+      if (this.pendingDeliveries > 0) {
+        this.deliveredAssistantSeqs.add(this.turnSeq);
+        this.pendingDeliveries -= 1;
       }
     }
     if (scheduleTask && this.currentUserTurnParts.length > 0) {
       const parts = this.currentUserTurnParts;
       this.currentUserTurnParts = [];
-      const taskText = parts.join(' ').trim();
+      const taskText = parts.map((part) => part.text).join(' ').trim();
       if (taskText && this.deps.executeTurn && this.state === 'live') {
         // Fire-and-forget on the serial queue: a long build must never
         // block the Live message loop, and a second task waits behind it.
@@ -1475,10 +1508,10 @@ export class VoiceLiveSession {
   /** Execute one spoken turn and speak the result back.
    *
    * `parts` are the flushed user fragments of this turn — each one is
-   * marked executed when the turn runs, so the close-time transcript
-   * save skips them (the orchestrator already saved the turn). Casual
-   * turns return handled:false and nothing is spoken back: the Live
-   * model already answered those by voice.
+   * marked executed (by its turnSeq) when the turn runs, so the
+   * close-time transcript save skips them (the orchestrator already
+   * saved the turn). Casual turns return handled:false and nothing is
+   * spoken back: the Live model already answered those by voice.
    *
    * The result is injected into the Live session as client content, so
    * the model SPEAKS it and its transcription lands in chat like any
@@ -1486,7 +1519,7 @@ export class VoiceLiveSession {
    * chat never shows the result twice. If the call already ended, the
    * injection is skipped: the result is still in chat history from the
    * orchestrator's own save. */
-  private async runVoiceTurn(taskText: string, parts: string[]): Promise<void> {
+  private async runVoiceTurn(taskText: string, parts: Array<{ text: string; seq: number }>): Promise<void> {
     const execute = this.deps.executeTurn;
     if (!execute) return;
     let outcome: VoiceTurnOutcome;
@@ -1497,7 +1530,7 @@ export class VoiceLiveSession {
         ownerKey: this.ownerKey,
         googleSub: this.resolvedGoogleSub ?? null,
         history: this.buildHistoryForGate(),
-        calledAnyTool: this.executedUserTexts.size > 0,
+        calledAnyTool: this.calledAnyTool,
         onEvent: (ev) => {
           this.forwardTurnEvent(ev);
         },
@@ -1507,7 +1540,15 @@ export class VoiceLiveSession {
       outcome = { handled: true, error: 'কাজটি করতে গিয়ে সমস্যা হয়েছে।' };
     }
     if (!outcome.handled) return;
-    for (const part of parts) this.executedUserTexts.add(part);
+    // R2-P1-S18-M1: mark by turn identity — a later casual turn with
+    // the same text keeps its own sequence and stays in the record.
+    // An errored turn is still marked: the orchestrator saved it, so
+    // the close-time save must still skip it.
+    for (const part of parts) this.executedUserSeqs.add(part.seq);
+    // R2-P1-S18-L2: only a turn that completed without error counts
+    // as having run a tool — an errored turn ran none, and counting
+    // it would misroute the next casual "হ্যাঁ" into the agent loop.
+    if (!outcome.error) this.calledAnyTool = true;
     if (this.isClosed() || !this.liveHandle) return;
     const body = (outcome.error ? outcome.error : outcome.text || '').trim();
     if (!body) return;
@@ -1517,14 +1558,25 @@ export class VoiceLiveSession {
     const prefix = outcome.error
       ? '[সার্ভারের কাজটি হয়নি — কারণটা এখন ব্যবহারকারীকে মুখে জানাও, সংক্ষেপে, বাংলায়।]\n'
       : '[সার্ভারের কাজের ফল — এটা এখন ব্যবহারকারীকে মুখে জানাও, সংক্ষেপে, বাংলায়, ১-৩ বাক্যে। নতুন কাজ শুরু করো না, নতুন প্রতিশ্রুতি দিও না।]\n';
-    this.expectingDelivery = true;
+    // R2-P1-S18-M2: one pending delivery per injection, with a stale
+    // timer — a delivery the model never speaks stops claiming the
+    // next assistant turn once the timer fires.
+    this.pendingDeliveries += 1;
+    const staleTimer = setTimeout(() => {
+      this.deliveryTimers.delete(staleTimer);
+      if (this.pendingDeliveries > 0) this.pendingDeliveries -= 1;
+    }, VOICE_LIVE_DELIVERY_STALE_MS);
+    if (typeof staleTimer.unref === 'function') staleTimer.unref();
+    this.deliveryTimers.add(staleTimer);
     try {
       this.liveHandle.sendClientContent({
         turns: [{ role: 'user', parts: [{ text: `${prefix}${spoken}` }] }],
         turnComplete: true,
       });
     } catch {
-      this.expectingDelivery = false;
+      if (this.pendingDeliveries > 0) this.pendingDeliveries -= 1;
+      clearTimeout(staleTimer);
+      this.deliveryTimers.delete(staleTimer);
     }
   }
 
@@ -1558,6 +1610,13 @@ export class VoiceLiveSession {
         if (this.state !== 'live' || !this.liveHandle) break; // drop pre-ready audio
         if (this.muted) break; // R1 voice M1: muted — drop, never relay
         if (typeof msg.data !== 'string' || !msg.data) break;
+        // R2-P1-S18-L3: bound the ENCODED length before decoding — a
+        // huge data string used to be fully decoded into a buffer
+        // before the oversize check ran — and reject malformed base64
+        // up front (Buffer.from never throws on it; it silently drops
+        // bad characters, so garbage decoded to garbage audio).
+        if (msg.data.length > MAX_AUDIO_CHUNK_B64_CHARS) break;
+        if (msg.data.length % 4 !== 0 || !BASE64_SHAPE.test(msg.data)) break;
         let buf: Buffer;
         try {
           buf = Buffer.from(msg.data, 'base64');
@@ -1688,6 +1747,12 @@ export class VoiceLiveSession {
     this.setupWaiter = null;
     waiter?.({ ok: false, message: 'Session closed.' });
     // Flush the in-progress turn so a mid-turn disconnect keeps its words.
+    // R2-P1-S18-M2: a delivery still pending at close is stale by
+    // definition — the call is over, so it must not claim the flushed
+    // turn. Clear the counter (and its timers) BEFORE the flush.
+    this.pendingDeliveries = 0;
+    for (const timer of this.deliveryTimers) clearTimeout(timer);
+    this.deliveryTimers.clear();
     this.flushTurn();
     // MEM-L4: refund an unconsumed reservation — the user can end the
     // call during the "Connecting…" window, after the reserve but before
@@ -1713,8 +1778,14 @@ export class VoiceLiveSession {
     // are skipped here — the server record must never hold the same turn
     // twice. When every line was executed, both strings are empty and no
     // second save happens at all; the orchestrator's saves stand.
-    const userText = this.userLines.filter((line) => !this.executedUserTexts.has(line)).join('\n');
-    const assistantText = this.assistantLines.filter((line) => !this.deliveredAssistantLines.has(line)).join('\n');
+    // R2-P1-S18-M1: the skip is by turn sequence, so a genuine repeat
+    // of an executed text (a later casual "হ্যাঁ") is still saved.
+    const userText = this.userLines
+      .filter((line, i) => !this.executedUserSeqs.has(this.userLineSeq[i] ?? -1))
+      .join('\n');
+    const assistantText = this.assistantLines
+      .filter((line, i) => !this.deliveredAssistantSeqs.has(this.assistantLineSeq[i] ?? -1))
+      .join('\n');
     if (userText || assistantText) {
       try {
         await this.deps.recorder.saveTurn(this.conversationId, userText, assistantText);
@@ -1809,7 +1880,7 @@ export function attachVoiceLive(
   const existing = attachedServers.get(httpServer);
   if (existing) return existing;
   const deps = resolveDeps(options);
-  const wss = new WebSocketServer({ noServer: true });
+  const wss = new WebSocketServer({ noServer: true, maxPayload: VOICE_LIVE_WS_MAX_PAYLOAD_BYTES });
   httpServer.on('upgrade', (req, socket, head) => {
     let pathname = '';
     let conversationId: string | undefined;
