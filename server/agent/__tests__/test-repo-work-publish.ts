@@ -229,7 +229,7 @@ await check('assert: unreadable allow-list fails closed', async () => {
 await check('publish: push success + PR creation success, exact MCP arg shapes', async () => {
   const mock = mockMcp(happyScript());
   const result = await publishRepoWorkChange(baseOpts(), depsWithMock(mock.executeMcpTool));
-  assert.deepStrictEqual(result, { branch: BRANCH, prNumber: 42, prUrl: PR_URL });
+  assert.deepStrictEqual(result, { branch: BRANCH, defaultBranch: 'main', prNumber: 42, prUrl: PR_URL });
 
   const names = mock.calls.map((c) => c.name);
   assert.deepStrictEqual(names, [
@@ -341,7 +341,7 @@ await check('publish: branch already exists continues to push + PR (branch is ou
   const opts = baseOpts();
   opts.sessionId = PROVENANCE_SESSION;
   const result = await publishRepoWorkChange(opts, depsWithMock(mock.executeMcpTool));
-  assert.deepStrictEqual(result, { branch: BRANCH, prNumber: 42, prUrl: PR_URL });
+  assert.deepStrictEqual(result, { branch: BRANCH, defaultBranch: 'main', prNumber: 42, prUrl: PR_URL });
   assert.ok(mock.calls.some((c) => c.name === 'mcp_github_push_files'), 'push still ran');
 });
 
@@ -399,6 +399,7 @@ await check('publish: existing open PR returned, no second create call', async (
   const result = await publishRepoWorkChange(baseOpts(), depsWithMock(mock.executeMcpTool));
   assert.deepStrictEqual(result, {
     branch: BRANCH,
+    defaultBranch: 'main',
     prNumber: 9,
     prUrl: 'https://github.com/x/y/pull/9',
   });
@@ -422,6 +423,7 @@ await check('publish: duplicate 422 from create re-lists and returns the existin
   const result = await publishRepoWorkChange(baseOpts(), depsWithMock(mock.executeMcpTool));
   assert.deepStrictEqual(result, {
     branch: BRANCH,
+    defaultBranch: 'main',
     prNumber: 11,
     prUrl: 'https://github.com/x/y/pull/11',
   });
