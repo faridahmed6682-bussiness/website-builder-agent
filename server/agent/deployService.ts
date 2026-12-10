@@ -36,6 +36,11 @@ export interface DeployJob {
   /** Pairing that started the deploy (S18-H6): the deploy job is only
    * visible to its owner (GET /api/deploy/:jobId checks it). */
   pairingId?: string | null;
+  /** In-flight guard key (pairing, repo, branch) this job holds, if
+   * any (R2-P1-S10-L2): persisted with the job so a boot restore can
+   * re-hydrate the guard for a deploy that was still running when the
+   * server went down. */
+  guardKey?: string;
   repo?: string;
   repoUrl?: string;
   commitUrl?: string;
@@ -62,6 +67,186 @@ export function deployInFlightGuardForTests(guardKey: string): string | undefine
 
 export function getDeployJob(id: string): DeployJob | undefined {
   return jobs.get(id);
+}
+
+/** Test-only: drop all in-memory jobs + guards (simulates a server
+ * restart — R2-P1-S10-L2: restoreDeployJobs must bring the persisted
+ * jobs back). */
+export function clearDeployJobsForTests(): void {
+  jobs.clear();
+  inFlightDeploys.clear();
+}
+
+/** R2-P1-S10-L3: serialise all deploy file-store mutations through a
+ * single in-process promise chain. The file fallbacks below are
+ * read-modify-write (read the whole JSON file, change one key, write
+ * it back); two concurrent deploys in file-fallback mode used to race
+ * — both read the same content, each added its own key, and the last
+ * writer silently dropped the first deploy's record. Every file
+ * mutation (service records and job records alike) goes through this
+ * lock; reads stay unlocked (the tmp-file + rename write is atomic,
+ * so a concurrent read sees the old or the new file, never a torn
+ * one). Never throws on its own — a rejected step still advances the
+ * chain so one failed mutation cannot wedge the store. */
+let deployFileStoreQueue: Promise<void> = Promise.resolve();
+function withDeployFileStoreLock<T>(fn: () => Promise<T>): Promise<T> {
+  const run = deployFileStoreQueue.then(fn, fn);
+  deployFileStoreQueue = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
+// ---------------------------------------------------------------------------
+// Durable deploy jobs (R2-P1-S10-L2).
+//
+// Deploy jobs used to live only in the in-memory `jobs` map: a server
+// restart/redeploy inside the 5-minute poll window lost the job record
+// AND its in-flight guard, so the UI got a 404 and a retry started a
+// second deploy. Jobs are now persisted on every stage change —
+// Firestore when cloud storage is configured (same db/uid handle as the
+// deploy-service records), else the local data/deploy-jobs.json file
+// (same convention as githubAuth.ts) — and restored at boot by
+// restoreDeployJobs (called from server.ts).
+// ---------------------------------------------------------------------------
+
+const DEPLOY_JOBS_COLLECTION = 'deployJobs';
+const DEPLOY_JOBS_FILE = path.join(path.resolve(process.cwd(), 'data'), 'deploy-jobs.json');
+/** The durable job file keeps the newest N jobs (same bound as the
+ * in-memory map cap). Firestore holds one small doc per deploy and is
+ * left unpruned — deploys are infrequent and each doc is ~500 B. */
+export const DEPLOY_JOBS_MAX_RECORDS = 50;
+
+function isDeployJobRecord(value: unknown): value is DeployJob {
+  if (!isRecord(value)) return false;
+  return (
+    typeof value.id === 'string' &&
+    typeof value.stage === 'string' &&
+    ['building', 'pushing', 'deploying', 'live', 'triggered', 'setup-needed', 'error'].includes(value.stage) &&
+    typeof value.message === 'string' &&
+    typeof value.createdAt === 'string' &&
+    typeof value.updatedAt === 'string'
+  );
+}
+
+async function readDeployJobsFile(): Promise<Record<string, DeployJob>> {
+  try {
+    const raw = await fs.readFile(DEPLOY_JOBS_FILE, 'utf-8');
+    const parsed: unknown = JSON.parse(raw);
+    if (!isRecord(parsed)) return {};
+    const out: Record<string, DeployJob> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (isDeployJobRecord(v)) out[k] = v;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function capDeployJobs(records: Record<string, DeployJob>): Record<string, DeployJob> {
+  const entries = Object.entries(records);
+  if (entries.length <= DEPLOY_JOBS_MAX_RECORDS) return records;
+  const kept = entries
+    .sort((a, b) => Date.parse(a[1].updatedAt) - Date.parse(b[1].updatedAt))
+    .slice(-DEPLOY_JOBS_MAX_RECORDS);
+  return Object.fromEntries(kept);
+}
+
+async function writeDeployJobsFile(records: Record<string, DeployJob>): Promise<void> {
+  await fs.mkdir(path.dirname(DEPLOY_JOBS_FILE), { recursive: true });
+  const capped = capDeployJobs(records);
+  const tmp = `${DEPLOY_JOBS_FILE}.tmp-${String(process.pid)}-${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}`;
+  await fs.writeFile(tmp, JSON.stringify(capped, null, 2), 'utf-8');
+  await fs.rename(tmp, DEPLOY_JOBS_FILE);
+}
+
+/** Best-effort persist of one job snapshot — never throws. Called on
+ * every stage change (update()) and at creation, so a restart at any
+ * point finds the latest known stage. Firestore first; on failure (or
+ * when unconfigured) the local file, serialised through the L3 mutex
+ * so concurrent deploys cannot lose each other's record. */
+export async function persistDeployJob(job: DeployJob): Promise<void> {
+  const snapshot: DeployJob = { ...job };
+  const handle = getDeployServicesCloudHandle();
+  if (handle) {
+    try {
+      await handle.db.collection('nexus_users').doc(handle.uid).collection(DEPLOY_JOBS_COLLECTION).doc(job.id).set(snapshot);
+      return;
+    } catch (err) {
+      console.error('[deploy] Failed to persist deploy job to Firestore; falling back to local file:', err);
+    }
+  }
+  try {
+    await withDeployFileStoreLock(async () => {
+      const records = await readDeployJobsFile();
+      records[job.id] = snapshot;
+      await writeDeployJobsFile(records);
+    });
+  } catch (err) {
+    console.error('[deploy] Failed to persist deploy job to local file:', err);
+  }
+}
+
+/** Restore persisted deploy jobs into the in-memory map at boot
+ * (R2-P1-S10-L2). Jobs that were still running when the server went
+ * down are NOT resumed — no poll is running anymore — so they come
+ * back as `triggered` ("still running on Render, check the
+ * dashboard") with a fresh guard hold (L5 TTL), so a retry within the
+ * window returns the restored job instead of starting a second deploy.
+ * Already-terminal jobs come back as-is so a polling UI still finds
+ * them. Never throws; a failed restore only means post-restart polls
+ * 404 like before. */
+export async function restoreDeployJobs(): Promise<void> {
+  const merged = new Map<string, DeployJob>();
+  const take = (job: DeployJob): void => {
+    const prev = merged.get(job.id);
+    if (!prev || Date.parse(job.updatedAt) > Date.parse(prev.updatedAt)) merged.set(job.id, { ...job });
+  };
+  const handle = getDeployServicesCloudHandle();
+  if (handle) {
+    try {
+      const snap = await handle.db
+        .collection('nexus_users')
+        .doc(handle.uid)
+        .collection(DEPLOY_JOBS_COLLECTION)
+        .get();
+      for (const doc of snap.docs) {
+        const data: unknown = doc.data();
+        if (isDeployJobRecord(data)) take(data);
+      }
+    } catch (err) {
+      console.error('[deploy] Failed to list persisted deploy jobs from Firestore; falling back to local file:', err);
+    }
+  }
+  try {
+    const records = await readDeployJobsFile();
+    for (const job of Object.values(records)) take(job);
+  } catch {
+    // A failed file read just means no file copy to restore from.
+  }
+  const restored = [...merged.values()]
+    .sort((a, b) => Date.parse(a.updatedAt) - Date.parse(b.updatedAt))
+    .slice(-DEPLOY_JOBS_MAX_RECORDS);
+  let revived = 0;
+  for (const job of restored) {
+    if (jobs.has(job.id)) continue;
+    if (!TERMINAL_DEPLOY_STAGES.has(job.stage) && job.stage !== 'triggered') {
+      // Was still running when the server went down: no poll is
+      // running anymore, so report it as `triggered` (still running
+      // on Render, untracked) with a fresh guard hold.
+      job.stage = 'triggered';
+      job.message = 'The server restarted while this deploy was running — the Render deploy may still be in progress; check the Render dashboard.';
+      job.updatedAt = new Date().toISOString();
+    }
+    jobs.set(job.id, job);
+    if (job.stage === 'triggered' && job.guardKey && !inFlightDeploys.has(job.guardKey)) {
+      inFlightDeploys.set(job.guardKey, job.id);
+    }
+    revived += 1;
+  }
+  if (revived > 0) console.log(`[deploy] Restored ${String(revived)} deploy job(s) from durable storage.`);
 }
 
 /**
@@ -448,13 +633,18 @@ export function capDeployServiceRecords(records: Record<string, DeployServiceRec
  * fallback re-stores it on the next read and undoes a delete. */
 async function removeDeployServiceKeysFromFile(keys: string[]): Promise<void> {
   try {
-    const records = await readDeployServicesFile();
-    const unwanted = new Set(keys);
-    const next: Record<string, DeployServiceRecord> = {};
-    for (const [k, v] of Object.entries(records)) {
-      if (!unwanted.has(k)) next[k] = v;
-    }
-    if (Object.keys(next).length !== Object.keys(records).length) await writeDeployServicesFile(next);
+    // R2-P1-S10-L3: the read-modify-write runs under the file-store
+    // lock — an unlocked concurrent store could otherwise overwrite
+    // this delete (or vice versa) and resurrect/lose a record.
+    await withDeployFileStoreLock(async () => {
+      const records = await readDeployServicesFile();
+      const unwanted = new Set(keys);
+      const next: Record<string, DeployServiceRecord> = {};
+      for (const [k, v] of Object.entries(records)) {
+        if (!unwanted.has(k)) next[k] = v;
+      }
+      if (Object.keys(next).length !== Object.keys(records).length) await writeDeployServicesFile(next);
+    });
   } catch {
     // Best-effort only: a file failure must never break the Firestore path.
   }
@@ -565,9 +755,14 @@ export async function storeDeployServiceRecord(record: DeployServiceRecord): Pro
       console.error('[deploy] Failed to persist deploy service record to Firestore; falling back to local file:', err);
     }
   }
-  const records = await readDeployServicesFile();
-  records[key] = record;
-  await writeDeployServicesFile(records);
+  // R2-P1-S10-L3: the file fallback is a read-modify-write — run it
+  // under the file-store lock so a concurrent deploy cannot overwrite
+  // this record with a stale read (last writer wins, first record lost).
+  await withDeployFileStoreLock(async () => {
+    const records = await readDeployServicesFile();
+    records[key] = record;
+    await writeDeployServicesFile(records);
+  });
 }
 
 /** R2-H10: drop a stored record whose Render service is gone (GET 404)
@@ -617,14 +812,19 @@ export async function deleteDeployServiceRecord(repo: string, branch: string, pa
       return false;
     }
   }
-  const records = await readDeployServicesFile();
-  const next: Record<string, DeployServiceRecord> = {};
-  let changed = false;
-  for (const [k, v] of Object.entries(records)) {
-    if (allKeys.includes(k)) { changed = true; continue; }
-    next[k] = v;
-  }
-  if (changed) await writeDeployServicesFile(next);
+  // R2-P1-S10-L3: same locked read-modify-write as the store path —
+  // an unlocked concurrent store could otherwise overwrite this delete
+  // and resurrect the record.
+  await withDeployFileStoreLock(async () => {
+    const records = await readDeployServicesFile();
+    const next: Record<string, DeployServiceRecord> = {};
+    let changed = false;
+    for (const [k, v] of Object.entries(records)) {
+      if (allKeys.includes(k)) { changed = true; continue; }
+      next[k] = v;
+    }
+    if (changed) await writeDeployServicesFile(next);
+  });
   return true;
 }
 
@@ -747,8 +947,48 @@ export function resolveProjectDir(sessionId?: string): string {
 
 /** R2-H9: terminal deploy stages — a job in any other stage is still
  * running, so a second Deploy click for the same repo must return it
- * instead of starting a parallel deploy. */
-const TERMINAL_DEPLOY_STAGES = new Set<DeployStage>(['live', 'triggered', 'setup-needed', 'error']);
+ * instead of starting a parallel deploy.
+ *
+ * R2-P1-S10-L5: `triggered` is NOT in this set. `triggered` means
+ * "still running on Render, we stopped watching" (5-minute poll
+ * timeout, no deploy id, or the legacy hook path) — not "finished".
+ * Treating it as terminal released the guard, so the natural retry
+ * after a slow deploy pushed again and started a second Render deploy
+ * while the first was still running. A `triggered` job holds its guard
+ * for TRIGGERED_DEPLOY_GUARD_TTL_MS after it ends (see
+ * deployJobBlocksRetry); only an expired one stops blocking retries. */
+const TERMINAL_DEPLOY_STAGES = new Set<DeployStage>(['live', 'setup-needed', 'error']);
+
+/** R2-P1-S10-L5: how long a `triggered` job keeps blocking a retry for
+ * the same (pairing, repo, branch). 30 minutes is far past any Render
+ * static-site deploy that is still going to finish, and short enough
+ * that a genuinely stuck deploy does not block the repo forever. The
+ * clock runs from the job's updatedAt (when it ended), so a job
+ * restored after a restart (L2) gets a fresh hold from the restore. */
+export const TRIGGERED_DEPLOY_GUARD_TTL_MS = 30 * 60 * 1000;
+
+function isTriggeredGuardExpired(job: DeployJob): boolean {
+  const updatedMs = Date.parse(job.updatedAt);
+  return Number.isNaN(updatedMs) || Date.now() - updatedMs > TRIGGERED_DEPLOY_GUARD_TTL_MS;
+}
+
+/** True when a second Deploy for the same (pairing, repo, branch) must
+ * return this job instead of starting a parallel deploy (R2-H9 + L5). */
+function deployJobBlocksRetry(job: DeployJob): boolean {
+  if (job.stage === 'triggered') return !isTriggeredGuardExpired(job);
+  return !TERMINAL_DEPLOY_STAGES.has(job.stage);
+}
+
+/** True when the 50-job cap may evict this job (R2-P1-S10-L1): a
+ * terminal job, or a `triggered` job whose guard hold has expired. A
+ * running job — or a fresh `triggered` one — is never evicted: the old
+ * hard cap deleted the oldest entry whatever its stage, so a long
+ * deploy's record vanished mid-poll, its guard with it, and a re-click
+ * double-deployed. */
+function isEvictableDeployJob(job: DeployJob): boolean {
+  if (job.stage === 'triggered') return isTriggeredGuardExpired(job);
+  return TERMINAL_DEPLOY_STAGES.has(job.stage);
+}
 
 /** In-flight deploys by (pairing, repo, branch) — R2-H9 concurrency guard. */
 const inFlightDeploys = new Map<string, string>();
@@ -782,7 +1022,11 @@ export function startDeploy(opts: {
   if (guardKey) {
     const existingId = inFlightDeploys.get(guardKey);
     const existing = existingId ? jobs.get(existingId) : undefined;
-    if (existing && !TERMINAL_DEPLOY_STAGES.has(existing.stage)) return Promise.resolve(existing);
+    // R2-P1-S10-L5: a fresh `triggered` job blocks a retry too — the
+    // deploy is still running on Render, so the retry returns this job
+    // instead of pushing + triggering a second deploy. An expired
+    // `triggered` job falls through and a new deploy starts.
+    if (existing && deployJobBlocksRetry(existing)) return Promise.resolve(existing);
     if (existingId && !existing) inFlightDeploys.delete(guardKey);
   }
   const job: DeployJob = {
@@ -790,11 +1034,15 @@ export function startDeploy(opts: {
     stage: 'building',
     message: 'Starting deploy…',
     pairingId: opts.pairingId ?? null,
+    guardKey: guardKey ?? undefined,
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   };
   jobs.set(job.id, job);
   if (guardKey) inFlightDeploys.set(guardKey, job.id);
+  // R2-P1-S10-L2: persist at creation so a restart at any point finds
+  // the latest known stage.
+  void persistDeployJob(job);
   // R4 MEMORY F-09: any eviction of a job must also drop its in-flight
   // guard entry — the old code left the guard pointing at the deleted
   // id until a later deploy for the same project cleaned it lazily.
@@ -803,33 +1051,32 @@ export function startDeploy(opts: {
       if (guardJobId === evictedId) inFlightDeploys.delete(guard);
     }
   };
-  // The 50-job cap evicts only TERMINAL jobs — the old code deleted the
-  // oldest entry whatever its stage, so a long deploy's job record could
-  // vanish mid-poll and the UI lost track of it. When every job is
-  // in-flight, nothing is evicted (the map grows by one per deploy).
+  // R2-P1-S10-L1: the 50-job cap evicts EVICTABLE jobs only (terminal,
+  // or `triggered` past its guard hold) — never a running job. The old
+  // hard cap below this loop deleted the oldest entry whatever its
+  // stage, so a long deploy's record vanished mid-poll, its guard with
+  // it, and a re-click double-deployed; that loop is gone. When every
+  // job is in-flight nothing is evicted and the map grows by one per
+  // deploy — bounded in practice because every in-flight job ends
+  // within the 5-minute poll (or errors), after which the next
+  // deploy's pass evicts it; a job record is ~500 B, so even a burst
+  // of concurrent deploys costs kilobytes, not the unbounded growth
+  // the R2 MEMORY F10 hard cap was guarding against.
   if (jobs.size > 50) {
     for (const [id, j] of jobs) {
       if (jobs.size <= 50) break;
-      if (TERMINAL_DEPLOY_STAGES.has(j.stage)) {
+      if (isEvictableDeployJob(j)) {
         dropGuardsForJob(id);
         jobs.delete(id);
       }
     }
   }
-  // R2 MEMORY F10: when every job is in-flight the loop above evicts
-  // nothing and the map grows by one per deploy. Hard-cap it: evict
-  // the oldest job regardless of stage — but never the job just
-  // created (it is the newest entry, so oldest-first never hits it
-  // while the map is over the cap for any other reason).
-  while (jobs.size > 50) {
-    const oldest = jobs.keys().next().value;
-    if (oldest === undefined || oldest === job.id) break;
-    dropGuardsForJob(oldest);
-    jobs.delete(oldest);
-  }
 
   const update = (patch: Partial<DeployJob>) => {
     Object.assign(job, patch, { updatedAt: new Date().toISOString() });
+    // R2-P1-S10-L2: persist every stage change so a restart at any
+    // point finds the latest known stage (best-effort, never throws).
+    void persistDeployJob(job);
   };
 
   void (async () => {
@@ -1148,7 +1395,12 @@ export function startDeploy(opts: {
     } finally {
       // R2-H9: release the concurrency guard — a later deploy for the
       // same repo may start once this job is terminal.
-      if (guardKey && inFlightDeploys.get(guardKey) === job.id) inFlightDeploys.delete(guardKey);
+      // R2-P1-S10-L5: EXCEPT a job that ends in `triggered` — the
+      // deploy is still running on Render, so the guard stays held
+      // (with the TTL enforced by deployJobBlocksRetry) until it
+      // expires; releasing it here would let the natural retry start
+      // a second deploy while the first is still in flight.
+      if (guardKey && job.stage !== 'triggered' && inFlightDeploys.get(guardKey) === job.id) inFlightDeploys.delete(guardKey);
     }
   })();
 

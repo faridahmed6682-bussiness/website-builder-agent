@@ -38,7 +38,7 @@ import { isGoogleSignInConfigured, verifyFirebaseIdToken, storeFirebaseIdentity,
 import { canRestoreServerKeys, isKeyPoolReadFailed, isPoolStoreAvailable, probeKeyPoolStore } from './server/agent/userKeyPools.ts';
 import { listCloudSessions, getCloudSession, saveCloudSession, deleteCloudSession } from './server/agent/cloudSessions.ts';
 import { claimSession } from './server/agent/sessionOwnership.ts';
-import { startDeploy, getDeployJob, deployStatus } from './server/agent/deployService.ts';
+import { startDeploy, getDeployJob, deployStatus, restoreDeployJobs } from './server/agent/deployService.ts';
 import { deployHtmlFile, refreshBlogRssForSessionDir } from './server/agent/websiteDeployer.ts';
 import {
   initModelChain,
@@ -6623,6 +6623,14 @@ service cloud.firestore {
   // restart/redeploy (disk data/ is ephemeral). Never throws; without
   // cloud configured the disk checkpoint stays the only copy.
   initDurableTurnStore();
+  // R2-P1-S10-L2: restore deploy jobs persisted before a restart/
+  // redeploy, so a polling UI finds the job instead of a 404 and the
+  // guard for a still-running deploy survives the restart.
+  // Best-effort and never throws; without cloud configured the disk
+  // copy is the only source.
+  void restoreDeployJobs().catch((e: unknown) => {
+    console.error('[startup] Failed to restore deploy jobs:', e);
+  });
   // Best-effort prune of old terminal turn docs (7 d default) so the
   // serverState collection does not grow one doc per session forever.
   // Running turns and fresh terminal turns are never touched.

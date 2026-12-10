@@ -170,6 +170,21 @@ export async function createStaticSite(
     // actionable.
     const msg = err instanceof Error ? err.message : String(err);
     if (/HTTP 409/.test(msg)) {
+      // R2-P1-S10-L4: a 409 does NOT always mean "rename the repo".
+      // Two pairings deploying the same repo at the same moment both
+      // pass the per-pairing guard, both find no service, and both
+      // create — the loser 409s on the service the winner created a
+      // fraction of a second earlier. Re-list once: if the service is
+      // there now (same name + repo + branch), re-attach to it and let
+      // the caller trigger it, instead of telling the user to rename a
+      // repo that is already theirs. Only when the re-list still finds
+      // nothing does the rename-the-repo advice stand. (A re-list
+      // failure of its own propagates — it already says "try again"
+      // instead of guessing.)
+      const reattached = await findRenderServiceByName(apiKey, opts.name, { repoUrl: opts.repoUrl, branch: opts.branch }, fetchFn);
+      if (reattached) {
+        return { service: reattached, deployId: undefined };
+      }
       throw new Error(
         `A Render service named "${opts.name}" already exists — rename the repo or delete/rename the existing service on the Render dashboard, then deploy again. (Render API returned 409.)`,
       );
