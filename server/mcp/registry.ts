@@ -1,4 +1,4 @@
-// MCP server registry — the allow-list. Only the four servers below
+// MCP server registry — the allow-list. Only the eight servers below
 // may ever be started; there is no path from a client request, a model
 // argument, or a config value to a spawned command.
 //

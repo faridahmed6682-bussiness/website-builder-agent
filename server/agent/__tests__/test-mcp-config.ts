@@ -115,7 +115,7 @@ const {
   readMcpCredentialsForSpawn,
   mcpServerEnabledForSpawn,
 } = await import('../../mcp/configRoutes.ts');
-const { decryptSecretString } = await import('../userKeyPools.ts');
+const { encryptSecretString, decryptSecretString } = await import('../userKeyPools.ts');
 const { isMcpServerEnabledForUser } = await import('../../mcp/config.ts');
 const { getServerDef } = await import('../../mcp/registry.ts');
 // F2: the client core (stub manager installed via
@@ -309,6 +309,49 @@ await check('POST validation: search-console siteUrl/siteUrls + railway token sh
   assert.strictEqual(store.has(`nexus_users/${OWNER_UID}/mcp/search-console`), false, 'rejected saves must not create docs');
 });
 
+// L1 (audit round 2): a malformed ENV site value must not block a
+// valid site-field save — the M2 merged check validates this save
+// plus the already-STORED doc site fields only, never env-sourced
+// ones (env is validated at spawn time, and is Render-side: no UI
+// remedy). A bad value the owner actually saves, or one already
+// stored, still 400s.
+await check('L1: malformed env GSC_SITE_URL(S) does not block a valid site save', async () => {
+  store.delete(`nexus_users/${OWNER_UID}/mcp/search-console`);
+  // Env holds garbage in both site vars: saving a valid siteUrl
+  // alone, and a valid siteUrls alone, must both succeed.
+  process.env.GSC_SITE_URLS = 'garbage';
+  process.env.GSC_SITE_URL = 'example.com';
+  try {
+    const okUrl = await api('POST', OWNER_PAIRING, { serverId: 'search-console', credentials: { siteUrl: 'https://example.com/' } });
+    assert.strictEqual(okUrl.status, 200, `valid siteUrl must save despite bad env: ${okUrl.text}`);
+    store.delete(`nexus_users/${OWNER_UID}/mcp/search-console`);
+    const okList = await api('POST', OWNER_PAIRING, { serverId: 'search-console', credentials: { siteUrls: 'https://example.com/, sc-domain:other.com' } });
+    assert.strictEqual(okList.status, 200, `valid siteUrls must save despite bad env: ${okList.text}`);
+    store.delete(`nexus_users/${OWNER_UID}/mcp/search-console`);
+    // The save's own bad field still 400s even with env set.
+    const badOwn = await api('POST', OWNER_PAIRING, { serverId: 'search-console', credentials: { siteUrl: 'example.com' } });
+    assert.strictEqual(badOwn.status, 400, 'a bad siteUrl in the save itself must still 400');
+  } finally {
+    delete process.env.GSC_SITE_URLS;
+    delete process.env.GSC_SITE_URL;
+    store.delete(`nexus_users/${OWNER_UID}/mcp/search-console`);
+  }
+  // A bad site value already STORED in the doc still blocks the
+  // merged check (planted directly — the writer refuses bad sites,
+  // so a bad stored site can only arrive from an older save).
+  const encBad = await encryptSecretString('garbage');
+  store.set(`nexus_users/${OWNER_UID}/mcp/search-console`, {
+    ownerUid: OWNER_UID, serverId: 'search-console', schemaVersion: 1, enabled: true,
+    credentials: { siteUrl: encBad }, updatedAtMs: Date.now(),
+  });
+  try {
+    const blocked = await api('POST', OWNER_PAIRING, { serverId: 'search-console', credentials: { siteUrls: 'https://example.com/' } });
+    assert.strictEqual(blocked.status, 400, 'a bad stored siteUrl must still block a site-field save');
+  } finally {
+    store.delete(`nexus_users/${OWNER_UID}/mcp/search-console`);
+  }
+});
+
 // ---------------------------------------------------------------------------
 // 6. A disabled server reports as disabled; an enabled-only update
 //    keeps stored credentials (merge, not replace).
@@ -334,6 +377,42 @@ await check('spawn helpers: decrypted creds + disabled toggle', async () => {
   assert.deepStrictEqual(creds, { accessToken: SUPABASE_TOKEN, projectRef: SUPABASE_REF });
   assert.strictEqual(await mcpServerEnabledForSpawn(OWNER_UID, 'context7'), false);
   assert.strictEqual(await mcpServerEnabledForSpawn(OWNER_UID, 'sequential-thinking'), true);
+});
+
+// L2 (audit round 2): a stored credential that fails to decrypt
+// reads as ABSENT — it must not silently fall back to the env value
+// for that field (the merged read starts from env, so a bare skip
+// left env's value in place and a half-stored credential read as
+// complete). The doc is restored afterwards (check 9 deletes it
+// anyway, but later checks must not see the planted fixture).
+await check('L2: undecryptable stored credential does not fall back to env', async () => {
+  const prevDoc = store.get(`nexus_users/${OWNER_UID}/mcp/supabase`);
+  process.env.SUPABASE_ACCESS_TOKEN = 'sbp_envtoken1234567890';
+  process.env.SUPABASE_PROJECT_REF = 'envref1234567890abcd';
+  try {
+    // Only a corrupt stored token: the failed field reads absent —
+    // the env token is deleted with it — while the sibling env
+    // projectRef (a different field, not the failed one) survives.
+    // The point is the token never silently resolves to env's.
+    store.set(`nexus_users/${OWNER_UID}/mcp/supabase`, {
+      ownerUid: OWNER_UID, serverId: 'supabase', schemaVersion: 1, enabled: true,
+      credentials: { accessToken: 'corrupt-not-json' }, updatedAtMs: Date.now(),
+    });
+    assert.deepStrictEqual(await readMcpCredentialsForSpawn(OWNER_UID, 'supabase'), { projectRef: 'envref1234567890abcd' }, 'a corrupt stored token must read absent, not fall back to the env token');
+    // A sibling field that still decrypts survives; the failed
+    // field's env value is still gone.
+    const encRef = await encryptSecretString(SUPABASE_REF);
+    store.set(`nexus_users/${OWNER_UID}/mcp/supabase`, {
+      ownerUid: OWNER_UID, serverId: 'supabase', schemaVersion: 1, enabled: true,
+      credentials: { accessToken: 'corrupt-not-json', projectRef: encRef }, updatedAtMs: Date.now(),
+    });
+    assert.deepStrictEqual(await readMcpCredentialsForSpawn(OWNER_UID, 'supabase'), { projectRef: SUPABASE_REF });
+  } finally {
+    delete process.env.SUPABASE_ACCESS_TOKEN;
+    delete process.env.SUPABASE_PROJECT_REF;
+    if (prevDoc !== undefined) store.set(`nexus_users/${OWNER_UID}/mcp/supabase`, prevDoc);
+    else store.delete(`nexus_users/${OWNER_UID}/mcp/supabase`);
+  }
 });
 
 // ---------------------------------------------------------------------------

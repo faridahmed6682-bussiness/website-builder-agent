@@ -384,13 +384,17 @@ async function main(): Promise<void> {
     // the stored projectRef — the spawn must carry --project-ref for
     // the owner's stored project, not run ref-less (or against the
     // env ref). Reached when the stored token cannot be decrypted
-    // while the stored projectRef still can: the doc read succeeds,
-    // the token decrypt fails, so the read layer falls through to
-    // the env token (readMcpCredentialsForSpawn merges env in) while
-    // the stored projectRef overrides the env ref — and the
-    // resolver's fall-through branch (M3 fix) preserves that stored
-    // ref on the same path. The end-to-end assertion below is the
-    // M3 behaviour: spawn carries --project-ref for the stored ref.
+    // while the stored projectRef still can. L2 (audit round 2)
+    // tightened the read layer: a stored token that fails to
+    // decrypt now reads ABSENT instead of silently filling in from
+    // env (readMcpCredentialsForSpawn deletes the field from the
+    // merged read), so readSupabaseMcpConfig reports no token —
+    // the corrupt stored token no longer masquerades as a
+    // user-config token. The resolver's whole-env fall-through
+    // then supplies the env token for the spawn while the stored
+    // projectRef still overrides the env ref — the end-to-end M3
+    // behaviour (spawn carries --project-ref for the stored ref)
+    // is unchanged, only the read-time report is honest now.
     await check('M3: doc without usable token + stored projectRef falls through to env token, keeps stored ref', async () => {
       fakeDb.store.delete(`nexus_users/${UID}/mcp/supabase`);
       const encRef = await encryptSecretString(DUMMY_REF);
@@ -407,11 +411,11 @@ async function main(): Promise<void> {
       try {
         const read = await readSupabaseMcpConfig(UID);
         assert.ok(read);
-        // The read layer merges env in, so a corrupt stored token is
-        // skipped and the env token fills in (it does NOT read as
-        // "no token" while an env token exists); the stored
-        // projectRef still overrides the env ref.
-        assert.equal(read!.accessToken, DUMMY_TOKEN, 'corrupt stored token falls through to the env token at read time');
+        // L2 (audit round 2): a corrupt stored token reads as
+        // absent at read time — it must NOT silently resolve to
+        // the env token here; the stored projectRef still
+        // decrypts and overrides the env ref.
+        assert.equal(read!.accessToken, undefined, 'a corrupt stored token reads absent at read time, not as the env token (L2)');
         assert.equal(read!.projectRef, DUMMY_REF, 'stored projectRef still decrypts and overrides the env ref');
         const resolved = await resolveSupabaseConfigForTurn(UID);
         assert.ok(resolved);

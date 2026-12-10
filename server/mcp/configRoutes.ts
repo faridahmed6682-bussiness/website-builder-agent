@@ -412,8 +412,11 @@ export async function writeMcpConfigDoc(
 
 /** Decrypted credentials for the client core at spawn time ONLY.
  * Stored credentials win over env credentials; a stored value that
- * cannot be decrypted is skipped (logged without values). Returns null
- * when neither source has anything. Never called from a route.
+ * cannot be decrypted is removed from the result entirely (logged
+ * without values) — even when env supplies the same field, so a
+ * half-stored credential never silently resolves to a mix of stored
+ * and env values (L2, audit round 2). Returns null when neither
+ * source has anything. Never called from a route.
  * H5: a null uid returns null — env credentials are never served
  * without a verified identity. */
 export async function readMcpCredentialsForSpawn(
@@ -430,6 +433,16 @@ export async function readMcpCredentialsForSpawn(
       const value = await decryptSecretString(serialized);
       if (value === null) {
         console.error('[mcp-config] A stored MCP credential could not be decrypted — it must be re-entered.');
+        // L2 (audit round 2): the field must read ABSENT, not fall
+        // back to env — `out` starts as {...env}, so a bare
+        // `continue` left the env value in place and a stored-but-
+        // undecryptable field silently resolved to env's. That
+        // defeated the per-server "never mix halves" guards (a
+        // half-stored Search Console trio read as complete; a
+        // corrupt stored Supabase token read as the env token).
+        // Deleting it lets the resolvers' whole-trio-or-nothing
+        // env fall-through apply as designed.
+        delete out[field];
         continue;
       }
       out[field] = value;
@@ -784,10 +797,26 @@ export function registerMcpConfigRoutes(app: Express): void {
             // servers/search-console.ts imports this file, so a
             // static import would close the cycle (same pattern as
             // the client.ts lazy import below).
+            // L1 (audit round 2): the merged set is this save plus
+            // the already-STORED doc site fields only.
+            // readMcpCredentialsForSpawn starts from env, so the
+            // old code also validated env GSC_SITE_URL(S) — a
+            // malformed env value 400d a perfectly valid site-field
+            // save with an error blaming the owner's input, and env
+            // is Render-side (no UI remedy). Env site values are
+            // already validated at spawn time by the resolver /
+            // upstream, so they are skipped here; the doc's
+            // credential-key set tells a stored value from an env
+            // one (same shape as the L1 gate in
+            // servers/search-console.ts).
             const { isSearchConsoleSiteUrl, parseSearchConsoleSiteUrls } = await import('./servers/search-console.ts');
+            const storedDoc = await readMcpConfigDoc(identity.uid, serverId).catch(() => null);
             const storedCreds = await readMcpCredentialsForSpawn(identity.uid, serverId).catch(() => null);
-            const mergedSiteUrl = (credentials.siteUrl ?? storedCreds?.siteUrl ?? '').trim();
-            const mergedSiteUrlsRaw = (credentials.siteUrls ?? storedCreds?.siteUrls ?? '').trim();
+            const storedSiteFields = new Set(Object.keys(storedDoc?.credentials ?? {}));
+            const storedSiteUrl = storedSiteFields.has('siteUrl') ? storedCreds?.siteUrl : undefined;
+            const storedSiteUrls = storedSiteFields.has('siteUrls') ? storedCreds?.siteUrls : undefined;
+            const mergedSiteUrl = (credentials.siteUrl ?? storedSiteUrl ?? '').trim();
+            const mergedSiteUrlsRaw = (credentials.siteUrls ?? storedSiteUrls ?? '').trim();
             if (mergedSiteUrl && !isSearchConsoleSiteUrl(mergedSiteUrl)) {
               return res.status(400).json({ error: 'The default Search Console property must be sc-domain:example.com or https://example.com/ (with trailing slash).' });
             }

@@ -438,11 +438,20 @@ export class McpClientManager {
     }
   }
 
-  /** Close one user's server (or all servers for that user). */
+  /** Close one user's server (or all servers for that user). A
+   * runtime mid-start is SKIPPED (same guard as
+   * evictIdleRuntimes): closing it while rt.client is still null
+   * closes nothing, and startInner then finishes on a runtime
+   * object that is no longer in the map — an orphaned child
+   * holding the old config/token, never evicted. The skipped
+   * runtime stays in the map with its pre-save config; once its
+   * start settles, the idle sweep (or a later close) retires it.
+   * L3 (audit round 2). */
   async close(uid: string, serverId?: string): Promise<void> {
     for (const [key, rt] of [...this.runtimes.entries()]) {
       if (rt.uid !== uid) continue;
       if (serverId && rt.def.id !== serverId) continue;
+      if (rt.status === 'starting' || rt.startPromise) continue;
       this.runtimes.delete(key);
       await this.closeRuntime(rt).catch(() => undefined);
       rt.status = 'down';
@@ -451,6 +460,7 @@ export class McpClientManager {
 
   async closeAll(): Promise<void> {
     for (const [key, rt] of [...this.runtimes.entries()]) {
+      if (rt.status === 'starting' || rt.startPromise) continue;
       this.runtimes.delete(key);
       await this.closeRuntime(rt).catch(() => undefined);
       rt.status = 'down';
