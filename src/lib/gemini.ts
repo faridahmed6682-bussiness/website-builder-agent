@@ -457,7 +457,12 @@ export async function fetchTurnStatusDetailed(sessionId: string): Promise<TurnSt
   try {
     const res = await fetch(`/api/gemini/turns/${encodeURIComponent(sessionId)}`);
     if (!res.ok) return { snapshot: null, reachable: false };
-    const data: unknown = await res.json();
+    // A 2xx with an empty / non-JSON body (e.g. a proxy wake-up page)
+    // is a REACHABLE server with no record — it must count toward the
+    // silent poll's missing-record give-up valve, not reset it as
+    // "unreachable" (R2-P1-S27-L1). The shape check below maps the
+    // unparseable body to { snapshot: null, reachable: true }.
+    const data: unknown = await res.json().catch(() => null);
     if (!isRecord(data) || data.exists !== true || typeof data.turnId !== 'string') {
       return { snapshot: null, reachable: true };
     }

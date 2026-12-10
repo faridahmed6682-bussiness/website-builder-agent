@@ -119,9 +119,9 @@ function cleanRemainderToTask(remainder: string, removeText: string | null): str
 /** File extensions that mark a `word/word.ext` slug as a file path,
  * not a repo: "fix types/ecommerce.ts add a cart total" is a file
  * reference, never a repo-work request for repo "types/ecommerce.ts".
- * A real GitHub repo name CAN contain a dot (owner/my.repo), so a dot
- * alone never rejects — only a trailing KNOWN extension, or a second
- * dot inside the repo segment (a/b.c.d, a dotted file path), does.
+ * A real GitHub repo name CAN contain several dots (owner/my.repo,
+ * owner/my.app.v2), so a dot alone never rejects — only a trailing
+ * KNOWN extension does (R2-P1-S27-M2).
  * Applies to the bare-slug path only: an explicit github.com URL is
  * authoritative and bypasses it, and the explicit button entry point
  * validates through the same helper. */
@@ -139,8 +139,9 @@ export const REPO_WORK_FILE_EXTENSIONS: ReadonlySet<string> = new Set([
 ]);
 
 /** True when an owner/repo-name pair reads as a file path rather
- * than a repo: the repo segment ends in a known file extension, or
- * carries a second dot (a/b.c.d). Pass the repo name AFTER
+ * than a repo: the repo segment ends in a known file extension.
+ * Multi-dot repo names (a/b.c.d) are legal GitHub names, so dot
+ * counting must never reject (R2-P1-S27-M2). Pass the repo name AFTER
  * stripTrailingRepoPunct — a trailing '.'/'-' is punctuation, not
  * an extension. */
 export function looksLikeRepoWorkFilePath(owner: string, repoName: string): boolean {
@@ -150,9 +151,6 @@ export function looksLikeRepoWorkFilePath(owner: string, repoName: string): bool
   if (dot <= 0) return false;
   const ext = name.slice(dot + 1).toLowerCase();
   if (REPO_WORK_FILE_EXTENSIONS.has(ext)) return true;
-  // A second dot inside the repo segment (a/b.c.d) reads as a dotted
-  // file path, not a repo name — real dotted repos carry one dot.
-  if (name.indexOf('.') !== dot) return true;
   return false;
 }
 

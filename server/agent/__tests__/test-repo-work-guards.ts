@@ -502,8 +502,11 @@ try {
     }
   });
 
-  await check('parse: multi-dot repo segment (a/b.c.d) is a file path, not a repo', async () => {
-    assert.strictEqual(parseRepoWorkRequest('fix a/b.c.d add the thing'), null);
+  await check('parse: multi-dot repo segment (acme/b.c.d) is a legal repo (R2-P1-S27-M2)', async () => {
+    assert.deepStrictEqual(parseRepoWorkRequest('fix acme/b.c.d add the thing'), {
+      repo: 'acme/b.c.d',
+      task: 'fix add the thing',
+    });
   });
 
   await check('parse: earlier file-path slug ignored, later real repo wins', async () => {
@@ -520,10 +523,11 @@ try {
     });
   });
 
-  await check('looksLikeRepoWorkFilePath: extension / second-dot rule, dotted repo allowed', async () => {
+  await check('looksLikeRepoWorkFilePath: extension rule only, multi-dot repos allowed (R2-P1-S27-M2)', async () => {
     assert.strictEqual(looksLikeRepoWorkFilePath('types', 'ecommerce.ts'), true);
-    assert.strictEqual(looksLikeRepoWorkFilePath('a', 'b.c.d'), true);
+    assert.strictEqual(looksLikeRepoWorkFilePath('a', 'b.c.d'), false);
     assert.strictEqual(looksLikeRepoWorkFilePath('owner', 'my.repo'), false);
+    assert.strictEqual(looksLikeRepoWorkFilePath('owner', 'my.app.v2'), false);
     assert.strictEqual(looksLikeRepoWorkFilePath('owner', 'repo'), false);
     assert.strictEqual(looksLikeRepoWorkFilePath('owner', 'website-builder-agent'), false);
   });

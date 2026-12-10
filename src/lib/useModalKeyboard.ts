@@ -128,9 +128,15 @@ export function useModalKeyboard(
       // Reuse collectFocusable for the fallback so a disabled (or
       // hidden) first control is never picked — focusing a disabled
       // control is a no-op and would leave focus outside the dialog.
+      // The marked autofocus element is used only when it is enabled
+      // and laid out (R2-P1-S27-L4: AskQuestionModal's Skip button is
+      // marked but disabled while submitting); otherwise fall back to
+      // the first focusable control.
+      const marked = dialog.querySelector<HTMLElement>('[data-modal-autofocus]');
       const target =
-        dialog.querySelector<HTMLElement>('[data-modal-autofocus]') ??
-        collectFocusable(dialog)[0];
+        marked && !marked.hasAttribute('disabled') && marked.getClientRects().length > 0
+          ? marked
+          : collectFocusable(dialog)[0];
       (target ?? dialog).focus();
     }
     // R3 S05 F6: register in the open-modal stack so Escape closes only

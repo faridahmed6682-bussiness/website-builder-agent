@@ -195,7 +195,11 @@ export function buildSeoMeta(input: SeoInput): SeoOutput {
   };
   if (url) jsonLdObj.url = url;
   if (author) jsonLdObj.author = { '@type': 'Person', name: author };
-  const jsonLd = JSON.stringify(jsonLdObj, null, 2);
+  // Escape '<' so a title/description containing '</script>' cannot
+  // close the JSON-LD block early in the generated head snippet
+  // (R2-P1-S27-L3). '\u003c' decodes back to '<' when the JSON is
+  // parsed, so the structured data itself is unchanged.
+  const jsonLd = JSON.stringify(jsonLdObj, null, 2).replace(/</g, '\\u003c');
   lines.push(`<script type="application/ld+json">\n${jsonLd}\n</script>`);
 
   const checklist: SeoOutput['checklist'] = [

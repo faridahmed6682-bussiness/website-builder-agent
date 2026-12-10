@@ -395,7 +395,19 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
     if (pendingEntries.length > 0) {
       const sync = await savePoolKeysAndSync([...existing, ...pendingEntries.map((p) => p.entry)]);
       if (!sync.ok) {
-        localStorage.setItem(poolStorageKey(), JSON.stringify(existing));
+        // Best-effort rollback, never allowed to throw (R2-P1-S27-M1):
+        // when the sync failed on quota/blocked storage the lib write
+        // already threw, so this write throws the same
+        // QuotaExceededError — and the stored value is still `existing`
+        // anyway (setItem is atomic). An unguarded throw here skipped
+        // setBulkResults/setBulkBusy(false) and stranded the modal on
+        // its spinner with no result.
+        try {
+          localStorage.setItem(poolStorageKey(), JSON.stringify(existing));
+        } catch {
+          // Quota/blocked storage — nothing stored changed, so there is
+          // nothing to roll back; the failure is reported via results.
+        }
         for (const p of pendingEntries) {
           results[p.resultIdx] = { ...results[p.resultIdx], status: 'failed', message: sync.error || 'সার্ভারে সেভ করা যায়নি' };
         }

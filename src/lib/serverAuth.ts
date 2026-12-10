@@ -58,15 +58,32 @@ export async function fetchPairings(): Promise<PairingInfo[]> {
  * other owner-only routes stop 403ing. The adopted browser picks the
  * powers up on its next request — no reload needed there. */
 export async function adoptPairing(id: string): Promise<boolean> {
-  const res = await fetch(`/api/auth/pairings/${encodeURIComponent(id)}/adopt-owner`, { method: 'POST' });
-  return res.ok;
+  // Network failure must resolve false, never reject: the Settings
+  // caller awaits this inside try/finally with no catch, so a throw
+  // became an unhandled rejection and the Adopt click silently did
+  // nothing (R2-P1-S27-L2).
+  try {
+    const res = await fetch(`/api/auth/pairings/${encodeURIComponent(id)}/adopt-owner`, { method: 'POST' });
+    return res.ok;
+  } catch {
+    return false;
+  }
 }
 
 /** GET /api/auth/me — this browser's own pairing id + owner state, so
  * the UI can tell (without the pairings list) whether this browser is
  * an owner, and tag itself in the list. Never reveals other pairings. */
 export async function fetchOwnPairingStatus(): Promise<{ pairingId: string | null; isOwner: boolean }> {
-  const res = await fetch('/api/auth/me');
+  // Network failure must resolve the same fallback as a non-OK
+  // response, never reject: the Settings caller awaits this with no
+  // .catch, so a throw became an unhandled rejection and the pairing
+  // id silently never updated (R2-P1-S27-L2).
+  let res: Response;
+  try {
+    res = await fetch('/api/auth/me');
+  } catch {
+    return { pairingId: getOwnPairingId() || null, isOwner: false };
+  }
   if (!res.ok) return { pairingId: getOwnPairingId() || null, isOwner: false };
   try {
     const data = await res.json() as { pairingId?: unknown; isOwner?: unknown };

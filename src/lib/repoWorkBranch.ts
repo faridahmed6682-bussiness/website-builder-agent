@@ -139,8 +139,9 @@ export const REPO_WORK_FILE_EXTENSIONS: ReadonlySet<string> = new Set([
 /** Client-side mirror of the server's looksLikeRepoWorkFilePath
  * (server/agent/repoWork.ts): true when an owner/repo-name pair reads
  * as a file path rather than a repo — the repo segment ends in a known
- * file extension, or carries a second dot (a/b.c.d). A real dotted repo
- * (owner/my.repo) carries one dot and no known extension, so it passes.
+ * file extension. A real dotted repo (owner/my.repo, owner/my.app.v2)
+ * may legally carry several dots, so dot-counting must never reject
+ * (R2-P1-S27-M2); only the extension rule guards file paths.
  * Parity is pinned by server/agent/__tests__/test-repo-work-flow.ts. */
 export function looksLikeRepoWorkFilePath(owner: string, repoName: string): boolean {
   void owner;
@@ -149,7 +150,6 @@ export function looksLikeRepoWorkFilePath(owner: string, repoName: string): bool
   if (dot <= 0) return false;
   const ext = name.slice(dot + 1).toLowerCase();
   if (REPO_WORK_FILE_EXTENSIONS.has(ext)) return true;
-  if (name.indexOf('.') !== dot) return true;
   return false;
 }
 

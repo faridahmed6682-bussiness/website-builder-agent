@@ -882,7 +882,10 @@ try {
     // Server mirror parity: the client guard must agree with
     // server/agent/repoWork.ts looksLikeRepoWorkFilePath.
     assert.strictEqual(looksLikeRepoWorkFilePath('types', 'ecommerce.ts'), true);
-    assert.strictEqual(looksLikeRepoWorkFilePath('a', 'b.c.d'), true);
+    // Multi-dot repo names are legal GitHub names (R2-P1-S27-M2) —
+    // only the extension rule rejects.
+    assert.strictEqual(looksLikeRepoWorkFilePath('a', 'b.c.d'), false);
+    assert.strictEqual(looksLikeRepoWorkFilePath('owner', 'my.app.v2'), false);
     assert.strictEqual(looksLikeRepoWorkFilePath('owner', 'my.repo'), false);
     assert.strictEqual(looksLikeRepoWorkFilePath('owner', 'repo'), false);
     assert.strictEqual(looksLikeRepoWorkFilePath('owner', 'website-builder-agent'), false);
@@ -893,6 +896,7 @@ try {
     assert.strictEqual(isValidRepoWorkButtonRequest('owner/data.json', undefined, 'fix the data'), false);
     // Real dotted repos still pass.
     assert.strictEqual(isValidRepoWorkButtonRequest('owner/my.repo', undefined, 'fix the bug'), true);
+    assert.strictEqual(isValidRepoWorkButtonRequest('owner/my.app.v2', undefined, 'fix the bug'), true);
     assert.strictEqual(isValidRepoWorkButtonRequest('owner/repo', 12, 'fix the bug'), true);
   });
 
