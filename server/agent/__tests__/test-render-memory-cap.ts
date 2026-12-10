@@ -141,14 +141,14 @@ async function runProbedBuild(
 // ---------------------------------------------------------------------------
 // Child modes: the parent spawns this same file as
 //   NODE_OPTIONS='--max-old-space-size=256 --expose-gc' node <tsx cli> <this file>
-// with RENDER_MEM_CAP_CHILD=pressure|growth. The child prints machine-
+// with RENDER_MEM_CAP_CHILD=pressure|growth|band. The child prints machine-
 // readable result lines; the parent judges them.
 // ---------------------------------------------------------------------------
 const childMode = process.env.RENDER_MEM_CAP_CHILD;
-if (childMode === 'pressure' || childMode === 'growth') {
+if (childMode === 'pressure' || childMode === 'growth' || childMode === 'band') {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `render-mem-cap-${childMode}-`));
   process.chdir(tmpDir);
-  const { runParallelCoders } = await import('../parallelBuild.ts');
+  const { runParallelCoders, memoryAwareCoderCap } = await import('../parallelBuild.ts');
   const heapLimitMB = v8.getHeapStatistics().heap_size_limit / MB;
   // The cap must actually be in force: if tsx ever stops inheriting
   // NODE_OPTIONS, the limit silently reverts to the multi-GB default
@@ -163,7 +163,23 @@ if (childMode === 'pressure' || childMode === 'growth') {
   );
   const heapUsedMB = (): number => process.memoryUsage().heapUsed / MB;
 
-  if (childMode === 'pressure') {
+  if (childMode === 'band') {
+    // R2-P1-S02-L1: fill to ~60% of the OLD-SPACE ceiling (~154 MB of
+    // 256 MB) — inside the band where the 70% target (179 MB) leaves
+    // less than one Antigravity reserve (64 MB): floor((179-154)/64)
+    // = 0. The cap must be 0, not 1 — the old Math.max(1, …) clamp
+    // launched a coder the reserve math says does not fit. Same
+    // retained-array fill as the pressure mode.
+    const targetMB = 0.60 * oldSpaceLimitMB;
+    const fill: number[][] = [];
+    (globalThis as unknown as { __r4PressureFill: number[][] }).__r4PressureFill = fill;
+    let seed = 0;
+    while (heapUsedMB() < targetMB) fill.push(new Array<number>(125000).fill(seed++));
+    const used = heapUsedMB();
+    const cap = memoryAwareCoderCap('antigravity');
+    console.log(`BAND oldSpaceLimit=${oldSpaceLimitMB}MB heapUsed=${used.toFixed(1)}MB cap=${cap}`);
+    console.log(`RESULT cap=${cap}`);
+  } else if (childMode === 'pressure') {
     // Fill the V8 heap to ~82% of the OLD-SPACE ceiling (~256 MB under
     // --max-old-space-size=256), i.e. ~46 MB headroom: unambiguously
     // "low headroom" for any cap that engages by 80% usage, while
@@ -229,7 +245,7 @@ function check(name: string, fn: () => void): void {
  * that the PRESSURE child's exit code is judged by the parent from its
  * RESULT line, so a child that ran but reported maxConcurrent=4 must
  * exit 0 (it does: the child only throws on harness errors). */
-function runChild(mode: 'pressure' | 'growth'): string {
+function runChild(mode: 'pressure' | 'growth' | 'band'): string {
   const run = spawnSync(
     process.execPath,
     [TSX_CLI, TEST_FILE],
@@ -295,6 +311,19 @@ const resultLine = (out: string, key: string): string => {
     for (const d of deltas) {
       assert.ok(d <= 8, `retained heap grew ${d.toFixed(2)} MB across one identical build (bound 8 MB/build). Child output:\n${out}`);
     }
+  });
+}
+
+// 4. BAND (R2-P1-S02-L1) — heap at ~60% of the 256 MB cap sits inside
+// the band where the 70% target leaves less than one Antigravity
+// reserve: floor((179-154)/64) = 0. The cap must be 0 — the old
+// Math.max(1, …) clamp returned 1 and launched a coder the reserve
+// math says does not fit. RED on the old clamp (1), GREEN now (0).
+{
+  const out = runChild('band');
+  const cap = Number.parseInt(resultLine(out, 'cap'), 10);
+  check(`band: headroom below one reserve caps to 0 (cap=${cap})`, () => {
+    assert.strictEqual(cap, 0, `with heap at ~60% of the 256 MB ceiling — under 64 MB below the 70% target — the Antigravity cap must be 0, got ${cap}. Child output:\n${out}`);
   });
 }
 

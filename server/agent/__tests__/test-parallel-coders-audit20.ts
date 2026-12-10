@@ -28,7 +28,7 @@ process.env.NODE_ENV = 'test';
 const {
   parseCoderOutput, diagnoseCoderOutput, runParallelCoders, sessionFileTarget,
   splitPlanIntoParts, parallelCoderMaxTokensForPart, extractArchitecture,
-  extractFileContracts,
+  extractFileContracts, parallelBuildLeaseHolder,
 } = await import('../parallelBuild.js');
 const { parseAiderEdits } = await import('../aiderEditFormat.js');
 const { executeServerTool } = await import('../geminiService.js');
@@ -67,6 +67,14 @@ check('C1: sessionFileTarget re-roots bare projects/<file> into the session', ()
   // branch's clamp did the redirect — removed in the merge.)
   assert.strictEqual(sessionFileTarget('projects/other/index.html', 'sess-c1'), 'projects/other/index.html');
   assert.strictEqual(sessionFileTarget('projects/sess-c1/index.html', 'sess-c1'), 'projects/sess-c1/index.html');
+  // R2-P1-S02-L2: multi-level `..` escapes — basename('../..') IS '..',
+  // so the old code returned `projects/<s>/..` verbatim (resolving
+  // outside the session dir). All depths clamp to a literal file inside
+  // the session; a single-level `../x` still keeps its basename.
+  assert.strictEqual(sessionFileTarget('../..', 'sess-c1'), 'projects/sess-c1/file');
+  assert.strictEqual(sessionFileTarget('../../..', 'sess-c1'), 'projects/sess-c1/file');
+  assert.strictEqual(sessionFileTarget('a/../..', 'sess-c1'), 'projects/sess-c1/file');
+  assert.strictEqual(sessionFileTarget('../x', 'sess-c1'), 'projects/sess-c1/x');
 });
 
 // --- H12: bare non-HTML shared files are kept ------------------------------
@@ -772,6 +780,57 @@ async function runScenario(name: string, script: (partIndex: number, callNo: num
   assert.strictEqual(fs.readFileSync('projects/other/index.html', 'utf-8'), '<h1>Own</h1>');
   checks++;
   console.log('ok - run C1/L5: foreign-session write is refused by the ownership guard, owner write lands');
+}
+
+// --- R2-P1-S02-M1: a run that never starts must not hold its keys -------
+// The caller leases the coder keys under the run's holder BEFORE calling
+// runParallelCoders; the n < 2 and cancelled-before-launch early returns
+// happen before the lease loop, so without an explicit release here the
+// keys would leak to the 10-min TTL (KEY_LEASE_TTL_MS).
+{
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'parallel-coders-a20-m1-'));
+  process.chdir(tmpDir);
+  const { leaseKey, getKeyLease } = await import('../keyState.js');
+  const sessionId = 'a20-r2-s02-m1';
+  const holder = parallelBuildLeaseHolder(sessionId);
+  const k1 = fakeKey('m1-key-1', 'gemini');
+  const k2 = fakeKey('m1-key-2', 'groq');
+
+  // (a) n < 2: one part / one key — the run never starts, the key must
+  // be released, not held to TTL.
+  assert.strictEqual(await leaseKey(k1.provider, k1.key, holder), true);
+  const one = await runParallelCoders({
+    task: 'Build a small shop', architecture: 'Test shop',
+    parts: [{ title: 'Pages', files: ['index.html'] }],
+    keys: [k1], sessionId, execCtx: { sessionId },
+    coderFn: () => Promise.resolve({ text: '', model: 'test-model' }),
+  });
+  assert.strictEqual(one.ran, false);
+  assert.strictEqual(await getKeyLease(k1.provider, k1.key), null, 'n<2 early return must release the handed key');
+  checks++;
+  console.log('ok - run R2-P1-S02-M1: n<2 early return releases the handed key');
+
+  // (b) cancelled before launch: both handed keys must be released and
+  // the result must report cancelled (the serial path still sees the
+  // keys free for the next turn).
+  assert.strictEqual(await leaseKey(k1.provider, k1.key, holder), true);
+  assert.strictEqual(await leaseKey(k2.provider, k2.key, holder), true);
+  const cancelled = await runParallelCoders({
+    task: 'Build a small shop', architecture: 'Test shop',
+    parts: [
+      { title: 'Pages', files: ['index.html'] },
+      { title: 'Cart', files: ['cart.html'] },
+    ],
+    keys: [k1, k2], sessionId, execCtx: { sessionId },
+    isCancelled: () => true,
+    coderFn: () => Promise.resolve({ text: '', model: 'test-model' }),
+  });
+  assert.strictEqual(cancelled.ran, false);
+  assert.strictEqual(cancelled.cancelled, true);
+  assert.strictEqual(await getKeyLease(k1.provider, k1.key), null, 'cancelled-before-launch must release key 1');
+  assert.strictEqual(await getKeyLease(k2.provider, k2.key), null, 'cancelled-before-launch must release key 2');
+  checks++;
+  console.log('ok - run R2-P1-S02-M1: cancelled-before-launch releases all handed keys');
 }
 
 console.log(`\n${String(checks)} checks passed — test-parallel-coders-audit20`);

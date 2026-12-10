@@ -95,14 +95,22 @@ export const PARALLEL_CODERS_MAX: number = (() => {
  *              response buffered several times over — R1 §2.2).
  *   affordable = floor(max(0, target - heapUsed) / reserve)
  *
- * Returns 0 when heapUsed is already at/above 70% of the ceiling — the
- * caller must NOT launch coders at all then (tryRunParallelBuild returns
- * null so the serial main-agent path builds the files). Otherwise the
- * result is clamped to 1..PARALLEL_CODERS_MAX.
+ * Returns 0 when heapUsed is already at/above 70% of the ceiling, or
+ * when the headroom below the 70% line is smaller than one coder's
+ * reserve — the caller must NOT launch coders at all then
+ * (tryRunParallelBuild returns null so the serial main-agent path
+ * builds the files). Otherwise the result is clamped to
+ * 1..PARALLEL_CODERS_MAX. Only runParallelCoders' direct-caller path
+ * falls back to waves of 1 on a 0 cap, knowingly spending the safety
+ * margin below the ceiling rather than waiting for headroom.
  *
  * Worked example at the incident's numbers (ceiling 256 MB, heapUsed
  * 88 MB, Antigravity): floor((179 - 88) / 64) = 1 — the turn runs its
  * parts in waves of 1 instead of 4 concurrent snapshot downloads.
+ * R2-P1-S02-L1: at heapUsed 150 MB the same math gives
+ * floor((179 - 150) / 64) = 0 — nothing fits below the line, so this
+ * returns 0 (the old Math.max(1, …) clamp launched a coder the reserve
+ * math says does not fit, spending the safety margin by design).
  */
 export function memoryAwareCoderCap(coderEngine?: CoderEngine): number {
   const ceilingMB = oldSpaceCeilingMB();
@@ -111,7 +119,7 @@ export function memoryAwareCoderCap(coderEngine?: CoderEngine): number {
   if (heapUsedMB >= targetMB) return 0;
   const reserveMB = coderEngine === 'antigravity' ? 64 : 32;
   const affordable = Math.floor((targetMB - heapUsedMB) / reserveMB);
-  return Math.min(PARALLEL_CODERS_MAX, Math.max(1, affordable));
+  return Math.min(PARALLEL_CODERS_MAX, affordable);
 }
 
 /** Per-worker output cap — matches the per-round loop cap (STEP 10). */
@@ -1284,7 +1292,9 @@ export async function runParallelCoders(opts: {
    * taken under at key-assignment time. Threaded from the assignment site
    * (tryRunParallelBuild); defaults to parallelBuildLeaseHolder(sessionId).
    * runParallelCoders releases every lease it holds under this holder in
-   * a finally, so a throw or a stop can never leave a key leased. */
+   * a finally, so a throw or a stop can never leave a key leased — and
+   * releases the handed keys on its pre-launch early returns (n < 2 /
+   * cancelled), where the lease loop never runs (R2-P1-S02-M1). */
   leaseHolder?: string;
   /** 2026-12-06: the acting account's Firebase uid — threaded from
    * tryRunParallelBuild (or execCtx.googleSub). Every key selection and
@@ -1307,18 +1317,42 @@ export async function runParallelCoders(opts: {
     startedAt, endedAt: startedAt,
   };
   const n = Math.min(opts.parts.length, opts.keys.length);
-  if (n < 2) return empty;
   const parts = opts.parts.slice(0, n);
   const keys = opts.keys.slice(0, n);
-  if (opts.isCancelled?.()) return { ...empty, cancelled: true, skippedFiles: parts.flatMap((p) => p.files) };
+  const leaseHolder = opts.leaseHolder ?? parallelBuildLeaseHolder(opts.sessionId);
+  // R2-P1-S02-M1: the caller leased these keys under this holder before
+  // calling; a run that never starts must release them HERE — the
+  // finally below only releases keys this function leased itself, and
+  // the lease loop runs after these guards. releaseKey is a no-op for a
+  // key this holder never leased, so this is safe for direct callers
+  // whose keys were never leased under this holder.
+  const releaseHandedKeys = async (): Promise<void> => {
+    await Promise.allSettled(keys.map((k) => releaseKey(k.provider, k.key, leaseHolder, k.googleSub ?? undefined)));
+  };
+  if (n < 2) {
+    await releaseHandedKeys();
+    return empty;
+  }
+  if (opts.isCancelled?.()) {
+    await releaseHandedKeys();
+    return { ...empty, cancelled: true, skippedFiles: parts.flatMap((p) => p.files) };
+  }
+  // R2-P1-S02-M1: announce the launch only once the run is known to
+  // start — announcing it in tryRunParallelBuild proclaimed a 1-coder
+  // "parallel" run that never launched, and a run cancelled between key
+  // assignment and entry.
+  opts.sendEvent?.({
+    type: 'action',
+    action: `⚡ Launching ${String(n)} parallel coders across ${String(parts.reduce((sum, p) => sum + p.files.length, 0))} files...`,
+  });
 
   // Phase 6: lease each coder's key for this run under one holder, so no
   // other parallel run shares a key while these coders are live.
   // Best-effort and fail-soft — a lease held by another holder never
   // blocks the build (the pin still sets the first key tried); only keys
-  // this run actually leased are released below. Taken AFTER the
-  // pre-launch stop check, so a cancelled-before-launch run holds nothing.
-  const leaseHolder = opts.leaseHolder ?? parallelBuildLeaseHolder(opts.sessionId);
+  // this run actually leased are released below. The leases are taken
+  // AFTER the pre-launch stop check above, so a cancelled-before-launch
+  // run holds nothing of its own — the handed keys were released above.
   // R1 M2: the run's owner — every key selection and coder call below
   // draws only this pairing's keys (+ shared env keys).
   const runOwnerKey = ownerKeyForPairing(opts.execCtx.pairingId ?? null);
@@ -1565,13 +1599,17 @@ export async function runParallelCoders(opts: {
     // Memory-fix round S1 (2026-12-10): the spawn line also carries the
     // heap limit + heapUsed/limit % (heapLimitSummary) and the wave size
     // the memory-aware cap allows, so a reader can judge headroom
-    // without knowing render.yaml. waveSize is computed once here and
-    // reused by the launch and the retry pass below — never 0 here:
-    // a 0 cap means tryRunParallelBuild already returned null; a direct
-    // runParallelCoders caller still gets sequential waves of 1 rather
-    // than a launch of 0 or an unbounded wait for headroom.
-    const waveSize = Math.max(1, memoryAwareCoderCap(opts.coderEngine));
-    logMemoryUsage(`parallel-build session=${opts.sessionId} spawning ${String(n)} coders: waves of ${String(waveSize)}, ${parts.map((p) => p.title).join(' | ')} ${heapLimitSummary()}`);
+    // without knowing render.yaml. The size logged here is only the
+    // FIRST wave's — R2-P1-S02-M2: freshWaveSize re-measures the cap at
+    // the top of EVERY wave (first pass and retry below), because heap
+    // only grows mid-run and a size computed once at launch would
+    // launch later waves at full size after heap crossed the 70%
+    // target. A 0 cap still means waves of 1 here: a 0 cap means
+    // tryRunParallelBuild already returned null, and a direct
+    // runParallelCoders caller gets sequential waves of 1 rather than a
+    // launch of 0 or an unbounded wait for headroom.
+    const freshWaveSize = (): number => Math.max(1, memoryAwareCoderCap(opts.coderEngine));
+    logMemoryUsage(`parallel-build session=${opts.sessionId} spawning ${String(n)} coders: first wave of ${String(freshWaveSize())}, ${parts.map((p) => p.title).join(' | ')} ${heapLimitSummary()}`);
 
     // Snapshot previous index.html and prepare merge helpers BEFORE Pass 1 so
     // disjoint coders can merge and update UI immediately as each finishes.
@@ -1833,14 +1871,15 @@ export async function runParallelCoders(opts: {
 
     try {
       // Memory-fix round S1 (2026-12-10): wave batching — parts launch
-      // in waves of `waveSize` (memoryAwareCoderCap, computed above) and
-      // each wave's Promise.all is awaited before the next wave launches,
-      // so at most waveSize coders are ever in flight at once. This
-      // bounds simultaneous in-flight coders for ANY caller of
-      // runParallelCoders, not only tryRunParallelBuild. Merge/overlap
-      // semantics are unchanged: a part still merges as soon as it
-      // finishes (after any earlier overlapping part's merge), and the
-      // merge lock still serialises merges.
+      // in waves (freshWaveSize: memoryAwareCoderCap, re-measured per
+      // wave, R2-P1-S02-M2) and each wave's Promise.all is awaited
+      // before the next wave launches, so at most the current wave's
+      // size coders are ever in flight at once. This bounds simultaneous
+      // in-flight coders for ANY caller of runParallelCoders, not only
+      // tryRunParallelBuild. Merge/overlap semantics are unchanged: a
+      // part still merges as soon as it finishes (after any earlier
+      // overlapping part's merge), and the merge lock still serialises
+      // merges.
       const launchPart = async (part: BuildPart, i: number): Promise<void> => {
         logMemoryUsage(`parallel-build session=${opts.sessionId} coder ${String(i + 1)}/${String(n)} spawn part=${part.title}`);
         const s = Date.now();
@@ -1967,9 +2006,13 @@ export async function runParallelCoders(opts: {
           mergeDoneResolvers[i]();
         }
       };
-      for (let w = 0; w < parts.length; w += waveSize) {
+      // R2-P1-S02-M2: wave size re-measured per wave (freshWaveSize
+      // above) — heap grown by earlier waves shrinks later ones.
+      for (let w = 0; w < parts.length;) {
+        const waveSize = freshWaveSize();
         const wave = parts.slice(w, w + waveSize);
         await Promise.all(wave.map((part, k) => launchPart(part, w + k)));
+        w += waveSize;
       }
 
       const ledger = opts.usageLedger;
@@ -2116,13 +2159,15 @@ export async function runParallelCoders(opts: {
       // L36: retry start times — a rejected retry carries no timing, so
       // the real duration needs its own record (not a hardcoded 0.1s).
       const retryStartedAt: number[] = [];
-      // Memory-fix round S1 (2026-12-10): the retry pass is wave-batched
-      // with the SAME wave size as the first attempt, so a burst of
-      // simultaneous retries cannot re-create the peak the cap just
-      // avoided. The retry always runs on the cheap CHAT chain, so the
-      // first-attempt wave size (Antigravity reserve when the first
-      // attempt was Antigravity) is conservative for it. Results are
-      // collected in failedIdx order, exactly as Promise.allSettled
+      // Memory-fix round S1 (2026-12-10): the retry pass is wave-batched,
+      // so a burst of simultaneous retries cannot re-create the peak the
+      // cap just avoided. R2-P1-S02-M2: the wave size is re-measured per
+      // wave (freshWaveSize), NOT the launch-time size — heap is at its
+      // post-first-pass highest here and failed parts deliberately retain
+      // their full texts. The retry always runs on the cheap CHAT chain,
+      // so the first-attempt wave size (Antigravity reserve when the
+      // first attempt was Antigravity) is conservative for it. Results
+      // are collected in failedIdx order, exactly as Promise.allSettled
       // over the whole list returned them.
       const retryOnePart = async (i: number, p: number): Promise<{ text: string; model: string; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_tokens?: number }; keyId?: string; provider?: string; userPrompt: string; startedAt: number; endedAt: number }> => {
         const s = Date.now();
@@ -2172,10 +2217,13 @@ export async function runParallelCoders(opts: {
         return { text, model, usage, keyId, provider, userPrompt, startedAt: s, endedAt: Date.now() };
       };
       const retrySettled: Array<PromiseSettledResult<Awaited<ReturnType<typeof retryOnePart>>>> = [];
-      for (let w = 0; w < failedIdx.length; w += waveSize) {
+      // R2-P1-S02-M2: same per-wave re-measurement as the first pass.
+      for (let w = 0; w < failedIdx.length;) {
+        const waveSize = freshWaveSize();
         const wave = failedIdx.slice(w, w + waveSize);
         const waveResults = await Promise.allSettled(wave.map((i, k) => retryOnePart(i, w + k)));
         retrySettled.push(...waveResults);
+        w += waveSize;
       }
       if (ledger) {
         retrySettled.forEach((rs, p) => {
@@ -2390,7 +2438,12 @@ export function sessionFileTarget(f: string, sessionId?: string | null): string 
     return `${base}/file`;
   }
   if (cleaned.startsWith('../') || path.posix.isAbsolute(cleaned)) {
-    return `${base}/${path.posix.basename(cleaned)}`;
+    // R2-P1-S02-L2: basename('../..') IS '..' (same for '../../..' and
+    // 'a/../..'), so appending it verbatim returns the escape itself —
+    // `projects/<s>/..` resolves outside the session dir. Clamp to a
+    // literal file name when the basename is still an escape.
+    const b = path.posix.basename(cleaned);
+    return (b === '.' || b === '..') ? `${base}/file` : `${base}/${b}`;
   }
   // C1: a bare `projects/<file>` (exactly two segments — the session-less
   // path the old planner rule manufactured) is re-rooted into THIS
@@ -2481,6 +2534,14 @@ export async function tryRunParallelBuild(opts: {
   if (activeKeys.length < keys.length) {
     await Promise.allSettled(keys.slice(activeCoders).map((k) => releaseKey(k.provider, k.key, leaseHolder, k.googleSub ?? undefined)));
   }
+  // R2-P1-S02-M1: a 1-coder "parallel" run never starts —
+  // runParallelCoders returns before its lease loop on n < 2 — so the
+  // one active key would leak to the 10-min TTL if left here. Release
+  // it too and stay serial, before any event is emitted.
+  if (activeCoders < 2) {
+    await Promise.allSettled(activeKeys.map((k) => releaseKey(k.provider, k.key, leaseHolder, k.googleSub ?? undefined)));
+    return null;
+  }
   const useParts = parts.length > activeCoders
     ? balanceParts(parts, activeCoders)
     : (needsRebalance || activeCoders > parts.length)
@@ -2499,10 +2560,9 @@ export async function tryRunParallelBuild(opts: {
     status: 'working',
     detail: `${String(useParts.length)} coders`,
   });
-  opts.sendEvent?.({
-    type: 'action',
-    action: `⚡ Launching ${String(useParts.length)} parallel coders across ${String(totalFiles)} files...`,
-  });
+  // R2-P1-S02-M1: the "Launching N parallel coders" action event is
+  // emitted inside runParallelCoders, after its n < 2 / cancelled
+  // guards — emitting it here announced runs that never launched.
   const result = await runParallelCoders({
     task: opts.task,
     architecture,
