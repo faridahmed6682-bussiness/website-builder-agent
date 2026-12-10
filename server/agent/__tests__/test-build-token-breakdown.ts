@@ -115,6 +115,59 @@ await check('F4: byAgent present but partial (one agent only) does not throw', (
   assert.strictEqual(b.byAgent.vision.promptTokens, 0);
 });
 
+await check('R2-P1-S14-L1: steps missing entirely does not throw; all agent rows stay zero', () => {
+  const totals = baseTotals({
+    requests: 2,
+    promptTokens: 10,
+    completionTokens: 4,
+    totalTokens: 14,
+    steps: undefined,
+  });
+  const b = buildTokenBreakdown(totals as never);
+  assert.strictEqual(b.byAgent.main.requests, 0);
+  assert.strictEqual(b.byAgent.coder.promptTokens, 0);
+  assert.strictEqual(b.totals.requests, 2);
+});
+
+await check('R2-P1-S14-L1: null / non-object steps are skipped; valid steps still sum', () => {
+  const totals = baseTotals({
+    requests: 1,
+    promptTokens: 7,
+    completionTokens: 3,
+    totalTokens: 10,
+    steps: [
+      null,
+      'junk-step',
+      { kind: 'llm', agent: 'coder', tier: 1, requests: 1, promptTokens: 7, completionTokens: 3, cachedTokens: 0, estimated: false },
+    ],
+  });
+  const b = buildTokenBreakdown(totals as never);
+  assert.strictEqual(b.byAgent.coder.requests, 1, 'valid step must still be counted');
+  assert.strictEqual(b.byAgent.coder.promptTokens, 7);
+  assert.strictEqual(b.byAgent.coder.completionTokens, 3);
+  assert.strictEqual(b.byAgent.main.requests, 0, 'null/string steps must not land on main');
+});
+
+await check('R2-P1-S14-L2: totals block coerces string numerics to numbers', () => {
+  const totals = baseTotals({
+    requests: '3',
+    promptTokens: '1200',
+    completionTokens: '50',
+    totalTokens: '1250',
+    cachedTokens: 30,
+    steps: [],
+  });
+  const b = buildTokenBreakdown(totals as never);
+  assert.strictEqual(b.totals.requests, 3);
+  assert.strictEqual(typeof b.totals.requests, 'number', 'requests must be a number, not "3"');
+  assert.strictEqual(b.totals.promptTokens, 1200);
+  assert.strictEqual(typeof b.totals.promptTokens, 'number');
+  assert.strictEqual(b.totals.completionTokens, 50);
+  assert.strictEqual(b.totals.totalTokens, 1250);
+  assert.strictEqual(typeof b.totals.totalTokens, 'number');
+  assert.strictEqual(b.totals.cachedTokens, 30);
+});
+
 if (failures.length > 0) {
   console.error(`build-token-breakdown-s14: ${String(failures.length)}/${String(checks)} checks failed:`);
   for (const f of failures) console.error(`  - ${f}`);

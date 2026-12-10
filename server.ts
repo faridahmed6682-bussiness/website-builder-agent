@@ -6683,7 +6683,14 @@ service cloud.firestore {
     // grace period so a stuck flush cannot outlive it.
     const forcedExit = setTimeout(() => {
       console.error('[shutdown] Forced exit after 10 s grace.');
-      process.exit(0);
+      // R2-P1-S14-L8: a turn may have cached a build during the grace
+      // window (after the earlier flush) — flush once more before
+      // exiting, but never let the flush delay the exit by more than
+      // 2 s.
+      void Promise.race([
+        flushBuildCache().catch(() => undefined),
+        new Promise((resolve) => setTimeout(resolve, 2000)),
+      ]).finally(() => process.exit(0));
     }, 10000);
     forcedExit.unref();
     const withTimeout = async <T>(p: Promise<T>, label: string): Promise<T | undefined> => {
@@ -6728,7 +6735,12 @@ service cloud.firestore {
     }
     httpServer.close(() => {
       console.log('[shutdown] HTTP server closed.');
-      process.exit(0);
+      // R2-P1-S14-L8: re-flush here too — a build cached during the
+      // grace window arms a fresh debounced timer that no second flush
+      // ever collected before.
+      void withTimeout(flushBuildCache(), 'flush build cache (final)')
+        .catch(() => undefined)
+        .finally(() => process.exit(0));
     });
   };
   process.once('SIGTERM', () => void gracefulShutdown('SIGTERM'));

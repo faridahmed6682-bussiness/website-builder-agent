@@ -26,6 +26,10 @@ import { createHash } from 'crypto';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const CACHE_FILE = path.join(DATA_DIR, 'build-cache.json');
+/** R2-P1-S14-L3: atomic-persist staging file (same directory, so the
+ * rename onto the live file is atomic) and previous-generation backup. */
+const CACHE_FILE_TMP = `${CACHE_FILE}.tmp`;
+const CACHE_FILE_BAK = `${CACHE_FILE}.bak`;
 
 export const BUILD_CACHE_MAX_ENTRIES = 20;
 export const BUILD_CACHE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
@@ -49,11 +53,18 @@ export interface BuildCacheEntry {
   task: string;
   /** Model that actually produced the build (may differ from `model` on failover). */
   builtByModel?: string;
+  /** R2-P1-S14-M1: fingerprint (sha256 hex, see
+   * projectFingerprintForPreview) of the session's preview file as it
+   * stood when this build was stored — the project state the prompt
+   * was applied to. The serve gate compares it against the hitting
+   * session's current fingerprint so an entry built onto one project
+   * is never served onto a different one. Absent on entries stored
+   * before this field existed (treated as a fresh-session origin). */
+  projectFingerprint?: string;
   /** Assistant reply text served with the build. */
   reply: string;
   /** Generated site HTML (restored to the session preview on a hit). */
   html: string;
-  previewUrl: string;
   createdAt: number;
   lastServedAt: number;
   hits: number;
@@ -74,11 +85,24 @@ async function loadCache(): Promise<void> {
 }
 
 async function doLoadCache(): Promise<void> {
+  let parsed: unknown = null;
+  let loadedFromBak = false;
   try {
     const raw = await fs.readFile(CACHE_FILE, 'utf-8');
     // JSON.parse can return null / a scalar for a corrupt cache file —
     // type it honestly and only walk it when it is actually an object.
-    const parsed: unknown = JSON.parse(raw);
+    parsed = JSON.parse(raw);
+  } catch {
+    // R2-P1-S14-L3: the primary file may be torn (a crash mid-write
+    // predates atomic persist, or a hand edit broke it) — fall back
+    // to the previous generation instead of discarding the whole cache.
+    try {
+      const rawBak = await fs.readFile(CACHE_FILE_BAK, 'utf-8');
+      parsed = JSON.parse(rawBak);
+      loadedFromBak = true;
+    } catch { /* no cache yet */ }
+  }
+  try {
     const now = Date.now();
     if (typeof parsed === 'object' && parsed !== null) {
       for (const [k, v] of Object.entries(parsed)) {
@@ -92,16 +116,49 @@ async function doLoadCache(): Promise<void> {
         // cache; the writer always stamps a numeric createdAt).
         if (typeof entry.createdAt !== 'number' || !Number.isFinite(entry.createdAt)) continue;
         if (now - entry.createdAt > BUILD_CACHE_MAX_AGE_MS) continue; // expired
+        // R2-P1-S14-L4: enforce the same per-entry caps set() enforces
+        // — a hand-edited cache file can otherwise load an entry set()
+        // would have refused, and get() would serve a multi-MB blob.
+        if (Buffer.byteLength(entry.html, 'utf-8') > BUILD_CACHE_MAX_HTML_BYTES) continue;
+        if (Buffer.byteLength(entry.reply, 'utf-8') > BUILD_CACHE_MAX_REPLY_BYTES) continue;
+        // R2-P1-S14-L4: coerce lastServedAt/hits to finite numbers — a
+        // corrupt value silently distorts LRU order (NaN in the
+        // eviction comparator; a huge lastServedAt pins a stale entry
+        // while fresh ones are evicted).
+        const lastServedAt = typeof entry.lastServedAt === 'number' && Number.isFinite(entry.lastServedAt)
+          ? entry.lastServedAt
+          : entry.createdAt;
+        const hits = typeof entry.hits === 'number' && Number.isFinite(entry.hits) && entry.hits >= 0
+          ? Math.floor(entry.hits)
+          : 0;
         // S14 F2: the map is keyed by the JSON key `k`, but eviction
         // used to delete by the entry's own `key` field — repair it
         // here so a mismatched `key` in the file can never desync the
-        // two and stall eviction.
-        entries.set(k, { ...entry, key: k } as BuildCacheEntry);
+        // two and stall eviction. R2-P1-S14-L5: build the entry from
+        // named fields only — a legacy `previewUrl` (or any other junk
+        // field) in the file is dropped here and never re-persisted.
+        entries.set(k, {
+          key: k,
+          prompt: typeof entry.prompt === 'string' ? entry.prompt : '',
+          model: typeof entry.model === 'string' ? entry.model : '',
+          task: typeof entry.task === 'string' ? entry.task : '',
+          builtByModel: typeof entry.builtByModel === 'string' ? entry.builtByModel : undefined,
+          projectFingerprint: typeof entry.projectFingerprint === 'string' ? entry.projectFingerprint : undefined,
+          reply: entry.reply,
+          html: entry.html,
+          createdAt: entry.createdAt,
+          lastServedAt,
+          hits,
+        });
       }
     }
     // Enforce the entry bound on load (oldest-served first out).
     trimToMaxEntries();
   } catch { /* no cache yet */ }
+  // R2-P1-S14-L3: the primary file was unusable and we fell back to
+  // .bak — rewrite the primary from the loaded entries so the next
+  // boot does not depend on the backup.
+  if (loadedFromBak) saveCacheSoon();
   cacheLoaded = true;
 }
 const CACHE_STATS = { hits: 0, misses: 0 };
@@ -116,12 +173,50 @@ export function normalizeBuildPrompt(prompt: string): string {
     .trim();
 }
 
-/** Cache key: sha256 over normalised prompt + model + task. */
-export function buildCacheKey(prompt: string, model: string, task: string): string {
+/** Cache key: sha256 over normalised prompt + model + task + owner
+ * scope. R2-P1-S14-M1: `scope` is the acting owner (Firebase uid when
+ * signed in, else the pairing/legacy owner key) — an entry stored by
+ * one owner never serves another owner's session. R2-P1-S14-L7: the
+ * `build-cache-v2` marker versions the key — bump it whenever the
+ * default-model roster changes, so 'auto' entries built by last
+ * week's default model do not keep serving after the roster moves.
+ * (There is no single 'auto'-resolves-to function to key on: the
+ * model is chosen per agent call through fallback chains over a
+ * live-fetched OpenRouter free list.) Bumping the marker orphans
+ * pre-bump entries; they expire unserved within 7 days. */
+export function buildCacheKey(prompt: string, model: string, task: string, scope = ''): string {
   const normalized = normalizeBuildPrompt(prompt);
   return createHash('sha256')
-    .update(`build-cache-v1\n${task}\n${model}\n${normalized}`, 'utf-8')
+    .update(`build-cache-v2\n${task}\n${model}\n${scope}\n${normalized}`, 'utf-8')
     .digest('hex');
+}
+
+/** R2-P1-S14-M1: fingerprint of a session's current preview file — the
+ * project state a follow-up build prompt would apply to. `null` (no
+ * preview file yet) fingerprints as '' (fresh session, nothing to
+ * clobber). The hex digest is what an entry stores as
+ * `projectFingerprint`; the raw HTML never enters the cache key. */
+export function projectFingerprintForPreview(html: string | null): string {
+  if (html === null) return '';
+  return createHash('sha256').update(html, 'utf-8').digest('hex');
+}
+
+/** R2-P1-S14-M1: may a cache hit be served to a session whose current
+ * project state is (`currentFingerprint`, `currentHtml`)? Serve only
+ * when nothing would be clobbered:
+ *  - no preview file yet (fresh session), or
+ *  - this session already holds exactly this build, or
+ *  - the project is unchanged since the entry was stored (its
+ *    fingerprint matches the entry's origin fingerprint).
+ * Anything else means the entry was built onto a DIFFERENT project —
+ * serving it would overwrite this session's preview with a foreign
+ * site, so the turn must build for real. Entries stored before
+ * `projectFingerprint` existed carry none and are treated as
+ * fresh-session origins. */
+export function isCacheHitSafeForProject(entry: BuildCacheEntry, currentFingerprint: string, currentHtml: string | null): boolean {
+  if (currentHtml === null) return true;
+  if (currentHtml === entry.html) return true;
+  return (entry.projectFingerprint ?? '') === currentFingerprint;
 }
 
 function entryBytes(entry: BuildCacheEntry): number {
@@ -161,20 +256,35 @@ let saveTimer: NodeJS.Timeout | null = null;
 /** A persist currently running (if any) — flushBuildCache awaits it so
  * shutdown never exits underneath a write already in flight. */
 let saveInFlight: Promise<void> | null = null;
+/** R2-P1-S14-L6: serialised persist queue — every persist chains onto
+ * the previous one, so two overlapping writes can never land a stale
+ * snapshot over newer data (the old code fired an unguarded writeFile
+ * per persist and only tracked the latest in saveInFlight). */
+let saveQueue: Promise<void> = Promise.resolve();
 
 async function persistCache(): Promise<void> {
-  const p = (async () => {
+  const run = saveQueue.then(async () => {
     await fs.mkdir(DATA_DIR, { recursive: true });
     // R2 MEMORY F3: compact JSON — the old pretty-print
     // (JSON.stringify(..., null, 2)) roughly doubled the transient
     // string on every persist of a ~100 MB cache.
-    await fs.writeFile(CACHE_FILE, JSON.stringify(Object.fromEntries(entries)), 'utf-8');
-  })();
-  saveInFlight = p;
+    const payload = JSON.stringify(Object.fromEntries(entries));
+    // R2-P1-S14-L3: atomic install — write to a staging file in the
+    // same directory, then rename it over the live file (atomic on the
+    // same filesystem), so a SIGKILL / heap-OOM kill mid-write can
+    // never leave a truncated build-cache.json. The previous
+    // generation is kept as .bak for the load fallback.
+    await fs.writeFile(CACHE_FILE_TMP, payload, 'utf-8');
+    await fs.rename(CACHE_FILE, CACHE_FILE_BAK).catch(() => { /* first persist — no live file yet */ });
+    await fs.rename(CACHE_FILE_TMP, CACHE_FILE);
+  });
+  // Keep the chain alive past a failure so a later persist still runs.
+  saveQueue = run.catch(() => undefined);
+  saveInFlight = run;
   try {
-    await p;
+    await run;
   } finally {
-    if (saveInFlight === p) saveInFlight = null;
+    if (saveInFlight === run) saveInFlight = null;
   }
 }
 
@@ -199,6 +309,10 @@ export async function flushBuildCache(): Promise<void> {
   if (saveTimer) {
     clearTimeout(saveTimer);
     saveTimer = null;
+    // R2-P1-S14-L6: await a persist already in flight first — the
+    // serialised persist below then writes the newest snapshot, never
+    // a stale one racing it.
+    if (saveInFlight) await saveInFlight;
     await persistCache();
     return;
   }

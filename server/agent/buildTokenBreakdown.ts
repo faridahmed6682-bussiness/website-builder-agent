@@ -93,7 +93,13 @@ export function buildTokenBreakdown(totals: UsageTotals): BuildTokenBreakdown {
       cachedTokens += cached;
     }
   } else {
-    for (const s of totals.steps) {
+    // R2-P1-S14-L1: a totals object carrying neither aggregate may
+    // also carry no `steps` array (hand-built totals, a disk row, a
+    // future caller) — `totals.steps` raw threw TypeError. Iterate
+    // `?? []` and skip null/non-object steps, mirroring the guarded
+    // byAgentPc branch above.
+    for (const s of totals.steps ?? []) {
+      if (typeof s !== 'object' || s === null) continue;
       // S14 F3: steps loaded from disk JSON may carry an agent name this
       // version does not know — fall back to 'main' instead of crashing.
       // The old `in` test consulted the prototype chain: '__proto__'
@@ -121,11 +127,15 @@ export function buildTokenBreakdown(totals: UsageTotals): BuildTokenBreakdown {
       note: 'verifyBuiltSite deterministic checks (tsc/lint/preview) — zero model calls, zero tokens; visual QA vision calls are counted under `vision`, not here',
     },
     totals: {
-      requests: totals.requests,
-      promptTokens: totals.promptTokens,
-      completionTokens: totals.completionTokens,
+      // R2-P1-S14-L2: coerce the summary block like the per-agent rows
+      // above — a totals object loaded from disk JSON with string
+      // numerics used to yield string fields here, so downstream
+      // arithmetic on the summary concatenated instead of adding.
+      requests: finiteNum(totals.requests),
+      promptTokens: finiteNum(totals.promptTokens),
+      completionTokens: finiteNum(totals.completionTokens),
       cachedTokens,
-      totalTokens: totals.totalTokens,
+      totalTokens: finiteNum(totals.totalTokens),
     },
     estimated: totals.estimated,
   };

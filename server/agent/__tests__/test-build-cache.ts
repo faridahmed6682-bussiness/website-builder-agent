@@ -23,6 +23,7 @@
 
 import assert from 'node:assert';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -41,6 +42,8 @@ const TSX_CLI = path.join(REPO_ROOT, 'node_modules', 'tsx', 'dist', 'cli.mjs');
 const {
   normalizeBuildPrompt,
   buildCacheKey,
+  projectFingerprintForPreview,
+  isCacheHitSafeForProject,
   getBuildCacheEntry,
   setBuildCacheEntry,
   buildCacheStats,
@@ -69,7 +72,7 @@ const sleep = (ms: number): Promise<void> => new Promise((resolve) => { setTimeo
 
 function makeEntry(key: string, overrides: Record<string, unknown> = {}): {
   key: string; prompt: string; model: string; task: string; reply: string;
-  html: string; previewUrl: string; createdAt: number; lastServedAt: number; hits: number;
+  html: string; createdAt: number; lastServedAt: number; hits: number;
 } {
   return {
     key,
@@ -78,7 +81,6 @@ function makeEntry(key: string, overrides: Record<string, unknown> = {}): {
     task: 'coding',
     reply: 'Built your tea shop.',
     html: '<!DOCTYPE html><title>tea</title>',
-    previewUrl: '/preview',
     createdAt: Date.now(),
     lastServedAt: Date.now(),
     hits: 0,
@@ -105,6 +107,44 @@ try {
     assert.notStrictEqual(buildCacheKey('build a tea shop', 'm2', 'coding'), base);
     assert.notStrictEqual(buildCacheKey('build a tea shop', 'm1', 'general'), base);
     assert.notStrictEqual(buildCacheKey('build a coffee shop', 'm1', 'coding'), base);
+  });
+
+  await check('R2-P1-S14-M1: different owner scope misses; same scope hits the same key', () => {
+    const a = buildCacheKey('build a tea shop', 'm1', 'coding', 'owner-a');
+    const b = buildCacheKey('build a tea shop', 'm1', 'coding', 'owner-b');
+    assert.notStrictEqual(a, b, 'one owner must never serve another owner\'s cached build');
+    assert.strictEqual(buildCacheKey('build a tea shop', 'm1', 'coding', 'owner-a'), a);
+    assert.notStrictEqual(a, buildCacheKey('build a tea shop', 'm1', 'coding'), 'an unscoped key must differ from a scoped one');
+  });
+
+  await check('R2-P1-S14-L7: key version is v2 — a pre-roster-change v1 key never hits', () => {
+    const v1 = createHash('sha256').update('build-cache-v1\ncoding\nm1\nbuild a tea shop', 'utf-8').digest('hex');
+    assert.notStrictEqual(buildCacheKey('build a tea shop', 'm1', 'coding'), v1,
+      'v1 entries (built by the old default model) must be orphaned by the v2 bump');
+  });
+
+  await check('R2-P1-S14-M1: serve gate — fresh / identical / same-origin serve; foreign project does not', () => {
+    const shopBefore = '<!DOCTYPE html><title>shop before</title>';
+    const shopAfter = '<!DOCTYPE html><title>shop after login</title>';
+    const otherHtml = '<!DOCTYPE html><title>other project</title>';
+    // Entry stored when the project was `shopBefore`; the build produced `shopAfter`.
+    const entry = makeEntry('gate-key', { html: shopAfter, projectFingerprint: projectFingerprintForPreview(shopBefore) });
+    // Fresh session: no preview file yet — nothing to clobber.
+    assert.strictEqual(isCacheHitSafeForProject(entry, '', null), true, 'fresh session must serve');
+    // Same session, repeat prompt: already holds exactly this build.
+    assert.strictEqual(isCacheHitSafeForProject(entry, projectFingerprintForPreview(shopAfter), shopAfter), true, 'identical preview must serve');
+    // Project restored to the state the entry was built onto.
+    assert.strictEqual(isCacheHitSafeForProject(entry, projectFingerprintForPreview(shopBefore), shopBefore), true, 'same-origin project must serve');
+    // A DIFFERENT project asking the same prompt: must not serve.
+    assert.strictEqual(isCacheHitSafeForProject(entry, projectFingerprintForPreview(otherHtml), otherHtml), false,
+      'a foreign project must never be served another project\'s build');
+    // Entry stored before projectFingerprint existed: only fresh/identical serve.
+    const legacy = makeEntry('legacy-key', { html: shopAfter });
+    assert.strictEqual(isCacheHitSafeForProject(legacy, '', null), true, 'legacy entry must serve a fresh session');
+    assert.strictEqual(isCacheHitSafeForProject(legacy, projectFingerprintForPreview(otherHtml), otherHtml), false,
+      'legacy entry must not serve a foreign project');
+    assert.strictEqual(projectFingerprintForPreview(null), '', 'no preview fingerprints as empty (fresh)');
+    assert.notStrictEqual(projectFingerprintForPreview(shopBefore), projectFingerprintForPreview(otherHtml), 'different previews fingerprint differently');
   });
 
   await check('set then get round-trips the stored build', async () => {
@@ -225,6 +265,41 @@ try {
     assert.ok(content.includes('flush prompt'), 'flushed file must contain the entry prompt');
   });
 
+  await check('R2-P1-S14-M1: set persists projectFingerprint to disk (serve-gate input)', async () => {
+    const key = buildCacheKey('fingerprint prompt', 'm1', 'coding');
+    const fp = projectFingerprintForPreview('<!DOCTYPE html><title>before</title>');
+    assert.strictEqual(await setBuildCacheEntry(makeEntry(key, { prompt: 'fingerprint prompt', projectFingerprint: fp })), true);
+    await flushBuildCache();
+    const cacheFile = path.join(TMP_DIR, 'data', 'build-cache.json');
+    const parsed = JSON.parse(await fs.readFile(cacheFile, 'utf-8')) as Record<string, { projectFingerprint?: unknown }>;
+    assert.strictEqual(parsed[key]?.projectFingerprint, fp, 'flushed file must carry the origin fingerprint');
+  });
+
+  await check('R2-P1-S14-L3: second persist keeps a parseable .bak of the previous generation, no .tmp left', async () => {
+    const flushKey = buildCacheKey('flush prompt', 'm1', 'coding');
+    const key = buildCacheKey('bak prompt', 'm1', 'coding');
+    assert.strictEqual(await setBuildCacheEntry(makeEntry(key, { prompt: 'bak prompt' })), true);
+    await flushBuildCache();
+    const cacheFile = path.join(TMP_DIR, 'data', 'build-cache.json');
+    const bakFile = `${cacheFile}.bak`;
+    const tmpFile = `${cacheFile}.tmp`;
+    const bakParsed = JSON.parse(await fs.readFile(bakFile, 'utf-8')) as Record<string, unknown>;
+    assert.ok(flushKey in bakParsed, 'the .bak must hold the previous generation (the flush-prompt entry)');
+    assert.ok(!(key in bakParsed), 'the .bak must NOT hold the just-persisted generation');
+    await assert.rejects(fs.stat(tmpFile), 'no staging .tmp file must remain after a successful persist');
+  });
+
+  await check('R2-P1-S14-L6: concurrent flushes serialize — the file parses and holds every set entry', async () => {
+    const keys = ['conc prompt 1', 'conc prompt 2', 'conc prompt 3'].map((p) => buildCacheKey(p, 'm1', 'coding'));
+    for (let i = 0; i < keys.length; i++) {
+      assert.strictEqual(await setBuildCacheEntry(makeEntry(keys[i], { prompt: `conc prompt ${String(i + 1)}` })), true);
+    }
+    await Promise.all([flushBuildCache(), flushBuildCache(), flushBuildCache()]);
+    const cacheFile = path.join(TMP_DIR, 'data', 'build-cache.json');
+    const parsed = JSON.parse(await fs.readFile(cacheFile, 'utf-8')) as Record<string, unknown>;
+    for (const key of keys) assert.ok(key in parsed, `concurrent flushes must not lose entry ${key}`);
+  });
+
   await check('expired entry is dropped on load, fresh entry survives (fresh process)', async () => {
     // Let any pending debounced save from the checks above flush first,
     // or it would overwrite the fixture file below.
@@ -283,6 +358,70 @@ try {
     assert.strictEqual(parsed.entries, BUILD_CACHE_MAX_ENTRIES, `eviction must cap entries at 20, got: ${out}`);
     assert.strictEqual(parsed.newestHtml, '<p>20</p>', `newest entry must survive load, got: ${out}`);
     assert.strictEqual(parsed.badRowNull, true, `string-createdAt row must be dropped on load, got: ${out}`);
+  });
+
+  await check('R2-P1-S14-L4: oversize entries dropped on load; lastServedAt/hits coerced (fresh process)', async () => {
+    // Flush any pending debounced save first, or it would overwrite
+    // the fixture file below.
+    await flushBuildCache();
+    const now = Date.now();
+    const fixture: Record<string, unknown> = {
+      'oversize-html-key': makeEntry('oversize-html-key', { createdAt: now, html: 'x'.repeat(BUILD_CACHE_MAX_HTML_BYTES + 1) }),
+      'oversize-reply-key': makeEntry('oversize-reply-key', { createdAt: now, reply: 'y'.repeat(BUILD_CACHE_MAX_REPLY_BYTES + 1) }),
+      // Corrupt recency fields: lastServedAt a string, hits a string.
+      // R2-P1-S14-L5: a legacy stored previewUrl (originating session's
+      // path) must be dropped on load, never re-persisted.
+      'coerced-key': makeEntry('coerced-key', { createdAt: now, lastServedAt: 'yesterday' as unknown as number, hits: 'many' as unknown as number, previewUrl: '/projects/other-session/index.html' }),
+    };
+    const cacheFile = path.join(TMP_DIR, 'data', 'build-cache.json');
+    await fs.writeFile(cacheFile, JSON.stringify(fixture), 'utf-8');
+    const helper = path.join(TMP_DIR, 'l4-load-check.mts');
+    await fs.writeFile(helper, [
+      `import fs from 'node:fs/promises';`,
+      `import path from 'node:path';`,
+      `import { getBuildCacheEntry, setBuildCacheEntry, flushBuildCache } from ${JSON.stringify(path.join(REPO_ROOT, 'server', 'agent', 'buildCache.ts'))};`,
+      'const oversizeHtml = await getBuildCacheEntry("oversize-html-key");',
+      'const oversizeReply = await getBuildCacheEntry("oversize-reply-key");',
+      // Trigger a re-persist so the loaded (coerced) rows can be read back from disk.
+      'await setBuildCacheEntry({ key: "l4-trigger", prompt: "l4 trigger", model: "m1", task: "coding", reply: "ok", html: "<p>t</p>", createdAt: Date.now(), lastServedAt: Date.now(), hits: 0 });',
+      'await flushBuildCache();',
+      'const persisted = JSON.parse(await fs.readFile(path.join(process.cwd(), "data", "build-cache.json"), "utf-8"));',
+      'const coerced = persisted["coerced-key"];',
+      'console.log(JSON.stringify({ oversizeHtmlNull: oversizeHtml === null, oversizeReplyNull: oversizeReply === null, hasOversizeHtml: "oversize-html-key" in persisted, hasOversizeReply: "oversize-reply-key" in persisted, coercedHits: coerced?.hits ?? null, coercedLastServedAt: coerced?.lastServedAt ?? null, coercedCreatedAt: coerced?.createdAt ?? null, coercedHasPreviewUrl: coerced ? ("previewUrl" in coerced) : null }));',
+      '',
+    ].join('\n'), 'utf-8');
+    const out = execFileSync(process.execPath, [TSX_CLI, helper], { cwd: TMP_DIR, encoding: 'utf-8', timeout: 60000 });
+    const parsed = JSON.parse(out.trim().split('\n').pop() ?? '{}') as { oversizeHtmlNull?: boolean; oversizeReplyNull?: boolean; hasOversizeHtml?: boolean; hasOversizeReply?: boolean; coercedHits?: number | null; coercedLastServedAt?: number | null; coercedCreatedAt?: number | null; coercedHasPreviewUrl?: boolean | null };
+    assert.strictEqual(parsed.oversizeHtmlNull, true, `>512 KiB HTML entry must be dropped on load, got: ${out}`);
+    assert.strictEqual(parsed.oversizeReplyNull, true, `>64 KiB reply entry must be dropped on load, got: ${out}`);
+    assert.strictEqual(parsed.hasOversizeHtml, false, `oversize HTML entry must not survive a re-persist, got: ${out}`);
+    assert.strictEqual(parsed.hasOversizeReply, false, `oversize reply entry must not survive a re-persist, got: ${out}`);
+    assert.strictEqual(parsed.coercedHits, 0, `string hits must coerce to 0 on load, got: ${out}`);
+    assert.strictEqual(parsed.coercedLastServedAt, parsed.coercedCreatedAt, `string lastServedAt must default to createdAt on load, got: ${out}`);
+    assert.strictEqual(parsed.coercedHasPreviewUrl, false, `legacy previewUrl must not survive a re-persist, got: ${out}`);
+  });
+
+  await check('R2-P1-S14-L3: corrupt primary falls back to .bak on load (fresh process)', async () => {
+    // Flush any pending debounced save first, or it would overwrite
+    // the fixture files below.
+    await flushBuildCache();
+    const now = Date.now();
+    const bakFixture = {
+      'bak-fresh-key': makeEntry('bak-fresh-key', { createdAt: now, html: '<p>bak</p>' }),
+    };
+    const cacheFile = path.join(TMP_DIR, 'data', 'build-cache.json');
+    await fs.writeFile(cacheFile, '{corrupt json — torn write', 'utf-8');
+    await fs.writeFile(`${cacheFile}.bak`, JSON.stringify(bakFixture), 'utf-8');
+    const helper = path.join(TMP_DIR, 'l3-bak-check.mts');
+    await fs.writeFile(helper, [
+      `import { getBuildCacheEntry } from ${JSON.stringify(path.join(REPO_ROOT, 'server', 'agent', 'buildCache.ts'))};`,
+      'const fresh = await getBuildCacheEntry("bak-fresh-key");',
+      'console.log(JSON.stringify({ freshHtml: fresh?.html ?? null }));',
+      '',
+    ].join('\n'), 'utf-8');
+    const out = execFileSync(process.execPath, [TSX_CLI, helper], { cwd: TMP_DIR, encoding: 'utf-8', timeout: 60000 });
+    const parsed = JSON.parse(out.trim().split('\n').pop() ?? '{}') as { freshHtml?: string | null };
+    assert.strictEqual(parsed.freshHtml, '<p>bak</p>', `entry from .bak must serve when the primary is corrupt, got: ${out}`);
   });
 } finally {
   process.chdir(ORIGINAL_CWD);

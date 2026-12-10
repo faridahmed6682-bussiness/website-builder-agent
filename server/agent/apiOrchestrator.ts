@@ -14,7 +14,7 @@ import { decideIntent, getCasualSystem, TASK_VERBS, URL_OR_CODE_RE, isMidTaskCon
 import { loadPerChatMemory, buildPerChatMemoryBlock, recordChatTurn } from "./perChatMemory.ts";
 import { buildBasePrompt, loadPersona } from "./persona.ts";
 import { matchDirectCommand, resolveBrowserWork, getCachedToolResult, setCachedToolResult, applyDirectEdit } from "./directTools.ts";
-import { buildCacheKey, getBuildCacheEntry, setBuildCacheEntry, normalizeBuildPrompt, BUILD_CACHE_MAX_HTML_BYTES } from "./buildCache.ts";
+import { buildCacheKey, getBuildCacheEntry, setBuildCacheEntry, normalizeBuildPrompt, projectFingerprintForPreview, isCacheHitSafeForProject, BUILD_CACHE_MAX_HTML_BYTES } from "./buildCache.ts";
 import { readUserMemory, saveChatTurn, loadChat, listProjects, listChats } from "./memory.ts";
 import { ownerKeyForPairing, ownerMatches, isOwnerKey, getSessionOwner } from "./sessionOwnership.ts";
 import { isPairingRevoked } from "./pairingRegistry.ts";
@@ -9827,12 +9827,32 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
   // A browser-work turn (or a checkpoint resume) must never serve a cached workspace build.
   const isBuildTurn = isActionOrBuildPrompt(initialLastMessage);
   const cacheModelKey = explicitGeminiModel ?? 'auto';
+  // R2-P1-S14-M1: scope the key to the acting owner (Firebase uid when
+  // signed in, else the pairing/legacy owner key) so one owner's cached
+  // build never serves another owner's session.
+  const cacheOwnerScope = turnGoogleSub ?? turnOwnerKey;
   const buildCacheKeyValue = isBuildTurn && !imageBase64 && !browserWork && !hasIncompleteCheckpoint
-    ? buildCacheKey(initialLastMessage, cacheModelKey, 'coding')
+    ? buildCacheKey(initialLastMessage, cacheModelKey, 'coding', cacheOwnerScope)
     : null;
+  // R2-P1-S14-M1: snapshot this session's current preview BEFORE the
+  // turn runs — its fingerprint is the serve-gate input on a hit and
+  // the origin fingerprint stored with a fresh build.
+  let previewBefore: string | null = null;
+  let projectFingerprintBefore = '';
+  if (buildCacheKeyValue) {
+    try {
+      previewBefore = await fs.readFile(path.resolve(process.cwd(), sessionPreviewTarget), 'utf-8');
+      projectFingerprintBefore = projectFingerprintForPreview(previewBefore);
+    } catch { /* no preview file yet — fresh session */ }
+  }
   if (buildCacheKeyValue && !bypassCache) {
     const hit = await getBuildCacheEntry(buildCacheKeyValue);
-    if (hit) {
+    if (hit && isCacheHitSafeForProject(hit, projectFingerprintBefore, previewBefore)) {
+      // R2-P1-S14-M1: snapshot the PRE-hit project before overwriting
+      // the preview — the cached HTML replaces this session's file,
+      // and without this the pre-hit state is only recoverable from an
+      // older version.
+      await createVersion(effectiveSessionId, initialLastMessage).catch(() => {});
       // Restore the stored HTML to this session's preview file so the
       // Live Preview iframe shows the cached build.
       try {
@@ -9840,13 +9860,16 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
         await fs.mkdir(path.dirname(absPreview), { recursive: true });
         await fs.writeFile(absPreview, hit.html, 'utf-8');
       } catch { /* preview restore failed — client still gets HTML via preview_ready */ }
-      // S14 F1: the stored previewUrl is the ORIGINATING session's path,
-      // but the HTML was just written to THIS session's file above — so
-      // always serve this session's target. A cross-session hit used to
-      // send the original session's URL, pointing the iframe at another
-      // session's preview file (stale/wrong once that file is rebuilt).
+      // S14 F1 (R2-P1-S14-L5: the entry carries no preview URL at all
+      // any more): the HTML was just written to THIS session's file
+      // above — so always serve this session's target, never a stored
+      // cross-session path.
       const cachedPreviewUrl = `/${sessionPreviewTarget}`;
-      sendEvent({ type: 'action', action: '⚡ Cached build — আগের তৈরি সাইটটি ক্যাশ থেকে দেওয়া হচ্ছে, কোনো মডেল কল হয়নি।' });
+      // R2-P1-S14-M1: this session had no project yet and the served
+      // build was built onto another session's project — say so, so
+      // the user can tap "Rebuild anyway" for a fresh build instead.
+      const fromOtherProject = previewBefore === null && Boolean(hit.projectFingerprint);
+      sendEvent({ type: 'action', action: '⚡ Cached build — আগের তৈরি সাইটটি ক্যাশ থেকে দেওয়া হচ্ছে, কোনো মডেল কল হয়নি।' + (fromOtherProject ? ' এটি অন্য সেশনের প্রজেক্ট থেকে নেওয়া হয়েছে — নতুন করে বানাতে “Rebuild anyway” চাপুন।' : '') });
       sendEvent({ type: 'text', text: hit.reply });
       finalAssistantText = hit.reply;
       sendEvent({ type: 'file_modified', filePath: sessionPreviewTarget, action: 'created' });
@@ -9863,6 +9886,13 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
       sendEvent({ type: 'usage_summary', usage: totals });
       await finishTurn({ status: 'done', doneFiles: [sessionPreviewTarget] });
       return;
+    } else if (hit) {
+      // R2-P1-S14-M1: same prompt/model/owner, but this entry was built
+      // onto a DIFFERENT project — serving it would overwrite this
+      // session's preview with a foreign site. Fall through and build
+      // for real (the hit still counted in memory only; it is not
+      // persisted).
+      console.log('[build-cache] Hit gated out: entry was built onto a different project; building for real.');
     }
   }
 
@@ -11581,9 +11611,12 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           model: cacheModelKey,
           task: 'coding',
           builtByModel: lastUsedModel || undefined,
+          // R2-P1-S14-M1: the project state this build was applied to
+          // (snapshotted before the turn ran) — the serve gate on a
+          // later hit compares against it.
+          projectFingerprint: projectFingerprintBefore,
           reply: finalAssistantText,
           html,
-          previewUrl: `/${sessionPreviewTarget}`,
           createdAt: Date.now(),
           lastServedAt: Date.now(),
           hits: 0,
