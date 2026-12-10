@@ -1,0 +1,391 @@
+// Slice E — regression test 2 (DIAGNOSIS-turn-timeout-bg-jobs-2026-12-10 §8.1.3–§8.1.4, §8.2.3).
+//
+// DISCONNECT / REFRESH MID-TURN, modelled on live turn session_959bc57c:
+// the turn showed "network error" twice while the coders were still
+// running, and the third break — during compile_applet — left the UI
+// stamped with the generic "Turn ended or timed out before this step
+// completed." text even though the server job may still have been
+// running. The client finalised the UI locally (handleSend's finally ->
+// finalizeTurnUI -> normalizeSettledSteps) BEFORE the delayed re-attach
+// timer fired, and nothing ever polled the turn again once the
+// 9-attempt stream budget was spent.
+//
+// What this file asserts:
+//   (2a) Server half (already correct on base — regression guard):
+//        a subscriber close mid-turn NEVER cancels the turn; the turn
+//        keeps running; a re-attached subscriber replays the still-
+//        running compile step as 'running' (never error, never the
+//        generic text) and later receives the real completion.
+//   (2b) Server half of the stamp (§8.2.3): finalising a turn whose
+//        compile step never completed records WHY the step never
+//        completed on the step itself — a bare status flip to 'error'
+//        with no output and no reason is indistinguishable from a real
+//        compile failure and is exactly what the client then renders.
+//   (2c) Client settle policy (§8.1.4): normalizeSettledSteps leaves a
+//        still-running step 'running' when the server snapshot says the
+//        turn is still running, and stamps 'error' with the SERVER's
+//        finalError (never the generic string) only once the server has
+//        settled failed.
+//   (2d) Poll policy (§8.1.3): the turn-status poll path keeps polling
+//        while the snapshot says 'running' even after the live-stream
+//        re-attach budget is fully spent — the 9-attempt cap applies
+//        only to live-stream re-attach attempts, never to polling.
+//
+// ASSUMPTIONS for the integration step (slices A–D land in parallel):
+//   A1. Slice C exposes normalizeSettledSteps from src/lib/turnSteps.ts
+//       (extracted from src/App.tsx so the server suite can drive it)
+//       with signature
+//         normalizeSettledSteps(steps, succeeded, serverStatus?, finalError?)
+//       where serverStatus is the turn snapshot status
+//       ('running' | 'done' | 'error' | 'exhausted' | 'cancelled') and
+//       finalError is the server's finalError string when settled
+//       failed. If slice C keeps it in App.tsx or picks another shape,
+//       adapt the import/signature — the assertions describe the
+//       required behaviour.
+//   A2. Slice C adds the poll policy to src/lib/streamReattach.ts as
+//       shouldKeepPollingTurnStatus(status: string): boolean — true
+//       exactly while the snapshot status is 'running'. If slice C
+//       names it differently (e.g. a TurnStatusPollBudget class),
+//       adapt check 2d to that export.
+//   A3. For check 2b, the "why" may land on the step as a non-empty
+//       `details` string OR as a dedicated `unfinishedReason` string
+//       field — the check accepts either. If slice B/D records the
+//       reason elsewhere on the record, adapt the check to that field.
+//
+// On base 518c1cf this file FAILS (2b/2c/2d): finalizeActiveTurn flips
+// the step with no reason, and the normalizeSettledSteps / poll-policy
+// interfaces do not exist yet. Check 2a passes on base by design.
+//
+// Run: npx tsx server/agent/__tests__/test-bg-disconnect-refresh-reattach.ts
+// No live services, no network: all file work in a temp checkpoints dir.
+
+import assert from 'node:assert';
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+
+const TMP_DIR = await fs.mkdtemp(path.join(os.tmpdir(), 'wba-bg-disconnect-'));
+const CKPT_DIR = path.join(TMP_DIR, 'turn-checkpoints');
+await fs.mkdir(CKPT_DIR, { recursive: true });
+
+process.env.SERVER_AUTH_TOKEN = 'test-token';
+process.env.GEMINI_API_KEYS = '';
+process.env.GROQ_API_KEYS = '';
+process.env.OPENROUTER_API_KEYS = '';
+process.env.GITHUB_TOKEN = '';
+process.env.RENDER_API_KEY = '';
+process.env.BROWSER_WORKER_URL = '';
+process.env.BROWSER_WORKER_KEY = '';
+process.env.NODE_ENV = 'test';
+process.env.NEXUS_TURN_CHECKPOINTS_DIR = CKPT_DIR;
+process.chdir(TMP_DIR);
+
+const {
+  createActiveTurn,
+  attachTurnSubscriber,
+  emitTurnEvent,
+  finalizeActiveTurn,
+  loadTurnCheckpoint,
+} = await import('../turnState.ts');
+
+const { isTurnCancelledFor } = await import('../apiOrchestrator.ts');
+
+const {
+  StreamReattachBudget,
+  STREAM_BREAK_REATTACH_MAX_TOTAL_PER_SEND,
+} = await import('../../../src/lib/streamReattach.ts');
+
+const GENERIC_TIMEOUT_TEXT = 'Turn ended or timed out before this step completed.';
+const INTERRUPTED_ERROR = 'Server restarted while the turn was running';
+
+const failures: string[] = [];
+async function check(name: string, fn: () => Promise<void> | void): Promise<void> {
+  try {
+    await fn();
+    console.log(`  ok: ${name}`);
+  } catch (err) {
+    const msg = err instanceof Error ? err.stack || err.message : String(err);
+    failures.push(`${name}: ${msg}`);
+    console.log(`  FAIL: ${name}: ${msg}`);
+  }
+}
+
+class FakeSseRes extends EventEmitter {
+  chunks: string[] = [];
+  ended = false;
+
+  setHeader(): void {}
+
+  write(chunk: string): boolean {
+    this.chunks.push(chunk);
+    return true;
+  }
+
+  end(): void {
+    this.ended = true;
+    this.emit('finish');
+  }
+
+  parsedEvents(): Array<Record<string, unknown>> {
+    const out: Array<Record<string, unknown>> = [];
+    for (const chunk of this.chunks) {
+      for (const line of chunk.split('\n')) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('data:')) continue;
+        try {
+          out.push(JSON.parse(trimmed.slice(5).trim()) as Record<string, unknown>);
+        } catch {
+          // ignore non-JSON data lines (pings)
+        }
+      }
+    }
+    return out;
+  }
+}
+
+// The live compile step shape (diagnosis §2.3): kind 'build', label
+// 'Built project', NO detail and NO output — so the `!s.output &&
+// !s.details` branch of normalizeSettledSteps misfires on it.
+const LIVE_COMPILE_STEP = {
+  id: 'step_compile_live',
+  kind: 'build',
+  label: 'Built project',
+  detail: '',
+  status: 'running',
+};
+
+// ---------------------------------------------------------------------------
+// (2a) Server half: disconnect never cancels; re-attach replays running.
+// ---------------------------------------------------------------------------
+await check('2a. disconnect mid-turn never cancels; re-attach replays the compile step still running', async () => {
+  const sessionId = 'sess_bg_disc_2a';
+  const turn = createActiveTurn({ sessionId, ownerKey: 'legacy', mode: 'coding', prompt: 'Build NexusGadget shop' });
+  try {
+    const clientA = new FakeSseRes();
+    attachTurnSubscriber(turn, clientA, { replayState: false });
+
+    // Coders done, compile running — the live 11:06:39 moment.
+    emitTurnEvent(turn, {
+      type: 'action_step',
+      step: { id: 'step_coders', kind: 'agent', label: 'Orchestrated OmO Multi-Agent coordination', status: 'done' },
+    });
+    emitTurnEvent(turn, { type: 'action_step', step: { ...LIVE_COMPILE_STEP } });
+    emitTurnEvent(turn, { type: 'file_modified', filePath: `projects/${sessionId}/src/App.tsx`, action: 'created' });
+
+    // Simulate the refresh / stream break: client A's socket closes.
+    clientA.emit('close');
+    assert.strictEqual(turn.subscribers.size, 0, 'closed subscriber detaches');
+    assert.strictEqual(turn.record.status, 'running', 'turn must stay running on disconnect');
+    assert.strictEqual(
+      isTurnCancelledFor({ sessionId, turnId: turn.record.turnId }),
+      false,
+      'disconnect must never cancel the turn',
+    );
+
+    // The server job CONTINUES while no client watches: compile finishes.
+    const clientB = new FakeSseRes();
+    attachTurnSubscriber(turn, clientB, { replayState: true });
+    const replayed = clientB.parsedEvents();
+    const compileReplay = replayed
+      .filter((e) => e.type === 'action_step')
+      .map((e) => e.step as Record<string, unknown>)
+      .find((s) => s.label === 'Built project');
+    assert.ok(compileReplay, 're-attached client must replay the compile step');
+    assert.strictEqual(compileReplay.status, 'running', 'replayed compile step must still be running, not error');
+    assert.ok(!replayed.some((e) => e.type === 'error'), 're-attach must not replay a terminal error');
+    assert.ok(
+      !replayed.some((e) => JSON.stringify(e).includes('Turn ended or timed out')),
+      're-attach must never surface the generic timeout text',
+    );
+
+    // Server job finishes for real; the re-attached client gets the verdict.
+    emitTurnEvent(turn, {
+      type: 'action_step',
+      step: {
+        ...LIVE_COMPILE_STEP,
+        status: 'done',
+        output: 'Build succeeded - verified 14 files cleanly (imports, exports, dependencies, TypeScript)',
+      },
+    });
+    emitTurnEvent(turn, { type: 'done', fullText: 'Built NexusGadget shop — 19 files, compile clean.' });
+    await finalizeActiveTurn(turn, { status: 'done' });
+    const after = clientB.parsedEvents();
+    assert.strictEqual(after.some((e) => e.type === 'done'), true, 're-attached client must receive the done event');
+    const saved = await loadTurnCheckpoint(sessionId);
+    assert.strictEqual(saved?.status, 'done');
+    assert.strictEqual(
+      saved?.actionSteps.some((s) => s.status === 'running'),
+      false,
+      'no phantom running step after finish',
+    );
+  } finally {
+    // finalizeActiveTurn already ran in the happy path; guard the early-exit path.
+    const live = turn.record.status === 'running' ? turn : null;
+    if (live) await finalizeActiveTurn(turn, { status: 'cancelled' });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// (2b) Server half of the stamp: finalize must record WHY a step died.
+// ---------------------------------------------------------------------------
+await check('2b. finalising a turn with a still-running compile step records why it never completed', async () => {
+  const sessionId = 'sess_bg_disc_2b';
+  const turn = createActiveTurn({ sessionId, ownerKey: 'legacy', mode: 'coding', prompt: 'Build NexusGadget shop' });
+  emitTurnEvent(turn, {
+    type: 'action_step',
+    step: { id: 'step_coders', kind: 'agent', label: 'Orchestrated OmO Multi-Agent coordination', status: 'done' },
+  });
+  emitTurnEvent(turn, { type: 'action_step', step: { ...LIVE_COMPILE_STEP } });
+  // The process dies mid-compile (the open half of the live incident):
+  // the turn is finalised as error with the interruption as the cause.
+  await finalizeActiveTurn(turn, { status: 'error', finalError: INTERRUPTED_ERROR });
+
+  const saved = await loadTurnCheckpoint(sessionId);
+  assert.ok(saved, 'checkpoint must be persisted');
+  assert.strictEqual(saved.status, 'error');
+  const compile = saved.actionSteps.find((s) => s.label === 'Built project');
+  assert.ok(compile, 'compile step must survive finalisation');
+  assert.strictEqual(compile.status, 'error');
+  // The reason the step never completed must be recorded ON the step —
+  // as a non-empty `details` string or a dedicated `unfinishedReason`
+  // field — so a re-attaching client can render the truth instead of
+  // stamping the generic filler. A bare flip (error + no output + no
+  // reason) is exactly the live bug.
+  const stepRec = compile as unknown as Record<string, unknown>;
+  const reason = typeof stepRec.details === 'string' && stepRec.details.length > 0
+    ? String(stepRec.details)
+    : typeof stepRec.unfinishedReason === 'string' && stepRec.unfinishedReason.length > 0
+      ? String(stepRec.unfinishedReason)
+      : '';
+  assert.ok(
+    reason.length > 0,
+    'finalised compile step carries no reason (no details, no unfinishedReason) — a re-attaching client cannot tell an interrupted step from a real compile failure',
+  );
+  assert.ok(
+    !reason.includes('Turn ended or timed out'),
+    'the recorded reason must not be the generic client filler',
+  );
+  assert.notStrictEqual(
+    stepRec.output,
+    GENERIC_TIMEOUT_TEXT,
+    'the server must never stamp the generic client text on a step',
+  );
+});
+
+// ---------------------------------------------------------------------------
+// (2c) Client settle policy: normalizeSettledSteps vs server status.
+// ---------------------------------------------------------------------------
+await check('2c. normalizeSettledSteps does not stamp a running server job as error', async () => {
+  // Assumption A1 (see header): slice C extracts normalizeSettledSteps
+  // to src/lib/turnSteps.ts. The computed path keeps tsc quiet on base
+  // (the module does not exist yet) while tsx still resolves it once
+  // slice C lands.
+  const modPath = ['..', '..', '..', 'src', 'lib', 'turnSteps.ts'].join('/');
+  let mod: unknown = null;
+  try {
+    mod = await import(modPath);
+  } catch (err) {
+    assert.fail(
+      `normalizeSettledSteps is not importable yet (assumption A1: slice C extracts it to src/lib/turnSteps.ts): ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  const normalize = (mod as Record<string, unknown>).normalizeSettledSteps;
+  assert.strictEqual(typeof normalize, 'function', 'src/lib/turnSteps.ts must export normalizeSettledSteps (assumption A1)');
+  const fn = normalize as (
+    steps: Array<Record<string, unknown>>,
+    succeeded: boolean,
+    serverStatus?: string,
+    finalError?: string,
+  ) => Array<Record<string, unknown>>;
+
+  const runningCompile = (): Array<Record<string, unknown>> => [
+    { id: 's1', kind: 'agent', label: 'Orchestrated OmO Multi-Agent coordination', status: 'done' },
+    { id: 's2', kind: 'build', label: 'Built project', detail: '', status: 'running' },
+  ];
+
+  // Server still running: the step stays running — no error, no text.
+  // (Live: the third break hit while compile_applet was executing.)
+  const stillRunning = fn(runningCompile(), false, 'running');
+  const kept = stillRunning.find((s) => s.label === 'Built project');
+  assert.ok(kept, 'compile step must survive');
+  assert.strictEqual(kept.status, 'running', 'a still-running server job must not be stamped error');
+  assert.strictEqual(kept.isError, undefined, 'a still-running server job must not be marked isError');
+  assert.strictEqual(kept.output, undefined, 'a still-running server job must not gain filler output');
+
+  // Server settled failed: stamp error with the SERVER's finalError.
+  const settledFailed = fn(runningCompile(), false, 'error', INTERRUPTED_ERROR);
+  const failed = settledFailed.find((s) => s.label === 'Built project');
+  assert.ok(failed, 'compile step must survive');
+  assert.strictEqual(failed.status, 'error');
+  assert.strictEqual(failed.isError, true);
+  assert.strictEqual(
+    failed.output,
+    INTERRUPTED_ERROR,
+    'a failed settle must surface the server finalError, not the generic string',
+  );
+
+  // Server settled failed with no finalError: still no generic filler.
+  const failedNoError = fn(runningCompile(), false, 'error');
+  const failedNoErrStep = failedNoError.find((s) => s.label === 'Built project');
+  assert.ok(failedNoErrStep, 'compile step must survive');
+  assert.strictEqual(failedNoErrStep.status, 'error');
+  assert.notStrictEqual(failedNoErrStep.output, GENERIC_TIMEOUT_TEXT);
+
+  // Server settled done: the running step completes.
+  const settledDone = fn(runningCompile(), true, 'done');
+  assert.strictEqual(settledDone.find((s) => s.label === 'Built project')?.status, 'done');
+
+  // A step that already carries details keeps them (no filler either way).
+  const withDetail = fn(
+    [{ id: 's3', kind: 'edit', label: 'Wrote file', details: 'src/App.tsx', status: 'running' }],
+    false,
+    'error',
+    INTERRUPTED_ERROR,
+  );
+  assert.strictEqual(withDetail[0]?.status, 'error');
+  assert.strictEqual(withDetail[0]?.details, 'src/App.tsx', 'existing step details must be preserved');
+  assert.notStrictEqual(withDetail[0]?.output, GENERIC_TIMEOUT_TEXT);
+});
+
+// ---------------------------------------------------------------------------
+// (2d) Poll policy: polling survives a spent stream re-attach budget.
+// ---------------------------------------------------------------------------
+await check('2d. status polling continues while the turn runs, even after the stream budget is spent', async () => {
+  const streamMod = (await import('../../../src/lib/streamReattach.ts')) as unknown as Record<string, unknown>;
+  const shouldKeepPolling = streamMod.shouldKeepPollingTurnStatus;
+  assert.strictEqual(
+    typeof shouldKeepPolling,
+    'function',
+    'src/lib/streamReattach.ts must export shouldKeepPollingTurnStatus(status) (assumption A2: slice C splits the poll budget from the stream budget)',
+  );
+  const fn = shouldKeepPolling as (status: string) => boolean;
+
+  // The poll path keeps going while the server says running…
+  assert.strictEqual(fn('running'), true, 'polling must continue while the turn is running');
+  // …and stops exactly when the snapshot reports a terminal status.
+  assert.strictEqual(fn('done'), false);
+  assert.strictEqual(fn('error'), false);
+  assert.strictEqual(fn('exhausted'), false);
+  assert.strictEqual(fn('cancelled'), false);
+
+  // …even after the live-stream re-attach budget is fully spent (the
+  // live failure: 2 earlier breaks spent the budget, the 3rd break
+  // during compile had no poll left to learn the server was alive).
+  // The stream cap itself stays: it still bounds live re-attaches.
+  const budget = new StreamReattachBudget();
+  while (budget.canRetry()) budget.noteRetryScheduled();
+  assert.strictEqual(budget.totalUsed, STREAM_BREAK_REATTACH_MAX_TOTAL_PER_SEND);
+  assert.strictEqual(budget.canRetry(), false, 'stream re-attach stays capped at 9/send');
+  assert.strictEqual(
+    fn('running'),
+    true,
+    'a spent stream budget must NOT stop status polling while the turn runs',
+  );
+});
+
+if (failures.length > 0) {
+  console.error(`\n${failures.length} check(s) failed:\n${failures.join('\n')}`);
+  process.exit(1);
+}
+console.log('\nAll disconnect/refresh re-attach checks passed!');
