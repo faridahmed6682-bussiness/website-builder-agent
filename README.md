@@ -577,9 +577,18 @@ The model itself is stateless — memory comes from the system:
 
 **Verified:**
 - `npx tsc --noEmit` — 0 errors. `npm run build` — OK (PWA precache 17 entries).
-- Server boots (`node dist-server/server.js` — plain Node, not tsx); `/api/health` OK; `/api/skills` → **670 skills / 120 tools** (102 in the model-facing allow-list).- Live discovery: catalog refreshes from OpenRouter (11 free models); with
-  Gemini keys configured the coding chain starts with `gemini-4-hydrogen`
-  (catalog 23 = 11 OpenRouter + 12 configured); 10/10 dummy Gemini keys live
+- Server boots (`node dist-server/server.js` — plain Node, not tsx); `/api/health` OK; `/api/skills` → **670 skills / 120 tools** (102 in the model-facing allow-list).- Live discovery: catalog refreshes from OpenRouter (10 free models —
+  re-checked live 2026-12-10: 10 :free ids; muse-ember-1.1:free is new,
+  particle-1:free + ernie-5.5-flash-preview:free are absent again,
+  toolcall:free left the picker); muse-ember-1.1:free is a LIMITED-TIME
+  free promo — its free window ends 11:59pm PT 15 Dec 2026 (then $0.07/M
+  input / $0.35/M output), and only the :free id is ever used: when it
+  leaves the live list the catalog refresh prunes it and no paid call is
+  ever made. OpenRouter :free caps with no purchase are 20 req/min and
+  50 req/day per account across all :free models (shared pool, enforced
+  in the chain); with Gemini keys configured the
+  coding chain starts with `gemini-4-hydrogen`
+  (catalog 22 = 10 OpenRouter + 12 configured); 10/10 dummy Gemini keys live
   in pool-status with **no key values leaked**.
 - Failover math (33/33 direct tests): intent gate (casual/task, incl. combined
   Bengali greetings), Tier-0 direct tools (list/show/git/projects), offline

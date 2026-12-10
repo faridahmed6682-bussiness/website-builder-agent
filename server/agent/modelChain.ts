@@ -84,13 +84,20 @@ const FAMILY_SCORES: FamilyScore[] = [
   { pattern: /gemini-3\.6-flash/i, coding: 75, planning: 70, chat: 80 },
   { pattern: /gemini-3\.5-flash-lite|gemini-3\.1-flash-lite|gemini-2\.5-flash-lite/i, coding: 60, planning: 55, chat: 70 },
   { pattern: /gemini-2\.5-flash(?!-lite)/i, coding: 72, planning: 68, chat: 78 },
-  // Today's OpenRouter free leaders (checked 27 Nov 2026, live /v1/models):
-  // Nemotron 3 family, Gemma 4, Particle-1 (agentic coding), Ling 3.2 Flash,
-  // Flint, LFM-3. No R1, no Qwen3-Coder-480B, no Llama 3.3. Ernie 5.5 Flash
-  // is listed by OpenRouter but EXCLUDED (see EXCLUDED_MODEL_PATTERNS) —
-  // Baidu is not in the user's provider list.
+  // Today's OpenRouter free leaders (checked 10 Dec 2026, live /v1/models):
+  // Nemotron 3 family, Gemma 4, Muse Ember 1.1 (coding/agent, 1M context,
+  // tools — LIMITED-TIME free promo, free window ends 11:59pm PT 15 Dec
+  // 2026; only the :free id is ever used, and the refresh prune drops it
+  // when it leaves the live list), Flint 1.1 (coding agents), LFM-3.
+  // No R1, no Qwen3-Coder-480B, no Llama 3.3. Ernie 5.5 Flash is listed by OpenRouter but EXCLUDED
+  // (see EXCLUDED_MODEL_PATTERNS) — Baidu is not in the user's provider
+  // list. Particle-1 stays as a scoring hint only (absent from the live
+  // list since 10 Dec 2026); Scaledown Toolcall never generates text,
+  // so it has no score and no picker entry.
   { pattern: /nemotron-3-ultra/i, coding: 76, planning: 78, chat: 72 },
   { pattern: /nemotron/i, coding: 72, planning: 74, chat: 72 },
+  { pattern: /muse-ember/i, coding: 82, planning: 78, chat: 72 },
+  { pattern: /flint/i, coding: 78, planning: 74, chat: 70 },
   { pattern: /particle-1/i, coding: 82, planning: 76, chat: 70 },
   { pattern: /gemma-4/i, coding: 70, planning: 68, chat: 74 },
   { pattern: /gemma-3-27b/i, coding: 78, planning: 72, chat: 80 },

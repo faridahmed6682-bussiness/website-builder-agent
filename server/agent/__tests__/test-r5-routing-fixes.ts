@@ -1,8 +1,9 @@
 // Round 5 routing fixes — H1 (daily-cap / 404-park day rollover on the
 // read path), M1 (Bengali definition questions about a topic word),
 // L1 (providerOf('openrouter/free')), L2 (Bengali definition phrased
-// as a request), L3 (curated OpenRouter roster: particle-1:free is
-// back), L4 (markModelExhausted dead code removed).
+// as a request), L3 (curated OpenRouter roster tracks the live :free
+// set — Part B: muse-ember-1.1:free in, particle/ernie/toolcall out),
+// L4 (markModelExhausted dead code removed).
 //
 // Run: npx tsx server/agent/__tests__/test-r5-routing-fixes.ts
 // Exit 0 on pass, non-zero on failure.
@@ -12,10 +13,14 @@
 //   50/day — and a 404-parked model — still excluded from every chain
 //   on the next day with no attempt in between, and recovering after a
 //   single creating read. The fix rolls the day over in peekUsage().
-// - L3: OpenRouter /v1/models, fetched live (no key): 468 models,
-//   12 :free ids — the same 11 as R3/R4 plus particle-ai/particle-1:free
-//   (the ~recursive/flint-latest:free alias is still first and still
-//   excluded). The curated fallback roster now matches that live set.
+// - L3: OpenRouter /v1/models, fetched live (no key): 474 models,
+//   14 $0/$0 — 10 :free ids plus openrouter/free (the 2 lyria previews
+//   are $0 but NOT free, the ~recursive/flint-latest:free alias is
+//   still first and still excluded). Part B (2026-12-10):
+//   meta/muse-ember-1.1:free is NEW; particle-ai/particle-1:free and
+//   baidu/ernie-5.5-flash-preview:free are ABSENT again, and
+//   scaledown/toolcall:free leaves the picker (never generates text).
+//   The curated fallback roster now matches that live set.
 import assert from 'node:assert';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -175,36 +180,39 @@ await check('L2: কি + verb questions about আপডেট stay tasks', () =
   }
 });
 
-// --- L3: curated OpenRouter roster carries particle-1:free again --------
-await check('L3: curated OpenRouter roster includes particle-1:free and matches the live :free set', () => {
+// --- L3: curated OpenRouter roster tracks the live :free set --------
+await check('L3: curated OpenRouter roster includes muse-ember-1.1:free and drops particle/ernie/toolcall', () => {
   const roster = CURATED_PROVIDER_MODELS.openrouter;
-  const particle = roster.find((m) => m.id === 'particle-ai/particle-1:free');
-  assert.ok(particle, 'particle-ai/particle-1:free must be in the curated roster');
-  assert.equal(particle.badge, 'Free · Coding');
-  assert.equal(isModelExcluded('particle-ai/particle-1:free'), false, 'particle-1:free must not be excluded');
-  // Live /v1/models 2026-12-03: 12 :free ids — the ~ alias plus these 11.
+  const ember = roster.find((m) => m.id === 'meta/muse-ember-1.1:free');
+  assert.ok(ember, 'meta/muse-ember-1.1:free must be in the curated roster');
+  assert.equal(ember.badge, 'Free · Coding');
+  assert.equal(isModelExcluded('meta/muse-ember-1.1:free'), false, 'muse-ember-1.1:free must not be excluded');
+  for (const gone of ['particle-ai/particle-1:free', 'baidu/ernie-5.5-flash-preview:free', 'scaledown/toolcall:free']) {
+    assert.ok(!roster.some((m) => m.id === gone), `${gone} must not be in the curated roster`);
+  }
+  // Live /v1/models 2026-12-10: 10 :free ids — the 9 below plus
+  // scaledown/toolcall:free, which stays live but leaves the picker
+  // (it never generates text). The ~ alias is excluded as before.
   const liveFree = new Set([
     'recursive/flint-v1.1:free',
-    'scaledown/toolcall:free',
-    'baidu/ernie-5.5-flash-preview:free',
     'liquid/lfm-3-1.7b:free',
-    'particle-ai/particle-1:free',
     'nvidia/nemotron-3.5-super-vl:free',
     'nvidia/nemotron-3.5-lightning:free',
     'nvidia/nemotron-3-ultra-550b-a55b:free',
     'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free',
     'google/gemma-4-26b-a4b-it:free',
     'google/gemma-4-31b-it:free',
+    'meta/muse-ember-1.1:free',
   ]);
   const rosterFree = roster.map((m) => m.id).filter((id) => id.endsWith(':free'));
-  assert.deepEqual(new Set(rosterFree), liveFree, 'roster :free ids must equal the live :free set (alias excluded)');
+  assert.deepEqual(new Set(rosterFree), liveFree, 'roster :free ids must equal the live picker :free set (alias + toolcall excluded)');
   for (const m of roster) {
     assert.ok(m.id === 'openrouter/free' || m.id.endsWith(':free'), `roster id must be free-only: ${m.id}`);
   }
 });
-await check('L3: fetchLiveProviderModels (openrouter) offers particle-1:free', async () => {
+await check('L3: fetchLiveProviderModels (openrouter) offers muse-ember-1.1:free', async () => {
   const stubData = [
-    { id: 'particle-ai/particle-1:free', name: 'Particle: Particle-1 (free)', pricing: { prompt: '0', completion: '0' } },
+    { id: 'meta/muse-ember-1.1:free', name: 'Meta: Muse Ember 1.1 (free)', pricing: { prompt: '0', completion: '0' } },
     { id: 'recursive/flint-v1.1:free', name: 'Recursive: Flint 1.1 (free)', pricing: { prompt: '0', completion: '0' } },
     { id: '~recursive/flint-latest:free', name: 'Recursive: Flint Latest (free)', pricing: { prompt: '0', completion: '0' } },
   ];
@@ -214,7 +222,7 @@ await check('L3: fetchLiveProviderModels (openrouter) offers particle-1:free', a
   try {
     const live = await fetchLiveProviderModels('openrouter');
     const ids = live.map((m) => m.id);
-    assert.ok(ids.includes('particle-ai/particle-1:free'), `particle-1:free must be offered, got: ${ids.join(', ')}`);
+    assert.ok(ids.includes('meta/muse-ember-1.1:free'), `muse-ember-1.1:free must be offered, got: ${ids.join(', ')}`);
     assert.ok(!ids.includes('~recursive/flint-latest:free'), 'the ~ alias must still be excluded');
   } finally {
     (globalThis as { fetch: typeof fetch }).fetch = realFetch;

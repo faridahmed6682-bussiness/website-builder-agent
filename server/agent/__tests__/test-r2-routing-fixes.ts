@@ -15,9 +15,12 @@
 // mistralai/mistral-small-3.1-24b-instruct:free,
 // google/gemma-3-27b-it:free,
 // qwen/qwen3.6-plus:free (qwen3.6-plus exists only as a PAID model).
-// R5 L3: particle-ai/particle-1:free — absent on that same list at R2
-// time — is BACK on the live list (verified 2026-12-03, 12 :free ids),
-// so it is live again, not dead.
+// Part B: the live list was re-fetched 2026-12-10 (474 total, 14 $0/$0):
+// meta/muse-ember-1.1:free is NEW; particle-ai/particle-1:free and
+// baidu/ernie-5.5-flash-preview:free are ABSENT again, so both are dead
+// again (reverting the R5 L3 particle re-add); scaledown/toolcall:free
+// is still live + $0 but never generates text, so it leaves the picker
+// without being dead (see the Part B check below).
 // Groq replacements are the repo's own verified free ids (the server
 // curated list + CONFIGURED_FREE_MODELS); Groq has no keyless live list.
 //
@@ -71,9 +74,12 @@ function check(name: string, fn: () => void | Promise<void>): Promise<void> {
 }
 
 /** Ids verified ABSENT from the live OpenRouter catalog 2026-12-03.
- * R5 L3: particle-ai/particle-1:free was in this set at R2 time but is
- * BACK on the live list (verified 2026-12-03), so it is no longer dead
- * and no longer belongs here. */
+ * Part B: particle-ai/particle-1:free and
+ * baidu/ernie-5.5-flash-preview:free were verified ABSENT again on the
+ * live list re-fetched 2026-12-10, so both are dead again (reverting
+ * the R5 L3 particle re-add). scaledown/toolcall:free is NOT here —
+ * it is still live + $0, only out of the picker (never generates
+ * text); see the Part B check below. */
 const DEAD_OPENROUTER_IDS: readonly string[] = [
   'qwen/qwen3-coder:free',
   'deepseek/deepseek-r1:free',
@@ -82,29 +88,29 @@ const DEAD_OPENROUTER_IDS: readonly string[] = [
   'mistralai/mistral-small-3.1-24b-instruct:free',
   'google/gemma-3-27b-it:free',
   'qwen/qwen3.6-plus:free',
+  'particle-ai/particle-1:free',
+  'baidu/ernie-5.5-flash-preview:free',
 ];
 
 /** Groq ids whose free access ended (llama-3.3/3.1: 16 Aug 2026;
  * qwen3-32b: shut down 17 Jul 2026, R3 — Groq replacement gpt-oss-120b). */
 const DEAD_GROQ_IDS: readonly string[] = ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant', 'qwen/qwen3-32b'];
 
-/** The OpenRouter ids verified live + $0 on 2026-12-03 — the :free
- * roster grew from 4 to 11 (R3 L1: 7 new ids, all verified present +
- * $0 on the live /v1/models list the same day), then to 12 (R5 L3:
- * particle-ai/particle-1:free is back on the live list). */
+/** The OpenRouter ids verified live + $0 on 2026-12-10 (Part B re-fetch
+ * of /v1/models: 474 total, 14 $0/$0 — the 10 :free ids below plus
+ * openrouter/free; the other $0 ids are the 2 lyria previews, NOT free,
+ * and the ~recursive/flint-latest:free rolling alias, excluded). */
 const LIVE_OPENROUTER_IDS: readonly string[] = [
   'openrouter/free',
   'google/gemma-4-31b-it:free',
   'google/gemma-4-26b-a4b-it:free',
   'nvidia/nemotron-3-ultra-550b-a55b:free',
-  'baidu/ernie-5.5-flash-preview:free',
+  'meta/muse-ember-1.1:free',
   'liquid/lfm-3-1.7b:free',
   'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free',
   'nvidia/nemotron-3.5-lightning:free',
   'nvidia/nemotron-3.5-super-vl:free',
   'recursive/flint-v1.1:free',
-  'scaledown/toolcall:free',
-  'particle-ai/particle-1:free',
 ];
 
 /** The Groq ids the server curated fallback offers (verified free).
@@ -183,10 +189,22 @@ await check('F2: no curated provider list contains duplicates', () => {
   }
 });
 
+// Part B: scaledown/toolcall:free is live + $0 but NEVER generates text
+// (constrained-decoding only), and no chain uses it as a tool-calling
+// backend — so it is out of both picker lists while staying live. It is
+// NOT in DEAD_OPENROUTER_IDS (it is not absent from the live list), and
+// the live-fetch path (test-r4-routing-fixes.ts) still offers it.
+await check('Part B: toolcall is in neither picker list (live, but text-less)', () => {
+  assert.ok(!catalogModels('openrouter').includes('scaledown/toolcall:free'), 'client OpenRouter picker must not offer toolcall');
+  assert.ok(!CURATED_PROVIDER_MODELS.openrouter.some((m) => m.id === 'scaledown/toolcall:free'), 'server curated OpenRouter list must not offer toolcall');
+  assert.ok(CURATED_PROVIDER_MODELS.openrouter.some((m) => m.id === 'meta/muse-ember-1.1:free'), 'curated OpenRouter list must offer the new muse-ember-1.1:free');
+  assert.ok(catalogModels('openrouter').includes('meta/muse-ember-1.1:free'), 'client OpenRouter picker must offer the new muse-ember-1.1:free');
+});
+
 // F3: with no catalog loaded (cold boot), an env OpenRouter key defaults
 // to the auto-router, never to a hardcoded single :free id (R2: the
-// then-dead particle-1:free; R5 L3: it is live again, but the default
-// stays the auto-router).
+// then-dead particle-1:free; Part B: it is absent from the live list
+// again, but the default stays the auto-router whatever the list says).
 await check('F3: env OpenRouter keys cold-boot to openrouter/free', async () => {
   const keys = await buildEnvOpenRouterKeys();
   assert.strictEqual(keys.length, 1, 'one env key yields one entry');
@@ -205,6 +223,8 @@ await check('F4: CODING_SEED / PLANNING_SEED contain no dead or phantom id', () 
   assert.ok(PLANNING_SEED.includes('google/gemma-4-31b-it:free'), 'PLANNING_SEED must keep a live free reasoner');
   assert.ok(CODING_SEED.includes('google/gemma-4-31b-it:free'), 'CODING_SEED must keep Gemma 4 31B');
   assert.ok(CODING_SEED.includes('nvidia/nemotron-3-ultra-550b-a55b:free'), 'CODING_SEED must keep Nemotron 3 Ultra');
+  assert.ok(CODING_SEED.includes('meta/muse-ember-1.1:free'), 'Part B: CODING_SEED must include the new muse-ember-1.1:free');
+  assert.strictEqual(CODING_SEED[0], 'gemini-4-hydrogen', 'Part B: Hydrogen stays the coding default (Gemini-first)');
 });
 
 // F5: with a known catalog, a dead explicit id does NOT go first, a live

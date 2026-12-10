@@ -128,21 +128,24 @@ function extractUsage(body: unknown): { prompt_tokens: number; completion_tokens
 export const CODING_SEED = [
   // Tier 3 (coding): Hydrogen across the 10 Gemini keys first, then 3.8 Flash,
   // then LIVE-discovered OpenRouter free coding models (verified live + $0
-  // on OpenRouter 3 Dec 2026: nemotron-3-ultra, gemma-4-31b, gemma-4-26b),
-  // then Groq free coding models (gpt-oss-120b/20b). Every non-auto ID is
-  // verified live before use. F4 (R2): particle-1:free was dropped — it was
-  // absent from the live OpenRouter catalog (checked 2026-12-03). R5 L3:
-  // it is BACK on the live list (verified 2026-12-03, 12 :free ids) and
-  // re-added to the curated picker — the seed below still lists only
-  // the verified coding models above, never a single :free id as the
-  // cold-boot default (see apiOrchestrator buildEnvOpenRouterKeys).
+  // on OpenRouter 10 Dec 2026: nemotron-3-ultra, gemma-4-31b, gemma-4-26b,
+  // muse-ember-1.1 — coding/agent, 1M context, tools; LIMITED-TIME free
+  // promo, free window ends 11:59pm PT 15 Dec 2026, after which only the
+  // paid id ($0.07/M in / $0.35/M out) exists — the :free id is the only
+  // one ever used, and the refresh prune drops it when it leaves the live
+  // list), then Groq free coding models (gpt-oss-120b/20b). Every non-auto
+  // ID is verified live before use. Part B: particle-1:free is absent from the live list
+  // again (checked 2026-12-10), so it stays out of the seed and the
+  // picker (reverting its R5 L3 re-add) — the seed below still lists
+  // only the verified coding models above, never a single :free id as
+  // the cold-boot default (see apiOrchestrator buildEnvOpenRouterKeys).
   // AI Studio limits (user's account, no billing, 2026-12-03): Hydrogen
   // 5 RPM / 250K TPM / 20 RPD (10/20 RPD already used); 3.8/3.6 Flash
   // 5 RPM / 250K TPM / 20 RPD EACH, separate per-model buckets.
   'gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.6-flash',
   'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite',
   'nvidia/nemotron-3-ultra-550b-a55b:free', 'google/gemma-4-31b-it:free',
-  'google/gemma-4-26b-a4b-it:free',
+  'google/gemma-4-26b-a4b-it:free', 'meta/muse-ember-1.1:free',
   'openai/gpt-oss-120b', 'openai/gpt-oss-20b', 'auto:smart',
 ];
 export const PLANNING_SEED = [

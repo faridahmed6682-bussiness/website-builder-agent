@@ -868,12 +868,16 @@ export function getOpenAICompatibleEndpoint(provider: string, baseUrl?: string):
  * deepseek-chat-v3-0324:free, mistral-small-3.1-24b-instruct:free
  * and gemma-3-27b-it:free are ABSENT from the live list, so they were
  * dropped; Gemma 4 31B/26B (:free, pricing $0) + Nemotron 3 Ultra
- * (:free) + openrouter/free are the live OpenRouter entries. R5 L3:
- * particle-1:free — also dropped by F2 as absent — is BACK on the live
- * list (verified 2026-12-03, 12 :free ids) and is re-added below.
- * The old "live-verified" comment named ids that had not been
- * re-checked since 26 Nov 2026. Exported so tests can pin the
- * roster (test-r2-routing-fixes.ts). */
+ * (:free) + openrouter/free are the live OpenRouter entries. Part B
+ * (verified 2026-12-10 against live OpenRouter /v1/models, 474 total,
+ * 14 $0/$0): meta/muse-ember-1.1:free is NEW (coding/agent, 1M
+ * context, tools) and joins the roster; particle-ai/particle-1:free
+ * is ABSENT from the live list again, so it leaves the roster (its
+ * R5 L3 re-add is reverted); baidu/ernie-5.5-flash-preview:free and
+ * scaledown/toolcall:free also leave — ernie is chain-excluded and
+ * toolcall never generates text. The old "live-verified" comment
+ * named ids that had not been re-checked since 26 Nov 2026.
+ * Exported so tests can pin the roster (test-r2-routing-fixes.ts). */
 export const CURATED_PROVIDER_MODELS: Record<string, Array<{ id: string; label: string; badge: string }>> = {
   gemini: [
     { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite', badge: 'Free · Ultra Fast' },
@@ -896,22 +900,40 @@ export const CURATED_PROVIDER_MODELS: Record<string, Array<{ id: string; label: 
     { id: 'google/gemma-4-31b-it:free', label: 'Gemma 4 31B (:free)', badge: 'Free · Coding' },
     { id: 'google/gemma-4-26b-a4b-it:free', label: 'Gemma 4 26B (:free)', badge: 'Free · Coding' },
     { id: 'nvidia/nemotron-3-ultra-550b-a55b:free', label: 'Nemotron 3 Ultra (:free)', badge: 'Free · Reasoning' },
-    // L1 (R3): the live :free roster grew from 4 to 11 — the 7 ids
-    // below were verified present + $0 on OpenRouter /v1/models
-    // 2026-12-03. Ernie is picker-only: isModelExcluded() in
-    // modelChain.ts keeps baidu/ernie out of every chain (live QA
-    // 2026-11-27), so offering it in the picker never chains it.
-    { id: 'baidu/ernie-5.5-flash-preview:free', label: 'Ernie 5.5 Flash Preview (:free)', badge: 'Free · Fast' },
+    // Part B (2026-12-10, live /v1/models re-fetch): meta/muse-ember-1.1
+    // is NEW — coding/agent model, 1M context, tools supported.
+    // LIMITED-TIME free promo: the free window ends 11:59pm PT 15 Dec
+    // 2026; after that the paid id is $0.07/M input / $0.35/M output.
+    // Only the :free id is ever offered here — no code anywhere strips
+    // ':free' into a callable id (the two :free-strips in modelChain.ts
+    // are display labels only) — and when the :free variant leaves the
+    // live list the refresh prune (M6, modelChain.ts) drops it from the
+    // catalog and verifyLive drops it from every chain, so no paid call
+    // is ever made. OpenRouter :free limits with no purchase: 20 req/min,
+    // 50 req/day per account across ALL :free models (shared pool,
+    // enforced in modelChain isHealthy via the persisted pool counter).
+    // $10+ credits would lift it to 1,000/day but needs a card — the
+    // user has none, so 50/day is the design cap. No purchase flow.
+    // The other $0 ids stay out: google/lyria-3-pro-preview and
+    // google/lyria-3-clip-preview ($0 price fields but NOT free —
+    // music/audio, clips billed separately) and
+    // ~recursive/flint-latest:free (rolling alias, excluded by
+    // EXCLUDED_MODEL_PATTERNS ^~ in modelChain.ts).
+    { id: 'meta/muse-ember-1.1:free', label: 'Muse Ember 1.1 (:free)', badge: 'Free · Coding' },
     { id: 'liquid/lfm-3-1.7b:free', label: 'LFM-3 1.7B (:free)', badge: 'Free · Ultra Fast' },
     { id: 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free', label: 'Nemotron 3 Nano Omni Reasoning (:free)', badge: 'Free · Reasoning' },
     { id: 'nvidia/nemotron-3.5-lightning:free', label: 'Nemotron 3.5 Lightning (:free)', badge: 'Free · Fast' },
     { id: 'nvidia/nemotron-3.5-super-vl:free', label: 'Nemotron 3.5 Super VL (:free)', badge: 'Free · Multimodal' },
     { id: 'recursive/flint-v1.1:free', label: 'Flint 1.1 (:free)', badge: 'Free · Coding' },
-    { id: 'scaledown/toolcall:free', label: 'Scaledown Toolcall (:free)', badge: 'Free · Tools' },
-    // R5 L3: particle-1:free is back on the live OpenRouter list
-    // (verified 2026-12-03, :free + $0) after its R2 F2 removal as
-    // absent — the fallback roster tracks the live list, so it returns.
-    { id: 'particle-ai/particle-1:free', label: 'Particle-1 (:free)', badge: 'Free · Coding' },
+    // Part B: baidu/ernie-5.5-flash-preview:free, scaledown/toolcall:free
+    // and particle-ai/particle-1:free are GONE from the picker.
+    // toolcall is still live + $0, but it NEVER generates text
+    // (constrained-decoding only) and no chain uses it as a tool-calling
+    // backend — offering it as a chat/coding model was a dead end, so
+    // it leaves the picker (it stays in the live catalog). ernie is
+    // excluded from every chain by modelChain.ts, and particle-1 is
+    // ABSENT from the live list (checked 2026-12-10), reverting its
+    // R5 L3 re-add.
     // Gemma 4 has no bare Gemini-API id (the Gemini API serves
     // gemma-3-27b-it) — it is callable only as an OpenRouter :free id,
     // so it lives in this list, never in the Gemini picker.
@@ -1345,7 +1367,8 @@ export function buildEnvGroqKeys(): KeyConfig[] {
 // 'particle-ai/particle-1:free' was absent from the live OpenRouter catalog
 // when it was dropped (checked 2026-12-03) — and a hardcoded single :free
 // id must never be the cold-boot default, whatever the live list says
-// (R5 L3: particle-1 is back on the live list, but the default stays the
+// (Part B: particle-1 is absent from the live list again, checked
+// 2026-12-10, and is out of the picker; the default stays the
 // auto-router). The live chain re-verifies the model on every turn —
 // a stale default is dropped, never used.
 export async function buildEnvOpenRouterKeys(): Promise<KeyConfig[]> {

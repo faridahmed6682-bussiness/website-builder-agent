@@ -49,19 +49,22 @@ export const PROVIDER_CATALOG: ProviderPresetInfo[] = [
       { id: 'google/gemma-4-31b-it:free', label: 'Gemma 4 31B (:free)', badge: 'Free · Coding' },
       { id: 'google/gemma-4-26b-a4b-it:free', label: 'Gemma 4 26B (:free)', badge: 'Free · Coding' },
       { id: 'nvidia/nemotron-3-ultra-550b-a55b:free', label: 'Nemotron 3 Ultra (:free)', badge: 'Free · Reasoning' },
-      // L1 (R3): the live :free roster grew to 11 — the 7 ids below
-      // were verified present + $0 on OpenRouter /v1/models 2026-12-03.
-      { id: 'baidu/ernie-5.5-flash-preview:free', label: 'Ernie 5.5 Flash Preview (:free)', badge: 'Free · Fast' },
+      // Part B (2026-12-10, live /v1/models re-fetch): meta/muse-ember-1.1
+      // is NEW — coding/agent model, 1M context, tools supported.
+      // LIMITED-TIME free promo: free window ends 11:59pm PT 15 Dec 2026
+      // (then $0.07/M in / $0.35/M out); only the :free id is ever
+      // offered, and the refresh prune drops it when it leaves the live
+      // list, so no paid call is ever made.
+      // baidu/ernie-5.5-flash-preview:free, scaledown/toolcall:free and
+      // particle-ai/particle-1:free are GONE from the picker — ernie is
+      // chain-excluded, toolcall never generates text (and no chain uses
+      // it as a backend), particle-1 is absent from the live list.
+      { id: 'meta/muse-ember-1.1:free', label: 'Muse Ember 1.1 (:free)', badge: 'Free · Coding' },
       { id: 'liquid/lfm-3-1.7b:free', label: 'LFM-3 1.7B (:free)', badge: 'Free · Ultra Fast' },
       { id: 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free', label: 'Nemotron 3 Nano Omni Reasoning (:free)', badge: 'Free · Reasoning' },
       { id: 'nvidia/nemotron-3.5-lightning:free', label: 'Nemotron 3.5 Lightning (:free)', badge: 'Free · Fast' },
       { id: 'nvidia/nemotron-3.5-super-vl:free', label: 'Nemotron 3.5 Super VL (:free)', badge: 'Free · Multimodal' },
       { id: 'recursive/flint-v1.1:free', label: 'Flint 1.1 (:free)', badge: 'Free · Coding' },
-      { id: 'scaledown/toolcall:free', label: 'Scaledown Toolcall (:free)', badge: 'Free · Tools' },
-      // R5 L3: particle-1:free is back on the live OpenRouter list
-      // (verified 2026-12-03, :free + $0) after its R2 removal as
-      // absent — kept in sync with the server curated fallback.
-      { id: 'particle-ai/particle-1:free', label: 'Particle-1 (:free)', badge: 'Free · Coding' },
     ],
   },
   {
