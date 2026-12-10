@@ -482,7 +482,12 @@ async function writeTurnCheckpointToDisk(
   const dir = path.dirname(target);
   await fs.mkdir(dir, { recursive: true });
   const tmpPath = `${target}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
-  await fs.writeFile(tmpPath, JSON.stringify(sanitized, null, 2), 'utf-8');
+  // S5 (memory fix): compact JSON — the old pretty-print
+  // (JSON.stringify(..., null, 2)) roughly doubled the transient
+  // string on every checkpoint save, same pattern the build cache
+  // already fixed (buildCache.ts). Readers parse JSON, so compact
+  // output is compatible.
+  await fs.writeFile(tmpPath, JSON.stringify(sanitized), 'utf-8');
   await fs.rename(tmpPath, target);
 }
 

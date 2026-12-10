@@ -72,7 +72,15 @@ export async function runChatTurnAsText(
   options: RunChatTurnOptions = {},
 ): Promise<ChatTurnResult> {
   return new Promise((resolve) => {
-    const chunks: string[] = [];
+    // S5 (memory fix): each `text` event carries the FULL accumulated
+    // preview text, so pushing every event into an array held
+    // O(chunks x text) until end(). Only the first 8000 chars of the
+    // join are ever used (the `text` field below, and only when no
+    // `done` event supplied fullText), so keep a capped running prefix:
+    // byte-identical to chunks.join('').slice(0, 8000) with O(8000)
+    // memory.
+    const TEXT_MAX_CHARS = 8000;
+    let textPrefix = '';
     let doneText: string | undefined;
     let previewUrl: string | undefined;
     let lastError: string | undefined;
@@ -139,7 +147,9 @@ export async function runChatTurnAsText(
             /* a progress listener must never kill the turn */
           }
           if (event.type === 'text' && typeof event.text === 'string' && event.text) {
-            chunks.push(event.text);
+            if (textPrefix.length < TEXT_MAX_CHARS) {
+              textPrefix += event.text.slice(0, TEXT_MAX_CHARS - textPrefix.length);
+            }
           }
           if (event.type === 'done' && typeof event.fullText === 'string' && event.fullText) {
             doneText = event.fullText;
@@ -164,7 +174,7 @@ export async function runChatTurnAsText(
           }
         }
         resolve({
-          text: (doneText ?? chunks.join('')).slice(0, 8000),
+          text: (doneText ?? textPrefix).slice(0, 8000),
           ...(previewUrl ? { previewUrl } : {}),
           ...(lastError ? { error: lastError } : {}),
         });

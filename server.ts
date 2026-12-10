@@ -110,7 +110,7 @@ import {
 } from './server/agent/turnState.ts';
 import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, getLiveSnapshot, getLiveHistory, setLiveSessionPaused, isPoolFullError, isLiveTabCapError, isWorkerSessionGoneError, isWorkerPausedError, isDownloadNotFoundError, canAccessLiveSession, canAccessCookieStore, claimCookieStoreOwner, tryClaimCookieStoreOwner, releaseCookieStoreOwner, sealCookieStoreIfOccupied, getCookieStoreOwner, ensureCookieStoreClaimsReady, flushCookieStoreClaimsToCloud, ensureLiveSessionOwnersReady, readoptLiveSessions, validateLiveSessionCookies, waitForWorkerReady, pingWorker, isWorkerConfigured, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies, getSiteCookiesStatus, importSiteCookies, clearSiteCookies, getLiveSessionCookies, setLiveSessionCookies, liveFindText, liveClearFind, livePageText, uploadLiveFile, listLiveDownloads, getLiveDownload, listLivePopups, adoptLiveSession, listLivePermissions, decideLivePermission, liveReaderText, liveSetViewport, livePagePdf, liveSetAdBlock, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, MAX_LIVE_UPLOAD_BYTES, validateLiveAction, validateLiveInput, clientSafeErrorMessage } from './server/agent/browserWorker.ts';
 import { initDurableRegistries } from './server/agent/durableRegistries.ts';
-import { initDurableTurnStore, pruneDurableTurnCheckpoints } from './server/agent/durableTurnStore.ts';
+import { initDurableTurnStore, pruneDiskTurnCheckpoints, pruneDurableTurnCheckpoints } from './server/agent/durableTurnStore.ts';
 import { translateLivePage, normalizeTranslateLang } from './server/agent/liveTranslate.ts';
 import { registerLiveTabs } from './server/agent/liveKeepAlive.ts';
 import { searchWeb } from './server/agent/webSearch.ts';
@@ -6257,7 +6257,15 @@ service cloud.firestore {
   async function runJobTurn(job: Job): Promise<{ summary: string; previewUrl?: string; filesChanged?: string[]; tokenUsage?: Job['tokenUsage'] }> {
     return new Promise((resolve, reject) => {
       type FakeResListener = () => void;
-      const chunks: string[] = [];
+      // S5 (memory fix): each `text` event carries the FULL accumulated
+      // preview text, so pushing every event into an array held
+      // O(chunks x text) — ~10 MB for a 40 KB reply in ~500 chunks —
+      // until end(). Only the first 2000 chars of the join are ever
+      // used (the summary below), so keep a capped running prefix:
+      // byte-identical to chunks.join('').slice(0, 2000) with O(2000)
+      // memory.
+      const SUMMARY_MAX_CHARS = 2000;
+      let summary = '';
       let previewUrl: string | undefined;
       let lastError: string | undefined;
       let finished = false;
@@ -6290,7 +6298,11 @@ service cloud.firestore {
             try {
               const ev: unknown = JSON.parse(line.slice(6));
               if (!isRecord(ev)) continue;
-              if (ev.type === 'text' && typeof ev.text === 'string' && ev.text) chunks.push(ev.text);
+              if (ev.type === 'text' && typeof ev.text === 'string' && ev.text) {
+                if (summary.length < SUMMARY_MAX_CHARS) {
+                  summary += ev.text.slice(0, SUMMARY_MAX_CHARS - summary.length);
+                }
+              }
               if (ev.type === 'error' && ev.error !== undefined) lastError = errMsg(ev.error, '');
               if (ev.type === 'preview_ready' && typeof ev.url === 'string' && ev.url) previewUrl = ev.url;
             } catch { /* ignore malformed SSE lines */ }
@@ -6329,7 +6341,7 @@ service cloud.firestore {
               }
             : undefined;
           const filesChanged = lastFiles && lastFiles.endedAt >= since ? lastFiles.filesChanged : undefined;
-          resolve({ summary: chunks.join('').slice(0, 2000) || 'Job finished.', previewUrl, filesChanged, tokenUsage });
+          resolve({ summary: summary || 'Job finished.', previewUrl, filesChanged, tokenUsage });
         },
       };
       // S18-H9: the job's turn runs with the pairing that queued it
@@ -6459,6 +6471,12 @@ service cloud.firestore {
   // serverState collection does not grow one doc per session forever.
   // Running turns and fresh terminal turns are never touched.
   void pruneDurableTurnCheckpoints().catch(() => {});
+  // S5 (memory fix): same prune for the disk cache
+  // (data/turn-checkpoints/, one JSON file per session) — the cloud
+  // prune above never touched it, so the dir grew forever. Runs after
+  // boot resume (above) has already read the running checkpoints.
+  // data/chats/ (user data) is never pruned.
+  void pruneDiskTurnCheckpoints().catch(() => {});
 
   // D9: log memory at boot so an OOM on Render free (512 MB) can be
   // diagnosed from the log (NODE_OPTIONS caps old-space at 256 MB).

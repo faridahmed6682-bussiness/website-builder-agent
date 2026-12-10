@@ -39,9 +39,13 @@
 //
 // Pruning: one doc per session accumulates forever, so
 // pruneDurableTurnCheckpoints() deletes terminal (non-running) docs
-// older than 7 days. It runs once, fire-and-forget, at boot
-// (server.ts); running turns and fresh terminal turns are never
-// touched — a re-attaching client after a redeploy still finds them.
+// older than 7 days, and pruneDiskTurnCheckpoints() deletes the
+// matching terminal files from data/turn-checkpoints/. Both run once,
+// fire-and-forget, at boot (server.ts); running turns and fresh
+// terminal turns are never touched — a re-attaching client after a
+// redeploy still finds them.
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import { getCloudUid, getFirestoreDb } from './durableMemory.ts';
 import {
   SERVER_STATE_COLLECTION,
@@ -49,6 +53,7 @@ import {
 } from './durableRegistries.ts';
 import type { CloudMirror } from './cloudMirror.ts';
 import {
+  getCheckpointsDir,
   getDurableTurnStore,
   sanitizeCheckpointSessionId,
   setDurableTurnStore,
@@ -322,10 +327,14 @@ export function createFirestoreTurnStore(): DurableTurnStore | null {
       // caps docs at 1 MiB: strip the former, skip (with a log line)
       // the latter. The disk cache still holds the skipped record,
       // and loads fall back to it.
-      if (turnRecordCloudBytes(data) > TURN_CLOUD_MAX_BYTES) {
+      // S5 (memory fix): stringify once per save — the old code called
+      // turnRecordCloudBytes() twice (check + log line), building the
+      // whole serialised record string twice.
+      const recordBytes = turnRecordCloudBytes(data);
+      if (recordBytes > TURN_CLOUD_MAX_BYTES) {
         console.warn(
           `[durableTurnStore] Skipping cloud save for ${sessionId}: record is ` +
-            `${String(turnRecordCloudBytes(data))} bytes, over the ${String(TURN_CLOUD_MAX_BYTES)}-byte cloud budget; disk cache still holds it.`,
+            `${String(recordBytes)} bytes, over the ${String(TURN_CLOUD_MAX_BYTES)}-byte cloud budget; disk cache still holds it.`,
         );
         return;
       }
@@ -412,6 +421,60 @@ export async function pruneDurableTurnCheckpoints(
     }
   } catch {
     return removed;
+  }
+  return removed;
+}
+
+/**
+ * Delete terminal (non-running) turn-checkpoint FILES older than
+ * maxAgeMs (default 7 days) from the disk cache dir
+ * (data/turn-checkpoints/, one JSON file per session) — the disk
+ * mirror of pruneDurableTurnCheckpoints(), which only prunes the
+ * cloud half. Without this the dir grows one file per session
+ * forever (disk growth, not heap, but unbounded).
+ *
+ * Same rules as the cloud prune: running turns and fresh terminal
+ * turns are never touched; a record with no usable timestamp is
+ * never deleted (fail closed, like the cloud prune); an unreadable
+ * or unparseable file is left alone. Repo-work files sharing the
+ * dir (<session>.repo-work.json) and data/chats/ (user data) are
+ * never touched. Best-effort, never throws; returns how many files
+ * were deleted. Runs once at boot (fire-and-forget), after boot
+ * resume has already read the running checkpoints (server.ts).
+ */
+export async function pruneDiskTurnCheckpoints(
+  maxAgeMs: number = TURN_CLOUD_PRUNE_AGE_MS,
+  now: number = Date.now(),
+): Promise<number> {
+  const dir = getCheckpointsDir();
+  let files: string[];
+  try {
+    files = await fs.readdir(dir);
+  } catch {
+    return 0; // No dir yet — nothing to prune.
+  }
+  const baseWithSep = dir.endsWith(path.sep) ? dir : `${dir}${path.sep}`;
+  let removed = 0;
+  for (const file of files) {
+    // Turn checkpoints only: skip repo-work files sharing this dir
+    // and the atomic-write tmp files (not .json).
+    if (!file.endsWith('.json') || file.endsWith('.repo-work.json')) continue;
+    const target = path.resolve(dir, file);
+    if (!target.startsWith(baseWithSep)) continue;
+    try {
+      const raw = await fs.readFile(target, 'utf-8');
+      const parsed: unknown = JSON.parse(raw);
+      if (!isRecord(parsed)) continue;
+      if (parsed.status === 'running') continue;
+      const updatedAt = typeof parsed.updatedAt === 'number' ? parsed.updatedAt : NaN;
+      const startedAt = typeof parsed.startedAt === 'number' ? parsed.startedAt : NaN;
+      const last = Number.isFinite(updatedAt) ? updatedAt : startedAt;
+      if (!Number.isFinite(last) || now - last <= maxAgeMs) continue;
+      await fs.unlink(target);
+      removed++;
+    } catch {
+      // Best-effort per file; the next boot retries it.
+    }
   }
   return removed;
 }
