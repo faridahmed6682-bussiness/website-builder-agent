@@ -6381,15 +6381,16 @@ service cloud.firestore {
         return;
       }
       type FakeResListener = () => void;
-      // S5 (memory fix): each `text` event carries the FULL accumulated
-      // preview text, so pushing every event into an array held
-      // O(chunks x text) — ~10 MB for a 40 KB reply in ~500 chunks —
-      // until end(). Only the first 2000 chars of the join are ever
-      // used (the summary below), so keep a capped running prefix:
-      // byte-identical to chunks.join('').slice(0, 2000) with O(2000)
-      // memory.
+      // R2-P1-S01-M4: each `text` event carries the FULL accumulated
+      // preview text (cumulative snapshots, not deltas), so appending
+      // every event garbled every job summary ("HHeHelHellHello…").
+      // Keep only the latest event's value, capped; a `done` event's
+      // fullText wins when one arrives. The old S5 comment claimed the
+      // append was byte-identical to chunks.join('').slice(0, 2000);
+      // that identity holds only for deltas.
       const SUMMARY_MAX_CHARS = 2000;
       let summary = '';
+      let doneText: string | undefined;
       let previewUrl: string | undefined;
       let lastError: string | undefined;
       let finished = false;
@@ -6423,9 +6424,11 @@ service cloud.firestore {
               const ev: unknown = JSON.parse(line.slice(6));
               if (!isRecord(ev)) continue;
               if (ev.type === 'text' && typeof ev.text === 'string' && ev.text) {
-                if (summary.length < SUMMARY_MAX_CHARS) {
-                  summary += ev.text.slice(0, SUMMARY_MAX_CHARS - summary.length);
-                }
+                // Cumulative snapshot: replace, do not append (R2-P1-S01-M4).
+                summary = ev.text.slice(0, SUMMARY_MAX_CHARS);
+              }
+              if (ev.type === 'done' && typeof ev.fullText === 'string' && ev.fullText) {
+                doneText = ev.fullText.slice(0, SUMMARY_MAX_CHARS);
               }
               if (ev.type === 'error' && ev.error !== undefined) lastError = errMsg(ev.error, '');
               if (ev.type === 'preview_ready' && typeof ev.url === 'string' && ev.url) previewUrl = ev.url;
@@ -6465,7 +6468,7 @@ service cloud.firestore {
               }
             : undefined;
           const filesChanged = lastFiles && lastFiles.endedAt >= since ? lastFiles.filesChanged : undefined;
-          resolve({ summary: summary || 'Job finished.', previewUrl, filesChanged, tokenUsage });
+          resolve({ summary: (doneText ?? summary) || 'Job finished.', previewUrl, filesChanged, tokenUsage });
         },
       };
       // S18-H9: the job's turn runs with the pairing that queued it

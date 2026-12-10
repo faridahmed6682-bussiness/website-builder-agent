@@ -805,30 +805,6 @@ export async function interruptStaleRunningCheckpoint(
   return markTurnCheckpointInterrupted(record);
 }
 
-export async function deleteTurnCheckpoint(sessionId: string): Promise<void> {
-  if (!sessionId) return;
-  const safe = sanitizeCheckpointSessionId(sessionId);
-  recentFinalizedBySession.delete(safe);
-  await enqueueDiskWrite(safe, async () => {
-    try {
-      await fs.unlink(resolveCheckpointPath(safe));
-    } catch {
-      // ignore ENOENT
-    }
-  });
-  // Delete the durable copy too, through the per-session ordered
-  // queue so it cannot lose to a save that was already in flight.
-  // Best-effort: a failed cloud delete leaves a stale doc that the
-  // next boot prune removes; it can only surface on a load if the
-  // disk copy is also gone, and then only as the last-saved record.
-  const store = durableTurnStore;
-  if (store) {
-    await enqueueCloudSave(safe, () => store.delete(safe)).catch(() => {
-      console.warn(`[turnState] Failed to delete durable checkpoint for ${safe}; boot prune will retry.`);
-    });
-  }
-}
-
 export function createActiveTurn(params: {
   sessionId: string;
   ownerKey: string;
@@ -1332,19 +1308,24 @@ export function attachTurnSubscriber(
 }
 
 export function replaySnapshotToResponse(rec: PersistedTurnRecord, res: SseResponseLike): void {
+  // R2-P1-S01-L1: a disk-loaded checkpoint validates only turnId /
+  // sessionId, so a corrupt/legacy JSON missing an array field used to
+  // throw a TypeError here and the stream route 500'd instead of
+  // replaying the turn. Default every array like sanitizeRecordForDisk
+  // does on the write path.
   if (rec.keyInfo) {
     writeSseChunk(res, { type: 'key_info', keyInfo: rec.keyInfo });
   }
-  for (const st of rec.teamStatuses) {
+  for (const st of rec.teamStatuses ?? []) {
     writeSseChunk(res, { type: 'agent_status', agent: st.agent, status: st.status, detail: st.detail });
   }
-  for (const step of rec.actionSteps) {
+  for (const step of rec.actionSteps ?? []) {
     writeSseChunk(res, { type: 'action_step', step });
   }
-  for (const filePath of rec.modifiedFiles) {
+  for (const filePath of rec.modifiedFiles ?? []) {
     writeSseChunk(res, { type: 'file_modified', filePath, action: 'modified' });
   }
-  for (const action of rec.activityLogs.slice(-120)) {
+  for (const action of (rec.activityLogs ?? []).slice(-120)) {
     writeSseChunk(res, { type: 'action', action });
   }
   if (rec.committedText) {

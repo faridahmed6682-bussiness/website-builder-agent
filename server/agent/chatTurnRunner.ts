@@ -28,7 +28,9 @@ export interface ChatTurnEvent {
 
 export interface ChatTurnResult {
   /** Final assistant text: the `done` event's fullText when present,
-   * otherwise the joined `text` chunks. Empty when the turn errored. */
+   * otherwise the latest cumulative `text` event (each `text` event
+   * already carries the FULL accumulated text, not a delta). Empty when
+   * the turn errored. */
   text: string;
   /** Preview URL from a `preview_ready` event, when the turn built one. */
   previewUrl?: string;
@@ -72,13 +74,14 @@ export async function runChatTurnAsText(
   options: RunChatTurnOptions = {},
 ): Promise<ChatTurnResult> {
   return new Promise((resolve) => {
-    // S5 (memory fix): each `text` event carries the FULL accumulated
-    // preview text, so pushing every event into an array held
-    // O(chunks x text) until end(). Only the first 8000 chars of the
-    // join are ever used (the `text` field below, and only when no
-    // `done` event supplied fullText), so keep a capped running prefix:
-    // byte-identical to chunks.join('').slice(0, 8000) with O(8000)
-    // memory.
+    // R2-P1-S01-M3: each `text` event carries the FULL accumulated
+    // preview text (apiOrchestrator emits cumulative snapshots, not
+    // deltas), so APPENDING every event duplicated it ("HelloHello
+    // worldHello world, this is…"). Keep only the latest event's
+    // value, capped — it is already the whole text so far. The old
+    // S5 comment claimed the append was byte-identical to
+    // chunks.join('').slice(0, 8000); that identity holds only for
+    // deltas, not for these cumulative snapshots.
     const TEXT_MAX_CHARS = 8000;
     let textPrefix = '';
     let doneText: string | undefined;
@@ -147,9 +150,8 @@ export async function runChatTurnAsText(
             /* a progress listener must never kill the turn */
           }
           if (event.type === 'text' && typeof event.text === 'string' && event.text) {
-            if (textPrefix.length < TEXT_MAX_CHARS) {
-              textPrefix += event.text.slice(0, TEXT_MAX_CHARS - textPrefix.length);
-            }
+            // Cumulative snapshot: replace, do not append (R2-P1-S01-M3).
+            textPrefix = event.text.slice(0, TEXT_MAX_CHARS);
           }
           if (event.type === 'done' && typeof event.fullText === 'string' && event.fullText) {
             doneText = event.fullText;

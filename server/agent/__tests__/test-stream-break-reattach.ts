@@ -344,6 +344,23 @@ await check('3c. interruptStaleRunningCheckpoint marks a dead turn, leaves live/
   }
 });
 
+await check('3e. replaying a checkpoint missing every array field does not throw (R2-P1-S01-L1)', () => {
+  // A disk-loaded checkpoint validates only turnId/sessionId, so a
+  // corrupt/legacy JSON can lack actionSteps/activityLogs/teamStatuses/
+  // modifiedFiles — replay must default them to [] and still emit the
+  // stored text + terminal event instead of 500ing the stream route.
+  const broken = makeRecord('sess_missing_arrays', { status: 'done', committedText: 'finished' }) as unknown as Record<string, unknown>;
+  delete broken.actionSteps;
+  delete broken.activityLogs;
+  delete broken.teamStatuses;
+  delete broken.modifiedFiles;
+  const res = new FakeSseRes();
+  replaySnapshotToResponse(broken as unknown as PersistedTurnRecord, res);
+  const events = res.parsedEvents();
+  assert.strictEqual(events.some((e) => e.type === 'text' && e.text === 'finished'), true, 'replay must still carry the text');
+  assert.strictEqual(events.some((e) => e.type === 'done'), true, 'replay must still end with a done event');
+});
+
 await check('3d. streaming a marked checkpoint ends WITH a terminal error event', async () => {
   const sessionId = 'sess_stream_marked';
   await saveTurnCheckpoint(makeRecord(sessionId, { committedText: 'partial work' }));

@@ -40,7 +40,10 @@
 //   7   A debounced (non-important) emitTurnEvent still reaches the
 //       cloud — the 400 ms debounce is the only cadence, no extra
 //       writes, no write on SSE pings (pings never emit events).
-//   8   deleteTurnCheckpoint removes the disk file AND the cloud doc.
+//   8   (removed R2-P1-S01-L2) deleteTurnCheckpoint was dead code — no
+//       production caller — so it was deleted; deletion is owned by the
+//       prune functions (pruneDurableTurnCheckpoints /
+//       pruneDiskTurnCheckpoints), covered by checks 9+.
 //   9   pruneDurableTurnCheckpoints deletes old terminal cloud docs,
 //       keeps running turns and fresh terminal turns.
 //   10  A throwing store (Firestore outage) degrades to disk-only:
@@ -104,7 +107,6 @@ const {
   loadTurnCheckpoint,
   saveTurnCheckpoint,
   listInterruptedTurnCheckpoints,
-  deleteTurnCheckpoint,
   setDurableTurnStore,
   getDurableTurnStore,
 } = await import('../turnState.ts');
@@ -401,16 +403,6 @@ await check('7. a debounced (non-important) event still reaches the cloud', asyn
     const c = await store.load('session_debounced');
     return c?.data.committedText === 'debounced text landed';
   });
-});
-
-await check('8. deleteTurnCheckpoint removes the disk file AND the cloud doc', async () => {
-  await saveTurnCheckpoint(makeRecord('session_delete'));
-  assert.equal(fs.existsSync(diskPath('session_delete')), true);
-  assert.ok(await store.load('session_delete'));
-  await deleteTurnCheckpoint('session_delete');
-  assert.equal(fs.existsSync(diskPath('session_delete')), false);
-  assert.equal(await store.load('session_delete'), null);
-  assert.equal(await loadTurnCheckpoint('session_delete'), null);
 });
 
 await check('9. pruneDurableTurnCheckpoints deletes old terminal docs, keeps running + fresh', async () => {

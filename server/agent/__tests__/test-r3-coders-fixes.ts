@@ -226,6 +226,90 @@ await check('N4: dedupeToolCalls dedupes the two spellings of the same read', ()
   assert.strictEqual(duplicates.length, 1);
 });
 
+// --- R2-P1-S01: turn-loop audit fixes ---------------------------------------
+// M1: the three table-covered file tools re-declared `toolArgs` from the
+// raw args, bypassing canonicalization — a lowercase spelling failed
+// with a misleading "required" error. M2: find_by_name / ast_grep_*
+// slots were missing from the table entirely.
+console.log('R2-P1-S01-M1/M2: lowercase spellings canonicalize + execute:');
+await check('R2-P1-S01-M1: read_multiple_files({filePaths}) reads the session file', async () => {
+  const raw = await executeServerTool('read_multiple_files', { filePaths: ['index.html'] }, noopEvent, ctx) as { count: number; files: Array<{ path: string; content: string }> };
+  assert.strictEqual(raw.count, 1);
+  assert.ok(raw.files[0].content.includes('HELLO-R3-PROJECT'), `lowercase filePaths must read the file, got ${JSON.stringify(raw)}`);
+});
+await check('R2-P1-S01-M1: compute_file_diff({filePath, proposedContent}) diffs the session file', async () => {
+  const raw = await executeServerTool('compute_file_diff', { filePath: 'index.html', proposedContent: '<h1>DIFFERENT</h1>\n' }, noopEvent, ctx) as { file?: string; diff?: string; error?: string };
+  assert.strictEqual(raw.error, undefined, `lowercase filePath must not fail, got ${JSON.stringify(raw)}`);
+  assert.strictEqual(raw.file, `/projects/${SESSION}/index.html`);
+  assert.ok(typeof raw.diff === 'string' && raw.diff.includes('DIFFERENT'), `diff must show the proposed content, got ${JSON.stringify(raw)}`);
+});
+await check('R2-P1-S01-M1: debug_error_analysis({filePath, errorMessage}) previews the session file', async () => {
+  const raw = await executeServerTool('debug_error_analysis', { filePath: 'index.html', errorMessage: 'Something broke in index.html' }, noopEvent, ctx) as { reportedError?: string | null; filePreview?: string | null };
+  assert.strictEqual(raw.reportedError, 'Something broke in index.html');
+  assert.ok(typeof raw.filePreview === 'string' && raw.filePreview.includes('HELLO-R3-PROJECT'), `lowercase filePath must preview the session file, got ${JSON.stringify(raw)}`);
+});
+await check('R2-P1-S01-M1/M2: canonicalizeToolArgs covers the three tools + the search tools', () => {
+  assert.deepStrictEqual(
+    canonicalizeToolArgs('read_multiple_files', { filePaths: ['a.html'] }),
+    { FilePaths: ['a.html'] },
+  );
+  assert.deepStrictEqual(
+    canonicalizeToolArgs('compute_file_diff', { filePath: 'a.html', proposedContent: 'x' }),
+    { TargetFile: 'a.html', ProposedContent: 'x' },
+  );
+  assert.deepStrictEqual(
+    canonicalizeToolArgs('debug_error_analysis', { filePath: 'a.html', errorMessage: 'boom' }),
+    { TargetFile: 'a.html', ErrorMessage: 'boom' },
+  );
+  assert.deepStrictEqual(
+    canonicalizeToolArgs('find_by_name', { pattern: '*.tsx', searchDirectory: 'src' }),
+    { Pattern: '*.tsx', SearchDirectory: 'src' },
+  );
+  assert.deepStrictEqual(
+    canonicalizeToolArgs('ast_grep_search', { pattern: 'oldName', language: 'ts', searchPath: 'src' }),
+    { Pattern: 'oldName', SearchPath: 'src', Language: 'ts' },
+  );
+  assert.deepStrictEqual(
+    canonicalizeToolArgs('ast_grep_rewrite', { pattern: 'oldName', rewrite: 'newName' }),
+    { Pattern: 'oldName', Rewrite: 'newName' },
+  );
+});
+await check('R2-P1-S01-M2: find_by_name({pattern}) finds the session file', async () => {
+  const found = await executeServerTool('find_by_name', { pattern: 'index.html' }, noopEvent, ctx) as { count: number; files: string[]; error?: string };
+  assert.strictEqual(found.error, undefined, `lowercase pattern must not fail, got ${JSON.stringify(found)}`);
+  assert.ok(found.files.includes(`projects/${SESSION}/index.html`), `expected the session index.html, got ${JSON.stringify(found)}`);
+});
+await check('R2-P1-S01-M2: ast_grep_search({pattern}) never fails with "Pattern is required"', async () => {
+  const r = await executeServerTool('ast_grep_search', { pattern: 'HELLO-R3-PROJECT', searchPath: `projects/${SESSION}` }, noopEvent, ctx) as Record<string, unknown>;
+  assert.notStrictEqual(r.error, 'Pattern is required', `lowercase pattern must reach the tool, got ${JSON.stringify(r)}`);
+});
+await check('R2-P1-S01-M2: ast_grep_rewrite({pattern, rewrite}) never fails with a "required" error', async () => {
+  const r = await executeServerTool('ast_grep_rewrite', { pattern: 'NO_SUCH_SYMBOL_XYZ', rewrite: 'newName', searchPath: `projects/${SESSION}` }, noopEvent, ctx) as Record<string, unknown>;
+  assert.notStrictEqual(r.error, 'Pattern is required');
+  assert.notStrictEqual(r.error, 'Rewrite is required');
+});
+
+// M3/M4: `text` SSE events are cumulative snapshots, not deltas —
+// appending every event garbled the fallback text (chatTurnRunner)
+// and EVERY background job summary (runJobTurn in server.ts).
+// These are source-level guards: the runners need the full
+// orchestrator to execute, so the regression check is that the
+// accumulation is a replace (latest snapshot wins) and runJobTurn
+// prefers the `done` event's fullText.
+await check('R2-P1-S01-M3/M4: text accumulation replaces the latest snapshot, never appends', () => {
+  const runnerSrc = fs.readFileSync(new URL('../chatTurnRunner.ts', import.meta.url), 'utf-8');
+  assert.ok(runnerSrc.includes('textPrefix = event.text.slice(0, TEXT_MAX_CHARS)'), 'chatTurnRunner must keep the latest text event');
+  assert.ok(!runnerSrc.includes('textPrefix += event.text'), 'chatTurnRunner must not append text events');
+  const serverSrc = fs.readFileSync(new URL('../../../server.ts', import.meta.url), 'utf-8');
+  const jobAt = serverSrc.indexOf('async function runJobTurn');
+  assert.ok(jobAt !== -1, 'runJobTurn must exist');
+  const jobBlock = serverSrc.slice(jobAt, serverSrc.indexOf('handleOrchestratedChat({ messages:', jobAt));
+  assert.ok(jobBlock.includes('summary = ev.text.slice(0, SUMMARY_MAX_CHARS)'), 'runJobTurn must keep the latest text event');
+  assert.ok(!jobBlock.includes('summary += ev.text'), 'runJobTurn must not append text events');
+  assert.ok(jobBlock.includes("doneText = ev.fullText.slice(0, SUMMARY_MAX_CHARS)"), 'runJobTurn must prefer the done fullText');
+  assert.ok(jobBlock.includes("(doneText ?? summary) || 'Job finished.'"), 'runJobTurn must resolve with doneText ?? summary');
+});
+
 // --- Summary ----------------------------------------------------------------
 fs.rmSync(tmpDir, { recursive: true, force: true });
 if (failures.length > 0) {

@@ -176,6 +176,15 @@ const PROPOSED_CONTENT_SLOT: ToolArgSlot = {
   kind: 'string',
 };
 const ERROR_MESSAGE_SLOT: ToolArgSlot = { primary: 'ErrorMessage', aliases: [], kind: 'string' };
+/** Search slots (R2-P1-S01-M2): `find_by_name` / `ast_grep_*` read Pattern /
+ * SearchDirectory / SearchPath / Language / Rewrite case-sensitively via
+ * strField, so lowercase spellings failed with "Pattern is required".
+ * Key matching is case-insensitive, so no extra aliases are needed. */
+const PATTERN_SLOT: ToolArgSlot = { primary: 'Pattern', aliases: [], kind: 'string' };
+const SEARCH_DIRECTORY_SLOT: ToolArgSlot = { primary: 'SearchDirectory', aliases: [], kind: 'string' };
+const SEARCH_PATH_SLOT: ToolArgSlot = { primary: 'SearchPath', aliases: [], kind: 'string' };
+const LANGUAGE_SLOT: ToolArgSlot = { primary: 'Language', aliases: [], kind: 'string' };
+const REWRITE_SLOT: ToolArgSlot = { primary: 'Rewrite', aliases: [], kind: 'string' };
 
 /** The slots inside one multi_replace chunk (no TargetFile — the chunk inherits the call's). */
 const REPLACE_CHUNK_SLOTS: readonly ToolArgSlot[] = [
@@ -243,6 +252,9 @@ const TOOL_ARG_SLOTS: Record<string, readonly ToolArgSlot[] | undefined> = {
   read_multiple_files: [FILE_PATHS_SLOT],
   compute_file_diff: [TARGET_FILE_SLOT, PROPOSED_CONTENT_SLOT],
   debug_error_analysis: [TARGET_FILE_SLOT, ERROR_MESSAGE_SLOT],
+  find_by_name: [PATTERN_SLOT, SEARCH_DIRECTORY_SLOT],
+  ast_grep_search: [PATTERN_SLOT, SEARCH_PATH_SLOT, LANGUAGE_SLOT],
+  ast_grep_rewrite: [PATTERN_SLOT, REWRITE_SLOT, SEARCH_PATH_SLOT, LANGUAGE_SLOT],
 };
 
 /**

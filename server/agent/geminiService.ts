@@ -8628,7 +8628,9 @@ export async function executeServerTool(
       }
 
       case 'read_multiple_files': {
-        const toolArgs = args as Record<string, unknown>;
+        // R2-P1-S01-M1: no shadowing re-declaration here — the case reads
+        // the outer canonicalized `toolArgs` (see executeServerTool top),
+        // so a lowercase `filePaths` spelling canonicalizes to FilePaths.
         const paths: string[] = Array.isArray(toolArgs.FilePaths)
           ? toolArgs.FilePaths.filter((p): p is string => typeof p === 'string').slice(0, 10)
           : [];
@@ -8660,7 +8662,8 @@ export async function executeServerTool(
       }
 
       case 'compute_file_diff': {
-        const toolArgs = args as Record<string, unknown>;
+        // R2-P1-S01-M1: reads the outer canonicalized `toolArgs` (no
+        // shadowing) — `filePath` / `proposedContent` spellings work.
         const rawTarget = typeof toolArgs.TargetFile === 'string' ? toolArgs.TargetFile : '';
         if (!rawTarget) return { error: 'TargetFile is required' };
         // R4 N5: a bare diff re-roots into the session like the bare
@@ -8697,7 +8700,8 @@ export async function executeServerTool(
       }
 
       case 'debug_error_analysis': {
-        const toolArgs = args as Record<string, unknown>;
+        // R2-P1-S01-M1: reads the outer canonicalized `toolArgs` (no
+        // shadowing) — `filePath` / `errorMessage` spellings work.
         return await runDebugErrorAnalysis(
           typeof toolArgs.ErrorMessage === 'string' ? toolArgs.ErrorMessage : undefined,
           typeof toolArgs.TargetFile === 'string' ? toolArgs.TargetFile : undefined,
