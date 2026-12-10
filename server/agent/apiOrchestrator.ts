@@ -7536,7 +7536,7 @@ export async function runGeminiAgentLoop(
             // L1 (audit slice 20): release the abandoned SDK iterator
             // before the outer catch retries in place — otherwise the
             // first stream stays open while the retry opens a fresh one.
-            try { await streamIter.return?.(); } catch { /* already closed */ }
+            try { await streamIter.return?.(undefined); } catch { /* already closed */ }
             throw chunkErr;
           } finally {
             clearTimeout(stallTimer);
