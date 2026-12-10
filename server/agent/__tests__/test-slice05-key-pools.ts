@@ -26,10 +26,12 @@
 // keys are fake values, Firestore is a fake with optimistic-
 // concurrency transactions.
 import assert from 'node:assert';
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 
 // Test-only encryption key (64 hex chars) — not a real secret.
 process.env.KEY_POOL_ENCRYPTION_KEY = 'aa'.repeat(32);
@@ -44,18 +46,25 @@ process.env.BROWSER_WORKER_URL = '';
 process.env.BROWSER_WORKER_KEY = '';
 process.env.NODE_ENV = 'test';
 
+const WORKTREE_ROOT = process.cwd();
 const TMP_DIR = await fs.mkdtemp(path.join(os.tmpdir(), 'wba-slice05-'));
 process.chdir(TMP_DIR);
 await fs.mkdir(path.join(TMP_DIR, 'data'), { recursive: true });
+
+const execFileAsync = promisify(execFile);
 
 const keyState = await import('../keyState.ts');
 const {
   setUserKeyPoolsCloudHandleForTests,
   addKeysToPool,
+  deletePoolKey,
   listMaskedPool,
+  readPool,
   encryptSecretString,
   decryptSecretString,
   setFirestoreReadTimeoutMsForTests,
+  setFirestoreTransactionTimeoutMsForTests,
+  isKeyPoolDocInvalid,
 } = await import('../userKeyPools.ts');
 
 // Generous Firestore bound: this box is heavily loaded and the fake
@@ -111,6 +120,53 @@ async function writeKeyStateFile(entries: Record<string, Record<string, unknown>
     'utf-8',
   );
   keyState.resetKeyStateCacheForTests();
+}
+
+// Shared fake Firestore for the round-2 sections (R2-M1/M2/L1): a plain
+// in-memory store with runTransaction. Single-writer — the transaction
+// function runs against the live store with no contention simulation
+// (the M3 check above owns the optimistic-concurrency fake).
+type AnyRecord = Record<string, unknown>;
+class R2FakeSnapshot {
+  constructor(private readonly dataObj: AnyRecord | null) {}
+  get exists(): boolean { return this.dataObj !== null; }
+  data(): AnyRecord | null { return this.dataObj ? JSON.parse(JSON.stringify(this.dataObj)) : null; }
+}
+class R2FakeDocRef {
+  constructor(private readonly db: R2FakeFirestore, readonly path: string) {}
+  collection(name: string): R2FakeCollectionRef { return new R2FakeCollectionRef(this.db, `${this.path}/${name}`); }
+  async get(): Promise<R2FakeSnapshot> {
+    const rec = this.db.store.get(this.path);
+    return new R2FakeSnapshot(rec ?? null);
+  }
+  async set(data: AnyRecord, _options?: { merge?: boolean }): Promise<void> {
+    this.db.store.set(this.path, JSON.parse(JSON.stringify(data)));
+  }
+}
+class R2FakeCollectionRef {
+  constructor(private readonly db: R2FakeFirestore, private readonly path: string) {}
+  doc(id: string): R2FakeDocRef { return new R2FakeDocRef(this.db, `${this.path}/${id}`); }
+}
+class R2FakeTx {
+  constructor(private readonly db: R2FakeFirestore) {}
+  async get(ref: R2FakeDocRef): Promise<R2FakeSnapshot> { return ref.get(); }
+  async set(ref: R2FakeDocRef, data: AnyRecord, _options?: { merge?: boolean }): Promise<void> { return ref.set(data, _options); }
+}
+class R2FakeFirestore {
+  readonly store = new Map<string, AnyRecord>();
+  collection(name: string): R2FakeCollectionRef { return new R2FakeCollectionRef(this, name); }
+  async runTransaction<T>(fn: (tx: R2FakeTx) => Promise<T>): Promise<T> {
+    return fn(new R2FakeTx(this));
+  }
+}
+/** R2-M2: the same fake, but runTransaction takes `delayMs` — the
+ * SDK's contention-retry latency in miniature. */
+class R2SlowFakeFirestore extends R2FakeFirestore {
+  constructor(private readonly delayMs: number) { super(); }
+  async runTransaction<T>(fn: (tx: R2FakeTx) => Promise<T>): Promise<T> {
+    await sleep(this.delayMs);
+    return super.runTransaction(fn);
+  }
 }
 
 const FAKE_GROQ_POISON = `gsk_${'M'.repeat(52)}`;
@@ -324,8 +380,287 @@ try {
       else delete process.env.SERVER_AUTH_TOKEN;
     }
   });
+
+  // ------------------------------------------------------- R2-M1
+  console.log('R2-M1 — a present-but-invalid pool doc must never be overwritten as empty:');
+  await check('addKeysToPool on a doc with one malformed entry throws KEY_POOL_DOC_INVALID and leaves the stored doc untouched', async () => {
+    const UID = 'firebase-uid-test-00000000000000000005';
+    const fakeDb = new R2FakeFirestore();
+    setUserKeyPoolsCloudHandleForTests({ db: fakeDb as never, uid: UID } as never);
+    try {
+      const seeded = await addKeysToPool(UID, 'groq', [{ key: `gsk_${'C'.repeat(48)}`, name: 'r2m1-a' }]);
+      assert.strictEqual(seeded.added.length, 1);
+      const docPath = `nexus_users/${UID}/keyPools/groq`;
+      // One malformed entry (no hint, no addedAtMs — e.g. a console
+      // edit) poisons the whole doc under isPoolDoc: the old code read
+      // it as "empty" and the next add overwrote every stored key.
+      const stored = fakeDb.store.get(docPath) as AnyRecord;
+      (stored.keys as AnyRecord[]).push({
+        id: 'key-0000000000000000',
+        name: 'bad entry',
+        encrypted: { iv: 'a', tag: 'b', data: 'c' },
+      });
+      const tampered = JSON.parse(JSON.stringify(fakeDb.store.get(docPath)));
+      await assert.rejects(
+        addKeysToPool(UID, 'groq', [{ key: `gsk_${'D'.repeat(48)}`, name: 'r2m1-b' }]),
+        (err: unknown) => isKeyPoolDocInvalid(err),
+        'the add must refuse with the coded invalid-doc error, not overwrite',
+      );
+      assert.deepEqual(fakeDb.store.get(docPath), tampered, 'the refused add must not touch the stored doc');
+      // The read path still reports the invalid doc as "no keys"
+      // (unchanged) — the tab shows empty, but the keys survive.
+      assert.strictEqual(await readPool(UID, 'groq'), null);
+      // A delete against the same doc refuses too (the route turns
+      // the throw into 'not-found') instead of silently dropping it.
+      await assert.rejects(
+        deletePoolKey(UID, 'groq', 'key-0000000000000000'),
+        (err: unknown) => isKeyPoolDocInvalid(err),
+      );
+      assert.deepEqual(fakeDb.store.get(docPath), tampered, 'the refused delete must not touch the stored doc either');
+    } finally {
+      setUserKeyPoolsCloudHandleForTests(null);
+    }
+  });
+
+  await check('addKeysToPool on a wrong-owner doc throws KEY_POOL_DOC_INVALID and does not re-own it', async () => {
+    const UID = 'firebase-uid-test-00000000000000000005';
+    const fakeDb = new R2FakeFirestore();
+    setUserKeyPoolsCloudHandleForTests({ db: fakeDb as never, uid: UID } as never);
+    try {
+      const docPath = `nexus_users/${UID}/keyPools/groq`;
+      fakeDb.store.set(docPath, {
+        ownerUid: 'someone-else-uid',
+        provider: 'groq',
+        schemaVersion: 1,
+        updatedAtMs: Date.now(),
+        keys: [],
+      });
+      const before = JSON.parse(JSON.stringify(fakeDb.store.get(docPath)));
+      await assert.rejects(
+        addKeysToPool(UID, 'groq', [{ key: `gsk_${'E'.repeat(48)}`, name: 'r2m1-c' }]),
+        (err: unknown) => isKeyPoolDocInvalid(err),
+        'a wrong-owner doc must be refused, never re-owned by the caller',
+      );
+      assert.deepEqual(fakeDb.store.get(docPath), before, 'the wrong-owner doc must be byte-identical after the refusal');
+    } finally {
+      setUserKeyPoolsCloudHandleForTests(null);
+    }
+  });
+
+  // ------------------------------------------------------- R2-M2
+  console.log('R2-M2 — a slow (contended) transaction must not be cut off by the single-read timeout:');
+  await check('a 300 ms transaction succeeds with a 50 ms read timeout (transaction bound is 10 s, not 2500 ms)', async () => {
+    // Under the old code the whole transaction inherited the read
+    // bound, so this fails with a 50 ms read-timeout override; with
+    // the fix the transaction has its own 10 s bound and commits.
+    const UID = 'firebase-uid-test-00000000000000000005';
+    const fakeDb = new R2SlowFakeFirestore(300);
+    setUserKeyPoolsCloudHandleForTests({ db: fakeDb as never, uid: UID } as never);
+    setFirestoreReadTimeoutMsForTests(50);
+    setFirestoreTransactionTimeoutMsForTests(5000);
+    try {
+      const added = await addKeysToPool(UID, 'groq', [{ key: `gsk_${'F'.repeat(48)}`, name: 'r2m2-a' }]);
+      assert.strictEqual(added.added.length, 1, 'the slow transaction must commit, not time out');
+    } finally {
+      setFirestoreReadTimeoutMsForTests(60000);
+      setFirestoreTransactionTimeoutMsForTests(null);
+      setUserKeyPoolsCloudHandleForTests(null);
+    }
+  });
+
+  await check('the transaction bound still bites: a 300 ms transaction with a 50 ms transaction timeout rejects', async () => {
+    const UID = 'firebase-uid-test-00000000000000000005';
+    const fakeDb = new R2SlowFakeFirestore(300);
+    setUserKeyPoolsCloudHandleForTests({ db: fakeDb as never, uid: UID } as never);
+    setFirestoreReadTimeoutMsForTests(50);
+    setFirestoreTransactionTimeoutMsForTests(50);
+    try {
+      await assert.rejects(
+        addKeysToPool(UID, 'groq', [{ key: `gsk_${'G'.repeat(48)}`, name: 'r2m2-b' }]),
+        (err: unknown) => err instanceof Error && /timeout/i.test(err.message),
+        'the transaction must still fail bounded instead of hanging',
+      );
+    } finally {
+      setFirestoreReadTimeoutMsForTests(60000);
+      setFirestoreTransactionTimeoutMsForTests(null);
+      setUserKeyPoolsCloudHandleForTests(null);
+    }
+  });
+
+  // ------------------------------------------------------- R2-L1
+  // Driven through routeChatCompletion with a stubbed global fetch
+  // (same pattern as test-provider-failure-isolation.ts): the router
+  // is the only caller of the reserve/refund pairing, and the flag
+  // lives inside its key loop.
+  console.log('R2-L1 — the router reserve/refund pairing is single-shot:');
+  const { routeChatCompletion } = await import('../../router/index.ts');
+  const { seedConfiguredProviderModels } = await import('../modelChain.ts');
+  const GROQ_MODEL = 'openai/gpt-oss-20b';
+  const L1_UID = 'firebase-uid-test-00000000000000000005';
+
+  await check('a delivered-but-oversize reply keeps its counted use and does not park the key (no refund after success)', async () => {
+    const fakeDb = new R2FakeFirestore();
+    setUserKeyPoolsCloudHandleForTests({ db: fakeDb as never, uid: L1_UID } as never);
+    const KEY_A = `gsk_${'R'.repeat(48)}`;
+    try {
+      const seeded = await addKeysToPool(L1_UID, 'groq', [{ key: KEY_A, name: 'r2l1-a' }]);
+      assert.strictEqual(seeded.added.length, 1);
+      assert.ok((await seedConfiguredProviderModels()) > 0, 'the groq model must be seeded for the turn');
+      // The turn may attempt several groq models from the chain (each
+      // a fetch + a reserve), so the assertions are relational:
+      // every attempted send stays counted exactly once. Old code
+      // refunded each attempt and parked the key after the first.
+      let fetchCalls = 0;
+      const origFetch = globalThis.fetch;
+      globalThis.fetch = (async () => {
+        fetchCalls += 1;
+        return new Response('x'.repeat(1024 * 1024 + 64), {
+          status: 200, headers: { 'Content-Type': 'application/json' },
+        });
+      }) as typeof fetch;
+      try {
+        await assert.rejects(
+          routeChatCompletion({ model: GROQ_MODEL, messages: [{ role: 'user', content: 'hi' }], ownerKey: 'legacy', googleSub: L1_UID }),
+          (err: unknown) => err instanceof Error && /size cap/.test(err.message),
+        );
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+      assert.ok(fetchCalls >= 1, 'the stubbed provider must have been called');
+      const st = await keyState.getKeyState('groq', KEY_A, L1_UID);
+      assert.ok(st, 'the serving key must have a state entry');
+      assert.strictEqual(st.usesToday, fetchCalls, 'every delivered send stays counted — no refund after a recorded success');
+      assert.strictEqual(st.status, 'live', 'the key that just succeeded must not be parked as a failure');
+      assert.strictEqual(await keyState.providerUsesToday('groq', L1_UID), fetchCalls, 'the provider counter must count each delivered use exactly once');
+    } finally {
+      setUserKeyPoolsCloudHandleForTests(null);
+    }
+  });
+
+  await check('an abort landing after a failed-response refund refunds exactly once (counter returns to its prior level)', async () => {
+    const fakeDb = new R2FakeFirestore();
+    setUserKeyPoolsCloudHandleForTests({ db: fakeDb as never, uid: L1_UID } as never);
+    const KEY_B = `gsk_${'S'.repeat(48)}`;
+    try {
+      const seeded = await addKeysToPool(L1_UID, 'groq', [{ key: KEY_B, name: 'r2l1-b' }]);
+      assert.strictEqual(seeded.added.length, 1);
+      await seedConfiguredProviderModels();
+      // The provider counter already holds L1-a's delivered uses: the
+      // aborted turn must reserve (+1) and refund exactly once (-1).
+      // NOTE: the double refund's second call is a no-op on the bare
+      // counters (floor 0) unless another turn reserves in between,
+      // so this check pins the refund-still-happens half — a broken
+      // single-shot flag that never refunded would leave the counter
+      // one high here.
+      const countBefore = await keyState.providerUsesToday('groq', L1_UID);
+      assert.ok(countBefore >= 1, 'L1-a must have left at least one counted use');
+      const controller = new AbortController();
+      const origFetch = globalThis.fetch;
+      globalThis.fetch = (async () => {
+        // Abort as the body starts streaming — after the fetch
+        // "succeeded", before the router's refund: the non-ok branch
+        // refunds, throwIfCallerAborted throws, and the catch's abort
+        // branch must NOT refund the same reservation again.
+        const stream = new ReadableStream({
+          start(c) {
+            controller.abort();
+            c.enqueue(new TextEncoder().encode('upstream 500'));
+            c.close();
+          },
+        });
+        return new Response(stream, { status: 500, headers: { 'Content-Type': 'application/json' } });
+      }) as typeof fetch;
+      try {
+        await assert.rejects(
+          routeChatCompletion({ model: GROQ_MODEL, messages: [{ role: 'user', content: 'hi' }], ownerKey: 'legacy', googleSub: L1_UID, signal: controller.signal }),
+          (err: unknown) => err instanceof Error && err.name === 'AbortError',
+        );
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+      const st = await keyState.getKeyState('groq', KEY_B, L1_UID);
+      assert.ok(st, 'the aborted key must have a state entry');
+      assert.strictEqual(st.usesToday, 0, 'the aborted attempt must be refunded exactly once');
+      assert.strictEqual(await keyState.providerUsesToday('groq', L1_UID), countBefore, 'only L1-a\'s delivered uses must remain counted');
+    } finally {
+      setUserKeyPoolsCloudHandleForTests(null);
+    }
+  });
+
+  // ------------------------------------------------------- R2-L3
+  console.log('R2-L3 — two processes racing the first file-key generation must share one key:');
+  await check('two concurrent child processes encrypting under a fresh file key both decrypt', async () => {
+    const savedEnvKey = process.env.KEY_POOL_ENCRYPTION_KEY;
+    const savedToken = process.env.SERVER_AUTH_TOKEN;
+    delete process.env.KEY_POOL_ENCRYPTION_KEY;
+    delete process.env.SERVER_AUTH_TOKEN;
+    try {
+      // The children import the module FIRST, then wait at a start
+      // gate and encrypt together, so both see "no key file" and
+      // generate. On the old plain-write code the last writer won with
+      // a different key and the first child's ciphertext never
+      // decrypted; the 'wx' write makes the loser re-read the winner's
+      // key instead. Two rounds: the race window is milliseconds, so
+      // a single round can serialize by luck and pass on old code.
+      const childSrc = [
+        "import fs from 'node:fs/promises';",
+        "import path from 'node:path';",
+        'const dir = process.argv[2];',
+        'const modulePath = process.argv[3];',
+        'const tag = process.argv[4];',
+        'const round = process.argv[5];',
+        'const { encryptSecretString } = await import(modulePath);',
+        "await fs.writeFile(path.join(dir, `l3-ready-${round}-${tag}`), 'x');",
+        'for (let i = 0; i < 90000; i++) {',
+        "  try { await fs.access(path.join(dir, `l3-go-${round}`)); break; } catch { await new Promise((r) => setTimeout(r, 2)); }",
+        '}',
+        "const c = await encryptSecretString(`slice05-l3-${round}-${tag}`);",
+        "await fs.writeFile(path.join(dir, `l3-cipher-${round}-${tag}.txt`), c, 'utf-8');",
+        '',
+      ].join('\n');
+      const childPath = path.join(TMP_DIR, 'l3-child.mts');
+      await fs.writeFile(childPath, childSrc, 'utf-8');
+      const tsxBin = path.join(WORKTREE_ROOT, 'node_modules', '.bin', 'tsx');
+      const modulePath = path.join(WORKTREE_ROOT, 'server', 'agent', 'userKeyPools.ts');
+      const childEnv = { ...process.env, KEY_POOL_ENCRYPTION_KEY: '', SERVER_AUTH_TOKEN: '' };
+      for (const round of ['1', '2']) {
+        await fs.rm(path.join(TMP_DIR, 'data', 'key-pool-enc-key'), { force: true });
+        const runChild = (tag: string): Promise<{ stdout: string; stderr: string }> =>
+          execFileAsync(tsxBin, [childPath, TMP_DIR, modulePath, tag, round], { cwd: TMP_DIR, env: childEnv });
+        const pA = runChild('a');
+        const pB = runChild('b');
+        for (let i = 0; i < 1200; i++) {
+          try {
+            await fs.access(path.join(TMP_DIR, `l3-ready-${round}-a`));
+            await fs.access(path.join(TMP_DIR, `l3-ready-${round}-b`));
+            break;
+          } catch {
+            await sleep(5);
+          }
+        }
+        await fs.writeFile(path.join(TMP_DIR, `l3-go-${round}`), 'x');
+        // Generous exit bound: under the loaded box a tsx child can
+        // take minutes just to import the module graph (the parent
+        // run itself took ~20 min); 60 s was a timeout, not a failure.
+        await Promise.race([
+          Promise.all([pA, pB]),
+          sleep(300000).then(() => { throw new Error(`L3 child processes did not exit (round ${round})`); }),
+        ]);
+        const cA = await fs.readFile(path.join(TMP_DIR, `l3-cipher-${round}-a.txt`), 'utf-8');
+        const cB = await fs.readFile(path.join(TMP_DIR, `l3-cipher-${round}-b.txt`), 'utf-8');
+        assert.strictEqual(await decryptSecretString(cA), `slice05-l3-${round}-a`, `round ${round}: first child ciphertext must decrypt`);
+        assert.strictEqual(await decryptSecretString(cB), `slice05-l3-${round}-b`, `round ${round}: second child ciphertext must decrypt under the same file key`);
+      }
+    } finally {
+      if (savedEnvKey !== undefined) process.env.KEY_POOL_ENCRYPTION_KEY = savedEnvKey;
+      else delete process.env.KEY_POOL_ENCRYPTION_KEY;
+      if (savedToken !== undefined) process.env.SERVER_AUTH_TOKEN = savedToken;
+      else delete process.env.SERVER_AUTH_TOKEN;
+    }
+  });
 } finally {
   setFirestoreReadTimeoutMsForTests(null);
+  setFirestoreTransactionTimeoutMsForTests(null);
 }
 
 // ---------------------------------------------------------------- summary

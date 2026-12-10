@@ -71,6 +71,14 @@ const SECRET_BASENAME_PREFIXES = [
   // (created by getOrCreateFileKey in userKeyPools.ts when the key
   // file is corrupt) — the same variant pattern as .server-auth-token.
   'key-pool-enc-key',
+  // R2-P1-S05-L2: the fingerprint store's backups — data/key-state.json
+  // holds the full SHA-256 fingerprint of every key value plus per-key
+  // diagnostics. The live file is already denied via DATA_STORE_REL_PATHS
+  // (server.ts) and SECRET_REL_PATHS (geminiService.ts), but its
+  // .corrupt-<ts> backups (keyState.ts, corrupt-JSON load) and
+  // .tmp-<pid> files (writeKeyStateAtomic) escaped every deny check.
+  // The prefix covers them basename-wide, like the other stores.
+  'key-state.json',
 ];
 
 /** True when `name` (a basename, or a path whose basename is used) is a secret store. */

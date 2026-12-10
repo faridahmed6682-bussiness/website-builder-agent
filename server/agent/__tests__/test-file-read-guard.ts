@@ -46,6 +46,16 @@ const FORBIDDEN = [
   'key-pool-enc-key',
   'data/key-pool-enc-key.corrupt-1796000000000',
   'projects/session_123/key-pool-enc-key',
+  // R2-P1-S05-L2: the fingerprint store (data/key-state.json) holds the
+  // full SHA-256 fingerprint of every key value plus per-key
+  // diagnostics — denied by basename wherever it sits, including its
+  // .corrupt-<ts> backups and .tmp-<pid> write files, which previously
+  // escaped every deny check (the live file alone was covered).
+  'data/key-state.json',
+  'key-state.json',
+  'data/key-state.json.corrupt-1796000000000',
+  'data/key-state.json.tmp-12345',
+  'projects/session_123/key-state.json',
 ];
 
 for (const p of FORBIDDEN) {

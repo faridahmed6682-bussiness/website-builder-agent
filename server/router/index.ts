@@ -840,6 +840,24 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
         lastErr = new Error(`Daily budget reached for ${provider} — resets midnight Pacific.`);
         continue;
       }
+      // R2-P1-S05-L1: the reserve/refund pairing is single-shot per
+      // attempt — the store cannot tell a legitimate refund from a
+      // duplicate (refundDailyUse is a blind decrement), and this loop
+      // used to refund the same reservation twice: the non-ok branch
+      // below refunds, then throwIfCallerAborted throws, and the
+      // catch's abort branch refunded again. The flag is cleared
+      // SYNCHRONOUSLY before the refund await, mirroring voiceLive's
+      // leasedKeyReserved guard. successRecorded marks a send whose
+      // use was genuinely consumed (recorded before the body read) —
+      // a body that then proves unreadable (oversize cap) must not
+      // refund the use nor park the key that just succeeded.
+      let refunded = false;
+      let successRecorded = false;
+      const refundReservationOnce = (): Promise<void> => {
+        if (refunded) return Promise.resolve();
+        refunded = true;
+        return refundDailyUseSafe(provider, key.key, key.googleSub ?? undefined);
+      };
       const hasMoreFallback = keyIdx + 1 < orderedKeys.length || modelIdx + 1 < ordered.length;
       const attemptTimeoutMs =
         hasMoreFallback && req.perAttemptTimeoutMs && req.perAttemptTimeoutMs > 0
@@ -850,6 +868,7 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
         if (res.ok) {
           recordModelSuccess(model);
           await recordRouterKeySuccess(key.id, { alreadyReserved: true }, key.googleSub ?? req.googleSub ?? undefined, key.key);
+          successRecorded = true;
           // Phase 7 (byKey): attribute the turn to the serving key — its
           // 12-char fingerprint prefix only, never the key value.
           const keyPrefix = fingerprintPrefix(keyFingerprint(key.key));
@@ -882,7 +901,12 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
             response: meterStreamUsage(model, req, res, keyPrefix, (message) => {
               recordModelFailure(model, undefined, null, message);
               void recordRouterKeyFailure(key.id, undefined, null, message, key.googleSub ?? req.googleSub ?? undefined, key.key).catch(() => {});
-              void refundDailyUseSafe(provider, key.key, key.googleSub ?? undefined);
+              // R2-P1-S05-L1: single-shot — the mid-stream death is the
+              // one refund for this attempt (the success recorded at
+              // headers is provisional for streams, so this path still
+              // refunds; the catch's successRecorded skip does not
+              // apply here).
+              void refundReservationOnce();
             }),
             model,
             provider,
@@ -894,7 +918,7 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
         const retryAfter = res.headers.get('retry-after');
         recordModelFailure(model, res.status, retryAfter, errText);
         await recordRouterKeyFailure(key.id, res.status, retryAfter, errText, key.googleSub ?? req.googleSub ?? undefined, key.key);
-        await refundDailyUseSafe(provider, key.key, key.googleSub ?? undefined);
+        await refundReservationOnce();
         // R5 M1: errText is the unparsed upstream body — a provider 5xx
         // echoing the key would ride verbatim into the thrown error and
         // out through the /v1 mount catch below. Scrub at the throw
@@ -914,9 +938,12 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
         // ERR-L2: a caller abort is not a provider failure — stop the
         // failover loop at once (every remaining key would abort
         // instantly anyway) instead of recording a 408 against each
-        // of them. The reservation is still refunded below.
+        // of them. The reservation is still refunded below — once
+        // (R2-P1-S05-L1): the non-ok branch above may already have
+        // refunded it before the abort surfaced, and a send already
+        // recorded as a success is never refunded at all.
         if (req.signal?.aborted) {
-          await refundDailyUseSafe(provider, key.key, key.googleSub ?? undefined);
+          if (!successRecorded) await refundReservationOnce();
           throw err;
         }
         // AbortSignal.timeout aborts with a TimeoutError, not an
@@ -925,8 +952,10 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
         const errMsg = err instanceof Error ? err.message : '';
         const isTimeout = errName === 'AbortError' || errName === 'TimeoutError';
         recordModelFailure(model, isTimeout ? 408 : undefined, null, errMsg);
-        await recordRouterKeyFailure(key.id, isTimeout ? 408 : undefined, null, errMsg, key.googleSub ?? req.googleSub ?? undefined, key.key);
-        await refundDailyUseSafe(provider, key.key, key.googleSub ?? undefined);
+        if (!successRecorded) {
+          await recordRouterKeyFailure(key.id, isTimeout ? 408 : undefined, null, errMsg, key.googleSub ?? req.googleSub ?? undefined, key.key);
+          await refundReservationOnce();
+        }
         lastErr = err instanceof Error ? err : new Error(String(err));
       }
     }

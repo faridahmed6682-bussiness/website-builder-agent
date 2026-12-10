@@ -230,6 +230,51 @@ function keyPoolReadFailedError(): Error {
   return e;
 }
 
+/** R2-P1-S05-M1: code carried when a pool doc EXISTS but fails
+ * validation (or belongs to another owner). That is NOT an empty pool:
+ * the old code built a fresh `{ keys: [] }` doc over it and the next
+ * write silently destroyed every stored key (up to 50 per provider).
+ * Callers must surface this honestly — never as "no keys", never by
+ * overwriting. Recovery is deleting the corrupt doc (Firebase console)
+ * and re-adding the keys; there is no in-app reset. */
+export const KEY_POOL_DOC_INVALID_CODE = 'KEY_POOL_DOC_INVALID';
+
+export function isKeyPoolDocInvalid(err: unknown): boolean {
+  return !!err && typeof err === 'object' && (err as { code?: unknown }).code === KEY_POOL_DOC_INVALID_CODE;
+}
+
+function keyPoolDocInvalidError(): Error {
+  const e = new Error('Key pool data is unreadable — refusing to overwrite it. Delete the corrupt pool doc and re-add your keys.');
+  (e as { code?: string }).code = KEY_POOL_DOC_INVALID_CODE;
+  return e;
+}
+
+/** Log a present-but-invalid pool doc distinctly (provider + reason
+ * only — never doc contents, never key material): the Keys tab shows
+ * an empty pool for these docs, so without this line the corruption
+ * is invisible in Render logs until a write is refused. */
+function logInvalidPoolDoc(provider: UserKeyProvider, reason: 'invalid-shape' | 'wrong-owner'): void {
+  console.error('[user-key-pools] pool doc present but unreadable', JSON.stringify({ provider, reason }));
+}
+
+/** R2-P1-S05-M1: classify a stored pool-doc snapshot for a WRITE:
+ * null when absent (a fresh doc may be created), the doc when valid
+ * and owned by the caller, otherwise THROW the coded invalid-doc
+ * error — never a silent null, which is what let the caller build a
+ * fresh empty-keys doc over the real one. */
+function poolDocForWrite(data: unknown, uid: string, provider: UserKeyProvider): UserKeyPoolDoc | null {
+  if (data === null || data === undefined) return null;
+  if (!isPoolDoc(data)) {
+    logInvalidPoolDoc(provider, 'invalid-shape');
+    throw keyPoolDocInvalidError();
+  }
+  if (data.ownerUid !== uid) {
+    logInvalidPoolDoc(provider, 'wrong-owner');
+    throw keyPoolDocInvalidError();
+  }
+  return data;
+}
+
 /** Delays between pool-read attempts: initial try, then 150 ms, 300 ms
  * — exactly 3 attempts total. Transient Firestore failures on the first
  * read after boot are the usual case (2026-12-06 live incident: the
@@ -254,6 +299,24 @@ let firestoreReadTimeoutMsOverride: number | null = null;
  * sets it; tests must reset it to null when done. */
 export function setFirestoreReadTimeoutMsForTests(ms: number | null): void {
   firestoreReadTimeoutMsOverride = ms;
+}
+
+/** R2-P1-S05-M2: a transaction is a read + a write + the SDK's own
+ * retries with backoff on contention — NOT a single doc read. Racing
+ * the whole transaction against the 2500 ms single-read bound made a
+ * contended transaction report failure for a write that still
+ * committed (an add then retries into "already in the pool"; a
+ * delete/disable is believed not to have happened). Transactions get
+ * their own 10 s bound, covering SDK retries; single reads/writes
+ * keep the 2500 ms bound. */
+export const FIRESTORE_TRANSACTION_TIMEOUT_MS = 10000;
+
+let firestoreTransactionTimeoutMsOverride: number | null = null;
+/** Test-only override for FIRESTORE_TRANSACTION_TIMEOUT_MS (same pattern
+ * as setFirestoreReadTimeoutMsForTests). Production never sets it;
+ * tests must reset it to null when done. */
+export function setFirestoreTransactionTimeoutMsForTests(ms: number | null): void {
+  firestoreTransactionTimeoutMsOverride = ms;
 }
 
 /** Race a Firestore read promise against a REJECTING timeout (same
@@ -345,7 +408,9 @@ async function readExistingFileKey(): Promise<Buffer | null> {
  * winning and keys encrypted under the loser's key becoming
  * undecryptable. The generation runs once, behind this promise; the
  * ref is cleared when it settles so a later call re-reads the file
- * (a rotated-away key is never served from a stale cache). */
+ * (a rotated-away key is never served from a stale cache). Cross-
+ * process exclusion is the 'wx' write in generateFileKey (R2 L3) —
+ * this promise only covers callers in THIS process. */
 let fileKeyGeneration: Promise<Buffer> | null = null;
 
 async function getOrCreateFileKey(): Promise<Buffer> {
@@ -379,7 +444,24 @@ async function generateFileKey(): Promise<Buffer> {
     // No key file at all — generate one below.
   }
   const generated = crypto.randomBytes(32);
-  await fs.writeFile(KEY_FILE, generated.toString('hex'), { mode: 0o600 });
+  // R2-P1-S05-L3: exclusive create — the in-process shared promise
+  // (L4) cannot exclude a SECOND PROCESS sharing the data dir, and
+  // the last writer used to win with a different key (keys encrypted
+  // under the loser's key became undecryptable, surfacing only later
+  // via the allUndecryptable report). 'wx' fails with EEXIST when
+  // another process created the file first; re-read and use the
+  // winner's key instead of overwriting it. A file that exists but
+  // still does not parse after the race is not ours to replace — the
+  // error propagates instead of silently destroying its key.
+  try {
+    await fs.writeFile(KEY_FILE, generated.toString('hex'), { mode: 0o600, flag: 'wx' });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'EEXIST') {
+      const raced = await readExistingFileKey();
+      if (raced) return raced;
+    }
+    throw err;
+  }
   return generated;
 }
 
@@ -544,8 +626,18 @@ export async function readPool(uid: string | null | undefined, provider: UserKey
       const snap = await getWithReadTimeout(poolDocRef(handle.db, handle.uid, provider).get());
       if (!snap.exists) return null;
       const data: unknown = snap.data();
-      if (!isPoolDoc(data)) return null;
-      if (data.ownerUid !== clean) return null;
+      if (!isPoolDoc(data)) {
+        // R2-P1-S05-M1: an invalid doc reads as "no keys" (unchanged)
+        // but must not be silent — log distinctly so the corruption is
+        // visible in Render logs instead of surfacing only as an empty
+        // Keys tab (writes refuse to overwrite it — see poolDocForWrite).
+        logInvalidPoolDoc(provider, 'invalid-shape');
+        return null;
+      }
+      if (data.ownerUid !== clean) {
+        logInvalidPoolDoc(provider, 'wrong-owner');
+        return null;
+      }
       return data;
     } catch (err) {
       lastErr = err;
@@ -582,14 +674,20 @@ async function writePool(uid: string, provider: UserKeyProvider, doc: UserKeyPoo
  * full) is NOT retried by the SDK and propagates unchanged.
  *
  * Test doubles without runTransaction fall back to the plain
- * read-modify-write (readPool + writePool) — the same behaviour as
+ * read-modify-write (raw read + writePool) — the same behaviour as
  * before, for fakes only.
  *
- * The whole transaction is raced against the read timeout (L3): a
- * hung Firestore must fail bounded instead of hanging the API
- * request. A timeout rejection does not cancel an in-flight commit —
- * for these idempotent mutations a late commit is benign (a retried
- * add dedupes by key id, a retried delete is a no-op). */
+ * R2-P1-S05-M2: the whole transaction is raced against the
+ * TRANSACTION timeout (10 s), not the 2500 ms single-read bound — a
+ * contended transaction retries inside the SDK, and a timeout
+ * rejection does not cancel an in-flight commit, so the short bound
+ * reported failure for writes that still landed. A timeout rejection
+ * here still does not cancel the commit; the 10 s bound covers the
+ * SDK's retries, it does not eliminate the race.
+ *
+ * R2-P1-S05-M1: a present-but-invalid (or wrong-owner) doc is a coded
+ * KEY_POOL_DOC_INVALID throw out of mutatePool, never a null the
+ * mutate callback would rebuild as an empty pool over the real keys. */
 async function mutatePool(
   uid: string,
   provider: UserKeyProvider,
@@ -603,15 +701,22 @@ async function mutatePool(
       handle.db.runTransaction(async (tx: Transaction) => {
         const snap = await tx.get(ref);
         const data: unknown = snap.exists ? snap.data() : null;
-        const doc = isPoolDoc(data) && data.ownerUid === uid ? data : null;
+        const doc = poolDocForWrite(data, uid, provider);
         const next = mutate(doc);
         if (!next) return false;
         tx.set(ref, { ...next, ownerUid: uid, provider, schemaVersion: 1, updatedAtMs: Date.now() }, { merge: true });
         return true;
       }),
+      firestoreTransactionTimeoutMsOverride ?? FIRESTORE_TRANSACTION_TIMEOUT_MS,
     );
   }
-  const doc = await readPool(uid, provider);
+  // No runTransaction on the handle (test doubles only): plain
+  // read-modify-write against a raw snapshot, classified the same way
+  // — readPool cannot tell "absent" from "invalid", so it cannot serve
+  // this path. No retry loop here; the fallback is fakes only.
+  const snap = await getWithReadTimeout(ref.get());
+  const data: unknown = snap.exists ? snap.data() : null;
+  const doc = poolDocForWrite(data, uid, provider);
   const next = mutate(doc);
   if (!next) return false;
   await writePool(uid, provider, next);
