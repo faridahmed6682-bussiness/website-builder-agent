@@ -222,7 +222,7 @@ await check('N4: decideIntent threads ownerKey to the fast-model classifier', as
   // itself stays ownerKey-scoped (classifyWithDecision has no uid param
   // — decideWithGemini reads ownerKey-scoped stores only).
   assert.ok(src.includes('return classifyWithFastModel(prompt, ownerKey, googleSub)'), 'decideIntent must forward ownerKey to classifyWithFastModel');
-  assert.ok(src.includes('classifyWithDecision(prompt, ownerKey)'), 'classifyWithFastModel must forward ownerKey to the Decision call');
+  assert.ok(src.includes('classifyWithDecision(prompt, ownerKey, googleSub)'), 'classifyWithFastModel must forward ownerKey to the Decision call');
   const orch = await fs.readFile(path.join(REPO_ROOT, 'server', 'agent', 'apiOrchestrator.ts'), 'utf-8');
   assert.ok(orch.includes('decideIntent(initialLastMessage, history, midTaskState, turnOwnerKey, turnGoogleSub)'), 'the chat-turn path must pass the caller’s owner key');
 });
