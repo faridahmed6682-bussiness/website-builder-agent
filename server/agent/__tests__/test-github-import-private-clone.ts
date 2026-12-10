@@ -63,7 +63,10 @@ process.chdir(tmpRoot);
 // Serves GET /api/github/installations + POST /api/github/installation-token
 // on 127.0.0.1. `workerMode` switches the behaviour per check:
 //   'ok'               — one installation matching the repo owner; mint OK
-//   'single-other'     — exactly one installation, unrelated login; mint OK
+//   'single-other'     — exactly one installation, unrelated login;
+//                         resolution must REFUSE it (audit finding 3:
+//                         a known login that mismatches is someone
+//                         else's installation, never a fallback)
 //   'no-installations' — empty installations list (mint never reached)
 //   'mint-503'         — installation matches, mint endpoint 503s
 type WorkerMode = 'ok' | 'single-other' | 'no-installations' | 'mint-503';
@@ -144,6 +147,24 @@ const WORKER_URL = `http://127.0.0.1:${String(workerPort)}`;
 //   git-fail-authed-only — fail with "Authentication failed" ONLY when
 //                         a credential was sent; a bare clone succeeds
 //                         (dead-credential + public repo)
+//   git-fail-dead-only  — fail with "Authentication failed" ONLY when
+//                         the header carries the DEAD stored token; a
+//                         minted-token clone succeeds (audit 8a:
+//                         stored-dead → mint OK → minted clone wins)
+//   git-fail-network    — fail with a NON-auth error (unresolvable
+//                         host, echoing the clone URL in $4); must
+//                         never be retried (audit 8b)
+//   git-fail-non-auth-raw-echo — fail with a NON-auth error that ECHOES
+//                         the last Authorization header DECODED
+//                         (raw `x-access-token:<token>`), so the scrub
+//                         backstop must remove the RAW token, not only
+//                         its base64 form (audit 8c)
+//   git-fail-notfound-authed-only — fail with GitHub's valid-
+//                         credential-no-access shape (`remote:
+//                         Repository not found.` / `fatal: repository
+//                         '...' not found`) ONLY when a credential was
+//                         sent; a bare clone succeeds (audit 1: the
+//                         404 shape is an auth failure too)
 const fakeBin = path.join(tmpRoot, 'bin');
 fs.mkdirSync(fakeBin, { recursive: true });
 fs.writeFileSync(
@@ -169,6 +190,30 @@ fs.writeFileSync(
     '      exit 128',
     '    fi',
     '  fi',
+    `  if [ -f "${tmpRoot}/git-fail-dead-only" ]; then`,
+    `    if [ "$GIT_CONFIG_VALUE_0" = "Authorization: Basic ${DEAD_B64}" ]; then`,
+    `      echo "fatal: Authentication failed for 'https://github.com/${OWNER}/shaadi-mubarak.git'" >&2`,
+    '      exit 128',
+    '    fi',
+    '  fi',
+    `  if [ -f "${tmpRoot}/git-fail-network" ]; then`,
+    `    echo "fatal: unable to access '$4': Could not resolve host: github.com" >&2`,
+    '    exit 128',
+    '  fi',
+    `  if [ -f "${tmpRoot}/git-fail-non-auth-raw-echo" ]; then`,
+    `    hdr=$(cat "${tmpRoot}/git-last-header.txt" 2>/dev/null)`,
+    `    b64=$(printf '%s' "$hdr" | sed 's/^Authorization: Basic //')`,
+    `    raw=$(printf '%s' "$b64" | base64 -d 2>/dev/null)`,
+    `    echo "fatal: unable to access 'https://github.com/${OWNER}/shaadi-mubarak.git/': Could not resolve host: github.com (leaked credential: $raw)" >&2`,
+    '    exit 128',
+    '  fi',
+    `  if [ -f "${tmpRoot}/git-fail-notfound-authed-only" ]; then`,
+    `    if [ -n "$GIT_CONFIG_VALUE_0" ]; then`,
+    '      echo "remote: Repository not found." >&2',
+    `      echo "fatal: repository 'https://github.com/${OWNER}/shaadi-mubarak.git' not found" >&2`,
+    '      exit 128',
+    '    fi',
+    '  fi',
     '  mkdir -p "$dest/src"',
     '  printf "<!doctype html><html><body>shaadi mubarak</body></html>\\n" > "$dest/index.html"',
     '  printf "export default function App() { return null; }\\n" > "$dest/src/App.tsx"',
@@ -191,6 +236,7 @@ setSessionOwnersMirrorForTests(null);
 
 const { executeServerTool } = await import('../geminiService.ts');
 const { storeGitHubToken, getGitHubTokenWithError, getGitHubToken } = await import('../githubAuth.ts');
+const { resolveGitHubAppInstallationId } = await import('../githubAppToken.ts');
 
 const failures: string[] = [];
 let checks = 0;
@@ -217,7 +263,7 @@ function readGitAttempts(): string[] {
 }
 
 function clearGitControl(): void {
-  for (const f of ['git-fail-auth', 'git-fail-auth-echo', 'git-fail-authed-only', 'git-env.txt', 'git-attempts.log', 'git-last-header.txt']) {
+  for (const f of ['git-fail-auth', 'git-fail-auth-echo', 'git-fail-authed-only', 'git-fail-dead-only', 'git-fail-network', 'git-fail-non-auth-raw-echo', 'git-fail-notfound-authed-only', 'git-env.txt', 'git-attempts.log', 'git-last-header.txt']) {
     try { fs.unlinkSync(path.join(tmpRoot, f)); } catch { /* absent: fine */ }
   }
 }
@@ -244,12 +290,21 @@ function restoreFetch(): void {
   globalThis.fetch = realFetch;
 }
 
-async function doImport(): Promise<Record<string, unknown>> {
+async function doImport(pairingId: string = PAIRING_X): Promise<Record<string, unknown>> {
   return (await executeServerTool(
     'github_import',
     { repoUrl: REPO_URL },
     undefined,
-    { sessionId: 'turn-session-priv', pairingId: PAIRING_X },
+    { sessionId: 'turn-session-priv', pairingId },
+  )) as Record<string, unknown>;
+}
+
+async function doImportUrl(repoUrl: string, pairingId: string = PAIRING_X): Promise<Record<string, unknown>> {
+  return (await executeServerTool(
+    'github_import',
+    { repoUrl },
+    undefined,
+    { sessionId: 'turn-session-priv', pairingId },
   )) as Record<string, unknown>;
 }
 
@@ -303,17 +358,37 @@ try {
     }
   });
 
-  // Resolution (2b): exactly one recorded installation is used even when
-  // its account login does not match the owner.
-  await check('a single recorded installation is used when its login does not match the owner', async () => {
+  // Resolution (2b, audit finding 3): exactly one recorded
+  // installation whose account login is KNOWN but does not match the
+  // owner is NOT used — it belongs to someone else. Resolution refuses,
+  // naming the recorded login and asking for
+  // GITHUB_APP_INSTALLATION_ID, and the import never mints for it:
+  // with the clone failing too, the failure is the clear private-repo
+  // error, never the raw git prompt failure.
+  await check('a single recorded installation with a mismatching login is refused, never used', async () => {
     useWorker();
     workerMode = 'single-other';
+    delete process.env.GITHUB_APP_INSTALLATION_ID;
+    let refusedMsg = '';
+    try {
+      await resolveGitHubAppInstallationId(OWNER);
+    } catch (err: unknown) {
+      refusedMsg = err instanceof Error ? err.message : String(err);
+    }
+    assert.ok(refusedMsg.includes('someone-else'), `resolution must name the recorded login, got: ${refusedMsg}`);
+    assert.ok(refusedMsg.includes('GITHUB_APP_INSTALLATION_ID'), `resolution must ask for GITHUB_APP_INSTALLATION_ID, got: ${refusedMsg}`);
     mintCalls = 0;
+    lastMintInstallationId = null;
     clearGitControl();
+    fs.writeFileSync(path.join(tmpRoot, 'git-fail-auth'), '', 'utf-8');
     const res = await doImport();
-    assert.strictEqual(res.success, true, `expected import success, got ${JSON.stringify(res)}`);
-    assert.strictEqual(lastMintInstallationId, 999001, `mint must target the only installation, got ${String(lastMintInstallationId)}`);
-    assert.ok(readGitEnv().includes(`VALUE0=Authorization: Basic ${MINTED_B64}`), 'fake git must see the minted token header');
+    assert.strictEqual(mintCalls, 0, 'the mint endpoint must never be called for the wrong owner\'s installation');
+    assert.strictEqual(lastMintInstallationId, null, 'no mint must target installation 999001');
+    assert.strictEqual(res.success, undefined, `expected import failure, got ${JSON.stringify(res)}`);
+    const err = String(res.error || '');
+    assert.ok(!err.includes('could not read Username'), `error must never surface the raw git prompt failure, got: ${err}`);
+    assert.ok(err.toLowerCase().includes('private'), `error must say the repo looks private or does not exist, got: ${err}`);
+    assert.ok(err.includes('Connect GitHub'), `error must tell the user to connect GitHub, got: ${err}`);
   });
 
   // (b1) No installation recorded: the live git prompt failure becomes a
@@ -328,6 +403,7 @@ try {
     const err = String(res.error || '');
     assert.ok(!err.includes('could not read Username'), `error must never surface the raw git prompt failure, got: ${err}`);
     assert.ok(err.toLowerCase().includes('private'), `error must say the repo looks private, got: ${err}`);
+    assert.ok(err.includes('does not exist'), `error must say the repo may not exist either (a nonexistent repo fails identically), got: ${err}`);
     assert.ok(err.includes('Connect GitHub'), `error must tell the user to connect GitHub, got: ${err}`);
     assert.ok(err.includes('GitHub App'), `error must mention the GitHub App install, got: ${err}`);
   });
@@ -444,6 +520,127 @@ try {
       restoreFetch();
       delete process.env.GITHUB_TOKEN;
     }
+  });
+
+  // Audit finding 8(a) — stored-dead → mint OK → minted clone
+  // succeeds. The clone carrying the dead stored token fails with an
+  // auth error; the retry mints an installation token and the minted
+  // clone succeeds, so the import returns success with NO "without
+  // credentials" note (the bare retry was never needed).
+  await check('audit-8(a) stored-dead token + mint OK: minted clone succeeds, exactly 2 attempts', async () => {
+    stubGitHubApi(200, { login: OWNER, id: 276883834, avatar_url: 'https://avatars.githubusercontent.com/u/276883834?v=4' });
+    try {
+      await storeGitHubToken(DEAD_TOKEN, 'pat', PAIRING_X);
+    } finally {
+      restoreFetch();
+    }
+    useWorker();
+    workerMode = 'ok';
+    mintCalls = 0;
+    clearGitControl();
+    fs.writeFileSync(path.join(tmpRoot, 'git-fail-dead-only'), '', 'utf-8');
+    const res = await doImport();
+    assert.strictEqual(res.success, true, `expected import success via the minted token, got ${JSON.stringify(res)}`);
+    assert.strictEqual(mintCalls, 1, 'the worker mint endpoint must be called exactly once');
+    assert.strictEqual(lastMintInstallationId, INSTALLATION_ID, `mint must target the owner-matching installation, got ${String(lastMintInstallationId)}`);
+    const msg = String(res.message || '');
+    assert.ok(!msg.includes('without credentials'), `success message must NOT carry the bare-retry note, got: ${msg}`);
+    assert.ok(!msg.includes(DEAD_TOKEN) && !msg.includes(MINTED_TOKEN), `success message must never contain a token, got: ${msg}`);
+    const attempts = readGitAttempts();
+    assert.strictEqual(attempts.length, 2, `expected exactly 2 clone attempts (dead token, then minted), got: ${JSON.stringify(attempts)}`);
+    assert.ok(attempts[0].includes(`Authorization: Basic ${DEAD_B64}`), `first attempt must carry the dead stored token, got: ${String(attempts[0])}`);
+    assert.ok(attempts[1].includes(`Authorization: Basic ${MINTED_B64}`), `second attempt must carry the minted token, got: ${String(attempts[1])}`);
+    assert.ok(readGitEnv().includes(`VALUE0=Authorization: Basic ${MINTED_B64}`), 'fake git must see the minted token header on the winning attempt');
+  });
+
+  // Audit finding 8(b) — a NON-auth clone failure is NOT retried:
+  // exactly 1 attempt, and the raw failure (not the private-repo
+  // error) is returned.
+  await check('audit-8(b) non-auth clone failure is not retried: exactly 1 attempt, raw error surfaced', async () => {
+    noWorker();
+    clearGitControl();
+    fs.writeFileSync(path.join(tmpRoot, 'git-fail-network'), '', 'utf-8');
+    const res = await doImport();
+    assert.strictEqual(res.success, undefined, `expected import failure, got ${JSON.stringify(res)}`);
+    const err = String(res.error || '');
+    assert.ok(err.includes('Could not resolve host'), `error must surface the raw network failure, got: ${err}`);
+    assert.ok(!err.toLowerCase().includes('private'), `a network failure must never be reported as a private repo, got: ${err}`);
+    const attempts = readGitAttempts();
+    assert.strictEqual(attempts.length, 1, `a non-auth failure must not be retried, got ${String(attempts.length)} attempt(s): ${JSON.stringify(attempts)}`);
+  });
+
+  // Audit finding 1 (anchoring) — a `401`/`403` inside a repo or owner
+  // name in an otherwise non-auth error must NOT be misclassified as
+  // an auth failure: the clone of `repo401` failing with a network
+  // error is still exactly 1 attempt, never the retry chain.
+  await check('audit-1(b2) 401 inside a repo name in a non-auth error is not misclassified as auth', async () => {
+    noWorker();
+    clearGitControl();
+    fs.writeFileSync(path.join(tmpRoot, 'git-fail-network'), '', 'utf-8');
+    const res = await doImportUrl('faridahmed6682-bussiness/repo401');
+    assert.strictEqual(res.success, undefined, `expected import failure, got ${JSON.stringify(res)}`);
+    const err = String(res.error || '');
+    assert.ok(err.includes('repo401'), `error must carry the failing repo URL, got: ${err}`);
+    assert.ok(err.includes('Could not resolve host'), `error must surface the raw network failure, got: ${err}`);
+    assert.ok(!err.toLowerCase().includes('private'), `a network failure must never be reported as a private repo, got: ${err}`);
+    const attempts = readGitAttempts();
+    assert.strictEqual(attempts.length, 1, `the 401 in the repo name must not trigger the auth retry chain, got ${String(attempts.length)} attempt(s)`);
+  });
+
+  // Audit finding 8(c) — the scrub backstop must remove the RAW token
+  // from error text, not only its base64 form. The fake git fails with
+  // a NON-auth error that echoes the last Authorization header DECODED
+  // (`x-access-token:<raw token>`), so the returned error embeds the
+  // scrubbed text (unlike the private-repo error, which never embeds
+  // git output). Two sub-cases: a fresh pairing with no stored token
+  // (minted token echoed) and the dead-stored-token pairing (dead
+  // token echoed).
+  await check('audit-8(c) raw token in error text is scrubbed, not only its base64 form', async () => {
+    const PAIRING_FRESH = 'b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7';
+    useWorker();
+    workerMode = 'ok';
+    clearGitControl();
+    fs.writeFileSync(path.join(tmpRoot, 'git-fail-non-auth-raw-echo'), '', 'utf-8');
+    const resMinted = await doImport(PAIRING_FRESH);
+    assert.strictEqual(resMinted.success, undefined, `expected import failure, got ${JSON.stringify(resMinted)}`);
+    const errMinted = String(resMinted.error || '');
+    assert.ok(errMinted.includes('Could not resolve host'), `error must surface the raw network failure, got: ${errMinted}`);
+    assert.ok(!errMinted.includes(MINTED_TOKEN), `error must never contain the minted token RAW, got: ${errMinted}`);
+    assert.ok(!errMinted.includes(MINTED_B64), `error must never contain the minted token base64, got: ${errMinted}`);
+    assert.ok(errMinted.includes('[REDACTED]'), `error must show the scrubbed token as [REDACTED], got: ${errMinted}`);
+    assert.strictEqual(readGitAttempts().length, 1, 'a non-auth failure must not be retried even when it leaks a credential');
+
+    clearGitControl();
+    fs.writeFileSync(path.join(tmpRoot, 'git-fail-non-auth-raw-echo'), '', 'utf-8');
+    const resDead = await doImport();
+    assert.strictEqual(resDead.success, undefined, `expected import failure, got ${JSON.stringify(resDead)}`);
+    const errDead = String(resDead.error || '');
+    assert.ok(errDead.includes('Could not resolve host'), `error must surface the raw network failure, got: ${errDead}`);
+    assert.ok(!errDead.includes(DEAD_TOKEN), `error must never contain the dead stored token RAW, got: ${errDead}`);
+    assert.ok(!errDead.includes(DEAD_B64), `error must never contain the dead stored token base64, got: ${errDead}`);
+    assert.ok(errDead.includes('[REDACTED]'), `error must show the scrubbed token as [REDACTED], got: ${errDead}`);
+    assert.strictEqual(readGitAttempts().length, 1, 'a non-auth failure must not be retried even when it leaks a credential');
+  });
+
+  // Audit finding 1 — GitHub's valid-credential-no-access shape
+  // (`remote: Repository not found.` / `fatal: repository '...' not
+  // found`) is an auth failure too: the authed attempt fails, the mint
+  // finds no installation, the bare retry succeeds, and the import
+  // returns success WITH the "without credentials" note.
+  await check('audit-1 repository-not-found shape is treated as auth failure: bare retry succeeds', async () => {
+    useWorker();
+    workerMode = 'no-installations';
+    clearGitControl();
+    fs.writeFileSync(path.join(tmpRoot, 'git-fail-notfound-authed-only'), '', 'utf-8');
+    const res = await doImport();
+    assert.strictEqual(res.success, true, `expected import success via bare retry, got ${JSON.stringify(res)}`);
+    const msg = String(res.message || '');
+    assert.ok(msg.includes('without credentials'), `success message must note the credential was rejected, got: ${msg}`);
+    assert.ok(!msg.includes(DEAD_TOKEN), `success message must never contain the dead token, got: ${msg}`);
+    const attempts = readGitAttempts();
+    assert.strictEqual(attempts.length, 2, `expected exactly 2 clone attempts (dead token, then bare), got: ${JSON.stringify(attempts)}`);
+    assert.ok(attempts[0].includes(`Authorization: Basic ${DEAD_B64}`), `first attempt must carry the dead stored token, got: ${String(attempts[0])}`);
+    assert.strictEqual(attempts[1], 'VALUE0=', `second attempt must be bare (no Authorization header), got: ${String(attempts[1])}`);
   });
 } finally {
   process.env.PATH = origPath;

@@ -15,6 +15,13 @@
 // mint functions throw errors that name the failure, not the token.
 // Callers must still scrub the minted token out of any downstream
 // error text (same S19 F2 backstop as the stored token).
+//
+// Minting is intentionally NOT per-pairing-gated: the minted token is
+// scoped to the owner's GitHub App installations (the repos the Nexus
+// Agent App is installed on), not to any one browser pairing — any
+// pairing that can name the owner gets a token for that owner's
+// installation. The pairing boundary lives in the stored-token path
+// (resolveGitHubToken), not here.
 import { getWorkerConfig, workerFetchWithFallback } from './browserWorker.ts';
 
 /** Per-call budget for the worker round-trips (list + mint). */
@@ -68,16 +75,21 @@ function parseInstallations(body: unknown): InstallationRecord[] {
 }
 
 /** Resolve the GitHub App installation id for a repo owner.
- * (1) `GITHUB_APP_INSTALLATION_ID` env when set; (2) the worker's
- * recorded installations — the one whose account login matches the
- * owner (case-insensitive), or the only one when exactly one exists;
- * (3) otherwise a clear error. An empty installations list does NOT
- * mean nothing is installed — the worker records installations from
- * webhook events only, and its state file is ephemeral — so the error
- * says to check the install / set the env id instead of claiming
- * the App is absent. */
+ * (1) `GITHUB_APP_INSTALLATION_ID` env when set (digits only — a
+ * bare parseInt would silently accept `184892800abc` as 184892800);
+ * (2) the worker's recorded installations — the one whose account
+ * login matches the owner (case-insensitive), or the only one when
+ * exactly one exists AND its account login is unknown (a single
+ * installation whose login is known but does not match the owner is
+ * NOT used — it belongs to someone else); (3) otherwise a clear
+ * error. An empty installations list does NOT mean nothing is
+ * installed — the worker records installations from webhook events
+ * only, and its state file is ephemeral — so the error says to check
+ * the install / set the env id instead of claiming the App is
+ * absent. */
 export async function resolveGitHubAppInstallationId(owner: string): Promise<number> {
-  const envId = parseInt(process.env.GITHUB_APP_INSTALLATION_ID || '', 10);
+  const envIdRaw = (process.env.GITHUB_APP_INSTALLATION_ID || '').trim();
+  const envId = /^\d+$/.test(envIdRaw) ? Number(envIdRaw) : NaN;
   if (Number.isInteger(envId) && envId > 0) return envId;
   const cfg = getWorkerConfig();
   if (!cfg) {
@@ -102,10 +114,21 @@ export async function resolveGitHubAppInstallationId(owner: string): Promise<num
     (i) => i.accountLogin !== undefined && i.accountLogin.toLowerCase() === owner.toLowerCase(),
   );
   if (match) return match.installationId;
-  if (installations.length === 1) return installations[0].installationId;
+  // The single-installation shortcut applies ONLY when the one
+  // recorded installation's owner is unknown: when its login is known
+  // and does not match, it belongs to someone else and must not be
+  // used for this owner.
+  if (installations.length === 1 && installations[0].accountLogin === undefined) {
+    return installations[0].installationId;
+  }
   if (installations.length === 0) {
     throw new Error(
       `No GitHub App installation is recorded for ${owner}. Make sure the Nexus Agent GitHub App is installed on ${owner}'s repositories, or set GITHUB_APP_INSTALLATION_ID to the installation id.`,
+    );
+  }
+  if (installations.length === 1) {
+    throw new Error(
+      `The only recorded GitHub App installation belongs to ${installations[0].accountLogin}, not ${owner}. Set GITHUB_APP_INSTALLATION_ID to the installation id for ${owner}.`,
     );
   }
   throw new Error(

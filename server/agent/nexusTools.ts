@@ -1467,9 +1467,17 @@ const IMPORT_MAX_TOTAL_BYTES = 10 * 1024 * 1024;
  * for a username because the request was 401'd; a public repo never
  * prompts when the request carries NO credential, so this shape means
  * a bad credential was sent (dead stored/env token) or the repo is
- * private and no usable credential was sent. */
+ * private and no usable credential was sent. A VALID credential that
+ * cannot access the repo is a different shape: GitHub answers 404 and
+ * git prints `repository '...' not found` / `remote: Repository not
+ * found.` — that is still an auth/access failure (retrying down the
+ * chain can help: the App token may be installed on the repo even
+ * though the stored token has no access). The 401/403 alternatives
+ * are ANCHORED (`returned error: 40[13]`, `HTTP 40[13]`) so a repo or
+ * owner name containing `401`/`403` in an otherwise non-auth error is
+ * not misclassified as an auth failure. */
 function isAuthCloneFailure(msg: string): boolean {
-  return /could not read Username|Authentication failed|401|403/i.test(msg);
+  return /could not read Username|could not read Password|Authentication failed|Invalid username or password|repository .* not found|remote: Repository not found|returned error: 40[13]|HTTP 40[13]/i.test(msg);
 }
 
 async function execGithubImport(args: ToolArgs, pairingId?: string | null): Promise<ToolResult> {
@@ -1480,12 +1488,15 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
   // scrub it out of any error text. It is NEVER put in a URL or argv.
   // The minted App token is tracked separately so BOTH tokens can be
   // scrubbed (they differ — the stored token is a PAT/OAuth token, the
-  // minted one an installation access token).
-  let token = '';
+  // minted one an installation access token). `storedToken` is a const:
+  // the retry loop below reassigns `token` to the minted token, and
+  // without this the catch would scrub the minted token twice and the
+  // stored token not at all.
+  const storedToken = await resolveGitHubToken(undefined, pairingId ?? null).catch(() => '');
+  let token = storedToken;
   let mintedToken = '';
   let tokenSource: 'stored' | 'app' | 'none' = 'none';
   try {
-    token = await resolveGitHubToken(undefined, pairingId ?? null).catch(() => '');
     if (token) {
       tokenSource = 'stored';
     } else {
@@ -1649,11 +1660,13 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
       message: `Successfully cloned and imported full repository ${owner}/${repo} (${String(importedCount)} files, ${String(Math.round(importedBytes / 1024))} KB total — within the 200-file / 200 KB-per-file / 10 MB limits) into ${path.relative(process.cwd(), destDir)}/. Ready for work.${retriedBareAfterCredential ? ' Note: the GitHub credential for this browser was rejected by GitHub, so this public repository was imported without credentials. If private repositories fail, reconnect GitHub in Keys or check the Nexus Agent GitHub App installation.' : ''}`,
     };
   } catch (err: unknown) {
-    // S19 F2 backstop: scrub BOTH tokens (raw and base64 forms) out of
-    // any error text before it is returned as a tool result. The stored
-    // and minted tokens differ, so each is scrubbed in turn.
+    // S19 F2 backstop: scrub ALL THREE tokens (raw and base64 forms)
+    // out of any error text before it is returned as a tool result.
+    // The stored and minted tokens differ, so each is scrubbed in turn;
+    // `storedToken` is the immutable copy — `token` may have been
+    // reassigned to the minted token by the retry loop.
     const msg = errMsg(err);
-    const scrubbed = [token, mintedToken].reduce(
+    const scrubbed = [storedToken, token, mintedToken].reduce(
       (acc, t) => (t ? scrubSecret(scrubSecret(acc, t), Buffer.from(`x-access-token:${t}`).toString('base64')) : acc),
       msg,
     );
@@ -1666,7 +1679,7 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
     // can read it. The bare retry already proved it is not a
     // stale-credential problem — a public repo would have cloned bare.
     if (isAuthCloneFailure(scrubbed)) {
-      return { error: `GitHub import failed for ${owner}/${repo}: this looks like a private repository, and GitHub is not connected for this browser — no stored GitHub token and no GitHub App installation token could be used. Connect GitHub (OAuth or a personal access token) in Keys, or make sure the Nexus Agent GitHub App is installed on ${owner}/${repo}, then try again.` };
+      return { error: `GitHub import failed for ${owner}/${repo}: this looks like a private repository or a repository that does not exist, and GitHub is not connected for this browser — no stored GitHub token and no GitHub App installation token could be used. Connect GitHub (OAuth or a personal access token) in Keys, or make sure the Nexus Agent GitHub App is installed on ${owner}/${repo}, then try again.` };
     }
     return { error: `Git clone import failed for ${owner}/${repo}: ${scrubbed}` };
   }
