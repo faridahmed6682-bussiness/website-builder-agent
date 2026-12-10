@@ -101,6 +101,11 @@ function toHeaderRecord(headers: HeadersInit | undefined): Record<string, string
  * thrown message, so a 512-char cap preserves every classification. */
 const MAX_WORKER_ERROR_BODY_CHARS = 512;
 
+/** R2-P1-S08-L3: cap on a worker success JSON body (see
+ * readCappedBodyText): 75M chars admits a max-size live PDF
+ * (50 MB → ~66.7M base64 chars) and rejects anything larger. */
+const MAX_WORKER_JSON_BODY_CHARS = 75_000_000;
+
 async function readCappedErrorText(res: Response, maxChars = MAX_WORKER_ERROR_BODY_CHARS): Promise<string> {
   try {
     if (!res.body || typeof res.body.getReader !== 'function') {
@@ -123,6 +128,39 @@ async function readCappedErrorText(res: Response, maxChars = MAX_WORKER_ERROR_BO
   } catch {
     return '';
   }
+}
+
+async function readCappedBodyText(res: Response, maxChars = MAX_WORKER_JSON_BODY_CHARS): Promise<string> {
+  // R2-P1-S08-L3: the success body used to be read unbounded via
+  // res.text() — a misbehaving worker could return a multi-hundred-MB
+  // JSON body (screenshot base64, snapshots) and allocate it wholesale
+  // in the 512 MB Render instance. The cap admits the largest
+  // legitimate body (a max-size live PDF: 50 MB bytes ≈ 66.7M base64
+  // chars + JSON wrapper) and rejects anything larger.
+  if (!res.body || typeof res.body.getReader !== 'function') {
+    const text = await res.text();
+    if (text.length > maxChars) {
+      throw httpError(`Browser worker response exceeds the ${String(Math.round(maxChars / 1024 / 1024))} MB cap`, 413);
+    }
+    return text;
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let out = '';
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    out += decoder.decode(value, { stream: true });
+    if (out.length > maxChars) {
+      try { await reader.cancel(); } catch { /* already closed */ }
+      throw httpError(`Browser worker response exceeds the ${String(Math.round(maxChars / 1024 / 1024))} MB cap`, 413);
+    }
+  }
+  out += decoder.decode();
+  if (out.length > maxChars) {
+    throw httpError(`Browser worker response exceeds the ${String(Math.round(maxChars / 1024 / 1024))} MB cap`, 413);
+  }
+  return out;
 }
 
 async function workerFetch(
@@ -156,7 +194,7 @@ async function workerFetch(
       console.warn(`Browser worker HTTP ${String(res.status)} on ${path}: ${text.slice(0, 200)}`);
       throw httpError(`Browser worker HTTP ${String(res.status)}: ${text.slice(0, 200)}`, res.status);
     }
-    const text = await res.text();
+    const text = await readCappedBodyText(res);
     let body: unknown = text;
     try {
       body = JSON.parse(text);
@@ -331,7 +369,10 @@ export function clientSafeErrorMessage(err: unknown, fallback: string): string {
  * That message reaches the site through workerFetch (err.status = 429). */
 export function isPoolFullError(err: unknown): boolean {
   const msg = errorMessage(err);
-  return errorStatus(err) === 429 && /4 browsers already running|already running/i.test(msg);
+  // R2-P1-S08-L2: match only the pool message — the old bare
+  // `|already running` alternative classified any 429 naming a
+  // running job (e.g. "job already running") as pool-full.
+  return errorStatus(err) === 429 && /4 browsers already running/i.test(msg);
 }
 
 /** S18-H8: the site-side per-pairing live-tab cap (2 per second pairing,
@@ -567,6 +608,15 @@ export async function runBrowseJob(input: BrowseJobInput, opts?: { preferSeconda
       last = await workerFetch(cfg, base, `/api/job/${encodeURIComponent(jobId)}`, {}, 30000);
       consecutiveErrors = 0;
     } catch (err: unknown) {
+      // R2-P1-S08-M1: a 4xx is NOT a transport error — the worker
+      // answered and the poll itself is wrong or the job is gone
+      // (the normal outcome when a Render Free restart drops the
+      // job). Fail fast with the real error instead of waiting out
+      // 5 × 5 s and reporting "worker unreachable".
+      const pollStatus = errorStatus(err);
+      if (typeof pollStatus === 'number' && pollStatus >= 400 && pollStatus < 500) {
+        return { jobId, workerUrl: base, status: 'error', error: `Browser worker poll failed: ${errorMessage(err) || String(err)}`.slice(0, 200) };
+      }
       // Transport error: a few are tolerated (Render free sleeps, worker
       // restarts), but a dead worker must fail fast instead of hanging
       // the turn for the full 10 minutes.
@@ -1322,6 +1372,13 @@ async function startLiveSessionInner(
     }
   }
   const cfg = getWorkerConfig();
+  // R2-P1-S08-H1: validate the start URL before any wake, probe or
+  // worker call — a file:// start must fail here, never reach the
+  // worker's browser.
+  if (url !== undefined && url !== '') {
+    const urlError = validateLiveUrl(url);
+    if (urlError) throw new Error(urlError);
+  }
   // (Merge R1: the browser slice's R1 L2 pre-wake cap check used to
   // throw here when the record count was at cap — before any probe.
   // That 429'd a restore while dead tabs held cap slots, breaking the
@@ -1425,6 +1482,36 @@ export function isLiveRef(v: unknown): v is string {
   return typeof v === 'string' && /^e\d+$/.test(v);
 }
 
+/** R2-P1-S08-H1: live navigation accepts http(s) only (plus a bare
+ * `about:blank` start). Anything else — `file://`, `javascript:`,
+ * `data:`, a bare hostname — is rejected BEFORE any worker call, so
+ * a prompt-injected or mistyped `file://` navigation can never reach
+ * the worker's Playwright browser and read worker-local files back
+ * through the normal read paths. Returns the rejection message, or
+ * null when the URL is allowed. */
+export function validateLiveUrl(url: string): string | null {
+  if (url === 'about:blank') return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return 'Live browser URLs must be a valid absolute http:// or https:// URL (about:blank is allowed).';
+  }
+  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
+    return 'Live browser URLs must use http:// or https:// (about:blank is allowed).';
+  }
+  return null;
+}
+
+/** R2-P1-S08-L4: a pointer coordinate must be a finite number inside
+ * a sane viewport range (0–10000) — a coordinate-less click or an
+ * off-viewport point is the caller's 400, never a confusing worker
+ * error. Shared by validateLiveAction (hover) and validateLiveInput. */
+const MAX_LIVE_POINTER_COORD = 10000;
+function isViewportCoord(v: unknown): v is number {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= MAX_LIVE_POINTER_COORD;
+}
+
 /** A20 M43 — allowlist for POST /api/browser/live/action. The route
  * used to forward any verb + any fields straight to the worker
  * (`rest = {...body}` minus sessionId/action), so a paired caller
@@ -1461,11 +1548,16 @@ export function validateLiveAction(
   switch (action) {
     case 'goto':
       if (!isNonEmptyString(body.url)) return { error: 'goto requires url (a non-empty string)' };
+      {
+        // R2-P1-S08-H1: scheme allowlist (see validateLiveUrl).
+        const urlError = validateLiveUrl(body.url as string);
+        if (urlError) return { error: urlError };
+      }
       break;
     case 'hover':
       if (body.selector !== undefined && !isNonEmptyString(body.selector)) return { error: 'hover selector must be a non-empty string' };
-      if (body.selector === undefined && (!isFiniteNumber(body.x) || !isFiniteNumber(body.y))) {
-        return { error: 'hover requires x and y (numbers) or selector (a non-empty string)' };
+      if (body.selector === undefined && (!isViewportCoord(body.x) || !isViewportCoord(body.y))) {
+        return { error: 'hover requires x and y (numbers within 0–10000) or selector (a non-empty string)' };
       }
       break;
     case 'click': {
@@ -1515,6 +1607,13 @@ export async function liveAction(
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   if (!sessionId) throw new Error('liveAction needs a session id.');
+  // R2-P1-S08-H1: defence-in-depth — any caller driving a goto
+  // through here (not just the validated route / agent tool) is
+  // scheme-checked before the worker is touched.
+  if (action === 'goto' && payload && typeof payload.url === 'string') {
+    const urlError = validateLiveUrl(payload.url);
+    if (urlError) throw new Error(urlError);
+  }
   return liveSessionJsonFetch(cfg, sessionId, `/api/live/${encodeURIComponent(sessionId)}/action`, {
     method: 'POST',
     body: JSON.stringify({ action, ...(payload || {}) }),
@@ -1558,7 +1657,7 @@ export function validateLiveInput(
   // 400, never a worker round-trip with a nonsense payload.
   switch (type) {
     case 'click':
-      if (!isFiniteNumber(event.x) || !isFiniteNumber(event.y)) return { error: 'click requires x and y (numbers)' };
+      if (!isViewportCoord(event.x) || !isViewportCoord(event.y)) return { error: 'click requires x and y (numbers within 0–10000)' };
       if (event.button !== undefined && typeof event.button !== 'string') return { error: 'click button must be a string' };
       if (event.clickCount !== undefined && (!Number.isInteger(event.clickCount) || (event.clickCount as number) < 1)) return { error: 'click clickCount must be a positive integer' };
       break;
@@ -1567,7 +1666,7 @@ export function validateLiveInput(
       // (683, 384) is off-viewport on a 360px mobile tab and wrong for
       // any non-1366x768 viewport. The panel always sends a point; a
       // point-less scroll is an error, not a silent desktop scroll.
-      if (!isFiniteNumber(event.x) || !isFiniteNumber(event.y)) return { error: 'scroll requires x and y (numbers)' };
+      if (!isViewportCoord(event.x) || !isViewportCoord(event.y)) return { error: 'scroll requires x and y (numbers within 0–10000)' };
       if (event.deltaX !== undefined && !isFiniteNumber(event.deltaX)) return { error: 'scroll deltaX must be a number' };
       if (event.deltaY !== undefined && !isFiniteNumber(event.deltaY)) return { error: 'scroll deltaY must be a number' };
       break;
@@ -1579,12 +1678,16 @@ export function validateLiveInput(
       if (typeof event.text !== 'string') return { error: 'type requires text (a string)' };
       break;
     case 'move':
-      if (!isFiniteNumber(event.x) || !isFiniteNumber(event.y)) return { error: 'move requires x and y (numbers)' };
+      if (!isViewportCoord(event.x) || !isViewportCoord(event.y)) return { error: 'move requires x and y (numbers within 0–10000)' };
       break;
     case 'mouse': {
       const kind = event.kind;
       if (typeof kind !== 'string' || !LIVE_INPUT_MOUSE_KINDS.has(kind)) return { error: 'mouse requires kind ("click", "wheel" or "move")' };
-      for (const key of ['x', 'y', 'deltaX', 'deltaY'] as const) {
+      // R2-P1-S08-L4: a mouse click/wheel/move needs a point — the old
+      // code validated x/y only when present, so a coordinate-less
+      // mouse event was forwarded to the worker.
+      if (!isViewportCoord(event.x) || !isViewportCoord(event.y)) return { error: `mouse ${kind} requires x and y (numbers within 0–10000)` };
+      for (const key of ['deltaX', 'deltaY'] as const) {
         if (event[key] !== undefined && !isFiniteNumber(event[key])) return { error: `mouse ${key} must be a number` };
       }
       if (event.button !== undefined && typeof event.button !== 'string') return { error: 'mouse button must be a string' };
@@ -1676,16 +1779,30 @@ export async function closeLiveSession(sessionId: string): Promise<boolean> {
       method: 'POST',
       body: JSON.stringify({}),
     }, 30000);
-  } finally {
-    // S18-H8: the owner record goes away with the session either way —
-    // a failed close (session already dead on the worker) must not
-    // leave a stale record holding the pairing's tab cap hostage.
-    // R4 S03-M5: persist the removal (bounded flush), so a restart
-    // does not resurrect a closed tab's record from the durable home.
-    if (liveSessionOwners.delete(sessionId)) {
-      saveLiveSessionOwners();
-      await flushLiveSessionOwnersToCloud();
+  } catch (err: unknown) {
+    // R2-P1-S08-L6: the record goes away only when the close
+    // succeeded (below) or the failure proves the session is gone
+    // on the worker. A transient network error leaves the session
+    // alive on the worker — dropping the record would orphan it
+    // (holding a pool context for up to 60 min with no visible tab
+    // and no owner able to close it), so the record is kept and the
+    // error rethrown for a retry.
+    if (isWorkerSessionGoneError(err)) {
+      if (liveSessionOwners.delete(sessionId)) {
+        saveLiveSessionOwners();
+        await flushLiveSessionOwnersToCloud();
+      }
     }
+    throw err;
+  }
+  // S18-H8: the owner record goes away with the session — a
+  // successful close must not leave a stale record holding the
+  // pairing's tab cap hostage.
+  // R4 S03-M5: persist the removal (bounded flush), so a restart
+  // does not resurrect a closed tab's record from the durable home.
+  if (liveSessionOwners.delete(sessionId)) {
+    saveLiveSessionOwners();
+    await flushLiveSessionOwnersToCloud();
   }
   return true;
 }
@@ -2177,10 +2294,17 @@ export async function decideLivePermission(
     method: 'POST',
     body: JSON.stringify({ requestId, allow }),
   }, 30000);
+  // R2-P1-S08-L5: a worker response that omits `allowed` is a failure
+  // — echoing the requested decision would report a permission as
+  // granted while nothing changed. `resolved` defaults to false
+  // honestly (unresolved), it never echoes a request.
+  if (!isRecord(body) || typeof body.allowed !== 'boolean') {
+    throw new Error('Browser worker did not return the applied permission decision.');
+  }
   return {
     requestId: strField(body, 'requestId') || requestId,
-    allowed: isRecord(body) ? Boolean(body.allowed) : allow,
-    resolved: isRecord(body) ? Boolean(body.resolved) : false,
+    allowed: body.allowed,
+    resolved: Boolean(body.resolved),
   };
 }
 
@@ -2714,6 +2838,20 @@ export function releaseCookieStoreOwner(store: CookieStoreKind): void {
   const claims = loadCookieStoreClaims();
   if (claims[store] === null) return;
   claims[store] = null;
+  saveCookieStoreClaims();
+}
+
+/** R2-P1-S08-L7: roll a cookie-store claim back to the owner it had
+ * before a failed import. A failed import that reclaimed an
+ * 'unknown'-sealed store used to keep the new claim (only an
+ * unclaimed store was released) — the seal was spent without a
+ * successful import, and the pairing could then read/delete the
+ * previous owner's cookies. Restoring `ownerBefore` re-seals the
+ * store when it was 'unknown', releases it when it was unclaimed,
+ * and is a no-op when it was already this pairing's. */
+export function restoreCookieStoreOwner(store: CookieStoreKind, previousOwner: string | null): void {
+  const claims = loadCookieStoreClaims();
+  claims[store] = previousOwner === null ? null : { owner: previousOwner, claimedAt: Date.now() };
   saveCookieStoreClaims();
 }
 
@@ -3285,9 +3423,15 @@ export async function liveSetViewport(
     throw new Error(`Viewport must be ${String(MIN_LIVE_VIEWPORT)}–${String(MAX_LIVE_VIEWPORT)} px on each side.`);
   }
   const result = await liveAction(sessionId, 'viewport', { width, height });
+  // R2-P1-S08-L5: a worker response that omits the applied size is a
+  // failure, not a silent success — echoing the requested size would
+  // report a resize that never happened.
+  if (!isRecord(result) || typeof result.width !== 'number' || typeof result.height !== 'number') {
+    throw new Error('Browser worker did not return the applied viewport size.');
+  }
   return {
-    width: isRecord(result) && typeof result.width === 'number' ? result.width : width,
-    height: isRecord(result) && typeof result.height === 'number' ? result.height : height,
+    width: result.width,
+    height: result.height,
   };
 }
 
@@ -3329,5 +3473,10 @@ export async function liveSetAdBlock(sessionId: string, enabled: boolean): Promi
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   if (!sessionId) throw new Error('liveSetAdBlock needs a session id.');
   const result = await liveAction(sessionId, 'adblock', { enabled });
-  return { enabled: isRecord(result) ? Boolean(result.adblockEnabled ?? enabled) : enabled };
+  // R2-P1-S08-L5: echoing the requested state when the worker omits
+  // adblockEnabled would report ad-block on while nothing changed.
+  if (!isRecord(result) || typeof result.adblockEnabled !== 'boolean') {
+    throw new Error('Browser worker did not return the applied ad-block state.');
+  }
+  return { enabled: result.adblockEnabled };
 }

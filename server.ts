@@ -109,7 +109,7 @@ import {
   listActiveTurnsForOwner,
   listRunningTurnIds,
 } from './server/agent/turnState.ts';
-import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, getLiveSnapshot, getLiveHistory, setLiveSessionPaused, isPoolFullError, isLiveTabCapError, isWorkerSessionGoneError, isWorkerPausedError, isDownloadNotFoundError, canAccessLiveSession, canAccessCookieStore, claimCookieStoreOwner, tryClaimCookieStoreOwner, releaseCookieStoreOwner, sealCookieStoreIfOccupied, getCookieStoreOwner, ensureCookieStoreClaimsReady, flushCookieStoreClaimsToCloud, ensureLiveSessionOwnersReady, readoptLiveSessions, validateLiveSessionCookies, waitForWorkerReady, pingWorker, isWorkerConfigured, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies, getSiteCookiesStatus, importSiteCookies, clearSiteCookies, getLiveSessionCookies, setLiveSessionCookies, liveFindText, liveClearFind, livePageText, uploadLiveFile, listLiveDownloads, getLiveDownload, listLivePopups, adoptLiveSession, listLivePermissions, decideLivePermission, liveReaderText, liveSetViewport, livePagePdf, liveSetAdBlock, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, MAX_LIVE_UPLOAD_BYTES, validateLiveAction, validateLiveInput, clientSafeErrorMessage } from './server/agent/browserWorker.ts';
+import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, getLiveSnapshot, getLiveHistory, setLiveSessionPaused, isPoolFullError, isLiveTabCapError, isWorkerSessionGoneError, isWorkerPausedError, isDownloadNotFoundError, canAccessLiveSession, canAccessCookieStore, claimCookieStoreOwner, tryClaimCookieStoreOwner, releaseCookieStoreOwner, restoreCookieStoreOwner, sealCookieStoreIfOccupied, getCookieStoreOwner, ensureCookieStoreClaimsReady, flushCookieStoreClaimsToCloud, ensureLiveSessionOwnersReady, readoptLiveSessions, validateLiveSessionCookies, waitForWorkerReady, pingWorker, isWorkerConfigured, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies, getSiteCookiesStatus, importSiteCookies, clearSiteCookies, getLiveSessionCookies, setLiveSessionCookies, liveFindText, liveClearFind, livePageText, uploadLiveFile, listLiveDownloads, getLiveDownload, listLivePopups, adoptLiveSession, listLivePermissions, decideLivePermission, liveReaderText, liveSetViewport, livePagePdf, liveSetAdBlock, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, MAX_LIVE_UPLOAD_BYTES, validateLiveAction, validateLiveInput, base64DecodedByteLength, clientSafeErrorMessage } from './server/agent/browserWorker.ts';
 import { initDurableRegistries } from './server/agent/durableRegistries.ts';
 import { initDurableTurnStore, pruneDiskTurnCheckpoints, pruneDurableTurnCheckpoints } from './server/agent/durableTurnStore.ts';
 import { translateLivePage, normalizeTranslateLang } from './server/agent/liveTranslate.ts';
@@ -1584,7 +1584,9 @@ export async function startServer() {
       }
       // A20 M48: an out-of-range start size is the caller's error (400),
       // not a worker failure (502) — same rule as the viewport route.
-      if (/Viewport must be/i.test(errMsg(err))) {
+      // R2-P1-S08-H1: a non-http(s) start URL is likewise the caller's
+      // 400 — it is rejected before any worker call.
+      if (/Viewport must be|Live browser URLs must/i.test(errMsg(err))) {
         res.status(400).json({ success: false, error: errMsg(err, 'Failed to start a live browser session') });
         return;
       }
@@ -1866,7 +1868,9 @@ export async function startServer() {
       }
       // Reject oversize files before the worker ever sees them — the
       // worker's express.json limit is 1 MB and the cap is 500 KB.
-      if (Math.floor((base64.length * 3) / 4) > MAX_LIVE_UPLOAD_BYTES) {
+      // R2-P1-S08-L1: use the padding-correct helper, as the worker
+      // does — the old floor(len*3/4) rejected an exactly-at-cap file.
+      if (base64DecodedByteLength(base64) > MAX_LIVE_UPLOAD_BYTES) {
         return res.status(413).json({ success: false, error: 'File is too large — live-tab uploads are capped at 500 KB.' });
       }
       const result = await uploadLiveFile(sessionId, {
@@ -2492,8 +2496,11 @@ export async function startServer() {
       } catch (err: unknown) {
         // The import failed — roll back a claim this import just made,
         // so a failed first import does not squat on the store.
-        if (owner !== 'legacy' && ownerBefore === null) {
-          releaseCookieStoreOwner('google');
+        // R2-P1-S08-L7: restore ownerBefore, not just release — when
+        // the import reclaimed an 'unknown'-sealed store, releasing
+        // would spend the seal without a successful import.
+        if (owner !== 'legacy' && (ownerBefore === null || ownerBefore === 'unknown')) {
+          restoreCookieStoreOwner('google', ownerBefore);
           await flushCookieStoreClaimsToCloud();
         }
         throw err;
@@ -2588,8 +2595,11 @@ export async function startServer() {
       } catch (err: unknown) {
         // The import failed — roll back a claim this import just made,
         // so a failed first import does not squat on the store.
-        if (owner !== 'legacy' && ownerBefore === null) {
-          releaseCookieStoreOwner('site');
+        // R2-P1-S08-L7: restore ownerBefore, not just release — when
+        // the import reclaimed an 'unknown'-sealed store, releasing
+        // would spend the seal without a successful import.
+        if (owner !== 'legacy' && (ownerBefore === null || ownerBefore === 'unknown')) {
+          restoreCookieStoreOwner('site', ownerBefore);
           await flushCookieStoreClaimsToCloud();
         }
         throw err;

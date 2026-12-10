@@ -27,6 +27,48 @@
 import dns from 'node:dns';
 import net from 'node:net';
 
+/** The IPv4 embedded in an IPv4-mapped IPv6 address
+ * (::ffff:0:0/96), in dotted form — or null when the address is not
+ * mapped. Handles every spelling: dotted (`::ffff:127.0.0.1`), hex
+ * (`::ffff:7f00:1`), and the expanded forms
+ * (`0:0:0:0:0:ffff:127.0.0.1`, `0:0:0:0:0:ffff:7f00:1`). */
+function ipv6MappedIpv4(ip: string): string | null {
+  const low = ip.toLowerCase();
+  // A trailing dotted quad becomes two hex groups.
+  let addr = low;
+  const dotAt = low.lastIndexOf('.');
+  if (dotAt >= 0) {
+    const colonAt = low.lastIndexOf(':', dotAt);
+    if (colonAt < 0) return null;
+    const quad = low.slice(colonAt + 1).split('.');
+    if (quad.length !== 4) return null;
+    const nums = quad.map(Number);
+    if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+    addr = `${low.slice(0, colonAt)}:${((nums[0] as number) * 256 + (nums[1] as number)).toString(16)}:${((nums[2] as number) * 256 + (nums[3] as number)).toString(16)}`;
+  }
+  // Expand '::' to the full 8 groups.
+  const halves = addr.split('::');
+  if (halves.length > 2) return null;
+  let groups: string[];
+  if (halves.length === 2) {
+    const left = halves[0] ? (halves[0] as string).split(':') : [];
+    const right = halves[1] ? (halves[1] as string).split(':') : [];
+    const missing = 8 - left.length - right.length;
+    if (missing < 0) return null;
+    groups = [...left, ...Array<string>(missing).fill('0'), ...right];
+  } else {
+    groups = addr.split(':');
+  }
+  if (groups.length !== 8) return null;
+  const vals = groups.map((g) => parseInt(g, 16));
+  if (vals.some((v) => !Number.isInteger(v) || v < 0 || v > 0xffff)) return null;
+  // Mapped = first 80 bits zero, next 16 bits 0xffff.
+  if (!(vals.slice(0, 5).every((v) => v === 0) && vals[5] === 0xffff)) return null;
+  const hi = vals[6] as number;
+  const lo = vals[7] as number;
+  return `${String(hi >> 8)}.${String(hi & 0xff)}.${String(lo >> 8)}.${String(lo & 0xff)}`;
+}
+
 export function isPrivateOrReservedIp(ip: string): boolean {
   if (net.isIPv4(ip)) {
     const parts = ip.split('.').map(Number);
@@ -43,8 +85,11 @@ export function isPrivateOrReservedIp(ip: string): boolean {
   if (net.isIPv6(ip)) {
     const low = ip.toLowerCase();
     if (low === '::1' || low === '::') return true;
-    // IPv4-mapped IPv6 (::ffff:127.0.0.1) — judge the embedded IPv4.
-    if (low.startsWith('::ffff:')) return isPrivateOrReservedIp(low.slice('::ffff:'.length));
+    // IPv4-mapped IPv6 — judge the embedded IPv4, in any spelling
+    // (R2-P1-S08-L8: the old ::ffff: prefix test missed the expanded
+    // and hex-embedded forms).
+    const mapped = ipv6MappedIpv4(low);
+    if (mapped !== null) return isPrivateOrReservedIp(mapped);
     if (low.startsWith('fe8') || low.startsWith('fe9') || low.startsWith('fea') || low.startsWith('feb')) return true; // fe80::/10 link-local
     if (low.startsWith('fc') || low.startsWith('fd')) return true; // fc00::/7 unique-local
     return false;
