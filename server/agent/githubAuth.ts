@@ -623,9 +623,11 @@ export async function getGitHubTokenWithError(pairingId?: string | null): Promis
     // L7: apply the `repo` scope check to the env token too — status
     // used to report it not-connected for lacking scope while deploys
     // still attempted with it and failed at push time. Only a PROVEN
-    // lack of scope refuses the token; when GitHub cannot be reached
-    // (or the token is rejected here) the token is still returned and
-    // the push fails loudly if it is really unusable.
+    // lack of scope refuses the token, and so does a 401/403 from
+    // GitHub (dead-token refusal, 2026-12-10: the token is expired or
+    // revoked — see the catch below). When GitHub cannot be reached
+    // (network, 5xx, timeout) the token is still returned and the
+    // push fails loudly if it is really unusable.
     try {
       const octokit = new Octokit({ auth: envToken, request: { timeout: 30_000 } });
       const userRes = await octokit.rest.users.getAuthenticated();

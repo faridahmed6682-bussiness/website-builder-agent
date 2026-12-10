@@ -8,12 +8,19 @@
 // successful Connect GitHub (OAuth), while the actual push
 // (resolveGitHubToken -> getGitHubToken) would have used the stored token.
 // The status must agree with the deploy path: connected when EITHER the
-// stored OAuth/PAT token exists OR GITHUB_TOKEN is set.
+// stored OAuth/PAT token exists OR a VALID GITHUB_TOKEN is set. A dead
+// env token — one GitHub rejects with 401/403 on validation — is
+// refused (dead-env-token fix, 2026-12-10) and reports not-connected,
+// so it can no longer poison clones/deploys with a bad credential.
 //
-// No live GitHub needed. The stored-token case crafts a real AES-256-GCM
-// token file with a known test-only encryption key (never a real token)
-// and removes it again afterwards; a pre-existing token file, if any, is
-// backed up and restored.
+// No live GitHub needed: the env-token path live-validates via
+// octokit.rest.users.getAuthenticated(), so the GitHub API is stubbed
+// via global fetch (same pattern as
+// test-github-import-private-clone.ts) — 200 with the `repo` scope for
+// a valid env token, 401 for a dead one. The stored-token case crafts
+// a real AES-256-GCM token file with a known test-only encryption key
+// (never a real token) and removes it again afterwards; a pre-existing
+// token file, if any, is backed up and restored.
 
 import assert from 'node:assert';
 import crypto from 'node:crypto';
@@ -27,7 +34,32 @@ const TOKEN_FILE = path.join(DATA_DIR, 'github-token.enc.json');
 
 process.env.GITHUB_TOKEN_ENCRYPTION_KEY = TEST_KEY_HEX;
 
+// --- Stubbed GitHub API (global fetch) -------------------------------------
+// Intercepts api.github.com only; every other fetch passes through to
+// the real fetch. Used to make getAuthenticated() answer 200 (valid
+// env token, `repo` scope) or 401 (dead env token) without live GitHub.
+// Octokit builds its request per call, so stubbing here — before each
+// deployStatus() call — is enough; restore afterwards so no stub leaks
+// into the next check.
+const realFetch = globalThis.fetch;
+function stubGitHubApi(status: number, body: unknown): void {
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.startsWith('https://api.github.com/')) {
+      return new Response(JSON.stringify(body), {
+        status,
+        headers: { 'Content-Type': 'application/json', 'x-oauth-scopes': 'repo' },
+      });
+    }
+    return realFetch(input, init);
+  }) as typeof fetch;
+}
+function restoreFetch(): void {
+  globalThis.fetch = realFetch;
+}
+
 const { deployStatus } = await import('../deployService.ts');
+const { getGitHubTokenWithError } = await import('../githubAuth.ts');
 
 const failures: string[] = [];
 let checks = 0;
@@ -87,8 +119,34 @@ try {
   await check('env token set, no stored file -> connected', async () => {
     await removeStoredToken();
     setEnv('GITHUB_TOKEN', 'ghp_test-env-token');
-    const s = await deployStatus();
-    assert.strictEqual(s.githubConnected, true);
+    // A VALID env token: stub getAuthenticated() to answer 200 with
+    // the `repo` scope, so the env branch accepts it.
+    stubGitHubApi(200, { login: 'test-user', id: 1, avatar_url: 'https://avatars.githubusercontent.com/u/1?v=4' });
+    try {
+      const s = await deployStatus();
+      assert.strictEqual(s.githubConnected, true);
+    } finally {
+      restoreFetch();
+    }
+  });
+
+  await check('dead env token (stubbed 401) -> not connected, with the rejection error', async () => {
+    await removeStoredToken();
+    setEnv('GITHUB_TOKEN', 'ghp_test-env-token');
+    // A DEAD env token: stub getAuthenticated() to answer 401, so the
+    // dead-token refusal in getGitHubTokenWithError returns null +
+    // the clear rejection error and deployStatus reports not-connected.
+    stubGitHubApi(401, { message: 'Bad credentials', documentation_url: 'https://docs.github.com/rest' });
+    try {
+      const s = await deployStatus();
+      assert.strictEqual(s.githubConnected, false);
+      const refused = await getGitHubTokenWithError(null);
+      assert.strictEqual(refused.token, null, `401 must refuse the env token, got: ${JSON.stringify(refused)}`);
+      assert.ok(String(refused.error || '').includes('rejected by GitHub'), `401 refusal must say the token was rejected, got: ${String(refused.error || '')}`);
+      assert.ok(String(refused.error || '').includes('401'), `401 refusal must name the status, got: ${String(refused.error || '')}`);
+    } finally {
+      restoreFetch();
+    }
   });
 
   await check('no env token, no stored file -> not connected', async () => {
@@ -122,6 +180,7 @@ try {
   });
 } finally {
   // Restore ambient state.
+  restoreFetch();
   for (const [k, v] of Object.entries(savedEnv)) setEnv(k, v);
   await removeStoredToken();
   if (backupTokenFile !== null) {
