@@ -8,7 +8,7 @@
 // Exit 0 on pass, non-zero on failure.
 //
 // Grounding (verified in the fix sandbox 2026-12-03, no keys):
-// - OpenRouter /v1/models: 11 :free ids, all $0 — the 4 from R2 plus
+// - OpenRouter /v1/models (R3-era, 2026-12-03): 11 :free ids, all $0 — the 4 from R2 plus
 //   baidu/ernie-5.5-flash-preview:free, liquid/lfm-3-1.7b:free,
 //   nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free,
 //   nvidia/nemotron-3.5-lightning:free,

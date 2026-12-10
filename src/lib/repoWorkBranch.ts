@@ -56,6 +56,57 @@ export interface RepoWorkButtonRequest {
   task: string;
 }
 
+/** Client-side mirror of the server's REPO_WORK_FILE_EXTENSIONS
+ * (server/agent/repoWork.ts) — keep the two sets in sync. The client
+ * bundle cannot import server code, so this is a deliberate duplicate:
+ * it only gates the button preview, the server re-checks at push time
+ * and is the authority. */
+export const REPO_WORK_FILE_EXTENSIONS: ReadonlySet<string> = new Set([
+  'ts', 'tsx', 'mts', 'cts', 'js', 'jsx', 'mjs', 'cjs', 'json', 'json5',
+  'md', 'mdx', 'html', 'htm', 'css', 'scss', 'sass', 'less',
+  'py', 'rb', 'go', 'rs', 'java', 'kt', 'kts', 'swift', 'php',
+  'c', 'h', 'cpp', 'hpp', 'cs', 'dart', 'lua', 'pl', 'r', 'ex', 'exs',
+  'erl', 'hs', 'ml', 'clj', 'scala', 'groovy', 'sh', 'bash', 'zsh',
+  'ps1', 'bat', 'cmd', 'yaml', 'yml', 'toml', 'xml', 'txt', 'csv', 'sql',
+  'lock', 'png', 'jpg', 'jpeg', 'gif', 'svg', 'webp', 'ico', 'pdf',
+  'zip', 'tar', 'gz', 'mp3', 'mp4', 'mov', 'wav', 'wasm',
+  'vue', 'svelte', 'astro', 'prisma', 'graphql', 'gql', 'env', 'ini',
+  'cfg', 'conf', 'gradle', 'properties', 'tf', 'hcl', 'git',
+]);
+
+/** Client-side mirror of the server's looksLikeRepoWorkFilePath
+ * (server/agent/repoWork.ts): true when an owner/repo-name pair reads
+ * as a file path rather than a repo — the repo segment ends in a known
+ * file extension, or carries a second dot (a/b.c.d). A real dotted repo
+ * (owner/my.repo) carries one dot and no known extension, so it passes.
+ * Parity is pinned by server/agent/__tests__/test-repo-work-flow.ts. */
+export function looksLikeRepoWorkFilePath(owner: string, repoName: string): boolean {
+  void owner;
+  const name = (repoName ?? '').trim();
+  const dot = name.lastIndexOf('.');
+  if (dot <= 0) return false;
+  const ext = name.slice(dot + 1).toLowerCase();
+  if (REPO_WORK_FILE_EXTENSIONS.has(ext)) return true;
+  if (name.indexOf('.') !== dot) return true;
+  return false;
+}
+
+/** Why a "Connect repo" start must not dispatch right now, or null
+ * when it may start. Mirrors the two silent no-op guards in App.tsx
+ * handleSend (a turn already running, cooldown > 0): the button path
+ * used to close the Keys modal and then vanish into handleSend's
+ * silent return, so the user saw nothing. The caller surfaces the
+ * returned message as a visible error instead. Pinned by
+ * server/agent/__tests__/test-repo-work-flow.ts. */
+export function repoWorkStartBlockedMessage(
+  turnRunning: boolean,
+  cooldownSeconds: number,
+): string | null {
+  if (turnRunning) return 'A turn is already running — wait for it to finish before starting repo work.';
+  if (cooldownSeconds > 0) return `Please wait ${Math.ceil(cooldownSeconds)}s before starting repo work.`;
+  return null;
+}
+
 /** Client-side shape check for a "Connect repo" request: repo must be
  * owner/name, task non-empty, issue a positive integer when given.
  * The server re-validates everything and throws loudly on anything
@@ -70,6 +121,10 @@ export function isValidRepoWorkButtonRequest(
   if (parts.length !== 2) return false;
   if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/.test(parts[0])) return false;
   if (!/^[A-Za-z0-9_.-]+$/.test(parts[1])) return false;
+  // File-path guard (audit fix, FreeAI): "types/ecommerce.ts" is a
+  // file reference, not a repo — without this the button showed a
+  // branch preview and only failed loudly server-side.
+  if (looksLikeRepoWorkFilePath(parts[0], parts[1])) return false;
   if (!(task || '').trim()) return false;
   if (issueNumber !== undefined && (!Number.isInteger(issueNumber) || issueNumber <= 0)) return false;
   return true;

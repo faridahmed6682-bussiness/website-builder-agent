@@ -84,6 +84,7 @@ import { GoogleAIStudioCoderView } from './components/GoogleAIStudioCoderView';
 import { getLocalKeys, restoreServerKeysFromLocal, fetchServerAccountKeysCount } from './lib/secretsManager';
 import { useGoogleAuth } from './lib/useGoogleAuth';
 import { isStopRequest } from './lib/stopRequest';
+import { repoWorkStartBlockedMessage } from './lib/repoWorkBranch';
 import { STATIC_TEMPLATES, type StaticTemplate } from './lib/templates';
 import { newSessionId } from './lib/sessionId';
 import { ActionStep } from './types/secrets';
@@ -2166,6 +2167,19 @@ export default function App() {
    * repo to the allow-list first when needed.
    */
   const handleStartRepoWork = (req: { repo: string; issueNumber?: number; task: string }) => {
+    // Audit fix (FreeAI): handleSend silently no-ops while a turn runs
+    // or cooldown > 0 — the modal was already closed, so the user saw
+    // nothing. Surface a visible error in chat instead (the modal
+    // still closes so the message is actually visible).
+    const blocked = repoWorkStartBlockedMessage(
+      isLoading || isSendingRef.current || runningJobRef.current != null,
+      cooldown,
+    );
+    if (blocked) {
+      setShowSecretsModal(false);
+      setError(blocked);
+      return;
+    }
     setShowSecretsModal(false);
     const label = req.issueNumber !== undefined
       ? `Repo work on ${req.repo} (issue #${req.issueNumber}): ${req.task}`

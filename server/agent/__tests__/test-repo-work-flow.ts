@@ -57,6 +57,9 @@ import type { RepoWorkPublishDeps } from '../repoWorkPublish.ts';
 import {
   deriveRepoWorkBranchPreview,
   buildRepoWorkPrTitlePreview,
+  isValidRepoWorkButtonRequest,
+  looksLikeRepoWorkFilePath,
+  repoWorkStartBlockedMessage,
 } from '../../../src/lib/repoWorkBranch.ts';
 
 const failures: string[] = [];
@@ -872,6 +875,39 @@ try {
     assert.strictEqual(prCall?.args.head, branch);
     assert.strictEqual(prCall?.args.base, 'main');
     assert.ok(!mcpCalls.some((c) => c.name.includes('create_repository')), 'create_repository is never called');
+  });
+
+  // Audit fixes (FreeAI): client file-path guard + blocked-start message.
+  await check('client: file path is not a repo — no branch preview', async () => {
+    // Server mirror parity: the client guard must agree with
+    // server/agent/repoWork.ts looksLikeRepoWorkFilePath.
+    assert.strictEqual(looksLikeRepoWorkFilePath('types', 'ecommerce.ts'), true);
+    assert.strictEqual(looksLikeRepoWorkFilePath('a', 'b.c.d'), true);
+    assert.strictEqual(looksLikeRepoWorkFilePath('owner', 'my.repo'), false);
+    assert.strictEqual(looksLikeRepoWorkFilePath('owner', 'repo'), false);
+    assert.strictEqual(looksLikeRepoWorkFilePath('owner', 'website-builder-agent'), false);
+    // The button validator must refuse file paths, so McpConfigSection
+    // shows no branch preview for them (it only failed loudly
+    // server-side before this fix).
+    assert.strictEqual(isValidRepoWorkButtonRequest('types/ecommerce.ts', undefined, 'fix the cart'), false);
+    assert.strictEqual(isValidRepoWorkButtonRequest('owner/data.json', undefined, 'fix the data'), false);
+    // Real dotted repos still pass.
+    assert.strictEqual(isValidRepoWorkButtonRequest('owner/my.repo', undefined, 'fix the bug'), true);
+    assert.strictEqual(isValidRepoWorkButtonRequest('owner/repo', 12, 'fix the bug'), true);
+  });
+
+  await check('client: repo-work start surfaces a blocked message, never silent', async () => {
+    assert.strictEqual(
+      repoWorkStartBlockedMessage(true, 0),
+      'A turn is already running — wait for it to finish before starting repo work.',
+    );
+    assert.strictEqual(
+      repoWorkStartBlockedMessage(false, 30),
+      'Please wait 30s before starting repo work.',
+    );
+    assert.strictEqual(repoWorkStartBlockedMessage(false, 0), null);
+    // A running turn wins over cooldown — one message, not both.
+    assert.ok((repoWorkStartBlockedMessage(true, 30) ?? '').includes('already running'));
   });
 } finally {
   process.chdir(ORIGINAL_CWD);

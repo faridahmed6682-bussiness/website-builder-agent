@@ -97,9 +97,10 @@ const DEAD_OPENROUTER_IDS: readonly string[] = [
 const DEAD_GROQ_IDS: readonly string[] = ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant', 'qwen/qwen3-32b'];
 
 /** The OpenRouter ids verified live + $0 on 2026-12-10 (Part B re-fetch
- * of /v1/models: 474 total, 14 $0/$0 — the 10 :free ids below plus
+ * of /v1/models: 474 total, 14 $0/$0 — the 9 :free ids below plus
  * openrouter/free; the other $0 ids are the 2 lyria previews, NOT free,
- * and the ~recursive/flint-latest:free rolling alias, excluded). */
+ * scaledown/toolcall:free (live but never generates text, out of the
+ * picker), and the ~recursive/flint-latest:free rolling alias, excluded). */
 const LIVE_OPENROUTER_IDS: readonly string[] = [
   'openrouter/free',
   'google/gemma-4-31b-it:free',
