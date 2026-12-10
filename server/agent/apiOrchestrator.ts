@@ -2740,9 +2740,12 @@ function mapToolToActionStep(toolName: string, args: unknown, projectDir?: strin
   // text onto exactly such a step at any unsuccessful settle. The
   // session project dir is the honest detail for a project-wide
   // compile, so the generic text can no longer misfire on it.
+  // AUDIT-MINOR (2026-12-10): lint_applet takes NO parameters either
+  // (same empty properties in geminiService.ts), so it joins the same
+  // fallback instead of staying output-less and detail-less.
   const detail =
     derivedDetail ||
-    ((toolName === 'compile_applet' || toolName === 'compileProject') && projectDir ? projectDir : '');
+    ((toolName === 'compile_applet' || toolName === 'compileProject' || toolName === 'lint_applet') && projectDir ? projectDir : '');
 
   return { kind, label, detail, filePath };
 }
@@ -6960,7 +6963,12 @@ The server will execute it immediately and send back the result so you can conti
   // no verdict). A compile failure here OVERRIDES the earlier pass —
   // the build is not verified — and becomes the brief; a pass with
   // verification already done needs no second verifyBuiltSite run.
-  if (didMutateFiles && (!verificationDone || !execCtx.lastCompileVerdict) && (repairCapStop as RepairBudgetCheck | null)?.capHit !== 'time') {
+  // AUDIT-MINOR (2026-12-10): also skip on a user STOP — a stopped
+  // turn must not gain a "still failing" verdict: the deterministic
+  // compile reports ok:false for a stopped turn, which would clear a
+  // genuine earlier verificationDone=true and append the failure note.
+  // Leave verificationDone/verdict untouched on a cancelled turn.
+  if (didMutateFiles && (!verificationDone || !execCtx.lastCompileVerdict) && (repairCapStop as RepairBudgetCheck | null)?.capHit !== 'time' && !isTurnCancelledFor(execCtx)) {
     const previewTarget = systemOptions.sessionId
       ? `/projects/${systemOptions.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
       : '/projects/index.html';
@@ -7010,7 +7018,9 @@ The server will execute it immediately and send back the result so you can conti
   // The per-round syncCheckpoint() calls all ran before this check, so
   // without this the post-loop verdict would never reach the checkpoint.
   syncCheckpoint();
-  if (didMutateFiles && !verificationDone && lastVerificationBrief) {
+  // AUDIT-MINOR (2026-12-10): no failure note on a user STOP — the
+  // turn was stopped, not failed; the stop note below is the reply.
+  if (didMutateFiles && !verificationDone && lastVerificationBrief && !isTurnCancelledFor(execCtx)) {
     committedText += `\n\n[⚠️ Note: live preview verification still failing after ${String(repairRounds)} of ${String(MAX_REPAIR_ROUNDS)} repair rounds — ${lastVerificationBrief}]`;
     // R1 H1: name a parked verify escalation in the delivered note, so
     // the turn does not silently claim a cheap repair was escalated.
@@ -8221,7 +8231,10 @@ export async function runGeminiAgentLoop(
   // OpenAI loop's final check above (in-loop verify hooks can mark a
   // turn verified via verifyBuiltSite with no deterministic compile
   // verdict). A compile failure overrides the earlier pass.
-  if (didMutateFiles && (!verificationDone || !execCtx.lastCompileVerdict) && (repairCapStop as RepairBudgetCheck | null)?.capHit !== 'time') {
+  // AUDIT-MINOR (2026-12-10): also skip on a user STOP — mirror of the
+  // OpenAI loop's guard above; a stopped turn must not gain a "still
+  // failing" verdict or lose a genuine earlier verificationDone=true.
+  if (didMutateFiles && (!verificationDone || !execCtx.lastCompileVerdict) && (repairCapStop as RepairBudgetCheck | null)?.capHit !== 'time' && !isTurnCancelledFor(execCtx)) {
     const previewTarget = systemOptions.sessionId
       ? `/projects/${systemOptions.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
       : '/projects/index.html';
@@ -8263,7 +8276,9 @@ export async function runGeminiAgentLoop(
   // deterministic compile verdict — persist both before the turn ends
   // (mirror of the OpenAI loop's post-final-check sync above).
   syncCheckpoint();
-  if (didMutateFiles && !verificationDone && lastVerificationBrief) {
+  // AUDIT-MINOR (2026-12-10): no failure note on a user STOP — mirror
+  // of the OpenAI loop's guard above.
+  if (didMutateFiles && !verificationDone && lastVerificationBrief && !isTurnCancelledFor(execCtx)) {
     committedText += `\n\n[⚠️ Note: live preview verification still failing after ${String(repairRounds)} of ${String(MAX_REPAIR_ROUNDS)} repair rounds — ${lastVerificationBrief}]`;
     // R1 H1: name a parked verify escalation in the delivered note, so
     // the turn does not silently claim a cheap repair was escalated.

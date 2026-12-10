@@ -81,6 +81,11 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+// Repo root (resolved from this file, not cwd — the suite chdirs to a
+// temp dir below, so static source reads must not use relative paths).
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 
 const TMP_DIR = await fs.mkdtemp(path.join(os.tmpdir(), 'wba-bg-disconnect-'));
 const CKPT_DIR = path.join(TMP_DIR, 'turn-checkpoints');
@@ -384,25 +389,26 @@ await check('2c. normalizeSettledSteps does not stamp a running server job as er
 // (2d) Poll policy: polling survives a spent stream re-attach budget.
 // ---------------------------------------------------------------------------
 await check('2d. status polling continues while the turn runs, even after the stream budget is spent', async () => {
-  // INTEGRATION ADAPTATION (merge step, 2026-12-10): slice C did NOT
-  // add a shouldKeepPollingTurnStatus export (assumption A2). The real
-  // poll policy lives in App.tsx's pollTurnStatusUntilSettled, whose
-  // continue/stop decision is exactly `!isSettledTurnStatus(status)`
-  // (src/lib/streamReattach.ts) — the loop has no budget check in it
-  // at all, so a spent stream budget cannot stop it. This check drives
-  // that real decision function and proves the independence from the
-  // spent stream budget.
-  const keepPolling = (status: string): boolean => !isSettledTurnStatus(status);
+  // AUDIT-MINOR (2026-12-10): the previous version of this check
+  // asserted a LOCALLY-DEFINED predicate (keepPolling = (status) =>
+  // !isSettledTurnStatus(status)) — it proved nothing about the real
+  // poll loop. The decision is now proven two ways: the REAL
+  // isSettledTurnStatus export (the loop's continue/stop decision,
+  // driven directly with no local wrapper) plus static assertions on
+  // the REAL poll loop body in src/App.tsx (the CLI-M2 pattern),
+  // showing it loops unboundedly on non-settled snapshots and never
+  // consults the stream re-attach budget.
 
-  // The poll path keeps going while the server says running…
-  assert.strictEqual(keepPolling('running'), true, 'polling must continue while the turn is running');
-  // …and stops exactly when the snapshot reports a terminal status.
-  assert.strictEqual(keepPolling('done'), false);
-  assert.strictEqual(keepPolling('error'), false);
-  assert.strictEqual(keepPolling('exhausted'), false);
-  assert.strictEqual(keepPolling('cancelled'), false);
+  // The real decision function: polling continues exactly while the
+  // snapshot says the turn is still running...
+  assert.strictEqual(isSettledTurnStatus('running'), false, 'running is not settled, polling must continue');
+  // ...and stops exactly when the snapshot reports a terminal status.
+  assert.strictEqual(isSettledTurnStatus('done'), true);
+  assert.strictEqual(isSettledTurnStatus('error'), true);
+  assert.strictEqual(isSettledTurnStatus('exhausted'), true);
+  assert.strictEqual(isSettledTurnStatus('cancelled'), true);
 
-  // …even after the live-stream re-attach budget is fully spent (the
+  // ...even after the live-stream re-attach budget is fully spent (the
   // live failure: 2 earlier breaks spent the budget, the 3rd break
   // during compile had no poll left to learn the server was alive).
   // The stream cap itself stays: it still bounds live re-attaches.
@@ -417,10 +423,38 @@ await check('2d. status polling continues while the turn runs, even after the st
   assert.strictEqual(budget.totalUsed, STREAM_BREAK_REATTACH_MAX_TOTAL_PER_SEND);
   assert.strictEqual(budget.canRetry(), false, 'stream re-attach stays capped at 9/send');
   assert.strictEqual(
-    keepPolling('running'),
-    true,
+    isSettledTurnStatus('running'),
+    false,
     'a spent stream budget must NOT stop status polling while the turn runs',
   );
+
+  // The REAL poll loop in src/App.tsx: pollTurnStatusUntilSettled.
+  // It must loop unboundedly until the snapshot reports a terminal
+  // status, and the 9-attempt stream cap must appear NOWHERE in it —
+  // the cap bounds live-stream re-attaches only.
+  const appSrc = await fs.readFile(path.join(REPO_ROOT, 'src', 'App.tsx'), 'utf-8');
+  const pollStart = appSrc.indexOf('const pollTurnStatusUntilSettled = async');
+  assert.ok(pollStart >= 0, 'pollTurnStatusUntilSettled must exist in src/App.tsx');
+  const nextFn = appSrc.indexOf('const reattachAfterStreamBreak = async', pollStart);
+  assert.ok(nextFn > pollStart, 'the poll loop body must end before the next function');
+  const pollBody = appSrc.slice(pollStart, nextFn);
+  assert.ok(pollBody.includes('for (;;)'), 'the status poll must loop unboundedly until settled');
+  assert.ok(
+    pollBody.includes('if (isSettledTurnStatus(snapshot.status))'),
+    'the poll must settle exactly when the snapshot reports a terminal status',
+  );
+  assert.ok(
+    pollBody.includes('Still running: stay silent and keep polling'),
+    'a still-running snapshot must fall through to the next poll, not fail',
+  );
+  assert.ok(pollBody.includes('turnStatusPollDelayMs(attempt)'), 'the poll must back off between attempts');
+  assert.ok(
+    pollBody.includes('TURN_STATUS_POLL_MISSING_GIVE_UP'),
+    'the only give-up is the missing-record streak, never the stream budget',
+  );
+  for (const budgetToken of ['StreamReattachBudget', 'canRetry', 'noteRetryScheduled', 'STREAM_BREAK_REATTACH_MAX_TOTAL_PER_SEND', 'totalUsed']) {
+    assert.ok(!pollBody.includes(budgetToken), `the status poll must never consult the stream budget (${budgetToken})`);
+  }
 });
 
 if (failures.length > 0) {

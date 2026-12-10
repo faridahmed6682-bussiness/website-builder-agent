@@ -303,6 +303,32 @@ try {
     assert.ok(!/\.on\('close',|\.once\('close',/.test(src), 'no res.on(close, …) handler registration may exist in apiOrchestrator.ts');
     assert.ok(src.includes('export { isTurnTimeLimitEnforced }'), 'the moved gate must stay re-exported from apiOrchestrator.ts');
   });
+
+  // --- 8. AUDIT-MINOR (2026-12-10): a user-stopped turn gets no
+  // "still failing" verdict — both post-loop final checks AND both
+  // failure-note paths are guarded by !isTurnCancelledFor(execCtx),
+  // so a stop leaves verificationDone/verdict untouched. And
+  // lint_applet joins compile_applet/compileProject in the
+  // mapToolToActionStep project-dir detail fallback (it takes no
+  // parameters either), so its step is never output-less AND
+  // detail-less.
+  await check('stopped turns skip the final compile check and the failure note; lint_applet gets the project-dir detail', async () => {
+    const src = fs.readFileSync(path.join(origCwd, 'server', 'agent', 'apiOrchestrator.ts'), 'utf-8');
+    const finalCheckLines = src.split('\n').filter((l) => l.includes('(!verificationDone || !execCtx.lastCompileVerdict)'));
+    assert.equal(finalCheckLines.length, 2, `both loops must have a post-loop final check, found ${String(finalCheckLines.length)}`);
+    for (const line of finalCheckLines) {
+      assert.ok(line.includes('!isTurnCancelledFor(execCtx)'), `final check must skip a stopped turn: ${line.trim()}`);
+    }
+    const noteLines = src.split('\n').filter((l) => l.includes('if (didMutateFiles && !verificationDone && lastVerificationBrief'));
+    assert.equal(noteLines.length, 2, `both loops must have a failure-note path, found ${String(noteLines.length)}`);
+    for (const line of noteLines) {
+      assert.ok(line.includes('!isTurnCancelledFor(execCtx)'), `failure note must skip a stopped turn: ${line.trim()}`);
+    }
+    assert.ok(
+      src.includes("(toolName === 'compile_applet' || toolName === 'compileProject' || toolName === 'lint_applet') && projectDir"),
+      'lint_applet must join the project-dir detail fallback in mapToolToActionStep',
+    );
+  });
 } finally {
   process.chdir(origCwd);
   if (savedDisable === undefined) delete process.env.DISABLE_TURN_TIMEOUT;
