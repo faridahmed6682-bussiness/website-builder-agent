@@ -816,16 +816,17 @@ export function startDeploy(opts: {
       }
     }
   }
-  // S10-L1: the old hard-cap loop here evicted the oldest job
-  // REGARDLESS of stage once all 50+ jobs were in-flight — deleting an
-  // in-flight job's record made the UI lose track of it mid-poll (GET
-  // /api/deploy/:jobId 404s) and dropped its in-flight guard, so a
-  // second Deploy click for the same repo started a parallel push +
-  // Render trigger (the double-deploy R2-H9 exists to prevent). The cap
-  // is therefore enforced over terminal jobs only (loop above); when
-  // every job is in-flight the map grows by one per deploy until jobs go
-  // terminal and are evicted. That growth is bounded by real
-  // concurrency (51 simultaneous deploys), not by a steady leak.
+  // R2 MEMORY F10: when every job is in-flight the loop above evicts
+  // nothing and the map grows by one per deploy. Hard-cap it: evict
+  // the oldest job regardless of stage — but never the job just
+  // created (it is the newest entry, so oldest-first never hits it
+  // while the map is over the cap for any other reason).
+  while (jobs.size > 50) {
+    const oldest = jobs.keys().next().value;
+    if (oldest === undefined || oldest === job.id) break;
+    dropGuardsForJob(oldest);
+    jobs.delete(oldest);
+  }
 
   const update = (patch: Partial<DeployJob>) => {
     Object.assign(job, patch, { updatedAt: new Date().toISOString() });
