@@ -25,7 +25,6 @@ const BANNED = [
   'api.openai.com',
   'cdn.tailwindcss.com',
   '<script src=',
-  '<link rel="stylesheet"',
   'XMLHttpRequest',
 ];
 // L16: the old '<img src="http' / 'fetch(' needles missed trivial
@@ -35,6 +34,16 @@ const BANNED_PATTERNS: Array<{ pattern: RegExp; label: string }> = [
   // Any external <img> src: any quote style (or none), any whitespace
   // around `=`, http(s) or protocol-relative.
   { pattern: /<img[^>]*\bsrc\s*=\s*["']?\s*(?:https?:)?\/\//i, label: 'external <img> src' },
+  // Any external URL inside a srcset (on <img> or <picture><source>):
+  // the URL may be any entry in the comma-separated list, not just the
+  // first, so allow other entries before it inside the quoted value.
+  { pattern: /<[^>]*\bsrcset\s*=\s*(?:"[^"]*(?:https?:)?\/\/[^"]*"|'[^']*(?:https?:)?\/\/[^']*'|[^\s>]*?(?:https?:)?\/\/[^\s>]*)/i, label: 'external srcset URL' },
+  // Any external <video> poster image.
+  { pattern: /<[^>]*\bposter\s*=\s*["']?\s*(?:https?:)?\/\//i, label: 'external <video> poster' },
+  // Any stylesheet <link>: any quote style (or none), any whitespace
+  // around `=`. (Was a double-quoted literal needle, so a single-quoted
+  // <link rel='stylesheet'> slipped through.)
+  { pattern: /<link[^>]*\brel\s*=\s*["']?stylesheet/i, label: 'external stylesheet <link>' },
   // fetch with any whitespace — or a /* */ comment — before the paren.
   { pattern: /\bfetch(?:\s|\/\*[\s\S]*?\*\/)*\(/, label: 'fetch(' },
 ];

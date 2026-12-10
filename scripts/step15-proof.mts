@@ -242,8 +242,22 @@ const previewServer = http.createServer((req, res) => {
     : ext === '.js' || ext === '.mjs' ? 'text/javascript; charset=utf-8'
     : ext === '.css' ? 'text/css; charset=utf-8'
     : ext === '.png' ? 'image/png'
+    : ext === '.jpg' || ext === '.jpeg' ? 'image/jpeg'
+    : ext === '.webp' ? 'image/webp'
+    : ext === '.gif' ? 'image/gif'
+    : ext === '.avif' ? 'image/avif'
+    : ext === '.ico' ? 'image/x-icon'
+    : ext === '.woff' ? 'font/woff'
+    : ext === '.woff2' ? 'font/woff2'
+    : ext === '.mp4' ? 'video/mp4'
     : ext === '.json' ? 'application/json; charset=utf-8'
-    : 'text/html; charset=utf-8';
+    : ext === '.txt' ? 'text/plain; charset=utf-8'
+    : ext === '.html' || ext === '.htm' ? 'text/html; charset=utf-8'
+    // Unknown types are NOT text/html: claiming html for a binary
+    // asset is the same MIME lie the .svg fix above removed, and it
+    // makes verify_live_preview's content-type check fail the resumed
+    // attempt on the stub instead of the build.
+    : 'application/octet-stream';
   fs.readFile(filePath).then((body) => {
     res.writeHead(200, { 'Content-Type': contentType });
     res.end(body);

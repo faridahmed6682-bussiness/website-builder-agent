@@ -292,14 +292,17 @@ assert.equal(
 // (a) Static imports, single- or multi-line: an import statement cannot
 // contain a semicolon, so [^;]*? confines each match to one statement
 // even when the `from '@google/genai'` lands on a later line (the old
-// line-by-line check only saw `import ...` lines). Only type-only is
+// line-by-line check only saw `import ...` lines). The specifier may
+// carry a subpath (`@google/genai/...`): a value import from a subpath
+// loads the SDK just as surely as the bare one, so it is caught here
+// and held to the same type-only rule. Only type-only is
 // allowed. The ^ anchor keeps prose/comments mentioning the SDK out of
 // the match.
 const moduleSrc = await readFile(
   new URL('../server/agent/antigravity.ts', import.meta.url),
   'utf-8',
 );
-const staticSdkImports = [...moduleSrc.matchAll(/^import\s+[^;]*?['"]@google\/genai['"]/gm)];
+const staticSdkImports = [...moduleSrc.matchAll(/^import\s+[^;]*?['"]@google\/genai(?:\/[^'"]*)?['"]/gm)];
 assert.ok(staticSdkImports.length >= 1, 'expected the type-only SDK import to exist');
 for (const m of staticSdkImports) {
   assert.match(m[0], /^import\s+type\b/, `only a type-only SDK import allowed, found: ${m[0].trim().slice(0, 120)}`);
@@ -307,7 +310,7 @@ for (const m of staticSdkImports) {
 // (b) Dynamic import(): the lazy load inside the default client factory
 // is the documented exception — the SDK loads at first real use, never
 // at module import time. Exactly one, inside that factory's body.
-const dynamicSdkImports = [...moduleSrc.matchAll(/import\(\s*['"]@google\/genai['"]\s*\)/g)];
+const dynamicSdkImports = [...moduleSrc.matchAll(/import\(\s*['"]@google\/genai(?:\/[^'"]*)?['"]\s*\)/g)];
 assert.equal(dynamicSdkImports.length, 1, `expected exactly one lazy dynamic SDK import, got ${String(dynamicSdkImports.length)}`);
 const factoryAt = moduleSrc.indexOf('export async function defaultAntigravityClientFactory');
 assert.ok(factoryAt >= 0, 'expected the default client factory');
