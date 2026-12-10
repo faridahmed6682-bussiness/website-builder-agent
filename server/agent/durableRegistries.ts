@@ -175,6 +175,14 @@ export function firestoreMirror<T>(
         // Best-effort: the file still holds the snapshot.
       }
     },
+    async delete(): Promise<void> {
+      try {
+        await ref.delete();
+      } catch {
+        // Best-effort: the file still holds the snapshot, and the
+        // next prune retries the delete.
+      }
+    },
   };
 }
 

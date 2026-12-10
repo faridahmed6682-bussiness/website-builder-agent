@@ -23,4 +23,8 @@ export interface CloudMirror<T> {
    * write resolves — the file still holds the snapshot and the next
    * hydrate adopts it up). */
   save(data: T, updatedAtMs: number): Promise<void>;
+  /** Delete the cloud record. Optional: registries that never delete
+   * need not implement it. Never throws — a failed delete resolves
+   * and the next prune retries it. */
+  delete?(): Promise<void>;
 }
