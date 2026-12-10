@@ -235,6 +235,26 @@ await check('L4: markModelExhausted no longer exists in modelChain.ts', async ()
   assert.ok(!src.includes('markModelExhausted'), 'dead helper must be deleted, not left exported');
 });
 
+// --- R2-P1-S11-M3: numeric/date slash segments stay out of the agent loop
+await check('S11-M3: dates and decimal divisions are not file paths', () => {
+  for (const q of ['what is 3.14/2?', 'what day is 12/25/2026?', '12/25/2026 কি বার?']) {
+    assert.notEqual(classifyIntentLocal(q), 'task', q);
+  }
+  assert.equal(classifyIntentLocal('what is 3.14/2?'), 'casual');
+  assert.equal(classifyIntentLocal('what day is 12/25/2026?'), 'casual');
+  // Bare forms are ambiguous (left to the fast-model classifier), but
+  // must NOT route to the agent loop as a path.
+  assert.equal(classifyIntentLocal('12/25/2026'), 'unclear');
+  assert.equal(classifyIntentLocal('3.14/2'), 'unclear');
+  assert.equal(classifyIntentLocal('1/2/3'), 'unclear');
+});
+await check('S11-M3: real paths and domains still route to the agent loop', () => {
+  // Bare forms: no task verb, so only the URL/code match can route them.
+  for (const q of ['src/components/Button', 'example.com/page', 'src/index.ts', '/usr/local/bin']) {
+    assert.equal(classifyIntentLocal(q), 'task', q);
+  }
+});
+
 // --- Cleanup ---------------------------------------------------------------
 Date.now = realNow;
 await fs.rm(tmp, { recursive: true, force: true }).catch(() => {});

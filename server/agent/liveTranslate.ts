@@ -71,14 +71,24 @@ export function normalizeTranslateLang(code: unknown): string {
  * to keep the translation prompt + reply inside one cheap completion. */
 export const MAX_TRANSLATE_CHUNK_CHARS = 3000;
 
+/** One translatable chunk plus the separator that followed it in the
+ * source text ('\n\n' after a paragraph break, '\n' after a line
+ * break, ' ' after a sentence end / space, '' after a hard mid-word
+ * cut or at the end). translateText rejoins with these so a cut after
+ * ". " does not gain a spurious paragraph break (R2-P1-S11-L4). */
+export interface TranslateChunk {
+  text: string;
+  sep: string;
+}
+
 /** Split page text into translatable chunks: paragraph breaks first,
  * then sentence ends, then a hard cut — never an empty chunk, never
  * over the cap. Pure function — exported for tests. */
-export function splitTranslateChunks(text: string, maxChars = MAX_TRANSLATE_CHUNK_CHARS): string[] {
-  const chunks: string[] = [];
-  const push = (piece: string): void => {
+export function splitTranslateChunksDetailed(text: string, maxChars = MAX_TRANSLATE_CHUNK_CHARS): TranslateChunk[] {
+  const chunks: TranslateChunk[] = [];
+  const push = (piece: string, sep: string): void => {
     const trimmed = piece.trim();
-    if (trimmed) chunks.push(trimmed);
+    if (trimmed) chunks.push({ text: trimmed, sep });
   };
   let rest = (text || '').replace(/\r\n/g, '\n');
   while (rest.length > maxChars) {
@@ -88,16 +98,30 @@ export function splitTranslateChunks(text: string, maxChars = MAX_TRANSLATE_CHUN
     if (cut < maxChars / 2) cut = window.lastIndexOf('. ');
     if (cut < maxChars / 2) cut = window.lastIndexOf('\n');
     if (cut < maxChars / 2) cut = window.lastIndexOf(' ');
+    // The separator is what stood at the cut point in the source:
+    // a paragraph break stays a paragraph break, a sentence end
+    // stays a single space, a hard cut stays glued (mid-word).
+    let sep = '';
+    if (cut > 0) {
+      if (window.slice(cut, cut + 2) === '\n\n') sep = '\n\n';
+      else if (window.slice(cut, cut + 2) === '. ') sep = ' ';
+      else if (window[cut] === ' ') sep = ' ';
+      else if (window[cut] === '\n') sep = '\n';
+    }
     if (cut <= 0) cut = maxChars;
     else if (window[cut] === ' ') cut += 1;
     else if (window.slice(cut, cut + 2) === '. ') cut += 2;
     else if (window.slice(cut, cut + 2) === '\n\n') cut += 2;
     else if (window[cut] === '\n') cut += 1;
-    push(rest.slice(0, cut));
+    push(rest.slice(0, cut), sep);
     rest = rest.slice(cut);
   }
-  push(rest);
+  push(rest, '');
   return chunks;
+}
+
+export function splitTranslateChunks(text: string, maxChars = MAX_TRANSLATE_CHUNK_CHARS): string[] {
+  return splitTranslateChunksDetailed(text, maxChars).map((c) => c.text);
 }
 
 /** Overall translate timeout (A20 M47): up to 3 sequential chatOnce
@@ -127,17 +151,22 @@ export interface LiveTranslation {
 export async function translateText(
   text: string,
   targetLangCode: unknown,
-  opts?: { overallTimeoutMs?: number },
+  opts?: { overallTimeoutMs?: number; truncated?: boolean },
 ): Promise<LiveTranslation> {
   const targetLang = normalizeTranslateLang(targetLangCode);
   const targetName = TRANSLATE_TARGET_LANGS[targetLang] || 'Bengali';
   const source = (text || '').trim();
   if (!source) throw new Error('Nothing to translate — the page has no text.');
   const capped = source.slice(0, MAX_LIVE_PAGE_TEXT_CHARS);
-  const truncated = source.length > MAX_LIVE_PAGE_TEXT_CHARS;
-  const chunks = splitTranslateChunks(capped);
+  // R2-P1-S11-M4: `truncated` is also true when the caller already
+  // capped the text — livePageText() slices to MAX_LIVE_PAGE_TEXT_CHARS
+  // itself, so translateLivePage() would otherwise never see a source
+  // longer than the cap and this flag could never fire on the tool
+  // path (the agent tool would never warn about the missing tail).
+  const truncated = source.length > MAX_LIVE_PAGE_TEXT_CHARS || opts?.truncated === true;
+  const chunks = splitTranslateChunksDetailed(capped);
   const chain = cheapChain();
-  const out: string[] = [];
+  const out: TranslateChunk[] = [];
   let skippedEmptyChunks = 0;
   let failedChunks = 0;
   // A20 M47: overall deadline across all chunks (default ~90 s).
@@ -152,7 +181,7 @@ export async function translateText(
     try {
       const result = await chatOnce({
         system: `You are a translator. Translate the following web-page text into ${targetName}. Output ONLY the translation — no introduction, no explanation, no commentary, no quotation marks around it. Keep the same line breaks and structure. Leave URLs, numbers, and proper names as they are unless they have a natural ${targetName} translation.`,
-        user: chunk,
+        user: chunk.text,
         chain,
         maxTokens: 4000,
         timeoutMs: Math.min(60000, remainingMs),
@@ -173,11 +202,16 @@ export async function translateText(
       skippedEmptyChunks += 1;
       continue;
     }
-    out.push(piece);
+    out.push({ text: piece, sep: chunk.sep });
   }
   if (out.length === 0) throw new Error('The translation came back empty.');
+  // R2-P1-S11-L4: rejoin with the separator recorded at each cut, not
+  // a blanket '\n\n' — a cut after ". " rejoins with a space and a
+  // hard mid-word cut rejoins glued, so no blank line appears
+  // mid-sentence; only a real paragraph-break cut gets '\n\n'.
+  const translatedText = out.map((p, i) => (i === 0 ? p.text : out[i - 1].sep + p.text)).join('');
   return {
-    translatedText: out.join('\n\n'),
+    translatedText,
     targetLang,
     targetName,
     sourceChars: capped.length,
@@ -193,5 +227,10 @@ export async function translateText(
 export async function translateLivePage(sessionId: string, targetLangCode: unknown): Promise<LiveTranslation> {
   if (!sessionId) throw new Error('translateLivePage needs a session id.');
   const page = await livePageText(sessionId);
-  return translateText(page.text, targetLangCode);
+  // R2-P1-S11-M4: pass livePageText's own truncation flag through —
+  // the page text is already capped at MAX_LIVE_PAGE_TEXT_CHARS here,
+  // so translateText() cannot detect the cap from the text length
+  // alone, and the agent tool / HTTP route must still report that
+  // only the first part of the page was translated.
+  return translateText(page.text, targetLangCode, { truncated: page.truncated });
 }

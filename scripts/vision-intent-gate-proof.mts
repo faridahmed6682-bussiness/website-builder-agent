@@ -43,6 +43,14 @@ for (const q of [
   'what do you think of this photo',
   'এই ছবিটা কেমন?',
   'ছবিটা দেখো',
+  // R2-P1-S11-M2: deictic questions — no image noun, the pronoun is
+  // the reference to the attached image.
+  'what is this?',
+  "what's that?",
+  'describe this',
+  'is this real?',
+  'এইটা কী?',
+  'এটা কেমন?',
 ]) {
   ok(`asks about the image -> true: "${q}"`, () => {
     assert.equal(asksAboutImage(q), true, `expected true for "${q}"`);
@@ -51,6 +59,7 @@ for (const q of [
 for (const q of [
   'hi',
   'nice pic!',
+  'nice, this!',
   'thanks',
   'this picture is beautiful',
   'build a site like this design',

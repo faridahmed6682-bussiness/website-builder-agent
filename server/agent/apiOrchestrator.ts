@@ -10,7 +10,7 @@ import { matchSkillsForPrompt, getSkillByName } from "./skillsRegistry.ts";
 import { autoDeployWebsiteFromText, getNexusSystemInstruction, prepareGeminiHistoryAndLastMessage, type SystemInstructionOptions } from "./websiteDeployer.ts";
 import { routeTurnModel, turnReasoningEffort, classifyTask, modeTurnTask, pickPlanningEffort, planningChain, cheapChain, chatOnce, chatChain, firstCheapOpenRouterFreeModel, type PlanningEffort } from "./llmClient.ts";
 import { getRouterApiKey, isRouterKeyVisibleTo, NO_PROVIDER_KEYS_MESSAGE, NO_PROVIDER_KEYS_CODE, KEY_POOL_READ_FAILED_MESSAGE } from "../router/keys.ts";
-import { decideIntent, getCasualSystem, TASK_VERBS, isMidTaskConfirmation, detectPreferredBuildStack, type BuildStack } from "./intentGate.ts";
+import { decideIntent, getCasualSystem, TASK_VERBS, URL_OR_CODE_RE, isMidTaskConfirmation, detectPreferredBuildStack, type BuildStack } from "./intentGate.ts";
 import { loadPerChatMemory, buildPerChatMemoryBlock, recordChatTurn } from "./perChatMemory.ts";
 import { buildBasePrompt, loadPersona } from "./persona.ts";
 import { matchDirectCommand, resolveBrowserWork, getCachedToolResult, setCachedToolResult, applyDirectEdit } from "./directTools.ts";
@@ -3622,8 +3622,14 @@ export function skillNameFromArgs(args: unknown): string | null {
 function isCasualOrConversationalOnly(promptText: string): boolean {
   const trimmed = (promptText || '').trim();
   if (!trimmed) return false;
-  // Never treat as casual if it contains URLs, file paths, code fences, or build/inspect keywords
-  if (/https?:\/\/|```|[a-z0-9_-]+\.(tsx?|jsx?|html|css|json|py|md)\b|[/\\]/i.test(trimmed)) {
+  // Never treat as casual if it contains URLs, file paths, code fences, or build/inspect keywords.
+  // R2-P1-S11-L3: this used to inline its own copy of the URL/code test
+  // with a trailing bare `|[/\\]`, which matched ANY "/" — the precise
+  // pattern the M2 fix removed from the intent gate ("and/or", "yes/no",
+  // "50/50", "12/25" all returned "not casual" here). It now shares
+  // URL_OR_CODE_RE from intentGate.ts, so the two slash rules cannot
+  // drift apart again.
+  if (URL_OR_CODE_RE.test(trimmed)) {
     return false;
   }
   if (isActionOrBuildPrompt(trimmed)) {

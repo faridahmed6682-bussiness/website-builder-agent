@@ -206,6 +206,11 @@ export async function describeLivePageText(pageText: string, task: string): Prom
  * caller falls back to page text instead of surfacing the refusal as
  * an answer. */
 export async function describeLiveView(imageBase64: string, task: string): Promise<{ text: string; model: string; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_tokens?: number } }> {
+  // R2-P1-S11-L1: mirror the describeImage guard — an empty frame used
+  // to be sent text-only (chatOnce attaches the image only when
+  // imageBase64 is truthy) and the model could hallucinate a page
+  // description from the prompt alone.
+  if (!imageBase64 || !imageBase64.trim()) throw new Error('No image provided to describe.');
   const chain = browserVisionChain();
   const { text, model, usage } = await chatOnce({
     system: LIVE_VIEW_SYSTEM,
@@ -281,7 +286,21 @@ const VISUAL_QA_DEFECT_RE = /\b(clipped|clip|overlap(?:s|ping|ped)?|broken|cut o
 // scrolling ("scrolls smoothly") before the defect test. A real defect
 // named alongside a negation ("no issues, but the footer is clipped")
 // still fails: only the negated span is removed.
-const NEGATED_DEFECT_RE = /\b(no|without|zero|none|not)\b[^,.;]{0,40}?\b(defect\w*|issue\w*|problem\w*|clipped|clip|overlap\w*|broken|overflow\w*|scroll\w*|missing|blank|hidden|truncated|distorted|garbled|unreadable|misalign\w*|cropped|cut\s*off|cutoff)\b/gi;
+// R2-P1-S11-M1: one negation can govern TWO defect words ("no issues or
+// problems", "no scrolling issues", "no defects or clipping") — the old
+// pattern stopped at the first defect word and left the second behind
+// for VISUAL_QA_DEFECT_RE to fire on. The negated span now repeats:
+// after the first defect word, further defect words may follow joined
+// by "or"/"and", a plain space ("scrolling issues"), or up to two
+// filler words ("broken images or missing text"). The repeat cannot
+// cross a clause boundary (, . ;) — a real defect after one ("no
+// issues, but the footer is clipped") still fails. "nothing" ("nothing
+// is broken") and "free of" ("free of defects") are negation heads too.
+const DEFECT_WORD_SRC = String.raw`(defect\w*|issue\w*|problem\w*|clipped|clip|overlap\w*|broken|overflow\w*|scroll\w*|missing|blank|hidden|truncated|distorted|garbled|unreadable|misalign\w*|cropped|cut\s*off|cutoff)`;
+const NEGATED_DEFECT_RE = new RegExp(
+  `\\b(?:no|nothing|without|zero|none|not|free\\s+of)\\b[^,.;]{0,40}?\\b${DEFECT_WORD_SRC}\\b(?:\\s+(?:(?:or|and)\\s+)?(?:\\w+\\s+){0,2}?${DEFECT_WORD_SRC}\\b)*`,
+  'gi',
+);
 const PRAISED_SCROLL_RE = /\b(scroll\w*|overflow\w*)\s+(smoothly|fine|well|correctly|normally|as expected)\b/gi;
 
 export function parseVisualQAVerdict(raw: string): { passed: boolean; findings: string } {
@@ -307,6 +326,11 @@ export function parseVisualQAVerdict(raw: string): { passed: boolean; findings: 
  * (incl. an empty reply) — callers treat that as "no QA this round" and
  * the deterministic verification result stands on its own. */
 export async function visualQACheck(imageBase64: string, task: string): Promise<{ passed: boolean; findings: string; model: string; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_tokens?: number } }> {
+  // R2-P1-S11-L2: same guard as describeImage/describeLiveView — an
+  // empty screenshot used to be sent text-only and the model could
+  // return a verdict about a screenshot it never saw (a hallucinated
+  // PASS would certify a broken site).
+  if (!imageBase64 || !imageBase64.trim()) throw new Error('No image provided to describe.');
   const chain = browserVisionChain();
   const { text, model, usage } = await chatOnce({
     system: VISUAL_QA_SYSTEM,
@@ -329,13 +353,25 @@ export async function visualQACheck(imageBase64: string, task: string): Promise<
 // describe/ask verb ("what", "describe", "tell", "show", "explain", "look",
 // "কী", "বলো", "দেখো", ...) means the answer needs the image content —
 // e.g. "what's in this image?", "describe this image", "এই ছবিটা কেমন?".
-// A bare greeting or praise ("hi", "nice pic!") does not: the image is
-// incidental there and no vision call is warranted.
+// R2-P1-S11-M2: a deictic pronoun + question shape ("what is this?",
+// "describe this", "এইটা কী?") counts too — the pronoun refers to the
+// attached image. A bare greeting or praise ("hi", "nice pic!") does
+// not: the image is incidental there and no vision call is warranted.
 const IMAGE_NOUN_RE = /\b(image|picture|photo|screenshot|pic|design)\b|ছবি|স্ক্রিনশট|ডিজাইন/i;
 const IMAGE_QUESTION_RE = /[?？]|\b(what|describe|tell|show|explain|look|see|how|why)\b|কী|কি|ব্যাখ্যা|বুঝিয়ে|বুঝিয়ে|দেখো|বলো/i;
+// R2-P1-S11-M2: deictic reference to the attached image — "this" /
+// "that" / "it", এইটা / এটা / ওইটা. The most natural questions about
+// an uploaded image use a pronoun, not an image noun ("what is this?",
+// "describe this", "এইটা কী?").
+const IMAGE_DEICTIC_RE = /\b(this|that|it)\b|এইটা|এটা|ওইটা/i;
 
 export function asksAboutImage(prompt: string): boolean {
   const text = (prompt || '').trim();
   if (!text) return false;
-  return IMAGE_NOUN_RE.test(text) && IMAGE_QUESTION_RE.test(text);
+  if (IMAGE_NOUN_RE.test(text) && IMAGE_QUESTION_RE.test(text)) return true;
+  // Deictic + question/describe shape: the pronoun IS the reference,
+  // and this function is only consulted when an image is actually
+  // attached, so it unambiguously refers to the image. A bare-praise
+  // shape ("nice, this!") has no question verb / "?" and still fails.
+  return IMAGE_DEICTIC_RE.test(text) && IMAGE_QUESTION_RE.test(text);
 }

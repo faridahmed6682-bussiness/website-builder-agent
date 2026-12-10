@@ -18,7 +18,7 @@ import { Octokit } from 'octokit';
 import AdmZip from 'adm-zip';
 import { pushFilesToGitHub, resolveGitHubToken, sanitizeRepoPath } from './githubPush.ts';
 import { mintGitHubAppInstallationToken } from './githubAppToken.ts';
-import { runBrowseTask, runBrowseJob, getScreenshot, resumeBrowseJob, isWorkerConfigured, startLiveSession, liveAction, liveInput, getLiveFrame, getLiveSnapshot, getLiveHistory, isLiveRef, snapshotHasRef, isPoolFullError, isWorkerPausedError, liveFindText, livePageText, getLiveSessionCookies, adoptLiveSession, livePermissionLabel, liveReaderText, liveSetViewport, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, canAccessLiveSession, validateLiveUrl } from './browserWorker.ts';
+import { runBrowseTask, runBrowseJob, getScreenshot, resumeBrowseJob, isWorkerConfigured, startLiveSession, liveAction, liveInput, getLiveFrame, getLiveSnapshot, getLiveHistory, isLiveRef, snapshotHasRef, isPoolFullError, isWorkerPausedError, liveFindText, livePageText, getLiveSessionCookies, adoptLiveSession, livePermissionLabel, liveReaderText, liveSetViewport, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, MAX_LIVE_PAGE_TEXT_CHARS, canAccessLiveSession, validateLiveUrl } from './browserWorker.ts';
 import { translateLivePage, normalizeTranslateLang, TRANSLATE_TARGET_LANGS } from './liveTranslate.ts';
 import { searchWeb, formatSearchResults } from './webSearch.ts';
 import { chatOnce, codingChain } from './llmClient.ts';
@@ -3290,9 +3290,26 @@ async function execBrowserTranslate(args: ToolArgs, execCtx?: LiveExecCtx): Prom
     const translated = await translateLivePage(id, targetLang);
     const n = liveTabNumber(execCtx, tab);
     const shown = translated.translatedText.slice(0, 4000);
-    const note = translated.translatedText.length > shown.length
-      ? ` (translation continues — this is the first ${String(shown.length)} chars)`
-      : '';
+    // R2-P1-S11-M4: the tool used to report success: true for a partial
+    // translation and never mention the missing passages — the only
+    // note covered the 4000-char display cut, not missing content.
+    // The counters exist precisely so the caller can warn: failed /
+    // empty chunks are missing passages, and `truncated` means only
+    // the first MAX_LIVE_PAGE_TEXT_CHARS of the page were translated.
+    // Still success: true with the warning — the translated chunks are
+    // usable — but never a silent "complete" translation.
+    const notes: string[] = [];
+    if (translated.translatedText.length > shown.length) {
+      notes.push(`translation continues — this is the first ${String(shown.length)} chars`);
+    }
+    const missing = translated.failedChunks + translated.skippedEmptyChunks;
+    if (missing > 0) {
+      notes.push(`${String(missing)} of ${String(translated.chunks)} passage${translated.chunks === 1 ? '' : 's'} could not be translated and ${missing === 1 ? 'is' : 'are'} missing from the text below`);
+    }
+    if (translated.truncated) {
+      notes.push(`the page text was capped at ${String(MAX_LIVE_PAGE_TEXT_CHARS)} characters, so only the first part of the page was translated`);
+    }
+    const note = notes.length > 0 ? ` (${notes.join('; ')})` : '';
     return { success: true, message: `Live browser tab ${String(n)} translated into ${targetName}${note}:\n${shown}`, liveSessionId: id };
   } catch (err: unknown) {
     return { error: livePausedError(err) ?? errMsg(err) };

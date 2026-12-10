@@ -47,7 +47,7 @@ const {
   verifyPreviewTargetRefusal,
   listSessionHtmlFiles,
 } = await import('../geminiService.js');
-const { parseVisualQAVerdict } = await import('../vision.js');
+const { parseVisualQAVerdict, describeLiveView, visualQACheck } = await import('../vision.js');
 const { runVisualQA, truncateFindingsAtBullet, verifyBuiltSite } = await import('../apiOrchestrator.js');
 
 const failures: string[] = [];
@@ -184,6 +184,36 @@ await check('ISSUES: fails with the marker stripped', () => {
 });
 await check('empty verdict fails', () => {
   assert.equal(parseVisualQAVerdict('').passed, false);
+});
+await check('R2-P1-S11-M1: one negation governing two defect words still passes', () => {
+  for (const v of [
+    'PASS, no issues or problems',
+    'PASS, no scrolling issues',
+    'PASS, no defects or clipping',
+    'PASS, nothing is broken',
+    'PASS, free of defects',
+    'PASS, no broken images or missing text',
+  ]) {
+    assert.deepEqual(parseVisualQAVerdict(v), { passed: true, findings: '' }, v);
+  }
+});
+await check('R2-P1-S11-M1: a real defect after a negation still fails', () => {
+  const v = parseVisualQAVerdict('PASS, no issues, but the footer is clipped');
+  assert.equal(v.passed, false, 'caveat naming a defect must fail');
+  assert.ok(v.findings.includes('clipped'), `finding kept: ${v.findings}`);
+});
+await check('R2-P1-S11-L1/L2: describeLiveView / visualQACheck throw on an empty image', async () => {
+  for (const fn of [describeLiveView, visualQACheck]) {
+    for (const bad of ['', '   ']) {
+      let caught: unknown = null;
+      try {
+        await fn(bad, 'test task');
+      } catch (err) {
+        caught = err;
+      }
+      assert.ok(caught instanceof Error && /No image provided/.test(caught.message), `empty image must throw, got: ${String(caught)}`);
+    }
+  }
 });
 
 // ---------------------------------------------------------------- M35

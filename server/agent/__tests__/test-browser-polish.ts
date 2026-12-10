@@ -80,6 +80,7 @@ const {
   translateText,
   translateLivePage,
   splitTranslateChunks,
+  splitTranslateChunksDetailed,
   normalizeTranslateLang,
 } = await import('../liveTranslate.ts');
 const {
@@ -266,6 +267,30 @@ await check('translateLivePage: reads the page, then translates it', async () =>
   assert.strictEqual(out.sourceChars, 'Hello world. This is a test page.'.length);
 });
 
+await check('R2-P1-S11-L4: sentence-end cuts rejoin with a space, not a blank line', async () => {
+  // Many sentences, no paragraph breaks: every cut lands on ". ".
+  const text = Array.from({ length: 120 }, (_, i) => `This is sentence number ${String(i)} of the page.`).join(' ');
+  const detailed = splitTranslateChunksDetailed(text);
+  assert.ok(detailed.length >= 2, `must split into 2+ chunks, got ${String(detailed.length)}`);
+  assert.ok(detailed.slice(0, -1).every((c) => c.sep === ' '), `every cut but the last must be a sentence-end space, got: ${JSON.stringify(detailed.map((c) => c.sep))}`);
+  const out = await translateText(text, 'en');
+  assert.ok(!out.translatedText.includes('\n\n'), `no spurious paragraph break may appear mid-sentence, got: ${JSON.stringify(out.translatedText.slice(0, 200))}`);
+});
+
+await check('R2-P1-S11-L4: paragraph-break cuts keep the blank line, hard cuts stay glued', async () => {
+  const para = 'This is a paragraph of the page with several words in it, describing the content in detail for the reader. ';
+  const text = Array.from({ length: 8 }, () => para.repeat(6).trim()).join('\n\n');
+  const detailed = splitTranslateChunksDetailed(text);
+  assert.ok(detailed.length >= 2, `must split into 2+ chunks, got ${String(detailed.length)}`);
+  assert.ok(detailed.slice(0, -1).some((c) => c.sep === '\n\n'), 'at least one cut must be a paragraph break');
+  const out = await translateText(text, 'en');
+  assert.ok(out.translatedText.includes('\n\n'), 'a real paragraph break must survive the rejoin');
+  // The long session is one unbroken run: hard cuts rejoin glued.
+  const long = await translateLivePage('long', 'en');
+  assert.strictEqual(long.truncated, true);
+  assert.ok(!long.translatedText.includes('\n\n'), 'a hard mid-word cut must not gain a blank line');
+});
+
 // ---------------------------------------------------------------------------
 // Address history (pure helpers, fake store)
 // ---------------------------------------------------------------------------
@@ -368,6 +393,25 @@ await check('browser_translate: unknown target_lang falls back to Bengali', asyn
   const result = await executeNexusTool('browser_translate', { target_lang: 'xx' }, polishCtx());
   assert.strictEqual(result.error, undefined);
   assert.ok(typeof result.message === 'string' && /Bengali/.test(result.message), 'an unknown language must fall back to Bengali');
+});
+
+await check('R2-P1-S11-M4: a complete translation carries no missing-passage warning', async () => {
+  const result = await executeNexusTool('browser_translate', {}, polishCtx());
+  assert.strictEqual(result.success, true);
+  assert.ok(typeof result.message === 'string' && !/could not be translated|only the first part/.test(result.message), `a complete translation must not warn, got: ${String(result.message)}`);
+});
+
+await check('R2-P1-S11-M4: a truncated page warns that only the first part was translated', async () => {
+  const longCtx = {
+    liveSessions: [{ id: 'long', url: 'https://a.example/page' }],
+    liveSessionId: 'long',
+    liveSessionUrl: 'https://a.example/page',
+  };
+  const result = await executeNexusTool('browser_translate', {}, longCtx);
+  assert.strictEqual(result.error, undefined, `truncated translate must not error, got: ${String(result.error)}`);
+  assert.strictEqual(result.success, true, 'the translated chunks are still usable');
+  assert.ok(typeof result.message === 'string' && /only the first part of the page was translated/.test(result.message), `message must warn about truncation, got: ${String(result.message)}`);
+  assert.ok(typeof result.message === 'string' && /8000/.test(result.message), 'message must name the cap');
 });
 
 await check('browser_viewport: mobile preset reports 360x800', async () => {

@@ -158,7 +158,14 @@ const CONFIRM_RE = /^(yes|yeah|yep|sure|go ahead|continue|proceed|resume|retry|t
 // ("example.com/page"). Single-slash casual phrasing no longer matches;
 // single-segment files ("src/index.ts") are already caught by the
 // filename-extension alternative.
-const URL_OR_CODE_RE = /https?:\/\/|```|[a-z0-9_-]+\.(tsx?|jsx?|html|css|json|py|md)\b|\b[\w-]+(?:\.[\w-]+)+[/\\][\w./-]*|(?:[/\\][\w.-]+){2,}/i;
+// R2-P1-S11-M3: two alternatives still matched purely numeric segments
+// — "12/25/2026" via the path alternative, "3.14/2" via the dotted
+// domain alternative. Both now require at least one letter in the
+// slash run (lookahead): a real path/domain segment almost always
+// contains a letter, while dates and decimal divisions are all
+// digits/dots. Exported so the orchestrator's cheap pre-check
+// (isCasualOrConversationalOnly) shares it instead of drifting.
+export const URL_OR_CODE_RE = /https?:\/\/|```|[a-z0-9_-]+\.(tsx?|jsx?|html|css|json|py|md)\b|\b(?=[\w.-]*[A-Za-z])[\w-]+(?:\.[\w-]+)+[/\\][\w./-]*|(?=[/\\][\w./-]*[A-Za-z])(?:[/\\][\w.-]+){2,}/i;
 
 export type HistoryTurn = { role?: string; parts?: Array<{ text?: string } | string>; text?: string; content?: string };
 
