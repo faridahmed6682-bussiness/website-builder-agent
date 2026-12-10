@@ -70,6 +70,23 @@ export interface TurnCheckpointSnapshot {
   geminiLastToolResults?: string;
   geminiHasProgress?: boolean;
   openAiTailMessages?: PersistedOpenAIMessageSummary[];
+  /** D-slice (2026-12-10): the latest deterministic server-side
+   * compile verdict this turn (run after the parallel coders and in
+   * the post-loop final check — never via the model). Persisted so a
+   * re-attach/resume reads the verdict instead of re-running the
+   * check. `brief` is the human-readable verdict (≤1000 chars);
+   * `timedOut` means the check did not complete, never a pass. */
+  compileVerdict?: TurnCompileVerdict;
+}
+
+/** D-slice (2026-12-10): one deterministic compile verdict. Shared
+ * shape for the checkpoint snapshot (above), the agent loops'
+ * TurnCheckpoint, and ToolExecutionContext.lastCompileVerdict. */
+export interface TurnCompileVerdict {
+  ok: boolean;
+  brief: string;
+  atMs: number;
+  timedOut?: boolean;
 }
 
 export interface PersistedTurnRecord {

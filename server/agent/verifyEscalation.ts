@@ -107,6 +107,28 @@ export const TURN_MAX_MS = 10 * 60 * 1000;
  * instead of ending. */
 export const MAX_FINAL_ROUND_EXTENSIONS = 1;
 
+/**
+ * Determines whether the turn-level wall-clock time limit (TURN_MAX_MS)
+ * is enforced. Moved here from apiOrchestrator.ts (D-slice, 2026-12-10)
+ * so parallelBuild.ts can call the same gate without importing the
+ * orchestrator (which would be a module cycle: the orchestrator
+ * imports parallelBuild). Single change point — every enforcement
+ * site (tool start, verify, round boundary, coder abort) must call
+ * this, never re-check the env vars inline.
+ * User request: "১০ মিনিটের টার্ন সময সীমা কোন থাকবে না, যতক্ষণ কাজ শেষ করতে লাগে কাজ করতে থাকবে"
+ * In live operation, turn time limits are disabled so builds, background coders,
+ * and verifications run to completion without being cut off.
+ * Timeouts remain active in automated test suites (NODE_ENV === 'test') or when
+ * explicitly enabled via ENABLE_TURN_TIMEOUT='true' or caller-supplied turnDeadlineMs.
+ */
+export function isTurnTimeLimitEnforced(execCtx?: { turnDeadlineMs?: number }): boolean {
+  if (process.env.DISABLE_TURN_TIMEOUT === 'true') return false;
+  if (process.env.ENABLE_TURN_TIMEOUT === 'true') return true;
+  if (process.env.NODE_ENV === 'test') return true;
+  if (execCtx?.turnDeadlineMs !== undefined) return true;
+  return false;
+}
+
 export type RepairCapHit = 'rounds' | 'escalation' | 'tokens' | 'time' | 'visual-only-third-round';
 
 /** Snapshot of the per-turn repair budget, as the loops hold it. */

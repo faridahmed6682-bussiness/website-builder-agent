@@ -32,6 +32,7 @@ import { chatOnce, cheapChain } from "./llmClient.ts";
 import { loadStore, saveStoreSoon, newId } from "./nexusStore.ts";
 import { addLlmStep, costTierOfModel, estimateTokens, type TurnUsage } from "./usage.ts";
 import { getServerAuthToken } from "../auth.ts";
+import type { TurnCompileVerdict } from "./turnState.ts";
 
 export interface AskQuestionItem {
   question: string;
@@ -151,6 +152,13 @@ export interface ToolExecutionContext {
    * type-error failures this turn, charged in executeToolWithLiveEvents
    * and added to repairRounds in checkRepairBudget. */
   repeatedCompileFailures?: number;
+  /** D-slice (2026-12-10): the latest deterministic server-side
+   * compile verdict this turn, set by runDeterministicCompileCheck in
+   * apiOrchestrator.ts (which runs compile_applet directly after the
+   * parallel coders and in the post-loop final check — never via the
+   * model). The agent loops persist it into the turn checkpoint, so a
+   * re-attach/resume reads it instead of re-running the check. */
+  lastCompileVerdict?: TurnCompileVerdict;
   /** Raw user prompt threaded by the agent orchestrator for destructive
    * tool confirmation gates (e.g. Railway MCP). */
   userMessage?: string;
@@ -6460,6 +6468,191 @@ export async function runProjectScript(
   };
 }
 
+/**
+ * D-slice (2026-12-10): the compile_applet checker as a directly-callable
+ * function — the `compile_applet` tool case below is a thin wrapper around
+ * it. The orchestrator calls this checker server-side (via
+ * executeToolWithLiveEvents, which emits the verdict step) after the
+ * parallel coders and in the post-loop final check, instead of telling
+ * the model to call compile_applet and hoping the stream survives.
+ * Returns the same record shape the tool case always returned.
+ */
+export async function runCompileAppletCheck(
+  execCtx?: ToolExecutionContext,
+): Promise<Record<string, unknown>> {
+  // H41 (round-2): checks the current session's project dir. When the
+  // session workspace has no local node_modules (Sandpack React/TS apps),
+  // use the in-process cross-file import/export/type checker with workspace
+  // @types fallback instead of raw `tsc ...files` (which fails on JSX and
+  // ignores tsconfig.json).
+  // VER-L4: the owned dir (ownership-checked) instead of the bare
+  // session dir — a foreign session id must not type-check another
+  // pairing's project.
+  const owned = await ownedSessionProjectDir(execCtx);
+  if ('error' in owned) return { success: false, message: owned.error };
+  const projectDir = owned.dir;
+  let tsFiles: string[] = [];
+  try { tsFiles = await listFilesWithExtension(projectDir, ['.ts', '.tsx']); } catch { /* fall through */ }
+  if (tsFiles.length === 0) {
+    clearCompileFailureTracking(projectDir);
+    if (execCtx?.sessionId) recordCompileVerdict(execCtx.sessionId, { ok: true, typeErrors: false, atMs: Date.now() });
+    return { success: true, message: 'No TypeScript files in this session project — nothing to compile.', stdout: '' };
+  }
+  // BVF §1 step 4: hard gate at the entry, before either checker
+  // branch — a real-npm React session with no package.json cannot
+  // compile meaningfully (a Sandpack-only React session has no
+  // npm signal, so this gate lets it through to the checker).
+  // meaningfully. Same canonical message as the §3 step-2 fail-fast
+  // inside the in-process branch (one shared helper), so the two
+  // layers are indistinguishable and either one firing reports the
+  // same diagnosable failure. (This entry gate fires first; the
+  // in-process check is the second layer if the entry gate is ever
+  // bypassed.)
+  if (await missingReactScaffold(projectDir)) {
+    return { success: false, message: reactScaffoldGateMessage('compile'), output: '' };
+  }
+  const hasLocalNodeModules = await fs.stat(path.join(projectDir, 'node_modules')).then((s) => s.isDirectory()).catch(() => false);
+  if (!hasLocalNodeModules) {
+    // BVF compile (plan §3 step 2): without package.json the
+    // checker cannot know which deps are declared (unlisted-dep
+    // detection is gated on it), so running it emits a TS dump
+    // that goes stale the moment an install lands. Fail fast
+    // instead — do not run the checker, do not return a TS dump.
+          // Gap A: ALSO requires the npm signal (isRealNpmProject) —
+          // a Sandpack-only React session (.tsx, react imports only)
+          // proceeds to the checker as before; only a real-npm session
+          // fails fast here.
+    // Audit 06:45: fires on a React signal only (.tsx/.jsx or a
+    // react import), not on bare .ts files — a plain .ts session
+    // has no npm deps to declare and proceeds to the checker.
+    // No fatal tsconfig.json check (defaults cover it) and no
+    // node_modules requirement (this Sandpack path is legitimate
+    // once package.json exists and declares the deps).
+    const hasPkgJson = await fs.stat(path.join(projectDir, 'package.json')).then((s) => s.isFile()).catch(() => false);
+          if (!hasPkgJson && (await sessionHasReactSignal(tsFiles)) && (await isRealNpmProject(projectDir))) {
+      return { success: false, message: NO_PACKAGE_JSON_COMPILE_MESSAGE, output: '' };
+    }
+    // M9: checkProjectImportsAndTypes caches per project dir +
+    // file mtimes, so lint_applet in the same turn reuses this
+    // result instead of re-running the check (H7).
+    const checkRes = await checkProjectImportsAndTypes(projectDir);
+    // M14: a crashed type-check is a failed check, not a clean
+    // verification — say so instead of claiming TypeScript passed.
+    if (checkRes.typeCheckError) {
+      const output = checkRes.issues.map((i) => `${i.file}${i.line ? `:${String(i.line)}` : ''} [${i.code}] ${i.message}`).join('\n');
+      return {
+        success: false,
+        message: `Build check did not complete — the TypeScript check failed to run (${checkRes.typeCheckError}). TypeScript was not verified.`,
+        output: output || checkRes.typeCheckError,
+        // D-slice: a budget timeout is "did not complete", not a
+        // compilation error — same timedOut shape as the tsc branch.
+        ...(checkRes.timedOut ? { timedOut: true } : {}),
+      };
+    }
+    if (!checkRes.ok) {
+      const output = checkRes.issues.map((i) => `${i.file}${i.line ? `:${String(i.line)}` : ''} [${i.code}] ${i.message}`).join('\n');
+      const unlisted = checkRes.unlistedDependencies ?? [];
+      const shown = checkRes.issues.slice(0, 5).map((i) => `${i.file}${i.line ? `:${String(i.line)}` : ''} [${i.code}] ${i.message}`).join('; ');
+      const hasTypeErrors = checkRes.issues.some((i) => /^TS\d+/.test(i.code) || i.category === 'type-error');
+      if (execCtx?.sessionId) {
+        recordCompileVerdict(execCtx.sessionId, { ok: false, typeErrors: hasTypeErrors, atMs: Date.now() });
+      }
+      const repeated = noteCompileFailure(projectDir, output);
+      // 2026-12-06: the generic message hid WHICH import/file
+      // failed, so the model retried the install with the wrong (or
+      // no) package names. Name the failures in the message itself
+      // — the model acts on the message, and the user-visible log
+      // shows it too — and tell it to install first when deps are
+      // unlisted, so the install succeeds BEFORE the next compile.
+      const installHint = unlisted.length > 0
+        ? ` Install the missing packages FIRST with install_applet_package (PackageNames: [${unlisted.map((n) => `'${n}'`).join(', ')}]) and only then compile again.`
+        : '';
+      const repeatNote = repeated ? REPEATED_COMPILE_FAILURE_NOTE : '';
+      return {
+        success: false,
+        message: `Build failed with TypeScript/import errors: ${shown}${checkRes.issues.length > 5 ? ` (+${String(checkRes.issues.length - 5)} more — see output)` : ''}.${installHint}${repeatNote}`,
+        output,
+        ...(repeated ? { repeatedFailure: true } : {}),
+      };
+    }
+    clearCompileFailureTracking(projectDir);
+    if (execCtx?.sessionId) {
+      recordCompileVerdict(execCtx.sessionId, { ok: true, typeErrors: false, atMs: Date.now() });
+    }
+    // L8: zero files checked is "nothing to check", not a clean
+    // verification of zero files.
+    if (checkRes.filesChecked === 0) {
+      return { success: true, message: 'Nothing to check — the project has no checkable source files (only config/tool files).', stdout: '' };
+    }
+    // M14: only claim TypeScript was verified when the type-check
+    // actually ran (no .ts/.tsx files means it did not).
+    const tsClaim = checkRes.typeCheckRan ? ', TypeScript' : '';
+    return { success: true, message: `Build succeeded - verified ${String(checkRes.filesChecked)} files cleanly (imports, exports, dependencies${tsClaim})`, stdout: '' };
+  }
+  const tscBin = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'node_modules', '.bin', 'tsc');
+  const hasTsConfig = await fs.stat(path.join(projectDir, 'tsconfig.json')).then((s) => s.isFile()).catch(() => false);
+  // VER-L3(a): without a tsconfig, tsc defaults --jsx to none and
+  // rejects every .tsx file as a syntax error — add react-jsx when
+  // any file is JSX.
+  const hasJsx = tsFiles.some((f) => f.endsWith('.tsx') || f.endsWith('.jsx'));
+  const tscArgs = hasTsConfig ? ['--noEmit', '-p', path.join(projectDir, 'tsconfig.json')] : ['--noEmit', ...(hasJsx ? ['--jsx', 'react-jsx'] : []), ...tsFiles];
+  // H7: the identical lint_applet check in this turn reuses this
+  // run's verdict when the files are unchanged.
+  const tscFingerprint = await tscRunFingerprint(projectDir, tsFiles);
+  const cachedTsc = tscRunCache.get(projectDir);
+  if (cachedTsc && cachedTsc.fingerprint === tscFingerprint) {
+    if (cachedTsc.success) {
+      clearCompileFailureTracking(projectDir);
+      if (execCtx?.sessionId) recordCompileVerdict(execCtx.sessionId, { ok: true, typeErrors: false, atMs: Date.now() });
+      return { success: true, message: 'Build succeeded - the applet is compiled', stdout: cachedTsc.output };
+    }
+    const hasTypeErrors = RUN_SCRIPT_TYPE_ERROR_RE.test(cachedTsc.output) || /error\s+TS\d+/i.test(cachedTsc.output);
+    if (execCtx?.sessionId) recordCompileVerdict(execCtx.sessionId, { ok: false, typeErrors: hasTypeErrors, atMs: Date.now() });
+    const repeated = noteCompileFailure(projectDir, cachedTsc.output);
+    return {
+      success: false,
+      message: `Build failed with TypeScript/compilation errors${repeated ? REPEATED_COMPILE_FAILURE_NOTE : ''}`,
+      output: cachedTsc.output,
+      ...(repeated ? { repeatedFailure: true } : {}),
+    };
+  }
+  try {
+    const { stdout } = await execFilePromise(tscBin, tscArgs, { cwd: projectDir, timeout: 30000, env: scrubbedChildEnv() });
+    setTscRunCache(projectDir, { fingerprint: tscFingerprint, success: true, output: stdout.trim() });
+    clearCompileFailureTracking(projectDir);
+    if (execCtx?.sessionId) recordCompileVerdict(execCtx.sessionId, { ok: true, typeErrors: false, atMs: Date.now() });
+    return { success: true, message: "Build succeeded - the applet is compiled", stdout: stdout.trim() };
+  } catch (compErr: unknown) {
+    const stdout = compErr instanceof Error && 'stdout' in compErr && typeof compErr.stdout === 'string' ? compErr.stdout : '';
+    const stderr = compErr instanceof Error && 'stderr' in compErr && typeof compErr.stderr === 'string' ? compErr.stderr : '';
+    const message = compErr instanceof Error ? compErr.message : String(compErr);
+    const output = stdout || stderr || message;
+    // M13: a timeout kill is "the check did not complete", not a
+    // compilation error — the old message sent the repair loop
+    // "fixing" code for a timeout. Timeouts are not cached, so a
+    // retry re-runs the check. Detection via execTimedOut, which
+    // covers the killed/ETIMEDOUT shapes (VER-L3(b)).
+    if (execTimedOut(compErr)) {
+      return {
+        success: false,
+        message: 'tsc timed out after 30s',
+        output,
+        timedOut: true,
+      };
+    }
+    setTscRunCache(projectDir, { fingerprint: tscFingerprint, success: false, output });
+    const hasTypeErrors = RUN_SCRIPT_TYPE_ERROR_RE.test(output) || /error\s+TS\d+/i.test(output);
+    if (execCtx?.sessionId) recordCompileVerdict(execCtx.sessionId, { ok: false, typeErrors: hasTypeErrors, atMs: Date.now() });
+    const repeated = noteCompileFailure(projectDir, output);
+    return {
+      success: false,
+      message: `Build failed with TypeScript/compilation errors${repeated ? REPEATED_COMPILE_FAILURE_NOTE : ''}`,
+      output,
+      ...(repeated ? { repeatedFailure: true } : {}),
+    };
+  }
+}
+
 export async function executeServerTool(
   name: string,
   args: unknown,
@@ -7769,174 +7962,7 @@ export async function executeServerTool(
       }
 
       case 'compile_applet': {
-        // H41 (round-2): checks the current session's project dir. When the
-        // session workspace has no local node_modules (Sandpack React/TS apps),
-        // use the in-process cross-file import/export/type checker with workspace
-        // @types fallback instead of raw `tsc ...files` (which fails on JSX and
-        // ignores tsconfig.json).
-        // VER-L4: the owned dir (ownership-checked) instead of the bare
-        // session dir — a foreign session id must not type-check another
-        // pairing's project.
-        const owned = await ownedSessionProjectDir(execCtx);
-        if ('error' in owned) return { success: false, message: owned.error };
-        const projectDir = owned.dir;
-        let tsFiles: string[] = [];
-        try { tsFiles = await listFilesWithExtension(projectDir, ['.ts', '.tsx']); } catch { /* fall through */ }
-        if (tsFiles.length === 0) {
-          clearCompileFailureTracking(projectDir);
-          if (execCtx?.sessionId) recordCompileVerdict(execCtx.sessionId, { ok: true, typeErrors: false, atMs: Date.now() });
-          return { success: true, message: 'No TypeScript files in this session project — nothing to compile.', stdout: '' };
-        }
-        // BVF §1 step 4: hard gate at the entry, before either checker
-        // branch — a real-npm React session with no package.json cannot
-        // compile meaningfully (a Sandpack-only React session has no
-        // npm signal, so this gate lets it through to the checker).
-        // Same canonical message as the §3 step-2 fail-fast
-        // inside the in-process branch (one shared helper), so the two
-        // layers are indistinguishable and either one firing reports the
-        // same diagnosable failure. (This entry gate fires first; the
-        // in-process check is the second layer if the entry gate is ever
-        // bypassed.)
-        if (await missingReactScaffold(projectDir)) {
-          return { success: false, message: reactScaffoldGateMessage('compile'), output: '' };
-        }
-        const hasLocalNodeModules = await fs.stat(path.join(projectDir, 'node_modules')).then((s) => s.isDirectory()).catch(() => false);
-        if (!hasLocalNodeModules) {
-          // BVF compile (plan §3 step 2): without package.json the
-          // checker cannot know which deps are declared (unlisted-dep
-          // detection is gated on it), so running it emits a TS dump
-          // that goes stale the moment an install lands. Fail fast
-          // instead — do not run the checker, do not return a TS dump.
-          // Audit 06:45: fires on a React signal only (.tsx/.jsx or a
-          // react import), not on bare .ts files — a plain .ts session
-          // has no npm deps to declare and proceeds to the checker.
-          // Gap A: ALSO requires the npm signal (isRealNpmProject) —
-          // a Sandpack-only React session (.tsx, react imports only)
-          // proceeds to the checker as before; only a real-npm session
-          // fails fast here.
-          // No fatal tsconfig.json check (defaults cover it) and no
-          // node_modules requirement (this Sandpack path is legitimate
-          // once package.json exists and declares the deps).
-          const hasPkgJson = await fs.stat(path.join(projectDir, 'package.json')).then((s) => s.isFile()).catch(() => false);
-          if (!hasPkgJson && (await sessionHasReactSignal(tsFiles)) && (await isRealNpmProject(projectDir))) {
-            return { success: false, message: NO_PACKAGE_JSON_COMPILE_MESSAGE, output: '' };
-          }
-          // M9: checkProjectImportsAndTypes caches per project dir +
-          // file mtimes, so lint_applet in the same turn reuses this
-          // result instead of re-running the check (H7).
-          const checkRes = await checkProjectImportsAndTypes(projectDir);
-          // M14: a crashed type-check is a failed check, not a clean
-          // verification — say so instead of claiming TypeScript passed.
-          if (checkRes.typeCheckError) {
-            const output = checkRes.issues.map((i) => `${i.file}${i.line ? `:${String(i.line)}` : ''} [${i.code}] ${i.message}`).join('\n');
-            return {
-              success: false,
-              message: `Build check did not complete — the TypeScript check failed to run (${checkRes.typeCheckError}). TypeScript was not verified.`,
-              output: output || checkRes.typeCheckError,
-            };
-          }
-          if (!checkRes.ok) {
-            const output = checkRes.issues.map((i) => `${i.file}${i.line ? `:${String(i.line)}` : ''} [${i.code}] ${i.message}`).join('\n');
-            const unlisted = checkRes.unlistedDependencies ?? [];
-            const shown = checkRes.issues.slice(0, 5).map((i) => `${i.file}${i.line ? `:${String(i.line)}` : ''} [${i.code}] ${i.message}`).join('; ');
-            const hasTypeErrors = checkRes.issues.some((i) => /^TS\d+/.test(i.code) || i.category === 'type-error');
-            if (execCtx?.sessionId) {
-              recordCompileVerdict(execCtx.sessionId, { ok: false, typeErrors: hasTypeErrors, atMs: Date.now() });
-            }
-            const repeated = noteCompileFailure(projectDir, output);
-            // 2026-12-06: the generic message hid WHICH import/file
-            // failed, so the model retried the install with the wrong (or
-            // no) package names. Name the failures in the message itself
-            // — the model acts on the message, and the user-visible log
-            // shows it too — and tell it to install first when deps are
-            // unlisted, so the install succeeds BEFORE the next compile.
-            const installHint = unlisted.length > 0
-              ? ` Install the missing packages FIRST with install_applet_package (PackageNames: [${unlisted.map((n) => `'${n}'`).join(', ')}]) and only then compile again.`
-              : '';
-            const repeatNote = repeated ? REPEATED_COMPILE_FAILURE_NOTE : '';
-            return {
-              success: false,
-              message: `Build failed with TypeScript/import errors: ${shown}${checkRes.issues.length > 5 ? ` (+${String(checkRes.issues.length - 5)} more — see output)` : ''}.${installHint}${repeatNote}`,
-              output,
-              ...(repeated ? { repeatedFailure: true } : {}),
-            };
-          }
-          clearCompileFailureTracking(projectDir);
-          if (execCtx?.sessionId) {
-            recordCompileVerdict(execCtx.sessionId, { ok: true, typeErrors: false, atMs: Date.now() });
-          }
-          // L8: zero files checked is "nothing to check", not a clean
-          // verification of zero files.
-          if (checkRes.filesChecked === 0) {
-            return { success: true, message: 'Nothing to check — the project has no checkable source files (only config/tool files).', stdout: '' };
-          }
-          // M14: only claim TypeScript was verified when the type-check
-          // actually ran (no .ts/.tsx files means it did not).
-          const tsClaim = checkRes.typeCheckRan ? ', TypeScript' : '';
-          return { success: true, message: `Build succeeded - verified ${String(checkRes.filesChecked)} files cleanly (imports, exports, dependencies${tsClaim})`, stdout: '' };
-        }
-        const tscBin = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'node_modules', '.bin', 'tsc');
-        const hasTsConfig = await fs.stat(path.join(projectDir, 'tsconfig.json')).then((s) => s.isFile()).catch(() => false);
-        // VER-L3(a): without a tsconfig, tsc defaults --jsx to none and
-        // rejects every .tsx file as a syntax error — add react-jsx when
-        // any file is JSX.
-        const hasJsx = tsFiles.some((f) => f.endsWith('.tsx') || f.endsWith('.jsx'));
-        const tscArgs = hasTsConfig ? ['--noEmit', '-p', path.join(projectDir, 'tsconfig.json')] : ['--noEmit', ...(hasJsx ? ['--jsx', 'react-jsx'] : []), ...tsFiles];
-        // H7: the identical lint_applet check in this turn reuses this
-        // run's verdict when the files are unchanged.
-        const tscFingerprint = await tscRunFingerprint(projectDir, tsFiles);
-        const cachedTsc = tscRunCache.get(projectDir);
-        if (cachedTsc && cachedTsc.fingerprint === tscFingerprint) {
-          if (cachedTsc.success) {
-            clearCompileFailureTracking(projectDir);
-            if (execCtx?.sessionId) recordCompileVerdict(execCtx.sessionId, { ok: true, typeErrors: false, atMs: Date.now() });
-            return { success: true, message: 'Build succeeded - the applet is compiled', stdout: cachedTsc.output };
-          }
-          const hasTypeErrors = RUN_SCRIPT_TYPE_ERROR_RE.test(cachedTsc.output) || /error\s+TS\d+/i.test(cachedTsc.output);
-          if (execCtx?.sessionId) recordCompileVerdict(execCtx.sessionId, { ok: false, typeErrors: hasTypeErrors, atMs: Date.now() });
-          const repeated = noteCompileFailure(projectDir, cachedTsc.output);
-          return {
-            success: false,
-            message: `Build failed with TypeScript/compilation errors${repeated ? REPEATED_COMPILE_FAILURE_NOTE : ''}`,
-            output: cachedTsc.output,
-            ...(repeated ? { repeatedFailure: true } : {}),
-          };
-        }
-        try {
-          const { stdout } = await execFilePromise(tscBin, tscArgs, { cwd: projectDir, timeout: 30000, env: scrubbedChildEnv() });
-          setTscRunCache(projectDir, { fingerprint: tscFingerprint, success: true, output: stdout.trim() });
-          clearCompileFailureTracking(projectDir);
-          if (execCtx?.sessionId) recordCompileVerdict(execCtx.sessionId, { ok: true, typeErrors: false, atMs: Date.now() });
-          return { success: true, message: "Build succeeded - the applet is compiled", stdout: stdout.trim() };
-        } catch (compErr: unknown) {
-          const stdout = compErr instanceof Error && 'stdout' in compErr && typeof compErr.stdout === 'string' ? compErr.stdout : '';
-          const stderr = compErr instanceof Error && 'stderr' in compErr && typeof compErr.stderr === 'string' ? compErr.stderr : '';
-          const message = compErr instanceof Error ? compErr.message : String(compErr);
-          const output = stdout || stderr || message;
-          // M13: a timeout kill is "the check did not complete", not a
-          // compilation error — the old message sent the repair loop
-          // "fixing" code for a timeout. Timeouts are not cached, so a
-          // retry re-runs the check. Detection via execTimedOut, which
-          // covers the killed/ETIMEDOUT shapes (VER-L3(b)).
-          if (execTimedOut(compErr)) {
-            return {
-              success: false,
-              message: 'tsc timed out after 30s',
-              output,
-              timedOut: true,
-            };
-          }
-          setTscRunCache(projectDir, { fingerprint: tscFingerprint, success: false, output });
-          const hasTypeErrors = RUN_SCRIPT_TYPE_ERROR_RE.test(output) || /error\s+TS\d+/i.test(output);
-          if (execCtx?.sessionId) recordCompileVerdict(execCtx.sessionId, { ok: false, typeErrors: hasTypeErrors, atMs: Date.now() });
-          const repeated = noteCompileFailure(projectDir, output);
-          return {
-            success: false,
-            message: `Build failed with TypeScript/compilation errors${repeated ? REPEATED_COMPILE_FAILURE_NOTE : ''}`,
-            output,
-            ...(repeated ? { repeatedFailure: true } : {}),
-          };
-        }
+        return runCompileAppletCheck(execCtx);
       }
 
       case 'lint_applet': {
@@ -7981,6 +8007,8 @@ export async function executeServerTool(
               success: false,
               message: `Lint check did not complete — the TypeScript check failed to run (${checkRes.typeCheckError}). TypeScript was not verified.`,
               output: output || checkRes.typeCheckError,
+              // D-slice: same timedOut shape as compile_applet above.
+              ...(checkRes.timedOut ? { timedOut: true } : {}),
             };
           }
           if (!checkRes.ok) {
