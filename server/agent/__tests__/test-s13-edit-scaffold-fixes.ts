@@ -63,6 +63,14 @@ await check('M1: a React session with no files gains index.html + src/App.tsx', 
   try {
     const dir = path.join(base, 'projects', 'm1-sess');
     await fs.mkdir(dir, { recursive: true });
+    // Gap A (main ff99f1f): ensureScaffold needs an npm signal, not just a
+    // React plan — a beyond-react import in a non-template file. An empty
+    // dir is a Sandpack-style no-op by design.
+    await fs.mkdir(path.join(dir, 'src'), { recursive: true });
+    await fs.writeFile(
+      path.join(dir, 'src', 'extra.ts'),
+      "import { ShoppingCart } from 'lucide-react';\nexport const cart = ShoppingCart;\n",
+    );
     const res = await ensureScaffold({
       sessionDir: dir,
       sessionId: 'm1-sess',
@@ -90,6 +98,14 @@ await check('L4: a hostile session id still yields a parseable package.json', as
     const hostile = 'we"ird\\id\n';
     const dir = path.join(base, 'projects', 'l4-sess');
     await fs.mkdir(dir, { recursive: true });
+    // Gap A (main ff99f1f): ensureScaffold needs an npm signal, not just a
+    // React plan — a beyond-react import in a non-template file. An empty
+    // dir is a Sandpack-style no-op by design.
+    await fs.mkdir(path.join(dir, 'src'), { recursive: true });
+    await fs.writeFile(
+      path.join(dir, 'src', 'extra.ts'),
+      "import { ShoppingCart } from 'lucide-react';\nexport const cart = ShoppingCart;\n",
+    );
     const res = await ensureScaffold({
       sessionDir: dir,
       sessionId: hostile,

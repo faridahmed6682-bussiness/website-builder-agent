@@ -402,11 +402,12 @@ await check('missingReactScaffold fires for a real-npm session', async () => {
 await check('ensureScaffold creates the full template bundle for a real-npm session', async () => {
   // App.tsx only on disk (no main.tsx/index.css yet) so the whole bundle
   // is created — a session that already owns main.tsx/index.css would
-  // list those under skippedExisting instead.
+  // list those under skippedExisting instead. The bundle now includes
+  // index.html (slice-13 M1 added it + src/App.tsx to TEMPLATE_FILES).
   const dir = await makeSession('npm-scaffold', { 'src/App.tsx': NPM_FILES['src/App.tsx'] });
   const res = await ensureScaffold({ sessionDir: dir, sessionId: 'npm-scaffold', planText: REACT_PLAN });
   assert.equal(res.isReact, true);
-  assert.deepEqual([...res.created].sort(), ['package.json', 'src/index.css', 'src/main.tsx', 'tsconfig.json', 'vite.config.ts']);
+  assert.deepEqual([...res.created].sort(), ['index.html', 'package.json', 'src/index.css', 'src/main.tsx', 'tsconfig.json', 'vite.config.ts']);
 });
 await check('ensureScaffoldForInstall on a real-npm session returns template', async () => {
   const dir = await makeSession('npm-install-scaffold', NPM_FILES);
