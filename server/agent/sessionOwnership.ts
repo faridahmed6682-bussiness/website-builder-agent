@@ -498,6 +498,23 @@ function sessionHasStoredData(sessionId: string): boolean {
       /* absent — try the next candidate */
     }
   }
+  // R2-P1-S16-H1: since MEM-L2 every chat file is hash-suffixed
+  // (<safe>-<12hex>.json / <safe>-<12hex>.memory.json) and saveChatTurn
+  // unlinks the legacy file after the first hash write, so a chat-only
+  // session's only files are hash-suffixed — none of the candidates
+  // above match. Without this the legacy-ownership fallback and the
+  // prune has-data guard are dead for every current chat. `safe`
+  // holds only [A-Za-z0-9_-] (see safeSessionId), so it is safe to
+  // interpolate into the pattern.
+  try {
+    const names = fs.readdirSync(path.join(cwd, 'data', 'chats'));
+    const hashFile = new RegExp(`^${safe}-[0-9a-f]{12}(\\.memory)?\\.json$`);
+    for (const name of names) {
+      if (hashFile.test(name)) return true;
+    }
+  } catch {
+    /* no chats dir — no hash-suffixed data */
+  }
   return false;
 }
 

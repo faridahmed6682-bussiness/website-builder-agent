@@ -178,6 +178,38 @@ await check('C-1 A can read its own chat + per-chat memory', () => {
   assert.strictEqual(isToolPathReadableByOwner('data/chats/session_a.json', PAIRING_A), true);
   assert.strictEqual(isToolPathReadableByOwner('data/chats/session_a.memory.json', PAIRING_A), true);
 });
+await check('C-1 A can read its own HASH-SUFFIXED chat + per-chat memory (R2-P1-S16-M1)', async () => {
+  const { chatFileStem } = await import('../memory.ts');
+  const { memoryFileStem } = await import('../perChatMemory.ts');
+  // Claim first (before any file exists), like production.
+  claimSession('session_m1', PAIRING_A);
+  await fs.mkdir(path.join(TMP_DIR, 'data', 'chats'), { recursive: true });
+  await fs.writeFile(
+    path.join(TMP_DIR, 'data', 'chats', `${chatFileStem('session_m1')}.json`),
+    JSON.stringify({ id: 'session_m1', title: 'm1 shop', createdAt: 1000, updatedAt: 2000, messages: [] }),
+    'utf-8',
+  );
+  await fs.writeFile(
+    path.join(TMP_DIR, 'data', 'chats', `${memoryFileStem('session_m1')}.memory.json`),
+    JSON.stringify({ conversationId: 'session_m1', summary: 'm1 memory' }),
+    'utf-8',
+  );
+  assert.strictEqual(
+    isToolPathReadableByOwner(`data/chats/${chatFileStem('session_m1')}.json`, PAIRING_A),
+    true,
+    'the owner pairing must read its own hash-suffixed chat file',
+  );
+  assert.strictEqual(
+    isToolPathReadableByOwner(`data/chats/${memoryFileStem('session_m1')}.memory.json`, PAIRING_A),
+    true,
+    'the owner pairing must read its own hash-suffixed .memory.json file',
+  );
+  assert.strictEqual(
+    isToolPathReadableByOwner(`data/chats/${chatFileStem('session_m1')}.json`, PAIRING_B),
+    false,
+    'another pairing must still NOT read it',
+  );
+});
 await check('C-1 B cannot read legacy chat (stored data, no record)', () => {
   assert.strictEqual(isToolPathReadableByOwner('data/chats/session_legacy.json', PAIRING_B), false);
   assert.strictEqual(isToolPathReadableByOwner('data/chats/session_legacy.json', 'legacy'), true);

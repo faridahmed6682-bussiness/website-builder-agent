@@ -188,7 +188,7 @@ async function ensureDataDir(): Promise<void> {
 // ones. Lock keys are in-memory only; nothing here is re-entrant.
 const memoryWriteQueues = new Map<string, Promise<unknown>>();
 
-function withMemoryWriteLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+export function withMemoryWriteLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
   const prev = memoryWriteQueues.get(key) ?? Promise.resolve();
   const task = prev.then(() => fn());
   const tail = task.then(
@@ -217,6 +217,12 @@ export const USER_MEMORY_MAX_BYTES = 512 * 1024;
 /** One appended fact line is at most this long — a runaway agent loop
  * appending one huge fact per turn cannot jump the budget in one call. */
 export const USER_MEMORY_MAX_LINE_CHARS = 8 * 1024;
+/** R2-P1-S16-M2: the cloud-fact merge into every turn's prompt is
+ * capped — the 512 KB local budget does not apply to merged text, so
+ * a large cloud fact pool was re-fetched and injected whole on every
+ * turn. Newest 200 facts / 64 KB of merged text. */
+export const READ_USER_MEMORY_MAX_CLOUD_FACTS = 200;
+export const READ_USER_MEMORY_MAX_CLOUD_FACT_BYTES = 64 * 1024;
 
 /** Trim memory text to the byte budget, oldest fact lines first.
  * Header/comment lines are kept while any `- ` fact line can still be
@@ -265,9 +271,20 @@ export async function readUserMemory(ownerKey?: string): Promise<string> {
       const extra = facts
         .map((f) => (f.text || '').trim())
         .filter((t) => t && !have.has(t));
-      if (extra.length > 0) {
+      // R2-P1-S16-M2: cap the merge — newest facts first, within the
+      // byte budget (listFacts is oldest-first, so walk from the end).
+      const newest = extra.slice(-READ_USER_MEMORY_MAX_CLOUD_FACTS);
+      let bytes = 0;
+      const capped: string[] = [];
+      for (let i = newest.length - 1; i >= 0; i--) {
+        const lineBytes = Buffer.byteLength(`- ${newest[i]}\n`, 'utf-8');
+        if (bytes + lineBytes > READ_USER_MEMORY_MAX_CLOUD_FACT_BYTES && capped.length > 0) break;
+        bytes += lineBytes;
+        capped.unshift(newest[i]);
+      }
+      if (capped.length > 0) {
         if (!base.endsWith('\n')) base += '\n';
-        base += extra.map((t) => `- ${t}\n`).join('');
+        base += capped.map((t) => `- ${t}\n`).join('');
       }
     }
   } catch { /* cloud unavailable — local text stands */ }
@@ -337,26 +354,42 @@ export async function setUserMemory(content: string, ownerKey?: string): Promise
     // the POST /api/memory route additionally rejects payloads over the
     // budget with 413 instead of silently trimming a user's paste.
     const trimmed = trimUserMemoryToBudget(content);
-    await fs.writeFile(memoryFileFor(owner), trimmed, 'utf-8');
-    // F2: a fact deleted from the local file must also be deleted from
-    // Firestore — otherwise readUserMemory re-merges it from the cloud
-    // on the next read (and the next appendUserMemory persists it back
-    // into the local file), so the user's edit is silently undone.
-    // The submitted content is the merged view the UI showed, so any
-    // cloud fact absent from it was deliberately removed. Best-effort
-    // and fail-closed: when the cloud read fails, listFacts returns []
-    // and nothing is deleted.
+    // R2-P1-S16-M3: the cloud delete below must be verified against a
+    // successful read FIRST — on a degraded read the local file is NOT
+    // rewritten at all (and the call throws), instead of saving
+    // locally, reporting success, and letting the next read resurrect
+    // the "deleted" fact from the cloud.
+    let cloudDegraded = false;
     try {
       const dm = await import('./durableMemory.ts');
       if (dm.isCloudEnabled()) {
-        const keep = factLineSet(trimmed);
-        const cloudFacts = await dm.listFacts(owner);
-        for (const fact of cloudFacts) {
-          const text = (fact.text || '').trim();
-          if (text && !keep.has(text)) await dm.deleteFact(fact.id);
+        const { facts: cloudFacts, degraded } = await dm.listFactsPaged(owner);
+        if (degraded) {
+          cloudDegraded = true;
+        } else {
+          // F2: a fact deleted from the local file must also be deleted
+          // from Firestore — otherwise readUserMemory re-merges it from
+          // the cloud on the next read (and the next appendUserMemory
+          // persists it back into the local file), so the user's edit
+          // is silently undone. The submitted content is the merged
+          // view the UI showed, so any cloud fact absent from it was
+          // deliberately removed. The local file is written only after
+          // the cloud read succeeded, so a failed read cannot strand a
+          // local delete the cloud never saw.
+          const keep = factLineSet(trimmed);
+          await fs.writeFile(memoryFileFor(owner), trimmed, 'utf-8');
+          for (const fact of cloudFacts) {
+            const text = (fact.text || '').trim();
+            if (text && !keep.has(text)) await dm.deleteFact(fact.id);
+          }
+          return;
         }
       }
     } catch { /* cloud unavailable — local save stands */ }
+    if (cloudDegraded) {
+      throw new Error('Cloud memory is unavailable — the edit was not saved, so a deleted fact cannot be silently restored from the cloud on the next read.');
+    }
+    await fs.writeFile(memoryFileFor(owner), trimmed, 'utf-8');
   });
 }
 
@@ -390,6 +423,15 @@ export interface StoredChat {
 
 function safeSessionId(sessionId: string): string {
   return (sessionId || 'default').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80) || 'default';
+}
+
+/** R2-P1-S16-M4: the per-chat serialisation key, shared by every
+ * whole-file chat writer — saveChatTurn / updateChatSummary here and
+ * the syncDown / handoff writers in durableMemory.ts / handoff.ts.
+ * Keyed by the SANITISED id (the stored chat.id): a raw id and its
+ * sanitised form are the same chat file, so they must share one lock. */
+export function chatWriteLockKey(sessionId: string): string {
+  return `chat:${safeSessionId(sessionId)}`;
 }
 
 /** MEM-L2: the chat FILE name carries a hash of the RAW id. Sanitising
@@ -432,11 +474,47 @@ export async function readChatFileRaw(sessionId: string): Promise<string | null>
 export async function loadChat(sessionId: string): Promise<StoredChat | null> {
   try {
     const raw = await readChatFileRaw(sessionId);
-    if (raw === null) return null;
-    return JSON.parse(raw) as StoredChat;
+    if (raw !== null) return JSON.parse(raw) as StoredChat;
   } catch {
     return null;
   }
+  // R2-P1-S16-L6: the filename lookups hash the id they are given, but
+  // the file was filed under the hash of the RAW id — callers that pass
+  // the sanitised form (cloneProject, listProjects, handoff) miss it
+  // for ids with characters the sanitiser rewrites. Fall back to a scan
+  // by stored chat.id (only on a filename miss, so the hot path is
+  // untouched).
+  return loadChatByStoredId(sessionId);
+}
+
+/** Scan data/chats for the file whose stored chat.id matches the
+ * (sanitised) session id — the L6 fallback for loadChat. Prefers a
+ * hash-suffixed file, like listChats. Never throws. */
+async function loadChatByStoredId(sessionId: string): Promise<StoredChat | null> {
+  const wanted = safeSessionId(sessionId);
+  let files: string[];
+  try {
+    files = await fs.readdir(CHATS_DIR);
+  } catch {
+    return null;
+  }
+  let best: StoredChat | null = null;
+  let bestHash = false;
+  for (const f of files) {
+    if (!f.endsWith('.json') || f.endsWith('.memory.json')) continue;
+    try {
+      const chat = JSON.parse(await fs.readFile(path.join(CHATS_DIR, f), 'utf-8')) as StoredChat;
+      if (typeof chat.id !== 'string' || chat.id !== wanted || !Array.isArray(chat.messages)) continue;
+      const isHashFile = /-[0-9a-f]{12}\.json$/.test(f);
+      if (!best || (isHashFile && !bestHash)) {
+        best = chat;
+        bestHash = isHashFile;
+      }
+    } catch {
+      /* skip corrupt / non-chat files */
+    }
+  }
+  return best;
 }
 
 function titleFrom(text: string): string {
@@ -454,7 +532,7 @@ export async function saveChatTurn(sessionId: string, userText: string, assistan
   // F5: serialised per session (see withMemoryWriteLock) — two
   // concurrent turns for one session used to load the same base file
   // and the second write overwrote the first's turn.
-  return withMemoryWriteLock(`chat:${sessionId}`, async () => {
+  return withMemoryWriteLock(chatWriteLockKey(sessionId), async () => {
     await fs.mkdir(CHATS_DIR, { recursive: true });
     const now = Date.now();
     const existing = await loadChat(sessionId);
@@ -546,7 +624,7 @@ export async function updateChatSummary(sessionId: string, summary: string, upTo
   // F5: same per-session lock as saveChatTurn — this is a
   // read-modify-write of the same file, and a summary racing a turn
   // used to lose one of the two writes.
-  return withMemoryWriteLock(`chat:${sessionId}`, async () => {
+  return withMemoryWriteLock(chatWriteLockKey(sessionId), async () => {
     const chat = await loadChat(sessionId);
     if (!chat) return;
     chat.summary = summary.slice(0, CHAT_MAX_SUMMARY_CHARS);
@@ -919,8 +997,16 @@ export async function streamBackup(out: NodeJS.WritableStream, ownerKey?: string
       for (const f of chats) {
         if (!f.endsWith('.json')) continue;
         try {
-          const chat = JSON.parse(await fs.readFile(path.join(CHATS_DIR, f), 'utf-8')) as StoredChat;
-          const id = typeof chat.id === 'string' ? chat.id : '';
+          const chat = JSON.parse(await fs.readFile(path.join(CHATS_DIR, f), 'utf-8')) as StoredChat & { conversationId?: unknown };
+          // R2-P1-S16-L1: a .memory.json record carries conversationId,
+          // not id — reading id alone left every per-chat memory file
+          // out of a non-legacy owner pairing's backup.
+          const id =
+            typeof chat.id === 'string' && chat.id
+              ? chat.id
+              : typeof chat.conversationId === 'string'
+                ? chat.conversationId
+                : '';
           if (filterOwnedSessionIds([id], ownerKey === 'legacy' ? null : ownerKey).length > 0) ownedFiles.add(f);
         } catch { /* corrupt file — leave it out of an owner-filtered backup */ }
       }

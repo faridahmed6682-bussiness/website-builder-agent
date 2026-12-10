@@ -885,6 +885,7 @@ export function setLiveSessionOwnersFileForTests(filePath: string | null): void 
   liveOwnersHydrated = false;
   liveOwnersHydratePromise = null;
   liveOwnersLastHydrateAttemptMs = 0;
+  liveOwnersWriteSeq = 0;
 }
 
 function liveSessionOwnersFilePath(): string {
@@ -898,6 +899,11 @@ let liveOwnersHydrated = false;
 let liveOwnersHydratePromise: Promise<void> | null = null;
 let liveOwnersLastHydrateAttemptMs = 0;
 let pendingLiveOwnersCloudSave: Promise<void> | null = null;
+/** R2-P1-S16-L4 (S07-H1): counts local live-session writes (start /
+ * adopt / close / re-adoption). A hydrate that started before a write
+ * landed must never clobber that write with a stale whole-document
+ * cloud snapshot — see hydrateLiveSessionOwnersFromCloud. */
+let liveOwnersWriteSeq = 0;
 const LIVE_OWNERS_HYDRATE_RETRY_MS = 60_000;
 
 /** Install the cloud mirror (production: initDurableRegistries at
@@ -907,6 +913,7 @@ export function setLiveSessionOwnersMirror(mirror: CloudMirror<LiveSessionOwners
   liveOwnersHydrated = false;
   liveOwnersHydratePromise = null;
   liveOwnersLastHydrateAttemptMs = 0;
+  liveOwnersWriteSeq = 0;
 }
 /** Test-only alias with the ForTests naming used by the other setters. */
 export function setLiveSessionOwnersMirrorForTests(mirror: CloudMirror<LiveSessionOwnersSnapshot> | null): void {
@@ -980,6 +987,7 @@ function writeLiveOwnersFile(snapshot: LiveSessionOwnersSnapshot): void {
  * flushLiveSessionOwnersToCloud() where durability must precede the
  * response). A failed cloud save resolves, never throws. */
 function saveLiveSessionOwners(): void {
+  liveOwnersWriteSeq += 1;
   const snapshot = liveOwnersSnapshot();
   writeLiveOwnersFile(snapshot);
   // NOTE: a write does NOT mark the merge done (see
@@ -1025,6 +1033,9 @@ export async function hydrateLiveSessionOwnersFromCloud(): Promise<{ settled: bo
   const mirror = liveOwnersMirror;
   ensureLiveOwnersLoaded();
   if (!mirror) return { settled: true, fromCloud: false };
+  // R2-P1-S16-L4 (S07-H1 pattern, see sessionOwnership.ts): snapshot
+  // the write counter before the (slow) cloud read.
+  const writeSeqAtStart = liveOwnersWriteSeq;
   const file = readLiveOwnersFileSnapshot();
   let cloud: { updatedAtMs: number; data: LiveSessionOwnersSnapshot } | null = null;
   try {
@@ -1040,6 +1051,27 @@ export async function hydrateLiveSessionOwnersFromCloud(): Promise<{ settled: bo
     }
     return out;
   };
+  if (liveOwnersWriteSeq !== writeSeqAtStart) {
+    // Local writes landed while the cloud read was in flight: never
+    // overwrite them with the stale whole-document snapshot. The live
+    // map holds the in-boot records — it wins per session; cloud-only
+    // ids are adopted (TTL-filtered). The merged state is deliberately
+    // NOT pushed up from inside the hydrate (see sessionOwnership.ts):
+    // the push would rest on a stale pre-write cloud read, and the
+    // local writes reach the cloud through their own gated save path.
+    if (cloud) {
+      const owners = fresh(cloud.data);
+      let added = false;
+      for (const [id, rec] of Object.entries(owners)) {
+        if (!liveSessionOwners.has(id)) {
+          liveSessionOwners.set(id, rec);
+          added = true;
+        }
+      }
+      if (added) writeLiveOwnersFile(liveOwnersSnapshot());
+    }
+    return { settled: true, fromCloud: cloud !== null };
+  }
   if (cloud && (!file || cloud.updatedAtMs >= file.mtimeMs)) {
     const owners = fresh(cloud.data);
     liveSessionOwners.clear();
@@ -1221,6 +1253,7 @@ export function resetLiveSessionOwnersForTests(): void {
   liveOwnersHydrated = false;
   liveOwnersHydratePromise = null;
   liveOwnersLastHydrateAttemptMs = 0;
+  liveOwnersWriteSeq = 0;
   pendingLiveOwnersCloudSave = null;
   try {
     fs.unlinkSync(liveSessionOwnersFilePath());
@@ -2555,6 +2588,7 @@ export function setCookieStoreOwnersFileForTests(filePath: string | null): void 
   cookieClaimsHydrated = false;
   cookieClaimsHydratePromise = null;
   cookieClaimsLastHydrateAttemptMs = 0;
+  cookieClaimsWriteSeq = 0;
 }
 
 function cookieStoreOwnersFilePath(): string {
@@ -2573,6 +2607,11 @@ let cookieClaimsHydrated = false;
 let cookieClaimsHydratePromise: Promise<void> | null = null;
 let cookieClaimsLastHydrateAttemptMs = 0;
 let pendingCookieClaimsCloudSave: Promise<void> | null = null;
+/** R2-P1-S16-L4 (S07-H1): counts local cookie-store writes (claim /
+ * release / seal). A hydrate that started before a write landed must
+ * never clobber that write with a stale whole-document cloud
+ * snapshot — see hydrateCookieStoreClaimsFromCloud. */
+let cookieClaimsWriteSeq = 0;
 const COOKIE_CLAIMS_HYDRATE_RETRY_MS = 60_000;
 
 /** Install the cloud mirror (production: initDurableRegistries at
@@ -2582,6 +2621,7 @@ export function setCookieStoreOwnersMirror(mirror: CloudMirror<CookieStoreClaims
   cookieClaimsHydrated = false;
   cookieClaimsHydratePromise = null;
   cookieClaimsLastHydrateAttemptMs = 0;
+  cookieClaimsWriteSeq = 0;
 }
 /** Test-only alias with the ForTests naming used by the other setters. */
 export function setCookieStoreOwnersMirrorForTests(mirror: CloudMirror<CookieStoreClaims> | null): void {
@@ -2636,12 +2676,37 @@ export async function hydrateCookieStoreClaimsFromCloud(): Promise<{ settled: bo
     loadCookieStoreClaims();
     return { settled: true, fromCloud: false };
   }
+  // R2-P1-S16-L4 (S07-H1 pattern, see sessionOwnership.ts): snapshot
+  // the write counter before the (slow) cloud read.
+  const writeSeqAtStart = cookieClaimsWriteSeq;
   const file = readCookieClaimsFileSnapshot();
   let cloud: { updatedAtMs: number; data: CookieStoreClaims } | null = null;
   try {
     cloud = await mirror.load();
   } catch {
     cloud = null;
+  }
+  if (cookieClaimsWriteSeq !== writeSeqAtStart) {
+    // A claim landed while the cloud read was in flight: never
+    // overwrite it with the stale whole-document snapshot. The live
+    // cache holds the in-boot claim — it wins per store; a cloud-only
+    // claim (a store the local side never claimed) is adopted. The
+    // merged state is deliberately NOT pushed up from inside the
+    // hydrate (see sessionOwnership.ts): the push would rest on a
+    // stale pre-claim cloud read, and the local write reaches the
+    // cloud through its own gated save path.
+    const live = loadCookieStoreClaims();
+    if (cloud) {
+      let added = false;
+      for (const store of ['google', 'site'] as const) {
+        if (!live[store] && cloud.data[store]) {
+          live[store] = cloud.data[store];
+          added = true;
+        }
+      }
+      if (added) writeCookieStoreClaimsFile(live);
+    }
+    return { settled: true, fromCloud: cloud !== null };
   }
   if (cloud && (!file || cloud.updatedAtMs >= file.mtimeMs)) {
     cookieStoreClaimsCache = cloud.data;
@@ -2723,6 +2788,7 @@ function writeCookieStoreClaimsFile(snapshot: CookieStoreClaims): void {
 }
 
 function saveCookieStoreClaims(): void {
+  cookieClaimsWriteSeq += 1;
   const snapshot = cookieStoreClaimsCache || { google: null, site: null };
   writeCookieStoreClaimsFile(snapshot);
   // NOTE: a write does NOT mark the merge done — a later hydrate
@@ -2905,6 +2971,7 @@ export function resetCookieStoreOwnersForTests(): void {
   cookieClaimsHydrated = false;
   cookieClaimsHydratePromise = null;
   cookieClaimsLastHydrateAttemptMs = 0;
+  cookieClaimsWriteSeq = 0;
   pendingCookieClaimsCloudSave = null;
   try {
     fs.unlinkSync(cookieStoreOwnersFilePath());

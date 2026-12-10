@@ -99,6 +99,30 @@ function makeFakeMirror<T>() {
   return fake;
 }
 
+/** A fake mirror whose load() hangs until release() is called — for
+ * proving a write that lands mid-hydrate is merged, not clobbered. */
+function makeDeferredMirror<T>() {
+  let resolveLoad!: (snap: { updatedAtMs: number; data: T } | null) => void;
+  const fake = {
+    store: null as { updatedAtMs: number; data: T } | null,
+    saves: 0,
+    mirror: null as unknown as import('../cloudMirror.ts').CloudMirror<T>,
+    release: (snap: { updatedAtMs: number; data: T } | null) => resolveLoad(snap),
+  };
+  fake.mirror = {
+    load: () =>
+      new Promise<{ updatedAtMs: number; data: T } | null>((resolve) => {
+        resolveLoad = resolve;
+      }),
+    save: (data: T, updatedAtMs: number) => {
+      fake.store = { updatedAtMs, data: JSON.parse(JSON.stringify(data)) as T };
+      fake.saves += 1;
+      return Promise.resolve();
+    },
+  };
+  return fake;
+}
+
 async function wipeDataDir(): Promise<void> {
   await fsp.rm(path.join(TMP_DIR, 'data'), { recursive: true, force: true });
 }
@@ -114,6 +138,7 @@ const {
   dropCookieStoreOwnersCacheForTests,
   setCookieStoreOwnersMirrorForTests,
   ensureCookieStoreClaimsReady,
+  hydrateCookieStoreClaimsFromCloud,
   flushCookieStoreClaimsToCloud,
   sealCookieStoreIfOccupied,
   UNKNOWN_COOKIE_STORE_OWNER,
@@ -122,6 +147,7 @@ const {
   resetLiveSessionOwnersForTests,
   dropLiveSessionOwnersCacheForTests,
   ensureLiveSessionOwnersReady,
+  hydrateLiveSessionOwnersFromCloud,
   flushLiveSessionOwnersToCloud,
   readoptLiveSessions,
   getLiveSessionOwner,
@@ -460,6 +486,78 @@ await check('M5: re-adoption with a dead worker keeps every record (unknown neve
   assert.strictEqual(canAccessLiveSession('sess-x', PAIRING_OWNER), true);
   assert.strictEqual(canAccessLiveSession('sess-y', PAIRING_OWNER), true);
   globalThis.fetch = realFetch;
+});
+
+// ---------------------------------------------------------------------------
+// R2-P1-S16-L4 — a write landing mid-hydrate is merged, not clobbered.
+// ---------------------------------------------------------------------------
+await check('L4: a cookie claim landing during a hung hydrate survives the merge', async () => {
+  const deferred = makeDeferredMirror<import('../browserWorker.ts').CookieStoreClaims>();
+  setCookieStoreOwnersMirrorForTests(deferred.mirror);
+  resetCookieStoreOwnersForTests();
+  const now = Date.now();
+  // The hydrate starts; its cloud read hangs.
+  const hydrateP = hydrateCookieStoreClaimsFromCloud();
+  // A claim lands while the read is in flight.
+  claimCookieStoreOwner('google', PAIRING_OWNER);
+  assert.strictEqual(getCookieStoreOwner('google'), PAIRING_OWNER, 'precondition: the in-boot claim is recorded');
+  // The cloud answers with a record for the OTHER store only.
+  deferred.release({
+    updatedAtMs: now,
+    data: { google: null, site: { owner: PAIRING_B, claimedAt: now - 1000 } },
+  });
+  const result = await hydrateP;
+  assert.strictEqual(result.settled, true, 'the merge must settle');
+  assert.strictEqual(
+    getCookieStoreOwner('google'),
+    PAIRING_OWNER,
+    'the in-boot claim must survive the hydrate — the stale cloud snapshot must not overwrite it',
+  );
+  assert.strictEqual(
+    getCookieStoreOwner('site'),
+    PAIRING_B,
+    'a cloud-only claim must still be adopted by the merge',
+  );
+  const onDisk = JSON.parse(fs.readFileSync(CLAIMS_FILE, 'utf-8')) as Record<string, { owner?: unknown } | undefined>;
+  assert.strictEqual(onDisk.google?.owner, PAIRING_OWNER, 'the merged claims must be on disk');
+  assert.strictEqual(onDisk.site?.owner, PAIRING_B, 'the adopted cloud-only claim must be on disk');
+  // Restore the normal mirror for the remaining checks.
+  setCookieStoreOwnersMirrorForTests(claimsMirror.mirror);
+});
+
+await check('L4: a live-session record landing during a hung hydrate survives the merge', async () => {
+  const deferred = makeDeferredMirror<import('../browserWorker.ts').LiveSessionOwnersSnapshot>();
+  setLiveSessionOwnersMirrorForTests(deferred.mirror);
+  resetLiveSessionOwnersForTests();
+  const now = Date.now();
+  // The hydrate starts; its cloud read hangs.
+  const hydrateP = hydrateLiveSessionOwnersFromCloud();
+  // A live session is recorded while the read is in flight.
+  setLiveSessionOwnerForTests('sess-live', PAIRING_OWNER);
+  assert.strictEqual(getLiveSessionOwner('sess-live'), PAIRING_OWNER, 'precondition: the in-boot record is recorded');
+  // The cloud answers with a STALE record for the same session (another
+  // owner) plus a cloud-only session.
+  deferred.release({
+    updatedAtMs: now,
+    data: {
+      'sess-live': { owner: PAIRING_B, createdAtMs: now - 1000 },
+      'sess-cloud': { owner: PAIRING_B, createdAtMs: now - 1000 },
+    },
+  });
+  const result = await hydrateP;
+  assert.strictEqual(result.settled, true, 'the merge must settle');
+  assert.strictEqual(
+    getLiveSessionOwner('sess-live'),
+    PAIRING_OWNER,
+    'the in-boot live record must win over the stale cloud snapshot',
+  );
+  assert.strictEqual(
+    getLiveSessionOwner('sess-cloud'),
+    PAIRING_B,
+    'a cloud-only live record must still be adopted by the merge',
+  );
+  // Restore the normal mirror for the remaining checks.
+  setLiveSessionOwnersMirrorForTests(liveMirror.mirror);
 });
 
 // ---------------------------------------------------------------------------

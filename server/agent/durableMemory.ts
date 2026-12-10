@@ -38,6 +38,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import crypto from 'node:crypto';
 import { claimSession, getSessionOwner, isOwnerKey, ownerMatches } from './sessionOwnership.ts';
+import { chatWriteLockKey, withMemoryWriteLock } from './memory.ts';
 
 // ---------------------------------------------------------------------------
 // Shapes (verbatim app shapes — docs/CHAT_AGENT_SITE.md)
@@ -504,15 +505,20 @@ async function listLocalChats(): Promise<LocalChat[]> {
 }
 
 async function writeLocalChat(chat: LocalChat): Promise<void> {
-  await fs.mkdir(CHATS_DIR, { recursive: true });
-  await fs.writeFile(
-    path.join(CHATS_DIR, `${localChatFileStem(chat.id)}.json`),
-    JSON.stringify(chat, null, 2),
-    'utf-8',
-  );
-  // MEM-L2 follow-up: the first hash-file write retires the pre-hash
-  // legacy file (see memory.ts saveChatTurn) — best-effort, never throws.
-  await fs.unlink(path.join(CHATS_DIR, `${safeSessionId(chat.id)}.json`)).catch(() => {});
+  // R2-P1-S16-M4: serialised on the same per-chat lock as saveChatTurn
+  // (see memory.ts) — a sync landing while a turn's save is in flight
+  // used to lose one side's whole-file write.
+  return withMemoryWriteLock(chatWriteLockKey(chat.id), async () => {
+    await fs.mkdir(CHATS_DIR, { recursive: true });
+    await fs.writeFile(
+      path.join(CHATS_DIR, `${localChatFileStem(chat.id)}.json`),
+      JSON.stringify(chat, null, 2),
+      'utf-8',
+    );
+    // MEM-L2 follow-up: the first hash-file write retires the pre-hash
+    // legacy file (see memory.ts saveChatTurn) — best-effort, never throws.
+    await fs.unlink(path.join(CHATS_DIR, `${safeSessionId(chat.id)}.json`)).catch(() => {});
+  });
 }
 
 /** Same derived cloud message id as handoff.ts localToCloudMessage, so a
@@ -896,13 +902,16 @@ function toConversation(id: string, data: Record<string, unknown>): CloudConvers
 }
 
 /**
- * L7: the conversation list is bounded (newest 500, like the
- * 500-message site cap) instead of fetching the whole collection —
- * the app side may have written far more than the site ever lists.
- * The `degraded` flag tells callers a failure apart from an empty
- * cloud, so a sync never treats "cloud is down" as "nothing to
- * sync" (F6). listCloudConversations keeps the old shape for
- * existing callers.
+ * L7: the conversation list used to be an unbounded .get() on the
+ * whole collection — the app side may have written far more than the
+ * site ever lists. Reads are paged (500/page, like listFactsPaged)
+ * instead of silently truncating at the first 500 — R2-P1-S16-L5:
+ * the old `.limit(500)` meant syncDown never pulled cloud
+ * conversations past the newest 500 down, and getStatus reported the
+ * capped length as the count. The `degraded` flag tells callers a
+ * failure apart from an empty cloud, so a sync never treats "cloud is
+ * down" as "nothing to sync" (F6). listCloudConversations keeps the
+ * old shape for existing callers.
  */
 export async function listCloudConversationsDetailed(): Promise<{
   conversations: CloudConversation[];
@@ -912,10 +921,19 @@ export async function listCloudConversationsDetailed(): Promise<{
     const db = getDb();
     const uid = getUid();
     if (!db || !uid) return { conversations: [], degraded: false };
-    const snap = await conversationsRef(db, uid).orderBy('updatedAtMs', 'desc').limit(500).get();
-    const out = snap.docs.map((d) => toConversation(d.id, d.data()));
-    out.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
-    return { conversations: out, degraded: false };
+    const all: CloudConversation[] = [];
+    let lastDoc: QueryDocumentSnapshot | null = null;
+    for (;;) {
+      const query = conversationsRef(db, uid).orderBy('updatedAtMs', 'desc').limit(500);
+      const page: QuerySnapshot = lastDoc ? await query.startAfter(lastDoc).get() : await query.get();
+      const docs = page.docs;
+      if (docs.length === 0) break;
+      for (const d of docs) all.push(toConversation(d.id, d.data()));
+      if (docs.length < 500) break;
+      lastDoc = docs[docs.length - 1];
+    }
+    all.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+    return { conversations: all, degraded: false };
   } catch {
     return { conversations: [], degraded: true };
   }

@@ -161,23 +161,30 @@ function toPerChatMemory(conversationId: string, data: unknown): PerChatMemory |
     decisions: Array.isArray(d.decisions)
       ? (d.decisions as Array<Record<string, unknown>>)
           .filter((x) => typeof x.text === 'string')
-          .map((x) => ({ text: String(x.text), createdAtMs: num(x.createdAtMs) }))
+          // R2-P1-S16-L3: cap each decision string too (like the
+          // record path already does) — a foreign/tampered record
+          // used to flow multi-MB strings into the model prompt.
+          .map((x) => ({ text: String(x.text).slice(0, MAX_DECISION_CHARS), createdAtMs: num(x.createdAtMs) }))
           .slice(0, MAX_DECISIONS)
       : [],
     workDone: Array.isArray(d.workDone)
       ? (d.workDone as Array<Record<string, unknown>>)
           .filter((x) => typeof x.text === 'string')
           .map((x) => ({
-            text: String(x.text),
+            text: String(x.text).slice(0, MAX_DECISION_CHARS),
             filesChanged: Array.isArray(x.filesChanged)
-              ? (x.filesChanged as unknown[]).filter((f): f is string => typeof f === 'string')
+              ? (x.filesChanged as unknown[])
+                  .filter((f): f is string => typeof f === 'string')
+                  .map((f) => f.slice(0, MAX_DECISION_CHARS))
               : undefined,
-            outcome: typeof x.outcome === 'string' ? x.outcome : undefined,
+            outcome: typeof x.outcome === 'string' ? x.outcome.slice(0, MAX_DECISION_CHARS) : undefined,
             createdAtMs: num(x.createdAtMs),
           }))
           .slice(0, MAX_WORK_DONE)
       : [],
-    openItems: strArr(d.openItems).slice(0, MAX_OPEN_ITEMS),
+    openItems: strArr(d.openItems)
+      .map((s) => s.slice(0, MAX_DECISION_CHARS))
+      .slice(0, MAX_OPEN_ITEMS),
     summarizedUpToMs: num(d.summarizedUpToMs),
     summarizedTurnCount: num(d.summarizedTurnCount),
     updatedAtMs: num(d.updatedAtMs),
@@ -323,9 +330,20 @@ async function writeCloudMemory(memory: PerChatMemory): Promise<void> {
     const data: Record<string, unknown> = {
       conversationId: memory.conversationId,
       summary: memory.summary.slice(0, MAX_SUMMARY_CHARS),
-      decisions: memory.decisions.slice(0, MAX_DECISIONS),
-      workDone: memory.workDone.slice(0, MAX_WORK_DONE).map((w) => clean({ ...w })),
-      openItems: memory.openItems.slice(0, MAX_OPEN_ITEMS),
+      // R2-P1-S16-L3: cap each string too, like the read path — an
+      // oversized record must never land in the cloud uncapped either.
+      decisions: memory.decisions.slice(0, MAX_DECISIONS).map((d) => ({ ...d, text: d.text.slice(0, MAX_DECISION_CHARS) })),
+      workDone: memory.workDone.slice(0, MAX_WORK_DONE).map((w) =>
+        clean({
+          ...w,
+          text: w.text.slice(0, MAX_DECISION_CHARS),
+          outcome: typeof w.outcome === 'string' ? w.outcome.slice(0, MAX_DECISION_CHARS) : undefined,
+          filesChanged: Array.isArray(w.filesChanged)
+            ? w.filesChanged.map((f) => f.slice(0, MAX_DECISION_CHARS))
+            : undefined,
+        }),
+      ),
+      openItems: memory.openItems.slice(0, MAX_OPEN_ITEMS).map((s) => s.slice(0, MAX_DECISION_CHARS)),
       summarizedUpToMs: memory.summarizedUpToMs,
       summarizedTurnCount: memory.summarizedTurnCount,
       updatedAtMs: memory.updatedAtMs,
@@ -786,12 +804,19 @@ export async function getPerChatMemoryStatus(ownerKey?: string): Promise<PerChat
     for (const file of localFiles) {
       // MEM-L2: the filename stem is hash-suffixed now, so it is NOT
       // the conversation id — the stored record's conversationId is.
-      // Keying the union by the stem double-counted a chat that also
-      // exists in the cloud (stem != cloud id). readLocalMemory takes
-      // the stem here: the new-path lookup misses and the legacy
-      // fallback finds the file (the stem is already sanitised).
+      // R2-P1-S16-L2: parse the record from the file already in hand
+      // instead of re-deriving a path from the stem — the old
+      // readLocalMemory(stem) truncated stems over 80 chars in its
+      // legacy fallback and silently undercounted long-id chats. The
+      // stem is kept only as the fallback id for a record that carries
+      // no conversationId of its own.
       const stem = file.replace(/\.memory\.json$/, '');
-      const record = await readLocalMemory(stem);
+      let record: PerChatMemory | null = null;
+      try {
+        record = toPerChatMemory(stem, JSON.parse(await fs.readFile(path.join(CHATS_DIR, file), 'utf-8')));
+      } catch {
+        /* unreadable file — skip it */
+      }
       if (record && pairingAllows(record, owner)) chatIds.add(record.conversationId);
     }
     fallback.counts.chatsWithMemory = chatIds.size;

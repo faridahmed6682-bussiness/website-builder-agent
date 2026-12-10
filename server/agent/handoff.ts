@@ -30,7 +30,7 @@
 //   local 'model' -> cloud ASSISTANT on the way back up.
 import fs from 'fs/promises';
 import path from 'path';
-import { chatFileStem, listChats, loadChat } from './memory.ts';
+import { chatFileStem, chatWriteLockKey, listChats, loadChat, withMemoryWriteLock } from './memory.ts';
 import { claimSession, getSessionOwner, ownerMatches } from './sessionOwnership.ts';
 import { isOwnerPairing } from './pairingRegistry.ts';
 import type { ChatMessage, StoredChat } from './memory.ts';
@@ -231,11 +231,16 @@ function chatPath(sessionId: string): string {
 }
 
 async function writeLocalChat(chat: StoredChat): Promise<void> {
-  await fs.mkdir(CHATS_DIR, { recursive: true });
-  await fs.writeFile(chatPath(chat.id), JSON.stringify(chat, null, 2), 'utf-8');
-  // MEM-L2 follow-up: the first hash-file write retires the pre-hash
-  // legacy file (see memory.ts saveChatTurn) — best-effort, never throws.
-  await fs.unlink(path.join(CHATS_DIR, `${safeSessionId(chat.id)}.json`)).catch(() => {});
+  // R2-P1-S16-M4: serialised on the same per-chat lock as saveChatTurn
+  // (see memory.ts) — an import landing while a turn's save is in
+  // flight used to lose one side's whole-file write.
+  return withMemoryWriteLock(chatWriteLockKey(chat.id), async () => {
+    await fs.mkdir(CHATS_DIR, { recursive: true });
+    await fs.writeFile(chatPath(chat.id), JSON.stringify(chat, null, 2), 'utf-8');
+    // MEM-L2 follow-up: the first hash-file write retires the pre-hash
+    // legacy file (see memory.ts saveChatTurn) — best-effort, never throws.
+    await fs.unlink(path.join(CHATS_DIR, `${safeSessionId(chat.id)}.json`)).catch(() => {});
+  });
 }
 
 // ---------------------------------------------------------------------------

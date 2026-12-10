@@ -21,6 +21,9 @@
 //   L3 — refreshSummary marks only the turns actually fed
 //   L4 — toPerChatMemory caps summary on read
 //   L8 — recordChatTurn caps caller-supplied decision / open-item strings
+//   (R2-P1-S16-M1 — isToolPathReadableByOwner hash-strip — lives in
+//   test-r1-filetools-isolation.ts, which already imports server.ts;
+//   this file must not import the whole server graph.)
 import assert from 'node:assert';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -184,11 +187,19 @@ async function checkAsync(name: string, fn: () => Promise<void>): Promise<void> 
 const memory = await import('../memory.ts');
 const dm = await import('../durableMemory.ts');
 const pcm = await import('../perChatMemory.ts');
+const handoff = await import('../handoff.ts');
 const { saveGatedMirror, initDurableRegistries } = await import('../durableRegistries.ts');
 const { registerPairing, resetPairingRegistryForTests, setPairingRegistryMirrorForTests } =
   await import('../pairingRegistry.ts');
-const { claimSession, resetSessionOwnershipForTests, setSessionOwnersMirrorForTests } =
-  await import('../sessionOwnership.ts');
+const {
+  claimSession,
+  getSessionOwner,
+  pruneSessionOwners,
+  sessionOwnerRecordCount,
+  setSessionOwnersMaxRecordsForTests,
+  resetSessionOwnershipForTests,
+  setSessionOwnersMirrorForTests,
+} = await import('../sessionOwnership.ts');
 
 const fake = new FakeFirestore();
 dm.setDurableMemoryCloudHandleForTests({ db: fake as never, uid: 'test-uid' });
@@ -755,6 +766,362 @@ await checkAsync('L8: recordChatTurn caps over-long decisions and open items', a
   assert.ok(recorded.decisions[0].text.length <= 500, `decision not capped: ${String(recorded.decisions[0].text.length)}`);
   assert.equal(recorded.openItems.length, 1);
   assert.ok(recorded.openItems[0].length <= 500, `open item not capped: ${String(recorded.openItems[0].length)}`);
+});
+
+// ---------------------------------------------------------------------------
+// R2-P1-S16-H1 — sessionHasStoredData recognises hash-suffixed chat files.
+// ---------------------------------------------------------------------------
+await checkAsync('H1: a hash-only chat file makes the session legacy-owned and unclaimable', async () => {
+  resetSessionOwnershipForTests();
+  setSessionOwnersMirrorForTests(null);
+  fs.rmSync(path.join(tmp, 'data', 'session-owners.json'), { force: true });
+  resetSessionOwnershipForTests();
+  // Hash-suffixed file only (what saveChatTurn writes since MEM-L2),
+  // no registry record, no legacy file.
+  writeChatFile('h1-chat', [
+    { role: 'user', text: 'hello', at: 100 },
+    { role: 'model', text: 'hi', at: 200 },
+  ], 200);
+  assert.equal(
+    getSessionOwner('h1-chat'),
+    'legacy',
+    'a session with a hash-only chat file and no record must be legacy-owned, not unclaimed',
+  );
+  // A stranger pairing must not first-claim it.
+  claimSession('h1-chat', 'pairing-stranger');
+  assert.equal(getSessionOwner('h1-chat'), 'legacy', 'claimSession must refuse a session with stored data');
+  assert.equal(sessionOwnerRecordCount(), 0, 'no record may be created for a legacy-owned session');
+});
+
+await checkAsync('H1: pruneSessionOwners never evicts a record whose session has hash-only data', async () => {
+  resetSessionOwnershipForTests();
+  setSessionOwnersMirrorForTests(null);
+  fs.rmSync(path.join(tmp, 'data', 'session-owners.json'), { force: true });
+  resetSessionOwnershipForTests();
+  // Claim first (no data yet), then give the session a hash-only chat.
+  claimSession('h1-old', 'pairing-a');
+  writeChatFile('h1-old', [
+    { role: 'user', text: 'old chat', at: 100 },
+    { role: 'model', text: 'old reply', at: 200 },
+  ], 200);
+  claimSession('h1-nodata-1', 'pairing-a');
+  claimSession('h1-nodata-2', 'pairing-a');
+  assert.equal(sessionOwnerRecordCount(), 3);
+  setSessionOwnersMaxRecordsForTests(2);
+  try {
+    const evicted = pruneSessionOwners();
+    assert.equal(evicted, 1, 'exactly one no-data record must go at the cap');
+    assert.equal(
+      getSessionOwner('h1-old'),
+      'pairing-a',
+      'the record for the session WITH hash-only data must survive the prune',
+    );
+    assert.equal(sessionOwnerRecordCount(), 2);
+  } finally {
+    setSessionOwnersMaxRecordsForTests(null);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// R2-P1-S16-M2 — readUserMemory caps the merged cloud facts.
+// ---------------------------------------------------------------------------
+await checkAsync('M2: readUserMemory merges at most the newest 200 cloud facts within 64 KB', async () => {
+  for (const key of [...fake.store.keys()]) {
+    if (key.startsWith('nexus_users/test-uid/facts/')) fake.store.delete(key);
+  }
+  // 300 cloud facts of 500 chars each: the count cap alone would allow
+  // 200 (100 KB), so the 64 KB byte cap must bind too.
+  for (let i = 0; i < 300; i++) {
+    fake.store.set(`nexus_users/test-uid/facts/m2-${i}`, {
+      text: `M2 fact ${i} `.padEnd(500, 'x'),
+      createdAtMs: i + 1,
+      updatedAtMs: i + 1,
+      pairing: 'legacy',
+    });
+  }
+  const text = await memory.readUserMemory('legacy');
+  const merged = text.match(/M2 fact \d+/g) || [];
+  assert.ok(merged.length > 0, 'some cloud facts must still merge');
+  assert.ok(merged.length <= 200, `merged ${String(merged.length)} cloud facts — the count cap is 200`);
+  assert.ok(
+    merged.length * 503 <= 64 * 1024 + 503,
+    `merged cloud text exceeds the 64 KB cap: ${String(merged.length)} facts`,
+  );
+  assert.ok(text.includes('M2 fact 299'), 'the newest cloud fact must merge');
+  assert.ok(!text.includes('M2 fact 0'), 'the oldest cloud fact must be cut by the cap');
+});
+
+// ---------------------------------------------------------------------------
+// R2-P1-S16-M3 — setUserMemory fails closed on a degraded cloud read.
+// ---------------------------------------------------------------------------
+await checkAsync('M3: setUserMemory does not save locally (or report success) when the cloud read is degraded', async () => {
+  fake.store.set('nexus_users/test-uid/facts/m3-keep', {
+    text: 'M3 keep fact.',
+    createdAtMs: 1,
+    updatedAtMs: 1,
+    pairing: 'legacy',
+  });
+  fake.store.set('nexus_users/test-uid/facts/m3-drop', {
+    text: 'M3 drop fact.',
+    createdAtMs: 2,
+    updatedAtMs: 2,
+    pairing: 'legacy',
+  });
+  fs.writeFileSync(
+    path.join(tmp, 'data', 'memory.md'),
+    '# User memory\n- M3 keep fact.\n- M3 drop fact.\n',
+    'utf-8',
+  );
+  fake.flags.failGet = true;
+  let threw = false;
+  try {
+    await memory.setUserMemory('# User memory\n- M3 keep fact.\n', 'legacy');
+  } catch {
+    threw = true;
+  }
+  assert.equal(threw, true, 'a degraded cloud read must fail the edit, not silently succeed');
+  const local = fs.readFileSync(path.join(tmp, 'data', 'memory.md'), 'utf-8');
+  assert.ok(
+    local.includes('M3 drop fact.'),
+    'the local file must NOT be rewritten while the cloud delete cannot be verified',
+  );
+  fake.flags.failGet = false;
+  // With a healthy cloud the same edit succeeds and the fact stays deleted.
+  await memory.setUserMemory('# User memory\n- M3 keep fact.\n', 'legacy');
+  assert.ok(
+    !(await dm.listFacts('legacy')).some((f) => f.text === 'M3 drop fact.'),
+    'the deleted fact must be gone from the cloud after a healthy edit',
+  );
+  const text = await memory.readUserMemory('legacy');
+  assert.ok(!text.includes('M3 drop fact.'), 'the deleted fact must not come back on read');
+});
+
+// ---------------------------------------------------------------------------
+// R2-P1-S16-M4 — syncDown / handoff chat writes share the per-chat lock.
+// ---------------------------------------------------------------------------
+await checkAsync('M4: syncDown chat writes wait for the per-session lock held by a turn', async () => {
+  fake.store.set('nexus_users/test-uid/conversations/m4-chat', {
+    title: 'M4 chat',
+    createdAtMs: 1,
+    updatedAtMs: 500,
+    isScheduled: false,
+  });
+  fake.store.set('nexus_users/test-uid/conversations/m4-chat/messages/m1', {
+    text: 'cloud hello',
+    role: 'USER',
+    createdAtMs: 10,
+  });
+  // Hold the memory.ts per-chat lock for m4-chat, then start a sync.
+  let releaseGate!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    releaseGate = resolve;
+  });
+  const holder = memory.withMemoryWriteLock(memory.chatWriteLockKey('m4-chat'), () => gate);
+  const syncP = dm.syncDown('legacy');
+  let syncDone = false;
+  void syncP.then(() => {
+    syncDone = true;
+  });
+  await new Promise((r) => setTimeout(r, 250));
+  assert.equal(syncDone, false, 'syncDown wrote the chat while the per-session lock was held');
+  releaseGate();
+  await holder;
+  const res = await syncP;
+  assert.equal(res.conversations, 1, 'the sync must complete once the lock is released');
+  const chat = await memory.loadChat('m4-chat');
+  assert.ok(chat && chat.messages.some((m) => m.text === 'cloud hello'), 'the synced messages must land');
+});
+
+await checkAsync('M4: handoff import writes wait for the per-session lock held by a turn', async () => {
+  fake.store.set('nexus_users/test-uid/conversations/m4h-chat', {
+    title: 'M4h chat',
+    createdAtMs: 1,
+    updatedAtMs: 500,
+    isScheduled: false,
+  });
+  fake.store.set('nexus_users/test-uid/conversations/m4h-chat/messages/m1', {
+    text: 'handoff hello',
+    role: 'USER',
+    createdAtMs: 10,
+  });
+  let releaseGate!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    releaseGate = resolve;
+  });
+  const holder = memory.withMemoryWriteLock(memory.chatWriteLockKey('m4h-chat'), () => gate);
+  const importP = handoff.continueInSite('m4h-chat', undefined, 'legacy');
+  let importDone = false;
+  void importP.then(() => {
+    importDone = true;
+  });
+  await new Promise((r) => setTimeout(r, 250));
+  assert.equal(importDone, false, 'the handoff import wrote the chat while the per-session lock was held');
+  releaseGate();
+  await holder;
+  const result = await importP;
+  assert.equal(result.messageCount, 1, 'the import must complete once the lock is released');
+  const chat = await memory.loadChat('m4h-chat');
+  assert.ok(chat && chat.messages.some((m) => m.text === 'handoff hello'), 'the imported messages must land');
+});
+
+// ---------------------------------------------------------------------------
+// R2-P1-S16-L1 — streamBackup includes .memory.json for owner pairings.
+// ---------------------------------------------------------------------------
+await checkAsync('L1: an owner pairing backup contains its per-chat .memory.json files', async () => {
+  const id = 'l1b-chat';
+  claimSession(id, 'pairing-b');
+  writeChatFile(id, [
+    { role: 'user', text: 'hi', at: 100 },
+    { role: 'model', text: 'hello', at: 200 },
+  ], 200);
+  writeMemoryFile(id, {
+    conversationId: id,
+    summary: 'L1 backup memory.',
+    decisions: [],
+    workDone: [],
+    openItems: [],
+    summarizedUpToMs: 0,
+    summarizedTurnCount: 0,
+    updatedAtMs: 300,
+    schemaVersion: 1,
+  });
+  const chunks: Buffer[] = [];
+  const sink = new Writable({
+    write(chunk: Buffer, _enc: BufferEncoding, cb: (err?: Error | null) => void): void {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      cb();
+    },
+  });
+  await memory.streamBackup(sink, 'pairing-b');
+  const out = Buffer.concat(chunks);
+  const memName = `${pcm.memoryFileStem(id)}.memory.json`;
+  const chatName = `${memory.chatFileStem(id)}.json`;
+  assert.ok(out.includes(chatName), 'the chat itself must be in the owner backup');
+  assert.ok(out.includes(memName), 'the per-chat .memory.json must be in the owner backup');
+});
+
+// ---------------------------------------------------------------------------
+// R2-P1-S16-L2 — getPerChatMemoryStatus counts long-id chats.
+// ---------------------------------------------------------------------------
+await checkAsync('L2: getPerChatMemoryStatus counts a chat whose session id is long', async () => {
+  const before = (await pcm.getPerChatMemoryStatus('legacy')).counts.chatsWithMemory;
+  const id = 'l'.repeat(70);
+  writeMemoryFile(id, {
+    conversationId: id,
+    summary: 'Long id memory.',
+    decisions: [],
+    workDone: [],
+    openItems: [],
+    summarizedUpToMs: 0,
+    summarizedTurnCount: 0,
+    updatedAtMs: 500,
+    schemaVersion: 1,
+  });
+  const after = (await pcm.getPerChatMemoryStatus('legacy')).counts.chatsWithMemory;
+  assert.equal(after, before + 1, `expected one more chat with memory, got ${String(before)} -> ${String(after)}`);
+});
+
+// ---------------------------------------------------------------------------
+// R2-P1-S16-L3 — per-string caps on the per-chat memory read/write paths.
+// ---------------------------------------------------------------------------
+await checkAsync('L3: oversized decision/work/open-item strings are capped on read and on cloud write', async () => {
+  const id = 'l3b-chat';
+  writeMemoryFile(id, {
+    conversationId: id,
+    summary: 'L3 memory.',
+    decisions: [{ text: 'D'.repeat(5000), createdAtMs: 1 }],
+    workDone: [
+      {
+        text: 'W'.repeat(5000),
+        filesChanged: ['f'.repeat(5000)],
+        outcome: 'O'.repeat(5000),
+        createdAtMs: 1,
+      },
+    ],
+    openItems: ['I'.repeat(5000)],
+    summarizedUpToMs: 0,
+    summarizedTurnCount: 0,
+    updatedAtMs: 500,
+    schemaVersion: 1,
+  });
+  const loaded = await pcm.loadPerChatMemory(id);
+  assert.ok(loaded, 'expected the record to load');
+  assert.ok(loaded.decisions[0].text.length <= 500, `decision not capped on read: ${String(loaded.decisions[0].text.length)}`);
+  assert.ok(loaded.workDone[0].text.length <= 500, `work text not capped on read: ${String(loaded.workDone[0].text.length)}`);
+  assert.ok(
+    (loaded.workDone[0].outcome || '').length <= 500,
+    `outcome not capped on read: ${String((loaded.workDone[0].outcome || '').length)}`,
+  );
+  assert.ok(
+    (loaded.workDone[0].filesChanged || [''])[0].length <= 500,
+    'filesChanged entry not capped on read',
+  );
+  assert.ok(loaded.openItems[0].length <= 500, `open item not capped on read: ${String(loaded.openItems[0].length)}`);
+  // And a turn recorded over that record must not push the oversized
+  // strings to the cloud uncapped either.
+  const stub = (): Promise<string> => Promise.resolve('Stub summary.');
+  const recorded = await pcm.recordChatTurn(
+    id,
+    {
+      userText: 'more work',
+      assistantText: 'done.',
+      toolsUsed: ['write_to_file'],
+      decisions: ['N'.repeat(5000)],
+    },
+    { totalTurns: 1, summarizer: stub },
+  );
+  assert.ok(recorded, 'expected the turn to be recorded');
+  const cloudDoc = fake.store.get(
+    'nexus_users/test-uid/conversations/l3b-chat/chatMemory/memory',
+  ) as { decisions?: Array<{ text: string }>; workDone?: Array<{ text: string }> } | undefined;
+  assert.ok(cloudDoc, 'expected the per-chat memory to be written to the cloud');
+  for (const d of cloudDoc.decisions || []) {
+    assert.ok(d.text.length <= 500, `decision not capped on cloud write: ${String(d.text.length)}`);
+  }
+  for (const w of cloudDoc.workDone || []) {
+    assert.ok(w.text.length <= 500, `work text not capped on cloud write: ${String(w.text.length)}`);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// R2-P1-S16-L5 — the 500-conversation cap no longer truncates sync/status.
+// ---------------------------------------------------------------------------
+await checkAsync('L5: listCloudConversationsDetailed pages past 500 and getStatus reports the true count', async () => {
+  for (let i = 0; i < 600; i++) {
+    fake.store.set(`nexus_users/test-uid/conversations/l5-${i}`, {
+      title: `Conv ${i}`,
+      createdAtMs: i + 1,
+      updatedAtMs: i + 1,
+      isScheduled: false,
+    });
+  }
+  const { conversations } = await dm.listCloudConversationsDetailed();
+  assert.ok(
+    conversations.length >= 600,
+    `expected all 600 cloud conversations, got ${String(conversations.length)}`,
+  );
+  const status = await dm.getStatus('legacy');
+  assert.ok(
+    status.counts.conversations >= 600,
+    `status reported ${String(status.counts.conversations)} conversations, expected at least 600`,
+  );
+});
+
+// ---------------------------------------------------------------------------
+// R2-P1-S16-L6 — loadChat finds a chat filed under the raw id.
+// ---------------------------------------------------------------------------
+await checkAsync('L6: loadChat with the sanitised id finds a chat filed under the raw id', async () => {
+  await memory.saveChatTurn('a/b', 'hello raw', 'hi raw');
+  const loaded = await memory.loadChat('a_b');
+  assert.ok(loaded, 'loadChat(sanitised) must find a chat filed under the raw id');
+  assert.equal(loaded.messages.length, 2, `expected 2 messages, got ${String(loaded.messages.length)}`);
+  assert.equal(loaded.messages[0].text, 'hello raw');
+  const clone = await memory.cloneProject('a_b');
+  assert.ok(clone, 'cloneProject must find the chat filed under the raw id');
+  assert.ok(clone.sessionId.startsWith('a_b-copy-'), `unexpected clone id: ${clone.sessionId}`);
+  const cloneChat = await memory.loadChat(clone.sessionId);
+  assert.ok(cloneChat, 'expected the cloned chat to load');
+  assert.equal(cloneChat.messages.length, 2);
 });
 
 console.log(`\ns16 memory fixes: ${String(checks - failures.length)}/${String(checks)} checks passed`);

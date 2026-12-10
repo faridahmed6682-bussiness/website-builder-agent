@@ -301,6 +301,12 @@ export function isToolPathReadableByOwner(relativePath: string, ownerKey: string
   if (chatMatch) {
     let sessionId = chatMatch[1];
     if (sessionId.endsWith('.memory')) sessionId = sessionId.slice(0, -'.memory'.length);
+    // R2-P1-S16-M1: MEM-L2 hash-suffixed filenames — the stem is
+    // <safe>-<12hex>, not a session id. Strip the hash before the
+    // ownership lookup, or a non-owner pairing is refused its OWN chat
+    // through the model tools.
+    const hashSuffix = /-[0-9a-f]{12}$/.exec(sessionId);
+    if (hashSuffix) sessionId = sessionId.slice(0, -hashSuffix[0].length);
     return ownerMatches(getSessionOwner(sessionId) ?? 'legacy', ownerKey);
   }
   // R3 S01 C-1: the owner's memory file is readable by the legacy
