@@ -6502,7 +6502,7 @@ export async function runCompileAppletCheck(
   // branch — a real-npm React session with no package.json cannot
   // compile meaningfully (a Sandpack-only React session has no
   // npm signal, so this gate lets it through to the checker).
-  // meaningfully. Same canonical message as the §3 step-2 fail-fast
+  // Same canonical message as the §3 step-2 fail-fast
   // inside the in-process branch (one shared helper), so the two
   // layers are indistinguishable and either one firing reports the
   // same diagnosable failure. (This entry gate fires first; the
@@ -6518,10 +6518,10 @@ export async function runCompileAppletCheck(
     // detection is gated on it), so running it emits a TS dump
     // that goes stale the moment an install lands. Fail fast
     // instead — do not run the checker, do not return a TS dump.
-          // Gap A: ALSO requires the npm signal (isRealNpmProject) —
-          // a Sandpack-only React session (.tsx, react imports only)
-          // proceeds to the checker as before; only a real-npm session
-          // fails fast here.
+    // Gap A: ALSO requires the npm signal (isRealNpmProject) —
+    // a Sandpack-only React session (.tsx, react imports only)
+    // proceeds to the checker as before; only a real-npm session
+    // fails fast here.
     // Audit 06:45: fires on a React signal only (.tsx/.jsx or a
     // react import), not on bare .ts files — a plain .ts session
     // has no npm deps to declare and proceeds to the checker.
@@ -6529,7 +6529,7 @@ export async function runCompileAppletCheck(
     // node_modules requirement (this Sandpack path is legitimate
     // once package.json exists and declares the deps).
     const hasPkgJson = await fs.stat(path.join(projectDir, 'package.json')).then((s) => s.isFile()).catch(() => false);
-          if (!hasPkgJson && (await sessionHasReactSignal(tsFiles)) && (await isRealNpmProject(projectDir))) {
+    if (!hasPkgJson && (await sessionHasReactSignal(tsFiles)) && (await isRealNpmProject(projectDir))) {
       return { success: false, message: NO_PACKAGE_JSON_COMPILE_MESSAGE, output: '' };
     }
     // M9: checkProjectImportsAndTypes caches per project dir +
