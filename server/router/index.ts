@@ -30,13 +30,14 @@ import {
   catalogStatus,
   resolveUncataloguedModelKey,
   parseRetryAfter,
+  nextMidnightPacificMs,
   isModelExcluded,
   isModelLive,
   isNonGenerativeModel,
   type TaskKind,
 } from '../agent/modelChain.ts';
 import { classifyTask } from '../agent/llmClient.ts';
-import { listRouterKeys, recordRouterKeyFailure, recordRouterKeySuccess, routerKeyStatus, getRouterApiKey, hasAnyRouterKey, createPoolReadCache, NO_PROVIDER_KEYS_MESSAGE, NO_PROVIDER_KEYS_CODE, KEY_POOL_READ_FAILED_MESSAGE, KEY_POOL_READ_FAILED_CODE, type RouterProvider } from './keys.ts';
+import { listRouterKeys, recordRouterKeyFailure, recordRouterKeySuccess, routerKeyStatus, routerKeyCounts, getRouterApiKey, hasAnyRouterKey, createPoolReadCache, NO_PROVIDER_KEYS_MESSAGE, NO_PROVIDER_KEYS_CODE, KEY_POOL_READ_FAILED_MESSAGE, KEY_POOL_READ_FAILED_CODE, type RouterProvider } from './keys.ts';
 import { isKeyPoolReadFailed } from '../agent/userKeyPools.ts';
 import { keyFingerprint, fingerprintPrefix, reserveDailyUse, refundDailyUse } from '../agent/keyState.ts';
 import { scrubKeyMaterial } from '../agent/keyScrub.ts';
@@ -393,6 +394,19 @@ export function estimateTokensFromChars(chars: number): number {
   return Math.max(0, Math.ceil(chars / 4));
 }
 
+// R2-P1-S23-L4: cancel reason the mount relay passes when it abandons
+// a stalled stream — meterStreamUsage treats it as a failed turn (see
+// cancel() below), not as a later success.
+export const ROUTER_STREAM_STALL_REASON = 'router-stream-stalled';
+
+// R2-P1-S23-L1: the message of a provider-sent SSE error event
+// (`data: {"error": ...}`), or null when the chunk carries none.
+function sseErrorMessage(json: unknown): string | null {
+  if (!isRecord(json) || !isRecord(json.error)) return null;
+  const m = json.error.message;
+  return typeof m === 'string' && m ? m : 'Provider stream error';
+}
+
 // STEP 15 (b): wrap an upstream SSE response so its bytes pass through
 // unchanged while the final usage chunk is captured. Exactly one
 // recordUsage call happens per stream: the provider-reported numbers when
@@ -414,9 +428,32 @@ export function meterStreamUsage(model: string, req: RouterChatRequest, upstream
   // the consumer went away — only a read failure is a provider
   // failure worth recording against the key.
   let readFailed = false;
+  // R2-P1-S23-L1: a provider-sent SSE error event (`data: {"error":
+  // ...}` after HTTP 200 — content filter, mid-stream quota error)
+  // is a failed turn, not a served one. The stream closes normally
+  // afterwards, so without this the key kept its success and the
+  // reservation was consumed.
+  let sseError: string | null = null;
+  // R2-P1-S23-L4: the relay abandoned the stream (stall/timeout) —
+  // also a failed turn, not a later success.
+  let abandoned = false;
+  // The failure is reported at most once — a stream can both carry an
+  // error event and then fail its read, and the caller's callback
+  // records a key failure + refunds the reservation each time it runs.
+  let errorReported = false;
+  const reportStreamError = (message: string): void => {
+    if (errorReported) return;
+    errorReported = true;
+    try {
+      onStreamError?.(message);
+    } catch { /* failure reporting must never break the error event below */ }
+  };
   const recordOnce = (): void => {
     if (recorded) return;
     recorded = true;
+    // R2-P1-S23-L1/L4: a stream that errored mid-stream or was
+    // abandoned is not a served turn — no usage row for it.
+    if (sseError || abandoned) return;
     // A20 (L105): provider-reported usage when a usage chunk arrived,
     // otherwise a character-count estimate — flagged, never exact.
     if (usage) recordUsage(model, usage.promptTokens, usage.completionTokens, keyPrefix, false);
@@ -455,6 +492,9 @@ export function meterStreamUsage(model: string, req: RouterChatRequest, upstream
               const json: unknown = JSON.parse(trimmed.slice(5).trim());
               const u = parseSseUsageChunk(json);
               if (u) usage = u;
+              // R2-P1-S23-L1: a provider-sent error event mid-stream.
+              const errMsg = sseErrorMessage(json);
+              if (errMsg && !sseError) sseError = errMsg;
               const choices = isRecord(json) && Array.isArray(json.choices) ? json.choices : null;
               const first = choices && isRecord(choices[0]) ? choices[0] : null;
               const delta = first && isRecord(first.delta) ? first.delta : null;
@@ -464,14 +504,23 @@ export function meterStreamUsage(model: string, req: RouterChatRequest, upstream
           }
         }
         const tail = decoder.decode();
-        if (tail) {
-          buffer += tail;
+        if (tail) buffer += tail;
+        // R2-P1-S23-L1: the leftover buffered line is processed even
+        // when the decoder has nothing left to flush (for ASCII input
+        // decoder.decode() returns '' and the old `if (tail)` guard
+        // skipped it) — a provider error event sent as the final line
+        // with no trailing newline must still be caught.
+        if (buffer) {
           for (const line of buffer.split('\n')) {
             const trimmed = line.trim();
             if (!trimmed.startsWith('data:') || trimmed === 'data: [DONE]') continue;
             try {
-              const u = parseSseUsageChunk(JSON.parse(trimmed.slice(5).trim()));
+              const json: unknown = JSON.parse(trimmed.slice(5).trim());
+              const u = parseSseUsageChunk(json);
               if (u) usage = u;
+              // R2-P1-S23-L1: an error event in the tail, too.
+              const errMsg = sseErrorMessage(json);
+              if (errMsg && !sseError) sseError = errMsg;
             } catch { /* ignore */ }
           }
         }
@@ -485,9 +534,7 @@ export function meterStreamUsage(model: string, req: RouterChatRequest, upstream
         // + reservation refund) instead of counting a truncated reply
         // as a served turn.
         if (readFailed) {
-          try {
-            onStreamError?.(err instanceof Error ? err.message : 'Upstream stream failed');
-          } catch { /* failure reporting must never break the error event below */ }
+          reportStreamError(err instanceof Error ? err.message : 'Upstream stream failed');
         }
         try {
           const msg = err instanceof Error ? err.message : 'Upstream stream failed';
@@ -495,11 +542,24 @@ export function meterStreamUsage(model: string, req: RouterChatRequest, upstream
         } catch { /* the controller is already closed — nothing to send to */ }
       }
       finally {
+        // R2-P1-S23-L1: a provider-sent error event is reported here
+        // (the loop ended cleanly, so the catch above never ran) —
+        // recordOnce below skips the usage row for it.
+        if (sseError) reportStreamError(sseError);
         recordOnce();
         try { controller.close(); } catch { /* already closed */ }
       }
     },
-    cancel() {
+    cancel(reason?: unknown) {
+      // R2-P1-S23-L4: a relay-abandoned stream (stall/timeout) is a
+      // failed turn, not a later success — report it so the key cools
+      // down and the reservation is refunded, and recordOnce below
+      // skips the usage row. A plain cancel (consumer went away)
+      // keeps the old accounting: the usage recorded so far stands.
+      if (reason === ROUTER_STREAM_STALL_REASON) {
+        abandoned = true;
+        reportStreamError('Upstream stream stalled (no data for 60 s)');
+      }
       recordOnce();
       reader.cancel().catch(() => {});
     },
@@ -574,6 +634,13 @@ class RouterCodedError extends Error {
 /** L2 (slice 23): a non-JSON-serializable request body is a client
  * bug — the /v1 mount answers 400 for this code, like NO_PROVIDER_KEYS. */
 export const INVALID_REQUEST_BODY_CODE = 'INVALID_REQUEST_BODY';
+
+/** R2-P1-S23-M1: coded routine-unavailability errors, so the /v1 mount
+ * can answer 429/503 instead of 502 for them (the orchestrator treats
+ * 502 as a retryable provider failure and would fail over through
+ * models/keys that all hit the same budget). */
+export const DAILY_BUDGET_REACHED_CODE = 'DAILY_BUDGET_REACHED';
+export const KEYS_UNSELECTABLE_CODE = 'KEYS_UNSELECTABLE';
 
 /** M2 (slice 23): the daily-use bookkeeping must never break the chat
  * path — the same rule recordRouterKeyFailure / recordRouterKeySuccess
@@ -837,7 +904,10 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
       // (key.googleSub) — an env key stays in the shared namespace.
       const reserved = await reserveDailyUseSafe(provider, key.key, key.googleSub ?? undefined);
       if (!reserved) {
-        lastErr = new Error(`Daily budget reached for ${provider} — resets midnight Pacific.`);
+        // R2-P1-S23-M1: daily-budget exhaustion is a coded error, not a
+        // generic lastErr — the mount answers 429 with a Retry-After
+        // to midnight Pacific instead of a failover-able 502.
+        lastErr = new RouterCodedError(`Daily budget reached for ${provider} — resets midnight Pacific.`, DAILY_BUDGET_REACHED_CODE);
         continue;
       }
       // R2-P1-S05-L1: the reserve/refund pairing is single-shot per
@@ -866,14 +936,18 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
       try {
         const res = await callProvider(provider, model, req, key.key, attemptTimeoutMs);
         if (res.ok) {
-          recordModelSuccess(model);
-          await recordRouterKeySuccess(key.id, { alreadyReserved: true }, key.googleSub ?? req.googleSub ?? undefined, key.key);
-          successRecorded = true;
           // Phase 7 (byKey): attribute the turn to the serving key — its
           // 12-char fingerprint prefix only, never the key value.
           const keyPrefix = fingerprintPrefix(keyFingerprint(key.key));
           if (!req.stream) {
+            // R2-P1-S23-L2: the body is read BEFORE the success is
+            // recorded. Recording at headers double-counted a body
+            // that then exceeded the 1 MB cap as both a success and a
+            // failure (the catch below records the failure). Only a
+            // body read within the cap is a served turn.
             const text = await readCappedBodyTextOrThrow(res, ROUTER_BODY_MAX_BYTES, `Model ${model} response`);
+            recordModelSuccess(model);
+            await recordRouterKeySuccess(key.id, { alreadyReserved: true }, key.googleSub ?? req.googleSub ?? undefined, key.key);
             try {
               const body: unknown = JSON.parse(text);
               const u = isRecord(body) && isRecord(body.usage) ? body.usage : null;
@@ -889,6 +963,11 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
             } catch { recordUsage(model, estimateTokensFromChars(JSON.stringify(req.messages).length), estimateTokensFromChars(text.length), keyPrefix, true); }
             return { response: new Response(text, { status: res.status, headers: { 'Content-Type': 'application/json' } }), model, provider, keyName: key.name };
           }
+          // Streaming: the success is recorded at headers, as before —
+          // a mid-stream failure is corrected by the onStreamError
+          // callback (L1 slice 23 / R2-P1-S23-L1).
+          recordModelSuccess(model);
+          await recordRouterKeySuccess(key.id, { alreadyReserved: true }, key.googleSub ?? req.googleSub ?? undefined, key.key);
           // Streaming: meter the SSE (usage chunk when the provider sends
           // one, estimates otherwise) — never recordUsage(model, 0, 0).
           // L1 (slice 23): the turn was recorded as a success at headers;
@@ -917,7 +996,16 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
         const errText = cappedErr ? cappedErr.text : '';
         const retryAfter = res.headers.get('retry-after');
         recordModelFailure(model, res.status, retryAfter, errText);
-        await recordRouterKeyFailure(key.id, res.status, retryAfter, errText, key.googleSub ?? req.googleSub ?? undefined, key.key);
+        // R2-P1-S23-L3: a 400/404 is a model/request problem, never a
+        // key-health signal — record the model failure only, then break
+        // to the next model below. Recording a key failure here parked
+        // one key per model for a client bug (bad max_tokens / tool
+        // schema), and a 400/404 body carrying an invalid-key phrase
+        // could even disable the key via the message match. 401/429/
+        // 5xx/timeout still park the key, as before.
+        if (res.status !== 400 && res.status !== 404) {
+          await recordRouterKeyFailure(key.id, res.status, retryAfter, errText, key.googleSub ?? req.googleSub ?? undefined, key.key);
+        }
         await refundReservationOnce();
         // R5 M1: errText is the unparsed upstream body — a provider 5xx
         // echoing the key would ride verbatim into the thrown error and
@@ -972,7 +1060,9 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
   // another turn, or disabled) — say so honestly instead of throwing
   // the stale "No provider key is configured" lastErr.
   if (!attemptedAnyKey && keysEmptyMidTurn) {
-    throw new Error('Provider keys exist but none is selectable right now (daily budget reached, leased by another turn, or disabled) — try again shortly.');
+    // R2-P1-S23-M1: coded, like the budget error above — the mount
+    // answers 429 (retry shortly) instead of a failover-able 502.
+    throw new RouterCodedError('Provider keys exist but none is selectable right now (daily budget reached, leased by another turn, or disabled) — try again shortly.', KEYS_UNSELECTABLE_CODE);
   }
   throw lastErr;
 }
@@ -990,6 +1080,50 @@ export async function routerStatus(ownerKey?: string, googleSub?: string | null)
     usage: await routerUsageSummary(isOwnerKey(ownerKey ?? '')),
     catalogTotal: listCatalogIds().length,
   };
+}
+
+/** R2-P1-S23-L7: the unscoped status view for the /v1 mount — aggregate
+ * key counts only, never the full per-key inventory. The mount holds no
+ * owner/Google identity, so listing the full inventory there would
+ * enumerate every pairing's keys (ids, groups, use counts, cooldowns)
+ * to any holder of the shared ROUTER_API_KEY. The full list stays
+ * behind the authenticated dashboard API (GET /api/router/status,
+ * owner-threaded — see server.ts). */
+export async function routerStatusSummary(): Promise<{
+  keyCounts: Awaited<ReturnType<typeof routerKeyCounts>>;
+  models: ReturnType<typeof modelChainStatus>;
+  usage: Awaited<ReturnType<typeof routerUsageSummary>>;
+  catalogTotal: number;
+}> {
+  return {
+    keyCounts: await routerKeyCounts(),
+    models: modelChainStatus(),
+    // SEC-L2: no owner here, so the per-key ledger stays empty.
+    usage: await routerUsageSummary(false),
+    catalogTotal: listCatalogIds().length,
+  };
+}
+
+/** R2-P1-S23-M1: map a router error to the /v1 mount's HTTP status.
+ * Routine unavailability is NOT a bad gateway: a transient pool-read
+ * failure is a 503, daily-budget exhaustion / no-selectable-key is a
+ * 429 (budget exhaustion carries a Retry-After to midnight Pacific, so
+ * clients stop retrying until the budget resets). Only genuine upstream
+ * 5xx / transport failures stay 502. Exported for tests. */
+export function routerMountErrorResponse(err: unknown): { status: number; retryAfterSec?: number } {
+  const msg = err instanceof Error
+    ? err.message
+    : typeof err === 'string'
+      ? err
+      : 'Router failed';
+  const code = isRecord(err) ? err.code : undefined;
+  if (code === NO_PROVIDER_KEYS_CODE || code === INVALID_REQUEST_BODY_CODE || /No .* key is configured/i.test(msg)) return { status: 400 };
+  if (code === KEY_POOL_READ_FAILED_CODE) return { status: 503 };
+  if (code === DAILY_BUDGET_REACHED_CODE) {
+    return { status: 429, retryAfterSec: Math.max(1, Math.ceil((nextMidnightPacificMs() - Date.now()) / 1000)) };
+  }
+  if (code === KEYS_UNSELECTABLE_CODE) return { status: 429 };
+  return { status: 502 };
 }
 
 // ---------------------------------------------------------------------------
@@ -1078,10 +1212,22 @@ export function mountRouter(app: Express): void {
                 res.write(Buffer.from(value));
               }
             } catch (err) {
+              // R2-P1-S23-L4: a stalled upstream must not keep running
+              // after the client already got the error — cancel the
+              // metered stream so the upstream connection is released
+              // promptly and the turn is accounted as failed, not as a
+              // later success if the upstream eventually completes. A
+              // plain write error (the client went away) cancels
+              // without the stall reason, keeping the old accounting
+              // for that path.
+              const stalled = err instanceof Error && /stalled/i.test(err.message);
               try {
                 const msg = err instanceof Error ? err.message : 'Upstream stream failed';
                 res.write(`data: ${JSON.stringify({ error: { message: scrubKeyMaterial(msg).slice(0, 300), type: 'server_error' } })}\n\n`);
               } catch { /* the client already went away */ }
+              try {
+                await reader.cancel(stalled ? ROUTER_STREAM_STALL_REASON : undefined);
+              } catch { /* already closed */ }
             } finally {
               // A stall-timer rejection leaves the reader's read pending —
               // releaseLock throws then, so guard it (the response is
@@ -1104,19 +1250,21 @@ export function mountRouter(app: Express): void {
         res.setHeader('Content-Type', 'application/json');
         res.status(response.status).send(text);
       } catch (err: unknown) {
+        // R2-P1-S23-M1: status by error kind — routine unavailability
+        // is 429/503, not 502 (see routerMountErrorResponse). The
+        // status classification reads the raw msg, so scrubbing only
+        // the returned copy below is safe.
+        const { status, retryAfterSec } = routerMountErrorResponse(err);
         const msg = err instanceof Error
           ? err.message
           : typeof err === 'string'
             ? err
             : 'Router failed';
-        const code = isRecord(err) ? err.code : undefined;
-        // L2 (slice 23): a non-serializable request body is a client bug — 400, like NO_PROVIDER_KEYS.
-        const status = code === NO_PROVIDER_KEYS_CODE || code === INVALID_REQUEST_BODY_CODE || /No .* key is configured/i.test(msg) ? 400 : 502;
+        if (retryAfterSec !== undefined) res.setHeader('Retry-After', String(retryAfterSec));
         // R5 M1 (defence in depth): the thrown router error is scrubbed
         // where it is built, but scrub again at this client-facing
         // boundary — the catch also sees errors the key loop never built
-        // (e.g. a fetch exception). The status classification above reads
-        // the raw msg, so scrubbing only the returned copy is safe.
+        // (e.g. a fetch exception).
         res.status(status).json({ error: { message: scrubKeyMaterial(msg).slice(0, 500), type: 'server_error' } });
       }
     })();
@@ -1141,7 +1289,9 @@ export function mountRouter(app: Express): void {
   app.get('/v1/router/status', requireRouterKey, (_req, res) => {
     void (async () => {
       try {
-        res.json(await routerStatus());
+        // R2-P1-S23-L7: aggregate counts only — the full per-key
+        // inventory lives behind the owner-threaded dashboard API.
+        res.json(await routerStatusSummary());
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : 'Status failed';
         res.status(500).json({ error: { message: msg, type: 'server_error' } });

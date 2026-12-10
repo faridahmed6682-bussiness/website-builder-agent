@@ -479,7 +479,7 @@ export async function addRouterKey(provider: RouterProvider, key: string, projec
     return { id: `pool-${provider}-${poolId}` };
   }
   const id = `dashboard-${provider}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
-  keys.push({
+  const entry: RouterKey = {
     id,
     provider,
     name: `${provider} key (dashboard)`,
@@ -490,8 +490,19 @@ export async function addRouterKey(provider: RouterProvider, key: string, projec
     projectId: cleanLabel,
     ...(cleanGroup ? { group: cleanGroup } : {}),
     addedBy: addedBy ?? null,
-  });
-  await saveDashboardKeys();
+  };
+  keys.push(entry);
+  try {
+    await saveDashboardKeys();
+  } catch (e) {
+    // R2-P1-S23-L5: a failed persist must not leave a ghost key in the
+    // live pool — roll the in-memory add back so memory and disk agree
+    // (the caller is told the add failed, so the key must not be
+    // usable until the next restart either).
+    const i = keys.indexOf(entry);
+    if (i !== -1) keys.splice(i, 1);
+    throw e;
+  }
   if (cleanLabel) {
     await setProjectId(provider, clean, cleanLabel).catch((e: unknown) => { console.error('[router-keys] Failed to persist project label:', e); });
   }
@@ -539,7 +550,16 @@ export async function removeRouterKey(id: string, callerOwnerKey?: string | null
   // key; a second pairing may delete only keys it added itself.
   if (caller !== 'legacy' && owner !== caller) return 'forbidden';
   keys.splice(idx, 1);
-  await saveDashboardKeys();
+  try {
+    await saveDashboardKeys();
+  } catch (e) {
+    // R2-P1-S23-L5: a failed persist must not resurrect the key from
+    // disk on restart while memory says it is gone — put the entry
+    // back so memory and disk agree (the caller is told the remove
+    // failed, so the key must keep being used).
+    keys.splice(idx, 0, key);
+    throw e;
+  }
   return 'ok';
 }
 
@@ -873,10 +893,21 @@ export async function recordRouterKeySuccess(keyId: string, opts: { alreadyReser
     return;
   }
   k.uses++;
-  k.cooldownUntil = 0;
-  k.limitKind = null;
-  k.lastError = undefined;
-  k.invalidKey = undefined;
+  // R2-P1-S23-L6: a success must not clear the in-memory invalid /
+  // cooldown flags while the persisted store still says 'disabled' —
+  // another turn's 401 disables the key in the store, and clearing
+  // here made the Keys tab show 'live' for a key no turn will ever
+  // select (listRouterKeys drops persisted-disabled keys). recordKeySuccess
+  // deliberately does not re-enable a disabled key; the in-memory
+  // flags must agree with it. A merely cooling-down key (429 park)
+  // still clears, as before.
+  const persisted = await getKeyState(k.provider, k.key, k.googleSub ?? undefined).catch(() => null);
+  if (persisted?.status !== 'disabled') {
+    k.cooldownUntil = 0;
+    k.limitKind = null;
+    k.lastError = undefined;
+    k.invalidKey = undefined;
+  }
   // Phase 2: persist through the unified store (see above).
   await recordKeySuccess(k.provider, k.key, opts, k.googleSub ?? undefined).catch((e: unknown) => { console.error('[router-keys] Failed to persist key success state:', e); });
 }
