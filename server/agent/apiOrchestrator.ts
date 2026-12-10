@@ -1,5 +1,6 @@
 import { GoogleGenAI, Type, ThinkingLevel, FunctionResponse, type FunctionDeclaration, type FunctionCall, type GenerateContentConfig, type Content, type Part } from "@google/genai";
 import { fetchAllowlisted } from './ssrfFetch.ts';
+import { readCappedBodyText } from './cappedBody.ts';
 import fs from "fs/promises";
 import path from "path";
 import crypto from "crypto";
@@ -4190,6 +4191,10 @@ export async function detectSessionDiskBuildStack(
 // and footer all sit near the top — so the cap keeps the design signal
 // while roughly halving the context cost of a URL turn.
 export const REFERENCE_SCRAPE_MAX_CHARS = 6000;
+// Memory-fix R4: streaming byte cap for the Jina scrape body (2 MB) —
+// enforced while reading, not after buffering; the 6000-char slice above
+// already bounds what the model sees.
+export const REFERENCE_SCRAPE_MAX_BYTES = 2 * 1024 * 1024;
 
 // STEP 15 (a): turn checkpoint — partial progress preserved across an
 // outer key rotation, so a late 429 resumes the turn instead of restarting
@@ -9913,7 +9918,7 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
     !browserWork ? detectSessionDiskBuildStack(sessionId).catch(() => undefined) : Promise.resolve(undefined),
     !browserWork ? collectSessionWorkspaceNotes(sessionId).catch(() => [] as string[]) : Promise.resolve([] as string[]),
     rawTargetUrl
-      ? (async (): Promise<{ ok: true; markdown: string } | { ok: false }> => {
+      ? (async (): Promise<{ ok: true; markdown: string; truncated?: boolean } | { ok: false }> => {
           try {
             const jinaRes = await fetchAllowlisted(`https://r.jina.ai/${rawTargetUrl}`, {
               headers: {
@@ -9923,9 +9928,16 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
               signal: AbortSignal.timeout(9000),
             });
             if (jinaRes.ok) {
-              const pageMarkdown = await jinaRes.text();
+              // Memory-fix R4: 2 MB streaming cap (same order as the
+              // webFetch tool) — the body used to be read whole with
+              // `await jinaRes.text()` and sliced only afterwards. The
+              // 6000-char slice below already bounds what the model
+              // sees, so normal pages are unchanged; an over-cap page
+              // is flagged on the outcome and noted in the prompt.
+              const capped = await readCappedBodyText(jinaRes, REFERENCE_SCRAPE_MAX_BYTES);
+              const pageMarkdown = capped.text;
               if (pageMarkdown && pageMarkdown.length > 80) {
-                return { ok: true, markdown: pageMarkdown.slice(0, REFERENCE_SCRAPE_MAX_CHARS) };
+                return { ok: true, markdown: pageMarkdown.slice(0, REFERENCE_SCRAPE_MAX_CHARS), ...(capped.truncated ? { truncated: true } : {}) };
               }
             }
             return { ok: true, markdown: '' };
@@ -10008,7 +10020,7 @@ When modifying or adding features to the current session app, FIRST inspect the 
       lastMessage += `\n\n[REFERENCE WEBSITE CONTENT - SCRAPED FROM ${rawTargetUrl}]:
 ---
 ${scrapeOutcome.markdown}
----
+---${scrapeOutcome.truncated ? '\n[Note: reference page truncated at the 2 MB fetch cap — only its first part is shown.]' : ''}
 BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
 1. The user wants a website LIKE ${rawTargetUrl} — similar layout, sections and style, with FRESH, original content written by you.
 2. Observe its real navbar links, brand title/logo, hero tagline, buttons, content sections, pricing/feature cards, and footer — then build the same KINDS of sections with your own words and design.

@@ -38,6 +38,15 @@
 // Hydrogen is never the escalation target.
 import { getChainForTask, verifyLive, noteModelAttempt, recordModelSuccess, recordModelFailure, getPreferredModelForTask, type TaskKind } from './modelChain.ts';
 import { scrubKeyMaterial } from './keyScrub.ts';
+import { readCappedBodyTextOrThrow } from './cappedBody.ts';
+
+// Memory-fix R5: streaming byte cap for chat-completion bodies (1 MB).
+// A completion body is max_tokens-bounded in practice, but a provider
+// ERROR body is not — and nothing enforced a byte ceiling, only the
+// deadline race below. A body over the cap throws (a truncated JSON
+// completion is unparseable anyway); the chain treats it as a model
+// failure and moves to the next model, like any other bad body.
+const LLM_BODY_MAX_BYTES = 1 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // Unknown-value narrowing — the JSON bodies parsed below arrive as `unknown`
@@ -447,7 +456,7 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
     let text: string;
     try {
       text = await Promise.race([
-        response.text(),
+        readCappedBodyTextOrThrow(response, LLM_BODY_MAX_BYTES, 'Embedded router response'),
         new Promise<never>((_, reject) => {
           bodyTimer = setTimeout(() => {
             const err = new Error('Embedded router body read timed out');
@@ -539,7 +548,7 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
         let text: string;
         try {
           text = await Promise.race([
-            res.text(),
+            readCappedBodyTextOrThrow(res, LLM_BODY_MAX_BYTES, `Model ${model} response`),
             new Promise<never>((_, reject) => {
               textTimer = setTimeout(() => {
                 const err = new Error(`Model ${model} body read timed out`);
@@ -634,6 +643,16 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
         if (caughtName(err) === 'SyntaxError') {
           recordModelFailure(model, 502, null, caughtMessage(err) || 'unparseable JSON');
           lastErr = new Error(`Model ${model} returned unparseable JSON; trying next in chain.`);
+          break; // next model
+        }
+        // Memory-fix R5: an over-cap body is a MODEL failure (that
+        // provider returned a body too large to trust), not a fatal
+        // error — record it and move to the next model, like
+        // unparseable JSON above (without this the generic `throw
+        // lastErr` below would abandon the whole chain).
+        if (/exceeds the \d+ MB size cap/.test(caughtMessage(err))) {
+          recordModelFailure(model, 502, null, caughtMessage(err));
+          lastErr = new Error(`Model ${model} returned an oversized response body; trying next in chain.`);
           break; // next model
         }
         lastErr = err instanceof Error ? err : new Error(caughtMessage(err) || String(err));

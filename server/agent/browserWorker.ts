@@ -236,19 +236,26 @@ export async function workerFetchBinaryWithFallback(
 }
 export const MAX_LIVE_DOWNLOAD_BYTES = 50 * 1024 * 1024;
 export const MAX_LIVE_PDF_BYTES = 50 * 1024 * 1024;
+// Memory-fix R7: default binary-fetch cap (50 MB, same as the download /
+// PDF caps) — `workerFetchBinary` used to take the uncapped
+// `arrayBuffer()` branch whenever a caller forgot `maxBytes`. All
+// production callers already pass a cap, so this changes no live
+// behaviour; it only stops a future caller from silently re-opening
+// the unbounded read.
+export const DEFAULT_WORKER_BINARY_MAX_BYTES = 50 * 1024 * 1024;
 
 /** Binary fetch for endpoints that return raw bytes (live frame JPEG).
- * When `maxBytes` is set, the body is read incrementally and the fetch
- * is aborted the moment the cap is crossed — the whole body is never
- * buffered. Without a cap the legacy arrayBuffer path is kept (frames
- * are small JPEGs; a stubbed fetch without a readable body still
- * works). */
+ * The body is read incrementally and the fetch is aborted the moment
+ * the cap is crossed — the whole body is never buffered. `maxBytes`
+ * defaults to DEFAULT_WORKER_BINARY_MAX_BYTES (50 MB); the legacy
+ * arrayBuffer path survives only for a fetch with no readable body
+ * (stubs), and is still checked against the cap afterwards. */
 async function workerFetchBinary(
   cfg: WorkerConfig,
   baseUrl: string,
   path: string,
   timeoutMs = 15000,
-  maxBytes?: number,
+  maxBytes: number = DEFAULT_WORKER_BINARY_MAX_BYTES,
 ): Promise<Buffer> {
   const controller = new AbortController();
   const timer = setTimeout(() => { controller.abort(); }, timeoutMs);
@@ -268,9 +275,12 @@ async function workerFetchBinary(
       console.warn(`Browser worker HTTP ${String(res.status)} on ${path}: ${text.slice(0, 200)}`);
       throw httpError(`Browser worker HTTP ${String(res.status)}: ${text.slice(0, 200)}`, res.status);
     }
-    if (maxBytes === undefined || !res.body || typeof res.body.getReader !== 'function') {
+    // No readable body (stubbed fetch): the arrayBuffer fallback is
+    // kept, but the default maxBytes above still bounds it — an
+    // over-cap body is rejected instead of returned whole.
+    if (!res.body || typeof res.body.getReader !== 'function') {
       const buf = Buffer.from(await res.arrayBuffer());
-      if (maxBytes !== undefined && buf.length > maxBytes) {
+      if (buf.length > maxBytes) {
         throw httpError(`Live browser download exceeds the ${String(Math.round(maxBytes / 1024 / 1024))} MB cap`, 413);
       }
       return buf;

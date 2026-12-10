@@ -42,6 +42,16 @@ import { keyFingerprint, fingerprintPrefix, reserveDailyUse, refundDailyUse } fr
 import { scrubKeyMaterial } from '../agent/keyScrub.ts';
 import { callProvider, NonSerializableRequestBodyError, type RouterChatRequest } from './providers.ts';
 import { isOwnerKey } from '../agent/sessionOwnership.ts';
+import { readCappedBodyText, readCappedBodyTextOrThrow } from '../agent/cappedBody.ts';
+
+// Memory-fix R6: streaming byte cap for non-stream provider bodies
+// (1 MB). A completion body is max_tokens-bounded in practice, but a
+// provider ERROR body is not — and nothing enforced a byte ceiling.
+// The success body throws on cap (a truncated JSON completion is
+// unparseable anyway); the loop's catch treats it as a provider
+// failure and tries the next key/model. Error bodies truncate instead
+// — they are only ever sliced to 200 chars for logging.
+const ROUTER_BODY_MAX_BYTES = 1 * 1024 * 1024;
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const USAGE_FILE = path.join(DATA_DIR, 'router-usage.json');
@@ -844,7 +854,7 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
           // 12-char fingerprint prefix only, never the key value.
           const keyPrefix = fingerprintPrefix(keyFingerprint(key.key));
           if (!req.stream) {
-            const text = await res.text();
+            const text = await readCappedBodyTextOrThrow(res, ROUTER_BODY_MAX_BYTES, `Model ${model} response`);
             try {
               const body: unknown = JSON.parse(text);
               const u = isRecord(body) && isRecord(body.usage) ? body.usage : null;
@@ -879,7 +889,8 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
             keyName: key.name,
           };
         }
-        const errText = await res.text().catch(() => '');
+        const cappedErr = await readCappedBodyText(res, ROUTER_BODY_MAX_BYTES).catch(() => null);
+        const errText = cappedErr ? cappedErr.text : '';
         const retryAfter = res.headers.get('retry-after');
         recordModelFailure(model, res.status, retryAfter, errText);
         await recordRouterKeyFailure(key.id, res.status, retryAfter, errText, key.googleSub ?? req.googleSub ?? undefined, key.key);
@@ -1056,7 +1067,11 @@ export function mountRouter(app: Express): void {
           res.status(502).json({ error: { message: 'Upstream stream could not be relayed.', type: 'server_error' } });
           return;
         }
-        const text = await response.text();
+        // Memory-fix R6: the router's own non-stream response body is
+        // already capped at the provider read above, but cap the relay
+        // read too (defence in depth — this body is never re-read
+        // uncapped anywhere downstream).
+        const text = (await readCappedBodyText(response, ROUTER_BODY_MAX_BYTES)).text;
         res.setHeader('Content-Type', 'application/json');
         res.status(response.status).send(text);
       } catch (err: unknown) {

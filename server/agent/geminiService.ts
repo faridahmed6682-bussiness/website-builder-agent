@@ -26,6 +26,7 @@ import { ownerKeyForPairing, getSessionOwner, ensureSessionAccess, newSessionId,
 import { canonicalizePath } from "./pathSafety.ts";
 import { isSecretBasename } from "./secretDenyList.ts";
 import { fetchAllowlisted, isSsrfRefusal, isPrivateOrReservedIp } from "./ssrfFetch.ts";
+import { readCappedBodyText, readCappedBodyTextOrThrow } from "./cappedBody.ts";
 import { recordLesson } from "./lessons.ts";
 import { createJob } from "./jobs.ts";
 import { chatOnce, cheapChain } from "./llmClient.ts";
@@ -4578,22 +4579,16 @@ export function checkPerfOfHtml(
  * the timeout fired. Throws when the body passes the cap. */
 const PREVIEW_PAGE_MAX_BYTES = 5 * 1024 * 1024;
 async function readCappedText(res: Response, capBytes: number, label: string): Promise<string> {
-  const reader = res.body?.getReader();
-  if (!reader) return await res.text();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > capBytes) {
-      await reader.cancel().catch(() => {});
-      throw new Error(`${label} exceeds the ${String(Math.round(capBytes / 1024 / 1024))} MB size cap`);
-    }
-    chunks.push(value);
-  }
-  return Buffer.concat(chunks).toString('utf-8');
+  return readCappedBodyTextOrThrow(res, capBytes, label);
 }
+
+/** Memory-fix R3: webFetch body cap (2 MB, same order as nexusTools'
+ * fetchText) — enforced WHILE streaming by readCappedBodyText, so a huge
+ * page is never buffered whole. The existing 14–16K-char slices below
+ * already bound what the model sees, so a normal-size body returns
+ * byte-identical content; only an over-cap body gains a `truncated`
+ * marker on the returned object. */
+const WEB_FETCH_MAX_BYTES = 2 * 1024 * 1024;
 
 /** L44 (20-agent audit): blank JS string literals, template literals
  * and comments, preserving line breaks — so a heuristic scan for
@@ -8581,9 +8576,10 @@ export async function executeServerTool(
             signal: AbortSignal.timeout(10000),
           });
           if (jinaRes.ok) {
-            const markdown = await jinaRes.text();
+            const capped = await readCappedBodyText(jinaRes, WEB_FETCH_MAX_BYTES);
+            const markdown = capped.text;
             if (markdown && markdown.length > 80) {
-              return { url: targetUrl, format: "markdown", data: markdown.slice(0, 16000), success: true };
+              return { url: targetUrl, format: "markdown", data: markdown.slice(0, 16000), success: true, ...(capped.truncated ? { truncated: true } : {}) };
             }
           }
         } catch { /* Jina failed — try a direct fetch */ }
@@ -8603,11 +8599,12 @@ export async function executeServerTool(
           if (!res.ok) {
             return { url: targetUrl, error: `HTTP ${String(res.status)}${res.statusText ? ` ${res.statusText}` : ''} fetching ${targetUrl}`, success: false };
           }
-          const rawHtml = await res.text();
+          const capped = await readCappedBodyText(res, WEB_FETCH_MAX_BYTES);
+          const rawHtml = capped.text;
           const cleaned = rawHtml
             .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '')
             .replace(/<style\b[^<]*(?:(?!<\/style>)<[^<]*)*<\/style>/gi, '');
-          return { url: targetUrl, format: "html", data: cleaned.slice(0, 14000), success: true };
+          return { url: targetUrl, format: "html", data: cleaned.slice(0, 14000), success: true, ...(capped.truncated ? { truncated: true } : {}) };
         } catch (err: unknown) {
           const message = err instanceof Error ? err.message : '';
           if (isSsrfRefusal(err)) return { url: targetUrl, error: message, success: false };
