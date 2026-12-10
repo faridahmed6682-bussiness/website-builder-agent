@@ -74,6 +74,9 @@ import { recordKeySuccess, recordKeyFailure, normalizeKeyGroup } from './server/
 export { normalizeKeyGroup } from './server/agent/keyState.ts';
 import {
   handleOrchestratedChat,
+  startDetachedChatTurn,
+  getDetachedTurnStatusForSession,
+  waitForDetachedTurnActive,
   resolvePendingQuestion,
   pendingQuestionOwner,
   cancelTurn,
@@ -1204,7 +1207,39 @@ export async function startServer() {
           // resolves its identity from the token regardless.
         }
       }
-      await handleOrchestratedChat({ ...parsed, pairingId, ...(bearerToken ? { idToken: bearerToken } : {}) }, res);
+      // Slice A (2026-12-10, DIAGNOSIS §8.1.1): the turn runs as a
+      // registry-owned detached job, NOT as this request. The POST
+      // only starts it (turnId minted up front) and attaches this
+      // response as an SSE SUBSCRIBER: the stream can die and
+      // re-attach without affecting the turn, and awaiting the
+      // registry promise below keeps this stream open until the turn
+      // settles — a client disconnect ends only this wait, never the
+      // turn. Explicit Stop/cancel (/api/gemini/cancel) is still the
+      // only way a client ends a turn early.
+      const detached = startDetachedChatTurn({ ...parsed, pairingId, ...(bearerToken ? { idToken: bearerToken } : {}) });
+      const activeTurn = await waitForDetachedTurnActive(detached.turnId);
+      if (activeTurn) {
+        // Replay state: events emitted between turn creation and this
+        // attach (turn_started + any fast early steps) are in the
+        // checkpoint record, so the subscriber gets the full turn from
+        // the start instead of joining mid-stream.
+        attachTurnSubscriber(activeTurn, res, { replayState: true });
+        await detached.promise;
+      } else {
+        // The turn never registered (failed before its record was
+        // created) or finished before the attach window elapsed. The
+        // registry outcome is still authoritative: replay the settled
+        // checkpoint as SSE when one exists (same shape as /stream),
+        // else answer the start failure as JSON — the same boundary
+        // today's route catch produced for a pre-start throw.
+        const outcome = await detached.promise;
+        const record = await getTurnRecordForSession(detached.sessionId, ownerKeyForPairing(pairingId));
+        if (record && record.turnId === detached.turnId) {
+          streamPersistedTurnSnapshot(record, res);
+        } else if (!res.headersSent) {
+          res.status(500).json({ error: outcome.error || 'Failed to start turn' });
+        }
+      }
     } catch (err: unknown) {
       console.error("Orchestrated chat error:", scrubKeyMaterial(errMsg(err)));
       if (!res.headersSent) {
@@ -1281,7 +1316,12 @@ export async function startServer() {
     // is a dead turn (server restarted mid-turn) — serve it as
     // interrupted instead of stale 'running'.
     const served = await interruptStaleRunningCheckpoint(record);
-    return res.json({ exists: true, ...served });
+    // Slice A: the detached-job lifecycle rides along so a client can
+    // poll running/done/error without inferring it from the record
+    // alone (e.g. a 'running' record with a live detached job is a
+    // live turn; without one it is stale and interrupted above).
+    const detachedJob = getDetachedTurnStatusForSession(sessionId);
+    return res.json({ exists: true, ...served, ...(detachedJob ? { detachedJob } : {}) });
   }));
 
   app.get('/api/gemini/turns/:sessionId/stream', toAsyncHandler(async (req, res) => {

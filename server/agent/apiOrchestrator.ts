@@ -2,6 +2,7 @@ import { GoogleGenAI, Type, ThinkingLevel, FunctionResponse, type FunctionDeclar
 import { fetchAllowlisted } from './ssrfFetch.ts';
 import fs from "fs/promises";
 import path from "path";
+import crypto from "crypto";
 import { serverTools, executeServerTool, isRecord, strField, listSessionHtmlFiles, CORE_TOOL_NAMES, filterCoreTools, selectTurnTools, type ToolExecutionContext } from "./geminiService.ts";
 import { getMcpTools, executeMcpTool, isMcpToolName, mcpToOpenAITools } from "../mcp/index.ts";
 import { matchSkillsForPrompt, getSkillByName } from "./skillsRegistry.ts";
@@ -55,6 +56,8 @@ import {
   emitTurnEvent,
   finalizeActiveTurn,
   getActiveTurnForSession,
+  getTurnById,
+  getTurnRecordForSession,
   loadTurnCheckpoint,
   listInterruptedTurnCheckpoints,
   saveTurnCheckpoint,
@@ -316,7 +319,10 @@ export function setSharedProviderUsesForTests(provider: string, usesToday: numbe
 // here. The agent loops check isTurnCancelled at every round boundary and
 // stop issuing tool calls. A fresh turn clears its flag at start, so a
 // cancel can never leak into the next turn. A client disconnect (fetch
-// abort) marks the turn cancelled the same way — see handleOrchestratedChat.
+// abort / SSE close) NEVER cancels the turn — it only detaches the SSE
+// subscriber (see attachTurnSubscriber); the turn keeps running under
+// its detached registry job (startDetachedChatTurn) until it settles or
+// is explicitly stopped via /api/gemini/cancel.
 // ---------------------------------------------------------------------------
 const cancelledTurns = new Set<string>();
 const cancelledTurnIds = new Set<string>();
@@ -393,6 +399,272 @@ export function clearJobTurnCancellation(jobId?: string): void {
  * background-job turn — when that job was cancelled. */
 export function isTurnCancelledFor(execCtx: { sessionId?: string; jobId?: string; turnId?: string }): boolean {
   return isTurnCancelled(execCtx.sessionId) || isJobTurnCancelled(execCtx.jobId) || (!!execCtx.turnId && cancelledTurnIds.has(execCtx.turnId));
+}
+
+// ---------------------------------------------------------------------------
+// Detached turn jobs — Slice A (2026-12-10, DIAGNOSIS §8.1.1).
+//
+// A chat turn used to be owned by the POST /api/gemini/chat request:
+// handleOrchestratedChat ran inside the route handler with the live
+// HTTP response as its SSE sink, so the turn's lifetime was tied to
+// that request/response. It now runs as a server-side job owned by
+// this registry instead: startDetachedChatTurn kicks the turn off on
+// a headless response (the proven fake-Response shape from runJobTurn
+// / runChatTurnAsText — it only parses SSE lines to learn the
+// terminal event) and returns a handle immediately, with the turnId
+// minted up front so the turn is queryable before its record exists.
+// The HTTP response is only a SUBSCRIBER (the route attaches it via
+// attachTurnSubscriber): it can attach, die, and re-attach without
+// affecting the turn, and a client disconnect never cancels, pauses,
+// or fails it — only explicit Stop/cancel (cancelTurn) does.
+//
+// The registry is the status source slices B/C/E build on: a client
+// polls GET /api/gemini/turns/:sessionId (which now also serves the
+// detached-job snapshot) or re-attaches via /stream. The turn's own
+// checkpoint record remains the source of truth for steps/files; the
+// registry only tracks lifecycle (running / done / exhausted / error /
+// cancelled) and the registry-owned promise, which ALWAYS resolves
+// with an outcome (a throw inside the turn becomes an 'error'
+// outcome, never a rejected promise).
+//
+// This is NOT a second job system: user-queued jobs still go through
+// jobs.ts (FIFO pump, data/jobs.json). Detached chat turns run
+// concurrently (one per session, like live turns always did) and are
+// tracked in memory only — the checkpoint file is their durable
+// record, as before.
+// ---------------------------------------------------------------------------
+
+/** Terminal-or-running lifecycle of a detached chat turn. Mirrors
+ * TurnStatus ('running' while the promise is pending, then the
+ * checkpoint's terminal status). */
+export type DetachedTurnStatus = 'running' | 'done' | 'exhausted' | 'error' | 'cancelled';
+
+/** What the registry-owned promise resolves with when the turn settles. */
+export interface DetachedTurnOutcome {
+  turnId: string;
+  sessionId: string;
+  status: DetachedTurnStatus;
+  /** Terminal error text, when status is 'error'. */
+  error?: string;
+}
+
+/** One registry-owned chat turn. */
+export interface DetachedTurnJob {
+  turnId: string;
+  sessionId: string;
+  status: DetachedTurnStatus;
+  startedAt: number;
+  finishedAt?: number;
+  error?: string;
+  /** Registry-owned promise: resolves (never rejects) when the turn settles. */
+  promise: Promise<DetachedTurnOutcome>;
+}
+
+/** JSON-safe status snapshot for GET /api/gemini/turns/:sessionId. */
+export interface DetachedTurnStatusSnapshot {
+  turnId: string;
+  sessionId: string;
+  status: DetachedTurnStatus;
+  startedAt: number;
+  finishedAt?: number;
+  error?: string;
+}
+
+function detachedTurnSnapshot(job: DetachedTurnJob): DetachedTurnStatusSnapshot {
+  return {
+    turnId: job.turnId,
+    sessionId: job.sessionId,
+    status: job.status,
+    startedAt: job.startedAt,
+    ...(job.finishedAt !== undefined ? { finishedAt: job.finishedAt } : {}),
+    ...(job.error !== undefined ? { error: job.error } : {}),
+  };
+}
+
+/** Bound on retained jobs: the newest turn per session is what
+ * clients poll, but a superseded turn stays queryable by id until
+ * the cap prunes the oldest SETTLED entries (running jobs are never pruned). */
+export const DETACHED_TURN_JOBS_MAX_ENTRIES = 100;
+
+const detachedTurnJobsById = new Map<string, DetachedTurnJob>();
+const detachedTurnJobsBySession = new Map<string, DetachedTurnJob>();
+
+function pruneDetachedTurnJobs(): void {
+  if (detachedTurnJobsById.size <= DETACHED_TURN_JOBS_MAX_ENTRIES) return;
+  for (const [turnId, job] of detachedTurnJobsById) {
+    if (detachedTurnJobsById.size <= DETACHED_TURN_JOBS_MAX_ENTRIES) break;
+    if (job.status === 'running') continue;
+    detachedTurnJobsById.delete(turnId);
+    if (detachedTurnJobsBySession.get(job.sessionId) === job) {
+      detachedTurnJobsBySession.delete(job.sessionId);
+    }
+  }
+}
+
+/** Latest detached job for a session (the turn a polling client cares about), or null. */
+export function getDetachedTurnForSession(sessionId: string): DetachedTurnJob | null {
+  if (!sessionId) return null;
+  return detachedTurnJobsBySession.get(sessionId) ?? null;
+}
+
+/** Any retained detached job by turn id, or null. */
+export function getDetachedTurnById(turnId: string): DetachedTurnJob | null {
+  if (!turnId) return null;
+  return detachedTurnJobsById.get(turnId) ?? null;
+}
+
+/** JSON-safe lifecycle snapshot for a session's latest detached turn, or null. */
+export function getDetachedTurnStatusForSession(sessionId: string): DetachedTurnStatusSnapshot | null {
+  const job = getDetachedTurnForSession(sessionId);
+  return job ? detachedTurnSnapshot(job) : null;
+}
+
+/**
+ * Wait until the detached turn's ActiveTurn registers (createActiveTurn
+ * runs after the async identity resolution at the top of
+ * handleOrchestratedChat), so the caller can attach a live SSE
+ * subscriber to it. Returns null when the turn never registers —
+ * it failed before its record was created (e.g. identity-read
+ * failure) or finished before the wait window elapsed. Polling, not
+ * a wall-clock deadline on the turn itself: reaching registration is
+ * local work, but arbitrarily slow under load.
+ */
+export async function waitForDetachedTurnActive(
+  turnId: string,
+  timeoutMs = 10_000,
+): Promise<ActiveTurn | null> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const active = getTurnById(turnId);
+    if (active) return active;
+    if (Date.now() >= deadline) return null;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+}
+
+/**
+ * Start a chat turn as a registry-owned detached job. Returns
+ * synchronously — the caller gets the turnId and the 'running' job
+ * before the turn's record exists — and never throws for a turn-level
+ * failure: a failure to start or run settles the job (and its
+ * promise) as 'error' instead.
+ *
+ * The turn runs on a headless response: events fan out to real
+ * subscribers through emitTurnEvent (the checkpoint + subscriber hub
+ * in turnState), exactly as with runJobTurn's fake Response — the
+ * headless sink only watches SSE lines for the terminal event so the
+ * outcome carries the turn's own verdict. The live HTTP response
+ * must be attached separately via attachTurnSubscriber; it is a
+ * subscriber only and its death cannot touch this job.
+ */
+export function startDetachedChatTurn(req: OrchestratedChatRequest): DetachedTurnJob {
+  const sessionId = req.sessionId || 'default';
+  const turnId = `turn_${crypto.randomUUID().replace(/-/g, '')}`;
+  const startedAt = Date.now();
+
+  let resolveOutcome!: (outcome: DetachedTurnOutcome) => void;
+  const promise = new Promise<DetachedTurnOutcome>((resolve) => {
+    resolveOutcome = resolve;
+  });
+
+  const job: DetachedTurnJob = {
+    turnId,
+    sessionId,
+    status: 'running',
+    startedAt,
+    promise,
+  };
+  detachedTurnJobsById.set(turnId, job);
+  detachedTurnJobsBySession.set(sessionId, job);
+  pruneDetachedTurnJobs();
+
+  // Terminal event seen on the headless sink (authoritative fallback
+  // when the checkpoint record is no longer this turn's — e.g. a newer
+  // turn in the same session replaced it before this one settled).
+  let terminalStatus: DetachedTurnStatus | null = null;
+  let terminalError: string | undefined;
+
+  // Headless response — the proven shape from runJobTurn (server.ts)
+  // and resumeInterruptedChatTurns below: on/once are recorded no-ops
+  // (attachTurnSubscriber registers close/finish handlers on them and
+  // never fires 'close' for a headless sink), setHeader/end are
+  // no-ops, and write parses SSE lines. A progress listener must never
+  // kill the turn, so parse failures are ignored.
+  const headlessRes: OrchestratedChatResponse = {
+    setHeader() {},
+    on() { return this; },
+    once() { return this; },
+    write(chunk: string) {
+      for (const line of String(chunk).split('\n')) {
+        if (!line.startsWith('data: ')) continue;
+        let ev: unknown;
+        try {
+          ev = JSON.parse(line.slice(6)) as unknown;
+        } catch {
+          continue;
+        }
+        if (!isRecord(ev)) continue;
+        if (ev.type === 'done') {
+          terminalStatus = 'done';
+          terminalError = undefined;
+        } else if (ev.type === 'error') {
+          terminalStatus = 'error';
+          terminalError = typeof ev.error === 'string'
+            ? ev.error.slice(0, 500)
+            : 'Turn failed.';
+        }
+      }
+      return true;
+    },
+    end() {},
+  };
+
+  let settled = false;
+  const settle = (status: DetachedTurnStatus, error?: string): void => {
+    if (settled) return;
+    settled = true;
+    job.status = status;
+    job.finishedAt = Date.now();
+    if (error !== undefined) job.error = error;
+    pruneDetachedTurnJobs();
+    resolveOutcome({ turnId, sessionId, status, ...(error !== undefined ? { error } : {}) });
+  };
+
+  void handleOrchestratedChat({ ...req, turnId }, headlessRes).then(
+    async () => {
+      // Prefer the checkpoint's own terminal status (it distinguishes
+      // 'exhausted'/'cancelled' from a bare SSE 'error' event). The
+      // record is in recentFinalizedBySession by the time the run
+      // promise resolves (finalizeActiveTurn registers it before the
+      // run returns). Fall back to the terminal event the headless
+      // sink saw, then to 'done' for a clean return.
+      let status: DetachedTurnStatus | null = null;
+      let error: string | undefined;
+      try {
+        const rec = await getTurnRecordForSession(sessionId);
+        if (rec && rec.turnId === turnId && rec.status !== 'running') {
+          status = rec.status;
+          error = rec.finalError ?? undefined;
+        }
+      } catch {
+        // Checkpoint read failure — fall through to the terminal event.
+      }
+      if (!status) {
+        status = terminalStatus ?? 'done';
+        error = terminalStatus === 'error' ? terminalError : undefined;
+      }
+      settle(status, error);
+    },
+    (err: unknown) => {
+      // A throw out of the turn (e.g. identity resolution before the
+      // record was created) is an 'error' outcome, never a rejection:
+      // the route and any poller must see a settled job, not a hang.
+      const message = err instanceof Error ? err.message : String(err);
+      settle('error', message.slice(0, 500) || 'Turn failed.');
+    },
+  );
+
+  return job;
 }
 
 /**
@@ -8024,6 +8296,11 @@ export interface OrchestratedChatRequest {
   activeLiveTabId?: string;
   /** Server-internal: persisted checkpoint when resuming after server restart. */
   resumeCheckpoint?: PersistedTurnRecord;
+  /** Server-internal: registry-assigned turn id for a detached turn
+   * (startDetachedChatTurn). Never accepted from the chat body — the
+   * registry mints it so the turn is queryable before its record is
+   * created. Threaded into createActiveTurn below. */
+  turnId?: string;
   /** Server-internal: true when invoked automatically after a server restart. */
   resumeFromRestart?: boolean;
 }
@@ -8661,7 +8938,7 @@ export async function handleOrchestratedChat(
     origin: req.origin,
     preferOnlyCustomKeys,
     stickyKeyId: reqStickyKeyId,
-    turnId: req.resumeCheckpoint?.turnId,
+    turnId: req.turnId ?? req.resumeCheckpoint?.turnId,
     initialFailedApis: req.resumeCheckpoint?.failedApis,
     initialModifiedFiles: req.resumeCheckpoint?.modifiedFiles,
     initialActionSteps: req.resumeCheckpoint?.actionSteps,

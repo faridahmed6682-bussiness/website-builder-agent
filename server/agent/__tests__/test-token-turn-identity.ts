@@ -389,7 +389,12 @@ async function main(): Promise<void> {
       const routeEnd = serverText.indexOf("app.post('/api/gemini/answer-question'", routeAt);
       assert.ok(routeEnd !== -1, 'chat route end must be findable');
       const routeText = serverText.slice(routeAt, routeEnd);
-      assert.ok(routeText.includes('handleOrchestratedChat'), 'slice must cover the route body');
+      // Slice A (2026-12-10): the route no longer calls
+      // handleOrchestratedChat directly — it starts a registry-owned
+      // detached turn (startDetachedChatTurn) and attaches the response
+      // as a subscriber. The Bearer-as-idToken boundary below is
+      // unchanged; only the entry point moved.
+      assert.ok(routeText.includes('startDetachedChatTurn'), 'slice must cover the route body');
       assert.ok(
         routeText.includes("...(bearerToken ? { idToken: bearerToken } : {})"),
         'only a present Bearer token is forwarded, as idToken',
