@@ -7,8 +7,8 @@
 // 649 skills and 118 tools (100 in the model-facing allow-list). These
 // numbers drift every time a skill batch lands or the tool list grows,
 // so this test reads them from the live registry and fails when the
-// README (or metadata.json) still carries the old numbers — update the
-// doc, not the test. The pinned seed order in README §6 is checked
+// README (or metadata.json, or index.html) still carries the old
+// numbers — update the doc, not the test. The pinned seed order in README §6 is checked
 // against the llmClient seeds, and the Render start command against
 // render.yaml (Blueprint is the source of truth).
 
@@ -42,6 +42,7 @@ function check(name: string, fn: () => void): void {
 }
 
 const readme = await fs.readFile(path.resolve(process.cwd(), 'README.md'), 'utf-8');
+const indexHtml = await fs.readFile(path.resolve(process.cwd(), 'index.html'), 'utf-8');
 const metadata = JSON.parse(await fs.readFile(path.resolve(process.cwd(), 'metadata.json'), 'utf-8')) as Record<string, unknown>;
 const renderYaml = await fs.readFile(path.resolve(process.cwd(), 'render.yaml'), 'utf-8');
 
@@ -100,10 +101,43 @@ check('README Render start matches render.yaml (M93)', () => {
   assert.ok(readme.toLowerCase().includes('must match `render.yaml`'), 'README must say the start command must match render.yaml');
 });
 
+check('README §4 skill-count parenthetical adds up to the live total (R2-P1-S30-L2)', () => {
+  // 649 after the import batches + 12 Pocock + 6 Addy Osmani + ponytail
+  // + nonhuman + shadcn-admin-dashboard = 670. The old parenthetical
+  // read 649 + 6 = 655 and never named the top-3 batches.
+  assert.ok(readme.includes('649 after the Nexus-hi registry'), 'README §4 must anchor the composition at 649');
+  assert.ok(readme.includes('12 Pocock'), 'README §4 must name the 12 Pocock skills');
+  assert.ok(readme.includes('6 Addy Osmani'), 'README §4 must name the 6 Addy Osmani skills');
+  assert.ok(readme.includes('`ponytail` + `nonhuman`'), 'README §4 must name ponytail + nonhuman');
+  assert.ok(readme.includes('`shadcn-admin-dashboard` = 670'), 'README §4 must close the composition at = 670');
+  assert.ok(!readme.includes('grew the registry to 649 —'), 'README §4 must not carry the old broken parenthetical');
+  const noSkillMd = CODING_SKILLS_REGISTRY.filter((e) => !JSON.stringify(e).includes('SKILL.md')).length;
+  assert.ok(readme.includes(`${String(noSkillMd)} registry entries have`), `README §4 must say "${String(noSkillMd)} registry entries have no SKILL.md"`);
+});
+
+check('index.html states the live skill count (R2-P1-S30-L1)', () => {
+  // index.html drifted to 658 when the top-3 batches grew the registry
+  // to 670 — this test never read index.html, so nothing caught it.
+  assert.ok(indexHtml.includes(`${String(skills)} specialized skills`), `index.html must say "${String(skills)} specialized skills"`);
+  assert.ok(!indexHtml.includes('658 specialized skills'), 'index.html must not still say 658 specialized skills');
+});
+
+check('README §9 documents the Part A draft-PR button (R2-P1-S30-L3)', () => {
+  assert.ok(readme.includes('Connect repo & open draft PR (Part A)'), 'README §9 must have the Part A subsection');
+  assert.ok(readme.includes('Connect repo & open draft PR'), 'README §9 must name the button');
+  assert.ok(readme.includes('draft pull request'), 'README §9 must describe the draft-PR flow');
+});
+
 check('README §16 is re-dated, not the stale 2026-11-27 snapshot (L111)', () => {
   assert.ok(readme.includes('## 16. Verified vs NOT verified (2026-12-02'), '§16 must be dated 2026-12-02');
   assert.ok(!readme.includes('## 16. Verified vs NOT verified (2026-11-27'), '§16 must not still carry the 2026-11-27 date');
   assert.ok(readme.includes('npm test'), '§16 must point at npm test as the living verification record');
+});
+
+check('README §16 marks the 2026-12-10 re-checks (R2-P1-S30-L4)', () => {
+  assert.ok(readme.includes('re-checked 2026-12-10'), '§16 must note the 2026-12-10 re-check');
+  assert.ok(readme.includes('[re-checked 2026-12-10]'), '§16 must mark which bullets were re-checked on 2026-12-10');
+  assert.ok(!readme.includes('The numbers below were true\n> on 2026-12-02'), '§16 must not still claim all numbers are the 2026-12-02 snapshot');
 });
 
 if (failures.length > 0) {

@@ -127,8 +127,11 @@ optional external override (`FREE_LLM_API_URL` + `FREE_LLM_API_KEY`).
 
 ## 4. What the agent has — tools & skills (verified live)
 
-- **670 skills** (Nexus-hi registry + 6 new: `code-review`, `testing`,
-  `security-audit`, `accessibility`, `performance-optimization`, `ponytail`, plus the  three skill-import batches that grew the registry to 649 — most entries
+- **670 skills** (649 after the Nexus-hi registry + 5 new skills
+  (`code-review`, `testing`, `security-audit`, `accessibility`,
+  `performance-optimization`) + the three skill-import batches, then
+  + 12 Pocock (`pocock-*`) + 6 Addy Osmani + `ponytail` + `nonhuman`
+  + `shadcn-admin-dashboard` = 670 — most entries
   are short stubs whose full text lives in their `SKILL.md` where one
   exists, inlined server-side by `read_skill` (41 registry entries have
   no `SKILL.md` and carry only their inline registry text). The registry loads at runtime; `read_skill`
@@ -424,6 +427,23 @@ A browser paired after the change must Connect GitHub once in that
 browser. Disconnect deletes only that browser's token (after revoking
 it at GitHub).
 
+### Connect repo & open draft PR (Part A)
+
+In the Keys tab, under the GitHub block (below the Connect GitHub
+button), **Connect repo & open draft PR** turns a repo into a draft
+pull request in one click. Enter `owner/repo`, an optional issue
+number, and what the agent should do (e.g. "fix the login bug") — the
+UI previews exactly what will happen **before** anything runs: the
+repo, the derived branch name, and the draft PR title. On click the
+agent clones the repo, does the task on a new branch (never
+main/master), and opens a draft pull request onto the repo's
+default branch. The repo is added to the GitHub allow-list
+automatically when missing, and the button stays disabled until
+GitHub is connected. **Known limit:** repo-work import itself is
+under a parallel fix (`github_import` currently fails on some repos
+with an auth error) — the button, preview, and PR flow are shipped;
+the clone step is being fixed separately.
+
 ### Deploy button (one click)
 
 Build the current project → push to the GitHub repo → trigger the Render
@@ -567,17 +587,19 @@ The model itself is stateless — memory comes from the system:
 
 ---
 
-## 16. Verified vs NOT verified (2026-12-02, sandbox)
+## 16. Verified vs NOT verified (2026-12-02 snapshot; re-checked 2026-12-10)
 
 > This section is a dated snapshot — `npm test` (the full suite, every
 > `server/agent/__tests__/test-*.ts` file plus the `scripts/*-proof.mts`
-> proofs) is the living verification record. The numbers below were true
-> on 2026-12-02; `server/agent/__tests__/test-readme-counts.ts` fails if
+> proofs) is the living verification record. Bullets without a marker
+> were true on 2026-12-02; bullets marked **[re-checked 2026-12-10]**
+> were re-verified on 2026-12-10. `server/agent/__tests__/test-readme-counts.ts` fails if
 > the skill/tool counts in this README drift from the live registry.
 
 **Verified:**
-- `npx tsc --noEmit` — 0 errors. `npm run build` — OK (PWA precache 17 entries).
-- Server boots (`node dist-server/server.js` — plain Node, not tsx); `/api/health` OK; `/api/skills` → **670 skills / 120 tools** (102 in the model-facing allow-list).- Live discovery: catalog refreshes from OpenRouter (10 free models —
+- **[re-checked 2026-12-10]** `npx tsc --noEmit` — 0 errors. `npm run build` — OK (PWA precache 22 entries).
+- **[re-checked 2026-12-10]** Server boots (`node dist-server/server.js` — plain Node, not tsx); `/api/health` OK; `/api/skills` → **670 skills / 120 tools** (102 in the model-facing allow-list).
+- **[re-checked 2026-12-10]** Live discovery: catalog refreshes from OpenRouter (10 free models —
   re-checked live 2026-12-10: 10 :free ids; muse-ember-1.1:free is new,
   particle-1:free + ernie-5.5-flash-preview:free are absent again,
   toolcall:free left the picker); muse-ember-1.1:free is a LIMITED-TIME
