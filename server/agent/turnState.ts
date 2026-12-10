@@ -170,6 +170,20 @@ const MAX_RECENT_TURNS = 50;
 const MAX_ACTIVITY_LOGS = 200;
 const MAX_ACTION_STEPS = 250;
 
+// S4 (2026-12-10, memory-fix round, research R2 §1 #1 / §3.1): the
+// retained finalized record is the largest in-memory store — 50
+// sessions x ~1.4 MB worst case per sanitized record ~= 70 MB. These
+// budgets bound every finalized record kept in
+// recentFinalizedBySession, and the live record mirrors them during
+// the turn so the peak never grows uncapped either.
+const MAX_FINALIZED_RECORD_BYTES = 256 * 1024;
+const MAX_FINALIZED_ACTION_STEPS = 50;
+const MIN_FINALIZED_ACTION_STEPS = 10;
+const MAX_CHECKPOINT_LIST_ENTRIES = 200;
+const MAX_LIVE_FILES = 200;
+const MAX_LIVE_FAILED_APIS = 50;
+const MAX_TERMINAL_FULL_TEXT_CHARS = 40000;
+
 const activeTurnsById = new Map<string, ActiveTurn>();
 const latestTurnBySession = new Map<string, ActiveTurn>();
 const recentFinalizedBySession = new Map<string, PersistedTurnRecord>();
@@ -366,6 +380,11 @@ function sanitizeRecordForDisk(record: PersistedTurnRecord): PersistedTurnRecord
     checkpoint: record.checkpoint
       ? {
           ...record.checkpoint,
+          // S4: mutatedFiles / skillsRead used to ride through the
+          // spread above uncapped. Bound like the other file lists
+          // (newest 200 survive).
+          mutatedFiles: (record.checkpoint.mutatedFiles ?? []).slice(-MAX_CHECKPOINT_LIST_ENTRIES),
+          skillsRead: (record.checkpoint.skillsRead ?? []).slice(-MAX_CHECKPOINT_LIST_ENTRIES),
           geminiLastToolResults: scrubOptionalText(record.checkpoint.geminiLastToolResults, 1200),
           openAiTailMessages: record.checkpoint.openAiTailMessages
             ? record.checkpoint.openAiTailMessages.slice(-16).map((m) => ({
@@ -377,6 +396,67 @@ function sanitizeRecordForDisk(record: PersistedTurnRecord): PersistedTurnRecord
         }
       : undefined,
   };
+}
+
+function recordByteSize(record: PersistedTurnRecord): number {
+  return Buffer.byteLength(JSON.stringify(record), 'utf8');
+}
+
+/**
+ * S4 (2026-12-10, memory-fix round, research R2 §3.1): enforce the
+ * per-record byte budget on a sanitized TERMINAL record before it is
+ * retained in recentFinalizedBySession (and written to disk/cloud).
+ * Trims oldest-first so the record stays useful — newest steps, the
+ * terminal event and the file lists survive:
+ *   1. per-step tool `output` is dropped (up to 2 KB per step, and a
+ *      re-attach/resume never needs it after the turn ends);
+ *   2. only the last MAX_FINALIZED_ACTION_STEPS steps are kept;
+ *   3. oldest steps are dropped down to MIN_FINALIZED_ACTION_STEPS;
+ *   4. oldest activity logs are dropped;
+ *   5. last resort: halve the big free-text fields, then drop tail
+ *      messages. The terminal event itself is never dropped.
+ * Mutates and returns the passed (already sanitized, freshly built)
+ * record; idempotent on an already-budgeted record.
+ */
+function enforceFinalizedRecordBudget(record: PersistedTurnRecord): PersistedTurnRecord {
+  for (const s of record.actionSteps) {
+    if (s.output !== undefined) delete s.output;
+  }
+  if (record.actionSteps.length > MAX_FINALIZED_ACTION_STEPS) {
+    record.actionSteps = record.actionSteps.slice(-MAX_FINALIZED_ACTION_STEPS);
+  }
+  if (recordByteSize(record) <= MAX_FINALIZED_RECORD_BYTES) return record;
+  while (
+    record.actionSteps.length > MIN_FINALIZED_ACTION_STEPS &&
+    recordByteSize(record) > MAX_FINALIZED_RECORD_BYTES
+  ) {
+    record.actionSteps.splice(0, Math.min(10, record.actionSteps.length - MIN_FINALIZED_ACTION_STEPS));
+  }
+  if (recordByteSize(record) <= MAX_FINALIZED_RECORD_BYTES) return record;
+  while (record.activityLogs.length > 0 && recordByteSize(record) > MAX_FINALIZED_RECORD_BYTES) {
+    record.activityLogs.splice(0, Math.min(20, record.activityLogs.length));
+  }
+  if (recordByteSize(record) <= MAX_FINALIZED_RECORD_BYTES) return record;
+  for (let i = 0; i < 12 && recordByteSize(record) > MAX_FINALIZED_RECORD_BYTES; i++) {
+    if (record.committedText.length > 1024) {
+      record.committedText = record.committedText.slice(0, Math.ceil(record.committedText.length / 2));
+      continue;
+    }
+    const te = record.terminalEvent;
+    if (te && typeof te.fullText === 'string' && te.fullText.length > 1024) {
+      te.fullText = te.fullText.slice(0, Math.ceil(te.fullText.length / 2));
+      continue;
+    }
+    if (record.checkpoint?.openAiTailMessages?.length) {
+      record.checkpoint.openAiTailMessages = record.checkpoint.openAiTailMessages.slice(
+        0,
+        Math.max(0, record.checkpoint.openAiTailMessages.length - 4),
+      );
+      continue;
+    }
+    break;
+  }
+  return record;
 }
 
 function enqueueDiskWrite(sessionId: string, fn: () => Promise<void>): Promise<void> {
@@ -676,7 +756,10 @@ export async function markTurnCheckpointInterrupted(
     updatedAt: now,
   };
   const safeSession = sanitizeCheckpointSessionId(record.sessionId);
-  recentFinalizedBySession.set(safeSession, sanitizeRecordForDisk(updated));
+  // S4: the interrupted record is terminal too, so the same byte
+  // budget applies to the retained copy (disk/cloud write below is
+  // unchanged — saveTurnCheckpoint sanitizes as before).
+  recentFinalizedBySession.set(safeSession, enforceFinalizedRecordBudget(sanitizeRecordForDisk(updated)));
   if (recentFinalizedBySession.size > MAX_RECENT_TURNS) {
     const oldest = recentFinalizedBySession.keys().next().value;
     if (oldest !== undefined) recentFinalizedBySession.delete(oldest);
@@ -892,12 +975,14 @@ function scheduleTurnSave(turn: ActiveTurn, immediate = false): void {
 export function syncTurnCheckpointData(turn: ActiveTurn, data: TurnCheckpointSnapshot): void {
   turn.record.checkpoint = {
     ...data,
-    mutatedFiles: [...data.mutatedFiles],
-    skillsRead: [...data.skillsRead],
+    // S4: mirror the disk caps in memory — the live checkpoint lists
+    // grow on every sync, so bound them here, not only at sanitize.
+    mutatedFiles: [...data.mutatedFiles].slice(-MAX_CHECKPOINT_LIST_ENTRIES),
+    skillsRead: [...data.skillsRead].slice(-MAX_CHECKPOINT_LIST_ENTRIES),
   };
   for (const f of data.mutatedFiles) {
     const clean = f.replace(/^\/+/, '').trim();
-    if (clean && !turn.record.doneFiles.includes(clean)) {
+    if (clean && !turn.record.doneFiles.includes(clean) && turn.record.doneFiles.length < MAX_LIVE_FILES) {
       turn.record.doneFiles.push(clean);
     }
   }
@@ -905,6 +990,11 @@ export function syncTurnCheckpointData(turn: ActiveTurn, data: TurnCheckpointSna
 }
 
 export function recordTurnFailedApi(turn: ActiveTurn, attempt: FailedApiAttempt): void {
+  // S4: mirror the sanitizer's slice(-50) in memory — drop the oldest
+  // failover so a pathological turn cannot grow this list unbounded.
+  if (turn.record.failedApis.length >= MAX_LIVE_FAILED_APIS) {
+    turn.record.failedApis.shift();
+  }
   turn.record.failedApis.push({
     ...attempt,
     keyName: scrubText(attempt.keyName, 120),
@@ -915,7 +1005,9 @@ export function recordTurnFailedApi(turn: ActiveTurn, attempt: FailedApiAttempt)
 
 export function recordTurnFailedFile(turn: ActiveTurn, filePath: string): void {
   const clean = (filePath || '').replace(/^\/+/, '').trim();
-  if (clean && !turn.record.failedFiles.includes(clean)) {
+  // S4: mirror the sanitizer's 200 cap in memory (keeps the first 200,
+  // same as the disk slice(0, 200)).
+  if (clean && !turn.record.failedFiles.includes(clean) && turn.record.failedFiles.length < MAX_LIVE_FILES) {
     turn.record.failedFiles.push(clean);
     scheduleTurnSave(turn, false);
   }
@@ -939,6 +1031,15 @@ function writeSseChunk(res: SseResponseLike, data: Record<string, unknown>): boo
   } catch {
     return false;
   }
+}
+
+/** S4: bound the terminal event kept on the live record — `fullText`
+ * is capped to the same 40,000 chars the sanitizer allows, at emit
+ * time. Returns a shallow copy; the caller's `data` (and therefore
+ * the SSE payload streamed to subscribers) is never modified. */
+function capTerminalEventForStorage(data: Record<string, unknown>): Record<string, unknown> {
+  if (typeof data.fullText !== 'string') return { ...data };
+  return { ...data, fullText: scrubText(data.fullText, MAX_TERMINAL_FULL_TEXT_CHARS) };
 }
 
 export function emitTurnEvent(turn: ActiveTurn, data: Record<string, unknown>): void {
@@ -1025,8 +1126,10 @@ export function emitTurnEvent(turn: ActiveTurn, data: Record<string, unknown>): 
       if (typeof data.filePath === 'string' && data.filePath) {
         const clean = data.filePath.replace(/^\/+/, '').trim();
         if (clean) {
-          if (!rec.modifiedFiles.includes(clean)) rec.modifiedFiles.push(clean);
-          if (!rec.doneFiles.includes(clean)) rec.doneFiles.push(clean);
+          // S4: mirror the sanitizer's 200 cap in memory (keeps the
+          // first 200, same as the disk slice(0, 200)).
+          if (!rec.modifiedFiles.includes(clean) && rec.modifiedFiles.length < MAX_LIVE_FILES) rec.modifiedFiles.push(clean);
+          if (!rec.doneFiles.includes(clean) && rec.doneFiles.length < MAX_LIVE_FILES) rec.doneFiles.push(clean);
           importantUpdate = true;
         }
       }
@@ -1079,14 +1182,18 @@ export function emitTurnEvent(turn: ActiveTurn, data: Record<string, unknown>): 
       }
       break;
     case 'done':
-      rec.terminalEvent = { ...data };
+      // S4: cap fullText on the RETAINED copy at emit time, not only
+      // at sanitize — the raw terminal text otherwise sits uncapped
+      // in the live record until finalize. The SSE payload sent to
+      // subscribers is the caller's `data` object and is untouched.
+      rec.terminalEvent = capTerminalEventForStorage(data);
       if (typeof data.fullText === 'string' && data.fullText) {
         rec.committedText = scrubText(data.fullText, 40000);
       }
       importantUpdate = true;
       break;
     case 'error':
-      rec.terminalEvent = { ...data };
+      rec.terminalEvent = capTerminalEventForStorage(data);
       if (typeof data.error === 'string') {
         rec.finalError = scrubText(data.error, 2000);
       }
@@ -1338,7 +1445,11 @@ export async function finalizeActiveTurn(
   if (outcome.isAuthError !== undefined) rec.isAuthError = outcome.isAuthError;
   if (outcome.isExhausted !== undefined) rec.isExhausted = outcome.isExhausted;
 
-  const sanitized = sanitizeRecordForDisk(rec);
+  // S4: enforce the per-record byte budget on the retained (and
+  // persisted) terminal record — oldest steps/logs first, outputs
+  // dropped, last ~50 steps kept. The same trimmed record is written
+  // to disk/cloud, so the map and the checkpoint stay identical.
+  const sanitized = enforceFinalizedRecordBudget(sanitizeRecordForDisk(rec));
   const safeSession = sanitizeCheckpointSessionId(rec.sessionId);
   recentFinalizedBySession.set(safeSession, sanitized);
   if (recentFinalizedBySession.size > MAX_RECENT_TURNS) {
