@@ -153,6 +153,10 @@ interface RecordedCall {
 const renderCalls: RecordedCall[] = [];
 let creates = 0;
 let createShouldFail = false;
+/** S10-M1 pin: when true the Render service LIST answers 404, so
+ * findRenderServiceByName must throw instead of reading it as "no
+ * service exists". */
+let listShouldFail = false;
 
 function jsonResponse(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), {
@@ -215,6 +219,15 @@ globalThis.fetch = (input: unknown, init?: RequestInit): Promise<Response> => {
     const pollMatch = url.match(/^https:\/\/api\.render\.com\/v1\/services\/([^/]+)\/deploys\/([^/]+)$/);
     if (pollMatch && method === 'GET') {
       return Promise.resolve(jsonResponse(200, { deploy: { status: 'live' } }));
+    }
+    // Merge fix (audit triage): slice 10 M1 made a Render service-list
+    // failure throw instead of returning null, so the stub must answer
+    // the list call — without this branch it fell through to the
+    // stub 404 and every create-path deploy errored. The first list
+    // request is exactly /services?limit=100 (renderApi.ts).
+    if (url === 'https://api.render.com/v1/services?limit=100' && method === 'GET') {
+      if (listShouldFail) return Promise.resolve(jsonResponse(404, { message: 'not found (test stub)' }));
+      return Promise.resolve(jsonResponse(200, []));
     }
     const serviceMatch = url.match(/^https:\/\/api\.render\.com\/v1\/services\/([^/]+)$/);
     if (serviceMatch && method === 'GET') {
@@ -401,6 +414,23 @@ try {
       assert.strictEqual(record, null, 'no record stored on failed create');
     } finally {
       createShouldFail = false;
+    }
+  });
+
+  await check('S10-M1: Render service-list failure errors the job instead of creating a duplicate', async () => {
+    listShouldFail = true;
+    const createsBefore = createCalls().length;
+    try {
+      const job = await startDeploy({ sessionId: 'session_test', repo: 'test-user/list-fail-shop' });
+      const done = await waitForTerminal(job.id);
+      assert.strictEqual(done.stage, 'error');
+      assert.ok((done.error || '').includes('Could not list Render services'), `error should name the list failure, got: ${done.error || ''}`);
+      assert.strictEqual(done.liveUrl, undefined);
+      assert.strictEqual(createCalls().length, createsBefore, 'no service create on a list failure');
+      const record = await getDeployServiceRecord('test-user/list-fail-shop', 'main');
+      assert.strictEqual(record, null, 'no record stored on failed list');
+    } finally {
+      listShouldFail = false;
     }
   });
 
