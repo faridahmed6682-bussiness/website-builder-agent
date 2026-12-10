@@ -42,12 +42,18 @@ import {
   Minimize2
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import { chatWithAI, fetchTurnStatus, attachToRunningTurn, KeyMetadata, type TurnStreamCallbacks } from './lib/gemini';
+import { chatWithAI, fetchTurnStatus, fetchTurnStatusDetailed, attachToRunningTurn, KeyMetadata, type TurnStreamCallbacks } from './lib/gemini';
 import {
   StreamReattachBudget,
+  TURN_RECORD_GONE_ERROR,
+  TURN_STATUS_POLL_MISSING_GIVE_UP,
   isNewProgressEvent,
   isSettledTurnStatus,
   isStreamBreakError,
+  normalizeSettledSteps,
+  outcomeForSnapshotStatus,
+  turnStatusPollDelayMs,
+  type SettledTurnOutcome,
   type TurnProgressEvent,
 } from './lib/streamReattach';
 import { speakReply, stopSpeaking, useSpeaking, sanitizeForSpeech } from './components/voiceTtsPlayer';
@@ -295,6 +301,24 @@ export default function App() {
   // boolean (a second, equally recoverable break used to show the error).
   const streamBreakBudgetRef = useRef(new StreamReattachBudget());
   const streamBreakReattachTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // 2026-12-10 (slice C — finalize-before-reattach fix): the turn's
+  // terminal outcome, once the SERVER has said so. `null` means the
+  // outcome is still unknown — the client must not stamp steps or finish
+  // the message while it is null and a re-attach/poll is pending.
+  // - `reattachPendingRef`: a re-attach timer is scheduled, or the
+  //   silent status poll is running for the current session. While true,
+  //   finalizeTurnUI releases the send lock only and does NOT settle.
+  // - `turnSettledRef`: the recorded terminal outcome (from a settled
+  //   snapshot, a local terminal error, or a user stop). Once set,
+  //   finalizeTurnUI settles with it — never re-derived from
+  //   turnFailedRef, which the running branch resets on re-attach.
+  // - `statusPollGenRef` / `statusPollActiveRef`: generation + liveness
+  //   of the silent status poll, so a stale loop (session switch, new
+  //   send, stop) exits without touching the new turn's UI.
+  const reattachPendingRef = useRef(false);
+  const turnSettledRef = useRef<SettledTurnOutcome | null>(null);
+  const statusPollGenRef = useRef(0);
+  const statusPollActiveRef = useRef(false);
   const [isLoading, setIsLoading] = useState(false);
   // Background job running under the current session (Jobs panel, or the
   // agent's queue_job tool). The chat turn's isLoading is FALSE while a job
@@ -904,6 +928,23 @@ export default function App() {
       // stopped.
     }
     setActionLog('⏹ Stopped — you took over.');
+    // Slice C: Stop while a re-attach/poll is pending (no live stream to
+    // abort — the awaiting promise already settled). Cancel the pending
+    // chain and settle as cancelled HERE: otherwise nothing ever calls
+    // finalizeTurnUI again and the running panel would stay up forever.
+    // A live stream's own AbortError path still finalizes via its
+    // finally block — this branch only runs when no stream is attached.
+    if (streamBreakReattachTimerRef.current) {
+      clearTimeout(streamBreakReattachTimerRef.current);
+      streamBreakReattachTimerRef.current = null;
+    }
+    statusPollGenRef.current += 1;
+    statusPollActiveRef.current = false;
+    if (reattachPendingRef.current) {
+      reattachPendingRef.current = false;
+      turnSettledRef.current = { kind: 'cancelled' };
+      finalizeTurnUI(currentSessionIdRef.current);
+    }
   };
 
   // True while ANY work is running for this session: a chat turn
@@ -1112,19 +1153,11 @@ export default function App() {
     }
   };
 
-  const normalizeSettledSteps = (steps: ActionStep[] | undefined, succeeded: boolean): ActionStep[] =>
-    (steps ?? []).map((s) =>
-      s.status === 'running'
-        ? {
-            ...s,
-            status: succeeded ? 'done' : 'error',
-            isError: !succeeded,
-            ...(!succeeded && !s.output && !s.details
-              ? { output: 'Turn ended or timed out before this step completed.' }
-              : {}),
-          }
-        : s,
-    );
+  // Step settling lives in src/lib/streamReattach (normalizeSettledSteps)
+  // so the server test suite can drive it directly. It takes a
+  // SettledTurnOutcome — NOT a bare boolean — so "server still running"
+  // can never be stamped `error` with the generic text (the 11:06:39
+  // compile_applet stamp). See outcomeForSnapshotStatus.
 
   const createTurnStreamHandlers = (sessionId: string) => ({
     onUpdateText: (text: string, imageUrl?: string) => {
@@ -1229,22 +1262,118 @@ export default function App() {
     }]);
   };
 
-  // Plan §5 step 2: before showing a raw stream error, one final status
-  // check — the turn may have settled since the break. A settled snapshot
-  // renders through the existing settled branch of
-  // syncAndAttachSessionTurn instead of "send the message again".
+  // Plan §5 step 2, extended 2026-12-10 (slice C): the terminal point of
+  // a stream-break chain — before showing a raw stream error, one final
+  // status check. A settled snapshot renders through the settled branch
+  // of syncAndAttachSessionTurn. A RUNNING snapshot (or an unreachable
+  // server) with an acknowledged turn does NOT fail: it starts the
+  // silent status poll, which waits for the server's terminal status
+  // with no error UI — a live job is never declared dead because its
+  // stream broke. Only a turn the server never acknowledged (the POST
+  // died before turn_started) fails locally here.
   const settleFromSnapshotOrShowError = async (sessionId: string, err: unknown): Promise<void> => {
+    if (turnSettledRef.current !== null) return;
+    if (!sessionId || sessionId !== currentSessionIdRef.current) return;
+    if (userStoppedRef.current) return;
     let settled = false;
     try {
       const snap = await fetchTurnStatus(sessionId);
       if (snap && isSettledTurnStatus(snap.status) && sessionId === currentSessionIdRef.current) {
+        reattachPendingRef.current = false;
         await syncAndAttachSessionTurn(sessionId);
+        settled = true;
+      } else if (snap && snap.status === 'running' && sessionId === currentSessionIdRef.current) {
+        await pollTurnStatusUntilSettled(sessionId);
         settled = true;
       }
     } catch {
-      // Fall through to the error display below.
+      // Fall through to the checks below.
     }
-    if (!settled) showTurnError(err);
+    if (settled) return;
+    if (turnSettledRef.current !== null) return;
+    if (!sessionId || sessionId !== currentSessionIdRef.current) return;
+    if (userStoppedRef.current) return;
+    // The snapshot was null/unreachable: poll only if the server
+    // acknowledged a turn (turn_started arrived). Without an ack there
+    // is no live job to wait for — the POST itself failed.
+    const turnAcked = turnAckedRef.current || currentTurnIdRef.current !== null;
+    if (turnAcked) {
+      await pollTurnStatusUntilSettled(sessionId);
+      return;
+    }
+    reattachPendingRef.current = false;
+    turnSettledRef.current = { kind: 'failed' };
+    showTurnError(err);
+    finalizeTurnUI(sessionId);
+  };
+
+  // Slice C: the silent status poll. Runs after the live-stream
+  // re-attach budget is spent, while the snapshot still says `running`
+  // (or the server is unreachable). No error UI, no "network error" —
+  // the running panel (isLoading) stays up and the existing
+  // 'Re-attached to running build...' line stays in the action log.
+  // Polls GET /api/gemini/turns/:id with capped backoff
+  // (turnStatusPollDelayMs: 2s → 30s) until the snapshot reports a
+  // terminal status, then settles from it — the 9-attempt cap applies
+  // ONLY to live-stream re-attach attempts, never to this poll. The
+  // loop exits silently on session switch, new send, Stop, or unload
+  // (generation bump), and never gives up on an unreachable server
+  // (offline / Render waking from sleep). The ONLY give-up is a
+  // reachable server with no record of the acknowledged turn, repeated
+  // TURN_STATUS_POLL_MISSING_GIVE_UP times: the record is gone
+  // (restart/redeploy wiped the checkpoint) and the turn can never
+  // complete — that settles with the server's own interrupted text.
+  const pollTurnStatusUntilSettled = async (sessionId: string): Promise<void> => {
+    const gen = ++statusPollGenRef.current;
+    statusPollActiveRef.current = true;
+    reattachPendingRef.current = true;
+    setActionLog('Re-attached to running build...');
+    try {
+      let attempt = 0;
+      let missingStreak = 0;
+      for (;;) {
+        if (gen !== statusPollGenRef.current) return;
+        if (sessionId !== currentSessionIdRef.current) return;
+        if (userStoppedRef.current || isPageUnloadingRef.current) return;
+        attempt += 1;
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, turnStatusPollDelayMs(attempt));
+        });
+        if (gen !== statusPollGenRef.current) return;
+        if (sessionId !== currentSessionIdRef.current) return;
+        if (userStoppedRef.current || isPageUnloadingRef.current) return;
+        const { snapshot, reachable } = await fetchTurnStatusDetailed(sessionId);
+        if (gen !== statusPollGenRef.current) return;
+        if (sessionId !== currentSessionIdRef.current) return;
+        if (userStoppedRef.current) return;
+        if (!reachable) {
+          // Offline / proxy down / instance asleep — stay silent, keep
+          // polling. A live job must never be failed for a blip.
+          missingStreak = 0;
+          continue;
+        }
+        if (!snapshot) {
+          missingStreak += 1;
+          if (missingStreak >= TURN_STATUS_POLL_MISSING_GIVE_UP) {
+            reattachPendingRef.current = false;
+            turnSettledRef.current = { kind: 'failed', failureText: TURN_RECORD_GONE_ERROR };
+            showTurnError(new Error(TURN_RECORD_GONE_ERROR));
+            finalizeTurnUI(sessionId);
+            return;
+          }
+          continue;
+        }
+        missingStreak = 0;
+        if (isSettledTurnStatus(snapshot.status)) {
+          reattachPendingRef.current = false;
+          await syncAndAttachSessionTurn(sessionId);
+          return;
+        }
+        // Still running: stay silent and keep polling.
+      }
+    } finally {
+      if (gen === statusPollGenRef.current) statusPollActiveRef.current = false;
+    }
   };
 
   // Plan §5 step 1: one scheduled re-attach attempt. A null snapshot or
@@ -1257,6 +1386,10 @@ export default function App() {
     if (!sessionId || sessionId !== currentSessionIdRef.current) {
       return;
     }
+    if (userStoppedRef.current) {
+      reattachPendingRef.current = false;
+      return;
+    }
     try {
       const snap = await fetchTurnStatus(sessionId);
       if (!snap) {
@@ -1265,6 +1398,23 @@ export default function App() {
       }
       await syncAndAttachSessionTurn(sessionId);
     } catch {
+      await settleFromSnapshotOrShowError(sessionId, err);
+    }
+    // Slice C: if the attach did not take — no live stream, nothing
+    // settled, no re-attach timer pending, no poll running — the chain
+    // has no owner left. Fall through to the final status check /
+    // silent poll instead of stalling with the running panel forever
+    // (e.g. syncAndAttachSessionTurn no-op'd on a transient null
+    // snapshot between the two fetches above).
+    if (
+      reattachPendingRef.current &&
+      !isSendingRef.current &&
+      turnSettledRef.current === null &&
+      !streamBreakReattachTimerRef.current &&
+      !statusPollActiveRef.current &&
+      sessionId === currentSessionIdRef.current &&
+      !userStoppedRef.current
+    ) {
       await settleFromSnapshotOrShowError(sessionId, err);
     }
   };
@@ -1290,23 +1440,30 @@ export default function App() {
       return;
     }
 
-    // 2026-12-06 (plan §5 steps 1–2): the reply stream can end without a
-    // done event (proxy cut, long silent tool call) while the turn is
-    // still running — or already settled — on the server. Re-attach
-    // through the refresh-resilient path (fetchTurnStatus +
-    // syncAndAttachSessionTurn) instead of failing the turn with "send
-    // the message again". Bounded, not one-shot: up to 3 attempts per
-    // send with backoff; a genuinely new event on the re-attached stream
-    // re-arms the budget (see syncAndAttachSessionTurn), and a per-send
-    // total cap stops any re-attach loop. When the budget is spent, one
-    // final status check settles the UI from the snapshot if the turn
-    // has since finished, before the raw error is shown. The backoff
-    // delay also lets the send's finally (finalizeTurnUI) run first and
-    // clear isSendingRef, which the attach path requires.
+    // 2026-12-06 (plan §5 steps 1–2), extended 2026-12-10 (slice C): the
+    // reply stream can end without a done event (proxy cut, long silent
+    // tool call) while the turn is still running — or already settled —
+    // on the server. Re-attach through the refresh-resilient path
+    // (fetchTurnStatus + syncAndAttachSessionTurn) instead of failing
+    // the turn with "send the message again". Bounded, not one-shot: up
+    // to 3 attempts per send with backoff; a genuinely new event on the
+    // re-attached stream re-arms the budget (see
+    // syncAndAttachSessionTurn), and a per-send total cap stops any
+    // re-attach loop. When the budget is spent, one final status check
+    // settles the UI from the snapshot if the turn has since finished —
+    // or starts the silent status poll if it is still running — before
+    // the raw error is shown.
+    // Slice C race fix: reattachPendingRef is set SYNCHRONOUSLY here,
+    // before handleSend's finally runs. The old code only scheduled a
+    // 500–2000 ms timer and let the finally (finalizeTurnUI) run first,
+    // which stamped the still-running step `error` + the generic text
+    // and saved it to IndexedDB before the re-attach ever fired
+    // (11:06:39). finalizeTurnUI now defers while this flag is set.
     if (isStreamBreakError(errMsg)) {
       const sid = currentSessionIdRef.current;
       if (sid && streamBreakBudgetRef.current.canRetry()) {
         const delayMs = streamBreakBudgetRef.current.noteRetryScheduled();
+        reattachPendingRef.current = true;
         if (streamBreakReattachTimerRef.current) {
           clearTimeout(streamBreakReattachTimerRef.current);
         }
@@ -1321,6 +1478,9 @@ export default function App() {
         // tick, like the re-attach path — isSendingRef is still true
         // until handleSend's finally runs, and a synchronous
         // syncAndAttachSessionTurn would silently no-op on that guard.
+        // Slice C: the pending flag is still set synchronously, so the
+        // finally defers instead of finalizing the turn locally.
+        reattachPendingRef.current = true;
         queueMicrotask(() => {
           void settleFromSnapshotOrShowError(sid, err);
         });
@@ -1331,25 +1491,66 @@ export default function App() {
     showTurnError(err);
   };
 
-  const finalizeTurnUI = (sessionId: string) => {
+  // Slice C (2026-12-10) — the finalize-before-reattach race
+  // (11:06:39): the old finally called this unconditionally after EVERY
+  // chatWithAI throw, stamping the still-running step `error` + the
+  // generic text and saving it to IndexedDB before the 500–2000 ms
+  // re-attach timer fired. Now the send lock is released first (the
+  // attach path requires isSendingRef false), but NOTHING is settled
+  // while a re-attach/poll is pending and no terminal outcome is
+  // recorded: isLoading stays true (the running panel stays up), the
+  // message stays unfinished, and the steps stay `running`. The chain
+  // that owns the pending re-attach calls finalizeTurnUI again when it
+  // terminates. Finalize only when the server says the turn is
+  // terminally settled (turnSettledRef, recorded from a settled
+  // snapshot), or the re-attach budget is truly exhausted AND no live
+  // job exists (the fail path of settleFromSnapshotOrShowError / the
+  // poll give-up, which record the outcome before calling this).
+  const finalizeTurnUI = (sessionId: string | null) => {
     const wasDetachedOrUnloading = detachOnlyAbortRef.current || isPageUnloadingRef.current;
+    // Lock release (always): the awaiting stream promise has settled,
+    // so the attach path may proceed.
     chatAbortRef.current = null;
-    currentTurnIdRef.current = null;
     isSendingRef.current = false;
-    pendingAckDraftRef.current = null;
     detachOnlyAbortRef.current = false;
+
+    if (wasDetachedOrUnloading) {
+      currentTurnIdRef.current = null;
+      pendingAckDraftRef.current = null;
+      return;
+    }
+
+    const outcome = turnSettledRef.current;
+    if (!outcome && reattachPendingRef.current) {
+      // DEFER — keep currentTurnIdRef (Stop/cancel still needs it) and
+      // the ack draft (showTurnError restores it if the chain ends in
+      // failure), keep isLoading + the unfinished message + running
+      // steps. The pending chain settles this later.
+      return;
+    }
+
+    currentTurnIdRef.current = null;
+    pendingAckDraftRef.current = null;
     setIsLoading(false);
     setPendingQuestion(null);
     setActionLog(null);
 
-    if (wasDetachedOrUnloading) {
-      return;
-    }
-
-    settleTeamStatuses(turnFailedRef.current);
+    // The recorded outcome wins; otherwise derive it — a user stop is
+    // 'cancelled' (steps left as-is, not failed), a failed turn is
+    // 'failed', anything else is 'success'. Record it so a second
+    // finalize call re-settles identically instead of re-deriving from
+    // turnFailedRef, which the running branch resets on re-attach.
+    const stepsOutcome: SettledTurnOutcome = outcome ?? (userStoppedRef.current
+      ? { kind: 'cancelled' }
+      : turnFailedRef.current
+        ? { kind: 'failed' }
+        : { kind: 'success' });
+    if (!outcome) turnSettledRef.current = stepsOutcome;
+    // CLI-M2: settle any still-'working' team status — done on a clean
+    // finish, failed when the turn errored or was stopped.
+    settleTeamStatuses(stepsOutcome.kind === 'failed' || stepsOutcome.kind === 'cancelled');
     void refreshRunningJob();
-    const succeeded = !turnFailedRef.current;
-    const settledSteps = normalizeSettledSteps(actionStepsRef.current, succeeded);
+    const settledSteps = normalizeSettledSteps(actionStepsRef.current, stepsOutcome);
     actionStepsRef.current = settledSteps;
     setActionSteps(settledSteps);
     const finalFiles = modifiedFilesRef.current;
@@ -1399,8 +1600,16 @@ export default function App() {
     if (isSendingRef.current) return;
 
     if (snapshot.status !== 'running') {
-      const isSuccess = snapshot.status === 'done';
-      const settledSteps = normalizeSettledSteps(snapshot.actionSteps, isSuccess);
+      // Slice C: settle from the SERVER's verdict, not from the local
+      // turnFailedRef. `done` → success; `error`/`exhausted` → failed
+      // with the server's finalError as the step text (never the generic
+      // "Turn ended or timed out" string when the server gave a reason);
+      // `cancelled` → steps left as-is (stopped, not failed). A
+      // still-`running` snapshot never reaches this branch.
+      const stepsOutcome = outcomeForSnapshotStatus(snapshot.status, snapshot.finalError);
+      turnSettledRef.current = stepsOutcome;
+      reattachPendingRef.current = false;
+      const settledSteps = normalizeSettledSteps(snapshot.actionSteps, stepsOutcome);
       const files = (snapshot.doneFiles && snapshot.doneFiles.length > 0)
         ? snapshot.doneFiles
         : (snapshot.modifiedFiles ?? []);
@@ -1412,7 +1621,7 @@ export default function App() {
       if (snapshot.teamStatuses) {
         setTeamStatuses(snapshot.teamStatuses.map(t => ({
           role: t.agent as AgentStatus['role'],
-          status: (t.status === 'working' ? (isSuccess ? 'done' : 'failed') : t.status) as AgentStatus['status'],
+          status: (t.status === 'working' ? (stepsOutcome.kind === 'success' ? 'done' : 'failed') : t.status) as AgentStatus['status'],
           detail: t.detail,
         })));
       }
@@ -1456,7 +1665,7 @@ export default function App() {
           } else if (last?.role === 'model') {
             updated = [...updated.slice(0, -1), {
               ...last,
-              actionSteps: last.actionSteps?.length ? normalizeSettledSteps(last.actionSteps, true) : settledSteps,
+              actionSteps: last.actionSteps?.length ? normalizeSettledSteps(last.actionSteps, { kind: 'success' }) : settledSteps,
               modifiedFiles: last.modifiedFiles?.length ? last.modifiedFiles : files,
               isFinished: true,
             }];
@@ -1516,6 +1725,12 @@ export default function App() {
     userStoppedRef.current = false;
     detachOnlyAbortRef.current = false;
     turnFailedRef.current = false;
+    // Slice C: the live stream owns the turn again — the re-attach
+    // chain is over, and the outcome is unknown again (a later break
+    // restarts the chain from here). Done steps arrive as-is from the
+    // snapshot and are never replayed or re-stamped.
+    reattachPendingRef.current = false;
+    turnSettledRef.current = null;
     currentTurnIdRef.current = snapshot.turnId;
     lastStreamedTextRef.current = snapshot.committedText || '';
     setIsLoading(true);
@@ -1640,6 +1855,37 @@ export default function App() {
     }
   }
 
+  // Slice C: re-sync kick for tab-visible / back-online. The silent
+  // poll keeps running while the tab is hidden (timers are throttled,
+  // not stopped), so a kick only matters when NO chain owns the turn:
+  // no live stream attached, nothing settled, and no poll running — e.g.
+  // the network dropped exactly as a re-attach chain stalled. While a
+  // poll IS running the kick stays out of its way (the poll owns the
+  // turn); while a live stream is attached the stream owns it.
+  const kickTurnSync = () => {
+    const sid = currentSessionIdRef.current;
+    if (!sid) return;
+    if (document.visibilityState === 'hidden') return;
+    if (isSendingRef.current) return;
+    if (turnSettledRef.current !== null) return;
+    if (reattachPendingRef.current || statusPollActiveRef.current) return;
+    if (!currentTurnIdRef.current) return;
+    void syncAndAttachSessionTurn(sid);
+  };
+
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') kickTurnSync();
+    };
+    const onOnline = () => { kickTurnSync(); };
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('online', onOnline);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('online', onOnline);
+    };
+  }, []);
+
   const handleSend = async (overrideText?: string | React.MouseEvent, options?: { bypassCache?: boolean }) => {
     const textToSend = typeof overrideText === 'string' ? overrideText : input;
     const trimmed = (textToSend || '').trim();
@@ -1683,6 +1929,13 @@ export default function App() {
     lastStreamedTextRef.current = '';
     turnFailedRef.current = false;
     streamBreakBudgetRef.current.reset();
+    // Slice C: a new send starts a fresh turn — drop any recorded
+    // outcome / pending chain from the previous turn and cancel its
+    // silent status poll, so a stale loop can never touch this turn.
+    turnSettledRef.current = null;
+    reattachPendingRef.current = false;
+    statusPollGenRef.current += 1;
+    statusPollActiveRef.current = false;
     if (streamBreakReattachTimerRef.current) {
       clearTimeout(streamBreakReattachTimerRef.current);
       streamBreakReattachTimerRef.current = null;
@@ -1956,6 +2209,17 @@ export default function App() {
     // sessionSelectSeqRef) — its stale result must not land in the
     // fresh chat.
     sessionSelectSeqRef.current++;
+    // Slice C: a new chat abandons the old session's re-attach chain —
+    // cancel its silent poll and pending re-attach timer so a stale
+    // loop can never touch the fresh chat's UI.
+    statusPollGenRef.current += 1;
+    statusPollActiveRef.current = false;
+    if (streamBreakReattachTimerRef.current) {
+      clearTimeout(streamBreakReattachTimerRef.current);
+      streamBreakReattachTimerRef.current = null;
+    }
+    reattachPendingRef.current = false;
+    turnSettledRef.current = null;
     // CLI-M6: hide the preview in the fallback branch too — a new chat
     // starts with no site, and the fallback iframe used to render the
     // shared /projects/index.html build in an empty chat.
@@ -2002,6 +2266,18 @@ export default function App() {
     // CLI-M1: stamp this switch — a slow getSession resolving after a
     // newer switch must be ignored (checked after the await below).
     const selectSeq = ++sessionSelectSeqRef.current;
+    // Slice C: switching sessions abandons the old session's re-attach
+    // chain — cancel its silent poll and pending re-attach timer. The
+    // old turn keeps running on the server; returning to it re-attaches
+    // through syncAndAttachSessionTurn below.
+    statusPollGenRef.current += 1;
+    statusPollActiveRef.current = false;
+    if (streamBreakReattachTimerRef.current) {
+      clearTimeout(streamBreakReattachTimerRef.current);
+      streamBreakReattachTimerRef.current = null;
+    }
+    reattachPendingRef.current = false;
+    turnSettledRef.current = null;
     if (id !== currentSessionId) {
       // Detach our SSE listener cleanly without cancelling the server turn;
       // returning to that session re-attaches live progress automatically.

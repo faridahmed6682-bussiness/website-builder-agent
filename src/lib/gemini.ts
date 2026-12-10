@@ -428,17 +428,37 @@ async function consumeTurnSseResponse(
 }
 
 export async function fetchTurnStatus(sessionId: string): Promise<TurnStatusSnapshot | null> {
-  if (!sessionId) return null;
+  return (await fetchTurnStatusDetailed(sessionId)).snapshot;
+}
+
+/**
+ * Status fetch that distinguishes "server reachable, no record" from
+ * "server unreachable" (2026-12-10, slice C). `fetchTurnStatus` folds
+ * both into `null`, which is fine for one-shot reads — but the silent
+ * status poll must tell them apart: an unreachable server (offline,
+ * Render waking from sleep) never ends the poll, while a reachable
+ * server with no record of an acknowledged turn means the record is
+ * gone and the turn can never complete.
+ */
+export interface TurnStatusFetchResult {
+  /** The snapshot, or null when the server has no record for the session. */
+  snapshot: TurnStatusSnapshot | null;
+  /** False when the request itself failed (offline, proxy down, non-2xx). */
+  reachable: boolean;
+}
+
+export async function fetchTurnStatusDetailed(sessionId: string): Promise<TurnStatusFetchResult> {
+  if (!sessionId) return { snapshot: null, reachable: false };
   try {
     const res = await fetch(`/api/gemini/turns/${encodeURIComponent(sessionId)}`);
-    if (!res.ok) return null;
+    if (!res.ok) return { snapshot: null, reachable: false };
     const data: unknown = await res.json();
     if (!isRecord(data) || data.exists !== true || typeof data.turnId !== 'string') {
-      return null;
+      return { snapshot: null, reachable: true };
     }
-    return data as unknown as TurnStatusSnapshot;
+    return { snapshot: data as unknown as TurnStatusSnapshot, reachable: true };
   } catch {
-    return null;
+    return { snapshot: null, reachable: false };
   }
 }
 

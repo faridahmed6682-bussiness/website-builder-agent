@@ -19,6 +19,11 @@
 //  (4) Subscriber-death logging: an unexpected socket close mid-turn logs
 //      turnId, still-running state and process uptime; a normal finish
 //      does not log.
+//  (5) Slice C (2026-12-10): settle outcomes distinguish "server still
+//      running" from "server settled failed" (normalizeSettledSteps /
+//      outcomeForSnapshotStatus), and the silent status-poll backoff
+//      (turnStatusPollDelayMs, 2s → 30s cap; the 9-attempt cap stays on
+//      the live-stream re-attach path only).
 //
 // The client-unit variant (plan §5 verification): handleTurnStreamError
 // itself lives inside the App component, so the test drives the exact
@@ -76,6 +81,13 @@ const {
   streamBreakReattachDelayMs,
   STREAM_BREAK_REATTACH_MAX_ATTEMPTS,
   STREAM_BREAK_REATTACH_MAX_TOTAL_PER_SEND,
+  normalizeSettledSteps,
+  outcomeForSnapshotStatus,
+  turnStatusPollDelayMs,
+  TURN_STATUS_POLL_INITIAL_DELAY_MS,
+  TURN_STATUS_POLL_MAX_DELAY_MS,
+  TURN_STATUS_POLL_MISSING_GIVE_UP,
+  TURN_RECORD_GONE_ERROR,
 } = await import('../../../src/lib/streamReattach.ts');
 
 const failures: string[] = [];
@@ -401,6 +413,118 @@ await check('4b. normal turn finish does NOT log a subscriber death', async () =
   } finally {
     console.warn = origWarn;
   }
+});
+
+// ---------------------------------------------------------------------------
+// (5) Slice C (2026-12-10): settle outcomes distinguish "server still
+// running" from "server settled failed" — the 11:06:39 compile_applet
+// stamp was a running step stamped `error` with the generic text by a
+// local settle that could not tell the two apart. Plus the silent
+// status-poll backoff (uncapped poll; the 9-attempt cap stays on the
+// live-stream re-attach path only).
+// ---------------------------------------------------------------------------
+await check('5a. outcomeForSnapshotStatus maps every snapshot status', () => {
+  assert.deepStrictEqual(outcomeForSnapshotStatus('done'), { kind: 'success' });
+  assert.deepStrictEqual(outcomeForSnapshotStatus('cancelled'), { kind: 'cancelled' });
+  assert.deepStrictEqual(outcomeForSnapshotStatus('running'), { kind: 'running' });
+  assert.deepStrictEqual(outcomeForSnapshotStatus('error', 'boom'), { kind: 'failed', failureText: 'boom' });
+  assert.deepStrictEqual(outcomeForSnapshotStatus('exhausted', 'spent'), { kind: 'failed', failureText: 'spent' });
+  assert.deepStrictEqual(outcomeForSnapshotStatus('error'), { kind: 'failed', failureText: undefined });
+});
+
+// Step shape for the section-5 checks: a full ActionStep minus the
+// server-only fields, so .output/.details/.isError are readable on
+// every element (a bare literal array would infer a per-element type
+// without them and tsc would reject the access).
+interface TestStep {
+  id: string;
+  kind: string;
+  label: string;
+  status?: 'running' | 'done' | 'error';
+  details?: string;
+  output?: string;
+  isError?: boolean;
+}
+
+await check('5b. running outcome leaves running steps untouched — never stamps error', () => {
+  const steps: TestStep[] = [
+    { id: 'c', kind: 'build', label: 'Built project', status: 'running' },
+    { id: 'w', kind: 'file', label: 'Wrote index.html', status: 'done' },
+  ];
+  const out = normalizeSettledSteps(steps, { kind: 'running' });
+  assert.strictEqual(out[0]!.status, 'running');
+  assert.strictEqual(out[0]!.output, undefined, 'no generic timed-out text on a live job');
+  assert.strictEqual(out[0]!.isError, undefined);
+  assert.strictEqual(out[1]!.status, 'done');
+});
+
+await check('5c. cancelled outcome leaves steps untouched — a stop is not a failure', () => {
+  const steps: TestStep[] = [
+    { id: 'c', kind: 'build', label: 'Built project', status: 'running' },
+  ];
+  const out = normalizeSettledSteps(steps, { kind: 'cancelled' });
+  assert.strictEqual(out[0]!.status, 'running');
+  assert.strictEqual(out[0]!.output, undefined);
+  assert.strictEqual(out[0]!.isError, undefined);
+});
+
+await check('5d. success settles running steps done; settled steps are never re-stamped', () => {
+  const steps: TestStep[] = [
+    { id: 'a', kind: 'build', label: 'Built project', status: 'running' },
+    { id: 'b', kind: 'file', label: 'Wrote a.ts', status: 'done' },
+    { id: 'c', kind: 'tool', label: 'Lint', status: 'error', output: 'lint failed', isError: true },
+  ];
+  const out = normalizeSettledSteps(steps, { kind: 'success' });
+  assert.strictEqual(out[0]!.status, 'done');
+  assert.strictEqual(out[0]!.isError, false);
+  assert.strictEqual(out[1]!.status, 'done');
+  assert.strictEqual(out[2]!.status, 'error', 'already-error step keeps its verdict');
+  assert.strictEqual(out[2]!.output, 'lint failed');
+});
+
+await check('5e. failed outcome uses the server finalError, not the generic text', () => {
+  const steps: TestStep[] = [
+    { id: 'c', kind: 'build', label: 'Built project', status: 'running' },
+  ];
+  const out = normalizeSettledSteps(steps, {
+    kind: 'failed',
+    failureText: 'Server restarted while the turn was running',
+  });
+  assert.strictEqual(out[0]!.status, 'error');
+  assert.strictEqual(out[0]!.isError, true);
+  assert.strictEqual(out[0]!.output, 'Server restarted while the turn was running');
+});
+
+await check('5f. failed outcome without a server reason keeps the generic fallback — only for output-less steps', () => {
+  const steps: TestStep[] = [
+    { id: 'a', kind: 'build', label: 'Built project', status: 'running' },
+    { id: 'b', kind: 'file', label: 'Wrote a.ts', status: 'running', details: 'a.ts' },
+    { id: 'c', kind: 'tool', label: 'Lint', status: 'running', output: 'partial lint output' },
+  ];
+  const out = normalizeSettledSteps(steps, { kind: 'failed' });
+  assert.strictEqual(out[0]!.status, 'error');
+  assert.strictEqual(out[0]!.output, 'Turn ended or timed out before this step completed.');
+  assert.strictEqual(out[1]!.status, 'error');
+  assert.strictEqual(out[1]!.output, undefined, 'a step with details gets no filler text');
+  assert.strictEqual(out[2]!.status, 'error');
+  assert.strictEqual(out[2]!.output, 'partial lint output', 'existing output is kept');
+});
+
+await check('5g. status-poll backoff doubles to the 30s cap', () => {
+  assert.strictEqual(TURN_STATUS_POLL_INITIAL_DELAY_MS, 2000);
+  assert.strictEqual(TURN_STATUS_POLL_MAX_DELAY_MS, 30000);
+  assert.strictEqual(turnStatusPollDelayMs(1), 2000);
+  assert.strictEqual(turnStatusPollDelayMs(2), 4000);
+  assert.strictEqual(turnStatusPollDelayMs(3), 8000);
+  assert.strictEqual(turnStatusPollDelayMs(4), 16000);
+  assert.strictEqual(turnStatusPollDelayMs(5), 30000);
+  assert.strictEqual(turnStatusPollDelayMs(9), 30000);
+  assert.strictEqual(turnStatusPollDelayMs(100), 30000);
+});
+
+await check('5h. poll give-up copy matches the server interrupted error exactly', () => {
+  assert.strictEqual(TURN_RECORD_GONE_ERROR, INTERRUPTED_TURN_ERROR);
+  assert.strictEqual(TURN_STATUS_POLL_MISSING_GIVE_UP, 5);
 });
 
 if (failures.length > 0) {

@@ -39,6 +39,124 @@ export function isSettledTurnStatus(status: string): boolean {
 }
 
 /**
+ * Terminal outcome of a turn, as the client settles its steps from it
+ * (2026-12-10, slice C — finalize-before-reattach fix). The point of the
+ * type is that "server still running" is a DIFFERENT outcome from
+ * "server settled failed": a running server job must never be stamped
+ * `error` with the generic "Turn ended or timed out" text (the 11:06:39
+ * compile_applet stamp). `running` means "do not settle the steps at
+ * all"; `cancelled` means the user stopped the turn — the step neither
+ * succeeded nor failed, so it is left exactly as it was.
+ */
+export type SettledTurnOutcome =
+  | { kind: 'success' }
+  | { kind: 'failed'; failureText?: string }
+  | { kind: 'cancelled' }
+  | { kind: 'running' };
+
+/** Map a turn-status snapshot value to the step-settling outcome. */
+export function outcomeForSnapshotStatus(
+  status: string,
+  finalError?: string,
+): SettledTurnOutcome {
+  if (status === 'done') return { kind: 'success' };
+  if (status === 'cancelled') return { kind: 'cancelled' };
+  if (status === 'running') return { kind: 'running' };
+  return { kind: 'failed', failureText: finalError };
+}
+
+/** A step shape the settler reads — structural so ActionStep satisfies it. */
+export interface SettleableActionStep {
+  status?: 'running' | 'done' | 'error';
+  output?: string;
+  details?: string;
+  isError?: boolean;
+}
+
+/**
+ * Settle still-`running` steps from a known terminal outcome. Pure — the
+ * App.tsx wrapper used to inline this with a bare `succeeded` boolean,
+ * which could not tell "server still running" from "server settled
+ * failed" and stamped every running step `error` on any local settle.
+ *
+ * - `success`: running → `done`.
+ * - `failed`: running → `error`; an output-less, detail-less step gets
+ *   the server's `failureText` (its `finalError`) when one is known, and
+ *   only falls back to the generic text when the server gave none.
+ * - `cancelled` / `running`: steps are returned untouched — a stopped
+ *   step is not a failed step, and a still-running step is not settled.
+ * Steps that already settled (`done` / `error`) are never re-stamped, so
+ * a resume continues past done steps instead of replaying them.
+ */
+export function normalizeSettledSteps<T extends SettleableActionStep>(
+  steps: readonly T[] | undefined,
+  outcome: SettledTurnOutcome,
+): T[] {
+  if (outcome.kind === 'running' || outcome.kind === 'cancelled') {
+    return [...(steps ?? [])];
+  }
+  const succeeded = outcome.kind === 'success';
+  return (steps ?? []).map((s) => {
+    if (s.status !== 'running') return s;
+    const settled: T = {
+      ...s,
+      status: (succeeded ? 'done' : 'error') as T['status'],
+      isError: !succeeded,
+      ...(!succeeded && !s.output && !s.details
+        ? {
+            output:
+              outcome.kind === 'failed' && outcome.failureText
+                ? outcome.failureText
+                : 'Turn ended or timed out before this step completed.',
+          }
+        : {}),
+    };
+    return settled;
+  });
+}
+
+/**
+ * Silent status-poll backoff (2026-12-10, slice C). After the live-stream
+ * re-attach budget is spent, the client polls GET /api/gemini/turns/:id
+ * until the snapshot reports a terminal status — the 9-attempt cap
+ * applies ONLY to live-stream re-attach attempts, never to this poll.
+ * Delay for poll attempt N (1-based): 2s, 4s, 8s, 16s, then 30s.
+ */
+export const TURN_STATUS_POLL_INITIAL_DELAY_MS = 2000;
+
+/** Hard cap on one status-poll wait, so a long job is checked ≤30s apart. */
+export const TURN_STATUS_POLL_MAX_DELAY_MS = 30_000;
+
+export function turnStatusPollDelayMs(attempt: number): number {
+  if (attempt <= 1) return TURN_STATUS_POLL_INITIAL_DELAY_MS;
+  return Math.min(
+    TURN_STATUS_POLL_MAX_DELAY_MS,
+    TURN_STATUS_POLL_INITIAL_DELAY_MS * 2 ** (attempt - 1),
+  );
+}
+
+/**
+ * Give-up valve for the silent poll: consecutive polls where the server
+ * IS reachable but has no record of the acknowledged turn. A turn the
+ * server acknowledged is recorded (in-memory turn or checkpoint), so a
+ * missing record means the record is gone — e.g. a restart/redeploy
+ * wiped the checkpoint — and the turn can never complete. Only this
+ * provably-gone case ends the poll with an error; an unreachable server
+ * (offline, waking from sleep) NEVER gives up.
+ */
+export const TURN_STATUS_POLL_MISSING_GIVE_UP = 5;
+
+/**
+ * Text shown when the poll gives up on a provably-gone turn record.
+ * Must stay identical to the server's INTERRUPTED_TURN_ERROR
+ * (server/agent/turnState.ts) — that is the server's own wording for
+ * "the turn died with the process", and the client reuses it rather
+ * than inventing new copy. test-stream-break-reattach.ts asserts the
+ * equality so a drift fails loudly.
+ */
+export const TURN_RECORD_GONE_ERROR = 'Server restarted while the turn was running';
+
+/**
  * Per-send re-attach budget. One instance lives in a ref in App.tsx and
  * is reset at the start of every send.
  */
