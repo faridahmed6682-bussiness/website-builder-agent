@@ -37,6 +37,13 @@
  * (getTsconfigParseError), never a silent fallback to non-strict
  * defaults — loadCompilerOptions would otherwise hide the breakage.
  *
+ * No-verdict failures (R2-P1-S12-M4): a timeout, or a crash that named
+ * no actionable issue, is reported as "did not complete" with
+ * `timedOut` / `typeCheckError` — never as "failed with 0 issues, fix
+ * these", and verifyBuiltSite does not count it as a deterministic
+ * failure, so no repair round is spent "fixing" code for an infra
+ * timeout.
+ *
  * Scope (F4 audit fix 2, 2026-12-06): the gate runs ONLY for sessions
  * holding .ts/.tsx code files. A plain-JS session skips the gate
  * (passes, filesChecked 0) — before F4 those sessions never saw this
@@ -49,7 +56,7 @@
  * .ts/.tsx files nothing reads tsconfig.json, so a malformed one is
  * harmless there.
  */
-import { checkProjectImportsAndTypes, getTsconfigParseError, hasTypeScriptCodeFiles, type ProjectIssue } from './projectTypeCheck.ts';
+import { checkProjectImportsAndTypes, getTsconfigParseError, hasTypeScriptCodeFiles, type ProjectCheckResult, type ProjectIssue } from './projectTypeCheck.ts';
 
 export interface TypeGateResult {
   ok: boolean;
@@ -60,6 +67,10 @@ export interface TypeGateResult {
   tsconfigError?: string;
   /** Set when the in-process type-check itself crashed (no TS verdict). */
   typeCheckError?: string;
+  /** R2-P1-S12-M4: set when the check timed out (no verdict). Callers
+   * must not treat the failure as deterministic — there is nothing in
+   * the source files to fix. */
+  timedOut?: boolean;
 }
 
 /** Issues named in the repair brief — the checker already caps each
@@ -93,6 +104,18 @@ export async function runPostMergeTypeGate(sessionDir: string): Promise<TypeGate
   }
 
   const result = await checkProjectImportsAndTypes(sessionDir);
+  return typeGateResultFromCheck(result);
+}
+
+/**
+ * R2-P1-S12-M4: map one checker result onto the gate verdict. Pure —
+ * unit-testable without a session dir. A timeout (or a crash with no
+ * actionable issues) is "no verdict", not a failure with "0 issue(s)
+ * to fix": the brief says so and `timedOut` is set, so callers (see
+ * verifyBuiltSite) do not spend a repair round "fixing" code for an
+ * infra timeout.
+ */
+export function typeGateResultFromCheck(result: ProjectCheckResult): TypeGateResult {
   if (result.ok) {
     return {
       ok: true,
@@ -101,7 +124,25 @@ export async function runPostMergeTypeGate(sessionDir: string): Promise<TypeGate
       issues: [],
     };
   }
-
+  if (result.timedOut) {
+    return {
+      ok: false,
+      brief: `Type gate did not complete — ${result.typeCheckError ?? 'the TypeScript check timed out'} (no verdict). Retry the check; do not edit source files to fix this — no type/import issue was found.`,
+      filesChecked: result.filesChecked,
+      issues: [],
+      timedOut: true,
+      ...(result.typeCheckError !== undefined ? { typeCheckError: result.typeCheckError } : {}),
+    };
+  }
+  if (result.typeCheckError !== undefined && result.issues.length === 0) {
+    return {
+      ok: false,
+      brief: `Type gate did not complete — the in-process type-check itself crashed, so no TypeScript verdict exists (${result.typeCheckError}). Retry the check; do not edit source files to fix this — no type/import issue was found.`,
+      filesChecked: result.filesChecked,
+      issues: [],
+      typeCheckError: result.typeCheckError,
+    };
+  }
   const shown = result.issues.slice(0, MAX_BRIEF_ISSUES);
   const lines = shown.map(
     (issue) => `- ${issue.file}${issue.line !== undefined ? `:${String(issue.line)}` : ''} [${issue.code}] ${issue.message}`,

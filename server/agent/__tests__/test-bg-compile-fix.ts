@@ -47,6 +47,8 @@ const {
   runCompileAppletCheck,
   getLastCompileVerdict,
   clearCompileVerdicts,
+  tscRunFingerprint,
+  listFilesWithExtension,
 } = await import('../geminiService.ts');
 const { runDeterministicCompileCheck, executeToolWithLiveEvents } = await import('../apiOrchestrator.ts');
 const { isTurnTimeLimitEnforced } = await import('../verifyEscalation.ts');
@@ -222,7 +224,7 @@ try {
       assert.equal(result.ok, false, 'refused check must not report ok');
       assert.match(result.brief, /Turn time budget spent/, `brief must name the spent budget, got ${result.brief}`);
       assert.equal(compileSteps(events).length, 0, 'a refused check must emit no compile step at all');
-    } finally {
+} finally {
       delete process.env.ENABLE_TURN_TIMEOUT;
       process.env.DISABLE_TURN_TIMEOUT = 'true';
     }
@@ -329,6 +331,82 @@ try {
       'lint_applet must join the project-dir detail fallback in mapToolToActionStep',
     );
   });
+      // --- 9. R2-P1-S12-M5/L1: the tsc-subprocess fingerprint covers
+  // referenced tsconfigs and the full .ts/.tsx set, and content-hashes
+  // small files (no 200-file cap, no mtime/size-only staleness).
+  const fpRefDir = path.join(tmpRoot, 'fp-refs');
+  fs.mkdirSync(path.join(fpRefDir, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(fpRefDir, 'package.json'), JSON.stringify({ name: 'fp-refs', private: true, version: '0.0.0', dependencies: {} }), 'utf-8');
+  fs.writeFileSync(
+    path.join(fpRefDir, 'tsconfig.json'),
+    JSON.stringify({ compilerOptions: { target: 'ES2022', module: 'ESNext', moduleResolution: 'bundler', strict: true, noEmit: true, skipLibCheck: true }, include: ['src'], references: [{ path: './tsconfig.app.json' }] }, null, 2),
+    'utf-8',
+  );
+  fs.writeFileSync(
+    path.join(fpRefDir, 'tsconfig.app.json'),
+    JSON.stringify({ compilerOptions: { target: 'ES2022', module: 'ESNext', moduleResolution: 'bundler', strict: true, noEmit: true, skipLibCheck: true, baseUrl: '.', paths: { '@/*': ['src/*'] } }, include: ['src'] }, null, 2),
+    'utf-8',
+  );
+  fs.writeFileSync(path.join(fpRefDir, 'src', 'main.ts'), "import { u } from '@/util';\nexport const m = u + 1;\n", 'utf-8');
+  fs.writeFileSync(path.join(fpRefDir, 'src', 'util.ts'), 'export const u = 1;\n', 'utf-8');
+
+  await check('M5: editing a referenced tsconfig.app.json changes the tsc fingerprint', async () => {
+    const before = await tscRunFingerprint(fpRefDir);
+    const appPath = path.join(fpRefDir, 'tsconfig.app.json');
+    const appRaw = JSON.parse(fs.readFileSync(appPath, 'utf-8')) as Record<string, unknown>;
+    const opts = appRaw.compilerOptions as Record<string, unknown>;
+    opts.paths = { '@/*': ['./nowhere/*'] };
+    fs.writeFileSync(appPath, JSON.stringify(appRaw, null, 2), 'utf-8');
+    const after = await tscRunFingerprint(fpRefDir);
+    assert.notEqual(after, before, 'fingerprint must change when tsconfig.app.json changes (else the stale tsc verdict replays)');
+  });
+
+  const fpCapDir = path.join(tmpRoot, 'fp-cap');
+  fs.mkdirSync(path.join(fpCapDir, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(fpCapDir, 'package.json'), JSON.stringify({ name: 'fp-cap', private: true, version: '0.0.0', dependencies: {} }), 'utf-8');
+  fs.writeFileSync(
+    path.join(fpCapDir, 'tsconfig.json'),
+    JSON.stringify({ compilerOptions: { target: 'ES2022', module: 'ESNext', moduleResolution: 'bundler', strict: true, noEmit: true, skipLibCheck: true }, include: ['src'] }, null, 2),
+    'utf-8',
+  );
+  for (let i = 0; i < 201; i++) {
+    fs.writeFileSync(path.join(fpCapDir, 'src', `f${String(i).padStart(3, '0')}.ts`), `export const v${i} = ${i};\n`, 'utf-8');
+  }
+
+  await check('M5: editing a .ts file past the old 200-file cap changes the tsc fingerprint', async () => {
+    const capped = await listFilesWithExtension(fpCapDir, ['.ts', '.tsx']);
+    assert.equal(capped.length, 200, `default cap must still be 200, got ${String(capped.length)}`);
+    const cappedSet = new Set(capped.map((f) => path.resolve(f)));
+    const all = await listFilesWithExtension(fpCapDir, ['.ts', '.tsx'], Number.POSITIVE_INFINITY);
+    assert.equal(all.length, 201, `uncapped list must hold all 201 files, got ${String(all.length)}`);
+    const beyondCap = all.find((f) => !cappedSet.has(path.resolve(f)));
+    assert.ok(beyondCap, 'some file must fall outside the capped list');
+    const before = await tscRunFingerprint(fpCapDir);
+    fs.appendFileSync(beyondCap, '// touched\n', 'utf-8');
+    const after = await tscRunFingerprint(fpCapDir);
+    assert.notEqual(after, before, `fingerprint must change when a file past the 200 cap is edited (${String(beyondCap)})`);
+  });
+
+  await check('L1: same-size rewrite with identical mtime changes the tsc fingerprint', async () => {
+    const dir = path.join(tmpRoot, 'fp-hash');
+    fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'fp-hash', private: true, version: '0.0.0', dependencies: {} }), 'utf-8');
+    fs.writeFileSync(
+      path.join(dir, 'tsconfig.json'),
+      JSON.stringify({ compilerOptions: { target: 'ES2022', module: 'ESNext', moduleResolution: 'bundler', strict: true, noEmit: true, skipLibCheck: true }, include: ['src'] }, null, 2),
+      'utf-8',
+    );
+    const file = path.join(dir, 'src', 'a.ts');
+    const fixedT = new Date('2026-01-01T00:00:00.000Z');
+    fs.writeFileSync(file, 'export const v: string = 421;\n', 'utf-8');
+    fs.utimesSync(file, fixedT, fixedT);
+    const before = await tscRunFingerprint(dir);
+    fs.writeFileSync(file, "export const v: string = '7';\n", 'utf-8');
+    fs.utimesSync(file, fixedT, fixedT);
+    const after = await tscRunFingerprint(dir);
+    assert.notEqual(after, before, 'fingerprint must change on a same-size, same-mtime rewrite');
+  });
+
 } finally {
   process.chdir(origCwd);
   if (savedDisable === undefined) delete process.env.DISABLE_TURN_TIMEOUT;

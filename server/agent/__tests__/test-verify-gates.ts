@@ -9,6 +9,7 @@ import path from 'node:path';
 
 import {
   AISLOP_REPAIR_THRESHOLD,
+  hasScoreableJsTsFiles,
   parseAislopJsonOutput,
   parseKnipJsonOutput,
   runAislopGate,
@@ -180,6 +181,21 @@ try {
     assert.ok(aNull);
     assert.equal(aNull.score, null);
     assert.equal(aNull.scoreable, false);
+  });
+
+  // 6. R2-P1-S12-L6: a .ts file 8 directories deep is still scoreable
+  // (the old depth-6 bound misreported such trees as static projects
+  // and the aislop gate never ran).
+  await check('hasScoreableJsTsFiles finds a .ts file 8 levels deep', async () => {
+    const deepDir = path.join(tmpRoot, 'deep-proj');
+    const deepFile = path.join(deepDir, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'Foo.tsx');
+    fs.mkdirSync(path.dirname(deepFile), { recursive: true });
+    fs.writeFileSync(deepFile, 'export const Foo = () => null;\n', 'utf-8');
+    assert.equal(await hasScoreableJsTsFiles(deepDir), true, 'a .tsx file 8 levels deep must be scoreable');
+    const shallowStatic = path.join(tmpRoot, 'shallow-static');
+    fs.mkdirSync(shallowStatic, { recursive: true });
+    fs.writeFileSync(path.join(shallowStatic, 'index.html'), '<!doctype html><html><body>Hi</body></html>', 'utf-8');
+    assert.equal(await hasScoreableJsTsFiles(shallowStatic), false, 'an HTML-only dir must not be scoreable');
   });
 } finally {
   fs.rmSync(tmpRoot, { recursive: true, force: true });

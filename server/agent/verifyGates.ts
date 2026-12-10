@@ -425,10 +425,19 @@ const AISLOP_SCOREABLE_EXTS = new Set(['js', 'jsx', 'ts', 'tsx', 'mjs', 'cjs', '
 
 /** M8: does the dir hold any JS/TS source aislop could score? Bounded
  * recursive walk (skips node_modules / dist / .git / dot dirs), stops
- * at the first scoreable file. Exported for tests. */
+ * at the first scoreable file. Exported for tests.
+ * R2-P1-S12-L6: the depth bound was 6, so a source tree 7+ levels deep
+ * (e.g. src/features/admin/settings/components/widgets/Foo.tsx, or a
+ * monorepo-style packages/app/src/... layout) was misreported as a
+ * static project and the aislop gate never ran. The bound is 12 now,
+ * with an entry-count bound instead of an unbounded walk on huge
+ * trees. */
+const SCOREABLE_WALK_MAX_DEPTH = 12;
+const SCOREABLE_WALK_MAX_ENTRIES = 20_000;
 export async function hasScoreableJsTsFiles(targetDir: string): Promise<boolean> {
+  let visited = 0;
   const walk = async (dir: string, depth: number): Promise<boolean> => {
-    if (depth > 6) return false;
+    if (depth > SCOREABLE_WALK_MAX_DEPTH || visited >= SCOREABLE_WALK_MAX_ENTRIES) return false;
     let entries: import('node:fs').Dirent[];
     try {
       entries = await fs.readdir(dir, { withFileTypes: true });
@@ -436,6 +445,8 @@ export async function hasScoreableJsTsFiles(targetDir: string): Promise<boolean>
       return false;
     }
     for (const e of entries) {
+      visited++;
+      if (visited > SCOREABLE_WALK_MAX_ENTRIES) return false;
       if (e.name.startsWith('.') || e.name === 'node_modules' || e.name === 'dist') continue;
       const child = path.join(dir, e.name);
       if (e.isDirectory()) {
@@ -486,7 +497,7 @@ export async function runAislopGate(
     return {
       ran: false,
       skipped: true,
-      skippedReason: 'no package.json and no scoreable JS/TS files in target directory (static build)',
+      skippedReason: 'no package.json and no scoreable JS/TS files in target directory (static build; walk bound: depth 12, 20000 entries)',
       score: null,
       label: 'not scored',
       scoreable: false,

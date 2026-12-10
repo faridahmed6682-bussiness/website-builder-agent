@@ -12,7 +12,7 @@ import { DatabaseSync } from "node:sqlite";
 import { deployHtmlFile } from "./websiteDeployer.ts";
 import { countExactOccurrences } from "./aiderEditFormat.ts";
 import { isProtectedWorkspaceFile, SESSION_WRITABLE_CONFIG_FILES } from "./planFile.ts";
-import { checkProjectImportsAndTypes, invalidateProjectCheckCache, hasTypeScriptCodeFiles } from "./projectTypeCheck.ts";
+import { checkProjectImportsAndTypes, invalidateProjectCheckCache, hasTypeScriptCodeFiles, readMergedTsConfigJson, contentHashIfSmall } from "./projectTypeCheck.ts";
 import { ensureScaffoldForInstall, verifyInstalledPackages, readDeclaredPackageNames } from "./ensureScaffold.ts";
 import { isRealNpmProject } from "./npmProjectSignal.ts";
 import { canonicalizeToolArgs } from "./agentLoop.ts";
@@ -2231,8 +2231,8 @@ export async function ownedSessionProjectDir(execCtx?: ToolExecutionContext): Pr
 }
 
 /** Files with one of the extensions under a directory (node_modules/
- * .git/dist skipped; capped at `cap` entries). */
-async function listFilesWithExtension(dir: string, exts: string[], cap = 200): Promise<string[]> {
+ * .git/dist skipped; capped at `cap` entries). Exported for tests. */
+export async function listFilesWithExtension(dir: string, exts: string[], cap = 200): Promise<string[]> {
   const out: string[] = [];
   const walk = async (d: string): Promise<void> => {
     if (out.length >= cap) return;
@@ -6079,14 +6079,52 @@ function setTscRunCache(key: string, entry: TscRunCacheEntry): void {
   tscRunCache.set(key, entry);
 }
 
-async function tscRunFingerprint(projectDir: string, files: string[]): Promise<string> {
+/**
+ * R2-P1-S12-M5: the fingerprint used to take the caller's 200-capped
+ * `.ts`/`.tsx` list, so an edit to file #201 never invalidated the
+ * cached tsc verdict — and it followed only the `extends` chain, never
+ * the `references` chain Vite templates actually use (tsconfig.json →
+ * tsconfig.app.json, where paths/baseUrl/jsx live). The fingerprint now
+ * lists the .ts/.tsx files itself, uncapped, and includes every
+ * tsconfig merged in by readMergedTsConfigJson (references + extends
+ * bases), so any input tsc consumes invalidates the cache. Exported
+ * for tests.
+ */
+export async function tscRunFingerprint(projectDir: string): Promise<string> {
   const parts: string[] = [];
+  const files = await listFilesWithExtension(projectDir, ['.ts', '.tsx'], Number.POSITIVE_INFINITY);
   for (const f of [...files, path.join(projectDir, 'tsconfig.json')]) {
+    // R2-P1-S12-L1: content-hash small files (see projectTypeCheck.ts
+    // contentHashIfSmall) so a same-size, same-millisecond rewrite
+    // still invalidates; large files keep mtime/size.
+    const hash = contentHashIfSmall(f);
+    if (hash !== null) {
+      parts.push(`${f}:sha256:${hash}`);
+      continue;
+    }
     try {
       const st = await fs.stat(f);
       parts.push(`${f}:${String(st.mtimeMs)}:${String(st.size)}`);
     } catch {
       parts.push(`${f}:missing`);
+    }
+  }
+  // R2-P1-S12-M5: every referenced/extended tsconfig is a tsc input —
+  // the old fingerprint missed tsconfig.app.json entirely, so editing
+  // its `paths` replayed the stale verdict.
+  const { extraTsConfigFiles } = readMergedTsConfigJson(projectDir);
+  for (const rel of extraTsConfigFiles) {
+    const abs = path.join(projectDir, rel);
+    const hash = contentHashIfSmall(abs);
+    if (hash !== null) {
+      parts.push(`tsconfig-ref:${rel}:sha256:${hash}`);
+      continue;
+    }
+    try {
+      const st = await fs.stat(abs);
+      parts.push(`tsconfig-ref:${rel}:${String(st.mtimeMs)}:${String(st.size)}`);
+    } catch {
+      parts.push(`tsconfig-ref:${rel}:missing`);
     }
   }
   // Audit #5 (H7/M9 staleness): the old fingerprint covered source
@@ -6162,7 +6200,9 @@ async function tscRunFingerprint(projectDir: string, files: string[]): Promise<s
       installed.push(`${entry.name}@${await readVersion(path.join(nmDir, entry.name))}`);
     }
     installed.sort();
-    parts.push(`node_modules:${installed.slice(0, 500).join(',')}`);
+    // R2-P1-S12-L1: hash the full inventory instead of truncating at
+    // 500 (see projectTypeCheck.ts fingerprintProjectFiles).
+    parts.push(`node_modules:${crypto.createHash('sha256').update(installed.join(',')).digest('hex').slice(0, 16)}`);
   } catch {
     parts.push('node_modules:missing');
   }
@@ -6175,12 +6215,17 @@ async function tscRunFingerprint(projectDir: string, files: string[]): Promise<s
     } catch { break; }
     if (!extendsTarget) break;
     const targetAbs = path.resolve(path.dirname(tsconfigPath), extendsTarget);
-    try {
-      const st = await fs.stat(targetAbs);
-      parts.push(`tsconfig-extends:${targetAbs}:${String(st.mtimeMs)}:${String(st.size)}`);
-    } catch {
-      parts.push(`tsconfig-extends:${targetAbs}:missing`);
-      break;
+    const extendsHash = contentHashIfSmall(targetAbs);
+    if (extendsHash !== null) {
+      parts.push(`tsconfig-extends:${targetAbs}:sha256:${extendsHash}`);
+    } else {
+      try {
+        const st = await fs.stat(targetAbs);
+        parts.push(`tsconfig-extends:${targetAbs}:${String(st.mtimeMs)}:${String(st.size)}`);
+      } catch {
+        parts.push(`tsconfig-extends:${targetAbs}:missing`);
+        break;
+      }
     }
     tsconfigPath = targetAbs;
   }
@@ -6610,7 +6655,7 @@ export async function runCompileAppletCheck(
   const tscArgs = hasTsConfig ? ['--noEmit', '-p', path.join(projectDir, 'tsconfig.json')] : ['--noEmit', ...(hasJsx ? ['--jsx', 'react-jsx'] : []), ...tsFiles];
   // H7: the identical lint_applet check in this turn reuses this
   // run's verdict when the files are unchanged.
-  const tscFingerprint = await tscRunFingerprint(projectDir, tsFiles);
+  const tscFingerprint = await tscRunFingerprint(projectDir);
   const cachedTsc = tscRunCache.get(projectDir);
   if (cachedTsc && cachedTsc.fingerprint === tscFingerprint) {
     if (cachedTsc.success) {
@@ -8052,7 +8097,7 @@ export async function executeServerTool(
         const hasJsx = tsFiles.some((f) => f.endsWith('.tsx') || f.endsWith('.jsx'));
         const tscArgs = hasTsConfig ? ['--noEmit', '-p', path.join(lintDir, 'tsconfig.json')] : ['--noEmit', ...(hasJsx ? ['--jsx', 'react-jsx'] : []), ...tsFiles];
         // H7: reuse compile_applet's verdict when the files are unchanged.
-        const tscFingerprint = await tscRunFingerprint(lintDir, tsFiles);
+        const tscFingerprint = await tscRunFingerprint(lintDir);
         const cachedTsc = tscRunCache.get(lintDir);
         if (cachedTsc && cachedTsc.fingerprint === tscFingerprint) {
           return cachedTsc.success

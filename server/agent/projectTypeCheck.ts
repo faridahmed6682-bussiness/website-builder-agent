@@ -10,9 +10,12 @@
  *  4. Runs an in-process TypeScript Program (`ts.createProgram` from `ts-morph`)
  *     using workspace `node_modules` type definitions when available, catching
  *     real TS/JSX/prop/type errors while cleanly ignoring `TS2307` ONLY for
- *     packages properly declared in `package.json` (since Sandpack installs them
- *     client-side).
+ *     the bare-root form of packages properly declared in `package.json`
+ *     (since Sandpack installs them client-side) — deep subpaths
+ *     (`pkg/nonexistent`) are NOT suppressed, so a subpath typo surfaces
+ *     instead of failing only at runtime.
  */
+import { createHash } from 'node:crypto';
 import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -86,10 +89,6 @@ export interface ProjectCheckResult {
    * install call needs. Empty when there is no package.json (nothing
    * declared means nothing is "unlisted"). */
   unlistedDependencies?: string[];
-  /** Slice-12 Finding 2: set when the project held more code files
-   * than MAX_CHECKED_FILES, so files past the cap were not checked.
-   * Absent (falsy) when nothing was dropped. */
-  truncated?: boolean;
 }
 
 interface ExportSummary {
@@ -161,54 +160,162 @@ function normalizePosixSubpath(rel: string): string {
   return norm === '.' ? '.' : norm.replace(/^\/+/, '');
 }
 
-function readMergedTsConfigJson(projectDir: string): {
+/** R2-P1-S12-M2/L2: parse one tsconfig file, returning its parsed
+ * config or a first-error message naming the file. */
+function parseTsConfigFile(absPath: string, projectDir: string): { config: Record<string, unknown> } | { error: string } {
+  const rel = toPosix(path.relative(projectDir, absPath)) || path.basename(absPath);
+  let raw: string;
+  try {
+    raw = fsSync.readFileSync(absPath, 'utf-8');
+  } catch (err: unknown) {
+    return { error: `${rel}: could not be read (${err instanceof Error ? err.message : String(err)})` };
+  }
+  const parsed = ts.parseConfigFileTextToJson(absPath, raw);
+  if (parsed.error) {
+    return { error: `${rel}: ${ts.flattenDiagnosticMessageText(parsed.error.messageText, ' ')}` };
+  }
+  if (!isRecord(parsed.config)) {
+    return { error: `${rel}: top-level value must be a JSON object` };
+  }
+  return { config: parsed.config };
+}
+
+/** R2-P1-S12-M2: resolve one `extends` target to an absolute path.
+ * Relative targets resolve against the extending file's directory;
+ * bare package targets (e.g. `@tsconfig/node20/tsconfig.json`)
+ * resolve from the project's (then the repo workspace's)
+ * node_modules. Appends `.json` when the bare path has no file.
+ * Null when the target cannot be resolved at all. */
+function resolveExtendsTarget(fromAbs: string, target: string, projectDir: string): string | null {
+  const trimmed = target.trim();
+  if (!trimmed) return null;
+  const candidates: string[] = [];
+  if (trimmed.startsWith('.')) {
+    candidates.push(path.resolve(path.dirname(fromAbs), trimmed));
+  } else {
+    candidates.push(path.resolve(projectDir, 'node_modules', trimmed));
+    candidates.push(path.resolve(REPO_NODE_MODULES, trimmed));
+  }
+  for (const candidate of candidates) {
+    try {
+      if (fsSync.statSync(candidate).isFile()) return candidate;
+    } catch { /* try the next candidate / the .json suffix */ }
+    try {
+      if (fsSync.statSync(`${candidate}.json`).isFile()) return `${candidate}.json`;
+    } catch { /* no match */ }
+  }
+  return null;
+}
+
+/** R2-P1-S12-M2: load one tsconfig file plus its whole `extends`
+ * chain (depth-bounded at 5 links, the same bound as the fingerprint
+ * loop), merged base-then-child so the child's compilerOptions win
+ * (`extends` may be a string or, since TS 5.0, an array — later bases
+ * win over earlier ones). Every file reached is recorded in
+ * `extraTsConfigFiles` so the fingerprint tracks it. Returns the
+ * file's own parsed config as `config` (callers read `references` off
+ * the root config only) plus the merged compilerOptions — or the
+ * first error (missing/unparseable base, chain over the depth bound),
+ * which callers surface instead of silently dropping the base. */
+function loadTsConfigWithExtends(
+  absPath: string,
+  projectDir: string,
+  extraTsConfigFiles: string[],
+  depth: number,
+): { config: Record<string, unknown>; compilerOptions: Record<string, unknown>; error?: string } {
+  const emptyConfig: Record<string, unknown> = {};
+  if (depth > 5) {
+    return {
+      config: emptyConfig,
+      compilerOptions: {},
+      error: `tsconfig extends chain too deep (over 5) at ${toPosix(path.relative(projectDir, absPath)) || path.basename(absPath)}`,
+    };
+  }
+  const rel = toPosix(path.relative(projectDir, absPath)) || path.basename(absPath);
+  extraTsConfigFiles.push(rel);
+  const parsed = parseTsConfigFile(absPath, projectDir);
+  if ('error' in parsed) {
+    return { config: emptyConfig, compilerOptions: {}, error: parsed.error };
+  }
+  const config = parsed.config;
+  let merged: Record<string, unknown> = {};
+  const ext = config.extends;
+  const bases =
+    typeof ext === 'string'
+      ? [ext]
+      : Array.isArray(ext) && ext.every((e) => typeof e === 'string')
+        ? (ext as string[])
+        : [];
+  for (const base of bases) {
+    const baseAbs = resolveExtendsTarget(absPath, base, projectDir);
+    if (baseAbs === null) {
+      return { config, compilerOptions: {}, error: `${rel} extends '${base}', which could not be resolved` };
+    }
+    const baseRes = loadTsConfigWithExtends(baseAbs, projectDir, extraTsConfigFiles, depth + 1);
+    if (baseRes.error !== undefined) {
+      return { config, compilerOptions: {}, error: baseRes.error };
+    }
+    merged = { ...merged, ...baseRes.compilerOptions };
+  }
+  const own = isRecord(config.compilerOptions) ? { ...config.compilerOptions } : {};
+  return { config, compilerOptions: { ...merged, ...own } };
+}
+
+export function readMergedTsConfigJson(projectDir: string): {
   compilerOptions: Record<string, unknown>;
   extraTsConfigFiles: string[];
+  /** R2-P1-S12-M2/L2: the first extends/referenced-config problem
+   * (missing/unparseable base or referenced file), if any. Callers
+   * surface it as a gate failure instead of silently dropping the
+   * config — a dropped `paths`/`baseUrl` otherwise becomes false
+   * MISSING_IMPORT errors for every aliased import. Absent when every
+   * config merged cleanly. */
+  configError?: string;
 } {
   const tsconfigPath = path.join(projectDir, 'tsconfig.json');
-  const empty = { compilerOptions: {} as Record<string, unknown>, extraTsConfigFiles: [] as string[] };
-  if (!fsSync.existsSync(tsconfigPath)) return empty;
-  try {
-    const raw = fsSync.readFileSync(tsconfigPath, 'utf-8');
-    const parsed = ts.parseConfigFileTextToJson(tsconfigPath, raw);
-    if (parsed.error || !isRecord(parsed.config)) return empty;
-    const baseCompilerOpts = isRecord(parsed.config.compilerOptions)
-      ? { ...parsed.config.compilerOptions }
-      : {};
-    const extraTsConfigFiles: string[] = [];
-    // Vite 5/6 templates split compilerOptions (paths, baseUrl, jsx) into tsconfig.app.json via references.
-    if (Array.isArray(parsed.config.references)) {
-      for (const ref of parsed.config.references) {
-        if (!isRecord(ref) || typeof ref.path !== 'string') continue;
-        const refRel = ref.path.trim();
-        if (!refRel) continue;
-        const candidate = fsSync.existsSync(path.join(projectDir, refRel))
-          ? path.join(projectDir, refRel)
-          : path.join(projectDir, refRel, 'tsconfig.json');
-        if (!isPathInside(projectDir, candidate)) continue;
-        try {
-          if (!fsSync.statSync(candidate).isFile()) continue;
-          const refRaw = fsSync.readFileSync(candidate, 'utf-8');
-          const refParsed = ts.parseConfigFileTextToJson(candidate, refRaw);
-          if (!refParsed.error && isRecord(refParsed.config) && isRecord(refParsed.config.compilerOptions)) {
-            extraTsConfigFiles.push(toPosix(path.relative(projectDir, candidate)));
-            Object.assign(baseCompilerOpts, refParsed.config.compilerOptions, baseCompilerOpts);
-            if (!baseCompilerOpts.paths && isRecord(refParsed.config.compilerOptions.paths)) {
-              baseCompilerOpts.paths = refParsed.config.compilerOptions.paths;
-            }
-            if (!baseCompilerOpts.baseUrl && typeof refParsed.config.compilerOptions.baseUrl === 'string') {
-              baseCompilerOpts.baseUrl = refParsed.config.compilerOptions.baseUrl;
-            }
-          }
-        } catch {
-          // Ignore malformed referenced config
-        }
+  if (!fsSync.existsSync(tsconfigPath)) return { compilerOptions: {}, extraTsConfigFiles: [] };
+  const extraTsConfigFiles: string[] = [];
+  // Root config + its `extends` chain (M2): the old code merged only
+  // `references` and never looked at `extends`, so `paths`/`baseUrl`/
+  // `strict` living in an extended base were silently dropped.
+  const root = loadTsConfigWithExtends(tsconfigPath, projectDir, extraTsConfigFiles, 0);
+  if (root.error !== undefined) {
+    return { compilerOptions: root.compilerOptions, extraTsConfigFiles, configError: root.error };
+  }
+  const baseCompilerOpts = { ...root.compilerOptions };
+  // Vite 5/6 templates split compilerOptions (paths, baseUrl, jsx) into tsconfig.app.json via references.
+  if (Array.isArray(root.config.references)) {
+    for (const ref of root.config.references) {
+      if (!isRecord(ref) || typeof ref.path !== 'string') continue;
+      const refRel = ref.path.trim();
+      if (!refRel) continue;
+      const candidate = fsSync.existsSync(path.join(projectDir, refRel))
+        ? path.join(projectDir, refRel)
+        : path.join(projectDir, refRel, 'tsconfig.json');
+      if (!isPathInside(projectDir, candidate)) continue;
+      try {
+        if (!fsSync.statSync(candidate).isFile()) continue;
+      } catch {
+        continue;
+      }
+      // L2: a malformed referenced config used to be silently skipped,
+      // losing its aliases and producing false MISSING_IMPORTs. Its
+      // own `extends` chain resolves here too (M2), and the first
+      // problem is reported via configError.
+      const refRes = loadTsConfigWithExtends(candidate, projectDir, extraTsConfigFiles, 0);
+      if (refRes.error !== undefined) {
+        return { compilerOptions: baseCompilerOpts, extraTsConfigFiles, configError: refRes.error };
+      }
+      Object.assign(baseCompilerOpts, refRes.compilerOptions, baseCompilerOpts);
+      if (!baseCompilerOpts.paths && isRecord(refRes.compilerOptions.paths)) {
+        baseCompilerOpts.paths = refRes.compilerOptions.paths;
+      }
+      if (!baseCompilerOpts.baseUrl && typeof refRes.compilerOptions.baseUrl === 'string') {
+        baseCompilerOpts.baseUrl = refRes.compilerOptions.baseUrl;
       }
     }
-    return { compilerOptions: baseCompilerOpts, extraTsConfigFiles };
-  } catch {
-    return empty;
   }
+  return { compilerOptions: baseCompilerOpts, extraTsConfigFiles };
 }
 
 function isPathInside(baseDir: string, targetPath: string): boolean {
@@ -488,6 +595,29 @@ function parseExportsAndImports(relPosix: string, code: string): { exports: Expo
   return { exports, imports };
 }
 
+/** R2-P1-S12-M3: does a bare-package deep subpath resolve inside an
+ * installed package dir? Mirrors Node resolution loosely: the exact
+ * file, the file with a code/asset extension, or a directory index.
+ * A subpath escaping the package (`..` segments) never resolves. */
+function bareSubpathResolvesOnDisk(pkgDir: string, subpath: string): boolean {
+  if (subpath.split('/').includes('..')) return false;
+  const base = path.join(pkgDir, ...subpath.split('/'));
+  try {
+    if (fsSync.statSync(base).isFile()) return true;
+  } catch { /* not an exact file — try extensions / index */ }
+  for (const ext of ['.js', '.mjs', '.cjs', '.json', '.ts', '.tsx', '.jsx', '.css']) {
+    try {
+      if (fsSync.statSync(base + ext).isFile()) return true;
+    } catch { /* try the next candidate */ }
+  }
+  for (const ext of ['.js', '.mjs', '.cjs', '.json', '.ts', '.tsx', '.jsx']) {
+    try {
+      if (fsSync.statSync(path.join(base, `index${ext}`)).isFile()) return true;
+    } catch { /* try the next candidate */ }
+  }
+  return false;
+}
+
 function readDeclaredPackages(pkgRaw: string): { hasPkgJson: boolean; declared: Set<string> } {
   const declared = new Set<string>();
   try {
@@ -634,8 +764,11 @@ function loadCompilerOptions(projectDir: string): ts.CompilerOptions {
  * treat that as a failure, not a fallback, so a malformed tsconfig can
  * never hide type errors behind lenient defaults. Returns the first
  * parse/convert error message, or null when there is no tsconfig.json
- * or it parses cleanly. Does NOT resolve `extends` (a missing extends
- * base is left to the real tsc run, as in loadCompilerOptions).
+ * or it parses cleanly.
+ * R2-P1-S12-M2/L2: the check covers the whole MERGED config — the
+ * `extends` chain and every referenced config. A missing/unparseable
+ * base, or a malformed tsconfig.app.json, fails the gate with its own
+ * message instead of silently dropping the aliases it carries.
  */
 export function getTsconfigParseError(projectDir: string): string | null {
   const tsconfigPath = path.join(projectDir, 'tsconfig.json');
@@ -653,10 +786,9 @@ export function getTsconfigParseError(projectDir: string): string | null {
   if (!isRecord(parsed.config)) {
     return 'tsconfig.json: top-level value must be a JSON object';
   }
-  const converted = ts.convertCompilerOptionsFromJson(
-    isRecord(parsed.config.compilerOptions) ? parsed.config.compilerOptions : {},
-    projectDir,
-  );
+  const { compilerOptions, configError } = readMergedTsConfigJson(projectDir);
+  if (configError !== undefined) return configError;
+  const converted = ts.convertCompilerOptionsFromJson(compilerOptions, projectDir);
   if (converted.errors.length > 0) {
     return `tsconfig.json: ${converted.errors.map((e) => ts.flattenDiagnosticMessageText(e.messageText, ' ')).join('; ')}`;
   }
@@ -872,7 +1004,26 @@ function runInProcessTypeCheck(
           if (!aliasHit.isAlias) {
             const pkgRoot = extractPackageRoot(spec);
             if (declaredDeps.has(pkgRoot) || SANDPACK_IMPLICIT_PACKAGES.has(pkgRoot)) {
-              continue;
+              // R2-P1-S12-M3: suppress TS2307 ONLY for the bare-root
+              // form (`import 'pkg'`) — the old code suppressed it
+              // for ANY subpath of a declared package, so
+              // `import 'pkg/nonexistent'` passed both checkers and
+              // failed only at runtime. A deep import TS cannot
+              // resolve must surface instead of being swallowed.
+              // Style/asset subpaths stay suppressed: TS cannot
+              // resolve package CSS (`import 'swiper/css'`) without
+              // node_modules on disk, and those are not type imports
+              // (the import loop validates them on disk when the
+              // package IS installed).
+              const subpath = spec === pkgRoot ? '' : spec.slice(pkgRoot.length + 1);
+              if (
+                subpath === '' ||
+                isStaticAssetOrStyleSpecifier(spec) ||
+                subpath === 'css' ||
+                subpath.endsWith('/css')
+              ) {
+                continue;
+              }
             }
           }
         }
@@ -953,14 +1104,42 @@ function installedPackageVersion(entryDir: string): string {
   return '?';
 }
 
+/** R2-P1-S12-L1: content hash for fingerprinting. Files at or below
+ * 1 MiB hash by content — a same-size rewrite inside one millisecond
+ * must still invalidate the cached verdict, which mtime/size alone
+ * cannot see. Larger files return null and the caller falls back to
+ * mtime/size (hashing a multi-MB asset on every check costs more than
+ * it saves). Exported for the tsc branch's fingerprint
+ * (geminiService.ts). */
+export const FINGERPRINT_CONTENT_HASH_MAX_BYTES = 1_048_576;
+export function contentHashIfSmall(absPath: string): string | null {
+  try {
+    const st = fsSync.statSync(absPath);
+    if (!st.isFile() || st.size > FINGERPRINT_CONTENT_HASH_MAX_BYTES) return null;
+    return createHash('sha256').update(fsSync.readFileSync(absPath)).digest('hex').slice(0, 16);
+  } catch {
+    return null;
+  }
+}
+
 function fingerprintProjectFiles(resolvedDir: string, relFiles: string[]): string {
   const parts: string[] = [];
   const seen = new Set<string>();
   for (const rel of [...relFiles, 'package.json', 'tsconfig.json', 'tsconfig.app.json']) {
     if (seen.has(rel)) continue;
     seen.add(rel);
+    const abs = path.join(resolvedDir, rel);
+    // R2-P1-S12-L1: mtime/size alone replays a stale verdict when a
+    // file is rewritten with identical size inside the same
+    // millisecond — content-hash small files so a same-size rewrite
+    // still invalidates.
+    const hash = contentHashIfSmall(abs);
+    if (hash !== null) {
+      parts.push(`${rel}:sha256:${hash}`);
+      continue;
+    }
     try {
-      const st = fsSync.statSync(path.join(resolvedDir, rel));
+      const st = fsSync.statSync(abs);
       parts.push(`${rel}:${String(st.mtimeMs)}:${String(st.size)}`);
     } catch {
       parts.push(`${rel}:missing`);
@@ -1003,7 +1182,10 @@ function fingerprintProjectFiles(resolvedDir: string, relFiles: string[]): strin
       }
     }
     versions.sort();
-    parts.push(`lockversions:${versions.slice(0, 500).join(',')}`);
+    // R2-P1-S12-L1: hash the FULL sorted list instead of truncating
+    // at 500 — a change past the 500th entry was invisible to the
+    // fingerprint (same shape as the tsc branch's lockversions hash).
+    parts.push(`lockversions:${createHash('sha256').update(versions.join(',')).digest('hex').slice(0, 16)}`);
   } catch {
     parts.push('lockversions:missing');
   }
@@ -1033,7 +1215,9 @@ function fingerprintProjectFiles(resolvedDir: string, relFiles: string[]): strin
       installed.push(`${entry.name}@${installedPackageVersion(path.join(nmDir, entry.name))}`);
     }
     installed.sort();
-    parts.push(`node_modules:${installed.slice(0, 500).join(',')}`);
+    // R2-P1-S12-L1: hash the full inventory instead of truncating at
+    // 500 (see lockversions above).
+    parts.push(`node_modules:${createHash('sha256').update(installed.join(',')).digest('hex').slice(0, 16)}`);
   } catch {
     parts.push('node_modules:missing');
   }
@@ -1048,12 +1232,17 @@ function fingerprintProjectFiles(resolvedDir: string, relFiles: string[]): strin
     } catch { break; }
     if (!extendsTarget) break;
     const targetAbs = path.resolve(path.dirname(tsconfigPath), extendsTarget);
-    try {
-      const st = fsSync.statSync(targetAbs);
-      parts.push(`tsconfig-extends:${targetAbs}:${String(st.mtimeMs)}:${String(st.size)}`);
-    } catch {
-      parts.push(`tsconfig-extends:${targetAbs}:missing`);
-      break;
+    const extendsHash = contentHashIfSmall(targetAbs);
+    if (extendsHash !== null) {
+      parts.push(`tsconfig-extends:${targetAbs}:sha256:${extendsHash}`);
+    } else {
+      try {
+        const st = fsSync.statSync(targetAbs);
+        parts.push(`tsconfig-extends:${targetAbs}:${String(st.mtimeMs)}:${String(st.size)}`);
+      } catch {
+        parts.push(`tsconfig-extends:${targetAbs}:missing`);
+        break;
+      }
     }
     tsconfigPath = targetAbs;
   }
@@ -1138,9 +1327,22 @@ export async function checkProjectImportsAndTypes(
   const resolvedDir = path.resolve(projectDir);
   const allRelFiles: string[] = [];
 
+  // R2-P1-S12-L3: the walk is an awaited phase but the D-slice
+  // deadline was first consulted only AFTER it (and after the
+  // fingerprint's synchronous statSync pass), so a huge asset tree
+  // could spend the whole 30 s budget before any deadline test. Check
+  // the deadline inside the walk (every 256 entries) and bail out
+  // with a timeout verdict instead of walking forever.
+  let walkTimedOut = false;
+  let walkVisited = 0;
   const walk = async (dir: string, prefix: string): Promise<void> => {
+    if (walkTimedOut) return;
     const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
     for (const entry of entries) {
+      if (++walkVisited % 256 === 0 && Date.now() > deadlineMs) {
+        walkTimedOut = true;
+        return;
+      }
       if (entry.name.startsWith('.')) continue;
       if (entry.isDirectory() && IGNORED_DIRS.has(entry.name)) continue;
       const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
@@ -1153,15 +1355,19 @@ export async function checkProjectImportsAndTypes(
   };
 
   await walk(resolvedDir, '');
-  // Slice-12 Finding 2: the old walk stopped as soon as 80 files OF ANY
-  // KIND were collected, so in an asset-heavy project genuine .ts/.tsx
-  // files past the cap were silently never checked while the result
-  // still reported ok: true. The cap now applies to code files only,
-  // after filtering — and when it drops code files the result carries
-  // truncated: true so callers can see the check was partial.
-  const allCodeRelFiles = allRelFiles.filter((f) => isCodeFile(f) && !isConfigOrToolFile(f));
-  const truncated = allCodeRelFiles.length > MAX_CHECKED_FILES;
-  const codeRelFiles = truncated ? allCodeRelFiles.slice(0, MAX_CHECKED_FILES) : allCodeRelFiles;
+  if (walkTimedOut) {
+    const codeCount = allRelFiles.filter((f) => isCodeFile(f) && !isConfigOrToolFile(f)).length;
+    return timedOutResult(codeCount);
+  }
+  // R2-P1-S12-M1: the old code stopped at 80 code files and reported
+  // ok: true with a `truncated` flag no caller ever read — a project
+  // with 81+ code files passed as "verified" while alphabetically-late
+  // files were never checked. The cap is gone: EVERY code file is
+  // import/export-validated, and the in-process type check runs in
+  // MAX_CHECKED_FILES-sized program chunks below, so no single
+  // ts.createProgram grows without bound. `truncated` is removed from
+  // the result — there is no longer a partial check to flag.
+  const codeRelFiles = allRelFiles.filter((f) => isCodeFile(f) && !isConfigOrToolFile(f));
   if (codeRelFiles.length === 0) {
     return { ok: true, filesChecked: 0, issues: [], typeCheckRan: false, unlistedDependencies: [] };
   }
@@ -1174,10 +1380,36 @@ export async function checkProjectImportsAndTypes(
   // tsconfig.node.json — left the fingerprint identical and re-verify
   // replayed the stale verdict. Fingerprint the full walked file set
   // plus every tsconfig merged in by readMergedTsConfigJson.
-  const { extraTsConfigFiles } = readMergedTsConfigJson(resolvedDir);
+  // R2-P1-S12-L3: test the deadline BEFORE the fingerprint's
+  // synchronous statSync pass — a check already past its budget must
+  // not spend more of it stat-ing files to build a cache key.
+  if (Date.now() > deadlineMs) return timedOutResult(codeRelFiles.length);
+  const { extraTsConfigFiles, configError } = readMergedTsConfigJson(resolvedDir);
   const fingerprint = fingerprintProjectFiles(resolvedDir, [...allRelFiles, ...extraTsConfigFiles]);
   const cached = projectCheckCache.get(resolvedDir);
   if (cached && cached.fingerprint === fingerprint) return cached.result;
+
+  // R2-P1-S12-M2/L2: a missing/unparseable `extends` base or a
+  // malformed referenced config fails the check outright with the
+  // config named — the old code silently dropped it and then reported
+  // false MISSING_IMPORTs for every aliased import. Never cached (like
+  // a timeout): the fingerprint cannot see a missing base file created
+  // outside the project dir, so a cached config error could outlive
+  // its own fix.
+  if (configError !== undefined) {
+    return {
+      ok: false,
+      filesChecked: codeRelFiles.length,
+      issues: [{
+        file: 'tsconfig.json',
+        code: 'TSCONFIG_ERROR',
+        message: configError,
+        category: 'type-error',
+      }],
+      typeCheckRan: false,
+      unlistedDependencies: [],
+    };
+  }
 
   // D-slice: a cached verdict is free, so the budget only starts
   // mattering once real work begins — from here on, every awaited
@@ -1225,26 +1457,31 @@ export async function checkProjectImportsAndTypes(
 
   const validateResolvedTargetExports = (rel: string, imp: ImportEntry, target: string): void => {
     const targetExports = exportMap.get(target);
-    if (targetExports && !targetExports.hasStarExport && !imp.isTypeOnly) {
-      if (imp.hasDefaultImport && !targetExports.hasDefault) {
+    if (!targetExports || imp.isTypeOnly) return;
+    // R2-P1-S12-L4: the default check runs regardless of hasStarExport —
+    // `export *` re-exports named bindings but NEVER a default, so the
+    // old guard let `import def from './starOnly'` pass. The named
+    // loop still skips star targets (their names live in the re-exported
+    // module, which this checker cannot see).
+    if (imp.hasDefaultImport && !targetExports.hasDefault) {
+      pushIssue({
+        file: rel,
+        line: imp.line,
+        code: 'MISSING_DEFAULT_EXPORT',
+        message: `Module '${target}' has no default export (imported as default by ${rel})`,
+        category: 'export-mismatch',
+      });
+    }
+    if (targetExports.hasStarExport) return;
+    for (const named of imp.namedImports) {
+      if (!targetExports.named.has(named)) {
         pushIssue({
           file: rel,
           line: imp.line,
-          code: 'MISSING_DEFAULT_EXPORT',
-          message: `Module '${target}' has no default export (imported as default by ${rel})`,
+          code: 'MISSING_NAMED_EXPORT',
+          message: `Module '${target}' has no exported member '${named}' (imported by ${rel})`,
           category: 'export-mismatch',
         });
-      }
-      for (const named of imp.namedImports) {
-        if (!targetExports.named.has(named)) {
-          pushIssue({
-            file: rel,
-            line: imp.line,
-            code: 'MISSING_NAMED_EXPORT',
-            message: `Module '${target}' has no exported member '${named}' (imported by ${rel})`,
-            category: 'export-mismatch',
-          });
-        }
       }
     }
   };
@@ -1289,6 +1526,29 @@ export async function checkProjectImportsAndTypes(
         // Bare npm package specifier
         const pkgRoot = extractPackageRoot(spec);
         if (pkgRoot.startsWith('node:') || NODE_BUILTINS.has(pkgRoot)) continue;
+        // R2-P1-S12-M3: a deep subpath of an INSTALLED package must
+        // resolve on disk — `import 'pkg/nonexistent'` used to pass
+        // both checkers (the import loop saw only the declared root,
+        // the type check swallowed TS2307 for the whole package).
+        // Only when the package itself is installed: an uninstalled
+        // package's subpaths cannot be judged from disk, and the
+        // type check (unsuppressed TS2307, above) covers them.
+        if (spec !== pkgRoot && projectHasNodeModules) {
+          const pkgDir = path.join(resolvedDir, 'node_modules', ...pkgRoot.split('/'));
+          if (fsSync.existsSync(pkgDir)) {
+            const subpath = spec.slice(pkgRoot.length + 1).split('?')[0].split('#')[0];
+            if (subpath && !bareSubpathResolvesOnDisk(pkgDir, subpath)) {
+              pushIssue({
+                file: rel,
+                line: imp.line,
+                code: 'MISSING_IMPORT',
+                message: `Cannot find module '${spec}' imported by ${rel} (subpath '${subpath}' does not exist in installed package '${pkgRoot}')`,
+                category: 'missing-import',
+              });
+              continue;
+            }
+          }
+        }
         if (SANDPACK_IMPLICIT_PACKAGES.has(pkgRoot)) continue;
         if (hasPkgJson && !declaredDeps.has(pkgRoot)) {
           const installedInProject = projectHasNodeModules && fsSync.existsSync(path.join(resolvedDir, 'node_modules', ...pkgRoot.split('/')));
@@ -1313,12 +1573,20 @@ export async function checkProjectImportsAndTypes(
     // D-slice: the budget gates the synchronous ts.createProgram
     // phase — a program already running cannot be pre-empted on this
     // thread, so a check that already spent its budget never starts
-    // it. (The 80-file cap bounds a program that does start.)
-    if (Date.now() > deadlineMs) return timedOutResult(codeRelFiles.length);
-    const codeAbs = codeRelFiles.map((rel) => path.join(resolvedDir, rel));
-    const tsIssues = runInProcessTypeCheck(resolvedDir, codeAbs, declaredDeps, allRelSet, tsPaths);
-    typeCheckRan = codeRelFiles.some((f) => /\.(?:ts|tsx)$/i.test(f));
-    for (const issue of tsIssues) pushIssue(issue);
+    // it. R2-P1-S12-M1: the program runs in MAX_CHECKED_FILES-sized
+    // chunks of .ts/.tsx files (the old code capped the WHOLE check
+    // at 80 files and silently skipped the rest) — every chunk checks
+    // the deadline first, and pushIssue dedupes diagnostics for files
+    // shared across chunks (transitively imported files appear in more
+    // than one program).
+    const tsCodeRelFiles = codeRelFiles.filter((f) => /\.(?:ts|tsx)$/i.test(f));
+    typeCheckRan = tsCodeRelFiles.length > 0;
+    for (let start = 0; start < tsCodeRelFiles.length; start += MAX_CHECKED_FILES) {
+      if (Date.now() > deadlineMs) return timedOutResult(codeRelFiles.length);
+      const chunkAbs = tsCodeRelFiles.slice(start, start + MAX_CHECKED_FILES).map((rel) => path.join(resolvedDir, rel));
+      const tsIssues = runInProcessTypeCheck(resolvedDir, chunkAbs, declaredDeps, allRelSet, tsPaths);
+      for (const issue of tsIssues) pushIssue(issue);
+    }
   } catch (err: unknown) {
     // M14: a crashed type-check used to be swallowed and the project
     // reported as cleanly verified — including the TypeScript the check
@@ -1333,7 +1601,6 @@ export async function checkProjectImportsAndTypes(
     issues,
     typeCheckRan,
     unlistedDependencies: [...unlistedDeps],
-    ...(truncated ? { truncated: true } : {}),
     ...(typeCheckError !== undefined ? { typeCheckError } : {}),
   };
   setProjectCheckCache(resolvedDir, { fingerprint, result });

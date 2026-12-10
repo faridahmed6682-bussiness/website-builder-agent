@@ -4903,7 +4903,16 @@ export async function verifyBuiltSite(
     if (execCtx.sessionId) {
       const typeGate = await runPostMergeTypeGate(sessionDir);
       if (!typeGate.ok) {
-        return { ok: false, brief: truncateFindingsAtBullet(typeGate.brief), deterministicFailure: true };
+        // R2-P1-S12-M4: a timeout (or a crash that named no actionable
+        // issue) is "no verdict", not a deterministic failure — the
+        // 3rd repair round is reserved for deterministic failures, and
+        // the model must not "fix" code for an infra timeout. Matches
+        // the final-check convention
+        // (`deterministicFailure: !finalCompile.timedOut`).
+        const noVerdict =
+          typeGate.timedOut === true ||
+          (typeGate.typeCheckError !== undefined && typeGate.issues.length === 0);
+        return { ok: false, brief: truncateFindingsAtBullet(typeGate.brief), deterministicFailure: !noVerdict };
       }
     }
     let multiPage = false;

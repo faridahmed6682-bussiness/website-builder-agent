@@ -264,10 +264,15 @@ export function escalationDecision(verifyFailures: number, maxRounds: number = M
  * the final check: a failure there is the 4th consecutive one, and the
  * decision is 'give-up' — enforced by the final check itself, which
  * dispatches no further repair and reports honestly instead. Returns
- * the give-up decision only when this failure IS the (maxRounds+1)-th
- * (verifyFailures === maxRounds); otherwise null — a 'cheap-retry' /
- * 'escalate-openrouter' decision from the final check would be a lie,
- * since no repair round follows it, so it is never logged or acted on.
+ * the give-up decision whenever the failure count has reached the
+ * give-up point (verifyFailures >= maxRounds) — i.e. this failure is
+ * the (maxRounds+1)-th or a later one. A later failure is still a
+ * give-up, not null: escalationDecision(n) returns give-up for every
+ * n > maxRounds, so exact equality with maxRounds would wrongly
+ * report "no give-up" for a 5th failure. Otherwise null — a
+ * 'cheap-retry' / 'escalate-openrouter' decision from the final check
+ * would be a lie, since no repair round follows it, so it is never
+ * logged or acted on.
  */
 export function finalCheckGiveUpDecision(verifyFailures: number, maxRounds: number = MAX_REPAIR_ROUNDS): EscalationDecision | null {
   const decision = escalationDecision(verifyFailures + 1, maxRounds);

@@ -272,6 +272,19 @@ await check('N4: finalCheckGiveUpDecision fires only at 3 prior failures (VER-M1
   assert.strictEqual(escalationDecision(4).step, 'give-up');
 });
 
+// R2-P1-S12-L5: the give-up decision holds for ANY failure count at
+// or past the give-up point — the old doc claimed exact equality with
+// maxRounds, but escalationDecision(n) returns give-up for every
+// n > maxRounds, so a 5th (or later) failure is still a give-up.
+await check('L5: finalCheckGiveUpDecision also gives up on a 5th+ failure (not only the 4th)', () => {
+  const d4 = finalCheckGiveUpDecision(4);
+  assert.ok(d4, '4 prior failures: the final-check failure is the 5th, still a give-up');
+  assert.strictEqual(d4.step, 'give-up');
+  const d5 = finalCheckGiveUpDecision(5);
+  assert.ok(d5, '5 prior failures: still a give-up, never null');
+  assert.strictEqual(d5.step, 'give-up');
+});
+
 // N4 (loop): verify fails on every check (no preview server in the
 // sandbox), so the turn burns three repair rounds and the 4th consecutive
 // failure hits the rounds cap (no 4th repair — repairRounds is 3); the
