@@ -42,7 +42,7 @@ import {
   Minimize2
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import { chatWithAI, fetchTurnStatus, fetchTurnStatusDetailed, attachToRunningTurn, KeyMetadata, type TurnStreamCallbacks } from './lib/gemini';
+import { chatWithAI, fetchTurnStatus, fetchTurnStatusDetailed, attachToRunningTurn, KeyMetadata, type TurnStatusSnapshot, type TurnStreamCallbacks } from './lib/gemini';
 import {
   StreamReattachBudget,
   TURN_RECORD_GONE_ERROR,
@@ -542,7 +542,46 @@ export default function App() {
   // through the same controller (see stopCurrentTurn).
   const chatAbortRef = useRef<AbortController | null>(null);
   const currentTurnIdRef = useRef<string | null>(null);
-  const pendingAckDraftRef = useRef<string | null>(null);
+  // R2-P1-S24-L2: the un-acked draft carries the session it was sent
+  // in — a session switch mid-send must not restore session A's prompt
+  // into session B's composer (the abort lands after the new session
+  // is already loaded). Restore sites check the session before writing
+  // it back into the input.
+  const pendingAckDraftRef = useRef<{ text: string; sessionId: string } | null>(null);
+  // R2-P1-S24-L1: a cloud pull that landed while a turn was running —
+  // the pulled copy is held here instead of being written to IndexedDB
+  // (where the running turn's save would overwrite it). finalizeTurnUI
+  // merges it with the just-finished turn at turn end.
+  const pendingCloudPullRef = useRef<ChatSession | null>(null);
+  // R2-P1-S24-L3: per-session promise chain serializing the
+  // fire-and-forget IndexedDB session writes (streamed-chunk saves vs
+  // the turn-end save). Each write opens its own connection, so
+  // without ordering a slow chunk save resolving after the finalize
+  // save left the stored session holding stale streamed text.
+  // saveSessionOrdered enqueues a read-modify-write after the previous
+  // write for that session; a failed write never blocks the chain.
+  const sessionSaveChainRef = useRef(new Map<string, Promise<void>>());
+  const saveSessionOrdered = (sessionId: string, write: () => Promise<void>): void => {
+    const prev = sessionSaveChainRef.current.get(sessionId) ?? Promise.resolve();
+    const next = prev.then(write, write).catch(() => {});
+    sessionSaveChainRef.current.set(sessionId, next);
+    void next.then(() => {
+      if (sessionSaveChainRef.current.get(sessionId) === next) sessionSaveChainRef.current.delete(sessionId);
+    });
+  };
+  // R2-P1-S24-L5: the template offline-fallback blob URL — revoked
+  // before a new one is created and on session switch / new chat, so a
+  // failed-save template apply stops leaking one live blob URL per
+  // apply for the life of the tab. (The "Open in new tab" blob at the
+  // preview header is separate — the new tab owns it, intentionally
+  // unrevoked — and never passes through this ref.)
+  const templateBlobUrlRef = useRef<string | null>(null);
+  const revokeTemplateBlobUrl = (): void => {
+    if (templateBlobUrlRef.current) {
+      URL.revokeObjectURL(templateBlobUrlRef.current);
+      templateBlobUrlRef.current = null;
+    }
+  };
   const turnAckedRef = useRef(false);
   const userStoppedRef = useRef(false);
   const detachOnlyAbortRef = useRef(false);
@@ -675,7 +714,10 @@ export default function App() {
           generatedHtml: html || undefined,
         });
         setPreviewUrl(`${window.location.origin}/projects/${latest.id}/index.html`);
-        void syncAndAttachSessionTurn(latest.id);
+        // R2-P1-S24-M1: retry the attach — one failed fetch (Render
+        // waking from sleep, transient drop) used to orphan the running
+        // turn in the UI with no way back.
+        void syncAndAttachSessionTurnWithRetry(latest.id);
       } else {
         // CLI-M6: no session yet — no preview URL (never the shared
         // /projects/index.html).
@@ -707,6 +749,17 @@ export default function App() {
           if (needsPull) {
             const full = await fetchCloudSession(meta.id);
             if (full && !cancelled) {
+              // R2-P1-S24-L1: a turn is running on this session — the
+              // running turn's per-chunk / turn-end saves would persist
+              // the stale in-memory messages over this newer cloud copy
+              // (and stamp a newer updatedAt, so a later sync would
+              // never re-pull it). Hold the pulled copy and merge it in
+              // finalizeTurnUI at turn end instead of writing it now.
+              // Other sessions are unaffected — no turn runs on them.
+              if (currentSessionIdRef.current === full.id && isSendingRef.current) {
+                pendingCloudPullRef.current = full;
+                continue;
+              }
               await saveSession(full);
               if (currentSessionIdRef.current === full.id) {
                 // Slice-24 M3: apply the pulled session IN FULL, like
@@ -1247,11 +1300,14 @@ export default function App() {
           }];
         }
         if (sessionId) {
-          getSession(sessionId).then(sess => {
+          // R2-P1-S24-L3: ordered — a slow chunk save must never land
+          // after the turn-end save and regress the stored turn.
+          saveSessionOrdered(sessionId, async () => {
+            const sess = await getSession(sessionId);
             if (sess) {
-              void saveSession({ ...sess, messages: updated, updatedAt: Date.now() });
+              await saveSession({ ...sess, messages: updated, updatedAt: Date.now() });
             }
-          }).catch(() => {});
+          });
         }
         return updated;
       });
@@ -1294,7 +1350,12 @@ export default function App() {
     if (!turnAckedRef.current && pendingAckDraftRef.current) {
       const draft = pendingAckDraftRef.current;
       pendingAckDraftRef.current = null;
-      setInput(cur => cur || draft);
+      // R2-P1-S24-L2: restore only into the session the draft was sent
+      // in — after a switch, the current composer belongs to another
+      // session and must not receive this prompt.
+      if (draft.sessionId === currentSessionIdRef.current) {
+        setInput(cur => cur || draft.text);
+      }
     }
 
     const isExhausted = isRecord(err) && err.isExhausted === true;
@@ -1493,7 +1554,11 @@ export default function App() {
       if (!turnAckedRef.current && pendingAckDraftRef.current && !userStoppedRef.current) {
         const draft = pendingAckDraftRef.current;
         pendingAckDraftRef.current = null;
-        setInput(cur => cur || draft);
+        // R2-P1-S24-L2: restore only into the session the draft was
+        // sent in (see showTurnError above).
+        if (draft.sessionId === currentSessionIdRef.current) {
+          setInput(cur => cur || draft.text);
+        }
       }
       setMessages(prev => {
         const last = prev.at(-1);
@@ -1552,6 +1617,32 @@ export default function App() {
     }
 
     showTurnError(err);
+  };
+
+  // R2-P1-S24-L1: merge a deferred cloud pull into the just-saved local
+  // history. Cloud messages first, then the local messages the cloud
+  // copy does not have (multiset dedupe by role + first-part text, so a
+  // legitimately repeated prompt survives when the cloud holds only one
+  // copy). The just-finished turn is local-only, so it always survives
+  // at the tail; nothing is dropped, only the cloud-only turns are
+  // inserted before it. A wholesale re-apply would erase the turn that
+  // just ran (the cloud copy does not contain it).
+  const mergePulledSessionMessages = (pulled: unknown, local: unknown): ChatMessage[] => {
+    const pulledMsgs = toChatMessages(pulled);
+    const localMsgs = toChatMessages(local);
+    const remaining = new Map<string, number>();
+    for (const m of pulledMsgs) {
+      const key = `${m.role}:${m.parts[0]?.text ?? ''}`;
+      remaining.set(key, (remaining.get(key) ?? 0) + 1);
+    }
+    const extra: ChatMessage[] = [];
+    for (const m of localMsgs) {
+      const key = `${m.role}:${m.parts[0]?.text ?? ''}`;
+      const count = remaining.get(key) ?? 0;
+      if (count > 0) remaining.set(key, count - 1);
+      else extra.push(m);
+    }
+    return [...pulledMsgs, ...extra];
   };
 
   // Slice C (2026-12-10) — the finalize-before-reattach race
@@ -1648,9 +1739,12 @@ export default function App() {
         if (extractedHtml) {
           setCurrentSessionHtml(extractedHtml);
         }
-        getSession(sessionId).then(sess => {
+        // R2-P1-S24-L3: ordered — the turn-end save runs after every
+        // in-flight chunk save for this session.
+        saveSessionOrdered(sessionId, async () => {
+          const sess = await getSession(sessionId);
           if (sess) {
-            void saveSession({
+            await saveSession({
               ...sess,
               messages: finalMsgs,
               generatedHtml: extractedHtml || sess.generatedHtml,
@@ -1662,14 +1756,68 @@ export default function App() {
               updatedAt: Date.now(),
             });
           }
-        }).catch(() => {});
+        });
+        // R2-P1-S24-L1: a cloud pull deferred mid-turn applies now that
+        // the turn has settled — enqueued in the same updater, AFTER
+        // the turn-end save above, so the merge reads the just-saved
+        // local history (enqueuing it outside the updater could jump
+        // ahead of this save: updaters run at re-render, after this
+        // function returns).
+        const deferredPull = pendingCloudPullRef.current;
+        if (deferredPull && deferredPull.id === sessionId) {
+          pendingCloudPullRef.current = null;
+          saveSessionOrdered(sessionId, async () => {
+            const sess = await getSession(sessionId);
+            if (!sess) return;
+            const merged = mergePulledSessionMessages(deferredPull.messages, sess.messages);
+            if (merged.length === sess.messages.length) return;
+            await saveSession({
+              ...sess,
+              messages: merged,
+              updatedAt: Math.max(sess.updatedAt || 0, deferredPull.updatedAt || 0),
+            });
+            // Re-apply the merged history to the UI. The just-finished
+            // turn is the tail of `merged`, so its bubble / steps stay
+            // exactly as finalize left them.
+            setMessages(toChatMessages(merged));
+          });
+        }
         return finalMsgs;
       });
     }
   };
 
-  async function syncAndAttachSessionTurn(sessionId: string, expectedSelectSeq?: number): Promise<void> {
-    const snapshot = await fetchTurnStatus(sessionId);
+  // R2-P1-S24-M1: reload-time / select-time re-attach with retry. The
+  // initial load and handleSelectSession used to fire one fetchTurnStatus
+  // and give up on a null — Render waking from sleep or a transient drop
+  // orphaned the running turn in the UI, and kickTurnSync could never
+  // revive it (it exited when currentTurnIdRef was null). Retry while the
+  // server is UNREACHABLE only: fetchTurnStatusDetailed distinguishes
+  // that from "reachable, no record" (no turn to attach — stop at once).
+  // Capped backoff via turnStatusPollDelayMs; a session switch, a live
+  // stream taking over, or a settled turn ends the loop. The fetched
+  // snapshot is passed through so the attach never re-fetches a null
+  // after a good read.
+  const syncAndAttachSessionTurnWithRetry = async (sessionId: string, expectedSelectSeq?: number): Promise<void> => {
+    const maxAttempts = 5;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (sessionId !== currentSessionIdRef.current) return;
+      if (expectedSelectSeq !== undefined && expectedSelectSeq !== sessionSelectSeqRef.current) return;
+      if (isSendingRef.current) return;
+      if (turnSettledRef.current !== null) return;
+      const { snapshot, reachable } = await fetchTurnStatusDetailed(sessionId);
+      if (snapshot) {
+        await syncAndAttachSessionTurn(sessionId, expectedSelectSeq, snapshot);
+        return;
+      }
+      if (reachable) return;
+      if (attempt === maxAttempts) return;
+      await new Promise<void>((resolve) => { setTimeout(resolve, turnStatusPollDelayMs(attempt)); });
+    }
+  };
+
+  async function syncAndAttachSessionTurn(sessionId: string, expectedSelectSeq?: number, prefetchedSnapshot?: TurnStatusSnapshot | null): Promise<void> {
+    const snapshot = prefetchedSnapshot ?? await fetchTurnStatus(sessionId);
     if (!snapshot) return;
     if (expectedSelectSeq !== undefined && expectedSelectSeq !== sessionSelectSeqRef.current) return;
     if (currentSessionIdRef.current && currentSessionIdRef.current !== sessionId) return;
@@ -1778,9 +1926,12 @@ export default function App() {
         if (sessionId === currentSessionIdRef.current) {
           const extractedHtml = extractHtmlFromChatMessages(updated);
           if (extractedHtml) setCurrentSessionHtml(extractedHtml);
-          getSession(sessionId).then(sess => {
+          // R2-P1-S24-L3: ordered — a slow chunk save from the detached
+          // stream must never land after this settle save.
+          saveSessionOrdered(sessionId, async () => {
+            const sess = await getSession(sessionId);
             if (sess) {
-              void saveSession({
+              await saveSession({
                 ...sess,
                 messages: updated,
                 generatedHtml: extractedHtml || sess.generatedHtml,
@@ -1790,7 +1941,7 @@ export default function App() {
                 updatedAt: Date.now(),
               });
             }
-          }).catch(() => {});
+          });
         }
         return updated;
       });
@@ -1948,7 +2099,11 @@ export default function App() {
     if (isSendingRef.current) return;
     if (turnSettledRef.current !== null) return;
     if (reattachPendingRef.current || statusPollActiveRef.current) return;
-    if (!currentTurnIdRef.current) return;
+    // R2-P1-S24-M1: no known-turn-id guard — after a reload whose first
+    // attach failed, currentTurnIdRef is null even though a turn may be
+    // running server-side; the kick is the backstop that re-attaches it.
+    // syncAndAttachSessionTurn no-ops when the server reports no turn,
+    // so an idle kick costs one status fetch.
     void syncAndAttachSessionTurn(sid);
   };
 
@@ -1994,7 +2149,7 @@ export default function App() {
     detachOnlyAbortRef.current = false;
     currentTurnIdRef.current = null;
     // Keep the prompt persisted in localStorage until the server acknowledges with turn_started.
-    pendingAckDraftRef.current = textToSend;
+    // (The un-acked draft ref is set below, once the session id is known.)
     try {
       localStorage.setItem(UNSENT_DRAFT_KEY, textToSend);
     } catch {
@@ -2042,7 +2197,9 @@ export default function App() {
     setModifiedFiles([]);
 
     // Determine or create session in IndexedDB
-    let sessionId = currentSessionId;
+    // R2-P1-S24-L7: read the ref, not the render-closure state — the
+    // file's own convention (see the comment at currentSessionIdRef).
+    let sessionId = currentSessionIdRef.current;
     if (!sessionId) {
       sessionId = newSessionId();
       const title = generateSessionTitle(textToSend);
@@ -2071,6 +2228,12 @@ export default function App() {
         }
       }).catch(() => {});
     }
+
+    // R2-P1-S24-L2: the un-acked draft is set here — not at the top of
+    // this function — because the session id is only known after the
+    // block above (a first turn creates one), and the restore sites
+    // need the draft's own session id.
+    pendingAckDraftRef.current = { text: textToSend, sessionId };
 
     const callbacks = createTurnStreamHandlers(sessionId);
 
@@ -2200,11 +2363,22 @@ export default function App() {
   const handleUseTemplate = async (template: StaticTemplate) => {
     // Also blocked while a background job runs: applying a template
     // writes files, and a running job may be writing the same project.
-    if (isLoading || isApplyingTemplate || runningJobRef.current) return;
+    // R2-P1-S24-M2: the job case used to return silently while the
+    // button looked enabled — surface a visible error instead, like
+    // handleStartRepoWork does for repo work. (isLoading /
+    // isApplyingTemplate are already covered by the button's disabled
+    // state.)
+    if (isLoading || isApplyingTemplate) return;
+    if (runningJobRef.current) {
+      setError('ব্যাকগ্রাউন্ড জব চলছে — শেষ হলে আবার টেমপ্লেট ব্যবহার করুন। (A background job is running — try the template again when it finishes.)');
+      return;
+    }
     setIsApplyingTemplate(true);
     setError(null);
 
-    let sessionId = currentSessionId;
+    // R2-P1-S24-L7: read the ref, not the render-closure state (same
+    // latent stale-closure read handleSend had).
+    let sessionId = currentSessionIdRef.current;
     if (!sessionId) {
       sessionId = newSessionId();
       setCurrentSessionId(sessionId);
@@ -2262,7 +2436,11 @@ export default function App() {
       // Local-only fallback: same template, same preview — just not on disk.
       try {
         const blob = new Blob([template.html], { type: 'text/html;charset=utf-8' });
+        // R2-P1-S24-L5: revoke the previous fallback URL first — the old
+        // code leaked one live blob URL per failed-save apply.
+        revokeTemplateBlobUrl();
         previewTarget = URL.createObjectURL(blob);
+        templateBlobUrlRef.current = previewTarget;
       } catch {
         previewTarget = `${window.location.origin}/${targetPath}`;
       }
@@ -2376,6 +2554,9 @@ export default function App() {
     setCurrentSessionTitle('New Canvas');
     setCurrentSessionHtml(null);
     setCachedBuild(null);
+    // R2-P1-S24-L5: a template fallback blob URL from the old chat must
+    // not outlive the chat.
+    revokeTemplateBlobUrl();
     setPreviewUrl('');
     setMessages([]);
     setError(null);
@@ -2409,6 +2590,9 @@ export default function App() {
     }
     reattachPendingRef.current = false;
     turnSettledRef.current = null;
+    // R2-P1-S24-L5: the previous session's template fallback blob URL
+    // must not outlive the switch.
+    revokeTemplateBlobUrl();
     if (id !== currentSessionId) {
       // Detach our SSE listener cleanly without cancelling the server turn;
       // returning to that session re-attaches live progress automatically.
@@ -2488,7 +2672,8 @@ export default function App() {
         setLastUsage(null);
         setTeamStatuses([]);
         setAttachedImage(null);
-        void syncAndAttachSessionTurn(session.id, selectSeq);
+        // R2-P1-S24-M1: retry the attach (see the initial load).
+        void syncAndAttachSessionTurnWithRetry(session.id, selectSeq);
       }
     } catch (err) {
       console.warn("Failed to switch session:", err);
@@ -3003,7 +3188,12 @@ export default function App() {
                   <button
                     key={idx}
                     onClick={() => void handleSend(item.prompt)}
-                    className="p-4 rounded-2xl bg-slate-900/60 hover:bg-slate-900 border border-slate-800 hover:border-indigo-500/50 text-left transition-all group shadow-lg flex flex-col justify-between cursor-pointer"
+                    // R2-P1-S24-M2: while work runs, handleSend silently
+                    // drops a string prompt — disable the button so the
+                    // click reads as "not now" instead of "broken".
+                    disabled={isWorkRunning}
+                    title={isWorkRunning ? 'কাজ চলছে — শেষ হলে আবার চেষ্টা করুন। (Work is running — try again when it finishes.)' : undefined}
+                    className="p-4 rounded-2xl bg-slate-900/60 hover:bg-slate-900 border border-slate-800 hover:border-indigo-500/50 text-left transition-all group shadow-lg flex flex-col justify-between cursor-pointer disabled:opacity-50 disabled:cursor-wait"
                   >
                     <div>
                       <div className="flex items-center justify-between mb-3">
@@ -3045,7 +3235,10 @@ export default function App() {
                     <button
                       key={item.id}
                       onClick={() => void handleUseTemplate(item)}
-                      disabled={isLoading || isApplyingTemplate}
+                      // R2-P1-S24-M2: also disabled while a background job
+                      // runs — the guard below surfaces the reason when
+                      // the apply is attempted anyway.
+                      disabled={isLoading || isApplyingTemplate || runningJob !== null}
                       className="p-4 rounded-2xl bg-slate-900/60 hover:bg-slate-900 border border-slate-800 hover:border-emerald-500/50 text-left transition-all group shadow-lg flex flex-col justify-between cursor-pointer disabled:opacity-50 disabled:cursor-wait"
                     >
                       <div>
@@ -3157,14 +3350,9 @@ export default function App() {
               </div>
             </div>
           ))}
-          {/* Error Message */}
-          {error && (
-            <div className="max-w-4xl mx-auto w-full px-4 py-3 bg-red-500/10 border border-red-500/20 rounded-xl flex items-center gap-3 text-red-400 text-sm animate-shake">
-              <X className="w-4 h-4" />
-              <span>{error}</span>
-            </div>
-          )}
-
+          {/* R2-P1-S24-L4: the in-scroll error copy is removed — the
+              pinned banner above the input (below) renders the same
+              error and stays visible while scrolling. */}
           {isLoading && (
             <div className="flex gap-4 max-w-4xl mx-auto w-full">
               <div className="w-8 h-8 rounded-lg bg-indigo-600 flex items-center justify-center animate-pulse flex-shrink-0">
@@ -3507,15 +3695,19 @@ export default function App() {
                     loading, so a running job had no stop at all here. */}
                 <button
                   onClick={() => void handleSend()}
-                  disabled={(!isWorkRunning && !liveCallActive && !input.trim()) || cooldown > 0}
+                  // R2-P1-S24-L6: the cooldown must not disable the Stop
+                  // state — a rate-limit error can land while a
+                  // background job is still running, and this button is
+                  // that job's Stop button in the fallback view.
+                  disabled={(!isWorkRunning && !liveCallActive && !input.trim()) || (cooldown > 0 && !isWorkRunning && !liveCallActive)}
                   className="p-2.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 disabled:hover:bg-indigo-600 rounded-xl transition-all shadow-lg shadow-indigo-600/20 flex items-center justify-center min-w-[44px]"
                   title={liveCallActive ? "End live call" : isWorkRunning ? "Stop" : "Send"}
                   aria-label={liveCallActive ? "End live call" : isWorkRunning ? "Stop" : "Send"}
                 >
-                  {cooldown > 0 ? (
-                    <span className="text-xs font-bold text-white">{cooldown}s</span>
-                  ) : isWorkRunning || liveCallActive ? (
+                  {isWorkRunning || liveCallActive ? (
                     <Square className="w-5 h-5 text-white fill-current" />
+                  ) : cooldown > 0 ? (
+                    <span className="text-xs font-bold text-white">{cooldown}s</span>
                   ) : (
                     <Send className="w-5 h-5 text-white" />
                   )}
