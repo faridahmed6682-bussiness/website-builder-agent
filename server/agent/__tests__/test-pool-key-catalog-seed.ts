@@ -164,8 +164,15 @@ async function main(): Promise<void> {
         serverText.includes('storeFirebaseIdentity(pairingId, profile)'),
         'sign-in must store the verified identity under the minted pairing, not the legacy null-pairing slot',
       );
+      // Merge fix (audit triage): slice 07 reformatted the guard
+      // one-liner into a braced block (+ flushPairingRegistryToCloud);
+      // guard semantics unchanged. Assert the braced form: the guard
+      // line, with registerPairing(pairingId); following inside it.
+      const guardAt = serverText.indexOf("if (getOwnerPairingIds().length > 0 || identity.role === 'admin') {");
+      assert.ok(guardAt !== -1, 'owner-claim guard must be present in its braced form');
+      const registerAt = serverText.indexOf('registerPairing(pairingId);', guardAt);
       assert.ok(
-        serverText.includes("if (getOwnerPairingIds().length > 0 || identity.role === 'admin') registerPairing(pairingId);"),
+        registerAt !== -1 && registerAt < guardAt + 300,
         'registration must be guarded: only when an owner already exists or the verified identity is an admin, so a non-admin first sign-in can never claim owner powers',
       );
       assert.ok(
