@@ -158,6 +158,92 @@ const latestTurnBySession = new Map<string, ActiveTurn>();
 const recentFinalizedBySession = new Map<string, PersistedTurnRecord>();
 const writeQueues = new Map<string, Promise<void>>();
 
+// ---------------------------------------------------------------------------
+// Durable turn-checkpoint store (Slice B — background execution,
+// diagnosis §8.2).
+//
+// The disk file under data/turn-checkpoints/ is the LOCAL CACHE: it is
+// gitignored and Render's disk is ephemeral, so a redeploy wipes it and
+// a re-attaching client finds nothing. The durable store — one
+// Firestore document per session, installed by durableTurnStore.ts via
+// setDurableTurnStore() at boot — is the AUTHORITY a re-attaching
+// client reads after a restart/redeploy. Same record, same updatedAt
+// stamp, same debounced/immediate cadence as the disk write (the
+// 400 ms scheduleTurnSave debounce; no write on SSE pings — pings
+// never call emitTurnEvent), so the cloud sees exactly the writes the
+// disk already saw, and no new write volume.
+//
+// The store is injected, not imported: turnState must stay free of the
+// Firestore/Admin-SDK import graph (durableRegistries.ts pulls in
+// browserWorker), exactly like the registry mirrors (CloudMirror<T> in
+// cloudMirror.ts — transport-agnostic so tests inject an in-memory
+// fake). With no store installed (local dev, no service-account JSON /
+// uid) every function below behaves exactly as before: disk-only.
+// A store that throws is treated as absent for that call — a Firestore
+// outage degrades to the disk cache instead of failing the turn.
+//
+// Merge rule (same as cloudMirror.ts): the cloud record wins when it
+// is at least as new as the disk record (updatedAtMs >= disk); the
+// disk wins ONLY when strictly newer — i.e. it holds a save the cloud
+// never saw (a failed cloud write) — and is then pushed UP to the
+// cloud at once. A stale record never silently overrides a newer one.
+// ---------------------------------------------------------------------------
+export interface DurableTurnStore {
+  /** The cloud record for a session, or null when none exists / the
+   * cloud is unavailable / the stored shape fails validation. Never
+   * throws. */
+  load(sessionId: string): Promise<{ updatedAtMs: number; data: PersistedTurnRecord } | null>;
+  /** Persist a session's record with its write time. Never throws. */
+  save(sessionId: string, data: PersistedTurnRecord, updatedAtMs: number): Promise<void>;
+  /** Delete a session's cloud record. Never throws. */
+  delete(sessionId: string): Promise<void>;
+  /** Every stored turn record (used by boot resume to find
+   * interrupted turns after a redeploy wiped the disk). Never throws;
+   * an empty list on failure. */
+  list(): Promise<Array<{ sessionId: string; updatedAtMs: number; data: PersistedTurnRecord }>>;
+}
+
+let durableTurnStore: DurableTurnStore | null = null;
+
+/** Install the durable store (called once at boot by
+ * initDurableTurnStore(); tests inject an in-memory fake). */
+export function setDurableTurnStore(store: DurableTurnStore | null): void {
+  durableTurnStore = store;
+}
+
+export function getDurableTurnStore(): DurableTurnStore | null {
+  return durableTurnStore;
+}
+
+// Per-session ordered queue for cloud writes, mirroring
+// enqueueDiskWrite: a later save for a session can never land
+// underneath an earlier one, and a delete queued after pending saves
+// cannot be undone by a save that was already in flight.
+const cloudWriteQueues = new Map<string, Promise<void>>();
+
+function enqueueCloudSave(sessionId: string, fn: () => Promise<void>): Promise<void> {
+  const safeId = sanitizeCheckpointSessionId(sessionId);
+  const prev = cloudWriteQueues.get(safeId) ?? Promise.resolve();
+  const next = prev.then(fn, fn).finally(() => {
+    if (cloudWriteQueues.get(safeId) === next) {
+      cloudWriteQueues.delete(safeId);
+    }
+  });
+  cloudWriteQueues.set(safeId, next);
+  return next;
+}
+
+/** Age source for a record: updatedAt, falling back to startedAt for
+ * records written before updatedAt existed. Non-finite when both are
+ * missing — callers treat that as infinitely old (fail closed). */
+function recordLastAliveMs(record: Pick<PersistedTurnRecord, 'updatedAt' | 'startedAt'>): number {
+  const updatedAt = typeof record.updatedAt === 'number' ? record.updatedAt : NaN;
+  const startedAt = typeof record.startedAt === 'number' ? record.startedAt : NaN;
+  if (Number.isFinite(updatedAt)) return updatedAt;
+  if (Number.isFinite(startedAt)) return startedAt;
+  return Number.NEGATIVE_INFINITY;
+}
+
 // 2026-12-06 (plan §5 step 3): sessions whose interrupted turn is
 // currently being resumed by resumeInterruptedChatTurns() at boot. A
 // checkpoint for one of these must NOT be marked interrupted on serve —
@@ -281,6 +367,21 @@ function enqueueDiskWrite(sessionId: string, fn: () => Promise<void>): Promise<v
   return next;
 }
 
+/** Atomic disk write of one already-sanitized record (tmp + rename).
+ * The disk half of saveTurnCheckpoint, and the cache refresh when a
+ * load finds the cloud record newer. Never triggers a cloud write. */
+async function writeTurnCheckpointToDisk(
+  safeSession: string,
+  sanitized: PersistedTurnRecord,
+): Promise<void> {
+  const target = resolveCheckpointPath(safeSession);
+  const dir = path.dirname(target);
+  await fs.mkdir(dir, { recursive: true });
+  const tmpPath = `${target}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  await fs.writeFile(tmpPath, JSON.stringify(sanitized, null, 2), 'utf-8');
+  await fs.rename(tmpPath, target);
+}
+
 export async function saveTurnCheckpoint(record: PersistedTurnRecord): Promise<void> {
   const safeSession = sanitizeCheckpointSessionId(record.sessionId);
   const sanitized = sanitizeRecordForDisk({
@@ -288,18 +389,24 @@ export async function saveTurnCheckpoint(record: PersistedTurnRecord): Promise<v
     updatedAt: Date.now(),
   });
   await enqueueDiskWrite(safeSession, async () => {
-    const target = resolveCheckpointPath(safeSession);
-    const dir = path.dirname(target);
-    await fs.mkdir(dir, { recursive: true });
-    const tmpPath = `${target}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
-    await fs.writeFile(tmpPath, JSON.stringify(sanitized, null, 2), 'utf-8');
-    await fs.rename(tmpPath, target);
+    await writeTurnCheckpointToDisk(safeSession, sanitized);
   }).catch((err) => {
     console.warn(`[turnState] Failed to persist checkpoint for ${safeSession}:`, err);
   });
+  // Durable mirror: the same sanitized record, same updatedAt stamp,
+  // written to the Firestore store when one is installed. Best-effort
+  // and per-session ordered — a failed cloud write leaves the disk
+  // cache as the fallback, and the next load adopts the newer disk
+  // record back up to the cloud.
+  const store = durableTurnStore;
+  if (store) {
+    await enqueueCloudSave(safeSession, () => store.save(safeSession, sanitized, sanitized.updatedAt)).catch(() => {
+      // Swallowed: the disk cache still holds the snapshot.
+    });
+  }
 }
 
-export async function loadTurnCheckpoint(sessionId: string): Promise<PersistedTurnRecord | null> {
+async function loadTurnCheckpointFromDisk(sessionId: string): Promise<PersistedTurnRecord | null> {
   if (!sessionId) return null;
   try {
     const target = resolveCheckpointPath(sessionId);
@@ -312,6 +419,48 @@ export async function loadTurnCheckpoint(sessionId: string): Promise<PersistedTu
   } catch {
     return null;
   }
+}
+
+/**
+ * Load a turn record: the durable store is the authority when one is
+ * installed, the disk file the local cache. Cloud wins on a tie (a
+ * normal save writes disk and cloud with one stamp, so a tie is the
+ * in-sync case); a strictly newer disk record is adopted UP to the
+ * cloud. With no store installed this is exactly the old disk-only
+ * load. Never throws.
+ */
+export async function loadTurnCheckpoint(sessionId: string): Promise<PersistedTurnRecord | null> {
+  if (!sessionId) return null;
+  const disk = await loadTurnCheckpointFromDisk(sessionId);
+  const store = durableTurnStore;
+  if (!store) return disk;
+  let cloud: { updatedAtMs: number; data: PersistedTurnRecord } | null = null;
+  try {
+    cloud = await store.load(sanitizeCheckpointSessionId(sessionId));
+  } catch {
+    cloud = null;
+  }
+  if (!cloud) return disk;
+  const diskMs = disk ? recordLastAliveMs(disk) : Number.NEGATIVE_INFINITY;
+  if (disk === null || cloud.updatedAtMs >= diskMs) {
+    // Refresh the disk cache so a later cloud outage still serves
+    // this record — a plain disk write, never a cloud write.
+    if (disk === null || cloud.updatedAtMs > diskMs) {
+      const safeSession = sanitizeCheckpointSessionId(sessionId);
+      await enqueueDiskWrite(safeSession, () =>
+        writeTurnCheckpointToDisk(safeSession, sanitizeRecordForDisk(cloud.data)),
+      ).catch(() => {});
+    }
+    return cloud.data;
+  }
+  // Disk strictly newer: a cloud write failed earlier. Adopt it up.
+  const safeSession = sanitizeCheckpointSessionId(sessionId);
+  const diskRecord = disk;
+  void enqueueCloudSave(
+    safeSession,
+    () => store.save(safeSession, sanitizeRecordForDisk(diskRecord), diskRecord.updatedAt),
+  ).catch(() => {});
+  return disk;
 }
 
 /**
@@ -397,7 +546,7 @@ export async function markStaleInterruptedCheckpoint(
   });
 }
 
-export async function listInterruptedTurnCheckpoints(maxAgeMs: number = MAX_BOOT_RESUME_AGE_MS): Promise<PersistedTurnRecord[]> {
+async function listInterruptedTurnCheckpointsFromDisk(maxAgeMs: number): Promise<PersistedTurnRecord[]> {
   const dir = getCheckpointsDir();
   try {
     const files = await fs.readdir(dir);
@@ -438,6 +587,44 @@ export async function listInterruptedTurnCheckpoints(maxAgeMs: number = MAX_BOOT
   } catch {
     return [];
   }
+}
+
+/**
+ * Interrupted (`running`) checkpoints for boot resume — disk AND the
+ * durable store merged by session, newer record winning (cloud on a
+ * tie). Without the cloud half a redeploy wipes the only resume
+ * record, so boot resume could never fire after a deploy; with it, a
+ * turn interrupted by a restart/redeploy is visible to
+ * resumeInterruptedChatTurns exactly as if the disk had survived.
+ * The staleness bound applies to both halves identically.
+ */
+export async function listInterruptedTurnCheckpoints(maxAgeMs: number = MAX_BOOT_RESUME_AGE_MS): Promise<PersistedTurnRecord[]> {
+  const disk = await listInterruptedTurnCheckpointsFromDisk(maxAgeMs);
+  const store = durableTurnStore;
+  if (!store) return disk;
+  let cloud: Array<{ sessionId: string; updatedAtMs: number; data: PersistedTurnRecord }> = [];
+  try {
+    cloud = await store.list();
+  } catch {
+    cloud = [];
+  }
+  if (cloud.length === 0) return disk;
+  const bySession = new Map<string, PersistedTurnRecord>();
+  for (const rec of disk) {
+    bySession.set(sanitizeCheckpointSessionId(rec.sessionId), rec);
+  }
+  for (const entry of cloud) {
+    const data = entry.data;
+    if (!data || data.status !== 'running') continue;
+    const lastAliveMs = recordLastAliveMs(data);
+    if (!Number.isFinite(lastAliveMs) || Date.now() - lastAliveMs > maxAgeMs) continue;
+    const key = sanitizeCheckpointSessionId(data.sessionId);
+    const prev = bySession.get(key);
+    if (!prev || entry.updatedAtMs >= recordLastAliveMs(prev)) {
+      bySession.set(key, data);
+    }
+  }
+  return [...bySession.values()].sort((a, b) => a.startedAt - b.startedAt);
 }
 
 /**
@@ -499,6 +686,17 @@ export async function deleteTurnCheckpoint(sessionId: string): Promise<void> {
       // ignore ENOENT
     }
   });
+  // Delete the durable copy too, through the per-session ordered
+  // queue so it cannot lose to a save that was already in flight.
+  // Best-effort: a failed cloud delete leaves a stale doc that the
+  // next boot prune removes; it can only surface on a load if the
+  // disk copy is also gone, and then only as the last-saved record.
+  const store = durableTurnStore;
+  if (store) {
+    await enqueueCloudSave(safe, () => store.delete(safe)).catch(() => {
+      console.warn(`[turnState] Failed to delete durable checkpoint for ${safe}; boot prune will retry.`);
+    });
+  }
 }
 
 export function createActiveTurn(params: {

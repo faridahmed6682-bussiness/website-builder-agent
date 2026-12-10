@@ -108,6 +108,7 @@ import {
 } from './server/agent/turnState.ts';
 import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, getLiveSnapshot, getLiveHistory, setLiveSessionPaused, isPoolFullError, isLiveTabCapError, isWorkerSessionGoneError, isWorkerPausedError, isDownloadNotFoundError, canAccessLiveSession, canAccessCookieStore, claimCookieStoreOwner, tryClaimCookieStoreOwner, releaseCookieStoreOwner, sealCookieStoreIfOccupied, getCookieStoreOwner, ensureCookieStoreClaimsReady, flushCookieStoreClaimsToCloud, ensureLiveSessionOwnersReady, readoptLiveSessions, validateLiveSessionCookies, waitForWorkerReady, pingWorker, isWorkerConfigured, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies, getSiteCookiesStatus, importSiteCookies, clearSiteCookies, getLiveSessionCookies, setLiveSessionCookies, liveFindText, liveClearFind, livePageText, uploadLiveFile, listLiveDownloads, getLiveDownload, listLivePopups, adoptLiveSession, listLivePermissions, decideLivePermission, liveReaderText, liveSetViewport, livePagePdf, liveSetAdBlock, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, MAX_LIVE_UPLOAD_BYTES, validateLiveAction, validateLiveInput, clientSafeErrorMessage } from './server/agent/browserWorker.ts';
 import { initDurableRegistries } from './server/agent/durableRegistries.ts';
+import { initDurableTurnStore, pruneDurableTurnCheckpoints } from './server/agent/durableTurnStore.ts';
 import { translateLivePage, normalizeTranslateLang } from './server/agent/liveTranslate.ts';
 import { registerLiveTabs } from './server/agent/liveKeepAlive.ts';
 import { searchWeb } from './server/agent/webSearch.ts';
@@ -6215,6 +6216,16 @@ service cloud.firestore {
   // file fallback for this boot, and the cookie routes / live routes
   // retry the hydrate lazily on first touch.
   await initDurableRegistries();
+
+  // Slice B: install the Firestore mirror for turn checkpoints, so a
+  // re-attaching client finds a running/finished turn after a
+  // restart/redeploy (disk data/ is ephemeral). Never throws; without
+  // cloud configured the disk checkpoint stays the only copy.
+  initDurableTurnStore();
+  // Best-effort prune of old terminal turn docs (7 d default) so the
+  // serverState collection does not grow one doc per session forever.
+  // Running turns and fresh terminal turns are never touched.
+  void pruneDurableTurnCheckpoints().catch(() => {});
 
   // D9: log memory at boot so an OOM on Render free (512 MB) can be
   // diagnosed from the log (NODE_OPTIONS caps old-space at 256 MB).
