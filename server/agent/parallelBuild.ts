@@ -1571,7 +1571,7 @@ export async function runParallelCoders(opts: {
     // runParallelCoders caller still gets sequential waves of 1 rather
     // than a launch of 0 or an unbounded wait for headroom.
     const waveSize = Math.max(1, memoryAwareCoderCap(opts.coderEngine));
-    logMemoryUsage(`parallel-build session=${opts.sessionId} spawning ${String(n)} coders in waves of ${String(waveSize)}: ${parts.map((p) => p.title).join(' | ')} ${heapLimitSummary()}`);
+    logMemoryUsage(`parallel-build session=${opts.sessionId} spawning ${String(n)} coders: waves of ${String(waveSize)}, ${parts.map((p) => p.title).join(' | ')} ${heapLimitSummary()}`);
 
     // Snapshot previous index.html and prepare merge helpers BEFORE Pass 1 so
     // disjoint coders can merge and update UI immediately as each finishes.

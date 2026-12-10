@@ -408,20 +408,22 @@ function recordByteSize(record: PersistedTurnRecord): number {
  * retained in recentFinalizedBySession (and written to disk/cloud).
  * Trims oldest-first so the record stays useful — newest steps, the
  * terminal event and the file lists survive:
- *   1. per-step tool `output` is dropped (up to 2 KB per step, and a
- *      re-attach/resume never needs it after the turn ends);
- *   2. only the last MAX_FINALIZED_ACTION_STEPS steps are kept;
- *   3. oldest steps are dropped down to MIN_FINALIZED_ACTION_STEPS;
- *   4. oldest activity logs are dropped;
- *   5. last resort: halve the big free-text fields, then drop tail
- *      messages. The terminal event itself is never dropped.
+ *   1. only the last MAX_FINALIZED_ACTION_STEPS steps are kept;
+ *   2. oldest steps are dropped down to MIN_FINALIZED_ACTION_STEPS;
+ *   3. oldest activity logs are dropped;
+ *   4. halve the big free-text fields, then drop tail messages;
+ *   5. ONLY if still over budget: per-step tool `output` is dropped
+ *      (up to 2 KB per step). Outputs are NOT dropped unconditionally:
+ *      a resumed turn's checkpoint record is exactly what a re-attach
+ *      reads, and it needs the compile step's output (e.g. the TS2322
+ *      error text / "Build succeeded") to report a real verdict;
+ *   6. absolute last resort: oldest steps are dropped below
+ *      MIN_FINALIZED_ACTION_STEPS, newest survives. The terminal
+ *      event itself is never dropped.
  * Mutates and returns the passed (already sanitized, freshly built)
  * record; idempotent on an already-budgeted record.
  */
 function enforceFinalizedRecordBudget(record: PersistedTurnRecord): PersistedTurnRecord {
-  for (const s of record.actionSteps) {
-    if (s.output !== undefined) delete s.output;
-  }
   if (record.actionSteps.length > MAX_FINALIZED_ACTION_STEPS) {
     record.actionSteps = record.actionSteps.slice(-MAX_FINALIZED_ACTION_STEPS);
   }
@@ -455,6 +457,19 @@ function enforceFinalizedRecordBudget(record: PersistedTurnRecord): PersistedTur
       continue;
     }
     break;
+  }
+  if (recordByteSize(record) <= MAX_FINALIZED_RECORD_BYTES) return record;
+  // Step 5 above: outputs go only now — the record is still over
+  // budget after every other trim, so keeping them would break the
+  // 256 KB cap on the retained/persisted record.
+  for (const s of record.actionSteps) {
+    if (s.output !== undefined) delete s.output;
+  }
+  if (recordByteSize(record) <= MAX_FINALIZED_RECORD_BYTES) return record;
+  // Step 6: absolute last resort — drop oldest steps below the floor,
+  // newest survives (a single step without output is far under budget).
+  while (record.actionSteps.length > 1 && recordByteSize(record) > MAX_FINALIZED_RECORD_BYTES) {
+    record.actionSteps.splice(0, 1);
   }
   return record;
 }
@@ -1452,8 +1467,9 @@ export async function finalizeActiveTurn(
 
   // S4: enforce the per-record byte budget on the retained (and
   // persisted) terminal record — oldest steps/logs first, outputs
-  // dropped, last ~50 steps kept. The same trimmed record is written
-  // to disk/cloud, so the map and the checkpoint stay identical.
+  // dropped ONLY if still over budget after the other trims, last
+  // ~50 steps kept. The same trimmed record is written to disk/cloud,
+  // so the map and the checkpoint stay identical.
   const sanitized = enforceFinalizedRecordBudget(sanitizeRecordForDisk(rec));
   const safeSession = sanitizeCheckpointSessionId(rec.sessionId);
   recentFinalizedBySession.set(safeSession, sanitized);
