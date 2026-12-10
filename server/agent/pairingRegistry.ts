@@ -92,6 +92,11 @@ let registryWriteSeq = 0;
  * ensure*Ready return "ready" for a full minute without having
  * ensured anything. */
 const REGISTRY_HYDRATE_RETRY_MS = 5_000;
+/** R2-P1-S07-M2: bound on awaiting the in-flight hydrate in
+ * ensurePairingRegistryReady — same 10 s shape as the flush race, so
+ * a hung Firestore load stalls a first-touch request for at most
+ * this long instead of indefinitely. */
+const REGISTRY_HYDRATE_TIMEOUT_MS = 10_000;
 
 /** Install the cloud mirror (production: initDurableRegistries at
  * boot; tests: an in-memory fake). Pass null for explicit no-cloud. */
@@ -208,7 +213,15 @@ async function runPairingRegistryHydrate(): Promise<{ settled: boolean; fromClou
     // Local writes landed while the cloud read was in flight: never
     // overwrite them with the stale whole-document snapshot. Merge
     // cloud-only ids into the live cache (the file already holds the
-    // local writes) and push the merged state up, best-effort.
+    // local writes). The merged state is deliberately NOT pushed up
+    // from inside the hydrate (R2-P1-S07-L3, same B1 rule as
+    // session-owners): the push would rest on a cloud read that began
+    // before the write, is whole-document last-write-wins, and would
+    // stamp a fresh updatedAtMs — clobbering a cloud write that landed
+    // between the load and the push (a second instance, a deploy
+    // overlap). The adopted cloud-only ids already exist in the cloud,
+    // and local writes reach the cloud through their own gated
+    // save path, so nothing is lost by not pushing here.
     const live = loadRegistry();
     if (cloud) {
       let added = false;
@@ -225,7 +238,6 @@ async function runPairingRegistryHydrate(): Promise<{ settled: boolean; fromClou
           /* S07-L1: a failed file write must not break the hydrate */
         }
       }
-      queueRegistryCloudSave(live, Date.now());
     }
     return { settled: true, fromCloud: cloud !== null };
   }
@@ -256,7 +268,14 @@ async function runPairingRegistryHydrate(): Promise<{ settled: boolean; fromClou
  * lazily on first touch by the pairing routes and the /api middleware
  * (S07-H1: the sync accessors below serve from the cache, so without
  * this a slow boot hydrate transiently serves an empty registry).
- * No-op when there is no mirror. */
+ * No-op when there is no mirror.
+ * R2-P1-S07-M2: the await is bounded by REGISTRY_HYDRATE_TIMEOUT_MS
+ * (same 10 s shape as flushPairingRegistryToCloud) — a hung Firestore
+ * load used to stall every first-touch /api request until the load
+ * resolved, because the 15 s boot bound does not apply at first
+ * touch. On timeout the request proceeds file-only; the hydrate keeps
+ * running in the background and a later call re-awaits it (throttled
+ * by REGISTRY_HYDRATE_RETRY_MS once it settles or fails). */
 export async function ensurePairingRegistryReady(): Promise<void> {
   if (registryHydrated || !registryMirror) return;
   if (!registryHydratePromise) {
@@ -264,8 +283,19 @@ export async function ensurePairingRegistryReady(): Promise<void> {
     registryLastHydrateAttemptMs = Date.now();
     registryHydratePromise = hydratePairingRegistryFromCloud();
   }
-  const { settled } = await registryHydratePromise;
-  if (settled) registryHydrated = true;
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<{ settled: false; timedOut: true }>((resolve) => {
+    timeout = setTimeout(() => resolve({ settled: false, timedOut: true }), REGISTRY_HYDRATE_TIMEOUT_MS);
+    timeout.unref?.();
+  });
+  const result = await Promise.race([
+    registryHydratePromise.then((r) => ({ settled: r.settled, timedOut: false as const })),
+    timeoutPromise,
+  ]).finally(() => {
+    if (timeout !== undefined) clearTimeout(timeout);
+  });
+  if (result.timedOut) return;
+  if (result.settled) registryHydrated = true;
 }
 
 /** Await the latest cloud write kicked off by a registration change
@@ -438,6 +468,22 @@ export function isPairingRevoked(pairingId: string | null | undefined): boolean 
   const registry = loadRegistry();
   if (!Object.prototype.hasOwnProperty.call(registry, pairingId)) return false;
   return registry[pairingId].revokedAt !== undefined;
+}
+
+/** R2-P1-S07-H1: the owner override for cancelling a revoked pairing's
+ * work. A revoked pairing's turn/job is otherwise uncancellable: its
+ * own browser is 403'd by the /api revocation middleware, and
+ * ownerMatches fails for the owner pairing (the session/job owner is
+ * the revoked id, not 'legacy'). True only when the caller IS a
+ * recorded owner pairing and the resource belongs to a revoked
+ * pairing — never for a live pairing's work, and never for a legacy
+ * (unstamped) resource, which ownerMatches already lets an owner
+ * pairing cancel. */
+export function canOwnerCancelRevokedWork(callerPairingId: string | null | undefined, resourcePairingId: string | null | undefined): boolean {
+  if (typeof callerPairingId !== 'string' || callerPairingId.length === 0) return false;
+  if (!isOwnerPairing(callerPairingId)) return false;
+  if (typeof resourcePairingId !== 'string' || resourcePairingId.length === 0) return false;
+  return isPairingRevoked(resourcePairingId);
 }
 
 /** Non-revoked pairings for the owner's list (newest first). Each

@@ -133,6 +133,11 @@ let ownersWriteSeq = 0;
  * ensure*Ready return "ready" for a full minute without having
  * ensured anything. */
 const OWNERS_HYDRATE_RETRY_MS = 5_000;
+/** R2-P1-S07-M2: bound on awaiting the in-flight hydrate in
+ * ensureSessionOwnersReady — same 10 s shape as the flush race, so
+ * a hung Firestore load stalls a first-touch request for at most
+ * this long instead of indefinitely. */
+const OWNERS_HYDRATE_TIMEOUT_MS = 10_000;
 
 /** Install the cloud mirror (production: initDurableRegistries at
  * boot; tests: an in-memory fake). Pass null for explicit no-cloud. */
@@ -296,7 +301,14 @@ async function runSessionOwnersHydrate(): Promise<{ settled: boolean; fromCloud:
  * lazily on first touch by the /api middleware (S07-H1: the sync
  * accessors below serve from the cache, so without this a slow boot
  * hydrate transiently serves an empty registry). No-op when there
- * is no mirror. */
+ * is no mirror.
+ * R2-P1-S07-M2: the await is bounded by OWNERS_HYDRATE_TIMEOUT_MS
+ * (same 10 s shape as flushSessionOwnersToCloud) — a hung Firestore
+ * load used to stall every first-touch /api request until the load
+ * resolved, because the 15 s boot bound does not apply at first
+ * touch. On timeout the request proceeds file-only; the hydrate keeps
+ * running in the background and a later call re-awaits it (throttled
+ * by OWNERS_HYDRATE_RETRY_MS once it settles or fails). */
 export async function ensureSessionOwnersReady(): Promise<void> {
   if (ownersHydrated || !ownersMirror) return;
   if (!ownersHydratePromise) {
@@ -304,8 +316,19 @@ export async function ensureSessionOwnersReady(): Promise<void> {
     ownersLastHydrateAttemptMs = Date.now();
     ownersHydratePromise = hydrateSessionOwnersFromCloud();
   }
-  const { settled } = await ownersHydratePromise;
-  if (settled) ownersHydrated = true;
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<{ settled: false; timedOut: true }>((resolve) => {
+    timeout = setTimeout(() => resolve({ settled: false, timedOut: true }), OWNERS_HYDRATE_TIMEOUT_MS);
+    timeout.unref?.();
+  });
+  const result = await Promise.race([
+    ownersHydratePromise.then((r) => ({ settled: r.settled, timedOut: false as const })),
+    timeoutPromise,
+  ]).finally(() => {
+    if (timeout !== undefined) clearTimeout(timeout);
+  });
+  if (result.timedOut) return;
+  if (result.settled) ownersHydrated = true;
 }
 
 /** Await the latest cloud write kicked off by a claim/prune (the file

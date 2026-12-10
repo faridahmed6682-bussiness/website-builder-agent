@@ -67,7 +67,7 @@ import { readLessons } from './server/agent/lessons.ts';
 import { ensureSessionAccess, ensureSessionOwnersReady, flushSessionOwnersToCloud, ownerKeyForPairing, ownerMatches, getSessionOwner, isOwnerKey, newSessionId, filterGitStatusForOwner, filterGitDiffForOwner } from './server/agent/sessionOwnership.ts';
 import { isSecretBasename, isArchiveExcludedBasename } from './server/agent/secretDenyList.ts';
 import { canonicalizePath, canonicalInside } from './server/agent/pathSafety.ts';
-import { createJob, listJobs, getJob, cancelJob, startJobWorker, type Job } from './server/agent/jobs.ts';
+import { createJob, listJobs, getJob, cancelJob, cancelJobsForPairing, startJobWorker, type Job } from './server/agent/jobs.ts';
 import { mountRouter, routerStatus, routerUsageSummary } from './server/router/index.ts';
 import { agentUsageSummary, lastTurnUsage, byAgentPromptCompletion, flushPersistedUsage } from './server/agent/usage.ts';
 import { addRouterKey, removeRouterKey, routerKeyStatus, routerKeyCounts, isRouterKeyVisibleTo, type RouterProvider } from './server/router/keys.ts';
@@ -82,6 +82,7 @@ import {
   pendingQuestionOwner,
   cancelTurn,
   cancelJobTurn,
+  cancelTurnsForOwner,
   resumeInterruptedChatTurns,
   getLastTurnFiles,
   loadSecrets, 
@@ -115,7 +116,7 @@ import { translateLivePage, normalizeTranslateLang } from './server/agent/liveTr
 import { registerLiveTabs } from './server/agent/liveKeepAlive.ts';
 import { searchWeb } from './server/agent/webSearch.ts';
 import { attachVoiceLive, closeAllVoiceLiveSessions, closeVoiceLiveSessionsForOwner, bindVoiceConversationId, VOICE_LIVE_MODELS } from './server/agent/voiceLive.ts';
-import { registerPairing, removePairing, revokePairing, listPairings, adoptOwnerPairing, isPairingRevoked, isOwnerPairing, getOwnerPairingIds, ensurePairingRegistryReady, flushPairingRegistryToCloud } from './server/agent/pairingRegistry.ts';
+import { registerPairing, removePairing, revokePairing, listPairings, adoptOwnerPairing, isPairingRevoked, isOwnerPairing, ensurePairingRegistryReady, flushPairingRegistryToCloud, canOwnerCancelRevokedWork } from './server/agent/pairingRegistry.ts';
 import { attachLiveScreencast, closeLiveScreencastsForOwner, acquireLiveStreamSlot, releaseLiveStreamSlot } from './server/agent/liveScreencastProxy.ts';
 import { flushStoreSave } from './server/agent/nexusStore.ts';
 import { flushBuildCache } from './server/agent/buildCache.ts';
@@ -981,7 +982,12 @@ export async function startServer() {
     if (isPairingRevoked(resolvePairingId(req))) clearPairingIdCookie(res);
     const pairingId = setPairingIdCookie(req, res);
     try {
-      if (getOwnerPairingIds().length === 0) registerPairing(pairingId);
+      // R2-P1-S07-L1: register unconditionally — registration is not an
+      // owner grant (registerPairing only claims isOwner when no owner
+      // exists yet), and the old no-owner-exists guard left every
+      // local-session browser after the first unregistered: invisible,
+      // unrevocable, unadoptable, and never self-healing.
+      registerPairing(pairingId);
     } catch { /* registry write failed — session cookie still set */ }
     // S07-H1: wait for the cloud write to land (bounded 10 s inside
     // flush) so a redeploy right after bootstrap cannot lose the record.
@@ -1069,6 +1075,23 @@ export async function startServer() {
     for (const store of ['google', 'site'] as const) {
       if (getCookieStoreOwner(store) === revokedOwner) releaseCookieStoreOwner(store);
     }
+    // R2-P1-S07-H1: revoking must also stop the pairing's in-flight
+    // work — its detached/live chat turns and its queued/running
+    // background jobs — the same way voice/screencast are closed
+    // above. Without this the revoked browser's build kept running to
+    // completion, burning quota and writing files, and nobody could
+    // stop it (both cancel routes 403'd the owner too). Best-effort
+    // and server-side: the cancel routes' request-scoped ownership
+    // gates are bypassed here, and the jobs pump / runJobTurn /
+    // detached-turn start / boot resume re-check revocation so work
+    // that slips past this handler still never runs.
+    try {
+      cancelTurnsForOwner(revokedOwner);
+    } catch { /* revocation already recorded */ }
+    try {
+      const { working } = await cancelJobsForPairing(id);
+      for (const jobId of working) cancelJobTurn(jobId);
+    } catch { /* revocation already recorded */ }
     res.json({ success: true });
   }));
   // R3 S01 M-6: adopt a pairing into the owner set — the owner's own
@@ -1440,7 +1463,14 @@ export async function startServer() {
     const turnId = strVal(body.turnId);
     // S18-H1: a pairing may only stop its own turn — cancelling another
     // pairing's session would kill their in-flight work.
-    if (!ensureSessionAccess(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
+    // R2-P1-S07-H1: owner override — a turn owned by a REVOKED pairing
+    // is otherwise uncancellable (its browser is 403'd by the /api
+    // revocation middleware and ownerMatches fails for the owner
+    // pairing), so an owner pairing may cancel it.
+    const callerPairingId = resolvePairingId(req);
+    const callerOwnerKey = ownerKeyForPairing(callerPairingId);
+    if (!ensureSessionAccess(sessionId, callerOwnerKey)
+      && !canOwnerCancelRevokedWork(callerPairingId, getSessionOwner(sessionId))) {
       return res.status(403).json({ success: false, error: 'This chat belongs to another browser.' });
     }
     cancelTurn(sessionId, turnId || undefined);
@@ -4581,10 +4611,13 @@ service cloud.firestore {
       // stale-empty state. Flush afterwards so the record is durable.
       await ensurePairingRegistryReady();
       try {
-        if (getOwnerPairingIds().length > 0 || identity.role === 'admin') {
-          registerPairing(pairingId);
-          await flushPairingRegistryToCloud();
-        }
+        // R2-P1-S07-L1: register unconditionally — registration is not
+        // an owner grant (registerPairing only claims isOwner when no
+        // owner exists yet), and the old owner-exists/admin guard left
+        // a non-admin browser that signed in before any owner existed
+        // unregistered: invisible, unrevocable, unadoptable.
+        registerPairing(pairingId);
+        await flushPairingRegistryToCloud();
       } catch { /* registry write failed — sign-in still succeeds */ }
       res.json({ success: true, uid: identity.uid, email: identity.email, name: identity.name ?? null, picture: identity.picture ?? null, role: identity.role });
     } catch (err: unknown) {
@@ -5210,7 +5243,10 @@ service cloud.firestore {
     const pairingId = resolvePairingId(req);
     const ownerKey = ownerKeyForPairing(pairingId);
     res.json({
-      jobs: await listJobs(pairingId),
+      // R2-P1-S07-M1: pass the caller owner key so the list filter is
+      // ownerMatches (legacy jobs visible to owners), matching
+      // GET /api/jobs/:id and the active-turns list below.
+      jobs: await listJobs(pairingId, ownerKey),
       activeTurns: listActiveTurnsForOwner(ownerKey),
     });
   }));
@@ -5230,7 +5266,13 @@ service cloud.firestore {
     const job = await getJob(req.params.id);
     if (!job) return res.status(404).json({ error: 'Job not found.' });
     const owner = job.pairingId ?? 'legacy';
-    if (!ownerMatches(owner, ownerKeyForPairing(resolvePairingId(req)))) {
+    // R2-P1-S07-H1: owner override — a job owned by a REVOKED pairing
+    // is otherwise uncancellable (its browser is 403'd by the /api
+    // revocation middleware and ownerMatches fails for the owner
+    // pairing), so an owner pairing may cancel it.
+    const callerPairingId = resolvePairingId(req);
+    if (!ownerMatches(owner, ownerKeyForPairing(callerPairingId))
+      && !canOwnerCancelRevokedWork(callerPairingId, job.pairingId)) {
       return res.status(403).json({ error: 'This job belongs to another browser.' });
     }
     const ok = await cancelJob(req.params.id);
@@ -6314,6 +6356,14 @@ service cloud.firestore {
   // saved under its sessionId, so the user can reopen it like any chat.
   async function runJobTurn(job: Job): Promise<{ summary: string; previewUrl?: string; filesChanged?: string[]; tokenUsage?: Job['tokenUsage'] }> {
     return new Promise((resolve, reject) => {
+      // R2-P1-S07-H1: never run a job whose pairing was revoked after
+      // the pump picked it up (defence in depth — the pump checks
+      // first, but a revoke landing between pick-up and run must not
+      // let the turn burn quota and write files).
+      if (job.pairingId && isPairingRevoked(job.pairingId)) {
+        reject(new Error('Job cancelled: the browser pairing that queued this job was revoked by the owner.'));
+        return;
+      }
       type FakeResListener = () => void;
       // S5 (memory fix): each `text` event carries the FULL accumulated
       // preview text, so pushing every event into an array held

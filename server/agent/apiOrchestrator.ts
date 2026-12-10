@@ -16,7 +16,8 @@ import { buildBasePrompt, loadPersona } from "./persona.ts";
 import { matchDirectCommand, resolveBrowserWork, getCachedToolResult, setCachedToolResult, applyDirectEdit } from "./directTools.ts";
 import { buildCacheKey, getBuildCacheEntry, setBuildCacheEntry, normalizeBuildPrompt, BUILD_CACHE_MAX_HTML_BYTES } from "./buildCache.ts";
 import { readUserMemory, saveChatTurn, loadChat, listProjects, listChats } from "./memory.ts";
-import { ownerKeyForPairing, ownerMatches, isOwnerKey } from "./sessionOwnership.ts";
+import { ownerKeyForPairing, ownerMatches, isOwnerKey, getSessionOwner } from "./sessionOwnership.ts";
+import { isPairingRevoked } from "./pairingRegistry.ts";
 // Repo-work mode (R1, 2026-12-07): "work on an existing repo" — core
 // (parse/derive/guard/PR body/checkpoint/flow) lives in repoWork.ts;
 // this file only wires the real step implementations + turn hook.
@@ -60,6 +61,7 @@ import {
   getActiveTurnForSession,
   getTurnById,
   getTurnRecordForSession,
+  listActiveTurnsForOwner,
   loadTurnCheckpoint,
   listInterruptedTurnCheckpoints,
   saveTurnCheckpoint,
@@ -378,6 +380,39 @@ export function isTurnCancelled(sessionId?: string): boolean {
   return !!sessionId && cancelledTurns.has(sessionId);
 }
 
+/** R2-P1-S07-H1: stop every running turn owned by one owner key —
+ * the revoke handler's server-side stop for a revoked pairing's
+ * detached (and live) chat turns. The live-turn registry is the
+ * source: any running turn whose record owner matches is cancelled
+ * by session + turn id (the turn loop stops at its next round
+ * boundary / abort poll). Detached jobs that have not registered an
+ * ActiveTurn yet are covered by the startDetachedChatTurn revocation
+ * check instead. Returns the session ids cancelled. */
+export function cancelTurnsForOwner(ownerKey: string): string[] {
+  const cancelled: string[] = [];
+  // Detached turns (the registry this function is named for) plus any
+  // live turn the same pairing has running: both are ActiveTurns.
+  for (const record of listActiveTurnsForOwner(ownerKey)) {
+    if (record.status !== 'running') continue;
+    cancelTurn(record.sessionId, record.turnId);
+    cancelled.push(record.sessionId);
+  }
+  // A detached job registered a moment ago may not have an ActiveTurn
+  // yet (createActiveTurn runs after the async identity resolution at
+  // turn start): its turn id is still cancellable by id, and the
+  // session flag is set when it is the active turn.
+  for (const job of detachedTurnJobsById.values()) {
+    if (job.status !== 'running') continue;
+    if (cancelled.includes(job.sessionId)) continue;
+    const active = getTurnById(job.turnId);
+    const owner = active?.record.ownerKey ?? getSessionOwner(job.sessionId) ?? 'legacy';
+    if (owner !== ownerKey) continue;
+    cancelTurn(job.sessionId, job.turnId);
+    cancelled.push(job.sessionId);
+  }
+  return cancelled;
+}
+
 export function clearTurnCancellation(sessionId?: string, turnId?: string): void {
   if (sessionId) cancelledTurns.delete(sessionId);
   if (turnId) cancelledTurnIds.delete(turnId);
@@ -641,7 +676,14 @@ export function startDetachedChatTurn(req: OrchestratedChatRequest): DetachedTur
     resolveOutcome({ turnId, sessionId, status, ...(error !== undefined ? { error } : {}) });
   };
 
-  void handleOrchestratedChat({ ...req, turnId }, headlessRes).then(
+  // R2-P1-S07-H1: a pairing revoked after the chat route passed the
+  // /api revocation middleware (or between route and start) must not
+  // start a turn that then runs to completion — refuse it at once
+  // instead of running the turn under a dead pairing.
+  if (req.pairingId && isPairingRevoked(req.pairingId)) {
+    settle('error', 'This browser pairing was revoked by the owner.');
+  } else {
+    void handleOrchestratedChat({ ...req, turnId }, headlessRes).then(
     async () => {
       // Prefer the checkpoint's own terminal status (it distinguishes
       // 'exhausted'/'cancelled' from a bare SSE 'error' event). The
@@ -674,6 +716,7 @@ export function startDetachedChatTurn(req: OrchestratedChatRequest): DetachedTur
       settle('error', message.slice(0, 500) || 'Turn failed.');
     },
   );
+  }
 
   return job;
 }
@@ -11574,6 +11617,21 @@ export async function resumeInterruptedChatTurns(): Promise<number> {
   for (const cp of interrupted) {
     if (cp.jobId && activeJobIds.has(cp.jobId)) continue;
     if (getActiveTurnForSession(cp.sessionId)) continue;
+    // R2-P1-S07-H1: never re-drive a checkpoint owned by a pairing
+    // the owner revoked — a restart must not resurrect a revoked
+    // pairing's turn. Mark it interrupted like a stale checkpoint
+    // (it stays on disk for explicit user resume) instead of
+    // auto-resuming it.
+    if (cp.ownerKey && cp.ownerKey !== 'legacy' && isPairingRevoked(cp.ownerKey)) {
+      console.log(
+        `[turnState] Skipping interrupted turn ${cp.turnId} for session ${cp.sessionId} ` +
+        `(owned by revoked pairing ${cp.ownerKey}) — marking it interrupted, not auto-resuming.`,
+      );
+      await markStaleInterruptedCheckpoint(cp).catch((err) => {
+        console.error(`[turnState] Failed to mark revoked-pairing interrupted turn ${cp.turnId} as interrupted:`, err);
+      });
+      continue;
+    }
     // Boot-resume staleness bound (2026-12-06): never re-drive a
     // checkpoint older than RESUME_STALENESS_MS headlessly. Mark it
     // interrupted instead — it stays on disk for explicit user resume.

@@ -15,7 +15,8 @@
 import crypto from 'crypto';
 import fs from 'fs/promises';
 import path from 'path';
-import { newSessionId } from './sessionOwnership.ts';
+import { newSessionId, ownerMatches } from './sessionOwnership.ts';
+import { isPairingRevoked } from './pairingRegistry.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const JOBS_FILE = path.join(DATA_DIR, 'jobs.json');
@@ -121,12 +122,19 @@ async function doLoadJobs(): Promise<void> {
     // Jobs stuck in 'working' were interrupted by a restart — re-queue them,
     // unless the user had asked to stop them: a cancelled job stays
     // cancelled instead of silently restarting.
+    // R2-P1-S07-H1: a job whose pairing was revoked while it ran is
+    // NOT re-queued either — a restart must not re-drive a revoked
+    // pairing's work. It fails instead, like a cancelled job.
     let changed = false;
     for (const j of jobs) {
       if (j.status === 'working') {
         if (j.cancelRequested) {
           j.status = 'failed';
           j.error = 'Cancelled by the user.';
+          j.finishedAt = Date.now();
+        } else if (j.pairingId && isPairingRevoked(j.pairingId)) {
+          j.status = 'failed';
+          j.error = 'Cancelled: the browser pairing that queued this job was revoked by the owner.';
           j.finishedAt = Date.now();
         } else {
           j.status = 'queued';
@@ -217,11 +225,21 @@ export async function createJob(prompt: string, sessionId: string, pairingId?: s
 
 /** List jobs visible to this pairing (S18-H9): the legacy/owner pairing
  * sees its own jobs plus jobs queued before pairing stamps existed;
- * any other pairing sees only the jobs it queued. */
-export async function listJobs(pairingId?: string | null): Promise<Job[]> {
+ * any other pairing sees only the jobs it queued.
+ * R2-P1-S07-M1: the filter is ownerMatches on the caller's owner key
+ * (same rule as GET /api/jobs/:id and listActiveTurnsForOwner) — the
+ * old strict pairing-id filter hid legacy jobs from owner pairings
+ * even though the single-job route and the same response's
+ * active-turns list showed them. Pass callerOwnerKey
+ * (ownerKeyForPairing(pairingId)) from routes; without it the legacy
+ * strict filter applies (boot-resume callers list everything). */
+export async function listJobs(pairingId?: string | null, callerOwnerKey?: string): Promise<Job[]> {
   await loadJobs();
   const sorted = [...jobs].sort((a, b) => b.createdAt - a.createdAt);
   if (pairingId === undefined) return sorted;
+  if (callerOwnerKey !== undefined) {
+    return sorted.filter((j) => ownerMatches(j.pairingId ?? 'legacy', callerOwnerKey));
+  }
   if (pairingId === null) return sorted.filter((j) => (j.pairingId ?? null) === null);
   return sorted.filter((j) => j.pairingId === pairingId);
 }
@@ -252,6 +270,36 @@ export async function cancelJob(id: string): Promise<boolean> {
   return true;
 }
 
+/** R2-P1-S07-H1: cancel every queued/working job of one pairing (the
+ * revoke handler's server-side stop — it bypasses the request-scoped
+ * ownership gates, which the revoked browser can no longer pass).
+ * Queued jobs fail at once; working jobs get cancelRequested (the
+ * pump marks them failed once the runner settles) and their ids are
+ * returned so the caller can also cancelJobTurn them and stop the
+ * turn loop promptly. */
+export async function cancelJobsForPairing(pairingId: string): Promise<{ failed: string[]; working: string[] }> {
+  await loadJobs();
+  const failed: string[] = [];
+  const working: string[] = [];
+  let changed = false;
+  for (const job of jobs) {
+    if (job.pairingId !== pairingId) continue;
+    if (job.status === 'queued') {
+      job.status = 'failed';
+      job.error = 'Cancelled: the browser pairing that queued this job was revoked by the owner.';
+      job.finishedAt = Date.now();
+      failed.push(job.id);
+      changed = true;
+    } else if (job.status === 'working') {
+      job.cancelRequested = true;
+      working.push(job.id);
+      changed = true;
+    }
+  }
+  if (changed) await saveJobs();
+  return { failed, working };
+}
+
 /** Register the turn runner (provided by the orchestrator) and start the pump. */
 export function startJobWorker(runTurn: JobRunner): void {
   runner = runTurn;
@@ -266,6 +314,17 @@ async function pump(): Promise<void> {
     while (jobs.some((j) => j.status === 'queued')) {
       const job = jobs.find((j) => j.status === 'queued');
       if (!job) break;
+      // R2-P1-S07-H1: never start a queued job whose pairing was
+      // revoked after it was queued (revoke between queue and pump,
+      // or a restart that re-queued before the revoke landed). The
+      // job fails instead of burning quota and writing files.
+      if (job.pairingId && isPairingRevoked(job.pairingId)) {
+        job.status = 'failed';
+        job.error = 'Cancelled: the browser pairing that queued this job was revoked by the owner.';
+        job.finishedAt = Date.now();
+        await saveJobs().catch((e: unknown) => { console.error('[jobs] Failed to persist job state:', e); });
+        continue;
+      }
       job.status = 'working';
       job.startedAt = Date.now();
       job.note = undefined;
