@@ -485,6 +485,19 @@ export function isTurnCancelledFor(execCtx: { sessionId?: string; jobId?: string
  * checkpoint's terminal status). */
 export type DetachedTurnStatus = 'running' | 'done' | 'exhausted' | 'error' | 'cancelled';
 
+/** Map one parsed SSE event to the detached job's terminal status, or
+ * null when the event is not terminal. R2-P1-S20-L3: a user-cancelled
+ * turn emits `{ type: 'done', cancelled: true }`, not an `error` event
+ * — the headless sink used to record that as 'done', so a superseded
+ * cancelled turn settled as a success when the checkpoint record had
+ * already moved on to a newer turn. Exported for the slice-20 test. */
+export function detachedTerminalStatus(ev: unknown): DetachedTurnStatus | null {
+  if (!isRecord(ev)) return null;
+  if (ev.type === 'done') return ev.cancelled === true ? 'cancelled' : 'done';
+  if (ev.type === 'error') return 'error';
+  return null;
+}
+
 /** What the registry-owned promise resolves with when the turn settles. */
 export interface DetachedTurnOutcome {
   turnId: string;
@@ -650,14 +663,14 @@ export function startDetachedChatTurn(req: OrchestratedChatRequest): DetachedTur
           continue;
         }
         if (!isRecord(ev)) continue;
-        if (ev.type === 'done') {
-          terminalStatus = 'done';
-          terminalError = undefined;
-        } else if (ev.type === 'error') {
-          terminalStatus = 'error';
-          terminalError = typeof ev.error === 'string'
-            ? ev.error.slice(0, 500)
-            : 'Turn failed.';
+        // R2-P1-S20-L3: detachedTerminalStatus maps a cancelled turn's
+        // `done` (+ cancelled: true) event to 'cancelled', not 'done'.
+        const st = detachedTerminalStatus(ev);
+        if (st) {
+          terminalStatus = st;
+          terminalError = st === 'error'
+            ? (typeof ev.error === 'string' ? ev.error.slice(0, 500) : 'Turn failed.')
+            : undefined;
         }
       }
       return true;

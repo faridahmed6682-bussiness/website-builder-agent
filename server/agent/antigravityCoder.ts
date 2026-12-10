@@ -149,11 +149,15 @@ function isBinary(buf: Buffer): boolean {
 export interface SnapshotCollection {
   /** Collected files, sorted by relative path. */
   files: Array<{ rel: string; content: string }>;
-  /** True when the total cap cut collection short — some files omitted. */
+  /** True when a size limit cut collection short — some files omitted
+   * (total cap, or a per-file oversize skip). */
   truncated: boolean;
-  /** Files omitted by the total cap (per-file skips are not counted). */
+  /** Files omitted by a size limit — total-cap omissions AND per-file
+   * oversize skips both count (R2-P1-S20-L1: the per-file skip used to
+   * be invisible — no count, no note — so a snapshot missing a >1 MB
+   * file was recorded as a success missing a file). */
   skippedFiles: number;
-  /** Bytes of the cap-omitted files (from stat, before any read). */
+  /** Bytes of the omitted files (from stat, before any read). */
   skippedBytes: number;
   /** Total content bytes collected. */
   totalBytes: number;
@@ -195,7 +199,16 @@ export async function collectSnapshotFiles(dir: string, base: string): Promise<S
       }
       if (!entry.isFile()) continue;
       const info = await stat(full);
-      if (info.size > MAX_SNAPSHOT_FILE_BYTES) continue;
+      // R2-P1-S20-L1: a per-file oversize skip is an omission too — count
+      // it and set `truncated`, so the caller's SNAPSHOT TRUNCATED note
+      // covers it. The old `continue` left it invisible: a snapshot
+      // whose agent wrote one >1 MB file lost that file with no trace.
+      if (info.size > MAX_SNAPSHOT_FILE_BYTES) {
+        truncated = true;
+        skippedFiles += 1;
+        skippedBytes += info.size;
+        continue;
+      }
       if (totalBytes + info.size > MAX_SNAPSHOT_TOTAL_BYTES) {
         truncated = true;
         skippedFiles += 1;
@@ -377,8 +390,11 @@ export function antigravityCoderFn(deps: AntigravityCoderDeps = {}): CoderFn {
           // the note sits outside any `--- FILE: ---` block, so
           // parseCoderOutput ignores it while the turn can see files
           // were omitted (partial content beats OOM, silently dropping
-          // files would not).
-          text += `\n--- SNAPSHOT TRUNCATED: ${String(collected.skippedFiles)} file(s) (${String(collected.skippedBytes)} bytes) omitted — snapshot content exceeded the ${String(MAX_SNAPSHOT_TOTAL_BYTES)}-byte cap; the build continues with the first ${String(files.length)} file(s) only ---`;
+          // files would not). R2-P1-S20-L1: the note names BOTH size
+          // limits — a truncation can now be per-file oversize skips
+          // alone, not only the total cap, so "exceeded the total cap"
+          // would be false for those.
+          text += `\n--- SNAPSHOT TRUNCATED: ${String(collected.skippedFiles)} file(s) (${String(collected.skippedBytes)} bytes) omitted — snapshot size limits exceeded (total cap ${String(MAX_SNAPSHOT_TOTAL_BYTES)} bytes; files over ${String(MAX_SNAPSHOT_FILE_BYTES)} bytes are skipped); the build continues with the ${String(files.length)} collected file(s) only ---`;
         }
         // Memory-fix S2: the per-file strings are now redundant — the
         // joined text is the only copy the caller keeps. Drop the

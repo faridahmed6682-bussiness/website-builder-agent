@@ -60,6 +60,7 @@
 
 import fs from 'fs/promises';
 import path from 'path';
+import { canonicalizePath, canonicalInside } from './pathSafety.ts';
 import { resolveProjectDir } from './deployService.ts';
 
 // ---------------------------------------------------------------------------
@@ -455,6 +456,18 @@ export class BoltActionRunner {
     const root = path.resolve(this.projectDir);
     if (!path.resolve(abs).startsWith(root + path.sep) && path.resolve(abs) !== root) {
       throw new Error(`Refused file path (escapes the project dir): ${action.filePath}`);
+    }
+    // R2-P1-S20-L4: mkdir ran BEFORE the symlink check below — a
+    // symlinked path component made `mkdir -p` create directories
+    // OUTSIDE the project before the write was refused. Resolve the
+    // nearest existing ancestor of the parent and check it BEFORE
+    // creating anything; mkdir only runs inside a verified-real
+    // parent. The realpath re-check below stays as a second guard
+    // (it also catches a symlinked final file).
+    const preRoot = canonicalizePath(root);
+    const preParent = canonicalizePath(path.dirname(abs));
+    if (!canonicalInside(preRoot, preParent)) {
+      throw new Error(`Refused file path (parent resolves outside the project dir): ${action.filePath}`);
     }
     await fs.mkdir(path.dirname(abs), { recursive: true });
     // L6 (audit slice 20): the lexical check above cannot see symlinks —

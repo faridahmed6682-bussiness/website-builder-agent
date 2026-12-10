@@ -3,7 +3,9 @@
 //  1. collectSnapshotFiles enforces MAX_SNAPSHOT_TOTAL_BYTES (8 MB) while
 //     collecting: a snapshot with 100 x 1 MB files collects at most the
 //     cap, sets `truncated`, and counts the skipped files/bytes.
-//  2. The per-file 1 MB cap is unchanged.
+//  2. The per-file 1 MB cap still skips oversized files — but the skip
+//     is now counted (truncated set, skippedFiles/skippedBytes include
+//     it; R2-P1-S20-L1), so the omission is visible instead of silent.
 //  3. End to end through antigravityCoderFn: a 100 x 1 MB snapshot still
 //     completes (partial content beats OOM), the returned text carries a
 //     visible SNAPSHOT TRUNCATED note, and parseCoderOutput recovers
@@ -106,15 +108,19 @@ await check('small snapshot collects everything, no truncation', async () => {
   assert.strictEqual(collected.skippedBytes, 0);
 });
 
-await check('per-file 1 MB cap unchanged: oversized file skipped without counting as truncation', async () => {
+await check('per-file 1 MB cap: oversized file skipped AND counted as truncation (R2-P1-S20-L1)', async () => {
   const dir = path.join(tmpDir, 'snap-oversize');
   await fs.promises.mkdir(dir, { recursive: true });
   await fs.promises.writeFile(path.join(dir, 'big.txt'), Buffer.alloc(ONE_MB + 1, 'a'));
   await fs.promises.writeFile(path.join(dir, 'small.txt'), 'hello');
   const collected = await collectSnapshotFiles(dir, dir);
   assert.deepStrictEqual(collected.files.map((f) => f.rel), ['small.txt']);
-  assert.strictEqual(collected.truncated, false, 'a per-file skip must not set truncated');
-  assert.strictEqual(collected.skippedFiles, 0);
+  // R2-P1-S20-L1: the old behaviour left a per-file skip invisible
+  // (truncated false, skipped 0) — a snapshot missing a >1 MB file
+  // was recorded as a success missing a file. It is counted now.
+  assert.strictEqual(collected.truncated, true, 'a per-file skip must set truncated');
+  assert.strictEqual(collected.skippedFiles, 1);
+  assert.strictEqual(collected.skippedBytes, ONE_MB + 1);
 });
 
 // ---------------------------------------------------------------------------

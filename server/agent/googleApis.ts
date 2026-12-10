@@ -168,6 +168,16 @@ function base64url(input: string): string {
 }
 
 function rfc822(to: string, subject: string, body: string): string {
+  // R2-P1-S20-M2: the subject is interpolated raw into the header
+  // block — a CR/LF in it injects arbitrary headers (Bcc:/Cc:). The
+  // subject comes from the model (user request or content pulled in
+  // from browsed pages), so this is reachable by indirect prompt
+  // injection, not only by the user typing a newline. Reject it
+  // loudly instead of silently rewriting, so the attempt is visible.
+  // `to` gets the same guard — gmailDraft never validated it (gmailSend
+  // does, via its regex). The body is safe: it sits after the blank line.
+  if (/[\r\n]/.test(to)) throw new Error('Invalid recipient email: header line break in address.');
+  if (/[\r\n]/.test(subject)) throw new Error('Invalid subject: header line break in subject.');
   return `To: ${to}\r\nSubject: ${subject}\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n${body}`;
 }
 
@@ -272,12 +282,25 @@ export async function docsCreate(title: string, text: string): Promise<string> {
     body: JSON.stringify({ title }),
   });
   if (text) {
-    await googleFetch(`https://docs.googleapis.com/v1/documents/${String(doc.documentId)}:batchUpdate`, {
-      method: 'POST',
-      body: JSON.stringify({
-        requests: [{ insertText: { location: { index: 1 }, text } }],
-      }),
-    });
+    try {
+      await googleFetch(`https://docs.googleapis.com/v1/documents/${String(doc.documentId)}:batchUpdate`, {
+        method: 'POST',
+        body: JSON.stringify({
+          requests: [{ insertText: { location: { index: 1 }, text } }],
+        }),
+      });
+    } catch (err) {
+      // R2-P1-S20-L6: the create and the insert are two separate calls —
+      // a failed insert used to orphan an empty Doc in the user's Drive
+      // (and a retry created a second one). Best-effort delete the
+      // just-created doc via Drive files.delete, then rethrow the
+      // original error. The delete is best-effort: its failure must not
+      // mask the insert failure.
+      await googleFetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(String(doc.documentId))}`, {
+        method: 'DELETE',
+      }).catch(() => undefined);
+      throw err;
+    }
   }
   return `Created document "${title}": https://docs.google.com/document/d/${String(doc.documentId)}/edit`;
 }

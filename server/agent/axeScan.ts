@@ -49,6 +49,8 @@ export interface AxeScanResult {
   ran: boolean;
   skippedReason?: string;
   violations: AxeViolationItem[];
+  /** Count of critical/serious violations (before the 10-item slice),
+   * NOT the all-impacts axe count — R2-P1-S20-L2. */
   totalViolations: number;
   caveat: string;
 }
@@ -96,8 +98,15 @@ const AXE_DECOMPRESS_AND_RUN_EXPR = [
   '    }',
   "    const res = await window.axe.run(document, { resultTypes: ['violations'] });",
   '    const rawViolations = Array.isArray(res && res.violations) ? res.violations : [];',
-  '    const violations = rawViolations',
-  "      .filter((v) => v && (v.impact === 'critical' || v.impact === 'serious'))",
+  '    // R2-P1-S20-L2: totalViolations used to count ALL impacts (incl.',
+  '    // minor/moderate) while `violations` lists only critical/serious',
+  '    // — a page with 40 minor violations and 1 critical reported',
+  '    // totalViolations: 41 next to a single violation, contradicting',
+  '    // this file\'s own "ONLY critical and serious" contract. Filter',
+  '    // first, count the filtered set (before the slice to 10), then',
+  '    // map the slice.',
+  '    const filteredViolations = rawViolations.filter((v) => v && (v.impact === \'critical\' || v.impact === \'serious\'));',
+  '    const violations = filteredViolations',
   '      .slice(0, 10)',
   '      .map((v) => ({',
   '        id: String(v.id || ""),',
@@ -115,7 +124,7 @@ const AXE_DECOMPRESS_AND_RUN_EXPR = [
   '    // reported "scan skipped/error" instead of its violations. Truncate',
   '    // the fields above, then shrink by dropping whole violations (and',
   '    // re-stringifying) until the payload fits — the JSON stays valid.',
-  '    const payload = { totalViolations: rawViolations.length, violations };',
+  '    const payload = { totalViolations: filteredViolations.length, violations };',
   '    let out = JSON.stringify(payload);',
   '    while (out.length > 3800 && payload.violations.length > 0) {',
   '      payload.violations.pop();',

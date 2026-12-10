@@ -33,6 +33,7 @@
 import fs from 'fs/promises';
 import fsSync from 'fs';
 import path from 'path';
+import { canonicalInside } from './pathSafety.ts';
 import { searchWorkerSites, type WorkerSearchResult } from './browserWorker.ts';
 
 export type DirectKind = 'tool' | 'local' | 'edit' | 'browser';
@@ -185,9 +186,13 @@ export interface BrowserWorkRequest {
   /** The user's full request — the action to perform in the site. */
   action: string;
   /** How the site was resolved: explicit URL, known site, web search, a
-   * guessed <name>.com address (the search knew the name but returned no
-   * matching homepage), or a search page (site name unknown to the search
-   * — the agent drives from the results page). */
+   * search page (site name unknown to the search — the agent drives from
+   * the results page), or a guessed <name>.com address. The 'guess'
+   * variant is retained for the apiOrchestrator messaging only —
+   * R2-P1-S20-L7 stopped producing it (a guessed squatter domain must
+   * never be opened and driven as the real site); resolveBrowserWork
+   * now returns 'search-page' when the search knows the name but
+   * returns no homepage. */
   resolvedVia?: 'url' | 'known' | 'search' | 'guess' | 'search-page';
 }
 
@@ -392,12 +397,16 @@ export async function resolveBrowserWork(prompt: string): Promise<BrowserWorkReq
       return { site: candidate, url: pick.url, action: p, resolvedVia: 'search' };
     }
     // A weaker match (a sibling property such as stackoverflow.blog) is
-    // NOT the site when the search itself knows the real name — the
-    // obvious <name>.com address is the better next step; the browser +
-    // live view will show whether it is right, and the model searches
-    // again if it is not.
+    // NOT the site when the search itself knows the real name — the old
+    // code then guessed the obvious <name>.com address and opened it in
+    // the live browser to "see whether it is right". R2-P1-S20-L7: that
+    // guess is taken exactly when the search knew the name and found no
+    // homepage — i.e. when it is most likely wrong — and a squatter or
+    // lookalike domain would be driven as the real site (any login step
+    // there goes to the wrong party). Open the search-results page
+    // instead and let the agent pick the right result from there.
     if (mentioned) {
-      return { site: candidate, url: `https://${toks.join('')}.com`, action: p, resolvedVia: 'guess' };
+      return { site: candidate, url: searchPageUrl(candidate), action: p, resolvedVia: 'search-page' };
     }
     // Nothing even mentions the name: take the weak match if there is
     // one, else open the search-results page instead of guessing a
@@ -528,13 +537,25 @@ export function matchDirectCommand(prompt: string, sessionId?: string, origin?: 
   // No model call: the old title is read from the file, not guessed.
   const titleM = /^(change|set|update)\b.*\btitle\b.*\bto\b\s+["']?(.+?)["']?\s*(?:in\s+([A-Za-z0-9_.\-/]+))?\s*$/i.exec(p);
   if (titleM && titleM[2] && titleM[2].length >= 1 && !/^(file|files?)$/i.test(titleM[2])) {
-    const file = resolveEditFile(titleM[3], projectDir);
+    // R2-P1-S20-L8: the lazy title group + optional `in <path>` misparses
+    // a title containing " in <Word>" — "change the title to Login in
+    // Style" read title "Login", file "Style", and failed with "File not
+    // found". Only a trailing token that looks like a path (a slash, or
+    // a file extension) is a file; anything else is folded back into
+    // the title.
+    let newTitle = titleM[2];
+    let fileArg: string | undefined = titleM[3];
+    if (fileArg && !fileArg.includes('/') && !/\.[A-Za-z][A-Za-z0-9]{0,9}$/.test(fileArg)) {
+      newTitle = `${titleM[2]} in ${fileArg}`;
+      fileArg = undefined;
+    }
+    const file = resolveEditFile(fileArg, projectDir);
     if (!file) return null;
     return {
       kind: 'edit', tool: 'direct_edit', args: {},
-      label: `⚡ Title → "${titleM[2]}" (direct — no model call)`,
+      label: `⚡ Title → "${newTitle}" (direct — no model call)`,
       cacheable: false,
-      edit: { op: 'set_title', file, newText: titleM[2], projectDir },
+      edit: { op: 'set_title', file, newText: newTitle, projectDir },
     };
   }
   // "replace text A with B" / "replace "A" with "B"" [in <file>] — literal
@@ -563,16 +584,25 @@ export function matchDirectCommand(prompt: string, sessionId?: string, origin?: 
  * lacked the file — it is gone. M4 (audit slice 20): the confinement
  * is to the PROJECT dir, not the workspace root — the old cwd-prefix
  * check still let `../` reach repo source (`replace … in
- * ../../server.ts` resolved to <cwd>/server.ts and passed). When the
- * named file exists nowhere, the project-dir path is returned so the
- * error names the file the user meant. Returns null when the path
- * would escape the project dir. */
+ * ../../server.ts` resolved to <cwd>/server.ts and passed). R2-P1-S20-M1:
+ * the confinement is also CANONICAL, not just lexical — a symlinked
+ * file (or parent dir) inside the project pointing outside is refused
+ * by canonicalInside. When the named file exists nowhere, the
+ * project-dir path is returned so the error names the file the user
+ * meant. Returns null when the path would escape the project dir. */
 export function resolveEditFile(named: string | undefined, projectDir: string): string | null {
   const cwd = process.cwd();
   const root = path.resolve(cwd, projectDir);
   const rel = named ? named : 'index.html';
   const inProject = path.resolve(root, rel);
   if (inProject !== root && !inProject.startsWith(root + path.sep)) return null;
+  // R2-P1-S20-M1: the lexical check above cannot see symlinks — a
+  // symlinked file inside the project (plantable via a git import,
+  // which preserves symlinks) would pass it and readFile/writeFile
+  // would follow the link into repo source. Canonicalise both sides
+  // before trusting the path (same guard pathSafety.ts provides for
+  // the rest of the codebase).
+  if (!canonicalInside(root, inProject)) return null;
   return inProject;
 }
 
@@ -589,6 +619,10 @@ export async function applyDirectEdit(cmd: DirectCommand): Promise<string> {
   const cwd = path.resolve(process.cwd());
   const root = edit.projectDir ? path.resolve(cwd, edit.projectDir) : cwd;
   if (abs !== root && !abs.startsWith(root + path.sep)) throw new Error('Edit target is outside the project directory.');
+  // R2-P1-S20-M1: re-check canonically before any read/write — the
+  // lexical check above cannot see a symlinked file (or symlinked
+  // parent dir) inside the project pointing at repo source.
+  if (!canonicalInside(root, abs)) throw new Error('Edit target is outside the project directory.');
   let content: string;
   try {
     content = await fs.readFile(abs, 'utf-8');

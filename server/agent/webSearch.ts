@@ -30,6 +30,7 @@
 // /api/tools/web-search and GET /api/search. browserWorker.ts is a leaf
 // module (no imports), so this static import cannot create a cycle.
 import { searchWorkerSites } from './browserWorker.ts';
+import { readCappedBodyText } from './cappedBody.ts';
 import { fetchAllowlisted } from './ssrfFetch.ts';
 
 export interface WebSearchResult {
@@ -325,7 +326,9 @@ function parseRetryAfterSeconds(value: string | null): number | null {
   return null;
 }
 
-async function fetchJson(url: string, timeoutMs: number, deadlineMs?: number): Promise<unknown> {
+/** Provider-JSON fetch with the response cap enforced WHILE streaming
+ * (R2-P1-S20-L5). Exported for the slice-20 test. */
+export async function fetchJson(url: string, timeoutMs: number, deadlineMs?: number): Promise<unknown> {
   // R3 S01 M-3: provider URLs only, but follow redirects solely to
   // allowlisted targets (a provider 302 to loopback must not be
   // followed).
@@ -367,8 +370,14 @@ async function fetchJson(url: string, timeoutMs: number, deadlineMs?: number): P
   if (Number.isFinite(contentLength) && contentLength > MAX_RESPONSE_BYTES) {
     throw new Error(`provider response too large (${String(contentLength)} bytes)`);
   }
-  const text = await res.text();
-  if (text.length > MAX_RESPONSE_BYTES) throw new Error('provider response too large');
+  // R2-P1-S20-L5: the Content-Length pre-check only fires when the
+  // provider sends one — a chunked response (or one that lies about
+  // its length) was fully buffered by `await res.text()` before the
+  // length check ran, same shape as round-1 M3. Stream with a running
+  // byte count instead (cappedBody helper cancels the reader the
+  // moment the cap is crossed); over the cap the same error is thrown.
+  const { text, truncated } = await readCappedBodyText(res, MAX_RESPONSE_BYTES);
+  if (truncated) throw new Error('provider response too large');
   return JSON.parse(text) as unknown;
 }
 
