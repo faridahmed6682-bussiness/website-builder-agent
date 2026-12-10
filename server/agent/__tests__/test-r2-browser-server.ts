@@ -771,12 +771,16 @@ function threeParagraphs(): string {
   return `${p1}\n\n${p2}\n\n${p3}`;
 }
 
-await check('L5: one empty chunk is skipped — the good pieces survive', async () => {
+await check('L5: one empty chunk fails (F3 era) — the good pieces survive', async () => {
   resetStub();
   modelReplies = ['অনুবাদ এক।', '', 'অনুবাদ তিন।'];
   const out = await translateText(threeParagraphs(), 'bn');
   assert.strictEqual(out.chunks, 3, `the text must split into 3 chunks, got ${String(out.chunks)}`);
-  assert.strictEqual(out.skippedEmptyChunks, 1, 'exactly one empty chunk must be skipped');
+  // S03 F3: an empty reply is a model failure, not a skipped chunk — and
+  // with no catalog seeded the chain is just ['auto:fast'], so there is
+  // no next model to salvage chunk 2; the chunk counts as failed.
+  assert.strictEqual(out.skippedEmptyChunks, 0, 'no chunk is skipped — the empty reply fails instead');
+  assert.strictEqual(out.failedChunks, 1, 'exactly one chunk must fail (the empty reply)');
   assert.ok(out.translatedText.includes('অনুবাদ এক'), 'the first translated chunk must survive');
   assert.ok(out.translatedText.includes('অনুবাদ তিন'), 'the third translated chunk must survive');
 });
