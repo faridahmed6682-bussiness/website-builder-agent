@@ -67,7 +67,7 @@ import { readLessons } from './server/agent/lessons.ts';
 import { ensureSessionAccess, ensureSessionOwnersReady, flushSessionOwnersToCloud, ownerKeyForPairing, ownerMatches, getSessionOwner, isOwnerKey, newSessionId, filterGitStatusForOwner, filterGitDiffForOwner } from './server/agent/sessionOwnership.ts';
 import { isSecretBasename, isArchiveExcludedBasename } from './server/agent/secretDenyList.ts';
 import { canonicalizePath, canonicalInside } from './server/agent/pathSafety.ts';
-import { createJob, listJobs, getJob, cancelJob, cancelJobsForPairing, startJobWorker, type Job } from './server/agent/jobs.ts';
+import { createJob, listJobs, getJob, cancelJob, cancelJobsForPairing, startJobWorker, JOB_QUEUE_FULL_MESSAGE, type Job } from './server/agent/jobs.ts';
 import { mountRouter, routerStatus, routerUsageSummary } from './server/router/index.ts';
 import { agentUsageSummary, lastTurnUsage, byAgentPromptCompletion, flushPersistedUsage } from './server/agent/usage.ts';
 import { addRouterKey, removeRouterKey, routerKeyStatus, routerKeyCounts, isRouterKeyVisibleTo, type RouterProvider } from './server/router/keys.ts';
@@ -3420,6 +3420,12 @@ export async function startServer() {
       const MAX_RESTORE_FILES = 120;
       const MAX_FILE_BYTES = 350 * 1024;
       const MAX_TOTAL_RESTORE_BYTES = 4 * 1024 * 1024;
+      // R2P1-S22-L4: report what the caps skipped — the old response
+      // said success:true with only restoredCount, so a 120+-file /
+      // 4 MB+ project restored partially with no signal at all, and
+      // the visible symptom was a broken preview with no error to
+      // explain it.
+      const totalRequested = Object.values(filesObj).filter((v) => typeof v === 'string').length;
 
       for (const [rawRelPath, contentVal] of Object.entries(filesObj)) {
         if (typeof contentVal !== 'string') continue;
@@ -3442,6 +3448,11 @@ export async function startServer() {
         if (cleanRel === 'index.html') indexRestored = true;
       }
 
+      // R2P1-S22-L4: every entry not restored above — over a cap, a
+      // forbidden/traversal path, a non-string value, or past the file
+      // cap break — counts as skipped, so partial restores are visible.
+      let skippedCount = totalRequested - restoredCount;
+
       // S22-M4: sync generatedHtml only when the restore did not already
       // write index.html — the old code unconditionally clobbered a
       // restored (different) index.html afterwards, never counted its
@@ -3460,11 +3471,15 @@ export async function startServer() {
             } catch {
               /* ignore deploy note */
             }
+          } else {
+            // R2P1-S22-L4: the generated index.html was over the caps —
+            // count it as skipped, not silently dropped.
+            skippedCount += 1;
           }
         }
       }
 
-      res.json({ success: true, restoredCount });
+      res.json({ success: true, restoredCount, skippedCount, totalRequested, partial: skippedCount > 0 });
     } catch (error: unknown) {
       res.status(500).json({ error: errMsg(error) });
     }
@@ -3816,9 +3831,46 @@ export async function startServer() {
     }
   }));
 
+  // R2P1-S22-M2: the same lightweight per-pairing throttle for the
+  // outbound-fetch routes (web-fetch / send-http-request /
+  // test-api-endpoint) — the 1 MB body cap bounds one response, not
+  // the number of responses, so a tight loop was a sustained
+  // bandwidth/CPU burn against the 512 MB instance and a hammer
+  // against allowlisted hosts, with no 429 ever returned. 20/min per
+  // pairing/IP, one shared budget across the three routes (same shape
+  // as the search throttle). send-http-request additionally gates on
+  // the owner inside its handler, before the throttle, so a non-owner
+  // hammer still gets 403 and never consumes budget. Entries are
+  // pruned lazily and the map is bounded by the prune.
+  const fetchThrottle = new Map<string, { windowStart: number; count: number }>();
+  const FETCH_THROTTLE_MAX = 20;
+  const FETCH_THROTTLE_WINDOW_MS = 60_000;
+  function fetchRouteAllowed(req: Request): boolean {
+    const key = resolvePairingId(req) || req.ip || 'unknown';
+    const now = Date.now();
+    if (fetchThrottle.size > 1000) {
+      for (const [k, v] of fetchThrottle) {
+        if (now - v.windowStart > FETCH_THROTTLE_WINDOW_MS) fetchThrottle.delete(k);
+      }
+    }
+    const entry = fetchThrottle.get(key);
+    if (!entry || now - entry.windowStart > FETCH_THROTTLE_WINDOW_MS) {
+      fetchThrottle.set(key, { windowStart: now, count: 1 });
+      return true;
+    }
+    entry.count += 1;
+    return entry.count <= FETCH_THROTTLE_MAX;
+  }
+
   // Web Fetch
   app.post('/api/tools/web-fetch', toAsyncHandler(async (req, res) => {
     try {
+      // R2P1-S22-M2: throttled (shared 20/min fetch budget) before
+      // any work — a loop here is a server-side outbound fetch per
+      // call (15 s timeout, up to 1 MB downloaded).
+      if (!fetchRouteAllowed(req)) {
+        return res.status(429).json({ error: 'Too many fetch requests — please wait a minute and try again.' });
+      }
       const url = strVal(bodyRecord(req).url);
       if (!url) return res.status(400).json({ error: 'url is required' });
       // R2 S01 L-3 + R3 S01 M-3: SSRF allowlist, redirect-safe — the
@@ -4948,6 +5000,13 @@ service cloud.firestore {
 
     // Batch bulk upload: { keys: [{ provider?, key, projectId?, group? }], group? }
     if (Array.isArray(body.keys)) {
+      // R2P1-S22-L3: refuse an oversized paste BEFORE the throttle —
+      // the old order burned 10/min budget on a paste that verified
+      // nothing, so splitting a real 200–300-key list into batches
+      // could 429 the legitimate saves that followed.
+      if (body.keys.length > MAX_KEY_VERIFY_BATCH) {
+        return res.status(400).json({ error: `At most ${String(MAX_KEY_VERIFY_BATCH)} keys per batch — split a larger paste into smaller batches.` });
+      }
       // S22-H2: throttle — each row is a sequential live provider call,
       // so a bulk paste shares the key-test budget (10/min per
       // pairing/IP, same bucket as test-key and secrets-save).
@@ -4955,13 +5014,6 @@ service cloud.firestore {
       if (!batchThrottle.allowed) {
         res.setHeader('Retry-After', String(batchThrottle.retryAfterSeconds));
         return res.status(429).json({ error: 'Too many key batches — please wait a minute and try again.' });
-      }
-      // S22-H2: bound the batch — each row is a sequential live provider
-      // call, and a 2 MB body can carry thousands of keys. A bulk paste
-      // past the cap is refused outright instead of verifying for tens
-      // of minutes; split it into smaller pastes.
-      if (body.keys.length > MAX_KEY_VERIFY_BATCH) {
-        return res.status(400).json({ error: `At most ${String(MAX_KEY_VERIFY_BATCH)} keys per batch — split a larger paste into smaller batches.` });
       }
       // S22-H2: abort on client disconnect — requestTimeout = 0 lets the
       // loop run on after the client leaves, burning quota for nobody.
@@ -5047,6 +5099,18 @@ service cloud.firestore {
       // Phase 4A: verify-on-save — a key that fails verification is
       // rejected with a plain-words error and never enters the pool.
       const clean = key.trim();
+      // R2P1-S22-M1: the single-key path shares the key-test budget
+      // (10/min per pairing/IP, same bucket as the batch and
+      // secrets-save paths) — each save is one sequential live
+      // provider call, so an unthrottled one-key loop burned quota
+      // exactly like the bulk path the S22-H2 fix capped, and doubled
+      // as a key-validity oracle. Checked after the 400 validations
+      // above, so a malformed save never consumes budget.
+      const singleThrottle = testKeyThrottleCheck(req);
+      if (!singleThrottle.allowed) {
+        res.setHeader('Retry-After', String(singleThrottle.retryAfterSeconds));
+        return res.status(429).json({ error: 'Too many key saves — please wait a minute and try again.' });
+      }
       if (!(await verifyRouterKey(provider, clean, testApiKey, googleSub))) {
         return res.status(400).json({ error: UNVERIFIED_KEY_MESSAGE });
       }
@@ -5197,6 +5261,30 @@ service cloud.firestore {
   // S18-H9: jobs are stamped with the creating pairing — a pairing can
   // only create jobs in its own sessions, and can only see/cancel its
   // own jobs. Cancelling another pairing's job would kill their work.
+  // R2P1-S22-L1: light per-pairing throttle on job creation (10/min
+  // per pairing/IP, same shape as the exec throttle) — a looping agent
+  // queue_job path or a flooding Jobs panel must not fill the 50-job
+  // queue for every other pairing. Checked after the session-access
+  // gate below, so a foreign-session probe never consumes budget.
+  const jobCreateThrottle = new Map<string, { windowStart: number; count: number }>();
+  const JOB_CREATE_THROTTLE_MAX = 10;
+  const JOB_CREATE_THROTTLE_WINDOW_MS = 60_000;
+  function jobCreateAllowed(req: Request): boolean {
+    const key = resolvePairingId(req) || req.ip || 'unknown';
+    const now = Date.now();
+    if (jobCreateThrottle.size > 1000) {
+      for (const [k, v] of jobCreateThrottle) {
+        if (now - v.windowStart > JOB_CREATE_THROTTLE_WINDOW_MS) jobCreateThrottle.delete(k);
+      }
+    }
+    const entry = jobCreateThrottle.get(key);
+    if (!entry || now - entry.windowStart > JOB_CREATE_THROTTLE_WINDOW_MS) {
+      jobCreateThrottle.set(key, { windowStart: now, count: 1 });
+      return true;
+    }
+    entry.count += 1;
+    return entry.count <= JOB_CREATE_THROTTLE_MAX;
+  }
   app.post('/api/jobs', toAsyncHandler(async (req, res) => {
     const body = bodyRecord(req);
     const prompt = strVal(body.prompt);
@@ -5208,6 +5296,10 @@ service cloud.firestore {
     const owner = ownerKeyForPairing(resolvePairingId(req));
     if (!ensureSessionAccess(sessionId, owner)) {
       return res.status(403).json({ error: 'This chat belongs to another browser.' });
+    }
+    // R2P1-S22-L1: throttled after the gate (see above).
+    if (!jobCreateAllowed(req)) {
+      return res.status(429).json({ error: 'Too many jobs — please wait a minute and try again.' });
     }
     // Job-turn identity (slice B/C, 2026-12-06): stamp the job with the
     // queuing account's Firebase `uid`, verified server-side from the
@@ -5281,7 +5373,18 @@ service cloud.firestore {
         }
       }
     }
-    const job = await createJob(prompt, sessionId, resolvePairingId(req), jobGoogleSub);
+    // R2P1-S22-L1: a full queue is a refusal (429), not a silent
+    // eviction — createJob throws JOB_QUEUE_FULL_MESSAGE instead of
+    // dropping the oldest queued job.
+    let job: Job;
+    try {
+      job = await createJob(prompt, sessionId, resolvePairingId(req), jobGoogleSub);
+    } catch (err: unknown) {
+      if (errMsg(err) === JOB_QUEUE_FULL_MESSAGE) {
+        return res.status(429).json({ error: JOB_QUEUE_FULL_MESSAGE });
+      }
+      throw err;
+    }
     res.status(202).json(job);
   }));
   app.get('/api/jobs', toAsyncHandler(async (req, res) => {
@@ -5841,6 +5944,18 @@ service cloud.firestore {
   // Send HTTP Request
   app.post('/api/tools/send-http-request', toAsyncHandler(async (req, res) => {
     try {
+      // R2P1-S22-M2: POSTing arbitrary bodies to allowlisted hosts is
+      // owner-only (same gate as bash / detect-secrets), checked
+      // before the throttle so a non-owner hammer gets 403, never 429,
+      // and consumes no budget.
+      if (!isOwnerRequest(req)) {
+        return res.status(403).json({ error: 'Sending HTTP requests belongs to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
+      }
+      // R2P1-S22-M2: throttled — shared 20/min fetch budget with
+      // web-fetch / test-api-endpoint.
+      if (!fetchRouteAllowed(req)) {
+        return res.status(429).json({ error: 'Too many fetch requests — please wait a minute and try again.' });
+      }
       const reqBody = bodyRecord(req);
       const url = strVal(reqBody.url);
       const method = strVal(reqBody.method, 'GET') || 'GET';
@@ -5880,6 +5995,11 @@ service cloud.firestore {
   // Test API Endpoint
   app.post('/api/tools/test-api-endpoint', toAsyncHandler(async (req, res) => {
     try {
+      // R2P1-S22-M2: throttled (shared 20/min fetch budget) before
+      // any work.
+      if (!fetchRouteAllowed(req)) {
+        return res.status(429).json({ error: 'Too many fetch requests — please wait a minute and try again.' });
+      }
       const url = strVal(bodyRecord(req).url);
       if (!url) return res.status(400).json({ error: 'url is required' });
       // R2 S01 L-3 + R3 S01 M-3: SSRF allowlist, redirect-safe (see
@@ -5988,7 +6108,23 @@ service cloud.firestore {
       // A20-M86: no `preview` — the matched line itself can BE the
       // secret. Report where it is and what shape matched, never the text.
       const detected: Array<{ file: string; line: number; pattern: string }> = [];
+      // R2P1-S22-L2: stat first — a single huge file under src/ (a big
+      // generated asset, a binary checked in by mistake) used to be
+      // buffered whole as a UTF-8 string. Skip anything over the same
+      // 1 MB cap file-read / file-edit enforce, and count it so the
+      // report says a file was skipped instead of silently not scanned.
+      let skippedOversizeFiles = 0;
       for (const file of files) {
+        let size = 0;
+        try {
+          size = (await fs.stat(file)).size;
+        } catch {
+          continue;
+        }
+        if (size > TOOL_FILE_READ_MAX_BYTES) {
+          skippedOversizeFiles += 1;
+          continue;
+        }
         const content = await fs.readFile(file, 'utf-8');
         const lines = content.split('\n');
         lines.forEach((line, index) => {
@@ -6003,7 +6139,7 @@ service cloud.firestore {
           }
         });
       }
-      res.json({ safe: detected.length === 0, detectedCount: detected.length, detected });
+      res.json({ safe: detected.length === 0, detectedCount: detected.length, detected, skippedOversizeFiles });
     } catch (error: unknown) {
       res.status(500).json({ error: errMsg(error) });
     }

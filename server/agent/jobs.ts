@@ -224,6 +224,19 @@ async function saveJobsNow(): Promise<void> {
   await fs.rename(tmp, JOBS_FILE);
 }
 
+/** Queue capacity. R2P1-S22-L1: the queue refuses new work when full
+ * instead of silently evicting the oldest jobs — the old
+ * `push` + `slice(-50)` dropped the OLDEST entries, which under FIFO
+ * are the still-queued ones, with no error to the caller. One
+ * pairing flooding the Jobs panel could drop every other pairing's
+ * queued work. */
+export const MAX_JOBS = 50;
+
+/** Thrown by createJob when the queue holds MAX_JOBS live
+ * (queued/working) jobs. The HTTP route maps this to 429; the
+ * agent's queue_job tool path surfaces the message as its error. */
+export const JOB_QUEUE_FULL_MESSAGE = 'Job queue is full — wait for a queued job to finish, then try again.';
+
 /** Queue a job. The creating pairing is stamped on the job (S18-H9):
  * list/cancel filter by it, and the runner executes the turn with it.
  * R1 L8: the id is 128-bit random (crypto.randomUUID), not
@@ -244,10 +257,23 @@ export async function createJob(prompt: string, sessionId: string, pairingId?: s
   // S13-H2 (2026-12-02): the queue is FIFO — the old `unshift` put every
   // new job at the FRONT, so pump() (which takes the first queued job)
   // always ran the NEWEST job first and an older queued job starved
-  // behind every later arrival. `push` + slice(-50) keeps arrival order
-  // and the same 50-job cap (oldest dropped).
+  // behind every later arrival.
+  // R2P1-S22-L1: refuse instead of silently evicting — when the queue
+  // already holds MAX_JOBS live jobs, the new job is refused with an
+  // honest error rather than pushing an older queued job out of the
+  // list. Finished jobs are trimmed instead: with live < MAX_JOBS
+  // there is always at least one finished entry to drop, so no queued
+  // work is ever lost to the cap.
+  const liveCount = jobs.filter((j) => j.status === 'queued' || j.status === 'working').length;
+  if (liveCount >= MAX_JOBS) {
+    throw new Error(JOB_QUEUE_FULL_MESSAGE);
+  }
+  if (jobs.length >= MAX_JOBS) {
+    const finishedIdx = jobs.findIndex((j) => j.status === 'done' || j.status === 'failed');
+    if (finishedIdx === -1) throw new Error(JOB_QUEUE_FULL_MESSAGE);
+    jobs.splice(finishedIdx, 1);
+  }
   jobs.push(job);
-  if (jobs.length > 50) jobs = jobs.slice(-50);
   await saveJobs();
   void pump();
   return job;
