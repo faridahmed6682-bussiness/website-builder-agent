@@ -12,7 +12,7 @@ import dotenv from 'dotenv';
 import { Octokit } from 'octokit';
 import { checkServerAuthToken, getServerAuthToken, setServerAuthCookie, clearServerAuthCookie, resolvePairingId, isOwnerRequest, setPairingIdCookie, clearPairingIdCookie, SERVER_AUTH_REQUIRED_CODE } from './server/auth.ts';
 import { scrubKeyMaterial } from './server/agent/keyScrub.ts';
-import { formatMemoryUsage, startMemorySampler } from './server/agent/memoryInstrumentation.ts';
+import { formatMemoryUsage, heapLimitsSummary, startMemorySampler } from './server/agent/memoryInstrumentation.ts';
 import {
   executeServerTool,
   isRecord,
@@ -106,6 +106,7 @@ import {
   streamPersistedTurnSnapshot,
   interruptStaleRunningCheckpoint,
   listActiveTurnsForOwner,
+  listRunningTurnIds,
 } from './server/agent/turnState.ts';
 import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, getLiveSnapshot, getLiveHistory, setLiveSessionPaused, isPoolFullError, isLiveTabCapError, isWorkerSessionGoneError, isWorkerPausedError, isDownloadNotFoundError, canAccessLiveSession, canAccessCookieStore, claimCookieStoreOwner, tryClaimCookieStoreOwner, releaseCookieStoreOwner, sealCookieStoreIfOccupied, getCookieStoreOwner, ensureCookieStoreClaimsReady, flushCookieStoreClaimsToCloud, ensureLiveSessionOwnersReady, readoptLiveSessions, validateLiveSessionCookies, waitForWorkerReady, pingWorker, isWorkerConfigured, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies, getSiteCookiesStatus, importSiteCookies, clearSiteCookies, getLiveSessionCookies, setLiveSessionCookies, liveFindText, liveClearFind, livePageText, uploadLiveFile, listLiveDownloads, getLiveDownload, listLivePopups, adoptLiveSession, listLivePermissions, decideLivePermission, liveReaderText, liveSetViewport, livePagePdf, liveSetAdBlock, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, MAX_LIVE_UPLOAD_BYTES, validateLiveAction, validateLiveInput, clientSafeErrorMessage } from './server/agent/browserWorker.ts';
 import { initDurableRegistries } from './server/agent/durableRegistries.ts';
@@ -6463,13 +6464,20 @@ service cloud.firestore {
   // diagnosed from the log (NODE_OPTIONS caps old-space at 256 MB).
   const bootMem = process.memoryUsage();
   console.log(`[startup] memory rss=${String(Math.round(bootMem.rss / 1048576))} MB heapUsed=${String(Math.round(bootMem.heapUsed / 1048576))} MB heapTotal=${String(Math.round(bootMem.heapTotal / 1048576))} MB (Render limit 512 MB)`);
+  // Memory-fix round S1 (2026-12-10, R4 §3.2): log the heap limits once
+  // at boot — heap_size_limit AND the old-space ceiling the process
+  // actually dies at — so a reader never mistakes the ~448 MB
+  // heap_size_limit for survivable headroom under --max-old-space-size=256.
+  console.log(`[startup] heap limits ${heapLimitsSummary()}`);
 
   // BVF plan §5 step 5 (2026-12-06): 60 s periodic memory sample, so a
   // slow leak or a spike between turns is visible in the Render log
   // even when no turn is running. Unref'd — it never keeps the process
   // alive on its own. The 04:08 double-break + proxy 502 left no
   // memory evidence; this is what makes the next one diagnosable.
-  startMemorySampler();
+  // Memory-fix round S1: pass the running-turn ids so a sample over
+  // 200 MB heapUsed names the live turns (R2 §3.7).
+  startMemorySampler(undefined, listRunningTurnIds);
 
   // D8: HTTP server errors must be logged, not crash silently.
   httpServer.on('error', (err) => {

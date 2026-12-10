@@ -823,6 +823,18 @@ export function getActiveTurnForSession(sessionId: string): ActiveTurn | null {
   return turn;
 }
 
+/** Memory-fix round (2026-12-10, R2 §3.7): ids of the turns currently
+ * running, for the periodic memory sampler's HIGH line — so a heap
+ * spike in the log can be attributed to the turn(s) live at the time.
+ * Turn ids only, never content. */
+export function listRunningTurnIds(): string[] {
+  const ids: string[] = [];
+  for (const turn of activeTurnsById.values()) {
+    if (turn.record.status === 'running') ids.push(turn.record.turnId);
+  }
+  return ids;
+}
+
 export function getTurnById(turnId: string): ActiveTurn | null {
   return activeTurnsById.get(turnId) ?? null;
 }

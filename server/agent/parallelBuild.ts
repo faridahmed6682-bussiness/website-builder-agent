@@ -53,7 +53,7 @@ import { executeServerTool, type ToolExecutionContext } from './geminiService.ts
 import { ownerKeyForPairing } from './sessionOwnership.ts';
 import { deployHtmlFile } from './websiteDeployer.ts';
 import { addLlmStep, costTierOfModel, estimateTokens, type TurnUsage } from './usage.ts';
-import { logMemoryUsage } from './memoryInstrumentation.ts';
+import { heapLimitSummary, logMemoryUsage, oldSpaceCeilingMB } from './memoryInstrumentation.ts';
 import { isTurnTimeLimitEnforced } from './verifyEscalation.ts';
 import {
   AIDER_EDIT_FORMAT_INSTRUCTIONS,
@@ -69,6 +69,50 @@ export const PARALLEL_CODERS_MAX: number = (() => {
   if (!Number.isFinite(n)) return 4;
   return Math.min(8, Math.max(1, n));
 })();
+
+/**
+ * Memory-aware coder cap (2026-12-10 memory-fix round, S1 — the PRIMARY
+ * fix for the 2026-12-10 14:51 Render exit 134 OOM).
+ *
+ * The incident turn spawned 4 coders at heapUsed ~88 MB; heap climbed to
+ * 162–178 MB and the process died at the 256 MB heap limit. Until now
+ * the coder count was decided by plan shape + key availability only, with
+ * no memory input anywhere on the path.
+ *
+ * How many coders may run CONCURRENTLY right now, given current heap:
+ *
+ *   ceiling  = old-space size (oldSpaceCeilingMB — the `--max-old-space-
+ *              size` value, 256 MB on Render). CRITICALLY NOT
+ *              `heap_size_limit`: R4 measured heap_size_limit ≈ 448 MB
+ *              under `--max-old-space-size=256` while the process dies
+ *              at ~256 MB — using it would read ~190 MB of headroom
+ *              that does not exist.
+ *   target   = 70% of the ceiling — planned coder memory must never push
+ *              heap past this line.
+ *   reserve  = per concurrent coder: Antigravity 64 MB (whole snapshot
+ *              tarball buffered in heap + full file contents + joined
+ *              mega-string — R1 §2.3), chat 32 MB (whole non-streaming
+ *              response buffered several times over — R1 §2.2).
+ *   affordable = floor(max(0, target - heapUsed) / reserve)
+ *
+ * Returns 0 when heapUsed is already at/above 70% of the ceiling — the
+ * caller must NOT launch coders at all then (tryRunParallelBuild returns
+ * null so the serial main-agent path builds the files). Otherwise the
+ * result is clamped to 1..PARALLEL_CODERS_MAX.
+ *
+ * Worked example at the incident's numbers (ceiling 256 MB, heapUsed
+ * 88 MB, Antigravity): floor((179 - 88) / 64) = 1 — the turn runs its
+ * parts in waves of 1 instead of 4 concurrent snapshot downloads.
+ */
+export function memoryAwareCoderCap(coderEngine?: CoderEngine): number {
+  const ceilingMB = oldSpaceCeilingMB();
+  const heapUsedMB = process.memoryUsage().heapUsed / 1048576;
+  const targetMB = ceilingMB * 0.70;
+  if (heapUsedMB >= targetMB) return 0;
+  const reserveMB = coderEngine === 'antigravity' ? 64 : 32;
+  const affordable = Math.floor((targetMB - heapUsedMB) / reserveMB);
+  return Math.min(PARALLEL_CODERS_MAX, Math.max(1, affordable));
+}
 
 /** Per-worker output cap — matches the per-round loop cap (STEP 10). */
 export const PARALLEL_CODER_MAX_TOKENS = 8000;
@@ -1518,7 +1562,16 @@ export async function runParallelCoders(opts: {
     // 04:08 turn ran 4 parallel Hydrogen coders with no memory evidence
     // either way. Log RSS/heap once before spawning and once per coder
     // spawn, so the next heavy turn's peak is visible in the log.
-    logMemoryUsage(`parallel-build session=${opts.sessionId} spawning ${String(n)} coders: ${parts.map((p) => p.title).join(' | ')}`);
+    // Memory-fix round S1 (2026-12-10): the spawn line also carries the
+    // heap limit + heapUsed/limit % (heapLimitSummary) and the wave size
+    // the memory-aware cap allows, so a reader can judge headroom
+    // without knowing render.yaml. waveSize is computed once here and
+    // reused by the launch and the retry pass below — never 0 here:
+    // a 0 cap means tryRunParallelBuild already returned null; a direct
+    // runParallelCoders caller still gets sequential waves of 1 rather
+    // than a launch of 0 or an unbounded wait for headroom.
+    const waveSize = Math.max(1, memoryAwareCoderCap(opts.coderEngine));
+    logMemoryUsage(`parallel-build session=${opts.sessionId} spawning ${String(n)} coders in waves of ${String(waveSize)}: ${parts.map((p) => p.title).join(' | ')} ${heapLimitSummary()}`);
 
     // Snapshot previous index.html and prepare merge helpers BEFORE Pass 1 so
     // disjoint coders can merge and update UI immediately as each finishes.
@@ -1779,136 +1832,145 @@ export async function runParallelCoders(opts: {
     };
 
     try {
-      // Launch ALL workers together and merge each part as soon as it finishes
-      // (after any earlier overlapping part has finished its merge).
-      await Promise.all(
-        parts.map(async (part, i) => {
-          logMemoryUsage(`parallel-build session=${opts.sessionId} coder ${String(i + 1)}/${String(n)} spawn part=${part.title}`);
-          const s = Date.now();
-          const userPrompt = coderUserPrompt(opts.task, partArchitectures[i], i, n, part);
-          try {
-            const callRes = await coderFn({
-              system: CODER_SYSTEM,
-              user: userPrompt,
-              chain: codingChain(),
-              pinKeyId: keys[i].id,
-              pinKeyFingerprint: keyFingerprint(keys[i].key),
-              leaseHolder,
-              ownerKey: runOwnerKey,
-              googleSub: runGoogleSub,
-              maxTokens: parallelCoderMaxTokensForPart(part.files.length),
-              timeoutMs: PARALLEL_CODER_TIMEOUT_MS,
-              signal: runAbort.signal,
-            });
-            const value: WorkerCallOutput = { ...callRes, userPrompt, startedAt: s, endedAt: Date.now() };
-            settled[i] = { status: 'fulfilled', value };
-          } catch (reason: unknown) {
-            settled[i] = { status: 'rejected', reason };
-          } finally {
-            activeCoders.delete(i);
-          }
+      // Memory-fix round S1 (2026-12-10): wave batching — parts launch
+      // in waves of `waveSize` (memoryAwareCoderCap, computed above) and
+      // each wave's Promise.all is awaited before the next wave launches,
+      // so at most waveSize coders are ever in flight at once. This
+      // bounds simultaneous in-flight coders for ANY caller of
+      // runParallelCoders, not only tryRunParallelBuild. Merge/overlap
+      // semantics are unchanged: a part still merges as soon as it
+      // finishes (after any earlier overlapping part's merge), and the
+      // merge lock still serialises merges.
+      const launchPart = async (part: BuildPart, i: number): Promise<void> => {
+        logMemoryUsage(`parallel-build session=${opts.sessionId} coder ${String(i + 1)}/${String(n)} spawn part=${part.title}`);
+        const s = Date.now();
+        const userPrompt = coderUserPrompt(opts.task, partArchitectures[i], i, n, part);
+        try {
+          const callRes = await coderFn({
+            system: CODER_SYSTEM,
+            user: userPrompt,
+            chain: codingChain(),
+            pinKeyId: keys[i].id,
+            pinKeyFingerprint: keyFingerprint(keys[i].key),
+            leaseHolder,
+            ownerKey: runOwnerKey,
+            googleSub: runGoogleSub,
+            maxTokens: parallelCoderMaxTokensForPart(part.files.length),
+            timeoutMs: PARALLEL_CODER_TIMEOUT_MS,
+            signal: runAbort.signal,
+          });
+          const value: WorkerCallOutput = { ...callRes, userPrompt, startedAt: s, endedAt: Date.now() };
+          settled[i] = { status: 'fulfilled', value };
+        } catch (reason: unknown) {
+          settled[i] = { status: 'rejected', reason };
+        } finally {
+          activeCoders.delete(i);
+        }
 
-          try {
-            if (overlapDeps[i].length > 0) {
-              await Promise.all(overlapDeps[i].map((j) => mergeDonePromises[j]));
+        try {
+          if (overlapDeps[i].length > 0) {
+            await Promise.all(overlapDeps[i].map((j) => mergeDonePromises[j]));
+          }
+          await withMergeLock(async () => {
+            const key = keys[i];
+            const item = settled[i];
+            const fulfilled = item.status === 'fulfilled' ? item.value : null;
+            const durationMs = fulfilled ? fulfilled.endedAt - fulfilled.startedAt : Date.now() - s;
+            const base: ParallelCoderPartResult = {
+              title: part.title,
+              files: part.files,
+              keyId: fulfilled?.keyId ?? key.id,
+              provider: fulfilled?.provider ?? key.provider,
+              ...(key.group ? { groupName: key.group } : {}),
+              model: fulfilled ? fulfilled.model : 'unknown',
+              status: 'failed',
+              durationMs,
+              startedAt: fulfilled ? fulfilled.startedAt : s,
+              endedAt: fulfilled ? fulfilled.endedAt : Date.now(),
+              promptTokens: fulfilled ? (fulfilled.usage?.prompt_tokens ?? estimateTokens(fulfilled.userPrompt)) : 0,
+              completionTokens: fulfilled ? (fulfilled.usage?.completion_tokens ?? estimateTokens(fulfilled.text || '')) : 0,
+              estimated: fulfilled ? !fulfilled.usage : false,
+            };
+            if (opts.isCancelled?.()) {
+              partResults[i] = { ...base, status: 'skipped' };
+              emitCoderStep(
+                i,
+                `Parallel coder ${String(i + 1)}/${String(n)} cancelled — ${part.title}`,
+                'error',
+                withGroup(`Cancelled before merge — coder output discarded.\n${renderCompletionOutput(i, 1)}`, key.group),
+                Math.max(0.1, (Date.now() - startedAt) / 1000),
+              );
+              return;
             }
-            await withMergeLock(async () => {
-              const key = keys[i];
-              const item = settled[i];
-              const fulfilled = item.status === 'fulfilled' ? item.value : null;
-              const durationMs = fulfilled ? fulfilled.endedAt - fulfilled.startedAt : Date.now() - s;
-              const base: ParallelCoderPartResult = {
-                title: part.title,
-                files: part.files,
-                keyId: fulfilled?.keyId ?? key.id,
-                provider: fulfilled?.provider ?? key.provider,
-                ...(key.group ? { groupName: key.group } : {}),
-                model: fulfilled ? fulfilled.model : 'unknown',
-                status: 'failed',
-                durationMs,
-                startedAt: fulfilled ? fulfilled.startedAt : s,
-                endedAt: fulfilled ? fulfilled.endedAt : Date.now(),
-                promptTokens: fulfilled ? (fulfilled.usage?.prompt_tokens ?? estimateTokens(fulfilled.userPrompt)) : 0,
-                completionTokens: fulfilled ? (fulfilled.usage?.completion_tokens ?? estimateTokens(fulfilled.text || '')) : 0,
-                estimated: fulfilled ? !fulfilled.usage : false,
-              };
-              if (opts.isCancelled?.()) {
-                partResults[i] = { ...base, status: 'skipped' };
-                emitCoderStep(
-                  i,
-                  `Parallel coder ${String(i + 1)}/${String(n)} cancelled — ${part.title}`,
-                  'error',
-                  withGroup(`Cancelled before merge — coder output discarded.\n${renderCompletionOutput(i, 1)}`, key.group),
-                  Math.max(0.1, (Date.now() - startedAt) / 1000),
-                );
-                return;
-              }
-              if (item.status === 'rejected') {
-                const reason: unknown = item.reason;
-                const reasonMsg = reason instanceof Error
-                  ? reason.message
-                  : typeof reason === 'string'
-                    ? reason
-                    : 'coder call failed';
-                for (const f of part.files) failedSet.add(f);
-                lastTextByPart[i] = null;
-                wroteAnyByPart[i] = false;
-                retryableErrorByPart[i] = undefined;
-                perFileErrorsByPart[i] = {};
-                deterministicErrorFilesByPart[i] = [];
-                partResults[i] = { ...base, failureReason: `coder call failed: ${reasonMsg.slice(0, 200)}`, rawPreview: '' };
-                emitCoderStep(
-                  i,
-                  `Parallel coder ${String(i + 1)}/${String(n)} failed — ${part.title}`,
-                  'error',
-                  withGroup(`Coder call failed: ${reasonMsg.slice(0, 200)}\n${renderCompletionOutput(i, 1)}`, key.group),
-                  Math.max(0.1, durationMs / 1000),
-                );
-                opts.sendEvent?.({
-                  type: 'action',
-                  action: `⚠️ Parallel coder ${String(i + 1)}/${String(n)} failed (${part.title})`,
-                });
-                return;
-              }
-              lastTextByPart[i] = item.value.text;
-              const merged = await mergePart(i, item.value.text, 1, durationMs);
-              const wroteAny = merged.wroteAny;
-              // L3: every file already written by an overlapping coder —
-              // the part is done (its files are on disk), not failed.
-              const doneElsewhere = !wroteAny && merged.allWrittenElsewhere;
-              const done = wroteAny || doneElsewhere;
-              wroteAnyByPart[i] = wroteAny;
-              retryableErrorByPart[i] = merged.retryableError;
-              perFileErrorsByPart[i] = merged.perFileErrors;
-              deterministicErrorFilesByPart[i] = merged.deterministicErrorFiles;
-              if (!done) {
-                console.warn(`[parallel-build] coder ${String(i + 1)}/${String(n)} (${key.id}, ${fulfilled?.model ?? 'unknown'}) wrote nothing — ${merged.writeError ?? diagnoseCoderOutput(item.value.text, part.files).hint}`);
-              }
-              const firstReasons = [...new Set(Object.values(merged.perFileErrors))];
-              partResults[i] = {
-                ...base,
-                status: done ? 'done' : 'failed',
-                ...(done ? {} : {
-                  failureReason: firstReasons.length > 0
-                    ? firstReasons.join('; ')
-                    : (merged.writeError ?? diagnoseCoderOutput(item.value.text, part.files).hint),
-                  ...(Object.keys(merged.perFileErrors).length > 0 ? { perFileReasons: merged.perFileErrors } : {}),
-                  rawPreview: item.value.text.slice(0, 500),
-                }),
-              };
-              const partDoneCount = part.files.filter((f) => writtenSet.has(f)).length;
+            if (item.status === 'rejected') {
+              const reason: unknown = item.reason;
+              const reasonMsg = reason instanceof Error
+                ? reason.message
+                : typeof reason === 'string'
+                  ? reason
+                  : 'coder call failed';
+              for (const f of part.files) failedSet.add(f);
+              lastTextByPart[i] = null;
+              wroteAnyByPart[i] = false;
+              retryableErrorByPart[i] = undefined;
+              perFileErrorsByPart[i] = {};
+              deterministicErrorFilesByPart[i] = [];
+              partResults[i] = { ...base, failureReason: `coder call failed: ${reasonMsg.slice(0, 200)}`, rawPreview: '' };
+              emitCoderStep(
+                i,
+                `Parallel coder ${String(i + 1)}/${String(n)} failed — ${part.title}`,
+                'error',
+                withGroup(`Coder call failed: ${reasonMsg.slice(0, 200)}\n${renderCompletionOutput(i, 1)}`, key.group),
+                Math.max(0.1, durationMs / 1000),
+              );
               opts.sendEvent?.({
                 type: 'action',
-                action: done
-                  ? `✅ Parallel coder ${String(i + 1)}/${String(n)} finished (${String(partDoneCount)}/${String(part.files.length)} files)${doneElsewhere ? ' — files written by another coder' : ''}`
-                  : `⚠️ Parallel coder ${String(i + 1)}/${String(n)} wrote 0/${String(part.files.length)} files — checking retry`,
+                action: `⚠️ Parallel coder ${String(i + 1)}/${String(n)} failed (${part.title})`,
               });
+              return;
+            }
+            lastTextByPart[i] = item.value.text;
+            const merged = await mergePart(i, item.value.text, 1, durationMs);
+            const wroteAny = merged.wroteAny;
+            // L3: every file already written by an overlapping coder —
+            // the part is done (its files are on disk), not failed.
+            const doneElsewhere = !wroteAny && merged.allWrittenElsewhere;
+            const done = wroteAny || doneElsewhere;
+            wroteAnyByPart[i] = wroteAny;
+            retryableErrorByPart[i] = merged.retryableError;
+            perFileErrorsByPart[i] = merged.perFileErrors;
+            deterministicErrorFilesByPart[i] = merged.deterministicErrorFiles;
+            if (!done) {
+              console.warn(`[parallel-build] coder ${String(i + 1)}/${String(n)} (${key.id}, ${fulfilled?.model ?? 'unknown'}) wrote nothing — ${merged.writeError ?? diagnoseCoderOutput(item.value.text, part.files).hint}`);
+            }
+            const firstReasons = [...new Set(Object.values(merged.perFileErrors))];
+            partResults[i] = {
+              ...base,
+              status: done ? 'done' : 'failed',
+              ...(done ? {} : {
+                failureReason: firstReasons.length > 0
+                  ? firstReasons.join('; ')
+                  : (merged.writeError ?? diagnoseCoderOutput(item.value.text, part.files).hint),
+                ...(Object.keys(merged.perFileErrors).length > 0 ? { perFileReasons: merged.perFileErrors } : {}),
+                rawPreview: item.value.text.slice(0, 500),
+              }),
+            };
+            const partDoneCount = part.files.filter((f) => writtenSet.has(f)).length;
+            opts.sendEvent?.({
+              type: 'action',
+              action: done
+                ? `✅ Parallel coder ${String(i + 1)}/${String(n)} finished (${String(partDoneCount)}/${String(part.files.length)} files)${doneElsewhere ? ' — files written by another coder' : ''}`
+                : `⚠️ Parallel coder ${String(i + 1)}/${String(n)} wrote 0/${String(part.files.length)} files — checking retry`,
             });
-          } finally {
-            mergeDoneResolvers[i]();
-          }
-        }),
-      );
+          });
+        } finally {
+          mergeDoneResolvers[i]();
+        }
+      };
+      for (let w = 0; w < parts.length; w += waveSize) {
+        const wave = parts.slice(w, w + waveSize);
+        await Promise.all(wave.map((part, k) => launchPart(part, w + k)));
+      }
 
       const ledger = opts.usageLedger;
       if (ledger) {
@@ -1927,6 +1989,28 @@ export async function runParallelCoders(opts: {
           });
         });
       }
+
+      // Memory-fix round S1 (2026-12-10): drop a finished coder's
+      // retained full texts promptly. settled[i].value.text (the whole
+      // response, up to the 32k-token cap) and lastTextByPart[i] (a
+      // second full copy, kept for retry diagnosis) otherwise live
+      // until runParallelCoders returns — while the remaining coders
+      // still run. partResults already carries the 500-char preview,
+      // the ledger above already read the texts, and the merge already
+      // ran, so nothing below needs them for a part that wrote
+      // successfully. A failed part's copy is kept ONLY until the retry
+      // decision (failedIdx) is made — see below.
+      const dropRetainedText = (i: number): void => {
+        const item = settled[i];
+        if (item?.status === 'fulfilled') item.value.text = '';
+        lastTextByPart[i] = null;
+      };
+      // A part that merged successfully needs its texts no more — free
+      // them before the retry pass, so a finished coder's full text
+      // does not sit in heap while the retries run.
+      wroteAnyByPart.forEach((wrote, i) => {
+        if (wrote) dropRetainedText(i);
+      });
 
       if (opts.isCancelled?.()) {
         // L2: coders already ran (and may have written files) by this
@@ -1976,6 +2060,18 @@ export async function runParallelCoders(opts: {
       const hasRetryableFile = parts[i].files.some((f) => !denied.has(f) && !writtenSet.has(f));
       return hasRetryableFile ? i : -1;
     }).filter((i) => i >= 0);
+    // Memory-fix round S1: a failed part that will NOT be retried needs
+    // its diagnosis copy no more — the retry decision (failedIdx) is
+    // made, and partResults already carries the failure reason +
+    // 500-char preview. Retried parts keep theirs: the retry pass reads
+    // lastTextByPart[i] for its diagnosis (and, on retry failure, for
+    // the rawPreview).
+    {
+      const retrySet = new Set(failedIdx);
+      wroteAnyByPart.forEach((wrote, i) => {
+        if (!wrote && !retrySet.has(i)) dropRetainedText(i);
+      });
+    }
     if (failedIdx.length && !opts.isCancelled?.()) {
       // Element type carries `| undefined`: the spare list may be
       // shorter than failedIdx (pool short, or a test passing fewer
@@ -2020,55 +2116,67 @@ export async function runParallelCoders(opts: {
       // L36: retry start times — a rejected retry carries no timing, so
       // the real duration needs its own record (not a hardcoded 0.1s).
       const retryStartedAt: number[] = [];
-      const retrySettled = await Promise.allSettled(
-        failedIdx.map(async (i, p) => {
-          const s = Date.now();
-          retryStartedAt[p] = s;
-          const spare = spareKeys[p];
-          const firstText = lastTextByPart[i];
-          const diagnosis = firstText !== null ? diagnoseCoderOutput(firstText, parts[i].files) : null;
-          // PAR-M2: retry only files that are neither written nor
-          // deterministically denied — a denied file is never re-asked
-          // (it would be denied again), and a written file is never
-          // re-written.
-          const denied = new Set(deterministicErrorFilesByPart[i] ?? []);
-          const missing = parts[i].files.filter((f) => !writtenSet.has(f) && !denied.has(f));
-          // Truncation is deterministic at the same cap for the whole
-          // part, so the retry asks for ONE missing file only — 8000
-          // tokens is ample for a single file, and the rest fall to the
-          // main agent exactly like a partial success.
-          const retryFiles = diagnosis?.kind === 'truncated' && missing.length > 0
-            ? missing.slice(0, 1)
-            : missing;
-          retryFilesByPart.set(i, retryFiles);
-          const retryPart: BuildPart = {
-            title: retryFiles.length === parts[i].files.length ? parts[i].title : `${parts[i].title} (missing: ${retryFiles.join(', ')})`,
-            files: retryFiles,
-          };
-          // R1 M3: the retry hint names the CONTENT failure when there
-          // is one (an Aider SEARCH miss tells the retry exactly which
-          // SEARCH text to fix); otherwise the parser diagnosis.
-          const hint = retryableErrorByPart[i] ?? (diagnosis ? diagnosis.hint : 'coder call failed');
-          const userPrompt = coderRetryPrompt(opts.task, partArchitectures[i], i, n, retryPart, hint);
-          // Cheap-chain CHAT retry (retryCoderFn) — never a second
-          // Antigravity interaction, even when the first attempt ran on
-          // Antigravity.
-          const { text, model, usage, keyId, provider } = await retryCoderFn({
-            system: CODER_SYSTEM,
-            user: userPrompt,
-            chain: cheapChain(),
-            pinKeyId: spare?.id,
-            pinKeyFingerprint: spare ? keyFingerprint(spare.key) : undefined,
-            leaseHolder,
-            ownerKey: runOwnerKey,
-            googleSub: runGoogleSub,
-            maxTokens: parallelCoderMaxTokensForPart(retryFiles.length),
-            timeoutMs: PARALLEL_CODER_TIMEOUT_MS,
-            signal: runAbort.signal,
-          });
-          return { text, model, usage, keyId, provider, userPrompt, startedAt: s, endedAt: Date.now() };
-        }),
-      );
+      // Memory-fix round S1 (2026-12-10): the retry pass is wave-batched
+      // with the SAME wave size as the first attempt, so a burst of
+      // simultaneous retries cannot re-create the peak the cap just
+      // avoided. The retry always runs on the cheap CHAT chain, so the
+      // first-attempt wave size (Antigravity reserve when the first
+      // attempt was Antigravity) is conservative for it. Results are
+      // collected in failedIdx order, exactly as Promise.allSettled
+      // over the whole list returned them.
+      const retryOnePart = async (i: number, p: number): Promise<{ text: string; model: string; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_tokens?: number }; keyId?: string; provider?: string; userPrompt: string; startedAt: number; endedAt: number }> => {
+        const s = Date.now();
+        retryStartedAt[p] = s;
+        const spare = spareKeys[p];
+        const firstText = lastTextByPart[i];
+        const diagnosis = firstText !== null ? diagnoseCoderOutput(firstText, parts[i].files) : null;
+        // PAR-M2: retry only files that are neither written nor
+        // deterministically denied — a denied file is never re-asked
+        // (it would be denied again), and a written file is never
+        // re-written.
+        const denied = new Set(deterministicErrorFilesByPart[i] ?? []);
+        const missing = parts[i].files.filter((f) => !writtenSet.has(f) && !denied.has(f));
+        // Truncation is deterministic at the same cap for the whole
+        // part, so the retry asks for ONE missing file only — 8000
+        // tokens is ample for a single file, and the rest fall to the
+        // main agent exactly like a partial success.
+        const retryFiles = diagnosis?.kind === 'truncated' && missing.length > 0
+          ? missing.slice(0, 1)
+          : missing;
+        retryFilesByPart.set(i, retryFiles);
+        const retryPart: BuildPart = {
+          title: retryFiles.length === parts[i].files.length ? parts[i].title : `${parts[i].title} (missing: ${retryFiles.join(', ')})`,
+          files: retryFiles,
+        };
+        // R1 M3: the retry hint names the CONTENT failure when there
+        // is one (an Aider SEARCH miss tells the retry exactly which
+        // SEARCH text to fix); otherwise the parser diagnosis.
+        const hint = retryableErrorByPart[i] ?? (diagnosis ? diagnosis.hint : 'coder call failed');
+        const userPrompt = coderRetryPrompt(opts.task, partArchitectures[i], i, n, retryPart, hint);
+        // Cheap-chain CHAT retry (retryCoderFn) — never a second
+        // Antigravity interaction, even when the first attempt ran on
+        // Antigravity.
+        const { text, model, usage, keyId, provider } = await retryCoderFn({
+          system: CODER_SYSTEM,
+          user: userPrompt,
+          chain: cheapChain(),
+          pinKeyId: spare?.id,
+          pinKeyFingerprint: spare ? keyFingerprint(spare.key) : undefined,
+          leaseHolder,
+          ownerKey: runOwnerKey,
+          googleSub: runGoogleSub,
+          maxTokens: parallelCoderMaxTokensForPart(retryFiles.length),
+          timeoutMs: PARALLEL_CODER_TIMEOUT_MS,
+          signal: runAbort.signal,
+        });
+        return { text, model, usage, keyId, provider, userPrompt, startedAt: s, endedAt: Date.now() };
+      };
+      const retrySettled: Array<PromiseSettledResult<Awaited<ReturnType<typeof retryOnePart>>>> = [];
+      for (let w = 0; w < failedIdx.length; w += waveSize) {
+        const wave = failedIdx.slice(w, w + waveSize);
+        const waveResults = await Promise.allSettled(wave.map((i, k) => retryOnePart(i, w + k)));
+        retrySettled.push(...waveResults);
+      }
       if (ledger) {
         retrySettled.forEach((rs, p) => {
           if (rs.status !== 'fulfilled') return;
@@ -2192,6 +2300,13 @@ export async function runParallelCoders(opts: {
           ...(Object.keys(mergedReasons).length > 0 ? { perFileReasons: mergedReasons } : {}),
           rawPreview: done ? undefined : v.text.slice(0, 500),
         };
+        // Memory-fix round S1: the retry is merged — a part that ended
+        // done needs neither attempt's text any more (partResults
+        // carries the outcome; the retry's rawPreview was sliced above
+        // only for still-failed parts). A still-failed part keeps its
+        // copies; the run returns right after this block, so they
+        // become GC-eligible with the function frame.
+        if (wroteAny) dropRetainedText(i);
       }
     }
 
@@ -2346,12 +2461,30 @@ export async function tryRunParallelBuild(opts: {
     await Promise.allSettled(keys.map((k) => releaseKey(k.provider, k.key, leaseHolder, k.googleSub ?? undefined)));
     return null;
   }
-  // Fewer keys than parts (or heavily skewed parts): deal files evenly
+  // Memory-fix round S1 (2026-12-10): the memory-aware cap is the third
+  // min-term beside the key gate. 0 means heap is already at/above 70%
+  // of the old-space ceiling — do not launch coders at all; return null
+  // so the existing serial main-agent path builds the files (the
+  // fail-soft fallback), releasing every lease promptly as above.
+  const memoryCoders = memoryAwareCoderCap(opts.coderEngine);
+  if (memoryCoders === 0) {
+    console.warn(`[parallel-build] session=${opts.sessionId} heap at/above 70% of old-space ceiling (${heapLimitSummary()}) — staying serial`);
+    await Promise.allSettled(keys.map((k) => releaseKey(k.provider, k.key, leaseHolder, k.googleSub ?? undefined)));
+    return null;
+  }
+  // Fewer keys / less memory headroom than parts: deal files evenly
   // across the active coder pool so no single coder stalls on 10+ files.
-  const useParts = parts.length > keys.length
-    ? balanceParts(parts, keys.length)
-    : (needsRebalance || keys.length > parts.length)
-      ? balanceParts(parts, keys.length, true)
+  // Keys leased beyond the memory cap are released promptly — the run
+  // only ever sees activeCoders keys, and a lease never lingers to TTL.
+  const activeCoders = Math.min(keys.length, memoryCoders);
+  const activeKeys = keys.slice(0, activeCoders);
+  if (activeKeys.length < keys.length) {
+    await Promise.allSettled(keys.slice(activeCoders).map((k) => releaseKey(k.provider, k.key, leaseHolder, k.googleSub ?? undefined)));
+  }
+  const useParts = parts.length > activeCoders
+    ? balanceParts(parts, activeCoders)
+    : (needsRebalance || activeCoders > parts.length)
+      ? balanceParts(parts, activeCoders, true)
       : parts;
   // M31: coders get the plan's design section (not a blind 3000-char
   // prefix). Per-file contracts are NOT appended here: runParallelCoders
@@ -2375,7 +2508,7 @@ export async function tryRunParallelBuild(opts: {
     architecture,
     planText: opts.planText,
     parts: useParts,
-    keys,
+    keys: activeKeys,
     sessionId: opts.sessionId,
     execCtx: opts.execCtx,
     sendEvent: opts.sendEvent,
