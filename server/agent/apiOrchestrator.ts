@@ -8867,6 +8867,18 @@ const REPO_WORK_TRIGGER_RE =
 /** "Continue"-style resumes of an interrupted repo-work run. */
 const REPO_WORK_CONTINUE_RE = /^\s*(continue|resume|carry on|keep going)\b/i;
 
+/** R2-P1-S09 H1: parse the import session id out of a github_import
+ * success message. The id is built from the RAW repo name
+ * (`import_<repo>_<time36>`), so the class must admit `-` and `.`
+ * — both legal and extremely common in GitHub repo names
+ * (website-builder-agent, foo.github.io). The old `[A-Za-z0-9_]`
+ * class truncated at the first hyphen/dot and the next step died
+ * with a misleading ENOENT after a successful clone. */
+export function parseRepoWorkImportSessionId(message: string | null | undefined): string | null {
+  const match = /projects\/(import_[A-Za-z0-9_.-]+)/.exec(message ?? '');
+  return match ? match[1] : null;
+}
+
 function repoWorkPhaseLabel(phase: RepoWorkPhase): string {
   switch (phase) {
     case 'imported': return 'Importing repo';
@@ -8987,11 +8999,10 @@ function buildRepoWorkStepDeps(params: RepoWorkStepDepsParams): RepoWorkFlowDeps
       const err = strField(result, 'error');
       if (err) throw new Error(`Repo-work import failed: ${err}`);
       const message = strField(result, 'message');
-      const match = /projects\/(import_[A-Za-z0-9_]+)/.exec(message ?? '');
-      if (!match) {
+      const importSessionId = parseRepoWorkImportSessionId(message);
+      if (!importSessionId) {
         throw new Error('Repo-work import succeeded but the import session id could not be read from the tool result.');
       }
-      const importSessionId = match[1];
       const importDir = path.resolve(process.cwd(), 'projects', importSessionId);
       await fs.stat(importDir);
       return { importSessionId, importDir };
@@ -9438,7 +9449,7 @@ export async function handleOrchestratedChat(
     && (repoWorkParsed.issueNumber !== undefined
       || /github\.com\//i.test(initialLastMessage)
       || REPO_WORK_TRIGGER_RE.test(initialLastMessage)));
-  const existingRepoWork = (repoWorkIsTrigger || req.resumeFromRestart)
+  const existingRepoWork = (repoWorkIsTrigger || req.resumeFromRestart || REPO_WORK_CONTINUE_RE.test(initialLastMessage))
     ? await loadRepoWorkCheckpoint(effectiveSessionId, req.pairingId ?? null)
     : null;
   const repoWorkResume = !repoWorkParsed && !!existingRepoWork

@@ -246,8 +246,16 @@ async function fetchText(url: string, timeoutMs = 20000): Promise<string> {
   }
 }
 
-function parseOwnerRepo(input: string): { owner: string; repo: string } {
-  const m = input.trim().replace(/\.git$/, '').match(/(?:github\.com\/)?([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)/);
+export function parseOwnerRepo(input: string): { owner: string; repo: string } {
+  // R2-P1-S09 L1: anchored — accept exactly `owner/repo` or a
+  // github.com URL (optional scheme, optional www, optional trailing
+  // `.git` / `/`). Anything else — a look-alike host
+  // (github.com.evil.com), a non-GitHub host, extra path segments
+  // (owner/repo/tree/main, owner/repo/../../etc) — is rejected with
+  // the plain-words error instead of silently parsing the wrong pair
+  // out of the middle of the string.
+  const cleaned = input.trim().replace(/\/+$/, '').replace(/\.git$/, '');
+  const m = /^(?:https?:\/\/(?:www\.)?github\.com\/|github\.com\/)?([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/.exec(cleaned);
   if (!m) throw new Error(`Could not parse owner/repo from "${input}". Use owner/repo or a GitHub URL.`);
   return { owner: m[1], repo: m[2] };
 }
@@ -1478,6 +1486,59 @@ const IMPORT_MAX_TOTAL_BYTES = 10 * 1024 * 1024;
  * not misclassified as an auth failure. */
 function isAuthCloneFailure(msg: string): boolean {
   return /could not read Username|could not read Password|Authentication failed|Invalid username or password|repository .* not found|remote: Repository not found|returned error: 40[13]|HTTP 40[13]/i.test(msg);
+/** R2-P1-S09 L2: bounded retention for `projects/import_*` dirs.
+ * execGithubImport creates one dir per import and never removed
+ * them, so repeated imports accumulated unboundedly on the 512 MB
+ * Render disk. Same shape as the pruneSessionOwners bound in
+ * sessionOwnership.ts: delete dirs older than IMPORT_PRUNE_MAX_AGE_MS
+ * (default 7 days), then cap the count at IMPORT_PRUNE_MAX_COUNT
+ * (default 20), oldest first. Only `import_*` dirs under
+ * `<root>/projects` are ever touched; a missing projects/ dir is a
+ * no-op returning 0. Best-effort per dir — an undeletable dir is left
+ * for the next prune, never thrown. Runs after each successful import
+ * and once at boot (wireNexusScheduler). */
+const IMPORT_PRUNE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const IMPORT_PRUNE_MAX_COUNT = 20;
+
+export async function pruneImportedRepos(
+  rootDir: string = process.cwd(),
+  opts: { maxAgeMs?: number; maxCount?: number; now?: number } = {},
+): Promise<number> {
+  const maxAgeMs = opts.maxAgeMs ?? IMPORT_PRUNE_MAX_AGE_MS;
+  const maxCount = opts.maxCount ?? IMPORT_PRUNE_MAX_COUNT;
+  const now = opts.now ?? Date.now();
+  const projectsDir = path.join(rootDir, 'projects');
+  let entries;
+  try {
+    entries = await fs.readdir(projectsDir, { withFileTypes: true });
+  } catch {
+    return 0; // No projects/ dir (or unreadable) — nothing to prune.
+  }
+  const imports: { name: string; mtimeMs: number }[] = [];
+  for (const e of entries) {
+    if (!e.isDirectory() || !e.name.startsWith('import_')) continue;
+    try {
+      const st = await fs.stat(path.join(projectsDir, e.name));
+      imports.push({ name: e.name, mtimeMs: st.mtimeMs });
+    } catch { /* Unreadable dir: leave it alone. */ }
+  }
+  // Oldest first, so both the age cut and the count cap evict the
+  // stalest imports first; the just-created import is always newest.
+  imports.sort((a, b) => a.mtimeMs - b.mtimeMs);
+  const doomed = new Set<string>();
+  for (const imp of imports) {
+    if (now - imp.mtimeMs > maxAgeMs) doomed.add(imp.name);
+  }
+  const survivors = imports.filter((i) => !doomed.has(i.name));
+  for (let i = 0; i < survivors.length - maxCount; i++) doomed.add(survivors[i].name);
+  let removed = 0;
+  for (const name of doomed) {
+    try {
+      await fs.rm(path.join(projectsDir, name), { recursive: true, force: true });
+      removed++;
+    } catch { /* Best-effort: left for the next prune. */ }
+  }
+  return removed;
 }
 
 async function execGithubImport(args: ToolArgs, pairingId?: string | null): Promise<ToolResult> {
@@ -1654,6 +1715,11 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
     if (!ensureSessionAccess(importId, pairingId ?? null)) {
       return { error: `Import cloned into projects/${importId}/ but this browser cannot open it (ownership check failed for this pairing). The files are on disk; ask the owner browser to open projects/${importId}/.` };
     }
+
+    // R2-P1-S09 L2: bound the accumulated import dirs after every
+    // successful import (best-effort; a prune failure must never fail
+    // the import itself).
+    await pruneImportedRepos().catch(() => {});
 
     return {
       success: true,
@@ -3342,6 +3408,9 @@ let schedulerWired = false;
 export function wireNexusScheduler(): void {
   if (schedulerWired) return;
   schedulerWired = true;
+  // R2-P1-S09 L2: prune stale imported repos once at boot so
+  // projects/import_* cannot accumulate across restarts either.
+  pruneImportedRepos().catch(() => {});
   startNexusScheduler();
   onReminder((r) => {
     console.log(`[nexus-reminder] ${r.dueAt} — ${r.message}`);
