@@ -424,7 +424,15 @@ await check('static CLI-M1: async loaders ignore results after a session switch'
 
 await check('static CLI-M2 client: turn end and Stop settle working team statuses', () => {
   assert.ok(appSrc.includes('settleTeamStatuses'), 'a settle helper must exist');
-  assert.ok(appSrc.includes('settleTeamStatuses(turnFailedRef.current)'), "handleSend's finally must settle the strip");
+  // Slice C (2026-12-10, integration fix): handleSend's finally calls
+  // finalizeTurnUI, which settles the strip from the recorded outcome
+  // (failed OR cancelled settles as failed, a clean finish as done).
+  // The old literal settleTeamStatuses(turnFailedRef.current) call is
+  // gone — the settle moved inside finalizeTurnUI so it can defer
+  // while a re-attach is pending — but the intent is unchanged: turn
+  // end settles the strip, and Stop settles it immediately.
+  assert.ok(appSrc.includes('finalizeTurnUI(sessionId)'), "handleSend's finally must finalize (which settles the strip)");
+  assert.ok(appSrc.includes("settleTeamStatuses(stepsOutcome.kind === 'failed' || stepsOutcome.kind === 'cancelled')"), 'finalizeTurnUI must settle the strip from the turn outcome');
   assert.ok(appSrc.includes('settleTeamStatuses(true)'), 'Stop must settle the strip');
 });
 

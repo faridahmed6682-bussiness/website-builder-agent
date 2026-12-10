@@ -230,8 +230,22 @@ const fakeClient2 = Object.assign(new GoogleGenAI({ apiKey: 'fake-key-for-proof'
 const previewServer = http.createServer((req, res) => {
   const urlPath = decodeURIComponent((req.url || '/').split('?')[0]);
   const filePath = path.join(tmpDir, urlPath.replace(/^\/+/, ''));
+  // Serve the real content type per extension, like the production
+  // /projects static mount (express.static) does: the write path
+  // auto-injects PWA tags referencing ./icon.svg + manifest.webmanifest,
+  // and verify_live_preview's H18 content-type check fails an .svg
+  // served as text/html — the old blanket text/html made the resumed
+  // attempt burn a repair round on a MIME lie, not a real defect.
+  const ext = path.extname(filePath).toLowerCase();
+  const contentType = ext === '.svg' ? 'image/svg+xml'
+    : ext === '.webmanifest' ? 'application/manifest+json'
+    : ext === '.js' || ext === '.mjs' ? 'text/javascript; charset=utf-8'
+    : ext === '.css' ? 'text/css; charset=utf-8'
+    : ext === '.png' ? 'image/png'
+    : ext === '.json' ? 'application/json; charset=utf-8'
+    : 'text/html; charset=utf-8';
   fs.readFile(filePath).then((body) => {
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.writeHead(200, { 'Content-Type': contentType });
     res.end(body);
   }).catch(() => {
     res.writeHead(404, { 'Content-Type': 'text/plain' });

@@ -1236,10 +1236,29 @@ export async function finalizeActiveTurn(
   rec.pendingQuestion = null;
 
   const isSuccess = outcome.status === 'done';
+  // DIAGNOSIS §8.2.3 (integration fix, 2026-12-10): a step that never
+  // completed must carry WHY on the step itself — a bare flip to
+  // 'error' with no output and no reason is indistinguishable from a
+  // real failure of that step, and is exactly what the client used to
+  // render as the generic "Turn ended or timed out" filler. The reason
+  // is the turn's finalError when one is known, else a status-based
+  // fallback (never the generic client text). Steps that already carry
+  // their own details keep them. On success the running steps are
+  // taken as completed, so no reason is recorded.
+  const unfinishedReason = isSuccess
+    ? undefined
+    : (outcome.finalError ?? rec.finalError ?? `Turn ended (${outcome.status}) before this step completed.`);
   // Ensure no phantom 'running' / 'working' indicators persist after turn ends
   rec.actionSteps = rec.actionSteps.map((s) =>
     s.status === 'running'
-      ? { ...s, status: isSuccess ? 'done' : 'error', isError: !isSuccess }
+      ? {
+          ...s,
+          status: isSuccess ? 'done' : 'error',
+          isError: !isSuccess,
+          ...(!isSuccess && unfinishedReason !== undefined && !s.details
+            ? { details: unfinishedReason }
+            : {}),
+        }
       : s,
   );
   rec.teamStatuses = rec.teamStatuses.map((t) =>

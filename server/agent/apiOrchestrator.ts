@@ -5410,6 +5410,15 @@ export async function streamOpenAICompatible(
   // gate (tools.ts reads execCtx.userMessage): a destructive Railway
   // tool runs only when the user's own words asked for it.
   if (!execCtx.userMessage && rawUserPrompt) execCtx.userMessage = rawUserPrompt;
+  // INTEGRATION (2026-12-10): the deterministic compile check resolves
+  // the project dir from execCtx.sessionId (ownedSessionProjectDir).
+  // Direct loop callers (tests, probes) pass the session id in
+  // systemOptions only, leaving execCtx.sessionId undefined — the
+  // compile check then fails with "no session id" and the final check
+  // reports the turn "still failing" even though the build was repaired
+  // (test-r2-verify F-02 OA). Production callers already set it on
+  // execCtx (buildExecCtx), so this is a no-op there.
+  if (!execCtx.sessionId && systemOptions.sessionId) execCtx.sessionId = systemOptions.sessionId;
   // STEP 15 (a): resume from the checkpoint when a previous key already
   // ran rounds this turn — reuse the SAME messages array (shared by
   // reference, so pushes below persist into the checkpoint) instead of
@@ -6942,7 +6951,16 @@ The server will execute it immediately and send back the result so you can conti
   // the turn already reported what is still failing at the round
   // boundary; a re-verify here would burn more time (and another
   // build/test run) reporting what is already known.
-  if (didMutateFiles && !verificationDone && (repairCapStop as RepairBudgetCheck | null)?.capHit !== 'time') {
+  // INTEGRATION (2026-12-10): also run when verificationDone is
+  // already true but no compile verdict exists yet — the in-loop
+  // verify hooks (VERIFY-THEN-FIX text-round hook, verifyFinalToolRound)
+  // call verifyBuiltSite directly, so a turn can reach here "verified"
+  // with no deterministic compile verdict at all (the resumed-clean
+  // case: preview passed, verificationDone=true, no Built project step,
+  // no verdict). A compile failure here OVERRIDES the earlier pass —
+  // the build is not verified — and becomes the brief; a pass with
+  // verification already done needs no second verifyBuiltSite run.
+  if (didMutateFiles && (!verificationDone || !execCtx.lastCompileVerdict) && (repairCapStop as RepairBudgetCheck | null)?.capHit !== 'time') {
     const previewTarget = systemOptions.sessionId
       ? `/projects/${systemOptions.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
       : '/projects/index.html';
@@ -6956,14 +6974,22 @@ The server will execute it immediately and send back the result so you can conti
     // round machinery left outside the loop — see the comment above);
     // the honest "still failing" note below reports it.
     const finalCompile = await runDeterministicCompileCheck(sendEvent, execCtx);
-    const verification: Awaited<ReturnType<typeof verifyBuiltSite>> = finalCompile.ok
-      ? await verifyBuiltSite(previewTarget, sendEvent, execCtx)
-      : { ok: false, brief: finalCompile.brief, deterministicFailure: !finalCompile.timedOut };
+    const alreadyVerified = verificationDone;
+    const verification: Awaited<ReturnType<typeof verifyBuiltSite>> = !finalCompile.ok
+      ? { ok: false, brief: finalCompile.brief, deterministicFailure: !finalCompile.timedOut }
+      : alreadyVerified
+        ? { ok: true, brief: 'Already verified — deterministic compile verdict recorded.' }
+        : await verifyBuiltSite(previewTarget, sendEvent, execCtx);
     if (verification.ok) {
       verificationDone = true;
-      noteVisualQaSkipped(verification);
-      noteBuildTestSkipped(verification);
+      if (!alreadyVerified) {
+        noteVisualQaSkipped(verification);
+        noteBuildTestSkipped(verification);
+      }
     } else {
+      // A real compile failure overrides an earlier verifyBuiltSite
+      // pass: preview-OK does not excuse a failing type check.
+      verificationDone = false;
       lastVerificationBrief = verification.brief;
       // R2 N4: the give-up step is reachable HERE — the repair hooks are
       // guarded by the repair cap, so verifyFailures never exceeds 3
@@ -7083,6 +7109,10 @@ export async function runGeminiAgentLoop(
   // gate (tools.ts reads execCtx.userMessage): a destructive Railway
   // tool runs only when the user's own words asked for it.
   if (!execCtx.userMessage && rawUserPrompt) execCtx.userMessage = rawUserPrompt;
+  // INTEGRATION (2026-12-10): same sessionId normalization as the
+  // OpenAI loop above — the deterministic compile check needs
+  // execCtx.sessionId; direct callers pass it in systemOptions only.
+  if (!execCtx.sessionId && systemOptions.sessionId) execCtx.sessionId = systemOptions.sessionId;
   // Hoisted so the last-round tool-free request (below) carries the exact
   // same system instruction the chat was created with — a per-request
   // config replaces the chat config wholesale, it does not inherit it.
@@ -8186,7 +8216,12 @@ export async function runGeminiAgentLoop(
   // VER-M2(b): skip this re-verify when the TIME cap stopped the turn
   // (see the OpenAI loop's final check) — the turn already reported what
   // is still failing at the round boundary.
-  if (didMutateFiles && !verificationDone && (repairCapStop as RepairBudgetCheck | null)?.capHit !== 'time') {
+  // INTEGRATION (2026-12-10): also run when verificationDone is
+  // already true but no compile verdict exists yet — mirror of the
+  // OpenAI loop's final check above (in-loop verify hooks can mark a
+  // turn verified via verifyBuiltSite with no deterministic compile
+  // verdict). A compile failure overrides the earlier pass.
+  if (didMutateFiles && (!verificationDone || !execCtx.lastCompileVerdict) && (repairCapStop as RepairBudgetCheck | null)?.capHit !== 'time') {
     const previewTarget = systemOptions.sessionId
       ? `/projects/${systemOptions.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
       : '/projects/index.html';
@@ -8195,14 +8230,21 @@ export async function runGeminiAgentLoop(
     // failure skips verifyBuiltSite and becomes the verification brief,
     // so the turn ends with a real compile verdict instead of silence.
     const finalCompile = await runDeterministicCompileCheck(sendEvent, execCtx);
-    const verification: Awaited<ReturnType<typeof verifyBuiltSite>> = finalCompile.ok
-      ? await verifyBuiltSite(previewTarget, sendEvent, execCtx)
-      : { ok: false, brief: finalCompile.brief, deterministicFailure: !finalCompile.timedOut };
+    const alreadyVerified = verificationDone;
+    const verification: Awaited<ReturnType<typeof verifyBuiltSite>> = !finalCompile.ok
+      ? { ok: false, brief: finalCompile.brief, deterministicFailure: !finalCompile.timedOut }
+      : alreadyVerified
+        ? { ok: true, brief: 'Already verified — deterministic compile verdict recorded.' }
+        : await verifyBuiltSite(previewTarget, sendEvent, execCtx);
     if (verification.ok) {
       verificationDone = true;
-      noteVisualQaSkipped(verification);
-      noteBuildTestSkipped(verification);
+      if (!alreadyVerified) {
+        noteVisualQaSkipped(verification);
+        noteBuildTestSkipped(verification);
+      }
     } else {
+      // A real compile failure overrides an earlier verifyBuiltSite pass.
+      verificationDone = false;
       lastVerificationBrief = verification.brief;
       // R2 N4: the give-up step is reachable HERE (see the OpenAI
       // loop's final check) — a failure in this final check after the

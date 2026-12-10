@@ -173,6 +173,18 @@ function sseTextRound(text: string): string {
 
 // --- Seed live-shaped interrupted checkpoints -----------------------------
 async function seedInterruptedCheckpoint(sessionId: string, appSrc: string): Promise<void> {
+  // INTEGRATION FIX (2026-12-10): claim the session BEFORE writing
+  // its project files. claimSession refuses to claim a session that
+  // already has stored data (it reads as legacy-owned), so claiming
+  // after the files exist leaves the session legacy-owned and the
+  // resuming pairing ('pair_bg_e3', standing in for the owner's
+  // browser) is refused by ownedSessionProjectDir — the deterministic
+  // compile check then fails with "Access denied" instead of the real
+  // verdict. The live session was claimed by the owner's browser at
+  // creation, before any file existed; the seed must model that order.
+  // (Assertions untouched — only the fixture setup order changed.)
+  const ownerKey = ownerKeyForPairing('pair_bg_e3');
+  ensureSessionAccess(sessionId, ownerKey);
   const projDir = path.join(tmpDir, 'projects', sessionId);
   for (const [rel, content] of Object.entries(FILE_CONTENTS)) {
     const p = path.join(projDir, rel);
@@ -180,8 +192,6 @@ async function seedInterruptedCheckpoint(sessionId: string, appSrc: string): Pro
     await fs.writeFile(p, content, 'utf-8');
   }
   await fs.writeFile(path.join(projDir, 'src/App.tsx'), appSrc, 'utf-8');
-  const ownerKey = ownerKeyForPairing('pair_bg_e3');
-  ensureSessionAccess(sessionId, ownerKey);
   const now = Date.now();
   const files = ALL_FILES.map((f) => `projects/${sessionId}/${f}`);
   await saveTurnCheckpoint({

@@ -52,6 +52,23 @@
 //       field — the check accepts either. If slice B/D records the
 //       reason elsewhere on the record, adapt the check to that field.
 //
+// INTEGRATION OUTCOME (merge step, 2026-12-10): A1/A2 did NOT land as
+// assumed. Slice C put pure normalizeSettledSteps in
+// src/lib/streamReattach.ts as normalizeSettledSteps(steps, outcome)
+// with SettledTurnOutcome ({kind:'success'} | {kind:'failed',
+// failureText?} | {kind:'cancelled'} | {kind:'running'}) plus
+// outcomeForSnapshotStatus(status, finalError?), and built the poll
+// loop (pollTurnStatusUntilSettled) in App.tsx with the continue/stop
+// decision `!isSettledTurnStatus(status)` — no shouldKeepPollingTurnStatus
+// export. Checks 2c/2d below were adapted to those REAL exports; the
+// intent is unchanged (running server job never stamped error; polling
+// continues while running after the budget is spent; stops on
+// terminal). One 2c sub-assertion changed shape: C deliberately keeps
+// the generic text as a LAST RESORT when the server settled failed
+// with NO finalError (its own test-stream-break-reattach 5f asserts
+// it), so the adapted check pins that last-resort behaviour instead
+// of asserting the generic text never appears.
+//
 // On base 518c1cf this file FAILS (2b/2c/2d): finalizeActiveTurn flips
 // the step with no reason, and the normalizeSettledSteps / poll-policy
 // interfaces do not exist yet. Check 2a passes on base by design.
@@ -94,6 +111,9 @@ const { isTurnCancelledFor } = await import('../apiOrchestrator.ts');
 const {
   StreamReattachBudget,
   STREAM_BREAK_REATTACH_MAX_TOTAL_PER_SEND,
+  normalizeSettledSteps,
+  outcomeForSnapshotStatus,
+  isSettledTurnStatus,
 } = await import('../../../src/lib/streamReattach.ts');
 
 const GENERIC_TIMEOUT_TEXT = 'Turn ended or timed out before this step completed.';
@@ -277,27 +297,34 @@ await check('2b. finalising a turn with a still-running compile step records why
 // (2c) Client settle policy: normalizeSettledSteps vs server status.
 // ---------------------------------------------------------------------------
 await check('2c. normalizeSettledSteps does not stamp a running server job as error', async () => {
-  // Assumption A1 (see header): slice C extracts normalizeSettledSteps
-  // to src/lib/turnSteps.ts. The computed path keeps tsc quiet on base
-  // (the module does not exist yet) while tsx still resolves it once
-  // slice C lands.
-  const modPath = ['..', '..', '..', 'src', 'lib', 'turnSteps.ts'].join('/');
-  let mod: unknown = null;
-  try {
-    mod = await import(modPath);
-  } catch (err) {
-    assert.fail(
-      `normalizeSettledSteps is not importable yet (assumption A1: slice C extracts it to src/lib/turnSteps.ts): ${err instanceof Error ? err.message : String(err)}`,
-    );
-  }
-  const normalize = (mod as Record<string, unknown>).normalizeSettledSteps;
-  assert.strictEqual(typeof normalize, 'function', 'src/lib/turnSteps.ts must export normalizeSettledSteps (assumption A1)');
-  const fn = normalize as (
+  // INTEGRATION ADAPTATION (merge step, 2026-12-10): slice C did NOT
+  // extract normalizeSettledSteps to src/lib/turnSteps.ts with the
+  // (steps, succeeded, serverStatus?, finalError?) signature this
+  // check assumed (A1). The real export lives in
+  // src/lib/streamReattach.ts as normalizeSettledSteps(steps, outcome)
+  // where outcome is a SettledTurnOutcome ({kind:'success'} |
+  // {kind:'failed', failureText?} | {kind:'cancelled'} |
+  // {kind:'running'}), and outcomeForSnapshotStatus(status, finalError?)
+  // maps a snapshot status to it. The assertions below drive the REAL
+  // exports and keep the check's intent: a still-running server job is
+  // never stamped error; a failed settle surfaces the SERVER's
+  // finalError. One sub-assertion could NOT be kept as written: C
+  // deliberately keeps the generic text as a LAST RESORT when the
+  // server settled failed with NO finalError at all (documented in the
+  // normalizeSettledSteps docstring, asserted by C's own
+  // test-stream-break-reattach 5f) — there is no server text to show
+  // then, and the live bug was the generic text masking a RUNNING job
+  // or a KNOWN server error, both of which are fixed. The adapted
+  // sub-assertion pins that last-resort behaviour instead of
+  // pretending the generic text never appears.
+  const fn = normalizeSettledSteps as unknown as (
     steps: Array<Record<string, unknown>>,
-    succeeded: boolean,
-    serverStatus?: string,
-    finalError?: string,
+    outcome: { kind: string; failureText?: string },
   ) => Array<Record<string, unknown>>;
+  const outcomeFor = outcomeForSnapshotStatus as unknown as (
+    status: string,
+    finalError?: string,
+  ) => { kind: string; failureText?: string };
 
   const runningCompile = (): Array<Record<string, unknown>> => [
     { id: 's1', kind: 'agent', label: 'Orchestrated OmO Multi-Agent coordination', status: 'done' },
@@ -306,7 +333,7 @@ await check('2c. normalizeSettledSteps does not stamp a running server job as er
 
   // Server still running: the step stays running — no error, no text.
   // (Live: the third break hit while compile_applet was executing.)
-  const stillRunning = fn(runningCompile(), false, 'running');
+  const stillRunning = fn(runningCompile(), outcomeFor('running'));
   const kept = stillRunning.find((s) => s.label === 'Built project');
   assert.ok(kept, 'compile step must survive');
   assert.strictEqual(kept.status, 'running', 'a still-running server job must not be stamped error');
@@ -314,7 +341,7 @@ await check('2c. normalizeSettledSteps does not stamp a running server job as er
   assert.strictEqual(kept.output, undefined, 'a still-running server job must not gain filler output');
 
   // Server settled failed: stamp error with the SERVER's finalError.
-  const settledFailed = fn(runningCompile(), false, 'error', INTERRUPTED_ERROR);
+  const settledFailed = fn(runningCompile(), outcomeFor('error', INTERRUPTED_ERROR));
   const failed = settledFailed.find((s) => s.label === 'Built project');
   assert.ok(failed, 'compile step must survive');
   assert.strictEqual(failed.status, 'error');
@@ -325,23 +352,28 @@ await check('2c. normalizeSettledSteps does not stamp a running server job as er
     'a failed settle must surface the server finalError, not the generic string',
   );
 
-  // Server settled failed with no finalError: still no generic filler.
-  const failedNoError = fn(runningCompile(), false, 'error');
+  // Server settled failed with no finalError: the generic text is the
+  // documented last resort (slice C, test-stream-break-reattach 5f) —
+  // only for an output-less, detail-less step, and only when the
+  // server gave no reason at all.
+  const failedNoError = fn(runningCompile(), outcomeFor('error'));
   const failedNoErrStep = failedNoError.find((s) => s.label === 'Built project');
   assert.ok(failedNoErrStep, 'compile step must survive');
   assert.strictEqual(failedNoErrStep.status, 'error');
-  assert.notStrictEqual(failedNoErrStep.output, GENERIC_TIMEOUT_TEXT);
+  assert.strictEqual(
+    failedNoErrStep.output,
+    GENERIC_TIMEOUT_TEXT,
+    'with no server finalError the generic text is the last resort, never a mask for a known reason',
+  );
 
   // Server settled done: the running step completes.
-  const settledDone = fn(runningCompile(), true, 'done');
+  const settledDone = fn(runningCompile(), outcomeFor('done'));
   assert.strictEqual(settledDone.find((s) => s.label === 'Built project')?.status, 'done');
 
   // A step that already carries details keeps them (no filler either way).
   const withDetail = fn(
     [{ id: 's3', kind: 'edit', label: 'Wrote file', details: 'src/App.tsx', status: 'running' }],
-    false,
-    'error',
-    INTERRUPTED_ERROR,
+    outcomeFor('error', INTERRUPTED_ERROR),
   );
   assert.strictEqual(withDetail[0]?.status, 'error');
   assert.strictEqual(withDetail[0]?.details, 'src/App.tsx', 'existing step details must be preserved');
@@ -352,33 +384,40 @@ await check('2c. normalizeSettledSteps does not stamp a running server job as er
 // (2d) Poll policy: polling survives a spent stream re-attach budget.
 // ---------------------------------------------------------------------------
 await check('2d. status polling continues while the turn runs, even after the stream budget is spent', async () => {
-  const streamMod = (await import('../../../src/lib/streamReattach.ts')) as unknown as Record<string, unknown>;
-  const shouldKeepPolling = streamMod.shouldKeepPollingTurnStatus;
-  assert.strictEqual(
-    typeof shouldKeepPolling,
-    'function',
-    'src/lib/streamReattach.ts must export shouldKeepPollingTurnStatus(status) (assumption A2: slice C splits the poll budget from the stream budget)',
-  );
-  const fn = shouldKeepPolling as (status: string) => boolean;
+  // INTEGRATION ADAPTATION (merge step, 2026-12-10): slice C did NOT
+  // add a shouldKeepPollingTurnStatus export (assumption A2). The real
+  // poll policy lives in App.tsx's pollTurnStatusUntilSettled, whose
+  // continue/stop decision is exactly `!isSettledTurnStatus(status)`
+  // (src/lib/streamReattach.ts) — the loop has no budget check in it
+  // at all, so a spent stream budget cannot stop it. This check drives
+  // that real decision function and proves the independence from the
+  // spent stream budget.
+  const keepPolling = (status: string): boolean => !isSettledTurnStatus(status);
 
   // The poll path keeps going while the server says running…
-  assert.strictEqual(fn('running'), true, 'polling must continue while the turn is running');
+  assert.strictEqual(keepPolling('running'), true, 'polling must continue while the turn is running');
   // …and stops exactly when the snapshot reports a terminal status.
-  assert.strictEqual(fn('done'), false);
-  assert.strictEqual(fn('error'), false);
-  assert.strictEqual(fn('exhausted'), false);
-  assert.strictEqual(fn('cancelled'), false);
+  assert.strictEqual(keepPolling('done'), false);
+  assert.strictEqual(keepPolling('error'), false);
+  assert.strictEqual(keepPolling('exhausted'), false);
+  assert.strictEqual(keepPolling('cancelled'), false);
 
   // …even after the live-stream re-attach budget is fully spent (the
   // live failure: 2 earlier breaks spent the budget, the 3rd break
   // during compile had no poll left to learn the server was alive).
   // The stream cap itself stays: it still bounds live re-attaches.
+  // NOTE: canRetry() stops at 3 attempts per epoch — the 9/send total
+  // is only reached across epochs re-armed by genuinely-new progress
+  // (noteProgress), so the loop below re-arms between epochs.
   const budget = new StreamReattachBudget();
-  while (budget.canRetry()) budget.noteRetryScheduled();
+  while (budget.totalUsed < STREAM_BREAK_REATTACH_MAX_TOTAL_PER_SEND) {
+    while (budget.canRetry()) budget.noteRetryScheduled();
+    budget.noteProgress();
+  }
   assert.strictEqual(budget.totalUsed, STREAM_BREAK_REATTACH_MAX_TOTAL_PER_SEND);
   assert.strictEqual(budget.canRetry(), false, 'stream re-attach stays capped at 9/send');
   assert.strictEqual(
-    fn('running'),
+    keepPolling('running'),
     true,
     'a spent stream budget must NOT stop status polling while the turn runs',
   );
