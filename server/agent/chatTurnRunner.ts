@@ -105,7 +105,7 @@ export async function runChatTurnAsText(
         finished = true;
         timeoutTimer = undefined;
         resolve({
-          text: (doneText ?? chunks.join('')).slice(0, 8000),
+          text: (doneText ?? textPrefix).slice(0, 8000),
           ...(previewUrl ? { previewUrl } : {}),
           error: `Turn timed out after ${Math.round(timeoutMs / 1000)}s without finishing`,
         });
