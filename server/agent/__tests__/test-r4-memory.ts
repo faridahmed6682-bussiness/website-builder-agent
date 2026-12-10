@@ -150,6 +150,29 @@ await check('F-01 a 404 parks a known model dead in modelChainStatus', () => {
   }
 });
 
+await check('R2P1 L3: usage-map eviction spares a parked (404) catalog model', () => {
+  const known = Array.from({ length: 600 }, (_v, i) => `known-park-${String(i)}`);
+  setCatalogIdsForTests(known);
+  try {
+    // Park the FIRST model, then fill the map past the 500-entry cap —
+    // the parked entry is the oldest, so the old oldest-first victim
+    // rule would evict exactly it.
+    recordModelFailure('known-park-0', 404);
+    for (const id of known) noteModelAttempt(id);
+    assert.ok(
+      modelChainUsageCountForTests() <= MODEL_USAGE_MAX_ENTRIES,
+      `modelChain usage map has ${String(modelChainUsageCountForTests())} entries > ${String(MODEL_USAGE_MAX_ENTRIES)}`,
+    );
+    const snap = modelChainUsageSnapshotForTests();
+    assert.ok(snap.models.includes('known-park-0'), 'the parked model must survive eviction');
+    const entry = modelChainStatus().find((e) => e.model === 'known-park-0');
+    assert.ok(entry, 'known-park-0 must appear in modelChainStatus');
+    assert.strictEqual(entry.healthy, false, 'the parked model must still read unhealthy after eviction pressure');
+  } finally {
+    setCatalogIdsForTests(null);
+  }
+});
+
 // ---------------------------------------------------------------------------
 // M-2 + F-08 — router usage keeps real ids; known Set cached
 // ---------------------------------------------------------------------------

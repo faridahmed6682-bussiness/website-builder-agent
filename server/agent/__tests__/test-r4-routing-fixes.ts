@@ -40,7 +40,7 @@ await fs.mkdir(path.join(tmp, 'projects', 'proof-session'), { recursive: true })
 process.chdir(tmp);
 
 const { classifyIntentLocal, isCurrentQuestion, isPureDefinitionQuestionBn } = await import('../intentGate.ts');
-const { isModelExcluded, firstOpenRouterFreeModel, setCatalogIdsForTests } = await import('../modelChain.ts');
+const { isModelExcluded, firstOpenRouterFreeModel, setCatalogIdsForTests, getChainForTask, isSelectableFreeModel } = await import('../modelChain.ts');
 const { fetchLiveProviderModels } = await import('../apiOrchestrator.ts');
 
 const failures: string[] = [];
@@ -132,7 +132,22 @@ await check('L2: the pinned targets and real free ids are NOT excluded', () => {
   assert.equal(isModelExcluded('google/gemma-4-31b-it:free'), false);
   assert.equal(isModelExcluded('gemini-3.8-flash'), false);
   assert.equal(isModelExcluded('gemini-4-hydrogen'), false);
-  assert.equal(isModelExcluded('scaledown/toolcall:free'), false);
+});
+// --- R2P1 M1: scaledown/toolcall:free is excluded at ingestion --------
+await check('R2P1 M1: isModelExcluded drops scaledown/toolcall:free (never generates text)', () => {
+  assert.equal(isModelExcluded('scaledown/toolcall:free'), true);
+  assert.equal(isModelExcluded('scaledown/toolcall'), true);
+});
+await check('R2P1 M1: toolcall never enters a chain or a preference, even when catalogued', () => {
+  setCatalogIdsForTests(['gemini-4-hydrogen', 'scaledown/toolcall:free', 'recursive/flint-v1.1:free']);
+  try {
+    const chain = getChainForTask('coding', undefined, 40).map((e) => e.model);
+    assert.ok(!chain.includes('scaledown/toolcall:free'), `toolcall must never enter a chain, got: ${chain.join(', ')}`);
+    assert.ok(chain.includes('recursive/flint-v1.1:free'), 'flint must still route');
+    assert.strictEqual(isSelectableFreeModel('scaledown/toolcall:free').ok, false, 'toolcall must not be selectable as a preference');
+  } finally {
+    setCatalogIdsForTests(null);
+  }
 });
 await check('L2: firstOpenRouterFreeModel skips the alias even when it sorts first', async () => {
   // Mirrors the live list order, where ~recursive/flint-latest:free is
@@ -160,7 +175,9 @@ await check('L2: fetchLiveProviderModels (openrouter) never returns the alias', 
     const ids = live.map((m) => m.id);
     assert.ok(!ids.includes('~recursive/flint-latest:free'), `alias must be excluded, got: ${ids.join(', ')}`);
     assert.ok(ids.includes('recursive/flint-v1.1:free'), 'pinned flint-v1.1:free must still be offered');
-    assert.ok(ids.includes('scaledown/toolcall:free'), 'other pinned :free ids must still be offered');
+    // R2P1 M1: toolcall is excluded at ingestion now (never generates
+    // text), so the live picker no longer offers it either.
+    assert.ok(!ids.includes('scaledown/toolcall:free'), 'toolcall must not be offered by the live picker');
     assert.ok(!ids.includes('openai/gpt-5'), 'paid ids must still be excluded');
   } finally {
     (globalThis as { fetch: typeof fetch }).fetch = realFetch;

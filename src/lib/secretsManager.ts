@@ -54,11 +54,15 @@ export const PROVIDER_CATALOG: ProviderPresetInfo[] = [
       // LIMITED-TIME free promo: free window ends 11:59pm PT 15 Dec 2026
       // (then $0.07/M in / $0.35/M out); only the :free id is ever
       // offered, and the refresh prune drops it when it leaves the live
-      // list, so no paid call is ever made.
+      // list, so no paid call is ever made. R2P1 L1: the deadline is
+      // also enforced in getProviderPreset below, so the static list
+      // stops offering it past the deadline even when the live fetch
+      // fails.
       // baidu/ernie-5.5-flash-preview:free, scaledown/toolcall:free and
       // particle-ai/particle-1:free are GONE from the picker — ernie is
       // chain-excluded, toolcall never generates text (and no chain uses
-      // it as a backend), particle-1 is absent from the live list.
+      // it as a backend; R2P1 M1 excludes it at ingestion too),
+      // particle-1 is absent from the live list.
       { id: 'meta/muse-ember-1.1:free', label: 'Muse Ember 1.1 (:free)', badge: 'Free · Coding' },
       { id: 'liquid/lfm-3-1.7b:free', label: 'LFM-3 1.7B (:free)', badge: 'Free · Ultra Fast' },
       { id: 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free', label: 'Nemotron 3 Nano Omni Reasoning (:free)', badge: 'Free · Reasoning' },
@@ -146,8 +150,26 @@ export const PROVIDER_CATALOG: ProviderPresetInfo[] = [
   },
 ];
 
+// R2P1 L1: time-limited free promos — same deadline as
+// server/agent/modelChain.ts EXPIRING_FREE_MODEL_DEADLINES (the client
+// cannot import server code, so the deadline is duplicated here; keep
+// the two in sync). A listed id is offered only while its free window
+// lasts; past the deadline getProviderPreset drops it from the picker
+// even when the live fetch fails and the static list is the fallback.
+export const MUSE_EMBER_FREE_EXPIRY_MS = Date.UTC(2026, 11, 16, 8, 0, 0);
+
+/** True when a time-limited free preset id is past its free window. */
+export function isExpiredFreeModelId(id: string, nowMs: number = Date.now()): boolean {
+  if (id === 'meta/muse-ember-1.1:free') return nowMs >= MUSE_EMBER_FREE_EXPIRY_MS;
+  return false;
+}
+
 export function getProviderPreset(provider: ApiProviderId): ProviderPresetInfo {
-  return PROVIDER_CATALOG.find(p => p.id === provider) || PROVIDER_CATALOG[0];
+  const preset = PROVIDER_CATALOG.find(p => p.id === provider) || PROVIDER_CATALOG[0];
+  // R2P1 L1: expired time-limited free ids leave the picker — every
+  // model-list read in the Keys UI goes through here.
+  const models = preset.models.filter((m) => !isExpiredFreeModelId(m.id));
+  return models.length === preset.models.length ? preset : { ...preset, models };
 }
 
 export function getLocalKeys(): KeyConfig[] {

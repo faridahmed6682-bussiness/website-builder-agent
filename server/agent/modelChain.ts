@@ -93,7 +93,8 @@ const FAMILY_SCORES: FamilyScore[] = [
   // (see EXCLUDED_MODEL_PATTERNS) — Baidu is not in the user's provider
   // list. Particle-1 stays as a scoring hint only (absent from the live
   // list since 10 Dec 2026); Scaledown Toolcall never generates text,
-  // so it has no score and no picker entry.
+  // so it has no score and is EXCLUDED at ingestion (R2P1 M1 — see
+  // EXCLUDED_MODEL_PATTERNS), not merely left out of the picker lists.
   { pattern: /nemotron-3-ultra/i, coding: 76, planning: 78, chat: 72 },
   { pattern: /nemotron/i, coding: 72, planning: 74, chat: 72 },
   { pattern: /muse-ember/i, coding: 82, planning: 78, chat: 72 },
@@ -218,6 +219,15 @@ const EXCLUDED_MODEL_PATTERNS: RegExp[] = [
   // to a keyless server and failing with a misleading error.
   /baidu\//i,
   /ernie/i,
+  // Scaledown Toolcall (R2P1 M1): live + $0 on OpenRouter, but it NEVER
+  // generates text (constrained-decoding only) and no chain uses it as a
+  // tool-calling backend — offering it as a chat/coding model was a dead
+  // end. Part B removed it from the two static picker lists, but it
+  // stayed routable through the live catalog, where it burned the first
+  // attempt of a turn (stored preference) or a failover slot (degraded
+  // chain) on an empty reply. Ernie got the same treatment done
+  // correctly (excluded at ingestion); toolcall gets it now.
+  /scaledown\/toolcall/i,
 ];
 
 /** True when a model id is paid-only, media-only, or retired — never chain it. */
@@ -244,6 +254,35 @@ const NON_GENERATIVE_MODEL_PATTERNS: RegExp[] = [/embedding/i, /decision/i];
  * — catalogued, but never in a text/coding/chat chain. */
 export function isNonGenerativeModel(id: string): boolean {
   return NON_GENERATIVE_MODEL_PATTERNS.some((re) => re.test(id));
+}
+
+// ---------------------------------------------------------------------------
+// EXPIRING free models — free only while listed, never past the deadline.
+// R2P1 L1: meta/muse-ember-1.1:free is a LIMITED-TIME promo — the free
+// window ends 11:59pm PT 15 Dec 2026 (00:00 PT 16 Dec 2026 = 08:00 UTC),
+// after which only the paid id ($0.07/M in / $0.35/M out) exists. Only
+// the :free id is ever routed, so no paid call is ever made — but the
+// live-refresh prune is the only guard, and it runs only on a
+// *successful* fetch: with refreshes failing, the persisted catalog
+// and both static picker lists would keep offering the retired id,
+// and every turn would waste one attempt on a 404 until a refresh
+// finally succeeded. The deadline below is therefore enforced at
+// every gate (ingestion, persisted-load, chain, verifyLive,
+// isModelLive, firstOpenRouterFreeModel, live picker, static lists),
+// regardless of refresh success. Add future dated promos here — one
+// entry per id, deadline = first instant the :free id is no longer free.
+// ---------------------------------------------------------------------------
+/** First instant a listed :free id is no longer free (ms epoch). */
+const EXPIRING_FREE_MODEL_DEADLINES: Readonly<Record<string, number>> = {
+  // 11:59pm PT 15 Dec 2026; PT is PST (UTC-8) in December.
+  'meta/muse-ember-1.1:free': Date.UTC(2026, 11, 16, 8, 0, 0),
+};
+
+/** True when a time-limited free id is past its free window. `nowMs` is
+ * a test seam (R5 H1 pattern) — production passes Date.now(). */
+export function isExpiredFreeModel(id: string, nowMs: number = Date.now()): boolean {
+  const deadline = EXPIRING_FREE_MODEL_DEADLINES[id];
+  return deadline !== undefined && nowMs >= deadline;
 }
 
 // R1 F-07 (S20-H1): the provider is derived from the live catalog
@@ -627,6 +666,17 @@ function isOpenRouterModel(id: string): boolean {
   return providerOf(id) === 'openrouter' || id.endsWith(':free');
 }
 
+/** R2P1 L3: is this usage entry's park still live? A 404 park
+ * (deadUntil undefined) lasts the UTC day it was recorded; an RPD park
+ * lasts until its own midnight-Pacific deadline, which can run up to
+ * 8 h past the UTC rollover. A park past its deadline is not live —
+ * the entry reads as fresh (see peekUsage). */
+function isUsageParked(u: ModelUsage): boolean {
+  if (!u.dead) return false;
+  if (u.deadUntil !== undefined) return u.deadUntil > Date.now();
+  return u.dayKey === todayKey();
+}
+
 function getUsage(id: string): ModelUsage {
   // R4 F-01: the key is bounded — an uncatalogued client-supplied id
   // keeps its own entry only within the shared uncatalogued budget,
@@ -667,8 +717,24 @@ function getUsage(id: string): ModelUsage {
         }
       }
       if (victim === undefined) {
-        const oldest = usage.keys().next().value;
-        if (oldest !== undefined && oldest !== key) victim = oldest;
+        // R2P1 L3: the last-resort victim must not be a parked model —
+        // a 404/RPD park is the record that keeps a dead model out of
+        // chains, and evicting it re-admits the model to be re-tried
+        // against a wall it already hit. Prefer the oldest UNPARKED
+        // entry; only when every entry is parked does the oldest
+        // parked entry go.
+        let oldestParked: string | undefined;
+        for (const k of usage.keys()) {
+          if (k === key) continue;
+          const entry = usage.get(k);
+          if (entry !== undefined && isUsageParked(entry)) {
+            if (oldestParked === undefined) oldestParked = k;
+            continue;
+          }
+          victim = k;
+          break;
+        }
+        if (victim === undefined) victim = oldestParked;
       }
       if (victim !== undefined) {
         usage.delete(victim);
@@ -957,6 +1023,22 @@ export const CONFIGURED_FREE_MODELS: Array<{ id: string; providers: string[]; en
   { id: 'openai/gpt-oss-120b', providers: ['groq'], envVar: 'GROQ_API_KEYS' },
   { id: 'openai/gpt-oss-20b', providers: ['groq'], envVar: 'GROQ_API_KEYS' },
   { id: 'qwen/qwen3.8-27b', providers: ['groq'], envVar: 'GROQ_API_KEYS' },
+  // R2P1 M2: the OpenRouter auto-router id. It is a first-class callable
+  // id everywhere else (headliner pick in both picker lists, cold-boot
+  // default for env OpenRouter keys) but it is NEVER in the live
+  // catalog — fetchOpenRouter admits only ids ending in ':free', and
+  // 'openrouter/free' does not end in ':free'. So on a warm server the
+  // explicit-model liveness gate dropped it silently and the turn ran a
+  // different model with no warning. Seeding it here as a synthetic
+  // 'configured' entry (provider openrouter) makes every liveness-gated
+  // path (isModelLive, verifyLive, isSelectableFreeModel, chain
+  // building) treat it uniformly. It carries no FAMILY_SCORES entry
+  // (default 50, tier 3), so it sits at the tail of a chain as a
+  // failover, never ahead of a scored model — and the refresh prune
+  // drops it on every refresh (the live list never contains it) right
+  // before this seeder re-adds it, so it is present exactly when
+  // OpenRouter keys exist.
+  { id: 'openrouter/free', providers: ['openrouter'], envVar: 'OPENROUTER_API_KEYS' },
   // R3: qwen/qwen3-32b REMOVED — Groq shut it down 17 Jul 2026
   // (replacement openai/gpt-oss-120b, already in the list above).
   // It 404s on free/developer tiers, so it must not be seeded into
@@ -991,6 +1073,13 @@ export async function seedConfiguredProviderModels(skipGemini = false): Promise<
   const poolStoreAvailable = isPoolStoreAvailable();
   const hasGemini = geminiKeys.length > 0 || poolStoreAvailable;
   const hasGroq = groqKeys.length > 0 || poolStoreAvailable;
+  // R2P1 M2: OpenRouter keys live in the env list (singular + plural,
+  // like router/keys.ts) or a per-login pool — readProviderKeysFromStores
+  // covers gemini/groq only, so the env list is read directly here.
+  const openRouterEnvKeys = [...(process.env.OPENROUTER_API_KEYS || '').split(','), process.env.OPENROUTER_API_KEY || '']
+    .map((k) => k.trim())
+    .filter(Boolean);
+  const hasOpenRouter = openRouterEnvKeys.length > 0 || poolStoreAvailable;
   for (const m of CONFIGURED_FREE_MODELS) {
     if (isModelExcluded(m.id)) continue;
     // When the live Gemini fetch succeeded, its list is authoritative —
@@ -1000,7 +1089,7 @@ export async function seedConfiguredProviderModels(skipGemini = false): Promise<
     // always seed from this list when Gemini is configured, or the
     // registry would lose them on every successful live refresh.
     if (skipGemini && m.envVar === 'GEMINI_API_KEYS' && !isNonGenerativeModel(m.id)) continue;
-    const configured = (m.envVar === 'GEMINI_API_KEYS' && hasGemini) || (m.envVar === 'GROQ_API_KEYS' && hasGroq);
+    const configured = (m.envVar === 'GEMINI_API_KEYS' && hasGemini) || (m.envVar === 'GROQ_API_KEYS' && hasGroq) || (m.envVar === 'OPENROUTER_API_KEYS' && hasOpenRouter);
     if (!configured) continue;
     const existing = catalog.get(m.id);
     if (!existing) {
@@ -1067,7 +1156,10 @@ export async function refreshCatalog(ownerKey?: string, googleSub?: string | nul
       let excluded = 0;
       const keptGemini = new Set<string>();
       for (const id of liveGeminiIds) {
-        if (isModelExcluded(id)) { excluded++; continue; }
+        // R2P1 L1: an expired time-limited free id is dropped at
+        // ingestion like a paid/retired one — it must not re-enter the
+        // catalog from a stale live list past its free window.
+        if (isModelExcluded(id) || isExpiredFreeModel(id)) { excluded++; continue; }
         keptGemini.add(id);
         const prev = catalog.get(id) || { id, providers: [], source: 'gemini-live' };
         if (!prev.providers.includes('gemini')) prev.providers.push('gemini');
@@ -1076,7 +1168,10 @@ export async function refreshCatalog(ownerKey?: string, googleSub?: string | nul
       }
       counts.geminiLive = liveGeminiIds.length - excluded;
       if (excluded) console.log(`[model-chain] Gemini live: dropped ${String(excluded)} paid/retired models`);
-      if (liveGeminiIds.length) sources.push('gemini-live');
+      // R2P1 L4: a source counts as live only when it admitted at
+      // least one USABLE model — a list of only excluded/expired ids
+      // admits zero, so it must not re-stamp the catalog as fresh.
+      if (keptGemini.size) sources.push('gemini-live');
       // Prune stale live entries the new list no longer contains —
       // provider-based (S04 M2), so a model also listed by another
       // source loses only its 'gemini' provider instead of vanishing
@@ -1102,7 +1197,8 @@ export async function refreshCatalog(ownerKey?: string, googleSub?: string | nul
     const keptFreellmapi = new Set<string>();
     for (const id of ids) {
       // Paid-only / retired models never enter the catalog (no billing).
-      if (isModelExcluded(id)) { excluded++; continue; }
+      // R2P1 L1: expired time-limited free ids are dropped the same way.
+      if (isModelExcluded(id) || isExpiredFreeModel(id)) { excluded++; continue; }
       keptFreellmapi.add(id);
       const prev = catalog.get(id) || { id, providers: [], source: 'freellmapi' };
       if (!prev.providers.includes('freellmapi')) prev.providers.push('freellmapi');
@@ -1111,7 +1207,9 @@ export async function refreshCatalog(ownerKey?: string, googleSub?: string | nul
     }
     counts.freellmapi = ids.length - excluded;
     if (excluded) console.log(`[model-chain] FreeLLMAPI: dropped ${String(excluded)} paid/retired models (argon/neon/carbon/pro-preview/media/retired)`);
-    if (ids.length) sources.push('freellmapi');
+    // R2P1 L4: kept count, not raw list length — see the gemini-live
+    // branch above.
+    if (keptFreellmapi.size) sources.push('freellmapi');
     // S04 M2: prune stale freellmapi entries the new list no longer
     // contains — provider-based (not source-based), so a model also
     // listed by another source loses only its 'freellmapi' provider
@@ -1126,7 +1224,9 @@ export async function refreshCatalog(ownerKey?: string, googleSub?: string | nul
     let excluded = 0;
     const keptOpenRouter = new Set<string>();
     for (const m of models) {
-      if (isModelExcluded(m.id)) { excluded++; continue; }
+      // R2P1 L1: expired time-limited free ids are dropped at ingestion
+      // like paid/retired ones.
+      if (isModelExcluded(m.id) || isExpiredFreeModel(m.id)) { excluded++; continue; }
       keptOpenRouter.add(m.id);
       const prev = catalog.get(m.id) || { id: m.id, providers: [], source: 'openrouter', contextLength: m.contextLength };
       if (!prev.providers.includes('openrouter')) prev.providers.push('openrouter');
@@ -1139,7 +1239,9 @@ export async function refreshCatalog(ownerKey?: string, googleSub?: string | nul
     }
     counts.openrouter = models.length - excluded;
     if (excluded) console.log(`[model-chain] OpenRouter: dropped ${String(excluded)} paid/retired models`);
-    if (models.length) sources.push('openrouter');
+    // R2P1 L4: kept count, not raw list length — see the gemini-live
+    // branch above.
+    if (keptOpenRouter.size) sources.push('openrouter');
     // S04 M2: same provider-based stale-entry prune as gemini-live /
     // freellmapi above (successful fetch only).
     pruneStaleProvider('openrouter', keptOpenRouter);
@@ -1194,6 +1296,7 @@ async function loadPersistedCatalog(): Promise<void> {
         isRecord(m) &&
         typeof m.id === 'string' &&
         !isModelExcluded(m.id) &&
+        !isExpiredFreeModel(m.id) &&
         m.source !== 'configured' &&
         Array.isArray(m.providers) &&
         typeof m.source === 'string'
@@ -1284,14 +1387,17 @@ export function modelChainStatus(): ModelStatusEntry[] {
   return out;
 }
 
-/** Verify seed candidate IDs against the live catalog — unverified IDs are dropped, never assumed. Non-generative models (embeddings) never verify for a text chain. */
+/** Verify seed candidate IDs against the live catalog — unverified IDs are dropped, never assumed. Non-generative models (embeddings) never verify for a text chain. R2P1 L1: an expired time-limited free id never verifies either. */
 export function verifyLive(ids: string[]): string[] {
   if (!catalog.size) return [];
-  return ids.filter((id) => catalog.has(id) && !isModelExcluded(id) && !isNonGenerativeModel(id));
+  return ids.filter((id) => catalog.has(id) && !isModelExcluded(id) && !isNonGenerativeModel(id) && !isExpiredFreeModel(id));
 }
 
 export function isModelLive(id: string): boolean {
-  return catalog.has(id);
+  // R2P1 L1: an expired time-limited free id is not live, even when a
+  // stale catalog entry still lists it — the explicit-model gate
+  // (explicitModelGoesFirst) must not honour it past its free window.
+  return catalog.has(id) && !isExpiredFreeModel(id);
 }
 
 /** First live OpenRouter :free model id known right now (in-memory catalog,
@@ -1300,14 +1406,14 @@ export function isModelLive(id: string): boolean {
  * back to today's verified free default. */
 export async function firstOpenRouterFreeModel(): Promise<string | null> {
   for (const [id] of catalog) {
-    if (id.endsWith(':free') && !isModelExcluded(id)) return id;
+    if (id.endsWith(':free') && !isModelExcluded(id) && !isExpiredFreeModel(id)) return id;
   }
   try {
     const raw = await fs.readFile(CATALOG_FILE, 'utf-8');
     const parsed: unknown = JSON.parse(raw);
     const models = isRecord(parsed) && Array.isArray(parsed.models) ? parsed.models : [];
     for (const m of models) {
-      if (isRecord(m) && typeof m.id === 'string' && m.id.endsWith(':free') && !isModelExcluded(m.id)) return m.id;
+      if (isRecord(m) && typeof m.id === 'string' && m.id.endsWith(':free') && !isModelExcluded(m.id) && !isExpiredFreeModel(m.id)) return m.id;
     }
   } catch { /* no persisted catalog yet */ }
   return null;
@@ -1495,6 +1601,9 @@ export function getChainForTask(task: TaskKind, providerFilter?: string, limit =
     // Non-generative models (embeddings) are catalogued but are NOT
     // generateContent models — they must never enter a text chain.
     if (isNonGenerativeModel(id)) continue;
+    // R2P1 L1: a time-limited free id past its free window never enters
+    // a chain, even if a stale catalog entry still lists it.
+    if (isExpiredFreeModel(id)) continue;
     // Skip router pseudo-models and non-free OpenRouter entries in the chain;
     // the router chains are added as the floor below.
     if (id.startsWith('auto:')) continue;
@@ -1587,10 +1696,31 @@ const SELECTABLE_TASKS: ReadonlySet<string> = new Set<SelectableTask>(['coding',
 let storedPreferences: ModelPreferences = {};
 let preferencesLoaded = false;
 
+/** Providers the key stores know about — the only ones the
+ * keyed-provider gate (R2P1 L5) applies to. Any other provider label
+ * (an external FreeLLMAPI model, a test seed) is left ungated: it has
+ * no key concept here, and the turn-time router already decides what
+ * happens to it. */
+const KEYED_PROVIDERS: ReadonlySet<string> = new Set(['gemini', 'groq', 'openrouter']);
+
+const KEYED_PROVIDER_LABELS: Readonly<Record<string, string>> = {
+  gemini: 'Gemini',
+  groq: 'Groq',
+  openrouter: 'OpenRouter',
+};
+
 /** True when a model id is a live, free, generative text/multimodal model
  * permitted in per-task overrides. Blocks paid, retired, Live, TTS, image,
- * and non-generative IDs even if manually placed in the store. */
-export function isSelectableFreeModel(modelId: string): { ok: true; id: string } | { ok: false; reason: string } {
+ * and non-generative IDs even if manually placed in the store. With
+ * `opts.keyedProviders` (R2P1 L5) it also blocks a live model whose
+ * provider the requesting caller holds no key for — storing it would be
+ * silently ignored at turn time (explicitModelGoesFirst requires a
+ * keyed provider), so the rejection says which key is missing. Without
+ * keyedProviders the old behaviour stands (no gate). */
+export function isSelectableFreeModel(
+  modelId: string,
+  opts?: { keyedProviders?: Set<string> },
+): { ok: true; id: string } | { ok: false; reason: string } {
   const clean = (modelId || '').trim();
   if (!clean) return { ok: false, reason: 'Model ID is required.' };
   if (clean.startsWith('auto:')) {
@@ -1601,6 +1731,13 @@ export function isSelectableFreeModel(modelId: string): { ok: true; id: string }
   }
   if (verifyLive([clean]).length !== 1) {
     return { ok: false, reason: `Model ${clean} is not present in the live free catalog.` };
+  }
+  if (opts?.keyedProviders) {
+    const provider = providerOf(clean);
+    if (KEYED_PROVIDERS.has(provider) && !opts.keyedProviders.has(provider)) {
+      const label = KEYED_PROVIDER_LABELS[provider] ?? provider;
+      return { ok: false, reason: `Model ${clean} needs a ${label} key — add one in the Keys tab to use it.` };
+    }
   }
   return { ok: true, id: clean };
 }
@@ -1655,8 +1792,9 @@ export function getPreferredModelForTask(task: SelectableTask): string | undefin
 export async function setTaskModelPreference(
   task: string,
   modelId: string | null | undefined,
+  opts?: { keyedProviders?: Set<string> },
 ): Promise<{ ok: true; preferences: ModelPreferences } | { ok: false; reason: string }> {
-  return setTaskModelPreferences([{ task, modelId }]);
+  return setTaskModelPreferences([{ task, modelId }], opts);
 }
 
 /** S22-M6: validate a whole batch of preference changes first, then
@@ -1666,6 +1804,7 @@ export async function setTaskModelPreference(
  * landed and stayed. A batch with one bad entry now changes nothing. */
 export async function setTaskModelPreferences(
   entries: Array<{ task: string; modelId: string | null | undefined }>,
+  opts?: { keyedProviders?: Set<string> },
 ): Promise<{ ok: true; preferences: ModelPreferences } | { ok: false; reason: string }> {
   loadPreferencesSync();
   // Validate every entry against a scratch copy — nothing is persisted
@@ -1680,7 +1819,7 @@ export async function setTaskModelPreferences(
     if (!trimmed || trimmed.toLowerCase() === 'default') {
       delete next[t];
     } else {
-      const check = isSelectableFreeModel(trimmed);
+      const check = isSelectableFreeModel(trimmed, opts);
       if (!check.ok) return { ok: false, reason: check.reason };
       next[t] = check.id;
     }
@@ -1739,30 +1878,41 @@ function isVisionCapableFreeModel(id: string, provider: string): boolean {
   return /(vl|omni|vision|multimodal|gemma-4)/i.test(id);
 }
 
-export function getAllModelsByTask(opts: { voiceModels?: readonly string[]; ttsModels?: readonly string[] } = {}): Record<AllModelTask, AllModelOption[]> {
+export function getAllModelsByTask(opts: { voiceModels?: readonly string[]; ttsModels?: readonly string[]; keyedProviders?: Set<string> } = {}): Record<AllModelTask, AllModelOption[]> {
   const now = Date.now();
-  const baseSelectable: Array<{ id: string; provider: string; healthy: boolean; limitLabel?: string }> = [];
+  const baseSelectable: Array<{ id: string; provider: string; healthy: boolean; limitLabel?: string; selectable: boolean; needsKeyLabel?: string }> = [];
   for (const [id] of catalog) {
     if (id.startsWith('auto:')) continue;
     if (!isSelectableFreeModel(id).ok) continue;
+    const provider = providerOf(id);
+    // R2P1 L5: with the caller's keyed providers threaded, a model
+    // whose provider they hold no key for stays VISIBLE (discoverable)
+    // but unselectable, with the reason in its description — instead of
+    // being offered as a live choice and then silently ignored at turn
+    // time. Without keyedProviders the old behaviour stands (all
+    // selectable).
+    const keyed = opts.keyedProviders;
+    const needsKey = keyed !== undefined && KEYED_PROVIDERS.has(provider) && !keyed.has(provider);
     const u = peekUsage(id);
     const inCooldown = u.cooldownUntil > now;
     baseSelectable.push({
       id,
-      provider: providerOf(id),
+      provider,
       healthy: isHealthy(id),
       limitLabel: u.lastLimitKind ? limitLabel(u.lastLimitKind, inCooldown ? Math.ceil((u.cooldownUntil - now) / 1000) : undefined) : undefined,
+      selectable: !needsKey,
+      ...(needsKey ? { needsKeyLabel: KEYED_PROVIDER_LABELS[provider] ?? provider } : {}),
     });
   }
-  const toOption = (entry: { id: string; provider: string; healthy: boolean; limitLabel?: string }, taskLabel: string): AllModelOption => ({
+  const toOption = (entry: { id: string; provider: string; healthy: boolean; limitLabel?: string; selectable: boolean; needsKeyLabel?: string }, taskLabel: string): AllModelOption => ({
     id: entry.id,
     provider: entry.provider,
     label: labelForModel(entry.id),
     short: shortLabelForModel(entry.id),
-    desc: `${entry.provider} · free · ${taskLabel}`,
+    desc: `${entry.provider} · free · ${taskLabel}${entry.needsKeyLabel ? ` · needs a ${entry.needsKeyLabel} key` : ''}`,
     healthy: entry.healthy,
     ...(entry.limitLabel ? { limitLabel: entry.limitLabel } : {}),
-    selectable: true,
+    selectable: entry.selectable,
   });
 
   const sortFor = (task: TaskKind) =>

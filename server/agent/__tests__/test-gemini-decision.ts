@@ -355,6 +355,49 @@ await check('GEMINI_DECISION_ENABLED=0 disables Decision, old classifier runs', 
   }
 });
 
+// 10. R2P1 L2: a key-pool read failure throws a DecisionError carrying
+// the pool code — never a raw coded error escaping the documented
+// contract. The fake Firestore throws on every pool-doc read (the
+// pool branch runs even with env keys present: a failed pool read is
+// not an empty pool).
+await check('R2P1 L2: key-pool read failure throws DecisionError with KEY_POOL_READ_FAILED code', async () => {
+  const { setUserKeyPoolsCloudHandleForTests } = await import('../userKeyPools.ts');
+  const UID = 'firebase-uid-test-decision-0000000000000001';
+  const failingDb = {
+    collection: () => ({
+      doc: () => ({
+        collection: () => ({
+          doc: () => ({
+            get: async (): Promise<never> => {
+              throw new Error('Firestore unavailable (test double)');
+            },
+          }),
+        }),
+      }),
+    }),
+  };
+  setUserKeyPoolsCloudHandleForTests({ db: failingDb as never, uid: UID } as never);
+  try {
+    calls.length = 0;
+    let caught: unknown;
+    try {
+      await decideWithGemini({
+        input: 'x',
+        questions: { q: { type: 'noul', instructions: 'Is this a test?' } },
+        googleSub: UID,
+      });
+    } catch (e) {
+      caught = e;
+    }
+    assert.ok(caught instanceof DecisionError, `must throw DecisionError, got: ${caught instanceof Error ? caught.message : String(caught)}`);
+    assert.equal((caught as InstanceType<typeof DecisionError>).code, 'KEY_POOL_READ_FAILED');
+    assert.match((caught as Error).message, /key pool read failed/i);
+    assert.strictEqual(decisionCalls().length, 0, 'no Decisions API call may happen when the pool read fails');
+  } finally {
+    setUserKeyPoolsCloudHandleForTests(null);
+  }
+});
+
 globalThis.fetch = realFetch;
 
 if (failures.length) {

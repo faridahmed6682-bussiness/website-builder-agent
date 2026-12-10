@@ -2686,6 +2686,23 @@ export async function startServer() {
     }
   }
 
+  /** R2P1 L5: providers the requesting caller actually holds keys for,
+   * from the same Keys-tab listing the user sees (env + dashboard +
+   * per-login pool, owner-scoped via routerKeyStatus). Any status
+   * counts — a cooled-down or gate-limited key still means the
+   * provider is configured; the picker must not call it keyless.
+   * Null when the listing cannot be read (e.g. a transient pool-read
+   * failure throws KEY_POOL_READ_FAILED) — the picker then degrades
+   * to the unfiltered list instead of hiding models on a guess. */
+  async function keyedProvidersForRequest(req: Request): Promise<Set<string> | null> {
+    try {
+      const statuses = await routerKeyStatus(ownerKeyForPairing(resolvePairingId(req)), await googleSubForRequest(req));
+      return new Set(statuses.map((s) => s.provider));
+    } catch {
+      return null;
+    }
+  }
+
   /** Secrets-pool visibility: env keys are server-wide; a key stamped
    * with a Firebase uid belongs to that account alone (fail closed —
    * signed-out callers and other accounts never see it); otherwise the
@@ -4821,18 +4838,23 @@ service cloud.firestore {
   });
 
   // ---- Model chain (live discovery + failover state + all free models) ---
-  app.get('/api/models/chain', (req, res) => {
+  app.get('/api/models/chain', toAsyncHandler(async (req, res) => {
     const rawTask = queryStr(req.query.task) || 'coding';
     const task: TaskKind = rawTask === 'planning' || rawTask === 'chat' ? rawTask : 'coding';
+    // R2P1 L5: the picker marks models of providers the caller holds
+    // no key for as unselectable (with a "needs a key" hint) instead of
+    // offering them as live choices. A null keyed set (key listing
+    // unreadable) degrades to the unfiltered picker.
+    const keyedProviders = await keyedProvidersForRequest(req);
     res.json({
       task,
       chain: getChainForTask(task),
       catalog: catalogStatus(),
       models: modelChainStatus(),
-      byTask: getAllModelsByTask({ voiceModels: VOICE_LIVE_MODELS, ttsModels: TTS_MODELS }),
+      byTask: getAllModelsByTask({ voiceModels: VOICE_LIVE_MODELS, ttsModels: TTS_MODELS, ...(keyedProviders ? { keyedProviders } : {}) }),
       preferences: getTaskModelPreferences(),
     });
-  });
+  }));
 
   app.get('/api/models/preferences', (_req, res) => {
     res.json({ preferences: getTaskModelPreferences() });
@@ -4858,7 +4880,12 @@ service cloud.firestore {
         }
         entries.push({ task, modelId: modelStr });
       }
-      const saved = await setTaskModelPreferences(entries);
+      // R2P1 L5: a preference for a provider the caller holds no key
+      // for is rejected with the missing key named, not stored and
+      // silently ignored at turn time. A null keyed set (key listing
+      // unreadable) leaves the gate off.
+      const keyedProviders = await keyedProvidersForRequest(req);
+      const saved = await setTaskModelPreferences(entries, keyedProviders ? { keyedProviders } : undefined);
       if (!saved.ok) return res.status(400).json({ error: saved.reason });
       return res.json({ success: true, preferences: saved.preferences });
     }
@@ -4868,7 +4895,9 @@ service cloud.firestore {
     }
     const rawModel = body.model;
     const model = rawModel === null ? '' : typeof rawModel === 'string' ? rawModel : '';
-    const result = await setTaskModelPreference(task, model);
+    // R2P1 L5: same keyed-provider gate as the batch path above.
+    const keyedProviders = await keyedProvidersForRequest(req);
+    const result = await setTaskModelPreference(task, model, keyedProviders ? { keyedProviders } : undefined);
     if (!result.ok) {
       return res.status(400).json({ error: result.reason });
     }

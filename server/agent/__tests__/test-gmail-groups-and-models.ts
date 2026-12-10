@@ -36,6 +36,7 @@ const {
   getPreferredModelForTask,
   getAllModelsByTask,
   reloadModelPreferencesForTest,
+  seedConfiguredProviderModels,
 } = await import('../modelChain.js');
 const {
   codingChain,
@@ -356,6 +357,58 @@ const { releaseKey } = await import('../keyState.js');
       assert.deepStrictEqual(getTaskModelPreferences(), { planning: 'gemini-4-hydrogen' });
     } finally {
       setCatalogIdsForTests(null);
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // R2P1 L5: picker + preferences honour the caller's keyed providers
+  // -------------------------------------------------------------------------
+  await check('R2P1 L5: keyless-provider models are unselectable with a hint, and cannot be stored', async () => {
+    const savedGemini = process.env.GEMINI_API_KEYS;
+    const savedGroq = process.env.GROQ_API_KEYS;
+    const savedOr = process.env.OPENROUTER_API_KEYS;
+    process.env.GEMINI_API_KEYS = 'fake-gemini-key';
+    process.env.GROQ_API_KEYS = 'fake-groq-key';
+    process.env.OPENROUTER_API_KEYS = 'fake-or-key';
+    try {
+      const added = await seedConfiguredProviderModels();
+      assert.ok(added > 0, `expected configured models seeded, got ${String(added)}`);
+      // Gemini-only caller: Groq + OpenRouter models stay visible but
+      // unselectable, with the missing key named.
+      const geminiOnly = getAllModelsByTask({ keyedProviders: new Set(['gemini']) });
+      const geminiEntry = geminiOnly.coding.find((m) => m.id === 'gemini-3.8-flash');
+      assert.ok(geminiEntry?.selectable, 'a Gemini model must stay selectable for a Gemini-keyed caller');
+      const groqEntry = geminiOnly.coding.find((m) => m.id === 'openai/gpt-oss-120b');
+      assert.ok(groqEntry, 'the Groq model must still be listed (visible, not filtered out)');
+      assert.strictEqual(groqEntry.selectable, false, 'a Groq model must be unselectable for a caller with no Groq key');
+      assert.match(groqEntry.desc, /needs a Groq key/, `hint must name the missing key, got: ${groqEntry.desc}`);
+      const orEntry = geminiOnly.coding.find((m) => m.id === 'openrouter/free');
+      assert.ok(orEntry, 'the auto-router must still be listed');
+      assert.strictEqual(orEntry.selectable, false, 'openrouter/free must be unselectable for a caller with no OpenRouter key');
+      assert.match(orEntry.desc, /needs a OpenRouter key/);
+      // The write path rejects the same choice, and accepts it once
+      // the provider is keyed.
+      assert.strictEqual(isSelectableFreeModel('openai/gpt-oss-120b', { keyedProviders: new Set(['gemini']) }).ok, false);
+      const rejected = await setTaskModelPreference('coding', 'openai/gpt-oss-120b', { keyedProviders: new Set(['gemini']) });
+      assert.strictEqual(rejected.ok, false, 'storing a Groq model without a Groq key must fail');
+      assert.match(!rejected.ok ? rejected.reason : '', /needs a Groq key/);
+      assert.strictEqual(isSelectableFreeModel('openai/gpt-oss-120b', { keyedProviders: new Set(['gemini', 'groq']) }).ok, true);
+      const accepted = await setTaskModelPreference('coding', 'openai/gpt-oss-120b', { keyedProviders: new Set(['gemini', 'groq']) });
+      assert.strictEqual(accepted.ok, true, 'storing a Groq model with a Groq key must succeed');
+      // Without keyedProviders the old behaviour stands (no gate).
+      assert.strictEqual(isSelectableFreeModel('openai/gpt-oss-120b').ok, true);
+      const unfiltered = getAllModelsByTask({});
+      assert.ok(unfiltered.coding.find((m) => m.id === 'openai/gpt-oss-120b')?.selectable, 'without keyed providers every catalog model stays selectable');
+    } finally {
+      const restoreEnv = (key: string, saved: string | undefined): void => {
+        if (saved === undefined) delete process.env[key]; else process.env[key] = saved;
+      };
+      restoreEnv('GEMINI_API_KEYS', savedGemini);
+      restoreEnv('GROQ_API_KEYS', savedGroq);
+      restoreEnv('OPENROUTER_API_KEYS', savedOr);
+      // The seeded 'configured' entries stay in this process's catalog,
+      // but this is the last check — the process exits next. The stored
+      // preference is restored by the file's finally block.
     }
   });
 

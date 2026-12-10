@@ -109,7 +109,7 @@ import { checkBrowserTaskBudget, formatBrowserTaskBudgetSpent, browserTaskProgre
 import { CODING_SKILLS_REGISTRY } from "./skillsRegistry.ts";
 import {
   getChainForTask, nextAfterFailure, noteModelAttempt, recordModelSuccess, recordModelFailure,
-  parseRetryAfter, degradationBetween, handoffNote, isModelLive, isModelExcluded, isNonGenerativeModel,
+  parseRetryAfter, degradationBetween, handoffNote, isModelLive, isModelExcluded, isNonGenerativeModel, isExpiredFreeModel,
   classifyRateLimit, limitLabel, nextMidnightPacificMs, firstOpenRouterFreeModel, listCatalogIds,
   getPreferredModelForTask, providerOf,
   type TaskKind, type RateLimitKind,
@@ -973,10 +973,13 @@ export const CURATED_PROVIDER_MODELS: Record<string, Array<{ id: string; label: 
     // toolcall is still live + $0, but it NEVER generates text
     // (constrained-decoding only) and no chain uses it as a tool-calling
     // backend — offering it as a chat/coding model was a dead end, so
-    // it leaves the picker (it stays in the live catalog). ernie is
-    // excluded from every chain by modelChain.ts, and particle-1 is
-    // ABSENT from the live list (checked 2026-12-10), reverting its
-    // R5 L3 re-add.
+    // it leaves the picker. R2P1 M1: it is now also excluded at
+    // ingestion in modelChain.ts (EXCLUDED_MODEL_PATTERNS), so it
+    // leaves the live catalog and every chain too — the picker-only
+    // removal still left it burning the first attempt of a turn.
+    // ernie is excluded from every chain by modelChain.ts, and
+    // particle-1 is ABSENT from the live list (checked 2026-12-10),
+    // reverting its R5 L3 re-add.
     // Gemma 4 has no bare Gemini-API id (the Gemini API serves
     // gemma-3-27b-it) — it is callable only as an OpenRouter :free id,
     // so it lives in this list, never in the Gemini picker.
@@ -1042,7 +1045,8 @@ export async function fetchLiveProviderModels(
             // M5 (R1): the live list is filtered here, not by the caller —
             // paid/retired/non-generative ids (incl. *-tts) never reach
             // the picker even when the provider still lists them.
-            if (isModelExcluded(id) || isNonGenerativeModel(id)) return false;
+            // R2P1 L1: expired time-limited free ids are dropped too.
+            if (isModelExcluded(id) || isNonGenerativeModel(id) || isExpiredFreeModel(id)) return false;
             const pricing = isRecord(m.pricing) ? m.pricing : undefined;
             return id.endsWith(':free') || id === 'openrouter/free' || (pricing?.prompt === '0' && pricing.completion === '0');
           })
@@ -1084,7 +1088,8 @@ export async function fetchLiveProviderModels(
           .filter((m) => !m.id.includes('1.0') && !m.id.includes('1.5'))
           // M5 (R1): paid/retired/non-generative ids are dropped by the
           // exclusion gate HERE, before returning — never by the caller.
-          .filter((m) => !isModelExcluded(m.id) && !isNonGenerativeModel(m.id));
+          // R2P1 L1: expired time-limited free ids are dropped too.
+          .filter((m) => !isModelExcluded(m.id) && !isNonGenerativeModel(m.id) && !isExpiredFreeModel(m.id));
         // STEP 16 (a): NO cap on the live list. The old `.slice(0, 25)`
         // silently dropped any free model past position 25; the full
         // live list is returned (paid/retired ids are dropped by the
@@ -1105,7 +1110,8 @@ export async function fetchLiveProviderModels(
           .map((m) => (isRecord(m) ? strField(m, 'id') : undefined))
           .filter((id): id is string => Boolean(id))
           // M5 (R1): same exclusion gate as the other live branches.
-          .filter((id) => !isModelExcluded(id) && !isNonGenerativeModel(id))
+          // R2P1 L1: expired time-limited free ids are dropped too.
+          .filter((id) => !isModelExcluded(id) && !isNonGenerativeModel(id) && !isExpiredFreeModel(id))
           .map((id) => ({ id, label: id, badge: `Live · ${provider}` }))
           .slice(0, 35);
         if (list.length > 0) return list;
@@ -1117,7 +1123,11 @@ export async function fetchLiveProviderModels(
 
   // M5 (R1): the curated fallback goes through the same exclusion gate,
   // so a stale curated entry can never leak into the picker again.
-  return (curated[provider] ?? curated.custom).filter((m) => !isModelExcluded(m.id) && !isNonGenerativeModel(m.id));
+  // R2P1 L1: expired time-limited free ids are dropped here too — the
+  // curated list is the fallback exactly when the live fetch fails, so
+  // without this the retired id would be offered until a refresh
+  // finally succeeded.
+  return (curated[provider] ?? curated.custom).filter((m) => !isModelExcluded(m.id) && !isNonGenerativeModel(m.id) && !isExpiredFreeModel(m.id));
 }
 
 // Normalize any model name according to active @google/genai & free provider guidelines

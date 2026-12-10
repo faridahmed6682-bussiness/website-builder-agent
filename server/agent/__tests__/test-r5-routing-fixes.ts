@@ -191,8 +191,8 @@ await check('L3: curated OpenRouter roster includes muse-ember-1.1:free and drop
     assert.ok(!roster.some((m) => m.id === gone), `${gone} must not be in the curated roster`);
   }
   // Live /v1/models 2026-12-10: 10 :free ids — the 9 below plus
-  // scaledown/toolcall:free, which stays live but leaves the picker
-  // (it never generates text). The ~ alias is excluded as before.
+  // scaledown/toolcall:free, which is excluded at ingestion (R2P1 M1
+  // — it never generates text). The ~ alias is excluded as before.
   const liveFree = new Set([
     'recursive/flint-v1.1:free',
     'liquid/lfm-3-1.7b:free',

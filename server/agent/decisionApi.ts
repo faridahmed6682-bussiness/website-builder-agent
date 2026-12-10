@@ -17,7 +17,11 @@
 // through decideWithGemini() below, for closed-set decisions (currently
 // one: the intent gate's chat-vs-build classification in intentGate.ts).
 // Any HTTP error / timeout / malformed response throws a DecisionError;
-// callers that have a fallback (the intent gate) treat that as "Decision 1
+// a key-pool read failure throws a DecisionError too, carrying
+// code KEY_POOL_READ_FAILED (R2P1 L2) — so a caller catching only
+// DecisionError can still tell "Decision 1 unavailable, fall back"
+// from "your key pool could not be read, surface it honestly".
+// Callers that have a fallback (the intent gate) treat that as "Decision 1
 // unavailable" and run the old path unchanged.
 //
 // Request shape (REST, verified against Google's docs via the launch
@@ -40,6 +44,7 @@
 // response throws at once. A 429 here is a signal to fall back, not to
 // burn the next key on the same decision.
 import { readGeminiKeysFromStores, recordModelFailure } from './modelChain.ts';
+import { isKeyPoolReadFailed, KEY_POOL_READ_FAILED_CODE } from './userKeyPools.ts';
 
 export const DECISION_MODEL_ID = 'gemini-decision-1';
 export const DECISIONS_ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta/decisions';
@@ -78,13 +83,17 @@ export interface DecisionResult {
 }
 
 /** Typed failure from the Decisions API: no key, HTTP error, timeout, or
- * malformed response. `status` is the HTTP status when one was received. */
+ * malformed response. `status` is the HTTP status when one was received.
+ * `code` carries KEY_POOL_READ_FAILED when the Gemini key pool itself
+ * could not be read (R2P1 L2) — distinct from "Decision 1 unavailable". */
 export class DecisionError extends Error {
   readonly status?: number;
-  constructor(message: string, status?: number) {
+  readonly code?: string;
+  constructor(message: string, status?: number, code?: string) {
     super(message);
     this.name = 'DecisionError';
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -177,11 +186,31 @@ export async function decideWithGemini(opts: {
     throw new DecisionError('decideWithGemini: non-empty input is required');
   }
   validateQuestions(opts.questions);
-  const keys = opts.apiKey
-    ? [opts.apiKey]
-    : opts.googleSub
-      ? await readGeminiKeysFromStores(opts.ownerKey, { googleSub: opts.googleSub })
-      : await readGeminiKeysFromStores(opts.ownerKey);
+  // R2P1 L2: the key-pool read runs before the attempt loop, so its
+  // coded failure used to escape as a raw KEY_POOL_READ_FAILED error,
+  // not a DecisionError — any direct caller catching only
+  // DecisionError (the documented contract) missed a pool outage
+  // entirely. Wrap it: the pool-failure code/message ride on the
+  // DecisionError, so the caller can still tell "pool unreadable"
+  // from "Decision 1 unavailable". Any other (unexpected) key-read
+  // error is rethrown unchanged.
+  let keys: string[];
+  try {
+    keys = opts.apiKey
+      ? [opts.apiKey]
+      : opts.googleSub
+        ? await readGeminiKeysFromStores(opts.ownerKey, { googleSub: opts.googleSub })
+        : await readGeminiKeysFromStores(opts.ownerKey);
+  } catch (err) {
+    if (isKeyPoolReadFailed(err)) {
+      throw new DecisionError(
+        'decideWithGemini: key pool read failed (KEY_POOL_READ_FAILED) — the Gemini key pool could not be read; try again.',
+        undefined,
+        KEY_POOL_READ_FAILED_CODE,
+      );
+    }
+    throw err;
+  }
   if (!keys.length) throw new DecisionError('decideWithGemini: no Gemini API key configured');
   // S04 L4: clamp timeoutMs — 0 / negative / NaN used to become
   // setTimeout(…, 0) and abort immediately, and an unbounded value

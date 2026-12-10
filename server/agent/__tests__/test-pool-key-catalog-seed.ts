@@ -41,6 +41,8 @@ process.env.GEMINI_API_KEYS = '';
 process.env.GEMINI_API_KEY = '';
 process.env.GROQ_API_KEYS = '';
 process.env.GROQ_API_KEY = '';
+process.env.OPENROUTER_API_KEYS = '';
+process.env.OPENROUTER_API_KEY = '';
 process.env.FIREBASE_SERVICE_ACCOUNT_JSON = '';
 process.env.AGENT_FIRESTORE_UID = '';
 process.env.KEY_POOL_ENCRYPTION_KEY = 'aa'.repeat(32);
@@ -91,6 +93,20 @@ async function main(): Promise<void> {
       assert.deepEqual(verifyLive([...GROQ_IDS]), []);
       assert.deepEqual(getChainForTask('coding', 'gemini', 12), []);
       assert.equal(isModelLive('gemini-3.5-flash-lite'), false);
+    });
+
+    await check('R2P1 M2: an env OpenRouter key seeds the auto-router id openrouter/free', async () => {
+      const saved = process.env.OPENROUTER_API_KEYS;
+      process.env.OPENROUTER_API_KEYS = 'fake-or-key';
+      try {
+        const added = await seedConfiguredProviderModels();
+        assert.equal(added, 1, `expected only openrouter/free seeded, got ${String(added)}`);
+        assert.equal(isModelLive('openrouter/free'), true, 'openrouter/free must be live once OpenRouter keys exist');
+        assert.deepEqual(verifyLive(['openrouter/free']), ['openrouter/free']);
+        assert.ok(getChainForTask('coding', undefined, 40).some((e) => e.model === 'openrouter/free'), 'openrouter/free must enter chains as a failover');
+      } finally {
+        process.env.OPENROUTER_API_KEYS = saved;
+      }
     });
 
     await check('pool store available seeds the configured Gemini ids', async () => {

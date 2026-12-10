@@ -43,10 +43,10 @@ process.env.NODE_ENV = 'test';
 const tmp = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'wba-part-b-'));
 process.chdir(tmp);
 
-const { CURATED_PROVIDER_MODELS } = await import('../apiOrchestrator.ts');
+const { CURATED_PROVIDER_MODELS, fetchLiveProviderModels } = await import('../apiOrchestrator.ts');
 const { PROVIDER_CATALOG } = await import('../../../src/lib/secretsManager.ts');
 const { CODING_SEED, PLANNING_SEED, CHEAP_SEED } = await import('../llmClient.ts');
-const { isModelExcluded, setCatalogIdsForTests, getChainForTask, providerOf, refreshCatalog, verifyLive, isModelLive } = await import('../modelChain.ts');
+const { isModelExcluded, isExpiredFreeModel, isSelectableFreeModel, setCatalogIdsForTests, getChainForTask, providerOf, refreshCatalog, verifyLive, isModelLive, catalogStatus } = await import('../modelChain.ts');
 
 const failures: string[] = [];
 let checks = 0;
@@ -181,10 +181,98 @@ await check('refreshCatalog prunes muse-ember-1.1:free once it leaves the live l
     (globalThis as { fetch: typeof fetch }).fetch = realFetch;
     setCatalogIdsForTests(null);
     // The stubbed 'openrouter'-source entries stay in this process's
-    // catalog, but this is the last check and the process exits next —
-    // no later check reads the catalog. (Deliberately no empty-list
-    // refresh here: an empty live list reads as "all sources failed"
-    // and only logs a warning.)
+    // catalog; later checks drive their own refreshes / seeds, so the
+    // leftovers are harmless. (Deliberately no empty-list refresh
+    // here: an empty live list reads as "all sources failed" and only
+    // logs a warning.)
+  }
+});
+
+// --- R2P1 L1: the ember free window ends 15 Dec 2026 11:59pm PT ------
+// Past that instant the id is expired at every gate even when still
+// catalogued — a stale catalog / failed refresh must not keep offering
+// it. The clock is stubbed: Date.now is the seam isExpiredFreeModel
+// reads (R5 H1 pattern), restored in the finally.
+await check('R2P1 L1: muse-ember-1.1:free expires at 15 Dec 2026 11:59pm PT even when still catalogued', async () => {
+  const realNow = Date.now;
+  const realFetch = globalThis.fetch;
+  try {
+    setCatalogIdsForTests(['gemini-4-hydrogen', 'meta/muse-ember-1.1:free', 'recursive/flint-v1.1:free']);
+    // One second before the deadline (23:59:59 PT 15 Dec 2026) it is
+    // still free and routes.
+    Date.now = () => Date.UTC(2026, 11, 16, 7, 59, 59);
+    assert.equal(isExpiredFreeModel('meta/muse-ember-1.1:free'), false, 'ember must not be expired before its deadline');
+    assert.equal(isExpiredFreeModel('recursive/flint-v1.1:free'), false, 'an undated id is never expired');
+    assert.ok(getChainForTask('coding', undefined, 40).some((e) => e.model === 'meta/muse-ember-1.1:free'), 'ember must route before its deadline');
+    assert.ok(verifyLive(['meta/muse-ember-1.1:free']).includes('meta/muse-ember-1.1:free'), 'ember must verify before its deadline');
+    assert.equal(isModelLive('meta/muse-ember-1.1:free'), true, 'ember must read live before its deadline');
+    // At midnight PT 16 Dec 2026 the free window is over.
+    Date.now = () => Date.UTC(2026, 11, 16, 8, 0, 0);
+    assert.equal(isExpiredFreeModel('meta/muse-ember-1.1:free'), true, 'ember must be expired at its deadline');
+    assert.ok(!getChainForTask('coding', undefined, 40).some((e) => e.model === 'meta/muse-ember-1.1:free'), 'ember must not route past its deadline');
+    assert.deepEqual(verifyLive(['meta/muse-ember-1.1:free']), [], 'verifyLive must drop ember past its deadline');
+    assert.equal(isModelLive('meta/muse-ember-1.1:free'), false, 'ember must not read live past its deadline');
+    assert.strictEqual(isSelectableFreeModel('meta/muse-ember-1.1:free').ok, false, 'ember must not be selectable past its deadline');
+    // The live picker drops it too, even when OpenRouter still lists it.
+    (globalThis as { fetch: typeof fetch }).fetch = () =>
+      Promise.resolve(new Response(JSON.stringify({ data: [
+        { id: 'meta/muse-ember-1.1:free', name: 'Meta: Muse Ember 1.1 (free)', pricing: { prompt: '0', completion: '0' } },
+        { id: 'recursive/flint-v1.1:free', name: 'Recursive: Flint 1.1 (free)', pricing: { prompt: '0', completion: '0' } },
+      ] }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+    const live = await fetchLiveProviderModels('openrouter');
+    const ids = live.map((m) => m.id);
+    assert.ok(!ids.includes('meta/muse-ember-1.1:free'), `picker must not offer ember past its deadline, got: ${ids.join(', ')}`);
+    assert.ok(ids.includes('recursive/flint-v1.1:free'), 'flint must still be offered past the ember deadline');
+  } finally {
+    Date.now = realNow;
+    (globalThis as { fetch: typeof fetch }).fetch = realFetch;
+    setCatalogIdsForTests(null);
+  }
+});
+
+// --- R2P1 L4: an excluded-only refresh is not a live refresh ---------
+// A refresh whose sources return only excluded ids must not re-stamp
+// the catalog as fresh: the staleness signal initModelChain relies on
+// (fetchedAt) would otherwise claim a stale catalog was just verified.
+await check('R2P1 L4: a refresh returning only excluded ids does not re-stamp the catalog as fresh', async () => {
+  const realFetch = globalThis.fetch;
+  const savedGemini = process.env.GEMINI_API_KEYS;
+  const savedFlUrl = process.env.FREE_LLM_API_URL;
+  const savedFlKey = process.env.FREE_LLM_API_KEY;
+  process.env.GEMINI_API_KEYS = 'fake-gemini-key';
+  process.env.FREE_LLM_API_URL = 'https://freellm.example.test';
+  process.env.FREE_LLM_API_KEY = 'fake-freellm-key';
+  const byUrl = (geminiIds: string[], flIds: string[], orIds: string[]) => (input: unknown) => {
+    const url = String(input);
+    if (url.includes('generativelanguage')) {
+      return Promise.resolve(new Response(JSON.stringify({ models: geminiIds.map((id) => ({ name: `models/${id}`, supportedGenerationMethods: ['generateContent'] })) }), { status: 200 }));
+    }
+    if (url.includes('openrouter')) {
+      return Promise.resolve(new Response(JSON.stringify({ data: orIds.map((id) => ({ id, context_length: 131072 })) }), { status: 200 }));
+    }
+    return Promise.resolve(new Response(JSON.stringify({ data: flIds.map((id) => ({ id })) }), { status: 200 }));
+  };
+  try {
+    // A good refresh first, to set a known fetchedAt.
+    (globalThis as { fetch: typeof fetch }).fetch = byUrl(['gemini-3.8-flash'], ['gpt-oss-120b'], ['recursive/flint-v1.1:free']);
+    const good = await refreshCatalog();
+    assert.equal(good.live, true, 'the control refresh must count as live');
+    const fetchedAtBefore = catalogStatus().fetchedAt;
+    assert.ok(typeof fetchedAtBefore === 'number', 'the control refresh must stamp fetchedAt');
+    // 10 ms past the stamp, so a re-stamp would be observably later.
+    await new Promise((r) => setTimeout(r, 10));
+    // Now every source returns ONLY excluded ids.
+    (globalThis as { fetch: typeof fetch }).fetch = byUrl(['gemini-4-neon'], ['gemini-4-carbon'], ['baidu/ernie-5.5-flash-preview:free']);
+    const bad = await refreshCatalog();
+    assert.equal(bad.live, false, 'a refresh admitting zero usable models must not count as live');
+    assert.deepEqual([bad.geminiLive, bad.freellmapi, bad.openrouter], [0, 0, 0], 'no source may count an excluded-only list');
+    assert.equal(catalogStatus().fetchedAt, fetchedAtBefore, 'fetchedAt must not be re-stamped by an excluded-only refresh');
+  } finally {
+    (globalThis as { fetch: typeof fetch }).fetch = realFetch;
+    process.env.GEMINI_API_KEYS = savedGemini;
+    if (savedFlUrl === undefined) delete process.env.FREE_LLM_API_URL; else process.env.FREE_LLM_API_URL = savedFlUrl;
+    if (savedFlKey === undefined) delete process.env.FREE_LLM_API_KEY; else process.env.FREE_LLM_API_KEY = savedFlKey;
+    setCatalogIdsForTests(null);
   }
 });
 

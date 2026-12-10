@@ -19,8 +19,8 @@
 // meta/muse-ember-1.1:free is NEW; particle-ai/particle-1:free and
 // baidu/ernie-5.5-flash-preview:free are ABSENT again, so both are dead
 // again (reverting the R5 L3 particle re-add); scaledown/toolcall:free
-// is still live + $0 but never generates text, so it leaves the picker
-// without being dead (see the Part B check below).
+// is live + $0 but never generates text, so it leaves the picker;
+// R2P1 M1 excludes it at ingestion too (see the Part B check below).
 // Groq replacements are the repo's own verified free ids (the server
 // curated list + CONFIGURED_FREE_MODELS); Groq has no keyless live list.
 //
@@ -78,8 +78,8 @@ function check(name: string, fn: () => void | Promise<void>): Promise<void> {
  * baidu/ernie-5.5-flash-preview:free were verified ABSENT again on the
  * live list re-fetched 2026-12-10, so both are dead again (reverting
  * the R5 L3 particle re-add). scaledown/toolcall:free is NOT here —
- * it is still live + $0, only out of the picker (never generates
- * text); see the Part B check below. */
+ * it is live + $0, only out of the picker (never generates text) AND
+ * excluded at ingestion (R2P1 M1); see the Part B check below. */
 const DEAD_OPENROUTER_IDS: readonly string[] = [
   'qwen/qwen3-coder:free',
   'deepseek/deepseek-r1:free',
@@ -192,9 +192,10 @@ await check('F2: no curated provider list contains duplicates', () => {
 
 // Part B: scaledown/toolcall:free is live + $0 but NEVER generates text
 // (constrained-decoding only), and no chain uses it as a tool-calling
-// backend — so it is out of both picker lists while staying live. It is
-// NOT in DEAD_OPENROUTER_IDS (it is not absent from the live list), and
-// the live-fetch path (test-r4-routing-fixes.ts) still offers it.
+// backend — so it is out of both picker lists. It is NOT in
+// DEAD_OPENROUTER_IDS (it is not absent from the live list — it is
+// excluded at ingestion, R2P1 M1), and the live-fetch path
+// (test-r4-routing-fixes.ts) no longer offers it either.
 await check('Part B: toolcall is in neither picker list (live, but text-less)', () => {
   assert.ok(!catalogModels('openrouter').includes('scaledown/toolcall:free'), 'client OpenRouter picker must not offer toolcall');
   assert.ok(!CURATED_PROVIDER_MODELS.openrouter.some((m) => m.id === 'scaledown/toolcall:free'), 'server curated OpenRouter list must not offer toolcall');
@@ -284,6 +285,33 @@ await check('F5: cold boot assumes the explicit model live', () => {
     true,
     'with no catalog known, the explicit model is assumed live (cold boot)',
   );
+});
+
+// R2P1 M2: openrouter/free (the auto-router) goes first on a warm
+// catalog when OpenRouter is keyed — it is a seeded catalog entry now
+// (seedConfiguredProviderModels), so the liveness gate honours it
+// instead of silently dropping the explicit request for the chain head.
+await check('R2P1 M2: openrouter/free goes first on a warm catalog when OpenRouter is keyed', () => {
+  setCatalogIdsForTests([
+    'gemini-3.5-flash-lite',
+    'openrouter/free',
+    'google/gemma-4-31b-it:free',
+  ]);
+  try {
+    const empty = new Set<string>();
+    assert.strictEqual(
+      explicitModelGoesFirst('openrouter/free', empty, new Set(['openrouter'])),
+      true,
+      'the auto-router must go first on a warm catalog when OpenRouter is keyed',
+    );
+    assert.strictEqual(
+      explicitModelGoesFirst('openrouter/free', empty, new Set(['gemini'])),
+      false,
+      'the auto-router still does not go first when OpenRouter is unkeyed',
+    );
+  } finally {
+    setCatalogIdsForTests(null);
+  }
 });
 
 // F6: the cold-boot list is cross-provider, not Gemini-only, and every
