@@ -24,21 +24,14 @@ import {
   ModelPreset,
   getProviderPreset,
   getLocalKeys,
-  addLocalKey,
-  updateLocalKey,
-  removeLocalKey,
-  toggleKeyActive,
   getPreferOnlyCustomKeys,
   setPreferOnlyCustomKeys,
   getLastSuccessfulKeyId,
   setLastSuccessfulKeyId,
   normalizeClientKeyGroup,
+  buildKeyConfig,
   saveLocalKeysAndSync,
   getAccountKeys,
-  addAccountKey,
-  updateAccountKey,
-  removeAccountKey,
-  toggleAccountKeyActive,
   saveAccountKeysAndSync,
   accountIdForUser,
   accountStorageKey,
@@ -222,24 +215,16 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
   const accountId = accountIdForUser(googleAuth?.user);
   const readPoolKeys = (): KeyConfig[] => (signedIn && accountId ? getAccountKeys(accountId) : getLocalKeys());
   const poolStorageKey = (): string => (signedIn && accountId ? accountStorageKey(accountId) : 'nexus_api_keys_pool');
+  // M1 (r2p1-s26): single-key mutations NO LONGER go through the
+  // fire-and-forget add/update/remove/toggle helpers (persistKeyList
+  // swallows the POST failure, so the pool on screen could silently
+  // diverge from the pool builds use). Every mutation below builds the
+  // next list and saves it through the CHECKED savePoolKeysAndSync,
+  // reverting localStorage + surfacing the failure when the sync fails
+  // — the same revert-and-report handling the bulk flow already had.
   const savePoolKeysAndSync = (keys: KeyConfig[]) => (signedIn && accountId
     ? saveAccountKeysAndSync(accountId, keys)
     : saveLocalKeysAndSync(keys));
-  const addPoolKey = (keyData: Partial<KeyConfig>): KeyConfig => (signedIn && accountId
-    ? addAccountKey(accountId, keyData)
-    : addLocalKey(keyData));
-  const updatePoolKey = (id: string, patch: Partial<KeyConfig>): void => {
-    if (signedIn && accountId) updateAccountKey(accountId, id, patch);
-    else updateLocalKey(id, patch);
-  };
-  const removePoolKey = (id: string): void => {
-    if (signedIn && accountId) removeAccountKey(accountId, id);
-    else removeLocalKey(id);
-  };
-  const togglePoolKeyActive = (id: string): void => {
-    if (signedIn && accountId) toggleAccountKeyActive(accountId, id);
-    else toggleKeyActive(id);
-  };
   // One-time import offer: this browser's local pool into the account
   // pool. Shown only while signed in, the account pool is empty and the
   // local pool is not — and only when the user taps it. Copy, never
@@ -281,7 +266,20 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
   // curated preset list stays, but the user must know it is the saved
   // list, not a fresh live one.
   const [liveModelsError, setLiveModelsError] = useState<string | null>(null);
-  const [isTesting, setIsTesting] = useState<string | null>(null);
+  // L2 (r2p1-s26): testing is tracked PER KEY id — the old single
+  // `isTesting` string let two keys' Test buttons race, so the first
+  // test to settle re-enabled the still-running one and overwrote the
+  // other test's result. Each id is cleared only by its own finally.
+  const [testingIds, setTestingIds] = useState<Set<string>>(new Set());
+  const markTesting = (id: string) => {
+    setTestingIds((prev) => { const next = new Set(prev); next.add(id); return next; });
+  };
+  const clearTesting = (id: string) => {
+    setTestingIds((prev) => { const next = new Set(prev); next.delete(id); return next; });
+  };
+  // M1 (r2p1-s26): a single-key save whose server sync failed — shown
+  // instead of pretending the change landed.
+  const [syncError, setSyncError] = useState<string | null>(null);
   const [testResult, setTestResult] = useState<{ id: string; success: boolean; message: string } | null>(null);
   const [preferOnlyFreeKeys, setPreferOnlyFreeKeys] = useState(false);
   const [stickyKeyId, setStickyKeyId] = useState<string | null>(null);
@@ -465,6 +463,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
     if (isOpen) {
       loadKeys();
       setTestResult(null);
+      setSyncError(null);
       setImportDismissed(false);
       setImportDone(false);
     }
@@ -546,47 +545,73 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
     }
   };
 
-  const handleAddKey = () => {
+  // M1 (r2p1-s26): save a mutated pool through the CHECKED sync path.
+  // On failure the local list is reverted to `prev` (the sync already
+  // wrote `next` to localStorage before the POST) and the failure is
+  // surfaced, so a key never shows as saved while the server never got
+  // it — and a deleted/deactivated key never keeps being used by
+  // builds. `rejectName` (single-add only): the server may accept the
+  // save but reject this one key — that is a failure too.
+  const applyPoolChange = async (next: KeyConfig[], prev: KeyConfig[], rejectName?: string): Promise<boolean> => {
+    const sync = await savePoolKeysAndSync(next);
+    const rejection = rejectName ? sync.rejected.find((r) => r.name === rejectName) : undefined;
+    if (!sync.ok || rejection) {
+      localStorage.setItem(poolStorageKey(), JSON.stringify(prev));
+      setSyncError(rejection?.reason || sync.error || 'সার্ভারে সেভ করা যায়নি — আবার চেষ্টা করুন।');
+      loadKeys();
+      return false;
+    }
+    setSyncError(null);
+    loadKeys();
+    onKeysUpdated?.();
+    return true;
+  };
+
+  const handleAddKey = async () => {
     if (!newApiKey.trim()) return;
     const chosenModel = useCustomModelInput ? customModelId.trim() : newModel;
     if (!chosenModel) return;
-
-    addPoolKey({
+    const trimmedKey = newApiKey.trim();
+    const existing = readPoolKeys();
+    // L1 (r2p1-s26): the bulk form dedupes — the single form did not,
+    // so the same key could be added twice and waste rotation slots.
+    if (existing.some((k) => k.apiKey === trimmedKey)) {
+      setSyncError('এই key আগেই পুলে আছে।');
+      return;
+    }
+    const entry = buildKeyConfig({
       name: newKeyName.trim() || `${newProvider.toUpperCase()} (${chosenModel.split('/').pop() ?? chosenModel})`,
-      apiKey: newApiKey.trim(),
+      apiKey: trimmedKey,
       provider: newProvider,
       model: chosenModel,
       baseUrl: newProvider === 'custom' || newProvider === 'freellmapi' ? newBaseUrl.trim() : undefined,
       isActive: true,
       rpmLimit: newProvider === 'gemini' || newProvider === 'groq' ? 15 : 20,
     });
+    const ok = await applyPoolChange([...existing, entry], existing, entry.name);
+    if (!ok) return;
     setNewKeyName('');
     setNewApiKey('');
     setCustomModelId('');
     setUseCustomModelInput(false);
-    loadKeys();
-    onKeysUpdated?.();
   };
 
-  const handleUpdateKeyModel = (id: string, model: string) => {
-    updatePoolKey(id, { model });
-    loadKeys();
-    onKeysUpdated?.();
+  const handleUpdateKeyModel = async (id: string, model: string) => {
+    const prev = readPoolKeys();
+    await applyPoolChange(prev.map((k) => (k.id === id ? { ...k, model } : k)), prev);
   };
 
-  const handleDeleteKey = (id: string) => {
+  const handleDeleteKey = async (id: string) => {
     // C-LOW-17: confirm before a destructive delete — a key delete is
     // irreversible and one stray tap used to wipe it silently.
     if (!window.confirm('Delete this API key? This cannot be undone.')) return;
-    removePoolKey(id);
-    loadKeys();
-    onKeysUpdated?.();
+    const prev = readPoolKeys();
+    await applyPoolChange(prev.filter((k) => k.id !== id), prev);
   };
 
-  const handleToggleKey = (id: string) => {
-    togglePoolKeyActive(id);
-    loadKeys();
-    onKeysUpdated?.();
+  const handleToggleKey = async (id: string) => {
+    const prev = readPoolKeys();
+    await applyPoolChange(prev.map((k) => (k.id === id ? { ...k, isActive: !k.isActive } : k)), prev);
   };
 
   const handleTogglePreferOnlyFree = () => {
@@ -596,9 +621,9 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
   };
 
   const handleTestDraftKey = async () => {
-    if (!newApiKey.trim() || isTesting) return;
+    if (!newApiKey.trim() || testingIds.has('__draft__')) return;
     const chosenModel = (useCustomModelInput ? customModelId.trim() : newModel) || availableModels[0]?.id;
-    setIsTesting('__draft__');
+    markTesting('__draft__');
     setTestResult(null);
     try {
       const { res, data } = await postTestKey({
@@ -624,12 +649,13 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
       const message = errorMessage(err);
       setTestResult({ id: '__draft__', success: false, message: /Unexpected token|is not valid JSON/i.test(message) ? SERVER_WAKING_MESSAGE : message });
     } finally {
-      setIsTesting(null);
+      clearTesting('__draft__');
     }
   };
 
   const handleTestKey = async (k: KeyConfig) => {
-    setIsTesting(k.id);
+    if (testingIds.has(k.id)) return;
+    markTesting(k.id);
     setTestResult(null);
     try {
       const { res, data } = await postTestKey({
@@ -655,7 +681,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
       const message = errorMessage(err);
       setTestResult({ id: k.id, success: false, message: /Unexpected token|is not valid JSON/i.test(message) ? SERVER_WAKING_MESSAGE : message });
     } finally {
-      setIsTesting(null);
+      clearTesting(k.id);
     }
   };
 
@@ -872,19 +898,26 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
               </div>
             )}
 
+            {syncError && (
+              <div className="p-2 rounded-lg border border-rose-500/30 bg-rose-500/10 text-rose-300 text-[11px] flex items-center gap-1.5">
+                <AlertCircle className="w-3.5 h-3.5 flex-shrink-0" />
+                <span>{syncError}</span>
+              </div>
+            )}
+
             <div className="flex items-center justify-end gap-2 pt-1">
               <button
                 type="button"
                 onClick={() => void handleTestDraftKey()}
-                disabled={!newApiKey.trim() || isTesting === '__draft__'}
+                disabled={!newApiKey.trim() || testingIds.has('__draft__')}
                 className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 border border-slate-700 rounded-lg font-semibold flex items-center gap-1.5 cursor-pointer"
               >
-                {isTesting === '__draft__' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />}
+                {testingIds.has('__draft__') ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />}
                 <span>Test Key & Model</span>
               </button>
               <button
                 type="button"
-                onClick={handleAddKey}
+                onClick={() => void handleAddKey()}
                 disabled={!newApiKey.trim() || (useCustomModelInput && !customModelId.trim())}
                 className="px-4 py-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-lg font-semibold flex items-center gap-1.5 cursor-pointer"
               >
@@ -993,6 +1026,12 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
 
           {/* Key Pool List */}
           <div className="space-y-2.5">
+            {syncError && (
+              <div className="p-2 rounded-lg border border-rose-500/30 bg-rose-500/10 text-rose-300 text-[11px] flex items-center gap-1.5">
+                <AlertCircle className="w-3.5 h-3.5 flex-shrink-0" />
+                <span>{syncError}</span>
+              </div>
+            )}
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h4 className="font-bold text-slate-300 text-[11px] uppercase tracking-wider">
                 Active Free Keys Pool ({keys.filter(k => k.isActive).length}/{keys.length})
@@ -1040,7 +1079,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
                         {/* R3 N4/N5: p-1.5 (32px target, was 20px bare
                             icon) + aria-label matching the title. */}
                         <button
-                          onClick={() => { handleToggleKey(k.id); }}
+                          onClick={() => { void handleToggleKey(k.id); }}
                           className="p-1.5 text-slate-400 hover:text-white cursor-pointer"
                           title={k.isActive ? 'Deactivate' : 'Activate'}
                           aria-label={k.isActive ? 'Deactivate' : 'Activate'}
@@ -1091,18 +1130,18 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
                       <div className="flex items-center gap-2">
                         <button
                           onClick={() => void handleTestKey(k)}
-                          disabled={isTesting === k.id}
+                          disabled={testingIds.has(k.id)}
                           // R4 N3: py-1.5 (27px) — py-1 + text-[10px]
                           // (15px line-height) was 23px, 1px under the floor.
                           className="px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-[10px] font-semibold cursor-pointer"
                         >
-                          {isTesting === k.id ? <Loader2 className="w-3 h-3 animate-spin" /> : 'Test'}
+                          {testingIds.has(k.id) ? <Loader2 className="w-3 h-3 animate-spin" /> : 'Test'}
                         </button>
 
                         {/* R3 N3/N5: p-1.5 (24px target, was 22px) +
                             aria-label matching the title. */}
                         <button
-                          onClick={() => { handleDeleteKey(k.id); }}
+                          onClick={() => { void handleDeleteKey(k.id); }}
                           className="p-1.5 text-slate-500 hover:text-rose-400 rounded-lg cursor-pointer"
                           title="Delete key"
                           aria-label="Delete key"
@@ -1119,7 +1158,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
                         value={hasModelInPreset ? k.model : '__custom__'}
                         onChange={(e) => {
                           if (e.target.value !== '__custom__') {
-                            handleUpdateKeyModel(k.id, e.target.value);
+                            void handleUpdateKeyModel(k.id, e.target.value);
                           }
                         }}
                         className="flex-1 min-w-[200px] bg-slate-950 border border-slate-800 rounded-lg px-2 py-1 text-[11px] font-mono text-sky-300 focus:outline-none focus:border-indigo-500"

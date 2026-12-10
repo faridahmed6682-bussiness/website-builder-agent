@@ -285,12 +285,16 @@ function readKeyList(storageKey: string): KeyConfig[] {
   }
 }
 
-function addKeyTo(storageKey: string, keyData: Partial<KeyConfig>): KeyConfig {
-  const current = readKeyList(storageKey);
+// Pure construction of a KeyConfig row (id, defaults, group) with no
+// persistence — the single-key form builds the row, then saves the whole
+// list through the CHECKED savePoolKeysAndSync path (M1 r2p1-s26) instead
+// of the old fire-and-forget addKeyTo. addKeyTo keeps its old behaviour
+// (build + persist) for any other caller.
+export function buildKeyConfig(keyData: Partial<KeyConfig>): KeyConfig {
   const provider = keyData.provider || 'gemini';
   const preset = getProviderPreset(provider);
   const normGroup = keyData.group ? normalizeClientKeyGroup(keyData.group) : { ok: true as const, group: undefined };
-  const newKey: KeyConfig = {
+  return {
     id: `key_${String(Date.now())}_${Math.random().toString(36).slice(2, 6)}`,
     provider,
     name: keyData.name || `${provider.toUpperCase()} Free Key`,
@@ -302,6 +306,11 @@ function addKeyTo(storageKey: string, keyData: Partial<KeyConfig>): KeyConfig {
     status: 'healthy',
     ...(normGroup.ok && normGroup.group ? { group: normGroup.group } : {}),
   };
+}
+
+function addKeyTo(storageKey: string, keyData: Partial<KeyConfig>): KeyConfig {
+  const current = readKeyList(storageKey);
+  const newKey = buildKeyConfig(keyData);
   current.push(newKey);
   persistKeyList(storageKey, current);
   return newKey;

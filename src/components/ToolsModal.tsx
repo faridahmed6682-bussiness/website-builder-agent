@@ -145,6 +145,9 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
   const [output, setOutput] = useState<string | null>(null);
   const [isRunning, setIsRunning] = useState(false);
   const [copied, setCopied] = useState(false);
+  // L8 (r2p1-s26): the copy can fail (denied clipboard permission,
+  // non-secure context) — the button must not claim "Copied" then.
+  const [copyFailed, setCopyFailed] = useState(false);
   const [skills, setSkills] = useState<SkillItem[]>([]);
   const [registeredTools, setRegisteredTools] = useState<RegisteredTool[]>([]);
   const [selectedSkill, setSelectedSkill] = useState<SkillItem | null>(null);
@@ -251,8 +254,8 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
     setOutput(null);
     try {
       const res = await fetch('/api/tools/verify-build', { method: 'POST' });
-      const data: unknown = await res.json();
-      const body = isRecord(data) ? data : {};
+      const { body, error } = await parseToolResponse(res);
+      if (error) { setOutput(`Error: ${error}`); return; }
       setOutput(asBoolean(body.success) ? `✓ TypeScript & Vite Build Passed!\n\n${asString(body.buildOutput) ?? ''}` : `✗ Verification Failed:\n${asString(body.error) ?? ''}\n${asString(body.output) ?? ''}`);
     } catch (err: unknown) {
       setOutput(`Error: ${errorMessage(err)}`);
@@ -296,8 +299,9 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
     setOutput(null);
     try {
       const res = await fetch('/api/tools/detect-secrets', { method: 'POST' });
-      const data: unknown = await res.json();
-      setOutput(JSON.stringify(data, null, 2));
+      const { body, error } = await parseToolResponse(res);
+      if (error) { setOutput(`Error: ${error}`); return; }
+      setOutput(JSON.stringify(body, null, 2));
     } catch (err: unknown) {
       setOutput(`Error: ${errorMessage(err)}`);
     } finally {
@@ -315,8 +319,9 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ query: searchQuery }),
       });
-      const data: unknown = await res.json();
-      setOutput(JSON.stringify(data, null, 2));
+      const { body, error } = await parseToolResponse(res);
+      if (error) { setOutput(`Error: ${error}`); return; }
+      setOutput(JSON.stringify(body, null, 2));
     } catch (err: unknown) {
       setOutput(`Error: ${errorMessage(err)}`);
     } finally {
@@ -334,8 +339,9 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ query: sqlQuery }),
       });
-      const data: unknown = await res.json();
-      setOutput(JSON.stringify(data, null, 2));
+      const { body, error } = await parseToolResponse(res);
+      if (error) { setOutput(`Error: ${error}`); return; }
+      setOutput(JSON.stringify(body, null, 2));
     } catch (err: unknown) {
       setOutput(`Error: ${errorMessage(err)}`);
     } finally {
@@ -353,8 +359,8 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ language: sandboxLang, code: sandboxCode }),
       });
-      const data: unknown = await res.json();
-      const body = isRecord(data) ? data : {};
+      const { body, error } = await parseToolResponse(res);
+      if (error) { setOutput(`Error: ${error}`); return; }
       const stdout = asString(body.stdout);
       const stderr = asString(body.stderr);
       const runError = asString(body.error);
@@ -386,8 +392,9 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
           runTypeCheck: true,
         }),
       });
-      const data: unknown = await res.json();
-      setOutput(JSON.stringify(data, null, 2));
+      const { body, error } = await parseToolResponse(res);
+      if (error) { setOutput(`Error: ${error}`); return; }
+      setOutput(JSON.stringify(body, null, 2));
     } catch (err: unknown) {
       setOutput(`Error: ${errorMessage(err)}`);
     } finally {
@@ -404,8 +411,9 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ runNetworkCheck: true }),
       });
-      const data: unknown = await res.json();
-      setOutput(JSON.stringify(data, null, 2));
+      const { body, error } = await parseToolResponse(res);
+      if (error) { setOutput(`Error: ${error}`); return; }
+      setOutput(JSON.stringify(body, null, 2));
     } catch (err: unknown) {
       setOutput(`Error: ${errorMessage(err)}`);
     } finally {
@@ -418,8 +426,9 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
     setOutput(null);
     try {
       const res = await fetch('/api/tools/claw-status');
-      const data: unknown = await res.json();
-      setOutput(JSON.stringify(data, null, 2));
+      const { body, error } = await parseToolResponse(res);
+      if (error) { setOutput(`Error: ${error}`); return; }
+      setOutput(JSON.stringify(body, null, 2));
     } catch (err: unknown) {
       setOutput(`Error: ${errorMessage(err)}`);
     } finally {
@@ -436,8 +445,9 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'capabilities' }),
       });
-      const data: unknown = await res.json();
-      setOutput(JSON.stringify(data, null, 2));
+      const { body, error } = await parseToolResponse(res);
+      if (error) { setOutput(`Error: ${error}`); return; }
+      setOutput(JSON.stringify(body, null, 2));
     } catch (err: unknown) {
       setOutput(`Error: ${errorMessage(err)}`);
     } finally {
@@ -455,8 +465,9 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ task: clawTaskInput }),
       });
-      const data: unknown = await res.json();
-      setOutput(JSON.stringify(data, null, 2));
+      const { body, error } = await parseToolResponse(res);
+      if (error) { setOutput(`Error: ${error}`); return; }
+      setOutput(JSON.stringify(body, null, 2));
     } catch (err: unknown) {
       setOutput(`Error: ${errorMessage(err)}`);
     } finally {
@@ -474,8 +485,9 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ goal: clawTaskInput }),
       });
-      const data: unknown = await res.json();
-      setOutput(JSON.stringify(data, null, 2));
+      const { body, error } = await parseToolResponse(res);
+      if (error) { setOutput(`Error: ${error}`); return; }
+      setOutput(JSON.stringify(body, null, 2));
     } catch (err: unknown) {
       setOutput(`Error: ${errorMessage(err)}`);
     } finally {
@@ -488,8 +500,9 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
     setOutput(null);
     try {
       const res = await fetch('/api/tools/clawhip?action=list');
-      const data: unknown = await res.json();
-      setOutput(JSON.stringify(data, null, 2));
+      const { body, error } = await parseToolResponse(res);
+      if (error) { setOutput(`Error: ${error}`); return; }
+      setOutput(JSON.stringify(body, null, 2));
     } catch (err: unknown) {
       setOutput(`Error: ${errorMessage(err)}`);
     } finally {
@@ -507,8 +520,9 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ task: clawTaskInput }),
       });
-      const data: unknown = await res.json();
-      setOutput(JSON.stringify(data, null, 2));
+      const { body, error } = await parseToolResponse(res);
+      if (error) { setOutput(`Error: ${error}`); return; }
+      setOutput(JSON.stringify(body, null, 2));
     } catch (err: unknown) {
       setOutput(`Error: ${errorMessage(err)}`);
     } finally {
@@ -516,11 +530,20 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
     }
   };
 
-  const copyOutput = () => {
+  const copyOutput = async () => {
     if (!output) return;
-    void navigator.clipboard.writeText(output);
-    setCopied(true);
-    setTimeout(() => { setCopied(false); }, 2000);
+    try {
+      await navigator.clipboard.writeText(output);
+      setCopied(true);
+      setCopyFailed(false);
+      setTimeout(() => { setCopied(false); }, 2000);
+    } catch {
+      // L8 (r2p1-s26): the old `void writeText` + unconditional
+      // setCopied(true) claimed "Copied" while nothing was copied, and
+      // the rejection was unhandled. Show the failure instead.
+      setCopyFailed(true);
+      setTimeout(() => { setCopyFailed(false); }, 2000);
+    }
   };
 
   return (
@@ -608,7 +631,7 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
                   </div>
                   <h5 className="font-bold text-white text-xs">ইনটেন্ট ট্রায়াজ ও স্কিল নির্বাচন (Triage & Skill Check)</h5>
                   <p className="text-slate-400 text-[11px] leading-relaxed">
-                    প্রম্পটের বিষয়বস্তু শনাক্ত করে ২৫টি ডোমেন স্কিলের মধ্য থেকে প্রযোজ্য স্কিলগুলো (যেমন: frontend-design, pwa, firebase, cloudsql) সক্রিয় করে কাজের নিয়ম লোড করা।
+                    প্রম্পটের বিষয়বস্তু শনাক্ত করে {skills.length}টি ডোমেন স্কিলের মধ্য থেকে প্রযোজ্য স্কিলগুলো (যেমন: frontend-design, pwa, firebase, cloudsql) সক্রিয় করে কাজের নিয়ম লোড করা।
                   </p>
                   <div className="pt-1.5 border-t border-slate-800/80 flex flex-wrap gap-1 text-[10px] text-slate-500 font-mono">
                     <span className="bg-slate-950 px-1.5 py-0.5 rounded">read_skill</span>
@@ -1172,7 +1195,7 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
                   className="flex items-center gap-1 hover:text-slate-200 transition-colors cursor-pointer py-1"
                 >
                   {copied ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
-                  <span>{copied ? 'Copied' : 'Copy'}</span>
+                  <span>{copied ? 'Copied' : copyFailed ? 'Copy failed' : 'Copy'}</span>
                 </button>
               </div>
               <pre className="whitespace-pre-wrap max-h-60 overflow-y-auto text-slate-300 leading-relaxed">

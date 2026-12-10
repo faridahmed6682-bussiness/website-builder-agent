@@ -25,7 +25,12 @@ export const PWAInstallButton: React.FC = () => {
     setIsInstalled(isStandalone);
 
     const ua = window.navigator.userAgent.toLowerCase();
-    setIsIOS(/iphone|ipad|ipod/.test(ua));
+    // L4 (r2p1-s26): iPadOS 13+ Safari sends a desktop-class UA
+    // ("Macintosh; Intel Mac OS X …") with no `ipad` token, so an iPad
+    // user got the Android/Chrome guide. A MacIntel platform with touch
+    // points is an iPad, not a Mac.
+    setIsIOS(/iphone|ipad|ipod/.test(ua)
+      || (window.navigator.platform === 'MacIntel' && window.navigator.maxTouchPoints > 1));
 
     const handleBeforeInstallPrompt = (e: Event) => {
       e.preventDefault();

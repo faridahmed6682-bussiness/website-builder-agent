@@ -562,8 +562,13 @@ export const SandpackPreview: React.FC<SandpackPreviewProps> = ({
     return hashString(serialized);
   }, [prepared.dependencies]);
 
-  // Remount provider cleanly when session, entry, file set, or dependencies change
-  const providerKey = `${sessionKey}:${prepared.entry}:${String(Object.keys(prepared.sandpackFiles).length)}:${depsHash}`;
+  // Remount provider cleanly when session, entry, file set, or dependencies change.
+  // L7 (r2p1-s26): the old key used only the file COUNT, so a rebuild
+  // that renamed a file (one removed, one added — same count) never
+  // remounted, and updateFile only merges, so the removed file lingered
+  // in the preview. The sorted file-name set remounts exactly when the
+  // set changes; content-only changes still go through updateFile.
+  const providerKey = `${sessionKey}:${prepared.entry}:${Object.keys(prepared.sandpackFiles).sort().join(',')}:${depsHash}`;
 
   return (
     <div className="flex-1 flex flex-col h-full w-full min-h-0 bg-[#131314] overflow-hidden">

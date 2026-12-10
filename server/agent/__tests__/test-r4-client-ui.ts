@@ -44,6 +44,10 @@ const SERVER_AUTH = read('lib/serverAuth.ts');
 const SETTINGS = read('components/SettingsModal.tsx');
 const PANEL = read('components/LiveBrowserPanel.tsx');
 const SECRETS = read('components/SecretsModal.tsx');
+const SECRETS_MGR = read('lib/secretsManager.ts');
+const OFFLINE = read('components/OfflineIndicator.tsx');
+const PWA = read('components/PWAInstallButton.tsx');
+const SANDPACK = read('components/SandpackPreview.tsx');
 const LOGS = read('components/LogsModal.tsx');
 const TOOLS = read('components/ToolsModal.tsx');
 const ASK = read('components/AskQuestionModal.tsx');
@@ -241,6 +245,85 @@ check('S05 L4: deploy-start checks status + content-type before res.json()', () 
 });
 check('S05 L4 (no regression): the poll tick still checks r.ok first', () => {
   assertPresent(DEPLOY, 'if (!r.ok) {', 'poll tick ok check');
+});
+
+// --- R2P1 slice 26: Components B fixes ----------------------------------
+// M1 — single-key mutations go through the checked sync path, with
+// revert + surfaced failure, instead of the fire-and-forget persist.
+check('R2P1 S26 M1: single-key mutations await the checked sync and revert on failure', () => {
+  assertPresent(SECRETS, 'await savePoolKeysAndSync(', 'checked sync call');
+  assertPresent(SECRETS, 'await applyPoolChange(', 'mutations route through the shared checked path');
+  assertPresent(SECRETS, 'localStorage.setItem(poolStorageKey(), JSON.stringify(prev))', 'failed sync reverts the local list');
+  assertPresent(SECRETS, 'setSyncError(', 'sync failure is surfaced');
+  assertAbsent(SECRETS, 'addPoolKey', 'old fire-and-forget add wrapper is gone');
+  assertAbsent(SECRETS, 'updatePoolKey(', 'old fire-and-forget update wrapper is gone');
+  assertAbsent(SECRETS, 'removePoolKey(', 'old fire-and-forget delete wrapper is gone');
+  assertAbsent(SECRETS, 'togglePoolKeyActive(', 'old fire-and-forget toggle wrapper is gone');
+  assertPresent(SECRETS_MGR, 'export function buildKeyConfig', 'pure row builder for the checked add path');
+});
+// L1 — single-key form dedupes like the bulk form.
+check('R2P1 S26 L1: single-key add refuses a key already in the pool', () => {
+  const addFn = SECRETS.slice(SECRETS.indexOf('const handleAddKey'), SECRETS.indexOf('const handleUpdateKeyModel'));
+  assert.ok(addFn.length > 0, 'handleAddKey not found');
+  assertPresent(addFn, 'existing.some((k) => k.apiKey === trimmedKey)', 'duplicate check against the pool');
+  assertPresent(addFn, 'এই key আগেই পুলে আছে।', 'duplicate refusal message');
+});
+// L2 — key testing is tracked per key id, not one shared string.
+check('R2P1 S26 L2: key Test state is per-id, cleared only by its own test', () => {
+  assertPresent(SECRETS, 'useState<Set<string>>(new Set())', 'testing set state');
+  assertPresent(SECRETS, 'testingIds.has(k.id)', 'per-key test button state');
+  assertPresent(SECRETS, 'clearTesting(k.id)', 'finally clears only its own id');
+  assertAbsent(SECRETS, 'setIsTesting', 'old shared testing flag is gone');
+});
+// M2 — all thirteen ToolsModal runners use parseToolResponse.
+function runnerBody(src: string, name: string): string {
+  const start = src.indexOf(`const ${name} = async`);
+  assert.ok(start >= 0, `${name} not found`);
+  const next = src.indexOf('\n  const ', start + 10);
+  return next > 0 ? src.slice(start, next) : src.slice(start);
+}
+for (const name of [
+  'runVerifyBuild', 'runSecurityScan', 'runWebSearch', 'runSql', 'runSandbox',
+  'runDebugAnalyze', 'runClawDoctor', 'runClawStatus', 'runClawAcp', 'runOmo',
+  'runOmx', 'runClawhip', 'runLazyCodex',
+] as const) {
+  check(`R2P1 S26 M2: ${name} parses via parseToolResponse, never raw res.json()`, () => {
+    const body = runnerBody(TOOLS, name);
+    assertPresent(body, 'parseToolResponse(res)', 'checked parse');
+    assertPresent(body, 'if (error) { setOutput(`Error: ${error}`); return; }', 'failure surfaces as Error output');
+    assertAbsent(body, 'await res.json()', 'raw res.json() must not remain in the runner');
+  });
+}
+// L3 — pipeline copy uses the live skill count.
+check('R2P1 S26 L3: pipeline tab shows the live skill count, not a hardcoded 25', () => {
+  assertPresent(TOOLS, '{skills.length}টি ডোমেন স্কিলের', 'live count in the pipeline copy');
+  assertAbsent(TOOLS, '২৫টি ডোমেন স্কিলের', 'hardcoded count is gone');
+});
+// L8 — Copy claims success only when the clipboard write succeeds.
+check('R2P1 S26 L8: copy sets Copied only on clipboard success, Copy failed on rejection', () => {
+  assertPresent(TOOLS, 'await navigator.clipboard.writeText(output)', 'awaited clipboard write');
+  assertPresent(TOOLS, 'Copy failed', 'failure label');
+  assertAbsent(TOOLS, 'void navigator.clipboard.writeText(output)', 'voided write is gone');
+});
+// L4 — iPadOS 13+ (desktop UA) is detected as iOS.
+check('R2P1 S26 L4: PWA guide detects iPadOS 13+ via MacIntel + touch points', () => {
+  assertPresent(PWA, "navigator.platform === 'MacIntel'", 'MacIntel platform check');
+  assertPresent(PWA, 'navigator.maxTouchPoints > 1', 'touch-points check');
+});
+// L5 — offline banner no longer claims an IndexedDB cache load.
+check('R2P1 S26 L5: offline banner drops the false IndexedDB cache claim', () => {
+  assertAbsent(OFFLINE, 'IndexedDB ক্যাশ লোড করা হয়েছে', 'untrue cache-load claim is gone');
+  assertPresent(OFFLINE, 'অফলাইন মোড সক্রিয়', 'plain offline label remains');
+});
+// L6 — adopt failure is visible and a network throw is caught.
+check('R2P1 S26 L6: adopt failure shows an error instead of silently stopping', () => {
+  assertPresent(SETTINGS, "setAdoptError('Adoption failed — try again.')", 'failure message set on false + on throw');
+  assertPresent(SETTINGS, '{adoptError &&', 'error renders under the Paired browsers list');
+});
+// L7 — provider remount key uses the file-name set, not just the count.
+check('R2P1 S26 L7: Sandpack provider key includes the sorted file-name set', () => {
+  assertPresent(SANDPACK, "Object.keys(prepared.sandpackFiles).sort().join(',')", 'file-name set in the key');
+  assertAbsent(SANDPACK, 'String(Object.keys(prepared.sandpackFiles).length)', 'count-only key is gone');
 });
 
 // ---------------------------------------------------------------------------

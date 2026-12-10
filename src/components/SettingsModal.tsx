@@ -103,6 +103,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [pairings, setPairings] = useState<PairingsState>({ status: 'loading' });
   const [ownPairingId, setOwnPairingId] = useState('');
   const [adoptingId, setAdoptingId] = useState<string | null>(null);
+  // L6 (r2p1-s26): a failed adoption — shown under the Paired browsers
+  // list so it cannot be mistaken for a success.
+  const [adoptError, setAdoptError] = useState<string | null>(null);
   const loadPairings = async () => {
     try {
       const list = await fetchPairings();
@@ -114,14 +117,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   useEffect(() => {
     if (!isOpen) return;
     setPairings({ status: 'loading' });
+    setAdoptError(null);
     void loadPairings();
     void fetchOwnPairingStatus().then((s) => { setOwnPairingId(s.pairingId || ''); });
   }, [isOpen]);
   const adopt = async (id: string) => {
     if (adoptingId) return;
     setAdoptingId(id);
+    setAdoptError(null);
     try {
       if (await adoptPairing(id)) await loadPairings();
+      else setAdoptError('Adoption failed — try again.');
+    } catch {
+      // L6 (r2p1-s26): adoptPairing only returns res.ok, so a network
+      // throw used to escape this try/finally as an unhandled rejection
+      // with no UI at all.
+      setAdoptError('Adoption failed — try again.');
     } finally {
       setAdoptingId(null);
     }
@@ -288,6 +299,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             ))}
             {pairings.status === 'ready' && pairings.pairings.length > 0 && (
               <div className="text-[11px] text-slate-500 mt-2">Adopted browsers get owner access immediately — no reload needed there.</div>
+            )}
+            {adoptError && (
+              <div className="text-[11px] text-rose-400 mt-2">{adoptError}</div>
             )}
           </div>
 

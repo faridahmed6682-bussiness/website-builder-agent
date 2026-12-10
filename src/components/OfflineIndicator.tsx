@@ -25,7 +25,7 @@ export const OfflineIndicator: React.FC = () => {
   return (
     <div className="fixed bottom-24 left-4 z-50 flex items-center gap-2 px-3 py-1.5 bg-amber-500/15 border border-amber-500/30 text-amber-300 rounded-xl text-xs backdrop-blur-md shadow-xl animate-pulse">
       <WifiOff className="w-3.5 h-3.5" />
-      <span>অফলাইন মোড সক্রিয় — IndexedDB ক্যাশ লোড করা হয়েছে</span>
+      <span>অফলাইন মোড সক্রিয়</span>
     </div>
   );
 };
