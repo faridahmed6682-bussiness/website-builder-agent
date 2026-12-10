@@ -200,9 +200,10 @@ function writeOwnersFile(snapshot: SessionOwnersSnapshot): void {
  * hydrate that finds local writes landed while the cloud read was in
  * flight MERGES instead of overwriting: the live cache (which holds
  * the in-boot claims) wins for ids present locally, cloud-only ids
- * are adopted, and the merged state is pushed up. A slow boot hydrate
- * can therefore no longer clobber a session claim written in the
- * window. */
+ * are adopted, and the merged state is NOT pushed up from inside the
+ * hydrate (audit B1 / S16 F8 — the push would rest on a stale
+ * pre-claim cloud read). A slow boot hydrate can therefore no longer
+ * clobber a session claim written in the window. */
 export function hydrateSessionOwnersFromCloud(): Promise<{ settled: boolean; fromCloud: boolean }> {
   if (ownersHydratePromise) return ownersHydratePromise;
   const attempt = runSessionOwnersHydrate()
@@ -241,7 +242,14 @@ async function runSessionOwnersHydrate(): Promise<{ settled: boolean; fromCloud:
     // Local writes landed while the cloud read was in flight: never
     // overwrite them with the stale whole-document snapshot. Merge
     // cloud-only ids into the live cache (the file already holds the
-    // local writes) and push the merged state up, best-effort.
+    // local writes). The merged state is deliberately NOT pushed up
+    // from inside the hydrate (audit B1 / S16 F8): the push would be
+    // based on a cloud read that began before the claim, is
+    // whole-document last-write-wins, and would stamp an older
+    // updatedAtMs — clobbering newer cloud state. The adopted
+    // cloud-only ids already exist in the cloud, and local writes
+    // reach the cloud through their own gated claim/save path, so
+    // nothing is lost by not pushing here.
     const live = loadOwners();
     if (cloud) {
       let added = false;
@@ -258,7 +266,6 @@ async function runSessionOwnersHydrate(): Promise<{ settled: boolean; fromCloud:
           /* S07-L1: a failed file write must not break the hydrate */
         }
       }
-      queueOwnersCloudSave(live, Date.now());
     }
     return { settled: true, fromCloud: cloud !== null };
   }
