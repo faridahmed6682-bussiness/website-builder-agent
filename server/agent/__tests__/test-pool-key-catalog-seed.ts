@@ -191,7 +191,9 @@ async function main(): Promise<void> {
       // the verified identity being an admin. Pin that call, after
       // the identity store, and pin the registry side honouring it:
       // the isOwner assignment must be behind claimOwnerIfNone.
-      const registerAt = serverText.indexOf("registerPairing(pairingId, { claimOwnerIfNone: identity.role === 'admin' });");
+      // R2-P3-S06-M1: the claim additionally waits for a KNOWN
+      // registry (hydrate settled), not just an admin identity.
+      const registerAt = serverText.indexOf("registerPairing(pairingId, { claimOwnerIfNone: registryKnown && identity.role === 'admin' });");
       assert.ok(registerAt !== -1, 'sign-in must register the pairing with the owner claim gated on the verified identity being an admin');
       assert.ok(
         registerAt > serverText.indexOf('storeFirebaseIdentity(pairingId, profile)'),
