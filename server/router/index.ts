@@ -961,6 +961,7 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
             const text = capped.text;
             recordModelSuccess(model);
             await recordRouterKeySuccess(key.id, { alreadyReserved: true }, key.googleSub ?? req.googleSub ?? undefined, key.key);
+            successRecorded = true;
             try {
               const body: unknown = JSON.parse(text);
               const u = isRecord(body) && isRecord(body.usage) ? body.usage : null;
@@ -981,6 +982,7 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
           // callback (L1 slice 23 / R2-P1-S23-L1).
           recordModelSuccess(model);
           await recordRouterKeySuccess(key.id, { alreadyReserved: true }, key.googleSub ?? req.googleSub ?? undefined, key.key);
+          successRecorded = true;
           // Streaming: meter the SSE (usage chunk when the provider sends
           // one, estimates otherwise) — never recordUsage(model, 0, 0).
           // L1 (slice 23): the turn was recorded as a success at headers;
