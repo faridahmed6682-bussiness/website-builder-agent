@@ -257,7 +257,7 @@ try {
     assert.strictEqual((await google.disconnectFirebaseIdentity('garbage')).success, false);
     assert.ok(await fs.readFile(legacy, 'utf-8'), 'legacy identity must survive invalid-id disconnect');
     await assert.rejects(() => google.storeFirebaseIdentity('garbage', { uid: 'u', email: 'x@example.com', email_verified: true }), /pairing/i);
-    await assert.rejects(() => gh.storeGitHubToken(FAKE_GH, 'pat', 'garbage'), /pairing/i);
+    await assert.rejects(() => gh.storeGitHubToken(FAKE_GH, 'pat', 'garbage'), /pairing|pair this browser/i); // C1b refusal wording
     await assert.rejects(() => gh.newOAuthState('garbage'), /pairing/i);
     assert.strictEqual(await gh.deleteStoredGitHubToken('garbage'), false);
     await rm(legacy);

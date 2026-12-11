@@ -712,7 +712,15 @@ try {
     process.env.GITHUB_TOKEN = '  env-token-value  ';
     try {
       stubGitHubApi(403, { message: 'API rate limit exceeded' }, { 'x-ratelimit-remaining': '0' });
-      const kept = await getGitHubTokenWithError(null);
+      // C1b (merged on top of S09): the env fallback is owner-only —
+      // a null pairing resolves nothing, so run as a fresh
+      // owner-adopted pairing with no stored token (PAIRING_X still
+      // holds the dead stored token from audit-8(a)).
+      const PAIRING_ENV_OWNER = 'e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0';
+      registerPairing(PAIRING_ENV_OWNER);
+      adoptOwnerPairing(PAIRING_ENV_OWNER);
+      assert.strictEqual((await getGitHubTokenWithError(null)).token, null, 'C1b: null pairing must not resolve the env token');
+      const kept = await getGitHubTokenWithError(PAIRING_ENV_OWNER);
       assert.strictEqual(kept.token?.token, 'env-token-value');
     } finally {
       restoreFetch();
