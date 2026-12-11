@@ -17,10 +17,29 @@ import assert from 'node:assert';
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs/promises';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { asBoolean, asRecord, asString } from './proof-helpers.ts';
 
-const ROOT = process.cwd();
+// --- Isolation (R2-P3-S29 pattern, same as visual-qa-proof) ----------------
+// This proof spawns the real server, which pins data/ (keyState,
+// modelChain, usage, chats, ...), projects/ and .secrets.json from its
+// cwd at import time. Spawning it from the repo root made it read AND
+// write the checkout's accumulated runtime state (and the scratch file
+// landed in the repo's projects/). Run the proof — and therefore the
+// spawned server — from a fresh tmp dir so every state file starts
+// empty and lands in tmp, never in the repo. dist/ is symlinked in
+// (read-only built chrome the server serves, same as frontend-360);
+// data/ and projects/ are NOT linked — they are the state being
+// isolated from. ROOT (source reads + spawn paths) is derived from
+// this file's location, not cwd.
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const ISOLATED_CWD = await fs.mkdtemp(path.join(os.tmpdir(), 'artifact-edit-proof-'));
+process.chdir(ISOLATED_CWD);
+await fs.symlink(path.join(ROOT, 'dist'), path.join(ISOLATED_CWD, 'dist'), 'dir').catch(() => {});
+assert.ok(ISOLATED_CWD.startsWith(os.tmpdir()), `isolated cwd must be under tmpdir, got ${ISOLATED_CWD}`);
+assert.notEqual(process.cwd(), ROOT, 'proof must not run from the repo root (data/ contamination)');
 const COMPONENT = await fs.readFile(
   path.join(ROOT, 'src/components/GoogleAIStudioCoderView.tsx'),
   'utf-8',
@@ -109,11 +128,11 @@ const server: ChildProcess = spawn(
   // Spawn node + the tsx CLI directly (not via npx): SIGTERM then reaches
   // the server process itself, so the proof exits cleanly afterwards.
   process.execPath,
-  ['node_modules/tsx/dist/cli.mjs', 'server.ts', '--port', String(PORT)],
+  [path.join(ROOT, 'node_modules/tsx/dist/cli.mjs'), path.join(ROOT, 'server.ts'), '--port', String(PORT)],
   // The server lock gates every /api/* route except /api/health, so the
   // proof server gets a known test token and the proof sends it back as a
   // Bearer header on the file-write / file-read calls below.
-  { cwd: ROOT, env: { ...process.env, PORT: String(PORT), SERVER_AUTH_TOKEN: 'step12-proof-token' }, stdio: ['ignore', 'pipe', 'pipe'] },
+  { cwd: ISOLATED_CWD, env: { ...process.env, PORT: String(PORT), SERVER_AUTH_TOKEN: 'step12-proof-token' }, stdio: ['ignore', 'pipe', 'pipe'] },
 );
 const AUTH_HEADERS = { 'Content-Type': 'application/json', Authorization: 'Bearer step12-proof-token', 'x-nexus-pairing': 'ffffffffffffffffffffffffffffffff' };
 let serverOut = '';
@@ -172,7 +191,7 @@ try {
   if (pid !== undefined) {
     try { process.kill(pid, 'SIGKILL'); } catch { /* already dead */ }
   }
-  await fs.unlink(path.join(ROOT, SCRATCH)).catch(() => {});
+  await fs.unlink(path.join(ISOLATED_CWD, SCRATCH)).catch(() => {});
 }
 
 console.log('STEP 12 PROOF: PASS — editable Artifacts panel, save via existing file-write, previewKey bump + parent sync, zero model calls');

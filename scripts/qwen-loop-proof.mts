@@ -29,21 +29,34 @@ import assert from 'node:assert';
 import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import {
-  batchFingerprint,
-  createLoopTracker,
-  dedupeToolCalls,
-  describeLoopStopReason,
-  loopDetectedNote,
-  nativeToolCallIdentity,
-  stableStringify,
-  toolCallFingerprint,
-  LOOP_DETECTION_REPEATS,
-} from '../server/agent/agentLoop.ts';
-import { countExactOccurrences } from '../server/agent/aiderEditFormat.ts';
-import { executeServerTool } from '../server/agent/geminiService.ts';
-import { CODER_FORMAT_SUFFIX, coderUserPrompt } from '../server/agent/parallelBuild.ts';
-import { getNexusSystemInstruction } from '../server/agent/websiteDeployer.ts';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import { fileURLToPath } from 'node:url';
+
+// --- Isolation (R2-P3-S29 pattern, same as visual-qa-proof) ----------------
+// Server modules pin data/ (keyState, modelChain, usage, chats, ...),
+// projects/ and .secrets.json from process.cwd() at import time. Running
+// from the repo root made this proof read AND write the checkout's
+// accumulated runtime state: prior suite runs share fake keys, so
+// data/key-state.json can accumulate counters at a provider's daily
+// budget and gate this proof's keys out (the visual-qa / reviewer-gate
+// poisoning). Chdir to a fresh tmp dir BEFORE importing any server
+// module (and before computing any cwd-relative backup path) so every
+// state file starts empty and lands in tmp, never in the repo.
+// data/ and projects/ are deliberately NOT linked in — they are the
+// state being isolated from.
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const ISOLATED_CWD = await fs.mkdtemp(path.join(os.tmpdir(), 'qwen-loop-proof-'));
+process.chdir(ISOLATED_CWD);
+assert.ok(ISOLATED_CWD.startsWith(os.tmpdir()), `isolated cwd must be under tmpdir, got ${ISOLATED_CWD}`);
+assert.notEqual(process.cwd(), REPO_ROOT, 'proof must not run from the repo root (data/ contamination)');
+
+const { batchFingerprint, createLoopTracker, dedupeToolCalls, describeLoopStopReason, loopDetectedNote, nativeToolCallIdentity, stableStringify, toolCallFingerprint, LOOP_DETECTION_REPEATS, } = await import('../server/agent/agentLoop.ts');
+const { countExactOccurrences } = await import('../server/agent/aiderEditFormat.ts');
+const { executeServerTool } = await import('../server/agent/geminiService.ts');
+const { CODER_FORMAT_SUFFIX, coderUserPrompt } = await import('../server/agent/parallelBuild.ts');
+const { getNexusSystemInstruction } = await import('../server/agent/websiteDeployer.ts');
+
 
 // --- Fake keys (obviously not real) ---------------------------------------
 // Importing the server modules reads router env at load; pin fakes like the

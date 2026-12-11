@@ -27,6 +27,29 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { KeyConfig } from '../server/agent/apiOrchestrator.ts';
 import { fetchInputUrl, makeSseSink, parseJsonObject } from './proof-helpers.ts';
+import os from 'node:os';
+import { fileURLToPath } from 'node:url';
+
+// --- Isolation (R2-P3-S29 pattern, same as visual-qa-proof) ----------------
+// Server modules pin data/ (keyState, modelChain, usage, chats, ...),
+// projects/ and .secrets.json from process.cwd() at import time. Running
+// from the repo root made this proof read AND write the checkout's
+// accumulated runtime state: prior suite runs share fake keys, so
+// data/key-state.json can accumulate counters at a provider's daily
+// budget and gate this proof's keys out (the visual-qa / reviewer-gate
+// poisoning). Chdir to a fresh tmp dir BEFORE importing any server
+// module (and before computing any cwd-relative backup path) so every
+// state file starts empty and lands in tmp, never in the repo.
+// public/ is symlinked in (read-only site chrome the fetch stub
+// serves, e.g. /icon.svg); data/ and projects/ are NOT linked — they
+// are the state being isolated from.
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const ISOLATED_CWD = await fs.mkdtemp(path.join(os.tmpdir(), 'reviewer-gate-proof-'));
+process.chdir(ISOLATED_CWD);
+await fs.symlink(path.join(REPO_ROOT, 'public'), path.join(ISOLATED_CWD, 'public'), 'dir').catch(() => {});
+assert.ok(ISOLATED_CWD.startsWith(os.tmpdir()), `isolated cwd must be under tmpdir, got ${ISOLATED_CWD}`);
+assert.notEqual(process.cwd(), REPO_ROOT, 'proof must not run from the repo root (data/ contamination)');
+
 
 // --- Fake keys (obviously not real) ---------------------------------------
 process.env.GEMINI_API_KEYS = 'AIzaFAKEKEYONE';
