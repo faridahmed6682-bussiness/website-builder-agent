@@ -243,7 +243,9 @@ await check('M2: listRouterKeys scopes selection by ownerKey', async () => {
 await check('M2: routeChatCompletion threads ownerKey into listRouterKeys', async () => {
   const src = await fs.readFile(path.join(REPO_ROOT, 'server', 'router', 'index.ts'), 'utf-8');
   assert.ok(src.includes('ownerKey: req.ownerKey'), 'routeChatCompletion must pass req.ownerKey to listRouterKeys');
-  assert.ok(src.includes('hasAnyRouterKey(req.leaseHolder, req.ownerKey, req.googleSub)'), 'the no-key gate must mirror the owner filter');
+  // R2-P3-S23-L6: the gate also threads the per-turn pool cache (the
+  // owner-filter arguments are unchanged and still pinned exactly).
+  assert.ok(src.includes('hasAnyRouterKey(req.leaseHolder, req.ownerKey, req.googleSub, poolCache)'), 'the no-key gate must mirror the owner filter');
   const llm = await fs.readFile(path.join(REPO_ROOT, 'server', 'agent', 'llmClient.ts'), 'utf-8');
   assert.ok(llm.includes('ownerKey: opts.ownerKey'), 'chatOnce must forward ownerKey to the embedded router');
   const decision = await fs.readFile(path.join(REPO_ROOT, 'server', 'agent', 'decisionApi.ts'), 'utf-8');

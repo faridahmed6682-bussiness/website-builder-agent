@@ -237,6 +237,16 @@ const usageByKey = new Map<string, KeyUsage>();
  * its rows were then overwritten by the first load. Awaiting one
  * shared promise makes every caller see the loaded map. */
 let usageLoadPromise: Promise<void> | null = null;
+// R2-P3-S23-L5: true when router-usage.json existed at load but
+// could not be read (non-ENOENT) or a corrupt file could not be
+// preserved. The in-memory map then holds only post-boot rows, so a
+// save must not overwrite the unread history — it first retries the
+// load and merges (readAndMergeUsageFile), or skips the write.
+let usageLoadIncomplete = false;
+
+function isEnoent(err: unknown): boolean {
+  return err !== null && typeof err === 'object' && (err as { code?: unknown }).code === 'ENOENT';
+}
 
 // Test-only override for the known-model set (the live catalog is
 // populated by refreshCatalog, which a unit test cannot drive). Same
@@ -281,55 +291,145 @@ function isKeyUsage(value: unknown): value is KeyUsage {
   return typeof value.requests === 'number' && typeof value.lastUsedAt === 'number';
 }
 
+/** Merge a parsed router-usage.json into the in-memory maps by
+ * ADDING counts: on the first load the maps hold at most rows
+ * recorded before the load finished, and on a recovery re-read
+ * (R2-P3-S23-L5) they hold the post-boot increments — either way the
+ * file rows and the in-memory rows are disjoint increments of the
+ * same totals, so summing is the correct merge. */
+function mergeUsageFile(parsed: Record<string, unknown>): void {
+  for (const [k, v] of Object.entries(parsed)) {
+    // Phase 7: top-level `byKey` holds per-key attribution. A legacy
+    // file has no `byKey` — it loads with an empty per-key map and gains
+    // `byKey` on the next write. Per-model entries load untouched.
+    if (k === 'byKey') {
+      if (isRecord(v)) {
+        for (const [prefix, ku] of Object.entries(v)) {
+          if (!isKeyUsage(ku)) continue;
+          const cur = usageByKey.get(prefix);
+          if (cur) {
+            cur.requests += ku.requests;
+            cur.lastUsedAt = Math.max(cur.lastUsedAt, ku.lastUsedAt);
+          } else {
+            usageByKey.set(prefix, { ...ku });
+          }
+        }
+      }
+      continue;
+    }
+    if (!isModelUsage(v)) continue;
+    const cur = usageByModel.get(k);
+    if (cur) {
+      cur.requests += v.requests;
+      cur.promptTokens += v.promptTokens;
+      cur.completionTokens += v.completionTokens;
+      if (v.estimated === true) cur.estimated = true;
+    } else {
+      usageByModel.set(k, { requests: v.requests, promptTokens: v.promptTokens, completionTokens: v.completionTokens, estimated: v.estimated === true });
+    }
+  }
+}
+
+/** Read + merge router-usage.json once. Returns false only when the
+ * file exists but could not be accounted for (read failure, or
+ * corrupt and unpreservable) — the caller then marks the load
+ * incomplete so saves do not overwrite it. ENOENT (no usage yet)
+ * and corrupt-but-preserved both return true. */
+async function readAndMergeUsageFile(): Promise<boolean> {
+  let raw: string;
+  try {
+    raw = await fs.readFile(USAGE_FILE, 'utf-8');
+  } catch (readErr) {
+    if (isEnoent(readErr)) return true;
+    console.error('[router] Could not read router-usage.json — usage history is unavailable until it can be read, and saves will not overwrite it:', readErr);
+    return false;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (parseErr) {
+    // L3 (slice 23) / D4 (same as router-keys.json): a corrupt
+    // router-usage.json used to be silently discarded (`catch {}`
+    // → empty map) and the next save overwrote it with in-memory
+    // data — usage history lost with no trace. Preserve the corrupt
+    // file for inspection and start with empty usage.
+    const backup = `${USAGE_FILE}.corrupt-${String(Date.now())}`;
+    const preserved = await fs.rename(USAGE_FILE, backup).then(() => true).catch((e: unknown) => { console.error('[router] Could not preserve corrupt router-usage.json as ' + backup + ':', e); return false; });
+    console.error(`[router] router-usage.json is corrupt JSON — preserved as ${backup}, starting with empty usage:`, parseErr);
+    return preserved;
+  }
+  if (isRecord(parsed)) mergeUsageFile(parsed);
+  return true;
+}
+
 async function loadUsage(): Promise<void> {
   if (usageLoadPromise) return usageLoadPromise;
   usageLoadPromise = (async () => {
-    try {
-      const raw = await fs.readFile(USAGE_FILE, 'utf-8');
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(raw);
-      } catch (parseErr) {
-        // L3 (slice 23) / D4 (same as router-keys.json): a corrupt
-        // router-usage.json used to be silently discarded (`catch {}`
-        // → empty map) and the next save overwrote it with in-memory
-        // data — usage history lost with no trace. Preserve the corrupt
-        // file for inspection and start with empty usage.
-        const backup = `${USAGE_FILE}.corrupt-${String(Date.now())}`;
-        await fs.rename(USAGE_FILE, backup).catch((e: unknown) => { console.error('[router] Could not preserve corrupt router-usage.json as ' + backup + ':', e); });
-        console.error(`[router] router-usage.json is corrupt JSON — preserved as ${backup}, starting with empty usage:`, parseErr);
-        return;
-      }
-      if (!isRecord(parsed)) return;
-      for (const [k, v] of Object.entries(parsed)) {
-        // Phase 7: top-level `byKey` holds per-key attribution. A legacy
-        // file has no `byKey` — it loads with an empty per-key map and gains
-        // `byKey` on the next write. Per-model entries load untouched.
-        if (k === 'byKey') {
-          if (isRecord(v)) {
-            for (const [prefix, ku] of Object.entries(v)) {
-              if (isKeyUsage(ku)) usageByKey.set(prefix, ku);
-            }
-          }
-          continue;
-        }
-        if (isModelUsage(v)) usageByModel.set(k, { ...v, estimated: v.estimated });
-      }
-    } catch { /* no usage yet */ }
+    // R2-P3-S23-L5: a non-ENOENT read failure used to be cached as
+    // "no usage yet" for the process lifetime, and the first save
+    // overwrote the intact history with post-boot rows only.
+    if (!await readAndMergeUsageFile()) usageLoadIncomplete = true;
   })();
   return usageLoadPromise;
 }
 
 let saveTimer: NodeJS.Timeout | null = null;
+// R2-P3-S23-L5: saves are serialised (the debounce timer is cleared
+// when it fires, not when the write completes, so a slow write let
+// a second writeFile to the same path run concurrently) and atomic
+// (tmp + rename, mirroring saveDashboardKeys — the old in-place
+// write truncated first, so a crash mid-write left a corrupt file
+// and the next boot dropped the whole history).
+let usageSaveQueue: Promise<void> = Promise.resolve();
+
+async function saveUsageNow(): Promise<void> {
+  // Never write before the initial load has merged the file rows —
+  // a debounced save racing the load would overwrite the history
+  // (and the load would then merge the overwritten file back).
+  await loadUsage();
+  if (usageLoadIncomplete) {
+    // Retry the load and merge before writing; while the file is
+    // still unreadable, skip this save rather than overwrite the
+    // history it holds. The next recordUsage reschedules.
+    if (!await readAndMergeUsageFile()) {
+      console.error('[router] Skipping usage save — router-usage.json is still unreadable and must not be overwritten.');
+      return;
+    }
+    usageLoadIncomplete = false;
+  }
+  await fs.mkdir(DATA_DIR, { recursive: true });
+  const tmp = `${USAGE_FILE}.tmp-${String(process.pid)}-${crypto.randomBytes(6).toString('hex')}`;
+  try {
+    await fs.writeFile(tmp, JSON.stringify({ ...Object.fromEntries(usageByModel), byKey: Object.fromEntries(usageByKey) }, null, 2), 'utf-8');
+    await fs.rename(tmp, USAGE_FILE);
+  } catch (e) {
+    await fs.rm(tmp, { force: true }).catch(() => {});
+    throw e;
+  }
+}
+
+function queueUsageSave(): Promise<void> {
+  const run = usageSaveQueue.then(
+    () => saveUsageNow(),
+    () => saveUsageNow(),
+  );
+  usageSaveQueue = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+/** Test-only: run a usage save now (through the real queue) instead
+ * of waiting out the 5 s debounce. Production uses saveUsageSoon. */
+export function flushRouterUsageForTests(): Promise<void> {
+  return queueUsageSave();
+}
+
 function saveUsageSoon(): void {
   if (saveTimer) return;
   saveTimer = setTimeout(() => {
     saveTimer = null;
-    fs.mkdir(DATA_DIR, { recursive: true })
-      .then(() => fs.writeFile(USAGE_FILE, JSON.stringify({ ...Object.fromEntries(usageByModel), byKey: Object.fromEntries(usageByKey) }, null, 2), 'utf-8'))
-      // LOW bug (silent write failure): the old `.catch(() => {})` dropped
-      // usage data without a trace. Log it as an error.
-      .catch((e: unknown) => { console.error('[router] Failed to persist usage:', e); });
+    // LOW bug (silent write failure): the old `.catch(() => {})` dropped
+    // usage data without a trace. Log it as an error.
+    queueUsageSave().catch((e: unknown) => { console.error('[router] Failed to persist usage:', e); });
   }, 5000);
   saveTimer.unref();
 }
@@ -459,6 +559,59 @@ function sseErrorMessage(json: unknown): string | null {
   if (!isRecord(json.error)) return null;
   const m = json.error.message;
   return typeof m === 'string' && m ? m : 'Provider stream error';
+}
+
+/** R2-P3-S23-L2: the HTTP-status class of a provider error body, or
+ * undefined when it carries none. An OpenAI-shaped error body holds
+ * the same information as the HTTP status line (`error.code` /
+ * `error.status`, numeric or numeric-string, plus `error.type` /
+ * gRPC-style `error.status` names) — discarding it made a
+ * request-shaped 400 delivered as HTTP 200 park every key for 60 s
+ * and walk the whole key×model grid, where the identical failure
+ * delivered as HTTP 400 breaks to the next model and parks nothing. */
+function providerErrorBodyStatus(json: unknown): number | undefined {
+  if (!isRecord(json) || !isRecord(json.error)) return undefined;
+  const err = json.error;
+  for (const field of [err.code, err.status]) {
+    const n = typeof field === 'number' ? field : typeof field === 'string' && /^\d{3}$/.test(field.trim()) ? Number(field.trim()) : NaN;
+    if (Number.isInteger(n) && n >= 400 && n <= 599) return n;
+  }
+  const name = typeof err.type === 'string' ? err.type : typeof err.status === 'string' ? err.status : '';
+  switch (name) {
+    case 'invalid_request_error':
+    case 'INVALID_ARGUMENT':
+      return 400;
+    case 'not_found_error':
+    case 'NOT_FOUND':
+      return 404;
+    case 'authentication_error':
+    case 'UNAUTHENTICATED':
+      return 401;
+    case 'permission_error':
+    case 'PERMISSION_DENIED':
+      return 403;
+    case 'rate_limit_error':
+    case 'RESOURCE_EXHAUSTED':
+      return 429;
+    case 'overloaded_error':
+    case 'api_error':
+    case 'INTERNAL':
+    case 'UNAVAILABLE':
+      return 500;
+    default:
+      return undefined;
+  }
+}
+
+/** A non-stream HTTP 200 carrying a provider error body (no usable
+ * choices), with the body's status class when it carries one — the
+ * catch in routeChatCompletion mirrors the HTTP-status path for it. */
+class ProviderErrorBodyError extends Error {
+  status: number | undefined;
+  constructor(message: string, status: number | undefined) {
+    super(message);
+    this.status = status;
+  }
 }
 
 // STEP 15 (b): wrap an upstream SSE response so its bytes pass through
@@ -724,9 +877,12 @@ function nonStreamReplyUsable(text: string, toolsSent: boolean): { usable: boole
 
 class RouterCodedError extends Error {
   code: string;
-  constructor(message: string, code: string) {
+  /** Seconds for the mount's Retry-After header, when known. */
+  retryAfterSec: number | undefined;
+  constructor(message: string, code: string, retryAfterSec?: number) {
     super(message);
     this.code = code;
+    this.retryAfterSec = retryAfterSec;
   }
 }
 
@@ -750,6 +906,17 @@ export const RESPONSE_TOO_LARGE_CODE = 'RESPONSE_TOO_LARGE';
 /** R2-P2-S23-L2: keyed providers but no live model is routine
  * unavailability (mount 503), not a bad gateway (502). */
 export const NO_LIVE_MODEL_CODE = 'NO_LIVE_MODEL';
+
+/** R2-P3-S23-L1: the whole chain exhausted uniformly on provider
+ * 429s — routine rate-limit exhaustion (mount 429 + Retry-After
+ * when a provider sent one), not a bad gateway (502) that invites
+ * an immediate re-walk into the same parked keys. */
+export const PROVIDER_RATE_LIMITED_CODE = 'PROVIDER_RATE_LIMITED';
+
+/** R2-P3-S23-L1: the whole chain exhausted uniformly on provider
+ * 400s — the request itself is malformed (mount 400), not a bad
+ * gateway the client should retry unchanged. */
+export const PROVIDER_BAD_REQUEST_CODE = 'PROVIDER_BAD_REQUEST';
 
 /** M2 (slice 23): the daily-use bookkeeping must never break the chat
  * path — the same rule recordRouterKeyFailure / recordRouterKeySuccess
@@ -787,6 +954,18 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
   };
   throwIfCallerAborted();
   await loadUsage();
+  // F11 (2026-12-06): one per-turn pool-read cache (same turn, same
+  // googleSub, 60 s TTL — never shared across turns or users).
+  // R2-P3-S23-L6: it is created BEFORE the gate and threaded through
+  // the gate, the configured-check, the chain builder and the
+  // per-model key loop, so each provider's pool doc is read at most
+  // once per turn — the old gate + configured-check each re-read all
+  // three docs uncached on every exhausted-pool turn, doubling
+  // Firestore reads exactly while the budget stayed exhausted. A
+  // failed provider's cached failure is rethrown without another
+  // retry round (total-outage reads stay 9 = 3 providers x 3
+  // readPool attempts, the retry policy in userKeyPools.ts).
+  const poolCache = createPoolReadCache(req.googleSub);
   // NO KEYS AT ALL: answer immediately in Bengali and point at the Keys
   // tab. Never rotate through keyless providers and never surface a
   // misleading "trying <next model>" error (live QA 2026-11-27).
@@ -800,7 +979,7 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
   // code (never NO_PROVIDER_KEYS_CODE).
   let hasKey: boolean;
   try {
-    hasKey = await hasAnyRouterKey(req.leaseHolder, req.ownerKey, req.googleSub);
+    hasKey = await hasAnyRouterKey(req.leaseHolder, req.ownerKey, req.googleSub, poolCache);
   } catch (err) {
     if (isKeyPoolReadFailed(err)) {
       throw new RouterCodedError(KEY_POOL_READ_FAILED_MESSAGE, KEY_POOL_READ_FAILED_CODE);
@@ -815,7 +994,7 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
     // truly empty pool keeps NO_PROVIDER_KEYS.
     let configured = false;
     try {
-      configured = await hasAnyConfiguredRouterKey({ ownerKey: req.ownerKey, googleSub: req.googleSub });
+      configured = await hasAnyConfiguredRouterKey({ ownerKey: req.ownerKey, googleSub: req.googleSub, poolCache });
     } catch (err) {
       if (isKeyPoolReadFailed(err)) {
         throw new RouterCodedError(KEY_POOL_READ_FAILED_MESSAGE, KEY_POOL_READ_FAILED_CODE);
@@ -828,26 +1007,13 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
     throw new RouterCodedError(NO_PROVIDER_KEYS_MESSAGE, NO_PROVIDER_KEYS_CODE);
   }
   // M1 (slice 23): the gate above reads the env-only unscoped pool —
-  // the pinned 3-argument call above must keep mirroring the owner
-  // filter, so it cannot see the mount's unfiltered scope. For an
-  // unfiltered caller the gate is only advisory: the chain builder
-  // below re-decides with the full server-side pool (dashboard +
-  // secrets keys included) and raises the honest coded error itself
-  // when no provider survives, so a dashboard-only deploy no longer
-  // answers NO_PROVIDER_KEYS over HTTP while the in-process path works.
-  // F11 (2026-12-06): one per-turn pool-read cache (same turn, same
-  // googleSub, 60 s TTL — never shared across turns or users). The
-  // chain builder and the per-model key loop below read through it, so
-  // each provider's pool doc is read at most once by the chain builder
-  // and never again by the per-model loop; a failed provider's cached
-  // failure is rethrown without another retry round. The gate above is
-  // deliberately NOT threaded through it — test-r1-security-fixes pins
-  // the 3-argument gate call text — so the gate still reads each
-  // provider's doc once itself (a failed provider costs one extra
-  // retry round when the chain builder re-reads it; total-outage reads
-  // stay 9 = 3 providers x 3 readPool attempts (initial + 2 retries),
-  // the retry policy in userKeyPools.ts, outside this fix's files).
-  const poolCache = createPoolReadCache(req.googleSub);
+  // the gate call must keep mirroring the owner filter, so it cannot
+  // see the mount's unfiltered scope. For an unfiltered caller the
+  // gate is only advisory: the chain builder below re-decides with
+  // the full server-side pool (dashboard + secrets keys included)
+  // and raises the honest coded error itself when no provider
+  // survives, so a dashboard-only deploy no longer answers
+  // NO_PROVIDER_KEYS over HTTP while the in-process path works.
   // poolReadFailed remembers a provider whose pool doc could not be
   // read this turn. A single provider's failure must NOT kill a turn
   // that has healthy keys on another provider (F11): the chain builder
@@ -902,7 +1068,7 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
     // not "no key added" (400).
     let configured = false;
     try {
-      configured = await hasAnyConfiguredRouterKey({ googleSub: req.googleSub, unfiltered: true });
+      configured = await hasAnyConfiguredRouterKey({ googleSub: req.googleSub, unfiltered: true, poolCache });
     } catch (err) {
       if (isKeyPoolReadFailed(err)) {
         throw new RouterCodedError(KEY_POOL_READ_FAILED_MESSAGE, KEY_POOL_READ_FAILED_CODE);
@@ -1036,6 +1202,26 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
   // (same key/model), and the flag stays dropped for that model for
   // the rest of the turn instead of cooling/skipping it.
   const effortDroppedFor = new Set<string>();
+  // R2-P3-S23-L1: track whether every failed attempt carried the
+  // same provider status, so a chain that exhausts uniformly on 429
+  // (rate-limited) or 400 (request-shaped) can throw a coded error
+  // the mount maps honestly instead of an uncoded 502. A failure
+  // with no provider status (transport, timeout, empty reply,
+  // budget refusal) breaks uniformity; mixed statuses keep 502.
+  let exhaustionStatus: number | null = null;
+  let exhaustionUniform = true;
+  let exhaustionRetryAfterSec: number | undefined;
+  const noteAttemptFailure = (status: number | null, retryAfterSec?: number | null): void => {
+    if (status === null) {
+      exhaustionUniform = false;
+      return;
+    }
+    if (exhaustionStatus === null) exhaustionStatus = status;
+    else if (exhaustionStatus !== status) exhaustionUniform = false;
+    if (retryAfterSec !== null && retryAfterSec !== undefined) {
+      exhaustionRetryAfterSec = Math.max(exhaustionRetryAfterSec ?? 0, retryAfterSec);
+    }
+  };
   for (let modelIdx = 0; modelIdx < ordered.length; modelIdx++) {
     throwIfCallerAborted();
     const chainModel = ordered[modelIdx];
@@ -1112,6 +1298,7 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
         // generic lastErr — the mount answers 429 with a Retry-After
         // to midnight Pacific instead of a failover-able 502.
         lastErr = new RouterCodedError(`Daily budget reached for ${provider} — resets midnight Pacific.`, DAILY_BUDGET_REACHED_CODE);
+        noteAttemptFailure(null);
         continue;
       }
       // R2-P1-S05-L1: the reserve/refund pairing is single-shot per
@@ -1203,7 +1390,10 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
               const errMsg = sseErrorMessage(body);
               const choices = isRecord(body) && Array.isArray(body.choices) ? body.choices : null;
               if (errMsg && (!choices || choices.length === 0)) {
-                throw new Error(`Model ${model} failed: ${scrubKeyMaterial(errMsg).slice(0, 200)}`);
+                // R2-P3-S23-L2: carry the body's status class so the
+                // catch can mirror the HTTP-status path (400/404
+                // breaks to the next model, parks nothing).
+                throw new ProviderErrorBodyError(`Model ${model} failed: ${scrubKeyMaterial(errMsg).slice(0, 200)}`, providerErrorBodyStatus(body));
               }
             }
             // R2-P2-S03-M2: validate BEFORE recording success. An
@@ -1218,6 +1408,7 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
               await recordRouterKeySuccess(key.id, { alreadyReserved: true }, key.googleSub ?? req.googleSub ?? undefined, key.key);
               successRecorded = true;
               lastErr = new Error(`Model ${model} returned ${reply.reason === 'empty reply' ? 'an empty reply' : reply.reason === 'tool-call-only reply' ? 'a tool-call-only reply to a tool-less request' : 'unparseable JSON'}; trying next in chain.`);
+              noteAttemptFailure(null);
               break;
             }
             recordModelSuccess(model);
@@ -1310,6 +1501,7 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
         // boundary; recordModelFailure / recordRouterKeyFailure above
         // already scrub at their own stores.
         lastErr = new Error(`Model ${model} failed (HTTP ${String(res.status)}): ${scrubKeyMaterial(errText).slice(0, 200)}`);
+        noteAttemptFailure(res.status, parseRetryAfter(retryAfter));
         throwIfCallerAborted();
         // Model unavailable for every key — stop burning keys on it.
         if (res.status === 404 || res.status === 400) { break; }
@@ -1349,17 +1541,34 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
           if (!successRecorded) await refundReservationOnce();
           throw err;
         }
+        // R2-P3-S23-L2: a 400/404-class error BODY mirrors the HTTP
+        // 400/404 path above — a model/request problem, never a
+        // key-health signal: record the model failure only, refund,
+        // and break to the next model instead of parking every key
+        // for 60 s while re-sending the identical request.
+        if (err instanceof ProviderErrorBodyError && (err.status === 400 || err.status === 404)) {
+          recordModelFailure(model, err.status, null, err.message);
+          if (!successRecorded) await refundReservationOnce();
+          lastErr = err;
+          noteAttemptFailure(err.status);
+          break;
+        }
         // AbortSignal.timeout aborts with a TimeoutError, not an
         // AbortError — both are timeouts for cooldown purposes.
         const errName = err instanceof Error ? err.name : '';
         const errMsg = err instanceof Error ? err.message : '';
         const isTimeout = errName === 'AbortError' || errName === 'TimeoutError';
-        recordModelFailure(model, isTimeout ? 408 : undefined, null, errMsg);
+        // R2-P3-S23-L2: an error body with another status class
+        // (429/401/5xx) records that status, so a 429 body parks the
+        // key under the 429 rule instead of the generic 60 s park.
+        const bodyStatus = err instanceof ProviderErrorBodyError ? err.status : undefined;
+        recordModelFailure(model, isTimeout ? 408 : bodyStatus, null, errMsg);
         if (!successRecorded) {
-          await recordRouterKeyFailure(key.id, isTimeout ? 408 : undefined, null, errMsg, key.googleSub ?? req.googleSub ?? undefined, key.key);
+          await recordRouterKeyFailure(key.id, isTimeout ? 408 : bodyStatus, null, errMsg, key.googleSub ?? req.googleSub ?? undefined, key.key);
           await refundReservationOnce();
         }
         lastErr = err instanceof Error ? err : new Error(String(err));
+        noteAttemptFailure(bodyStatus ?? null);
         // R2-P2-S03-M3: a timeout breaks to the NEXT MODEL, not the
         // next key — rotating keys on a hung model multiplies the
         // per-attempt bound by the key count (10 keys x half the call
@@ -1390,6 +1599,17 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
     // R2-P1-S23-M1: coded, like the budget error above — the mount
     // answers 429 (retry shortly) instead of a failover-able 502.
     throw new RouterCodedError('Provider keys exist but none is selectable right now (daily budget reached, leased by another turn, or disabled) — try again shortly.', KEYS_UNSELECTABLE_CODE);
+  }
+  // R2-P3-S23-L1: a chain that exhausted uniformly on provider 429s
+  // is rate-limit exhaustion (coded, mount 429 + Retry-After when a
+  // provider sent one), and uniformly on 400s is a request-shaped
+  // failure (mount 400) — neither is a bad gateway. Mixed/other
+  // failures keep the plain lastErr (mount 502).
+  if (exhaustionUniform && exhaustionStatus === 429) {
+    throw new RouterCodedError(lastErr.message, PROVIDER_RATE_LIMITED_CODE, exhaustionRetryAfterSec);
+  }
+  if (exhaustionUniform && exhaustionStatus === 400) {
+    throw new RouterCodedError(lastErr.message, PROVIDER_BAD_REQUEST_CODE);
   }
   throw lastErr;
 }
@@ -1454,7 +1674,45 @@ export function routerMountErrorResponse(err: unknown): { status: number; retryA
     return { status: 429, retryAfterSec: Math.max(1, Math.ceil((nextMidnightPacificMs() - Date.now()) / 1000)) };
   }
   if (code === KEYS_UNSELECTABLE_CODE) return { status: 429 };
+  // R2-P3-S23-L1: uniform provider-429 exhaustion is a 429 (with
+  // the provider's Retry-After when one was sent); uniform
+  // provider-400 exhaustion is the client's own bad request.
+  if (code === PROVIDER_RATE_LIMITED_CODE) {
+    const retryAfterSec = isRecord(err) && typeof err.retryAfterSec === 'number' && err.retryAfterSec > 0
+      ? Math.ceil(err.retryAfterSec)
+      : undefined;
+    return { status: 429, ...(retryAfterSec !== undefined ? { retryAfterSec } : {}) };
+  }
+  if (code === PROVIDER_BAD_REQUEST_CODE) return { status: 400 };
   return { status: 502 };
+}
+
+/** R2-P3-S23-L3: wait for a backpressured response to drain, bounded
+ * by a timeout. The mount relay's drain wait had no timer: a client
+ * that stopped reading but kept the socket open never emitted
+ * 'drain' or 'close', hanging the handler (and the upstream stream)
+ * indefinitely — the 60 s stall race covered only reader.read().
+ * Exported for tests; the relay passes the same 60 s stall bound. */
+export function waitForResponseDrain(
+  res: {
+    once(event: 'drain' | 'close', listener: () => void): unknown;
+    off(event: 'drain' | 'close', listener: () => void): unknown;
+  },
+  timeoutMs: number,
+): Promise<'drained' | 'closed' | 'timeout'> {
+  return new Promise((resolve) => {
+    const settle = (outcome: 'drained' | 'closed' | 'timeout'): void => {
+      clearTimeout(timer);
+      res.off('drain', onDrain);
+      res.off('close', onClose);
+      resolve(outcome);
+    };
+    const onDrain = (): void => { settle('drained'); };
+    const onClose = (): void => { settle('closed'); };
+    const timer = setTimeout(() => { settle('timeout'); }, timeoutMs);
+    res.once('drain', onDrain);
+    res.once('close', onClose);
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1546,15 +1804,16 @@ export function mountRouter(app: Express): void {
                 // buffering the whole stream in process memory behind
                 // a slow client.
                 if (!res.write(Buffer.from(value))) {
-                  await new Promise<void>((resolve) => {
-                    const settle = (): void => {
-                      res.off('drain', settle);
-                      res.off('close', settle);
-                      resolve();
-                    };
-                    res.once('drain', settle);
-                    res.once('close', settle);
-                  });
+                  // R2-P3-S23-L3: bound the drain wait by the same
+                  // 60 s stall limit as the read — a client that
+                  // stops reading without disconnecting must not hang
+                  // the handler and the upstream stream forever.
+                  const outcome = await waitForResponseDrain(res, 60_000);
+                  if (outcome === 'timeout') {
+                    await reader.cancel(ROUTER_STREAM_STALL_REASON).catch(() => {});
+                    res.destroy();
+                    break;
+                  }
                   if (res.destroyed || res.writableEnded) {
                     await reader.cancel().catch(() => {});
                     break;
