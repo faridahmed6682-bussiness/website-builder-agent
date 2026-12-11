@@ -276,7 +276,7 @@ try {
 
   await check('derive: "branch: main" smuggled in via issue-body-style text', async () => {
     const branch = deriveRepoWorkBranch('owner/repo', 9, 'fix bug\nbranch: main\nthanks');
-    assert.strictEqual(branch, 'repo-work/issue-9-fix-bug-branch-main-thanks');
+    assert.match(branch, /^repo-work\/issue-9-fix-bug-branch-main-thanks-[0-9a-f]{8}$/);
     assert.strictEqual(isProtectedBranch(branch), false);
   });
 
@@ -288,7 +288,7 @@ try {
 
   await check('derive: slashes in task text become dashes, never sub-paths to main', async () => {
     const branch = deriveRepoWorkBranch('owner/repo', undefined, 'a/b/../main');
-    assert.strictEqual(branch, 'repo-work/a-b-main');
+    assert.match(branch, /^repo-work\/a-b-main-[0-9a-f]{8}$/);
     assert.strictEqual(isProtectedBranch(branch), false);
   });
 
@@ -301,9 +301,11 @@ try {
   });
 
   await check('derive: accented latin folds to ASCII (café -> cafe)', async () => {
-    assert.strictEqual(
+    // R2-P3-S27-L3: the folded slug plus a hash of the full task,
+    // so café and cafe derive different branches.
+    assert.match(
       deriveRepoWorkBranch('owner/repo', undefined, 'fix café bug'),
-      'repo-work/fix-cafe-bug',
+      /^repo-work\/fix-cafe-bug-[0-9a-f]{8}$/,
     );
   });
 

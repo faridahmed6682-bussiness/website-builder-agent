@@ -1,5 +1,6 @@
 import { getFreshGoogleIdToken } from './useGoogleAuth';
-import type { ChatSession, PersistedProjectFiles } from './db';
+import { parseActionSteps } from './db';
+import type { ChatSession, PersistedProjectFiles, StoredChatMessage } from './db';
 
 export interface CloudSessionSummary {
   id: string;
@@ -60,21 +61,92 @@ export function parseCloudSessionSummaries(value: unknown): CloudSessionSummary[
   return out;
 }
 
+/** R2-P3-S27-L4: narrow one stored message field by field. Known
+ * optional fields the UI dereferences (imageUrl, keyInfo,
+ * actionSteps, modifiedFiles, runDuration, flags) survive only with
+ * the right type; unknown fields are stripped instead of cast. */
+function parseStoredMessage(value: unknown): StoredChatMessage | null {
+  if (!isRecord(value)) return null;
+  if (value.role !== 'user' && value.role !== 'model') return null;
+  if (!Array.isArray(value.parts)) return null;
+  const parts: Array<{ text: string }> = [];
+  for (const part of value.parts) {
+    if (isRecord(part) && typeof part.text === 'string') parts.push({ text: part.text });
+  }
+  const message: Record<string, unknown> = { role: value.role, parts };
+  if (typeof value.text === 'string') message.text = value.text;
+  if (typeof value.imageUrl === 'string') message.imageUrl = value.imageUrl;
+  if (typeof value.isFinished === 'boolean') message.isFinished = value.isFinished;
+  if (typeof value.isError === 'boolean') message.isError = value.isError;
+  if (isRecord(value.keyInfo)) {
+    const keyInfo: Record<string, unknown> = {};
+    if (typeof value.keyInfo.keyName === 'string') keyInfo.keyName = value.keyInfo.keyName;
+    if (typeof value.keyInfo.isCustomKey === 'boolean') keyInfo.isCustomKey = value.keyInfo.isCustomKey;
+    if (typeof value.keyInfo.model === 'string') keyInfo.model = value.keyInfo.model;
+    message.keyInfo = keyInfo;
+  }
+  if (Array.isArray(value.actionSteps)) message.actionSteps = parseActionSteps(value.actionSteps);
+  if (Array.isArray(value.modifiedFiles)) {
+    message.modifiedFiles = value.modifiedFiles.filter((f): f is string => typeof f === 'string');
+  }
+  if (isFiniteNumber(value.runDuration)) message.runDuration = value.runDuration;
+  return message as StoredChatMessage;
+}
+
+function parseStringRecord(value: unknown): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!isRecord(value)) return out;
+  for (const [key, entry] of Object.entries(value)) {
+    if (typeof entry === 'string') out[key] = entry;
+  }
+  return out;
+}
+
+/** R2-P3-S27-L4: narrow projectFiles — file contents and dependency
+ * values must be strings, filePaths/dependencies default instead of
+ * reaching callers undefined (they dereference both). */
+function parseProjectFiles(value: unknown): PersistedProjectFiles | undefined {
+  if (!isRecord(value) || !isRecord(value.files)) return undefined;
+  const files = parseStringRecord(value.files);
+  const filePaths = Array.isArray(value.filePaths)
+    ? value.filePaths.filter((f): f is string => typeof f === 'string')
+    : Object.keys(files);
+  return {
+    exists: value.exists === true,
+    isReactProject: value.isReactProject === true,
+    ...(typeof value.template === 'string' ? { template: value.template } : {}),
+    ...(typeof value.entry === 'string' ? { entry: value.entry } : {}),
+    dependencies: parseStringRecord(value.dependencies),
+    files,
+    filePaths,
+    ...(typeof value.truncated === 'boolean' ? { truncated: value.truncated } : {}),
+    ...(isFiniteNumber(value.updatedAt) ? { updatedAt: value.updatedAt } : {}),
+  };
+}
+
 /** R2-P2-S27-L8: narrow a full cloud session — anything that is not
  * shaped like one (string, partial object) is null, never cast;
- * optional fields survive only with the right type. */
+ * optional fields survive only with the right type. Nested shapes
+ * are narrowed too (R2-P3-S27-L4), and a path-unsafe id (R2-P3-S27-L8:
+ * `../`, `?`, `#`, whitespace) is rejected outright. */
 export function parseCloudSession(value: unknown): ChatSession | null {
   if (!isRecord(value)) return null;
   if (typeof value.id !== 'string' || !value.id) return null;
+  if (/[\/?#\\\s]/.test(value.id) || value.id.includes('..')) return null;
   if (typeof value.title !== 'string') return null;
   if (!isFiniteNumber(value.createdAt) || !isFiniteNumber(value.updatedAt)) return null;
   if (!Array.isArray(value.messages)) return null;
+  const messages: StoredChatMessage[] = [];
+  for (const row of value.messages) {
+    const message = parseStoredMessage(row);
+    if (message) messages.push(message);
+  }
   const session: ChatSession = {
     id: value.id,
     title: value.title,
     createdAt: value.createdAt,
     updatedAt: value.updatedAt,
-    messages: value.messages.filter(isRecord) as ChatSession['messages'],
+    messages,
   };
   if (typeof value.mode === 'string') session.mode = value.mode;
   if (typeof value.generatedHtml === 'string') session.generatedHtml = value.generatedHtml;
@@ -84,11 +156,10 @@ export function parseCloudSession(value: unknown): ChatSession | null {
     session.modifiedFiles = value.modifiedFiles.filter((f): f is string => typeof f === 'string');
   }
   if (Array.isArray(value.actionSteps)) {
-    session.actionSteps = value.actionSteps.filter(isRecord) as unknown as ChatSession['actionSteps'];
+    session.actionSteps = parseActionSteps(value.actionSteps);
   }
-  if (isRecord(value.projectFiles) && isRecord(value.projectFiles.files)) {
-    session.projectFiles = value.projectFiles as unknown as PersistedProjectFiles;
-  }
+  const projectFiles = parseProjectFiles(value.projectFiles);
+  if (projectFiles) session.projectFiles = projectFiles;
   return session;
 }
 

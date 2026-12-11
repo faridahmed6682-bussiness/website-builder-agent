@@ -34,6 +34,28 @@ function setOwnPairingId(id: string): void {
   } catch { /* private mode — the list just won't tag this browser */ }
 }
 
+/** R2-P3-S27-L4: narrow the pairings list per row — malformed rows
+ * are dropped and unknown fields stripped instead of casting the
+ * server array wholesale (the Settings UI dereferences id/dates). */
+export function parsePairings(value: unknown): PairingInfo[] {
+  if (!Array.isArray(value)) return [];
+  const out: PairingInfo[] = [];
+  for (const row of value) {
+    if (typeof row !== 'object' || row === null) continue;
+    const r = row as Record<string, unknown>;
+    if (typeof r.id !== 'string' || !r.id) continue;
+    if (typeof r.createdAt !== 'number' || !Number.isFinite(r.createdAt)) continue;
+    if (typeof r.lastSeenAt !== 'number' || !Number.isFinite(r.lastSeenAt)) continue;
+    out.push({
+      id: r.id,
+      createdAt: r.createdAt,
+      lastSeenAt: r.lastSeenAt,
+      isOwner: r.isOwner === true,
+    });
+  }
+  return out;
+}
+
 /** GET /api/auth/pairings — owner-only. Resolves with the list, or
  * rejects with an Error whose message is 'not-owner' when the caller
  * is paired but not an owner (HTTP 403), so the UI can say so plainly
@@ -50,7 +72,7 @@ export async function fetchPairings(): Promise<PairingInfo[]> {
   }
   const rec = (typeof data === 'object' && data !== null) ? data as Record<string, unknown> : {};
   if (!Array.isArray(rec.pairings)) throw new Error('Pairings list was not JSON');
-  return rec.pairings as PairingInfo[];
+  return parsePairings(rec.pairings);
 }
 
 /** POST /api/auth/pairings/:id/adopt-owner — owner-only. Promotes a

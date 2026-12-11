@@ -471,6 +471,14 @@ export default function App() {
     write: () => Promise<void>,
     options?: { coalesceKey?: string; supersedeCoalesced?: boolean },
   ): Promise<void> => sessionSaveQueueRef.current.enqueue(sessionId, write, options);
+  // R2-P3-S27-M3: delete tombstones the queue (drop pending, block
+  // new, wait out the running write) before SidebarDrawer deletes,
+  // so no queued save can resurrect the session afterwards.
+  const blockSessionSavesForDelete = (id: string): Promise<void> =>
+    sessionSaveQueueRef.current.cancelAndBlock(id);
+  const unblockSessionSaves = (id: string): void => {
+    sessionSaveQueueRef.current.clearTombstone(id);
+  };
   // R2-P1-S24-L1 + R2-P2-S24-M1: a cloud pull that landed while a
   // turn was running, held (with the local baseline it was compared
   // against) until the turn settles, then merged in full.
@@ -2884,6 +2892,10 @@ export default function App() {
   };
 
   const handleSelectSession = async (id: string) => {
+    // R2-P3-S27-M3: explicitly re-opening a session lifts any delete
+    // tombstone on its save queue (e.g. its cloud copy survived a
+    // failed cloud delete and the user opened it again).
+    unblockSessionSaves(id);
     // R2-P2-S24-M3: no session change mid-template-apply.
     if (isApplyingTemplateRef.current) {
       setError(sendBlockedMessage({
@@ -3309,6 +3321,8 @@ export default function App() {
           activeKeysCount={activeKeysCount}
           googleAuth={googleAuth}
           sessionSwitchDisabled={liveCallActive}
+          onBeforeDeleteSession={blockSessionSavesForDelete}
+          onDeleteSessionAborted={unblockSessionSaves}
         />
 
         <ToolsModal 
@@ -4473,6 +4487,8 @@ export default function App() {
         activeKeysCount={activeKeysCount}
         googleAuth={googleAuth}
         sessionSwitchDisabled={liveCallActive}
+        onBeforeDeleteSession={blockSessionSavesForDelete}
+        onDeleteSessionAborted={unblockSessionSaves}
       />
 
       <ToolsModal 

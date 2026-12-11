@@ -196,8 +196,13 @@ export function accountStorageKey(accountId: string): string {
 
 export function accountIdForUser(user: { uid?: string; email?: string } | null | undefined): string | null {
   if (!user) return null;
-  const id = (user.uid || user.email || '').trim().toLowerCase();
-  return id || null;
+  // R2-P3-S27-L5: Firebase uids are case-sensitive — lowercasing one
+  // made case-variant uids share a key-pool mirror. Only the email
+  // fallback is case-insensitive.
+  const uid = (user.uid || '').trim();
+  if (uid) return uid;
+  const email = (user.email || '').trim().toLowerCase();
+  return email || null;
 }
 
 export function getAccountKeys(accountId: string): KeyConfig[] {
@@ -288,8 +293,12 @@ function readKeyList(storageKey: string): KeyConfig[] {
       if (typeof k.provider !== 'string' || !providers.has(k.provider)) continue;
       if (typeof k.name !== 'string' || !k.name) continue;
       if (typeof k.model !== 'string' || !k.model) continue;
+      const groupNorm = typeof k.group === 'string' ? normalizeClientKeyGroup(k.group) : null;
+      // R2-P3-S27-L4: no raw spread — a non-string group/baseUrl (or
+      // any unknown field) from corrupt localStorage used to reach
+      // React rendering in SecretsModal as an object child. Known
+      // optional fields survive only with the right type, below.
       out.push({
-        ...k,
         id: k.id,
         apiKey: k.apiKey,
         provider: k.provider,
@@ -299,6 +308,22 @@ function readKeyList(storageKey: string): KeyConfig[] {
         rpmLimit: typeof k.rpmLimit === 'number' && Number.isFinite(k.rpmLimit) && k.rpmLimit > 0
           ? k.rpmLimit
           : 15,
+        ...(typeof k.baseUrl === 'string' && k.baseUrl ? { baseUrl: k.baseUrl } : {}),
+        ...(groupNorm?.ok && groupNorm.group ? { group: groupNorm.group } : {}),
+        ...(k.status === 'healthy' || k.status === 'cooldown' || k.status === 'error'
+          ? { status: k.status }
+          : {}),
+        ...(typeof k.cooldownRemainingSec === 'number' && Number.isFinite(k.cooldownRemainingSec)
+          ? { cooldownRemainingSec: k.cooldownRemainingSec }
+          : {}),
+        ...(typeof k.requestsThisMinute === 'number' && Number.isFinite(k.requestsThisMinute)
+          ? { requestsThisMinute: k.requestsThisMinute }
+          : {}),
+        ...(typeof k.totalRequests === 'number' && Number.isFinite(k.totalRequests)
+          ? { totalRequests: k.totalRequests }
+          : {}),
+        ...(typeof k.lastError === 'string' || k.lastError === null ? { lastError: k.lastError } : {}),
+        ...(typeof k.apiKeyMasked === 'string' ? { apiKeyMasked: k.apiKeyMasked } : {}),
       });
     }
     return out;

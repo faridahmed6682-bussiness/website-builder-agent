@@ -442,6 +442,8 @@ export class LiveCallClient {
     // epoch, so every await below can tell a stale run from a live one.
     const epoch = ++this.startEpoch;
     this.ended = false;
+    // R2-P3-S27-L6: never carry queued mic frames across calls.
+    this.clearFrameQueue();
     // R1 voice M1: muted is NOT reset here — VoiceCall's muted state
     // survives a wake-retry, so a muted mic must stay muted when the
     // mic re-opens for the next attempt (the old reset streamed audio
@@ -613,8 +615,7 @@ export class LiveCallClient {
     this.promoteInterims();
     this.closeSocket();
     this.cleanupAudio();
-    this.frameQueue = [];
-    this.frameQueued = 0;
+    this.clearFrameQueue();
     this.setState('idle');
   }
 
@@ -849,6 +850,9 @@ export class LiveCallClient {
     this.promoteInterims();
     this.closeSocket();
     this.cleanupAudio();
+    // R2-P3-S27-L6: a server-closed call left up to ~100ms of mic
+    // audio queued, merged into the next call's first frame.
+    this.clearFrameQueue();
     this.fail(LIVE_ENDED_MESSAGE);
   }
 
@@ -867,6 +871,11 @@ export class LiveCallClient {
     this.lastInterimAssistant = '';
     if (user) this.callbacks.onUserTranscript(user, true);
     if (assistant) this.callbacks.onAssistantTranscript(assistant, true);
+  }
+
+  private clearFrameQueue(): void {
+    this.frameQueue = [];
+    this.frameQueued = 0;
   }
 
   private onMicFrame(pcm: Int16Array): void {

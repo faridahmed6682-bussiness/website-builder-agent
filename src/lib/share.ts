@@ -29,7 +29,10 @@ export function buildPreviewShareUrl(
   }
   // No usable preview path yet — the session's own index is the real URL.
   if (!trimmed || fallbackPath === '/projects/index.html' || fallbackPath === 'projects/index.html') {
-    return `${base}/projects/${sessionId}/index.html`;
+    // R2-P3-S27-L8: a cloud-pulled id is only checked non-empty, so
+    // encode it — an id containing `../`, `?` or `#` must not turn
+    // the share/QR URL into a different path.
+    return `${base}/projects/${encodeURIComponent(sessionId)}/index.html`;
   }
   // A20 M71: a non-http(s) preview URL (blob:, data:, javascript:,
   // …) is not shareable — it used to fall through to `${base}${path}`

@@ -21,7 +21,15 @@ export function isStopRequest(text: string): boolean {
   // "না, বন্ধ করো" (no — stop it) still matches: Bengali negation
   // follows the verb, English negation precedes it.
   const cleaned = t
-    .replace(/\b(?:don't|dont|do not|never)\s+(?:stop|stopped|stopping|cancel|cancelled|canceled|cancelling|canceling)\b/g, ' ')
+    // R2-P3-S27-L9: allow intervening adverbs/phrases between the
+    // English negator and the verb ("never ever stop", "don't you
+    // dare stop") — requiring them adjacent cancelled the build.
+    .replace(/\b(?:don't|dont|do not|never)(?:\s+(?:ever|even|just|really|please|you\s+dare))*\s+(?:stop|stopped|stopping|cancel|cancelled|canceled|cancelling|canceling)\b/g, ' ')
+    // R2-P3-S27-L9: Bengali auxiliary negations ("বন্ধ করা যাবে না" =
+    // must not stop, "বন্ধ করা উচিত না", "থামা যাবে না") — the plain
+    // pattern required না within one word of বন্ধ.
+    .replace(/(?:কাজ\s+)?বন্ধ\s+(?:করা|করলে|করতে|করার)\s+(?:যাবে|উচিত|হবে|চলবে)\s+(?:না|নয়)(?=\s|$|[।.!?,])/g, ' ')
+    .replace(/থাম\S*\s+(?:যাবে|উচিত|হবে|চলবে)\s+(?:না|নয়)(?=\s|$|[।.!?,])/g, ' ')
     .replace(/(?:কাজ\s+)?বন্ধ(?:\s+\S+)?\s+না(?=\s|$|[।.!?,])/g, ' ')
     .replace(/থাম\S*\s+না(?=\s|$|[।.!?,])/g, ' ')
     .replace(/\b(?:stop|cancel)\s+(?:(?:koro|kor|korben|kore)\s+)?na\b/g, ' ');

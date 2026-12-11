@@ -241,6 +241,28 @@ registerProcessor('live-call-mic', LiveCallMic);
 
 const LEVEL_EMIT_MS = 100;
 
+/** R2-P3-S27-L7: the mic worklet module registers the processor name
+ * 'live-call-mic' in the SHARED AudioContext; registering it again
+ * throws NotSupportedError, so every call after the first silently
+ * fell back to ScriptProcessor. Register once per context and reuse
+ * the promise; a failed registration is evicted so a later call can
+ * retry (and still fall back meanwhile). */
+const micWorkletRegistrations = new WeakMap<object, Promise<void>>();
+
+export function ensureMicWorkletModule(
+  ctx: object,
+  load: () => Promise<void>,
+): Promise<void> {
+  const existing = micWorkletRegistrations.get(ctx);
+  if (existing) return existing;
+  const registration = load().catch((err: unknown) => {
+    micWorkletRegistrations.delete(ctx);
+    throw err;
+  });
+  micWorkletRegistrations.set(ctx, registration);
+  return registration;
+}
+
 export class BrowserLiveCallAudio implements LiveCallAudio {
   private stream: MediaStream | null = null;
   private sourceNode: MediaStreamAudioSourceNode | null = null;
@@ -319,13 +341,15 @@ export class BrowserLiveCallAudio implements LiveCallAudio {
 
     // AudioWorklet first; ScriptProcessor fallback for older WebViews.
     try {
-      const blob = new Blob([MIC_WORKLET_SOURCE], { type: 'application/javascript' });
-      const url = URL.createObjectURL(blob);
-      try {
-        await ctx.audioWorklet.addModule(url);
-      } finally {
-        URL.revokeObjectURL(url);
-      }
+      await ensureMicWorkletModule(ctx, async () => {
+        const blob = new Blob([MIC_WORKLET_SOURCE], { type: 'application/javascript' });
+        const url = URL.createObjectURL(blob);
+        try {
+          await ctx.audioWorklet.addModule(url);
+        } finally {
+          URL.revokeObjectURL(url);
+        }
+      });
       // R2-P2-S18-M3: cancelled during the worklet load — tear down
       // only THIS start's stream/source (a restarted call's mic,
       // sharing this object, must not be stopped).

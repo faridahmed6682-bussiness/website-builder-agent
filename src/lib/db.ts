@@ -91,6 +91,39 @@ export interface CheckpointRestoreResult {
   extraFiles?: string[];
 }
 
+const ACTION_STEP_KINDS = new Set([
+  'command', 'thought', 'tool', 'file', 'read', 'edit', 'build', 'qc', 'restart', 'respond', 'agent',
+]);
+
+/** R2-P3-S27-L4: narrow untrusted action steps field by field —
+ * rows without a string id/kind/label are dropped, optional fields
+ * survive only with the right type, unknown fields are stripped.
+ * Callers render label/toolName/filePath/details directly, so a
+ * corrupt record must not reach React as an object child. Shared by
+ * the cloud-session and turn-status parsers. */
+export function parseActionSteps(value: unknown): ActionStep[] {
+  if (!Array.isArray(value)) return [];
+  const out: ActionStep[] = [];
+  for (const row of value) {
+    if (typeof row !== 'object' || row === null) continue;
+    const r = row as Record<string, unknown>;
+    if (typeof r.id !== 'string' || !r.id) continue;
+    if (typeof r.kind !== 'string' || !ACTION_STEP_KINDS.has(r.kind)) continue;
+    if (typeof r.label !== 'string') continue;
+    const step: ActionStep = { id: r.id, kind: r.kind as ActionStep['kind'], label: r.label };
+    if (r.status === 'running' || r.status === 'done' || r.status === 'error') step.status = r.status;
+    if (typeof r.toolName === 'string') step.toolName = r.toolName;
+    if (typeof r.filePath === 'string') step.filePath = r.filePath;
+    if (typeof r.durationSec === 'number' && Number.isFinite(r.durationSec)) step.durationSec = r.durationSec;
+    if (typeof r.timestamp === 'number' && Number.isFinite(r.timestamp)) step.timestamp = r.timestamp;
+    if (typeof r.details === 'string') step.details = r.details;
+    if (typeof r.output === 'string') step.output = r.output;
+    if (typeof r.isError === 'boolean') step.isError = r.isError;
+    out.push(step);
+  }
+  return out;
+}
+
 /** R4 M4: project-relative name of a modifiedFiles entry — entries
  * arrive as `/projects/<session>/booking.html`, `projects/<session>/booking.html`
  * or a bare `booking.html`. Returns '' for unsafe names (path escape). */
@@ -265,6 +298,26 @@ function parseFallbackDeleted(raw: string | null): string[] {
   }
 }
 
+/** Does the outage-fallback copy beat the IDB copy? Newer updatedAt
+ * wins; on an exact tie a DIFFERING fallback copy also wins
+ * (R2-P3-S27-M2: an outage edit in the same millisecond as the IDB
+ * copy was discarded by the strict-> rule and then cleared). An
+ * identical tie keeps the IDB copy. */
+export function fallbackSessionWins(
+  fallback: ChatSession,
+  idb: ChatSession | undefined,
+): boolean {
+  if (!idb) return true;
+  const fbAt = fallback.updatedAt || 0;
+  const idbAt = idb.updatedAt || 0;
+  if (fbAt !== idbAt) return fbAt > idbAt;
+  try {
+    return JSON.stringify(fallback) !== JSON.stringify(idb);
+  } catch {
+    return false;
+  }
+}
+
 /** Merge IDB sessions with the outage fallback: tombstoned ids are
  * gone, otherwise the newest updatedAt copy wins. Sorted newest
  * first, like getAllSessions. */
@@ -280,12 +333,52 @@ export function mergeFallbackSessions(
   }
   for (const session of fallbackSessions) {
     if (deleted.has(session.id)) continue;
-    const existing = byId.get(session.id);
-    if (!existing || (session.updatedAt || 0) > (existing.updatedAt || 0)) {
+    if (fallbackSessionWins(session, byId.get(session.id))) {
       byId.set(session.id, session);
     }
   }
   return [...byId.values()].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+}
+
+/** R2-P3-S27-M2: the fallback sessions a reconcile must actually put,
+ * judged against the FRESH rows read inside the reconcile's own
+ * readwrite transaction — a save/delete that committed after the
+ * caller's snapshot is reflected in `freshRows` (and its fallback
+ * entry already pruned), so it can no longer be rolled back or
+ * resurrected by a stale winner. */
+export function selectFallbackWinners(
+  freshRows: ChatSession[],
+  fallbackSessions: ChatSession[],
+  deletedIds: string[],
+): ChatSession[] {
+  const deleted = new Set(deletedIds);
+  const freshById = new Map(freshRows.map((session) => [session.id, session]));
+  return fallbackSessions.filter(
+    (session) => !deleted.has(session.id) && fallbackSessionWins(session, freshById.get(session.id)),
+  );
+}
+
+/** R2-P3-S27-M2: what remains of the fallback after a reconcile
+ * applied `snapshot`. Only entries that were actually applied are
+ * removed: if the fallback changed during the reconcile (a new
+ * outage write landed), its new sessions stay, and tombstones are
+ * kept for the next reconcile rather than cleared unseen. */
+export function pruneAppliedFallback(
+  current: { sessions: ChatSession[]; deletedIds: string[] },
+  snapshot: { sessions: ChatSession[]; deletedIds: string[] },
+  appliedSessions: ChatSession[],
+): { sessions: ChatSession[]; deletedIds: string[] } {
+  const unchanged =
+    JSON.stringify(current.sessions) === JSON.stringify(snapshot.sessions) &&
+    JSON.stringify(current.deletedIds) === JSON.stringify(snapshot.deletedIds);
+  if (unchanged) return { sessions: [], deletedIds: [] };
+  const appliedAt = new Map(appliedSessions.map((s) => [s.id, s.updatedAt]));
+  return {
+    sessions: current.sessions.filter(
+      (s) => !(appliedAt.has(s.id) && appliedAt.get(s.id) === s.updatedAt),
+    ),
+    deletedIds: current.deletedIds,
+  };
 }
 
 interface FallbackState {
@@ -311,6 +404,18 @@ function readFallback(): FallbackState {
 function clearFallback(): void {
   try { localStorage.removeItem('nexus_sessions_fallback'); } catch { /* blocked storage */ }
   try { localStorage.removeItem(FALLBACK_DELETED_KEY); } catch { /* blocked storage */ }
+}
+
+/** Persist a remaining fallback state (empty = clear both keys). */
+function writeFallbackState(state: { sessions: ChatSession[]; deletedIds: string[] }): void {
+  if (state.sessions.length === 0 && state.deletedIds.length === 0) {
+    clearFallback();
+    return;
+  }
+  try {
+    localStorage.setItem(FALLBACK_KEY, JSON.stringify(state.sessions));
+    localStorage.setItem(FALLBACK_DELETED_KEY, JSON.stringify(state.deletedIds));
+  } catch { /* blocked storage — next reconcile retries */ }
 }
 
 /** After a successful IDB save/delete of one session, drop its stale
@@ -378,25 +483,41 @@ export async function getAllSessions(): Promise<ChatSession[]> {
         transaction.onabort = () => { reject(transaction.error ?? new Error('IndexedDB transaction aborted')); };
       });
       // R2-P2-S27-M3: IDB is back — reconcile any outage fallback
-      // into IDB once, then clear it.
+      // into IDB once, then clear what was applied.
       const fallback = readFallback();
       if (!fallback.present) return results;
-      const merged = mergeFallbackSessions(results, fallback.sessions, fallback.deletedIds);
       try {
-        const idbById = new Map(results.map((session) => [session.id, session]));
-        const winners = merged.filter((session) => {
-          const inIdb = idbById.get(session.id);
-          return !inIdb || (session.updatedAt || 0) > (inIdb.updatedAt || 0);
-        });
-        if (winners.length > 0 || fallback.deletedIds.length > 0) {
-          await new Promise<void>((resolve, reject) => {
-            const transaction = db.transaction(
-              [STORE_NAME, CHECKPOINT_STORE, CHECKPOINT_HISTORY_STORE],
-              'readwrite',
-            );
-            const store = transaction.objectStore(STORE_NAME);
-            for (const session of winners) store.put(session);
-            for (const deletedId of fallback.deletedIds) {
+        // R2-P3-S27-M2: reconcile inside ONE readwrite transaction
+        // that re-reads the current rows AND the fallback before
+        // putting anything. The old snapshot-then-write shape raced
+        // concurrent saves/deletes: a save landing during the await
+        // was rolled back by the stale winner put, a delete was
+        // resurrected by it, and clearFallback() then discarded
+        // entries never applied. Inside the transaction, other
+        // readwrite transactions serialise either before it (their
+        // rows are the fresh rows, their fallback entries already
+        // pruned) or after it (they overwrite the reconcile).
+        return await new Promise<ChatSession[]>((resolve, reject) => {
+          const transaction = db.transaction(
+            [STORE_NAME, CHECKPOINT_STORE, CHECKPOINT_HISTORY_STORE],
+            'readwrite',
+          );
+          const store = transaction.objectStore(STORE_NAME);
+          const request = store.getAll() as IDBRequest<ChatSession[]>;
+          let merged: ChatSession[] = results;
+          let snapshot: FallbackState | null = null;
+          let appliedSessions: ChatSession[] = [];
+          request.onsuccess = () => {
+            const freshRows = request.result;
+            snapshot = readFallback();
+            if (!snapshot.present) {
+              merged = [...freshRows].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+              return;
+            }
+            merged = mergeFallbackSessions(freshRows, snapshot.sessions, snapshot.deletedIds);
+            appliedSessions = selectFallbackWinners(freshRows, snapshot.sessions, snapshot.deletedIds);
+            for (const session of appliedSessions) store.put(session);
+            for (const deletedId of snapshot.deletedIds) {
               store.delete(deletedId);
               transaction.objectStore(CHECKPOINT_STORE).delete(deletedId);
               const historyRequest = transaction
@@ -408,18 +529,25 @@ export async function getAllSessions(): Promise<ChatSession[]> {
                 for (const entry of historyRequest.result) historyStore.delete(entry.key);
               };
             }
-            transaction.oncomplete = () => { resolve(); };
-            transaction.onerror = () => { reject(transaction.error ?? new Error('IndexedDB request failed')); };
-            transaction.onabort = () => { reject(transaction.error ?? new Error('IndexedDB transaction aborted')); };
-          });
-        }
-        clearFallback();
+          };
+          request.onerror = () => { reject(request.error ?? new Error('IndexedDB request failed')); };
+          transaction.oncomplete = () => {
+            // Clear only what was actually applied; anything that
+            // landed in the fallback during the reconcile stays.
+            if (snapshot?.present) {
+              writeFallbackState(pruneAppliedFallback(readFallback(), snapshot, appliedSessions));
+            }
+            resolve(merged);
+          };
+          transaction.onerror = () => { reject(transaction.error ?? new Error('IndexedDB request failed')); };
+          transaction.onabort = () => { reject(transaction.error ?? new Error('IndexedDB transaction aborted')); };
+        });
       } catch (err) {
         // Reconcile write failed — keep the fallback for the next
         // successful read, but still return the merged view.
         console.warn('IndexedDB fallback reconcile failed, keeping fallback:', err);
+        return mergeFallbackSessions(results, fallback.sessions, fallback.deletedIds);
       }
-      return merged;
     } finally { closeDB(db); }
   } catch (err) {
     console.warn('IndexedDB getAllSessions failed, falling back to localStorage:', err);
@@ -450,7 +578,7 @@ export async function getSession(id: string): Promise<ChatSession | null> {
     const fallback = readFallback();
     if (fallback.deletedIds.includes(id)) return null;
     const fallbackCopy = fallback.sessions.find((session) => session.id === id);
-    if (fallbackCopy && (!result || (fallbackCopy.updatedAt || 0) > (result.updatedAt || 0))) {
+    if (fallbackCopy && fallbackSessionWins(fallbackCopy, result ?? undefined)) {
       return fallbackCopy;
     }
     return result;
