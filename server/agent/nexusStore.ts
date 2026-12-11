@@ -9,17 +9,21 @@ import path from 'path';
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const STORE_FILE = path.join(DATA_DIR, 'nexus-store.json');
 
-export interface GoalEntry { title: string; progress: number; createdAt: string; updatedAt: string }
+// R2-P2-S19-M3: every entry carries its owner key (the pairing that
+// created it; absent on pre-fix entries = the legacy owner slot). The
+// store file stays one file, but tools only ever see/mutate their own
+// owner's entries — see entryVisibleToOwner in nexusTools.ts.
+export interface GoalEntry { title: string; progress: number; createdAt: string; updatedAt: string; ownerKey?: string }
 export interface ReminderEntry { id: string; message: string; dueAt: string; fired: boolean; createdAt: string; ownerKey?: string }
 export interface WatchEntry {
   id: string; url: string; kind: 'price' | 'offer'; selector: string;
   keyword?: string; targetPrice?: number; intervalMinutes: number;
-  lastValue?: string; createdAt: string;
+  lastValue?: string; createdAt: string; ownerKey?: string;
   /** Runtime bookkeeping: last time this watch ran (ms epoch). Set on the
    * live object by the scheduler; persisted incidentally with the store. */
   _lastRun?: number;
 }
-export interface VectorEntry { id: string; text: string; embedding: number[]; metadata: Record<string, string> }
+export interface VectorEntry { id: string; text: string; embedding: number[]; metadata: Record<string, string>; ownerKey?: string }
 export interface DeshCacheEntry { value: unknown; expiresAt: number }
 
 export interface NexusStoreShape {
@@ -76,6 +80,11 @@ export function enforceNexusStoreCaps(store: NexusStoreShape): void {
 /** D13: drop expired Desh API cache entries. Returns true when anything
  * was pruned. Runs on load and on the periodic sweep in
  * startNexusScheduler below. */
+/** R2-P2-S19-L4: deshCache keys are user-controlled (branches:<code>:
+ * <district>, unions:<slug>) with no entry cap — cap the cache and
+ * evict earliest-expiring first. */
+export const NEXUS_MAX_DESH_CACHE = 200;
+
 function pruneDeshCache(store: NexusStoreShape): boolean {
   const now = Date.now();
   let changed = false;
@@ -84,17 +93,45 @@ function pruneDeshCache(store: NexusStoreShape): boolean {
   const kept: Record<string, DeshCacheEntry> = {};
   for (const [k, v] of Object.entries(store.deshCache)) {
     const entry: unknown = v;
-    if (typeof entry !== 'object' || entry === null || typeof (entry as DeshCacheEntry).expiresAt !== 'number' || (entry as DeshCacheEntry).expiresAt <= now) {
+    // R2-P2-S19-L4: NaN/Infinity expiresAt used to be kept forever
+    // (NaN <= now is false) — require a finite expiry.
+    if (typeof entry !== 'object' || entry === null || typeof (entry as DeshCacheEntry).expiresAt !== 'number' || !Number.isFinite((entry as DeshCacheEntry).expiresAt) || (entry as DeshCacheEntry).expiresAt <= now) {
       changed = true;
       continue;
     }
     kept[k] = v;
   }
+  // Entry cap (L4): keep the latest-expiring entries.
+  const keys = Object.keys(kept);
+  if (keys.length > NEXUS_MAX_DESH_CACHE) {
+    keys.sort((a, b) => kept[b].expiresAt - kept[a].expiresAt);
+    const capped: Record<string, DeshCacheEntry> = {};
+    for (const k of keys.slice(0, NEXUS_MAX_DESH_CACHE)) capped[k] = kept[k];
+    store.deshCache = capped;
+    return true;
+  }
   if (changed) store.deshCache = kept;
   return changed;
 }
 
-export async function loadStore(): Promise<NexusStoreShape> {
+// R2-P2-S19-M7: memoise the in-flight first load. Two concurrent
+// first calls used to both read/parse and assign `cache`; the first
+// caller then mutated its orphaned object while saveStore wrote the
+// second — a lost update. All concurrent callers now share one load.
+let loadPromise: Promise<NexusStoreShape> | null = null;
+
+export function loadStore(): Promise<NexusStoreShape> {
+  if (cache) return Promise.resolve(cache);
+  if (!loadPromise) {
+    loadPromise = loadStoreOnce().catch((err: unknown) => {
+      loadPromise = null; // a failed load may be retried
+      throw err;
+    });
+  }
+  return loadPromise;
+}
+
+async function loadStoreOnce(): Promise<NexusStoreShape> {
   if (cache) return cache;
   let parsed: Partial<NexusStoreShape> | null = null;
   try {
@@ -144,32 +181,75 @@ export async function loadStore(): Promise<NexusStoreShape> {
     if (kept.length !== arr.length) dropped[field] = arr.length - kept.length;
     return kept;
   };
+  // R2-P2-S19-L4: validate the fields live code actually reads, not
+  // just the headline ones — vector metadata (search dereferences
+  // metadata.source), embedding elements (NaN scores break the sort),
+  // watch kind/keyword/targetPrice/_lastRun (a string _lastRun made
+  // `now - _lastRun` NaN, so the watch ran every tick), reminder
+  // dueAt parseability (unparseable = never fires), goal progress
+  // range. Unrecoverable entries drop; recoverable fields normalise.
   const isGoalEntry = (e: unknown): e is GoalEntry =>
     typeof e === 'object' && e !== null &&
-    typeof (e as GoalEntry).title === 'string' &&
+    typeof (e as GoalEntry).title === 'string' && (e as GoalEntry).title.length <= 1000 &&
     typeof (e as GoalEntry).progress === 'number' && Number.isFinite((e as GoalEntry).progress);
   const isReminderEntry = (e: unknown): e is ReminderEntry =>
     typeof e === 'object' && e !== null &&
     typeof (e as ReminderEntry).id === 'string' &&
     typeof (e as ReminderEntry).message === 'string' &&
     typeof (e as ReminderEntry).dueAt === 'string' &&
+    Number.isFinite(Date.parse((e as ReminderEntry).dueAt)) &&
     typeof (e as ReminderEntry).fired === 'boolean';
   const isWatchEntry = (e: unknown): e is WatchEntry =>
     typeof e === 'object' && e !== null &&
     typeof (e as WatchEntry).id === 'string' &&
     typeof (e as WatchEntry).url === 'string' &&
-    typeof (e as WatchEntry).intervalMinutes === 'number' && Number.isFinite((e as WatchEntry).intervalMinutes);
+    ((e as WatchEntry).kind === 'price' || (e as WatchEntry).kind === 'offer') &&
+    typeof (e as WatchEntry).intervalMinutes === 'number' && Number.isFinite((e as WatchEntry).intervalMinutes) &&
+    (e as WatchEntry).intervalMinutes > 0;
   const isVectorEntry = (e: unknown): e is VectorEntry =>
     typeof e === 'object' && e !== null &&
-    typeof (e as VectorEntry).id === 'string' &&
+    typeof (e as VectorEntry).id === 'string' && (e as VectorEntry).id.length <= 1000 &&
     typeof (e as VectorEntry).text === 'string' &&
-    Array.isArray((e as VectorEntry).embedding);
+    Array.isArray((e as VectorEntry).embedding) &&
+    (e as VectorEntry).embedding.every((n) => typeof n === 'number' && Number.isFinite(n));
   cache.goals = dropBad(cache.goals, isGoalEntry, 'goals');
   cache.reminders = dropBad(cache.reminders, isReminderEntry, 'reminders');
   cache.watches = dropBad(cache.watches, isWatchEntry, 'watches');
   cache.vectorStore = dropBad(cache.vectorStore, isVectorEntry, 'vectorStore');
   const droppedFields = Object.entries(dropped);
   if (droppedFields.length) console.error(`[nexus-store] nexus-store.json dropped bad entries (${droppedFields.map(([f, n]) => `${f}: ${String(n)}`).join(', ')}) — those entries are gone.`);
+  // Normalise recoverable fields in place (L4 + M3 ownerKey typing).
+  const cleanOwnerKey = (e: { ownerKey?: unknown }): void => {
+    if (typeof e.ownerKey !== 'string' || !e.ownerKey) e.ownerKey = undefined;
+  };
+  for (const g of cache.goals) {
+    g.progress = Math.min(100, Math.max(0, g.progress));
+    if (typeof g.createdAt !== 'string') g.createdAt = '';
+    if (typeof g.updatedAt !== 'string') g.updatedAt = '';
+    cleanOwnerKey(g);
+  }
+  for (const r of cache.reminders) {
+    if (typeof r.createdAt !== 'string') r.createdAt = '';
+    cleanOwnerKey(r);
+  }
+  for (const w of cache.watches) {
+    w.intervalMinutes = Math.min(10080, Math.max(15, w.intervalMinutes));
+    if (typeof w.selector !== 'string') w.selector = 'body';
+    if (typeof w.keyword !== 'string') w.keyword = undefined;
+    if (typeof w.targetPrice !== 'number' || !Number.isFinite(w.targetPrice) || w.targetPrice < 0) w.targetPrice = undefined;
+    if (typeof w._lastRun !== 'number' || !Number.isFinite(w._lastRun)) w._lastRun = undefined;
+    if (typeof w.lastValue !== 'string') w.lastValue = undefined;
+    if (typeof w.createdAt !== 'string') w.createdAt = '';
+    cleanOwnerKey(w);
+  }
+  for (const v of cache.vectorStore) {
+    if (v.text.length > 20000) v.text = v.text.slice(0, 20000);
+    const meta: unknown = v.metadata;
+    v.metadata = (typeof meta === 'object' && meta !== null && !Array.isArray(meta))
+      ? Object.fromEntries(Object.entries(meta).filter(([, val]) => typeof val === 'string'))
+      : {};
+    cleanOwnerKey(v);
+  }
   pruneDeshCache(cache);
   enforceNexusStoreCaps(cache);
   if (cache.vectorStore.length > MAX_VECTOR_ENTRIES) cache.vectorStore = cache.vectorStore.slice(-MAX_VECTOR_ENTRIES);
@@ -280,7 +360,7 @@ export function startNexusScheduler(): void {
         const store = await loadStore();
         const now = Date.now();
         for (const w of store.watches) {
-          const lastRun = w._lastRun || 0;
+          const lastRun = typeof w._lastRun === 'number' && Number.isFinite(w._lastRun) ? w._lastRun : 0;
           if (now - lastRun < Math.max(15, w.intervalMinutes) * 60 * 1000) continue;
           w._lastRun = now;
           for (const h of watchHandlers) { try { h(w, ''); } catch { /* ignore */ } }

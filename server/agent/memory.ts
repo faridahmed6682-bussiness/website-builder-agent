@@ -670,7 +670,7 @@ export async function updateChatSummary(sessionId: string, summary: string, upTo
  * pairing's chats are listed (S18-H1) — a pairing never learns another
  * pairing's session ids. Without it, all chats are listed (legacy
  * behaviour for internal callers that already own the session). */
-export async function listChats(ownerKey?: string): Promise<Array<{ id: string; title: string; updatedAt: number; messageCount: number; hasProject: boolean }>> {
+export async function listChats(ownerKey?: string): Promise<Array<{ id: string; title: string; createdAt: number; updatedAt: number; messageCount: number; hasProject: boolean }>> {
   try {
     const files = await fs.readdir(CHATS_DIR);
     // MEM-L2 follow-up: a pre-hash legacy file can still sit beside its
@@ -706,14 +706,16 @@ export async function listChats(ownerKey?: string): Promise<Array<{ id: string; 
         }
       } catch { /* skip corrupt files */ }
     }
-    const out: Array<{ id: string; title: string; updatedAt: number; messageCount: number; hasProject: boolean }> = [];
+    const out: Array<{ id: string; title: string; createdAt: number; updatedAt: number; messageCount: number; hasProject: boolean }> = [];
     for (const { chat } of byId.values()) {
       let hasProject = false;
       try {
         await fs.stat(path.join(PROJECTS_DIR, chat.id, 'index.html'));
         hasProject = true;
       } catch { /* no project for this session */ }
-      out.push({ id: chat.id, title: chat.title, updatedAt: chat.updatedAt, messageCount: chat.messages.length, hasProject });
+      // R2-P2-S19-L6: carry the real createdAt (handoff reported
+      // createdAtMs = updatedAt for local rows).
+      out.push({ id: chat.id, title: chat.title, createdAt: typeof chat.createdAt === 'number' ? chat.createdAt : chat.updatedAt, updatedAt: chat.updatedAt, messageCount: chat.messages.length, hasProject });
     }
     out.sort((a, b) => b.updatedAt - a.updatedAt);
     if (ownerKey === undefined) return out;

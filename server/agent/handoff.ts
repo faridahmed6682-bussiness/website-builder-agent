@@ -28,6 +28,7 @@
 //   cloud TOOL -> local 'model' with "[<toolLabel>] " prefixed to the text
 //   (the label is dropped when absent). Local 'user' -> cloud USER and
 //   local 'model' -> cloud ASSISTANT on the way back up.
+import crypto from 'crypto';
 import fs from 'fs/promises';
 import path from 'path';
 import { chatFileStem, chatWriteLockKey, listChats, loadChat, withMemoryWriteLock } from './memory.ts';
@@ -230,17 +231,19 @@ function chatPath(sessionId: string): string {
   return path.join(CHATS_DIR, `${chatFileStem(sessionId)}.json`);
 }
 
-async function writeLocalChat(chat: StoredChat): Promise<void> {
-  // R2-P1-S16-M4: serialised on the same per-chat lock as saveChatTurn
-  // (see memory.ts) — an import landing while a turn's save is in
-  // flight used to lose one side's whole-file write.
-  return withMemoryWriteLock(chatWriteLockKey(chat.id), async () => {
-    await fs.mkdir(CHATS_DIR, { recursive: true });
-    await fs.writeFile(chatPath(chat.id), JSON.stringify(chat, null, 2), 'utf-8');
-    // MEM-L2 follow-up: the first hash-file write retires the pre-hash
-    // legacy file (see memory.ts saveChatTurn) — best-effort, never throws.
-    if (chat.id === safeSessionId(chat.id)) await fs.unlink(path.join(CHATS_DIR, `${safeSessionId(chat.id)}.json`)).catch(() => {});
-  });
+/** Write assuming the caller already holds the per-chat lock
+ * (R2-P2-S19-M6: continueInSite holds the lock across its whole
+ * load-merge-write, so the write itself must not re-take it — the
+ * lock is not re-entrant). Atomic tmp+rename (L6). */
+async function writeLocalChatLocked(chat: StoredChat): Promise<void> {
+  await fs.mkdir(CHATS_DIR, { recursive: true });
+  const file = chatPath(chat.id);
+  const tmp = `${file}.tmp-${String(process.pid)}-${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}`;
+  await fs.writeFile(tmp, JSON.stringify(chat, null, 2), 'utf-8');
+  await fs.rename(tmp, file);
+  // MEM-L2 follow-up: the first hash-file write retires the pre-hash
+  // legacy file (see memory.ts saveChatTurn) — best-effort, never throws.
+  if (chat.id === safeSessionId(chat.id)) await fs.unlink(path.join(CHATS_DIR, `${safeSessionId(chat.id)}.json`)).catch(() => {});
 }
 
 // ---------------------------------------------------------------------------
@@ -255,9 +258,9 @@ function cloudToLocalMessage(m: CloudMessage): ChatMessage {
   return { role: 'model', text: m.text || '', at: m.createdAtMs };
 }
 
-/** FNV-1a 32-bit hash, hex — stable id for a local message (local
- * messages carry no id). Deterministic per (role, text, timestamp), so a
- * re-sync upserts the same cloud document id instead of duplicating. */
+/** FNV-1a 32-bit hash, hex — the PRE-L6 derived message id. Kept so
+ * messages synced up under the old id are still recognised as synced
+ * (not duplicated) after the stronger id below landed. */
 function hashText(s: string): string {
   let h = 0x811c9dc5;
   for (let i = 0; i < s.length; i++) {
@@ -267,13 +270,39 @@ function hashText(s: string): string {
   return (h >>> 0).toString(16).padStart(8, '0');
 }
 
-function localToCloudMessage(m: ChatMessage): CloudMessage {
+function legacyLocalMessageId(m: ChatMessage): string {
+  return `site-${String(m.at)}-${hashText(`${m.role}\n${m.text}`)}`;
+}
+
+/** R2-P2-S19-L6: derived id for a local message (local messages carry
+ * no id). SHA-256 (the old 32-bit hash collided) plus an occurrence
+ * index among identical (role, text, timestamp) messages, so two
+ * legitimately identical messages in the same millisecond are two
+ * cloud documents, not one silently dropped message. Deterministic
+ * per conversation order, so a re-sync upserts the same ids. */
+function localMessageId(m: ChatMessage, occurrence = 0): string {
+  const hash = crypto.createHash('sha256').update(`${m.role}\n${m.text}`).digest('hex').slice(0, 16);
+  return `site-${String(m.at)}-${hash}${occurrence > 0 ? `-${String(occurrence)}` : ''}`;
+}
+
+function localToCloudMessage(m: ChatMessage, occurrence = 0): CloudMessage {
   return {
-    id: `site-${String(m.at)}-${hashText(`${m.role}\n${m.text}`)}`,
+    id: localMessageId(m, occurrence),
     text: m.text,
     role: m.role === 'user' ? 'USER' : 'ASSISTANT',
     createdAtMs: m.at,
   };
+}
+
+/** Occurrence index of each message among identical earlier ones. */
+function occurrenceIndexes(messages: ChatMessage[]): number[] {
+  const seen = new Map<string, number>();
+  return messages.map((m) => {
+    const key = `${String(m.at)}\n${m.role}\n${m.text}`;
+    const n = seen.get(key) ?? 0;
+    seen.set(key, n + 1);
+    return n;
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -351,15 +380,27 @@ export async function listCloudConversations(ownerKey?: string): Promise<MergedC
 
   const out: MergedConversation[] = [];
   const seen = new Set<string>();
+  // R2-P2-S19-L6: validate + dedupe cloud rows — a malformed row
+  // (null, missing id/timestamps) used to throw outside the try and
+  // 500 the route, and duplicate cloud ids listed twice. Newest
+  // updatedAtMs wins per id.
+  const cloudById = new Map<string, CloudConversation>();
   for (const c of cloud) {
+    if (!c || typeof c !== 'object' || typeof c.id !== 'string' || !c.id) continue;
+    if (typeof c.createdAtMs !== 'number' || !Number.isFinite(c.createdAtMs)) continue;
+    if (typeof c.updatedAtMs !== 'number' || !Number.isFinite(c.updatedAtMs)) continue;
+    const prev = cloudById.get(c.id);
+    if (!prev || c.updatedAtMs > prev.updatedAtMs) cloudById.set(c.id, c);
+  }
+  for (const c of cloudById.values()) {
     seen.add(c.id);
     const l = localById.get(c.id);
     out.push({
       id: c.id,
-      title: c.title || 'Untitled chat',
+      title: typeof c.title === 'string' && c.title ? c.title : 'Untitled chat',
       createdAtMs: c.createdAtMs,
       updatedAtMs: c.updatedAtMs,
-      isScheduled: c.isScheduled,
+      isScheduled: c.isScheduled === true,
       source: l ? 'both' : 'cloud',
       messageCount: l ? l.messageCount : 0,
     });
@@ -369,7 +410,8 @@ export async function listCloudConversations(ownerKey?: string): Promise<MergedC
     out.push({
       id: l.id,
       title: l.title || 'Untitled chat',
-      createdAtMs: l.updatedAt,
+      // L6: real creation time (listChats carries it now).
+      createdAtMs: l.createdAt,
       updatedAtMs: l.updatedAt,
       isScheduled: false,
       source: 'local',
@@ -394,16 +436,25 @@ export function mergeCloudMessagesIntoLocal(
   cloud: CloudMessage[],
 ): { messages: ChatMessage[]; preserved: number; dropped: number } {
   const cloudIds = new Set(cloud.map((m) => m.id));
-  const localOnly = local.filter((m) => !cloudIds.has(localToCloudMessage(m).id));
+  const occurrences = occurrenceIndexes(local);
+  // A local message is already in the cloud when either its new
+  // derived id or its pre-L6 legacy id is present there.
+  const localOnly: Array<{ msg: ChatMessage; occurrence: number }> = [];
+  local.forEach((m, i) => {
+    if (!cloudIds.has(localMessageId(m, occurrences[i])) && !cloudIds.has(legacyLocalMessageId(m))) {
+      localOnly.push({ msg: m, occurrence: occurrences[i] });
+    }
+  });
   const cloudLocal = cloud.map(cloudToLocalMessage);
   const merged = new Map<string, ChatMessage>();
   cloud.forEach((cm, i) => {
     merged.set(cm.id, cloudLocal[i]);
   });
-  for (const lm of localOnly) merged.set(localToCloudMessage(lm).id, lm);
+  for (const { msg, occurrence } of localOnly) merged.set(localMessageId(msg, occurrence), msg);
   const sorted = [...merged.values()].sort((a, b) => a.at - b.at);
   const kept = sorted.slice(-500);
-  const preserved = localOnly.filter((m) => kept.includes(m)).length;
+  const keptSet = new Set(kept);
+  const preserved = localOnly.filter(({ msg }) => keptSet.has(msg)).length;
   return { messages: kept, preserved, dropped: localOnly.length - preserved };
 }
 
@@ -446,81 +497,106 @@ export async function continueInSite(
   if (!client) throw new HandoffError(503, 'Cloud memory is not configured.');
 
   const cloudList = await client.listCloudConversations();
-  const cloud = cloudList.find((c) => c.id === cleanCloudId);
+  const cloud = cloudList.find((c) => c && c.id === cleanCloudId);
   if (!cloud) throw new HandoffError(404, 'Cloud conversation not found.');
 
-  const target = safeSessionId(targetSessionId && targetSessionId.trim() ? targetSessionId : cleanCloudId);
-  const sameId = target === safeSessionId(cleanCloudId);
+  // R2-P2-S19-M6: identity is the RAW id. Sanitising first made two
+  // distinct cloud ids that sanitise/truncate identically (`a/b` vs
+  // `a:b`, shared 80-char prefix) the same conversation — the second
+  // import merged into the first instead of 409ing. The chat filename
+  // hashes the raw id (chatFileStem), so raw ids stay distinct on
+  // disk; the stored chat.id is the raw target too.
+  const target = targetSessionId && targetSessionId.trim() ? targetSessionId.trim() : cleanCloudId;
+  const sameId = target === cleanCloudId;
 
-  const existing = await loadChat(target);
-  if (existing) {
-    // S18-H4: the target session may already belong to another pairing —
-    // importing the owner's cloud conversation over it would overwrite
-    // their chat (and hand the session id back to the caller). A
-    // legacy-owned target belongs to the owner, so an owner pairing
-    // may import over it (R3 S01 C-1).
-    const targetOwner = getSessionOwner(target);
-    if (targetOwner !== null && !ownerMatches(targetOwner, ownerKey || 'legacy')) {
-      throw new HandoffError(409, 'A local chat already uses that session id.');
-    }
-    if (sameId && existing.updatedAt >= cloud.updatedAtMs) {
-      // Local copy is newer-or-equal: keep it, do not overwrite.
+  // Fetch cloud messages BEFORE the lock (network must not block turn
+  // saves); the local read-merge-write below runs under the per-chat
+  // lock, so a turn saved in between is merged, not lost (M6).
+  let cloudMessages: CloudMessage[] = [];
+  let cloudMessagesError: unknown = null;
+  try {
+    cloudMessages = await client.getCloudMessages(cleanCloudId);
+  } catch (err: unknown) {
+    cloudMessagesError = err;
+  }
+
+  return withMemoryWriteLock(chatWriteLockKey(target), async () => {
+    const existing = await loadChat(target);
+    if (existing) {
+      // S18-H4: the target session may already belong to another
+      // pairing — importing over it would overwrite their chat. A
+      // legacy-owned target belongs to the owner, so an owner pairing
+      // may import over it (R3 S01 C-1).
+      const targetOwner = getSessionOwner(target);
+      if (targetOwner !== null && !ownerMatches(targetOwner, ownerKey || 'legacy')) {
+        throw new HandoffError(409, 'A local chat already uses that session id.');
+      }
+      if (sameId && existing.updatedAt >= cloud.updatedAtMs) {
+        return {
+          sessionId: existing.id,
+          title: existing.title,
+          messageCount: existing.messages.length,
+          localMessagesPreserved: existing.messages.length,
+          localMessagesDropped: 0,
+        };
+      }
+      if (!sameId) {
+        throw new HandoffError(409, 'A local chat already uses that session id.');
+      }
+      if (cloudMessagesError) throw new HandoffError(503, 'Cloud messages could not be loaded.');
+      // Same id and cloud is newer: merge (M82) — local-only turns survive.
+      const merged = mergeCloudMessagesIntoLocal(existing.messages, cloudMessages);
+      const mergedChat: StoredChat = {
+        id: target,
+        title: cloud.title || 'Untitled chat',
+        createdAt: cloud.createdAtMs,
+        updatedAt: cloud.updatedAtMs,
+        messages: merged.messages,
+      };
+      // Claim for the caller when unclaimed (a legacy-owned chat stays
+      // legacy-owned, which owner pairings can still open).
+      claimSession(target, ownerKey || 'legacy');
+      await writeLocalChatLocked(mergedChat);
       return {
-        sessionId: existing.id,
-        title: existing.title,
-        messageCount: existing.messages.length,
-        localMessagesPreserved: existing.messages.length,
-        localMessagesDropped: 0,
+        sessionId: mergedChat.id,
+        title: mergedChat.title,
+        messageCount: mergedChat.messages.length,
+        localMessagesPreserved: merged.preserved,
+        localMessagesDropped: merged.dropped,
       };
     }
-    if (!sameId) {
-      throw new HandoffError(409, 'A local chat already uses that session id.');
+
+    // M6 collision guard: no exact-raw chat, but a chat exists under
+    // the sanitised form — it may be a different conversation that
+    // merely sanitises the same (or a pre-fix import). Never merge
+    // into it silently; refuse so the caller picks another target.
+    if (target !== safeSessionId(target)) {
+      const sanitisedExisting = await loadChat(safeSessionId(target));
+      if (sanitisedExisting) {
+        throw new HandoffError(409, 'A local chat already uses that session id.');
+      }
     }
-    // Same id and cloud is newer: merge (M82) instead of overwriting
-    // with cloud messages only — local-only turns survive.
-    const cloudMessages = await client.getCloudMessages(cleanCloudId);
-    const merged = mergeCloudMessagesIntoLocal(existing.messages, cloudMessages);
-    const mergedChat: StoredChat = {
+
+    if (cloudMessagesError) throw new HandoffError(503, 'Cloud messages could not be loaded.');
+    const sorted = [...cloudMessages].sort((a, b) => a.createdAtMs - b.createdAtMs);
+    const kept = sorted.slice(-500);
+    const chat: StoredChat = {
       id: target,
       title: cloud.title || 'Untitled chat',
       createdAt: cloud.createdAtMs,
       updatedAt: cloud.updatedAtMs,
-      messages: merged.messages,
+      messages: kept.map(cloudToLocalMessage),
     };
-    await writeLocalChat(mergedChat);
+    claimSession(target, ownerKey || 'legacy');
+    await writeLocalChatLocked(chat);
     return {
-      sessionId: mergedChat.id,
-      title: mergedChat.title,
-      messageCount: mergedChat.messages.length,
-      localMessagesPreserved: merged.preserved,
-      localMessagesDropped: merged.dropped,
+      sessionId: chat.id,
+      title: chat.title,
+      messageCount: chat.messages.length,
+      localMessagesPreserved: 0,
+      localMessagesDropped: 0,
     };
-  }
-
-  const cloudMessages = await client.getCloudMessages(cleanCloudId);
-  const sorted = [...cloudMessages].sort((a, b) => a.createdAtMs - b.createdAtMs);
-  // Local history is capped at 500 messages (same invariant as
-  // saveChatTurn in memory.ts): keep the newest 500 on import.
-  const kept = sorted.slice(-500);
-  const chat: StoredChat = {
-    id: target,
-    title: cloud.title || 'Untitled chat',
-    createdAt: cloud.createdAtMs,
-    updatedAt: cloud.updatedAtMs,
-    messages: kept.map(cloudToLocalMessage),
-  };
-  // Claim the imported session for the caller before writing, so it is
-  // owned instead of landing as unclaimed/legacy data (same rule as
-  // syncDown's import claim, L97).
-  claimSession(target, ownerKey || 'legacy');
-  await writeLocalChat(chat);
-  return {
-    sessionId: chat.id,
-    title: chat.title,
-    messageCount: chat.messages.length,
-    localMessagesPreserved: 0,
-    localMessagesDropped: 0,
-  };
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -536,7 +612,7 @@ export async function continueInSite(
  * is newer than the local one; a message is upserted only when its derived
  * id is absent from the cloud (messages are immutable, upsert by id).
  */
-export async function syncSiteTurnToCloud(sessionId: string): Promise<SyncResult> {
+export async function syncSiteTurnToCloud(sessionId: string, ownerKey?: string): Promise<SyncResult> {
   const empty: SyncResult = {
     synced: false,
     conversationUpserted: false,
@@ -544,6 +620,11 @@ export async function syncSiteTurnToCloud(sessionId: string): Promise<SyncResult
     messagesSkipped: 0,
   };
   try {
+    // R2-P2-S19-L6: syncing pushes a local chat into the OWNER's cloud
+    // — a non-owner pairing must never trigger it.
+    if (!isOwnerCloudKey(ownerKey)) {
+      return { ...empty, error: 'Cloud sync belongs to the owner.' };
+    }
     // Pass the raw id: loadChat hashes it (the same stem saveChatTurn
     // wrote) and falls back to the pre-hash name. Sanitising first
     // would hash the sanitised id and miss the file for ids with
@@ -592,9 +673,11 @@ export async function syncSiteTurnToCloud(sessionId: string): Promise<SyncResult
     const cloudIds = new Set(cloudMessages.map((m) => m.id));
     let messagesUpserted = 0;
     let messagesSkipped = 0;
+    const occurrences = occurrenceIndexes(chat.messages);
     for (let i = 0; i < chat.messages.length; i++) {
-      const msg = localToCloudMessage(chat.messages[i]);
-      if (cloudIds.has(msg.id)) {
+      const msg = localToCloudMessage(chat.messages[i], occurrences[i]);
+      // L6: also recognise the pre-L6 derived id as already synced.
+      if (cloudIds.has(msg.id) || cloudIds.has(legacyLocalMessageId(chat.messages[i]))) {
         messagesSkipped++;
         continue;
       }

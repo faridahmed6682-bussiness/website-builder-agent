@@ -25,10 +25,11 @@ import { translateLivePage, normalizeTranslateLang, TRANSLATE_TARGET_LANGS } fro
 import { searchWeb, formatSearchResults } from './webSearch.ts';
 import { chatOnce, codingChain } from './llmClient.ts';
 import { browserVisionChain, isVisionRefusal, isLoginPage, gemmaVisionChain } from './vision.ts';
-import { loadStore, saveStoreSoon, enforceVectorStoreCap, enforceNexusStoreCaps, newId, startNexusScheduler, onReminder, onWatchHit, type VectorEntry, type WatchEntry } from './nexusStore.ts';
+import { loadStore, saveStoreSoon, enforceVectorStoreCap, enforceNexusStoreCaps, newId, startNexusScheduler, onReminder, onWatchHit, NEXUS_MAX_DESH_CACHE, type VectorEntry, type WatchEntry } from './nexusStore.ts';
+import { isSecretBasename } from './secretDenyList.ts';
 import * as googleApis from './googleApis.ts';
 import { startDeploy } from './deployService.ts';
-import { ownerKeyForPairing, getSessionOwner, ensureSessionAccess, isOwnerKey, claimSession, ownerMatches } from './sessionOwnership.ts';
+import { ownerKeyForPairing, getSessionOwner, ensureSessionAccess, isOwnerKey, claimSession, ownerMatches, releaseSessionClaim } from './sessionOwnership.ts';
 import { getCheckpointsDir, RESUME_STALENESS_MS } from './turnState.ts';
 import { recordBrowseJob, getBrowseJob } from './browseJobRegistry.ts';
 import { parseBoltActions, BoltActionRunner, normalizeBoltAction } from './boltActions.ts';
@@ -257,21 +258,38 @@ async function fetchText(url: string, timeoutMs = 20000): Promise<string> {
 export function isPathInsideDir(candidate: string, dir: string): boolean {
   const root = path.resolve(dir);
   const p = path.resolve(candidate);
-  return p === root || p.startsWith(root + path.sep);
+  if (p === root) return true;
+  // R2-P2-S19-M1: root '/' + sep is '//', which no child starts with.
+  const prefix = root.endsWith(path.sep) ? root : root + path.sep;
+  return p.startsWith(prefix);
+}
+
+/** R2-P2-S19-M3: is a store entry visible to `ownerKey`? Entries
+ * stamped with an owner key belong to that pairing; ownerless
+ * (pre-fix) entries belong to the legacy owner slot, reachable by
+ * the legacy caller and owner pairings, never a non-owner pairing. */
+function entryVisibleToOwner(entry: { ownerKey?: string }, ownerKey: string): boolean {
+  return ownerMatches(entry.ownerKey || 'legacy', ownerKey);
 }
 
 export function parseOwnerRepo(input: string): { owner: string; repo: string } {
   // R2-P1-S09 L1 + R2-P1-S19-L2 (merge-reconciled): anchored — accept
-  // exactly `owner/repo` or a github.com URL (optional scheme, optional
-  // www, optional trailing `.git` / `/`). Anything else — a look-alike
-  // host (github.com.evil.com), a non-GitHub host, extra path segments
-  // (owner/repo/tree/main), prose containing a pair — is rejected with
-  // the plain-words error instead of silently parsing the wrong pair
-  // out of the middle of the string. "." / ".." segments are rejected
-  // here instead of failing later inside git clone.
+  // exactly `owner/repo`, a github.com URL (optional scheme/www,
+  // optional trailing `.git` / `/`), or the SSH form
+  // `git@github.com:owner/repo.git` (R2-P2-S19-L1). Anything else —
+  // look-alike hosts, extra path segments, prose — is rejected.
+  // L1 also validates GitHub's name rules: owner 1-39 chars,
+  // alphanumerics/single hyphens, no leading/trailing hyphen; repo
+  // 1-100 chars of [A-Za-z0-9._-], not `.`/`..`, no `..` inside
+  // (`.github` stays legal). Unbounded names used to make importId
+  // exceed filename limits after claimSession.
   const cleaned = input.trim().replace(/\/+$/, '').replace(/\.git$/, '');
-  const m = /^(?:https?:\/\/(?:www\.)?github\.com\/|(?:www\.)?github\.com\/)?([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/i.exec(cleaned);
-  if (!m || m[1] === '.' || m[1] === '..' || m[2] === '.' || m[2] === '..') throw new Error(`Could not parse owner/repo from "${input}". Use owner/repo or a GitHub URL.`);
+  const m = /^(?:https?:\/\/(?:www\.)?github\.com\/|(?:www\.)?github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)?([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/i.exec(cleaned);
+  const ownerOk = !!m && m[1].length <= 39 && /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$/.test(m[1]) && !m[1].includes('--');
+  const repoOk = !!m && m[2].length <= 100 && m[2] !== '.' && m[2] !== '..' && !m[2].includes('..');
+  if (!m || !ownerOk || !repoOk) {
+    throw new Error(`Could not parse owner/repo from "${input}". Use owner/repo, a GitHub URL (https://github.com/owner/repo), or git@github.com:owner/repo.git.`);
+  }
   return { owner: m[1], repo: m[2] };
 }
 
@@ -353,16 +371,21 @@ const RAG_PASSAGE_CACHE_MAX_OWNERS = 8;
 const ragPassageCache = new Map<string, { at: number; passages: Passage[] }>();
 
 async function collectRagPassages(execCtx?: LiveExecCtx): Promise<Passage[]> {
-  const passages: Passage[] = [];
-  const store = await loadStore();
-  for (const g of store.goals) {
-    passages.push({ id: `goal:${g.title}`, source: 'goals', text: `${g.title} — progress ${String(g.progress)}%` });
-  }
-  // Workspace files: newest 20 by mtime, ≤200 KB, text only.
   const ragOwner = ownerKeyForPairing(execCtx?.pairingId ?? null);
+  // R2-P2-S19-M4: goal passages are built FRESH on every call and
+  // only file passages are cached — the old code pushed goals first,
+  // then returned the cached array on a hit, discarding fresh goals
+  // for 60 s. M3: only the caller's own goals are injected.
+  const store = await loadStore();
+  const goalPassages: Passage[] = store.goals
+    .filter((g) => entryVisibleToOwner(g, ragOwner))
+    .map((g) => ({ id: `goal:${g.title}`, source: 'goals', text: `${g.title} — progress ${String(g.progress)}%` }));
   const ragCacheKey = `${process.cwd()}\0${ragOwner}`;
   const ragCached = ragPassageCache.get(ragCacheKey);
-  if (ragCached && Date.now() - ragCached.at < RAG_PASSAGE_CACHE_TTL_MS) return ragCached.passages;
+  if (ragCached && Date.now() - ragCached.at < RAG_PASSAGE_CACHE_TTL_MS) {
+    return [...goalPassages, ...ragCached.passages];
+  }
+  const passages: Passage[] = [];
   const files: Array<{ abs: string; rel: string; mtime: number }> = [];
   async function walk(dir: string, rel: string) {
     let entries: Dirent[] = [];
@@ -377,6 +400,10 @@ async function collectRagPassages(execCtx?: LiveExecCtx): Promise<Passage[]> {
       if (!isNexusPathReadableByOwner(r, ragOwner)) continue;
       if (e.isDirectory()) await walk(abs, r);
       else if (e.isFile()) {
+        // R2-P2-S19-M4: secret-file guard (file_grep had it, RAG did
+        // not) — an own-project .env/key file was chunked into
+        // passages and returned by local_rag / vector_store search.
+        if (isSecretBasename(e.name)) continue;
         const ext = e.name.split('.').pop()?.toLowerCase() || '';
         if (SKIP_RAG_EXT.has(ext)) continue;
         try {
@@ -388,11 +415,13 @@ async function collectRagPassages(execCtx?: LiveExecCtx): Promise<Passage[]> {
     }
   }
   await walk(path.resolve(process.cwd(), 'projects'), 'projects');
-  for (const f of ['README.md']) {
+  // M4: README.md is a repo file — owner-only like every other repo
+  // file (it was added unconditionally for every pairing).
+  if (isOwnerKey(ragOwner)) {
     try {
-      const abs = path.resolve(process.cwd(), f);
+      const abs = path.resolve(process.cwd(), 'README.md');
       const st = await fs.stat(abs);
-      files.push({ abs, rel: f, mtime: st.mtimeMs });
+      if (st.size <= 200 * 1024) files.push({ abs, rel: 'README.md', mtime: st.mtimeMs });
     } catch { /* skip */ }
   }
   files.sort((a, b) => b.mtime - a.mtime);
@@ -413,7 +442,7 @@ async function collectRagPassages(execCtx?: LiveExecCtx): Promise<Passage[]> {
     if (oldestKey === undefined) break;
     ragPassageCache.delete(oldestKey);
   }
-  return passages;
+  return [...goalPassages, ...passages];
 }
 
 function rankRag(query: string, passages: Passage[], topK = 5): Array<{ passage: Passage; score: number; snippet: string }> {
@@ -502,11 +531,6 @@ function scoreVectorEntries(entries: VectorEntry[], queryText: string, topK = 5)
   return scored.sort((a, b) => b.score - a.score).slice(0, topK);
 }
 
-async function vectorSearch(queryText: string, topK = 5): Promise<Array<{ entry: VectorEntry; score: number }>> {
-  const store = await loadStore();
-  if (!store.vectorStore.length) return [];
-  return scoreVectorEntries(store.vectorStore, queryText, topK);
-}
 
 // ---------------------------------------------------------------------------
 // desh_api — Bangladesh helpers (port of DeshApiTools.kt).
@@ -731,13 +755,24 @@ function isDeshUnionList(v: unknown): v is DeshUnion[] {
  * is plain JSON on disk, so a stale entry could hold any shape). */
 async function deshCached<T>(key: string, ttlMs: number, fetcher: () => Promise<unknown>, validate: (v: unknown) => v is T): Promise<T | null> {
   const store = await loadStore();
-  const hit = recordGet(store.deshCache, key);
+  // R2-P2-S19-L4: keys embed user-controlled codes/slugs — bound the
+  // key length (hash-suffix when truncated, so distinct long keys do
+  // not collide) and cap the cache size on insert.
+  const cacheKey = key.length <= 200
+    ? key
+    : `${key.slice(0, 180)}:${crypto.createHash('sha256').update(key).digest('hex').slice(0, 16)}`;
+  const hit = recordGet(store.deshCache, cacheKey);
   const cached: unknown = hit?.value;
   if (hit && hit.expiresAt > Date.now() && validate(cached)) return cached;
   try {
     const raw: unknown = await fetcher();
     if (!validate(raw)) return hit && validate(cached) ? cached : null;
-    store.deshCache[key] = { value: raw, expiresAt: Date.now() + ttlMs };
+    if (!(cacheKey in store.deshCache) && Object.keys(store.deshCache).length >= NEXUS_MAX_DESH_CACHE) {
+      // Evict the earliest-expiring entry to stay under the cap.
+      const entries = Object.entries(store.deshCache).sort((a, b) => a[1].expiresAt - b[1].expiresAt);
+      store.deshCache = Object.fromEntries(entries.slice(1));
+    }
+    store.deshCache[cacheKey] = { value: raw, expiresAt: Date.now() + ttlMs };
     saveStoreSoon();
     return raw;
   } catch {
@@ -745,14 +780,32 @@ async function deshCached<T>(key: string, ttlMs: number, fetcher: () => Promise<
   }
 }
 
+/** R2-P2-S19-L4: bounded Desh API body — res.json() buffered an
+ * unbounded response into the 512 MB process. Stream with a 1 MB cap. */
+const DESH_MAX_BYTES = 1_000_000;
+
 async function deshGet(pathname: string): Promise<unknown> {
   const res = await fetch(`${DESH_API_BASE}${pathname}`, {
     headers: { 'User-Agent': 'NexusAIStudio/1.0 (Desh API tools; Node)' },
     signal: AbortSignal.timeout(20000),
   });
   if (!res.ok) throw new Error(`Desh API HTTP ${String(res.status)}`);
-  const data: unknown = await res.json();
-  return data;
+  if (!res.body) {
+    const text = await res.text();
+    if (text.length > DESH_MAX_BYTES) throw new Error('Desh API response too large');
+    return JSON.parse(text) as unknown;
+  }
+  const reader = res.body.getReader();
+  const chunks: Buffer[] = [];
+  let bytes = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    bytes += value.byteLength;
+    if (bytes > DESH_MAX_BYTES) throw new Error('Desh API response too large');
+    chunks.push(Buffer.from(value));
+  }
+  return JSON.parse(Buffer.concat(chunks).toString('utf-8')) as unknown;
 }
 
 // ---------------------------------------------------------------------------
@@ -824,6 +877,7 @@ export const nexusTools: FunctionDeclaration[] = [
     description: 'Create a GitHub issue.',
     parameters: { type: Type.OBJECT, properties: {
       owner: S('Repo owner.'), repo: S('Repo name.'), title: S('Issue title.'), body: S('Issue body.'),
+      labels: S('Comma-separated labels.'),
     }, required: ['owner', 'repo', 'title'] },
   },
   {
@@ -1259,11 +1313,58 @@ async function execGithubPush(args: ToolArgs, pairingId?: string | null): Promis
   }
 }
 
+/** R2-P1-S19-L5/M3 + R2-P2-S19-L2: shared GitHub write validation —
+ * required fields and connected state first, with the same "GitHub is
+ * not connected" message execGithubRepos uses, instead of raw 422s. */
+function missingGithubField(args: ToolArgs, fields: string[]): string | null {
+  for (const f of fields) {
+    if (!toolString(args[f]).trim()) return f;
+  }
+  return null;
+}
+
+async function githubWriteToken(pairingId?: string | null): Promise<string> {
+  return resolveGitHubToken(undefined, pairingId ?? null).catch(() => '');
+}
+
+const GITHUB_NOT_CONNECTED = 'GitHub is not connected. Connect GitHub once in the UI or set GITHUB_TOKEN.';
+
+/** Trimmed string arg with fallback — an empty-string arg must not
+ * defeat the default (L2: `base: ""` used to send an empty base). */
+function toolStringOr(args: ToolArgs, field: string, fallback: string): string {
+  const v = toolString(args[field]).trim();
+  return v || fallback;
+}
+
+/** R2-P1-S19-M3: PRs are draft by default (repo-work policy). L2:
+ * string "0"/"no"/"off" also mean not-draft, not just "false". */
+function toolDraft(args: ToolArgs): boolean {
+  const d = args.draft;
+  if (d === undefined || d === null) return true;
+  if (typeof d === 'string') return !['false', '0', 'no', 'off'].includes(d.trim().toLowerCase());
+  return Boolean(d);
+}
+
+/** L2: labels arrive as a comma-separated string (declared shape) or
+ * an array — normalise to a clean string list, or undefined. */
+function toolLabels(args: ToolArgs): string[] | undefined {
+  const raw = args.labels;
+  const list = typeof raw === 'string'
+    ? raw.split(',')
+    : Array.isArray(raw) ? raw.map((x) => toolString(x)) : [];
+  const labels = list.map((x) => x.trim()).filter(Boolean).slice(0, 20);
+  return labels.length ? labels : undefined;
+}
+
 async function execGithubCreateRepo(args: ToolArgs, pairingId?: string | null): Promise<ToolResult> {
   const name = toolString(args.name, '').trim();
-  if (!name || /[/\s]/.test(name)) return { error: 'Repository name must not contain "/" or spaces.' };
+  // L2: GitHub repo-name rules + connected state, before the API call.
+  if (!name || name.length > 100 || !/^[A-Za-z0-9._-]+$/.test(name) || name === '.' || name === '..' || name.includes('..') || name.startsWith('-') || name.endsWith('-') || name.endsWith('.git')) {
+    return { error: 'Repository name must be 1-100 characters of letters, digits, ".", "-" or "_" (no "/" or spaces).' };
+  }
   try {
-    const token = await resolveGitHubToken(undefined, pairingId ?? null);
+    const token = await githubWriteToken(pairingId);
+    if (!token) return { error: GITHUB_NOT_CONNECTED };
     const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
     const { data } = await octokit.rest.repos.createForAuthenticatedUser({
       name,
@@ -1289,7 +1390,7 @@ async function execGithubRepos(args: ToolArgs, pairingId?: string | null): Promi
       return { success: true, message: data.map((r) => `• ${r.full_name} — ${r.description || ''}`).join('\n') };
     }
     const token = await resolveGitHubToken(undefined, pairingId ?? null).catch(() => '');
-    if (!token) return { error: 'GitHub is not connected. Connect GitHub once in the UI or set GITHUB_TOKEN.' };
+    if (!token) return { error: GITHUB_NOT_CONNECTED };
     const { data } = await octokit.rest.repos.listForAuthenticatedUser({ per_page: 30, sort: 'updated' });
     if (!data.length) return { success: true, message: 'No repos yet.' };
     return { success: true, message: data.map((r) => `• ${r.full_name} — ${r.description || ''}`).join('\n') };
@@ -1299,59 +1400,39 @@ async function execGithubRepos(args: ToolArgs, pairingId?: string | null): Promi
 }
 
 async function execGithubFile(args: ToolArgs, pairingId?: string | null): Promise<ToolResult> {
+  const missing = missingGithubField(args, ['owner', 'repo', 'path']);
+  if (missing) return { error: `${missing} is required.` };
   try {
     const octokit = await githubClient(pairingId);
     const { data } = await octokit.rest.repos.getContent({
       owner: toolString(args.owner), repo: toolString(args.repo), path: toolString(args.path),
     });
     if (Array.isArray(data) || data.type !== 'file') return { error: 'That path is not a file.' };
-    const content = Buffer.from(data.content.replace(/\n/g, ''), 'base64').toString('utf-8');
-    return { success: true, message: cap(content) };
+    // L2: the contents API returns no base64 for files over 1 MB
+    // (encoding "none") — that used to read as empty/garbled success.
+    if (data.encoding !== 'base64' || (data.size > 0 && !data.content)) {
+      return { error: `That file is too large to read through the contents API (${String(data.size)} bytes; over 1 MB returns no content). Clone/import the repo instead.` };
+    }
+    const buf = Buffer.from(data.content.replace(/\n/g, ''), 'base64');
+    if (buf.includes(0)) return { error: 'That file is binary — github_file only reads text files.' };
+    return { success: true, message: cap(buf.toString('utf-8')) };
   } catch (err: unknown) {
     return { error: errStatus(err) === 404 ? 'File not found.' : errMsg(err) };
   }
 }
 
 async function execGithubIssues(args: ToolArgs, kind: 'issues' | 'prs', pairingId?: string | null): Promise<ToolResult> {
+  const missing = missingGithubField(args, ['owner', 'repo']);
+  if (missing) return { error: `${missing} is required.` };
   try {
     const octokit = await githubClient(pairingId);
-    const path = kind === 'issues' ? octokit.rest.issues.listForRepo : octokit.rest.pulls.list;
-    const { data } = await path({ owner: toolString(args.owner), repo: toolString(args.repo), state: 'open', per_page: 10 });
+    const listFn = kind === 'issues' ? octokit.rest.issues.listForRepo : octokit.rest.pulls.list;
+    const { data } = await listFn({ owner: toolString(args.owner), repo: toolString(args.repo), state: 'open', per_page: 10 });
     if (!data.length) return { success: true, message: `No open ${kind}.` };
     return { success: true, message: data.map((i) => `• #${String(i.number)} ${i.title}`).join('\n') };
   } catch (err: unknown) {
     return { error: errMsg(err) };
   }
-}
-
-/** R2-P1-S19-L5/M3: GitHub write tools used to send empty owner/repo/
- * title/head straight to GitHub (raw 422) and to build an Octokit
- * client with a token resolveGitHubToken throws for ("not connected"
- * only surfaced as a raw error). Validate the required fields and the
- * connected state first, with the same "GitHub is not connected"
- * message execGithubRepos already uses. */
-function missingGithubField(args: ToolArgs, fields: string[]): string | null {
-  for (const f of fields) {
-    if (!toolString(args[f]).trim()) return f;
-  }
-  return null;
-}
-
-async function githubWriteToken(pairingId?: string | null): Promise<string> {
-  return resolveGitHubToken(undefined, pairingId ?? null).catch(() => '');
-}
-
-const GITHUB_NOT_CONNECTED = 'GitHub is not connected. Connect GitHub once in the UI or set GITHUB_TOKEN.';
-
-/** R2-P1-S19-M3: PRs are draft by default (repo-work policy in
- * repoWorkPublish.ts: a repo-work PR is never ready for review until
- * the owner looks at it). The model passes a real boolean for the
- * boolean-typed `draft` param; a string "false" is honoured too. */
-function toolDraft(args: ToolArgs): boolean {
-  const d = args.draft;
-  if (d === undefined || d === null) return true;
-  if (typeof d === 'string') return d.trim().toLowerCase() !== 'false';
-  return Boolean(d);
 }
 
 async function execGithubCreateIssue(args: ToolArgs, pairingId?: string | null): Promise<ToolResult> {
@@ -1364,6 +1445,8 @@ async function execGithubCreateIssue(args: ToolArgs, pairingId?: string | null):
     const { data } = await octokit.rest.issues.create({
       owner: toolString(args.owner), repo: toolString(args.repo),
       title: toolString(args.title), body: args.body ? toolString(args.body) : undefined,
+      // L2: declared labels were never passed through.
+      labels: toolLabels(args),
     });
     return { success: true, message: `Issue created: #${String(data.number)} — ${data.html_url}` };
   } catch (err: unknown) {
@@ -1381,7 +1464,7 @@ async function execGithubCreatePr(args: ToolArgs, pairingId?: string | null): Pr
     const { data } = await octokit.rest.pulls.create({
       owner: toolString(args.owner), repo: toolString(args.repo),
       title: toolString(args.title), body: args.body ? toolString(args.body) : undefined,
-      head: toolString(args.head), base: toolString(args.base, 'main'),
+      head: toolString(args.head), base: toolStringOr(args, 'base', 'main'),
       draft: toolDraft(args),
     });
     return { success: true, message: `Created pull request: ${data.html_url}` };
@@ -1392,29 +1475,15 @@ async function execGithubCreatePr(args: ToolArgs, pairingId?: string | null): Pr
 
 async function execGithubPullRequest(args: ToolArgs, pairingId?: string | null): Promise<ToolResult> {
   try {
-    const action = toolString(args.action, 'list');
+    const action = toolStringOr(args, 'action', 'list');
     // R2-P1-S19-M3: any action other than "create" used to fall through
-    // to a list — a typo like "creat" silently did the wrong operation
-    // and reported success-shaped output for it.
+    // to a list — a typo like "creat" silently did the wrong operation.
     if (action !== 'create' && action !== 'list') return { error: `Unknown github_pull_request action "${action}" — use "create" or "list".` };
-    const owner = toolString(args.owner);
-    const repo = toolString(args.repo);
-    if (action === 'create') {
-      const missing = missingGithubField(args, ['owner', 'repo', 'title', 'head']);
-      if (missing) return { error: `${missing} is required.` };
-      const token = await githubWriteToken(pairingId);
-      if (!token) return { error: GITHUB_NOT_CONNECTED };
-      const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
-      const { data } = await octokit.rest.pulls.create({
-        owner, repo,
-        title: toolString(args.title), body: args.body ? toolString(args.body) : undefined,
-        head: toolString(args.head), base: toolString(args.base, 'main'),
-        draft: toolDraft(args),
-      });
-      return { success: true, message: `Created pull request: ${data.html_url}` };
-    }
+    if (action === 'create') return await execGithubCreatePr(args, pairingId);
+    const missing = missingGithubField(args, ['owner', 'repo']);
+    if (missing) return { error: `${missing} is required.` };
     const octokit = await githubClient(pairingId);
-    const { data } = await octokit.rest.pulls.list({ owner, repo, state: 'open', per_page: 10 });
+    const { data } = await octokit.rest.pulls.list({ owner: toolString(args.owner), repo: toolString(args.repo), state: 'open', per_page: 10 });
     if (!data.length) return { success: true, message: 'No open pull requests.' };
     return { success: true, message: data.map((p) => `• #${String(p.number)} ${p.title} (${p.head.ref} → ${p.base.ref})`).join('\n') };
   } catch (err: unknown) {
@@ -1423,17 +1492,24 @@ async function execGithubPullRequest(args: ToolArgs, pairingId?: string | null):
 }
 
 async function execGithubIssuesUnified(args: ToolArgs, pairingId?: string | null): Promise<ToolResult> {
-  const action = toolString(args.action, 'list');
+  const action = toolStringOr(args, 'action', 'list');
   try {
+    // L2: unknown action used to silently list (the M3 bug, sibling tool).
+    if (action !== 'create' && action !== 'comment' && action !== 'list') {
+      return { error: `Unknown github_issues action "${action}" — use "list", "create" or "comment".` };
+    }
     if (action === 'create') return await execGithubCreateIssue(args, pairingId);
     if (action === 'comment') {
-      const token = await resolveGitHubToken(undefined, pairingId ?? null);
+      const missing = missingGithubField(args, ['owner', 'repo', 'body']);
+      if (missing) return { error: `${missing} is required.` };
+      const number = Number(args.number);
+      if (!Number.isInteger(number) || number <= 0) return { error: 'number must be a positive issue number to comment on an issue.' };
+      const token = await githubWriteToken(pairingId);
+      if (!token) return { error: GITHUB_NOT_CONNECTED };
       const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
-      if (!args.number) return { error: 'number is required to comment on an issue.' };
-      if (!args.body) return { error: 'body is required for a comment.' };
       const { data } = await octokit.rest.issues.createComment({
         owner: toolString(args.owner), repo: toolString(args.repo),
-        issue_number: Number(args.number), body: toolString(args.body),
+        issue_number: number, body: toolString(args.body),
       });
       return { success: true, message: `Comment added: ${data.html_url}` };
     }
@@ -1445,14 +1521,21 @@ async function execGithubIssuesUnified(args: ToolArgs, pairingId?: string | null
 
 async function execGithubActions(args: ToolArgs, pairingId?: string | null): Promise<ToolResult> {
   try {
-    const action = toolString(args.action, 'list_runs');
+    const action = toolStringOr(args, 'action', 'list_runs');
+    // L2: unknown action used to silently list runs.
+    if (action !== 'trigger' && action !== 'list_runs') {
+      return { error: `Unknown github_actions action "${action}" — use "list_runs" or "trigger".` };
+    }
+    const missing = missingGithubField(args, ['owner', 'repo']);
+    if (missing) return { error: `${missing} is required.` };
     const owner = toolString(args.owner);
     const repo = toolString(args.repo);
     if (action === 'trigger') {
-      const workflow = toolString(args.workflow, '');
+      const workflow = toolString(args.workflow, '').trim();
       if (!workflow) return { error: 'workflow is required to trigger a run (e.g. "ci.yml").' };
-      const ref = typeof args.ref === 'string' && args.ref ? args.ref : 'main';
-      const token = await resolveGitHubToken(undefined, pairingId ?? null);
+      const ref = toolStringOr(args, 'ref', 'main');
+      const token = await githubWriteToken(pairingId);
+      if (!token) return { error: GITHUB_NOT_CONNECTED };
       const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
       await octokit.rest.actions.createWorkflowDispatch({ owner, repo, workflow_id: workflow, ref });
       return { success: true, message: `Triggered workflow ${workflow} on ${ref}. Check github_actions list_runs in a minute for the result.` };
@@ -1471,56 +1554,93 @@ async function execGithubActions(args: ToolArgs, pairingId?: string | null): Pro
 
 async function execGithubRelease(args: ToolArgs, pairingId?: string | null): Promise<ToolResult> {
   try {
-    const owner = toolString(args.owner);
-    const repo = toolString(args.repo);
-    const tag = toolString(args.tag);
+    const missing = missingGithubField(args, ['owner', 'repo', 'tag']);
+    if (missing) return { error: `${missing} is required.` };
+    const owner = toolString(args.owner).trim();
+    const repo = toolString(args.repo).trim();
+    const tag = toolString(args.tag).trim();
     // S19 F3: validate the asset BEFORE creating the release — the old
-    // order published the release/tag first, so a bad asset (outside the
-    // workspace, missing, or over the cap) left an orphan public release
-    // and a retry then failed because the tag already existed.
+    // order published the release/tag first, so a bad asset left an
+    // orphan public release and a retry failed on the existing tag.
     let assetBuf: Buffer | null = null;
     let assetName = '';
-    if (args.assetPath) {
-      const workspaceRoot = path.resolve(process.cwd());
-      const filePath = path.resolve(workspaceRoot, toolString(args.assetPath));
-      // R2-P1-S19-H1: the old check was a bare startsWith(cwd) — a
-      // sibling directory sharing the cwd prefix passed it — and
-      // path.resolve does not resolve symlinks while fs.readFile follows
-      // them, so an in-workspace symlink (github_import clones preserve
-      // symlinks) could upload an arbitrary outside file to a public
-      // release. Require the trailing separator (isPathInsideDir) AND
-      // canonicalise with realpath before reading.
+    if (args.assetPath !== undefined && args.assetPath !== null && args.assetPath !== '') {
+      // L9: a truthy non-string assetPath used to become '' and resolve
+      // to the cwd, surfacing a raw EISDIR instead of a validation error.
+      if (typeof args.assetPath !== 'string' || !args.assetPath.trim()) {
+        return { error: 'assetPath must be a workspace file path string.' };
+      }
+      // M1: canonicalise the root too — comparing realpath(file)
+      // against an unresolved cwd rejected every legitimate asset
+      // when cwd itself contained a symlink component.
+      const workspaceRoot = await fs.realpath(process.cwd()).catch(() => path.resolve(process.cwd()));
+      const filePath = path.resolve(workspaceRoot, args.assetPath);
       if (!isPathInsideDir(filePath, workspaceRoot)) return { error: 'assetPath must be inside the workspace.' };
-      let realPath = filePath;
-      try { realPath = await fs.realpath(filePath); } catch { /* missing file: fs.readFile below reports it */ }
+      let realPath: string;
+      try {
+        realPath = await fs.realpath(filePath);
+      } catch {
+        return { error: `Asset not found: ${args.assetPath}` };
+      }
       if (!isPathInsideDir(realPath, workspaceRoot)) return { error: 'assetPath must be inside the workspace.' };
-      assetBuf = await fs.readFile(realPath);
+      const rel = path.relative(workspaceRoot, realPath).replace(/\\/g, '/');
+      // R2-P2-S19-H1: "inside cwd" is not enough — the workspace root
+      // is the whole server repo, so .env, data/persona.json,
+      // data/nexus-store.json or another pairing's project could be
+      // published to a public release. Reject secret/data/.git paths
+      // outright and require the asset to be readable by the caller's
+      // owner key (own project, or repo files for the owner only).
+      if (rel === 'data' || rel.startsWith('data/') || rel === '.git' || rel.startsWith('.git/') || isSecretBasename(rel)) {
+        return { error: 'assetPath refused: secret and data files can never be published as release assets.' };
+      }
+      const callerOwner = ownerKeyForPairing(pairingId ?? null);
+      if (!isNexusPathReadableByOwner(rel, callerOwner)) {
+        return { error: 'assetPath refused: that file belongs to another browser (or is owner-only).' };
+      }
+      // L9: assetName must be a plain filename; empty means basename.
+      const rawAssetName = typeof args.assetName === 'string' ? args.assetName.trim() : '';
+      if (rawAssetName && (/[/\\]/.test(rawAssetName) || rawAssetName === '.' || rawAssetName === '..')) {
+        return { error: 'assetName must be a plain filename without "/" or "\\".' };
+      }
+      assetName = rawAssetName || path.basename(realPath);
+      // M1: open first, fstat the handle (reject directories/FIFOs,
+      // enforce the cap from stat.size) and only then read — the old
+      // readFile-then-check buffered an arbitrarily large file whole
+      // (OOM on the 512 MB host before the cap message). The fd's
+      // /proc path is re-checked against the validated realpath so a
+      // symlink swapped between realpath and open is caught (TOCTOU).
+      const handle = await fs.open(realPath, 'r');
+      try {
+        const st = await handle.stat();
+        if (!st.isFile()) return { error: 'assetPath is not a file.' };
+        if (st.size > 100 * 1024 * 1024) return { error: 'Asset is too large (100 MB cap for uploads through this tool).' };
+        try {
+          const fdPath = await fs.readlink(`/proc/self/fd/${String(handle.fd)}`);
+          if (fdPath && fdPath !== realPath && !fdPath.endsWith(' (deleted)')) {
+            return { error: 'assetPath must be inside the workspace.' };
+          }
+        } catch { /* non-Linux / no procfs: realpath check already ran */ }
+        assetBuf = await handle.readFile();
+      } finally {
+        await handle.close().catch(() => {});
+      }
       if (assetBuf.length > 100 * 1024 * 1024) return { error: 'Asset is too large (100 MB cap for uploads through this tool).' };
-      assetName = toolString(args.assetName, path.basename(filePath));
     }
     // Token resolution AFTER asset validation (rebase merge fix,
-    // 2026-12-11): resolving the token first made the H1 workspace
-    // rejection depend on GitHub connection state — once dead env
-    // tokens started being refused on 401 (private-clone fix), a
-    // sibling-prefix/symlink assetPath with no valid GitHub token
-    // reported "GitHub is not connected" instead of the workspace
-    // rejection, and the validation needed a network call to reach.
-    // Local input validation first: deterministic, network-free, and
-    // the release still requires a valid token below.
-    const token = await resolveGitHubToken(undefined, pairingId ?? null);
+    // 2026-12-11): local input validation first — deterministic and
+    // network-free — then the connected-state check (L2: friendly
+    // message, not the raw resolver throw).
+    const token = await githubWriteToken(pairingId);
+    if (!token) return { error: GITHUB_NOT_CONNECTED };
     const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
     const { data: rel } = await octokit.rest.repos.createRelease({
       owner, repo, tag_name: tag,
-      name: args.name ? toolString(args.name) : tag,
+      name: toolStringOr(args, 'name', tag),
       body: args.body ? toolString(args.body) : undefined,
     });
     let assetMsg = '';
     if (assetBuf) {
       const buf = assetBuf;
-      // Octokit's generated types declare this binary body as `string`
-      // (OpenAPI: application/octet-stream), but the endpoint needs the
-      // raw bytes and fetch accepts a Buffer as the body — the cast only
-      // bridges that typing gap; the value sent is unchanged.
       let up;
       try {
         up = await octokit.rest.repos.uploadReleaseAsset({
@@ -1530,14 +1650,18 @@ async function execGithubRelease(args: ToolArgs, pairingId?: string | null): Pro
           headers: { 'content-type': 'application/octet-stream', 'content-length': String(buf.length) },
         });
       } catch (uploadErr: unknown) {
-        // R2-P1-S19-M2 (F3 residual): a failed upload used to leave the
-        // just-published release behind, and a retry then failed on the
-        // duplicate tag. Roll the release back so a retry can succeed.
-        // The tag is left in place on purpose: deleteRelease does not
-        // remove it, a retry can reuse it, and deleting the ref could
-        // destroy a pre-existing tag the release was attached to.
-        await octokit.rest.repos.deleteRelease({ owner, repo, release_id: rel.id }).catch(() => {});
-        return { error: `Asset upload failed (${errMsg(uploadErr)}). The release was deleted so you can retry.` };
+        // R2-P1-S19-M2: roll the just-published release back so a retry
+        // can succeed. L9: report the rollback outcome honestly — the
+        // old code claimed "deleted" even when the delete failed.
+        const rolledBack = await octokit.rest.repos
+          .deleteRelease({ owner, repo, release_id: rel.id })
+          .then(() => true)
+          .catch(() => false);
+        return {
+          error: rolledBack
+            ? `Asset upload failed (${errMsg(uploadErr)}). The release was deleted so you can retry.`
+            : `Asset upload failed (${errMsg(uploadErr)}). The release could NOT be deleted automatically — delete release ${rel.html_url} manually before retrying.`,
+        };
       }
       assetMsg = ` Asset uploaded: ${up.data.browser_download_url || assetName}`;
     }
@@ -1549,10 +1673,22 @@ async function execGithubRelease(args: ToolArgs, pairingId?: string | null): Pro
 
 async function execGithubCodeSearch(args: ToolArgs, pairingId?: string | null): Promise<ToolResult> {
   try {
-    const octokit = await githubClient(pairingId);
     let q = toolString(args.query, '').trim();
     if (!q) return { error: 'query is required.' };
-    if (args.repo) q += ` repo:${toolString(args.repo)}`;
+    if (q.length > 256) return { error: 'query is too long (256 character cap).' };
+    if (args.repo) {
+      // L2: args.repo was interpolated raw into the search query, so
+      // spaces injected extra qualifiers (language:, user:, …).
+      const repoArg = toolString(args.repo).trim();
+      let parsed: { owner: string; repo: string };
+      try {
+        parsed = parseOwnerRepo(repoArg);
+      } catch {
+        return { error: 'repo must be owner/repo to limit the search to one repo.' };
+      }
+      q += ` repo:${parsed.owner}/${parsed.repo}`;
+    }
+    const octokit = await githubClient(pairingId);
     const { data } = await octokit.rest.search.code({ q, per_page: 5 });
     if (!data.items.length) return { success: true, message: 'No code matches found.' };
     return { success: true, message: data.items.map((i) => `• ${i.repository.full_name} — ${i.path}\n  ${i.html_url}`).join('\n') };
@@ -1607,7 +1743,7 @@ const IMPORT_PRUNE_MAX_COUNT = 20;
 /** M7: a clone younger than this is never count-evicted — it may be
  * downloading or being coded in right now. */
 const IMPORT_PRUNE_GRACE_MS = 60 * 60 * 1000;
-/** M7: import ids with a clone in flight in this process. */
+/** M7 + R2-P2-S19-L3: import ids with a clone in flight in this process — prune must never delete an actively-used import out from under its turn. */
 const activeImportIds = new Set<string>();
 
 /** M7: import ids a non-terminal, non-stale repo-work checkpoint will
@@ -1660,12 +1796,16 @@ export async function pruneImportedRepos(
     ...(opts.protectedImportIds ?? []),
     ...(await checkpointProtectedImportIds(now)),
   ]);
-  const imports: { name: string; mtimeMs: number }[] = [];
+  const imports: { name: string; mtimeMs: number; isSymlink: boolean }[] = [];
   for (const e of entries) {
-    if (!e.isDirectory() || !e.name.startsWith('import_')) continue;
+    // L3: symlinked import_* entries were never pruned (isDirectory()
+    // is false for a link) — include them via lstat; removing a link
+    // never touches its target.
+    if ((!e.isDirectory() && !e.isSymbolicLink()) || !e.name.startsWith('import_')) continue;
+    if (activeImportIds.has(e.name)) continue;
     try {
-      const st = await fs.stat(path.join(projectsDir, e.name));
-      imports.push({ name: e.name, mtimeMs: st.mtimeMs });
+      const st = await fs.lstat(path.join(projectsDir, e.name));
+      imports.push({ name: e.name, mtimeMs: st.mtimeMs, isSymlink: e.isSymbolicLink() });
     } catch { /* Unreadable dir: leave it alone. */ }
   }
   imports.sort((a, b) => a.mtimeMs - b.mtimeMs);
@@ -1684,9 +1824,12 @@ export async function pruneImportedRepos(
     excess -= 1;
   }
   let removed = 0;
-  for (const name of doomed) {
+  for (const imp of imports) {
+    if (!doomed.has(imp.name)) continue;
     try {
-      await fs.rm(path.join(projectsDir, name), { recursive: true, force: true });
+      // A symlink is unlinked itself, never followed into its target.
+      if (imp.isSymlink) await fs.unlink(path.join(projectsDir, imp.name));
+      else await fs.rm(path.join(projectsDir, imp.name), { recursive: true, force: true });
       removed++;
     } catch { /* Best-effort: left for the next prune. */ }
   }
@@ -1731,6 +1874,17 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
   let destDir = '';
   let importId = '';
   let destCreated = false;
+  // L3: remember whether WE claimed the import id, so a failed import
+  // releases exactly its own claim (never a pre-existing one).
+  let claimedImportId = '';
+  const releaseImportClaim = (): void => {
+    if (destDir) activeImportIds.delete(path.basename(destDir));
+    if (claimedImportId) {
+      releaseSessionClaim(claimedImportId, ownerKeyForPairing(pairingId ?? null));
+      activeImportIds.delete(claimedImportId);
+      claimedImportId = '';
+    }
+  };
   try {
     if (token) {
       tokenSource = 'stored';
@@ -1774,6 +1928,7 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
     // same identity every later file tool checks against, so the
     // requesting browser can open its own import while any other
     // pairing is still refused.
+    if (getSessionOwner(importId) === null) claimedImportId = importId;
     claimSession(importId, ownerKeyForPairing(pairingId ?? null));
     destDir = path.resolve(process.cwd(), 'projects', importId);
     await fs.mkdir(path.dirname(destDir), { recursive: true });
@@ -1883,7 +2038,7 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
       if (!cloneError) break;
       if (cloneAbortedForLimit) {
         await fs.rm(destDir, { recursive: true, force: true }).catch(() => {});
-        activeImportIds.delete(importId);
+        releaseImportClaim();
         return { error: `GitHub import refused: ${owner}/${repo} is over the 10 MB total limit during download (200 files / 200 KB each / 10 MB total). Nothing was kept.` };
       }
       if (!isAuthCloneFailure(errMsg(cloneError))) throw cloneError;
@@ -1970,7 +2125,7 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
     await walk(destDir);
     if (limitBreach) {
       await fs.rm(destDir, { recursive: true, force: true }).catch(() => {});
-      activeImportIds.delete(importId);
+      releaseImportClaim();
       return { error: `GitHub import refused: ${owner}/${repo} is ${limitBreach} (200 files / 200 KB each / 10 MB total). Nothing was kept.` };
     }
 
@@ -1984,7 +2139,7 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
       // R2-P1-S19-L1: same cleanup as the limit-breach path — a failed
       // import must not litter projects/ with a partial checkout.
       await fs.rm(destDir, { recursive: true, force: true }).catch(() => {});
-      activeImportIds.delete(importId);
+      releaseImportClaim();
       return { error: `Import into projects/${importId}/ could not be opened by this browser (ownership check failed for this pairing). The partial import was removed; ask the owner browser to retry the import.` };
     }
 
@@ -1992,6 +2147,7 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
     // successful import (best-effort; a prune failure must never fail
     // the import itself).
     activeImportIds.delete(importId);
+    claimedImportId = '';
     await pruneImportedRepos().catch(() => {});
 
     return {
@@ -2008,6 +2164,7 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
     // L5: only remove a dir THIS import created — an EEXIST collision
     // dir belongs to the other import.
     if (destDir && destCreated) await fs.rm(destDir, { recursive: true, force: true }).catch(() => {});
+    releaseImportClaim();
     // S19 F2 backstop: scrub ALL THREE tokens (raw and base64 forms)
     // out of any error text before it is returned as a tool result.
     // The stored and minted tokens differ, so each is scrubbed in turn;
@@ -2051,6 +2208,11 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
 async function execBuildPage(args: ToolArgs, execCtx?: LiveExecCtx): Promise<ToolResult> {
   const description = toolString(args.description, '').trim();
   if (!description) return { error: 'build_page needs a description.' };
+  // L8: never write into another pairing's session project dir
+  // (checked before the model call, not after it).
+  if (execCtx?.sessionId && !ensureSessionAccess(execCtx.sessionId, execCtx?.pairingId ?? null)) {
+    return { error: 'Access denied — this project belongs to another browser.' };
+  }
   try {
     const { text, model } = await chatOnce({
       system: 'You are a web designer. Output ONLY a complete single-file HTML page (inline CSS, no external files) for the request below. No markdown fences, no explanation.',
@@ -2061,7 +2223,8 @@ async function execBuildPage(args: ToolArgs, execCtx?: LiveExecCtx): Promise<Too
     });
     const html = stripCodeFences(text);
     if (!/<html/i.test(html)) return { error: `The model did not return a complete HTML page (model: ${model}). Try again with a clearer description.` };
-    const fileName = `page-${String(Date.now())}.html`;
+    // L8: random suffix — same-millisecond calls overwrote each other.
+    const fileName = `page-${String(Date.now())}-${crypto.randomBytes(4).toString('hex')}.html`;
     // R1 L12: a build_page call from a session turn writes into that
     // session's project dir (projects/<session>/), not the global
     // projects/ root — the serial path's bare writes landed alongside
@@ -2163,7 +2326,47 @@ export function findUnsafeZipEntry(entryNames: string[]): string | undefined {
   });
 }
 
+/** R2-P2-S19-M8: ZIP import bounds — entry count, total uncompressed
+ * size (zip-bomb disk fill), and symlink entries (a symlink entry
+ * followed by entries under that link extracts THROUGH it; AdmZip
+ * does not sanitise). Returns a refusal reason or undefined.
+ * Exported for the R2 tests. */
+export const ZIP_IMPORT_MAX_ENTRIES = 2000;
+export const ZIP_IMPORT_MAX_TOTAL_BYTES = 32 * 1024 * 1024;
+export function validateZipImport(
+  entries: Array<{ entryName: string; attr?: number; size?: number }>,
+): string | undefined {
+  const badName = findUnsafeZipEntry(entries.map((e) => e.entryName));
+  if (badName !== undefined) return `entry "${badName}" escapes the project directory (zip-slip)`;
+  if (entries.length > ZIP_IMPORT_MAX_ENTRIES) {
+    return `too many entries (${String(entries.length)} > ${String(ZIP_IMPORT_MAX_ENTRIES)} cap)`;
+  }
+  let total = 0;
+  for (const e of entries) {
+    // Unix file type lives in the high 16 bits of the external attrs;
+    // 0o120000 is a symlink.
+    if (typeof e.attr === 'number' && ((e.attr >>> 16) & 0o170000) === 0o120000) {
+      return `entry "${e.entryName}" is a symlink (symlink entries are refused)`;
+    }
+    total += typeof e.size === 'number' && Number.isFinite(e.size) && e.size > 0 ? e.size : 0;
+    if (total > ZIP_IMPORT_MAX_TOTAL_BYTES) {
+      return `extracted size over the ${String(ZIP_IMPORT_MAX_TOTAL_BYTES / (1024 * 1024))} MB cap (zip-bomb guard)`;
+    }
+  }
+  return undefined;
+}
+
 async function execBuildSite(args: ToolArgs, execCtx?: LiveExecCtx): Promise<ToolResult> {
+  // M8: session-ownership check FIRST (bolt_actions/deploy_site
+  // pattern) — before the worker check and the up-to-10-minute build,
+  // so a foreign session is refused immediately. Without a session
+  // the model-named project dir is claimed/checked the same way, so
+  // one pairing cannot overwrite another's shared-name project.
+  const projectNameForAccess = (toolString(args.projectName, 'nexus-site') || 'nexus-site').replace(/[^A-Za-z0-9-_]/g, '-');
+  const accessTarget = execCtx?.sessionId || projectNameForAccess;
+  if (!ensureSessionAccess(accessTarget, execCtx?.pairingId ?? null)) {
+    return { error: 'Access denied — this project belongs to another browser.' };
+  }
   if (!isWorkerConfigured()) {
     return { error: 'build_site needs the browser worker (BROWSER_WORKER_URL + BROWSER_WORKER_KEY).' };
   }
@@ -2197,6 +2400,11 @@ async function execBuildSite(args: ToolArgs, execCtx?: LiveExecCtx): Promise<Too
     try { payload = JSON.parse(job.result || ''); } catch { /* not JSON */ }
     const b64 = recordString(payload, 'base64');
     if (!b64) return { success: true, message: `Build done (${filesMatch?.[1] || '?'} files) but the ZIP download failed: ${job.error || 'no file returned'}. Download URL was: ${dlMatch[1]}` };
+    // M8: enforce the ≤8 MB worker-download bound on the payload
+    // itself (base64 inflates by 4/3) before decoding it.
+    if (b64.length > Math.ceil((8 * 1024 * 1024 * 4) / 3) + 4) {
+      return { error: 'build_site refused the downloaded ZIP: over the 8 MB download cap.' };
+    }
     const zip = new AdmZip(Buffer.from(b64, 'base64'));
     // S14-H1 (2026-12-02): the ZIP used to land in projects/<projectName>/
     // — a directory named by the model, never the requesting session — so
@@ -2209,9 +2417,13 @@ async function execBuildSite(args: ToolArgs, execCtx?: LiveExecCtx): Promise<Too
     // like ../../.env would escape the project dir on extract (zip-slip).
     // Validate every entry name first; a single bad entry refuses the
     // whole import instead of extracting the rest.
-    const badEntry = findUnsafeZipEntry(zip.getEntries().map((e) => e.entryName));
-    if (badEntry) {
-      return { error: `build_site refused the downloaded ZIP: entry "${badEntry}" escapes the project directory (zip-slip).` };
+    const zipProblem = validateZipImport(zip.getEntries().map((e) => ({
+      entryName: e.entryName,
+      attr: e.attr,
+      size: e.header.size,
+    })));
+    if (zipProblem) {
+      return { error: `build_site refused the downloaded ZIP: ${zipProblem}.` };
     }
     await fs.mkdir(destDir, { recursive: true });
     zip.extractAllTo(destDir, true);
@@ -2281,8 +2493,9 @@ async function execReadPage(args: ToolArgs): Promise<ToolResult> {
 async function execGenerateImage(args: ToolArgs): Promise<ToolResult> {
   const prompt = toolString(args.prompt, '').trim().slice(0, 300);
   if (!prompt) return { error: 'generate_image_pollinations needs a prompt.' };
-  const width = Math.min(Math.max(Number(args.width) || 512, 64), 1024);
-  const height = Math.min(Math.max(Number(args.height) || 512, 64), 1024);
+  // L8: integer dimensions only (floats were passed through).
+  const width = Math.min(Math.max(Math.trunc(Number(args.width)) || 512, 64), 1024);
+  const height = Math.min(Math.max(Math.trunc(Number(args.height)) || 512, 64), 1024);
   try {
     const url = `https://image.pollinations.ai/prompt/${encodeURIComponent(prompt)}?width=${String(width)}&height=${String(height)}&model=flux&nologo=true`;
     const res = await fetch(url, {
@@ -2290,9 +2503,35 @@ async function execGenerateImage(args: ToolArgs): Promise<ToolResult> {
       signal: AbortSignal.timeout(90000),
     });
     if (!res.ok) throw new Error(`Pollinations HTTP ${String(res.status)}`);
-    const buf = Buffer.from(await res.arrayBuffer());
+    // L8: content-type must be an image, and the body is stream-capped
+    // (arrayBuffer buffered unbounded bytes and wrote any of them as a
+    // public .png).
+    const contentType = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+    const extByType: Record<string, string> = {
+      'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif',
+    };
+    const ext = extByType[contentType];
+    if (!ext) return { error: `Pollinations returned a non-image response (${contentType || 'no content-type'}). Try a different prompt.` };
+    const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+    let buf: Buffer;
+    if (!res.body) {
+      buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length > MAX_IMAGE_BYTES) return { error: 'Pollinations returned an image over the 10 MB cap.' };
+    } else {
+      const reader = res.body.getReader();
+      const chunks: Buffer[] = [];
+      let bytes = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        bytes += value.byteLength;
+        if (bytes > MAX_IMAGE_BYTES) return { error: 'Pollinations returned an image over the 10 MB cap.' };
+        chunks.push(Buffer.from(value));
+      }
+      buf = Buffer.concat(chunks);
+    }
     if (buf.length < 1024) return { error: 'Pollinations returned an empty image. Try a different prompt.' };
-    const fileName = `image-${crypto.randomUUID()}.png`;
+    const fileName = `image-${crypto.randomUUID()}.${ext}`;
     const dir = path.resolve(process.cwd(), 'public/generated');
     await fs.mkdir(dir, { recursive: true });
     await fs.writeFile(path.join(dir, fileName), buf);
@@ -2316,12 +2555,25 @@ async function execFileGrep(args: ToolArgs, execCtx?: LiveExecCtx): Promise<Tool
   // R2 S01 H-1: never grep another pairing's project files.
   const grepOwner = ownerKeyForPairing(execCtx?.pairingId ?? null);
   const hits: string[] = [];
+  // L8: total budget — a per-file cap alone still walked/read the
+  // whole workspace on every call.
+  const grepDeadline = Date.now() + 10000;
+  let grepFilesScanned = 0;
+  let grepBytesScanned = 0;
+  let grepBudgetHit = false;
+  const grepBudgetExhausted = (): boolean => {
+    if (grepFilesScanned >= 2000 || grepBytesScanned >= 20 * 1024 * 1024 || Date.now() > grepDeadline) {
+      grepBudgetHit = true;
+      return true;
+    }
+    return false;
+  };
   async function walk(dir: string, rel: string) {
-    if (hits.length >= 20) return;
+    if (hits.length >= 20 || grepBudgetExhausted()) return;
     let entries: Dirent[] = [];
     try { entries = await fs.readdir(dir, { withFileTypes: true }); } catch { return; }
     for (const e of entries) {
-      if (hits.length >= 20) return;
+      if (hits.length >= 20 || grepBudgetExhausted()) return;
       if (e.isDirectory()) {
         const dirRel = rel ? `${rel}/${e.name}` : e.name;
         // 'projects' is a container, not content: descend through it so
@@ -2343,6 +2595,8 @@ async function execFileGrep(args: ToolArgs, execCtx?: LiveExecCtx): Promise<Tool
         try {
           const st = await fs.stat(path.join(dir, e.name));
           if (st.size > 200 * 1024) continue;
+          grepFilesScanned++;
+          grepBytesScanned += st.size;
           const content = await fs.readFile(path.join(dir, e.name), 'utf-8');
           const lines = content.split('\n');
           lines.forEach((line, i) => {
@@ -2355,8 +2609,9 @@ async function execFileGrep(args: ToolArgs, execCtx?: LiveExecCtx): Promise<Tool
     }
   }
   await walk(process.cwd(), '');
-  if (!hits.length) return { success: true, message: `No matches for "${toolString(args.query)}".` };
-  return { success: true, message: hits.join('\n') };
+  const budgetNote = grepBudgetHit ? '\n(Search stopped at its file/byte/time budget — results may be incomplete.)' : '';
+  if (!hits.length) return { success: true, message: `No matches for "${toolString(args.query)}".${budgetNote}` };
+  return { success: true, message: hits.join('\n') + budgetNote };
 }
 
 async function execLocalRag(args: ToolArgs, execCtx?: LiveExecCtx): Promise<ToolResult> {
@@ -2373,53 +2628,58 @@ async function execLocalRag(args: ToolArgs, execCtx?: LiveExecCtx): Promise<Tool
 async function execVectorStore(args: ToolArgs, execCtx?: LiveExecCtx): Promise<ToolResult> {
   const action = toolString(args.action, '').toLowerCase();
   const store = await loadStore();
+  // R2-P2-S19-M3: entries are scoped to the caller's owner key — a
+  // second pairing can no longer list/search/remove/clear the
+  // owner's vectors (execCtx was received but never used for this).
+  const owner = ownerKeyForPairing(execCtx?.pairingId ?? null);
+  const mine = store.vectorStore.filter((e) => entryVisibleToOwner(e, owner));
   if (action === 'add') {
     const id = toolString(args.id, '').trim();
     const text = toolString(args.text, '').trim();
     if (!id || !text) return { error: 'vector_store add needs id + text.' };
+    // L7: bound id/text (text is re-embedded and persisted whole).
+    if (id.length > 200) return { error: 'vector_store id is too long (200 character cap).' };
+    if (text.length > 20000) return { error: 'vector_store text is too long (20000 character cap).' };
     const embedding = hashEmbed(text);
-    const idx = store.vectorStore.findIndex((e) => e.id === id);
-    const entry: VectorEntry = { id, text, embedding, metadata: {} };
+    const idx = store.vectorStore.findIndex((e) => e.id === id && entryVisibleToOwner(e, owner));
+    const entry: VectorEntry = { id, text, embedding, metadata: {}, ownerKey: owner };
     if (idx >= 0) store.vectorStore[idx] = entry;
     else store.vectorStore.push(entry);
     // R2 MEMORY F7: enforce the 200 cap in memory at the push site.
     enforceVectorStoreCap(store);
     saveStoreSoon();
-    return { success: true, message: `Stored "${id}" (${idx >= 0 ? 'replaced' : 'new'}). Store size: ${String(store.vectorStore.length)}.` };
+    const myCount = store.vectorStore.filter((e) => entryVisibleToOwner(e, owner)).length;
+    return { success: true, message: `Stored "${id}" (${idx >= 0 ? 'replaced' : 'new'}). Store size: ${String(myCount)}.` };
   }
   if (action === 'search') {
     const query = toolString(args.query, '').trim();
     if (!query) return { error: 'vector_store search needs a query.' };
-    // S19 F5: search is a read — it must not mutate the persisted store.
-    // The old code merged every local_rag passage into store.vectorStore
-    // as rag:* entries and then capped the store at 200, evicting the
-    // user's own oldest entries and persisting the eviction. Score the
-    // passages ephemerally alongside the stored entries instead; the
-    // positional rag:* ids also went stale when the corpus changed,
-    // which the ephemeral rebuild avoids entirely.
+    // S19 F5: search is a read — score RAG passages ephemerally
+    // alongside the caller's stored entries, never mutating the store.
     const passages = await collectRagPassages(execCtx);
     const ragEntries: VectorEntry[] = passages.map((p, i) => ({
       id: `rag:${String(i)}`, text: p.text, embedding: hashEmbed(p.text), metadata: { source: p.source },
     }));
-    const candidates = [...store.vectorStore, ...ragEntries];
+    const candidates = [...mine, ...ragEntries];
     if (!candidates.length) return { success: true, message: 'Vector store is empty.' };
     const hits = scoreVectorEntries(candidates, query, Math.min(Math.max(Number(args.topK) || 5, 1), 10));
     if (!hits.length) return { success: true, message: 'No hits.' };
-    return { success: true, message: hits.map((h, i) => `${String(i + 1)}. [${h.score.toFixed(2)}] [${h.entry.metadata.source || h.entry.id}]\n   ${h.entry.text.slice(0, 300)}`).join('\n') };
+    return { success: true, message: hits.map((h, i) => `${String(i + 1)}. [${h.score.toFixed(2)}] [${h.entry.metadata?.source || h.entry.id}]\n   ${h.entry.text.slice(0, 300)}`).join('\n') };
   }
   if (action === 'list') {
-    if (!store.vectorStore.length) return { success: true, message: 'Vector store is empty.' };
-    return { success: true, message: `${String(store.vectorStore.length)} entries:\n${store.vectorStore.slice(0, 20).map((e) => `• ${e.id} — ${e.text.slice(0, 80)}`).join('\n')}` };
+    if (!mine.length) return { success: true, message: 'Vector store is empty.' };
+    return { success: true, message: `${String(mine.length)} entries:\n${mine.slice(0, 20).map((e) => `• ${e.id} — ${e.text.slice(0, 80)}`).join('\n')}` };
   }
   if (action === 'remove') {
     const id = toolString(args.id, '').trim();
-    const before = store.vectorStore.length;
-    store.vectorStore = store.vectorStore.filter((e) => e.id !== id);
+    const before = mine.length;
+    store.vectorStore = store.vectorStore.filter((e) => !(e.id === id && entryVisibleToOwner(e, owner)));
     saveStoreSoon();
-    return { success: true, message: before === store.vectorStore.length ? `No entry "${id}".` : `Removed "${id}".` };
+    const after = store.vectorStore.filter((e) => entryVisibleToOwner(e, owner)).length;
+    return { success: true, message: before === after ? `No entry "${id}".` : `Removed "${id}".` };
   }
   if (action === 'clear') {
-    store.vectorStore = [];
+    store.vectorStore = store.vectorStore.filter((e) => !entryVisibleToOwner(e, owner));
     saveStoreSoon();
     return { success: true, message: 'Vector store cleared.' };
   }
@@ -2486,6 +2746,22 @@ function execFreeTierDirectory(args: ToolArgs): ToolResult {
   return { success: true, message: `${String(results.length)} result(s)${results.length > 8 ? ' (showing 8)' : ''}:\n${shown.map((s) => `• ${s.name} — ${s.freeTierEn} ${s.needsCard ? 'A card is required.' : 'No card needed.'}\n  ${s.url}`).join('\n')}\n${note}` };
 }
 
+/** R2-P2-S19-L8: strict numeric parsing for desh_api — parseInt/
+ * parseFloat truncated decimals and trailing junk (`number 12.9`,
+ * `taka 12abc`) and negative taka/tax/zakat produced nonsense. */
+function parseDeshInteger(raw: string): number | null {
+  const t = toLatinDigits(raw).trim().replace(/,/g, '');
+  if (!/^-?\d+$/.test(t)) return null;
+  const n = Number(t);
+  return Number.isSafeInteger(n) && Math.abs(n) <= 999_999_999_999 ? n : null;
+}
+function parseDeshAmount(raw: string): number | null {
+  const t = toLatinDigits(raw).trim().replace(/,/g, '');
+  if (!/^\d+(\.\d+)?$/.test(t)) return null;
+  const n = Number(t);
+  return Number.isFinite(n) && n <= 1e12 ? n : null;
+}
+
 async function execDeshApi(args: ToolArgs): Promise<ToolResult> {
   const raw = toolString(args.command, '').trim();
   if (!raw) return { error: 'desh_api needs a command, e.g. "divisions", "districts ঢাকা", "number 1250", "tax 30000", "banks", "gold".' };
@@ -2496,7 +2772,11 @@ async function execDeshApi(args: ToolArgs): Promise<ToolResult> {
   switch (cmd) {
     case 'divisions': {
       const divs = Object.keys(districts);
-      return { success: true, message: `Divisions (8): ${divs.join(', ')}. Districts: 64, upazilas: 495, unions: 4540, banks: 61, branches: 11533.` };
+      // L8: counts computed from the bundled data, not hard-coded
+      // strings that drift (upazila/union/bank counts are not in the
+      // bundled data, so they are not claimed here).
+      const districtCount = Object.values(districts).reduce((n, list) => n + list.length, 0);
+      return { success: true, message: `Divisions (${String(divs.length)}): ${divs.join(', ')}. Districts: ${String(districtCount)}.` };
     }
     case 'districts': {
       const div = tail || raw;
@@ -2506,13 +2786,13 @@ async function execDeshApi(args: ToolArgs): Promise<ToolResult> {
       return { success: true, message: `Districts of ${div} (${String(list.length)}): ${list.join(', ')}` };
     }
     case 'number': {
-      const n = parseInt(toLatinDigits(tail), 10);
-      if (!Number.isFinite(n)) return { error: `"number" needs an integer, e.g. "number 1250".` };
+      const n = parseDeshInteger(tail);
+      if (n === null) return { error: `"number" needs an integer, e.g. "number 1250".` };
       return { success: true, message: `${String(n)} = ${banglaNumberWords(n)}` };
     }
     case 'taka': {
-      const amount = parseFloat(toLatinDigits(tail).replace(/,/g, ''));
-      if (!Number.isFinite(amount)) return { error: `"taka" needs an amount, e.g. "taka 1250.50".` };
+      const amount = parseDeshAmount(tail);
+      if (amount === null) return { error: `"taka" needs a non-negative amount, e.g. "taka 1250.50".` };
       return { success: true, message: `${formatLakhCrore(amount)} (${formatLakhCroreWords(amount)}) — ${takaInWords(amount)}` };
     }
     case 'date': {
@@ -2530,15 +2810,15 @@ async function execDeshApi(args: ToolArgs): Promise<ToolResult> {
       return { success: true, message: ok ? 'Looks like a valid Bangladeshi plate format. Format only — nothing is looked up.' : 'Not a recognised Bangladeshi plate format (e.g. "ঢাকা মেট্রো-গ ১২-৩৪৫৬").' };
     }
     case 'tax': {
-      const monthly = parseFloat(toLatinDigits(tail).replace(/,/g, ''));
-      if (!Number.isFinite(monthly)) return { error: `"tax" needs a monthly income, e.g. "tax 30000".` };
+      const monthly = parseDeshAmount(tail);
+      if (monthly === null) return { error: `"tax" needs a non-negative monthly income, e.g. "tax 30000".` };
       const annual = monthly * 12;
       const tax = incomeTax(monthly);
       return { success: true, message: `Monthly ৳${monthly.toLocaleString('en-US')} → annual ৳${annual.toLocaleString('en-US')}, estimated income tax ৳${Math.round(tax).toLocaleString('en-US')} per year (slabs 0%/5%/10%/15%/20%/25%; no exemption/rebate/minimum tax applied).` };
     }
     case 'zakat': {
-      const assets = parseFloat(toLatinDigits(tail).replace(/,/g, ''));
-      if (!Number.isFinite(assets)) return { error: `"zakat" needs an asset amount, e.g. "zakat 500000".` };
+      const assets = parseDeshAmount(tail);
+      if (assets === null) return { error: `"zakat" needs a non-negative asset amount, e.g. "zakat 500000".` };
       return { success: true, message: `Zakat at 2.5% on ৳${assets.toLocaleString('en-US')} = ৳${(assets * 0.025).toLocaleString('en-US')} (check the assets reach nisab first — 87.48 g gold or 612.36 g silver).` };
     }
     case 'bijoy': {
@@ -2578,8 +2858,8 @@ async function execDeshApi(args: ToolArgs): Promise<ToolResult> {
       // Bare text falls back to a district search, then number words.
       const list = Object.entries(districts).find(([k, v]) => v.includes(raw) || k === raw);
       if (list) return { success: true, message: `${raw} is a district of ${list[0]} division.` };
-      const n = parseInt(toLatinDigits(raw), 10);
-      if (Number.isFinite(n) && String(n) === toLatinDigits(raw).trim()) {
+      const n = parseDeshInteger(raw);
+      if (n !== null) {
         return { success: true, message: `${String(n)} = ${banglaNumberWords(n)}` };
       }
       return { error: `Unknown desh_api command "${head}". Try: divisions, districts <division>, number <n>, taka <amount>, date <yyyy-mm-dd>, nid <n>, plate <plate>, tax <monthly>, zakat <assets>, bijoy <text>, unicode <text>, banks, branches <code>, gold, unions <upazila>.` };
@@ -3541,13 +3821,26 @@ async function execGoogle(args: ToolArgs, kind: string): Promise<ToolResult> {
 }
 
 // Dhaka "now" parts via Intl (server TZ is UTC; reminders are Asia/Dhaka).
-function dhakaNow(): { date: Date; y: number; m: number; d: number; hh: number; mm: number } {
+function dhakaNow(): { date: Date; y: number; m: number; d: number; hh: number; mm: number; ss: number } {
   const parts = new Intl.DateTimeFormat('en-GB', {
     timeZone: 'Asia/Dhaka', year: 'numeric', month: '2-digit', day: '2-digit',
-    hour: '2-digit', minute: '2-digit', hour12: false,
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
   }).formatToParts(new Date());
   const get = (t: string) => Number(parts.find((p) => p.type === t)?.value || 0);
-  return { date: new Date(), y: get('year'), m: get('month'), d: get('day'), hh: get('hour') % 24, mm: get('minute') };
+  return { date: new Date(), y: get('year'), m: get('month'), d: get('day'), hh: get('hour') % 24, mm: get('minute'), ss: get('second') };
+}
+
+/** Format an instant as Dhaka wall time (L7: the success message used
+ * to print a UTC ISO string labelled "(Asia/Dhaka)"). */
+function formatDhakaTime(date: Date): string {
+  try {
+    return new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Dhaka', year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', hour12: false,
+    }).format(date);
+  } catch {
+    return date.toISOString();
+  }
 }
 
 function parseReminderInput(input: string): { dueAt: Date; message: string } | { error: string } {
@@ -3555,76 +3848,94 @@ function parseReminderInput(input: string): { dueAt: Date; message: string } | {
   const inMatch = text.match(/^in\s+(\d+)\s*(minute|minutes|hour|hours)\s*(?:::?\s*(.*))?$/i);
   if (inMatch) {
     const n = Number(inMatch[1]);
-    const ms = /hour/i.test(inMatch[2]) ? n * 3600 * 1000 : n * 60 * 1000;
-    return { dueAt: new Date(Date.now() + ms), message: (inMatch[3] || 'Reminder').trim() || 'Reminder' };
+    const isHours = /hour/i.test(inMatch[2]);
+    // L7: bound the count — `in 0 minutes` fired immediately and a
+    // huge count produced an invalid Date (toISOString RangeError).
+    const max = isHours ? 8760 : 525600; // one year
+    if (!Number.isSafeInteger(n) || n < 1 || n > max) {
+      return { error: `Reminder delay must be between 1 and ${String(max)} ${isHours ? 'hours' : 'minutes'}.` };
+    }
+    const ms = isHours ? n * 3600 * 1000 : n * 60 * 1000;
+    const message = ((inMatch[3] || 'Reminder').trim() || 'Reminder').slice(0, 500);
+    return { dueAt: new Date(Date.now() + ms), message };
   }
   const atMatch = text.match(/^at\s+(\d{1,2}):(\d{2})\s*(?:::?\s*(.*))?$/i);
   if (atMatch) {
     const hh = Number(atMatch[1]); const mm = Number(atMatch[2]);
     if (hh > 23 || mm > 59) return { error: 'Invalid time — use HH:MM (24h).' };
     const now = dhakaNow();
-    // Build the target in Dhaka wall time: compute the UTC instant that
-    // reads hh:mm in Dhaka by offsetting from the Dhaka "now" reading.
-    const nowDhakaMs = Date.UTC(now.y, now.m - 1, now.d, now.hh, now.mm);
-    let targetDhakaMs = Date.UTC(now.y, now.m - 1, now.d, hh, mm);
+    // Build the target in Dhaka wall time. L7: include seconds in
+    // "now" so `at HH:MM` fires at HH:MM:00, not up to ~60 s late.
+    const nowDhakaMs = Date.UTC(now.y, now.m - 1, now.d, now.hh, now.mm, now.ss);
+    let targetDhakaMs = Date.UTC(now.y, now.m - 1, now.d, hh, mm, 0);
     if (targetDhakaMs <= nowDhakaMs) targetDhakaMs += 24 * 3600 * 1000;
     const deltaMs = targetDhakaMs - nowDhakaMs;
-    return { dueAt: new Date(Date.now() + deltaMs), message: (atMatch[3] || 'Reminder').trim() || 'Reminder' };
+    const message = ((atMatch[3] || 'Reminder').trim() || 'Reminder').slice(0, 500);
+    return { dueAt: new Date(Date.now() + deltaMs), message };
   }
   return { error: 'Use "in 30 minutes :: message" or "at 18:30 :: message".' };
 }
 
-async function execRemind(args: ToolArgs): Promise<ToolResult> {
+async function execRemind(args: ToolArgs, execCtx?: LiveExecCtx): Promise<ToolResult> {
   const action = toolString(args.action, '').toLowerCase();
   const store = await loadStore();
+  // R2-P2-S19-M3: only the caller's own reminders.
+  const owner = ownerKeyForPairing(execCtx?.pairingId ?? null);
+  const mine = store.reminders.filter((r) => entryVisibleToOwner(r, owner));
   if (action === 'add') {
     const parsed = parseReminderInput(toolString(args.input, ''));
     if ('error' in parsed) return { error: parsed.error };
-    const entry = { id: newId('rem'), message: parsed.message, dueAt: parsed.dueAt.toISOString(), fired: false, createdAt: new Date().toISOString() };
+    const entry = { id: newId('rem'), message: parsed.message, dueAt: parsed.dueAt.toISOString(), fired: false, createdAt: new Date().toISOString(), ownerKey: owner };
     store.reminders.push(entry);
     enforceNexusStoreCaps(store); // R3 MEMORY L9: reminders capped at 200
     saveStoreSoon();
-    return { success: true, message: `Reminder set for ${parsed.dueAt.toISOString()} (Asia/Dhaka): ${parsed.message}` };
+    return { success: true, message: `Reminder set for ${formatDhakaTime(parsed.dueAt)} (Asia/Dhaka): ${parsed.message}` };
   }
   if (action === 'list') {
-    const pending = store.reminders.filter((r) => !r.fired);
+    const pending = mine.filter((r) => !r.fired);
     if (!pending.length) return { success: true, message: 'No pending reminders.' };
-    return { success: true, message: pending.map((r) => `• ${r.dueAt} — ${r.message}`).join('\n') };
+    return { success: true, message: pending.map((r) => `• ${formatDhakaTime(new Date(r.dueAt))} (Asia/Dhaka) — ${r.message}`).join('\n') };
   }
   if (action === 'due') {
-    const due = store.reminders.filter((r) => r.fired);
+    const due = mine.filter((r) => r.fired);
     if (!due.length) return { success: true, message: 'No fired reminders to surface.' };
-    return { success: true, message: due.map((r) => `• ${r.dueAt} — ${r.message}`).join('\n') };
+    return { success: true, message: due.map((r) => `• ${formatDhakaTime(new Date(r.dueAt))} (Asia/Dhaka) — ${r.message}`).join('\n') };
   }
   if (action === 'clear' || action === 'ack') {
     // R2-P1-S19-L4: fired reminders were never cleared or acknowledged,
     // so every later `remind due` re-listed every reminder that had ever
     // fired. Clear acknowledges them: the fired entries are removed.
-    const fired = store.reminders.filter((r) => r.fired);
+    // M3: only the caller's own fired reminders.
+    const fired = mine.filter((r) => r.fired);
     if (!fired.length) return { success: true, message: 'No fired reminders to clear.' };
     const firedIds = new Set(fired.map((r) => r.id));
-    store.reminders = store.reminders.filter((r) => !firedIds.has(r.id));
+    store.reminders = store.reminders.filter((r) => !(firedIds.has(r.id) && entryVisibleToOwner(r, owner)));
     saveStoreSoon();
     return { success: true, message: `Cleared ${String(fired.length)} fired reminder${fired.length === 1 ? '' : 's'}.` };
   }
   return { error: 'remind action must be add | list | due | clear.' };
 }
 
-async function execGoals(args: ToolArgs): Promise<ToolResult> {
+async function execGoals(args: ToolArgs, execCtx?: LiveExecCtx): Promise<ToolResult> {
   const action = toolString(args.action, '').toLowerCase();
   const input = toolString(args.input, '').trim();
   const store = await loadStore();
+  // R2-P2-S19-M3: only the caller's own goals.
+  const owner = ownerKeyForPairing(execCtx?.pairingId ?? null);
+  const mine = store.goals.filter((g) => entryVisibleToOwner(g, owner));
   if (action === 'list') {
-    if (!store.goals.length) return { success: true, message: 'No goals yet. Add one with: goals add :: <title>.' };
-    return { success: true, message: store.goals.map((g) => `• ${g.title} — ${String(g.progress)}%`).join('\n') };
+    if (!mine.length) return { success: true, message: 'No goals yet. Add one with: goals add :: <title>.' };
+    return { success: true, message: mine.map((g) => `• ${g.title} — ${String(g.progress)}%`).join('\n') };
   }
   if (action === 'add') {
     const title = input.replace(/^add\s*::\s*/i, '').trim();
     if (!title) return { error: 'goals add needs a title: "add :: <title>".' };
-    if (store.goals.some((g) => g.title.toLowerCase() === title.toLowerCase())) {
+    // L7: bound the title (store file / prompt bloat).
+    if (title.length > 200) return { error: 'Goal title is too long (200 character cap).' };
+    if (mine.some((g) => g.title.toLowerCase() === title.toLowerCase())) {
       return { success: true, message: `Goal "${title}" already exists.` };
     }
-    store.goals.push({ title, progress: 0, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
+    store.goals.push({ title, progress: 0, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), ownerKey: owner });
     enforceNexusStoreCaps(store); // R3 MEMORY L9: goals capped at 500
     saveStoreSoon();
     return { success: true, message: `Goal added: "${title}".` };
@@ -3632,7 +3943,7 @@ async function execGoals(args: ToolArgs): Promise<ToolResult> {
   if (action === 'progress') {
     const m = input.match(/^progress\s*::\s*(.+?)\s*::\s*(\d+)\s*%?$/i);
     if (!m) return { error: 'Use: "progress :: <title> :: <0-100>".' };
-    const goal = store.goals.find((g) => g.title.toLowerCase() === m[1].trim().toLowerCase());
+    const goal = mine.find((g) => g.title.toLowerCase() === m[1].trim().toLowerCase());
     if (!goal) return { error: `No goal named "${m[1].trim()}".` };
     goal.progress = Math.min(100, Math.max(0, Number(m[2])));
     goal.updatedAt = new Date().toISOString();
@@ -3643,10 +3954,16 @@ async function execGoals(args: ToolArgs): Promise<ToolResult> {
 }
 
 function extractPrice(text: string): number | null {
-  const m = text.match(/(?:৳|Tk|BDT|\$|price|Price|দাম)\s*:?\s*([\d,]+(?:\.\d+)?)/);
-  if (!m) return null;
-  const v = parseFloat(m[1].replace(/,/g, ''));
-  return Number.isFinite(v) ? v : null;
+  // L7: a `$` price is not taka — skip dollar amounts and keep
+  // looking for a BDT price instead of comparing dollars to a ৳ target.
+  const re = /(৳|Tk|BDT|\$|price|Price|দাম)\s*:?\s*([\d,]+(?:\.\d+)?)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    if (m[1] === '$') continue;
+    const v = parseFloat(m[2].replace(/,/g, ''));
+    if (Number.isFinite(v)) return v;
+  }
+  return null;
 }
 
 /** WatchEntry (nexusStore.ts) declares no `lastHit`, but the persisted
@@ -3681,30 +3998,56 @@ export async function checkWatchNow(watchId: string): Promise<string> {
   }
 }
 
-async function execScheduledBrowse(args: ToolArgs): Promise<ToolResult> {
+async function execScheduledBrowse(args: ToolArgs, execCtx?: LiveExecCtx): Promise<ToolResult> {
   const action = toolString(args.action, '').toLowerCase();
   const store = await loadStore();
+  // R2-P2-S19-M3: only the caller's own watches.
+  const owner = ownerKeyForPairing(execCtx?.pairingId ?? null);
+  const mine = store.watches.filter((w) => entryVisibleToOwner(w, owner));
   if (action === 'add') {
     const url = toolString(args.url, '').trim();
-    const kind: 'price' | 'offer' = (toolString(args.kind, 'offer').toLowerCase() === 'price' ? 'price' : 'offer');
     if (!url) return { error: 'scheduled_browse add needs a url.' };
-    const interval = Math.max(15, Number(args.intervalMinutes) || 60);
+    // L7: validate kind/interval/URL up front (unknown kind silently
+    // became 'offer', Infinity interval was accepted, URL unchecked
+    // until fetch).
+    const kindRaw = toolString(args.kind, 'offer').trim().toLowerCase() || 'offer';
+    if (kindRaw !== 'price' && kindRaw !== 'offer') {
+      return { error: `scheduled_browse kind must be "price" or "offer", got "${kindRaw}".` };
+    }
+    const kind: 'price' | 'offer' = kindRaw;
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(url);
+    } catch {
+      return { error: 'scheduled_browse url must be a valid http(s) URL.' };
+    }
+    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+      return { error: 'scheduled_browse url must be a valid http(s) URL.' };
+    }
+    let interval = 60;
+    if (args.intervalMinutes !== undefined && args.intervalMinutes !== null && args.intervalMinutes !== '') {
+      const rawInterval = Number(args.intervalMinutes);
+      if (!Number.isFinite(rawInterval) || rawInterval <= 0) {
+        return { error: 'intervalMinutes must be a finite number of minutes (minimum 15).' };
+      }
+      interval = Math.min(10080, Math.max(15, Math.trunc(rawInterval)));
+    }
     if (kind === 'price' && args.targetPrice === undefined) return { error: 'A price watch needs targetPrice.' };
-    // S19 F6: Number("abc") is NaN, which is not undefined, so the old
-    // code created a watch that could never fire (price <= NaN is always
-    // false) and listed it as target ≤ ৳NaN. Reject non-finite/negative.
+    // S19 F6: reject non-finite/negative targetPrice (a NaN watch can
+    // never fire and lists as target ≤ ৳NaN).
     let targetPrice: number | undefined;
     if (kind === 'price') {
       targetPrice = Number(args.targetPrice);
       if (!Number.isFinite(targetPrice) || targetPrice < 0) return { error: 'targetPrice must be a finite number ≥ 0.' };
     }
-    if (kind === 'offer' && !args.keyword) return { error: 'An offer watch needs a keyword.' };
+    const keyword = args.keyword ? toolString(args.keyword).trim().slice(0, 200) : undefined;
+    if (kind === 'offer' && !keyword) return { error: 'An offer watch needs a keyword.' };
     const watch = {
       id: newId('watch'), url, kind,
       selector: 'body',
-      keyword: args.keyword ? toolString(args.keyword) : undefined,
+      keyword,
       targetPrice,
-      intervalMinutes: interval, createdAt: new Date().toISOString(),
+      intervalMinutes: interval, createdAt: new Date().toISOString(), ownerKey: owner,
     };
     store.watches.push(watch);
     enforceNexusStoreCaps(store); // R3 MEMORY L9: watches capped at 100
@@ -3712,18 +4055,19 @@ async function execScheduledBrowse(args: ToolArgs): Promise<ToolResult> {
     return { success: true, message: `Watch added (${watch.id}): ${kind} on ${url}, every ${String(interval)} min (minimum 15).` };
   }
   if (action === 'list') {
-    if (!store.watches.length) return { success: true, message: 'No browse watches. Add one with: scheduled_browse add.' };
+    if (!mine.length) return { success: true, message: 'No browse watches. Add one with: scheduled_browse add.' };
     return {
       success: true,
-      message: store.watches.map((w) => `• ${w.id} — ${w.kind} ${w.url} (every ${String(w.intervalMinutes)} min)${w.lastValue ? ` — last: ${w.lastValue}` : ''}${(w as WatchEntryWithHit).lastHit ? ` — HIT at ${((w as WatchEntryWithHit).lastHit ?? '')}` : ''}`).join('\n'),
+      message: mine.map((w) => `• ${w.id} — ${w.kind} ${w.url} (every ${String(w.intervalMinutes)} min)${w.lastValue ? ` — last: ${w.lastValue}` : ''}${(w as WatchEntryWithHit).lastHit ? ` — HIT at ${((w as WatchEntryWithHit).lastHit ?? '')}` : ''}`).join('\n'),
     };
   }
   if (action === 'remove') {
     const id = toolString(args.id, '').trim();
-    const before = store.watches.length;
-    store.watches = store.watches.filter((w) => w.id !== id);
+    const before = mine.length;
+    store.watches = store.watches.filter((w) => !(w.id === id && entryVisibleToOwner(w, owner)));
     saveStoreSoon();
-    return { success: true, message: before === store.watches.length ? `No watch ${id}.` : `Removed watch ${id}.` };
+    const after = store.watches.filter((w) => entryVisibleToOwner(w, owner)).length;
+    return { success: true, message: before === after ? `No watch ${id}.` : `Removed watch ${id}.` };
   }
   return { error: 'scheduled_browse action must be add | list | remove.' };
 }
@@ -3813,9 +4157,9 @@ export async function executeNexusTool(
       case 'calendar_list': case 'calendar_create':
       case 'drive_list': case 'docs_create': case 'docs_read':
         return await execGoogle(args, name);
-      case 'remind': return await execRemind(args);
-      case 'goals': return await execGoals(args);
-      case 'scheduled_browse': return await execScheduledBrowse(args);
+      case 'remind': return await execRemind(args, execCtx);
+      case 'goals': return await execGoals(args, execCtx);
+      case 'scheduled_browse': return await execScheduledBrowse(args, execCtx);
       default: return { error: `Unknown Nexus tool: ${name}` };
     }
   } catch (err: unknown) {

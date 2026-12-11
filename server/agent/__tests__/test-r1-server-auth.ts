@@ -111,7 +111,7 @@ const {
   resetLiveSessionOwnersForTests,
   setLiveSessionOwnerForTests,
 } = await import('../browserWorker.ts');
-const { loadPersona, savePersona, loadPersonaWithSource } = await import('../persona.ts');
+const { loadPersona, savePersona, loadPersonaWithSource, personaFileFor } = await import('../persona.ts');
 const {
   registerPairing,
   removePairing,
@@ -259,7 +259,9 @@ await check('adopt: a popup id that is not the opener\'s child is refused', asyn
 await check('persona: B\'s save lands in its own file and never touches the owner\'s', async () => {
   const savedB = await savePersona({ assistantName: 'B-Bot' }, PAIRING_B);
   assert.strictEqual(savedB.assistantName, 'B-Bot');
-  const rawB = await fs.readFile(path.join(TMP_DIR, 'data', `persona-${PAIRING_B}.json`), 'utf-8');
+  // R2-P2-S19-L5: the per-pairing filename carries a hash of the raw
+  // owner key — resolve it through personaFileFor, not a hard-coded name.
+  const rawB = await fs.readFile(personaFileFor(PAIRING_B), 'utf-8');
   assert.ok(rawB.includes('B-Bot'), 'B persona must live in its own file');
   const ownerSnapshot = await loadPersona('legacy');
   assert.strictEqual(ownerSnapshot.assistantName, 'Nexus', 'the owner persona must be untouched by B\'s save');

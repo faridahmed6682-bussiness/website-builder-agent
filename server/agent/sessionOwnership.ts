@@ -601,6 +601,26 @@ export function claimSession(sessionId: string, ownerKey: string): void {
   if (pruneSessionOwners(undefined, id) === 0) saveOwners();
 }
 
+/** R2-P2-S19-L3: release a claim this caller made (github_import
+ * claimed its import id before cloning; a failed import left an
+ * orphan claim pointing at a deleted checkout). Only the recorded
+ * owner can release its own claim — never another pairing's. */
+export function releaseSessionClaim(sessionId: string, ownerKey: string): void {
+  const id = safeSessionId(sessionId);
+  try {
+    const owners = loadOwners();
+    if (!Object.prototype.hasOwnProperty.call(owners, id)) return;
+    if (owners[id].owner !== ownerKey) return;
+    // Rebuild instead of `delete` (no-dynamic-delete lint).
+    const kept: Record<string, OwnerRecord> = {};
+    for (const key of Object.keys(owners)) {
+      if (key !== id) kept[key] = owners[key];
+    }
+    ownersCache = kept;
+    saveOwners();
+  } catch { /* registry failure: leave the claim for prune */ }
+}
+
 /**
  * True when the caller may use this session: the session is unclaimed
  * (it is claimed for the caller), or the caller is its owner — an
