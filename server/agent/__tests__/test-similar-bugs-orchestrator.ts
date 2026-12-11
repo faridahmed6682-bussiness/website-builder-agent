@@ -295,35 +295,35 @@ await check('L2 shellWrittenChars: no session counts 0 even with a same-named re
 });
 
 // ---------------------------------------------------------------------------
-// M8: aislop skip guard
+// M8/R2-P3-S12-C1: aislop gate disabled (session config execution) — always clean skip
 // ---------------------------------------------------------------------------
-await check('M8 runAislopGate: static project (no package.json, no JS/TS) skips before the binary check', async () => {
+await check('R2-P3-S12-C1 runAislopGate: static project skips (gate disabled)', async () => {
   const dir = path.join(tmpDir, 'static-only');
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, 'index.html'), '<html>static</html>', 'utf-8');
   const res = await runAislopGate(dir, { binPath: '/nonexistent/aislop-bin' });
   assert.strictEqual(res.ran, false);
   assert.strictEqual(res.skipped, true);
-  assert.ok(res.skippedReason?.includes('no scoreable'), `guard must fire, got: ${res.skippedReason}`);
+  assert.ok(res.skippedReason?.includes('R2-P3-S12-C1'), `disabled reason must fire, got: ${res.skippedReason}`);
 });
 
-await check('M8 runAislopGate: a JS file passes the guard (binary check fires instead)', async () => {
+await check('R2-P3-S12-C1 runAislopGate: a JS file still skips (gate disabled, no spawn)', async () => {
   const dir = path.join(tmpDir, 'with-js');
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, 'app.js'), 'console.log(1);', 'utf-8');
   const res = await runAislopGate(dir, { binPath: '/nonexistent/aislop-bin' });
   assert.strictEqual(res.ran, false);
   assert.strictEqual(res.skipped, true);
-  assert.ok(res.skippedReason?.includes('aislop binary unavailable'), `guard must pass, got: ${res.skippedReason}`);
+  assert.ok(res.skippedReason?.includes('R2-P3-S12-C1'), `disabled reason must fire, got: ${res.skippedReason}`);
 });
 
-await check('M8 runAislopGate: package.json alone passes the guard', async () => {
+await check('R2-P3-S12-C1 runAislopGate: package.json alone still skips (gate disabled)', async () => {
   const dir = path.join(tmpDir, 'with-pkg');
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, 'package.json'), '{"name":"x"}', 'utf-8');
   fs.writeFileSync(path.join(dir, 'index.html'), '<html>static</html>', 'utf-8');
   const res = await runAislopGate(dir, { binPath: '/nonexistent/aislop-bin' });
-  assert.ok(res.skippedReason?.includes('aislop binary unavailable'), `guard must pass, got: ${res.skippedReason}`);
+  assert.ok(res.skippedReason?.includes('R2-P3-S12-C1'), `disabled reason must fire, got: ${res.skippedReason}`);
 });
 
 await check('M8 hasScoreableJsTsFiles: static dir false, JS/TS dir true', async () => {

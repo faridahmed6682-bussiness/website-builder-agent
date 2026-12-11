@@ -1078,10 +1078,13 @@ await check('VER-L6: vitest/jest extra args kept; build --watch is an honest noR
   assert.match((b as { message: string }).message, /--watch mode, which never exits/, 'message must name the --watch problem');
 });
 
-await check('VER-L8: verify gates run children with the scrubbed env', async () => {
+await check('VER-L8/R2-P3-S12-C1: verify gates spawn no children at all', async () => {
   const src = await fsp.readFile(path.join(REPO_ROOT, 'server', 'agent', 'verifyGates.ts'), 'utf-8');
-  const uses = src.split('scrubbedChildEnv()').length - 1;
-  assert.ok(uses >= 2, `verifyGates must use scrubbedChildEnv at both gate sites, got ${uses} uses`);
+  // R2-P3-S12-C1: knip/aislop execute session-authored config code, so
+  // the gates are disabled clean skips — no subprocess, hence no child
+  // env to scrub. Pin the absence of every spawn surface.
+  assert.ok(!src.includes('child_process'), 'verifyGates must not import child_process');
+  assert.ok(!src.includes('execFile'), 'verifyGates must not execFile any gate binary');
   assert.ok(!src.includes('env: { ...process.env, NO_COLOR'), 'no gate may spread raw process.env into a child');
   // The helper itself strips key-shaped vars.
   process.env.GEMINI_API_KEYS = 'sk-secret-should-not-leak';

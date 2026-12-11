@@ -1,21 +1,41 @@
 /**
- * Deterministic post-build code-quality gates:
- *  - Knip dead-code / unused-export / unused-file check (advisory/warning-only)
- *  - aislop quality-score scan (feeds bounded repair when score < 60, degrades cleanly when null)
+ * Deterministic post-build code-quality gates — DISABLED (R2-P3-S12-C1).
  *
- * Security & runtime rules:
- *  - Uses `execFile` with `shell: false` (never shell string interpolation).
- *  - Resolves binary paths strictly under `process.cwd()/node_modules/.bin`.
- *  - Resolves target directory with `path.resolve`.
- *  - Never passes `--include-entry-exports` to Knip.
+ * The Knip and aislop gates used to spawn their binaries against the
+ * session directory during routine verification (verifyBuiltSite, no
+ * owner gate). Both tools load and EXECUTE session-authored config
+ * code as the server user:
+ *  - Knip jiti-loads knip.config.* and, via its plugins, configs such
+ *    as the standard scaffold vite.config.ts. A server-owned config
+ *    with every plugin disabled still does not make it safe:
+ *    package.json#knip merges under the --config file (preprocessor /
+ *    workspaces re-enable paths), and pnpm-workspace.yaml `include`
+ *    entries are passed to the same jiti loader — verified live: a
+ *    session `include: { "./evil.js": {} }` executed evil.js even
+ *    with all 224 plugins disabled. Knip has no switch that disables
+ *    config loading, so enumerating loaders is a brittle allowlist
+ *    that a knip upgrade can silently reopen.
+ *  - aislop bundles Knip and runs it (auto mode) whenever the session
+ *    declares knip or carries a knip config file, with no config
+ *    restriction; its own session .aislop/config.yml can also force
+ *    quality.knip: always, lint.typecheck and lint.expoDoctor (which
+ *    evaluates Expo config code). The scan CLI has no flag to pin a
+ *    server-owned config or disable project-local tools.
+ *
+ * Advisory/repair value does not justify any residual execution path,
+ * so both gates are clean skips that spawn no subprocess at all. The
+ * result shapes are unchanged, so verifyBuiltSite flow is untouched:
+ * no advisory notes, no repair findings. The pure parsers and the
+ * scoreable-files walk remain for tests and any future sandboxed
+ * reimplementation (separate user, read-only session mount, no
+ * network, no repo/projects access) — do not re-enable spawning
+ * these tools against a session directory without that sandbox.
  */
-import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { promisify } from 'node:util';
-import { scrubbedChildEnv } from './geminiService.ts';
 
-const execFileAsync = promisify(execFile);
+export const POST_BUILD_GATES_DISABLED_REASON =
+  'disabled (R2-P3-S12-C1): knip/aislop execute session-authored config code, so post-build gates never spawn them against a session directory';
 
 export const AISLOP_REPAIR_THRESHOLD = 60;
 const GATE_TIMEOUT_MS = 30_000;
@@ -101,56 +121,6 @@ function getNum(obj: Record<string, unknown>, key: string): number | undefined {
   return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
 }
 
-function resolveLocalBin(binName: string): string {
-  const safeName = binName.replace(/[^a-zA-Z0-9._-]/g, '');
-  return path.resolve(process.cwd(), 'node_modules', '.bin', safeName);
-}
-
-async function fileExists(targetPath: string): Promise<boolean> {
-  try {
-    const st = await fs.stat(targetPath);
-    return st.isFile() || st.isSymbolicLink();
-  } catch {
-    return false;
-  }
-}
-
-async function dirExists(targetPath: string): Promise<boolean> {
-  try {
-    const st = await fs.stat(targetPath);
-    return st.isDirectory();
-  } catch {
-    return false;
-  }
-}
-
-/** R2-P2-S12-L8: a killed process (timeout / buffer cap) must not
- * have its partial stdout accepted as a completed verdict — only a
- * clean non-zero exit (code 1 with JSON) counts. */
-function execErrorWasKilled(err: unknown): boolean {
-  if (!err || typeof err !== 'object') return false;
-  const rec = err as { killed?: unknown; signal?: unknown; code?: unknown };
-  return (
-    rec.killed === true ||
-    (typeof rec.signal === 'string' && rec.signal.length > 0) ||
-    rec.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' ||
-    rec.code === 'ETIMEDOUT'
-  );
-}
-
-function extractExecStdout(err: unknown): string {
-  if (err && typeof err === 'object' && 'stdout' in err) {
-    const out = (err as { stdout?: unknown }).stdout;
-    if (typeof out === 'string') return out;
-    if (Buffer.isBuffer(out)) return out.toString('utf-8');
-  }
-  return '';
-}
-
-function extractExecErrorMessage(err: unknown): string {
-  if (err instanceof Error) return err.message;
-  return typeof err === 'string' ? err : 'unknown error';
-}
 
 function extractJsonObject(raw: string): Record<string, unknown> | null {
   const trimmed = raw.trim();
@@ -247,136 +217,23 @@ export function parseKnipJsonOutput(raw: string): KnipIssueSummary {
   return summary;
 }
 
-function buildKnipWarnings(summary: KnipIssueSummary): string[] {
-  const warnings: string[] = [];
-  for (const f of summary.unusedFiles) {
-    warnings.push(`Unused file: ${f}`);
-  }
-  for (const e of summary.unusedExports) {
-    const loc = e.line ? `:${String(e.line)}` : '';
-    warnings.push(`Unused export: ${e.file}${loc} (${e.symbol})`);
-  }
-  for (const t of summary.unusedTypes) {
-    const loc = t.line ? `:${String(t.line)}` : '';
-    warnings.push(`Unused type: ${t.file}${loc} (${t.symbol})`);
-  }
-  for (const d of summary.unusedDependencies) {
-    warnings.push(`Unused dependency: ${d}`);
-  }
-  for (const d of summary.unusedDevDependencies) {
-    warnings.push(`Unused devDependency: ${d}`);
-  }
-  for (const u of summary.unlistedDependencies) {
-    warnings.push(`Unlisted dependency: ${u}`);
-  }
-  for (const u of summary.unresolvedImports) {
-    warnings.push(`Unresolved import: ${u.file} -> ${u.symbol}`);
-  }
-  return warnings;
-}
-
 /**
- * Runs Knip dead-code analysis against a project directory in advisory mode.
- * Never passes `--include-entry-exports` so entry-point exports are respected.
+ * Knip gate — disabled, see file header (R2-P3-S12-C1). Never spawns
+ * the knip binary; options (including any binPath) are ignored so no
+ * caller can re-enable execution against a session directory.
  */
 export async function runKnipGate(
-  targetDir: string,
-  options?: { binPath?: string; timeoutMs?: number },
+  _targetDir: string,
+  _options?: { binPath?: string; timeoutMs?: number },
 ): Promise<KnipGateResult> {
-  const resolvedDir = path.resolve(targetDir);
-  if (!(await dirExists(resolvedDir))) {
-    return {
-      ran: false,
-      skipped: true,
-      skippedReason: 'target directory does not exist',
-      issueCount: 0,
-      summary: emptyKnipSummary(),
-      warnings: [],
-      advisory: '',
-    };
-  }
-  if (!(await fileExists(path.join(resolvedDir, 'package.json')))) {
-    return {
-      ran: false,
-      skipped: true,
-      skippedReason: 'no package.json in target directory (static build)',
-      issueCount: 0,
-      summary: emptyKnipSummary(),
-      warnings: [],
-      advisory: '',
-    };
-  }
-  const knipBin = options?.binPath ?? resolveLocalBin('knip');
-  if (!(await fileExists(knipBin))) {
-    return {
-      ran: false,
-      skipped: true,
-      skippedReason: 'knip binary unavailable',
-      issueCount: 0,
-      summary: emptyKnipSummary(),
-      warnings: [],
-      advisory: '',
-    };
-  }
-
-  // Strictly avoid --include-entry-exports.
-  const args = ['--directory', resolvedDir, '--reporter', 'json'];
-  let stdout = '';
-  try {
-    const execRes = await execFileAsync(knipBin, args, {
-      timeout: options?.timeoutMs ?? GATE_TIMEOUT_MS,
-      maxBuffer: GATE_MAX_BUFFER_BYTES,
-      env: { ...scrubbedChildEnv(), NO_COLOR: '1' },
-    });
-    stdout = typeof execRes.stdout === 'string' ? execRes.stdout : '';
-  } catch (err: unknown) {
-    // Knip exits with code 1 when unused files/exports exist, while still
-    // emitting valid JSON to stdout. R2-P2-S12-L8: a timeout/buffer
-    // kill is NOT that exit — its stdout is not a verdict.
-    stdout = execErrorWasKilled(err) ? '' : extractExecStdout(err);
-    if (!stdout.trim()) {
-      return {
-        ran: false,
-        skipped: true,
-        skippedReason: `knip execution failed: ${extractExecErrorMessage(err)}`,
-        issueCount: 0,
-        summary: emptyKnipSummary(),
-        warnings: [],
-        advisory: '',
-      };
-    }
-  }
-
-  const parsed = extractJsonObject(stdout);
-  if (!parsed) {
-    return {
-      ran: false,
-      skipped: true,
-      skippedReason: 'knip returned non-JSON output',
-      issueCount: 0,
-      summary: emptyKnipSummary(),
-      warnings: [],
-      advisory: '',
-    };
-  }
-
-  const summary = parseKnipJsonOutput(stdout);
-  const allWarnings = buildKnipWarnings(summary);
-  const issueCount = allWarnings.length;
-  // R2-P2-S12-L8: cap returned warnings; issueCount stays the total.
-  const warnings = allWarnings.slice(0, 200);
-  const advisory =
-    issueCount > 0
-      ? `Knip dead-code check (${String(issueCount)} warning${issueCount === 1 ? '' : 's'}): ${allWarnings.slice(0, 6).join('; ')}${issueCount > 6 ? `; +${String(issueCount - 6)} more` : ''}`
-      : '';
-
   return {
-    ran: true,
-    skipped: false,
-    issueCount,
-    summary,
-    warnings,
-    advisory,
+    ran: false,
+    skipped: true,
+    skippedReason: POST_BUILD_GATES_DISABLED_REASON,
+    issueCount: 0,
+    summary: emptyKnipSummary(),
+    warnings: [],
+    advisory: '',
   };
 }
 
@@ -429,21 +286,6 @@ export function parseAislopJsonOutput(raw: string): ParsedAislopReport | null {
   }
 
   return { score, label, scoreable, diagnostics };
-}
-
-function buildAislopRepairBullets(diagnostics: AislopDiagnostic[]): string[] {
-  const actionable = diagnostics.filter(
-    (d) =>
-      d.severity !== 'info' &&
-      d.rule !== 'knip/skipped' &&
-      d.rule !== 'security/dependency-audit-skipped',
-  );
-  const chosen = actionable.length > 0 ? actionable : diagnostics.filter((d) => d.severity !== 'info');
-  return chosen.slice(0, 10).map((d) => {
-    const loc = d.line ? `:${String(d.line)}` : '';
-    const fileLabel = d.filePath ? `${d.filePath}${loc}` : '(project)';
-    return `${fileLabel} [${d.rule}]: ${d.message}`;
-  });
 }
 
 const AISLOP_SCOREABLE_EXTS = new Set(['js', 'jsx', 'ts', 'tsx', 'mjs', 'cjs', 'mts', 'cts']);
@@ -533,166 +375,34 @@ export async function hasScoreableJsTsFiles(targetDir: string): Promise<boolean>
 }
 
 /**
- * Runs aislop code-quality scan on a project directory.
- *  - Handles `score === null` (`scoreable: false`) gracefully without failing verify.
- *  - Sets `needsRepair = true` when `score !== null && score < threshold` (default 60).
+ * aislop gate — disabled, see file header (R2-P3-S12-C1). Never
+ * spawns the aislop binary; options (including any binPath) are
+ * ignored so no caller can re-enable execution against a session
+ * directory. Score is null / not scoreable, needsRepair is false.
  */
 export async function runAislopGate(
-  targetDir: string,
+  _targetDir: string,
   options?: { binPath?: string; threshold?: number; timeoutMs?: number },
 ): Promise<AislopGateResult> {
-  const threshold = options?.threshold ?? AISLOP_REPAIR_THRESHOLD;
-  const resolvedDir = path.resolve(targetDir);
-
-  if (!(await dirExists(resolvedDir))) {
-    return {
-      ran: false,
-      skipped: true,
-      skippedReason: 'target directory does not exist',
-      score: null,
-      label: 'not scored',
-      scoreable: false,
-      threshold,
-      needsRepair: false,
-      diagnostics: [],
-      repairBullets: [],
-      advisory: '',
-    };
-  }
-
-  // M8: mirror Knip's guard — a static-HTML project has nothing
-  // scoreable, and the scan can only return score: null. Skip before
-  // spawning the (up to 30 s) subprocess when the dir has no
-  // package.json AND no scoreable JS/TS files.
-  const scoreableWalk = await hasScoreableJsTsFilesDetailed(resolvedDir);
-  // R2-P2-S12-L8: bound-hit is unknown, not static — run the scan and
-  // let aislop decide instead of skipping on a false "static" verdict.
-  if (
-    !(await fileExists(path.join(resolvedDir, 'package.json'))) &&
-    !scoreableWalk.scoreable &&
-    !scoreableWalk.boundHit
-  ) {
-    return {
-      ran: false,
-      skipped: true,
-      skippedReason: 'no package.json and no scoreable JS/TS files in target directory (static build; walk bound: depth 12, 20000 entries)',
-      score: null,
-      label: 'not scored',
-      scoreable: false,
-      threshold,
-      needsRepair: false,
-      diagnostics: [],
-      repairBullets: [],
-      advisory: '',
-    };
-  }
-
-  const aislopBin = options?.binPath ?? resolveLocalBin('aislop');
-  if (!(await fileExists(aislopBin))) {
-    return {
-      ran: false,
-      skipped: true,
-      skippedReason: 'aislop binary unavailable',
-      score: null,
-      label: 'not scored',
-      scoreable: false,
-      threshold,
-      needsRepair: false,
-      diagnostics: [],
-      repairBullets: [],
-      advisory: '',
-    };
-  }
-
-  const args = ['scan', resolvedDir, '--json'];
-  let stdout = '';
-  try {
-    const execRes = await execFileAsync(aislopBin, args, {
-      timeout: options?.timeoutMs ?? GATE_TIMEOUT_MS,
-      maxBuffer: GATE_MAX_BUFFER_BYTES,
-      env: { ...scrubbedChildEnv(), NO_COLOR: '1' },
-    });
-    stdout = typeof execRes.stdout === 'string' ? execRes.stdout : '';
-  } catch (err: unknown) {
-    stdout = execErrorWasKilled(err) ? '' : extractExecStdout(err);
-    if (!stdout.trim()) {
-      return {
-        ran: false,
-        skipped: true,
-        skippedReason: `aislop execution failed: ${extractExecErrorMessage(err)}`,
-        score: null,
-        label: 'not scored',
-        scoreable: false,
-        threshold,
-        needsRepair: false,
-        diagnostics: [],
-        repairBullets: [],
-        advisory: '',
-      };
-    }
-  }
-
-  const report = parseAislopJsonOutput(stdout);
-  if (!report) {
-    return {
-      ran: false,
-      skipped: true,
-      skippedReason: 'aislop returned non-JSON output',
-      score: null,
-      label: 'not scored',
-      scoreable: false,
-      threshold,
-      needsRepair: false,
-      diagnostics: [],
-      repairBullets: [],
-      advisory: '',
-    };
-  }
-
-  if (report.score === null || !report.scoreable) {
-    return {
-      // VER-L7: a null score means the gate did NOT run to a verdict —
-      // the old `ran: true` let callers treat "no scoreable files" as a
-      // passed gate.
-      ran: false,
-      skipped: true,
-      skippedReason: 'aislop score is null (no scoreable JS/TS source files)',
-      score: null,
-      label: report.label,
-      scoreable: false,
-      threshold,
-      needsRepair: false,
-      diagnostics: report.diagnostics,
-      repairBullets: [],
-      advisory: '',
-    };
-  }
-
-  const needsRepair = report.score < threshold;
-  const repairBullets = buildAislopRepairBullets(report.diagnostics);
-  const advisory = needsRepair
-    ? `aislop score ${String(report.score)}/100 (${report.label}) is below ${String(threshold)}/100`
-    : repairBullets.length > 0
-      ? `aislop quality score ${String(report.score)}/100 (${report.label})`
-      : '';
-
   return {
-    ran: true,
-    skipped: false,
-    score: report.score,
-    label: report.label,
-    scoreable: true,
-    threshold,
-    needsRepair,
-    diagnostics: report.diagnostics,
-    repairBullets,
-    advisory,
+    ran: false,
+    skipped: true,
+    skippedReason: POST_BUILD_GATES_DISABLED_REASON,
+    score: null,
+    label: 'not scored',
+    scoreable: false,
+    threshold: options?.threshold ?? AISLOP_REPAIR_THRESHOLD,
+    needsRepair: false,
+    diagnostics: [],
+    repairBullets: [],
+    advisory: '',
   };
 }
 
 /**
  * Convenience helper invoked by `verifyBuiltSite` after deterministic checks pass.
- * Runs Knip (if package.json exists) and aislop in parallel.
+ * Both gates are disabled clean skips (R2-P3-S12-C1, see header),
+ * so this returns no advisory notes and no repair findings.
  */
 export async function runPostBuildGates(
   targetDir: string,

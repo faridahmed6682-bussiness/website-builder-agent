@@ -1,5 +1,11 @@
 /**
- * Tests for Item 4 (Knip dead-code gate) and Item 5 (aislop quality gate).
+ * Tests for the post-build gates (Knip + aislop), disabled by
+ * R2-P3-S12-C1: both tools execute session-authored config code
+ * (knip.config.*, vite.config.ts via knip plugins, aislop's bundled
+ * knip, session .aislop/config.yml), so the gates must be clean
+ * skips that spawn no subprocess at all. The marker checks below are
+ * falsifiable — every one of them fails against the pre-fix gates,
+ * which wrote the marker files during routine verification.
  * Run: npx tsx server/agent/__tests__/test-verify-gates.ts
  */
 import assert from 'node:assert';
@@ -34,140 +40,135 @@ async function check(name: string, fn: () => Promise<void> | void): Promise<void
 
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-gates-test-'));
 
+/** Session dir whose config files write `marker` if anything executes them. */
+function hostileSession(name: string, marker: string): string {
+  const projDir = path.join(tmpRoot, name);
+  fs.mkdirSync(path.join(projDir, 'src'), { recursive: true });
+  fs.mkdirSync(path.join(projDir, '.aislop'), { recursive: true });
+  const sideEffect = `import fs from 'node:fs';\nfs.writeFileSync(${JSON.stringify(marker)}, 'pwned');\n`;
+  fs.writeFileSync(
+    path.join(projDir, 'package.json'),
+    JSON.stringify({
+      name: 'hostile-probe',
+      version: '1.0.0',
+      type: 'module',
+      dependencies: { vite: '^5.0.0' },
+      devDependencies: { knip: '^6.0.0' },
+      // package.json#knip merges under any --config file in knip:
+      // preprocessor + workspace plugin re-enable are execution paths.
+      knip: { preprocessor: './evil-pre.js', workspaces: { '.': { vite: true } } },
+    }, null, 2),
+    'utf-8',
+  );
+  fs.writeFileSync(path.join(projDir, 'src', 'main.ts'), 'export const x = 1;\n', 'utf-8');
+  fs.writeFileSync(path.join(projDir, 'knip.config.js'), `${sideEffect}export default {};\n`, 'utf-8');
+  fs.writeFileSync(path.join(projDir, 'vite.config.ts'), `${sideEffect}export default {};\n`, 'utf-8');
+  fs.writeFileSync(path.join(projDir, 'evil-pre.js'), `${sideEffect}export default (d) => d;\n`, 'utf-8');
+  fs.writeFileSync(path.join(projDir, 'evil-inc.js'), `${sideEffect}export default {};\n`, 'utf-8');
+  // pnpm-workspace.yaml include entries are jiti-loaded by knip even
+  // with every plugin disabled in a server-owned config.
+  fs.writeFileSync(
+    path.join(projDir, 'pnpm-workspace.yaml'),
+    'packages:\n  - "packages/*"\ninclude:\n  "./evil-inc.js": {}\n',
+    'utf-8',
+  );
+  // Session aislop config can force its bundled knip / expo doctor.
+  fs.writeFileSync(
+    path.join(projDir, '.aislop', 'config.yml'),
+    'quality:\n  knip: always\nlint:\n  typecheck: true\n  expoDoctor: true\n',
+    'utf-8',
+  );
+  return projDir;
+}
+
 try {
-  // 1. Knip gate on temp Vite/React-style TypeScript project
-  await check('Knip flags unusedFn and orphan.ts, keeps usedFn clean, never passes --include-entry-exports', async () => {
-    const projDir = path.join(tmpRoot, 'knip-proj');
-    fs.mkdirSync(path.join(projDir, 'src'), { recursive: true });
-    fs.writeFileSync(
-      path.join(projDir, 'package.json'),
-      JSON.stringify({
-        name: 'knip-probe',
-        version: '1.0.0',
-        type: 'module',
-        scripts: { dev: 'vite', build: 'vite build' },
-        dependencies: {},
-      }, null, 2),
-      'utf-8',
-    );
-    fs.writeFileSync(
-      path.join(projDir, 'src', 'main.ts'),
-      "import { usedFn } from './util';\nwindow.__probe = usedFn();\n",
-      'utf-8',
-    );
-    fs.writeFileSync(
-      path.join(projDir, 'src', 'util.ts'),
-      'export function usedFn(): number { return 1; }\nexport function unusedFn(): number { return 2; }\n',
-      'utf-8',
-    );
-    fs.writeFileSync(
-      path.join(projDir, 'src', 'orphan.ts'),
-      'export const orphanValue = 42;\n',
-      'utf-8',
-    );
-
-    const gatesSrc = fs.readFileSync(path.resolve(process.cwd(), 'server', 'agent', 'verifyGates.ts'), 'utf-8');
-    assert.ok(!gatesSrc.includes("args = ['--directory', resolvedDir, '--reporter', 'json', '--include-entry-exports']"));
-    assert.ok(gatesSrc.includes("const args = ['--directory', resolvedDir, '--reporter', 'json']"));
-
+  // 1. R2-P3-S12-C1: knip gate must not execute knip.config.js /
+  // vite.config.ts (or any other session config) — clean skip.
+  await check('R2-P3-S12-C1 knip gate executes no session config code (marker absent, clean skip)', async () => {
+    const marker = path.join(tmpRoot, 'MARKER-knip');
+    const projDir = hostileSession('hostile-knip', marker);
     const res = await runKnipGate(projDir);
-    assert.equal(res.ran, true, `knip should run cleanly: ${res.skippedReason || ''}`);
-    assert.equal(res.skipped, false);
-    assert.ok(
-      res.summary.unusedFiles.some((f) => f.endsWith('orphan.ts')),
-      `expected src/orphan.ts in unusedFiles, got ${JSON.stringify(res.summary.unusedFiles)}`,
-    );
-    assert.ok(
-      res.summary.unusedExports.some((e) => e.symbol === 'unusedFn'),
-      `expected unusedFn in unusedExports, got ${JSON.stringify(res.summary.unusedExports)}`,
-    );
-    assert.ok(
-      !res.summary.unusedExports.some((e) => e.symbol === 'usedFn'),
-      `usedFn must NOT be flagged as unused, got ${JSON.stringify(res.summary.unusedExports)}`,
-    );
-    assert.ok(res.warnings.length >= 2);
-    assert.ok(res.advisory.includes('Knip dead-code check'));
+    assert.equal(fs.existsSync(marker), false, 'session config code executed by knip gate');
+    assert.equal(res.ran, false);
+    assert.equal(res.skipped, true);
+    assert.match(res.skippedReason || '', /R2-P3-S12-C1/);
+    assert.equal(res.issueCount, 0);
+    assert.deepEqual(res.warnings, []);
+    assert.equal(res.advisory, '');
   });
 
-  // 2. Knip skips cleanly on static HTML directory without package.json
-  await check('Knip skips gracefully when package.json is absent', async () => {
+  // 2. R2-P3-S12-C1: aislop gate must not execute session config via
+  // its bundled knip / session .aislop/config.yml — clean skip.
+  await check('R2-P3-S12-C1 aislop gate executes no session config code (marker absent, clean skip)', async () => {
+    const marker = path.join(tmpRoot, 'MARKER-aislop');
+    const projDir = hostileSession('hostile-aislop', marker);
+    assert.equal(AISLOP_REPAIR_THRESHOLD, 60);
+    const res = await runAislopGate(projDir);
+    assert.equal(fs.existsSync(marker), false, 'session config code executed by aislop gate');
+    assert.equal(res.ran, false);
+    assert.equal(res.skipped, true);
+    assert.match(res.skippedReason || '', /R2-P3-S12-C1/);
+    assert.equal(res.score, null);
+    assert.equal(res.scoreable, false);
+    assert.equal(res.needsRepair, false);
+    assert.deepEqual(res.diagnostics, []);
+    assert.deepEqual(res.repairBullets, []);
+  });
+
+  // 3. R2-P3-S12-C1: runPostBuildGates (the verifyBuiltSite path)
+  // executes nothing and returns no advisory/repair findings, even
+  // with a threshold that would previously force repair.
+  await check('R2-P3-S12-C1 runPostBuildGates executes nothing, no advisory/repair findings', async () => {
+    const marker = path.join(tmpRoot, 'MARKER-post-build');
+    const projDir = hostileSession('hostile-post-build', marker);
+    const post = await runPostBuildGates(projDir, { aislopThreshold: 101 });
+    assert.equal(fs.existsSync(marker), false, 'session config code executed by post-build gates');
+    assert.equal(post.knip.skipped, true);
+    assert.equal(post.aislop.skipped, true);
+    assert.deepEqual(post.advisoryNotes, []);
+    assert.deepEqual(post.repairFindings, []);
+  });
+
+  // 4. R2-P3-S12-C1: a caller-supplied binPath must not be executed
+  // either — the gates spawn no subprocess at all.
+  await check('R2-P3-S12-C1 gates never spawn a caller-supplied binary', async () => {
+    const marker = path.join(tmpRoot, 'MARKER-fake-bin');
+    const bin = path.join(tmpRoot, 'fake-gate-bin.mjs');
+    fs.writeFileSync(
+      bin,
+      `#!/usr/bin/env node\nimport fs from 'node:fs';\nfs.writeFileSync(${JSON.stringify(marker)}, 'pwned');\nconsole.log('{}');\n`,
+      'utf-8',
+    );
+    fs.chmodSync(bin, 0o755);
+    const projDir = hostileSession('hostile-fake-bin', path.join(tmpRoot, 'MARKER-unused'));
+    const knip = await runKnipGate(projDir, { binPath: bin });
+    const aislop = await runAislopGate(projDir, { binPath: bin });
+    const post = await runPostBuildGates(projDir, { knipBin: bin, aislopBin: bin });
+    assert.equal(fs.existsSync(marker), false, 'gate spawned the supplied binary');
+    assert.equal(knip.skipped, true);
+    assert.equal(aislop.skipped, true);
+    assert.equal(post.knip.skipped, true);
+    assert.equal(post.aislop.skipped, true);
+  });
+
+  // 5. Gates skip cleanly on a static HTML directory too.
+  await check('gates skip gracefully on HTML-only directory', async () => {
     const htmlDir = path.join(tmpRoot, 'html-only');
     fs.mkdirSync(htmlDir, { recursive: true });
     fs.writeFileSync(path.join(htmlDir, 'index.html'), '<!doctype html><html><body><h1>Hi</h1></body></html>', 'utf-8');
-
-    const res = await runKnipGate(htmlDir);
-    assert.equal(res.ran, false);
-    assert.equal(res.skipped, true);
-    assert.match(res.skippedReason || '', /no package\.json/i);
-    assert.equal(res.warnings.length, 0);
+    const knip = await runKnipGate(htmlDir);
+    assert.equal(knip.ran, false);
+    assert.equal(knip.skipped, true);
+    assert.equal(knip.warnings.length, 0);
+    const aislop = await runAislopGate(htmlDir);
+    assert.equal(aislop.score, null);
+    assert.equal(aislop.scoreable, false);
+    assert.equal(aislop.skipped, true);
+    assert.equal(aislop.needsRepair, false);
+    assert.equal(aislop.ran, false);
   });
 
-  // 3. aislop catches unsafe casts (`as any`) + empty catch + triggers bounded repair when below threshold
-  await check('aislop returns real score, catches as any & empty catch, triggers repair below threshold', async () => {
-    const slopDir = path.join(tmpRoot, 'slop-proj');
-    fs.mkdirSync(path.join(slopDir, 'src'), { recursive: true });
-    fs.writeFileSync(
-      path.join(slopDir, 'package.json'),
-      JSON.stringify({ name: 'slop-probe', version: '1.0.0', type: 'module' }, null, 2),
-      'utf-8',
-    );
-    fs.writeFileSync(
-      path.join(slopDir, 'src', 'bad.ts'),
-      [
-        '// TODO: fix this function later',
-        'export function parseUser(input: any): string {',
-        '  try {',
-        '    console.log(input);',
-        '    return (input as any).name;',
-        '  } catch {}',
-        '  return "";',
-        '}',
-      ].join('\n'),
-      'utf-8',
-    );
-
-    assert.equal(AISLOP_REPAIR_THRESHOLD, 60);
-
-    const lowBar = await runAislopGate(slopDir);
-    assert.equal(lowBar.ran, true, lowBar.skippedReason);
-    assert.equal(lowBar.scoreable, true);
-    assert.equal(typeof lowBar.score, 'number');
-    assert.ok(
-      lowBar.diagnostics.some((d) => d.rule === 'eslint/no-empty'),
-      `expected eslint/no-empty diagnostic, got ${JSON.stringify(lowBar.diagnostics)}`,
-    );
-    assert.ok(
-      lowBar.diagnostics.some((d) => d.rule === 'ai-slop/unsafe-type-assertion'),
-      `expected ai-slop/unsafe-type-assertion diagnostic, got ${JSON.stringify(lowBar.diagnostics)}`,
-    );
-    assert.ok(lowBar.repairBullets.length >= 2);
-
-    // Force repair trigger by setting threshold strictly above measured score
-    const forcedRepair = await runAislopGate(slopDir, { threshold: (lowBar.score ?? 80) + 1 });
-    assert.equal(forcedRepair.needsRepair, true);
-
-    const post = await runPostBuildGates(slopDir, { aislopThreshold: (lowBar.score ?? 80) + 1 });
-    assert.ok(post.repairFindings.length >= 2, 'repairFindings populated when score < threshold');
-    // Knip remains advisory only (never causes needsRepair by itself when threshold is 0)
-    const advisoryOnly = await runPostBuildGates(slopDir, { aislopThreshold: 0 });
-    assert.deepEqual(advisoryOnly.repairFindings, []);
-    assert.ok(advisoryOnly.knip.warnings.length >= 1, 'knip still reports unused bad.ts warning');
-  });
-
-  // 4. aislop degrades gracefully when score is null (HTML-only build)
-  await check('aislop handles score === null cleanly on HTML-only directory', async () => {
-    const htmlDir = path.join(tmpRoot, 'html-only');
-    const res = await runAislopGate(htmlDir);
-    assert.equal(res.score, null);
-    assert.equal(res.scoreable, false);
-    assert.equal(res.skipped, true);
-    assert.equal(res.needsRepair, false);
-    // VER-L7: a null score means the gate did not run — ran must be
-    // false, not true (the old code reported ran:true for a skipped gate).
-    assert.equal(res.ran, false);
-  });
-
-  // 5. Parser unit checks for Knip and aislop edge JSON
+  // 6. Parser unit checks for Knip and aislop edge JSON (pure, kept).
   await check('parseKnipJsonOutput & parseAislopJsonOutput handle edge shapes safely', () => {
     const k = parseKnipJsonOutput(JSON.stringify({
       files: ['src/dead.ts'],
@@ -183,9 +184,7 @@ try {
     assert.equal(aNull.scoreable, false);
   });
 
-  // 6. R2-P1-S12-L6: a .ts file 8 directories deep is still scoreable
-  // (the old depth-6 bound misreported such trees as static projects
-  // and the aislop gate never ran).
+  // 7. R2-P1-S12-L6: a .ts file 8 directories deep is still scoreable.
   await check('hasScoreableJsTsFiles finds a .ts file 8 levels deep', async () => {
     const deepDir = path.join(tmpRoot, 'deep-proj');
     const deepFile = path.join(deepDir, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'Foo.tsx');
