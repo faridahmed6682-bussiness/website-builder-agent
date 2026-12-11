@@ -79,6 +79,9 @@ export function normalizePlanFile(raw: string, sessionId?: string | null): strin
   f = f.replace(/^\.\/+/, '').replace(/^[/\\]+/, '').replace(/\\/g, '/').trim();
   f = f.replace(/[.,;)]+$/, '');
   if (!f || f.split('/').includes('..')) return null;
+  // R2-P2-S02-L7: a trailing slash names a DIRECTORY, not a file —
+  // `projects/` / `src/` must never become a part "file".
+  if (f.endsWith('/')) return null;
   // R2-P1-S17-M1: models write the prefix in any case (Src/App.tsx,
   // Projects/<session>/package.json) — lowercase the projects//src/
   // prefix exactly as parallelBuild.normalizePlanFile does, so the plan

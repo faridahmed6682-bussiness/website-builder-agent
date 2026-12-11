@@ -481,7 +481,7 @@ try {
   // succeeds, and the import returns success WITH a note saying the
   // credential was rejected. The dead token never appears in the
   // returned message.
-  await check('dead stored token + public repo: authed clone fails, bare retry succeeds with a note', async () => {
+  await check('dead stored token + public repo: token refused pre-clone (S06-L9 live-verify), bare clone succeeds with a note', async () => {
     // Store the dead token: the GitHub API is stubbed, so the
     // connect-time validation sees a valid-looking `repo`-scoped user.
     stubGitHubApi(200, { login: OWNER, id: 276883834, avatar_url: 'https://avatars.githubusercontent.com/u/276883834?v=4' });
@@ -494,16 +494,20 @@ try {
     workerMode = 'no-installations';
     clearGitControl();
     fs.writeFileSync(path.join(tmpRoot, 'git-fail-authed-only'), '', 'utf-8');
-    const res = await doImport();
+    // Merge (S06-L9): resolveGitHubToken live-verifies — stub the 401
+    // so the dead token is refused before any clone carries it.
+    stubGitHubApi(401, { message: 'Bad credentials' });
+    let res;
+    try { res = await doImport(); } finally { restoreFetch(); }
     assert.strictEqual(res.success, true, `expected import success via bare retry, got ${JSON.stringify(res)}`);
     const msg = String(res.message || '');
     assert.ok(msg.includes('without credentials'), `success message must note the credential was rejected, got: ${msg}`);
     assert.ok(!msg.includes(DEAD_TOKEN), `success message must never contain the dead token, got: ${msg}`);
     assert.ok(!msg.includes(DEAD_B64), `success message must never contain the dead token's base64 form, got: ${msg}`);
     const attempts = readGitAttempts();
-    assert.strictEqual(attempts.length, 2, `expected exactly 2 clone attempts (dead token, then bare), got: ${JSON.stringify(attempts)}`);
-    assert.ok(attempts[0].includes(`Authorization: Basic ${DEAD_B64}`), `first attempt must carry the dead stored token, got: ${String(attempts[0])}`);
-    assert.strictEqual(attempts[1], 'VALUE0=', `second attempt must be bare (no Authorization header), got: ${String(attempts[1])}`);
+    assert.strictEqual(attempts.length, 1, `expected exactly 1 clone attempt (bare; dead token refused pre-clone), got: ${JSON.stringify(attempts)}`);
+    assert.strictEqual(attempts[0], 'VALUE0=', `the only attempt must be bare (no Authorization header), got: ${String(attempts[0])}`);
+    assert.ok(!attempts.join(' ').includes(DEAD_B64), 'the dead token must never be sent');
   });
 
   // (f) NEW — a dead env token is refused at the source: a 401 from
@@ -550,7 +554,7 @@ try {
   // auth error; the retry mints an installation token and the minted
   // clone succeeds, so the import returns success with NO "without
   // credentials" note (the bare retry was never needed).
-  await check('audit-8(a) stored-dead token + mint OK: minted clone succeeds, exactly 2 attempts', async () => {
+  await check('audit-8(a) stored-dead token + mint OK: minted clone succeeds, exactly 1 attempt (dead token refused pre-clone)', async () => {
     stubGitHubApi(200, { login: OWNER, id: 276883834, avatar_url: 'https://avatars.githubusercontent.com/u/276883834?v=4' });
     try {
       await storeGitHubToken(DEAD_TOKEN, 'pat', PAIRING_X);
@@ -562,7 +566,9 @@ try {
     mintCalls = 0;
     clearGitControl();
     fs.writeFileSync(path.join(tmpRoot, 'git-fail-dead-only'), '', 'utf-8');
-    const res = await doImport();
+    stubGitHubApi(401, { message: 'Bad credentials' });
+    let res;
+    try { res = await doImport(); } finally { restoreFetch(); }
     assert.strictEqual(res.success, true, `expected import success via the minted token, got ${JSON.stringify(res)}`);
     assert.strictEqual(mintCalls, 1, 'the worker mint endpoint must be called exactly once');
     assert.strictEqual(lastMintInstallationId, INSTALLATION_ID, `mint must target the owner-matching installation, got ${String(lastMintInstallationId)}`);
@@ -570,9 +576,9 @@ try {
     assert.ok(!msg.includes('without credentials'), `success message must NOT carry the bare-retry note, got: ${msg}`);
     assert.ok(!msg.includes(DEAD_TOKEN) && !msg.includes(MINTED_TOKEN), `success message must never contain a token, got: ${msg}`);
     const attempts = readGitAttempts();
-    assert.strictEqual(attempts.length, 2, `expected exactly 2 clone attempts (dead token, then minted), got: ${JSON.stringify(attempts)}`);
-    assert.ok(attempts[0].includes(`Authorization: Basic ${DEAD_B64}`), `first attempt must carry the dead stored token, got: ${String(attempts[0])}`);
-    assert.ok(attempts[1].includes(`Authorization: Basic ${MINTED_B64}`), `second attempt must carry the minted token, got: ${String(attempts[1])}`);
+    assert.strictEqual(attempts.length, 1, `expected exactly 1 clone attempt (minted; dead token refused pre-clone), got: ${JSON.stringify(attempts)}`);
+    assert.ok(attempts[0].includes(`Authorization: Basic ${MINTED_B64}`), `the only attempt must carry the minted token, got: ${String(attempts[0])}`);
+    assert.ok(!attempts.join(' ').includes(DEAD_B64), 'the dead token must never be sent');
     assert.ok(readGitEnv().includes(`VALUE0=Authorization: Basic ${MINTED_B64}`), 'fake git must see the minted token header on the winning attempt');
   });
 
@@ -660,15 +666,16 @@ try {
     workerMode = 'no-installations';
     clearGitControl();
     fs.writeFileSync(path.join(tmpRoot, 'git-fail-notfound-authed-only'), '', 'utf-8');
-    const res = await doImport();
+    stubGitHubApi(401, { message: 'Bad credentials' });
+    let res;
+    try { res = await doImport(); } finally { restoreFetch(); }
     assert.strictEqual(res.success, true, `expected import success via bare retry, got ${JSON.stringify(res)}`);
     const msg = String(res.message || '');
     assert.ok(msg.includes('without credentials'), `success message must note the credential was rejected, got: ${msg}`);
     assert.ok(!msg.includes(DEAD_TOKEN), `success message must never contain the dead token, got: ${msg}`);
     const attempts = readGitAttempts();
-    assert.strictEqual(attempts.length, 2, `expected exactly 2 clone attempts (dead token, then bare), got: ${JSON.stringify(attempts)}`);
-    assert.ok(attempts[0].includes(`Authorization: Basic ${DEAD_B64}`), `first attempt must carry the dead stored token, got: ${String(attempts[0])}`);
-    assert.strictEqual(attempts[1], 'VALUE0=', `second attempt must be bare (no Authorization header), got: ${String(attempts[1])}`);
+    assert.strictEqual(attempts.length, 1, `expected exactly 1 clone attempt (bare; dead token refused pre-clone), got: ${JSON.stringify(attempts)}`);
+    assert.strictEqual(attempts[0], 'VALUE0=', `the only attempt must be bare (no Authorization header), got: ${String(attempts[0])}`);
   });
 
   // M6+M2 (pass2): committed node_modules is deleted (not limit-exempt

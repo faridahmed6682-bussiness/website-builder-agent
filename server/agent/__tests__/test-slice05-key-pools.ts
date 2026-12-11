@@ -915,13 +915,13 @@ try {
     const { speakText } = await import('../voiceTts.ts');
     const ttsKey = `AIza${'T'.repeat(35)}`;
     const audioBody = JSON.stringify({
-      candidates: [{ content: { parts: [{ inlineData: { data: 'AAAA', mimeType: 'audio/L16;rate=24000' } }] } }],
+      candidates: [{ content: { parts: [{ inlineData: { data: 'AAAAAAAA', mimeType: 'audio/L16;rate=24000' } }] } }],
     });
     const okFetch = (async () => new Response(audioBody, {
       status: 200, headers: { 'Content-Type': 'application/json' },
     })) as typeof fetch;
     const result = await speakText('hello', { keys: [ttsKey], googleSub: UID, fetchImpl: okFetch });
-    assert.strictEqual(result.audioBase64, 'AAAA');
+    assert.strictEqual(result.audioBase64, 'AAAAAAAA');
     let st = await keyState.getKeyState('gemini', ttsKey, UID);
     assert.strictEqual(st?.usesToday, 1, 'TTS success counts exactly one reserved use');
     const failKey = `AIza${'U'.repeat(35)}`;

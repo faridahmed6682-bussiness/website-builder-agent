@@ -1863,8 +1863,16 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
   // isOwnerKey(ownerKeyForPairing(null)), which is the legacy slot).
   const validPairingId = normalizePairingId(pairingId ?? null);
   const mayUseAppToken = isOwnerPairing(validPairingId);
+  // R2-P2-S06-L9 + merge: resolveGitHubToken live-verifies the stored
+  // token, so a dead one is refused BEFORE any clone carries it. Track
+  // that refusal so a bare success still notes the rejected credential
+  // (and the failure path still classifies as had-credential).
+  let storedCredentialRejected = false;
   const storedToken = validPairingId
-    ? await resolveGitHubToken(undefined, validPairingId).catch(() => '')
+    ? await resolveGitHubToken(undefined, validPairingId).catch((err: unknown) => {
+        if (/rejected by GitHub|revoked|repo. scope/i.test(errMsg(err))) storedCredentialRejected = true;
+        return '';
+      })
     : '';
   let token = storedToken;
   let mintedToken = '';
@@ -2152,7 +2160,7 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
 
     return {
       success: true,
-      message: `Successfully cloned and imported full repository ${owner}/${repo} (${String(importedCount)} files, ${String(Math.round(importedBytes / 1024))} KB total — within the 200-file / 200 KB-per-file / 10 MB limits) into ${path.relative(process.cwd(), destDir)}/.${defaultBranch ? ` Default branch: ${defaultBranch}.` : ''} Ready for work.${retriedBareAfterCredential ? ' Note: the GitHub credential for this browser was rejected by GitHub, so this public repository was imported without credentials. If private repositories fail, reconnect GitHub in Keys or check the Nexus Agent GitHub App installation.' : ''}`,
+      message: `Successfully cloned and imported full repository ${owner}/${repo} (${String(importedCount)} files, ${String(Math.round(importedBytes / 1024))} KB total — within the 200-file / 200 KB-per-file / 10 MB limits) into ${path.relative(process.cwd(), destDir)}/.${defaultBranch ? ` Default branch: ${defaultBranch}.` : ''} Ready for work.${retriedBareAfterCredential || (storedCredentialRejected && attemptToken === '') ? ' Note: the GitHub credential for this browser was rejected by GitHub, so this public repository was imported without credentials. If private repositories fail, reconnect GitHub in Keys or check the Nexus Agent GitHub App installation.' : ''}`,
     };
   } catch (err: unknown) {
     // R2-P1-S19-L1: the old catch returned the scrubbed error but never
@@ -2191,7 +2199,7 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
       return { error: `GitHub import failed for ${owner}/${repo}: GitHub rate-limited the request (HTTP 403/429) — this is not a credential problem. Wait a few minutes and try again.` };
     }
     if (isAuthCloneFailure(scrubbed)) {
-      const hadCredential = Boolean(storedToken || mintedToken);
+      const hadCredential = Boolean(storedToken || mintedToken || storedCredentialRejected);
       const notFound = /repository .* not found|remote: Repository not found/i.test(scrubbed);
       if (hadCredential && notFound) {
         return { error: `GitHub import failed for ${owner}/${repo}: the connected GitHub credential has no access to this repository, or the repository does not exist. Check the repo name and that the connected account (or the Nexus Agent GitHub App installation) can read ${owner}/${repo} — reconnecting a working connection will not help.` };
