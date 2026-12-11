@@ -20,7 +20,7 @@
 import fs from 'fs/promises';
 import path from 'path';
 import crypto from 'node:crypto';
-import { claimSession, filterOwnedSessionIds, getSessionOwner, isOwnerKey, ownerKeyForPairing, ownerMatches, pairingFileStem, sessionOwnersForIds, sessionRegistryKey } from './sessionOwnership.ts';
+import { claimSession, filterOwnedSessionIds, getSessionOwner, isOwnerKey, ownerKeyForPairing, ownerMatches, pairingFileStem, sessionOwnersForIds, projectDirStem } from './sessionOwnership.ts';
 import { isArchiveExcludedBasename, isSecretBasename } from './secretDenyList.ts';
 import { StreamingZipWriter, ZIP_ENTRY_MAX_BYTES, ZIP_MAX_ENTRIES } from './streamZip.ts';
 
@@ -150,7 +150,7 @@ async function storeChatImage(sessionId: string, image: string): Promise<string 
     if (!buf.length || buf.length > 10 * 1024 * 1024) return null;
     const ext = mime === 'image/png' ? 'png' : mime === 'image/webp' ? 'webp' : mime === 'image/gif' ? 'gif' : 'jpg';
     await fs.mkdir(CHAT_IMAGES_DIR, { recursive: true });
-    const name = `${sessionRegistryKey(sessionId)}-${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
+    const name = `${projectDirStem(sessionId)}-${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
     await fs.writeFile(path.join(CHAT_IMAGES_DIR, name), buf);
     // R3 MEMORY L3: enforce the directory budget after every store.
     await pruneChatImages(sessionId).catch(() => {});
@@ -1065,7 +1065,7 @@ export async function cloneProject(sourceId: string, ownerKey?: string): Promise
         const name = image.slice('chat-images/'.length);
         if (name && !name.includes('/') && !name.includes('\\') && !name.includes('..')) {
           const ext = path.extname(name).slice(0, 10);
-          const copyName = `${sessionRegistryKey(newId)}-${String(now)}-${Math.random().toString(36).slice(2, 8)}${ext}`;
+          const copyName = `${projectDirStem(newId)}-${String(now)}-${Math.random().toString(36).slice(2, 8)}${ext}`;
           try {
             await fs.mkdir(CHAT_IMAGES_DIR, { recursive: true });
             await fs.copyFile(path.join(CHAT_IMAGES_DIR, name), path.join(CHAT_IMAGES_DIR, copyName));

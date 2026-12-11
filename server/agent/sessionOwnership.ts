@@ -98,16 +98,13 @@ function safeSessionId(sessionId: string): string {
   return (sessionId || 'default').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80) || 'default';
 }
 
-/** R2-P3-S16-L8: the registry key for a session id. An id the
- * sanitiser leaves untouched keeps its exact legacy key, so existing
- * records are untouched. An id the sanitiser rewrites or truncates
- * (a/b vs a:b, a shared 80-char prefix) gains a hash of the RAW id —
- * the same stem shape as the chat filename (memory.ts chatFileStem) —
- * so distinct raw ids no longer share one owner record. Records
- * written before this fix sit under the sanitised key and are read
- * as a fallback (see getSessionOwnerWithStems / claimSession). */
-/** Exported for chat-image filenames (R2-P3-S16-L1): the image name
- * carries this key so the prune can resolve the owning pool. */
+/** R2-P3-S16-L8: the chat-filename stem shape for a session id
+ * (memory.ts chatFileStem): sanitised id + hash of the RAW id when
+ * the sanitiser rewrites/truncates it, so colliding ids' chat files
+ * stay distinct and sessionHasStoredData can recognise exactly this
+ * id's chat file. (Registry keys and project dirs use the
+ * idempotent, length-capped projectDirStem below — R2-P3-S19-L5 —
+ * which agrees with this stem except for ids over 67 chars.) */
 export function sessionRegistryKey(sessionId: string): string {
   const raw = sessionId || 'default';
   const safe = safeSessionId(raw);
@@ -129,6 +126,23 @@ export function pairingFileStem(ownerKey: string): string {
   if (/^[A-Za-z0-9_-]{1,64}$/.test(ownerKey)) return ownerKey;
   const safe = ownerKey.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64) || 'other';
   const hash = crypto.createHash('sha256').update(ownerKey).digest('hex').slice(0, 12);
+  return `${safe}-${hash}`;
+}
+
+/** R2-P3-S19-L5: the projects/<stem>/ directory name for a session id.
+ * Sanitising alone conflated distinct ids (`a/b` vs `a:b`, or a shared
+ * 80-char prefix) into one shared project dir that the two chats
+ * overwrote. An id that is already filename-safe and fits keeps its
+ * exact legacy dir (real session ids are `session_<32hex>`, so
+ * existing dirs and preview URLs are untouched); an id the sanitiser
+ * would rewrite or truncate gains a hash of the RAW id. Idempotent:
+ * stem(stem(id)) === stem(id), so dir-segment lookups resolve to the
+ * same registry key as the raw id. */
+export function projectDirStem(sessionId: string): string {
+  const raw = sessionId || 'default';
+  if (/^[A-Za-z0-9_-]{1,80}$/.test(raw)) return raw;
+  const safe = raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 67) || 'default';
+  const hash = crypto.createHash('sha256').update(raw).digest('hex').slice(0, 12);
   return `${safe}-${hash}`;
 }
 
@@ -657,12 +671,16 @@ function sessionHasStoredData(sessionId: string, chatStems?: Set<string>): boole
   } else if (stems.has(safe)) {
     return true;
   }
-  try {
-    fs.statSync(path.join(cwd, 'projects', safe));
-    return true;
-  } catch {
-    return false;
+  // R2-P3-S19-L5: the project dir is the hash-suffixed stem now; the
+  // pre-fix sanitised dir still counts as stored data (legacy-owned,
+  // fail closed) so a colliding id cannot claim over it.
+  for (const dir of new Set([projectDirStem(sessionId), safe])) {
+    try {
+      fs.statSync(path.join(cwd, 'projects', dir));
+      return true;
+    } catch { /* no such dir */ }
   }
+  return false;
 }
 
 /**
@@ -677,13 +695,16 @@ export function getSessionOwner(sessionId: string): string | null {
 }
 
 function getSessionOwnerWithStems(sessionId: string, chatStems: Set<string> | undefined): string | null {
-  const key = sessionRegistryKey(sessionId);
+  // R2-P3-S19-L5: registry keys are the hash-suffixed project stem
+  // (idempotent, so a dir-segment lookup resolves to the same key),
+  // so colliding raw ids hold separate claims. A pre-fix record
+  // keyed by the sanitised id is still honoured (fail closed: it
+  // may belong to either colliding id, so neither gets a fresh
+  // claim over it) — R2-P3-S16-L8's fallback, same shape.
+  const key = projectDirStem(sessionId);
   try {
     const owners = loadOwners();
     if (Object.prototype.hasOwnProperty.call(owners, key)) return owners[key].owner;
-    // R2-P3-S16-L8: pre-fix records for a rewritten id sit under the
-    // sanitised key — read them as a fallback so existing ownership
-    // is preserved until a matching claim migrates the record.
     const safe = safeSessionId(sessionId);
     if (key !== safe && Object.prototype.hasOwnProperty.call(owners, safe)) return owners[safe].owner;
     if (sessionHasStoredData(sessionId, chatStems)) return LEGACY_OWNER;
@@ -710,7 +731,9 @@ export function sessionOwnersForIds(sessionIds: string[]): Map<string, string | 
  * are legacy-owned (see getSessionOwner) and are NOT claimed here.
  */
 export function claimSession(sessionId: string, ownerKey: string): boolean {
-  const id = sessionRegistryKey(sessionId);
+  // R2-P3-S19-L5: key by the hash-suffixed stem (see
+  // getSessionOwnerWithStems).
+  const id = projectDirStem(sessionId);
   const owners = loadOwners();
   // R2-P3-S16-M1: owner keys claim into the shared legacy pool.
   const claimOwner = normalisedClaimOwner(ownerKey);
@@ -723,7 +746,7 @@ export function claimSession(sessionId: string, ownerKey: string): boolean {
   // R2-P3-S16-L8: a pre-fix record under the sanitised key. A caller
   // it matches migrates it to the raw-id key (freeing the sanitised
   // key for a colliding id); any other caller is refused, exactly as
-  // the shared record refused it before.
+  // the shared record refused it before (R2-P3-S19-L5 fail-closed).
   const safe = safeSessionId(sessionId);
   if (id !== safe && Object.prototype.hasOwnProperty.call(owners, safe)) {
     if (!ownerMatches(owners[safe].owner, claimOwner)) return false;
@@ -754,7 +777,7 @@ export function claimSession(sessionId: string, ownerKey: string): boolean {
  * orphan claim pointing at a deleted checkout). Only the recorded
  * owner can release its own claim — never another pairing's. */
 export function releaseSessionClaim(sessionId: string, ownerKey: string): void {
-  const key = sessionRegistryKey(sessionId);
+  const key = projectDirStem(sessionId);
   const safe = safeSessionId(sessionId);
   try {
     const owners = loadOwners();

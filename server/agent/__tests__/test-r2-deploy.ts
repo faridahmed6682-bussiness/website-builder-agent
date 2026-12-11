@@ -522,10 +522,13 @@ await check('S14-H1: build_site imports into the requesting session dir', () => 
     resolveBuildSiteDestDir(undefined, 'nexus-site'),
     path.join(TMP_DIR, 'projects', 'nexus-site'),
   );
-  assert.equal(
-    resolveBuildSiteDestDir('sess/../evil', 'nexus-site'),
-    path.join(TMP_DIR, 'projects', 'sess____evil'),
-  );
+  // R2-P3-S19-L5: an id the sanitiser rewrites gains a hash suffix so
+  // colliding ids (sess/../evil vs sess:..:evil) get separate dirs —
+  // still confined under projects/, never the shared sanitised name.
+  const evilDir = resolveBuildSiteDestDir('sess/../evil', 'nexus-site');
+  assert.match(path.basename(evilDir), /^sess____evil-[0-9a-f]{12}$/);
+  assert.equal(path.dirname(evilDir), path.join(TMP_DIR, 'projects'));
+  assert.notEqual(evilDir, resolveBuildSiteDestDir('sess:..:evil', 'nexus-site'));
 });
 
 await check('S14-H1/H52: ZIP entries escaping the dir are refused', () => {

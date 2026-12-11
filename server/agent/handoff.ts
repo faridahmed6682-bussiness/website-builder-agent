@@ -489,16 +489,36 @@ export function mergeCloudMessagesIntoLocal(
   // R2-P2-S16-L5: content-twin dedupe (same as durableMemory) — a
   // previously down-synced app message exists locally under a derived
   // id, not the cloud app id; keeping both duplicates the turn on
-  // every re-import.
-  const cloudContent = new Set(cloudLocal.map((m) => `${m.role}\n${String(m.at)}\n${m.text}`));
+  // every re-import. R2-P3-S19-L3: the dedupe is OCCURRENCE-AWARE —
+  // each cloud twin consumes exactly one local copy, so two identical
+  // local messages with one cloud twin keep the second as the
+  // legitimate duplicate instead of both vanishing.
+  const cloudTwins = new Map<string, ChatMessage[]>();
+  for (const m of cloudLocal) {
+    const key = `${m.role}\n${String(m.at)}\n${m.text}`;
+    const queue = cloudTwins.get(key);
+    if (queue) queue.push(m);
+    else cloudTwins.set(key, [m]);
+  }
+  const twinOf = new Map<ChatMessage, ChatMessage>();
   for (const { msg, occurrence } of localOnly) {
-    if (cloudContent.has(`${msg.role}\n${String(msg.at)}\n${msg.text}`)) continue;
+    const twin = cloudTwins.get(`${msg.role}\n${String(msg.at)}\n${msg.text}`)?.shift();
+    if (twin) {
+      twinOf.set(msg, twin);
+      continue;
+    }
     merged.set(localMessageId(msg, occurrence), msg);
   }
   const sorted = [...merged.values()].sort((a, b) => a.at - b.at);
   const kept = sorted.slice(-500);
   const keptSet = new Set(kept);
-  const preserved = localOnly.filter(({ msg }) => keptSet.has(msg)).length;
+  // A deduped twin is preserved (its cloud copy is in the merge), not
+  // dropped — unless the cap cut that cloud copy too.
+  const preserved = localOnly.filter(({ msg }) => {
+    if (keptSet.has(msg)) return true;
+    const twin = twinOf.get(msg);
+    return twin !== undefined && keptSet.has(twin);
+  }).length;
   return { messages: kept, preserved, dropped: localOnly.length - preserved };
 }
 

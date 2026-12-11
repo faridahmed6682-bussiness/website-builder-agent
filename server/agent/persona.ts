@@ -384,6 +384,17 @@ function pickText(winner: unknown, loser: string): string {
  * current. Never throws — on any failure returns the local snapshot
  * with source 'local'. */
 export async function loadPersonaWithSource(ownerKey = 'legacy'): Promise<{ snapshot: Snapshot; source: PersonaSource }> {
+  return loadPersonaWithSourceInternal(ownerKey, false);
+}
+
+/** `insideSaveQueue`: savePersona already holds the per-owner queue
+ * when it loads the current snapshot — the cloud-win mirror must then
+ * write directly instead of re-entering the queue (which would wait
+ * on itself forever). Every other caller queues the mirror. */
+async function loadPersonaWithSourceInternal(
+  ownerKey: string,
+  insideSaveQueue: boolean,
+): Promise<{ snapshot: Snapshot; source: PersonaSource }> {
   const local = await readLocalPersona(ownerKey);
   // Facts are always re-read fresh from the caller's own memory file
   // (the local source of truth): persona.json is only a cache, and facts
@@ -426,31 +437,39 @@ export async function loadPersonaWithSource(ownerKey = 'legacy'): Promise<{ snap
   if (!cloudWins) return { snapshot: local, source: 'local' };
 
   const cloudFacts = extractCloudFacts(doc);
-  // userFacts: present (even empty) wins verbatim; absent falls back
-  // to the local facts — same M79 rule as the text fields.
-  const merged: Snapshot = {
-    assistantName:
-      typeof doc.assistantName === 'string' ? cleanName(doc.assistantName) : local.assistantName,
-    personality: isPersonality(doc.personality) ? doc.personality : local.personality,
-    // L5: cloud text fields get the same cap as local ones.
-    memoryText: pickText(doc.memoryText, local.memoryText).slice(0, MAX_TEXT_CHARS),
-    characterText: pickText(doc.characterText, local.characterText).slice(0, MAX_TEXT_CHARS),
-    identityText: pickText(doc.identityText, local.identityText).slice(0, MAX_TEXT_CHARS),
-    updatedAtMs: cloudUpdatedAtMs,
-    facts: Array.isArray((doc as IdentityDocShape).userFacts) ? cloudFacts : local.facts,
-  };
   // Mirror the cloud win locally (best-effort; a failure here changes
-  // nothing — the next load re-reads the cloud doc). M5: atomic
-  // tmp+rename, and re-check the local timestamp first — a save that
-  // landed while the cloud read was in flight is newer than the cloud
-  // doc and must not be overwritten by this mirror.
-  const reread = await readLocalPersona(ownerKey);
-  if (reread.updatedAtMs <= cloudUpdatedAtMs) {
+  // nothing — the next load re-reads the cloud doc). R2-P3-S19-M3:
+  // the re-read + merge + write run INSIDE the per-owner save queue —
+  // outside it, a save landing between the timestamp re-read and the
+  // rename was overwritten by the older cloud-merged snapshot. The
+  // merge is recomputed from the fresh re-read inside the queue, so
+  // fields the cloud doc does not carry fall back to the CURRENT
+  // local values, not the snapshot from before the cloud read. A save
+  // newer than the cloud doc wins outright and is returned as-is.
+  const mirrorCloudWin = async (): Promise<{ snapshot: Snapshot; source: PersonaSource }> => {
+    const reread = await readLocalPersona(ownerKey);
+    if (reread.updatedAtMs > cloudUpdatedAtMs) {
+      return { snapshot: { ...reread, facts: local.facts }, source: 'local' };
+    }
+    // userFacts: present (even empty) wins verbatim; absent falls back
+    // to the local facts — same M79 rule as the text fields.
+    const merged: Snapshot = {
+      assistantName:
+        typeof doc.assistantName === 'string' ? cleanName(doc.assistantName) : reread.assistantName,
+      personality: isPersonality(doc.personality) ? doc.personality : reread.personality,
+      // L5: cloud text fields get the same cap as local ones.
+      memoryText: pickText(doc.memoryText, reread.memoryText).slice(0, MAX_TEXT_CHARS),
+      characterText: pickText(doc.characterText, reread.characterText).slice(0, MAX_TEXT_CHARS),
+      identityText: pickText(doc.identityText, reread.identityText).slice(0, MAX_TEXT_CHARS),
+      updatedAtMs: cloudUpdatedAtMs,
+      facts: Array.isArray((doc as IdentityDocShape).userFacts) ? cloudFacts : local.facts,
+    };
     // ERR-L4: log the mirror failure — a silent loss here used to
     // leave the local copy stale with no trace (the cloud copy is fine).
     await writeFileAtomic(personaFileFor(ownerKey), JSON.stringify(merged, null, 2)).catch((e: unknown) => { console.error('[persona] Failed to mirror cloud persona locally:', e instanceof Error ? e.message : String(e)); });
-  }
-  return { snapshot: merged, source: 'cloud' };
+    return { snapshot: merged, source: 'cloud' };
+  };
+  return insideSaveQueue ? mirrorCloudWin() : withPersonaSaveQueue(ownerKey, mirrorCloudWin);
 }
 
 /** Load the effective persona snapshot. Never throws. */
@@ -475,15 +494,22 @@ export interface PersonaPatch {
 }
 
 /** R2-P2-S19-M5: per-owner save queue — concurrent saves (and the
- * load-merge-write inside each) used to race and lose fields. */
+ * load-merge-write inside each) used to race and lose fields.
+ * R2-P3-S19-M3 (also S16-M5): the queue key is NORMALISED — the
+ * legacy key and an owner pairing write the same persona.json
+ * (personaFileFor), so they must share one queue; keying by the raw
+ * ownerKey let concurrent legacy + owner-pairing saves race and lose
+ * fields. The cloud-win mirror write in loadPersonaWithSource runs
+ * inside this same queue for the same reason. */
 const personaSaveQueues = new Map<string, Promise<unknown>>();
 function withPersonaSaveQueue<T>(ownerKey: string, fn: () => Promise<T>): Promise<T> {
-  const prev = personaSaveQueues.get(ownerKey) ?? Promise.resolve();
+  const queueKey = !ownerKey || isOwnerKey(ownerKey) ? 'legacy' : ownerKey;
+  const prev = personaSaveQueues.get(queueKey) ?? Promise.resolve();
   const task = prev.then(() => fn());
   const tail = task.then(() => undefined, () => undefined);
-  personaSaveQueues.set(ownerKey, tail);
+  personaSaveQueues.set(queueKey, tail);
   const cleanup = (): void => {
-    if (personaSaveQueues.get(ownerKey) === tail) personaSaveQueues.delete(ownerKey);
+    if (personaSaveQueues.get(queueKey) === tail) personaSaveQueues.delete(queueKey);
   };
   task.then(cleanup, cleanup);
   return task;
@@ -502,7 +528,10 @@ function withPersonaSaveQueue<T>(ownerKey: string, fn: () => Promise<T>): Promis
  * write itself fails. */
 export function savePersona(patch: PersonaPatch, ownerKey = 'legacy'): Promise<Snapshot> {
   return withPersonaSaveQueue(ownerKey || 'legacy', async () => {
-    const current = await loadPersona(ownerKey);
+    // Already inside the queue: load via the internal path so a
+    // cloud-win mirror writes directly instead of re-entering it.
+    const current = (await loadPersonaWithSourceInternal(ownerKey, true).catch(() => null))?.snapshot
+      ?? defaultSnapshot();
     const hasPatch = patch.assistantName !== undefined || patch.personality !== undefined ||
       patch.memoryText !== undefined || patch.characterText !== undefined || patch.identityText !== undefined;
     if (!hasPatch) return current;

@@ -11,7 +11,7 @@ import { promisify } from 'util';
 const execFilePromise = promisify(execFile);
 import { fetchAllowlisted } from './ssrfFetch.ts';
 import fs from 'fs/promises';
-import { readFileSync, type Dirent } from 'fs';
+import { readFileSync, constants as fsConstants, type Dirent } from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { Octokit } from 'octokit';
@@ -25,12 +25,12 @@ import { translateLivePage, normalizeTranslateLang, TRANSLATE_TARGET_LANGS } fro
 import { searchWeb, formatSearchResults } from './webSearch.ts';
 import { chatOnce, codingChain } from './llmClient.ts';
 import { browserVisionChain, isVisionRefusal, isLoginPage, gemmaVisionChain } from './vision.ts';
-import { loadStore, saveStoreSoon, enforceVectorStoreCap, enforceNexusStoreCaps, newId, startNexusScheduler, onReminder, onWatchHit, NEXUS_MAX_DESH_CACHE, type VectorEntry, type WatchEntry } from './nexusStore.ts';
+import { loadStore, saveStoreSoon, enforceVectorStoreCap, enforceNexusStoreCaps, enforceDeshCacheCaps, newId, startNexusScheduler, onReminder, onWatchHit, type VectorEntry, type WatchEntry } from './nexusStore.ts';
 import { isSecretBasename } from './secretDenyList.ts';
 import * as googleApis from './googleApis.ts';
 import { startDeploy } from './deployService.ts';
-import { ownerKeyForPairing, getSessionOwner, ensureSessionAccess, isOwnerKey, claimSession, ownerMatches, releaseSessionClaim } from './sessionOwnership.ts';
-import { getCheckpointsDir } from './turnState.ts';
+import { ownerKeyForPairing, getSessionOwner, ensureSessionAccess, isOwnerKey, claimSession, ownerMatches, releaseSessionClaim, projectDirStem } from './sessionOwnership.ts';
+import { getCheckpointsDir, RESUME_STALENESS_MS } from './turnState.ts';
 import { recordBrowseJob, getBrowseJob } from './browseJobRegistry.ts';
 import { parseBoltActions, BoltActionRunner, normalizeBoltAction } from './boltActions.ts';
 import { importedRepoIdsInUse } from './importUseRegistry.ts';
@@ -269,9 +269,21 @@ export function isPathInsideDir(candidate: string, dir: string): boolean {
 /** R2-P2-S19-M3: is a store entry visible to `ownerKey`? Entries
  * stamped with an owner key belong to that pairing; ownerless
  * (pre-fix) entries belong to the legacy owner slot, reachable by
- * the legacy caller and owner pairings, never a non-owner pairing. */
+ * the legacy caller and owner pairings, never a non-owner pairing.
+ * R2-P3-S19-L2: the owner slot is unified BOTH ways — an entry
+ * stamped with an owner pairing (pre-L2 adds) is visible to the
+ * legacy caller too, exactly as persona/handoff already unify. */
 function entryVisibleToOwner(entry: { ownerKey?: string }, ownerKey: string): boolean {
-  return ownerMatches(entry.ownerKey || 'legacy', ownerKey);
+  const entryOwner = entry.ownerKey || 'legacy';
+  if (ownerMatches(entryOwner, ownerKey)) return true;
+  return isOwnerKey(entryOwner) && isOwnerKey(ownerKey);
+}
+
+/** R2-P3-S19-L2: stamp owner-slot adds as 'legacy' (the handoff
+ * claim-as-legacy pattern) so legacy and owner-pairing turns share
+ * one pool instead of mutually invisible halves. */
+function storeOwnerKey(ownerKey: string): string {
+  return isOwnerKey(ownerKey) ? 'legacy' : ownerKey;
 }
 
 export function parseOwnerRepo(input: string): { owner: string; repo: string } {
@@ -773,12 +785,11 @@ async function deshCached<T>(key: string, ttlMs: number, fetcher: () => Promise<
   try {
     const raw: unknown = await fetcher();
     if (!validate(raw)) return hit && validate(cached) ? cached : null;
-    if (!(cacheKey in store.deshCache) && Object.keys(store.deshCache).length >= NEXUS_MAX_DESH_CACHE) {
-      // Evict the earliest-expiring entry to stay under the cap.
-      const entries = Object.entries(store.deshCache).sort((a, b) => a[1].expiresAt - b[1].expiresAt);
-      store.deshCache = Object.fromEntries(entries.slice(1));
-    }
     store.deshCache[cacheKey] = { value: raw, expiresAt: Date.now() + ttlMs };
+    // R2-P3-S19-L4: enforce count + total-byte caps on insert (the
+    // old insert path evicted one entry for count only, so values up
+    // to the 1 MB deshGet cap could bloat the store toward ~200 MB).
+    enforceDeshCacheCaps(store);
     saveStoreSoon();
     return raw;
   } catch {
@@ -1284,6 +1295,12 @@ function stripCodeFences(text: string): string {
 }
 
 async function execGithubPush(args: ToolArgs, pairingId?: string | null): Promise<ToolResult> {
+  // R2-P3-S19-L4: validate the declared-required fields up front —
+  // an empty repo/message used to sail through to a confusing
+  // downstream GitHub error (and an empty branch defeated the
+  // 'main' default, the L2 empty-string bug).
+  const missing = missingGithubField(args, ['repo', 'message']);
+  if (missing) return { error: `${missing} is required.` };
   const filesInput: unknown = args.files;
   if (!Array.isArray(filesInput) || !filesInput.length) {
     return { error: 'github_push needs files: [{repoPath, content}].' };
@@ -1298,10 +1315,10 @@ async function execGithubPush(args: ToolArgs, pairingId?: string | null): Promis
   });
   try {
     const result = await pushFilesToGitHub({
-      owner: toolString(args.owner) || undefined,
-      repo: toolString(args.repo, ''),
-      branch: toolString(args.branch, 'main'),
-      message: toolString(args.message, 'Update from Nexus AI Studio'),
+      owner: toolString(args.owner).trim() || undefined,
+      repo: toolString(args.repo).trim(),
+      branch: toolStringOr(args, 'branch', 'main'),
+      message: toolString(args.message).trim(),
       files,
       isPrivate: Boolean(args.isPrivate),
       // C4 (2026-12-02): push with THIS pairing's token, never the legacy one.
@@ -1609,13 +1626,22 @@ async function execGithubRelease(args: ToolArgs, pairingId?: string | null): Pro
         return { error: 'assetName must be a plain filename without "/" or "\\".' };
       }
       assetName = rawAssetName || path.basename(realPath);
-      // M1: open first, fstat the handle (reject directories/FIFOs,
-      // enforce the cap from stat.size) and only then read — the old
+      // R2-P3-S19-M1: stat the PATH before opening — opening a FIFO
+      // for reading blocks until a writer appears, so the previous
+      // open-then-fstat order hung forever on a FIFO asset and never
+      // reached the not-a-file rejection. The open itself is
+      // O_NONBLOCK so a path swapped to a FIFO between stat and open
+      // still cannot block; the handle is then fstat'd (reject
+      // non-files, enforce the cap from stat.size) before reading —
       // readFile-then-check buffered an arbitrarily large file whole
       // (OOM on the 512 MB host before the cap message). The fd's
       // /proc path is re-checked against the validated realpath so a
       // symlink swapped between realpath and open is caught (TOCTOU).
-      const handle = await fs.open(realPath, 'r');
+      const preStat = await fs.stat(realPath).catch(() => null);
+      if (!preStat) return { error: `Asset not found: ${args.assetPath}` };
+      if (!preStat.isFile()) return { error: 'assetPath is not a file.' };
+      if (preStat.size > 100 * 1024 * 1024) return { error: 'Asset is too large (100 MB cap for uploads through this tool).' };
+      const handle = await fs.open(realPath, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
       try {
         const st = await handle.stat();
         if (!st.isFile()) return { error: 'assetPath is not a file.' };
@@ -2032,24 +2058,31 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
       // statSync followed symlinks (a link to a big outside file
       // counted toward the abort). lstat counts a link as a link.
       const watchSize = async (): Promise<void> => {
-        // L2 (pass3 S09): first poll at 100 ms, then every 250 ms —
-        // the old first poll at 750 ms let a fast clone fill disk
-        // before anyone looked. No visited-entry cap either: giving
-        // up counting past 20,000 entries undercounted exactly the
-        // large clones the watchdog exists for (the walk is async
-        // and exits the moment the byte limit trips).
-        let firstPoll = true;
+        // L2 (pass3 S09) + R2-P3-S19-L1: poll every 100 ms — the
+        // old first poll at 750 ms let a fast clone fill disk
+        // before anyone looked; past 20,000 entries the tree is
+        // over the limit outright (see du below).
         while (!cloneDone) {
-          await new Promise((r) => setTimeout(r, firstPoll ? 100 : 250));
-          firstPoll = false;
+          // R2-P3-S19-L1: 100 ms sampling — a well-compressing
+          // checkout expands fast, and the transient disk-fill
+          // window is the poll interval. (S09's first-poll-100 ms
+          // is subsumed: every poll is 100 ms.)
+          await new Promise((r) => setTimeout(r, 100));
           if (cloneDone) return;
           try {
             let total = 0;
+            let visited = 0;
             const du = async (dir: string): Promise<boolean> => {
               let entries;
               try { entries = await fs.readdir(dir, { withFileTypes: true }); } catch { return false; }
               for (const e of entries) {
                 if (cloneDone) return false;
+                visited += 1;
+                // R2-P3-S19-L1: no partial-count bail-out — 20,000
+                // entries is already far past the 200-file limit, so
+                // an uncountable tree is over the limit, not "not
+                // over" (the old return false let it keep filling).
+                if (visited > 20_000) return true;
                 const abs = path.join(dir, e.name);
                 if (e.isDirectory()) { if (await du(abs)) return true; }
                 else {
@@ -2077,9 +2110,9 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
       // the limit verdict stands even on clone success.
       if (!cloneError && cloneAbortedForLimit) {
         await fs.rm(destDir, { recursive: true, force: true }).catch(() => {});
-        // L7 (pass3 S09): release the session claim too, like every
-        // sibling failure path — deleting only the activeImportIds
-        // entry leaked the ownership record.
+        // L7 (pass3 S09) + R2-P3-S19-L1: release the session claim
+        // too, like every sibling failure path — deleting only the
+        // activeImportIds entry leaked the ownership record.
         releaseImportClaim();
         return { error: `GitHub import refused: ${owner}/${repo} is over the 10 MB total limit during download (200 files / 200 KB each / 10 MB total). Nothing was kept.` };
       }
@@ -2326,7 +2359,9 @@ async function execBuildPage(args: ToolArgs, execCtx?: LiveExecCtx): Promise<Too
     // session's project dir (projects/<session>/), not the global
     // projects/ root — the serial path's bare writes landed alongside
     // other sessions' files. No session: keep the old global behaviour.
-    const sessionDir = execCtx?.sessionId ? execCtx.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_') : null;
+    // R2-P3-S19-L5: hash-suffixed stem — sanitising alone conflated
+    // colliding session ids into one shared project dir.
+    const sessionDir = execCtx?.sessionId ? projectDirStem(execCtx.sessionId) : null;
     const rel = sessionDir ? `projects/${sessionDir}/${fileName}` : `projects/${fileName}`;
     const abs = path.resolve(process.cwd(), rel);
     await fs.mkdir(path.dirname(abs), { recursive: true });
@@ -2411,7 +2446,8 @@ async function execBoltActions(args: ToolArgs, execCtx?: LiveExecCtx): Promise<T
  * overwrite each other's "nexus-site". Without a session, the old
  * projectName dir (back-compat). Exported for the R2 tests. */
 export function resolveBuildSiteDestDir(sessionId: string | undefined, projectName: string): string {
-  const sessionDir = sessionId ? sessionId.replace(/[^A-Za-z0-9_-]/g, '_') : '';
+  // R2-P3-S19-L5: hash-suffixed stem (projectDirStem) — see execBuildPage.
+  const sessionDir = sessionId ? projectDirStem(sessionId) : '';
   return sessionDir
     ? path.resolve(process.cwd(), 'projects', sessionDir)
     : path.resolve(process.cwd(), 'projects', projectName);
@@ -2529,7 +2565,7 @@ async function execBuildSite(args: ToolArgs, execCtx?: LiveExecCtx): Promise<Too
     await fs.mkdir(destDir, { recursive: true });
     zip.extractAllTo(destDir, true);
     const entries = zip.getEntries().map((e) => e.entryName).slice(0, 20);
-    const previewDir = execCtx?.sessionId ? execCtx.sessionId.replace(/[^A-Za-z0-9_-]/g, '_') : projectName;
+    const previewDir = execCtx?.sessionId ? projectDirStem(execCtx.sessionId) : projectName;
     return { success: true, message: `Site built: ${path.relative(process.cwd(), destDir)}/ (${String(filesMatch?.[1] || entries.length)} file(s)). Files: ${entries.join(', ')}. Preview it at /projects/${previewDir}/index.html.` };
   } catch (err: unknown) {
     return { error: errMsg(err) };
@@ -2654,6 +2690,9 @@ async function execGenerateImage(args: ToolArgs): Promise<ToolResult> {
 async function execFileGrep(args: ToolArgs, execCtx?: LiveExecCtx): Promise<ToolResult> {
   const query = toolString(args.query, '').toLowerCase();
   if (!query) return { error: 'file_grep needs a query.' };
+  // R2-P3-S19-L4: bound the query — it is lowercased/includes-matched
+  // against every scanned line, so an unbounded query is pure waste.
+  if (query.length > 500) return { error: 'file_grep query is too long (500 character cap).' };
   // H2: secret-file guard shared with geminiService (grep_search there).
   // Dynamic import, NOT a static one: geminiService imports nexusTools
   // and spreads it at module top level, so a static import back would
@@ -2752,7 +2791,7 @@ async function execVectorStore(args: ToolArgs, execCtx?: LiveExecCtx): Promise<T
     if (text.length > 20000) return { error: 'vector_store text is too long (20000 character cap).' };
     const embedding = hashEmbed(text);
     const idx = store.vectorStore.findIndex((e) => e.id === id && entryVisibleToOwner(e, owner));
-    const entry: VectorEntry = { id, text, embedding, metadata: {}, ownerKey: owner };
+    const entry: VectorEntry = { id, text, embedding, metadata: {}, ownerKey: storeOwnerKey(owner) };
     if (idx >= 0) store.vectorStore[idx] = entry;
     else store.vectorStore.push(entry);
     // R2 MEMORY F7: enforce the 200 cap in memory at the push site.
@@ -3995,7 +4034,7 @@ async function execRemind(args: ToolArgs, execCtx?: LiveExecCtx): Promise<ToolRe
   if (action === 'add') {
     const parsed = parseReminderInput(toolString(args.input, ''));
     if ('error' in parsed) return { error: parsed.error };
-    const entry = { id: newId('rem'), message: parsed.message, dueAt: parsed.dueAt.toISOString(), fired: false, createdAt: new Date().toISOString(), ownerKey: owner };
+    const entry = { id: newId('rem'), message: parsed.message, dueAt: parsed.dueAt.toISOString(), fired: false, createdAt: new Date().toISOString(), ownerKey: storeOwnerKey(owner) };
     store.reminders.push(entry);
     enforceNexusStoreCaps(store); // R3 MEMORY L9: reminders capped at 200
     saveStoreSoon();
@@ -4045,7 +4084,7 @@ async function execGoals(args: ToolArgs, execCtx?: LiveExecCtx): Promise<ToolRes
     if (mine.some((g) => g.title.toLowerCase() === title.toLowerCase())) {
       return { success: true, message: `Goal "${title}" already exists.` };
     }
-    store.goals.push({ title, progress: 0, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), ownerKey: owner });
+    store.goals.push({ title, progress: 0, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), ownerKey: storeOwnerKey(owner) });
     enforceNexusStoreCaps(store); // R3 MEMORY L9: goals capped at 500
     saveStoreSoon();
     return { success: true, message: `Goal added: "${title}".` };
@@ -4117,6 +4156,8 @@ async function execScheduledBrowse(args: ToolArgs, execCtx?: LiveExecCtx): Promi
   if (action === 'add') {
     const url = toolString(args.url, '').trim();
     if (!url) return { error: 'scheduled_browse add needs a url.' };
+    // R2-P3-S19-L4: bound the stored URL (persisted + echoed in list).
+    if (url.length > 2048) return { error: 'scheduled_browse url is too long (2048 character cap).' };
     // L7: validate kind/interval/URL up front (unknown kind silently
     // became 'offer', Infinity interval was accepted, URL unchecked
     // until fetch).
@@ -4157,7 +4198,7 @@ async function execScheduledBrowse(args: ToolArgs, execCtx?: LiveExecCtx): Promi
       selector: 'body',
       keyword,
       targetPrice,
-      intervalMinutes: interval, createdAt: new Date().toISOString(), ownerKey: owner,
+      intervalMinutes: interval, createdAt: new Date().toISOString(), ownerKey: storeOwnerKey(owner),
     };
     store.watches.push(watch);
     enforceNexusStoreCaps(store); // R3 MEMORY L9: watches capped at 100

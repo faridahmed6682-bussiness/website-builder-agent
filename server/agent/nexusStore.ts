@@ -50,10 +50,29 @@ const MAX_VECTOR_ENTRIES = 200;
  * past the cap until the next save/restart. Callers push onto
  * store.vectorStore directly, so this is the single enforcement point
  * they call right after a push loop. Keeps the newest entries. */
-export function enforceVectorStoreCap(store: NexusStoreShape): void {
-  if (store.vectorStore.length > MAX_VECTOR_ENTRIES) {
-    store.vectorStore = store.vectorStore.slice(-MAX_VECTOR_ENTRIES);
+/** R2-P3-S19-M2: caps are PER OWNER. The arrays are shared across
+ * pairings (visibility is owner-scoped in nexusTools), so a global
+ * slice let one pairing flooding entries evict every other pairing's
+ * goals/reminders/watches/vectors. Bucket by the stamped owner key
+ * (absent = the legacy owner slot; owner-slot adds are stamped
+ * 'legacy' — R2-P3-S19-L2) and keep the newest `cap` entries of EACH
+ * bucket, preserving overall order. */
+function capPerOwner<T extends { ownerKey?: string }>(entries: T[], cap: number): T[] {
+  const keptPerOwner = new Map<string, number>();
+  const keep = new Array<boolean>(entries.length).fill(false);
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const bucket = entries[i].ownerKey || 'legacy';
+    const kept = keptPerOwner.get(bucket) ?? 0;
+    if (kept < cap) {
+      keep[i] = true;
+      keptPerOwner.set(bucket, kept + 1);
+    }
   }
+  return entries.filter((_, i) => keep[i]);
+}
+
+export function enforceVectorStoreCap(store: NexusStoreShape): void {
+  store.vectorStore = capPerOwner(store.vectorStore, MAX_VECTOR_ENTRIES);
 }
 
 /** R3 MEMORY L9: goals / reminders / watches had no caps — one array
@@ -72,9 +91,10 @@ export const NEXUS_MAX_WATCHES = 100;
  * single enforcement point they call right after a push — same shape
  * as enforceVectorStoreCap. Also enforced on load and save. */
 export function enforceNexusStoreCaps(store: NexusStoreShape): void {
-  if (store.goals.length > NEXUS_MAX_GOALS) store.goals = store.goals.slice(-NEXUS_MAX_GOALS);
-  if (store.reminders.length > NEXUS_MAX_REMINDERS) store.reminders = store.reminders.slice(-NEXUS_MAX_REMINDERS);
-  if (store.watches.length > NEXUS_MAX_WATCHES) store.watches = store.watches.slice(-NEXUS_MAX_WATCHES);
+  // Per-owner (R2-P3-S19-M2) — see capPerOwner above.
+  store.goals = capPerOwner(store.goals, NEXUS_MAX_GOALS);
+  store.reminders = capPerOwner(store.reminders, NEXUS_MAX_REMINDERS);
+  store.watches = capPerOwner(store.watches, NEXUS_MAX_WATCHES);
 }
 
 /** D13: drop expired Desh API cache entries. Returns true when anything
@@ -84,6 +104,20 @@ export function enforceNexusStoreCaps(store: NexusStoreShape): void {
  * <district>, unions:<slug>) with no entry cap — cap the cache and
  * evict earliest-expiring first. */
 export const NEXUS_MAX_DESH_CACHE = 200;
+
+/** R2-P3-S19-L4: total serialised-byte cap as well as the entry cap —
+ * each value can be up to the 1 MB deshGet cap, so 200 entries could
+ * bloat the store file toward ~200 MB, rewritten on every save. */
+export const NEXUS_MAX_DESH_CACHE_BYTES = 4_000_000;
+
+function deshEntryBytes(key: string, entry: DeshCacheEntry): number {
+  try {
+    const serialised = JSON.stringify(entry.value) as string | undefined;
+    return serialised === undefined ? Number.POSITIVE_INFINITY : key.length + serialised.length;
+  } catch {
+    return Number.POSITIVE_INFINITY; // unserialisable: evict first
+  }
+}
 
 function pruneDeshCache(store: NexusStoreShape): boolean {
   const now = Date.now();
@@ -101,17 +135,27 @@ function pruneDeshCache(store: NexusStoreShape): boolean {
     }
     kept[k] = v;
   }
-  // Entry cap (L4): keep the latest-expiring entries.
-  const keys = Object.keys(kept);
-  if (keys.length > NEXUS_MAX_DESH_CACHE) {
-    keys.sort((a, b) => kept[b].expiresAt - kept[a].expiresAt);
-    const capped: Record<string, DeshCacheEntry> = {};
-    for (const k of keys.slice(0, NEXUS_MAX_DESH_CACHE)) capped[k] = kept[k];
-    store.deshCache = capped;
-    return true;
+  // Entry cap (L4) + byte cap (R2-P3-S19-L4): keep the latest-expiring
+  // entries until both caps hold; evict earliest-expiring first.
+  const keys = Object.keys(kept).sort((a, b) => kept[b].expiresAt - kept[a].expiresAt);
+  const capped: Record<string, DeshCacheEntry> = {};
+  let totalBytes = 0;
+  for (const k of keys) {
+    if (Object.keys(capped).length >= NEXUS_MAX_DESH_CACHE) { changed = true; continue; }
+    const bytes = deshEntryBytes(k, kept[k]);
+    if (totalBytes + bytes > NEXUS_MAX_DESH_CACHE_BYTES) { changed = true; continue; }
+    capped[k] = kept[k];
+    totalBytes += bytes;
   }
-  if (changed) store.deshCache = kept;
+  if (changed) store.deshCache = capped;
   return changed;
+}
+
+/** Enforce the deshCache caps (expiry + count + bytes) in memory —
+ * called on load, on save, on insert (deshCached) and by the hourly
+ * sweep, so the persisted store can never carry an over-cap cache. */
+export function enforceDeshCacheCaps(store: NexusStoreShape): boolean {
+  return pruneDeshCache(store);
 }
 
 // R2-P2-S19-M7: memoise the in-flight first load. Two concurrent
@@ -252,7 +296,7 @@ async function loadStoreOnce(): Promise<NexusStoreShape> {
   }
   pruneDeshCache(cache);
   enforceNexusStoreCaps(cache);
-  if (cache.vectorStore.length > MAX_VECTOR_ENTRIES) cache.vectorStore = cache.vectorStore.slice(-MAX_VECTOR_ENTRIES);
+  enforceVectorStoreCap(cache);
   return cache;
 }
 
@@ -280,7 +324,8 @@ async function writeStoreNow(): Promise<void> {
   // directly onto the array, so the cap cannot live only in loadStore).
   // R3 MEMORY L9: same for goals/reminders/watches.
   enforceNexusStoreCaps(cache);
-  if (cache.vectorStore.length > MAX_VECTOR_ENTRIES) cache.vectorStore = cache.vectorStore.slice(-MAX_VECTOR_ENTRIES);
+  enforceVectorStoreCap(cache);
+  pruneDeshCache(cache); // R2-P3-S19-L4: byte cap holds in the file too
   await fs.mkdir(DATA_DIR, { recursive: true });
   // D6: atomic tmp+rename (jobs.ts saveJobs pattern) — a crash mid-write
   // used to corrupt the file, and the next load then discarded it.
