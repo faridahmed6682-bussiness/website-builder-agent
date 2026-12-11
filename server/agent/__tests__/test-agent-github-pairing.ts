@@ -118,7 +118,7 @@ globalThis.fetch = (input: unknown, init?: RequestInit): Promise<Response> => {
   return Promise.resolve(new Response(JSON.stringify({ message: 'Bad credentials' }), { status: 401, headers: { 'Content-Type': 'application/json' } }));
 };
 
-const { storeGitHubToken, setCloudHandleForTests } = await import('../githubAuth.ts');
+const { storeGitHubToken, storeLegacyGitHubTokenForTests, setCloudHandleForTests } = await import('../githubAuth.ts');
 // C1b: the legacy token is owner-pairing-only. Isolated registry in
 // the temp cwd: PAIRING_OWNER registers first (claims ownership).
 const { registerPairing, setPairingRegistryFileForTests, setPairingRegistryMirrorForTests } =
@@ -160,7 +160,7 @@ async function waitForJobError(jobId: string, timeoutMs = 30000): Promise<string
 try {
   // Local-only token storage in the temp cwd's data/ dir.
   setCloudHandleForTests(null);
-  const metaLegacy = await storeGitHubToken(TEST_TOKEN_LEGACY, 'oauth', null);
+  const metaLegacy = await storeLegacyGitHubTokenForTests(TEST_TOKEN_LEGACY, 'oauth');
   assert.strictEqual(metaLegacy.login, 'legacy-user');
   const metaA = await storeGitHubToken(TEST_TOKEN_A, 'oauth', PAIRING_A);
   assert.strictEqual(metaA.login, 'user-a');

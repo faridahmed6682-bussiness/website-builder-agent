@@ -244,7 +244,7 @@ setPairingRegistryMirrorForTests(null);
 registerPairing(PAIRING_X);
 
 const { executeServerTool } = await import('../geminiService.ts');
-const { storeGitHubToken, getGitHubTokenWithError, getGitHubToken, deleteStoredGitHubToken } = await import('../githubAuth.ts');
+const { storeGitHubToken, storeLegacyGitHubTokenForTests, getGitHubTokenWithError, getGitHubToken, deleteStoredGitHubToken } = await import('../githubAuth.ts');
 const { resolveGitHubAppInstallationId } = await import('../githubAppToken.ts');
 
 const failures: string[] = [];
@@ -726,7 +726,7 @@ try {
   await check('C1 null pairing: no mint and no legacy credential, bare only', async () => {
     stubGitHubApi(200, { login: OWNER, id: 276883834, avatar_url: 'https://avatars.githubusercontent.com/u/276883834?v=4' });
     try {
-      await storeGitHubToken(DEAD_TOKEN, 'pat', null); // legacy slot
+      await storeLegacyGitHubTokenForTests(DEAD_TOKEN, 'pat'); // legacy slot
     } finally {
       restoreFetch();
     }

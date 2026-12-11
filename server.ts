@@ -4524,7 +4524,15 @@ service cloud.firestore {
     // R2 S01 M-6: the state is bound to the pairing that started the flow,
     // so the callback stores the token in THAT pairing's slot even when
     // the callback arrives without a pairing cookie (see the callback).
-    const state = await newOAuthState(resolvePairingId(req));
+    // C1b: a cookie-less/revoked start is refused here — the store gate
+    // would reject the callback anyway (null never selects the legacy
+    // slot any more), so fail before sending the user to github.com.
+    const pairingId = resolvePairingId(req);
+    if (!pairingId || isPairingRevoked(pairingId)) {
+      res.redirect(oauthRefusalRedirectTarget(new Error('Pair this browser first, then connect GitHub.')));
+      return;
+    }
+    const state = await newOAuthState(pairingId);
     res.redirect(buildAuthorizeUrl(callbackUrl, state));
   }));
   app.get('/api/github/oauth/callback', toAsyncHandler(async (req, res) => {
@@ -4549,9 +4557,9 @@ service cloud.firestore {
     // was observed in the authorize URL and replayed from a fresh
     // browser). A state with no binding (unknown, expired, or already
     // consumed) is refused outright; the cookie is no longer consulted
-    // here at all. A null binding means the flow was started by the
-    // legacy owner (no pairing cookie) — that token correctly lands in
-    // the legacy slot.
+    // here at all. C1b: a null binding (flow started cookie-less before
+    // the start gate existed) is refused by the store gate below and
+    // lands on the error redirect — the legacy slot is never written.
     const bound = await consumeOAuthStateOwner(state);
     if (!bound.ok) { redirect('error=invalid_state'); return; }
     try {

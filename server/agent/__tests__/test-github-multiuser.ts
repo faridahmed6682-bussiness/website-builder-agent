@@ -53,7 +53,7 @@ const {
   normalizePairingId,
   readStoredGitHubToken,
   setCloudHandleForTests,
-  storeGitHubToken,
+  storeGitHubToken, storeLegacyGitHubTokenForTests,
 } = await import('../githubAuth.ts');
 const { resolveGitHubToken } = await import('../githubPush.ts');
 const { registerPairing, setPairingRegistryFileForTests, setPairingRegistryMirrorForTests } =
@@ -241,7 +241,7 @@ try {
 
   await check('each pairing stores in its own Firestore doc, legacy untouched', async () => {
     useCloud();
-    const legacyMeta = await storeGitHubToken(TEST_TOKEN_LEGACY, 'oauth', null);
+    const legacyMeta = await storeLegacyGitHubTokenForTests(TEST_TOKEN_LEGACY, 'oauth');
     assert.strictEqual(legacyMeta.login, 'legacy-user');
     const metaA = await storeGitHubToken(TEST_TOKEN_A, 'oauth', PAIRING_A);
     assert.strictEqual(metaA.login, 'user-a');
@@ -335,7 +335,7 @@ try {
     assert.strictEqual(readA.token, TEST_TOKEN_A);
     assert.strictEqual(await readStoredGitHubToken(PAIRING_B), null, 'B must read null when only A stored locally');
     // Legacy stored locally afterwards stays separate.
-    await storeGitHubToken(TEST_TOKEN_LEGACY, 'pat', null);
+    await storeLegacyGitHubTokenForTests(TEST_TOKEN_LEGACY, 'pat');
     assert.ok(await readIfExists(TOKEN_FILE), 'legacy file must exist after legacy store');
     const readLegacy = await readStoredGitHubToken(null);
     assert.ok(readLegacy);

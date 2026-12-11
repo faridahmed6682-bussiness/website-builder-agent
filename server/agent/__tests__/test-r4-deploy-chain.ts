@@ -87,7 +87,7 @@ const {
 const { findRenderServiceByName, checkRenderService } = await import('../renderApi.ts');
 const { resolveGitHubToken } = await import('../githubPush.ts');
 const {
-  storeGitHubToken,
+  storeGitHubToken, storeLegacyGitHubTokenForTests,
   readStoredGitHubToken,
   deleteStoredGitHubToken,
   disconnectGitHubToken,
@@ -552,7 +552,7 @@ await check('R4-F3: a failed Firestore delete of a deploy record reports false a
 await check('R4-F3: a failed Firestore delete of a GitHub token reports false and the token stays usable', async () => {
   resetStores();
   await writeDeployServicesFile({});
-  await storeGitHubToken('ghp_test-token-r4', 'pat', null);
+  await storeLegacyGitHubTokenForTests('ghp_test-token-r4', 'pat');
   assert.ok(await readStoredGitHubToken(null), 'token must be stored first');
   firestoreBehaviour.failDeletes = true;
   const ok = await deleteStoredGitHubToken(null);
@@ -568,7 +568,7 @@ await check('R4-F3: a failed Firestore delete of a GitHub token reports false an
 await check('R4-F3: a file-only token is kept on disk when the Firestore delete fails', async () => {
   resetStores();
   setCloudHandleForTests(null);
-  await storeGitHubToken('ghp_file-only-r4', 'pat', null);
+  await storeLegacyGitHubTokenForTests('ghp_file-only-r4', 'pat');
   const tokenFile = path.join(TMP_DIR, 'data', 'github-token.enc.json');
   await fs.access(tokenFile);
   setCloudHandleForTests(fakeHandle);
@@ -597,7 +597,7 @@ await check('R4-F3: a file-only token is kept on disk when the Firestore delete 
   await check('R4-F3: disconnectGitHubToken reports failure (not success) when the stored-token delete fails', async () => {
     resetStores();
     await writeDeployServicesFile({});
-    await storeGitHubToken('ghp_test-token-r4', 'pat', null);
+    await storeLegacyGitHubTokenForTests('ghp_test-token-r4', 'pat');
     assert.ok(await readStoredGitHubToken(null), 'token must be stored first');
     firestoreBehaviour.failDeletes = true;
     const result = await disconnectGitHubToken(OWNER_PAIRING);

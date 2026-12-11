@@ -84,7 +84,7 @@ const {
   getGitHubToken,
   getGitHubTokenWithError,
   readStoredGitHubToken,
-  storeGitHubToken,
+  storeGitHubToken, storeLegacyGitHubTokenForTests,
 } = await import('../githubAuth.ts');
 const { pushFilesToGitHub, resolveGitHubToken } = await import('../githubPush.ts');
 const { deployStatus } = await import('../deployService.ts');
@@ -135,7 +135,7 @@ async function assertNoTokenDoor(label: string, pairingId: string | null): Promi
 try {
   // Seed: legacy stored token + env token both live (the dangerous
   // production shape), revoked pairing holds its own stored token.
-  await storeGitHubToken(LEGACY_TOKEN, 'pat', null); // legacy slot
+  await storeLegacyGitHubTokenForTests(LEGACY_TOKEN, 'pat'); // legacy slot
   await storeGitHubToken(REVOKED_TOKEN, 'pat', REVOKED_PAIRING);
   revokePairing(REVOKED_PAIRING); // …then revoked: owner powers gone
   assert.strictEqual(isOwnerPairing(OWNER_PAIRING), true, 'owner pairing must be owner');
@@ -187,6 +187,21 @@ try {
     assert.strictEqual(legacy?.token, LEGACY_TOKEN, 'legacy stored token must survive refused disconnects');
   });
 
+  await check('C1b store door: null/malformed/revoked cannot WRITE the legacy slot', async () => {
+    // The write-side sibling: a cookie-less connect-pat/OAuth caller
+    // used to overwrite the owner's legacy stored token with its own,
+    // which the owner pairing's legacy fallthrough would then use.
+    for (const pairingId of [null, 'not-a-pairing', '', REVOKED_PAIRING]) {
+      await assert.rejects(
+        storeGitHubToken(STRANGER_TOKEN, 'pat', pairingId),
+        /Pair this browser first/,
+        `store for ${String(pairingId)} must refuse`,
+      );
+    }
+    const legacy = await readStoredGitHubToken(null);
+    assert.strictEqual(legacy?.token, LEGACY_TOKEN, 'legacy stored token must survive refused stores');
+  });
+
   await check('C1b owner pairing: legacy stored token still resolves (owner legacy flow)', async () => {
     assert.strictEqual(await resolveGitHubToken(undefined, OWNER_PAIRING), LEGACY_TOKEN);
     const got = await getGitHubToken(OWNER_PAIRING);
@@ -226,7 +241,7 @@ try {
   });
 
   await check('C1b owner pairing: own stored token wins over legacy and env', async () => {
-    await storeGitHubToken(LEGACY_TOKEN, 'pat', null);
+    await storeLegacyGitHubTokenForTests(LEGACY_TOKEN, 'pat');
     await storeGitHubToken(OWNER_OWN_TOKEN, 'pat', OWNER_PAIRING);
     assert.strictEqual(await resolveGitHubToken(undefined, OWNER_PAIRING), OWNER_OWN_TOKEN);
     await deleteStoredGitHubToken(OWNER_PAIRING);

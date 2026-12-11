@@ -39,10 +39,13 @@
 // null/malformed/revoked pairing resolves NOTHING, a valid non-owner
 // (or unknown) pairing resolves only its own slot, and only a
 // recorded owner pairing (pairingRegistry.isOwnerPairing) may fall
-// through to the legacy stored token and then the env var. The raw
-// slot primitives (store/read/deleteStoredGitHubToken) stay slot-
-// addressed for the connect/revoke flows and tests; they are not a
-// resolution door.
+// through to the legacy stored token and then the env var. Storing is
+// gated the same way (storeGitHubToken below): a null/malformed/
+// revoked pairing cannot WRITE the legacy slot either — otherwise a
+// cookie-less connect-pat/OAuth caller could plant its own token
+// where the owner pairing's fallthrough would pick it up. Only the
+// raw read/delete slot primitives stay slot-addressed for the
+// revoke flows and tests; they are not a resolution door.
 import crypto from 'node:crypto';
 import fs from 'fs/promises';
 import path from 'path';
@@ -417,12 +420,44 @@ export function tokenRepoScope(headers: unknown): boolean | null {
 // Store / read / delete
 // ---------------------------------------------------------------------------
 
+/** Connect flow entry point. C1b write gate, mirroring the resolution
+ * gate: a null/malformed/revoked pairing stores NOTHING — it used to
+ * select the legacy slot, so a cookie-less connect-pat or OAuth
+ * callback overwrote the owner's legacy stored token with the
+ * caller's own, which the owner pairing's legacy fallthrough would
+ * then push/deploy with. A valid pairing (owner or not) stores into
+ * its OWN slot only; the legacy slot is read-only legacy state now,
+ * reachable solely through the owner fallthrough above. */
 export async function storeGitHubToken(
   token: string,
   source: 'oauth' | 'pat',
   pairingId?: string | null,
 ): Promise<GitHubConnectionMeta> {
-  const pairing = normalizePairingId(pairingId ?? null);
+  const access = githubTokenAccess(pairingId ?? null);
+  if (!access) {
+    throw new Error('Pair this browser first, then connect GitHub — a GitHub token can only be stored for a paired browser.');
+  }
+  return writeStoredGitHubToken(token, source, access.pairing);
+}
+
+/** Test-only seam: seed the pre-C1b legacy slot (a token stored
+ * before pairings existed) so tests can prove the gate around it.
+ * Production code must use storeGitHubToken — nothing may write the
+ * legacy slot at runtime any more. */
+export async function storeLegacyGitHubTokenForTests(
+  token: string,
+  source: 'oauth' | 'pat',
+): Promise<GitHubConnectionMeta> {
+  return writeStoredGitHubToken(token, source, null);
+}
+
+/** Raw slot writer: `pairing` is an already-normalized pairing id,
+ * or null for the legacy slot (test seeding only — see above). */
+async function writeStoredGitHubToken(
+  token: string,
+  source: 'oauth' | 'pat',
+  pairing: string | null,
+): Promise<GitHubConnectionMeta> {
   const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
   const userRes = await octokit.rest.users.getAuthenticated();
   const user = userRes.data;
