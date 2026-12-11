@@ -283,15 +283,13 @@ export function buildGitHubMcpEnv(token: string): Record<string, string> {
  * contract) — the /api/github/status error path is where that surfaces.
  *
  * F3: a null/empty/malformed pairing is refused HERE, before
- * getGitHubToken is ever consulted — getGitHubToken(null) falls back
- * to the legacy stored token and the GITHUB_TOKEN env var, and
- * neither may ever reach an MCP spawn. A truthy-but-malformed id
- * (e.g. "not-a-pairing") is the same hole: normalizePairingId
- * returns null for it, so getGitHubToken would take the legacy/env
- * fallback too — hence the pairing is validated, not just
- * truthiness-checked. A turn with no (valid) pairing simply has no
- * GitHub token on the MCP path. getGitHubToken itself is NOT
- * changed: it is shared-helper behaviour outside MCP scope.
+ * getGitHubToken is ever consulted — the legacy stored token and
+ * the GITHUB_TOKEN env var may never reach an MCP spawn for a
+ * stranger. C1b closed the same hole inside getGitHubToken itself
+ * (null/malformed/revoked resolve nothing; legacy/env are
+ * owner-pairing-only), so this guard is now defence in depth: a
+ * turn with no (valid) pairing simply has no GitHub token on the
+ * MCP path.
  */
 export async function resolveGitHubMcpToken(pairingId?: string | null): Promise<GitHubMcpToken | null> {
   if (normalizePairingId(pairingId ?? null) === null) return null;

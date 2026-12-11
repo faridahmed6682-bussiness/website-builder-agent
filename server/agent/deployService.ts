@@ -261,7 +261,8 @@ export async function restoreDeployJobs(): Promise<void> {
  * Render service record exists for the requested repo (any branch) OR
  * the legacy env hook is set. Without a repo it reflects the env hook
  * only. `pairingId` (Feature B) selects whose GitHub token the
- * `githubConnected` check reads — null is the legacy/default user.
+ * `githubConnected` check reads — C1b: null/malformed/revoked reads
+ * as not connected (the legacy/env credential is owner-pairing-only).
  */
 export async function deployStatus(opts?: {
   repo?: string;
@@ -1333,8 +1334,11 @@ export function startDeploy(opts: {
       // it — their deploy ends in 'setup-needed' (set RENDER_API_KEY and
       // deploy through the per-pairing API path above instead).
       const hookUrl = process.env.RENDER_DEPLOY_HOOK_URL || '';
-      const callerIsLegacy = (opts.pairingId ?? null) === null;
-      if (!hookUrl || !callerIsLegacy) {
+      // C1b: the hook belongs to the owner — an owner PAIRING fires
+      // it, a cookie-less caller never does (null used to read as
+      // "legacy owner" here, the same bypass as the token gate).
+      const callerIsOwner = isOwnerPairing(opts.pairingId ?? null);
+      if (!hookUrl || !callerIsOwner) {
         update({
           stage: 'setup-needed',
           message: hookUrl
@@ -1371,12 +1375,12 @@ export function startDeploy(opts: {
     } catch (err) {
       const msg = stringField(err, 'message') || String(err);
       if (/GitHub is not connected/.test(msg)) {
-        // R4-F4: the GITHUB_TOKEN env var is legacy-only (L-R2-10) — a
-        // second pairing cannot set a server env var at all, and even
-        // the owner setting it would not connect that pairing. Offer
-        // the env-var alternative only to the legacy caller; a paired
-        // caller gets the Connect GitHub button only.
-        const callerIsLegacy = (opts.pairingId ?? null) === null;
+        // R4-F4 + C1b: the GITHUB_TOKEN env var is owner-only
+        // (L-R2-10) — a second pairing cannot set a server env var at
+        // all, and even the owner setting it would not connect that
+        // pairing. Offer the env-var alternative only to the owner
+        // pairing; everyone else gets the Connect GitHub button only.
+        const callerIsLegacy = isOwnerPairing(opts.pairingId ?? null);
         update({
           stage: 'setup-needed',
           message: 'GitHub is not connected yet.',

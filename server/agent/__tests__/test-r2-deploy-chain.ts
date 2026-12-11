@@ -62,6 +62,16 @@ const {
   startDeploy,
   deriveRenderServiceNames,
 } = await import('../deployService.ts');
+// C1b: deploys push with the env token, which is owner-pairing-only —
+// the ambient deploy legs run as a recorded owner pairing (isolated
+// registry in the temp cwd; first registration claims ownership).
+const OWNER_PAIRING = 'dd'.repeat(16);
+const { registerPairing, setPairingRegistryFileForTests, setPairingRegistryMirrorForTests } =
+  await import('../pairingRegistry.ts');
+setPairingRegistryFileForTests(path.join(TMP_DIR, 'data', 'pairings.json'));
+setPairingRegistryMirrorForTests(null);
+registerPairing(OWNER_PAIRING);
+
 const { findRenderServiceByName, listRenderServices, normalizeRepoRef } = await import('../renderApi.ts');
 import type { Firestore } from 'firebase-admin/firestore';
 
@@ -408,12 +418,12 @@ await check('M-R2-3: deriveRenderServiceNames qualifies with the owner, branch s
 
 await check('M-R2-3: alice/shop and bob/shop deploy to DISTINCT services — the second does NOT 409', async () => {
   ghLogin = 'alice';
-  const jobA = await startDeploy({ sessionId: 'session_test', repo: 'shop' });
+  const jobA = await startDeploy({ sessionId: 'session_test', repo: 'shop', pairingId: OWNER_PAIRING });
   const stageA = await waitForTerminal(jobA.id);
   assert.equal(stageA, 'live', `alice deploy: ${getDeployJob(jobA.id)?.error || stageA}`);
 
   ghLogin = 'bob';
-  const jobB = await startDeploy({ sessionId: 'session_test', repo: 'shop' });
+  const jobB = await startDeploy({ sessionId: 'session_test', repo: 'shop', pairingId: OWNER_PAIRING });
   const stageB = await waitForTerminal(jobB.id);
   assert.equal(stageB, 'live', `bob deploy must not 409: ${getDeployJob(jobB.id)?.error || stageB}`);
 
@@ -422,16 +432,16 @@ await check('M-R2-3: alice/shop and bob/shop deploy to DISTINCT services — the
 });
 
 await check('M-R2-3: stored serviceIds still resolve, and a re-deploy reuses the stored service', async () => {
-  const aliceRecord = await getDeployServiceRecord('alice/shop', 'main', null);
+  const aliceRecord = await getDeployServiceRecord('alice/shop', 'main', OWNER_PAIRING);
   assert.ok(aliceRecord, 'alice record stored');
   assert.equal(aliceRecord.serviceId, 'srv-alice-shop');
-  const bobRecord = await getDeployServiceRecord('bob/shop', 'main', null);
+  const bobRecord = await getDeployServiceRecord('bob/shop', 'main', OWNER_PAIRING);
   assert.ok(bobRecord, 'bob record stored');
   assert.equal(bobRecord.serviceId, 'srv-bob-shop');
 
   const createsBefore = createCalls().length;
   ghLogin = 'alice';
-  const job = await startDeploy({ sessionId: 'session_test', repo: 'shop' });
+  const job = await startDeploy({ sessionId: 'session_test', repo: 'shop', pairingId: OWNER_PAIRING });
   const stage = await waitForTerminal(job.id);
   assert.equal(stage, 'live', `re-deploy: ${getDeployJob(job.id)?.error || stage}`);
   assert.equal(createCalls().length, createsBefore, 're-deploy must reuse the stored service, not create');

@@ -48,6 +48,19 @@ const {
   setCloudHandleForTests,
   storeGitHubToken,
 } = await import('../githubAuth.ts');
+// C1b: legacy-slot resolution is owner-pairing-only, so every ambient
+// "legacy owner" resolution below runs as a recorded owner pairing
+// (isolated registry file; first registration claims ownership). The
+// stored tokens stay in the legacy slot, exactly as production has
+// them, and the owner pairing falls through to them.
+const OWNER_PAIRING = 'f6'.repeat(16);
+const REGISTRY_FILE = path.join(DATA_DIR, 'pairings-token-persist-test.json');
+const { registerPairing, setPairingRegistryFileForTests, setPairingRegistryMirrorForTests } =
+  await import('../pairingRegistry.ts');
+await fs.rm(REGISTRY_FILE, { force: true });
+setPairingRegistryFileForTests(REGISTRY_FILE);
+setPairingRegistryMirrorForTests(null);
+registerPairing(OWNER_PAIRING);
 import type { Firestore } from 'firebase-admin/firestore';
 
 const failures: string[] = [];
@@ -323,7 +336,7 @@ try {
     setEnv('SERVER_AUTH_TOKEN', TEST_SERVER_TOKEN);
     setEnv('GITHUB_TOKEN_ENCRYPTION_KEY', '');
     await storeGitHubToken(TEST_TOKEN_B, 'pat');
-    const result = await disconnectGitHubToken();
+    const result = await disconnectGitHubToken(OWNER_PAIRING);
     assert.strictEqual(result.success, true);
     assert.ok(
       typeof result.message === 'string' && result.message.includes('still valid at GitHub'),
@@ -348,7 +361,7 @@ try {
     setEnv('GITHUB_TOKEN', 'ghp_FAKEENVTOKEN');
     await deleteStoredGitHubToken();
     assert.strictEqual(await readStoredGitHubToken(), null, 'precondition: no stored token');
-    const result = await disconnectGitHubToken();
+    const result = await disconnectGitHubToken(OWNER_PAIRING);
     assert.strictEqual(result.success, true);
     assert.ok(
       typeof result.message === 'string' && result.message.includes('GITHUB_TOKEN'),
@@ -359,7 +372,7 @@ try {
       `env disconnect must say to unset it, got ${result.message ?? 'no message'}`,
     );
     // The warning is honest: the env token is still the live token.
-    const live = await getGitHubToken();
+    const live = await getGitHubToken(OWNER_PAIRING);
     assert.ok(live, 'env token must still be live after the disconnect');
     assert.strictEqual(live.source, 'env');
   });
@@ -370,7 +383,7 @@ try {
     setEnv('GITHUB_TOKEN', undefined);
     await deleteStoredGitHubToken();
     assert.strictEqual(await readStoredGitHubToken(), null, 'precondition: no stored token');
-    const result = await disconnectGitHubToken();
+    const result = await disconnectGitHubToken(OWNER_PAIRING);
     assert.strictEqual(result.success, true);
     assert.strictEqual(result.message, undefined, 'no env token set means nothing to warn about');
     setEnv('GITHUB_TOKEN', 'ghp_FAKEENVTOKEN');
@@ -400,9 +413,9 @@ try {
     const read = await readStoredGitHubToken();
     assert.strictEqual(read, null, 'corrupt token must not read');
     assert.ok(getGitHubTokenReadError(), 'a read error must be recorded for the corrupt token');
-    const token = await getGitHubToken();
+    const token = await getGitHubToken(OWNER_PAIRING);
     assert.strictEqual(token, null, 'getGitHubToken must NOT fall back to the env token when the stored token is undecryptable');
-    const conn = await getGitHubConnection();
+    const conn = await getGitHubConnection(OWNER_PAIRING);
     assert.strictEqual(conn.connected, false, 'status must not report connected on a decrypt failure');
     assert.ok(
       typeof conn.error === 'string' && /could not be decrypted/i.test(conn.error),
@@ -412,7 +425,7 @@ try {
     await removeIfExists(TOKEN_FILE);
     assert.strictEqual(await readStoredGitHubToken(), null, 'precondition: no stored token after removal');
     assert.strictEqual(getGitHubTokenReadError(), null, 'no stored token means no read error');
-    const envToken = await getGitHubToken();
+    const envToken = await getGitHubToken(OWNER_PAIRING);
     assert.ok(envToken, 'env fallback must still work when no stored token exists');
     assert.strictEqual(envToken.source, 'env');
     setEnv('GITHUB_TOKEN', '');
@@ -431,9 +444,9 @@ try {
     await storeGitHubToken(TEST_TOKEN_A, 'oauth');
     fake.failGet = () => true;
     try {
-      const token = await getGitHubToken();
+      const token = await getGitHubToken(OWNER_PAIRING);
       assert.strictEqual(token, null, 'env fallback must be refused when the stored-token read fails');
-      const conn = await getGitHubConnection();
+      const conn = await getGitHubConnection(OWNER_PAIRING);
       assert.strictEqual(conn.connected, false, 'status must not report connected on a read failure');
       assert.ok(
         typeof conn.error === 'string' && /could not be read/i.test(conn.error),
@@ -464,13 +477,14 @@ try {
     setEnv('GITHUB_OAUTH_CLIENT_ID', 'test-client-id');
     setEnv('GITHUB_OAUTH_CLIENT_SECRET', 'test-client-secret');
     revokeStatus = 204;
-    // The connection read (1st get) succeeds; the stored-entry re-read
-    // inside disconnect (2nd get) fails.
+    // The connection reads succeed (owner pairing: own slot, then
+    // legacy slot — gets 1-2); the stored-entry re-reads inside
+    // disconnect (gets 3+) fail.
     let getCalls = 0;
-    fake.failGet = () => ++getCalls === 2;
+    fake.failGet = () => ++getCalls >= 3;
     let result: { success: boolean; error?: string } | undefined;
     try {
-      result = await disconnectGitHubToken();
+      result = await disconnectGitHubToken(OWNER_PAIRING);
     } finally {
       fake.failGet = null;
     }
@@ -497,7 +511,7 @@ try {
     await storeGitHubToken(TEST_TOKEN_A, 'oauth');
     ghScopes = 'read:user';
     try {
-      const conn = await getGitHubConnection();
+      const conn = await getGitHubConnection(OWNER_PAIRING);
       assert.strictEqual(conn.connected, false, 'a scope-less stored token must not report connected');
       assert.ok(
         typeof conn.error === 'string' && /repo scope/.test(conn.error),
@@ -508,7 +522,7 @@ try {
     }
     // With the scope header absent (fine-grained-PAT shape) the token
     // is accepted again.
-    const connOk = await getGitHubConnection();
+    const connOk = await getGitHubConnection(OWNER_PAIRING);
     assert.strictEqual(connOk.connected, true, 'a token with unknown scope must still report connected');
   });
 
@@ -519,7 +533,7 @@ try {
     await storeGitHubToken(TEST_TOKEN_A, 'oauth');
     ghUserStatus = 401;
     try {
-      const conn = await getGitHubConnection();
+      const conn = await getGitHubConnection(OWNER_PAIRING);
       assert.strictEqual(conn.connected, false, 'a revoked stored token must not report connected');
       assert.ok(
         typeof conn.error === 'string' && /rejected|revoked/i.test(conn.error),
@@ -542,7 +556,7 @@ try {
     // GitHub — the revocation cannot be confirmed.
     setEnv('GITHUB_OAUTH_CLIENT_ID', undefined);
     setEnv('GITHUB_OAUTH_CLIENT_SECRET', undefined);
-    const result = await disconnectGitHubToken();
+    const result = await disconnectGitHubToken(OWNER_PAIRING);
     assert.strictEqual(result.success, false, 'failed revocation must not report success');
     assert.ok(
       typeof result.error === 'string' && result.error.includes('still valid'),
@@ -562,7 +576,7 @@ try {
     setEnv('GITHUB_OAUTH_CLIENT_SECRET', 'test-client-secret');
     revokeStatus = 500;
     try {
-      const result = await disconnectGitHubToken();
+      const result = await disconnectGitHubToken(OWNER_PAIRING);
       assert.strictEqual(result.success, false, 'GitHub 500 on revoke must not report success');
       const read = await readStoredGitHubToken();
       assert.ok(read, 'token must be kept after a failed revoke');
@@ -584,7 +598,7 @@ try {
     // stored record instead of staying permanently stuck.
     revokeStatus = 404;
     try {
-      const result = await disconnectGitHubToken();
+      const result = await disconnectGitHubToken(OWNER_PAIRING);
       assert.strictEqual(result.success, true, 'a 404 revoke must not fail disconnect');
       const read = await readStoredGitHubToken();
       assert.strictEqual(read, null, 'token must be deleted after a 404 revoke');
@@ -605,7 +619,7 @@ try {
     setEnv('GITHUB_OAUTH_CLIENT_ID', 'test-client-id');
     setEnv('GITHUB_OAUTH_CLIENT_SECRET', 'test-client-secret');
     revokeStatus = 204;
-    const result = await disconnectGitHubToken();
+    const result = await disconnectGitHubToken(OWNER_PAIRING);
     assert.strictEqual(result.success, true);
     // GITHUB_TOKEN is set (see above), so the env token keeps the
     // connection live after the OAuth token is deleted — the result
@@ -634,7 +648,7 @@ try {
     setEnv('GITHUB_TOKEN_ENCRYPTION_KEY', '');
     setEnv('GITHUB_TOKEN', 'ghp_FAKEENVTOKEN');
     await storeGitHubToken(TEST_TOKEN_B, 'pat');
-    const result = await disconnectGitHubToken();
+    const result = await disconnectGitHubToken(OWNER_PAIRING);
     assert.strictEqual(result.success, true);
     assert.ok(
       typeof result.message === 'string' && result.message.includes('still valid at GitHub'),
@@ -646,7 +660,7 @@ try {
     );
     assert.strictEqual(await readStoredGitHubToken(), null, 'PAT must be deleted locally');
     assert.strictEqual(fake.store.get(tokenDocPath()), undefined, 'Firestore doc must be deleted');
-    const live = await getGitHubToken();
+    const live = await getGitHubToken(OWNER_PAIRING);
     assert.ok(live, 'env token must still be live after the PAT disconnect');
     assert.strictEqual(live.source, 'env');
   });
@@ -654,6 +668,7 @@ try {
   // Restore ambient state.
   globalThis.fetch = realFetch;
   setCloudHandleForTests(null);
+  await removeIfExists(REGISTRY_FILE);
   for (const [k, v] of Object.entries(savedEnv)) setEnv(k, v);
   await removeIfExists(TOKEN_FILE);
   await removeIfExists(KEY_FILE);

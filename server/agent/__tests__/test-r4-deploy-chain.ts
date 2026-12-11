@@ -377,6 +377,16 @@ function resetStores(): void {
 }
 
 const PAIRING = 'bb'.repeat(16); // a valid 32-hex pairing id, no stored token
+// C1b: the legacy stored token + env fallback are owner-pairing-only,
+// so every "legacy owner" leg below runs as a recorded owner pairing
+// (isolated registry in the temp cwd; first registration = owner).
+const OWNER_PAIRING = 'aa'.repeat(16);
+const { registerPairing, setPairingRegistryFileForTests, setPairingRegistryMirrorForTests } =
+  await import('../pairingRegistry.ts');
+setPairingRegistryFileForTests(path.join(TMP_DIR, 'data', 'pairings.json'));
+setPairingRegistryMirrorForTests(null);
+registerPairing(OWNER_PAIRING);
+registerPairing(PAIRING);
 const LEGACY_REC: DeployServiceRecord = {
   serviceId: 'srv-carol',
   repo: 'carol/shop',
@@ -413,8 +423,9 @@ await check('R4-F1: getGitHubToken gives a pairing with no stored token nothing,
   assert.equal(paired, null, 'a second pairing must not inherit the owner env token');
   const conn = await getGitHubConnection(PAIRING);
   assert.equal(conn.connected, false, 'the pairing must report not-connected');
-  const legacy = await getGitHubToken(null);
-  assert.ok(legacy, 'the legacy owner still gets the env token');
+  assert.equal(await getGitHubToken(null), null, 'C1b: a null pairing gets no env token');
+  const legacy = await getGitHubToken(OWNER_PAIRING);
+  assert.ok(legacy, 'the owner pairing still gets the env token');
   assert.equal(legacy.source, 'env');
 });
 
@@ -462,7 +473,7 @@ await check('R4-F4: resolveGitHubToken for a pairing never mentions GITHUB_TOKEN
   process.env.GITHUB_TOKEN = '';
   try {
     await assert.rejects(
-      resolveGitHubToken(undefined, null),
+      resolveGitHubToken(undefined, OWNER_PAIRING),
       (err: unknown) => {
         const msg = err instanceof Error ? err.message : String(err);
         // The legacy owner CAN set the env var, so the alternative stays.
@@ -490,7 +501,7 @@ await check('R4-F4: second-pairing deploy ends setup-needed WITHOUT the impossib
   const savedEnv = process.env.GITHUB_TOKEN;
   process.env.GITHUB_TOKEN = '';
   try {
-    const legacyJob = await startDeploy({ sessionId: 'session_test', repo: 'alice/shop' });
+    const legacyJob = await startDeploy({ sessionId: 'session_test', repo: 'alice/shop', pairingId: OWNER_PAIRING });
     const legacyStage = await waitForTerminal(legacyJob.id);
     assert.equal(legacyStage, 'setup-needed', `legacy deploy must end setup-needed, was ${legacyStage}`);
     const legacy = getDeployJob(legacyJob.id);
@@ -589,7 +600,7 @@ await check('R4-F3: a file-only token is kept on disk when the Firestore delete 
     await storeGitHubToken('ghp_test-token-r4', 'pat', null);
     assert.ok(await readStoredGitHubToken(null), 'token must be stored first');
     firestoreBehaviour.failDeletes = true;
-    const result = await disconnectGitHubToken(null);
+    const result = await disconnectGitHubToken(OWNER_PAIRING);
     assert.strictEqual(result.success, false, 'disconnect must report failure while the Firestore delete fails');
     assert.ok(
       typeof result.error === 'string' && /Could not delete the stored GitHub token/i.test(result.error),
@@ -599,7 +610,7 @@ await check('R4-F3: a file-only token is kept on disk when the Firestore delete 
     assert.ok(stillThere, 'the token must still be readable after a failed disconnect');
     assert.equal(stillThere.meta.login, 'alice');
     firestoreBehaviour.failDeletes = false;
-    const retried = await disconnectGitHubToken(null);
+    const retried = await disconnectGitHubToken(OWNER_PAIRING);
     assert.strictEqual(retried.success, true, 'disconnect must succeed once the delete works');
     assert.equal(await readStoredGitHubToken(null), null, 'token must be gone after a successful disconnect');
   });
@@ -722,9 +733,9 @@ await check('R4-F7: a full deploy whose re-attach cannot be verified ends in err
   });
   behaviour.serviceGetFailures = 99;
   const createsBefore = createdServiceNames.length;
-  // The push itself succeeds under the legacy env token (stubbed GitHub);
+  // The push itself succeeds under the owner env token (stubbed GitHub);
   // the deploy then hits the unverifiable re-attach and must fail loudly.
-  const job = await startDeploy({ sessionId: 'session_test', repo: 'alice/my-shop' });
+  const job = await startDeploy({ sessionId: 'session_test', repo: 'alice/my-shop', pairingId: OWNER_PAIRING });
   const stage = await waitForTerminal(job.id);
   assert.equal(stage, 'error', `unverifiable re-attach must end in error, was ${stage}`);
   const done = getDeployJob(job.id);
@@ -762,9 +773,9 @@ await check('S10-M1: a full deploy whose service list fails ends in error, not a
   behaviour.serviceList = [{ id: 'srv-x', name: 'alice-my-shop', type: 'static_site', repo: 'https://github.com/alice/my-shop', branch: 'main' }];
   behaviour.serviceListFailures = 99; // every list call 500s
   const createsBefore = createdServiceNames.length;
-  // The push itself succeeds under the legacy env token (stubbed GitHub);
+  // The push itself succeeds under the owner env token (stubbed GitHub);
   // the deploy then hits the failing list and must fail loudly.
-  const job = await startDeploy({ sessionId: 'session_test', repo: 'alice/my-shop' });
+  const job = await startDeploy({ sessionId: 'session_test', repo: 'alice/my-shop', pairingId: OWNER_PAIRING });
   const stage = await waitForTerminal(job.id);
   assert.equal(stage, 'error', `failed list must end in error, was ${stage}`);
   const done = getDeployJob(job.id);

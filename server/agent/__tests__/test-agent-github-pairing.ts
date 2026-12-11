@@ -26,6 +26,7 @@ const TEST_TOKEN_B = 'gho_test-agentpair-bbb';
 const PAIRING_A = 'aa'.repeat(16);
 const PAIRING_B = 'bb'.repeat(16);
 const PAIRING_UNKNOWN = 'cc'.repeat(16);
+const PAIRING_OWNER = 'dd'.repeat(16);
 
 process.env.SERVER_AUTH_TOKEN = TEST_SERVER_TOKEN;
 process.env.GITHUB_TOKEN_ENCRYPTION_KEY = '';
@@ -118,6 +119,15 @@ globalThis.fetch = (input: unknown, init?: RequestInit): Promise<Response> => {
 };
 
 const { storeGitHubToken, setCloudHandleForTests } = await import('../githubAuth.ts');
+// C1b: the legacy token is owner-pairing-only. Isolated registry in
+// the temp cwd: PAIRING_OWNER registers first (claims ownership).
+const { registerPairing, setPairingRegistryFileForTests, setPairingRegistryMirrorForTests } =
+  await import('../pairingRegistry.ts');
+setPairingRegistryFileForTests(path.join(TMP_DIR, 'data', 'pairings.json'));
+setPairingRegistryMirrorForTests(null);
+registerPairing(PAIRING_OWNER);
+registerPairing(PAIRING_A);
+registerPairing(PAIRING_B);
 const { executeNexusTool } = await import('../nexusTools.ts');
 const { getDeployJob } = await import('../deployService.ts');
 
@@ -172,10 +182,16 @@ try {
     assert.ok(!(r.message || '').includes('user-b'), `B repos must not leak into A, got: ${r.message || ''}`);
   });
 
-  await check('github_repos with no pairing stays on the legacy token', async () => {
-    const r = (await executeNexusTool('github_repos', {})) as ToolResult;
+  await check('github_repos with no pairing gets NO legacy token (C1b); owner pairing does', async () => {
+    const anon = (await executeNexusTool('github_repos', {})) as ToolResult;
+    assert.ok(
+      (anon.error || '').includes('GitHub is not connected'),
+      `no-pairing caller must be refused, got: ${JSON.stringify(anon)}`,
+    );
+    assert.ok(!(anon.message || '').includes('legacy-user'), 'legacy repos must not leak to a no-pairing caller');
+    const r = (await executeNexusTool('github_repos', {}, { pairingId: PAIRING_OWNER })) as ToolResult;
     assert.ok(!r.error, `expected success, got ${JSON.stringify(r)}`);
-    assert.ok((r.message || '').includes('legacy-user/repo-legacy'), `legacy repos must list, got: ${r.message || ''}`);
+    assert.ok((r.message || '').includes('legacy-user/repo-legacy'), `legacy repos must list for the owner, got: ${r.message || ''}`);
     assert.ok(!(r.message || '').includes('user-a'), `A repos must not leak into legacy, got: ${r.message || ''}`);
   });
 

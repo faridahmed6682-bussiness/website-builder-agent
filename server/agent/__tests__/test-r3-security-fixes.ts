@@ -131,6 +131,14 @@ const { readGeminiKeysFromStores } = await import('../modelChain.ts');
 const { addSystemLog, getSystemLogs, scrubKeyMaterial, sanitizeTestKeyError } = await import('../apiOrchestrator.ts');
 
 setCloudHandleForTests({ db: fake as unknown as Firestore, uid: 'test-uid' });
+// C1b: legacy-slot resolution is owner-pairing-only; the M1 checks run
+// as a recorded owner pairing (isolated registry in the temp cwd).
+const OWNER_PAIRING = 'dd'.repeat(16);
+const { registerPairing, setPairingRegistryFileForTests, setPairingRegistryMirrorForTests } =
+  await import('../pairingRegistry.ts');
+setPairingRegistryFileForTests(path.join(process.cwd(), 'data', 'pairings.json'));
+setPairingRegistryMirrorForTests(null);
+registerPairing(OWNER_PAIRING);
 
 const failures: string[] = [];
 let checks = 0;
@@ -173,11 +181,11 @@ try {
   await check('M1: PAT disconnect with GITHUB_TOKEN set warns about BOTH the PAT and the env token', async () => {
     setEnv('GITHUB_TOKEN', FAKE_GH_ENV);
     await storeGitHubToken(FAKE_GH_PAT, 'pat');
-    const before = await getGitHubConnection();
+    const before = await getGitHubConnection(OWNER_PAIRING);
     const beforeSource = before.connected ? before.source : 'none';
     assert.strictEqual(before.connected, true, 'precondition: stored PAT connected');
     assert.strictEqual(beforeSource, 'pat', 'precondition: source is pat');
-    const result = await disconnectGitHubToken();
+    const result = await disconnectGitHubToken(OWNER_PAIRING);
     assert.strictEqual(result.success, true);
     assert.ok(
       typeof result.message === 'string' && result.message.includes('still valid at GitHub'),
@@ -188,11 +196,11 @@ try {
       `must add the env warning, got ${result.message ?? 'no message'}`,
     );
     assert.strictEqual(await readStoredGitHubToken(), null, 'stored PAT must be deleted');
-    const after = await getGitHubConnection();
+    const after = await getGitHubConnection(OWNER_PAIRING);
     const afterSource = after.connected ? after.source : 'none';
     assert.strictEqual(after.connected, true, 'status must still report connected via env');
     assert.strictEqual(afterSource, 'env', 'status source must be env after the delete');
-    const live = await getGitHubToken();
+    const live = await getGitHubToken(OWNER_PAIRING);
     assert.ok(live, 'env token must still be the live token');
     assert.strictEqual(live.source, 'env');
   });
@@ -200,7 +208,7 @@ try {
   await check('M1: PAT disconnect with NO env token warns about the PAT only', async () => {
     setEnv('GITHUB_TOKEN', undefined);
     await storeGitHubToken(FAKE_GH_PAT, 'pat');
-    const result = await disconnectGitHubToken();
+    const result = await disconnectGitHubToken(OWNER_PAIRING);
     assert.strictEqual(result.success, true);
     assert.ok(
       typeof result.message === 'string' && result.message.includes('still valid at GitHub'),
@@ -210,13 +218,13 @@ try {
       typeof result.message === 'string' && !result.message.includes('GITHUB_TOKEN'),
       `must not warn about an env token that is not set, got ${result.message ?? 'no message'}`,
     );
-    assert.strictEqual((await getGitHubConnection()).connected, false, 'no env token means truly disconnected');
+    assert.strictEqual((await getGitHubConnection(OWNER_PAIRING)).connected, false, 'no env token means truly disconnected');
   });
 
   await check('M1: OAuth disconnect with GITHUB_TOKEN set warns about the env token (no PAT warning)', async () => {
     setEnv('GITHUB_TOKEN', FAKE_GH_ENV);
     await storeGitHubToken('gho_test-oauth-token-r3', 'oauth');
-    const result = await disconnectGitHubToken();
+    const result = await disconnectGitHubToken(OWNER_PAIRING);
     assert.strictEqual(result.success, true);
     assert.ok(
       typeof result.message === 'string' && result.message.includes('GITHUB_TOKEN'),
@@ -227,7 +235,7 @@ try {
       'OAuth disconnect must not carry the PAT warning',
     );
     assert.strictEqual(await readStoredGitHubToken(), null, 'OAuth token must be deleted after a confirmed revocation');
-    const after = await getGitHubConnection();
+    const after = await getGitHubConnection(OWNER_PAIRING);
     const afterSource = after.connected ? after.source : 'none';
     assert.strictEqual(after.connected, true, 'status must still report connected via env');
     assert.strictEqual(afterSource, 'env');
@@ -237,7 +245,7 @@ try {
     setEnv('GITHUB_TOKEN', undefined);
     await deleteStoredGitHubToken();
     assert.strictEqual(await readStoredGitHubToken(), null, 'precondition: no stored token');
-    const result = await disconnectGitHubToken();
+    const result = await disconnectGitHubToken(OWNER_PAIRING);
     assert.strictEqual(result.success, true);
     assert.strictEqual(result.message, undefined, 'nothing live means nothing to warn about');
     setEnv('GITHUB_TOKEN', FAKE_GH_ENV);

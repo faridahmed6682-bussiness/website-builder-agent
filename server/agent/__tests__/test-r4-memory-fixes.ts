@@ -103,6 +103,14 @@ const {
   setCloudHandleForTests,
   storeGitHubToken,
 } = await import('../githubAuth.ts');
+// C1b: legacy-slot resolution is owner-pairing-only; the disconnect
+// check runs as a recorded owner pairing (registry in the temp cwd).
+const OWNER_PAIRING = 'dd'.repeat(16);
+const { registerPairing, setPairingRegistryFileForTests, setPairingRegistryMirrorForTests } =
+  await import('../pairingRegistry.ts');
+setPairingRegistryFileForTests(path.join(process.cwd(), 'data', 'pairings.json'));
+setPairingRegistryMirrorForTests(null);
+registerPairing(OWNER_PAIRING);
 import type { Firestore } from 'firebase-admin/firestore';
 
 const failures: string[] = [];
@@ -238,7 +246,7 @@ try {
       await storeGitHubToken(TEST_TOKEN_PAT, 'pat');
       assert.ok(await readStoredGitHubToken(), 'precondition: PAT must be stored');
       userShouldFail = true;
-      const result = await disconnectGitHubToken();
+      const result = await disconnectGitHubToken(OWNER_PAIRING);
       assert.strictEqual(result.success, true);
       assert.ok(
         typeof result.message === 'string' && result.message.includes('GITHUB_TOKEN'),
@@ -252,7 +260,7 @@ try {
       // And the warning is honest: once GitHub recovers, the env
       // token is live again.
       userShouldFail = false;
-      const live = await getGitHubToken();
+      const live = await getGitHubToken(OWNER_PAIRING);
       assert.ok(live, 'env token must still be live after the disconnect');
       assert.strictEqual(live.source, 'env');
     } finally {

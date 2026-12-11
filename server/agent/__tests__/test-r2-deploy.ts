@@ -67,6 +67,16 @@ const {
   deleteDeployServiceRecord,
   startDeploy,
 } = await import('../deployService.ts');
+// C1b: deploys push with the env token, which is owner-pairing-only —
+// the ambient deploy legs run as a recorded owner pairing (isolated
+// registry in the temp cwd; first registration claims ownership).
+const OWNER_PAIRING = 'dd'.repeat(16);
+const { registerPairing, setPairingRegistryFileForTests, setPairingRegistryMirrorForTests } =
+  await import('../pairingRegistry.ts');
+setPairingRegistryFileForTests(path.join(TMP_DIR, 'data', 'pairings.json'));
+setPairingRegistryMirrorForTests(null);
+registerPairing(OWNER_PAIRING);
+
 const { createJob, listJobs, startJobWorker } = await import('../jobs.ts');
 const { cancelJobTurn, isJobTurnCancelled, isTurnCancelledFor, cancelTurn, isTurnCancelled } =
   await import('../apiOrchestrator.ts');
@@ -366,15 +376,15 @@ await check('H6: unreadable head commit throws and never creates a tree', async 
 // ---------------------------------------------------------------------------
 await check('H9: double startDeploy returns the same running job', async () => {
   setEnv('GITHUB_TOKEN', '');
-  const first = await startDeploy({ sessionId: 'session_test', repo: 'my-shop' });
-  const second = await startDeploy({ sessionId: 'session_test', repo: 'my-shop' });
+  const first = await startDeploy({ sessionId: 'session_test', repo: 'my-shop', pairingId: OWNER_PAIRING });
+  const second = await startDeploy({ sessionId: 'session_test', repo: 'my-shop', pairingId: OWNER_PAIRING });
   assert.equal(second.id, first.id);
   const stage = await waitForDeployTerminal(first.id);
   assert.equal(stage, 'setup-needed');
   // Guard released once terminal: a new deploy starts a new job.
   setEnv('GITHUB_TOKEN', 'test-github-token');
   resetGh();
-  const third = await startDeploy({ sessionId: 'session_test', repo: 'my-shop' });
+  const third = await startDeploy({ sessionId: 'session_test', repo: 'my-shop', pairingId: OWNER_PAIRING });
   assert.notEqual(third.id, first.id);
   await waitForDeployTerminal(third.id);
   // Clean up the record the third deploy stored — later cases set their
@@ -394,13 +404,15 @@ async function fullDeployCase(): Promise<void> {
   renderBehaviour.createUrl = 'https://my-shop.onrender.com';
   setEnv('GITHUB_TOKEN', 'test-github-token');
   setEnv('RENDER_SERVICE_URL', 'https://wrong-env.onrender.com');
-  // Each case sets its own record precondition — start clean.
+  // Each case sets its own record precondition — start clean
+  // (both the legacy key and the owner pairing's key, C1b).
   await deleteDeployServiceRecord('test-user/my-shop', 'main', null);
+  await deleteDeployServiceRecord('test-user/my-shop', 'main', OWNER_PAIRING);
 }
 
 await check('H8: live URL is the service URL, not RENDER_SERVICE_URL', async () => {
   await fullDeployCase();
-  const job = await startDeploy({ sessionId: 'session_test', repo: 'my-shop' });
+  const job = await startDeploy({ sessionId: 'session_test', repo: 'my-shop', pairingId: OWNER_PAIRING });
   const stage = await waitForDeployTerminal(job.id);
   assert.equal(stage, 'live');
   const done = getDeployJob(job.id);
@@ -414,7 +426,7 @@ await check('H10: stored service that 404s is dropped and re-created', async () 
     serviceId: 'srv-dead',
     repo: 'test-user/my-shop',
     branch: 'main',
-    pairingId: null,
+    pairingId: OWNER_PAIRING,
     serviceUrl: 'https://dead.onrender.com',
     createdAtMs: now,
     updatedAtMs: now,
@@ -422,10 +434,10 @@ await check('H10: stored service that 404s is dropped and re-created', async () 
   });
   // GET /v1/services/srv-dead -> 404 (serviceById has no entry for it).
   renderBehaviour.serviceById.set('srv-new', 'https://my-shop.onrender.com');
-  const job = await startDeploy({ sessionId: 'session_test', repo: 'my-shop' });
+  const job = await startDeploy({ sessionId: 'session_test', repo: 'my-shop', pairingId: OWNER_PAIRING });
   const stage = await waitForDeployTerminal(job.id);
   assert.equal(stage, 'live');
-  const record = await getDeployServiceRecord('test-user/my-shop', 'main', null);
+  const record = await getDeployServiceRecord('test-user/my-shop', 'main', OWNER_PAIRING);
   assert.equal(record?.serviceId, 'srv-new');
   assert.ok(renderCalls.some((c) => c.url === 'https://api.render.com/v1/services/srv-dead' && c.method === 'GET'));
   assert.ok(renderCalls.some((c) => c.url === 'https://api.render.com/v1/services' && c.method === 'POST'));
@@ -442,7 +454,7 @@ await check('H11: orphan service re-attached by name, no duplicate create', asyn
   ];
   renderBehaviour.serviceById.set('srv-orphan', 'https://my-shop.onrender.com');
   const createsBefore = renderCalls.filter((c) => c.url === 'https://api.render.com/v1/services' && c.method === 'POST').length;
-  const job = await startDeploy({ sessionId: 'session_test', repo: 'my-shop' });
+  const job = await startDeploy({ sessionId: 'session_test', repo: 'my-shop', pairingId: OWNER_PAIRING });
   const stage = await waitForDeployTerminal(job.id);
   assert.equal(stage, 'live');
   const createsAfter = renderCalls.filter((c) => c.url === 'https://api.render.com/v1/services' && c.method === 'POST').length;
@@ -450,7 +462,7 @@ await check('H11: orphan service re-attached by name, no duplicate create', asyn
   const done = getDeployJob(job.id);
   assert.ok(done?.dashboardUrl?.includes('srv-orphan'), `dashboardUrl was ${done?.dashboardUrl ?? ''}`);
   assert.ok(renderCalls.some((c) => c.url === 'https://api.render.com/v1/services/srv-orphan/deploys' && c.method === 'POST'));
-  const record = await getDeployServiceRecord('test-user/my-shop', 'main', null);
+  const record = await getDeployServiceRecord('test-user/my-shop', 'main', OWNER_PAIRING);
   assert.equal(record?.serviceId, 'srv-orphan');
 });
 

@@ -11,8 +11,9 @@
 // owner's token. Now POST /api/auth/pair mints a per-pairing id
 // (nexus_pair_id cookie) and each pairing stores its token in its own
 // slot: Firestore nexus_users/{uid}/githubTokens/{pairingId} or local
-// file data/github-token-{pairingId}.enc.json. Pairing null keeps the
-// legacy path (existing paired browsers, Bearer-only clients).
+// file data/github-token-{pairingId}.enc.json. C1b: the legacy slot is
+// the OWNER's — only a recorded owner pairing resolves it; a null or
+// malformed pairing resolves nothing.
 //
 // No live GitHub or Firestore needed: Octokit is tested against a
 // stubbed fetch (a different login per test token, matched on the
@@ -31,6 +32,7 @@ const TEST_TOKEN_A = 'gho_test-multiuser-aaa';
 const TEST_TOKEN_B = 'gho_test-multiuser-bbb';
 const PAIRING_A = 'aa'.repeat(16);
 const PAIRING_B = 'bb'.repeat(16);
+const PAIRING_OWNER = 'dd'.repeat(16);
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const TOKEN_FILE = path.join(DATA_DIR, 'github-token.enc.json');
 const KEY_FILE = path.join(DATA_DIR, 'github-enc-key');
@@ -54,6 +56,17 @@ const {
   storeGitHubToken,
 } = await import('../githubAuth.ts');
 const { resolveGitHubToken } = await import('../githubPush.ts');
+const { registerPairing, setPairingRegistryFileForTests, setPairingRegistryMirrorForTests } =
+  await import('../pairingRegistry.ts');
+// C1b: legacy resolution is owner-pairing-only. Isolated registry:
+// PAIRING_OWNER registers first (claims ownership), A/B are non-owners.
+const REGISTRY_FILE = path.join(DATA_DIR, 'pairings-multiuser-test.json');
+await fs.rm(REGISTRY_FILE, { force: true });
+setPairingRegistryFileForTests(REGISTRY_FILE);
+setPairingRegistryMirrorForTests(null);
+registerPairing(PAIRING_OWNER);
+registerPairing(PAIRING_A);
+registerPairing(PAIRING_B);
 import type { Firestore } from 'firebase-admin/firestore';
 
 const failures: string[] = [];
@@ -216,7 +229,7 @@ try {
     setCloudHandleForTests(null);
   };
 
-  await check('invalid pairing ids normalize to the legacy slot', () => {
+  await check('invalid pairing ids normalize to null (no slot, C1b)', () => {
     assert.strictEqual(normalizePairingId(null), null);
     assert.strictEqual(normalizePairingId(undefined), null);
     assert.strictEqual(normalizePairingId(''), null);
@@ -245,7 +258,10 @@ try {
 
   await check('each pairing reads only its own token (no cross-slot fallback)', async () => {
     useCloud();
-    const legacy = await getGitHubToken(null);
+    // C1b: the legacy token resolves for the OWNER pairing only —
+    // a null pairing gets nothing.
+    assert.strictEqual(await getGitHubToken(null), null, 'null pairing must not resolve the legacy token');
+    const legacy = await getGitHubToken(PAIRING_OWNER);
     assert.ok(legacy);
     assert.strictEqual(legacy.token, TEST_TOKEN_LEGACY);
     const a = await getGitHubToken(PAIRING_A);
@@ -262,7 +278,7 @@ try {
     const connB = await getGitHubConnection(PAIRING_B);
     assert.ok(connB.connected);
     assert.strictEqual(connB.login, 'user-b');
-    const connLegacy = await getGitHubConnection(null);
+    const connLegacy = await getGitHubConnection(PAIRING_OWNER);
     assert.ok(connLegacy.connected);
     assert.strictEqual(connLegacy.login, 'legacy-user');
     assert.strictEqual(getGitHubTokenReadError(), null);
@@ -273,7 +289,7 @@ try {
     // resolveGitHubToken is the exact function the deploy push calls.
     const tokenForA = await resolveGitHubToken(undefined, PAIRING_A);
     const tokenForB = await resolveGitHubToken(undefined, PAIRING_B);
-    const tokenForLegacy = await resolveGitHubToken(undefined, null);
+    const tokenForLegacy = await resolveGitHubToken(undefined, PAIRING_OWNER);
     assert.strictEqual(tokenForA, TEST_TOKEN_A);
     assert.strictEqual(tokenForB, TEST_TOKEN_B);
     assert.strictEqual(tokenForLegacy, TEST_TOKEN_LEGACY);
@@ -336,6 +352,7 @@ try {
   // Restore ambient state.
   globalThis.fetch = realFetch;
   setCloudHandleForTests(null);
+  await removeIfExists(REGISTRY_FILE);
   for (const [k, v] of Object.entries(savedEnv)) setEnv(k, v);
   await removeIfExists(TOKEN_FILE);
   await removeIfExists(TOKEN_FILE_A);

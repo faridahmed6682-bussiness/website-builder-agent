@@ -58,8 +58,14 @@ const {
   startDeploy,
   storeDeployServiceRecord,
 } = await import('../deployService.ts');
-const { registerPairing, resetPairingRegistryForTests, setPairingRegistryMirrorForTests } =
+const { registerPairing, resetPairingRegistryForTests, setPairingRegistryFileForTests, setPairingRegistryMirrorForTests } =
   await import('../pairingRegistry.ts');
+// C1b: deploys push with the env token, which is owner-pairing-only —
+// the ambient deploy legs run as a recorded owner pairing.
+const OWNER_PAIRING = 'dd'.repeat(16);
+setPairingRegistryFileForTests(path.join(TMP_DIR, 'data', 'pairings.json'));
+setPairingRegistryMirrorForTests(null);
+registerPairing(OWNER_PAIRING);
 const { getOwnerId } = await import('../renderApi.ts');
 import type { Firestore } from 'firebase-admin/firestore';
 
@@ -327,7 +333,7 @@ try {
     setEnv('RENDER_DEPLOY_HOOK_URL', undefined);
     renderCalls.length = 0;
     creates = 0;
-    const job = await startDeploy({ sessionId: 'session_test', repo: 'test-user/my-shop' });
+    const job = await startDeploy({ sessionId: 'session_test', repo: 'test-user/my-shop', pairingId: OWNER_PAIRING });
     const done = await waitForTerminal(job.id);
     assert.strictEqual(done.stage, 'live', `expected live, got ${done.stage}: ${done.error || done.message}`);
     assert.strictEqual(done.liveUrl, 'https://my-shop.onrender.com');
@@ -342,7 +348,7 @@ try {
     const details = createBody.serviceDetails as Record<string, unknown>;
     assert.strictEqual(details.publishPath, '.');
     assert.strictEqual(renderCallsOf('POST', '/deploys').length, 0, 'no trigger call on first deploy');
-    const record = await getDeployServiceRecord('test-user/my-shop', 'main');
+    const record = await getDeployServiceRecord('test-user/my-shop', 'main', OWNER_PAIRING);
     assert.ok(record, 'record stored');
     assert.strictEqual(record.serviceId, 'srv-first');
     assert.strictEqual(record.repo, 'test-user/my-shop');
@@ -353,7 +359,7 @@ try {
 
   await check('second deploy reuses serviceId and triggers with the pushed commit SHA', async () => {
     const before = renderCalls.length;
-    const job = await startDeploy({ sessionId: 'session_test', repo: 'test-user/my-shop' });
+    const job = await startDeploy({ sessionId: 'session_test', repo: 'test-user/my-shop', pairingId: OWNER_PAIRING });
     const done = await waitForTerminal(job.id);
     assert.strictEqual(done.stage, 'live', `expected live, got ${done.stage}: ${done.error || done.message}`);
     assert.strictEqual(createCalls().length, 1, 'no second create');
@@ -365,29 +371,29 @@ try {
   });
 
   await check('different repo creates a second service', async () => {
-    const job = await startDeploy({ sessionId: 'session_test', repo: 'test-user/other-shop' });
+    const job = await startDeploy({ sessionId: 'session_test', repo: 'test-user/other-shop', pairingId: OWNER_PAIRING });
     const done = await waitForTerminal(job.id);
     assert.strictEqual(done.stage, 'live', `expected live, got ${done.stage}: ${done.error || done.message}`);
     assert.strictEqual(createCalls().length, 2, 'second create for the new repo');
-    const record = await getDeployServiceRecord('test-user/other-shop', 'main');
+    const record = await getDeployServiceRecord('test-user/other-shop', 'main', OWNER_PAIRING);
     assert.ok(record, 'second record stored');
     assert.strictEqual(record.serviceId, 'srv-second');
-    const first = await getDeployServiceRecord('test-user/my-shop', 'main');
+    const first = await getDeployServiceRecord('test-user/my-shop', 'main', OWNER_PAIRING);
     assert.ok(first, 'first record still stored');
     assert.strictEqual(first.serviceId, 'srv-first', 'first record untouched');
   });
 
   await check('deployStatus is repo-aware', async () => {
     setEnv('RENDER_DEPLOY_HOOK_URL', undefined);
-    const mine = await deployStatus({ repo: 'test-user/my-shop' });
+    const mine = await deployStatus({ repo: 'test-user/my-shop', pairingId: OWNER_PAIRING });
     assert.strictEqual(mine.deployHookConfigured, true);
     assert.strictEqual(mine.renderApiConfigured, true);
-    const other = await deployStatus({ repo: 'test-user/no-such-repo' });
+    const other = await deployStatus({ repo: 'test-user/no-such-repo', pairingId: OWNER_PAIRING });
     assert.strictEqual(other.deployHookConfigured, false);
-    const noRepo = await deployStatus();
+    const noRepo = await deployStatus({ pairingId: OWNER_PAIRING });
     assert.strictEqual(noRepo.deployHookConfigured, false);
     setEnv('RENDER_DEPLOY_HOOK_URL', 'https://api.render.com/deploy/srv-x?key=test');
-    const hook = await deployStatus({ repo: 'test-user/no-such-repo' });
+    const hook = await deployStatus({ repo: 'test-user/no-such-repo', pairingId: OWNER_PAIRING });
     assert.strictEqual(hook.deployHookConfigured, true, 'env hook still counts');
     setEnv('RENDER_DEPLOY_HOOK_URL', undefined);
   });
@@ -395,7 +401,7 @@ try {
   await check('missing API key + no env hook falls back to setup-needed', async () => {
     setEnv('RENDER_API_KEY', undefined);
     setEnv('RENDER_DEPLOY_HOOK_URL', undefined);
-    const job = await startDeploy({ sessionId: 'session_test', repo: 'test-user/no-key-shop' });
+    const job = await startDeploy({ sessionId: 'session_test', repo: 'test-user/no-key-shop', pairingId: OWNER_PAIRING });
     const done = await waitForTerminal(job.id);
     assert.strictEqual(done.stage, 'setup-needed');
     assert.ok(done.setupNeeded && done.setupNeeded.length > 0, 'setup steps present');
@@ -405,7 +411,7 @@ try {
   await check('API create failure surfaces as job error (no fake live)', async () => {
     createShouldFail = true;
     try {
-      const job = await startDeploy({ sessionId: 'session_test', repo: 'test-user/broken-shop' });
+      const job = await startDeploy({ sessionId: 'session_test', repo: 'test-user/broken-shop', pairingId: OWNER_PAIRING });
       const done = await waitForTerminal(job.id);
       assert.strictEqual(done.stage, 'error');
       assert.ok((done.error || '').includes('401'), `error should carry the Render status, got: ${done.error || ''}`);
@@ -421,7 +427,7 @@ try {
     listShouldFail = true;
     const createsBefore = createCalls().length;
     try {
-      const job = await startDeploy({ sessionId: 'session_test', repo: 'test-user/list-fail-shop' });
+      const job = await startDeploy({ sessionId: 'session_test', repo: 'test-user/list-fail-shop', pairingId: OWNER_PAIRING });
       const done = await waitForTerminal(job.id);
       assert.strictEqual(done.stage, 'error');
       assert.ok((done.error || '').includes('Could not list Render services'), `error should name the list failure, got: ${done.error || ''}`);
@@ -484,20 +490,20 @@ try {
   await check('JSON fallback stores + reports the record when Firestore is not configured', async () => {
     setDeployServicesCloudHandleForTests(null);
     try {
-      const job = await startDeploy({ sessionId: 'session_test', repo: 'test-user/json-shop' });
+      const job = await startDeploy({ sessionId: 'session_test', repo: 'test-user/json-shop', pairingId: OWNER_PAIRING });
       const done = await waitForTerminal(job.id);
       assert.strictEqual(done.stage, 'live', `expected live, got ${done.stage}: ${done.error || done.message}`);
       const raw = await fs.readFile(path.join(TMP_DIR, 'data', 'deploy-services.json'), 'utf-8');
       const parsed: unknown = JSON.parse(raw);
       assert.ok(parsed && typeof parsed === 'object', 'fallback file written');
       // S18-H6: doc keys are (pairing, repo, branch) — the pairing
-      // segment comes first, so this legacy-owner record is keyed
-      // 'legacy__test-user__json-shop__main'.
-      const key = 'legacy__test-user__json-shop__main';
+      // segment comes first, so this owner-pairing record is keyed
+      // '<ownerPairing>__test-user__json-shop__main'.
+      const key = `${OWNER_PAIRING}__test-user__json-shop__main`;
       const stored = (parsed as Record<string, Record<string, unknown>>)[key];
       assert.ok(stored, `record under key ${key}`);
       assert.strictEqual(typeof stored.serviceId, 'string');
-      const status = await deployStatus({ repo: 'test-user/json-shop' });
+      const status = await deployStatus({ repo: 'test-user/json-shop', pairingId: OWNER_PAIRING });
       assert.strictEqual(status.deployHookConfigured, true, 'status reads the JSON fallback record');
     } finally {
       setDeployServicesCloudHandleForTests({ db: fakeDb as unknown as Firestore, uid: 'test-uid' });
@@ -510,7 +516,7 @@ try {
     await storeDeployServiceRecord({ serviceId: 'srv-bob', repo: 'bob/my-shop', branch: 'main', pairingId: null, createdAtMs: 2, updatedAtMs: 2, schemaVersion: 1 });
     const ambiguous = await findDeployServiceRecordForRepo('my-shop');
     assert.strictEqual(ambiguous, null, 'bare name with two owners must be ambiguous, not first-match');
-    const status = await deployStatus({ repo: 'my-shop' });
+    const status = await deployStatus({ repo: 'my-shop', pairingId: OWNER_PAIRING });
     assert.strictEqual(status.deployHookConfigured, false, 'ambiguous bare name must not claim a hook is configured');
     // The full owner/repo still resolves exactly.
     const alice = await findDeployServiceRecordForRepo('alice/my-shop');
@@ -526,7 +532,7 @@ try {
     const only = await findDeployServiceRecordForRepo('solo-shop');
     assert.ok(only, 'single suffix match must still resolve');
     assert.strictEqual(only.serviceId, 'srv-carol');
-    const status = await deployStatus({ repo: 'solo-shop' });
+    const status = await deployStatus({ repo: 'solo-shop', pairingId: OWNER_PAIRING });
     assert.strictEqual(status.deployHookConfigured, true, 'single match must report the hook configured');
   });
 
@@ -536,6 +542,10 @@ try {
   await check('R2 M2: legacy deploy record resolves for an owner pairing, stays hidden from a foreign pairing', async () => {
     // No cloud mirror in this test — the registry is file-only under tmp.
     setPairingRegistryMirrorForTests(null);
+    // Fresh registry file: OWNER_PAIRING above already claimed
+    // ownership in the first file, and this check needs its own
+    // first-registration owner.
+    setPairingRegistryFileForTests(path.join(TMP_DIR, 'data', 'pairings-r2m2.json'));
     resetPairingRegistryForTests();
     // First registration claims ownership; the second pairing is foreign.
     registerPairing('pairing-owner');

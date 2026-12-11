@@ -60,6 +60,17 @@ function restoreFetch(): void {
 
 const { deployStatus } = await import('../deployService.ts');
 const { getGitHubTokenWithError } = await import('../githubAuth.ts');
+// C1b: the legacy stored token + env fallback are owner-pairing-only,
+// so the connected cases run as a recorded owner pairing (isolated
+// registry file); a null pairing must read not-connected.
+const OWNER_PAIRING = 'e5'.repeat(16);
+const REGISTRY_FILE = path.join(DATA_DIR, 'pairings-deploy-status-test.json');
+const { registerPairing, setPairingRegistryFileForTests, setPairingRegistryMirrorForTests } =
+  await import('../pairingRegistry.ts');
+await fs.rm(REGISTRY_FILE, { force: true });
+setPairingRegistryFileForTests(REGISTRY_FILE);
+setPairingRegistryMirrorForTests(null);
+registerPairing(OWNER_PAIRING); // first registration claims ownership
 
 const failures: string[] = [];
 let checks = 0;
@@ -123,8 +134,10 @@ try {
     // the `repo` scope, so the env branch accepts it.
     stubGitHubApi(200, { login: 'test-user', id: 1, avatar_url: 'https://avatars.githubusercontent.com/u/1?v=4' });
     try {
-      const s = await deployStatus();
+      const s = await deployStatus({ pairingId: OWNER_PAIRING });
       assert.strictEqual(s.githubConnected, true);
+      const anon = await deployStatus();
+      assert.strictEqual(anon.githubConnected, false, 'C1b: null pairing must not see the env token');
     } finally {
       restoreFetch();
     }
@@ -138,9 +151,9 @@ try {
     // the clear rejection error and deployStatus reports not-connected.
     stubGitHubApi(401, { message: 'Bad credentials', documentation_url: 'https://docs.github.com/rest' });
     try {
-      const s = await deployStatus();
+      const s = await deployStatus({ pairingId: OWNER_PAIRING });
       assert.strictEqual(s.githubConnected, false);
-      const refused = await getGitHubTokenWithError(null);
+      const refused = await getGitHubTokenWithError(OWNER_PAIRING);
       assert.strictEqual(refused.token, null, `401 must refuse the env token, got: ${JSON.stringify(refused)}`);
       assert.ok(String(refused.error || '').includes('rejected by GitHub'), `401 refusal must say the token was rejected, got: ${String(refused.error || '')}`);
       assert.ok(String(refused.error || '').includes('401'), `401 refusal must name the status, got: ${String(refused.error || '')}`);
@@ -159,8 +172,10 @@ try {
   await check('stored OAuth token, no env token -> connected (regression)', async () => {
     setEnv('GITHUB_TOKEN', undefined);
     await writeStoredToken();
-    const s = await deployStatus();
+    const s = await deployStatus({ pairingId: OWNER_PAIRING });
     assert.strictEqual(s.githubConnected, true);
+    const anon = await deployStatus();
+    assert.strictEqual(anon.githubConnected, false, 'C1b: null pairing must not see the legacy stored token');
   });
 
   await check('other flags still reflect env vars only', async () => {
@@ -182,6 +197,7 @@ try {
   // Restore ambient state.
   restoreFetch();
   for (const [k, v] of Object.entries(savedEnv)) setEnv(k, v);
+  await fs.rm(REGISTRY_FILE, { force: true });
   await removeStoredToken();
   if (backupTokenFile !== null) {
     await fs.writeFile(TOKEN_FILE, backupTokenFile, { mode: 0o600 });

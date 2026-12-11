@@ -26,24 +26,59 @@
 // decrypts under a pairing path. HARD rule: one pairing's stored token is
 // NEVER used for another pairing's deploy — the read/write paths below
 // always resolve the slot from the given pairingId and never fall back
-// to a different pairing's slot. (The GITHUB_TOKEN env var remains a
-// site-wide fallback for every pairing, as before.)
+// to a different pairing's slot.
+//
+// C1b (Pass 2 Critical, sibling of the C1 github_import mint gate):
+// the LEGACY slot and the GITHUB_TOKEN env var are the OWNER's
+// credential, and "no pairing" used to select them — any cookie-less
+// or malformed-pairing caller resolved the owner's token through
+// every GitHub tool, push/deploy, status and connection door. Token
+// RESOLUTION (getGitHubTokenWithError / getGitHubConnection /
+// disconnectGitHubToken below) is therefore pairing-bound at this
+// shared point, so a future caller cannot forget the gate: a
+// null/malformed/revoked pairing resolves NOTHING, a valid non-owner
+// (or unknown) pairing resolves only its own slot, and only a
+// recorded owner pairing (pairingRegistry.isOwnerPairing) may fall
+// through to the legacy stored token and then the env var. The raw
+// slot primitives (store/read/deleteStoredGitHubToken) stay slot-
+// addressed for the connect/revoke flows and tests; they are not a
+// resolution door.
 import crypto from 'node:crypto';
 import fs from 'fs/promises';
 import path from 'path';
 import type { Firestore } from 'firebase-admin/firestore';
 import { Octokit } from 'octokit';
 import { getCloudUid, getFirestoreDb } from './durableMemory.ts';
+import { isOwnerPairing, isPairingRevoked } from './pairingRegistry.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const TOKEN_FILE = path.join(DATA_DIR, 'github-token.enc.json');
 const KEY_FILE = path.join(DATA_DIR, 'github-enc-key');
 
 /** A pairing id is a 128-bit random hex id minted at pair time (see
- * server/auth.ts). Anything else is not a pairing — treat it as legacy. */
+ * server/auth.ts). Anything else is not a pairing — it selects NO
+ * slot at resolution time (C1b), never the legacy one. */
 const PAIRING_ID_RE = /^[0-9a-f]{32}$/;
 export function normalizePairingId(value: string | null | undefined): string | null {
   return typeof value === 'string' && PAIRING_ID_RE.test(value) ? value : null;
+}
+
+/** C1b: who may resolve a GitHub token, and how far the fallthrough
+ * may go. Null = no access at all (null/malformed/revoked pairing —
+ * in particular NOT the legacy slot and NOT the env var, which are
+ * the owner's credential). `mayUseLegacy` is true only for a
+ * recorded owner pairing: its own slot first, then the legacy stored
+ * token, then GITHUB_TOKEN. A valid non-owner or unknown pairing
+ * resolves its own slot only. Never derive this from
+ * ownerKeyForPairing/isOwnerKey — null maps to the legacy owner key
+ * there, which is exactly the hole being closed. */
+function githubTokenAccess(
+  pairingId: string | null | undefined,
+): { pairing: string; mayUseLegacy: boolean } | null {
+  const pairing = normalizePairingId(pairingId ?? null);
+  if (pairing === null) return null;
+  if (isPairingRevoked(pairing)) return null;
+  return { pairing, mayUseLegacy: isOwnerPairing(pairing) };
 }
 
 /** Local token file for a pairing: the legacy file for null, a per-pairing
@@ -550,12 +585,35 @@ export interface GitHubDisconnectResult {
  *   rule the route already applied to the delete step).
  */
 export async function disconnectGitHubToken(pairingId?: string | null): Promise<GitHubDisconnectResult> {
-  const conn = await getGitHubConnection(pairingId ?? null);
-  // The stored token at entry is needed for the OAuth revoke below
+  // C1b: disconnect is a resolution door too — a null/malformed/
+  // revoked pairing must not revoke or delete the OWNER's legacy
+  // stored token (it used to, by selecting the legacy slot).
+  const access = githubTokenAccess(pairingId ?? null);
+  if (!access) {
+    return { success: false, error: 'GitHub is not connected for this browser pairing — pair this browser first, then disconnect.' };
+  }
+  const conn = await getGitHubConnection(access.pairing);
+  // The stored tokens at entry are needed for the OAuth revoke below
   // and for the PAT warning. The env case is decided by the POST-delete
-  // re-read (R3 M1), not by this snapshot.
-  const storedAtEntry = await readStoredGitHubToken(pairingId ?? null);
-  const storedSource = storedAtEntry?.meta.source;
+  // re-read (R3 M1), not by this snapshot. An owner pairing disconnects
+  // BOTH its own slot and the legacy slot (C1b owner flow): deleting
+  // only its own would resurrect the legacy connection on the next
+  // read, the same coexistence trap as R3 M1.
+  const entryReads = [
+    await readStoredGitHubTokenWithError(access.pairing),
+    ...(access.mayUseLegacy ? [await readStoredGitHubTokenWithError(null)] : []),
+  ];
+  // An entry that cannot be READ (decrypt/Firestore failure) might be
+  // a live OAuth token: deleting it unrevoked would leave it valid
+  // at GitHub with no handle left (R2-P1-S06-L3, extended to both
+  // owner slots). Fail and keep everything so disconnect can retry.
+  if (entryReads.some((read) => read.error)) {
+    return { success: false, error: 'Could not confirm revocation of the GitHub OAuth token — the stored token could not be read, so the token is still valid and still stored. Try disconnecting again.' };
+  }
+  const storedEntries = entryReads
+    .filter((read) => read.token !== null)
+    .map((read) => ({ token: read.token as string, meta: read.meta as GitHubConnectionMeta }));
+  const storedAtEntry = storedEntries[0] ?? null;
   // R2-P1-S06-L3: when the connection says OAuth but the stored entry
   // could not be read, revocation cannot be confirmed — fail instead
   // of deleting the stored copy and reporting success with a live
@@ -566,51 +624,59 @@ export async function disconnectGitHubToken(pairingId?: string | null): Promise<
   // stored OAuth token — the revoke must still be attempted from the
   // stored record, or an outage would delete the token without
   // revoking it.
-  if ((conn.connected && conn.source === 'oauth') || storedSource === 'oauth') {
+  if ((conn.connected && conn.source === 'oauth') || storedEntries.some((e) => e.meta.source === 'oauth')) {
     if (!storedAtEntry) {
       return { success: false, error: 'Could not confirm revocation of the GitHub OAuth token — the stored token could not be read, so the token is still valid and still stored. Try disconnecting again.' };
     }
-    const revocation = await revokeOAuthToken(storedAtEntry.token);
-    // M2 (2026-12-09): a token the user already revoked in GitHub
-    // Settings answers 404 — there is nothing left to revoke, so
-    // the stored record is deleted instead of leaving disconnect
-    // permanently stuck (every retry failed the same way while
-    // status kept reporting the dead token as connected). Only a
-    // genuinely unconfirmed revocation (no OAuth App, 5xx,
-    // network failure) keeps the token and reports an error.
-    if (!revocation.revoked && !revocation.alreadyGone) {
-      return { success: false, error: 'Could not revoke the GitHub OAuth token — GitHub did not confirm revocation, so the token is still valid and still stored. Try disconnecting again.' };
-    }
-    if (revocation.alreadyGone) {
-      console.error('[github-auth] GitHub OAuth token was already revoked at GitHub (404) — deleting the stored record.');
+    // C1b: revoke EVERY stored OAuth entry this disconnect deletes
+    // (owner: own slot + legacy slot) — deleting one unrevoked would
+    // leave a live token with no handle left to revoke it with.
+    for (const entry of storedEntries.filter((e) => e.meta.source === 'oauth')) {
+      const revocation = await revokeOAuthToken(entry.token);
+      // M2 (2026-12-09): a token the user already revoked in GitHub
+      // Settings answers 404 — there is nothing left to revoke, so
+      // the stored record is deleted instead of leaving disconnect
+      // permanently stuck (every retry failed the same way while
+      // status kept reporting the dead token as connected). Only a
+      // genuinely unconfirmed revocation (no OAuth App, 5xx,
+      // network failure) keeps the token and reports an error.
+      if (!revocation.revoked && !revocation.alreadyGone) {
+        return { success: false, error: 'Could not revoke the GitHub OAuth token — GitHub did not confirm revocation, so the token is still valid and still stored. Try disconnecting again.' };
+      }
+      if (revocation.alreadyGone) {
+        console.error('[github-auth] GitHub OAuth token was already revoked at GitHub (404) — deleting the stored record.');
+      }
     }
   }
-  const deleted = await deleteStoredGitHubToken(pairingId ?? null);
+  const deletedOwn = await deleteStoredGitHubToken(access.pairing);
+  const deletedLegacy = access.mayUseLegacy ? await deleteStoredGitHubToken(null) : true;
+  const deleted = deletedOwn && deletedLegacy;
   if (!deleted) {
     return { success: false, error: 'Could not delete the stored GitHub token — the cloud store was unreachable and the token is still stored. Try disconnecting again.' };
   }
   // R3 M1: re-read the connection AFTER the delete instead of trusting
   // the at-entry snapshot — a stored token and GITHUB_TOKEN can
   // coexist, and only the post-delete read knows what is still live.
-  const after = await getGitHubConnection(pairingId ?? null);
+  const after = await getGitHubConnection(access.pairing);
   // R4 L2: the live re-read alone cannot decide the env warning — its
   // env branch returns `connected: false` on ANY Octokit throw, so a
   // disconnect during a GitHub outage would return a bare success
   // while GITHUB_TOKEN stays live (and the next status check, once
   // GitHub recovers, reports connected again). The env var's presence
-  // decides the warning as well as the live re-read: for the legacy
-  // caller (the only caller the env fallback applies to) a set
+  // decides the warning as well as the live re-read: for the owner
+  // pairing (C1b: the only caller the env fallback applies to) a set
   // GITHUB_TOKEN means the env warning applies even when the live
-  // check failed. A paired caller never gets this message — the env
-  // fallback is legacy-only (see getGitHubToken / getGitHubConnection).
+  // check failed. A non-owner pairing never gets this message — the
+  // env fallback is owner-only (see getGitHubToken /
+  // getGitHubConnection).
   const envStillLive = (after.connected && after.source === 'env') ||
-    (normalizePairingId(pairingId ?? null) === null && Boolean(process.env.GITHUB_TOKEN?.trim()));
+    (access.mayUseLegacy && Boolean(process.env.GITHUB_TOKEN?.trim()));
   const messages: string[] = [];
   // R2-P1-S06-L4: the stored entry's meta also decides the PAT
   // warning — getGitHubConnection now live-verifies, so during a
   // GitHub outage it reports not-connected for a stored PAT and the
   // warning would be lost even though the token is deleted.
-  if ((conn.connected && conn.source === 'pat') || storedSource === 'pat') {
+  if ((conn.connected && conn.source === 'pat') || storedEntries.some((e) => e.meta.source === 'pat')) {
     messages.push(PAT_DISCONNECT_MESSAGE);
   }
   if (envStillLive) {
@@ -628,7 +694,13 @@ export async function disconnectGitHubToken(pairingId?: string | null): Promise<
  * stale error from another pairing/request could be reported here, or a
  * genuine decrypt failure could surface as plain "not connected". */
 export async function getGitHubTokenWithError(pairingId?: string | null): Promise<{ token: { token: string; source: GitHubTokenSource } | null; error: string | null }> {
-  const stored = await readStoredGitHubTokenWithError(pairingId ?? null);
+  // C1b: the shared resolution gate (see githubTokenAccess). A
+  // null/malformed/revoked pairing resolves nothing — the legacy
+  // stored token and the env var are the owner's credential, and
+  // cookie-absence must never select them.
+  const access = githubTokenAccess(pairingId ?? null);
+  if (!access) return { token: null, error: null };
+  const stored = await readStoredGitHubTokenWithError(access.pairing);
   if (stored.token) return { token: { token: stored.token, source: (stored.meta as GitHubConnectionMeta).source }, error: null };
   // R3 M1 (D15): a stored token that failed to decrypt is a real
   // problem, not "not connected" — never fall through to the env token
@@ -637,12 +709,17 @@ export async function getGitHubTokenWithError(pairingId?: string | null): Promis
   // caller (resolveGitHubToken) then fails loudly as "not connected".
   // The error comes from THIS read (M1) — never from module state.
   if (stored.error) return { token: null, error: stored.error };
-  // L-R2-10: the GITHUB_TOKEN env var is the LEGACY owner's fallback
-  // only — a pairing with no stored token used to silently push with the
-  // owner's env token, and /api/github/status reported that pairing as
-  // connected under the owner's login. Per-pairing isolation holds only
-  // when a pairing's token is its own.
-  if (normalizePairingId(pairingId ?? null) !== null) return { token: null, error: null };
+  // L-R2-10 + C1b: the legacy stored token and the GITHUB_TOKEN env
+  // var are the OWNER's fallback only — a non-owner pairing with no
+  // stored token used to silently push with the owner's env token,
+  // and /api/github/status reported that pairing as connected under
+  // the owner's login. Per-pairing isolation holds only when a
+  // pairing's token is its own. The owner pairing keeps the legacy
+  // flow: own slot (above), then the legacy stored token, then env.
+  if (!access.mayUseLegacy) return { token: null, error: null };
+  const legacy = await readStoredGitHubTokenWithError(null);
+  if (legacy.token) return { token: { token: legacy.token, source: (legacy.meta as GitHubConnectionMeta).source }, error: null };
+  if (legacy.error) return { token: null, error: legacy.error };
   const envToken = process.env.GITHUB_TOKEN;
   if (envToken) {
     // L7: apply the `repo` scope check to the env token too — status
@@ -691,7 +768,15 @@ export async function getGitHubConnection(pairingId?: string | null): Promise<
   | { connected: true; source: GitHubTokenSource; login: string; avatarUrl?: string; createdAt?: string }
   | { connected: false; error?: string }
 > {
-  const stored = await readStoredGitHubTokenWithError(pairingId ?? null);
+  // C1b: same shared gate as getGitHubTokenWithError — a
+  // null/malformed/revoked pairing is simply not connected (never
+  // the owner's legacy login), a non-owner sees only its own slot,
+  // and the owner pairing falls through own → legacy → env.
+  const access = githubTokenAccess(pairingId ?? null);
+  if (!access) return { connected: false };
+  const slots: Array<string | null> = access.mayUseLegacy ? [access.pairing, null] : [access.pairing];
+  for (const slot of slots) {
+  const stored = await readStoredGitHubTokenWithError(slot);
   if (stored.token) {
     const meta = stored.meta as GitHubConnectionMeta;
     // R2-P1-S06-L4: a stored token used to be reported connected from
@@ -732,10 +817,11 @@ export async function getGitHubConnection(pairingId?: string | null): Promise<
   if (stored.error) {
     return { connected: false, error: stored.error };
   }
-  // L-R2-10: the env fallback is legacy-only (see getGitHubToken) — a
-  // pairing with no stored token is not connected, even when the owner
-  // has GITHUB_TOKEN set.
-  if (normalizePairingId(pairingId ?? null) !== null) return { connected: false };
+  }
+  // L-R2-10 + C1b: the env fallback is owner-only (see
+  // getGitHubToken) — a non-owner pairing with no stored token is not
+  // connected, even when the owner has GITHUB_TOKEN set.
+  if (!access.mayUseLegacy) return { connected: false };
   const envToken = process.env.GITHUB_TOKEN;
   if (envToken) {
     try {

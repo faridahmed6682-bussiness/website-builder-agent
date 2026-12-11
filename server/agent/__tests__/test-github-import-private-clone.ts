@@ -244,7 +244,7 @@ setPairingRegistryMirrorForTests(null);
 registerPairing(PAIRING_X);
 
 const { executeServerTool } = await import('../geminiService.ts');
-const { storeGitHubToken, getGitHubTokenWithError, getGitHubToken } = await import('../githubAuth.ts');
+const { storeGitHubToken, getGitHubTokenWithError, getGitHubToken, deleteStoredGitHubToken } = await import('../githubAuth.ts');
 const { resolveGitHubAppInstallationId } = await import('../githubAppToken.ts');
 
 const failures: string[] = [];
@@ -504,17 +504,21 @@ try {
   await check('dead env token refused by getGitHubTokenWithError on 401; 500/network still fall through', async () => {
     const envDead = 'ghp_deadenvtoken0000000000000000000000';
     process.env.GITHUB_TOKEN = envDead;
+    // C1b: the env fallback is owner-pairing-only, and a stored token
+    // would shadow it — clear both slots, then resolve as the owner.
+    await deleteStoredGitHubToken(PAIRING_X);
+    await deleteStoredGitHubToken(null);
     try {
       stubGitHubApi(401, { message: 'Bad credentials', documentation_url: 'https://docs.github.com/rest' });
-      const refused = await getGitHubTokenWithError(null);
+      const refused = await getGitHubTokenWithError(PAIRING_X);
       assert.strictEqual(refused.token, null, `401 must refuse the env token, got: ${JSON.stringify(refused)}`);
       assert.ok(String(refused.error || '').includes('rejected by GitHub'), `401 refusal must say the token was rejected, got: ${String(refused.error || '')}`);
       assert.ok(String(refused.error || '').includes('401'), `401 refusal must name the status, got: ${String(refused.error || '')}`);
-      assert.strictEqual(await getGitHubToken(null), null, 'getGitHubToken must also see no token after a 401 refusal');
+      assert.strictEqual(await getGitHubToken(PAIRING_X), null, 'getGitHubToken must also see no token after a 401 refusal');
       restoreFetch();
 
       stubGitHubApi(500, { message: 'Server Error' });
-      const kept500 = await getGitHubTokenWithError(null);
+      const kept500 = await getGitHubTokenWithError(PAIRING_X);
       assert.strictEqual(kept500.token?.token, envDead, `a 500 must fall through and keep the token, got: ${JSON.stringify(kept500)}`);
       assert.strictEqual(kept500.error, null, 'a 500 must not report a credential error');
       restoreFetch();
@@ -523,7 +527,7 @@ try {
         if (String(input).startsWith('https://api.github.com/')) throw new Error('fetch failed');
         return realFetch(input, init);
       }) as typeof fetch;
-      const keptNet = await getGitHubTokenWithError(null);
+      const keptNet = await getGitHubTokenWithError(PAIRING_X);
       assert.strictEqual(keptNet.token?.token, envDead, `a transport failure must fall through and keep the token, got: ${JSON.stringify(keptNet)}`);
     } finally {
       restoreFetch();

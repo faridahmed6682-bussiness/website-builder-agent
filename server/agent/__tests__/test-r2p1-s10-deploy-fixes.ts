@@ -69,6 +69,16 @@ const {
   storeDeployServiceRecord,
   TRIGGERED_DEPLOY_GUARD_TTL_MS,
 } = await import('../deployService.ts');
+// C1b: deploys push with the env token, which is owner-pairing-only —
+// the ambient deploy legs run as a recorded owner pairing (isolated
+// registry in the temp cwd; first registration claims ownership).
+const OWNER_PAIRING = 'dd'.repeat(16);
+const { registerPairing, setPairingRegistryFileForTests, setPairingRegistryMirrorForTests } =
+  await import('../pairingRegistry.ts');
+setPairingRegistryFileForTests(path.join(TMP_DIR, 'data', 'pairings.json'));
+setPairingRegistryMirrorForTests(null);
+registerPairing(OWNER_PAIRING);
+
 const { createStaticSite } = await import('../renderApi.ts');
 import type { Firestore } from 'firebase-admin/firestore';
 
@@ -401,12 +411,12 @@ try {
     setEnv('RENDER_DEPLOY_HOOK_URL', HOOK_URL);
     setEnv('RENDER_SERVICE_URL', undefined);
     githubCalls.length = 0;
-    const first = await startDeploy({ sessionId: 'session_test', repo: 'test-user/hook-shop' });
+    const first = await startDeploy({ sessionId: 'session_test', repo: 'test-user/hook-shop', pairingId: OWNER_PAIRING });
     const done = await waitForTerminal(first.id);
     assert.strictEqual(done.stage, 'triggered', `expected triggered, got ${done.stage}: ${done.error || done.message}`);
     const pushesBefore = githubCalls.length;
     assert.ok(pushesBefore > 0, 'the first deploy must have pushed');
-    const retry = await startDeploy({ sessionId: 'session_test', repo: 'test-user/hook-shop' });
+    const retry = await startDeploy({ sessionId: 'session_test', repo: 'test-user/hook-shop', pairingId: OWNER_PAIRING });
     assert.strictEqual(retry.id, first.id, 'the retry must return the running job, not start a second deploy');
     assert.strictEqual(githubCalls.length, pushesBefore, 'the retry must not push again');
     setEnv('RENDER_API_KEY', TEST_API_KEY);
@@ -416,14 +426,14 @@ try {
   await check('L5: once the `triggered` guard hold expires, a retry starts a new deploy', async () => {
     setEnv('RENDER_API_KEY', undefined);
     setEnv('RENDER_DEPLOY_HOOK_URL', HOOK_URL);
-    const first = await startDeploy({ sessionId: 'session_test', repo: 'test-user/hook-shop-2' });
+    const first = await startDeploy({ sessionId: 'session_test', repo: 'test-user/hook-shop-2', pairingId: OWNER_PAIRING });
     const done = await waitForTerminal(first.id);
     assert.strictEqual(done.stage, 'triggered');
     // Age the job past the hold (the guard clock runs from updatedAt).
     const stored = getDeployJob(first.id);
     assert.ok(stored, 'job must still be tracked');
     stored.updatedAt = new Date(Date.now() - TRIGGERED_DEPLOY_GUARD_TTL_MS - 60_000).toISOString();
-    const retry = await startDeploy({ sessionId: 'session_test', repo: 'test-user/hook-shop-2' });
+    const retry = await startDeploy({ sessionId: 'session_test', repo: 'test-user/hook-shop-2', pairingId: OWNER_PAIRING });
     assert.notEqual(retry.id, first.id, 'an expired `triggered` hold must let a new deploy start');
     const redone = await waitForTerminal(retry.id);
     assert.strictEqual(redone.stage, 'triggered');
@@ -436,7 +446,7 @@ try {
     setEnv('RENDER_API_KEY', TEST_API_KEY);
     setEnv('RENDER_DEPLOY_HOOK_URL', undefined);
     serviceList = [];
-    const job = await startDeploy({ sessionId: 'session_test', repo: 'test-user/l2-live-shop' });
+    const job = await startDeploy({ sessionId: 'session_test', repo: 'test-user/l2-live-shop', pairingId: OWNER_PAIRING });
     const done = await waitForTerminal(job.id);
     assert.strictEqual(done.stage, 'live', `expected live, got ${done.stage}: ${done.error || done.message}`);
     // Flush the final stage deterministically (update() persists
@@ -459,7 +469,7 @@ try {
   await check('L2: an in-flight deploy restores as `triggered` with its guard held', async () => {
     setEnv('RENDER_API_KEY', TEST_API_KEY);
     hangPush = true;
-    const job = await startDeploy({ sessionId: 'session_test', repo: 'test-user/l2-hang-shop' });
+    const job = await startDeploy({ sessionId: 'session_test', repo: 'test-user/l2-hang-shop', pairingId: OWNER_PAIRING });
     // Let the body reach the push (and persist the `pushing` stage).
     await new Promise((r) => setTimeout(r, 150));
     const inFlight = getDeployJob(job.id);
@@ -480,7 +490,7 @@ try {
       'the guard for the restored job must be re-hydrated, so a retry returns it instead of double-deploying',
     );
     // A retry for the same repo returns the restored job (guard held).
-    const retry = await startDeploy({ sessionId: 'session_test', repo: 'test-user/l2-hang-shop' });
+    const retry = await startDeploy({ sessionId: 'session_test', repo: 'test-user/l2-hang-shop', pairingId: OWNER_PAIRING });
     assert.strictEqual(retry.id, job.id, 'a retry after the restart must return the restored job');
     clearDeployJobsForTests();
     // hangPush stays true (same reason as the L1 check): this body
@@ -527,7 +537,7 @@ try {
     clearDeployJobsForTests();
     const started: Array<{ id: string; guardKey?: string }> = [];
     for (let i = 0; i < 52; i++) {
-      const job = await startDeploy({ sessionId: 'session_test', repo: `test-user/cap-shop-${i}` });
+      const job = await startDeploy({ sessionId: 'session_test', repo: `test-user/cap-shop-${i}`, pairingId: OWNER_PAIRING });
       started.push(job);
     }
     // The old hard cap left 50 here (oldest evicted, guard dropped);

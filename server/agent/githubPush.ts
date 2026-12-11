@@ -7,6 +7,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import { Octokit } from 'octokit';
 import { getGitHubToken, normalizePairingId } from './githubAuth.ts';
+import { isOwnerPairing } from './pairingRegistry.ts';
 import { isArchiveExcludedBasename } from './secretDenyList.ts';
 
 export interface PushFileInput {
@@ -138,18 +139,21 @@ async function apiCall<T>(fn: () => Promise<T>, attempts = 3): Promise<T> {
 }
 
 /** Resolve the token to push with. `pairingId` selects whose stored
- * token is used (null = legacy/default); a provided token always wins.
- * HARD rule: one pairing's stored token is NEVER returned for another
- * pairing — the stored lookup below is scoped to this pairing only. */
+ * token is used; a provided token always wins. HARD rule: one
+ * pairing's stored token is NEVER returned for another pairing, and
+ * C1b: a null/malformed/revoked pairing resolves NOTHING — the
+ * legacy stored token and the GITHUB_TOKEN env var are the owner's
+ * credential, reachable only by a recorded owner pairing (the gate
+ * lives in getGitHubToken, so every caller here inherits it). */
 export async function resolveGitHubToken(provided?: string, pairingId?: string | null): Promise<string> {
   if (provided) return provided;
   const connected = await getGitHubToken(pairingId ?? null);
   if (connected) return connected.token;
-  // R4-F4: the GITHUB_TOKEN env var is legacy-only (L-R2-10) — a
-  // non-legacy pairing cannot use it, so do not offer it as an
-  // alternative. The message keeps the "GitHub is not connected" prefix
-  // the deploy catch maps to a setup-needed job.
-  if (normalizePairingId(pairingId ?? null) !== null) {
+  // R4-F4 + C1b: the GITHUB_TOKEN env var is owner-only (L-R2-10) —
+  // anyone else cannot use it, so do not offer it as an alternative.
+  // The message keeps the "GitHub is not connected" prefix the deploy
+  // catch maps to a setup-needed job.
+  if (!isOwnerPairing(normalizePairingId(pairingId ?? null))) {
     throw new Error(
       'GitHub is not connected. Connect GitHub once with the "Connect GitHub" button (OAuth or PAT), then press Deploy again.',
     );
@@ -253,7 +257,9 @@ export async function ensureRepo(
 /** Push files to owner/repo/branch as ONE commit (Git Data API). */
 export async function pushFilesToGitHub(opts: {
   token?: string;
-  /** Whose stored token the push uses (null = legacy/default). */
+  /** Whose stored token the push uses (C1b: null/malformed/revoked
+   * resolves no token at all; only an owner pairing may fall through
+   * to the legacy stored token / env var). */
   pairingId?: string | null;
   owner?: string;
   repo: string;

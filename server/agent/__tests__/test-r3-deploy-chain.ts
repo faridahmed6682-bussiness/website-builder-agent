@@ -103,6 +103,15 @@ const {
   getOAuthCallbackUrl,
   setCloudHandleForTests,
 } = await import('../githubAuth.ts');
+// C1b: full deploys below push with the env token, which is now
+// owner-pairing-only — they run as a recorded owner pairing
+// (isolated registry in the temp cwd; first registration = owner).
+const OWNER_PAIRING = 'dd'.repeat(16);
+const { registerPairing, setPairingRegistryFileForTests, setPairingRegistryMirrorForTests } =
+  await import('../pairingRegistry.ts');
+setPairingRegistryFileForTests(path.join(TMP_DIR, 'data', 'pairings.json'));
+setPairingRegistryMirrorForTests(null);
+registerPairing(OWNER_PAIRING);
 import type { Firestore } from 'firebase-admin/firestore';
 import type { Octokit } from 'octokit';
 import type { DeployServiceRecord } from '../deployService.ts';
@@ -498,11 +507,11 @@ await check('R3-L2: a mixed-case repo deploys under the lowercased canonical ser
   behaviour.serviceList = [];
   behaviour.poll = 'live';
   createdServiceNames.length = 0;
-  const job = await startDeploy({ sessionId: 'session_test', repo: 'alice/My-Shop' });
+  const job = await startDeploy({ sessionId: 'session_test', repo: 'alice/My-Shop', pairingId: OWNER_PAIRING });
   const stage = await waitForTerminal(job.id);
   assert.equal(stage, 'live', `deploy: ${getDeployJob(job.id)?.error || stage}`);
   assert.deepEqual(createdServiceNames, ['alice-my-shop'], `service name must come from the canonical pushed repo, got ${JSON.stringify(createdServiceNames)}`);
-  const record = await getDeployServiceRecord('alice/My-Shop', 'main', null);
+  const record = await getDeployServiceRecord('alice/My-Shop', 'main', OWNER_PAIRING);
   assert.ok(record, 'record stored under the canonical repo');
   assert.equal(record.serviceId, 'srv-created-1');
 });
@@ -514,7 +523,7 @@ await check('VER-M3: Render says live but the URL probe 404s — stage is error,
   behaviour.poll = 'live';
   behaviour.probeStatus = 404;
   try {
-    const job = await startDeploy({ sessionId: 'session_test', repo: 'alice/shop' });
+    const job = await startDeploy({ sessionId: 'session_test', repo: 'alice/shop', pairingId: OWNER_PAIRING });
     const stage = await waitForTerminal(job.id);
     assert.equal(stage, 'error', `a 404ing live URL must not be reported live, got ${stage}`);
     const err = getDeployJob(job.id)?.error || '';
@@ -559,12 +568,12 @@ await check('L-R2-2: a poisoned stored record is NOT reused — it is dropped an
   behaviour.poll = 'live';
   triggerLog.length = 0;
   createdServiceNames.length = 0;
-  const job = await startDeploy({ sessionId: 'session_test', repo: 'alice/shop' });
+  const job = await startDeploy({ sessionId: 'session_test', repo: 'alice/shop', pairingId: OWNER_PAIRING });
   const stage = await waitForTerminal(job.id);
   assert.equal(stage, 'live', `deploy: ${getDeployJob(job.id)?.error || stage}`);
   assert.ok(!triggerLog.includes('srv-poison'), `the poisoned service must never be triggered, got ${JSON.stringify(triggerLog)}`);
   assert.equal(createdServiceNames.length, 1, 'a fresh service must be created after the poisoned record is dropped');
-  const record = await getDeployServiceRecord('alice/shop', 'main', null);
+  const record = await getDeployServiceRecord('alice/shop', 'main', OWNER_PAIRING);
   assert.ok(record);
   assert.notEqual(record.serviceId, 'srv-poison', 'the stored record must no longer point at the poisoned service');
 });
@@ -822,7 +831,7 @@ await check('L-R2-7: a createRef 422 reports branch creation, not non-fast-forwa
   behaviour.createRefStatus = 422;
   await assert.rejects(
     () => pushFilesToGitHub({
-      pairingId: null,
+      pairingId: OWNER_PAIRING,
       owner: 'alice',
       repo: 'shop',
       branch: 'dev',
@@ -846,7 +855,7 @@ await check('L-R2-7: an updateRef 422 still reports non-fast-forward', async () 
   behaviour.updateRefStatus = 422;
   await assert.rejects(
     () => pushFilesToGitHub({
-      pairingId: null,
+      pairingId: OWNER_PAIRING,
       owner: 'alice',
       repo: 'shop',
       branch: 'main',
@@ -896,7 +905,7 @@ await check('L-R2-10: a pairing with no stored token gets nothing from the env f
 });
 
 await check('L-R2-10: the legacy owner still gets the env token', async () => {
-  const token = await getGitHubToken(null);
+  const token = await getGitHubToken(OWNER_PAIRING);
   assert.ok(token, 'legacy owner must still fall back to GITHUB_TOKEN');
   assert.equal(token.source, 'env');
   assert.equal(token.token, 'ghp_test-env-token-r3');
@@ -908,12 +917,12 @@ await check('L-R2-10: the legacy owner still gets the env token', async () => {
 await check('L-R2-9: the env-token status path reports a token without repo scope as not connected', async () => {
   behaviour.ghScopes = 'read:user';
   behaviour.ghLogin = 'env-user';
-  const conn = await getGitHubConnection(null);
+  const conn = await getGitHubConnection(OWNER_PAIRING);
   assert.equal(conn.connected, false);
   if (conn.connected) throw new Error('expected not connected');
   assert.ok(/repo scope/.test(conn.error || ''), `error was: ${conn.error || ''}`);
   behaviour.ghScopes = 'repo';
-  const connOk = await getGitHubConnection(null);
+  const connOk = await getGitHubConnection(OWNER_PAIRING);
   assert.equal(connOk.connected, true);
   if (!connOk.connected) throw new Error('expected connected');
   assert.equal(connOk.source, 'env');
