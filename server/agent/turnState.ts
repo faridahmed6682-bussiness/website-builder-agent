@@ -52,6 +52,9 @@ export interface PersistedOpenAIMessageSummary {
   role: 'system' | 'user' | 'assistant' | 'tool';
   content: string | null;
   tool_call_id?: string;
+  /** R2-P2-S01-M4: assistant tool calls, persisted so a restored tail
+   * keeps each tool result attached to its call. */
+  tool_calls?: Array<{ id: string; type: 'function'; function: { name: string; arguments: string } }>;
 }
 
 export interface TurnCheckpointSnapshot {
@@ -62,6 +65,10 @@ export interface TurnCheckpointSnapshot {
   planCompleted: boolean;
   skillsRead: string[];
   repairRounds: number;
+  /** R2-P2-S01-M5: granted +2 round extensions / final-round
+   * extensions used, so a resumed turn keeps its granted budget. */
+  roundExtensions?: number;
+  finalRoundExtensions?: number;
   repairOutputTokens: number;
   turnStartedAtMs: number;
   verificationDone: boolean;
@@ -164,6 +171,11 @@ export interface ActiveTurn {
   subscribers: Set<TurnSubscriber>;
   checkpointDirty: boolean;
   saveTimer: ReturnType<typeof setTimeout> | null;
+  /** R2-P2-S01-L6: at most one checkpoint save in flight per turn plus
+   * one queued latest-snapshot follow-up — immediate saves used to
+   * enqueue an unbounded snapshot per important event. */
+  saveInFlight?: Promise<void> | null;
+  saveQueued?: boolean;
 }
 
 const MAX_RECENT_TURNS = 50;
@@ -252,8 +264,7 @@ export function getDurableTurnStore(): DurableTurnStore | null {
 // cannot be undone by a save that was already in flight.
 const cloudWriteQueues = new Map<string, Promise<void>>();
 
-function enqueueCloudSave(sessionId: string, fn: () => Promise<void>): Promise<void> {
-  const safeId = sanitizeCheckpointSessionId(sessionId);
+function enqueueCloudSave(safeId: string, fn: () => Promise<void>): Promise<void> {
   const prev = cloudWriteQueues.get(safeId) ?? Promise.resolve();
   const next = prev.then(fn, fn).finally(() => {
     if (cloudWriteQueues.get(safeId) === next) {
@@ -304,20 +315,41 @@ export function getCheckpointsDir(): string {
     : path.resolve(process.cwd(), 'data', 'turn-checkpoints');
 }
 
-export function sanitizeCheckpointSessionId(sessionId: string): string {
+/** Pre-M7 key derivation, kept only for dual-reading checkpoints
+ * written before the injective key existed. */
+export function legacySanitizeCheckpointSessionId(sessionId: string): string {
   const clean = (sessionId || 'default').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
   return clean || 'default';
 }
 
-function resolveCheckpointPath(sessionId: string): string {
+/** R2-P2-S01-M7: injective checkpoint/registry key. The old lossy
+ * sanitise mapped distinct session ids ('a.b' vs 'a_b', or long ids
+ * sharing a 128-char prefix) onto one registry slot and checkpoint
+ * file, so a second pairing could block a victim's turn and overwrite
+ * its checkpoint. Safe ids pass through unchanged (existing
+ * checkpoints keep their names); any id the sanitise would change —
+ * or that already looks like a hashed key, so it cannot impersonate
+ * one — gains a hash suffix of the RAW id. */
+export function sanitizeCheckpointSessionId(sessionId: string): string {
+  const raw = sessionId || 'default';
+  if (/^[A-Za-z0-9_-]{1,128}$/.test(raw) && !/-[0-9a-f]{16}$/.test(raw)) return raw;
+  const base = raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 111) || 'default';
+  const hash = crypto.createHash('sha256').update(raw).digest('hex').slice(0, 16);
+  return `${base}-${hash}`;
+}
+
+function resolveCheckpointPathForKey(key: string): string {
   const baseDir = getCheckpointsDir();
-  const safeName = `${sanitizeCheckpointSessionId(sessionId)}.json`;
-  const target = path.resolve(baseDir, safeName);
+  const target = path.resolve(baseDir, `${key}.json`);
   const baseWithSep = baseDir.endsWith(path.sep) ? baseDir : `${baseDir}${path.sep}`;
   if (!target.startsWith(baseWithSep)) {
     throw new Error('Invalid checkpoint path');
   }
   return target;
+}
+
+function resolveCheckpointPath(sessionId: string): string {
+  return resolveCheckpointPathForKey(sanitizeCheckpointSessionId(sessionId));
 }
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -335,6 +367,143 @@ function scrubOptionalText(v: unknown, maxLen = 4000): string | undefined {
   return cleaned.length > maxLen ? cleaned.slice(0, maxLen) : cleaned;
 }
 
+/** R2-P2-S01-L2: normalise a disk-loaded record the way the cloud
+ * path's validatePersistedTurnRecord does — the disk loader used to
+ * validate only turnId/sessionId and cast the rest, so wrong-typed
+ * fields (teamStatuses: [null], actionSteps: "x", modifiedFiles:
+ * "abc") threw on replay/sanitise or replayed per character. Strict
+ * on identity + status; tolerant defaults elsewhere. Unknown extra
+ * fields are preserved (forward compatibility), known fields always
+ * win with their normalised form. Exported for tests. */
+export function normalizePersistedTurnRecord(value: unknown): PersistedTurnRecord | null {
+  if (!isRecord(value)) return null;
+  if (typeof value.turnId !== 'string' || !value.turnId) return null;
+  if (typeof value.sessionId !== 'string' || !value.sessionId) return null;
+  const statuses: TurnStatus[] = ['running', 'done', 'exhausted', 'error', 'cancelled'];
+  if (typeof value.status !== 'string' || !statuses.includes(value.status as TurnStatus)) return null;
+  const strArray = (v: unknown): string[] =>
+    Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
+  const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+  const str = (v: unknown, fallback = ''): string => (typeof v === 'string' ? v : fallback);
+  const optStr = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined);
+  const checkpoint = isRecord(value.checkpoint)
+    ? {
+        ...value.checkpoint,
+        roundsCompleted: num(value.checkpoint.roundsCompleted),
+        mutatedFiles: strArray(value.checkpoint.mutatedFiles),
+        didMutateFiles: value.checkpoint.didMutateFiles === true,
+        calledAnyTool: value.checkpoint.calledAnyTool === true,
+        planCompleted: value.checkpoint.planCompleted === true,
+        skillsRead: strArray(value.checkpoint.skillsRead),
+        repairRounds: num(value.checkpoint.repairRounds),
+        roundExtensions: typeof value.checkpoint.roundExtensions === 'number' ? value.checkpoint.roundExtensions : undefined,
+        finalRoundExtensions: typeof value.checkpoint.finalRoundExtensions === 'number' ? value.checkpoint.finalRoundExtensions : undefined,
+        repairOutputTokens: num(value.checkpoint.repairOutputTokens),
+        turnStartedAtMs: num(value.checkpoint.turnStartedAtMs),
+        verificationDone: value.checkpoint.verificationDone === true,
+        continuationNudges: num(value.checkpoint.continuationNudges),
+        reviewed: value.checkpoint.reviewed === true,
+        geminiLastToolResults: optStr(value.checkpoint.geminiLastToolResults),
+        geminiHasProgress: typeof value.checkpoint.geminiHasProgress === 'boolean' ? value.checkpoint.geminiHasProgress : undefined,
+        openAiTailMessages: Array.isArray(value.checkpoint.openAiTailMessages)
+          ? value.checkpoint.openAiTailMessages.filter(isRecord).map((m) => ({
+              role: (['system', 'user', 'assistant', 'tool'].includes(m.role as string) ? m.role : 'assistant') as PersistedOpenAIMessageSummary['role'],
+              content: m.content === null ? null : str(m.content),
+              ...(typeof m.tool_call_id === 'string' ? { tool_call_id: m.tool_call_id } : {}),
+              ...(Array.isArray(m.tool_calls)
+                ? {
+                    tool_calls: m.tool_calls.filter(isRecord).flatMap((tc) =>
+                      typeof tc.id === 'string' && isRecord(tc.function) && typeof tc.function.name === 'string'
+                        ? [{ id: tc.id, type: 'function' as const, function: { name: tc.function.name, arguments: str(tc.function.arguments) } }]
+                        : []),
+                  }
+                : {}),
+            }))
+          : undefined,
+      }
+    : undefined;
+  return {
+    ...value,
+    turnId: value.turnId,
+    sessionId: value.sessionId,
+    ownerKey: str(value.ownerKey, 'legacy'),
+    mode: str(value.mode, 'general'),
+    prompt: str(value.prompt),
+    status: value.status as TurnStatus,
+    startedAt: num(value.startedAt),
+    updatedAt: num(value.updatedAt),
+    actionSteps: Array.isArray(value.actionSteps)
+      ? value.actionSteps.filter(isRecord).map((s) => ({
+          id: str(s.id),
+          kind: str(s.kind, 'command'),
+          label: str(s.label, 'Step'),
+          detail: optStr(s.detail),
+          details: optStr(s.details),
+          output: optStr(s.output),
+          status: (s.status === 'running' || s.status === 'error' ? s.status : 'done') as TurnActionStep['status'],
+          toolName: optStr(s.toolName),
+          filePath: optStr(s.filePath),
+          durationSec: typeof s.durationSec === 'number' ? s.durationSec : undefined,
+          isError: typeof s.isError === 'boolean' ? s.isError : undefined,
+          timestamp: num(s.timestamp),
+        }))
+      : [],
+    activityLogs: strArray(value.activityLogs),
+    actionLog: typeof value.actionLog === 'string' ? value.actionLog : null,
+    modifiedFiles: strArray(value.modifiedFiles),
+    committedText: str(value.committedText),
+    teamStatuses: Array.isArray(value.teamStatuses)
+      ? value.teamStatuses.filter(isRecord).map((t) => ({
+          agent: str(t.agent),
+          status: str(t.status),
+          detail: optStr(t.detail),
+        }))
+      : [],
+    pendingQuestion:
+      isRecord(value.pendingQuestion) &&
+      typeof value.pendingQuestion.questionId === 'string' &&
+      Array.isArray(value.pendingQuestion.questions)
+        ? (value.pendingQuestion as unknown as TurnPendingQuestion)
+        : null,
+    failedApis: Array.isArray(value.failedApis)
+      ? value.failedApis.filter(isRecord).map((f) => ({
+          keyName: str(f.keyName),
+          provider: str(f.provider),
+          model: str(f.model),
+          reason: str(f.reason),
+          ...(typeof f.keyId === 'string' ? { keyId: f.keyId } : {}),
+          ...(typeof f.statusCode === 'number' ? { statusCode: f.statusCode } : {}),
+          timestamp: num(f.timestamp),
+        }))
+      : [],
+    doneFiles: strArray(value.doneFiles),
+    pendingFiles: strArray(value.pendingFiles),
+    failedFiles: strArray(value.failedFiles),
+    finalError: optStr(value.finalError),
+    terminalEvent: isRecord(value.terminalEvent) ? value.terminalEvent : undefined,
+    // Optional typed fields: wrong types read as absent, never cast.
+    googleSub: typeof value.googleSub === 'string' || value.googleSub === null ? value.googleSub : undefined,
+    jobId: optStr(value.jobId),
+    selectedModel: optStr(value.selectedModel),
+    preferredProvider: optStr(value.preferredProvider),
+    developerPersona: optStr(value.developerPersona),
+    customSystemInstruction: optStr(value.customSystemInstruction),
+    outputFormat: value.outputFormat === 'auto' || value.outputFormat === 'markdown' || value.outputFormat === 'json' ? value.outputFormat : undefined,
+    multiAgent: typeof value.multiAgent === 'boolean' ? value.multiAgent : undefined,
+    coderEngine: optStr(value.coderEngine),
+    origin: optStr(value.origin),
+    preferOnlyCustomKeys: typeof value.preferOnlyCustomKeys === 'boolean' ? value.preferOnlyCustomKeys : undefined,
+    stickyKeyId: typeof value.stickyKeyId === 'string' || value.stickyKeyId === null ? value.stickyKeyId : undefined,
+    finishedAt: typeof value.finishedAt === 'number' && Number.isFinite(value.finishedAt) ? value.finishedAt : undefined,
+    latestImageUrl: optStr(value.latestImageUrl),
+    previewUrl: optStr(value.previewUrl),
+    keyInfo: isRecord(value.keyInfo) ? value.keyInfo : undefined,
+    isAuthError: typeof value.isAuthError === 'boolean' ? value.isAuthError : undefined,
+    isExhausted: typeof value.isExhausted === 'boolean' ? value.isExhausted : undefined,
+    checkpoint,
+  } as PersistedTurnRecord;
+}
+
 function sanitizeRecordForDisk(record: PersistedTurnRecord): PersistedTurnRecord {
   // Slice-01 L3: every array field defaults to [] — loadTurnCheckpoint
   // validates only turnId/sessionId and casts the rest, so a checkpoint
@@ -347,24 +516,24 @@ function sanitizeRecordForDisk(record: PersistedTurnRecord): PersistedTurnRecord
     ...record,
     prompt: scrubText(record.prompt, 8000),
     actionLog: record.actionLog ? scrubText(record.actionLog, 1000) : null,
-    activityLogs: (record.activityLogs ?? []).slice(-MAX_ACTIVITY_LOGS).map((l) => scrubText(l, 1000)),
-    actionSteps: (record.actionSteps ?? []).slice(-MAX_ACTION_STEPS).map((s) => ({
+    activityLogs: (Array.isArray(record.activityLogs) ? record.activityLogs : []).slice(-MAX_ACTIVITY_LOGS).map((l) => scrubText(l, 1000)),
+    actionSteps: (Array.isArray(record.actionSteps) ? record.actionSteps : []).filter(isRecord).slice(-MAX_ACTION_STEPS).map((s) => ({
       ...s,
       label: scrubText(s.label, 300),
       detail: scrubOptionalText(s.detail, 1000),
       details: scrubOptionalText(s.details, 1000),
       output: scrubOptionalText(s.output, 2000),
     })),
-    modifiedFiles: [...(record.modifiedFiles ?? [])].slice(0, 200),
+    modifiedFiles: (Array.isArray(record.modifiedFiles) ? record.modifiedFiles : []).filter((f) => typeof f === 'string').slice(0, 200),
     committedText: scrubText(record.committedText, 40000),
-    failedApis: (record.failedApis ?? []).slice(-50).map((f) => ({
+    failedApis: (Array.isArray(record.failedApis) ? record.failedApis : []).filter(isRecord).slice(-50).map((f) => ({
       ...f,
       keyName: scrubText(f.keyName, 120),
       reason: scrubText(f.reason, 400),
     })),
-    doneFiles: [...(record.doneFiles ?? [])].slice(0, 200),
-    pendingFiles: [...(record.pendingFiles ?? [])].slice(0, 200),
-    failedFiles: [...(record.failedFiles ?? [])].slice(0, 200),
+    doneFiles: (Array.isArray(record.doneFiles) ? record.doneFiles : []).filter((f) => typeof f === 'string').slice(0, 200),
+    pendingFiles: (Array.isArray(record.pendingFiles) ? record.pendingFiles : []).filter((f) => typeof f === 'string').slice(0, 200),
+    failedFiles: (Array.isArray(record.failedFiles) ? record.failedFiles : []).filter((f) => typeof f === 'string').slice(0, 200),
     finalError: scrubOptionalText(record.finalError, 2000),
     terminalEvent: record.terminalEvent
       ? {
@@ -383,14 +552,23 @@ function sanitizeRecordForDisk(record: PersistedTurnRecord): PersistedTurnRecord
           // S4: mutatedFiles / skillsRead used to ride through the
           // spread above uncapped. Bound like the other file lists
           // (newest 200 survive).
-          mutatedFiles: (record.checkpoint.mutatedFiles ?? []).slice(-MAX_CHECKPOINT_LIST_ENTRIES),
-          skillsRead: (record.checkpoint.skillsRead ?? []).slice(-MAX_CHECKPOINT_LIST_ENTRIES),
+          mutatedFiles: (Array.isArray(record.checkpoint.mutatedFiles) ? record.checkpoint.mutatedFiles : []).slice(-MAX_CHECKPOINT_LIST_ENTRIES),
+          skillsRead: (Array.isArray(record.checkpoint.skillsRead) ? record.checkpoint.skillsRead : []).slice(-MAX_CHECKPOINT_LIST_ENTRIES),
           geminiLastToolResults: scrubOptionalText(record.checkpoint.geminiLastToolResults, 1200),
-          openAiTailMessages: record.checkpoint.openAiTailMessages
-            ? record.checkpoint.openAiTailMessages.slice(-16).map((m) => ({
+          openAiTailMessages: Array.isArray(record.checkpoint.openAiTailMessages)
+            ? record.checkpoint.openAiTailMessages.filter(isRecord).slice(-16).map((m) => ({
                 role: m.role,
                 content: m.content === null ? null : scrubText(m.content, 2000),
                 ...(m.tool_call_id ? { tool_call_id: m.tool_call_id } : {}),
+                // R2-P2-S01-M4: keep tool_calls through the disk round-trip.
+                ...(Array.isArray(m.tool_calls)
+                  ? {
+                      tool_calls: m.tool_calls.filter(isRecord).flatMap((tc) =>
+                        typeof tc.id === 'string' && isRecord(tc.function)
+                          ? [{ id: tc.id, type: 'function' as const, function: { name: scrubText(tc.function.name, 200), arguments: scrubText(tc.function.arguments, 2000) } }]
+                          : []),
+                    }
+                  : {}),
               }))
             : undefined,
         }
@@ -474,8 +652,7 @@ function enforceFinalizedRecordBudget(record: PersistedTurnRecord): PersistedTur
   return record;
 }
 
-function enqueueDiskWrite(sessionId: string, fn: () => Promise<void>): Promise<void> {
-  const safeId = sanitizeCheckpointSessionId(sessionId);
+function enqueueDiskWrite(safeId: string, fn: () => Promise<void>): Promise<void> {
   const prev = writeQueues.get(safeId) ?? Promise.resolve();
   const next = prev.then(fn, fn).finally(() => {
     if (writeQueues.get(safeId) === next) {
@@ -493,7 +670,7 @@ async function writeTurnCheckpointToDisk(
   safeSession: string,
   sanitized: PersistedTurnRecord,
 ): Promise<void> {
-  const target = resolveCheckpointPath(safeSession);
+  const target = resolveCheckpointPathForKey(safeSession);
   const dir = path.dirname(target);
   await fs.mkdir(dir, { recursive: true });
   const tmpPath = `${target}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
@@ -524,25 +701,37 @@ export async function saveTurnCheckpoint(record: PersistedTurnRecord): Promise<v
   // record back up to the cloud.
   const store = durableTurnStore;
   if (store) {
-    await enqueueCloudSave(safeSession, () => store.save(safeSession, sanitized, sanitized.updatedAt)).catch(() => {
+    await enqueueCloudSave(safeSession, () => store.save(record.sessionId, sanitized, sanitized.updatedAt)).catch(() => {
       // Swallowed: the disk cache still holds the snapshot.
     });
   }
 }
 
-async function loadTurnCheckpointFromDisk(sessionId: string): Promise<PersistedTurnRecord | null> {
-  if (!sessionId) return null;
+async function readCheckpointFile(target: string, sessionId: string): Promise<PersistedTurnRecord | null> {
   try {
-    const target = resolveCheckpointPath(sessionId);
     const raw = await fs.readFile(target, 'utf-8');
     const parsed: unknown = JSON.parse(raw);
-    if (!isRecord(parsed) || typeof parsed.turnId !== 'string' || typeof parsed.sessionId !== 'string') {
-      return null;
-    }
-    return parsed as unknown as PersistedTurnRecord;
+    // R2-P2-S01-L2: full normalisation, not a cast. R2-P2-S01-M7: the
+    // record must belong to THIS session — a pre-fix colliding file
+    // (another session's record under this name) reads as absent.
+    const record = normalizePersistedTurnRecord(parsed);
+    return record && record.sessionId === sessionId ? record : null;
   } catch {
     return null;
   }
+}
+
+async function loadTurnCheckpointFromDisk(sessionId: string): Promise<PersistedTurnRecord | null> {
+  if (!sessionId) return null;
+  const primary = await readCheckpointFile(resolveCheckpointPath(sessionId), sessionId);
+  if (primary) return primary;
+  // R2-P2-S01-M7 dual-read: checkpoints written under the legacy lossy
+  // key stay readable (only when the record is this session's own).
+  const legacyKey = legacySanitizeCheckpointSessionId(sessionId);
+  if (legacyKey !== sanitizeCheckpointSessionId(sessionId)) {
+    return readCheckpointFile(resolveCheckpointPathForKey(legacyKey), sessionId);
+  }
+  return null;
 }
 
 /**
@@ -560,7 +749,16 @@ export async function loadTurnCheckpoint(sessionId: string): Promise<PersistedTu
   if (!store) return disk;
   let cloud: { updatedAtMs: number; data: PersistedTurnRecord } | null = null;
   try {
-    cloud = await store.load(sanitizeCheckpointSessionId(sessionId));
+    cloud = await store.load(sessionId);
+    if (cloud && cloud.data.sessionId !== sessionId) cloud = null;
+    if (!cloud) {
+      // R2-P2-S01-M7 dual-read of the legacy cloud doc name.
+      const legacyKey = legacySanitizeCheckpointSessionId(sessionId);
+      if (legacyKey !== sanitizeCheckpointSessionId(sessionId)) {
+        const legacy = await store.load(legacyKey);
+        if (legacy && legacy.data.sessionId === sessionId) cloud = legacy;
+      }
+    }
   } catch {
     cloud = null;
   }
@@ -582,7 +780,7 @@ export async function loadTurnCheckpoint(sessionId: string): Promise<PersistedTu
   const diskRecord = disk;
   void enqueueCloudSave(
     safeSession,
-    () => store.save(safeSession, sanitizeRecordForDisk(diskRecord), diskRecord.updatedAt),
+    () => store.save(sessionId, sanitizeRecordForDisk(diskRecord), diskRecord.updatedAt),
   ).catch(() => {});
   return disk;
 }
@@ -686,12 +884,9 @@ async function listInterruptedTurnCheckpointsFromDisk(maxAgeMs: number): Promise
       try {
         const raw = await fs.readFile(target, 'utf-8');
         const parsed: unknown = JSON.parse(raw);
-        if (
-          isRecord(parsed) &&
-          typeof parsed.turnId === 'string' &&
-          typeof parsed.sessionId === 'string' &&
-          parsed.status === 'running'
-        ) {
+        // R2-P2-S01-L2: normalise before any field is trusted.
+        const normalized = normalizePersistedTurnRecord(parsed);
+        if (normalized && normalized.status === 'running' && isRecord(parsed)) {
           // Staleness bound (Fix 4): a 'running' checkpoint older
           // than maxAgeMs is never returned for automatic resume.
           // Age is measured from updatedAt — refreshed on every
@@ -704,7 +899,7 @@ async function listInterruptedTurnCheckpointsFromDisk(maxAgeMs: number): Promise
           const startedAt = typeof parsed.startedAt === 'number' ? parsed.startedAt : NaN;
           const lastAliveMs = Number.isFinite(updatedAt) ? updatedAt : startedAt;
           if (!Number.isFinite(lastAliveMs) || Date.now() - lastAliveMs > maxAgeMs) continue;
-          results.push(parsed as unknown as PersistedTurnRecord);
+          results.push(normalized);
         }
       } catch {
         // Ignore corrupted individual files
@@ -948,22 +1143,39 @@ export async function getTurnRecordForSession(
 
 function scheduleTurnSave(turn: ActiveTurn, immediate = false): void {
   turn.checkpointDirty = true;
+  // R2-P2-S01-L6: coalesce — one save in flight per turn, plus at most
+  // one queued follow-up carrying the LATEST record. Important events
+  // used to enqueue a full snapshot each, unbounded, behind slow cloud
+  // writes (memory pressure + a long tail of stale writes).
+  const startSave = (): void => {
+    turn.checkpointDirty = false;
+    turn.saveInFlight = saveTurnCheckpoint(turn.record).finally(() => {
+      turn.saveInFlight = null;
+      if (turn.saveQueued) {
+        turn.saveQueued = false;
+        startSave();
+      }
+    });
+  };
+  const requestSave = (): void => {
+    if (turn.saveInFlight) {
+      turn.saveQueued = true;
+      return;
+    }
+    startSave();
+  };
   if (immediate) {
     if (turn.saveTimer) {
       clearTimeout(turn.saveTimer);
       turn.saveTimer = null;
     }
-    turn.checkpointDirty = false;
-    void saveTurnCheckpoint(turn.record);
+    requestSave();
     return;
   }
   if (turn.saveTimer) return;
   turn.saveTimer = setTimeout(() => {
     turn.saveTimer = null;
-    if (turn.checkpointDirty) {
-      turn.checkpointDirty = false;
-      void saveTurnCheckpoint(turn.record);
-    }
+    if (turn.checkpointDirty) requestSave();
   }, 400);
   turn.saveTimer.unref();
 }
@@ -1316,16 +1528,16 @@ export function replaySnapshotToResponse(rec: PersistedTurnRecord, res: SseRespo
   if (rec.keyInfo) {
     writeSseChunk(res, { type: 'key_info', keyInfo: rec.keyInfo });
   }
-  for (const st of rec.teamStatuses ?? []) {
+  for (const st of (Array.isArray(rec.teamStatuses) ? rec.teamStatuses : []).filter(isRecord)) {
     writeSseChunk(res, { type: 'agent_status', agent: st.agent, status: st.status, detail: st.detail });
   }
-  for (const step of rec.actionSteps ?? []) {
+  for (const step of (Array.isArray(rec.actionSteps) ? rec.actionSteps : []).filter(isRecord)) {
     writeSseChunk(res, { type: 'action_step', step });
   }
-  for (const filePath of rec.modifiedFiles ?? []) {
+  for (const filePath of (Array.isArray(rec.modifiedFiles) ? rec.modifiedFiles : []).filter((f) => typeof f === 'string')) {
     writeSseChunk(res, { type: 'file_modified', filePath, action: 'modified' });
   }
-  for (const action of (rec.activityLogs ?? []).slice(-120)) {
+  for (const action of (Array.isArray(rec.activityLogs) ? rec.activityLogs : []).slice(-120)) {
     writeSseChunk(res, { type: 'action', action });
   }
   if (rec.committedText) {
@@ -1462,9 +1674,11 @@ export async function finalizeActiveTurn(
   if (latestTurnBySession.get(safeSession) === turn) {
     latestTurnBySession.delete(safeSession);
   }
-
-  await saveTurnCheckpoint(sanitized);
-
+  // R2-P2-S01-L6: the final save below supersedes any coalesced queued
+  // save, and subscribers end BEFORE awaiting it — a slow cloud write
+  // must not delay SSE close. The save itself is still awaited so the
+  // terminal record is durable when finalize resolves.
+  turn.saveQueued = false;
   for (const sub of [...turn.subscribers]) {
     if (!sub.closed) {
       sub.closed = true;
@@ -1477,6 +1691,8 @@ export async function finalizeActiveTurn(
     }
   }
   turn.subscribers.clear();
+
+  await saveTurnCheckpoint(sanitized);
 }
 
 export function listActiveTurnsForOwner(callerOwnerKey: string): PersistedTurnRecord[] {

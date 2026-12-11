@@ -80,6 +80,7 @@ import {
   type FailedApiAttempt,
   type PersistedTurnRecord,
   type TurnCompileVerdict,
+  type PersistedOpenAIMessageSummary,
 } from "./turnState.ts";
 // R1 C1/H1/M1: tool-failure escalation (OpenRouter :free, never Hydrogen),
 // verify-gated escalation decisions, and Qwen-style loop discipline
@@ -362,8 +363,13 @@ export function cancelTurn(sessionId: string, turnId?: string): void {
     addCappedFlag(cancelledTurnIds, turnId);
     // Only mark the session cancelled if turnId belongs to its currently
     // active turn (prevents a stale Stop for an old turnId from killing
-    // a freshly started turn in the same session).
-    if (!active || active.record.turnId === turnId) {
+    // a freshly started turn in the same session). R2-P2-S01-H1: the
+    // same guard for a detached turn still in its pre-registration
+    // window — a Stop for an OLD turnId must not session-cancel the
+    // new detached turn that has no ActiveTurn yet.
+    const detached = sessionId ? detachedTurnJobsBySession.get(sessionId) : undefined;
+    const detachedMismatch = !!detached && detached.status === 'running' && detached.turnId !== turnId;
+    if ((!active || active.record.turnId === turnId) && !detachedMismatch) {
       if (sessionId) addCappedFlag(cancelledTurns, sessionId);
       cancelPendingQuestions(sessionId);
     }
@@ -445,6 +451,41 @@ export function clearJobTurnCancellation(jobId?: string): void {
  * background-job turn — when that job was cancelled. */
 export function isTurnCancelledFor(execCtx: { sessionId?: string; jobId?: string; turnId?: string }): boolean {
   return isTurnCancelled(execCtx.sessionId) || isJobTurnCancelled(execCtx.jobId) || (!!execCtx.turnId && cancelledTurnIds.has(execCtx.turnId));
+}
+
+/** R2-P2-S01-H1: which cancel flags already existed when a turn was
+ * entered (before the async identity resolution that precedes
+ * createActiveTurn). The fresh-turn clear may only remove THOSE — a
+ * flag that appears after entry was aimed at this turn (Stop / pairing
+ * revoke / job cancel landing in the pre-registration window) and must
+ * survive, or the cancelled turn runs to completion. */
+export interface TurnCancellationSnapshot {
+  session: boolean;
+  turnId: boolean;
+  job: boolean;
+}
+
+export function snapshotTurnCancellation(sessionId?: string, turnId?: string, jobId?: string): TurnCancellationSnapshot {
+  return {
+    session: isTurnCancelled(sessionId),
+    turnId: !!turnId && cancelledTurnIds.has(turnId),
+    job: isJobTurnCancelled(jobId),
+  };
+}
+
+/** Clear only the cancel flags that predated this turn (see
+ * snapshotTurnCancellation) and report whether the turn is cancelled
+ * by a flag that landed after entry. */
+export function clearStaleTurnCancellation(
+  sessionId: string | undefined,
+  turnId: string | undefined,
+  jobId: string | undefined,
+  snapshot: TurnCancellationSnapshot,
+): boolean {
+  if (snapshot.session && sessionId) cancelledTurns.delete(sessionId);
+  if (snapshot.turnId && turnId) cancelledTurnIds.delete(turnId);
+  if (snapshot.job && jobId) cancelledJobTurns.delete(jobId);
+  return isTurnCancelledFor({ sessionId, turnId, jobId });
 }
 
 // ---------------------------------------------------------------------------
@@ -746,7 +787,7 @@ export function startDetachedChatTurn(req: OrchestratedChatRequest): DetachedTur
 // the poll now self-clears when the signal aborts, so a missed dispose
 // costs at most one 250 ms poll after the abort, not a leaked interval
 // firing for the life of the process.
-export function makeTurnAbortSignal(sessionId: string | undefined, timeoutMs: number, jobId?: string): { signal: AbortSignal; dispose: () => void } {
+export function makeTurnAbortSignal(sessionId: string | undefined, timeoutMs: number, jobId?: string, turnId?: string): { signal: AbortSignal; dispose: () => void } {
   const controller = new AbortController();
   let poll: ReturnType<typeof setInterval> | null = null;
   const timer = setTimeout(() => {
@@ -764,7 +805,10 @@ export function makeTurnAbortSignal(sessionId: string | undefined, timeoutMs: nu
       if (poll) clearInterval(poll);
       return;
     }
-    if (isTurnCancelled(sessionId) || isJobTurnCancelled(jobId)) controller.abort(new Error('Turn cancelled by user'));
+    // R2-P2-S01-H1: poll the turnId flag too — a turnId-only cancel
+    // (stale-Stop guard kept it off the session flag) must still abort
+    // the in-flight stream, not wait for a round boundary.
+    if (isTurnCancelledFor({ sessionId, jobId, turnId })) controller.abort(new Error('Turn cancelled by user'));
   }, 250);
   poll.unref();
   return {
@@ -3760,6 +3804,77 @@ export function convertToOpenAIMessages(
   return formatted;
 }
 
+/** R2-P2-S01-M4: the persisted OpenAI tail for a checkpoint. The old
+ * mapping dropped each assistant message's tool_calls while keeping
+ * the following role:'tool' messages, so a boot-resumed turn sent
+ * orphaned tool messages strict providers reject with a 400. Persist
+ * tool_calls (arguments capped like content) so the tail round-trips.
+ * Exported for tests. */
+export function openAiTailForCheckpoint(messages: readonly OpenAIMessage[]): PersistedOpenAIMessageSummary[] {
+  return messages.slice(1).slice(-14).map((m) => ({
+    role: m.role as PersistedOpenAIMessageSummary['role'],
+    content: typeof m.content === 'string' ? m.content.slice(0, 2000) : null,
+    ...(typeof m.tool_call_id === 'string' ? { tool_call_id: m.tool_call_id } : {}),
+    ...(Array.isArray(m.tool_calls) && m.tool_calls.length > 0
+      ? {
+          tool_calls: m.tool_calls.slice(0, 16).map((tc) => ({
+            id: tc.id,
+            type: 'function' as const,
+            function: { name: tc.function.name, arguments: String(tc.function.arguments ?? '').slice(0, 2000) },
+          })),
+        }
+      : {}),
+  }));
+}
+
+/** R2-P2-S01-M4: sanitise a restored OpenAI tail into a payload shape
+ * strict providers accept: drop leading/orphaned tool messages, drop
+ * assistant messages with no content and no tool calls, and drop an
+ * assistant tool_calls block whose tool results are incomplete (the
+ * slice(-14) tail can cut mid-batch, and pre-fix tails have no
+ * tool_calls at all). Exported for tests. */
+export function sanitizeRestoredOpenAiTail(
+  tail: readonly PersistedOpenAIMessageSummary[],
+): OpenAIMessage[] {
+  const out: OpenAIMessage[] = [];
+  for (let i = 0; i < tail.length; i++) {
+    const m = tail[i];
+    if (m.role === 'tool') continue; // consumed with its assistant block below; a stray here is orphaned
+    if (m.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
+      const ids = new Set(m.tool_calls.map((tc) => tc.id));
+      const results: PersistedOpenAIMessageSummary[] = [];
+      let j = i + 1;
+      while (j < tail.length && tail[j].role === 'tool') {
+        if (tail[j].tool_call_id && ids.has(tail[j].tool_call_id!)) results.push(tail[j]);
+        j++;
+      }
+      const answered = new Set(results.map((r) => r.tool_call_id));
+      if (m.tool_calls.every((tc) => answered.has(tc.id))) {
+        out.push({
+          role: 'assistant',
+          content: m.content,
+          tool_calls: m.tool_calls.map((tc) => ({
+            id: tc.id,
+            type: 'function' as const,
+            function: { name: tc.function.name, arguments: tc.function.arguments },
+          })),
+        });
+        for (const r of results) {
+          out.push({ role: 'tool', content: r.content, tool_call_id: r.tool_call_id });
+        }
+      } else if (typeof m.content === 'string' && m.content.trim()) {
+        out.push({ role: 'assistant', content: m.content });
+      }
+      i = j - 1;
+      continue;
+    }
+    if (m.role === 'assistant' && !(typeof m.content === 'string' && m.content.trim())) continue;
+    if (typeof m.content !== 'string' || !m.content) continue;
+    out.push({ role: m.role, content: m.content });
+  }
+  return out;
+}
+
 // S13-M4 (round-2): run_command / delete / move also write or destroy
 // files, so they need a plan first (like write_to_file) and must mark the
 // turn as mutated so verify-then-fix and the reviewer run.
@@ -3774,6 +3889,13 @@ const FILE_WRITE_TOOL_NAMES = new Set([
   'delete_file',
   'delete_dir',
   'move',
+  // R2-P2-S01-M2: type-aware move, symbol rename and structural
+  // rewrite all mutate files — without these, plan-first never gated
+  // them, mutation tracking missed them (no verify/reviewer, empty
+  // checkpoint file list) and the read cache served pre-edit content.
+  'move_file',
+  'rename_symbol',
+  'ast_grep_rewrite',
 ]);
 
 // R4 M-1 + L-2: one shared answer to "did this tool call change files
@@ -3797,7 +3919,11 @@ export function mutatedFilePathForToolCall(toolName: string, toolResult: unknown
   const clean = res ? strField(res, 'cleanPath') : undefined;
   if (clean) return clean;
   if (!isRecord(args)) return null;
-  for (const key of ['TargetFile', 'filePath', 'path', 'file', 'DestinationPath', 'destinationPath', 'DirectoryPath', 'dirPath']) {
+  // R2-P2-S01-M2: rename_symbol names its file `File`, ast_grep_rewrite
+  // its target `SearchPath` (a file or directory; omitted means the
+  // session project, recorded as '.' so reads under it stale).
+  if (toolName === 'ast_grep_rewrite') return strField(args, 'SearchPath') || '.';
+  for (const key of ['TargetFile', 'filePath', 'path', 'file', 'File', 'DestinationPath', 'destinationPath', 'DirectoryPath', 'dirPath']) {
     const v = strField(args, key);
     if (v) return v;
   }
@@ -3933,7 +4059,9 @@ export function duplicateReadIsStale(firstIndex: number, target: string | string
   for (const t of targets) {
     for (const [mutated, mutatedIndex] of mutatedAt) {
       if (mutatedIndex <= firstIndex) continue;
-      if (mutated === t || mutated.startsWith(`${t}/`) || t === '.') return true;
+      // R2-P2-S01-L3: symmetric overlap — a mutated ANCESTOR directory
+      // (delete_dir / move destination) stales reads under it too.
+      if (mutated === t || mutated.startsWith(`${t}/`) || t.startsWith(`${mutated}/`) || t === '.') return true;
     }
   }
   return false;
@@ -3962,6 +4090,18 @@ const PARALLEL_SAFE_READ_TOOLS = new Set([
   'web_search', 'read_page', 'search_web', 'webFetch',
   'github_repos', 'github_file', 'github_issues', 'github_prs', 'github_code_search', 'detect_secrets',
 ]);
+
+/** R2-P2-S01-M1: length of the LEADING run of parallel-safe reads in a
+ * tool batch — the only run that may be prefetched. Prefetching runs
+ * after a barrier (write / ask_question / any non-read) executed those
+ * reads before the barrier ran, so a view after a write in the same
+ * batch returned pre-write content. Later runs execute sequentially in
+ * batch order. Exported for tests. */
+export function parallelPrefetchRunLength(toolNames: readonly (string | undefined)[]): number {
+  let n = 0;
+  while (n < toolNames.length && toolNames[n] !== undefined && PARALLEL_SAFE_READ_TOOLS.has(toolNames[n]!)) n++;
+  return n;
+}
 
 const CROSS_ROUND_CACHEABLE_TOOLS = new Set([
   'view_file', 'fileRead', 'list_dir', 'grep_search', 'find_by_name',
@@ -4331,6 +4471,14 @@ export interface TurnCheckpoint {
   planCompleted: boolean;
   skillsRead: string[];
   repairRounds: number;
+  /** R2-P2-S01-M5: count of +2 round-budget extensions granted this
+   * turn (repair + final-round). Persisted so remainingRounds after a
+   * key rotation / restart honours the budget the loop already
+   * granted instead of falling back to the flat base. */
+  roundExtensions?: number;
+  /** R2-P2-S01-M5: final-round extensions used (cap is per turn, not
+   * per key attempt). */
+  finalRoundExtensions?: number;
   /** Model output tokens spent on repair rounds this turn (metered from
    * the per-round completion numbers that feed the usage ledger — see
    * recordRoundUsage / the Gemini usage fold). Persisted like
@@ -4372,6 +4520,8 @@ export function newTurnCheckpoint(): TurnCheckpoint {
     planCompleted: false,
     skillsRead: [],
     repairRounds: 0,
+    roundExtensions: 0,
+    finalRoundExtensions: 0,
     repairOutputTokens: 0,
     turnStartedAtMs: 0,
     verificationDone: false,
@@ -4725,7 +4875,12 @@ export function buildRepairFileSummary(output: string): string {
 // budget-exhausted, and the loops return/throw that state instead of
 // running another round.
 export function remainingRounds(browserWorkMode: boolean, checkpoint?: TurnCheckpoint): number {
-  const budget = browserWorkMode ? BROWSER_TASK_MAX_ROUNDS : 16;
+  const base = browserWorkMode ? BROWSER_TASK_MAX_ROUNDS : 16;
+  // R2-P2-S01-M5: the granted budget is base + 2 per extension
+  // (repair rounds and the final-round extension each grant +2 in the
+  // loops). Ignoring extensions resumed a round-17 repair turn with
+  // zero rounds after a key rotation.
+  const budget = base + 2 * Math.max(0, checkpoint?.roundExtensions ?? 0);
   const done = checkpoint?.roundsCompleted ?? 0;
   return done <= 0 ? budget : Math.max(0, budget - done);
 }
@@ -5454,7 +5609,16 @@ export function accumulateStreamToolCallDelta(
     const tcId = strField(tcRaw, 'id');
     const fnObj = isRecord(tcRaw.function) ? tcRaw.function : null;
     const fnName = fnObj ? strField(fnObj, 'name') : undefined;
-    const fnArgs = fnObj ? strField(fnObj, 'arguments') : undefined;
+    // R2-P2-S01-L4: some OpenAI-compatible providers send
+    // function.arguments as a JSON object, not a string — strField
+    // dropped it and the call executed with {}. Stringify the object;
+    // the append below is guarded so a repeated object delta for the
+    // same slot cannot concatenate into invalid JSON.
+    const fnArgsRaw = fnObj?.arguments;
+    const fnArgs = typeof fnArgsRaw === 'string'
+      ? fnArgsRaw
+      : (isRecord(fnArgsRaw) ? JSON.stringify(fnArgsRaw) : undefined);
+    const fnArgsIsObject = isRecord(fnArgsRaw);
 
     let slot: number;
     if (tcId) {
@@ -5496,7 +5660,9 @@ export function accumulateStreamToolCallDelta(
     };
     if (tcId) existing.id = tcId;
     if (fnName) existing.function.name += fnName;
-    if (fnArgs) existing.function.arguments += fnArgs;
+    if (fnArgs && !(fnArgsIsObject && existing.function.arguments)) {
+      existing.function.arguments += fnArgs;
+    }
     state.callsBySlot.set(slot, existing);
   }
 }
@@ -5536,9 +5702,20 @@ export async function streamOpenAICompatible(
   // ran rounds this turn — reuse the SAME messages array (shared by
   // reference, so pushes below persist into the checkpoint) instead of
   // rebuilding from `messages` and re-running every tool call.
-  const openAiMessages: OpenAIMessage[] = checkpoint?.openAiMessages?.length
+  let openAiMessages: OpenAIMessage[] = checkpoint?.openAiMessages?.length
     ? checkpoint.openAiMessages
     : convertToOpenAIMessages(messages, mode, systemOptions, enrichedLastMessage);
+  // R2-P2-S01-M4: a boot-restored tail has no system prompt (the
+  // persisted tail deliberately drops index 0) and may carry orphaned
+  // tool messages. Rebuild [system, ...sanitised tail] before the
+  // first request; an in-turn checkpoint already starts with system.
+  if (openAiMessages.length > 0 && openAiMessages[0].role !== 'system') {
+    openAiMessages = [
+      { role: 'system', content: getNexusSystemInstruction(mode, systemOptions) },
+      ...sanitizeRestoredOpenAiTail(openAiMessages as PersistedOpenAIMessageSummary[]),
+    ];
+    if (checkpoint) checkpoint.openAiMessages = openAiMessages;
+  }
   if (checkpoint && !checkpoint.openAiMessages) checkpoint.openAiMessages = openAiMessages;
   // MCP tools for this turn (lazy start inside getMcpTools; [] when
   // signed out / none enabled / all down — never throws).
@@ -5575,6 +5752,7 @@ export async function streamOpenAICompatible(
     checkpoint.planCompleted = planCompleted;
     checkpoint.skillsRead = [...skillsRead];
     checkpoint.repairRounds = repairRounds;
+    checkpoint.finalRoundExtensions = finalRoundExtensions;
     checkpoint.repairOutputTokens = repairOutputTokens;
     checkpoint.turnStartedAtMs = turnStartedAtMs;
     checkpoint.verificationDone = verificationDone;
@@ -5808,7 +5986,8 @@ export async function streamOpenAICompatible(
   let lastFailureForLesson = '';
   // ORC-M1: A20-M21 final-round extensions this turn (capped at
   // MAX_FINAL_ROUND_EXTENSIONS = 1) — the Gemini loop holds its own.
-  let finalRoundExtensions = 0;
+  // R2-P2-S01-M5: seeded from the checkpoint so the cap is per turn.
+  let finalRoundExtensions = checkpoint?.finalRoundExtensions ?? 0;
   if (teamEnabled) {
     sendEvent({ type: 'agent_status', agent: 'planner', status: 'working' });
   }
@@ -5955,6 +6134,12 @@ export async function streamOpenAICompatible(
   // not act on (except via uninstructed text-embedded tool calls).
   // +2 gives one tool round to do the repair plus the summary round.
   let maxRounds = allowTools ? remainingRounds(browserWorkMode, checkpoint) : 1;
+  // R2-P2-S01-M5: every +2 extension is recorded on the checkpoint so
+  // a later key attempt / restart resumes with the granted budget.
+  const grantRoundExtension = (): void => {
+    maxRounds += 2;
+    if (checkpoint) checkpoint.roundExtensions = (checkpoint.roundExtensions ?? 0) + 1;
+  };
   // R2 F-01: whether this provider accepts stream_options.include_usage.
   // Cleared on the first rejection naming it — the estimate path in
   // recordRoundUsage then meters the round instead (see below).
@@ -6039,7 +6224,7 @@ export async function streamOpenAICompatible(
     for (let networkAttempt = 0; ; networkAttempt++) {
       // H4: the round fetch + stream share one abort signal — 120 s wall
       // timeout, and Stop aborts the in-flight stream immediately.
-      turnAbort = makeTurnAbortSignal(execCtx.sessionId, 120_000, execCtx.jobId);
+      turnAbort = makeTurnAbortSignal(execCtx.sessionId, 120_000, execCtx.jobId, execCtx.turnId);
       try {
         let res = await fetch(endpoint, {
           method: 'POST',
@@ -6571,7 +6756,7 @@ The server will execute it immediately and send back the result so you can conti
       // verifyFailures, not on the shared repair budget).
       const escalated = applyVerifyEscalation();
       repairRounds++;
-      maxRounds += 2; // R2 F-02: one tool round for the repair + the summary round
+      grantRoundExtension(); // R2 F-02: one tool round for the repair + the summary round
       repairBriefOutstanding = true; // R1 M5: outstanding until a tool executes
       openAiMessages.push({ role: 'assistant', content: roundText || 'Verifying build.' });
       openAiMessages.push({ role: 'user', content: verifyRepairPrompt(verification.brief, repairRounds, MAX_REPAIR_ROUNDS, escalated) });
@@ -6600,11 +6785,14 @@ The server will execute it immediately and send back the result so you can conti
       const nativeMutatedAt = new Map<string, number>();
       // Parallel read-only prefetch for consecutive safe read calls before any barrier (mutating/plan/browser tool)
       const nativePrefetched = new Map<number, Record<string, unknown>>();
+      // R2-P2-S01-M1: prefetch ONLY the leading safe-read run — reads
+      // after a barrier must execute after it, in batch order.
       {
+        const prefetchLimit = parallelPrefetchRunLength(nativeCalls.map((c) => c.function.name));
         let scanIdx = 0;
-        while (scanIdx < nativeCalls.length) {
+        while (scanIdx < prefetchLimit) {
           const runIndices: Array<{ idx: number; argsObj: Record<string, unknown> }> = [];
-          while (scanIdx < nativeCalls.length && PARALLEL_SAFE_READ_TOOLS.has(nativeCalls[scanIdx].function.name)) {
+          while (scanIdx < prefetchLimit && PARALLEL_SAFE_READ_TOOLS.has(nativeCalls[scanIdx].function.name)) {
             const call = nativeCalls[scanIdx];
             if (!nativeDupeOf.has(call as object)) {
               let argsObj: Record<string, unknown> = {};
@@ -6721,7 +6909,7 @@ The server will execute it immediately and send back the result so you can conti
       // NO repair was dispatched. Gating it on dispatch would make it
       // dead code and reintroduce blind final-round tool execution.)
       if (round === maxRounds - 1 && finalRoundExtensions < MAX_FINAL_ROUND_EXTENSIONS) {
-        maxRounds += 2;
+        grantRoundExtension();
         finalRoundExtensions += 1;
       }
       recordRoundUsage(); // R1 F-02: meter tool-call rounds before the continue
@@ -6759,11 +6947,14 @@ The server will execute it immediately and send back the result so you can conti
       const textCallIndex = new Map<object, number>(textParsedCalls.map((c, i) => [c as object, i]));
       const textMutatedAt = new Map<string, number>();
       const textPrefetched = new Map<number, Record<string, unknown>>();
+      // R2-P2-S01-M1: prefetch ONLY the leading safe-read run — reads
+      // after a barrier must execute after it, in batch order.
       {
+        const prefetchLimit = parallelPrefetchRunLength(textParsedCalls.map((c) => c.name));
         let scanIdx = 0;
-        while (scanIdx < textParsedCalls.length) {
+        while (scanIdx < prefetchLimit) {
           const runIndices: number[] = [];
-          while (scanIdx < textParsedCalls.length && PARALLEL_SAFE_READ_TOOLS.has(textParsedCalls[scanIdx].name)) {
+          while (scanIdx < prefetchLimit && PARALLEL_SAFE_READ_TOOLS.has(textParsedCalls[scanIdx].name)) {
             const call = textParsedCalls[scanIdx];
             if (!textDupeOf.has(call as object) && !turnReadCache.get(call.name, call.args)) {
               runIndices.push(scanIdx);
@@ -6853,7 +7044,7 @@ The server will execute it immediately and send back the result so you can conti
       // NO repair was dispatched. Gating it on dispatch would make it
       // dead code and reintroduce blind final-round tool execution.)
       if (round === maxRounds - 1 && finalRoundExtensions < MAX_FINAL_ROUND_EXTENSIONS) {
-        maxRounds += 2;
+        grantRoundExtension();
         finalRoundExtensions += 1;
       }
       recordRoundUsage(); // R1 F-02: meter tool-call rounds before the continue
@@ -6872,6 +7063,10 @@ The server will execute it immediately and send back the result so you can conti
 
     // Terminal text round: record this round's usage (no-op when a
     // tool-call branch already recorded it above).
+    // R2-P2-S01-L1: a round with no tool calls resets the loop streak
+    // (the tracker's contract) — identical batches either side of a
+    // text/nudge round are not "in a row".
+    loopTracker.noteBatch('');
     recordRoundUsage();
     syncCheckpoint();
     // Multi-agent team status (sequential: Planner -> Coder -> Reviewer ->
@@ -6975,7 +7170,7 @@ The server will execute it immediately and send back the result so you can conti
           // so +1 handed the model a repair prompt it could not act
           // on. +2 gives one tool round for the repair plus the
           // summary round.
-          if (round === maxRounds - 1) maxRounds += 2;
+          if (round === maxRounds - 1) grantRoundExtension();
           repairBriefOutstanding = true; // R1 M5: outstanding until a tool executes
           openAiMessages.push({ role: 'assistant', content: roundText || 'Verifying build.' });
           openAiMessages.push({ role: 'user', content: verifyRepairPrompt(verification.brief, repairRounds, MAX_REPAIR_ROUNDS, escalated) });
@@ -7051,7 +7246,7 @@ The server will execute it immediately and send back the result so you can conti
             verificationDone = false;
             // R1 F-10: see the verification-failure extension above
             // (R2 F-02: +2 so the repair round actually offers tools).
-            if (round === maxRounds - 1) maxRounds += 2;
+            if (round === maxRounds - 1) grantRoundExtension();
             openAiMessages.push({ role: 'assistant', content: roundText || 'Reviewing build.' });
             openAiMessages.push({ role: 'user', content: `[REVIEWER PASS — repair round ${String(repairRounds)}/${String(MAX_REPAIR_ROUNDS)}]:\n${review.findings}\nFix every issue above in the workspace files with the file tools, then stop. ${REPAIR_CONFIG_GUARDRAIL}` });
             sendEvent({ type: 'action', action: `🔍 Reviewer found issues — repair round ${String(repairRounds)}...` });
@@ -7335,6 +7530,7 @@ export async function runGeminiAgentLoop(
     checkpoint.planCompleted = planCompleted;
     checkpoint.skillsRead = [...skillsRead];
     checkpoint.repairRounds = repairRounds;
+    checkpoint.finalRoundExtensions = finalRoundExtensions;
     checkpoint.repairOutputTokens = repairOutputTokens;
     checkpoint.turnStartedAtMs = turnStartedAtMs;
     checkpoint.verificationDone = verificationDone;
@@ -7431,7 +7627,8 @@ export async function runGeminiAgentLoop(
   let verifyEscalationParked = ''; // '' = none parked (empty-string sentinel: a `string | null = null` here is assigned only inside applyVerifyEscalation, which the linter narrows to never at the read site)
   // ORC-M1: A20-M21 final-round extensions this turn (capped at
   // MAX_FINAL_ROUND_EXTENSIONS = 1) — the OpenAI loop holds its own.
-  let finalRoundExtensions = 0;
+  // R2-P2-S01-M5: seeded from the checkpoint so the cap is per turn.
+  let finalRoundExtensions = checkpoint?.finalRoundExtensions ?? 0;
   // R1 M1: stuck-loop detection (agentLoop.ts) — two repeats above the
   // escalation guard's threshold: the guard always gets first say where
   // it applies, and an in-place escalation deserves a round on the new
@@ -7561,6 +7758,12 @@ export async function runGeminiAgentLoop(
   // could never spend a 40-action budget.
   // R1 F-10: `let`, not `const` — see the OpenAI loop's note.
   let maxRounds = allowTools ? remainingRounds(browserWorkMode, checkpoint) : 1;
+  // R2-P2-S01-M5: every +2 extension is recorded on the checkpoint so
+  // a later key attempt / restart resumes with the granted budget.
+  const grantRoundExtension = (): void => {
+    maxRounds += 2;
+    if (checkpoint) checkpoint.roundExtensions = (checkpoint.roundExtensions ?? 0) + 1;
+  };
 
   for (let round = 0; round < maxRounds; round++) {
     if (checkpoint) checkpoint.roundsCompleted++;
@@ -7604,7 +7807,7 @@ export async function runGeminiAgentLoop(
     for (let networkAttempt = 0; ; networkAttempt++) {
       // H4: the round stream shares one abort signal — 120 s wall timeout,
       // and Stop aborts the in-flight stream immediately.
-      turnAbort = makeTurnAbortSignal(execCtx.sessionId, 120_000, execCtx.jobId);
+      turnAbort = makeTurnAbortSignal(execCtx.sessionId, 120_000, execCtx.jobId, execCtx.turnId);
       // H4: every round passes an explicit per-request config — the SDK
       // httpOptions.timeout (120 s) and abortSignal (Stop) live there.
       // The config replaces the chat config wholesale, so tools must be
@@ -7834,7 +8037,7 @@ export async function runGeminiAgentLoop(
       // verifyFailures, not on the shared repair budget).
       const escalated = applyVerifyEscalation();
       repairRounds++;
-      maxRounds += 2; // R2 F-02: one tool round for the repair + the summary round
+      grantRoundExtension(); // R2 F-02: one tool round for the repair + the summary round
       repairBriefOutstanding = true; // R1 M5: outstanding until a tool executes
       sendEvent({ type: 'action', action: `🔧 Verification failed — repair round ${String(repairRounds)}...` });
       return verifyRepairPrompt(verification.brief, repairRounds, MAX_REPAIR_ROUNDS, escalated);
@@ -7863,11 +8066,14 @@ export async function runGeminiAgentLoop(
       const geminiMutatedAt = new Map<string, number>();
       // Parallel read-only prefetch for consecutive safe read calls before any barrier (mutating/plan/browser tool)
       const geminiPrefetched = new Map<number, Record<string, unknown>>();
+      // R2-P2-S01-M1: prefetch ONLY the leading safe-read run — reads
+      // after a barrier must execute after it, in batch order.
       {
+        const prefetchLimit = parallelPrefetchRunLength(functionCalls.map((c) => c.name));
         let scanIdx = 0;
-        while (scanIdx < functionCalls.length) {
+        while (scanIdx < prefetchLimit) {
           const runIndices: number[] = [];
-          while (scanIdx < functionCalls.length && functionCalls[scanIdx].name && PARALLEL_SAFE_READ_TOOLS.has(functionCalls[scanIdx].name!)) {
+          while (scanIdx < prefetchLimit && functionCalls[scanIdx].name && PARALLEL_SAFE_READ_TOOLS.has(functionCalls[scanIdx].name!)) {
             const c = functionCalls[scanIdx];
             const argsObj = isRecord(c.args) ? c.args : {};
             if (!geminiDupeOf.has(c as object) && !turnReadCache.get(c.name!, argsObj)) {
@@ -8008,7 +8214,7 @@ export async function runGeminiAgentLoop(
       // NO repair was dispatched. Gating it on dispatch would make it
       // dead code and reintroduce blind final-round tool execution.)
       if (round === maxRounds - 1 && finalRoundExtensions < MAX_FINAL_ROUND_EXTENSIONS) {
-        maxRounds += 2;
+        grantRoundExtension();
         finalRoundExtensions += 1;
       }
       nextPayload = repairBrief ? [...validResponses, { text: repairBrief }] : validResponses;
@@ -8042,11 +8248,14 @@ export async function runGeminiAgentLoop(
       const geminiTextCallIndex = new Map<object, number>(textParsedCalls.map((c, i) => [c as object, i]));
       const geminiTextMutatedAt = new Map<string, number>();
       const geminiTextPrefetched = new Map<number, Record<string, unknown>>();
+      // R2-P2-S01-M1: prefetch ONLY the leading safe-read run — reads
+      // after a barrier must execute after it, in batch order.
       {
+        const prefetchLimit = parallelPrefetchRunLength(textParsedCalls.map((c) => c.name));
         let scanIdx = 0;
-        while (scanIdx < textParsedCalls.length) {
+        while (scanIdx < prefetchLimit) {
           const runIndices: number[] = [];
-          while (scanIdx < textParsedCalls.length && PARALLEL_SAFE_READ_TOOLS.has(textParsedCalls[scanIdx].name)) {
+          while (scanIdx < prefetchLimit && PARALLEL_SAFE_READ_TOOLS.has(textParsedCalls[scanIdx].name)) {
             const call = textParsedCalls[scanIdx];
             if (!geminiTextDupeOf.has(call as object) && !turnReadCache.get(call.name, call.args)) {
               runIndices.push(scanIdx);
@@ -8163,7 +8372,7 @@ export async function runGeminiAgentLoop(
       // NO repair was dispatched. Gating it on dispatch would make it
       // dead code and reintroduce blind final-round tool execution.)
       if (round === maxRounds - 1 && finalRoundExtensions < MAX_FINAL_ROUND_EXTENSIONS) {
-        maxRounds += 2;
+        grantRoundExtension();
         finalRoundExtensions += 1;
       }
       nextPayload = browserWorkMode
@@ -8184,6 +8393,8 @@ export async function runGeminiAgentLoop(
       continue;
     }
 
+    // R2-P2-S01-L1: text round — reset the loop streak (see OpenAI loop).
+    loopTracker.noteBatch('');
     const remainingPlanTasks =
       !browserWorkMode && didMutateFiles && systemOptions.sessionId
         ? await syncPlanTasksProgress(systemOptions.sessionId, mutatedFiles)
@@ -8264,7 +8475,7 @@ export async function runGeminiAgentLoop(
           // R2 F-02: +2, not +1 — the round after a final-round repair
           // is the new final round and offers NO tools, so +1 handed
           // the model a repair prompt it could not act on.
-          if (round === maxRounds - 1) maxRounds += 2;
+          if (round === maxRounds - 1) grantRoundExtension();
           repairBriefOutstanding = true; // R1 M5: outstanding until a tool executes
           nextPayload = verifyRepairPrompt(verification.brief, repairRounds, MAX_REPAIR_ROUNDS, escalated);
           sendEvent({ type: 'action', action: `🔧 Verification failed — repair round ${String(repairRounds)}...` });
@@ -8332,7 +8543,7 @@ export async function runGeminiAgentLoop(
               verificationDone = false;
               // R1 F-10: see the verification-failure extension above
               // (R2 F-02: +2 so the repair round actually offers tools).
-              if (round === maxRounds - 1) maxRounds += 2;
+              if (round === maxRounds - 1) grantRoundExtension();
               nextPayload = `[REVIEWER PASS — repair round ${String(repairRounds)}/${String(MAX_REPAIR_ROUNDS)}]:\n${review.findings}\nFix every issue above in the workspace files with the file tools, then stop. Do not narrate the fix, just do it. ${REPAIR_CONFIG_GUARDRAIL}`;
               sendEvent({ type: 'action', action: `🔍 Reviewer found issues — repair round ${String(repairRounds)}...` });
               continue;
@@ -9245,6 +9456,15 @@ export async function handleOrchestratedChat(
   // GOOGLE_IDENTITY_READ_FAILED here and fails the turn honestly
   // (before any turn record is created) — never NO_PROVIDER_KEYS
   // for a read failure.
+  // R2-P2-S01-H1: snapshot pre-existing cancel flags BEFORE the async
+  // identity resolution — only those may be cleared as stale at turn
+  // start; a Stop/revoke/job-cancel landing during resolution targets
+  // THIS turn and must survive (see clearStaleTurnCancellation).
+  const cancelSnapshotAtEntry = snapshotTurnCancellation(
+    sessionId,
+    req.turnId ?? req.resumeCheckpoint?.turnId,
+    req.jobId,
+  );
   const turnGoogleSub = await resolveTurnGoogleSub(req);
   const messages = Array.isArray(rawMessages) ? rawMessages : [];
   const promptFallback = req.resumeCheckpoint?.prompt || '';
@@ -9333,12 +9553,20 @@ export async function handleOrchestratedChat(
     logTurnMemory('finished', turnId, effectiveSessionId, `status=${outcome.status}`);
     await finalizeActiveTurn(activeTurn, outcome);
     clearTurnCancellation(sessionId, turnId);
+    clearJobTurnCancellation(req.jobId);
   };
 
   // A fresh turn starts un-cancelled — a previous turn's stop must never
-  // leak into this one.
-  clearTurnCancellation(sessionId, turnId);
-  clearJobTurnCancellation(req.jobId);
+  // leak into this one. R2-P2-S01-H1: only flags that predated this
+  // turn's entry are cleared; a cancel that landed during identity
+  // resolution / checkpoint save was aimed at this turn, so finalise
+  // as cancelled now instead of wiping it and running to completion.
+  if (clearStaleTurnCancellation(sessionId, turnId, req.jobId, cancelSnapshotAtEntry)) {
+    const stopNote = '⏹ Turn stopped — you took over the browser.';
+    sendEvent({ type: 'done', fullText: stopNote, cancelled: true });
+    await finishTurn({ status: 'cancelled' });
+    return;
+  }
   // Same for the parallel build: a fresh turn may run its parallel coders
   // once, even if a previous turn already did.
   clearParallelBuildForSession(sessionId);
@@ -9807,7 +10035,9 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
       const totals = usageTotals(usageLedger);
       recordTurnUsage(effectiveSessionId, totals, usageLedger.startedAt);
       sendEvent({ type: 'usage_summary', usage: totals });
-      await finishTurn({ status: 'done' });
+      // R2-P2-S01-L5: recorded status must not claim success — jobs and
+      // detached status read it. The user-facing done event above stays.
+      await finishTurn({ status: 'error', finalError: errText });
       return;
     }
   }
@@ -10367,6 +10597,11 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
       turnCheckpoint.compileVerdict = savedCp.compileVerdict;
       turnCheckpoint.reviewed = Boolean(savedCp.reviewed);
       turnCheckpoint.repairRounds = savedCp.repairRounds ?? 0;
+      // R2-P2-S01-M5: restore granted extensions; pre-fix checkpoints
+      // have none recorded, so derive from repairRounds (each repair
+      // granted +2) rather than resuming with zero rounds.
+      turnCheckpoint.roundExtensions = savedCp.roundExtensions ?? savedCp.repairRounds ?? 0;
+      turnCheckpoint.finalRoundExtensions = savedCp.finalRoundExtensions ?? 0;
       turnCheckpoint.repairOutputTokens = savedCp.repairOutputTokens ?? 0;
       if (req.resumeFromRestart) {
         turnCheckpoint.roundsCompleted = savedCp.roundsCompleted ?? 0;
@@ -10380,6 +10615,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
             role: m.role,
             content: m.content,
             ...(m.tool_call_id ? { tool_call_id: m.tool_call_id } : {}),
+            ...(m.tool_calls ? { tool_calls: m.tool_calls } : {}),
           }));
         }
       }
@@ -10424,13 +10660,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
   }
 
   turnCheckpoint.onSync = (cp) => {
-    const openAiTail = cp.openAiMessages
-      ? cp.openAiMessages.slice(1).slice(-14).map((m) => ({
-          role: m.role as 'system' | 'user' | 'assistant' | 'tool',
-          content: typeof m.content === 'string' ? m.content.slice(0, 2000) : null,
-          ...(typeof m.tool_call_id === 'string' ? { tool_call_id: m.tool_call_id } : {}),
-        }))
-      : undefined;
+    const openAiTail = cp.openAiMessages ? openAiTailForCheckpoint(cp.openAiMessages) : undefined;
     syncTurnCheckpointData(activeTurn, {
       roundsCompleted: cp.roundsCompleted,
       mutatedFiles: cp.mutatedFiles,
@@ -10439,6 +10669,8 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
       planCompleted: cp.planCompleted,
       skillsRead: cp.skillsRead,
       repairRounds: cp.repairRounds,
+      roundExtensions: cp.roundExtensions,
+      finalRoundExtensions: cp.finalRoundExtensions,
       repairOutputTokens: cp.repairOutputTokens,
       turnStartedAtMs: cp.turnStartedAtMs,
       verificationDone: cp.verificationDone,
@@ -10674,6 +10906,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           // S13-H3: the background job this turn belongs to (undefined for
           // chat turns) — the loops stop when that job is cancelled.
           jobId: req.jobId,
+          turnId,
           // C4 (2026-12-02): whose GitHub token this turn's agent tools
           // use — from the chat request's pairing cookie (null = legacy).
           pairingId: req.pairingId ?? null,

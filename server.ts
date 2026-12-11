@@ -6572,6 +6572,20 @@ service cloud.firestore {
       let previewUrl: string | undefined;
       let lastError: string | undefined;
       let finished = false;
+      // R2-P2-S01-M6: safety timeout, mirroring runChatTurnAsText — a
+      // turn hung inside a tool/verify/checkpoint save never reaches a
+      // round boundary, so without this the single job pump blocked
+      // forever and every queued job waited. On timeout the job cancel
+      // flag is set (the turn stops at its next boundary) and the
+      // runner rejects so the pump marks the job failed and moves on.
+      const JOB_TURN_TIMEOUT_MS = 30 * 60 * 1000;
+      const jobTurnTimer = setTimeout(() => {
+        if (finished) return;
+        finished = true;
+        cancelJobTurn(job.id);
+        reject(new Error(`Job turn timed out after ${String(JOB_TURN_TIMEOUT_MS / 1000)}s without finishing`));
+      }, JOB_TURN_TIMEOUT_MS);
+      jobTurnTimer.unref?.();
       const fakeRes: OrchestratedChatResponse & { _handlers: Record<string, FakeResListener[]> } = {
         setHeader() {},
         // Stop fix (2026-11-29): handleOrchestratedChat registers
@@ -6616,6 +6630,7 @@ service cloud.firestore {
         end() {
           if (finished) return;
           finished = true;
+          clearTimeout(jobTurnTimer);
           const finishHandlers = this._handlers.finish as FakeResListener[] | undefined;
           for (const fn of finishHandlers ?? []) {
             try { fn(); } catch { /* ignore */ }
@@ -6659,7 +6674,7 @@ service cloud.firestore {
       // pairing — there is no live token and no request cookie at run
       // time. Null for jobs queued without a verified token.
       handleOrchestratedChat({ messages: [{ role: 'user', parts: [{ text: job.prompt }] }], sessionId: job.sessionId, pairingId: job.pairingId ?? null, googleSub: job.googleSub ?? null, jobId: job.id }, fakeRes).catch((e: unknown) => {
-        if (!finished) { finished = true; reject(e instanceof Error ? e : new Error(errMsg(e))); }
+        if (!finished) { finished = true; clearTimeout(jobTurnTimer); reject(e instanceof Error ? e : new Error(errMsg(e))); }
       });
     });
   }

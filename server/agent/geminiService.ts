@@ -54,6 +54,10 @@ export interface ToolExecutionContext {
    * loops stop when this job is cancelled (cancelJobTurn), without
    * touching the session-scoped chat Stop flag. */
   jobId?: string;
+  /** R2-P2-S01-H1: this turn's id, so the loops' cancellation checks
+   * and the stream abort poll see a turnId-scoped Stop, not only the
+   * session/job flags. */
+  turnId?: string;
   /** Per-pairing id (Feature B, multi-user GitHub): the nexus_pair_id
    * cookie of the browser that started this turn, or null for the
    * legacy/default slot. Agent GitHub tools + deploy_site resolve their
@@ -572,7 +576,6 @@ const viewFileTool: FunctionDeclaration = {
       AbsolutePath: { type: Type.STRING, description: "Path to file to view (starting with / or relative to root)." },
       StartLine: { type: Type.INTEGER, description: "Optional start line to view (1-indexed, inclusive)." },
       EndLine: { type: Type.INTEGER, description: "Optional end line to view (1-indexed, inclusive)." },
-      ContentOffset: { type: Type.INTEGER, description: "Optional byte offset for large files." },
     },
     required: ["AbsolutePath"],
   },
@@ -9076,7 +9079,7 @@ export async function executeServerTool(
         if (!prompt.trim()) return { error: 'schedule requires a Prompt.' };
         const store = await loadStore();
         const dueAt = new Date(Date.now() + duration * 1000);
-        store.reminders.push({ id: newId('rem'), message: prompt, dueAt: dueAt.toISOString(), fired: false, createdAt: new Date().toISOString() });
+        store.reminders.push({ id: newId('rem'), message: prompt, dueAt: dueAt.toISOString(), fired: false, createdAt: new Date().toISOString(), ownerKey: ownerKeyForPairing(execCtx?.pairingId ?? null) });
         saveStoreSoon();
         return {
           success: true,

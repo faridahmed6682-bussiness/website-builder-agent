@@ -10,7 +10,7 @@ const DATA_DIR = path.resolve(process.cwd(), 'data');
 const STORE_FILE = path.join(DATA_DIR, 'nexus-store.json');
 
 export interface GoalEntry { title: string; progress: number; createdAt: string; updatedAt: string }
-export interface ReminderEntry { id: string; message: string; dueAt: string; fired: boolean; createdAt: string }
+export interface ReminderEntry { id: string; message: string; dueAt: string; fired: boolean; createdAt: string; ownerKey?: string }
 export interface WatchEntry {
   id: string; url: string; kind: 'price' | 'offer'; selector: string;
   keyword?: string; targetPrice?: number; intervalMinutes: number;

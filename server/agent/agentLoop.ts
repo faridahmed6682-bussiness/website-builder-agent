@@ -212,8 +212,10 @@ const RENAME_SYMBOL_SLOTS: readonly ToolArgSlot[] = [
 ];
 
 const TOOL_ARG_SLOTS: Record<string, readonly ToolArgSlot[] | undefined> = {
-  view_file: [ABSOLUTE_PATH_SLOT],
-  fileRead: [ABSOLUTE_PATH_SLOT],
+  // R2-P2-S01-M3: StartLine/EndLine are read exact-case by the
+  // executor, so lowercase spellings must canonicalise like the path.
+  view_file: [ABSOLUTE_PATH_SLOT, START_LINE_SLOT, END_LINE_SLOT],
+  fileRead: [ABSOLUTE_PATH_SLOT, START_LINE_SLOT, END_LINE_SLOT],
   write_to_file: [TARGET_FILE_SLOT, CODE_CONTENT_SLOT, DESCRIPTION_SLOT, OVERWRITE_SLOT, APPEND_SLOT],
   fileWrite: [TARGET_FILE_SLOT, CODE_CONTENT_SLOT, DESCRIPTION_SLOT, OVERWRITE_SLOT, APPEND_SLOT],
   replace_file_content: [

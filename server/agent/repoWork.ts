@@ -581,7 +581,7 @@ export async function saveRepoWorkCheckpoint(state: RepoWorkState): Promise<void
   };
   const payload = { version: 1, updatedAt: Date.now(), state: scrubbed };
   try {
-    const target = resolveRepoWorkCheckpointPath(safeSession);
+    const target = resolveRepoWorkCheckpointPath(state.sessionId);
     await fs.mkdir(path.dirname(target), { recursive: true });
     const tmpPath = `${target}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
     await fs.writeFile(tmpPath, JSON.stringify(payload, null, 2), 'utf-8');

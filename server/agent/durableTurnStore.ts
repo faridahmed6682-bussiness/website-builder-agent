@@ -167,6 +167,8 @@ function validateCheckpoint(value: unknown): TurnCheckpointSnapshot | undefined 
     planCompleted: value.planCompleted === true,
     skillsRead: asStringArray(value.skillsRead),
     repairRounds: asNumber(value.repairRounds),
+    roundExtensions: typeof value.roundExtensions === 'number' ? value.roundExtensions : undefined,
+    finalRoundExtensions: typeof value.finalRoundExtensions === 'number' ? value.finalRoundExtensions : undefined,
     repairOutputTokens: asNumber(value.repairOutputTokens),
     turnStartedAtMs: asNumber(value.turnStartedAtMs),
     verificationDone: value.verificationDone === true,
@@ -182,6 +184,15 @@ function validateCheckpoint(value: unknown): TurnCheckpointSnapshot | undefined 
               : 'assistant',
           content: m.content === null ? null : asString(m.content),
           ...(typeof m.tool_call_id === 'string' ? { tool_call_id: m.tool_call_id } : {}),
+          // R2-P2-S01-M4: keep tool_calls through the cloud round-trip.
+          ...(Array.isArray(m.tool_calls)
+            ? {
+                tool_calls: (m.tool_calls as unknown[]).filter(isRecord).flatMap((tc) =>
+                  typeof tc.id === 'string' && isRecord(tc.function) && typeof tc.function.name === 'string'
+                    ? [{ id: tc.id, type: 'function' as const, function: { name: tc.function.name, arguments: asString(tc.function.arguments) } }]
+                    : []),
+              }
+            : {}),
         }))
       : undefined,
   };
