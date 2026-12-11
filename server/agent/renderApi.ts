@@ -27,6 +27,13 @@ export interface RenderService {
 export interface RenderCreateResult {
   service: RenderService;
   deployId?: string;
+  /** R2-P2-S10-L8: true when a 409 re-attached to a service another
+   * deploy just created (its first deploy may still be running).
+   * `deployId` then carries that in-flight deploy when it could be
+   * read, so the caller polls it instead of triggering a second
+   * deploy over it; with no deployId the caller must not trigger
+   * blindly either. */
+  reattached?: boolean;
 }
 
 export interface RenderTriggerResult {
@@ -64,6 +71,7 @@ async function renderRequest(
   path: string,
   init: RequestInit,
   fetchFn: RenderFetch,
+  opts?: { allowNonJson?: boolean },
 ): Promise<unknown> {
   const res = await fetchFn(`${RENDER_API_BASE}${path}`, {
     ...init,
@@ -78,7 +86,15 @@ async function renderRequest(
   try {
     return JSON.parse(text) as unknown;
   } catch {
-    return {};
+    // R2-P2-S10-L9: a non-JSON 200 used to parse as {} — for the
+    // service list that read as "zero services", so the caller
+    // created a duplicate: the exact outcome the throw-on-list-
+    // failure rule exists to prevent, reached via garbage instead of
+    // an error status. Treat it as a failure. Only the deploy
+    // trigger opts out: there the deploy may genuinely have started,
+    // and "started, untracked" beats a fake failure.
+    if (opts?.allowNonJson) return {};
+    throw new Error(`Render API ${path} returned a non-JSON response (HTTP ${String(res.status)}) — refusing to guess from it. Try again.`);
   }
 }
 
@@ -181,9 +197,31 @@ export async function createStaticSite(
       // nothing does the rename-the-repo advice stand. (A re-list
       // failure of its own propagates — it already says "try again"
       // instead of guessing.)
-      const reattached = await findRenderServiceByName(apiKey, opts.name, { repoUrl: opts.repoUrl, branch: opts.branch }, fetchFn);
+      let reattached = await findRenderServiceByName(apiKey, opts.name, { repoUrl: opts.repoUrl, branch: opts.branch }, fetchFn);
+      if (!reattached) {
+        // R2-P2-S10-L8 residual: the just-created service may not be
+        // visible in the list yet (or sit past the pagination cap on
+        // the first read) — one short-delay re-list before the
+        // rename-the-repo advice is allowed to stand.
+        await new Promise((r) => setTimeout(r, 500));
+        reattached = await findRenderServiceByName(apiKey, opts.name, { repoUrl: opts.repoUrl, branch: opts.branch }, fetchFn);
+      }
       if (reattached) {
-        return { service: reattached, deployId: undefined };
+        // R2-P2-S10-L8: adopt the winner's in-flight first deploy
+        // instead of letting the caller trigger a second deploy over
+        // it (Render supersedes the first — two deploys, one wasted,
+        // exactly what the in-flight guard prevents within a pairing).
+        const latest = await getLatestRenderDeploy(apiKey, reattached.id, fetchFn);
+        const inFlight = latest !== null && !TERMINAL_RENDER_DEPLOY_STATUSES.has(latest.status);
+        return {
+          service: reattached,
+          deployId: inFlight ? latest.id : undefined,
+          // Only flag reattached when a deploy may still be running
+          // (in-flight, or unreadable). A terminal latest deploy
+          // means nothing is running — the caller triggers normally
+          // to publish its own commit.
+          reattached: latest === null || inFlight,
+        };
       }
       throw new Error(
         `A Render service named "${opts.name}" already exists — rename the repo or delete/rename the existing service on the Render dashboard, then deploy again. (Render API returned 409.)`,
@@ -224,6 +262,7 @@ export async function triggerServiceDeploy(
       body: JSON.stringify(commitId ? { commitId } : {}),
     },
     fetchFn,
+    { allowNonJson: true },
   );
   const deploy = isRecord(body) ? body.deploy : undefined;
   return { deployId: stringField(deploy, 'id') || stringField(body, 'id') || undefined };
@@ -257,9 +296,18 @@ export async function checkRenderService(
   }
   if (res.status === 404) return { state: 'missing' };
   if (!res.ok) return { state: 'unknown' };
-  let body: unknown = {};
-  try { body = await res.json(); } catch { /* ignore */ }
+  let body: unknown;
+  try {
+    body = await res.json();
+  } catch {
+    // R2-P2-S10-L9: an unparseable 200 is not proof the service
+    // exists with this repo/branch — the old code returned 'exists'
+    // with no repo/branch and the reuse path triggered the stored
+    // service unverified. Shape-less means unknown.
+    return { state: 'unknown' };
+  }
   const service = isRecord(body) ? body.service : undefined;
+  if (!isRecord(service) || !stringField(service, 'id')) return { state: 'unknown' };
   const details = isRecord(service) ? service.serviceDetails : undefined;
   return {
     state: 'exists',
@@ -307,11 +355,16 @@ export async function listRenderServices(
   for (let page = 0; page < 10; page++) {
     const query = cursor ? `/services?limit=100&cursor=${encodeURIComponent(cursor)}` : '/services?limit=100';
     const body = await renderRequest(apiKey, query, { method: 'GET' }, fetchFn);
+    // R2-P2-S10-L9: a shape-less 200 ({} / empty body) is NOT an
+    // empty workspace — reading it as zero services made the caller
+    // create a duplicate. Only a real array (or {items:[...]}) is a
+    // list; anything else throws like a list failure (S10-M1).
+    if (!Array.isArray(body) && !(isRecord(body) && Array.isArray(body.items))) {
+      throw new Error('Render API /services returned an unexpected response shape — refusing to treat it as an empty service list. Try again.');
+    }
     const items: unknown[] = Array.isArray(body)
       ? body
-      : isRecord(body) && Array.isArray(body.items)
-        ? (body.items as unknown[])
-        : [];
+      : (body as { items: unknown[] }).items;
     for (const item of items) {
       const service = isRecord(item) && isRecord(item.service) ? item.service : isRecord(item) ? item : undefined;
       if (!service) continue;
@@ -434,18 +487,67 @@ export async function findRenderServiceByName(
       // once; if the service still cannot be verified, refuse to
       // create a duplicate and fail loudly so the deploy ends in an
       // error job ("try again") instead of a second service.
-      if (wantedRepo && !s.repo) {
+      // R2-P2-S10-L9: branch confirmation is required too — a
+      // candidate whose branch is absent (list and check both omit
+      // it) used to match on repo alone, so a same-repo service on a
+      // different branch could be re-attached and triggered. Verify
+      // whenever the repo OR the wanted branch is unconfirmed, and
+      // require the check to confirm both.
+      if ((wantedRepo && !s.repo) || (wantedBranch && !s.branch)) {
         let check = await checkRenderService(apiKey, s.id, fetchFn);
         if (check.state === 'unknown') check = await checkRenderService(apiKey, s.id, fetchFn);
         if (check.state === 'unknown') {
           throw new Error(`Could not verify the existing Render service "${candidate}" (the Render API did not answer) — refusing to create a possible duplicate service. Try Deploy again.`);
         }
         if (check.state !== 'exists') continue;
-        if (!check.repo || normalizeRepoRef(check.repo) !== wantedRepo) continue;
-        if (wantedBranch && check.branch && check.branch !== wantedBranch) continue;
+        if (wantedRepo && (!check.repo || normalizeRepoRef(check.repo) !== wantedRepo)) continue;
+        if (wantedBranch && check.branch !== wantedBranch) continue;
       }
       return { id: s.id, url: s.url };
     }
   }
   return null;
+}
+
+/** Render deploy statuses after which no deploy is running anymore. */
+export const TERMINAL_RENDER_DEPLOY_STATUSES = new Set([
+  'live',
+  'build_failed',
+  'update_failed',
+  'deactivated',
+  'pre_deploy_failed',
+  'canceled',
+]);
+
+/** R2-P2-S10-L8: the newest deploy for a service, or null when it
+ * cannot be read (API error / shape-less body). Used to ADOPT an
+ * in-flight deploy (409 re-attach, cross-pairing re-attach) instead
+ * of triggering a second deploy over it. Never throws — an unreadable
+ * answer leaves the caller's old behaviour in place. */
+export async function getLatestRenderDeploy(
+  apiKey: string,
+  serviceId: string,
+  fetchFn: RenderFetch = globalThis.fetch,
+): Promise<{ id: string; status: string } | null> {
+  try {
+    const body = await renderRequest(
+      apiKey,
+      `/services/${encodeURIComponent(serviceId)}/deploys?limit=1`,
+      { method: 'GET' },
+      fetchFn,
+    );
+    const items: unknown[] = Array.isArray(body)
+      ? body
+      : isRecord(body) && Array.isArray(body.items)
+        ? (body.items as unknown[])
+        : [];
+    const first = items[0];
+    const deploy = isRecord(first) && isRecord(first.deploy) ? first.deploy : isRecord(first) ? first : undefined;
+    const id = stringField(deploy, 'id');
+    const status = stringField(deploy, 'status');
+    if (!id || !status) return null;
+    return { id, status };
+  } catch {
+    return null;
+  }
 }

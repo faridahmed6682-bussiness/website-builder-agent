@@ -58,6 +58,10 @@ export interface DeployResult {
    * with no reason left callers guessing (and the PWA preview silently
    * missing). Present on failure; absent on success. */
   reason?: string;
+  /** R2-P2-S10-L12: set when the entry page deployed but one or more
+   * extra pages of a multi-page paste failed to write — the deploy is
+   * partial, not the silent full success it used to report. */
+  partialFailure?: string;
 }
 
 /**
@@ -1330,6 +1334,7 @@ export async function autoDeployWebsiteFromText(
     // docs[0] (the entry page, deployed as index.html above). Reserve
     // 'index' and suffix later collisions (-2, -3, ...).
     const usedSlugs = new Set<string>(['index']);
+    const failedPages: string[] = [];
     for (let i = 1; i < docs.length; i++) {
       const titleMatch = docs[i].match(/<title>([^<]+)<\/title>/i);
       const base = titleMatch
@@ -1340,9 +1345,25 @@ export async function autoDeployWebsiteFromText(
       while (usedSlugs.has(slug)) slug = `${base}-${String(n++)}`;
       usedSlugs.add(slug);
       const res = await deployHtmlFile(docs[i], sessionId, `${slug}.html`);
-      if (res.success) extra++;
+      if (res.success) {
+        extra++;
+      } else {
+        // R2-P2-S10-L12: a failed extra page used to vanish silently —
+        // the return claimed full success and the log claimed every
+        // document deployed. Log each failure and surface it.
+        failedPages.push(`${slug}.html (${res.reason || 'deploy failed'})`);
+        console.warn(`autoDeployWebsiteFromText: extra page ${slug}.html FAILED for session ${sessionId || 'default'}: ${res.reason || 'deploy failed'}`);
+      }
     }
-    if (extra > 0) console.warn(`autoDeployWebsiteFromText: deployed ${String(docs.length)} documents (${String(extra)} extra pages) for session ${sessionId || 'default'}`);
+    if (docs.length > 1) {
+      console.warn(`autoDeployWebsiteFromText: deployed ${String(1 + extra)} of ${String(docs.length)} documents (${String(extra)} extra pages, ${String(failedPages.length)} failed) for session ${sessionId || 'default'}`);
+    }
+    if (failedPages.length > 0) {
+      return {
+        ...first,
+        partialFailure: `${String(failedPages.length)} of ${String(docs.length - 1)} extra page(s) failed to deploy: ${failedPages.join('; ')}`,
+      };
+    }
     return first;
   } catch (err) {
     console.warn("Failed to auto-deploy website from text:", err);

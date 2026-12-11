@@ -18,7 +18,7 @@ import { pushFilesToGitHub, collectProjectDir } from './githubPush.ts';
 import { getGitHubConnection } from './githubAuth.ts';
 import { isOwnerPairing } from './pairingRegistry.ts';
 import { getCloudUid, getFirestoreDb } from './durableMemory.ts';
-import { createStaticSite, triggerServiceDeploy, checkRenderService, findRenderServiceByName, normalizeRepoRef } from './renderApi.ts';
+import { createStaticSite, triggerServiceDeploy, checkRenderService, findRenderServiceByName, getLatestRenderDeploy, normalizeRepoRef, TERMINAL_RENDER_DEPLOY_STATUSES } from './renderApi.ts';
 
 export type DeployStage =
   | 'building'
@@ -41,6 +41,15 @@ export interface DeployJob {
    * re-hydrate the guard for a deploy that was still running when the
    * server went down. */
   guardKey?: string;
+  /** R2-P2-S10-L3: for a `triggered` job, when its guard hold ends
+   * (ISO). Poll-timeout holds run the full TTL; untracked-by-design
+   * outcomes (legacy hook / no deploy id) hold only briefly; a
+   * live-but-unprobeable job holds not at all. Absent on pre-fix
+   * jobs — those fall back to the TTL from updatedAt. */
+  guardHoldUntil?: string;
+  /** Branch this deploy targets (exact case — git branches are
+   * case-sensitive, R2-P2-S10-L2). */
+  branch?: string;
   repo?: string;
   repoUrl?: string;
   commitUrl?: string;
@@ -114,8 +123,9 @@ function withDeployFileStoreLock<T>(fn: () => Promise<T>): Promise<T> {
 const DEPLOY_JOBS_COLLECTION = 'deployJobs';
 const DEPLOY_JOBS_FILE = path.join(path.resolve(process.cwd(), 'data'), 'deploy-jobs.json');
 /** The durable job file keeps the newest N jobs (same bound as the
- * in-memory map cap). Firestore holds one small doc per deploy and is
- * left unpruned — deploys are infrequent and each doc is ~500 B. */
+ * in-memory map cap), exempting in-flight jobs (R2-P2-S10-L6).
+ * Firestore terminal docs older than 7 days are pruned at restore
+ * and the restore read is bounded (R2-P2-S10-L5). */
 export const DEPLOY_JOBS_MAX_RECORDS = 50;
 
 function isDeployJobRecord(value: unknown): value is DeployJob {
@@ -126,7 +136,11 @@ function isDeployJobRecord(value: unknown): value is DeployJob {
     ['building', 'pushing', 'deploying', 'live', 'triggered', 'setup-needed', 'error'].includes(value.stage) &&
     typeof value.message === 'string' &&
     typeof value.createdAt === 'string' &&
-    typeof value.updatedAt === 'string'
+    typeof value.updatedAt === 'string' &&
+    // R2-P2-S10-L6: unparseable timestamps made every cap/restore
+    // sort arbitrary (NaN comparisons) — reject the record instead.
+    !Number.isNaN(Date.parse(value.createdAt)) &&
+    !Number.isNaN(Date.parse(value.updatedAt))
   );
 }
 
@@ -148,10 +162,17 @@ async function readDeployJobsFile(): Promise<Record<string, DeployJob>> {
 function capDeployJobs(records: Record<string, DeployJob>): Record<string, DeployJob> {
   const entries = Object.entries(records);
   if (entries.length <= DEPLOY_JOBS_MAX_RECORDS) return records;
-  const kept = entries
-    .sort((a, b) => Date.parse(a[1].updatedAt) - Date.parse(b[1].updatedAt))
-    .slice(-DEPLOY_JOBS_MAX_RECORDS);
-  return Object.fromEntries(kept);
+  // R2-P2-S10-L6: non-evictable jobs (running, or `triggered` inside
+  // its guard hold) are exempt — the old newest-50 cap dropped a
+  // job in its silent 5-minute poll when 50 newer jobs landed, and a
+  // restart then lost exactly the running job durability exists for.
+  // Evictable jobs fill the remaining slots newest-first.
+  const kept = entries.filter(([, j]) => !isEvictableDeployJob(j));
+  const evictable = entries
+    .filter(([, j]) => isEvictableDeployJob(j))
+    .sort((a, b) => Date.parse(a[1].updatedAt) - Date.parse(b[1].updatedAt));
+  const slots = Math.max(0, DEPLOY_JOBS_MAX_RECORDS - kept.length);
+  return Object.fromEntries([...kept, ...(slots > 0 ? evictable.slice(-slots) : [])]);
 }
 
 async function writeDeployJobsFile(records: Record<string, DeployJob>): Promise<void> {
@@ -162,17 +183,52 @@ async function writeDeployJobsFile(records: Record<string, DeployJob>): Promise<
   await fs.rename(tmp, DEPLOY_JOBS_FILE);
 }
 
+/** R2-P2-S10-M3: strip undefined-valued keys before a Firestore
+ * set(). Job/record snapshots carry explicit undefined in reachable
+ * states (guardKey on a guard-less job, liveUrl, setupNeeded,
+ * serviceUrl) and the Admin SDK throws on undefined field values
+ * (no ignoreUndefinedProperties is configured), so those writes
+ * silently fell back to the ephemeral local file — wiped on exactly
+ * the redeploy durability exists to survive. */
+export function cleanForFirestore<T extends Record<string, unknown>>(value: T): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value)) {
+    if (v !== undefined) out[k] = v;
+  }
+  return out;
+}
+
+/** R2-P2-S10-L1: persists are chained per job id so snapshots land in
+ * call order. Fire-and-forget Firestore set() calls used to complete
+ * in network order — a slow `deploying` write could land after the
+ * `live` write and regress the stored stage, so a restart restored a
+ * finished job as still-running with a fresh guard hold. */
+const persistChains = new Map<string, Promise<void>>();
+
 /** Best-effort persist of one job snapshot — never throws. Called on
  * every stage change (update()) and at creation, so a restart at any
  * point finds the latest known stage. Firestore first; on failure (or
  * when unconfigured) the local file, serialised through the L3 mutex
  * so concurrent deploys cannot lose each other's record. */
-export async function persistDeployJob(job: DeployJob): Promise<void> {
+export function persistDeployJob(job: DeployJob): Promise<void> {
   const snapshot: DeployJob = { ...job };
+  const prev = persistChains.get(job.id) ?? Promise.resolve();
+  const run = prev.then(
+    () => persistDeployJobNow(snapshot),
+    () => persistDeployJobNow(snapshot),
+  );
+  persistChains.set(job.id, run);
+  void run.then(() => {
+    if (persistChains.get(job.id) === run) persistChains.delete(job.id);
+  });
+  return run;
+}
+
+async function persistDeployJobNow(snapshot: DeployJob): Promise<void> {
   const handle = getDeployServicesCloudHandle();
   if (handle) {
     try {
-      await handle.db.collection('nexus_users').doc(handle.uid).collection(DEPLOY_JOBS_COLLECTION).doc(job.id).set(snapshot);
+      await handle.db.collection('nexus_users').doc(handle.uid).collection(DEPLOY_JOBS_COLLECTION).doc(snapshot.id).set(cleanForFirestore({ ...snapshot }));
       return;
     } catch (err) {
       console.error('[deploy] Failed to persist deploy job to Firestore; falling back to local file:', err);
@@ -181,7 +237,7 @@ export async function persistDeployJob(job: DeployJob): Promise<void> {
   try {
     await withDeployFileStoreLock(async () => {
       const records = await readDeployJobsFile();
-      records[job.id] = snapshot;
+      records[snapshot.id] = snapshot;
       await writeDeployJobsFile(records);
     });
   } catch (err) {
@@ -193,11 +249,21 @@ export async function persistDeployJob(job: DeployJob): Promise<void> {
  * (R2-P1-S10-L2). Jobs that were still running when the server went
  * down are NOT resumed — no poll is running anymore — so they come
  * back as `triggered` ("still running on Render, check the
- * dashboard") with a fresh guard hold (L5 TTL), so a retry within the
- * window returns the restored job instead of starting a second deploy.
- * Already-terminal jobs come back as-is so a polling UI still finds
- * them. Never throws; a failed restore only means post-restart polls
- * 404 like before. */
+ * dashboard"). Already-terminal jobs come back as-is so a polling UI
+ * still finds them. Never throws; a failed restore only means
+ * post-restart polls 404 like before.
+ *
+ * R2-P2-S10-M2 fixes: the guard holder per key is the NEWEST blocking
+ * job (first-wins let an expired older `triggered` job claim the key
+ * while a fresher one was still running); the mid-run conversion is
+ * PERSISTED and its guard hold is derived from the ORIGINAL
+ * updatedAt, so repeated restarts cannot grant a fresh 30-minute
+ * hold forever. server.ts awaits this before listen().
+ *
+ * R2-P2-S10-L5/L6: the Firestore read is bounded (newest 200 by
+ * updatedAt when the query API is available), terminal docs older
+ * than 7 days are pruned, and the restore cap exempts non-evictable
+ * jobs exactly like the file cap. */
 export async function restoreDeployJobs(): Promise<void> {
   const merged = new Map<string, DeployJob>();
   const take = (job: DeployJob): void => {
@@ -207,14 +273,32 @@ export async function restoreDeployJobs(): Promise<void> {
   const handle = getDeployServicesCloudHandle();
   if (handle) {
     try {
-      const snap = await handle.db
+      const collection = handle.db
         .collection('nexus_users')
         .doc(handle.uid)
-        .collection(DEPLOY_JOBS_COLLECTION)
-        .get();
+        .collection(DEPLOY_JOBS_COLLECTION);
+      // Bounded read (L5): one doc per deploy forever, all read at
+      // every boot, was unbounded. Newest 200 covers the 50-job
+      // restore cap plus in-flight exemptions with room to spare.
+      const query = typeof collection.orderBy === 'function'
+        ? collection.orderBy('updatedAt', 'desc').limit(200)
+        : collection;
+      const snap = await query.get();
+      const pruneBeforeMs = Date.now() - 7 * 24 * 60 * 60 * 1000;
       for (const doc of snap.docs) {
         const data: unknown = doc.data();
-        if (isDeployJobRecord(data)) take(data);
+        if (!isDeployJobRecord(data)) continue;
+        if (
+          TERMINAL_DEPLOY_STAGES.has(data.stage) &&
+          Date.parse(data.updatedAt) < pruneBeforeMs &&
+          typeof doc.ref?.delete === 'function'
+        ) {
+          // Prune stale terminal docs (L5) — best-effort, never
+          // blocks the restore.
+          void doc.ref.delete().catch(() => undefined);
+          continue;
+        }
+        take(data);
       }
     } catch (err) {
       console.error('[deploy] Failed to list persisted deploy jobs from Firestore; falling back to local file:', err);
@@ -226,23 +310,41 @@ export async function restoreDeployJobs(): Promise<void> {
   } catch {
     // A failed file read just means no file copy to restore from.
   }
-  const restored = [...merged.values()]
-    .sort((a, b) => Date.parse(a.updatedAt) - Date.parse(b.updatedAt))
-    .slice(-DEPLOY_JOBS_MAX_RECORDS);
+  const all = [...merged.values()].sort((a, b) => Date.parse(a.updatedAt) - Date.parse(b.updatedAt));
+  // L6: keep every non-evictable job; evictable ones fill to the cap.
+  const nonEvictable = all.filter((j) => !isEvictableDeployJob(j));
+  const evictable = all.filter((j) => isEvictableDeployJob(j));
+  const slots = Math.max(0, DEPLOY_JOBS_MAX_RECORDS - nonEvictable.length);
+  const restored = [...nonEvictable, ...(slots > 0 ? evictable.slice(-slots) : [])]
+    .sort((a, b) => Date.parse(a.updatedAt) - Date.parse(b.updatedAt));
   let revived = 0;
   for (const job of restored) {
     if (jobs.has(job.id)) continue;
     if (!TERMINAL_DEPLOY_STAGES.has(job.stage) && job.stage !== 'triggered') {
       // Was still running when the server went down: no poll is
       // running anymore, so report it as `triggered` (still running
-      // on Render, untracked) with a fresh guard hold.
+      // on Render, untracked). M2: the hold runs from the ORIGINAL
+      // updatedAt (not a refreshed one) and the conversion is
+      // persisted below, so the next restart reads `triggered` with
+      // the same expiry instead of re-converting with a fresh hold.
+      job.guardHoldUntil = new Date(Date.parse(job.updatedAt) + TRIGGERED_DEPLOY_GUARD_TTL_MS).toISOString();
       job.stage = 'triggered';
       job.message = 'The server restarted while this deploy was running — the Render deploy may still be in progress; check the Render dashboard.';
-      job.updatedAt = new Date().toISOString();
+      void persistDeployJob(job);
     }
     jobs.set(job.id, job);
-    if (job.stage === 'triggered' && job.guardKey && !inFlightDeploys.has(job.guardKey)) {
-      inFlightDeploys.set(job.guardKey, job.id);
+    if (job.guardKey && deployJobBlocksRetry(job)) {
+      // M2: newest blocking job wins the guard — an older expired
+      // holder must not shadow a fresher running deploy.
+      const holderId = inFlightDeploys.get(job.guardKey);
+      const holder = holderId ? jobs.get(holderId) : undefined;
+      if (
+        !holder ||
+        !deployJobBlocksRetry(holder) ||
+        Date.parse(job.updatedAt) >= Date.parse(holder.updatedAt)
+      ) {
+        inFlightDeploys.set(job.guardKey, job.id);
+      }
     }
     revived += 1;
   }
@@ -356,7 +458,7 @@ export async function pollRenderDeploy(
   while (Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, pollIntervalMs));
     try {
-      const res = await fetch(`https://api.render.com/v1/services/${serviceId}/deploys/${deployId}`, {
+      const res = await fetch(`https://api.render.com/v1/services/${encodeURIComponent(serviceId)}/deploys/${encodeURIComponent(deployId)}`, {
         headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
         signal: AbortSignal.timeout(30_000),
       });
@@ -402,7 +504,7 @@ export async function pollRenderDeploy(
 
 export async function fetchRenderServiceUrl(serviceId: string, apiKey: string): Promise<string | null> {
   try {
-    const res = await fetch(`https://api.render.com/v1/services/${serviceId}`, {
+    const res = await fetch(`https://api.render.com/v1/services/${encodeURIComponent(serviceId)}`, {
       headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
       signal: AbortSignal.timeout(30_000),
     });
@@ -532,12 +634,60 @@ export function isValidBranchName(value: string): boolean {
   const pairingPart = pairingId
     ? sanitizeDeployServiceKeyPart(pairingId)
     : 'legacy';
+  // R2-P2-S10-L7: sanitised segments alone collide — branch
+  // `feature/x` vs `feature_x`, repo `my.shop` vs `my_shop`, and
+  // owner/repo boundary shifts all mapped to one key, so alternating
+  // deploys thrashed (or reused) each other's record. A short hash
+  // of the RAW identity (pairing exact, repo case-insensitive,
+  // branch exact-case) makes the key injective while the readable
+  // segments stay for debugging. Pre-fix records live under the old
+  // key and are still read as a fallback (oldDeployServiceDocKey).
+  const digest = crypto
+    .createHash('sha256')
+    .update(`${pairingId ?? ''}\n${repo.trim().toLowerCase()}\n${branch || 'main'}`)
+    .digest('hex')
+    .slice(0, 12);
+  return [
+    pairingPart,
+    sanitizeDeployServiceKeyPart(ownerPart),
+    sanitizeDeployServiceKeyPart(repoPart || ownerPart),
+    sanitizeDeployServiceKeyPart(branch || 'main'),
+    `h${digest}`,
+  ].join('__');
+}
+
+/** The pre-L7 doc key (sanitised segments only, collision-prone) —
+ * read/cleaned as a fallback so records written before the injective
+ * key still resolve and are removed on store/delete. */
+function oldDeployServiceDocKey(repo: string, branch: string, pairingId?: string | null): string {
+  if (repo.split('/').length > 2) throw new Error(`Invalid repository name: "${repo}" — use owner/repo.`);
+  const [ownerPart, repoPart] = repo.includes('/') ? repo.split('/', 2) : ['', repo];
+  const pairingPart = pairingId ? sanitizeDeployServiceKeyPart(pairingId) : 'legacy';
   return [
     pairingPart,
     sanitizeDeployServiceKeyPart(ownerPart),
     sanitizeDeployServiceKeyPart(repoPart || ownerPart),
     sanitizeDeployServiceKeyPart(branch || 'main'),
   ].join('__');
+}
+
+/** R2-P2-S10-L7: a fetched record's identity must match the request
+ * before it is returned — under the old colliding key (or a poisoned
+ * store) the record under a key could belong to a different
+ * repo/branch, and it was reused (or deleted, thrashing the other
+ * target's record) without ever being checked. Repo identity is
+ * case-insensitive; branch is exact. A bare requested repo matches a
+ * qualified stored repo by name segment (dialog shorthand). */
+function recordMatchesRequest(record: DeployServiceRecord, repo: string, branch: string): boolean {
+  if (record.branch !== (branch || 'main')) return false;
+  const wanted = repo.trim().toLowerCase();
+  const stored = record.repo.trim().toLowerCase();
+  if (stored === wanted) return true;
+  // Bare shorthand on either side matches by repo-name segment.
+  return (
+    stored.split('/').pop() === wanted.split('/').pop() &&
+    (!wanted.includes('/') || !stored.includes('/'))
+  );
 }
 
 /** The pre-pairing doc key (no pairing segment) — legacy records only. */
@@ -635,7 +785,7 @@ export function capDeployServiceRecords(records: Record<string, DeployServiceRec
  * write fails (the store fallback) — from then on the file copy must be
  * cleaned whenever Firestore holds the truth again, or the M-R2-2
  * fallback re-stores it on the next read and undoes a delete. */
-async function removeDeployServiceKeysFromFile(keys: string[]): Promise<void> {
+async function removeDeployServiceKeysFromFile(keys: string[], onlyIf?: (record: DeployServiceRecord) => boolean): Promise<void> {
   try {
     // R2-P1-S10-L3: the read-modify-write runs under the file-store
     // lock — an unlocked concurrent store could otherwise overwrite
@@ -645,7 +795,9 @@ async function removeDeployServiceKeysFromFile(keys: string[]): Promise<void> {
       const unwanted = new Set(keys);
       const next: Record<string, DeployServiceRecord> = {};
       for (const [k, v] of Object.entries(records)) {
-        if (!unwanted.has(k)) next[k] = v;
+        // L7: under a pre-L7 colliding key the file record may belong
+        // to a DIFFERENT target — only drop it when it is this one.
+        if (!unwanted.has(k) || (onlyIf && !onlyIf(v))) next[k] = v;
       }
       if (Object.keys(next).length !== Object.keys(records).length) await writeDeployServicesFile(next);
     });
@@ -663,30 +815,34 @@ async function removeDeployServiceKeysFromFile(keys: string[]): Promise<void> {
  * legacy browser today) and the pre-pairing key (`owner__repo__branch`,
  * written before pairing segments existed). */
 export async function getDeployServiceRecord(repo: string, branch: string, pairingId?: string | null): Promise<DeployServiceRecord | null> {
-  const key = deployServiceDocKey(repo, branch, pairingId);
   const handle = getDeployServicesCloudHandle();
+  // Candidate keys, best first: the injective key (L7), the pre-L7
+  // sanitised key, and — for the legacy caller / owner pairings only
+  // (R2 M2) — the legacy-segment keys (new + old) and the pre-pairing
+  // key. Every candidate must ALSO pass the identity check
+  // (recordMatchesRequest): a record under a colliding/poisoned key
+  // that belongs to another repo/branch is treated as absent, never
+  // returned and never deleted out from under its real owner.
+  const candidateKeys = [...new Set([
+    deployServiceDocKey(repo, branch, pairingId),
+    oldDeployServiceDocKey(repo, branch, pairingId),
+    ...((pairingId ?? null) === null || isOwnerPairing(pairingId ?? null)
+      ? [
+          deployServiceDocKey(repo, branch, null),
+          oldDeployServiceDocKey(repo, branch, null),
+          legacyDeployServiceDocKey(repo, branch),
+        ]
+      : []),
+  ])];
+  const acceptable = (data: unknown): data is DeployServiceRecord =>
+    isDeployServiceRecord(data) && recordVisibleTo(data, pairingId) && recordMatchesRequest(data, repo, branch);
   if (handle) {
     try {
-      const snap = await deployServiceDocRef(handle.db, handle.uid, key).get();
-      if (snap.exists) {
-        const data: unknown = snap.data();
-        if (isDeployServiceRecord(data) && recordVisibleTo(data, pairingId)) return data;
-      }
-      // R2 M2: a legacy record may live under the legacy-segment key
-      // (written by the legacy browser today, pairingId null) or the
-      // pre-pairing key (written before pairing segments existed).
-      // Either is visible to the legacy caller and to any owner
-      // pairing — never to a foreign pairing. The primary-key read
-      // above already covers the legacy-segment key for a legacy
-      // caller, so it is skipped when it equals `key`.
-      if ((pairingId ?? null) === null || isOwnerPairing(pairingId ?? null)) {
-        for (const fallbackKey of [deployServiceDocKey(repo, branch, null), legacyDeployServiceDocKey(repo, branch)]) {
-          if (fallbackKey === key) continue;
-          const fallbackSnap = await deployServiceDocRef(handle.db, handle.uid, fallbackKey).get();
-          if (fallbackSnap.exists) {
-            const data: unknown = fallbackSnap.data();
-            if (isDeployServiceRecord(data) && recordVisibleTo(data, pairingId)) return data;
-          }
+      for (const key of candidateKeys) {
+        const snap = await deployServiceDocRef(handle.db, handle.uid, key).get();
+        if (snap.exists) {
+          const data: unknown = snap.data();
+          if (acceptable(data)) return data;
         }
       }
       // R2 S02 M-R2-2: a successful Firestore read that finds NO doc
@@ -702,17 +858,10 @@ export async function getDeployServiceRecord(repo: string, branch: string, pairi
     }
   }
   const records = await readDeployServicesFile();
-  if (key in records && recordVisibleTo(records[key], pairingId)) {
-    await restoreFileRecordToFirestore(handle, records[key]);
-    return records[key];
-  }
-  if ((pairingId ?? null) === null || isOwnerPairing(pairingId ?? null)) {
-    for (const fallbackKey of [deployServiceDocKey(repo, branch, null), legacyDeployServiceDocKey(repo, branch)]) {
-      if (fallbackKey === key) continue;
-      if (fallbackKey in records && recordVisibleTo(records[fallbackKey], pairingId)) {
-        await restoreFileRecordToFirestore(handle, records[fallbackKey]);
-        return records[fallbackKey];
-      }
+  for (const key of candidateKeys) {
+    if (key in records && acceptable(records[key])) {
+      await restoreFileRecordToFirestore(handle, records[key]);
+      return records[key];
     }
   }
   return null;
@@ -726,7 +875,18 @@ export async function getDeployServiceRecord(repo: string, branch: string, pairi
 async function restoreFileRecordToFirestore(handle: CloudHandle | null, record: DeployServiceRecord): Promise<void> {
   if (!handle) return;
   try {
-    await deployServiceDocRef(handle.db, handle.uid, deployServiceDocKey(record.repo, record.branch, record.pairingId ?? null)).set({ ...record });
+    const ref = deployServiceDocRef(handle.db, handle.uid, deployServiceDocKey(record.repo, record.branch, record.pairingId ?? null));
+    // R2-P2-S10-L11: only restore when Firestore has no NEWER record.
+    // The file read above is unlocked, so a concurrent deploy may
+    // have stored a fresher record (and cleaned the file keys) while
+    // this stale copy was in hand — the old unconditional set() then
+    // resurrected the stale serviceId as Firestore truth.
+    const snap = await ref.get();
+    if (snap.exists) {
+      const data: unknown = snap.data();
+      if (isDeployServiceRecord(data) && data.updatedAtMs >= record.updatedAtMs) return;
+    }
+    await ref.set(cleanForFirestore({ ...record }));
   } catch {
     // The file stays the source of truth; the next read retries.
   }
@@ -746,14 +906,16 @@ function recordVisibleTo(record: DeployServiceRecord, pairingId?: string | null)
 export async function storeDeployServiceRecord(record: DeployServiceRecord): Promise<void> {
   const key = deployServiceDocKey(record.repo, record.branch, record.pairingId ?? null);
   const legacyKey = (record.pairingId ?? null) === null ? legacyDeployServiceDocKey(record.repo, record.branch) : null;
+  // L7: stale copies may also sit under the pre-L7 colliding key.
+  const oldKey = oldDeployServiceDocKey(record.repo, record.branch, record.pairingId ?? null);
   const handle = getDeployServicesCloudHandle();
   if (handle) {
     try {
-      await deployServiceDocRef(handle.db, handle.uid, key).set({ ...record });
+      await deployServiceDocRef(handle.db, handle.uid, key).set(cleanForFirestore({ ...record }));
       // R3-L1: one source of truth — drop any stale local copy of this
       // record (written there during a Firestore outage) so the M-R2-2
       // fallback can never resurrect an outdated copy.
-      await removeDeployServiceKeysFromFile(legacyKey ? [key, legacyKey] : [key]);
+      await removeDeployServiceKeysFromFile(legacyKey ? [key, oldKey, legacyKey] : [key, oldKey], (r) => recordMatchesRequest(r, record.repo, record.branch));
       return;
     } catch (err) {
       console.error('[deploy] Failed to persist deploy service record to Firestore; falling back to local file:', err);
@@ -796,17 +958,39 @@ export async function deleteDeployServiceRecord(repo: string, branch: string, pa
   // key already IS the legacy-segment key, so the set dedupes it.
   const allKeys = [...new Set(
     (pairingId ?? null) === null || isOwnerPairing(pairingId ?? null)
-      ? [key, deployServiceDocKey(repo, branch, null), legacyDeployServiceDocKey(repo, branch)]
-      : [key],
+      ? [
+          key,
+          oldDeployServiceDocKey(repo, branch, pairingId),
+          deployServiceDocKey(repo, branch, null),
+          oldDeployServiceDocKey(repo, branch, null),
+          legacyDeployServiceDocKey(repo, branch),
+        ]
+      : [key, oldDeployServiceDocKey(repo, branch, pairingId)],
   )];
   const handle = getDeployServicesCloudHandle();
+  const oldFormatKeys = new Set([
+    oldDeployServiceDocKey(repo, branch, pairingId),
+    oldDeployServiceDocKey(repo, branch, null),
+    legacyDeployServiceDocKey(repo, branch),
+  ]);
   if (handle) {
     try {
-      for (const k of allKeys) await deployServiceDocRef(handle.db, handle.uid, k).delete();
+      for (const k of allKeys) {
+        // L7: a pre-L7 colliding key may hold ANOTHER target's
+        // record — delete it only when its identity matches.
+        if (oldFormatKeys.has(k)) {
+          const snap = await deployServiceDocRef(handle.db, handle.uid, k).get();
+          if (snap.exists) {
+            const data: unknown = snap.data();
+            if (isDeployServiceRecord(data) && !recordMatchesRequest(data, repo, branch)) continue;
+          }
+        }
+        await deployServiceDocRef(handle.db, handle.uid, k).delete();
+      }
       // R3-L1: the local file copy must go too — otherwise the M-R2-2
       // fallback re-stores it on the next read and the delete does not
       // stick (a poisoned file record could then never be deleted).
-      await removeDeployServiceKeysFromFile(allKeys);
+      await removeDeployServiceKeysFromFile(allKeys, (r) => recordMatchesRequest(r, repo, branch));
       return true;
     } catch (err) {
       // R4-F3: a failed Firestore delete is NOT a delete — keep the
@@ -824,7 +1008,7 @@ export async function deleteDeployServiceRecord(repo: string, branch: string, pa
     const next: Record<string, DeployServiceRecord> = {};
     let changed = false;
     for (const [k, v] of Object.entries(records)) {
-      if (allKeys.includes(k)) { changed = true; continue; }
+      if (allKeys.includes(k) && recordMatchesRequest(v, repo, branch)) { changed = true; continue; }
       next[k] = v;
     }
     if (changed) await writeDeployServicesFile(next);
@@ -873,11 +1057,17 @@ export async function findDeployServiceRecordForRepo(repo: string, pairingId?: s
   const all: DeployServiceRecord[] = [];
   if (handle) {
     try {
-      const snap = await handle.db
+      // R2-P2-S10-L5: bound the scan (newest 200 by updatedAtMs) —
+      // this ran on every Deploy-dialog open over a collection that
+      // only ever grew.
+      const collection = handle.db
         .collection('nexus_users')
         .doc(handle.uid)
-        .collection(DEPLOY_SERVICES_COLLECTION)
-        .get();
+        .collection(DEPLOY_SERVICES_COLLECTION);
+      const query = typeof collection.orderBy === 'function'
+        ? collection.orderBy('updatedAtMs', 'desc').limit(200)
+        : collection;
+      const snap = await query.get();
       for (const doc of snap.docs) {
         const data: unknown = doc.data();
         if (isDeployServiceRecord(data) && recordVisibleTo(data, pairingId)) all.push(data);
@@ -971,9 +1161,27 @@ const TERMINAL_DEPLOY_STAGES = new Set<DeployStage>(['live', 'setup-needed', 'er
  * restored after a restart (L2) gets a fresh hold from the restore. */
 export const TRIGGERED_DEPLOY_GUARD_TTL_MS = 30 * 60 * 1000;
 
+/** R2-P2-S10-L3: untracked-by-design `triggered` outcomes (legacy
+ * hook, no deploy id) finish in about a minute — holding the repo
+ * for the full 30 minutes silently swallowed the natural "fix a
+ * typo, deploy again" retry. They hold briefly instead; the job
+ * message says until when. */
+export const UNTRACKED_DEPLOY_GUARD_TTL_MS = 2 * 60 * 1000;
+
 function isTriggeredGuardExpired(job: DeployJob): boolean {
+  // L3: an explicit hold expiry wins (poll-timeout 30 min, untracked
+  // 2 min, live-but-unprobeable none). Pre-fix jobs have none and
+  // fall back to the TTL from updatedAt.
+  if (job.guardHoldUntil !== undefined) {
+    const untilMs = Date.parse(job.guardHoldUntil);
+    return Number.isNaN(untilMs) || Date.now() >= untilMs;
+  }
   const updatedMs = Date.parse(job.updatedAt);
   return Number.isNaN(updatedMs) || Date.now() - updatedMs > TRIGGERED_DEPLOY_GUARD_TTL_MS;
+}
+
+function guardHoldUntilFromNow(ttlMs: number): string {
+  return new Date(Date.now() + ttlMs).toISOString();
 }
 
 /** True when a second Deploy for the same (pairing, repo, branch) must
@@ -998,7 +1206,60 @@ function isEvictableDeployJob(job: DeployJob): boolean {
 const inFlightDeploys = new Map<string, string>();
 
 function deployGuardKey(pairingId: string | null, repo: string, branch: string): string {
-  return `${pairingId ?? 'legacy'}__${repo.trim().toLowerCase()}__${(branch || 'main').trim().toLowerCase()}`;
+  // R2-P2-S10-L2: repo identity is case-insensitive (lowercase it),
+  // but git branches are case-SENSITIVE — `Main` and `main` are
+  // different branches and must not share a guard key.
+  return `${pairingId ?? 'legacy'}__${repo.trim().toLowerCase()}__${(branch || 'main').trim()}`;
+}
+
+/** R2-P2-S10-L2: does a blocking job target the same repo+branch as
+ * a new request? Bare (`shop`) and qualified (`alice/shop`) names
+ * for the same repo used to produce different guard keys, so two
+ * concurrent deploys of one repo both passed. The scan compares the
+ * repo-name segment and, when both sides are qualified, the owner —
+ * a bare name conservatively matches any owner with that repo name
+ * (it resolves to the connected account at push time, unknown here;
+ * a brief false block beats a double deploy). Branch is exact-case. */
+function deployTargetsSameRepo(job: DeployJob, pairingId: string | null, repo: string, branch: string): boolean {
+  if ((job.pairingId ?? null) !== pairingId) return false;
+  const jobBranch = job.branch ?? job.guardKey?.split('__').pop() ?? 'main';
+  if (jobBranch !== branch) return false;
+  const wanted = repo.trim().toLowerCase();
+  const existing = (job.repo ?? '').trim().toLowerCase();
+  if (!existing) return false;
+  if (existing === wanted) return true;
+  const wantedName = wanted.split('/').pop();
+  const existingName = existing.split('/').pop();
+  if (wantedName !== existingName) return false;
+  return !wanted.includes('/') || !existing.includes('/');
+}
+
+/** R2-P2-S10-L4: global deploy concurrency. Distinct-repo deploys
+ * had no cap at all — N repos meant N concurrent collect+push+poll
+ * pipelines on a 512 MB box. At most this many bodies run at once;
+ * further deploys queue (guard held, stage `building`), and beyond
+ * the total active cap a deploy is refused with an error job
+ * instead of growing the map/queue without bound. */
+export const MAX_CONCURRENT_DEPLOYS = 5;
+export const MAX_ACTIVE_DEPLOYS = 60;
+let runningDeploys = 0;
+const deployWaiters: Array<() => void> = [];
+function acquireDeploySlot(): Promise<void> {
+  if (runningDeploys < MAX_CONCURRENT_DEPLOYS) {
+    runningDeploys += 1;
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    deployWaiters.push(() => {
+      runningDeploys += 1;
+      resolve();
+    });
+  });
+}
+function releaseDeploySlot(): void {
+  runningDeploys = Math.max(0, runningDeploys - 1);
+  const next = deployWaiters.shift();
+  if (next) next();
 }
 
 export function startDeploy(opts: {
@@ -1024,26 +1285,47 @@ export function startDeploy(opts: {
     ? deployGuardKey(opts.pairingId ?? null, repoKeyInput, opts.branch || 'main')
     : null;
   if (guardKey) {
-    const existingId = inFlightDeploys.get(guardKey);
-    const existing = existingId ? jobs.get(existingId) : undefined;
     // R2-P1-S10-L5: a fresh `triggered` job blocks a retry too — the
     // deploy is still running on Render, so the retry returns this job
     // instead of pushing + triggering a second deploy. An expired
     // `triggered` job falls through and a new deploy starts.
-    if (existing && deployJobBlocksRetry(existing)) return Promise.resolve(existing);
-    if (existingId && !existing) inFlightDeploys.delete(guardKey);
+    // R2-P2-S10-L2: scan blocking jobs by target identity, not only
+    // the exact guard key — bare vs qualified repo names for the same
+    // repo must collide here even though their keys differ.
+    for (const existing of jobs.values()) {
+      if (
+        deployJobBlocksRetry(existing) &&
+        deployTargetsSameRepo(existing, opts.pairingId ?? null, repoKeyInput, opts.branch || 'main')
+      ) {
+        return Promise.resolve(existing);
+      }
+    }
+    const existingId = inFlightDeploys.get(guardKey);
+    if (existingId && !jobs.has(existingId)) inFlightDeploys.delete(guardKey);
   }
+  // R2-P2-S10-L4: refuse beyond the total active cap (running +
+  // queued + guard-held triggered) instead of growing without bound.
+  const activeCount = [...jobs.values()].filter((j) => deployJobBlocksRetry(j)).length;
+  const overActiveCap = activeCount >= MAX_ACTIVE_DEPLOYS;
   const job: DeployJob = {
     id: `deploy_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
-    stage: 'building',
-    message: 'Starting deploy…',
+    stage: overActiveCap ? 'error' : 'building',
+    message: overActiveCap
+      ? `Too many deploys are already running or queued (${String(MAX_ACTIVE_DEPLOYS)}) — wait for one to finish, then deploy again.`
+      : 'Starting deploy…',
     pairingId: opts.pairingId ?? null,
-    guardKey: guardKey ?? undefined,
+    guardKey: overActiveCap ? undefined : (guardKey ?? undefined),
+    // L2: record the requested target up front so the bare-vs-
+    // qualified scan above can match this job before the push
+    // resolves the canonical owner/repo (which overwrites `repo`).
+    repo: repoKeyInput || undefined,
+    branch: opts.branch || 'main',
+    ...(overActiveCap ? { error: 'Deploy queue is full — too many concurrent deploys.' } : {}),
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   };
   jobs.set(job.id, job);
-  if (guardKey) inFlightDeploys.set(guardKey, job.id);
+  if (guardKey && !overActiveCap) inFlightDeploys.set(guardKey, job.id);
   // R2-P1-S10-L2: persist at creation so a restart at any point finds
   // the latest known stage.
   void persistDeployJob(job);
@@ -1083,7 +1365,14 @@ export function startDeploy(opts: {
     void persistDeployJob(job);
   };
 
+  if (overActiveCap) return Promise.resolve(job);
   void (async () => {
+    // L4: queue behind MAX_CONCURRENT_DEPLOYS running bodies. The
+    // job stays `building` with its guard held while it waits.
+    if (runningDeploys >= MAX_CONCURRENT_DEPLOYS) {
+      update({ message: 'Queued — waiting for a free deploy slot…' });
+    }
+    await acquireDeploySlot();
     try {
       // ---- 1. Build check -------------------------------------------------
       const repoInput = (opts.repo || '').trim();
@@ -1226,6 +1515,14 @@ export function startDeploy(opts: {
           if (reattached) {
             serviceId = reattached.id;
             serviceUrl = reattached.url || serviceUrl;
+            // R2-P2-S10-L8: another pairing may have JUST created
+            // this service — its first deploy is still running.
+            // Adopt (poll) that deploy instead of triggering a second
+            // one over it.
+            const latest = await getLatestRenderDeploy(apiKey, serviceId);
+            if (latest && !TERMINAL_RENDER_DEPLOY_STATUSES.has(latest.status)) {
+              deployId = latest.id;
+            }
             const now = Date.now();
             // S10-L2: the record store must not decide this deploy's
             // fate — the service exists and is about to be triggered, so
@@ -1252,6 +1549,36 @@ export function startDeploy(opts: {
             serviceId = created.service.id;
             serviceUrl = created.service.url;
             deployId = created.deployId;
+            if (created.reattached && !deployId) {
+              // L8: 409 re-attach with no readable in-flight deploy —
+              // a deploy for this service was just started by the
+              // winning deploy; do NOT trigger a second one over it.
+              // End `triggered` with a short hold and say to re-deploy
+              // shortly to publish this exact commit.
+              const now2 = Date.now();
+              try {
+                await storeDeployServiceRecord({
+                  serviceId,
+                  repo: repoFull,
+                  branch,
+                  pairingId: opts.pairingId ?? null,
+                  serviceUrl,
+                  createdAtMs: now2,
+                  updatedAtMs: now2,
+                  schemaVersion: 1,
+                });
+              } catch (storeErr) {
+                console.error('[deploy] Failed to store deploy service record after 409 re-attach; continuing:', storeErr);
+              }
+              update({
+                stage: 'triggered',
+                message: 'Another deploy for this Render service was already running, so no second deploy was triggered. Wait a couple of minutes, then deploy again to publish this exact commit.',
+                liveUrl: serviceUrl || process.env.RENDER_SERVICE_URL || undefined,
+                guardHoldUntil: guardHoldUntilFromNow(UNTRACKED_DEPLOY_GUARD_TTL_MS),
+                dashboardUrl: `https://dashboard.render.com/web/${serviceId}`,
+              });
+              return;
+            }
             const now = Date.now();
             // S10-L2: the record store must not decide this deploy's
             // fate — the service exists and its first deploy is already
@@ -1288,8 +1615,11 @@ export function startDeploy(opts: {
         if (!deployId) {
           update({
             stage: 'triggered',
-            message: 'Render deploy started — no deploy id was returned to track; check the Render dashboard for progress.',
+            // L3: untracked by design — short hold, and the message
+            // says a retry is held and for how long.
+            message: `Render deploy started — no deploy id was returned to track; check the Render dashboard for progress. A retry is held for ${String(UNTRACKED_DEPLOY_GUARD_TTL_MS / 60000)} minutes so it cannot double-deploy.`,
             liveUrl: serviceUrl || envLiveUrl || undefined,
+            guardHoldUntil: guardHoldUntilFromNow(UNTRACKED_DEPLOY_GUARD_TTL_MS),
           });
           return;
         }
@@ -1302,7 +1632,8 @@ export function startDeploy(opts: {
           // live, and the old code reported success. No URL to probe
           // means the deploy cannot be confirmed live either.
           if (!url) {
-            update({ stage: 'triggered', message: 'Render reports the deploy as live, but no service URL is known to probe — check the Render dashboard.', liveUrl: undefined });
+            // L3: already live — no guard hold at all.
+            update({ stage: 'triggered', message: 'Render reports the deploy as live, but no service URL is known to probe — check the Render dashboard.', liveUrl: undefined, guardHoldUntil: guardHoldUntilFromNow(0) });
           } else {
             let probeStatus: number | null = null;
             try {
@@ -1326,8 +1657,9 @@ export function startDeploy(opts: {
         } else {
           update({
             stage: 'triggered',
-            message: 'Deploy is still running after 5 minutes of polling — it may still go live; check the Render dashboard.',
+            message: `Deploy is still running after 5 minutes of polling — it may still go live; check the Render dashboard. A retry is held for up to ${String(TRIGGERED_DEPLOY_GUARD_TTL_MS / 60000)} minutes so it cannot double-deploy.`,
             liveUrl: serviceUrl || envLiveUrl || undefined,
+            guardHoldUntil: guardHoldUntilFromNow(TRIGGERED_DEPLOY_GUARD_TTL_MS),
           });
         }
         return;
@@ -1372,8 +1704,12 @@ export function startDeploy(opts: {
       // RENDER_API_KEY, which routes through the API path above.
       update({
         stage: 'triggered',
-        message: 'Render deploy triggered. Live status tracking needs RENDER_API_KEY — check the Render dashboard for progress.',
+        // L3: legacy-hook deploys land in ~a minute untracked — short
+        // hold (was 30 minutes, silently swallowing typo-fix retries),
+        // and the message says so.
+        message: `Render deploy triggered. Live status tracking needs RENDER_API_KEY — check the Render dashboard for progress. A retry is held for ${String(UNTRACKED_DEPLOY_GUARD_TTL_MS / 60000)} minutes so it cannot double-deploy.`,
         liveUrl: envLiveUrl || undefined,
+        guardHoldUntil: guardHoldUntilFromNow(UNTRACKED_DEPLOY_GUARD_TTL_MS),
       });
     } catch (err) {
       const msg = stringField(err, 'message') || String(err);
@@ -1408,6 +1744,7 @@ export function startDeploy(opts: {
       // expires; releasing it here would let the natural retry start
       // a second deploy while the first is still in flight.
       if (guardKey && job.stage !== 'triggered' && inFlightDeploys.get(guardKey) === job.id) inFlightDeploys.delete(guardKey);
+      releaseDeploySlot();
     }
   })();
 

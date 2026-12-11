@@ -55,6 +55,7 @@ await fs.writeFile(path.join(TMP_DIR, 'projects', 'session_test', 'index.html'),
 process.chdir(TMP_DIR);
 
 const {
+  deployServiceDocKey,
   getDeployJob,
   getDeployServiceRecord,
   findDeployServiceRecordForRepo,
@@ -259,7 +260,9 @@ await check('M-R2-2: getDeployServiceRecord finds a file-only record when Firest
 });
 
 await check('M-R2-2: the file-only record is re-stored to Firestore (stores reconverge)', () => {
-  const stored = fakeDb.store.get('nexus_users/test-uid/deployServices/legacy__carol__shop__main') as
+  // R2-P2-S10-L7: reconvergence writes the injective key, not the
+  // pre-L7 colliding key the file copy was seeded under.
+  const stored = fakeDb.store.get(`nexus_users/test-uid/deployServices/${deployServiceDocKey('carol/shop', 'main', null)}`) as
     | Record<string, unknown>
     | undefined;
   assert.ok(stored, 'record must have been written back to Firestore');

@@ -429,10 +429,12 @@ try {
     const first = await startDeploy({ sessionId: 'session_test', repo: 'test-user/hook-shop-2', pairingId: OWNER_PAIRING });
     const done = await waitForTerminal(first.id);
     assert.strictEqual(done.stage, 'triggered');
-    // Age the job past the hold (the guard clock runs from updatedAt).
+    // Age the job past the hold. R2-P2-S10-L3: the legacy-hook hold
+    // is now an explicit guardHoldUntil (~2 min), so age that too.
     const stored = getDeployJob(first.id);
     assert.ok(stored, 'job must still be tracked');
     stored.updatedAt = new Date(Date.now() - TRIGGERED_DEPLOY_GUARD_TTL_MS - 60_000).toISOString();
+    stored.guardHoldUntil = new Date(Date.now() - 60_000).toISOString();
     const retry = await startDeploy({ sessionId: 'session_test', repo: 'test-user/hook-shop-2', pairingId: OWNER_PAIRING });
     assert.notEqual(retry.id, first.id, 'an expired `triggered` hold must let a new deploy start');
     const redone = await waitForTerminal(retry.id);
@@ -471,7 +473,11 @@ try {
     hangPush = true;
     const job = await startDeploy({ sessionId: 'session_test', repo: 'test-user/l2-hang-shop', pairingId: OWNER_PAIRING });
     // Let the body reach the push (and persist the `pushing` stage).
-    await new Promise((r) => setTimeout(r, 150));
+    // Poll instead of a fixed sleep — under load 150 ms is not enough
+    // for the body to reach the push (R2-P2-S10 flake).
+    for (let i = 0; i < 100 && getDeployJob(job.id)?.stage !== 'pushing'; i++) {
+      await new Promise((r) => setTimeout(r, 100));
+    }
     const inFlight = getDeployJob(job.id);
     assert.ok(inFlight, 'the in-flight job must be tracked');
     assert.strictEqual(inFlight.stage, 'pushing');

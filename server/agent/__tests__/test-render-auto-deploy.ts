@@ -52,6 +52,7 @@ const {
   deleteDeployServiceRecord,
   deployStatus,
   findDeployServiceRecordForRepo,
+  deployServiceDocKey,
   getDeployJob,
   getDeployServiceRecord,
   setDeployServicesCloudHandleForTests,
@@ -498,8 +499,10 @@ try {
       assert.ok(parsed && typeof parsed === 'object', 'fallback file written');
       // S18-H6: doc keys are (pairing, repo, branch) — the pairing
       // segment comes first, so this owner-pairing record is keyed
-      // '<ownerPairing>__test-user__json-shop__main'.
-      const key = `${OWNER_PAIRING}__test-user__json-shop__main`;
+      // under the owner pairing. R2-P2-S10-L7: the key also carries
+      // a hash of the raw identity (sanitised segments alone
+      // collided), so compute it instead of hardcoding the format.
+      const key = deployServiceDocKey('test-user/json-shop', 'main', OWNER_PAIRING);
       const stored = (parsed as Record<string, Record<string, unknown>>)[key];
       assert.ok(stored, `record under key ${key}`);
       assert.strictEqual(typeof stored.serviceId, 'string');

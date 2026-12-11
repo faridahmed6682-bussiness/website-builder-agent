@@ -2446,8 +2446,17 @@ async function execDeploySite(args: ToolArgs, execCtx?: LiveExecCtx): Promise<To
   if (requestedSession && turnSession && requestedSession !== turnSession) {
     return { error: 'deploy_site can only deploy this chat\'s own project.' };
   }
+  // R2-P2-S10-M1: mirror execBoltActions — the mismatch check above
+  // only fires when BOTH ids exist, so a turn with no session (live/
+  // voice) could name another pairing's session outright and deploy
+  // (publish) their project under the caller's token. The effective
+  // session must be one the caller owns.
+  const sessionId = requestedSession || turnSession;
+  if (sessionId && !ensureSessionAccess(sessionId, execCtx?.pairingId ?? null)) {
+    return { error: 'Access denied — this project belongs to another browser.' };
+  }
   const job = await startDeploy({
-    sessionId: requestedSession || turnSession,
+    sessionId,
     repo,
     branch: args.branch ? toolString(args.branch) : 'main',
     commitMessage: 'Deploy site from Nexus AI Studio',

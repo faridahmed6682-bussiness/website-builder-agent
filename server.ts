@@ -7012,9 +7012,16 @@ service cloud.firestore {
   // guard for a still-running deploy survives the restart.
   // Best-effort and never throws; without cloud configured the disk
   // copy is the only source.
-  void restoreDeployJobs().catch((e: unknown) => {
+  // R2-P2-S10-M2: AWAITED before listen() (like initDurableRegistries
+  // above) — the old fire-and-forget let a deploy POST/GET landing
+  // before the restore finished see an empty guard/map: a 404 for a
+  // job that exists, or a duplicate deploy started before the guard
+  // was re-hydrated.
+  try {
+    await restoreDeployJobs();
+  } catch (e: unknown) {
     console.error('[startup] Failed to restore deploy jobs:', e);
-  });
+  }
   // Best-effort prune of old terminal turn docs (7 d default) so the
   // serverState collection does not grow one doc per session forever.
   // Running turns and fresh terminal turns are never touched.

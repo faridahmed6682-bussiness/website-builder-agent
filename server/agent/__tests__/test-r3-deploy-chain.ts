@@ -80,6 +80,7 @@ await fs.writeFile(path.join(TMP_DIR, 'projects', 'session_test', 'index.html'),
 process.chdir(TMP_DIR);
 
 const {
+  deployServiceDocKey,
   getDeployJob,
   getDeployServiceRecord,
   storeDeployServiceRecord,
@@ -437,16 +438,18 @@ await check('R3-L1 (no-loop fallback, M-R2-2 intact): a genuine file-only record
       schemaVersion: 1,
     },
   });
-  const setsBefore = firestoreSetLog.filter((p) => p.endsWith(key)).length;
+  // R2-P2-S10-L7: reconvergence writes the injective key.
+  const newKey = deployServiceDocKey('dave/solo', 'main', null);
+  const setsBefore = firestoreSetLog.filter((p) => p.endsWith(newKey)).length;
   const first = await getDeployServiceRecord('dave/solo', 'main', null);
   assert.ok(first, 'file-only record must be found');
   assert.equal(first.serviceId, 'srv-file-only');
-  const setsAfterFirst = firestoreSetLog.filter((p) => p.endsWith(key)).length;
+  const setsAfterFirst = firestoreSetLog.filter((p) => p.endsWith(newKey)).length;
   assert.equal(setsAfterFirst - setsBefore, 1, 'restore must write to Firestore exactly once');
   const second = await getDeployServiceRecord('dave/solo', 'main', null);
   assert.ok(second);
   assert.equal(second.serviceId, 'srv-file-only');
-  const setsAfterSecond = firestoreSetLog.filter((p) => p.endsWith(key)).length;
+  const setsAfterSecond = firestoreSetLog.filter((p) => p.endsWith(newKey)).length;
   assert.equal(setsAfterSecond, setsAfterFirst, 'the second read must come from Firestore, not write again');
 });
 
