@@ -18,7 +18,9 @@
 //     reply fails with the marker stripped from the findings.
 import assert from 'node:assert';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { KeyConfig } from '../server/agent/apiOrchestrator.ts';
 import { asRecord, fetchInputUrl, makeSseSink, parseJsonObject } from './proof-helpers.ts';
 
@@ -36,6 +38,27 @@ delete process.env.SITE_URL;
 delete process.env.PUBLIC_URL;
 delete process.env.BROWSER_WORKER_URL;
 delete process.env.BROWSER_WORKER_KEY;
+
+// --- Isolation (R2-P3-S29 pattern) ------------------------------------------
+// The server modules pin data/ (keyState, modelChain, usage, chats,
+// checkpoints, lessons, ...) and projects/ from process.cwd() at import
+// time. Running from the repo root made this proof read AND write the
+// checkout's accumulated runtime state: prior suite runs share this
+// proof's fake OpenRouter key, so data/key-state.json eventually held
+// usesToday=50 for it plus a shared providerDayCounts openrouter count
+// of 50 — both equal to the 50/day OpenRouter budget — and the e2e
+// turn's coder key was gated out before any write, ending exhausted
+// with 0 vision calls. Chdir to a fresh tmp dir BEFORE importing the
+// server modules so every state file starts empty and lands in tmp,
+// never in the repo. public/ is symlinked in (read-only site chrome
+// the fetch stub serves, e.g. /icon.svg); data/ and projects/ are NOT
+// linked — they are the state being isolated from.
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const ISOLATED_CWD = await fs.mkdtemp(path.join(os.tmpdir(), 'visual-qa-proof-'));
+process.chdir(ISOLATED_CWD);
+await fs.symlink(path.join(REPO_ROOT, 'public'), path.join(ISOLATED_CWD, 'public'), 'dir').catch(() => {});
+assert.ok(ISOLATED_CWD.startsWith(os.tmpdir()), `isolated cwd must be under tmpdir, got ${ISOLATED_CWD}`);
+assert.notEqual(process.cwd(), REPO_ROOT, 'proof must not run from the repo root (data/ contamination)');
 
 const { runVisualQA } = await import('../server/agent/apiOrchestrator.ts');
 const { visualQACheck } = await import('../server/agent/vision.ts');
@@ -94,7 +117,8 @@ let visualQaProofCleanup: (() => Promise<void>) | null = null;
 
 // --- agent-usage backup (H2) ------------------------------------------------
 // The end-to-end turn calls recordTurnUsage, which fire-and-forget
-// persists to the real data/agent-usage.json. Back it up before the turn
+// persists to data/agent-usage.json (inside the isolated tmp cwd —
+// see the isolation block above). Back it up before the turn
 // and restore it in the cleanup below.
 let agentUsageBackup: Buffer | null = null;
 let agentUsageExisted = false;
@@ -102,7 +126,7 @@ const AGENT_USAGE_PATH = path.resolve(process.cwd(), 'data/agent-usage.json');
 
 // H2 (router-usage): the e2e turn routes model calls through the router
 // (GEMINI_API_KEYS is set to a fake key at the top of this file), which
-// records usage to the real data/router-usage.json on a 5 s debounce —
+// records usage to data/router-usage.json on a 5 s debounce —
 // back it up too, or the proof leaves fake rows in the dashboard Usage
 // tab (the failover-proof H1 pattern).
 let routerUsageBackup: Buffer | null = null;
@@ -110,7 +134,7 @@ let routerUsageExisted = false;
 const ROUTER_USAGE_PATH = path.resolve(process.cwd(), 'data/router-usage.json');
 async function restoreRouterUsageBackup(): Promise<void> {
   // Settle the router's 5 s debounced usage write first, or a late
-  // write re-pollutes the real file with the fake proof turn.
+  // write re-pollutes the file with the fake proof turn.
   await new Promise((r) => setTimeout(r, 6000));
   try {
     if (routerUsageExisted && routerUsageBackup) {
@@ -135,7 +159,7 @@ function countOccurrences(text: string, needle: string): number {
 async function restoreAgentUsageBackup(): Promise<void> {
   // recordTurnUsage persists fire-and-forget: wait until this run's turn
   // has landed on disk before restoring, or a late write re-pollutes
-  // the real file with the fake proof turn. The proof session must
+  // the file with the fake proof turn. The proof session must
   // appear once more than it did in the backup.
   const backupText = agentUsageBackup ? agentUsageBackup.toString('utf-8') : '';
   const deadline = Date.now() + 15_000;
@@ -302,7 +326,7 @@ try {
   // write — read_skill('list') no longer satisfies it.
   const planCall = () => sseToolCall('call-plan-e2e', 'read_skill', { SkillName: 'frontend-design' });
 
-  // Snapshot the tracked files deployHtmlFile overwrites (global projects/).
+  // Snapshot the tracked files deployHtmlFile overwrites (projects/ in the tmp cwd).
   const tracked = ['projects/index.html', 'projects/manifest.webmanifest', 'projects/sw.js'];
   const snapshots = new Map<string, string | null>();
   for (const f of tracked) {
