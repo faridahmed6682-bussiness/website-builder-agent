@@ -2421,9 +2421,19 @@ export async function runDebugErrorAnalysis(
       if (ownerKey !== undefined && !isModelPathReadableByOwner(relative, ownerKey)) {
         filePreview = `Access denied — /${relative} belongs to another browser's project.`;
       } else if (isPathInside(process.cwd(), abs) && !isSecretRelativePath(relative)) {
-        const content = await fs.readFile(abs, 'utf-8');
-        const lines = content.split('\n').slice(0, 120).map((l, i) => `${String(i + 1)}: ${l}`).join('\n');
-        filePreview = `File /${relative} (first 120 lines):\n${lines}`;
+        // R2P3-S22-L4: stat + cap before reading — the preview used
+        // to buffer the whole file (plus the split-lines copy) and
+        // only then slice 120 lines. Same 1 MB cap as analyze-project.
+        const previewStat = await fs.stat(abs).catch(() => null);
+        if (!previewStat || !previewStat.isFile()) {
+          filePreview = `Could not inspect ${targetFile}: not a readable file.`;
+        } else if (previewStat.size > 1024 * 1024) {
+          filePreview = `File /${relative} is too large to preview (${String(previewStat.size)} bytes; preview cap is 1 MB).`;
+        } else {
+          const content = await fs.readFile(abs, 'utf-8');
+          const lines = content.split('\n').slice(0, 120).map((l, i) => `${String(i + 1)}: ${l}`).join('\n');
+          filePreview = `File /${relative} (first 120 lines):\n${lines}`;
+        }
       }
     } catch (e: unknown) {
       filePreview = `Could not inspect ${targetFile}: ${errorText(e)}`;
