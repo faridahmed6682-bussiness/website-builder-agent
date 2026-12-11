@@ -130,6 +130,7 @@ registerPairing(PAIRING_A);
 registerPairing(PAIRING_B);
 const { executeNexusTool } = await import('../nexusTools.ts');
 const { getDeployJob } = await import('../deployService.ts');
+const { claimSession } = await import('../sessionOwnership.ts');
 
 const failures: string[] = [];
 let checks = 0;
@@ -208,23 +209,27 @@ try {
     assert.ok(!lastIssuesAuth.includes(TEST_TOKEN_A), 'issue POST must not carry A token');
   });
 
-  await check('deploy_site under an unknown pairing fails as "GitHub is not connected"', async () => {
+  // R2-P2-S10-M1: deploy_site's effective session must be caller-owned.
+  // session_test has stored data and no claim record (legacy-owned), so
+  // an unknown pairing is refused before any job/token work.
+  await check('deploy_site under an unknown pairing is refused (session not caller-owned)', async () => {
     const r = (await executeNexusTool(
       'deploy_site',
       { repo: 'user-c/repo-c', sessionId: 'session_test' },
       { pairingId: PAIRING_UNKNOWN },
     )) as ToolResult;
-    assert.ok(r.success, `deploy_site must start the job, got ${JSON.stringify(r)}`);
-    const m = /job (deploy_[A-Za-z0-9_]+)/.exec(r.message || '');
-    assert.ok(m, `job id must be in the message, got: ${r.message || ''}`);
-    const err = await waitForJobError(m[1]);
-    assert.ok(err.includes('GitHub is not connected'), `unknown pairing must fail at token resolution, got: ${err}`);
+    assert.ok(!r.success, `deploy_site must not start a job, got ${JSON.stringify(r)}`);
+    assert.ok((r.error || '').includes('Access denied'), `unknown pairing must be refused at the ownership gate, got: ${JSON.stringify(r)}`);
   });
 
   await check('deploy_site under pairing B gets past token resolution (fails on the API, not on auth)', async () => {
+    // B deploys B's OWN session (claimed before its project data exists).
+    assert.ok(claimSession('session_b', PAIRING_B), 'B must claim its session');
+    await fs.mkdir(path.join(TMP_DIR, 'projects', 'session_b'), { recursive: true });
+    await fs.writeFile(path.join(TMP_DIR, 'projects', 'session_b', 'index.html'), '<html><body>B</body></html>', 'utf-8');
     const r = (await executeNexusTool(
       'deploy_site',
-      { repo: 'user-b/repo-b', sessionId: 'session_test' },
+      { repo: 'user-b/repo-b', sessionId: 'session_b' },
       { pairingId: PAIRING_B },
     )) as ToolResult;
     assert.ok(r.success, `deploy_site must start the job, got ${JSON.stringify(r)}`);
