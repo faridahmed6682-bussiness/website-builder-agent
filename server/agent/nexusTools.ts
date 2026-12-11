@@ -1468,8 +1468,6 @@ async function execGithubActions(args: ToolArgs, pairingId?: string | null): Pro
 
 async function execGithubRelease(args: ToolArgs, pairingId?: string | null): Promise<ToolResult> {
   try {
-    const token = await resolveGitHubToken(undefined, pairingId ?? null);
-    const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
     const owner = toolString(args.owner);
     const repo = toolString(args.repo);
     const tag = toolString(args.tag);
@@ -1497,6 +1495,17 @@ async function execGithubRelease(args: ToolArgs, pairingId?: string | null): Pro
       if (assetBuf.length > 100 * 1024 * 1024) return { error: 'Asset is too large (100 MB cap for uploads through this tool).' };
       assetName = toolString(args.assetName, path.basename(filePath));
     }
+    // Token resolution AFTER asset validation (rebase merge fix,
+    // 2026-12-11): resolving the token first made the H1 workspace
+    // rejection depend on GitHub connection state — once dead env
+    // tokens started being refused on 401 (private-clone fix), a
+    // sibling-prefix/symlink assetPath with no valid GitHub token
+    // reported "GitHub is not connected" instead of the workspace
+    // rejection, and the validation needed a network call to reach.
+    // Local input validation first: deterministic, network-free, and
+    // the release still requires a valid token below.
+    const token = await resolveGitHubToken(undefined, pairingId ?? null);
+    const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
     const { data: rel } = await octokit.rest.repos.createRelease({
       owner, repo, tag_name: tag,
       name: args.name ? toolString(args.name) : tag,
