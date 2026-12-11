@@ -192,6 +192,10 @@ export interface GoogleIdentity {
   /** Alias of verifiedAtMs (same value) — the timestamp field under
    * its shorter spelling. */
   verifiedAt?: number;
+  /** R2-P3-S06-L8: store-time warning (identity IS stored; a stale
+   * local copy could not be removed). Return-value only — never
+   * persisted (writeIdentityToFirestore picks fields explicitly). */
+  warning?: string;
 }
 
 export type GoogleConnection =
@@ -399,9 +403,26 @@ async function deleteIdentityFromFirestore(docId: string): Promise<boolean> {
  * neither, so the file fallback stays available there. Both signals
  * are read from code that already uses them — no new signal invented. */
 /** Exported for the local-session gate (R2-P2-S06-H2): the
- * unauthenticated local bootstrap must refuse a deployed host. */
+ * unauthenticated local bootstrap must refuse a deployed host.
+ * R2-P3-S06-L1: APP_URL / SITE_URL / PUBLIC_URL are public-deployment
+ * signals elsewhere in the codebase (OAuth callback URL, browser-
+ * worker self-hosts) — a public non-Render host setting only APP_URL
+ * used to reopen the local-session owner claim. A non-localhost
+ * value of any of them counts as deployed; localhost/loopback
+ * values keep the Termux/dev flow working. */
 export function isDeployedEnvironment(): boolean {
-  return Boolean((process.env.RENDER_EXTERNAL_URL || '').trim()) || process.env.NODE_ENV === 'production';
+  if (Boolean((process.env.RENDER_EXTERNAL_URL || '').trim()) || process.env.NODE_ENV === 'production') return true;
+  for (const name of ['APP_URL', 'SITE_URL', 'PUBLIC_URL'] as const) {
+    const raw = (process.env[name] || '').trim();
+    if (!raw) continue;
+    let hostname = '';
+    try {
+      hostname = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : `https://${raw}`).hostname.toLowerCase();
+    } catch { /* unparseable — treated as deployed below */ }
+    if (hostname === 'localhost' || hostname === '::1' || hostname.startsWith('127.') || hostname.endsWith('.local')) continue;
+    return true;
+  }
+  return false;
 }
 
 async function persistIdentity(identity: GoogleIdentity, pairingId?: string | null): Promise<GoogleIdentity> {
@@ -421,11 +442,16 @@ async function persistIdentity(identity: GoogleIdentity, pairingId?: string | nu
       // is unchanged, and no live caller stores with a null pairing
       // (the sign-in route mints one first).
       await writeIdentityToFirestore(stored, pairing ?? LEGACY_DOC_ID);
-      // R2-P2-S06-M5: a stale local file that cannot be removed
-      // would resurrect this identity after a later cloud delete —
-      // fail loud instead of reporting a clean store.
+      // R2-P2-S06-M5 + R2-P3-S06-L8: a stale local file that cannot
+      // be removed would resurrect this identity after a later
+      // cloud delete — but the cloud identity is already live, so
+      // reporting failure left the browser signed in at the
+      // identity layer while the UI said sign-in failed and the
+      // pairing was never registered. Mirror githubAuth.ts: return
+      // the stored identity WITH a warning instead of throwing.
       if (!(await unlinkIfExists(identityFileFor(pairing)))) {
-        throw new Error('Could not save your Google sign-in — please try again.');
+        console.error('[google-signin] Identity saved to cloud storage, but a stale local identity copy could not be removed.');
+        return { ...stored, warning: 'Signed in and saved to cloud storage, but a stale local sign-in copy could not be removed — disconnect may need a retry.' };
       }
       return stored;
     } catch (err) {

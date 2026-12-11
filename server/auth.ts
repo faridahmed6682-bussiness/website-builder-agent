@@ -64,7 +64,29 @@ export function requestIsHttps(req?: { headers: Record<string, string | string[]
   const forwarded = req?.headers['x-forwarded-proto'];
   const forwardedVal = Array.isArray(forwarded) ? forwarded[0] || '' : forwarded || '';
   if (forwardedVal.split(',')[0].trim().toLowerCase() === 'https') return true;
-  return (process.env.RENDER_EXTERNAL_URL || '').trim().startsWith('https://');
+  // R2-P3-S06-L1/L7: the public-URL env signals count too, not just
+  // Render's — a non-Render https deployment sets APP_URL/SITE_URL/
+  // PUBLIC_URL, and its cookies must be Secure (and clearable).
+  return ['RENDER_EXTERNAL_URL', 'APP_URL', 'SITE_URL', 'PUBLIC_URL']
+    .some((name) => (process.env[name] || '').trim().toLowerCase().startsWith('https://'));
+}
+
+/** R2-P3-S06-L1: deployed-host signal for the weak-token refusal —
+ * same public-URL set as googleSignIn.isDeployedEnvironment
+ * (duplicated here to keep auth.ts free of the Firebase import). */
+function isDeployedHost(): boolean {
+  if (Boolean((process.env.RENDER_EXTERNAL_URL || '').trim()) || process.env.NODE_ENV === 'production') return true;
+  for (const name of ['APP_URL', 'SITE_URL', 'PUBLIC_URL'] as const) {
+    const raw = (process.env[name] || '').trim();
+    if (!raw) continue;
+    let hostname = '';
+    try {
+      hostname = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : `https://${raw}`).hostname.toLowerCase();
+    } catch { /* unparseable — treated as deployed below */ }
+    if (hostname === 'localhost' || hostname === '::1' || hostname.startsWith('127.') || hostname.endsWith('.local')) continue;
+    return true;
+  }
+  return false;
 }
 
 /** Resolve the token (env wins, else the persisted file, else generate). */
@@ -77,7 +99,7 @@ export async function initServerAuth(): Promise<string> {
       // it is warned about loudly (the lock is removed and local
       // test/dev fixtures use short values, but the encryption-key
       // derivation in githubAuth.ts refuses it everywhere).
-      const deployed = Boolean((process.env.RENDER_EXTERNAL_URL || '').trim()) || process.env.NODE_ENV === 'production';
+      const deployed = isDeployedHost();
       if (deployed) {
         throw new Error('SERVER_AUTH_TOKEN is set but too short — it must be at least 32 characters. Set a long random value in the server env vars.');
       }
@@ -212,8 +234,21 @@ export function setServerAuthCookie(res: Response, req?: Request): void {
   });
 }
 
-export function clearServerAuthCookie(res: Response, req?: Request): void {
-  res.clearCookie(SERVER_AUTH_COOKIE, { path: '/', secure: requestIsHttps(req) });
+/** R2-P3-S06-L7: clear BOTH cookie variants. The cookie is set
+ * Secure on https, but a clear served over plain http (or without
+ * the forwarded-proto header) used to emit only a non-Secure
+ * expired cookie, which browsers do not accept as overwriting the
+ * existing Secure cookie — the unpaired/revoked id survived and
+ * was presented again on the next https visit. Emitting the Secure
+ * and non-Secure clears together covers whichever variant the
+ * browser holds, on whichever scheme serves the clear. */
+function clearCookieBothVariants(res: Response, name: string): void {
+  res.clearCookie(name, { path: '/', secure: true });
+  res.clearCookie(name, { path: '/', secure: false });
+}
+
+export function clearServerAuthCookie(res: Response, _req?: Request): void {
+  clearCookieBothVariants(res, SERVER_AUTH_COOKIE);
 }
 
 // ---------------------------------------------------------------------------
@@ -334,6 +369,7 @@ export function setPairingIdCookie(req: Request, res: Response, opts?: { forceNe
   return id;
 }
 
-export function clearPairingIdCookie(res: Response, req?: Request): void {
-  res.clearCookie(PAIRING_COOKIE, { path: '/', secure: requestIsHttps(req) });
+export function clearPairingIdCookie(res: Response, _req?: Request): void {
+  // R2-P3-S06-L7: both variants (see clearCookieBothVariants).
+  clearCookieBothVariants(res, PAIRING_COOKIE);
 }

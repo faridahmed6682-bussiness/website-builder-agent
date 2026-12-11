@@ -17,6 +17,10 @@ interface Connection {
   login?: string;
   avatarUrl?: string;
   source?: 'oauth' | 'pat' | 'env';
+  /** R2-P3-S06-L5: a stored record exists but is not usable —
+   * keep disconnect reachable for the stranded record. */
+  storedToken?: boolean;
+  error?: string;
 }
 
 // Lucide deprecated its brand icons (`Github` included) with no drop-in
@@ -55,6 +59,8 @@ function asConnection(value: unknown): Connection | null {
     login: typeof value.login === 'string' ? value.login : undefined,
     avatarUrl: typeof value.avatarUrl === 'string' ? value.avatarUrl : undefined,
     source: value.source === 'oauth' || value.source === 'pat' || value.source === 'env' ? value.source : undefined,
+    storedToken: value.storedToken === true,
+    error: typeof value.error === 'string' ? value.error : undefined,
   };
 }
 
@@ -66,6 +72,9 @@ export const GitHubConnectButton: React.FC = () => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  // R2-P3-S06-L5: set when a plain disconnect could not confirm
+  // revocation — the explicit force-disconnect is then offered.
+  const [forceAvailable, setForceAvailable] = useState(false);
   // R2 S05 M-B: Escape-to-close + focus into the dialog on open + focus
   // return on close (fallback: the More button, when the trigger is
   // hidden inside the closed phone menu at close time).
@@ -166,11 +175,13 @@ export const GitHubConnectButton: React.FC = () => {
     }
   };
 
-  const disconnect = async () => {
+  const disconnect = async (force = false) => {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch('/api/github/disconnect', { method: 'POST' });
+      const res = await fetch('/api/github/disconnect', force
+        ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ force: true }) }
+        : { method: 'POST' });
       const data: unknown = await parseJsonSafe(res);
       // R2-P2-S25-M3: wake-up HTML on 2xx never reached the server —
       // the token is still stored, so stay connected and say so.
@@ -181,10 +192,14 @@ export const GitHubConnectButton: React.FC = () => {
       if (!res.ok) {
         // R1 M2: a failed revocation keeps the token stored — stay
         // connected and say why instead of claiming a disconnect.
+        // R2-P3-S06-L5: when revocation cannot be confirmed, offer
+        // the explicit force disconnect instead of stranding it.
         const message = isRecord(data) && typeof data.error === 'string' ? data.error : 'Failed to disconnect';
+        setForceAvailable(isRecord(data) && data.forceAvailable === true);
         setError(message);
         return;
       }
+      setForceAvailable(false);
       setConn({ connected: false });
       // R1 M1: a PAT disconnect carries the message the user must see
       // (the PAT stays valid at GitHub until deleted there).
@@ -213,6 +228,11 @@ export const GitHubConnectButton: React.FC = () => {
         <button onClick={() => { void disconnect(); }} disabled={loading} title="Disconnect GitHub" aria-label="Disconnect GitHub" className="p-1.5 text-slate-400 hover:text-rose-400 rounded-lg transition-colors">
           <LogOut className="w-3.5 h-3.5" />
         </button>
+        {forceAvailable && (
+          <button onClick={() => { void disconnect(true); }} disabled={loading} title="Delete the stored GitHub token without revocation confirmation" className="px-2 py-1.5 bg-rose-600 hover:bg-rose-500 text-white rounded-lg text-xs font-semibold transition-colors">
+            Force disconnect
+          </button>
+        )}
         {/* C-LOW-15: the notice toast renders in the connected branch too
             (it used to be a hidden span here, so "Connected as @x" after a
             PAT connect was never seen). Auto-dismisses via the effect.
@@ -249,6 +269,23 @@ export const GitHubConnectButton: React.FC = () => {
         <GithubIcon className="w-3.5 h-3.5" />
         <span className="hidden sm:inline">Connect GitHub</span>
       </button>
+      {(conn?.storedToken || forceAvailable) && (
+        <button
+          onClick={() => { void disconnect(forceAvailable); }}
+          disabled={loading}
+          title={conn?.error || 'A stored GitHub token record exists but is not usable'}
+          className="flex items-center gap-1.5 px-3 py-1.5 bg-rose-600 hover:bg-rose-500 text-white rounded-xl text-xs font-semibold transition-all"
+        >
+          <LogOut className="w-3.5 h-3.5" />
+          <span>{forceAvailable ? 'Force disconnect stored token' : 'Disconnect stored token'}</span>
+        </button>
+      )}
+      {error && createPortal(
+        <span className="fixed bottom-24 right-4 z-50 px-3 py-2 bg-rose-600 text-white text-xs rounded-xl shadow-lg flex items-center gap-1.5" onClick={() => { setError(null); }}>
+          <AlertCircle className="w-3.5 h-3.5 flex-shrink-0" /> {error}
+        </span>,
+        document.body,
+      )}
       {/* R1 S05 C1+M3: portaled out of the phone More dropdown (its
           click handler hides the dropdown subtree) and scrollable on
           short viewports. The toast below is portaled too — it used to

@@ -19,6 +19,13 @@ export interface CloudMirror<T> {
   /** The cloud record, or null when no record exists / the cloud is
    * unavailable / the stored shape fails validation. Never throws. */
   load(): Promise<{ updatedAtMs: number; data: T } | null>;
+  /** R2-P3-S06-M1: outcome of the most recent load() — 'empty' only
+   * when the cloud document provably does not exist, 'unknown' when
+   * the load failed / the shape was invalid (load() returns null for
+   * both, so callers that must not write over an unseen record need
+   * this to tell a fresh registry from an outage). Optional: fakes
+   * and registries that do not care may omit it (treated unknown). */
+  lastLoadOutcome?(): 'record' | 'empty' | 'unknown' | null;
   /** Persist a snapshot with its write time. Never throws (a failed
    * write resolves — the file still holds the snapshot and the next
    * hydrate adopts it up). */

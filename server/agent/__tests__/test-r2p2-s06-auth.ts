@@ -179,7 +179,9 @@ try {
     setEnv('RENDER_EXTERNAL_URL', undefined);
     assert.strictEqual(fn?.(), false);
     const at = serverSrc.indexOf("app.post('/api/auth/local-session'");
-    const block = serverSrc.slice(at, at + 1600);
+    // R2-P3-S06: slice to the next route, not a fixed window — the
+    // M1 unknown-registry comment pushed registerPairing past 1600.
+    const block = serverSrc.slice(at, serverSrc.indexOf("app.post('/api/auth/unpair'", at));
     assert.ok(block.includes('isDeployedEnvironment()'), 'local-session must refuse deployed hosts');
     assert.ok(block.indexOf('isDeployedEnvironment()') < block.indexOf('registerPairing(pairingId);'));
   });

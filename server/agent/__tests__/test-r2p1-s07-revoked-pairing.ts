@@ -242,7 +242,8 @@ await check('L1 static: sign-in and local-session register the pairing unconditi
   // is gated on the verified identity being an admin — a bare
   // registerPairing there would hand owner powers to a non-admin
   // first sign-in.
-  assert.ok(serverSrc.includes("registerPairing(pairingId, { claimOwnerIfNone: identity.role === 'admin' });"), 'Google sign-in must register unconditionally with the owner claim gated on admin');
+  // R2-P3-S06-M1: the claim additionally waits for a KNOWN registry.
+  assert.ok(serverSrc.includes("registerPairing(pairingId, { claimOwnerIfNone: registryKnown && identity.role === 'admin' });"), 'Google sign-in must register unconditionally with the owner claim gated on admin + known registry');
 });
 
 await check('L1 merge reconciliation: claimOwnerIfNone:false registers without claiming owner; a later admin claim promotes', () => {
