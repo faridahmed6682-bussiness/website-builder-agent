@@ -28,11 +28,14 @@
  * R2-P2-S05-L4: Grok `xai-…` / Cerebras `csk-…` shapes and a bare
  * `api_key=<value>` / `x-goog-api-key: <value>` echo (generic/custom
  * providers) are covered too.
+ * R2-P3-S05-L2: the JSON-quoted echo form (`{"api_key":"<value>"}`,
+ * `{"x-api-key":"<value>"}`, escaped or single-quoted variants) is
+ * covered — optional quotes/backslashes around the name and value.
  * system (see testApiKey's `AQ.` handling) — without them here, a
  * provider error echoing one would survive the scrubber and land in
  * data/key-state.json `lastError` and the Keys tab. */
 export const KEY_MATERIAL_RE =
-  /AIza[0-9A-Za-z_-]{10,}|sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{20,}|gho_[A-Za-z0-9]{20,}|ghu_[A-Za-z0-9]{20,}|ghs_[A-Za-z0-9]{20,}|ghr_[A-Za-z0-9]{20,}|gsk_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{8,}|AQ\.[A-Za-z0-9_-]{10,}|freellmapi-[A-Za-z0-9_-]{8,}|xai-[A-Za-z0-9_-]{8,}|csk-[A-Za-z0-9_-]{8,}|api[_-]?key\s*[:=]\s*\S+|Bearer\s+\S+/gi;
+  /AIza[0-9A-Za-z_-]{10,}|sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{20,}|gho_[A-Za-z0-9]{20,}|ghu_[A-Za-z0-9]{20,}|ghs_[A-Za-z0-9]{20,}|ghr_[A-Za-z0-9]{20,}|gsk_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{8,}|AQ\.[A-Za-z0-9_-]{10,}|freellmapi-[A-Za-z0-9_-]{8,}|xai-[A-Za-z0-9_-]{8,}|csk-[A-Za-z0-9_-]{8,}|api[_-]?key\\?["']?\s*[:=]\s*\\?["']?\S+|Bearer\s+\S+/gi;
 
 /** Replace key-shaped values in free text with a placeholder. */
 export function scrubKeyMaterial(text: string): string {

@@ -363,10 +363,17 @@ function parseEnvList(value: string | undefined): string[] {
 
 async function doLoadKeys(): Promise<void> {
   const next: RouterKey[] = [];
+  // R2-P3-S05-M1: dedupe by (owner namespace + value), never by value
+  // alone — the same value held by two accounts (or two pairings) is
+  // two keys; collapsing them at load deleted the second owner's copy
+  // before visibility filtering ever ran. Env/unstamped share the ''
+  // namespace, so an env copy still shadows an unstamped duplicate.
   const seen = new Set<string>();
   const add = (provider: RouterProvider, key: string, source: 'env' | 'dashboard', id?: string, projectId?: string, addedBy?: string | null, group?: string, googleSub?: string | null) => {
-    if (!key || seen.has(key)) return;
-    seen.add(key);
+    const namespace = googleSub ? `g:${googleSub}` : addedBy && addedBy !== 'legacy' ? `p:${addedBy}` : '';
+    const seenKey = `${namespace}\u0000${key}`;
+    if (!key || seen.has(seenKey)) return;
+    seen.add(seenKey);
     const normGroup = normalizeKeyGroup(group);
     next.push({
       id: id || `${provider}-${source}-${String(next.filter((k) => k.provider === provider).length + 1)}`,
@@ -502,10 +509,22 @@ export async function addRouterKey(provider: RouterProvider, key: string, projec
   await loadKeys();
   const clean = (key || '').trim();
   if (!clean) throw new Error('Key is empty.');
-  if (keys.some((k) => k.key === clean)) throw new Error('This key is already in the pool.');
+  // R2-P3-S05-M1: a duplicate only blocks the add when the existing
+  // copy is VISIBLE to the caller. The same value held by another
+  // account/pairing is not the caller's key — rejecting on it made a
+  // second account unable to add a key it legitimately owns, with an
+  // error naming a pool it cannot see. Env copies are visible to
+  // everyone, so they still block.
+  const callerOwnerKey = addedBy ?? 'legacy';
+  if (keys.some((k) => k.key === clean && isRouterKeyVisibleTo(k, callerOwnerKey, googleSub))) {
+    throw new Error('This key is already in the pool.');
+  }
   // The same value in the synced secrets pool is the same key — don't add
-  // a second copy of it to the router pool.
-  if ((await readSecretsPool()).some((k) => k.apiKey === clean)) throw new Error('This key is already in the pool.');
+  // a second copy of it to the router pool (same visibility scope).
+  if ((await readSecretsPool()).some((k) => k.apiKey === clean
+    && isRouterKeyVisibleTo({ id: k.id, source: 'secrets', addedBy: k.addedBy ?? null, googleSub: k.googleSub ?? null }, callerOwnerKey, googleSub))) {
+    throw new Error('This key is already in the pool.');
+  }
   const cleanLabel = (projectId || '').trim() || undefined;
   const normGroup = normalizeKeyGroup(group);
   if (!normGroup.ok) throw new Error(normGroup.reason);
@@ -598,7 +617,13 @@ export async function removeRouterKey(id: string, callerOwnerKey?: string | null
   // Keys added before stamps existed (addedBy null) belong to the owner;
   // any other key belongs to its adder. The legacy owner may delete any
   // key; a second pairing may delete only keys it added itself.
-  if (caller !== 'legacy' && owner !== caller) return 'forbidden';
+  // R2-P3-S05-L3: a googleSub-stamped key belongs to that ACCOUNT
+  // (visibility is googleSub-based) — when the caller's verified sub
+  // matches the stamp (checked above), the account is the owner from
+  // ANY pairing, so the pairing check must not veto its own delete
+  // (mirrors isCallersOwn in mergeSecretsSave).
+  const googleOwner = Boolean(key.googleSub) && googleSub === key.googleSub;
+  if (!googleOwner && caller !== 'legacy' && owner !== caller) return 'forbidden';
   keys.splice(idx, 1);
   try {
     await saveDashboardKeys();
@@ -640,12 +665,28 @@ export async function listRouterKeys(provider: RouterProvider, opts?: { leaseHol
   const now = Date.now();
   const out: RouterKey[] = [];
   const seen = new Set<string>();
+  // R2-P3-S05-M1: visibility filtering runs BEFORE dedupe-by-value.
+  // The old order let another account's copy of the same value claim
+  // the `seen` slot, dedupe the caller's own pool row away, and then
+  // get visibility-filtered out itself — the caller ended with no
+  // selectable copy of a key they own. This predicate mirrors the
+  // selectable loop's visibility rules exactly (env-only unscoped,
+  // owner-scoped via isRouterKeyVisibleTo, unfiltered = whole pool).
+  const visibleForCaller = (entry: { id: string; source: RouterKey['source']; addedBy?: string | null; googleSub?: string | null }): boolean => {
+    if (opts?.ownerKey === undefined && opts?.unfiltered !== true) {
+      return entry.source === 'env' || entry.id.startsWith('env-');
+    }
+    if (opts?.ownerKey !== undefined) return isRouterKeyVisibleTo(entry, opts.ownerKey, opts.googleSub);
+    return true;
+  };
   for (const k of keys.filter((x) => x.provider === provider)) {
+    if (!visibleForCaller(k)) continue;
     if (seen.has(k.key)) continue;
     seen.add(k.key);
     out.push(k);
   }
   for (const s of (await readSecretsPool()).filter((x) => x.provider === provider)) {
+    if (!visibleForCaller({ id: s.id, source: 'secrets', addedBy: s.addedBy ?? null, googleSub: s.googleSub ?? null })) continue;
     if (seen.has(s.apiKey)) continue;
     seen.add(s.apiKey);
     // Phase 2: secrets keys are re-read from disk on every call, so their
@@ -696,6 +737,10 @@ export async function listRouterKeys(provider: RouterProvider, opts?: { leaseHol
       ? await opts.poolCache.read(provider)
       : await readPoolKeysForCall(opts.googleSub, provider as UserKeyProvider);
     for (const row of poolRows) {
+      // Pool rows are the caller's own, but an unscoped (no owner, not
+      // unfiltered) read drops them in the selectable loop — skip
+      // them here too so they cannot claim a dedupe slot (M1).
+      if (opts.ownerKey === undefined && opts.unfiltered !== true) continue;
       if (seen.has(row.apiKey)) continue;
       seen.add(row.apiKey);
       const overlay = await persistedOverlay(row.provider, row.apiKey, {
