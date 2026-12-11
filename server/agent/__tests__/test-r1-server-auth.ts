@@ -378,7 +378,18 @@ await check('revocation: middleware refuses revoked ids; owner-only list/revoke 
 // S03 L2/L5 — keep-alive counts the caller; viewport fails honestly.
 // ---------------------------------------------------------------------------
 await check('keep-alive + viewport: per-caller count, half size is a 400, bounds are a 400', () => {
-  assert.ok(serverSrc.includes('keptAlive: ownIds.length'), 'keptAlive must count the caller\'s own tabs');
+  // R2-P2-S08-L4: keptAlive is the ACCEPTED count registerLiveTabs
+  // returns for this owner (ownIds is already filtered to the
+  // caller's own sessions) — reporting ownIds.length claimed success
+  // for tabs the cap silently dropped.
+  assert.ok(
+    serverSrc.includes('const ownIds = [...new Set(ids.filter((id) => canAccessLiveSession(id, owner)))];'),
+    'keep-alive must filter to the caller\'s own tabs before registering',
+  );
+  assert.ok(
+    serverSrc.includes('keptAlive: registerLiveTabs(ownIds, { ownerKey: owner })'),
+    'keptAlive must count the caller\'s own ACCEPTED tabs, not every id it presented',
+  );
   assert.ok(
     serverSrc.includes('Pass width and height together'),
     'a half-specified viewport must 400, not silently fall back to desktop',

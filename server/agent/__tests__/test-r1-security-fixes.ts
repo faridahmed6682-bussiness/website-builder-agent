@@ -249,15 +249,44 @@ await check('M2: routeChatCompletion threads ownerKey into listRouterKeys', asyn
   const decision = await fs.readFile(path.join(REPO_ROOT, 'server', 'agent', 'decisionApi.ts'), 'utf-8');
   assert.ok(decision.includes('readGeminiKeysFromStores(opts.ownerKey)'), 'decideWithGemini must scope its pool by ownerKey');
   const tts = await fs.readFile(path.join(REPO_ROOT, 'server', 'agent', 'voiceTts.ts'), 'utf-8');
-  assert.ok(tts.includes("listProviderKeys('gemini', opts.ownerKey)"), 'speakText must scope its pool by ownerKey');
-  assert.ok(tts.includes('speakText(text, { voice, ownerKey })'), 'handleVoiceSpeak must pass the caller ownerKey');
+  // R2-P2-S05-M4: speakText reads owner-scoped key DESCRIPTORS (each
+  // key's own accounting namespace), scoped by ownerKey and, when
+  // signed in, the caller's googleSub — never the unfiltered pool.
+  assert.ok(
+    tts.includes("listProviderKeyDescriptors('gemini', opts.ownerKey, { googleSub: opts.googleSub })"),
+    'speakText must scope its pool by ownerKey + googleSub',
+  );
+  assert.ok(
+    tts.includes("listProviderKeyDescriptors('gemini', opts.ownerKey)"),
+    'speakText signed-out path must still scope its pool by ownerKey',
+  );
+  assert.ok(!tts.includes('unfiltered'), 'speakText must never read the unfiltered pool');
+  assert.ok(tts.includes('speakText(text, { voice, ownerKey, googleSub })'), 'handleVoiceSpeak must pass the caller ownerKey + googleSub');
+  assert.ok(tts.includes('speakText(text, { voice, ownerKey })'), 'handleVoiceSpeak signed-out path must pass the caller ownerKey');
   const live = await fs.readFile(path.join(REPO_ROOT, 'server', 'agent', 'voiceLive.ts'), 'utf-8');
   assert.ok(live.includes('readGeminiKeysFromStores(this.ownerKey)'), 'VoiceLiveSession must list its own owner’s keys');
 });
 await check('M2: transcribe scopes its Groq list by owner', async () => {
   const slice = await routeSlice("app.post('/api/voice/transcribe'");
-  assert.ok(slice.includes('isRouterKeyVisibleTo'), 'transcribe must filter the secrets-pool Groq keys by owner');
-  assert.ok(slice.includes("source: 'secrets'"), 'the filter must use the secrets-pool visibility rule');
+  // R2-P2-S05-M4: transcribe no longer hand-filters the secrets pool
+  // in the route — it reads owner-scoped key descriptors, and the
+  // visibility filter lives in readProviderKeyDescriptorsFromStores
+  // (isStoreKeyVisibleToOwner over dashboard + secrets entries).
+  assert.ok(
+    slice.includes('const owner = ownerKeyForPairing(resolvePairingId(req));'),
+    'transcribe must derive the owner from the caller pairing',
+  );
+  assert.ok(
+    slice.includes("listProviderKeyDescriptors('groq', owner, { googleSub })"),
+    'transcribe must read Groq keys scoped by owner + googleSub',
+  );
+  assert.ok(!slice.includes('unfiltered'), 'transcribe must never read the unfiltered pool');
+  const mc = await fs.readFile(path.join(REPO_ROOT, 'server', 'agent', 'modelChain.ts'), 'utf-8');
+  assert.ok(
+    mc.includes('isStoreKeyVisibleToOwner(typeof s.addedBy'),
+    'the descriptor reader must visibility-filter dashboard/secrets keys by owner',
+  );
+  assert.ok(mc.includes("source: 'secrets'"), 'the filter must cover the secrets pool');
 });
 
 // R2 N3/N4 (R1 M2 residuals — the two execution paths R1 never

@@ -684,12 +684,12 @@ await check('L12: build_page from a session turn writes into projects/<session>/
     const dir = path.join('projects', 'r1-l12');
     const files = fs.existsSync(dir) ? fs.readdirSync(dir) : [];
     assert.strictEqual(files.length, 1, `exactly one page in the session dir, got: ${files.join(', ')}`);
-    assert.match(files[0], /^page-\d+\.html$/, 'file is a timestamped page');
+    assert.match(files[0], /^page-\d+-[0-9a-f]{8}\.html$/, 'file is a timestamped page with the L8 random suffix');
     assert.strictEqual(fs.readFileSync(path.join(dir, files[0]), 'utf-8'), pageHtml);
-    assert.ok(!fs.existsSync('projects') || !fs.readdirSync('projects').some((f) => /^page-\d+\.html$/.test(f)), 'no page directly under global projects/');
+    assert.ok(!fs.existsSync('projects') || !fs.readdirSync('projects').some((f) => /^page-\d+-[0-9a-f]{8}\.html$/.test(f)), 'no page directly under global projects/');
     const msg = (r as { message?: unknown }).message;
     assert.ok(typeof msg === 'string', 'build_page result must carry a message');
-    assert.match(msg, /\/projects\/r1-l12\/page-\d+\.html/, 'message names the session path');
+    assert.match(msg, /\/projects\/r1-l12\/page-\d+-[0-9a-f]{8}\.html/, 'message names the session path');
   } finally {
     globalThis.fetch = prevFetch;
     if (savedUrl === undefined) delete process.env.FREE_LLM_API_URL; else process.env.FREE_LLM_API_URL = savedUrl;
@@ -711,7 +711,7 @@ await check('L12: build_page with no session keeps the old global projects/ beha
   try {
     const r = await executeNexusTool('build_page', { description: 'A tea shop landing page' });
     assert.strictEqual(errText(r), '', `build_page must succeed, got: ${JSON.stringify(r)}`);
-    const files = fs.readdirSync('projects').filter((f) => /^page-\d+\.html$/.test(f));
+    const files = fs.readdirSync('projects').filter((f) => /^page-\d+-[0-9a-f]{8}\.html$/.test(f));
     assert.strictEqual(files.length, 1, `one page directly under global projects/, got: ${files.join(', ')}`);
   } finally {
     globalThis.fetch = prevFetch;

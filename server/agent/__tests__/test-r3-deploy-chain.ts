@@ -663,7 +663,14 @@ await check('L-R2-3: no-repo list item does NOT re-attach when GET cannot confir
     const tickStart = deploySrc.indexOf('const tick = async ()');
     assert.ok(tickStart >= 0, 'tick not found');
     const tick = deploySrc.slice(tickStart, deploySrc.indexOf('timer.current = setInterval', tickStart));
-    assert.ok(tick.includes('if (!r.ok)'), 'tick must check r.ok');
+    // S25-L6 shape: r.ok gates the parse (non-OK -> null job), and
+    // polling stops with an explanation after 3 failed ticks in a row
+    // (one transient failure must not kill polling permanently).
+    assert.ok(
+      tick.includes('const j = r.ok ? asDeployJob(await parseJsonSafe(r)) : null;'),
+      'tick must check r.ok before parsing the job',
+    );
+    assert.ok(tick.includes('if (failures >= 3)'), 'tick must give up after 3 consecutive failures');
     assert.ok(tick.includes('clearInterval'), 'tick must clear the interval on a non-OK status');
     assert.ok(tick.includes('Deploy status was lost'), 'tick must explain the lost status');
   });
@@ -671,7 +678,10 @@ await check('L-R2-3: no-repo list item does NOT re-attach when GET cannot confir
     const deployStart = deploySrc.indexOf('const deploy = async ()');
     assert.ok(deployStart >= 0, 'deploy() not found');
     const deployFn = deploySrc.slice(deployStart, deploySrc.indexOf('const stageLabel', deployStart));
-    assert.ok(deployFn.includes('if (!r.ok)'), 'post-start fetch must check r.ok');
+    assert.ok(
+      deployFn.includes('const j = r.ok ? asDeployJob(await parseJsonSafe(r)) : null;'),
+      'post-start fetch must check r.ok before parsing the job',
+    );
   });
 }
 

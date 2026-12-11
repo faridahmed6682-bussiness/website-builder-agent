@@ -110,7 +110,15 @@ try {
     assert.equal(preInstallCheck.ok, false, `expected the pre-install check to fail, got ${JSON.stringify(preInstallCheck)}`);
     assert.match(JSON.stringify(preInstallCheck.issues), /TS2307.*react-router-dom/, 'pre-install verdict must contain the react-router-dom TS2307');
     const again = await checkProjectImportsAndTypes(dir);
-    assert.equal(again, preInstallCheck, 'second call with unchanged files must return the cached verdict');
+    // S12-L7: cached verdicts are handed out as clones, never by
+    // reference — same verdict, distinct object/issues array, and a
+    // caller mutating its copy must not corrupt the cached verdict.
+    assert.notEqual(again, preInstallCheck, 'cached verdict must be a clone, not the stored object');
+    assert.notEqual(again.issues, preInstallCheck.issues, 'cached issues must be a clone, not the stored array');
+    assert.deepStrictEqual(again, preInstallCheck, 'second call with unchanged files must return the cached verdict');
+    again.issues.push({ file: 'mutated-by-caller', code: 'TS9999', message: 'sentinel', category: 'type-error' });
+    const afterMutation = await checkProjectImportsAndTypes(dir);
+    assert.deepStrictEqual(afterMutation, preInstallCheck, 'mutating a returned verdict must not corrupt the cached verdict');
   });
 
   // Step 3: write a minimal package.json, then a real npm install.
@@ -146,7 +154,7 @@ try {
     assert.match(String(res.output ?? ''), /TS2322/, 'the real config.ts type error must still be present');
     // The seeded M9 verdict must not have been replayed either.
     const fresh = await checkProjectImportsAndTypes(dir);
-    assert.notEqual(fresh, preInstallCheck, 'the post-install checker result must not be the seeded pre-install verdict');
+    assert.notDeepStrictEqual(fresh, preInstallCheck, 'the post-install checker result must not be the seeded pre-install verdict');
     assert.doesNotMatch(JSON.stringify(fresh.issues), /TS2307.*react-router-dom/, 'fresh checker run must not report TS2307 for react-router-dom');
   });
 
@@ -181,39 +189,74 @@ try {
   // invalidates the M9 fingerprint.
   await check('M9 fingerprint invalidates on a node_modules-only change (no lockfile change)', async () => {
     clearProjectCheckCache();
+    // S12-L7 clones cached verdicts, so identity no longer proves a
+    // cache hit. Prove it behaviourally instead: pad App.tsx past the
+    // 1 MiB content-hash bound (fingerprint = mtime/size only), then a
+    // same-size edit with a pinned mtime is fingerprint-invisible —
+    // a cached verdict stays ok, a re-run would fail on the type
+    // error. The node_modules change must then force the re-run.
+    const pad = `//${'x'.repeat(1_100_000)}\n`;
+    const appClean = `${pad}import React from "react";\nexport const a: number = 1;\nexport default function App() { return <div>{a}</div>; }\n`;
+    const appBroken = appClean.replace('const a: number', 'const a: string');
+    assert.equal(appBroken.length, appClean.length, 'broken variant must be same-size');
     const d = makeSession('bvf-nm-inv', {
       'package.json': JSON.stringify({ name: 'bvf-nm-inv', dependencies: { react: '^19.0.0' } }),
-      'src/App.tsx': 'import React from "react";\nexport default function App() { return <div/>; }\n',
+      'src/App.tsx': appClean,
     });
+    const appPath = path.join(d, 'src', 'App.tsx');
+    const fixedTime = new Date(1700000000000);
+    fs.utimesSync(appPath, fixedTime, fixedTime);
     const first = await checkProjectImportsAndTypes(d);
     assert.equal(first.ok, true);
     const second = await checkProjectImportsAndTypes(d);
-    assert.equal(second, first, 'unchanged files must return the cached result');
+    assert.notEqual(second, first, 'cached verdict must be a clone, not the stored object');
+    assert.deepStrictEqual(second, first, 'unchanged files must return the cached result');
+    fs.writeFileSync(appPath, appBroken, 'utf-8');
+    fs.utimesSync(appPath, fixedTime, fixedTime);
+    const stillCached = await checkProjectImportsAndTypes(d);
+    assert.equal(stillCached.ok, true, 'fingerprint-invisible edit must still serve the cached verdict (proves the cache hit)');
     fs.mkdirSync(path.join(d, 'node_modules', 'fake-pkg'), { recursive: true });
     fs.writeFileSync(path.join(d, 'node_modules', 'fake-pkg', 'package.json'), JSON.stringify({ name: 'fake-pkg', version: '1.0.0' }), 'utf-8');
     const third = await checkProjectImportsAndTypes(d);
-    assert.notEqual(third, first, 'adding a node_modules entry must invalidate the cache even with no lockfile change');
-    assert.equal(third.ok, true);
+    assert.equal(third.ok, false, 'adding a node_modules entry must invalidate the cache even with no lockfile change (re-run sees the type error)');
+    assert.match(JSON.stringify(third.issues), /TS2322/, 're-run verdict must carry the real type error');
   });
 
   // Step 3a (direct): targeted invalidation drops only that dir's entry.
   await check('invalidateProjectCheckCache drops only the named dir entry', async () => {
     clearProjectCheckCache();
+    // Same behavioural proof as the M9 check above (S12-L7 clones make
+    // identity meaningless): both dirs get a fingerprint-invisible
+    // same-size/same-mtime type error after their first verdict; only
+    // the invalidated dir may re-run and see it.
+    const pad = `//${'x'.repeat(1_100_000)}\n`;
+    const appClean = `${pad}import React from "react";\nexport const a: number = 1;\nexport default function App() { return <div>{a}</div>; }\n`;
+    const appBroken = appClean.replace('const a: number', 'const a: string');
+    const fixedTime = new Date(1700000000000);
     const dX = makeSession('bvf-inv-x', {
       'package.json': JSON.stringify({ name: 'bvf-inv-x', dependencies: { react: '^19.0.0' } }),
-      'src/App.tsx': 'import React from "react";\nexport default function App() { return <div/>; }\n',
+      'src/App.tsx': appClean,
     });
     const dY = makeSession('bvf-inv-y', {
       'package.json': JSON.stringify({ name: 'bvf-inv-y', dependencies: { react: '^19.0.0' } }),
-      'src/App.tsx': 'import React from "react";\nexport default function App() { return <div/>; }\n',
+      'src/App.tsx': appClean,
     });
+    for (const d of [dX, dY]) fs.utimesSync(path.join(d, 'src', 'App.tsx'), fixedTime, fixedTime);
     const firstX = await checkProjectImportsAndTypes(dX);
     const firstY = await checkProjectImportsAndTypes(dY);
+    assert.equal(firstX.ok, true);
+    assert.equal(firstY.ok, true);
+    for (const d of [dX, dY]) {
+      fs.writeFileSync(path.join(d, 'src', 'App.tsx'), appBroken, 'utf-8');
+      fs.utimesSync(path.join(d, 'src', 'App.tsx'), fixedTime, fixedTime);
+    }
     invalidateProjectCheckCache(dX);
     const thirdX = await checkProjectImportsAndTypes(dX);
     const thirdY = await checkProjectImportsAndTypes(dY);
-    assert.notEqual(thirdX, firstX, 'invalidated dir must re-run the check');
-    assert.equal(thirdY, firstY, 'other sessions must keep their cached verdict');
+    assert.equal(thirdX.ok, false, 'invalidated dir must re-run the check and see the type error');
+    assert.match(JSON.stringify(thirdX.issues), /TS2322/, 're-run verdict must carry the real type error');
+    assert.notEqual(thirdY, firstY, 'cached verdict must be a clone, not the stored object');
+    assert.deepStrictEqual(thirdY, firstY, 'other sessions must keep their cached verdict');
   });
 
   // Step 3a (direct, H7 half): same-size edit with a pinned mtime keeps

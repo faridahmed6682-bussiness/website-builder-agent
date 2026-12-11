@@ -173,16 +173,23 @@ check('S05 F3: a captured <body> trigger falls through to the fallback instead o
 });
 
 // --- S05 F4: backdrop-click close on the three App-level modals ---
-for (const [name, src] of [
-  ['SettingsModal', SETTINGS],
-  ['FirebaseModal', FIREBASE_MODAL],
-  ['GitHubSyncModal', GITHUB_SYNC],
+// GitHubSyncModal's backdrop goes through handleClose (R2-P2-S25-L10:
+// closing must clear the pasted token), not bare onClose — pin that
+// exact handler so a backdrop click can never bypass the token clear.
+for (const [name, src, backdropHandler] of [
+  ['SettingsModal', SETTINGS, 'onClick={onClose}>'],
+  ['FirebaseModal', FIREBASE_MODAL, 'onClick={onClose}>'],
+  ['GitHubSyncModal', GITHUB_SYNC, 'onClick={handleClose}>'],
 ] as const) {
   check(`S05 F4: ${name} closes on backdrop click`, () => {
-    assertPresent(src, 'onClick={onClose}>', `${name} backdrop click`);
+    assertPresent(src, backdropHandler, `${name} backdrop click`);
     assertPresent(src, 'onClick={(e) => { e.stopPropagation(); }}', `${name} card stops propagation`);
   });
 }
+check('S05 F4: GitHubSyncModal handleClose clears the token before closing', () => {
+  assertPresent(GITHUB_SYNC, "const handleClose = (): void => {\n    setToken('');", 'handleClose clears token');
+  assertPresent(GITHUB_SYNC, 'onClose();\n  };', 'handleClose then closes');
+});
 
 // --- S05 F5: toolbar scroll cue re-checked on resize ---
 check('S05 F5: toolbar scroll cue re-checks on resize / orientation change', () => {

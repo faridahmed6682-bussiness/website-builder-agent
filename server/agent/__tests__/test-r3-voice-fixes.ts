@@ -107,7 +107,11 @@ check('R3-1: App creates the session up-front when none is open (handleSend patt
   assertPresent(ensureSpan, 'sessionId = newSessionId();', 'ensureLiveCallSession mints a fresh id');
   assertPresent(ensureSpan, 'setCurrentSessionId(sessionId);', 'ensureLiveCallSession opens the session in state');
   assertPresent(ensureSpan, 'currentSessionIdRef.current = sessionId;', 'ensureLiveCallSession mirrors the id into the ref');
-  assertPresent(ensureSpan, 'void saveSession({', 'ensureLiveCallSession persists the session at once');
+  // Persistence now goes through saveSessionOrdered (per-session
+  // write serialisation) wrapping the same immediate saveSession.
+  assertPresent(ensureSpan, 'void saveSessionOrdered(createdId, async () => {', 'ensureLiveCallSession persists the session at once (ordered)');
+  assertPresent(ensureSpan, 'await saveSession({', 'ensureLiveCallSession persists the session at once');
+  assertPresent(ensureSpan, 'id: createdId,', 'ensureLiveCallSession persists under the created id');
   assertPresent(ensureSpan, 'return sessionId;', 'ensureLiveCallSession returns the bound id');
   assertOrder(ensureSpan, 'sessionId = newSessionId();', 'return sessionId;', 'ensureLiveCallSession creates before returning');
 });

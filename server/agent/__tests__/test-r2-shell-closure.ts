@@ -276,6 +276,22 @@ interface ApiOut {
   json: Record<string, unknown>;
   text: string;
 }
+// R2-P2-S22-L3: exec routes throttle on BOTH the pairing bucket and
+// the ip bucket (10/min each), so actors sharing one localhost ip
+// exhaust a single budget and the owner's later positive controls
+// 429 before reaching the owner gate. The actors here model distinct
+// browsers, so give each a distinct client ip (trust proxy = 1, the
+// test-r2p2-s22-server-entry pattern); every actor stays under its
+// own 10/min exec budget and the 403/200 gate verdicts are what is
+// actually asserted. The dual throttle itself is pinned by that suite.
+const ACTOR_IP: Record<string, string> = {
+  ['aa'.repeat(16)]: '198.51.100.11', // owner
+  ['bb'.repeat(16)]: '198.51.100.12', // B
+  ['cc'.repeat(16)]: '198.51.100.13', // C
+};
+function actorIp(pairingId: string | null): string {
+  return (pairingId && ACTOR_IP[pairingId]) || '198.51.100.14'; // no-cookie
+}
 async function api(
   route: string,
   pairingId: string | null,
@@ -284,6 +300,7 @@ async function api(
   const headers: Record<string, string> = {
     Authorization: `Bearer ${TOKEN}`,
     'Content-Type': 'application/json',
+    'X-Forwarded-For': actorIp(pairingId),
   };
   if (pairingId) headers.Cookie = `nexus_pair_id=${pairingId}`;
   const res = await fetch(`${base}${route}`, {
@@ -303,7 +320,7 @@ async function apiGet(
   route: string,
   pairingId: string | null,
 ): Promise<ApiOut> {
-  const headers: Record<string, string> = { Authorization: `Bearer ${TOKEN}` };
+  const headers: Record<string, string> = { Authorization: `Bearer ${TOKEN}`, 'X-Forwarded-For': actorIp(pairingId) };
   if (pairingId) headers.Cookie = `nexus_pair_id=${pairingId}`;
   const res = await fetch(`${base}${route}`, { method: 'GET', headers });
   const text = await res.text();

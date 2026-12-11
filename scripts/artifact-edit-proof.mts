@@ -30,7 +30,9 @@ const APP = await fs.readFile(path.join(ROOT, 'src/App.tsx'), 'utf-8');
 // --- 1. Component source checks -------------------------------------------
 // Read-only view is still the default: <pre> present, edit mode off initially.
 assert.ok(COMPONENT.includes("useState(false)"), 'edit mode defaults off');
-assert.ok(COMPONENT.includes('<pre className="p-3 overflow-x-auto text-xs font-mono text-emerald-300 leading-relaxed">'), 'read-only <pre> still present');
+// The <pre> gained a height cap + vertical scroll (R2-P2-S25-L15
+// line-cap work) so a huge artifact cannot stretch the panel.
+assert.ok(COMPONENT.includes('<pre className="p-3 overflow-x-auto text-xs font-mono text-emerald-300 leading-relaxed max-h-[60vh] overflow-y-auto">'), 'read-only <pre> still present');
 // Edit toggle + textarea editor + Save button.
 assert.ok(COMPONENT.includes('handleStartEditingArtifact'), 'Edit toggle handler present');
 assert.ok(COMPONENT.includes('<textarea'), 'textarea editor present');
@@ -40,7 +42,13 @@ assert.ok(COMPONENT.includes('handleSaveArtifact'), 'Save handler present');
 assert.ok(/fetch\(\s*['"`]\/api\/tools\/file-write['"`]/.test(COMPONENT), 'Save calls existing /api/tools/file-write');
 // Preview refresh: previewKey bump + parent sync callback.
 assert.ok(COMPONENT.includes('setPreviewKey((k) => k + 1)'), 'Save bumps previewKey');
-assert.ok(COMPONENT.includes('onArtifactSaved?.(selectedArtifact, editedArtifactContent)'), 'Save notifies parent');
+// R2-P2-S25-L19: the save snapshots path/content/session at start and
+// a completion for a left session/file applies nowhere — the parent
+// is notified with the SNAPSHOT, never whatever is selected by then.
+assert.ok(COMPONENT.includes('const saveArtifactPath = selectedArtifact;'), 'Save snapshots the artifact path');
+assert.ok(COMPONENT.includes('const saveContent = editedArtifactContent;'), 'Save snapshots the edited content');
+assert.ok(COMPONENT.includes('if (selectedArtifactRef.current !== saveArtifactPath || currentSessionIdRef.current !== saveSessionId) return;'), 'stale save completion applies nowhere');
+assert.ok(COMPONENT.includes('onArtifactSaved?.(saveArtifactPath, saveContent)'), 'Save notifies parent');
 // Save status shown to the user — now via the artifactSaveStatus state
 // ('saved'/'error', passed to the artifact panel) rather than the old
 // literal 'Saved — preview refreshed' string (R3 L6: same refactor as

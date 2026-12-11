@@ -310,7 +310,9 @@ async function run(): Promise<void> {
 
   check('server.ts exposes POST /api/auth/local-session and passes googleSub in /api/voice/transcribe', () => {
     assert.ok(serverSrc.includes("app.post('/api/auth/local-session'"));
-    assert.ok(serverSrc.includes("listProviderKeys('groq', owner, { googleSub })"));
+    // R2-P2-S05-M4: descriptors (visibility-filtered, per-key owner
+    // namespace) replaced the plain key list — googleSub still scoped.
+    assert.ok(serverSrc.includes("listProviderKeyDescriptors('groq', owner, { googleSub })"));
   });
 
   console.log(`\nvoice-calling-fixes: ${String(checks - failures.length)}/${String(checks)} checks passed`);

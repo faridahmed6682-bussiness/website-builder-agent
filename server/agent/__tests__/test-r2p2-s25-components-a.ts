@@ -33,7 +33,10 @@ has('GitHubConnectButton.tsx', 'res.ok && !isRecord(data)', 'M3 github');
 has('FirebaseConnectButton.tsx', 'if (!isRecord(data))', 'M3 firebase disconnect');
 // M4 cookie store wake-up
 has('GoogleCookieImport.tsx', 'if (res.ok && !isRecord(json)) throw new Error(SERVER_WAKING_MESSAGE)', 'M4');
-has('GoogleCookieImport.tsx', 'if (s.count > 0) clearInputs()', 'M4 keep input');
+// S08-L6 turned the one-liner into a block (mirror-failure message
+// inside the same branch); pin the exact block so clearInputs stays
+// reachable ONLY on a non-empty import — zero-count keeps the inputs.
+has('GoogleCookieImport.tsx', 'if (s.count > 0) {\n        // R2-P2-S08-L6: clear the chosen file/paste only after a\n        // non-empty import lands — a zero-cookie import keeps the\n        // inputs so the user can retry without re-picking the file.\n        clearInputs();', 'M4 keep input');
 // M5 postLive wake-up
 has('LiveBrowserPanel.tsx', "ct.includes('application/json')", 'M5');
 // M6 MCP server-only allow-list

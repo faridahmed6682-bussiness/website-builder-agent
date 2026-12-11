@@ -204,16 +204,21 @@ await check('M4 firebase status/rules are session-scoped, never repo-root', () =
 await check('H6 analyze-project scopes to the caller session project when given', () => {
   const slice = routeSlice("app.post('/api/tools/analyze-project'", "app.get('/api/github/status'");
   assert.ok(slice.includes('ensureSessionAccess(requestedSessionId, owner)'), 'analyze-project must ownership-check a requested sessionId');
-  assert.ok(slice.includes('getFilesRecursively(analyzeRoot)'), 'analyze-project must walk the scoped root, not process.cwd()');
-  assert.ok(slice.includes('isToolPathReadableByOwner(rel, owner)'), 'analyze-project must keep the ownership filter');
+  // R2-P2 bounded walk replaced getFilesRecursively: the walk is
+  // entry-capped, drops symlinks, and starts at the scoped root.
+  assert.ok(slice.includes('await walk(analyzeRoot)'), 'analyze-project must walk the scoped root, not process.cwd()');
+  assert.ok(slice.includes('ANALYZE_WALK_MAX_ENTRIES'), 'analyze-project walk must stay entry-bounded');
+  assert.ok(!slice.includes('getFilesRecursively(process.cwd())'), 'analyze-project must not walk process.cwd() unbounded');
+  assert.ok(slice.includes('!isToolPathReadableByOwner(canonicalRel, owner)'), 'analyze-project must keep the ownership filter on the canonical path');
 });
 await check('M2 debug-analyze guard still confines through the read-ownership rule', () => {
   const slice = routeSlice("app.post('/api/tools/debug-analyze'", "// --- UltraWorkers");
   assert.ok(slice.includes('!isToolPathReadableByOwner(rel, owner)'), 'debug-analyze must 403 files the caller may not read');
 });
 await check('L1 generated-image filenames are unguessable random UUIDs', () => {
-  assert.ok(nexusToolsText.includes('image-${crypto.randomUUID()}.png'), 'nexusTools must name generated images with crypto.randomUUID()');
-  assert.ok(!nexusToolsText.includes('image-${String(Date.now())}.png'), 'nexusTools must not use a Date.now() image name');
+  // Extension is format-derived now (image-<uuid>.<ext>), still UUID-named.
+  assert.ok(nexusToolsText.includes('image-${crypto.randomUUID()}.${ext}'), 'nexusTools must name generated images with crypto.randomUUID()');
+  assert.ok(!nexusToolsText.includes('image-${String(Date.now())}'), 'nexusTools must not use a Date.now() image name');
   assert.ok(geminiServiceText.includes('img_${crypto.randomUUID()}'), 'geminiService must default image names to crypto.randomUUID()');
   assert.ok(!geminiServiceText.includes('img_${String(Date.now())}'), 'geminiService must not use a Date.now() image name');
 });

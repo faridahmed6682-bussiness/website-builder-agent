@@ -892,9 +892,45 @@ await check('M5-compat no variable-specifier dynamic import outside the two prec
   const agentDir = path.join(REPO_ROOT, 'server', 'agent');
   const files = (await fs.readdir(agentDir)).filter((f) => f.endsWith('.ts'));
   const LITERAL_ARG = /^'[^']*'$|^"[^"]*"$|^`[^`$]*`$/;
+  // Comments are not code: projectTypeCheck.ts documents collecting
+  // "literal dynamic import() / require() specifiers" (S12-L6), and
+  // that comment's empty import() is not a variable-specifier import.
+  // Strip // and /* */ comments with a string/template-aware scan so
+  // a real import() later on a line containing a string with //
+  // (e.g. a URL) is still seen — the check judges code, exactly as
+  // strictly as before.
+  const stripComments = (src: string): string => {
+    let out = '';
+    let i = 0;
+    while (i < src.length) {
+      const c = src[i];
+      const next = src[i + 1] ?? '';
+      if (c === '/' && next === '/') {
+        while (i < src.length && src[i] !== '\n') i += 1;
+      } else if (c === '/' && next === '*') {
+        i += 2;
+        while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) i += 1;
+        i += 2;
+      } else if (c === "'" || c === '"' || c === '`') {
+        const quote = c;
+        out += c;
+        i += 1;
+        while (i < src.length && src[i] !== quote) {
+          if (src[i] === '\\') { out += src.slice(i, i + 2); i += 2; continue; }
+          out += src[i];
+          i += 1;
+        }
+        if (i < src.length) { out += src[i]; i += 1; }
+      } else {
+        out += c;
+        i += 1;
+      }
+    }
+    return out;
+  };
   const offenders: string[] = [];
   for (const file of files) {
-    const src = await fs.readFile(path.join(agentDir, file), 'utf-8');
+    const src = stripComments(await fs.readFile(path.join(agentDir, file), 'utf-8'));
     for (const m of src.matchAll(/import\(\s*([^)]*?)\s*\)/g)) {
       const arg = m[1].trim();
       if (LITERAL_ARG.test(arg)) continue;

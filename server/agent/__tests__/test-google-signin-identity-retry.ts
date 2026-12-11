@@ -398,8 +398,10 @@ async function main(): Promise<void> {
       assert.ok(routeAt !== -1, 'sign-in route must exist');
       const routeText = serverText.slice(routeAt, routeAt + 8000); // R2-P2-S06-M4 hydrate/revocation checks lengthened the route
       const verifyAt = routeText.indexOf('verifyFirebaseIdToken(idToken)');
-      const mintAt = routeText.indexOf('setPairingIdCookie(req, res)');
-      assert.ok(verifyAt !== -1 && mintAt !== -1, 'route must verify and mint');
+      // R2-P2-S07-M2: the mint forces a fresh id when the presented
+      // pairing was revoked — pin that exact call, not the old bare one.
+      const mintAt = routeText.indexOf('if (!pairingId) pairingId = setPairingIdCookie(req, res, { forceNew: presentedRevoked });');
+      assert.ok(verifyAt !== -1 && mintAt !== -1, 'route must verify and mint (forceNew when the presented pairing was revoked)');
       assert.ok(verifyAt < mintAt, 'verification must precede the pairing-cookie mint so a failed sign-in leaves no fresh pairing id');
       assert.ok(routeText.includes('storeFirebaseIdentity(pairingId, profile)'), 'verified profile must be stored under the minted pairing');
     });

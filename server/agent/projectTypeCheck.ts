@@ -721,7 +721,7 @@ function parseExportsAndImports(relPosix: string, code: string): { exports: Expo
     }
   }
 
-  // R2-P2-S12-L6: literal dynamic import() / require() specifiers were
+  // R2-P2-S12-L6: literal dynamic-import / require specifiers were
   // invisible to the import loop (only static declarations were
   // collected), so `import('./missing')` in a JS file passed. Collect
   // them as existence-only entries (no default/named bindings to check).

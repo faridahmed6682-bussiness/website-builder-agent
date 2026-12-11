@@ -203,18 +203,27 @@ try {
     });
     const first = await checkProjectImportsAndTypes(dir);
     assert.equal(first.ok, true);
+    const firstSnapshot = structuredClone(first);
+    // R2-P2-S12-L7: cached results are handed out as copies, never by
+    // reference — identity no longer proves the cache, so pin the new
+    // contract: equal verdict, distinct object, and mutating the
+    // first result cannot corrupt the cached verdict.
+    first.issues.push({ file: 'x', code: 'FAKE', message: 'fake', category: 'type-error' });
     const second = await checkProjectImportsAndTypes(dir);
-    assert.equal(second, first, 'second call with unchanged files must return the cached result');
+    assert.notEqual(second, first, 'cached result must be a copy, not the same object');
+    assert.deepEqual(second, firstSnapshot, 'second call with unchanged files must return the cached verdict, uncorrupted by caller mutation');
     const lintThenCompile = await executeServerTool('lint_applet', {}, undefined, { sessionId: 'cache-proj' }) as Record<string, unknown>;
     assert.equal(lintThenCompile.success, true);
-    // Edit a file (with a bumped mtime so the fingerprint changes) — the cache must miss.
+    // Edit a file to a verdict-changing state (missing import, bumped
+    // mtime) — the cache must miss and recompute, not replay ok:true.
     const appPath = path.join(dir, 'src', 'App.tsx');
-    fs.writeFileSync(appPath, 'import React from "react";\nexport default function App() { return <div>edited</div>; }\n', 'utf-8');
+    fs.writeFileSync(appPath, 'import React from "react";\nimport Missing from "./missing-cache-probe";\nexport default function App() { return <div>{String(Missing)}</div>; }\n', 'utf-8');
     const later = new Date(Date.now() + 5000);
     fs.utimesSync(appPath, later, later);
     const third = await checkProjectImportsAndTypes(dir);
     assert.notEqual(third, first, 'edited files must invalidate the cache');
-    assert.equal(third.ok, true);
+    assert.equal(third.ok, false, 'edited files must be rechecked: the new missing import fails');
+    assert.ok(third.issues.some((i) => i.message.includes('missing-cache-probe')), `recheck must name the missing import, got: ${JSON.stringify(third.issues)}`);
   });
 
   // 9. M6: installs skip when everything is already installed.
@@ -564,12 +573,17 @@ try {
     });
     const first = await checkProjectImportsAndTypes(dir);
     assert.equal(first.ok, true);
+    const firstSnapshot = structuredClone(first);
+    // R2-P2-S12-L7 copy contract (see the cache-shares check above).
+    first.issues.push({ file: 'x', code: 'FAKE', message: 'fake', category: 'type-error' });
     const second = await checkProjectImportsAndTypes(dir);
-    assert.equal(second, first, 'unchanged files must return the cached result');
+    assert.notEqual(second, first, 'cached result must be a copy, not the same object');
+    assert.deepEqual(second, firstSnapshot, 'unchanged files must return the cached verdict, uncorrupted by caller mutation');
     const later = new Date(Date.now() + 5000);
     fs.utimesSync(path.join(dir, 'package-lock.json'), later, later);
     const third = await checkProjectImportsAndTypes(dir);
     assert.notEqual(third, first, 'a lockfile change must invalidate the cache');
+    assert.deepEqual(third, firstSnapshot, 'recheck after a lockfile-only change returns the same verdict for the same files');
     assert.equal(third.ok, true);
   });
 

@@ -2036,7 +2036,15 @@ function labelForModel(id: string): string {
 }
 
 function isVisionCapableFreeModel(id: string, provider: string): boolean {
-  if (provider === 'gemini' && /^gemini-/i.test(id)) return true;
+  // A gemini-* generative model is multimodal by family, whatever
+  // provider label the catalog entry carries (a test seed, or a
+  // third-party catalog listing it under another provider): keying
+  // capability off the label alone rejected gemini-3.8-flash as a
+  // vision preference whenever providerOf did not say 'gemini'.
+  // Media/non-generative gemini ids (tts/live/image/embedding) are
+  // already excluded by isSelectableFreeModel before this runs.
+  if (/^gemini-/i.test(id)) return true;
+  if (provider === 'gemini' && /^gemma-4/i.test(id)) return true;
   return /(vl|omni|vision|multimodal|gemma-4)/i.test(id);
 }
 

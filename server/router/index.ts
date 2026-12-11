@@ -166,6 +166,40 @@ function resolveAutoModel(auto: string): string {
   }
 }
 
+/**
+ * Ordered candidates for an `auto:` profile, head = resolveAutoModel.
+ * The profile is a cross-provider blend (llmClient CHEAP_SEED comment),
+ * but resolveAutoModel alone is Gemini-biased: on a cold catalog it
+ * returns a Gemini id, so a Groq-only or OpenRouter-only key pool got
+ * NO_LIVE_MODEL from every caller-constrained cheap/smart chain
+ * (S03-M1 removed the cold-boot padding that used to rescue this).
+ * The caller-chain builder walks this list and takes the first
+ * candidate that passes the same gates (keyed provider, live,
+ * generative, not excluded) — identical to the old single resolution
+ * whenever that head is usable.
+ */
+function autoModelCandidates(auto: string): string[] {
+  const head = resolveAutoModel(auto);
+  switch (auto) {
+    case 'auto:smart':
+    case 'auto:reliable':
+      return [head, 'gemini-4-hydrogen', 'openai/gpt-oss-120b', 'google/gemma-4-31b-it:free'];
+    case 'auto:fast':
+    case 'auto:cheap':
+      return [
+        head,
+        'gemini-3.5-flash-lite',
+        'gemini-3.1-flash-lite',
+        'openai/gpt-oss-20b',
+        'google/gemma-4-31b-it:free',
+        'google/gemma-4-26b-a4b-it:free',
+      ];
+    case 'auto:balanced':
+    default:
+      return [head, 'gemini-3.8-flash', 'openai/gpt-oss-120b', 'google/gemma-4-31b-it:free'];
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Usage tracking (dashboard Usage tab)
 // ---------------------------------------------------------------------------
@@ -894,13 +928,23 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
   if (callerChain.length) {
     const catalogKnown = listCatalogIds().length > 0;
     for (const entry of callerChain) {
-      const resolved = entry.startsWith('auto:') ? resolveAutoModel(entry) : entry;
-      if (seenModels.has(resolved) || isModelExcluded(resolved) || isNonGenerativeModel(resolved)) continue;
-      if (catalogKnown && !isModelLive(resolved)) continue;
-      const entryProvider = providerOfModel(resolved);
-      if (entryProvider === 'freellmapi' || !keyedProviders.has(entryProvider)) continue;
-      seenModels.add(resolved);
-      ordered.push(resolved);
+      // An `auto:` entry resolves to the first usable candidate of its
+      // profile (see autoModelCandidates) — a Groq-only pool must not
+      // die on a Gemini-biased single resolution. Explicit entries
+      // stay single-candidate: the constraint is the point (S03-M1).
+      const candidates = entry.startsWith('auto:') ? autoModelCandidates(entry) : [entry];
+      // Head already in the chain: the profile is represented — do not
+      // pad the chain with the next candidate (pre-fix behaviour).
+      if (candidates[0] !== undefined && seenModels.has(candidates[0])) continue;
+      for (const resolved of candidates) {
+        if (seenModels.has(resolved) || isModelExcluded(resolved) || isNonGenerativeModel(resolved)) continue;
+        if (catalogKnown && !isModelLive(resolved)) continue;
+        const entryProvider = providerOfModel(resolved);
+        if (entryProvider === 'freellmapi' || !keyedProviders.has(entryProvider)) continue;
+        seenModels.add(resolved);
+        ordered.push(resolved);
+        break;
+      }
     }
   } else {
     pushChain(getChainForTask(task, 'gemini', 12));

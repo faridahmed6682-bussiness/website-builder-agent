@@ -271,7 +271,9 @@ const strictFor = (files: string[], bodies: Record<string, string>): string => f
   check('Gap-C (§5 step 5): per-parallel-coder-spawn [memory] lines are emitted', () => {
     const spawnLines = logLines.filter((l) => l.includes('[memory] parallel-build'));
     assert.ok(
-      spawnLines.some((l) => /\[memory\] parallel-build session=session_de30 spawning 2 coders:/.test(l)),
+      // S02 wave spawn line: "spawning N coders in memory-capped
+      // waves, <titles> heapLimit=<n>MB heapUsed=<n>% rss=…".
+      spawnLines.some((l) => /\[memory\] parallel-build session=session_de30 spawning 2 coders in memory-capped waves, Scaffold & Core Types \| Shop Components heapLimit=\d+MB heapUsed=\d+%/.test(l)),
       `pre-spawn summary line missing, got: ${JSON.stringify(spawnLines)}`,
     );
     assert.ok(

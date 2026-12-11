@@ -13,7 +13,7 @@
 //     or 2nd), resets on a different batch, and never fires on empty batches.
 //  6. describeLoopStopReason + loopDetectedNote name the reason and the
 //     repeated tools.
-//  7. countExactOccurrences counts non-overlapping matches (0 / 1 / 2+).
+//  7. countExactOccurrences counts overlapping matches (R2-P2-S13-L3).
 //  8. replace_file_content refuses an ambiguous target (2+ matches) instead
 //     of silently replacing the first one, and accepts it with
 //     AllowMultiple: true or a unique target (Qwen/Aider exactly-once rule).
@@ -154,10 +154,13 @@ ok('describeLoopStopReason + loopDetectedNote name the reason and tools', () => 
 });
 
 // 7. countExactOccurrences.
-ok('countExactOccurrences counts non-overlapping matches', () => {
+ok('countExactOccurrences counts overlapping matches', () => {
   assert.equal(countExactOccurrences('aXbXc', 'X'), 2);
-  assert.equal(countExactOccurrences('aaa', 'aa'), 1, 'non-overlapping: aaa holds one aa');
+  // R2-P2-S13-L3: overlapping matches count, so the exactly-once
+  // replace guard refuses 'aa' in 'aaa' as ambiguous (2 places).
+  assert.equal(countExactOccurrences('aaa', 'aa'), 2, 'overlapping: aaa holds two aa');
   assert.equal(countExactOccurrences('hello', 'z'), 0);
+  assert.equal(countExactOccurrences('aaa', ''), 0, 'empty needle is 0, never a hang');
 });
 
 // 8 + 9. Live replace tools on temp files (executeServerTool, no network).

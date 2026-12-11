@@ -225,8 +225,11 @@ async function main(): Promise<void> {
       const found = listed.find((r) => r.sessionId === 'session_resume_a');
       assert.ok(found, 'the saved checkpoint must be listed as interrupted');
       assert.equal(found.ownerKey, PAIRING_A);
-      assert.equal('googleSub' in (found as unknown as Record<string, unknown>), false);
-      assert.equal(JSON.stringify(found).includes('googleSub'), false, 'no uid is invented by the checkpoint writer — only the turn start stamps one');
+      // S01 validateRecord materialises the typed field as undefined
+      // when absent — the invariant is "no uid value", not key absence
+      // (checkpointedGoogleSub reads only a non-empty string).
+      assert.equal(found.googleSub, undefined, 'no uid value is invented by the checkpoint writer — only the turn start stamps one');
+      assert.equal(JSON.stringify(found).includes('googleSub'), false, 'no uid is persisted for an unstamped checkpoint');
     });
 
     await check('source: resume passes the checkpointed verified uid (googleSub) and identity resolves before any turn work', async () => {

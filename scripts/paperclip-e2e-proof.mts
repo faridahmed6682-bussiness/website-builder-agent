@@ -26,7 +26,8 @@ import { fileURLToPath } from 'node:url';
 import { asRecord, asRecordArray, asString, asStringArray, asNumber, asBoolean, isRecord, parseJsonObject } from './proof-helpers.ts';
 
 const WORKTREE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const TEST_TOKEN = 'e2e-paperclip-test-token'; // test-only, fake — never a real secret
+// >= 32 chars: the server now refuses a shorter SERVER_AUTH_TOKEN at boot.
+const TEST_TOKEN = 'e2e-paperclip-test-token-0123456789'; // test-only, fake — never a real secret
 // R2-P2-S29-L3: pick a free port (preferred first, then the next
 // free one) instead of hard-coding — a leftover dev server / stale
 // Chromium on the fixed port made the proof fail or, worse for CDP,
@@ -575,11 +576,15 @@ try {
   console.log('[e2e] (c) Usage tab shows Per-agent tokens + planner/parallel-coder/coder + per-turn history');
 
   // Jobs tab: list, then click the finished job -> detail view.
+  await waitFor(`[...document.querySelectorAll('button')].some(b => b.textContent.trim() === 'Jobs') ? 'jobs-tab' : null`, 'Jobs tab button');
   await evalJs(`[...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Jobs').click(); 'ok'`);
   await sleep(2000);
   const jobsText = asString(await evalJs(`document.body.innerText`));
   assert.ok(jobsText.includes('Build a three-page bakery'), 'Jobs tab must list the finished job');
-  await evalJs(`[...document.querySelectorAll('[role="button"]')].find(el => el.textContent.includes('Build a three-page bakery')).click(); 'ok'`);
+  // The job row is a real <button aria-label="Open job: <prompt>">
+  // now (a11y fix), not a div[role="button"] wrapping the prompt.
+  await waitFor(`[...document.querySelectorAll('button[aria-label^="Open job:"]')].some(el => el.textContent.includes('Build a three-page bakery')) ? 'job-row' : null`, 'finished job row button');
+  await evalJs(`[...document.querySelectorAll('button[aria-label^="Open job:"]')].find(el => el.textContent.includes('Build a three-page bakery')).click(); 'ok'`);
   await sleep(1000);
   const detailText = asString(await evalJs(`document.body.innerText`));
   for (const s of ['Timeline', 'Queued', 'Started', 'Finished', 'Duration', 'Files changed (4)', 'projects/e2e-paperclip-job/index.html', 'Tokens by agent', 'Total', 'Open chat', 'Open project']) {

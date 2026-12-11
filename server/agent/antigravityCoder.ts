@@ -392,14 +392,18 @@ export function antigravityCoderFn(deps: AntigravityCoderDeps = {}): CoderFn {
           const errMsg = err instanceof Error ? err.message : String(err);
           const status = extractAntigravityErrorStatus(err, errMsg);
           lastErrorMessage = errMsg;
-          // R2-P2-S20-M3: only key-shaped failures (401/403/429,
-          // incl. permanent-invalid-key which extracts as 401) justify
-          // trying the next key. A task-level failure (agent failed,
-          // requires_action, timeout, snapshot error) fails identically
-          // on every key — retrying burned the whole pool (one
-          // >=10-min task + budget per key) and recorded a failure
-          // against every healthy key. Rethrow those immediately.
-          const keyShaped = status === 401 || status === 403 || status === 429;
+          // R2-P2-S20-M3: only key-shaped failures (401/403/429, or a
+          // permanent-invalid-key error — which can also arrive as a
+          // 400 ACCOUNT_STATE_INVALID / API_KEY_INVALID, not only as
+          // 401) justify trying the next key. A task-level failure
+          // (agent failed, requires_action, timeout, snapshot error)
+          // fails identically on every key — retrying burned the
+          // whole pool (one >=10-min task + budget per key) and
+          // recorded a failure against every healthy key. Rethrow
+          // those immediately.
+          const keyShaped =
+            status === 401 || status === 403 || status === 429 ||
+            isPermanentInvalidKeyError(status, errMsg);
           if (!keyShaped) {
             throw new Error(`Antigravity coder failed: ${errMsg}`);
           }

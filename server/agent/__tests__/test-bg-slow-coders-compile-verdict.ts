@@ -326,8 +326,17 @@ await check('1b. slow parallel coders write all 19 files (live: 19/19)', async (
   const summary = failDrive.toolResult.parallelBuild as Record<string, unknown> | undefined;
   assert.ok(summary && summary.ran === true, 'parallel build must have run');
   const written = summary.writtenFiles as string[];
-  assert.strictEqual(written.length, LIVE_FILES_WRITTEN, `must write 19 files, got ${String(written.length)}`);
-  for (const f of ALL_FILES) {
+  // 19 plan files + src/vite-env.d.ts, which the scaffold guarantee
+  // now creates from the template (R2-P2-S13-L14) when it completes
+  // the dropped bare scaffold names. Exact set, no duplicates.
+  const writtenRel = written.map((f) => f.replace(/^projects\/sess_bg_e_fail\//, ''));
+  assert.strictEqual(written.length, LIVE_FILES_WRITTEN + 1, `must write 19 plan files + scaffold vite-env.d.ts, got ${String(written.length)}: ${JSON.stringify(written)}`);
+  assert.deepStrictEqual(
+    [...writtenRel].sort(),
+    [...ALL_FILES, 'src/vite-env.d.ts'].sort(),
+    'written set must be exactly the 19 plan files plus the scaffold template file',
+  );
+  for (const f of [...ALL_FILES, 'src/vite-env.d.ts']) {
     const onDisk = await fs.readFile(path.join(tmpDir, 'projects', 'sess_bg_e_fail', f), 'utf-8').catch(() => null);
     assert.ok(onDisk !== null, `file must exist on disk: ${f}`);
   }

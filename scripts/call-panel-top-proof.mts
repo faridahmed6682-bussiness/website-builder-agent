@@ -41,8 +41,10 @@ const coder = read('src/components/GoogleAIStudioCoderView.tsx');
 // (a) bar pinned at top, centred, viewport-capped.
 check(
   'active call bar is fixed top-16, centred, viewport-capped',
+  // z-[120] (R2-P2-S26-L12): the call bar sits above modals (z-[110]),
+  // not under them as the old z-50 did.
   voiceCall.includes(
-    'fixed top-16 left-1/2 -translate-x-1/2 w-[min(22rem,calc(100vw-16px))] z-50',
+    'fixed top-16 left-1/2 -translate-x-1/2 w-[min(22rem,calc(100vw-16px))] z-[120]',
   ),
 );
 // (b) old bottom-anchored position gone from the active bar.

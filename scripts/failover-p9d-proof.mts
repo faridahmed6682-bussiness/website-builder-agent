@@ -11,7 +11,8 @@
 //  (c) Boundary: the same project at 499 combined uses still serves
 //      via the first key; at 500 it is skipped.
 //  (d) An unlabeled key at 500 is skipped on its own (its own unit),
-//      and with no selectable key the route throws NO_PROVIDER_KEYS.
+//      and with no selectable key (keys exist, all over budget) the
+//      route throws KEYS_UNSELECTABLE (R2-P2-S23-L2), not NO_PROVIDER_KEYS.
 import assert from 'node:assert';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -111,8 +112,8 @@ globalThis.fetch = (input: string | URL | Request, init?: RequestInit): Promise<
   return Promise.reject(new Error('Unexpected fetch: ' + url));
 };
 
-const { listRouterKeys, addRouterKey, NO_PROVIDER_KEYS_CODE } = await import('../server/router/keys.ts');
-const { routeChatCompletion } = await import('../server/router/index.ts');
+const { listRouterKeys, addRouterKey } = await import('../server/router/keys.ts');
+const { routeChatCompletion, KEYS_UNSELECTABLE_CODE } = await import('../server/router/index.ts');
 const {
   resetKeyStateCacheForTests, keyFingerprint, pacificDayString,
 } = await import('../server/agent/keyState.ts');
@@ -234,7 +235,7 @@ try {
   });
   await setUsesToday('gemini', KEY_E, 500);
   await setUsesToday('gemini', KEY_C, 500, 'proj-other');
-  await ok('no selectable key: the route throws NO_PROVIDER_KEYS', async () => {
+  await ok('no selectable key: the route throws KEYS_UNSELECTABLE (keys exist, all over budget)', async () => {
     assert.deepEqual((await listRouterKeys('gemini', { ownerKey: 'legacy' })).map((k) => k.key), [], 'no key must be selectable');
     let thrown: unknown = null;
     try {
@@ -246,7 +247,7 @@ try {
       });
     } catch (err) { thrown = err; }
     assert.ok(thrown, 'expected routeChatCompletion to throw');
-    assert.equal((thrown as { code?: string }).code, NO_PROVIDER_KEYS_CODE);
+    assert.equal((thrown as { code?: string }).code, KEYS_UNSELECTABLE_CODE);
   });
 } catch (err) {
   console.error('\nFAILOVER P9D PROOF: FAILED:', err);

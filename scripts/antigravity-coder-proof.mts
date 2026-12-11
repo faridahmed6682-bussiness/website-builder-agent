@@ -25,6 +25,15 @@ import type {
   StartAntigravityTaskOptions,
 } from '../server/agent/antigravity.ts';
 
+// The server installs an uncaughtException handler that logs via
+// console.error and exits 1 — but this proof later captures
+// console.error for check (e), which would swallow the failure
+// message entirely (silent exit 1). Register first (before importing
+// server.ts) so a failure is always visible on stderr.
+process.on('uncaughtException', (err: unknown) => {
+  process.stderr.write(`antigravity-coder-proof FAILED: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}\n`);
+});
+
 // Temp files live under ~/.tmp, never /tmp.
 const HOME_TMP = path.join(homedir(), '.tmp');
 await mkdir(HOME_TMP, { recursive: true });
@@ -141,7 +150,16 @@ assert.ok(taskCalls[0].opts.prompt.includes('build the shop page'), 'user prompt
 assert.ok(taskCalls[0].opts.prompt.includes('background Coder worker'), 'system prompt forwarded');
 assert.ok(!taskCalls[0].opts.prompt.includes(FAKE_KEY_A), 'prompt never contains the key');
 assert.strictEqual(taskCalls[0].opts.budgetTokens, DEFAULT_BUDGET_TOKENS, 'budget guard passed through');
-assert.strictEqual(taskCalls[0].opts.timeoutMs, DEFAULT_TIMEOUT_MS, '90s caller cap floored at the 10-min default');
+// R2-P2 one-deadline budget: startTask gets the REMAINING slice of
+// the floored 10-min total (deadlineAt - now), so it is just under
+// DEFAULT_TIMEOUT_MS — never the 90s caller cap, never over budget.
+assert.ok(
+  typeof taskCalls[0].opts.timeoutMs === 'number'
+    && taskCalls[0].opts.timeoutMs > 90000
+    && taskCalls[0].opts.timeoutMs <= DEFAULT_TIMEOUT_MS
+    && taskCalls[0].opts.timeoutMs > DEFAULT_TIMEOUT_MS - 60000,
+  `90s caller cap floored at the 10-min default (remaining slice), got ${String(taskCalls[0].opts.timeoutMs)}`,
+);
 
 // The pinned key is leased first, under the run holder, then released.
 assert.deepStrictEqual(leaseCalls[0], { apiKey: FAKE_KEY_A, holder: 'parallel-build:test-session' }, 'pinned key leased first');

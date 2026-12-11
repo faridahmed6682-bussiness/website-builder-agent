@@ -198,8 +198,8 @@ globalThis.fetch = stubFetch;
 
 const { refreshCatalog, getChainForTask, nextAfterFailure, isModelExcluded, nextMidnightPacificMs } =
   await import('../server/agent/modelChain.ts');
-const { routeChatCompletion } = await import('../server/router/index.ts');
-const { recordRouterKeyFailure, listRouterKeys, routerKeyStatus, hasAnyRouterKey, addRouterKey, removeRouterKey, NO_PROVIDER_KEYS_CODE } =
+const { routeChatCompletion, KEYS_UNSELECTABLE_CODE } = await import('../server/router/index.ts');
+const { recordRouterKeyFailure, listRouterKeys, routerKeyStatus, hasAnyRouterKey, addRouterKey, removeRouterKey } =
   await import('../server/router/keys.ts');
 const { parseJsonSafe, SERVER_WAKING_MESSAGE } =
   await import('../src/components/SecretsModal.tsx');
@@ -596,8 +596,10 @@ const KS_ORCH = 'AIzaFAKEKEYSTATEORCH';
     assert.equal(selectBestKey(restartKeys).key, null, 'orchestrator must still skip it after rehydrate from disk');
   });
   // 23. Phase 4 gate fix: an all-disabled pool fails the no-key gate and
-  // routeChatCompletion throws the honest NO_PROVIDER_KEYS error (not the
-  // misleading "no live model" fallthrough); re-enabling one key passes
+  // routeChatCompletion throws the honest KEYS_UNSELECTABLE error
+  // (R2-P2-S23-L2: keys exist but none is selectable — NO_PROVIDER_KEYS
+  // is only for a truly empty pool; not the misleading "no live model"
+  // fallthrough); re-enabling one key passes
   // the gate again. (AIzaFAKEKEYONE is over budget from test 22, so the
   // re-enable control uses AIzaFAKEKEYTWO, which is under budget.)
   await disableKey('gemini', 'AIzaFAKEKEYONE', 'gate test disable');
@@ -613,10 +615,10 @@ const KS_ORCH = 'AIzaFAKEKEYSTATEORCH';
   } catch (e) { gateErr = e; }
   const hasCode = (e: unknown): e is { code: unknown } =>
     typeof e === 'object' && e !== null && 'code' in e;
-  ok('gate: all-disabled pool throws NO_PROVIDER_KEYS from routeChatCompletion', () => {
+  ok('gate: all-disabled pool throws KEYS_UNSELECTABLE from routeChatCompletion', () => {
     assert.ok(gateErr, 'expected routeChatCompletion to throw');
     assert.ok(hasCode(gateErr), 'expected the thrown error to carry a code');
-    assert.equal(gateErr.code, NO_PROVIDER_KEYS_CODE, `expected code ${NO_PROVIDER_KEYS_CODE}, got ${String(gateErr.code)}`);
+    assert.equal(gateErr.code, KEYS_UNSELECTABLE_CODE, `expected code ${KEYS_UNSELECTABLE_CODE}, got ${String(gateErr.code)}`);
   });
   await enableKey('gemini', 'AIzaFAKEKEYTWO');
   const gateOneLive = await hasAnyRouterKey();

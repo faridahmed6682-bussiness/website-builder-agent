@@ -118,7 +118,12 @@ pin(CALL.includes('z-[120]') && CALL.includes('aria-live="polite"'), 'L12 call b
 pin(!CALL.includes("disabled={callState !== 'listening'"), 'L12 mute available while connecting');
 
 const TTS = read('components/voiceTtsPlayer.ts');
-pin(TTS.includes('rawRate < 8000') && TTS.includes('samples.length === 0'), 'L8 sample-rate + empty-audio validation');
+// S18-L6 replaced the rawRate check with validTtsSampleRate (also
+// rejects >48000 / non-number / NaN, falling back to 24000) and the
+// fetch path must route the server rate through it.
+pin(TTS.includes('return typeof rate === \'number\' && rate >= 8000 && rate <= 48000 ? rate : 24000;')
+  && TTS.includes('validTtsSampleRate(isRecord(data) ? data.sampleRateHz : undefined)')
+  && TTS.includes('samples.length === 0'), 'L8 sample-rate + empty-audio validation');
 
 pin(VOICE.includes('KEEPS the transcript'), 'M5 SR stop-tap keeps transcript, only transcribing tap cancels');
 pin(DRAWER.includes('!cloudDeleted && googleAuth.user'), 'M6 no cloud-delete warning when signed out');
