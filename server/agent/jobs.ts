@@ -17,6 +17,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import { newSessionId, ownerMatches } from './sessionOwnership.ts';
 import { isPairingRevoked } from './pairingRegistry.ts';
+import { TURN_ALREADY_RUNNING_ERROR_PREFIX } from './turnState.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const JOBS_FILE = path.join(DATA_DIR, 'jobs.json');
@@ -481,14 +482,28 @@ export function startJobWorker(runTurn: JobRunner): void {
   void pump();
 }
 
+/** R2-P3-S01-M3: how long the pump waits before retrying a job whose
+ * session was busy, when no other session's job can run meanwhile. */
+export const JOB_SESSION_BUSY_RETRY_MS = 1000;
+
 async function pump(): Promise<void> {
   if (workerRunning || !runner) return;
   workerRunning = true;
+  // Sessions whose turn start just refused as already-running: their
+  // queued jobs wait (re-queued, not failed) while other sessions'
+  // jobs run; when only busy-session jobs remain, wait and retry.
+  const busySessions = new Set<string>();
   try {
     await loadJobs();
     while (jobs.some((j) => j.status === 'queued')) {
-      const job = jobs.find((j) => j.status === 'queued');
-      if (!job) break;
+      const job = jobs.find((j) => j.status === 'queued' && !busySessions.has(j.sessionId));
+      if (!job) {
+        // Only session-busy jobs are queued: wait for the running
+        // turn(s) to settle, then retry them.
+        await new Promise((resolve) => { setTimeout(resolve, JOB_SESSION_BUSY_RETRY_MS); });
+        busySessions.clear();
+        continue;
+      }
       // R2-P1-S07-H1: never start a queued job whose pairing was
       // revoked after it was queued (revoke between queue and pump,
       // or a restart that re-queued before the revoke landed). The
@@ -506,6 +521,7 @@ async function pump(): Promise<void> {
       // saveJobs throws on failure now; inside the pump a failed persist
       // must be logged, not fatal — the job itself still runs.
       await saveJobs().catch((e: unknown) => { console.error('[jobs] Failed to persist job state:', e); });
+      let requeuedSessionBusy = false;
       try {
         const result = await runner(job);
         if (job.cancelRequested) {
@@ -528,7 +544,6 @@ async function pump(): Promise<void> {
           job.tokenUsage = result.tokenUsage;
         }
       } catch (err: unknown) {
-        job.status = 'failed';
         // Typed message: an Error's message (or its String() form when
         // the message is empty), a thrown string/number/boolean as-is,
         // 'Job failed' for anything else (a thrown object stringifies
@@ -540,11 +555,28 @@ async function pump(): Promise<void> {
           return 'Job failed';
         };
         const message = thrownMessage(err);
-        job.error = job.cancelRequested
-          ? 'Cancelled by the user.'
-          : message.slice(0, 500);
+        // R2-P3-S01-M3: the turn never started because another turn
+        // holds this session (e.g. a hung job turn past its safety
+        // timeout, or a live chat turn). That is not this job's
+        // failure — re-queue it and let other sessions' jobs run; it
+        // retries once the session frees up. A cancelled job still
+        // fails as cancelled.
+        if (!job.cancelRequested && message.startsWith(TURN_ALREADY_RUNNING_ERROR_PREFIX)) {
+          requeuedSessionBusy = true;
+          busySessions.add(job.sessionId);
+          job.status = 'queued';
+          job.startedAt = undefined;
+          job.finishedAt = undefined;
+          job.error = undefined;
+          job.note = 'Waiting for the current turn in this session to finish — re-queued.';
+        } else {
+          job.status = 'failed';
+          job.error = job.cancelRequested
+            ? 'Cancelled by the user.'
+            : message.slice(0, 500);
+        }
       }
-      job.finishedAt = Date.now();
+      if (!requeuedSessionBusy) job.finishedAt = Date.now();
       await saveJobs().catch((e: unknown) => { console.error('[jobs] Failed to persist job state:', e); });
     }
   } finally {

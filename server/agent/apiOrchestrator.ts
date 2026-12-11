@@ -81,6 +81,7 @@ import {
   recordTurnFailedApi,
   recordTurnFailedFile,
   clearPendingQuestionFromTurn,
+  capPersistedToolCallArguments,
   type ActiveTurn,
   type FailedApiAttempt,
   type PersistedTurnRecord,
@@ -346,6 +347,22 @@ export function setSharedProviderUsesForTests(provider: string, usesToday: numbe
 // ---------------------------------------------------------------------------
 const cancelledTurns = new Set<string>();
 const cancelledTurnIds = new Set<string>();
+// R2-P3-S01-H1: monotonic sequence per session-cancel assertion. A
+// boolean snapshot cannot tell a stale session flag from the same flag
+// re-asserted (Stop pressed again) during identity resolution; the
+// sequence can — clearStaleTurnCancellation only clears the exact
+// assertion that predated entry.
+const sessionCancelSeq = new Map<string, number>();
+let sessionCancelCounter = 0;
+
+function markSessionCancelled(sessionId: string): void {
+  // Refresh insertion order so a re-asserted flag is never the cap's
+  // eviction victim in the same call.
+  cancelledTurns.delete(sessionId);
+  addCappedFlag(cancelledTurns, sessionId, (evicted) => sessionCancelSeq.delete(evicted));
+  sessionCancelCounter += 1;
+  sessionCancelSeq.set(sessionId, sessionCancelCounter);
+}
 
 /** R2 MEMORY F6 (second half): the flags are cleared at turn end, but a
  * session cancelled and never re-run — or a flood of distinct ids via
@@ -354,12 +371,13 @@ const cancelledTurnIds = new Set<string>();
  * is stale — turns clear their flag at start and end). */
 export const CANCELLED_TURNS_MAX_ENTRIES = 500;
 
-function addCappedFlag(set: Set<string>, key: string): void {
+function addCappedFlag(set: Set<string>, key: string, onEvict?: (evicted: string) => void): void {
   set.add(key);
   while (set.size > CANCELLED_TURNS_MAX_ENTRIES) {
     const oldest = set.values().next().value;
     if (oldest === undefined) break;
     set.delete(oldest);
+    onEvict?.(oldest);
   }
 }
 
@@ -376,12 +394,12 @@ export function cancelTurn(sessionId: string, turnId?: string): void {
     const detached = sessionId ? detachedTurnJobsBySession.get(sessionId) : undefined;
     const detachedMismatch = !!detached && detached.status === 'running' && detached.turnId !== turnId;
     if ((!active || active.record.turnId === turnId) && !detachedMismatch) {
-      if (sessionId) addCappedFlag(cancelledTurns, sessionId);
+      if (sessionId) markSessionCancelled(sessionId);
       cancelPendingQuestions(sessionId);
     }
     return;
   }
-  if (sessionId) addCappedFlag(cancelledTurns, sessionId);
+  if (sessionId) markSessionCancelled(sessionId);
   if (active) addCappedFlag(cancelledTurnIds, active.record.turnId);
   // A20-M20: wake a turn parked on ask_question (scoped — a foreign
   // session's question is untouched).
@@ -426,7 +444,10 @@ export function cancelTurnsForOwner(ownerKey: string): string[] {
 }
 
 export function clearTurnCancellation(sessionId?: string, turnId?: string): void {
-  if (sessionId) cancelledTurns.delete(sessionId);
+  if (sessionId) {
+    cancelledTurns.delete(sessionId);
+    sessionCancelSeq.delete(sessionId);
+  }
   if (turnId) cancelledTurnIds.delete(turnId);
 }
 
@@ -459,14 +480,18 @@ export function isTurnCancelledFor(execCtx: { sessionId?: string; jobId?: string
   return isTurnCancelled(execCtx.sessionId) || isJobTurnCancelled(execCtx.jobId) || (!!execCtx.turnId && cancelledTurnIds.has(execCtx.turnId));
 }
 
-/** R2-P2-S01-H1: which cancel flags already existed when a turn was
- * entered (before the async identity resolution that precedes
- * createActiveTurn). The fresh-turn clear may only remove THOSE — a
- * flag that appears after entry was aimed at this turn (Stop / pairing
- * revoke / job cancel landing in the pre-registration window) and must
- * survive, or the cancelled turn runs to completion. */
+/** R2-P2-S01-H1 + R2-P3-S01-H1: which cancel flags already existed when
+ * a turn was entered (before the async identity resolution that
+ * precedes createActiveTurn). Only the SESSION flag can be stale (a
+ * previous turn's Stop lingering): it is cleared only when it is the
+ * exact assertion that predated entry (sessionSeq unchanged). A
+ * turnId/jobId is unique to one turn, so a flag for THIS turn's id —
+ * whenever it landed, including before entry (job cancel / pairing
+ * revoke while the pump was still starting the job) — is a deliberate
+ * cancel of this turn and is never cleared as stale. */
 export interface TurnCancellationSnapshot {
   session: boolean;
+  sessionSeq?: number;
   turnId: boolean;
   job: boolean;
 }
@@ -474,24 +499,51 @@ export interface TurnCancellationSnapshot {
 export function snapshotTurnCancellation(sessionId?: string, turnId?: string, jobId?: string): TurnCancellationSnapshot {
   return {
     session: isTurnCancelled(sessionId),
+    sessionSeq: sessionId ? sessionCancelSeq.get(sessionId) : undefined,
     turnId: !!turnId && cancelledTurnIds.has(turnId),
     job: isJobTurnCancelled(jobId),
   };
 }
 
-/** Clear only the cancel flags that predated this turn (see
- * snapshotTurnCancellation) and report whether the turn is cancelled
- * by a flag that landed after entry. */
+/** Clear only the stale session flag that predated this turn (see
+ * snapshotTurnCancellation) and report whether the turn is cancelled:
+ * by its own turnId/job flag (pre- or post-entry), by a session Stop
+ * re-asserted after entry, or by one that landed after entry. */
 export function clearStaleTurnCancellation(
   sessionId: string | undefined,
   turnId: string | undefined,
   jobId: string | undefined,
   snapshot: TurnCancellationSnapshot,
 ): boolean {
-  if (snapshot.session && sessionId) cancelledTurns.delete(sessionId);
-  if (snapshot.turnId && turnId) cancelledTurnIds.delete(turnId);
-  if (snapshot.job && jobId) cancelledJobTurns.delete(jobId);
+  if (snapshot.session && sessionId
+    && sessionCancelSeq.get(sessionId) === snapshot.sessionSeq) {
+    cancelledTurns.delete(sessionId);
+    sessionCancelSeq.delete(sessionId);
+  }
   return isTurnCancelledFor({ sessionId, turnId, jobId });
+}
+
+/** R2-P3-S01-L2: clear a finished turn's cancel flags without wiping a
+ * Stop aimed at a NEWER turn in the same session. finalizeActiveTurn
+ * frees the registry slot before its save settles, so a new turn (or a
+ * detached turn still registering) can already own the session when
+ * the old turn's finish path clears flags — the session flag then
+ * belongs to that newer turn. turnId/jobId flags are unique per turn
+ * and always safe to clear. */
+export function clearTurnCancellationForFinishedTurn(
+  sessionId: string | undefined,
+  turnId: string | undefined,
+  jobId?: string,
+): void {
+  if (turnId) cancelledTurnIds.delete(turnId);
+  if (jobId) cancelledJobTurns.delete(jobId);
+  if (!sessionId) return;
+  const active = getActiveTurnForSession(sessionId);
+  if (active && active.record.turnId !== turnId) return;
+  const detached = detachedTurnJobsBySession.get(sessionId);
+  if (detached && detached.status === 'running' && detached.turnId !== turnId) return;
+  cancelledTurns.delete(sessionId);
+  sessionCancelSeq.delete(sessionId);
 }
 
 // ---------------------------------------------------------------------------
@@ -595,6 +647,22 @@ export const DETACHED_TURN_JOBS_MAX_ENTRIES = 100;
 const detachedTurnJobsById = new Map<string, DetachedTurnJob>();
 const detachedTurnJobsBySession = new Map<string, DetachedTurnJob>();
 
+/** R2-P3-S01-L3: point the by-session entry at the newest RUNNING job
+ * for the session when the current entry is missing or settled and a
+ * successor is still running (it may have registered after the first
+ * turn settled). A settled entry with no running successor stays —
+ * it is the session's latest terminal verdict. */
+function promoteDetachedTurnForSession(sessionId: string): void {
+  const current = detachedTurnJobsBySession.get(sessionId);
+  if (current && current.status === 'running') return;
+  let newestRunning: DetachedTurnJob | null = null;
+  for (const job of detachedTurnJobsById.values()) {
+    if (job.sessionId === sessionId && job.status === 'running') newestRunning = job;
+  }
+  if (newestRunning) detachedTurnJobsBySession.set(sessionId, newestRunning);
+  else if (!current) detachedTurnJobsBySession.delete(sessionId);
+}
+
 function pruneDetachedTurnJobs(): void {
   if (detachedTurnJobsById.size <= DETACHED_TURN_JOBS_MAX_ENTRIES) return;
   for (const [turnId, job] of detachedTurnJobsById) {
@@ -603,6 +671,9 @@ function pruneDetachedTurnJobs(): void {
     detachedTurnJobsById.delete(turnId);
     if (detachedTurnJobsBySession.get(job.sessionId) === job) {
       detachedTurnJobsBySession.delete(job.sessionId);
+      // R2-P3-S01-L3: pruning the settled entry must not orphan a
+      // still-running successor for the same session.
+      promoteDetachedTurnForSession(job.sessionId);
     }
   }
 }
@@ -681,7 +752,15 @@ export function startDetachedChatTurn(req: OrchestratedChatRequest): DetachedTur
     promise,
   };
   detachedTurnJobsById.set(turnId, job);
-  detachedTurnJobsBySession.set(sessionId, job);
+  // R2-P3-S01-L3: a second concurrent turn for the session must not
+  // displace the running first turn in the by-session registry — the
+  // second settles 'error' (already running) while the first is the
+  // live turn polling clients care about. Replace only a settled (or
+  // absent) entry; settle() promotes a still-running successor.
+  const previousForSession = detachedTurnJobsBySession.get(sessionId);
+  if (!previousForSession || previousForSession.status !== 'running') {
+    detachedTurnJobsBySession.set(sessionId, job);
+  }
   pruneDetachedTurnJobs();
 
   // Terminal event seen on the headless sink (authoritative fallback
@@ -732,6 +811,11 @@ export function startDetachedChatTurn(req: OrchestratedChatRequest): DetachedTur
     job.status = status;
     job.finishedAt = Date.now();
     if (error !== undefined) job.error = error;
+    // R2-P3-S01-L3: if this was the by-session entry and a successor
+    // is still running (it registered after this turn settled), the
+    // entry follows the successor instead of reporting this terminal
+    // status for a live session.
+    promoteDetachedTurnForSession(sessionId);
     pruneDetachedTurnJobs();
     resolveOutcome({ turnId, sessionId, status, ...(error !== undefined ? { error } : {}) });
   };
@@ -3935,11 +4019,14 @@ export function convertToOpenAIMessages(
   return formatted;
 }
 
-/** R2-P2-S01-M4: the persisted OpenAI tail for a checkpoint. The old
- * mapping dropped each assistant message's tool_calls while keeping
- * the following role:'tool' messages, so a boot-resumed turn sent
- * orphaned tool messages strict providers reject with a 400. Persist
- * tool_calls (arguments capped like content) so the tail round-trips.
+/** R2-P2-S01-M4 + R2-P3-S01-M2: the persisted OpenAI tail for a
+ * checkpoint. The old mapping dropped each assistant message's
+ * tool_calls while keeping the following role:'tool' messages, so a
+ * boot-resumed turn sent orphaned tool messages strict providers
+ * reject with a 400. Persist tool_calls so the tail round-trips —
+ * arguments capped as valid JSON (never sliced mid-string: a large
+ * write's arguments truncated at 2000 chars were unparseable and
+ * strict providers rejected the resumed tail on every key).
  * Exported for tests. */
 export function openAiTailForCheckpoint(messages: readonly OpenAIMessage[]): PersistedOpenAIMessageSummary[] {
   return messages.slice(1).slice(-14).map((m) => ({
@@ -3951,11 +4038,29 @@ export function openAiTailForCheckpoint(messages: readonly OpenAIMessage[]): Per
           tool_calls: m.tool_calls.slice(0, 16).map((tc) => ({
             id: tc.id,
             type: 'function' as const,
-            function: { name: tc.function.name, arguments: String(tc.function.arguments ?? '').slice(0, 2000) },
+            function: { name: tc.function.name, arguments: capPersistedToolCallArguments(String(tc.function.arguments ?? '')) },
           })),
         }
       : {}),
   }));
+}
+
+/** R2-P3-S01-M2: arguments a strict provider will accept — valid JSON
+ * passes through, empty becomes '{}', and anything unparseable (a
+ * legacy tail truncated mid-JSON) becomes a valid placeholder instead
+ * of failing every key with a 400. */
+function restoredToolCallArguments(raw: unknown): string {
+  const text = typeof raw === 'string' ? raw : '';
+  if (!text.trim()) return '{}';
+  try {
+    JSON.parse(text);
+    return text;
+  } catch {
+    return JSON.stringify({
+      _truncated: true,
+      _note: 'Tool arguments were truncated in the checkpoint; the following tool result records the outcome.',
+    });
+  }
 }
 
 /** R2-P2-S01-M4: sanitise a restored OpenAI tail into a payload shape
@@ -3987,7 +4092,7 @@ export function sanitizeRestoredOpenAiTail(
           tool_calls: m.tool_calls.map((tc) => ({
             id: tc.id,
             type: 'function' as const,
-            function: { name: tc.function.name, arguments: tc.function.arguments },
+            function: { name: tc.function.name, arguments: restoredToolCallArguments(tc.function.arguments) },
           })),
         });
         for (const r of results) {
@@ -4074,8 +4179,59 @@ export function toolCallMutation(toolName: string, toolResult: unknown, args: un
     return { mutated: !res.error && res.success !== false, files: [] };
   }
   if (res.error || res.success === false) return { mutated: false, files: [] };
+  // R2-P3-S01-M1: the precise-edit executors report EVERY file they
+  // changed in changedFiles (rename/move update importers across the
+  // program; a rewrite touches every matched file). Recording only
+  // the one arg target left importer reads serving pre-edit content
+  // from the read cache and checkpoint file lists incomplete. The
+  // paths are rootDir-relative (session-relative for session work,
+  // workspace-relative for ast_grep_rewrite) — recordBatchMutations
+  // normalises them exactly like arg paths, so they compare equal to
+  // read targets either way.
+  if (toolName === 'rename_symbol' || toolName === 'move_file' || toolName === 'ast_grep_rewrite') {
+    // A skipped/unavailable rewrite changed nothing — its failure
+    // shapes carry neither error nor success:false, so without this
+    // a no-op rewrite marked the turn mutated and checkpointed a
+    // phantom file ('.' when SearchPath was omitted).
+    if (toolName === 'ast_grep_rewrite' && (res.skipped === true || res.available === false)) {
+      return { mutated: false, files: [] };
+    }
+    const changed = Array.isArray(res.changedFiles)
+      ? res.changedFiles.filter((f): f is string => typeof f === 'string' && f.length > 0)
+      : null;
+    if (changed !== null) {
+      if (changed.length === 0) {
+        // Executor-confirmed no-op (zero matches / nothing applied).
+        // An unconfirmed rewrite with candidates reports them in
+        // changedFiles, so empty here really means nothing changed —
+        // unless applied says otherwise, in which case fall back to
+        // the arg target rather than lose the mutation.
+        if (!(typeof res.applied === 'number' && res.applied > 0)) {
+          return { mutated: false, files: [] };
+        }
+      } else {
+        const files = [...new Set(changed)];
+        // The move SOURCE is gone from its old path: a later read of
+        // it must not answer pre-move content. (changedFiles already
+        // names it in rootDir-relative form; the arg spelling covers
+        // cross-world moves where the two forms differ.)
+        if (toolName === 'move_file' && isRecord(args)) {
+          const src = strField(args, 'SourcePath') || strField(args, 'sourcePath');
+          if (src && !files.includes(src)) files.push(src);
+        }
+        return { mutated: true, files };
+      }
+    }
+    // No changedFiles reported (legacy/test shapes): arg-target rule.
+  }
   const fp = mutatedFilePathForToolCall(toolName, toolResult, args);
-  return { mutated: true, files: fp ? [fp] : [] };
+  const files = fp ? [fp] : [];
+  // R2-P3-S01-M1: plain `move` likewise records its source path.
+  if ((toolName === 'move' || toolName === 'move_file') && isRecord(args)) {
+    const src = strField(args, 'SourcePath') || strField(args, 'sourcePath');
+    if (src && !files.includes(src)) files.push(src);
+  }
+  return { mutated: true, files };
 }
 
 // R2 N3: in-batch dedupe must not answer a re-read with stale pre-write
@@ -4580,6 +4736,12 @@ export interface TurnCheckpoint {
   /** OpenAI-compatible loop: the accumulated messages (system + turns +
    * tool results). Shared by reference — the loop pushes onto this array. */
   openAiMessages: OpenAIMessage[] | null;
+  /** R2-P3-S01-M2: openAiMessages came from a persisted checkpoint tail
+   * (boot resume), not from this turn's live loop — the OpenAI loop
+   * must sanitise it and rebuild the system prompt before first use,
+   * even when the tail happens to start with a mid-conversation
+   * system note. Cleared once sanitised. */
+  openAiTailRestored?: boolean;
   /** Text the model has already produced this turn (both loops). */
   committedText: string;
   /** Files already written this turn (both loops). */
@@ -5007,13 +5169,18 @@ export function buildRepairFileSummary(output: string): string {
 // running another round.
 export function remainingRounds(browserWorkMode: boolean, checkpoint?: TurnCheckpoint): number {
   const base = browserWorkMode ? BROWSER_TASK_MAX_ROUNDS : 16;
+  const done = checkpoint?.roundsCompleted ?? 0;
+  // R2-P3-S01-L1: a fresh turn (no rounds completed) gets exactly the
+  // base budget — extensions granted to a PREVIOUS turn must not
+  // inflate it. Extensions are only ever granted after rounds ran, so
+  // a same-turn resume always has done > 0 when extensions exist.
+  if (done <= 0) return base;
   // R2-P2-S01-M5: the granted budget is base + 2 per extension
   // (repair rounds and the final-round extension each grant +2 in the
   // loops). Ignoring extensions resumed a round-17 repair turn with
   // zero rounds after a key rotation.
   const budget = base + 2 * Math.max(0, checkpoint?.roundExtensions ?? 0);
-  const done = checkpoint?.roundsCompleted ?? 0;
-  return done <= 0 ? budget : Math.max(0, budget - done);
+  return Math.max(0, budget - done);
 }
 
 // A20-L30: chars a shell command actually wrote, from the executor's
@@ -5857,16 +6024,24 @@ export async function streamOpenAICompatible(
   let openAiMessages: OpenAIMessage[] = checkpoint?.openAiMessages?.length
     ? checkpoint.openAiMessages
     : convertToOpenAIMessages(messages, mode, systemOptions, enrichedLastMessage);
-  // R2-P2-S01-M4: a boot-restored tail has no system prompt (the
-  // persisted tail deliberately drops index 0) and may carry orphaned
-  // tool messages. Rebuild [system, ...sanitised tail] before the
-  // first request; an in-turn checkpoint already starts with system.
-  if (openAiMessages.length > 0 && openAiMessages[0].role !== 'system') {
+  // R2-P2-S01-M4 + R2-P3-S01-M2: a boot-restored tail has no system
+  // prompt (the persisted tail deliberately drops index 0) and may
+  // carry orphaned tool messages / truncated arguments. Rebuild
+  // [system, ...sanitised tail] before the first request. The
+  // openAiTailRestored mark decides — NOT the first role: a tail whose
+  // slice starts at a mid-conversation system note (handoff / summary)
+  // used to skip sanitisation entirely. An in-turn checkpoint (live
+  // messages, already system-headed) is untouched.
+  if (openAiMessages.length > 0
+    && (checkpoint?.openAiTailRestored || openAiMessages[0].role !== 'system')) {
     openAiMessages = [
       { role: 'system', content: getNexusSystemInstruction(mode, systemOptions) },
       ...sanitizeRestoredOpenAiTail(openAiMessages as PersistedOpenAIMessageSummary[]),
     ];
-    if (checkpoint) checkpoint.openAiMessages = openAiMessages;
+    if (checkpoint) {
+      checkpoint.openAiMessages = openAiMessages;
+      checkpoint.openAiTailRestored = false;
+    }
   }
   if (checkpoint && !checkpoint.openAiMessages) checkpoint.openAiMessages = openAiMessages;
   // MCP tools for this turn (lazy start inside getMcpTools; [] when
@@ -9754,9 +9929,13 @@ export async function handleOrchestratedChat(
     // of the turn-start line above. Logged before finalize so the line
     // exists even if finalization itself fails.
     logTurnMemory('finished', turnId, effectiveSessionId, `status=${outcome.status}`);
+    // R2-P3-S01-L2: clear this turn's cancel flags BEFORE awaiting the
+    // final save — finalize frees the session slot before its save
+    // settles, so a clear afterwards could wipe a Stop aimed at the
+    // next turn. The conditional clear also covers a newer turn that
+    // registered while this turn was finishing.
+    clearTurnCancellationForFinishedTurn(sessionId, turnId, req.jobId);
     await finalizeActiveTurn(activeTurn, outcome);
-    clearTurnCancellation(sessionId, turnId);
-    clearJobTurnCancellation(req.jobId);
   };
 
   // A fresh turn starts un-cancelled — a previous turn's stop must never
@@ -10917,13 +11096,17 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
       turnCheckpoint.compileVerdict = savedCp.compileVerdict;
       turnCheckpoint.reviewed = Boolean(savedCp.reviewed);
       turnCheckpoint.repairRounds = savedCp.repairRounds ?? 0;
-      // R2-P2-S01-M5: restore granted extensions; pre-fix checkpoints
-      // have none recorded, so derive from repairRounds (each repair
-      // granted +2) rather than resuming with zero rounds.
-      turnCheckpoint.roundExtensions = savedCp.roundExtensions ?? savedCp.repairRounds ?? 0;
-      turnCheckpoint.finalRoundExtensions = savedCp.finalRoundExtensions ?? 0;
       turnCheckpoint.repairOutputTokens = savedCp.repairOutputTokens ?? 0;
       if (req.resumeFromRestart) {
+        // R2-P2-S01-M5: restore granted extensions together with the
+        // rounds they extended; pre-fix checkpoints have none
+        // recorded, so derive from repairRounds (each repair granted
+        // +2) rather than resuming with zero rounds. R2-P3-S01-L1:
+        // ONLY on a restart resume — a fresh follow-up turn restoring
+        // extensions without roundsCompleted got up to 8 extra rounds
+        // (and was denied its own final-round extension).
+        turnCheckpoint.roundExtensions = savedCp.roundExtensions ?? savedCp.repairRounds ?? 0;
+        turnCheckpoint.finalRoundExtensions = savedCp.finalRoundExtensions ?? 0;
         turnCheckpoint.roundsCompleted = savedCp.roundsCompleted ?? 0;
         turnCheckpoint.continuationNudges = savedCp.continuationNudges ?? 0;
         turnCheckpoint.turnStartedAtMs = savedCp.turnStartedAtMs ?? 0;
@@ -10937,6 +11120,9 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
             ...(m.tool_call_id ? { tool_call_id: m.tool_call_id } : {}),
             ...(m.tool_calls ? { tool_calls: m.tool_calls } : {}),
           }));
+          // R2-P3-S01-M2: mark the tail as checkpoint-restored so the
+          // OpenAI loop always sanitises it (see streamOpenAICompatible).
+          turnCheckpoint.openAiTailRestored = true;
         }
       }
     }

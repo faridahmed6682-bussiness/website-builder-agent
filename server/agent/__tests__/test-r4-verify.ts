@@ -88,7 +88,8 @@ await check('L-2: deletes/moves join mutatedFiles in both loops (shared helper)'
   assert.deepEqual(toolCallMutation('delete_file', { success: true }, { TargetFile: 'projects/x/old.html' }), { mutated: true, files: ['projects/x/old.html'] });
   assert.deepEqual(toolCallMutation('delete_file', { error: 'Access denied' }, { TargetFile: 'projects/x/old.html' }), { mutated: false, files: [] }, 'refused delete mutates nothing');
   assert.deepEqual(toolCallMutation('delete_dir', { success: true }, { DirectoryPath: 'projects/x/old' }), { mutated: true, files: ['projects/x/old'] });
-  assert.deepEqual(toolCallMutation('move', { success: true }, { SourcePath: 'projects/x/a.html', DestinationPath: 'projects/x/b.html' }), { mutated: true, files: ['projects/x/b.html'] });
+  // R2-P3-S01-M1 (stricter): the move source is recorded too.
+  assert.deepEqual(toolCallMutation('move', { success: true }, { SourcePath: 'projects/x/a.html', DestinationPath: 'projects/x/b.html' }), { mutated: true, files: ['projects/x/b.html', 'projects/x/a.html'] });
   assert.equal(mutatedFilePathForToolCall('delete_file', { success: true }, { TargetFile: 'projects/x/old.html' }), 'projects/x/old.html');
   assert.equal(mutatedFilePathForToolCall('move', { success: true }, { DestinationPath: 'projects/x/b.html' }), 'projects/x/b.html');
 });

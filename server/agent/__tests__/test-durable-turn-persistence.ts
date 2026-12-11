@@ -109,6 +109,7 @@ const {
   listInterruptedTurnCheckpoints,
   setDurableTurnStore,
   getDurableTurnStore,
+  flushTurnCheckpointCloudWrites,
 } = await import('../turnState.ts');
 
 const {
@@ -375,6 +376,9 @@ await check('6. finalizeActiveTurn persists done status + doneFiles + verificati
     step: { id: 'step_1', kind: 'build', label: 'Built project', status: 'done', timestamp: Date.now() },
   });
   await finalizeActiveTurn(turn, { status: 'done', doneFiles: ['a.html', 'b.html'] });
+  // R2-P3-S01-L2: finalize awaits the disk half only; the cloud mirror
+  // is enqueued in order — flush it before asserting the cloud copy.
+  await flushTurnCheckpointCloudWrites();
   const cloud = await store.load('session_finalize');
   assert.ok(cloud, 'finalized turn missing from cloud');
   assert.equal(cloud!.data.status, 'done');

@@ -109,6 +109,7 @@ import {
   interruptStaleRunningCheckpoint,
   listActiveTurnsForOwner,
   listRunningTurnIds,
+  forceFinalizeStuckTurn,
 } from './server/agent/turnState.ts';
 import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, getLiveSnapshot, getLiveHistory, setLiveSessionPaused, isPoolFullError, isLiveTabCapError, isWorkerSessionGoneError, isWorkerPausedError, isDownloadNotFoundError, canAccessLiveSession, canAccessCookieStore, claimCookieStoreOwner, tryClaimCookieStoreOwner, releaseCookieStoreOwner, restoreCookieStoreOwner, sealCookieStoreIfOccupied, getCookieStoreOwner, ensureCookieStoreClaimsReady, flushCookieStoreClaimsToCloud, ensureLiveSessionOwnersReady, readoptLiveSessions, validateLiveSessionCookies, waitForWorkerReady, pingWorker, isWorkerConfigured, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies, getSiteCookiesStatus, importSiteCookies, clearSiteCookies, getLiveSessionCookies, setLiveSessionCookies, liveFindText, liveClearFind, livePageText, uploadLiveFile, listLiveDownloads, getLiveDownload, listLivePopups, adoptLiveSession, listLivePermissions, decideLivePermission, liveReaderText, liveSetViewport, livePagePdf, liveSetAdBlock, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, MAX_LIVE_UPLOAD_BYTES, validateLiveAction, validateLiveInput, base64DecodedByteLength, isValidBase64, contentDispositionAttachment, safeDownloadMimeType, clientSafeErrorMessage } from './server/agent/browserWorker.ts';
 import { initDurableRegistries } from './server/agent/durableRegistries.ts';
@@ -6898,12 +6899,21 @@ service cloud.firestore {
       // forever and every queued job waited. On timeout the job cancel
       // flag is set (the turn stops at its next boundary) and the
       // runner rejects so the pump marks the job failed and moves on.
+      // R2-P3-S01-M3: also force-finalise the stuck ActiveTurn — the
+      // cancel flag alone never frees a hung turn's session, so the
+      // next same-session job failed permanently at createActiveTurn
+      // and the session stayed bricked until restart. The pump also
+      // re-queues (never fails) a job whose session is still busy.
       const JOB_TURN_TIMEOUT_MS = 30 * 60 * 1000;
       const jobTurnTimer = setTimeout(() => {
         if (finished) return;
         finished = true;
         cancelJobTurn(job.id);
-        reject(new Error(`Job turn timed out after ${String(JOB_TURN_TIMEOUT_MS / 1000)}s without finishing`));
+        const timeoutError = `Job turn timed out after ${String(JOB_TURN_TIMEOUT_MS / 1000)}s without finishing`;
+        void forceFinalizeStuckTurn(job.sessionId, job.id, timeoutError).catch(() => {
+          // Best-effort: the pump re-queue still protects the next job.
+        });
+        reject(new Error(timeoutError));
       }, JOB_TURN_TIMEOUT_MS);
       jobTurnTimer.unref?.();
       const fakeRes: OrchestratedChatResponse & { _handlers: Record<string, FakeResListener[]> } = {
