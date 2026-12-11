@@ -1570,6 +1570,8 @@ const IMPORT_MAX_TOTAL_BYTES = 10 * 1024 * 1024;
  * not misclassified as an auth failure. */
 function isAuthCloneFailure(msg: string): boolean {
   return /could not read Username|could not read Password|Authentication failed|Invalid username or password|repository .* not found|remote: Repository not found|returned error: 40[13]|HTTP 40[13]/i.test(msg);
+}
+
 /** R2-P1-S09 L2: bounded retention for `projects/import_*` dirs.
  * execGithubImport creates one dir per import and never removed
  * them, so repeated imports accumulated unboundedly on the 512 MB
