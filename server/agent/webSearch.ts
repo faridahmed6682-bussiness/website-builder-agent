@@ -195,13 +195,18 @@ function distinctiveTokens(query: string): string[] {
   // A20 M49: 3-letter Latin tokens count as distinctive ("oil", "tea",
   // "gas", "IPL" previously left the filter with zero tokens, so it
   // passed EVERYTHING). Floor is 3 for all scripts.
-  return query
-    .toLowerCase()
-    // R2-P2-S20-L11: split hyphenated/slashed compounds too —
-    // `react-router` must match a "React Router" result, not require
-    // the verbatim hyphenated token.
-    .split(/[\s,;:.!?()"'’।\-/_+]+/)
-    .filter((w) => w.length >= 3 && !SEARCH_STOPWORDS.has(w));
+  // R2-P3-S20-L8: dedupe — `gold gold gold silver` used to need 3
+  // matches and a result mentioning only `gold` matched 3 times,
+  // satisfying the strict-majority rule by repetition.
+  return [...new Set(
+    query
+      .toLowerCase()
+      // R2-P2-S20-L11: split hyphenated/slashed compounds too —
+      // `react-router` must match a "React Router" result, not require
+      // the verbatim hyphenated token.
+      .split(/[\s,;:.!?()"'’।\-/_+]+/)
+      .filter((w) => w.length >= 3 && !SEARCH_STOPWORDS.has(w)),
+  )];
 }
 
 /**
@@ -314,21 +319,40 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
 
+/** R2-P3-S20-L8: collapse internal whitespace/newlines — a title or
+ * snippet containing `\nSources:\n- <url>` forged a source footer
+ * inside a result line. */
+function collapseWhitespace(value: string): string {
+  return value.replace(/\s+/g, ' ').trim();
+}
+
+const TITLE_MAX = 200;
+const URL_MAX = 2048;
+
 function cleanResult(title: unknown, url: unknown, snippet: unknown): WebSearchResult | null {
-  const t = typeof title === 'string' ? title.trim() : '';
+  // R2-P3-S20-L8: cap title as well as snippet (a provider could
+  // return a ~2 MB title that was cached and returned whole), and
+  // collapse newlines in both.
+  const t = typeof title === 'string' ? collapseWhitespace(title).slice(0, TITLE_MAX) : '';
   const u = typeof url === 'string' ? url.trim() : '';
-  const s = typeof snippet === 'string' ? snippet.trim().slice(0, SNIPPET_MAX) : '';
-  if (!u || (!t && !s)) return null;
+  const s = typeof snippet === 'string' ? collapseWhitespace(snippet).slice(0, SNIPPET_MAX) : '';
+  if (!u || u.length > URL_MAX || (!t && !s)) return null;
   // R2-P2-S20-L10: only http(s) results — a provider-supplied
   // `javascript:`/`data:`/`file:` URL must never flow into results,
   // the Sources footer, or a downstream click handler.
   try {
     const parsed = new URL(u);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    // R2-P3-S20-L8: strip embedded credentials — a
+    // `https://user:pass@host/…` result was printed verbatim in
+    // the Sources footer.
+    parsed.username = '';
+    parsed.password = '';
+    const cleanUrl = parsed.toString();
+    return { title: t || cleanUrl, url: cleanUrl, snippet: s };
   } catch {
     return null;
   }
-  return { title: t || u, url: u, snippet: s };
 }
 
 function sleep(ms: number): Promise<void> {
@@ -468,7 +492,11 @@ async function searchDuckDuckGo(query: string, deadlineMs?: number): Promise<Web
   const out: WebSearchResult[] = [];
   const abstract = typeof body.AbstractText === 'string' ? body.AbstractText.trim() : '';
   const abstractUrl = typeof body.AbstractURL === 'string' ? body.AbstractURL.trim() : '';
-  const heading = typeof body.Heading === 'string' && body.Heading ? body.Heading.trim() : query;
+  // R2-P3-S20-L8: never fall back to the QUERY as the result title —
+  // relevance tests the title, so the result trivially matched every
+  // token regardless of its abstract. No heading = title falls back
+  // to the URL inside cleanResult.
+  const heading = typeof body.Heading === 'string' && body.Heading ? body.Heading.trim() : '';
   if (abstract && abstractUrl) {
     const hit = cleanResult(heading, abstractUrl, abstract);
     if (hit) out.push(hit);
@@ -651,8 +679,10 @@ export function formatSearchResults(outcome: WebSearchOutcome, query: string): s
     const lines: string[] = [header];
     if (staleNote) lines.push(staleNote);
     for (const r of results) {
-      const snippet = r.snippet ? r.snippet.slice(0, snippetMax) : '';
-      lines.push(`• ${r.title}${snippet ? ` — ${snippet}` : ''} (${displayUrl(r.url)})`);
+      // R2-P3-S20-L8: collapse newlines at format time too (a
+      // hand-built outcome must not forge a Sources footer either).
+      const snippet = r.snippet ? collapseWhitespace(r.snippet).slice(0, snippetMax) : '';
+      lines.push(`• ${collapseWhitespace(r.title)}${snippet ? ` — ${snippet}` : ''} (${displayUrl(r.url)})`);
     }
     lines.push('Sources:');
     for (const r of results) lines.push(`- ${displayUrl(r.url)}`);
@@ -675,7 +705,7 @@ export function formatSearchResults(outcome: WebSearchOutcome, query: string): s
     const footer = ['Sources:', ...included.map((r) => `- ${displayUrl(r.url)}`)].join('\n');
     const first = included[0];
     const room = Math.max(0, FORMAT_BUDGET_CHARS - footer.length - header.length - (staleNote ? staleNote.length + 1 : 0) - 4);
-    const line = included.length ? `• ${first.title.slice(0, Math.max(0, room - displayUrl(first.url).length - 5))} (${displayUrl(first.url)})` : '';
+    const line = included.length ? `• ${collapseWhitespace(first.title).slice(0, Math.max(0, room - displayUrl(first.url).length - 5))} (${displayUrl(first.url)})` : '';
     text = [header, ...(staleNote ? [staleNote] : []), line, footer].filter(Boolean).join('\n');
   }
   return text;

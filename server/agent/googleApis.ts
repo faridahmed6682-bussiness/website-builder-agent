@@ -258,6 +258,25 @@ function rfc822(to: string, subject: string, body: string): string {
 }
 
 // --- Gmail -----------------------------------------------------------------
+/** R2-P3-S20-L7: per-message metadata failures degrade to a
+ * placeholder line — one bad message id used to fail the entire
+ * list/search with no partial results. */
+async function gmailLines(messages: GmailMessageRef[], includeSnippet: boolean): Promise<string[]> {
+  return mapBounded(messages, 5, async (m) => {
+    try {
+      const full = await googleFetch<GmailMessage>(
+        `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(m.id)}?format=metadata&metadataHeaders=Subject&metadataHeaders=From`,
+      );
+      const headers = full.payload?.headers ?? [];
+      const get = (n: string) => headers.find((h) => h.name?.toLowerCase() === n.toLowerCase())?.value || '';
+      const snippet = includeSnippet && full.snippet ? `\n  ${full.snippet.slice(0, 120)}` : '';
+      return `• ${get('Subject') || '(no subject)'} — ${get('From') || ''}${snippet}`;
+    } catch (err) {
+      return `• (could not load message ${m.id}: ${err instanceof Error ? err.message : String(err)})`;
+    }
+  });
+}
+
 export async function gmailList(maxResults = 5): Promise<string> {
   const count = clampCount(maxResults, 5);
   const list = await googleFetch<GmailMessageList>(
@@ -265,14 +284,7 @@ export async function gmailList(maxResults = 5): Promise<string> {
   );
   const messages = list.messages ?? [];
   if (!messages.length) return 'Inbox is empty.';
-  const lines = await mapBounded(messages.slice(0, count), 5, async (m) => {
-    const full = await googleFetch<GmailMessage>(
-      `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(m.id)}?format=metadata&metadataHeaders=Subject&metadataHeaders=From`,
-    );
-    const headers = full.payload?.headers ?? [];
-    const get = (n: string) => headers.find((h) => h.name?.toLowerCase() === n.toLowerCase())?.value || '';
-    return `• ${get('Subject') || '(no subject)'} — ${get('From') || ''}${full.snippet ? `\n  ${full.snippet.slice(0, 120)}` : ''}`;
-  });
+  const lines = await gmailLines(messages.slice(0, count), true);
   return lines.join('\n');
 }
 
@@ -283,14 +295,7 @@ export async function gmailSearch(query: string, maxResults = 5): Promise<string
   );
   const messages = list.messages ?? [];
   if (!messages.length) return `No messages found for "${query}".`;
-  const lines = await mapBounded(messages.slice(0, count), 5, async (m) => {
-    const full = await googleFetch<GmailMessage>(
-      `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(m.id)}?format=metadata&metadataHeaders=Subject&metadataHeaders=From`,
-    );
-    const headers = full.payload?.headers ?? [];
-    const get = (n: string) => headers.find((h) => h.name?.toLowerCase() === n.toLowerCase())?.value || '';
-    return `• ${get('Subject') || '(no subject)'} — ${get('From') || ''}`;
-  });
+  const lines = await gmailLines(messages.slice(0, count), false);
   return lines.join('\n');
 }
 
@@ -330,20 +335,72 @@ export async function calendarList(maxResults = 5): Promise<string> {
     .join('\n');
 }
 
+/** The user's timezone for naive calendar datetimes (R2-P3-S20-L7).
+ * A model-supplied naive local datetime (`2026-12-12T10:00:00`, the
+ * natural form for this Asia/Dhaka user) was parsed in the server's
+ * timezone (UTC on Render), landing the event 6 hours late. */
+const CALENDAR_TIME_ZONE = 'Asia/Dhaka';
+
+/** UTC offset (ms) of `timeZone` at the given instant, via Intl. */
+function timeZoneOffsetMs(timeZone: string, at: Date): number {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone, hourCycle: 'h23',
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit',
+  }).formatToParts(at);
+  const get = (type: string): number => Number(parts.find((p) => p.type === type)?.value || '0');
+  const asUtc = Date.UTC(get('year'), get('month') - 1, get('day'), get('hour'), get('minute'), get('second'));
+  return asUtc - Math.floor(at.getTime() / 1000) * 1000;
+}
+
+interface ParsedEventTime {
+  /** Google Calendar start/end object. */
+  google: { dateTime: string; timeZone?: string };
+  /** Absolute instant, for order validation. */
+  instantMs: number;
+}
+
+/** Strict event-time parse (R2-P3-S20-L7): components are validated
+ * by round-trip (overflow dates like 2026-02-30 are rejected, not
+ * silently normalised by Date); a naive datetime is sent with an
+ * explicit timeZone instead of being read as server time. */
+function parseEventTime(value: string, label: string): ParsedEventTime {
+  const m = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?$/
+    .exec((value || '').trim());
+  if (!m) throw new Error(`Invalid event ${label} date: ${value}`);
+  const [, y, mo, d, hh = '0', mm = '0', ss = '0', offset] = m;
+  const [year, month, day, hour, minute, second] = [y, mo, d, hh, mm, ss].map(Number);
+  const utcMs = Date.UTC(year, month - 1, day, hour, minute, second);
+  const roundTrip = new Date(utcMs);
+  if (
+    roundTrip.getUTCFullYear() !== year || roundTrip.getUTCMonth() !== month - 1
+    || roundTrip.getUTCDate() !== day || roundTrip.getUTCHours() !== hour
+    || roundTrip.getUTCMinutes() !== minute || roundTrip.getUTCSeconds() !== second
+  ) {
+    throw new Error(`Invalid event ${label} date: ${value}`);
+  }
+  if (offset) {
+    const parsed = new Date(value.trim().replace(' ', 'T'));
+    if (Number.isNaN(parsed.getTime())) throw new Error(`Invalid event ${label} date: ${value}`);
+    return { google: { dateTime: parsed.toISOString() }, instantMs: parsed.getTime() };
+  }
+  const naive = `${y}-${mo}-${d}T${hh.padStart(2, '0')}:${mm.padStart(2, '0')}:${ss.padStart(2, '0')}`;
+  const instantMs = utcMs - timeZoneOffsetMs(CALENDAR_TIME_ZONE, new Date(utcMs));
+  return { google: { dateTime: naive, timeZone: CALENDAR_TIME_ZONE }, instantMs };
+}
+
 export async function calendarCreate(title: string, start: string, end: string): Promise<string> {
   // R2-P2-S20-L8: validate dates/order up front (an unparseable date
   // used to throw a raw RangeError) and never print `undefined`.
-  const startDate = new Date(start);
-  const endDate = new Date(end);
-  if (Number.isNaN(startDate.getTime())) throw new Error(`Invalid event start date: ${start}`);
-  if (Number.isNaN(endDate.getTime())) throw new Error(`Invalid event end date: ${end}`);
-  if (endDate.getTime() <= startDate.getTime()) throw new Error('Event end must be after its start.');
+  const startTime = parseEventTime(start, 'start');
+  const endTime = parseEventTime(end, 'end');
+  if (endTime.instantMs <= startTime.instantMs) throw new Error('Event end must be after its start.');
   const event = await googleFetch<CalendarEvent>('https://www.googleapis.com/calendar/v3/calendars/primary/events', {
     method: 'POST',
     body: JSON.stringify({
       summary: title,
-      start: { dateTime: startDate.toISOString() },
-      end: { dateTime: endDate.toISOString() },
+      start: startTime.google,
+      end: endTime.google,
     }),
   });
   const link = event.htmlLink || event.id;
@@ -352,9 +409,10 @@ export async function calendarCreate(title: string, start: string, end: string):
 
 // --- Drive / Docs ------------------------------------------------------------
 export async function driveList(query = '', pageSize = 10): Promise<string> {
-  const q = query ? `name contains '${driveQueryEscape(query)}'` : '';
+  // R2-P3-S20-L7: trashed files are not results.
+  const q = query ? `name contains '${driveQueryEscape(query)}' and trashed=false` : 'trashed=false';
   const data = await googleFetch<DriveFileList>(
-    `https://www.googleapis.com/drive/v3/files?${q ? `q=${encodeURIComponent(q)}&` : ''}fields=files(id,name)&pageSize=${String(clampCount(pageSize, 10))}`,
+    `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=files(id,name)&pageSize=${String(clampCount(pageSize, 10))}`,
   );
   const files = data.files ?? [];
   if (!files.length) return 'No files found (Drive scope sees only files this app created).';
@@ -399,13 +457,17 @@ export async function docsRead(name: string): Promise<string> {
   // R2-P2-S20-L8: filter to Google Docs (a same-named Sheet id sent
   // to the Docs API just errors), escape backslashes, and report
   // ambiguity instead of picking an arbitrary duplicate.
+  // R2-P3-S20-L7: a trashed same-named Doc must not block (or be)
+  // the read; pageSize is the clamp maximum and a full page is
+  // reported as "at least", never as an exact count.
   const found = await googleFetch<DriveFileList>(
-    `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(`name='${driveQueryEscape(name)}' and mimeType='application/vnd.google-apps.document'`)}&fields=files(id,name)&pageSize=5`,
+    `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(`name='${driveQueryEscape(name)}' and mimeType='application/vnd.google-apps.document' and trashed=false`)}&fields=files(id,name)&pageSize=25`,
   );
   const matches = found.files ?? [];
   if (!matches.length) return `No document named "${name}" found.`;
   if (matches.length > 1) {
-    return `Found ${String(matches.length)} documents named "${name}" (${matches.map((f) => f.id).join(', ')}) — rename one so the right document can be read.`;
+    const countLabel = matches.length >= 25 ? `at least ${String(matches.length)}` : String(matches.length);
+    return `Found ${countLabel} documents named "${name}" (${matches.map((f) => f.id).join(', ')}) — rename one so the right document can be read.`;
   }
   const file = matches[0];
   const doc = await googleFetch<DocsDocumentFull>(`https://docs.googleapis.com/v1/documents/${encodeURIComponent(file.id)}`);

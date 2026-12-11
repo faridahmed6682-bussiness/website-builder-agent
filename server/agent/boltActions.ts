@@ -62,6 +62,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import { canonicalizePath, canonicalInside } from './pathSafety.ts';
 import { resolveProjectDir } from './deployService.ts';
+import { isArchiveExcludedBasename, isSecretDirName } from './secretDenyList.ts';
 
 // ---------------------------------------------------------------------------
 // Types — mirrors bolt.diy's app/types/actions.ts
@@ -142,7 +143,10 @@ const ARTIFACT_TITLE_RE = /\btitle\s*=\s*(?:"([^"]*)"|'([^']*)')/;
 // double quotes, extra attributes tolerated — the old regex required
 // type,filePath,operation in that exact order with double quotes, so
 // `<boltAction filePath="a.ts" type="file">` vanished silently.
-const ACTION_RE = /<boltAction\b([^>]*)>([\s\S]*?)<\/boltAction>/g;
+// R2-P3-S20-L5: attributes are required — a bare prose mention
+// (`Use <boltAction> tags:`) otherwise matches as an action whose
+// "content" swallows the real artifact/action that follows it.
+const ACTION_RE = /<boltAction\s+([^>]*)>([\s\S]*?)<\/boltAction>/g;
 const ATTR_RE = /([A-Za-z][A-Za-z0-9_-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
 
 function parseAttrs(raw: string): Record<string, string> {
@@ -169,19 +173,35 @@ export function parseBoltActions(text: string): ParsedBoltArtifact[] {
     let droppedActions = 0;
     ACTION_RE.lastIndex = 0;
     let m: RegExpExecArray | null;
-    let completeActions = 0;
+    // R2-P3-S20-L5: count dropped actions from parse STRUCTURE, not
+    // raw substring counts — `<boltAction` inside a matched action's
+    // file CONTENT (e.g. documentation about Bolt) used to inflate
+    // droppedActions and report a partial application that never
+    // happened. Only open tags OUTSIDE matched action spans (an
+    // unclosed action) count.
+    let scannedTo = 0;
     while ((m = ACTION_RE.exec(block)) !== null) {
-      completeActions += 1;
+      const between = block.slice(scannedTo, m.index);
+      droppedActions += (between.match(/<boltAction\b/g) || []).length;
+      scannedTo = ACTION_RE.lastIndex;
       const action = actionFromMatch(m);
       if (action) actions.push(action);
       else droppedActions += 1;
     }
-    // An open tag with no close tag is a dropped action too.
-    const openTags = (block.match(/<boltAction\b/g) || []).length;
-    if (openTags > completeActions) droppedActions += openTags - completeActions;
+    droppedActions += (block.slice(scannedTo).match(/<boltAction\b/g) || []).length;
     artifacts.push({ title: titleMatch?.[1] ?? titleMatch?.[2] ?? '', actions, droppedActions });
   }
   return artifacts;
+}
+
+/** R2-P3-S20-L5: a plausible action open tag — `<boltAction` with
+ * attributes (`type=…` etc.), closed or still arriving. Bare prose
+ * mentions (`Use <boltAction> tags:`) do not count as dropped
+ * actions. */
+const PLAUSIBLE_ACTION_OPEN_RE = /<boltAction\s+[^>]*?(?:>|$)/g;
+function countPlausibleActionOpens(text: string): number {
+  PLAUSIBLE_ACTION_OPEN_RE.lastIndex = 0;
+  return (text.match(PLAUSIBLE_ACTION_OPEN_RE) || []).length;
 }
 
 function actionFromMatch(m: RegExpExecArray): BoltAction | null {
@@ -265,16 +285,15 @@ export class BoltActionParser {
       if (!events.length) break;
       events.sort((a, b) => a.index - b.index);
       const ev = events[0];
-      // An incomplete artifact/action open tag before the earliest
-      // complete event means more stream is coming — wait for it
-      // rather than misattributing the action that follows.
-      const incompleteAt = Math.min(
-        ...['<boltArtifact', '<boltAction'].map((tag) => {
-          const i = this.buffer.indexOf(tag);
-          return i >= 0 && i < ev.index ? i : Number.POSITIVE_INFINITY;
-        }),
-      );
-      if (Number.isFinite(incompleteAt)) break;
+      // R2-P3-S20-L5: no incomplete-tag guard here. A genuinely
+      // split tag (`<boltArtifact title="T"` at a chunk boundary)
+      // has NO complete event after it in the buffer yet — the loop
+      // breaks on empty events and the partial tag stays buffered.
+      // Once a complete event exists after an "incomplete" tag, that
+      // tag can never become a valid enclosing tag (its closing `>`
+      // would have to arrive after the event in stream order): it is
+      // prose mentioning `<boltAction>`, and the old guard wedged
+      // the stream on it forever, dropping every real action.
       if (ev.kind === 'open' && ev.match) {
         const titleMatch = ev.match[0].match(ARTIFACT_TITLE_RE);
         this.artifactTitle = titleMatch?.[1] ?? titleMatch?.[2] ?? '';
@@ -298,12 +317,21 @@ export class BoltActionParser {
     if (this.buffer.length > 1024 * 1024) {
       const lastOpen = this.buffer.lastIndexOf('<boltAction');
       if (lastOpen > 0 && this.buffer.length - lastOpen <= 1024 * 1024) {
+        // R2-P3-S20-L5: the discarded head may hold an incomplete
+        // action of its own — report it instead of dropping it
+        // silently while keeping the tail.
+        const head = this.buffer.slice(0, lastOpen);
+        const headDropped = countPlausibleActionOpens(head);
+        for (let i = 0; i < headDropped; i++) {
+          this.droppedOversizedActions += 1;
+          this.reportDropped(head.length, 'oversized bolt action');
+        }
         this.buffer = this.buffer.slice(lastOpen);
       } else {
         const droppedChars = this.buffer.length;
-        const droppedAction = lastOpen >= 0;
+        const droppedCount = countPlausibleActionOpens(this.buffer);
         this.buffer = '';
-        if (droppedAction) {
+        for (let i = 0; i < droppedCount; i++) {
           this.droppedOversizedActions += 1;
           this.reportDropped(droppedChars, 'oversized bolt action');
         }
@@ -316,7 +344,11 @@ export class BoltActionParser {
    * dropped instead of discarded silently. */
   finish(): void {
     this.parseChunk('');
-    if (this.buffer.includes('<boltAction')) {
+    // R2-P3-S20-L5: only a plausible (attribute-bearing) incomplete
+    // action counts — trailing prose mentioning `<boltAction>` is
+    // not a dropped action.
+    const incomplete = countPlausibleActionOpens(this.buffer);
+    for (let i = 0; i < incomplete; i++) {
       this.reportDropped(this.buffer.length, 'incomplete bolt action at end of stream');
     }
     this.buffer = '';
@@ -383,7 +415,15 @@ function sanitizeProjectPath(filePath: string): string | null {
   if (clean.some((seg) => seg === '..')) return null;
   if (clean[0] === '.git' || clean.includes('.git') || clean.includes('node_modules')) return null;
   const joined = clean.join('/');
-  return joined || null;
+  if (!joined) return null;
+  // R2-P3-S20-L6: secret-shaped files (.env, prod.env,
+  // router-keys.json, *.pem, credentials, id_rsa, firebase.ts, …)
+  // and secret-store directories (.ssh/…) must never be written
+  // into the preview-served project — every other write path
+  // consults the shared deny-list; Bolt was the bypass.
+  if (isArchiveExcludedBasename(joined)) return null;
+  if (clean.some((seg) => isSecretDirName(seg))) return null;
+  return joined;
 }
 
 export class BoltActionRunner {
@@ -531,7 +571,7 @@ export class BoltActionRunner {
   private async runFileAction(action: FileAction, signal?: AbortSignal): Promise<{ filePath: string; bytes: number }> {
     const clean = sanitizeProjectPath(action.filePath);
     if (!clean) {
-      throw new Error(`Refused file path (must stay inside the project dir, no .git / node_modules): ${action.filePath}`);
+      throw new Error(`Refused file path (must stay inside the project dir, no .git / node_modules / secret-shaped files): ${action.filePath}`);
     }
     const bytes = Buffer.byteLength(action.content || '', 'utf8');
     if (bytes > BOLT_MAX_FILE_BYTES) {

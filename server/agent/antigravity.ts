@@ -79,14 +79,24 @@ export const MAX_EXTRACTED_SNAPSHOT_BYTES = 500 * 1024 * 1024;
  * rejected, and the summed member sizes must fit the extracted cap.
  * Exported for the slice test.
  */
-export async function validateSnapshotTar(tarPath: string): Promise<void> {
-  const { stdout: namesOut } = await execFileAsync("tar", ["-tf", tarPath], {
-    timeout: TAR_TIMEOUT_MS,
-    maxBuffer: 16 * 1024 * 1024,
-  });
+/** R2-P3-S20-L1: member-count ceiling — the extracted-bytes cap
+ * alone let an archive with ~200k tiny files extract 200k inodes
+ * and make the collector stat every one sequentially. */
+export const MAX_SNAPSHOT_MEMBERS = 20000;
+
+/** Pure listing validation (exported for the slice test):
+ * `namesOut` is `tar -tf` output, `verboseOut` is `tar -tvf`. */
+export function validateSnapshotTarListing(namesOut: string, verboseOut: string): void {
+  let memberCount = 0;
   for (const rawName of namesOut.split("\n")) {
     const name = rawName.trim();
     if (!name) continue;
+    memberCount += 1;
+    if (memberCount > MAX_SNAPSHOT_MEMBERS) {
+      throw new Error(
+        `Antigravity snapshot tar rejected: too many members (over ${String(MAX_SNAPSHOT_MEMBERS)})`,
+      );
+    }
     if (path.isAbsolute(name) || name.startsWith("/")) {
       throw new Error(`Antigravity snapshot tar rejected: absolute member path ${name}`);
     }
@@ -94,20 +104,38 @@ export async function validateSnapshotTar(tarPath: string): Promise<void> {
       throw new Error(`Antigravity snapshot tar rejected: member escapes the snapshot dir: ${name}`);
     }
   }
-  const { stdout: verboseOut } = await execFileAsync("tar", ["-tvf", tarPath], {
-    timeout: TAR_TIMEOUT_MS,
-    maxBuffer: 16 * 1024 * 1024,
-  });
   let totalExtracted = 0;
+  let verboseCount = 0;
   for (const line of verboseOut.split("\n")) {
     if (!line.trim()) continue;
+    verboseCount += 1;
+    if (verboseCount > MAX_SNAPSHOT_MEMBERS) {
+      throw new Error(
+        `Antigravity snapshot tar rejected: too many members (over ${String(MAX_SNAPSHOT_MEMBERS)})`,
+      );
+    }
     const type = line[0];
     if (type === "l" || type === "h") {
       throw new Error(`Antigravity snapshot tar rejected: link member ${line.slice(0, 120)}`);
     }
+    // R2-P3-S20-L1: only regular files and directories may extract —
+    // character/block devices (`c`/`b`) and FIFOs (`p`) used to pass
+    // and be handed to `tar -xf` (as root, mknod succeeds).
+    if (type !== "-" && type !== "d") {
+      throw new Error(
+        `Antigravity snapshot tar rejected: special member type '${type}' ${line.slice(0, 120)}`,
+      );
+    }
     // GNU tar -tv: perms owner/group size date time name
     const fields = line.trim().split(/\s+/);
     const size = Number(fields[2]);
+    // R2-P3-S20-L1: an unparseable size used to contribute 0 to the
+    // extracted cap — fail validation instead of under-counting.
+    if (type === "-" && (!Number.isFinite(size) || size < 0)) {
+      throw new Error(
+        `Antigravity snapshot tar rejected: unparseable member size ${line.slice(0, 120)}`,
+      );
+    }
     if (Number.isFinite(size) && size > 0) totalExtracted += size;
     if (totalExtracted > MAX_EXTRACTED_SNAPSHOT_BYTES) {
       throw new Error(
@@ -115,6 +143,21 @@ export async function validateSnapshotTar(tarPath: string): Promise<void> {
       );
     }
   }
+}
+
+export async function validateSnapshotTar(
+  tarPath: string,
+  opts: { signal?: AbortSignal; timeoutMs?: number } = {},
+): Promise<void> {
+  const timeout = Math.max(1, Math.min(TAR_TIMEOUT_MS, opts.timeoutMs ?? TAR_TIMEOUT_MS));
+  const execOpts = {
+    timeout,
+    maxBuffer: 16 * 1024 * 1024,
+    ...(opts.signal ? { signal: opts.signal } : {}),
+  };
+  const { stdout: namesOut } = await execFileAsync("tar", ["-tf", tarPath], execOpts);
+  const { stdout: verboseOut } = await execFileAsync("tar", ["-tvf", tarPath], execOpts);
+  validateSnapshotTarListing(namesOut, verboseOut);
 }
 
 const SNAPSHOT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
@@ -365,14 +408,27 @@ async function downloadSnapshot(opts: {
   snapshotDir: string;
   fetchImpl: FetchLike;
   signal?: AbortSignal;
+  /** R2-P3-S20-L2: absolute task deadline — the snapshot phase
+   * (download + validation + extraction) must fit inside the time
+   * left, not extend the task minutes past timeoutMs. */
+  deadlineAt?: number;
 }): Promise<AntigravitySnapshotFile[]> {
+  const remainingMs = (): number =>
+    opts.deadlineAt === undefined
+      ? Number.POSITIVE_INFINITY
+      : opts.deadlineAt - Date.now();
+  if (remainingMs() <= 0) {
+    throw new Error("Antigravity snapshot skipped: task deadline already reached");
+  }
   const url =
     `${SNAPSHOT_BASE_URL}/files/environment-${opts.environmentId}:download` +
     `?alt=media`;
   // ERR-M4: bound the download (a hung snapshot fetch used to stall
   // the task forever) and cap the bytes (a runaway sandbox must not
   // fill the disk before extraction).
-  const downloadTimeout = AbortSignal.timeout(SNAPSHOT_DOWNLOAD_TIMEOUT_MS);
+  const downloadTimeout = AbortSignal.timeout(
+    Math.max(1, Math.min(SNAPSHOT_DOWNLOAD_TIMEOUT_MS, remainingMs())),
+  );
   const res = await opts.fetchImpl(url, {
     headers: { "x-goog-api-key": opts.apiKey },
     // R2-P2-S02-H1: a Stop during the download aborts the fetch too.
@@ -445,11 +501,23 @@ async function downloadSnapshot(opts: {
     // R2-P2-S20-M2: validate members + extracted size before
     // extracting, and never restore member permissions (setuid /
     // read-only dirs) on this host.
-    await validateSnapshotTar(tarPath);
+    // R2-P3-S20-L2: validation/extraction honour the abort signal
+    // and the remaining task budget — a Stop during extraction used
+    // to keep writing files for up to 60 s.
+    if (remainingMs() <= 0) {
+      throw new Error("Antigravity snapshot skipped: task deadline reached before extraction");
+    }
+    await validateSnapshotTar(tarPath, { signal: opts.signal, timeoutMs: remainingMs() });
+    if (remainingMs() <= 0) {
+      throw new Error("Antigravity snapshot skipped: task deadline reached before extraction");
+    }
     await execFileAsync(
       "tar",
       ["-xf", tarPath, "-C", opts.snapshotDir, "--no-same-owner", "--no-same-permissions"],
-      { timeout: TAR_TIMEOUT_MS },
+      {
+        timeout: Math.max(1, Math.min(TAR_TIMEOUT_MS, remainingMs())),
+        ...(opts.signal ? { signal: opts.signal } : {}),
+      },
     );
   } finally {
     await rm(stageDir, { recursive: true, force: true });
@@ -524,8 +592,17 @@ export async function startAntigravityTask(
     signal,
     // Aborted while create was in flight: the interaction exists now —
     // cancel it instead of leaving a remote run burning quota.
+    // R2-P3-S20-L2: delete its environment too — cancel alone leaked
+    // the sandbox on every abort path.
     (late) => {
-      void cancelAntigravityTask({ apiKey, interactionId: late.id, clientFactory });
+      void (async () => {
+        await cancelAntigravityTask({ apiKey, interactionId: late.id, clientFactory });
+        await deleteAntigravityEnvironment({
+          apiKey,
+          environmentId: late.environment_id ?? null,
+          clientFactory,
+        });
+      })();
     },
   );
   const interactionId = created.id;
@@ -539,27 +616,38 @@ export async function startAntigravityTask(
     opts.snapshotDir ??
     (await mkdtemp(path.join(tmpdir(), "antigravity-snapshot-")));
 
+  // R2-P3-S20-L2: every abort path cancels AND deletes the tracked
+  // environment (cancel alone leaked the sandbox on Stop).
+  const cancelAndDelete = async (): Promise<void> => {
+    await cancelAntigravityTask({ apiKey, interactionId, clientFactory });
+    await deleteAntigravityEnvironment({ apiKey, environmentId, clientFactory });
+  };
+
   const finishWithSnapshot = async (
     status: "completed" | "incomplete",
     interaction: AntigravityInteractionLike,
   ): Promise<AntigravityTaskResult> => {
-    const environmentId = interaction.environment_id ?? null;
+    // R2-P3-S20-L2: fall back to the tracked id — a terminal payload
+    // omitting environment_id used to skip the snapshot AND the
+    // delete even though the id was known from create/polls.
+    const envId = interaction.environment_id ?? environmentId;
     let files: AntigravitySnapshotFile[] = [];
-    if (environmentId) {
+    if (envId) {
       try {
         throwIfAborted(signal);
         files = await downloadSnapshot({
           apiKey,
-          environmentId,
+          environmentId: envId,
           snapshotDir,
           fetchImpl,
           signal,
+          deadlineAt: startedAt + timeoutMs,
         });
       } catch (err) {
         // R2-P2-S02-H1: an abort is not snapshot loss — clean up the
         // sandbox and propagate the cancellation.
         if (signal?.aborted) {
-          await deleteAntigravityEnvironment({ apiKey, environmentId, clientFactory });
+          await deleteAntigravityEnvironment({ apiKey, environmentId: envId, clientFactory });
           throw abortError(signal);
         }
         // Snapshot loss must not turn a real agent result into a throw —
@@ -572,14 +660,14 @@ export async function startAntigravityTask(
       // Best-effort cleanup: a leftover remote sandbox costs quota/retention.
       await deleteAntigravityEnvironment({
         apiKey,
-        environmentId,
+        environmentId: envId,
         clientFactory,
       });
     }
     return {
       status,
       interactionId,
-      environmentId,
+      environmentId: envId,
       outputText: interaction.output_text ?? "",
       usage: toUsage(interaction.usage),
       files,
@@ -591,7 +679,7 @@ export async function startAntigravityTask(
     // R2-P2-S02-H1: Stop / turn deadline — cancel the remote interaction
     // and reject now, not at the wall-clock cap.
     if (signal?.aborted) {
-      await cancelAntigravityTask({ apiKey, interactionId, clientFactory });
+      await cancelAndDelete();
       throw abortError(signal);
     }
     if (Date.now() - startedAt > timeoutMs) {
@@ -623,7 +711,7 @@ export async function startAntigravityTask(
         break;
       } catch (err) {
         if (signal?.aborted) {
-          await cancelAntigravityTask({ apiKey, interactionId, clientFactory });
+          await cancelAndDelete();
           throw abortError(signal);
         }
         pollError = err;
@@ -631,7 +719,7 @@ export async function startAntigravityTask(
           try {
             await abortableSleep(1000 * attempt, signal);
           } catch {
-            await cancelAntigravityTask({ apiKey, interactionId, clientFactory });
+            await cancelAndDelete();
             throw abortError(signal as AbortSignal);
           }
         }
@@ -671,7 +759,7 @@ export async function startAntigravityTask(
       if (current.status === "failed") {
         await deleteAntigravityEnvironment({
           apiKey,
-          environmentId: current.environment_id ?? null,
+          environmentId,
           clientFactory,
         });
         throw new Error(failureMessage(current));
@@ -682,7 +770,7 @@ export async function startAntigravityTask(
         // leaked the remote sandbox until Google-side retention reaped it.
         await deleteAntigravityEnvironment({
           apiKey,
-          environmentId: current.environment_id ?? null,
+          environmentId,
           clientFactory,
         });
         throw new Error(
@@ -692,7 +780,7 @@ export async function startAntigravityTask(
       // requires_action: the agent needs human input this client cannot give.
       await deleteAntigravityEnvironment({
         apiKey,
-        environmentId: current.environment_id ?? null,
+        environmentId,
         clientFactory,
       });
       throw new Error(
@@ -702,7 +790,7 @@ export async function startAntigravityTask(
     try {
       await abortableSleep(pollMs, signal);
     } catch {
-      await cancelAntigravityTask({ apiKey, interactionId, clientFactory });
+      await cancelAndDelete();
       throw abortError(signal as AbortSignal);
     }
   }

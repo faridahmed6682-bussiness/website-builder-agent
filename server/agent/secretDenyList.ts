@@ -46,6 +46,9 @@ export const SECRET_BASENAMES: ReadonlySet<string> = new Set([
   'id_ecdsa_sk',
   'id_ed25519_sk',
   'credentials.json',
+  // R2-P3-S20-M3: the generic auth store name (Docker/registry and
+  // assorted CLI tools keep tokens in auth.json).
+  'auth.json',
   '.git-credentials',
   '.oauth-config.json',
   'firebase-enc-key',
@@ -102,7 +105,33 @@ export function isSecretBasename(name: string): boolean {
   if (base.includes('-firebase-adminsdk-') && base.endsWith('.json')) return true;
   if (base.endsWith('.pem') || base.endsWith('.key') || base.endsWith('.p12')
     || base.endsWith('.pfx') || base.endsWith('.keystore') || base.endsWith('.jks')) return true;
+  // R2-P3-S20-M3: the leading-`.env` prefix rule missed the equally
+  // common suffix form (`prod.env`, `staging.env`, `app.env`), and
+  // only exact `secrets.json` was listed (`secrets.yaml`,
+  // `secret.json`, `credentials.yml` were collected/writable). The
+  // extension list is deliberate: `secret.ts` is ordinary code, not a
+  // secret store.
+  if (base.endsWith('.env')) return true;
+  if (/^secrets?\.(json|ya?ml|toml|ini|env|properties|txt)$/.test(base)) return true;
+  if (/^credentials?\.(json|ya?ml|toml|ini|env|properties|txt)$/.test(base)) return true;
+  if (/^id_(rsa|ed25519|ecdsa|dsa)/.test(base)) return true;
   return false;
+}
+
+/** Directory names that are secret stores wherever they sit
+ * (R2-P3-S20-M3): `.docker/config.json` holds registry auth,
+ * `.kube/config` cluster credentials, `.aws/*` cloud keys,
+ * `.gnupg/*` private keys, `.ssh/*` private keys. Basename checks
+ * alone never catch these — the files inside have innocent names
+ * (`config`, `config.json`). Walkers/writers must refuse the whole
+ * directory. */
+export const SECRET_DIR_NAMES: ReadonlySet<string> = new Set([
+  '.ssh', '.aws', '.gnupg', '.docker', '.kube', '.azure',
+]);
+
+/** True when a path segment names a secret-store directory. */
+export function isSecretDirName(name: string): boolean {
+  return SECRET_DIR_NAMES.has((name || '').toLowerCase());
 }
 
 /** Basenames excluded from archives/snapshots/clones/downloads IN

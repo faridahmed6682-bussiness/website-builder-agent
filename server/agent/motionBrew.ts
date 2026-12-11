@@ -68,15 +68,34 @@ export function motionBrewDepsForImports(code: string): string[] {
   // dynamic imports (`await import('three')`) and `require('clsx')`
   // count too — the old line-anchored import-only scan missed all
   // three, so their packages were never installed.
+  // R2-P3-S20-L10: capture the import/export clause so type-only
+  // forms (`import type {…} from`, `export type … from`,
+  // `import { type X } from`) can be excluded — they are erased at
+  // compile time and installing them is a phantom install.
   const specRe =
-    /(?:^\s*import\s+(?:[^'"]*?\bfrom\s*)?|^\s*export\s+[^'"]*?\bfrom\s*|\bimport\s*\(\s*|\brequire\s*\(\s*)['"]([^'"]+)['"]/gm;
+    /(?:^\s*(import|export)\s+([^'"]*?)\bfrom\s*|^\s*import\s+|\bimport\s*\(\s*|\brequire\s*\(\s*)['"]([^'"]+)['"]/gm;
   for (const m of stripped.matchAll(specRe)) {
-    const spec = m[1];
-    if (!spec || spec.startsWith('.') || spec.startsWith('/') || spec.startsWith('@/') || spec.startsWith('node:')) continue;
+    const clause = (m[2] || '').trim();
+    const spec = m[3];
+    if (clause) {
+      if (/^type(?:\s|\{|$)/.test(clause)) continue;
+      // `import { type A, type B } from 'pkg'` — every binding is
+      // type-only, so the whole import is erased too.
+      const braced = /^\{([^}]*)\}$/.exec(clause);
+      if (braced && braced[1].split(',').every((part) => /^\s*type\s+\S/.test(part))) continue;
+    }
+    // R2-P3-S20-L10: URL/CDN specifiers (`https://esm.sh/gsap`),
+    // virtual modules (`virtual:icons`) and path aliases (`~/lib`,
+    // `$lib/x`, `#imports`) are not npm packages — the old scan
+    // handed `https:` / `~` / `$lib` to the installer.
+    if (!spec || spec.startsWith('.') || spec.startsWith('/') || spec.startsWith('@/')) continue;
+    if (spec.includes(':') || spec.startsWith('~') || spec.startsWith('$') || spec.startsWith('#')) continue;
     // Map any specifier to its package: subpaths collapse to the
     // package (`clsx/dist/...` -> clsx, `motion/react` -> motion) and
     // scoped packages keep both segments (`@gsap/react`,
-    // `@react-three/fiber/...` -> @react-three/fiber).
+    // `@react-three/fiber/...` -> @react-three/fiber). A bare scope
+    // (`@scope` with no package segment) is not a package.
+    if (spec.startsWith('@') && !/^@[^/]+\/[^/]+/.test(spec)) continue;
     const pkg = spec.startsWith('@')
       ? spec.split('/').slice(0, 2).join('/')
       : spec.split('/')[0];

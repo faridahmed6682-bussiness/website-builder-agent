@@ -80,33 +80,57 @@ export function getAxeGzipBase64(): string {
   return cachedGzipBase64;
 }
 
+// R2-P3-S20-L9: defineProperty replaces any page-planted accessor
+// for the chunks global (a plain assignment would invoke a hostile
+// setter / be swallowed by it).
 const AXE_INIT_EXPR =
-  '(() => { window.__nxAxeChunks = []; return true; })()';
+  "(() => { Object.defineProperty(window, '__nxAxeChunks', { value: [], writable: true, configurable: true }); return true; })()";
 
-// R2-P2-S20-L12: ALWAYS inject our own axe under a namespaced global
-// and run that — the old `if (!window.axe)` trusted a page-supplied
+// R2-P2-S20-L12 + R2-P3-S20-L9: ALWAYS inject our own axe and run
+// that — the old `if (!window.axe)` trusted a page-supplied
 // `window.axe` (its own copy, or a stub returning no violations), so a
-// built site could report a clean scan it never underwent. The chunk
-// payload length is verified too, so a page tampering with
-// `window.__nxAxeChunks` between evaluate calls fails loudly instead
-// of silently scanning with something else. The page's own
-// `window.axe` (if any) is restored afterwards.
+// built site could report a clean scan it never underwent. The
+// capture now goes through a module/exports shim (never the
+// page-controlled `window.axe` accessor), the chunk payload length
+// is verified, join/atob are not trusted, the loaded axe must carry
+// a version + run function, and nothing is left on the page.
 function axeDecompressAndRunExpr(expectedB64Length: number): string {
   return [
   '(async () => {',
   '  try {',
-  "    const b64 = (window.__nxAxeChunks || []).join('');",
+  // R2-P3-S20-L9: manual join + manual base64 decode — page
+  // overrides of Array.prototype.join / atob must not be able to
+  // substitute a same-length stub payload.
+  "    let b64 = '';",
+  '    const chunks = window.__nxAxeChunks || [];',
+  '    for (let i = 0; i < chunks.length; i++) b64 += chunks[i];',
   `    if (b64.length !== ${String(expectedB64Length)}) throw new Error('axe payload length mismatch');`,
-  '    const bin = atob(b64);',
-  '    const bytes = new Uint8Array(bin.length);',
-  '    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);',
+  "    const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';",
+  '    const bytes = new Uint8Array(Math.floor(b64.length * 3 / 4));',
+  '    let bi = 0;',
+  '    for (let i = 0; i < b64.length; i += 4) {',
+  '      const a = B64.indexOf(b64[i]);',
+  '      const b = B64.indexOf(b64[i + 1]);',
+  "      const c = b64[i + 2] === '=' ? -1 : B64.indexOf(b64[i + 2]);",
+  "      const d = b64[i + 3] === '=' ? -1 : B64.indexOf(b64[i + 3]);",
+  '      if (a < 0 || b < 0 || c < -1 || d < -1) throw new Error(\'axe payload decode failed\');',
+  '      bytes[bi++] = (a << 2) | (b >> 4);',
+  '      if (c >= 0) bytes[bi++] = ((b & 15) << 4) | (c >> 2);',
+  '      if (d >= 0) bytes[bi++] = ((c & 3) << 6) | d;',
+  '    }',
   "    const ds = new DecompressionStream('gzip');",
-  '    const src = await new Response(new Blob([bytes]).stream().pipeThrough(ds)).text();',
-  '    const prevAxe = window.axe;',
-  '    (0, eval)(src);',
-  '    const nxAxe = window.axe;',
-  '    window.__nxAxe = nxAxe;',
-  '    if (prevAxe) window.axe = prevAxe; else delete window.axe;',
+  '    const src = await new Response(new Blob([bytes.subarray(0, bi)]).stream().pipeThrough(ds)).text();',
+  // R2-P3-S20-L9: capture axe through a module/exports shim, never
+  // through window.axe — a page pre-defining an accessor there
+  // (get: () => stub, set: () => {}) used to make the scan run the
+  // stub and report its fabricated clean result. The UMD bundle
+  // takes the CommonJS branch when module/exports are in scope.
+  // Nothing is left behind on the page (no __nxAxe global).
+  '    const moduleShim = { exports: {} };',
+  "    const loadAxe = new Function('module', 'exports', 'define', src);",
+  '    loadAxe(moduleShim, moduleShim.exports, undefined);',
+  '    const nxAxe = moduleShim.exports;',
+  "    if (!nxAxe || typeof nxAxe.run !== 'function' || typeof nxAxe.version !== 'string') throw new Error('axe payload did not initialise');",
   '    delete window.__nxAxeChunks;',
   "    const res = await nxAxe.run(document, { resultTypes: ['violations'] });",
   '    const rawViolations = Array.isArray(res && res.violations) ? res.violations : [];',
@@ -144,6 +168,7 @@ function axeDecompressAndRunExpr(expectedB64Length: number): string {
   '    }',
   '    return out;',
   '  } catch (err) {',
+  '    try { delete window.__nxAxeChunks; } catch (e) {}',
   '    return JSON.stringify({ error: String(err && err.message ? err.message : err) });',
   '  }',
   '})()',
@@ -202,32 +227,35 @@ export function parseAxeEvaluateResult(raw: unknown): {
     return { violations: [], totalViolations: 0, error: 'evaluate returned non-object payload' };
   }
   if (typeof obj.error === 'string' && obj.error) {
-    return { violations: [], totalViolations: 0, error: obj.error };
+    return { violations: [], totalViolations: 0, error: obj.error.slice(0, 500) };
   }
 
-  const rawViolations = Array.isArray(obj.violations) ? obj.violations : [];
+  // R2-P3-S20-L9: cap every array/string/count from the page
+  // payload — it is page-controlled data, and unbounded violations/
+  // nodes/strings flowed straight into findings and model context.
+  const rawViolations = Array.isArray(obj.violations) ? obj.violations.slice(0, 50) : [];
   const violations: AxeViolationItem[] = [];
   for (const item of rawViolations) {
     const rec = asRecord(item);
     if (!rec) continue;
     const impact = rec.impact;
     if (impact !== 'critical' && impact !== 'serious') continue;
-    const id = typeof rec.id === 'string' ? rec.id : 'unknown';
-    const help = typeof rec.help === 'string' ? rec.help : id;
-    const helpUrl = typeof rec.helpUrl === 'string' && rec.helpUrl ? rec.helpUrl : undefined;
+    const id = typeof rec.id === 'string' ? rec.id.slice(0, 200) : 'unknown';
+    const help = typeof rec.help === 'string' ? rec.help.slice(0, 500) : id;
+    const helpUrl = typeof rec.helpUrl === 'string' && rec.helpUrl ? rec.helpUrl.slice(0, 500) : undefined;
     // R2-P2-S20-L12: clamp out-of-range counts from the page payload.
     const nodesCount = typeof rec.nodesCount === 'number' && Number.isFinite(rec.nodesCount)
-      ? Math.max(0, Math.floor(rec.nodesCount))
+      ? Math.min(100000, Math.max(0, Math.floor(rec.nodesCount)))
       : 0;
-    const nodesRaw = Array.isArray(rec.nodes) ? rec.nodes : [];
+    const nodesRaw = Array.isArray(rec.nodes) ? rec.nodes.slice(0, 10) : [];
     const nodes: AxeViolationNode[] = [];
     for (const n of nodesRaw) {
       const nRec = asRecord(n);
       if (!nRec) continue;
       const target = Array.isArray(nRec.target)
-        ? nRec.target.filter((t): t is string => typeof t === 'string')
+        ? nRec.target.filter((t): t is string => typeof t === 'string').slice(0, 10).map((t) => t.slice(0, 300))
         : [];
-      const failureSummary = typeof nRec.failureSummary === 'string' ? nRec.failureSummary : '';
+      const failureSummary = typeof nRec.failureSummary === 'string' ? nRec.failureSummary.slice(0, 500) : '';
       nodes.push({ target, failureSummary });
     }
     violations.push({
@@ -240,12 +268,12 @@ export function parseAxeEvaluateResult(raw: unknown): {
     });
   }
 
-  const totalViolations = Math.max(
+  const totalViolations = Math.min(100000, Math.max(
     violations.length,
     typeof obj.totalViolations === 'number' && Number.isFinite(obj.totalViolations)
       ? Math.max(0, Math.floor(obj.totalViolations))
       : violations.length,
-  );
+  ));
 
   return { violations, totalViolations };
 }
@@ -345,7 +373,14 @@ export async function runAxeAccessibilityScan(
 
   const customPing = options?.pingFn;
   if (usingDefaultWorker || customPing) {
-    const alive = await (customPing ? customPing() : pingWorker());
+    // R2-P3-S20-L9: a throwing ping used to propagate out of the
+    // documented never-throws contract — degrade like a dead worker.
+    let alive = false;
+    try {
+      alive = await (customPing ? customPing() : pingWorker());
+    } catch {
+      alive = false;
+    }
     if (!alive) {
       return {
         ran: false,
