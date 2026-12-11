@@ -393,11 +393,11 @@ try {
   await evalJs(`document.querySelector('[aria-label="Switch Mode"]')?.click(); 'ok'`);
   await sleep(600);
   await evalJs(`[...document.querySelectorAll('button')].find(b => b.textContent.includes('Image Artist'))?.click(); 'ok'`);
-  await waitFor(`document.querySelector('input[placeholder*="ছবির"]') ? 'image-input' : null`, 'Image mode input');
+  await waitFor(`document.querySelector('textarea[placeholder*="ছবির"]') ? 'image-input' : null`, 'Image mode input');
   await sleep(800);
   const fb = asRecord(await evalJs(`(() => {
     const r = (el) => el ? (() => { const b = el.getBoundingClientRect(); return { x: b.x, y: b.y, width: b.width, height: b.height, right: b.right, bottom: b.bottom }; })() : null;
-    const input = document.querySelector('input[placeholder*="ছবির"]');
+    const input = document.querySelector('textarea[placeholder*="ছবির"]');
     const row = input ? input.closest('div.rounded-2xl') : null;
     const send = document.querySelector('[aria-label="Send"]');
     const imagePlus = document.querySelector('[aria-label^="Upload a design"]');
