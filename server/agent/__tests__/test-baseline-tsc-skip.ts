@@ -27,9 +27,11 @@
 //      null, while a symlink to a dir inside `projects/` resolves to
 //      its real path;
 //  (l) L6: a project dir that is a file skips, never throws;
-//  (m) L6: uppercase-only extensions (`.TS`/`.Tsx`) count as no
-//      TypeScript — documented: tsc's default include matching is
-//      case-sensitive on Linux, so the skip matches tsc behaviour.
+//  (m) uppercase-only extensions (`.TS`/`.Tsx`) DO count as
+//      TypeScript (R2-P3-S12-L5: extension matching is
+//      case-insensitive — a `.TSX` file was invisible to every
+//      walk). The baseline then follows the normal path (here:
+//      no tsconfig, so unavailable, tsc never runs).
 //  (n) H2: a project with `.ts` files but NO `tsconfig.json` reports
 //      `unavailable` with no baseline and never runs tsc — the repo's
 //      local tsc (TypeScript Native 7.x) prints its help text and
@@ -198,19 +200,19 @@ await check('.tsx file counts as TypeScript', async () => {
   assert.strictEqual(await projectHasTypeScript(TSX_DIR), true);
 });
 
-// (m) uppercase extensions: `.TS`-only is a skip, matching tsc's
-// case-sensitive include matching on Linux — a `.TS` file is not
-// type-checked by tsc there either, so skipping is the honest result.
-await check('uppercase extensions only (.TS/.Tsx) count as no TypeScript', async () => {
+// (m) uppercase extensions count as TypeScript (R2-P3-S12-L5
+// case-insensitive matching); with no tsconfig the baseline is
+// unavailable and tsc still never runs.
+await check('uppercase extensions only (.TS/.Tsx) count as TypeScript', async () => {
   const dir = await makeProject('upper_only', {
     'src/app.TS': 'export const x: number = 1;\n',
     'src/App.Tsx': 'export default function App() { return null; }\n',
   });
-  assert.strictEqual(await projectHasTypeScript(dir), false);
+  assert.strictEqual(await projectHasTypeScript(dir), true);
   const mock = makeMockExec({});
   const result = await runReviewerBaselineTsc(dir, { execFn: mock.fn, repoRoot: NO_TSC_ROOT });
-  assert.strictEqual(mock.calls.length, 0, 'tsc must not run for uppercase-only extensions');
-  assert.strictEqual(result.status, 'skipped');
+  assert.strictEqual(mock.calls.length, 0, 'tsc must not run without a tsconfig');
+  assert.strictEqual(result.status, 'unavailable');
   assert.strictEqual(result.hasBaseline, false);
 });
 
