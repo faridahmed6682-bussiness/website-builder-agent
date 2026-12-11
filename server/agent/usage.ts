@@ -147,11 +147,29 @@ function normalisePersistedRow(raw: unknown): PersistedTurnUsage | null {
     : t.promptTokens + t.completionTokens;
   t.cachedTokens = nonNegNum(t.cachedTokens);
   t.toolCalls = nonNegNum(t.toolCalls);
+  // R2-P2-S17-L3: timestamps + booleans were unvalidated — an object
+  // startedAt reached the Usage tab as Invalid Date / a React-child
+  // crash, and a string `estimated` rendered as truthy. Repair to
+  // renderable types like every other field.
+  t.startedAt = nonNegNum(t.startedAt);
+  t.endedAt = nonNegNum(t.endedAt) || t.startedAt;
+  t.estimated = t.estimated === true;
+  t.directServed = t.directServed === true;
+  if (t.stepsDropped !== undefined) t.stepsDropped = nonNegNum(t.stepsDropped);
   const steps: unknown[] = [];
   for (const s of t.steps as unknown[]) {
     if (typeof s !== 'object' || s === null) continue;
     const step = s as PersistedTurnUsage['steps'][number];
     step.agent = knownAgent(typeof step.agent === 'string' ? step.agent : '');
+    // R2-P2-S17-L3: step kind/model/provider/keyName/note/estimated
+    // were kept verbatim — a crafted row could put objects into the
+    // Usage tab render. Allow-list the kind, keep strings only.
+    const KINDS = ['llm', 'tool', 'plan', 'review', 'vision', 'direct'];
+    step.kind = (KINDS.includes(step.kind as string) ? step.kind : 'llm') as typeof step.kind;
+    for (const k of ['model', 'provider', 'keyName', 'note'] as const) {
+      if (typeof step[k] !== 'string') delete step[k];
+    }
+    step.estimated = step.estimated === true;
     step.requests = nonNegNum(step.requests);
     step.promptTokens = nonNegNum(step.promptTokens);
     step.completionTokens = nonNegNum(step.completionTokens);
@@ -252,7 +270,20 @@ export function addLlmStep(
   u: TurnUsage,
   step: Omit<UsageStep, 'requests' | 'agent'> & { requests?: number; agent?: AgentName },
 ): void {
-  u.steps.push({ requests: 1, agent: 'main', ...step });
+  // R2-P2-S17-L5: clamp provider numerics at this one choke point —
+  // provider usage extraction checks only typeof === 'number', so a
+  // JSON 1e999 (Infinity) or a negative count used to poison turn /
+  // session / job totals (Infinity serialises to null on disk). Disk
+  // rows were already clamped at load; the live path was not.
+  u.steps.push({
+    ...step,
+    requests: step.requests === undefined ? 1 : nonNegNum(step.requests),
+    agent: knownAgent(step.agent ?? 'main'),
+    tier: step.tier === 0 || step.tier === 1 || step.tier === 2 ? step.tier : 2,
+    promptTokens: nonNegNum(step.promptTokens),
+    completionTokens: nonNegNum(step.completionTokens),
+    ...(step.cachedTokens === undefined ? {} : { cachedTokens: nonNegNum(step.cachedTokens) }),
+  });
 }
 
 export function addToolCall(u: TurnUsage, cached: boolean): void {
@@ -333,27 +364,35 @@ export function usageTotals(u: TurnUsage): UsageTotals {
     vision: 0,
   };
   for (const s of u.steps) {
-    requests += s.requests;
-    promptTokens += s.promptTokens;
-    completionTokens += s.completionTokens;
-    cachedTokens += s.cachedTokens ?? 0;
+    // R2-P2-S17-L5: clamp again here — steps can reach the ledger
+    // without addLlmStep (hand-built / disk-shaped totals), and one
+    // Infinity/negative must never poison the sums.
+    const sRequests = nonNegNum(s.requests);
+    const sPrompt = nonNegNum(s.promptTokens);
+    const sCompletion = nonNegNum(s.completionTokens);
+    const sCached = nonNegNum(s.cachedTokens ?? 0);
+    const sTier: CostTier = s.tier === 0 || s.tier === 1 || s.tier === 2 ? s.tier : 2;
+    requests += sRequests;
+    promptTokens += sPrompt;
+    completionTokens += sCompletion;
+    cachedTokens += sCached;
     if (s.estimated) estimated = true;
-    byTier[s.tier].requests += s.requests;
-    byTier[s.tier].tokens += s.promptTokens + s.completionTokens;
+    byTier[sTier].requests += sRequests;
+    byTier[sTier].tokens += sPrompt + sCompletion;
     // Steps loaded from disk JSON may carry an agent name this version does
     // not know — fall back to 'main' instead of crashing on undefined.
     const a = byAgent[knownAgent(s.agent)];
-    a.requests += s.requests;
-    a.tokens += s.promptTokens + s.completionTokens;
+    a.requests += sRequests;
+    a.tokens += sPrompt + sCompletion;
     // R3 MEMORY M4: keep the prompt/completion split alongside the
     // aggregates — retained steps are trimmed, so this cannot be
     // recomputed from `steps` later.
     const pc = byAgentPc[knownAgent(s.agent)];
-    pc.promptTokens += s.promptTokens;
-    pc.completionTokens += s.completionTokens;
+    pc.promptTokens += sPrompt;
+    pc.completionTokens += sCompletion;
     // Slice 1: cached tokens per agent, same provenance as byAgentPc.
     const ca = knownAgent(s.agent);
-    byAgentCached[ca] += s.cachedTokens ?? 0;
+    byAgentCached[ca] += sCached;
   }
   return {
     requests,
@@ -514,8 +553,8 @@ export function byAgentPromptCompletion(totals: UsageTotals): Record<AgentName, 
       // missing agent reads as 0 via finiteNum.
       const bucket = totals.byAgentPc[a] as { promptTokens?: unknown; completionTokens?: unknown } | undefined;
       out[a] = {
-        promptTokens: finiteNum(bucket?.promptTokens),
-        completionTokens: finiteNum(bucket?.completionTokens),
+        promptTokens: nonNegNum(bucket?.promptTokens),
+        completionTokens: nonNegNum(bucket?.completionTokens),
       };
     }
     return out;
@@ -531,8 +570,8 @@ export function byAgentPromptCompletion(totals: UsageTotals): Record<AgentName, 
   };
   for (const s of totals.steps) {
     const a = byAgent[knownAgent(s.agent)];
-    a.promptTokens += finiteNum(s.promptTokens);
-    a.completionTokens += finiteNum(s.completionTokens);
+    a.promptTokens += nonNegNum(s.promptTokens);
+    a.completionTokens += nonNegNum(s.completionTokens);
   }
   return byAgent;
 }
@@ -559,14 +598,16 @@ export function sessionUsageSummary(sessionId: string): {
   let toolCacheHits = 0;
   let directTurns = 0;
   for (const t of list) {
-    requests += t.requests;
-    totalTokens += t.totalTokens;
-    toolCalls += t.toolCalls;
-    toolCacheHits += t.toolCacheHits;
+    // R2-P2-S17-L5: clamp — a hand-built/legacy totals object must
+    // not poison the session summary with Infinity/negatives.
+    requests += nonNegNum(t.requests);
+    totalTokens += nonNegNum(t.totalTokens);
+    toolCalls += nonNegNum(t.toolCalls);
+    toolCacheHits += nonNegNum(t.toolCacheHits);
     if (t.directServed) directTurns++;
     (Object.keys(byTier) as unknown as CostTier[]).forEach((k) => {
-      byTier[k].requests += t.byTier[k].requests;
-      byTier[k].tokens += t.byTier[k].tokens;
+      byTier[k].requests += nonNegNum(t.byTier?.[k]?.requests);
+      byTier[k].tokens += nonNegNum(t.byTier?.[k]?.tokens);
     });
   }
   return { turns: list.length, requests, totalTokens, toolCalls, toolCacheHits, directTurns, byTier };
@@ -878,8 +919,8 @@ export async function agentUsageSummary(ownerKey?: string): Promise<{
       } else {
         for (const s of t.steps) {
           const a = byAgentPc[knownAgent(s.agent)];
-          a.promptTokens += finiteNum(s.promptTokens);
-          a.completionTokens += finiteNum(s.completionTokens);
+          a.promptTokens += nonNegNum(s.promptTokens);
+          a.completionTokens += nonNegNum(s.completionTokens);
         }
       }
       continue;

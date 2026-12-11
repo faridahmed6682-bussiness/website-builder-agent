@@ -43,7 +43,7 @@ import path from 'path';
 import { chatOnce, cheapChain, codingChain } from './llmClient.ts';
 import { antigravityCoderFn } from './antigravityCoder.ts';
 import { KARPATHY_GUIDELINES } from './karpathyGuidelines.ts';
-import { planSliceForPart, isProtectedWorkspaceFile, SITE_ASSET_EXTENSIONS, SESSION_WRITABLE_CONFIG_FILES } from './planFile.ts';
+import { planSliceForPart, SITE_ASSET_EXTENSIONS, normalizePlanFile, parsePlanFileList, extractPlanFiles } from './planFile.ts';
 /** Re-exported for existing importers — the set itself lives in planFile.ts (R1 L13). */
 export { SITE_ASSET_EXTENSIONS };
 import { listRouterKeys, type RouterKey, type RouterProvider } from '../router/keys.ts';
@@ -356,79 +356,12 @@ function sessionTargetKey(f: string, sessionId?: string): string {
   return sessionFileTarget(f, sessionId).toLowerCase();
 }
 
-/** Normalise a planner-mentioned path to a safe workspace-relative file, or null.
- * Shares normalizeCoderPath (M32) — backslashes, `./`, leading slashes and
- * quotes are handled the same on both sides, and the `projects/`/`src/`
- * prefix match is case-insensitive. Bare site-asset files (`products.html`,
- * `shop.js`, `shop.css`, `posts.json`) are returned BARE (C1/H12): the old
- * code rewrote bare `*.html` to a session-less `projects/<file>` that
- * sessionTargetFile then passed through untouched, so pages landed in the
- * GLOBAL projects/ dir. The bare form lets sessionTargetFile place the
- * file under projects/<session>/ instead. */
-function normalizePlanFile(raw: string, sessionId?: string | null): string | null {
-  const f0 = normalizeCoderPath(raw);
-  if (!f0 || f0.includes('..')) return null;
-  let f = f0;
-  const prefix = /^(projects|src)\//i.exec(f);
-  if (prefix) f = `${prefix[1].toLowerCase()}${f.slice(prefix[1].length)}`;
-  const base = (f.split('/').pop() || '').toLowerCase();
-  // Session-aware (BVF §1 step 1): a bare scaffold name (package.json /
-  // tsconfig.json / vite.config.ts) is a session-targeted file when a
-  // session id is available — the planner prompt spells them bare, so
-  // refusing them here dropped all three before any coder saw them.
-  // Without a session the repo-root protection is unchanged (refused).
-  const safe = (sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
-  if (safe && !f.includes('/') && SESSION_WRITABLE_CONFIG_FILES.has(base)) {
-    return `projects/${safe}/${base}`;
-  }
-  // Session-aware: projects/<session>/package.json (and tsconfig.json /
-  // vite.config.ts) pass; bare, repo-root and global projects/<file>
-  // protected names stay refused.
-  if (isProtectedWorkspaceFile(f)) return null;
-  if (f.startsWith('projects/') || f.startsWith('src/')) return f;
-  // PAR-M1: any other relative path with a directory component is a real
-  // file (components/Navbar.tsx, lib/utils.ts, ...) — the old code dropped
-  // it, so coders never received it. sessionFileTarget places it under
-  // projects/<session>/; the executor ownership guard still enforces
-  // foreign paths. Bare names keep the site-asset allowlist below, so a
-  // stray word never becomes a file.
-  if (f.includes('/')) return f;
-  if (!f.includes('/')) {
-    const ext = base.includes('.') ? (base.split('.').pop() || '') : '';
-    if (ext && SITE_ASSET_EXTENSIONS.has(ext)) return f;
-  }
-  return null;
-}
+// R2-P2-S17-M2: normalizePlanFile lives in planFile.ts (imported
+// above) — the duplicate copy here diverged from planFile's
+// extractor/parser, so tasks.md and the coders disagreed on files.
 
-/** Split one PARTS line's file list (H14): split on commas AND semicolons
- * AND the word `and`; strip trailing sentence punctuation (`.`, `;`, `)`)
- * and parentheticals (`index.html (home)`) per token; reject tokens that
- * still contain whitespace; dedupe within the part on the session target
- * (M34). */
-function parsePartFileList(raw: string, sessionId?: string): string[] {
-  const out: string[] = [];
-  const seen = new Set<string>();
-  // A "files:" label may ride along (files on the next line: `files: a, b`).
-  const list = raw.replace(/^\s*files?\s*:\s*/i, '');
-  // L1: split on commas/semicolons and on the word `and` ONLY when it is
-  // whitespace-delimited. `\band\b` also splits inside hyphenated names
-  // (`salt-and-pepper.js` → `salt-` + `-pepper.js`, a phantom file), so
-  // the `and` separator must be flanked by whitespace. Padding with a
-  // space makes a leading/trailing `and` whitespace-delimited too.
-  for (let tok of ` ${list} `.split(/[,;]|\s+and\s+/i)) {
-    tok = tok.trim().replace(/\s*\([^)]*\)\s*$/, '').trim();
-    tok = tok.replace(/[.,;)]+$/, '').replace(/^\(+/, '').trim();
-    tok = tok.replace(/^['"`]+|['"`]+$/g, '').trim();
-    if (!tok || /\s/.test(tok)) continue;
-    const f = normalizePlanFile(tok, sessionId);
-    if (!f) continue;
-    const key = sessionTargetKey(f, sessionId);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(f);
-  }
-  return out;
-}
+// R2-P2-S17-M2: one PARTS file-list parser, in planFile.ts.
+const parsePartFileList = parsePlanFileList;
 
 /** Split a plan's files into at most `count` parts, keeping every file
  * covered without ballooning one part (H13): files are dealt contiguously
@@ -461,41 +394,11 @@ function balanceParts(parts: BuildPart[], count: number, forceRebalance = false)
 
 /** Mine every file the plan text names (M30 rules: projects//src/-prefixed
  * paths plus bare site-asset names), normalised + deduped on the session
- * target. Shared by the fallback chunking below and the PARTS union step
- * — one mining implementation, so a file the fallback would find is also
- * found by the union. */
+ * target. R2-P2-S17-M2: delegates to planFile.extractPlanFiles — the ONE
+ * miner — so the parallel build and tasks.md list exactly the same files
+ * (the two copies had diverged on extensions/bare names/case). */
 function minePlanFiles(planText: string, sessionId?: string): string[] {
-  const found: string[] = [];
-  const seen = new Set<string>();
-  const collect = (raw: string): void => {
-    const f = normalizePlanFile(raw, sessionId);
-    if (!f) return;
-    const key = sessionTargetKey(f, sessionId);
-    if (seen.has(key)) return;
-    seen.add(key);
-    found.push(f);
-  };
-  // M30: widen the extension set (.svg, .xml, .webmanifest, .md, …) and
-  // also match BARE site-asset names (shop.js, posts.json) with no
-  // projects//src/ prefix. The bare name class allows dots so a dotted
-  // scaffold name (vite.config.ts) matches whole instead of matching
-  // only its tail.
-  const exts = [...SITE_ASSET_EXTENSIONS].join('|');
-  const prefixedRe = new RegExp(`\\b((?:projects\\/|src\\/)[A-Za-z0-9_.\\-/]+\\.(?:${exts}))\\b`, 'g');
-  const bareRe = new RegExp(`\\b([A-Za-z0-9_.-]+\\.(?:${exts}))\\b`, 'g');
-  let m: RegExpExecArray | null;
-  while ((m = prefixedRe.exec(planText))) collect(m[1]);
-  // Bare names must not be the tail of a longer path (Card.tsx inside
-  // src/components/Card.tsx is the same file, not a second one) — and
-  // BVF §1 step 2: must not be the tail of a dotted name either
-  // (config.ts inside vite.config.ts is the same file, not a phantom
-  // second one — the live session gained a bogus config.ts this way).
-  while ((m = bareRe.exec(planText))) {
-    const prev = m.index > 0 ? planText[m.index - 1] : '';
-    if (prev === '/' || prev === '.' || /[A-Za-z0-9_-]/.test(prev)) continue;
-    collect(m[1]);
-  }
-  return found;
+  return extractPlanFiles(planText, sessionId);
 }
 
 /** Scaffold files the planner prompt requires for a fresh React build

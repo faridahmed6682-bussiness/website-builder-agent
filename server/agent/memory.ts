@@ -581,6 +581,15 @@ export async function saveChatTurn(sessionId: string, userText: string, assistan
     if (chat.messages.length > 500) {
       const dropped = chat.messages.slice(0, chat.messages.length - 500);
       chat.messages = chat.messages.slice(-500);
+      // R2-P2-S17-M1: summaryUpTo counts stored messages from the
+      // start, so dropping the oldest N shifts it down by N (floor 0)
+      // exactly as trimChatToBudget does for its own drops. Without
+      // this, once a chat hit the cap dropped.length stayed constant
+      // and never exceeded the inflated summaryUpTo, so newly-dropped
+      // turns were never folded into the rolling summary again.
+      if (chat.summaryUpTo !== undefined) {
+        chat.summaryUpTo = Math.max(0, chat.summaryUpTo - dropped.length);
+      }
       for (const m of dropped) await deleteChatImage(m.image);
     }
     chat.updatedAt = now;

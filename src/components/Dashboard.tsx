@@ -1165,7 +1165,8 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                     <input
                       value={jobPrompt}
                       onChange={(e) => { setJobPrompt(e.target.value); }}
-                      placeholder='e.g. "Build me a shop website by morning"'
+                      maxLength={8000}
+                      placeholder='e.g. "Build me a shop website by morning" (max 8000 characters)'
                       className="flex-1 bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none"
                     />
                     <button onClick={() => void createJob()} disabled={!jobPrompt.trim() || creatingJob} className="px-3 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-xl text-xs font-semibold">{creatingJob ? 'Queueing…' : 'Queue job'}</button>

@@ -37,6 +37,7 @@
 // drifted and duplicated context.
 import { chatOnce, cheapChain } from './llmClient.ts';
 import { loadChat, updateChatSummary } from './memory.ts';
+import { addLlmStep, costTierOfModel, estimateTokens, type TurnUsage } from './usage.ts';
 
 /**
  * Turns of history sent to the model per turn. Env-overridable
@@ -143,26 +144,43 @@ function capDroppedText(text: string): string {
   );
 }
 
+/** R2-P2-S17-L4: a summarizer may report the model + provider usage
+ * it spent, so the call is recorded in the turn's usage ledger like
+ * every other model call (planner/reviewer/coder/vision). A plain
+ * string return (tests, custom summarizers) is recorded as a
+ * labelled estimate instead. */
+export interface SummarizerResult {
+  text: string;
+  model?: string;
+  usage?: { promptTokens: number; completionTokens: number; cachedTokens?: number };
+}
+
 export type Summarizer = (opts: {
   system: string;
   user: string;
   maxTokens: number;
-}) => Promise<string>;
+}) => Promise<string | SummarizerResult>;
 
 /** Default summarizer: one cheap-model call (cheapChain — never Hydrogen). */
 async function defaultSummarizer(opts: {
   system: string;
   user: string;
   maxTokens: number;
-}): Promise<string> {
-  const { text } = await chatOnce({
+}): Promise<SummarizerResult> {
+  const { text, model, usage } = await chatOnce({
     system: opts.system,
     user: opts.user,
     chain: cheapChain(),
     maxTokens: opts.maxTokens,
     timeoutMs: 60000,
   });
-  return text;
+  return {
+    text,
+    model,
+    ...(usage
+      ? { usage: { promptTokens: usage.prompt_tokens, completionTokens: usage.completion_tokens, cachedTokens: usage.cached_tokens } }
+      : {}),
+  };
 }
 
 /**
@@ -173,7 +191,11 @@ async function defaultSummarizer(opts: {
 export async function buildRollingSummary(
   previousSummary: string,
   droppedTurns: HistoryMessageInput[],
-  summarizer: Summarizer = defaultSummarizer
+  summarizer: Summarizer = defaultSummarizer,
+  // R2-P2-S17-L4: receives the summarizer step (provider usage or a
+  // labelled estimate, including a failed attempt's prompt estimate)
+  // so the caller can record it in the turn ledger.
+  onStep?: (step: { model?: string; promptTokens: number; completionTokens: number; cachedTokens?: number; estimated: boolean; failed?: boolean }) => void
 ): Promise<string> {
   const droppedText = droppedTurns
     .map((m) => `${historyRoleOf(m) === 'model' ? 'Assistant' : 'User'}: ${historyTextOf(m)}`)
@@ -190,9 +212,28 @@ export async function buildRollingSummary(
     .filter(Boolean)
     .join('\n\n');
   try {
-    const out = (await summarizer({ system: SUMMARY_SYSTEM, user, maxTokens: 400 })).trim();
+    const result = await summarizer({ system: SUMMARY_SYSTEM, user, maxTokens: 400 });
+    const out = (typeof result === 'string' ? result : result.text).trim();
+    if (onStep) {
+      const reported = typeof result === 'string' ? undefined : result.usage;
+      onStep({
+        model: typeof result === 'string' ? undefined : result.model,
+        promptTokens: reported?.promptTokens ?? estimateTokens(SUMMARY_SYSTEM + user),
+        completionTokens: reported?.completionTokens ?? estimateTokens(out),
+        cachedTokens: reported?.cachedTokens,
+        estimated: !reported,
+      });
+    }
     return out.slice(0, 2000); // hard cap ~500 tokens
   } catch (err: unknown) {
+    // A failed attempt may still have burned quota — record its
+    // estimated prompt cost, labelled, instead of hiding it.
+    onStep?.({
+      promptTokens: estimateTokens(SUMMARY_SYSTEM + user),
+      completionTokens: 0,
+      estimated: true,
+      failed: true,
+    });
     console.warn(
       '[history] Rolling summary failed (cheap model unavailable) — continuing with the window only:',
       err instanceof Error ? err.message || err : err
@@ -217,14 +258,24 @@ export interface RollingSummaryState {
  * (the canonical full history — saveChatTurn persists every turn) and
  * return it. Only newly-dropped turns are summarized each time, so the
  * summary call stays small. `summaryUpTo` is counted against the stored
- * array, which grows monotonically (the 500-message file cap may shift it
- * by a turn or two after very long sessions — harmless: the summary is
- * condensed context, not an exact index, and a turn is at most
- * re-summarized once).
+ * array; the 500-message cap and the byte-budget trim both shift it
+ * down by their drop counts (R2-P2-S17-M1), so newly-dropped turns
+ * always exceed it and keep being folded in.
  */
+/** R2-P2-S17-L4: failure backoff — a persistently failing/hanging
+ * cheap chain used to be retried (blocking, up to its 60 s timeout)
+ * inside every turn's pre-loop batch. Remember the last failure per
+ * session and skip the retry for a few minutes; the window alone
+ * serves meanwhile (fail-soft as before). */
+const SUMMARY_FAILURE_BACKOFF_MS = 5 * 60 * 1000;
+const summaryFailures = new Map<string, { upTo: number; failedAt: number }>();
+
 export async function ensureRollingSummary(
   sessionId: string | undefined,
-  summarizer?: Summarizer
+  summarizer?: Summarizer,
+  // R2-P2-S17-L4: the turn's usage ledger — the summary model call
+  // is recorded there instead of being invisible in usage accounting.
+  usageLedger?: TurnUsage
 ): Promise<RollingSummaryState> {
   const empty: RollingSummaryState = {
     summary: '',
@@ -247,13 +298,38 @@ export async function ensureRollingSummary(
   let summaryUpTo = prevUpTo;
   let refreshed = false;
   if (dropped.length > prevUpTo) {
-    const newlyDropped = dropped.slice(prevUpTo);
-    const next = await buildRollingSummary(prevSummary, newlyDropped, summarizer);
-    if (next) {
-      summary = next;
-      summaryUpTo = dropped.length;
-      refreshed = true;
-      await updateChatSummary(sessionId, summary, summaryUpTo).catch((e: unknown) => { console.error('[history] Failed to persist rolling summary:', e); });
+    const lastFailure = summaryFailures.get(sessionId);
+    const inBackoff = lastFailure !== undefined
+      && Date.now() - lastFailure.failedAt < SUMMARY_FAILURE_BACKOFF_MS;
+    if (!inBackoff) {
+      const newlyDropped = dropped.slice(prevUpTo);
+      const next = await buildRollingSummary(prevSummary, newlyDropped, summarizer, (step) => {
+        if (!usageLedger) return;
+        addLlmStep(usageLedger, {
+          kind: 'llm',
+          agent: 'main',
+          model: step.model,
+          tier: costTierOfModel(step.model ?? ''),
+          promptTokens: step.promptTokens,
+          completionTokens: step.completionTokens,
+          cachedTokens: step.cachedTokens,
+          estimated: step.estimated,
+          note: step.failed ? 'rolling summary (failed attempt)' : 'rolling summary',
+        });
+      });
+      if (next) {
+        summaryFailures.delete(sessionId);
+        summary = next;
+        summaryUpTo = dropped.length;
+        refreshed = true;
+        await updateChatSummary(sessionId, summary, summaryUpTo).catch((e: unknown) => { console.error('[history] Failed to persist rolling summary:', e); });
+      } else {
+        if (summaryFailures.size >= 500 && !summaryFailures.has(sessionId)) {
+          const oldest = summaryFailures.keys().next().value;
+          if (oldest !== undefined) summaryFailures.delete(oldest);
+        }
+        summaryFailures.set(sessionId, { upTo: prevUpTo, failedAt: Date.now() });
+      }
     }
   }
   return { summary, summaryUpTo, coversBeyondWindow: dropped.length > 0, refreshed };

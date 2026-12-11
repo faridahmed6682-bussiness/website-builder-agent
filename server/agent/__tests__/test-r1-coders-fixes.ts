@@ -326,7 +326,10 @@ await check('BVF-1 (audit probe): extractPlanFiles with a session returns bare i
     'src/main.tsx',
     'src/App.tsx',
   ], `extractPlanFiles must return the bare scaffold names + index.html, got ${JSON.stringify(extracted)}`);
-  assert.deepStrictEqual(extractPlanFiles(plan), ['src/main.tsx', 'src/App.tsx'], 'no session: bare names stay unextracted');
+  // R2-P2-S17-M2: bare site-asset names (index.html) are mined with or
+  // without a session, exactly like parallelBuild.minePlanFiles; bare
+  // scaffold configs stay refused without a session (protected).
+  assert.deepStrictEqual(extractPlanFiles(plan), ['index.html', 'src/main.tsx', 'src/App.tsx'], 'no session: bare scaffold stays unextracted, bare index.html is mined');
   const built = buildPlanFiles('Build Swapnopur Supershop', plan, 'sess-bvf1u');
   assert.ok(built.tasksMd.includes('## Unassigned files'), `tasks.md must have an Unassigned files section, got:\n${built.tasksMd}`);
   for (const f of ['projects/sess-bvf1u/package.json', 'projects/sess-bvf1u/vite.config.ts', 'projects/sess-bvf1u/tsconfig.json', 'index.html']) {
@@ -591,7 +594,9 @@ await check('M2: persistPlanFiles writes PLAN.md + tasks.md under projects/<sess
   assert.match(fs.readFileSync(path.join('projects', 'r1-m2', 'PLAN.md'), 'utf-8'), /Build a tea shop landing page/);
   assert.match(fs.readFileSync(path.join('projects', 'r1-m2', 'tasks.md'), 'utf-8'), /- \[ \] index\.html/);
   const built = buildPlanFiles('Build a tea shop landing page', planText);
-  assert.deepStrictEqual(built.files, ['projects/r1-m2/index.html'], 'FILE OPERATIONS path is extracted verbatim');
+  // R2-P2-S17-M2: bare index.html (PARTS line) is mined too, matching
+  // parallelBuild; the FILE OPERATIONS path is extracted verbatim first.
+  assert.deepStrictEqual(built.files, ['projects/r1-m2/index.html', 'index.html'], 'FILE OPERATIONS path is extracted verbatim');
   assert.strictEqual(await persistPlanFiles(null, 't', planText), null, 'no session: nothing persisted');
   assert.strictEqual(await persistPlanFiles('r1-m2', 't', '   '), null, 'empty plan: nothing persisted');
 });

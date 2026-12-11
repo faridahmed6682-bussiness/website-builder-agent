@@ -862,6 +862,21 @@ export async function markStaleInterruptedCheckpoint(
     `Skipped as stale at boot: this interrupted turn was last updated ${ageText} ago, ` +
     `older than the ${boundText} boot-resume bound, so it was not auto-resumed. ` +
     `Resume it explicitly (e.g. "Continue") to pick it up again.`;
+  await markInterruptedCheckpoint(record, note, now);
+}
+
+/**
+ * Mark an interrupted checkpoint as interrupted-with-error so no later
+ * boot re-drives it headlessly (R2-P2-S17-H1: also used when the
+ * checkpoint's background job is already cancelled/finished — the
+ * explicit stop must win over boot resume). The record stays on disk
+ * with prompt/files/snapshot intact for explicit user resume.
+ */
+export async function markInterruptedCheckpoint(
+  record: PersistedTurnRecord,
+  note: string,
+  now = Date.now(),
+): Promise<void> {
   await saveTurnCheckpoint({
     ...record,
     status: 'error',

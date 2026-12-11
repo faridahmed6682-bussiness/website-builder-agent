@@ -70,8 +70,15 @@ export const SITE_ASSET_EXTENSIONS = new Set([
  * and bare scaffold names map to that session-target form when a
  * session id is given). */
 export function normalizePlanFile(raw: string, sessionId?: string | null): string | null {
-  let f = (raw || '').trim().replace(/^['"`]+|['"`]+$/g, '').replace(/^[/\\]+/, '');
-  if (!f || f.includes('..')) return null;
+  // R2-P2-S17-M2: ONE normaliser for planFile + parallelBuild (which
+  // imports this instead of keeping its own copy) — backslashes, a
+  // leading ./ and trailing sentence punctuation are handled here so
+  // both sides spell the same path. `src/main.tsx.` (PARTS line ending
+  // a sentence) used to keep its dot and never tick off.
+  let f = (raw || '').trim().replace(/^['"`]+|['"`]+$/g, '');
+  f = f.replace(/^\.\/+/, '').replace(/^[/\\]+/, '').replace(/\\/g, '/').trim();
+  f = f.replace(/[.,;)]+$/, '');
+  if (!f || f.split('/').includes('..')) return null;
   // R2-P1-S17-M1: models write the prefix in any case (Src/App.tsx,
   // Projects/<session>/package.json) — lowercase the projects//src/
   // prefix exactly as parallelBuild.normalizePlanFile does, so the plan
@@ -91,6 +98,11 @@ export function normalizePlanFile(raw: string, sessionId?: string | null): strin
   if (safe && !f.includes('/') && SESSION_WRITABLE_CONFIG_FILES.has(base)) {
     return `projects/${safe}/${base}`;
   }
+  // R2-P2-S17-M2: a bare scaffold name in model case (Index.html)
+  // canonicalises to lowercase — the coder writes index.html, so a
+  // verbatim Index.html entry in tasks.md would never tick off on
+  // case-sensitive Linux.
+  if (!f.includes('/') && base === 'index.html') return 'index.html';
   if (isProtectedWorkspaceFile(f)) return null;
   if (f.startsWith('projects/') || f.startsWith('src/')) return f;
   // PAR-M1 (same rule as parallelBuild.normalizePlanFile — the duplicate
@@ -109,46 +121,89 @@ export function normalizePlanFile(raw: string, sessionId?: string | null): strin
   return null;
 }
 
-/** Every file path the plan names (normalised, deduped, in plan order). */
+/** Dedupe key for two spellings of one session file (M34):
+ * `src/App.tsx` vs `projects/<session>/src/App.tsx`, bare
+ * `products.html` vs `projects/products.html` map to the same disk
+ * target — dedupe on the target, never on the plan string. Shared by
+ * extractPlanFiles/parsePlanFileList and parallelBuild. */
+export function planFileDedupeKey(f: string, sessionId?: string | null): string {
+  const safe = (sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+  if (safe && f.startsWith(`projects/${safe}/`)) return f.slice(`projects/${safe}/`.length);
+  const bare = /^projects\/([^/]+)$/.exec(f);
+  if (bare) return bare[1];
+  return f;
+}
+
+/** Split one PARTS line's file list (H14): split on commas AND
+ * semicolons AND the word `and`; strip trailing sentence punctuation
+ * (`.`, `;`, `)`) and parentheticals (`index.html (home)`) per token;
+ * reject tokens that still contain whitespace; dedupe within the part
+ * on the session target (M34). R2-P2-S17-M2: the ONE implementation —
+ * parallelBuild imports this instead of keeping its own copy, so
+ * tasks.md and the parallel coders can never disagree on a part's
+ * files (the old planFile copy split on commas only, so
+ * `src/main.tsx.` and `a.tsx and b.tsx` entries never ticked off). */
+export function parsePlanFileList(raw: string, sessionId?: string | null): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const list = (raw || '').replace(/^\s*files?\s*:\s*/i, '');
+  // Split on commas/semicolons and on the word `and` ONLY when it is
+  // whitespace-delimited (`\band\b` would split `salt-and-pepper.js`).
+  for (let tok of ` ${list} `.split(/[,;]|\s+and\s+/i)) {
+    tok = tok.trim().replace(/\s*\([^)]*\)\s*$/, '').trim();
+    tok = tok.replace(/[.,;)]+$/, '').replace(/^\(+/, '').trim();
+    tok = tok.replace(/^['"`]+|['"`]+$/g, '').trim();
+    if (!tok || /\s/.test(tok)) continue;
+    const f = normalizePlanFile(tok, sessionId);
+    if (!f) continue;
+    const key = planFileDedupeKey(f, sessionId);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(f);
+  }
+  return out;
+}
+
+/** Every file path the plan names (normalised, deduped on the session
+ * target, in plan order). R2-P2-S17-M2: this is the ONE plan miner —
+ * parallelBuild.minePlanFiles delegates here. The old planFile regexes
+ * used a restricted lowercase extension list (no jsx/svg/md/…) and
+ * matched bare names only for scaffold + index.html, so a plan naming
+ * `src/App.jsx`, `src/logo.svg`, `README.md` or bare `products.html`
+ * built those files (the parallel path saw them) but tasks.md, the
+ * remaining-tasks note and the sanity check never listed them. Full
+ * SITE_ASSET_EXTENSIONS set, bare site-asset names, nested relative
+ * paths (components/Navbar.tsx), and case-variant prefixes/scaffold
+ * names (Src/App.tsx, Package.json) all match now. */
 export function extractPlanFiles(planText: string, sessionId?: string | null): string[] {
+  const text = planText || '';
   const found: [number, string][] = [];
   const seen = new Set<string>();
   const collect = (idx: number, raw: string): void => {
     const f = normalizePlanFile(raw, sessionId);
-    if (f && !seen.has(f)) { seen.add(f); found.push([idx, f]); }
+    if (!f) return;
+    const key = planFileDedupeKey(f, sessionId);
+    if (seen.has(key)) return;
+    seen.add(key);
+    found.push([idx, f]);
   };
-  // With a session, bare scaffold names (package.json / tsconfig.json /
-  // vite.config.ts) and bare index.html are session-targeted files too —
-  // match them alongside the projects//src/-prefixed paths so tasks.md
-  // lists them (BVF §1: the prefixed-only regex never matched bare
-  // names, so index.html and the scaffold files were missing from
-  // tasks.md's unassigned-files section).
-  const re = sessionId
-    ? /\b((?:projects\/|src\/)[A-Za-z0-9_.\-/]+\.(?:html|css|js|ts|tsx|json)|package\.json|tsconfig\.json|vite\.config\.ts|index\.html)\b/g
-    : /\b((?:projects\/|src\/)[A-Za-z0-9_.\-/]+\.(?:html|css|js|ts|tsx|json))\b/g;
+  const exts = [...SITE_ASSET_EXTENSIONS].join('|');
+  // Prefixed / nested / bare in ONE pass so plan order is natural.
+  // The preceding-char guard keeps a match from being the TAIL of a
+  // longer path (Card.tsx inside src/components/Card.tsx) or of a
+  // dotted name (config.ts inside vite.config.ts).
+  const re = new RegExp(
+    `\\b((?:projects\\/|src\\/)[A-Za-z0-9_.\\-/]+\\.(?:${exts})` +
+    `|[A-Za-z0-9_.-]+(?:\\/[A-Za-z0-9_.-]+)+\\.(?:${exts})` +
+    `|[A-Za-z0-9_.-]+\\.(?:${exts}))\\b`,
+    'gi',
+  );
   let m: RegExpExecArray | null;
-  while ((m = re.exec(planText || ''))) {
-    collect(m.index, m[1]);
-  }
-  // PAR-M1 (same nested-path acceptance as the normaliser above, and as
-  // parallelBuild.minePlanFiles): a relative path with a directory
-  // component that is neither projects/- nor src/-prefixed
-  // (components/Navbar.tsx, lib/utils.ts) is a real file — the old
-  // prefixed-only regex never matched it, so it was dropped from the
-  // file list even though normalizePlanFile now accepts it. The
-  // preceding-char guard keeps this from matching the TAIL of a longer
-  // path (components/Card.tsx inside projects/sess/src/components/
-  // Card.tsx is the same file, not a second one — the prefixed pass
-  // already caught the full path) or of a dotted name (config.ts
-  // inside vite.config.ts).
-  const nestedRe = /\b([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+\.(?:html|css|js|ts|tsx|json))\b/g;
-  while ((m = nestedRe.exec(planText || ''))) {
-    const prev = m.index > 0 ? (planText || '')[m.index - 1] : '';
+  while ((m = re.exec(text))) {
+    const prev = m.index > 0 ? text[m.index - 1] : '';
     if (prev === '/' || prev === '.' || /[A-Za-z0-9_-]/.test(prev)) continue;
     collect(m.index, m[1]);
   }
-  // The two passes run separately, so merge in plan order (a nested path
-  // named early in the plan must not sort after a bare name named later).
   return found.sort((a, b) => a[0] - b[0]).map(([, f]) => f);
 }
 
@@ -187,7 +242,7 @@ export function sanityCheckPlan(planText: string, sessionId?: string | null): Pl
   // never matched, so no warning was emitted). The delimiter is now
   // inverted: a token may follow start-of-text or ANY character that
   // is not itself a token character. Same class on both regexes.
-  const tokenRe = /(?:^|[^A-Za-z0-9_.\-/])([A-Za-z0-9_.\-/]+\.(?:html|css|js|ts|tsx|json))\b/g;
+  const tokenRe = new RegExp(`(?:^|[^A-Za-z0-9_.\\-/])([A-Za-z0-9_.\\-/]+\\.(?:${[...SITE_ASSET_EXTENSIONS].join('|')}))\\b`, 'gi');
   const bad: string[] = [];
   let tm: RegExpExecArray | null;
   while ((tm = tokenRe.exec(text))) {
@@ -230,7 +285,7 @@ export function parsePlanParts(planText: string, sessionId?: string | null): Pla
     if (/^\s*none\s*$/i.test(line)) return [];
     const m = line.match(/^\s*\d+[.)]\s*(.+?)\s*[—–-]\s*files:\s*(.+)$/i);
     if (!m) continue;
-    const files = m[2].split(',').map((t) => normalizePlanFile(t, sessionId)).filter((x): x is string => !!x);
+    const files = parsePlanFileList(m[2], sessionId);
     if (files.length) entries.push({ title: m[1].trim().slice(0, 80), files });
   }
   return entries;

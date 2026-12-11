@@ -75,6 +75,7 @@ import {
   formatCheckpointAgeMs,
   isCheckpointStaleForResume,
   markStaleInterruptedCheckpoint,
+  markInterruptedCheckpoint,
   RESUME_STALENESS_MS,
   syncTurnCheckpointData,
   recordTurnFailedApi,
@@ -10433,7 +10434,7 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
     readLessons(turnOwnerKey).catch(() => undefined),
     loadPersona(turnOwnerKey).catch(() => undefined),
     sessionId ? loadPerChatMemory(sessionId).catch(() => undefined) : Promise.resolve(undefined),
-    sessionId ? ensureRollingSummary(sessionId) : Promise.resolve(null),
+    sessionId ? ensureRollingSummary(sessionId, undefined, usageLedger) : Promise.resolve(null),
     !browserWork ? detectSessionDiskBuildStack(sessionId).catch(() => undefined) : Promise.resolve(undefined),
     !browserWork ? collectSessionWorkspaceNotes(sessionId).catch(() => [] as string[]) : Promise.resolve([] as string[]),
     rawTargetUrl
@@ -12054,14 +12055,42 @@ export async function resumeInterruptedChatTurns(): Promise<number> {
   const interrupted = await listInterruptedTurnCheckpoints(Number.MAX_SAFE_INTEGER).catch(() => []);
   if (!interrupted.length) return 0;
 
-  const jobs = await listJobs().catch(() => []);
+  let jobsLoadFailed = false;
+  const jobs = await listJobs().catch(() => { jobsLoadFailed = true; return []; });
   const activeJobIds = new Set(
     jobs.filter((j) => j.status === 'queued' || j.status === 'working').map((j) => j.id),
   );
+  const jobById = new Map(jobs.map((j) => [j.id, j]));
 
   let resumed = 0;
   for (const cp of interrupted) {
     if (cp.jobId && activeJobIds.has(cp.jobId)) continue;
+    // R2-P2-S17-H1: a checkpoint whose job EXISTS and is terminal
+    // (done/failed) or cancel-requested must NEVER be re-driven —
+    // the old gate skipped only ACTIVE jobs, so a job the user
+    // cancelled (settled to failed at load) had its still-running
+    // checkpoint resurrected headlessly after a restart, invisibly
+    // burning quota and writing files. Mark it interrupted instead.
+    // Only a checkpoint whose job is absent entirely may resume. If
+    // the job list itself failed to load, job-owned checkpoints are
+    // left untouched for the next boot (fail closed, never guess).
+    if (cp.jobId) {
+      if (jobsLoadFailed) continue;
+      const job = jobById.get(cp.jobId);
+      if (job && (job.status === 'done' || job.status === 'failed' || job.cancelRequested)) {
+        const note = job.cancelRequested || job.error === 'Cancelled by the user.'
+          ? 'Not auto-resumed at boot: the background job for this turn was cancelled by the user, so the interrupted turn stays stopped. Resume it explicitly (e.g. "Continue") to pick it up again.'
+          : 'Not auto-resumed at boot: the background job for this turn already finished, so the interrupted checkpoint is retired instead of re-driven. Resume it explicitly (e.g. "Continue") to pick it up again.';
+        console.log(
+          `[turnState] Skipping interrupted turn ${cp.turnId} for session ${cp.sessionId} ` +
+          `(job ${cp.jobId} is ${job.status}${job.cancelRequested ? ', cancel requested' : ''}) — marking it interrupted, not auto-resuming.`,
+        );
+        await markInterruptedCheckpoint(cp, note).catch((err) => {
+          console.error(`[turnState] Failed to mark terminal-job interrupted turn ${cp.turnId} as interrupted:`, err);
+        });
+        continue;
+      }
+    }
     if (getActiveTurnForSession(cp.sessionId)) continue;
     // R2-P1-S07-H1: never re-drive a checkpoint owned by a pairing
     // the owner revoked — a restart must not resurrect a revoked
@@ -12145,6 +12174,9 @@ export async function resumeInterruptedChatTurns(): Promise<number> {
         origin: cp.origin,
         preferOnlyCustomKeys: cp.preferOnlyCustomKeys,
         stickyKeyId: cp.stickyKeyId,
+        // R2-P2-S17-H1 defence in depth: carry the job id so a
+        // job-cancel flag can still stop the resumed turn.
+        jobId: cp.jobId,
         resumeCheckpoint: cp,
         resumeFromRestart: true,
       },

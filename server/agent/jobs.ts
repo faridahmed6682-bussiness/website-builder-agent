@@ -129,19 +129,84 @@ async function doLoadJobs(): Promise<void> {
     // above. A non-numeric createdAt is repaired to 0 (sort-safe).
     const validJobs: Job[] = [];
     const droppedRows: unknown[] = [];
+    const seenIds = new Set<string>();
+    const nonNeg = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0);
     for (const row of parsed) {
       if (
         typeof row !== 'object' || row === null || Array.isArray(row)
         || typeof (row as Job).id !== 'string' || !(row as Job).id
         || typeof (row as Job).status !== 'string'
         || !['queued', 'working', 'done', 'failed'].includes((row as Job).status)
+        // R2-P2-S17-L3: a row without a string prompt/sessionId used
+        // to load unchecked — the pump ran the runner with undefined
+        // prompt/session and the Dashboard rendered an object prompt
+        // as a React child. Such rows are dropped (preserved below).
+        || typeof (row as Job).prompt !== 'string' || !(row as Job).prompt
+        || typeof (row as Job).sessionId !== 'string' || !(row as Job).sessionId
+        // Duplicate ids: getJob/cancelJob can only ever reach the
+        // first, so later duplicates are dropped, not shadowed.
+        || seenIds.has((row as Job).id)
       ) {
         droppedRows.push(row);
         continue;
       }
       const job = row as Job;
+      seenIds.add(job.id);
       if (typeof job.createdAt !== 'number' || !Number.isFinite(job.createdAt)) job.createdAt = 0;
+      // R2-P2-S17-L3: repair the remaining fields to renderable /
+      // runnable types instead of trusting disk JSON.
+      if (typeof job.pairingId !== 'string') job.pairingId = null;
+      if (typeof job.googleSub !== 'string') job.googleSub = null;
+      for (const k of ['startedAt', 'finishedAt'] as const) {
+        if (typeof job[k] !== 'number' || !Number.isFinite(job[k])) delete job[k];
+      }
+      for (const k of ['summary', 'previewUrl', 'error', 'note'] as const) {
+        if (typeof job[k] !== 'string') delete job[k];
+      }
+      if (typeof job.cancelRequested !== 'boolean') delete job.cancelRequested;
+      if (job.filesChanged !== undefined) {
+        job.filesChanged = Array.isArray(job.filesChanged)
+          ? job.filesChanged.filter((f): f is string => typeof f === 'string')
+          : undefined;
+      }
+      if (job.tokenUsage !== undefined) {
+        const tu: unknown = job.tokenUsage;
+        if (typeof tu !== 'object' || tu === null || Array.isArray(tu)) {
+          job.tokenUsage = undefined;
+        } else {
+          const rec = tu as Record<string, unknown>;
+          const byAgent: Record<string, { promptTokens: number; completionTokens: number }> = {};
+          if (typeof rec.byAgent === 'object' && rec.byAgent !== null && !Array.isArray(rec.byAgent)) {
+            for (const [agent, entry] of Object.entries(rec.byAgent as Record<string, unknown>)) {
+              if (typeof entry !== 'object' || entry === null) continue;
+              const e = entry as Record<string, unknown>;
+              byAgent[agent] = { promptTokens: nonNeg(e.promptTokens), completionTokens: nonNeg(e.completionTokens) };
+            }
+          }
+          job.tokenUsage = {
+            promptTokens: nonNeg(rec.promptTokens),
+            completionTokens: nonNeg(rec.completionTokens),
+            ...(Object.keys(byAgent).length ? { byAgent } : {}),
+          };
+        }
+      }
       validJobs.push(job);
+    }
+    // R2-P2-S17-L3: cap the loaded array at MAX_JOBS (createJob trims
+    // only one finished row per create, so a hand-grown file stayed
+    // oversized forever). Live jobs keep priority in file order, then
+    // the newest finished rows fill the rest; the excess is preserved
+    // with the other dropped rows.
+    if (validJobs.length > MAX_JOBS) {
+      const live = validJobs.filter((j) => j.status === 'queued' || j.status === 'working');
+      const finished = validJobs
+        .filter((j) => j.status === 'done' || j.status === 'failed')
+        .sort((a, b) => b.createdAt - a.createdAt);
+      const keep = new Set<Job>([...live, ...finished].slice(0, MAX_JOBS));
+      for (const j of validJobs) if (!keep.has(j)) droppedRows.push(j);
+      const keptInOrder = validJobs.filter((j) => keep.has(j));
+      validJobs.length = 0;
+      validJobs.push(...keptInOrder);
     }
     if (droppedRows.length > 0) {
       const backup = `${JOBS_FILE}.corrupt-${String(Date.now())}`;
@@ -237,6 +302,24 @@ export const MAX_JOBS = 50;
  * agent's queue_job tool path surfaces the message as its error. */
 export const JOB_QUEUE_FULL_MESSAGE = 'Job queue is full — wait for a queued job to finish, then try again.';
 
+/** R2-P2-S17-L6: per-pairing live-job quota, enforced inside
+ * createJob so BOTH entry paths share it — the HTTP route's 10/min
+ * throttle never covered the agent's queue_job tool, so one looping
+ * pairing could occupy all 50 global live slots and starve every
+ * other pairing. */
+export const MAX_LIVE_JOBS_PER_PAIRING = 10;
+export const JOB_PAIRING_QUOTA_MESSAGE = `Too many live jobs for this browser (limit ${String(MAX_LIVE_JOBS_PER_PAIRING)} queued/working) — wait for one to finish, then try again.`;
+
+/** R2-P2-S17-L7: prompt length cap, announced and enforced by
+ * rejection — never silent truncation. The old 2000-char slice cut
+ * detailed build specs mid-sentence on both creation paths while
+ * reporting success. 8000 covers a detailed spec; jobs.json stays
+ * bounded (50 x 8 KB). */
+export const MAX_JOB_PROMPT_CHARS = 8000;
+export function jobPromptTooLongMessage(length: number): string {
+  return `Job prompt is too long (${String(length)} characters; limit ${String(MAX_JOB_PROMPT_CHARS)}) — shorten it and try again. Nothing was queued.`;
+}
+
 /** Queue a job. The creating pairing is stamped on the job (S18-H9):
  * list/cancel filter by it, and the runner executes the turn with it.
  * R1 L8: the id is 128-bit random (crypto.randomUUID), not
@@ -245,9 +328,13 @@ export const JOB_QUEUE_FULL_MESSAGE = 'Job queue is full — wait for a queued j
  * stood between enumerable ids and cross-pairing job reads. */
 export async function createJob(prompt: string, sessionId: string, pairingId?: string | null, googleSub?: string | null): Promise<Job> {
   await loadJobs();
+  const trimmedPrompt = (prompt || '').trim();
+  if (trimmedPrompt.length > MAX_JOB_PROMPT_CHARS) {
+    throw new Error(jobPromptTooLongMessage(trimmedPrompt.length));
+  }
   const job: Job = {
     id: `job_${crypto.randomUUID().replace(/-/g, '')}`,
-    prompt: (prompt || '').trim().slice(0, 2000),
+    prompt: trimmedPrompt,
     sessionId: sessionId || newSessionId(),
     pairingId: pairingId ?? null,
     googleSub: googleSub ?? null,
@@ -268,13 +355,36 @@ export async function createJob(prompt: string, sessionId: string, pairingId?: s
   if (liveCount >= MAX_JOBS) {
     throw new Error(JOB_QUEUE_FULL_MESSAGE);
   }
+  // R2-P2-S17-L6: per-pairing live quota (see constant above).
+  const pairingKey = pairingId ?? 'legacy';
+  const pairingLive = jobs.filter(
+    (j) => (j.pairingId ?? 'legacy') === pairingKey && (j.status === 'queued' || j.status === 'working'),
+  ).length;
+  if (pairingLive >= MAX_LIVE_JOBS_PER_PAIRING) {
+    throw new Error(JOB_PAIRING_QUOTA_MESSAGE);
+  }
+  let trimmedFinished: Job | null = null;
+  let trimmedIdx = -1;
   if (jobs.length >= MAX_JOBS) {
-    const finishedIdx = jobs.findIndex((j) => j.status === 'done' || j.status === 'failed');
-    if (finishedIdx === -1) throw new Error(JOB_QUEUE_FULL_MESSAGE);
-    jobs.splice(finishedIdx, 1);
+    trimmedIdx = jobs.findIndex((j) => j.status === 'done' || j.status === 'failed');
+    if (trimmedIdx === -1) throw new Error(JOB_QUEUE_FULL_MESSAGE);
+    trimmedFinished = jobs[trimmedIdx] ?? null;
+    jobs.splice(trimmedIdx, 1);
   }
   jobs.push(job);
-  await saveJobs();
+  try {
+    await saveJobs();
+  } catch (err) {
+    // R2-P2-S17-L2: roll back — the caller is told the job was NOT
+    // queued, so it must not linger in memory, show in the list, be
+    // persisted by the next save, or run on the next pump trigger.
+    const idx = jobs.findIndex((j) => j.id === job.id);
+    if (idx !== -1) jobs.splice(idx, 1);
+    if (trimmedFinished && !jobs.some((j) => j.id === trimmedFinished?.id)) {
+      jobs.splice(Math.min(trimmedIdx, jobs.length), 0, trimmedFinished);
+    }
+    throw err;
+  }
   void pump();
   return job;
 }
@@ -313,6 +423,10 @@ export async function cancelJob(id: string): Promise<boolean> {
     job.status = 'failed';
     job.error = 'Cancelled by the user.';
     job.finishedAt = Date.now();
+    // R2-P2-S17-L2: on save failure the in-memory cancel STAYS
+    // applied (the stop must work) and the error still surfaces —
+    // the route calls cancelJobTurn in a finally either way. Rolling
+    // back would resurrect a job the user explicitly stopped.
     await saveJobs();
     return true;
   }
@@ -352,7 +466,12 @@ export async function cancelJobsForPairing(pairingId: string): Promise<{ failed:
       changed = true;
     }
   }
-  if (changed) await saveJobs();
+  if (changed) {
+    // R2-P2-S17-L2: a save failure must not swallow the working ids —
+    // the revoke handler needs them to cancelJobTurn the live turns.
+    // The in-memory cancel stays applied; log the persistence failure.
+    await saveJobs().catch((e: unknown) => { console.error('[jobs] Failed to persist pairing job cancellation:', e); });
+  }
   return { failed, working };
 }
 

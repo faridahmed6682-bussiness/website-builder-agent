@@ -163,9 +163,12 @@ await check('L4: a null / malformed row in jobs.json no longer kills listJobs; d
   assert.strictEqual((await listJobs()).length, 1);
 });
 
-// --- L1: a non-ENOENT lessons read preserves the file ----------------------
-// Run last: it renames data/lessons.md away to a backup.
-await check('L1: an unreadable lessons file is preserved as *.unreadable-* and the seed is returned WITHOUT overwriting it', async () => {
+// --- L1: a non-ENOENT lessons read leaves the file in place --------------
+// R2-P2-S17-L1 supersedes the Pass 1 rename-to-backup behaviour: the
+// rename took the live lessons out of service (next read seeded a fresh
+// file, backup orphaned). The file now stays in place for the next
+// successful read and the seed serves this turn only.
+await check('L1: an unreadable lessons file stays in place and the seed is returned WITHOUT overwriting it', async () => {
   const dataDir = path.join(tmpRoot, 'data');
   // A directory in place of the file makes readFile fail with EISDIR
   // (a non-ENOENT read error, like EMFILE/EACCES in production).
@@ -174,13 +177,9 @@ await check('L1: an unreadable lessons file is preserved as *.unreadable-* and t
   fs.writeFileSync(path.join(lessonsDir, 'KEEP.txt'), 'real learned lessons\n');
   const text = await readLessons();
   assert.match(text, /Lessons — mistakes this agent has made/, 'the seed must be returned so the turn still gets lessons');
-  assert.ok(!fs.existsSync(lessonsDir), 'the unreadable file must have been moved away, not left in place');
+  assert.ok(fs.existsSync(path.join(lessonsDir, 'KEEP.txt')), 'the live lessons must stay in place, not be renamed away');
   const backups = fs.readdirSync(dataDir).filter((f) => f.startsWith('lessons.md.unreadable-'));
-  assert.strictEqual(backups.length, 1, `expected one unreadable backup, got: ${JSON.stringify(backups)}`);
-  const kept = fs.readFileSync(path.join(dataDir, backups[0], 'KEEP.txt'), 'utf-8');
-  assert.strictEqual(kept, 'real learned lessons\n', 'the preserved backup must hold the original lessons');
-  // And no fresh seed file was written over the live path by the read.
-  assert.ok(!fs.existsSync(lessonsDir), 'no seed file may be written to the live path on a non-ENOENT read error');
+  assert.strictEqual(backups.length, 0, `no unreadable backup may be created, got: ${JSON.stringify(backups)}`);
 });
 
 // ---------------------------------------------------------------------------

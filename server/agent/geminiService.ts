@@ -1325,7 +1325,7 @@ const queueJobTool: FunctionDeclaration = {
   parameters: {
     type: Type.OBJECT,
     properties: {
-      Prompt: { type: Type.STRING, description: "The full build request to run in the background." },
+      Prompt: { type: Type.STRING, description: "The full build request to run in the background (max 8000 characters; longer prompts are rejected, never truncated)." },
     },
     required: ["Prompt"],
   },

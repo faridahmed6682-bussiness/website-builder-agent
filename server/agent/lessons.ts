@@ -58,21 +58,26 @@ async function ensureDataDir(): Promise<void> {
   await fs.mkdir(DATA_DIR, { recursive: true });
 }
 
-async function readLessonsFile(file: string, seed: string): Promise<string> {
+async function readLessonsFile(file: string, seed: string, failOnUnreadable = false): Promise<string> {
   try {
     return await fs.readFile(file, 'utf-8');
   } catch (err: unknown) {
     // R2-P1-S17-L1: only ENOENT means "no file yet" (first boot) — the
     // old code treated ANY read error as "no file yet" and wrote the
     // seed over the live file, so a transient read failure (EMFILE,
-    // EACCES) at turn start wiped up to 64 KB of learned lessons. Any
-    // other read error now preserves the file as *.unreadable-<ts>
-    // (same pattern as jobs.ts / usage.ts) and returns the seed WITHOUT
-    // writing, so the live lessons survive for inspection.
+    // EACCES) at turn start wiped up to 64 KB of learned lessons.
+    // R2-P2-S17-L1: the Pass 1 fix renamed the file to
+    // *.unreadable-<ts> and returned the seed — but the rename itself
+    // took the live lessons out of service: the next read hit ENOENT,
+    // wrote the seed as the new live file, and the orphaned backup was
+    // never read back. The file now stays IN PLACE for the next
+    // successful read; the seed is returned for this turn only. On the
+    // record path (failOnUnreadable) the error is rethrown instead, so
+    // recordLessonNow can never append onto the seed and rename it
+    // over the unreadable live file.
     if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
-      const backup = `${file}.unreadable-${String(Date.now())}`;
-      await fs.rename(file, backup).catch((e: unknown) => { console.error('[lessons] Could not preserve unreadable lessons file as ' + backup + ':', e); });
-      console.error(`[lessons] lessons file could not be read — preserved as ${backup}, using defaults:`, err);
+      console.error('[lessons] lessons file could not be read — leaving it in place for the next read, using defaults this turn:', err);
+      if (failOnUnreadable) throw err;
       return seed;
     }
     await ensureDataDir();
@@ -132,7 +137,7 @@ async function recordLessonNow(error: string, fix: string, context?: string, own
   const now = new Date();
   const stamp = now.toISOString().slice(0, 16).replace('T', ' ');
   const entry = `\n## ${stamp}${context ? ` — ${context.slice(0, 80)}` : ''}\n- Error: ${e}\n- Fix: ${f}\n`;
-  const current = await readLessonsFile(file, seed);
+  const current = await readLessonsFile(file, seed, true);
   // VER-L9: dedup on the full normalised `Error:` line — the old
   // 120-char substring match treated two different errors sharing a
   // 120-char prefix as the same lesson and dropped the second.

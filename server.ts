@@ -67,7 +67,7 @@ import { readLessons } from './server/agent/lessons.ts';
 import { ensureSessionAccess, ensureSessionOwnersReady, flushSessionOwnersToCloud, ownerKeyForPairing, ownerMatches, getSessionOwner, isOwnerKey, newSessionId, filterGitStatusForOwner, filterGitDiffForOwner } from './server/agent/sessionOwnership.ts';
 import { isSecretBasename, isArchiveExcludedBasename } from './server/agent/secretDenyList.ts';
 import { canonicalizePath, canonicalInside } from './server/agent/pathSafety.ts';
-import { createJob, listJobs, getJob, cancelJob, cancelJobsForPairing, startJobWorker, JOB_QUEUE_FULL_MESSAGE, type Job } from './server/agent/jobs.ts';
+import { createJob, listJobs, getJob, cancelJob, cancelJobsForPairing, startJobWorker, JOB_QUEUE_FULL_MESSAGE, JOB_PAIRING_QUOTA_MESSAGE, MAX_JOB_PROMPT_CHARS, type Job } from './server/agent/jobs.ts';
 import { mountRouter, routerStatus, routerUsageSummary } from './server/router/index.ts';
 import { agentUsageSummary, lastTurnUsage, byAgentPromptCompletion, flushPersistedUsage } from './server/agent/usage.ts';
 import { addRouterKey, removeRouterKey, routerKeyStatus, routerKeyCounts, isRouterKeyVisibleTo, type RouterProvider } from './server/router/keys.ts';
@@ -5561,6 +5561,14 @@ service cloud.firestore {
       if (errMsg(err) === JOB_QUEUE_FULL_MESSAGE) {
         return res.status(429).json({ error: JOB_QUEUE_FULL_MESSAGE });
       }
+      // R2-P2-S17-L6/L7: per-pairing quota is a 429, an over-long
+      // prompt a 400 with the limit named — neither is a 500.
+      if (errMsg(err) === JOB_PAIRING_QUOTA_MESSAGE) {
+        return res.status(429).json({ error: JOB_PAIRING_QUOTA_MESSAGE });
+      }
+      if (errMsg(err).includes(`limit ${String(MAX_JOB_PROMPT_CHARS)}`)) {
+        return res.status(400).json({ error: errMsg(err) });
+      }
       throw err;
     }
     res.status(202).json(job);
@@ -5601,14 +5609,22 @@ service cloud.firestore {
       && !canOwnerCancelRevokedWork(callerPairingId, job.pairingId)) {
       return res.status(403).json({ error: 'This job belongs to another browser.' });
     }
-    const ok = await cancelJob(req.params.id);
+    let ok = false;
+    try {
+      ok = await cancelJob(req.params.id);
+    } finally {
+      // S13-H3: a 'working' job's turn loop checks the JOB cancel flag at
+      // every round boundary — set it so the run stops promptly. The old
+      // code set the SESSION flag (cancelTurn), which also stopped any live
+      // chat turn in the same session — and a new chat turn cleared it, so
+      // the "cancelled" job kept running.
+      // R2-P2-S17-L2: in a finally — if cancelJob's save failed, the
+      // in-memory cancel flag is still set, and the turn loop must
+      // still get its stop signal instead of running to completion
+      // while the user holds a 500.
+      cancelJobTurn(job.id);
+    }
     if (!ok) return res.status(400).json({ error: 'Job cannot be cancelled (already finished).' });
-    // S13-H3: a 'working' job's turn loop checks the JOB cancel flag at
-    // every round boundary — set it so the run stops promptly. The old
-    // code set the SESSION flag (cancelTurn), which also stopped any live
-    // chat turn in the same session — and a new chat turn cleared it, so
-    // the "cancelled" job kept running.
-    cancelJobTurn(job.id);
     res.json({ success: true });
   }));
 

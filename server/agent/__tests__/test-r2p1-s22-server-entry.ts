@@ -345,8 +345,11 @@ async function main(): Promise<void> {
       await fs.rm(dir, { recursive: true, force: true });
     }
   };
+  // R2-P2-S17-L6: seeded queued jobs carry DISTINCT pairings — with
+  // one shared pairing the per-pairing live quota (10) would refuse
+  // the probe create before the global-cap behaviour under test here.
   const queuedJob = (i: number): Record<string, unknown> => ({
-    id: `job_seed_${String(i)}`, prompt: 'seed', sessionId: 'sess_seed', pairingId: null,
+    id: `job_seed_${String(i)}`, prompt: 'seed', sessionId: 'sess_seed', pairingId: `pair_seed_${String(i)}`,
     googleSub: null, status: 'queued', createdAt: 1000 + i,
   });
   const doneJob = (id: string): Record<string, unknown> => ({
