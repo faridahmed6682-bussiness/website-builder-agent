@@ -123,16 +123,20 @@ export async function getFreshGoogleIdToken(): Promise<string | undefined> {
 /** GET /api/google/connection with the Firebase ID token as the Bearer
     token when one is available. Returns the server profile when the
     session is connected, null otherwise. */
-async function fetchConnection(idToken?: string): Promise<GoogleUserProfile | null> {
+async function fetchConnection(idToken?: string): Promise<{ profile: GoogleUserProfile | null; mismatch: boolean }> {
   const res = await fetch(
     '/api/google/connection',
     idToken ? { headers: { Authorization: `Bearer ${idToken}` } } : undefined,
   );
   const data = await parseJsonSafe(res);
+  // R2-P2-S06-M3: the server verifies the bearer and reports when
+  // the pairing slot holds a different account (or none) than the
+  // token — refresh() then re-signs-in to align the slot.
+  const mismatch = isRecord(data) && data.mismatch === true;
   if (isRecord(data) && data.connected === true) {
-    return asGoogleUserProfile(data);
+    return { profile: asGoogleUserProfile(data), mismatch };
   }
-  return null;
+  return { profile: null, mismatch };
 }
 
 /** Friendly message for a Firebase Auth popup failure. The raw error
@@ -167,7 +171,28 @@ export function useGoogleAuth(): GoogleAuthState {
   const refresh = useCallback(async (): Promise<void> => {
     try {
       const idToken = await getFreshGoogleIdToken();
-      setUser(await fetchConnection(idToken));
+      const { profile, mismatch } = await fetchConnection(idToken);
+      const fbUid = getFirebaseAuth()?.currentUser?.uid;
+      // R2-P2-S06-M3: a restored Firebase session in a browser whose
+      // pairing slot is empty or holds another account used to show
+      // signed-out / the wrong account while turns acted as the
+      // token account. Re-POST sign-in (verified server-side) to
+      // align the slot with the token identity.
+      if (idToken && fbUid && (mismatch || !profile || profile.uid !== fbUid)) {
+        try {
+          const res = await fetch('/api/google/signin', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${idToken}` },
+          });
+          const data = await parseJsonSafe(res);
+          const aligned = res.ok ? asGoogleUserProfile(data) : null;
+          if (aligned) {
+            setUser(aligned);
+            return;
+          }
+        } catch { /* fall through to the slot profile */ }
+      }
+      setUser(profile);
     } catch {
       setUser(null);
     }
@@ -253,11 +278,11 @@ export function useGoogleAuth(): GoogleAuthState {
     try {
       const auth = getFirebaseAuth();
       const fbUser = auth?.currentUser ?? null;
-      if (!fbUser) {
-        setUser(null);
-        return;
-      }
-      const idToken = await getFreshGoogleIdToken();
+      // R2-P2-S06-M2: always disconnect server-side, even when the
+      // Firebase user is already gone (expired/cleared in another
+      // tab) — the route authorises by pairing cookie, and skipping
+      // it left the stored identity to resurrect on the next probe.
+      const idToken = fbUser ? await getFreshGoogleIdToken() : undefined;
       const res = await fetch(
         '/api/google/disconnect',
         {
@@ -266,7 +291,9 @@ export function useGoogleAuth(): GoogleAuthState {
         },
       );
       const data = await parseJsonSafe(res).catch(() => null);
-      if (!res.ok) {
+      // A 401 with no Firebase user means no pairing slot exists —
+      // nothing stored to disconnect, so local sign-out proceeds.
+      if (!res.ok && !(!fbUser && res.status === 401)) {
         const message = isRecord(data) && typeof data.error === 'string' ? data.error : 'Failed to sign out of Google';
         throw new Error(message);
       }

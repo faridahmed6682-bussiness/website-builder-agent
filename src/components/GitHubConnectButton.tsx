@@ -94,10 +94,15 @@ export const GitHubConnectButton: React.FC = () => {
     const params = new URLSearchParams(window.location.search);
     const gh = params.get('github');
     if (gh) {
-      if (gh === 'connected') setNotice('GitHub connected — pushes are now one click.');
+      // R2-P2-S06-L11: a local-only save warning rides alongside
+      // the connected marker — show it, do not claim a durable
+      // connect the next redeploy silently undoes.
+      const ghWarning = params.get('github_warning');
+      if (gh === 'connected') setNotice(ghWarning ? `GitHub connected. ${ghWarning}` : 'GitHub connected — pushes are now one click.');
       else setNotice(`GitHub connect failed: ${gh.replace(/^error=/, '')}`);
       const url = new URL(window.location.href);
       url.searchParams.delete('github');
+      url.searchParams.delete('github_warning');
       window.history.replaceState({}, '', url.toString());
       void refresh();
     }
@@ -141,9 +146,11 @@ export const GitHubConnectButton: React.FC = () => {
       setPat('');
       setOpen(false);
       const login = isRecord(data) && typeof data.login === 'string' ? data.login : '';
+      const warning = isRecord(data) && typeof data.warning === 'string' ? data.warning : '';
       // R2-P1-S25-L12: the server may omit the login — "Connected as @"
       // reads as a broken connect. Fall back to a plain confirmation.
-      setNotice(login ? `Connected as @${login}` : 'GitHub connected.');
+      // R2-P2-S06-L11: append any local-only save warning.
+      setNotice(`${login ? `Connected as @${login}` : 'GitHub connected.'}${warning ? ` ${warning}` : ''}`);
       void refresh();
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : 'Failed to connect');

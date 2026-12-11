@@ -163,7 +163,7 @@ function validIdentity(email = 'faridahmed6682@gmail.com', uid = UID_A) {
   // Fresh verification time: the 30-day identity TTL (F2c) reads a
   // 2023 timestamp as expired, which would fail the retry/precedence
   // checks that assume a live stored identity.
-  return { uid, email, role: 'admin' as const, verifiedAtMs: Date.now() };
+  return { uid, email, email_verified: true, role: 'admin' as const, verifiedAtMs: Date.now() };
 }
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -396,7 +396,7 @@ async function main(): Promise<void> {
       const serverText = await fs.readFile(path.join(testDir, '..', '..', '..', 'server.ts'), 'utf-8');
       const routeAt = serverText.indexOf("app.post('/api/google/signin'");
       assert.ok(routeAt !== -1, 'sign-in route must exist');
-      const routeText = serverText.slice(routeAt, routeAt + 4000);
+      const routeText = serverText.slice(routeAt, routeAt + 8000); // R2-P2-S06-M4 hydrate/revocation checks lengthened the route
       const verifyAt = routeText.indexOf('verifyFirebaseIdToken(idToken)');
       const mintAt = routeText.indexOf('setPairingIdCookie(req, res)');
       assert.ok(verifyAt !== -1 && mintAt !== -1, 'route must verify and mint');

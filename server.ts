@@ -34,7 +34,7 @@ import {
 import { CODING_SKILLS_REGISTRY, getSkillByName } from './server/agent/skillsRegistry.ts';
 import { getFirebaseStatus, storeFirebaseConfig, deleteFirebaseConfig, parseFirebaseWebConfig, parseGoogleServicesJson, addFirebaseToProject, deployFirebaseHosting } from './server/agent/firebaseConnect.ts';
 import { getGitHubConnection, getGitHubToken, getGitHubTokenWithError, isOAuthConfigured, getOAuthCallbackUrl, newOAuthState, consumeOAuthStateOwner, buildAuthorizeUrl, exchangeCodeForToken, storeGitHubToken, deleteStoredGitHubToken, disconnectGitHubToken, tokenRepoScope } from './server/agent/githubAuth.ts';
-import { isGoogleSignInConfigured, verifyFirebaseIdToken, storeFirebaseIdentity, getGoogleConnection, disconnectFirebaseIdentity, getGoogleIdentity, isGoogleIdentityReadError, GOOGLE_IDENTITY_READ_FAILED, adoptLegacyIdentityForPairing } from './server/agent/googleSignIn.ts';
+import { isGoogleSignInConfigured, verifyFirebaseIdToken, storeFirebaseIdentity, getGoogleConnection, disconnectFirebaseIdentity, getGoogleIdentity, isGoogleIdentityReadError, GOOGLE_IDENTITY_READ_FAILED, adoptLegacyIdentityForPairing, isDeployedEnvironment } from './server/agent/googleSignIn.ts';
 import { canRestoreServerKeys, isKeyPoolReadFailed, isPoolStoreAvailable, probeKeyPoolStore } from './server/agent/userKeyPools.ts';
 import { listCloudSessions, getCloudSession, saveCloudSession, deleteCloudSession } from './server/agent/cloudSessions.ts';
 import { claimSession } from './server/agent/sessionOwnership.ts';
@@ -116,7 +116,7 @@ import { translateLivePage, normalizeTranslateLang } from './server/agent/liveTr
 import { registerLiveTabs } from './server/agent/liveKeepAlive.ts';
 import { searchWeb } from './server/agent/webSearch.ts';
 import { attachVoiceLive, closeAllVoiceLiveSessions, closeVoiceLiveSessionsForOwner, bindVoiceConversationId, VOICE_LIVE_MODELS } from './server/agent/voiceLive.ts';
-import { registerPairing, removePairing, revokePairing, listPairings, adoptOwnerPairing, isPairingRevoked, isOwnerPairing, ensurePairingRegistryReady, flushPairingRegistryToCloud, canOwnerCancelRevokedWork } from './server/agent/pairingRegistry.ts';
+import { registerPairing, removePairing, revokePairing, listPairings, adoptOwnerPairing, isPairingRevoked, isOwnerPairing, ensurePairingRegistryReady, flushPairingRegistryToCloud, canOwnerCancelRevokedWork, relinquishOwnerPairing } from './server/agent/pairingRegistry.ts';
 import { attachLiveScreencast, closeLiveScreencastsForOwner, acquireLiveStreamSlot, releaseLiveStreamSlot } from './server/agent/liveScreencastProxy.ts';
 import { flushStoreSave } from './server/agent/nexusStore.ts';
 import { flushBuildCache } from './server/agent/buildCache.ts';
@@ -934,14 +934,14 @@ export async function startServer() {
     if (!token || !checkServerAuthToken(token)) {
       return res.status(401).json({ success: false, error: 'Wrong token.', code: SERVER_AUTH_REQUIRED_CODE });
     }
-    setServerAuthCookie(res);
+    setServerAuthCookie(res, req);
     // S07-H1: hydrate before any registry read — registerPairing is
     // first-pair-wins, so pairing against a still-empty registry after
     // a slow boot hydrate would hand owner powers to a stranger.
     await ensurePairingRegistryReady();
     // S18-M4 (R1): a revoked pairing id must never be revived by
     // re-pairing — clear the cookie first so a fresh id is minted.
-    if (isPairingRevoked(resolvePairingId(req))) clearPairingIdCookie(res);
+    if (isPairingRevoked(resolvePairingId(req))) clearPairingIdCookie(res, req);
     // Multi-user (Feature B): mint (or keep, on re-pair) this browser's
     // pairing id — it selects the browser's own GitHub token slot.
     const pairingId = setPairingIdCookie(req, res);
@@ -976,7 +976,12 @@ export async function startServer() {
   // cookie required by WS routes (/api/voice/live) and claims owner on first
   // local visit when no owner pairing exists yet.
   app.post('/api/auth/local-session', toAsyncHandler(async (req, res) => {
-    if (getServerAuthToken() !== null || isGoogleSignInConfigured()) {
+    // R2-P2-S06-H2: never on a deployed host, whatever the Google
+    // configuration state — a missing/malformed service account on
+    // a public deployment used to reopen this unauthenticated
+    // bootstrap, whose first caller claimed isOwner on an ownerless
+    // registry. The genuinely-local (Termux/dev) flow is unaffected.
+    if (isDeployedEnvironment() || getServerAuthToken() !== null || isGoogleSignInConfigured()) {
       return res.status(403).json({
         success: false,
         error: 'Local session bootstrap is disabled when server auth or Google sign-in is configured.',
@@ -985,7 +990,7 @@ export async function startServer() {
     // S07-H1: hydrate before any registry read — the owner-claim below
     // is first-pair-wins on an empty registry after a slow boot hydrate.
     await ensurePairingRegistryReady();
-    if (isPairingRevoked(resolvePairingId(req))) clearPairingIdCookie(res);
+    if (isPairingRevoked(resolvePairingId(req))) clearPairingIdCookie(res, req);
     const pairingId = setPairingIdCookie(req, res);
     try {
       // R2-P1-S07-L1: register unconditionally — registration is not an
@@ -1022,8 +1027,8 @@ export async function startServer() {
       const identityDisconnected = await disconnectFirebaseIdentity(pairingId).catch(() => ({ success: false }));
       if (!identityDisconnected.success) console.warn(`[pairings] Unpaired ${pairingId}: its stored Google identity could not be deleted (the cloud store was unreachable — the sign-in is still stored).`);
     }
-    clearServerAuthCookie(res);
-    clearPairingIdCookie(res);
+    clearServerAuthCookie(res, req);
+    clearPairingIdCookie(res, req);
     res.json({ success: true });
   }));
   // S18-M4 (R1): pairing registry for the owner — a second pairing
@@ -4351,7 +4356,9 @@ export async function startServer() {
       const appId = strVal(body.appId);
       if (apiKey && projectId) {
         const result = await storeFirebaseConfig({ apiKey, authDomain: authDomain || `${projectId}.firebaseapp.com`, projectId, storageBucket: storageBucket || `${projectId}.appspot.com`, messagingSenderId: messagingSenderId || '', appId: appId || '' });
-        return res.json({ success: true, message: 'Firebase successfully connected! Firestore, Auth, and Storage are ready.', projectId: result.projectId, verified: result.verified });
+        // R2-P2-S06-L7: mirror the connect route — never claim
+        // readiness when the live test did not verify the key.
+        return res.json({ success: true, message: result.verified ? 'Firebase successfully connected! Firestore, Auth, and Storage are ready.' : `Firebase saved for project ${result.projectId}, but the live test could not reach Google — the key is unverified.`, projectId: result.projectId, verified: result.verified, warning: result.warning || null });
       }
       if (projectId) {
         const status = await getFirebaseStatus();
@@ -4565,7 +4572,13 @@ service cloud.firestore {
     try {
       const callbackUrl = getOAuthCallbackUrl(req.headers.origin || '', req.headers.host);
       const token = await exchangeCodeForToken(code, callbackUrl);
-      await storeGitHubToken(token, 'oauth', bound.pairingId);
+      const meta = await storeGitHubToken(token, 'oauth', bound.pairingId);
+      // R2-P2-S06-L11: surface a local-only save warning instead of
+      // a bare "connected" the next redeploy silently undoes.
+      if (meta.warning) {
+        res.redirect(`${origin}/?github=connected&github_warning=${encodeURIComponent(meta.warning)}`);
+        return;
+      }
       redirect('connected'); return;
     } catch (err: unknown) {
       redirect('error=' + encodeURIComponent(errMsg(err, 'exchange_failed').slice(0, 120))); return;
@@ -4576,7 +4589,7 @@ service cloud.firestore {
       const token = strVal(bodyRecord(req).token).trim();
       if (!token) return res.status(400).json({ error: 'Token is required.' });
       const meta = await storeGitHubToken(token, 'pat', resolvePairingId(req));
-      res.json({ success: true, login: meta.login });
+      res.json({ success: true, login: meta.login, ...(meta.warning ? { warning: meta.warning } : {}) });
     } catch (err: unknown) {
       // L6: a 400 used to cover everything, including Octokit/network
       // failures — a bad token and a GitHub outage looked identical.
@@ -4655,7 +4668,17 @@ service cloud.firestore {
       // only after successful verification, and the verified profile is
       // then stored under the minted pairing.
       const profile = await verifyFirebaseIdToken(idToken);
+      // R2-P2-S06-M4: hydrate the registry and re-check revocation
+      // BEFORE minting/adopting/storing — the /api middleware ran
+      // before verification, so a revoke landing mid-sign-in (or a
+      // hydrate timeout serving an empty cache) used to leave a
+      // fresh identity stored under a revoked pairing.
+      await ensurePairingRegistryReady();
       let pairingId = resolvePairingId(req);
+      if (pairingId && isPairingRevoked(pairingId)) {
+        clearPairingIdCookie(res, req);
+        return res.status(403).json({ success: false, error: 'This browser pairing was revoked by the owner. Pair again to continue.' });
+      }
       if (!pairingId) pairingId = setPairingIdCookie(req, res);
       // F9 legacy→pairing migration (2026-12-06): a browser that signed
       // in before the mint holds its identity ONLY in the legacy slot
@@ -4672,6 +4695,13 @@ service cloud.firestore {
         if (adoption.adopted) console.log('[google-signin] Adopted legacy Google identity into the pairing slot at sign-in.');
       } catch (err: unknown) {
         console.error('[google-signin] Legacy identity adoption failed at sign-in (continuing with the fresh verified store):', err);
+      }
+      if (isPairingRevoked(pairingId)) {
+        // Revoked during adoption: remove anything adoption stored
+        // and refuse instead of storing a fresh identity.
+        await disconnectFirebaseIdentity(pairingId).catch(() => undefined);
+        clearPairingIdCookie(res, req);
+        return res.status(403).json({ success: false, error: 'This browser pairing was revoked by the owner. Pair again to continue.' });
       }
       const identity = await storeFirebaseIdentity(pairingId, profile);
       // Owner-claim guard: registerPairing is first-pair-wins — when
@@ -4715,6 +4745,11 @@ service cloud.firestore {
         // any owner exists (registerPairing claims isOwner exactly
         // then).
         registerPairing(pairingId, { claimOwnerIfNone: identity.role === 'admin' });
+        // R2-P2-S06-L1: a non-admin account signing in on the
+        // owner's browser must not keep owner powers on the pairing
+        // cookie alone — relinquish (a later verified-admin sign-in
+        // on this pairing reclaims via the marker).
+        if (identity.role !== 'admin') relinquishOwnerPairing(pairingId);
         await flushPairingRegistryToCloud();
       } catch { /* registry write failed — sign-in still succeeds */ }
       res.json({ success: true, uid: identity.uid, email: identity.email, name: identity.name ?? null, picture: identity.picture ?? null, role: identity.role });
@@ -4738,8 +4773,25 @@ service cloud.firestore {
       // identity — the legacy slot is not this browser's identity, so a
       // cookie-less probe reports signed out instead of leaking it.
       const pairingId = resolvePairingId(req);
-      if (!pairingId) return res.json({ connected: false });
-      res.json(await getGoogleConnection(pairingId));
+      const slot = pairingId ? await getGoogleConnection(pairingId) : { connected: false as const };
+      // R2-P2-S06-M3: the client sends its Firebase ID token — it
+      // used to be ignored, so the UI could show account A (slot)
+      // while turns acted as account B (token). Verify a presented
+      // bearer and report the mismatch; the client then re-signs-in
+      // to align the slot. An invalid bearer is ignored (the slot
+      // answer stands), never trusted.
+      const auth = strVal(req.headers.authorization);
+      const bearer = auth.startsWith('Bearer ') ? auth.slice('Bearer '.length).trim() : '';
+      if (bearer) {
+        try {
+          const profile = await verifyFirebaseIdToken(bearer);
+          const slotUid = slot.connected ? slot.uid : null;
+          if (profile.uid !== slotUid) {
+            return res.json({ ...slot, mismatch: true, tokenUid: profile.uid });
+          }
+        } catch { /* invalid/expired bearer — slot answer stands */ }
+      }
+      res.json(slot);
     } catch (err: unknown) { res.status(500).json({ error: errMsg(err) }); }
   }));
   app.post('/api/google/disconnect', toAsyncHandler(async (req, res) => {
@@ -4750,7 +4802,14 @@ service cloud.firestore {
       if (!pairingId) return res.status(401).json({ error: 'Sign in with Google first — disconnect needs a signed-in account.' });
       const result = await disconnectFirebaseIdentity(pairingId);
       if (!result.success) return res.status(500).json({ error: result.error || 'Could not disconnect Google.' });
-      res.json({ success: true });
+      // R2-P2-S06-L1: sign-out also relinquishes owner powers held
+      // by this pairing — they used to survive disconnect on the
+      // pairing cookie alone. A later verified-admin sign-in on
+      // this pairing reclaims them (ownerRelinquished marker).
+      await ensurePairingRegistryReady();
+      const ownerRelinquished = relinquishOwnerPairing(pairingId);
+      if (ownerRelinquished) await flushPairingRegistryToCloud();
+      res.json({ success: true, ownerRelinquished });
     } catch (err: unknown) { res.status(500).json({ error: errMsg(err) }); }
   }));
 
@@ -5323,7 +5382,7 @@ service cloud.firestore {
     // the account that queued it even after the user re-signs-in under
     // a new pairing.
     let jobGoogleSub: string | null = null;
-    let jobProfile: { uid: string; email: string } | null = null;
+    let jobProfile: { uid: string; email: string; email_verified: boolean } | null = null;
     const jobAuthHeader = req.headers.authorization;
     if (typeof jobAuthHeader === 'string' && jobAuthHeader.startsWith('Bearer ')) {
       const jobToken = jobAuthHeader.slice('Bearer '.length).trim();

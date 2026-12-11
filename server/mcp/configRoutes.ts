@@ -49,7 +49,7 @@
 import type { Express, Request, Response } from 'express';
 import type { Firestore } from 'firebase-admin/firestore';
 import { resolvePairingId } from '../auth.ts';
-import { getGoogleIdentity, isAdmin } from '../agent/googleSignIn.ts';
+import { getGoogleIdentity } from '../agent/googleSignIn.ts';
 import { getGitHubConnection } from '../agent/githubAuth.ts';
 import { getFirestoreDb } from '../agent/durableMemory.ts';
 import { encryptSecretString, decryptSecretString } from '../agent/userKeyPools.ts';
@@ -569,7 +569,9 @@ async function actingIdentity(req: Request): Promise<ActingIdentity | null> {
     return null;
   }
   if (!identity) return null;
-  return { uid: identity.uid, email: identity.email, isOwner: isAdmin(identity.email) };
+  // R2-P2-S06-H1: owner = the verified-derived role, never the
+  // email address alone (an unverified admin email is not owner).
+  return { uid: identity.uid, email: identity.email, isOwner: identity.role === 'admin' };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

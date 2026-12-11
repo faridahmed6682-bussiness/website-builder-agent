@@ -250,6 +250,7 @@ function legacyAdmin(overrides: Record<string, unknown> = {}): Record<string, un
     uid: UID_A,
     email: ADMIN_EMAIL,
     name: 'Legacy Name',
+    email_verified: true,
     role: 'admin',
     verifiedAtMs: LEGACY_VERIFIED_AT_MS,
     ...overrides,
@@ -339,9 +340,12 @@ async function main(): Promise<void> {
       assert.equal(isAdmin(OTHER_EMAIL), false);
       assert.equal(isAdmin(null), false);
       assert.equal(isAdmin(''), false);
-      assert.equal(roleForEmail(ADMIN_EMAIL), 'admin');
-      assert.equal(roleForEmail(OTHER_EMAIL), 'user');
-      assert.equal(roleForEmail(null), 'user');
+      // R2-P2-S06-H1: admin requires a verified email.
+      assert.equal(roleForEmail(ADMIN_EMAIL, true), 'admin');
+      assert.equal(roleForEmail(ADMIN_EMAIL, false), 'user');
+      assert.equal(roleForEmail(ADMIN_EMAIL), 'user');
+      assert.equal(roleForEmail(OTHER_EMAIL, true), 'user');
+      assert.equal(roleForEmail(null, true), 'user');
     });
 
     await check('persist: storeFirebaseIdentity under a minted pairing does not touch the legacy doc', async () => {
@@ -394,7 +398,9 @@ async function main(): Promise<void> {
       assert.equal(pairing.uid, UID_A);
       assert.equal(pairing.email, ADMIN_EMAIL);
       assert.equal(pairing.name, 'Legacy Name');
-      assert.equal(pairing.verifiedAtMs, LEGACY_VERIFIED_AT_MS);
+      // R2-P2-S06-L10: adoption stamps a fresh verifiedAtMs from
+      // the just-verified profile instead of preserving the legacy one.
+      assert.ok(typeof pairing.verifiedAtMs === 'number' && pairing.verifiedAtMs > LEGACY_VERIFIED_AT_MS);
       assert.equal(pairing.role, 'admin');
       assert.equal((await getGoogleIdentity(PAIRING_A))?.uid, UID_A);
     });

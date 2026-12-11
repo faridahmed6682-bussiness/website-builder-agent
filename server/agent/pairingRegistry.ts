@@ -53,6 +53,12 @@ export interface PairingRecord {
   /** R3 S01 C-1: this pairing holds owner powers (see the header note).
    * First-pair-wins at registration; the owner may adopt more. */
   isOwner?: boolean;
+  /** R2-P2-S06-L1: this pairing held owner powers and relinquished
+   * them on Google disconnect / non-admin account switch. The
+   * marker grants nothing by itself — it only lets a later VERIFIED
+   * ADMIN sign-in on this same pairing reclaim ownership even when
+   * another owner pairing exists (the adopted-second-browser case). */
+  ownerRelinquished?: boolean;
 }
 
 /** The registry payload as stored in Firestore / the file. */
@@ -139,6 +145,9 @@ function readRegistryFileSnapshot(): { registry: PairingRegistrySnapshot; mtimeM
           }
           if ((v as Record<string, unknown>).isOwner === true) {
             rec.isOwner = true;
+          }
+          if ((v as Record<string, unknown>).ownerRelinquished === true) {
+            rec.ownerRelinquished = true;
           }
           out[k] = rec;
         }
@@ -392,6 +401,7 @@ export function adoptOwnerPairing(pairingId: string): boolean {
   if (existing.revokedAt) return false;
   if (existing.isOwner === true) return true;
   existing.isOwner = true;
+  delete existing.ownerRelinquished;
   saveRegistry();
   return true;
 }
@@ -426,7 +436,13 @@ export function registerPairing(pairingId: string, options?: { claimOwnerIfNone?
     const existing = registry[pairingId];
     if (existing.revokedAt) return;
     existing.lastSeenAt = Date.now();
-    if (claimOwnerIfNone && noLiveOwner) existing.isOwner = true;
+    // R2-P2-S06-L1: claimOwnerIfNone is only passed for a verified
+    // admin identity (or the genuinely-local bootstrap), so a
+    // relinquished pairing may reclaim on that basis alone.
+    if (claimOwnerIfNone && (noLiveOwner || existing.ownerRelinquished)) {
+      existing.isOwner = true;
+      delete existing.ownerRelinquished;
+    }
   } else {
     const now = Date.now();
     const rec: PairingRecord = { createdAt: now, lastSeenAt: now };
@@ -436,6 +452,25 @@ export function registerPairing(pairingId: string, options?: { claimOwnerIfNone?
     registry[pairingId] = rec;
   }
   saveRegistry();
+}
+
+/** R2-P2-S06-L1: drop this pairing's owner flag (Google disconnect
+ * or a non-admin account signing in on the owner's browser — owner
+ * powers used to survive both on the pairing cookie alone). The
+ * record stays live and revocable; ownerRelinquished lets a later
+ * verified-admin sign-in on this pairing reclaim (registerPairing).
+ * Returns false when the pairing is unknown, revoked, or not an
+ * owner (nothing to relinquish). */
+export function relinquishOwnerPairing(pairingId: string): boolean {
+  if (pairingId.length === 0) return false;
+  const registry = loadRegistry();
+  if (!Object.prototype.hasOwnProperty.call(registry, pairingId)) return false;
+  const existing = registry[pairingId];
+  if (existing.revokedAt || existing.isOwner !== true) return false;
+  delete existing.isOwner;
+  existing.ownerRelinquished = true;
+  saveRegistry();
+  return true;
 }
 
 /** Remove a pairing's record entirely (self unpair cleanup). A revoked
@@ -469,6 +504,7 @@ export function revokePairing(pairingId: string): boolean {
   if (existing.revokedAt) return false;
   existing.revokedAt = Date.now();
   delete existing.isOwner;
+  delete existing.ownerRelinquished;
   saveRegistry();
   return true;
 }

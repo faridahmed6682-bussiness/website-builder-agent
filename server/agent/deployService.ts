@@ -15,7 +15,7 @@ import path from 'path';
 import crypto from 'node:crypto';
 import type { Firestore } from 'firebase-admin/firestore';
 import { pushFilesToGitHub, collectProjectDir } from './githubPush.ts';
-import { getGitHubToken } from './githubAuth.ts';
+import { getGitHubConnection } from './githubAuth.ts';
 import { isOwnerPairing } from './pairingRegistry.ts';
 import { getCloudUid, getFirestoreDb } from './durableMemory.ts';
 import { createStaticSite, triggerServiceDeploy, checkRenderService, findRenderServiceByName, normalizeRepoRef } from './renderApi.ts';
@@ -250,9 +250,12 @@ export async function restoreDeployJobs(): Promise<void> {
 }
 
 /**
- * Deploy readiness. githubConnected reflects the SAME token source the
- * deploy itself pushes with (getGitHubToken: the one-click stored OAuth/PAT
- * token first, GITHUB_TOKEN env as fallback) — not the env var alone. The
+ * Deploy readiness. githubConnected reflects the SAME live-verified
+ * connection the deploy itself pushes with (getGitHubConnection:
+ * the one-click stored OAuth/PAT token first, GITHUB_TOKEN env as
+ * fallback — R2-P2-S06-L9: a revoked/scope-less stored token used
+ * to read deploy-ready here while /api/github/connection said
+ * reconnect). Not the env var alone. The
  * status used to read only process.env.GITHUB_TOKEN, so the Deploy dialog
  * said "GitHub NOT connected" right after a successful Connect GitHub
  * (OAuth) while the actual push would have worked.
@@ -273,7 +276,7 @@ export async function deployStatus(opts?: {
   renderApiConfigured: boolean;
   serviceUrlConfigured: boolean;
 }> {
-  const token = await getGitHubToken(opts?.pairingId ?? null);
+  const connection = await getGitHubConnection(opts?.pairingId ?? null);
   let hookConfigured = Boolean(process.env.RENDER_DEPLOY_HOOK_URL);
   const repo = (opts?.repo || '').trim();
   if (!hookConfigured && repo) {
@@ -283,7 +286,7 @@ export async function deployStatus(opts?: {
     hookConfigured = record !== null;
   }
   return {
-    githubConnected: token !== null,
+    githubConnected: connection.connected,
     deployHookConfigured: hookConfigured,
     renderApiConfigured: Boolean(process.env.RENDER_API_KEY),
     serviceUrlConfigured: Boolean(process.env.RENDER_SERVICE_URL),

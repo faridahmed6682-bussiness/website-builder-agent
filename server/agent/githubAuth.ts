@@ -53,6 +53,8 @@ import type { Firestore } from 'firebase-admin/firestore';
 import { Octokit } from 'octokit';
 import { getCloudUid, getFirestoreDb } from './durableMemory.ts';
 import { isOwnerPairing, isPairingRevoked } from './pairingRegistry.ts';
+import { getWithReadTimeout } from './userKeyPools.ts';
+import { isDeployedEnvironment, unlinkIfExists } from './googleSignIn.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const TOKEN_FILE = path.join(DATA_DIR, 'github-token.enc.json');
@@ -97,6 +99,14 @@ export interface GitHubConnectionMeta {
   login: string;
   avatarUrl?: string;
   createdAt: string;
+  /** R2-P2-S06-L11: the OAuth App client id that issued this token
+   * (oauth source only), recorded at connect time so disconnect can
+   * tell a genuinely-revoked token (404 from the issuing app) from
+   * a token issued by a different/rotated app (404, still live). */
+  oauthClientId?: string;
+  /** R2-P2-S06-L11: connect-time warning for the caller (e.g. the
+   * token could only be saved to the local file). Never persisted. */
+  warning?: string;
 }
 
 interface StoredTokenFile {
@@ -163,8 +173,29 @@ async function readExistingFileKey(): Promise<Buffer | null> {
   }
 }
 
+/** Minimum SERVER_AUTH_TOKEN length for it to double as the
+ * token-encryption key source (R2-P2-S06-L8 — mirrors
+ * MIN_SERVER_AUTH_TOKEN_LENGTH in server/auth.ts): a short
+ * human-chosen token makes a leaked ciphertext brute-forceable
+ * offline. Decryption still tries a legacy short-token derivation
+ * so an already-stored token stays readable; only ENCRYPTION
+ * refuses it. */
+export const MIN_SERVER_TOKEN_FOR_ENCRYPTION = 32;
+
+/** R2-P2-S06-L6: in-flight file-key generation, shared by
+ * concurrent first stores — two unserialised generations could
+ * pick different keys, last write wins, and the token encrypted
+ * under the loser was orphaned. Cleared when the attempt settles. */
+let fileKeyPromise: Promise<Buffer> | null = null;
+function getOrCreateFileKey(): Promise<Buffer> {
+  if (!fileKeyPromise) {
+    fileKeyPromise = createFileKey().finally(() => { fileKeyPromise = null; });
+  }
+  return fileKeyPromise;
+}
+
 /** Machine-local key: read the existing file key, or generate + persist one. */
-async function getOrCreateFileKey(): Promise<Buffer> {
+async function createFileKey(): Promise<Buffer> {
   const existing = await readExistingFileKey();
   if (existing) return existing;
   await fs.mkdir(DATA_DIR, { recursive: true });
@@ -190,8 +221,13 @@ async function getOrCreateFileKey(): Promise<Buffer> {
  * machine-local file.
  */
 async function getPrimaryEncryptionKey(): Promise<Buffer> {
-  const derived = deriveGitHubTokenKey(process.env.SERVER_AUTH_TOKEN || '');
-  if (derived) return derived;
+  const serverToken = (process.env.SERVER_AUTH_TOKEN || '').trim();
+  if (serverToken && serverToken.length < MIN_SERVER_TOKEN_FOR_ENCRYPTION) {
+    console.error('[github-auth] SERVER_AUTH_TOKEN is set but shorter than 32 characters — refusing to derive the GitHub token encryption key from it (a short token is brute-forceable offline). Set a long random SERVER_AUTH_TOKEN; using the next key source meanwhile.');
+  } else {
+    const derived = deriveGitHubTokenKey(serverToken);
+    if (derived) return derived;
+  }
   const envKey = process.env.GITHUB_TOKEN_ENCRYPTION_KEY;
   if (envKey) {
     const parsed = parseKey(envKey);
@@ -320,7 +356,11 @@ async function readTokenFromFirestore(pairingId: string | null): Promise<StoredG
   const handle = getCloudHandle();
   if (!handle) return { token: null, meta: null, error: null };
   try {
-    const snap = await tokenDocRef(handle.db, handle.uid, pairingId).get();
+    // R2-P2-S06-M1: bound the read like the Google identity store —
+    // a hung Firestore used to stall status/connect/disconnect/
+    // deploy/revoke/unpair indefinitely. A timeout lands in the
+    // catch below and surfaces as the read-error result.
+    const snap = await getWithReadTimeout(tokenDocRef(handle.db, handle.uid, pairingId).get());
     if (!snap.exists) return { token: null, meta: null, error: null };
     const stored: unknown = snap.data();
     if (!isStoredTokenFile(stored)) {
@@ -329,10 +369,12 @@ async function readTokenFromFirestore(pairingId: string | null): Promise<StoredG
     }
     const keys = await getDecryptionKeys();
     const token = tryDecrypt(stored, keys);
-    if (token === null) {
+    if (token === null || token === '') {
       // D15: a stored token that cannot be decrypted used to return null
       // silently — record the failure loudly and surface it via the
-      // read result / /api/github/status instead.
+      // read result / /api/github/status instead. R2-P2-S06-L3: an
+      // empty decrypted token is the same class — it used to read
+      // as absent and reopen the env-token fallback.
       console.error('[github-auth] Firestore GitHub token is unreadable — decryption failed.');
       return { token: null, meta: null, error: 'Stored GitHub token could not be decrypted (key changed or doc corrupt). Reconnect GitHub.' };
     }
@@ -360,14 +402,17 @@ async function writeTokenToFirestore(file: StoredTokenFile, pairingId: string | 
     createdAt: file.meta.createdAt,
   };
   if (file.meta.avatarUrl) meta.avatarUrl = file.meta.avatarUrl;
-  await tokenDocRef(handle.db, handle.uid, pairingId).set({
+  if (file.meta.oauthClientId) meta.oauthClientId = file.meta.oauthClientId;
+  // R2-P2-S06-M1: bound the write — a timeout rejects and the
+  // caller falls back to the local file (with a warning, L11).
+  await getWithReadTimeout(tokenDocRef(handle.db, handle.uid, pairingId).set({
     iv: file.iv,
     tag: file.tag,
     data: file.data,
     meta,
     schemaVersion: 1,
     updatedAtMs: Date.now(),
-  });
+  }));
 }
 
 /** Delete the encrypted token from Firestore. Returns false when the
@@ -378,7 +423,9 @@ async function deleteTokenFromFirestore(pairingId: string | null): Promise<boole
   const handle = getCloudHandle();
   if (!handle) return true;
   try {
-    await tokenDocRef(handle.db, handle.uid, pairingId).delete();
+    // R2-P2-S06-M1: bound the delete — a timeout reads as a failed
+    // delete, exactly like a rejected one.
+    await getWithReadTimeout(tokenDocRef(handle.db, handle.uid, pairingId).delete());
     return true;
   } catch (err) {
     console.error('[github-auth] Failed to delete GitHub token from Firestore:', err);
@@ -473,6 +520,10 @@ async function writeStoredGitHubToken(
     login: user.login,
     avatarUrl: user.avatar_url,
     createdAt: new Date().toISOString(),
+    // R2-P2-S06-L11: remember which OAuth App issued the token.
+    ...(source === 'oauth' && process.env.GITHUB_OAUTH_CLIENT_ID
+      ? { oauthClientId: process.env.GITHUB_OAUTH_CLIENT_ID }
+      : {}),
   };
   const key = await getPrimaryEncryptionKey();
   const enc = encryptToken(key, token);
@@ -481,19 +532,31 @@ async function writeStoredGitHubToken(
   // (survives redeploys), the local file otherwise. If the Firestore
   // write fails, fall back to the file so connecting still works — the
   // token just will not survive a redeploy until cloud is reachable.
+  let warning: string | undefined;
   if (getCloudHandle()) {
     try {
       await writeTokenToFirestore(file, pairing);
       // One source of truth — drop any stale local copy.
-      await fs.unlink(tokenFileFor(pairing)).catch(() => undefined);
-      return meta;
+      // R2-P2-S06-M5: a stale copy that cannot be removed would
+      // resurrect after a later cloud delete — surface it instead
+      // of swallowing the unlink failure.
+      if (!(await unlinkIfExists(tokenFileFor(pairing)))) {
+        warning = 'GitHub connected and saved to cloud storage, but a stale local token copy could not be removed — disconnect may need a retry.';
+      }
+      return warning ? { ...meta, warning } : meta;
     } catch (err) {
       console.error('[github-auth] Failed to persist GitHub token to Firestore; falling back to local file:', err);
+      // R2-P2-S06-L11: the file fallback used to report plain
+      // success — on a deployed host that token dies at the next
+      // redeploy with no warning in the connect response.
+      warning = 'GitHub connected, but the token could only be saved locally (cloud storage unreachable) — it will not survive a redeploy. Reconnect once cloud storage is back.';
     }
+  } else if (isDeployedEnvironment()) {
+    warning = 'GitHub connected, but the token was saved locally only (no cloud storage configured) — it will not survive a redeploy.';
   }
   await fs.mkdir(DATA_DIR, { recursive: true });
   await fs.writeFile(tokenFileFor(pairing), JSON.stringify(file, null, 2), { mode: 0o600 });
-  return meta;
+  return warning ? { ...meta, warning } : meta;
 }
 
 /** Last stored-token read failure, if any (null = no token file, or the
@@ -521,16 +584,23 @@ export async function readStoredGitHubTokenWithError(pairingId?: string | null):
   let raw: string;
   try {
     raw = await fs.readFile(tokenFileFor(pairing), 'utf-8');
-  } catch {
-    // No stored token yet — not an error.
-    return { token: null, meta: null, error: null };
+  } catch (err) {
+    // R2-P2-S06-L3: only ENOENT means "no stored token yet". Any
+    // other read failure (permissions, IO) used to read as absent
+    // and reopen the legacy env-token fallback — the local-file
+    // twin of the Firestore read-failure fix.
+    if ((err as { code?: unknown })?.code === 'ENOENT') {
+      return { token: null, meta: null, error: null };
+    }
+    console.error('[github-auth] Stored GitHub token file could not be read:', err);
+    return { token: null, meta: null, error: 'Stored GitHub token could not be read — try again.' };
   }
   try {
     const stored: unknown = JSON.parse(raw);
     if (!isStoredTokenFile(stored)) throw new Error('Malformed stored token file.');
     const keys = await getDecryptionKeys();
     const token = tryDecrypt(stored, keys);
-    if (token === null) throw new Error('Decryption failed with every candidate key.');
+    if (token === null || token === '') throw new Error('Decryption failed with every candidate key.');
     return { token, meta: stored.meta, error: null };
   } catch (err) {
     // D15: a stored token that cannot be decrypted used to return null
@@ -558,15 +628,15 @@ export async function readStoredGitHubToken(pairingId?: string | null): Promise<
  * Firestore-first read would otherwise resurrect the "deleted" token
  * while the user was told Disconnect worked. */
 export async function deleteStoredGitHubToken(pairingId?: string | null): Promise<boolean> {
+  // R2-P2-S06-L2: an invalid id must never delete the legacy slot.
+  if (pairingId && !normalizePairingId(pairingId)) return false;
   const pairing = normalizePairingId(pairingId ?? null);
   const cloudOk = await deleteTokenFromFirestore(pairing);
   if (!cloudOk) return false;
-  try {
-    await fs.unlink(tokenFileFor(pairing));
-  } catch {
-    // already gone
-  }
-  return true;
+  // R2-P2-S06-M5: only ENOENT is "already gone" — another unlink
+  // failure leaves a stale file that resurrects the token on the
+  // next cloud-miss read, so the delete reports failure.
+  return unlinkIfExists(tokenFileFor(pairing));
 }
 
 /** Message the UI must show after a PAT disconnect (R1 M1): a PAT
@@ -666,8 +736,11 @@ export async function disconnectGitHubToken(pairingId?: string | null): Promise<
     // C1b: revoke EVERY stored OAuth entry this disconnect deletes
     // (owner: own slot + legacy slot) — deleting one unrevoked would
     // leave a live token with no handle left to revoke it with.
+    // R2-P2-S06-L11: each entry is revoked under its recorded
+    // issuing OAuth App, and a client-mismatch 404 does not prove
+    // the token is gone.
     for (const entry of storedEntries.filter((e) => e.meta.source === 'oauth')) {
-      const revocation = await revokeOAuthToken(entry.token);
+      const revocation = await revokeOAuthToken(entry.token, entry.meta.oauthClientId);
       // M2 (2026-12-09): a token the user already revoked in GitHub
       // Settings answers 404 — there is nothing left to revoke, so
       // the stored record is deleted instead of leaving disconnect
@@ -676,6 +749,13 @@ export async function disconnectGitHubToken(pairingId?: string | null): Promise<
       // genuinely unconfirmed revocation (no OAuth App, 5xx,
       // network failure) keeps the token and reports an error.
       if (!revocation.revoked && !revocation.alreadyGone) {
+        // R2-P2-S06-L11: a 404 from a different (rotated/recreated)
+        // OAuth App, or with no recorded issuing app, does not prove
+        // the token is gone — keep the record and say how to proceed
+        // instead of deleting the only handle on a possibly-live token.
+        if (revocation.clientMismatch) {
+          return { success: false, error: 'Could not confirm revocation of the GitHub OAuth token — it was issued by a different GitHub OAuth App than the one now configured, so it may still be valid and is still stored. Reconnect GitHub (which replaces it under the current app), then disconnect again.' };
+        }
         return { success: false, error: 'Could not revoke the GitHub OAuth token — GitHub did not confirm revocation, so the token is still valid and still stored. Try disconnecting again.' };
       }
       if (revocation.alreadyGone) {
@@ -825,12 +905,18 @@ export async function getGitHubConnection(pairingId?: string | null): Promise<
     // "connected". A missing `x-oauth-scopes` header (fine-grained
     // PATs, installation tokens) still accepts the token — it fails
     // loudly at push time if it really lacks access.
+    let liveLogin = meta.login;
+    let liveAvatar = meta.avatarUrl;
     try {
       const octokit = new Octokit({ auth: stored.token, request: { timeout: 30_000 } });
       const userRes = await octokit.rest.users.getAuthenticated();
       if (tokenRepoScope(userRes.headers) === false) {
         return { connected: false, error: 'The stored GitHub token does not have the `repo` scope — deploys need it. Reconnect GitHub with a token that has repo scope.' };
       }
+      // R2-P2-S06-L9: report the LIVE login/avatar — a renamed
+      // GitHub account used to keep showing its connect-time login.
+      if (userRes.data.login) liveLogin = userRes.data.login;
+      if (userRes.data.avatar_url) liveAvatar = userRes.data.avatar_url;
     } catch (err) {
       const status = (err as { status?: unknown })?.status;
       if (status === 401 || status === 403) {
@@ -841,8 +927,8 @@ export async function getGitHubConnection(pairingId?: string | null): Promise<
     return {
       connected: true,
       source: meta.source,
-      login: meta.login,
-      avatarUrl: meta.avatarUrl,
+      login: liveLogin,
+      avatarUrl: liveAvatar,
       createdAt: meta.createdAt,
     };
   }
@@ -974,6 +1060,9 @@ async function loadOAuthStates(): Promise<void> {
             } else if (exp && typeof exp === 'object' && !Array.isArray(exp)) {
               const rec = exp as Record<string, unknown>;
               if (typeof rec.expiry === 'number' && rec.expiry > now) {
+                // R2-P2-S06-L2: a persisted state bound to an invalid
+                // pairing id is dropped, never loaded as legacy.
+                if (typeof rec.pairingId === 'string' && rec.pairingId && !normalizePairingId(rec.pairingId)) continue;
                 oauthStates.set(s, {
                   expiry: rec.expiry,
                   pairingId: typeof rec.pairingId === 'string' ? rec.pairingId : null,
@@ -1030,6 +1119,11 @@ async function persistOAuthStates(): Promise<void> {
 }
 
 export async function newOAuthState(pairingId?: string | null): Promise<string> {
+  // R2-P2-S06-L2: never bind a state to an invalid pairing id —
+  // the callback would store the token into the legacy slot.
+  if (pairingId && !normalizePairingId(pairingId)) {
+    throw new Error('Invalid pairing id — refusing to start the GitHub OAuth flow.');
+  }
   await loadOAuthStates();
   pruneOAuthStates();
   const state = crypto.randomBytes(24).toString('hex');
@@ -1109,14 +1203,24 @@ export async function exchangeCodeForToken(code: string, redirectUri: string): P
  */
 export interface OAuthRevokeResult {
   revoked: boolean;
-  /** True when GitHub answered 404 — the token is already gone there. */
+  /** True when GitHub answered 404 AND the configured client id is
+   * the app that issued the token — the token is already gone. */
   alreadyGone: boolean;
+  /** R2-P2-S06-L11: the token was issued by a different OAuth App
+   * than the one configured (or the issuing app is unrecorded), so
+   * a 404 proves nothing about the token still being live. */
+  clientMismatch?: boolean;
 }
 
-export async function revokeOAuthToken(token: string): Promise<OAuthRevokeResult> {
+export async function revokeOAuthToken(token: string, issuingClientId?: string): Promise<OAuthRevokeResult> {
   const clientId = process.env.GITHUB_OAUTH_CLIENT_ID;
   const clientSecret = process.env.GITHUB_OAUTH_CLIENT_SECRET;
   if (!clientId || !clientSecret) return { revoked: false, alreadyGone: false };
+  // R2-P2-S06-L11: a known-different issuing app can never revoke
+  // this token — do not even ask, and never read its 404 as gone.
+  if (issuingClientId && issuingClientId !== clientId) {
+    return { revoked: false, alreadyGone: false, clientMismatch: true };
+  }
   try {
     const basic = Buffer.from(`${clientId}:${clientSecret}`).toString('base64');
     const res = await fetch(
@@ -1135,7 +1239,13 @@ export async function revokeOAuthToken(token: string): Promise<OAuthRevokeResult
       },
     );
     if (res.status === 204) return { revoked: true, alreadyGone: false };
-    if (res.status === 404) return { revoked: false, alreadyGone: true };
+    if (res.status === 404) {
+      // Only the issuing app's 404 proves the token is gone; with
+      // no recorded issuing app (pre-L11 record) it is unconfirmed.
+      return issuingClientId === clientId
+        ? { revoked: false, alreadyGone: true }
+        : { revoked: false, alreadyGone: false, clientMismatch: true };
+    }
     return { revoked: false, alreadyGone: false };
   } catch {
     return { revoked: false, alreadyGone: false };

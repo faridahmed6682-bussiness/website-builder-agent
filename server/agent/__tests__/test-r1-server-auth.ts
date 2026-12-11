@@ -369,7 +369,7 @@ await check('revocation: middleware refuses revoked ids; owner-only list/revoke 
   assert.ok(serverSrc.includes("app.get('/api/auth/pairings'"), 'owner list endpoint must exist');
   assert.ok(serverSrc.includes("app.post('/api/auth/pairings/:id/revoke'"), 'owner revoke endpoint must exist');
   assert.ok(serverSrc.includes('Pairing management belongs to the owner.'), 'pairing management must be legacy-only');
-  assert.ok(serverSrc.includes('clearPairingIdCookie(res)'), 're-pairing a revoked browser must mint a fresh id');
+  assert.ok(serverSrc.includes('clearPairingIdCookie(res, req)'), 're-pairing a revoked browser must mint a fresh id'); // R2-P2-S06-L8: req for the Secure-cookie decision
 });
 
 // ---------------------------------------------------------------------------

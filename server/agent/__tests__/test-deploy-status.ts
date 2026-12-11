@@ -172,10 +172,35 @@ try {
   await check('stored OAuth token, no env token -> connected (regression)', async () => {
     setEnv('GITHUB_TOKEN', undefined);
     await writeStoredToken();
-    const s = await deployStatus({ pairingId: OWNER_PAIRING });
-    assert.strictEqual(s.githubConnected, true);
-    const anon = await deployStatus();
-    assert.strictEqual(anon.githubConnected, false, 'C1b: null pairing must not see the legacy stored token');
+    // R2-P2-S06-L9: deploy readiness live-verifies the stored
+    // token, so stub GitHub accepting it. C1b: the legacy stored
+    // token is visible only to the owner pairing.
+    stubGitHubApi(200, { login: 'test-user', id: 1, avatar_url: 'https://avatars.githubusercontent.com/u/1?v=4' });
+    try {
+      const s = await deployStatus({ pairingId: OWNER_PAIRING });
+      assert.strictEqual(s.githubConnected, true);
+      const anon = await deployStatus();
+      assert.strictEqual(anon.githubConnected, false, 'C1b: null pairing must not see the legacy stored token');
+    } finally {
+      restoreFetch();
+    }
+  });
+
+  await check('revoked stored token -> not connected (R2-P2-S06-L9)', async () => {
+    setEnv('GITHUB_TOKEN', undefined);
+    await writeStoredToken();
+    stubGitHubApi(401, { message: 'Bad credentials' });
+    try {
+      // As the owner pairing, so the legacy token is actually in
+      // scope and the live-verify refusal is what decides (a null
+      // pairing would be not-connected trivially under C1b).
+      const s = await deployStatus({ pairingId: OWNER_PAIRING });
+      assert.strictEqual(s.githubConnected, false);
+      const anon = await deployStatus();
+      assert.strictEqual(anon.githubConnected, false, 'C1b: null pairing must not see the legacy stored token');
+    } finally {
+      restoreFetch();
+    }
   });
 
   await check('other flags still reflect env vars only', async () => {

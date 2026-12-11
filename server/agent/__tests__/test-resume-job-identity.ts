@@ -159,7 +159,7 @@ function identityDocPath(pairingId: string): string {
 }
 
 function identityDoc(uid: string, email: string) {
-  return { uid, email, role: 'admin' as const, verifiedAtMs: Date.now() };
+  return { uid, email, email_verified: true, role: 'admin' as const, verifiedAtMs: Date.now() };
 }
 
 function makeCheckpoint(sessionId: string, ownerKey: string): PersistedTurnRecord {

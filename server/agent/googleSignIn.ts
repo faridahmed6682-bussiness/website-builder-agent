@@ -77,10 +77,21 @@ export function isAdmin(email: string | null | undefined): boolean {
 
 export type GoogleUserRole = 'admin' | 'user';
 
-/** The role for a verified Google email: 'admin' for the two main
- * admins, 'user' for every other signed-in account. */
-export function roleForEmail(email: string | null | undefined): GoogleUserRole {
-  return isAdmin(email) ? 'admin' : 'user';
+/** The role for a Google email: 'admin' only for one of the two main
+ * admins whose email is VERIFIED (R2-P2-S06-H1 — the stored-identity
+ * path used to grant admin on the address alone, so an unverified
+ * admin email that reached a stored record, or an account that
+ * changed its email to an admin address without verification, read
+ * as admin). Every other account — including an unverified or
+ * unknown-verification admin address — is 'user'. */
+export function roleForEmail(email: string | null | undefined, emailVerified?: boolean): GoogleUserRole {
+  return isAdmin(email) && emailVerified === true ? 'admin' : 'user';
+}
+
+/** True only for a verified admin email — the single admin grant
+ * test every consumer must use (never isAdmin(email) alone). */
+export function isVerifiedAdmin(email: string | null | undefined, emailVerified?: boolean): boolean {
+  return roleForEmail(email, emailVerified) === 'admin';
 }
 
 // ---------------------------------------------------------------------------
@@ -218,10 +229,27 @@ function isGoogleIdentity(value: unknown): value is GoogleIdentity {
 }
 
 function withRole(identity: GoogleIdentity): GoogleIdentity {
-  // The role is always derived from the email by the single isAdmin()
-  // check — a stored record predating roles, or one with a stale role,
-  // is corrected on read, never trusted as written.
-  return { ...identity, role: roleForEmail(identity.email), verifiedAt: identity.verifiedAtMs };
+  // The role is always derived from the email AND its verified flag
+  // (R2-P2-S06-H1) — a stored record predating roles, one with a
+  // stale role, or one carrying an unverified admin email is
+  // corrected on read, never trusted as written.
+  return { ...identity, role: roleForEmail(identity.email, identity.email_verified), verifiedAt: identity.verifiedAtMs };
+}
+
+/** Unlink a file, distinguishing "already gone" (ENOENT — success)
+ * from a real failure (R2-P2-S06-M5: a swallowed unlink failure left
+ * a stale file copy that resurrected the identity/token after a
+ * reported-successful disconnect, once the cloud copy was gone).
+ * Returns true when the file is gone afterwards. */
+export async function unlinkIfExists(filePath: string): Promise<boolean> {
+  try {
+    await fs.unlink(filePath);
+    return true;
+  } catch (err) {
+    if ((err as { code?: unknown })?.code === 'ENOENT') return true;
+    console.error('[google-signin] Failed to remove a stored identity file:', err);
+    return false;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -370,11 +398,19 @@ async function deleteIdentityFromFirestore(docId: string): Promise<boolean> {
  * (server.ts D11 fail-loud block). Local dev and the test suite set
  * neither, so the file fallback stays available there. Both signals
  * are read from code that already uses them — no new signal invented. */
-function isDeployedEnvironment(): boolean {
+/** Exported for the local-session gate (R2-P2-S06-H2): the
+ * unauthenticated local bootstrap must refuse a deployed host. */
+export function isDeployedEnvironment(): boolean {
   return Boolean((process.env.RENDER_EXTERNAL_URL || '').trim()) || process.env.NODE_ENV === 'production';
 }
 
 async function persistIdentity(identity: GoogleIdentity, pairingId?: string | null): Promise<GoogleIdentity> {
+  // R2-P2-S06-L2: a non-null id that fails validation must never
+  // fall through to the legacy slot (only an explicit null pairing
+  // is the legacy slot).
+  if (pairingId && !normalizePairingId(pairingId)) {
+    throw new Error('Invalid pairing id — refusing to store the Google identity in the legacy slot.');
+  }
   const pairing = normalizePairingId(pairingId ?? null);
   const stored = withRole(identity);
   if (getCloudHandle()) {
@@ -385,7 +421,12 @@ async function persistIdentity(identity: GoogleIdentity, pairingId?: string | nu
       // is unchanged, and no live caller stores with a null pairing
       // (the sign-in route mints one first).
       await writeIdentityToFirestore(stored, pairing ?? LEGACY_DOC_ID);
-      await fs.unlink(identityFileFor(pairing)).catch(() => undefined);
+      // R2-P2-S06-M5: a stale local file that cannot be removed
+      // would resurrect this identity after a later cloud delete —
+      // fail loud instead of reporting a clean store.
+      if (!(await unlinkIfExists(identityFileFor(pairing)))) {
+        throw new Error('Could not save your Google sign-in — please try again.');
+      }
       return stored;
     } catch (err) {
       // FAIL LOUD (2026-12-06): a Firestore write failure used to
@@ -507,10 +548,18 @@ export const GOOGLE_IDENTITY_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 /** True when the stored identity is past its TTL — verified more than
  * GOOGLE_IDENTITY_TTL_MS ago. A missing/non-finite verification time
  * is not a trustworthy session, so it reads as expired (fail closed).
- * A future timestamp (clock skew) reads as fresh — a negative age
- * never exceeds the TTL. */
+ * A timestamp beyond a small future skew also reads as expired
+ * (R2-P2-S06-L10). */
+/** Clock-skew allowance for a verifiedAtMs slightly in the future. */
+export const GOOGLE_IDENTITY_FUTURE_SKEW_MS = 5 * 60 * 1000;
+
 export function isGoogleIdentityExpired(identity: GoogleIdentity, nowMs: number = Date.now()): boolean {
   if (!Number.isFinite(identity.verifiedAtMs)) return true;
+  // R2-P2-S06-L10: a verifiedAtMs far in the future (clock skew or a
+  // tampered record) used to read fresh forever — the negative age
+  // never exceeded the TTL. Beyond a small skew it is not a
+  // trustworthy session and reads as expired.
+  if (identity.verifiedAtMs - nowMs > GOOGLE_IDENTITY_FUTURE_SKEW_MS) return true;
   return nowMs - identity.verifiedAtMs > GOOGLE_IDENTITY_TTL_MS;
 }
 
@@ -546,14 +595,27 @@ async function revalidateStoredIdentity(identity: GoogleIdentity): Promise<Googl
       console.warn('[google-signin] Stored Google identity belongs to a disabled Firebase account — treating as signed out.');
       return null;
     }
-    // The account's email may have changed since sign-in: the live
-    // email wins, and the role follows it (withRole re-derives from
-    // isAdmin). No write-back here — the next sign-in persists the
-    // fresh values.
-    if (typeof user.email === 'string' && user.email && user.email !== identity.email) {
-      return withRole({ ...identity, email: user.email, email_verified: user.emailVerified });
+    // R2-P2-S06-L10: a session revoked after this identity was
+    // verified (password change / refresh-token revocation sets
+    // tokensValidAfterTime) must not keep spending the pool for the
+    // rest of the 30-day TTL.
+    const validAfterMs = user.tokensValidAfterTime ? Date.parse(user.tokensValidAfterTime) : NaN;
+    if (Number.isFinite(validAfterMs) && validAfterMs > identity.verifiedAtMs) {
+      console.warn('[google-signin] Stored Google identity predates a session revocation — treating as signed out.');
+      return null;
     }
-    return identity;
+    // R2-P2-S06-H1: the live email AND its verified flag always win,
+    // even when the address is unchanged — the old code returned the
+    // stored record untouched then, so an unverified admin email
+    // kept its stored admin role, and an account whose email was
+    // removed kept the stored admin email indefinitely. No email on
+    // the live account reads as signed out. No write-back here —
+    // the next sign-in persists the fresh values.
+    if (typeof user.email !== 'string' || !user.email) {
+      console.warn('[google-signin] Stored Google identity account no longer has an email — treating as signed out.');
+      return null;
+    }
+    return withRole({ ...identity, email: user.email, email_verified: user.emailVerified });
   } catch (err) {
     // The account no longer exists: the stored identity is for a
     // deleted account and must not spend that uid's pool.
@@ -594,7 +656,7 @@ export async function revalidateCheckpointUid(
   // TTL first: cheap, no network. A missing/non-finite verification
   // time is not a trustworthy session, so it reads as expired (fail
   // closed) — the same rule as isGoogleIdentityExpired.
-  if (!Number.isFinite(verifiedAtMs) || nowMs - verifiedAtMs > GOOGLE_IDENTITY_TTL_MS) {
+  if (!Number.isFinite(verifiedAtMs) || verifiedAtMs - nowMs > GOOGLE_IDENTITY_FUTURE_SKEW_MS || nowMs - verifiedAtMs > GOOGLE_IDENTITY_TTL_MS) {
     console.warn('[google-signin] Checkpointed Google uid expired (verified over 30 days ago) — not trusting it for resume; please sign in again.');
     return null;
   }
@@ -612,6 +674,14 @@ export async function revalidateCheckpointUid(
     const user = await getWithReadTimeout(auth.getUser(uid));
     if (user.disabled) {
       console.warn('[google-signin] Checkpointed Google uid belongs to a disabled Firebase account — not trusting it for resume.');
+      return null;
+    }
+    // R2-P2-S06-L10: same session-revocation check as the stored
+    // identity — a checkpoint verified before tokensValidAfterTime
+    // must not resume as that uid.
+    const validAfterMs = user.tokensValidAfterTime ? Date.parse(user.tokensValidAfterTime) : NaN;
+    if (Number.isFinite(validAfterMs) && validAfterMs > verifiedAtMs) {
+      console.warn('[google-signin] Checkpointed Google uid predates a session revocation — not trusting it for resume.');
       return null;
     }
     return uid;
@@ -644,7 +714,7 @@ export async function storeFirebaseIdentity(
     ...(profile.name ? { name: profile.name } : {}),
     ...(profile.picture ? { picture: profile.picture } : {}),
     ...(profile.email_verified !== undefined ? { email_verified: profile.email_verified } : {}),
-    role: roleForEmail(profile.email),
+    role: roleForEmail(profile.email, profile.email_verified),
     verifiedAtMs: Date.now(),
   };
   return persistIdentity(identity, pairingId ?? null);
@@ -771,7 +841,7 @@ async function readRawLegacyIdentity(): Promise<unknown> {
 }
 export async function adoptLegacyIdentityForPairing(
   pairingId: string | null | undefined,
-  verified: { uid: string; email: string },
+  verified: { uid: string; email: string; email_verified?: boolean },
 ): Promise<LegacyIdentityAdoption> {
   const pairing = normalizePairingId(pairingId ?? null);
   if (!pairing) return { adopted: false, reason: 'no-pairing' };
@@ -792,7 +862,14 @@ export async function adoptLegacyIdentityForPairing(
     legacy.email.trim().toLowerCase() === (verified.email || '').trim().toLowerCase();
   if (!emailsMatch) return { adopted: false, reason: 'email-mismatch' };
   if (legacy.uid !== verified.uid) return { adopted: false, reason: 'uid-mismatch' };
-  const stored = await persistIdentity(legacy, pairing);
+  // R2-P2-S06-L10/H1: the caller holds a just-verified profile, so
+  // the adopted copy is stamped fresh (it used to keep the legacy
+  // verifiedAtMs and could age out days after a fresh verification)
+  // and carries the verified flag the role derivation requires.
+  const stored = await persistIdentity(
+    { ...legacy, verifiedAtMs: Date.now(), email_verified: verified.email_verified ?? legacy.email_verified },
+    pairing,
+  );
   return { adopted: true, reason: 'adopted', identity: stored };
 }
 
@@ -811,7 +888,7 @@ export async function adoptLegacyIdentity(
   reason?: 'no-pairing' | 'no-legacy-identity' | 'pairing-identity-exists' | 'legacy-invalid' | 'email-mismatch';
   identity: GoogleIdentity | null;
 }> {
-  const result = await adoptLegacyIdentityForPairing(pairingId, { uid: profile.uid, email: profile.email });
+  const result = await adoptLegacyIdentityForPairing(pairingId, { uid: profile.uid, email: profile.email, email_verified: profile.email_verified });
   if (result.adopted) return { adopted: true, identity: result.identity ?? null };
   let reason: 'no-pairing' | 'no-legacy-identity' | 'pairing-identity-exists' | 'legacy-invalid' | 'email-mismatch';
   switch (result.reason) {
@@ -847,12 +924,10 @@ async function deleteStoredIdentity(pairingId?: string | null): Promise<boolean>
   // disconnectFirebaseIdentity refuses a null pairing first.
   const cloudOk = await deleteIdentityFromFirestore(pairing ?? LEGACY_DOC_ID);
   if (!cloudOk) return false;
-  try {
-    await fs.unlink(identityFileFor(pairing));
-  } catch {
-    // already gone
-  }
-  return true;
+  // R2-P2-S06-M5: only ENOENT is "already gone" — any other unlink
+  // failure leaves a stale file that resurrects the identity on the
+  // next cloud-miss read, so the delete reports failure.
+  return unlinkIfExists(identityFileFor(pairing));
 }
 
 export async function getGoogleConnection(pairingId?: string | null): Promise<GoogleConnection> {
@@ -888,6 +963,11 @@ export async function disconnectFirebaseIdentity(pairingId?: string | null): Pro
   // refuses for every caller.
   if (!pairingId) {
     return { success: false, error: 'Sign in with Google first — disconnect needs a signed-in account.' };
+  }
+  // R2-P2-S06-L2: an invalid (non-32-hex) id used to normalise to
+  // null inside deleteStoredIdentity and delete the LEGACY identity.
+  if (!normalizePairingId(pairingId)) {
+    return { success: false, error: 'Invalid pairing id — disconnect refused.' };
   }
   const deleted = await deleteStoredIdentity(pairingId);
   if (!deleted) {
@@ -932,7 +1012,9 @@ async function defaultVerifyIdToken(idToken: string): Promise<FirebaseIdTokenCla
   // can answer 500 (not 400) for it.
   let decoded: DecodedIdToken;
   try {
-    decoded = await getWithReadTimeout(auth.verifyIdToken(idToken));
+    // R2-P2-S06-L10: checkRevoked — a revoked session's ID token
+    // must not verify for its remaining lifetime.
+    decoded = await getWithReadTimeout(auth.verifyIdToken(idToken, true));
   } catch (err) {
     if (err instanceof Error && err.message === 'Firestore read timeout') {
       throw new Error('Firebase ID token verification timed out — the Firebase Auth backend did not answer. Try signing in again.');

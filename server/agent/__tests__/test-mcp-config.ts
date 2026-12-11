@@ -47,7 +47,7 @@ await fs.mkdir(path.join(TMP_DIR, 'data'), { recursive: true });
 // the acting uid from these files (never from the request body).
 await fs.writeFile(
   path.join(TMP_DIR, 'data', `google-identity-${OWNER_PAIRING}.json`),
-  JSON.stringify({ uid: OWNER_UID, email: 'faridahmed6682@gmail.com', role: 'admin', verifiedAtMs: Date.now() }),
+  JSON.stringify({ uid: OWNER_UID, email: 'faridahmed6682@gmail.com', email_verified: true, role: 'admin', verifiedAtMs: Date.now() }),
   { mode: 0o600 },
 );
 await fs.writeFile(

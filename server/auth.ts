@@ -47,11 +47,42 @@ export const SERVER_AUTH_REQUIRED_CODE = 'SERVER_AUTH_REQUIRED';
 
 let serverAuthToken: string | null = null;
 
+/** Minimum env-token length (R2-P2-S06-L8): the file path already
+ * required >= 32 chars, but an env token of any length was accepted
+ * — and the same value doubles as the GitHub-token encryption key
+ * source (githubAuth.ts), where a short human-chosen token makes a
+ * leaked ciphertext brute-forceable offline. */
+export const MIN_SERVER_AUTH_TOKEN_LENGTH = 32;
+
+/** True when this request arrived over https (directly, via the
+ * single trusted proxy hop, or on a deployed host whose public URL
+ * is https) — the Secure-cookie decision (R2-P2-S06-L8). Localhost
+ * http stays non-Secure so local dev keeps working. */
+export function requestIsHttps(req?: { headers: Record<string, string | string[] | undefined>; protocol?: string }): boolean {
+  const proto = req?.protocol || '';
+  if (proto === 'https') return true;
+  const forwarded = req?.headers['x-forwarded-proto'];
+  const forwardedVal = Array.isArray(forwarded) ? forwarded[0] || '' : forwarded || '';
+  if (forwardedVal.split(',')[0].trim().toLowerCase() === 'https') return true;
+  return (process.env.RENDER_EXTERNAL_URL || '').trim().startsWith('https://');
+}
+
 /** Resolve the token (env wins, else the persisted file, else generate). */
 export async function initServerAuth(): Promise<string> {
   if (serverAuthToken) return serverAuthToken;
   const env = (process.env.SERVER_AUTH_TOKEN || '').trim();
   if (env) {
+    if (env.length < MIN_SERVER_AUTH_TOKEN_LENGTH) {
+      // On a deployed host a weak token is refused outright; locally
+      // it is warned about loudly (the lock is removed and local
+      // test/dev fixtures use short values, but the encryption-key
+      // derivation in githubAuth.ts refuses it everywhere).
+      const deployed = Boolean((process.env.RENDER_EXTERNAL_URL || '').trim()) || process.env.NODE_ENV === 'production';
+      if (deployed) {
+        throw new Error('SERVER_AUTH_TOKEN is set but too short — it must be at least 32 characters. Set a long random value in the server env vars.');
+      }
+      console.error('[auth] SERVER_AUTH_TOKEN is set but shorter than 32 characters — set a long random value (at least 32 characters); a short token is brute-forceable and will not be used to derive encryption keys.');
+    }
     serverAuthToken = env;
     return env;
   }
@@ -165,19 +196,24 @@ export function requireServerAuth(req: Request, res: Response, next: NextFunctio
 /** Set the auth cookie (HttpOnly, SameSite=Strict, 1 year) after pairing.
  * Same-origin only: the UI and the API are served by this same server, so
  * the cookie also authenticates EventSource streams, which cannot send an
- * Authorization header. No `Secure` flag: the site also runs over plain
- * http on localhost (Termux/dev), where a Secure cookie would never send. */
-export function setServerAuthCookie(res: Response): void {
+ * Authorization header. `Secure` is set on https requests/hosts only
+ * (R2-P2-S06-L8): the site also runs over plain http on localhost
+ * (Termux/dev), where a Secure cookie would never send. */
+export function setServerAuthCookie(res: Response, req?: Request): void {
   res.cookie(SERVER_AUTH_COOKIE, serverAuthToken || '', {
     httpOnly: true,
     sameSite: 'strict',
+    // R2-P2-S06-L8: Secure whenever the request/host is https (the
+    // pairing cookie below is effectively an owner credential);
+    // localhost http keeps working without it.
+    secure: requestIsHttps(req),
     path: '/',
     maxAge: 365 * 24 * 60 * 60 * 1000,
   });
 }
 
-export function clearServerAuthCookie(res: Response): void {
-  res.clearCookie(SERVER_AUTH_COOKIE, { path: '/' });
+export function clearServerAuthCookie(res: Response, req?: Request): void {
+  res.clearCookie(SERVER_AUTH_COOKIE, { path: '/', secure: requestIsHttps(req) });
 }
 
 // ---------------------------------------------------------------------------
@@ -284,12 +320,16 @@ export function setPairingIdCookie(req: Request, res: Response): string {
   res.cookie(PAIRING_COOKIE, id, {
     httpOnly: true,
     sameSite: 'lax',
+    // R2-P2-S06-L8: on an owner pairing this cookie is effectively
+    // an owner credential — it must not travel over plain http when
+    // the site is served over https.
+    secure: requestIsHttps(req),
     path: '/',
     maxAge: 365 * 24 * 60 * 60 * 1000,
   });
   return id;
 }
 
-export function clearPairingIdCookie(res: Response): void {
-  res.clearCookie(PAIRING_COOKIE, { path: '/' });
+export function clearPairingIdCookie(res: Response, req?: Request): void {
+  res.clearCookie(PAIRING_COOKIE, { path: '/', secure: requestIsHttps(req) });
 }

@@ -6,7 +6,7 @@
 import fs from 'fs/promises';
 import path from 'path';
 import { Octokit } from 'octokit';
-import { getGitHubToken, normalizePairingId } from './githubAuth.ts';
+import { getGitHubConnection, getGitHubToken, normalizePairingId } from './githubAuth.ts';
 import { isOwnerPairing } from './pairingRegistry.ts';
 import { isArchiveExcludedBasename } from './secretDenyList.ts';
 
@@ -147,12 +147,31 @@ async function apiCall<T>(fn: () => Promise<T>, attempts = 3): Promise<T> {
  * lives in getGitHubToken, so every caller here inherits it). */
 export async function resolveGitHubToken(provided?: string, pairingId?: string | null): Promise<string> {
   if (provided) return provided;
-  const connected = await getGitHubToken(pairingId ?? null);
-  if (connected) return connected.token;
+  // R2-P2-S06-L9: live-verify before resolving — a stored token
+  // revoked at GitHub (or stripped of `repo` scope) used to be
+  // handed to the push and fail mid-deploy, while the connection
+  // endpoint already said reconnect. getGitHubConnection /
+  // getGitHubToken carry the C1b gate: a null/malformed/revoked
+  // pairing verifies/resolves nothing (no legacy, no env).
+  const connection = await getGitHubConnection(pairingId ?? null);
+  if (connection.connected) {
+    const connected = await getGitHubToken(pairingId ?? null);
+    if (connected) return connected.token;
+  } else if (connection.error && /could not be reached/i.test(connection.error)) {
+    // GitHub unreachable: verification cannot tell — hand the stored
+    // token to the push, which fails loudly if it is really unusable
+    // (same cannot-tell discipline as the env-token check). For a
+    // null/malformed pairing getGitHubToken still resolves nothing.
+    const connected = await getGitHubToken(pairingId ?? null);
+    if (connected) return connected.token;
+  } else if (connection.error) {
+    throw new Error(`GitHub is not connected. ${connection.error}`);
+  }
   // R4-F4 + C1b: the GITHUB_TOKEN env var is owner-only (L-R2-10) —
-  // anyone else cannot use it, so do not offer it as an alternative.
-  // The message keeps the "GitHub is not connected" prefix the deploy
-  // catch maps to a setup-needed job.
+  // anyone else (including a null/malformed pairing) cannot use it,
+  // so do not offer it as an alternative. The message keeps the
+  // "GitHub is not connected" prefix the deploy catch maps to a
+  // setup-needed job.
   if (!isOwnerPairing(normalizePairingId(pairingId ?? null))) {
     throw new Error(
       'GitHub is not connected. Connect GitHub once with the "Connect GitHub" button (OAuth or PAT), then press Deploy again.',
