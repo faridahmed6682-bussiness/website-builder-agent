@@ -75,7 +75,10 @@ export function buildTokenBreakdown(totals: UsageTotals): BuildTokenBreakdown {
   const byAgent = {} as Record<AgentName, AgentTokenBreakdown>;
   for (const a of BREAKDOWN_AGENTS) byAgent[a] = zeroAgent();
   let cachedTokens = 0;
-  if (totals.byAgentPc || totals.byAgentCached) {
+  // R2-P2-S14-L6: require BOTH aggregates — a partial disk row (only
+  // one present) would report the other dimension as 0 per-agent
+  // while the summary disagrees; fall back to summing steps instead.
+  if (totals.byAgentPc && totals.byAgentCached) {
     for (const a of BREAKDOWN_AGENTS) {
       const pc = totals.byAgentPc?.[a] as { promptTokens?: unknown; completionTokens?: unknown } | undefined;
       const cached = finiteNum(totals.byAgentCached?.[a]);
@@ -98,7 +101,8 @@ export function buildTokenBreakdown(totals: UsageTotals): BuildTokenBreakdown {
     // future caller) — `totals.steps` raw threw TypeError. Iterate
     // `?? []` and skip null/non-object steps, mirroring the guarded
     // byAgentPc branch above.
-    for (const s of totals.steps ?? []) {
+    // R2-P2-S14-L6: a non-array steps value (corrupt row) must not throw.
+    for (const s of Array.isArray(totals.steps) ? totals.steps : []) {
       if (typeof s !== 'object' || s === null) continue;
       // S14 F3: steps loaded from disk JSON may carry an agent name this
       // version does not know — fall back to 'main' instead of crashing.
@@ -119,7 +123,9 @@ export function buildTokenBreakdown(totals: UsageTotals): BuildTokenBreakdown {
   }
   // Totals carry the authoritative cached sum (usageTotals sums the full
   // step list); prefer it over the re-sum above when it exists.
-  if (typeof totals.cachedTokens === 'number') cachedTokens = totals.cachedTokens;
+  // R2-P2-S14-L6: coerce like the sibling summary fields — NaN /
+  // Infinity / negative used to pass the typeof test into the log line.
+  if (totals.cachedTokens !== undefined) cachedTokens = Math.max(0, finiteNum(totals.cachedTokens));
   return {
     byAgent,
     verify: {

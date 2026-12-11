@@ -14,7 +14,7 @@ import { decideIntent, getCasualSystem, TASK_VERBS, URL_OR_CODE_RE, isMidTaskCon
 import { loadPerChatMemory, buildPerChatMemoryBlock, recordChatTurn } from "./perChatMemory.ts";
 import { buildBasePrompt, loadPersona } from "./persona.ts";
 import { matchDirectCommand, resolveBrowserWork, getCachedToolResult, setCachedToolResult, applyDirectEdit } from "./directTools.ts";
-import { buildCacheKey, getBuildCacheEntry, setBuildCacheEntry, normalizeBuildPrompt, projectFingerprintForPreview, isCacheHitSafeForProject, BUILD_CACHE_MAX_HTML_BYTES } from "./buildCache.ts";
+import { buildCacheKey, buildCacheConfigScope, getBuildCacheEntry, recordBuildCacheHit, noteBuildCacheGatedOut, setBuildCacheEntry, normalizeBuildPrompt, projectFingerprintForFiles, isCacheHitSafeForProject, BUILD_CACHE_MAX_HTML_BYTES } from "./buildCache.ts";
 import { readUserMemory, saveChatTurn, loadChat, listProjects, listChats } from "./memory.ts";
 import { ownerKeyForPairing, ownerMatches, isOwnerKey, getSessionOwner } from "./sessionOwnership.ts";
 import { isPairingRevoked } from "./pairingRegistry.ts";
@@ -10311,79 +10311,147 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
   // STEP 13 (P1): prompt/build response cache — an exact repeat of a build
   // prompt serves the stored build with ZERO model calls: this lookup runs
   // BEFORE the intent gate and the router, so a hit never reaches either.
-  // Key = normalised prompt + requested model + task ('coding'). Image
-  // builds are excluded (the vision brief changes the effective prompt but
-  // is not part of the key), and `bypassCache` ("rebuild anyway") skips
-  // the lookup while still storing the fresh build afterwards.
+  // Key = normalised prompt + requested model + task ('coding') + owner
+  // scope + turn-config scope. Image builds are excluded (the vision
+  // brief changes the effective prompt but is not part of the key), and
+  // `bypassCache` ("rebuild anyway") skips the lookup while still
+  // storing the fresh build afterwards.
   // A browser-work turn (or a checkpoint resume) must never serve a cached workspace build.
   const isBuildTurn = isActionOrBuildPrompt(initialLastMessage);
-  const cacheModelKey = explicitGeminiModel ?? 'auto';
+  // R2-P2-S14-M1: key the actually-selected model for EVERY provider —
+  // a Groq/OpenRouter/etc. selection used to collapse to 'auto' (only
+  // Gemini selections were keyed), so switching model silently served
+  // the Default build. 'auto' is only for no explicit selection.
+  const cacheModelKey = explicitGeminiModel ?? safeSelectedModel ?? 'auto';
   // R2-P1-S14-M1: scope the key to the acting owner (Firebase uid when
   // signed in, else the pairing/legacy owner key) so one owner's cached
   // build never serves another owner's session.
   const cacheOwnerScope = turnGoogleSub ?? turnOwnerKey;
-  const buildCacheKeyValue = isBuildTurn && !imageBase64 && !browserWork && !hasIncompleteCheckpoint
-    ? buildCacheKey(initialLastMessage, cacheModelKey, 'coding', cacheOwnerScope)
+  // R2-P2-S14-M1: mode/persona/custom instruction/output format/
+  // multi-agent/coder engine/preferred provider all change what a
+  // build produces, so a hash of them is part of the key — changing
+  // any of them must not silently serve the old configuration's build.
+  const cacheConfigScope = buildCacheConfigScope({
+    mode,
+    developerPersona,
+    customSystemInstruction,
+    outputFormat,
+    multiAgent,
+    coderEngine: req.coderEngine,
+    preferredProvider,
+  });
+  let buildCacheKeyValue = isBuildTurn && !imageBase64 && !browserWork && !hasIncompleteCheckpoint
+    ? buildCacheKey(initialLastMessage, cacheModelKey, 'coding', cacheOwnerScope, cacheConfigScope)
     : null;
-  // R2-P1-S14-M1: snapshot this session's current preview BEFORE the
-  // turn runs — its fingerprint is the serve-gate input on a hit and
-  // the origin fingerprint stored with a fresh build.
+  // R2-P1-S14-M1 + R2-P2-S14-M2: snapshot this session's current
+  // PROJECT (not just index.html — React projects are multi-file and
+  // two sessions can share a byte-identical scaffold index.html while
+  // their src/ differs) BEFORE the turn runs — its fingerprint is the
+  // serve-gate input on a hit and the origin fingerprint stored with
+  // a fresh build. R2-P2-S14-L1: a non-ENOENT read error is NOT a
+  // fresh session — skip both lookup and store rather than disabling
+  // the gate exactly when the filesystem is unhealthy.
+  const cacheProjectFiles = [
+    'index.html', 'package.json', 'vite.config.ts', 'tsconfig.json',
+    'src/main.tsx', 'src/App.tsx', 'src/main.jsx', 'src/App.jsx', 'src/index.css',
+  ];
+  const readCacheProjectState = async (): Promise<{
+    preview: string | null;
+    fingerprint: string;
+    onlyPreviewPresent: boolean;
+    unreadable: boolean;
+  }> => {
+    const sessionDir = path.dirname(sessionPreviewTarget);
+    const files: Array<{ path: string; content: string | null }> = [];
+    let unreadable = false;
+    for (const rel of cacheProjectFiles) {
+      try {
+        files.push({ path: rel, content: await fs.readFile(path.resolve(process.cwd(), sessionDir, rel), 'utf-8') });
+      } catch (err: unknown) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code !== 'ENOENT' && code !== 'ENOTDIR') unreadable = true;
+        files.push({ path: rel, content: null });
+      }
+    }
+    return {
+      preview: files[0]?.content ?? null,
+      fingerprint: projectFingerprintForFiles(files),
+      onlyPreviewPresent: files[0]?.content !== null && files.slice(1).every((f) => f.content === null),
+      unreadable,
+    };
+  };
   let previewBefore: string | null = null;
   let projectFingerprintBefore = '';
+  let onlyPreviewPresentBefore = false;
   if (buildCacheKeyValue) {
-    try {
-      previewBefore = await fs.readFile(path.resolve(process.cwd(), sessionPreviewTarget), 'utf-8');
-      projectFingerprintBefore = projectFingerprintForPreview(previewBefore);
-    } catch { /* no preview file yet — fresh session */ }
+    const state = await readCacheProjectState();
+    if (state.unreadable) {
+      console.warn('[build-cache] Project state unreadable (non-ENOENT read error); skipping cache lookup and store this turn.');
+      buildCacheKeyValue = null;
+    } else {
+      previewBefore = state.preview;
+      projectFingerprintBefore = state.fingerprint;
+      onlyPreviewPresentBefore = state.onlyPreviewPresent;
+    }
   }
   if (buildCacheKeyValue && !bypassCache) {
-    const hit = await getBuildCacheEntry(buildCacheKeyValue);
-    if (hit && isCacheHitSafeForProject(hit, projectFingerprintBefore, previewBefore)) {
-      // R2-P1-S14-M1: snapshot the PRE-hit project before overwriting
-      // the preview — the cached HTML replaces this session's file,
-      // and without this the pre-hit state is only recoverable from an
-      // older version.
-      await createVersion(effectiveSessionId, initialLastMessage).catch(() => {});
-      // Restore the stored HTML to this session's preview file so the
-      // Live Preview iframe shows the cached build.
-      try {
-        const absPreview = path.resolve(process.cwd(), sessionPreviewTarget);
-        await fs.mkdir(path.dirname(absPreview), { recursive: true });
-        await fs.writeFile(absPreview, hit.html, 'utf-8');
-      } catch { /* preview restore failed — client still gets HTML via preview_ready */ }
-      // S14 F1 (R2-P1-S14-L5: the entry carries no preview URL at all
-      // any more): the HTML was just written to THIS session's file
-      // above — so always serve this session's target, never a stored
-      // cross-session path.
-      const cachedPreviewUrl = `/${sessionPreviewTarget}`;
-      // R2-P1-S14-M1: this session had no project yet and the served
-      // build was built onto another session's project — say so, so
-      // the user can tap "Rebuild anyway" for a fresh build instead.
-      const fromOtherProject = previewBefore === null && Boolean(hit.projectFingerprint);
-      sendEvent({ type: 'action', action: '⚡ Cached build — আগের তৈরি সাইটটি ক্যাশ থেকে দেওয়া হচ্ছে, কোনো মডেল কল হয়নি।' + (fromOtherProject ? ' এটি অন্য সেশনের প্রজেক্ট থেকে নেওয়া হয়েছে — নতুন করে বানাতে “Rebuild anyway” চাপুন।' : '') });
-      sendEvent({ type: 'text', text: hit.reply });
-      finalAssistantText = hit.reply;
-      sendEvent({ type: 'file_modified', filePath: sessionPreviewTarget, action: 'created' });
-      sendEvent({ type: 'preview_ready', url: cachedPreviewUrl, sessionId, html: hit.html, timestamp: Date.now(), cached: true });
-      sendEvent({ type: 'done', fullText: hit.reply, model: hit.builtByModel || hit.model, cached: true, cacheHits: hit.hits, apiCalls: 0 });
-      await saveChatTurn(effectiveSessionId, initialLastMessage, hit.reply).catch(() => {});
-      // S1: a cache hit rewrites the session preview file — snapshot the restored build.
-      await createVersion(effectiveSessionId, initialLastMessage).catch(() => {});
-      const totals = usageTotals(usageLedger);
-      recordTurnUsage(effectiveSessionId, totals, usageLedger.startedAt);
-      // Feature 2: a cache hit rewrites the session preview file, so that
-      // is the file this turn changed (zero model calls, but a real write).
-      recordLastTurnFiles(effectiveSessionId, [sessionPreviewTarget]);
-      sendEvent({ type: 'usage_summary', usage: totals });
-      await finishTurn({ status: 'done', doneFiles: [sessionPreviewTarget] });
-      return;
-    } else if (hit) {
-      // R2-P1-S14-M1: same prompt/model/owner, but this entry was built
-      // onto a DIFFERENT project — serving it would overwrite this
-      // session's preview with a foreign site. Fall through and build
-      // for real (the hit still counted in memory only; it is not
-      // persisted).
+    // R2-P2-S14-L9: peek without accounting — hits/recency are bumped
+    // only after the gate passes AND the preview write succeeds.
+    const hit = await getBuildCacheEntry(buildCacheKeyValue, { account: false });
+    if (hit && !isCacheHitSafeForProject(hit, projectFingerprintBefore, previewBefore, { onlyPreviewPresent: onlyPreviewPresentBefore })) {
+      // R2-P1-S14-M1: same prompt/model/owner/config, but this entry
+      // was built onto a DIFFERENT project — serving it would
+      // overwrite this session's preview with a foreign site. Fall
+      // through and build for real.
+      noteBuildCacheGatedOut();
       console.log('[build-cache] Hit gated out: entry was built onto a different project; building for real.');
+    } else if (hit) {
+      // R2-P2-S14-L2: the pre-hit snapshot and the preview write are
+      // load-bearing — if either fails, do not report the file as
+      // written; fall through to a real build instead.
+      let snapshotOk = projectFingerprintBefore === '';
+      if (!snapshotOk) {
+        try {
+          snapshotOk = (await createVersion(effectiveSessionId, initialLastMessage)) !== null;
+        } catch { snapshotOk = false; }
+      }
+      let writeOk = false;
+      if (snapshotOk) {
+        try {
+          const absPreview = path.resolve(process.cwd(), sessionPreviewTarget);
+          await fs.mkdir(path.dirname(absPreview), { recursive: true });
+          await fs.writeFile(absPreview, hit.html, 'utf-8');
+          writeOk = true;
+        } catch { writeOk = false; }
+      }
+      if (!snapshotOk || !writeOk) {
+        console.warn(`[build-cache] Hit not served: ${!snapshotOk ? 'pre-hit version snapshot failed' : 'preview write failed'}; building for real.`);
+      } else {
+        const recorded = recordBuildCacheHit(buildCacheKeyValue);
+        // R2-P1-S14-M1: this session had no project yet and the served
+        // build was built onto another session's project — say so, so
+        // the user can tap "Rebuild anyway" for a fresh build instead.
+        const fromOtherProject = projectFingerprintBefore === '' && Boolean(hit.projectFingerprint);
+        sendEvent({ type: 'action', action: '⚡ Cached build — আগের তৈরি সাইটটি ক্যাশ থেকে দেওয়া হচ্ছে, কোনো মডেল কল হয়নি।' + (fromOtherProject ? ' এটি অন্য সেশনের প্রজেক্ট থেকে নেওয়া হয়েছে — নতুন করে বানাতে “Rebuild anyway” চাপুন।' : '') });
+        sendEvent({ type: 'text', text: hit.reply });
+        finalAssistantText = hit.reply;
+        sendEvent({ type: 'file_modified', filePath: sessionPreviewTarget, action: 'created' });
+        sendEvent({ type: 'preview_ready', url: `/${sessionPreviewTarget}`, sessionId, html: hit.html, timestamp: Date.now(), cached: true });
+        sendEvent({ type: 'done', fullText: hit.reply, model: hit.builtByModel || hit.model, cached: true, cacheHits: recorded?.hits ?? hit.hits, apiCalls: 0 });
+        await saveChatTurn(effectiveSessionId, initialLastMessage, hit.reply).catch(() => {});
+        // S1: a cache hit rewrites the session preview file — snapshot the restored build.
+        await createVersion(effectiveSessionId, initialLastMessage).catch((err: unknown) => {
+          console.warn('[build-cache] Post-hit version snapshot failed:', err instanceof Error ? err.message : String(err));
+        });
+        const totals = usageTotals(usageLedger);
+        recordTurnUsage(effectiveSessionId, totals, usageLedger.startedAt);
+        // Feature 2: a cache hit rewrites the session preview file, so that
+        // is the file this turn changed (zero model calls, but a real write).
+        recordLastTurnFiles(effectiveSessionId, [sessionPreviewTarget]);
+        sendEvent({ type: 'usage_summary', usage: totals });
+        await finishTurn({ status: 'done', doneFiles: [sessionPreviewTarget] });
+        return;
+      }
     }
   }
 
@@ -10951,6 +11019,11 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
   turnCheckpoint.onSync(turnCheckpoint);
 
   let succeeded = false;
+  // R2-P2-S14-L8: set when a chat-dumped build's preview verification
+  // FAILED — such a build must not be cached and re-served. (Agent-loop
+  // builds are covered at the store gate via turnCheckpoint
+  // verificationDone/compileVerdict.)
+  let buildVerificationFailed = false;
   let sawDailyFreeLimit = false;
   let sawRateLimit = false;
   let sawProviderOverload = false;
@@ -11441,7 +11514,8 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
                   timestamp: Date.now()
                 });
               } else {
-                sendEvent({ type: "action", action: `⚠️ Chat HTML deployed to ${previewUrl}, but verification FAILED — ${verification.brief}` });
+                buildVerificationFailed = true;
+              sendEvent({ type: "action", action: `⚠️ Chat HTML deployed to ${previewUrl}, but verification FAILED — ${verification.brief}` });
               }
             }
           }
@@ -11551,7 +11625,8 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
                   timestamp: Date.now()
                 });
               } else {
-                sendEvent({ type: "action", action: `⚠️ Chat HTML deployed to ${previewUrl}, but verification FAILED — ${verification.brief}` });
+                buildVerificationFailed = true;
+              sendEvent({ type: "action", action: `⚠️ Chat HTML deployed to ${previewUrl}, but verification FAILED — ${verification.brief}` });
               }
             }
           }
@@ -11878,6 +11953,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
               emitActionStep(sendEvent, 'build', 'Deployed PWA preview', previewUrl, { status: 'done' });
               sendEvent({ type: "preview_ready", url: previewUrl, html: deployed.html, sessionId: sessionId || undefined });
             } else {
+              buildVerificationFailed = true;
               sendEvent({ type: "action", action: `⚠️ Chat HTML deployed to ${previewUrl}, but verification FAILED — ${verification.brief}` });
             }
           }
@@ -12061,13 +12137,28 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
       : [];
   }
 
-  if (succeeded && isBuildTurn && finalAssistantText && buildCacheKeyValue) {
+  // R2-P2-S14-L8: never cache a verification-failed build — a repeat
+  // prompt would deterministically re-serve the broken site instead
+  // of giving the model a fresh attempt. verificationDone is set
+  // only on a verification PASS inside the agent loops (and cleared
+  // on a later failure/write), so a mutated-files turn without it is
+  // unverified or still failing; chat-dumped builds set
+  // buildVerificationFailed above.
+  const verificationOkForCache = !buildVerificationFailed
+    && turnCheckpoint.compileVerdict?.ok !== false
+    && (!turnCheckpoint.didMutateFiles || turnCheckpoint.verificationDone);
+  if (succeeded && isBuildTurn && finalAssistantText && buildCacheKeyValue && verificationOkForCache) {
     try {
       const absPreview = path.resolve(process.cwd(), sessionPreviewTarget);
       const st = await fs.stat(absPreview);
       const rewrotePreview = previewMtimeBefore === null || st.mtimeMs > previewMtimeBefore;
       if (rewrotePreview && st.size > 40 && st.size <= BUILD_CACHE_MAX_HTML_BYTES) {
         const html = await fs.readFile(absPreview, 'utf-8');
+        // R2-P2-S14-M2: fingerprint the post-build project so a repeat
+        // prompt in this session (which sees the built project, not
+        // the origin state) passes the serve gate. Unreadable state
+        // just omits it — the gate then only serves origin/fresh.
+        const afterState = await readCacheProjectState().catch(() => null);
         await setBuildCacheEntry({
           key: buildCacheKeyValue,
           prompt: normalizeBuildPrompt(initialLastMessage),
@@ -12078,6 +12169,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           // (snapshotted before the turn ran) — the serve gate on a
           // later hit compares against it.
           projectFingerprint: projectFingerprintBefore,
+          projectFingerprintAfter: afterState && !afterState.unreadable ? afterState.fingerprint : undefined,
           reply: finalAssistantText,
           html,
           createdAt: Date.now(),

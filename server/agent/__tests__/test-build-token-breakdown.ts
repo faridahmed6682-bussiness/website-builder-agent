@@ -168,6 +168,33 @@ await check('R2-P1-S14-L2: totals block coerces string numerics to numbers', () 
   assert.strictEqual(b.totals.cachedTokens, 30);
 });
 
+await check('R2-P2-S14-L6: cachedTokens override is coerced (NaN/Infinity/negative never reach the summary)', () => {
+  for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, -50]) {
+    const b = buildTokenBreakdown(baseTotals({ cachedTokens: bad, steps: [] }) as never);
+    assert.strictEqual(b.totals.cachedTokens, 0, `cachedTokens ${String(bad)} must coerce to 0`);
+  }
+  const good = buildTokenBreakdown(baseTotals({ cachedTokens: 42, steps: [] }) as never);
+  assert.strictEqual(good.totals.cachedTokens, 42, 'a valid cached sum still wins');
+});
+
+await check('R2-P2-S14-L6: partial aggregate (only one of byAgentPc/byAgentCached) falls back to steps', () => {
+  const b = buildTokenBreakdown(baseTotals({
+    byAgentPc: { coder: { promptTokens: 999, completionTokens: 999 } },
+    // byAgentCached absent — partial disk row.
+    steps: [
+      { kind: 'llm', agent: 'coder', tier: 1, requests: 1, promptTokens: 10, completionTokens: 5, cachedTokens: 3, estimated: false },
+    ],
+  }) as never);
+  assert.strictEqual(b.byAgent.coder.promptTokens, 10, 'steps must win over a partial aggregate');
+  assert.strictEqual(b.byAgent.coder.cachedTokens, 3);
+});
+
+await check('R2-P2-S14-L6: non-array steps does not throw', () => {
+  const b = buildTokenBreakdown(baseTotals({ steps: { coder: 1 } }) as never);
+  assert.strictEqual(b.byAgent.coder.requests, 0);
+  assert.strictEqual(b.totals.cachedTokens, 0);
+});
+
 if (failures.length > 0) {
   console.error(`build-token-breakdown-s14: ${String(failures.length)}/${String(checks)} checks failed:`);
   for (const f of failures) console.error(`  - ${f}`);
