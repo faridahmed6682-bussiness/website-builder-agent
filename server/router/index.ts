@@ -951,7 +951,12 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
       // the point (S03-M1).
       const candidates = entry.startsWith('auto:') ? autoModelCandidates(entry) : [entry];
       for (const resolved of candidates) {
-        if (seenModels.has(resolved) || isModelExcluded(resolved) || isNonGenerativeModel(resolved)) continue;
+        // R2-P3-S04-M1: the shared admissibility gate runs warm OR cold —
+        // exclusion / non-generative / expiry are one check, so an
+        // expired time-limited free id in a caller chain is never
+        // attempted just because the catalog has not warmed yet (the
+        // isModelLive check below only runs on a warm catalog).
+        if (seenModels.has(resolved) || !isExplicitModelAdmissible(resolved)) continue;
         if (catalogKnown && !isModelLive(resolved)) continue;
         const entryProvider = providerOfModel(resolved);
         if (entryProvider === 'freellmapi' || !keyedProviders.has(entryProvider)) continue;
