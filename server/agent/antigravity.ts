@@ -193,6 +193,11 @@ export interface StartAntigravityTaskOptions {
   onProgress?: (progress: AntigravityProgress) => void;
   /** Extract the snapshot here instead of a fresh temp dir. */
   snapshotDir?: string;
+  /** R2-P2-S02-H1: caller cancellation (Stop / turn deadline). Aborting
+   * cancels the remote interaction and rejects promptly — the poll loop,
+   * the create call and the snapshot download all honour it instead of
+   * running to the wall-clock cap. */
+  signal?: AbortSignal;
   /** Injectable for hermetic tests (defaults to the real SDK client). */
   clientFactory?: AntigravityClientFactory;
   /** Injectable for hermetic tests (defaults to global fetch). */
@@ -201,6 +206,63 @@ export interface StartAntigravityTaskOptions {
 
 const sleep = (ms: number) =>
   new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** R2-P2-S02-H1: the abort error to throw — the signal's own reason when
+ * it is an Error (parallelBuild aborts with a named DOMException). */
+function abortError(signal: AbortSignal): Error {
+  return signal.reason instanceof Error
+    ? signal.reason
+    : new DOMException("Antigravity task aborted", "AbortError");
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw abortError(signal);
+}
+
+/** Sleep that rejects the moment the signal aborts (poll waits must not
+ * delay a Stop by a whole poll interval). */
+function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) return sleep(ms);
+  throwIfAborted(signal);
+  return new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(abortError(signal));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/** Race a promise against the abort signal so a hung SDK call cannot
+ * hold the caller past a Stop. The underlying call keeps running
+ * detached; `onLateResolve` lets the caller clean up a result that
+ * lands after the abort (e.g. cancel a just-created interaction). */
+async function raceWithAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+  onLateResolve?: (value: T) => void,
+): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    promise.then((v) => onLateResolve?.(v), () => undefined);
+    throw abortError(signal);
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      promise.then((v) => onLateResolve?.(v), () => undefined);
+      reject(abortError(signal));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (v) => { signal.removeEventListener("abort", onAbort); resolve(v); },
+      (e: unknown) => { signal.removeEventListener("abort", onAbort); reject(e instanceof Error ? e : new Error(String(e))); },
+    );
+  });
+}
 
 function toUsage(
   raw: AntigravityInteractionLike["usage"],
@@ -251,6 +313,7 @@ async function downloadSnapshot(opts: {
   environmentId: string;
   snapshotDir: string;
   fetchImpl: FetchLike;
+  signal?: AbortSignal;
 }): Promise<AntigravitySnapshotFile[]> {
   const url =
     `${SNAPSHOT_BASE_URL}/files/environment-${opts.environmentId}:download` +
@@ -258,9 +321,11 @@ async function downloadSnapshot(opts: {
   // ERR-M4: bound the download (a hung snapshot fetch used to stall
   // the task forever) and cap the bytes (a runaway sandbox must not
   // fill the disk before extraction).
+  const downloadTimeout = AbortSignal.timeout(SNAPSHOT_DOWNLOAD_TIMEOUT_MS);
   const res = await opts.fetchImpl(url, {
     headers: { "x-goog-api-key": opts.apiKey },
-    signal: AbortSignal.timeout(SNAPSHOT_DOWNLOAD_TIMEOUT_MS),
+    // R2-P2-S02-H1: a Stop during the download aborts the fetch too.
+    signal: opts.signal ? AbortSignal.any([downloadTimeout, opts.signal]) : downloadTimeout,
   });
   if (!res.ok) {
     throw new Error(
@@ -368,26 +433,39 @@ export async function startAntigravityTask(
   const clientFactory = opts.clientFactory ?? defaultAntigravityClientFactory;
   const fetchImpl: FetchLike =
     opts.fetchImpl ?? globalThis.fetch;
+  const signal = opts.signal;
+  throwIfAborted(signal);
+  // R2-P2-S02-H1: the wall clock starts BEFORE create — the old code
+  // started it after, so a slow create added up to CREATE_TIMEOUT_MS on
+  // top of the caller's cap.
+  const startedAt = Date.now();
 
-  const client = await clientFactory(apiKey);
+  const client = await raceWithAbort(Promise.resolve(clientFactory(apiKey)), signal);
   // NOTE: the SDK types AntigravityAgentConfig.max_total_tokens as a string
   // (int64 wire format); the brief's "<number>" is sent as String(budget).
-  const created = await client.interactions.create(
-    {
-      agent: ANTIGRAVITY_AGENT_ID,
-      input: prompt,
-      environment: "remote",
-      background: true,
-      agent_config: {
-        type: "antigravity",
-        model: ANTIGRAVITY_MODEL,
-        max_total_tokens: String(budgetTokens),
+  const created = await raceWithAbort(
+    client.interactions.create(
+      {
+        agent: ANTIGRAVITY_AGENT_ID,
+        input: prompt,
+        environment: "remote",
+        background: true,
+        agent_config: {
+          type: "antigravity",
+          model: ANTIGRAVITY_MODEL,
+          max_total_tokens: String(budgetTokens),
+        },
       },
+      { timeout: Math.min(CREATE_TIMEOUT_MS, timeoutMs) },
+    ),
+    signal,
+    // Aborted while create was in flight: the interaction exists now —
+    // cancel it instead of leaving a remote run burning quota.
+    (late) => {
+      void cancelAntigravityTask({ apiKey, interactionId: late.id, clientFactory });
     },
-    { timeout: CREATE_TIMEOUT_MS },
   );
   const interactionId = created.id;
-  const startedAt = Date.now();
   let polls = 0;
 
   const snapshotDir =
@@ -402,13 +480,21 @@ export async function startAntigravityTask(
     let files: AntigravitySnapshotFile[] = [];
     if (environmentId) {
       try {
+        throwIfAborted(signal);
         files = await downloadSnapshot({
           apiKey,
           environmentId,
           snapshotDir,
           fetchImpl,
+          signal,
         });
       } catch (err) {
+        // R2-P2-S02-H1: an abort is not snapshot loss — clean up the
+        // sandbox and propagate the cancellation.
+        if (signal?.aborted) {
+          await deleteAntigravityEnvironment({ apiKey, environmentId, clientFactory });
+          throw abortError(signal);
+        }
         // Snapshot loss must not turn a real agent result into a throw —
         // report the result with an empty file list instead.
         console.warn(
@@ -435,6 +521,12 @@ export async function startAntigravityTask(
   };
 
   for (;;) {
+    // R2-P2-S02-H1: Stop / turn deadline — cancel the remote interaction
+    // and reject now, not at the wall-clock cap.
+    if (signal?.aborted) {
+      await cancelAntigravityTask({ apiKey, interactionId, clientFactory });
+      throw abortError(signal);
+    }
     if (Date.now() - startedAt > timeoutMs) {
       await cancelAntigravityTask({
         apiKey,
@@ -455,12 +547,26 @@ export async function startAntigravityTask(
     let pollError: unknown = null;
     for (let attempt = 1; attempt <= 3; attempt++) {
       try {
-        current = await client.interactions.get(interactionId, undefined, { timeout: POLL_GET_TIMEOUT_MS });
+        current = await raceWithAbort(
+          client.interactions.get(interactionId, undefined, { timeout: POLL_GET_TIMEOUT_MS }),
+          signal,
+        );
         pollError = null;
         break;
       } catch (err) {
+        if (signal?.aborted) {
+          await cancelAntigravityTask({ apiKey, interactionId, clientFactory });
+          throw abortError(signal);
+        }
         pollError = err;
-        if (attempt < 3) await sleep(1000 * attempt);
+        if (attempt < 3) {
+          try {
+            await abortableSleep(1000 * attempt, signal);
+          } catch {
+            await cancelAntigravityTask({ apiKey, interactionId, clientFactory });
+            throw abortError(signal as AbortSignal);
+          }
+        }
       }
     }
     if (!current) {
@@ -518,7 +624,12 @@ export async function startAntigravityTask(
         `Antigravity interaction ${interactionId} requires action and cannot continue unattended`,
       );
     }
-    await sleep(pollMs);
+    try {
+      await abortableSleep(pollMs, signal);
+    } catch {
+      await cancelAntigravityTask({ apiKey, interactionId, clientFactory });
+      throw abortError(signal as AbortSignal);
+    }
   }
 }
 

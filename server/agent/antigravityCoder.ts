@@ -28,8 +28,13 @@
 // removed in `finally` (caller-owned cleanup, per antigravity.ts).
 //
 // Timeout: the parallel-coder call cap (90s) is far below a remote
-// agent's minutes-long run, so the adapter floors the task timeout at
+// agent's minutes-long run, so the adapter floors the TOTAL budget at
 // DEFAULT_TIMEOUT_MS (10 min) and only honours a longer caller cap.
+// R2-P2-S02-H1: that floor is one budget for the WHOLE part — every key
+// attempt draws from the same deadline (the old code gave each key its
+// own 10 minutes), and the caller's abort signal (Stop / turn deadline)
+// is checked before every attempt and forwarded into the task, so a
+// Stop ends the part promptly instead of after the remote run.
 import { mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -127,6 +132,10 @@ export interface AntigravityCoderDeps {
   /** Injectable release (defaults to the real keyState release). */
   releaseKeyFn?: (apiKey: string, holder: string) => Promise<void>;
   /** Injectable failure recorder (defaults to recordRouterKeyFailure). */
+  /** Total wall-clock budget for the part across ALL key attempts.
+   * Defaults to max(caller timeoutMs, DEFAULT_TIMEOUT_MS). Injectable
+   * so tests can observe the cap without waiting 10 minutes. */
+  totalTimeoutMs?: number;
   recordFailureFn?: (
     keyId: string,
     status?: number,
@@ -304,7 +313,16 @@ export function antigravityCoderFn(deps: AntigravityCoderDeps = {}): CoderFn {
   const recordFailureFn = deps.recordFailureFn ?? recordRouterKeyFailure;
 
   return async (opts) => {
+    // R2-P2-S02-H1: never start (or continue) work for a stopped turn.
+    if (opts.signal?.aborted) {
+      throw opts.signal.reason instanceof Error
+        ? opts.signal.reason
+        : new DOMException("Antigravity coder aborted", "AbortError");
+    }
     const holder = opts.leaseHolder ?? "parallel-build:antigravity";
+    // One deadline for the whole part, across every key attempt.
+    const totalTimeoutMs = deps.totalTimeoutMs ?? Math.max(opts.timeoutMs, DEFAULT_TIMEOUT_MS);
+    const deadlineAt = Date.now() + totalTimeoutMs;
     // R2 N3: the ownerKey comes from the deps (set by runParallelCoders
     // at construction) — the per-part opts carry it too, but the
     // adapter is built once per run, before the parts loop, so the
@@ -317,6 +335,13 @@ export function antigravityCoderFn(deps: AntigravityCoderDeps = {}): CoderFn {
     let lastErrorMessage = "";
 
     for (const leased of ordered) {
+      if (opts.signal?.aborted) {
+        throw opts.signal.reason instanceof Error
+          ? opts.signal.reason
+          : new DOMException("Antigravity coder aborted", "AbortError");
+      }
+      const remainingMs = deadlineAt - Date.now();
+      if (remainingMs <= 0) break;
       const didLease = await leaseKeyWithOwner(leased, holder).catch(() => false);
       if (!didLease) continue;
       attemptedAny = true;
@@ -336,12 +361,17 @@ export function antigravityCoderFn(deps: AntigravityCoderDeps = {}): CoderFn {
             apiKey: leased.key,
             prompt,
             budgetTokens,
-            // Floor at the 10-min default: the 90s parallel-coder cap would
-            // cancel almost every remote-agent run before it finishes.
-            timeoutMs: Math.max(opts.timeoutMs, DEFAULT_TIMEOUT_MS),
+            // The REMAINING slice of the part's one total budget (floored
+            // at the 10-min default above): a retry on the next key can
+            // never restart the clock.
+            timeoutMs: Math.max(1, deadlineAt - Date.now()),
             snapshotDir,
+            signal: opts.signal,
           });
         } catch (err: unknown) {
+          // R2-P2-S02-H1: cancellation is not a key failure — do not
+          // record it against the key and do not try the next key.
+          if (opts.signal?.aborted) throw err;
           const errMsg = err instanceof Error ? err.message : String(err);
           const status = extractAntigravityErrorStatus(err, errMsg);
           lastErrorMessage = errMsg;
@@ -421,6 +451,11 @@ export function antigravityCoderFn(deps: AntigravityCoderDeps = {}): CoderFn {
     }
 
     if (!attemptedAny) {
+      if (Date.now() >= deadlineAt) {
+        throw new Error(
+          `Antigravity coder timed out: the ${String(totalTimeoutMs)}ms total budget for this part was exhausted before any key attempt could run`,
+        );
+      }
       throw new Error(
         "Antigravity coder: no Gemini key could be leased for this part — the Gemini pool is empty or every key is leased by another holder",
       );
