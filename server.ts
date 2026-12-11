@@ -4667,13 +4667,15 @@ service cloud.firestore {
       }
       const identity = await storeFirebaseIdentity(pairingId, profile);
       // Owner-claim guard: registerPairing is first-pair-wins — when
-      // no owner is recorded yet, registration claims isOwner. Only
-      // claim that power when an owner already exists (a known pairing
-      // joining) or the verified identity is an admin. A non-admin
-      // first sign-in mints the cookie + stores the identity but does
-      // NOT register, so it can never claim owner powers. Registration
-      // failure never fails sign-in (the test-key gate reads the stored
-      // identity's admin role, not the registry).
+      // no owner is recorded yet, registration claims isOwner. The
+      // pairing is always registered (R2-P1-S07-L1: an unregistered
+      // browser is invisible, unrevocable, unadoptable), but the
+      // owner CLAIM is gated on the verified identity being an
+      // admin (claimOwnerIfNone below): a non-admin first sign-in on
+      // an ownerless registry is recorded without isOwner, so it can
+      // never claim owner powers. Registration failure never fails
+      // sign-in (the test-key gate reads the stored identity's admin
+      // role, not the registry).
       // F10b (2026-12-06, audit gap 6 — resolved KEEP, verified from
       // code): registerPairing is NOT removed. Never calling it would
       // 403 every owner gate: isOwnerRequest (server/auth.ts:272) is
@@ -4690,18 +4692,21 @@ service cloud.firestore {
       // revoke/adopt both 404. This sign-in route is the only live
       // registration path (POST /api/auth/pair can never succeed since
       // the lock removal).
-      // S07-H1: hydrate before the owner-exists check — on a slow
-      // boot hydrate the registry reads empty, which would both skip a
-      // legitimate registration and (for an admin) register against a
-      // stale-empty state. Flush afterwards so the record is durable.
+      // S07-H1: hydrate before registration — on a slow boot hydrate
+      // the registry reads empty, which would let an admin claim
+      // against a stale-empty state (or a non-admin record land
+      // without the durable owner beside it). Flush afterwards so
+      // the record is durable.
       await ensurePairingRegistryReady();
       try {
-        // R2-P1-S07-L1: register unconditionally — registration is not
-        // an owner grant (registerPairing only claims isOwner when no
-        // owner exists yet), and the old owner-exists/admin guard left
-        // a non-admin browser that signed in before any owner existed
-        // unregistered: invisible, unrevocable, unadoptable.
-        registerPairing(pairingId);
+        // R2-P1-S07-L1 (merge-reconciled): register unconditionally so
+        // every signed-in browser is visible/revocable/adoptable, but
+        // only an admin identity may claim isOwner on an ownerless
+        // registry — unconditional registration alone would hand
+        // owner powers to the first non-admin who signs in before
+        // any owner exists (registerPairing claims isOwner exactly
+        // then).
+        registerPairing(pairingId, { claimOwnerIfNone: identity.role === 'admin' });
         await flushPairingRegistryToCloud();
       } catch { /* registry write failed — sign-in still succeeds */ }
       res.json({ success: true, uid: identity.uid, email: identity.email, name: identity.name ?? null, picture: identity.picture ?? null, role: identity.role });

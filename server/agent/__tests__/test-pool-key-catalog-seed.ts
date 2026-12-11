@@ -180,16 +180,33 @@ async function main(): Promise<void> {
         serverText.includes('storeFirebaseIdentity(pairingId, profile)'),
         'sign-in must store the verified identity under the minted pairing, not the legacy null-pairing slot',
       );
-      // Merge fix (audit triage): slice 07 reformatted the guard
-      // one-liner into a braced block (+ flushPairingRegistryToCloud);
-      // guard semantics unchanged. Assert the braced form: the guard
-      // line, with registerPairing(pairingId); following inside it.
-      const guardAt = serverText.indexOf("if (getOwnerPairingIds().length > 0 || identity.role === 'admin') {");
-      assert.ok(guardAt !== -1, 'owner-claim guard must be present in its braced form');
-      const registerAt = serverText.indexOf('registerPairing(pairingId);', guardAt);
+      // Merge fix (R2-P1 S07-L1 reconciliation): slice 07 made
+      // registration unconditional (an unregistered browser is
+      // invisible/unrevocable/unadoptable), which on its own would
+      // hand isOwner to a non-admin first sign-in on an ownerless
+      // registry — registerPairing claims isOwner exactly then. The
+      // reconciled shape registers always but gates the CLAIM on
+      // the verified identity being an admin. Pin that call, after
+      // the identity store, and pin the registry side honouring it:
+      // the isOwner assignment must be behind claimOwnerIfNone.
+      const registerAt = serverText.indexOf("registerPairing(pairingId, { claimOwnerIfNone: identity.role === 'admin' });");
+      assert.ok(registerAt !== -1, 'sign-in must register the pairing with the owner claim gated on the verified identity being an admin');
       assert.ok(
-        registerAt !== -1 && registerAt < guardAt + 300,
-        'registration must be guarded: only when an owner already exists or the verified identity is an admin, so a non-admin first sign-in can never claim owner powers',
+        registerAt > serverText.indexOf('storeFirebaseIdentity(pairingId, profile)'),
+        'registration (and any owner claim) must follow storing the verified identity, never precede verification',
+      );
+      assert.ok(
+        !serverText.includes("if (getOwnerPairingIds().length > 0 || identity.role === 'admin')"),
+        'the old owner-exists/admin registration guard must stay gone — registration itself is unconditional now (S07-L1)',
+      );
+      const registryText = await fs.readFile(path.join(testDir, '..', 'pairingRegistry.ts'), 'utf-8');
+      assert.ok(
+        registryText.includes('if (claimOwnerIfNone && noLiveOwner)'),
+        'registerPairing must claim isOwner only when claimOwnerIfNone allows it and no live owner exists',
+      );
+      assert.ok(
+        !/if \(noLiveOwner\) \{\s*\n\s*rec\.isOwner = true;/.test(registryText),
+        'registerPairing must not claim isOwner on an ownerless registry without the claimOwnerIfNone gate',
       );
       assert.ok(
         !serverText.includes('signInWithFirebaseIdToken(idToken, resolvePairingId(req))'),

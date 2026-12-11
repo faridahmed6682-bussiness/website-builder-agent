@@ -45,6 +45,8 @@ process.chdir(TMP_DIR);
 const {
   registerPairing,
   revokePairing,
+  isOwnerPairing,
+  listPairings,
   isPairingRevoked,
   canOwnerCancelRevokedWork,
   setPairingRegistryFileForTests,
@@ -222,7 +224,36 @@ await check('H1 static: both cancel routes carry the owner override for revoked 
 await check('L1 static: sign-in and local-session register the pairing unconditionally', () => {
   assert.ok(!serverSrc.includes("if (getOwnerPairingIds().length > 0 || identity.role === 'admin')"), 'Google sign-in must not guard registerPairing behind owner-exists/admin');
   assert.ok(!serverSrc.includes('if (getOwnerPairingIds().length === 0) registerPairing(pairingId)'), 'local-session must not guard registerPairing behind no-owner-exists');
-  assert.ok(serverSrc.includes('registerPairing(pairingId);'), 'both paths must still call registerPairing');
+  assert.ok(serverSrc.includes('registerPairing(pairingId);'), 'local-session must still call registerPairing unconditionally');
+  // Merge reconciliation: Google sign-in also registers
+  // unconditionally, but the isOwner claim on an ownerless registry
+  // is gated on the verified identity being an admin — a bare
+  // registerPairing there would hand owner powers to a non-admin
+  // first sign-in.
+  assert.ok(serverSrc.includes("registerPairing(pairingId, { claimOwnerIfNone: identity.role === 'admin' });"), 'Google sign-in must register unconditionally with the owner claim gated on admin');
+});
+
+await check('L1 merge reconciliation: claimOwnerIfNone:false registers without claiming owner; a later admin claim promotes', () => {
+  // Fresh ownerless registry (the non-admin-first-sign-in case).
+  setPairingRegistryFileForTests(path.join(TMP_DIR, 'pairings-claim.json'));
+  setPairingRegistryMirrorForTests(null);
+  const nonAdminFirst = 'd'.repeat(32);
+  const nonAdminSecond = 'e'.repeat(32);
+  registerPairing(nonAdminFirst, { claimOwnerIfNone: false });
+  registerPairing(nonAdminSecond, { claimOwnerIfNone: false });
+  assert.ok(listPairings().some((p) => p.id === nonAdminFirst), 'a non-admin first pairing must still be registered (visible/revocable/adoptable)');
+  assert.strictEqual(isOwnerPairing(nonAdminFirst), false, 'a non-admin first registration must NOT claim owner powers');
+  assert.strictEqual(isOwnerPairing(nonAdminSecond), false, 'a second non-admin registration must NOT claim owner powers either');
+  // The same browser later signs in as admin: now it may claim.
+  registerPairing(nonAdminFirst, { claimOwnerIfNone: true });
+  assert.strictEqual(isOwnerPairing(nonAdminFirst), true, 'an admin claim on an ownerless registry must promote the existing record');
+  // With a live owner present, a default registration claims nothing,
+  // and claimOwnerIfNone:false never strips an existing owner flag.
+  const lateJoiner = 'f'.repeat(32);
+  registerPairing(lateJoiner);
+  assert.strictEqual(isOwnerPairing(lateJoiner), false, 'a later registration must not claim owner while a live owner exists');
+  registerPairing(nonAdminFirst, { claimOwnerIfNone: false });
+  assert.strictEqual(isOwnerPairing(nonAdminFirst), true, 'claimOwnerIfNone:false must not strip an existing isOwner flag');
 });
 
 await check('L3 static: the pairing hydrate merge branch pushes nothing to the cloud', () => {

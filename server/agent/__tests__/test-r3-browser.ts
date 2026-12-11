@@ -295,11 +295,11 @@ await check('L6: tryClaim is first-wins; the loser cannot claim or import', () =
 });
 
 await check('L6 static: both POST handlers seal, then try-claim, before the worker import', () => {
-  const handlers: Array<[string, string, string]> = [
-    ["app.post('/api/browser/live/google-cookies'", "app.delete('/api/browser/live/google-cookies'", 'importGoogleCookies'],
-    ["app.post('/api/browser/live/site-cookies'", "app.delete('/api/browser/live/site-cookies'", 'importSiteCookies'],
+  const handlers: Array<[string, string, string, string]> = [
+    ["app.post('/api/browser/live/google-cookies'", "app.delete('/api/browser/live/google-cookies'", 'importGoogleCookies', 'google'],
+    ["app.post('/api/browser/live/site-cookies'", "app.delete('/api/browser/live/site-cookies'", 'importSiteCookies', 'site'],
   ];
-  for (const [start, end, importFn] of handlers) {
+  for (const [start, end, importFn, store] of handlers) {
     const s = serverSrc.indexOf(start);
     const e = serverSrc.indexOf(end, s + start.length);
     assert.ok(s >= 0 && e > s, `cannot slice the ${start} handler`);
@@ -307,7 +307,12 @@ await check('L6 static: both POST handlers seal, then try-claim, before the work
     assert.ok(fn.indexOf('sealCookieStoreIfOccupied') < fn.indexOf('forbidNonLegacyCookieStore'), `${start} must seal before the guard`);
     assert.ok(fn.indexOf('tryClaimCookieStoreOwner') >= 0, `${start} must try-claim before the import`);
     assert.ok(fn.indexOf('tryClaimCookieStoreOwner') < fn.indexOf(importFn), `${start} must claim BEFORE ${importFn}`);
-    assert.ok(fn.includes('releaseCookieStoreOwner'), `${start} must roll the claim back when the import fails`);
+    // R2-P1-S08-L7: rollback restores ownerBefore (re-sealing an
+    // 'unknown' store) instead of a plain release, and only for a
+    // claim this import just made (ownerBefore null/'unknown').
+    assert.ok(fn.includes(`restoreCookieStoreOwner('${store}', ownerBefore)`), `${start} must roll the claim back to ownerBefore when the import fails`);
+    assert.ok(fn.includes("(ownerBefore === null || ownerBefore === 'unknown')"), `${start} must roll back only a claim this import just made`);
+    assert.ok(!fn.includes('releaseCookieStoreOwner'), `${start} must not plain-release on a failed import — that would spend an 'unknown' seal (S08-L7)`);
   }
 });
 

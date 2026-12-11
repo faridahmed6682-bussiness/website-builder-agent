@@ -380,7 +380,11 @@ await check('M2 static: the guard consults the owner allow-list and names the ow
   }
   // Claim on import, release on delete — in both stores, per store.
   assert.strictEqual((serverSrc.match(/claimCookieStoreOwner\('(google|site)', owner\)/g) || []).length, 2, 'both POST handlers must claim their own store after a successful import');
-  assert.strictEqual((serverSrc.match(/releaseCookieStoreOwner\('(google|site)'\)/g) || []).length, 4, 'both DELETE handlers must release only their own store claim, plus both POST handlers roll back on a failed import (R3 S03-L6)');
+  // R2-P1-S08-L7: the POST rollback is now restoreCookieStoreOwner
+  // (re-seals an 'unknown' store instead of spending the seal), so
+  // releaseCookieStoreOwner remains only in the two DELETE handlers.
+  assert.strictEqual((serverSrc.match(/releaseCookieStoreOwner\('(google|site)'\)/g) || []).length, 2, 'only both DELETE handlers must release their own store claim');
+  assert.strictEqual((serverSrc.match(/restoreCookieStoreOwner\('(google|site)', ownerBefore\)/g) || []).length, 2, 'both POST handlers must roll a failed import back to ownerBefore (R3 S03-L6 + R2-P1-S08-L7)');
   // R3 S03-L6: claim-before-import — both POST handlers try-claim
   // before touching the worker and roll back on a failed import.
   assert.strictEqual((serverSrc.match(/tryClaimCookieStoreOwner\('(google|site)', owner\)/g) || []).length, 2, 'both POST handlers must claim before the import');

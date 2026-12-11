@@ -401,10 +401,23 @@ export function adoptOwnerPairing(pairingId: string): boolean {
  * mint a fresh id (server.ts clears the cookie first), never revive
  * the revoked one. R3 S01 C-1: when no owner is recorded yet, this
  * registration claims ownership — the first pairing to register is
- * the owner's browser (it holds the server token and pairs first). */
-export function registerPairing(pairingId: string): void {
+ * the owner's browser (it holds the server token and pairs first).
+ * Merge fix (R2-P1 S07-L1 reconciliation): a caller whose identity
+ * does not entitle it to owner powers (a non-admin Google sign-in)
+ * passes claimOwnerIfNone: false — the pairing is still recorded
+ * (visible, revocable, adoptable: the S07-L1 fix) but a first
+ * registration on an ownerless registry does NOT claim isOwner, so
+ * a non-admin first sign-in can never claim owner powers (the
+ * pre-S07 guard's intent). claimOwnerIfNone: false never strips an
+ * isOwner flag the record already holds. With the default (true),
+ * an existing non-owner record is also promoted when no live owner
+ * exists — e.g. a pairing first recorded by a non-admin sign-in
+ * whose browser later signs in as admin claims ownership then. */
+export function registerPairing(pairingId: string, options?: { claimOwnerIfNone?: boolean }): void {
   if (pairingId.length === 0) return;
+  const claimOwnerIfNone = options?.claimOwnerIfNone !== false;
   const registry = loadRegistry();
+  const noLiveOwner = !Object.values(registry).some((r) => r.isOwner === true && !r.revokedAt);
   // Index-signature reads are typed always-defined (no
   // noUncheckedIndexedAccess), so presence is tested with
   // hasOwnProperty — the same shape as sessionOwnership.ts — never
@@ -413,10 +426,11 @@ export function registerPairing(pairingId: string): void {
     const existing = registry[pairingId];
     if (existing.revokedAt) return;
     existing.lastSeenAt = Date.now();
+    if (claimOwnerIfNone && noLiveOwner) existing.isOwner = true;
   } else {
     const now = Date.now();
     const rec: PairingRecord = { createdAt: now, lastSeenAt: now };
-    if (!Object.values(registry).some((r) => r.isOwner === true && !r.revokedAt)) {
+    if (claimOwnerIfNone && noLiveOwner) {
       rec.isOwner = true;
     }
     registry[pairingId] = rec;
