@@ -62,7 +62,7 @@ import { registerMemoryRoutes } from './server/agent/memoryRoutes.ts';
 import { registerPerChatMemoryRoutes } from './server/agent/perChatMemoryRoutes.ts';
 import { registerHandoffRoutes } from './server/agent/handoffRoutes.ts';
 import { registerMcpConfigRoutes } from './server/mcp/configRoutes.ts';
-import { getMcpStatusSnapshot } from './server/mcp/index.ts';
+import { getMcpManager, getMcpStatusSnapshot } from './server/mcp/index.ts';
 import { createVersion, listVersions, restoreVersion } from './server/agent/versions.ts';
 import { readLessons } from './server/agent/lessons.ts';
 import { ensureSessionAccess, ensureSessionOwnersReady, flushSessionOwnersToCloud, ownerKeyForPairing, ownerMatches, getSessionOwner, isOwnerKey, newSessionId, filterGitStatusForOwner, filterGitDiffForOwner, pairingFileStem, waitForSessionOwnersHydrated, listSessionOwnerKeys } from './server/agent/sessionOwnership.ts';
@@ -445,6 +445,24 @@ function errMsg(err: unknown, fallback = 'Unknown error'): string {
  * instead of the `?github=error=` redirect the UI parses. A relative
  * redirect keeps the user on this site (same-origin, unsteerable —
  * neither Host nor Origin is trusted here). Exported for tests. */
+/** R2-P3-S21-M2: retire the warm GitHub MCP runtime for a pairing
+ * whenever its stored GitHub credential changes (connect,
+ * disconnect, unpair, revoke). A ready runtime is reused without
+ * re-resolving credentials, so without this the old token — a PAT
+ * stays valid at GitHub after disconnect — keeps serving, and
+ * reconnecting a different account keeps acting as the old one,
+ * indefinitely under active use. Best-effort: the credential change
+ * already succeeded; a close failure is logged, never reported as
+ * a failed connect/disconnect. */
+async function closeGitHubMcpRuntimeForPairing(pairingId: string | null | undefined): Promise<void> {
+  if (!pairingId) return;
+  try {
+    await getMcpManager().closeByPairing(pairingId, 'github');
+  } catch (err: unknown) {
+    console.error(`[github] Failed to close the GitHub MCP runtime after a credential change: ${errMsg(err)}`);
+  }
+}
+
 export function oauthRefusalRedirectTarget(err: unknown): string {
   return `/?github=error=${encodeURIComponent(errMsg(err, 'GitHub OAuth is not configured.').slice(0, 120))}`;
 }
@@ -1124,6 +1142,7 @@ export async function startServer() {
     if (pairingId) {
       const tokenDeleted = await deleteStoredGitHubToken(pairingId).catch(() => false);
       if (!tokenDeleted) console.warn(`[pairings] Unpaired ${pairingId}: its stored GitHub token could not be deleted (Firestore delete failed — the local file copy was kept).`);
+      await closeGitHubMcpRuntimeForPairing(pairingId);
       const identityDisconnected = await disconnectFirebaseIdentity(pairingId).catch(() => ({ success: false }));
       if (!identityDisconnected.success) console.warn(`[pairings] Unpaired ${pairingId}: its stored Google identity could not be deleted (the cloud store was unreachable — the sign-in is still stored).`);
     }
@@ -1184,6 +1203,7 @@ export async function startServer() {
     // delete is logged, not reported as a revoke failure.
     const tokenDeleted = await deleteStoredGitHubToken(id).catch(() => false);
     if (!tokenDeleted) console.warn(`[pairings] Revoked pairing ${id}: its stored GitHub token could not be deleted (Firestore delete failed — the local file copy was kept).`);
+    await closeGitHubMcpRuntimeForPairing(id);
     // R2-P1-S06-M4: revoking must also delete the pairing's stored
     // Google identity — otherwise a revoked browser's already-queued
     // / detached work keeps resolving the revoked pairing's uid and
@@ -4783,6 +4803,9 @@ service cloud.firestore {
       const callbackUrl = getOAuthCallbackUrl(req.headers.origin || '', req.headers.host);
       const token = await exchangeCodeForToken(code, callbackUrl);
       const meta = await storeGitHubToken(token, 'oauth', bound.pairingId);
+      // R2-P3-S21-M2: a warm runtime holds the previous account's
+      // token — retire it so the next turn spawns as this account.
+      await closeGitHubMcpRuntimeForPairing(bound.pairingId);
       // R2-P2-S06-L11: surface a local-only save warning instead of
       // a bare "connected" the next redeploy silently undoes.
       if (meta.warning) {
@@ -4808,7 +4831,9 @@ service cloud.firestore {
         res.setHeader('Retry-After', String(patThrottle.retryAfterSeconds));
         return res.status(429).json({ error: 'Too many token checks — please wait a minute and try again.' });
       }
-      const meta = await storeGitHubToken(token, 'pat', resolvePairingId(req));
+      const patPairingId = resolvePairingId(req);
+      const meta = await storeGitHubToken(token, 'pat', patPairingId);
+      await closeGitHubMcpRuntimeForPairing(patPairingId);
       res.json({ success: true, login: meta.login, ...(meta.warning ? { warning: meta.warning } : {}) });
     } catch (err: unknown) {
       // L6: a 400 used to cover everything, including Octokit/network
@@ -4840,8 +4865,12 @@ service cloud.firestore {
       // force-disconnect (delete without revocation confirmation),
       // offered by the UI after a forceAvailable failure.
       const force = bodyRecord(req).force === true;
-      const result = await disconnectGitHubToken(resolvePairingId(req), { force });
+      const disconnectPairingId = resolvePairingId(req);
+      const result = await disconnectGitHubToken(disconnectPairingId, { force });
       if (!result.success) return res.status(500).json({ error: result.error || 'Could not disconnect GitHub.', ...(result.forceAvailable ? { forceAvailable: true } : {}) });
+      // R2-P3-S21-M2: disconnect must stop the already-spawned
+      // server using the token (a PAT remains valid at GitHub).
+      await closeGitHubMcpRuntimeForPairing(disconnectPairingId);
       res.json({ success: true, ...(result.message ? { message: result.message } : {}) });
     } catch (err: unknown) { res.status(500).json({ error: errMsg(err) }); }
   }));

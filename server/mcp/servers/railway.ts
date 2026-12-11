@@ -400,104 +400,122 @@ export function railwayDestructiveGate(
 /** Per-destructive-tool wording that counts as the user explicitly
  * asking for THAT action in this turn's message. A match must name
  * the action, not just the service: "deploy it" counts for deploy,
- * "fix the service" does not. Each entry also carries a negation
- * pattern checked first ("don't deploy", "do not delete") — a
- * negated ask is NOT explicit. Heuristic by design: it reads the
- * user's own words, never model output; ambiguous wording fails
- * closed (refused) rather than guessing. */
-const RAILWAY_DESTRUCTIVE_EXPLICIT_PATTERNS: Readonly<Record<string, { positive: RegExp; negative: RegExp }>> = {
-  deploy: {
-    // R2-P2-S21-L4: imperative context only — a bare mention ("why
-    // did the deploy fail, just check logs") must not arm the gate.
-    positive: /(^|[.!?]\s*|\b(please|now|then|and|just|can you|could you|would you|will you)\s+)(deploy|redeploy)\b|\b(deploy|redeploy)\s+(it|this|that|the|my|our)\b/i,
-    negative: /\b(don't|do not|dont|never|stop|not)\b[^.]{0,30}\b(deploy|redeploy)\b/i,
-  },
-  deploy_template: {
-    positive: /\bdeploy\b[^.]{0,40}\btemplate\b|\btemplate\b[^.]{0,40}\bdeploy\b/i,
-    negative: /\b(don't|do not|dont|never|stop|not)\b[^.]{0,30}\bdeploy\b/i,
-  },
-  delete_domain: {
-    positive: /\b(delete|remove)\b[^.]{0,30}\bdomains?\b/i,
-    negative: /\b(don't|do not|dont|never|stop|not)\b[^.]{0,30}\b(delete|remove)\b/i,
-  },
-  remove_service: {
-    positive: /\b(delete|remove)\b[^.]{0,30}\bservices?\b/i,
-    negative: /\b(don't|do not|dont|never|stop|not)\b[^.]{0,30}\b(delete|remove)\b/i,
-  },
-  remove_bucket: {
-    positive: /\b(delete|remove)\b[^.]{0,30}\bbuckets?\b/i,
-    negative: /\b(don't|do not|dont|never|stop|not)\b[^.]{0,30}\b(delete|remove)\b/i,
-  },
-  remove_tcp_proxy: {
-    positive: /\b(delete|remove)\b[^.]{0,30}\b(tcp\s*)?prox(y|ies)\b/i,
-    negative: /\b(don't|do not|dont|never|stop|not)\b[^.]{0,30}\b(delete|remove)\b/i,
-  },
-  remove_volume: {
-    positive: /\b(delete|remove)\b[^.]{0,30}\bvolumes?\b/i,
-    negative: /\b(don't|do not|dont|never|stop|not)\b[^.]{0,30}\b(delete|remove)\b/i,
-  },
-  set_variables: {
-    positive: /\b(set|update|change)\b[^.]{0,30}\b(env(ironment)?\s*)?(variables?|vars?)\b/i,
-    negative: /\b(don't|do not|dont|never|stop|not)\b[^.]{0,30}\b(set|update|change)\b/i,
-  },
-  scale_service: {
-    positive: /(^|[.!?]\s*|\b(please|now|then|and|just|can you|could you|would you|will you)\s+)scale\b|\bscale\s+(the|my|our|it|this|up|down|to)\b/i,
-    negative: /\b(don't|do not|dont|never|stop|not)\b[^.]{0,30}\bscale\b/i,
-  },
-  update_service: {
-    positive: /\bupdate\b[^.]{0,30}\bservices?\b/i,
-    negative: /\b(don't|do not|dont|never|stop|not)\b[^.]{0,30}\bupdate\b/i,
-  },
-  disconnect_service_source: {
-    positive: /\bdisconnect\b[^.]{0,30}\b(source|repo|github)\b/i,
-    negative: /\b(don't|do not|dont|never|stop|not)\b[^.]{0,30}\bdisconnect\b/i,
-  },
+ * "fix the service" does not.
+ *
+ * R2-P3-S21-L2: matching is CLAUSE-scoped and imperative-only for
+ * every destructive tool (previously only deploy/scale required
+ * imperative context; the other nine armed on verb+noun
+ * co-occurrence anywhere, so "how does delete service work in
+ * Railway? just checking logs" armed remove_service). A clause arms
+ * the gate only when, after an optional request prefix (please /
+ * now / then / can you / I want you to / …), it STARTS with the
+ * destructive verb and names the target noun. Question clauses
+ * (how does… / how to… / should I… / what happens if…), mentions
+ * ("the delete service button"), reports ("deploy failed
+ * yesterday"), and negations never arm — but a separate imperative
+ * clause in the same message still does ("check the logs, then
+ * delete the service"). Bengali asks likewise require an imperative
+ * verb ending (করো/করুন/করে দাও/ফেলো — never the bare কর prefix,
+ * which also matches করলে/করা question forms), and Bengali
+ * question markers (উচিত, করলে, কী হবে, কীভাবে, …) refuse the
+ * clause. Heuristic by design: it reads the user's own words,
+ * never model output; ambiguous wording fails closed. */
+const RAILWAY_DESTRUCTIVE_VERB_NOUN: Readonly<Record<string, { verbs: string; noun: RegExp }>> = {
+  deploy: { verbs: 'deploy|redeploy', noun: /\b(it|this|that|the|my|our|app|site|service|project|now|please)\b|^\s*$/i },
+  deploy_template: { verbs: 'deploy', noun: /\btemplate\b/i },
+  delete_domain: { verbs: 'delete|remove', noun: /\bdomains?\b/i },
+  remove_service: { verbs: 'delete|remove', noun: /\bservices?\b/i },
+  remove_bucket: { verbs: 'delete|remove', noun: /\bbuckets?\b/i },
+  remove_tcp_proxy: { verbs: 'delete|remove', noun: /\b(tcp\s*)?prox(y|ies)\b/i },
+  remove_volume: { verbs: 'delete|remove', noun: /\bvolumes?\b/i },
+  set_variables: { verbs: 'set|update|change', noun: /\b(env(ironment)?\s*)?(variables?|vars?)\b/i },
+  scale_service: { verbs: 'scale', noun: /\b(the|my|our|it|this|up|down|to|services?|replicas?|now|please)\b|^\s*$/i },
+  update_service: { verbs: 'update', noun: /\bservices?\b/i },
+  disconnect_service_source: { verbs: 'disconnect', noun: /\b(source|repo|github|services?)\b/i },
 };
 
-/** A question about the action is not an instruction: "should I
- * delete the service?" / "could you remove the volume?" / "how do I
- * deploy?" must never arm the gate, even though the action words
- * are present. The pattern looks for a question auxiliary + subject
- * + destructive verb anywhere in the message (not just at the
- * start — "The build is broken. Should I delete the service?"
- * counts too). A bare imperative ("delete the service?") has no
- * auxiliary + subject, so it still counts as an ask. Heuristic by
- * design, like the negation patterns; ambiguous wording fails
- * closed. */
-const RAILWAY_DESTRUCTIVE_QUESTION: RegExp =
-  /\b(should|shall)\s+(i|we)\b[^.]{0,40}\b(delete|remove|deploy|redeploy|scale|set|update|disconnect|destroy|terminate|kill|wipe|purge)\b|\bhow\s+(do|can|could)\s+(i|we|you)\b[^.]{0,40}\b(delete|remove|deploy|redeploy|scale|set|update|disconnect)\b/i;
-// R2-P2-S21-L4: "can/could/would/will you delete the service?" is a
-// normal imperative request form and DOES arm the gate; only
-// should/shall-I and how-do-I forms are questions about the action.
+/** Request prefixes that may precede the imperative verb. Note
+ * "can/could/would/will you" is a request form and arms; "can I" /
+ * "should I" / "how do I" are questions and never reach here (the
+ * question-clause refusal runs first). */
+const RAILWAY_IMPERATIVE_PREFIX =
+  /^(please|now|then|just|ok|okay|so|and|kindly|go\s+ahead\s+and|go\s+and|let'?s|i\s+want\s+you\s+to|i\s+need\s+you\s+to|i\s+want\s+to|i\s+need\s+to|you\s+should|you\s+must|can\s+you|could\s+you|would\s+you|will\s+you)\b[\s,]*/i;
 
-/** Did the user's own message in this turn explicitly ask for this
- * destructive tool? Pure + fail-closed: no message, unknown tool,
- * negated wording, a question about the action, or no action wording
- * all read as "not explicit". The caller (tools.ts) feeds it
- * ctx.userMessage — the turn's raw user prompt, threaded from the
- * agent loops — never model output. */
-/** Bengali explicit-ask patterns (R2-P2-S21-L4): the owner's first
- * language must arm the gate too — "সার্ভিসটা ডিলিট করো", "ডিপ্লয়
- * করে দাও". Verb phrases: ডিলিট/মুছে/সরিয়ে + করো/ফেলো/দাও for
- * removals, ডিপ্লয় করো/করে দাও, স্কেল করো, আপডেট করো, সেট করো,
- * ডিসকানেক্ট করো. Negation: করো না / করবেন না / কোরো না after the
- * action word refuses. */
+/** A clause that asks ABOUT the action, reports it, or mentions it
+ * as a noun phrase — never an instruction. */
+function isRailwayQuestionOrReportClause(clause: string): boolean {
+  const c = clause.trim().toLowerCase();
+  if (/^(how|what|why|when|where|who|which|should|shall|is|are|was|were|do|does|did|can\s+i|could\s+i|may\s+i)\b/.test(c)) return true;
+  if (/\bhow\s+(to|does|do|can|could)\b|\bwhat\s+happens\b|\bshould\s+(i|we)\b|\bshall\s+(i|we)\b/.test(c)) return true;
+  // Report forms: "deploy failed yesterday", "the service was deleted".
+  if (/^(deploy|redeploy|delete|remove|scale|update|disconnect)\s+(failed|failure|is|was|are|were|broke|broken)\b/.test(c)) return true;
+  // Noun-phrase mention: "delete service is not working / button".
+  if (/^(delete|remove|deploy|scale|update|disconnect)\s+(the\s+)?(service|volume|bucket|domain|proxy|template)\s+(is|was|are|were|button|option|feature|page)\b/.test(c)) return true;
+  return false;
+}
+
+function railwayEnglishClauseArms(clause: string, tool: string): boolean {
+  const spec = RAILWAY_DESTRUCTIVE_VERB_NOUN[tool];
+  if (!spec) return false;
+  let c = clause.trim();
+  if (!c || isRailwayQuestionOrReportClause(c)) return false;
+  // Negation anywhere before the verb refuses the clause
+  // ("do not delete…", "please don't remove…", "never deploy…").
+  if (/\b(don't|do\s+not|dont|never|not|stop)\b[^.]{0,30}$/i.test(c.split(new RegExp(`\\b(${spec.verbs})\\b`, 'i'))[0] ?? '')) return false;
+  // Strip request prefixes (possibly stacked: "please can you…").
+  for (let i = 0; i < 3; i += 1) {
+    const stripped = c.replace(RAILWAY_IMPERATIVE_PREFIX, '');
+    if (stripped === c) break;
+    c = stripped.trim();
+  }
+  const verbMatch = new RegExp(`^(${spec.verbs})\\b`, 'i').exec(c);
+  if (!verbMatch) return false;
+  const rest = c.slice(verbMatch[0].length);
+  // The target noun must be named shortly after the verb
+  // ("delete the staging service", "deploy my app to railway").
+  const nounMatch = spec.noun.exec(rest.slice(0, 60));
+  return nounMatch !== null;
+}
+
+/** Bengali explicit asks: noun + action + IMPERATIVE ending
+ * (করো/করুন/করে দাও/করে দিন/ফেলো/ফেলুন/দাও), in either order.
+ * The bare কর prefix is deliberately absent — it matched question
+ * forms like "ডিপ্লয় করলে কী হবে?" (R2-P3-S21-L2). */
+const BN_IMPERATIVE = '(?:করো|করুন|করে\\s*দাও|করে\\s*দিন|ফেলো|ফেলুন|দাও|দিন)(?![\\u0980-\\u09FF])';
 const RAILWAY_DESTRUCTIVE_BENGALI: Readonly<Record<string, RegExp>> = {
-  deploy: /(ডিপ্লয়|রিডিপ্লয়)\s*(করো|করুন|করে\s*দাও|করে\s*দিন|কর)/,
-  deploy_template: /টেমপ্লেট[^।.]{0,30}ডিপ্লয়|ডিপ্লয়[^।.]{0,30}টেমপ্লেট/,
-  delete_domain: /(ডোমেইন|ডোমেন)[^।.]{0,30}(ডিলিট|মুছে|সরিয়ে|রিমুভ)|(ডিলিট|মুছে|সরিয়ে|রিমুভ)[^।.]{0,30}(ডোমেইন|ডোমেন)/,
-  remove_service: /(সার্ভিস)[^।.]{0,30}(ডিলিট|মুছে|সরিয়ে|রিমুভ)|(ডিলিট|মুছে|সরিয়ে|রিমুভ)[^।.]{0,30}(সার্ভিস)/,
-  remove_bucket: /(বাকেট)[^।.]{0,30}(ডিলিট|মুছে|সরিয়ে|রিমুভ)|(ডিলিট|মুছে|সরিয়ে|রিমুভ)[^।.]{0,30}(বাকেট)/,
-  remove_tcp_proxy: /(প্রক্সি)[^।.]{0,30}(ডিলিট|মুছে|সরিয়ে|রিমুভ)|(ডিলিট|মুছে|সরিয়ে|রিমুভ)[^।.]{0,30}(প্রক্সি)/,
-  remove_volume: /(ভলিউম)[^।.]{0,30}(ডিলিট|মুছে|সরিয়ে|রিমুভ)|(ডিলিট|মুছে|সরিয়ে|রিমুভ)[^।.]{0,30}(ভলিউম)/,
-  set_variables: /(ভ্যারিয়েবল|ভেরিয়েবল)[^।.]{0,30}(সেট|আপডেট|পরিবর্তন|বদলে)|(সেট|আপডেট|পরিবর্তন)[^।.]{0,30}(ভ্যারিয়েবল|ভেরিয়েবল)/,
-  scale_service: /স্কেল\s*(করো|করুন|করে\s*দাও|কর)|রেপ্লিকা[^।.]{0,20}(বাড়াও|কমাও|বাড়িয়ে|কমিয়ে)/,
-  update_service: /(সার্ভিস)[^।.]{0,30}(আপডেট|পরিবর্তন)|(আপডেট|পরিবর্তন)[^।.]{0,30}(সার্ভিস)/,
-  disconnect_service_source: /(সোর্স|রিপো|গিটহাব)[^।.]{0,30}(ডিসকানেক্ট|বিচ্ছিন্ন)|(ডিসকানেক্ট|বিচ্ছিন্ন)[^।.]{0,30}(সোর্স|রিপো|গিটহাব)/,
+  deploy: new RegExp(`(ডিপ্লয়|রিডিপ্লয়)\\s*${BN_IMPERATIVE}`),
+  deploy_template: new RegExp(`টেমপ্লেট[^।.]{0,30}ডিপ্লয়\\s*${BN_IMPERATIVE}|ডিপ্লয়\\s*${BN_IMPERATIVE}[^।.]{0,30}টেমপ্লেট`),
+  delete_domain: new RegExp(`(ডোমেইন|ডোমেন)[^।.]{0,30}(ডিলিট|মুছে|সরিয়ে|রিমুভ)\\s*${BN_IMPERATIVE}|(ডিলিট|মুছে|সরিয়ে|রিমুভ)\\s*${BN_IMPERATIVE}[^।.]{0,30}(ডোমেইন|ডোমেন)`),
+  remove_service: new RegExp(`(সার্ভিস)[^।.]{0,30}(ডিলিট|মুছে|সরিয়ে|রিমুভ)\\s*${BN_IMPERATIVE}|(ডিলিট|মুছে|সরিয়ে|রিমুভ)\\s*${BN_IMPERATIVE}[^।.]{0,30}(সার্ভিস)`),
+  remove_bucket: new RegExp(`(বাকেট)[^।.]{0,30}(ডিলিট|মুছে|সরিয়ে|রিমুভ)\\s*${BN_IMPERATIVE}|(ডিলিট|মুছে|সরিয়ে|রিমুভ)\\s*${BN_IMPERATIVE}[^।.]{0,30}(বাকেট)`),
+  remove_tcp_proxy: new RegExp(`(প্রক্সি)[^।.]{0,30}(ডিলিট|মুছে|সরিয়ে|রিমুভ)\\s*${BN_IMPERATIVE}|(ডিলিট|মুছে|সরিয়ে|রিমুভ)\\s*${BN_IMPERATIVE}[^।.]{0,30}(প্রক্সি)`),
+  remove_volume: new RegExp(`(ভলিউম)[^।.]{0,30}(ডিলিট|মুছে|সরিয়ে|রিমুভ)\\s*${BN_IMPERATIVE}|(ডিলিট|মুছে|সরিয়ে|রিমুভ)\\s*${BN_IMPERATIVE}[^।.]{0,30}(ভলিউম)`),
+  set_variables: new RegExp(`(ভ্যারিয়েবল|ভেরিয়েবল)[^।.]{0,30}(সেট|আপডেট|পরিবর্তন|বদলে)\\s*${BN_IMPERATIVE}|(সেট|আপডেট|পরিবর্তন)\\s*${BN_IMPERATIVE}[^।.]{0,30}(ভ্যারিয়েবল|ভেরিয়েবল)`),
+  scale_service: new RegExp(`স্কেল\\s*${BN_IMPERATIVE}|রেপ্লিকা[^।.]{0,20}(বাড়াও|কমাও|বাড়িয়ে\\s*দাও|কমিয়ে\\s*দাও)`),
+  update_service: new RegExp(`(সার্ভিস)[^।.]{0,30}(আপডেট|পরিবর্তন)\\s*${BN_IMPERATIVE}|(আপডেট|পরিবর্তন)\\s*${BN_IMPERATIVE}[^।.]{0,30}(সার্ভিস)`),
+  disconnect_service_source: new RegExp(`(সোর্স|রিপো|গিটহাব)[^।.]{0,30}(ডিসকানেক্ট|বিচ্ছিন্ন)\\s*${BN_IMPERATIVE}|(ডিসকানেক্ট|বিচ্ছিন্ন)\\s*${BN_IMPERATIVE}[^।.]{0,30}(সোর্স|রিপো|গিটহাব)`),
 };
 const RAILWAY_DESTRUCTIVE_BENGALI_NEGATIVE: RegExp =
   /(ডিপ্লয়|রিডিপ্লয়|ডিলিট|মুছে|সরিয়ে|রিমুভ|স্কেল|আপডেট|সেট|ডিসকানেক্ট)[^।.]{0,25}(করো\s*না|করবেন\s*না|কোরো\s*না|করিস\s*না|ফেলো\s*না|দিও\s*না)/;
+/** Bengali question markers: "সার্ভিসটা ডিলিট করা উচিত?" (should it
+ * be deleted?), "ডিপ্লয় করলে কী হবে?" (what happens if I deploy?). */
+const RAILWAY_BENGALI_QUESTION: RegExp =
+  /উচিত|করলে|কী\s*হবে|কি\s*হবে|হবে\s*কি|কীভাবে|কিভাবে|করা\s*যায়|করবো\s*কি|করব\s*কি|কেন\s/;
 
+function railwayBengaliClauseArms(clause: string, tool: string): boolean {
+  const pattern = RAILWAY_DESTRUCTIVE_BENGALI[tool];
+  if (!pattern) return false;
+  if (RAILWAY_DESTRUCTIVE_BENGALI_NEGATIVE.test(clause)) return false;
+  if (RAILWAY_BENGALI_QUESTION.test(clause)) return false;
+  return pattern.test(clause);
+}
+
+/** Did the user's own message in this turn explicitly ask for this
+ * destructive tool? Pure + fail-closed: no message, unknown tool,
+ * negated wording, a question about the action, or no imperative
+ * action wording all read as "not explicit". The caller (tools.ts)
+ * feeds it ctx.userMessage — the turn's raw user prompt, threaded
+ * from the agent loops — never model output. */
 export function isRailwayDestructiveExplicitlyRequested(
   userMessage: string | null | undefined,
   toolName: string,
@@ -509,15 +527,18 @@ export function isRailwayDestructiveExplicitlyRequested(
     .replace(/\bnever\s*mind\b/gi, '')
     .replace(/\bdon't\s+worry\b/gi, '');
   const tool = (toolName || '').trim();
-  if (!msg || !tool) return false;
-  const entry = RAILWAY_DESTRUCTIVE_EXPLICIT_PATTERNS[tool];
-  if (!entry) return false;
-  if (entry.negative.test(msg)) return false;
-  if (RAILWAY_DESTRUCTIVE_BENGALI_NEGATIVE.test(msg)) return false;
-  if (RAILWAY_DESTRUCTIVE_QUESTION.test(msg)) return false;
-  if (entry.positive.test(msg)) return true;
-  const bengali = RAILWAY_DESTRUCTIVE_BENGALI[tool];
-  return bengali ? bengali.test(msg) : false;
+  if (!msg || !tool || !RAILWAY_DESTRUCTIVE_VERB_NOUN[tool]) return false;
+  // Clause scope (R2-P3-S21-L2): split on sentence punctuation,
+  // commas/semicolons, and conjunctions so a question or report
+  // clause cannot arm the gate, while a separate imperative clause
+  // ("delete the service and remove the volume") still can.
+  const clauses = msg
+    .split(/[.!?।\n;,]+|\s+(?:and|then|but)\s+/i)
+    .map((c) => c.trim())
+    .filter(Boolean);
+  return clauses.some(
+    (clause) => railwayEnglishClauseArms(clause, tool) || railwayBengaliClauseArms(clause, tool),
+  );
 }
 
 /** Deploy path bound: the `deploy` tool's `path` arg is a directory
@@ -620,6 +641,10 @@ export interface RailwayMcpConfig {
    * spawn/resolve fails closed (no env fall-through, no dropped
    * scope field widening access) until re-entered. */
   credentialsUndecryptable?: boolean;
+  /** R2-P3-S21-L3: the stored doc is malformed/unreadable —
+   * resolve fails closed (disabled, read-only, no env token or
+   * env write flag) instead of reading the doc as absent. */
+  configError?: boolean;
   source: 'user-config' | 'env' | 'none';
 }
 
@@ -667,6 +692,26 @@ export interface RailwayMcpConfigDoc {
   updatedAtMs: number;
 }
 
+/** Strict shape check for a stored Railway doc (R2-P3-S21-L3),
+ * mirroring configRoutes.isMcpConfigDoc for the railway server. */
+export function isValidRailwayMcpConfigDoc(
+  value: unknown,
+  uid: string,
+): value is RailwayMcpConfigDoc {
+  if (!value || typeof value !== 'object') return false;
+  const v = value as Record<string, unknown>;
+  if (v.ownerUid !== uid || v.serverId !== 'railway' || v.schemaVersion !== 1) return false;
+  if (typeof v.enabled !== 'boolean') return false;
+  if (v.writeEnabled !== undefined && typeof v.writeEnabled !== 'boolean') return false;
+  if (v.credentials !== undefined) {
+    if (!v.credentials || typeof v.credentials !== 'object' || Array.isArray(v.credentials)) return false;
+    for (const val of Object.values(v.credentials as Record<string, unknown>)) {
+      if (typeof val !== 'string') return false;
+    }
+  }
+  return true;
+}
+
 function firestoreRailwayMcpConfigStore(): RailwayMcpConfigStore | null {
   let db: ReturnType<typeof getFirestoreDb>;
   try {
@@ -680,24 +725,23 @@ function firestoreRailwayMcpConfigStore(): RailwayMcpConfigStore | null {
     async read(uid: string): Promise<RailwayMcpConfigDoc | null> {
       const snap = await firestore.collection('nexus_users').doc(uid).collection('mcp').doc('railway').get();
       if (!snap.exists) return null;
+      // R2-P3-S21-L3: strict validation — a present but malformed
+      // doc (wrong owner/server/schema, non-boolean enabled or
+      // writeEnabled, non-string credential values) THROWS instead
+      // of reading as absent and falling through to env credentials
+      // + RAILWAY_MCP_ALLOW_WRITES for a doc the owner may have
+      // disabled. Callers turn the throw into a fail-closed config.
       const data = snap.data() as Partial<RailwayMcpConfigDoc> | undefined;
-      if (!data || data.ownerUid !== uid || data.serverId !== 'railway') return null;
-      if (typeof data.enabled !== 'boolean') return null;
-      return {
-        ownerUid: data.ownerUid,
-        serverId: 'railway',
-        schemaVersion: 1,
-        enabled: data.enabled,
-        ...(data.credentials ? { credentials: data.credentials } : {}),
-        ...(typeof data.writeEnabled === 'boolean' ? { writeEnabled: data.writeEnabled } : {}),
-        updatedAtMs: typeof data.updatedAtMs === 'number' ? data.updatedAtMs : Date.now(),
-      };
+      if (!isValidRailwayMcpConfigDoc(data, uid)) {
+        throw new Error('Stored Railway MCP config is malformed — re-save it in Keys → MCP Servers.');
+      }
+      return data;
     },
     async write(uid: string, doc: RailwayMcpConfigDoc): Promise<void> {
-      await firestore.collection('nexus_users').doc(uid).collection('mcp').doc('railway').set(
-        doc,
-        { merge: true },
-      );
+      // Full-doc set, NOT merge: merge would resurrect cleared
+      // credential fields from the old doc (same rule as
+      // configRoutes.writeMcpConfigDoc).
+      await firestore.collection('nexus_users').doc(uid).collection('mcp').doc('railway').set(doc);
     },
   };
 }
@@ -729,13 +773,18 @@ export async function readRailwayMcpConfig(
   try {
     doc = await resolved.read(clean);
   } catch {
-    return null;
+    // R2-P3-S21-L3: malformed/unreadable doc fails CLOSED — a
+    // disabled, read-only sentinel the resolver returns as-is,
+    // never an env fall-through.
+    return { enabled: false, readOnly: true, configError: true, source: 'none' };
   }
   if (!doc) return null;
-  // OwnerUid mismatch reads as not-found, never returned — enforced
-  // here as well as in the Firestore store, so no store
-  // implementation can serve another user's doc.
-  if (doc.ownerUid !== clean) return null;
+  // OwnerUid mismatch / malformed shape (injected stores included)
+  // fails closed the same way — never another user's doc, and
+  // never "absent" with env credentials behind it (L3).
+  if (!isValidRailwayMcpConfigDoc(doc, clean)) {
+    return { enabled: false, readOnly: true, configError: true, source: 'none' };
+  }
   const serialized = doc.credentials?.apiToken;
   let apiToken: string | undefined;
   let credentialsUndecryptable = false;
@@ -778,7 +827,12 @@ export async function writeRailwayMcpConfig(
   }
   const resolved = resolveConfigStore(store);
   if (!resolved) throw new Error('Railway MCP config store is unavailable (Firestore is not configured).');
-  const existing = await resolved.read(clean).catch(() => null);
+  // R2-P3-S21-L3: a malformed existing doc fails the save (strict
+  // read) instead of being overwritten as if absent.
+  const existing = await resolved.read(clean);
+  if (existing && !isValidRailwayMcpConfigDoc(existing, clean)) {
+    throw new Error('Stored Railway MCP config is malformed — re-save it in Keys → MCP Servers.');
+  }
   const encrypted: Record<string, string> = { ...(existing?.credentials ?? {}) };
   if (token) encrypted.apiToken = await encryptSecretString(token);
   // writeEnabled: an explicit value in this call wins; otherwise the
@@ -900,6 +954,9 @@ export function railwayMcpState(config: RailwayMcpConfig | null): RailwayMcpStat
       reason:
         'Railway MCP is not configured: no per-user Railway credentials and no RAILWAY_API_TOKEN env var. Add a Railway API token (Keys tab → MCP Servers → Railway) or set RAILWAY_API_TOKEN on Render.',
     };
+  }
+  if (config.configError) {
+    return { status: 'not-configured', reason: 'Stored Railway MCP config is malformed — re-save it in Keys → MCP Servers. The server stays off (no env fall-through) until then.' };
   }
   if (!config.enabled) {
     return { status: 'disabled', reason: 'Railway MCP is disabled for this user.' };

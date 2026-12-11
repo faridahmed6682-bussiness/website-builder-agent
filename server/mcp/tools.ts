@@ -41,7 +41,7 @@
 import type { FunctionDeclaration } from '@google/genai';
 import { getGoogleIdentity, normalizePairingId, type GoogleIdentity } from '../agent/googleSignIn.ts';
 import { isOwnerPairing } from '../agent/pairingRegistry.ts';
-import { getMcpManager, type McpClientManager, type McpServerSnapshot } from './client.ts';
+import { getMcpManager, MCP_MAX_TOOL_DESCRIPTION_CHARS, type McpClientManager, type McpServerSnapshot } from './client.ts';
 import { isMcpServerEnabledForUser } from './config.ts';
 import { getServerDef, listServerDefs } from './registry.ts';
 import { GITHUB_MCP_TOOLS, isGitHubWriteTool, isGitHubWriteAllowed, resolveGitHubAllowedRepos } from './servers/github.ts';
@@ -64,6 +64,7 @@ import {
   MCP_CALL_RATE_LIMIT,
   MCP_CALL_RATE_WINDOW_MS,
   MCP_MAX_ARGS_JSON_CHARS,
+  MCP_MAX_DECLARATIONS_PER_TURN,
   type McpListedTool,
   type McpServerDef,
 } from './types.ts';
@@ -254,6 +255,62 @@ export function visibleServerDefsForTurn(
   return defs.filter((d) => !d.ownerOnly);
 }
 
+/** R2-P3-S21-M1 relevance gating: which servers this turn's message
+ * is actually about. Listing every enabled server on every turn
+ * cost 8 enabled-check Firestore reads, kept every child alive via
+ * cached listings, and shipped ~189 declarations per request. Now
+ * only relevant servers are enabled-checked, listed/spawned, and
+ * declared. Returns null for "all visible servers" — the fail-open
+ * cases where relevance cannot be judged safely:
+ *   - no user message threaded (legacy/test callers; production
+ *     loops always thread the raw prompt),
+ *   - the message asks for MCP/tools generally,
+ *   - a short follow-up / continuation ("do it", "close the second
+ *     one", "হ্যাঁ করো") whose subject lives in earlier turns.
+ * A message about none of the servers returns [] — zero reads,
+ * zero spawns, zero declarations for that turn. Call-time gates in
+ * executeMcpTool are unchanged: gating only narrows what is
+ * declared, never what is allowed. English + Bengali + common
+ * romanised Bengali spellings (the owner writes all three). */
+const MCP_RELEVANCE_PATTERNS: Readonly<Record<string, RegExp>> = {
+  github: /\bgithub\b|git\s*hub|গিটহাব|\brepositor(y|ies)\b|\brepos?\b|pull\s*request|\bcommits?\b|\bbranch(es)?\b|কমিট|ব্রাঞ্চ|রিপো|ইস্যু|\bissues?\b[^.]{0,30}\b(open|closed|github|repo)\b|\b(open|github)\b[^.]{0,30}\bissues?\b/i,
+  supabase: /\bsupabase\b|সুপাবেস|\bdatabase\b|ডাটাবেস|ডেটাবেস|\bsql\b|\btables?\b|টেবিল|\bpostgres\b/i,
+  context7: /\bcontext7\b|\blibrar(y|ies)\b|লাইব্রেরি|\bdocumentation\b|\bdocs\b|ডকুমেন্টেশন|\bframework\b|\breact\b|next\.?js|\bvue\b|\bangular\b|\btailwind\b|\btypescript\b|\bjavascript\b|node\.?js|\bcode\b|কোড|ওয়েবসাইট|\bwebsite\b|\bapp\b|অ্যাপ/i,
+  'sequential-thinking': /sequential|step\s*by\s*step|ধাপে\s*ধাপে|think\s*(it\s*)?through|\bplanning\b|\bplan\b|পরিকল্পনা|analy[sz]e|বিশ্লেষণ|\bdebug\b|ডিবাগ/i,
+  stripe: /\bstripe\b|স্ট্রাইপ|\bpayments?\b|পেমেন্ট|\binvoices?\b|ইনভয়েস|\brefunds?\b|রিফান্ড|\bsubscriptions?\b|\bcharges?\b/i,
+  sentry: /\bsentry\b|সেন্ট্রি|\bcrash(es|ed)?\b|ক্র্যাশ|production\s*errors?|site\s*errors?|app\s*errors?|stack\s*trace|\bexceptions?\b|এরর|ইস্যু|\b(sentry|production)\b[^.]{0,30}\bissues?\b/i,
+  'search-console': /search\s*console|সার্চ\s*কনসোল|\bseo\b|google\s*search|\bimpressions?\b|\bsitemap\b|index(ed|ing)?\b|সার্চে|গুগলে\s*সার্চ/i,
+  railway: /\brailway\b|রেলওয়ে|\bdeploy(ment)?\b|ডিপ্লয়|\bredeploy\b|\bhosting\b|হোস্টিং|সার্ভিস|ভলিউম|ডোমেইন|প্রক্সি|বাকেট|\bservices?\b[^.]{0,30}\b(delete|remove|deploy|scale|restart)\b|\b(delete|remove|scale|restart)\b[^.]{0,30}\bservices?\b/i,
+};
+
+/** Explicit server naming, for declaration-cap priority. */
+const MCP_EXPLICIT_NAME_PATTERNS: Readonly<Record<string, RegExp>> = {
+  github: /\bgithub\b|গিটহাব/i,
+  supabase: /\bsupabase\b|সুপাবেস/i,
+  context7: /\bcontext7\b/i,
+  'sequential-thinking': /sequential/i,
+  stripe: /\bstripe\b|স্ট্রাইপ/i,
+  sentry: /\bsentry\b|সেন্ট্রি/i,
+  'search-console': /search\s*console|সার্চ\s*কনসোল/i,
+  railway: /\brailway\b|রেলওয়ে/i,
+};
+
+export function relevantMcpServerIds(userMessage: string | null | undefined): string[] | null {
+  const msg = (userMessage || '').trim();
+  if (!msg) return null;
+  if (/\bmcp\b|all\s+(the\s+)?(tools|servers)|সব\s*(টুল|সার্ভার)/i.test(msg)) return null;
+  const matched = Object.keys(MCP_RELEVANCE_PATTERNS)
+    .filter((id) => MCP_RELEVANCE_PATTERNS[id].test(msg));
+  if (matched.length > 0) return matched;
+  // No server matched. A continuation/follow-up keeps all servers
+  // (its subject is in earlier turns); anything else is a turn MCP
+  // has nothing to do with.
+  const words = msg.split(/\s+/).filter(Boolean);
+  const continuation = /^(yes|yeah|yep|ok|okay|sure|do\s+it|go\s+ahead|continue|proceed|হ্যাঁ|ঠিক\s*আছে|করো|করে\s*দাও|চালিয়ে\s*যাও|আবার|আরেকটা)\b/i.test(msg)
+    || (words.length <= 12 && /\b(it|that|this|them|those|these|second|third|fourth|first\s+one|other\s+one)\b|ওটা|এটা|সেটা|ওইটা|আগেরটা/i.test(msg));
+  return continuation ? null : [];
+}
+
 /** Known-tool ALLOWLIST per server (R2-P2-S21-M1): the runtime used
  * to register and execute EVERY tool a server listed, gating only
  * names on the write/destructive denylists — an upstream minor
@@ -335,9 +392,15 @@ export async function isMcpOwnerTurn(ctx: McpTurnContext, deps?: McpToolsDeps): 
  * mcpToGeminiTool shape); outputSchema, when present, as
  * responseJsonSchema. */
 export function mcpListedToolToDeclaration(serverId: string, tool: McpListedTool): FunctionDeclaration {
+  // R2-P3-S21-L6 defence in depth: validateListedTool already
+  // truncates, but a declaration built from an unvalidated listing
+  // must not ship an unbounded description either.
+  const description = tool.description && tool.description.length > MCP_MAX_TOOL_DESCRIPTION_CHARS
+    ? `${tool.description.slice(0, MCP_MAX_TOOL_DESCRIPTION_CHARS - 1)}…`
+    : tool.description;
   const declaration: FunctionDeclaration = {
     name: mcpToolName(serverId, tool.name),
-    ...(tool.description ? { description: tool.description } : {}),
+    ...(description ? { description } : {}),
     parametersJsonSchema: tool.inputSchema,
   };
   if (tool.outputSchema) declaration.responseJsonSchema = tool.outputSchema;
@@ -361,12 +424,24 @@ export async function getMcpTools(
     // tokens. Mirrors the test-key gate (server.ts).
     const pairingId = turnPairingId(ctx);
     if (!pairingId) return [];
+    // R2-P3-S21-M1: relevance gating FIRST — before the owner
+    // identity read, any enabled-check read, or any spawn. A turn
+    // about none of the servers pays zero MCP Firestore reads,
+    // spawns nothing, and ships no declarations.
+    const relevant = relevantMcpServerIds(ctx.userMessage);
+    if (relevant !== null && relevant.length === 0) return [];
     const manager = deps?.manager ?? getMcpManager();
     const isOwner = await isMcpOwnerTurn(ctx, deps);
-    const visible = visibleServerDefsForTurn(manager.listDefs(), { signedIn: true, isOwner });
+    const visibleAll = visibleServerDefsForTurn(manager.listDefs(), { signedIn: true, isOwner });
+    const visible = relevant === null
+      ? visibleAll
+      : visibleAll.filter((def) => relevant.includes(def.id));
+    if (visible.length === 0) return [];
     // R2-P2-S21-M2: list/start servers in PARALLEL (order preserved
     // below) — serially, one hung enabled server delayed turn start
-    // by its full start timeout and eight cold starts stacked.
+    // by its full start timeout and eight cold starts stacked. The
+    // parallel cold-start spike is now bounded by relevance (one or
+    // two servers on a typical turn) and the pre-spawn runtime cap.
     const perServer = await Promise.all(visible.map(async (def): Promise<Array<{ def: McpServerDef; tool: McpListedTool }>> => {
       let enabled: boolean;
       try {
@@ -391,15 +466,33 @@ export async function getMcpTools(
         })
         .map((tool) => ({ def, tool }));
     }));
+    // R2-P3-S21-M1: cap declarations per turn, explicitly named
+    // servers first (then registry order), so the all-servers case
+    // cannot ship ~189 declarations and crowd out the core tools.
+    const msg = (ctx.userMessage || '').trim();
+    const groups = perServer
+      .map((group, index) => ({ group, index, def: visible[index] }))
+      .sort((a, b) => {
+        const aNamed = msg && MCP_EXPLICIT_NAME_PATTERNS[a.def.id]?.test(msg) ? 0 : 1;
+        const bNamed = msg && MCP_EXPLICIT_NAME_PATTERNS[b.def.id]?.test(msg) ? 0 : 1;
+        return aNamed - bNamed || a.index - b.index;
+      });
     const out: FunctionDeclaration[] = [];
     const seen = new Set<string>();
-    for (const { def, tool } of perServer.flat()) {
-      const declaration = mcpListedToolToDeclaration(def.id, tool);
-      const name = declaration.name;
-      if (!name || seen.has(name)) continue;
-      seen.add(name);
-      rememberNamespacedTool(name, def.id, tool.name);
-      out.push(declaration);
+    for (const { group } of groups) {
+      for (const { def, tool } of group) {
+        if (out.length >= MCP_MAX_DECLARATIONS_PER_TURN) break;
+        const declaration = mcpListedToolToDeclaration(def.id, tool);
+        const name = declaration.name;
+        if (!name || seen.has(name)) continue;
+        seen.add(name);
+        rememberNamespacedTool(name, def.id, tool.name);
+        out.push(declaration);
+      }
+    }
+    const totalListed = perServer.reduce((n, group) => n + group.length, 0);
+    if (totalListed > out.length) {
+      console.warn(`[mcp] Declaration cap: shipping ${out.length} of ${totalListed} listed MCP tools this turn (cap ${MCP_MAX_DECLARATIONS_PER_TURN}).`);
     }
     return out;
   } catch {
@@ -440,6 +533,9 @@ export function mcpToOpenAITools(declarations: FunctionDeclaration[]): Array<Rec
  *   (per-user doc + GITHUB_MCP_ALLOWED_REPOS env; empty list =
  *   every write refused). create_repository is always refused — it
  *   names no existing repo, so it can never be allow-listed.
+ *   fork_repository is likewise always refused (R2-P3-S21-L4): its
+ *   owner/repo name the SOURCE, so the destination account/org a
+ *   fork creates a repo in was never allow-list checked.
  * - Supabase write tools run only when writes are explicitly
  *   enabled for the turn (per-user doc writeEnabled or
  *   SUPABASE_MCP_ALLOW_WRITES=1); otherwise the server is in
@@ -595,8 +691,8 @@ export async function executeMcpTool(
     }
     if (!isGitHubWriteAllowed(realToolName, toolArgs, allowed)) {
       logMcpCall(pairingId, parsed.serverId, realToolName, false, 'refused=repo-not-allowed');
-      if (realToolName === 'create_repository') {
-        return { error: 'MCP GitHub cannot create repositories — create them outside the agent.' };
+      if (realToolName === 'create_repository' || realToolName === 'fork_repository') {
+        return { error: 'MCP GitHub cannot create or fork repositories — create them outside the agent.' };
       }
       return { error: `MCP GitHub write refused: the target repo is not in the allowed repos list. Add it in Keys → MCP Servers (GitHub) or GITHUB_MCP_ALLOWED_REPOS.` };
     }

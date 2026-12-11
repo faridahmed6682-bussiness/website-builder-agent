@@ -356,9 +356,20 @@ export async function readMcpConfigDocStrict(uid: string | null | undefined, ser
   const db = getDb();
   if (!db) return null;
   const snap = await mcpDocRef(db, clean, serverId).get();
+  return parseMcpConfigSnap(snap, clean, serverId);
+}
+
+/** Strict snapshot parse shared by the strict read and the
+ * transactional write (R2-P3-S21-L7): absent -> null; present but
+ * malformed / owner-mismatched -> throw, never read as absent. */
+function parseMcpConfigSnap(
+  snap: { exists: boolean; data: () => unknown },
+  uid: string,
+  serverId: McpServerId,
+): McpConfigDoc | null {
   if (!snap.exists) return null;
   const data: unknown = snap.data();
-  if (!isMcpConfigDoc(data, serverId) || data.ownerUid !== clean) {
+  if (!isMcpConfigDoc(data, serverId) || data.ownerUid !== uid) {
     throw new Error(`Stored MCP config for ${serverId} is malformed — re-save it in Keys → MCP Servers.`);
   }
   return data;
@@ -395,11 +406,11 @@ export async function writeMcpConfigDoc(
   }
   const db = getDb();
   if (!db) throw new Error('MCP settings storage is not configured.');
-  // R2-P2-S21-L5: strict read — a transient read failure (or a
-  // malformed existing doc) fails the save instead of rewriting
-  // `enabled` from the env default and dropping stored fields.
-  const existing = await readMcpConfigDocStrict(clean, serverId);
-  const encrypted: Record<string, string> = { ...(existing?.credentials ?? {}) };
+  // Encrypt the patch BEFORE the transaction: ciphertext does not
+  // depend on the existing doc, and a transaction callback may be
+  // retried — it must stay free of side effects.
+  const encryptedPatch: Record<string, string> = {};
+  const clearedFields: string[] = [];
   for (const [field, value] of Object.entries(patch.credentials ?? {})) {
     // R2-P2-S21-L3: an explicit null CLEARS the stored field — the
     // only way to unset an optional scope field (Sentry host,
@@ -407,30 +418,45 @@ export async function writeMcpConfigDoc(
     // compromised token. Anything else empty/non-string is an
     // honest error (Low (f)), never a silent skip.
     if (value === null) {
-      delete encrypted[field];
+      clearedFields.push(field);
       continue;
     }
     if (typeof value !== 'string' || !value.trim()) {
       throw new Error(`Credential field ${field} must be a non-empty string.`);
     }
-    encrypted[field] = await encryptSecretString(value);
+    encryptedPatch[field] = await encryptSecretString(value);
   }
-  const doc: McpConfigDoc = {
-    ownerUid: clean,
-    serverId,
-    schemaVersion: 1,
-    enabled: patch.enabled !== undefined ? patch.enabled : existing?.enabled ?? mcpEnvDefaultEnabled(serverId),
-    ...(Object.keys(encrypted).length > 0 ? { credentials: encrypted } : {}),
-    ...(allowedRepos !== undefined ? { allowedRepos } : existing?.allowedRepos !== undefined ? { allowedRepos: existing.allowedRepos } : {}),
-    ...(patch.writeEnabled !== undefined ? { writeEnabled: patch.writeEnabled } : existing?.writeEnabled !== undefined ? { writeEnabled: existing.writeEnabled } : {}),
-    updatedAtMs: Date.now(),
-  };
-  // Full-doc set, NOT merge: the doc above is complete (existing
-  // fields carried over explicitly), and merge would resurrect a
-  // cleared credential field by retaining the old credentials map
-  // when the new doc omits it (R2-P2-S21-L3).
-  await mcpDocRef(db, clean, serverId).set(doc);
-  return doc;
+  // R2-P3-S21-L7: read-merge-write inside a Firestore transaction.
+  // The old shape (strict-read, merge in memory, full-doc set) let
+  // two overlapping saves for the same server both read the same
+  // existing doc, and the second set silently dropped the first
+  // save's fields while both reported success. The transaction
+  // retries on contention, so each save merges against the latest
+  // committed doc. R2-P2-S21-L5 strictness is preserved inside:
+  // a malformed existing doc throws and fails the save.
+  const ref = mcpDocRef(db, clean, serverId);
+  return db.runTransaction(async (tx) => {
+    const existing = parseMcpConfigSnap(await tx.get(ref), clean, serverId);
+    const encrypted: Record<string, string> = { ...(existing?.credentials ?? {}) };
+    for (const field of clearedFields) delete encrypted[field];
+    Object.assign(encrypted, encryptedPatch);
+    const doc: McpConfigDoc = {
+      ownerUid: clean,
+      serverId,
+      schemaVersion: 1,
+      enabled: patch.enabled !== undefined ? patch.enabled : existing?.enabled ?? mcpEnvDefaultEnabled(serverId),
+      ...(Object.keys(encrypted).length > 0 ? { credentials: encrypted } : {}),
+      ...(allowedRepos !== undefined ? { allowedRepos } : existing?.allowedRepos !== undefined ? { allowedRepos: existing.allowedRepos } : {}),
+      ...(patch.writeEnabled !== undefined ? { writeEnabled: patch.writeEnabled } : existing?.writeEnabled !== undefined ? { writeEnabled: existing.writeEnabled } : {}),
+      updatedAtMs: Date.now(),
+    };
+    // Full-doc set, NOT merge: the doc above is complete (existing
+    // fields carried over explicitly), and merge would resurrect a
+    // cleared credential field by retaining the old credentials map
+    // when the new doc omits it (R2-P2-S21-L3).
+    tx.set(ref, doc);
+    return doc;
+  });
 }
 
 /** Decrypted credentials for the client core at spawn time ONLY.
@@ -450,6 +476,16 @@ export async function readMcpCredentialsForSpawn(
   return credentials;
 }
 
+export interface McpCredentialsChecked {
+  credentials: Record<string, string> | null;
+  undecryptableFields: string[];
+  /** R2-P3-S21-L3: the stored doc exists but is malformed /
+   * unreadable. Credentials are null and NO env fall-through was
+   * applied — resolvers must fail closed, not resolve env
+   * credentials/write flags for a doc the owner may have disabled. */
+  configError?: boolean;
+}
+
 /** R2-P2-S21-L2: like readMcpCredentialsForSpawn, but also reports
  * which STORED fields failed to decrypt. "Stored but undecryptable"
  * must not read as "absent": resolvers fail the spawn closed (no
@@ -459,11 +495,21 @@ export async function readMcpCredentialsForSpawn(
 export async function readMcpCredentialsForSpawnChecked(
   uid: string | null | undefined,
   serverId: McpServerId,
-): Promise<{ credentials: Record<string, string> | null; undecryptableFields: string[] }> {
+): Promise<McpCredentialsChecked> {
   const clean = (uid || '').trim();
   if (!clean) return { credentials: null, undecryptableFields: [] };
   const env = mcpEnvCredentials(serverId);
-  const doc = await readMcpConfigDoc(clean, serverId);
+  // R2-P3-S21-L3: strict read — the non-strict read treated a
+  // malformed doc as absent and returned ENV credentials with no
+  // flag, so any caller reaching this resolver without the enabled
+  // gate spawned as the env account.
+  let doc: McpConfigDoc | null;
+  try {
+    doc = await readMcpConfigDocStrict(clean, serverId);
+  } catch {
+    console.error(`[mcp-config] Stored MCP config for ${serverId} is malformed or unreadable — refusing env credential fall-through.`);
+    return { credentials: null, undecryptableFields: [], configError: true };
+  }
   const out: Record<string, string> = { ...env };
   const undecryptableFields: string[] = [];
   if (doc?.credentials) {

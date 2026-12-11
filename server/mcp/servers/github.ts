@@ -49,7 +49,7 @@ import { fileURLToPath } from 'node:url';
 import { getGitHubToken, normalizePairingId } from '../../agent/githubAuth.ts';
 import type { GitHubTokenSource } from '../../agent/githubAuth.ts';
 import { getFirestoreDb } from '../../agent/durableMemory.ts';
-import { readMcpConfigDoc } from '../configRoutes.ts';
+import { readMcpConfigDocStrict } from '../configRoutes.ts';
 import type { McpServerDef } from '../types.ts';
 
 // ---------------------------------------------------------------------------
@@ -182,7 +182,9 @@ export const GITHUB_MCP_WRITE_TOOLS: readonly string[] = Object.freeze([
 
 /** Write tools that name an existing repo (owner + repo args). */
 export const GITHUB_MCP_WRITE_TOOLS_REQUIRING_REPO: readonly string[] = Object.freeze(
-  GITHUB_MCP_WRITE_TOOLS.filter((t) => t !== 'create_repository'),
+  // fork_repository excluded too (R2-P3-S21-L4): it is always
+  // refused, like create_repository — see isGitHubWriteAllowed.
+  GITHUB_MCP_WRITE_TOOLS.filter((t) => t !== 'create_repository' && t !== 'fork_repository'),
 );
 
 export function isGitHubWriteTool(toolName: string): boolean {
@@ -215,13 +217,17 @@ export async function resolveGitHubAllowedRepos(uid: string | null | undefined):
   if (!clean) return [];
   const out = parseGitHubAllowedReposEnv(process.env.GITHUB_MCP_ALLOWED_REPOS);
   try {
-    const doc = await readMcpConfigDoc(clean, 'github');
+    // R2-P3-S21-L3: strict read — a malformed/unreadable doc fails
+    // CLOSED (no repos at all, env list included) instead of
+    // reading as absent and resolving the env allow-list for a doc
+    // the owner may have emptied/disabled.
+    const doc = await readMcpConfigDocStrict(clean, 'github');
     for (const repo of doc?.allowedRepos ?? []) {
       const lowered = repo.toLowerCase();
       if (!out.includes(lowered)) out.push(lowered);
     }
   } catch {
-    // Doc unreadable → env list only (never fail open to "all").
+    return [];
   }
   return out;
 }
@@ -232,6 +238,11 @@ export async function resolveGitHubAllowedRepos(uid: string | null | undefined):
  * - a non-write tool is never gated here (returns true);
  * - create_repository names no existing repo, so it can never be
  *   allow-listed — always refused (create repos outside the agent);
+ * - fork_repository is always refused too (R2-P3-S21-L4): its
+ *   owner/repo args name the SOURCE repo, while the destination
+ *   account/organization (where the new repo is created) was never
+ *   allow-list checked — a repo-creation write outside the
+ *   default-deny model, same as create_repository;
  * - a write tool without owner/repo args (or with a non-string
  *   owner/repo) is refused — an unnamed target is not allow-listed;
  * - otherwise the lower-cased "owner/repo" must be in the list. */
@@ -241,7 +252,7 @@ export function isGitHubWriteAllowed(
   allowedRepos: readonly string[],
 ): boolean {
   if (!isGitHubWriteTool(toolName)) return true;
-  if (toolName === 'create_repository') return false;
+  if (toolName === 'create_repository' || toolName === 'fork_repository') return false;
   const owner = args.owner;
   const repo = args.repo;
   if (typeof owner !== 'string' || typeof repo !== 'string') return false;

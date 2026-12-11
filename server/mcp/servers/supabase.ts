@@ -64,7 +64,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
-  readMcpConfigDoc,
+  readMcpConfigDocStrict,
   readMcpCredentialsForSpawnChecked,
   writeMcpConfigDoc,
 } from '../configRoutes.ts';
@@ -168,6 +168,10 @@ export interface SupabaseMcpConfig {
    * spawn/resolve fails closed (no env fall-through, no dropped
    * scope field widening access) until re-entered. */
   credentialsUndecryptable?: boolean;
+  /** R2-P3-S21-L3: the stored doc is malformed/unreadable —
+   * resolve fails closed (disabled, read-only, no env credentials
+   * or env write flags) instead of reading the doc as absent. */
+  configError?: boolean;
   source: 'user-config' | 'env' | 'none';
 }
 
@@ -287,10 +291,19 @@ export async function readSupabaseMcpConfig(
 ): Promise<SupabaseMcpConfig | null> {
   const clean = cleanUid(uid);
   if (!clean) return null;
-  const doc = await readMcpConfigDoc(clean, 'supabase').catch(() => null);
+  // R2-P3-S21-L3: strict read — a malformed/unreadable doc is a
+  // fail-closed sentinel (disabled, no env fall-through), never
+  // "absent" (which resolved env credentials + env write flags).
+  let doc;
+  try {
+    doc = await readMcpConfigDocStrict(clean, 'supabase');
+  } catch {
+    return { enabled: false, readOnly: true, configError: true, source: 'none' };
+  }
   if (!doc) return null;
   const checked = await readMcpCredentialsForSpawnChecked(clean, 'supabase')
-    .catch(() => ({ credentials: null, undecryptableFields: [] as string[] }));
+    .catch(() => ({ credentials: null, undecryptableFields: [] as string[], configError: true }));
+  if (checked.configError) return { enabled: false, readOnly: true, configError: true, source: 'none' };
   const creds = checked.credentials;
   const token = creds?.accessToken;
   const projectRef = creds?.projectRef;
@@ -427,6 +440,9 @@ export function supabaseMcpState(config: SupabaseMcpConfig | null): SupabaseMcpS
       reason:
         'Supabase MCP is not configured: no per-user Supabase credentials and no SUPABASE_ACCESS_TOKEN env var. Add a Supabase personal access token (Keys tab) or set SUPABASE_ACCESS_TOKEN on Render.',
     };
+  }
+  if (config.configError) {
+    return { status: 'not-configured', reason: 'Stored Supabase MCP config is malformed — re-save it in Keys → MCP Servers. The server stays off (no env fall-through) until then.' };
   }
   if (!config.enabled) {
     return { status: 'disabled', reason: 'Supabase MCP is disabled for this user.' };
