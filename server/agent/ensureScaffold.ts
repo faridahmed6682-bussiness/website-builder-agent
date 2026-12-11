@@ -77,6 +77,10 @@ export interface EnsureScaffoldResult {
    * backed aside (e.g. `package.json.corrupt`) so the template could
    * be written; absent when nothing was corrupt. */
   corruptPackageJsonBackedUp?: string;
+  /** R2-P2-S13-M4: template files NOT written because their target
+   * canonicalizes outside the session (symlinked src/ or a broken
+   * symlink target) — skipped and reported, never written through. */
+  refusedOutside?: string[];
 }
 
 export interface EnsureScaffoldOptions {
@@ -88,12 +92,15 @@ export interface EnsureScaffoldOptions {
   templateDir?: string;
 }
 
-/** The scaffold bundle, in creation order (`package.json` first — it is the gate).
+/** The scaffold bundle (`package.json` is the gate, but M5 writes it LAST — see ensureScaffold).
  * Template tsconfig note: `noUnusedLocals` / `noUnusedParameters` are
  * deliberately false (unlike the stock Vite template) — coder-written
  * code often leaves an unused import behind, and the scaffold must not
  * be the thing that fails the build; compile_applet is the type gate. */
-const TEMPLATE_FILES = ['package.json', 'vite.config.ts', 'tsconfig.json', 'index.html', 'src/main.tsx', 'src/App.tsx', 'src/index.css'] as const;
+// L14: src/vite-env.d.ts ships too — without the vite/client ambient
+// types, asset imports and import.meta.env fail the template's own
+// `tsc --noEmit` build half.
+const TEMPLATE_FILES = ['package.json', 'vite.config.ts', 'tsconfig.json', 'index.html', 'src/main.tsx', 'src/App.tsx', 'src/index.css', 'src/vite-env.d.ts'] as const;
 
 const TEMPLATE_DIR = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -117,6 +124,18 @@ export function sessionDirFor(sessionId: string | undefined): string | null {
 async function pathExists(abs: string): Promise<boolean> {
   try {
     await fs.stat(abs);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** R2-P2-S13-M4: existence via lstat — a broken symlink EXISTS as a
+ * foreign entry even though stat() follows it to ENOENT. Template
+ * targets and backup names must use this, never pathExists. */
+async function lstatExists(abs: string): Promise<boolean> {
+  try {
+    await fs.lstat(abs);
     return true;
   } catch {
     return false;
@@ -161,14 +180,20 @@ async function hasTsxFile(dir: string, budget = 200): Promise<boolean> {
         } catch {
           continue; // broken link — nothing to count or traverse
         }
-        if (st.isFile() && e.name.endsWith('.tsx')) return true;
+        if (st.isFile() && e.name.toLowerCase().endsWith('.tsx')) return true;
         if (st.isDirectory()) {
           if (e.name === 'node_modules' || e.name === '.git' || e.name === 'dist') continue;
+          // R2-P2-S13-L13: a differently-named symlink alias to
+          // node_modules/.git/dist inside the session is not traversed.
+          const canonAbs = canonicalizePath(abs);
+          const canonBase = path.basename(canonAbs);
+          if (canonBase === 'node_modules' || canonBase === '.git' || canonBase === 'dist') continue;
+          if (canonAbs === path.join(canonicalizePath(dir), 'node_modules')) continue;
           if (await walk(abs)) return true;
         }
         continue;
       }
-      if (e.isFile() && e.name.endsWith('.tsx')) return true;
+      if (e.isFile() && e.name.toLowerCase().endsWith('.tsx')) return true;
       if (e.isDirectory()) {
         if (e.name === 'node_modules' || e.name === '.git' || e.name === 'dist') continue;
         if (await walk(path.join(d, e.name))) return true;
@@ -222,7 +247,7 @@ async function backAsideCorruptPackageJson(sessionDir: string): Promise<string |
   if (!(await pathExists(pkgPath))) return null;
   if ((await readJsonObject(pkgPath)) !== null) return null;
   let backup = path.join(sessionDir, 'package.json.corrupt');
-  for (let n = 1; await pathExists(backup); n++) {
+  for (let n = 1; await lstatExists(backup); n++) {
     backup = path.join(sessionDir, `package.json.corrupt.${String(n)}`);
   }
   await fs.rename(pkgPath, backup);
@@ -273,7 +298,7 @@ function hasAnyScript(pkg: Record<string, unknown>): boolean {
 }
 
 /** Scaffold config files whose presence proves the session already owns its own scaffold story. */
-const SCAFFOLD_CONFIG_FILES = ['vite.config.ts', 'vite.config.js', 'vite.config.mjs', 'tsconfig.json'] as const;
+const SCAFFOLD_CONFIG_FILES = ['vite.config.ts', 'vite.config.js', 'vite.config.mjs', 'vite.config.mts', 'vite.config.cts', 'vite.config.cjs', 'tsconfig.json'] as const;
 
 async function hasScaffoldConfigFile(sessionDir: string): Promise<boolean> {
   for (const name of SCAFFOLD_CONFIG_FILES) {
@@ -443,6 +468,28 @@ export function mergeTemplatePackageJson(
 }
 
 /**
+ * R2-P2-S13-M5: recognisably the template/merged package.json this
+ * module itself wrote (name = session, private, 0.0.0, type module,
+ * the template build script, vite+typescript devDeps, react deps).
+ * A session carrying one but missing template files is a
+ * half-finished scaffold (an older run failed after writing
+ * package.json) — ensureScaffold completes the missing files instead
+ * of no-oping forever. A hand-written package.json that merely has
+ * deps/scripts does not match and keeps its own scaffold story.
+ */
+function isTemplateLikePackageJson(pkg: Record<string, unknown>, sessionId: string): boolean {
+  if (pkg.name !== sessionId || pkg.private !== true || pkg.version !== '0.0.0') return false;
+  if (pkg.type !== 'module') return false;
+  const scripts = isRecord(pkg.scripts) ? pkg.scripts : null;
+  if (!scripts || scripts.build !== 'tsc --noEmit && vite build') return false;
+  const deps = isRecord(pkg.dependencies) ? pkg.dependencies : null;
+  const devDeps = isRecord(pkg.devDependencies) ? pkg.devDependencies : null;
+  if (!deps || !('react' in deps) || !('react-dom' in deps)) return false;
+  if (!devDeps || !('vite' in devDeps) || !('typescript' in devDeps)) return false;
+  return true;
+}
+
+/**
  * Template-or-nothing scaffold step (orchestrator path). No-op for a
  * non-React plan and for a session that already has a real
  * `package.json`; never overwrites an existing file. Gap A: also a no-op for a
@@ -475,10 +522,15 @@ export async function ensureScaffold(opts: EnsureScaffoldOptions): Promise<Ensur
       (await isScriptOnlyStub(sessionDir, existingPkg, sessionId)));
   const isGrownStub =
     existingPkg !== null && !isStub && (await isInstallGrownStub(sessionDir, existingPkg, sessionId));
-  if (existingPkg !== null && !isStub && !isGrownStub) {
+  // M5: a template-like package.json with missing template files is
+  // a half-scaffold — fall through and complete it (missing files
+  // only, package.json itself is skipped as existing below).
+  const isTemplateLike =
+    existingPkg !== null && !isStub && !isGrownStub && isTemplateLikePackageJson(existingPkg, sessionId);
+  if (existingPkg !== null && !isStub && !isGrownStub && !isTemplateLike) {
     const skippedExisting: string[] = [];
     for (const rel of TEMPLATE_FILES) {
-      if (await pathExists(path.join(sessionDir, rel))) skippedExisting.push(rel);
+      if (await lstatExists(path.join(sessionDir, rel))) skippedExisting.push(rel);
     }
     return { isReact: true, created: [], skippedExisting };
   }
@@ -528,40 +580,90 @@ export async function ensureScaffold(opts: EnsureScaffoldOptions): Promise<Ensur
           (await fs.readFile(path.join(templateDir, 'package.json'), 'utf-8')).replaceAll('"__SESSION_ID__"', () => JSON.stringify(sessionId)),
         ) as Record<string, unknown>)
       : null;
-  for (const rel of TEMPLATE_FILES) {
+  const refusedOutside: string[] = [];
+  // R2-P2-S13-M5: package.json is written LAST. It used to be first
+  // (it is the gate), so a failure on a later template file left a
+  // real-looking package.json and every retry no-oped, permanently
+  // half-scaffolded. Now a mid-run failure leaves no (or a stub)
+  // package.json and the retry completes the missing files.
+  const writeOrder = [...TEMPLATE_FILES.filter((rel) => rel !== 'package.json'), 'package.json'] as const;
+  for (const rel of writeOrder) {
     const target = path.join(sessionDir, rel);
-    if (rel === 'package.json' && (isStub || isGrownStub) && templatePkg) {
-      const merged = mergeTemplatePackageJson(existingPkg as Record<string, unknown>, templatePkg);
+    const isMerge = rel === 'package.json' && (isStub || isGrownStub) && templatePkg !== null;
+    // R2-P2-S13-M4: confinement + foreign-entry discipline. An
+    // existing entry (lstat — including a broken symlink) is never
+    // overwritten or written through; a target canonicalizing
+    // outside the session (symlinked src/, broken-link target) is
+    // refused and reported instead of redirecting the write.
+    if (!isMerge && (await lstatExists(target))) {
+      // An existing entry that resolves outside is refused, not
+      // merely skipped — the report must name the confinement hit.
+      if (!canonicalInside(sessionDir, target)) refusedOutside.push(rel);
+      else skippedExisting.push(rel);
+      continue;
+    }
+    if (isMerge) {
+      const lst = await fs.lstat(target).catch(() => null);
+      if (lst?.isSymbolicLink()) {
+        refusedOutside.push(rel);
+        continue;
+      }
+    }
+    if (!canonicalInside(sessionDir, target)) {
+      refusedOutside.push(rel);
+      continue;
+    }
+    let content: string;
+    if (isMerge) {
+      const merged = mergeTemplatePackageJson(existingPkg as Record<string, unknown>, templatePkg as Record<string, unknown>);
+      content = `${JSON.stringify(merged, null, 2)}\n`;
+    } else {
+      content = await fs.readFile(path.join(templateDir, rel), 'utf-8');
+      // L4: splice the id in as a JSON string, not raw text — a session id
+      // containing `"`, `\` or a newline would otherwise produce invalid
+      // package.json and break the install the scaffold exists to protect.
+      // The placeholder sits INSIDE quotes in the template
+      // (`"name": "__SESSION_ID__"`), so the QUOTED placeholder is what
+      // gets replaced. The replacer function also keeps `$` sequences
+      // in the id literal.
+      if (rel === 'package.json') content = content.replaceAll('"__SESSION_ID__"', () => JSON.stringify(sessionId));
+    }
+    try {
       await fs.mkdir(path.dirname(target), { recursive: true });
-      await fs.writeFile(target, `${JSON.stringify(merged, null, 2)}\n`, 'utf-8');
-      created.push(rel);
+    } catch (err) {
+      // A broken-symlink ancestor inside the session makes mkdir fail
+      // with EEXIST/ENOTDIR — that is a foreign entry, refused like
+      // the outside case; any other mkdir failure is a real error
+      // and throws so the retry path (M5) can complete later.
+      let foreign = false;
+      let ancestor = path.resolve(path.dirname(target));
+      while (ancestor.startsWith(path.resolve(sessionDir)) && ancestor !== path.resolve(sessionDir)) {
+        const lst = await fs.lstat(ancestor).catch(() => null);
+        if (lst?.isSymbolicLink()) { foreign = true; break; }
+        ancestor = path.dirname(ancestor);
+      }
+      if (!foreign) throw err;
+      refusedOutside.push(rel);
       continue;
     }
-    if (await pathExists(target)) {
-      skippedExisting.push(rel);
+    if (!canonicalInside(sessionDir, target)) {
+      refusedOutside.push(rel);
       continue;
     }
-    let content = await fs.readFile(path.join(templateDir, rel), 'utf-8');
-    // L4: splice the id in as a JSON string, not raw text — a session id
-    // containing `"`, `\` or a newline would otherwise produce invalid
-    // package.json and break the install the scaffold exists to protect.
-    // The placeholder sits INSIDE quotes in the template
-    // (`"name": "__SESSION_ID__"`), so the QUOTED placeholder is what
-    // gets replaced — replacing the bare token with JSON.stringify's
-    // (already quoted) output would double the quotes and break the
-    // JSON just as surely. The replacer function also keeps `$`
-    // sequences in the id literal (a string replacement would treat
-    // `$&` / `$'` specially).
-    if (rel === 'package.json') content = content.replaceAll('"__SESSION_ID__"', () => JSON.stringify(sessionId));
-    await fs.mkdir(path.dirname(target), { recursive: true });
     await fs.writeFile(target, content, 'utf-8');
     created.push(rel);
   }
+  // Report in template order regardless of write order.
+  const byTemplateOrder = (a: string, b: string): number =>
+    TEMPLATE_FILES.indexOf(a as typeof TEMPLATE_FILES[number]) - TEMPLATE_FILES.indexOf(b as typeof TEMPLATE_FILES[number]);
+  created.sort(byTemplateOrder);
+  skippedExisting.sort(byTemplateOrder);
   return {
     isReact: true,
     created,
     skippedExisting,
     ...(corruptPackageJsonBackedUp ? { corruptPackageJsonBackedUp } : {}),
+    ...(refusedOutside.length ? { refusedOutside } : {}),
   };
 }
 
@@ -573,8 +675,12 @@ export function minimalPackageJson(sessionId: string): string {
 /** Write a minimal `package.json` if none exists. Returns true when it wrote one. */
 export async function ensureMinimalPackageJson(sessionDir: string, sessionId: string): Promise<boolean> {
   const target = path.join(sessionDir, 'package.json');
-  if (await pathExists(target)) return false;
+  // M4: a broken symlink named package.json is a foreign entry, not
+  // an absent file — never write through it to its outside target.
+  if (await lstatExists(target)) return false;
+  if (!canonicalInside(sessionDir, target)) return false;
   await fs.mkdir(sessionDir, { recursive: true });
+  if (!canonicalInside(sessionDir, target)) return false;
   await fs.writeFile(target, minimalPackageJson(sessionId), 'utf-8');
   return true;
 }
@@ -681,10 +787,19 @@ export async function verifyInstalledPackages(
 // ---------------------------------------------------------------------------
 const serialScaffoldPlans = new Map<string, string>();
 const MAX_SERIAL_PLANS = 50;
+/** R2-P2-S13-L12: stored plan text is bounded (head+tail kept so a
+ * React mention at either end survives). */
+const MAX_SERIAL_PLAN_CHARS = 32_768;
 
 export function noteSerialScaffoldPlan(sessionId: string, planText: string): void {
   if (!sessionId || !planText.trim()) return;
-  serialScaffoldPlans.set(sessionId, planText);
+  const bounded = planText.length > MAX_SERIAL_PLAN_CHARS
+    ? `${planText.slice(0, MAX_SERIAL_PLAN_CHARS / 2)}\n…[plan truncated]…\n${planText.slice(-MAX_SERIAL_PLAN_CHARS / 2)}`
+    : planText;
+  // L12: delete before set so re-noting refreshes eviction order
+  // (true LRU) — an active session's plan is never evicted first.
+  serialScaffoldPlans.delete(sessionId);
+  serialScaffoldPlans.set(sessionId, bounded);
   while (serialScaffoldPlans.size > MAX_SERIAL_PLANS) {
     const oldest = serialScaffoldPlans.keys().next().value;
     if (oldest === undefined) break;

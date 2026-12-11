@@ -29,7 +29,7 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { canonicalInside } from './pathSafety.ts';
+import { canonicalInside, canonicalizePath } from './pathSafety.ts';
 import type {
   ClassDeclaration,
   EnumDeclaration,
@@ -48,11 +48,14 @@ const execFilePromise = promisify(execFile);
 export const AST_GREP_BIN = 'ast-grep';
 
 const AST_GREP_TIMEOUT_MS = 30000;
+const MAX_PROGRAM_FILES = 2000;
 const TS_MORPH_TIMEOUT_NOTE = 'ts-morph loads a whole TS program; allow several seconds on first use.';
 
 function isPathInsideDir(dir: string, target: string): boolean {
   const rel = path.relative(path.resolve(dir), path.resolve(target));
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  // R2-P2-S13-L6: separator-aware — a child literally named '..foo'
+  // is INSIDE; only '..' itself or a '../' prefix escapes.
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
 }
 
 function errText(err: unknown): string {
@@ -113,6 +116,24 @@ export async function isAstGrepAvailable(): Promise<boolean> {
   return astGrepAvailableCache;
 }
 
+/** R2-P2-S13-L4: `--lang` values are allow-listed — an unvalidated
+ * value is at best a confusing binary error and at worst flag-shaped
+ * input reaching the CLI parser. */
+const AST_GREP_LANGS = new Set([
+  'ts', 'tsx', 'js', 'jsx', 'mts', 'cts', 'mjs', 'cjs',
+  'typescript', 'javascript', 'html', 'css', 'json', 'yaml', 'toml',
+  'python', 'go', 'rust', 'java', 'c', 'cpp', 'csharp', 'php', 'ruby',
+  'swift', 'kotlin', 'scala', 'bash', 'sh', 'markdown', 'md', 'xml',
+  'sql', 'lua', 'haskell', 'elixir', 'erlang', 'dart', 'vue', 'svelte',
+]);
+
+function astGrepLangRefusal(lang: string | undefined): string | null {
+  if (lang === undefined || lang === '') return null;
+  return AST_GREP_LANGS.has(lang.toLowerCase())
+    ? null
+    : `Unsupported ast-grep language "${lang}" — use one of ts, tsx, js, jsx, html, css (or omit Language to infer it).`;
+}
+
 function astGrepArgs(
   pattern: string,
   lang: string | undefined,
@@ -127,8 +148,12 @@ function astGrepArgs(
   } else {
     args.push('--json');
   }
-  if (lang) args.push('--lang', lang);
-  args.push(target);
+  if (lang) args.push('--lang', lang.toLowerCase());
+  // R2-P2-S13-L4: a bare positional target beginning with '-' (a
+  // directory literally named '-x') would be parsed as a flag
+  // ('--stdin' would hang to the timeout). Prefix relative targets
+  // with './' so they can never be flag-shaped.
+  args.push(target.startsWith('-') ? './' + target : target);
   return args;
 }
 
@@ -152,17 +177,24 @@ function parseAstGrepJson(stdout: string): { matches: AstGrepMatch[]; malformed:
   if (!Array.isArray(parsed)) return { matches: [], malformed: true };
   const out: AstGrepMatch[] = [];
   for (const raw of parsed as unknown[]) {
-    if (typeof raw !== 'object' || raw === null) continue;
+    // R2-P2-S13-L5: entry-level format drift is malformed too — a
+    // non-object entry, or one missing file/range/text, must not
+    // silently shrink the reported match count.
+    if (typeof raw !== 'object' || raw === null) return { matches: [], malformed: true };
     const item = raw as AstGrepJsonMatch;
-    const file = typeof item.file === 'string' ? item.file : '';
     const start = item.range?.start;
-    const line = typeof start?.line === 'number' ? start.line + 1 : 0;
-    const column = typeof start?.column === 'number' ? start.column + 1 : 0;
+    if (
+      typeof item.file !== 'string' || item.file === '' ||
+      typeof start?.line !== 'number' || typeof start?.column !== 'number' ||
+      typeof item.text !== 'string'
+    ) {
+      return { matches: [], malformed: true };
+    }
     out.push({
-      file,
-      line,
-      column,
-      text: typeof item.text === 'string' ? item.text : '',
+      file: item.file,
+      line: start.line + 1,
+      column: start.column + 1,
+      text: item.text,
       lineText: typeof item.lines === 'string' ? item.lines : '',
     });
   }
@@ -187,6 +219,10 @@ export async function runAstGrepSearch(opts: {
   const pattern = opts.pattern.trim();
   if (!pattern) {
     return { available: true, pattern: opts.pattern, count: 0, matches: [], skipped: true, reason: 'Pattern is required.' };
+  }
+  const langRefusal = astGrepLangRefusal(opts.lang);
+  if (langRefusal) {
+    return { available: true, pattern, count: 0, matches: [], skipped: true, reason: langRefusal };
   }
   const targetAbs = path.resolve(opts.cwd, opts.target);
   // M2: canonical, not lexical — a symlinked target escaping the root
@@ -229,6 +265,11 @@ export interface AstGrepRewriteResult {
   pattern: string;
   rewrite: string;
   applied: number;
+  /** R2-P2-S13-L5: false when ast-grep's stderr did not confirm an
+   * applied count — `applied` is then 0 (unknown, not asserted) and
+   * `changedFiles` is the pre-rewrite candidate list. */
+  appliedConfirmed?: boolean;
+  note?: string;
   changedFiles: string[];
 }
 
@@ -288,10 +329,24 @@ export async function runAstGrepRewrite(opts: {
     return { available: true, pattern, rewrite, applied: 0, changedFiles: [], skipped: true, reason: `ast-grep rewrite failed: ${capText(errText(err), 300)}` };
   }
   // ast-grep reports "Applied N changes" on stderr.
+  // R2-P2-S13-L5: when stderr does not confirm a count, do NOT assert
+  // the pre-rewrite match count as applied (files may have changed
+  // between search and rewrite) — report applied as unknown (0 with
+  // appliedConfirmed:false) and name the candidate files as such.
   const appliedMatch = /Applied (\d+) change/i.exec(stderr);
-  const applied = appliedMatch ? Number(appliedMatch[1]) : before.count;
   const changedFiles = [...new Set(before.matches.map((m) => m.file))];
-  return { available: true, pattern, rewrite, applied, changedFiles };
+  if (!appliedMatch) {
+    return {
+      available: true,
+      pattern,
+      rewrite,
+      applied: 0,
+      appliedConfirmed: false,
+      note: `ast-grep did not confirm how many changes it applied; up to ${String(before.count)} match(es) in the listed file(s) may have changed — verify with ast_grep_search / view_file.`,
+      changedFiles,
+    };
+  }
+  return { available: true, pattern, rewrite, applied: Number(appliedMatch[1]), appliedConfirmed: true, changedFiles };
 }
 
 // ---------------------------------------------------------------------------
@@ -318,7 +373,21 @@ function loadTsMorph(): Promise<TsMorphModule | null> {
   return tsMorphPromise;
 }
 
-const VALID_IDENTIFIER = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+// R2-P2-S13-L7: unicode identifiers (café, Δx) are valid TypeScript;
+// reserved words are not valid binding names and are refused by name
+// below instead of producing invalid code or a generic failure.
+const VALID_IDENTIFIER = /^[$_\p{ID_Start}][$_\u200C\u200D\p{ID_Continue}]*$/u;
+const RESERVED_WORDS = new Set([
+  'break', 'case', 'catch', 'class', 'const', 'continue', 'debugger',
+  'default', 'delete', 'do', 'else', 'enum', 'export', 'extends',
+  'false', 'finally', 'for', 'function', 'if', 'import', 'in',
+  'instanceof', 'new', 'null', 'return', 'super', 'switch', 'this',
+  'throw', 'true', 'try', 'typeof', 'var', 'void', 'while', 'with',
+  'yield', 'let', 'static', 'await', 'implements', 'interface',
+  'package', 'private', 'protected', 'public', 'abstract', 'boolean',
+  'byte', 'char', 'double', 'final', 'float', 'goto', 'int', 'long',
+  'native', 'short', 'synchronized', 'transient', 'volatile',
+]);
 const TS_SOURCE_EXTS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mts', '.cts', '.mjs', '.cjs']);
 
 /** Nearest tsconfig.json walking up from `startDir` without leaving `rootDir`. */
@@ -328,8 +397,11 @@ async function findTsConfig(startDir: string, rootDir: string): Promise<string |
   while (isPathInsideDir(root, dir)) {
     const candidate = path.join(dir, 'tsconfig.json');
     try {
-      await fs.access(candidate);
-      return candidate;
+      // R2-P2-S13-L6: a DIRECTORY named tsconfig.json is not a config
+      // (fs.access accepted it and Project construction threw), and a
+      // tsconfig symlinked outside the root is not this project's.
+      const st = await fs.stat(candidate);
+      if (st.isFile() && canonicalInside(rootDir, candidate)) return candidate;
     } catch {
       // Not here — keep walking up.
     }
@@ -412,7 +484,58 @@ async function loadProject(
     },
     skipAddingFilesFromTsConfig: true,
   });
-  project.addSourceFilesAtPaths(`${scopeDir}/**/*.{ts,tsx,js,jsx,mts,cts,mjs,cjs}`);
+  // R2-P2-S13-M6/L6: collect source files with a bounded walk
+  // instead of a glob — node_modules/dist/.git are never entered (a
+  // session with deps installed and no tsconfig used to load every
+  // dependency file, then snapshotContents copied them all: a
+  // hang/OOM risk on the 512 MB host), glob metacharacters in the
+  // scope dir name cannot break or widen the set, and the file cap
+  // is enforced BEFORE anything is loaded into the program.
+  const collected: string[] = [];
+  const seenDirs = new Set<string>();
+  const walk = async (dir: string): Promise<void> => {
+    const canon = canonicalizePath(dir);
+    if (seenDirs.has(canon)) return;
+    seenDirs.add(canon);
+    let entries: import('fs').Dirent[];
+    try {
+      entries = await fs.readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      if (e.name.startsWith('.')) continue; // .git and dotfiles (glob parity)
+      const abs = path.join(dir, e.name);
+      let isDir = e.isDirectory();
+      let isFile = e.isFile();
+      if (e.isSymbolicLink()) {
+        try {
+          const st = await fs.stat(abs);
+          isDir = st.isDirectory();
+          isFile = st.isFile();
+        } catch {
+          continue; // broken link — nothing to load
+        }
+      }
+      if (isDir) {
+        if (e.name === 'node_modules' || e.name === 'dist') continue;
+        // A differently-named symlink alias to node_modules/dist is
+        // not entered either (canonical basename check).
+        const canonBase = path.basename(canonicalizePath(abs));
+        if (canonBase === 'node_modules' || canonBase === 'dist') continue;
+        await walk(abs);
+      } else if (isFile && TS_SOURCE_EXTS.has(path.extname(e.name).toLowerCase())) {
+        collected.push(abs);
+        if (collected.length > MAX_PROGRAM_FILES) {
+          throw new Error(
+            `the scoped program has more than ${String(MAX_PROGRAM_FILES)} source files — refusing to load it for a rename/move on this host; narrow the scope with a tsconfig.json in the package.`,
+          );
+        }
+      }
+    }
+  };
+  await walk(scopeDir);
+  for (const f of collected) project.addSourceFileAtPath(f);
   // Same guard as the tsconfig branch: a symlinked file inside the
   // scope pointing outside must not be written by project.save().
   assertProgramInsideRoot(project, rootDir);
@@ -503,6 +626,9 @@ export async function renameSymbol(opts: {
   if (!VALID_IDENTIFIER.test(newName)) {
     return { success: false, error: `NewName "${newName}" is not a valid TypeScript identifier.` };
   }
+  if (RESERVED_WORDS.has(newName)) {
+    return { success: false, error: `NewName "${newName}" is a reserved word and cannot be used as an identifier.` };
+  }
   if (symbol === newName) {
     return { success: false, error: 'Symbol and NewName are identical — nothing to rename.' };
   }
@@ -587,7 +713,9 @@ export async function moveTsFile(opts: {
     return { success: false, error: 'move_file works on TypeScript/JavaScript source files — use the `move` tool for other files or directories.' };
   }
   try {
-    await fs.access(toAbs);
+    // lstat, not access: a broken symlink at the destination is an
+    // existing foreign entry, not a free name (H1).
+    await fs.lstat(toAbs);
     return { success: false, error: `Destination ${opts.to} already exists — pick a different name or delete it first.` };
   } catch {
     // Destination free — proceed.

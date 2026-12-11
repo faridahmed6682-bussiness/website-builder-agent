@@ -874,6 +874,8 @@ async function addProjectDirToZip(
   zipPrefix: string,
   skipped: string[],
 ): Promise<void> {
+  // R2-P2-S13-L11: directory entry so empty dirs survive a restore.
+  await zip.addDirectory(zipPrefix);
   let entries: import('fs').Dirent[];
   try {
     entries = await fs.readdir(dir, { withFileTypes: true });
@@ -895,7 +897,13 @@ async function addProjectDirToZip(
       await addProjectDirToZip(zip, fp, zp, skipped);
     } else if (e.isFile()) {
       const res = await zip.addFile(zp, fp);
-      if (res === 'skipped-too-large' || res === 'skipped-too-many' || res === 'skipped-archive-full') skipped.push(zp);
+      // L11: every skip is listed, including skipped-missing (which
+      // covers the deliberate symlink skip in addFile).
+      if (res !== 'added') skipped.push(zp);
+    } else {
+      // L11: symlinks/fifos/sockets are listed by name only — never
+      // followed, never silently dropped.
+      skipped.push(`${zp} (symlink or special file — not included)`);
     }
   }
 }
@@ -920,7 +928,11 @@ async function addVersionsDirToZip(
     return; // no checkpoints for this session
   }
   for (const v of versionIds) {
-    if (!v.isDirectory()) continue;
+    if (!v.isDirectory()) {
+      skipped.push(`versions/${sessionId}/${v.name} (symlink or special file — not included)`);
+      continue;
+    }
+    await zip.addDirectory(`versions/${sessionId}/${v.name}`);
     const versionDir = path.join(dir, v.name);
     let entries: import('fs').Dirent[];
     try {
@@ -938,7 +950,9 @@ async function addVersionsDirToZip(
         await addVersionFilesToZip(zip, path.join(versionDir, e.name), zp, skipped);
       } else if (e.isFile()) {
         const res = await zip.addFile(zp, path.join(versionDir, e.name));
-        if (res === 'skipped-too-large' || res === 'skipped-too-many' || res === 'skipped-archive-full') skipped.push(zp);
+        if (res !== 'added') skipped.push(zp);
+      } else {
+        skipped.push(`${zp} (symlink or special file — not included)`);
       }
     }
   }
@@ -950,6 +964,7 @@ async function addVersionFilesToZip(
   zipPrefix: string,
   skipped: string[],
 ): Promise<void> {
+  await zip.addDirectory(zipPrefix);
   let entries: import('fs').Dirent[];
   try {
     entries = await fs.readdir(dir, { withFileTypes: true });
@@ -967,7 +982,9 @@ async function addVersionFilesToZip(
       await addVersionFilesToZip(zip, fp, zp, skipped);
     } else if (e.isFile()) {
       const res = await zip.addFile(zp, fp);
-      if (res === 'skipped-too-large' || res === 'skipped-too-many' || res === 'skipped-archive-full') skipped.push(zp);
+      if (res !== 'added') skipped.push(zp);
+    } else {
+      skipped.push(`${zp} (symlink or special file — not included)`);
     }
   }
 }
@@ -1053,7 +1070,7 @@ export async function streamBackup(out: NodeJS.WritableStream, ownerKey?: string
       if (!preferredFiles.has(f)) continue;
       if (ownedFiles && !ownedFiles.has(f)) continue;
       const res = await zip.addFile(`chats/${f}`, path.join(CHATS_DIR, f));
-      if (res === 'skipped-too-large' || res === 'skipped-too-many' || res === 'skipped-archive-full') skipped.push(`chats/${f}`);
+      if (res !== 'added') skipped.push(`chats/${f}`);
     }
   } catch { /* no chats yet */ }
   const projects = await listProjects(ownerKey);
@@ -1072,7 +1089,7 @@ export async function streamBackup(out: NodeJS.WritableStream, ownerKey?: string
         '_skipped-large-files.txt',
         Buffer.from(
           StreamingZipWriter.skippedListText(
-            `These files were over the ${String(ZIP_ENTRY_MAX_BYTES / 1024 / 1024)} MB per-file limit, past the ${String(ZIP_MAX_ENTRIES)}-entry archive cap, or left out because the archive hit the 4 GiB ZIP32 limit, and were left out of this backup:`,
+            `These files were over the ${String(ZIP_ENTRY_MAX_BYTES / 1024 / 1024)} MB per-file limit, past the ${String(ZIP_MAX_ENTRIES)}-entry archive cap, left out because the archive hit the 4 GiB ZIP32 limit, or are symlinks/special files that are never followed, and were left out of this backup:`,
             skipped,
           ),
           'utf-8',

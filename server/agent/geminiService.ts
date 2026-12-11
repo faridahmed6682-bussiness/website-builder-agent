@@ -721,7 +721,7 @@ const renameSymbolTool: FunctionDeclaration = {
   parameters: {
     type: Type.OBJECT,
     properties: {
-      File: { type: Type.STRING, description: "File containing the symbol's declaration, relative to workspace root (e.g. 'projects/<session>/src/a.ts')." },
+      File: { type: Type.STRING, description: "File containing the symbol's declaration — session-relative (e.g. 'src/a.ts'), workspace-relative ('projects/<session>/src/a.ts'), or a repo path for the owner." },
       Symbol: { type: Type.STRING, description: "Current name of the symbol (function, class, interface, type alias, enum, or variable)." },
       NewName: { type: Type.STRING, description: "New name — a valid TypeScript identifier." },
     },
@@ -735,8 +735,8 @@ const moveFileTool: FunctionDeclaration = {
   parameters: {
     type: Type.OBJECT,
     properties: {
-      SourcePath: { type: Type.STRING, description: "Source file path relative to workspace root." },
-      DestinationPath: { type: Type.STRING, description: "Destination file path relative to workspace root." },
+      SourcePath: { type: Type.STRING, description: "Source file path — session-relative (e.g. 'src/a.ts') or workspace-relative." },
+      DestinationPath: { type: Type.STRING, description: "Destination file path — session-relative (e.g. 'src/b.ts') or workspace-relative." },
     },
     required: ["SourcePath", "DestinationPath"],
   },
@@ -3429,6 +3429,48 @@ function resolveSafePath(userPath: string, isWebsiteTarget: boolean = false, ses
   // path: a bare `package.json` is not a "system root file
   // projects/<session>/package.json", it is the requested target.
   return { abs, relative, requested: preRootRelative, isProtected, isSecret: isSecretRelativePath(relative) };
+}
+
+/** R2-P2-S13-M8: rename_symbol / move_file path resolution. These
+ * tools used to resolve WITHOUT the session id (so the natural
+ * session-relative spelling `src/App.tsx` every sibling tool accepts
+ * resolved against the repo root and was refused by the session
+ * rootDir), yet always passed the session dir as rootDir (so an
+ * owner naming a repo file was refused too). Now: resolve WITH the
+ * session re-root like the siblings; when the plain (un-re-rooted)
+ * spelling names an existing repo file outside projects/, the
+ * session copy does not exist, and the caller may write repo source
+ * (owner), the repo file is the target. rootDir follows where the
+ * resolved file actually lives. */
+function resolvePreciseEditPath(
+  arg: string,
+  execCtx?: ToolExecutionContext,
+  // 'source': an existing repo file may win by existence (rename /
+  // move source). 'dest': never by existence — a destination follows
+  // the source's world (preferRepo) or the session re-root, so a
+  // session move can never land in repo source by accident.
+  mode: 'source' | 'dest' = 'source',
+  preferRepo = false,
+): { safe: ReturnType<typeof resolveSafePath>; rootDir: string } {
+  const sessionSafe = resolveSafePath(arg, false, execCtx?.sessionId, execCtx);
+  const plainSafe = resolveSafePath(arg);
+  const plainIsRepo = !plainSafe.relative.startsWith('projects/') && plainSafe.relative !== 'projects';
+  const repoAllowed = plainIsRepo && !modelRepoSourceWriteDenied(plainSafe.relative, execCtx);
+  const exists = (abs: string): boolean => {
+    try {
+      return fsSync.statSync(abs).isFile();
+    } catch {
+      return false;
+    }
+  };
+  const useRepo = repoAllowed && plainSafe.relative !== sessionSafe.relative &&
+    (preferRepo || (mode === 'source' && exists(plainSafe.abs) && !exists(sessionSafe.abs)));
+  const safe = useRepo ? plainSafe : sessionSafe;
+  const sessionMatch = /^projects\/([^/]+)\//.exec(safe.relative.replace(/\\/g, '/'));
+  const rootDir = sessionMatch
+    ? path.join(process.cwd(), 'projects', sessionMatch[1] as string)
+    : process.cwd();
+  return { safe, rootDir };
 }
 
 /** Secret stores — never readable, writable, greppable or deletable by
@@ -7043,7 +7085,9 @@ export async function executeServerTool(
           if (rangeMatches > 1 && !toolArgs.AllowMultiple) {
             return { error: `Target content matches ${String(rangeMatches)} places in lines ${String(from)}–${String(to)} of /${relative}. Include more surrounding lines to make it unique, narrow StartLine/EndLine to the block you mean, or set AllowMultiple: true to replace all ${String(rangeMatches)}.` };
           }
-          const replaced = toolArgs.AllowMultiple ? slice.split(targetText).join(replacementText) : slice.replace(targetText, replacementText);
+          // R2-P2-S13-M1: replacer functions everywhere below — a string
+          // replacement interprets $&, $', $$ in the model's text.
+          const replaced = toolArgs.AllowMultiple ? slice.split(targetText).join(replacementText) : slice.replace(targetText, () => replacementText);
           lines.splice(from - 1, to - from + 1, ...replaced.split('\n'));
           content = lines.join('\n');
         } else {
@@ -7061,7 +7105,7 @@ export async function executeServerTool(
           if (toolArgs.AllowMultiple) {
             content = content.split(targetText).join(replacementText);
           } else {
-            content = content.replace(targetText, replacementText);
+            content = content.replace(targetText, () => replacementText);
           }
         }
 
@@ -7164,7 +7208,7 @@ export async function executeServerTool(
             if (countExactOccurrences(slice, chunkTarget) > 1) {
               return { error: `Chunk ${String(i + 1)} TargetContent matches ${String(countExactOccurrences(slice, chunkTarget))} places in lines ${String(from)}–${String(to)} of /${relative}. Include more surrounding lines to make it unique, or narrow StartLine/EndLine to the block you mean.` };
             }
-            const replaced = slice.replace(chunkTarget, chunkReplacement);
+            const replaced = slice.replace(chunkTarget, () => chunkReplacement);
             lines.splice(from - 1, to - from + 1, ...replaced.split('\n'));
             content = lines.join('\n');
           } else {
@@ -7174,7 +7218,7 @@ export async function executeServerTool(
             if (countExactOccurrences(content, chunkTarget) > 1) {
               return { error: `Chunk ${String(i + 1)} TargetContent matches ${String(countExactOccurrences(content, chunkTarget))} places in /${relative}. Include more surrounding lines to make it unique, or set StartLine/EndLine to the block you mean.` };
             }
-            content = content.replace(chunkTarget, chunkReplacement);
+            content = content.replace(chunkTarget, () => chunkReplacement);
           }
         }
 
@@ -7508,13 +7552,19 @@ export async function executeServerTool(
         if (!fileArg) return { error: 'File is required' };
         if (!symbol) return { error: 'Symbol is required' };
         if (!newName) return { error: 'NewName is required' };
-        const safeFile = resolveSafePath(fileArg);
+        // M8: session-relative spellings re-root like sibling tools;
+        // rootDir follows the resolved file (session or repo).
+        const { safe: safeFile, rootDir } = resolvePreciseEditPath(fileArg, execCtx);
         if (!isPathInside(process.cwd(), safeFile.abs)) return { error: 'Access denied — file is outside the working directory.' };
         if (safeFile.isSecret) return { error: 'Access denied — secret files cannot be renamed.' };
         if (safeFile.isProtected) return { error: `Protected file: cannot rename symbols in ${safeFile.relative}.` };
+        // No requested-spelling check here (unlike write/replace): the
+        // resolved path is what renameSymbol touches, it is confined
+        // to rootDir canonically, and a session-relative spelling
+        // must work for the session owner (M8a). A repo target is
+        // only ever resolved for a caller repoAllowed above.
         if (modelRepoSourceWriteDenied(safeFile.relative, execCtx)) return { error: 'Access denied — only the owner browser may rename symbols outside projects/.' };
         if (modelPathWriteDenied(safeFile.relative, execCtx)) return { error: 'Access denied — this project belongs to another browser.' };
-        const rootDir = (execCtx?.sessionId ? await sessionProjectDir(execCtx.sessionId) : null) ?? process.cwd();
         return await renameSymbol({ file: safeFile.abs, symbol, newName, rootDir });
       }
 
@@ -7523,8 +7573,11 @@ export async function executeServerTool(
         const destArg = (strField(toolArgs, 'DestinationPath') || '').trim();
         if (!srcArg) return { error: 'SourcePath is required' };
         if (!destArg) return { error: 'DestinationPath is required' };
-        const safeSrc = resolveSafePath(srcArg);
-        const safeDest = resolveSafePath(destArg);
+        // M8: same re-root/rootDir discipline as rename_symbol; the
+        // destination follows the source's world (a repo move's
+        // destination is a repo path, a session move's is session-relative).
+        const { safe: safeSrc, rootDir: srcRootDir } = resolvePreciseEditPath(srcArg, execCtx);
+        const { safe: safeDest, rootDir: destRootDir } = resolvePreciseEditPath(destArg, execCtx, 'dest', srcRootDir === process.cwd() && !safeSrc.relative.startsWith('projects/'));
         if (!isPathInside(process.cwd(), safeSrc.abs) || !isPathInside(process.cwd(), safeDest.abs)) return { error: 'Access denied — source and destination must stay inside the working directory.' };
         if (safeSrc.isSecret || safeDest.isSecret) return { error: 'Access denied — secret files cannot be moved.' };
         if (safeSrc.isProtected || safeDest.isProtected) return { error: `Protected file: cannot move ${safeSrc.isProtected ? safeSrc.relative : safeDest.relative}.` };
@@ -7534,7 +7587,9 @@ export async function executeServerTool(
         if (modelPathWriteDenied(safeSrc.relative, execCtx) || modelPathWriteDenied(safeDest.relative, execCtx)) {
           return { error: 'Access denied — this project belongs to another browser.' };
         }
-        const rootDir = (execCtx?.sessionId ? await sessionProjectDir(execCtx.sessionId) : null) ?? process.cwd();
+        // Cross-world moves (session -> repo or back) run under the
+        // workspace root; same-session moves stay confined to it.
+        const rootDir = srcRootDir === destRootDir ? srcRootDir : process.cwd();
         return await moveTsFile({ from: safeSrc.abs, to: safeDest.abs, rootDir });
       }
 

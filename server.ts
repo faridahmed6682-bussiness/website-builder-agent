@@ -3176,19 +3176,22 @@ export async function startServer() {
         const entries = await fs.readdir(dir, { withFileTypes: true });
         for (const entry of entries) {
           if (isSecretEntry(entry.name, entry.isDirectory(), isTopLevel)) continue;
+          const fullPath = path.join(dir, entry.name);
+          const relativePath = path.join(zipPath, entry.name);
           // R1 L3: never follow a symlink out of the workspace — a link
           // to data/ or outside would be zipped under an innocent name.
           // (addFile lstat-guards too, belt-and-braces.)
-          if (entry.isSymbolicLink()) continue;
-
-          const fullPath = path.join(dir, entry.name);
-          const relativePath = path.join(zipPath, entry.name);
-
+          // R2-P2-S13-L11: listed by name, not silently dropped.
+          if (entry.isSymbolicLink() || (!entry.isDirectory() && !entry.isFile())) {
+            skipped.push(`${relativePath} (symlink or special file — not included)`);
+            continue;
+          }
           if (entry.isDirectory()) {
+            await zip.addDirectory(relativePath);
             await addFilesToZip(fullPath, relativePath, false);
           } else {
             const result = await zip.addFile(relativePath, fullPath);
-            if (result === 'skipped-too-large' || result === 'skipped-too-many') skipped.push(relativePath);
+            if (result !== 'added') skipped.push(relativePath);
           }
         }
       };
@@ -3278,17 +3281,22 @@ export async function startServer() {
         const entries = await fs.readdir(dir, { withFileTypes: true });
         for (const entry of entries) {
           if (isSecretEntry(entry.name)) continue;
+          const fullPath = path.join(dir, entry.name);
+          const relativePath = path.join(zipPath, entry.name);
           // R1 L3: never follow a symlink out of the project — a link
           // to data/ or outside would be zipped under an innocent name.
           // (addFile lstat-guards too, belt-and-braces.)
-          if (entry.isSymbolicLink()) continue;
-          const fullPath = path.join(dir, entry.name);
-          const relativePath = path.join(zipPath, entry.name);
+          // R2-P2-S13-L11: listed by name, not silently dropped.
+          if (entry.isSymbolicLink() || (!entry.isDirectory() && !entry.isFile())) {
+            skipped.push(`${relativePath} (symlink or special file — not included)`);
+            continue;
+          }
           if (entry.isDirectory()) {
+            await zip.addDirectory(relativePath);
             await addFilesToZip(fullPath, relativePath);
           } else {
             const result = await zip.addFile(relativePath, fullPath);
-            if (result === 'skipped-too-large' || result === 'skipped-too-many') skipped.push(relativePath);
+            if (result !== 'added') skipped.push(relativePath);
           }
         }
       };

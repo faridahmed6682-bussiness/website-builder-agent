@@ -73,13 +73,15 @@
  * projectTypeCheck.ts); the builtins list mirrors its NODE_BUILTINS.
  */
 import fs from 'node:fs/promises';
+import { builtinModules } from 'node:module';
 import path from 'node:path';
 import { canonicalizePath, canonicalInside } from './pathSafety.ts';
 
 /** Packages the in-browser Sandpack runtime resolves itself — see header. */
 export const SANDPACK_IMPLICIT_PACKAGES = new Set(['react', 'react-dom']);
 
-const VITE_CONFIG_BASENAMES = new Set(['vite.config.ts', 'vite.config.js', 'vite.config.mjs']);
+// R2-P2-S13-L8: .mts/.cts/.cjs are valid Vite config spellings too.
+const VITE_CONFIG_BASENAMES = new Set(['vite.config.ts', 'vite.config.js', 'vite.config.mjs', 'vite.config.mts', 'vite.config.cts', 'vite.config.cjs']);
 
 const CODE_EXTENSIONS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.mts', '.cts']);
 const SKIP_DIRS = new Set(['node_modules', '.git', 'dist']);
@@ -96,11 +98,12 @@ const MAX_SCAN_FILES = 200;
 const MAX_HEAD_BYTES = 8192;
 
 /** Node builtins — a `from 'fs'` import is not an npm dependency. */
-const NODE_BUILTINS = new Set([
-  'assert', 'buffer', 'child_process', 'cluster', 'console', 'crypto', 'dgram',
-  'dns', 'events', 'fs', 'http', 'http2', 'https', 'module', 'net', 'os',
-  'path', 'perf_hooks', 'process', 'querystring', 'readline', 'stream',
-  'string_decoder', 'timers', 'tls', 'tty', 'url', 'util', 'v8', 'vm', 'worker_threads', 'zlib',
+// R2-P2-S13-L8: derived from module.builtinModules so the list can
+// never go stale again (async_hooks, diagnostics_channel, inspector,
+// repl, trace_events, wasi, … were missing and counted as npm
+// packages). Subpath builtins (fs/promises) contribute their root.
+const NODE_BUILTINS = new Set<string>([
+  ...builtinModules.map((m) => (m.startsWith('node:') ? m.slice(5) : m).split('/')[0] as string),
 ]);
 
 export type NpmSignalReason = 'package-json' | 'vite-config' | 'beyond-react-import' | 'none';
@@ -271,22 +274,31 @@ export function extractImportSpecifiers(code: string): string[] {
       let j = i;
       while (j < n && isIdChar(code[j] as string)) j++;
       const word = code.slice(i, j);
-      const prev = i > 0 ? (code[i - 1] as string) : '';
+      // R2-P2-S13-L8: the property-access guard uses the previous
+      // significant TOKEN, not the immediately preceding character —
+      // `obj . import('x')` and `a?.require('x')` (spacing / optional
+      // chaining) are property accesses, not keyword uses.
+      const afterDot = prevPunct === '.';
       i = j;
       prevWord = word;
       prevPunct = '';
-      if (prev === '.') continue; // `obj.import` / `obj.require` — not a keyword use
+      if (afterDot) continue; // `obj.import` / `obj . require` — not a keyword use
       if (word !== 'from' && word !== 'import' && word !== 'require') continue;
       skipWsAndComments();
       // dynamic-import / require call: keyword, then `(`.
+      let isCall = false;
       if ((word === 'import' || word === 'require') && code[i] === '(') {
+        isCall = true;
         i++;
         skipWsAndComments();
       }
       const q = code[i];
-      if (q === "'" || q === '"') {
+      // R2-P2-S13-L8: a template-literal specifier in a dynamic
+      // import / require call counts too (import(`axios`)) — unless
+      // it interpolates, in which case it is not a bare literal.
+      if (q === "'" || q === '"' || (q === '`' && isCall)) {
         const spec = readString();
-        if (spec !== null) specs.push(spec);
+        if (spec !== null && !spec.includes('${')) specs.push(spec);
         prevWord = '';
         prevPunct = 'STR';
       }
@@ -335,11 +347,58 @@ export function barePackageRoot(spec: string): string | null {
  * scoped package `@tanstack/react-query`. A missing/unparseable
  * tsconfig degrades to the conventional aliases only.
  */
+/** R2-P2-S13-L8: tsconfig.json is JSONC — comments and trailing
+ * commas are valid for tsc but made JSON.parse fail, so configured
+ * path aliases were missed. Strip both (string-aware) before parsing. */
+function stripJsonc(raw: string): string {
+  let out = '';
+  let i = 0;
+  const n = raw.length;
+  while (i < n) {
+    const c = raw[i] as string;
+    if (c === '"') {
+      // Copy the string literal verbatim (escapes included).
+      let j = i + 1;
+      while (j < n) {
+        if (raw[j] === '\\') j += 2;
+        else if (raw[j] === '"') { j++; break; }
+        else j++;
+      }
+      out += raw.slice(i, j);
+      i = j;
+      continue;
+    }
+    if (c === '/' && raw[i + 1] === '/') {
+      const nl = raw.indexOf('\n', i);
+      i = nl === -1 ? n : nl;
+      continue;
+    }
+    if (c === '/' && raw[i + 1] === '*') {
+      const end = raw.indexOf('*/', i + 2);
+      i = end === -1 ? n : end + 2;
+      continue;
+    }
+    if (c === ',') {
+      // Trailing comma: drop it when the next significant char is
+      // } or ] (string contents never reach here — copied above).
+      let j = i + 1;
+      while (j < n && /\s/.test(raw[j] as string)) j++;
+      if (raw[j] === '}' || raw[j] === ']') {
+        i++;
+        continue;
+      }
+    }
+    out += c;
+    i++;
+  }
+  return out;
+}
+
 export async function loadAliasPrefixes(sessionDir: string): Promise<string[]> {
   const prefixes = new Set<string>(['@/', '~/']);
   try {
     const raw = await fs.readFile(path.join(sessionDir, 'tsconfig.json'), 'utf-8');
-    const parsed: unknown = JSON.parse(raw);
+    const parsed: unknown = JSON.parse(stripJsonc(raw));
     const paths =
       parsed !== null && typeof parsed === 'object'
         ? (parsed as Record<string, unknown>).compilerOptions
@@ -421,8 +480,16 @@ async function listCodeFiles(dir: string, budget = MAX_SCAN_FILES): Promise<stri
         }
         if (st.isDirectory()) {
           if (SKIP_DIRS.has(e.name)) continue;
+          // R2-P2-S13-L13: a symlink with any other name pointing at
+          // node_modules/.git/dist (inside the session, so it passes
+          // the canonical check) must not be traversed — it fills
+          // the scan budget with dependency files. Compare the
+          // canonical path's segments relative to the session.
+          const canonAbs = canonicalizePath(abs);
+          if (SKIP_DIRS.has(path.basename(canonAbs))) continue;
+          if (canonAbs === path.join(canonicalizePath(dir), 'node_modules')) continue;
           await walk(abs);
-        } else if (st.isFile() && CODE_EXTENSIONS.has(path.extname(e.name))) {
+        } else if (st.isFile() && CODE_EXTENSIONS.has(path.extname(e.name).toLowerCase())) {
           out.push(abs);
         }
         continue;
@@ -430,7 +497,7 @@ async function listCodeFiles(dir: string, budget = MAX_SCAN_FILES): Promise<stri
       if (e.isDirectory()) {
         if (SKIP_DIRS.has(e.name)) continue;
         await walk(abs);
-      } else if (e.isFile() && CODE_EXTENSIONS.has(path.extname(e.name))) {
+      } else if (e.isFile() && CODE_EXTENSIONS.has(path.extname(e.name).toLowerCase())) {
         out.push(abs);
       }
     }
@@ -479,7 +546,17 @@ export async function npmProjectSignalExcludingPackageJson(sessionDir: string): 
   for (const f of files) {
     let head: string;
     try {
-      head = (await fs.readFile(f, 'utf-8')).slice(0, MAX_HEAD_BYTES);
+      // R2-P2-S13-M7: read at most MAX_HEAD_BYTES from disk — the old
+      // readFile buffered the whole file (tens of MB for a bundle)
+      // and sliced afterwards, so the documented bound was fiction.
+      const handle = await fs.open(f, 'r');
+      try {
+        const buf = Buffer.alloc(MAX_HEAD_BYTES);
+        const { bytesRead } = await handle.read(buf, 0, MAX_HEAD_BYTES, 0);
+        head = buf.subarray(0, bytesRead).toString('utf-8');
+      } finally {
+        await handle.close().catch(() => undefined);
+      }
     } catch {
       continue;
     }

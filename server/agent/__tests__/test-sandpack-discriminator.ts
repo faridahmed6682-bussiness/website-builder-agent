@@ -483,7 +483,7 @@ await check('ensureScaffold creates the full template bundle for a real-npm sess
   const dir = await makeSession('npm-scaffold', { 'src/App.tsx': NPM_FILES['src/App.tsx'] });
   const res = await ensureScaffold({ sessionDir: dir, sessionId: 'npm-scaffold', planText: REACT_PLAN });
   assert.equal(res.isReact, true);
-  assert.deepEqual([...res.created].sort(), ['index.html', 'package.json', 'src/index.css', 'src/main.tsx', 'tsconfig.json', 'vite.config.ts']);
+  assert.deepEqual([...res.created].sort(), ['index.html', 'package.json', 'src/index.css', 'src/main.tsx', 'src/vite-env.d.ts', 'tsconfig.json', 'vite.config.ts']);
 });
 await check('ensureScaffoldForInstall on a real-npm session returns template', async () => {
   const dir = await makeSession('npm-install-scaffold', NPM_FILES);

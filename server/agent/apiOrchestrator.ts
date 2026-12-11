@@ -3083,12 +3083,23 @@ export async function executeToolWithLiveEvents(
       // main agent not to rewrite them and the verify gates check them.
       // Fail-soft: a scaffold failure must never fail the turn.
       let scaffoldCreated: string[] = [];
+      let scaffoldCorruptNote = '';
       const scaffoldDir = sessionDirFor(execCtx.sessionId);
       if (scaffoldDir && execCtx.sessionId) {
         try {
           const scaffold = await ensureScaffold({ sessionDir: scaffoldDir, sessionId: execCtx.sessionId, planText });
           scaffoldCreated = scaffold.created;
           if (scaffoldCreated.length > 0) pb.writtenFiles.push(...scaffoldCreated);
+          // R2-P2-S13-L13: a corrupt package.json backed aside must be
+          // surfaced — its declared dependencies were set aside.
+          if (scaffold.corruptPackageJsonBackedUp) {
+            scaffoldCorruptNote = ` Note: the existing package.json was corrupt and was backed aside as ${scaffold.corruptPackageJsonBackedUp} before scaffolding — any dependencies it declared are in that backup, not in the new package.json.`;
+            sendEvent({ type: 'action', action: `⚠️ Corrupt package.json backed aside as ${scaffold.corruptPackageJsonBackedUp} — scaffold wrote a fresh one.` });
+          }
+          if (scaffold.refusedOutside?.length) {
+            scaffoldCorruptNote += ` Scaffold files refused (target resolves outside the session — symlinked path): ${scaffold.refusedOutside.join(', ')}.`;
+            sendEvent({ type: 'action', action: `⚠️ Scaffold refused symlinked-outside targets: ${scaffold.refusedOutside.join(', ')}` });
+          }
         } catch (scaffoldErr: unknown) {
           console.warn(`[omo] scaffold guarantee failed for ${execCtx.sessionId}: ${scaffoldErr instanceof Error ? scaffoldErr.message : String(scaffoldErr)}`);
         }
@@ -3119,7 +3130,7 @@ export async function executeToolWithLiveEvents(
         writtenFiles: pb.writtenFiles,
         failedFiles: pb.failedFiles,
         compileCheck: { ok: postCoderCompile.ok, brief: postCoderCompile.brief, timedOut: postCoderCompile.timedOut },
-        note: parallelBuildSummaryNote(pb, execCtx.sessionId, scaffoldCreated) + compileNote,
+        note: parallelBuildSummaryNote(pb, execCtx.sessionId, scaffoldCreated) + scaffoldCorruptNote + compileNote,
       };
       toolResult = {
         parallelBuild: summary,
@@ -5050,6 +5061,14 @@ export async function verifyBuiltSite(
                 filePath: `${sessionDirName}/${rel}`,
                 action: 'created',
               });
+            }
+            // R2-P2-S13-L13: surface the corrupt-package.json backup.
+            if (scaffoldRes.corruptPackageJsonBackedUp) {
+              sendEvent({ type: 'action', action: `⚠️ Corrupt package.json backed aside as ${scaffoldRes.corruptPackageJsonBackedUp} — scaffold wrote a fresh one; declared dependencies are in the backup.` });
+              sendEvent({ type: 'file_modified', filePath: `${sessionDirName}/${scaffoldRes.corruptPackageJsonBackedUp}`, action: 'created' });
+            }
+            if (scaffoldRes.refusedOutside?.length) {
+              sendEvent({ type: 'action', action: `⚠️ Scaffold refused symlinked-outside targets: ${scaffoldRes.refusedOutside.join(', ')}` });
             }
           }
         } catch (scaffoldErr: unknown) {
@@ -11831,6 +11850,15 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
       if (serialDir) {
         try {
           const serialScaffold = await ensureScaffold({ sessionDir: serialDir, sessionId, planText: serialPlan });
+          // R2-P2-S13-L13: surface the corrupt-package.json backup.
+          if (serialScaffold.corruptPackageJsonBackedUp) {
+            sendEvent({ type: 'action', action: `⚠️ Corrupt package.json backed aside as ${serialScaffold.corruptPackageJsonBackedUp} — scaffold wrote a fresh one; declared dependencies are in the backup.` });
+            turnCheckpoint.mutatedFiles = [...new Set([...turnCheckpoint.mutatedFiles, serialScaffold.corruptPackageJsonBackedUp])];
+            turnCheckpoint.didMutateFiles = true;
+          }
+          if (serialScaffold.refusedOutside?.length) {
+            sendEvent({ type: 'action', action: `⚠️ Scaffold refused symlinked-outside targets: ${serialScaffold.refusedOutside.join(', ')}` });
+          }
           if (serialScaffold.created.length > 0) {
             turnCheckpoint.mutatedFiles = [...new Set([...turnCheckpoint.mutatedFiles, ...serialScaffold.created])];
             turnCheckpoint.didMutateFiles = true;

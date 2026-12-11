@@ -85,7 +85,17 @@ interface CentralEntry {
   time: number;
   date: number;
   offset: number;
+  /** R2-P2-S13-L11: unix mode in the high 16 bits (exec bit survives). */
+  externalAttributes: number;
 }
+
+export type ZipAddFileResult =
+  | 'added'
+  | 'skipped-too-large'
+  | 'skipped-missing'
+  | 'skipped-too-many'
+  | 'skipped-archive-full'
+  | 'skipped-name-too-long';
 
 /** Writes a ZIP archive entry-by-entry to a Writable (an Express `res`
  * or a file stream). Callers write entries, then `finish()`; the caller
@@ -94,6 +104,11 @@ interface CentralEntry {
  * descriptors are needed. */
 export class StreamingZipWriter {
   private offset = 0;
+  /** R2-P2-S13-L9: projected central-directory size, reserved in
+   * every add so finish() can always complete an archive that
+   * accepted its entries (the old check let the archive fill to
+   * just under 4 GiB, then finish() threw mid-stream). */
+  private centralDirectoryBytes = 0;
   private central: CentralEntry[] = [];
   private finished = false;
   private readonly out: NodeJS.WritableStream;
@@ -172,7 +187,12 @@ export class StreamingZipWriter {
    * R4 F-07: a payload over ZIP_ENTRY_MAX_BYTES is rejected instead of
    * being buffered whole — every in-memory caller (memory.md ≤ 512 KB,
    * the bounded skipped list) is far under it. */
-  async addBuffer(name: string, data: Buffer, mtime: Date = new Date()): Promise<void> {
+  async addBuffer(
+    name: string,
+    data: Buffer,
+    mtime: Date = new Date(),
+    opts?: { mode?: number; isDirectory?: boolean },
+  ): Promise<void> {
     if (this.finished) throw new Error('StreamingZipWriter: cannot add after finish()');
     if (data.length > ZIP_ENTRY_MAX_BYTES) {
       throw new Error(`StreamingZipWriter: entry "${name}" is ${String(data.length)} bytes, over the ${String(ZIP_ENTRY_MAX_BYTES)}-byte per-entry cap`);
@@ -181,6 +201,11 @@ export class StreamingZipWriter {
       throw new Error(`StreamingZipWriter: archive already holds ${String(ZIP_MAX_ENTRIES)} entries (entry cap)`);
     }
     const nameBuf = Buffer.from(name, 'utf-8');
+    // R2-P2-S13-L10: ZIP32 name length is UInt16 — refuse BEFORE
+    // writing anything instead of a RangeError mid-stream.
+    if (nameBuf.length > 0xffff) {
+      throw new Error(`StreamingZipWriter: entry name is ${String(nameBuf.length)} bytes, over the 65535-byte ZIP32 name limit — refusing (name too long)`);
+    }
     const crc = zipCrc32(data);
     let method = 8;
     // Typed as Buffer (not the deflate return's NonSharedBuffer): the
@@ -195,7 +220,9 @@ export class StreamingZipWriter {
     // the 20k-entry × 5 MiB cap allows ~100 GiB in theory, so the
     // guard, not the caps, is what keeps the archive valid.
     const entryBytes = 30 + nameBuf.length + payload.length;
-    if (this.offset + entryBytes > 0xffffffff) {
+    // L9: reserve this entry's central-directory record + the EOCD.
+    const projectedCd = this.centralDirectoryBytes + 46 + nameBuf.length;
+    if (this.offset + entryBytes + projectedCd + 22 > 0xffffffff) {
       throw new Error(`StreamingZipWriter: archive would exceed the 4 GiB ZIP32 limit by adding "${name}" — refusing (ZIP64 is not supported)`);
     }
     const { time, date } = dosDateTime(mtime);
@@ -215,7 +242,30 @@ export class StreamingZipWriter {
     await this.write(header);
     await this.write(nameBuf);
     await this.write(payload);
-    this.central.push({ name: nameBuf, crc, compSize: payload.length, uncompSize: data.length, method, time, date, offset: localOffset });
+    // L11: preserve the unix mode (incl. executable bit); directory
+    // entries also carry the DOS directory bit. Default regular file.
+    const mode = opts?.mode ?? (opts?.isDirectory ? 0o40755 : 0o100644);
+    const externalAttributes = (((mode & 0xffff) << 16) | (opts?.isDirectory ? 0x10 : 0)) >>> 0;
+    this.central.push({ name: nameBuf, crc, compSize: payload.length, uncompSize: data.length, method, time, date, offset: localOffset, externalAttributes });
+    this.centralDirectoryBytes = projectedCd;
+  }
+
+  /** R2-P2-S13-L11: add a directory entry so empty directories are
+   * represented in the archive. Degrades to a skipped status past
+   * the caps (reserving the final slot for the skipped list). */
+  async addDirectory(name: string): Promise<'added' | 'skipped-too-many' | 'skipped-archive-full' | 'skipped-name-too-long'> {
+    if (this.central.length >= ZIP_MAX_ENTRIES - 1) return 'skipped-too-many';
+    const dirName = name.endsWith('/') ? name : `${name}/`;
+    if (Buffer.byteLength(dirName, 'utf-8') > 0xffff) return 'skipped-name-too-long';
+    try {
+      await this.addBuffer(dirName, Buffer.alloc(0), new Date(), { isDirectory: true });
+    } catch (err: unknown) {
+      if (err instanceof Error && err.message.includes('entry cap')) return 'skipped-too-many';
+      if (err instanceof Error && err.message.includes('4 GiB ZIP32 limit')) return 'skipped-archive-full';
+      if (err instanceof Error && err.message.includes('name too long')) return 'skipped-name-too-long';
+      throw err;
+    }
+    return 'added';
   }
 
   /** Add one file from disk. Files over ZIP_ENTRY_MAX_BYTES are skipped
@@ -231,10 +281,12 @@ export class StreamingZipWriter {
    * `notes.txt -> ../../data/router-keys.json` link would have leaked
    * the key store). Symlinks are skipped like missing files; the
    * download walkers also skip them before calling here. */
-  async addFile(name: string, filePath: string): Promise<'added' | 'skipped-too-large' | 'skipped-missing' | 'skipped-too-many' | 'skipped-archive-full'> {
+  async addFile(name: string, filePath: string): Promise<ZipAddFileResult> {
     // Reserve the final slot for the caller's `_skipped-large-files.txt`
     // entry, so the list of what was left out can always be added.
     if (this.central.length >= ZIP_MAX_ENTRIES - 1) return 'skipped-too-many';
+    // L10: over-long entry names degrade to a status, never a throw.
+    if (Buffer.byteLength(name, 'utf-8') > 0xffff) return 'skipped-name-too-long';
     let st: import('fs').Stats;
     try {
       st = await fs.lstat(filePath);
@@ -263,7 +315,18 @@ export class StreamingZipWriter {
       const fst = await handle.stat();
       if (!fst.isFile() || fst.dev !== st.dev || fst.ino !== st.ino) return 'skipped-missing';
       if (fst.size > ZIP_ENTRY_MAX_BYTES) return 'skipped-too-large';
-      data = await handle.readFile();
+      // R2-P2-S13-L10: bounded read — at most cap+1 bytes however
+      // much the file grows after fstat (the old readFile buffered
+      // the grown file whole before the size check ran).
+      const buf = Buffer.alloc(ZIP_ENTRY_MAX_BYTES + 1);
+      let total = 0;
+      while (total <= ZIP_ENTRY_MAX_BYTES) {
+        const { bytesRead } = await handle.read(buf, total, buf.length - total, total);
+        if (bytesRead === 0) break;
+        total += bytesRead;
+      }
+      if (total > ZIP_ENTRY_MAX_BYTES) return 'skipped-too-large';
+      data = buf.subarray(0, total);
     } catch {
       return 'skipped-missing';
     } finally {
@@ -271,7 +334,7 @@ export class StreamingZipWriter {
     }
     if (data.length > ZIP_ENTRY_MAX_BYTES) return 'skipped-too-large';
     try {
-      await this.addBuffer(name, data, st.mtime);
+      await this.addBuffer(name, data, st.mtime, { mode: st.mode });
     } catch (err: unknown) {
       // The entry-count cap can be hit between this method's own
       // check and the add (a concurrent add during the read above).
@@ -280,6 +343,7 @@ export class StreamingZipWriter {
       // the archive finishes valid and the file is listed as skipped
       // by the caller, instead of dying mid-stream with a truncated ZIP.
       if (err instanceof Error && err.message.includes('4 GiB ZIP32 limit')) return 'skipped-archive-full';
+      if (err instanceof Error && err.message.includes('name too long')) return 'skipped-name-too-long';
       throw err;
     }
     return 'added';
@@ -302,7 +366,7 @@ export class StreamingZipWriter {
     for (const e of this.central) {
       const h = Buffer.alloc(46);
       h.writeUInt32LE(0x02014b50, 0); // central directory signature
-      h.writeUInt16LE(20, 4); // version made by
+      h.writeUInt16LE((3 << 8) | 20, 4); // version made by: unix + 2.0 (mode in external attrs)
       h.writeUInt16LE(20, 6); // version needed to extract
       h.writeUInt16LE(0x0800, 8); // flags: UTF-8 filenames
       h.writeUInt16LE(e.method, 10);
@@ -316,7 +380,7 @@ export class StreamingZipWriter {
       h.writeUInt16LE(0, 32); // comment length
       h.writeUInt16LE(0, 34); // disk number
       h.writeUInt16LE(0, 36); // internal attributes
-      h.writeUInt32LE(0, 38); // external attributes
+      h.writeUInt32LE(e.externalAttributes, 38); // external attributes (unix mode << 16)
       h.writeUInt32LE(e.offset, 42); // local header offset
       await this.write(h);
       await this.write(e.name);

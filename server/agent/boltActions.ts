@@ -469,17 +469,23 @@ export class BoltActionRunner {
     if (!canonicalInside(preRoot, preParent)) {
       throw new Error(`Refused file path (parent resolves outside the project dir): ${action.filePath}`);
     }
+    // R2-P2-S13-H1 / R2-P2-S20-M1: the FINAL component gets the same
+    // canonical check BEFORE mkdir/write — a dangling symlink as the
+    // target file used to pass (realpath ENOENT was read as "missing
+    // file inside the project") and writeFile then created the
+    // outside target. canonicalizePath now resolves a broken link
+    // through its target, so this refuses it.
+    if (!canonicalInside(preRoot, abs)) {
+      throw new Error(`Refused file path (resolves outside the project dir): ${action.filePath}`);
+    }
     await fs.mkdir(path.dirname(abs), { recursive: true });
-    // L6 (audit slice 20): the lexical check above cannot see symlinks —
-    // a symlink inside the project pointing outside would be followed
-    // by writeFile. Resolve the real parent (and the real file, when it
-    // already exists) and re-check against the real project root.
-    const realRoot = await fs.realpath(root).catch(() => root);
-    const realParent = await fs.realpath(path.dirname(abs));
-    const realAbs = await fs
-      .realpath(abs)
-      .catch(() => path.join(realParent, path.basename(abs)));
-    if (realAbs !== realRoot && !realAbs.startsWith(realRoot + path.sep)) {
+    // L6 (audit slice 20): re-check after mkdir (the parent now
+    // exists) with the same canonical helper — never the old
+    // realpath-or-join-basename fallback, which equated a dangling
+    // link with a missing file.
+    const realRoot = canonicalizePath(root);
+    const realAbs = canonicalizePath(abs);
+    if (!canonicalInside(realRoot, realAbs)) {
       throw new Error(`Refused file path (resolves outside the project dir): ${action.filePath}`);
     }
     await fs.writeFile(abs, action.content || '', 'utf8');

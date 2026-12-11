@@ -87,7 +87,7 @@ try {
     assert.equal(res.isReact, true);
     // M1: the bundle now includes index.html (Vite entry point); the
     // fixture already has src/App.tsx, so it is skipped, not created.
-    assert.deepEqual([...res.created].sort(), ['index.html', 'package.json', 'src/index.css', 'src/main.tsx', 'tsconfig.json', 'vite.config.ts']);
+    assert.deepEqual([...res.created].sort(), ['index.html', 'package.json', 'src/index.css', 'src/main.tsx', 'src/vite-env.d.ts', 'tsconfig.json', 'vite.config.ts']); // + vite-env.d.ts (R2-P2-S13-L14)
     const pkg = readJson(path.join(dir, 'package.json'));
     assert.equal(pkg.name, 'react-missing');
     assert.equal(pkg.private, true);

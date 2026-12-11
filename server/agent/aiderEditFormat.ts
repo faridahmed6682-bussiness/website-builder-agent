@@ -99,27 +99,52 @@ export function parseAiderEdits(text: string, allowedFiles?: string[]): AiderEdi
     return allowed !== null && resolveAiderPath(line, allowed) !== null;
   };
 
-  // Fenced blocks: 3+ backticks, optional language tag, content, closing fence.
-  const fenceRe = /`{3,}[^\n]*\n([\s\S]*?)`{3,}/g;
-  let fm: RegExpExecArray | null;
-  while ((fm = fenceRe.exec(text))) {
-    const block = fm[1];
-    const fenceStart = fm.index;
-    const lines = block.split('\n');
-    // Drop the trailing empty segment produced by the newline before the
-    // closing fence (it is a terminator, not content).
-    if (lines.length && lines[lines.length - 1] === '') lines.pop();
+  // R2-P2-S13-M2: parse fences LINE-WISE. The old lazy regex stopped
+  // at the first run of 3+ backticks anywhere, so a markdown fence
+  // inside SEARCH/REPLACE content (editing a README / prompt string)
+  // truncated the block — and a longer outer fence did not help,
+  // because the closer needed neither the opening length nor its own
+  // line. Now the opening fence records its backtick count and the
+  // closing fence must be a line of at least that many backticks and
+  // nothing else, so ```` ```` ```` around ``` content parses whole.
+  const allLines = text.split('\n');
+  const FENCE_OPEN = /^\s{0,3}(`{3,})[^`]*$/;
+  const FENCE_CLOSE = /^\s{0,3}(`{3,})\s*$/;
+  let li = 0;
+  while (li < allLines.length) {
+    const open = FENCE_OPEN.exec(allLines[li] ?? '');
+    if (!open) {
+      li++;
+      continue;
+    }
+    const fenceLen = (open[1] ?? '').length;
+    const fenceStartLine = li;
+    li++;
+    const blockLines: string[] = [];
+    let closed = false;
+    while (li < allLines.length) {
+      const close = FENCE_CLOSE.exec(allLines[li] ?? '');
+      if (close && (close[1] ?? '').length >= fenceLen) {
+        closed = true;
+        li++;
+        break;
+      }
+      blockLines.push(allLines[li] ?? '');
+      li++;
+    }
+    if (!closed) break; // unterminated fence — never half-apply
+    const lines = blockLines;
 
     let file = '';
     let cursor = 0;
     // diff-fenced: path is the first line inside the fence.
-    if (lines.length && isPathLine(lines[0])) {
-      file = normFile(lines[0]);
+    if (lines.length && isPathLine(lines[0] ?? '')) {
+      file = normFile(lines[0] ?? '');
       cursor = 1;
     } else {
       // diff: path is the last path-like line before the fence.
-      const before = text.slice(0, fenceStart).split('\n').reverse();
-      for (const l of before) {
+      for (let b = fenceStartLine - 1; b >= 0; b--) {
+        const l = allLines[b] ?? '';
         if (l.trim() === '') continue;
         if (isPathLine(l)) file = normFile(l);
         break;
@@ -127,42 +152,79 @@ export function parseAiderEdits(text: string, allowedFiles?: string[]): AiderEdi
       if (!file) continue;
     }
 
-    // Find the three markers from the cursor onward.
-    let searchIdx = -1;
-    let dividerIdx = -1;
-    let replaceIdx = -1;
-    for (let i = cursor; i < lines.length; i++) {
-      if (searchIdx < 0 && SEARCH_MARK.test(lines[i])) { searchIdx = i; continue; }
-      if (searchIdx >= 0 && dividerIdx < 0 && DIVIDER_MARK.test(lines[i])) { dividerIdx = i; continue; }
-      if (dividerIdx >= 0 && REPLACE_MARK.test(lines[i])) { replaceIdx = i; break; }
+    // R2-P2-S13-L2: loop the marker scan — several SEARCH/REPLACE
+    // blocks for one file inside a single fence all parse (the old
+    // parser kept only the first and silently dropped the rest). A
+    // path line before a later block re-targets that block.
+    while (cursor < lines.length) {
+      while (cursor < lines.length && (lines[cursor] ?? '').trim() === '') cursor++;
+      if (cursor >= lines.length) break;
+      if (isPathLine(lines[cursor] ?? '')) {
+        // Only treat it as a path when a SEARCH marker follows it
+        // (otherwise it is stray prose between blocks).
+        let nxt = cursor + 1;
+        while (nxt < lines.length && (lines[nxt] ?? '').trim() === '') nxt++;
+        if (nxt < lines.length && SEARCH_MARK.test(lines[nxt] ?? '')) {
+          file = normFile(lines[cursor] ?? '');
+          cursor = nxt;
+        }
+      }
+      let searchIdx = -1;
+      let dividerIdx = -1;
+      let replaceIdx = -1;
+      for (let i = cursor; i < lines.length; i++) {
+        if (searchIdx < 0 && SEARCH_MARK.test(lines[i] ?? '')) { searchIdx = i; continue; }
+        if (searchIdx >= 0 && dividerIdx < 0 && DIVIDER_MARK.test(lines[i] ?? '')) { dividerIdx = i; continue; }
+        if (dividerIdx >= 0 && REPLACE_MARK.test(lines[i] ?? '')) { replaceIdx = i; break; }
+      }
+      if (searchIdx < 0 || dividerIdx < 0 || replaceIdx < 0) break;
+      // R2-P2-S13-L1: the marker lines delimit the segments exactly —
+      // no trailing-blank pop. A segment ending in a blank line keeps
+      // it ('keep' + blank line is 'keep\n\n'), and a segment that is
+      // exactly one blank line is '\n', NOT '' — '' is reserved for
+      // the empty-SEARCH create convention (no lines at all between
+      // the markers), so a blank-line edit can never be misread as a
+      // create. Joining lines with '\n' drops the final line's
+      // terminator; when that final line is blank, its terminator is
+      // content, so it is restored.
+      const seg = (arr: string[]): string => {
+        if (arr.length === 0) return '';
+        const joined = arr.join('\n');
+        return arr[arr.length - 1] === '' ? `${joined}\n` : joined;
+      };
+      const search = seg(lines.slice(searchIdx + 1, dividerIdx));
+      const replace = seg(lines.slice(dividerIdx + 1, replaceIdx));
+      let editFile = file;
+      // H15: route the path through the tolerant resolver — an exact-match
+      // filter dropped `./src/...`, wrong-case and backslash spellings.
+      if (allowed) {
+        const resolved = resolveAiderPath(editFile, allowed);
+        if (!resolved) {
+          cursor = replaceIdx + 1;
+          continue;
+        }
+        editFile = resolved;
+      }
+      out.push({ file: editFile, search, replace });
+      cursor = replaceIdx + 1;
     }
-    if (searchIdx < 0 || dividerIdx < 0 || replaceIdx < 0) continue;
-
-    const seg = (arr: string[]): string => {
-      if (arr.length && arr[arr.length - 1] === '') arr.pop();
-      return arr.join('\n');
-    };
-    const search = seg(lines.slice(searchIdx + 1, dividerIdx));
-    const replace = seg(lines.slice(dividerIdx + 1, replaceIdx));
-    // H15: route the path through the tolerant resolver — an exact-match
-    // filter dropped `./src/...`, wrong-case and backslash spellings.
-    if (allowed) {
-      const resolved = resolveAiderPath(file, allowed);
-      if (!resolved) continue;
-      file = resolved;
-    }
-    out.push({ file, search, replace });
   }
   return out;
 }
 
-/** Count non-overlapping occurrences of `needle` in `haystack` (exported: the live replace tools share the Aider exactly-once rule — see geminiService.ts). */
+/** Count occurrences of `needle` in `haystack`, INCLUDING overlapping
+ * ones (exported: the live replace tools share the Aider exactly-once
+ * rule — see geminiService.ts). R2-P2-S13-L3: an empty needle returns
+ * 0 (the old loop never advanced and hung forever), and overlapping
+ * matches count ('aa' in 'aaa' is 2) so the exactly-once guard
+ * refuses an ambiguous target instead of editing the first position. */
 export function countExactOccurrences(haystack: string, needle: string): number {
+  if (needle === '') return 0;
   let n = 0;
   let j = haystack.indexOf(needle, 0);
   while (j >= 0) {
     n++;
-    j = haystack.indexOf(needle, j + needle.length);
+    j = haystack.indexOf(needle, j + 1);
   }
   return n;
 }
@@ -176,8 +238,12 @@ export function countExactOccurrences(haystack: string, needle: string): number 
 export function applyAiderEdits(content: string, edits: AiderEdit[]): string {
   let out = content;
   for (const e of edits) {
-    if (e.search === '') {
-      // Aider convention: empty SEARCH creates the file.
+    if (e.search === '' || (e.search === '\n' && out === '')) {
+      // Aider convention: empty SEARCH creates the file. Coders also
+      // emit the create shape with one blank line between the markers
+      // (search '\n' after L1) — on an EMPTY base that is still a
+      // create; on a non-empty base '\n' is a literal blank-line
+      // search and goes through the exact-once path below.
       if (out !== '') throw new Error(`Aider edit to ${e.file}: empty SEARCH but the file already has content.`);
       out = e.replace;
       continue;

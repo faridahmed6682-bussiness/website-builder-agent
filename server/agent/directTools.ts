@@ -632,13 +632,15 @@ export async function applyDirectEdit(cmd: DirectCommand): Promise<string> {
   if (edit.op === 'set_title') {
     const m = /<title[^>]*>([\s\S]*?)<\/title\s*>/i.exec(content);
     if (m) {
-      const next = content.replace(m[0], `<title>${edit.newText}</title>`);
+      // R2-P2-S13-M1: replacer function — a string replacement would
+      // interpret $&, $', $$ in the title text.
+      const next = content.replace(m[0], () => `<title>${edit.newText}</title>`);
       await fs.writeFile(abs, next, 'utf-8');
       return `✅ Title changed to "${edit.newText}" in ${path.relative(process.cwd(), abs)} (was "${m[1]}"). No model call used.`;
     }
     const headM = /<head[^>]*>/i.exec(content);
     if (headM) {
-      const next = content.replace(headM[0], `${headM[0]}\n<title>${edit.newText}</title>`);
+      const next = content.replace(headM[0], () => `${headM[0]}\n<title>${edit.newText}</title>`);
       await fs.writeFile(abs, next, 'utf-8');
       return `✅ Title set to "${edit.newText}" in ${path.relative(process.cwd(), abs)} (no <title> tag existed — one was added). No model call used.`;
     }
@@ -650,7 +652,7 @@ export async function applyDirectEdit(cmd: DirectCommand): Promise<string> {
   if (!content.includes(oldText)) {
     throw new Error(`"${oldText}" not found in ${path.relative(process.cwd(), abs)} — nothing changed.`);
   }
-  await fs.writeFile(abs, content.replace(oldText, edit.newText), 'utf-8');
+  await fs.writeFile(abs, content.replace(oldText, () => edit.newText), 'utf-8'); // M1: literal replacement
   return `✅ Replaced "${oldText}" with "${edit.newText}" in ${path.relative(process.cwd(), abs)} (first occurrence). No model call used.`;
 }
 

@@ -1894,7 +1894,7 @@ export async function runParallelCoders(opts: {
         if (content === undefined) {
           const edits = aiderByFile.get(f) ?? aiderByFile.get(f.replace(/^[/\\]+/, ''));
           if (edits?.length) {
-            const hasCreateEdit = edits.some((e) => e.search === '');
+            const hasCreateEdit = edits.some((e) => e.search === '' || e.search === '\n'); // blank-line create shape too (L1)
             let baseContent: string | null = null;
             let readFailed = false;
             try {
@@ -1909,7 +1909,30 @@ export async function runParallelCoders(opts: {
             } catch {
               readFailed = true;
             }
-            if (readFailed && !hasCreateEdit) {
+            if (readFailed && hasCreateEdit) {
+              // R2-P2-S13-M3: a create-edit (empty SEARCH) may only
+              // proceed when absence/emptiness is PROVEN — "cannot
+              // read" (unreadable, a directory, an error object) used
+              // to be treated as "empty" and the merge overwrote the
+              // existing file the coder believed it was creating.
+              // lstat: ENOENT proves absence (a broken symlink lstats
+              // fine, so it is NOT proven absent); a zero-size regular
+              // file proves emptiness. Anything else stays a
+              // retryable read failure.
+              try {
+                const st = await fs.lstat(path.join(process.cwd(), sessionTargetFile(f)));
+                if (st.isFile() && st.size === 0) {
+                  baseContent = '';
+                  readFailed = false;
+                }
+              } catch (err: unknown) {
+                if ((err as { code?: unknown } | null)?.code === 'ENOENT') {
+                  baseContent = '';
+                  readFailed = false;
+                }
+              }
+            }
+            if (readFailed) {
               content = undefined;
               recordError(f, `cannot read ${f} for Aider edits`, true);
             } else {
