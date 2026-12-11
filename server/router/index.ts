@@ -38,7 +38,7 @@ import {
   type TaskKind,
 } from '../agent/modelChain.ts';
 import { classifyTask } from '../agent/llmClient.ts';
-import { listRouterKeys, recordRouterKeyFailure, recordRouterKeySuccess, routerKeyStatus, routerKeyCounts, getRouterApiKey, hasAnyRouterKey, createPoolReadCache, NO_PROVIDER_KEYS_MESSAGE, NO_PROVIDER_KEYS_CODE, KEY_POOL_READ_FAILED_MESSAGE, KEY_POOL_READ_FAILED_CODE, type RouterProvider } from './keys.ts';
+import { listRouterKeys, recordRouterKeyFailure, recordRouterKeySuccess, routerKeyStatus, routerKeyCounts, getRouterApiKey, hasAnyRouterKey, hasAnyConfiguredRouterKey, createPoolReadCache, NO_PROVIDER_KEYS_MESSAGE, NO_PROVIDER_KEYS_CODE, KEY_POOL_READ_FAILED_MESSAGE, KEY_POOL_READ_FAILED_CODE, type RouterProvider } from './keys.ts';
 import { isKeyPoolReadFailed } from '../agent/userKeyPools.ts';
 import { keyFingerprint, fingerprintPrefix, reserveDailyUse, refundDailyUse } from '../agent/keyState.ts';
 import { scrubKeyMaterial } from '../agent/keyScrub.ts';
@@ -54,6 +54,13 @@ import { readCappedBodyText } from '../agent/cappedBody.ts';
 // failure and tries the next key/model. Error bodies truncate instead
 // — they are only ever sliced to 200 chars for logging.
 const ROUTER_BODY_MAX_BYTES = 1 * 1024 * 1024;
+
+// R2-P2-S23-L4: the streaming equivalent — a stream may legitimately
+// exceed the 1 MB non-stream cap (a long code reply), but it may not
+// grow without bound on the 512 MB instance. Past this many metered
+// bytes (or a single SSE line buffered past it) the metered stream
+// reports a failure, sends an SSE error event and cancels upstream.
+export const ROUTER_STREAM_MAX_BYTES = 8 * 1024 * 1024;
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const USAGE_FILE = path.join(DATA_DIR, 'router-usage.json');
@@ -403,8 +410,13 @@ export const ROUTER_STREAM_STALL_REASON = 'router-stream-stalled';
 
 // R2-P1-S23-L1: the message of a provider-sent SSE error event
 // (`data: {"error": ...}`), or null when the chunk carries none.
+// R2-P2-S23-L3: the same extractor serves the non-stream 200-with-
+// error-body check below, including the string form (`"error": "..."`)
+// some OpenAI-compatible endpoints send.
 function sseErrorMessage(json: unknown): string | null {
-  if (!isRecord(json) || !isRecord(json.error)) return null;
+  if (!isRecord(json)) return null;
+  if (typeof json.error === 'string') return json.error ? json.error : 'Provider stream error';
+  if (!isRecord(json.error)) return null;
   const m = json.error.message;
   return typeof m === 'string' && m ? m : 'Provider stream error';
 }
@@ -425,11 +437,6 @@ export function meterStreamUsage(model: string, req: RouterChatRequest, upstream
   let usage: { promptTokens: number; completionTokens: number } | null = null;
   let completionChars = 0;
   let recorded = false;
-  // L1 (slice 23): whether the failure came from an upstream READ
-  // (the provider died mid-stream) as opposed to an enqueue after
-  // the consumer went away — only a read failure is a provider
-  // failure worth recording against the key.
-  let readFailed = false;
   // R2-P1-S23-L1: a provider-sent SSE error event (`data: {"error":
   // ...}` after HTTP 200 — content filter, mid-stream quota error)
   // is a failed turn, not a served one. The stream closes normally
@@ -464,47 +471,73 @@ export function meterStreamUsage(model: string, req: RouterChatRequest, upstream
   const reader = upstreamBody.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
+  // R2-P2-S23-L4: pull-based flow control + a byte cap. The old
+  // start() loop read the upstream as fast as it arrived and enqueued
+  // regardless of consumer demand, and the line buffer grew without
+  // bound — a slow client (or a single newline-less SSE line) buffered
+  // the whole stream in process memory on the 512 MB instance. Now
+  // one upstream read happens per consumer pull, and past
+  // ROUTER_STREAM_MAX_BYTES total (or buffered in one line) the stream
+  // fails like a mid-stream error: reported once, SSE error event,
+  // upstream cancelled, no usage row.
+  let totalBytes = 0;
+  let finished = false;
+  let cancelled = false;
+  const processLine = (line: string, countContent: boolean): void => {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('data:') || trimmed === 'data: [DONE]') return;
+    try {
+      const json: unknown = JSON.parse(trimmed.slice(5).trim());
+      const u = parseSseUsageChunk(json);
+      if (u) usage = u;
+      // R2-P1-S23-L1: a provider-sent error event mid-stream.
+      const errMsg = sseErrorMessage(json);
+      if (errMsg && !sseError) sseError = errMsg;
+      if (countContent) {
+        const choices = isRecord(json) && Array.isArray(json.choices) ? json.choices : null;
+        const first = choices && isRecord(choices[0]) ? choices[0] : null;
+        const delta = first && isRecord(first.delta) ? first.delta : null;
+        const content = delta?.content;
+        if (typeof content === 'string') completionChars += content.length;
+      }
+    } catch { /* not a JSON SSE data line — ignore */ }
+  };
+  const finish = (controller: ReadableStreamDefaultController<Uint8Array>): void => {
+    if (finished) return;
+    finished = true;
+    // R2-P1-S23-L1: a provider-sent error event is reported here
+    // (the stream ended cleanly) — recordOnce skips the usage row.
+    if (sseError) reportStreamError(sseError);
+    recordOnce();
+    try { controller.close(); } catch { /* already closed */ }
+  };
+  const enqueueErrorEvent = (controller: ReadableStreamDefaultController<Uint8Array>, message: string): void => {
+    try {
+      controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ error: { message: scrubKeyMaterial(message).slice(0, 300), type: 'server_error' } })}\n\n`));
+    } catch { /* the controller is already closed — nothing to send to */ }
+  };
   const stream = new ReadableStream<Uint8Array>({
-    async start(controller) {
+    async pull(controller) {
+      if (finished || cancelled) return;
+      let readResult: ReadableStreamReadResult<Uint8Array>;
       try {
-        for (;;) {
-          let readResult: ReadableStreamReadResult<Uint8Array>;
-          try {
-            readResult = await reader.read();
-          } catch (readErr) {
-            // L1 (slice 23): the upstream died mid-stream. Without
-            // this the turn stays recorded as a success (recorded at
-            // headers) and the key never cools down, so the next turn
-            // retries the same key. Report it so the caller can record
-            // the failure and refund the reservation; the SSE error
-            // event below still tells the client the stream failed.
-            readFailed = true;
-            throw readErr;
-          }
-          const { done, value } = readResult;
-          if (done) break;
-          controller.enqueue(value);
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split('\n');
-          buffer = lines.pop() || '';
-          for (const line of lines) {
-            const trimmed = line.trim();
-            if (!trimmed.startsWith('data:') || trimmed === 'data: [DONE]') continue;
-            try {
-              const json: unknown = JSON.parse(trimmed.slice(5).trim());
-              const u = parseSseUsageChunk(json);
-              if (u) usage = u;
-              // R2-P1-S23-L1: a provider-sent error event mid-stream.
-              const errMsg = sseErrorMessage(json);
-              if (errMsg && !sseError) sseError = errMsg;
-              const choices = isRecord(json) && Array.isArray(json.choices) ? json.choices : null;
-              const first = choices && isRecord(choices[0]) ? choices[0] : null;
-              const delta = first && isRecord(first.delta) ? first.delta : null;
-              const content = delta?.content;
-              if (typeof content === 'string') completionChars += content.length;
-            } catch { /* not a JSON SSE data line — ignore */ }
-          }
-        }
+        readResult = await reader.read();
+      } catch (err) {
+        // L1 (slice 23) / ERR-M3: the upstream died mid-stream. Report
+        // it (key cooldown + reservation refund via the caller) and
+        // enqueue an SSE error event so the client can tell a failed
+        // stream from a finished one, instead of counting a truncated
+        // reply as a served turn.
+        if (cancelled) return;
+        const msg = err instanceof Error ? err.message : 'Upstream stream failed';
+        reportStreamError(msg);
+        enqueueErrorEvent(controller, msg);
+        finish(controller);
+        return;
+      }
+      if (cancelled || finished) return;
+      const { done, value } = readResult;
+      if (done) {
         const tail = decoder.decode();
         if (tail) buffer += tail;
         // R2-P1-S23-L1: the leftover buffered line is processed even
@@ -513,46 +546,32 @@ export function meterStreamUsage(model: string, req: RouterChatRequest, upstream
         // skipped it) — a provider error event sent as the final line
         // with no trailing newline must still be caught.
         if (buffer) {
-          for (const line of buffer.split('\n')) {
-            const trimmed = line.trim();
-            if (!trimmed.startsWith('data:') || trimmed === 'data: [DONE]') continue;
-            try {
-              const json: unknown = JSON.parse(trimmed.slice(5).trim());
-              const u = parseSseUsageChunk(json);
-              if (u) usage = u;
-              // R2-P1-S23-L1: an error event in the tail, too.
-              const errMsg = sseErrorMessage(json);
-              if (errMsg && !sseError) sseError = errMsg;
-            } catch { /* ignore */ }
-          }
+          for (const line of buffer.split('\n')) processLine(line, false);
+          buffer = '';
         }
-      } catch (err) {
-        // ERR-M3: an upstream read failure used to close the stream
-        // silently — the client saw a normal end and treated a truncated
-        // reply as complete. Enqueue an SSE error event so the client
-        // can tell a failed stream from a finished one.
-        // L1 (slice 23): a mid-stream upstream failure was recorded as
-        // a success at headers — report it to the caller (key cooldown
-        // + reservation refund) instead of counting a truncated reply
-        // as a served turn.
-        if (readFailed) {
-          reportStreamError(err instanceof Error ? err.message : 'Upstream stream failed');
-        }
-        try {
-          const msg = err instanceof Error ? err.message : 'Upstream stream failed';
-          controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ error: { message: scrubKeyMaterial(msg).slice(0, 300), type: 'server_error' } })}\n\n`));
-        } catch { /* the controller is already closed — nothing to send to */ }
+        finish(controller);
+        return;
       }
-      finally {
-        // R2-P1-S23-L1: a provider-sent error event is reported here
-        // (the loop ended cleanly, so the catch above never ran) —
-        // recordOnce below skips the usage row for it.
-        if (sseError) reportStreamError(sseError);
-        recordOnce();
-        try { controller.close(); } catch { /* already closed */ }
+      totalBytes += value.byteLength;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split('\n');
+      buffer = lines.pop() || '';
+      if (totalBytes > ROUTER_STREAM_MAX_BYTES || buffer.length > ROUTER_STREAM_MAX_BYTES) {
+        // R2-P2-S23-L4: over the stream cap — do not relay this chunk;
+        // fail the turn (single report, no usage row) and release the
+        // upstream connection instead of buffering without bound.
+        sseError = `Model ${model} stream exceeds the ${String(Math.round(ROUTER_STREAM_MAX_BYTES / 1024 / 1024))} MB size cap`;
+        reportStreamError(sseError);
+        enqueueErrorEvent(controller, sseError);
+        reader.cancel().catch(() => {});
+        finish(controller);
+        return;
       }
+      controller.enqueue(value);
+      for (const line of lines) processLine(line, true);
     },
     cancel(reason?: unknown) {
+      cancelled = true;
       // R2-P1-S23-L4: a relay-abandoned stream (stall/timeout) is a
       // failed turn, not a later success — report it so the key cools
       // down and the reservation is refunded, and recordOnce below
@@ -562,6 +581,11 @@ export function meterStreamUsage(model: string, req: RouterChatRequest, upstream
         abandoned = true;
         reportStreamError('Upstream stream stalled (no data for 60 s)');
       }
+      // A provider error event already seen is a failed turn even if
+      // the consumer cancels before the stream ends (the old start()
+      // loop reported it in its finally; pull-based flow must do it
+      // here, since no further pull will run finish()).
+      if (sseError) reportStreamError(sseError);
       recordOnce();
       reader.cancel().catch(() => {});
     },
@@ -672,6 +696,16 @@ export const INVALID_REQUEST_BODY_CODE = 'INVALID_REQUEST_BODY';
 export const DAILY_BUDGET_REACHED_CODE = 'DAILY_BUDGET_REACHED';
 export const KEYS_UNSELECTABLE_CODE = 'KEYS_UNSELECTABLE';
 
+/** R2-P2-S23-M2: a delivered reply over the 1 MB cap is request/
+ * model-shaped, not key-shaped — fail fast with this code (mount
+ * 413, non-retryable) instead of re-sending through every remaining
+ * key/model and surfacing an uncoded 502 that invites a retry. */
+export const RESPONSE_TOO_LARGE_CODE = 'RESPONSE_TOO_LARGE';
+
+/** R2-P2-S23-L2: keyed providers but no live model is routine
+ * unavailability (mount 503), not a bad gateway (502). */
+export const NO_LIVE_MODEL_CODE = 'NO_LIVE_MODEL';
+
 /** M2 (slice 23): the daily-use bookkeeping must never break the chat
  * path — the same rule recordRouterKeyFailure / recordRouterKeySuccess
  * already follow ("a failed persist must never break the chat path").
@@ -729,6 +763,23 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
     throw err;
   }
   if (!hasKey && !req.unfiltered) {
+    // R2-P2-S23-L2: listRouterKeys already drops over-budget/disabled/
+    // leased keys, so an exhausted-at-turn-start pool lands here too —
+    // but "no API key has been added" (400) is false for it. Keys
+    // configured but none selectable is the coded 429 class; only a
+    // truly empty pool keeps NO_PROVIDER_KEYS.
+    let configured = false;
+    try {
+      configured = await hasAnyConfiguredRouterKey({ ownerKey: req.ownerKey, googleSub: req.googleSub });
+    } catch (err) {
+      if (isKeyPoolReadFailed(err)) {
+        throw new RouterCodedError(KEY_POOL_READ_FAILED_MESSAGE, KEY_POOL_READ_FAILED_CODE);
+      }
+      throw err;
+    }
+    if (configured) {
+      throw new RouterCodedError('Provider keys exist but none is selectable right now (daily budget reached, leased by another turn, or disabled) — try again shortly.', KEYS_UNSELECTABLE_CODE);
+    }
     throw new RouterCodedError(NO_PROVIDER_KEYS_MESSAGE, NO_PROVIDER_KEYS_CODE);
   }
   // M1 (slice 23): the gate above reads the env-only unscoped pool —
@@ -801,6 +852,21 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
   // when no provider has any key, instead of the generic "no live
   // model" error below (which the mount would answer as a 502).
   if (keyedProviders.size === 0 && req.unfiltered) {
+    // R2-P2-S23-L2: same distinction at the chain-build stage — a
+    // configured-but-unselectable pool is KEYS_UNSELECTABLE (429),
+    // not "no key added" (400).
+    let configured = false;
+    try {
+      configured = await hasAnyConfiguredRouterKey({ googleSub: req.googleSub, unfiltered: true });
+    } catch (err) {
+      if (isKeyPoolReadFailed(err)) {
+        throw new RouterCodedError(KEY_POOL_READ_FAILED_MESSAGE, KEY_POOL_READ_FAILED_CODE);
+      }
+      throw err;
+    }
+    if (configured) {
+      throw new RouterCodedError('Provider keys exist but none is selectable right now (daily budget reached, leased by another turn, or disabled) — try again shortly.', KEYS_UNSELECTABLE_CODE);
+    }
     throw new RouterCodedError(NO_PROVIDER_KEYS_MESSAGE, NO_PROVIDER_KEYS_CODE);
   }
   const ordered: string[] = [];
@@ -868,7 +934,9 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
     }
   }
   if (!ordered.length) {
-    throw new Error('No keyed provider has a live model for this request. Add a key for Gemini, Groq or OpenRouter in the Keys tab.');
+    // R2-P2-S23-L2: coded — the mount answers 503 (routine
+    // unavailability), not a retryable-looking 502.
+    throw new RouterCodedError('No keyed provider has a live model for this request. Add a key for Gemini, Groq or OpenRouter in the Keys tab.', NO_LIVE_MODEL_CODE);
   }
 
   // Walk the chain. Per model, iterate ALL keys for its provider (inner key
@@ -888,7 +956,6 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
   // R2-P2-S05-M1: oversize replies are a (prompt, model) property, not
   // a key property — cap them per turn so one huge reply cannot walk
   // the whole key x model grid burning counted quota.
-  let oversizeAttempts = 0;
   let poolSkippedModel = false;
   let keysEmptyMidTurn = false;
   for (let modelIdx = 0; modelIdx < ordered.length; modelIdx++) {
@@ -984,7 +1051,6 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
       // refund the use nor park the key that just succeeded.
       let refunded = false;
       let successRecorded = false;
-      let oversizeReply = false;
       const refundReservationOnce = (): Promise<void> => {
         if (refunded) return Promise.resolve();
         refunded = true;
@@ -1016,12 +1082,37 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
             if (capped.truncated) {
               // Delivered: count the key use once and keep the key live
               // (no model success — the catch records the model failure).
+              // R2-P2-S23-M2: coded, and the catch rethrows it at once —
+              // reply size is a property of the request/model, not the
+              // key, so failing over would re-send the identical request
+              // through every remaining key/model, burning one counted
+              // provider use per attempt, then surface as a retryable
+              // 502. One delivered send proves the cap; stop there.
               await recordRouterKeySuccess(key.id, { alreadyReserved: true }, key.googleSub ?? req.googleSub ?? undefined, key.key);
               successRecorded = true;
-              oversizeReply = true;
-              throw new Error(`Model ${model} response exceeds the ${String(Math.round(ROUTER_BODY_MAX_BYTES / 1024 / 1024))} MB size cap`);
+              throw new RouterCodedError(`Model ${model} response exceeds the ${String(Math.round(ROUTER_BODY_MAX_BYTES / 1024 / 1024))} MB size cap`, RESPONSE_TOO_LARGE_CODE);
             }
             const text = capped.text;
+            // R2-P2-S23-L3: parse BEFORE recording success — an HTTP 200
+            // carrying a top-level `error` and no usable choices (the
+            // non-stream half of the SSE error-event class, R2-P1-S23-L1)
+            // is a failed turn, not a served one. Throwing here (before
+            // any success is recorded) lets the catch record the model/
+            // key failure, refund the reservation and fail over, instead
+            // of returning an unusable body as the turn result.
+            let body: unknown = null;
+            let bodyParsed = false;
+            try {
+              body = JSON.parse(text);
+              bodyParsed = true;
+            } catch { /* unparseable — S03-M2 validation below fails it over */ }
+            if (bodyParsed) {
+              const errMsg = sseErrorMessage(body);
+              const choices = isRecord(body) && Array.isArray(body.choices) ? body.choices : null;
+              if (errMsg && (!choices || choices.length === 0)) {
+                throw new Error(`Model ${model} failed: ${scrubKeyMaterial(errMsg).slice(0, 200)}`);
+              }
+            }
             // R2-P2-S03-M2: validate BEFORE recording success. An
             // empty/unparseable reply is a model failure: record it,
             // count the delivered key use once (quota was consumed,
@@ -1039,8 +1130,7 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
             recordModelSuccess(model);
             await recordRouterKeySuccess(key.id, { alreadyReserved: true }, key.googleSub ?? req.googleSub ?? undefined, key.key);
             successRecorded = true;
-            try {
-              const body: unknown = JSON.parse(text);
+            if (bodyParsed) {
               const u = isRecord(body) && isRecord(body.usage) ? body.usage : null;
               if (u && typeof u.prompt_tokens === 'number') {
                 const comp = typeof u.completion_tokens === 'number' ? u.completion_tokens : 0;
@@ -1051,7 +1141,9 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
                 // A20 (L105): estimates are flagged, never exact.
                 recordUsage(model, estimateTokensFromChars(JSON.stringify(req.messages).length + JSON.stringify(req.tools ?? []).length), estimateTokensFromChars(text.length), keyPrefix, true);
               }
-            } catch { recordUsage(model, estimateTokensFromChars(JSON.stringify(req.messages).length), estimateTokensFromChars(text.length), keyPrefix, true); }
+            } else {
+              recordUsage(model, estimateTokensFromChars(JSON.stringify(req.messages).length), estimateTokensFromChars(text.length), keyPrefix, true);
+            }
             return { response: new Response(text, { status: res.status, headers: { 'Content-Type': 'application/json' } }), model, provider, keyName: key.name };
           }
           // Streaming: the success is recorded at headers, as before —
@@ -1114,10 +1206,23 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
         // not a provider failure — fail fast without recording a model/key
         // failure or parking anything (callProvider throws the typed error;
         // the mount answers 400 for its code).
+        // R2-P2-S23-M1: refund the reservation first — no provider call
+        // was ever made (serialisation precedes the fetch), so the
+        // counted use is pure phantom; leaving it counted let a caller
+        // retrying the same malformed turn drain the daily budget
+        // request by request. Single-shot guard, like every other exit.
         if (err instanceof NonSerializableRequestBodyError) {
-          // R2-P2-S05-L1: thrown before any fetch — refund the
-          // reservation so a client bug counts no phantom use.
           if (!successRecorded) await refundReservationOnce();
+          throw err;
+        }
+        // R2-P2-S23-M2: oversize fails fast (see the throw site) — the
+        // delivered use stays counted exactly once and the key stays
+        // live (successRecorded, so no refund/park below would run
+        // anyway); record the model failure, then stop the whole
+        // failover instead of burning a counted use per remaining
+        // key/model on the identical request.
+        if (err instanceof RouterCodedError && err.code === RESPONSE_TOO_LARGE_CODE) {
+          recordModelFailure(model, undefined, null, err.message);
           throw err;
         }
         // ERR-L2: a caller abort is not a provider failure — stop the
@@ -1148,15 +1253,6 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
         // budget) and no failover ever fits. A hang is a model/provider
         // signal; 429 remains the key-rotation signal above.
         if (isTimeout) break;
-        // R2-P2-S05-M1: an oversize reply will repeat on the next key
-        // for the SAME model (identical request) — break to the next
-        // model like the 400/404 path, and fail fast after two
-        // oversize models instead of burning a counted use per model.
-        if (oversizeReply) {
-          oversizeAttempts += 1;
-          if (oversizeAttempts >= 2) throw lastErr;
-          break;
-        }
       }
     }
   }
@@ -1230,7 +1326,11 @@ export function routerMountErrorResponse(err: unknown): { status: number; retryA
       : 'Router failed';
   const code = isRecord(err) ? err.code : undefined;
   if (code === NO_PROVIDER_KEYS_CODE || code === INVALID_REQUEST_BODY_CODE || /No .* key is configured/i.test(msg)) return { status: 400 };
-  if (code === KEY_POOL_READ_FAILED_CODE) return { status: 503 };
+  // R2-P2-S23-M2: oversize is non-retryable (the same request would
+  // exceed the cap again) — 413, not a failover-able 502.
+  if (code === RESPONSE_TOO_LARGE_CODE) return { status: 413 };
+  // R2-P2-S23-L2: no live model is routine unavailability — 503.
+  if (code === KEY_POOL_READ_FAILED_CODE || code === NO_LIVE_MODEL_CODE) return { status: 503 };
   if (code === DAILY_BUDGET_REACHED_CODE) {
     return { status: 429, retryAfterSec: Math.max(1, Math.ceil((nextMidnightPacificMs() - Date.now()) / 1000)) };
   }
@@ -1321,7 +1421,26 @@ export function mountRouter(app: Express): void {
               for (;;) {
                 const { done, value } = await readWithStallTimeout();
                 if (done) break;
-                res.write(Buffer.from(value));
+                // R2-P2-S23-L4: honour backpressure — when the socket
+                // buffer is full, wait for drain (or the client going
+                // away) before pulling more from upstream, instead of
+                // buffering the whole stream in process memory behind
+                // a slow client.
+                if (!res.write(Buffer.from(value))) {
+                  await new Promise<void>((resolve) => {
+                    const settle = (): void => {
+                      res.off('drain', settle);
+                      res.off('close', settle);
+                      resolve();
+                    };
+                    res.once('drain', settle);
+                    res.once('close', settle);
+                  });
+                  if (res.destroyed || res.writableEnded) {
+                    await reader.cancel().catch(() => {});
+                    break;
+                  }
+                }
               }
             } catch (err) {
               // R2-P1-S23-L4: a stalled upstream must not keep running

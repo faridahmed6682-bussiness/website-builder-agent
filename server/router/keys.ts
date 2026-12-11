@@ -318,6 +318,39 @@ export async function hasAnyRouterKey(leaseHolder?: string, ownerKey?: string, g
   return false;
 }
 
+/** R2-P2-S23-L2: is any key CONFIGURED for this caller, selectable or
+ * not? hasAnyRouterKey/listRouterKeys drop over-budget, disabled and
+ * leased keys, so a pool that is already exhausted at turn start used
+ * to answer NO_PROVIDER_KEYS ("no API key has been added", mount 400)
+ * even though keys exist. The gate uses this to tell "add a key"
+ * apart from "keys exist but none is selectable right now" (coded
+ * KEYS_UNSELECTABLE, mount 429). Visibility mirrors listRouterKeys
+ * exactly: no owner + not unfiltered = env-only (fail closed), an
+ * owner sees their own keys + env, unfiltered (the /v1 mount) reads
+ * the whole server-side pool; the Firestore pool loads only with a
+ * googleSub. A pool-read failure throws KEY_POOL_READ_FAILED, same
+ * as listRouterKeys — never a false "nothing configured". */
+export async function hasAnyConfiguredRouterKey(opts?: { ownerKey?: string; googleSub?: string | null; unfiltered?: boolean }): Promise<boolean> {
+  await loadKeys();
+  const visible = (entry: { id: string; source: 'env' | 'dashboard' | 'secrets' | 'pool'; addedBy?: string | null; googleSub?: string | null }): boolean => {
+    if (opts?.ownerKey === undefined && opts?.unfiltered !== true) {
+      return entry.source === 'env' || entry.id.startsWith('env-');
+    }
+    if (opts?.ownerKey !== undefined) return isRouterKeyVisibleTo(entry, opts.ownerKey, opts.googleSub);
+    return true;
+  };
+  if (keys.some((k) => visible(k))) return true;
+  if ((await readSecretsPool()).some((s) => visible({ id: s.id, source: 'secrets', addedBy: s.addedBy ?? null, googleSub: s.googleSub ?? null }))) return true;
+  // Pool rows are selectable only with an owner or unfiltered scope
+  // (listRouterKeys drops source 'pool' otherwise) — mirror that.
+  if (opts?.googleSub && (opts.ownerKey !== undefined || opts.unfiltered === true)) {
+    for (const provider of USER_KEY_PROVIDERS) {
+      if ((await readPoolKeysForCall(opts.googleSub, provider)).length > 0) return true;
+    }
+  }
+  return false;
+}
+
 // The router's own API key (protects /v1/*): env override or boot-generated.
 const ROUTER_API_KEY = process.env.ROUTER_API_KEY || `router-${crypto.randomBytes(24).toString('hex')}`;
 export function getRouterApiKey(): string {
@@ -433,7 +466,22 @@ async function saveDashboardKeys(): Promise<void> {
   // it 0600 (and tighten a pre-existing 0644 file), like the GitHub
   // token file and the server token file. The mode only applies on
   // creation, so the chmod covers files written before this fix.
-  await fs.writeFile(KEYS_FILE, JSON.stringify(stored, null, 2), { encoding: 'utf-8', mode: 0o600 });
+  // R2-P2-S23-L5: write atomically (tmp in the same directory +
+  // rename, mirroring keyState's writeKeyStateAtomic) — the old
+  // in-place writeFile truncated first, so a crash/ENOSPC mid-write
+  // left a corrupt file and the next boot dropped the whole dashboard
+  // pool (env keys only). The tmp name is unique per save so two
+  // concurrent saves cannot interleave on one tmp file; a failed save
+  // removes its tmp and leaves the previous file untouched (the
+  // callers' in-memory rollback then still agrees with disk).
+  const tmp = `${KEYS_FILE}.tmp-${String(process.pid)}-${crypto.randomBytes(6).toString('hex')}`;
+  try {
+    await fs.writeFile(tmp, JSON.stringify(stored, null, 2), { encoding: 'utf-8', mode: 0o600 });
+    await fs.rename(tmp, KEYS_FILE);
+  } catch (e) {
+    await fs.rm(tmp, { force: true }).catch(() => {});
+    throw e;
+  }
   await fs.chmod(KEYS_FILE, 0o600).catch(() => {});
 }
 
@@ -964,21 +1012,35 @@ export async function routerKeyStatus(ownerKey?: string, googleSub?: string | nu
     return null;
   };
   for (const k of keys.filter((k) => ownerKey === undefined || isRouterKeyVisibleTo(k, ownerKey, googleSub))) {
-    const retryInSec = k.cooldownUntil > now ? Math.ceil((k.cooldownUntil - now) / 1000) : 0;
+    // R2-P2-S23-L1: overlay the persisted state here too, exactly as
+    // the secrets/pool loops below do. The router-pool loop used to
+    // read only the in-memory flags, so a key disabled/cooled via a
+    // path that never touched this process's RouterKey object (the
+    // orchestrator's handling of the same value, a manual disable)
+    // showed 'live' in the Keys tab while listRouterKeys dropped it
+    // as persisted-disabled — status and selection must read the
+    // same source.
+    const overlay = await persistedOverlay(k.provider, k.key, {
+      cooldownUntil: k.cooldownUntil,
+      uses: k.uses,
+      invalid: k.invalidKey === true,
+    }, k.googleSub ?? undefined);
+    const retryInSec = overlay.cooldownUntil > now ? Math.ceil((overlay.cooldownUntil - now) / 1000) : 0;
     const gateLabel = await gateLabelFor(k.provider, k.key, k.googleSub ?? undefined).catch(() => null);
+    const limitKind = overlay.limitKind || k.limitKind || null;
     const status: RouterKeyStatus['status'] = gateLabel
       ? 'limited'
-      : (k.cooldownUntil > now ? (k.limitKind === 'rpd' || k.invalidKey ? 'limited' : 'cooldown') : 'live');
+      : (overlay.cooldownUntil > now ? (limitKind === 'rpd' || overlay.invalidKey ? 'limited' : 'cooldown') : 'live');
     list.push({
       id: k.id,
       provider: k.provider,
       name: k.name,
       source: k.source,
       status,
-      limitKind: k.limitKind || null,
-      limitLabel: gateLabel || k.lastError || undefined,
+      limitKind,
+      limitLabel: gateLabel || overlay.lastError || k.lastError || undefined,
       retryInSec: retryInSec || undefined,
-      uses: k.uses,
+      uses: overlay.uses,
       ...(k.group ? { group: k.group } : {}),
     });
   }

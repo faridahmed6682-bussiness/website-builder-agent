@@ -285,11 +285,13 @@ await check('L2: a >1 MB body throws, counts each delivered use once, key stays 
   assert.ok(/size cap/i.test(thrown.message), `the throw must name the size cap, got: ${thrown.message}`);
   const rowA = await keyStatusRow(await keyIdForValue(GEM_A));
   assert.ok(rowA, 'GEM_A must still be listed');
-  // The chain attempts several models across both seeded keys; each
-  // delivered send counts once on its own key (exact-once per send is
-  // pinned single-key in test-slice05-key-pools R2-L1). Here: the uses
-  // must have risen (no refund back to the pre-turn level).
-  assert.ok(providerFetchCalls > fetchesBefore, 'the provider must have been called');
+  // R2-P2-S23-M2: oversize now fails fast after ONE delivered send
+  // (reply size is request/model-shaped, not key-shaped) instead of
+  // burning a counted use per remaining key/model. That one send
+  // still counts exactly once (exact-once per send is pinned
+  // single-key in test-slice05-key-pools R2-L1): uses must have risen
+  // (no refund back to the pre-turn level).
+  assert.strictEqual(providerFetchCalls - fetchesBefore, 1, 'oversize must fail fast after one delivered send');
   assert.ok(rowA.uses > usesBefore, `delivered over-cap sends stay counted (uses ${String(usesBefore)} -> ${String(rowA.uses)}, no refund)`);
   assert.strictEqual(rowA.status, 'live', `the healthy key must not be parked for an oversize reply, got status ${rowA.status}`);
 });
