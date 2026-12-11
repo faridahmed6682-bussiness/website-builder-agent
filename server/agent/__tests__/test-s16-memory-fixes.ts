@@ -424,11 +424,17 @@ await checkAsync('F8: a claim during a hung hydrate does not roll back the cloud
   }
   const result = await initP;
   assert.equal(result.hydratedFromCloud, 1, 'the session-owners registry hydrates from the cloud record');
-  assert.equal(
-    cloudStore.has('nexus_users/test-uid/serverState/session-owners'),
-    false,
-    'the stale file snapshot must never overwrite the newer cloud registry',
-  );
+  // R2-P2-S07-H2: the merge now re-pushes the POST-MERGE state once
+  // (the claim's own save was dropped by the gate; without the re-push
+  // it stayed file-only and was lost at redeploy). The invariant F8
+  // protects is unchanged: the write must be the merged superset —
+  // the newer cloud record AND the in-window claim — never the stale
+  // file snapshot alone rolling the cloud registry back.
+  const written = cloudStore.get('nexus_users/test-uid/serverState/session-owners') as
+    | { data?: Record<string, { owner: string }> }
+    | undefined;
+  assert.ok(written?.data?.other, 'the newer cloud record must survive the post-merge push (no rollback)');
+  assert.equal(written?.data?.['f8-session']?.owner, 'pairing-x', 'the in-window claim must reach the cloud via the post-merge push');
   // Restore the working fake + file-only mirrors for the checks below.
   dm.setDurableMemoryCloudHandleForTests({ db: fake as never, uid: 'test-uid' });
   resetSessionOwnershipForTests();

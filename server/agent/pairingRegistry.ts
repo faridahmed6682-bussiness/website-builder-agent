@@ -72,7 +72,9 @@ export function setPairingRegistryFileForTests(filePath: string | null): void {
   registryHydrated = false;
   registryHydratePromise = null;
   registryLastHydrateAttemptMs = 0;
+  registryHydrateCooldownUntilMs = 0;
   registryWriteSeq = 0;
+  registryDeletedBeforeHydrate.clear();
 }
 
 function registryFilePath(): string {
@@ -93,6 +95,19 @@ let pendingRegistryCloudSave: Promise<void> | null = null;
  * that write with a stale whole-document cloud snapshot — see
  * hydratePairingRegistryFromCloud. */
 let registryWriteSeq = 0;
+/** R2-P2-S07-H2: ids deleted (removePairing / cap prune) while the
+ * registry was not yet hydrated. The write-during-hydrate merge adopts
+ * cloud-only ids, which would resurrect a record deleted in that
+ * window; the merge skips tombstoned ids and the post-merge push then
+ * makes the deletion durable in the cloud too. Cleared once a hydrate
+ * settles (after that, deletions save through the open gate). */
+const registryDeletedBeforeHydrate = new Set<string>();
+/** R2-P2-S07-M1: after an ensure*Ready await times out, later calls
+ * serve file-only until this instant instead of re-awaiting the same
+ * hung hydrate for another full timeout on every request. The hydrate
+ * keeps running; when it settles, registryHydrated flips and the
+ * cooldown no longer matters. */
+let registryHydrateCooldownUntilMs = 0;
 /** S07-H1: an unsettled hydrate attempt (neither side had a record)
  * retries after this, not after a minute — the old 60 s throttle let
  * ensure*Ready return "ready" for a full minute without having
@@ -103,6 +118,25 @@ const REGISTRY_HYDRATE_RETRY_MS = 5_000;
  * a hung Firestore load stalls a first-touch request for at most
  * this long instead of indefinitely. */
 const REGISTRY_HYDRATE_TIMEOUT_MS = 10_000;
+/** R2-P2-S07-M1: file-only cooldown after a hydrate-await timeout. */
+const REGISTRY_HYDRATE_COOLDOWN_MS = 60_000;
+/** R2-P2-S07-L3: a re-registration that changes nothing but lastSeenAt
+ * inside this window updates the in-memory record only — no whole-file
+ * rewrite and no whole-document cloud save on every sign-in. */
+const REGISTRY_LAST_SEEN_SAVE_MS = 60 * 60 * 1000;
+/** R2-P2-S07-L3: soft cap on registry records (same shape as the
+ * session-owners cap). Past it, the oldest long-dead non-owner,
+ * non-revoked records are pruned on registration; owner and revoked
+ * records are never pruned (revocation must stay recorded), so the cap
+ * is soft when only those remain. Without a bound the whole-document
+ * cloud save eventually hits Firestore's 1 MiB document limit and
+ * revocations silently stop being durable. */
+export const PAIRING_REGISTRY_MAX_RECORDS = 5000;
+let maxRecordsOverride: number | null = null;
+/** Test-only: fix the registry cap, or null to restore the default. */
+export function setPairingRegistryMaxRecordsForTests(n: number | null): void {
+  maxRecordsOverride = n;
+}
 
 /** Install the cloud mirror (production: initDurableRegistries at
  * boot; tests: an in-memory fake). Pass null for explicit no-cloud. */
@@ -111,7 +145,9 @@ export function setPairingRegistryMirror(mirror: CloudMirror<PairingRegistrySnap
   registryHydrated = false;
   registryHydratePromise = null;
   registryLastHydrateAttemptMs = 0;
+  registryHydrateCooldownUntilMs = 0;
   registryWriteSeq = 0;
+  registryDeletedBeforeHydrate.clear();
 }
 /** Test-only alias with the ForTests naming used by the other setters. */
 export function setPairingRegistryMirrorForTests(mirror: CloudMirror<PairingRegistrySnapshot> | null): void {
@@ -194,7 +230,12 @@ export function hydratePairingRegistryFromCloud(): Promise<{ settled: boolean; f
     // A settled attempt — including one boot started directly, not via
     // ensurePairingRegistryReady — marks the registry ready, so the
     // first request does not re-read the cloud for nothing.
-    if (result.settled) registryHydrated = true;
+    if (result.settled) {
+      registryHydrated = true;
+      // R2-P2-S07-H2: the merge consumed the deletion tombstones (or
+      // the cloud/file winner already reflects the deletions).
+      registryDeletedBeforeHydrate.clear();
+    }
     // An unsettled attempt (neither side had a record) may retry
     // after REGISTRY_HYDRATE_RETRY_MS — including one boot started,
     // so a down Firestore is not re-read on every request.
@@ -222,19 +263,14 @@ async function runPairingRegistryHydrate(): Promise<{ settled: boolean; fromClou
     // Local writes landed while the cloud read was in flight: never
     // overwrite them with the stale whole-document snapshot. Merge
     // cloud-only ids into the live cache (the file already holds the
-    // local writes). The merged state is deliberately NOT pushed up
-    // from inside the hydrate (R2-P1-S07-L3, same B1 rule as
-    // session-owners): the push would rest on a cloud read that began
-    // before the write, is whole-document last-write-wins, and would
-    // stamp a fresh updatedAtMs — clobbering a cloud write that landed
-    // between the load and the push (a second instance, a deploy
-    // overlap). The adopted cloud-only ids already exist in the cloud,
-    // and local writes reach the cloud through their own gated
-    // save path, so nothing is lost by not pushing here.
+    // local writes), skipping ids deleted in the window
+    // (R2-P2-S07-H2 tombstones — adopting them would resurrect an
+    // unpaired/pruned record in cache and file at once).
     const live = loadRegistry();
     if (cloud) {
       let added = false;
       for (const [id, rec] of Object.entries(cloud.data)) {
+        if (registryDeletedBeforeHydrate.has(id)) continue;
         if (!Object.prototype.hasOwnProperty.call(live, id)) {
           live[id] = rec;
           added = true;
@@ -247,6 +283,18 @@ async function runPairingRegistryHydrate(): Promise<{ settled: boolean; fromClou
           /* S07-L1: a failed file write must not break the hydrate */
         }
       }
+      // R2-P2-S07-H2: re-queue ONE save of the post-merge state. The
+      // local writes' own saves were dropped by the save gate while
+      // the load was unsettled (saveGatedMirror), and nothing else
+      // re-pushed them — a revoke in the window stayed file-only and
+      // resurrected as live after the next redeploy. This is not the
+      // stale-snapshot push R2-P1-S07-L3 removed: it pushes the merged
+      // live state (a superset of the cloud record just read, local
+      // writes and deletions included) through the serial chain, and
+      // only when the cloud read actually succeeded — when cloud is
+      // null the read may have failed, and pushing the possibly
+      // incomplete local state could wipe records never seen here.
+      queueRegistryCloudSave(live, Date.now());
     }
     return { settled: true, fromCloud: cloud !== null };
   }
@@ -283,10 +331,15 @@ async function runPairingRegistryHydrate(): Promise<{ settled: boolean; fromClou
  * load used to stall every first-touch /api request until the load
  * resolved, because the 15 s boot bound does not apply at first
  * touch. On timeout the request proceeds file-only; the hydrate keeps
- * running in the background and a later call re-awaits it (throttled
- * by REGISTRY_HYDRATE_RETRY_MS once it settles or fails). */
+ * running in the background. R2-P2-S07-M1: a timeout also arms a
+ * cooldown — later calls serve file-only until it expires instead of
+ * re-awaiting the same hung hydrate for another full timeout on every
+ * request (the middleware awaits two registries, so a hung Firestore
+ * cost ~20 s per /api request, indefinitely). When the hydrate does
+ * settle, registryHydrated flips and the cooldown is moot. */
 export async function ensurePairingRegistryReady(): Promise<void> {
   if (registryHydrated || !registryMirror) return;
+  if (Date.now() < registryHydrateCooldownUntilMs) return;
   if (!registryHydratePromise) {
     if (Date.now() - registryLastHydrateAttemptMs < REGISTRY_HYDRATE_RETRY_MS) return;
     registryLastHydrateAttemptMs = Date.now();
@@ -303,20 +356,36 @@ export async function ensurePairingRegistryReady(): Promise<void> {
   ]).finally(() => {
     if (timeout !== undefined) clearTimeout(timeout);
   });
-  if (result.timedOut) return;
+  if (result.timedOut) {
+    registryHydrateCooldownUntilMs = Date.now() + REGISTRY_HYDRATE_COOLDOWN_MS;
+    return;
+  }
   if (result.settled) registryHydrated = true;
 }
 
 /** Await the latest cloud write kicked off by a registration change
  * (the file already holds it synchronously). Races a 10 s timer so a
- * hung Firestore can never stall a request. */
+ * hung Firestore can never stall a request. R2-P2-S07-H2: when a
+ * hydrate is still in flight, the write's own save may have been
+ * dropped by the save gate and the durable copy is the post-merge
+ * re-push queued when the hydrate settles — so flush first waits
+ * (inside the same 10 s bound) for that hydrate, then for the latest
+ * chained save. Without this the revoke handler's flush returned as
+ * if the revocation were durable while it was only in the file. */
 export async function flushPairingRegistryToCloud(): Promise<void> {
+  const deadline = Date.now() + 10000;
+  const bounded = async (p: Promise<unknown>): Promise<void> => {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      p.catch(() => undefined),
+      new Promise<void>((resolve) => { timer = setTimeout(resolve, remaining); }),
+    ]).finally(() => { if (timer !== undefined) clearTimeout(timer); });
+  };
+  if (registryHydratePromise) await bounded(registryHydratePromise);
   const pending = pendingRegistryCloudSave;
-  if (!pending) return;
-  await Promise.race([
-    pending.catch(() => undefined),
-    new Promise<void>((resolve) => setTimeout(() => { resolve(); }, 10000)),
-  ]);
+  if (pending) await bounded(pending);
 }
 
 function loadRegistry(): Record<string, PairingRecord> {
@@ -362,7 +431,9 @@ export function resetPairingRegistryForTests(): void {
   registryHydrated = false;
   registryHydratePromise = null;
   registryLastHydrateAttemptMs = 0;
+  registryHydrateCooldownUntilMs = 0;
   registryWriteSeq = 0;
+  registryDeletedBeforeHydrate.clear();
 }
 
 /** The pairing ids recorded as owners (usually one — the first
@@ -396,7 +467,18 @@ export function isOwnerPairing(pairingId: string | null | undefined): boolean {
 export function adoptOwnerPairing(pairingId: string): boolean {
   if (pairingId.length === 0) return false;
   const registry = loadRegistry();
-  if (!Object.prototype.hasOwnProperty.call(registry, pairingId)) return false;
+  if (!Object.prototype.hasOwnProperty.call(registry, pairingId)) {
+    // R2-P2-S07-H2: unknown locally but possibly present in the cloud
+    // record a pending hydrate has not merged yet. Tombstone it and
+    // count a write so the merge branch runs, skips the id, and the
+    // post-merge push deletes it from the cloud too — otherwise
+    // unpair in the hydrate window resurrected the record.
+    if (!registryHydrated && registryMirror) {
+      registryDeletedBeforeHydrate.add(pairingId);
+      saveRegistry();
+    }
+    return false;
+  }
   const existing = registry[pairingId];
   if (existing.revokedAt) return false;
   if (existing.isOwner === true) return true;
@@ -435,11 +517,21 @@ export function registerPairing(pairingId: string, options?: { claimOwnerIfNone?
   if (Object.prototype.hasOwnProperty.call(registry, pairingId)) {
     const existing = registry[pairingId];
     if (existing.revokedAt) return;
-    existing.lastSeenAt = Date.now();
+    const now = Date.now();
     // R2-P2-S06-L1: claimOwnerIfNone is only passed for a verified
     // admin identity (or the genuinely-local bootstrap), so a
     // relinquished pairing may reclaim on that basis alone.
-    if (claimOwnerIfNone && (noLiveOwner || existing.ownerRelinquished)) {
+    const claimsOwner = claimOwnerIfNone && (noLiveOwner || existing.ownerRelinquished) && existing.isOwner !== true;
+    // R2-P2-S07-L3: nothing but lastSeenAt changed and it moved only
+    // recently — update memory, skip the whole-file rewrite and the
+    // whole-document cloud save every sign-in used to pay. The fresh
+    // lastSeenAt rides along with the next real save.
+    if (!claimsOwner && now - existing.lastSeenAt < REGISTRY_LAST_SEEN_SAVE_MS) {
+      existing.lastSeenAt = now;
+      return;
+    }
+    existing.lastSeenAt = now;
+    if (claimsOwner) {
       existing.isOwner = true;
       delete existing.ownerRelinquished;
     }
@@ -450,6 +542,9 @@ export function registerPairing(pairingId: string, options?: { claimOwnerIfNone?
       rec.isOwner = true;
     }
     registry[pairingId] = rec;
+    // A re-registration cancels any pre-hydrate deletion tombstone.
+    registryDeletedBeforeHydrate.delete(pairingId);
+    prunePairingRegistry(registry, pairingId);
   }
   saveRegistry();
 }
@@ -473,6 +568,32 @@ export function relinquishOwnerPairing(pairingId: string): boolean {
   return true;
 }
 
+/** R2-P2-S07-L3: evict oldest-lastSeen non-owner, non-revoked records
+ * down to the soft cap (see PAIRING_REGISTRY_MAX_RECORDS). Mutates
+ * `registry` in place; the caller's saveRegistry persists the result.
+ * `exemptId` (the record just registered) is never evicted by its own
+ * registration. Evictions before hydrate are tombstoned so the merge
+ * cannot adopt the pruned records back from the cloud snapshot. */
+function prunePairingRegistry(registry: Record<string, PairingRecord>, exemptId: string): void {
+  const maxRecords = maxRecordsOverride ?? PAIRING_REGISTRY_MAX_RECORDS;
+  const ids = Object.keys(registry);
+  if (ids.length <= maxRecords) return;
+  const excess = ids.length - maxRecords;
+  const candidates = ids
+    .filter((id) => id !== exemptId && registry[id].isOwner !== true && !registry[id].revokedAt)
+    .sort((a, b) => registry[a].lastSeenAt - registry[b].lastSeenAt);
+  const doomed = new Set(candidates.slice(0, excess));
+  if (doomed.size === 0) return;
+  for (const id of doomed) {
+    if (!registryHydrated && registryMirror) registryDeletedBeforeHydrate.add(id);
+  }
+  const kept: Record<string, PairingRecord> = {};
+  for (const id of ids) {
+    if (!doomed.has(id)) kept[id] = registry[id];
+  }
+  registryCache = kept;
+}
+
 /** Remove a pairing's record entirely (self unpair cleanup). A revoked
  * entry is NOT removed by this — revocation must stay recorded. */
 export function removePairing(pairingId: string): boolean {
@@ -486,6 +607,9 @@ export function removePairing(pairingId: string): boolean {
     if (k !== pairingId) rest[k] = v;
   }
   registryCache = rest;
+  // R2-P2-S07-H2: remember the deletion until hydrate settles, so the
+  // write-during-hydrate merge cannot adopt the record back.
+  if (!registryHydrated && registryMirror) registryDeletedBeforeHydrate.add(pairingId);
   saveRegistry();
   return true;
 }

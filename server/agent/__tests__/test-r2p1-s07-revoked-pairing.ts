@@ -1,7 +1,7 @@
 // R2-P1-S07 — pairing / sessions: revoked-pairing work stop (H1),
 // owner-aware job list (M1), bounded first-touch hydrate (M2),
-// unconditional pairing registration (L1), no push from inside the
-// pairing hydrate (L3). S07-L2 is covered by slice 06 — not here.
+// unconditional pairing registration (L1), post-merge re-push from
+// the pairing hydrate (L3, superseded by R2-P2-S07-H2). S07-L2 is covered by slice 06 — not here.
 //
 // Run: npx tsx server/agent/__tests__/test-r2p1-s07-revoked-pairing.ts
 // Exit 0 on pass, non-zero on failure.
@@ -256,8 +256,15 @@ await check('L1 merge reconciliation: claimOwnerIfNone:false registers without c
   assert.strictEqual(isOwnerPairing(nonAdminFirst), true, 'claimOwnerIfNone:false must not strip an existing isOwner flag');
 });
 
-await check('L3 static: the pairing hydrate merge branch pushes nothing to the cloud', () => {
-  assert.ok(!pairingSrc.includes('queueRegistryCloudSave(live, Date.now())'), 'the write-during-hydrate merge branch must not push merged state to the cloud');
+await check('L3/H2 static: the pairing hydrate merge branch re-pushes post-merge state once', () => {
+  // R2-P2-S07-H2 supersedes the Pass 1 L3 no-push rule: the in-window
+  // writes' own saves are dropped by the save gate, so without this
+  // post-merge re-push a revoke in the hydrate window stayed file-only
+  // and resurrected after redeploy. The push is of merged live state
+  // (a superset of the cloud record just read), only on a successful
+  // cloud read, and deletion tombstones are skipped during adoption.
+  assert.ok(pairingSrc.includes('queueRegistryCloudSave(live, Date.now())'), 'the write-during-hydrate merge branch must re-push the post-merge state');
+  assert.ok(pairingSrc.includes('registryDeletedBeforeHydrate.has(id)'), 'the merge must skip deletion-tombstoned ids');
 });
 
 // --- M2: a hung Firestore load bounds first-touch ensure*Ready

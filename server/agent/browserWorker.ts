@@ -885,6 +885,7 @@ export function setLiveSessionOwnersFileForTests(filePath: string | null): void 
   liveOwnersHydrated = false;
   liveOwnersHydratePromise = null;
   liveOwnersLastHydrateAttemptMs = 0;
+  liveOwnersHydrateCooldownUntilMs = 0;
   liveOwnersWriteSeq = 0;
 }
 
@@ -905,6 +906,13 @@ let pendingLiveOwnersCloudSave: Promise<void> | null = null;
  * cloud snapshot — see hydrateLiveSessionOwnersFromCloud. */
 let liveOwnersWriteSeq = 0;
 const LIVE_OWNERS_HYDRATE_RETRY_MS = 60_000;
+/** R2-P2-S07-M1: bound on awaiting the in-flight hydrate in
+ * ensureLiveSessionOwnersReady (same 10 s shape as the pairing /
+ * session-owner registries) plus a file-only cooldown after a
+ * timeout, so a hung Firestore load cannot stall every live route. */
+const LIVE_OWNERS_HYDRATE_TIMEOUT_MS = 10_000;
+const LIVE_OWNERS_HYDRATE_COOLDOWN_MS = 60_000;
+let liveOwnersHydrateCooldownUntilMs = 0;
 
 /** Install the cloud mirror (production: initDurableRegistries at
  * boot; tests: an in-memory fake). Pass null for explicit no-cloud. */
@@ -913,6 +921,7 @@ export function setLiveSessionOwnersMirror(mirror: CloudMirror<LiveSessionOwners
   liveOwnersHydrated = false;
   liveOwnersHydratePromise = null;
   liveOwnersLastHydrateAttemptMs = 0;
+  liveOwnersHydrateCooldownUntilMs = 0;
   liveOwnersWriteSeq = 0;
 }
 /** Test-only alias with the ForTests naming used by the other setters. */
@@ -993,11 +1002,21 @@ function saveLiveSessionOwners(): void {
   // NOTE: a write does NOT mark the merge done (see
   // saveCookieStoreClaims) — a later hydrate still merges by
   // timestamp and pushes this file's fresh mtime up.
-  if (liveOwnersMirror) {
-    pendingLiveOwnersCloudSave = liveOwnersMirror
-      .save(JSON.parse(JSON.stringify(snapshot)) as LiveSessionOwnersSnapshot, Date.now())
-      .catch(() => undefined);
-  }
+  queueLiveOwnersCloudSave(snapshot, Date.now());
+}
+
+/** R2-P2-S07-H2: append one cloud save to the serial chain (same
+ * shape as pairingRegistry) so a slow earlier save can never complete
+ * after a newer one and regress the whole-document cloud record. */
+function queueLiveOwnersCloudSave(snapshot: LiveSessionOwnersSnapshot, updatedAtMs: number): void {
+  const mirror = liveOwnersMirror;
+  if (!mirror) return;
+  const copy = JSON.parse(JSON.stringify(snapshot)) as LiveSessionOwnersSnapshot;
+  const prev = pendingLiveOwnersCloudSave ?? Promise.resolve();
+  pendingLiveOwnersCloudSave = prev
+    .catch(() => undefined)
+    .then(() => mirror.save(copy, updatedAtMs))
+    .catch(() => undefined);
 }
 
 /** Await the latest cloud write kicked off by a live-session mutation.
@@ -1055,20 +1074,28 @@ export async function hydrateLiveSessionOwnersFromCloud(): Promise<{ settled: bo
     // Local writes landed while the cloud read was in flight: never
     // overwrite them with the stale whole-document snapshot. The live
     // map holds the in-boot records — it wins per session; cloud-only
-    // ids are adopted (TTL-filtered). The merged state is deliberately
-    // NOT pushed up from inside the hydrate (see sessionOwnership.ts):
-    // the push would rest on a stale pre-write cloud read, and the
-    // local writes reach the cloud through their own gated save path.
+    // ids are adopted (TTL-filtered), except ids that were in the
+    // file at hydrate start but are gone from the live map: those
+    // were closed/pruned in the window and adopting them would
+    // resurrect a dead session's ownership (R2-P2-S07-H2).
     if (cloud) {
       const owners = fresh(cloud.data);
       let added = false;
       for (const [id, rec] of Object.entries(owners)) {
+        if (file && Object.prototype.hasOwnProperty.call(file.owners, id)) continue;
         if (!liveSessionOwners.has(id)) {
           liveSessionOwners.set(id, rec);
           added = true;
         }
       }
       if (added) writeLiveOwnersFile(liveOwnersSnapshot());
+      // R2-P2-S07-H2: re-queue ONE save of the post-merge state —
+      // the in-window writes' own saves were dropped by the save
+      // gate while the load was unsettled and nothing re-pushed them.
+      // Only on a successful cloud read (cloud non-null): on a failed
+      // read pushing the possibly incomplete local map could wipe
+      // records never seen here.
+      queueLiveOwnersCloudSave(liveOwnersSnapshot(), Date.now());
     }
     return { settled: true, fromCloud: cloud !== null };
   }
@@ -1101,19 +1128,32 @@ export async function hydrateLiveSessionOwnersFromCloud(): Promise<{ settled: bo
  * No-op when there is no mirror. */
 export async function ensureLiveSessionOwnersReady(): Promise<void> {
   if (liveOwnersHydrated || !liveOwnersMirror) return;
-  if (liveOwnersHydratePromise) {
-    await liveOwnersHydratePromise;
-    return;
-  }
-  if (Date.now() - liveOwnersLastHydrateAttemptMs < LIVE_OWNERS_HYDRATE_RETRY_MS) return;
-  liveOwnersLastHydrateAttemptMs = Date.now();
-  liveOwnersHydratePromise = hydrateLiveSessionOwnersFromCloud()
-    .catch(() => ({ settled: false, fromCloud: false }))
-    .then(({ settled }) => {
-      if (settled) liveOwnersHydrated = true;
+  if (Date.now() < liveOwnersHydrateCooldownUntilMs) return;
+  if (!liveOwnersHydratePromise) {
+    if (Date.now() - liveOwnersLastHydrateAttemptMs < LIVE_OWNERS_HYDRATE_RETRY_MS) return;
+    liveOwnersLastHydrateAttemptMs = Date.now();
+    const attempt = hydrateLiveSessionOwnersFromCloud()
+      .catch(() => ({ settled: false, fromCloud: false }))
+      .then(({ settled }) => {
+        if (settled) liveOwnersHydrated = true;
+      });
+    liveOwnersHydratePromise = attempt;
+    void attempt.then(() => {
+      if (liveOwnersHydratePromise === attempt) liveOwnersHydratePromise = null;
     });
-  await liveOwnersHydratePromise;
-  liveOwnersHydratePromise = null;
+  }
+  // R2-P2-S07-M1: bound the await (a hung load used to stall every
+  // live route indefinitely) and cool down after a timeout instead
+  // of re-awaiting the same hung hydrate per request.
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = await Promise.race([
+    liveOwnersHydratePromise.then(() => false),
+    new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(true), LIVE_OWNERS_HYDRATE_TIMEOUT_MS);
+      timer.unref?.();
+    }),
+  ]).finally(() => { if (timer !== undefined) clearTimeout(timer); });
+  if (timedOut) liveOwnersHydrateCooldownUntilMs = Date.now() + LIVE_OWNERS_HYDRATE_COOLDOWN_MS;
 }
 
 /** Re-adopt surviving worker sessions after a (re)start: probe every
@@ -1253,6 +1293,7 @@ export function resetLiveSessionOwnersForTests(): void {
   liveOwnersHydrated = false;
   liveOwnersHydratePromise = null;
   liveOwnersLastHydrateAttemptMs = 0;
+  liveOwnersHydrateCooldownUntilMs = 0;
   liveOwnersWriteSeq = 0;
   pendingLiveOwnersCloudSave = null;
   try {
@@ -1270,6 +1311,7 @@ export function dropLiveSessionOwnersCacheForTests(): void {
   liveOwnersHydrated = false;
   liveOwnersHydratePromise = null;
   liveOwnersLastHydrateAttemptMs = 0;
+  liveOwnersHydrateCooldownUntilMs = 0;
 }
 
 /** S03-M1 (R2): the cap probe must never delete a live record on a
@@ -2588,7 +2630,9 @@ export function setCookieStoreOwnersFileForTests(filePath: string | null): void 
   cookieClaimsHydrated = false;
   cookieClaimsHydratePromise = null;
   cookieClaimsLastHydrateAttemptMs = 0;
+  cookieClaimsHydrateCooldownUntilMs = 0;
   cookieClaimsWriteSeq = 0;
+  cookieClaimsReleasedBeforeHydrate.clear();
 }
 
 function cookieStoreOwnersFilePath(): string {
@@ -2613,6 +2657,17 @@ let pendingCookieClaimsCloudSave: Promise<void> | null = null;
  * snapshot — see hydrateCookieStoreClaimsFromCloud. */
 let cookieClaimsWriteSeq = 0;
 const COOKIE_CLAIMS_HYDRATE_RETRY_MS = 60_000;
+/** R2-P2-S07-H2: stores released while the claims were not yet
+ * hydrated — the write-during-hydrate merge must not adopt the cloud
+ * claim back over the release. Cleared once a hydrate settles. */
+const cookieClaimsReleasedBeforeHydrate = new Set<CookieStoreKind>();
+/** R2-P2-S07-M1: bound on awaiting the in-flight hydrate in
+ * ensureCookieStoreClaimsReady plus a file-only cooldown after a
+ * timeout, so a hung Firestore load cannot stall every cookie route
+ * (or the revoke handler's claim release, R2-P2-S07-L1). */
+const COOKIE_CLAIMS_HYDRATE_TIMEOUT_MS = 10_000;
+const COOKIE_CLAIMS_HYDRATE_COOLDOWN_MS = 60_000;
+let cookieClaimsHydrateCooldownUntilMs = 0;
 
 /** Install the cloud mirror (production: initDurableRegistries at
  * boot; tests: an in-memory fake). Pass null for explicit no-cloud. */
@@ -2621,7 +2676,9 @@ export function setCookieStoreOwnersMirror(mirror: CloudMirror<CookieStoreClaims
   cookieClaimsHydrated = false;
   cookieClaimsHydratePromise = null;
   cookieClaimsLastHydrateAttemptMs = 0;
+  cookieClaimsHydrateCooldownUntilMs = 0;
   cookieClaimsWriteSeq = 0;
+  cookieClaimsReleasedBeforeHydrate.clear();
 }
 /** Test-only alias with the ForTests naming used by the other setters. */
 export function setCookieStoreOwnersMirrorForTests(mirror: CloudMirror<CookieStoreClaims> | null): void {
@@ -2690,21 +2747,28 @@ export async function hydrateCookieStoreClaimsFromCloud(): Promise<{ settled: bo
     // A claim landed while the cloud read was in flight: never
     // overwrite it with the stale whole-document snapshot. The live
     // cache holds the in-boot claim — it wins per store; a cloud-only
-    // claim (a store the local side never claimed) is adopted. The
-    // merged state is deliberately NOT pushed up from inside the
-    // hydrate (see sessionOwnership.ts): the push would rest on a
-    // stale pre-claim cloud read, and the local write reaches the
-    // cloud through its own gated save path.
+    // claim (a store the local side never claimed) is adopted, except
+    // a store released in the window (R2-P2-S07-H2 tombstone —
+    // adopting it would resurrect the released claim at once).
     const live = loadCookieStoreClaims();
     if (cloud) {
       let added = false;
       for (const store of ['google', 'site'] as const) {
+        if (cookieClaimsReleasedBeforeHydrate.has(store)) continue;
         if (!live[store] && cloud.data[store]) {
           live[store] = cloud.data[store];
           added = true;
         }
       }
       if (added) writeCookieStoreClaimsFile(live);
+      // R2-P2-S07-H2: re-queue ONE save of the post-merge state —
+      // the in-window writes' own saves were dropped by the save
+      // gate while the load was unsettled and nothing re-pushed them,
+      // so a release in the window resurrected from the cloud after
+      // the next redeploy. Only on a successful cloud read (cloud
+      // non-null): on a failed read pushing the possibly incomplete
+      // local claims could wipe a claim never seen here.
+      queueCookieClaimsCloudSave(live, Date.now());
     }
     return { settled: true, fromCloud: cloud !== null };
   }
@@ -2735,19 +2799,34 @@ export async function hydrateCookieStoreClaimsFromCloud(): Promise<{ settled: bo
  * 403s. No-op when there is no mirror. */
 export async function ensureCookieStoreClaimsReady(): Promise<void> {
   if (cookieClaimsHydrated || !cookieClaimsMirror) return;
-  if (cookieClaimsHydratePromise) {
-    await cookieClaimsHydratePromise;
-    return;
-  }
-  if (Date.now() - cookieClaimsLastHydrateAttemptMs < COOKIE_CLAIMS_HYDRATE_RETRY_MS) return;
-  cookieClaimsLastHydrateAttemptMs = Date.now();
-  cookieClaimsHydratePromise = hydrateCookieStoreClaimsFromCloud()
-    .catch(() => ({ settled: false, fromCloud: false }))
-    .then(({ settled }) => {
-      if (settled) cookieClaimsHydrated = true;
+  if (Date.now() < cookieClaimsHydrateCooldownUntilMs) return;
+  if (!cookieClaimsHydratePromise) {
+    if (Date.now() - cookieClaimsLastHydrateAttemptMs < COOKIE_CLAIMS_HYDRATE_RETRY_MS) return;
+    cookieClaimsLastHydrateAttemptMs = Date.now();
+    const attempt = hydrateCookieStoreClaimsFromCloud()
+      .catch(() => ({ settled: false, fromCloud: false }))
+      .then(({ settled }) => {
+        if (settled) {
+          cookieClaimsHydrated = true;
+          cookieClaimsReleasedBeforeHydrate.clear();
+        }
+      });
+    cookieClaimsHydratePromise = attempt;
+    void attempt.then(() => {
+      if (cookieClaimsHydratePromise === attempt) cookieClaimsHydratePromise = null;
     });
-  await cookieClaimsHydratePromise;
-  cookieClaimsHydratePromise = null;
+  }
+  // R2-P2-S07-M1: bound the await and cool down after a timeout
+  // instead of re-awaiting the same hung hydrate per request.
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = await Promise.race([
+    cookieClaimsHydratePromise.then(() => false),
+    new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(true), COOKIE_CLAIMS_HYDRATE_TIMEOUT_MS);
+      timer.unref?.();
+    }),
+  ]).finally(() => { if (timer !== undefined) clearTimeout(timer); });
+  if (timedOut) cookieClaimsHydrateCooldownUntilMs = Date.now() + COOKIE_CLAIMS_HYDRATE_COOLDOWN_MS;
 }
 
 /** Await the latest cloud write kicked off by a claim/release (the
@@ -2755,12 +2834,22 @@ export async function ensureCookieStoreClaimsReady(): Promise<void> {
  * Firestore can never stall a cookie route — the file is the fallback
  * and the next hydrate adopts it up. */
 export async function flushCookieStoreClaimsToCloud(): Promise<void> {
+  // R2-P2-S07-H2: wait (inside the same 10 s bound) for an in-flight
+  // hydrate first — the durable copy of a claim/release made in that
+  // window is the post-merge re-push queued when it settles.
+  const deadline = Date.now() + 10000;
+  const bounded = async (p: Promise<unknown>): Promise<void> => {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      p.catch(() => undefined),
+      new Promise<void>((resolve) => { timer = setTimeout(resolve, remaining); }),
+    ]).finally(() => { if (timer !== undefined) clearTimeout(timer); });
+  };
+  if (cookieClaimsHydratePromise) await bounded(cookieClaimsHydratePromise);
   const pending = pendingCookieClaimsCloudSave;
-  if (!pending) return;
-  await Promise.race([
-    pending.catch(() => undefined),
-    new Promise<void>((resolve) => setTimeout(() => { resolve(); }, 10000)),
-  ]);
+  if (pending) await bounded(pending);
 }
 
 function loadCookieStoreClaims(): CookieStoreClaims {
@@ -2799,11 +2888,24 @@ function saveCookieStoreClaims(): void {
   // already holds it; routes await flushCookieStoreClaimsToCloud()
   // before responding so the claim is durable before the user sees
   // success). A failed cloud save resolves, never throws.
-  if (cookieClaimsMirror) {
-    pendingCookieClaimsCloudSave = cookieClaimsMirror
-      .save({ ...snapshot, google: snapshot.google ? { ...snapshot.google } : null, site: snapshot.site ? { ...snapshot.site } : null }, Date.now())
-      .catch(() => undefined);
-  }
+  queueCookieClaimsCloudSave(snapshot, Date.now());
+}
+
+/** R2-P2-S07-H2: append one cloud save to the serial chain (same
+ * shape as pairingRegistry) so a slow earlier save can never complete
+ * after a newer one and regress the whole-document cloud record. */
+function queueCookieClaimsCloudSave(snapshot: CookieStoreClaims, updatedAtMs: number): void {
+  const mirror = cookieClaimsMirror;
+  if (!mirror) return;
+  const copy: CookieStoreClaims = {
+    google: snapshot.google ? { ...snapshot.google } : null,
+    site: snapshot.site ? { ...snapshot.site } : null,
+  };
+  const prev = pendingCookieClaimsCloudSave ?? Promise.resolve();
+  pendingCookieClaimsCloudSave = prev
+    .catch(() => undefined)
+    .then(() => mirror.save(copy, updatedAtMs))
+    .catch(() => undefined);
 }
 
 /** The persisted owner of one store, or null when it is unclaimed.
@@ -2859,11 +2961,13 @@ export function claimCookieStoreOwner(store: CookieStoreKind, ownerKey: string):
   if (current === null) {
     if (!isOwnerKey(ownerKey)) return;
     claims[store] = { owner: ownerKey, claimedAt: Date.now() };
+    cookieClaimsReleasedBeforeHydrate.delete(store);
     saveCookieStoreClaims();
     return;
   }
   if (current === UNKNOWN_COOKIE_STORE_OWNER && isOwnerPairing(ownerKey)) {
     claims[store] = { owner: ownerKey, claimedAt: Date.now() };
+    cookieClaimsReleasedBeforeHydrate.delete(store);
     saveCookieStoreClaims();
   }
 }
@@ -2884,12 +2988,14 @@ export function tryClaimCookieStoreOwner(store: CookieStoreKind, ownerKey: strin
   if (current === null) {
     if (!isOwnerKey(ownerKey)) return false;
     claims[store] = { owner: ownerKey, claimedAt: Date.now() };
+    cookieClaimsReleasedBeforeHydrate.delete(store);
     saveCookieStoreClaims();
     return true;
   }
   if (current === ownerKey) return true;
   if (current === UNKNOWN_COOKIE_STORE_OWNER && isOwnerPairing(ownerKey)) {
     claims[store] = { owner: ownerKey, claimedAt: Date.now() };
+    cookieClaimsReleasedBeforeHydrate.delete(store);
     saveCookieStoreClaims();
     return true;
   }
@@ -2902,8 +3008,20 @@ export function tryClaimCookieStoreOwner(store: CookieStoreKind, ownerKey: strin
  * Google claim, or vice versa). */
 export function releaseCookieStoreOwner(store: CookieStoreKind): void {
   const claims = loadCookieStoreClaims();
-  if (claims[store] === null) return;
+  if (claims[store] === null) {
+    // R2-P2-S07-H2: even a locally-unclaimed store may hold a cloud
+    // claim the pending hydrate has not merged yet — tombstone the
+    // release so the merge cannot adopt it back, and count a write
+    // (saveCookieStoreClaims bumps the write seq) so the merge branch
+    // runs and its post-merge push carries the released state.
+    if (!cookieClaimsHydrated && cookieClaimsMirror) {
+      cookieClaimsReleasedBeforeHydrate.add(store);
+      saveCookieStoreClaims();
+    }
+    return;
+  }
   claims[store] = null;
+  if (!cookieClaimsHydrated && cookieClaimsMirror) cookieClaimsReleasedBeforeHydrate.add(store);
   saveCookieStoreClaims();
 }
 
@@ -2918,6 +3036,11 @@ export function releaseCookieStoreOwner(store: CookieStoreKind): void {
 export function restoreCookieStoreOwner(store: CookieStoreKind, previousOwner: string | null): void {
   const claims = loadCookieStoreClaims();
   claims[store] = previousOwner === null ? null : { owner: previousOwner, claimedAt: Date.now() };
+  if (previousOwner === null) {
+    if (!cookieClaimsHydrated && cookieClaimsMirror) cookieClaimsReleasedBeforeHydrate.add(store);
+  } else {
+    cookieClaimsReleasedBeforeHydrate.delete(store);
+  }
   saveCookieStoreClaims();
 }
 
@@ -2951,6 +3074,7 @@ export async function sealCookieStoreIfOccupied(
   const claims = loadCookieStoreClaims();
   if (claims[store] !== null) return;
   claims[store] = { owner: UNKNOWN_COOKIE_STORE_OWNER, claimedAt: Date.now() };
+  cookieClaimsReleasedBeforeHydrate.delete(store);
   saveCookieStoreClaims();
 }
 
@@ -2971,7 +3095,9 @@ export function resetCookieStoreOwnersForTests(): void {
   cookieClaimsHydrated = false;
   cookieClaimsHydratePromise = null;
   cookieClaimsLastHydrateAttemptMs = 0;
+  cookieClaimsHydrateCooldownUntilMs = 0;
   cookieClaimsWriteSeq = 0;
+  cookieClaimsReleasedBeforeHydrate.clear();
   pendingCookieClaimsCloudSave = null;
   try {
     fs.unlinkSync(cookieStoreOwnersFilePath());
@@ -2984,6 +3110,8 @@ export function dropCookieStoreOwnersCacheForTests(): void {
   cookieClaimsHydrated = false;
   cookieClaimsHydratePromise = null;
   cookieClaimsLastHydrateAttemptMs = 0;
+  cookieClaimsHydrateCooldownUntilMs = 0;
+  cookieClaimsReleasedBeforeHydrate.clear();
 }
 
 /** All-sites import uses the same status shape (counts/domains only,

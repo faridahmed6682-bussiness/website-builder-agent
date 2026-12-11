@@ -171,8 +171,12 @@ export function firestoreMirror<T>(
     async save(data: T, updatedAtMs: number): Promise<void> {
       try {
         await ref.set({ updatedAtMs, schemaVersion: SCHEMA_VERSION, data }, { merge: false });
-      } catch {
+      } catch (err: unknown) {
         // Best-effort: the file still holds the snapshot.
+        // R2-P2-S07-L3: log it (value-free) — a silently failing save
+        // (e.g. the document outgrowing Firestore's 1 MiB limit) meant
+        // revocations stopped being durable with no signal anywhere.
+        console.error(`[durable-registries] Cloud save failed for ${docId} (file copy kept):`, err instanceof Error ? err.message : 'unknown error');
       }
     },
     async delete(): Promise<void> {
@@ -227,9 +231,13 @@ export function saveGatedMirror<T>(mirror: CloudMirror<T> | null): CloudMirror<T
  * a hung Firestore pushed the stale file snapshot (which the
  * not-yet-finished hydrate would have replaced with newer cloud
  * data) straight to Firestore and rolled the cloud registry back.
- * While the gate is closed the file still holds the write, and the
- * hydrate's own merge pushes a strictly-newer file up — so a dropped
- * save is never lost, it is adopted on the next hydrate. The gate
+ * While the gate is closed the file still holds the write.
+ * R2-P2-S07-H2: a dropped save is re-pushed by the registry itself —
+ * each hydrate's write-during-hydrate merge branch queues one save of
+ * the post-merge state once the load has settled (and deletion
+ * tombstones stop the merge resurrecting records deleted in the
+ * window) — so a revoke/release in the window is durable instead of
+ * resurrecting after the next redeploy. The gate
  * opens exactly when `load` settles because the hydrate's merge
  * (cache + file write) runs synchronously right after that await,
  * so no other code can interleave a stale save between the load
@@ -239,7 +247,8 @@ export function saveGatedMirror<T>(mirror: CloudMirror<T> | null): CloudMirror<T
  * read and its load resolving is dropped from the cloud save and can
  * be overwritten in the file by a cloud-wins merge — the record is
  * re-derivable (first-use claim on next use), unlike a rolled-back
- * registry. */
+ * registry. (Writes after the mirror is installed but before the
+ * hydrate starts take the file-wins push-up path instead.) */
 export async function initDurableRegistries(): Promise<{ hydratedFromCloud: number }> {
   const mirrors = {
     cookieClaims: saveGatedMirror(firestoreMirror(COOKIE_STORE_OWNERS_DOC, validateCookieStoreClaims)),

@@ -106,7 +106,9 @@ export function setSessionOwnersFileForTests(filePath: string | null): void {
   ownersHydrated = false;
   ownersHydratePromise = null;
   ownersLastHydrateAttemptMs = 0;
+  ownersHydrateCooldownUntilMs = 0;
   ownersWriteSeq = 0;
+  ownersDeletedBeforeHydrate.clear();
 }
 
 function ownersFilePath(): string {
@@ -128,6 +130,13 @@ let pendingOwnersCloudSave: Promise<void> | null = null;
  * stale whole-document cloud snapshot — see
  * hydrateSessionOwnersFromCloud. */
 let ownersWriteSeq = 0;
+/** R2-P2-S07-H2: session ids pruned while the registry was not yet
+ * hydrated — the write-during-hydrate merge must not adopt them back
+ * from the cloud snapshot. Cleared once a hydrate settles. */
+const ownersDeletedBeforeHydrate = new Set<string>();
+/** R2-P2-S07-M1: file-only cooldown after a hydrate-await timeout, so
+ * a hung Firestore is not re-awaited for a full timeout per request. */
+let ownersHydrateCooldownUntilMs = 0;
 /** S07-H1: an unsettled hydrate attempt (neither side had a record)
  * retries after this, not after a minute — the old 60 s throttle let
  * ensure*Ready return "ready" for a full minute without having
@@ -138,6 +147,8 @@ const OWNERS_HYDRATE_RETRY_MS = 5_000;
  * a hung Firestore load stalls a first-touch request for at most
  * this long instead of indefinitely. */
 const OWNERS_HYDRATE_TIMEOUT_MS = 10_000;
+/** R2-P2-S07-M1: file-only cooldown after a hydrate-await timeout. */
+const OWNERS_HYDRATE_COOLDOWN_MS = 60_000;
 
 /** Install the cloud mirror (production: initDurableRegistries at
  * boot; tests: an in-memory fake). Pass null for explicit no-cloud. */
@@ -146,7 +157,9 @@ export function setSessionOwnersMirror(mirror: CloudMirror<SessionOwnersSnapshot
   ownersHydrated = false;
   ownersHydratePromise = null;
   ownersLastHydrateAttemptMs = 0;
+  ownersHydrateCooldownUntilMs = 0;
   ownersWriteSeq = 0;
+  ownersDeletedBeforeHydrate.clear();
 }
 /** Test-only alias with the ForTests naming used by the other setters. */
 export function setSessionOwnersMirrorForTests(mirror: CloudMirror<SessionOwnersSnapshot> | null): void {
@@ -205,9 +218,10 @@ function writeOwnersFile(snapshot: SessionOwnersSnapshot): void {
  * hydrate that finds local writes landed while the cloud read was in
  * flight MERGES instead of overwriting: the live cache (which holds
  * the in-boot claims) wins for ids present locally, cloud-only ids
- * are adopted, and the merged state is NOT pushed up from inside the
- * hydrate (audit B1 / S16 F8 — the push would rest on a stale
- * pre-claim cloud read). A slow boot hydrate can therefore no longer
+ * are adopted (pruned-in-window ids excepted), and the post-merge
+ * state is re-pushed once (R2-P2-S07-H2 — the in-window writes' own
+ * saves were dropped by the save gate). A slow boot hydrate can
+ * therefore no longer
  * clobber a session claim written in the window. */
 export function hydrateSessionOwnersFromCloud(): Promise<{ settled: boolean; fromCloud: boolean }> {
   if (ownersHydratePromise) return ownersHydratePromise;
@@ -219,7 +233,10 @@ export function hydrateSessionOwnersFromCloud(): Promise<{ settled: boolean; fro
     // A settled attempt — including one boot started directly, not via
     // ensureSessionOwnersReady — marks the registry ready, so the
     // first request does not re-read the cloud for nothing.
-    if (result.settled) ownersHydrated = true;
+    if (result.settled) {
+      ownersHydrated = true;
+      ownersDeletedBeforeHydrate.clear();
+    }
     // An unsettled attempt (neither side had a record) may retry
     // after OWNERS_HYDRATE_RETRY_MS — including one boot started,
     // so a down Firestore is not re-read on every request.
@@ -247,18 +264,14 @@ async function runSessionOwnersHydrate(): Promise<{ settled: boolean; fromCloud:
     // Local writes landed while the cloud read was in flight: never
     // overwrite them with the stale whole-document snapshot. Merge
     // cloud-only ids into the live cache (the file already holds the
-    // local writes). The merged state is deliberately NOT pushed up
-    // from inside the hydrate (audit B1 / S16 F8): the push would be
-    // based on a cloud read that began before the claim, is
-    // whole-document last-write-wins, and would stamp an older
-    // updatedAtMs — clobbering newer cloud state. The adopted
-    // cloud-only ids already exist in the cloud, and local writes
-    // reach the cloud through their own gated claim/save path, so
-    // nothing is lost by not pushing here.
+    // local writes), skipping ids pruned in the window
+    // (R2-P2-S07-H2 tombstones — adopting them would resurrect a
+    // pruned record at once).
     const live = loadOwners();
     if (cloud) {
       let added = false;
       for (const [id, rec] of Object.entries(cloud.data)) {
+        if (ownersDeletedBeforeHydrate.has(id)) continue;
         if (!Object.prototype.hasOwnProperty.call(live, id)) {
           live[id] = rec;
           added = true;
@@ -271,6 +284,16 @@ async function runSessionOwnersHydrate(): Promise<{ settled: boolean; fromCloud:
           /* S07-L1: a failed file write must not break the hydrate */
         }
       }
+      // R2-P2-S07-H2: re-queue ONE save of the post-merge state. The
+      // local writes' own saves were dropped by the save gate while
+      // the load was unsettled (saveGatedMirror) and nothing re-pushed
+      // them, so a claim/prune in the window stayed file-only and was
+      // lost (or resurrected) at the next redeploy. This pushes the
+      // merged live state — a superset of the cloud record just read —
+      // through the serial chain, and only when the cloud read
+      // actually succeeded; on a failed read (cloud null) pushing the
+      // possibly incomplete local state could wipe unseen records.
+      queueOwnersCloudSave(live, Date.now());
     }
     return { settled: true, fromCloud: cloud !== null };
   }
@@ -307,10 +330,12 @@ async function runSessionOwnersHydrate(): Promise<{ settled: boolean; fromCloud:
  * load used to stall every first-touch /api request until the load
  * resolved, because the 15 s boot bound does not apply at first
  * touch. On timeout the request proceeds file-only; the hydrate keeps
- * running in the background and a later call re-awaits it (throttled
- * by OWNERS_HYDRATE_RETRY_MS once it settles or fails). */
+ * running in the background. R2-P2-S07-M1: a timeout arms a cooldown
+ * — later calls serve file-only until it expires instead of
+ * re-awaiting the same hung hydrate per request. */
 export async function ensureSessionOwnersReady(): Promise<void> {
   if (ownersHydrated || !ownersMirror) return;
+  if (Date.now() < ownersHydrateCooldownUntilMs) return;
   if (!ownersHydratePromise) {
     if (Date.now() - ownersLastHydrateAttemptMs < OWNERS_HYDRATE_RETRY_MS) return;
     ownersLastHydrateAttemptMs = Date.now();
@@ -327,7 +352,10 @@ export async function ensureSessionOwnersReady(): Promise<void> {
   ]).finally(() => {
     if (timeout !== undefined) clearTimeout(timeout);
   });
-  if (result.timedOut) return;
+  if (result.timedOut) {
+    ownersHydrateCooldownUntilMs = Date.now() + OWNERS_HYDRATE_COOLDOWN_MS;
+    return;
+  }
   if (result.settled) ownersHydrated = true;
 }
 
@@ -335,12 +363,23 @@ export async function ensureSessionOwnersReady(): Promise<void> {
  * already holds it synchronously). Races a 10 s timer so a hung
  * Firestore can never stall a request. */
 export async function flushSessionOwnersToCloud(): Promise<void> {
+  // R2-P2-S07-H2: as flushPairingRegistryToCloud — wait (inside the
+  // same 10 s bound) for an in-flight hydrate first, because the
+  // durable copy of a write made in that window is the post-merge
+  // re-push queued when the hydrate settles.
+  const deadline = Date.now() + 10000;
+  const bounded = async (p: Promise<unknown>): Promise<void> => {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      p.catch(() => undefined),
+      new Promise<void>((resolve) => { timer = setTimeout(resolve, remaining); }),
+    ]).finally(() => { if (timer !== undefined) clearTimeout(timer); });
+  };
+  if (ownersHydratePromise) await bounded(ownersHydratePromise);
   const pending = pendingOwnersCloudSave;
-  if (!pending) return;
-  await Promise.race([
-    pending.catch(() => undefined),
-    new Promise<void>((resolve) => setTimeout(() => { resolve(); }, 10000)),
-  ]);
+  if (pending) await bounded(pending);
 }
 
 /** R3 MEMORY L4: the registry had no cap, no TTL, and the whole file
@@ -421,6 +460,9 @@ export function pruneSessionOwners(
       if (!doomed.has(id)) kept[id] = owners[id];
     }
     ownersCache = kept;
+    if (!ownersHydrated && ownersMirror) {
+      for (const id of doomed) ownersDeletedBeforeHydrate.add(id);
+    }
     saveOwners();
   }
   return evicted;
@@ -479,7 +521,9 @@ export function resetSessionOwnershipForTests(): void {
   ownersHydrated = false;
   ownersHydratePromise = null;
   ownersLastHydrateAttemptMs = 0;
+  ownersHydrateCooldownUntilMs = 0;
   ownersWriteSeq = 0;
+  ownersDeletedBeforeHydrate.clear();
 }
 
 function sessionHasStoredData(sessionId: string): boolean {
@@ -549,6 +593,7 @@ export function claimSession(sessionId: string, ownerKey: string): void {
   if (Object.prototype.hasOwnProperty.call(owners, id)) return;
   if (sessionHasStoredData(id)) return; // pre-existing data: legacy-owned
   owners[id] = { owner: ownerKey, createdAt: Date.now() };
+  ownersDeletedBeforeHydrate.delete(id);
   // R3 MEMORY L4: keep the registry bounded. pruneSessionOwners saves
   // the file itself when it evicts anything, so the plain save below
   // runs only when nothing was pruned — one whole-file write per claim.

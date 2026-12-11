@@ -313,9 +313,13 @@ export function isOwnerRequest(req: { headers: { cookie?: string | string[] } })
 /** Mint a pairing id and set the cookie. When the request already carries
  * a valid pairing id (re-pairing the same browser), keep it — re-pairing
  * must not silently move the browser to a fresh GitHub slot. Returns the
- * pairing id in use. */
-export function setPairingIdCookie(req: Request, res: Response): string {
-  const existing = resolvePairingId(req);
+ * pairing id in use. R2-P2-S07-M2: `forceNew` mints a fresh id even when
+ * the request carries one — clearing the cookie first does NOT do this
+ * (resolvePairingId still reads the revoked id off the request, so the
+ * old clear-then-set sequence re-issued the revoked id itself). Callers
+ * pass forceNew when the presented id is revoked. */
+export function setPairingIdCookie(req: Request, res: Response, opts?: { forceNew?: boolean }): string {
+  const existing = opts?.forceNew ? null : resolvePairingId(req);
   const id = existing || crypto.randomBytes(16).toString('hex');
   res.cookie(PAIRING_COOKIE, id, {
     httpOnly: true,

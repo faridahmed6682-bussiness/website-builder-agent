@@ -882,8 +882,9 @@ export async function startServer() {
       next();
       return;
     }
-    await ensurePairingRegistryReady();
-    await ensureSessionOwnersReady();
+    // R2-P2-S07-M1: concurrent, not sequential — a hung Firestore
+    // must not stack both registries' hydrate bounds on one request.
+    await Promise.all([ensurePairingRegistryReady(), ensureSessionOwnersReady()]);
     if (isPairingRevoked(resolvePairingId(req))) {
       res.status(403).json({ success: false, error: 'This browser pairing was revoked by the owner. Pair again to continue.' });
       return;
@@ -940,11 +941,13 @@ export async function startServer() {
     // a slow boot hydrate would hand owner powers to a stranger.
     await ensurePairingRegistryReady();
     // S18-M4 (R1): a revoked pairing id must never be revived by
-    // re-pairing — clear the cookie first so a fresh id is minted.
-    if (isPairingRevoked(resolvePairingId(req))) clearPairingIdCookie(res, req);
+    // re-pairing — mint a fresh id. R2-P2-S07-M2: forceNew, not
+    // clear-then-set (setPairingIdCookie re-read the revoked id off
+    // the request and re-issued it).
+    const presentedRevoked = isPairingRevoked(resolvePairingId(req));
     // Multi-user (Feature B): mint (or keep, on re-pair) this browser's
     // pairing id — it selects the browser's own GitHub token slot.
-    const pairingId = setPairingIdCookie(req, res);
+    const pairingId = setPairingIdCookie(req, res, { forceNew: presentedRevoked });
     // S18-M4 (R1): record the pairing server-side so the owner can list
     // and revoke it (best-effort — pairing must never fail on registry IO).
     try { registerPairing(pairingId); } catch { /* registry write failed — pairing still succeeds */ }
@@ -967,10 +970,14 @@ export async function startServer() {
   // Reveals only the caller's own id (already in its cookie) — never
   // another pairing's. No auth gate: an unpaired caller simply gets
   // pairingId null / isOwner false.
-  app.get('/api/auth/me', (req, res) => {
+  app.get('/api/auth/me', toAsyncHandler(async (req, res) => {
+    // R2-P2-S07-L2: /api/auth/* is exempt from the middleware hydrate,
+    // so ensure here — otherwise a slow boot hydrate tells the owner
+    // UI isOwner:false until some other /api call hydrates.
+    await ensurePairingRegistryReady();
     const pairingId = resolvePairingId(req);
     res.json({ pairingId, isOwner: pairingId !== null && isOwnerPairing(pairingId) });
-  });
+  }));
   // Local / Termux session bootstrap: only active when neither server-lock
   // nor Google sign-in is configured. Mints the same-origin nexus_pair_id
   // cookie required by WS routes (/api/voice/live) and claims owner on first
@@ -990,8 +997,7 @@ export async function startServer() {
     // S07-H1: hydrate before any registry read — the owner-claim below
     // is first-pair-wins on an empty registry after a slow boot hydrate.
     await ensurePairingRegistryReady();
-    if (isPairingRevoked(resolvePairingId(req))) clearPairingIdCookie(res, req);
-    const pairingId = setPairingIdCookie(req, res);
+    const pairingId = setPairingIdCookie(req, res, { forceNew: isPairingRevoked(resolvePairingId(req)) });
     try {
       // R2-P1-S07-L1: register unconditionally — registration is not an
       // owner grant (registerPairing only claims isOwner when no owner
@@ -1011,10 +1017,40 @@ export async function startServer() {
     // chats/projects stay owned by the id; re-pairing mints a fresh one.)
     // S07-H1: hydrate first so the removal targets the hydrated state,
     // then flush so the deletion reaches the cloud (bounded 10 s).
-    await ensurePairingRegistryReady();
+    // R2-P2-S07-L1/M3: hydrate the cookie-store claims too, so the
+    // claim release below reads the durable record, not a stale file.
+    await Promise.all([ensurePairingRegistryReady(), ensureCookieStoreClaimsReady()]);
     const pairingId = resolvePairingId(req);
     try { removePairing(pairingId || ''); } catch { /* registry write failed — unpair still succeeds */ }
     await flushPairingRegistryToCloud();
+    // R2-P2-S07-M3: mirror the revoke handler's work/claim cleanup.
+    // Unpair used to leave detached/live turns, queued/working jobs,
+    // voice/screencast sessions and cookie-store claims running under
+    // the removed id — worse than revoked work, because the pump /
+    // resume revocation checks read a deleted record as not-revoked
+    // and the owner-cancel override requires a revoked record, so
+    // nobody could stop it. Removal above already cleared any owner
+    // flag, so cancelTurnsForOwner matches this pairing exactly and
+    // cannot touch legacy turns. Best-effort: unpair already succeeded.
+    if (pairingId) {
+      const unpairedOwner = ownerKeyForPairing(pairingId);
+      closeVoiceLiveSessionsForOwner(unpairedOwner).catch(() => undefined);
+      try { closeLiveScreencastsForOwner(unpairedOwner); } catch { /* unpair already recorded */ }
+      for (const store of ['google', 'site'] as const) {
+        if (getCookieStoreOwner(store) === unpairedOwner) releaseCookieStoreOwner(store);
+      }
+      await flushCookieStoreClaimsToCloud();
+      try {
+        // Guard: if the removal above failed and this pairing is
+        // still recorded as owner, ownerMatches would also match
+        // legacy turns — never cancel those on an unpair.
+        if (!isOwnerPairing(pairingId)) cancelTurnsForOwner(unpairedOwner);
+      } catch { /* unpair already recorded */ }
+      try {
+        const { working } = await cancelJobsForPairing(pairingId);
+        for (const jobId of working) cancelJobTurn(jobId);
+      } catch { /* unpair already recorded */ }
+    }
     // R2-P1-S06-L9: mirror revoke — best-effort delete the pairing's
     // stored GitHub token and Google identity, so orphaned credentials
     // do not accumulate under an id nobody holds anymore (the cookie
@@ -1050,7 +1086,10 @@ export async function startServer() {
     // S07-H1: hydrate before the owner gate + revoke — revoking
     // against a still-empty registry 404s a real pairing, and the
     // flush below makes the revocation durable in the cloud.
-    await ensurePairingRegistryReady();
+    // R2-P2-S07-L1: hydrate the cookie-store claims too — the claim
+    // release below used to read a possibly unhydrated cache, no-op,
+    // and let the later hydrate adopt a ghost claim for the revoked id.
+    await Promise.all([ensurePairingRegistryReady(), ensureCookieStoreClaimsReady()]);
     if (!isOwnerRequest(req)) {
       return res.status(403).json({ error: 'Pairing management belongs to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
     }
@@ -1086,6 +1125,9 @@ export async function startServer() {
     for (const store of ['google', 'site'] as const) {
       if (getCookieStoreOwner(store) === revokedOwner) releaseCookieStoreOwner(store);
     }
+    // R2-P2-S07-L1: flush the release — a redeploy right after revoke
+    // used to restore the claim from the cloud document.
+    await flushCookieStoreClaimsToCloud();
     // R2-P1-S07-H1: revoking must also stop the pairing's in-flight
     // work — its detached/live chat turns and its queued/running
     // background jobs — the same way voice/screencast are closed
@@ -1231,7 +1273,16 @@ export async function startServer() {
     // session owned by another pairing reads as unclaimed ('legacy')
     // here: an owner pairing could fetch it, while its real owner is
     // 403d from its own files until the late hydrate lands.
-    await ensureSessionOwnersReady();
+    // R2-P2-S07-L2: hydrate the pairing registry too and refuse a
+    // revoked pairing — revocation used to gate /api and the WS
+    // upgrades only, so a revoked browser kept fetching its own
+    // session's project files indefinitely, and ownerMatches read a
+    // stale isOwner cache.
+    await Promise.all([ensurePairingRegistryReady(), ensureSessionOwnersReady()]);
+    if (isPairingRevoked(resolvePairingId(req))) {
+      res.status(403).send('Access denied');
+      return;
+    }
     if (!ownerMatches(getSessionOwner(segment) ?? 'legacy', ownerKeyForPairing(resolvePairingId(req)))) {
       res.status(403).send('Access denied');
       return;
@@ -4668,18 +4719,18 @@ service cloud.firestore {
       // only after successful verification, and the verified profile is
       // then stored under the minted pairing.
       const profile = await verifyFirebaseIdToken(idToken);
-      // R2-P2-S06-M4: hydrate the registry and re-check revocation
-      // BEFORE minting/adopting/storing — the /api middleware ran
-      // before verification, so a revoke landing mid-sign-in (or a
-      // hydrate timeout serving an empty cache) used to leave a
-      // fresh identity stored under a revoked pairing.
+      // R2-P2-S07-M2: hydrate BEFORE resolving the pairing, and never
+      // store identity under a revoked id. Sign-in used to reuse a
+      // revoked pairing id: the identity revoke deleted was re-stored
+      // under the dead id, registerPairing no-opped (revoked), the
+      // response said success, and every later /api call 403'd — a
+      // lockout loop. A revoked presented id now mints a fresh pairing
+      // (forceNew, same as pair/local-session) before adoption/store.
       await ensurePairingRegistryReady();
-      let pairingId = resolvePairingId(req);
-      if (pairingId && isPairingRevoked(pairingId)) {
-        clearPairingIdCookie(res, req);
-        return res.status(403).json({ success: false, error: 'This browser pairing was revoked by the owner. Pair again to continue.' });
-      }
-      if (!pairingId) pairingId = setPairingIdCookie(req, res);
+      const presentedPairingId = resolvePairingId(req);
+      const presentedRevoked = presentedPairingId !== null && isPairingRevoked(presentedPairingId);
+      let pairingId = presentedRevoked ? null : presentedPairingId;
+      if (!pairingId) pairingId = setPairingIdCookie(req, res, { forceNew: presentedRevoked });
       // F9 legacy→pairing migration (2026-12-06): a browser that signed
       // in before the mint holds its identity ONLY in the legacy slot
       // (googleIdentities/legacy or data/google-identity.json). Adopt
@@ -4752,7 +4803,7 @@ service cloud.firestore {
         if (identity.role !== 'admin') relinquishOwnerPairing(pairingId);
         await flushPairingRegistryToCloud();
       } catch { /* registry write failed — sign-in still succeeds */ }
-      res.json({ success: true, uid: identity.uid, email: identity.email, name: identity.name ?? null, picture: identity.picture ?? null, role: identity.role });
+      res.json({ success: true, pairingId, uid: identity.uid, email: identity.email, name: identity.name ?? null, picture: identity.picture ?? null, role: identity.role });
     } catch (err: unknown) {
       // L6: the outer catch used to return 400 for every error,
       // including the storeFirebaseIdentity persistence failure
@@ -6608,6 +6659,12 @@ service cloud.firestore {
   // with a fake Response that buffers SSE events. The job's chat history is
   // saved under its sessionId, so the user can reopen it like any chat.
   async function runJobTurn(job: Job): Promise<{ summary: string; previewUrl?: string; filesChanged?: string[]; tokenUsage?: Job['tokenUsage'] }> {
+    // R2-P2-S07-H1: hydrate before the revocation check below — the
+    // pump may pick a job up while a slow boot hydrate is still in
+    // flight, and isPairingRevoked against an unhydrated (on Render:
+    // wiped) registry reads a revoked pairing as live. Bounded +
+    // cooled down inside ensure*Ready; a no-op once hydrated.
+    await Promise.all([ensurePairingRegistryReady(), ensureSessionOwnersReady()]);
     return new Promise((resolve, reject) => {
       // R2-P1-S07-H1: never run a job whose pairing was revoked after
       // the pump picked it up (defence in depth — the pump checks
@@ -6825,21 +6882,31 @@ service cloud.firestore {
   // check (one short-timeout nexus_users limit-1 read). A false here
   // means signed-in turns will see no keys until the store recovers.
   console.log(`[startup] Per-login key pool store reachable: ${String(await probeKeyPoolStore())}`);
+  // R4 S03-H1/H2/M5 + R2-P2-S07-H1 (incl. the merged S22-M5): hydrate
+  // the durable registries (cookie-store claims, session owners,
+  // pairings, live-session owners) from Firestore BEFORE listen() and
+  // before the job worker / interrupted-turn resume start — after a
+  // redeploy the first request must see the Firestore records, not a
+  // wiped data/ dir, and the pump/resume revocation checks must not
+  // run against an unhydrated registry (a revoked pairing's queued or
+  // interrupted work re-drove after restart whenever the hydrate lost
+  // the race). Bounded (15 s) and never throws: a Firestore outage
+  // degrades to the file fallback for this boot, and the cookie
+  // routes / live routes / pairing routes / /api middleware /
+  // /projects middleware retry the hydrate lazily on first touch
+  // (S07-H1). If the bound expires with a hydrate still in flight,
+  // runJobTurn and the resume wrapper below re-await the ensures
+  // (bounded, cooled down) before their revocation checks.
+  await initDurableRegistries();
+
   wireNexusScheduler();
   startJobWorker(runJobTurn);
-  void resumeInterruptedChatTurns().catch((e: unknown) => {
+  void (async () => {
+    await Promise.all([ensurePairingRegistryReady(), ensureSessionOwnersReady()]);
+    await resumeInterruptedChatTurns();
+  })().catch((e: unknown) => {
     console.error('[turnState] Failed to resume interrupted turns:', e);
   });
-
-  // R4 S03-H1/H2/M5: hydrate the durable registries (cookie-store
-  // claims, session owners, pairings, live-session owners) from
-  // Firestore BEFORE listen() — after a redeploy the first request
-  // must see the Firestore records, not a wiped data/ dir. Bounded
-  // (15 s) and never throws: a Firestore outage degrades to the
-  // file fallback for this boot, and the cookie routes / live routes /
-  // pairing routes / /api middleware / /projects middleware retry the
-  // hydrate lazily on first touch (S07-H1).
-  await initDurableRegistries();
 
   // Slice B: install the Firestore mirror for turn checkpoints, so a
   // re-attaching client finds a running/finished turn after a
