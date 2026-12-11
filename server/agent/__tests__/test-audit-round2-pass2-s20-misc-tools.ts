@@ -297,7 +297,9 @@ await check('preview URL sanitises the session id', async () => {
   await fs.promises.writeFile(path.join(dir, 'index.html'), '<title>x</title>');
   const runner = new BoltActionRunner({ projectDir: dir, sessionId: 'a/b..c' });
   const states = await runner.runAll([{ type: 'start', content: '' }]);
-  assert.strictEqual((states[0].result as { previewUrl: string }).previewUrl, '/projects/a_b__c/index.html');
+  // R2-P3-S19-L5: a rewritten id gains a hash of the RAW id, so
+  // colliding ids never share a project dir / preview URL.
+  assert.strictEqual((states[0].result as { previewUrl: string }).previewUrl, '/projects/a_b__c-f8c6326b7f59/index.html');
 });
 
 // --- L6/L7/L8: Google APIs ---
