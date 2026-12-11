@@ -18,6 +18,8 @@ import { Octokit } from 'octokit';
 import AdmZip from 'adm-zip';
 import { pushFilesToGitHub, resolveGitHubToken, sanitizeRepoPath } from './githubPush.ts';
 import { mintGitHubAppInstallationToken } from './githubAppToken.ts';
+import { isOwnerPairing } from './pairingRegistry.ts';
+import { normalizePairingId } from './githubAuth.ts';
 import { runBrowseTask, runBrowseJob, getScreenshot, resumeBrowseJob, isWorkerConfigured, startLiveSession, liveAction, liveInput, getLiveFrame, getLiveSnapshot, getLiveHistory, isLiveRef, snapshotHasRef, isPoolFullError, isWorkerPausedError, liveFindText, livePageText, getLiveSessionCookies, adoptLiveSession, livePermissionLabel, liveReaderText, liveSetViewport, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, MAX_LIVE_PAGE_TEXT_CHARS, canAccessLiveSession, validateLiveUrl } from './browserWorker.ts';
 import { translateLivePage, normalizeTranslateLang, TRANSLATE_TARGET_LANGS } from './liveTranslate.ts';
 import { searchWeb, formatSearchResults } from './webSearch.ts';
@@ -1648,7 +1650,24 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
   // the retry loop below reassigns `token` to the minted token, and
   // without this the catch would scrub the minted token twice and the
   // stored token not at all.
-  const storedToken = await resolveGitHubToken(undefined, pairingId ?? null).catch(() => '');
+  // R2-P2-S09-C1 (Pass 2 Critical): the credential chain is
+  // pairing-bound. A null/malformed pairing resolves to the LEGACY
+  // slot in resolveGitHubToken (legacy stored token, then the
+  // GITHUB_TOKEN env fallback) — the owner's credentials — and the
+  // minted App token reads the owner's private repos. A cookie-less
+  // or malformed-pairing caller must therefore get NO credential at
+  // all (bare anonymous clone only), and the App-token mint is
+  // owner-pairing-only. A valid non-owner pairing keeps its OWN
+  // stored token (resolveGitHubToken refuses the env fallback for
+  // valid pairings) and falls through to bare — never to a mint.
+  // isOwnerPairing is the strict registry check: null, malformed,
+  // unknown, and revoked pairings are never the owner (unlike
+  // isOwnerKey(ownerKeyForPairing(null)), which is the legacy slot).
+  const validPairingId = normalizePairingId(pairingId ?? null);
+  const mayUseAppToken = isOwnerPairing(validPairingId);
+  const storedToken = validPairingId
+    ? await resolveGitHubToken(undefined, validPairingId).catch(() => '')
+    : '';
   let token = storedToken;
   let mintedToken = '';
   let tokenSource: 'stored' | 'app' | 'none' = 'none';
@@ -1658,18 +1677,20 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
   try {
     if (token) {
       tokenSource = 'stored';
-    } else {
+    } else if (mayUseAppToken) {
       // Private-clone fix (live 2026-12-10 ~21:48): a pairing with no
       // stored GitHub token used to clone bare, and a private repo then
       // failed with git's username prompt (`could not read Username` —
-      // no terminal on Render). Fall back to a short-lived GitHub App
+      // no terminal on Render). For the OWNER pairing only
+      // (R2-P2-S09-C1), fall back to a short-lived GitHub App
       // installation token minted via the browser worker, scoped to the
       // repos the Nexus Agent App is installed on. A mint failure is
       // NOT fatal here: public repos still clone bare below, and a
       // private repo then fails with the clear auth error in the catch
-      // instead of the raw git prompt failure.
+      // instead of the raw git prompt failure. Non-owner and
+      // cookie-less callers skip the mint entirely and clone bare.
       try {
-        mintedToken = await mintGitHubAppInstallationToken(owner);
+        mintedToken = await mintGitHubAppInstallationToken(owner, validPairingId);
         token = mintedToken;
         tokenSource = 'app';
       } catch (mintErr: unknown) {
@@ -1779,14 +1800,16 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
         return { error: `GitHub import refused: ${owner}/${repo} is over the 10 MB total limit during download (200 files / 200 KB each / 10 MB total). Nothing was kept.` };
       }
       if (!isAuthCloneFailure(errMsg(cloneError))) throw cloneError;
-      if (attemptToken !== '' && !mintedAttempted) {
+      if (attemptToken !== '' && !mintedAttempted && mayUseAppToken) {
         // The stored token was rejected — try a minted App token
         // before giving up on credentials (the App may be installed
         // on this repo even though the stored token is dead).
+        // Owner pairing only (R2-P2-S09-C1): a non-owner's rejected
+        // stored token falls straight through to the bare attempt.
         mintedAttempted = true;
         await fs.rm(destDir, { recursive: true, force: true }).catch(() => {});
         try {
-          mintedToken = await mintGitHubAppInstallationToken(owner);
+          mintedToken = await mintGitHubAppInstallationToken(owner, validPairingId);
         } catch (mintErr: unknown) {
           console.warn(`[github-import] installation-token mint failed for ${owner}/${repo}: ${errMsg(mintErr).slice(0, 200)}`);
           mintedToken = '';
@@ -1894,7 +1917,7 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
     // can read it. The bare retry already proved it is not a
     // stale-credential problem — a public repo would have cloned bare.
     if (isAuthCloneFailure(scrubbed)) {
-      return { error: `GitHub import failed for ${owner}/${repo}: this looks like a private repository or a repository that does not exist, and GitHub is not connected for this browser — no stored GitHub token and no GitHub App installation token could be used. Connect GitHub (OAuth or a personal access token) in Keys, or make sure the Nexus Agent GitHub App is installed on ${owner}/${repo}, then try again.` };
+      return { error: `GitHub import failed for ${owner}/${repo}: this looks like a private repository or a repository that does not exist, and no credential this browser can use could read it. Connect GitHub (OAuth or a personal access token) in Keys, or — on the owner browser — make sure the Nexus Agent GitHub App is installed on ${owner}/${repo} (its installation token is owner-only), then try again.` };
     }
     return { error: `Git clone import failed for ${owner}/${repo}: ${scrubbed}` };
   }

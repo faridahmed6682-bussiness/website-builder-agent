@@ -16,13 +16,17 @@
 // Callers must still scrub the minted token out of any downstream
 // error text (same S19 F2 backstop as the stored token).
 //
-// Minting is intentionally NOT per-pairing-gated: the minted token is
-// scoped to the owner's GitHub App installations (the repos the Nexus
-// Agent App is installed on), not to any one browser pairing — any
-// pairing that can name the owner gets a token for that owner's
-// installation. The pairing boundary lives in the stored-token path
-// (resolveGitHubToken), not here.
+// Minting IS owner-gated (R2-P2-S09-C1, Pass 2 Critical): the minted
+// token is scoped to the OWNER's GitHub App installations, so handing
+// it to any pairing that can name the owner disclosed the owner's
+// private repos to strangers through github_import. Only a caller
+// whose pairing is recorded as an owner pairing
+// (pairingRegistry.isOwnerPairing — a null/malformed/revoked pairing
+// is never the owner) may mint. The gate lives IN the mint function,
+// not just at call sites, so a future caller cannot forget it.
+// Non-owner imports keep their own stored token → bare anonymous.
 import { getWorkerConfig, workerFetchWithFallback } from './browserWorker.ts';
+import { isOwnerPairing } from './pairingRegistry.ts';
 
 /** Per-call budget for the worker round-trips (list + mint). */
 const WORKER_TIMEOUT_MS = 10_000;
@@ -139,8 +143,22 @@ export async function resolveGitHubAppInstallationId(owner: string): Promise<num
 /** Mint a short-lived GitHub App installation access token for the
  * installation covering `owner`'s repos. The token is scoped to the
  * repos the App is installed on and expires within ~1 hour
- * (GitHub-set). Never logged; callers must scrub it from errors. */
-export async function mintGitHubAppInstallationToken(owner: string): Promise<string> {
+ * (GitHub-set). Never logged; callers must scrub it from errors.
+ *
+ * R2-P2-S09-C1: OWNER-ONLY. `pairingId` must be a pairing recorded
+ * as an owner pairing; null, malformed, unknown, non-owner, and
+ * revoked pairings all refuse here, before any worker round-trip —
+ * the token reads the owner's private repos, so it is never minted
+ * for a stranger. */
+export async function mintGitHubAppInstallationToken(
+  owner: string,
+  pairingId: string | null | undefined,
+): Promise<string> {
+  if (!isOwnerPairing(pairingId ?? null)) {
+    throw new Error(
+      'GitHub App installation tokens are owner-only: this browser pairing is not the owner pairing, so no installation token was minted.',
+    );
+  }
   const installationId = await resolveGitHubAppInstallationId(owner);
   const cfg = getWorkerConfig();
   if (!cfg) {

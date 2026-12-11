@@ -234,6 +234,15 @@ const { setSessionOwnersFileForTests, setSessionOwnersMirrorForTests } = await i
 setSessionOwnersFileForTests(path.join(tmpRoot, 'data', 'session-owners.json'));
 setSessionOwnersMirrorForTests(null);
 
+// R2-P2-S09-C1: the App-token mint is owner-pairing-only. PAIRING_X is
+// the owner pairing for the mint checks below (first registration
+// claims ownership); the gate checks at the end use non-owner, null,
+// malformed, and revoked pairings against the same worker stub.
+const { registerPairing, adoptOwnerPairing, revokePairing, isOwnerPairing, setPairingRegistryFileForTests, setPairingRegistryMirrorForTests } = await import('../pairingRegistry.ts');
+setPairingRegistryFileForTests(path.join(tmpRoot, 'data', 'pairings.json'));
+setPairingRegistryMirrorForTests(null);
+registerPairing(PAIRING_X);
+
 const { executeServerTool } = await import('../geminiService.ts');
 const { storeGitHubToken, getGitHubTokenWithError, getGitHubToken } = await import('../githubAuth.ts');
 const { resolveGitHubAppInstallationId } = await import('../githubAppToken.ts');
@@ -290,7 +299,7 @@ function restoreFetch(): void {
   globalThis.fetch = realFetch;
 }
 
-async function doImport(pairingId: string = PAIRING_X): Promise<Record<string, unknown>> {
+async function doImport(pairingId: string | null = PAIRING_X): Promise<Record<string, unknown>> {
   return (await executeServerTool(
     'github_import',
     { repoUrl: REPO_URL },
@@ -597,6 +606,11 @@ try {
   // token echoed).
   await check('audit-8(c) raw token in error text is scrubbed, not only its base64 form', async () => {
     const PAIRING_FRESH = 'b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7';
+    // Owner-adopted second browser (R2-P2-S09-C1): the mint path is
+    // owner-only, so the fresh pairing must be an owner pairing for
+    // the minted-token echo sub-case to reach the mint at all.
+    registerPairing(PAIRING_FRESH);
+    adoptOwnerPairing(PAIRING_FRESH);
     useWorker();
     workerMode = 'ok';
     clearGitControl();
@@ -641,6 +655,123 @@ try {
     assert.strictEqual(attempts.length, 2, `expected exactly 2 clone attempts (dead token, then bare), got: ${JSON.stringify(attempts)}`);
     assert.ok(attempts[0].includes(`Authorization: Basic ${DEAD_B64}`), `first attempt must carry the dead stored token, got: ${String(attempts[0])}`);
     assert.strictEqual(attempts[1], 'VALUE0=', `second attempt must be bare (no Authorization header), got: ${String(attempts[1])}`);
+  });
+
+  // R2-P2-S09-C1 (Pass 2 Critical) — the minted App token is
+  // owner-pairing-only. A non-owner pairing with no stored token must
+  // never trigger a mint: a private repo fails with the clear error
+  // after ONE bare attempt, and a public repo still clones bare.
+  const PAIRING_STRANGER = 'c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8';
+  registerPairing(PAIRING_STRANGER); // second registration: NOT owner
+  await check('C1 non-owner pairing + private repo: no mint, one bare attempt, clear private error', async () => {
+    assert.strictEqual(isOwnerPairing(PAIRING_STRANGER), false, 'stranger pairing must not be an owner pairing');
+    useWorker();
+    workerMode = 'ok';
+    mintCalls = 0;
+    clearGitControl();
+    fs.writeFileSync(path.join(tmpRoot, 'git-fail-auth'), '', 'utf-8');
+    const res = await doImport(PAIRING_STRANGER);
+    assert.strictEqual(mintCalls, 0, 'a non-owner pairing must never trigger an installation-token mint');
+    assert.strictEqual(res.success, undefined, `expected import failure, got ${JSON.stringify(res)}`);
+    const err = String(res.error || '');
+    assert.ok(err.toLowerCase().includes('private'), `error must say the repo looks private, got: ${err}`);
+    assert.ok(!err.includes(MINTED_TOKEN), `error must never contain a minted token, got: ${err}`);
+    const attempts = readGitAttempts();
+    assert.strictEqual(attempts.length, 1, `expected exactly 1 bare attempt, got: ${JSON.stringify(attempts)}`);
+    assert.strictEqual(attempts[0], 'VALUE0=', `the only attempt must be bare, got: ${String(attempts[0])}`);
+  });
+
+  await check('C1 non-owner pairing + public repo: bare clone still works, no mint', async () => {
+    useWorker();
+    workerMode = 'ok';
+    mintCalls = 0;
+    clearGitControl();
+    const res = await doImport(PAIRING_STRANGER);
+    assert.strictEqual(res.success, true, `expected bare import success, got ${JSON.stringify(res)}`);
+    assert.strictEqual(mintCalls, 0, 'a non-owner public import must not mint either');
+    assert.ok(!readGitEnv().includes('Authorization:'), 'bare clone must carry no Authorization header');
+  });
+
+  // C1: a non-owner's OWN stored token still works (stored → bare),
+  // but its rejection must NOT fall through to a mint.
+  await check('C1 non-owner dead stored token: stored attempt then bare, never a mint', async () => {
+    stubGitHubApi(200, { login: 'stranger', id: 42, avatar_url: 'https://avatars.githubusercontent.com/u/42?v=4' });
+    try {
+      await storeGitHubToken(DEAD_TOKEN, 'pat', PAIRING_STRANGER);
+    } finally {
+      restoreFetch();
+    }
+    useWorker();
+    workerMode = 'ok';
+    mintCalls = 0;
+    clearGitControl();
+    fs.writeFileSync(path.join(tmpRoot, 'git-fail-dead-only'), '', 'utf-8');
+    const res = await doImport(PAIRING_STRANGER);
+    assert.strictEqual(res.success, true, `expected import success via bare retry, got ${JSON.stringify(res)}`);
+    assert.strictEqual(mintCalls, 0, 'a rejected non-owner stored token must never fall through to a mint');
+    const attempts = readGitAttempts();
+    assert.strictEqual(attempts.length, 2, `expected exactly 2 attempts (dead stored, then bare), got: ${JSON.stringify(attempts)}`);
+    assert.ok(attempts[0].includes(`Authorization: Basic ${DEAD_B64}`), `first attempt must carry the stranger's own stored token, got: ${String(attempts[0])}`);
+    assert.strictEqual(attempts[1], 'VALUE0=', `second attempt must be bare, got: ${String(attempts[1])}`);
+  });
+
+  // C1 bypass shapes: null (cookie-less / signed-out) and malformed
+  // pairings are never the owner, and must not reach the LEGACY
+  // stored/env credential either — even with a legacy token stored
+  // and a mintable installation, the only attempt is bare.
+  await check('C1 null pairing: no mint and no legacy credential, bare only', async () => {
+    stubGitHubApi(200, { login: OWNER, id: 276883834, avatar_url: 'https://avatars.githubusercontent.com/u/276883834?v=4' });
+    try {
+      await storeGitHubToken(DEAD_TOKEN, 'pat', null); // legacy slot
+    } finally {
+      restoreFetch();
+    }
+    useWorker();
+    workerMode = 'ok';
+    mintCalls = 0;
+    clearGitControl();
+    fs.writeFileSync(path.join(tmpRoot, 'git-fail-authed-only'), '', 'utf-8');
+    const res = await doImport(null);
+    assert.strictEqual(res.success, true, `expected bare import success, got ${JSON.stringify(res)}`);
+    assert.strictEqual(mintCalls, 0, 'a null pairing must never trigger a mint');
+    const attempts = readGitAttempts();
+    assert.strictEqual(attempts.length, 1, `expected exactly 1 bare attempt (no legacy credential), got: ${JSON.stringify(attempts)}`);
+    assert.strictEqual(attempts[0], 'VALUE0=', `the only attempt must be bare, got: ${String(attempts[0])}`);
+    assert.ok(!String(res.message || '').includes('without credentials'), 'no credential was sent, so no rejected-credential note');
+  });
+
+  await check('C1 malformed pairing + private repo: no mint, clear private error', async () => {
+    useWorker();
+    workerMode = 'ok';
+    mintCalls = 0;
+    clearGitControl();
+    fs.writeFileSync(path.join(tmpRoot, 'git-fail-auth'), '', 'utf-8');
+    const res = await doImport('not-a-pairing');
+    assert.strictEqual(mintCalls, 0, 'a malformed pairing must never trigger a mint');
+    assert.strictEqual(res.success, undefined, `expected import failure, got ${JSON.stringify(res)}`);
+    assert.ok(String(res.error || '').toLowerCase().includes('private'), `error must say the repo looks private, got: ${String(res.error || '')}`);
+    const attempts = readGitAttempts();
+    assert.strictEqual(attempts.length, 1, `expected exactly 1 bare attempt, got: ${JSON.stringify(attempts)}`);
+    assert.strictEqual(attempts[0], 'VALUE0=', `the only attempt must be bare, got: ${String(attempts[0])}`);
+  });
+
+  // C1: a revoked owner pairing loses the mint immediately.
+  await check('C1 revoked owner pairing: no mint after revocation', async () => {
+    const PAIRING_REVOKED_OWNER = 'd4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9';
+    registerPairing(PAIRING_REVOKED_OWNER);
+    adoptOwnerPairing(PAIRING_REVOKED_OWNER);
+    assert.strictEqual(isOwnerPairing(PAIRING_REVOKED_OWNER), true, 'adopted pairing must start as owner');
+    revokePairing(PAIRING_REVOKED_OWNER);
+    assert.strictEqual(isOwnerPairing(PAIRING_REVOKED_OWNER), false, 'revoked pairing must not remain owner');
+    useWorker();
+    workerMode = 'ok';
+    mintCalls = 0;
+    clearGitControl();
+    fs.writeFileSync(path.join(tmpRoot, 'git-fail-auth'), '', 'utf-8');
+    const res = await doImport(PAIRING_REVOKED_OWNER);
+    assert.strictEqual(mintCalls, 0, 'a revoked owner pairing must never trigger a mint');
+    assert.strictEqual(res.success, undefined, `expected import failure, got ${JSON.stringify(res)}`);
+    assert.ok(String(res.error || '').toLowerCase().includes('private'), `error must say the repo looks private, got: ${String(res.error || '')}`);
   });
 } finally {
   process.env.PATH = origPath;
