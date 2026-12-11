@@ -191,7 +191,11 @@ await check('M1: an owner pairing sees legacy jobs plus its own, not another pai
   assert.ok(!otherIds.includes(ownerJob.id), 'a pairing must not see another pairing\'s job');
   const legacyIds = (await listJobs(null, ownerKeyForPairing(null))).map((j) => j.id);
   assert.ok(legacyIds.includes(legacyJob.id), 'a legacy caller must see legacy jobs');
-  assert.ok(!legacyIds.includes(ownerJob.id), 'a legacy caller must not see a pairing\'s job');
+  // R2-P3-S16-M1: the owner pool is symmetric — a legacy caller
+  // sees an owner pairing's job (same pool), never another
+  // (non-owner) pairing's job.
+  assert.ok(legacyIds.includes(ownerJob.id), 'a legacy caller must see an owner pairing\'s job (shared owner pool)');
+  assert.ok(!legacyIds.includes(otherJob.id), 'a legacy caller must not see a non-owner pairing\'s job');
   const allIds = (await listJobs()).map((j) => j.id);
   assert.ok(allIds.includes(legacyJob.id) && allIds.includes(ownerJob.id) && allIds.includes(otherJob.id), 'an unfiltered list must return everything (boot-resume caller)');
 });
