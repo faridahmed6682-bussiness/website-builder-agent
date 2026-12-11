@@ -56,6 +56,20 @@ export const BUILD_CACHE_MAX_METADATA_CHARS = 256;
  * escaping overhead; anything far beyond that is corrupt/hand-edited
  * and must not be materialised whole on a 512 MB instance. */
 export const BUILD_CACHE_MAX_FILE_BYTES = 32 * 1024 * 1024; // 32 MiB
+/** R2-P3-S14-M1/L2: bounds for fingerprinting a session project
+ * directory (whole-directory walk, not a fixed file list). A project
+ * beyond any bound is `unreadable` for cache purposes — lookup and
+ * store are skipped that turn rather than materialising/hashing an
+ * unbounded tree on a 512 MB instance. */
+export const BUILD_CACHE_PROJECT_MAX_FILES = 512;
+export const BUILD_CACHE_PROJECT_MAX_FILE_BYTES = 1024 * 1024; // 1 MiB per file
+export const BUILD_CACHE_PROJECT_MAX_TOTAL_BYTES = 8 * 1024 * 1024; // 8 MiB hashed
+export const BUILD_CACHE_PROJECT_MAX_DEPTH = 10;
+/** R2-P3-S14-M2: cap on the serialised context (history + memory +
+ * lessons + persona + recall) folded into the cache key. Beyond it
+ * the turn is simply not cacheable — truncating the digest input
+ * would let two different contexts collide. */
+export const BUILD_CACHE_CONTEXT_MAX_BYTES = 1024 * 1024; // 1 MiB
 
 function maxAgeForModel(model: string): number {
   return model === 'auto' ? BUILD_CACHE_AUTO_MAX_AGE_MS : BUILD_CACHE_MAX_AGE_MS;
@@ -95,6 +109,14 @@ export interface BuildCacheEntry {
    * index.html-only check — the gate serves when the current project
    * matches either fingerprint. Absent on pre-M2 entries. */
   projectFingerprintAfter?: string;
+  /** R2-P3-S14-M1: true only when the post-build project consisted
+   * solely of index.html (plus agent bookkeeping PLAN.md/tasks.md),
+   * so the stored HTML is the ENTIRE project state a hit restores.
+   * Multi-file (React) builds are never stored: their index.html is
+   * a scaffold shell referencing src/ the entry cannot restore, and
+   * serving it into a fresh session produced a blank site announced
+   * as success. Absent/false (incl. every pre-fix entry) never serves. */
+  soleFileBuild?: boolean;
   /** Assistant reply text served with the build. */
   reply: string;
   /** Generated site HTML (restored to the session preview on a hit). */
@@ -151,6 +173,11 @@ async function doLoadCache(): Promise<void> {
         if (typeof v !== 'object' || v === null) continue;
         const entry = v as Partial<BuildCacheEntry>;
         if (typeof entry.html !== 'string' || typeof entry.reply !== 'string') continue;
+        // R2-P3-S14-M1: only sole-file builds are serveable (see
+        // soleFileBuild) — drop pre-fix / multi-file rows on load so
+        // a stored React shell can never serve into a fresh session.
+        if (entry.soleFileBuild !== true) continue;
+        if (!buildCacheHtmlIsSelfContained(entry.html)) continue;
         // S14 F2: a hand-edited / corrupt cache file can carry a
         // non-numeric createdAt — `now - '...'` is NaN, and
         // `NaN > BUILD_CACHE_MAX_AGE_MS` is false, so the entry would
@@ -195,6 +222,7 @@ async function doLoadCache(): Promise<void> {
           builtByModel: typeof entry.builtByModel === 'string' ? capMetadata(entry.builtByModel) : undefined,
           projectFingerprint: typeof entry.projectFingerprint === 'string' ? capMetadata(entry.projectFingerprint) : undefined,
           projectFingerprintAfter: typeof entry.projectFingerprintAfter === 'string' ? capMetadata(entry.projectFingerprintAfter) : undefined,
+          soleFileBuild: true,
           reply: entry.reply,
           html: entry.html,
           createdAt,
@@ -252,6 +280,83 @@ export function buildCacheConfigScope(config: BuildCacheTurnConfig): string {
     .digest('hex');
 }
 
+/** R2-P3-S14-L1: the cache model component derives from the
+ * ADMISSIBLE selection only. An inadmissible selection (expired
+ * time-limited free id, excluded paid/media id) must key as 'auto' —
+ * deriving it from the raw selection collapsed e.g. an expired
+ * non-Gemini id onto 'gemini-3.8-flash', colliding with (and
+ * polluting, at the 7-day explicit TTL) a genuine explicit
+ * Gemini 3.8 Flash selection's entries. */
+export function buildCacheModelKey(
+  safeSelectedModel: string | null,
+  explicitGeminiModel: string | null,
+): string {
+  return safeSelectedModel ? (explicitGeminiModel ?? safeSelectedModel) : 'auto';
+}
+
+/** R2-P3-S14-M2: digest of everything besides prompt/model/config
+ * that shapes a build turn — conversation history (recent window +
+ * dropped turns the rolling summary covers), owner memory, lessons,
+ * persona, per-chat recall, persisted plan, workspace notes, disk
+ * build stack, first-build flag. Each part is serialised separately
+ * with a length prefix; returns null (turn not cacheable) when the
+ * serialised total exceeds the cap or a part cannot serialise —
+ * never a truncated digest two different contexts could share. The
+ * raw text never enters the stored entry, only this digest in the key. */
+export function buildCacheContextScope(parts: unknown[]): string | null {
+  const hash = createHash('sha256');
+  let total = 0;
+  for (const part of parts) {
+    let text: string;
+    if (typeof part === 'string') {
+      text = part;
+    } else {
+      try {
+        text = JSON.stringify(part ?? null) ?? 'null';
+      } catch {
+        return null;
+      }
+    }
+    total += Buffer.byteLength(text, 'utf-8');
+    if (total > BUILD_CACHE_CONTEXT_MAX_BYTES) return null;
+    hash.update(`${String(Buffer.byteLength(text, 'utf-8'))}:`, 'utf-8');
+    hash.update(text, 'utf-8');
+    hash.update('\0', 'utf-8');
+  }
+  return hash.digest('hex');
+}
+
+/** R2-P3-S14-M1: is this HTML a complete site on its own, with no
+ * local script/stylesheet it depends on? A React scaffold shell
+ * (`<script type="module" src="/src/main.tsx">`) is not — restored
+ * without its src/ it renders blank. Remote (scheme://, //host),
+ * data:/blob: and fragment references are fine; any other script
+ * src / stylesheet href names a file a sole-file entry cannot
+ * restore, so the build must not be cached or served. */
+export function buildCacheHtmlIsSelfContained(html: string): boolean {
+  const isLocalRef = (ref: string): boolean => {
+    const r = ref.trim();
+    if (!r || r.startsWith('#') || r.startsWith('//')) return false;
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(r)) return false; // http:, data:, blob:, …
+    return true;
+  };
+  const attr = (tag: string, name: string): string | null => {
+    const m = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, 'i').exec(tag);
+    return m ? (m[1] ?? m[2] ?? m[3] ?? '') : null;
+  };
+  for (const m of html.matchAll(/<script\b[^>]*>/gi)) {
+    const src = attr(m[0], 'src');
+    if (src !== null && isLocalRef(src)) return false;
+  }
+  for (const m of html.matchAll(/<link\b[^>]*>/gi)) {
+    const href = attr(m[0], 'href');
+    if (href === null || !isLocalRef(href)) continue;
+    const rel = (attr(m[0], 'rel') || '').toLowerCase();
+    if (rel.includes('stylesheet') || /\.css(?:[?#]|$)/i.test(href.trim())) return false;
+  }
+  return true;
+}
+
 /** Cache key: sha256 over normalised prompt + model + task + owner
  * scope. R2-P1-S14-M1: `scope` is the acting owner (Firebase uid when
  * signed in, else the pairing/legacy owner key) — an entry stored by
@@ -266,8 +371,12 @@ export function buildCacheKey(prompt: string, model: string, task: string, scope
   // R2-P2-S14-M1: v3 adds the turn-config component (and the caller now
   // keys the actually-selected model for every provider, not only
   // Gemini) — v2 entries keyed without config are orphaned.
+  // R2-P3-S14-M1/M2: v4 — the config-scope component now also carries
+  // the history/memory context digest, and only sole-file builds are
+  // stored; v3 entries (keyed without context, possibly React
+  // shells) are orphaned and expire unserved.
   return createHash('sha256')
-    .update(`build-cache-v3\n${task}\n${model}\n${scope}\n${configScope}\n${normalized}`, 'utf-8')
+    .update(`build-cache-v4\n${task}\n${model}\n${scope}\n${configScope}\n${normalized}`, 'utf-8')
     .digest('hex');
 }
 
@@ -308,39 +417,215 @@ export function projectFingerprintForFiles(files: Array<{ path: string; content:
 
 /** R2-P1-S14-M1: may a cache hit be served to a session whose current
  * project state is (`currentFingerprint`, `currentHtml`)? Serve only
- * when nothing would be clobbered:
- *  - no preview file yet (fresh session), or
- *  - this session already holds exactly this build, or
- *  - the project is unchanged since the entry was stored (its
- *    fingerprint matches the entry's origin fingerprint).
+ * when nothing would be clobbered and the restored HTML is the whole
+ * site:
+ *  - the entry is a sole-file, self-contained build (R2-P3-S14-M1 —
+ *    a multi-file/React entry's index.html shell without its src/
+ *    must never serve, fresh session included), and
+ *  - no project files at all (fresh session), or
+ *  - this session already holds exactly the post-build project
+ *    state (whole-directory fingerprint match), or
+ *  - the project is unchanged since the entry was stored (origin
+ *    fingerprint match) AND index.html is its sole project file —
+ *    an origin match with other files present would leave foreign
+ *    components beside the restored HTML (hybrid project), or
+ *  - an identical preview that is the sole project file.
  * Anything else means the entry was built onto a DIFFERENT project —
  * serving it would overwrite this session's preview with a foreign
- * site, so the turn must build for real. R2-P2-S14-M2: fingerprints
- * cover the multi-file project shape; the gate also accepts the
- * post-build fingerprint (repeat prompt in the building session) and,
- * for pre-M2 entries, an identical preview only when index.html is
- * the sole project file. */
+ * site, so the turn must build for real. */
 export function isCacheHitSafeForProject(
   entry: BuildCacheEntry,
   currentFingerprint: string,
   currentHtml: string | null,
   opts: { onlyPreviewPresent?: boolean } = {},
 ): boolean {
+  // R2-P3-S14-M1: only sole-file self-contained builds ever serve.
+  if (entry.soleFileBuild !== true) return false;
+  if (!buildCacheHtmlIsSelfContained(entry.html)) return false;
   // R2-P2-S14-M2: fresh means NO project files at all (empty
   // fingerprint) — a missing index.html with src/ files present is an
-  // existing project, not a fresh session.
+  // existing project, not a fresh session. R2-P3-S14-M1: the
+  // fingerprint now covers the whole project directory, so a
+  // session holding only src/components/*.tsx is not fresh either.
   if (currentFingerprint === '') return true;
-  // Project unchanged since the entry was stored (origin state), or
-  // this session already holds exactly the post-build project state
+  // This session already holds exactly the post-build project state
   // (repeat prompt in the session that built it).
-  if ((entry.projectFingerprint ?? '') === currentFingerprint) return true;
   if (entry.projectFingerprintAfter && entry.projectFingerprintAfter === currentFingerprint) return true;
-  // Pre-M2 entries carry no post-build fingerprint: an identical
-  // preview serves only when index.html is the ONLY project file, so
-  // there is no unseen src/ state a foreign project could hide behind
-  // a byte-identical scaffold index.html.
+  // Project unchanged since the entry was stored (origin state) —
+  // only when index.html is the sole project file, so no unseen
+  // files survive beside the restored HTML.
+  if ((entry.projectFingerprint ?? '') === currentFingerprint && opts.onlyPreviewPresent) return true;
+  // Identical preview serves only when index.html is the ONLY
+  // project file, so there is no unseen src/ state a foreign
+  // project could hide behind a byte-identical scaffold index.html.
   if (currentHtml !== null && currentHtml === entry.html && opts.onlyPreviewPresent) return true;
   return false;
+}
+
+export interface BuildCacheProjectState {
+  /** Current index.html content (bounded by the per-file cap), or null when absent. */
+  preview: string | null;
+  /** Whole-directory fingerprint; '' when the project holds no files at all. */
+  fingerprint: string;
+  /** index.html present and no project files beyond it (agent
+   * bookkeeping PLAN.md/tasks.md at the root does not count — it is
+   * not site runtime state a hit would need to restore). */
+  onlyPreviewPresent: boolean;
+  /** State could not be established safely (read error, symlink
+   * preview/root, special file, or a walk bound exceeded) — the
+   * caller must skip both lookup and store this turn. */
+  unreadable: boolean;
+  fileCount: number;
+}
+
+/** Generated/dependency dirs excluded from the fingerprint — their
+ * contents are not project source a hit could hybridise with. */
+const BUILD_CACHE_SKIP_DIRS = new Set(['node_modules', '.git', 'dist', '.next', 'coverage', '.versions']);
+/** Agent bookkeeping at the project root (planFile.ts) — included in
+ * the fingerprint (it shapes builds), excluded from the sole-file
+ * determination (a hit need not restore it for the site to work). */
+const BUILD_CACHE_BOOKKEEPING_FILES = new Set(['PLAN.md', 'tasks.md']);
+
+/** R2-P3-S14-M1/L2/L3: fingerprint a session project DIRECTORY by a
+ * bounded walk (skipping node_modules/.git/dist/…), not a fixed
+ * 9-file list — src/components/*.tsx and every other project file
+ * now enter the fingerprint, so two sessions differing only there
+ * no longer collide. Files are stat-capped before reading and
+ * hashed in 64 KiB chunks (only index.html, itself capped, is
+ * retained); a file/project beyond the bounds, a read error, a
+ * special file, or a symlinked root/index.html (R2-P3-S14-L3: the
+ * hit write must never follow it outside the session) makes the
+ * state `unreadable`. Other symlinks are recorded by link target
+ * and never followed. A missing directory is a fresh session. */
+export async function readBuildCacheProjectState(sessionDirAbs: string): Promise<BuildCacheProjectState> {
+  const fresh: BuildCacheProjectState = { preview: null, fingerprint: '', onlyPreviewPresent: false, unreadable: false, fileCount: 0 };
+  let rootStat;
+  try {
+    rootStat = await fs.lstat(sessionDirAbs);
+  } catch (err: unknown) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return fresh;
+    return { ...fresh, unreadable: true };
+  }
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return { ...fresh, unreadable: true };
+
+  const records: Array<{ rel: string; kind: string; size: number; digest: string }> = [];
+  let preview: string | null = null;
+  let totalBytes = 0;
+  let unreadable = false;
+
+  const walk = async (relDir: string, depth: number): Promise<void> => {
+    if (unreadable) return;
+    if (depth > BUILD_CACHE_PROJECT_MAX_DEPTH) { unreadable = true; return; }
+    let dirents;
+    try {
+      dirents = await fs.readdir(path.join(sessionDirAbs, relDir), { withFileTypes: true });
+    } catch {
+      unreadable = true;
+      return;
+    }
+    dirents.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (const dirent of dirents) {
+      if (unreadable) return;
+      const rel = relDir ? `${relDir}/${dirent.name}` : dirent.name;
+      const abs = path.join(sessionDirAbs, rel);
+      if (dirent.isSymbolicLink()) {
+        // Never follow. A symlinked index.html is unreadable: the
+        // hit write would create/write its target outside the
+        // session (L3). Other links fingerprint by target text.
+        if (rel === 'index.html') { unreadable = true; return; }
+        let target: string;
+        try {
+          target = await fs.readlink(abs);
+        } catch {
+          unreadable = true;
+          return;
+        }
+        records.push({ rel, kind: 'symlink', size: Buffer.byteLength(target, 'utf-8'), digest: createHash('sha256').update(target, 'utf-8').digest('hex') });
+      } else if (dirent.isDirectory()) {
+        if (BUILD_CACHE_SKIP_DIRS.has(dirent.name)) continue;
+        await walk(rel, depth + 1);
+        continue;
+      } else if (dirent.isFile()) {
+        let size: number;
+        try {
+          size = (await fs.stat(abs)).size;
+        } catch {
+          unreadable = true;
+          return;
+        }
+        // L2: stat-cap before reading — an over-cap file is never
+        // materialised; the turn simply skips the cache.
+        if (size > BUILD_CACHE_PROJECT_MAX_FILE_BYTES) { unreadable = true; return; }
+        totalBytes += size;
+        if (totalBytes > BUILD_CACHE_PROJECT_MAX_TOTAL_BYTES) { unreadable = true; return; }
+        const fileHash = createHash('sha256');
+        const previewChunks: Buffer[] = [];
+        let readBytes = 0;
+        let handle;
+        try {
+          handle = await fs.open(abs, 'r');
+          const buf = Buffer.alloc(64 * 1024);
+          for (;;) {
+            const { bytesRead } = await handle.read(buf, 0, buf.length, null);
+            if (bytesRead === 0) break;
+            readBytes += bytesRead;
+            if (readBytes > BUILD_CACHE_PROJECT_MAX_FILE_BYTES) { unreadable = true; break; }
+            const chunk = buf.subarray(0, bytesRead);
+            fileHash.update(chunk);
+            if (rel === 'index.html') previewChunks.push(Buffer.from(chunk));
+          }
+        } catch {
+          unreadable = true;
+        } finally {
+          await handle?.close().catch(() => undefined);
+        }
+        if (unreadable) return;
+        // Changed under us mid-walk: the fingerprint would not
+        // describe any real state — skip the cache this turn.
+        if (readBytes !== size) { unreadable = true; return; }
+        if (rel === 'index.html') preview = Buffer.concat(previewChunks).toString('utf-8');
+        records.push({ rel, kind: 'file', size, digest: fileHash.digest('hex') });
+      } else {
+        // FIFO/socket/device: reading could block forever.
+        unreadable = true;
+        return;
+      }
+      if (records.length > BUILD_CACHE_PROJECT_MAX_FILES) { unreadable = true; return; }
+    }
+  };
+  await walk('', 0);
+  if (unreadable) return { preview: null, fingerprint: '', onlyPreviewPresent: false, unreadable: true, fileCount: records.length };
+  if (records.length === 0) return fresh;
+  const hash = createHash('sha256');
+  for (const r of records) {
+    hash.update(`${r.rel}\0${r.kind}:${String(r.size)}:${r.digest}\0`, 'utf-8');
+  }
+  const onlyPreviewPresent = preview !== null
+    && records.every((r) => r.rel === 'index.html' || BUILD_CACHE_BOOKKEEPING_FILES.has(r.rel));
+  return { preview, fingerprint: hash.digest('hex'), onlyPreviewPresent, unreadable: false, fileCount: records.length };
+}
+
+/** R2-P3-S14-L3: may the hit path write `absPreview`? Refuses when
+ * the session dir or the preview file itself is a symlink (the
+ * write would follow it and create/write the target outside the
+ * session) or exists as something other than a directory/regular
+ * file. Absent dir/file is fine (the caller creates them, then
+ * re-checks). Checked again immediately before the write, not only
+ * during the earlier project-state read. */
+export async function isSafeBuildCachePreviewTarget(absPreview: string): Promise<boolean> {
+  try {
+    const dirStat = await fs.lstat(path.dirname(absPreview));
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return false;
+  } catch (err: unknown) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') return false;
+  }
+  try {
+    const fileStat = await fs.lstat(absPreview);
+    if (fileStat.isSymbolicLink() || !fileStat.isFile()) return false;
+  } catch (err: unknown) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') return false;
+  }
+  return true;
 }
 
 function entryBytes(entry: BuildCacheEntry): number {
@@ -532,6 +817,10 @@ export async function setBuildCacheEntry(entry: BuildCacheEntry): Promise<boolea
   if (Buffer.byteLength(entry.html || '', 'utf-8') > BUILD_CACHE_MAX_HTML_BYTES) return false;
   if (!entry.html || !entry.reply) return false;
   if (!entry.key || entry.key.length > BUILD_CACHE_MAX_METADATA_CHARS) return false;
+  // R2-P3-S14-M1: store boundary enforces the serve gate's rule —
+  // only sole-file, self-contained builds enter the cache at all.
+  if (entry.soleFileBuild !== true) return false;
+  if (!buildCacheHtmlIsSelfContained(entry.html)) return false;
   const reply = truncateBytes(entry.reply, BUILD_CACHE_MAX_REPLY_BYTES);
   // R2-P2-S14-L3/L4: cap metadata and clamp timestamps at the store
   // boundary too, not only on load.
@@ -544,6 +833,7 @@ export async function setBuildCacheEntry(entry: BuildCacheEntry): Promise<boolea
     builtByModel: entry.builtByModel ? capMetadata(entry.builtByModel) : undefined,
     projectFingerprint: entry.projectFingerprint ? capMetadata(entry.projectFingerprint) : undefined,
     projectFingerprintAfter: entry.projectFingerprintAfter ? capMetadata(entry.projectFingerprintAfter) : undefined,
+    soleFileBuild: true,
     reply,
     html: entry.html,
     createdAt: typeof entry.createdAt === 'number' && Number.isFinite(entry.createdAt)

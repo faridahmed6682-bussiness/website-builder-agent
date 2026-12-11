@@ -43,6 +43,11 @@ const {
   normalizeBuildPrompt,
   buildCacheKey,
   buildCacheConfigScope,
+  buildCacheContextScope,
+  buildCacheModelKey,
+  buildCacheHtmlIsSelfContained,
+  readBuildCacheProjectState,
+  isSafeBuildCachePreviewTarget,
   projectFingerprintForPreview,
   projectFingerprintForFiles,
   isCacheHitSafeForProject,
@@ -61,6 +66,9 @@ const {
   BUILD_CACHE_MAX_PROMPT_BYTES,
   BUILD_CACHE_MAX_METADATA_CHARS,
   BUILD_CACHE_MAX_FILE_BYTES,
+  BUILD_CACHE_PROJECT_MAX_FILE_BYTES,
+  BUILD_CACHE_PROJECT_MAX_FILES,
+  BUILD_CACHE_CONTEXT_MAX_BYTES,
 } = await import('../buildCache.ts');
 
 const failures: string[] = [];
@@ -81,6 +89,7 @@ const sleep = (ms: number): Promise<void> => new Promise((resolve) => { setTimeo
 function makeEntry(key: string, overrides: Record<string, unknown> = {}): {
   key: string; prompt: string; model: string; task: string; reply: string;
   html: string; createdAt: number; lastServedAt: number; hits: number;
+  soleFileBuild: boolean;
 } {
   return {
     key,
@@ -92,6 +101,8 @@ function makeEntry(key: string, overrides: Record<string, unknown> = {}): {
     createdAt: Date.now(),
     lastServedAt: Date.now(),
     hits: 0,
+    // R2-P3-S14-M1: only sole-file builds are cacheable/serveable.
+    soleFileBuild: true,
     ...overrides,
   };
 }
@@ -146,14 +157,20 @@ try {
     // no post-build fingerprint to vouch for them — must NOT serve (a
     // foreign React project can share a scaffold index.html).
     assert.strictEqual(isCacheHitSafeForProject(entry, projectFingerprintForPreview(shopAfter), shopAfter), false, 'identical preview with unseen project files must not serve');
-    // Project restored to the state the entry was built onto.
-    assert.strictEqual(isCacheHitSafeForProject(entry, projectFingerprintForPreview(shopBefore), shopBefore), true, 'same-origin project must serve');
+    // Project restored to the state the entry was built onto, with
+    // index.html as its sole project file.
+    assert.strictEqual(isCacheHitSafeForProject(entry, projectFingerprintForPreview(shopBefore), shopBefore, { onlyPreviewPresent: true }), true, 'same-origin sole-file project must serve');
+    // R2-P3-S14-M1: same origin fingerprint but other project files
+    // present — serving would leave them beside the restored HTML
+    // (hybrid project), so it must NOT serve.
+    assert.strictEqual(isCacheHitSafeForProject(entry, projectFingerprintForPreview(shopBefore), shopBefore), false, 'same-origin project with other files must not serve');
     // A DIFFERENT project asking the same prompt: must not serve.
     assert.strictEqual(isCacheHitSafeForProject(entry, projectFingerprintForPreview(otherHtml), otherHtml), false,
       'a foreign project must never be served another project\'s build');
-    // Entry stored before projectFingerprint existed: only fresh/identical serve.
-    const legacy = makeEntry('legacy-key', { html: shopAfter });
-    assert.strictEqual(isCacheHitSafeForProject(legacy, '', null), true, 'legacy entry must serve a fresh session');
+    // R2-P3-S14-M1: a pre-fix entry (no soleFileBuild marker — it may
+    // be a React shell) never serves, fresh session included.
+    const legacy = makeEntry('legacy-key', { html: shopAfter, soleFileBuild: false });
+    assert.strictEqual(isCacheHitSafeForProject(legacy, '', null), false, 'non-sole-file legacy entry must not serve a fresh session');
     assert.strictEqual(isCacheHitSafeForProject(legacy, projectFingerprintForPreview(otherHtml), otherHtml), false,
       'legacy entry must not serve a foreign project');
     assert.strictEqual(projectFingerprintForPreview(null), '', 'no preview fingerprints as empty (fresh)');
@@ -344,7 +361,7 @@ try {
   });
 
   await check('R2-P2-S14-M2: multi-file fingerprint — src-only is not fresh; post-build state serves', () => {
-    const scaffold = '<!DOCTYPE html><div id="root"></div>';
+    const scaffold = '<!DOCTYPE html><div id="root"></div><script type="module" src="/src/main.tsx"></script>';
     const filesA = [
       { path: 'index.html', content: scaffold },
       { path: 'package.json', content: '{"name":"a"}' },
@@ -364,15 +381,25 @@ try {
       { path: 'src/App.tsx', content: 'export default function App(){}' },
     ]);
     assert.notStrictEqual(srcOnly, '', 'src/ without index.html is an existing project, not fresh');
-    // Entry built onto project A (origin fpA), producing scaffold index.
+    // R2-P3-S14-M1: an entry whose HTML is a React scaffold shell
+    // (multi-file build) must NEVER serve — not onto a foreign
+    // project, not onto its own post-build state, and above all not
+    // into a fresh session, which has no src/ for the shell to load.
     const entry = makeEntry('m2-key', { html: scaffold, projectFingerprint: fpA, projectFingerprintAfter: fpA });
     assert.strictEqual(isCacheHitSafeForProject(entry, fpB, scaffold), false,
       'foreign React project with identical scaffold index.html must not serve');
     assert.strictEqual(isCacheHitSafeForProject(entry, srcOnly, null), false,
       'src-only project must not be treated as fresh');
-    assert.strictEqual(isCacheHitSafeForProject(entry, fpA, scaffold), true,
-      'the project the entry was built onto/into must serve');
-    assert.strictEqual(isCacheHitSafeForProject(entry, '', null), true, 'truly fresh session must serve');
+    assert.strictEqual(isCacheHitSafeForProject(entry, fpA, scaffold), false,
+      'a scaffold-shell entry must not serve even its own post-build state');
+    assert.strictEqual(isCacheHitSafeForProject(entry, '', null), false,
+      'a scaffold-shell entry must not serve a fresh session (blank site)');
+    // A sole-file self-contained entry still serves its exact
+    // post-build state and a truly fresh session.
+    const sole = makeEntry('m2-sole-key', { html: '<!DOCTYPE html><title>sole</title>', projectFingerprint: '', projectFingerprintAfter: fpA });
+    assert.strictEqual(isCacheHitSafeForProject(sole, fpA, scaffold), true,
+      'sole-file entry must serve its exact post-build state');
+    assert.strictEqual(isCacheHitSafeForProject(sole, '', null), true, 'sole-file entry must serve a fresh session');
   });
 
   await check('R2-P2-S14-L9: peek does not account; record bumps; gated-out counted separately', async () => {
@@ -447,12 +474,184 @@ try {
 
   await check('R2-P2-S14-L1/L2/L8 wiring is present in the orchestrator (source pin)', async () => {
     const src = await fs.readFile(path.join(REPO_ROOT, 'server', 'agent', 'apiOrchestrator.ts'), 'utf-8');
-    assert.ok(src.includes('explicitGeminiModel ?? safeSelectedModel'), 'M1: selected model keyed for every provider');
+    assert.ok(src.includes('buildCacheModelKey(safeSelectedModel, explicitGeminiModel)'), 'P3-L1: cache model key derives from the admissible selection only');
+    assert.ok(src.includes('buildCacheContextScope(['), 'P3-M2: history/memory context digest folded into the key');
+    assert.ok(src.includes('readBuildCacheProjectState(cacheSessionDirAbs)'), 'P3-M1: whole-directory project fingerprint');
+    assert.ok(src.includes('isSafeBuildCachePreviewTarget(absPreview)'), 'P3-L3: hit write refuses symlinked preview target');
+    assert.ok(src.includes('afterState.onlyPreviewPresent'), 'P3-M1: only sole-file post-build projects are stored');
+    assert.ok(!src.includes('cacheProjectFiles'), 'P3-M1: fixed 9-file fingerprint list is gone');
     assert.ok(src.includes('buildCacheConfigScope({'), 'M1: turn config folded into the key');
     assert.ok(src.includes('state.unreadable'), 'L1: unreadable project state skips lookup/store');
     assert.ok(src.includes('Hit not served'), 'L2: snapshot/write failure falls through to a real build');
     assert.ok(src.includes('verificationOkForCache'), 'L8: verification-failed builds are not cached');
     assert.ok(src.includes('account: false'), 'L9: hit lookup peeks without accounting');
+  });
+
+  await check('R2-P3-S14-M1: whole-directory fingerprint sees unlisted files; bookkeeping is not site state', async () => {
+    const mk = async (name: string, files: Record<string, string>): Promise<string> => {
+      const dir = path.join(TMP_DIR, name);
+      for (const [rel, content] of Object.entries(files)) {
+        await fs.mkdir(path.dirname(path.join(dir, rel)), { recursive: true });
+        await fs.writeFile(path.join(dir, rel), content, 'utf-8');
+      }
+      return dir;
+    };
+    const shell = '<!DOCTYPE html><div id="root"></div><script type="module" src="/src/main.tsx"></script>';
+    const a = await readBuildCacheProjectState(await mk('proj-a', {
+      'index.html': shell, 'src/App.tsx': 'A', 'src/components/Navbar.tsx': 'nav-a',
+    }));
+    const b = await readBuildCacheProjectState(await mk('proj-b', {
+      'index.html': shell, 'src/App.tsx': 'A', 'src/components/Navbar.tsx': 'nav-b',
+    }));
+    assert.strictEqual(a.unreadable, false);
+    assert.notStrictEqual(a.fingerprint, b.fingerprint,
+      'sessions differing only in src/components/*.tsx must fingerprint differently');
+    assert.strictEqual(a.onlyPreviewPresent, false, 'multi-file project is not sole-preview');
+    // Only unlisted files, no index.html: an existing project, not fresh.
+    const compOnly = await readBuildCacheProjectState(await mk('proj-comp-only', {
+      'src/components/Navbar.tsx': 'nav',
+    }));
+    assert.notStrictEqual(compOnly.fingerprint, '', 'components-only session must not read as fresh');
+    assert.strictEqual(compOnly.preview, null);
+    // Missing dir is fresh; generated dirs do not enter the fingerprint.
+    const missing = await readBuildCacheProjectState(path.join(TMP_DIR, 'proj-missing'));
+    assert.deepStrictEqual(
+      { fp: missing.fingerprint, unreadable: missing.unreadable, preview: missing.preview },
+      { fp: '', unreadable: false, preview: null });
+    const withDeps = await readBuildCacheProjectState(await mk('proj-deps', {
+      'index.html': '<p>sole</p>', 'node_modules/pkg/index.js': 'x', 'dist/assets/app.js': 'y', '.git/HEAD': 'z',
+    }));
+    const sole = await readBuildCacheProjectState(await mk('proj-sole', { 'index.html': '<p>sole</p>' }));
+    assert.strictEqual(withDeps.fingerprint, sole.fingerprint, 'node_modules/dist/.git must not enter the fingerprint');
+    assert.strictEqual(sole.onlyPreviewPresent, true);
+    assert.strictEqual(sole.preview, '<p>sole</p>');
+    // PLAN.md/tasks.md: in the fingerprint (they shape builds) but
+    // not site state a hit must restore.
+    const withPlan = await readBuildCacheProjectState(await mk('proj-plan', {
+      'index.html': '<p>sole</p>', 'PLAN.md': 'plan', 'tasks.md': 'tasks',
+    }));
+    assert.strictEqual(withPlan.onlyPreviewPresent, true, 'bookkeeping files must not block sole-file caching');
+    assert.notStrictEqual(withPlan.fingerprint, sole.fingerprint, 'plan files must enter the fingerprint');
+    const planOnly = await readBuildCacheProjectState(await mk('proj-plan-only', { 'PLAN.md': 'plan' }));
+    assert.notStrictEqual(planOnly.fingerprint, '', 'plan-only session is not fresh');
+    assert.strictEqual(planOnly.onlyPreviewPresent, false);
+  });
+
+  await check('R2-P3-S14-L2: over-cap file / too many files make project state unreadable', async () => {
+    const bigDir = path.join(TMP_DIR, 'proj-big');
+    await fs.mkdir(bigDir, { recursive: true });
+    await fs.writeFile(path.join(bigDir, 'index.html'), '<p>x</p>', 'utf-8');
+    await fs.writeFile(path.join(bigDir, 'bundle.js'), 'x'.repeat(BUILD_CACHE_PROJECT_MAX_FILE_BYTES + 1), 'utf-8');
+    const big = await readBuildCacheProjectState(bigDir);
+    assert.strictEqual(big.unreadable, true, 'a file over the per-file cap must skip the cache, not be read whole');
+    const manyDir = path.join(TMP_DIR, 'proj-many');
+    await fs.mkdir(manyDir, { recursive: true });
+    for (let i = 0; i <= BUILD_CACHE_PROJECT_MAX_FILES; i++) {
+      await fs.writeFile(path.join(manyDir, `f${String(i)}.txt`), 'x', 'utf-8');
+    }
+    const many = await readBuildCacheProjectState(manyDir);
+    assert.strictEqual(many.unreadable, true, 'a project over the file-count cap must skip the cache');
+  });
+
+  await check('R2-P3-S14-L3: symlinked preview/root refused; other symlinks fingerprinted, never followed', async () => {
+    const dir = path.join(TMP_DIR, 'proj-link');
+    await fs.mkdir(dir, { recursive: true });
+    const outside = path.join(TMP_DIR, 'outside-target.html');
+    await fs.symlink(outside, path.join(dir, 'index.html')); // dangling
+    const state = await readBuildCacheProjectState(dir);
+    assert.strictEqual(state.unreadable, true, 'dangling index.html symlink must not read as fresh');
+    assert.strictEqual(await isSafeBuildCachePreviewTarget(path.join(dir, 'index.html')), false,
+      'hit write must refuse a symlinked preview target');
+    // The outside target must not have been created by any of this.
+    await assert.rejects(fs.stat(outside), 'symlink target outside the session must not be created');
+    const rootLink = path.join(TMP_DIR, 'proj-root-link');
+    await fs.symlink(dir, rootLink);
+    assert.strictEqual((await readBuildCacheProjectState(rootLink)).unreadable, true,
+      'symlinked session dir must be unreadable');
+    assert.strictEqual(await isSafeBuildCachePreviewTarget(path.join(rootLink, 'index.html')), false);
+    // A non-preview symlink fingerprints by target and is not followed.
+    const dir2 = path.join(TMP_DIR, 'proj-link2');
+    await fs.mkdir(dir2, { recursive: true });
+    await fs.writeFile(path.join(dir2, 'index.html'), '<p>sole</p>', 'utf-8');
+    await fs.symlink('/etc/hostname', path.join(dir2, 'leak.txt'));
+    const state2 = await readBuildCacheProjectState(dir2);
+    assert.strictEqual(state2.unreadable, false);
+    assert.strictEqual(state2.onlyPreviewPresent, false, 'a symlinked extra file is project state beyond the preview');
+    const dir3 = path.join(TMP_DIR, 'proj-link3');
+    await fs.mkdir(dir3, { recursive: true });
+    await fs.writeFile(path.join(dir3, 'index.html'), '<p>sole</p>', 'utf-8');
+    await fs.symlink('/etc/passwd', path.join(dir3, 'leak.txt'));
+    const state3 = await readBuildCacheProjectState(dir3);
+    assert.notStrictEqual(state2.fingerprint, state3.fingerprint, 'different link targets fingerprint differently');
+    // Ordinary absent/regular preview targets are safe.
+    const dir4 = path.join(TMP_DIR, 'proj-plain');
+    assert.strictEqual(await isSafeBuildCachePreviewTarget(path.join(dir4, 'index.html')), true, 'absent dir/file is safe');
+    await fs.mkdir(dir4, { recursive: true });
+    await fs.writeFile(path.join(dir4, 'index.html'), '<p>x</p>', 'utf-8');
+    assert.strictEqual(await isSafeBuildCachePreviewTarget(path.join(dir4, 'index.html')), true, 'regular preview file is safe');
+  });
+
+  await check('R2-P3-S14-M1: self-contained check + store boundary refuse shells and multi-file builds', async () => {
+    assert.strictEqual(buildCacheHtmlIsSelfContained('<p>hi</p><script>inline()</script>'), true);
+    assert.strictEqual(buildCacheHtmlIsSelfContained('<script src="https://cdn.example.com/a.js"></script>'), true);
+    assert.strictEqual(buildCacheHtmlIsSelfContained('<link rel="stylesheet" href="//cdn.example.com/a.css">'), true);
+    assert.strictEqual(buildCacheHtmlIsSelfContained('<div id="root"></div><script type="module" src="/src/main.tsx"></script>'), false,
+      'React shell must not be self-contained');
+    assert.strictEqual(buildCacheHtmlIsSelfContained("<script src='main.js'></script>"), false);
+    assert.strictEqual(buildCacheHtmlIsSelfContained('<link href="/src/index.css" rel="stylesheet">'), false);
+    assert.strictEqual(buildCacheHtmlIsSelfContained('<link rel="icon" href="/favicon.ico">'), true,
+      'a missing favicon does not blank the site');
+    const shellKey = buildCacheKey('shell prompt', 'm1', 'coding');
+    assert.strictEqual(await setBuildCacheEntry(makeEntry(shellKey, {
+      prompt: 'shell prompt',
+      html: '<div id="root"></div><script type="module" src="/src/main.tsx"></script>',
+    })), false, 'a shell build must be refused at the store boundary');
+    assert.strictEqual(await getBuildCacheEntry(shellKey, { account: false }), null);
+    const multiKey = buildCacheKey('multi prompt', 'm1', 'coding');
+    assert.strictEqual(await setBuildCacheEntry(makeEntry(multiKey, {
+      prompt: 'multi prompt', soleFileBuild: false,
+    })), false, 'a multi-file build must be refused at the store boundary');
+    assert.strictEqual(await getBuildCacheEntry(multiKey, { account: false }), null);
+  });
+
+  await check('R2-P3-S14-M2: context scope separates history/memory; over-cap context is uncacheable', () => {
+    const base = buildCacheContextScope([[], [], 'memory-a', 'lessons', { facts: ['x'] }, '', '', '', [], '', false]);
+    assert.ok(base, 'ordinary context must digest');
+    assert.strictEqual(buildCacheContextScope([[], [], 'memory-a', 'lessons', { facts: ['x'] }, '', '', '', [], '', false]), base,
+      'identical context must digest identically');
+    const primed = buildCacheContextScope([
+      [{ role: 'user', parts: [{ text: 'my shop is called X, brand colour red' }] }],
+      [], 'memory-a', 'lessons', { facts: ['x'] }, '', '', '', [], '', false,
+    ]);
+    assert.notStrictEqual(primed, base, 'priming history must change the context scope');
+    const editedMemory = buildCacheContextScope([[], [], 'memory-b', 'lessons', { facts: ['x'] }, '', '', '', [], '', false]);
+    assert.notStrictEqual(editedMemory, base, 'edited owner memory must change the context scope');
+    assert.notStrictEqual(
+      buildCacheKey('build a shop website', 'm1', 'coding', 'owner-a', `cfg:${String(primed)}`),
+      buildCacheKey('build a shop website', 'm1', 'coding', 'owner-a', `cfg:${String(base)}`),
+      'a differently-primed repeat prompt must miss the first session\'s entry');
+    assert.strictEqual(buildCacheContextScope(['x'.repeat(BUILD_CACHE_CONTEXT_MAX_BYTES + 1)]), null,
+      'over-cap context must be uncacheable, never truncated into a colliding digest');
+    const circular: Record<string, unknown> = {};
+    circular.self = circular;
+    assert.strictEqual(buildCacheContextScope([circular]), null, 'unserialisable context must be uncacheable');
+    // v4 orphans v3 keys (keyed without context, possibly shells).
+    const v3 = createHash('sha256').update('build-cache-v3\ncoding\nm1\nowner-a\ncfg\nbuild a shop website', 'utf-8').digest('hex');
+    assert.notStrictEqual(buildCacheKey('build a shop website', 'm1', 'coding', 'owner-a', 'cfg'), v3);
+  });
+
+  await check('R2-P3-S14-L1: inadmissible selection keys as auto, never as gemini-3.8-flash', () => {
+    // Expired non-Gemini selection: safe=null, but the raw-derived
+    // explicitGeminiModel collapsed to 'gemini-3.8-flash' before.
+    assert.strictEqual(buildCacheModelKey(null, 'gemini-3.8-flash'), 'auto');
+    assert.strictEqual(buildCacheModelKey(null, null), 'auto');
+    assert.strictEqual(buildCacheModelKey('gemini-3.8-flash', 'gemini-3.8-flash'), 'gemini-3.8-flash',
+      'a genuine explicit Gemini selection still keys distinctly');
+    assert.strictEqual(buildCacheModelKey('llama-3.3-70b', null), 'llama-3.3-70b');
+    assert.notStrictEqual(
+      buildCacheKey('build a tea shop', buildCacheModelKey(null, 'gemini-3.8-flash'), 'coding'),
+      buildCacheKey('build a tea shop', 'gemini-3.8-flash', 'coding'),
+      'expired-selection builds must not collide with explicit-3.8 entries');
   });
 
   await check('expired entry is dropped on load, fresh entry survives (fresh process)', async () => {
@@ -463,6 +662,10 @@ try {
     const fixture = {
       'expired-key': makeEntry('expired-key', { createdAt: now - BUILD_CACHE_MAX_AGE_MS - 1000 }),
       'fresh-key': makeEntry('fresh-key', { createdAt: now, html: '<p>fresh</p>' }),
+      // R2-P3-S14-M1: pre-fix multi-file row and a shell row must
+      // both drop on load, never serve.
+      'multi-key': makeEntry('multi-key', { createdAt: now, html: '<p>multi</p>', soleFileBuild: false }),
+      'shell-key': makeEntry('shell-key', { createdAt: now, html: '<div id="root"></div><script type="module" src="/src/main.tsx"></script>' }),
     };
     const cacheFile = path.join(TMP_DIR, 'data', 'build-cache.json');
     await fs.writeFile(cacheFile, JSON.stringify(fixture), 'utf-8');
@@ -471,13 +674,17 @@ try {
       `import { getBuildCacheEntry } from ${JSON.stringify(path.join(REPO_ROOT, 'server', 'agent', 'buildCache.ts'))};`,
       'const expired = await getBuildCacheEntry("expired-key");',
       'const fresh = await getBuildCacheEntry("fresh-key");',
-      'console.log(JSON.stringify({ expiredNull: expired === null, freshHtml: fresh?.html ?? null }));',
+      'const multi = await getBuildCacheEntry("multi-key");',
+      'const shell = await getBuildCacheEntry("shell-key");',
+      'console.log(JSON.stringify({ expiredNull: expired === null, freshHtml: fresh?.html ?? null, multiNull: multi === null, shellNull: shell === null }));',
       '',
     ].join('\n'), 'utf-8');
     const out = execFileSync(process.execPath, [TSX_CLI, helper], { cwd: TMP_DIR, encoding: 'utf-8', timeout: 60000 });
-    const parsed = JSON.parse(out.trim().split('\n').pop() ?? '{}') as { expiredNull?: boolean; freshHtml?: string | null };
+    const parsed = JSON.parse(out.trim().split('\n').pop() ?? '{}') as { expiredNull?: boolean; freshHtml?: string | null; multiNull?: boolean; shellNull?: boolean };
     assert.strictEqual(parsed.expiredNull, true, `expired entry must be dropped on load, got: ${out}`);
     assert.strictEqual(parsed.freshHtml, '<p>fresh</p>', `fresh entry must survive load, got: ${out}`);
+    assert.strictEqual(parsed.multiNull, true, `non-sole-file entry must be dropped on load, got: ${out}`);
+    assert.strictEqual(parsed.shellNull, true, `shell entry must be dropped on load, got: ${out}`);
   });
 
   await check('S14 F2: mismatched entry.key + string createdAt on load — eviction terminates, bad rows dropped (fresh process)', async () => {
@@ -538,7 +745,7 @@ try {
       'const oversizeHtml = await getBuildCacheEntry("oversize-html-key");',
       'const oversizeReply = await getBuildCacheEntry("oversize-reply-key");',
       // Trigger a re-persist so the loaded (coerced) rows can be read back from disk.
-      'await setBuildCacheEntry({ key: "l4-trigger", prompt: "l4 trigger", model: "m1", task: "coding", reply: "ok", html: "<p>t</p>", createdAt: Date.now(), lastServedAt: Date.now(), hits: 0 });',
+      'await setBuildCacheEntry({ key: "l4-trigger", prompt: "l4 trigger", model: "m1", task: "coding", reply: "ok", html: "<p>t</p>", createdAt: Date.now(), lastServedAt: Date.now(), hits: 0, soleFileBuild: true });',
       'await flushBuildCache();',
       'const persisted = JSON.parse(await fs.readFile(path.join(process.cwd(), "data", "build-cache.json"), "utf-8"));',
       'const coerced = persisted["coerced-key"];',
@@ -598,7 +805,7 @@ try {
       `import path from 'node:path';`,
       `import { getBuildCacheEntry, setBuildCacheEntry, flushBuildCache } from ${JSON.stringify(path.join(REPO_ROOT, 'server', 'agent', 'buildCache.ts'))};`,
       'const future = await getBuildCacheEntry("future-key", { account: false });',
-      'await setBuildCacheEntry({ key: "p2-trigger", prompt: "t", model: "m1", task: "coding", reply: "ok", html: "<p>t</p>", createdAt: Date.now(), lastServedAt: Date.now(), hits: 0 });',
+      'await setBuildCacheEntry({ key: "p2-trigger", prompt: "t", model: "m1", task: "coding", reply: "ok", html: "<p>t</p>", createdAt: Date.now(), lastServedAt: Date.now(), hits: 0, soleFileBuild: true });',
       'await flushBuildCache();',
       'const persisted = JSON.parse(await fs.readFile(path.join(process.cwd(), "data", "build-cache.json"), "utf-8"));',
       'const row = persisted["future-key"];',
