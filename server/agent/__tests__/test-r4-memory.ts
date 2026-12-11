@@ -31,8 +31,10 @@
 //   F-07  a >5 MB addBuffer is rejected; a 20,000-entry archive refuses
 //         further entries (addBuffer throws, addFile reports
 //         'skipped-too-many'); the skipped list truncates at 1,000.
-//   F-09  filling deploy jobs past 50 evicts the oldest job AND its
-//         in-flight guard entry; the newest job's guard survives.
+//   F-09  filling deploy jobs past 50 never evicts an in-flight job
+//         or its guard (R2-P1-S10-L1); once jobs are terminal the cap
+//         evicts the oldest evictable ones, leaving no stale guard,
+//         and the newest job's guard survives.
 //   F-10  rehydrateKeyStats drops stats for a deleted key.
 //   F-11  50 concurrent saveStore() calls keep the last mutation, and
 //         50 concurrent recordLesson() calls keep every lesson.
@@ -547,15 +549,21 @@ await check('F-07 the skipped list truncates at 1,000 paths with a note', () => 
 });
 
 // ---------------------------------------------------------------------------
-// F-09 — in-flight deploy guard cleaned on hard-cap eviction
+// F-09 — 50-job cap: in-flight jobs/guards survive, evictable ones go
 // ---------------------------------------------------------------------------
-const { startDeploy, deployJobsCountForTests, deployInFlightGuardForTests } = await import('../deployService.ts');
+// R2-P1-S10-L1 intentionally changed the cap this check originally
+// pinned: the old hard cap evicted the oldest job whatever its stage,
+// so a long deploy's record and guard vanished mid-flight and a
+// re-click double-deployed. The cap now evicts only evictable jobs
+// (terminal, or `triggered` past its guard hold); when every job is
+// in-flight the map grows past 50. This check pins BOTH halves.
+const { startDeploy, deployJobsCountForTests, deployInFlightGuardForTests, getDeployJob } = await import('../deployService.ts');
 
-await check('F-09 filling deploy jobs past 50 evicts the oldest job and its guard, newest guard survives', async () => {
+await check('F-09 past 50 in-flight jobs and guards survive; terminal jobs are evicted oldest-first, newest guard survives', async () => {
   // Seed a built project so each deploy's async body suspends at its
   // first await (fs.stat) instead of failing synchronously with no
-  // session — the jobs must stay 'building' (non-terminal) for the
-  // hard-cap path to be the one that evicts.
+  // session — the jobs must stay 'building' (in-flight) while the cap
+  // loop runs.
   await fs.mkdir(path.join(TMP_DIR, 'projects', 'r4-deploy-proj'), { recursive: true });
   await fs.writeFile(path.join(TMP_DIR, 'projects', 'r4-deploy-proj', 'index.html'), '<html>r4</html>', 'utf-8');
   // Synchronous loop, no awaits: the deploy IIFEs cannot run past
@@ -566,20 +574,49 @@ await check('F-09 filling deploy jobs past 50 evicts the oldest job and its guar
   for (let i = 0; i < 51; i++) {
     pending.push(startDeploy({ sessionId: 'r4-deploy-proj', repo: `acme/proj-${String(i)}`, branch: 'main', pairingId: null }));
   }
-  assert.ok(deployJobsCountForTests() <= 50, `jobs map holds ${String(deployJobsCountForTests())} jobs > 50`);
+  // S10-L1: 51 in-flight jobs, none evictable — the map holds all 51
+  // and the OLDEST job's guard is still held (the old hard cap left
+  // 50 jobs and dropped exactly that guard).
+  assert.strictEqual(deployJobsCountForTests(), 51, `jobs map holds ${String(deployJobsCountForTests())} jobs, expected all 51 in-flight jobs kept`);
+  const oldestGuard = deployInFlightGuardForTests('legacy__acme/proj-0__main');
+  assert.ok(oldestGuard !== undefined, 'the oldest in-flight job’s guard must survive past the cap');
+  const newestGuard = deployInFlightGuardForTests('legacy__acme/proj-50__main');
+  assert.ok(newestGuard !== undefined, 'the newest job’s guard must still exist');
+  const jobs = await Promise.all(pending);
+  assert.strictEqual(oldestGuard, jobs[0].id, 'the oldest guard must still point at the oldest in-flight job');
+  const newest = jobs.at(-1);
+  assert.ok(newest, 'newest job missing');
+  assert.strictEqual(newestGuard, newest.id, 'the newest job’s guard must point at it');
+  // Let the background deploy attempts settle (they fail fast with no
+  // GitHub token, landing in a terminal stage) — now every job is
+  // evictable, so the next deploy's cap pass must evict oldest-first
+  // back down to 50.
+  await waitFor(
+    () => jobs.every((j) => {
+      const stage = getDeployJob(j.id)?.stage;
+      return stage === 'live' || stage === 'setup-needed' || stage === 'error';
+    }),
+    15000,
+    'all 51 deploy jobs to reach a terminal stage',
+  );
+  const pendingNew = startDeploy({ sessionId: 'r4-deploy-proj', repo: 'acme/proj-51', branch: 'main', pairingId: null });
+  // Synchronous capture again: the new job is in-flight, the cap loop
+  // has already run inside startDeploy.
+  assert.strictEqual(deployJobsCountForTests(), 50, `jobs map holds ${String(deployJobsCountForTests())} jobs after evicting terminal jobs, expected 50`);
+  assert.strictEqual(getDeployJob(jobs[0].id), undefined, 'the oldest terminal job must have been evicted');
+  assert.strictEqual(getDeployJob(jobs[1].id), undefined, 'the second-oldest terminal job must have been evicted (52 jobs back down to 50)');
+  assert.ok(getDeployJob(jobs[2].id), 'eviction stops at 50 — the third-oldest job must still be tracked');
   assert.strictEqual(
     deployInFlightGuardForTests('legacy__acme/proj-0__main'),
     undefined,
     'the evicted oldest job must leave no stale in-flight guard entry',
   );
-  const newestGuard = deployInFlightGuardForTests('legacy__acme/proj-50__main');
-  assert.ok(newestGuard !== undefined, 'the newest job’s guard must still exist');
-  const jobs = await Promise.all(pending);
-  const newest = jobs.at(-1);
-  assert.ok(newest, 'newest job missing');
-  assert.strictEqual(newestGuard, newest.id, 'the newest job’s guard must point at it');
-  // Let the background deploy attempts settle (they fail fast with no
-  // GitHub token); a later check must not see their side effects.
+  const newGuard = deployInFlightGuardForTests('legacy__acme/proj-51__main');
+  assert.ok(newGuard !== undefined, 'the newest job’s guard must survive the eviction pass');
+  const newJob = await pendingNew;
+  assert.strictEqual(newGuard, newJob.id, 'the newest job’s guard must point at it');
+  // Let the last background deploy attempt settle; a later check must
+  // not see its side effects.
   await sleep(2000);
 });
 

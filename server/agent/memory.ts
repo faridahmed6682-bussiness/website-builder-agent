@@ -484,6 +484,16 @@ export async function loadChat(sessionId: string): Promise<StoredChat | null> {
   // for ids with characters the sanitiser rewrites. Fall back to a scan
   // by stored chat.id (only on a filename miss, so the hot path is
   // untouched).
+  //
+  // The scan is only for the sanitised form, though: the stored id IS
+  // the sanitised form, so it cannot tell colliding raw ids apart —
+  // `a/b` and `a:b` both store id `a_b`. When the caller passes a raw
+  // id the sanitiser would rewrite, the hash filename above is already
+  // the definitive lookup for that exact id, and a scan hit would be a
+  // DIFFERENT chat that merely sanitises the same (saving `a:b` used to
+  // load `a/b`'s history and merge the two). A miss for a raw id means
+  // that chat does not exist yet.
+  if (sessionId !== safeSessionId(sessionId)) return null;
   return loadChatByStoredId(sessionId);
 }
 
