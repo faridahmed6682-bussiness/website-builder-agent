@@ -27,13 +27,13 @@
 import dns from 'node:dns';
 import net from 'node:net';
 
-/** The IPv4 embedded in an IPv4-mapped IPv6 address
- * (::ffff:0:0/96), in dotted form — or null when the address is not
- * mapped. Handles every spelling: dotted (`::ffff:127.0.0.1`), hex
- * (`::ffff:7f00:1`), and the expanded forms
- * (`0:0:0:0:0:ffff:127.0.0.1`, `0:0:0:0:0:ffff:7f00:1`). */
-function ipv6MappedIpv4(ip: string): string | null {
-  const low = ip.toLowerCase();
+/** Expand an IPv6 address to its 8 numeric groups, or null when it
+ * does not parse. Handles every spelling: dotted tail
+ * (`::ffff:127.0.0.1`), hex (`::ffff:7f00:1`), expanded forms
+ * (`0:0:0:0:0:ffff:127.0.0.1`), and a zone id (`fe80::1%eth0` —
+ * stripped, the address itself is what is judged). */
+function expandIpv6Groups(ip: string): number[] | null {
+  const low = ip.toLowerCase().split('%')[0] as string;
   // A trailing dotted quad becomes two hex groups.
   let addr = low;
   const dotAt = low.lastIndexOf('.');
@@ -60,38 +60,69 @@ function ipv6MappedIpv4(ip: string): string | null {
     groups = addr.split(':');
   }
   if (groups.length !== 8) return null;
+  if (groups.some((g) => !/^[0-9a-f]{1,4}$/.test(g))) return null;
   const vals = groups.map((g) => parseInt(g, 16));
   if (vals.some((v) => !Number.isInteger(v) || v < 0 || v > 0xffff)) return null;
-  // Mapped = first 80 bits zero, next 16 bits 0xffff.
-  if (!(vals.slice(0, 5).every((v) => v === 0) && vals[5] === 0xffff)) return null;
-  const hi = vals[6] as number;
-  const lo = vals[7] as number;
+  return vals;
+}
+
+/** Dotted form of the IPv4 in two 16-bit groups. */
+function ipv4FromGroups(hi: number, lo: number): string {
   return `${String(hi >> 8)}.${String(hi & 0xff)}.${String(lo >> 8)}.${String(lo & 0xff)}`;
 }
 
 export function isPrivateOrReservedIp(ip: string): boolean {
   if (net.isIPv4(ip)) {
     const parts = ip.split('.').map(Number);
-    const a = parts[0];
-    const b = parts[1];
-    if (a === 10) return true;
-    if (a === 127) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 0 || a >= 224) return true;
+    const a = parts[0] as number;
+    const b = parts[1] as number;
+    const c = parts[2] as number;
+    if (a === 10) return true; // private
+    if (a === 127) return true; // loopback
+    if (a === 172 && b >= 16 && b <= 31) return true; // private
+    if (a === 192 && b === 168) return true; // private
+    if (a === 169 && b === 254) return true; // link-local / cloud metadata
+    // R2-P2-S08-L1: CGNAT/shared address space (100.64.0.0/10) is
+    // used for cloud-internal addressing — a DNS answer there is not
+    // a public target.
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24 special-purpose
+    // Documentation ranges (TEST-NET-1/2/3) are never real targets.
+    if (a === 192 && b === 0 && c === 2) return true;
+    if (a === 198 && b === 51 && c === 100) return true;
+    if (a === 203 && b === 0 && c === 113) return true;
+    // Note: 198.18.0.0/15 (benchmarking) is deliberately NOT listed —
+    // fake-IP resolvers on some networks answer public names with
+    // 198.18.x.x, so blocking it would refuse every hostname there;
+    // it is not a private target on the worker either.
+    if (a === 0 || a >= 224) return true; // "this host" / multicast / reserved
     return false;
   }
-  if (net.isIPv6(ip)) {
-    const low = ip.toLowerCase();
-    if (low === '::1' || low === '::') return true;
-    // IPv4-mapped IPv6 — judge the embedded IPv4, in any spelling
-    // (R2-P1-S08-L8: the old ::ffff: prefix test missed the expanded
-    // and hex-embedded forms).
-    const mapped = ipv6MappedIpv4(low);
-    if (mapped !== null) return isPrivateOrReservedIp(mapped);
-    if (low.startsWith('fe8') || low.startsWith('fe9') || low.startsWith('fea') || low.startsWith('feb')) return true; // fe80::/10 link-local
-    if (low.startsWith('fc') || low.startsWith('fd')) return true; // fc00::/7 unique-local
+  if (net.isIPv6(ip.split('%')[0] as string)) {
+    // R2-P2-S08-L1: judge numerically from the expanded groups — the
+    // old exact-string '::1'/'::' tests missed the expanded spellings
+    // (0:0:0:0:0:0:0:1), and the fe8/fc prefix tests only worked for
+    // the compressed spelling.
+    const vals = expandIpv6Groups(ip);
+    if (vals === null) return true; // unparseable IPv6: refuse, never wave through
+    const g0 = vals[0] as number;
+    // Unspecified (::) and loopback (::1), any spelling.
+    if (vals.every((v) => v === 0)) return true;
+    if (vals.slice(0, 7).every((v) => v === 0) && vals[7] === 1) return true;
+    // IPv4-mapped IPv6 (::ffff:0:0/96) — judge the embedded IPv4, in
+    // any spelling (R2-P1-S08-L8).
+    if (vals.slice(0, 5).every((v) => v === 0) && vals[5] === 0xffff) {
+      return isPrivateOrReservedIp(ipv4FromGroups(vals[6] as number, vals[7] as number));
+    }
+    // NAT64 well-known prefix (64:ff9b::/96) embeds an IPv4 in the
+    // last 32 bits — judge that, so 64:ff9b::7f00:1 is loopback.
+    if (g0 === 0x0064 && vals[1] === 0xff9b && vals.slice(2, 6).every((v) => v === 0)) {
+      return isPrivateOrReservedIp(ipv4FromGroups(vals[6] as number, vals[7] as number));
+    }
+    if (g0 >= 0xfe80 && g0 <= 0xfebf) return true; // fe80::/10 link-local
+    if (g0 >= 0xfc00 && g0 <= 0xfdff) return true; // fc00::/7 unique-local
+    if (g0 >= 0xff00) return true; // ff00::/8 multicast
+    if (g0 === 0x2001 && vals[1] === 0x0db8) return true; // 2001:db8::/32 documentation
     return false;
   }
   return false;
@@ -105,8 +136,13 @@ export async function fetchUrlRefusal(rawUrl: string): Promise<string | null> {
     return 'url must be a valid absolute URL';
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return 'only http(s) URLs may be fetched';
-  const host = parsed.hostname;
+  const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
   if (!host) return 'url must have a host';
+  // R2-P2-S08-M1: localhost names are loopback by definition — refuse
+  // deterministically instead of depending on the resolver's answer.
+  if (host === 'localhost' || host.endsWith('.localhost')) {
+    return `refusing to fetch ${host}: private/loopback/link-local addresses may not be fetched`;
+  }
   if (process.env.NODE_ENV === 'test' && (host.endsWith('.test') || host.endsWith('.example'))) {
     return null;
   }

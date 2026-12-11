@@ -20,7 +20,7 @@ import { pushFilesToGitHub, resolveGitHubToken, sanitizeRepoPath } from './githu
 import { mintGitHubAppInstallationToken } from './githubAppToken.ts';
 import { isOwnerPairing } from './pairingRegistry.ts';
 import { normalizePairingId } from './githubAuth.ts';
-import { runBrowseTask, runBrowseJob, getScreenshot, resumeBrowseJob, isWorkerConfigured, startLiveSession, liveAction, liveInput, getLiveFrame, getLiveSnapshot, getLiveHistory, isLiveRef, snapshotHasRef, isPoolFullError, isWorkerPausedError, liveFindText, livePageText, getLiveSessionCookies, adoptLiveSession, livePermissionLabel, liveReaderText, liveSetViewport, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, MAX_LIVE_PAGE_TEXT_CHARS, canAccessLiveSession, validateLiveUrl } from './browserWorker.ts';
+import { runBrowseTask, runBrowseJob, getScreenshot, resumeBrowseJob, isWorkerConfigured, startLiveSession, liveAction, liveInput, getLiveFrame, getLiveSnapshot, getLiveHistory, isLiveRef, snapshotHasRef, isPoolFullError, isWorkerPausedError, liveFindText, livePageText, getLiveSessionCookies, adoptLiveSession, livePermissionLabel, liveReaderText, liveSetViewport, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, MAX_LIVE_PAGE_TEXT_CHARS, canAccessLiveSession, validateLiveUrl, normalizeBrowserUrl } from './browserWorker.ts';
 import { translateLivePage, normalizeTranslateLang, TRANSLATE_TARGET_LANGS } from './liveTranslate.ts';
 import { searchWeb, formatSearchResults } from './webSearch.ts';
 import { chatOnce, codingChain } from './llmClient.ts';
@@ -2722,7 +2722,10 @@ function livePausedError(err: unknown): string | null {
 }
 
 async function execBrowserGoto(args: ToolArgs, execCtx?: LiveExecCtx): Promise<ToolResult> {
-  const url = toolString(args.url, '').trim();
+  // R2-P2-S08-L3: a bare hostname gains https:// like a real address
+  // bar; anything already carrying a scheme is untouched and still
+  // faces the allowlist below.
+  const url = normalizeBrowserUrl(toolString(args.url, ''));
   if (!url) return { error: 'browser_goto needs a url.' };
   // R2-P1-S08-H1: scheme allowlist before any worker call — a
   // file:// (or javascript:/data:) URL never reaches the browser.

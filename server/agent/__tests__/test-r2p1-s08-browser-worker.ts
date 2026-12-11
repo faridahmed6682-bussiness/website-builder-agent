@@ -220,7 +220,7 @@ await check('L3: a worker success body over the JSON cap is rejected; a normal b
   assert.strictEqual(await runBrowseTask('hello'), 'hello', 'a normal-size body must still parse');
   await assert.rejects(() => runBrowseTask('huge-body'), /exceeds.*cap/i, 'an over-cap success body must be rejected');
   const workerSrc = readSrc('server/agent/browserWorker.ts');
-  assert.ok(workerSrc.includes('readCappedBodyText(res)'), 'workerFetch must read the success body through the capped reader');
+  assert.ok(workerSrc.includes('readCappedBodyText(res,'), 'workerFetch must read the success body through the capped reader');
 });
 
 // ---------------------------------------------------------------------------

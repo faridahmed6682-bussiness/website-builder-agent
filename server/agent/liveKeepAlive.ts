@@ -25,6 +25,9 @@ import { startLiveKeepAlive } from './browserWorker.ts';
 export interface LiveKeepAliveOptions {
   /** Touch starter (default startLiveKeepAlive) — injectable for tests. */
   touch?: (sessionId: string, intervalMs?: number) => () => void;
+  /** R2-P2-S08-L4: owning pairing key — the cap is per owner (plus a
+   * global bound), so one pairing's entries cannot starve another's. */
+  ownerKey?: string;
   /** Touch interval (default 5 min — well under the 10-min idle cap). */
   intervalMs?: number;
   /** Entries the client has not reported for this long are stopped
@@ -37,6 +40,7 @@ export interface LiveKeepAliveOptions {
 interface KeepAliveEntry {
   stop: () => void;
   lastSeenMs: number;
+  ownerKey: string;
 }
 
 const DEFAULT_INTERVAL_MS = 5 * 60 * 1000;
@@ -51,6 +55,10 @@ const DEFAULT_SWEEP_MS = 60 * 1000;
  * the user is still watching; ignoring the newcomer keeps the live set
  * stable) and the drop is logged once per call so a flood is visible. */
 export const LIVE_KEEP_ALIVE_MAX_ENTRIES = 10;
+/** R2-P2-S08-L4: global bound across owners (the per-owner cap above
+ * is what each pairing gets; this stops many pairings multiplying
+ * frame-fetch intervals without limit). */
+export const LIVE_KEEP_ALIVE_MAX_TOTAL_ENTRIES = 40;
 
 const entries = new Map<string, KeepAliveEntry>();
 let sweepTimer: ReturnType<typeof setInterval> | null = null;
@@ -83,8 +91,14 @@ function ensureSweep(sweepIntervalMs: number, staleAfterMs: number): void {
 /**
  * Register the session ids the Browser tab still has open. Starts one
  * frame touch per new id; re-reporting an id only refreshes its
- * last-seen time. Returns how many sessions are now kept alive.
- * Ids that stop being reported expire (staleAfterMs) and are stopped.
+ * last-seen time. Returns how many of THE CALLER'S ids are kept
+ * alive (accepted — already-registered plus newly started), NOT the
+ * global registry size: R2-P2-S08-L4, the route used to report the
+ * caller's full id count even when the cap silently dropped some,
+ * so tabs idle-died despite a success response. The cap is per
+ * owner (opts.ownerKey) with a global bound, so one pairing's stale
+ * entries cannot starve another pairing's tabs. Ids that stop being
+ * reported expire (staleAfterMs) and are stopped.
  */
 export function registerLiveTabs(
   sessionIds: string[],
@@ -94,29 +108,39 @@ export function registerLiveTabs(
   const intervalMs = opts.intervalMs ?? DEFAULT_INTERVAL_MS;
   const staleAfterMs = opts.staleAfterMs ?? DEFAULT_STALE_AFTER_MS;
   const sweepIntervalMs = opts.sweepIntervalMs ?? DEFAULT_SWEEP_MS;
+  const ownerKey = opts.ownerKey || 'legacy';
   const now = Date.now();
-  const valid = sessionIds.filter((id) => typeof id === 'string' && id.length > 0);
+  const valid = [...new Set(sessionIds.filter((id) => typeof id === 'string' && id.length > 0))];
   ensureSweep(sweepIntervalMs, staleAfterMs);
   let dropped = 0;
+  let accepted = 0;
+  let ownerCount = 0;
+  for (const entry of entries.values()) {
+    if (entry.ownerKey === ownerKey) ownerCount++;
+  }
   for (const id of valid) {
     const existing = entries.get(id);
     if (existing) {
       existing.lastSeenMs = now;
+      accepted++;
       continue;
     }
-    // R4 F-03: count cap — ignore ids past the cap instead of starting
-    // another frame-fetch interval per reported session id.
-    if (entries.size >= LIVE_KEEP_ALIVE_MAX_ENTRIES) {
+    // R4 F-03 count cap + R2-P2-S08-L4 per-owner accounting — ignore
+    // ids past the cap instead of starting another frame-fetch
+    // interval per reported session id.
+    if (ownerCount >= LIVE_KEEP_ALIVE_MAX_ENTRIES || entries.size >= LIVE_KEEP_ALIVE_MAX_TOTAL_ENTRIES) {
       dropped++;
       continue;
     }
     const stop = touch(id, intervalMs);
-    entries.set(id, { stop, lastSeenMs: now });
+    entries.set(id, { stop, lastSeenMs: now, ownerKey });
+    ownerCount++;
+    accepted++;
   }
   if (dropped > 0) {
     console.warn(`[live-keep-alive] Ignored ${String(dropped)} session(s): keep-alive cap ${String(LIVE_KEEP_ALIVE_MAX_ENTRIES)} reached.`);
   }
-  return entries.size;
+  return accepted;
 }
 
 /** Sessions currently kept alive (for tests / status). */

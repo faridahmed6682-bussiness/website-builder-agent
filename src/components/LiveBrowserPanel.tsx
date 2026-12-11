@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom';
 import { Globe, Hand, Bot, X, RefreshCw, AlertTriangle, MousePointerClick, Keyboard, Maximize2, Minimize2, ChevronDown, ChevronRight, Plus, CornerDownLeft, Send, StretchHorizontal, ArrowRight, ArrowLeft, RotateCw, Search, ChevronUp, Copy, Check, Upload, Download, ExternalLink, MapPin, Camera, Mic, Bell, BookOpen, Languages, Printer, FileDown, Shield, Smartphone, Monitor, History } from 'lucide-react';
 import { cn } from '../lib/utils';
 import { GoogleCookieImport, SiteCookieImport } from './GoogleCookieImport';
-import { loadAddressHistory, recordAddress, type AddressHistoryStore } from '../lib/browserHistory';
+import { loadAddressHistory, normalizeBrowserUrlInput, recordAddress, type AddressHistoryStore } from '../lib/browserHistory';
 
 /** Translate targets offered in the reader overlay (code + name) —
  * mirrors TRANSLATE_TARGET_LANGS in server/agent/liveTranslate.ts
@@ -1270,7 +1270,9 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   const handleGo = async (urlOverride?: string) => {
     // A20 M44: locked while the agent drives.
     if (userInputLocked) return;
-    const url = (urlOverride ?? urlInput).trim();
+    // R2-P2-S08-L3: a bare hostname (facebook.com) gains https://
+    // like a real address bar — the server allowlist is unchanged.
+    const url = normalizeBrowserUrlInput(urlOverride ?? urlInput);
     if (!url) return;
     setStarting(true);
     setErrorMsg(null);

@@ -281,7 +281,9 @@ await check('registerLiveTabs: one touch per new id, re-reporting starts none', 
   assert.deepStrictEqual(starts, ['a', 'b']);
   assert.strictEqual(registerLiveTabs(['a', 'b'], { touch: fakeTouch }), 2);
   assert.deepStrictEqual(starts, ['a', 'b'], 're-reporting must not start a second touch');
-  assert.strictEqual(registerLiveTabs(['b', 'c'], { touch: fakeTouch }), 3);
+  // R2-P2-S08-L4: returns the caller's ACCEPTED count (b already
+  // registered + c new = 2), not the global registry size.
+  assert.strictEqual(registerLiveTabs(['b', 'c'], { touch: fakeTouch }), 2);
   assert.deepStrictEqual(starts, ['a', 'b', 'c']);
   assert.strictEqual(liveKeepAliveCount(), 3);
   stopAllLiveKeepAlive();
@@ -300,11 +302,14 @@ await check('registerLiveTabs: entries the client stops reporting expire and sto
   stopAllLiveKeepAlive();
 });
 
-await check('registerLiveTabs: empty report keeps the count', () => {
+await check('registerLiveTabs: empty report accepts none, registry unchanged', () => {
   stopAllLiveKeepAlive();
   const fakeTouch = (): (() => void) => () => {};
   registerLiveTabs(['a'], { touch: fakeTouch });
-  assert.strictEqual(registerLiveTabs([], { touch: fakeTouch }), 1);
+  // R2-P2-S08-L4: accepted-count semantics — an empty report accepts
+  // 0 (the route must not claim tabs it did not register).
+  assert.strictEqual(registerLiveTabs([], { touch: fakeTouch }), 0);
+  assert.strictEqual(liveKeepAliveCount(), 1);
   stopAllLiveKeepAlive();
 });
 
@@ -343,7 +348,7 @@ await check('server.ts: /history + /keepalive routes exist, sessionGone flag sen
   assert.ok(keepaliveFrom >= 0 && keepaliveTo > keepaliveFrom, 'cannot slice the /keepalive handler');
   const keepaliveHandler = src.slice(keepaliveFrom, keepaliveTo);
   assert.ok(keepaliveHandler.includes('canAccessLiveSession(id, owner)'), '/keepalive must filter ids through the owner check (S18-H8)');
-  assert.ok(keepaliveHandler.includes('keptAlive: ownIds.length'), '/keepalive must count only the caller\u2019s own tabs');
+  assert.ok(keepaliveHandler.includes('keptAlive: registerLiveTabs(ownIds, { ownerKey: owner })'), '/keepalive must count only the caller\u2019s own tabs');
 });
 
 // ---------------------------------------------------------------------------

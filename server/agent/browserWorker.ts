@@ -8,6 +8,7 @@ import fs from 'fs';
 import path from 'path';
 import { getServerAuthToken, SERVER_AUTH_COOKIE, PAIRING_COOKIE } from "../auth.ts";
 import { isOwnerPairing } from './pairingRegistry.ts';
+import { fetchUrlRefusal } from './ssrfFetch.ts';
 import { isOwnerKey, ownerMatches, LEGACY_OWNER } from './sessionOwnership.ts';
 import type { CloudMirror } from './cloudMirror.ts';
 export interface WorkerConfig {
@@ -101,10 +102,16 @@ function toHeaderRecord(headers: HeadersInit | undefined): Record<string, string
  * thrown message, so a 512-char cap preserves every classification. */
 const MAX_WORKER_ERROR_BODY_CHARS = 512;
 
-/** R2-P1-S08-L3: cap on a worker success JSON body (see
- * readCappedBodyText): 75M chars admits a max-size live PDF
- * (50 MB → ~66.7M base64 chars) and rejects anything larger. */
-const MAX_WORKER_JSON_BODY_CHARS = 75_000_000;
+/** R2-P2-S08-M4: per-endpoint caps on a worker success JSON body
+ * (see readCappedBodyText). The old single 75M-char cap admitted a
+ * max-size live PDF on EVERY endpoint, so a screenshot/search/
+ * snapshot response could also allocate 75M chars plus its
+ * JSON.parse copy on the 512 MB instance. The default now admits
+ * the largest ordinary body (a screenshot/cookie harvest is a few
+ * MB of base64/JSON); only the PDF action gets the large cap
+ * (50 MB → ~66.7M base64 chars). */
+const MAX_WORKER_JSON_BODY_CHARS = 16_000_000;
+const MAX_WORKER_PDF_JSON_BODY_CHARS = 75_000_000;
 
 async function readCappedErrorText(res: Response, maxChars = MAX_WORKER_ERROR_BODY_CHARS): Promise<string> {
   try {
@@ -146,30 +153,45 @@ async function readCappedBodyText(res: Response, maxChars = MAX_WORKER_JSON_BODY
   }
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
-  let out = '';
+  // R2-P2-S08-M4: collect chunks and join once — repeated string
+  // concatenation copies the whole body per chunk on large bodies.
+  const chunks: string[] = [];
+  let total = 0;
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
-    out += decoder.decode(value, { stream: true });
-    if (out.length > maxChars) {
+    const chunk = decoder.decode(value, { stream: true });
+    chunks.push(chunk);
+    total += chunk.length;
+    if (total > maxChars) {
       try { await reader.cancel(); } catch { /* already closed */ }
       throw httpError(`Browser worker response exceeds the ${String(Math.round(maxChars / 1024 / 1024))} MB cap`, 413);
     }
   }
-  out += decoder.decode();
-  if (out.length > maxChars) {
+  const tail = decoder.decode();
+  if (tail) {
+    chunks.push(tail);
+    total += tail.length;
+  }
+  if (total > maxChars) {
     throw httpError(`Browser worker response exceeds the ${String(Math.round(maxChars / 1024 / 1024))} MB cap`, 413);
   }
-  return out;
+  return chunks.join('');
 }
+
+/** Worker-call options: fetch init plus the R2-P2-S08-M4 per-endpoint
+ * success-body cap (stripped before the fetch — it is not a fetch
+ * option). Only the PDF action passes the large cap. */
+type WorkerFetchOpts = RequestInit & { maxBodyChars?: number };
 
 async function workerFetch(
   cfg: WorkerConfig,
   baseUrl: string,
   path: string,
-  opts: RequestInit = {},
+  opts: WorkerFetchOpts = {},
   timeoutMs = 30000,
 ): Promise<unknown> {
+  const { maxBodyChars, ...fetchOpts } = opts;
   const controller = new AbortController();
   const timer = setTimeout(() => { controller.abort(); }, timeoutMs);
   // A20 L51: an external signal (the caller's race abort) aborts this
@@ -182,7 +204,7 @@ async function workerFetch(
   }
   try {
     const res = await fetch(`${baseUrl}${path}`, {
-      ...opts,
+      ...fetchOpts,
       headers: { 'x-api-key': cfg.apiKey, 'Content-Type': 'application/json', ...toHeaderRecord(opts.headers) },
       signal: controller.signal,
     });
@@ -194,7 +216,7 @@ async function workerFetch(
       console.warn(`Browser worker HTTP ${String(res.status)} on ${path}: ${text.slice(0, 200)}`);
       throw httpError(`Browser worker HTTP ${String(res.status)}: ${text.slice(0, 200)}`, res.status);
     }
-    const text = await readCappedBodyText(res);
+    const text = await readCappedBodyText(res, maxBodyChars ?? MAX_WORKER_JSON_BODY_CHARS);
     let body: unknown = text;
     try {
       body = JSON.parse(text);
@@ -232,7 +254,7 @@ export interface WorkerFetchOutcome { body: unknown; baseUrl: string; }
 export async function workerFetchWithFallback(
   cfg: WorkerConfig,
   path: string,
-  opts: RequestInit = {},
+  opts: WorkerFetchOpts = {},
   timeoutMs = 30000,
 ): Promise<WorkerFetchOutcome> {
   try {
@@ -281,6 +303,42 @@ export const MAX_LIVE_PDF_BYTES = 50 * 1024 * 1024;
 // behaviour; it only stops a future caller from silently re-opening
 // the unbounded read.
 export const DEFAULT_WORKER_BINARY_MAX_BYTES = 50 * 1024 * 1024;
+
+/** R2-P2-S08-M4: one large live transfer (PDF print / file download)
+ * at a time. A max-size PDF holds ~66 MB of body text + the parsed
+ * base64 string + a 50 MB Buffer at once; two or three concurrent
+ * PDF/download requests (double-tap, two tabs, agent + panel)
+ * exceeded the 512 MB Render heap — the exit-134 OOM class already
+ * seen in production. Extra callers queue (bounded: past the queue
+ * cap they fail fast with a 429 instead of piling up). */
+const MAX_LARGE_TRANSFER_QUEUE = 4;
+let largeTransferActive = false;
+const largeTransferWaiters: Array<() => void> = [];
+
+export async function withLargeLiveTransferSlot<T>(fn: () => Promise<T>): Promise<T> {
+  if (largeTransferActive) {
+    if (largeTransferWaiters.length >= MAX_LARGE_TRANSFER_QUEUE) {
+      throw httpError('Another live browser PDF/download is already running — try again in a moment.', 429);
+    }
+    await new Promise<void>((resolve) => {
+      largeTransferWaiters.push(resolve);
+    });
+  }
+  largeTransferActive = true;
+  try {
+    return await fn();
+  } finally {
+    const next = largeTransferWaiters.shift();
+    if (next) {
+      // Hand the slot straight to the next waiter (it sets
+      // largeTransferActive itself; keep it true across the handoff
+      // so a newcomer cannot jump the queue).
+      next();
+    } else {
+      largeTransferActive = false;
+    }
+  }
+}
 
 /** Binary fetch for endpoints that return raw bytes (live frame JPEG).
  * The body is read incrementally and the fetch is aborted the moment
@@ -337,7 +395,9 @@ async function workerFetchBinary(
       }
       chunks.push(value);
     }
-    return Buffer.concat(chunks.map((c) => Buffer.from(c)));
+    // R2-P2-S08-M4: concat the chunks directly — Buffer.from(c) per
+    // chunk copied every byte a second time before the concat copy.
+    return Buffer.concat(chunks, total);
   } finally {
     clearTimeout(timer);
   }
@@ -499,6 +559,9 @@ export function isDownloadNotFoundError(err: unknown): boolean {
  * the primary, but the worker call is idempotent enough for a task
  * retry — and a dead primary is worse than a duplicate task). */
 export async function runBrowseTask(task: string, url?: string): Promise<string> {
+  // R2-P2-S08-H1/M1: scheme + SSRF gate at the client boundary —
+  // a file:// or private-IP url never reaches the worker.
+  if (url) await assertBrowserNavigationUrl(url);
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   const { body } = await workerFetchWithFallback(cfg, '/api/browse', {
@@ -553,9 +616,11 @@ const NEEDS_USER = new Set(['paused', 'paused-needs-user', 'needs-user', 'waitin
  * transport errors the poll fails fast instead of waiting out the deadline.
  */
 export async function runBrowseJob(input: BrowseJobInput, opts?: { preferSecondary?: boolean; isCancelled?: () => boolean }): Promise<BrowseJobResult> {
+  if (!input.url) throw new Error('browse_job requires a url.');
+  // R2-P2-S08-H1/M1: scheme + SSRF gate (see assertBrowserNavigationUrl).
+  await assertBrowserNavigationUrl(input.url);
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
-  if (!input.url) throw new Error('browse_job requires a url.');
   // Flat top-level JSON body — never wrapped in `params`.
   const createBody = JSON.stringify({ type: input.type || 'read', ...input });
   let created: unknown;
@@ -661,6 +726,8 @@ export async function runBrowseJob(input: BrowseJobInput, opts?: { preferSeconda
  * browse_vision used to die with a primary outage while the spare sat
  * idle (same single-shot retry discipline as runBrowseTask). */
 export async function getScreenshot(url: string, selector?: string, viewport?: { width: number; height: number }, pairingId?: string | null): Promise<{ jpegBase64: string; width?: number; height?: number }> {
+  // R2-P2-S08-H1/M1: scheme + SSRF gate (see assertBrowserNavigationUrl).
+  await assertBrowserNavigationUrl(url);
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   let body: unknown;
@@ -1244,7 +1311,7 @@ async function liveSessionJsonFetch(
   cfg: WorkerConfig,
   sessionId: string,
   path: string,
-  opts: RequestInit = {},
+  opts: WorkerFetchOpts = {},
   timeoutMs = 30000,
   allowFallback = false,
 ): Promise<unknown> {
@@ -1447,12 +1514,12 @@ async function startLiveSessionInner(
     }
   }
   const cfg = getWorkerConfig();
-  // R2-P1-S08-H1: validate the start URL before any wake, probe or
-  // worker call — a file:// start must fail here, never reach the
-  // worker's browser.
+  // R2-P1-S08-H1 + R2-P2-S08-M1: validate the start URL (scheme +
+  // SSRF refusal) before any wake, probe or worker call — a file://
+  // or private-IP start must fail here, never reach the worker's
+  // browser.
   if (url !== undefined && url !== '') {
-    const urlError = validateLiveUrl(url);
-    if (urlError) throw new Error(urlError);
+    await assertBrowserNavigationUrl(url, { allowAboutBlank: true });
   }
   // (Merge R1: the browser slice's R1 L2 pre-wake cap check used to
   // throw here when the record count was at cap — before any probe.
@@ -1578,6 +1645,54 @@ export function validateLiveUrl(url: string): string | null {
   return null;
 }
 
+/** R2-P2-S08-L3: normalise a bare hostname typed in the URL bar (or
+ * given to browser_goto) the way a browser address bar does:
+ * `facebook.com` / `www.google.com/search` / `//example.com` gain
+ * `https://`. Anything already carrying a scheme is returned
+ * untouched — validateLiveUrl still rejects file:// etc. — and so
+ * is text that does not look like a host (spaces, no dot). The
+ * server-side allowlist is unchanged; this only runs before it. */
+export function normalizeBrowserUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === 'about:blank') return trimmed;
+  // A scheme is left untouched — except host:port (`example.com:8080`,
+  // `localhost:3000`), where the "scheme" is really the hostname.
+  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)
+    && !/^[^\s/:]+\.[^\s/:]+:\d+(\/|$)/.test(trimmed)
+    && !/^localhost:\d+(\/|$)/i.test(trimmed)) return trimmed;
+  if (trimmed.startsWith('//')) return `https:${trimmed}`;
+  if (!/\s/.test(trimmed) && (/^[^\s/]+\.[^\s/]+/.test(trimmed) || /^localhost(:\d+)?(\/|$)/i.test(trimmed))) return `https://${trimmed}`;
+  return trimmed;
+}
+
+/** R2-P2-S08-H1/M1: the full navigation gate every browser path
+ * runs before the worker is touched — scheme allowlist
+ * (validateLiveUrl) PLUS the SSRF refusal (fetchUrlRefusal: private/
+ * loopback/link-local/metadata targets, by IP literal or by DNS
+ * answer). Pass 1 closed file:// for live start/goto only;
+ * browse_task/browse_job/browse_vision forwarded any URL unchecked,
+ * and http(s) to 127.0.0.1 / 169.254.169.254 / localhost passed
+ * everywhere. The worker is a remote service, so browsing its own
+ * loopback/private network is never a legitimate use. Throws with
+ * the 'Live browser URLs must…' prefix the start/action routes map
+ * to 400. `about:blank` is allowed only where allowAboutBlank is
+ * set (live start/goto — never job/screenshot). */
+export async function assertBrowserNavigationUrl(
+  url: string,
+  opts: { allowAboutBlank?: boolean } = {},
+): Promise<void> {
+  if (url === 'about:blank') {
+    if (opts.allowAboutBlank) return;
+    throw new Error('Live browser URLs must use http:// or https:// (about:blank is not allowed here).');
+  }
+  const urlError = validateLiveUrl(url);
+  if (urlError) throw new Error(urlError);
+  const refusal = await fetchUrlRefusal(url);
+  if (refusal) {
+    throw new Error(`Live browser URLs must be public http(s) URLs — ${refusal}`);
+  }
+}
+
 /** R2-P1-S08-L4: a pointer coordinate must be a finite number inside
  * a sane viewport range (0–10000) — a coordinate-less click or an
  * off-viewport point is the caller's 400, never a confusing worker
@@ -1682,16 +1797,21 @@ export async function liveAction(
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   if (!sessionId) throw new Error('liveAction needs a session id.');
-  // R2-P1-S08-H1: defence-in-depth — any caller driving a goto
-  // through here (not just the validated route / agent tool) is
-  // scheme-checked before the worker is touched.
-  if (action === 'goto' && payload && typeof payload.url === 'string') {
-    const urlError = validateLiveUrl(payload.url);
-    if (urlError) throw new Error(urlError);
+  // R2-P1-S08-H1 + R2-P2-S08-M1: defence-in-depth — any caller
+  // driving a goto through here (not just the validated route /
+  // agent tool) is scheme- and SSRF-checked before the worker is
+  // touched.
+  if (action === 'goto') {
+    if (!payload || typeof payload.url !== 'string' || !payload.url) {
+      throw new Error('Live browser URLs must be a valid absolute http:// or https:// URL (about:blank is allowed).');
+    }
+    await assertBrowserNavigationUrl(payload.url, { allowAboutBlank: true });
   }
   return liveSessionJsonFetch(cfg, sessionId, `/api/live/${encodeURIComponent(sessionId)}/action`, {
     method: 'POST',
     body: JSON.stringify({ action, ...(payload || {}) }),
+    // R2-P2-S08-M4: only the PDF action may return a huge body.
+    ...(action === 'pdf' ? { maxBodyChars: MAX_WORKER_PDF_JSON_BODY_CHARS } : {}),
   }, 30000);
 }
 
@@ -2117,11 +2237,25 @@ export async function livePageText(sessionId: string): Promise<LivePageText> {
 
 export interface LiveUploadInput { fileName: string; mimeType?: string; base64: string; selector?: string; }
 
+/** R2-P2-S08-L8: strict base64 shape — alphabet only, length a
+ * multiple of 4, padding (`=`/`==`) only at the very end. The size
+ * helper below used to accept pure padding / invalid characters
+ * (`"=="` sized as −1 bytes, `"===="` as 1), so corrupt uploads
+ * passed both cap checks and failed confusingly on the worker. */
+export function isValidBase64(base64: string): boolean {
+  if (!base64 || base64.length % 4 !== 0) return false;
+  return /^[A-Za-z0-9+/]+={0,2}$/.test(base64)
+    && !base64.slice(0, -2).includes('=');
+}
+
 /** S08 L-3: exact decoded size of a base64 string. The old
  * `floor(len * 3 / 4)` overestimated by the padding bytes, so a file
  * of exactly the cap (512000 bytes → 682668 chars → estimate 512001)
- * was wrongly rejected as too large. */
+ * was wrongly rejected as too large. R2-P2-S08-L8: invalid base64
+ * sizes as −1 (never a passing size) — callers validate the shape
+ * with isValidBase64 first and 400 on it. */
 export function base64DecodedByteLength(base64: string): number {
+  if (!isValidBase64(base64)) return -1;
   const padding = base64.endsWith('==') ? 2 : base64.endsWith('=') ? 1 : 0;
   return Math.floor((base64.length * 3) / 4) - padding;
 }
@@ -2134,6 +2268,9 @@ export async function uploadLiveFile(sessionId: string, file: LiveUploadInput): 
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   if (!sessionId) throw new Error('uploadLiveFile needs a session id.');
   if (!file.base64) throw new Error('upload needs base64 file data.');
+  // R2-P2-S08-L8: shape first — invalid base64 is a clean caller
+  // error here, not a corrupt file input on the worker.
+  if (!isValidBase64(file.base64)) throw new Error('upload file data is not valid base64.');
   const approxBytes = base64DecodedByteLength(file.base64);
   if (approxBytes > MAX_LIVE_UPLOAD_BYTES) throw new Error('File is too large — live-tab uploads are capped at 500 KB.');
   const body = await liveSessionJsonFetch(cfg, sessionId, `/api/live/${encodeURIComponent(sessionId)}/upload`, {
@@ -2145,6 +2282,31 @@ export async function uploadLiveFile(sessionId: string, file: LiveUploadInput): 
     size: numField(body, 'size') ?? 0,
     selector: strField(body, 'selector') || 'auto',
   };
+}
+
+/** R2-P2-S08-L2: Content-Disposition for a download whose filename
+ * may be non-ASCII (e.g. a Bengali `হিসাব.pdf`). Node's setHeader
+ * throws ERR_INVALID_CHAR outside latin1, so the old header made
+ * those downloads always fail 502. RFC 5987: an ASCII fallback
+ * `filename=` plus `filename*=UTF-8''…` carrying the real name. */
+export function contentDispositionAttachment(fileName: string): string {
+  const name = (fileName || 'download').replace(/["\r\n]/g, '') || 'download';
+  const asciiFallback = name.replace(/[^\x20-\x7e]/g, '_') || 'download';
+  const encoded = encodeURIComponent(name).replace(/['()*!]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
+  return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encoded}`;
+}
+
+/** R2-P2-S08-L2: a worker-supplied mime type is only forwarded when
+ * it has a plain token shape (`type/subtype` plus optional
+ * `; param=value` pairs) — anything else (non-ASCII, CR/LF header
+ * injection) falls back to octet-stream instead of throwing in
+ * setHeader and 502ing the download. */
+export function safeDownloadMimeType(mimeType: string | undefined): string {
+  const mime = (mimeType || '').trim();
+  if (/^[A-Za-z0-9!#$&^_.+-]+\/[A-Za-z0-9!#$&^_.+-]+(\s*;\s*[A-Za-z0-9!#$&^_.+-]+=[A-Za-z0-9!#$&^_.+\-"]+)*$/.test(mime)) {
+    return mime;
+  }
+  return 'application/octet-stream';
 }
 
 export interface LiveDownload { id: string; fileName: string; size: number; mimeType: string; savedAt: string; }
@@ -2172,6 +2334,13 @@ export async function listLiveDownloads(sessionId: string): Promise<LiveDownload
  * list is the source of the file name/mime (the bytes route returns
  * only a body) — it is fetched first so the download keeps its name. */
 export async function getLiveDownload(sessionId: string, downloadId: string): Promise<{ bytes: Buffer; fileName: string; mimeType: string }> {
+  // R2-P2-S08-M4: one large transfer at a time (see
+  // withLargeLiveTransferSlot) — concurrent 50 MB downloads/PDFs
+  // OOM'd the 512 MB instance.
+  return withLargeLiveTransferSlot(() => getLiveDownloadInner(sessionId, downloadId));
+}
+
+async function getLiveDownloadInner(sessionId: string, downloadId: string): Promise<{ bytes: Buffer; fileName: string; mimeType: string }> {
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   if (!sessionId || !downloadId) throw new Error('getLiveDownload needs a session id and a download id.');
@@ -3636,12 +3805,25 @@ export interface LivePagePdf { bytes: Buffer; size: number; url?: string; }
  * page.pdf, A4, backgrounds on). Returns the raw PDF bytes; the
  * route turns them into a download, the panel into a print view. */
 export async function livePagePdf(sessionId: string): Promise<LivePagePdf> {
+  // R2-P2-S08-M4: one large transfer at a time (see
+  // withLargeLiveTransferSlot).
+  return withLargeLiveTransferSlot(() => livePagePdfInner(sessionId));
+}
+
+async function livePagePdfInner(sessionId: string): Promise<LivePagePdf> {
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   if (!sessionId) throw new Error('livePagePdf needs a session id.');
   const result = await liveAction(sessionId, 'pdf', {});
   const base64 = isRecord(result) && typeof result.pdfBase64 === 'string' ? result.pdfBase64 : '';
   if (!base64) throw new Error('Browser worker returned no PDF for the live page.');
+  // R2-P2-S08-L8: a non-base64 PDF body is a worker failure, not a
+  // size that slips past the cap arithmetic.
+  if (!isValidBase64(base64)) throw new Error('Browser worker returned a PDF that is not valid base64.');
+  // R2-P2-S08-M4: drop the result's reference to the (up to 66M-char)
+  // base64 string before decoding, so only one copy is live with the
+  // decoded Buffer.
+  if (isRecord(result)) result.pdfBase64 = '';
   // A20 H20: reject an oversize PDF from its base64 length BEFORE
   // decoding it into a Buffer — the decode itself was the unbounded
   // allocation. S08 L-3: use the padding-correct size, so a PDF of

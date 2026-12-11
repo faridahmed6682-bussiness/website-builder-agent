@@ -184,8 +184,11 @@ const CookieImportSection: React.FC<CookieImportSectionProps> = ({
     try {
       const s = await callCookieStore(endpoint, 'POST', { cookiesText });
       setStatus(s);
-      clearInputs();
       if (s.count > 0) {
+        // R2-P2-S08-L6: clear the chosen file/paste only after a
+        // non-empty import lands — a zero-cookie import keeps the
+        // inputs so the user can retry without re-picking the file.
+        clearInputs();
         // R3 L-4: the import landed, but a failed backup-worker mirror
         // means a backup-worker tab may still open unsigned — say so
         // instead of reporting a clean success.

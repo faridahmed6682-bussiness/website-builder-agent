@@ -109,7 +109,7 @@ import {
   listActiveTurnsForOwner,
   listRunningTurnIds,
 } from './server/agent/turnState.ts';
-import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, getLiveSnapshot, getLiveHistory, setLiveSessionPaused, isPoolFullError, isLiveTabCapError, isWorkerSessionGoneError, isWorkerPausedError, isDownloadNotFoundError, canAccessLiveSession, canAccessCookieStore, claimCookieStoreOwner, tryClaimCookieStoreOwner, releaseCookieStoreOwner, restoreCookieStoreOwner, sealCookieStoreIfOccupied, getCookieStoreOwner, ensureCookieStoreClaimsReady, flushCookieStoreClaimsToCloud, ensureLiveSessionOwnersReady, readoptLiveSessions, validateLiveSessionCookies, waitForWorkerReady, pingWorker, isWorkerConfigured, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies, getSiteCookiesStatus, importSiteCookies, clearSiteCookies, getLiveSessionCookies, setLiveSessionCookies, liveFindText, liveClearFind, livePageText, uploadLiveFile, listLiveDownloads, getLiveDownload, listLivePopups, adoptLiveSession, listLivePermissions, decideLivePermission, liveReaderText, liveSetViewport, livePagePdf, liveSetAdBlock, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, MAX_LIVE_UPLOAD_BYTES, validateLiveAction, validateLiveInput, base64DecodedByteLength, clientSafeErrorMessage } from './server/agent/browserWorker.ts';
+import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, getLiveSnapshot, getLiveHistory, setLiveSessionPaused, isPoolFullError, isLiveTabCapError, isWorkerSessionGoneError, isWorkerPausedError, isDownloadNotFoundError, canAccessLiveSession, canAccessCookieStore, claimCookieStoreOwner, tryClaimCookieStoreOwner, releaseCookieStoreOwner, restoreCookieStoreOwner, sealCookieStoreIfOccupied, getCookieStoreOwner, ensureCookieStoreClaimsReady, flushCookieStoreClaimsToCloud, ensureLiveSessionOwnersReady, readoptLiveSessions, validateLiveSessionCookies, waitForWorkerReady, pingWorker, isWorkerConfigured, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies, getSiteCookiesStatus, importSiteCookies, clearSiteCookies, getLiveSessionCookies, setLiveSessionCookies, liveFindText, liveClearFind, livePageText, uploadLiveFile, listLiveDownloads, getLiveDownload, listLivePopups, adoptLiveSession, listLivePermissions, decideLivePermission, liveReaderText, liveSetViewport, livePagePdf, liveSetAdBlock, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, MAX_LIVE_UPLOAD_BYTES, validateLiveAction, validateLiveInput, base64DecodedByteLength, isValidBase64, contentDispositionAttachment, safeDownloadMimeType, clientSafeErrorMessage } from './server/agent/browserWorker.ts';
 import { initDurableRegistries } from './server/agent/durableRegistries.ts';
 import { initDurableTurnStore, pruneDiskTurnCheckpoints, pruneDurableTurnCheckpoints } from './server/agent/durableTurnStore.ts';
 import { translateLivePage, normalizeTranslateLang } from './server/agent/liveTranslate.ts';
@@ -1620,15 +1620,26 @@ export async function startServer() {
   app.post('/api/browser/live/start', toAsyncHandler(async (req, res) => {
     try {
       const body = bodyRecord(req);
+      // R2-P2-S08-L7: validate types explicitly — a non-string url
+      // used to open a blank tab silently, and Number() coercion
+      // turned "360" into a size, true into 1 and 0 into "default".
+      // Malformed input is the caller's 400, mirroring the viewport
+      // route's strictness for the same fields.
+      if (body.url !== undefined && typeof body.url !== 'string') {
+        return res.status(400).json({ success: false, error: 'url must be a string' });
+      }
       const url = body.url;
-      const width = Number(body.width);
-      const height = Number(body.height);
+      const { width, height } = body;
+      if ((width === undefined) !== (height === undefined)
+        || (width !== undefined && (!Number.isInteger(width) || !Number.isInteger(height)))) {
+        return res.status(400).json({ success: false, error: 'width and height must both be integers, or both omitted' });
+      }
       // S18-H8: the new live session is owned by the calling pairing
       // (per-pairing tab cap enforced inside startLiveSession).
       const session = await startLiveSession(
-        typeof url === 'string' ? url : undefined,
+        url,
         ownerKeyForPairing(resolvePairingId(req)),
-        { width: width || undefined, height: height || undefined },
+        { width: width as number | undefined, height: height as number | undefined },
       );
       res.json({ success: true, sessionId: session.id, url: session.url, width: session.width, height: session.height, ...(session.createdOnSecondary ? { createdOnSecondary: true } : {}) });
     } catch (err: unknown) {
@@ -1835,11 +1846,11 @@ export async function startServer() {
       // foreign ids are dropped, never registered.
       const owner = ownerKeyForPairing(resolvePairingId(req));
       const ownIds = [...new Set(ids.filter((id) => canAccessLiveSession(id, owner)))];
-      registerLiveTabs(ownIds);
-      // S03-L2 (R1): keptAlive counts the caller's own tabs, not every
-      // pairing's registered sessions (registerLiveTabs returns the
-      // global registry size).
-      res.json({ success: true, keptAlive: ownIds.length });
+      // S03-L2 (R1) + R2-P2-S08-L4: keptAlive is the ACCEPTED count
+      // registerLiveTabs returns for this owner — reporting ownIds
+      // .length claimed success for tabs the cap silently dropped,
+      // which then idle-died despite the success response.
+      res.json({ success: true, keptAlive: registerLiveTabs(ownIds, { ownerKey: owner }) });
     } catch (err: unknown) {
       res.status(502).json({ success: false, error: errMsg(err, 'Failed to register live tab keep-alive') });
     }
@@ -1932,6 +1943,11 @@ export async function startServer() {
       // worker's express.json limit is 1 MB and the cap is 500 KB.
       // R2-P1-S08-L1: use the padding-correct helper, as the worker
       // does — the old floor(len*3/4) rejected an exactly-at-cap file.
+      // R2-P2-S08-L8: shape before size — invalid base64 used to size
+      // as a passing (even negative) byte count and fail on the worker.
+      if (!isValidBase64(base64)) {
+        return res.status(400).json({ success: false, error: 'base64 is not valid base64 data' });
+      }
       if (base64DecodedByteLength(base64) > MAX_LIVE_UPLOAD_BYTES) {
         return res.status(413).json({ success: false, error: 'File is too large — live-tab uploads are capped at 500 KB.' });
       }
@@ -1982,11 +1998,12 @@ export async function startServer() {
         return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
       }
       const file = await getLiveDownload(sessionId, downloadId);
-      // The file name comes from the worker's id-keyed lookup (never a
-      // user path) — strip quotes/newlines so it cannot break the header.
-      const safeName = (file.fileName || 'download').replace(/["\r\n]/g, '') || 'download';
-      res.setHeader('Content-Type', file.mimeType || 'application/octet-stream');
-      res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+      // R2-P2-S08-L2: the file name comes from the worker's id-keyed
+      // lookup (never a user path) and may be non-ASCII (a Bengali
+      // filename) — RFC 5987 disposition + token-shaped mime, so
+      // setHeader can never throw ERR_INVALID_CHAR into a 502.
+      res.setHeader('Content-Type', safeDownloadMimeType(file.mimeType));
+      res.setHeader('Content-Disposition', contentDispositionAttachment(file.fileName));
       res.setHeader('Content-Length', String(file.bytes.length));
       res.send(file.bytes);
     } catch (err: unknown) {
@@ -2393,6 +2410,12 @@ export async function startServer() {
     const isClosed = (): boolean => state.closed || res.writableEnded;
     const sendFrame = async (): Promise<void> => {
       if (state.closed || state.inFlight) return;
+      // R2-P2-S08-M3 (owns deduped S18-M6): backpressure — a slow/
+      // stalled panel client must not make the server queue ~6.7 MB
+      // frames unboundedly on the 512 MB instance. Frames are
+      // replaceable: skip this tick (and the worker fetch) while the
+      // socket is backed up; the next tick supersedes it.
+      if (res.writableLength > 8 * 1024 * 1024) return;
       state.inFlight = true;
       try {
         const frame = await getLiveFrame(sessionId);
@@ -2567,6 +2590,18 @@ export async function startServer() {
         }
         throw err;
       }
+      // R2-P2-S08-L6: an import that stored ZERO cookies is a failed
+      // import (wrong file / all domains filtered), not a success —
+      // roll the claim back exactly like the error path instead of
+      // squatting the store, and answer non-success so the panel
+      // keeps the user's file/paste for a retry.
+      if (status.count === 0) {
+        if (owner !== 'legacy' && (ownerBefore === null || ownerBefore === 'unknown')) {
+          restoreCookieStoreOwner('google', ownerBefore);
+          await flushCookieStoreClaimsToCloud();
+        }
+        return res.status(400).json({ success: false, stored: status.stored, domains: status.domains, count: 0, error: 'No cookies were imported — check that this is a cookies.txt export and try again.' });
+      }
       // A successful import claims the store (no-op when tryClaim
       // already claimed it above); an owner-pairing import reclaims a
       // store sealed as unknown. See claimCookieStoreOwner.
@@ -2665,6 +2700,18 @@ export async function startServer() {
           await flushCookieStoreClaimsToCloud();
         }
         throw err;
+      }
+      // R2-P2-S08-L6: an import that stored ZERO cookies is a failed
+      // import (wrong file / all domains filtered), not a success —
+      // roll the claim back exactly like the error path instead of
+      // squatting the store, and answer non-success so the panel
+      // keeps the user's file/paste for a retry.
+      if (status.count === 0) {
+        if (owner !== 'legacy' && (ownerBefore === null || ownerBefore === 'unknown')) {
+          restoreCookieStoreOwner('site', ownerBefore);
+          await flushCookieStoreClaimsToCloud();
+        }
+        return res.status(400).json({ success: false, stored: status.stored, domains: status.domains, count: 0, error: 'No cookies were imported — check that this is a cookies.txt export and try again.' });
       }
       // A successful import claims the store (no-op when tryClaim
       // already claimed it above); an owner-pairing import reclaims a

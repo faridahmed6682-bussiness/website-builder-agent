@@ -76,6 +76,22 @@ const activeSockets = new Set<WebSocket>();
 /** R2 L-4: owner per proxied socket, so a pairing revoke can close
  * only that pairing's streams (activeSockets alone carries no owner). */
 const socketOwners = new Map<WebSocket, string>();
+/** R2-P2-S08-M2: stream slot per proxied socket, so close-all /
+ * pairing-revoke can release slots eagerly instead of relying on a
+ * socket 'close' event that may never fire. */
+const socketSlots = new Map<WebSocket, { ownerKey: string; sessionId: string }>();
+
+/** R2-P2-S08-M3 (owns deduped S18-M6): payload/backpressure bounds.
+ * Browser→server carries only tiny ping JSON; worker→server frames
+ * are base64 JPEGs (the frame cap is 5 MB → ~6.7 MB encoded), so
+ * 8 MB admits the largest legitimate frame. ws's 100 MB default
+ * let one message allocate ~100 MB on the 512 MB instance, and
+ * forwarding with no bufferedAmount check queued frames unboundedly
+ * behind a slow panel client. Frames are replaceable — drop, never
+ * queue. */
+export const LIVE_WS_BROWSER_MAX_PAYLOAD_BYTES = 16 * 1024;
+export const LIVE_WS_WORKER_MAX_PAYLOAD_BYTES = 8 * 1024 * 1024;
+export const LIVE_WS_MAX_BUFFERED_BYTES = 8 * 1024 * 1024;
 
 /** A20 L46 — per-pairing concurrency cap on live streams: one SSE
  * stream + one WS screencast proxy per (pairing, session). Without it
@@ -124,6 +140,14 @@ export function closeAllLiveScreencasts(): void {
   }
   activeSockets.clear();
   socketOwners.clear();
+  // R2-P2-S08-M2: release every WS slot eagerly — a socket whose
+  // 'close' never fires must not wedge its (pairing, session) slot
+  // until restart. (SSE slots are not in socketSlots and are
+  // untouched.)
+  for (const slot of socketSlots.values()) {
+    releaseLiveStreamSlot(slot.ownerKey, slot.sessionId, 'ws');
+  }
+  socketSlots.clear();
 }
 
 /** R2 L-4: close only one pairing's screencast sockets (pairing
@@ -135,6 +159,13 @@ export function closeLiveScreencastsForOwner(ownerKey: string): void {
   for (const [ws, owner] of [...socketOwners]) {
     if (owner !== target) continue;
     socketOwners.delete(ws);
+    activeSockets.delete(ws);
+    // R2-P2-S08-M2: release the slot eagerly (see closeAll).
+    const slot = socketSlots.get(ws);
+    if (slot) {
+      releaseLiveStreamSlot(slot.ownerKey, slot.sessionId, 'ws');
+      socketSlots.delete(ws);
+    }
     try {
       ws.close(1008, 'Pairing revoked');
     } catch {
@@ -177,7 +208,9 @@ export function attachLiveScreencast(
 ): void {
   if (attachedServers.has(httpServer)) return;
   attachedServers.add(httpServer);
-  const wss = new WebSocketServer({ noServer: true });
+  // R2-P2-S08-M3: browser→server is ping-only — cap it at 16 KB
+  // instead of ws's 100 MB default.
+  const wss = new WebSocketServer({ noServer: true, maxPayload: LIVE_WS_BROWSER_MAX_PAYLOAD_BYTES });
   const keepAliveIntervalMs = options.keepAliveIntervalMs ?? 5 * 60 * 1000;
   const workerOpenTimeoutMs = options.workerOpenTimeoutMs ?? 10000;
   const startKeepAlive = options.startKeepAlive ?? startLiveKeepAlive;
@@ -286,6 +319,18 @@ export function attachLiveScreencast(
       rejectUpgrade(socket, 503, 'Service Unavailable', 'Browser worker is not configured.');
       return;
     }
+    // R2-P2-S08-M2: validate the WS handshake BEFORE taking the
+    // stream slot. ws aborts an invalid upgrade (missing/invalid
+    // Sec-WebSocket-Key or version) without ever invoking the
+    // handleUpgrade callback, so a slot acquired first leaked
+    // permanently — every later screencast for the tab got 429
+    // until restart.
+    const wsKey = req.headers['sec-websocket-key'];
+    const wsVersion = req.headers['sec-websocket-version'];
+    if (typeof wsKey !== 'string' || !wsKey || String(wsVersion) !== '13') {
+      rejectUpgrade(socket, 400, 'Bad Request', 'Invalid WebSocket upgrade.');
+      return;
+    }
     const ownerKey = ownerKeyForPairing(resolvePairingId(req));
     // A20 L46: one WS screencast proxy per (pairing, session) — an
     // extra socket is refused instead of opening a second worker WS
@@ -294,9 +339,21 @@ export function attachLiveScreencast(
       rejectUpgrade(socket, 429, 'Too Many Requests', 'This live tab already has a screencast stream open in another window.');
       return;
     }
+    // R2-P2-S08-M2 (defence in depth): if the handshake still fails
+    // after validation, ws destroys the raw socket without invoking
+    // the callback — release the slot on raw close/error unless the
+    // upgrade completed (then the ws 'close' handler owns release).
+    let upgraded = false;
+    const releaseIfNotUpgraded = (): void => {
+      if (!upgraded) releaseLiveStreamSlot(ownerKey, sessionId, 'ws');
+    };
+    socket.once('close', releaseIfNotUpgraded);
+    socket.once('error', releaseIfNotUpgraded);
     wss.handleUpgrade(req, socket, head, (ws) => {
+      upgraded = true;
       activeSockets.add(ws);
       socketOwners.set(ws, ownerKey);
+      socketSlots.set(ws, { ownerKey, sessionId });
       // R2 M-1: dial the worker the session actually runs on — a
       // session created on the secondary (primary down at create
       // time) does not exist on the primary, so dialling the primary
@@ -314,11 +371,14 @@ export function attachLiveScreencast(
       let workerWs: WebSocket;
       try {
         const workerUrl = buildWorkerStreamUrl(workerBaseForLiveSession(cfg, sessionId), sessionId, cfg.apiKey);
-        workerWs = new WebSocket(workerUrl);
+        // R2-P2-S08-M3: cap worker frames at 8 MB (largest legit
+        // base64 JPEG frame) instead of ws's 100 MB default.
+        workerWs = new WebSocket(workerUrl, { maxPayload: LIVE_WS_WORKER_MAX_PAYLOAD_BYTES });
       } catch {
         releaseLiveStreamSlot(ownerKey, sessionId, 'ws');
         activeSockets.delete(ws);
         socketOwners.delete(ws);
+        socketSlots.delete(ws);
         try {
           ws.close(1011, 'Worker stream unavailable');
         } catch {
@@ -372,8 +432,13 @@ export function attachLiveScreencast(
         stopKeepAlive = acquireSessionKeepAlive(sessionId);
       });
       workerWs.on('message', (data) => {
-        const text = wsDataToString(data);
-        if (ws.readyState === WebSocket.OPEN) ws.send(text);
+        if (ws.readyState !== WebSocket.OPEN) return;
+        // R2-P2-S08-M3: backpressure — a slow/stalled panel client
+        // (phone on bad network) must not make the server queue
+        // frames unboundedly. Frames are replaceable: drop this one,
+        // the next change-driven frame supersedes it.
+        if (ws.bufferedAmount > LIVE_WS_MAX_BUFFERED_BYTES) return;
+        ws.send(wsDataToString(data));
       });
       workerWs.on('close', onWorkerGone);
       workerWs.on('error', onWorkerGone);
@@ -381,6 +446,10 @@ export function attachLiveScreencast(
         // The panel sends nothing but pings; forward them so the worker
         // answers pong. Anything else is ignored (no input rides the WS —
         // clicks/keys go through the /api/browser/live/* HTTP routes).
+        // R2-P2-S08-M3: maxPayload already caps this at 16 KB; the
+        // length guard keeps the parse bounded even if that changes.
+        const rawLength = Array.isArray(data) ? data.reduce((n: number, b: Buffer) => n + b.length, 0) : data.byteLength;
+        if (rawLength > LIVE_WS_BROWSER_MAX_PAYLOAD_BYTES) return;
         try {
           const msg = JSON.parse(wsDataToString(data)) as { type?: string };
           if (msg.type === 'ping' && workerWs.readyState === WebSocket.OPEN) {
@@ -393,7 +462,11 @@ export function attachLiveScreencast(
       ws.on('close', () => {
         activeSockets.delete(ws);
         socketOwners.delete(ws);
-        releaseLiveStreamSlot(ownerKey, sessionId, 'ws');
+        // R2-P2-S08-M2: release only if the slot is still this
+        // socket's — close-all/revoke may have released it eagerly
+        // and a NEW stream may since have taken the same slot, which
+        // this late close must not free.
+        if (socketSlots.delete(ws)) releaseLiveStreamSlot(ownerKey, sessionId, 'ws');
         clearTimeout(openTimer);
         stopKeepAliveIfRunning();
         try {

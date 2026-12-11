@@ -17,8 +17,19 @@ export interface AddressHistoryStore {
   setItem(key: string, value: string): void;
 }
 
+/** Query params that carry credentials/tokens — never persisted in
+ * address history (R2-P2-S08-L5, owns deduped S27-L6). Matched on
+ * the param name's segments so `access_token`/`reset-token`/`api_key`
+ * are caught without dropping innocent params like `monkey`. */
+const SENSITIVE_QUERY_PARAM = /(^|[_-])(token|password|passwd|secret|auth|api[_-]?key|access[_-]?key|session|code|signature|sig|credential|reset)([_-]|$)/i;
+
 /** A URL worth remembering: http(s) only, no about:blank, no empty
- * input. Fragments are dropped (same page, different anchor). */
+ * input. Fragments are dropped (same page, different anchor), and so
+ * are URL credentials (`https://user:password@host/…`) and
+ * token-bearing query params — history persists in localStorage and
+ * is rendered back as suggestions, so secrets must never be the part
+ * that persists. Loading old entries through here also cleans any
+ * credentials stored before this fix. */
 export function normalizeHistoryUrl(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
@@ -31,7 +42,32 @@ export function normalizeHistoryUrl(raw: unknown): string | null {
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
   parsed.hash = '';
+  parsed.username = '';
+  parsed.password = '';
+  for (const key of [...parsed.searchParams.keys()]) {
+    if (SENSITIVE_QUERY_PARAM.test(key)) parsed.searchParams.delete(key);
+  }
   return parsed.toString();
+}
+
+/** R2-P2-S08-L3: normalise a bare hostname typed in the URL bar the
+ * way a browser address bar does (`facebook.com` →
+ * `https://facebook.com`). Anything already carrying a scheme is
+ * returned untouched (the server-side allowlist still rejects
+ * file:// etc.), as is text that does not look like a host. Mirrors
+ * normalizeBrowserUrl in server/agent/browserWorker.ts (the panel
+ * cannot import server code). */
+export function normalizeBrowserUrlInput(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === 'about:blank') return trimmed;
+  // A scheme is left untouched — except host:port (`example.com:8080`,
+  // `localhost:3000`), where the "scheme" is really the hostname.
+  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)
+    && !/^[^\s/:]+\.[^\s/:]+:\d+(\/|$)/.test(trimmed)
+    && !/^localhost:\d+(\/|$)/i.test(trimmed)) return trimmed;
+  if (trimmed.startsWith('//')) return `https:${trimmed}`;
+  if (!/\s/.test(trimmed) && (/^[^\s/]+\.[^\s/]+/.test(trimmed) || /^localhost(:\d+)?(\/|$)/i.test(trimmed))) return `https://${trimmed}`;
+  return trimmed;
 }
 
 /** Read the stored history (most recent first). A missing / corrupt /
