@@ -138,9 +138,9 @@ check('N1: Dashboard onSelectProject ends the live call before switching', () =>
 
 check('N1: App passes liveCallActive as sessionSwitchDisabled', () => {
   assert.strictEqual(
-    (APP.match(/sessionSwitchDisabled=\{liveCallActive\}/g) ?? []).length,
+    (APP.match(/sessionSwitchDisabled=\{liveCallActive \|\| isApplyingTemplate \|\| isRestoringCheckpoint\}/g) ?? []).length,
     3,
-    'Dashboard + both SidebarDrawer mounts must get sessionSwitchDisabled={liveCallActive}',
+    'Dashboard + both SidebarDrawer mounts must get sessionSwitchDisabled={liveCallActive || isApplyingTemplate || isRestoringCheckpoint} (P3-M3/M2)',
   );
 });
 

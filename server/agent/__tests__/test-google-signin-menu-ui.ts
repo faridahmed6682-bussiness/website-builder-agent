@@ -133,7 +133,7 @@ check('app: single useGoogleAuth instance passed to both drawers and both Secret
 check('app: restore is gated off once the session probe settles signed-in', () => {
   mustContain(appSrc, 'if (googleAuth.loading || restoreAttemptedRef.current) return;', 'restore waits for the session probe');
   mustContain(appSrc, 'if (!googleAuth.user) {', 'restore runs only when signed out');
-  mustContain(appSrc, 'restoreServerKeysFromLocal().catch(() => {});', 'signed-out restore call kept');
+  mustContain(appSrc, 'restoreServerKeysFromLocal({ isSignedIn: () => googleAuthUserRef.current !== null }).catch(() => {});', 'signed-out restore call kept with live sign-in re-probe (P3-M4)');
 });
 check('app: activeKeysCount counts the signed-in account keys, not the local pool', () => {
   mustContain(appSrc, 'fetchServerAccountKeysCount', 'signed-in badge count comes from the server pool');

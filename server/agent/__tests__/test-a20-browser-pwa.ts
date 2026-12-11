@@ -557,7 +557,7 @@ await check('H32 static: restore writes the HTML to disk before the toast', () =
   const appSrc = readSrc('src/App.tsx');
   const at = appSrc.indexOf('const handleRestoreCheckpoint = ');
   assert.ok(at >= 0, 'handleRestoreCheckpoint must exist');
-  const body = appSrc.slice(at, at + 3000);
+  const body = appSrc.slice(at, at + 7000); // P3-M2 guards precede the write
   assert.ok(body.includes("fetch('/api/tools/file-write'"), 'restore must POST to /api/tools/file-write');
   assert.ok(body.includes('filePath: `projects/${cp.id}/index.html`'), 'restore must write the session index');
   assert.ok(body.includes('content: cp.currentSessionHtml'), 'restore must write the restored HTML');
