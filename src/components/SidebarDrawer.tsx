@@ -33,6 +33,30 @@ const GithubIcon: React.FC<{ className?: string }> = ({ className }) => (
   </svg>
 );
 
+/** R2-P3-S26-M5: merge a pulled-down cloud copy with the existing
+ * local messages instead of replacing wholesale — local-only turns
+ * (newer than the server copy) survive. Count-aware dedupe on
+ * role+text so a legitimately repeated turn is kept. Exported for
+ * tests. */
+export function mergeSessionMessages(
+  existing: StoredChatMessage[],
+  pulled: StoredChatMessage[],
+): StoredChatMessage[] {
+  if (pulled.length === 0) return existing;
+  if (existing.length === 0) return pulled;
+  const keyOf = (m: StoredChatMessage) => `${m.role ?? ''}\n${(m.parts ?? []).map((part) => part.text ?? '').join('')}`;
+  const pulledCounts = new Map<string, number>();
+  for (const m of pulled) pulledCounts.set(keyOf(m), (pulledCounts.get(keyOf(m)) ?? 0) + 1);
+  const localOnly: StoredChatMessage[] = [];
+  for (const m of existing) {
+    const key = keyOf(m);
+    const remaining = pulledCounts.get(key) ?? 0;
+    if (remaining > 0) pulledCounts.set(key, remaining - 1);
+    else localOnly.push(m);
+  }
+  return [...pulled, ...localOnly];
+}
+
 interface SidebarDrawerProps {
   isOpen: boolean;
   onClose: () => void;
@@ -100,6 +124,26 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
     actionBusyRef.current = null;
     setActionBusyId(null);
   };
+  // R2-P3-S26-M7: navigation generation — a slow clone/continue
+  // must not yank the user into its session after they closed the
+  // drawer, started a new chat, or opened something else meanwhile.
+  // Closing the drawer or the current session changing bumps the
+  // generation; completion auto-selects only if it is unchanged
+  // and the drawer is still open (the clone still lists either way).
+  const navGenRef = useRef(0);
+  const isOpenRef = useRef(isOpen);
+  const currentSessionRef = useRef(currentSessionId);
+  useEffect(() => {
+    if (!isOpen && isOpenRef.current) navGenRef.current += 1;
+    isOpenRef.current = isOpen;
+  }, [isOpen]);
+  useEffect(() => {
+    if (currentSessionRef.current !== currentSessionId) {
+      currentSessionRef.current = currentSessionId;
+      navGenRef.current += 1;
+    }
+  }, [currentSessionId]);
+  const shouldAutoSelect = (gen: number): boolean => gen === navGenRef.current && isOpenRef.current;
   // M9 (r2p2-s26): dialog semantics + Escape + focus trap/return,
   // mirroring the modals.
   const { dialogRef } = useModalKeyboard(isOpen, onClose);
@@ -110,13 +154,16 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
       .catch(() => {});
   };
 
+  const cloudSeqRef = useRef(0);
   const loadCloudConversations = () => {
+    const seq = ++cloudSeqRef.current;
     fetch('/api/handoff/conversations')
       .then(async (res) => {
         // 404 = routes not mounted yet; any other non-OK is the same
         // story for the drawer — local sessions still render.
-        if (!res.ok) return;
+        if (!res.ok || seq !== cloudSeqRef.current) return;
         const d: unknown = await res.json().catch(() => ({}));
+        if (seq !== cloudSeqRef.current) return;
         if (isRecord(d) && Array.isArray(d.conversations)) {
           const valid = d.conversations
             .filter(isRecord)
@@ -129,13 +176,25 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
       .catch(() => {});
   };
 
+  // R2-P3-S26-L4: the drawer hosts sign-in/out — reload (clearing
+  // first) when the identity changes while open, so the previous
+  // account's cloud titles never linger and the new account's
+  // chats appear without reopening.
+  const userIdentity = googleAuth.user ? (googleAuth.user.uid || googleAuth.user.email || 'user') : null;
+  const prevIdentityRef = useRef<string | null | undefined>(undefined);
   useEffect(() => {
     if (isOpen) {
       loadSessions();
+      if (prevIdentityRef.current !== undefined && prevIdentityRef.current !== userIdentity) {
+        cloudSeqRef.current += 1; // invalidate the old identity's fetch
+        setCloudConvs([]);
+      }
+      prevIdentityRef.current = userIdentity;
       loadCloudConversations();
       setContinueError(null);
     }
-  }, [isOpen, currentSessionId]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, currentSessionId, userIdentity]);
 
   // Merged list, deduped by id: a conversation known both locally and in
   // the cloud is one row (opens locally); a cloud-only row shows a
@@ -175,6 +234,7 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
   const handleContinueCloud = async (e: React.MouseEvent, id: string) => {
     e.stopPropagation();
     if (!beginAction(id)) return;
+    const gen = navGenRef.current;
     setContinuingId(id);
     try {
       const res = await fetch(`/api/handoff/${encodeURIComponent(id)}/continue`, { method: 'POST' });
@@ -201,16 +261,24 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
       } catch {
         // Keep the empty local copy below.
       }
-      // M6 (r2p2-s26): never overwrite an existing local session under
-      // the returned id — least of all with the empty-messages copy
-      // when the pull-down failed.
-      const existing = await getSession(sessionId).catch(() => null);
+      // M6 (r2p2-s26) + R2-P3-S26-M5: never overwrite an existing
+      // local session under the returned id. A FAILED read is not
+      // "no session" — it is a hard failure (save nothing), or the
+      // empty copy would wipe the local chat. When both sides have
+      // messages they are merged, never replaced wholesale.
+      let existing: ChatSession | null;
+      try {
+        existing = await getSession(sessionId);
+      } catch {
+        setContinueError('চালিয়ে যাওয়া যায়নি — এই ডিভাইসের চ্যাট পড়া যায়নি। আবার চেষ্টা করুন।');
+        return;
+      }
       if (existing) {
         await saveSession({
           ...existing,
           title: chatTitle || existing.title,
           updatedAt: Date.now(),
-          messages: messages.length > 0 ? messages : existing.messages,
+          messages: mergeSessionMessages(existing.messages, messages),
         });
       } else {
         await saveSession({
@@ -223,8 +291,10 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
         });
       }
       loadSessions();
-      onSelectSession(sessionId);
-      onClose();
+      if (shouldAutoSelect(gen)) {
+        onSelectSession(sessionId);
+        onClose();
+      }
     } catch {
       setContinueError('চালিয়ে যাওয়া যায়নি — আবার চেষ্টা করুন।');
     } finally {
@@ -253,7 +323,14 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
     // deleteCloudSession resolves false on failure (never throws) —
     // surface it, or the "deleted" chat quietly reappears from sync.
     const cloudDeleted = await deleteCloudSession(id).catch(() => false);
+    // R2-P3-S26-M6: remove the id from cloudConvs immediately —
+    // otherwise the merge re-renders the just-deleted chat as a
+    // cloud-only row until reopen. Reload cloud only when the
+    // cloud delete actually succeeded (a failed delete keeps the
+    // row hidden this open, with the warning below).
+    setCloudConvs((prev) => prev.filter((c) => c.id !== id));
     loadSessions();
+    if (cloudDeleted || !googleAuth.user) loadCloudConversations();
     if (currentSessionId === id) {
       onNewChat();
     }
@@ -273,18 +350,30 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
   const handleCloneSession = async (e: React.MouseEvent, id: string) => {
     e.stopPropagation();
     if (!beginAction(id)) return;
+    const gen = navGenRef.current;
     try {
       let serverCloneId: string | null = null;
       let serverCloneTitle: string | undefined;
+      // R2-P3-S26-M8: the local-only fallback is ONLY for the
+      // server's explicit "nothing to clone" (404 — chat-only
+      // session). Any other failure (offline/waking, 500, HTML
+      // wake page, malformed body) surfaces an error for retry
+      // instead of silently producing a clone with no project files.
       try {
         const res = await fetch(`/api/projects/${encodeURIComponent(id)}/clone`, { method: 'POST' });
         const d: unknown = await res.json().catch(() => ({}));
         if (res.ok && isRecord(d) && typeof d.sessionId === 'string' && d.sessionId) {
           serverCloneId = d.sessionId;
           serverCloneTitle = typeof d.title === 'string' ? d.title : undefined;
+        } else if (res.status === 404) {
+          // Explicit nothing-to-clone — local fallback below.
+        } else {
+          setContinueError('কপি করা যায়নি — সার্ভার থেকে উত্তর আসেনি (সার্ভার জেগে উঠতে পারে)। আবার চেষ্টা করুন।');
+          return;
         }
       } catch {
-        // Server unreachable — fall through to the local-only duplicate.
+        setContinueError('কপি করা যায়নি — সার্ভারে পৌঁছানো যায়নি। আবার চেষ্টা করুন।');
+        return;
       }
       if (serverCloneId) {
         // M6 (r2p2-s26): the server clone EXISTS now. Never fall back
@@ -305,8 +394,10 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
           return;
         }
         loadSessions();
-        onSelectSession(serverCloneId);
-        onClose();
+        if (shouldAutoSelect(gen)) {
+          onSelectSession(serverCloneId);
+          onClose();
+        }
         return;
       }
       const src = await getSession(id).catch(() => null);
@@ -316,8 +407,10 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
       }
       const copy = await duplicateSession(src, newSessionId());
       loadSessions();
-      onSelectSession(copy.id);
-      onClose();
+      if (shouldAutoSelect(gen)) {
+        onSelectSession(copy.id);
+        onClose();
+      }
     } catch {
       setContinueError('কপি করা যায়নি — আবার চেষ্টা করুন।');
     } finally {
@@ -330,9 +423,9 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
   return (
     <div className="fixed inset-0 z-[110] flex">
       {/* Backdrop */}
-      <div 
+      <div
         className="fixed inset-0 bg-black/60 backdrop-blur-xs transition-opacity"
-        onClick={onClose}
+        onClick={() => { if (!actionBusyId) onClose(); }}
       />
 
       {/* Drawer */}
@@ -351,6 +444,7 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
           <button
             data-modal-autofocus
             onClick={onClose}
+            disabled={actionBusyId !== null}
             aria-label="Close menu"
             className="p-1.5 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 transition-colors"
           >
@@ -362,7 +456,7 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
             drawer header, above New Chat — the only place visible without
             scrolling in a 272px-wide drawer at 360px. NOTHING goes in
             either header row — both are already at their 360px budget. */}
-        <GoogleSignInButton auth={googleAuth} variant="drawer" />
+        <GoogleSignInButton auth={googleAuth} variant="drawer" disabled={actionBusyId !== null} />
 
         {/* New Chat Button */}
         <div className="p-3">
@@ -371,7 +465,7 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
               onNewChat();
               onClose();
             }}
-            disabled={sessionSwitchDisabled}
+            disabled={sessionSwitchDisabled || actionBusyId !== null}
             title={sessionSwitchDisabled ? 'End the live call to start a new chat' : undefined}
             className="w-full py-2.5 px-3.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-xl font-semibold text-xs flex items-center justify-center gap-2 transition-all shadow-lg shadow-indigo-600/20 cursor-pointer"
           >
@@ -404,54 +498,49 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
               return (
                 <div
                   key={row.id}
-                  // M9 (r2p2-s26): session rows were mouse/touch-only —
-                  // keyboard users could not open a chat at all.
-                  role={isCloudOnly ? undefined : 'button'}
-                  tabIndex={isCloudOnly || sessionSwitchDisabled ? undefined : 0}
-                  aria-label={isCloudOnly ? undefined : `Open chat: ${row.title}`}
+                  // R2-P3-S26-L5: plain container — the title is a
+                  // real <button> sibling to Clone/Delete/Continue,
+                  // never role="button" wrapping real buttons
+                  // (nested interactive is invalid ARIA).
                   aria-current={isSelected ? 'true' : undefined}
-                  onKeyDown={(e) => {
-                    // Nested Clone/Delete/Continue buttons keep their own
-                    // Enter/Space — never open the chat from their keypress.
-                    if (e.target !== e.currentTarget) return;
-                    if (isCloudOnly || sessionSwitchDisabled || actionBusyId) return;
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      onSelectSession(row.id);
-                      onClose();
-                    }
-                  }}
-                  onClick={() => {
-                    if (isCloudOnly || sessionSwitchDisabled || actionBusyId) return;
-                    onSelectSession(row.id);
-                    onClose();
-                  }}
                   title={sessionSwitchDisabled ? 'End the live call to switch chats' : undefined}
                   className={`group flex items-center justify-between p-2.5 rounded-xl transition-all ${
                     sessionSwitchDisabled
                       ? 'opacity-50 cursor-not-allowed'
                       : isCloudOnly
-                      ? 'text-slate-300 hover:bg-slate-800/80 hover:text-white cursor-default'
+                      ? 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
                       : isSelected
-                        ? 'bg-indigo-600/20 text-indigo-300 border border-indigo-500/30 cursor-pointer'
-                        : 'text-slate-300 hover:bg-slate-800/80 hover:text-white cursor-pointer'
+                        ? 'bg-indigo-600/20 text-indigo-300 border border-indigo-500/30'
+                        : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
                   }`}
                 >
-                  <div className="flex items-center gap-2.5 overflow-hidden">
-                    {isCloudOnly ? (
+                  {isCloudOnly ? (
+                    <div className="flex items-center gap-2.5 overflow-hidden">
                       <Cloud className="w-3.5 h-3.5 flex-shrink-0 text-sky-400" />
-                    ) : (
+                      <span className="truncate text-xs font-medium">{row.title}</span>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      aria-label={`Open chat: ${row.title}`}
+                      disabled={sessionSwitchDisabled || actionBusyId !== null}
+                      onClick={() => {
+                        if (sessionSwitchDisabled || actionBusyId) return;
+                        onSelectSession(row.id);
+                        onClose();
+                      }}
+                      className="flex items-center gap-2.5 overflow-hidden text-left flex-1 min-w-0 cursor-pointer disabled:cursor-not-allowed"
+                    >
                       <MessageSquare className="w-3.5 h-3.5 flex-shrink-0 text-slate-400 group-hover:text-indigo-400" />
-                    )}
-                    <span className="truncate text-xs font-medium">
-                      {row.title}
-                    </span>
-                    {row.source === 'both' && (
-                      <span className="flex-shrink-0 text-[9px] font-bold px-1.5 py-0.5 rounded-full bg-sky-500/15 text-sky-300 border border-sky-500/30" title="অ্যাপেও আছে">
-                        অ্যাপ
-                      </span>
-                    )}
-                  </div>
+                      <span className="truncate text-xs font-medium">{row.title}</span>
+                      {row.source === 'both' && (
+                        <span className="flex-shrink-0 text-[9px] font-bold px-1.5 py-0.5 rounded-full bg-sky-500/15 text-sky-300 border border-sky-500/30" title="অ্যাপেও আছে">
+                          অ্যাপ
+                        </span>
+                      )}
+                    </button>
+                  )}
+
 
                   {isCloudOnly ? (
                     <button
@@ -501,6 +590,7 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
           {onOpenAgent && (
             <button
               onClick={() => { onClose(); onOpenAgent(); }}
+              disabled={actionBusyId !== null}
               className="w-full flex items-center gap-2.5 p-2 rounded-xl text-slate-300 hover:bg-slate-800/80 hover:text-white transition-colors"
             >
               <Bot className="w-4 h-4 text-indigo-400" />
@@ -510,6 +600,7 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
 
           <button
             onClick={() => { onClose(); onOpenSecrets(); }}
+              disabled={actionBusyId !== null}
             className="w-full flex items-center justify-between p-2 rounded-xl text-slate-300 hover:bg-slate-800/80 hover:text-white transition-colors"
           >
             <div className="flex items-center gap-2.5">
@@ -525,6 +616,7 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
 
           <button
             onClick={() => { onClose(); onOpenGitHub(); }}
+              disabled={actionBusyId !== null}
             className="w-full flex items-center gap-2.5 p-2 rounded-xl text-slate-300 hover:bg-slate-800/80 hover:text-white transition-colors"
           >
             <GithubIcon className="w-4 h-4 text-slate-400" />
@@ -533,6 +625,7 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
 
           <button
             onClick={() => { onClose(); onOpenFirebase(); }}
+              disabled={actionBusyId !== null}
             className="w-full flex items-center gap-2.5 p-2 rounded-xl text-slate-300 hover:bg-slate-800/80 hover:text-white transition-colors"
           >
             <Flame className="w-4 h-4 text-amber-400" />
@@ -541,6 +634,7 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
 
           <button
             onClick={() => { onClose(); onOpenTools(); }}
+              disabled={actionBusyId !== null}
             className="w-full flex items-center gap-2.5 p-2 rounded-xl text-slate-300 hover:bg-slate-800/80 hover:text-white transition-colors"
           >
             <Wrench className="w-4 h-4 text-indigo-400" />
@@ -549,6 +643,7 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
 
           <button
             onClick={() => { onClose(); onOpenLogs(); }}
+              disabled={actionBusyId !== null}
             className="w-full flex items-center gap-2.5 p-2 rounded-xl text-slate-300 hover:bg-slate-800/80 hover:text-white transition-colors"
           >
             <ScrollText className="w-4 h-4 text-rose-400" />
@@ -557,6 +652,7 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
 
           <button
             onClick={() => { onClose(); onOpenSettings(); }}
+              disabled={actionBusyId !== null}
             className="w-full flex items-center gap-2.5 p-2 rounded-xl text-slate-300 hover:bg-slate-800/80 hover:text-white transition-colors"
           >
             <Settings className="w-4 h-4 text-slate-400" />

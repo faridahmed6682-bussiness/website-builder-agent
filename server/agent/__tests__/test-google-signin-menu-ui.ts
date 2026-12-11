@@ -101,7 +101,7 @@ check('hook: sign-out failure stays signed in (mirrors GitHub disconnect)', () =
 // --- Drawer: account block under the header, above New Chat --------------
 check('drawer: account block sits under the header, above New Chat', () => {
   mustContain(sidebarSrc, 'googleAuth: GoogleAuthState', 'drawer takes the shared auth state');
-  mustContain(sidebarSrc, '<GoogleSignInButton auth={googleAuth} variant="drawer" />', 'drawer renders the account row');
+  mustContain(sidebarSrc, '<GoogleSignInButton auth={googleAuth} variant="drawer" disabled={actionBusyId !== null} />', 'drawer renders the account row (disabled during drawer action, r2p3-s26-M7)');
   const headerEnd = sidebarSrc.indexOf('GoogleSignInButton auth={googleAuth}');
   const newChat = sidebarSrc.indexOf('New Chat Canvas');
   assert.ok(headerEnd > 0 && newChat > headerEnd, 'account block must sit above New Chat Canvas');
@@ -164,7 +164,7 @@ check('secretsModal: signed-in pool routing + account line + import offer', () =
   mustContain(secretsSrc, 'googleAuth?: GoogleAuthState', 'modal takes the shared auth state');
   mustContain(secretsSrc, 'getAccountKeys(accountId)', 'signed-in reads use the account pool');
   mustContain(secretsSrc, 'saveAccountKeysAndSync(accountId', 'signed-in writes use the account pool');
-  mustContain(secretsSrc, '<GoogleSignInButton auth={googleAuth} variant="inline" />', 'account line in the modal');
+  mustContain(secretsSrc, '<GoogleSignInButton auth={googleAuth} variant="inline" disabled={poolBusy || bulkBusy || importBusy} />', 'account line in the modal (disabled during pool mutation, r2p3-s26-M3)');
   mustContain(secretsSrc, 'অ্যাকাউন্টে নিন', 'one-time import button');
   mustContain(secretsSrc, 'NEVER auto-merged', 'no auto-merge rule stated in code');
   mustContain(secretsSrc, 'এই অ্যাকাউন্টের (', 'signed-in empty state names the account');

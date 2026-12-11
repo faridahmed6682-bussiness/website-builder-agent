@@ -81,18 +81,120 @@ function sanitizeTsForSandpack(code: string, isTypeScript: boolean): string {
   // M8 (r2p2-s26): the `as` cast is TypeScript-only — injecting it into
   // .js/.jsx files was a syntax error that blanked JS previews. Plain
   // JS gets the JS-valid form.
+  // R2-P3-S26-L10(c): replacements apply only to CODE segments —
+  // string literals, template-literal text and comments are copied
+  // verbatim (a displayed code sample or a "./foo.js" constant used
+  // to be silently rewritten). Template ${...} expressions ARE code
+  // and are transformed. Known limitation: a regex literal
+  // containing a quote/backtick can confuse the scanner; generated
+  // app code with such a regex plus import.meta.env may mis-split.
   const envReplacement = isTypeScript
     ? '((globalThis as { __NEXUS_ENV__?: Record<string, string | undefined> }).__NEXUS_ENV__ ?? {})'
     : '(globalThis.__NEXUS_ENV__ ?? {})';
-  return code
+  const transformCode = (segment: string): string => segment
     .replace(/\bimport\.meta\.env\b/g, envReplacement)
     .replace(
       /(\bfrom\s+|import\s*\(\s*|import\s+)(['"])(\.\.?\/[^'"]+?)\.(?:tsx|ts|jsx|js)\2/g,
       '$1$2$3$2'
     );
+  let out = '';
+  let codeStart = 0;
+  let i = 0;
+  // Stack of template-expression brace depths; empty = plain code.
+  const templateDepths: number[] = [];
+  const flushCode = (end: number) => { out += transformCode(code.slice(codeStart, end)); };
+  while (i < code.length) {
+    const ch = code[i];
+    const next = code[i + 1] ?? '';
+    if (ch === '/' && next === '/') {
+      flushCode(i);
+      const nl = code.indexOf('\n', i);
+      const stop = nl === -1 ? code.length : nl;
+      out += code.slice(i, stop);
+      i = stop; codeStart = i;
+    } else if (ch === '/' && next === '*') {
+      flushCode(i);
+      const close = code.indexOf('*/', i + 2);
+      const stop = close === -1 ? code.length : close + 2;
+      out += code.slice(i, stop);
+      i = stop; codeStart = i;
+    } else if (ch === "'" || ch === '"') {
+      // A quote right after from/import is a module specifier — the
+      // extension strip must see it, so leave it in the code segment.
+      const before = code.slice(Math.max(codeStart, i - 16), i);
+      if (/(?:\bfrom\s*|\bimport\s*\(?\s*)$/.test(before)) {
+        // Consume through the closing quote inside the code segment
+        // so the extension strip sees the whole specifier.
+        let j = i + 1;
+        while (j < code.length && code[j] !== ch && code[j] !== '\n') j += 1;
+        i = Math.min(j + 1, code.length);
+        continue;
+      }
+      flushCode(i);
+      let j = i + 1;
+      while (j < code.length && code[j] !== ch && code[j] !== '\n') {
+        if (code[j] === '\\') j += 1;
+        j += 1;
+      }
+      const stop = Math.min(j + 1, code.length);
+      out += code.slice(i, stop);
+      i = stop; codeStart = i;
+    } else if (ch === '`') {
+      flushCode(i);
+      // Copy template text verbatim; ${...} switches back to code.
+      let j = i + 1;
+      out += '`';
+      while (j < code.length) {
+        if (code[j] === '\\') { out += code.slice(j, j + 2); j += 2; continue; }
+        if (code[j] === '`') { out += '`'; j += 1; break; }
+        if (code[j] === '$' && code[j + 1] === '{') {
+          out += '${';
+          templateDepths.push(1);
+          j += 2;
+          break;
+        }
+        out += code[j];
+        j += 1;
+      }
+      i = j; codeStart = i;
+    } else if (templateDepths.length > 0 && (ch === '{' || ch === '}')) {
+      const top = templateDepths.length - 1;
+      if (ch === '{') templateDepths[top] += 1;
+      else {
+        templateDepths[top] -= 1;
+        if (templateDepths[top] === 0) {
+          // Expression ends: flush code, then resume template text.
+          flushCode(i);
+          out += '}';
+          templateDepths.pop();
+          i += 1;
+          let j = i;
+          while (j < code.length) {
+            if (code[j] === '\\') { out += code.slice(j, j + 2); j += 2; continue; }
+            if (code[j] === '`') { out += '`'; j += 1; break; }
+            if (code[j] === '$' && code[j + 1] === '{') {
+              out += '${';
+              templateDepths.push(1);
+              j += 2;
+              break;
+            }
+            out += code[j];
+            j += 1;
+          }
+          i = j; codeStart = i;
+          continue;
+        }
+      }
+      i += 1;
+    } else {
+      i += 1;
+    }
+  }
+  flushCode(code.length);
+  return out;
 }
 
-function preparePublicHtml(rawHtml?: string): { html: string; hasTailwindCdn: boolean } {
+function preparePublicHtml(rawHtml?: string, resolvedEntry?: string): { html: string; hasTailwindCdn: boolean } {
   const fallback = `<!DOCTYPE html>
 <html lang="en">
   <head>
@@ -109,11 +211,29 @@ function preparePublicHtml(rawHtml?: string): { html: string; hasTailwindCdn: bo
     return { html: fallback, hasTailwindCdn: false };
   }
 
-  let html = rawHtml
-    // Remove the Vite entry script so Sandpack injects its own bundle
-    // cleanly — regardless of attribute order (L11 r2p2-s26:
-    // src-before-type used to survive and double-mount/404).
-    .replace(/<script\b[^>]*\bsrc\s*=\s*(?:"[^"]*(?:main|index)\.(?:tsx|jsx|ts|js)"|'[^']*(?:main|index)\.(?:tsx|jsx|ts|js)'|[^\s>]*(?:main|index)\.(?:tsx|jsx|ts|js))[^>]*>\s*<\/script>/gi, '')
+  // R2-P3-S26-L10(a/b): strip ONLY module scripts whose src resolves
+  // to the resolved entry or a known entry candidate (query/hash
+  // suffix allowed) — a legitimate /scripts/main.js or an external
+  // CDN index.js the app depends on is left alone, and a
+  // cache-busted /src/main.tsx?v=1 entry no longer double-mounts.
+  const entryPaths = new Set<string>(ENTRY_CANDIDATES);
+  if (resolvedEntry) entryPaths.add(resolvedEntry);
+  const stripEntryScripts = (htmlIn: string): string => htmlIn.replace(
+    /<script\b([^>]*)>\s*<\/script>/gi,
+    (whole, attrs: string) => {
+      const type = /\btype\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(attrs);
+      const typeValue = (type?.[1] ?? type?.[2] ?? type?.[3] ?? '').toLowerCase();
+      if (typeValue !== 'module') return whole;
+      const src = /\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(attrs);
+      const srcValue = src?.[1] ?? src?.[2] ?? src?.[3] ?? '';
+      if (!srcValue || /^(?:[a-z][a-z0-9+.-]*:)?\/\//i.test(srcValue)) return whole;
+      const pathOnly = srcValue.split(/[?#]/)[0];
+      const normalized = pathOnly.startsWith('/') ? pathOnly : `/${pathOnly.replace(/^\.\//, '')}`;
+      return entryPaths.has(normalized) ? '' : whole;
+    },
+  );
+
+  let html = stripEntryScripts(rawHtml)
     // Remove injected service worker registration if present inside Sandpack preview
     .replace(/<script[^>]*>[\s\S]*?Nexus PWA Service Worker[\s\S]*?<\/script>/gi, '');
 
@@ -238,7 +358,7 @@ if (rootEl) {
 
   // Public HTML
   const rawHtml = normalized['/public/index.html'] ?? normalized['/index.html'];
-  const { html, hasTailwindCdn } = preparePublicHtml(rawHtml);
+  const { html, hasTailwindCdn } = preparePublicHtml(rawHtml, entry);
   sandpackFiles['/public/index.html'] = { code: html, hidden: !normalized['/public/index.html'] };
 
   // Always provide a clean Sandpack-compatible tsconfig.json (Vite's
@@ -492,6 +612,22 @@ const SandpackInner: React.FC<SandpackInnerProps> = ({
           />
         </SandpackLayout>
       </div>
+
+      {fullscreen && sandpack.status === 'timeout' && (
+        // R2-P3-S26-L9: a bundler timeout in fullscreen was a blank
+        // preview with no message and no recovery — same status +
+        // Reload as the dock, minimal bar.
+        <div className="h-8 border-t border-slate-800/80 bg-[#18191d] px-3 flex items-center justify-between text-[11px] text-slate-400 flex-shrink-0" role="status">
+          <span className="truncate font-mono">Bundler timed out — click Reload</span>
+          <button
+            type="button"
+            onClick={() => { setRuntimeError(null); setDismissedError(null); dispatch({ type: 'refresh' }); }}
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-amber-300 hover:text-amber-200 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+          >
+            Reload
+          </button>
+        </div>
+      )}
 
       {!fullscreen && (
         <>

@@ -40,9 +40,13 @@ interface GoogleSignInButtonProps {
   /** 'drawer' — the full-width account row under the drawer header.
       'inline' — the compact account line inside SecretsModal / Dashboard. */
   variant?: 'drawer' | 'inline';
+  /** R2-P3-S26-M3: SecretsModal disables sign-in/out while a pool
+      mutation is in flight, so queued work cannot land in the
+      previous account after an identity switch. */
+  disabled?: boolean;
 }
 
-export const GoogleSignInButton: React.FC<GoogleSignInButtonProps> = ({ auth, variant = 'drawer' }) => {
+export const GoogleSignInButton: React.FC<GoogleSignInButtonProps> = ({ auth, variant = 'drawer', disabled = false }) => {
   const { user, signingIn, configured, error, signIn, signOut } = auth;
   const [signingOut, setSigningOut] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
@@ -88,7 +92,7 @@ export const GoogleSignInButton: React.FC<GoogleSignInButtonProps> = ({ auth, va
           )}
           <button
             onClick={() => { void handleSignOut(); }}
-            disabled={signingOut}
+            disabled={signingOut || disabled}
             title="Sign out of Google"
             aria-label="Sign out of Google"
             className="p-1.5 text-slate-400 hover:text-rose-400 rounded-lg transition-colors flex-shrink-0 disabled:opacity-50"
@@ -122,7 +126,7 @@ export const GoogleSignInButton: React.FC<GoogleSignInButtonProps> = ({ auth, va
           </div>
           <button
             onClick={() => { void handleSignOut(); }}
-            disabled={signingOut}
+            disabled={signingOut || disabled}
             title="Sign out of Google"
             aria-label="Sign out of Google"
             className="p-1.5 text-slate-400 hover:text-rose-400 rounded-lg transition-colors flex-shrink-0 disabled:opacity-50"
@@ -143,7 +147,7 @@ export const GoogleSignInButton: React.FC<GoogleSignInButtonProps> = ({ auth, va
       <div className="flex items-center gap-2 min-w-0 flex-wrap">
         <button
           onClick={() => { void signIn(); }}
-          disabled={signingIn}
+          disabled={signingIn || disabled}
           title={configured ? 'Google দিয়ে সাইন ইন করুন — আপনার key pool দেখতে' : 'Google sign-in is not set up yet — Firebase config is missing on this server'}
           className="flex items-center gap-1.5 px-2.5 py-1.5 bg-white hover:bg-slate-100 disabled:opacity-60 text-slate-800 rounded-lg text-xs font-semibold transition-colors flex-shrink-0"
         >
@@ -158,7 +162,7 @@ export const GoogleSignInButton: React.FC<GoogleSignInButtonProps> = ({ auth, va
     <div className="px-3 pt-3">
       <button
         onClick={() => { void signIn(); }}
-        disabled={signingIn}
+        disabled={signingIn || disabled}
         title={configured ? 'Google দিয়ে সাইন ইন করুন — আপনার key pool দেখতে' : 'Google sign-in is not set up yet — Firebase config is missing on this server'}
         className="w-full min-h-[40px] py-2 px-3 bg-white hover:bg-slate-100 disabled:opacity-60 text-slate-800 rounded-xl font-semibold text-xs flex items-center justify-center gap-2 transition-colors"
       >
