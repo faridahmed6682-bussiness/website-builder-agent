@@ -822,8 +822,9 @@ function parseExportsAndImports(relPosix: string, code: string): { exports: Expo
             isTypeOnly: false,
           });
         } else if (ts.isTemplateExpression(arg) && arg.head.text) {
-          // R2-P3-S12-L4: import(`./pages/${name}`) — record the static
-          // prefix so the import loop can check the directory/package.
+          // R2-P3-S12-L4: a template-literal dynamic import (static
+          // ./pages/ prefix, interpolated tail) — record the prefix
+          // so the import loop can check the directory/package.
           imports.push({
             specifier: arg.head.text,
             line,
