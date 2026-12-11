@@ -47,7 +47,7 @@ import fs from 'fs/promises';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'path';
 import { isOwnerPairing } from './pairingRegistry.ts';
-import { isPoolStoreAvailable, isKeyPoolReadFailed, readPoolKeysForCall, type UserKeyProvider } from './userKeyPools.ts';
+import { isPoolStoreAvailable, isKeyPoolReadFailed, readPoolKeysForCall } from './userKeyPools.ts';
 
 export type TaskKind = 'coding' | 'planning' | 'chat';
 export type ModelTier = 1 | 2 | 3;
@@ -283,6 +283,17 @@ const EXPIRING_FREE_MODEL_DEADLINES: Readonly<Record<string, number>> = {
 export function isExpiredFreeModel(id: string, nowMs: number = Date.now()): boolean {
   const deadline = EXPIRING_FREE_MODEL_DEADLINES[id];
   return deadline !== undefined && nowMs >= deadline;
+}
+
+/** R2P2 S04 M1: the ONE admissibility gate for an explicit model id
+ * (user-selected, stored on a key, or a stored preference) — not
+ * paid/retired/media, not non-generative, and not past a time-limited
+ * free window. The picker/chain gates already checked all three; the
+ * explicit paths checked only the first two, so an expired
+ * meta/muse-ember-1.1:free selection was still attempted first on
+ * every turn after 15 Dec 2026. Router + orchestrator share this. */
+export function isExplicitModelAdmissible(id: string): boolean {
+  return !isModelExcluded(id) && !isNonGenerativeModel(id) && !isExpiredFreeModel(id);
 }
 
 // R1 F-07 (S20-H1): the provider is derived from the live catalog
@@ -707,35 +718,42 @@ function getUsage(id: string): ModelUsage {
       fresh.lastLimitAt = u.lastLimitAt;
     }
     if (!usage.has(key) && usage.size >= MODEL_USAGE_MAX_ENTRIES) {
+      // Victim categories, in order: uncatalogued (junk), the shared
+      // 'unknown' bucket, then catalog entries as a last resort.
+      // R2P1 L3 + R2P2 S04 L1: WITHIN every category the victim must
+      // not be parked (404/RPD) or cooling down (RPM/TPM) — that
+      // record is what keeps a dead/walled model out of chains, and
+      // evicting it re-admits the model against a wall it already
+      // hit. The pass-1 fix applied this only to the last-resort
+      // loop, so a parked model pruned from the catalog became the
+      // FIRST eviction candidate via the uncatalogued loop. Prefer
+      // the oldest unblocked entry in the earliest category that has
+      // one; only when every entry is blocked does the oldest
+      // blocked entry (earliest category first) go.
+      const categoryOf = (k: string): number =>
+        k === MODEL_USAGE_UNKNOWN_BUCKET ? 1 : catalog.has(k) ? 2 : 0;
+      const isBlocked = (k: string): boolean => {
+        const entry = usage.get(k);
+        return entry !== undefined && (isUsageParked(entry) || entry.cooldownUntil > Date.now());
+      };
       let victim: string | undefined;
-      for (const k of usage.keys()) {
-        if (k !== key && !catalog.has(k) && k !== MODEL_USAGE_UNKNOWN_BUCKET) { victim = k; break; }
-      }
-      if (victim === undefined) {
+      let oldestBlocked: string | undefined;
+      let oldestBlockedCategory = Infinity;
+      for (let category = 0; category <= 2 && victim === undefined; category++) {
         for (const k of usage.keys()) {
-          if (k !== key && k === MODEL_USAGE_UNKNOWN_BUCKET) { victim = k; break; }
-        }
-      }
-      if (victim === undefined) {
-        // R2P1 L3: the last-resort victim must not be a parked model —
-        // a 404/RPD park is the record that keeps a dead model out of
-        // chains, and evicting it re-admits the model to be re-tried
-        // against a wall it already hit. Prefer the oldest UNPARKED
-        // entry; only when every entry is parked does the oldest
-        // parked entry go.
-        let oldestParked: string | undefined;
-        for (const k of usage.keys()) {
-          if (k === key) continue;
-          const entry = usage.get(k);
-          if (entry !== undefined && isUsageParked(entry)) {
-            if (oldestParked === undefined) oldestParked = k;
+          if (k === key || categoryOf(k) !== category) continue;
+          if (isBlocked(k)) {
+            if (category < oldestBlockedCategory) {
+              oldestBlocked = k;
+              oldestBlockedCategory = category;
+            }
             continue;
           }
           victim = k;
           break;
         }
-        if (victim === undefined) victim = oldestParked;
       }
+      if (victim === undefined) victim = oldestBlocked;
       if (victim !== undefined) {
         usage.delete(victim);
         uncataloguedUsageKeys.delete(victim);
@@ -770,6 +788,21 @@ function peekUsage(id: string): ModelUsage {
     return { dayKey: todayKey(), dayCount: 0, minuteStamps: [], servedDayCount: 0, servedMinuteStamps: [], cooldownUntil: 0, dead: false };
   }
   return stored;
+}
+
+/** R2P2 S04 L5: true while a model's recorded park (404/RPD) or
+ * cooldown (RPM/TPM/5xx) is still live — callers with a fallback
+ * (the Decisions API) skip straight to it instead of paying for
+ * doomed attempts against a wall already recorded here. */
+export function isModelParkedOrCoolingDown(id: string): boolean {
+  const u = peekUsage(id);
+  return isUsageParked(u) || u.cooldownUntil > Date.now();
+}
+
+/** Test-only: forget one model's usage record (park/cooldown/counters). */
+export function clearModelUsageForTests(id: string): void {
+  usage.delete(id);
+  uncataloguedUsageKeys.delete(id);
 }
 
 function pruneMinuteStamps(u: ModelUsage, now: number): void {
@@ -900,7 +933,7 @@ function isStoreKeyVisibleToOwner(addedBy: string | null, ownerKey: string | und
 // R1 M2: when the caller's ownerKey is threaded, the JSON stores are
 // filtered by addedBy (env keys stay shared) — a second pairing's
 // turns can no longer burn the owner's dashboard/secrets keys.
-async function readProviderKeysFromStores(provider: 'gemini' | 'groq', ownerKey?: string, opts?: { unfiltered?: boolean; googleSub?: string | null }): Promise<string[]> {
+async function readProviderKeysFromStores(provider: 'gemini' | 'groq' | 'openrouter', ownerKey?: string, opts?: { unfiltered?: boolean; googleSub?: string | null }): Promise<string[]> {
   const out: string[] = [];
   const add = (v: string | undefined) => {
     const clean = (v || '').trim();
@@ -909,9 +942,15 @@ async function readProviderKeysFromStores(provider: 'gemini' | 'groq', ownerKey?
   if (provider === 'gemini') {
     for (const k of (process.env.GEMINI_API_KEYS || '').split(',')) add(k);
     add(process.env.GEMINI_API_KEY);
-  } else {
+  } else if (provider === 'groq') {
     for (const k of (process.env.GROQ_API_KEYS || '').split(',')) add(k);
     add(process.env.GROQ_API_KEY);
+  } else {
+    // R2P2 S04 M2: OpenRouter env lists (singular + plural, like
+    // router/keys.ts); the JSON stores below are provider-tagged, so
+    // dashboard/secrets OpenRouter keys are read the same way.
+    for (const k of (process.env.OPENROUTER_API_KEYS || '').split(',')) add(k);
+    add(process.env.OPENROUTER_API_KEY);
   }
   try {
     const raw = await fs.readFile(path.join(DATA_DIR, 'router-keys.json'), 'utf-8');
@@ -947,7 +986,7 @@ async function readProviderKeysFromStores(provider: 'gemini' | 'groq', ownerKey?
   // instead of listing/seeding as if the pool were empty. No key
   // material is ever in the error.
   if (opts?.googleSub) {
-    for (const row of await readPoolKeysForCall(opts.googleSub, provider as UserKeyProvider)) {
+    for (const row of await readPoolKeysForCall(opts.googleSub, provider)) {
       add(row.apiKey);
     }
   }
@@ -1058,6 +1097,7 @@ export async function seedConfiguredProviderModels(skipGemini = false): Promise<
   // it passes the explicit { unfiltered: true } flag.
   const geminiKeys = await readProviderKeysFromStores('gemini', undefined, { unfiltered: true });
   const groqKeys = await readProviderKeysFromStores('groq', undefined, { unfiltered: true });
+  const openRouterKeys = await readProviderKeysFromStores('openrouter', undefined, { unfiltered: true });
   // Per-login pools (2026-12-06): pool keys live in Firestore under each
   // user's uid, invisible to this uid-less server-side read — so a user
   // whose keys live ONLY in their pool would never seed their provider's
@@ -1073,13 +1113,13 @@ export async function seedConfiguredProviderModels(skipGemini = false): Promise<
   const poolStoreAvailable = isPoolStoreAvailable();
   const hasGemini = geminiKeys.length > 0 || poolStoreAvailable;
   const hasGroq = groqKeys.length > 0 || poolStoreAvailable;
-  // R2P1 M2: OpenRouter keys live in the env list (singular + plural,
-  // like router/keys.ts) or a per-login pool — readProviderKeysFromStores
-  // covers gemini/groq only, so the env list is read directly here.
-  const openRouterEnvKeys = [...(process.env.OPENROUTER_API_KEYS || '').split(','), process.env.OPENROUTER_API_KEY || '']
-    .map((k) => k.trim())
-    .filter(Boolean);
-  const hasOpenRouter = openRouterEnvKeys.length > 0 || poolStoreAvailable;
+  // R2P1 M2 + R2P2 S04 M2: OpenRouter counts as configured from ANY
+  // store (env, dashboard Keys tab, secrets pool) or a per-login
+  // pool — the pass-1 fix read env + pool only, so a dashboard-only
+  // OpenRouter key on a no-Firestore deployment never seeded the
+  // synthetic openrouter/free entry and the explicit auto-router
+  // request was silently dropped on a warm catalog.
+  const hasOpenRouter = openRouterKeys.length > 0 || poolStoreAvailable;
   for (const m of CONFIGURED_FREE_MODELS) {
     if (isModelExcluded(m.id)) continue;
     // When the live Gemini fetch succeeded, its list is authoritative —
@@ -1141,6 +1181,7 @@ export async function refreshCatalog(ownerKey?: string, googleSub?: string | nul
   // Gemini ids exist today; CONFIGURED_FREE_MODELS below is only a fallback
   // when this fetch returns nothing (no key, or Google unreachable).
   let liveGeminiIds: string[] = [];
+  let keptGeminiCount = 0;
   try {
     // SEC-L8 (full-code audit, Phase 2): the discovery fetch must not
     // burn another pairing's key. readProviderKeysFromStores puts the
@@ -1171,12 +1212,18 @@ export async function refreshCatalog(ownerKey?: string, googleSub?: string | nul
       // R2P1 L4: a source counts as live only when it admitted at
       // least one USABLE model — a list of only excluded/expired ids
       // admits zero, so it must not re-stamp the catalog as fresh.
+      keptGeminiCount = keptGemini.size;
       if (keptGemini.size) sources.push('gemini-live');
       // Prune stale live entries the new list no longer contains —
       // provider-based (S04 M2), so a model also listed by another
       // source loses only its 'gemini' provider instead of vanishing
       // whole or keeping a dead provider forever.
-      pruneStaleProvider('gemini', keptGemini);
+      // R2P2 S04 M3: only when the kept set is non-empty — a
+      // successful fetch returning ONLY excluded/expired ids (or
+      // nothing) is "nothing usable discovered", not authoritative-
+      // empty; pruning on it wiped the whole provider until the
+      // next refresh. Same kept-count rule as the sources stamp.
+      if (keptGemini.size) pruneStaleProvider('gemini', keptGemini);
     }
   } catch (err: unknown) {
     // F12b: a pool-read failure is not a fetch failure and not an empty
@@ -1214,8 +1261,10 @@ export async function refreshCatalog(ownerKey?: string, googleSub?: string | nul
     // contains — provider-based (not source-based), so a model also
     // listed by another source loses only its 'freellmapi' provider
     // instead of vanishing whole or keeping a dead provider forever.
-    // Only on a SUCCESSFUL fetch, so a failed fetch never wipes the catalog.
-    pruneStaleProvider('freellmapi', keptFreellmapi);
+    // Only on a SUCCESSFUL fetch, so a failed fetch never wipes the
+    // catalog; R2P2 S04 M3: and only on a non-empty kept set (an
+    // all-excluded/empty list prunes nothing).
+    if (keptFreellmapi.size) pruneStaleProvider('freellmapi', keptFreellmapi);
   } catch (err: unknown) {
     console.warn(`[model-chain] FreeLLMAPI catalog fetch failed: ${err instanceof Error ? err.message : String(err)}`);
   }
@@ -1243,16 +1292,20 @@ export async function refreshCatalog(ownerKey?: string, googleSub?: string | nul
     // branch above.
     if (keptOpenRouter.size) sources.push('openrouter');
     // S04 M2: same provider-based stale-entry prune as gemini-live /
-    // freellmapi above (successful fetch only).
-    pruneStaleProvider('openrouter', keptOpenRouter);
+    // freellmapi above (successful fetch only); R2P2 S04 M3: non-empty
+    // kept set only — an all-excluded :free list must not wipe every
+    // OpenRouter entry.
+    if (keptOpenRouter.size) pruneStaleProvider('openrouter', keptOpenRouter);
   } catch (err: unknown) {
     console.warn(`[model-chain] OpenRouter catalog fetch failed: ${err instanceof Error ? err.message : String(err)}`);
   }
   counts.total = catalog.size;
   // Configured providers' documented free models (Gemini/Groq) are not in
   // any live catalog — add them when keys for that provider are configured.
-  // Gemini ids seed ONLY when the live fetch above returned nothing.
-  const seeded = await seedConfiguredProviderModels(liveGeminiIds.length > 0);
+  // Gemini ids seed ONLY when the live fetch above kept nothing usable
+  // (R2P2 S04 M3: an all-excluded live list must not block re-seeding
+  // the configured Gemini ids, exactly like an empty/failed fetch).
+  const seeded = await seedConfiguredProviderModels(keptGeminiCount > 0);
   if (seeded) sources.push('configured');
   counts.total = catalog.size;
   // Live refresh = at least one LIVE catalog source answered (gemini-live /
@@ -1342,6 +1395,45 @@ export async function initModelChain(): Promise<void> {
   }
 }
 
+// R2P2 S04 L6: adding a provider key must make that provider's models
+// appear without waiting for boot / the 24 h timer / a manual refresh.
+// Key-add routes call this; it debounces (a 200-key batch is one
+// refresh, not 200), coalesces with an in-flight refresh (one queued
+// re-run), and never blocks or fails the key-add response — the
+// refresh is fire-and-forget with the requester's owner/sub threaded
+// so live Gemini discovery can use their own key.
+let keyAddRefreshTimer: NodeJS.Timeout | null = null;
+let keyAddRefreshArgs: { ownerKey?: string; googleSub?: string | null } = {};
+let keyAddRefreshInFlight = false;
+let keyAddRefreshQueued = false;
+export function scheduleCatalogRefreshAfterKeyAdd(
+  ownerKey?: string,
+  googleSub?: string | null,
+  delayMs = 1500,
+): void {
+  keyAddRefreshArgs = { ownerKey, googleSub };
+  if (keyAddRefreshInFlight) {
+    keyAddRefreshQueued = true;
+    return;
+  }
+  if (keyAddRefreshTimer) clearTimeout(keyAddRefreshTimer);
+  keyAddRefreshTimer = setTimeout(() => {
+    keyAddRefreshTimer = null;
+    keyAddRefreshInFlight = true;
+    const args = keyAddRefreshArgs;
+    refreshCatalog(args.ownerKey, args.googleSub)
+      .catch(() => { /* refreshCatalog already logs; key add already succeeded */ })
+      .finally(() => {
+        keyAddRefreshInFlight = false;
+        if (keyAddRefreshQueued) {
+          keyAddRefreshQueued = false;
+          scheduleCatalogRefreshAfterKeyAdd(keyAddRefreshArgs.ownerKey, keyAddRefreshArgs.googleSub, delayMs);
+        }
+      });
+  }, delayMs);
+  keyAddRefreshTimer.unref();
+}
+
 export function catalogStatus(): { fetchedAt: number | null; sources: string[]; total: number } {
   return { fetchedAt: catalogFetchedAt, sources: catalogSources, total: catalog.size };
 }
@@ -1370,6 +1462,10 @@ export function modelChainStatus(): ModelStatusEntry[] {
   const now = Date.now();
   const out: ModelStatusEntry[] = [];
   for (const [id] of catalog) {
+    // R2P2 S04 L2: an expired time-limited free id is not present or
+    // healthy, even while a stale catalog entry awaits the next
+    // refresh prune — chains/picker already omit it; status must too.
+    if (isExpiredFreeModel(id)) continue;
     const u = peekUsage(id);
     const inCooldown = u.cooldownUntil > now;
     const parked = u.dead && (!u.deadUntil || now < u.deadUntil);
@@ -1719,7 +1815,7 @@ const KEYED_PROVIDER_LABELS: Readonly<Record<string, string>> = {
  * keyedProviders the old behaviour stands (no gate). */
 export function isSelectableFreeModel(
   modelId: string,
-  opts?: { keyedProviders?: Set<string> },
+  opts?: { keyedProviders?: Set<string>; task?: SelectableTask },
 ): { ok: true; id: string } | { ok: false; reason: string } {
   const clean = (modelId || '').trim();
   if (!clean) return { ok: false, reason: 'Model ID is required.' };
@@ -1731,6 +1827,12 @@ export function isSelectableFreeModel(
   }
   if (verifyLive([clean]).length !== 1) {
     return { ok: false, reason: `Model ${clean} is not present in the live free catalog.` };
+  }
+  // R2P2 S04 L4: capability is validated on WRITE, not only in the
+  // picker list — a text-only model stored as the vision preference
+  // was prepended to every vision chain and failed before failover.
+  if (opts?.task === 'vision' && !isVisionCapableFreeModel(clean, providerOf(clean))) {
+    return { ok: false, reason: `Model ${clean} cannot read images and cannot be the vision model.` };
   }
   if (opts?.keyedProviders) {
     const provider = providerOf(clean);
@@ -1777,7 +1879,7 @@ export function getTaskModelPreferences(): ModelPreferences {
   for (const task of ['coding', 'planning', 'chat', 'vision'] as SelectableTask[]) {
     const candidate = storedPreferences[task];
     if (!candidate) continue;
-    if (isSelectableFreeModel(candidate).ok) {
+    if (isSelectableFreeModel(candidate, { task }).ok) {
       out[task] = candidate;
     }
   }
@@ -1792,7 +1894,7 @@ export function getPreferredModelForTask(task: SelectableTask): string | undefin
 export async function setTaskModelPreference(
   task: string,
   modelId: string | null | undefined,
-  opts?: { keyedProviders?: Set<string> },
+  opts?: { keyedProviders?: Set<string>; task?: SelectableTask },
 ): Promise<{ ok: true; preferences: ModelPreferences } | { ok: false; reason: string }> {
   return setTaskModelPreferences([{ task, modelId }], opts);
 }
@@ -1804,7 +1906,7 @@ export async function setTaskModelPreference(
  * landed and stayed. A batch with one bad entry now changes nothing. */
 export async function setTaskModelPreferences(
   entries: Array<{ task: string; modelId: string | null | undefined }>,
-  opts?: { keyedProviders?: Set<string> },
+  opts?: { keyedProviders?: Set<string>; task?: SelectableTask },
 ): Promise<{ ok: true; preferences: ModelPreferences } | { ok: false; reason: string }> {
   loadPreferencesSync();
   // Validate every entry against a scratch copy — nothing is persisted
@@ -1819,14 +1921,21 @@ export async function setTaskModelPreferences(
     if (!trimmed || trimmed.toLowerCase() === 'default') {
       delete next[t];
     } else {
-      const check = isSelectableFreeModel(trimmed, opts);
+      const check = isSelectableFreeModel(trimmed, { ...opts, task: t });
       if (!check.ok) return { ok: false, reason: check.reason };
       next[t] = check.id;
     }
   }
   storedPreferences = next;
   await fs.mkdir(DATA_DIR, { recursive: true });
-  const toSave = getTaskModelPreferences();
+  // R2P2 S04 L3: persist the validated `next` map — NOT the
+  // read-filtered view. getTaskModelPreferences() drops ids that do
+  // not verify against the CURRENT catalog (cold catalog, temporary
+  // prune, provider not yet seeded); persisting that view made a
+  // transient catalog gap destructive: saving one preference erased
+  // the others from disk. Read-time filtering still governs serving,
+  // and the response below returns that filtered view.
+  const toSave = next;
   // Persist clean validated preferences atomically.
   // S04 L2: the temp name must be unique per CALL, not per process —
   // process.pid is identical for every save in the same server, so two
@@ -1836,7 +1945,7 @@ export async function setTaskModelPreferences(
   await fs.writeFile(tmp, JSON.stringify(toSave, null, 2), 'utf-8');
   await fs.rename(tmp, PREFERENCES_FILE);
   storedPreferences = toSave;
-  return { ok: true, preferences: toSave };
+  return { ok: true, preferences: getTaskModelPreferences() };
 }
 
 function shortLabelForModel(id: string): string {

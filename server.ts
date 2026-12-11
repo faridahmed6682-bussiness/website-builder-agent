@@ -43,6 +43,7 @@ import { deployHtmlFile, refreshBlogRssForSessionDir } from './server/agent/webs
 import {
   initModelChain,
   refreshCatalog,
+  scheduleCatalogRefreshAfterKeyAdd,
   getChainForTask,
   catalogStatus,
   modelChainStatus,
@@ -2918,6 +2919,11 @@ export async function startServer() {
         return res.status(403).json({ error: 'One of the keys belongs to another browser.' });
       }
       await saveSecrets(merged);
+      // R2P2 S04 L6: keys saved via the secrets pool seed the catalog
+      // too (debounced; only when a genuinely new key was saved).
+      if (hasNewKey && accepted.length) {
+        scheduleCatalogRefreshAfterKeyAdd(ownerKeyForPairing(resolvePairingId(req)), googleSub);
+      }
       res.json({ success: true, count: accepted.length, rejected });
     } catch (err: unknown) {
       res.status(500).json({ error: errMsg(err) });
@@ -5257,6 +5263,9 @@ service cloud.firestore {
           });
         }
       }
+      // R2P2 S04 L6: a newly added provider's models must appear
+      // without waiting for boot / 24 h / manual refresh (debounced).
+      if (added.length) scheduleCatalogRefreshAfterKeyAdd(ownerKey, googleSub);
       return res.json({ success: true, added, rejected });
     }
 
@@ -5293,6 +5302,8 @@ service cloud.firestore {
         return res.status(400).json({ error: UNVERIFIED_KEY_MESSAGE });
       }
       const { id } = await addRouterKey(provider, clean, label.projectId, ownerKey, grp.group, googleSub);
+      // R2P2 S04 L6: seed/refresh the catalog for the new provider.
+      scheduleCatalogRefreshAfterKeyAdd(ownerKey, googleSub);
       res.json({ success: true, id });
     } catch (err: unknown) { res.status(400).json({ error: errMsg(err) }); }
   }));

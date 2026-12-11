@@ -31,6 +31,7 @@ import {
   resolveUncataloguedModelKey,
   parseRetryAfter,
   nextMidnightPacificMs,
+  isExplicitModelAdmissible,
   isModelExcluded,
   isModelLive,
   isNonGenerativeModel,
@@ -113,7 +114,10 @@ export function explicitModelGoesFirst(
   keyedProviders: Set<RouterProvider>,
 ): boolean {
   const catalogKnown = listCatalogIds().length > 0;
-  const live = !catalogKnown || isModelLive(model);
+  // R2P2 S04 M1: expiry is checked independently of catalog warmth —
+  // the cold-catalog liveness assumption must not resurrect an
+  // expired time-limited free id (isExplicitModelAdmissible).
+  const live = isExplicitModelAdmissible(model) && (!catalogKnown || isModelLive(model));
   // L5 (slice 23): providerOfModel returns 'freellmapi' for an id the
   // router cannot place — such an id has no keyed provider here, so it
   // never goes first (it falls through to the chain head instead of
@@ -121,8 +125,6 @@ export function explicitModelGoesFirst(
   const provider = providerOfModel(model);
   const keyed = provider !== 'freellmapi' && keyedProviders.has(provider);
   return (
-    !isModelExcluded(model) &&
-    !isNonGenerativeModel(model) &&
     keyed &&
     !seenModels.has(model) &&
     live

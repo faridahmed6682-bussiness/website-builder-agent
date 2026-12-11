@@ -41,9 +41,14 @@
 // (env lists, dashboard pool, synced secrets pool) — no new key store.
 // At most 2 keys per call: a key-specific failure (401/403/429/5xx/
 // timeout/network) rotates to the second key; a 404 or malformed
-// response throws at once. A 429 here is a signal to fall back, not to
-// burn the next key on the same decision.
-import { readGeminiKeysFromStores, recordModelFailure } from './modelChain.ts';
+// response throws at once. A 429 rotates ONCE because Gemini quotas
+// are per-project — the second key may sit in a different project
+// with its own budget (R2P2 S04 L5: header aligned with the code).
+// Failures are recorded via recordModelFailure, and decideWithGemini
+// honours that record: while the model is parked/cooling down it
+// throws immediately so the caller falls back, instead of paying
+// for doomed attempts against a wall already hit.
+import { readGeminiKeysFromStores, recordModelFailure, recordModelSuccess, isModelParkedOrCoolingDown } from './modelChain.ts';
 import { isKeyPoolReadFailed, KEY_POOL_READ_FAILED_CODE } from './userKeyPools.ts';
 
 export const DECISION_MODEL_ID = 'gemini-decision-1';
@@ -186,6 +191,13 @@ export async function decideWithGemini(opts: {
     throw new DecisionError('decideWithGemini: non-empty input is required');
   }
   validateQuestions(opts.questions);
+  // R2P2 S04 L5: honour the recorded park/cooldown — when Decision 1
+  // is quota-walled (429 cooldown / RPD park / 404), every
+  // unclear-intent turn used to pay up to two doomed calls before
+  // the cheap-model fallback. Short-circuit to that fallback instead.
+  if (isModelParkedOrCoolingDown(DECISION_MODEL_ID)) {
+    throw new DecisionError('decideWithGemini: gemini-decision-1 is parked/cooling down after a recent failure — falling back');
+  }
   // R2P1 L2: the key-pool read runs before the attempt loop, so its
   // coded failure used to escape as a raw KEY_POOL_READ_FAILED error,
   // not a DecisionError — any direct caller catching only
@@ -313,6 +325,8 @@ export async function decideWithGemini(opts: {
       }
       answers[key] = answer;
     }
+    // A success clears any stale cooldown/lastError record (L5).
+    recordModelSuccess(DECISION_MODEL_ID);
     const result: DecisionResult = { answers };
     if (isRecord(body.usage) && typeof body.usage.total_input_tokens === 'number') {
       result.totalInputTokens = body.usage.total_input_tokens;

@@ -115,7 +115,7 @@ import { checkBrowserTaskBudget, formatBrowserTaskBudgetSpent, browserTaskProgre
 import { CODING_SKILLS_REGISTRY } from "./skillsRegistry.ts";
 import {
   getChainForTask, nextAfterFailure, noteModelAttempt, recordModelSuccess, recordModelFailure,
-  parseRetryAfter, degradationBetween, handoffNote, isModelLive, isModelExcluded, isNonGenerativeModel, isExpiredFreeModel,
+  parseRetryAfter, degradationBetween, handoffNote, isModelLive, isModelExcluded, isNonGenerativeModel, isExpiredFreeModel, isExplicitModelAdmissible,
   classifyRateLimit, limitLabel, nextMidnightPacificMs, firstOpenRouterFreeModel, listCatalogIds,
   getPreferredModelForTask, providerOf,
   type TaskKind, type RateLimitKind,
@@ -1245,7 +1245,9 @@ export function normalizeModelName(provider: string, model?: string): string {
     return model.startsWith('gemini-') ? model : 'gemini-3.8-flash';
   }
   if (provider === 'openrouter') {
-    if (!model || model.trim() === '' || model.includes('gemini-2.0-flash-lite:free')) {
+    // R2P2 S04 M1: a stored model past its free window falls back to
+    // the auto-router instead of being attempted first every turn.
+    if (!model || model.trim() === '' || model.includes('gemini-2.0-flash-lite:free') || isExpiredFreeModel(model.trim())) {
       return 'openrouter/free';
     }
     return model.trim();
@@ -1253,7 +1255,8 @@ export function normalizeModelName(provider: string, model?: string): string {
   if (provider === 'groq') {
     // M5 (R1): llama-3.3-70b-versatile's free access ended 16 Aug 2026 —
     // the default is now the verified-free gpt-oss-120b.
-    if (!model || model.trim() === '') return 'openai/gpt-oss-120b';
+    // R2P2 S04 M1: same expiry fallback as OpenRouter above.
+    if (!model || model.trim() === '' || isExpiredFreeModel(model.trim())) return 'openai/gpt-oss-120b';
     return model.trim();
   }
   if (provider === 'cerebras') {
@@ -1272,7 +1275,7 @@ export function normalizeModelName(provider: string, model?: string): string {
     // FreeLLMAPI router model strings: auto:<strategy> blends every enabled
     // free model (balanced = default), auto:<profile> uses a named chain,
     // or any explicit provider model id the router knows.
-    if (!model || model.trim() === '') return 'auto:balanced';
+    if (!model || model.trim() === '' || isExpiredFreeModel(model.trim())) return 'auto:balanced';
     return model.trim();
   }
   if (provider === 'custom') {
@@ -9707,7 +9710,10 @@ export async function handleOrchestratedChat(
   const rawSelectedModel = selectedModel && selectedModel !== 'Default' && selectedModel !== 'auto'
     ? selectedModel.trim()
     : null;
-  const safeSelectedModel = rawSelectedModel && !isModelExcluded(rawSelectedModel) && !isNonGenerativeModel(rawSelectedModel)
+  // R2P2 S04 M1: shared admissibility gate — an expired
+  // time-limited free selection is dropped like a paid/retired one,
+  // instead of being attempted first on every turn past its window.
+  const safeSelectedModel = rawSelectedModel && isExplicitModelAdmissible(rawSelectedModel)
     ? rawSelectedModel
     : null;
   const selectedProvider = safeSelectedModel ? providerOf(safeSelectedModel) : null;

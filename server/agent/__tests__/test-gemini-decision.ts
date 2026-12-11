@@ -26,7 +26,8 @@ process.env.FREE_LLM_API_URL = 'https://router.example.test';
 process.env.FREE_LLM_API_KEY = 'router-test-key';
 process.env.GEMINI_DECISION_ENABLED = '';
 
-const { decideWithGemini, topChoice, DecisionError, DECISIONS_ENDPOINT } = await import('../decisionApi.ts');
+const { decideWithGemini, topChoice, DecisionError, DECISIONS_ENDPOINT, DECISION_MODEL_ID } = await import('../decisionApi.ts');
+const { clearModelUsageForTests } = await import('../modelChain.ts');
 const { classifyWithDecision, classifyWithFastModel } = await import('../intentGate.ts');
 
 type FetchCall = { url: string; method?: string; headers: Record<string, string>; body: string };
@@ -103,6 +104,10 @@ const failures: string[] = [];
 let checks = 0;
 function check(name: string, fn: () => void | Promise<void>): Promise<void> {
   checks += 1;
+  // R2P2 S04 L5: decideWithGemini honours the recorded park/cooldown,
+  // so each check starts from a clean usage record (a failure in one
+  // check must not short-circuit the next check's Decision call).
+  clearModelUsageForTests(DECISION_MODEL_ID);
   return Promise.resolve()
     .then(fn)
     .catch((e: unknown) => {
