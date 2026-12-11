@@ -1000,6 +1000,29 @@ export async function startServer() {
     }
     return { allowed: true, retryAfterSeconds: 0 };
   }
+  // R2P3-S22-L1/L2/L3: buckets for route families defined across the
+  // whole file (downloads and file lists register before the later
+  // exec/heavy buckets exist), so they live here next to
+  // dualThrottleCheck. All dual pairing+ip, fixed 1-minute windows.
+  // L1: github status/connection + deploy status each live-verify the
+  // caller's token (getAuthenticated) per hit — one shared 20/min
+  // bucket, checked before any token resolution.
+  const githubStatusThrottle = new Map<string, { windowStart: number; count: number }>();
+  function githubStatusThrottleCheck(req: Request): { allowed: boolean; retryAfterSeconds: number } {
+    return dualThrottleCheck(githubStatusThrottle, 20, 60_000, req);
+  }
+  // L2: both project ZIP downloads stream a full archive per hit —
+  // the same 5/min heavy shape as backup, one shared bucket.
+  const downloadThrottle = new Map<string, { windowStart: number; count: number }>();
+  function downloadThrottleCheck(req: Request): { allowed: boolean; retryAfterSeconds: number } {
+    return dualThrottleCheck(downloadThrottle, 5, 60_000, req);
+  }
+  // L3: both file-tree list routes walk a directory tree per hit —
+  // one shared 20/min bucket (the walks also carry entry budgets).
+  const fileListThrottle = new Map<string, { windowStart: number; count: number }>();
+  function fileListThrottleCheck(req: Request): { allowed: boolean; retryAfterSeconds: number } {
+    return dualThrottleCheck(fileListThrottle, 20, 60_000, req);
+  }
   app.post('/api/auth/pair', toAsyncHandler(async (req, res) => {
     if (!pairAttemptAllowed(req)) {
       return res.status(429).json({ success: false, error: 'Too many pairing attempts — please wait a few minutes and try again.' });
@@ -1320,11 +1343,35 @@ export async function startServer() {
     // project pointing at data/ (or anywhere outside projects/) would
     // otherwise be served with no further check. Refuse anything whose
     // canonical path escapes projects/ before static ever sees it.
+    // R2P3-S22-M1: judge the CANONICAL relative path for forbidden
+    // files too — a symlink with an innocent name pointing at a
+    // secret basename (.env, *.pem) inside projects/ passed the
+    // lexical check above and was served.
     const projectsRoot = path.resolve(process.cwd(), 'projects');
-    if (!isPathInside(projectsRoot, canonicalizePath(path.resolve(projectsRoot, `.${req.path || ''}`)))) {
+    const canonicalTarget = canonicalizePath(path.resolve(projectsRoot, `.${req.path || ''}`));
+    if (!isPathInside(projectsRoot, canonicalTarget)) {
       res.status(403).send('Access denied');
       return;
     }
+    const canonicalRel = path.relative(canonicalizePath(projectsRoot), canonicalTarget).replace(/\\/g, '/');
+    if (canonicalRel && isForbiddenProjectFile(canonicalRel)) {
+      res.status(403).send('Access denied');
+      return;
+    }
+    // A directory request is served its index.html (static index /
+    // fallback) — judge that file canonically as well, so a
+    // symlinked index.html cannot smuggle a foreign/secret target
+    // past a directory whose own segment looks fine.
+    try {
+      if (statSync(canonicalTarget).isDirectory()) {
+        const canonicalIndex = canonicalizePath(path.join(canonicalTarget, 'index.html'));
+        const indexRel = path.relative(canonicalizePath(projectsRoot), canonicalIndex).replace(/\\/g, '/');
+        if (!isPathInside(projectsRoot, canonicalIndex) || (indexRel && isForbiddenProjectFile(indexRel))) {
+          res.status(403).send('Access denied');
+          return;
+        }
+      }
+    } catch { /* missing target — static/fallback answer 404 */ }
     next();
   });
   // S18-H5 / S01 H-1 (R1): the static mount used to serve ANY pairing's
@@ -1335,7 +1382,31 @@ export async function startServer() {
   // (same rule as the download route); a bare /projects request has no
   // segment and passes through to the fallback handler.
   app.use('/projects', toAsyncHandler(async (req, res, next) => {
-    const segment = (req.path || '').split('/').filter(Boolean)[0];
+    // R2P3-S22-M1: derive the session segment from the CANONICAL
+    // path, not the lexical first segment — a symlink inside the
+    // caller's project pointing into another pairing's project used
+    // to pass ownership on the caller's own segment while
+    // express.static served the foreign target. A directory request
+    // also judges its index.html target (see the middleware above).
+    const projectsRoot = path.resolve(process.cwd(), 'projects');
+    const canonicalRoot = canonicalizePath(projectsRoot);
+    const canonicalTarget = canonicalizePath(path.resolve(projectsRoot, `.${req.path || ''}`));
+    if (!isPathInside(projectsRoot, canonicalTarget)) {
+      res.status(403).send('Access denied');
+      return;
+    }
+    const segments = [path.relative(canonicalRoot, canonicalTarget).split(path.sep).filter(Boolean)[0]];
+    try {
+      if (statSync(canonicalTarget).isDirectory()) {
+        const canonicalIndex = canonicalizePath(path.join(canonicalTarget, 'index.html'));
+        if (!isPathInside(projectsRoot, canonicalIndex)) {
+          res.status(403).send('Access denied');
+          return;
+        }
+        segments.push(path.relative(canonicalRoot, canonicalIndex).split(path.sep).filter(Boolean)[0]);
+      }
+    } catch { /* missing target — static/fallback answer 404 */ }
+    const segment = segments[0];
     if (!segment) {
       next();
       return;
@@ -1358,9 +1429,12 @@ export async function startServer() {
       res.status(403).send('Access denied');
       return;
     }
-    if (!ownerMatches(getSessionOwner(segment) ?? 'legacy', ownerKeyForPairing(resolvePairingId(req)))) {
-      res.status(403).send('Access denied');
-      return;
+    const callerKey = ownerKeyForPairing(resolvePairingId(req));
+    for (const seg of segments) {
+      if (seg && !ownerMatches(getSessionOwner(seg) ?? 'legacy', callerKey)) {
+        res.status(403).send('Access denied');
+        return;
+      }
     }
     next();
   }));
@@ -3251,6 +3325,12 @@ export async function startServer() {
       if (!ownerMatches(getSessionOwner(downloadSessionId) ?? 'legacy', ownerKeyForPairing(resolvePairingId(req)))) {
         return res.status(403).json({ error: 'This project belongs to another browser.' });
       }
+      // R2P3-S22-L2: 5/min shared download bucket, after ownership.
+      const downloadThrottleResult = downloadThrottleCheck(req);
+      if (!downloadThrottleResult.allowed) {
+        res.setHeader('Retry-After', String(downloadThrottleResult.retryAfterSeconds));
+        return res.status(429).json({ error: 'Too many downloads — please wait a minute and try again.' });
+      }
       const downloadProjectsDir = path.resolve(process.cwd(), 'projects');
       const downloadSafeId = downloadSessionId.replace(/[^a-zA-Z0-9_-]/g, '_');
       const projectDir = path.resolve(downloadProjectsDir, downloadSafeId);
@@ -3359,6 +3439,12 @@ export async function startServer() {
       // S18-H5: a pairing may only download its own projects.
       if (!ownerMatches(getSessionOwner(rawId) ?? 'legacy', ownerKeyForPairing(resolvePairingId(req)))) {
         return res.status(403).json({ error: 'This project belongs to another browser.' });
+      }
+      // R2P3-S22-L2: 5/min shared download bucket, after ownership.
+      const downloadThrottleResult = downloadThrottleCheck(req);
+      if (!downloadThrottleResult.allowed) {
+        res.setHeader('Retry-After', String(downloadThrottleResult.retryAfterSeconds));
+        return res.status(429).json({ error: 'Too many downloads — please wait a minute and try again.' });
       }
       const projectsDir = path.resolve(process.cwd(), 'projects');
       const projectDir = path.resolve(projectsDir, rawId);
@@ -3485,6 +3571,12 @@ export async function startServer() {
         });
       }
 
+      // R2P3-S22-L3: shared file-list bucket, after ownership checks.
+      const fileListThrottleResult = fileListThrottleCheck(req);
+      if (!fileListThrottleResult.allowed) {
+        res.setHeader('Retry-After', String(fileListThrottleResult.retryAfterSeconds));
+        return res.status(429).json({ error: 'Too many file listings — please wait a minute and try again.' });
+      }
       const IGNORED_DIRS = new Set(['node_modules', 'dist', '.git', '.next', 'build']);
       const BINARY_EXTS = new Set([
         '.png', '.jpg', '.jpeg', '.gif', '.webp', '.avif', '.ico',
@@ -3494,6 +3586,12 @@ export async function startServer() {
       const MAX_FILES = 80;
       const MAX_FILE_BYTES = 256 * 1024;
       const MAX_TOTAL_BYTES = 1.5 * 1024 * 1024;
+      // R2P3-S22-L3: entry budget — the collected-file caps above do
+      // not bound traversal of a tree with very many directories or
+      // non-collected files. Every entry visited counts; past the
+      // budget the walk stops and reports truncated.
+      const MAX_WALK_ENTRIES = 5000;
+      let walkEntries = 0;
 
       const files: Record<string, string> = {};
       const filePaths: string[] = [];
@@ -3501,13 +3599,18 @@ export async function startServer() {
       let truncated = false;
 
       const walk = async (dir: string, relPrefix: string): Promise<void> => {
-        if (filePaths.length >= MAX_FILES || totalBytes >= MAX_TOTAL_BYTES) {
+        if (filePaths.length >= MAX_FILES || totalBytes >= MAX_TOTAL_BYTES || walkEntries >= MAX_WALK_ENTRIES) {
           truncated = true;
           return;
         }
         const entries = await fs.readdir(dir, { withFileTypes: true });
         entries.sort((a, b) => a.name.localeCompare(b.name));
         for (const entry of entries) {
+          walkEntries += 1;
+          if (walkEntries > MAX_WALK_ENTRIES) {
+            truncated = true;
+            break;
+          }
           if (filePaths.length >= MAX_FILES || totalBytes >= MAX_TOTAL_BYTES) {
             truncated = true;
             break;
@@ -4288,6 +4391,14 @@ export async function startServer() {
   // GitHub Status
   app.get('/api/github/status', toAsyncHandler(async (req, res) => {
     try {
+      // R2P3-S22-L1: shared status bucket before token resolution —
+      // each hit live-verifies against GitHub (twice on the env-token
+      // path), so a loop burned the token's rate limit unbounded.
+      const statusThrottle = githubStatusThrottleCheck(req);
+      if (!statusThrottle.allowed) {
+        res.setHeader('Retry-After', String(statusThrottle.retryAfterSeconds));
+        return res.status(429).json({ configured: false, error: 'Too many GitHub status checks — please wait a minute and try again.' });
+      }
       // D15: a stored token that failed to decrypt used to read as plain
       // "not connected" — surface the failure so the UI can say the token
       // is unreadable and must be reconnected. (The read itself is a
@@ -4500,8 +4611,14 @@ export async function startServer() {
         const projectDir = sessionProjectDir(statusSessionId);
         const rulesPath = path.join(projectDir, 'firestore.rules');
         const libPath = path.join(projectDir, 'src', 'lib', 'firebase.ts');
-        try { await fs.access(rulesPath); hasRules = true; } catch { /* absent */ }
-        try { await fs.access(libPath); hasSdk = true; } catch { /* absent */ }
+        // R2P3-S22-M2: existence is judged canonically — a symlinked
+        // firestore.rules/firebase.ts pointing outside the session
+        // project is an existence oracle for arbitrary files.
+        const canonicalProjectDir = canonicalizePath(projectDir);
+        const insideProject = (target: string): boolean =>
+          isPathInside(canonicalProjectDir, canonicalizePath(target));
+        try { if (insideProject(rulesPath)) { await fs.access(rulesPath); hasRules = true; } } catch { /* absent */ }
+        try { if (insideProject(libPath)) { await fs.access(libPath); hasSdk = true; } } catch { /* absent */ }
       }
       res.json({
         configured: status.connected,
@@ -4684,8 +4801,25 @@ service cloud.firestore {
       if (!ensureSessionAccess(rulesSessionId, ownerKeyForPairing(resolvePairingId(req)))) {
         return res.status(403).json({ error: 'This project belongs to another browser.' });
       }
-      const rulesPath = path.join(sessionProjectDir(rulesSessionId), 'firestore.rules');
-      const content = await fs.readFile(rulesPath, 'utf-8');
+      // R2P3-S22-M2: canonical confinement + size cap — a symlinked
+      // firestore.rules pointing at a key store (or a foreign
+      // project) used to return its target whole. Anything escaping
+      // the session project, forbidden, or over 256 KB falls through
+      // to the default template in the catch below.
+      const rulesProjectDir = sessionProjectDir(rulesSessionId);
+      const rulesPath = path.join(rulesProjectDir, 'firestore.rules');
+      const canonicalRulesPath = canonicalizePath(rulesPath);
+      const canonicalRulesRel = path.relative(canonicalizePath(rulesProjectDir), canonicalRulesPath).replace(/\\/g, '/');
+      if (!isPathInside(canonicalizePath(rulesProjectDir), canonicalRulesPath)
+        || isForbiddenProjectFile(canonicalRulesRel)
+        || isForbiddenToolFile(canonicalRulesRel)) {
+        throw new Error('firestore.rules escapes the session project');
+      }
+      const rulesStat = await fs.stat(canonicalRulesPath);
+      if (!rulesStat.isFile() || rulesStat.size > 256 * 1024) {
+        throw new Error('firestore.rules too large');
+      }
+      const content = await fs.readFile(canonicalRulesPath, 'utf-8');
       res.json({ rules: content });
     } catch {
       res.json({
@@ -4850,7 +4984,15 @@ service cloud.firestore {
     }
   }));
   app.get('/api/github/connection', toAsyncHandler(async (req, res) => {
-    try { res.json(await getGitHubConnection(resolvePairingId(req))); } catch (err: unknown) { res.status(500).json({ error: errMsg(err) }); }
+    try {
+      // R2P3-S22-L1: shared status bucket (live-verifies per hit).
+      const statusThrottle = githubStatusThrottleCheck(req);
+      if (!statusThrottle.allowed) {
+        res.setHeader('Retry-After', String(statusThrottle.retryAfterSeconds));
+        return res.status(429).json({ error: 'Too many GitHub status checks — please wait a minute and try again.' });
+      }
+      res.json(await getGitHubConnection(resolvePairingId(req)));
+    } catch (err: unknown) { res.status(500).json({ error: errMsg(err) }); }
   }));
   app.post('/api/github/disconnect', toAsyncHandler(async (req, res) => {
     try {
@@ -5224,6 +5366,13 @@ service cloud.firestore {
 
   // ---- One-click deploy ---------------------------------------------------
   app.get('/api/deploy/status', toAsyncHandler(async (req, res) => {
+    // R2P3-S22-L1: shared status bucket — deployStatus live-verifies
+    // the GitHub connection per hit.
+    const statusThrottle = githubStatusThrottleCheck(req);
+    if (!statusThrottle.allowed) {
+      res.setHeader('Retry-After', String(statusThrottle.retryAfterSeconds));
+      return res.status(429).json({ error: 'Too many GitHub status checks — please wait a minute and try again.' });
+    }
     const repo = queryStr(req.query.repo) || undefined;
     res.json(await deployStatus({ repo, pairingId: resolvePairingId(req) }));
   }));
@@ -6303,14 +6452,20 @@ service cloud.firestore {
   // Git Status
   app.post('/api/tools/git-status', execThrottleGuard, toAsyncHandler(async (req, res) => {
     try {
-      const { stdout: branch } = await execPromise('git branch --show-current || echo "main"', { cwd: process.cwd(), timeout: 60_000 });
-      const { stdout: status } = await execPromise('git status -s || echo ""', { cwd: process.cwd(), timeout: 60_000 });
+      // R2P3-S22-L5: explicit maxBuffer — Node's 1 MB default killed
+      // the child on a large status/diff and the route 500d before
+      // the owner-scoping filters could run.
+      const { stdout: branch } = await execPromise('git branch --show-current || echo "main"', { cwd: process.cwd(), timeout: 60_000, maxBuffer: 10 * 1024 * 1024 });
+      const { stdout: status } = await execPromise('git status -s || echo ""', { cwd: process.cwd(), timeout: 60_000, maxBuffer: 10 * 1024 * 1024 });
       // R3 S01 M-1: git status is repo-wide — filter to the caller's own
       // paths so a pairing never learns another pairing's session ids or
       // changed files (the legacy owner sees the full output).
       // Filter the RAW output: trimming first would corrupt the first
       // line's `XY ` porcelain prefix (see filterGitStatusForOwner).
-      const scoped = filterGitStatusForOwner(status, ownerKeyForPairing(resolvePairingId(req))).trim();
+      const scopedRaw = filterGitStatusForOwner(status, ownerKeyForPairing(resolvePairingId(req))).trim();
+      const scoped = scopedRaw.length > 200_000
+        ? `${scopedRaw.slice(0, 200_000)}\n… (truncated — status output too large to show whole)`
+        : scopedRaw;
       res.json({ branch: branch.trim(), status: scoped || 'Working directory clean.' });
     } catch (error: unknown) {
       res.status(500).json({ error: errMsg(error) });
@@ -6378,11 +6533,14 @@ service cloud.firestore {
   // Git Diff
   app.post('/api/tools/git-diff', execThrottleGuard, toAsyncHandler(async (req, res) => {
     try {
-      const { stdout } = await execPromise('git diff || echo ""', { cwd: process.cwd(), timeout: 60_000 });
+      const { stdout } = await execPromise('git diff || echo ""', { cwd: process.cwd(), timeout: 60_000, maxBuffer: 10 * 1024 * 1024 });
       // R3 S01 M-1: git diff is repo-wide — drop file sections that belong
       // to another pairing's session project (the legacy owner sees the
       // full diff).
-      const scoped = filterGitDiffForOwner(stdout, ownerKeyForPairing(resolvePairingId(req))).trim();
+      const scopedRaw = filterGitDiffForOwner(stdout, ownerKeyForPairing(resolvePairingId(req))).trim();
+      const scoped = scopedRaw.length > 200_000
+        ? `${scopedRaw.slice(0, 200_000)}\n… (truncated — diff too large to show whole)`
+        : scopedRaw;
       res.json({ diff: scoped || 'No uncommitted changes detected.' });
     } catch (error: unknown) {
       res.status(500).json({ error: errMsg(error) });
@@ -6662,6 +6820,7 @@ service cloud.firestore {
       path: string;
       type: 'directory' | 'file';
       children?: FileTreeNode[];
+      truncated?: boolean;
     }
     try {
       // S18-H5: the file tree must never expose another pairing's work
@@ -6673,9 +6832,29 @@ service cloud.firestore {
       // session's project tree instead; without one the listing is
       // refused rather than enumerating the site's source tree.
       const owner = ownerKeyForPairing(resolvePairingId(req));
-      const getFiles = async (dir: string): Promise<FileTreeNode[]> => {
+      // R2P3-S22-L3: entry + depth budgets — the walk used to recurse
+      // the whole tree (Promise.all over every entry) with no cap, so
+      // a huge imported tree made each call a full scan + giant JSON.
+      // Every entry visited counts (synchronously, before any await,
+      // so parallel branches cannot overshoot by more than their own
+      // already-counted directories); past the budget the walk stops
+      // and the response carries a truncated signal.
+      const MAX_LIST_ENTRIES = 5000;
+      const MAX_LIST_DEPTH = 32;
+      let listEntries = 0;
+      let listTruncated = false;
+      const getFiles = async (dir: string, depth = 0): Promise<FileTreeNode[]> => {
+        if (listEntries >= MAX_LIST_ENTRIES || depth > MAX_LIST_DEPTH) {
+          listTruncated = true;
+          return [];
+        }
         const entries = await fs.readdir(dir, { withFileTypes: true });
         const files = await Promise.all(entries.map(async (entry): Promise<FileTreeNode | null> => {
+          listEntries += 1;
+          if (listEntries > MAX_LIST_ENTRIES) {
+            listTruncated = true;
+            return null;
+          }
           const resPath = path.resolve(dir, entry.name);
           const relativePath = path.relative(process.cwd(), resPath);
           if (entry.name === 'node_modules' || entry.name === '.git' || entry.name === 'dist') return null;
@@ -6688,7 +6867,7 @@ service cloud.firestore {
             if (sessionId && !ownerMatches(getSessionOwner(sessionId) ?? 'legacy', owner)) return null;
           }
           if (entry.isDirectory()) {
-            return { name: entry.name, path: relativePath, type: 'directory', children: await getFiles(resPath) };
+            return { name: entry.name, path: relativePath, type: 'directory', children: await getFiles(resPath, depth + 1) };
           } else {
             return { name: entry.name, path: relativePath, type: 'file' };
           }
@@ -6713,10 +6892,23 @@ service cloud.firestore {
         } catch {
           return res.status(404).json({ error: 'Project not found.' });
         }
+        // R2P3-S22-L3: shared file-list bucket, after the gates.
+        const fileListThrottleResult = fileListThrottleCheck(req);
+        if (!fileListThrottleResult.allowed) {
+          res.setHeader('Retry-After', String(fileListThrottleResult.retryAfterSeconds));
+          return res.status(429).json({ error: 'Too many file listings — please wait a minute and try again.' });
+        }
         const children = await getFiles(treeProjectDir);
-        return res.json([{ name: safeTreeSessionId, path: `projects/${safeTreeSessionId}`, type: 'directory', children }]);
+        if (listTruncated) res.setHeader('X-File-List-Truncated', 'true');
+        return res.json([{ name: safeTreeSessionId, path: `projects/${safeTreeSessionId}`, type: 'directory', children, ...(listTruncated ? { truncated: true } : {}) }]);
+      }
+      const fileListThrottleResult = fileListThrottleCheck(req);
+      if (!fileListThrottleResult.allowed) {
+        res.setHeader('Retry-After', String(fileListThrottleResult.retryAfterSeconds));
+        return res.status(429).json({ error: 'Too many file listings — please wait a minute and try again.' });
       }
       const fileTree = await getFiles(process.cwd());
+      if (listTruncated) res.setHeader('X-File-List-Truncated', 'true');
       res.json(fileTree);
     } catch (error: unknown) {
       res.status(500).json({ error: errMsg(error) });

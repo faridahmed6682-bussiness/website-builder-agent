@@ -32,6 +32,15 @@ import { isArchiveExcludedBasename } from './secretDenyList.ts';
 export const MAX_VERSIONS_PER_PROJECT = 20;
 export const MAX_VERSIONS_GLOBAL = 500; // max version dirs across all projects
 export const MAX_VERSIONS_GLOBAL_BYTES = 500 * 1024 * 1024; // 500 MB across all projects
+// R2P3-S22-M3: per-snapshot budget, enforced DURING the walk/copy —
+// the global prune runs only after the copy and always keeps the
+// just-created version, so one huge project (20k files / several GB
+// of <=10 MB assets) was duplicated in full before any budget
+// applied. Over-budget snapshots are refused (createVersion returns
+// null, partial dest removed) instead of filling the disk.
+export const MAX_SNAPSHOT_FILES = 10_000;
+export const MAX_SNAPSHOT_ENTRIES = 20_000;
+export const MAX_SNAPSHOT_BYTES = MAX_VERSIONS_GLOBAL_BYTES;
 const MAX_FILE_BYTES = 10 * 1024 * 1024; // mirror memory.ts copy cap
 const META_FILENAME = '.nexus-version.json';
 
@@ -110,8 +119,34 @@ interface WalkedFile {
   size: number;
 }
 
+/** Mutable per-snapshot budget counters (R2P3-S22-M3). */
+interface SnapshotBudget {
+  entries: number;
+  files: number;
+  bytes: number;
+}
+
+class SnapshotBudgetError extends Error {}
+
+function chargeSnapshotEntry(budget: SnapshotBudget | undefined): void {
+  if (!budget) return;
+  budget.entries += 1;
+  if (budget.entries > MAX_SNAPSHOT_ENTRIES) {
+    throw new SnapshotBudgetError(`snapshot entry budget exceeded (${String(MAX_SNAPSHOT_ENTRIES)})`);
+  }
+}
+
+function chargeSnapshotFile(budget: SnapshotBudget | undefined, size: number): void {
+  if (!budget) return;
+  budget.files += 1;
+  budget.bytes += size;
+  if (budget.files > MAX_SNAPSHOT_FILES || budget.bytes > MAX_SNAPSHOT_BYTES) {
+    throw new SnapshotBudgetError('snapshot file/byte budget exceeded');
+  }
+}
+
 /** Recursive file walk of a directory (skips oversized files, same cap as memory.ts). */
-async function walkDir(dir: string, base: string): Promise<WalkedFile[]> {
+async function walkDir(dir: string, base: string, budget?: SnapshotBudget): Promise<WalkedFile[]> {
   const out: WalkedFile[] = [];
   let entries: import('fs').Dirent[];
   try {
@@ -120,37 +155,47 @@ async function walkDir(dir: string, base: string): Promise<WalkedFile[]> {
     return out;
   }
   for (const e of entries) {
+    // R2P3-S22-M3: budget errors must escape the per-file catch below.
+    chargeSnapshotEntry(budget);
     if (isSnapshotSkipped(e.name)) continue;
     const abs = path.join(dir, e.name);
     if (e.isDirectory()) {
-      out.push(...(await walkDir(abs, base)));
+      out.push(...(await walkDir(abs, base, budget)));
     } else if (e.isFile()) {
+      let st: import('fs').Stats;
       try {
-        const st = await fs.stat(abs);
-        if (st.size > MAX_FILE_BYTES) continue;
-        out.push({ rel: path.relative(base, abs), abs, size: st.size });
-      } catch { /* ignore */ }
+        st = await fs.stat(abs);
+      } catch { continue; /* ignore */ }
+      if (st.size > MAX_FILE_BYTES) continue;
+      chargeSnapshotFile(budget, st.size);
+      out.push({ rel: path.relative(base, abs), abs, size: st.size });
     }
   }
   return out;
 }
 
-async function copyDirRecursive(src: string, dest: string): Promise<{ files: number; sizeBytes: number }> {
+async function copyDirRecursive(src: string, dest: string, budget?: SnapshotBudget): Promise<{ files: number; sizeBytes: number }> {
   await fs.mkdir(dest, { recursive: true });
   let files = 0;
   let sizeBytes = 0;
   const entries = await fs.readdir(src, { withFileTypes: true });
   for (const e of entries) {
+    // R2P3-S22-M3: charge BEFORE copying each file, so a project that
+    // grew between the walk and the copy still cannot exceed the
+    // budget; the throw lands in createVersion's dest-cleanup catch.
+    // (Restore passes no budget — a snapshot was bounded at creation.)
+    chargeSnapshotEntry(budget);
     if (isSnapshotSkipped(e.name)) continue;
     const s = path.join(src, e.name);
     const d = path.join(dest, e.name);
     if (e.isDirectory()) {
-      const sub = await copyDirRecursive(s, d);
+      const sub = await copyDirRecursive(s, d, budget);
       files += sub.files;
       sizeBytes += sub.sizeBytes;
     } else if (e.isFile()) {
       const st = await fs.stat(s);
       if (st.size > MAX_FILE_BYTES) continue;
+      chargeSnapshotFile(budget, st.size);
       await fs.copyFile(s, d);
       files++;
       sizeBytes += st.size;
@@ -288,7 +333,10 @@ export async function createVersion(sessionId: string, labelText?: string): Prom
       return null; // no project dir yet — nothing to snapshot
     }
     if (!st.isDirectory()) return null;
-    const files = await walkDir(src, src);
+    // R2P3-S22-M3: budgeted walk first — an over-budget project is
+    // refused before fingerprinting or copying a single byte (the
+    // outer catch turns the budget error into the usual null).
+    const files = await walkDir(src, src, { entries: 0, files: 0, bytes: 0 });
     if (files.length === 0) return null;
     const fingerprint = await fingerprintOf(files);
     const existing = await listVersions(sessionId);
@@ -324,14 +372,14 @@ export async function createVersion(sessionId: string, labelText?: string): Prom
     // meta-less orphan dir no pruner ever removed.
     let meta: VersionMeta;
     try {
-      await copyDirRecursive(src, dest);
+      await copyDirRecursive(src, dest, { entries: 0, files: 0, bytes: 0 });
       // S22-L2: fingerprint the COPIED snapshot, not the pre-copy walk —
       // the old code fingerprinted the first walk and stored it with the
       // second walk's bytes, so a file changed in between got a stored
       // fingerprint describing content that is not in the snapshot. The
       // file count and byte total come from the same snapshot walk, so
       // the meta describes exactly what is on disk.
-      const snapshotFiles = await walkDir(dest, dest);
+      const snapshotFiles = await walkDir(dest, dest, { entries: 0, files: 0, bytes: 0 });
       const snapshotFingerprint = await fingerprintOf(snapshotFiles);
       meta = {
         id: versionId,
