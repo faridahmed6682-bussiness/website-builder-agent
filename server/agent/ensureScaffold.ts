@@ -63,6 +63,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { canonicalizePath, canonicalInside } from './pathSafety.ts';
 import { isRealNpmProject, npmProjectSignalExcludingPackageJson } from './npmProjectSignal.ts';
 
 export interface EnsureScaffoldResult {
@@ -72,6 +73,10 @@ export interface EnsureScaffoldResult {
   created: string[];
   /** Template files already present on disk (skipped, not overwritten). */
   skippedExisting: string[];
+  /** R2-P1-S13-L2: relative name of the corrupt package.json that was
+   * backed aside (e.g. `package.json.corrupt`) so the template could
+   * be written; absent when nothing was corrupt. */
+  corruptPackageJsonBackedUp?: string;
 }
 
 export interface EnsureScaffoldOptions {
@@ -126,8 +131,19 @@ async function pathExists(abs: string): Promise<boolean> {
  * the moment it is seen, regardless of the budget. */
 async function hasTsxFile(dir: string, budget = 200): Promise<boolean> {
   let dirsSeen = 0;
+  // R2-P1-S13-L5: Dirent isFile()/isDirectory() are both false for a
+  // symlink, so a symlinked .tsx file — or a whole symlinked src/
+  // directory — was silently ignored and the session misclassified as
+  // non-React. Symlinks are followed only when they canonicalize
+  // inside the session dir (a link escaping it is never traversed),
+  // and each canonical directory is walked once (a link loop would
+  // otherwise recurse until the budget is spent).
+  const seenDirs = new Set<string>();
   const walk = async (d: string): Promise<boolean> => {
     if (dirsSeen >= budget) return false;
+    const canon = canonicalizePath(d);
+    if (seenDirs.has(canon)) return false;
+    seenDirs.add(canon);
     dirsSeen++;
     let entries: import('fs').Dirent[];
     try {
@@ -136,6 +152,22 @@ async function hasTsxFile(dir: string, budget = 200): Promise<boolean> {
       return false;
     }
     for (const e of entries) {
+      const abs = path.join(d, e.name);
+      if (e.isSymbolicLink()) {
+        if (!canonicalInside(dir, abs)) continue;
+        let st: import('fs').Stats;
+        try {
+          st = await fs.stat(abs);
+        } catch {
+          continue; // broken link — nothing to count or traverse
+        }
+        if (st.isFile() && e.name.endsWith('.tsx')) return true;
+        if (st.isDirectory()) {
+          if (e.name === 'node_modules' || e.name === '.git' || e.name === 'dist') continue;
+          if (await walk(abs)) return true;
+        }
+        continue;
+      }
       if (e.isFile() && e.name.endsWith('.tsx')) return true;
       if (e.isDirectory()) {
         if (e.name === 'node_modules' || e.name === '.git' || e.name === 'dist') continue;
@@ -173,6 +205,28 @@ async function readJsonObject(abs: string): Promise<Record<string, unknown> | nu
   } catch {
     return null;
   }
+}
+
+/**
+ * R2-P1-S13-L2: a corrupt (unparseable / non-object) `package.json`
+ * used to read as "real, don't touch" — the creation loop then saw it
+ * exists and skipped it, so the session stayed unbuildable with no
+ * repair and no diagnostic. Back it aside as `package.json.corrupt`
+ * (first free `package.json.corrupt[.N]` name — never silently delete
+ * user content, including an earlier backup) so the scaffold can write
+ * a fresh one. Returns the backup's relative name, or null when the
+ * file is absent or parses fine.
+ */
+async function backAsideCorruptPackageJson(sessionDir: string): Promise<string | null> {
+  const pkgPath = path.join(sessionDir, 'package.json');
+  if (!(await pathExists(pkgPath))) return null;
+  if ((await readJsonObject(pkgPath)) !== null) return null;
+  let backup = path.join(sessionDir, 'package.json.corrupt');
+  for (let n = 1; await pathExists(backup); n++) {
+    backup = path.join(sessionDir, `package.json.corrupt.${String(n)}`);
+  }
+  await fs.rename(pkgPath, backup);
+  return path.basename(backup);
 }
 
 /**
@@ -453,13 +507,25 @@ export async function ensureScaffold(opts: EnsureScaffoldOptions): Promise<Ensur
   }
   const created: string[] = [];
   const skippedExisting: string[] = [];
+  // R2-P1-S13-L2: a package.json that exists but does not parse is
+  // corrupt, not real — back it aside now that the gates have passed
+  // and the template is actually about to be written (a corrupt file
+  // in a session that gets no template stays untouched, as before).
+  let corruptPackageJsonBackedUp: string | undefined;
+  if (existingPkg === null && (await pathExists(pkgPath))) {
+    corruptPackageJsonBackedUp = (await backAsideCorruptPackageJson(sessionDir)) ?? undefined;
+  }
   // The merge needs the template package.json parsed (name placeholder
   // resolved). Read it once; a failure throws and the callers are
   // fail-soft, same as a template read failure on the absent path.
+  // R2-P1-S13-L1: the merge branch used to splice the raw id into the
+  // template JSON — the same defect round-1 L4 fixed on the copy path
+  // one line away. Use the same quoted-placeholder replacement with a
+  // JSON.stringify replacer here.
   const templatePkg: Record<string, unknown> | null =
     isStub || isGrownStub
       ? (JSON.parse(
-          (await fs.readFile(path.join(templateDir, 'package.json'), 'utf-8')).replaceAll('__SESSION_ID__', sessionId),
+          (await fs.readFile(path.join(templateDir, 'package.json'), 'utf-8')).replaceAll('"__SESSION_ID__"', () => JSON.stringify(sessionId)),
         ) as Record<string, unknown>)
       : null;
   for (const rel of TEMPLATE_FILES) {
@@ -491,7 +557,12 @@ export async function ensureScaffold(opts: EnsureScaffoldOptions): Promise<Ensur
     await fs.writeFile(target, content, 'utf-8');
     created.push(rel);
   }
-  return { isReact: true, created, skippedExisting };
+  return {
+    isReact: true,
+    created,
+    skippedExisting,
+    ...(corruptPackageJsonBackedUp ? { corruptPackageJsonBackedUp } : {}),
+  };
 }
 
 /** Minimal `package.json` — the install-path fallback only, never the orchestrator path. */
@@ -531,13 +602,23 @@ export async function ensureScaffoldForInstall(
   sessionDir: string,
   sessionId: string,
 ): Promise<InstallScaffoldResult> {
-  if (await pathExists(path.join(sessionDir, 'package.json'))) return 'exists';
+  // R2-P1-S13-L2: 'exists' needs a PARSEABLE package.json, not merely
+  // a present one — a corrupt file used to anchor npm here and the
+  // install then failed with a parse error. A corrupt file falls
+  // through: ensureScaffold repairs it (backs it aside, writes the
+  // template) for a React session, and the minimal fallback below
+  // does the same back-aside for any other session.
+  if ((await readJsonObject(path.join(sessionDir, 'package.json'))) !== null) return 'exists';
   try {
     const res = await ensureScaffold({ sessionDir, sessionId });
     if (res.created.includes('package.json')) return 'template';
   } catch {
     /* template unreadable — fall through to the minimal fallback */
   }
+  // A corrupt package.json that ensureScaffold did not repair (a
+  // non-React session gets no template) still blocks npm: back it
+  // aside so the minimal fallback below can write a parseable anchor.
+  await backAsideCorruptPackageJson(sessionDir);
   await ensureMinimalPackageJson(sessionDir, sessionId);
   return 'minimal';
 }

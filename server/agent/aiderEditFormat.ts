@@ -87,6 +87,17 @@ export function parseAiderEdits(text: string, allowedFiles?: string[]): AiderEdi
   const allowed = allowedFiles ?? null;
   const out: AiderEdit[] = [];
   if (!text) return out;
+  // R2-P1-S13-M1: an extensionless root file (Dockerfile, Makefile,
+  // README) has neither '/' nor '.', so looksLikePath rejects it and
+  // the block is silently dropped before the tolerant resolver ever
+  // runs. A candidate line also counts as a path when it matches an
+  // allowed file (exact / case-insensitive / basename) — allow-list
+  // membership is checked before the shape heuristic.
+  const isPathLine = (line: string): boolean => {
+    if (SEARCH_MARK.test(line)) return false;
+    if (looksLikePath(line)) return true;
+    return allowed !== null && resolveAiderPath(line, allowed) !== null;
+  };
 
   // Fenced blocks: 3+ backticks, optional language tag, content, closing fence.
   const fenceRe = /`{3,}[^\n]*\n([\s\S]*?)`{3,}/g;
@@ -102,7 +113,7 @@ export function parseAiderEdits(text: string, allowedFiles?: string[]): AiderEdi
     let file = '';
     let cursor = 0;
     // diff-fenced: path is the first line inside the fence.
-    if (lines.length && looksLikePath(lines[0]) && !SEARCH_MARK.test(lines[0])) {
+    if (lines.length && isPathLine(lines[0])) {
       file = normFile(lines[0]);
       cursor = 1;
     } else {
@@ -110,7 +121,7 @@ export function parseAiderEdits(text: string, allowedFiles?: string[]): AiderEdi
       const before = text.slice(0, fenceStart).split('\n').reverse();
       for (const l of before) {
         if (l.trim() === '') continue;
-        if (looksLikePath(l)) file = normFile(l);
+        if (isPathLine(l)) file = normFile(l);
         break;
       }
       if (!file) continue;

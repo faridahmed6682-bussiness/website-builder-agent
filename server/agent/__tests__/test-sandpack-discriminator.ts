@@ -325,6 +325,82 @@ await check('L4: a string literal containing an import does NOT make a react-onl
   });
   assert.equal(await isRealNpmProject(dir), false);
 });
+await check('R2 L7: extractImportSpecifiers skips regex literals — a quote inside a regex does not blind the scan', () => {
+  assert.deepEqual(
+    extractImportSpecifiers(`const quoteRe = /['"]/;\nimport axios from 'axios';\n`),
+    ['axios'],
+  );
+  assert.deepEqual(
+    extractImportSpecifiers(`const x = /from 'phantom'/;\nimport React from 'react';\n`),
+    ['react'],
+  );
+  assert.deepEqual(
+    extractImportSpecifiers(`if (/^a+$/.test(s)) { void s; }\nimport { y } from 'lucide-react';\n`),
+    ['lucide-react'],
+  );
+  assert.deepEqual(
+    extractImportSpecifiers(`function f(s: string) { return /x/.test(s); }\nimport axios from 'axios';\n`),
+    ['axios'],
+  );
+  assert.deepEqual(
+    extractImportSpecifiers(`const re = /a\\/b/gi;\nimport axios from 'axios';\n`),
+    ['axios'],
+  );
+});
+await check('R2 L7: division is still division — a / after a value does not eat the imports below it', () => {
+  assert.deepEqual(
+    extractImportSpecifiers(`const half = 10 / 2;\nimport axios from 'axios';\n`),
+    ['axios'],
+  );
+  assert.deepEqual(
+    extractImportSpecifiers(`const ratio = total / count;\nimport axios from 'axios';\n`),
+    ['axios'],
+  );
+  assert.deepEqual(
+    extractImportSpecifiers(`const x = a++ / 2;\nimport axios from 'axios';\n`),
+    ['axios'],
+  );
+});
+await check('R2 L6: a beyond-react import reachable only through a symlinked dir IS seen', async () => {
+  const dir = await makeSession('disc-symlink-dir', {
+    'node_modules/.vendor/App.tsx': `import axios from 'axios';\nexport const client = axios;\n`,
+  });
+  await fsp.symlink(path.join(dir, 'node_modules', '.vendor'), path.join(dir, 'src'));
+  const sig = await npmProjectSignal(dir);
+  assert.equal(sig.isRealNpmProject, true);
+  assert.deepEqual(sig.beyondReactImports, ['axios']);
+});
+await check('R2 L6: a beyond-react import in a symlinked code file IS seen', async () => {
+  const dir = await makeSession('disc-symlink-file', {
+    'src/App.tsx': SANDPACK_FILES['src/App.tsx'],
+    'node_modules/.vendor/extra.ts': `import axios from 'axios';\nexport const client = axios;\n`,
+  });
+  await fsp.symlink(path.join(dir, 'node_modules', '.vendor', 'extra.ts'), path.join(dir, 'src', 'extra.ts'));
+  const sig = await npmProjectSignal(dir);
+  assert.equal(sig.isRealNpmProject, true);
+  assert.deepEqual(sig.beyondReactImports, ['axios']);
+});
+await check('R2 L6: a symlinked file escaping the session dir is NOT scanned', async () => {
+  const outside = path.join(tmp, 'outside-l6');
+  await fsp.mkdir(outside, { recursive: true });
+  await fsp.writeFile(path.join(outside, 'extra.ts'), `import axios from 'axios';\nexport const client = axios;\n`, 'utf-8');
+  const dir = await makeSession('disc-symlink-escape', {
+    'src/App.tsx': SANDPACK_FILES['src/App.tsx'],
+  });
+  await fsp.symlink(path.join(outside, 'extra.ts'), path.join(dir, 'src', 'extra.ts'));
+  assert.equal(await isRealNpmProject(dir), false);
+});
+await check('R2 L6: a symlinked directory loop terminates (no hang)', async () => {
+  const dir = await makeSession('disc-symlink-loop', {
+    'src/App.tsx': SANDPACK_FILES['src/App.tsx'],
+  });
+  await fsp.symlink(dir, path.join(dir, 'src', 'loop'));
+  const settled = await Promise.race([
+    npmProjectSignal(dir).then((s) => `done:${String(s.isRealNpmProject)}`),
+    new Promise<string>((resolve) => setTimeout(() => resolve('TIMEOUT-HANG'), 10000)),
+  ]);
+  assert.equal(settled, 'done:false');
+});
 
 // ---------------------------------------------------------------- B. Sandpack regression
 console.log('B — Sandpack regression (react imports only, no package.json):');

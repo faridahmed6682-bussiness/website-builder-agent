@@ -40,7 +40,7 @@ import {
   runAstGrepRewrite,
   runAstGrepSearch,
 } from '../preciseEdit.ts';
-import { ensureScaffold } from '../ensureScaffold.ts';
+import { ensureScaffold, ensureScaffoldForInstall, minimalPackageJson } from '../ensureScaffold.ts';
 import { StreamingZipWriter, ZIP_ENTRY_MAX_BYTES } from '../streamZip.ts';
 
 const execFilePromise = promisify(execFile);
@@ -324,6 +324,238 @@ await check('L1: rewrite with >100 matches lists every changed file', async () =
     assert.strictEqual(res.available, true);
     assert.strictEqual(res.applied, 150);
     assert.strictEqual(res.changedFiles.length, 150);
+  } finally {
+    await fs.rm(base, { recursive: true, force: true });
+  }
+});
+
+// --- R2-P1-S13 L1: the merge branch splices the id the same way --------
+await check('R2 L1: merge path with a hostile session id still yields a parseable package.json', async () => {
+  const base = await mkTmp();
+  try {
+    const hostile = 'we"ird\\id\n';
+    const dir = path.join(base, 'projects', 'l1-sess');
+    await fs.mkdir(dir, { recursive: true });
+    await fs.mkdir(path.join(dir, 'src'), { recursive: true });
+    // A pristine stub (name === session id) forces the GAP-B merge path.
+    await fs.writeFile(path.join(dir, 'package.json'), minimalPackageJson(hostile), 'utf-8');
+    await fs.writeFile(
+      path.join(dir, 'src', 'extra.ts'),
+      "import { ShoppingCart } from 'lucide-react';\nexport const cart = ShoppingCart;\n",
+    );
+    const res = await ensureScaffold({
+      sessionDir: dir,
+      sessionId: hostile,
+      planText: 'ARCHITECTURE: React + TypeScript app with Vite.',
+    });
+    assert.strictEqual(res.isReact, true);
+    assert.ok(res.created.includes('package.json'), 'stub package.json must be merged, not skipped');
+    const pkg = JSON.parse(await fs.readFile(path.join(dir, 'package.json'), 'utf-8')) as Record<string, unknown>;
+    assert.strictEqual(pkg.name, hostile);
+    assert.ok((pkg.scripts as Record<string, string>).build, 'template build script must be merged in');
+  } finally {
+    await fs.rm(base, { recursive: true, force: true });
+  }
+});
+
+// --- R2-P1-S13 L2: a corrupt package.json is repaired, never skipped ------
+await check('R2 L2: ensureScaffold backs a corrupt package.json aside and writes the template', async () => {
+  const base = await mkTmp();
+  try {
+    const corrupt = '{ "name": "l2-sess", "dependencies": ';
+    const dir = path.join(base, 'projects', 'l2-sess');
+    await fs.mkdir(dir, { recursive: true });
+    await fs.mkdir(path.join(dir, 'src'), { recursive: true });
+    await fs.writeFile(path.join(dir, 'package.json'), corrupt, 'utf-8');
+    await fs.writeFile(
+      path.join(dir, 'src', 'extra.ts'),
+      "import { ShoppingCart } from 'lucide-react';\nexport const cart = ShoppingCart;\n",
+    );
+    const res = await ensureScaffold({
+      sessionDir: dir,
+      sessionId: 'l2-sess',
+      planText: 'ARCHITECTURE: React + TypeScript app with Vite.',
+    });
+    assert.strictEqual(res.isReact, true);
+    assert.ok(res.created.includes('package.json'), 'template package.json must be written over the corrupt one');
+    assert.strictEqual(res.corruptPackageJsonBackedUp, 'package.json.corrupt');
+    assert.strictEqual(
+      await fs.readFile(path.join(dir, 'package.json.corrupt'), 'utf-8'),
+      corrupt,
+      'the corrupt bytes must survive aside, never deleted',
+    );
+    const pkg = JSON.parse(await fs.readFile(path.join(dir, 'package.json'), 'utf-8')) as Record<string, unknown>;
+    assert.strictEqual(pkg.name, 'l2-sess');
+  } finally {
+    await fs.rm(base, { recursive: true, force: true });
+  }
+});
+
+await check('R2 L2: an existing package.json.corrupt is never overwritten — the next backup takes .corrupt.1', async () => {
+  const base = await mkTmp();
+  try {
+    const corrupt = '{ "name": "l2-num", "dependencies": ';
+    const dir = path.join(base, 'projects', 'l2-num');
+    await fs.mkdir(dir, { recursive: true });
+    await fs.mkdir(path.join(dir, 'src'), { recursive: true });
+    await fs.writeFile(path.join(dir, 'package.json.corrupt'), 'earlier corrupt bytes', 'utf-8');
+    await fs.writeFile(path.join(dir, 'package.json'), corrupt, 'utf-8');
+    await fs.writeFile(
+      path.join(dir, 'src', 'extra.ts'),
+      "import { ShoppingCart } from 'lucide-react';\nexport const cart = ShoppingCart;\n",
+    );
+    const res = await ensureScaffold({
+      sessionDir: dir,
+      sessionId: 'l2-num',
+      planText: 'ARCHITECTURE: React + TypeScript app with Vite.',
+    });
+    assert.strictEqual(res.corruptPackageJsonBackedUp, 'package.json.corrupt.1');
+    assert.strictEqual(await fs.readFile(path.join(dir, 'package.json.corrupt'), 'utf-8'), 'earlier corrupt bytes');
+    assert.strictEqual(await fs.readFile(path.join(dir, 'package.json.corrupt.1'), 'utf-8'), corrupt);
+    const pkg = JSON.parse(await fs.readFile(path.join(dir, 'package.json'), 'utf-8')) as Record<string, unknown>;
+    assert.strictEqual(pkg.name, 'l2-num');
+  } finally {
+    await fs.rm(base, { recursive: true, force: true });
+  }
+});
+
+await check('R2 L2: ensureScaffoldForInstall backs a corrupt package.json aside and writes minimal for a non-React session', async () => {
+  const base = await mkTmp();
+  try {
+    const dir = path.join(base, 'projects', 'l2-install');
+    await fs.mkdir(dir, { recursive: true });
+    await fs.writeFile(path.join(dir, 'package.json'), '{ not json', 'utf-8');
+    const res = await ensureScaffoldForInstall(dir, 'l2-install');
+    assert.strictEqual(res, 'minimal');
+    assert.strictEqual(await fs.readFile(path.join(dir, 'package.json.corrupt'), 'utf-8'), '{ not json');
+    const pkg = JSON.parse(await fs.readFile(path.join(dir, 'package.json'), 'utf-8')) as Record<string, unknown>;
+    assert.strictEqual(pkg.name, 'l2-install');
+    assert.deepEqual(pkg.dependencies, {});
+  } finally {
+    await fs.rm(base, { recursive: true, force: true });
+  }
+});
+
+await check('R2 L2: ensureScaffoldForInstall still returns exists for a parseable stub (no back-aside)', async () => {
+  const base = await mkTmp();
+  try {
+    const dir = path.join(base, 'projects', 'l2-exists');
+    await fs.mkdir(dir, { recursive: true });
+    await fs.writeFile(path.join(dir, 'package.json'), minimalPackageJson('l2-exists'), 'utf-8');
+    assert.strictEqual(await ensureScaffoldForInstall(dir, 'l2-exists'), 'exists');
+    assert.strictEqual(await fs.readFile(path.join(dir, 'package.json'), 'utf-8'), minimalPackageJson('l2-exists'));
+    let backupExists = true;
+    try {
+      await fs.stat(path.join(dir, 'package.json.corrupt'));
+    } catch {
+      backupExists = false;
+    }
+    assert.strictEqual(backupExists, false, 'a parseable stub must not gain a .corrupt backup');
+  } finally {
+    await fs.rm(base, { recursive: true, force: true });
+  }
+});
+
+// --- R2-P1-S13 L5: symlinked .tsx files / directories count as React -----
+await check('R2 L5: a symlinked src/ dir pointing inside the session counts as React', async () => {
+  const base = await mkTmp();
+  try {
+    const dir = path.join(base, 'projects', 'l5-sess');
+    // The real .tsx lives where the walk never looks on its own
+    // (node_modules is skipped by name) — it is reachable ONLY
+    // through the symlinked src/ dir.
+    await fs.mkdir(path.join(dir, 'node_modules', '.vendor'), { recursive: true });
+    await fs.writeFile(
+      path.join(dir, 'node_modules', '.vendor', 'App.tsx'),
+      "import { ShoppingCart } from 'lucide-react';\nexport default function App() { return <div/>; }\n",
+    );
+    await fs.symlink(path.join(dir, 'node_modules', '.vendor'), path.join(dir, 'src'));
+    // No React signal in the plan text — the disk walk must find it.
+    const res = await ensureScaffold({ sessionDir: dir, sessionId: 'l5-sess', planText: 'Build a shop site.' });
+    assert.strictEqual(res.isReact, true, 'the symlinked src/ dir must yield the React signal');
+    assert.ok(res.created.includes('package.json'), 'the session must then get the template bundle');
+  } finally {
+    await fs.rm(base, { recursive: true, force: true });
+  }
+});
+
+await check('R2 L5: a symlinked .tsx file pointing inside the session counts as React', async () => {
+  const base = await mkTmp();
+  try {
+    const dir = path.join(base, 'projects', 'l5-file');
+    await fs.mkdir(path.join(dir, 'node_modules', '.vendor'), { recursive: true });
+    await fs.writeFile(
+      path.join(dir, 'node_modules', '.vendor', 'Real.tsx'),
+      "import { ShoppingCart } from 'lucide-react';\nexport default function App() { return <div/>; }\n",
+    );
+    await fs.symlink(path.join(dir, 'node_modules', '.vendor', 'Real.tsx'), path.join(dir, 'link.tsx'));
+    const res = await ensureScaffold({ sessionDir: dir, sessionId: 'l5-file', planText: 'Build a shop site.' });
+    assert.strictEqual(res.isReact, true, 'the symlinked .tsx file must yield the React signal');
+    assert.ok(res.created.includes('package.json'));
+  } finally {
+    await fs.rm(base, { recursive: true, force: true });
+  }
+});
+
+await check('R2 L5: a symlinked .tsx file escaping the session dir does NOT count as React', async () => {
+  const base = await mkTmp();
+  try {
+    const outside = path.join(base, 'outside');
+    await fs.mkdir(outside, { recursive: true });
+    await fs.writeFile(
+      path.join(outside, 'App.tsx'),
+      "import { ShoppingCart } from 'lucide-react';\nexport default function App() { return <div/>; }\n",
+    );
+    const dir = path.join(base, 'projects', 'l5-escape');
+    await fs.mkdir(dir, { recursive: true });
+    await fs.symlink(path.join(outside, 'App.tsx'), path.join(dir, 'link.tsx'));
+    const res = await ensureScaffold({ sessionDir: dir, sessionId: 'l5-escape', planText: 'Build a shop site.' });
+    assert.strictEqual(res.isReact, false, 'an escaping symlink must not yield the React signal');
+    assert.deepEqual(res.created, []);
+  } finally {
+    await fs.rm(base, { recursive: true, force: true });
+  }
+});
+
+// --- R2-P1-S13 L3: the 4 GiB guard degrades instead of throwing -----------
+await check('R2 L3: addFile degrades the 4 GiB ZIP32 refusal to skipped-archive-full instead of throwing', async () => {
+  const base = await mkTmp();
+  try {
+    const out = new PassThrough();
+    out.on('data', () => {});
+    const zip = new StreamingZipWriter(out);
+    const small = path.join(base, 'small.txt');
+    await fs.writeFile(small, 'hello');
+    // The 4 GiB guard is unreachable at test scale without 4 GiB of
+    // archive — probe it by moving the writer's offset to just under
+    // the limit, so the real addBuffer refusal fires on a small file.
+    const writer = zip as unknown as { offset: number };
+    writer.offset = 0xffffffff - 10;
+    assert.strictEqual(await zip.addFile('small.txt', small), 'skipped-archive-full');
+    writer.offset = 0;
+    await zip.finish();
+    out.end();
+  } finally {
+    await fs.rm(base, { recursive: true, force: true });
+  }
+});
+
+// --- R2-P1-S13 L4: the lstat→read window is re-validated ------------------
+await check('R2 L4: addFile skips a symlinked file (its target never lands in the archive) and still adds a regular file', async () => {
+  const base = await mkTmp();
+  try {
+    const out = new PassThrough();
+    out.on('data', () => {});
+    const zip = new StreamingZipWriter(out);
+    const secret = path.join(base, 'secret.txt');
+    await fs.writeFile(secret, 'top-secret-bytes');
+    await fs.symlink(secret, path.join(base, 'notes.txt'));
+    assert.strictEqual(await zip.addFile('notes.txt', path.join(base, 'notes.txt')), 'skipped-missing');
+    const plain = path.join(base, 'plain.txt');
+    await fs.writeFile(plain, 'plain-content');
+    assert.strictEqual(await zip.addFile('plain.txt', plain), 'added');
+    await zip.finish();
+    out.end();
   } finally {
     await fs.rm(base, { recursive: true, force: true });
   }

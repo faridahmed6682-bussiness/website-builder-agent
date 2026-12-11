@@ -223,12 +223,15 @@ export class StreamingZipWriter {
    * memory; missing/non-file paths are skipped the same way. Past the
    * entry-count cap the file is reported as 'skipped-too-many' — the
    * caller lists it in `_skipped-large-files.txt` like an oversized file.
+   * R2-P1-S13-L3: past the 4 GiB ZIP32 archive cap the file is reported
+   * as 'skipped-archive-full' the same way, instead of the guard's
+   * throw escaping mid-stream and leaving a truncated ZIP.
    * R1 L3: lstat, not stat — a symlink inside a project used to be
    * followed and its target zipped under the innocent name (a
    * `notes.txt -> ../../data/router-keys.json` link would have leaked
    * the key store). Symlinks are skipped like missing files; the
    * download walkers also skip them before calling here. */
-  async addFile(name: string, filePath: string): Promise<'added' | 'skipped-too-large' | 'skipped-missing' | 'skipped-too-many'> {
+  async addFile(name: string, filePath: string): Promise<'added' | 'skipped-too-large' | 'skipped-missing' | 'skipped-too-many' | 'skipped-archive-full'> {
     // Reserve the final slot for the caller's `_skipped-large-files.txt`
     // entry, so the list of what was left out can always be added.
     if (this.central.length >= ZIP_MAX_ENTRIES - 1) return 'skipped-too-many';
@@ -245,11 +248,26 @@ export class StreamingZipWriter {
     // throws) between the two calls. Both degrade to the documented
     // status return instead of throwing out of a mid-stream backup
     // and leaving the client a truncated, corrupt partial ZIP.
+    // R2-P1-S13-L4: the read itself goes through an opened handle
+    // whose fstat must still be the SAME regular file the lstat
+    // checked (dev/ino) — a symlink swapped in between the lstat and
+    // the read would be followed by a plain readFile, leaking its
+    // target into the archive under the innocent name. A swapped-in
+    // file (different dev/ino, or no longer a regular file) is
+    // skipped like a missing one; a symlink to the very same file
+    // has the same dev/ino and its identical content is harmless.
     let data: Buffer;
+    let handle: import('fs/promises').FileHandle | null = null;
     try {
-      data = await fs.readFile(filePath);
+      handle = await fs.open(filePath, 'r');
+      const fst = await handle.stat();
+      if (!fst.isFile() || fst.dev !== st.dev || fst.ino !== st.ino) return 'skipped-missing';
+      if (fst.size > ZIP_ENTRY_MAX_BYTES) return 'skipped-too-large';
+      data = await handle.readFile();
     } catch {
       return 'skipped-missing';
+    } finally {
+      if (handle) await handle.close().catch(() => undefined);
     }
     if (data.length > ZIP_ENTRY_MAX_BYTES) return 'skipped-too-large';
     try {
@@ -258,6 +276,10 @@ export class StreamingZipWriter {
       // The entry-count cap can be hit between this method's own
       // check and the add (a concurrent add during the read above).
       if (err instanceof Error && err.message.includes('entry cap')) return 'skipped-too-many';
+      // R2-P1-S13-L3: the 4 GiB ZIP32 refusal degrades the same way —
+      // the archive finishes valid and the file is listed as skipped
+      // by the caller, instead of dying mid-stream with a truncated ZIP.
+      if (err instanceof Error && err.message.includes('4 GiB ZIP32 limit')) return 'skipped-archive-full';
       throw err;
     }
     return 'added';

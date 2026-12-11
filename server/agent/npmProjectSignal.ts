@@ -62,7 +62,8 @@
  * (apiOrchestrator.ts:3870) detects 'react' from App.tsx presence —
  * the same non-discriminating signal.
  *
- * Import graph: this module imports ONLY node builtins, so both
+ * Import graph: this module imports ONLY node builtins (plus
+ * pathSafety.ts, which is itself builtins-only), so both
  * geminiService.ts and ensureScaffold.ts can import it without a
  * cycle (ensureScaffold.ts currently imports nothing from
  * geminiService.ts; geminiService.ts already imports projectTypeCheck.ts
@@ -73,6 +74,7 @@
  */
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { canonicalizePath, canonicalInside } from './pathSafety.ts';
 
 /** Packages the in-browser Sandpack runtime resolves itself — see header. */
 export const SANDPACK_IMPLICIT_PACKAGES = new Set(['react', 'react-dom']);
@@ -122,6 +124,9 @@ export interface NpmProjectSignal {
  * are skipped as non-code, and a specifier is only captured when it
  * directly follows `from` / `import` / `require` in code position
  * (a `.import` / `.require` property access is not a keyword use).
+ * Regex literals are skipped the same way (R2-P1-S13-L7): a quote
+ * inside a regex (e.g. `/['"]/`) used to open a phantom string that
+ * swallowed the imports below it.
  * Known limitation, accepted deliberately: a template literal is
  * skipped opaquely, so a dynamic-import call whose literal sits
  * inside a `${ ... }` interpolation is not seen — such a specifier is
@@ -177,6 +182,63 @@ export function extractImportSpecifiers(code: string): string[] {
     i = j;
     return null;
   };
+  // R2-P1-S13-L7: regex literals. A `/` starts a regex (not division)
+  // when the previous significant token cannot end an expression — an
+  // operator, opener, separator, or a keyword that expects an
+  // expression (return, typeof, case, …). After an identifier, number,
+  // string, `)`, `]` or a postfix `++`/`--` it is division. Without
+  // this, the first quote inside a regex (e.g. `/['"]/`) was read as
+  // the start of a string and swallowed every real import below it —
+  // and a regex shaped like `/from 'pkg'/` captured a phantom
+  // specifier. The conservative choice for `)`/`]` (a regex after an
+  // if-condition is missed) keeps a division from ever being eaten
+  // as a regex.
+  const REGEX_PREFIX_KEYWORDS = new Set([
+    'return', 'typeof', 'instanceof', 'in', 'of', 'new', 'delete',
+    'void', 'throw', 'case', 'do', 'else', 'yield', 'await',
+  ]);
+  // Last significant token before the current position: the last
+  // identifier word, or the last punctuation char ('STR' after a
+  // string literal, 'RE' after a regex literal, '++'/'--' after a
+  // postfix increment/decrement). Whitespace and comments never
+  // update it — they are transparent between tokens.
+  let prevWord = '';
+  let prevPunct = '';
+  const regexAllowed = (): boolean => {
+    if (prevWord !== '') return REGEX_PREFIX_KEYWORDS.has(prevWord);
+    if (prevPunct === '') return true;
+    if (prevPunct === 'STR' || prevPunct === 'RE' || prevPunct === '++' || prevPunct === '--') return false;
+    return !/[A-Za-z0-9_$)\].]/.test(prevPunct);
+  };
+  // Skip a regex literal starting at i (code[i] === '/'): to the
+  // closing unescaped `/` outside a character class (a `/` inside
+  // `[...]` is literal), then its flags. Bails at a newline /
+  // end-of-head for an unterminated literal.
+  const skipRegex = (): void => {
+    let j = i + 1;
+    let inClass = false;
+    while (j < n) {
+      const c = code[j] as string;
+      if (c === '\\') {
+        j += 2;
+        continue;
+      }
+      if (c === '\n') {
+        i = j;
+        return;
+      }
+      if (c === '[') inClass = true;
+      else if (c === ']') inClass = false;
+      else if (c === '/' && !inClass) {
+        j++;
+        while (j < n && /[A-Za-z]/.test(code[j] as string)) j++;
+        i = j;
+        return;
+      }
+      j++;
+    }
+    i = j;
+  };
   while (i < n) {
     const ch = code[i] as string;
     if (/\s/.test(ch)) {
@@ -195,6 +257,14 @@ export function extractImportSpecifiers(code: string): string[] {
     }
     if (ch === "'" || ch === '"' || ch === '`') {
       readString();
+      prevWord = '';
+      prevPunct = 'STR';
+      continue;
+    }
+    if (ch === '/' && regexAllowed()) {
+      skipRegex();
+      prevWord = '';
+      prevPunct = 'RE';
       continue;
     }
     if (/[A-Za-z_$]/.test(ch)) {
@@ -203,6 +273,8 @@ export function extractImportSpecifiers(code: string): string[] {
       const word = code.slice(i, j);
       const prev = i > 0 ? (code[i - 1] as string) : '';
       i = j;
+      prevWord = word;
+      prevPunct = '';
       if (prev === '.') continue; // `obj.import` / `obj.require` — not a keyword use
       if (word !== 'from' && word !== 'import' && word !== 'require') continue;
       skipWsAndComments();
@@ -215,9 +287,14 @@ export function extractImportSpecifiers(code: string): string[] {
       if (q === "'" || q === '"') {
         const spec = readString();
         if (spec !== null) specs.push(spec);
+        prevWord = '';
+        prevPunct = 'STR';
       }
       continue;
     }
+    if ((ch === '+' || ch === '-') && prevPunct === ch) prevPunct = ch + ch; // postfix ++/-- ends an expression
+    else prevPunct = ch;
+    prevWord = '';
     i++;
   }
   return specs;
@@ -309,11 +386,22 @@ async function pathExists(abs: string): Promise<boolean> {
   }
 }
 
-/** Bounded recursive walk for code files (skips node_modules/.git/dist). */
+/** Bounded recursive walk for code files (skips node_modules/.git/dist).
+ * R2-P1-S13-L6: Dirent type checks are both false for a symlink, so a
+ * symlinked code file — or a whole symlinked directory — was never
+ * scanned and a beyond-react import hiding behind it was missed.
+ * Symlinks are followed only when they canonicalize inside the session
+ * dir, and each canonical directory is walked once (a link loop would
+ * otherwise recurse forever: the file cap alone cannot stop a loop
+ * through directories that hold no code files). */
 async function listCodeFiles(dir: string, budget = MAX_SCAN_FILES): Promise<string[]> {
   const out: string[] = [];
+  const seenDirs = new Set<string>();
   const walk = async (d: string): Promise<void> => {
     if (out.length >= budget) return;
+    const canon = canonicalizePath(d);
+    if (seenDirs.has(canon)) return;
+    seenDirs.add(canon);
     let entries: import('fs').Dirent[];
     try {
       entries = await fs.readdir(d, { withFileTypes: true });
@@ -323,6 +411,22 @@ async function listCodeFiles(dir: string, budget = MAX_SCAN_FILES): Promise<stri
     for (const e of entries) {
       if (out.length >= budget) return;
       const abs = path.join(d, e.name);
+      if (e.isSymbolicLink()) {
+        if (!canonicalInside(dir, abs)) continue;
+        let st: import('fs').Stats;
+        try {
+          st = await fs.stat(abs);
+        } catch {
+          continue; // broken link — nothing to scan or traverse
+        }
+        if (st.isDirectory()) {
+          if (SKIP_DIRS.has(e.name)) continue;
+          await walk(abs);
+        } else if (st.isFile() && CODE_EXTENSIONS.has(path.extname(e.name))) {
+          out.push(abs);
+        }
+        continue;
+      }
       if (e.isDirectory()) {
         if (SKIP_DIRS.has(e.name)) continue;
         await walk(abs);

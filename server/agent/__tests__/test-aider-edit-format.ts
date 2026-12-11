@@ -135,6 +135,75 @@ check('no allow-list returns every parsed edit', () => {
   assert.strictEqual(edits.length, 2);
 });
 
+// --- R2-P1-S13-M1: extensionless root files -------------------------------
+// A bare name (Dockerfile / Makefile / README) has neither '/' nor '.',
+// so looksLikePath rejected it and the block was silently dropped
+// before the tolerant resolver ever ran. A candidate line that matches
+// an allowed file now counts as a path in both fence shapes.
+check('M1: diff-fenced edit to extensionless Dockerfile parses when it is in the allow-list', () => {
+  const text = [
+    '```dockerfile',
+    'Dockerfile',
+    '<<<<<<< SEARCH',
+    'FROM node:20',
+    '=======',
+    'FROM node:22',
+    '>>>>>>> REPLACE',
+    '```',
+  ].join('\n');
+  const edits = parseAiderEdits(text, ['Dockerfile', 'src/App.tsx']);
+  assert.strictEqual(edits.length, 1);
+  assert.deepStrictEqual(edits[0], { file: 'Dockerfile', search: 'FROM node:20', replace: 'FROM node:22' });
+});
+
+check('M1: diff-shape edit to extensionless Makefile parses when it is in the allow-list', () => {
+  const text = [
+    'Fix the build target:',
+    '',
+    'Makefile',
+    '```make',
+    '<<<<<<< SEARCH',
+    'build:',
+    '=======',
+    'build: clean',
+    '>>>>>>> REPLACE',
+    '```',
+  ].join('\n');
+  const edits = parseAiderEdits(text, ['Makefile']);
+  assert.strictEqual(edits.length, 1);
+  assert.strictEqual(edits[0].file, 'Makefile');
+});
+
+check('M1: extensionless README matches case-insensitively through the resolver', () => {
+  const text = [
+    '```md',
+    'readme',
+    '<<<<<<< SEARCH',
+    '# Old',
+    '=======',
+    '# New',
+    '>>>>>>> REPLACE',
+    '```',
+  ].join('\n');
+  const edits = parseAiderEdits(text, ['README']);
+  assert.strictEqual(edits.length, 1);
+  assert.strictEqual(edits[0].file, 'README');
+});
+
+check('M1: an extensionless name NOT in the allow-list is still dropped, never misassigned', () => {
+  const text = [
+    '```dockerfile',
+    'Dockerfile',
+    '<<<<<<< SEARCH',
+    'FROM node:20',
+    '=======',
+    'FROM node:22',
+    '>>>>>>> REPLACE',
+    '```',
+  ].join('\n');
+  assert.strictEqual(parseAiderEdits(text, ['src/App.tsx']).length, 0);
+});
+
 // --- malformed blocks are skipped, never half-applied ------------------------
 check('block missing the REPLACE marker is skipped', () => {
   const text = [
