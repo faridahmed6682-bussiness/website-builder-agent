@@ -162,6 +162,25 @@ await check('M1: build/fix detector fires on launch/quality phrases', async () =
   }
 });
 
+await check('R2-P3-S15-M1: every gated trigger phrase preloads its skill within the production limit of 3', () => {
+  // Opening the gate is not preloading: apiOrchestrator preloads only
+  // matchSkillsForPrompt(message, 3, { isBuildOrFix })'s top 3. A
+  // multi-word trigger that exactly matches the phrase must outscore
+  // skills matching one generic word of it ('production', 'quality',
+  // 'integration') plus that word as a name part — 9 of 47 gated
+  // phrases ('ship to production', 'quality bar', 'integration
+  // branch', ...) were crowded out of the top 3 by that scoring.
+  for (const name of BUILD_FIX_ONLY_SKILLS) {
+    const skill = getSkillByName(name);
+    assert.ok(skill, `gated skill missing: ${name}`);
+    for (const phrase of [...skill.triggers, name]) {
+      const top = matchSkillsForPrompt(phrase, 3, { isBuildOrFix: true }).map((s) => s.name);
+      assert.ok(top.includes(name),
+        `"${phrase}" must preload ${name} in top 3, got [${top.join(', ')}]`);
+    }
+  }
+});
+
 await check('L1: matchesWordBoundary is case-insensitive on the text', () => {
   assert.ok(matchesWordBoundary('Add OG:Image tags', 'og:'),
     'mixed-case text must match a lowercased needle');
@@ -224,17 +243,32 @@ await check('R2-P2-S15-L2: bare "look into" no longer pre-loads pocock-research'
     '"look into this error" must not pre-load the background-worker procedure');
 });
 
-await check('R2-P2-S15-L1: no pocock SKILL.md carries disable-model-invocation (view_file path)', async () => {
+await check('R2-P2-S15-L1 + R2-P3-S15-L1: no SKILL.md anywhere carries disable-model-invocation (view_file path)', async () => {
   // The pre-loaded stubs direct the model to read the full text with
   // view_file, which returns the raw file — frontmatter stripping
   // only happens on the read_skill path. The vendored files must not
-  // carry the line at all (Nexus has no such concept).
-  const pocockRoot = path.resolve('server/agent/skills/pocock');
-  for (const entry of await fs.readdir(pocockRoot, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue;
-    const text = await fs.readFile(path.join(pocockRoot, entry.name, 'SKILL.md'), 'utf-8');
+  // carry the line at all (Nexus has no such concept). R2-P3-S15-L1:
+  // the invariant is tree-wide (stubs in every category direct the
+  // model to view_file), so walk ALL of server/agent/skills/, not
+  // just pocock/ — a future import in any category carrying the
+  // upstream line must fail here. Count pinned to the 629 pointers
+  // above so the walk cannot silently cover fewer files.
+  const skillsRoot = path.resolve('server/agent/skills');
+  const skillFiles: string[] = [];
+  const walk = async (dir: string): Promise<void> => {
+    for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
+      const abs = path.join(dir, entry.name);
+      if (entry.isDirectory()) await walk(abs);
+      else if (entry.name === 'SKILL.md') skillFiles.push(abs);
+    }
+  };
+  await walk(skillsRoot);
+  assert.strictEqual(skillFiles.length, 629,
+    `expected exactly 629 SKILL.md files under server/agent/skills, got ${String(skillFiles.length)}`);
+  for (const abs of skillFiles) {
+    const text = await fs.readFile(abs, 'utf-8');
     assert.ok(!text.includes('disable-model-invocation'),
-      `pocock/${entry.name}/SKILL.md must not carry disable-model-invocation`);
+      `${path.relative(process.cwd(), abs)} must not carry disable-model-invocation`);
   }
 });
 

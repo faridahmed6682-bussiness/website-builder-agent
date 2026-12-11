@@ -8189,7 +8189,20 @@ export function matchSkillsForPrompt(
     let score = 0;
     for (const trigger of skill.triggers) {
       const t = trigger.toLowerCase().trim();
-      if (t && matchesWordBoundary(text, t)) score += t.length >= 6 ? 2 : 1;
+      if (t && matchesWordBoundary(text, t)) {
+        // R2-P3-S15-M1: score match specificity, not just presence.
+        // A multi-word trigger matching the exact phrase ('ship to
+        // production', 'quality bar', 'integration branch') is a far
+        // stronger signal than a single generic word of that phrase
+        // ('production', 'quality', 'integration') — yet both earned
+        // +2, and generic skills then added +1 for the same word as
+        // a name part, crowding the phrase's own skill out of the
+        // top-3 preload (9 of 47 gated trigger phrases). Each extra
+        // word in the matched trigger adds +2, so an exact phrase
+        // outscores any single-word trigger + name-part combination.
+        const words = t.split(/\s+/).length;
+        score += (t.length >= 6 ? 2 : 1) + 2 * (words - 1);
+      }
     }
     const name = skill.name.toLowerCase();
     if (matchesWordBoundary(text, name)) score += 3;
