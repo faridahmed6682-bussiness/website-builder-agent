@@ -146,7 +146,7 @@ check('N1: App passes liveCallActive as sessionSwitchDisabled', () => {
 
 check('N1: SidebarDrawer disables session switching while live', () => {
   assertPresent(DRAWER, 'sessionSwitchDisabled?: boolean;', 'SidebarDrawer props');
-  assertPresent(DRAWER, 'disabled={sessionSwitchDisabled}', 'SidebarDrawer New Chat button');
+  assertPresent(DRAWER, 'disabled={sessionSwitchDisabled || actionBusyId !== null}', 'SidebarDrawer New Chat button');
   assertPresent(DRAWER, 'if (isCloudOnly || sessionSwitchDisabled || actionBusyId) return;', 'SidebarDrawer session row guard');
   assertPresent(DRAWER, "title={sessionSwitchDisabled ? 'End the live call to switch chats' : undefined}", 'SidebarDrawer disabled title');
 });

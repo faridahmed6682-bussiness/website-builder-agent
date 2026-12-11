@@ -82,8 +82,11 @@ await check('R2 M1: a re-paired owner pairing sees legacy + own usage, not a for
 
   const legacy = await usage.agentUsageSummary('legacy');
   const legacyIds = legacy.turns.map((t) => t.sessionId);
-  assert.deepStrictEqual(legacyIds, ['session-legacy'], 'legacy caller must see only the legacy turn');
-  assert.strictEqual(legacy.totalTokens, 100, `legacy total must be 100, got ${String(legacy.totalTokens)}`);
+  // R2-P3-S16-M1: the owner pool is symmetric — the owner pairing's
+  // claim is recorded into the shared legacy pool, so the legacy
+  // caller sees the owner turn too (never the foreign turn).
+  assert.deepStrictEqual([...legacyIds].sort(), ['session-legacy', 'session-owner'], 'legacy caller must see the legacy + owner-pool turns');
+  assert.strictEqual(legacy.totalTokens, 300, `legacy total must be 100 + 200, got ${String(legacy.totalTokens)}`);
 
   const all = await usage.agentUsageSummary();
   assert.strictEqual(all.turnCount, 3, `unfiltered summary must hold all 3 turns, got ${String(all.turnCount)}`);
