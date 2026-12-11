@@ -134,39 +134,65 @@ async function doLoadJobs(): Promise<void> {
     for (const row of parsed) {
       if (
         typeof row !== 'object' || row === null || Array.isArray(row)
-        || typeof (row as Job).id !== 'string' || !(row as Job).id
+        || typeof (row as Job).id !== 'string' || !(row as Job).id.trim()
         || typeof (row as Job).status !== 'string'
         || !['queued', 'working', 'done', 'failed'].includes((row as Job).status)
         // R2-P2-S17-L3: a row without a string prompt/sessionId used
         // to load unchecked — the pump ran the runner with undefined
         // prompt/session and the Dashboard rendered an object prompt
         // as a React child. Such rows are dropped (preserved below).
-        || typeof (row as Job).prompt !== 'string' || !(row as Job).prompt
-        || typeof (row as Job).sessionId !== 'string' || !(row as Job).sessionId
+        // R2-P3-S17-L4: whitespace-only prompt/sessionId passed the
+        // truthiness check and queued/ran as-is, and an oversized disk
+        // prompt bypassed createJob's cap (returned verbatim by
+        // GET /api/jobs). Trim-and-require, and drop (never silently
+        // truncate — R2-P2-S17-L7) a prompt over the create cap.
+        || typeof (row as Job).prompt !== 'string' || !(row as Job).prompt.trim()
+        || (row as Job).prompt.trim().length > MAX_JOB_PROMPT_CHARS
+        || typeof (row as Job).sessionId !== 'string' || !(row as Job).sessionId.trim()
+        || (row as Job).sessionId.trim().length > 200
+        || (row as Job).id.trim().length > 200
         // Duplicate ids: getJob/cancelJob can only ever reach the
         // first, so later duplicates are dropped, not shadowed.
-        || seenIds.has((row as Job).id)
+        || seenIds.has((row as Job).id.trim())
       ) {
         droppedRows.push(row);
         continue;
       }
       const job = row as Job;
+      job.id = job.id.trim();
+      job.prompt = job.prompt.trim();
+      job.sessionId = job.sessionId.trim();
       seenIds.add(job.id);
       if (typeof job.createdAt !== 'number' || !Number.isFinite(job.createdAt)) job.createdAt = 0;
       // R2-P2-S17-L3: repair the remaining fields to renderable /
       // runnable types instead of trusting disk JSON.
-      if (typeof job.pairingId !== 'string') job.pairingId = null;
-      if (typeof job.googleSub !== 'string') job.googleSub = null;
+      // R2-P3-S17-L4: an empty/whitespace pairingId/googleSub survived
+      // the typeof repair — ownerMatches('', caller) never matches, so
+      // the job was invisible and uncancellable while the pump still
+      // ran it. Map blank (or absurdly long) owner fields to null
+      // (legacy/owner), the same as a missing field.
+      job.pairingId = typeof job.pairingId === 'string' && job.pairingId.trim() && job.pairingId.trim().length <= 200
+        ? job.pairingId.trim()
+        : null;
+      job.googleSub = typeof job.googleSub === 'string' && job.googleSub.trim() && job.googleSub.trim().length <= 200
+        ? job.googleSub.trim()
+        : null;
       for (const k of ['startedAt', 'finishedAt'] as const) {
         if (typeof job[k] !== 'number' || !Number.isFinite(job[k])) delete job[k];
       }
       for (const k of ['summary', 'previewUrl', 'error', 'note'] as const) {
         if (typeof job[k] !== 'string') delete job[k];
+        // R2-P3-S17-L4: bound disk text fields — GET /api/jobs returns
+        // them verbatim, so a multi-MB summary ballooned every poll.
+        else if ((job[k] as string).length > 8000) job[k] = (job[k] as string).slice(0, 8000);
       }
       if (typeof job.cancelRequested !== 'boolean') delete job.cancelRequested;
       if (job.filesChanged !== undefined) {
+        // R2-P3-S17-L4: cap count + entry length (same payload reason).
         job.filesChanged = Array.isArray(job.filesChanged)
-          ? job.filesChanged.filter((f): f is string => typeof f === 'string')
+          ? job.filesChanged
+            .filter((f): f is string => typeof f === 'string' && f.length <= 512)
+            .slice(0, 500)
           : undefined;
       }
       if (job.tokenUsage !== undefined) {
@@ -197,12 +223,20 @@ async function doLoadJobs(): Promise<void> {
     // oversized forever). Live jobs keep priority in file order, then
     // the newest finished rows fill the rest; the excess is preserved
     // with the other dropped rows.
+    // R2-P3-S17-L3: NEVER drop a live row at load — with more than
+    // MAX_JOBS live rows (hand-grown/legacy file) the old
+    // [...live, ...finished].slice(0, MAX_JOBS) silently evicted the
+    // excess queued work, contradicting the queue's refuse-never-
+    // evict rule. Only finished rows are capped (to whatever room the
+    // live set leaves); an oversized live set drains through the pump
+    // while createJob refuses new work until it is back under the cap.
     if (validJobs.length > MAX_JOBS) {
       const live = validJobs.filter((j) => j.status === 'queued' || j.status === 'working');
       const finished = validJobs
         .filter((j) => j.status === 'done' || j.status === 'failed')
         .sort((a, b) => b.createdAt - a.createdAt);
-      const keep = new Set<Job>([...live, ...finished].slice(0, MAX_JOBS));
+      const finishedRoom = Math.max(0, MAX_JOBS - live.length);
+      const keep = new Set<Job>([...live, ...finished.slice(0, finishedRoom)]);
       for (const j of validJobs) if (!keep.has(j)) droppedRows.push(j);
       const keptInOrder = validJobs.filter((j) => keep.has(j));
       validJobs.length = 0;
@@ -222,7 +256,16 @@ async function doLoadJobs(): Promise<void> {
     // pairing's work. It fails instead, like a cancelled job.
     let changed = false;
     for (const j of jobs) {
-      if (j.status === 'working') {
+      // R2-P3-S17-L3: a loaded QUEUED row with cancelRequested (hand-
+      // edited, or a cancel that persisted the flag without the status
+      // flip) was neither failed here nor checked in pump(), so it ran
+      // despite the recorded cancel. Fail it like a working one.
+      if (j.status === 'queued' && j.cancelRequested) {
+        j.status = 'failed';
+        j.error = 'Cancelled by the user.';
+        j.finishedAt = Date.now();
+        changed = true;
+      } else if (j.status === 'working') {
         if (j.cancelRequested) {
           j.status = 'failed';
           j.error = 'Cancelled by the user.';
@@ -332,12 +375,16 @@ export async function createJob(prompt: string, sessionId: string, pairingId?: s
   if (trimmedPrompt.length > MAX_JOB_PROMPT_CHARS) {
     throw new Error(jobPromptTooLongMessage(trimmedPrompt.length));
   }
+  // R2-P3-S17-L4: blank owner fields stamp as null (legacy), never ''
+  // — an '' pairingId job is invisible/uncancellable yet still runs.
+  const cleanOwner = (v: string | null | undefined): string | null =>
+    typeof v === 'string' && v.trim() ? v.trim() : null;
   const job: Job = {
     id: `job_${crypto.randomUUID().replace(/-/g, '')}`,
     prompt: trimmedPrompt,
-    sessionId: sessionId || newSessionId(),
-    pairingId: pairingId ?? null,
-    googleSub: googleSub ?? null,
+    sessionId: (sessionId || '').trim() || newSessionId(),
+    pairingId: cleanOwner(pairingId),
+    googleSub: cleanOwner(googleSub),
     status: 'queued',
     createdAt: Date.now(),
   };
@@ -356,7 +403,7 @@ export async function createJob(prompt: string, sessionId: string, pairingId?: s
     throw new Error(JOB_QUEUE_FULL_MESSAGE);
   }
   // R2-P2-S17-L6: per-pairing live quota (see constant above).
-  const pairingKey = pairingId ?? 'legacy';
+  const pairingKey = job.pairingId ?? 'legacy';
   const pairingLive = jobs.filter(
     (j) => (j.pairingId ?? 'legacy') === pairingKey && (j.status === 'queued' || j.status === 'working'),
   ).length;
@@ -489,6 +536,15 @@ async function pump(): Promise<void> {
     while (jobs.some((j) => j.status === 'queued')) {
       const job = jobs.find((j) => j.status === 'queued');
       if (!job) break;
+      // R2-P3-S17-L3 defence in depth: never start a queued job whose
+      // cancel was recorded (load also fails these rows).
+      if (job.cancelRequested) {
+        job.status = 'failed';
+        job.error = 'Cancelled by the user.';
+        job.finishedAt = Date.now();
+        await saveJobs().catch((e: unknown) => { console.error('[jobs] Failed to persist job state:', e); });
+        continue;
+      }
       // R2-P1-S07-H1: never start a queued job whose pairing was
       // revoked after it was queued (revoke between queue and pump,
       // or a restart that re-queued before the revoke landed). The
