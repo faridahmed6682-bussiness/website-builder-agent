@@ -361,7 +361,7 @@ await check('client: artifact file-read carries the explorer flag', () => {
 
 await check('client: artifact file-write carries the explorer flag', () => {
   assert.ok(
-    coderViewText.includes('sessionId: currentSessionId || undefined, explorer: true })'),
+    coderViewText.includes('sessionId: saveSessionId || undefined, explorer: true })'),
     'artifact panel file-write (Step 12 edit/save) must send explorer: true',
   );
 });

@@ -7,7 +7,7 @@
 // tested (Identity Toolkit probe) before it is stored. After that single
 // connect, every project gets Firebase in one click (SDK + Auth + Firestore
 // wired into the built app). Free Spark plan, no card needed.
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { Flame, X, Loader2, AlertCircle, LogOut, CloudUpload } from 'lucide-react';
 import { useModalKeyboard } from '../lib/useModalKeyboard';
@@ -41,13 +41,16 @@ export const FirebaseConnectButton: React.FC = () => {
   // R2 S05 M-B: Escape-to-close + focus into the dialog on open + focus
   // return on close (fallback: the More button, when the trigger is
   // hidden inside the closed phone menu at close time).
-  const { dialogRef, triggerRef } = useModalKeyboard(open, () => { setOpen(false); }, { fallbackFocusSelector: '[aria-label="More actions"]' });
+  // R2-P2-S25-L9: closing clears the pasted config (incl. its API key).
+  const closeDialog = (): void => { setOpen(false); setText(''); };
+  const { dialogRef, triggerRef } = useModalKeyboard(open, closeDialog, { fallbackFocusSelector: '[aria-label="More actions"]' });
 
   const refresh = async () => {
     try {
       const r = await fetch('/api/firebase/connection');
-      const data: unknown = await r.json();
-      if (isRecord(data)) {
+      const data: unknown = await parseJsonSafe(r);
+      // R2-P2-S25-L9: error/non-JSON bodies never overwrite state.
+      if (r.ok && isRecord(data) && typeof data.connected === 'boolean') {
         setConn({
           connected: data.connected === true,
           projectId: typeof data.projectId === 'string' ? data.projectId : undefined,
@@ -108,9 +111,15 @@ export const FirebaseConnectButton: React.FC = () => {
       // M2 (slice 26): never claim success the server did not confirm —
       // a non-OK reply (500/403) or wake-up page leaves the token/config
       // stored server-side, so stay connected and say why.
+      const data: unknown = await parseJsonSafe(res);
       if (!res.ok) {
-        const data: unknown = await parseJsonSafe(res);
         setError(errorField(data) || `Failed to disconnect (HTTP ${String(res.status)})`);
+        return;
+      }
+      // R2-P2-S25-M3: 2xx wake-up HTML never reached the server — the
+      // config is still stored, so stay connected and say so.
+      if (!isRecord(data)) {
+        setError(SERVER_WAKING_MESSAGE);
         return;
       }
       setConn({ connected: false });
@@ -151,7 +160,7 @@ export const FirebaseConnectButton: React.FC = () => {
     <>
       <button
         ref={triggerRef}
-        onClick={() => { setOpen(true); setError(conn?.error ?? null); }}
+        onClick={() => { setOpen(true); setError(conn?.error ?? null); void refresh(); }}
         className={`flex items-center gap-1.5 px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-white rounded-xl text-xs font-semibold transition-all border ${
           conn?.error ? 'border-rose-500/60' : 'border-slate-700'
         }`}
@@ -164,11 +173,11 @@ export const FirebaseConnectButton: React.FC = () => {
           handler hides the dropdown subtree) and scrollable on short
           viewports. */}
       {open && createPortal(
-        <div className="fixed inset-0 z-[110] flex items-center justify-center bg-black/70 p-4 overflow-y-auto" onClick={() => { setOpen(false); }}>
+        <div className="fixed inset-0 z-[110] flex items-center justify-center bg-black/70 p-4 overflow-y-auto" onClick={closeDialog}>
           <div ref={dialogRef} role="dialog" aria-modal="true" tabIndex={-1} className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-md p-5 max-h-[90vh] overflow-y-auto my-auto" onClick={(e) => { e.stopPropagation(); }}>
             <div className="flex items-center justify-between mb-3">
               <h3 className="text-white font-bold flex items-center gap-2"><Flame className="w-5 h-5 text-amber-400" /> Connect Firebase</h3>
-              <button data-modal-autofocus onClick={() => { setOpen(false); }} className="p-1.5 text-slate-400 hover:text-white" aria-label="Close Firebase connect dialog"><X className="w-5 h-5" /></button>
+              <button data-modal-autofocus onClick={closeDialog} className="p-1.5 text-slate-400 hover:text-white" aria-label="Close Firebase connect dialog"><X className="w-5 h-5" /></button>
             </div>
             <p className="text-xs text-slate-400 mb-3 leading-relaxed">
               Paste your Firebase web config (Project settings → Your apps → Web app → firebaseConfig) or the whole google-services.json. It is validated + tested, then stored encrypted on the server. The API key is never shown or logged.
@@ -196,6 +205,10 @@ export const FirebaseConnectButton: React.FC = () => {
 };
 
 export const AddFirebaseButton: React.FC<{ sessionId?: string | null }> = ({ sessionId }) => {
+  // R2-P2-S25-M9: completions for a session the user has left must not
+  // paint their result onto the new session.
+  const sessionIdRef = useRef(sessionId);
+  useEffect(() => { sessionIdRef.current = sessionId; }, [sessionId]);
   const [state, setState] = useState<'idle' | 'working' | 'done' | 'error'>('idle');
   const [msg, setMsg] = useState('');
   const [hosting, setHosting] = useState<'idle' | 'working' | 'done' | 'setup-needed' | 'error'>('idle');
@@ -214,6 +227,10 @@ export const AddFirebaseButton: React.FC<{ sessionId?: string | null }> = ({ ses
       setHostingMsg('');
       return;
     }
+    // R2-P2-S25-M9: reset hosting in EVERY branch — the previous
+    // session's hosting state must not leak into this one.
+    setHosting('idle');
+    setHostingMsg('');
     try {
       if (localStorage.getItem(`nexus-firebase-added-${sessionId}`) === '1') {
         setState('done');
@@ -221,15 +238,15 @@ export const AddFirebaseButton: React.FC<{ sessionId?: string | null }> = ({ ses
       } else {
         setState('idle');
         setMsg('');
-        setHosting('idle');
-        setHostingMsg('');
       }
     } catch {
-      /* storage unavailable — fall back to mount-local state */
+      setState('idle');
+      setMsg('');
     }
   }, [sessionId]);
 
   const add = async () => {
+    const forSession = sessionId;
     setState('working');
     setMsg('');
     try {
@@ -244,23 +261,26 @@ export const AddFirebaseButton: React.FC<{ sessionId?: string | null }> = ({ ses
       // SyntaxError at the user.
       if (data === null) throw new Error(SERVER_WAKING_MESSAGE);
       if (!res.ok) throw new Error(errorField(data) || 'Failed to add Firebase');
+      if (sessionIdRef.current !== forSession) return;
       const files = isRecord(data) && Array.isArray(data.files) ? (data.files as string[]) : [];
       const needsInstall = isRecord(data) ? data.needsInstall : undefined;
       setState('done');
       setMsg(`Firebase wired into this project (${files.join(', ')}).${needsInstall ? ' Run npm install in the project to install the Firebase SDK.' : ''}`);
       // Persist so the hosting button survives a reload (see above).
-      if (sessionId) {
-        try { localStorage.setItem(`nexus-firebase-added-${sessionId}`, '1'); } catch {
+      if (forSession) {
+        try { localStorage.setItem(`nexus-firebase-added-${forSession}`, '1'); } catch {
           /* storage unavailable — the hosting button just won't survive a reload */
         }
       }
     } catch (e: unknown) {
+      if (sessionIdRef.current !== forSession) return;
       setState('error');
       setMsg(e instanceof Error ? e.message : '');
     }
   };
 
   const deployHosting = async () => {
+    const forSession = sessionId;
     setHosting('working');
     setHostingMsg('');
     try {
@@ -270,6 +290,7 @@ export const AddFirebaseButton: React.FC<{ sessionId?: string | null }> = ({ ses
         body: JSON.stringify({ sessionId: sessionId || undefined }),
       });
       const data: unknown = await parseJsonSafe(res);
+      if (sessionIdRef.current !== forSession) return;
       // M8 (slice 26): same wake-up-page guard as `connect` above.
       if (data === null) {
         setHosting('error');
@@ -287,6 +308,7 @@ export const AddFirebaseButton: React.FC<{ sessionId?: string | null }> = ({ ses
       const liveUrl = isRecord(data) && typeof data.liveUrl === 'string' ? data.liveUrl : undefined;
       setHostingMsg(liveUrl ? `Live on Firebase Hosting: ${liveUrl}` : 'Deployed to Firebase Hosting.');
     } catch (e: unknown) {
+      if (sessionIdRef.current !== forSession) return;
       setHosting('error');
       setHostingMsg(e instanceof Error ? e.message : '');
     }

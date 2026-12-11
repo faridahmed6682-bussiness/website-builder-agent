@@ -45,14 +45,14 @@ function errorField(data: unknown, fallback: string): string {
 function toGitHubUser(value: unknown): GitHubUser | null {
   if (!isRecord(value)) return null;
   const userField = value.user;
-  if (typeof userField === 'string') {
+  if (typeof userField === 'string' && userField.trim()) {
     return {
       login: userField,
       name: asString(value.name) ?? null,
       avatar_url: asString(value.avatar),
     };
   }
-  if (isRecord(userField) && typeof userField.login === 'string') {
+  if (isRecord(userField) && typeof userField.login === 'string' && userField.login.trim()) {
     return {
       login: userField.login,
       name: asString(userField.name) ?? null,
@@ -70,19 +70,37 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({ isOpen, onClos
   const [isLoading, setIsLoading] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [isError, setIsError] = useState(false);
+  const [avatarBroken, setAvatarBroken] = useState(false);
+  // R2-P2-S25-L10: closing clears the PAT draft + commit message.
+  const handleClose = (): void => {
+    setToken('');
+    setCommitMessage('feat: update project via Nexus AI');
+    onClose();
+  };
 
   useEffect(() => {
-    if (isOpen) {
+    if (!isOpen) return;
+    let cancelled = false;
+    {
       // R2-P1-S25-L5: clear the previous session's user / repo / status
       // on open — a failed status fetch must not leave the old
       // "Authenticated @login" chip on screen as if current.
       setUser(null);
       setRepo('');
+      setToken('');
+      setCommitMessage('feat: update project via Nexus AI');
+      setAvatarBroken(false);
       setStatusMessage(null);
       setIsError(false);
       fetch('/api/github/status')
-        .then((res): Promise<unknown> => res.json())
-        .then(data => {
+        .then(async (res) => ({ res, data: await parseJsonSafe(res) }))
+        .then(({ res, data }) => {
+          if (cancelled) return;
+          if (!res.ok || data === null) {
+            setIsError(true);
+            setStatusMessage(data === null ? SERVER_WAKING_MESSAGE : 'Could not check GitHub status — try again or reconnect.');
+            return;
+          }
           if (isRecord(data) && data.configured === true) {
             const githubUser = toGitHubUser(data);
             if (githubUser !== null) setUser(githubUser);
@@ -90,10 +108,12 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({ isOpen, onClos
           }
         })
         .catch(() => {
+          if (cancelled) return;
           setIsError(true);
           setStatusMessage('Could not check GitHub status — the previous sign-in may no longer be valid. Try again or reconnect.');
         });
     }
+    return () => { cancelled = true; };
   }, [isOpen]);
 
   // R2 S05 M-B: Escape-to-close + focus into the dialog on open + focus
@@ -104,7 +124,7 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({ isOpen, onClos
   // in the same commit — so on close focus returns to the header
   // Settings button that started the chain, not to <body>.
   // R3 S05 F4: backdrop-click close, like the four header modals.
-  const { dialogRef } = useModalKeyboard(isOpen, onClose, {
+  const { dialogRef } = useModalKeyboard(isOpen, handleClose, {
     fallbackFocusSelector: '[aria-label="Settings (সেটিংস: এপিআই সিক্রেটস ও গিটহাব)"]',
   });
 
@@ -192,7 +212,7 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({ isOpen, onClos
   };
 
   return (
-    <div className="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm animate-fade-in overflow-y-auto" onClick={onClose}>
+    <div className="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm animate-fade-in overflow-y-auto" onClick={handleClose}>
       <div ref={dialogRef} role="dialog" aria-modal="true" tabIndex={-1} onClick={(e) => { e.stopPropagation(); }} className="w-full max-w-lg bg-[#0b1329] border border-slate-800 rounded-2xl shadow-2xl overflow-y-auto max-h-[90vh] my-auto flex flex-col">
         {/* Header */}
         <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
@@ -208,7 +228,7 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({ isOpen, onClos
           </div>
           <button 
             data-modal-autofocus
-            onClick={onClose}
+            onClick={handleClose}
             className="w-8 h-8 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 flex items-center justify-center transition-colors"
             aria-label="Close GitHub sync"
           >
@@ -220,7 +240,9 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({ isOpen, onClos
         <div className="p-5 space-y-4 text-xs">
           {user ? (
             <div className="p-3 bg-slate-900 border border-slate-800 rounded-xl flex items-center gap-3">
-              <img src={user.avatar_url} alt={user.login} className="w-10 h-10 rounded-full border border-slate-700" />
+              {user.avatar_url && !avatarBroken
+                ? <img src={user.avatar_url} alt={user.login} onError={() => { setAvatarBroken(true); }} className="w-10 h-10 rounded-full border border-slate-700" />
+                : <span className="w-10 h-10 rounded-full border border-slate-700 bg-slate-800 flex items-center justify-center font-bold text-white">{user.login.slice(0, 1).toUpperCase()}</span>}
               <div className="flex-1">
                 <div className="font-bold text-white flex items-center gap-1.5">
                   <span>{user.name || user.login}</span>
@@ -286,7 +308,7 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({ isOpen, onClos
 
           <div className="pt-2 flex justify-end gap-2">
             <button
-              onClick={onClose}
+              onClick={handleClose}
               className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl font-medium"
             >
               Close

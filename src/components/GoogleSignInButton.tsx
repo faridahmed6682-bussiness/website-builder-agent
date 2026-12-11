@@ -17,7 +17,7 @@
 // the error). No admin panel is built here — the label is the only
 // role-based UI in this change.
 
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { LogOut, Loader2 } from 'lucide-react';
 import type { GoogleAuthState } from '../lib/useGoogleAuth';
 
@@ -46,6 +46,11 @@ export const GoogleSignInButton: React.FC<GoogleSignInButtonProps> = ({ auth, va
   const { user, signingIn, configured, error, signIn, signOut } = auth;
   const [signingOut, setSigningOut] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
+  const [avatarBroken, setAvatarBroken] = useState(false);
+  // R2-P2-S25-L21: stale sign-out error/avatar must not follow a
+  // user/sign-out change.
+  const userKey = user ? (user.email || user.name || 'user') : null;
+  useEffect(() => { setLocalError(null); setAvatarBroken(false); }, [userKey]);
 
   const handleSignOut = async () => {
     setSigningOut(true);
@@ -68,8 +73,8 @@ export const GoogleSignInButton: React.FC<GoogleSignInButtonProps> = ({ auth, va
     if (variant === 'inline') {
       return (
         <div className="flex items-center gap-2 min-w-0">
-          {user.picture ? (
-            <img src={user.picture} alt="" className="w-6 h-6 rounded-full flex-shrink-0" />
+          {user.picture && !avatarBroken ? (
+            <img src={user.picture} alt="" onError={() => { setAvatarBroken(true); }} className="w-6 h-6 rounded-full flex-shrink-0" />
           ) : (
             <span className="w-6 h-6 rounded-full bg-indigo-600 text-white text-[10px] font-bold flex items-center justify-center flex-shrink-0" aria-hidden="true">
               {(displayName.charAt(0) || 'G').toUpperCase()}
@@ -97,8 +102,8 @@ export const GoogleSignInButton: React.FC<GoogleSignInButtonProps> = ({ auth, va
     return (
       <div className="px-3 pt-3">
         <div className="flex items-center gap-2.5 p-2 rounded-xl bg-slate-800/60 border border-slate-800 min-w-0">
-          {user.picture ? (
-            <img src={user.picture} alt="" className="w-8 h-8 rounded-full flex-shrink-0" />
+          {user.picture && !avatarBroken ? (
+            <img src={user.picture} alt="" onError={() => { setAvatarBroken(true); }} className="w-8 h-8 rounded-full flex-shrink-0" />
           ) : (
             <span className="w-8 h-8 rounded-full bg-indigo-600 text-white text-xs font-bold flex items-center justify-center flex-shrink-0" aria-hidden="true">
               {(displayName.charAt(0) || 'G').toUpperCase()}

@@ -850,9 +850,9 @@ check('R4 N2: four unpadded text controls get py-1 (>= 24px)', () => {
   assert.ok(allJobsPx >= 24, 'text-xs + py-1 "All jobs" must clear the floor');
   // Dashboard queued-job Cancel: no own text size — it inherits
   // text-xs from the job card; py-1 of its own. 16 + 8 = 24.
-  const cardClass = classOf(dashboardSrc, /className="(bg-slate-800 border border-slate-700 hover:border-slate-500 cursor-pointer rounded-xl px-3 py-2\.5 text-xs)"/, 'Dashboard job card');
+  const cardClass = classOf(dashboardSrc, /className="(bg-slate-800 border border-slate-700 hover:border-slate-500 rounded-xl px-3 py-2\.5 text-xs)"/, 'Dashboard job card');
   const cancelClass = classOf(dashboardSrc, /className="(text-slate-400 hover:text-rose-400 mt-1 block py-1)"/, 'Dashboard job Cancel');
-  const cardIdx = dashboardSrc.indexOf('bg-slate-800 border border-slate-700 hover:border-slate-500 cursor-pointer rounded-xl px-3 py-2.5 text-xs');
+  const cardIdx = dashboardSrc.indexOf('bg-slate-800 border border-slate-700 hover:border-slate-500 rounded-xl px-3 py-2.5 text-xs');
   const cancelIdx = dashboardSrc.indexOf('text-slate-400 hover:text-rose-400 mt-1 block py-1');
   assert.ok(cardIdx > 0 && cancelIdx > cardIdx, 'job Cancel must sit inside the text-xs job card (it inherits the size)');
   const cancelPx = fontLineHeightPx(cardClass, 'Dashboard job card') + pyTotalPx(cancelClass, 'Dashboard job Cancel');

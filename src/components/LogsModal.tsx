@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { 
   X, 
   ScrollText, 
@@ -8,7 +8,7 @@ import {
   AlertTriangle 
 } from 'lucide-react';
 import { useModalKeyboard } from '../lib/useModalKeyboard';
-import { parseJsonSafe } from './SecretsModal';
+import { parseJsonSafe, SERVER_WAKING_MESSAGE } from './SecretsModal';
 
 interface LogsModalProps {
   isOpen: boolean;
@@ -93,9 +93,13 @@ export const LogsModal: React.FC<LogsModalProps> = ({ isOpen, onClose, onOpenSec
   // C-LOW-18: fetch failure message — shown instead of "No logs recorded
   // for this filter" when the fetch itself failed.
   const [fetchError, setFetchError] = useState<string | null>(null);
-  const [filter, setFilter] = useState<'all' | 'error' | 'warn' | 'info'>('all');
+  const [filter, setFilter] = useState<'all' | 'error' | 'warn' | 'info' | 'success'>('all');
+  // R2-P2-S25-L12: serialize fetch/clear so they cannot resurrect logs.
+  const busyRef = useRef(false);
 
   const fetchLogs = async () => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setIsLoading(true);
     try {
       const res = await fetch('/api/system-logs');
@@ -114,13 +118,23 @@ export const LogsModal: React.FC<LogsModalProps> = ({ isOpen, onClose, onOpenSec
       const message = err instanceof Error ? err.message : undefined;
       setFetchError(message || 'Could not load logs — check the server and retry.');
     } finally {
+      busyRef.current = false;
       setIsLoading(false);
     }
   };
 
   const clearLogs = async () => {
+    if (busyRef.current) return;
+    if (!window.confirm('Clear all system logs? This cannot be undone.')) return;
+    busyRef.current = true;
     try {
       const res = await fetch('/api/system-logs', { method: 'DELETE' });
+      const data: unknown = await parseJsonSafe(res);
+      // R2-P2-S25-L12: 200 wake-up HTML is not a confirmed clear.
+      if (res.ok && data === null) {
+        setFetchError(SERVER_WAKING_MESSAGE);
+        return;
+      }
       // M3 (slice 26): only wipe the list when the server confirms the
       // delete — the same rule fetchLogs already follows. On HTTP
       // 403/500 the old code showed an empty list as if the logs were
@@ -134,6 +148,8 @@ export const LogsModal: React.FC<LogsModalProps> = ({ isOpen, onClose, onOpenSec
     } catch (err) {
       console.warn("Failed to clear logs:", err);
       setFetchError('Could not clear logs — check the server and retry.');
+    } finally {
+      busyRef.current = false;
     }
   };
 
@@ -217,7 +233,7 @@ export const LogsModal: React.FC<LogsModalProps> = ({ isOpen, onClose, onOpenSec
         {/* Filters */}
         <div className="px-5 py-2.5 border-b border-slate-800/80 flex items-center justify-between gap-2 text-xs bg-slate-900/50">
           <div className="flex gap-1.5">
-            {(['all', 'error', 'warn', 'info'] as const).map(f => (
+            {(['all', 'error', 'warn', 'info', 'success'] as const).map(f => (
               <button
                 key={f}
                 onClick={() => { setFilter(f); }}
@@ -244,20 +260,21 @@ export const LogsModal: React.FC<LogsModalProps> = ({ isOpen, onClose, onOpenSec
 
         {/* Log Entries */}
         <div className="p-4 overflow-y-auto space-y-2 flex-1 font-mono text-[11px]">
-          {fetchError ? (
-            <div className="p-4 text-center">
-              <p className="text-rose-300 font-sans text-xs flex items-center justify-center gap-1.5">
-                <AlertTriangle className="w-3.5 h-3.5" /> {fetchError}
+          {fetchError && (
+            <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 flex flex-wrap items-center gap-2">
+              <p className="flex-1 min-w-[180px] text-rose-300 font-sans text-xs flex items-center gap-1.5">
+                <AlertTriangle className="w-3.5 h-3.5 flex-shrink-0" /> {fetchError}
               </p>
               <button
                 onClick={() => void fetchLogs()}
                 disabled={isLoading}
-                className="mt-3 px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg font-sans text-xs cursor-pointer disabled:opacity-50"
+                className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg font-sans text-xs cursor-pointer disabled:opacity-50"
               >
                 Retry
               </button>
             </div>
-          ) : filteredLogs.length === 0 ? (
+          )}
+          {filteredLogs.length === 0 && !fetchError ? (
             <div className="p-8 text-center text-slate-500 font-sans text-xs">
               No logs recorded for this filter.
             </div>
@@ -270,7 +287,7 @@ export const LogsModal: React.FC<LogsModalProps> = ({ isOpen, onClose, onOpenSec
                 <div className="mt-0.5">{getLevelBadge(log.level)}</div>
                 <div className="flex-1 overflow-hidden">
                   <div className="flex items-center justify-between gap-2 mb-0.5">
-                    <span className="font-bold text-slate-300 truncate">
+                    <span className="font-bold text-slate-300 break-words min-w-0" title={log.message || log.text}>
                       {log.message || log.text}
                     </span>
                     <span className="text-[10px] text-slate-500 flex-shrink-0">
@@ -278,7 +295,7 @@ export const LogsModal: React.FC<LogsModalProps> = ({ isOpen, onClose, onOpenSec
                     </span>
                   </div>
                   {log.details && (
-                    <div className="text-[10px] text-slate-400 whitespace-pre-wrap bg-black/40 p-2 rounded-lg mt-1 border border-slate-800/80 font-mono">
+                    <div className="text-[10px] text-slate-400 whitespace-pre-wrap break-all bg-black/40 p-2 rounded-lg mt-1 border border-slate-800/80 font-mono">
                       {log.details}
                     </div>
                   )}

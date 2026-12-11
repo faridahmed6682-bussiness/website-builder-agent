@@ -69,20 +69,24 @@ export const GitHubConnectButton: React.FC = () => {
   // R2 S05 M-B: Escape-to-close + focus into the dialog on open + focus
   // return on close (fallback: the More button, when the trigger is
   // hidden inside the closed phone menu at close time).
-  const { dialogRef, triggerRef } = useModalKeyboard(open, () => { setOpen(false); }, { fallbackFocusSelector: '[aria-label="More actions"]' });
+  // R2-P2-S25-L9: closing the dialog clears the pasted PAT draft.
+  const closeDialog = (): void => { setOpen(false); setPat(''); };
+  const { dialogRef, triggerRef } = useModalKeyboard(open, closeDialog, { fallbackFocusSelector: '[aria-label="More actions"]' });
 
   const refresh = async (): Promise<void> => {
+    // R2-P2-S25-L9: only an ok + well-shaped JSON body may overwrite
+    // state — an error body must not read as "disconnected".
     try {
       const r = await fetch('/api/github/connection');
-      const data: unknown = await r.json();
-      setConn(asConnection(data));
+      const data: unknown = await parseJsonSafe(r);
+      if (r.ok && isRecord(data) && typeof data.connected === 'boolean') setConn(asConnection(data));
     } catch {
       /* best-effort probe — a failed refresh leaves the previous state */
     }
     try {
       const r = await fetch('/api/github/oauth/config');
-      const data: unknown = await r.json();
-      setOauthConfigured(isRecord(data) && data.configured === true);
+      const data: unknown = await parseJsonSafe(r);
+      if (r.ok && isRecord(data)) setOauthConfigured(data.configured === true);
     } catch {
       /* best-effort probe — the PAT form stays available */
     }
@@ -135,6 +139,9 @@ export const GitHubConnectButton: React.FC = () => {
         body: JSON.stringify({ token: pat.trim() }),
       });
       const data: unknown = await parseJsonSafe(res);
+      // R2-P2-S25-M3: 2xx non-JSON (wake-up HTML) is NOT a connect —
+      // keep the PAT and the dialog so the user can retry.
+      if (res.ok && !isRecord(data)) throw new Error(SERVER_WAKING_MESSAGE);
       if (!res.ok) {
         // M8 (slice 26): a non-JSON reply (Render wake-up HTML) parses
         // to null instead of throwing a raw SyntaxError at the user.
@@ -164,7 +171,13 @@ export const GitHubConnectButton: React.FC = () => {
     setError(null);
     try {
       const res = await fetch('/api/github/disconnect', { method: 'POST' });
-      const data: unknown = await res.json().catch(() => null);
+      const data: unknown = await parseJsonSafe(res);
+      // R2-P2-S25-M3: wake-up HTML on 2xx never reached the server —
+      // the token is still stored, so stay connected and say so.
+      if (res.ok && !isRecord(data)) {
+        setError(SERVER_WAKING_MESSAGE);
+        return;
+      }
       if (!res.ok) {
         // R1 M2: a failed revocation keeps the token stored — stay
         // connected and say why instead of claiming a disconnect.
@@ -229,7 +242,7 @@ export const GitHubConnectButton: React.FC = () => {
     <>
       <button
         ref={triggerRef}
-        onClick={() => { setOpen(true); setError(null); }}
+        onClick={() => { setOpen(true); setError(null); void refresh(); }}
         className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-white rounded-xl text-xs font-semibold transition-all border border-slate-700"
         title="Connect GitHub — one click, then every push is one click"
       >
@@ -247,11 +260,11 @@ export const GitHubConnectButton: React.FC = () => {
         document.body,
       )}
       {open && createPortal(
-        <div className="fixed inset-0 z-[110] flex items-center justify-center bg-black/70 p-4 overflow-y-auto" onClick={() => { setOpen(false); }}>
+        <div className="fixed inset-0 z-[110] flex items-center justify-center bg-black/70 p-4 overflow-y-auto" onClick={closeDialog}>
           <div ref={dialogRef} role="dialog" aria-modal="true" tabIndex={-1} className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-md p-5 max-h-[90vh] overflow-y-auto my-auto" onClick={(e) => { e.stopPropagation(); }}>
             <div className="flex items-center justify-between mb-3">
               <h3 className="text-white font-bold flex items-center gap-2"><GithubIcon className="w-5 h-5" /> Connect GitHub</h3>
-              <button data-modal-autofocus onClick={() => { setOpen(false); }} className="p-1.5 text-slate-400 hover:text-white" aria-label="Close GitHub connect dialog"><X className="w-5 h-5" /></button>
+              <button data-modal-autofocus onClick={closeDialog} className="p-1.5 text-slate-400 hover:text-white" aria-label="Close GitHub connect dialog"><X className="w-5 h-5" /></button>
             </div>
             <p className="text-xs text-slate-400 mb-4 leading-relaxed">
               One click to connect — after that, every push is one click. The token is stored encrypted on the server, never shown anywhere.

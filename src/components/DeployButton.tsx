@@ -11,6 +11,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { Rocket, X, Loader2, CheckCircle, AlertCircle, ExternalLink, Copy } from 'lucide-react';
 import { useModalKeyboard } from '../lib/useModalKeyboard';
+import { parseJsonSafe, SERVER_WAKING_MESSAGE } from './SecretsModal';
 
 interface DeployStatus {
   githubConnected: boolean;
@@ -38,10 +39,48 @@ interface DeployStartResponse {
 
 const TERMINAL = new Set(['live', 'triggered', 'setup-needed', 'error']);
 
+// R2-P2-S25-L6: storage can throw (blocked cookies/private mode) — it
+// must never block rendering or deploying.
+function storageGet(key: string): string {
+  try { return localStorage.getItem(key) || ''; } catch { return ''; }
+}
+function storageSet(key: string, value: string): void {
+  try { localStorage.setItem(key, value); } catch { /* ignore */ }
+}
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null;
+}
+// R2-P2-S25-L6: shape-narrowed parses — wake-up HTML / missing fields
+// must not read as "GitHub NOT connected" or a blank-stage job.
+function asDeployStatus(v: unknown): DeployStatus | null {
+  if (!isRecord(v) || typeof v.githubConnected !== 'boolean') return null;
+  return {
+    githubConnected: v.githubConnected,
+    deployHookConfigured: v.deployHookConfigured === true,
+    renderApiConfigured: v.renderApiConfigured === true,
+    serviceUrlConfigured: v.serviceUrlConfigured === true,
+  };
+}
+function asDeployJob(v: unknown): DeployJob | null {
+  if (!isRecord(v) || typeof v.id !== 'string' || typeof v.stage !== 'string') return null;
+  const str = (x: unknown): string | undefined => (typeof x === 'string' ? x : undefined);
+  return {
+    id: v.id, stage: v.stage, message: str(v.message) || '',
+    repoUrl: str(v.repoUrl), commitUrl: str(v.commitUrl), liveUrl: str(v.liveUrl),
+    dashboardUrl: str(v.dashboardUrl),
+    setupNeeded: Array.isArray(v.setupNeeded) ? v.setupNeeded.filter((x): x is string => typeof x === 'string') : undefined,
+    error: str(v.error),
+  };
+}
+
 export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionId }) => {
   const [open, setOpen] = useState(false);
   const [status, setStatus] = useState<DeployStatus | null>(null);
-  const [repo, setRepo] = useState(() => localStorage.getItem('nexus-deploy-repo') || '');
+  // R2-P2-S25-M8: remembered repo is per project/session, like the
+  // live URL — a global value pre-filled project B with project A's repo.
+  const repoKey = `nexus-deploy-repo:${sessionId || 'default'}`;
+  const [repo, setRepo] = useState(() => storageGet(repoKey));
+  useEffect(() => { setRepo(storageGet(repoKey)); }, [repoKey]);
   const [branch, setBranch] = useState('main');
   const [job, setJob] = useState<DeployJob | null>(null);
   const [loading, setLoading] = useState(false);
@@ -61,13 +100,18 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
   const rememberLiveUrl = (url?: string | null) => {
     if (!url) return;
     setLastLiveUrl(url);
-    try { localStorage.setItem(liveUrlKey, url); } catch { /* ignore */ }
+    storageSet(liveUrlKey, url);
   };
+  const [copyFailed, setCopyFailed] = useState(false);
   const copyLiveUrl = (url: string) => {
+    // R2-P2-S25-L6: clipboard may be undefined (insecure context) —
+    // guard it and report failure instead of throwing silently.
+    if (!navigator.clipboard?.writeText) { setCopyFailed(true); return; }
     navigator.clipboard.writeText(url).then(() => {
+      setCopyFailed(false);
       setCopied(true);
       setTimeout(() => { setCopied(false); }, 1500);
-    }).catch(() => {});
+    }).catch(() => { setCopyFailed(true); });
   };
   // S2: explicit Copy + Open buttons for a live URL (Bengali-first, 360px-safe:
   // flex-wrap row, break-all URL text). The URL itself stays a link too.
@@ -88,6 +132,7 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
         <ExternalLink className="w-3.5 h-3.5" /> খুলুন
       </a>
       {copied && <span className="text-[11px] text-emerald-400 self-center">কপি হয়েছে</span>}
+      {copyFailed && <span className="text-[11px] text-rose-400 self-center">কপি করা যায়নি — URLটি চেপে ধরে কপি করুন</span>}
     </div>
   );
   const timer = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -111,7 +156,7 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
     const qualified = m[1].replace(/\.git$/, '').replace(/\/+$/, '');
     if (!qualified || !repoRef.current.trim() || repoRef.current.includes('/')) return;
     setRepo(qualified);
-    try { localStorage.setItem('nexus-deploy-repo', qualified); } catch { /* ignore */ }
+    storageSet(repoKey, qualified);
   };
   const rememberJob = (j: DeployJob) => {
     setJob(j);
@@ -130,8 +175,9 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
       // service record for the repo currently in the dialog, when set.
       const qs = repo.trim() ? `?repo=${encodeURIComponent(repo.trim())}` : '';
       const r = await fetch(`/api/deploy/status${qs}`);
-      if (!r.ok) throw new Error(`Deploy status check failed (HTTP ${String(r.status)})`);
-      setStatus((await r.json()) as DeployStatus);
+      const parsed = asDeployStatus(await parseJsonSafe(r));
+      if (!r.ok || !parsed) throw new Error(parsed === null && r.ok ? SERVER_WAKING_MESSAGE : `Deploy status check failed (HTTP ${String(r.status)})`);
+      setStatus(parsed);
       setStatusError(null);
     } catch (e: unknown) {
       setStatusError(e instanceof Error ? e.message : "Couldn't check deploy status.");
@@ -141,7 +187,7 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
   useEffect(() => {
     if (open) {
       void loadStatus();
-      try { setLastLiveUrl(localStorage.getItem(liveUrlKey)); } catch { /* ignore */ }
+      setLastLiveUrl(storageGet(liveUrlKey) || null);
       // S02 M-R2-4 (R2): closing the modal mid-deploy cleared the poll
       // timer and nothing resumed it — reopening left Deploy disabled
       // on a stale non-terminal stage until page reload. Re-fetch the
@@ -157,6 +203,9 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
 
   const poll = (jobId: string) => {
     if (timer.current) clearInterval(timer.current);
+    // R2-P2-S25-L6: one transient non-JSON/failed tick must not kill
+    // polling permanently — only give up after 3 in a row.
+    let failures = 0;
     const tick = async () => {
       try {
         const r = await fetch(`/api/deploy/${jobId}`);
@@ -166,23 +215,26 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
         // was undefined (never terminal), and the 2 s interval ran
         // forever with the modal stuck on a blank stage. Stop polling
         // and say so, like resumeJobPoll already does on reopen.
-        if (!r.ok) {
-          if (timer.current) clearInterval(timer.current);
-          setError('Deploy status was lost (the server may have restarted) — press Deploy again.');
+        const j = r.ok ? asDeployJob(await parseJsonSafe(r)) : null;
+        if (!j) {
+          failures += 1;
+          if (failures >= 3) {
+            if (timer.current) clearInterval(timer.current);
+            setError('Deploy status was lost (the server may have restarted) — press Deploy again.');
+          }
           return;
         }
-        const j = (await r.json()) as DeployJob;
+        failures = 0;
         rememberJob(j);
         if (TERMINAL.has(j.stage)) {
           if (timer.current) clearInterval(timer.current);
         }
       } catch {
-        // S25 L2 (mirror of resumeJobPoll): a thrown tick used to be
-        // ignored, leaving the 2 s interval running forever while
-        // offline on a stage that would never advance. Stop polling and
-        // say the status was lost, so Deploy can be pressed again.
-        if (timer.current) clearInterval(timer.current);
-        setError('Deploy status was lost (the server may be down) — press Deploy again.');
+        failures += 1;
+        if (failures >= 3) {
+          if (timer.current) clearInterval(timer.current);
+          setError('Deploy status was lost (the server may be down) — press Deploy again.');
+        }
       }
     };
     timer.current = setInterval(() => { void tick(); }, 2000);
@@ -211,7 +263,12 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
         setError('Deploy status could not be read (the server may have restarted) — press Deploy again.');
         return;
       }
-      const j = (await r.json()) as DeployJob;
+      const j = asDeployJob(await parseJsonSafe(r));
+      if (!j) {
+        setJob(null);
+        setError(SERVER_WAKING_MESSAGE);
+        return;
+      }
       rememberJob(j);
       if (!TERMINAL.has(j.stage)) poll(jobId);
     } catch {
@@ -231,7 +288,7 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
     setError(null);
     setJob(null);
     try {
-      localStorage.setItem('nexus-deploy-repo', repo.trim());
+      storageSet(repoKey, repo.trim());
       const res = await fetch('/api/deploy', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -258,8 +315,12 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
       // tick — a non-OK status here used to parse an error body as a job
       // and leave the modal on a blank stage.
       const r = await fetch(`/api/deploy/${data.jobId}`);
-      if (!r.ok) throw new Error('Deploy started but its status could not be read — press Deploy again to check.');
-      const j = (await r.json()) as DeployJob;
+      const j = r.ok ? asDeployJob(await parseJsonSafe(r)) : null;
+      if (!j) {
+        // Job started; poll will pick it up even if this read failed.
+        poll(data.jobId);
+        return;
+      }
       rememberJob(j);
       if (!TERMINAL.has(j.stage)) poll(data.jobId);
     } catch (e: unknown) {

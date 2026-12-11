@@ -36,6 +36,10 @@ export const FirebaseModal: React.FC<FirebaseModalProps> = ({ isOpen, onClose, s
   // Session the rules belong to, resolved when the modal opens (null
   // while resolving / when the owner has no project session at all).
   const [resolvedSessionId, setResolvedSessionId] = useState<string | null>(null);
+  // R2-P2-S25-M1: Deploy Rules stays disabled until THIS session's rules
+  // actually loaded — a failed/wake-up fetch must not enable deploying
+  // empty rules over the project's real ones.
+  const [rulesLoadedForSessionId, setRulesLoadedForSessionId] = useState<string | null>(null);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -51,6 +55,7 @@ export const FirebaseModal: React.FC<FirebaseModalProps> = ({ isOpen, onClose, s
     setStatusMessage(null);
     setIsError(false);
     setResolvedSessionId(null);
+    setRulesLoadedForSessionId(null);
     let cancelled = false;
     void (async () => {
       // M4: GET /api/firebase/status and /api/firebase/rules are scoped
@@ -70,20 +75,36 @@ export const FirebaseModal: React.FC<FirebaseModalProps> = ({ isOpen, onClose, s
       setResolvedSessionId(sid);
 
       const qs = sid ? `?sessionId=${encodeURIComponent(sid)}` : '';
+      // R2-P2-S25-M1: parseJsonSafe + cancelled guard on every handler —
+      // a late response for session A must never overwrite session B,
+      // and wake-up HTML must surface instead of vanishing silently.
       fetch(`/api/firebase/status${qs}`)
-        .then((res): Promise<unknown> => res.json())
-        .then((data: unknown) => {
-          if (isRecord(data)) {
-            const projectId = asString(data.projectId);
-            if (projectId) setProjectId(projectId);
-            const err = asString(data.error);
-            if (err) {
-              setIsError(true);
-              setStatusMessage(err);
-            }
+        .then(async (res) => ({ res, data: await parseJsonSafe(res) }))
+        .then(({ res, data }) => {
+          if (cancelled) return;
+          if (data === null || !isRecord(data)) {
+            setIsError(true);
+            setStatusMessage(SERVER_WAKING_MESSAGE);
+            return;
+          }
+          if (!res.ok) {
+            setIsError(true);
+            setStatusMessage(asString(data.error) || 'Failed to load Firebase status');
+            return;
+          }
+          const projectId = asString(data.projectId);
+          if (projectId) setProjectId(projectId);
+          const err = asString(data.error);
+          if (err) {
+            setIsError(true);
+            setStatusMessage(err);
           }
         })
-        .catch(() => {});
+        .catch(() => {
+          if (cancelled) return;
+          setIsError(true);
+          setStatusMessage('Failed to load Firebase status — check your connection and reopen.');
+        });
 
       if (!sid) {
         // No project session: there are no real rules to show. Say so
@@ -95,14 +116,33 @@ export const FirebaseModal: React.FC<FirebaseModalProps> = ({ isOpen, onClose, s
       }
 
       fetch(`/api/firebase/rules${qs}`)
-        .then((res): Promise<unknown> => res.json())
-        .then((data: unknown) => {
-          if (isRecord(data)) {
-            const rules = asString(data.rules);
-            if (rules) setRules(rules);
+        .then(async (res) => ({ res, data: await parseJsonSafe(res) }))
+        .then(({ res, data }) => {
+          if (cancelled) return;
+          if (data === null || !isRecord(data)) {
+            setIsError(true);
+            setStatusMessage(SERVER_WAKING_MESSAGE);
+            return;
           }
+          if (!res.ok) {
+            setIsError(true);
+            setStatusMessage(asString(data.error) || 'Failed to load Firestore rules');
+            return;
+          }
+          const loadedRules = asString(data.rules);
+          if (loadedRules === undefined) {
+            setIsError(true);
+            setStatusMessage('Firestore rules could not be read — Deploy Rules stays disabled so nothing is overwritten.');
+            return;
+          }
+          setRules(loadedRules);
+          setRulesLoadedForSessionId(sid);
         })
-        .catch(() => {});
+        .catch(() => {
+          if (cancelled) return;
+          setIsError(true);
+          setStatusMessage('Failed to load Firestore rules — Deploy Rules stays disabled so nothing is overwritten.');
+        });
     })();
     return () => { cancelled = true; };
   }, [isOpen, sessionId]);
@@ -127,6 +167,11 @@ export const FirebaseModal: React.FC<FirebaseModalProps> = ({ isOpen, onClose, s
     if (!resolvedSessionId) {
       setIsError(true);
       setStatusMessage('No project open yet — Firestore rules belong to a project. Build or open a project first.');
+      return;
+    }
+    if (rulesLoadedForSessionId !== resolvedSessionId) {
+      setIsError(true);
+      setStatusMessage('Firestore rules have not loaded for this project yet — wait for them to load before deploying, so empty rules never overwrite the real ones.');
       return;
     }
     setIsLoading(true);
@@ -251,8 +296,8 @@ export const FirebaseModal: React.FC<FirebaseModalProps> = ({ isOpen, onClose, s
               </label>
               <button
                 onClick={() => { void handleSaveRules(); }}
-                disabled={isLoading || !resolvedSessionId}
-                title={resolvedSessionId ? undefined : 'No project open yet — Firestore rules belong to a project'}
+                disabled={isLoading || !resolvedSessionId || rulesLoadedForSessionId !== resolvedSessionId}
+                title={!resolvedSessionId ? 'No project open yet — Firestore rules belong to a project' : rulesLoadedForSessionId !== resolvedSessionId ? 'Rules have not loaded yet' : undefined}
                 // R4 N2: py-1 (24.5px) — was unpadded ~17px.
                 className="text-amber-400 hover:text-amber-300 flex items-center gap-1 text-[11px] font-semibold py-1"
               >

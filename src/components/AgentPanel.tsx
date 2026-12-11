@@ -1,5 +1,7 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { X, Bot, Save, Cloud, HardDrive, RefreshCw, History } from 'lucide-react';
+import { useModalKeyboard } from '../lib/useModalKeyboard';
+import { parseJsonSafe, SERVER_WAKING_MESSAGE } from './SecretsModal';
 
 // Assistant panel — name, personality and durable memory, shared with the
 // app (see docs/CHAT_AGENT_SITE.md). Talks to the persona + memory-status
@@ -92,13 +94,39 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({ isOpen, onClose, convers
   const [chatMemory, setChatMemory] = useState<ChatMemorySnapshot | null>(null);
   const [chatMemoryLoading, setChatMemoryLoading] = useState(false);
   const [chatMemoryNotFound, setChatMemoryNotFound] = useState(false);
+  // R2-P2-S25-L5: a failed chat-memory fetch is "unknown", not "none yet".
+  const [chatMemoryLoadError, setChatMemoryLoadError] = useState<string | null>(null);
+  // R2-P2-S25-L5: last loaded/saved persona — unsaved edits are dirty
+  // against this and must not be silently discarded on close/reopen.
+  const loadedPersonaRef = useRef<PersonaSnapshot | null>(null);
+  const personaRef = useRef<PersonaSnapshot>(EMPTY_PERSONA);
   const [saving, setSaving] = useState(false);
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
 
+  useEffect(() => { personaRef.current = persona; }, [persona]);
+  const isPersonaDirty = (): boolean => {
+    const loaded = loadedPersonaRef.current;
+    if (!loaded) return false;
+    const p = personaRef.current;
+    return p.assistantName !== loaded.assistantName || p.personality !== loaded.personality
+      || p.memoryText !== loaded.memoryText || p.characterText !== loaded.characterText
+      || p.identityText !== loaded.identityText;
+  };
+  const requestClose = (): void => {
+    if (isPersonaDirty() && !window.confirm('সংরক্ষণ না করা পরিবর্তন আছে — বন্ধ করলে সেগুলো হারিয়ে যাবে। তবু বন্ধ করবেন?')) return;
+    onClose();
+  };
+  const { dialogRef } = useModalKeyboard(isOpen, requestClose);
+
   useEffect(() => {
     if (!isOpen) return;
     let cancelled = false;
+    // R2-P2-S25-L5: reset stale status so previous counts never show on
+    // reopen (and never linger forever after a failed refetch).
+    setMemoryStatus(null);
+    setChatMemory(null);
+    setChatMemoryLoadError(null);
     setPersonaLoading(true);
     setPersonaError(null);
     setMemoryError(null);
@@ -112,11 +140,14 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({ isOpen, onClose, convers
     // failure means the server could not be reached. Both are plain notes.
     fetch('/api/persona')
       .then(async (res) => {
+        // R2-P2-S25-M2: 200 HTML wake-up body must NOT load as an empty
+        // persona — Save would then overwrite the real one with blanks.
+        const raw: unknown = await parseJsonSafe(res);
         if (!res.ok) throw new Error(`HTTP ${String(res.status)}`);
-        const raw: unknown = await res.json().catch(() => ({}));
+        if (!isRecord(raw) || typeof raw.assistantName !== 'string') throw new Error(SERVER_WAKING_MESSAGE);
         if (cancelled) return;
-        const d = isRecord(raw) ? raw : {};
-        setPersona({
+        const d = raw;
+        const loaded: PersonaSnapshot = {
           assistantName: typeof d.assistantName === 'string' ? d.assistantName : '',
           personality: isPersonality(d.personality) ? d.personality : 'warm',
           memoryText: typeof d.memoryText === 'string' ? d.memoryText : '',
@@ -124,13 +155,19 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({ isOpen, onClose, convers
           identityText: typeof d.identityText === 'string' ? d.identityText : '',
           updatedAtMs: typeof d.updatedAtMs === 'number' ? d.updatedAtMs : null,
           source: d.source === 'cloud' ? 'cloud' : 'local',
-        });
+        };
+        const wasDirty = isPersonaDirty();
+        loadedPersonaRef.current = loaded;
+        // Keep unsaved edits from a previous open instead of discarding.
+        if (!wasDirty) setPersona(loaded);
         setPersonaAvailable(true);
       })
-      .catch(() => {
+      .catch((err: unknown) => {
         if (cancelled) return;
         setPersonaAvailable(false);
-        setPersonaError('সহকারীর তথ্য এখনো লোড করা যায়নি — সার্ভার আপডেটের অপেক্ষায় আছে।');
+        setPersonaError(err instanceof Error && err.message === SERVER_WAKING_MESSAGE
+          ? SERVER_WAKING_MESSAGE
+          : 'সহকারীর তথ্য এখনো লোড করা যায়নি — সার্ভার আপডেটের অপেক্ষায় আছে।');
       })
       .finally(() => {
         if (!cancelled) setPersonaLoading(false);
@@ -140,10 +177,10 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({ isOpen, onClose, convers
     // endpoint never hides the other.
     fetch('/api/memory/status')
       .then(async (res) => {
-        if (!res.ok) throw new Error(`HTTP ${String(res.status)}`);
-        const raw: unknown = await res.json().catch(() => ({}));
+        const raw: unknown = await parseJsonSafe(res);
+        if (!res.ok || !isRecord(raw)) throw new Error(`HTTP ${String(res.status)}`);
         if (cancelled) return;
-        const d = isRecord(raw) ? raw : {};
+        const d = raw;
         const counts = isRecord(d.counts) ? d.counts : null;
         setMemoryStatus({
           mode: d.mode === 'cloud' ? 'cloud' : 'local',
@@ -166,10 +203,10 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({ isOpen, onClose, convers
     // failing endpoint never hides the others (R1 F6).
     fetch('/api/chat-memory/status')
       .then(async (res) => {
-        if (!res.ok) throw new Error(`HTTP ${String(res.status)}`);
-        const raw: unknown = await res.json().catch(() => ({}));
+        const raw: unknown = await parseJsonSafe(res);
+        if (!res.ok || !isRecord(raw)) throw new Error(`HTTP ${String(res.status)}`);
         if (cancelled) return;
-        const d = isRecord(raw) ? raw : {};
+        const d = raw;
         const counts = isRecord(d.counts) ? d.counts : null;
         setChatMemoryStatus({
           mode: d.mode === 'cloud' ? 'cloud' : 'local',
@@ -203,12 +240,13 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({ isOpen, onClose, convers
     let cancelled = false;
     setChatMemoryLoading(true);
     setChatMemoryNotFound(false);
+    setChatMemoryLoadError(null);
     fetch(`/api/chat-memory/${encodeURIComponent(conversationId)}`)
       .then(async (res) => {
-        if (!res.ok) throw new Error(`HTTP ${String(res.status)}`);
-        const raw: unknown = await res.json().catch(() => ({}));
+        const raw: unknown = await parseJsonSafe(res);
+        if (!res.ok || !isRecord(raw)) throw new Error(`HTTP ${String(res.status)}`);
         if (cancelled) return;
-        const mem = isRecord(raw) && isRecord(raw.memory) ? raw.memory : null;
+        const mem = isRecord(raw.memory) ? raw.memory : null;
         if (!mem) {
           setChatMemory(null);
           setChatMemoryNotFound(true);
@@ -226,7 +264,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({ isOpen, onClose, convers
       .catch(() => {
         if (cancelled) return;
         setChatMemory(null);
-        setChatMemoryNotFound(true);
+        setChatMemoryNotFound(false);
+        setChatMemoryLoadError('এই চ্যাটের মেমোরি এখন জানা যায়নি — সার্ভার থেকে উত্তর আসেনি।');
       })
       .finally(() => {
         if (!cancelled) setChatMemoryLoading(false);
@@ -252,9 +291,12 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({ isOpen, onClose, convers
           identityText: persona.identityText,
         }),
       });
+      // R2-P2-S25-M2: only claim success on a JSON body confirming the
+      // save — a 200 wake-up page stored nothing.
+      const d: unknown = await parseJsonSafe(res);
       if (!res.ok) throw new Error(`HTTP ${String(res.status)}`);
-      const d: unknown = await res.json().catch(() => ({}));
-      if (isRecord(d) && typeof d.assistantName === 'string') {
+      if (!isRecord(d) || typeof d.assistantName !== 'string') throw new Error(SERVER_WAKING_MESSAGE);
+      {
         const nextName = d.assistantName;
         setPersona((prev) => ({
           ...prev,
@@ -267,9 +309,12 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({ isOpen, onClose, convers
           source: d.source === 'cloud' ? 'cloud' : prev.source,
         }));
       }
+      loadedPersonaRef.current = { ...personaRef.current, assistantName: d.assistantName };
       setSaveMessage('সংরক্ষিত হয়েছে ✓ — অ্যাপ ও সাইটে একই থাকবে।');
-    } catch {
-      setSaveError('সংরক্ষণ করা যায়নি — আবার চেষ্টা করুন।');
+    } catch (err: unknown) {
+      setSaveError(err instanceof Error && err.message === SERVER_WAKING_MESSAGE
+        ? SERVER_WAKING_MESSAGE
+        : 'সংরক্ষণ করা যায়নি — আবার চেষ্টা করুন।');
     } finally {
       setSaving(false);
     }
@@ -301,6 +346,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({ isOpen, onClose, convers
 
   const currentChatMemoryLine = (() => {
     if (!conversationId) return null;
+    if (chatMemoryLoadError) return chatMemoryLoadError;
     if (chatMemoryLoading) return 'এই চ্যাটের মেমোরি লোড হচ্ছে…';
     if (chatMemoryNotFound || !chatMemory) return 'এই চ্যাটে এখনো কোনো মেমোরি জমা হয়নি।';
     const parts = [
@@ -316,8 +362,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({ isOpen, onClose, convers
   })();
 
   return (
-    <div className="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm animate-fade-in">
-      <div className="w-full max-w-lg bg-[#0b1329] border border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+    <div className="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm animate-fade-in" onClick={requestClose}>
+      <div ref={dialogRef} role="dialog" aria-modal="true" aria-label="অ্যাসিস্ট্যান্ট" tabIndex={-1} onClick={(e) => { e.stopPropagation(); }} className="w-full max-w-lg bg-[#0b1329] border border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
         {/* Header */}
         <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between flex-shrink-0">
           <div className="flex items-center gap-2.5">
@@ -330,7 +376,8 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({ isOpen, onClose, convers
             </div>
           </div>
           <button
-            onClick={onClose}
+            data-modal-autofocus
+            onClick={requestClose}
             aria-label="Close assistant"
             className="w-8 h-8 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 flex items-center justify-center transition-colors"
           >
@@ -382,8 +429,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({ isOpen, onClose, convers
 
               {/* Name */}
               <div>
-                <label className="block font-bold text-slate-200 mb-1.5">সহকারীর নাম</label>
+                <label htmlFor="agent-name" className="block font-bold text-slate-200 mb-1.5">সহকারীর নাম</label>
                 <input
+                  id="agent-name"
                   value={persona.assistantName}
                   disabled={!personaAvailable}
                   onChange={(e) => { setPersona((p) => ({ ...p, assistantName: e.target.value.slice(0, 30) })); }}
@@ -394,8 +442,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({ isOpen, onClose, convers
 
               {/* Personality */}
               <div>
-                <label className="block font-bold text-slate-200 mb-1.5">কথা বলার ধরন</label>
+                <label htmlFor="agent-personality" className="block font-bold text-slate-200 mb-1.5">কথা বলার ধরন</label>
                 <select
+                  id="agent-personality"
                   value={persona.personality}
                   disabled={!personaAvailable}
                   onChange={(e) => {
@@ -414,8 +463,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({ isOpen, onClose, convers
 
               {/* Memory */}
               <div>
-                <label className="block font-bold text-slate-200 mb-1.5">আমার সম্পর্কে (মেমোরি)</label>
+                <label htmlFor="agent-memory" className="block font-bold text-slate-200 mb-1.5">আমার সম্পর্কে (মেমোরি)</label>
                 <textarea
+                  id="agent-memory"
                   value={persona.memoryText}
                   disabled={!personaAvailable}
                   onChange={(e) => { setPersona((p) => ({ ...p, memoryText: e.target.value })); }}
@@ -427,8 +477,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({ isOpen, onClose, convers
 
               {/* Character */}
               <div>
-                <label className="block font-bold text-slate-200 mb-1.5">চরিত্র</label>
+                <label htmlFor="agent-character" className="block font-bold text-slate-200 mb-1.5">চরিত্র</label>
                 <textarea
+                  id="agent-character"
                   value={persona.characterText}
                   disabled={!personaAvailable}
                   onChange={(e) => { setPersona((p) => ({ ...p, characterText: e.target.value })); }}
@@ -440,8 +491,9 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({ isOpen, onClose, convers
 
               {/* Identity */}
               <div>
-                <label className="block font-bold text-slate-200 mb-1.5">পরিচয়</label>
+                <label htmlFor="agent-identity" className="block font-bold text-slate-200 mb-1.5">পরিচয়</label>
                 <textarea
+                  id="agent-identity"
                   value={persona.identityText}
                   disabled={!personaAvailable}
                   onChange={(e) => { setPersona((p) => ({ ...p, identityText: e.target.value })); }}

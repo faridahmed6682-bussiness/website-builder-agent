@@ -176,7 +176,9 @@ export const McpConfigSection: React.FC<{
       if (isRecord(data) && Array.isArray(data.servers)) {
         setServers(data.servers.map(asMcpServer).filter((s): s is McpServerStatus => s !== null));
       } else {
-        setServers([]);
+        // R2-P2-S25-L13: non-JSON/malformed is an error, not "no servers".
+        setError('MCP settings could not be read — the server may be waking up. Reopen this tab in a few seconds.');
+        setServers(null);
       }
     } catch (err: unknown) {
       setError(errorMessage(err));
@@ -189,8 +191,11 @@ export const McpConfigSection: React.FC<{
   const loadGithub = async () => {
     try {
       const res = await fetch('/api/github/connection');
-      const data: unknown = await res.json();
-      if (isRecord(data) && data.connected === true) {
+      const data: unknown = await parseJsonSafe(res);
+      if (!res.ok || !isRecord(data) || typeof data.connected !== 'boolean') {
+        setGithubConnected(null);
+        setGithubLogin(null);
+      } else if (data.connected === true) {
         setGithubConnected(true);
         setGithubLogin(asString(data.login) ?? null);
       } else {
@@ -202,8 +207,8 @@ export const McpConfigSection: React.FC<{
     }
     try {
       const res = await fetch('/api/github/oauth/config');
-      const data: unknown = await res.json();
-      setOauthConfigured(isRecord(data) && data.configured === true);
+      const data: unknown = await parseJsonSafe(res);
+      if (res.ok && isRecord(data)) setOauthConfigured(data.configured === true);
     } catch {
       setOauthConfigured(false);
     }
@@ -214,7 +219,21 @@ export const McpConfigSection: React.FC<{
       void loadConfig();
       void loadGithub();
     } else {
+      // R2-P2-S25-L13: sign-out clears every draft — credentials/repos
+      // must not persist for the next (possibly different) account.
       setServers(null);
+      setCredentialDrafts({});
+      setGithubReposDraft(null);
+      setRepoWorkRepo('');
+      setRepoWorkIssue('');
+      setRepoWorkTask('');
+      setSupabaseWriteDraft(null);
+      setStripeWriteDraft(null);
+      setRailwayWriteDraft(null);
+      setGithubLogin(null);
+      setGithubConnected(null);
+      setNotice(null);
+      setError(null);
     }
     // Load once per modal open / sign-in change, like the rest of the tab.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -238,6 +257,10 @@ export const McpConfigSection: React.FC<{
         return null;
       }
       const saved = isRecord(data) ? asMcpServer(data.server) : null;
+      if (!saved) {
+        // R2-P2-S25-L13: 2xx non-JSON/malformed save is not silent.
+        setError('MCP settings may not have saved — the server may be waking up. Check the setting and try again.');
+      }
       if (saved) {
         setServers((prev) => (prev ?? []).map((s) => (s.id === saved.id ? saved : s)));
       }
@@ -282,8 +305,9 @@ export const McpConfigSection: React.FC<{
     const saved = await postConfig('github', { allowedRepos });
     if (saved) {
       setGithubReposDraft(null);
-      setNotice(allowedRepos.length > 0
-        ? `GitHub writes allowed for ${allowedRepos.length} repo(s).`
+      const savedRepos = saved.allowedRepos ?? [];
+      setNotice(savedRepos.length > 0
+        ? `GitHub writes allowed for ${savedRepos.length} repo(s).`
         : 'GitHub writes disabled — no repos allowed.');
     }
   };
@@ -321,15 +345,16 @@ export const McpConfigSection: React.FC<{
     try {
       // Allow-list add first when the repo is not listed yet: the
       // turn's owner + allow-list gates refuse unlisted repos.
-      // L4: post ONLY the SAVED list + this repo — an unsaved draft
-      // (including unintended removals) must not be persisted as a
+      // R2-P2-S25-M6 + S09-L4: check/post against the SERVER
+      // allow-list only — an unsaved draft (including unintended
+      // removals) must neither skip the add nor be persisted as a
       // side effect of clicking "Connect repo". The draft itself is
       // kept, with the repo appended so a later manual save does not
       // silently drop it again.
-      const savedList = [...(server.allowedRepos ?? [])];
-      if (!savedList.some((r) => r.toLowerCase() === repo.toLowerCase())) {
-        const saved = await postConfig('github', { allowedRepos: [...savedList, repo] });
-        if (!saved) {
+      const current = server.allowedRepos ?? [];
+      if (!current.some((r) => r.toLowerCase() === repo.toLowerCase())) {
+        const saved = await postConfig('github', { allowedRepos: [...current, repo] });
+        if (!saved || !(saved.allowedRepos ?? []).some((r) => r.toLowerCase() === repo.toLowerCase())) {
           setError('Could not add the repo to the allow-list — repo work was not started.');
           return;
         }
@@ -349,7 +374,7 @@ export const McpConfigSection: React.FC<{
     const saved = await postConfig('supabase', { writeEnabled: next });
     if (saved) {
       setSupabaseWriteDraft(null);
-      setNotice(next
+      setNotice(saved.writeEnabled
         ? 'Supabase writes enabled — the server will restart without --read-only.'
         : 'Supabase is read-only again.');
     }
@@ -360,7 +385,7 @@ export const McpConfigSection: React.FC<{
     const saved = await postConfig('stripe', { writeEnabled: next });
     if (saved) {
       setStripeWriteDraft(null);
-      setNotice(next
+      setNotice(saved.writeEnabled
         ? 'Stripe writes enabled — charges, refunds and subscriptions can now run.'
         : 'Stripe is read-only again.');
     }
@@ -371,7 +396,7 @@ export const McpConfigSection: React.FC<{
     const saved = await postConfig('railway', { writeEnabled: next });
     if (saved) {
       setRailwayWriteDraft(null);
-      setNotice(next
+      setNotice(saved.writeEnabled
         ? 'Railway writes enabled — projects, services, volumes and domains can now be created.'
         : 'Railway is read-only again.');
     }
@@ -426,6 +451,8 @@ export const McpConfigSection: React.FC<{
                     onClick={() => void handleToggle(server)}
                     disabled={savingIds.has(server.id)}
                     className="p-1.5 text-slate-400 hover:text-white cursor-pointer shrink-0 disabled:opacity-50"
+                    role="switch"
+                    aria-checked={server.enabled}
                     title={server.enabled ? 'Disable' : 'Enable'}
                     aria-label={server.enabled ? `Disable ${server.name}` : `Enable ${server.name}`}
                   >
@@ -465,11 +492,12 @@ export const McpConfigSection: React.FC<{
                       ) : null}
                     </div>
                     <div>
-                      <label className="text-[10px] text-slate-400 mb-1 block">
+                      <label htmlFor="mcp-github-repos" className="text-[10px] text-slate-400 mb-1 block">
                         Repos the agent may write to (comma-separated owner/repo — empty = no writes allowed)
                       </label>
                       <div className="flex gap-2">
                         <input
+                          id="mcp-github-repos"
                           type="text"
                           value={githubReposDraft ?? (server.allowedRepos ?? []).join(', ')}
                           onChange={(e) => { setGithubReposDraft(e.target.value); }}
@@ -506,7 +534,7 @@ export const McpConfigSection: React.FC<{
                             type="text"
                             value={repoWorkRepo}
                             onChange={(e) => { setRepoWorkRepo(e.target.value); }}
-                            placeholder="owner/repo"
+                            placeholder="owner/repo" aria-label="Repo (owner/name)"
                             autoComplete="off"
                             className="flex-1 min-w-0 bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-2 text-white font-mono text-xs focus:outline-none focus:border-indigo-500"
                           />
@@ -515,7 +543,7 @@ export const McpConfigSection: React.FC<{
                             inputMode="numeric"
                             value={repoWorkIssue}
                             onChange={(e) => { setRepoWorkIssue(e.target.value.replace(/[^0-9]/g, '')); }}
-                            placeholder="Issue # (optional)"
+                            placeholder="Issue # (optional)" aria-label="Issue number (optional)"
                             autoComplete="off"
                             className="w-28 shrink-0 bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-2 text-white font-mono text-xs focus:outline-none focus:border-indigo-500"
                           />
@@ -524,7 +552,7 @@ export const McpConfigSection: React.FC<{
                           type="text"
                           value={repoWorkTask}
                           onChange={(e) => { setRepoWorkTask(e.target.value); }}
-                          placeholder="What should the agent do? e.g. fix the login bug"
+                          placeholder="What should the agent do? e.g. fix the login bug" aria-label="Task for the agent"
                           autoComplete="off"
                           className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-2 text-white text-xs focus:outline-none focus:border-indigo-500"
                         />
@@ -568,12 +596,13 @@ export const McpConfigSection: React.FC<{
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                       {server.credentialFields.map(({ field, label, input }) => (
                         <div key={field}>
-                          <label className="text-[10px] text-slate-400 mb-1 block">
+                          <label htmlFor={`mcp-cred-${server.id}-${field}`} className="text-[10px] text-slate-400 mb-1 block">
                             {label} {server.credentialsSet && input === 'password' && (
                               <span className="text-emerald-400">(set — enter a new one to replace it)</span>
                             )}
                           </label>
                           <input
+                            id={`mcp-cred-${server.id}-${field}`}
                             type={input}
                             value={(credentialDrafts[server.id] ?? {})[field] ?? ''}
                             onChange={(e) => {

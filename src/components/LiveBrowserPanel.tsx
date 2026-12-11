@@ -154,7 +154,15 @@ async function postLive(path: string, body: Record<string, unknown>): Promise<Li
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
-  const json = (await res.json().catch(() => ({}))) as LiveApiResponse | null;
+  // R2-P2-S25-M5: 2xx wake-up HTML is NOT success — take-over/type/
+  // goto/upload must not claim effects that never happened.
+  const ct = res.headers.get('content-type') || '';
+  const json = (ct.includes('application/json')
+    ? await res.json().catch(() => null)
+    : null) as LiveApiResponse | null;
+  if (res.ok && (json === null || typeof json !== 'object')) {
+    throw new Error('সার্ভার এখন জেগে উঠছে — কয়েক সেকেন্ড অপেক্ষা করে আবার চেষ্টা করুন।');
+  }
   if (!res.ok) {
     const errMsg = typeof json?.error === 'string' ? json.error : undefined;
     const err = new Error(errMsg || `Live browser ${path} failed (${String(res.status)})`) as LiveApiError;
@@ -349,12 +357,19 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   const [adblockById, setAdblockById] = useState<Record<string, boolean>>({});
   const [viewportMobileById, setViewportMobileById] = useState<Record<string, boolean>>({});
   const [historyOpen, setHistoryOpen] = useState(false);
-  const [addressHistory, setAddressHistory] = useState<string[]>(() => loadAddressHistory(safeLocalStorage()));
+  // R2-P2-S25-L17: query strings (signed/tokenised URLs) never persist.
+  const stripQuery = (u: string): string => {
+    try { const p = new URL(u); p.search = ''; p.hash = ''; return p.toString(); } catch { return u; }
+  };
+  const [addressHistory, setAddressHistory] = useState<string[]>(() =>
+    Array.from(new Set(loadAddressHistory(safeLocalStorage()).map(stripQuery))));
   // One-line transient feedback (upload result, copy failure) under the
   // toolbar — functional, not chrome; auto-clears after 5 s.
   const [notice, setNotice] = useState<string | null>(null);
   const findInputRef = useRef<HTMLInputElement>(null);
   const urlInputRef = useRef<HTMLInputElement>(null);
+  const urlDirtyRef = useRef(false);
+  const urlTabRef = useRef<string | null>(null);
   const uploadInputRef = useRef<HTMLInputElement>(null);
   const panelRootRef = useRef<HTMLDivElement>(null);
   // Phase 3: mouse-hover throttle (last hover sent, ms).
@@ -474,8 +489,17 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   // address history, so the URL bar can offer it instead of retyping.
   const activeTabUrl = activeTab?.url || '';
   useEffect(() => {
-    setUrlInput(activeTabUrl);
-    if (activeTabUrl) setAddressHistory(recordAddress(safeLocalStorage(), activeTabUrl));
+    // R2-P2-S25-L16: never wipe a URL the user is mid-typing on the
+    // same tab; a tab switch always re-seeds the bar.
+    const tabChanged = urlTabRef.current !== activeTabId;
+    urlTabRef.current = activeTabId;
+    if (tabChanged) urlDirtyRef.current = false;
+    if (tabChanged || !urlDirtyRef.current) setUrlInput(activeTabUrl);
+    if (activeTabUrl) {
+      const clean = stripQuery(activeTabUrl);
+      setAddressHistory(Array.from(new Set(recordAddress(safeLocalStorage(), clean).map(stripQuery))));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeTabId, activeTabUrl]);
 
   // Restart the live stream after a dead-stream error: clear the stale
@@ -681,6 +705,21 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   useEffect(() => {
     if (!activeTabId) return;
     setPendingPermissions([]);
+    // R2-P2-S25-L16: per-tab UI state must not bleed across tabs.
+    setReaderOpen(false);
+    setReaderTitle('');
+    setReaderText('');
+    setReaderError(null);
+    setReaderBusy(false);
+    setTranslatedText(null);
+    setTranslateBusy(false);
+    setDownloads([]);
+    setDownloadsOpen(false);
+    setFindQuery('');
+    setFindCount(0);
+    setFindIndex(-1);
+    setFindError(null);
+    setTypeText('');
     void fetchHistory(activeTabId);
     void fetchDownloads(activeTabId);
     void fetchPopups(activeTabId);
@@ -1713,6 +1752,12 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
         else showNotice(isPausedJson(json) ? 'Paused while you drive' : msg);
         return null;
       }
+      // R2-P2-S25-L17: wake-up HTML must not download as a corrupt PDF.
+      const ct = res.headers.get('content-type') || '';
+      if (!ct.includes('application/pdf')) {
+        showNotice('সার্ভার এখন জেগে উঠছে — কয়েক সেকেন্ড অপেক্ষা করে আবার চেষ্টা করুন।');
+        return null;
+      }
       return await res.blob();
     } catch (err) {
       showNotice(err instanceof Error ? err.message : 'Could not make a PDF of this page.');
@@ -2454,8 +2499,9 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
         <input
           ref={urlInputRef}
           value={urlInput}
-          onChange={(e) => { setUrlInput(e.target.value); }}
-          onKeyDown={(e) => { if (handlePanelShortcut(e)) return; if (e.key === 'Enter') void handleGo(); }}
+          onChange={(e) => { urlDirtyRef.current = true; setUrlInput(e.target.value); }}
+          onBlur={() => { urlDirtyRef.current = false; }}
+          onKeyDown={(e) => { if (handlePanelShortcut(e)) return; if (e.key === 'Enter') { urlDirtyRef.current = false; void handleGo(); } }}
           spellCheck={false}
           className="flex-1 min-w-[120px] bg-[#131722] border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-400"
         />
@@ -2699,6 +2745,19 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
           Full tab only. */}
       {historyOpen && addressHistory.length > 0 && !isViewMode && (
         <div className="px-3 py-1.5 border-b border-slate-800 flex-shrink-0">
+          <div className="flex items-center justify-between gap-2 pb-1">
+            <span className="text-[11px] text-slate-500">Recent addresses</span>
+            <button
+              onClick={() => {
+                try { localStorage.removeItem('nexus-live-browser-history'); } catch { /* ignore */ }
+                setAddressHistory([]);
+                setHistoryOpen(false);
+              }}
+              className="text-[11px] text-rose-400 hover:text-rose-300 py-1 cursor-pointer"
+            >
+              Clear history
+            </button>
+          </div>
           <ul className="space-y-1">
             {addressHistory.map((u) => (
               <li key={u}>

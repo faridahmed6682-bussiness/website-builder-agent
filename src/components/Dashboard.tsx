@@ -4,7 +4,8 @@
 // status (which model/key is serving, failover state) + Projects (reopen,
 // continue, edit, redeploy) + Jobs (background jobs).
 // The FreeLLMAPI standalone dashboard is not needed day-to-day.
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
+import { useModalKeyboard } from '../lib/useModalKeyboard';
 import { X, Key, BarChart3, Link2, FolderOpen, Clock, Plus, Trash2, Play, ExternalLink, Loader2, Copy, ChevronRight, ArrowLeft, MessageSquare } from 'lucide-react';
 import { DeployButton } from './DeployButton';
 import { parseJsonSafe } from './SecretsModal';
@@ -318,6 +319,9 @@ interface DashboardProps {
 }
 
 export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectProject, onSelectSession, currentSessionId, sessionSwitchDisabled, googleAuth }) => {
+  const { dialogRef } = useModalKeyboard(open, onClose);
+  const addingKeyRef = useRef(false);
+  const [addingKey, setAddingKey] = useState(false);
   const [tab, setTab] = useState<Tab>('keys');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -392,7 +396,9 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
   }, [open, tab, load]);
 
   const addKey = async () => {
-    if (!newKey.trim()) return;
+    if (!newKey.trim() || addingKeyRef.current) return;
+    addingKeyRef.current = true;
+    setAddingKey(true);
     setLoading(true);
     try {
       const res = await fetch('/api/router/keys', {
@@ -406,7 +412,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
       await loadJson(res);
       setNewKey('');
       void load();
-    } catch (e: unknown) { setError(errorMessage(e)); } finally { setLoading(false); }
+    } catch (e: unknown) { setError(errorMessage(e)); } finally { addingKeyRef.current = false; setAddingKey(false); setLoading(false); }
   };
 
   const removeKey = async (id: string) => {
@@ -523,9 +529,9 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
     }
 
     setBulkResults(results);
-    if (results.some((r) => r.status === 'added')) {
-      setBulkText('');
-    }
+    // R2-P2-S25-L1: keep failed/unrecognized lines for fix/retry —
+    // only added/exists lines leave the box.
+    setBulkText(lines.filter((_, i) => results[i]?.status === 'failed' || results[i]?.status === 'unrecognized').join('\n'));
     setBulkBusy(false);
     void load();
   };
@@ -756,15 +762,17 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
 
   return (
     <div className="fixed inset-0 z-[110] flex items-center justify-center bg-black/70 p-4" onClick={onClose}>
-      <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-2xl max-h-[85vh] flex flex-col" onClick={(e) => { e.stopPropagation(); }}>
+      <div ref={dialogRef} role="dialog" aria-modal="true" aria-label="Dashboard" tabIndex={-1} className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-2xl max-h-[85vh] flex flex-col" onClick={(e) => { e.stopPropagation(); }}>
         <div className="flex items-center justify-between px-5 py-4 border-b border-slate-800">
           <h3 className="text-white font-bold">Dashboard</h3>
-          <button onClick={onClose} aria-label="Close dashboard" className="p-1.5 text-slate-400 hover:text-white"><X className="w-5 h-5" /></button>
+          <button data-modal-autofocus onClick={onClose} aria-label="Close dashboard" className="p-1.5 text-slate-400 hover:text-white"><X className="w-5 h-5" /></button>
         </div>
-        <div className="flex gap-1 px-5 pt-3 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+        <div role="tablist" aria-label="Dashboard sections" className="flex gap-1 px-5 pt-3 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
           {tabs.map((t) => (
             <button
               key={t.id}
+              role="tab"
+              aria-selected={tab === t.id}
               onClick={() => { setTab(t.id); setSelectedJobId(null); }}
               className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold flex-shrink-0 whitespace-nowrap ${tab === t.id ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`}
             >
@@ -828,7 +836,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                 ))}
               </div>
               <div className="flex gap-2">
-                <select value={newProvider} onChange={(e) => { setNewProvider(e.target.value); }} className="bg-slate-800 border border-slate-700 rounded-xl px-2 py-2 text-xs text-white">
+                <select aria-label="Key provider" value={newProvider} onChange={(e) => { setNewProvider(e.target.value); }} className="bg-slate-800 border border-slate-700 rounded-xl px-2 py-2 text-xs text-white">
                   <option value="gemini">Gemini</option>
                   <option value="groq">Groq</option>
                   <option value="openrouter">OpenRouter</option>
@@ -837,10 +845,10 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                   type="password"
                   value={newKey}
                   onChange={(e) => { setNewKey(e.target.value); }}
-                  placeholder="Paste a provider API key…"
+                  placeholder="Paste a provider API key…" aria-label="Provider API key"
                   className="flex-1 bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none"
                 />
-                <button onClick={() => void addKey()} disabled={!newKey.trim()} className="px-3 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-xl text-xs font-semibold flex items-center gap-1">
+                <button onClick={() => void addKey()} disabled={!newKey.trim() || addingKey} className="px-3 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-xl text-xs font-semibold flex items-center gap-1">
                   <Plus className="w-3.5 h-3.5" /> Add
                 </button>
               </div>
@@ -855,7 +863,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                   type="text"
                   value={bulkGroup}
                   onChange={(e) => { setBulkGroup(e.target.value); }}
-                  placeholder="Gmail / Group নাম (ঐচ্ছিক, যেমন account1@gmail.com)"
+                  placeholder="Gmail / Group নাম (ঐচ্ছিক, যেমন account1@gmail.com)" aria-label="Gmail / group name (optional)"
                   className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none mb-2"
                 />
                 <textarea
@@ -863,6 +871,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                   onChange={(e) => { setBulkText(e.target.value); }}
                   placeholder={'AIza… / AQ.…\ngsk_…\nsk-or-v1-…'}
                   rows={4}
+                  aria-label="Bulk API keys, one per line"
                   className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none font-mono resize-y"
                 />
                 <div className="flex items-center gap-2 mt-2">
@@ -1166,7 +1175,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                       value={jobPrompt}
                       onChange={(e) => { setJobPrompt(e.target.value); }}
                       maxLength={8000}
-                      placeholder='e.g. "Build me a shop website by morning" (max 8000 characters)'
+                      placeholder='e.g. "Build me a shop website by morning" (max 8000 characters)' aria-label="Background job prompt"
                       className="flex-1 bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none"
                     />
                     <button onClick={() => void createJob()} disabled={!jobPrompt.trim() || creatingJob} className="px-3 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-xl text-xs font-semibold">{creatingJob ? 'Queueing…' : 'Queue job'}</button>
@@ -1177,14 +1186,10 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                     {jobs.map((j) => (
                       <div
                         key={j.id}
-                        onClick={() => { setSelectedJobId(j.id); }}
-                        role="button"
-                        tabIndex={0}
-                        onKeyDown={(e) => { if (e.key === 'Enter') setSelectedJobId(j.id); }}
-                        className="bg-slate-800 border border-slate-700 hover:border-slate-500 cursor-pointer rounded-xl px-3 py-2.5 text-xs"
+                        className="bg-slate-800 border border-slate-700 hover:border-slate-500 rounded-xl px-3 py-2.5 text-xs"
                       >
                         <div className="flex items-center justify-between gap-2">
-                          <span className="text-white font-medium truncate">{j.prompt}</span>
+                          <button type="button" onClick={() => { setSelectedJobId(j.id); }} className="text-white font-medium truncate text-left cursor-pointer min-w-0" aria-label={`Open job: ${j.prompt}`}>{j.prompt}</button>
                           <span className="flex items-center gap-1 shrink-0">
                             <span className={`px-2 py-0.5 rounded-md ${j.status === 'done' ? 'bg-emerald-500/10 text-emerald-300' : j.status === 'failed' ? 'bg-rose-500/10 text-rose-300' : j.status === 'working' ? 'bg-sky-500/10 text-sky-300' : 'bg-slate-700 text-slate-300'}`}>{j.status}</span>
                             <ChevronRight className="w-3.5 h-3.5 text-slate-500" />

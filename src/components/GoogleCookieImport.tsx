@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Cookie, ChevronDown, Upload, Trash2, RefreshCw, CheckCircle2, AlertTriangle } from 'lucide-react';
 import { cn } from '../lib/utils';
+import { parseJsonSafe, SERVER_WAKING_MESSAGE } from './SecretsModal';
 
 /**
  * Sign-in cookie import for the live browser — two sections sharing
@@ -62,7 +63,11 @@ async function callCookieStore(
     headers: { 'Content-Type': 'application/json' },
     ...(body ? { body: JSON.stringify(body) } : {}),
   });
-  const json: unknown = await res.json().catch(() => ({}));
+  const json: unknown = await parseJsonSafe(res);
+  // R2-P2-S25-M4: 2xx wake-up HTML is not "0 cookies / deleted" — it
+  // never reached the worker. Throw so input is kept and no false
+  // deletion is claimed.
+  if (res.ok && !isRecord(json)) throw new Error(SERVER_WAKING_MESSAGE);
   if (!res.ok) {
     const message = isRecord(json) && typeof json.error === 'string'
       ? json.error
@@ -121,7 +126,9 @@ const CookieImportSection: React.FC<CookieImportSectionProps> = ({
   const fileContentRef = useRef('');
   const fileInputRef = useRef<HTMLInputElement>(null);
 
+  const busy = importing || clearing || refreshing;
   const refreshStatus = async () => {
+    if (busy) return;
     setRefreshing(true);
     try {
       const s = await callCookieStore(endpoint, 'GET');
@@ -162,9 +169,17 @@ const CookieImportSection: React.FC<CookieImportSectionProps> = ({
 
   const handleFile = async (file: File | undefined) => {
     if (!file) return;
+    // R2-P2-S25-L11: cap before reading the whole file into memory.
+    if (file.size > 2 * 1024 * 1024) {
+      setMsg({ kind: 'err', text: 'ফাইলটি অনেক বড় (2 MB-এর বেশি) — এটি cookies.txt ফাইল নয় বলে মনে হচ্ছে।' });
+      if (fileInputRef.current) fileInputRef.current.value = '';
+      return;
+    }
     try {
       const text = await file.text();
       fileContentRef.current = text;
+      // R2-P2-S25-L11: one explicit source — picking a file clears paste.
+      setPasteText('');
       setFileName(file.name);
       setFileLines(text.split('\n').filter((l) => l.trim() && !l.trim().startsWith('#')).length);
       setMsg(null);
@@ -174,6 +189,7 @@ const CookieImportSection: React.FC<CookieImportSectionProps> = ({
   };
 
   const handleImport = async () => {
+    if (busy) return;
     const cookiesText = fileContentRef.current || pasteText;
     if (!cookiesText.trim()) {
       setMsg({ kind: 'err', text: 'প্রথমে cookies.txt ফাইলটি বেছে নিন, অথবা নিচের বাক্সে তার বিষয়বস্তু পেস্ট করুন।' });
@@ -212,6 +228,9 @@ const CookieImportSection: React.FC<CookieImportSectionProps> = ({
   };
 
   const handleClear = async () => {
+    if (busy) return;
+    // R2-P2-S25-L11: destructive + only copy — confirm first.
+    if (!window.confirm('সংরক্ষিত সাইন-ইন মুছে ফেলবেন? আবার import করতে cookies.txt ফাইলটি লাগবে।')) return;
     setClearing(true);
     setMsg(null);
     try {
@@ -245,6 +264,7 @@ const CookieImportSection: React.FC<CookieImportSectionProps> = ({
         className="w-full flex items-center gap-2 px-3 py-1.5 text-left hover:bg-slate-800/40 transition-colors cursor-pointer"
         title={title}
         aria-label={title}
+        aria-expanded={open}
       >
         <span className="relative flex-shrink-0">
           <Cookie className={cn('w-3.5 h-3.5', iconClassName)} />
@@ -281,12 +301,15 @@ const CookieImportSection: React.FC<CookieImportSectionProps> = ({
             </button>
             {fileName && (
               <span className="text-[11px] text-slate-400">
-                {fileName} · {fileLines}টি cookie লাইন
+                উৎস: {fileName} · {fileLines}টি cookie লাইন
               </span>
+            )}
+            {!fileName && pasteText.trim() && (
+              <span className="text-[11px] text-slate-400">উৎস: পেস্ট করা লেখা</span>
             )}
             <button
               onClick={() => void refreshStatus()}
-              disabled={refreshing}
+              disabled={busy}
               className="p-1.5 text-slate-400 hover:text-white rounded-lg transition-colors cursor-pointer disabled:opacity-50"
               title="অবস্থা আবার যাচাই করুন"
               aria-label="অবস্থা আবার যাচাই করুন"
@@ -298,7 +321,17 @@ const CookieImportSection: React.FC<CookieImportSectionProps> = ({
           {/* Paste fallback */}
           <textarea
             value={pasteText}
-            onChange={(e) => { setPasteText(e.target.value); }}
+            onChange={(e) => {
+              setPasteText(e.target.value);
+              // R2-P2-S25-L11: typing/pasting makes paste the source —
+              // drop any earlier-picked file so it cannot silently win.
+              if (e.target.value && fileContentRef.current) {
+                fileContentRef.current = '';
+                setFileName(null);
+                setFileLines(0);
+                if (fileInputRef.current) fileInputRef.current.value = '';
+              }
+            }}
             placeholder="অথবা এখানে cookies.txt-এর বিষয়বস্তু পেস্ট করুন…"
             spellCheck={false}
             rows={3}
@@ -319,7 +352,7 @@ const CookieImportSection: React.FC<CookieImportSectionProps> = ({
           <div className="flex items-center gap-2 flex-wrap">
             <button
               onClick={() => void handleImport()}
-              disabled={importing || !hasInput}
+              disabled={busy || !hasInput}
               className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-lg text-xs font-semibold transition-colors cursor-pointer"
             >
               {importing ? 'Import হচ্ছে…' : 'Import করুন'}
@@ -327,7 +360,7 @@ const CookieImportSection: React.FC<CookieImportSectionProps> = ({
             {status?.stored && (
               <button
                 onClick={() => void handleClear()}
-                disabled={clearing}
+                disabled={busy}
                 className="px-3 py-1.5 bg-slate-700 hover:bg-slate-600 disabled:opacity-50 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
               >
                 <Trash2 className="w-3.5 h-3.5" />

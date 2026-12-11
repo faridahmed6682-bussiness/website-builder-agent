@@ -32,6 +32,7 @@ import {
 import { cn } from '../lib/utils';
 import { getFileExtension, renderHighlightedLine } from '../lib/codeSyntax';
 import type { CheckpointHistoryEntry } from '../lib/db';
+import { parseJsonSafe } from './SecretsModal';
 
 export interface ExplorerProjectVersion {
   id: string;
@@ -225,6 +226,14 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
   const [loadingDirs, setLoadingDirs] = useState<Record<string, boolean | undefined>>({});
   const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean | undefined>>({ [EXPLORER_PROJECTS_ROOT]: true });
   const [treeError, setTreeError] = useState<string | null>(null);
+  // R2-P2-S25-L14: per-directory load errors (not just the root) and a
+  // generation guard so a slow fetch for session A cannot bleed into B.
+  const [dirErrors, setDirErrors] = useState<Record<string, string | undefined>>({});
+  const fetchGenRef = useRef(0);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [exportNotice, setExportNotice] = useState<string | null>(null);
+  const [showAllLines, setShowAllLines] = useState(false);
+  const exportButtonRef = useRef<HTMLButtonElement>(null);
 
   const [openTabs, setOpenTabs] = useState<string[]>(() => [selectedArtifact]);
 
@@ -266,6 +275,9 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
   // Reset explorer state whenever switching sessions so another session's
   // open tabs, directory cache, or workspace view never bleed across chats.
   useEffect(() => {
+    fetchGenRef.current += 1;
+    setDirErrors({});
+    setShowAllLines(false);
     const defaultTab = normalizeRelPath(
       currentSessionId ? `projects/${currentSessionId}/index.html` : 'projects/index.html'
     );
@@ -277,6 +289,8 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
     setSearchQuery('');
     setTreeError(null);
   }, [currentSessionId]);
+
+  useEffect(() => { setShowAllLines(false); setExportNotice(null); }, [selectedArtifact]);
 
   // Keep selectedArtifact inside openTabs when changed externally
   useEffect(() => {
@@ -300,83 +314,67 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
   const fetchDir = useCallback(async (dirPath: string, force = false) => {
     const key = dirPath === '' ? EXPLORER_PROJECTS_ROOT : normalizeRelPath(dirPath) || EXPLORER_PROJECTS_ROOT;
     if (!force && key in dirCache) return;
+    const gen = fetchGenRef.current;
+    const isCurrent = (): boolean => fetchGenRef.current === gen;
     setLoadingDirs((prev) => ({ ...prev, [key]: true }));
     if (key === EXPLORER_PROJECTS_ROOT || key === sessionDirPrefix) setTreeError(null);
+    const synthesize = (): boolean => {
+      if (!(sessionFiles.length > 0 && sessionDirPrefix && (key === sessionDirPrefix || key.startsWith(`${sessionDirPrefix}/`)))) return false;
+      const synthesizedMap = new Map<string, DirItem>();
+      const prefix = `${key}/`;
+      for (const fp of sessionFiles) {
+        if (!fp.startsWith(prefix)) continue;
+        const rest = fp.slice(prefix.length);
+        const segs = rest.split('/');
+        if (segs.length > 1) {
+          const dirName = segs[0];
+          const dirPath2 = `${prefix}${dirName}`;
+          if (!synthesizedMap.has(dirPath2)) synthesizedMap.set(dirPath2, { name: dirName, type: 'directory', path: dirPath2 });
+        } else if (segs.length === 1 && segs[0]) {
+          synthesizedMap.set(fp, { name: segs[0], type: 'file', path: fp });
+        }
+      }
+      if (synthesizedMap.size === 0) return false;
+      setDirCache((prev) => ({ ...prev, [key]: sortDirItems(Array.from(synthesizedMap.values())) }));
+      return true;
+    };
     try {
       const res = await fetch('/api/tools/list-dir', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ dirPath: key, explorer: true }),
       });
-      const data: unknown = await res.json();
-      if (!res.ok || !isRecord(data) || !Array.isArray(data.items) || (data.items.length === 0 && sessionFiles.length > 0 && sessionDirPrefix && (key === sessionDirPrefix || key.startsWith(`${sessionDirPrefix}/`)))) {
-        if (sessionFiles.length > 0 && sessionDirPrefix && (key === sessionDirPrefix || key.startsWith(`${sessionDirPrefix}/`))) {
-          const synthesizedMap = new Map<string, DirItem>();
-          const prefix = key === '' ? '' : `${key}/`;
-          for (const fp of sessionFiles) {
-            if (!fp.startsWith(prefix)) continue;
-            const rest = fp.slice(prefix.length);
-            const segs = rest.split('/');
-            if (segs.length > 1) {
-              const dirName = segs[0];
-              const dirPath = `${prefix}${dirName}`;
-              if (!synthesizedMap.has(dirPath)) {
-                synthesizedMap.set(dirPath, { name: dirName, type: 'directory', path: dirPath });
-              }
-            } else if (segs.length === 1 && segs[0]) {
-              synthesizedMap.set(fp, { name: segs[0], type: 'file', path: fp });
-            }
-          }
-          if (synthesizedMap.size > 0) {
-            setDirCache((prev) => ({ ...prev, [key]: sortDirItems(Array.from(synthesizedMap.values())) }));
-            return;
-          }
-        }
-        if (key === EXPLORER_PROJECTS_ROOT) setTreeError('Failed to load project files');
+      const data: unknown = await parseJsonSafe(res);
+      if (!isCurrent()) return;
+      // R2-P2-S25-L14: synthesize from sessionFiles ONLY on fetch
+      // failure — a confirmed-empty listing stays empty (deleted files
+      // must not resurrect).
+      if (!res.ok || !isRecord(data) || !Array.isArray(data.items)) {
+        if (synthesize()) return;
+        const msg = 'Failed to load files';
+        if (key === EXPLORER_PROJECTS_ROOT) setTreeError(msg);
+        setDirErrors((prev) => ({ ...prev, [key]: msg }));
         return;
       }
       const parsed: DirItem[] = [];
       for (const rawItem of data.items) {
         if (!isRecord(rawItem)) continue;
-        if (
-          typeof rawItem.name === 'string' &&
-          (rawItem.type === 'directory' || rawItem.type === 'file') &&
-          typeof rawItem.path === 'string'
-        ) {
-          parsed.push({
-            name: rawItem.name,
-            type: rawItem.type,
-            path: normalizeRelPath(rawItem.path),
-          });
+        if (typeof rawItem.name === 'string'
+          && (rawItem.type === 'directory' || rawItem.type === 'file')
+          && typeof rawItem.path === 'string') {
+          parsed.push({ name: rawItem.name, type: rawItem.type, path: normalizeRelPath(rawItem.path) });
         }
       }
+      setDirErrors((prev) => ({ ...prev, [key]: undefined }));
       setDirCache((prev) => ({ ...prev, [key]: sortDirItems(parsed) }));
     } catch {
-      if (sessionFiles.length > 0 && sessionDirPrefix && (key === sessionDirPrefix || key.startsWith(`${sessionDirPrefix}/`))) {
-        const synthesizedMap = new Map<string, DirItem>();
-        const prefix = key === '' ? '' : `${key}/`;
-        for (const fp of sessionFiles) {
-          if (!fp.startsWith(prefix)) continue;
-          const rest = fp.slice(prefix.length);
-          const segs = rest.split('/');
-          if (segs.length > 1) {
-            const dirName = segs[0];
-            const dirPath = `${prefix}${dirName}`;
-            if (!synthesizedMap.has(dirPath)) {
-              synthesizedMap.set(dirPath, { name: dirName, type: 'directory', path: dirPath });
-            }
-          } else if (segs.length === 1 && segs[0]) {
-            synthesizedMap.set(fp, { name: segs[0], type: 'file', path: fp });
-          }
-        }
-        if (synthesizedMap.size > 0) {
-          setDirCache((prev) => ({ ...prev, [key]: sortDirItems(Array.from(synthesizedMap.values())) }));
-          return;
-        }
-      }
-      if (key === EXPLORER_PROJECTS_ROOT) setTreeError('Failed to load project files');
+      if (!isCurrent()) return;
+      if (synthesize()) return;
+      const msg = 'Failed to load files';
+      if (key === EXPLORER_PROJECTS_ROOT) setTreeError(msg);
+      setDirErrors((prev) => ({ ...prev, [key]: msg }));
     } finally {
-      setLoadingDirs((prev) => ({ ...prev, [key]: false }));
+      if (isCurrent()) setLoadingDirs((prev) => ({ ...prev, [key]: false }));
     }
   }, [dirCache, sessionDirPrefix, sessionFiles]);
 
@@ -409,15 +407,21 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
     let cancelled = false;
     setSearchLoading(true);
     const timer = setTimeout(() => {
-      const safePattern = `*${q.replace(/[*?\\]/g, '')}*`;
+      const safePattern = `*${q.replace(/[*?\\[\]{}]/g, '')}*`;
       fetch('/api/tools/glob', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ pattern: safePattern, explorer: true }),
       })
-        .then((res) => res.json())
-        .then((data: unknown) => {
+        .then(async (res) => ({ res, data: await parseJsonSafe(res) }))
+        .then(({ res, data }) => {
           if (cancelled) return;
+          if (!res.ok || !isRecord(data) || !Array.isArray(data.files)) {
+            setSearchError('Server search unavailable — showing local matches only.');
+            setGlobMatches(sessionFiles.filter((f) => f.toLowerCase().includes(q.toLowerCase())));
+            return;
+          }
+          setSearchError(null);
           const files = isRecord(data) && Array.isArray(data.files)
             ? data.files
                 .filter((f): f is string => typeof f === 'string')
@@ -443,6 +447,7 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
         })
         .catch(() => {
           if (!cancelled) {
+            setSearchError('Server search unavailable — showing local matches only.');
             setGlobMatches(
               sessionFiles.filter((f) => f.toLowerCase().includes(q.toLowerCase()))
             );
@@ -505,9 +510,24 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
     onSelectArtifact(selectedArtifact);
   };
 
+  // R2-P2-S25-M7: export exactly the selected file — edited content
+  // while editing, its loaded content otherwise, session HTML ONLY for
+  // the session index, and '' is a legitimately empty file.
+  const currentExportContent = (): string | null => {
+    if (isEditingArtifact) return editedArtifactContent;
+    if (artifactContent !== null) return artifactContent;
+    const sel = normalizeRelPath(selectedArtifact);
+    const isSessionIndex = sel === 'projects/index.html'
+      || (sessionDirPrefix !== null && sel === `${sessionDirPrefix}/index.html`);
+    return isSessionIndex ? currentSessionHtml : null;
+  };
   const handleDownloadCurrentFile = () => {
-    const content = artifactContent ?? currentSessionHtml ?? '';
-    if (!content) return;
+    const content = currentExportContent();
+    if (content === null) {
+      setExportNotice('This file has not loaded yet — wait for it to load before downloading.');
+      return;
+    }
+    setExportNotice(null);
     const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -561,6 +581,13 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
       );
     }
     if (!items || items.length === 0) {
+      if (dirErrors[dirPath]) {
+        return (
+          <div className="py-1 text-[11px] text-rose-400" style={{ paddingLeft: `${String(depth * 14 + 24)}px` }}>
+            {dirErrors[dirPath]} — tap refresh to retry
+          </div>
+        );
+      }
       return depth > 0 ? (
         <div
           className="py-1 text-[11px] text-slate-600 italic"
@@ -687,9 +714,12 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
           </button>
 
           <button
+            ref={exportButtonRef}
             type="button"
             onClick={() => { setExportMenuOpen((v) => !v); }}
             aria-expanded={exportMenuOpen}
+            aria-haspopup="menu"
+            onKeyDown={(e) => { if (e.key === 'Escape') setExportMenuOpen(false); }}
             className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium text-slate-200 hover:bg-[#26282d] border border-[#2a2b30] transition-colors cursor-pointer whitespace-nowrap shrink-0"
           >
             <span>Export</span>
@@ -698,13 +728,12 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
 
           {exportMenuOpen && (
             <>
-              <button
-                type="button"
-                aria-label="Close export menu"
-                onClick={() => { setExportMenuOpen(false); }}
+              <div
+                aria-hidden="true"
+                onClick={() => { setExportMenuOpen(false); exportButtonRef.current?.focus(); }}
                 className="fixed inset-0 z-40 cursor-default"
               />
-              <div className="absolute right-0 top-full mt-1.5 w-52 bg-[#1f2024] border border-[#32343a] rounded-xl p-1.5 shadow-2xl z-50">
+              <div role="menu" onKeyDown={(e) => { if (e.key === 'Escape') { setExportMenuOpen(false); exportButtonRef.current?.focus(); } }} className="absolute right-0 top-full mt-1.5 w-52 bg-[#1f2024] border border-[#32343a] rounded-xl p-1.5 shadow-2xl z-50">
                 <button
                   type="button"
                   onClick={() => {
@@ -727,8 +756,9 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    const contentToCopy = artifactContent ?? currentSessionHtml ?? '';
-                    if (!contentToCopy || !navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') return;
+                    const contentToCopy = currentExportContent();
+                    if (contentToCopy === null) { setExportNotice('This file has not loaded yet — wait for it to load before copying.'); return; }
+                    if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') return;
                     // R2-P1-S25-L7: only flip to "Copied Code" once the
                     // write lands — onCopyCode() is what sets copiedCode,
                     // so a rejected write must not call it (and the menu
@@ -855,7 +885,9 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
               {/* Explorer scrollable tree */}
               <div className="flex-1 overflow-y-auto px-1.5 py-2 space-y-0.5">
                 {searchOpen && searchQuery.trim() ? (
-                  searchLoading ? (
+                  <>
+                  {searchError && <p className="px-2 py-1 text-[11px] text-amber-400">{searchError}</p>}
+                  {searchLoading ? (
                     <p className="px-2 py-2 text-xs text-slate-500">Searching…</p>
                   ) : !globMatches || globMatches.length === 0 ? (
                     <p className="px-2 py-2 text-xs text-slate-500">No matching files</p>
@@ -888,7 +920,8 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
                         </button>
                       );
                     })
-                  )
+                  )}
+                  </>
                 ) : explorerScope === 'session' ? (
                   <>
                     {/* Active Session Only (prevents cross-session / host workspace bleed) */}
@@ -973,7 +1006,7 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
           <section className="flex-1 min-w-0 flex flex-col bg-[#131314] overflow-hidden">
             {/* Open File Tabs & Editor Controls */}
             <div className="h-10 border-b border-[#24252a] bg-[#18191b] px-2 flex items-center justify-between gap-2 flex-shrink-0">
-              <div className="flex items-center gap-1 min-w-0 overflow-x-auto no-scrollbar">
+              <div role="tablist" aria-label="Open files" className="flex items-center gap-1 min-w-0 overflow-x-auto no-scrollbar">
                 {!explorerOpen && (
                   <button
                     type="button"
@@ -986,28 +1019,45 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
                   </button>
                 )}
 
-                {openTabs.map((tabPath) => {
+                {openTabs.map((tabPath, tabIdx) => {
                   const tabName = tabPath.split('/').pop() || tabPath;
                   const isActive = normalizedSelected === tabPath;
                   return (
                     <div
                       key={tabPath}
-                      role="tab"
-                      aria-selected={isActive}
-                      onClick={() => { onSelectArtifact(tabPath); }}
-                      title={tabPath}
                       className={cn(
-                        'group inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs cursor-pointer transition-colors whitespace-nowrap shrink-0',
-                        isActive
-                          ? 'bg-[#2b2d33] text-white font-medium'
-                          : 'text-slate-400 hover:text-slate-200 hover:bg-[#222428]'
+                        'group inline-flex items-center gap-0.5 pl-2.5 pr-1 py-0.5 rounded-full text-xs transition-colors whitespace-nowrap shrink-0',
+                        isActive ? 'bg-[#2b2d33] text-white font-medium' : 'text-slate-400 hover:text-slate-200 hover:bg-[#222428]'
                       )}
                     >
-                      <FileIcon fileName={tabName} />
-                      <span className="max-w-[140px] truncate">{tabName}</span>
-                      {/* R2 N5: tab close is p-1.5 (24px target) — the
-                          16px target missed and tapped the tab itself
-                          instead of closing it. */}
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={isActive}
+                        tabIndex={isActive ? 0 : -1}
+                        data-tab-path={tabPath}
+                        onClick={() => { onSelectArtifact(tabPath); }}
+                        onKeyDown={(e) => {
+                          // R2-P2-S25-L15: arrow/Home/End tab keyboard nav.
+                          let nextIdx: number | null = null;
+                          if (e.key === 'ArrowRight') nextIdx = (tabIdx + 1) % openTabs.length;
+                          else if (e.key === 'ArrowLeft') nextIdx = (tabIdx - 1 + openTabs.length) % openTabs.length;
+                          else if (e.key === 'Home') nextIdx = 0;
+                          else if (e.key === 'End') nextIdx = openTabs.length - 1;
+                          if (nextIdx === null) return;
+                          e.preventDefault();
+                          const nextPath = openTabs[nextIdx];
+                          onSelectArtifact(nextPath);
+                          requestAnimationFrame(() => {
+                            document.querySelector<HTMLElement>(`[data-tab-path="${CSS.escape(nextPath)}"]`)?.focus();
+                          });
+                        }}
+                        title={tabPath}
+                        className="inline-flex items-center gap-1.5 py-0.5 cursor-pointer"
+                      >
+                        <FileIcon fileName={tabName} />
+                        <span className="max-w-[140px] truncate">{tabName}</span>
+                      </button>
                       {openTabs.length > 1 && (
                         <button
                           type="button"
@@ -1091,8 +1141,9 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
                     <button
                       type="button"
                       onClick={() => {
-                        const contentToCopy = artifactContent ?? currentSessionHtml ?? '';
-                        if (!contentToCopy || !navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') return;
+                        const contentToCopy = currentExportContent();
+                        if (contentToCopy === null) { setExportNotice('This file has not loaded yet — wait for it to load before copying.'); return; }
+                    if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') return;
                         // R2-P1-S25-L7: only flip to the "Copied" check
                         // once the write lands — onCopyCode() is what
                         // sets copiedCode, so a rejected write must not
@@ -1134,6 +1185,7 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
                     <span className="truncate">{artifactSaveError || 'Save failed'}</span>
                   </span>
                 )}
+                {exportNotice && <span className="text-amber-400 truncate max-w-[220px]" title={exportNotice}>{exportNotice}</span>}
                 <span className="font-mono tabular-nums text-slate-500">
                   {isEditingArtifact ? editLinesCount : codeLines.length} lines
                 </span>
@@ -1148,9 +1200,8 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
                   aria-hidden="true"
                   className="w-10 sm:w-12 py-3 pr-2.5 text-right select-none font-mono text-xs leading-6 text-[#6e7681] bg-[#18191b] border-r border-[#24252a] overflow-hidden tabular-nums shrink-0"
                 >
-                  {Array.from({ length: editLinesCount }, (_, idx) => (
-                    <div key={idx}>{idx + 1}</div>
-                  ))}
+                  {/* R2-P2-S25-L15: one text node, not one div per line. */}
+                  <div className="whitespace-pre">{Array.from({ length: editLinesCount }, (_, idx) => String(idx + 1)).join('\n')}</div>
                 </div>
                 <textarea
                   ref={textareaRef}
@@ -1189,7 +1240,9 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
             ) : (
               <div className="flex-1 overflow-auto bg-[#18191b] py-3 font-mono text-xs leading-6">
                 <div className={cn('min-w-full', wordWrap ? 'w-full' : 'w-max')}>
-                  {codeLines.map((line, idx) => {
+                  {/* R2-P2-S25-L15: cap rendered rows so a huge file does
+                      not freeze the phone; Show all is explicit. */}
+                  {(showAllLines ? codeLines : codeLines.slice(0, 1500)).map((line, idx) => {
                     const useHighlight = idx < 2500 && line.length <= 600;
                     return (
                       <div
@@ -1210,6 +1263,12 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
                       </div>
                     );
                   })}
+                  {!showAllLines && codeLines.length > 1500 && (
+                    <div className="px-3 py-3 text-xs text-slate-400 flex flex-wrap items-center gap-2">
+                      <span>Showing first 1500 of {codeLines.length} lines.</span>
+                      <button type="button" onClick={() => { setShowAllLines(true); }} className="px-2.5 py-1 bg-[#26282d] hover:bg-[#32343b] text-slate-200 rounded-md font-medium cursor-pointer">Show all lines</button>
+                    </div>
+                  )}
                 </div>
               </div>
             )}

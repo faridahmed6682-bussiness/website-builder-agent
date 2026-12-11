@@ -104,15 +104,16 @@ export const ActionHistoryAccordion: React.FC<ActionHistoryAccordionProps> = ({
       <div className="w-full px-4 py-3 flex items-center justify-between hover:bg-slate-800/60 transition-colors text-left gap-2">
         <button
           onClick={() => { setIsOpen(!isOpen); }}
+          aria-expanded={isOpen}
           className="flex-1 flex items-center gap-2.5 min-w-0 cursor-pointer text-left"
         >
-          <div className="text-slate-200 font-semibold flex items-center gap-2 text-xs flex-shrink-0">
+          <div className="text-slate-200 font-semibold flex items-center gap-2 text-xs min-w-0">
             {isLoading ? (
               <Loader2 className="w-3.5 h-3.5 text-sky-400 animate-spin" />
             ) : (
               <span className="text-slate-400">📋</span>
             )}
-            <span>{isLoading ? (runningSteps.length > 0 ? runningSteps.slice(0, 2).map(s => s.label).join(' • ') + (runningSteps.length > 2 ? ` (+${String(runningSteps.length - 2)} more)` : '') : 'Working...') : 'Action history'}</span>
+            <span className="truncate" title={isLoading && runningSteps.length > 0 ? runningSteps.map(s => s.label).join(' • ') : undefined}>{isLoading ? (runningSteps.length > 0 ? runningSteps.slice(0, 2).map(s => s.label).join(' • ') + (runningSteps.length > 2 ? ` (+${String(runningSteps.length - 2)} more)` : '') : 'Working...') : 'Action history'}</span>
           </div>
           <span className="px-2 py-0.5 rounded-full bg-slate-800 text-[10px] text-slate-400 font-mono border border-slate-700/60 flex-shrink-0">
             {steps.length} {steps.length === 1 ? 'step' : 'steps'}
@@ -132,6 +133,7 @@ export const ActionHistoryAccordion: React.FC<ActionHistoryAccordionProps> = ({
                 return next;
               });
             }}
+            aria-expanded={showDetails}
             className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[10px] font-medium border border-slate-700 transition-colors cursor-pointer"
           >
             {showDetails ? 'Hide details' : 'Show details'}
@@ -141,6 +143,8 @@ export const ActionHistoryAccordion: React.FC<ActionHistoryAccordionProps> = ({
           </div>
           <button
             onClick={() => { setIsOpen(!isOpen); }}
+            aria-expanded={isOpen}
+            aria-label={isOpen ? 'Collapse action history' : 'Expand action history'}
             className="cursor-pointer text-slate-400 p-1"
           >
             {isOpen ? (
@@ -199,14 +203,8 @@ export const ActionHistoryAccordion: React.FC<ActionHistoryAccordionProps> = ({
                 return (
                   <div
                     key={stepKey}
-                    onClick={() => {
-                      if (hasDetailsContent && !showDetails) {
-                        toggleStep(stepKey);
-                      }
-                    }}
                     className={cn(
                       "flex flex-col py-1.5 px-2 rounded-lg transition-all",
-                      hasDetailsContent && !showDetails && "cursor-pointer",
                       step.status === 'running'
                         ? "bg-sky-500/10 border border-sky-500/20"
                         : step.status === 'error' || step.isError
@@ -214,7 +212,13 @@ export const ActionHistoryAccordion: React.FC<ActionHistoryAccordionProps> = ({
                           : "hover:bg-slate-800/40"
                     )}
                   >
-                    <div className="flex items-start gap-2.5 w-full">
+                    <button
+                      type="button"
+                      disabled={!hasDetailsContent || showDetails}
+                      aria-expanded={hasDetailsContent ? isExpanded : undefined}
+                      onClick={() => { toggleStep(stepKey); }}
+                      className="flex items-start gap-2.5 w-full text-left cursor-pointer disabled:cursor-default"
+                    >
                       <div className="mt-0.5 flex-shrink-0">
                         {getStepIcon(step)}
                       </div>
@@ -258,7 +262,7 @@ export const ActionHistoryAccordion: React.FC<ActionHistoryAccordionProps> = ({
                           </span>
                         )}
                       </div>
-                    </div>
+                    </button>
 
                     {/* Step Details Body */}
                     {isExpanded && hasDetailsContent && (

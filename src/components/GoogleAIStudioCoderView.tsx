@@ -175,6 +175,7 @@ interface SpeechRecognitionAlternative {
 }
 
 interface SpeechRecognitionResult {
+  isFinal?: boolean;
   0: SpeechRecognitionAlternative;
   readonly length: number;
   [index: number]: SpeechRecognitionAlternative;
@@ -194,9 +195,10 @@ interface SpeechRecognitionInstance {
   lang: string;
   interimResults: boolean;
   onresult: ((event: SpeechRecognitionEvent) => void) | null;
-  onerror: (() => void) | null;
+  onerror: ((event: { error?: string }) => void) | null;
   onend: (() => void) | null;
   start(): void;
+  stop(): void;
 }
 
 interface SpeechRecognitionConstructor {
@@ -535,13 +537,19 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
     setVersionsLoading(true);
     try {
       const res = await fetch(`/api/projects/${encodeURIComponent(sessionId)}/versions`);
-      const data: unknown = await res.json();
+      const data: unknown = await parseJsonSafe(res);
       // CLI-M1: ignore a slow load that resolves after a session switch.
       if (sessionId !== currentSessionIdRef.current) return;
-      setVersions(isRecord(data) && Array.isArray(data.versions) ? data.versions.filter(isProjectVersion) : []);
+      // R2-P2-S25-L18: wake-up/error keeps the previous list + notice,
+      // never silently empties history.
+      if (!res.ok || !isRecord(data) || !Array.isArray(data.versions)) {
+        setVersionNotice('⚠ সার্ভার জেগে উঠছে — ভার্সন ইতিহাস এখন লোড করা যায়নি, আগের তালিকাই দেখানো হচ্ছে');
+        return;
+      }
+      setVersions(data.versions.filter(isProjectVersion));
     } catch {
       if (sessionId !== currentSessionIdRef.current) return;
-      setVersions([]);
+      setVersionNotice('⚠ ভার্সন ইতিহাস লোড করা যায়নি — আগের তালিকাই দেখানো হচ্ছে');
     } finally {
       if (sessionId === currentSessionIdRef.current) setVersionsLoading(false);
     }
@@ -736,6 +744,8 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
 
   const handleRestoreVersion = async (version: ProjectVersion) => {
     if (!currentSessionId || restoringVersionId) return;
+    if (!window.confirm('এই ভার্সনে ফিরে যাবেন? বর্তমান ফাইলগুলো এই ভার্সনের ফাইল দিয়ে বদলে যাবে।')) return;
+    const forSession = currentSessionId;
     setRestoringVersionId(version.id);
     setVersionNotice(null);
     try {
@@ -752,6 +762,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       if (data === null) throw new Error('সার্ভার জেগে উঠছে — কয়েক সেকেন্ড পরে আবার চেষ্টা করুন');
       const body = isRecord(data) ? data : {};
       if (!res.ok || !asBoolean(body.success)) throw new Error(asString(body.error) || 'Restore failed.');
+      if (currentSessionIdRef.current !== forSession) return;
       // Preview remount: the iframe renders currentSessionHtml via
       // srcDoc when set, so sync it from the restored index.html, then
       // bump previewKey so the URL-served iframe reloads too.
@@ -876,8 +887,11 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       try {
         await navigator.share({ title: currentSessionTitle || 'Nexus Preview', url: shareUrl });
         return;
-      } catch {
-        // Dismissed or failed — fall through to clipboard.
+      } catch (err: unknown) {
+        // R2-P2-S25-L21: user dismissed the share sheet — respect it,
+        // do not overwrite their clipboard.
+        if (err instanceof Error && err.name === 'AbortError') return;
+        // Other failures fall through to clipboard.
       }
     }
     await handleCopyShareLink();
@@ -985,22 +999,26 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   const refreshLiveModels = useCallback(async () => {
     try {
       const res = await fetch('/api/models/chain');
-      if (!res.ok) return;
-      const data: unknown = await res.json();
-      if (data && typeof data === 'object') {
-        const rec = data as { byTask?: Partial<Record<ModelTaskTab, LiveModelOption[]>>; preferences?: Partial<Record<SelectableModelTask, string>> };
-        if (rec.byTask && typeof rec.byTask === 'object') {
-          setModelsByTask(rec.byTask);
+      const data: unknown = await parseJsonSafe(res);
+      if (!res.ok || !isRecord(data)) return;
+      // R2-P2-S25-L18: narrow payload shapes; server preferences REPLACE
+      // local ones so server-deleted prefs disappear too.
+      if (isRecord(data.byTask)) {
+        const byTask: Partial<Record<ModelTaskTab, LiveModelOption[]>> = {};
+        for (const [task, list] of Object.entries(data.byTask)) {
+          if (!Array.isArray(list)) continue;
+          byTask[task as ModelTaskTab] = list.filter((m): m is LiveModelOption =>
+            isRecord(m) && typeof m.id === 'string' && typeof m.label === 'string');
         }
-        if (rec.preferences && typeof rec.preferences === 'object') {
-          setTaskModelPrefs((prev) => {
-            const merged = { ...prev, ...rec.preferences };
-            try {
-              localStorage.setItem('nexus_model_prefs_by_task', JSON.stringify(merged));
-            } catch { /* ignore storage errors */ }
-            return merged;
-          });
+        setModelsByTask(byTask);
+      }
+      if (isRecord(data.preferences)) {
+        const prefs: Partial<Record<SelectableModelTask, string>> = {};
+        for (const [task, model] of Object.entries(data.preferences)) {
+          if (typeof model === 'string' && model) prefs[task as SelectableModelTask] = model;
         }
+        setTaskModelPrefs(prefs);
+        try { localStorage.setItem('nexus_model_prefs_by_task', JSON.stringify(prefs)); } catch { /* ignore */ }
       }
     } catch { /* fallback to MODEL_OPTIONS */ }
   }, []);
@@ -1019,13 +1037,21 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
     setSelectedModel?.(modelId);
     setShowModelDropdown(false);
   };
-  const handleSelectModelForTask = async (task: ModelTaskTab, modelId: string) => {
+  const modelPrefChainRef = useRef<Promise<void>>(Promise.resolve());
+  const handleSelectModelForTask = (task: ModelTaskTab, modelId: string): Promise<void> => {
+    // R2-P2-S25-L18: serialize saves so concurrent task changes cannot
+    // roll back over each other.
+    const run = modelPrefChainRef.current.then(() => doSelectModelForTask(task, modelId));
+    modelPrefChainRef.current = run.catch(() => {});
+    return run;
+  };
+  const doSelectModelForTask = async (task: ModelTaskTab, modelId: string) => {
     if (task === 'voice' || task === 'tts') return;
     setModelPrefSaveError(null);
     // M4 (slice 26): keep the previous prefs so a failed save can roll
     // the optimistic choice back instead of showing a model the server
     // never stored (the next refresh then reverted it silently).
-    const prevPrefs: Partial<Record<SelectableModelTask, string>> = taskModelPrefs;
+    const prevTaskModel: string | undefined = taskModelPrefs[task];
     const nextPrefs: Partial<Record<SelectableModelTask, string>> = { ...taskModelPrefs };
     if (modelId === 'Default') {
       delete nextPrefs[task];
@@ -1041,23 +1067,32 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
     } else {
       setShowModelDropdown(false);
     }
+    const rollbackTask = (): void => {
+      setTaskModelPrefs((prev) => {
+        const next = { ...prev };
+        if (prevTaskModel === undefined) delete next[task]; else next[task] = prevTaskModel;
+        try { localStorage.setItem('nexus_model_prefs_by_task', JSON.stringify(next)); } catch { /* ignore */ }
+        return next;
+      });
+    };
     try {
       const res = await fetch('/api/models/preferences', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ task, model: modelId === 'Default' ? '' : modelId }),
       });
-      const payload = await res.json().catch(() => null) as { preferences?: Partial<Record<SelectableModelTask, string>>; error?: string } | null;
-      if (!res.ok) {
+      const rawPayload: unknown = await parseJsonSafe(res);
+      const payload = isRecord(rawPayload)
+        ? rawPayload as { preferences?: Partial<Record<SelectableModelTask, string>>; error?: string }
+        : null;
+      // R2-P2-S25-L18: 2xx non-JSON stored nothing — roll back.
+      if (!res.ok || payload === null) {
         // M4 (slice 26): only a 400 used to set an error — a 401/403/500
         // (or a wake-up HTML page, payload === null) failed silently
         // while the UI already showed the new model, which the next
         // refresh then reverted with no explanation. Roll the optimistic
         // preference back and say why.
-        setTaskModelPrefs(prevPrefs);
-        try {
-          localStorage.setItem('nexus_model_prefs_by_task', JSON.stringify(prevPrefs));
-        } catch { /* ignore storage errors */ }
+        rollbackTask();
         setModelPrefSaveError(
           payload?.error || `Could not save the model for ${task} (HTTP ${String(res.status)}) — the choice may revert on reload.`,
         );
@@ -1073,10 +1108,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       // M4: a network failure also leaves the server preference unsaved,
       // so roll the optimistic choice back and warn instead of keeping
       // a local-only preference that reverts on the next refresh.
-      setTaskModelPrefs(prevPrefs);
-      try {
-        localStorage.setItem('nexus_model_prefs_by_task', JSON.stringify(prevPrefs));
-      } catch { /* ignore storage errors */ }
+      rollbackTask();
       setModelPrefSaveError('Could not reach the server to save the model preference — the choice may revert on reload.');
     }
   };
@@ -1183,7 +1215,9 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
         if (typeof memFiles[c] === 'string') {
           foundMemContent = memFiles[c];
           setArtifactContent(foundMemContent);
-          setArtifactLoaded(true);
+          // R2-P2-S25-L19: cache-seeded content is display-only until
+          // the disk read confirms — Edit must not seed from stale cache.
+          setArtifactLoaded(false);
           break;
         }
       }
@@ -1202,7 +1236,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       return;
     }
 
-    if (!foundMemContent) {
+    if (foundMemContent === null) {
       setArtifactContent('Loading file...');
       setArtifactLoaded(false);
     }
@@ -1227,15 +1261,15 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       body: JSON.stringify({ filePath: selectedArtifact, explorer: true }),
       signal: controller.signal,
     })
-      .then(res => res.json())
-      .then((data: unknown) => {
+      .then(async (res) => ({ res, data: await parseJsonSafe(res) }))
+      .then(({ res, data }) => {
         if (requestedArtifact !== selectedArtifactRef.current || requestedSessionId !== currentSessionIdRef.current) return;
         const body = isRecord(data) ? data : {};
-        const content = asString(body.content);
+        const content = res.ok ? asString(body.content) : undefined;
         if (content !== undefined) {
           setArtifactContent(content);
           setArtifactLoaded(true);
-        } else if (!foundMemContent) {
+        } else if (foundMemContent === null) {
           setArtifactContent(`// ${requestedArtifact}\n// ${asString(body.error) ?? 'File ready in workspace'}`);
           setArtifactLoaded(false);
         }
@@ -1243,7 +1277,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       .catch((err: unknown) => {
         if (err instanceof Error && err.name === 'AbortError') return;
         if (requestedArtifact !== selectedArtifactRef.current || requestedSessionId !== currentSessionIdRef.current) return;
-        if (!foundMemContent) {
+        if (foundMemContent === null) {
           setArtifactContent(`// Failed to read ${requestedArtifact}`);
           setArtifactLoaded(false);
         }
@@ -1284,6 +1318,9 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       setArtifactSaveError('File has not loaded yet — wait for the real content before saving.');
       return;
     }
+    const saveArtifactPath = selectedArtifact;
+    const saveSessionId = currentSessionId;
+    const saveContent = editedArtifactContent;
     setArtifactSaveStatus('saving');
     setArtifactSaveError(null);
     try {
@@ -1298,20 +1335,22 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       const res = await fetch('/api/tools/file-write', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ filePath: selectedArtifact, content: editedArtifactContent, sessionId: currentSessionId || undefined, explorer: true }),
+        body: JSON.stringify({ filePath: saveArtifactPath, content: saveContent, sessionId: saveSessionId || undefined, explorer: true }),
       });
-      const data: unknown = await res.json().catch(() => ({}));
+      const data: unknown = await parseJsonSafe(res);
       const body = isRecord(data) ? data : {};
       if (!res.ok || asBoolean(body.success) !== true) {
         throw new Error(asString(body.error) || `Save failed (HTTP ${String(res.status)})`);
       }
-      setArtifactContent(editedArtifactContent);
+      // R2-P2-S25-L19: completion for a left session/file applies nowhere.
+      if (selectedArtifactRef.current !== saveArtifactPath || currentSessionIdRef.current !== saveSessionId) return;
+      setArtifactContent(saveContent);
       // Sync the parent's in-memory copy (e.g. currentSessionHtml backing
       // the preview srcDoc) so the edited file actually shows in preview.
-      onArtifactSaved?.(selectedArtifact, editedArtifactContent);
-      if (currentSessionId) {
-        const prefix = `projects/${currentSessionId}/`;
-        const rel = selectedArtifact.startsWith(prefix) ? selectedArtifact.slice(prefix.length) : selectedArtifact;
+      onArtifactSaved?.(saveArtifactPath, saveContent);
+      if (saveSessionId) {
+        const prefix = `projects/${saveSessionId}/`;
+        const rel = saveArtifactPath.startsWith(prefix) ? saveArtifactPath.slice(prefix.length) : saveArtifactPath;
         const key = `/${rel.replace(/^\/+/, '')}`;
         // L6 (slice 26): compute the next payload outside the updater
         // and call the parent callback there — updaters must be pure
@@ -1319,12 +1358,12 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
         // callback twice for one save).
         const base = projectFiles ?? activePf;
         if (base) {
-          const nextFiles = { ...base.files, [key]: editedArtifactContent };
+          const nextFiles = { ...base.files, [key]: saveContent };
           const nextPf: ProjectFilesPayload = { ...base, files: nextFiles };
           onProjectFilesChange?.(nextPf);
           setProjectFiles(nextPf);
         }
-        void loadProjectFiles(currentSessionId);
+        void loadProjectFiles(saveSessionId);
       }
       // Remount the preview iframe so it re-renders the saved file.
       setPreviewKey((k) => k + 1);
@@ -1368,29 +1407,51 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
     return `${String(m)}m ${String(s)}s`;
   };
 
+  const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
   const handleVoiceInput = () => {
+    // R2-P2-S25-L21: one instance, tap again to stop, errors spoken.
+    if (recognitionRef.current) {
+      recognitionRef.current.stop();
+      recognitionRef.current = null;
+      setIsListening(false);
+      return;
+    }
     const SpeechRecognition = getSpeechRecognition();
     if (!SpeechRecognition) {
-      alert("ভয়েস টাইপিংয়ের জন্য Chrome ব্রাউজার ব্যবহার করুন।");
+      setCheckpointToast('⚠ ভয়েস টাইপিংয়ের জন্য Chrome ব্রাউজার ব্যবহার করুন।');
+      setTimeout(() => { setCheckpointToast(null); }, 3000);
       return;
     }
     try {
       const recognition = new SpeechRecognition();
+      recognitionRef.current = recognition;
       recognition.lang = 'bn-BD';
       recognition.interimResults = false;
       setIsListening(true);
       recognition.onresult = (event) => {
-        const transcript = event.results[0][0].transcript;
-        // C-MED-11: functional update — text typed mid-dictation survives
-        // instead of being overwritten by the stale `input` closure.
-        setInput((prev) => (prev ? `${prev} ${transcript}` : transcript));
-        setIsListening(false);
+        const parts: string[] = [];
+        for (let i = 0; i < event.results.length; i++) {
+          const t = event.results[i]?.[0]?.transcript;
+          if (t) parts.push(t.trim());
+        }
+        const transcript = parts.join(' ').trim();
+        if (transcript) setInput((prev) => (prev ? `${prev} ${transcript}` : transcript));
       };
-      recognition.onerror = () => { setIsListening(false); };
-      recognition.onend = () => { setIsListening(false); };
+      recognition.onerror = (event) => {
+        recognitionRef.current = null;
+        setIsListening(false);
+        if (event?.error !== 'aborted') {
+          setCheckpointToast('⚠ ভয়েস শোনা যায়নি — মাইক্রোফোন অনুমতি যাচাই করে আবার চেষ্টা করুন।');
+          setTimeout(() => { setCheckpointToast(null); }, 3000);
+        }
+      };
+      recognition.onend = () => { recognitionRef.current = null; setIsListening(false); };
       recognition.start();
     } catch {
+      recognitionRef.current = null;
       setIsListening(false);
+      setCheckpointToast('⚠ ভয়েস টাইপিং শুরু করা যায়নি।');
+      setTimeout(() => { setCheckpointToast(null); }, 3000);
     }
   };
 
@@ -1434,17 +1495,21 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
     }
     return out;
   };
+  const checkpointBusyRef = useRef(false);
   const handleCheckpoint = async () => {
+    if (checkpointBusyRef.current) return;
     if (!currentSessionId) {
       setCheckpointToast("⚠ No session yet — send a message first, then save a checkpoint");
       setTimeout(() => { setCheckpointToast(null); }, 3000);
       return;
     }
+    const forSession = currentSessionId;
+    checkpointBusyRef.current = true;
     const savedAt = Date.now();
     try {
-      const files = await fetchCheckpointFiles(currentSessionId);
+      const files = await fetchCheckpointFiles(forSession);
       await saveCheckpoint({
-        id: currentSessionId,
+        id: forSession,
         savedAt,
         messages,
         currentSessionHtml,
@@ -1458,8 +1523,8 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       // never blocks the toast.
       try {
         await saveCheckpointHistoryEntry({
-          key: checkpointHistoryKey(currentSessionId, savedAt),
-          sessionId: currentSessionId,
+          key: checkpointHistoryKey(forSession, savedAt),
+          sessionId: forSession,
           savedAt,
           label: checkpointLabelFor(messages),
           messages,
@@ -1468,15 +1533,20 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
           actionSteps,
           files,
         });
-        void loadCheckpointHistory(currentSessionId);
+        if (currentSessionIdRef.current === forSession) void loadCheckpointHistory(forSession);
       } catch {
         // History write failed (storage unavailable) — the checkpoint
         // itself is saved; the history list just stays as it was.
       }
+      if (currentSessionIdRef.current !== forSession) return;
       setHasCheckpoint(true);
       setCheckpointToast("✓ Checkpoint saved at this step");
     } catch {
-      setCheckpointToast("⚠ Checkpoint could not be saved (storage unavailable)");
+      if (currentSessionIdRef.current === forSession) {
+        setCheckpointToast("⚠ Checkpoint could not be saved (storage unavailable)");
+      }
+    } finally {
+      checkpointBusyRef.current = false;
     }
     setTimeout(() => { setCheckpointToast(null); }, 3000);
   };
@@ -1502,12 +1572,23 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   // Phase 6 (H2): restore / delete one history entry. Restore reuses
   // the exact same onRestoreCheckpoint path as the single checkpoint.
   const handleRestoreHistoryEntry = async (entry: CheckpointHistoryEntry) => {
-    if (!currentSessionId || !onRestoreCheckpoint) return;
-    // The entry carries everything a Checkpoint needs except `id`
-    // (it has sessionId + key instead) — mint the Checkpoint shape.
-    const res = await onRestoreCheckpoint({ ...entry, id: entry.sessionId });
-    setCheckpointToast(historyRestoreToast(res));
-    setTimeout(() => { setCheckpointToast(null); }, 3000);
+    if (!currentSessionId || !onRestoreCheckpoint || checkpointBusyRef.current) return;
+    if (!window.confirm('এই চেকপয়েন্ট ফিরিয়ে আনবেন? বর্তমান মেসেজ ও ফাইল বদলে যাবে।')) return;
+    const forSession = currentSessionId;
+    checkpointBusyRef.current = true;
+    try {
+      const res = await onRestoreCheckpoint({ ...entry, id: entry.sessionId });
+      if (currentSessionIdRef.current !== forSession) return;
+      setCheckpointToast(historyRestoreToast(res));
+      setTimeout(() => { setCheckpointToast(null); }, 3000);
+    } catch {
+      if (currentSessionIdRef.current === forSession) {
+        setCheckpointToast('⚠ চেকপয়েন্ট ফেরানো যায়নি');
+        setTimeout(() => { setCheckpointToast(null); }, 3000);
+      }
+    } finally {
+      checkpointBusyRef.current = false;
+    }
   };
 
   const handleDeleteHistoryEntry = async (entry: CheckpointHistoryEntry) => {
@@ -1516,20 +1597,29 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
     // no confirm and no undo. Confirm first, as Dashboard.removeKey
     // does for keys.
     if (!window.confirm('Delete this checkpoint from history? This cannot be undone.')) return;
-    await deleteCheckpointHistoryEntry(entry.key);
-    setCheckpointHistory((prev) => prev.filter((e) => e.key !== entry.key));
+    try {
+      await deleteCheckpointHistoryEntry(entry.key);
+      setCheckpointHistory((prev) => prev.filter((e) => e.key !== entry.key));
+    } catch {
+      setCheckpointToast('⚠ চেকপয়েন্ট মুছতে পারা যায়নি — আবার চেষ্টা করুন');
+      setTimeout(() => { setCheckpointToast(null); }, 3000);
+    }
   };
 
   const handleRestoreCheckpoint = async () => {
-    if (!currentSessionId || !onRestoreCheckpoint) return;
+    if (!currentSessionId || !onRestoreCheckpoint || checkpointBusyRef.current) return;
+    if (!window.confirm('চেকপয়েন্ট ফিরিয়ে আনবেন? বর্তমান মেসেজ ও ফাইল বদলে যাবে।')) return;
+    const forSession = currentSessionId;
+    checkpointBusyRef.current = true;
     try {
-      const cp = await getCheckpoint(currentSessionId);
+      const cp = await getCheckpoint(forSession);
       if (!cp) {
         setCheckpointToast("⚠ No checkpoint saved for this session yet");
         setTimeout(() => { setCheckpointToast(null); }, 3000);
         return;
       }
       const res = await onRestoreCheckpoint(cp);
+      if (currentSessionIdRef.current !== forSession) return;
       // R4 M4: a partial restore toasts honestly in English here, as
       // the full-success branch does (the history path uses
       // historyRestoreToast, same rule, in Bengali). R5 L5: same
@@ -1537,8 +1627,12 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       setCheckpointToast(res && res.written ? (res.skippedFiles && res.skippedFiles.length > 0 && res.extraFiles && res.extraFiles.length > 0 ? '⚠ Only index.html was restored — other pages are unchanged, and files added after the checkpoint are still on disk' : res.skippedFiles && res.skippedFiles.length > 0 ? '⚠ Only index.html was restored — other pages are unchanged' : res.extraFiles && res.extraFiles.length > 0 ? '⚠ Checkpoint restored — files added after the checkpoint are still on disk' : '✓ Checkpoint restored') : historyRestoreToast(res));
       setTimeout(() => { setCheckpointToast(null); }, 3000);
     } catch {
-      setCheckpointToast("⚠ Checkpoint could not be restored (storage unavailable)");
-      setTimeout(() => { setCheckpointToast(null); }, 3000);
+      if (currentSessionIdRef.current === forSession) {
+        setCheckpointToast("⚠ Checkpoint could not be restored (storage unavailable)");
+        setTimeout(() => { setCheckpointToast(null); }, 3000);
+      }
+    } finally {
+      checkpointBusyRef.current = false;
     }
   };
 
@@ -1569,7 +1663,6 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
     if (!text) return null;
 
     let displayText = text;
-    let strippedCodeDump = false;
 
     // 1. Defensively strip any residual raw tool_calls JSON or <tool_call> blocks
     displayText = displayText
@@ -1578,27 +1671,13 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       .replace(/\{\s*"tool_calls"\s*:\s*\[[\s\S]*?(?:\}\s*\]\s*\}|$)/gi, '')
       .replace(/(?:^|\n)\s*`{1,3}\s*(?=\n|$)/g, '\n');
 
-    // 2. Collapse accidental full HTML or large file dumps into the workspace preview card
-    const fullHtmlFence = /```(?:html|htm)\s*[\s\S]{300,}?```/gi;
-    if (fullHtmlFence.test(displayText)) {
-      strippedCodeDump = true;
-      displayText = displayText.replace(fullHtmlFence, '').trim();
-    }
-
-    const rawDocHtml = /<!DOCTYPE\s+html[\s\S]{300,}?<\/html>/gi;
-    if (rawDocHtml.test(displayText)) {
-      strippedCodeDump = true;
-      displayText = displayText.replace(rawDocHtml, '').trim();
-    }
-
-    displayText = displayText.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (full: string, _lang: string, codeBody: string) => {
-      const lineCount = codeBody.split('\n').length;
-      if (lineCount > 28 || codeBody.length > 900) {
-        strippedCodeDump = true;
-        return '';
-      }
-      return full;
-    }).trim();
+    // R2-P2-S25-L21: large code is NEVER deleted or claimed saved —
+    // it renders as a collapsible block below (recoverable in chat).
+    // A bare HTML document becomes a fenced block so it collapses too.
+    displayText = displayText.replace(
+      /<!DOCTYPE\s+html[\s\S]{300,}?<\/html>/gi,
+      (doc: string) => `\`\`\`html\n${doc}\n\`\`\``,
+    ).trim();
 
     const renderInlineTokens = (line: string, keyPrefix: string) => {
       const tokens = line.split(/(`[^`\n]+`|\*\*[^*\n]+\*\*)/g);
@@ -1685,38 +1764,31 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
 
     return (
       <div className="space-y-2.5 text-sm leading-relaxed text-slate-100">
-        {blocks.map((block, idx) =>
-          block.type === 'code' ? (
+        {blocks.map((block, idx) => {
+          if (block.type !== 'code') return renderTextSegment(block.content, idx);
+          const lineCount = block.content.split('\n').length;
+          const large = lineCount > 28 || block.content.length > 900;
+          const codeEl = (
+            <pre className="p-3 overflow-x-auto text-xs font-mono text-emerald-300 leading-relaxed max-h-[60vh] overflow-y-auto">
+              <code>{block.content}</code>
+            </pre>
+          );
+          return (
             <div key={`code-${String(idx)}`} className="rounded-xl bg-[#18191e] border border-slate-700/70 overflow-hidden my-2">
               <div className="px-3 py-1.5 bg-[#202229] border-b border-slate-700/60 text-[11px] font-mono text-slate-400 uppercase tracking-wider">
                 {block.lang || 'code'}
               </div>
-              <pre className="p-3 overflow-x-auto text-xs font-mono text-emerald-300 leading-relaxed">
-                <code>{block.content}</code>
-              </pre>
+              {large ? (
+                <details>
+                  <summary className="px-3 py-2 text-xs text-sky-300 cursor-pointer">
+                    বড় কোড ব্লক ({lineCount} লাইন) — দেখতে চাপুন
+                  </summary>
+                  {codeEl}
+                </details>
+              ) : codeEl}
             </div>
-          ) : (
-            renderTextSegment(block.content, idx)
-          )
-        )}
-        {strippedCodeDump && (
-          <div className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-xs text-emerald-200">
-            <div className="flex items-center gap-2">
-              <CheckCircle2 className="w-4 h-4 text-emerald-400 flex-shrink-0" />
-              <span>অ্যাপ/ওয়েবসাইটের কোড সরাসরি ওয়ার্কস্পেস ফাইলে সেভ করা হয়েছে এবং Live Preview প্রস্তুত।</span>
-            </div>
-            <button
-              onClick={() => {
-                setActiveCoderTab('preview');
-                setPreviewKey(k => k + 1);
-              }}
-              className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold flex items-center gap-1 flex-shrink-0 cursor-pointer"
-            >
-              <Eye className="w-3.5 h-3.5" />
-              <span>Preview</span>
-            </button>
-          </div>
-        )}
+          );
+        })}
       </div>
     );
   };
@@ -3187,6 +3259,10 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
             currentSessionId={currentSessionId}
             selectedArtifact={selectedArtifact}
             onSelectArtifact={(fp) => {
+              // R2-P2-S25-L19: never silently discard unsaved edits.
+              if (fp !== selectedArtifact && isEditingArtifact
+                && editedArtifactContent !== (artifactContent ?? '')
+                && !window.confirm('সংরক্ষণ না করা পরিবর্তন আছে — অন্য ফাইলে গেলে সেগুলো হারিয়ে যাবে। তবু যাবেন?')) return;
               manuallyPickedArtifactRef.current = true;
               if (fp === selectedArtifact) {
                 setArtifactReloadTick((t) => t + 1);
@@ -3198,7 +3274,11 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
             artifactLoaded={artifactLoaded}
             isEditingArtifact={isEditingArtifact}
             onStartEditingArtifact={handleStartEditingArtifact}
-            onCancelEditingArtifact={() => { setIsEditingArtifact(false); }}
+            onCancelEditingArtifact={() => {
+              if (editedArtifactContent !== (artifactContent ?? '')
+                && !window.confirm('সংরক্ষণ না করা পরিবর্তন বাতিল করবেন?')) return;
+              setIsEditingArtifact(false);
+            }}
             editedArtifactContent={editedArtifactContent}
             onChangeEditedArtifactContent={setEditedArtifactContent}
             onSaveArtifact={handleSaveArtifact}
