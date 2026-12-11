@@ -56,23 +56,12 @@
 //      pairing identity must never be replaced by the LEGACY copy
 //      (the fresh verified profile may still replace it — that is the
 //      normal sign-in store, not the adoption).
-//   If the implementation wires adoption ONLY into the server.ts
-//   sign-in route (with no standalone export), the spec-only checks
-//   below stay PENDING and a route-level test is needed instead —
-//   they will NOT silently pass as real checks. (Fix 5: the
-//   standalone export exists and the route-faithful composition in
-//   Group S2 covers the route, so nothing here is pending on this
-//   branch.)
-//
-// CHECK KINDS (the summary line reports both counts separately):
-//   - "real" checks run against public functions that exist at the
-//     checkpoint and PASS here and now.
-//   - "spec-only" checks run ONLY when the assumed implementation is
-//     present (standalone export exists, or the sign-in seam probe
-//     shows adoption is wired). When it is absent they are recorded
-//     as SPEC-ONLY PENDING — clearly listed, counted separately, and
-//     NOT counted as passed. They become real checks the moment the
-//     implementation lands, with no edit to this file.
+//   The standalone export exists (Fix 5) and the route-faithful
+//   composition in Group S2 covers the route. R2-P2-S29-L1: the
+//   Group S1 checks used to soft-skip (SPEC-ONLY PENDING, exit 0)
+//   when the export was absent; now that it has landed, that path
+//   would only trigger on a rename/removal regression, so every
+//   check below is unconditional — a missing export fails loudly.
 
 import assert from 'node:assert';
 import fs from 'node:fs/promises';
@@ -109,6 +98,7 @@ const {
   storeFirebaseIdentity,
   verifyFirebaseIdToken,
   adoptLegacyIdentityForPairing,
+  adoptLegacyIdentity,
   setCloudHandleForTests,
   setFirebaseIdTokenVerifierForTests,
   isAdmin,
@@ -116,25 +106,9 @@ const {
   normalizePairingId,
 } = googleSignIn;
 
-// --- Assumed migration interface (see header) ---------------------------
-// Resolved dynamically so this file still runs (with the spec-only
-// checks PENDING) on a worktree where the implementation has not
-// landed yet.
-interface LegacyAdoptionResult {
-  adopted: boolean;
-  reason?: 'no-legacy-identity' | 'pairing-identity-exists' | 'legacy-invalid' | 'email-mismatch';
-  identity: GoogleIdentity | null;
-}
-
-type AdoptLegacyIdentityFn = (
-  pairingId: string,
-  profile: FirebaseIdentityProfile,
-) => Promise<LegacyAdoptionResult>;
-
-const adoptLegacyIdentity = (
-  googleSignIn as unknown as Record<string, unknown>
-).adoptLegacyIdentity as AdoptLegacyIdentityFn | undefined;
-const HAS_STANDALONE_ADOPT = typeof adoptLegacyIdentity === 'function';
+// R2-P2-S29-L1: assert the standalone export up front — if it is ever
+// renamed/removed this file must fail, not skip the adoption checks.
+assert.strictEqual(typeof adoptLegacyIdentity, 'function', 'adoptLegacyIdentity export must exist');
 
 /** Route-faithful sign-in seam (Fix 5, 2026-12-06): the composition
  * POST /api/google/signin performs in server.ts — verify the token,
@@ -155,7 +129,6 @@ async function routeSignIn(idToken: string, pairingId: string): Promise<GoogleId
 }
 
 const failures: string[] = [];
-const pending: string[] = [];
 let checks = 0;
 
 async function check(name: string, fn: () => void | Promise<void>): Promise<void> {
@@ -165,22 +138,6 @@ async function check(name: string, fn: () => void | Promise<void>): Promise<void
   } catch (err) {
     failures.push(`${name}: ${err instanceof Error ? err.message : String(err)}`);
   }
-}
-
-/** A spec-only check: runs for real only when `active` (the assumed
- * implementation is present); otherwise it is recorded as PENDING and
- * passes as skipped — never silently counted as a real pass. */
-async function specCheck(
-  name: string,
-  active: boolean,
-  fn: () => void | Promise<void>,
-): Promise<void> {
-  if (!active) {
-    pending.push(name);
-    console.log(`  SPEC-ONLY PENDING: ${name}`);
-    return;
-  }
-  await check(name, fn);
 }
 
 // --- In-memory fake Firestore (only the chain googleSignIn uses) --------
@@ -379,14 +336,14 @@ async function main(): Promise<void> {
       await fs.unlink(LEGACY_FILE).catch(() => undefined);
     });
 
-    // === Group S1: standalone adoptLegacyIdentity (assumed export) =====
+    // === Group S1: standalone adoptLegacyIdentity =====
     // Runs for real only when the export exists; otherwise PENDING.
 
-    await specCheck('adopt: same-email legacy is copied into the pairing slot (verbatim, role re-derived)', HAS_STANDALONE_ADOPT, async () => {
+    await check('adopt: same-email legacy is copied into the pairing slot (verbatim, role re-derived)', async () => {
       const fake = freshFake();
       const legacy = legacyAdmin();
       fake.store.set(legacyDocPath(), { ...legacy });
-      const result = await (adoptLegacyIdentity as AdoptLegacyIdentityFn)(
+      const result = await adoptLegacyIdentity(
         PAIRING_A,
         profileFor(UID_A, ADMIN_EMAIL),
       );
@@ -405,7 +362,7 @@ async function main(): Promise<void> {
       assert.equal((await getGoogleIdentity(PAIRING_A))?.uid, UID_A);
     });
 
-    await specCheck('adopt: never overwrites an existing pairing doc', HAS_STANDALONE_ADOPT, async () => {
+    await check('adopt: never overwrites an existing pairing doc', async () => {
       const fake = freshFake();
       const existing = {
         uid: UID_B,
@@ -416,7 +373,7 @@ async function main(): Promise<void> {
       };
       fake.store.set(pairingDocPath(PAIRING_A), { ...existing });
       fake.store.set(legacyDocPath(), legacyAdmin());
-      const result = await (adoptLegacyIdentity as AdoptLegacyIdentityFn)(
+      const result = await adoptLegacyIdentity(
         PAIRING_A,
         profileFor(UID_A, ADMIN_EMAIL),
       );
@@ -426,12 +383,12 @@ async function main(): Promise<void> {
       assert.deepStrictEqual(rawDoc(fake, legacyDocPath()), legacyAdmin());
     });
 
-    await specCheck('adopt: refuses a legacy record that fails isGoogleIdentity (missing uid; v1 GIS shape)', HAS_STANDALONE_ADOPT, async () => {
+    await check('adopt: refuses a legacy record that fails isGoogleIdentity (missing uid; v1 GIS shape)', async () => {
       // Missing uid.
       const fakeA = freshFake();
       const invalidA = { email: ADMIN_EMAIL, role: 'admin', verifiedAtMs: LEGACY_VERIFIED_AT_MS };
       fakeA.store.set(legacyDocPath(), { ...invalidA });
-      const resultA = await (adoptLegacyIdentity as AdoptLegacyIdentityFn)(
+      const resultA = await adoptLegacyIdentity(
         PAIRING_A,
         profileFor(UID_A, ADMIN_EMAIL),
       );
@@ -442,7 +399,7 @@ async function main(): Promise<void> {
       const fakeB = freshFake();
       const invalidB = { sub: 'google-sub-123', email: ADMIN_EMAIL, role: 'admin', verifiedAtMs: LEGACY_VERIFIED_AT_MS };
       fakeB.store.set(legacyDocPath(), { ...invalidB });
-      const resultB = await (adoptLegacyIdentity as AdoptLegacyIdentityFn)(
+      const resultB = await adoptLegacyIdentity(
         PAIRING_A,
         profileFor(UID_A, ADMIN_EMAIL),
       );
@@ -451,10 +408,10 @@ async function main(): Promise<void> {
       assert.equal(rawDoc(fakeB, pairingDocPath(PAIRING_A)), undefined);
     });
 
-    await specCheck('adopt: an empty/invalid pairing id reports no-pairing, not no-legacy-identity (L8)', HAS_STANDALONE_ADOPT, async () => {
+    await check('adopt: an empty/invalid pairing id reports no-pairing, not no-legacy-identity (L8)', async () => {
       const fake = freshFake();
       fake.store.set(legacyDocPath(), legacyAdmin());
-      const result = await (adoptLegacyIdentity as AdoptLegacyIdentityFn)(
+      const result = await adoptLegacyIdentity(
         '',
         profileFor(UID_A, ADMIN_EMAIL),
       );
@@ -462,10 +419,10 @@ async function main(): Promise<void> {
       assert.equal(result.reason, 'no-pairing');
     });
 
-    await specCheck('adopt: refuses a legacy record with a different email', HAS_STANDALONE_ADOPT, async () => {
+    await check('adopt: refuses a legacy record with a different email', async () => {
       const fake = freshFake();
       fake.store.set(legacyDocPath(), legacyUser());
-      const result = await (adoptLegacyIdentity as AdoptLegacyIdentityFn)(
+      const result = await adoptLegacyIdentity(
         PAIRING_A,
         profileFor(UID_A, ADMIN_EMAIL),
       );
@@ -475,11 +432,11 @@ async function main(): Promise<void> {
       assert.deepStrictEqual(rawDoc(fake, legacyDocPath()), legacyUser());
     });
 
-    await specCheck('adopt: the legacy record is NOT deleted by the adoption', HAS_STANDALONE_ADOPT, async () => {
+    await check('adopt: the legacy record is NOT deleted by the adoption', async () => {
       const fake = freshFake();
       const legacy = legacyAdmin();
       fake.store.set(legacyDocPath(), { ...legacy });
-      const result = await (adoptLegacyIdentity as AdoptLegacyIdentityFn)(
+      const result = await adoptLegacyIdentity(
         PAIRING_A,
         profileFor(UID_A, ADMIN_EMAIL),
       );
@@ -490,10 +447,10 @@ async function main(): Promise<void> {
       assert.equal((await readLegacyIdentity())?.uid, UID_A);
     });
 
-    await specCheck('adopt: role is re-derived from email — admin email stored as user becomes admin', HAS_STANDALONE_ADOPT, async () => {
+    await check('adopt: role is re-derived from email — admin email stored as user becomes admin', async () => {
       const fake = freshFake();
       fake.store.set(legacyDocPath(), legacyAdmin({ role: 'user' }));
-      const result = await (adoptLegacyIdentity as AdoptLegacyIdentityFn)(
+      const result = await adoptLegacyIdentity(
         PAIRING_A,
         profileFor(UID_A, ADMIN_EMAIL),
       );
@@ -502,10 +459,10 @@ async function main(): Promise<void> {
       assert.equal(rawDoc(fake, pairingDocPath(PAIRING_A))?.role, 'admin');
     });
 
-    await specCheck('adopt: role is re-derived from email — non-admin email stored as admin becomes user', HAS_STANDALONE_ADOPT, async () => {
+    await check('adopt: role is re-derived from email — non-admin email stored as admin becomes user', async () => {
       const fake = freshFake();
       fake.store.set(legacyDocPath(), legacyUser({ role: 'admin' }));
-      const result = await (adoptLegacyIdentity as AdoptLegacyIdentityFn)(
+      const result = await adoptLegacyIdentity(
         PAIRING_B,
         profileFor(UID_A, OTHER_EMAIL),
       );
@@ -514,9 +471,9 @@ async function main(): Promise<void> {
       assert.equal(rawDoc(fake, pairingDocPath(PAIRING_B))?.role, 'user');
     });
 
-    await specCheck('adopt: no legacy doc adopts nothing and writes nothing', HAS_STANDALONE_ADOPT, async () => {
+    await check('adopt: no legacy doc adopts nothing and writes nothing', async () => {
       const fake = freshFake();
-      const result = await (adoptLegacyIdentity as AdoptLegacyIdentityFn)(
+      const result = await adoptLegacyIdentity(
         PAIRING_A,
         profileFor(UID_A, ADMIN_EMAIL),
       );
@@ -526,10 +483,10 @@ async function main(): Promise<void> {
       assert.equal(rawDoc(fake, pairingDocPath(PAIRING_A)), undefined);
     });
 
-    await specCheck('adopt: email match is case-insensitive (house style: isAdmin lower-cases)', HAS_STANDALONE_ADOPT, async () => {
+    await check('adopt: email match is case-insensitive (house style: isAdmin lower-cases)', async () => {
       const fake = freshFake();
       fake.store.set(legacyDocPath(), legacyAdmin({ email: 'FaridAhmed6682@GMAIL.COM' }));
-      const result = await (adoptLegacyIdentity as AdoptLegacyIdentityFn)(
+      const result = await adoptLegacyIdentity(
         PAIRING_A,
         profileFor(UID_A, ADMIN_EMAIL),
       );
@@ -641,10 +598,7 @@ async function main(): Promise<void> {
 
   const realPassed = checks - failures.length;
   console.log(`\ntest-legacy-pairing-migration: ${realPassed}/${checks} real checks passed`);
-  console.log(`  adoptLegacyIdentity export: ${HAS_STANDALONE_ADOPT ? 'present' : 'absent'}`);
   console.log(`  sign-in seam: route-faithful composition (verify → adopt → store); fresh profile wins the slot`);
-  console.log(`  spec-only checks pending implementation: ${pending.length}`);
-  for (const name of pending) console.log(`    PENDING: ${name}`);
   if (failures.length > 0) {
     for (const f of failures) console.error(`  FAIL: ${f}`);
     process.exit(1);

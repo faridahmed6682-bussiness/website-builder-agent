@@ -101,11 +101,23 @@ startJobWorker(async (job) => {
 
 const slowJob = await createJob('slow: build the shop', 'session_slow', PAIR_OWNER);
 const queuedJob = await createJob('queued: build the blog', 'session_queued', PAIR_OWNER);
-await new Promise((resolve) => setTimeout(resolve, 300));
 
 await check('H1 setup: a working job and a queued job are in place for the cancel', async () => {
-  assert.strictEqual((await getJob(slowJob.id))?.status, 'working', 'the slow job must be working before the cancel');
-  assert.strictEqual((await getJob(queuedJob.id))?.status, 'queued', 'the second job must still be queued behind it');
+  // R2-P2-S29-L3: poll with a deadline instead of a fixed 300 ms
+  // sleep — under suite load the pump pickup + loadJobs() file IO
+  // can take longer, and the setup must fail on behaviour, not timing.
+  const deadline = Date.now() + 5000;
+  let slowStatus: string | undefined;
+  let queuedStatus: string | undefined;
+  for (;;) {
+    slowStatus = (await getJob(slowJob.id))?.status;
+    queuedStatus = (await getJob(queuedJob.id))?.status;
+    if (slowStatus === 'working' && queuedStatus === 'queued') break;
+    if (Date.now() >= deadline) break;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.strictEqual(slowStatus, 'working', 'the slow job must be working before the cancel');
+  assert.strictEqual(queuedStatus, 'queued', 'the second job must still be queued behind it');
 });
 
 await check('H1: cancelJobsForPairing fails queued jobs at once and flags working ones', async () => {

@@ -210,24 +210,18 @@ await check('failure isolation: crashing server reports, never throws', async ()
 // contributes zero tools'). The checks that exercised only the dead
 // gates lived here and are removed with them, not re-pointed.
 
-// --- registry membership (soft: sibling slices still landing) --------------
-
-let registrySkipped = false;
-try {
-  const registry = await import('../../mcp/registry.ts');
-  await check('registry lists both coding servers', () => {
-    assert.strictEqual(registry.getServerDef('context7')?.id, 'context7');
-    assert.strictEqual(registry.getServerDef('sequential-thinking')?.id, 'sequential-thinking');
-    assert.ok(registry.listServerDefs().some((d) => d.id === 'context7'));
-    assert.ok(registry.listServerDefs().some((d) => d.id === 'sequential-thinking'));
-  });
-} catch (e) {
-  // The registry statically imports every def module; until slices A/B
-  // land githubDef/supabaseDef it cannot load. That is their pending
-  // work, not this slice's — record it, do not fail the test for it.
-  registrySkipped = true;
-  notes.push(`registry probe SKIPPED (registry cannot load yet: ${e instanceof Error ? e.message : String(e)})`);
-}
+// --- registry membership ---------------------------------------------------
+// R2-P2-S29-L1: this probe used to soft-skip on ANY registry import
+// error while sibling defs were still landing. githubDef/supabaseDef/
+// context7Def all exist now, so an import failure is a real regression
+// and must fail the file, not pass with a note.
+const registry = await import('../../mcp/registry.ts');
+await check('registry lists both coding servers', () => {
+  assert.strictEqual(registry.getServerDef('context7')?.id, 'context7');
+  assert.strictEqual(registry.getServerDef('sequential-thinking')?.id, 'sequential-thinking');
+  assert.ok(registry.listServerDefs().some((d) => d.id === 'context7'));
+  assert.ok(registry.listServerDefs().some((d) => d.id === 'sequential-thinking'));
+});
 
 if (failures.length > 0) {
   console.error(`mcp-coding: ${String(failures.length)}/${String(checks)} checks failed:`);
@@ -235,5 +229,4 @@ if (failures.length > 0) {
   process.exit(1);
 }
 for (const n of notes) console.log(`mcp-coding note: ${n}`);
-if (registrySkipped) console.log('mcp-coding note: registry probe skipped — sibling defs pending (see note above).');
 console.log(`mcp-coding: all ${String(checks)} checks passed`);

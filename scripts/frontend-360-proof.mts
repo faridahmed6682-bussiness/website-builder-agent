@@ -27,8 +27,8 @@
 //
 // Screenshots land in /tmp/frontend-360/. No real API keys and no message
 // is ever sent, so no provider call happens: the real server runs as a
-// child process (`npx tsx server.ts`, the dev/start path) on PORT 3459
-// with fake keys; its startup catalog refresh may touch provider catalog
+// child process (`npx tsx server.ts`, the dev/start path) on a free
+// port (3459 preferred) with fake keys; its startup catalog refresh may touch provider catalog
 // endpoints with those fake keys and fails/degrades inside its bounded
 // 25s race. No message is sent.
 //
@@ -45,13 +45,29 @@
 import assert from 'node:assert';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { mkdtemp, mkdir, symlink, access, writeFile } from 'node:fs/promises';
+import net from 'node:net';
 import { tmpdir, homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { asRecord, asRecordArray, asString, asNumber, asBoolean, isRecord } from './proof-helpers.ts';
 
 const WORKTREE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const PORT: number = 3459;
+// R2-P2-S29-L3: pick a free port (preferred first, then the next
+// free one) instead of hard-coding — a leftover dev server / stale
+// Chromium on the fixed port made the proof fail or, worse for CDP,
+// attach to the wrong browser (the artifact-edit-proof L17 pattern).
+async function pickFreePort(start: number): Promise<number> {
+  for (let port = start; port < start + 50; port++) {
+    const free = await new Promise<boolean>((resolve) => {
+      const socket = net.connect(port, '127.0.0.1');
+      socket.once('connect', () => { socket.destroy(); resolve(false); });
+      socket.once('error', () => resolve(true));
+    });
+    if (free) return port;
+  }
+  throw new Error(`no free port in ${String(start)}..${String(start + 49)}`);
+}
+const PORT: number = await pickFreePort(3459);
 const BASE = `http://localhost:${String(PORT)}`;
 const SHOT_DIR = '/tmp/frontend-360';
 
@@ -135,7 +151,7 @@ for (const c of chromeCandidates) {
 assert.ok(chromeBin, 'no headless chromium binary found (checked playwright cache + /opt/meta-chromium)');
 console.log(`[360] chromium: ${chromeBin}`);
 
-const CDP_PORT: number = 9224;
+const CDP_PORT: number = await pickFreePort(9224);
 const userDataDir = path.join(tmp, 'chrome-profile');
 await mkdir(userDataDir, { recursive: true });
 const browser: ChildProcess = spawn(chromeBin, [
@@ -428,7 +444,7 @@ try {
 } finally {
   // M5: kill() is an async SIGTERM with no wait, and process.exit(0)
   // below does not wait for children — a surviving headless Chromium
-  // and/or server could hold ports 3459 / CDP 9224, so the next run can
+  // and/or server could hold their ports, so the next run can
   // attach to a stale browser or fail the 90 s health wait. Wait 1 s
   // after SIGTERM, then force-kill (the artifact-edit-proof pattern).
   browser.kill('SIGTERM');

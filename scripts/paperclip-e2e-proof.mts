@@ -11,13 +11,15 @@
 //      horizontal overflow.
 //
 // How it works: the real server (server.ts) is imported in-process on
-// PORT 3456 with a known test-only auth token; global fetch is stubbed so
+// a free port (3456 preferred) with a known test-only auth token;
+// global fetch is stubbed so
 // every provider call (Gemini SDK stream, router chat/completions, model
 // catalogs) returns canned content + canned usage, while localhost traffic
 // (our own HTTP calls + CDP) passes through to the real fetch.
 import assert from 'node:assert';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { mkdtemp, readFile, writeFile, mkdir, symlink, access } from 'node:fs/promises';
+import net from 'node:net';
 import { tmpdir, homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -25,7 +27,22 @@ import { asRecord, asRecordArray, asString, asStringArray, asNumber, asBoolean, 
 
 const WORKTREE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const TEST_TOKEN = 'e2e-paperclip-test-token'; // test-only, fake — never a real secret
-const PORT: number = 3456;
+// R2-P2-S29-L3: pick a free port (preferred first, then the next
+// free one) instead of hard-coding — a leftover dev server / stale
+// Chromium on the fixed port made the proof fail or, worse for CDP,
+// attach to the wrong browser (the artifact-edit-proof L17 pattern).
+async function pickFreePort(start: number): Promise<number> {
+  for (let port = start; port < start + 50; port++) {
+    const free = await new Promise<boolean>((resolve) => {
+      const socket = net.connect(port, '127.0.0.1');
+      socket.once('connect', () => { socket.destroy(); resolve(false); });
+      socket.once('error', () => resolve(true));
+    });
+    if (free) return port;
+  }
+  throw new Error(`no free port in ${String(start)}..${String(start + 49)}`);
+}
+const PORT: number = await pickFreePort(3456);
 const BASE = `http://localhost:${String(PORT)}`;
 
 // R3 L7 (same precondition as frontend-360-proof): the production
@@ -402,7 +419,7 @@ for (const c of chromeCandidates) {
 assert.ok(chromeBin, 'no headless chromium binary found (checked playwright cache + /opt/meta-chromium)');
 console.log(`[e2e] (c) chromium: ${chromeBin}`);
 
-const CDP_PORT: number = 9223;
+const CDP_PORT: number = await pickFreePort(9223);
 const userDataDir = path.join(tmp, 'chrome-profile');
 await mkdir(userDataDir, { recursive: true });
 const browser: ChildProcess = spawn(chromeBin, [
@@ -585,7 +602,7 @@ try {
 } finally {
   // M5: kill() is an async SIGTERM with no wait, and process.exit(0)
   // below does not wait for children — a surviving Chromium could hold
-  // CDP 9223 and confuse the next run. Wait 1 s, then force-kill
+  // its CDP port and confuse the next run. Wait 1 s, then force-kill
   // (the artifact-edit-proof pattern).
   browser.kill('SIGTERM');
   await new Promise((r) => setTimeout(r, 1000));

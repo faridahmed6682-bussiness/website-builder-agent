@@ -30,6 +30,7 @@
 import assert from 'node:assert';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs/promises';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -95,7 +96,19 @@ async function main(): Promise<void> {
   const bigSecret = 'export const apiKey = "zzzzzzzzzzzzzzzzzzzz";\n';
   await fs.writeFile(path.join(srcDir, 'big.ts'), bigSecret + '// ' + 'x'.repeat(1024 * 1024 + 100) + '\n', 'utf-8');
 
-  const port = 49152 + Math.floor(Math.random() * 16000);
+  // R2-P2-S29-L3: ask the OS for a free port (listen(0)) instead of
+  // a random one with no collision retry — a collision used to read
+  // as "server did not come up". The seeded-owner check below still
+  // guards against attaching to a stale server.
+  const port = await new Promise<number>((resolve, reject) => {
+    const probe = net.createServer();
+    probe.once('error', reject);
+    probe.listen(0, '127.0.0.1', () => {
+      const address = probe.address();
+      const freePort = typeof address === 'object' && address !== null ? address.port : 0;
+      probe.close(() => (freePort > 0 ? resolve(freePort) : reject(new Error('could not pick a free port'))));
+    });
+  });
   const base = `http://127.0.0.1:${String(port)}`;
   let child: ChildProcess | null = null;
   const childLog: string[] = [];

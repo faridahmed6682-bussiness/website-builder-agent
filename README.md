@@ -590,7 +590,8 @@ The model itself is stateless — memory comes from the system:
 ## 16. Verified vs NOT verified (2026-12-02 snapshot; re-checked 2026-12-10)
 
 > This section is a dated snapshot — `npm test` (the full suite, every
-> `server/agent/__tests__/test-*.ts` file plus the `scripts/*-proof.mts`
+> `server/agent/__tests__/test-*.ts` and `src/lib/__tests__/test-*.ts`
+> file plus the `scripts/*-proof.mts`
 > proofs) is the living verification record. Bullets without a marker
 > were true on 2026-12-02; bullets marked **[re-checked 2026-12-10]**
 > were re-verified on 2026-12-10. `server/agent/__tests__/test-readme-counts.ts` fails if

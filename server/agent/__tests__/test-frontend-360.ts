@@ -144,6 +144,21 @@ function tokenPx(src: string, re: RegExp, label: string): number {
 }
 
 /**
+ * Icon-button hit-area width (px) read out of production source:
+ * `re` must capture the button's p-N units in group 1 and the icon's
+ * w-N units in group 2, in one match spanning button class -> icon
+ * class, so neither term can drift unmeasured (R2-P2-S29-L2: the
+ * icon-button checks used to assert literal arithmetic — 6+14+6 —
+ * while their needles pinned only the padding, so a shrunken icon
+ * still "cleared the floor"). Throws when absent.
+ */
+function iconButtonPx(src: string, re: RegExp, label: string): number {
+  const m = src.match(re);
+  assert.ok(m?.[1] && m?.[2], `${label}: expected ${String(re)} in production source`);
+  return 2 * spacingPx(Number(m[1])) + spacingPx(Number(m[2]));
+}
+
+/**
  * Extract the className string of an element matched out of production
  * source. `re` must capture the class list. Throws when absent, so a
  * production change fails loudly instead of silently keeping a stale
@@ -689,9 +704,23 @@ check('R3 N2: Keys width budget fits at 360px (negative control: pre-fix 363 vs 
 
 // --- R3 N3: p-1 + w-3.5 (22px) icon buttons are p-1.5 (24px) --------------
 check('R3 N3: six 22px icon buttons are p-1.5 (24px targets)', () => {
-  // 6 + 14 + 6 = 24px; old 4 + 14 + 4 = 22px missed the floor by 2px.
-  assert.ok(6 + 14 + 6 >= 24, 'p-1.5 + w-3.5 must clear the 24px floor');
+  // R2-P2-S29-L2: padding AND icon width are read out of each
+  // production source (p-1.5 + w-3.5 = 26px); old p-1 + w-3.5 = 22px
+  // missed the floor by 2px (negative control, historical constant).
   assert.ok(4 + 14 + 4 < 24, 'negative control: old p-1 + w-3.5 (22px) must miss the floor');
+  const n3Buttons: Array<[string, RegExp, string]> = [
+    [dashboardSrc, /className="p-([\d.]+) flex-shrink-0 text-slate-400 hover:text-rose-400"[\s\S]{0,200}?<Trash2 className="w-([\d.]+) h-[\d.]+" \/>/, 'Dashboard Remove key'],
+    [secretsSrc, /className="p-([\d.]+) text-slate-500 hover:text-rose-400 rounded-lg cursor-pointer"[\s\S]{0,300}?<Trash2 className="w-([\d.]+) h-[\d.]+" \/>/, 'SecretsModal Delete key'],
+    [sidebarSrc, /className="p-([\d.]+) text-slate-500 hover:text-indigo-400 disabled:opacity-50 rounded transition-opacity"[\s\S]{0,400}?<Copy className="w-([\d.]+) h-[\d.]+" \/>/, 'SidebarDrawer Clone session'],
+    [sidebarSrc, /className="p-([\d.]+) text-slate-500 hover:text-rose-400 rounded transition-opacity"[\s\S]{0,300}?<Trash2 className="w-([\d.]+) h-[\d.]+" \/>/, 'SidebarDrawer Delete session'],
+    [coderSrc, /className="p-([\d.]+) text-rose-300 hover:text-white rounded-md cursor-pointer"[\s\S]{0,300}?<X className="w-([\d.]+) h-[\d.]+" \/>/, 'CoderView Dismiss error'],
+    [sandpackSrc, /className="p-([\d.]+) text-rose-300 hover:text-white rounded-md cursor-pointer"[\s\S]{0,300}?<X className="w-([\d.]+) h-[\d.]+" \/>/, 'SandpackPreview Dismiss error'],
+  ];
+  for (const [src, re, label] of n3Buttons) {
+    const px = iconButtonPx(src, re, label);
+    assert.strictEqual(px, 26, `${label}: p-1.5 + w-3.5 must measure 26px, got ${String(px)}px`);
+    assert.ok(px >= 24, `${label} must clear the 24px floor`);
+  }
   mustContain(dashboardSrc, 'className="p-1.5 flex-shrink-0 text-slate-400 hover:text-rose-400"', 'Dashboard Remove key');
   mustContain(secretsSrc, 'className="p-1.5 text-slate-500 hover:text-rose-400 rounded-lg cursor-pointer"', 'SecretsModal Delete key');
   mustContain(sidebarSrc, 'className="p-1.5 text-slate-500 hover:text-indigo-400 disabled:opacity-50 rounded transition-opacity"', 'SidebarDrawer Clone session');
@@ -708,9 +737,23 @@ check('R3 N3: six 22px icon buttons are p-1.5 (24px targets)', () => {
 
 // --- R3 N4: zero-padding icon-only buttons get a real hit area ------------
 check('R3 N4: modal close buttons are p-1.5 (32px targets)', () => {
-  // w-5 icon 20px + p-1.5 12px = 32px — the established close pattern
+  // R2-P2-S29-L2: padding AND icon width read from source —
+  // w-5 icon 20px + p-1.5 12px = 32px, the established close pattern
   // (AgentPanel / SettingsModal w-8 h-8). Old: bare 20px icon.
-  assert.ok(6 + 20 + 6 >= 24, 'p-1.5 + w-5 must clear the 24px floor');
+  const n4Buttons: Array<[string, RegExp, string]> = [
+    [dashboardSrc, /aria-label="Close dashboard" className="p-([\d.]+) text-slate-400 hover:text-white"><X className="w-([\d.]+) h-[\d.]+" \/>/, 'Dashboard close'],
+    [deploySrc, /className="p-([\d.]+) text-slate-400 hover:text-white" aria-label="Close deploy dialog"><X className="w-([\d.]+) h-[\d.]+" \/>/, 'Deploy close'],
+    [firebaseBtnSrc, /className="p-([\d.]+) text-slate-400 hover:text-white" aria-label="Close Firebase connect dialog"><X className="w-([\d.]+) h-[\d.]+" \/>/, 'Firebase close'],
+    [githubBtnSrc, /className="p-([\d.]+) text-slate-400 hover:text-white" aria-label="Close GitHub connect dialog"><X className="w-([\d.]+) h-[\d.]+" \/>/, 'GitHub close'],
+    [secretsSrc, /className="p-([\d.]+) text-slate-400 hover:text-white cursor-pointer"[\s\S]{0,400}?<ToggleRight className="w-([\d.]+) h-[\d.]+/, 'SecretsModal activate/deactivate toggle (on)'],
+  ];
+  for (const [src, re, label] of n4Buttons) {
+    const px = iconButtonPx(src, re, label);
+    assert.strictEqual(px, 32, `${label}: p-1.5 + w-5 must measure 32px, got ${String(px)}px`);
+    assert.ok(px >= 24, `${label} must clear the 24px floor`);
+  }
+  // The toggle's off-state icon must be the same size as the on-state.
+  mustContain(secretsSrc, '<ToggleLeft className="w-5 h-5 text-slate-600" />', 'SecretsModal toggle (off) icon is w-5');
   mustContain(dashboardSrc, 'aria-label="Close dashboard" className="p-1.5 text-slate-400 hover:text-white"', 'Dashboard close');
   mustContain(deploySrc, 'className="p-1.5 text-slate-400 hover:text-white" aria-label="Close deploy dialog"', 'Deploy close');
   mustContain(firebaseBtnSrc, 'className="p-1.5 text-slate-400 hover:text-white" aria-label="Close Firebase connect dialog"', 'Firebase close');
@@ -725,9 +768,20 @@ check('R3 N4: update-notice dismiss, clear-search and remove-image hit areas', (
   // Update notice: w-4 icon 16px + p-1.5 = 28px (was 16px), both views.
   const noticeHits = appSrc.split('className="p-1.5 text-white/80 hover:text-white font-bold flex-shrink-0 cursor-pointer" aria-label="Dismiss update notice"').length - 1;
   assert.strictEqual(noticeHits, 2, `expected 2 padded update-notice dismiss buttons, got ${String(noticeHits)}`);
-  assert.ok(6 + 16 + 6 >= 24, 'p-1.5 + w-4 must clear the 24px floor');
+  // R2-P2-S29-L2: measure BOTH dismiss buttons (padding + icon from
+  // source): p-1.5 + w-4 = 28px each.
+  const noticeMatches = [...appSrc.matchAll(/className="p-([\d.]+) text-white\/80 hover:text-white font-bold flex-shrink-0 cursor-pointer" aria-label="Dismiss update notice">[\s\S]{0,100}?<X className="w-([\d.]+) h-[\d.]+" \/>/g)];
+  assert.strictEqual(noticeMatches.length, 2, `expected 2 measurable update-notice dismiss buttons, got ${String(noticeMatches.length)}`);
+  for (const m of noticeMatches) {
+    const px = 2 * spacingPx(Number(m[1])) + spacingPx(Number(m[2]));
+    assert.strictEqual(px, 28, `update-notice dismiss: p-1.5 + w-4 must measure 28px, got ${String(px)}px`);
+    assert.ok(px >= 24, 'update-notice dismiss must clear the 24px floor');
+  }
   // Clear search: w-3 icon 12px + p-1.5 = 24px (was 12px, the smallest
-  // target in the sweep).
+  // target in the sweep) — measured from source, same L2 rework.
+  const clearPx = iconButtonPx(artifactsSrc, /className="p-([\d.]+) text-slate-500 hover:text-slate-200 cursor-pointer"[\s\S]{0,200}?<X className="w-([\d.]+) h-[\d.]+" \/>/, 'Artifacts clear search');
+  assert.strictEqual(clearPx, 24, `Artifacts clear search: p-1.5 + w-3 must measure 24px, got ${String(clearPx)}px`);
+  assert.ok(clearPx >= 24, 'Artifacts clear search must clear the 24px floor');
   mustContain(artifactsSrc, 'className="p-1.5 text-slate-500 hover:text-slate-200 cursor-pointer"', 'Artifacts clear search');
   // Remove image: the 16px rose badge keeps its visual, but the button
   // is 28px — the badge sits inside a larger invisible hit area.

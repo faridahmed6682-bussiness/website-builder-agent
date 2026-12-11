@@ -1,7 +1,10 @@
 // Test runner (C5, 2026-12-02) — the suite's single runnable definition.
 //
 // Run: npm test   (or: npx tsx scripts/run-all-tests.mts)
-// Runs every server/agent/__tests__/test-*.ts + every scripts/*-proof.mts
+// Runs every server/agent/__tests__/test-*.ts +
+// src/lib/__tests__/test-*.ts (the client-side live-call suite —
+// R2-P2-S29-M1: it sat outside both scanned dirs, so `npm test`
+// silently never gated it) + every scripts/*-proof.mts
 // + scripts/verify-templates-step11.ts (static template checks; not a
 // *-proof.mts, so listed explicitly — R2-P2-S28-M1: it sat red and
 // suite-excluded, so template regressions had no gate)
@@ -19,6 +22,7 @@ import { fileURLToPath } from 'node:url';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const TESTS_DIR = path.join(REPO_ROOT, 'server', 'agent', '__tests__');
+const CLIENT_TESTS_DIR = path.join(REPO_ROOT, 'src', 'lib', '__tests__');
 const SCRIPTS_DIR = path.join(REPO_ROOT, 'scripts');
 /** Per-file wall-clock budget — a hung test fails instead of stalling CI. */
 const PER_FILE_TIMEOUT_MS = 5 * 60 * 1000;
@@ -31,12 +35,14 @@ function listFiles(dir: string, predicate: (name: string) => boolean): string[] 
     .map((name) => path.join(dir, name));
 }
 
-const testFiles = listFiles(TESTS_DIR, (n) => n.startsWith('test-') && n.endsWith('.ts'));
+const isTestFile = (n: string): boolean => n.startsWith('test-') && n.endsWith('.ts');
+const testFiles = listFiles(TESTS_DIR, isTestFile);
+const clientTestFiles = listFiles(CLIENT_TESTS_DIR, isTestFile);
 const proofFiles = listFiles(SCRIPTS_DIR, (n) => n.endsWith('-proof.mts'));
 // Explicit, not globbed: if this file is renamed/deleted the spawn fails
 // and the suite goes red instead of silently dropping the gate.
 const verifyFiles = [path.join(SCRIPTS_DIR, 'verify-templates-step11.ts')];
-const files = [...testFiles, ...proofFiles, ...verifyFiles];
+const files = [...testFiles, ...clientTestFiles, ...proofFiles, ...verifyFiles];
 
 if (files.length === 0) {
   console.error('run-all-tests: no test or proof files found — refusing to report a vacuous pass.');

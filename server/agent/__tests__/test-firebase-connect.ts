@@ -5,9 +5,12 @@
 // Exit 0 on pass, non-zero on failure.
 //
 // No live Firebase needed: the Identity Toolkit probe in
-// testFirebaseConfig runs against a stubbed fetch, and the config
-// store uses the real data/ dir with backup/restore (same pattern as
-// test-github-token-persist.ts).
+// testFirebaseConfig runs against a stubbed fetch. R2-P2-S29-L4:
+// the config store runs in a tmp cwd (chdir before import —
+// firebaseConnect resolves data/ from cwd at import time), never
+// the real data/ dir: the old backup/restore-in-finally left the
+// real config + enc key deleted/replaced if the process was
+// killed mid-run.
 //
 // Pins (R2-P1-S06):
 //   - L6: parseGoogleServicesJson prefers the first client that
@@ -28,9 +31,16 @@
 import assert from 'node:assert';
 import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
+// Isolated cwd BEFORE importing firebaseConnect (it pins data/ from
+// cwd at import time), so the fake config + enc key land in tmp.
+const TMP_DIR = await fs.mkdtemp(path.join(os.tmpdir(), 'wba-firebase-connect-'));
+process.chdir(TMP_DIR);
+const DATA_DIR = path.join(TMP_DIR, 'data');
 const CONFIG_FILE = path.join(DATA_DIR, 'firebase-config.enc.json');
 const KEY_FILE = path.join(DATA_DIR, 'firebase-enc-key');
 const FAKE_API_KEY = `AIza${'a'.repeat(35)}`;
@@ -87,20 +97,7 @@ const errors: string[] = [];
 console.warn = (...args: unknown[]) => { warnings.push(args.map(String).join(' ')); };
 console.error = (...args: unknown[]) => { errors.push(args.map(String).join(' ')); };
 
-// ---------------------------------------------------------------------------
-// Ambient-state backup / restore.
-// ---------------------------------------------------------------------------
 const savedEnvKey = process.env.FIREBASE_CONFIG_ENCRYPTION_KEY;
-let backupConfigFile: string | null = null;
-let backupKeyFile: string | null = null;
-
-async function readIfExists(file: string): Promise<string | null> {
-  try {
-    return await fs.readFile(file, 'utf-8');
-  } catch {
-    return null;
-  }
-}
 
 async function removeIfExists(file: string): Promise<void> {
   await fs.unlink(file).catch(() => undefined);
@@ -126,10 +123,6 @@ function googleServicesJson(clients: Array<{ appId: string; key?: string }>): st
 }
 
 try {
-  backupConfigFile = await readIfExists(CONFIG_FILE);
-  backupKeyFile = await readIfExists(KEY_FILE);
-  await removeIfExists(CONFIG_FILE);
-  await removeIfExists(KEY_FILE);
   setEnv('FIREBASE_CONFIG_ENCRYPTION_KEY', undefined);
 
   await check('L6: multi-client file warns and uses the first client with a key', () => {
@@ -242,7 +235,7 @@ try {
   });
 
   await check('L8: connect + setup routes answer 500 for a config-save failure', () => {
-    const serverSrc = fsSync.readFileSync(path.join(process.cwd(), 'server.ts'), 'utf-8');
+    const serverSrc = fsSync.readFileSync(path.join(REPO_ROOT, 'server.ts'), 'utf-8');
     const mapping = "message.includes('Could not save the Firebase config') ? 500 : 400";
     const occurrences = serverSrc.split(mapping).length - 1;
     assert.ok(
@@ -259,17 +252,8 @@ try {
   console.warn = realWarn;
   console.error = realError;
   setEnv('FIREBASE_CONFIG_ENCRYPTION_KEY', savedEnvKey);
-  await removeTmpFiles();
-  await removeIfExists(CONFIG_FILE);
-  await removeIfExists(KEY_FILE);
-  if (backupConfigFile !== null) {
-    await fs.mkdir(DATA_DIR, { recursive: true });
-    await fs.writeFile(CONFIG_FILE, backupConfigFile, { mode: 0o600 });
-  }
-  if (backupKeyFile !== null) {
-    await fs.mkdir(DATA_DIR, { recursive: true });
-    await fs.writeFile(KEY_FILE, backupKeyFile, { mode: 0o600 });
-  }
+  process.chdir(REPO_ROOT);
+  await fs.rm(TMP_DIR, { recursive: true, force: true });
 }
 
 if (failures.length > 0) {
