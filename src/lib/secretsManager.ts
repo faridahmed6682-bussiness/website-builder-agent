@@ -447,7 +447,7 @@ export async function saveLocalKeysAndSync(
 //   and the next app load retries.
 const RESTORE_RETRY_MS = 5000;
 
-export async function restoreServerKeysFromLocal(opts?: { signedIn?: boolean }): Promise<boolean> {
+export async function restoreServerKeysFromLocal(opts?: { signedIn?: boolean; isSignedIn?: () => boolean }): Promise<boolean> {
   // Google sign-in gate (2026-12-06): while signed in, this restore
   // must NEVER run — it would re-send one browser's local keys into the
   // signed-in account's pool (and, before per-account scoping, into the
@@ -455,6 +455,9 @@ export async function restoreServerKeysFromLocal(opts?: { signedIn?: boolean }):
   // self-heal. App also gates the call on the session probe; this
   // early-return is the second lock for any other caller.
   if (opts?.signedIn) return false;
+  // R2-P3-S24-M4: live re-probe — sign-in can land during the pool
+  // fetch / 5 s retry below; checked again immediately before POST.
+  if (opts?.isSignedIn?.()) return false;
   let local: KeyConfig[];
   try {
     local = getLocalKeys().filter((k) => (k.apiKey || '').trim());
@@ -479,8 +482,10 @@ export async function restoreServerKeysFromLocal(opts?: { signedIn?: boolean }):
     }
   };
   let pool = await fetchPool();
+  if (opts?.isSignedIn?.()) return false;
   if (pool === null) {
     await new Promise((r) => setTimeout(r, RESTORE_RETRY_MS));
+    if (opts?.isSignedIn?.()) return false;
     pool = await fetchPool();
   }
   if (pool === null) return false;
@@ -493,6 +498,7 @@ export async function restoreServerKeysFromLocal(opts?: { signedIn?: boolean }):
     return !idText.startsWith('env-');
   }).length;
   if (syncedCount > 0) return false;
+  if (opts?.isSignedIn?.()) return false;
   try {
     const res = await fetch('/api/secrets', {
       method: 'POST',

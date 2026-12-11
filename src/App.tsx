@@ -88,10 +88,19 @@ import { repoWorkStartBlockedMessage } from './lib/repoWorkBranch';
 import {
   BoundedCache,
   CoalescingSessionSaveQueue,
+  PendingCloudPullStore,
+  base64FromDataUrl,
+  checkpointRestoreBlockedMessage,
   cloudPullAction,
+  fileWriteSucceeded,
+  hydrateServerTurnMessages,
+  imageAttachSizeError,
   isTurnRunningForCloudSync,
+  jobsArrayFromResponse,
   mergeDeferredCloudPull,
+  scaledImageDimensions,
   sendBlockedMessage,
+  shouldDeferCloudPull,
   templateFailureNote,
 } from './lib/frontendCore';
 import { STATIC_TEMPLATES, type StaticTemplate } from './lib/templates';
@@ -173,6 +182,17 @@ function isAppMode(value: unknown): value is AppMode {
 // R2-P2-S24-L3: coder settings persist across reloads (they used to
 // reset to defaults on every visit). Stored in this browser only.
 const CODER_SETTINGS_KEY = 'nexus_coder_settings_v1';
+// R2-P3-S24-L7: the mode chosen with no session open persists here;
+// a stored session's own mode still wins when one exists.
+const ACTIVE_MODE_KEY = 'nexus_active_mode_v1';
+function loadStoredActiveMode(): AppMode {
+  try {
+    const raw = localStorage.getItem(ACTIVE_MODE_KEY);
+    return isAppMode(raw) ? raw : 'general';
+  } catch {
+    return 'general';
+  }
+}
 interface CoderSettings {
   selectedModel: string;
   coderEngine: 'chat' | 'antigravity';
@@ -367,13 +387,25 @@ export default function App() {
   //   send, stop) exits without touching the new turn's UI.
   const reattachPendingRef = useRef(false);
   const turnSettledRef = useRef<SettledTurnOutcome | null>(null);
+  // R2-P3-S24-L5: turnId of the last settled snapshot applied, so the
+  // visibility kick can probe for an externally started turn without
+  // re-applying (and re-saving/re-erroring) the same settled turn.
+  const lastSettledTurnIdRef = useRef<string | null>(null);
   const statusPollGenRef = useRef(0);
   const statusPollActiveRef = useRef(false);
-  const [isLoading, setIsLoading] = useState(false);
+  const [isLoading, setIsLoadingState] = useState(false);
   // Ref mirror for async guards whose closures predate the render
   // (cloud-sync effect, deferred-pull merge) — R2-P2-S24-M1.
+  // R2-P3-S24-M1: updated SYNCHRONOUSLY with the state — the old
+  // effect mirror lagged finalizeTurnUI's setIsLoading(false), so a
+  // cloud pull landing in that window deferred with no consumer left
+  // to merge it and its cloud-only turns were silently lost.
   const isLoadingRef = useRef(false);
-  useEffect(() => { isLoadingRef.current = isLoading; }, [isLoading]);
+  const setIsLoadingSync = (value: boolean): void => {
+    isLoadingRef.current = value;
+    setIsLoadingState(value);
+  };
+  const setIsLoading = setIsLoadingSync;
   // Background job running under the current session (Jobs panel, or the
   // agent's queue_job tool). The chat turn's isLoading is FALSE while a job
   // runs, so without this the Send button shows ↑ with no way to stop the
@@ -386,6 +418,25 @@ export default function App() {
   // R2-P2-S24-L4: refresh sequence — a slow poll for session A must
   // never land after switching to B and block/stop-target B.
   const runningJobSeqRef = useRef(0);
+  // R2-P3-S24-L1: the session whose background-job state is not yet
+  // known (switch/load until the first /api/jobs poll for it settles
+  // with a valid body). Sends/template/live-call/restore block while
+  // set — clearing runningJob on switch used to open a window where
+  // parallel work started against a job that was in fact running.
+  const [jobStateUnknown, setJobStateUnknownState] = useState<string | null>(null);
+  const jobStateUnknownRef = useRef<string | null>(null);
+  const setJobStateUnknown = (sid: string | null): void => {
+    jobStateUnknownRef.current = sid;
+    setJobStateUnknownState(sid);
+  };
+  // Brand-new client-minted sessions cannot have a server job yet —
+  // marking them unknown would disable a live call / send that just
+  // created the session until the first poll lands.
+  const freshSessionIdsRef = useRef(new Set<string>());
+  // R2-P3-S24-M2: a checkpoint restore in flight blocks send /
+  // switch / template / live-call like a template apply does.
+  const [isRestoringCheckpoint, setIsRestoringCheckpoint] = useState(false);
+  const isRestoringCheckpointRef = useRef(false);
   // Step 11: applying a static template never calls a model — it only
   // POSTs the bundled template HTML to /api/tools/file-write.
   const [isApplyingTemplate, setIsApplyingTemplate] = useState(false);
@@ -428,6 +479,11 @@ export default function App() {
   // only the profile (name/email/picture/role) — the ID token is POSTed
   // once for the server exchange and never stored.
   const googleAuth = useGoogleAuth();
+  // R2-P3-S24-M4: live mirror read by async chains that must abort
+  // the moment sign-in lands (local-keys restore). Assigned during
+  // render so it never lags a committed auth change.
+  const googleAuthUserRef = useRef(googleAuth.user);
+  googleAuthUserRef.current = googleAuth.user;
   // Active-keys badge: signed in, the signed-in account's active keys
   // (from the server pool); signed out, the local browser pool. A failed
   // server count keeps the previous number instead of flashing 0.
@@ -474,13 +530,32 @@ export default function App() {
   // R2-P1-S24-L1 + R2-P2-S24-M1: a cloud pull that landed while a
   // turn was running, held (with the local baseline it was compared
   // against) until the turn settles, then merged in full.
-  const pendingCloudPullRef = useRef<{ session: ChatSession; baseline: ChatSession | null } | null>(null);
+  // R2-P3-S24-M1: keyed by session + bound to the deferring account
+  // (the old single slot overwrote earlier pulls and survived
+  // sign-out into another account).
+  const pendingCloudPullRef = useRef(new PendingCloudPullStore());
+  // Sessions with a live or detached-but-still-running turn. A turn
+  // detached by switching away keeps running server-side for its own
+  // session, so cloud pulls for it must defer per-session, not only
+  // for the current one.
+  const liveTurnSessionIdsRef = useRef(new Set<string>());
   const turnRunningForCloudSync = (): boolean => isTurnRunningForCloudSync({
     isSending: isSendingRef.current,
     isLoading: isLoadingRef.current,
     reattachPending: reattachPendingRef.current,
     statusPollActive: statusPollActiveRef.current,
   });
+  const turnRunningForSession = (sessionId: string): boolean => shouldDeferCloudPull({
+    sessionId,
+    currentSessionId: currentSessionIdRef.current,
+    turnRunning: turnRunningForCloudSync(),
+    liveTurnSessionIds: liveTurnSessionIdsRef.current,
+  });
+  // Sign-out / account change drops deferred pulls of any other
+  // account instead of merging them into the new account's session.
+  useEffect(() => {
+    pendingCloudPullRef.current.clearForAccount(googleAuth.user?.uid ?? null);
+  }, [googleAuth.user]);
 
   const handleProjectFilesChange = useCallback((files: PersistedProjectFiles) => {
     const sid = currentSessionIdRef.current;
@@ -551,7 +626,7 @@ export default function App() {
   // STEP 13 (P1): set when the last build was served from the build cache
   // (no model call) — shows the "cached build" label + "rebuild anyway".
   const [cachedBuild, setCachedBuild] = useState<{ model?: string; cacheHits?: number } | null>(null);
-  const [activeMode, setActiveMode] = useState<'general' | 'coding' | 'image' | 'search'>('general');
+  const [activeMode, setActiveMode] = useState<'general' | 'coding' | 'image' | 'search'>(loadStoredActiveMode);
   // L78: the fallback header's middle row (Settings/Logs/Preview/PWA/
   // GitHub/Deploy/Firebase) scrolls horizontally with its scrollbar
   // hidden — same defect R2 L-A fixed in the browser toolbar with a
@@ -630,12 +705,24 @@ export default function App() {
   const handleSetActiveMode = (mode: AppMode): void => {
     setActiveMode(mode);
     setShowModeMenu(false);
+    // R2-P3-S24-L7: persist even with no session open (the choice
+    // used to vanish on reload/select), and stamp + cloud-sync the
+    // session save like every other session write.
+    try {
+      localStorage.setItem(ACTIVE_MODE_KEY, mode);
+    } catch {
+      // Ignore storage quota / privacy mode errors.
+    }
     const sid = currentSessionIdRef.current;
     if (sid) {
       void saveSessionOrdered(sid, async () => {
         const sess = await getSession(sid);
         if (sess && sess.mode !== mode) {
-          await saveSession({ ...sess, mode });
+          const updated = { ...sess, mode, updatedAt: Date.now() };
+          await saveSession(updated);
+          if (googleAuthUserRef.current) {
+            void syncSessionToCloud(updated);
+          }
         }
       });
     }
@@ -648,6 +735,12 @@ export default function App() {
   const messagesScrollRef = useRef<HTMLDivElement>(null);
   const nearBottomRef = useRef(true);
   const programmaticScrollRef = useRef(false);
+  // R2-P3-S24-L4: a new session/mode branch starts pinned to the
+  // bottom — scrolling up in session A used to leave B un-followed.
+  useEffect(() => {
+    nearBottomRef.current = true;
+    programmaticScrollRef.current = false;
+  }, [currentSessionId, activeMode]);
   // In-flight send guard (ref, not state): handleSend's `isLoading` check
   // reads a render closure, so two rapid sends (Enter + Send click, or a
   // browser automation double-trigger) can both pass it in the same tick
@@ -787,7 +880,7 @@ export default function App() {
         const latestMessages = toChatMessages(latest.messages);
         setCurrentSessionTitle(latest.title || 'Live Canvas');
         setMessages(latestMessages);
-        setActiveMode(isAppMode(latest.mode) ? latest.mode : 'general');
+        setActiveMode(isAppMode(latest.mode) ? latest.mode : loadStoredActiveMode());
 
         if (latest.modifiedFiles && latest.modifiedFiles.length > 0) {
           setModifiedFiles(latest.modifiedFiles);
@@ -831,7 +924,7 @@ export default function App() {
     const sessMessages = messagesOverride ?? toChatMessages(sess.messages);
     setMessages(sessMessages);
     setCurrentSessionTitle(sess.title || 'Live Canvas');
-    setActiveMode(isAppMode(sess.mode) ? sess.mode : 'general');
+    setActiveMode(isAppMode(sess.mode) ? sess.mode : loadStoredActiveMode());
     const sessHtml = sess.generatedHtml || extractHtmlFromChatMessages(sessMessages) || null;
     setCurrentSessionHtml(sessHtml);
     const sessPreviewUrl = sess.previewUrl || `/projects/${sess.id}/index.html`;
@@ -864,6 +957,7 @@ export default function App() {
   // is missing files locally, pulls the cloud version and rehydrates disk.
   useEffect(() => {
     if (!googleAuth.user) return;
+    const accountId = googleAuth.user.uid;
     let cancelled = false;
     (async () => {
       try {
@@ -887,40 +981,61 @@ export default function App() {
           if (action === 'none') continue;
           const full = await fetchCloudSession(meta.id);
           if (!full || cancelled) continue;
-          // R2-P1-S24-L1 + R2-P2-S24-M1: a turn is running on this
-          // session (stream, re-attach, or silent poll — not only the
-          // send lock) — hold the pulled copy and merge it in full
-          // when the turn settles, instead of overwriting IndexedDB
-          // and the live UI mid-turn. Other sessions are unaffected.
-          if (currentSessionIdRef.current === full.id && turnRunningForCloudSync()) {
-            pendingCloudPullRef.current = { session: full, baseline: local ?? null };
-            continue;
-          }
-          if (action === 'projectFilesOnly') {
-            // Same-age copy: merge ONLY the missing project files
-            // into the freshest local record (ordered, L1).
-            if (!full.projectFiles) continue;
-            const pulledFiles = full.projectFiles;
-            await saveSessionOrdered(full.id, async () => {
-              const sess = await getSession(full.id);
-              if (sess && !sess.projectFiles) {
-                await saveSession({ ...sess, projectFiles: pulledFiles });
-              }
-            });
-            if (currentSessionIdRef.current === full.id && !turnRunningForCloudSync()) {
-              setSessionProjectFiles(pulledFiles);
-              projectFilesBySessionRef.current.set(full.id, pulledFiles);
-              void restoreSessionFilesToDisk(full.id, {
-                files: pulledFiles.files,
-                generatedHtml: full.generatedHtml,
+          // R2-P3-S24-M1: the decision above used a snapshot taken
+          // before the fetch loop; a local turn may have finished
+          // (newer updatedAt) or started meanwhile. Re-decide inside
+          // the ordered write against the FRESHEST local record:
+          // defer per-session (detached turns included), drop an
+          // older cloud copy, merge only missing project files at
+          // equal age. The write itself never blindly overwrites.
+          let appliedFull = false;
+          let appliedFiles: PersistedProjectFiles | null = null;
+          await saveSessionOrdered(full.id, async () => {
+            const freshLocal = await getSession(full.id);
+            const freshAction = cloudPullAction(
+              freshLocal
+                ? { updatedAt: freshLocal.updatedAt || 0, hasProjectFiles: Boolean(freshLocal.projectFiles) }
+                : null,
+              full.updatedAt || 0,
+              Boolean(full.projectFiles),
+            );
+            if (freshAction === 'none') return;
+            if (turnRunningForSession(full.id)) {
+              // Hold the pulled copy (keyed by session + account)
+              // and merge it in full when the turn settles, instead
+              // of overwriting IndexedDB/UI mid-turn. If the turn
+              // already finalized (no live turn), turnRunningForSession
+              // is false and we apply now — never park with no consumer.
+              pendingCloudPullRef.current.set({
+                session: full,
+                baseline: freshLocal ?? null,
+                accountId,
               });
+              return;
             }
-            continue;
-          }
-          await saveSessionOrdered(full.id, async () => { await saveSession(full); });
+            if (freshAction === 'projectFilesOnly') {
+              if (freshLocal && full.projectFiles && !freshLocal.projectFiles) {
+                await saveSession({ ...freshLocal, projectFiles: full.projectFiles });
+                appliedFiles = full.projectFiles;
+              }
+              return;
+            }
+            await saveSession(full);
+            appliedFull = true;
+          });
+          if (cancelled) break;
           // Re-check after the await: the user may have switched
           // sessions or started a turn while the save was in flight.
-          if (currentSessionIdRef.current === full.id && !turnRunningForCloudSync()) {
+          if (appliedFiles && currentSessionIdRef.current === full.id && !turnRunningForSession(full.id)) {
+            const pulledFiles: PersistedProjectFiles = appliedFiles;
+            setSessionProjectFiles(pulledFiles);
+            projectFilesBySessionRef.current.set(full.id, pulledFiles);
+            void restoreSessionFilesToDisk(full.id, {
+              files: pulledFiles.files,
+              generatedHtml: full.generatedHtml,
+            });
+          }
+          if (appliedFull && currentSessionIdRef.current === full.id && !turnRunningForSession(full.id)) {
             applySessionToUi(full);
           }
         }
@@ -947,20 +1062,30 @@ export default function App() {
     restoreAttemptedRef.current = true;
     if (!googleAuth.user) {
       void (async () => {
+        // R2-P3-S24-M4: re-probe the LIVE auth ref after every await
+        // — sign-in landing during this chain must abort it, or this
+        // browser's local keys POST into the signed-in account's pool.
+        const signedInNow = (): boolean => googleAuthUserRef.current !== null;
         try {
           const meRes = await fetch('/api/auth/me', { credentials: 'include' });
+          if (signedInNow()) return;
           const me = meRes.ok ? ((await meRes.json()) as { pairingId?: string | null }) : null;
+          if (signedInNow()) return;
           if (!me?.pairingId) {
             const cfgRes = await fetch('/api/google/config', { credentials: 'include' });
+            if (signedInNow()) return;
             const cfg = cfgRes.ok ? ((await cfgRes.json()) as { configured?: boolean }) : null;
+            if (signedInNow()) return;
             if (cfg && cfg.configured === false) {
               await fetch('/api/auth/local-session', { method: 'POST', credentials: 'include' });
+              if (signedInNow()) return;
             }
           }
         } catch {
           // Best-effort — restoreServerKeysFromLocal handles network retries quietly.
         }
-        await restoreServerKeysFromLocal().catch(() => {});
+        if (signedInNow()) return;
+        await restoreServerKeysFromLocal({ isSignedIn: () => googleAuthUserRef.current !== null }).catch(() => {});
       })();
     }
   }, [googleAuth.loading, googleAuth.user]);
@@ -1057,6 +1182,7 @@ export default function App() {
     if (!sid) {
       setRunningJob(null);
       runningJobRef.current = null;
+      setJobStateUnknown(null);
       return null;
     }
     try {
@@ -1069,12 +1195,18 @@ export default function App() {
       if (seq !== runningJobSeqRef.current || currentSessionIdRef.current !== sid) {
         return runningJobRef.current;
       }
-      const job = asJobSummaries(isRecord(d) ? d.jobs : undefined).find(
+      // R2-P3-S24-L1: a 200 whose body lacks a jobs array is a
+      // failed read, not "no job" — keep last known state (and the
+      // unknown flag) instead of unblocking work.
+      const jobs = jobsArrayFromResponse(d);
+      if (jobs === null) return runningJobRef.current;
+      const job = asJobSummaries(jobs).find(
         (j) =>
           j.sessionId === sid &&
           (j.status === 'queued' || j.status === 'working')
       );
       const next = job && job.sessionId ? { id: job.id, sessionId: job.sessionId, status: job.status } : null;
+      if (jobStateUnknownRef.current === sid) setJobStateUnknown(null);
       setRunningJob(next);
       // Sync the ref immediately (not via the effect): callers that await
       // this refresh and then stop the work need the fresh value now.
@@ -1092,11 +1224,24 @@ export default function App() {
     if (!currentSessionId) {
       setRunningJob(null);
       runningJobRef.current = null;
+      setJobStateUnknown(null);
       return;
+    }
+    // R2-P3-S24-L1: block work until the first poll for this session
+    // settles with a valid body (initial load + every switch).
+    if (!freshSessionIdsRef.current.has(currentSessionId)
+      && jobStateUnknownRef.current !== currentSessionId) {
+      setJobStateUnknown(currentSessionId);
     }
     void refreshRunningJob();
     const t = setInterval(() => { void refreshRunningJob(); }, 5000);
-    return () => { clearInterval(t); };
+    const sid = currentSessionId;
+    return () => {
+      clearInterval(t);
+      // Leaving a fresh session ends its exemption: switching back
+      // re-checks job state like any other session.
+      freshSessionIdsRef.current.delete(sid);
+    };
   }, [currentSessionId, refreshRunningJob]);
 
   const handleCopyCode = async () => {
@@ -1263,6 +1408,7 @@ export default function App() {
       // inside a setMessages updater closure, where TS does not carry
       // the narrowing of the mutable `sessionId` let-binding.
       const createdSessionId = newSessionId();
+      freshSessionIdsRef.current.add(createdSessionId);
       sessionId = createdSessionId;
       const title = generateSessionTitle(trimmed);
       setCurrentSessionId(sessionId);
@@ -1318,6 +1464,7 @@ export default function App() {
     let sessionId = currentSessionIdRef.current;
     if (!sessionId) {
       sessionId = newSessionId();
+      freshSessionIdsRef.current.add(sessionId);
       setCurrentSessionId(sessionId);
       currentSessionIdRef.current = sessionId;
       setCurrentSessionTitle('Live Canvas');
@@ -1800,23 +1947,44 @@ export default function App() {
     sessionId: string,
     options: { consume: boolean },
   ): void => {
-    const pending = pendingCloudPullRef.current;
-    if (!pending || pending.session.id !== sessionId) return;
-    if (options.consume) pendingCloudPullRef.current = null;
+    void options;
+    const pending = pendingCloudPullRef.current.peek(sessionId);
+    if (!pending) return;
+    const accountId = googleAuthUserRef.current?.uid ?? '';
+    if (pending.accountId !== accountId) {
+      // Deferred under another account (or signed out since): drop,
+      // never merge across accounts.
+      pendingCloudPullRef.current.delete(sessionId);
+      return;
+    }
+    // R2-P3-S24-M1: still running (current or detached) — stay
+    // parked; finalize / settle / session-select retries the merge.
+    if (turnRunningForSession(sessionId)) return;
+    const consumed = pendingCloudPullRef.current.get(sessionId, accountId);
+    if (!consumed) return;
     void saveSessionOrdered(sessionId, async () => {
-      const newTurnRunning = isSendingRef.current
-        || reattachPendingRef.current
-        || statusPollActiveRef.current;
-      if (sessionId === currentSessionIdRef.current && newTurnRunning) {
-        if (!pendingCloudPullRef.current) pendingCloudPullRef.current = pending;
+      // A new turn may have started while this write queued: re-park
+      // instead of racing its saves.
+      if (turnRunningForSession(sessionId)) {
+        pendingCloudPullRef.current.set(consumed);
         return;
       }
       const sess = await getSession(sessionId);
       if (!sess) return;
-      const mergedMessages = mergePulledSessionMessages(pending.session.messages, sess.messages);
-      const merged = mergeDeferredCloudPull(sess, pending.session, pending.baseline, mergedMessages);
+      const mergedMessages = mergePulledSessionMessages(consumed.session.messages, sess.messages);
+      const merged = mergeDeferredCloudPull(sess, consumed.session, consumed.baseline, mergedMessages);
       await saveSession(merged);
-      if (sessionId === currentSessionIdRef.current && !newTurnRunning) {
+      // Re-check immediately before the UI apply (the old code reused
+      // a flag computed before the awaits): a turn started during
+      // the save must not have its bubble overwritten, and its
+      // queued pre-merge save must not erase the merge — re-park so
+      // that turn's finalize merges again (idempotent union).
+      const turnRunningNow = turnRunningForSession(sessionId);
+      if (turnRunningNow) {
+        pendingCloudPullRef.current.set(consumed);
+        return;
+      }
+      if (sessionId === currentSessionIdRef.current) {
         applySessionToUi(merged, toChatMessages(mergedMessages));
       }
     });
@@ -1846,6 +2014,9 @@ export default function App() {
     detachOnlyAbortRef.current = false;
 
     if (wasDetachedOrUnloading) {
+      // The server turn keeps running detached: keep the session in
+      // the live set so cloud pulls for it defer until its settle.
+      if (sessionId) liveTurnSessionIdsRef.current.add(sessionId);
       currentTurnIdRef.current = null;
       pendingAckDraftRef.current = null;
       // R2-P2-S24-M1: a detached turn end used to drop the deferred
@@ -1868,6 +2039,7 @@ export default function App() {
       return;
     }
 
+    if (sessionId) liveTurnSessionIdsRef.current.delete(sessionId);
     currentTurnIdRef.current = null;
     pendingAckDraftRef.current = null;
     setIsLoading(false);
@@ -1952,6 +2124,9 @@ export default function App() {
         enqueueDeferredCloudPullMerge(sessionId, { consume: true });
         return finalMsgs;
       });
+    } else if (sessionId) {
+      // Turn ended for a non-current session: merge into storage.
+      enqueueDeferredCloudPullMerge(sessionId, { consume: true });
     }
   };
 
@@ -1988,10 +2163,16 @@ export default function App() {
     const snapshot = prefetchedSnapshot ?? await fetchTurnStatus(sessionId);
     if (!snapshot) return;
     if (expectedSelectSeq !== undefined && expectedSelectSeq !== sessionSelectSeqRef.current) return;
-    if (currentSessionIdRef.current && currentSessionIdRef.current !== sessionId) return;
+    // R2-P3-S24-M5: exact match required — "no current session"
+    // (fresh New Chat) must not let a stale attach inject the old
+    // session's turn into it.
+    if (currentSessionIdRef.current !== sessionId) return;
     if (isSendingRef.current) return;
 
     if (snapshot.status !== 'running') {
+      if (snapshot.turnId && snapshot.turnId === lastSettledTurnIdRef.current) return;
+      if (snapshot.turnId) lastSettledTurnIdRef.current = snapshot.turnId;
+      liveTurnSessionIdsRef.current.delete(sessionId);
       // Slice C: settle from the SERVER's verdict, not from the local
       // turnFailedRef. `done` → success; `error`/`exhausted` → failed
       // with the server's finalError as the step text (never the generic
@@ -2028,67 +2209,52 @@ export default function App() {
       }
 
       setMessages(prev => {
-        let updated = [...prev];
-        if (updated.length === 0 && snapshot.prompt) {
-          updated.push({ role: 'user', parts: [{ text: snapshot.prompt }] });
-        }
-        const last = updated.at(-1);
-        if (snapshot.status === 'done' && snapshot.committedText) {
-          if (last?.role === 'model' && (!last.isFinished || !last.parts[0]?.text)) {
-            updated = [...updated.slice(0, -1), {
-              ...last,
-              parts: [{ text: snapshot.committedText }],
-              imageUrl: snapshot.latestImageUrl || last.imageUrl,
-              actionSteps: settledSteps,
-              modifiedFiles: files,
-              keyInfo: snapshot.keyInfo || last.keyInfo,
-              isFinished: true,
-            }];
-          } else if (last?.role === 'user') {
-            updated = [...updated, {
-              role: 'model',
-              parts: [{ text: snapshot.committedText }],
+        // R2-P3-S24-L5: prompt + committed text are appended when not
+        // already represented (cross-device turn), and a finished
+        // error/stopped bubble is replaced by the server's real text
+        // — both used to be silently dropped.
+        const mkUser = (text: string): ChatMessage => ({ role: 'user', parts: [{ text }] });
+        let updated: ChatMessage[];
+        if (snapshot.status === 'done') {
+          updated = hydrateServerTurnMessages(
+            prev, snapshot.prompt, snapshot.committedText, true, mkUser,
+            (text): ChatMessage => ({
+              role: 'model', parts: [{ text }],
               imageUrl: snapshot.latestImageUrl,
-              actionSteps: settledSteps,
-              modifiedFiles: files,
-              keyInfo: snapshot.keyInfo,
-              isFinished: true,
-            }];
-          } else if (last?.role === 'model') {
-            updated = [...updated.slice(0, -1), {
-              ...last,
-              actionSteps: last.actionSteps?.length ? normalizeSettledSteps(last.actionSteps, { kind: 'success' }) : settledSteps,
-              modifiedFiles: last.modifiedFiles?.length ? last.modifiedFiles : files,
-              isFinished: true,
-            }];
+              actionSteps: settledSteps, modifiedFiles: files,
+              keyInfo: snapshot.keyInfo, isFinished: true,
+            }),
+          );
+          // Represented finished bubble: refresh its steps/files.
+          const lastIdx = updated.length - 1;
+          const lastMsg = updated[lastIdx];
+          if (lastMsg?.role === 'model' && snapshot.committedText
+            && lastMsg.parts[0]?.text === snapshot.committedText
+            && !lastMsg.actionSteps?.length) {
+            updated = updated.map((m, i) => (i === lastIdx
+              ? { ...m, actionSteps: settledSteps, modifiedFiles: files, isFinished: true }
+              : m));
           }
         } else if ((snapshot.status === 'exhausted' || snapshot.status === 'error') && snapshot.finalError) {
-          if (last?.role === 'model' && !last.isFinished) {
-            updated = [...updated.slice(0, -1), {
-              ...last,
-              parts: [{ text: snapshot.finalError }],
-              isError: true,
-              isFinished: true,
-              actionSteps: settledSteps,
-              modifiedFiles: files,
-            }];
-          } else if (!(last?.role === 'model' && last.isError && last.parts[0]?.text === snapshot.finalError)) {
-            updated = [...updated, {
-              role: 'model',
-              parts: [{ text: snapshot.finalError }],
-              isError: true,
-              isFinished: true,
-              actionSteps: settledSteps,
-              modifiedFiles: files,
-            }];
+          updated = hydrateServerTurnMessages(
+            prev, snapshot.prompt, snapshot.finalError, true, mkUser,
+            (text): ChatMessage => ({
+              role: 'model', parts: [{ text }], isError: true, isFinished: true,
+              actionSteps: settledSteps, modifiedFiles: files,
+            }),
+          );
+        } else {
+          updated = hydrateServerTurnMessages(prev, snapshot.prompt, undefined, true, mkUser,
+            (text): ChatMessage => ({ role: 'model', parts: [{ text }], isFinished: true }));
+          if (snapshot.status === 'cancelled') {
+            const lastMsg = updated.at(-1);
+            if (lastMsg?.role === 'model' && !lastMsg.isFinished) {
+              updated = [...updated.slice(0, -1), {
+                ...lastMsg, isFinished: true,
+                actionSteps: settledSteps, modifiedFiles: files,
+              }];
+            }
           }
-        } else if (snapshot.status === 'cancelled' && last?.role === 'model' && !last.isFinished) {
-          updated = [...updated.slice(0, -1), {
-            ...last,
-            isFinished: true,
-            actionSteps: settledSteps,
-            modifiedFiles: files,
-          }];
         }
 
         if (sessionId === currentSessionIdRef.current) {
@@ -2121,6 +2287,8 @@ export default function App() {
     }
 
     // Active running turn: hydrate live progress and re-attach SSE stream
+    liveTurnSessionIdsRef.current.add(sessionId);
+    lastSettledTurnIdRef.current = null;
     isSendingRef.current = true;
     turnAckedRef.current = true;
     pendingAckDraftRef.current = null;
@@ -2163,29 +2331,29 @@ export default function App() {
     }
     if (snapshot.committedText || snapshot.latestImageUrl || snapshot.prompt) {
       setMessages(prev => {
-        const next = [...prev];
-        if (next.length === 0 && snapshot.prompt) {
-          next.push({ role: 'user', parts: [{ text: snapshot.prompt }] });
-        }
-        if (snapshot.committedText || snapshot.latestImageUrl) {
+        // R2-P3-S24-L5: same unrepresented prompt/text append as the
+        // settle branch (unfinished bubble for the running turn).
+        let next = hydrateServerTurnMessages(
+          prev, snapshot.prompt, snapshot.committedText, false,
+          (text): ChatMessage => ({ role: 'user', parts: [{ text }] }),
+          (text): ChatMessage => ({
+            role: 'model', parts: [{ text }],
+            imageUrl: snapshot.latestImageUrl,
+            actionSteps: actionStepsRef.current, modifiedFiles: files,
+            isFinished: false,
+          }),
+        );
+        if (!snapshot.committedText && snapshot.latestImageUrl) {
           const last = next.at(-1);
           if (last?.role === 'model' && !last.isFinished) {
-            next[next.length - 1] = {
-              ...last,
-              parts: [{ text: snapshot.committedText || last.parts[0]?.text || '' }],
-              imageUrl: snapshot.latestImageUrl || last.imageUrl,
-              actionSteps: actionStepsRef.current,
-              modifiedFiles: files,
-            };
-          } else if (last?.role === 'user') {
-            next.push({
-              role: 'model',
-              parts: [{ text: snapshot.committedText || '' }],
+            next = [...next.slice(0, -1), { ...last, imageUrl: snapshot.latestImageUrl }];
+          } else {
+            next = [...next, {
+              role: 'model', parts: [{ text: '' }],
               imageUrl: snapshot.latestImageUrl,
-              actionSteps: actionStepsRef.current,
-              modifiedFiles: files,
+              actionSteps: actionStepsRef.current, modifiedFiles: files,
               isFinished: false,
-            });
+            }];
           }
         }
         return next;
@@ -2269,7 +2437,11 @@ export default function App() {
     if (!sid) return;
     if (document.visibilityState === 'hidden') return;
     if (isSendingRef.current) return;
-    if (turnSettledRef.current !== null) return;
+    // R2-P3-S24-L5: no settled-outcome guard — it kept the previous
+    // turn's outcome forever, so the kick never re-attached a turn
+    // started externally in the open session. The attach no-ops when
+    // the server reports the same settled turn / no turn; a settled
+    // snapshot for a NEWER turn hydrates through the settle branch.
     if (reattachPendingRef.current || statusPollActiveRef.current) return;
     // R2-P1-S24-M1: no known-turn-id guard — after a reload whose first
     // attach failed, currentTurnIdRef is null even though a turn may be
@@ -2302,6 +2474,19 @@ export default function App() {
       setError(sendBlockedMessage({
         liveCallActive: false, workRunning: false, cooldownSeconds: 0, applyingTemplate: true,
       }));
+      return;
+    }
+    if (isRestoringCheckpointRef.current) {
+      setError('চেকপয়েন্ট ফেরানো হচ্ছে — শেষ হলে আবার চেষ্টা করুন। (A checkpoint restore is running — try again when it finishes.)');
+      return;
+    }
+    // R2-P3-S24-L1: job state for this session not yet known — a
+    // background job may be running; block visibly until the first
+    // poll settles instead of starting parallel work.
+    if (jobStateUnknownRef.current !== null
+      && jobStateUnknownRef.current === currentSessionIdRef.current
+      && !isLoading && !isSendingRef.current && !runningJobRef.current) {
+      setError('ব্যাকগ্রাউন্ড কাজ আছে কিনা যাচাই হচ্ছে — এক মুহূর্ত পরে আবার চেষ্টা করুন। (Checking for background work — try again in a moment.)');
       return;
     }
     // While a live call runs, the bare Send button is Stop: it ends
@@ -2410,6 +2595,7 @@ export default function App() {
     let sessionId = currentSessionIdRef.current;
     if (!sessionId) {
       sessionId = newSessionId();
+      freshSessionIdsRef.current.add(sessionId);
       const title = generateSessionTitle(textToSend);
       setCurrentSessionId(sessionId);
       currentSessionIdRef.current = sessionId;
@@ -2456,6 +2642,8 @@ export default function App() {
     // this function — because the session id is only known after the
     // block above (a first turn creates one), and the restore sites
     // need the draft's own session id.
+    liveTurnSessionIdsRef.current.add(sessionId);
+    lastSettledTurnIdRef.current = null;
     pendingAckDraftRef.current = { text: textToSend, sessionId };
 
     const callbacks = createTurnStreamHandlers(sessionId);
@@ -2599,7 +2787,7 @@ export default function App() {
     // handleStartRepoWork does for repo work. (isLoading /
     // isApplyingTemplate are already covered by the button's disabled
     // state.)
-    if (isLoading || isApplyingTemplateRef.current) return;
+    if (isLoading || isApplyingTemplateRef.current || isRestoringCheckpointRef.current) return;
     if (liveCallActive) {
       setError(sendBlockedMessage({
         liveCallActive: true, workRunning: false, cooldownSeconds: 0, applyingTemplate: false,
@@ -2608,6 +2796,11 @@ export default function App() {
     }
     if (runningJobRef.current) {
       setError('ব্যাকগ্রাউন্ড জব চলছে — শেষ হলে আবার টেমপ্লেট ব্যবহার করুন। (A background job is running — try the template again when it finishes.)');
+      return;
+    }
+    if (jobStateUnknownRef.current !== null
+      && jobStateUnknownRef.current === currentSessionIdRef.current) {
+      setError('ব্যাকগ্রাউন্ড কাজ আছে কিনা যাচাই হচ্ছে — এক মুহূর্ত পরে আবার টেমপ্লেট ব্যবহার করুন। (Checking for background work — try the template again in a moment.)');
       return;
     }
     // R2-P2-S24-M3: synchronous ref first — send/switch/new-chat
@@ -2624,6 +2817,7 @@ export default function App() {
     let sessionId = currentSessionIdRef.current;
     if (!sessionId) {
       sessionId = newSessionId();
+      freshSessionIdsRef.current.add(sessionId);
       setCurrentSessionId(sessionId);
       // Slice-24 M1: sync the ref too — the only place a new session
       // id was created without it (the useEffect at :797 repairs it
@@ -2729,6 +2923,10 @@ export default function App() {
     const finalMessages = [...newMessages, modelMessage];
     setMessages(finalMessages);
     setCurrentSessionHtml(html);
+    // R2-P3-S24-L2: the template replaces the project — stale
+    // projectFiles must not reopen in the coding view or persist back.
+    setSessionProjectFiles(null);
+    projectFilesBySessionRef.current.delete(sessionId);
     // Cache-bust http(s) previews only — a blob: URL must stay untouched.
     setPreviewUrl(previewTarget.startsWith('blob:')
       ? previewTarget
@@ -2760,7 +2958,11 @@ export default function App() {
           ...(savedToDisk ? { previewUrl: `/${targetPath}` } : {}),
           modifiedFiles: templateModifiedFiles,
           actionSteps: actionStepsRef.current,
-          mode: activeMode,
+          // R2-P3-S24-M3: preserve the freshest stored mode — a mode
+          // switch during the apply persisted first and the stale
+          // closure value used to revert it. L2: clear projectFiles.
+          mode: sess?.mode ?? activeMode,
+          projectFiles: undefined,
           updatedAt: Date.now(),
         });
       });
@@ -2805,6 +3007,10 @@ export default function App() {
 
   const handleNewChat = async () => {
     // R2-P2-S24-M3: no session change mid-template-apply.
+    if (isRestoringCheckpointRef.current) {
+      setError('চেকপয়েন্ট ফেরানো হচ্ছে — শেষ হলে আবার চেষ্টা করুন। (A checkpoint restore is running — try again when it finishes.)');
+      return;
+    }
     if (isApplyingTemplateRef.current) {
       setError(sendBlockedMessage({
         liveCallActive: false, workRunning: false, cooldownSeconds: 0, applyingTemplate: true,
@@ -2818,7 +3024,15 @@ export default function App() {
     // CLI-M1: invalidate any in-flight session load (see
     // sessionSelectSeqRef) — its stale result must not land in the
     // fresh chat.
-    sessionSelectSeqRef.current++;
+    // R2-P3-S24-M6: capture the stamp — a session selected (or a
+    // template started) during the refresh await below must not be
+    // cleared by this now-stale New Chat.
+    const newChatSeq = ++sessionSelectSeqRef.current;
+    const leavingTurnLive = leavingSessionId !== null
+      && (chatAbortRef.current !== null || reattachPendingRef.current || statusPollActiveRef.current);
+    if (leavingTurnLive && leavingSessionId) {
+      liveTurnSessionIdsRef.current.add(leavingSessionId);
+    }
     // Slice C: a new chat abandons the old session's re-attach chain —
     // cancel its silent poll and pending re-attach timer so a stale
     // loop can never touch the fresh chat's UI.
@@ -2838,6 +3052,13 @@ export default function App() {
     // Dashboard) may not have reached the 5 s poll yet — without this the
     // UI would not know it exists and could not stop it.
     await refreshRunningJob();
+    if (newChatSeq !== sessionSelectSeqRef.current) return;
+    if (isApplyingTemplateRef.current) {
+      setError(sendBlockedMessage({
+        liveCallActive: false, workRunning: false, cooldownSeconds: 0, applyingTemplate: true,
+      }));
+      return;
+    }
     // Detach any open SSE viewer without killing background work when switching
     // to a new chat; only explicit Stop/Take over cancels server turns.
     if (chatAbortRef.current) {
@@ -2855,6 +3076,7 @@ export default function App() {
     runningJobSeqRef.current += 1;
     setRunningJob(null);
     runningJobRef.current = null;
+    setJobStateUnknown(null);
     setCurrentSessionId(null);
     currentSessionIdRef.current = null;
     if (leavingSessionId) {
@@ -2885,6 +3107,10 @@ export default function App() {
 
   const handleSelectSession = async (id: string) => {
     // R2-P2-S24-M3: no session change mid-template-apply.
+    if (isRestoringCheckpointRef.current) {
+      setError('চেকপয়েন্ট ফেরানো হচ্ছে — শেষ হলে আবার চেষ্টা করুন। (A checkpoint restore is running — try again when it finishes.)');
+      return;
+    }
     if (isApplyingTemplateRef.current) {
       setError(sendBlockedMessage({
         liveCallActive: false, workRunning: false, cooldownSeconds: 0, applyingTemplate: true,
@@ -2894,6 +3120,14 @@ export default function App() {
     // CLI-M1: stamp this switch — a slow getSession resolving after a
     // newer switch must be ignored (checked after the await below).
     const selectSeq = ++sessionSelectSeqRef.current;
+    // R2-P3-S24-L1: block work in the target session until its first
+    // job poll settles; M1: a detached leaving turn stays live-tracked.
+    if (id !== currentSessionIdRef.current) setJobStateUnknown(id);
+    const leavingId = currentSessionIdRef.current;
+    if (leavingId && leavingId !== id
+      && (chatAbortRef.current !== null || reattachPendingRef.current || statusPollActiveRef.current)) {
+      liveTurnSessionIdsRef.current.add(leavingId);
+    }
     // Slice C: switching sessions abandons the old session's re-attach
     // chain — cancel its silent poll and pending re-attach timer. The
     // old turn keeps running on the server; returning to it re-attaches
@@ -2948,7 +3182,7 @@ export default function App() {
         const sessionMessages = toChatMessages(session.messages);
         setCurrentSessionTitle(session.title || 'Live Canvas');
         setMessages(sessionMessages);
-        setActiveMode(isAppMode(session.mode) ? session.mode : 'general');
+        setActiveMode(isAppMode(session.mode) ? session.mode : loadStoredActiveMode());
         setError(null);
         setCachedBuild(null);
         setActivityLogs([]);
@@ -3012,10 +3246,19 @@ export default function App() {
         setLastUsage(null);
         setTeamStatuses([]);
         setAttachedImage(null);
+        // R2-P3-S24-M1: a pull deferred while this session's turn ran
+        // detached merges now (no-op while a turn is still running;
+        // the settle/finalize then retries).
+        enqueueDeferredCloudPullMerge(session.id, { consume: true });
         // R2-P1-S24-M1: retry the attach (see the initial load).
         void syncAndAttachSessionTurnWithRetry(session.id, selectSeq);
+      } else if (jobStateUnknownRef.current === id) {
+        setJobStateUnknown(currentSessionIdRef.current);
       }
     } catch (err) {
+      if (jobStateUnknownRef.current === id) {
+        setJobStateUnknown(currentSessionIdRef.current);
+      }
       console.warn("Failed to switch session:", err);
     }
   };
@@ -3047,6 +3290,30 @@ export default function App() {
     if (!cp.id) {
       return { written: false, reason: 'no-session' };
     }
+    // R2-P3-S24-M2: refuse while work/call/template runs and require
+    // the checkpoint's own session to be current — restoring into a
+    // switched session overwrote its UI and raced the running work.
+    const restoreBlocked = checkpointRestoreBlockedMessage({
+      workRunning: isLoading || isSendingRef.current || runningJobRef.current !== null,
+      liveCallActive,
+      applyingTemplate: isApplyingTemplateRef.current,
+      jobStateUnknown: jobStateUnknownRef.current !== null
+        && jobStateUnknownRef.current === currentSessionIdRef.current,
+    });
+    if (restoreBlocked) {
+      setError(restoreBlocked);
+      return { written: false, reason: 'blocked' };
+    }
+    if (cp.id !== currentSessionIdRef.current) {
+      setError('চেকপয়েন্টটি অন্য চ্যাটের — ওই চ্যাট খুলে তারপর ফেরান। (This checkpoint belongs to another chat — open that chat, then restore.)');
+      return { written: false, reason: 'wrong-session' };
+    }
+    if (isRestoringCheckpointRef.current) {
+      return { written: false, reason: 'blocked' };
+    }
+    isRestoringCheckpointRef.current = true;
+    setIsRestoringCheckpoint(true);
+    try {
     const cpMessages = toChatMessages(cp.messages);
     // R5 L5: files added AFTER the checkpoint are in the live file
     // list but in neither the snapshot nor the checkpoint's list —
@@ -3076,7 +3343,9 @@ export default function App() {
           sessionId: cp.id,
         }),
       });
-      if (!res.ok) return { written: false, reason: 'write-failed' };
+      // R2-P3-S24-L3: HTTP 200 with success:false is a failed write.
+      const entryBody: unknown = await res.json().catch(() => null);
+      if (!fileWriteSucceeded(res.ok, entryBody)) return { written: false, reason: 'write-failed' };
       const restoredFiles: string[] = [];
       const snapshot = cp.files || {};
       for (const name of Object.keys(snapshot)) {
@@ -3091,17 +3360,30 @@ export default function App() {
               sessionId: cp.id,
             }),
           });
-          if (sub.ok) restoredFiles.push(name);
+          const subBody: unknown = await sub.json().catch(() => null);
+          if (fileWriteSucceeded(sub.ok, subBody)) restoredFiles.push(name);
         } catch {
           // A failed sub-page write is recorded below as skipped —
           // the index restore already succeeded, so this must not
           // turn the whole restore into a failure.
         }
       }
+      // R2-P3-S24-M2: re-check identity + concurrency after the
+      // network writes before touching UI state. The disk writes
+      // already landed under cp.id; the storage persist below also
+      // stays under cp.id, but the live UI must not be replaced if
+      // the user switched or work started meanwhile.
+      const stillCurrent = cp.id === currentSessionIdRef.current
+        && !isSendingRef.current && !isLoadingRef.current
+        && !liveCallActive && !isApplyingTemplateRef.current;
       // Disk write succeeded: only now replace the live chat and
       // persist it, so a failed restore never destroys the chat.
       // R2-P2-S24-L2: a restored checkpoint is not the cached build.
+      if (stillCurrent) {
       setCachedBuild(null);
+      // R2-P3-S24-L2: clear stale projectFiles (state + cache).
+      setSessionProjectFiles(null);
+      projectFilesBySessionRef.current.delete(cp.id);
       setMessages(cpMessages);
       setCurrentSessionHtml(cp.currentSessionHtml || null);
       setModifiedFiles(mergedModifiedFiles);
@@ -3109,6 +3391,7 @@ export default function App() {
       setActionSteps(restoredSteps);
       actionStepsRef.current = restoredSteps;
       setPreviewKey((k) => k + 1);
+      }
       // R2-P2-S24-L1: ordered read-modify-write.
       await saveSessionOrdered(cp.id, async () => {
         const sess = await getSession(cp.id).catch(() => null);
@@ -3118,6 +3401,8 @@ export default function App() {
             messages: cpMessages,
             generatedHtml: cp.currentSessionHtml || sess.generatedHtml,
             // Slice-24 M4: persist the session-level lists too.
+            // R2-P3-S24-L2: stored projectFiles cleared with the UI.
+            projectFiles: undefined,
             modifiedFiles: mergedModifiedFiles,
             actionSteps: restoredSteps,
             updatedAt: Date.now(),
@@ -3128,6 +3413,10 @@ export default function App() {
       return { written: true, restoredFiles, skippedFiles, extraFiles };
     } catch {
       return { written: false, reason: 'write-failed' };
+    }
+    } finally {
+      isRestoringCheckpointRef.current = false;
+      setIsRestoringCheckpoint(false);
     }
   };
 
@@ -3184,7 +3473,7 @@ export default function App() {
         setDashboardOpen(false);
         setShowCodePreview(true);
       }}
-      sessionSwitchDisabled={liveCallActive}
+      sessionSwitchDisabled={liveCallActive || isApplyingTemplate || isRestoringCheckpoint}
       googleAuth={googleAuth}
     />
   );
@@ -3254,7 +3543,7 @@ export default function App() {
           onLiveBrowserTabsChange={setLiveBrowserTabs}
           onActiveLiveBrowserTabChange={setActiveLiveBrowserTabId}
           onStopTurn={stopCurrentTurn}
-          isBackgroundJobRunning={runningJob !== null}
+          isBackgroundJobRunning={runningJob !== null || jobStateUnknown !== null}
           // R1 S05 H2 — live voice call in the main (General/Coding) UI:
           // same state/callbacks as the fallback view's VoiceCall mount
           // below; only one mounts at a time, by mode.
@@ -3271,7 +3560,7 @@ export default function App() {
           onLiveCallPreviewReady={handlePreviewReady}
           liveCallConversationId={currentSessionId ?? undefined}
           onEnsureLiveCallConversationId={ensureLiveCallSession}
-          liveCallDisabled={cooldown > 0 || isWorkRunning || isApplyingTemplate}
+          liveCallDisabled={cooldown > 0 || isWorkRunning || isApplyingTemplate || isRestoringCheckpoint || jobStateUnknown !== null}
           // Step 12 (P1): the preview iframe renders currentSessionHtml via
           // srcDoc, so a disk-only save would never show in preview — sync
           // the in-memory copy when the edited artifact is an index.html
@@ -3308,7 +3597,7 @@ export default function App() {
           onOpenAgent={() => { setShowAgentPanel(true); }}
           activeKeysCount={activeKeysCount}
           googleAuth={googleAuth}
-          sessionSwitchDisabled={liveCallActive}
+          sessionSwitchDisabled={liveCallActive || isApplyingTemplate || isRestoringCheckpoint}
         />
 
         <ToolsModal 
@@ -3521,6 +3810,8 @@ export default function App() {
         <div
           ref={messagesScrollRef}
           onScroll={handleMessagesScroll}
+          onTouchStart={() => { programmaticScrollRef.current = false; }}
+          onWheel={() => { programmaticScrollRef.current = false; }}
           className={cn(
           "flex-1 overflow-y-auto p-6 space-y-6 scrollbar-thin scrollbar-thumb-slate-800",
           // Call panel pinned at top (user order 2026-12-03): while a live
@@ -3596,7 +3887,7 @@ export default function App() {
                       // R2-P1-S24-M2: also disabled while a background job
                       // runs — the guard below surfaces the reason when
                       // the apply is attempted anyway.
-                      disabled={isLoading || isApplyingTemplate || runningJob !== null}
+                      disabled={isLoading || isApplyingTemplate || runningJob !== null || jobStateUnknown !== null}
                       className="p-4 rounded-2xl bg-slate-900/60 hover:bg-slate-900 border border-slate-800 hover:border-emerald-500/50 text-left transition-all group shadow-lg flex flex-col justify-between cursor-pointer disabled:opacity-50 disabled:cursor-wait"
                     >
                       <div>
@@ -3863,7 +4154,7 @@ export default function App() {
 
         {/* Input — FRONTEND-360 C2: below sm the wrapper is p-3 (not p-6)
             so the row has 336px, not 312px, to fit its fixed chrome. */}
-        <div className="p-3 sm:p-6 bg-gradient-to-t from-[#020617] via-[#020617] to-transparent">
+        <div className="p-3 sm:p-6 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:pb-[max(1.5rem,env(safe-area-inset-bottom))] bg-gradient-to-t from-[#020617] via-[#020617] to-transparent">
           <div className="max-w-4xl mx-auto relative flex flex-col gap-2">
             <div className="relative flex items-center bg-slate-900/80 border border-slate-800 rounded-2xl focus-within:border-indigo-500 transition-all shadow-xl">
               {/* C2: px-2 below sm — the Plus cluster is fixed chrome, every
@@ -3960,18 +4251,21 @@ export default function App() {
                 </div>
               </div>
               
-              <input
+              <textarea
                 value={input}
+                rows={1}
                 onChange={(e) => { setInput(e.target.value); }}
                 // R2-P2-S24-L6: an Enter confirming a Bengali IME
                 // composition must not send the message.
-                onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) void handleSend(); }}
+                // R2-P3-S24-L4: multiline composer — Enter sends,
+                // Shift+Enter inserts a newline for long prompts.
+                onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); void handleSend(); } }}
                 aria-label={activeMode === 'image' ? 'ছবির ডেসক্রিপশন লিখুন (Describe the image)' : 'সার্চ করতে লিখুন (Type to search)'}
                 placeholder={
                   activeMode === 'image' ? "ছবির বিস্তারিত ডেসক্রিপশন লিখুন..." :
                   "ওয়েব বা ডকস সার্চ করতে লিখুন..."
                 }
-                className="flex-1 min-w-0 bg-transparent px-4 py-4 focus:outline-none text-slate-200 placeholder:text-slate-500"
+                className="flex-1 min-w-0 bg-transparent px-4 py-4 focus:outline-none text-slate-200 placeholder:text-slate-500 resize-none max-h-40 overflow-y-auto"
               />
               
               {attachedImage && (
@@ -3999,7 +4293,15 @@ export default function App() {
                 className="hidden"
                 onChange={(e) => {
                   const file = e.target.files?.[0];
+                  e.target.value = '';
                   if (!file) return;
+                  // R2-P3-S24-L6: reject oversized files BEFORE
+                  // reading them whole into memory.
+                  const sizeError = imageAttachSizeError(file.size);
+                  if (sizeError) {
+                    setError(sizeError);
+                    return;
+                  }
                   const reader = new FileReader();
                   // Slice-24 L4: a corrupt/unreadable file used to
                   // fail silently (no error handlers, no feedback).
@@ -4012,20 +4314,30 @@ export default function App() {
                       setError('ছবিটি খোলা যায়নি — ফাইলটি নষ্ট বা সমর্থিত ফরম্যাট নয়, অন্য একটি ছবি চেষ্টা করুন।');
                     };
                     img.onload = () => {
-                      const maxSide = 1024;
-                      const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
+                      // R2-P3-S24-L6: zero-dimension images (e.g. an
+                      // SVG with no intrinsic size) used to store
+                      // base64: undefined from a 0x0 canvas.
+                      const dims = scaledImageDimensions(img.width, img.height);
+                      if (!dims) {
+                        setError('ছবিটির মাপ বোঝা যায়নি — অন্য একটি ছবি চেষ্টা করুন। (Could not read the image dimensions — try another image.)');
+                        return;
+                      }
                       const canvas = document.createElement('canvas');
-                      canvas.width = Math.round(img.width * scale);
-                      canvas.height = Math.round(img.height * scale);
+                      canvas.width = dims.width;
+                      canvas.height = dims.height;
                       const ctx = canvas.getContext('2d');
                       if (ctx) ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
                       const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
-                      setAttachedImage({ dataUrl, base64: dataUrl.split(',')[1], mime: 'image/jpeg' });
+                      const base64 = base64FromDataUrl(dataUrl);
+                      if (!base64) {
+                        setError('ছবিটি প্রস্তুত করা যায়নি — অন্য একটি ছবি চেষ্টা করুন। (Could not prepare the image — try another image.)');
+                        return;
+                      }
+                      setAttachedImage({ dataUrl, base64, mime: 'image/jpeg' });
                     };
                     if (typeof reader.result === 'string') img.src = reader.result;
                   };
                   reader.readAsDataURL(file);
-                  e.target.value = '';
                 }}
               />
               {/* C2: hidden below sm — the Plus cluster above opens the same
@@ -4040,7 +4352,7 @@ export default function App() {
               </button>
               {liveCallMode ? (
                 <VoiceCall
-                  disabled={cooldown > 0 || isWorkRunning || isApplyingTemplate}
+                  disabled={cooldown > 0 || isWorkRunning || isApplyingTemplate || isRestoringCheckpoint || jobStateUnknown !== null}
                   conversationId={currentSessionId ?? undefined}
                   onEnsureConversationId={ensureLiveCallSession}
                   onUserTurn={(text, turnId) => { appendVoiceTurn('user', text, turnId); }}
@@ -4472,7 +4784,7 @@ export default function App() {
         onOpenAgent={() => { setShowAgentPanel(true); }}
         activeKeysCount={activeKeysCount}
         googleAuth={googleAuth}
-        sessionSwitchDisabled={liveCallActive}
+        sessionSwitchDisabled={liveCallActive || isApplyingTemplate || isRestoringCheckpoint}
       />
 
       <ToolsModal 

@@ -65,6 +65,11 @@ export function mergeDeferredCloudPull(
     const pulledValue = pulled[key];
     if (pulledValue === undefined || pulledValue === null) return local[key];
     if (baseline && !sameValue(local[key], baseline[key])) return local[key];
+    // R2-P3-S24-M1: no baseline (the session was created after the
+    // pull snapshot) — the local record is the just-finished turn's
+    // own write, so its present values win and the pulled copy only
+    // fills what local lacks.
+    if (!baseline && local[key] !== undefined && local[key] !== null) return local[key];
     return pulledValue;
   };
   const modifiedFiles = Array.from(new Set([
@@ -236,4 +241,250 @@ export function sendBlockedMessage(state: {
 export function templateFailureNote(failedPaths: string[]): string | null {
   if (failedPaths.length === 0) return null;
   return `⚠️ ${String(failedPaths.length)}টি ফাইল সংরক্ষণ করা যায়নি: ${failedPaths.join(', ')} — ওই পেজগুলো খুলবে না, আবার টেমপ্লেটটি ব্যবহার করে দেখুন। (Some template files could not be saved: ${failedPaths.join(', ')}.)`;
+}
+
+/** R2-P3-S24-M1: deferral is decided PER SESSION. A turn detached by
+ * switching away keeps running server-side for its own session; a
+ * cloud pull for that session must defer even though it is not the
+ * current one, or the turn's next save overwrites the pulled copy.
+ * `turnRunning` is the current-session flag set; `liveTurnSessionIds`
+ * carries every session with a live or detached-but-running turn. */
+export function shouldDeferCloudPull(args: {
+  sessionId: string;
+  currentSessionId: string | null;
+  turnRunning: boolean;
+  liveTurnSessionIds: ReadonlySet<string> | readonly string[];
+}): boolean {
+  const liveIds = args.liveTurnSessionIds;
+  const live = Array.isArray(liveIds)
+    ? (liveIds as readonly string[]).includes(args.sessionId)
+    : (liveIds as ReadonlySet<string>).has(args.sessionId);
+  if (live) return true;
+  return args.currentSessionId === args.sessionId && args.turnRunning;
+}
+
+export interface PendingCloudPull {
+  session: ChatSession;
+  baseline: ChatSession | null;
+  /** Google account uid the pull was deferred under. A pull must
+   * never merge after sign-out or into a different account. */
+  accountId: string;
+}
+
+/** R2-P3-S24-M1: pending deferred pulls keyed by session (the old
+ * single slot let a second pull silently overwrite the first) and
+ * bound to the account that deferred them (sign-out / account change
+ * clears them instead of merging one account's pull into another's
+ * local session on a shared browser). */
+export class PendingCloudPullStore {
+  private map = new Map<string, PendingCloudPull>();
+
+  get size(): number {
+    return this.map.size;
+  }
+
+  set(pending: PendingCloudPull): void {
+    this.map.set(pending.session.id, pending);
+  }
+
+  peek(sessionId: string): PendingCloudPull | undefined {
+    return this.map.get(sessionId);
+  }
+
+  /** Consume the pull for `sessionId` only if it belongs to
+   * `accountId`; a mismatched entry is dropped, never merged. */
+  get(sessionId: string, accountId: string): PendingCloudPull | undefined {
+    const pending = this.map.get(sessionId);
+    if (!pending) return undefined;
+    this.map.delete(sessionId);
+    return pending.accountId === accountId ? pending : undefined;
+  }
+
+  delete(sessionId: string): void {
+    this.map.delete(sessionId);
+  }
+
+  /** Drop every pull not deferred under `accountId` (null = signed
+   * out: drop all). */
+  clearForAccount(accountId: string | null): void {
+    for (const [id, pending] of this.map) {
+      if (accountId === null || pending.accountId !== accountId) {
+        this.map.delete(id);
+      }
+    }
+  }
+}
+
+/** R2-P3-S24-M2: why a checkpoint restore must refuse right now, or
+ * null when it may proceed. Restore replaces messages/HTML/files and
+ * writes disk; racing a turn, live call, template apply, or an
+ * unknown background-job state overwrites live work. */
+export function checkpointRestoreBlockedMessage(state: {
+  workRunning: boolean;
+  liveCallActive: boolean;
+  applyingTemplate: boolean;
+  jobStateUnknown: boolean;
+}): string | null {
+  if (state.liveCallActive) {
+    return 'লাইভ কল চলছে — কল শেষ করে চেকপয়েন্ট ফেরান। (A live call is running — end the call, then restore the checkpoint.)';
+  }
+  if (state.applyingTemplate) {
+    return 'টেমপ্লেট বসানো হচ্ছে — শেষ হলে চেকপয়েন্ট ফেরান। (A template is being applied — restore the checkpoint when it finishes.)';
+  }
+  if (state.workRunning) {
+    return 'কাজ চলছে — শেষ হলে চেকপয়েন্ট ফেরান। (Work is already running — restore the checkpoint when it finishes.)';
+  }
+  if (state.jobStateUnknown) {
+    return 'ব্যাকগ্রাউন্ড কাজ আছে কিনা যাচাই হচ্ছে — এক মুহূর্ত পরে আবার চেষ্টা করুন। (Checking for background work — try again in a moment.)';
+  }
+  return null;
+}
+
+/** R2-P3-S24-L1: the jobs array of a /api/jobs body, or null when the
+ * body is malformed. A 200 without a `jobs` array is a failed read,
+ * NOT "no job running" — treating it as empty unblocked sends and
+ * removed Stop while a job ran. */
+export function jobsArrayFromResponse(data: unknown): unknown[] | null {
+  if (typeof data !== 'object' || data === null || Array.isArray(data)) return null;
+  const jobs = (data as { jobs?: unknown }).jobs;
+  return Array.isArray(jobs) ? jobs : null;
+}
+
+/** R2-P3-S24-L3: /api/tools/file-write reports success in the body of
+ * a 200 (`{ success: boolean }`); HTTP-ok alone is not a write. */
+export function fileWriteSucceeded(httpOk: boolean, body: unknown): boolean {
+  if (!httpOk) return false;
+  return typeof body === 'object' && body !== null
+    && (body as { success?: unknown }).success === true;
+}
+
+export interface HydrationMessage {
+  role: 'user' | 'model';
+  parts: { text: string }[];
+  isFinished?: boolean;
+  isError?: boolean;
+  imageUrl?: string;
+}
+
+const STOPPED_NOTE_TEXT = '⏹ Turn stopped.';
+
+/** R2-P3-S24-L5: merge a server turn's prompt + committed text into
+ * the local message list. The old hydration added the prompt only to
+ * an empty list and the text only onto an unfinished bubble or after
+ * a trailing user bubble, so a turn started on another device (or one
+ * whose local bubble was already finished by an error/stopped note)
+ * settled with its prompt and answer silently dropped. Here each is
+ * appended when not already represented in the FINAL turn (dedupe by
+ * content within that turn only — a repeated prompt from an earlier
+ * turn must not suppress the new one), and a finished error/stopped
+ * bubble is replaced by the server's real text. */
+export function hydrateServerTurnMessages<M extends HydrationMessage>(
+  prev: M[],
+  prompt: string | undefined,
+  committedText: string | undefined,
+  finished: boolean,
+  createUser: (text: string) => M,
+  createModel: (text: string, finished: boolean) => M,
+): M[] {
+  let updated = [...prev];
+  // The final turn = trailing model bubbles + the user bubble before
+  // them (if any). Representation is judged inside it only.
+  const finalTurnStart = (): number => {
+    let i = updated.length;
+    while (i > 0 && updated[i - 1].role === 'model') i -= 1;
+    if (i > 0 && updated[i - 1].role === 'user') i -= 1;
+    return i;
+  };
+  if (prompt) {
+    const finalTurn = updated.slice(finalTurnStart());
+    const promptIdx = finalTurn.findIndex(
+      (m) => m.role === 'user' && m.parts[0]?.text === prompt,
+    );
+    // A matching final user bubble represents this prompt UNLESS a
+    // finished real answer already follows it and the server text is
+    // different/absent — then that was a completed earlier turn with
+    // the same prompt and this is a new turn repeating it.
+    const completedEarlierAnswer = promptIdx >= 0 && finalTurn
+      .slice(promptIdx + 1)
+      .some((m) => m.role === 'model' && m.isFinished !== false && m.isError !== true
+        && Boolean(m.parts[0]?.text) && m.parts[0]?.text !== STOPPED_NOTE_TEXT
+        && m.parts[0]?.text !== committedText);
+    const represented = promptIdx >= 0 && !completedEarlierAnswer;
+    if (!represented) {
+      // Insert before any trailing model bubbles of the final turn so
+      // prompt precedes its answer; otherwise append.
+      let insertAt = updated.length;
+      while (insertAt > 0 && updated[insertAt - 1].role === 'model') insertAt -= 1;
+      // Only splice into the middle when those trailing bubbles are
+      // not a completed earlier answer with no prompt of their own:
+      // an unfinished/error/stopped trailing bubble belongs to this
+      // turn; a finished real answer is a previous turn, so the new
+      // prompt goes after it.
+      const trailing = updated[insertAt];
+      const belongsToThisTurn = trailing !== undefined
+        && (trailing.isFinished === false || trailing.isError === true
+          || trailing.parts[0]?.text === STOPPED_NOTE_TEXT || !trailing.parts[0]?.text);
+      if (!belongsToThisTurn) insertAt = updated.length;
+      updated = [...updated.slice(0, insertAt), createUser(prompt), ...updated.slice(insertAt)];
+    }
+  }
+  if (committedText) {
+    const represented = updated
+      .slice(finalTurnStart())
+      .some((m) => m.role === 'model' && m.parts[0]?.text === committedText);
+    if (!represented) {
+      const last = updated.at(-1);
+      const replaceable = last?.role === 'model'
+        && (last.isFinished === false || last.isError === true
+          || last.parts[0]?.text === STOPPED_NOTE_TEXT || !last.parts[0]?.text);
+      if (replaceable && last) {
+        const replacement = createModel(committedText, finished);
+        updated = [...updated.slice(0, -1), { ...last, ...replacement, isError: replacement.isError, imageUrl: replacement.imageUrl ?? last.imageUrl }];
+      } else {
+        updated = [...updated, createModel(committedText, finished)];
+      }
+    } else if (finished) {
+      // Already represented: just make sure it reads finished.
+      const idx = updated.map((m) => m.role === 'model' && m.parts[0]?.text === committedText)
+        .lastIndexOf(true);
+      if (idx >= 0 && updated[idx].isFinished === false) {
+        updated = updated.map((m, i) => (i === idx ? { ...m, isFinished: true } : m));
+      }
+    }
+  }
+  return updated;
+}
+
+/** R2-P3-S24-L6: image-attach guards. A very large photo read whole
+ * into a data URL + decoded bitmap can OOM a 4 GB phone before the
+ * 1024px downscale ever runs; a zero-dimension image produced a 0×0
+ * canvas whose data URL split yielded `base64: undefined`. */
+export const MAX_IMAGE_ATTACH_BYTES = 15 * 1024 * 1024;
+
+export function imageAttachSizeError(sizeBytes: number): string | null {
+  if (sizeBytes <= MAX_IMAGE_ATTACH_BYTES) return null;
+  const mb = Math.round(MAX_IMAGE_ATTACH_BYTES / (1024 * 1024));
+  return `ছবিটি অনেক বড় — সর্বোচ্চ ${String(mb)} MB পর্যন্ত ছবি দেওয়া যাবে, ছোট করে আবার চেষ্টা করুন। (Image is too large — maximum ${String(mb)} MB.)`;
+}
+
+export function scaledImageDimensions(
+  width: number,
+  height: number,
+  maxSide = 1024,
+): { width: number; height: number } | null {
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+    return null;
+  }
+  const scale = Math.min(1, maxSide / Math.max(width, height));
+  return {
+    width: Math.max(1, Math.round(width * scale)),
+    height: Math.max(1, Math.round(height * scale)),
+  };
+}
+
+export function base64FromDataUrl(dataUrl: string): string | null {
+  const comma = dataUrl.indexOf(',');
+  if (comma < 0) return null;
+  const base64 = dataUrl.slice(comma + 1);
+  return /^[A-Za-z0-9+/]+={0,2}$/.test(base64) ? base64 : null;
 }
