@@ -2,6 +2,9 @@
 //
 // Run: npm test   (or: npx tsx scripts/run-all-tests.mts)
 // Runs every server/agent/__tests__/test-*.ts + every scripts/*-proof.mts
+// + scripts/verify-templates-step11.ts (static template checks; not a
+// *-proof.mts, so listed explicitly — R2-P2-S28-M1: it sat red and
+// suite-excluded, so template regressions had no gate)
 // as its own subprocess (each file is a standalone script that exits 0 on
 // pass, non-zero on failure), aggregates per-file pass/fail, and exits
 // non-zero if ANY file fails, times out, or cannot be started. Until this
@@ -30,7 +33,10 @@ function listFiles(dir: string, predicate: (name: string) => boolean): string[] 
 
 const testFiles = listFiles(TESTS_DIR, (n) => n.startsWith('test-') && n.endsWith('.ts'));
 const proofFiles = listFiles(SCRIPTS_DIR, (n) => n.endsWith('-proof.mts'));
-const files = [...testFiles, ...proofFiles];
+// Explicit, not globbed: if this file is renamed/deleted the spawn fails
+// and the suite goes red instead of silently dropping the gate.
+const verifyFiles = [path.join(SCRIPTS_DIR, 'verify-templates-step11.ts')];
+const files = [...testFiles, ...proofFiles, ...verifyFiles];
 
 if (files.length === 0) {
   console.error('run-all-tests: no test or proof files found — refusing to report a vacuous pass.');

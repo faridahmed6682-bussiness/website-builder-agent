@@ -7,8 +7,12 @@
  * PWA path for projects/*.html) and shows the local preview. No provider
  * (Gemini / Groq / OpenRouter) is contacted at any step, and no API key is
  * needed. Templates are bundled here (not fetched) so they also work
- * offline. Every template is self-contained: inline CSS, system font stack
- * (Bengali-friendly), no external CDN, no external images.
+ * offline. No template loads an external script, stylesheet or CDN, and
+ * the system font stack is Bengali-friendly. One exception: the gallery
+ * template's photos load from images.unsplash.com (credited in the
+ * template), so its photos need internet; every other template is fully
+ * self-contained (single-file ones inline; multi-file ones ship their
+ * own sibling CSS/JS/pages).
  */
 import {
   Globe,
@@ -41,7 +45,9 @@ export interface StaticTemplate {
   description: string;
   icon: LucideIcon;
   color: string;
-  /** Complete standalone HTML document (inline CSS, no external deps). */
+  /** Complete HTML document. Single-file templates inline everything;
+   * multi-file ones reference their shipped sibling files (see `files`),
+   * and the gallery's photos load from Unsplash (see header). */
   html: string;
   /** Multi-page templates: extra files (pages + shared JS/CSS). Written in
    * order with index.html last; single-html templates leave this unset. */
@@ -1116,12 +1122,14 @@ export function getTemplateById(id: string): StaticTemplate | undefined {
 }
 
 /**
- * Structural check used by the zero-key verification script: a template is
- * a complete standalone document (doctype, html/head/body/title, closing
- * tag) with inline CSS only — no external stylesheet/script/image host and
- * no provider (model) call of any kind.
+ * Structural check used by the zero-key verification script: a template
+ * page is a complete HTML document (doctype, html/head/body/title,
+ * closing tag). `minLength` is the substantial-content floor for
+ * standalone pages; multi-file template pages pass 0 because their
+ * content lives in sibling files (the checker measures those instead).
+ * External-asset rules live in scripts/verify-templates-step11.ts.
  */
-export function isCompleteHtml(html: string): boolean {
+export function isCompleteHtml(html: string, minLength = 2000): boolean {
   const lower = html.toLowerCase();
   return (
     lower.trimStart().startsWith('<!doctype html>') &&
@@ -1133,6 +1141,6 @@ export function isCompleteHtml(html: string): boolean {
     lower.includes('</body>') &&
     lower.includes('<title>') &&
     lower.includes('</title>') &&
-    html.length > 2000
+    html.length > minLength
   );
 }

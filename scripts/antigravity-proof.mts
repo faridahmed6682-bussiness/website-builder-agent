@@ -297,20 +297,35 @@ assert.equal(
 // loads the SDK just as surely as the bare one, so it is caught here
 // and held to the same type-only rule. Only type-only is
 // allowed. The ^ anchor keeps prose/comments mentioning the SDK out of
-// the match.
+// the match. R2-P2-S28-L2: `import{...}from'...'` (no whitespace) and
+// side-effect `import'...'` match too — ^import\s+ missed both. A
+// re-export (`export { X } from '@google/genai'`, `export * from ...`)
+// loads the SDK at module import time exactly like a value import, so
+// it is held to the same type-only rule.
+const staticSdkImportRe = () =>
+  /^import(?:\s*['"]@google\/genai(?:\/[^'"]*)?['"]|[\s{*][^;]*?['"]@google\/genai(?:\/[^'"]*)?['"])/gm;
+const sdkReExportRe = () =>
+  /^export\s*(?:type\s+)?(?:\*|\{[^}]*\})\s*(?:as\s+\w+\s*)?from\s*['"]@google\/genai(?:\/[^'"]*)?['"]/gm;
+// Any dynamic import whose specifier text mentions genai — quoted,
+// template-literal, or concatenated ('@google/' + 'genai') — counts;
+// the single counted lazy load must be the only one.
+const dynamicSdkImportRe = () => /\bimport\s*\([^)]*?genai[^)]*?\)/g;
 const moduleSrc = await readFile(
   new URL('../server/agent/antigravity.ts', import.meta.url),
   'utf-8',
 );
-const staticSdkImports = [...moduleSrc.matchAll(/^import\s+[^;]*?['"]@google\/genai(?:\/[^'"]*)?['"]/gm)];
+const staticSdkImports = [...moduleSrc.matchAll(staticSdkImportRe())];
 assert.ok(staticSdkImports.length >= 1, 'expected the type-only SDK import to exist');
 for (const m of staticSdkImports) {
   assert.match(m[0], /^import\s+type\b/, `only a type-only SDK import allowed, found: ${m[0].trim().slice(0, 120)}`);
 }
+for (const m of moduleSrc.matchAll(sdkReExportRe())) {
+  assert.match(m[0], /^export\s+type\b/, `only a type-only SDK re-export allowed, found: ${m[0].trim().slice(0, 120)}`);
+}
 // (b) Dynamic import(): the lazy load inside the default client factory
 // is the documented exception — the SDK loads at first real use, never
 // at module import time. Exactly one, inside that factory's body.
-const dynamicSdkImports = [...moduleSrc.matchAll(/import\(\s*['"]@google\/genai(?:\/[^'"]*)?['"]\s*\)/g)];
+const dynamicSdkImports = [...moduleSrc.matchAll(dynamicSdkImportRe())];
 assert.equal(dynamicSdkImports.length, 1, `expected exactly one lazy dynamic SDK import, got ${String(dynamicSdkImports.length)}`);
 const factoryAt = moduleSrc.indexOf('export async function defaultAntigravityClientFactory');
 assert.ok(factoryAt >= 0, 'expected the default client factory');
@@ -319,6 +334,23 @@ assert.ok(factoryEnd >= 0, 'expected the factory body to close');
 const dynamicAt = dynamicSdkImports[0].index ?? -1;
 assert.ok(dynamicAt > factoryAt && dynamicAt < factoryEnd,
   'the dynamic SDK import must live inside defaultAntigravityClientFactory (lazy), never at module top level');
+// (c) Pin the patterns themselves (R2-P2-S28-L2): each of these forms
+// slipped the previous regexes, so a refactor could have reintroduced
+// an import-time SDK load with the proof still green.
+assert.equal([..."import{GoogleGenAI}from'@google/genai';".matchAll(staticSdkImportRe())].length, 1,
+  'no-space static SDK import must match');
+assert.equal([..."import'@google/genai';".matchAll(staticSdkImportRe())].length, 1,
+  'side-effect SDK import must match');
+assert.equal([..."export { GoogleGenAI } from '@google/genai';".matchAll(sdkReExportRe())].length, 1,
+  'SDK re-export must match');
+assert.equal([..."export*from'@google/genai/sub';".matchAll(sdkReExportRe())].length, 1,
+  'SDK star re-export must match');
+assert.equal([...'const m = await import(`@google/genai`);'.matchAll(dynamicSdkImportRe())].length, 1,
+  'template-literal dynamic SDK import must match');
+assert.equal([..."const m = await import('@google/' + 'genai');".matchAll(dynamicSdkImportRe())].length, 1,
+  'concatenated dynamic SDK import must match');
+assert.equal([..."import type { GoogleGenAI } from '@google/genai';".matchAll(staticSdkImportRe())].length, 1,
+  'type-only SDK import still matches (and is allowed by the type check above)');
 
 // --- 8. M3 (audit slice 20): snapshot downloads through a streaming body
 // (real fetch) — the tar is written chunk-by-chunk with the cap enforced
