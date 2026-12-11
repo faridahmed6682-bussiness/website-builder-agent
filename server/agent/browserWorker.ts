@@ -366,10 +366,12 @@ export async function withLargeLiveTransferSlot<T>(
         drop(httpError('Live browser PDF/download cancelled — the requesting client disconnected.', 499));
       };
       const waitMs = opts.queueTimeoutMs ?? MAX_LARGE_TRANSFER_QUEUE_WAIT_MS;
+      // No unref: the caller is actively awaiting this queue slot —
+      // an unref'd timer lets the process exit with the wait
+      // unsettled when it is the only pending handle.
       const timer = setTimeout(() => {
         drop(httpError('Timed out waiting for the live browser PDF/download slot — try again in a moment.', 429));
       }, waitMs);
-      timer.unref?.();
       waiter.cleanup = () => {
         clearTimeout(timer);
         signal?.removeEventListener('abort', onAbort);

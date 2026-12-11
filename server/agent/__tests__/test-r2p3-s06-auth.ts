@@ -186,7 +186,10 @@ try {
     const refresh = useAuthSrc.slice(refreshAt, useAuthSrc.indexOf('useEffect', refreshAt));
     const postAt = refresh.indexOf("fetch('/api/google/signin'");
     assert.ok(postAt !== -1);
-    assert.ok(refresh.slice(0, postAt).includes('generation !== generationRef.current'), 'generation must be checked before the sign-in POST');
+    // R2-P3-S27-M1 shape: shouldAutoAlignGoogleSession carries the
+    // generation + fresh-uid guards, evaluated before the POST.
+    assert.ok(refresh.slice(0, postAt).includes('generationCurrent: generation === generationRef.current'), 'generation must be checked before the sign-in POST');
+    assert.ok(refresh.slice(0, postAt).includes("freshFbUid: getFirebaseAuth()?.currentUser?.uid"), 'the Firebase user must be re-checked before the sign-in POST');
     assert.ok(!refresh.includes('fall through to the slot profile'), 'proven mismatch must not fall through to the stale slot profile');
     assert.ok(refresh.includes('setUser(null)'), 'auto-sign-in failure with mismatch shows signed-out');
   });

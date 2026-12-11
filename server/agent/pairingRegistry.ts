@@ -516,8 +516,10 @@ export async function waitForPairingRegistryHydrated(timeoutMs = 120_000): Promi
     const result = await Promise.race([
       hydratePairingRegistryFromCloud(),
       new Promise<null>((resolve) => {
+        // No unref: background work is actively awaiting this
+        // bound — unref'd, the process could exit with the wait
+        // unsettled when it is the only pending handle.
         timer = setTimeout(() => resolve(null), remaining);
-        timer.unref?.();
       }),
     ]).finally(() => { if (timer !== undefined) clearTimeout(timer); });
     if (result === null) return registryHydrated;
