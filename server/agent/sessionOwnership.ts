@@ -69,7 +69,20 @@ export function isOwnerKey(ownerKey: string): boolean {
 export function ownerMatches(owner: string | null, callerKey: string): boolean {
   if (owner === null) return false;
   if (owner === callerKey) return true;
-  return owner === LEGACY_OWNER && isOwnerPairing(callerKey);
+  // R2-P3-S16-M1: the owner pool is symmetric — a resource recorded to
+  // an owner pairing (e.g. claimed before claims were normalised to
+  // 'legacy') matches the legacy caller and any other owner pairing,
+  // exactly as a legacy-owned resource matches an owner pairing. A
+  // non-owner pairing matches neither side of the pool.
+  return isOwnerKey(owner) && isOwnerKey(callerKey);
+}
+
+/** R2-P3-S16-M1: the owner key a claim is recorded under — any owner
+ * key (legacy or an owner pairing) claims into the shared 'legacy'
+ * pool, so a chat first used from a re-paired owner browser is never
+ * locked away from the legacy browser (and vice versa). */
+function normalisedClaimOwner(ownerKey: string): string {
+  return isOwnerKey(ownerKey) ? LEGACY_OWNER : ownerKey;
 }
 
 /** R3 S01 M-4 (audit M-2): session ids must be unguessable. The old
@@ -83,6 +96,24 @@ export function newSessionId(): string {
 
 function safeSessionId(sessionId: string): string {
   return (sessionId || 'default').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80) || 'default';
+}
+
+/** R2-P3-S16-L8: the registry key for a session id. An id the
+ * sanitiser leaves untouched keeps its exact legacy key, so existing
+ * records are untouched. An id the sanitiser rewrites or truncates
+ * (a/b vs a:b, a shared 80-char prefix) gains a hash of the RAW id —
+ * the same stem shape as the chat filename (memory.ts chatFileStem) —
+ * so distinct raw ids no longer share one owner record. Records
+ * written before this fix sit under the sanitised key and are read
+ * as a fallback (see getSessionOwnerWithStems / claimSession). */
+/** Exported for chat-image filenames (R2-P3-S16-L1): the image name
+ * carries this key so the prune can resolve the owning pool. */
+export function sessionRegistryKey(sessionId: string): string {
+  const raw = sessionId || 'default';
+  const safe = safeSessionId(raw);
+  if (raw === safe) return safe;
+  const hash = crypto.createHash('sha256').update(raw).digest('hex').slice(0, 12);
+  return `${safe}-${hash}`;
 }
 
 /** R2-P2-S16/S19: per-pairing file stem (memory-<stem>.md,
@@ -200,7 +231,9 @@ function readOwnersFileSnapshot(): { owners: SessionOwnersSnapshot; mtimeMs: num
       for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
         if (v && typeof v === 'object' && typeof (v as Record<string, unknown>).owner === 'string') {
           out[k] = {
-            owner: (v as Record<string, unknown>).owner as string,
+            // R2-P3-S16-M1: migrate owner-pairing records into the
+            // shared legacy pool on load.
+            owner: normalisedClaimOwner((v as Record<string, unknown>).owner as string),
             createdAt: typeof (v as Record<string, unknown>).createdAt === 'number'
               ? (v as Record<string, unknown>).createdAt as number
               : 0,
@@ -295,7 +328,7 @@ async function runSessionOwnersHydrate(): Promise<{ settled: boolean; fromCloud:
         if (ownersDeletedBeforeHydrate.has(id)) continue;
         if (idsAtStart.has(id)) continue; // deleted during hydrate (S16-L6)
         if (!Object.prototype.hasOwnProperty.call(live, id)) {
-          live[id] = rec;
+          live[id] = { ...rec, owner: normalisedClaimOwner(rec.owner) };
           added = true;
         }
       }
@@ -320,6 +353,8 @@ async function runSessionOwnersHydrate(): Promise<{ settled: boolean; fromCloud:
     return { settled: true, fromCloud: cloud !== null };
   }
   if (cloud && (!file || cloud.updatedAtMs >= file.mtimeMs)) {
+    // R2-P3-S16-M1: migrate owner-pairing records to the legacy pool.
+    for (const rec of Object.values(cloud.data)) rec.owner = normalisedClaimOwner(rec.owner);
     ownersCache = cloud.data;
     try {
       writeOwnersFile(cloud.data);
@@ -575,12 +610,22 @@ function readChatStemSet(): Set<string> {
 }
 
 function sessionHasStoredData(sessionId: string, chatStems?: Set<string>): boolean {
-  const safe = safeSessionId(sessionId);
+  const raw = sessionId || 'default';
+  const safe = safeSessionId(raw);
   const cwd = process.cwd();
+  const stems = chatStems ?? readChatStemSet();
   // R2-P1-S16-H1: since MEM-L2 every chat file is hash-suffixed
   // (<safe>-<12hex>.json / .memory.json) — the stem set covers the
   // hash names and the pre-hash legacy names in one read (M4).
-  if ((chatStems ?? readChatStemSet()).has(safe)) return true;
+  // R2-P3-S16-L8: for an id the sanitiser rewrites, only its exact
+  // hash stem counts — the stripped stem is shared with colliding
+  // ids, whose chat file must not make this id legacy-owned. (A
+  // registry key from pruneSessionOwners is already that exact stem.)
+  if (raw !== safe) {
+    if (stems.has(sessionRegistryKey(raw))) return true;
+  } else if (stems.has(safe)) {
+    return true;
+  }
   try {
     fs.statSync(path.join(cwd, 'projects', safe));
     return true;
@@ -601,15 +646,30 @@ export function getSessionOwner(sessionId: string): string | null {
 }
 
 function getSessionOwnerWithStems(sessionId: string, chatStems: Set<string> | undefined): string | null {
-  const id = safeSessionId(sessionId);
+  const key = sessionRegistryKey(sessionId);
   try {
     const owners = loadOwners();
-    if (Object.prototype.hasOwnProperty.call(owners, id)) return owners[id].owner;
-    if (sessionHasStoredData(id, chatStems)) return LEGACY_OWNER;
+    if (Object.prototype.hasOwnProperty.call(owners, key)) return owners[key].owner;
+    // R2-P3-S16-L8: pre-fix records for a rewritten id sit under the
+    // sanitised key — read them as a fallback so existing ownership
+    // is preserved until a matching claim migrates the record.
+    const safe = safeSessionId(sessionId);
+    if (key !== safe && Object.prototype.hasOwnProperty.call(owners, safe)) return owners[safe].owner;
+    if (sessionHasStoredData(sessionId, chatStems)) return LEGACY_OWNER;
     return null;
   } catch {
     return null;
   }
+}
+
+/** R2-P3-S16-L1: owners for many session ids from ONE chats-directory
+ * read (the chat-image prune groups files by owner; a getSessionOwner
+ * per file would re-scan the directory per image). */
+export function sessionOwnersForIds(sessionIds: string[]): Map<string, string | null> {
+  const chatStems = readChatStemSet();
+  const out = new Map<string, string | null>();
+  for (const id of sessionIds) out.set(id, getSessionOwnerWithStems(id, chatStems));
+  return out;
 }
 
 /**
@@ -619,14 +679,35 @@ function getSessionOwnerWithStems(sessionId: string, chatStems: Set<string> | un
  * are legacy-owned (see getSessionOwner) and are NOT claimed here.
  */
 export function claimSession(sessionId: string, ownerKey: string): boolean {
-  const id = safeSessionId(sessionId);
+  const id = sessionRegistryKey(sessionId);
   const owners = loadOwners();
+  // R2-P3-S16-M1: owner keys claim into the shared legacy pool.
+  const claimOwner = normalisedClaimOwner(ownerKey);
   // R2-P2-S16-M3: report whether the caller now holds the claim —
   // import paths used to ignore a refused claim and write into a
   // session recorded to another pairing.
-  if (Object.prototype.hasOwnProperty.call(owners, id)) return owners[id].owner === ownerKey;
-  if (sessionHasStoredData(id)) return false; // pre-existing data: legacy-owned
-  owners[id] = { owner: ownerKey, createdAt: Date.now() };
+  if (Object.prototype.hasOwnProperty.call(owners, id)) {
+    return ownerMatches(owners[id].owner, claimOwner);
+  }
+  // R2-P3-S16-L8: a pre-fix record under the sanitised key. A caller
+  // it matches migrates it to the raw-id key (freeing the sanitised
+  // key for a colliding id); any other caller is refused, exactly as
+  // the shared record refused it before.
+  const safe = safeSessionId(sessionId);
+  if (id !== safe && Object.prototype.hasOwnProperty.call(owners, safe)) {
+    if (!ownerMatches(owners[safe].owner, claimOwner)) return false;
+    const kept: Record<string, OwnerRecord> = {};
+    for (const key of Object.keys(owners)) {
+      if (key !== safe) kept[key] = owners[key];
+    }
+    kept[id] = { owner: claimOwner, createdAt: owners[safe].createdAt };
+    ownersCache = kept;
+    ownersDeletedBeforeHydrate.delete(id);
+    if (pruneSessionOwners(undefined, id) === 0) saveOwners();
+    return true;
+  }
+  if (sessionHasStoredData(sessionId)) return false; // pre-existing data: legacy-owned
+  owners[id] = { owner: claimOwner, createdAt: Date.now() };
   ownersDeletedBeforeHydrate.delete(id);
   // R3 MEMORY L4: keep the registry bounded. pruneSessionOwners saves
   // the file itself when it evicts anything, so the plain save below
@@ -641,11 +722,15 @@ export function claimSession(sessionId: string, ownerKey: string): boolean {
  * orphan claim pointing at a deleted checkout). Only the recorded
  * owner can release its own claim — never another pairing's. */
 export function releaseSessionClaim(sessionId: string, ownerKey: string): void {
-  const id = safeSessionId(sessionId);
+  const key = sessionRegistryKey(sessionId);
+  const safe = safeSessionId(sessionId);
   try {
     const owners = loadOwners();
+    // R2-P3-S16-L8/M1: the record may sit under the raw-id key or the
+    // pre-fix sanitised key, recorded to the legacy pool.
+    const id = Object.prototype.hasOwnProperty.call(owners, key) ? key : safe;
     if (!Object.prototype.hasOwnProperty.call(owners, id)) return;
-    if (owners[id].owner !== ownerKey) return;
+    if (!ownerMatches(owners[id].owner, normalisedClaimOwner(ownerKey))) return;
     // Rebuild instead of `delete` (no-dynamic-delete lint).
     const kept: Record<string, OwnerRecord> = {};
     for (const key of Object.keys(owners)) {
@@ -674,8 +759,10 @@ export function ensureSessionAccess(
   try {
     const owner = getSessionOwner(sessionId);
     if (owner === null) {
-      claimSession(sessionId, caller);
-      return true;
+      // Honour a refused claim (data/record appeared between the two
+      // checks): access then depends on who actually holds it.
+      if (claimSession(sessionId, caller)) return true;
+      return ownerMatches(getSessionOwner(sessionId) ?? LEGACY_OWNER, caller);
     }
     return ownerMatches(owner, caller);
   } catch {
