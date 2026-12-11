@@ -70,33 +70,52 @@ const BANNED_NEEDLES = [
   'XMLHttpRequest',
 ];
 
+// Tag body that cannot be truncated by a '>' inside a quoted attribute
+// value (R2-P3-S28-L1: <script data-x=">" src="https://…"> used to hide
+// its src from every [^>]* pattern and from attrValues alike).
+const TAG_BODY = String.raw`(?:[^>"']|"[^"]*"|'[^']*')*`;
+const tagPattern = (source: string) => new RegExp(source.replaceAll('§', TAG_BODY), 'i');
+
 // External-load vectors, matched across every shipped file. Each
 // pattern requires an external (http(s):// or protocol-relative) URL,
 // so local sibling references and user-click anchor hrefs pass here and
-// are classified separately below.
+// are classified separately below. Patterns run on the entity-decoded
+// copy of the content (see decodeUrlEntities), so an entity-encoded
+// URL classifies exactly like its literal spelling.
 const EXTERNAL_PATTERNS: Array<{ pattern: RegExp; label: string }> = [
   // Any external <script> src, any attribute order/spacing/quote/case
   // (the old literal '<script src=' needle missed all of those).
-  { pattern: /<script[^>]*\bsrc\s*=\s*["']?\s*(?:https?:)?\/\//i, label: 'external <script> src' },
+  // (?<![-\w]) keeps data-src from masquerading as src.
+  { pattern: tagPattern(String.raw`<script§(?<![-\w])src\s*=\s*["']?\s*(?:https?:)?\/\/`), label: 'external <script> src' },
   // Any external <link> href: stylesheet, preconnect, icon, alternate…
-  { pattern: /<link[^>]*\bhref\s*=\s*["']?\s*(?:https?:)?\/\//i, label: 'external <link> href' },
+  { pattern: tagPattern(String.raw`<link§(?<![-\w])href\s*=\s*["']?\s*(?:https?:)?\/\/`), label: 'external <link> href' },
   // Any external <video> poster image.
-  { pattern: /<[^>]*\bposter\s*=\s*["']?\s*(?:https?:)?\/\//i, label: 'external <video> poster' },
+  { pattern: tagPattern(String.raw`<[a-z][\w-]*§(?<![-\w])poster\s*=\s*["']?\s*(?:https?:)?\/\/`), label: 'external <video> poster' },
   // Embedded frames/objects and media elements.
-  { pattern: /<(?:iframe|embed)[^>]*\bsrc\s*=\s*["']?\s*(?:https?:)?\/\//i, label: 'external iframe/embed src' },
-  { pattern: /<object[^>]*\bdata\s*=\s*["']?\s*(?:https?:)?\/\//i, label: 'external <object> data' },
-  { pattern: /<(?:video|audio|source|track)[^>]*\bsrc\s*=\s*["']?\s*(?:https?:)?\/\//i, label: 'external media src' },
+  { pattern: tagPattern(String.raw`<(?:iframe|embed)§(?<![-\w])src\s*=\s*["']?\s*(?:https?:)?\/\/`), label: 'external iframe/embed src' },
+  { pattern: tagPattern(String.raw`<object§(?<![-\w])data\s*=\s*["']?\s*(?:https?:)?\/\/`), label: 'external <object> data' },
+  { pattern: tagPattern(String.raw`<(?:video|audio|source|track)§(?<![-\w])src\s*=\s*["']?\s*(?:https?:)?\/\/`), label: 'external media src' },
   // CSS loads, inline <style> or sibling .css (also covers
   // style="background:url(https://…)").
   { pattern: /url\(\s*["']?\s*(?:https?:)?\/\//i, label: 'external CSS url()' },
   { pattern: /@import\s+(?:url\(\s*)?["']?\s*(?:https?:)?\/\//i, label: 'external CSS @import' },
   // Social-card images load on share/preview, so they count as assets.
-  { pattern: /<meta[^>]*(?:property|name)\s*=\s*["'](?:og:image|twitter:image)["'][^>]*\bcontent\s*=\s*["']?\s*(?:https?:)?\/\//i, label: 'external og:image' },
-  { pattern: /<meta[^>]*\bcontent\s*=\s*["']?\s*(?:https?:)?\/\/[^>]*?(?:property|name)\s*=\s*["'](?:og:image|twitter:image)["']/i, label: 'external og:image' },
+  { pattern: tagPattern(String.raw`<meta§(?<![-\w])(?:property|name)\s*=\s*["'](?:og:image|twitter:image)["']§(?<![-\w])content\s*=\s*["']?\s*(?:https?:)?\/\/`), label: 'external og:image' },
+  { pattern: tagPattern(String.raw`<meta§(?<![-\w])content\s*=\s*["']?\s*(?:https?:)?\/\/§(?<![-\w])(?:property|name)\s*=\s*["'](?:og:image|twitter:image)["']`), label: 'external og:image' },
   // JS-constructed loads.
   { pattern: /\bimport\s*\(\s*["'`](?:https?:)?\/\//i, label: 'external dynamic import' },
+  // A dynamic import whose specifier is not a literal cannot be
+  // classified — templates need no dynamic import at all, so refuse it
+  // (R2-P3-S28-L1: import(u) with u built elsewhere was invisible).
+  { pattern: /\bimport\s*\(\s*(?!["'`])/i, label: 'external dynamic import (non-literal specifier)' },
   { pattern: /\.\s*src\s*=\s*["'`](?:https?:)?\/\//i, label: 'external src assignment' },
   { pattern: /setAttribute\(\s*["']src["']\s*,\s*["'`](?:https?:)?\/\//i, label: 'external src assignment' },
+  // Bare scheme literal concatenated with a host ('https://' + host,
+  // 'https:' + '//host', 'https' + '://host'): the host scan sees no
+  // host after the scheme, so the construction itself fails. A
+  // recognised click link names its host in the literal
+  // ('https://wa.me/' + num) and is unaffected.
+  { pattern: /["'`](?:https?:)?\/\/["'`]\s*\+|["'`]https?:["'`]\s*\+|\+\s*["'`]:\/\/|["'`]:\/\/["'`]/i, label: 'external JS-constructed URL (bare scheme literal)' },
   // fetch with any whitespace — or a /* */ comment — before the paren,
   // any case. Templates need no fetch at all (data ships in the files).
   { pattern: /\bfetch(?:\s|\/\*[\s\S]*?\*\/)*\(/i, label: 'fetch(' },
@@ -104,13 +123,46 @@ const EXTERNAL_PATTERNS: Array<{ pattern: RegExp; label: string }> = [
 const MODEL_ID_HINT = /gemini|gpt|claude|llama/i;
 const EXTERNAL_URL = /^(?:https?:)?\/\//i;
 
+/**
+ * Decode the HTML entities a browser would decode inside an attribute
+ * value before resolving the URL (R2-P3-S28-L1: src="https&#58;//…"
+ * loads externally while raw-text classification saw no URL). Only
+ * entities decoding to URL-significant characters are decoded, so
+ * prose entities (&#39; quotes in JS strings, &amp;, &lt;) survive
+ * untouched and cannot fabricate a tag or a quote. Tab/newline
+ * entities vanish: the URL parser strips those characters, so
+ * ht&#9;tps:// is https:// to the browser.
+ */
+function decodeUrlEntities(s: string): string {
+  return s
+    .replace(/&#(?:9|10|13)(?:;|(?![0-9]))|&#x(?:9|a|d)(?:;|(?![0-9a-f]))|&(?:Tab|NewLine);/gi, '')
+    .replace(/&#(\d+);?|&#x([0-9a-f]+);?|&(colon|sol|period|commat);/gi, (whole, dec, hex, named) => {
+      const namedChars: Record<string, string> = { colon: ':', sol: '/', period: '.', commat: '@' };
+      if (named === undefined) {
+        const cp = Number.parseInt(dec ?? hex, dec !== undefined ? 10 : 16);
+        if (!Number.isSafeInteger(cp) || cp > 0x10ffff) return whole;
+      }
+      const ch =
+        named !== undefined
+          ? (namedChars[String(named).toLowerCase()] ?? whole)
+          : String.fromCodePoint(Number.parseInt(dec ?? hex, dec !== undefined ? 10 : 16));
+      return /^[a-z0-9:\/.@~-]$/i.test(ch) ? ch : whole;
+    });
+}
+
+/** Attribute value as the browser resolves it: entities decoded, URL
+ *  parser whitespace (tab/newline anywhere, surrounding spaces) gone. */
+function resolvedAttrValue(raw: string): string {
+  return decodeUrlEntities(raw).replace(/[\t\r\n]/g, '').trim();
+}
+
 function attrValues(html: string, tag: string, attr: string): string[] {
   const values: string[] = [];
-  const tagRe = new RegExp(`<${tag}\\b[^>]*>`, 'gi');
-  const attrRe = new RegExp(`\\b${attr}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, 'i');
+  const tagRe = new RegExp(`<${tag}\\b${TAG_BODY}>`, 'gi');
+  const attrRe = new RegExp(`(?<![-\\w])${attr}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, 'i');
   for (const tagMatch of html.matchAll(tagRe)) {
     const m = tagMatch[0].match(attrRe);
-    if (m) values.push(m[1] ?? m[2] ?? m[3] ?? '');
+    if (m) values.push(resolvedAttrValue(m[1] ?? m[2] ?? m[3] ?? ''));
   }
   return values;
 }
@@ -118,8 +170,8 @@ function attrValues(html: string, tag: string, attr: string): string[] {
 /** Every srcset candidate URL in the markup (img/source/picture…). */
 function srcsetUrls(html: string): string[] {
   const urls: string[] = [];
-  for (const m of html.matchAll(/\bsrcset\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi)) {
-    const value = m[1] ?? m[2] ?? m[3] ?? '';
+  for (const m of html.matchAll(/(?<![-\w])srcset\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi)) {
+    const value = resolvedAttrValue(m[1] ?? m[2] ?? m[3] ?? '');
     for (const entry of value.split(',')) {
       const url = entry.trim().split(/\s+/)[0];
       if (url) urls.push(url);
@@ -174,15 +226,68 @@ export function auditTemplate(t: TemplateLike): TemplateCheck[] {
     );
   }
 
+  // Classification runs on the entity-decoded copy: a browser decodes
+  // entities in attribute values before loading, so the checker must
+  // see the same URL the browser sees (R2-P3-S28-L1).
+  const decoded = decodeUrlEntities(allContent);
   for (const needle of BANNED_NEEDLES) {
     add(
-      !allContent.toLowerCase().includes(needle.toLowerCase()),
+      !decoded.toLowerCase().includes(needle.toLowerCase()),
       `no banned content ${JSON.stringify(needle)}`,
     );
   }
   for (const { pattern, label } of EXTERNAL_PATTERNS) {
-    add(!pattern.test(allContent), `no banned content ${label}`);
+    add(!pattern.test(decoded), `no banned content ${label}`);
   }
+
+  // <base> rebases every relative sibling reference onto its href —
+  // one tag turns ./shop.js into an external load while the sibling
+  // check still approves the text (R2-P3-S30-L3). Templates never need
+  // it, so it is banned outright, local href or not.
+  add(!/<base\b/i.test(allContent), 'no banned content <base> element');
+
+  // Form submission targets: an external (or any-scheme) action /
+  // formaction sends visitor data off-template. Local, fragment, and
+  // absent actions (the templates' onsubmit handlers) pass.
+  const formTargets = [
+    ...files.flatMap((f) => attrValues(f.html, 'form', 'action')),
+    ...files.flatMap((f) => attrValues(f.html, '[a-zA-Z][\\w-]*', 'formaction')),
+  ];
+  add(
+    formTargets.every((u) => !EXTERNAL_URL.test(u) && !/^[a-z][a-z0-9+.-]*:/i.test(u)),
+    'form action/formaction targets are local only',
+  );
+
+  // Anchor hrefs: local/fragment/mailto/tel pass; an external href
+  // (https or protocol-relative, entity-encoded or not) may point only
+  // at the named click-link allowlist (R2-P3-S28-L1: //evil.example
+  // anchors were invisible to the https-only host scan).
+  const anchorHrefs = files.flatMap((f) => attrValues(f.html, 'a', 'href'));
+  const anchorHost = (u: string) =>
+    (u.replace(/^(?:https?:)?\/\//i, '').split(/[/?#:]/)[0] ?? '').toLowerCase();
+  add(
+    anchorHrefs.every((u) => !EXTERNAL_URL.test(u) || ALLOWED_EXTERNAL_HOSTS.has(anchorHost(u))),
+    'no external anchor href outside the click-link allowlist',
+  );
+
+  // A variable holding an external URL literal, fed to a src load:
+  // the host scan alone cannot refuse it when the host is allowlisted
+  // for clicks/images ('https://wa.me/x.js' into a script src). The
+  // receiver element cannot be proven from text, so any .src /
+  // setAttribute('src', …) use of such a variable fails — templates
+  // assign .src only from local data (e.g. gallery lightbox p.src).
+  const externalUrlVars = new Set<string>();
+  for (const m of decoded.matchAll(
+    /(?:^|[;{}\n>,(])\s*(?:var|let|const)?\s*([A-Za-z_$][\w$]*)\s*=\s*["'`](?:https?:)?\/\//g,
+  )) {
+    if (m[1]) externalUrlVars.add(m[1]);
+  }
+  const taintedUse = [...externalUrlVars].some((name) =>
+    new RegExp(
+      String.raw`(?:\.\s*src\s*=\s*|setAttribute\(\s*["']src["']\s*,\s*)${name}\b`,
+    ).test(decoded),
+  );
+  add(!taintedUse, 'no external URL variable assigned to a src load');
 
   // <img> src / srcset are classified per URL so the gallery allowlist
   // covers exactly its own photos and nothing beside them.
@@ -228,21 +333,58 @@ export function auditTemplate(t: TemplateLike): TemplateCheck[] {
   // files (catches JS data URLs the markup patterns cannot see).
   const allowedHosts = new Set(ALLOWED_EXTERNAL_HOSTS);
   if (t.id === GALLERY_IMAGE_ALLOWLIST.templateId) allowedHosts.add(GALLERY_IMAGE_ALLOWLIST.host);
-  const hosts = [...allContent.matchAll(/https?:\/\/([a-z0-9.-]+)/gi)].map((m) =>
-    (m[1] ?? '').toLowerCase(),
-  );
+  const hosts = [
+    ...[...decoded.matchAll(/https?:\/\/([a-z0-9.-]+)/gi)].map((m) => (m[1] ?? '').toLowerCase()),
+    // Protocol-relative literals ('//host…' after a quote/paren/=):
+    // the https-only scan never saw them (R2-P3-S28-L1/S30-L3). The
+    // dotted-host requirement and the preceding-character class keep
+    // JS // comments and division out of the match.
+    ...[...decoded.matchAll(/["'`(=]\/\/([a-z0-9-]+(?:\.[a-z0-9-]+)+)/gi)].map((m) =>
+      (m[1] ?? '').toLowerCase(),
+    ),
+  ];
   const strayHosts = [...new Set(hosts.filter((h) => !allowedHosts.has(h)))];
   add(
     strayHosts.length === 0,
     `no non-allowlisted external host literal${strayHosts.length ? ` (found: ${strayHosts.join(', ')})` : ''}`,
   );
 
-  add(!MODEL_ID_HINT.test(allContent), 'no hardcoded model id');
+  add(!MODEL_ID_HINT.test(decoded), 'no hardcoded model id');
   add(
     !allContent.includes('${') && !allContent.includes('`'),
     'no template-literal hazards',
   );
   return checks;
+}
+
+/**
+ * Parse CLI args. Both `--base <url>` and `--base=<url>` run the live
+ * flow; anything else is an error. (M3: --base with no value silently
+ * skipped the live flow and exited 0. R2-P3-S28-L3: the equals form —
+ * the most common spelling — and every unrecognised flag did the same.)
+ */
+export function parseCliArgs(argv: string[]): { base: string } {
+  let base = '';
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i] ?? '';
+    if (arg === '--base') {
+      const value = argv[i + 1];
+      if (value === undefined || value.startsWith('--')) {
+        throw new Error('--base needs a URL value, e.g. --base http://localhost:3456');
+      }
+      base = value;
+      i++;
+    } else if (arg.startsWith('--base=')) {
+      const value = arg.slice('--base='.length);
+      if (!value) {
+        throw new Error('--base needs a URL value, e.g. --base=http://localhost:3456');
+      }
+      base = value;
+    } else {
+      throw new Error(`unrecognised argument: ${arg} (usage: [--base http://localhost:3456])`);
+    }
+  }
+  return { base };
 }
 
 async function main(): Promise<void> {
@@ -263,18 +405,12 @@ async function main(): Promise<void> {
     for (const c of auditTemplate(t)) check(c.ok, c.label);
   }
 
-  const baseArg = process.argv.indexOf('--base');
   let base = '';
-  if (baseArg !== -1) {
-    // M3: --base with no value used to silently skip the live flow and
-    // exit 0 — a mistyped/forgotten URL passed checks it never ran. A
-    // missing value is an error now.
-    const value = process.argv[baseArg + 1];
-    if (value === undefined || value.startsWith('--')) {
-      console.error('ERROR: --base needs a URL value, e.g. --base http://localhost:3456');
-      process.exit(1);
-    }
-    base = value;
+  try {
+    base = parseCliArgs(process.argv.slice(2)).base;
+  } catch (err) {
+    console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
   }
 
   if (base) {

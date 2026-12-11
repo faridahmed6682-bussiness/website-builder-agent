@@ -289,27 +289,43 @@ assert.equal(
 );
 
 // --- 7. Hermetic: the SDK is never loaded at module import time --------
-// (a) Static imports, single- or multi-line: an import statement cannot
-// contain a semicolon, so [^;]*? confines each match to one statement
-// even when the `from '@google/genai'` lands on a later line (the old
-// line-by-line check only saw `import ...` lines). The specifier may
-// carry a subpath (`@google/genai/...`): a value import from a subpath
-// loads the SDK just as surely as the bare one, so it is caught here
-// and held to the same type-only rule. Only type-only is
-// allowed. The ^ anchor keeps prose/comments mentioning the SDK out of
-// the match. R2-P2-S28-L2: `import{...}from'...'` (no whitespace) and
-// side-effect `import'...'` match too — ^import\s+ missed both. A
-// re-export (`export { X } from '@google/genai'`, `export * from ...`)
+// (a) Static imports, single- or multi-line: [^;]*? confines each match
+// to one statement even when the `from '@google/genai'` lands on a
+// later line (the old line-by-line check only saw `import ...` lines).
+// R2-P3-S28-L2: a semicolon CAN appear inside a comment in the
+// statement (`import /* ; */ { X } from '@google/genai'`), so comment
+// segments are consumed as units the [^;] run may cross. The specifier
+// may carry a subpath (`@google/genai/...`): a value import from a
+// subpath loads the SDK just as surely as the bare one, so it is caught
+// here and held to the same type-only rule. Only type-only is allowed.
+// The ^ anchor keeps prose/comments mentioning the SDK out of the
+// match. R2-P2-S28-L2: `import{...}from'...'` (no whitespace) and
+// side-effect `import'...'` match too. A re-export (`export { X } from
+// '@google/genai'`, `export * from ...`, comments between any tokens)
 // loads the SDK at module import time exactly like a value import, so
 // it is held to the same type-only rule.
+const COMMENT_SEG = String.raw`(?:\/\*[\s\S]*?\*\/|\/\/[^\n]*(?:\n|$))`;
+const WS_OR_COMMENT = String.raw`(?:\s|${COMMENT_SEG})`;
 const staticSdkImportRe = () =>
-  /^import(?:\s*['"]@google\/genai(?:\/[^'"]*)?['"]|[\s{*][^;]*?['"]@google\/genai(?:\/[^'"]*)?['"])/gm;
+  new RegExp(
+    String.raw`^import(?:${WS_OR_COMMENT}*['"]@google\/genai(?:\/[^'"]*)?['"]|[\s{*\/](?:${COMMENT_SEG}|[^;])*?['"]@google\/genai(?:\/[^'"]*)?['"])`,
+    'gm',
+  );
 const sdkReExportRe = () =>
-  /^export\s*(?:type\s+)?(?:\*|\{[^}]*\})\s*(?:as\s+\w+\s*)?from\s*['"]@google\/genai(?:\/[^'"]*)?['"]/gm;
-// Any dynamic import whose specifier text mentions genai — quoted,
-// template-literal, or concatenated ('@google/' + 'genai') — counts;
-// the single counted lazy load must be the only one.
-const dynamicSdkImportRe = () => /\bimport\s*\([^)]*?genai[^)]*?\)/g;
+  new RegExp(
+    String.raw`^export${WS_OR_COMMENT}*(?:type${WS_OR_COMMENT}+)?(?:\*|\{[^}]*\})${WS_OR_COMMENT}*(?:as${WS_OR_COMMENT}+\w+${WS_OR_COMMENT}*)?from${WS_OR_COMMENT}*['"]@google\/genai(?:\/[^'"]*)?['"]`,
+    'gm',
+  );
+// Dynamic imports: EVERY import( in the module counts, not only ones
+// whose specifier text mentions genai (R2-P3-S28-L2: a variable
+// specifier and a nested call before the specifier were uncounted).
+// The single allowed lazy load must be the literal-specifier form; a
+// template-literal, concatenated, or variable specifier fails the
+// literal count even though it loads the same SDK.
+const anyDynamicImportRe = () =>
+  new RegExp(String.raw`\bimport${WS_OR_COMMENT}*\(`, 'g');
+const literalSdkDynamicImportRe = () =>
+  new RegExp(String.raw`\bimport${WS_OR_COMMENT}*\(\s*['"]@google\/genai['"]\s*\)`, 'g');
 const moduleSrc = await readFile(
   new URL('../server/agent/antigravity.ts', import.meta.url),
   'utf-8',
@@ -317,16 +333,18 @@ const moduleSrc = await readFile(
 const staticSdkImports = [...moduleSrc.matchAll(staticSdkImportRe())];
 assert.ok(staticSdkImports.length >= 1, 'expected the type-only SDK import to exist');
 for (const m of staticSdkImports) {
-  assert.match(m[0], /^import\s+type\b/, `only a type-only SDK import allowed, found: ${m[0].trim().slice(0, 120)}`);
+  assert.match(m[0], new RegExp(String.raw`^import${WS_OR_COMMENT}+type\b`), `only a type-only SDK import allowed, found: ${m[0].trim().slice(0, 120)}`);
 }
 for (const m of moduleSrc.matchAll(sdkReExportRe())) {
-  assert.match(m[0], /^export\s+type\b/, `only a type-only SDK re-export allowed, found: ${m[0].trim().slice(0, 120)}`);
+  assert.match(m[0], new RegExp(String.raw`^export${WS_OR_COMMENT}+type\b`), `only a type-only SDK re-export allowed, found: ${m[0].trim().slice(0, 120)}`);
 }
 // (b) Dynamic import(): the lazy load inside the default client factory
 // is the documented exception — the SDK loads at first real use, never
 // at module import time. Exactly one, inside that factory's body.
-const dynamicSdkImports = [...moduleSrc.matchAll(dynamicSdkImportRe())];
-assert.equal(dynamicSdkImports.length, 1, `expected exactly one lazy dynamic SDK import, got ${String(dynamicSdkImports.length)}`);
+const dynamicImports = [...moduleSrc.matchAll(anyDynamicImportRe())];
+assert.equal(dynamicImports.length, 1, `expected exactly one dynamic import in the module, got ${String(dynamicImports.length)}`);
+const dynamicSdkImports = [...moduleSrc.matchAll(literalSdkDynamicImportRe())];
+assert.equal(dynamicSdkImports.length, 1, `expected exactly one lazy dynamic SDK import with a literal specifier, got ${String(dynamicSdkImports.length)}`);
 const factoryAt = moduleSrc.indexOf('export async function defaultAntigravityClientFactory');
 assert.ok(factoryAt >= 0, 'expected the default client factory');
 const factoryEnd = moduleSrc.indexOf('\n}\n', factoryAt);
@@ -345,10 +363,32 @@ assert.equal([..."export { GoogleGenAI } from '@google/genai';".matchAll(sdkReEx
   'SDK re-export must match');
 assert.equal([..."export*from'@google/genai/sub';".matchAll(sdkReExportRe())].length, 1,
   'SDK star re-export must match');
-assert.equal([...'const m = await import(`@google/genai`);'.matchAll(dynamicSdkImportRe())].length, 1,
-  'template-literal dynamic SDK import must match');
-assert.equal([..."const m = await import('@google/' + 'genai');".matchAll(dynamicSdkImportRe())].length, 1,
-  'concatenated dynamic SDK import must match');
+assert.equal([...'const m = await import(`@google/genai`);'.matchAll(anyDynamicImportRe())].length, 1,
+  'template-literal dynamic import must count');
+assert.equal([...'const m = await import(`@google/genai`);'.matchAll(literalSdkDynamicImportRe())].length, 0,
+  'template-literal specifier is not the allowed literal form');
+assert.equal([..."const m = await import('@google/' + 'genai');".matchAll(anyDynamicImportRe())].length, 1,
+  'concatenated dynamic import must count');
+assert.equal([..."const m = await import('@google/' + 'genai');".matchAll(literalSdkDynamicImportRe())].length, 0,
+  'concatenated specifier is not the allowed literal form');
+// R2-P3-S28-L2 pins: comment-semicolon static import, comment inside a
+// re-export, variable specifier, nested call before the specifier.
+assert.equal([..."import /* ; */ { GoogleGenAI } from '@google/genai';".matchAll(staticSdkImportRe())].length, 1,
+  'comment-semicolon static SDK import must match');
+assert.equal([..."import // ;\n{ GoogleGenAI } from '@google/genai';".matchAll(staticSdkImportRe())].length, 1,
+  'line-comment static SDK import must match');
+assert.equal([..."export { GoogleGenAI } /* x */ from '@google/genai';".matchAll(sdkReExportRe())].length, 1,
+  'comment-inside re-export must match');
+assert.equal([..."const s = '@google/genai'; await import(s);".matchAll(anyDynamicImportRe())].length, 1,
+  'variable-specifier dynamic import must count');
+assert.equal([..."const s = '@google/genai'; await import(s);".matchAll(literalSdkDynamicImportRe())].length, 0,
+  'variable specifier is not the allowed literal form');
+assert.equal([..."await import(foo(), '@google/genai');".matchAll(anyDynamicImportRe())].length, 1,
+  'nested-call dynamic import must count');
+assert.equal([..."await import(foo(), '@google/genai');".matchAll(literalSdkDynamicImportRe())].length, 0,
+  'nested-call specifier is not the allowed literal form');
+assert.equal([..."const m = await import('@google/genai');".matchAll(literalSdkDynamicImportRe())].length, 1,
+  'literal dynamic SDK import still matches (the allowed form)');
 assert.equal([..."import type { GoogleGenAI } from '@google/genai';".matchAll(staticSdkImportRe())].length, 1,
   'type-only SDK import still matches (and is allowed by the type check above)');
 
