@@ -14,7 +14,7 @@ import { decideIntent, getCasualSystem, TASK_VERBS, hasUrlOrCodeSignal, isMidTas
 import { loadPerChatMemory, buildPerChatMemoryBlock, recordChatTurn } from "./perChatMemory.ts";
 import { buildBasePrompt, loadPersona } from "./persona.ts";
 import { matchDirectCommand, resolveBrowserWork, getCachedToolResult, setCachedToolResult, applyDirectEdit } from "./directTools.ts";
-import { buildCacheKey, buildCacheConfigScope, getBuildCacheEntry, recordBuildCacheHit, noteBuildCacheGatedOut, setBuildCacheEntry, normalizeBuildPrompt, projectFingerprintForFiles, isCacheHitSafeForProject, BUILD_CACHE_MAX_HTML_BYTES } from "./buildCache.ts";
+import { buildCacheKey, buildCacheConfigScope, buildCacheContextScope, buildCacheModelKey, getBuildCacheEntry, recordBuildCacheHit, noteBuildCacheGatedOut, setBuildCacheEntry, normalizeBuildPrompt, readBuildCacheProjectState, isSafeBuildCachePreviewTarget, isCacheHitSafeForProject, BUILD_CACHE_MAX_HTML_BYTES } from "./buildCache.ts";
 import { readUserMemory, saveChatTurn, loadChat, listProjects, listChats } from "./memory.ts";
 import { ownerKeyForPairing, ownerMatches, isOwnerKey, getSessionOwner, waitForSessionOwnersHydrated } from "./sessionOwnership.ts";
 import { isPairingRevoked, waitForPairingRegistryHydrated } from "./pairingRegistry.ts";
@@ -10755,7 +10755,10 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
   // a Groq/OpenRouter/etc. selection used to collapse to 'auto' (only
   // Gemini selections were keyed), so switching model silently served
   // the Default build. 'auto' is only for no explicit selection.
-  const cacheModelKey = explicitGeminiModel ?? safeSelectedModel ?? 'auto';
+  // R2-P3-S14-L1: derive it from the ADMISSIBLE selection only — an
+  // expired/excluded selection keys as 'auto', never collapsing onto
+  // 'gemini-3.8-flash' via the raw-selection normaliser.
+  const cacheModelKey = buildCacheModelKey(safeSelectedModel, explicitGeminiModel);
   // R2-P1-S14-M1: scope the key to the acting owner (Firebase uid when
   // signed in, else the pairing/legacy owner key) so one owner's cached
   // build never serves another owner's session.
@@ -10773,58 +10776,123 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
     coderEngine: req.coderEngine,
     preferredProvider,
   });
-  let buildCacheKeyValue = isBuildTurn && !imageBase64 && !browserWork && !hasIncompleteCheckpoint
-    ? buildCacheKey(initialLastMessage, cacheModelKey, 'coding', cacheOwnerScope, cacheConfigScope)
-    : null;
-  // R2-P1-S14-M1 + R2-P2-S14-M2: snapshot this session's current
-  // PROJECT (not just index.html — React projects are multi-file and
-  // two sessions can share a byte-identical scaffold index.html while
-  // their src/ differs) BEFORE the turn runs — its fingerprint is the
-  // serve-gate input on a hit and the origin fingerprint stored with
-  // a fresh build. R2-P2-S14-L1: a non-ENOENT read error is NOT a
-  // fresh session — skip both lookup and store rather than disabling
-  // the gate exactly when the filesystem is unhealthy.
-  const cacheProjectFiles = [
-    'index.html', 'package.json', 'vite.config.ts', 'tsconfig.json',
-    'src/main.tsx', 'src/App.tsx', 'src/main.jsx', 'src/App.jsx', 'src/index.css',
-  ];
-  const readCacheProjectState = async (): Promise<{
-    preview: string | null;
-    fingerprint: string;
-    onlyPreviewPresent: boolean;
-    unreadable: boolean;
-  }> => {
-    const sessionDir = path.dirname(sessionPreviewTarget);
-    const files: Array<{ path: string; content: string | null }> = [];
-    let unreadable = false;
-    for (const rel of cacheProjectFiles) {
-      try {
-        files.push({ path: rel, content: await fs.readFile(path.resolve(process.cwd(), sessionDir, rel), 'utf-8') });
-      } catch (err: unknown) {
-        const code = (err as NodeJS.ErrnoException)?.code;
-        if (code !== 'ENOENT' && code !== 'ENOTDIR') unreadable = true;
-        files.push({ path: rel, content: null });
-      }
-    }
-    return {
-      preview: files[0]?.content ?? null,
-      fingerprint: projectFingerprintForFiles(files),
-      onlyPreviewPresent: files[0]?.content !== null && files.slice(1).every((f) => f.content === null),
-      unreadable,
-    };
-  };
+  // R2-P3-S14-M2: a reference-website build is shaped by the scraped
+  // page, whose content can change under the same prompt — never
+  // cache it (same URL + build-similar detection as the scrape below).
+  const cacheReferenceUrlBuild = /(similar|like this|clone|inspired|recreate|build[^.\n]{0,60}\blike\b|make[^.\n]{0,60}\blike\b)/i.test(initialLastMessage)
+    && /https?:\/\/[^\s<>'"]+/i.test(initialLastMessage);
+  // R2-P3-S14-M1: no sessionId means the preview target is the shared
+  // projects/index.html and the "project dir" would be projects/
+  // itself (every session) — there is no session project to
+  // fingerprint or restore into, so such turns never use the cache.
+  const cacheCandidate = isBuildTurn && Boolean(sessionId) && !imageBase64 && !browserWork
+    && !hasIncompleteCheckpoint && !cacheReferenceUrlBuild;
+  const cacheSessionDirAbs = path.resolve(process.cwd(), path.dirname(sessionPreviewTarget));
+  const readCacheProjectState = () => readBuildCacheProjectState(cacheSessionDirAbs);
+  let buildCacheKeyValue: string | null = null;
   let previewBefore: string | null = null;
   let projectFingerprintBefore = '';
   let onlyPreviewPresentBefore = false;
-  if (buildCacheKeyValue) {
+  // R2-P3-S14-M2: context that shapes the build (memory, lessons,
+  // persona, per-chat recall, workspace notes, disk stack) is loaded
+  // BEFORE the lookup so its digest can join the key, then reused by
+  // the parallel pre-loop batch below instead of loading twice. A
+  // field whose preload fails is retried by that batch and the turn
+  // simply does not use the cache — keying on unknown context could
+  // serve a build personalised by different memory/history.
+  let preloadedBuildContext: {
+    userMemory?: string;
+    userLessons?: string;
+    persona?: Awaited<ReturnType<typeof loadPersona>>;
+    perChatMem?: Awaited<ReturnType<typeof loadPerChatMemory>>;
+    contextNotes?: string[];
+    diskStack?: Awaited<ReturnType<typeof detectSessionDiskBuildStack>>;
+  } | null = null;
+  if (cacheCandidate) {
+    // R2-P1-S14-M1 + R2-P2-S14-M2 + R2-P3-S14-M1/L2/L3: snapshot this
+    // session's current PROJECT by a bounded whole-directory walk
+    // (not a fixed file list — src/components/*.tsx counts) BEFORE
+    // the turn runs — its fingerprint is the serve-gate input on a
+    // hit and the origin fingerprint stored with a fresh build.
+    // Unreadable state (read error, symlink preview, over-cap file)
+    // is NOT a fresh session — skip both lookup and store rather
+    // than disabling the gate exactly when the filesystem is
+    // unhealthy or the project is too large to fingerprint safely.
     const state = await readCacheProjectState();
     if (state.unreadable) {
-      console.warn('[build-cache] Project state unreadable (non-ENOENT read error); skipping cache lookup and store this turn.');
-      buildCacheKeyValue = null;
+      console.warn('[build-cache] Project state unreadable or beyond fingerprint bounds; skipping cache lookup and store this turn.');
     } else {
       previewBefore = state.preview;
       projectFingerprintBefore = state.fingerprint;
       onlyPreviewPresentBefore = state.onlyPreviewPresent;
+      const settle = async <T,>(load: () => Promise<T>): Promise<{ ok: true; value: T } | { ok: false }> => {
+        try {
+          return { ok: true, value: await load() };
+        } catch {
+          return { ok: false };
+        }
+      };
+      const readPlanFile = async (name: string): Promise<string> => {
+        try {
+          return await fs.readFile(path.join(cacheSessionDirAbs, name), 'utf-8');
+        } catch (err: unknown) {
+          if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return '';
+          throw err;
+        }
+      };
+      const [memoryR, lessonsR, personaR, perChatR, notesR, diskStackR, planR, tasksR] = await Promise.all([
+        settle(() => readUserMemory(turnOwnerKey)),
+        settle(() => readLessons(turnOwnerKey)),
+        settle(() => loadPersona(turnOwnerKey)),
+        settle(() => loadPerChatMemory(sessionId as string, turnOwnerKey)),
+        settle(() => collectSessionWorkspaceNotes(sessionId)),
+        settle(() => detectSessionDiskBuildStack(sessionId)),
+        settle(() => readPlanFile('PLAN.md')),
+        settle(() => readPlanFile('tasks.md')),
+      ]);
+      preloadedBuildContext = {
+        ...(memoryR.ok ? { userMemory: memoryR.value } : {}),
+        ...(lessonsR.ok ? { userLessons: lessonsR.value } : {}),
+        ...(personaR.ok ? { persona: personaR.value } : {}),
+        ...(perChatR.ok ? { perChatMem: perChatR.value } : {}),
+        ...(notesR.ok ? { contextNotes: notesR.value } : {}),
+        ...(diskStackR.ok ? { diskStack: diskStackR.value } : {}),
+      };
+      if (memoryR.ok && lessonsR.ok && personaR.ok && perChatR.ok && notesR.ok && diskStackR.ok && planR.ok && tasksR.ok) {
+        // R2-P3-S14-M2: history (recent window + dropped turns the
+        // rolling summary covers), memory/lessons/persona/recall,
+        // persisted plan, workspace notes, disk stack and the
+        // first-build flag all shape the build — digest them into
+        // the key so a repeat prompt in a differently-primed
+        // session (or after memory is edited) misses instead of
+        // serving the first session's personalised build. The
+        // persona digest excludes updatedAtMs (a save timestamp,
+        // not prompt content). Over-cap context => no cache.
+        const { updatedAtMs: _personaUpdatedAtMs, ...personaContent } = personaR.value;
+        const cacheContextScope = buildCacheContextScope([
+          history,
+          droppedMessages,
+          memoryR.value,
+          lessonsR.value,
+          personaContent,
+          buildPerChatMemoryBlock(perChatR.value),
+          planR.value,
+          tasksR.value,
+          notesR.value,
+          diskStackR.value ?? '',
+          previewBefore !== null,
+        ]);
+        if (cacheContextScope) {
+          buildCacheKeyValue = buildCacheKey(
+            initialLastMessage, cacheModelKey, 'coding', cacheOwnerScope,
+            `${cacheConfigScope}:${cacheContextScope}`,
+          );
+        } else {
+          console.warn('[build-cache] Turn context beyond digest bounds; skipping cache lookup and store this turn.');
+        }
+      } else {
+        console.warn('[build-cache] Turn context could not be loaded for the cache key; skipping cache lookup and store this turn.');
+      }
     }
   }
   if (buildCacheKeyValue && !bypassCache) {
@@ -10852,9 +10920,18 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
       if (snapshotOk) {
         try {
           const absPreview = path.resolve(process.cwd(), sessionPreviewTarget);
-          await fs.mkdir(path.dirname(absPreview), { recursive: true });
-          await fs.writeFile(absPreview, hit.html, 'utf-8');
-          writeOk = true;
+          // R2-P3-S14-L3: never write through a symlink — a dangling
+          // index.html link would create/write its target outside
+          // the session. Re-check immediately before the write (the
+          // project-state read happened earlier), and again after
+          // mkdir, since either path component could have changed.
+          if (await isSafeBuildCachePreviewTarget(absPreview)) {
+            await fs.mkdir(path.dirname(absPreview), { recursive: true });
+            if (await isSafeBuildCachePreviewTarget(absPreview)) {
+              await fs.writeFile(absPreview, hit.html, 'utf-8');
+              writeOk = true;
+            }
+          }
         } catch { writeOk = false; }
       }
       if (!snapshotOk || !writeOk) {
@@ -11065,13 +11142,14 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
     loadedSecrets,
   ] = await Promise.all([
     sessionHasPriorBuild(sessionId).catch(() => false),
-    readUserMemory(turnOwnerKey).catch(() => undefined),
-    readLessons(turnOwnerKey).catch(() => undefined),
-    loadPersona(turnOwnerKey).catch(() => undefined),
-    sessionId ? loadPerChatMemory(sessionId, turnOwnerKey).catch(() => undefined) : Promise.resolve(undefined),
+    // R2-P3-S14-M2: reuse the cache-key preload when it succeeded.
+    preloadedBuildContext?.userMemory !== undefined ? Promise.resolve(preloadedBuildContext.userMemory) : readUserMemory(turnOwnerKey).catch(() => undefined),
+    preloadedBuildContext?.userLessons !== undefined ? Promise.resolve(preloadedBuildContext.userLessons) : readLessons(turnOwnerKey).catch(() => undefined),
+    preloadedBuildContext?.persona !== undefined ? Promise.resolve(preloadedBuildContext.persona) : loadPersona(turnOwnerKey).catch(() => undefined),
+    preloadedBuildContext?.perChatMem !== undefined ? Promise.resolve(preloadedBuildContext.perChatMem) : sessionId ? loadPerChatMemory(sessionId, turnOwnerKey).catch(() => undefined) : Promise.resolve(undefined),
     sessionId ? ensureRollingSummary(sessionId, undefined, usageLedger) : Promise.resolve(null),
-    !browserWork ? detectSessionDiskBuildStack(sessionId).catch(() => undefined) : Promise.resolve(undefined),
-    !browserWork ? collectSessionWorkspaceNotes(sessionId).catch(() => [] as string[]) : Promise.resolve([] as string[]),
+    preloadedBuildContext?.diskStack !== undefined ? Promise.resolve(preloadedBuildContext.diskStack) : !browserWork ? detectSessionDiskBuildStack(sessionId).catch(() => undefined) : Promise.resolve(undefined),
+    preloadedBuildContext?.contextNotes !== undefined ? Promise.resolve(preloadedBuildContext.contextNotes) : !browserWork ? collectSessionWorkspaceNotes(sessionId).catch(() => [] as string[]) : Promise.resolve([] as string[]),
     rawTargetUrl
       ? (async (): Promise<{ ok: true; markdown: string; truncated?: boolean } | { ok: false }> => {
           try {
@@ -12615,12 +12693,16 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
       const rewrotePreview = previewMtimeBefore === null || st.mtimeMs > previewMtimeBefore;
       if (rewrotePreview && st.size > 40 && st.size <= BUILD_CACHE_MAX_HTML_BYTES) {
         const html = await fs.readFile(absPreview, 'utf-8');
-        // R2-P2-S14-M2: fingerprint the post-build project so a repeat
-        // prompt in this session (which sees the built project, not
-        // the origin state) passes the serve gate. Unreadable state
-        // just omits it — the gate then only serves origin/fresh.
+        // R2-P2-S14-M2 + R2-P3-S14-M1: fingerprint the post-build
+        // project (whole-directory walk) so a repeat prompt in this
+        // session passes the serve gate — and store ONLY when the
+        // post-build project is index.html alone (plus bookkeeping).
+        // A multi-file/React build's stored HTML would be a scaffold
+        // shell referencing src/ the entry cannot restore; serving
+        // it into a fresh session was a blank site announced as
+        // success. Unreadable after-state stores nothing.
         const afterState = await readCacheProjectState().catch(() => null);
-        await setBuildCacheEntry({
+        if (afterState && !afterState.unreadable && afterState.onlyPreviewPresent) await setBuildCacheEntry({
           key: buildCacheKeyValue,
           prompt: normalizeBuildPrompt(initialLastMessage),
           model: cacheModelKey,
@@ -12630,7 +12712,8 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           // (snapshotted before the turn ran) — the serve gate on a
           // later hit compares against it.
           projectFingerprint: projectFingerprintBefore,
-          projectFingerprintAfter: afterState && !afterState.unreadable ? afterState.fingerprint : undefined,
+          projectFingerprintAfter: afterState.fingerprint,
+          soleFileBuild: true,
           reply: finalAssistantText,
           html,
           createdAt: Date.now(),

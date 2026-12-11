@@ -172,6 +172,7 @@ await check('F3 cache stays within entry + byte budget at max-size entries', asy
       createdAt: Date.now(),
       lastServedAt: Date.now(),
       hits: 0,
+      soleFileBuild: true, // R2-P3-S14-M1: only sole-file builds are cacheable
     });
     assert.strictEqual(ok, true, `entry ${String(i)} refused`);
   }
@@ -195,6 +196,7 @@ await check('F3 oversized reply is truncated, oversized HTML is refused', async 
     createdAt: Date.now(),
     lastServedAt: Date.now(),
     hits: 0,
+    soleFileBuild: true, // R2-P3-S14-M1: only sole-file builds are cacheable
   });
   assert.strictEqual(ok, true);
   const entry = await getBuildCacheEntry(key);
@@ -213,6 +215,7 @@ await check('F3 oversized reply is truncated, oversized HTML is refused', async 
     createdAt: Date.now(),
     lastServedAt: Date.now(),
     hits: 0,
+    soleFileBuild: true, // R2-P3-S14-M1: only sole-file builds are cacheable
   });
   assert.strictEqual(refused, false, 'oversized HTML was stored');
 });
