@@ -87,6 +87,8 @@ function makeFakeMirror<T>() {
     mirror: null as unknown as import('../cloudMirror.ts').CloudMirror<T>,
   };
   fake.mirror = {
+    // R2-P3-S06-M1: a null store is a provably-empty cloud document.
+    lastLoadOutcome: () => (fake.store ? 'record' : 'empty'),
     load: () => Promise.resolve(fake.store
       ? { updatedAtMs: fake.store.updatedAtMs, data: JSON.parse(JSON.stringify(fake.store.data)) as T }
       : null),
@@ -158,6 +160,7 @@ const {
   registerPairing,
   isOwnerPairing,
   hydratePairingRegistryFromCloud,
+  ensurePairingRegistryReady,
   flushPairingRegistryToCloud,
   setPairingRegistryMirrorForTests,
   resetPairingRegistryForTests,
@@ -198,6 +201,9 @@ setSessionOwnersMirrorForTests(ownersMirror.mirror);
 setPairingRegistryMirrorForTests(pairingsMirror.mirror);
 
 // The owner pairing: first registration claims ownership.
+// R2-P3-S06-M1: registration claims only against a KNOWN registry —
+// hydrate first, exactly as the pair/sign-in routes do.
+await ensurePairingRegistryReady();
 registerPairing(PAIRING_OWNER);
 assert.strictEqual(isOwnerPairing(PAIRING_OWNER), true);
 registerPairing(PAIRING_B);
@@ -396,6 +402,9 @@ await check('H2: the pairing registry + session owners survive a redeploy', asyn
   resetPairingRegistryForTests();
   ownersMirror.store = null;
   pairingsMirror.store = null;
+  // R2-P3-S06-M1: hydrate (known-empty) before the owner claim,
+  // exactly as the pair/sign-in routes do.
+  await ensurePairingRegistryReady();
   registerPairing(PAIRING_OWNER);
   registerPairing(PAIRING_B);
   claimSession('session_x', PAIRING_OWNER);

@@ -186,6 +186,15 @@ export function useGoogleAuth(): GoogleAuthState {
       // token account. Re-POST sign-in (verified server-side) to
       // align the slot with the token identity.
       if (idToken && fbUid && (mismatch || !profile || profile.uid !== fbUid)) {
+        // R2-P3-S06-L3: generation-guard the POST itself, not just
+        // setUser — a slow refresh that captured the mismatch
+        // before sign-out began used to still POST sign-in after
+        // the disconnect completed, resurrecting the server slot
+        // (and owner reclaim) while the UI showed signed out. A
+        // superseded generation, or a Firebase user that is no
+        // longer the token's account, must not POST at all.
+        if (generation !== generationRef.current) return;
+        if (getFirebaseAuth()?.currentUser?.uid !== fbUid) return;
         try {
           const res = await fetch('/api/google/signin', {
             method: 'POST',
@@ -197,7 +206,12 @@ export function useGoogleAuth(): GoogleAuthState {
             if (generation === generationRef.current) setUser(aligned);
             return;
           }
-        } catch { /* fall through to the slot profile */ }
+        } catch { /* alignment failed — handled below */ }
+        // R2-P3-S06-L3: the mismatch is proven, so the slot profile
+        // is NOT the token account — showing it would re-present
+        // the wrong account. Show signed-out instead.
+        if (generation === generationRef.current) setUser(null);
+        return;
       }
       if (generation === generationRef.current) setUser(profile);
     } catch {
@@ -308,9 +322,13 @@ export function useGoogleAuth(): GoogleAuthState {
         },
       );
       const data = await parseJsonSafe(res).catch(() => null);
-      // A 401 with no Firebase user means no pairing slot exists —
-      // nothing stored to disconnect, so local sign-out proceeds.
-      if (!res.ok && !(!fbUser && res.status === 401)) {
+      // R2-P3-S06-L2: a disconnect 401 means no pairing id was
+      // presented, i.e. there is no stored slot to delete —
+      // regardless of whether a Firebase user remains. Tolerating
+      // it only without a Firebase user made sign-out impossible
+      // when the pairing cookie was gone but the Firebase session
+      // persisted: every attempt threw before firebaseSignOut.
+      if (!res.ok && res.status !== 401) {
         const message = isRecord(data) && typeof data.error === 'string' ? data.error : 'Failed to sign out of Google';
         throw new Error(message);
       }

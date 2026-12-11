@@ -994,12 +994,16 @@ export async function startServer() {
     // S07-H1: hydrate before any registry read — registerPairing is
     // first-pair-wins, so pairing against a still-empty registry after
     // a slow boot hydrate would hand owner powers to a stranger.
-    await ensurePairingRegistryReady();
+    const registryKnown = await ensurePairingRegistryReady();
     // S18-M4 (R1): a revoked pairing id must never be revived by
     // re-pairing — mint a fresh id. R2-P2-S07-M2: forceNew, not
     // clear-then-set (setPairingIdCookie re-read the revoked id off
-    // the request and re-issued it).
-    const presentedRevoked = isPairingRevoked(resolvePairingId(req));
+    // the request and re-issued it). R2-P3-S06-M1: an unknown
+    // registry (hydrate timeout) may hide a revocation of the
+    // presented id — mint fresh rather than re-registering it live;
+    // registerPairing withholds the owner claim while unknown.
+    const presentedId = resolvePairingId(req);
+    const presentedRevoked = isPairingRevoked(presentedId) || (!registryKnown && presentedId !== null);
     // Multi-user (Feature B): mint (or keep, on re-pair) this browser's
     // pairing id — it selects the browser's own GitHub token slot.
     const pairingId = setPairingIdCookie(req, res, { forceNew: presentedRevoked });
@@ -1051,8 +1055,13 @@ export async function startServer() {
     }
     // S07-H1: hydrate before any registry read — the owner-claim below
     // is first-pair-wins on an empty registry after a slow boot hydrate.
-    await ensurePairingRegistryReady();
-    const pairingId = setPairingIdCookie(req, res, { forceNew: isPairingRevoked(resolvePairingId(req)) });
+    // R2-P3-S06-M1: on an unknown registry (hydrate timeout) a
+    // presented id may be revoked in the unseen cloud record — mint
+    // fresh instead of re-registering it live; registerPairing
+    // withholds the owner claim while the registry is unknown.
+    const registryKnown = await ensurePairingRegistryReady();
+    const presentedId = resolvePairingId(req);
+    const pairingId = setPairingIdCookie(req, res, { forceNew: isPairingRevoked(presentedId) || (!registryKnown && presentedId !== null) });
     try {
       // R2-P1-S07-L1: register unconditionally — registration is not an
       // owner grant (registerPairing only claims isOwner when no owner
@@ -4794,8 +4803,12 @@ service cloud.firestore {
       // there). An env-token disconnect carries its own message (the
       // server's GITHUB_TOKEN stays live until unset). A failed
       // stored-token delete is reported, not claimed.
-      const result = await disconnectGitHubToken(resolvePairingId(req));
-      if (!result.success) return res.status(500).json({ error: result.error || 'Could not disconnect GitHub.' });
+      // R2-P3-S06-L5: { force: true } is the explicit
+      // force-disconnect (delete without revocation confirmation),
+      // offered by the UI after a forceAvailable failure.
+      const force = bodyRecord(req).force === true;
+      const result = await disconnectGitHubToken(resolvePairingId(req), { force });
+      if (!result.success) return res.status(500).json({ error: result.error || 'Could not disconnect GitHub.', ...(result.forceAvailable ? { forceAvailable: true } : {}) });
       res.json({ success: true, ...(result.message ? { message: result.message } : {}) });
     } catch (err: unknown) { res.status(500).json({ error: errMsg(err) }); }
   }));
@@ -4853,8 +4866,21 @@ service cloud.firestore {
       // response said success, and every later /api call 403'd — a
       // lockout loop. A revoked presented id now mints a fresh pairing
       // (forceNew, same as pair/local-session) before adoption/store.
-      await ensurePairingRegistryReady();
+      let registryKnown = await ensurePairingRegistryReady();
       const presentedPairingId = resolvePairingId(req);
+      // R2-P3-S06-M1: a hydrate timeout/cooldown means the registry
+      // state is unknown — the presented id may be revoked in the
+      // cloud record not yet seen. Storing identity and registering
+      // against the file-only view would revive that pairing, and
+      // the later write-during-hydrate merge would keep the live
+      // local record and erase the revocation. Defer the sign-in
+      // (retryable) instead. A browser with NO presented id mints a
+      // fresh random id below, which cannot be a revoked id, so it
+      // may proceed — with the owner claim withheld until the
+      // registry is known (claimOwnerIfNone below).
+      if (presentedPairingId !== null && !registryKnown) {
+        return res.status(503).json({ success: false, error: 'Sign-in is temporarily unavailable while the pairing registry loads — please try again in a moment.' });
+      }
       const presentedRevoked = presentedPairingId !== null && isPairingRevoked(presentedPairingId);
       let pairingId = presentedRevoked ? null : presentedPairingId;
       if (!pairingId) pairingId = setPairingIdCookie(req, res, { forceNew: presentedRevoked });
@@ -4882,6 +4908,17 @@ service cloud.firestore {
         return res.status(403).json({ success: false, error: 'This browser pairing was revoked by the owner. Pair again to continue.' });
       }
       const identity = await storeFirebaseIdentity(pairingId, profile);
+      // R2-P3-S06-M1: re-check revocation AFTER the store — a revoke
+      // landing during the store await deleted the old identity,
+      // and the fresh store above would otherwise leave a live
+      // identity under the revoked id for slot-based readers.
+      // Compensate exactly like the adoption branch: disconnect the
+      // just-stored identity, clear the cookie, refuse.
+      if (isPairingRevoked(pairingId)) {
+        await disconnectFirebaseIdentity(pairingId).catch(() => undefined);
+        clearPairingIdCookie(res, req);
+        return res.status(403).json({ success: false, error: 'This browser pairing was revoked by the owner. Pair again to continue.' });
+      }
       // Owner-claim guard: registerPairing is first-pair-wins — when
       // no owner is recorded yet, registration claims isOwner. The
       // pairing is always registered (R2-P1-S07-L1: an unregistered
@@ -4913,7 +4950,14 @@ service cloud.firestore {
       // against a stale-empty state (or a non-admin record land
       // without the durable owner beside it). Flush afterwards so
       // the record is durable.
-      await ensurePairingRegistryReady();
+      registryKnown = await ensurePairingRegistryReady();
+      // R2-P3-S06-M1: the second hydrate may have settled onto a
+      // revocation of this id — never register over it.
+      if (isPairingRevoked(pairingId)) {
+        await disconnectFirebaseIdentity(pairingId).catch(() => undefined);
+        clearPairingIdCookie(res, req);
+        return res.status(403).json({ success: false, error: 'This browser pairing was revoked by the owner. Pair again to continue.' });
+      }
       try {
         // R2-P1-S07-L1 (merge-reconciled): register unconditionally so
         // every signed-in browser is visible/revocable/adoptable, but
@@ -4921,8 +4965,10 @@ service cloud.firestore {
         // registry — unconditional registration alone would hand
         // owner powers to the first non-admin who signs in before
         // any owner exists (registerPairing claims isOwner exactly
-        // then).
-        registerPairing(pairingId, { claimOwnerIfNone: identity.role === 'admin' });
+        // then). R2-P3-S06-M1: the claim also waits for a KNOWN
+        // registry — on a hydrate timeout the unseen cloud record
+        // may already hold an owner.
+        registerPairing(pairingId, { claimOwnerIfNone: registryKnown && identity.role === 'admin' });
         // R2-P2-S06-L1: a non-admin account signing in on the
         // owner's browser must not keep owner powers on the pairing
         // cookie alone — relinquish (a later verified-admin sign-in
@@ -4930,7 +4976,16 @@ service cloud.firestore {
         if (identity.role !== 'admin') relinquishOwnerPairing(pairingId);
         await flushPairingRegistryToCloud();
       } catch { /* registry write failed — sign-in still succeeds */ }
-      res.json({ success: true, pairingId, uid: identity.uid, email: identity.email, name: identity.name ?? null, picture: identity.picture ?? null, role: identity.role });
+      // R2-P3-S06-M1: a revoke landing during registration/flush
+      // must not leave the just-stored identity live under the
+      // revoked id (registerPairing already refused to revive the
+      // record; the identity slot needs the same compensation).
+      if (isPairingRevoked(pairingId)) {
+        await disconnectFirebaseIdentity(pairingId).catch(() => undefined);
+        clearPairingIdCookie(res, req);
+        return res.status(403).json({ success: false, error: 'This browser pairing was revoked by the owner. Pair again to continue.' });
+      }
+      res.json({ success: true, pairingId, uid: identity.uid, email: identity.email, name: identity.name ?? null, picture: identity.picture ?? null, role: identity.role, ...(identity.warning ? { warning: identity.warning } : {}) });
     } catch (err: unknown) {
       // L6: the outer catch used to return 400 for every error,
       // including the storeFirebaseIdentity persistence failure

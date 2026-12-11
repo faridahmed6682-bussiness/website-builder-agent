@@ -275,8 +275,12 @@ export function hydratePairingRegistryFromCloud(): Promise<{ settled: boolean; f
   const attempt = runPairingRegistryHydrate()
     .catch(() => ({ settled: false, fromCloud: false }));
   registryHydratePromise = attempt;
+  const mirrorAtStart = registryMirror;
   void attempt.then((result) => {
     if (registryHydratePromise === attempt) registryHydratePromise = null;
+    // A mirror swapped mid-flight (tests / re-init) must not let the
+    // stale attempt mark the NEW registry hydrated/known.
+    if (registryMirror !== mirrorAtStart) return;
     // A settled attempt — including one boot started directly, not via
     // ensurePairingRegistryReady — marks the registry ready, so the
     // first request does not re-read the cloud for nothing.
@@ -426,6 +430,16 @@ async function runPairingRegistryHydrate(): Promise<{ settled: boolean; fromClou
   // waiting on the hydrate (R2-P3-S07-H3) must not block forever on
   // a first boot. (A failed load returned unsettled above.)
   registryCache = {};
+  // R2-P3-S06-M1 + S07-H3: neither side had a record. A transport
+  // failure never reaches here (load() throws, handled above as
+  // unsettled), so a resolved null is KNOWN-empty — fresh registry,
+  // sign-in/owner claim and background work may proceed — UNLESS
+  // the mirror reports the outcome 'unknown' (the cloud document
+  // exists but its shape failed validation: an unseen record may
+  // hold a revocation, so stay unsettled and retry).
+  if (mirror.lastLoadOutcome?.() === 'unknown') {
+    return { settled: false, fromCloud: false };
+  }
   return { settled: true, fromCloud: false };
 }
 
@@ -446,12 +460,21 @@ async function runPairingRegistryHydrate(): Promise<{ settled: boolean; fromClou
  * re-awaiting the same hung hydrate for another full timeout on every
  * request (the middleware awaits two registries, so a hung Firestore
  * cost ~20 s per /api request, indefinitely). When the hydrate does
- * settle, registryHydrated flips and the cooldown is moot. */
-export async function ensurePairingRegistryReady(): Promise<void> {
-  if (registryHydrated || !registryMirror) return;
-  if (Date.now() < registryHydrateCooldownUntilMs) return;
+ * settle, registryHydrated flips and the cooldown is moot.
+ * R2-P3-S06-M1: returns whether the registry state is KNOWN — true
+ * when hydrated (including a provably-empty cloud document) or
+ * when there is no mirror (the file is the home); false on a
+ * hydrate timeout, in the post-timeout cooldown, or when the load
+ * finished unsettled-unknown (cloud unavailable). Callers that
+ * would write identity/registration state (Google sign-in) must
+ * defer or withhold the owner claim on false instead of writing a
+ * live record over a revocation the hydrate has not seen yet.
+ * Read-only callers may ignore the result. */
+export async function ensurePairingRegistryReady(): Promise<boolean> {
+  if (registryHydrated || !registryMirror) return true;
+  if (Date.now() < registryHydrateCooldownUntilMs) return false;
   if (!registryHydratePromise) {
-    if (Date.now() - registryLastHydrateAttemptMs < REGISTRY_HYDRATE_RETRY_MS) return;
+    if (Date.now() - registryLastHydrateAttemptMs < REGISTRY_HYDRATE_RETRY_MS) return false;
     registryLastHydrateAttemptMs = Date.now();
     registryHydratePromise = hydratePairingRegistryFromCloud();
   }
@@ -468,9 +491,10 @@ export async function ensurePairingRegistryReady(): Promise<void> {
   });
   if (result.timedOut) {
     registryHydrateCooldownUntilMs = Date.now() + REGISTRY_HYDRATE_COOLDOWN_MS;
-    return;
+    return false;
   }
   if (result.settled) registryHydrated = true;
+  return result.settled;
 }
 
 /** R2-P3-S07-H3: background work (job pump, boot resume) has no
@@ -651,7 +675,14 @@ export function adoptOwnerPairing(pairingId: string): boolean {
  * whose browser later signs in as admin claims ownership then. */
 export function registerPairing(pairingId: string, options?: { claimOwnerIfNone?: boolean }): void {
   if (pairingId.length === 0) return;
-  const claimOwnerIfNone = options?.claimOwnerIfNone !== false;
+  // R2-P3-S06-M1: never claim owner against an unknown registry —
+  // a hydrate timeout/cooldown means an owner (or a revocation)
+  // may exist in the cloud record not yet seen, and first-pair-wins
+  // on the file-only view would hand owner powers to whoever
+  // registers in that window. The record still lands (visible,
+  // revocable); a later registration after hydrate settles claims.
+  const registryKnown = registryHydrated || !registryMirror;
+  const claimOwnerIfNone = options?.claimOwnerIfNone !== false && registryKnown;
   const registry = loadRegistry();
   const noLiveOwner = !Object.values(registry).some((r) => r.isOwner === true && !r.revokedAt);
   // Index-signature reads are typed always-defined (no

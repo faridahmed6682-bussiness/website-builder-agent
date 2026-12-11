@@ -157,11 +157,14 @@ export async function resolveGitHubToken(provided?: string, pairingId?: string |
   if (connection.connected) {
     const connected = await getGitHubToken(pairingId ?? null);
     if (connected) return connected.token;
-  } else if (connection.error && /could not be reached/i.test(connection.error)) {
-    // GitHub unreachable: verification cannot tell — hand the stored
-    // token to the push, which fails loudly if it is really unusable
-    // (same cannot-tell discipline as the env-token check). For a
-    // null/malformed pairing getGitHubToken still resolves nothing.
+  } else if (connection.error && /could not be reached|rate-limited/i.test(connection.error)) {
+    // GitHub unreachable OR rate-limiting (R2-P3-S06-L6): verification
+    // cannot tell — a rate-limit proves nothing about the token, and
+    // the env-token path already keeps its token in exactly that
+    // case. Hand the stored token to the push, which fails loudly
+    // if it is really unusable (same cannot-tell discipline as the
+    // env-token check). For a null/malformed pairing getGitHubToken
+    // still resolves nothing.
     const connected = await getGitHubToken(pairingId ?? null);
     if (connected) return connected.token;
   } else if (connection.error) {

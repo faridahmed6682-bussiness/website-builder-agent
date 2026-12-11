@@ -161,20 +161,29 @@ export function firestoreMirror<T>(
   const uid = getCloudUid();
   if (!db || !uid) return null;
   const ref = db.collection('nexus_users').doc(uid).collection(SERVER_STATE_COLLECTION).doc(docId);
+  // R2-P3-S06-M1: remember WHY load() returned null (see cloudMirror.ts).
+  let loadOutcome: 'record' | 'empty' | 'unknown' | null = null;
   return {
+    lastLoadOutcome: () => loadOutcome,
     async load(): Promise<{ updatedAtMs: number; data: T } | null> {
       try {
         const snap = await ref.get();
-        if (!snap.exists) return null;
+        if (!snap.exists) { loadOutcome = 'empty'; return null; }
         const raw = snap.data() ?? {};
-        if (!isRecord(raw)) return null;
+        if (!isRecord(raw)) { loadOutcome = 'unknown'; return null; }
         const updatedAtMs = typeof raw.updatedAtMs === 'number' && Number.isFinite(raw.updatedAtMs)
           ? raw.updatedAtMs
           : 0;
         const data = validate(raw.data);
-        if (data === null) return null;
+        if (data === null) { loadOutcome = 'unknown'; return null; }
+        loadOutcome = 'record';
         return { updatedAtMs, data };
       } catch (err: unknown) {
+        // R2-P3-S07-H2/H3 + S06-M1: record the unknown outcome AND
+        // throw — the hydrate stays unsettled (no settle-on-guess,
+        // no push over an unread record) and outcome-probing
+        // callers see 'unknown', never a provably-empty registry.
+        loadOutcome = 'unknown';
         console.error(`[durable-registries] Cloud load failed for ${docId} (registry stays unsettled, file fallback serves):`, err instanceof Error ? err.message : 'unknown error');
         throw err;
       }
@@ -215,6 +224,8 @@ export function saveGatedMirror<T>(mirror: CloudMirror<T> | null): CloudMirror<T
   if (!mirror) return null;
   let loadSettled = false;
   return {
+    // R2-P3-S06-M1: pass the outcome probe through the gate wrapper.
+    lastLoadOutcome: () => mirror.lastLoadOutcome?.() ?? null,
     async load(): Promise<{ updatedAtMs: number; data: T } | null> {
       const result = await mirror.load();
       loadSettled = true;

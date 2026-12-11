@@ -652,12 +652,22 @@ export const PAT_DISCONNECT_MESSAGE =
 export const ENV_DISCONNECT_MESSAGE =
   'Disconnected the stored token — the server\u2019s GITHUB_TOKEN env var is still set; unset it on the server to fully disconnect.';
 
+/** Message the UI must show after a force disconnect (R2-P3-S06-L5):
+ * the stored record was deleted without revocation confirmation, so
+ * the token may still be valid at GitHub until revoked there. */
+export const FORCE_DISCONNECT_MESSAGE =
+  'Disconnected locally without revocation confirmation — the GitHub token may still be valid; revoke it in GitHub Settings → Applications → Authorized OAuth Apps.';
+
 export interface GitHubDisconnectResult {
   success: boolean;
   /** Message the UI must show on success (the PAT warning). */
   message?: string;
   /** Why the disconnect did not happen; the token is still stored. */
   error?: string;
+  /** R2-P3-S06-L5: revocation could not be confirmed — the UI may
+   * offer an explicit force disconnect (delete without revocation
+   * confirmation, with FORCE_DISCONNECT_MESSAGE). */
+  forceAvailable?: boolean;
 }
 
 /**
@@ -689,7 +699,18 @@ export interface GitHubDisconnectResult {
  * - A failed stored-token delete is reported, not claimed (the R4-F3
  *   rule the route already applied to the delete step).
  */
-export async function disconnectGitHubToken(pairingId?: string | null): Promise<GitHubDisconnectResult> {
+export async function disconnectGitHubToken(
+  pairingId?: string | null,
+  options?: { force?: boolean },
+): Promise<GitHubDisconnectResult> {
+  // R2-P3-S06-L5: explicit force disconnect — delete the stored
+  // record(s) without revocation confirmation. Offered by the UI
+  // only after a plain disconnect returned forceAvailable (a
+  // client-mismatch/unconfirmed revocation, e.g. a pre-L11 record
+  // with no recorded issuing app whose OAuth App is gone — plain
+  // disconnect could never complete for it). The C1b access gate
+  // below still applies; force never widens whose slots are touched.
+  const force = options?.force === true;
   // C1b: disconnect is a resolution door too — a null/malformed/
   // revoked pairing must not revoke or delete the OWNER's legacy
   // stored token (it used to, by selecting the legacy slot).
@@ -712,8 +733,8 @@ export async function disconnectGitHubToken(pairingId?: string | null): Promise<
   // a live OAuth token: deleting it unrevoked would leave it valid
   // at GitHub with no handle left (R2-P1-S06-L3, extended to both
   // owner slots). Fail and keep everything so disconnect can retry.
-  if (entryReads.some((read) => read.error)) {
-    return { success: false, error: 'Could not confirm revocation of the GitHub OAuth token — the stored token could not be read, so the token is still valid and still stored. Try disconnecting again.' };
+  if (!force && entryReads.some((read) => read.error)) {
+    return { success: false, forceAvailable: true, error: 'Could not confirm revocation of the GitHub OAuth token — the stored token could not be read, so the token is still valid and still stored. Try disconnecting again, or force disconnect to delete the stored record.' };
   }
   const storedEntries = entryReads
     .filter((read) => read.token !== null)
@@ -729,9 +750,9 @@ export async function disconnectGitHubToken(pairingId?: string | null): Promise<
   // stored OAuth token — the revoke must still be attempted from the
   // stored record, or an outage would delete the token without
   // revoking it.
-  if ((conn.connected && conn.source === 'oauth') || storedEntries.some((e) => e.meta.source === 'oauth')) {
+  if (!force && ((conn.connected && conn.source === 'oauth') || storedEntries.some((e) => e.meta.source === 'oauth'))) {
     if (!storedAtEntry) {
-      return { success: false, error: 'Could not confirm revocation of the GitHub OAuth token — the stored token could not be read, so the token is still valid and still stored. Try disconnecting again.' };
+      return { success: false, forceAvailable: true, error: 'Could not confirm revocation of the GitHub OAuth token — the stored token could not be read, so the token is still valid and still stored. Try disconnecting again, or force disconnect to delete the stored record.' };
     }
     // C1b: revoke EVERY stored OAuth entry this disconnect deletes
     // (owner: own slot + legacy slot) — deleting one unrevoked would
@@ -754,9 +775,9 @@ export async function disconnectGitHubToken(pairingId?: string | null): Promise<
         // the token is gone — keep the record and say how to proceed
         // instead of deleting the only handle on a possibly-live token.
         if (revocation.clientMismatch) {
-          return { success: false, error: 'Could not confirm revocation of the GitHub OAuth token — it was issued by a different GitHub OAuth App than the one now configured, so it may still be valid and is still stored. Reconnect GitHub (which replaces it under the current app), then disconnect again.' };
+          return { success: false, forceAvailable: true, error: 'Could not confirm revocation of the GitHub OAuth token — it was issued by a different GitHub OAuth App than the one now configured (or its issuing app was never recorded), so it may still be valid and is still stored. Reconnect GitHub (which replaces it under the current app) then disconnect again, or force disconnect to delete the stored record.' };
         }
-        return { success: false, error: 'Could not revoke the GitHub OAuth token — GitHub did not confirm revocation, so the token is still valid and still stored. Try disconnecting again.' };
+        return { success: false, forceAvailable: true, error: 'Could not revoke the GitHub OAuth token — GitHub did not confirm revocation, so the token is still valid and still stored. Try disconnecting again, or force disconnect to delete the stored record.' };
       }
       if (revocation.alreadyGone) {
         console.error('[github-auth] GitHub OAuth token was already revoked at GitHub (404) — deleting the stored record.');
@@ -787,6 +808,11 @@ export async function disconnectGitHubToken(pairingId?: string | null): Promise<
   const envStillLive = (after.connected && after.source === 'env') ||
     (access.mayUseLegacy && Boolean(process.env.GITHUB_TOKEN?.trim()));
   const messages: string[] = [];
+  // R2-P3-S06-L5: a forced delete of an OAuth (or unreadable)
+  // record carries the still-valid warning, PAT-style.
+  if (force && (storedEntries.some((e) => e.meta.source === 'oauth') || entryReads.some((read) => read.error))) {
+    messages.push(FORCE_DISCONNECT_MESSAGE);
+  }
   // R2-P1-S06-L4: the stored entry's meta also decides the PAT
   // warning — getGitHubConnection now live-verifies, so during a
   // GitHub outage it reports not-connected for a stored PAT and the
@@ -923,7 +949,11 @@ export async function getGitHubToken(pairingId?: string | null): Promise<{ token
 
 export async function getGitHubConnection(pairingId?: string | null): Promise<
   | { connected: true; source: GitHubTokenSource; login: string; avatarUrl?: string; createdAt?: string }
-  | { connected: false; error?: string }
+  // R2-P3-S06-L5: storedToken marks "a stored record exists but is
+  // not a usable connection" so the UI keeps disconnect (incl. the
+  // force path) reachable for a dead/stranded record instead of
+  // showing only Connect.
+  | { connected: false; error?: string; storedToken?: boolean }
 > {
   // C1b: same shared gate as getGitHubTokenWithError — a
   // null/malformed/revoked pairing is simply not connected (never
@@ -953,7 +983,7 @@ export async function getGitHubConnection(pairingId?: string | null): Promise<
       const octokit = new Octokit({ auth: stored.token, request: { timeout: 30_000 } });
       const userRes = await octokit.rest.users.getAuthenticated();
       if (tokenRepoScope(userRes.headers) === false) {
-        return { connected: false, error: 'The stored GitHub token does not have the `repo` scope — deploys need it. Reconnect GitHub with a token that has repo scope.' };
+        return { connected: false, storedToken: true, error: 'The stored GitHub token does not have the `repo` scope — deploys need it. Reconnect GitHub with a token that has repo scope.' };
       }
       // R2-P2-S06-L9: report the LIVE login/avatar — a renamed
       // GitHub account used to keep showing its connect-time login.
@@ -962,15 +992,15 @@ export async function getGitHubConnection(pairingId?: string | null): Promise<
     } catch (err) {
       const cls = connectionErrorClass(err);
       if (cls === 'rate-limited') {
-        return { connected: false, error: 'GitHub rate-limited the connection check — the stored token is not proven dead. Wait a few minutes and try again.' };
+        return { connected: false, storedToken: true, error: 'GitHub rate-limited the connection check — the stored token is not proven dead. Wait a few minutes and try again.' };
       }
       if (cls === 'rejected') {
-        return { connected: false, error: 'The stored GitHub token was rejected by GitHub — it may have been revoked. Reconnect GitHub.' };
+        return { connected: false, storedToken: true, error: 'The stored GitHub token was rejected by GitHub — it may have been revoked. Reconnect GitHub.' };
       }
       if (cls === 'cannot-tell') {
-        return { connected: false, error: 'GitHub returned HTTP 403 for the stored token check — this is usually SSO enforcement, abuse detection, or throttling, and the token is not proven dead. Wait a few minutes, check SSO authorization, and try again.' };
+        return { connected: false, storedToken: true, error: 'GitHub returned HTTP 403 for the stored token check — this is usually SSO enforcement, abuse detection, or throttling, and the token is not proven dead. Wait a few minutes, check SSO authorization, and try again.' };
       }
-      return { connected: false, error: 'GitHub could not be reached to verify the stored GitHub token — try again.' };
+      return { connected: false, storedToken: true, error: 'GitHub could not be reached to verify the stored GitHub token — try again.' };
     }
     return {
       connected: true,
@@ -984,7 +1014,7 @@ export async function getGitHubConnection(pairingId?: string | null): Promise<
   // "not connected" — surface it so the UI can say so. The error comes
   // from THIS read (M1) — never from module state.
   if (stored.error) {
-    return { connected: false, error: stored.error };
+    return { connected: false, storedToken: true, error: stored.error };
   }
   }
   // L-R2-10 + C1b: the env fallback is owner-only (see

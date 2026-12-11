@@ -389,7 +389,7 @@ export function getFirebaseConfigReadError(): string | null {
 function configBindingWarnings(config: FirebaseWebConfig): string[] {
   const warnings: string[] = [];
   if (config.authDomain && config.authDomain !== `${config.projectId}.firebaseapp.com`) {
-    warnings.push(`authDomain "${config.authDomain}" does not match projectId "${config.projectId}" (expected ${config.projectId}.firebaseapp.com) — check the config all belongs to one Firebase project; the live test only proves the API key is accepted, not that it belongs to this project.`);
+    warnings.push(`authDomain "${config.authDomain}" does not match projectId "${config.projectId}" (expected ${config.projectId}.firebaseapp.com) — check the config all belongs to one Firebase project.`);
   }
   if (config.storageBucket && config.storageBucket !== `${config.projectId}.appspot.com` && config.storageBucket !== `${config.projectId}.firebasestorage.app`) {
     warnings.push(`storageBucket "${config.storageBucket}" does not match projectId "${config.projectId}" — check the config all belongs to one Firebase project.`);
@@ -402,7 +402,22 @@ function configBindingWarnings(config: FirebaseWebConfig): string[] {
   return warnings;
 }
 
-/** Atomically write the encrypted config (0600, tmp + rename). */
+/** R2-P3-S06-M2: every config mutation (connect store, disconnect
+ * delete, re-encrypt-on-read) serialises through this one queue.
+ * The re-encrypt write used to race a concurrent disconnect/connect:
+ * it snapshotted the config at read time and rewrote it after the
+ * decrypt awaits, resurrecting a disconnected config or overwriting
+ * a newer one — triggerable by any unauthenticated status read
+ * during a key-rotation window. */
+let configWriteQueue: Promise<void> = Promise.resolve();
+function enqueueConfigWrite<T>(fn: () => Promise<T>): Promise<T> {
+  const run = configWriteQueue.then(fn);
+  configWriteQueue = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+/** Atomically write the encrypted config (0600, tmp + rename).
+ * Callers must go through enqueueConfigWrite (R2-P3-S06-M2). */
 async function writeEncryptedConfig(config: FirebaseWebConfig): Promise<void> {
   await fs.mkdir(DATA_DIR, { recursive: true });
   const tmp = `${CONFIG_FILE}.tmp-${String(process.pid)}-${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}`;
@@ -433,7 +448,7 @@ export async function storeFirebaseConfig(config: FirebaseWebConfig): Promise<{ 
   // failure, not bad client input — mark it so the connect/setup
   // routes can answer 500 (not 400) for it.
   try {
-    await writeEncryptedConfig(config);
+    await enqueueConfigWrite(() => writeEncryptedConfig(config));
   } catch (err) {
     throw new Error(`Could not save the Firebase config (${caughtMessage(err) || 'storage failure'}). Try again.`);
   }
@@ -441,6 +456,12 @@ export async function storeFirebaseConfig(config: FirebaseWebConfig): Promise<{ 
   const warnings = [
     ...(config.notice ? [config.notice] : []),
     ...configBindingWarnings(config),
+    // R2-P3-S06-L4: ALWAYS attach the binding caveat — a key for
+    // project A pasted with a self-consistent project B config
+    // produces no intra-config warning, and the Identity Toolkit
+    // probe proves only that the key is accepted, never that it
+    // belongs to config.projectId.
+    `Note: the live test ${test.ok ? 'only proves the API key is accepted' : 'could not prove the API key is accepted'}, not that it belongs to project "${config.projectId}" — make sure the apiKey and projectId were copied from the same Firebase project.`,
     ...(test.ok ? [] : ['Saved, but the live test could not reach Google — the key is unverified.']),
   ];
   return {
@@ -480,8 +501,17 @@ export async function readFirebaseConfigWithError(): Promise<{ config: FirebaseW
       // (previous env key / file key) — re-encrypt under the
       // primary key so rotation can complete. Best-effort: a
       // failed rewrite keeps the readable config and is logged.
+      // R2-P3-S06-M2: the rewrite is compare-and-swap inside the
+      // shared write queue — if the file changed since this read
+      // snapshotted it (disconnect deleted it, or a newer config
+      // was connected), the stale rewrite is dropped instead of
+      // resurrecting/overwriting the newer state.
       try {
-        await writeEncryptedConfig(config);
+        await enqueueConfigWrite(async () => {
+          const current = await fs.readFile(CONFIG_FILE, 'utf-8').catch(() => null);
+          if (current !== raw) return;
+          await writeEncryptedConfig(config);
+        });
       } catch (err) {
         console.error('[firebase] Could not re-encrypt the stored config under the current key:', err);
       }
@@ -518,7 +548,11 @@ export async function getFirebaseStatus(): Promise<{ connected: boolean; project
  * `force: true` a missing file is still a silent success. */
 export async function deleteFirebaseConfig(): Promise<void> {
   lastConfigReadError = null;
-  await fs.rm(CONFIG_FILE, { force: true });
+  // R2-P3-S06-M2: serialised with store/re-encrypt (see
+  // enqueueConfigWrite) — enqueued synchronously at call time so a
+  // disconnect issued while a status read is mid-decrypt still
+  // lands before that read's re-encrypt, whose CAS then drops it.
+  await enqueueConfigWrite(() => fs.rm(CONFIG_FILE, { force: true }));
 }
 
 // ---------------------------------------------------------------------------
