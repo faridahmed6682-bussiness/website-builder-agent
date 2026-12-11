@@ -62,6 +62,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import { canonicalizePath, canonicalInside } from './pathSafety.ts';
 import { resolveProjectDir } from './deployService.ts';
+import { projectDirStem } from './sessionOwnership.ts';
 
 // ---------------------------------------------------------------------------
 // Types — mirrors bolt.diy's app/types/actions.ts
@@ -589,10 +590,10 @@ export class BoltActionRunner {
     } catch {
       throw new Error('Nothing to preview yet — no index.html in this project. Ask the agent to build the site first.');
     }
-    // R2-P2-S20-L5: sanitise the id exactly as resolveProjectDir does
-    // — the raw id could point the preview at a different path than
-    // the dir actually written.
-    const safeSession = this.sessionId ? this.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_') : '';
+    // R2-P2-S20-L5 + R2-P3-S19-L5: derive the dir exactly as
+    // resolveProjectDir does (projectDirStem) — the raw id could
+    // point the preview at a different path than the dir written.
+    const safeSession = this.sessionId ? projectDirStem(this.sessionId) : '';
     const prefix = safeSession ? `/projects/${safeSession}/index.html` : '/projects/index.html';
     return { previewUrl: prefix };
   }

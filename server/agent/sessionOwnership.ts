@@ -101,6 +101,23 @@ export function pairingFileStem(ownerKey: string): string {
   return `${safe}-${hash}`;
 }
 
+/** R2-P3-S19-L5: the projects/<stem>/ directory name for a session id.
+ * Sanitising alone conflated distinct ids (`a/b` vs `a:b`, or a shared
+ * 80-char prefix) into one shared project dir that the two chats
+ * overwrote. An id that is already filename-safe and fits keeps its
+ * exact legacy dir (real session ids are `session_<32hex>`, so
+ * existing dirs and preview URLs are untouched); an id the sanitiser
+ * would rewrite or truncate gains a hash of the RAW id. Idempotent:
+ * stem(stem(id)) === stem(id), so dir-segment lookups resolve to the
+ * same registry key as the raw id. */
+export function projectDirStem(sessionId: string): string {
+  const raw = sessionId || 'default';
+  if (/^[A-Za-z0-9_-]{1,80}$/.test(raw)) return raw;
+  const safe = raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 67) || 'default';
+  const hash = crypto.createHash('sha256').update(raw).digest('hex').slice(0, 12);
+  return `${safe}-${hash}`;
+}
+
 // ---------------------------------------------------------------------------
 // Session-owner registry (data/session-owners.json)
 // ---------------------------------------------------------------------------
@@ -581,12 +598,16 @@ function sessionHasStoredData(sessionId: string, chatStems?: Set<string>): boole
   // (<safe>-<12hex>.json / .memory.json) — the stem set covers the
   // hash names and the pre-hash legacy names in one read (M4).
   if ((chatStems ?? readChatStemSet()).has(safe)) return true;
-  try {
-    fs.statSync(path.join(cwd, 'projects', safe));
-    return true;
-  } catch {
-    return false;
+  // R2-P3-S19-L5: the project dir is the hash-suffixed stem now; the
+  // pre-fix sanitised dir still counts as stored data (legacy-owned,
+  // fail closed) so a colliding id cannot claim over it.
+  for (const dir of new Set([projectDirStem(sessionId), safe])) {
+    try {
+      fs.statSync(path.join(cwd, 'projects', dir));
+      return true;
+    } catch { /* no such dir */ }
   }
+  return false;
 }
 
 /**
@@ -601,11 +622,17 @@ export function getSessionOwner(sessionId: string): string | null {
 }
 
 function getSessionOwnerWithStems(sessionId: string, chatStems: Set<string> | undefined): string | null {
-  const id = safeSessionId(sessionId);
+  // R2-P3-S19-L5: registry keys are the hash-suffixed project stem, so
+  // colliding raw ids hold separate claims. A pre-fix record keyed by
+  // the sanitised id is still honoured (fail closed: it may belong to
+  // either colliding id, so neither gets a fresh claim over it).
+  const id = projectDirStem(sessionId);
+  const legacyId = safeSessionId(sessionId);
   try {
     const owners = loadOwners();
     if (Object.prototype.hasOwnProperty.call(owners, id)) return owners[id].owner;
-    if (sessionHasStoredData(id, chatStems)) return LEGACY_OWNER;
+    if (legacyId !== id && Object.prototype.hasOwnProperty.call(owners, legacyId)) return owners[legacyId].owner;
+    if (sessionHasStoredData(sessionId, chatStems)) return LEGACY_OWNER;
     return null;
   } catch {
     return null;
@@ -619,13 +646,20 @@ function getSessionOwnerWithStems(sessionId: string, chatStems: Set<string> | un
  * are legacy-owned (see getSessionOwner) and are NOT claimed here.
  */
 export function claimSession(sessionId: string, ownerKey: string): boolean {
-  const id = safeSessionId(sessionId);
+  // R2-P3-S19-L5: key by the hash-suffixed stem (see
+  // getSessionOwnerWithStems); a pre-fix sanitised-key record still
+  // blocks a fresh claim by anyone but its recorded owner.
+  const id = projectDirStem(sessionId);
+  const legacyId = safeSessionId(sessionId);
   const owners = loadOwners();
   // R2-P2-S16-M3: report whether the caller now holds the claim —
   // import paths used to ignore a refused claim and write into a
   // session recorded to another pairing.
   if (Object.prototype.hasOwnProperty.call(owners, id)) return owners[id].owner === ownerKey;
-  if (sessionHasStoredData(id)) return false; // pre-existing data: legacy-owned
+  if (legacyId !== id && Object.prototype.hasOwnProperty.call(owners, legacyId)) {
+    return owners[legacyId].owner === ownerKey;
+  }
+  if (sessionHasStoredData(sessionId)) return false; // pre-existing data: legacy-owned
   owners[id] = { owner: ownerKey, createdAt: Date.now() };
   ownersDeletedBeforeHydrate.delete(id);
   // R3 MEMORY L4: keep the registry bounded. pruneSessionOwners saves
@@ -641,7 +675,7 @@ export function claimSession(sessionId: string, ownerKey: string): boolean {
  * orphan claim pointing at a deleted checkout). Only the recorded
  * owner can release its own claim — never another pairing's. */
 export function releaseSessionClaim(sessionId: string, ownerKey: string): void {
-  const id = safeSessionId(sessionId);
+  const id = projectDirStem(sessionId);
   try {
     const owners = loadOwners();
     if (!Object.prototype.hasOwnProperty.call(owners, id)) return;

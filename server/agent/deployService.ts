@@ -17,6 +17,7 @@ import type { Firestore } from 'firebase-admin/firestore';
 import { pushFilesToGitHub, collectProjectDir } from './githubPush.ts';
 import { getGitHubConnection } from './githubAuth.ts';
 import { isOwnerPairing } from './pairingRegistry.ts';
+import { projectDirStem } from './sessionOwnership.ts';
 import { getCloudUid, getFirestoreDb } from './durableMemory.ts';
 import { createStaticSite, triggerServiceDeploy, checkRenderService, findRenderServiceByName, getLatestRenderDeploy, normalizeRepoRef, TERMINAL_RENDER_DEPLOY_STATUSES } from './renderApi.ts';
 
@@ -1126,10 +1127,11 @@ export function resolveProjectDir(sessionId?: string): string {
   const projectsDir = path.resolve(process.cwd(), 'projects');
   if (sessionId) {
     // H1: sessionId is model-controlled (execDeploySite passes it straight
-    // through) — sanitize like memory.ts safeSessionId so '..' / '/' can
-    // never escape projects/, then assert containment before any
-    // stat/write/collect on the result.
-    const safe = sessionId.replace(/[^a-zA-Z0-9_-]/g, '_');
+    // through) — projectDirStem sanitises so '..' / '/' can never escape
+    // projects/ (and hash-suffixes ids the sanitiser would rewrite, so
+    // colliding ids no longer share one dir — R2-P3-S19-L5), then assert
+    // containment before any stat/write/collect on the result.
+    const safe = projectDirStem(sessionId);
     const resolved = path.join(projectsDir, safe);
     if (!isPathInside(projectsDir, resolved)) {
       throw new Error('Invalid session id — resolved project dir escapes projects/.');

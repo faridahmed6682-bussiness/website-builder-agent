@@ -9262,7 +9262,9 @@ export async function executeServerTool(
         if (!prompt.trim()) return { error: 'schedule requires a Prompt.' };
         const store = await loadStore();
         const dueAt = new Date(Date.now() + duration * 1000);
-        store.reminders.push({ id: newId('rem'), message: prompt, dueAt: dueAt.toISOString(), fired: false, createdAt: new Date().toISOString(), ownerKey: ownerKeyForPairing(execCtx?.pairingId ?? null) });
+        // R2-P3-S19-L2: owner-slot reminders stamp 'legacy' so legacy and
+        // owner-pairing turns share one pool (nexusTools storeOwnerKey).
+        store.reminders.push({ id: newId('rem'), message: prompt, dueAt: dueAt.toISOString(), fired: false, createdAt: new Date().toISOString(), ownerKey: isOwnerKey(ownerKeyForPairing(execCtx?.pairingId ?? null)) ? LEGACY_OWNER : ownerKeyForPairing(execCtx?.pairingId ?? null) });
         saveStoreSoon();
         return {
           success: true,
