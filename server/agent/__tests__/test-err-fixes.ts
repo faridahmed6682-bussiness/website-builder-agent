@@ -180,7 +180,7 @@ await check('poll get, snapshot download, tar and factory are all bounded', asyn
   assert.ok(src.includes('AbortSignal.any([downloadTimeout, opts.signal])'), 'the snapshot download must honour the caller abort signal');
   assert.ok(src.includes('MAX_SNAPSHOT_BYTES = 200 * 1024 * 1024'), 'the snapshot must have a byte cap');
   assert.ok(src.includes('tarBytes.byteLength > MAX_SNAPSHOT_BYTES'), 'the cap must be enforced before writing');
-  assert.ok(src.includes('{ timeout: TAR_TIMEOUT_MS }'), 'tar extraction must be bounded');
+  assert.ok(src.includes('timeout: Math.max(1, Math.min(TAR_TIMEOUT_MS, remainingMs()))'), 'tar extraction must be bounded by TAR_TIMEOUT_MS and the remaining budget');
   assert.ok(src.includes('httpOptions: { apiVersion: "v1beta", timeout: 60000 }'), 'the factory client must carry a default request timeout');
 });
 
