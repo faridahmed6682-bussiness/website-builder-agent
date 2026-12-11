@@ -111,7 +111,7 @@ import {
   listRunningTurnIds,
   forceFinalizeStuckTurn,
 } from './server/agent/turnState.ts';
-import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, getLiveSnapshot, getLiveHistory, setLiveSessionPaused, isPoolFullError, isLiveTabCapError, isWorkerSessionGoneError, isWorkerPausedError, isDownloadNotFoundError, canAccessLiveSession, canAccessCookieStore, claimCookieStoreOwner, tryClaimCookieStoreOwner, releaseCookieStoreOwner, restoreCookieStoreOwner, sealCookieStoreIfOccupied, getCookieStoreOwner, ensureCookieStoreClaimsReady, flushCookieStoreClaimsToCloud, ensureLiveSessionOwnersReady, readoptLiveSessions, validateLiveSessionCookies, waitForWorkerReady, pingWorker, isWorkerConfigured, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies, getSiteCookiesStatus, importSiteCookies, clearSiteCookies, getLiveSessionCookies, setLiveSessionCookies, liveFindText, liveClearFind, livePageText, uploadLiveFile, listLiveDownloads, getLiveDownload, listLivePopups, adoptLiveSession, listLivePermissions, decideLivePermission, liveReaderText, liveSetViewport, livePagePdf, liveSetAdBlock, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, MAX_LIVE_UPLOAD_BYTES, validateLiveAction, validateLiveInput, base64DecodedByteLength, isValidBase64, contentDispositionAttachment, safeDownloadMimeType, clientSafeErrorMessage, listCookieStoreClaimOwners, listLiveSessionOwnerKeys } from './server/agent/browserWorker.ts';
+import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, getLiveSnapshot, getLiveHistory, setLiveSessionPaused, isPoolFullError, isLiveTabCapError, isWorkerSessionGoneError, isWorkerPausedError, isDownloadNotFoundError, canAccessLiveSession, canAccessCookieStore, claimCookieStoreOwner, tryClaimCookieStoreOwner, releaseCookieStoreOwner, restoreCookieStoreOwner, sealCookieStoreIfOccupied, getCookieStoreOwner, ensureCookieStoreClaimsReady, flushCookieStoreClaimsToCloud, ensureLiveSessionOwnersReady, readoptLiveSessions, validateLiveSessionCookies, waitForWorkerReady, pingWorker, isWorkerConfigured, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies, getSiteCookiesStatus, importSiteCookies, clearSiteCookies, getLiveSessionCookies, setLiveSessionCookies, liveFindText, liveClearFind, livePageText, uploadLiveFile, listLiveDownloads, getLiveDownload, listLivePopups, adoptLiveSession, listLivePermissions, decideLivePermission, liveReaderText, liveSetViewport, livePagePdf, liveSetAdBlock, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, MAX_LIVE_UPLOAD_BYTES, validateLiveAction, validateLiveInput, base64DecodedByteLength, isValidBase64, contentDispositionAttachment, safeDownloadMimeType, clientSafeErrorMessage, isLargeLiveTransferBusyError, listCookieStoreClaimOwners, listLiveSessionOwnerKeys } from './server/agent/browserWorker.ts';
 import { initDurableRegistries } from './server/agent/durableRegistries.ts';
 import { initDurableTurnStore, pruneDiskTurnCheckpoints, pruneDurableTurnCheckpoints } from './server/agent/durableTurnStore.ts';
 import { translateLivePage, normalizeTranslateLang } from './server/agent/liveTranslate.ts';
@@ -1749,6 +1749,17 @@ export async function startServer() {
       const result = await liveAction(sessionId, action, validated.payload);
       res.json({ success: true, result: result ?? null });
     } catch (err: unknown) {
+      // R2-P3-S08-L2: a goto the SSRF gate refuses is the caller's 400
+      // (mirroring live/start), not a worker 502; a busy large-transfer
+      // slot is a retryable 429.
+      if (/Live browser URLs must/i.test(errMsg(err))) {
+        res.status(400).json({ success: false, error: errMsg(err, 'Live browser action failed') });
+        return;
+      }
+      if (isLargeLiveTransferBusyError(err)) {
+        res.status(429).json({ success: false, error: errMsg(err, 'Live browser action failed') });
+        return;
+      }
       // Session gone (idle timeout / 60-min max life / worker restart):
       // the client shows Restore instead of the wake-retry loop.
       if (isWorkerSessionGoneError(err)) {
@@ -2052,7 +2063,12 @@ export async function startServer() {
       if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
         return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
       }
-      const file = await getLiveDownload(sessionId, downloadId);
+      // R2-P3-S08-L4: if the client disconnects while queued/running,
+      // drop/abort the transfer instead of holding the single
+      // large-transfer slot for a caller that already left.
+      const downloadAbort = new AbortController();
+      res.on('close', () => { downloadAbort.abort(); });
+      const file = await getLiveDownload(sessionId, downloadId, downloadAbort.signal);
       // R2-P2-S08-L2: the file name comes from the worker's id-keyed
       // lookup (never a user path) and may be non-ASCII (a Bengali
       // filename) — RFC 5987 disposition + token-shaped mime, so
@@ -2062,6 +2078,13 @@ export async function startServer() {
       res.setHeader('Content-Length', String(file.bytes.length));
       res.send(file.bytes);
     } catch (err: unknown) {
+      // R2-P3-S08-L2/L4: queue-full is a retryable 429, not a 502; a
+      // client that already disconnected gets no response at all.
+      if (isLargeLiveTransferBusyError(err)) {
+        res.status(429).json({ success: false, error: errMsg(err, 'Failed to fetch the live browser download') });
+        return;
+      }
+      if (res.destroyed || res.writableEnded) return;
       // S03-M1 (R1): a missing download id is a plain 404, never
       // sessionGone — the session is alive, only the file is gone.
       if (isDownloadNotFoundError(err)) {
@@ -2310,7 +2333,10 @@ export async function startServer() {
       if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
         return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
       }
-      const pdf = await livePagePdf(sessionId);
+      // R2-P3-S08-L4: client-disconnect signal, as on the download route.
+      const pdfAbort = new AbortController();
+      res.on('close', () => { pdfAbort.abort(); });
+      const pdf = await livePagePdf(sessionId, pdfAbort.signal);
       // The file name comes from the page's own host (never a user
       // path) — strip anything that is not a hostname character so it
       // cannot break the header.
@@ -2325,6 +2351,13 @@ export async function startServer() {
       res.setHeader('Content-Length', String(pdf.bytes.length));
       res.send(pdf.bytes);
     } catch (err: unknown) {
+      // R2-P3-S08-L2/L4: queue-full 429 (not 502); disconnected client
+      // gets no response.
+      if (isLargeLiveTransferBusyError(err)) {
+        res.status(429).json({ success: false, error: errMsg(err, 'Failed to print the live browser page as PDF') });
+        return;
+      }
+      if (res.destroyed || res.writableEnded) return;
       if (isWorkerSessionGoneError(err)) {
         res.status(502).json({ success: false, sessionGone: true, error: errMsg(err, 'Live browser session is gone') });
         return;

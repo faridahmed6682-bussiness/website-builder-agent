@@ -63,10 +63,10 @@ export function normalizeBrowserUrlInput(raw: string): string {
   // A scheme is left untouched — except host:port (`example.com:8080`,
   // `localhost:3000`), where the "scheme" is really the hostname.
   if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)
-    && !/^[^\s/:]+\.[^\s/:]+:\d+(\/|$)/.test(trimmed)
-    && !/^localhost:\d+(\/|$)/i.test(trimmed)) return trimmed;
+    && !/^[^\s/:]+\.[^\s/:]+:\d+(\/|\?|#|$)/.test(trimmed)
+    && !/^localhost:\d+(\/|\?|#|$)/i.test(trimmed)) return trimmed;
   if (trimmed.startsWith('//')) return `https:${trimmed}`;
-  if (!/\s/.test(trimmed) && (/^[^\s/]+\.[^\s/]+/.test(trimmed) || /^localhost(:\d+)?(\/|$)/i.test(trimmed))) return `https://${trimmed}`;
+  if (!/\s/.test(trimmed) && (/^[^\s/]+\.[^\s/]+/.test(trimmed) || /^localhost(:\d+)?(\/|\?|#|$)/i.test(trimmed))) return `https://${trimmed}`;
   return trimmed;
 }
 

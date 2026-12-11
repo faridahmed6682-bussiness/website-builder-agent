@@ -261,7 +261,7 @@ export async function workerFetchWithFallback(
     const body = await workerFetch(cfg, cfg.primaryUrl, path, opts, timeoutMs);
     return { body, baseUrl: cfg.primaryUrl };
   } catch (primaryErr: unknown) {
-    if (!cfg.secondaryUrl || !isRetryableWorkerError(primaryErr)) throw primaryErr;
+    if (opts.signal?.aborted || !cfg.secondaryUrl || !isRetryableWorkerError(primaryErr)) throw primaryErr;
     try {
       const body = await workerFetch(cfg, cfg.secondaryUrl, path, opts, timeoutMs);
       return { body, baseUrl: cfg.secondaryUrl };
@@ -279,14 +279,17 @@ export async function workerFetchBinaryWithFallback(
   path: string,
   timeoutMs = 15000,
   maxBytes?: number,
+  signal?: AbortSignal,
 ): Promise<{ bytes: Buffer; baseUrl: string }> {
   try {
-    const bytes = await workerFetchBinary(cfg, cfg.primaryUrl, path, timeoutMs, maxBytes);
+    const bytes = await workerFetchBinary(cfg, cfg.primaryUrl, path, timeoutMs, maxBytes, signal);
     return { bytes, baseUrl: cfg.primaryUrl };
   } catch (primaryErr: unknown) {
-    if (!cfg.secondaryUrl || !isRetryableWorkerError(primaryErr)) throw primaryErr;
+    // R2-P3-S08-L4: a client disconnect is not a worker failure — never
+    // retry it on the secondary.
+    if (signal?.aborted || !cfg.secondaryUrl || !isRetryableWorkerError(primaryErr)) throw primaryErr;
     try {
-      const bytes = await workerFetchBinary(cfg, cfg.secondaryUrl, path, timeoutMs, maxBytes);
+      const bytes = await workerFetchBinary(cfg, cfg.secondaryUrl, path, timeoutMs, maxBytes, signal);
       return { bytes, baseUrl: cfg.secondaryUrl };
     } catch (secondaryErr: unknown) {
       if (errorStatus(secondaryErr) === 404) throw primaryErr;
@@ -312,28 +315,91 @@ export const DEFAULT_WORKER_BINARY_MAX_BYTES = 50 * 1024 * 1024;
  * seen in production. Extra callers queue (bounded: past the queue
  * cap they fail fast with a 429 instead of piling up). */
 const MAX_LARGE_TRANSFER_QUEUE = 4;
+/** R2-P3-S08-L4: backstop cap on queue wait — a waiter whose client
+ * disconnect signal never fires (half-open connection) must not park
+ * in the queue forever and then run a full transfer nobody wants. */
+const MAX_LARGE_TRANSFER_QUEUE_WAIT_MS = 120_000;
 let largeTransferActive = false;
-const largeTransferWaiters: Array<() => void> = [];
+interface LargeTransferWaiter {
+  resolve: () => void;
+  reject: (err: Error) => void;
+  cleanup: () => void;
+}
+const largeTransferWaiters: LargeTransferWaiter[] = [];
 
-export async function withLargeLiveTransferSlot<T>(fn: () => Promise<T>): Promise<T> {
+/** R2-P3-S08-L2: the queue-full / queue-timeout refusal carries status
+ * 429 — routes map it to a real 429 (busy, retry) instead of a 502
+ * (worker broken). Message-checked so a worker-side 429 (pool full)
+ * never classifies as this. */
+export function isLargeLiveTransferBusyError(err: unknown): boolean {
+  return errorStatus(err) === 429
+    && /PDF\/download is already running|timed out waiting for the live browser PDF\/download/.test(errorMessage(err));
+}
+
+export async function withLargeLiveTransferSlot<T>(
+  fn: (signal?: AbortSignal) => Promise<T>,
+  opts: { signal?: AbortSignal; queueTimeoutMs?: number } = {},
+): Promise<T> {
+  const { signal } = opts;
+  // R2-P3-S08-L4: a caller that already left never takes the slot.
+  if (signal?.aborted) {
+    throw httpError('Live browser PDF/download cancelled — the requesting client disconnected.', 499);
+  }
   if (largeTransferActive) {
     if (largeTransferWaiters.length >= MAX_LARGE_TRANSFER_QUEUE) {
       throw httpError('Another live browser PDF/download is already running — try again in a moment.', 429);
     }
-    await new Promise<void>((resolve) => {
-      largeTransferWaiters.push(resolve);
+    await new Promise<void>((resolve, reject) => {
+      const waiter: LargeTransferWaiter = {
+        resolve,
+        reject,
+        cleanup: () => {},
+      };
+      const drop = (err: Error): void => {
+        const at = largeTransferWaiters.indexOf(waiter);
+        if (at < 0) return; // already handed the slot / dropped
+        largeTransferWaiters.splice(at, 1);
+        waiter.cleanup();
+        reject(err);
+      };
+      const onAbort = (): void => {
+        drop(httpError('Live browser PDF/download cancelled — the requesting client disconnected.', 499));
+      };
+      const waitMs = opts.queueTimeoutMs ?? MAX_LARGE_TRANSFER_QUEUE_WAIT_MS;
+      const timer = setTimeout(() => {
+        drop(httpError('Timed out waiting for the live browser PDF/download slot — try again in a moment.', 429));
+      }, waitMs);
+      timer.unref?.();
+      waiter.cleanup = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+      largeTransferWaiters.push(waiter);
     });
+    // The client may have left in the same tick the slot was handed over.
+    if (signal?.aborted) {
+      const next = largeTransferWaiters.shift();
+      if (next) {
+        next.cleanup();
+        next.resolve();
+      } else {
+        largeTransferActive = false;
+      }
+      throw httpError('Live browser PDF/download cancelled — the requesting client disconnected.', 499);
+    }
   }
   largeTransferActive = true;
   try {
-    return await fn();
+    return await fn(signal);
   } finally {
     const next = largeTransferWaiters.shift();
     if (next) {
       // Hand the slot straight to the next waiter (it sets
       // largeTransferActive itself; keep it true across the handoff
       // so a newcomer cannot jump the queue).
-      next();
+      next.cleanup();
+      next.resolve();
     } else {
       largeTransferActive = false;
     }
@@ -352,9 +418,16 @@ async function workerFetchBinary(
   path: string,
   timeoutMs = 15000,
   maxBytes: number = DEFAULT_WORKER_BINARY_MAX_BYTES,
+  signal?: AbortSignal,
 ): Promise<Buffer> {
   const controller = new AbortController();
   const timer = setTimeout(() => { controller.abort(); }, timeoutMs);
+  // R2-P3-S08-L4: an external signal (client disconnect) aborts the
+  // binary fetch too, freeing the large-transfer slot promptly.
+  if (signal) {
+    if (signal.aborted) controller.abort();
+    else signal.addEventListener('abort', () => { controller.abort(); }, { once: true });
+  }
   try {
     const res = await fetch(`${baseUrl}${path}`, {
       headers: { 'x-api-key': cfg.apiKey },
@@ -551,6 +624,46 @@ export function isDownloadNotFoundError(err: unknown): boolean {
   return /download not found/i.test(errorMessage(err));
 }
 
+/** R2-P3-S08-M1: URL-looking navigation targets named in browse_task
+ * task text, normalised to absolute URLs for assertBrowserNavigationUrl.
+ * Covers scheme URLs (http/https plus the dangerous schemes, which the
+ * gate then refuses), protocol-relative //host, bracketed IPv6, and
+ * bare localhost / IP-literal hosts (with a port/path always; bare
+ * only right after a navigation verb, so a version number like
+ * 10.0.0.5 in prose is not treated as a target). Ordinary prose with
+ * no URL yields nothing. */
+export function extractTaskNavigationTargets(task: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const push = (raw: string): void => {
+    // Strip sentence punctuation / markdown closers glued to the token.
+    let token = raw.replace(/[.,;:!?]+$/, '');
+    while (/[)\]}>]$/.test(token) && !token.includes('(')) token = token.slice(0, -1).replace(/[.,;:!?]+$/, '');
+    if (!token || seen.has(token)) return;
+    seen.add(token);
+    out.push(token);
+  };
+  const tail = String.raw`[^\s<>"'()\[\]{}]*`;
+  for (const m of task.matchAll(new RegExp(String.raw`\b(?:https?|file|ftp|wss?):\/\/${tail}`, 'gi'))) push(m[0]);
+  for (const m of task.matchAll(new RegExp(String.raw`\b(?:javascript|data|vbscript|about|blob|chrome|view-source):${tail}`, 'gi'))) push(m[0]);
+  for (const m of task.matchAll(new RegExp(String.raw`(?:^|[\s("'])\/\/${tail}`, 'g'))) {
+    push(`https:${m[0].trim().replace(/^[("']/, '')}`);
+  }
+  for (const m of task.matchAll(new RegExp(String.raw`\[[0-9a-fA-F:]+\](?::\d+)?(?:\/${tail})?`, 'g'))) {
+    push(`http://${m[0]}`);
+  }
+  const bareHost = String.raw`(?:[a-z0-9-]+\.)*localhost|\d{1,3}(?:\.\d{1,3}){3}|0x[0-9a-fA-F]+|\d{7,}`;
+  const withPortOrPath = new RegExp(String.raw`\b(?:${bareHost})(?::\d+(?:\/${tail})?|\/${tail})`, 'gi');
+  for (const m of task.matchAll(withPortOrPath)) push(`http://${m[0]}`);
+  const navVerb = /(?:open|visit|go to|navigate(?: to)?|browse(?: to)?|fetch|load|read|check|goto)\s+(?:the\s+|this\s+)?$/i;
+  const bare = new RegExp(String.raw`\b(?:(?:[a-z0-9-]+\.)*localhost|\d{1,3}(?:\.\d{1,3}){3})\b`, 'gi');
+  for (const m of task.matchAll(bare)) {
+    const before = task.slice(Math.max(0, (m.index ?? 0) - 40), m.index ?? 0);
+    if (navVerb.test(before)) push(`http://${m[0]}`);
+  }
+  return out;
+}
+
 /** POST /api/browse {task, url?} — returns the worker's summary/result text.
  * R2 M-3: single-shot POST through the primary→secondary failover —
  * a primary outage used to fail browse_task outright while the spare
@@ -562,6 +675,16 @@ export async function runBrowseTask(task: string, url?: string): Promise<string>
   // R2-P2-S08-H1/M1: scheme + SSRF gate at the client boundary —
   // a file:// or private-IP url never reaches the worker.
   if (url) await assertBrowserNavigationUrl(url);
+  // R2-P3-S08-M1: the task text is a navigation path too — the worker
+  // agent opens pages named in it, so every URL-looking target in the
+  // text runs the same gate before the task is forwarded. Residual
+  // (worker-side requirement, cannot be enforced from this repo): a
+  // public page that redirects / JS-navigates to a private target is
+  // followed by the worker browser — the worker must intercept
+  // requests and refuse private/loopback/metadata targets itself.
+  for (const target of extractTaskNavigationTargets(task)) {
+    await assertBrowserNavigationUrl(target);
+  }
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   const { body } = await workerFetchWithFallback(cfg, '/api/browse', {
@@ -1381,10 +1504,11 @@ async function liveSessionBinaryFetch(
   path: string,
   timeoutMs = 15000,
   maxBytes?: number,
+  signal?: AbortSignal,
 ): Promise<Buffer> {
   const recorded = getLiveSessionWorkerUrl(sessionId);
-  if (recorded) return workerFetchBinary(cfg, recorded, path, timeoutMs, maxBytes);
-  return (await workerFetchBinaryWithFallback(cfg, path, timeoutMs, maxBytes)).bytes;
+  if (recorded) return workerFetchBinary(cfg, recorded, path, timeoutMs, maxBytes, signal);
+  return (await workerFetchBinaryWithFallback(cfg, path, timeoutMs, maxBytes, signal)).bytes;
 }
 
 /** Test hooks (S18): seed / reset the live-session owner map.
@@ -1710,10 +1834,10 @@ export function normalizeBrowserUrl(raw: string): string {
   // A scheme is left untouched — except host:port (`example.com:8080`,
   // `localhost:3000`), where the "scheme" is really the hostname.
   if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)
-    && !/^[^\s/:]+\.[^\s/:]+:\d+(\/|$)/.test(trimmed)
-    && !/^localhost:\d+(\/|$)/i.test(trimmed)) return trimmed;
+    && !/^[^\s/:]+\.[^\s/:]+:\d+(\/|\?|#|$)/.test(trimmed)
+    && !/^localhost:\d+(\/|\?|#|$)/i.test(trimmed)) return trimmed;
   if (trimmed.startsWith('//')) return `https:${trimmed}`;
-  if (!/\s/.test(trimmed) && (/^[^\s/]+\.[^\s/]+/.test(trimmed) || /^localhost(:\d+)?(\/|$)/i.test(trimmed))) return `https://${trimmed}`;
+  if (!/\s/.test(trimmed) && (/^[^\s/]+\.[^\s/]+/.test(trimmed) || /^localhost(:\d+)?(\/|\?|#|$)/i.test(trimmed))) return `https://${trimmed}`;
   return trimmed;
 }
 
@@ -1773,9 +1897,14 @@ export const LIVE_ACTION_ALLOWLIST: Record<string, string[] | undefined> = {
   hover: ['x', 'y', 'selector'],
   click: ['selector', 'button', 'ref'],
   type: ['selector', 'text', 'ref'],
-  evaluate: ['expression'],
+  // R2-P3-S08-M1/M2: 'evaluate' and 'pdf' are deliberately NOT
+  // route-facing verbs. evaluate is arbitrary in-page JS (it can
+  // navigate the tab to a private/file target the goto gate refuses,
+  // and the panel never sends it); pdf via the generic action route
+  // bypassed the large-transfer semaphore. Internal callers use
+  // liveAction directly (find/reader evaluate, livePagePdf pdf) and
+  // the panel prints through the wrapped GET /pdf route.
   viewport: ['width', 'height'],
-  pdf: [],
   adblock: ['enabled'],
 };
 
@@ -1817,9 +1946,6 @@ export function validateLiveAction(
       if (typeof body.text !== 'string') return { error: 'type requires text (a string)' };
       break;
     }
-    case 'evaluate':
-      if (!isNonEmptyString(body.expression)) return { error: 'evaluate requires expression (a non-empty string)' };
-      break;
     case 'viewport':
       if (!Number.isInteger(body.width) || !Number.isInteger(body.height)
         || (body.width as number) < MIN_LIVE_VIEWPORT || (body.width as number) > MAX_LIVE_VIEWPORT
@@ -1845,6 +1971,7 @@ export async function liveAction(
   sessionId: string,
   action: string,
   payload?: Record<string, unknown>,
+  opts: { signal?: AbortSignal } = {},
 ): Promise<unknown> {
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
@@ -1861,6 +1988,7 @@ export async function liveAction(
   }
   return liveSessionJsonFetch(cfg, sessionId, `/api/live/${encodeURIComponent(sessionId)}/action`, {
     method: 'POST',
+    ...(opts.signal ? { signal: opts.signal } : {}),
     body: JSON.stringify({ action, ...(payload || {}) }),
     // R2-P2-S08-M4: only the PDF action may return a huge body.
     ...(action === 'pdf' ? { maxBodyChars: MAX_WORKER_PDF_JSON_BODY_CHARS } : {}),
@@ -2364,11 +2492,11 @@ export function safeDownloadMimeType(mimeType: string | undefined): string {
 export interface LiveDownload { id: string; fileName: string; size: number; mimeType: string; savedAt: string; }
 
 /** GET /api/live/:id/downloads — files the tab downloaded (metadata). */
-export async function listLiveDownloads(sessionId: string): Promise<LiveDownload[]> {
+export async function listLiveDownloads(sessionId: string, signal?: AbortSignal): Promise<LiveDownload[]> {
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   if (!sessionId) throw new Error('listLiveDownloads needs a session id.');
-  const body = await liveSessionJsonFetch(cfg, sessionId, `/api/live/${encodeURIComponent(sessionId)}/downloads`, {}, 15000, true);
+  const body = await liveSessionJsonFetch(cfg, sessionId, `/api/live/${encodeURIComponent(sessionId)}/downloads`, signal ? { signal } : {}, 15000, true);
   const list: unknown[] = isRecord(body) && Array.isArray(body.downloads) ? body.downloads : [];
   return list
     .filter((d: unknown): d is Record<string, unknown> => isRecord(d))
@@ -2385,18 +2513,19 @@ export async function listLiveDownloads(sessionId: string): Promise<LiveDownload
 /** GET /api/live/:id/downloads/:id — one file's bytes (binary). The
  * list is the source of the file name/mime (the bytes route returns
  * only a body) — it is fetched first so the download keeps its name. */
-export async function getLiveDownload(sessionId: string, downloadId: string): Promise<{ bytes: Buffer; fileName: string; mimeType: string }> {
+export async function getLiveDownload(sessionId: string, downloadId: string, signal?: AbortSignal): Promise<{ bytes: Buffer; fileName: string; mimeType: string }> {
   // R2-P2-S08-M4: one large transfer at a time (see
   // withLargeLiveTransferSlot) — concurrent 50 MB downloads/PDFs
-  // OOM'd the 512 MB instance.
-  return withLargeLiveTransferSlot(() => getLiveDownloadInner(sessionId, downloadId));
+  // OOM'd the 512 MB instance. R2-P3-S08-L4: the route's disconnect
+  // signal drops a queued download and aborts a running one.
+  return withLargeLiveTransferSlot((sig) => getLiveDownloadInner(sessionId, downloadId, sig), { signal });
 }
 
-async function getLiveDownloadInner(sessionId: string, downloadId: string): Promise<{ bytes: Buffer; fileName: string; mimeType: string }> {
+async function getLiveDownloadInner(sessionId: string, downloadId: string, signal?: AbortSignal): Promise<{ bytes: Buffer; fileName: string; mimeType: string }> {
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   if (!sessionId || !downloadId) throw new Error('getLiveDownload needs a session id and a download id.');
-  const downloads = await listLiveDownloads(sessionId);
+  const downloads = await listLiveDownloads(sessionId, signal);
   const found = downloads.find((d) => d.id === downloadId);
   if (!found) throw httpError('Download not found', 404);
   // A20 H20: enforce the cap BEFORE fetching — the list exposes the
@@ -2406,7 +2535,7 @@ async function getLiveDownloadInner(sessionId: string, downloadId: string): Prom
   if (found.size > MAX_LIVE_DOWNLOAD_BYTES) {
     throw httpError(`Live browser download exceeds the ${String(Math.round(MAX_LIVE_DOWNLOAD_BYTES / 1024 / 1024))} MB cap`, 413);
   }
-  const buf = await liveSessionBinaryFetch(cfg, sessionId, `/api/live/${encodeURIComponent(sessionId)}/downloads/${encodeURIComponent(downloadId)}`, 60000, MAX_LIVE_DOWNLOAD_BYTES);
+  const buf = await liveSessionBinaryFetch(cfg, sessionId, `/api/live/${encodeURIComponent(sessionId)}/downloads/${encodeURIComponent(downloadId)}`, 60000, MAX_LIVE_DOWNLOAD_BYTES, signal);
   return { bytes: buf, fileName: found.fileName, mimeType: found.mimeType };
 }
 
@@ -3871,17 +4000,18 @@ export interface LivePagePdf { bytes: Buffer; size: number; url?: string; }
 /** Print the live page to PDF (worker 'pdf' action — Chromium
  * page.pdf, A4, backgrounds on). Returns the raw PDF bytes; the
  * route turns them into a download, the panel into a print view. */
-export async function livePagePdf(sessionId: string): Promise<LivePagePdf> {
+export async function livePagePdf(sessionId: string, signal?: AbortSignal): Promise<LivePagePdf> {
   // R2-P2-S08-M4: one large transfer at a time (see
-  // withLargeLiveTransferSlot).
-  return withLargeLiveTransferSlot(() => livePagePdfInner(sessionId));
+  // withLargeLiveTransferSlot). R2-P3-S08-L4: disconnect signal as in
+  // getLiveDownload.
+  return withLargeLiveTransferSlot((sig) => livePagePdfInner(sessionId, sig), { signal });
 }
 
-async function livePagePdfInner(sessionId: string): Promise<LivePagePdf> {
+async function livePagePdfInner(sessionId: string, signal?: AbortSignal): Promise<LivePagePdf> {
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   if (!sessionId) throw new Error('livePagePdf needs a session id.');
-  const result = await liveAction(sessionId, 'pdf', {});
+  const result = await liveAction(sessionId, 'pdf', {}, { signal });
   const base64 = isRecord(result) && typeof result.pdfBase64 === 'string' ? result.pdfBase64 : '';
   if (!base64) throw new Error('Browser worker returned no PDF for the live page.');
   // R2-P2-S08-L8: a non-base64 PDF body is a worker failure, not a

@@ -296,7 +296,8 @@ await check('M43: per-verb payload shapes are validated and unknown fields strip
     ['hover', { selector: '' }, /hover selector/],
     ['click', {}, /click requires selector/],
     ['type', { selector: '#a' }, /type requires text/],
-    ['evaluate', {}, /evaluate requires expression/],
+    ['evaluate', { expression: '1+1' }, /Unknown live browser action/], // R2-P3-S08-M1: evaluate is internal-only, never route-facing
+    ['pdf', {}, /Unknown live browser action/], // R2-P3-S08-M2: pdf goes through the wrapped GET /pdf route only
     ['viewport', { width: 100000, height: 100 }, /Viewport must be/],
     ['adblock', { enabled: 'yes' }, /adblock requires enabled/],
   ];
@@ -309,7 +310,7 @@ await check('M43: per-verb payload shapes are validated and unknown fields strip
   assert.deepStrictEqual(good.payload, { url: 'https://example.com' }, 'only the verb’s known fields reach the worker');
   const hover = validateLiveAction('hover', { x: 10, y: 20 });
   assert.ok('payload' in hover && hover.payload.x === 10 && hover.payload.y === 20);
-  for (const verb of ['back', 'forward', 'reload', 'pdf']) {
+  for (const verb of ['back', 'forward', 'reload']) {
     const out = validateLiveAction(verb, {});
     assert.ok('payload' in out, `${verb} takes no payload and must validate`);
   }
