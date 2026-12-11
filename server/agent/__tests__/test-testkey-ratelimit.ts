@@ -7,8 +7,7 @@
 // strangers, but a compromised admin session could still probe
 // unbounded. The fix is a per-caller throttle on this route only.
 //
-// SPEC under test (assumed numbers — the implementation is being written
-// in parallel on its own branch, so the coordinator must reconcile):
+// SPEC under test (limiter landed — 10/min key-test bucket):
 //   - Limit: 10 test-key attempts per caller per 60-second window.
 //   - Bucket key: the request's pairing id when present, else the
 //     client IP (one caller cannot exhaust another's budget).
@@ -28,19 +27,17 @@
 // Probes use provider 'no-such-provider', which testApiKey rejects
 // locally with no network call ({ success: false, latencyMs: 0 }).
 //
-// STATUS AT CHECKPOINT e761740: no limiter exists yet — a burst of 15
-// rapid owner probes all returns 200. The spec checks below therefore
-// DETECT the limiter at runtime (burst until the first 429, max 40
-// probes): when no 429 appears they are reported SPEC-PENDING, not
-// failed, and the file exits 0 on the baseline checks. When the limiter
-// lands, the same file runs the full assertions. The harness tolerates
-// any limit in [4, 40]: it fails only if the limit is below 4 (an owner
-// could not Test 3 times) or above 40 (effectively no throttle).
+// Every check is a HARD check: the limiter has landed, so a burst
+// with no 429 within MAX_PROBES is a regression and fails the file
+// (no soft-skip path). The harness tolerates any limit in [4, 40]:
+// it fails only if the limit is below 4 (an owner could not Test 3
+// times) or above 40 (effectively no throttle).
 //
 // Run: npx tsx server/agent/__tests__/test-testkey-ratelimit.ts (exit 0 = pass)
 import assert from 'node:assert';
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs/promises';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -57,26 +54,10 @@ const BOOT_TIMEOUT_MS = 150_000;
 const BOOT_POLL_MS = 500;
 
 const failures: string[] = [];
-const pending: string[] = [];
 let checks = 0;
 
 async function check(name: string, fn: () => void | Promise<void>): Promise<void> {
   checks += 1;
-  try {
-    await fn();
-  } catch (err) {
-    failures.push(`${name}: ${err instanceof Error ? err.message : String(err)}`);
-  }
-}
-
-/** A spec check: runs the assertion only when the limiter was observed;
- * otherwise records SPEC-PENDING (limiter not in this worktree yet). */
-async function specCheck(name: string, limiterPresent: boolean, fn: () => void | Promise<void>): Promise<void> {
-  checks += 1;
-  if (!limiterPresent) {
-    pending.push(name);
-    return;
-  }
   try {
     await fn();
   } catch (err) {
@@ -92,6 +73,20 @@ interface ProbeResult {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** OS-assigned free port via listen(0) (R2-P3-S29-L2): no random
+ * range, so no collision with a stale/other test server. */
+async function pickFreePort(): Promise<number> {
+  return new Promise<number>((resolve, reject) => {
+    const probe = net.createServer();
+    probe.once('error', reject);
+    probe.listen(0, '127.0.0.1', () => {
+      const address = probe.address();
+      const freePort = typeof address === 'object' && address !== null ? address.port : 0;
+      probe.close(() => (freePort > 0 ? resolve(freePort) : reject(new Error('could not pick a free port'))));
+    });
+  });
 }
 
 async function main(): Promise<void> {
@@ -114,7 +109,10 @@ async function main(): Promise<void> {
     'utf-8',
   );
 
-  const port = 49152 + Math.floor(Math.random() * 16000);
+  // R2-P3-S29-L2: ask the OS for a free port (listen(0)) instead of a
+  // random one with no collision retry — a collision used to read as
+  // "server did not come up" (or, worse, probe a stale server).
+  const port = await pickFreePort();
   const base = `http://127.0.0.1:${String(port)}`;
   let child: ChildProcess | null = null;
   const childLog: string[] = [];
@@ -185,7 +183,10 @@ async function main(): Promise<void> {
     await check('boot: real server starts and /api/health answers 200', () => {
       assert.equal(booted, true, `server did not come up on port ${String(port)} (exit=${String(child?.exitCode)}):\n${logTail()}`);
     });
-    if (!booted) return;
+    // NOTE: no early return on boot failure — that skipped the
+    // summary/exit below and reported a dead server as exit 0.
+    // HTTP checks are gated on booted; the boot failure still fails.
+    if (booted) {
 
     // Prove we are talking to OUR server with OUR seeded registry
     // (a stale server on the same port would not know these pairings).
@@ -248,19 +249,19 @@ async function main(): Promise<void> {
     console.log(
       limiterPresent
         ? `test-testkey-ratelimit: limiter observed — ${String(observedLimit)} owner-A probes before the first 429 (includes 1 baseline probe)`
-        : `test-testkey-ratelimit: no 429 in ${String(MAX_PROBES)} burst probes — limiter NOT present in this worktree (spec checks pending)`,
+        : `test-testkey-ratelimit: no 429 in ${String(MAX_PROBES)} burst probes — limiter missing (regression)`,
     );
 
-    // --- spec checks (asserted only when the limiter is present) ----
-    await specCheck('spec: repeated probes throttle — a 429 arrives within the burst', limiterPresent, () => {
+    // --- spec checks (hard: limiter landed) -----------------------
+    await check('spec: repeated probes throttle — a 429 arrives within the burst', () => {
       assert.ok(limiterPresent, `no 429 within ${String(MAX_PROBES)} probes`);
     });
-    await specCheck('spec: owner within the limit is unaffected — first 3 burst probes are not 429', limiterPresent, () => {
+    await check('spec: owner within the limit is unaffected — first 3 burst probes are not 429', () => {
       for (let i = 0; i < OWNER_WITHIN_LIMIT_PROBES; i += 1) {
         assert.notEqual(burst[i]?.status, 429, `probe ${String(i + 1)} was throttled — the limit is below ${String(OWNER_WITHIN_LIMIT_PROBES)}`);
       }
     });
-    await specCheck('spec: 429 carries Retry-After (positive seconds) and { success: false }', limiterPresent, () => {
+    await check('spec: 429 carries Retry-After (positive seconds) and { success: false }', () => {
       const r = burst[first429At];
       assert.ok(r, 'no 429 response recorded');
       assert.ok(r?.retryAfter !== null, '429 is missing the Retry-After header');
@@ -269,7 +270,7 @@ async function main(): Promise<void> {
       const b = r?.body as { success?: unknown } | null;
       assert.equal(b?.success, false);
     });
-    await specCheck('spec: throttled caller stays throttled on immediate re-probes', limiterPresent, async () => {
+    await check('spec: throttled caller stays throttled on immediate re-probes', async () => {
       for (let i = 0; i < 2; i += 1) {
         const r = await probe(OWNER_A);
         assert.equal(r.status, 429, `re-probe ${String(i + 1)} after throttle was not 429 (got ${String(r.status)})`);
@@ -278,17 +279,18 @@ async function main(): Promise<void> {
     // R2P2-S22-L3: throttles check pairing AND ip buckets — a fresh
     // pairing from the SAME ip no longer resets the budget, while a
     // different ip keeps its own.
-    await specCheck('spec: pairing rotation from same ip stays throttled; different ip is isolated', limiterPresent, async () => {
+    await check('spec: pairing rotation from same ip stays throttled; different ip is isolated', async () => {
       const sameIp = await probe(OWNER_B);
       assert.equal(sameIp.status, 429, `owner B from the same ip was not throttled by owner A's burst (got ${String(sameIp.status)})`);
       const r = await probe(OWNER_B, '198.51.100.77');
       assert.notEqual(r.status, 429, `owner B from a different ip was throttled by owner A's burst (got ${String(r.status)})`);
       assert.equal(r.status, 200);
     });
-    await specCheck('spec: route scope — other routes still answer while A is throttled', limiterPresent, async () => {
+    await check('spec: route scope — other routes still answer while A is throttled', async () => {
       assert.equal(await get('/api/health', null), 200, 'GET /api/health must keep working while test-key is throttled');
       assert.equal(await get('/api/auth/me', OWNER_A), 200, 'GET /api/auth/me must keep working while test-key is throttled');
     });
+    }
   } finally {
     if (child) {
       child.kill('SIGTERM');
@@ -302,13 +304,9 @@ async function main(): Promise<void> {
   if (failures.length > 0) {
     console.error(`\ntest-testkey-ratelimit: ${String(checks - failures.length)}/${String(checks)} checks passed`);
     for (const f of failures) console.error(`  FAIL: ${f}`);
-    if (pending.length > 0) console.error(`  SPEC-PENDING (${String(pending.length)}): ${pending.join('; ')}`);
     process.exit(1);
   }
-  console.log(
-    `test-testkey-ratelimit: ${String(checks)}/${String(checks)} checks passed` +
-      (pending.length > 0 ? `, ${String(pending.length)} spec-pending (limiter not present in this worktree)` : ', limiter spec fully verified'),
-  );
+  console.log(`test-testkey-ratelimit: ${String(checks)}/${String(checks)} checks passed, limiter spec fully verified`);
 }
 
 await main();
