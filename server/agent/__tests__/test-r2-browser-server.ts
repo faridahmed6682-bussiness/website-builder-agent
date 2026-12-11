@@ -395,7 +395,9 @@ await check('M2 static: the guard consults the owner allow-list and names the ow
   // panel cannot seal a store out from under its first importer. The
   // two GET handlers load the durable record (ensure) instead.
   assert.strictEqual((serverSrc.match(/sealCookieStoreIfOccupied\('(google|site)', get(Google|Site)CookiesStatus\)/g) || []).length, 4, 'only the four POST/DELETE cookie handlers must seal the store before the guard');
-  assert.strictEqual((serverSrc.match(/await ensureCookieStoreClaimsReady\(\);/g) || []).length, 6, 'all six cookie handlers must load the durable record before the gate');
+  // 6 cookie handlers + the R2-P3-S07-H3 boot revocation sweep,
+  // which loads the claims before releasing a revoked owner's stores.
+  assert.strictEqual((serverSrc.match(/await ensureCookieStoreClaimsReady\(\);/g) || []).length, 7, 'all six cookie handlers (plus the boot revocation sweep) must load the durable record before the gate');
 });
 
 // ---------------------------------------------------------------------------
