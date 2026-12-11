@@ -26,6 +26,15 @@ delete process.env.GEMINI_API_KEY;
 process.env.GROQ_API_KEYS = '';
 process.env.OPENROUTER_API_KEYS = '';
 
+// R2-P3-S29-M1: chdir to a tmp dir BEFORE importing anything that
+// (transitively) loads keyState.ts — it pins data/key-state.json from
+// process.cwd() at import time, so importing from the repo root made
+// every run lease/release through the real store. Per-scenario
+// freshCwd() calls below only move the projects/ writes; the key-state
+// file stays in this isolated dir for the whole run.
+const ISOLATED_CWD = fs.mkdtempSync(path.join(os.tmpdir(), 'r2p2-s02-home-'));
+process.chdir(ISOLATED_CWD);
+
 const pb = await import('../parallelBuild.ts');
 const { runParallelCoders, tryRunParallelBuild, sessionFileTarget, normalizeCoderPath, splitPlanIntoParts, parallelBuildLeaseHolder } = pb;
 const { antigravityCoderFn } = await import('../antigravityCoder.ts');
@@ -55,6 +64,16 @@ const partIndexOf = (user: string): number => {
 };
 let sessionSeq = 0;
 const nextSession = (tag: string): string => `s02-${tag}-${String(++sessionSeq)}`;
+
+// ------------------------------------------------- M1 (R2-P3-S29) ---
+await check('isolation: key-state writes land in the tmp cwd, never the repo data/ store', async () => {
+  assert.ok(ISOLATED_CWD.startsWith(os.tmpdir()), `isolated cwd must be under tmpdir, got ${ISOLATED_CWD}`);
+  await leaseKey('gemini', 'fake-isolation-probe-key', 's02-isolation-probe');
+  assert.ok(
+    fs.existsSync(path.join(ISOLATED_CWD, 'data', 'key-state.json')),
+    'keyState must write data/key-state.json under the tmp cwd it was imported from',
+  );
+});
 
 // ---------------------------------------------------------------- H1 ---
 await check('H1: Antigravity coder honours a pre-aborted signal (no key attempt)', async () => {

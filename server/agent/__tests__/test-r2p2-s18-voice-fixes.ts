@@ -3,33 +3,47 @@
 //
 // Run: npx tsx server/agent/__tests__/test-r2p2-s18-voice-fixes.ts
 // Exit 0 on pass, non-zero on failure. All fakes: no real key, no
-// Google call, no file writes (TTS keys are run-unique fakes and the
-// fetch is stubbed; keyState only ever sees those fakes).
+// Google call, fetch stubbed. speakText's key accounting
+// (reserveDailyUse / recordKeySuccess / refundDailyUse) DOES write
+// through keyState, so the run chdirs to a tmp dir before importing
+// voiceTts/voiceLive (R2-P3-S29-M1): keyState pins
+// data/key-state.json from process.cwd() at import time, and those
+// writes must land in tmp, never the repo's real store.
 
 import assert from 'node:assert';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type WsWebSocket from 'ws';
-import {
-  VoiceLiveSession,
-  type LiveConnectCallbacks,
-  type LiveConnectFn,
-  type LiveKeyStore,
-  type LiveRecorder,
-  type VoiceTurnExecutor,
-  type VoiceTurnOutcome,
-  type VoiceTurnRequest,
+import type {
+  LiveConnectCallbacks,
+  LiveConnectFn,
+  LiveKeyStore,
+  LiveRecorder,
+  VoiceTurnExecutor,
+  VoiceTurnOutcome,
+  VoiceTurnRequest,
 } from '../voiceLive.ts';
-import { speakText, TtsUpstreamError } from '../voiceTts.ts';
-import {
+import type { LiveCallAudio } from '../../../src/lib/liveCall.ts';
+
+// R2-P3-S29-M1: tmp cwd BEFORE any value import that (transitively)
+// loads keyState.ts / memory / usage stores — they pin their data/
+// files from process.cwd() at import time. Type-only imports above
+// are erased and load nothing.
+const ISOLATED_CWD = fs.mkdtempSync(path.join(os.tmpdir(), 'r2p2-s18-'));
+process.chdir(ISOLATED_CWD);
+
+const { VoiceLiveSession } = await import('../voiceLive.ts');
+const { speakText, TtsUpstreamError } = await import('../voiceTts.ts');
+const {
   registerLiveTabs,
   liveKeepAliveCount,
   stopAllLiveKeepAlive,
-} from '../liveKeepAlive.ts';
-import { BrowserLiveCallAudio } from '../../../src/lib/voiceAudio.ts';
-import { LiveCallClient, type LiveCallAudio } from '../../../src/lib/liveCall.ts';
-import { base64ToFloat32, validTtsSampleRate } from '../../../src/components/voiceTtsPlayer.ts';
+} = await import('../liveKeepAlive.ts');
+const { BrowserLiveCallAudio } = await import('../../../src/lib/voiceAudio.ts');
+const { LiveCallClient } = await import('../../../src/lib/liveCall.ts');
+const { base64ToFloat32, validTtsSampleRate } = await import('../../../src/components/voiceTtsPlayer.ts');
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const failures: string[] = [];
@@ -77,7 +91,7 @@ const keyStore: LiveKeyStore = {
 interface SavedTurn { conversationId: string; userText: string; assistantText: string }
 
 interface Harness {
-  session: VoiceLiveSession;
+  session: InstanceType<typeof VoiceLiveSession>;
   callbacks: () => LiveConnectCallbacks;
   injections: string[];
   saved: SavedTurn[];
@@ -450,6 +464,15 @@ async function main(): Promise<void> {
     assert.throws(() => base64ToFloat32('!!!not-base64!!!'), /invalid/);
     assert.strictEqual(validTtsSampleRate(999999999), 24000);
     assert.strictEqual(validTtsSampleRate(16000), 16000);
+  });
+
+  await check('isolation: TTS key accounting writes key-state under the tmp cwd only', () => {
+    assert.strictEqual(process.cwd(), ISOLATED_CWD, 'run must stay in the isolated tmp cwd');
+    assert.ok(ISOLATED_CWD.startsWith(os.tmpdir()), `isolated cwd must be under tmpdir, got ${ISOLATED_CWD}`);
+    assert.ok(
+      fs.existsSync(path.join(ISOLATED_CWD, 'data', 'key-state.json')),
+      'speakText accounting must write data/key-state.json under the tmp cwd',
+    );
   });
 
   // --- L4: keep-alive revival + sweep re-arm ------------------------

@@ -34,6 +34,7 @@
 import assert from 'node:assert';
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs/promises';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -72,6 +73,20 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/** OS-assigned free port via listen(0) (R2-P3-S29-L2): no random
+ * range, so no collision with a stale/other test server. */
+async function pickFreePort(): Promise<number> {
+  return new Promise<number>((resolve, reject) => {
+    const probe = net.createServer();
+    probe.once('error', reject);
+    probe.listen(0, '127.0.0.1', () => {
+      const address = probe.address();
+      const freePort = typeof address === 'object' && address !== null ? address.port : 0;
+      probe.close(() => (freePort > 0 ? resolve(freePort) : reject(new Error('could not pick a free port'))));
+    });
+  });
+}
+
 async function main(): Promise<void> {
   const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..', '..', '..');
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'wba-models-ratelimit-'));
@@ -92,7 +107,10 @@ async function main(): Promise<void> {
     'utf-8',
   );
 
-  const port = 49152 + Math.floor(Math.random() * 16000);
+  // R2-P3-S29-L2: ask the OS for a free port (listen(0)) instead of a
+  // random one with no collision retry — a collision used to read as
+  // "server did not come up" (or, worse, probe a stale server).
+  const port = await pickFreePort();
   const base = `http://127.0.0.1:${String(port)}`;
   let child: ChildProcess | null = null;
   const childLog: string[] = [];
@@ -164,7 +182,10 @@ async function main(): Promise<void> {
     await check('boot: real server starts and /api/health answers 200', () => {
       assert.equal(booted, true, `server did not come up on port ${String(port)} (exit=${String(child?.exitCode)}):\n${logTail()}`);
     });
-    if (!booted) return;
+    // NOTE: no early return on boot failure — that skipped the
+    // summary/exit below and reported a dead server as exit 0.
+    // HTTP checks are gated on booted; the boot failure still fails.
+    if (booted) {
 
     // Prove we are talking to OUR server with OUR seeded registry
     // (a stale server on the same port would not know these pairings).
@@ -282,6 +303,7 @@ async function main(): Promise<void> {
       assert.equal(await get('/api/health', null), 200, 'GET /api/health must keep working while models is throttled');
       assert.equal(await get('/api/auth/me', OWNER_A), 200, 'GET /api/auth/me must keep working while models is throttled');
     });
+    }
   } finally {
     if (child) {
       child.kill('SIGTERM');

@@ -2,50 +2,35 @@
 //
 // AUDIT F11 (NO-API-KEY-TURN-AUDIT.md §F11): `hasAnyRouterKey` deliberately
 // proceeds when another provider has keys (keys.ts), but
-// `routeChatCompletion`'s `keyedProviders` loop (server/router/index.ts:530)
-// and its per-model `listRouterKeys` call (:580) re-read the pool UNWRAPPED
-// — one provider's transient pool-doc failure throws KEY_POOL_READ_FAILED
-// out of the whole turn even when another provider's keys are healthy.
-// The gate's careful design is undone one screen later. (The gate + chain
-// builder also re-read each provider's pool doc, so a total outage costs
-// up to ~9 Firestore reads with backoff before the honest error.)
+// `routeChatCompletion`'s `keyedProviders` loop and its per-model
+// `listRouterKeys` call used to re-read the pool UNWRAPPED — one
+// provider's transient pool-doc failure threw KEY_POOL_READ_FAILED out
+// of the whole turn even when another provider's keys were healthy.
 //
-// SPEC (what the F11 fix must deliver — the isolation implementation is
-// being written in parallel on its own branch):
+// The F11 fix has landed (per-provider catch in the keyedProviders
+// loop; the turn fails honestly only when no provider survives), so
+// every check here is a HARD check (R2-P3-S29-L1) — a regression
+// fails the file instead of reporting a soft skip:
 //   1. One provider's pool-doc failure does NOT kill a turn that has
 //      healthy keys on another provider — the turn proceeds on the
-//      healthy provider.
+//      healthy provider (groq-served turn, pinned end to end).
 //   2. The turn fails honestly with KEY_POOL_READ_FAILED only when ALL
 //      providers failed (or no keys exist at all, which is the distinct
 //      NO_PROVIDER_KEYS failure).
 //   3. The gate + chain builder do not re-read every provider's pool doc
 //      excessively on total outage — pool-doc reads stay bounded
-//      (3 providers x (1 initial + 2 retries) = 9 at the gate).
+//      (3 providers x 3 attempts = 9 at the gate).
+//   4. The same isolation covers the parallel coders —
+//      assignDistinctKeys / assignSpareKeys / tryRunParallelBuild
+//      (checks prefixed F11-pb).
 //
-// WHAT THIS FILE PROVES AT CHECKPOINT e761740 (no F11 fix in this
-// worktree):
-//   - The gate (`hasAnyRouterKey`) ALREADY isolates per provider: it
-//     returns true when any provider has a key, remembers a per-provider
-//     read failure, and throws KEY_POOL_READ_FAILED only when no provider
-//     yielded a key. Its read count is bounded (3 attempts per failing
-//     provider, short-circuit on the first healthy one).
-//   - `readPoolKeysForCall` / `listRouterKeys` throw KEY_POOL_READ_FAILED
-//     per provider (the unwrapped throw site the fix must contain).
-//   - `routeChatCompletion` on TOTAL outage already fails honestly with
-//     KEY_POOL_READ_FAILED at the gate, without re-reading (9 reads).
-//   - `routeChatCompletion` with NO keys at all fails with the distinct
-//     NO_PROVIDER_KEYS code.
-// SPEC-ONLY checks (marked `specCheck`) cover the turn-level isolation
-// itself: they PASS once the fix lands, and at this checkpoint they
-// report SPEC-ONLY PENDING instead of failing the run — the file exits
-// 0 either way, and the pending list names exactly what the fix must
-// close. A spec check fails the run only on an UNEXPECTED error (a test
-// bug, not the missing fix).
-//
-// FIX 1 (F11 parallel-build hole, this worktree): the same isolation
-// now covers the parallel coders — assignDistinctKeys / assignSpareKeys
-// / tryRunParallelBuild (checks prefixed F11-pb). These are HARD checks,
-// not spec-only: they fail the run if the fix regresses.
+// Isolation (R2-P3-S29-L3): the run chdirs to a tmp dir BEFORE
+// importing the router/model-chain modules, which pin data/ (and
+// .secrets.json) from process.cwd() at import time. Usage/key-state
+// rows, router keys and parallel-build project files therefore land
+// in tmp — the real checkout's data files are never read, written,
+// backed up or restored, and the file passes on a dev checkout that
+// has dashboard keys.
 //
 // Mocking: a counting FakeFirestore stands in for the Admin SDK handle
 // (same shape as test-user-key-pools.ts). Its `get()` throws for the
@@ -57,15 +42,19 @@
 // is checked by prefix only.
 //
 // Run: npx tsx server/agent/__tests__/test-provider-failure-isolation.ts
-// Exit 0 on pass (spec-pending checks listed, not failures), non-zero
-// on failure.
+// Exit 0 on pass, non-zero on failure.
 import assert from 'node:assert';
 import fs from 'node:fs/promises';
+import fsSync from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
-process.chdir(REPO_ROOT);
+// R2-P3-S29-L3: tmp cwd BEFORE the dynamic imports below pin data/
+// from process.cwd() — never the real repo root.
+const TMP_CWD = fsSync.mkdtempSync(path.join(os.tmpdir(), 'provider-failure-isolation-'));
+process.chdir(TMP_CWD);
 
 // No keys anywhere except the fake per-login pools: env lists empty,
 // Firestore creds empty (the pool store is reachable only through the
@@ -193,30 +182,12 @@ const { assignDistinctKeys, assignSpareKeys, tryRunParallelBuild } = await impor
 const { releaseKey } = await import('../keyState.ts');
 
 const failures: string[] = [];
-const specPending: string[] = [];
 let checks = 0;
 
 async function check(name: string, fn: () => void | Promise<void>): Promise<void> {
   checks += 1;
   try {
     await fn();
-  } catch (err) {
-    failures.push(`${name}: ${err instanceof Error ? err.message : String(err)}`);
-  }
-}
-
-/** A spec-only check: `fn` returns 'pending' when the behaviour it
- * pins needs the F11 fix (not yet in this worktree) — recorded, not
- * failed. It returns normally when the fix is present and the spec
- * holds. Any throw is a real failure (test bug or regression). */
-async function specCheck(name: string, fn: () => Promise<'pending' | 'pass'>): Promise<void> {
-  checks += 1;
-  try {
-    const outcome = await fn();
-    if (outcome === 'pending') {
-      specPending.push(name);
-      console.log(`  SPEC-ONLY PENDING: ${name}`);
-    }
   } catch (err) {
     failures.push(`${name}: ${err instanceof Error ? err.message : String(err)}`);
   }
@@ -231,22 +202,16 @@ function setFailures(...providers: string[]): void {
   for (const p of providers) fakeDb.failProviders.add(p);
 }
 
-// The turn writes usage/key-state rows on success; snapshot the data
-// files (and .secrets.json) so the run leaves the worktree untouched.
-const DATA_DIR = path.join(REPO_ROOT, 'data');
-const DATA_FILES = ['key-state.json', 'router-usage.json', 'router-keys.json'];
-const dataExistedBefore = await fs.stat(DATA_DIR).then(() => true).catch(() => false);
-const dataBackup = new Map<string, Buffer | null>();
-for (const f of DATA_FILES) {
-  dataBackup.set(f, await fs.readFile(path.join(DATA_DIR, f)).catch(() => null));
-}
-const secretsExistedBefore = await fs.stat(path.join(REPO_ROOT, '.secrets.json')).then(() => true).catch(() => false);
-
 async function main(): Promise<void> {
   try {
-    await check('setup: no pre-existing dashboard/secrets keys leak into the run', async () => {
-      assert.equal(dataBackup.get('router-keys.json'), null, 'data/router-keys.json must not pre-exist for this test');
-      assert.equal(secretsExistedBefore, false, '.secrets.json must not pre-exist for this test');
+    await check('setup: run is isolated in a tmp cwd (real dashboard/secrets keys cannot leak in)', async () => {
+      assert.equal(process.cwd(), TMP_CWD, 'run must stay in the isolated tmp cwd');
+      assert.ok(TMP_CWD.startsWith(os.tmpdir()), `tmp cwd must be under tmpdir, got ${TMP_CWD}`);
+      assert.notEqual(TMP_CWD, REPO_ROOT, 'run must not execute in the real repo root');
+      // Fresh tmp: no dashboard keys / secrets file exists to leak in,
+      // regardless of what the real checkout holds.
+      assert.equal(await fs.stat(path.join(TMP_CWD, 'data', 'router-keys.json')).then(() => true).catch(() => false), false);
+      assert.equal(await fs.stat(path.join(TMP_CWD, '.secrets.json')).then(() => true).catch(() => false), false);
     });
 
     setUserKeyPoolsCloudHandleForTests({ db: fakeDb as never, uid: UID } as never);
@@ -354,8 +319,8 @@ async function main(): Promise<void> {
       setFailures();
     });
 
-    // --- SPEC-ONLY: the turn-level isolation the F11 fix must deliver. ---
-    await specCheck('SPEC-ONLY (F11): turn with gemini pool failing + groq healthy proceeds on groq', async () => {
+    // --- Turn-level isolation (F11, landed): hard check. ---
+    await check('F11: turn with gemini pool failing + groq healthy proceeds on groq', async () => {
       setFailures('gemini');
       fakeDb.resetCounts();
       const originalFetch = globalThis.fetch;
@@ -372,23 +337,15 @@ async function main(): Promise<void> {
         );
       }) as typeof fetch;
       try {
-        let result: Awaited<ReturnType<typeof routeChatCompletion>>;
-        try {
-          result = await routeChatCompletion({
-            model: GROQ_MODEL,
-            messages: [{ role: 'user', content: 'hi' }],
-            ownerKey: 'legacy',
-            googleSub: UID,
-          });
-        } catch (err) {
-          if (isKeyPoolReadFailed(err) || codeOf(err) === KEY_POOL_READ_FAILED_CODE) {
-            // Checkpoint behaviour (F11 as audited): the keyedProviders
-            // loop re-reads the failing gemini pool unwrapped and the
-            // whole turn dies, even though groq keys are healthy.
-            return 'pending';
-          }
-          throw err;
-        }
+        // A KEY_POOL_READ_FAILED throw here is the F11 regression:
+        // the keyedProviders loop must contain the failing gemini
+        // pool read and serve the turn on healthy groq.
+        const result = await routeChatCompletion({
+          model: GROQ_MODEL,
+          messages: [{ role: 'user', content: 'hi' }],
+          ownerKey: 'legacy',
+          googleSub: UID,
+        });
         assert.equal(result.provider, 'groq', 'the turn must be served by the healthy provider');
         assert.equal(result.model, GROQ_MODEL);
         assert.ok((await result.response.text()).includes('hello from groq (F11 test)'), 'the served reply must come from the stubbed groq call');
@@ -400,14 +357,13 @@ async function main(): Promise<void> {
         // openrouter 1, cached) + per-model list (groq 0, cached) = 9 reads; the fix
         // must not re-read every provider's pool doc per model.
         assert.equal(fakeDb.totalReads(), 9, `expected 9 pool reads on the partial-failure turn (gate 4 + chain 5 + per-model 0), got ${String(fakeDb.totalReads())}`);
-        return 'pass';
       } finally {
         globalThis.fetch = originalFetch;
         setFailures();
       }
     });
 
-    await specCheck('SPEC-ONLY (F11): keyedProviders loop tolerates a per-provider pool-read failure (source pin)', async () => {
+    await check('F11: keyedProviders loop tolerates a per-provider pool-read failure (source pin)', async () => {
       const indexText = await fs.readFile(path.join(REPO_ROOT, 'server', 'router', 'index.ts'), 'utf-8');
       const loopStart = indexText.indexOf('const keyedProviders');
       const loopEnd = indexText.indexOf('pushChain(getChainForTask', loopStart);
@@ -416,8 +372,7 @@ async function main(): Promise<void> {
       // Heuristic pin (the runtime check above is authoritative): the
       // loop region must handle a per-provider listRouterKeys throw
       // instead of letting it escape the turn.
-      if (!/catch/.test(loopSlice)) return 'pending';
-      return 'pass';
+      assert.ok(/catch/.test(loopSlice), 'keyedProviders loop must catch per-provider pool-read failures');
     });
 
     // --- Fix 1: F11 parallel-build isolation. assignDistinctKeys /
@@ -491,7 +446,7 @@ async function main(): Promise<void> {
     await check('F11-pb (a2): tryRunParallelBuild with gemini failing runs the coders on groq keys', async () => {
       setFailures('gemini');
       const sessionId = 'f11-pb-e2e';
-      const projectDir = path.join(REPO_ROOT, 'projects', sessionId);
+      const projectDir = path.join(TMP_CWD, 'projects', sessionId);
       try {
         const result = await tryRunParallelBuild({
           planText: TWO_PART_PLAN,
@@ -515,19 +470,8 @@ async function main(): Promise<void> {
       } finally {
         setFailures();
         await fs.rm(projectDir, { recursive: true, force: true });
-        // write_to_file records the session owner in
-        // data/session-owners.json — drop only this check's entry (and
-        // the file if it ends up empty) so the run leaves no residue.
-        const ownersPath = path.join(DATA_DIR, 'session-owners.json');
-        const ownersRaw = await fs.readFile(ownersPath, 'utf-8').catch(() => null);
-        if (ownersRaw !== null) {
-          try {
-            const owners = JSON.parse(ownersRaw) as Record<string, unknown>;
-            delete owners[sessionId];
-            if (Object.keys(owners).length === 0) await fs.rm(ownersPath, { force: true });
-            else await fs.writeFile(ownersPath, JSON.stringify(owners, null, 2));
-          } catch { /* ownership residue is git-ignored — never fail the check on it */ }
-        }
+        // Session-owner rows land in the tmp cwd's data/ (isolation
+        // above), so there is no real-checkout residue to clean up.
       }
     });
 
@@ -551,26 +495,15 @@ async function main(): Promise<void> {
   } finally {
     setUserKeyPoolsCloudHandleForTests(null);
     setFailures();
-    // Restore the data files the run may have touched (usage/key-state
-    // rows on a served turn); remove the data dir if the run created it.
-    for (const [f, buf] of dataBackup) {
-      const p = path.join(DATA_DIR, f);
-      if (buf === null) await fs.rm(p, { force: true });
-      else await fs.writeFile(p, buf);
-    }
-    if (!dataExistedBefore) await fs.rmdir(DATA_DIR).catch(() => {});
   }
 
-  const passed = checks - failures.length - specPending.length;
+  const passed = checks - failures.length;
   if (failures.length > 0) {
-    console.error(`\ntest-provider-failure-isolation: ${String(passed)}/${String(checks)} checks passed (${String(specPending.length)} spec-only pending)`);
+    console.error(`\ntest-provider-failure-isolation: ${String(passed)}/${String(checks)} checks passed`);
     for (const f of failures) console.error(`  FAIL: ${f}`);
     process.exit(1);
   }
-  console.log(
-    `test-provider-failure-isolation: ${String(passed)}/${String(checks)} checks passed`
-    + (specPending.length > 0 ? ` (${String(specPending.length)} spec-only pending the F11 fix)` : ' (no spec-only checks pending)'),
-  );
+  console.log(`test-provider-failure-isolation: ${String(passed)}/${String(checks)} checks passed`);
 }
 
 await main();

@@ -45,6 +45,7 @@
 import assert from 'node:assert';
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs/promises';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -57,7 +58,23 @@ const PAIRING_B = 'bb'.repeat(16);
 // child's data/pairings.json instead of via POST /api/auth/pair,
 // which cannot succeed without a server token anymore.
 const TOKEN = 'r2-shell-test-server-token-0123456789abcdef';
-const PORT = 18000 + Math.floor(Math.random() * 1000);
+/** OS-assigned free port via listen(0) (R2-P3-S29-L2): no random
+ * range, so no collision with a stale/other test server. */
+async function pickFreePort(): Promise<number> {
+  return new Promise<number>((resolve, reject) => {
+    const probe = net.createServer();
+    probe.once('error', reject);
+    probe.listen(0, '127.0.0.1', () => {
+      const address = probe.address();
+      const freePort = typeof address === 'object' && address !== null ? address.port : 0;
+      probe.close(() => (freePort > 0 ? resolve(freePort) : reject(new Error('could not pick a free port'))));
+    });
+  });
+}
+
+// R2-P3-S29-L2: OS-assigned free port, never a random 18000-18999
+// pick that can collide with a stale/other test server.
+const PORT = await pickFreePort();
 
 process.env.GITHUB_TOKEN_ENCRYPTION_KEY = '';
 process.env.FIREBASE_SERVICE_ACCOUNT_JSON = '';

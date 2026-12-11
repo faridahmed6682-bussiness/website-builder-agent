@@ -20,6 +20,7 @@
 import assert from 'node:assert';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs/promises';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -39,6 +40,20 @@ async function check(name: string, fn: () => void | Promise<void>): Promise<void
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 interface Probe { status: number; retryAfter: string | null; body: unknown }
+
+/** OS-assigned free port via listen(0) (R2-P3-S29-L2): no random
+ * range, so no collision with a stale/other test server. */
+async function pickFreePort(): Promise<number> {
+  return new Promise<number>((resolve, reject) => {
+    const probe = net.createServer();
+    probe.once('error', reject);
+    probe.listen(0, '127.0.0.1', () => {
+      const address = probe.address();
+      const freePort = typeof address === 'object' && address !== null ? address.port : 0;
+      probe.close(() => (freePort > 0 ? resolve(freePort) : reject(new Error('could not pick a free port'))));
+    });
+  });
+}
 
 async function main(): Promise<void> {
   const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..', '..', '..');
@@ -70,7 +85,10 @@ async function main(): Promise<void> {
   await fs.symlink(path.join(sessB, 'secret.ts'), path.join(sessA, 'leak.ts'));
   await fs.writeFile(path.join(sessGrep, 'a.ts'), 'hello world\nsecond line\n', 'utf-8');
 
-  const port = 49152 + Math.floor(Math.random() * 16000);
+  // R2-P3-S29-L2: ask the OS for a free port (listen(0)) instead of a
+  // random one with no collision retry — a collision used to read as
+  // "server did not come up" (or, worse, probe a stale server).
+  const port = await pickFreePort();
   const base = `http://127.0.0.1:${String(port)}`;
   let child: ChildProcess | null = null;
   const childLog: string[] = [];
@@ -117,6 +135,17 @@ async function main(): Promise<void> {
     });
 
     if (booted) {
+      // Prove we are talking to OUR server with OUR seeded registry
+      // (a stale server on this port would not know these pairings) —
+      // restored guard (R2-P3-S29-L2), same shape as r2p1-s22.
+      await check('boot: seeded owner pairing is recognised (guards against a stale server on this port)', async () => {
+        const res = await fetch(`${base}/api/auth/me`, { headers: { Cookie: `nexus_pair_id=${OWNER_A}` } });
+        const body = (await res.json().catch(() => null)) as { pairingId?: unknown; isOwner?: unknown } | null;
+        assert.equal(res.status, 200);
+        assert.equal(body?.pairingId, OWNER_A);
+        assert.equal(body?.isOwner, true);
+      });
+
       // --- M1: send-webhook owner gate + fetch throttle -------------
       await check('m1: send-webhook non-owner 403, anonymous 403', async () => {
         assert.equal((await post('/api/tools/send-webhook', NON_OWNER_C, '198.51.100.2', { webhookUrl: 'http://127.0.0.1:9/x', message: 'hi' })).status, 403);

@@ -3,54 +3,32 @@
 // A transient Firestore pool-read failure must NEVER be reported as "no
 // keys" — that lie is what the 2026-12-06 live incident was (the first
 // pool read after boot failed and the turn said "no API key added" for a
-// pool holding keys). The frozen follow-up diff made the TURN path honest
-// (readPool retries 4x, then throws coded KEY_POOL_READ_FAILED;
-// hasAnyRouterKey / listRouterKeys propagate it; routeChatCompletion
-// answers with RouterCodedError KEY_POOL_READ_FAILED). F12 names the
-// three swallows the fix team did NOT touch:
+// pool holding keys). The turn path is honest (readPool retries, then
+// throws coded KEY_POOL_READ_FAILED; hasAnyRouterKey / listRouterKeys
+// propagate it), and the three F12 swallows are fixed in production:
 //
-//   (a) Keys-tab list — server/router/keys.ts routerKeyStatus:
-//       readPoolKeysForCall(...).catch(() => []) shows no pool keys
-//       while the pool exists.
+//   (a) Keys-tab list — server/router/keys.ts routerKeyStatus does NOT
+//       catch the pool read: a failing pool throws the coded error
+//       instead of listing as if no pool keys existed.
 //   (b) Model-chain key listing — server/agent/modelChain.ts
-//       readProviderKeysFromStores: the same .catch(() => []) seeds /
-//       lists as if the pool were empty.
-//   (c) Intent gate — server/agent/intentGate.ts classifyWithFastModel:
-//       catch { return 'task'; } swallows ANY router error, including
-//       the honest KEY_POOL_READ_FAILED, so the classifier can never
-//       surface a pool-read failure.
+//       readProviderKeysFromStores propagates the coded throw instead
+//       of seeding / listing as if the pool were empty.
+//   (c) Intent gate — server/agent/intentGate.ts classifyWithFastModel
+//       rethrows the coded pool failure instead of swallowing it as
+//       'task' (a non-pool router error still falls back to 'task').
 //
-// The F12 implementations are being written in parallel on other
-// branches and are NOT in this worktree (checkpoint e761740). So this
-// file has two kinds of checks:
+// Every check here is a HARD check (R2-P3-S29-L1): these behaviours
+// have landed, so a regression fails the file — there is no soft-skip
+// path left to hide behind.
 //
-//   * HARD checks — runtime behaviour that is already honest at this
-//     checkpoint (the coded error itself, the already-honest router
-//     path, the healthy/empty-pool controls, the non-pool fallback).
-//     These must pass here AND after the fix lands.
-//   * SPEC-ONLY checks — the three F12 fix behaviours, written against
-//     the spec above. Each one PROBES for the fixed shape first: it
-//     PASSES when the fix is present (coded throw, or an honest error
-//     state / distinct signal — see the probe helpers), and is recorded
-//     as SPEC-ONLY PENDING (printed, exit code unaffected) when the
-//     checkpoint swallow is observed. They are real assertions the
-//     moment the fix lands; they are not the bug baked in as passing.
-//
-// Assumptions (for the coordinator to reconcile with the fix branches):
-//   A1. Keys-tab fix shape: routerKeyStatus either THROWS the coded
-//       KEY_POOL_READ_FAILED error, or returns a list containing an
-//       entry that honestly signals the pool-read failure (a status of
-//       'error', or a label carrying the code / "Failed to read key
-//       pool"). If the fix instead surfaces the failure only at the
-//       HTTP route (e.g. { keys, poolError }), that shape is NOT
-//       covered here — a route-level check is still owed.
-//   A2. Model-chain fix shape: listProviderKeys /
-//       readGeminiKeysFromStores THROW the coded error (propagate
-//       readPoolKeysForCall), instead of returning the env-only list.
-//   A3. Intent-gate fix shape: classifyWithFastModel either rethrows
-//       the coded KEY_POOL_READ_FAILED error, or returns a value
-//       outside 'casual' | 'task' (a distinct pool-error signal).
-//       Any other throw is recorded pending, not passed.
+// Landed fix shapes pinned below:
+//   A1. Keys-tab: routerKeyStatus THROWS the coded
+//       KEY_POOL_READ_FAILED error on a failing pool read.
+//   A2. Model-chain: listProviderKeys / readGeminiKeysFromStores
+//       THROW the coded error (propagate readPoolKeysForCall),
+//       instead of returning the env-only list.
+//   A3. Intent-gate: classifyWithFastModel rethrows the coded
+//       KEY_POOL_READ_FAILED error.
 //   A4. The seeder is NOT part of the fix: seedConfiguredProviderModels
 //       reads no pool doc (it calls readProviderKeysFromStores with no
 //       googleSub and only asks isPoolStoreAvailable), so a failing pool
@@ -64,6 +42,16 @@
 // for the Admin SDK handle; one instance throws on every doc read, one
 // is healthy. No key VALUE is ever asserted (only counts / ids / codes).
 import assert from 'node:assert';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+// Isolated tmp cwd before the dynamic imports below: router/modelChain
+// modules pin data/ (and .secrets.json) from process.cwd() at import
+// time, so a dev checkout's real dashboard keys / key-state must never
+// leak into — or be written by — this run.
+const TMP_CWD = fs.mkdtempSync(path.join(os.tmpdir(), 'pool-failure-surfacing-'));
+process.chdir(TMP_CWD);
 
 // No keys anywhere: env lists empty, Firestore creds empty (so the pool
 // store is available only through the test cloud handle). Set before the
@@ -160,7 +148,6 @@ const failingDb = new FakeFirestore(true);
 const healthyDb = new FakeFirestore(false);
 
 const failures: string[] = [];
-const pending: string[] = [];
 let checks = 0;
 
 async function check(name: string, fn: () => void | Promise<void>): Promise<void> {
@@ -175,42 +162,10 @@ async function check(name: string, fn: () => void | Promise<void>): Promise<void
   }
 }
 
-/** A spec-only check: 'pass' when the fixed shape is observed, 'pending'
- * (recorded, exit code unaffected) when the checkpoint swallow is
- * observed. The probe MUST NOT assert the buggy behaviour as correct. */
-async function specCheck(
-  name: string,
-  fn: () => Promise<{ outcome: 'pass' | 'pending'; detail: string }>,
-): Promise<void> {
-  checks += 1;
-  const started = Date.now();
-  try {
-    const r = await fn();
-    if (r.outcome === 'pending') pending.push(`${name}: ${r.detail}`);
-    else console.log(`  [spec-fixed] ${name}: ${r.detail}`);
-  } catch (err) {
-    failures.push(`${name}: ${err instanceof Error ? err.message : String(err)}`);
-  } finally {
-    console.log(`  [${String(((Date.now() - started) / 1000).toFixed(1))}s] ${name}`);
-  }
-}
-
 /** True when the thrown value is the coded pool-read failure. */
 function isPoolReadFailed(err: unknown): boolean {
   if (isKeyPoolReadFailed(err)) return true;
   return !!err && typeof err === 'object' && (err as { code?: unknown }).code === KEY_POOL_READ_FAILED_CODE;
-}
-
-/** True when a Keys-tab list honestly signals a pool-read failure:
- * an 'error' entry, or any entry carrying the code / failure wording. */
-function listSignalsPoolFailure(list: Array<Record<string, unknown>>): boolean {
-  for (const e of list) {
-    if (e.status === 'error') return true;
-    const hay = JSON.stringify(e);
-    if (hay.includes(KEY_POOL_READ_FAILED_CODE)) return true;
-    if (typeof e.limitLabel === 'string' && /failed to read (your )?key pool/i.test(e.limitLabel)) return true;
-  }
-  return false;
 }
 
 async function main(): Promise<void> {
@@ -294,46 +249,33 @@ async function main(): Promise<void> {
     });
 
     // -- F12 (a): Keys-tab list -------------------------------------------
-    await specCheck('F12a Keys-tab: routerKeyStatus surfaces a pool-read failure honestly', async () => {
+    await check('F12a Keys-tab: routerKeyStatus throws coded KEY_POOL_READ_FAILED on a failing pool', async () => {
+      let thrown: unknown;
       try {
-        const list = await routerKeyStatus(undefined, UID);
-        if (listSignalsPoolFailure(list as unknown as Array<Record<string, unknown>>)) {
-          return { outcome: 'pass', detail: 'list carries an honest pool-failure entry' };
-        }
-        const poolRows = (list as Array<{ source?: string }>).filter((e) => e.source === 'pool');
-        return {
-          outcome: 'pending',
-          detail: `SPEC-ONLY (fix not in this worktree): returned ${String(list.length)} keys, ${String(poolRows.length)} pool rows, no error signal — a failing pool still reads as an empty pool on the Keys tab`,
-        };
+        await routerKeyStatus(undefined, UID);
       } catch (err) {
-        if (isPoolReadFailed(err)) return { outcome: 'pass', detail: `throws coded ${KEY_POOL_READ_FAILED_CODE}` };
-        return { outcome: 'pending', detail: `SPEC-ONLY: threw a non-coded error (${err instanceof Error ? err.message : String(err)}) — coordinator to reconcile the fix shape` };
+        thrown = err;
       }
+      assert.ok(thrown !== undefined, 'routerKeyStatus must throw on a failing pool read, not return a list with no pool rows');
+      assert.ok(isPoolReadFailed(thrown), `thrown error must carry code ${KEY_POOL_READ_FAILED_CODE}`);
     });
 
     // -- F12 (b): model-chain key listing ----------------------------------
-    await specCheck('F12b model-chain: listProviderKeys/readGeminiKeysFromStores do NOT list a failing pool as empty', async () => {
-      const attempts: Array<{ fn: string; threwCoded: boolean; returned: string[] | null }> = [];
+    await check('F12b model-chain: listProviderKeys/readGeminiKeysFromStores throw coded on a failing pool', async () => {
       for (const [label, run] of [
         ['listProviderKeys(gemini)', () => listProviderKeys('gemini', undefined, { googleSub: UID })],
         ['listProviderKeys(groq)', () => listProviderKeys('groq', undefined, { googleSub: UID })],
         ['readGeminiKeysFromStores', () => readGeminiKeysFromStores(undefined, { googleSub: UID })],
       ] as const) {
+        let thrown: unknown;
         try {
-          attempts.push({ fn: label, threwCoded: false, returned: await run() });
+          await run();
         } catch (err) {
-          if (isPoolReadFailed(err)) attempts.push({ fn: label, threwCoded: true, returned: null });
-          else throw err;
+          thrown = err;
         }
+        assert.ok(thrown !== undefined, `${label} must throw on a failing pool read, not list the pool as empty`);
+        assert.ok(isPoolReadFailed(thrown), `${label} thrown error must carry code ${KEY_POOL_READ_FAILED_CODE}`);
       }
-      if (attempts.every((a) => a.threwCoded)) {
-        return { outcome: 'pass', detail: `all three listings throw coded ${KEY_POOL_READ_FAILED_CODE}` };
-      }
-      const swallowed = attempts.filter((a) => !a.threwCoded).map((a) => `${a.fn} -> [${(a.returned ?? []).length} keys]`);
-      return {
-        outcome: 'pending',
-        detail: `SPEC-ONLY (fix not in this worktree): failing pool still lists as empty — ${swallowed.join('; ')}`,
-      };
     });
 
     // -- F12 (c): intent gate ----------------------------------------------
@@ -344,33 +286,26 @@ async function main(): Promise<void> {
       assert.equal(label, 'task');
     });
 
-    await specCheck('F12c intent-gate: classifyWithFastModel does NOT swallow KEY_POOL_READ_FAILED as task', async () => {
+    await check('F12c intent-gate: classifyWithFastModel rethrows KEY_POOL_READ_FAILED (never swallows as task)', async () => {
+      let thrown: unknown;
       try {
-        const label: string = await classifyWithFastModel('build me a website', undefined, UID);
-        if (label !== 'casual' && label !== 'task') {
-          return { outcome: 'pass', detail: `returned distinct pool-error signal ${JSON.stringify(label)}` };
-        }
-        if (label === 'casual') throw new Error('classifier returned casual for a build prompt — wrong path, not a pool signal');
-        return {
-          outcome: 'pending',
-          detail: 'SPEC-ONLY (fix not in this worktree): returned task for a prompt whose router call failed with KEY_POOL_READ_FAILED — the failure is still swallowed',
-        };
+        await classifyWithFastModel('build me a website', undefined, UID);
       } catch (err) {
-        if (isPoolReadFailed(err)) return { outcome: 'pass', detail: `rethrows coded ${KEY_POOL_READ_FAILED_CODE}` };
-        return { outcome: 'pending', detail: `SPEC-ONLY: threw a non-coded error (${err instanceof Error ? err.message : String(err)}) — coordinator to reconcile the fix shape` };
+        thrown = err;
       }
+      assert.ok(thrown !== undefined, 'classifyWithFastModel must rethrow on a failing pool read, not return task');
+      assert.ok(isPoolReadFailed(thrown), `thrown error must carry code ${KEY_POOL_READ_FAILED_CODE}`);
     });
   } finally {
     setUserKeyPoolsCloudHandleForTests(null);
   }
 
   if (failures.length > 0) {
-    console.error(`\ntest-pool-failure-surfacing: ${String(checks - failures.length - pending.length)}/${String(checks)} checks passed (${String(pending.length)} spec-only pending)`);
+    console.error(`\ntest-pool-failure-surfacing: ${String(checks - failures.length)}/${String(checks)} checks passed`);
     for (const f of failures) console.error(`  FAIL: ${f}`);
     process.exit(1);
   }
-  console.log(`test-pool-failure-surfacing: ${String(checks - pending.length)}/${String(checks)} checks passed (${String(pending.length)} spec-only pending)`);
-  for (const p of pending) console.log(`  SPEC-ONLY PENDING: ${p}`);
+  console.log(`test-pool-failure-surfacing: ${String(checks)}/${String(checks)} checks passed`);
 }
 
 await main();
