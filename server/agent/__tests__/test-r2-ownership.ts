@@ -474,7 +474,10 @@ await check('source: test-key/models are legacy-only', () => {
   assert.ok(serverText.includes('Listing provider models with a key belongs to the owner'), 'models must be legacy-only');
 });
 await check('source: OAuth start binds the state; callback uses the binding, not the cookie', () => {
-  assert.ok(serverText.includes('newOAuthState(resolvePairingId(req))'), 'oauth/start must bind the state to the pairing');
+  // C1b: start resolves the pairing once, refuses cookie-less/revoked
+  // starts, and binds the state to that pairing.
+  assert.ok(serverText.includes('const pairingId = resolvePairingId(req);'), 'oauth/start must resolve the pairing');
+  assert.ok(serverText.includes('newOAuthState(pairingId)'), 'oauth/start must bind the state to the pairing');
   assert.ok(serverText.includes('consumeOAuthStateOwner(state)'), 'oauth/callback must consume via the binding');
   assert.ok(serverText.includes('storeGitHubToken(token, \'oauth\', bound.pairingId)'), 'oauth/callback must store into the bound slot');
 });
