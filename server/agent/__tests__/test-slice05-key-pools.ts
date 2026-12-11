@@ -788,7 +788,7 @@ try {
     }
   });
 
-  await check('M1: oversize failover is capped — two keys x chain models burn at most 2 counted uses', async () => {
+  await check('M1: oversize fails fast after ONE delivered send (S23-M2 dedupe owner supersedes the 2-model cap) — two keys x chain models burn exactly 1 counted use', async () => {
     const fakeDb = new R2FakeFirestore();
     setUserKeyPoolsCloudHandleForTests({ db: fakeDb as never, uid: L1_UID } as never);
     try {
@@ -813,8 +813,8 @@ try {
       } finally {
         globalThis.fetch = origFetch;
       }
-      assert.ok(fetchCalls >= 1 && fetchCalls <= 2,
-        `oversize attempts must be capped at 2, got ${String(fetchCalls)}`);
+      assert.strictEqual(fetchCalls, 1,
+        `oversize must fail fast after one delivered send (413), got ${String(fetchCalls)}`);
     } finally {
       setUserKeyPoolsCloudHandleForTests(null);
     }
