@@ -805,6 +805,11 @@ export function clearModelUsageForTests(id: string): void {
   uncataloguedUsageKeys.delete(id);
 }
 
+/** Test-only: attempts counted for one model today (noteModelAttempt). */
+export function modelAttemptCountForTests(id: string): number {
+  return peekUsage(id).dayCount;
+}
+
 function pruneMinuteStamps(u: ModelUsage, now: number): void {
   u.minuteStamps = u.minuteStamps.filter((t) => now - t < 60000);
 }
@@ -1724,6 +1729,15 @@ function isHealthy(id: string): boolean {
     return false; // OpenRouter free 50/day shared pool exhausted (persisted)
   }
   return true;
+}
+
+/** R2-P3-S03-M2: exported health check for the router's caller-chain
+ * builder — the same dead-park / cooldown / served-cap / pool test
+ * getChainForTask applies, so a caller-constrained chain stops
+ * re-attempting a parked head model across every key on every
+ * sub-call. */
+export function isModelHealthy(id: string): boolean {
+  return isHealthy(id);
 }
 
 // ---------------------------------------------------------------------------

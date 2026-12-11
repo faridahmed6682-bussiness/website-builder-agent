@@ -33,6 +33,7 @@ import {
   nextMidnightPacificMs,
   isExplicitModelAdmissible,
   isModelExcluded,
+  isModelHealthy,
   isModelLive,
   isNonGenerativeModel,
   type TaskKind,
@@ -151,7 +152,12 @@ function resolveAutoModel(auto: string): string {
   const chain = (task: TaskKind): string[] => getChainForTask(task, undefined, 8).map((e) => e.model).filter((m) => !m.startsWith('auto:'));
   const cheap = (): string => {
     const chat = chain('chat');
-    return chat.find((id) => /flash-lite|gpt-oss-20b|lfm-3/i.test(id)) || chat[chat.length - 1] || 'gemini-3.5-flash-lite';
+    // R2-P3-S03-M1: never fall back to the chat-chain tail — when
+    // Hydrogen is the only live chat model the tail IS Hydrogen, and
+    // every auto:fast caller (planner/casual/intent/history/memory)
+    // is budgeted cheap-only. The hardcoded flash-lite is gated by
+    // liveness/keyed checks downstream like any candidate.
+    return chat.find((id) => /flash-lite|gpt-oss-20b|lfm-3/i.test(id)) || 'gemini-3.5-flash-lite';
   };
   switch (auto) {
     case 'auto:smart':
@@ -173,10 +179,10 @@ function resolveAutoModel(auto: string): string {
  * returns a Gemini id, so a Groq-only or OpenRouter-only key pool got
  * NO_LIVE_MODEL from every caller-constrained cheap/smart chain
  * (S03-M1 removed the cold-boot padding that used to rescue this).
- * The caller-chain builder walks this list and takes the first
- * candidate that passes the same gates (keyed provider, live,
- * generative, not excluded) — identical to the old single resolution
- * whenever that head is usable.
+ * The caller-chain builder walks this list and takes every candidate
+ * that passes the same gates (keyed provider, live, generative, not
+ * excluded) in profile order (R2-P3-S03-L3 candidate depth) — the
+ * head is identical to the old single resolution whenever usable.
  */
 function autoModelCandidates(auto: string): string[] {
   const head = resolveAutoModel(auto);
@@ -688,8 +694,12 @@ function taskOfRequest(req: RouterChatRequest): TaskKind {
  * is a model failure — it must fail over, not be credited as a success
  * (the old code recorded success before anyone checked the content, so
  * one empty reply ended the sub-call and kept the model chain head).
- * Tool calls with empty text are a valid reply and stay usable. */
-function nonStreamReplyUsable(text: string): { usable: boolean; reason: string } {
+ * Tool calls with empty text are a valid reply and stay usable —
+ * but only when the caller actually sent tools (R2-P3-S03-L1):
+ * chatOnce never sends tools and reads text only, so a hallucinated
+ * tool-call-only reply to a tool-less request is an empty reply
+ * there and must fail over instead of earning a success credit. */
+function nonStreamReplyUsable(text: string, toolsSent: boolean): { usable: boolean; reason: string } {
   let body: unknown;
   try {
     body = JSON.parse(text);
@@ -700,15 +710,16 @@ function nonStreamReplyUsable(text: string): { usable: boolean; reason: string }
   const first: unknown = body.choices[0];
   if (!isRecord(first) || !isRecord(first.message)) return { usable: false, reason: 'empty reply' };
   const message = first.message;
-  if (Array.isArray(message.tool_calls) && message.tool_calls.length) return { usable: true, reason: '' };
-  if (isRecord(message.function_call)) return { usable: true, reason: '' };
+  const hasToolCall = (Array.isArray(message.tool_calls) && message.tool_calls.length > 0) || isRecord(message.function_call);
+  if (hasToolCall && toolsSent) return { usable: true, reason: '' };
   const content = message.content;
   const out = typeof content === 'string'
     ? content
     : Array.isArray(content)
       ? content.map((part: unknown) => (isRecord(part) && typeof part.text === 'string' ? part.text : '')).join('')
       : '';
-  return out.trim() ? { usable: true, reason: '' } : { usable: false, reason: 'empty reply' };
+  if (out.trim()) return { usable: true, reason: '' };
+  return { usable: false, reason: hasToolCall ? 'tool-call-only reply' : 'empty reply' };
 }
 
 class RouterCodedError extends Error {
@@ -927,25 +938,38 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
   const callerChain = (req.chain ?? []).filter((m) => typeof m === 'string' && m.length > 0);
   if (callerChain.length) {
     const catalogKnown = listCatalogIds().length > 0;
+    const collected: string[] = [];
     for (const entry of callerChain) {
-      // An `auto:` entry resolves to the first usable candidate of its
-      // profile (see autoModelCandidates) — a Groq-only pool must not
-      // die on a Gemini-biased single resolution. Explicit entries
-      // stay single-candidate: the constraint is the point (S03-M1).
+      // An `auto:` entry contributes ALL its usable profile candidates
+      // in profile order (see autoModelCandidates) — a Groq-only pool
+      // must not die on a Gemini-biased single resolution, and a
+      // cold-boot chain that is only ['auto:fast'] keeps cross-model
+      // depth when the head 429s/times out (R2-P3-S03-L3; the old
+      // first-usable-and-break left it a single model). Every
+      // candidate is inside the caller's stated profile constraint.
+      // Explicit entries stay single-candidate: the constraint is
+      // the point (S03-M1).
       const candidates = entry.startsWith('auto:') ? autoModelCandidates(entry) : [entry];
-      // Head already in the chain: the profile is represented — do not
-      // pad the chain with the next candidate (pre-fix behaviour).
-      if (candidates[0] !== undefined && seenModels.has(candidates[0])) continue;
       for (const resolved of candidates) {
         if (seenModels.has(resolved) || isModelExcluded(resolved) || isNonGenerativeModel(resolved)) continue;
         if (catalogKnown && !isModelLive(resolved)) continue;
         const entryProvider = providerOfModel(resolved);
         if (entryProvider === 'freellmapi' || !keyedProviders.has(entryProvider)) continue;
         seenModels.add(resolved);
-        ordered.push(resolved);
-        break;
+        collected.push(resolved);
       }
     }
+    // R2-P3-S03-M2: honour model health like getChainForTask does —
+    // a parked/cooled/capped entry is demoted behind every healthy
+    // entry (stable partition, caller order kept within each half)
+    // instead of being re-attempted across every key on every
+    // sub-call. Nothing is dropped: when every entry is unhealthy
+    // the full caller order stands, so a constrained call never
+    // ends with an empty chain for health reasons alone.
+    ordered.push(
+      ...collected.filter((m) => isModelHealthy(m)),
+      ...collected.filter((m) => !isModelHealthy(m)),
+    );
   } else {
     pushChain(getChainForTask(task, 'gemini', 12));
     pushChain(getChainForTask(task, undefined, 40));
@@ -1002,6 +1026,11 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
   // the whole key x model grid burning counted quota.
   let poolSkippedModel = false;
   let keysEmptyMidTurn = false;
+  // R2-P3-S03-L6: models that rejected reasoning_effort with an
+  // effort-naming 400 this turn — retried once without the flag
+  // (same key/model), and the flag stays dropped for that model for
+  // the rest of the turn instead of cooling/skipping it.
+  const effortDroppedFor = new Set<string>();
   for (let modelIdx = 0; modelIdx < ordered.length; modelIdx++) {
     throwIfCallerAborted();
     const chainModel = ordered[modelIdx];
@@ -1065,8 +1094,6 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
     for (let keyIdx = 0; keyIdx < orderedKeys.length; keyIdx++) {
       throwIfCallerAborted();
       const key = orderedKeys[keyIdx];
-      attemptedAnyKey = true;
-      noteModelAttempt(model, key.id);
       // A20 (L103): reserve one daily use BEFORE sending — the
       // check-then-send race let two turns both pass at 499/500 and
       // both send. A failed send refunds the reservation below; a
@@ -1100,13 +1127,30 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
         refunded = true;
         return refundDailyUseSafe(provider, key.key, key.googleSub ?? undefined);
       };
+      // R2-P3-S03-L4: count the attempt only now — after a successful
+      // reserve, immediately before the send. Counting before the
+      // reserve await charged a phantom attempt on the abort-during-
+      // reserve and budget-exhausted exits, pushing a healthy model
+      // toward its self-throttle caps with no provider contact. An
+      // abort that landed during the reserve refunds and rethrows
+      // before any counting.
+      if (req.signal?.aborted) {
+        await refundReservationOnce();
+        throwIfCallerAborted();
+      }
+      attemptedAnyKey = true;
+      noteModelAttempt(model, key.id);
       const hasMoreFallback = keyIdx + 1 < orderedKeys.length || modelIdx + 1 < ordered.length;
       const attemptTimeoutMs =
         hasMoreFallback && req.perAttemptTimeoutMs && req.perAttemptTimeoutMs > 0
           ? Math.min(120000, Math.max(1000, req.perAttemptTimeoutMs))
           : 120000;
       try {
-        const res = await callProvider(provider, model, req, key.key, attemptTimeoutMs);
+        const res = await callProvider(
+          provider, model,
+          effortDroppedFor.has(model) ? { ...req, reasoning_effort: undefined } : req,
+          key.key, attemptTimeoutMs,
+        );
         if (res.ok) {
           // Phase 7 (byKey): attribute the turn to the serving key — its
           // 12-char fingerprint prefix only, never the key value.
@@ -1163,12 +1207,12 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
             // key stays live — same accounting as the oversize body
             // above), and break to the next model instead of returning
             // it as a credited success.
-            const reply = nonStreamReplyUsable(text);
+            const reply = nonStreamReplyUsable(text, Boolean(req.tools?.length));
             if (!reply.usable) {
               recordModelFailure(model, res.status, null, reply.reason);
               await recordRouterKeySuccess(key.id, { alreadyReserved: true }, key.googleSub ?? req.googleSub ?? undefined, key.key);
               successRecorded = true;
-              lastErr = new Error(`Model ${model} returned ${reply.reason === 'empty reply' ? 'an empty reply' : 'unparseable JSON'}; trying next in chain.`);
+              lastErr = new Error(`Model ${model} returned ${reply.reason === 'empty reply' ? 'an empty reply' : reply.reason === 'tool-call-only reply' ? 'a tool-call-only reply to a tool-less request' : 'unparseable JSON'}; trying next in chain.`);
               break;
             }
             recordModelSuccess(model);
@@ -1223,6 +1267,26 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
         const cappedErr = await readCappedBodyText(res, ROUTER_BODY_MAX_BYTES).catch(() => null);
         const errText = cappedErr ? cappedErr.text : '';
         const retryAfter = res.headers.get('retry-after');
+        // R2-P3-S03-L6: an effort-naming 400 is the flag's fault, not
+        // the model's — retry the SAME key/model once without
+        // reasoning_effort (mirroring chatOnce's external path)
+        // instead of cooling the model 60 s and skipping it on every
+        // planner call. No failure is recorded for the rejected-flag
+        // send and its reservation is refunded; the retry reserves
+        // afresh. A generic 400 (body does not name the effort /
+        // thinking parameter) keeps the break-to-next-model path.
+        if (
+          res.status === 400
+          && req.reasoning_effort
+          && !effortDroppedFor.has(model)
+          && /reasoning[_ ]?effort|thinking(_level|_config|_budget)?\b|\beffort\b/i.test(errText)
+        ) {
+          effortDroppedFor.add(model);
+          await refundReservationOnce();
+          throwIfCallerAborted();
+          keyIdx -= 1; // retry the same key, now without the flag
+          continue;
+        }
         recordModelFailure(model, res.status, retryAfter, errText);
         // R2-P1-S23-L3: a 400/404 is a model/request problem, never a
         // key-health signal — record the model failure only, then break
@@ -1296,7 +1360,13 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
         // per-attempt bound by the key count (10 keys x half the call
         // budget) and no failover ever fits. A hang is a model/provider
         // signal; 429 remains the key-rotation signal above.
-        if (isTimeout) break;
+        // R2-P3-S03-M3: on the LAST (or only) model there is no next
+        // model to break to — rotate to its remaining keys instead of
+        // abandoning them with budget left (the resolved chain can
+        // collapse to one model even when the caller's chain had
+        // several entries). The caller's overall signal still bounds
+        // the total.
+        if (isTimeout && modelIdx + 1 < ordered.length) break;
       }
     }
   }

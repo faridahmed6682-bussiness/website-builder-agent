@@ -122,11 +122,15 @@ export const BROWSER_VISION_SEED = ['gemini-3.8-flash', 'gemini-3.5-flash-lite',
 
 /** Browser vision chain for describeLiveView, browse_vision and
  * visualQACheck: the seed verified live (a dead ID is dropped) with
- * auto:smart as the floor. describeImage (build from an uploaded
+ * auto:fast as the floor (R2-P3-S03-M1: auto:smart resolved to
+ * Hydrogen). describeImage (build from an uploaded
  * image) uses planningChain() only when the brief feeds a build turn;
  * casual image Q&A uses this chain instead (see describeImage). */
 export function browserVisionChain(): string[] {
-  const base = [...verifyLive(BROWSER_VISION_SEED), 'auto:smart'];
+  // R2-P3-S03-M1: the floor is auto:fast, never auto:smart — auto:smart
+  // resolves through the coding chain and appended Hydrogen (the exact
+  // quota this chain exists to save) once the vision seeds failed.
+  const base = [...verifyLive(BROWSER_VISION_SEED), 'auto:fast'];
   const visionPref = getPreferredModelForTask('vision');
   return visionPref ? [visionPref, ...base.filter((m) => m !== visionPref)] : base;
 }
@@ -209,12 +213,13 @@ export function isLoginPage(url: string, pageText?: string): boolean {
 }
 
 /** Gemma-only retry chain for a refused vision call: the free Gemma 4
- * model already in BROWSER_VISION_SEED, last — with auto:smart as the
+ * model already in BROWSER_VISION_SEED, last — with auto:fast as the
  * floor. No new model, no Hydrogen. Kept separate from
  * browserVisionChain() (whose exact contents two chain-pinning tests
  * assert) — this is a fallback chain, not a seed change. */
 export function gemmaVisionChain(): string[] {
-  return [...verifyLive(['google/gemma-4-31b-it:free']), 'auto:smart'];
+  // R2-P3-S03-M1: auto:fast floor — auto:smart resolved to Hydrogen.
+  return [...verifyLive(['google/gemma-4-31b-it:free']), 'auto:fast'];
 }
 
 /** Describe a live page from its DOM text (no screenshot). Used for

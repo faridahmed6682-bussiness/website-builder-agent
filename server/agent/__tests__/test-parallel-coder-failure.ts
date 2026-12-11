@@ -567,11 +567,11 @@ check('vision seed: 3.8-flash, Flash-Lite, Gemma 4 free — no Hydrogen', () => 
   assert.ok(!BROWSER_VISION_SEED.some((m: string) => m.includes('hydrogen')));
 });
 
-check('vision chain: seeded catalog yields the seed order + auto:smart floor', () => {
+check('vision chain: seeded catalog yields the seed order + auto:fast floor', () => {
   setCatalogIdsForTests(['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'google/gemma-4-31b-it:free']);
   try {
     assert.deepStrictEqual(browserVisionChain(), [
-      'gemini-3.8-flash', 'gemini-3.5-flash-lite', 'google/gemma-4-31b-it:free', 'auto:smart',
+      'gemini-3.8-flash', 'gemini-3.5-flash-lite', 'google/gemma-4-31b-it:free', 'auto:fast',
     ]);
   } finally {
     setCatalogIdsForTests(null);
@@ -584,7 +584,7 @@ check('vision chain: an ID missing from the live catalog is dropped', () => {
     // Flash-Lite is not in the catalog here, so verification drops it;
     // Gemma 4 free (last) still follows 3.8-flash.
     assert.deepStrictEqual(browserVisionChain(), [
-      'gemini-3.8-flash', 'google/gemma-4-31b-it:free', 'auto:smart',
+      'gemini-3.8-flash', 'google/gemma-4-31b-it:free', 'auto:fast',
     ]);
     assert.deepStrictEqual(verifyLive(['definitely-not-a-real-model-xyz:free']), []);
   } finally {
