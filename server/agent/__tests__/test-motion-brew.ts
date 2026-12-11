@@ -127,9 +127,12 @@ check(
   motionBrewDepsForImports("import 'motion/react';\n").includes('motion'),
   "a side-effect import ('motion/react') must add motion",
 );
+// R2-P3-S20-L10: type-only imports are erased at compile time —
+// counting them caused phantom installs. (This pin previously
+// asserted the opposite; the Pass 3 finding reverses it.)
 check(
-  motionBrewDepsForImports("import type { MotionProps } from 'motion/react';\n").includes('motion'),
-  'an `import type … from` must still add motion',
+  !motionBrewDepsForImports("import type { MotionProps } from 'motion/react';\n").includes('motion'),
+  'an `import type … from` must NOT add motion (erased at compile time)',
 );
 
 // --- 5. LIVE: fetch a REAL component, parse it, identify its deps --------

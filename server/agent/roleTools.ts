@@ -99,6 +99,11 @@ export function filterToolsForRole<T extends ToolDeclarationLike>(
 ): T[] {
   // R2-P2-S20-L15: an unknown role (JS caller / cast) used to crash on
   // `undefined.has` — return no tools instead of throwing.
+  // R2-P3-S20-L11: the plain index also resolves prototype-chain names
+  // ('__proto__', 'constructor', 'toString') to inherited
+  // Object.prototype members — truthy, with no `.has`, so the crash
+  // survived via the prototype chain. Own-property check only.
+  if (!Object.prototype.hasOwnProperty.call(ROLE_TOOL_NAMES, role)) return [];
   const allowed = ROLE_TOOL_NAMES[role] as ReadonlySet<string> | undefined;
   if (!allowed) return [];
   return declarations.filter((d) => d.name !== undefined && allowed.has(d.name));

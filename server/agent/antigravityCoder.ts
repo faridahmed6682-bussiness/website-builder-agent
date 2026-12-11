@@ -45,12 +45,15 @@ import {
   startAntigravityTask,
 } from "./antigravity.ts";
 import { KARPATHY_GUIDELINES } from "./karpathyGuidelines.ts";
-import { isSecretBasename } from "./secretDenyList.ts";
+import { isSecretBasename, isSecretDirName } from "./secretDenyList.ts";
 import { isPermanentInvalidKeyError, keyFingerprint, leaseKey, releaseKey } from "./keyState.ts";
 import { listRouterKeys, recordRouterKeyFailure, type RouterKey } from "../router/keys.ts";
 import type { CoderFn } from "./parallelBuild.ts";
 
-/** Snapshot dirs the agent's workspace can never contribute as files. */
+/** Snapshot dirs the agent's workspace can never contribute as files.
+ * Secret-store dirs (.ssh/.aws/.gnupg/.docker/.kube/.azure) are
+ * skipped via isSecretDirName and COUNTED as omissions
+ * (R2-P3-S20-M3) — these two are build artefacts, skipped silently. */
 const SKIP_DIR_NAMES = new Set(["node_modules", ".git"]);
 /** A snapshot file bigger than this is skipped (never a website source). */
 const MAX_SNAPSHOT_FILE_BYTES = 1_000_000;
@@ -198,56 +201,108 @@ export async function collectSnapshotFiles(dir: string, base: string): Promise<S
   let truncated = false;
   let skippedFiles = 0;
   let skippedBytes = 0;
+  const countSkipped = (bytes: number): void => {
+    truncated = true;
+    skippedFiles += 1;
+    skippedBytes += bytes;
+  };
+  // R2-P3-S20-M3: count (never read) the files inside a secret-store
+  // directory so the truncation note names the omission. Bounded —
+  // names/sizes only, no content is touched.
+  const countSecretDir = async (d: string, budget: { left: number }): Promise<void> => {
+    if (budget.left <= 0) return;
+    let entries;
+    try {
+      entries = await readdir(d, { withFileTypes: true });
+    } catch {
+      countSkipped(0);
+      return;
+    }
+    for (const entry of entries) {
+      if (budget.left <= 0) return;
+      budget.left -= 1;
+      const full = path.join(d, entry.name);
+      if (entry.isDirectory()) {
+        await countSecretDir(full, budget);
+      } else {
+        const size = await stat(full).then((s) => s.size).catch(() => 0);
+        countSkipped(size);
+      }
+    }
+  };
   const walk = async (d: string): Promise<void> => {
-    const entries = await readdir(d, { withFileTypes: true });
+    let entries;
+    try {
+      entries = await readdir(d, { withFileTypes: true });
+    } catch {
+      // R2-P3-S20-L3: one unreadable directory must not discard the
+      // whole collection — count it and keep the rest.
+      countSkipped(0);
+      return;
+    }
     entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     for (const entry of entries) {
-      if (SKIP_DIR_NAMES.has(entry.name)) continue;
-      const full = path.join(d, entry.name);
-      const rel = path.relative(base, full).split(path.sep).join("/");
-      if (rel === ".." || rel.startsWith("../") || path.isAbsolute(rel)) continue;
-      if (entry.isDirectory()) {
-        await walk(full);
-        continue;
+      // R2-P3-S20-L3: per-entry fault tolerance — a stat/readFile
+      // throw (permission, vanishing file, dangling link) counts as
+      // an omission instead of failing the entire collection.
+      try {
+        if (SKIP_DIR_NAMES.has(entry.name)) continue;
+        const full = path.join(d, entry.name);
+        const rel = path.relative(base, full).split(path.sep).join("/");
+        if (rel === ".." || rel.startsWith("../") || path.isAbsolute(rel)) continue;
+        if (entry.isDirectory()) {
+          // R2-P3-S20-M3: secret-store directories (.docker/config.json
+          // registry auth, .kube/config, .aws/config, .gnupg/*) —
+          // basename checks never catch the innocent names inside.
+          if (isSecretDirName(entry.name)) {
+            await countSecretDir(full, { left: 1000 });
+            continue;
+          }
+          await walk(full);
+          continue;
+        }
+        if (!entry.isFile()) {
+          // Symlinks/special files are never collected; count them
+          // (a dangling link's stat throws and lands in the catch).
+          await stat(full);
+          countSkipped(0);
+          continue;
+        }
+        const info = await stat(full);
+        // R2-P2-S20-M6 + R2-P3-S20-M3: never collect secret-shaped
+        // files (.env*, *.env, secrets.*, auth.json, credentials,
+        // *.pem/*.key, id_rsa*, .npmrc, …) — they were synthesised
+        // into the coder result and merged into the project (and
+        // model context). Counted like other omissions so the
+        // truncation note makes the exclusion visible.
+        if (
+          isSecretBasename(entry.name) ||
+          /credentials/i.test(entry.name) ||
+          /^id_(rsa|ed25519|ecdsa|dsa)/i.test(entry.name) ||
+          /\.(p12|pfx)$/i.test(entry.name)
+        ) {
+          countSkipped(info.size);
+          continue;
+        }
+        // R2-P1-S20-L1: a per-file oversize skip is an omission too — count
+        // it and set `truncated`, so the caller's SNAPSHOT TRUNCATED note
+        // covers it. The old `continue` left it invisible: a snapshot
+        // whose agent wrote one >1 MB file lost that file with no trace.
+        if (info.size > MAX_SNAPSHOT_FILE_BYTES) {
+          countSkipped(info.size);
+          continue;
+        }
+        if (totalBytes + info.size > MAX_SNAPSHOT_TOTAL_BYTES) {
+          countSkipped(info.size);
+          continue;
+        }
+        const buf = await readFile(full);
+        if (isBinary(buf)) continue;
+        totalBytes += buf.byteLength;
+        files.push({ rel, content: buf.toString("utf-8") });
+      } catch {
+        countSkipped(0);
       }
-      if (!entry.isFile()) continue;
-      const info = await stat(full);
-      // R2-P2-S20-M6: never collect secret-shaped files (.env*,
-      // credentials, *.pem/*.key, id_rsa*, .npmrc, …) — they were
-      // synthesised into the coder result and merged into the project
-      // (and model context). Counted like other omissions so the
-      // truncation note makes the exclusion visible.
-      if (
-        isSecretBasename(entry.name) ||
-        /credentials/i.test(entry.name) ||
-        /^id_(rsa|ed25519|ecdsa|dsa)/i.test(entry.name) ||
-        /\.(p12|pfx)$/i.test(entry.name)
-      ) {
-        truncated = true;
-        skippedFiles += 1;
-        skippedBytes += info.size;
-        continue;
-      }
-      // R2-P1-S20-L1: a per-file oversize skip is an omission too — count
-      // it and set `truncated`, so the caller's SNAPSHOT TRUNCATED note
-      // covers it. The old `continue` left it invisible: a snapshot
-      // whose agent wrote one >1 MB file lost that file with no trace.
-      if (info.size > MAX_SNAPSHOT_FILE_BYTES) {
-        truncated = true;
-        skippedFiles += 1;
-        skippedBytes += info.size;
-        continue;
-      }
-      if (totalBytes + info.size > MAX_SNAPSHOT_TOTAL_BYTES) {
-        truncated = true;
-        skippedFiles += 1;
-        skippedBytes += info.size;
-        continue;
-      }
-      const buf = await readFile(full);
-      if (isBinary(buf)) continue;
-      totalBytes += buf.byteLength;
-      files.push({ rel, content: buf.toString("utf-8") });
     }
   };
   await walk(dir);
@@ -398,9 +453,13 @@ export function antigravityCoderFn(deps: AntigravityCoderDeps = {}): CoderFn {
 
       // The adapter owns this dir: startTask extracts the snapshot into it
       // and the adapter removes it in `finally` after reading the files.
-      const snapshotDir = await mkdtemp(path.join(tmpdir(), "antigravity-coder-"));
+      // R2-P3-S20-L3: mkdtemp sits INSIDE the try whose finally
+      // releases the lease — it used to sit outside, so a mkdtemp
+      // failure (disk full, tmp pressure) leaked the lease to its TTL.
+      let snapshotDir: string | undefined;
       let extractedDir: string | undefined;
       try {
+        snapshotDir = await mkdtemp(path.join(tmpdir(), "antigravity-coder-"));
         // PAR-M4: the workspace agent gets its own system prompt and a
         // user prompt WITHOUT the chat coder's `--- FILE: ---` / Aider
         // output-format reminder — it writes files in its sandbox, it
@@ -453,7 +512,10 @@ export function antigravityCoderFn(deps: AntigravityCoderDeps = {}): CoderFn {
         extractedDir = result.snapshotDir;
         let collected: SnapshotCollection | undefined;
         if (result.snapshotDir) {
-          collected = await collectSnapshotFiles(result.snapshotDir, result.snapshotDir).catch(() => undefined);
+          // R2-P3-S20-L3: the walk is per-entry fault-tolerant and
+          // counts omissions; no all-or-nothing catch that silently
+          // degraded a completed build to narration text.
+          collected = await collectSnapshotFiles(result.snapshotDir, result.snapshotDir);
         }
         const files = collected?.files ?? [];
         // M1 (audit slice 20): "incomplete" throws REGARDLESS of how many
@@ -514,7 +576,9 @@ export function antigravityCoderFn(deps: AntigravityCoderDeps = {}): CoderFn {
         if (!callerOwnedKey) {
           await releaseKeyWithOwner(leased, attemptHolder).catch(() => undefined);
         }
-        await rm(snapshotDir, { recursive: true, force: true }).catch(() => undefined);
+        if (snapshotDir) {
+          await rm(snapshotDir, { recursive: true, force: true }).catch(() => undefined);
+        }
         if (extractedDir && extractedDir !== snapshotDir) {
           await rm(extractedDir, { recursive: true, force: true }).catch(() => undefined);
         }

@@ -13,7 +13,7 @@ import { getRouterApiKey, isRouterKeyVisibleTo, NO_PROVIDER_KEYS_MESSAGE, NO_PRO
 import { decideIntent, getCasualSystem, TASK_VERBS, hasUrlOrCodeSignal, isMidTaskConfirmation, detectPreferredBuildStack, type BuildStack } from "./intentGate.ts";
 import { loadPerChatMemory, buildPerChatMemoryBlock, recordChatTurn } from "./perChatMemory.ts";
 import { buildBasePrompt, loadPersona } from "./persona.ts";
-import { matchDirectCommand, resolveBrowserWork, getCachedToolResult, setCachedToolResult, applyDirectEdit } from "./directTools.ts";
+import { matchDirectCommand, resolveBrowserWork, getCachedToolResult, setCachedToolResult, applyDirectEdit, captureDirectToolFingerprint } from "./directTools.ts";
 import { buildCacheKey, buildCacheConfigScope, buildCacheContextScope, buildCacheModelKey, getBuildCacheEntry, recordBuildCacheHit, noteBuildCacheGatedOut, setBuildCacheEntry, normalizeBuildPrompt, readBuildCacheProjectState, isSafeBuildCachePreviewTarget, isCacheHitSafeForProject, BUILD_CACHE_MAX_HTML_BYTES } from "./buildCache.ts";
 import { readUserMemory, saveChatTurn, loadChat, listProjects, listChats } from "./memory.ts";
 import { ownerKeyForPairing, ownerMatches, isOwnerKey, getSessionOwner, waitForSessionOwnersHydrated } from "./sessionOwnership.ts";
@@ -10552,8 +10552,11 @@ export async function handleOrchestratedChat(
         } else {
           // R2 S01 H-1: thread the pairing — a direct tool call runs for
           // this caller, so its file tools must enforce ownership.
+          // R2-P3-S20-L4: fingerprint BEFORE the run so a file changed
+          // during it is not cached as fresh against the old result.
+          const preRunFingerprint = await captureDirectToolFingerprint(direct.tool, direct.args, sessionId);
           const result = await executeServerTool(direct.tool, direct.args, (a) => { sendEvent({ type: 'action', action: a }); }, { sessionId, pairingId: req.pairingId ?? null });
-          await setCachedToolResult(direct.tool, direct.args, result, ownerKeyForPairing(req.pairingId ?? null), sessionId);
+          await setCachedToolResult(direct.tool, direct.args, result, ownerKeyForPairing(req.pairingId ?? null), sessionId, preRunFingerprint);
           resultText = formatDirectResult(direct.tool, result);
         }
       }
