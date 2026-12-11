@@ -11505,10 +11505,13 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
             const deployed = await autoDeployWebsiteFromText(fullText, sessionId);
             if (deployed.success) {
               const previewUrl = deployed.url || "/projects/index.html";
+              // R2-P3-S10-L5: a partial multi-page deploy must not
+              // announce as full success — surface the failed pages.
+              const partialNote = deployed.partialFailure ? ` ⚠️ Partial deploy: ${deployed.partialFailure}` : '';
               const verification = await verifyBuiltSite(previewUrl, sendEvent, { sessionId, jobId: req.jobId, origin: req.origin, usageLedger, pairingId: req.pairingId ?? null });
               sendEvent({ type: "file_modified", filePath: deployed.path || 'projects/index.html', action: 'created' });
               if (verification.ok) {
-                sendEvent({ type: "action", action: `✓ Website deployed to ${previewUrl}! Live Preview ready.${verification.buildTestSkipped ? ` (build/test NOT verified: ${verification.buildTestSkipped})` : ''}` });
+                sendEvent({ type: "action", action: `✓ Website deployed to ${previewUrl}! Live Preview ready.${verification.buildTestSkipped ? ` (build/test NOT verified: ${verification.buildTestSkipped})` : ''}${partialNote}` });
                 emitActionStep(sendEvent, 'build', 'Deployed PWA preview', previewUrl, { status: 'done' });
                 sendEvent({
                   type: "preview_ready",
@@ -11519,7 +11522,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
                 });
               } else {
                 buildVerificationFailed = true;
-              sendEvent({ type: "action", action: `⚠️ Chat HTML deployed to ${previewUrl}, but verification FAILED — ${verification.brief}` });
+              sendEvent({ type: "action", action: `⚠️ Chat HTML deployed to ${previewUrl}, but verification FAILED — ${verification.brief}${partialNote}` });
               }
             }
           }
@@ -11616,10 +11619,13 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
             const deployed = await autoDeployWebsiteFromText(fullText, sessionId);
             if (deployed.success) {
               const previewUrl = deployed.url || "/projects/index.html";
+              // R2-P3-S10-L5: a partial multi-page deploy must not
+              // announce as full success — surface the failed pages.
+              const partialNote = deployed.partialFailure ? ` ⚠️ Partial deploy: ${deployed.partialFailure}` : '';
               const verification = await verifyBuiltSite(previewUrl, sendEvent, { sessionId, jobId: req.jobId, origin: req.origin, usageLedger, pairingId: req.pairingId ?? null });
               sendEvent({ type: "file_modified", filePath: deployed.path || 'projects/index.html', action: 'created' });
               if (verification.ok) {
-                sendEvent({ type: "action", action: `✓ Website deployed to ${previewUrl}! Live Preview ready.${verification.buildTestSkipped ? ` (build/test NOT verified: ${verification.buildTestSkipped})` : ''}` });
+                sendEvent({ type: "action", action: `✓ Website deployed to ${previewUrl}! Live Preview ready.${verification.buildTestSkipped ? ` (build/test NOT verified: ${verification.buildTestSkipped})` : ''}${partialNote}` });
                 emitActionStep(sendEvent, 'build', 'Deployed PWA preview', previewUrl, { status: 'done' });
                 sendEvent({
                   type: "preview_ready",
@@ -11630,7 +11636,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
                 });
               } else {
                 buildVerificationFailed = true;
-              sendEvent({ type: "action", action: `⚠️ Chat HTML deployed to ${previewUrl}, but verification FAILED — ${verification.brief}` });
+              sendEvent({ type: "action", action: `⚠️ Chat HTML deployed to ${previewUrl}, but verification FAILED — ${verification.brief}${partialNote}` });
               }
             }
           }
@@ -11950,15 +11956,17 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           const deployed = await autoDeployWebsiteFromText(fullText, sessionId);
           if (deployed.success) {
             const previewUrl = deployed.url || "/projects/index.html";
+            // R2-P3-S10-L5: surface partial multi-page failures.
+            const partialNote = deployed.partialFailure ? ` ⚠️ Partial deploy: ${deployed.partialFailure}` : '';
             const verification = await verifyBuiltSite(previewUrl, sendEvent, fbExecCtx);
             sendEvent({ type: "file_modified", filePath: deployed.path || 'projects/index.html', action: 'created' });
             if (verification.ok) {
-              sendEvent({ type: "action", action: `✓ Website deployed to ${previewUrl}! Live Preview ready.${verification.buildTestSkipped ? ` (build/test NOT verified: ${verification.buildTestSkipped})` : ''}` });
+              sendEvent({ type: "action", action: `✓ Website deployed to ${previewUrl}! Live Preview ready.${verification.buildTestSkipped ? ` (build/test NOT verified: ${verification.buildTestSkipped})` : ''}${partialNote}` });
               emitActionStep(sendEvent, 'build', 'Deployed PWA preview', previewUrl, { status: 'done' });
               sendEvent({ type: "preview_ready", url: previewUrl, html: deployed.html, sessionId: sessionId || undefined });
             } else {
               buildVerificationFailed = true;
-              sendEvent({ type: "action", action: `⚠️ Chat HTML deployed to ${previewUrl}, but verification FAILED — ${verification.brief}` });
+              sendEvent({ type: "action", action: `⚠️ Chat HTML deployed to ${previewUrl}, but verification FAILED — ${verification.brief}${partialNote}` });
             }
           }
         }

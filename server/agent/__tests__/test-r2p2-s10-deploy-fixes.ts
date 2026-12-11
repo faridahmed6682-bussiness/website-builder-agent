@@ -225,6 +225,8 @@ try {
     const job = seedJob({
       id: 'm2-midrun', stage: 'deploying', guardKey: 'legacy__alice/midrun__main',
       repo: 'alice/midrun', branch: 'main', updatedAt: originalUpdated,
+      // R2-P3-S10-L8: this job had triggered a Render deploy.
+      renderTriggered: true,
     });
     fakeDb.store.set(`nexus_users/test-uid/deployJobs/${job.id}`, { ...job });
     deploy.clearDeployJobsForTests();

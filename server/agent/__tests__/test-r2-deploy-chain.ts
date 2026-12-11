@@ -291,6 +291,9 @@ await check('M-R2-2: a Firestore doc still wins over the file (no regression)', 
 interface RecordedCall { method: string; url: string; body: unknown }
 const renderCalls: RecordedCall[] = [];
 const createdServiceNames = new Map<string, string>();
+/** R2-P3-S10-L2: real GET /services/{id} returns repo+branch and
+ * stored reuse requires that confirmation — track them at create. */
+const createdServiceRepos = new Map<string, { repo: string; branch: string }>();
 let ghLogin = 'alice';
 /** VER-M3: HTTP status the live probe (GET the service URL) answers. */
 let probeStatus = 200;
@@ -326,6 +329,11 @@ globalThis.fetch = (input: unknown, init?: RequestInit): Promise<Response> => {
       }
       const id = `srv-${name}`;
       createdServiceNames.set(name, id);
+      const repoBody = (body as Record<string, unknown> | undefined) || {};
+      createdServiceRepos.set(id, {
+        repo: typeof repoBody.repo === 'string' ? repoBody.repo : '',
+        branch: typeof repoBody.branch === 'string' ? repoBody.branch : 'main',
+      });
       return Promise.resolve(jsonResponse(201, {
         service: { id, serviceDetails: { url: `https://${name}.onrender.com` } },
         deployId: 'dep-first',
@@ -343,7 +351,8 @@ globalThis.fetch = (input: unknown, init?: RequestInit): Promise<Response> => {
     if (serviceMatch && method === 'GET') {
       const id = serviceMatch[1];
       const name = [...createdServiceNames.entries()].find(([, v]) => v === id)?.[0] ?? id;
-      return Promise.resolve(jsonResponse(200, { service: { id, serviceDetails: { url: `https://${name}.onrender.com` } } }));
+      const known = createdServiceRepos.get(id);
+      return Promise.resolve(jsonResponse(200, { service: { id, repo: known?.repo, branch: known?.branch, serviceDetails: { url: `https://${name}.onrender.com` } } }));
     }
     return Promise.resolve(jsonResponse(404, { message: 'not found (test stub)' }));
   }
