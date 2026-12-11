@@ -2891,16 +2891,48 @@ export async function runReviewerBaselineTsc(
  * Best-effort: any read failure degrades to the fresh label. */
 export async function omoWorkspaceSnapshot(sessionId: string | undefined, repoRoot: string = process.cwd()): Promise<string> {
   const fresh = 'Project: fresh session project (no files yet)\nTop-level entries: (none)';
+  // R2-P3-S03-L2: the session tree can be imported/generated, so
+  // neither the package.json size nor the name/entry strings are
+  // server-controlled. The read is capped at 64 KB (a huge
+  // package.json is never buffered whole on the 512 MB instance for
+  // a 30-entry snapshot) and every interpolated string is
+  // sanitised: control chars/newlines stripped, whitespace
+  // collapsed, length-capped — crafted names cannot bloat or steer
+  // the planner prompt with instruction-shaped lines.
+  const sanitise = (s: string, max: number): string =>
+    s.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
   try {
     const projectDir = await resolveBaselineProjectDir(sessionId, repoRoot);
     if (!projectDir) return fresh;
-    const pkgRaw = await fs.readFile(path.join(projectDir, 'package.json'), 'utf-8').catch(() => '');
-    const pkg: unknown = pkgRaw ? (JSON.parse(pkgRaw) as unknown) : null;
-    const pkgName = isRecord(pkg) && typeof pkg.name === 'string' ? pkg.name : 'session project';
+    let pkgRaw = '';
+    try {
+      const handle = await fs.open(path.join(projectDir, 'package.json'), 'r');
+      try {
+        const buf = Buffer.alloc(64 * 1024);
+        const { bytesRead } = await handle.read(buf, 0, buf.length, 0);
+        pkgRaw = buf.subarray(0, bytesRead).toString('utf-8');
+      } finally {
+        await handle.close();
+      }
+    } catch { pkgRaw = ''; }
+    let pkgName = 'session project';
+    if (pkgRaw) {
+      try {
+        const pkg: unknown = JSON.parse(pkgRaw) as unknown;
+        if (isRecord(pkg) && typeof pkg.name === 'string') pkgName = pkg.name;
+      } catch {
+        // Truncated by the cap (or malformed): recover just the name
+        // field from the capped prefix instead of losing it.
+        const m = /"name"\s*:\s*"([^"]{1,200})"/.exec(pkgRaw);
+        if (m) pkgName = m[1];
+      }
+    }
+    pkgName = sanitise(pkgName, 100) || 'session project';
     const topEntries = await fs.readdir(projectDir, { withFileTypes: true });
     const topList = topEntries
       .filter(e => !['node_modules', '.git', 'dist'].includes(e.name))
-      .map(e => (e.isDirectory() ? `${e.name}/` : e.name))
+      .map(e => sanitise(e.isDirectory() ? `${e.name}/` : e.name, 80))
+      .filter((name) => name.length > 0)
       .slice(0, 30)
       .join(', ');
     if (!topList) return fresh;
@@ -2916,9 +2948,36 @@ export async function runOmoCoordinate(
   subAgents: string[] = ['Architect', 'Executor', 'Reviewer'],
   execCtx?: ToolExecutionContext
 ) {
+  // S03 F5 guards, defined before the snapshot so the snapshot read
+  // sits inside them (R2-P3-S03-L2): a slow filesystem read used to
+  // run outside the planner's cancellation/deadline handling.
+  const plannerCancelled = (): boolean => execCtx?.isCancelled?.() === true;
+  const turnRemainingMs = (): number => (execCtx?.turnDeadlineMs ? execCtx.turnDeadlineMs - Date.now() : Number.POSITIVE_INFINITY);
   // Gather real workspace context for sub-agents — the SESSION
   // project's snapshot (R2-P2-S03-M4), never the server repo's.
-  const workspaceSnapshot = await omoWorkspaceSnapshot(execCtx?.sessionId);
+  // Skipped outright when already cancelled/past the deadline (the
+  // planner call below then throws its skip error), and raced
+  // against the remaining turn budget so a hung read cannot eat it.
+  let workspaceSnapshot = 'Project: fresh session project (no files yet)\nTop-level entries: (none)';
+  if (!plannerCancelled() && turnRemainingMs() > 0) {
+    const remaining = turnRemainingMs();
+    if (Number.isFinite(remaining)) {
+      let snapshotTimer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        workspaceSnapshot = await Promise.race([
+          omoWorkspaceSnapshot(execCtx?.sessionId),
+          new Promise<string>((resolve) => {
+            snapshotTimer = setTimeout(() => { resolve(workspaceSnapshot); }, Math.max(remaining, 1));
+            snapshotTimer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (snapshotTimer) clearTimeout(snapshotTimer);
+      }
+    } else {
+      workspaceSnapshot = await omoWorkspaceSnapshot(execCtx?.sessionId);
+    }
+  }
 
   // ONE planner sub-call on the cheap chain (cheapChain() — live-verified
   // cheap seeds + auto:fast floor, never Hydrogen, never a hardcoded model
@@ -2937,8 +2996,6 @@ export async function runOmoCoordinate(
   // and abort it mid-flight when isCancelled() trips (polled — execCtx
   // carries a check, not a signal). A skip/abort leaves planText null,
   // so the planner_failed path below reports it honestly.
-  const plannerCancelled = (): boolean => execCtx?.isCancelled?.() === true;
-  const turnRemainingMs = (): number => (execCtx?.turnDeadlineMs ? execCtx.turnDeadlineMs - Date.now() : Number.POSITIVE_INFINITY);
   const plannerAbort = new AbortController();
   const plannerCancelTimer = setInterval(() => { if (plannerCancelled()) plannerAbort.abort(); }, 250);
   try {
@@ -2951,9 +3008,9 @@ export async function runOmoCoordinate(
       chain: cheapChain(),
       maxTokens: OMO_PLAN_MAX_TOKENS,
       // R2-P2-S03-L4: planning effort reaches the real planner call
-      // (it used to reach only the dead invoker). The external path
-      // retries once without it on a 400; the embedded router maps
-      // xhigh -> high.
+      // (it used to reach only the dead invoker). Both paths retry
+      // once without it on an effort-naming 400 (embedded:
+      // R2-P3-S03-L6); the embedded router maps xhigh -> high.
       reasoningEffort: pickPlanningEffort(task),
       timeoutMs: Math.min(OMO_PLAN_TIMEOUT_MS, Math.max(turnRemainingMs(), 1)),
       // R2-P2-S03-L1: the turn deadline caps the WHOLE chain on both
