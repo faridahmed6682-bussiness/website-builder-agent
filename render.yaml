@@ -112,6 +112,12 @@ services:
       # pasted once in the UI (Connect Firebase) — never an env var here.
       - key: FIREBASE_CONFIG_ENCRYPTION_KEY
         sync: false
+      # Rotation-only (R2-P3-S30-L2): when rotating the key above, set
+      # this to the OLD value so a config encrypted under it stays
+      # readable; it is re-encrypted under the new key on first read,
+      # after which this can be removed. Leave unset otherwise.
+      - key: FIREBASE_CONFIG_ENCRYPTION_KEY_PREVIOUS
+        sync: false
       - key: FIREBASE_TOKEN
         sync: false
       # Google APIs (Gmail/Calendar/Drive/Docs) via OAuth refresh token.

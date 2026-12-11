@@ -98,6 +98,11 @@ try {
     assert.ok(devDeps.vite, 'vite devDependency present');
     assert.ok(devDeps['@vitejs/plugin-react'], '@vitejs/plugin-react devDependency present');
     assert.ok(devDeps.typescript, 'typescript devDependency present');
+    // R2-P3-S30-M1: react/react-dom ship no TS declarations, so the
+    // scaffold's own `tsc --noEmit` build fails standalone (outside this
+    // repo's node_modules) without the React type packages.
+    assert.match(devDeps['@types/react'] ?? '', /^\^19\./, '@types/react devDependency present at react-19 major');
+    assert.match(devDeps['@types/react-dom'] ?? '', /^\^19\./, '@types/react-dom devDependency present at react-19 major');
     const scripts = pkg.scripts as Record<string, string>;
     assert.ok(scripts.build, 'build script present');
     assert.ok(scripts.dev, 'dev script present');

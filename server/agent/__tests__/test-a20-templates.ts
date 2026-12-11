@@ -88,6 +88,14 @@ assert.ok(!soon.html.includes('var target=new Date'), 'L2 (R1): no hardcoded lau
 const news = template('news');
 assert.ok(!news.html.includes('পুরো লেখা পড়ুন'), 'L3 (R1): news has no circular read-full-article link');
 assert.ok(!news.html.includes('পড়ুন →'), 'L3 (R1): news has no read links to nowhere');
+// R2-P3-S30-L1: the gallery picker description must disclose, BEFORE the
+// template is applied, that its photos load from Unsplash over the internet.
+{
+  const gallery = (STATIC_TEMPLATES as Array<{ id: string; description: string }>).find((x) => x.id === 'gallery');
+  assert.ok(gallery, 'gallery template exists');
+  assert.ok(gallery.description.includes('Unsplash'), 'gallery picker description names the Unsplash photo source');
+  assert.ok(gallery.description.includes('ইন্টারনেট'), 'gallery picker description discloses the internet dependency');
+}
 assert.ok(!news.html.includes('পড়তে সময় লাগবে'), 'L3 (R1): news has no invented reading times');
 const linkInBio = template('link-in-bio');
 assert.ok(!linkInBio.html.includes('facebook.com/mehedihasan'), 'L74: no unverified handle');

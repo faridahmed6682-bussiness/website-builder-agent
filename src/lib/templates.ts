@@ -798,7 +798,7 @@ function rsvpNow(e){e.preventDefault();var b={name:document.getElementById('rsvp
     title: 'ছবির গ্যালারি',
     kind: 'Gallery',
     badge: 'টেমপ্লেট • ফ্রি',
-    description: 'মাল্টি-পেজ গ্যালারি: ক্যাটাগরি ফিল্টার, কীবোর্ড-চালিত লাইটবক্স, আলো/অন্ধকার থিম — ছবি lazy-load হয়।',
+    description: 'মাল্টি-পেজ গ্যালারি: ক্যাটাগরি ফিল্টার, কীবোর্ড-চালিত লাইটবক্স, আলো/অন্ধকার থিম — ছবি lazy-load হয়। ছবিগুলো Unsplash থেকে আসে, তাই ছবি দেখতে ইন্টারনেট লাগবে।',
     icon: Image,
     color: 'from-sky-500/20 to-indigo-500/20 border-sky-500/30 text-sky-300',
     html: GALLERY_INDEX_HTML,
