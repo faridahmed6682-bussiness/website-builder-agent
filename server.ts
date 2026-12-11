@@ -940,6 +940,41 @@ export async function startServer() {
     entry.count += 1;
     return entry.count <= PAIR_THROTTLE_MAX;
   }
+  // R2P2-S22-L3: every per-pairing throttle below checks BOTH the
+  // pairing bucket and the ip bucket, refusing when either is spent.
+  // Keying on pairing-first (the old shape) let a caller reset every
+  // budget by obtaining a fresh pairing id from the same IP. Peek
+  // first, then increment both, so a refused request consumes neither
+  // bucket. A cookie-less caller has only the ip bucket.
+  function dualThrottleCheck(
+    map: Map<string, { windowStart: number; count: number }>,
+    max: number,
+    windowMs: number,
+    req: Request,
+  ): { allowed: boolean; retryAfterSeconds: number } {
+    const pairingId = resolvePairingId(req);
+    const keys = pairingId ? [`pair:${pairingId}`, `ip:${req.ip || 'unknown'}`] : [`ip:${req.ip || 'unknown'}`];
+    const now = Date.now();
+    if (map.size > 1000) {
+      for (const [k, v] of map) {
+        if (now - v.windowStart > windowMs) map.delete(k);
+      }
+    }
+    let retryAfterSeconds = 0;
+    for (const key of keys) {
+      const entry = map.get(key);
+      if (entry && now - entry.windowStart <= windowMs && entry.count >= max) {
+        retryAfterSeconds = Math.max(retryAfterSeconds, Math.ceil((entry.windowStart + windowMs - now) / 1000));
+      }
+    }
+    if (retryAfterSeconds > 0) return { allowed: false, retryAfterSeconds };
+    for (const key of keys) {
+      const entry = map.get(key);
+      if (!entry || now - entry.windowStart > windowMs) map.set(key, { windowStart: now, count: 1 });
+      else entry.count += 1;
+    }
+    return { allowed: true, retryAfterSeconds: 0 };
+  }
   app.post('/api/auth/pair', toAsyncHandler(async (req, res) => {
     if (!pairAttemptAllowed(req)) {
       return res.status(429).json({ success: false, error: 'Too many pairing attempts — please wait a few minutes and try again.' });
@@ -2394,10 +2429,13 @@ export async function startServer() {
     // the error, and the client retries with backoff. The close listener
     // goes on first so a client that leaves during the wait is noticed.
     const streamState = { closed: false };
-    // A20 L46: release the SSE slot when the client leaves — including
-    // while the worker is still waking (idempotent; the later close
-    // handler releases it again harmlessly).
-    res.on('close', () => { streamState.closed = true; releaseLiveStreamSlot(streamOwner, sessionId, 'sse'); });
+    // R2P2-S22-L4: only the request that actually acquired the slot
+    // may release it. The old close handler released unconditionally,
+    // so a duplicate stream closing during the wake wait (or refused
+    // 429 below) freed the FIRST stream's slot and the one-stream cap
+    // was bypassable by opening and closing a duplicate.
+    let slotAcquired = false;
+    res.on('close', () => { streamState.closed = true; if (slotAcquired) releaseLiveStreamSlot(streamOwner, sessionId, 'sse'); });
     await waitForWorkerReady(60000);
     // Client left while the worker was waking: don't start a stream on
     // a dead response.
@@ -2410,6 +2448,14 @@ export async function startServer() {
     // load on the shared worker pool. Released on stream close.
     if (!acquireLiveStreamSlot(streamOwner, sessionId, 'sse')) {
       res.status(429).json({ success: false, error: 'This live tab already has a stream open in another window.' });
+      return;
+    }
+    slotAcquired = true;
+    // Client left in the same tick the slot was taken: hand it back
+    // instead of holding it for a dead response.
+    if (res.destroyed || streamState.closed) {
+      if (slotAcquired) releaseLiveStreamSlot(streamOwner, sessionId, 'sse');
+      slotAcquired = false;
       return;
     }
     res.setHeader('Content-Type', 'text/event-stream');
@@ -2460,7 +2506,7 @@ export async function startServer() {
     };
     const timer = setInterval(() => { void sendFrame(); }, 600);
     timer.unref();
-    res.on('close', () => { state.closed = true; clearInterval(timer); releaseLiveStreamSlot(streamOwner, sessionId, 'sse'); });
+    res.on('close', () => { state.closed = true; clearInterval(timer); if (slotAcquired) releaseLiveStreamSlot(streamOwner, sessionId, 'sse'); });
     res.on('error', () => { /* client gone — 'close' handles teardown */ });
     await sendFrame();
   }));
@@ -2973,21 +3019,8 @@ export async function startServer() {
   const TEST_KEY_THROTTLE_MAX = 10;
   const TEST_KEY_THROTTLE_WINDOW_MS = 60_000;
   function testKeyThrottleCheck(req: Request): { allowed: boolean; retryAfterSeconds: number } {
-    const key = resolvePairingId(req) || req.ip || 'unknown';
-    const now = Date.now();
-    if (testKeyThrottle.size > 1000) {
-      for (const [k, v] of testKeyThrottle) {
-        if (now - v.windowStart > TEST_KEY_THROTTLE_WINDOW_MS) testKeyThrottle.delete(k);
-      }
-    }
-    const entry = testKeyThrottle.get(key);
-    if (!entry || now - entry.windowStart > TEST_KEY_THROTTLE_WINDOW_MS) {
-      testKeyThrottle.set(key, { windowStart: now, count: 1 });
-      return { allowed: true, retryAfterSeconds: 0 };
-    }
-    entry.count += 1;
-    if (entry.count <= TEST_KEY_THROTTLE_MAX) return { allowed: true, retryAfterSeconds: 0 };
-    return { allowed: false, retryAfterSeconds: Math.ceil((entry.windowStart + TEST_KEY_THROTTLE_WINDOW_MS - now) / 1000) };
+    // R2P2-S22-L3: pairing AND ip buckets (see dualThrottleCheck).
+    return dualThrottleCheck(testKeyThrottle, TEST_KEY_THROTTLE_MAX, TEST_KEY_THROTTLE_WINDOW_MS, req);
   }
   app.post('/api/secrets/test-key', toAsyncHandler(async (req, res) => {
     try {
@@ -3831,7 +3864,7 @@ export async function startServer() {
   // the old `find . -name "${pattern}"` executed $(...) / backticks in the
   // pattern. The pattern is one argv to -name, so shell metacharacters are
   // inert. A pattern starting with '-' is still just -name's argument.
-  app.post('/api/tools/glob', toAsyncHandler(async (req, res) => {
+  app.post('/api/tools/glob', execThrottleGuard, toAsyncHandler(async (req, res) => {
     // L2 (audit follow-up, 2026-12-05): find on a missing projects/
     // exits 1 — the catch below must know this was an explorer call
     // to answer { files: [] } instead of a 500.
@@ -3888,7 +3921,11 @@ export async function startServer() {
   // double quotes were escaped), so $(...) / backticks executed. `--`
   // ends option parsing so a searchPath starting with '-' cannot become
   // a grep flag; output is capped to 100 lines in JS instead of `| head`.
-  app.post('/api/tools/grep', toAsyncHandler(async (req, res) => {
+  // R2P2-S22-L1: the pattern itself sits in option position, so it is
+  // passed as `-e pattern` — a pattern like `-v` or `--file=<path>`
+  // used to be parsed as a grep flag, not searched literally.
+  // R2P2-S22-L2: glob/grep/git-status/git-diff run in the exec bucket.
+  app.post('/api/tools/grep', execThrottleGuard, toAsyncHandler(async (req, res) => {
     try {
       const body = bodyRecord(req);
       const pattern = strVal(body.pattern);
@@ -3914,7 +3951,7 @@ export async function startServer() {
       try {
         const { stdout } = await execFilePromise(
           'grep',
-          ['-rnE', pattern, '--exclude-dir=node_modules', '--exclude-dir=.git', '--exclude-dir=dist', '--exclude-dir=data', '--', searchRoot],
+          ['-rnE', '-e', pattern, '--exclude-dir=node_modules', '--exclude-dir=.git', '--exclude-dir=dist', '--exclude-dir=data', '--', searchRoot],
           { cwd: process.cwd(), maxBuffer: 10 * 1024 * 1024, timeout: 30_000 }
         );
         // S22-L5: filter FIRST, then cap — the old code sliced the first
@@ -3975,20 +4012,8 @@ export async function startServer() {
   const FETCH_THROTTLE_MAX = 20;
   const FETCH_THROTTLE_WINDOW_MS = 60_000;
   function fetchRouteAllowed(req: Request): boolean {
-    const key = resolvePairingId(req) || req.ip || 'unknown';
-    const now = Date.now();
-    if (fetchThrottle.size > 1000) {
-      for (const [k, v] of fetchThrottle) {
-        if (now - v.windowStart > FETCH_THROTTLE_WINDOW_MS) fetchThrottle.delete(k);
-      }
-    }
-    const entry = fetchThrottle.get(key);
-    if (!entry || now - entry.windowStart > FETCH_THROTTLE_WINDOW_MS) {
-      fetchThrottle.set(key, { windowStart: now, count: 1 });
-      return true;
-    }
-    entry.count += 1;
-    return entry.count <= FETCH_THROTTLE_MAX;
+    // R2P2-S22-L3: pairing AND ip buckets (see dualThrottleCheck).
+    return dualThrottleCheck(fetchThrottle, FETCH_THROTTLE_MAX, FETCH_THROTTLE_WINDOW_MS, req).allowed;
   }
 
   // Web Fetch
@@ -4036,20 +4061,8 @@ export async function startServer() {
   const SEARCH_THROTTLE_MAX = 20;
   const SEARCH_THROTTLE_WINDOW_MS = 60_000;
   function searchRouteAllowed(req: Request): boolean {
-    const key = resolvePairingId(req) || req.ip || 'unknown';
-    const now = Date.now();
-    if (searchThrottle.size > 1000) {
-      for (const [k, v] of searchThrottle) {
-        if (now - v.windowStart > SEARCH_THROTTLE_WINDOW_MS) searchThrottle.delete(k);
-      }
-    }
-    const entry = searchThrottle.get(key);
-    if (!entry || now - entry.windowStart > SEARCH_THROTTLE_WINDOW_MS) {
-      searchThrottle.set(key, { windowStart: now, count: 1 });
-      return true;
-    }
-    entry.count += 1;
-    return entry.count <= SEARCH_THROTTLE_MAX;
+    // R2P2-S22-L3: pairing AND ip buckets (see dualThrottleCheck).
+    return dualThrottleCheck(searchThrottle, SEARCH_THROTTLE_MAX, SEARCH_THROTTLE_WINDOW_MS, req).allowed;
   }
   // ERR-L7: the same lightweight per-pairing throttle for the heavy
   // exec routes (bash / tsc / npm install / npm audit / claw / OmO /
@@ -4061,20 +4074,8 @@ export async function startServer() {
   const EXEC_THROTTLE_MAX = 10;
   const EXEC_THROTTLE_WINDOW_MS = 60_000;
   function execRouteAllowed(req: Request): boolean {
-    const key = resolvePairingId(req) || req.ip || 'unknown';
-    const now = Date.now();
-    if (execThrottle.size > 1000) {
-      for (const [k, v] of execThrottle) {
-        if (now - v.windowStart > EXEC_THROTTLE_WINDOW_MS) execThrottle.delete(k);
-      }
-    }
-    const entry = execThrottle.get(key);
-    if (!entry || now - entry.windowStart > EXEC_THROTTLE_WINDOW_MS) {
-      execThrottle.set(key, { windowStart: now, count: 1 });
-      return true;
-    }
-    entry.count += 1;
-    return entry.count <= EXEC_THROTTLE_MAX;
+    // R2P2-S22-L3: pairing AND ip buckets (see dualThrottleCheck).
+    return dualThrottleCheck(execThrottle, EXEC_THROTTLE_MAX, EXEC_THROTTLE_WINDOW_MS, req).allowed;
   }
   function execThrottleGuard(req: Request, res: Response, next: NextFunction): void {
     if (!execRouteAllowed(req)) {
@@ -4137,7 +4138,13 @@ export async function startServer() {
   // pairings' session projects. The list is now filtered through the
   // same ownership rule as file-read (foreign session projects + secret
   // files never appear), and only the caller's readable files are read.
-  app.post('/api/tools/analyze-project', toAsyncHandler(async (req, res) => {
+  // R2P2-S22-M3: exec-throttled (whole-workspace walk per call), and
+  // every candidate is judged by its CANONICAL path — the old walk
+  // filtered the lexical name then readFile followed symlinks, so a
+  // symlink inside the caller's project pointing at a secret or a
+  // foreign project returned its target's contents; reads were also
+  // uncapped and the walk unbounded.
+  app.post('/api/tools/analyze-project', execThrottleGuard, toAsyncHandler(async (req, res) => {
     try {
       const analysisBody = bodyRecord(req);
       const analysisType = analysisBody.type;
@@ -4160,25 +4167,57 @@ export async function startServer() {
         } catch {
           return res.json({ files: [], analysisType });
         }
+        // A symlinked session dir must still land inside projects/.
+        analyzeRoot = canonicalizePath(analyzeRoot);
+        if (!isPathInside(canonicalizePath(projectsRoot), analyzeRoot)) {
+          return res.status(400).json({ error: 'Invalid project id.' });
+        }
       }
-      const getFilesRecursively = async (dir: string): Promise<string[]> => {
-        const entries = await fs.readdir(dir, { withFileTypes: true });
-        const files = await Promise.all(entries.map(async (entry) => {
+      // Bounded walk: at most ANALYZE_WALK_MAX_ENTRIES entries visited,
+      // symlink entries dropped outright (never followed, like the
+      // download routes), data/ never walked.
+      const ANALYZE_WALK_MAX_ENTRIES = 5000;
+      let walkBudget = ANALYZE_WALK_MAX_ENTRIES;
+      const collected: string[] = [];
+      const walk = async (dir: string): Promise<void> => {
+        if (walkBudget <= 0) return;
+        let entries: import('fs').Dirent[];
+        try {
+          entries = await fs.readdir(dir, { withFileTypes: true });
+        } catch {
+          return;
+        }
+        for (const entry of entries) {
+          if (walkBudget <= 0) return;
+          walkBudget -= 1;
+          if (entry.isSymbolicLink()) continue;
+          if (entry.name === 'node_modules' || entry.name === 'dist' || entry.name === '.git') continue;
+          if (entry.name === 'data' && dir === process.cwd()) continue;
           const resPath = path.resolve(dir, entry.name);
-          if (entry.name === 'node_modules' || entry.name === 'dist' || entry.name === '.git') return [];
-          return entry.isDirectory() ? getFilesRecursively(resPath) : [resPath];
-        }));
-        return files.flat();
+          if (entry.isDirectory()) await walk(resPath);
+          else if (entry.isFile()) collected.push(resPath);
+        }
       };
-      const allFiles = await getFilesRecursively(analyzeRoot);
-      const relevantFiles = allFiles
-        .map((f) => path.relative(process.cwd(), f))
-        .filter((rel) => (rel.endsWith('.html') || rel.endsWith('.tsx') || rel.endsWith('.ts') || rel.endsWith('.css'))
-          && !isForbiddenToolFile(rel)
-          && isToolPathReadableByOwner(rel, owner));
-      const fileContents = await Promise.all(relevantFiles.slice(0, 10).map(async (rel) => ({
-        path: rel,
-        content: await fs.readFile(path.resolve(process.cwd(), rel), 'utf-8')
+      await walk(analyzeRoot);
+      const relevantFiles: Array<{ rel: string; abs: string }> = [];
+      for (const abs of collected) {
+        if (relevantFiles.length >= 10) break;
+        if (!(abs.endsWith('.html') || abs.endsWith('.tsx') || abs.endsWith('.ts') || abs.endsWith('.css'))) continue;
+        const canonicalAbs = canonicalizePath(abs);
+        if (!isPathInside(process.cwd(), canonicalAbs)) continue;
+        const canonicalRel = path.relative(process.cwd(), canonicalAbs).replace(/\\/g, '/');
+        if (isForbiddenToolFile(canonicalRel) || !isToolPathReadableByOwner(canonicalRel, owner)) continue;
+        try {
+          const st = await fs.stat(canonicalAbs);
+          if (!st.isFile() || st.size > TOOL_FILE_READ_MAX_BYTES) continue;
+        } catch {
+          continue;
+        }
+        relevantFiles.push({ rel: path.relative(process.cwd(), abs).replace(/\\/g, '/'), abs: canonicalAbs });
+      }
+      const fileContents = await Promise.all(relevantFiles.map(async (f) => ({
+        path: f.rel,
+        content: await fs.readFile(f.abs, 'utf-8')
       })));
       res.json({ files: fileContents, analysisType });
     } catch (error: unknown) {
@@ -4238,6 +4277,13 @@ export async function startServer() {
       }
       const token = strVal(bodyRecord(req).token);
       if (!token) return res.status(400).json({ error: 'Token is required' });
+      // R2P2-S22-M4: same oracle class as test-key — shared 10/min
+      // bucket, checked after the owner gate so non-owners get 403.
+      const verifyThrottle = testKeyThrottleCheck(req);
+      if (!verifyThrottle.allowed) {
+        res.setHeader('Retry-After', String(verifyThrottle.retryAfterSeconds));
+        return res.status(429).json({ error: 'Too many token checks — please wait a minute and try again.' });
+      }
       const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
       const { data: user } = await octokit.rest.users.getAuthenticated();
       res.json({
@@ -4712,6 +4758,16 @@ service cloud.firestore {
     try {
       const token = strVal(bodyRecord(req).token).trim();
       if (!token) return res.status(400).json({ error: 'Token is required.' });
+      // R2P2-S22-M4: connect-pat live-validates the token and reports
+      // whose login it is — the same validity oracle the owner-gated
+      // verify-token route guards, but this route must stay open to
+      // every pairing (it is their own token slot), so it joins the
+      // shared key-test 10/min bucket instead of an owner gate.
+      const patThrottle = testKeyThrottleCheck(req);
+      if (!patThrottle.allowed) {
+        res.setHeader('Retry-After', String(patThrottle.retryAfterSeconds));
+        return res.status(429).json({ error: 'Too many token checks — please wait a minute and try again.' });
+      }
       const meta = await storeGitHubToken(token, 'pat', resolvePairingId(req));
       res.json({ success: true, login: meta.login, ...(meta.warning ? { warning: meta.warning } : {}) });
     } catch (err: unknown) {
@@ -5043,6 +5099,14 @@ service cloud.firestore {
     }
   }));
 
+  // R2P2-S22-L2: deploy (real repo-create/push/Render work; the
+  // in-flight guard is per-repo only) and backup (full zip stream per
+  // hit) each get a small dedicated 5/min bucket.
+  const deployThrottle = new Map<string, { windowStart: number; count: number }>();
+  const backupThrottle = new Map<string, { windowStart: number; count: number }>();
+  const HEAVY_ROUTE_THROTTLE_MAX = 5;
+  const HEAVY_ROUTE_THROTTLE_WINDOW_MS = 60_000;
+
   // ---- One-click deploy ---------------------------------------------------
   app.get('/api/deploy/status', toAsyncHandler(async (req, res) => {
     const repo = queryStr(req.query.repo) || undefined;
@@ -5066,6 +5130,10 @@ service cloud.firestore {
       // S18-H6: a pairing deploys only its own session's project.
       if (sessionId && !ensureSessionAccess(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
         return res.status(403).json({ error: 'This project belongs to another browser.' });
+      }
+      // R2P2-S22-L2: throttled after validation/gates (see bucket note).
+      if (!dualThrottleCheck(deployThrottle, HEAVY_ROUTE_THROTTLE_MAX, HEAVY_ROUTE_THROTTLE_WINDOW_MS, req).allowed) {
+        return res.status(429).json({ error: 'Too many deploys — please wait a minute and try again.' });
       }
       const job = await startDeploy({ sessionId, repo, branch, isPrivate, commitMessage, pairingId: resolvePairingId(req) });
       res.status(202).json({ jobId: job.id, stage: job.stage });
@@ -5439,6 +5507,10 @@ service cloud.firestore {
     }
   }));
   app.get('/api/backup', toAsyncHandler(async (req, res) => {
+    // R2P2-S22-L2: 5/min — each hit streams a full zip (see bucket note).
+    if (!dualThrottleCheck(backupThrottle, HEAVY_ROUTE_THROTTLE_MAX, HEAVY_ROUTE_THROTTLE_WINDOW_MS, req).allowed) {
+      return res.status(429).json({ error: 'Too many backups — please wait a minute and try again.' });
+    }
     // S18-H5: a backup contains only the caller's own chats/projects —
     // and no key material at all (streamBackup drops it).
     // R3 MEMORY M1: streamed — the old code buffered the whole archive
@@ -5471,20 +5543,8 @@ service cloud.firestore {
   const JOB_CREATE_THROTTLE_MAX = 10;
   const JOB_CREATE_THROTTLE_WINDOW_MS = 60_000;
   function jobCreateAllowed(req: Request): boolean {
-    const key = resolvePairingId(req) || req.ip || 'unknown';
-    const now = Date.now();
-    if (jobCreateThrottle.size > 1000) {
-      for (const [k, v] of jobCreateThrottle) {
-        if (now - v.windowStart > JOB_CREATE_THROTTLE_WINDOW_MS) jobCreateThrottle.delete(k);
-      }
-    }
-    const entry = jobCreateThrottle.get(key);
-    if (!entry || now - entry.windowStart > JOB_CREATE_THROTTLE_WINDOW_MS) {
-      jobCreateThrottle.set(key, { windowStart: now, count: 1 });
-      return true;
-    }
-    entry.count += 1;
-    return entry.count <= JOB_CREATE_THROTTLE_MAX;
+    // R2P2-S22-L3: pairing AND ip buckets (see dualThrottleCheck).
+    return dualThrottleCheck(jobCreateThrottle, JOB_CREATE_THROTTLE_MAX, JOB_CREATE_THROTTLE_WINDOW_MS, req).allowed;
   }
   app.post('/api/jobs', toAsyncHandler(async (req, res) => {
     const body = bodyRecord(req);
@@ -5657,7 +5717,22 @@ service cloud.firestore {
   // without it, N keys × 60 s per-attempt timeouts stack to minutes of
   // a stuck "transcribing" spinner.
   const TRANSCRIBE_OVERALL_TIMEOUT_MS = 30_000;
-  app.post('/api/voice/transcribe', express.raw({ type: 'audio/*', limit: '10mb' }), toAsyncHandler(async (req, res) => {
+  // R2P2-S22-M2: transcribe/speak each spend a live provider call
+  // (shared env keys tried first on transcribe) and had no throttle —
+  // a loop burned Groq/Gemini daily quota and held connections up to
+  // 30 s each. One shared 20/min bucket (like search/fetch), checked
+  // before the raw-body parse on transcribe and before key loading.
+  const voiceThrottle = new Map<string, { windowStart: number; count: number }>();
+  const VOICE_THROTTLE_MAX = 20;
+  const VOICE_THROTTLE_WINDOW_MS = 60_000;
+  function voiceThrottleGuard(req: Request, res: Response, next: NextFunction): void {
+    if (!dualThrottleCheck(voiceThrottle, VOICE_THROTTLE_MAX, VOICE_THROTTLE_WINDOW_MS, req).allowed) {
+      res.status(429).json({ error: 'Too many voice requests — please wait a minute and try again.' });
+      return;
+    }
+    next();
+  }
+  app.post('/api/voice/transcribe', voiceThrottleGuard, express.raw({ type: 'audio/*', limit: '10mb' }), toAsyncHandler(async (req, res) => {
     try {
       // R-MED-3: iterate the WHOLE Groq key list — env lists plus the
       // secrets-pool Groq keys — retrying Whisper on 429/5xx. The old code
@@ -5766,7 +5841,7 @@ service cloud.firestore {
   // Keys stay server-side (modelChain pool + keyState failover, see
   // server/agent/voiceTts.ts); public since the server lock was removed
   // 2026-12-05, like /api/voice/transcribe.
-  app.post('/api/voice/speak', (req, res) => {
+  app.post('/api/voice/speak', voiceThrottleGuard, (req, res) => {
     // S18-M3 (R1): a voice turn records into the named conversation —
     // a pairing may only record into its own conversations, never
     // another pairing's chat (and never the shared legacy 'default').
@@ -6082,7 +6157,7 @@ service cloud.firestore {
   });
 
   // Git Status
-  app.post('/api/tools/git-status', toAsyncHandler(async (req, res) => {
+  app.post('/api/tools/git-status', execThrottleGuard, toAsyncHandler(async (req, res) => {
     try {
       const { stdout: branch } = await execPromise('git branch --show-current || echo "main"', { cwd: process.cwd(), timeout: 60_000 });
       const { stdout: status } = await execPromise('git status -s || echo ""', { cwd: process.cwd(), timeout: 60_000 });
@@ -6157,7 +6232,7 @@ service cloud.firestore {
   }));
 
   // Git Diff
-  app.post('/api/tools/git-diff', toAsyncHandler(async (req, res) => {
+  app.post('/api/tools/git-diff', execThrottleGuard, toAsyncHandler(async (req, res) => {
     try {
       const { stdout } = await execPromise('git diff || echo ""', { cwd: process.cwd(), timeout: 60_000 });
       // R3 S01 M-1: git diff is repo-wide — drop file sections that belong
@@ -6377,6 +6452,16 @@ service cloud.firestore {
   // Send Webhook Notification
   app.post('/api/tools/send-webhook', toAsyncHandler(async (req, res) => {
     try {
+      // R2P2-S22-M1: the fourth outbound-fetch route the R2P1 M2 fix
+      // missed — arbitrary-body POSTs to allowlisted hosts are
+      // owner-only (like send-http-request), gate before the shared
+      // 20/min fetch throttle so a non-owner hammer gets 403.
+      if (!isOwnerRequest(req)) {
+        return res.status(403).json({ error: 'Sending webhooks belongs to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
+      }
+      if (!fetchRouteAllowed(req)) {
+        return res.status(429).json({ error: 'Too many fetch requests — please wait a minute and try again.' });
+      }
       const reqBody = bodyRecord(req);
       const webhookUrl = strVal(reqBody.webhookUrl);
       const message = strVal(reqBody.message);
@@ -6567,14 +6652,20 @@ service cloud.firestore {
       if (sessionId && !ensureSessionAccess(sessionId, owner)) {
         return res.status(403).json({ error: 'Access denied — this project belongs to another browser.' });
       }
+      let judgedTarget = target;
       if (target) {
-        const abs = path.resolve(process.cwd(), target);
-        const rel = path.relative(process.cwd(), abs);
+        // R2P2-S22-M3: judge the CANONICAL path — a symlink inside the
+        // caller's project pointing at data/ or a foreign project used
+        // to pass on its lexical name, and the preview then read the
+        // target. The canonical relative path is what gets analysed.
+        const abs = canonicalizePath(path.resolve(process.cwd(), target));
+        const rel = path.relative(process.cwd(), abs).replace(/\\/g, '/');
         if (!isPathInside(process.cwd(), abs) || isForbiddenToolFile(rel) || !isToolPathReadableByOwner(rel, owner)) {
           return res.status(403).json({ error: 'Access denied — this file belongs to another browser.' });
         }
+        judgedTarget = rel;
       }
-      const result = await runDebugErrorAnalysis(errorMessage || errorLog, target, owner, { sessionId });
+      const result = await runDebugErrorAnalysis(errorMessage || errorLog, judgedTarget, owner, { sessionId });
       res.json(result);
     } catch (error: unknown) {
       res.status(500).json({ error: errMsg(error) });
@@ -6686,6 +6777,13 @@ service cloud.firestore {
   // ClawHip: Event & Notification Router (GET+POST; was app.all — A20-H1)
   const clawHipHandler = (req: Request, res: Response): void => {
     try {
+      // R2P2-S22-L7: the event buffer is process-global with no
+      // pairing scoping — any pairing could list, emit into, and
+      // clear every event. Owner-only, like claw-doctor/omo/lazycodex.
+      if (!isOwnerRequest(req)) {
+        res.status(403).json({ error: 'The ClawHip event router belongs to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
+        return;
+      }
       const postBody = req.method === 'POST' ? bodyRecord(req) : null;
       const action = postBody ? (strVal(postBody.action, 'list') || 'list') : (queryStr(req.query.action) || 'list');
       const eventType = postBody ? (typeof postBody.eventType === 'string' ? postBody.eventType : undefined) : (queryStr(req.query.eventType) || undefined);

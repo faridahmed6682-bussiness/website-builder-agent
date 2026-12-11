@@ -126,8 +126,9 @@ async function main(): Promise<void> {
       for (const line of d.toString('utf-8').split('\n')) if (line.trim()) childLog.push(line);
     });
 
-    const post = async (urlPath: string, pairingId: string | null, body: unknown): Promise<ProbeResult> => {
+    const post = async (urlPath: string, pairingId: string | null, body: unknown, ip?: string): Promise<ProbeResult> => {
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (ip) headers['X-Forwarded-For'] = ip;
       if (pairingId) headers.Cookie = `nexus_pair_id=${pairingId}`;
       const res = await fetch(`${base}${urlPath}`, { method: 'POST', headers, body: JSON.stringify(body) });
       const parsed: unknown = await res.json().catch(() => null);
@@ -197,12 +198,12 @@ async function main(): Promise<void> {
     // save as A must 429 without ever reaching verify.
     await check('m1: 10 test-key probes exhaust owner A shared budget', async () => {
       for (let i = 0; i < KEY_LIMIT; i += 1) {
-        const r = await post('/api/secrets/test-key', OWNER_A, { provider: 'no-such-provider', apiKey: 'x' });
+        const r = await post('/api/secrets/test-key', OWNER_A, { provider: 'no-such-provider', apiKey: 'x' }, '198.51.100.21');
         assert.notEqual(r.status, 429, `test-key probe ${String(i + 1)} was throttled early (got 429)`);
       }
     });
     await check('m1: single-key save past the shared budget is 429 with Retry-After', async () => {
-      const r = await post('/api/router/keys', OWNER_A, { provider: 'groq', key: `gsk_${'f'.repeat(48)}` });
+      const r = await post('/api/router/keys', OWNER_A, { provider: 'groq', key: `gsk_${'f'.repeat(48)}` }, '198.51.100.21');
       assert.equal(r.status, 429, `single-key save past the budget got ${String(r.status)} instead of 429 (body: ${JSON.stringify(r.body)})`);
       assert.ok(r.retryAfter !== null, '429 is missing the Retry-After header');
       const secs = Number(r.retryAfter);
@@ -212,7 +213,7 @@ async function main(): Promise<void> {
       // One live provider call with a fake key: Groq answers 401 fast,
       // and with no network the call fails fast too — either way the
       // route answers 400 "unverified", never 429.
-      const r = await post('/api/router/keys', OWNER_B, { provider: 'groq', key: `gsk_${'f'.repeat(48)}` });
+      const r = await post('/api/router/keys', OWNER_B, { provider: 'groq', key: `gsk_${'f'.repeat(48)}` }, '198.51.100.22');
       assert.equal(r.status, 400, `single-key save within budget got ${String(r.status)} instead of 400 (body: ${JSON.stringify(r.body)})`);
     });
 
@@ -255,9 +256,13 @@ async function main(): Promise<void> {
       const r = await post('/api/tools/test-api-endpoint', OWNER_A, { url: 'http://127.0.0.1:9/x' });
       assert.equal(r.status, 429, `test-api-endpoint after the burst got ${String(r.status)} instead of 429`);
     });
-    await check('m2: per-pairing isolation — owner B web-fetch is NOT throttled by A', async () => {
-      const r = await post('/api/tools/web-fetch', OWNER_B, { url: 'http://127.0.0.1:9/x' });
-      assert.equal(r.status, 400, `owner B web-fetch got ${String(r.status)} instead of 400 — buckets are not per-pairing`);
+    // R2P2-S22-L3: pairing AND ip buckets — B from the same ip stays
+    // throttled after A's burst; B from a different ip is not.
+    await check('m2: same-ip pairing rotation stays throttled; different ip isolated', async () => {
+      const sameIp = await post('/api/tools/web-fetch', OWNER_B, { url: 'http://127.0.0.1:9/x' });
+      assert.equal(sameIp.status, 429, `owner B same-ip web-fetch got ${String(sameIp.status)} instead of 429`);
+      const r = await post('/api/tools/web-fetch', OWNER_B, { url: 'http://127.0.0.1:9/x' }, '198.51.100.79');
+      assert.equal(r.status, 400, `owner B different-ip web-fetch got ${String(r.status)} instead of 400`);
     });
 
     // --- L2: detect-secrets skips the >1 MB file --------------------

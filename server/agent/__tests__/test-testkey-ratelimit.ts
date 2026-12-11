@@ -147,8 +147,9 @@ async function main(): Promise<void> {
       for (const line of d.toString('utf-8').split('\n')) if (line.trim()) childLog.push(line);
     });
 
-    const probe = async (pairingId: string | null): Promise<ProbeResult> => {
+    const probe = async (pairingId: string | null, ip?: string): Promise<ProbeResult> => {
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (ip) headers['X-Forwarded-For'] = ip;
       if (pairingId) headers.Cookie = `nexus_pair_id=${pairingId}`;
       const res = await fetch(`${base}/api/secrets/test-key`, {
         method: 'POST',
@@ -218,7 +219,7 @@ async function main(): Promise<void> {
       assert.match(String(b?.message ?? ''), /Unknown provider: no-such-provider/);
     });
     await check('route: second owner pairing probe answers 200 (baseline before any throttle)', async () => {
-      const r = await probe(OWNER_B);
+      const r = await probe(OWNER_B, '198.51.100.77');
       assert.equal(r.status, 200);
     });
 
@@ -274,9 +275,14 @@ async function main(): Promise<void> {
         assert.equal(r.status, 429, `re-probe ${String(i + 1)} after throttle was not 429 (got ${String(r.status)})`);
       }
     });
-    await specCheck('spec: per-pairing isolation — second owner pairing is NOT throttled by the first', limiterPresent, async () => {
-      const r = await probe(OWNER_B);
-      assert.notEqual(r.status, 429, `owner B was throttled by owner A's burst — buckets are not per-pairing (got ${String(r.status)})`);
+    // R2P2-S22-L3: throttles check pairing AND ip buckets — a fresh
+    // pairing from the SAME ip no longer resets the budget, while a
+    // different ip keeps its own.
+    await specCheck('spec: pairing rotation from same ip stays throttled; different ip is isolated', limiterPresent, async () => {
+      const sameIp = await probe(OWNER_B);
+      assert.equal(sameIp.status, 429, `owner B from the same ip was not throttled by owner A's burst (got ${String(sameIp.status)})`);
+      const r = await probe(OWNER_B, '198.51.100.77');
+      assert.notEqual(r.status, 429, `owner B from a different ip was throttled by owner A's burst (got ${String(r.status)})`);
       assert.equal(r.status, 200);
     });
     await specCheck('spec: route scope — other routes still answer while A is throttled', limiterPresent, async () => {

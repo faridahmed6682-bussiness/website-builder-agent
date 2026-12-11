@@ -318,27 +318,29 @@ export async function createVersion(sessionId: string, labelText?: string): Prom
         throw e;
       }
     }
-    await copyDirRecursive(src, dest);
-    // S22-L2: fingerprint the COPIED snapshot, not the pre-copy walk —
-    // the old code fingerprinted the first walk and stored it with the
-    // second walk's bytes, so a file changed in between got a stored
-    // fingerprint describing content that is not in the snapshot. The
-    // file count and byte total come from the same snapshot walk, so
-    // the meta describes exactly what is on disk.
-    const snapshotFiles = await walkDir(dest, dest);
-    const snapshotFingerprint = await fingerprintOf(snapshotFiles);
-    const meta: VersionMeta = {
-      id: versionId,
-      createdAt: Date.now(),
-      label: labelFrom(labelText),
-      files: snapshotFiles.length,
-      sizeBytes: snapshotFiles.reduce((sum, f) => sum + f.size, 0),
-      fingerprint: snapshotFingerprint,
-    };
-    // S22-L3: a failed meta write used to leave an orphan version dir
-    // (files, no meta) that listVersions skips and no pruner ever
-    // cleans up. Remove the dir so a failed snapshot leaves nothing.
+    // R2P2-S22-L5: copy + fingerprint + meta are one unit — ANY
+    // failure after the exclusive mkdir removes dest. The old code
+    // only cleaned up a meta-write failure, so a copy failure left a
+    // meta-less orphan dir no pruner ever removed.
+    let meta: VersionMeta;
     try {
+      await copyDirRecursive(src, dest);
+      // S22-L2: fingerprint the COPIED snapshot, not the pre-copy walk —
+      // the old code fingerprinted the first walk and stored it with the
+      // second walk's bytes, so a file changed in between got a stored
+      // fingerprint describing content that is not in the snapshot. The
+      // file count and byte total come from the same snapshot walk, so
+      // the meta describes exactly what is on disk.
+      const snapshotFiles = await walkDir(dest, dest);
+      const snapshotFingerprint = await fingerprintOf(snapshotFiles);
+      meta = {
+        id: versionId,
+        createdAt: Date.now(),
+        label: labelFrom(labelText),
+        files: snapshotFiles.length,
+        sizeBytes: snapshotFiles.reduce((sum, f) => sum + f.size, 0),
+        fingerprint: snapshotFingerprint,
+      };
       await fs.writeFile(metaPath(sessionId, versionId), JSON.stringify(meta, null, 2), 'utf-8');
     } catch (e) {
       await fs.rm(dest, { recursive: true, force: true }).catch(() => {});
@@ -490,12 +492,18 @@ export async function restoreVersion(sessionId: string, versionId: string): Prom
     }
     // Swap: live -> backup, staged -> live. Same-filesystem renames,
     // so there is no half-restored window.
-    await fs.rename(dest, backupDir);
+    // R2P2-S22-L6: the live dir may be missing entirely (deleted
+    // project, wiped disk with versions surviving) — that is exactly
+    // when restore matters most, so a missing dest skips the
+    // live->backup rename and the staged dir renames straight in.
+    const destExists = await fs.stat(dest).then(() => true).catch(() => false);
+    if (destExists) await fs.rename(dest, backupDir);
     try {
+      await fs.mkdir(PROJECTS_DIR, { recursive: true });
       await fs.rename(tmpDir, dest);
     } catch (swapErr) {
       // Roll the live dir back — the restore failed, the old state returns.
-      await fs.rename(backupDir, dest).catch(() => {});
+      if (destExists) await fs.rename(backupDir, dest).catch(() => {});
       throw swapErr;
     }
     // Move the preserved entries back (the snapshot cannot contain them

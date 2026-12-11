@@ -3230,6 +3230,15 @@ function truncateClawHipMetadata(metadata: unknown): unknown {
   };
 }
 
+function parseClawHipMetadata(metadata: unknown): unknown {
+  if (typeof metadata !== 'string') return metadata;
+  try {
+    return JSON.parse(metadata) as unknown;
+  } catch {
+    return metadata;
+  }
+}
+
 export function routeClawHipEvent(action: string = 'list', eventType?: string, message?: string, metadata?: unknown) {
   if (action === 'clear') {
     clawHipEventBuffer.length = 0;
@@ -3242,7 +3251,10 @@ export function routeClawHipEvent(action: string = 'list', eventType?: string, m
       eventType: eventType || 'agent_milestone',
       // R3 MEMORY L7: cap the retained bytes per event (see above).
       message: truncateClawHipMessage(message),
-      metadata: truncateClawHipMetadata(typeof metadata === 'string' ? (JSON.parse(metadata) as unknown) : metadata),
+      // R2P2-S22-L7: a string metadata that is not valid JSON used to
+      // throw here and surface as an unhandled 500 — keep it as the
+      // raw string instead.
+      metadata: truncateClawHipMetadata(parseClawHipMetadata(metadata)),
     };
     clawHipEventBuffer.unshift(event);
     if (clawHipEventBuffer.length > CLAW_HIP_MAX_EVENTS) clawHipEventBuffer.pop();
