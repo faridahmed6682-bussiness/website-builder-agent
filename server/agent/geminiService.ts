@@ -3566,21 +3566,27 @@ function resolveSafePath(userPath: string, isWebsiteTarget: boolean = false, ses
  * resolved against the repo root and was refused by the session
  * rootDir), yet always passed the session dir as rootDir (so an
  * owner naming a repo file was refused too). Now: resolve WITH the
- * session re-root like the siblings; when the plain (un-re-rooted)
- * spelling names an existing repo file outside projects/, the
- * session copy does not exist, and the caller may write repo source
- * (owner), the repo file is the target. rootDir follows where the
- * resolved file actually lives. */
+ * session re-root like the siblings. rootDir follows where the
+ * resolved file actually lives.
+ * R2-P3-S13-M2: existence must never retarget a session-relative
+ * spelling to the repo file of the same name — in a session turn,
+ * `src/App.tsx` with no session copy yet (the common early-build
+ * state) silently renamed/moved the site's own `src/App.tsx`. When
+ * a session is active, the session copy is missing, and a repo file
+ * of that name exists, the spelling is ambiguous and the caller
+ * refuses naming both candidates. The repo file stays reachable
+ * unambiguously: no session, or an absolute path (which
+ * resolveSafePath never re-roots). */
 function resolvePreciseEditPath(
   arg: string,
   execCtx?: ToolExecutionContext,
-  // 'source': an existing repo file may win by existence (rename /
-  // move source). 'dest': never by existence — a destination follows
-  // the source's world (preferRepo) or the session re-root, so a
-  // session move can never land in repo source by accident.
+  // 'source': rename / move source. 'dest': never by existence — a
+  // destination follows the source's world (preferRepo) or the
+  // session re-root, so a session move can never land in repo
+  // source by accident.
   mode: 'source' | 'dest' = 'source',
   preferRepo = false,
-): { safe: ReturnType<typeof resolveSafePath>; rootDir: string } {
+): { safe: ReturnType<typeof resolveSafePath>; rootDir: string; ambiguous?: string } {
   const sessionSafe = resolveSafePath(arg, false, execCtx?.sessionId, execCtx);
   const plainSafe = resolveSafePath(arg);
   const plainIsRepo = !plainSafe.relative.startsWith('projects/') && plainSafe.relative !== 'projects';
@@ -3592,8 +3598,22 @@ function resolvePreciseEditPath(
       return false;
     }
   };
-  const useRepo = repoAllowed && plainSafe.relative !== sessionSafe.relative &&
-    (preferRepo || (mode === 'source' && exists(plainSafe.abs) && !exists(sessionSafe.abs)));
+  const reRooted = plainSafe.relative !== sessionSafe.relative;
+  if (
+    mode === 'source' && !preferRepo && repoAllowed && reRooted &&
+    exists(plainSafe.abs) && !exists(sessionSafe.abs)
+  ) {
+    return {
+      safe: sessionSafe,
+      rootDir: process.cwd(),
+      ambiguous:
+        `"${arg}" is ambiguous in this session turn: the session copy ${sessionSafe.relative} does not exist, ` +
+        `but a repo file ${plainSafe.relative} does — refusing to guess which one you mean. ` +
+        `For the session file, create it first or name it ${sessionSafe.relative}; ` +
+        `for the repo file, retry with its absolute path ${plainSafe.abs}.`,
+    };
+  }
+  const useRepo = repoAllowed && reRooted && preferRepo;
   const safe = useRepo ? plainSafe : sessionSafe;
   const sessionMatch = /^projects\/([^/]+)\//.exec(safe.relative.replace(/\\/g, '/'));
   const rootDir = sessionMatch
@@ -6756,7 +6776,12 @@ export async function ensureDepsInstalled(
     };
   }
 
-  await ensureScaffoldForInstall(projectDir, sessionId ?? 'session');
+  // R2-P3-S13-M3: 'refused' means no parseable package.json anchor
+  // could be written (e.g. a foreign/broken-symlink entry) — name it
+  // instead of sending npm at it.
+  if ((await ensureScaffoldForInstall(projectDir, sessionId ?? 'session')) === 'refused') {
+    return { success: false, message: `Cannot install — ${projectDir}/package.json exists as a broken symlink or foreign entry and no parseable package.json could be written. Remove or replace that package.json entry, then retry.` };
+  }
 
   const verifyDepsInstall = async (): Promise<string | null> => {
     const declaredAfter = [...(await readDeclaredPackageNames(projectDir, ['dependencies', 'devDependencies']))];
@@ -7930,7 +7955,8 @@ export async function executeServerTool(
         if (!newName) return { error: 'NewName is required' };
         // M8: session-relative spellings re-root like sibling tools;
         // rootDir follows the resolved file (session or repo).
-        const { safe: safeFile, rootDir } = resolvePreciseEditPath(fileArg, execCtx);
+        const { safe: safeFile, rootDir, ambiguous } = resolvePreciseEditPath(fileArg, execCtx);
+        if (ambiguous) return { error: ambiguous };
         if (!isPathInside(process.cwd(), safeFile.abs)) return { error: 'Access denied — file is outside the working directory.' };
         if (safeFile.isSecret) return { error: 'Access denied — secret files cannot be renamed.' };
         if (safeFile.isProtected) return { error: `Protected file: cannot rename symbols in ${safeFile.relative}.` };
@@ -7952,7 +7978,8 @@ export async function executeServerTool(
         // M8: same re-root/rootDir discipline as rename_symbol; the
         // destination follows the source's world (a repo move's
         // destination is a repo path, a session move's is session-relative).
-        const { safe: safeSrc, rootDir: srcRootDir } = resolvePreciseEditPath(srcArg, execCtx);
+        const { safe: safeSrc, rootDir: srcRootDir, ambiguous } = resolvePreciseEditPath(srcArg, execCtx);
+        if (ambiguous) return { error: ambiguous };
         const { safe: safeDest, rootDir: destRootDir } = resolvePreciseEditPath(destArg, execCtx, 'dest', srcRootDir === process.cwd() && !safeSrc.relative.startsWith('projects/'));
         if (!isPathInside(process.cwd(), safeSrc.abs) || !isPathInside(process.cwd(), safeDest.abs)) return { error: 'Access denied — source and destination must stay inside the working directory.' };
         if (safeSrc.isSecret || safeDest.isSecret) return { error: 'Access denied — secret files cannot be moved.' };
@@ -8290,7 +8317,9 @@ export async function executeServerTool(
         // template when the session is React, minimal {}-deps fallback
         // otherwise). Belt-and-braces: --prefix pins npm to the session
         // dir even if the write races/fails.
-        await ensureScaffoldForInstall(owned.dir, execCtx?.sessionId ?? 'session');
+        if ((await ensureScaffoldForInstall(owned.dir, execCtx?.sessionId ?? 'session')) === 'refused') {
+          return { error: `Cannot install — package.json in this session project is a broken symlink or foreign entry and no parseable package.json could be written. Remove or replace that package.json entry, then retry install_applet_package.` };
+        }
         // BVF §1 step 4 (integration): the hard gate runs AFTER the
         // scaffold guarantee, not before it — this case itself creates
         // the package.json (above), so gating first would reject the
@@ -8401,7 +8430,9 @@ export async function executeServerTool(
         // dir owns one first (same shared helper as
         // install_applet_package). --prefix pins npm to the install dir
         // even if the write races/fails.
-        await ensureScaffoldForInstall(installDir, execCtx?.sessionId ?? 'session');
+        if ((await ensureScaffoldForInstall(installDir, execCtx?.sessionId ?? 'session')) === 'refused') {
+          return { error: `Cannot install — package.json in ${installDir} is a broken symlink or foreign entry and no parseable package.json could be written. Remove or replace that package.json entry, then retry install_applet_dependencies.` };
+        }
         // Post-install verification (BVF §3 step 1): exit 0 alone is not
         // success — every declared dependency must be present under this
         // dir's node_modules, or the install did not land here.

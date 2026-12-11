@@ -1005,7 +1005,9 @@ async function addProjectDirToZip(
   skipped: string[],
 ): Promise<void> {
   // R2-P2-S13-L11: directory entry so empty dirs survive a restore.
-  await zip.addDirectory(zipPrefix);
+  // R2-P3-S13-L5: a refused directory entry is listed like a refused
+  // file — an empty dir must not vanish silently at an archive cap.
+  if ((await zip.addDirectory(zipPrefix)) !== 'added') skipped.push(zipPrefix);
   let entries: import('fs').Dirent[];
   try {
     entries = await fs.readdir(dir, { withFileTypes: true });
@@ -1062,7 +1064,9 @@ async function addVersionsDirToZip(
       skipped.push(`versions/${sessionId}/${v.name} (symlink or special file — not included)`);
       continue;
     }
-    await zip.addDirectory(`versions/${sessionId}/${v.name}`);
+    if ((await zip.addDirectory(`versions/${sessionId}/${v.name}`)) !== 'added') {
+      skipped.push(`versions/${sessionId}/${v.name}`);
+    }
     const versionDir = path.join(dir, v.name);
     let entries: import('fs').Dirent[];
     try {
@@ -1094,7 +1098,7 @@ async function addVersionFilesToZip(
   zipPrefix: string,
   skipped: string[],
 ): Promise<void> {
-  await zip.addDirectory(zipPrefix);
+  if ((await zip.addDirectory(zipPrefix)) !== 'added') skipped.push(zipPrefix);
   let entries: import('fs').Dirent[];
   try {
     entries = await fs.readdir(dir, { withFileTypes: true });
@@ -1231,7 +1235,9 @@ export async function streamBackup(out: NodeJS.WritableStream, ownerKey?: string
   // Chat images referenced by the backed-up chats (L9).
   for (const name of backupImageNames) {
     const res = await zip.addFile(`chat-images/${name}`, path.join(CHAT_IMAGES_DIR, name));
-    if (res === 'skipped-too-large' || res === 'skipped-too-many' || res === 'skipped-archive-full') skipped.push(`chat-images/${name}`);
+    // R2-P3-S13-L5: list EVERY non-added result (skipped-missing and
+    // skipped-name-too-long included), like project/version files.
+    if (res !== 'added') skipped.push(`chat-images/${name}`);
   }
   const projects = await listProjects(ownerKey);
   const projectIds = new Set(projects.map((p) => p.sessionId));

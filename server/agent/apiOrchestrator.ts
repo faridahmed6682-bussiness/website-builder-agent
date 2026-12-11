@@ -3368,12 +3368,22 @@ export async function executeToolWithLiveEvents(
       const scaffoldDir = sessionDirFor(execCtx.sessionId);
       if (scaffoldDir && execCtx.sessionId) {
         try {
-          const scaffold = await ensureScaffold({ sessionDir: scaffoldDir, sessionId: execCtx.sessionId, planText });
+          let corruptSurfaced = false;
+          const scaffold = await ensureScaffold({
+            sessionDir: scaffoldDir, sessionId: execCtx.sessionId, planText,
+            // R2-P3-S13-L6: surface the backup the moment it happens,
+            // before a later scaffold throw can lose the note.
+            onCorruptBackup: (backupName) => {
+              corruptSurfaced = true;
+              scaffoldCorruptNote = ` Note: the existing package.json was corrupt and was backed aside as ${backupName} before scaffolding — any dependencies it declared are in that backup, not in the new package.json.`;
+              sendEvent({ type: 'action', action: `⚠️ Corrupt package.json backed aside as ${backupName} — declared dependencies are in the backup.` });
+            },
+          });
           scaffoldCreated = scaffold.created;
           if (scaffoldCreated.length > 0) pb.writtenFiles.push(...scaffoldCreated);
           // R2-P2-S13-L13: a corrupt package.json backed aside must be
           // surfaced — its declared dependencies were set aside.
-          if (scaffold.corruptPackageJsonBackedUp) {
+          if (scaffold.corruptPackageJsonBackedUp && !corruptSurfaced) {
             scaffoldCorruptNote = ` Note: the existing package.json was corrupt and was backed aside as ${scaffold.corruptPackageJsonBackedUp} before scaffolding — any dependencies it declared are in that backup, not in the new package.json.`;
             sendEvent({ type: 'action', action: `⚠️ Corrupt package.json backed aside as ${scaffold.corruptPackageJsonBackedUp} — scaffold wrote a fresh one.` });
           }
@@ -5435,10 +5445,17 @@ export async function verifyBuiltSite(
         try {
           const st = await fs.stat(serialDir).catch(() => null);
           if (st?.isDirectory()) {
+            let corruptSurfaced = false;
             const scaffoldRes = await ensureScaffold({
               sessionDir: serialDir,
               sessionId: execCtx.sessionId,
               planText: peekSerialScaffoldPlan(execCtx.sessionId) ?? undefined,
+              // R2-P3-S13-L6: surface before a scaffold throw can lose it.
+              onCorruptBackup: (backupName) => {
+                corruptSurfaced = true;
+                sendEvent({ type: 'action', action: `⚠️ Corrupt package.json backed aside as ${backupName} — declared dependencies are in the backup.` });
+                sendEvent({ type: 'file_modified', filePath: `${sessionDirName}/${backupName}`, action: 'created' });
+              },
             });
             for (const rel of scaffoldRes.created) {
               sendEvent({
@@ -5448,7 +5465,7 @@ export async function verifyBuiltSite(
               });
             }
             // R2-P2-S13-L13: surface the corrupt-package.json backup.
-            if (scaffoldRes.corruptPackageJsonBackedUp) {
+            if (scaffoldRes.corruptPackageJsonBackedUp && !corruptSurfaced) {
               sendEvent({ type: 'action', action: `⚠️ Corrupt package.json backed aside as ${scaffoldRes.corruptPackageJsonBackedUp} — scaffold wrote a fresh one; declared dependencies are in the backup.` });
               sendEvent({ type: 'file_modified', filePath: `${sessionDirName}/${scaffoldRes.corruptPackageJsonBackedUp}`, action: 'created' });
             }
@@ -12445,9 +12462,19 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
       const serialDir = sessionDirFor(sessionId);
       if (serialDir) {
         try {
-          const serialScaffold = await ensureScaffold({ sessionDir: serialDir, sessionId, planText: serialPlan });
+          let corruptSurfaced = false;
+          const serialScaffold = await ensureScaffold({
+            sessionDir: serialDir, sessionId, planText: serialPlan,
+            // R2-P3-S13-L6: surface before a scaffold throw can lose it.
+            onCorruptBackup: (backupName) => {
+              corruptSurfaced = true;
+              sendEvent({ type: 'action', action: `⚠️ Corrupt package.json backed aside as ${backupName} — declared dependencies are in the backup.` });
+              turnCheckpoint.mutatedFiles = [...new Set([...turnCheckpoint.mutatedFiles, backupName])];
+              turnCheckpoint.didMutateFiles = true;
+            },
+          });
           // R2-P2-S13-L13: surface the corrupt-package.json backup.
-          if (serialScaffold.corruptPackageJsonBackedUp) {
+          if (serialScaffold.corruptPackageJsonBackedUp && !corruptSurfaced) {
             sendEvent({ type: 'action', action: `⚠️ Corrupt package.json backed aside as ${serialScaffold.corruptPackageJsonBackedUp} — scaffold wrote a fresh one; declared dependencies are in the backup.` });
             turnCheckpoint.mutatedFiles = [...new Set([...turnCheckpoint.mutatedFiles, serialScaffold.corruptPackageJsonBackedUp])];
             turnCheckpoint.didMutateFiles = true;
