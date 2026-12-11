@@ -278,11 +278,12 @@ await check('H1 static: durable registries hydrate before the job worker and res
   const boot = sliceFrom('await initDurableRegistries();', 3000);
   assert.ok(boot.indexOf('startJobWorker(runJobTurn)') > 0, 'job worker starts after the hydrate');
   assert.ok(boot.indexOf('resumeInterruptedChatTurns()') > 0, 'resume starts after the hydrate');
-  assert.ok(boot.includes('ensurePairingRegistryReady()'), 'resume re-awaits the ensures before its revocation checks');
-  const runJobTurn = sliceFrom('async function runJobTurn', 1500);
+  assert.ok(boot.includes('resumeInterruptedChatTurns()'), 'resume runs after the hydrate (it waits for settle internally, R2-P3-S07-H3)');
+  const runJobTurn = sliceFrom('async function runJobTurn', 2000);
   assert.ok(
-    runJobTurn.indexOf('ensurePairingRegistryReady()') < runJobTurn.indexOf('isPairingRevoked(job.pairingId)'),
-    'runJobTurn hydrates before its revocation check',
+    runJobTurn.indexOf('waitForPairingRegistryHydrated()') >= 0
+      && runJobTurn.indexOf('waitForPairingRegistryHydrated()') < runJobTurn.indexOf('isPairingRevoked(job.pairingId)'),
+    'runJobTurn waits for the hydrate to settle before its revocation check',
   );
 });
 

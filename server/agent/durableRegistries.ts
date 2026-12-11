@@ -115,6 +115,10 @@ export function validatePairingRegistry(value: unknown): PairingRegistrySnapshot
     };
     if (typeof rec.revokedAt === 'number') entry.revokedAt = rec.revokedAt;
     if (rec.isOwner === true) entry.isOwner = true;
+    // R2-P3-S07-M4: the file reader keeps ownerRelinquished; the
+    // cloud validator dropped it, so the reclaim marker died on
+    // every redeploy hydrate (and the next save cemented the loss).
+    if (rec.ownerRelinquished === true) entry.ownerRelinquished = true;
     out[id] = entry;
   }
   return out;
@@ -130,6 +134,9 @@ export function validateLiveSessionOwners(value: unknown): LiveSessionOwnersSnap
     out[id] = {
       owner: rec.owner,
       createdAtMs: typeof rec.createdAtMs === 'number' && Number.isFinite(rec.createdAtMs) ? rec.createdAtMs : 0,
+      // R2-P3-S07-M4: keep workerUrl — dropping it routed a
+      // secondary-worker live session at the primary after redeploy.
+      ...(typeof rec.workerUrl === 'string' && rec.workerUrl ? { workerUrl: rec.workerUrl } : {}),
     };
   }
   return out;
@@ -139,9 +146,12 @@ export function validateLiveSessionOwners(value: unknown): LiveSessionOwnersSnap
  * A Firestore-backed mirror for one registry document, or null when
  * the cloud is unavailable (no service-account JSON / uid, or the
  * Admin SDK failed to init) — the caller then stays file-only.
- * Reads/writes never throw: load returns null and save resolves on
- * any failure, so a Firestore outage degrades to the file fallback
- * instead of failing the request that triggered the write.
+ * Save never throws. Load returns null ONLY for "no usable cloud
+ * record" (missing doc / invalid shape) and THROWS on a transport
+ * failure (R2-P3-S07-H2/H3): folding an outage into null made the
+ * registries settle on an empty/file guess and push it over a cloud
+ * record they had never read. Hydrates catch the throw and stay
+ * unsettled for retry; requests keep the bounded/cooldown path.
  */
 export function firestoreMirror<T>(
   docId: string,
@@ -164,8 +174,9 @@ export function firestoreMirror<T>(
         const data = validate(raw.data);
         if (data === null) return null;
         return { updatedAtMs, data };
-      } catch {
-        return null;
+      } catch (err: unknown) {
+        console.error(`[durable-registries] Cloud load failed for ${docId} (registry stays unsettled, file fallback serves):`, err instanceof Error ? err.message : 'unknown error');
+        throw err;
       }
     },
     async save(data: T, updatedAtMs: number): Promise<void> {
@@ -192,22 +203,22 @@ export function firestoreMirror<T>(
 
 /**
  * F8: wrap a mirror so its `save` is a no-op until its `load` has
- * settled once (see initDurableRegistries). `load` passes through
- * untouched — the hydrate needs it — and flips the gate in `finally`
- * so a throwing load still opens it (a failed load means the cloud
- * is unreachable, and the mirror's own save is best-effort anyway).
- * Null mirrors pass through as null.
+ * SUCCEEDED once (see initDurableRegistries). `load` passes through
+ * untouched — the hydrate needs it. R2-P3-S07-H2: a throwing load
+ * keeps the gate CLOSED — the old finally-open let the next local
+ * write push a whole-document snapshot over a cloud record that was
+ * never read, rolling revocations/claims back. The write stays in
+ * the file + pre-hydrate intents and the post-merge push carries it
+ * once a load succeeds. Null mirrors pass through as null.
  */
 export function saveGatedMirror<T>(mirror: CloudMirror<T> | null): CloudMirror<T> | null {
   if (!mirror) return null;
   let loadSettled = false;
   return {
     async load(): Promise<{ updatedAtMs: number; data: T } | null> {
-      try {
-        return await mirror.load();
-      } finally {
-        loadSettled = true;
-      }
+      const result = await mirror.load();
+      loadSettled = true;
+      return result;
     },
     async save(data: T, updatedAtMs: number): Promise<void> {
       if (!loadSettled) return;

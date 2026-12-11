@@ -124,7 +124,7 @@ export function setSessionOwnersFileForTests(filePath: string | null): void {
   ownersLastHydrateAttemptMs = 0;
   ownersHydrateCooldownUntilMs = 0;
   ownersWriteSeq = 0;
-  ownersDeletedBeforeHydrate.clear();
+  clearOwnersPreHydrateIntents();
 }
 
 function ownersFilePath(): string {
@@ -150,6 +150,21 @@ let ownersWriteSeq = 0;
  * hydrated — the write-during-hydrate merge must not adopt them back
  * from the cloud snapshot. Cleared once a hydrate settles. */
 const ownersDeletedBeforeHydrate = new Set<string>();
+/** R2-P3-S07-H2: session ids claimed locally while unhydrated. The
+ * claim assumed the session was unowned; if the cloud record shows
+ * a recorded owner, that owner wins the merge (first claim is the
+ * recorded one) instead of the in-window claim transferring the
+ * session and the post-merge push cementing the transfer. */
+const ownersWrittenBeforeHydrate = new Set<string>();
+
+function clearOwnersPreHydrateIntents(): void {
+  ownersDeletedBeforeHydrate.clear();
+  ownersWrittenBeforeHydrate.clear();
+}
+
+function ownersPreHydrate(): boolean {
+  return !ownersHydrated && !!ownersMirror;
+}
 /** R2-P2-S07-M1: file-only cooldown after a hydrate-await timeout, so
  * a hung Firestore is not re-awaited for a full timeout per request. */
 let ownersHydrateCooldownUntilMs = 0;
@@ -175,7 +190,7 @@ export function setSessionOwnersMirror(mirror: CloudMirror<SessionOwnersSnapshot
   ownersLastHydrateAttemptMs = 0;
   ownersHydrateCooldownUntilMs = 0;
   ownersWriteSeq = 0;
-  ownersDeletedBeforeHydrate.clear();
+  clearOwnersPreHydrateIntents();
 }
 /** Test-only alias with the ForTests naming used by the other setters. */
 export function setSessionOwnersMirrorForTests(mirror: CloudMirror<SessionOwnersSnapshot> | null): void {
@@ -251,7 +266,7 @@ export function hydrateSessionOwnersFromCloud(): Promise<{ settled: boolean; fro
     // first request does not re-read the cloud for nothing.
     if (result.settled) {
       ownersHydrated = true;
-      ownersDeletedBeforeHydrate.clear();
+      clearOwnersPreHydrateIntents();
     }
     // An unsettled attempt (neither side had a record) may retry
     // after OWNERS_HYDRATE_RETRY_MS — including one boot started,
@@ -267,56 +282,36 @@ async function runSessionOwnersHydrate(): Promise<{ settled: boolean; fromCloud:
     loadOwners();
     return { settled: true, fromCloud: false };
   }
-  // S07-H1: snapshot the write counter before the (slow) cloud read.
   const writeSeqAtStart = ownersWriteSeq;
-  // R2-P2-S16-L6: ids known locally when the hydrate starts. A record
-  // deleted/pruned while the cloud read is in flight is present here
-  // but absent from the live cache at merge time — the merge below
-  // must not resurrect it from the stale cloud snapshot.
-  const idsAtStart = new Set(Object.keys(loadOwners()));
   const file = readOwnersFileSnapshot();
   let cloud: { updatedAtMs: number; data: SessionOwnersSnapshot } | null = null;
+  let loadFailed = false;
   try {
     cloud = await mirror.load();
   } catch {
-    cloud = null;
+    loadFailed = true; // R2-P3-S07-H2: failed load != empty registry
   }
-  if (ownersWriteSeq !== writeSeqAtStart) {
-    // Local writes landed while the cloud read was in flight: never
-    // overwrite them with the stale whole-document snapshot. Merge
-    // cloud-only ids into the live cache (the file already holds the
-    // local writes), skipping ids pruned in the window
-    // (R2-P2-S07-H2 tombstones — adopting them would resurrect a
-    // pruned record at once).
+  if (loadFailed) return { settled: false, fromCloud: false };
+  const hasIntents = ownersWrittenBeforeHydrate.size > 0 || ownersDeletedBeforeHydrate.size > 0;
+  if (ownersWriteSeq !== writeSeqAtStart || hasIntents) {
+    // R2-P3-S07-H2 per-id merge: deleted/pruned in the window stays
+    // deleted; a session the cloud record already owns keeps its
+    // recorded owner (an in-window claim assumed absence); untouched
+    // ids take the cloud record; cloud-only ids are adopted;
+    // local-only claims stand. The post-merge push then carries the
+    // reconciled state (the load succeeded, so nothing unseen can
+    // be wiped).
     const live = loadOwners();
-    if (cloud) {
-      let added = false;
-      for (const [id, rec] of Object.entries(cloud.data)) {
-        if (ownersDeletedBeforeHydrate.has(id)) continue;
-        if (idsAtStart.has(id)) continue; // deleted during hydrate (S16-L6)
-        if (!Object.prototype.hasOwnProperty.call(live, id)) {
-          live[id] = rec;
-          added = true;
-        }
-      }
-      if (added) {
-        try {
-          writeOwnersFile(live);
-        } catch {
-          /* S07-L1: a failed file write must not break the hydrate */
-        }
-      }
-      // R2-P2-S07-H2: re-queue ONE save of the post-merge state. The
-      // local writes' own saves were dropped by the save gate while
-      // the load was unsettled (saveGatedMirror) and nothing re-pushed
-      // them, so a claim/prune in the window stayed file-only and was
-      // lost (or resurrected) at the next redeploy. This pushes the
-      // merged live state — a superset of the cloud record just read —
-      // through the serial chain, and only when the cloud read
-      // actually succeeded; on a failed read (cloud null) pushing the
-      // possibly incomplete local state could wipe unseen records.
-      queueOwnersCloudSave(live, Date.now());
+    for (const [id, rec] of Object.entries(cloud?.data ?? {})) {
+      if (ownersDeletedBeforeHydrate.has(id)) continue;
+      live[id] = rec;
     }
+    try {
+      writeOwnersFile(live);
+    } catch {
+      /* S07-L1: a failed file write must not break the hydrate */
+    }
+    queueOwnersCloudSave(live, Date.now());
     return { settled: true, fromCloud: cloud !== null };
   }
   if (cloud && (!file || cloud.updatedAtMs >= file.mtimeMs)) {
@@ -324,20 +319,17 @@ async function runSessionOwnersHydrate(): Promise<{ settled: boolean; fromCloud:
     try {
       writeOwnersFile(cloud.data);
     } catch {
-      /* S07-L1: "Never throws" — a disk failure here used to escape */
+      /* S07-L1 */
     }
     return { settled: true, fromCloud: true };
   }
   if (file) {
     ownersCache = file.owners;
-    // S07-M1: push the newer file up through the serial save chain,
-    // not a direct mirror.save — a direct write could complete after
-    // a newer chained save and regress the cloud document.
     queueOwnersCloudSave(file.owners, file.mtimeMs);
     return { settled: true, fromCloud: false };
   }
   ownersCache = {};
-  return { settled: false, fromCloud: false };
+  return { settled: true, fromCloud: false };
 }
 
 /** Make sure the registry has been hydrated from the cloud (once per
@@ -379,6 +371,38 @@ export async function ensureSessionOwnersReady(): Promise<void> {
     return;
   }
   if (result.settled) ownersHydrated = true;
+}
+
+/** R2-P3-S07-H3: background-work twin of
+ * waitForPairingRegistryHydrated — wait for the hydrate to settle
+ * (ignoring the request cooldown), false when it has not within the
+ * bound so the caller fails closed. */
+export async function waitForSessionOwnersHydrated(timeoutMs = 120_000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (ownersHydrated || !ownersMirror) return true;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return ownersHydrated;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const result = await Promise.race([
+      hydrateSessionOwnersFromCloud(),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), remaining);
+        timer.unref?.();
+      }),
+    ]).finally(() => { if (timer !== undefined) clearTimeout(timer); });
+    if (result === null) return ownersHydrated;
+    if (result.settled) return true;
+    const sleepMs = Math.min(OWNERS_HYDRATE_RETRY_MS, Math.max(0, deadline - Date.now()));
+    if (sleepMs <= 0) return ownersHydrated;
+    await new Promise((resolve) => { setTimeout(resolve, sleepMs); });
+  }
+}
+
+/** Owner keys referenced by recorded sessions (R2-P3-S07-L2: the
+ * pairing cap prune must not evict a pairing that owns sessions). */
+export function listSessionOwnerKeys(): string[] {
+  return [...new Set(Object.values(loadOwners()).map((r) => r.owner))];
 }
 
 /** Await the latest cloud write kicked off by a claim/prune (the file
@@ -486,7 +510,7 @@ export function pruneSessionOwners(
       if (!doomed.has(id)) kept[id] = owners[id];
     }
     ownersCache = kept;
-    if (!ownersHydrated && ownersMirror) {
+    if (ownersPreHydrate()) {
       for (const id of doomed) ownersDeletedBeforeHydrate.add(id);
     }
     saveOwners();
@@ -512,9 +536,14 @@ function loadOwners(): Record<string, OwnerRecord> {
 // through to the durable home (fire-and-forget — the file already
 // holds it; callers that must be sure await
 // flushSessionOwnersToCloud()).
-function saveOwners(): void {
+function saveOwners(writtenIds?: string | string[]): void {
   const snapshot = ownersCache || {};
   ownersWriteSeq += 1;
+  if (ownersPreHydrate() && writtenIds !== undefined) {
+    for (const id of Array.isArray(writtenIds) ? writtenIds : [writtenIds]) {
+      ownersWrittenBeforeHydrate.add(id);
+    }
+  }
   writeOwnersFile(snapshot);
   // S07-M1: saves are CHAINED through pendingOwnersCloudSave, so a
   // slow earlier save can never complete after a newer one and
@@ -549,7 +578,7 @@ export function resetSessionOwnershipForTests(): void {
   ownersLastHydrateAttemptMs = 0;
   ownersHydrateCooldownUntilMs = 0;
   ownersWriteSeq = 0;
-  ownersDeletedBeforeHydrate.clear();
+  clearOwnersPreHydrateIntents();
 }
 
 /** R2-P2-S16-M4: the set of session stems that have a chat file,
@@ -632,7 +661,8 @@ export function claimSession(sessionId: string, ownerKey: string): boolean {
   // the file itself when it evicts anything, so the plain save below
   // runs only when nothing was pruned — one whole-file write per claim.
   // S07-M2: the just-claimed id is exempt from its own prune.
-  if (pruneSessionOwners(undefined, id) === 0) saveOwners();
+  if (pruneSessionOwners(undefined, id) === 0) saveOwners(id);
+  else if (ownersPreHydrate()) ownersWrittenBeforeHydrate.add(id);
   return true;
 }
 
@@ -652,6 +682,10 @@ export function releaseSessionClaim(sessionId: string, ownerKey: string): void {
       if (key !== id) kept[key] = owners[key];
     }
     ownersCache = kept;
+    // R2-P3-S07-H2: tombstone the release until hydrate settles, or
+    // the merge adopts the released claim back from the cloud.
+    if (ownersPreHydrate()) ownersDeletedBeforeHydrate.add(id);
+    ownersWrittenBeforeHydrate.delete(id);
     saveOwners();
   } catch { /* registry failure: leave the claim for prune */ }
 }

@@ -74,7 +74,7 @@ export function setPairingRegistryFileForTests(filePath: string | null): void {
   registryLastHydrateAttemptMs = 0;
   registryHydrateCooldownUntilMs = 0;
   registryWriteSeq = 0;
-  registryDeletedBeforeHydrate.clear();
+  clearPreHydrateIntents();
 }
 
 function registryFilePath(): string {
@@ -102,12 +102,62 @@ let registryWriteSeq = 0;
  * makes the deletion durable in the cloud too. Cleared once a hydrate
  * settles (after that, deletions save through the open gate). */
 const registryDeletedBeforeHydrate = new Set<string>();
+/** R2-P3-S07-H2: ids written locally while the registry was not yet
+ * hydrated. Such a write was made without knowledge of the cloud
+ * record for the same id, so at merge time it is RECONCILED with
+ * that record (revocation wins, owner flags union minus the intents
+ * below) instead of overwriting it — the old merge let any
+ * absence-dependent write (a revoked browser re-registering, a
+ * non-admin sign-in over the owner record) erase the cloud truth
+ * and then pushed the erasure. Ids NOT written in the window take
+ * the cloud record outright (cloud-first). Cleared once a hydrate
+ * settles. */
+const registryWrittenBeforeHydrate = new Set<string>();
+/** R2-P3-S07-H2: ids that claimed isOwner in the window purely
+ * because no live owner was LOCALLY known (first-pair-wins on an
+ * unhydrated registry). If the cloud record shows a live owner
+ * elsewhere, the claim yields at merge. A reclaim via the
+ * ownerRelinquished marker is informed, not absence-based, and is
+ * not recorded here. */
+const registryOwnerClaimBeforeHydrate = new Set<string>();
+/** R2-P3-S07-H2: ids whose owner powers were relinquished in the
+ * window (Google disconnect / non-admin sign-in), including ids
+ * known only to the cloud record. Applied at merge so the union of
+ * owner flags cannot resurrect relinquished powers. */
+const registryRelinquishBeforeHydrate = new Set<string>();
+
+function clearPreHydrateIntents(): void {
+  registryDeletedBeforeHydrate.clear();
+  registryWrittenBeforeHydrate.clear();
+  registryOwnerClaimBeforeHydrate.clear();
+  registryRelinquishBeforeHydrate.clear();
+}
+
+/** True while local writes are still uninformed by the cloud record. */
+function registryPreHydrate(): boolean {
+  return !registryHydrated && !!registryMirror;
+}
 /** R2-P2-S07-M1: after an ensure*Ready await times out, later calls
  * serve file-only until this instant instead of re-awaiting the same
  * hung hydrate for another full timeout on every request. The hydrate
  * keeps running; when it settles, registryHydrated flips and the
  * cooldown no longer matters. */
 let registryHydrateCooldownUntilMs = 0;
+/** R2-P3-S07-H3: fired once when a hydrate first settles. */
+const registryHydratedListeners: Array<() => void> = [];
+/** Register a callback for the first settled hydrate (server.ts
+ * cancels in-window work of pairings the cloud record revokes). */
+export function onPairingRegistryHydrated(cb: () => void): void {
+  registryHydratedListeners.push(cb);
+}
+/** R2-P3-S07-L2: pairing ids still referenced by session-owner / job
+ * / cookie-claim / live-session state. Wired by server.ts (those
+ * registries import this one, so the provider is injected, not
+ * imported). The cap prune never evicts a referenced id. */
+let pairingReferenceProvider: (() => Set<string>) | null = null;
+export function setPairingReferenceProvider(provider: (() => Set<string>) | null): void {
+  pairingReferenceProvider = provider;
+}
 /** S07-H1: an unsettled hydrate attempt (neither side had a record)
  * retries after this, not after a minute — the old 60 s throttle let
  * ensure*Ready return "ready" for a full minute without having
@@ -147,7 +197,7 @@ export function setPairingRegistryMirror(mirror: CloudMirror<PairingRegistrySnap
   registryLastHydrateAttemptMs = 0;
   registryHydrateCooldownUntilMs = 0;
   registryWriteSeq = 0;
-  registryDeletedBeforeHydrate.clear();
+  clearPreHydrateIntents();
 }
 /** Test-only alias with the ForTests naming used by the other setters. */
 export function setPairingRegistryMirrorForTests(mirror: CloudMirror<PairingRegistrySnapshot> | null): void {
@@ -231,10 +281,20 @@ export function hydratePairingRegistryFromCloud(): Promise<{ settled: boolean; f
     // ensurePairingRegistryReady — marks the registry ready, so the
     // first request does not re-read the cloud for nothing.
     if (result.settled) {
+      const wasHydrated = registryHydrated;
       registryHydrated = true;
       // R2-P2-S07-H2: the merge consumed the deletion tombstones (or
       // the cloud/file winner already reflects the deletions).
-      registryDeletedBeforeHydrate.clear();
+      // R2-P3-S07-H2: same for the written/claim/relinquish intents.
+      clearPreHydrateIntents();
+      // R2-P3-S07-H3: work started in the hydrate window under a
+      // pairing the cloud record says is revoked must stop now that
+      // the revocation is known (server.ts wires the canceller).
+      if (!wasHydrated) {
+        for (const cb of registryHydratedListeners) {
+          try { cb(); } catch { /* a listener must not break the hydrate */ }
+        }
+      }
     }
     // An unsettled attempt (neither side had a record) may retry
     // after REGISTRY_HYDRATE_RETRY_MS — including one boot started,
@@ -254,48 +314,93 @@ async function runPairingRegistryHydrate(): Promise<{ settled: boolean; fromClou
   const writeSeqAtStart = registryWriteSeq;
   const file = readRegistryFileSnapshot();
   let cloud: { updatedAtMs: number; data: PairingRegistrySnapshot } | null = null;
+  let loadFailed = false;
   try {
     cloud = await mirror.load();
   } catch {
-    cloud = null;
+    // R2-P3-S07-H2/H3 root: a FAILED load is not an empty registry.
+    // The old shape folded both into `cloud = null`, then settled on
+    // the file (pushing it over a cloud record never read) or on
+    // empty — and background work proceeded against that guess.
+    // Stay unsettled: the intents below survive for the retry, the
+    // save gate stays closed, and ensure*Ready keeps its bounded /
+    // cooldown behaviour for requests.
+    loadFailed = true;
   }
-  if (registryWriteSeq !== writeSeqAtStart) {
-    // Local writes landed while the cloud read was in flight: never
-    // overwrite them with the stale whole-document snapshot. Merge
-    // cloud-only ids into the live cache (the file already holds the
-    // local writes), skipping ids deleted in the window
-    // (R2-P2-S07-H2 tombstones — adopting them would resurrect an
-    // unpaired/pruned record in cache and file at once).
+  if (loadFailed) return { settled: false, fromCloud: false };
+  const hasPreHydrateIntents = registryWrittenBeforeHydrate.size > 0
+    || registryDeletedBeforeHydrate.size > 0
+    || registryRelinquishBeforeHydrate.size > 0;
+  if (registryWriteSeq !== writeSeqAtStart || hasPreHydrateIntents) {
+    // Local writes landed before/during the cloud read (the intents
+    // cover writes made while no hydrate was even in flight — the
+    // cooldown window). Never overwrite them with the snapshot, and
+    // never let them overwrite it either (R2-P3-S07-H2): per id,
+    //   - deleted in the window: stays deleted, except a cloud
+    //     REVOKED record is kept (revocation must stay recorded);
+    //   - written in the window: reconciled — revocation on either
+    //     side wins, owner flags union, an absence-based owner claim
+    //     yields to a live cloud owner, a relinquish intent strips;
+    //   - untouched: the cloud record wins (cloud-first);
+    //   - cloud-only: adopted (relinquish intent applied).
     const live = loadRegistry();
-    if (cloud) {
-      let added = false;
-      for (const [id, rec] of Object.entries(cloud.data)) {
-        if (registryDeletedBeforeHydrate.has(id)) continue;
-        if (!Object.prototype.hasOwnProperty.call(live, id)) {
-          live[id] = rec;
-          added = true;
-        }
+    const cloudData = cloud?.data ?? {};
+    const cloudHasLiveOwner = Object.values(cloudData).some((r) => r.isOwner === true && !r.revokedAt);
+    for (const [id, cloudRec] of Object.entries(cloudData)) {
+      if (registryDeletedBeforeHydrate.has(id)) {
+        if (cloudRec.revokedAt) live[id] = cloudRec;
+        continue;
       }
-      if (added) {
-        try {
-          writeRegistryFile(live);
-        } catch {
-          /* S07-L1: a failed file write must not break the hydrate */
+      if (!Object.prototype.hasOwnProperty.call(live, id)) {
+        const adopted = { ...cloudRec };
+        if (registryRelinquishBeforeHydrate.has(id) && adopted.isOwner === true && !adopted.revokedAt) {
+          delete adopted.isOwner;
+          adopted.ownerRelinquished = true;
         }
+        live[id] = adopted;
+        continue;
       }
-      // R2-P2-S07-H2: re-queue ONE save of the post-merge state. The
-      // local writes' own saves were dropped by the save gate while
-      // the load was unsettled (saveGatedMirror), and nothing else
-      // re-pushed them — a revoke in the window stayed file-only and
-      // resurrected as live after the next redeploy. This is not the
-      // stale-snapshot push R2-P1-S07-L3 removed: it pushes the merged
-      // live state (a superset of the cloud record just read, local
-      // writes and deletions included) through the serial chain, and
-      // only when the cloud read actually succeeded — when cloud is
-      // null the read may have failed, and pushing the possibly
-      // incomplete local state could wipe records never seen here.
-      queueRegistryCloudSave(live, Date.now());
+      if (!registryWrittenBeforeHydrate.has(id)) {
+        live[id] = cloudRec;
+        continue;
+      }
+      const local = live[id];
+      const merged: PairingRecord = {
+        createdAt: Math.min(local.createdAt, cloudRec.createdAt),
+        lastSeenAt: Math.max(local.lastSeenAt, cloudRec.lastSeenAt),
+      };
+      const revokedAt = cloudRec.revokedAt !== undefined && local.revokedAt !== undefined
+        ? Math.min(cloudRec.revokedAt, local.revokedAt)
+        : cloudRec.revokedAt ?? local.revokedAt;
+      if (revokedAt !== undefined) {
+        merged.revokedAt = revokedAt;
+      } else if (registryRelinquishBeforeHydrate.has(id)) {
+        if (cloudRec.isOwner === true || local.isOwner === true || cloudRec.ownerRelinquished || local.ownerRelinquished) {
+          merged.ownerRelinquished = true;
+        }
+      } else {
+        let isOwner = cloudRec.isOwner === true || local.isOwner === true;
+        if (isOwner && cloudRec.isOwner !== true
+          && registryOwnerClaimBeforeHydrate.has(id) && cloudHasLiveOwner) {
+          isOwner = false;
+        }
+        if (isOwner) merged.isOwner = true;
+        else if (cloudRec.ownerRelinquished || local.ownerRelinquished) merged.ownerRelinquished = true;
+      }
+      live[id] = merged;
     }
+    try {
+      writeRegistryFile(live);
+    } catch {
+      /* S07-L1: a failed file write must not break the hydrate */
+    }
+    // R2-P2-S07-H2: re-queue ONE save of the post-merge state — the
+    // in-window writes' own saves were dropped by the save gate.
+    // The load succeeded (a failure returned above), so the merged
+    // state is a superset of everything the cloud held, deletions
+    // and revocations included; pushing it cannot wipe unseen
+    // records. This also covers a genuinely empty cloud document.
+    queueRegistryCloudSave(live, Date.now());
     return { settled: true, fromCloud: cloud !== null };
   }
   if (cloud && (!file || cloud.updatedAtMs >= file.mtimeMs)) {
@@ -311,12 +416,17 @@ async function runPairingRegistryHydrate(): Promise<{ settled: boolean; fromClou
     registryCache = file.registry;
     // S07-M1: push the newer file up through the serial save chain,
     // not a direct mirror.save — a direct write could complete after
-    // a newer chained save and regress the cloud document.
+    // a newer chained save and regress the cloud document. Safe
+    // here: the load succeeded, so the cloud state is known older.
     queueRegistryCloudSave(file.registry, file.mtimeMs);
     return { settled: true, fromCloud: false };
   }
+  // No cloud document and no file, and the load SUCCEEDED: the
+  // registry is genuinely empty. Settling matters — background work
+  // waiting on the hydrate (R2-P3-S07-H3) must not block forever on
+  // a first boot. (A failed load returned unsettled above.)
   registryCache = {};
-  return { settled: false, fromCloud: false };
+  return { settled: true, fromCloud: false };
 }
 
 /** Make sure the registry has been hydrated from the cloud (once per
@@ -363,6 +473,37 @@ export async function ensurePairingRegistryReady(): Promise<void> {
   if (result.settled) registryHydrated = true;
 }
 
+/** R2-P3-S07-H3: background work (job pump, boot resume) has no
+ * request to protect from latency, so it must not proceed on the
+ * bounded ensure's timeout/cooldown guess — that is how a revoked
+ * pairing's job re-drove after a restart whenever Firestore hung
+ * past the bounds. Wait for the hydrate to actually settle,
+ * ignoring the request cooldown and retrying failed loads, up to
+ * `timeoutMs`; return false when it still has not settled so the
+ * caller fails closed (job stays queued, checkpoint stays
+ * interrupted) instead of running against an unread registry. */
+export async function waitForPairingRegistryHydrated(timeoutMs = 120_000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (registryHydrated || !registryMirror) return true;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return registryHydrated;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const result = await Promise.race([
+      hydratePairingRegistryFromCloud(),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), remaining);
+        timer.unref?.();
+      }),
+    ]).finally(() => { if (timer !== undefined) clearTimeout(timer); });
+    if (result === null) return registryHydrated;
+    if (result.settled) return true;
+    const sleepMs = Math.min(REGISTRY_HYDRATE_RETRY_MS, Math.max(0, deadline - Date.now()));
+    if (sleepMs <= 0) return registryHydrated;
+    await new Promise((resolve) => { setTimeout(resolve, sleepMs); });
+  }
+}
+
 /** Await the latest cloud write kicked off by a registration change
  * (the file already holds it synchronously). Races a 10 s timer so a
  * hung Firestore can never stall a request. R2-P2-S07-H2: when a
@@ -395,9 +536,14 @@ function loadRegistry(): Record<string, PairingRecord> {
   return registryCache;
 }
 
-function saveRegistry(): void {
+function saveRegistry(writtenIds?: string | string[]): void {
   const snapshot = registryCache || {};
   registryWriteSeq += 1;
+  if (registryPreHydrate() && writtenIds !== undefined) {
+    for (const id of Array.isArray(writtenIds) ? writtenIds : [writtenIds]) {
+      registryWrittenBeforeHydrate.add(id);
+    }
+  }
   writeRegistryFile(snapshot);
   // Write-through to the durable home (fire-and-forget — the file
   // already holds it). A failed cloud save resolves, never throws.
@@ -433,7 +579,7 @@ export function resetPairingRegistryForTests(): void {
   registryLastHydrateAttemptMs = 0;
   registryHydrateCooldownUntilMs = 0;
   registryWriteSeq = 0;
-  registryDeletedBeforeHydrate.clear();
+  clearPreHydrateIntents();
 }
 
 /** The pairing ids recorded as owners (usually one — the first
@@ -468,15 +614,12 @@ export function adoptOwnerPairing(pairingId: string): boolean {
   if (pairingId.length === 0) return false;
   const registry = loadRegistry();
   if (!Object.prototype.hasOwnProperty.call(registry, pairingId)) {
-    // R2-P2-S07-H2: unknown locally but possibly present in the cloud
-    // record a pending hydrate has not merged yet. Tombstone it and
-    // count a write so the merge branch runs, skips the id, and the
-    // post-merge push deletes it from the cloud too — otherwise
-    // unpair in the hydrate window resurrected the record.
-    if (!registryHydrated && registryMirror) {
-      registryDeletedBeforeHydrate.add(pairingId);
-      saveRegistry();
-    }
+    // R2-P3-S07-H1: unknown locally may still exist in the cloud
+    // record a pending hydrate has not merged. Adopting is not
+    // deleting: record NOTHING here. (The R2-P2-S07-H2 deletion
+    // tombstone landed in this branch by mistake — a failed adopt
+    // in the hydrate window erased the target's cloud record. The
+    // tombstone belongs to removePairing/revokePairing below.)
     return false;
   }
   const existing = registry[pairingId];
@@ -484,7 +627,8 @@ export function adoptOwnerPairing(pairingId: string): boolean {
   if (existing.isOwner === true) return true;
   existing.isOwner = true;
   delete existing.ownerRelinquished;
-  saveRegistry();
+  registryRelinquishBeforeHydrate.delete(pairingId);
+  saveRegistry(pairingId);
   return true;
 }
 
@@ -532,21 +676,31 @@ export function registerPairing(pairingId: string, options?: { claimOwnerIfNone?
     }
     existing.lastSeenAt = now;
     if (claimsOwner) {
+      const markerReclaim = existing.ownerRelinquished === true;
       existing.isOwner = true;
       delete existing.ownerRelinquished;
+      registryRelinquishBeforeHydrate.delete(pairingId);
+      // R2-P3-S07-H2: a claim resting only on "no live owner known"
+      // is absence-based and yields to a live cloud owner at merge;
+      // a marker reclaim is informed and stands.
+      if (registryPreHydrate() && noLiveOwner && !markerReclaim) {
+        registryOwnerClaimBeforeHydrate.add(pairingId);
+      }
     }
   } else {
     const now = Date.now();
     const rec: PairingRecord = { createdAt: now, lastSeenAt: now };
     if (claimOwnerIfNone && noLiveOwner) {
       rec.isOwner = true;
+      if (registryPreHydrate()) registryOwnerClaimBeforeHydrate.add(pairingId);
     }
+    if (claimOwnerIfNone) registryRelinquishBeforeHydrate.delete(pairingId);
     registry[pairingId] = rec;
     // A re-registration cancels any pre-hydrate deletion tombstone.
     registryDeletedBeforeHydrate.delete(pairingId);
     prunePairingRegistry(registry, pairingId);
   }
-  saveRegistry();
+  saveRegistry(pairingId);
 }
 
 /** R2-P2-S06-L1: drop this pairing's owner flag (Google disconnect
@@ -559,12 +713,37 @@ export function registerPairing(pairingId: string, options?: { claimOwnerIfNone?
 export function relinquishOwnerPairing(pairingId: string): boolean {
   if (pairingId.length === 0) return false;
   const registry = loadRegistry();
-  if (!Object.prototype.hasOwnProperty.call(registry, pairingId)) return false;
+  if (!Object.prototype.hasOwnProperty.call(registry, pairingId)) {
+    // R2-P3-S07-H2: unknown locally but possibly the cloud owner
+    // record (a non-admin sign-in on the owner's browser during the
+    // hydrate window). Record the intent so the merge strips owner
+    // powers and sets the reclaim marker instead of the in-window
+    // registration silently overwriting the owner record.
+    if (registryPreHydrate()) {
+      registryRelinquishBeforeHydrate.add(pairingId);
+      registryOwnerClaimBeforeHydrate.delete(pairingId);
+      saveRegistry(pairingId);
+      return true;
+    }
+    return false;
+  }
   const existing = registry[pairingId];
-  if (existing.revokedAt || existing.isOwner !== true) return false;
+  if (existing.revokedAt) return false;
+  if (existing.isOwner !== true) {
+    // Not an owner locally, but the cloud record may still hold the
+    // flag (stale file): record the intent for the merge.
+    if (registryPreHydrate()) {
+      registryRelinquishBeforeHydrate.add(pairingId);
+      saveRegistry(pairingId);
+      return true;
+    }
+    return false;
+  }
   delete existing.isOwner;
   existing.ownerRelinquished = true;
-  saveRegistry();
+  if (registryPreHydrate()) registryRelinquishBeforeHydrate.add(pairingId);
+  registryOwnerClaimBeforeHydrate.delete(pairingId);
+  saveRegistry(pairingId);
   return true;
 }
 
@@ -579,8 +758,17 @@ function prunePairingRegistry(registry: Record<string, PairingRecord>, exemptId:
   const ids = Object.keys(registry);
   if (ids.length <= maxRecords) return;
   const excess = ids.length - maxRecords;
+  // R2-P3-S07-L2: never evict a pairing still referenced by
+  // session-owner / job / cookie-claim / live-session state — its
+  // data stays usable by cookie while the record (the owner's only
+  // revoke/adopt handle) vanished. Referenced records join owner /
+  // revoked as soft-cap exemptions.
+  let referenced = new Set<string>();
+  try {
+    referenced = pairingReferenceProvider?.() ?? referenced;
+  } catch { /* a broken provider must not break registration */ }
   const candidates = ids
-    .filter((id) => id !== exemptId && registry[id].isOwner !== true && !registry[id].revokedAt)
+    .filter((id) => id !== exemptId && registry[id].isOwner !== true && !registry[id].revokedAt && !referenced.has(id))
     .sort((a, b) => registry[a].lastSeenAt - registry[b].lastSeenAt);
   const doomed = new Set(candidates.slice(0, excess));
   if (doomed.size === 0) return;
@@ -599,7 +787,21 @@ function prunePairingRegistry(registry: Record<string, PairingRecord>, exemptId:
 export function removePairing(pairingId: string): boolean {
   if (pairingId.length === 0) return false;
   const registry = loadRegistry();
-  if (!Object.prototype.hasOwnProperty.call(registry, pairingId)) return false;
+  if (!Object.prototype.hasOwnProperty.call(registry, pairingId)) {
+    // R2-P3-S07-H2: unknown locally but possibly present in the
+    // cloud record a pending hydrate has not merged — tombstone it
+    // (and count a write so the merge runs) or the merge adopts the
+    // unpaired record back, owner flag intact. A cloud REVOKED
+    // record is still kept by the merge.
+    if (registryPreHydrate()) {
+      registryDeletedBeforeHydrate.add(pairingId);
+      registryOwnerClaimBeforeHydrate.delete(pairingId);
+      registryRelinquishBeforeHydrate.delete(pairingId);
+      saveRegistry();
+      return true;
+    }
+    return false;
+  }
   const existing = registry[pairingId];
   if (existing.revokedAt) return false;
   const rest: Record<string, PairingRecord> = {};
@@ -609,7 +811,9 @@ export function removePairing(pairingId: string): boolean {
   registryCache = rest;
   // R2-P2-S07-H2: remember the deletion until hydrate settles, so the
   // write-during-hydrate merge cannot adopt the record back.
-  if (!registryHydrated && registryMirror) registryDeletedBeforeHydrate.add(pairingId);
+  if (registryPreHydrate()) registryDeletedBeforeHydrate.add(pairingId);
+  registryOwnerClaimBeforeHydrate.delete(pairingId);
+  registryRelinquishBeforeHydrate.delete(pairingId);
   saveRegistry();
   return true;
 }
@@ -623,14 +827,41 @@ export function removePairing(pairingId: string): boolean {
 export function revokePairing(pairingId: string): boolean {
   if (pairingId.length === 0) return false;
   const registry = loadRegistry();
-  if (!Object.prototype.hasOwnProperty.call(registry, pairingId)) return false;
+  if (!Object.prototype.hasOwnProperty.call(registry, pairingId)) {
+    // R2-P3-S07-H2: unknown locally but possibly present in the
+    // cloud record a pending hydrate has not merged. Record a
+    // revoked marker now; the merge reconciles it with the cloud
+    // record (revocation wins, owner flag cleared) and the
+    // post-merge push makes it durable. Returning false recorded
+    // nothing and the merge adopted the pairing back live.
+    if (registryPreHydrate()) {
+      const now = Date.now();
+      registry[pairingId] = { createdAt: now, lastSeenAt: now, revokedAt: now };
+      registryDeletedBeforeHydrate.delete(pairingId);
+      registryOwnerClaimBeforeHydrate.delete(pairingId);
+      registryRelinquishBeforeHydrate.delete(pairingId);
+      saveRegistry(pairingId);
+      return true;
+    }
+    return false;
+  }
   const existing = registry[pairingId];
   if (existing.revokedAt) return false;
   existing.revokedAt = Date.now();
   delete existing.isOwner;
   delete existing.ownerRelinquished;
-  saveRegistry();
+  registryOwnerClaimBeforeHydrate.delete(pairingId);
+  registryRelinquishBeforeHydrate.delete(pairingId);
+  saveRegistry(pairingId);
   return true;
+}
+
+/** Pairing ids recorded as revoked (R2-P3-S07-H3: the hydrate-settle
+ * canceller in server.ts stops their in-window work). */
+export function listRevokedPairingIds(): string[] {
+  return Object.entries(loadRegistry())
+    .filter(([, rec]) => rec.revokedAt !== undefined)
+    .map(([id]) => id);
 }
 
 /** True when this pairing id has been revoked by the owner. Unknown

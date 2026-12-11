@@ -140,7 +140,7 @@ import { saveChatTurn } from './memory.ts';
 import { newTurnUsage, addLlmStep, usageTotals, recordTurnUsage, costTierOfModel, estimateTokens } from './usage.ts';
 import { recordChatTurn } from './perChatMemory.ts';
 import { ensureSessionAccess, ownerKeyForPairing } from './sessionOwnership.ts';
-import { isPairingRevoked, isOwnerPairing } from './pairingRegistry.ts';
+import { ensurePairingRegistryReady, isPairingRevoked, isOwnerPairing } from './pairingRegistry.ts';
 import { resolvePairingId } from '../auth.ts';
 import { getGoogleIdentity, isGoogleIdentityReadError } from './googleSignIn.ts';
 import { isKeyPoolReadFailed } from './userKeyPools.ts';
@@ -2020,7 +2020,7 @@ export function attachVoiceLive(
   if (existing) return existing;
   const deps = resolveDeps(options);
   const wss = new WebSocketServer({ noServer: true, maxPayload: VOICE_LIVE_WS_MAX_PAYLOAD_BYTES });
-  httpServer.on('upgrade', (req, socket, head) => {
+  const handleVoiceUpgrade = async (req: http.IncomingMessage, socket: Duplex, head: Buffer): Promise<void> => {
     let pathname = '';
     let conversationId: string | undefined;
     try {
@@ -2036,6 +2036,11 @@ export function attachVoiceLive(
       return;
     }
     if (pathname !== VOICE_LIVE_PATH) return; // not ours — Vite HMR etc.
+    // R2-P3-S07-M5: hydrate the pairing registry before the
+    // revocation read — a WS-only client never triggers the /api
+    // middleware ensure, so after a degraded boot hydrate the sync
+    // cache read a revoked pairing as live indefinitely.
+    await ensurePairingRegistryReady();
     // SERVER LOCK REMOVED (2026-12-05, user order): the WS upgrade no
     // longer requires the paired `nexus_auth` cookie or `?token=` — the
     // upgrade is accepted and the session proceeds. The pairing checks
@@ -2117,6 +2122,9 @@ export function attachVoiceLive(
         void session.close('start-failed');
       });
     });
+  };
+  httpServer.on('upgrade', (req, socket, head) => {
+    void handleVoiceUpgrade(req, socket, head);
   });
   const handle = { closeAll: closeAllVoiceLiveSessions, activeCount: activeVoiceLiveCount };
   attachedServers.set(httpServer, handle);

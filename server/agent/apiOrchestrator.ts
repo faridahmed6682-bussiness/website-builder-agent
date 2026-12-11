@@ -16,8 +16,8 @@ import { buildBasePrompt, loadPersona } from "./persona.ts";
 import { matchDirectCommand, resolveBrowserWork, getCachedToolResult, setCachedToolResult, applyDirectEdit } from "./directTools.ts";
 import { buildCacheKey, buildCacheConfigScope, getBuildCacheEntry, recordBuildCacheHit, noteBuildCacheGatedOut, setBuildCacheEntry, normalizeBuildPrompt, projectFingerprintForFiles, isCacheHitSafeForProject, BUILD_CACHE_MAX_HTML_BYTES } from "./buildCache.ts";
 import { readUserMemory, saveChatTurn, loadChat, listProjects, listChats } from "./memory.ts";
-import { ownerKeyForPairing, ownerMatches, isOwnerKey, getSessionOwner } from "./sessionOwnership.ts";
-import { isPairingRevoked } from "./pairingRegistry.ts";
+import { ownerKeyForPairing, ownerMatches, isOwnerKey, getSessionOwner, waitForSessionOwnersHydrated } from "./sessionOwnership.ts";
+import { isPairingRevoked, waitForPairingRegistryHydrated } from "./pairingRegistry.ts";
 // Repo-work mode (R1, 2026-12-07): "work on an existing repo" — core
 // (parse/derive/guard/PR body/checkpoint/flow) lives in repoWork.ts;
 // this file only wires the real step implementations + turn hook.
@@ -12226,6 +12226,20 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
  * skipped here because `startJobWorker()` re-queues and drives them.
  */
 export async function resumeInterruptedChatTurns(): Promise<number> {
+  // R2-P3-S07-H3: background work fails closed on an unsettled
+  // pairing hydrate — the bounded ensure used to time out / cool
+  // down and the revocation check below then read a wiped registry,
+  // re-driving a revoked pairing's turn. Wait for the hydrate to
+  // settle; if it has not within the bound, leave every checkpoint
+  // interrupted for the next boot instead of guessing.
+  const [pairingHydrated, ownersHydrated] = await Promise.all([
+    waitForPairingRegistryHydrated(),
+    waitForSessionOwnersHydrated(),
+  ]);
+  if (!pairingHydrated || !ownersHydrated) {
+    console.log('[turnState] Pairing registry hydrate has not settled — deferring boot resume to the next boot.');
+    return 0;
+  }
   // Enumerate ALL running checkpoints (no bound here): the staleness
   // decision is made per-checkpoint below via isCheckpointStaleForResume,
   // so stale ones are MARKED interrupted (retired on disk, still
