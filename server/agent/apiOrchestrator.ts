@@ -1737,7 +1737,17 @@ export async function loadSecrets(
       }
       anyPoolReadSucceeded = true;
       for (const row of poolRows) {
-        if (all.some((k) => (k.apiKey || '').trim() === row.apiKey)) continue;
+        // R2-P3-S05-M1: dedupe a pool row only against entries visible
+        // to the acting account (env keys, plus entries stamped with
+        // the same uid). `all` holds EVERY account's secrets entries;
+        // deduping against another account's copy deleted the caller's
+        // own pool key, whose foreign twin was then visibility-
+        // filtered out of the turn pool. Unstamped/pairing-stamped
+        // entries are not stamped to this account, so they do not
+        // shadow its pool row either.
+        const shadowed = all.some((k) => (k.apiKey || '').trim() === row.apiKey
+          && (k.id === 'env-freellmapi' || k.id.startsWith('env-') || k.googleSub === googleSub));
+        if (shadowed) continue;
         all.push({
           id: `pool-${provider}-${row.id}`,
           provider,
@@ -1789,8 +1799,23 @@ export async function rehydrateKeyStats(keys: KeyConfig[]): Promise<void> {
   // key id under two accounts is two records, mirroring the persisted
   // store's (owner, provider, fingerprint) namespacing.
   const liveIds = new Set(keys.map((k) => statsMapKey(k.id, k.googleSub)));
-  for (const id of [...keyStatsMap.keys()]) {
-    if (!liveIds.has(id)) keyStatsMap.delete(id);
+  // R2-P3-S05-L4: prune only namespaces this list actually represents.
+  // loadSecrets loads env + ALL secrets entries + only the CALLER's
+  // pool rows, so an absent owner-stamped record usually means "that
+  // account's pool was not loaded here", not "key deleted" — pruning
+  // it evicted another account's in-flight stats and revived its
+  // disabled/parked pool key for selectBestKey. Shared-namespace
+  // records prune as before (the secrets list is complete), and an
+  // owner's records prune when that owner's pool rows are in the list
+  // (their own load — a deleted pool key is then genuinely absent).
+  const poolOwnersLoaded = new Set(
+    keys.filter((k) => k.id.startsWith('pool-') && k.googleSub).map((k) => k.googleSub as string),
+  );
+  for (const mapKey of [...keyStatsMap.keys()]) {
+    if (liveIds.has(mapKey)) continue;
+    const owner = mapKey.slice(0, mapKey.indexOf('\u0000'));
+    if (owner && !poolOwnersLoaded.has(owner)) continue;
+    keyStatsMap.delete(mapKey);
   }
   const ownersToHydrate = new Set<string | undefined>([undefined]);
   for (const k of keys) {
@@ -2253,6 +2278,46 @@ export async function settleKeyExtraSend(key: KeyConfig, delivered: boolean): Pr
     acct.reserved -= 1;
     await persistRefundDailyUse(key.provider, key.apiKey, key.googleSub ?? undefined).catch(() => undefined);
   }
+}
+
+/** R2-P3-S05-L1: reserve one daily use for a REVIEWER sub-call on the
+ * attempt key. The conditional reviewer pass is an extra provider
+ * request on the same key/endpoint; unreserved, it sent past the
+ * daily-budget gate and never appeared in usesToday/shared counters.
+ * With attempt accounting active it rides the attempt ledger
+ * (reserveKeyExtraSend/settleKeyExtraSend, so settleKeyAttemptAccounting
+ * counts a delivered review and refunds an undelivered one); a direct
+ * loop caller with a tracked key but no attempt ledger gets a
+ * standalone reserve/refund. No tracked key = no identity to reserve
+ * against (unit callers) and the send proceeds uncounted, as before.
+ * `ok: false` means the budget gate refused — the caller skips the
+ * review (it is already fail-soft) instead of sending past the cap. */
+export async function reserveReviewerSend(
+  key: KeyConfig | undefined,
+): Promise<{ ok: boolean; settle: (delivered: boolean) => Promise<void> }> {
+  if (!key) return { ok: true, settle: async () => {} };
+  if (keyAttemptAccounting.has(key)) {
+    const ok = await reserveKeyExtraSend(key);
+    return { ok, settle: async (delivered) => { if (ok) await settleKeyExtraSend(key, delivered); } };
+  }
+  const ok = await persistReserveDailyUse(key.provider, key.apiKey, key.googleSub ?? undefined).catch(() => false);
+  return {
+    ok,
+    settle: async (delivered) => {
+      if (!ok) return;
+      if (!delivered) {
+        await persistRefundDailyUse(key.provider, key.apiKey, key.googleSub ?? undefined).catch(() => undefined);
+        return;
+      }
+      const stats = getOrCreateStats(key.id, key.googleSub);
+      const now = Date.now();
+      rollStatsDayBucket(stats, now);
+      stats.usesToday += 1;
+      stats.totalRequests += 1;
+      stats.lastUsedAt = now;
+      await noteKeyUsesInMemoryMaps(key.provider, key.apiKey, key.googleSub, 1);
+    },
+  };
 }
 
 /** Bump the in-memory mirrors (project/shared maps) by `count` uses. */
@@ -5756,8 +5821,15 @@ export async function runReviewerPass(
   model: string,
   headers: Record<string, string>,
   reviewBrief: string,
-  usageLedger?: TurnUsage
+  usageLedger?: TurnUsage,
+  trackedKey?: KeyConfig
 ): Promise<{ approved: boolean; findings: string; skipped?: boolean }> {
+  // R2-P3-S05-L1: reserve the reviewer send on the attempt key first;
+  // a budget refusal skips the review instead of sending past the gate.
+  const reserve = await reserveReviewerSend(trackedKey);
+  if (!reserve.ok) {
+    return { approved: false, skipped: true, findings: 'reviewer skipped — daily budget reached for this key' };
+  }
   try {
     const res = await fetch(endpoint, {
       method: 'POST',
@@ -5777,7 +5849,12 @@ export async function runReviewerPass(
       }),
       signal: AbortSignal.timeout(60000),
     });
-    if (!res.ok) return { approved: false, skipped: true, findings: `reviewer request failed (HTTP ${String(res.status)})` };
+    // Any HTTP reply means the request reached the provider — the
+    // reserved use is delivered and stays counted.
+    if (!res.ok) {
+      await reserve.settle(true);
+      return { approved: false, skipped: true, findings: `reviewer request failed (HTTP ${String(res.status)})` };
+    }
     const json: unknown = await res.json().catch(() => null);
     const choices = isRecord(json) && Array.isArray(json.choices) ? json.choices : [];
     const firstChoice = isRecord(choices[0]) ? choices[0] : undefined;
@@ -5789,6 +5866,7 @@ export async function runReviewerPass(
       const cTok = ru ? numField(ru, 'completion_tokens') : undefined;
       addLlmStep(usageLedger, { kind: 'review', agent: 'reviewer', model, tier: costTierOfModel(model), promptTokens: pTok ?? estimateTokens(reviewBrief), completionTokens: cTok ?? estimateTokens(text), estimated: !ru, note: 'reviewer pass' });
     }
+    await reserve.settle(true);
     if (!text) return { approved: false, skipped: true, findings: 'reviewer returned no text' };
     // H50 (round-2): a clean pass is exactly "APPROVED" and nothing else.
     // The old /^approved\b/i prefix match approved "Approved, but …" —
@@ -5796,6 +5874,7 @@ export async function runReviewerPass(
     if (/^approved$/i.test(text)) return { approved: true, findings: '' };
     return { approved: false, findings: text.slice(0, 2000) };
   } catch {
+    await reserve.settle(false);
     return { approved: false, skipped: true, findings: 'reviewer request failed (network/model error)' };
   }
 }
@@ -5814,8 +5893,14 @@ export async function runGeminiReviewerPass(
   client: GoogleGenAI,
   model: string,
   reviewBrief: string,
-  usageLedger?: TurnUsage
+  usageLedger?: TurnUsage,
+  trackedKey?: KeyConfig
 ): Promise<{ approved: boolean; findings: string; skipped?: boolean }> {
+  // R2-P3-S05-L1: same reserve-then-send as runReviewerPass.
+  const reserve = await reserveReviewerSend(trackedKey);
+  if (!reserve.ok) {
+    return { approved: false, skipped: true, findings: 'reviewer skipped — daily budget reached for this key' };
+  }
   try {
     const res = await client.models.generateContent({
       model,
@@ -5832,11 +5917,13 @@ export async function runGeminiReviewerPass(
       const cTok = typeof meta?.candidatesTokenCount === 'number' ? meta.candidatesTokenCount : undefined;
       addLlmStep(usageLedger, { kind: 'review', agent: 'reviewer', model, tier: costTierOfModel(model), promptTokens: pTok ?? estimateTokens(reviewBrief), completionTokens: cTok ?? estimateTokens(text), estimated: pTok === undefined, note: 'reviewer pass' });
     }
+    await reserve.settle(true);
     if (!text) return { approved: false, skipped: true, findings: 'reviewer returned no text' };
     // H50: a clean pass is exactly "APPROVED" and nothing else.
     if (/^approved$/i.test(text)) return { approved: true, findings: '' };
     return { approved: false, findings: text.slice(0, 2000) };
   } catch {
+    await reserve.settle(false);
     return { approved: false, skipped: true, findings: 'reviewer request failed (network/model error)' };
   }
 }
@@ -7557,7 +7644,7 @@ The server will execute it immediately and send back the result so you can conti
           const brief = await buildReviewBrief(systemOptions.sessionId, rawUserPrompt);
           // R1 M6: the reviewer stays cheap always — it gets the cheap
           // chain head, never the loop's (possibly escalated) model.
-          const review = await runReviewerPass(endpoint, apiKey, reviewerCheapModel(targetModel), headers, brief, usageLedger);
+          const review = await runReviewerPass(endpoint, apiKey, reviewerCheapModel(targetModel), headers, brief, usageLedger, trackedKey);
           if (teamEnabled) sendEvent({ type: 'agent_status', agent: 'reviewer', status: review.approved ? 'done' : 'failed' });
           // H50: the reviewer itself being unreachable is not a finding —
           // starting a repair round with an empty findings list would send
@@ -8858,7 +8945,7 @@ export async function runGeminiAgentLoop(
           const brief = await buildReviewBrief(systemOptions.sessionId, rawUserPrompt);
           // R1 M6: the reviewer stays cheap always — it gets the cheap
           // chain head, never the loop's (possibly escalated) model.
-          const review = await runGeminiReviewerPass(client, reviewerCheapModel(targetModel), brief, usageLedger);
+          const review = await runGeminiReviewerPass(client, reviewerCheapModel(targetModel), brief, usageLedger, trackedKey);
           // H50: the reviewer itself being unreachable is not a finding —
           // starting a repair round with an empty findings list would send
           // the model to "fix" nothing. Log the skip and deliver.
@@ -11885,10 +11972,9 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           // constructed here (planning chain walked against this one
           // key's endpoint, parking healthy foreign-provider models)
           // is deleted — nothing ever consumed it; the OmO planner
-          // runs through chatOnce on the cheap chain. (Merge: S05-M2's
-          // reserve/settle accounting for that invoker is moot once
-          // the invoker is gone; reserveKeyExtraSend stays exported
-          // for any future live sub-call path.)
+          // runs through chatOnce on the cheap chain. (S05-M2's
+          // reserve/settle accounting now serves the reviewer
+          // sub-calls — R2-P3-S05-L1 reserveReviewerSend.)
           const execCtx = buildExecCtx();
 
           const fullText = await streamOpenAICompatible(

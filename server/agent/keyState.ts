@@ -236,6 +236,11 @@ export async function reserveDailyUse(provider: string, apiKey: string, ownerUid
     await loadEntries();
     const now = Date.now();
     const entry = getOrCreate(provider, apiKey, ownerUid);
+    // R2-P3-S05-L4: a persisted-disabled (401) key must never reserve
+    // a send, whatever the caller's in-memory stats believe — a
+    // cross-account stats prune could revive it in selectBestKey,
+    // and this gate is the last line before the provider call.
+    if (entry.status === 'disabled') return false;
     const budget = dailyBudgetFor(provider);
     if (budget !== undefined) {
       if ((provider || '').toLowerCase() === 'gemini') {

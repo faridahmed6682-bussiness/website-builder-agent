@@ -469,29 +469,57 @@ async function generateFileKey(): Promise<Buffer> {
   }
   if (present) {
     const backup = `${KEY_FILE}.corrupt-${String(Date.now())}-${String(process.pid)}`;
+    let claimedByUs = true;
     try {
       await fs.rename(KEY_FILE, backup);
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
-      // Another process claimed it first — use whatever it leaves.
-      const raced = await readExistingFileKey();
-      if (raced) return raced;
-    }
-    const claimed = parseKey(await fs.readFile(backup, 'utf-8').catch(() => ''));
-    if (claimed) {
-      try {
-        await fs.link(backup, KEY_FILE);
-        await fs.unlink(backup).catch(() => undefined);
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException)?.code === 'EEXIST') {
-          const current = await readExistingFileKey();
-          if (current) return current;
-        }
-        throw err;
+      claimedByUs = false;
+      // Another process claimed it first. R2-P3-S05-L5: between its
+      // rename and its restore/generate the key file is absent —
+      // generating our own key in that window orphans the claimed
+      // original. Wait briefly for the claimer to leave a valid key
+      // file; only a claimer that never reappears (crash) falls
+      // through to the exclusive-create below, and even then the
+      // claimed backup stays a decryption candidate (see
+      // getDecryptionKeys), so nothing is orphaned.
+      for (let i = 0; i < 200; i++) {
+        const raced = await readExistingFileKey();
+        if (raced) return raced;
+        await new Promise((resolve) => setTimeout(resolve, 10));
       }
-      return claimed;
     }
-    console.error(`[user-key-pools] Key-pool encryption key file is corrupt — preserved as ${backup}; generating a new key. Keys encrypted with the old key can no longer be decrypted and must be re-added.`);
+    if (claimedByUs) {
+      // R2-P3-S05-L5: a backup READ error is not "corrupt" — the old
+      // catch-to-empty sent a valid claimed key down the
+      // generate-a-replacement path on a transient IO error. Only a
+      // successful read that does not parse is corrupt; read errors
+      // propagate with the backup left in place.
+      const claimed = parseKey(await fs.readFile(backup, 'utf-8'));
+      if (claimed) {
+        try {
+          await fs.link(backup, KEY_FILE);
+          await fs.unlink(backup).catch(() => undefined);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code === 'EEXIST') {
+            // A third process created its own key in the restore
+            // window. Adopt the file's key as primary but KEEP the
+            // claimed backup: getDecryptionKeys consults
+            // .corrupt-* backups as decryption candidates, so pool
+            // keys encrypted under the claimed original still
+            // decrypt instead of being silently orphaned.
+            const current = await readExistingFileKey();
+            if (current) {
+              console.error(`[user-key-pools] Key-pool encryption key conflict: another process created a new key file while a valid claimed key was being restored. The claimed key is preserved as ${backup} and remains a decryption candidate; new keys encrypt under the current key file.`);
+              return current;
+            }
+          }
+          throw err;
+        }
+        return claimed;
+      }
+      console.error(`[user-key-pools] Key-pool encryption key file is corrupt — preserved as ${backup}; generating a new key. Keys encrypted with the old key can no longer be decrypted and must be re-added.`);
+    }
   }
   const generated = crypto.randomBytes(32);
   // R2-P1-S05-L3: exclusive create — the in-process shared promise
@@ -538,6 +566,22 @@ async function getDecryptionKeys(): Promise<Buffer[]> {
   // L6: an unreadable file key yields no candidate here (decryption
   // fails closed to null) — generation is the path that must refuse.
   push(await readExistingFileKey().catch(() => null));
+  // R2-P3-S05-L5: corrupt-claim backups are decryption candidates.
+  // A claimed file that actually held a valid key (restore-window
+  // race, or a claim whose restore lost to an interloper's key)
+  // survives only as key-pool-enc-key.corrupt-<ts>-<pid>; without
+  // consulting it, every pool key encrypted under that original is
+  // orphaned. Decryption-only: encryption always uses the primary
+  // key above. Unparsable/unreadable backups yield no candidate.
+  try {
+    const names = (await fs.readdir(DATA_DIR))
+      .filter((n) => n.startsWith('key-pool-enc-key.corrupt-'))
+      .sort()
+      .slice(-16);
+    for (const name of names) {
+      push(parseKey(await fs.readFile(path.join(DATA_DIR, name), 'utf-8').catch(() => '')));
+    }
+  } catch { /* no data dir yet — no backups */ }
   return out;
 }
 
