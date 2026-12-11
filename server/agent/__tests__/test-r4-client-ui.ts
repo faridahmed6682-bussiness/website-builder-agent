@@ -253,7 +253,7 @@ check('S05 L4 (no regression): the poll tick still checks r.ok first', () => {
 check('R2P1 S26 M1: single-key mutations await the checked sync and revert on failure', () => {
   assertPresent(SECRETS, 'await savePoolKeysAndSync(', 'checked sync call');
   assertPresent(SECRETS, 'await applyPoolChange(', 'mutations route through the shared checked path');
-  assertPresent(SECRETS, 'localStorage.setItem(poolStorageKey(), JSON.stringify(prev))', 'failed sync reverts the local list');
+  assertPresent(SECRETS, 'writeListGuarded(poolStorageKey(), prev)', 'failed sync reverts the local list (guarded, r2p2-s26 M2)');
   assertPresent(SECRETS, 'setSyncError(', 'sync failure is surfaced');
   assertAbsent(SECRETS, 'addPoolKey', 'old fire-and-forget add wrapper is gone');
   assertAbsent(SECRETS, 'updatePoolKey(', 'old fire-and-forget update wrapper is gone');
@@ -289,21 +289,23 @@ for (const name of [
 ] as const) {
   check(`R2P1 S26 M2: ${name} parses via parseToolResponse, never raw res.json()`, () => {
     const body = runnerBody(TOOLS, name);
-    assertPresent(body, 'parseToolResponse(res)', 'checked parse');
-    assertPresent(body, 'if (error) { setOutput(`Error: ${error}`); return; }', 'failure surfaces as Error output');
+    // r2p2-s26 M7: runners go through postTool/getTool, which parse
+    // via parseToolResponse and throw the error into execute().
+    assert.ok(/\b(postTool|getTool)\(/.test(body), 'runner uses the checked postTool/getTool path');
+    assertPresent(TOOLS, 'const parsed = await parseToolResponse(res);', 'checked parse in postTool/getTool');
     assertAbsent(body, 'await res.json()', 'raw res.json() must not remain in the runner');
   });
 }
 // L3 — pipeline copy uses the live skill count.
 check('R2P1 S26 L3: pipeline tab shows the live skill count, not a hardcoded 25', () => {
-  assertPresent(TOOLS, '{skills.length}টি ডোমেন স্কিলের', 'live count in the pipeline copy');
+  assertPresent(TOOLS, '{skillsCountLabel}টি ডোমেন স্কিলের', 'live count in the pipeline copy');
   assertAbsent(TOOLS, '২৫টি ডোমেন স্কিলের', 'hardcoded count is gone');
 });
 // L8 — Copy claims success only when the clipboard write succeeds.
 check('R2P1 S26 L8: copy sets Copied only on clipboard success, Copy failed on rejection', () => {
-  assertPresent(TOOLS, 'await navigator.clipboard.writeText(output)', 'awaited clipboard write');
+  assertPresent(TOOLS, 'await navigator.clipboard.writeText(output.text)', 'awaited clipboard write');
   assertPresent(TOOLS, 'Copy failed', 'failure label');
-  assertAbsent(TOOLS, 'void navigator.clipboard.writeText(output)', 'voided write is gone');
+  assertAbsent(TOOLS, 'void navigator.clipboard.writeText(', 'voided write is gone');
 });
 // L4 — iPadOS 13+ (desktop UA) is detected as iOS.
 check('R2P1 S26 L4: PWA guide detects iPadOS 13+ via MacIntel + touch points', () => {

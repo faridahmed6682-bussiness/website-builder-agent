@@ -217,7 +217,9 @@ check('S05 M6: browser toolbar is a single scrollable row', () => {
 // --- R1 voice M3: transcribe has an overall deadline, client + server ---
 check('R1 voice M3: transcribe fetch has a 30 s timeout with a plain error', () => {
   assertPresent(VOICE_INPUT, 'TRANSCRIBE_FETCH_TIMEOUT_MS = 30_000', 'VoiceInput timeout const');
-  assertPresent(VOICE_INPUT, 'signal: AbortSignal.timeout(TRANSCRIBE_FETCH_TIMEOUT_MS)', 'VoiceInput fetch timeout');
+  // r2p2-s26 M5: owned AbortController (cancellable) + 30 s timer.
+  assertPresent(VOICE_INPUT, 'signal: controller.signal', 'VoiceInput fetch timeout');
+  assertPresent(VOICE_INPUT, '}, TRANSCRIBE_FETCH_TIMEOUT_MS);', 'VoiceInput timeout timer');
   assertPresent(VOICE_INPUT, 'Transcription timed out — try again.', 'VoiceInput plain timeout error');
 });
 check('R1 voice M3: server transcribe loop has a 30 s overall deadline', () => {

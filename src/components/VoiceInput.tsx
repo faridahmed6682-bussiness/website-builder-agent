@@ -15,6 +15,11 @@ import { ensureAudioContext } from './voiceTtsPlayer';
  * come. */
 export const TRANSCRIBE_FETCH_TIMEOUT_MS = 30_000;
 
+/** L7 (r2p2-s26): hard cap on one recording — a forgotten recording
+ * used to grow until the server's 413. Auto-stops (and transcribes)
+ * at the cap. */
+export const MAX_RECORDING_MS = 120_000;
+
 interface VoiceInputProps {
   onTranscript: (text: string) => void;
   disabled?: boolean;
@@ -113,43 +118,85 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({
   // getUserMedia that resolves after unmount stops its stream
   // instead of starting a recorder nobody can stop (hot mic).
   const startGenerationRef = useRef(0);
+  // M5 (r2p2-s26): generation + abort ownership for transcription.
+  // Tapping during 'transcribing' used to only flip local state — the
+  // fetch still settled, injected the cancelled transcript, and could
+  // corrupt a newer recording. Every take bumps the generation; cancel,
+  // unmount and a new take abort the fetch and invalidate its settle.
+  const generationRef = useRef(0);
+  const transcribeAbortRef = useRef<AbortController | null>(null);
+  const recordTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
+  const onTranscriptRef = useRef(onTranscript);
+  onTranscriptRef.current = onTranscript;
 
-  const stopAll = () => {
-    try { recogRef.current?.stop(); } catch { /* recognition may already be stopped */ }
-    try {
-      if (recorderRef.current?.state === 'recording') recorderRef.current.stop();
-    } catch { /* recorder may already be stopped */ }
+  const clearRecordTimer = () => {
+    if (recordTimerRef.current) {
+      clearTimeout(recordTimerRef.current);
+      recordTimerRef.current = null;
+    }
+  };
+
+  const cancelTranscription = () => {
+    generationRef.current += 1;
+    try { transcribeAbortRef.current?.abort(); } catch { /* already settled */ }
+    transcribeAbortRef.current = null;
+  };
+
+  const stopRecognition = () => {
+    generationRef.current += 1;
+    clearRecordTimer();
+    const recog = recogRef.current;
+    recogRef.current = null;
+    startingRef.current = false;
+    if (recog) {
+      recog.onresult = null;
+      recog.onerror = null;
+      recog.onend = null;
+      try { recog.stop(); } catch { /* recognition may already be stopped */ }
+    }
   };
 
   // R1 voice L6: unmount mid-recording must not leave the mic hot.
-  // stopAll() ends recognition/recording; the recorder's stream tracks
-  // are stopped directly (recorder.onstop also stops them, but it is
-  // detached here so an unmount never fires a post-unmount transcribe).
-  // Contrast VoiceCall.tsx, which already ends the call on unmount.
+  // M5 (r2p2-s26): unmount also aborts/invalidates an in-flight
+  // transcription so it never fires onTranscript after unmount.
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
       startGenerationRef.current += 1;
+      mountedRef.current = false;
+      cancelTranscription();
       const recorder = recorderRef.current;
       if (recorder) recorder.onstop = null;
-      stopAll();
+      stopRecognition();
+      try {
+        if (recorder?.state === 'recording') recorder.stop();
+      } catch { /* recorder may already be stopped */ }
       try {
         recorder?.stream.getTracks().forEach((t) => { t.stop(); });
       } catch { /* stream already stopped */ }
     };
-    // stopAll is stable by construction (refs + setState only).
+    // Helpers are stable by construction (refs + setState only).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const transcribeBlob = async (blob: Blob) => {
+  const transcribeBlob = async (blob: Blob, gen: number) => {
+    const isCurrent = () => mountedRef.current && gen === generationRef.current;
+    if (!isCurrent()) return;
     setState('transcribing');
+    const controller = new AbortController();
+    transcribeAbortRef.current = controller;
+    const timer = setTimeout(() => {
+      try { controller.abort(new DOMException('Transcription timed out', 'TimeoutError')); } catch { controller.abort(); }
+    }, TRANSCRIBE_FETCH_TIMEOUT_MS);
     try {
       const res = await fetch('/api/voice/transcribe', {
         method: 'POST',
         headers: { 'Content-Type': blob.type || 'audio/webm' },
         body: blob,
-        // R1 voice M3: the fetch never outlives the server's 30 s
-        // failover deadline.
-        signal: AbortSignal.timeout(TRANSCRIBE_FETCH_TIMEOUT_MS),
+        signal: controller.signal,
       });
+      if (!isCurrent()) return; // cancelled / superseded / unmounted
       // R4 voice R4-2: a non-JSON error body (e.g. the HTML 413 from the
       // 10 MB transcribe cap in server.ts) must not surface as a raw
       // JSON.parse SyntaxError in the bubble — mirror the guard the TTS
@@ -157,21 +204,27 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({
       // before any parse is attempted.
       if (res.status === 413) throw new Error('Recording too long — try a shorter hold.');
       const data: unknown = await res.json().catch(() => null);
+      if (!isCurrent()) return;
       if (!data) throw new Error('Transcription failed — try again.');
       if (!res.ok) throw new Error((isRecord(data) ? asString(data.error) : undefined) || 'Transcription failed');
       const text = isRecord(data) ? asString(data.text) : undefined;
-      if (text) onTranscript(text);
+      if (text) onTranscriptRef.current(text);
       else setError('No speech detected.');
       setState(text ? 'idle' : 'error');
     } catch (e: unknown) {
-      // R1 voice M3: an aborted fetch is a timeout, not a generic
-      // failure — say so plainly instead of showing the DOMException.
-      if (e instanceof Error && e.name === 'AbortError') {
+      if (!isCurrent()) return; // our own cancel — stay silent
+      // L7 (r2p2-s26): AbortSignal.timeout rejects with TimeoutError,
+      // not AbortError — accept both for the friendly line.
+      const name = isRecord(e) && typeof e.name === 'string' ? e.name : '';
+      if (name === 'AbortError' || name === 'TimeoutError') {
         setError('Transcription timed out — try again.');
       } else {
         setError(errorMessage(e));
       }
       setState('error');
+    } finally {
+      clearTimeout(timer);
+      if (transcribeAbortRef.current === controller) transcribeAbortRef.current = null;
     }
   };
 
@@ -179,20 +232,46 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({
     // Speaking state: tapping the mic stops the spoken reply (End),
     // it never starts a second recording over playback.
     if (speaking) { onStopSpeaking?.(); return; }
-    // M6: a tap while getUserMedia is still pending is a no-op — the
-    // first tap's recorder is already starting; starting a second one
-    // would orphan the first mic/stream.
+    if (state === 'listening') {
+      if (recogRef.current) {
+        // Stop-tap ends the take and KEEPS the transcript (recog.stop()
+        // fires a final onresult) — only the transcribing tap cancels.
+        // Handlers stay attached; onresult/onend settle the state.
+        clearRecordTimer();
+        try { recogRef.current.stop(); } catch { /* already stopped */ }
+      } else {
+        // Recorder stop fires onstop, which transcribes this take.
+        clearRecordTimer();
+        try {
+          if (recorderRef.current?.state === 'recording') recorderRef.current.stop();
+        } catch { /* recorder may already be stopped */ }
+      }
+      return;
+    }
+    if (state === 'transcribing') {
+      // M5 (r2p2-s26): cancel means cancel — abort the fetch and
+      // invalidate its settle so no transcript is injected.
+      cancelTranscription();
+      setError('');
+      setState('idle');
+      return;
+    }
+    // M6/L7: a tap while a take is starting (getUserMedia pending or a
+    // SpeechRecognition just created) is a no-op — starting a second
+    // one would orphan the first mic/recogniser and duplicate text.
     if (startingRef.current) return;
-    if (state === 'listening' || state === 'transcribing') { stopAll(); setState('idle'); return; }
     setError('');
     // Warm the shared AudioContext on this tap gesture — browsers block
     // autoplay otherwise, and the spoken reply arrives later, outside
     // any gesture. Harmless when playback is never used.
     ensureAudioContext();
+    const gen = ++generationRef.current;
+    const isCurrent = () => mountedRef.current && gen === generationRef.current;
     const win = window as unknown as WindowWithSpeechRecognition;
     const SR = win.SpeechRecognition || win.webkitSpeechRecognition;
     if (SR) {
       try {
+        startingRef.current = true;
         const recog = new SR();
         recogRef.current = recog;
         // R2 voice N6: 'bn-BD' is the DEFAULT only — Web Speech has no
@@ -201,21 +280,48 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({
         recog.lang = 'bn-BD';
         recog.interimResults = false;
         recog.maxAlternatives = 1;
+        let settled = false;
         recog.onresult = (ev: SpeechRecognitionEvent) => {
+          if (settled || !isCurrent()) return;
+          settled = true;
+          clearRecordTimer();
+          startingRef.current = false;
+          if (recogRef.current === recog) recogRef.current = null;
           // L3 (slice 26): never dereference an empty results list.
           const text = ev.results?.[0]?.[0]?.transcript || '';
           setState('idle');
-          if (text) onTranscript(text);
+          if (text) onTranscriptRef.current(text);
         };
-        recog.onerror = () => { setState('error'); setError('Speech recognition failed — try again.'); };
+        recog.onerror = () => {
+          if (settled || !isCurrent()) return;
+          settled = true;
+          clearRecordTimer();
+          startingRef.current = false;
+          if (recogRef.current === recog) recogRef.current = null;
+          setState('error');
+          setError('Speech recognition failed — try again.');
+        };
         // C-MED-10: onend ALWAYS resets listening → idle. The old
         // `if (state !== 'idle')` read a stale closure, so the button
         // could stick in the listening state after a result arrived.
-        recog.onend = () => { setState((s) => (s === 'listening' ? 'idle' : s)); };
+        recog.onend = () => {
+          clearRecordTimer();
+          startingRef.current = false;
+          if (recogRef.current === recog) recogRef.current = null;
+          if (isCurrent()) setState((st) => (st === 'listening' ? 'idle' : st));
+        };
         recog.start();
         setState('listening');
+        // L7: cap the take; stop() lets a final result still fire.
+        recordTimerRef.current = setTimeout(() => {
+          try { recog.stop(); } catch { /* already stopped */ }
+        }, MAX_RECORDING_MS);
         return;
-      } catch { /* fall through to recorder */ }
+      } catch {
+        startingRef.current = false;
+        recogRef.current = null;
+        /* fall through to recorder */
+      }
     }
     // Fallback: record audio, send to Groq Whisper.
     // R2 voice N6: the server no longer forces `language: 'bn'` on the
@@ -230,9 +336,10 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({
       startingRef.current = true;
       const generation = startGenerationRef.current;
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      // R2-P2-S18-M3: unmounted during the permission prompt — stop
-      // the just-granted stream; never start the recorder.
-      if (generation !== startGenerationRef.current) {
+      // R2-P2-S18-M3 + S26-M5: unmounted/cancelled during the
+      // permission prompt — stop the just-granted stream; never
+      // start the recorder.
+      if (generation !== startGenerationRef.current || !isCurrent()) {
         stream.getTracks().forEach((t) => { t.stop(); });
         return;
       }
@@ -241,16 +348,26 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({
       chunksRef.current = [];
       recorder.ondataavailable = (e) => { if (e.data.size) chunksRef.current.push(e.data); };
       recorder.onstop = () => {
+        clearRecordTimer();
         stream.getTracks().forEach((t) => { t.stop(); });
+        if (!isCurrent()) return;
         const blob = new Blob(chunksRef.current, { type: recorder.mimeType || 'audio/webm' });
-        if (blob.size) void transcribeBlob(blob);
+        if (blob.size) void transcribeBlob(blob, gen);
         else setState('idle');
       };
       recorder.start();
       setState('listening');
+      // L7: auto-stop at the cap; onstop transcribes what was captured.
+      recordTimerRef.current = setTimeout(() => {
+        try {
+          if (recorder.state === 'recording') recorder.stop();
+        } catch { /* already stopped */ }
+      }, MAX_RECORDING_MS);
     } catch (e: unknown) {
-      setError('Microphone unavailable: ' + (errorMessage(e) || 'permission denied'));
-      setState('error');
+      if (isCurrent()) {
+        setError('Microphone unavailable: ' + (errorMessage(e) || 'permission denied'));
+        setState('error');
+      }
     } finally {
       startingRef.current = false;
     }
@@ -293,20 +410,26 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({
       )}
       <button
         onClick={() => void start()}
-        disabled={disabled}
+        // L7 (r2p2-s26): stop/cancel stays reachable even if `disabled`
+        // flips true mid-recording/transcription.
+        disabled={disabled && state !== 'listening' && state !== 'transcribing' && !speaking}
         title={
           speaking
             ? 'Speaking — tap to stop'
             : state === 'listening'
               ? 'Tap to stop recording'
-              : 'Voice input (Bengali) — tap and speak'
+              : state === 'transcribing'
+                ? 'Tap to cancel transcription'
+                : 'Voice input (Bengali) — tap and speak'
         }
         aria-label={
           speaking
             ? 'Speaking — tap to stop'
             : state === 'listening'
               ? 'Tap to stop recording'
-              : 'Voice input (Bengali) — tap and speak'
+              : state === 'transcribing'
+                ? 'Tap to cancel transcription'
+                : 'Voice input (Bengali) — tap and speak'
         }
         className={`p-2.5 rounded-xl transition-all flex items-center justify-center min-w-[44px] ${
           speaking

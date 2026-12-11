@@ -23,7 +23,7 @@ export const OfflineIndicator: React.FC = () => {
   // CoderView branch, chat input row in the fallback branch) instead of
   // bottom-4, where it covered the tab bar / input row while offline.
   return (
-    <div className="fixed bottom-24 left-4 z-50 flex items-center gap-2 px-3 py-1.5 bg-amber-500/15 border border-amber-500/30 text-amber-300 rounded-xl text-xs backdrop-blur-md shadow-xl animate-pulse">
+    <div role="status" aria-live="polite" className="fixed bottom-24 left-4 z-50 flex items-center gap-2 px-3 py-1.5 bg-amber-500/15 border border-amber-500/30 text-amber-300 rounded-xl text-xs backdrop-blur-md shadow-xl motion-safe:animate-pulse">
       <WifiOff className="w-3.5 h-3.5" />
       <span>অফলাইন মোড সক্রিয়</span>
     </div>

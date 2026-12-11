@@ -285,9 +285,9 @@ export const VoiceCall: React.FC<VoiceCallProps> = ({
           absolute bubble above the mic button at the bottom of the
           screen. R1 S05 M2: width is capped to the viewport. */}
       {isActive && (
-        <div className="fixed top-16 left-1/2 -translate-x-1/2 w-[min(22rem,calc(100vw-16px))] z-50 px-3 py-2.5 bg-slate-900/95 border border-slate-700 rounded-xl shadow-2xl">
+        <div className="fixed top-16 left-1/2 -translate-x-1/2 w-[min(22rem,calc(100vw-16px))] z-[120] px-3 py-2.5 bg-slate-900/95 border border-slate-700 rounded-xl shadow-2xl">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] font-semibold text-slate-200 truncate">
+            <span className="text-[11px] font-semibold text-slate-200 truncate" role="status" aria-live="polite">
               {stateLabel(callState, stateDetail)}
             </span>
             <span className={`w-2 h-2 rounded-full shrink-0 ${
@@ -319,20 +319,23 @@ export const VoiceCall: React.FC<VoiceCallProps> = ({
               assistant interim, and the assistant interim had no prefix
               at all. */}
           {interimUser && (
-            <p className="mt-2 text-[11px] text-slate-400 leading-snug truncate" title={interimUser}>
+            <p className="mt-2 text-[11px] text-slate-400 leading-snug truncate" title={interimUser} aria-live="polite">
               You: {interimUser}
             </p>
           )}
           {interimAssistant && (
-            <p className="mt-2 text-[11px] text-slate-400 leading-snug truncate" title={interimAssistant}>
+            <p className="mt-2 text-[11px] text-slate-400 leading-snug truncate" title={interimAssistant} aria-live="polite">
               Model: {interimAssistant}
             </p>
           )}
           <div className="flex items-center gap-2 mt-2.5">
             <button
               onClick={toggleMute}
-              disabled={callState !== 'listening' && callState !== 'speaking'}
-              className="flex-1 px-2 py-1.5 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 rounded-lg text-[11px] font-semibold text-white flex items-center justify-center gap-1.5"
+              // L12 (r2p2-s26): mute must work while connecting/waking —
+              // the mic opens before the socket connects, and the client
+              // preserves the muted flag across attempts, so pre-muting
+              // prevents brief unmuted streaming.
+              className="flex-1 px-2 py-1.5 bg-slate-800 hover:bg-slate-700 rounded-lg text-[11px] font-semibold text-white flex items-center justify-center gap-1.5"
               title={muted ? 'Unmute microphone' : 'Mute microphone'}
               aria-label={muted ? 'Unmute microphone' : 'Mute microphone'}
             >
@@ -354,7 +357,7 @@ export const VoiceCall: React.FC<VoiceCallProps> = ({
       {/* Error bubble — same C-MED-10 pattern as VoiceInput: visible above
           the button, never sr-only. */}
       {error && callState === 'error' && (
-        <div className="absolute bottom-full right-0 mb-2 w-[min(14rem,calc(100vw-32px))] z-50 px-3 py-2 bg-rose-950/95 border border-rose-500/40 rounded-xl text-[11px] text-rose-200 leading-snug shadow-2xl">
+        <div className="absolute bottom-full right-0 mb-2 w-[min(14rem,calc(100vw-32px))] z-[120] px-3 py-2 bg-rose-950/95 border border-rose-500/40 rounded-xl text-[11px] text-rose-200 leading-snug shadow-2xl">
           {error}
           {errorFallback && onRequestPushToTalk && (
             <button

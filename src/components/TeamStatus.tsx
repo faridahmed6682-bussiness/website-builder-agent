@@ -29,7 +29,7 @@ export const TeamStatus: React.FC<{ statuses: AgentStatus[] }> = ({ statuses }) 
   // Parallel Coder / Vision only light up when the server reports them.
   const byRole = new Map(statuses.map((s) => [s.role, s]));
   return (
-    <div className="flex flex-wrap items-center gap-2 max-w-4xl mx-auto w-full px-1 py-1">
+    <div className="flex flex-wrap items-center gap-2 max-w-4xl mx-auto w-full px-1 py-1" aria-live="polite">
       {ROLES.map(({ role, label }) => {
         const s = byRole.get(role);
         const dot = !s
@@ -40,11 +40,21 @@ export const TeamStatus: React.FC<{ statuses: AgentStatus[] }> = ({ statuses }) 
               ? 'bg-emerald-400'
               : 'bg-rose-400';
         const text = !s ? 'text-slate-500' : s.status === 'working' ? 'text-sky-300' : s.status === 'done' ? 'text-emerald-300' : 'text-rose-300';
+        const statusText = !s ? 'idle' : s.status;
         return (
-          <span key={role} className={`inline-flex items-center gap-1.5 text-[11px] font-medium ${text}`} title={s?.detail || label}>
-            <span className={`w-2 h-2 rounded-full ${dot}`} />
+          <span
+            key={role}
+            className={`inline-flex items-center gap-1.5 text-[11px] font-medium ${text}`}
+            title={s?.detail || label}
+            aria-label={`${label}: ${statusText}${s?.detail ? ` — ${s.detail}` : ''}`}
+          >
+            <span className={`w-2 h-2 rounded-full ${dot}`} aria-hidden="true" />
             {label}
-            {s?.status === 'working' ? '…' : s?.status === 'done' ? ' ✓' : s?.status === 'failed' ? ' ✕' : ''}
+            <span aria-hidden="true">{s?.status === 'working' ? '…' : s?.status === 'done' ? ' ✓' : s?.status === 'failed' ? ' ✕' : ''}</span>
+            <span className="sr-only">({statusText})</span>
+            {s?.detail && (s.status === 'failed' || s.status === 'working') && (
+              <span className="max-w-[150px] truncate font-normal text-slate-400" aria-hidden="true">{s.detail}</span>
+            )}
           </span>
         );
       })}

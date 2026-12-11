@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { 
   X, 
   Settings, 
@@ -14,6 +14,9 @@ import type { PairingInfo } from '../lib/serverAuth';
 
 /** Short "x minutes/hours/days ago" for a pairing's last-seen time. */
 function relativeTime(ts: number): string {
+  // L9 (r2p2-s26): a non-numeric / non-positive lastSeenAt used to
+  // render "NaNd ago".
+  if (!Number.isFinite(ts) || ts <= 0) return 'unknown';
   const diff = Date.now() - ts;
   if (diff < 60_000) return 'just now';
   if (diff < 3_600_000) return `${String(Math.floor(diff / 60_000))}m ago`;
@@ -106,28 +109,52 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   // L6 (r2p1-s26): a failed adoption — shown under the Paired browsers
   // list so it cannot be mistaken for a success.
   const [adoptError, setAdoptError] = useState<string | null>(null);
-  const loadPairings = async () => {
+  // L9 (r2p2-s26): generation guard — close/reopen (or an
+  // adopt-triggered reload racing the open load) could apply a stale
+  // list last. Only the latest load of the current open may apply.
+  const loadSeqRef = useRef(0);
+  const loadPairings = async (keepOnError = false): Promise<boolean> => {
+    const seq = ++loadSeqRef.current;
     try {
       const list = await fetchPairings();
+      if (seq !== loadSeqRef.current) return false;
       setPairings({ status: 'ready', pairings: list });
+      return true;
     } catch (e) {
-      setPairings({ status: e instanceof Error && e.message === 'not-owner' ? 'not-owner' : 'error' });
+      if (seq !== loadSeqRef.current) return false;
+      const notOwner = e instanceof Error && e.message === 'not-owner';
+      // A failed reload after a successful adopt must not replace the
+      // list (and hide the adoption) with a bare error state.
+      setPairings((prev) => (keepOnError && !notOwner && prev.status === 'ready'
+        ? prev
+        : { status: notOwner ? 'not-owner' : 'error' }));
+      return false;
     }
   };
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      loadSeqRef.current += 1; // invalidate any in-flight load
+      return;
+    }
     setPairings({ status: 'loading' });
     setAdoptError(null);
     void loadPairings();
-    void fetchOwnPairingStatus().then((s) => { setOwnPairingId(s.pairingId || ''); });
+    const seq = loadSeqRef.current;
+    void fetchOwnPairingStatus().then((s) => {
+      if (seq === loadSeqRef.current) setOwnPairingId(s.pairingId || '');
+    });
+    // loadPairings is re-created every render; reload on open only.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen]);
   const adopt = async (id: string) => {
     if (adoptingId) return;
     setAdoptingId(id);
     setAdoptError(null);
     try {
-      if (await adoptPairing(id)) await loadPairings();
-      else setAdoptError('Adoption failed — try again.');
+      if (await adoptPairing(id)) {
+        const reloaded = await loadPairings(true);
+        if (!reloaded) setAdoptError('Adopted as owner, but the list could not be refreshed — tap Refresh.');
+      } else setAdoptError('Adoption failed — try again.');
     } catch {
       // L6 (r2p1-s26): adoptPairing only returns res.ok, so a network
       // throw used to escape this try/finally as an unhandled rejection
@@ -254,7 +281,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           <div className="w-full p-3.5 rounded-xl bg-slate-900 border border-slate-800 text-left">
             <div className="flex items-center justify-between">
               <div className="font-bold text-white">Paired browsers</div>
-              {pairings.status === 'ready' && (
+              {(pairings.status === 'ready' || pairings.status === 'error') && (
                 <button
                   onClick={() => { void loadPairings(); }}
                   className="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg font-medium text-[11px] cursor-pointer"
@@ -270,7 +297,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div className="text-[11px] text-slate-400 mt-1">Only an owner browser can manage pairings. This browser is not an owner yet — ask the owner browser to adopt it from this list there.</div>
             )}
             {pairings.status === 'error' && (
-              <div className="text-[11px] text-slate-400 mt-1">Could not load paired browsers — try reopening Settings.</div>
+              <div className="text-[11px] text-slate-400 mt-1">Could not load paired browsers — tap Refresh to try again.</div>
             )}
             {pairings.status === 'ready' && pairings.pairings.length === 0 && (
               <div className="text-[11px] text-slate-400 mt-1">No browsers paired yet.</div>

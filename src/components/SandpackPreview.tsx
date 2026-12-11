@@ -75,14 +75,17 @@ function hashString(input: string): string {
   return (h >>> 0).toString(16);
 }
 
-function sanitizeTsForSandpack(code: string): string {
+function sanitizeTsForSandpack(code: string, isTypeScript: boolean): string {
   // Replace Vite-specific import.meta.env reads and strip relative .ts/.tsx/.js/.jsx extensions
   // (Vite's allowImportingTsExtensions style fails in Sandpack's CRA-TS bundler).
+  // M8 (r2p2-s26): the `as` cast is TypeScript-only — injecting it into
+  // .js/.jsx files was a syntax error that blanked JS previews. Plain
+  // JS gets the JS-valid form.
+  const envReplacement = isTypeScript
+    ? '((globalThis as { __NEXUS_ENV__?: Record<string, string | undefined> }).__NEXUS_ENV__ ?? {})'
+    : '(globalThis.__NEXUS_ENV__ ?? {})';
   return code
-    .replace(
-      /\bimport\.meta\.env\b/g,
-      '((globalThis as { __NEXUS_ENV__?: Record<string, string | undefined> }).__NEXUS_ENV__ ?? {})'
-    )
+    .replace(/\bimport\.meta\.env\b/g, envReplacement)
     .replace(
       /(\bfrom\s+|import\s*\(\s*|import\s+)(['"])(\.\.?\/[^'"]+?)\.(?:tsx|ts|jsx|js)\2/g,
       '$1$2$3$2'
@@ -107,8 +110,10 @@ function preparePublicHtml(rawHtml?: string): { html: string; hasTailwindCdn: bo
   }
 
   let html = rawHtml
-    // Remove Vite module entry <script type="module" src="...main..."> so Sandpack injects its own bundle cleanly
-    .replace(/<script\b[^>]*\btype\s*=\s*["']module["'][^>]*\bsrc\s*=\s*["'][^"']*(?:main|index)\.(?:tsx|jsx|ts|js)["'][^>]*>\s*<\/script>/gi, '')
+    // Remove the Vite entry script so Sandpack injects its own bundle
+    // cleanly — regardless of attribute order (L11 r2p2-s26:
+    // src-before-type used to survive and double-mount/404).
+    .replace(/<script\b[^>]*\bsrc\s*=\s*(?:"[^"]*(?:main|index)\.(?:tsx|jsx|ts|js)"|'[^']*(?:main|index)\.(?:tsx|jsx|ts|js)'|[^\s>]*(?:main|index)\.(?:tsx|jsx|ts|js))[^>]*>\s*<\/script>/gi, '')
     // Remove injected service worker registration if present inside Sandpack preview
     .replace(/<script[^>]*>[\s\S]*?Nexus PWA Service Worker[\s\S]*?<\/script>/gi, '');
 
@@ -158,7 +163,7 @@ export function prepareSandpackConfig(
     if (/\.css$/i.test(filePath)) {
       transformed = stripCssTailwindDirectives(code);
     } else if (/\.(tsx|jsx|ts|js)$/i.test(filePath)) {
-      transformed = sanitizeTsForSandpack(code);
+      transformed = sanitizeTsForSandpack(code, /\.(tsx|ts)$/i.test(filePath));
     }
 
     sandpackFiles[filePath] = { code: transformed };
@@ -352,6 +357,7 @@ const SandpackInner: React.FC<SandpackInnerProps> = ({
   // below changes this — no error path ever calls setShowConsole,
   // so an error can never auto-open the panel to a large height.
   const [showConsole, setShowConsole] = useState(false);
+  const [errorExpanded, setErrorExpanded] = useState(false);
   const lastRefreshRef = useRef(refreshNonce);
   const mountedSigRef = useRef(filesSignature);
 
@@ -403,16 +409,27 @@ const SandpackInner: React.FC<SandpackInnerProps> = ({
     onRuntimeErrorChange?.(Boolean(activeError));
   }, [activeError, onRuntimeErrorChange]);
 
+  useEffect(() => { setErrorExpanded(false); }, [rawError]);
+
   return (
     <div className="flex flex-col flex-1 h-full w-full min-h-0 bg-[#131314]">
-      {!fullscreen && activeError && (
-        <div className="bg-rose-950/90 border-b border-rose-500/40 px-3.5 py-2 flex items-center justify-between gap-3 flex-shrink-0">
-          <div className="flex items-center gap-2 min-w-0">
-            <AlertTriangle className="w-4 h-4 text-rose-400 flex-shrink-0" />
-            <div className="text-xs text-rose-200 truncate">
+      {activeError && (
+        <div className="bg-rose-950/90 border-b border-rose-500/40 px-3.5 py-2 flex items-start justify-between gap-3 flex-shrink-0">
+          <div className="flex items-start gap-2 min-w-0">
+            <AlertTriangle className="w-4 h-4 text-rose-400 flex-shrink-0 mt-0.5" />
+            {/* L11 (r2p2-s26): the banner also shows in fullscreen (a
+                broken fullscreen preview was just blank), and tapping
+                the message expands it past one truncated line. */}
+            <button
+              type="button"
+              onClick={() => { setErrorExpanded((v) => !v); }}
+              aria-expanded={errorExpanded}
+              title={errorExpanded ? 'Collapse error' : 'Tap to see the full error'}
+              className={`text-xs text-rose-200 text-left min-w-0 cursor-pointer ${errorExpanded ? 'whitespace-pre-wrap break-all max-h-32 overflow-y-auto' : 'truncate'}`}
+            >
               <span className="font-semibold text-rose-300">Sandpack Error · </span>
               <span className="font-mono">{activeError}</span>
-            </div>
+            </button>
           </div>
           <div className="flex items-center gap-1.5 flex-shrink-0">
             {onSendFixPrompt && (
@@ -508,6 +525,15 @@ const SandpackInner: React.FC<SandpackInnerProps> = ({
                 text-[11px] was 4 + 16.5 = 20.5px, 3.5px under the 24px floor.
                 The className-only sweep missed it because the button carries
                 no text-size class of its own. */}
+            {sandpack.status === 'timeout' && (
+              <button
+                type="button"
+                onClick={() => { setRuntimeError(null); setDismissedError(null); dispatch({ type: 'refresh' }); }}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-amber-300 hover:text-amber-200 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              >
+                Reload
+              </button>
+            )}
             <button
               type="button"
               onClick={() => { setShowConsole((v) => !v); }}

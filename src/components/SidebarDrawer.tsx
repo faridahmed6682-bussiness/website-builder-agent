@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   X,
   Plus,
@@ -19,6 +19,7 @@ import { getAllSessions, getSession, saveSession, deleteSession, duplicateSessio
 import { newSessionId } from '../lib/sessionId';
 import { deleteCloudSession } from '../lib/cloudSessionSync';
 import { GoogleSignInButton } from './GoogleSignInButton';
+import { useModalKeyboard } from '../lib/useModalKeyboard';
 import type { GoogleAuthState } from '../lib/useGoogleAuth';
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -82,6 +83,26 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
   const [cloudConvs, setCloudConvs] = useState<Array<{ id: string; title: string; updatedAtMs: number; source?: string }>>([]);
   const [continuingId, setContinuingId] = useState<string | null>(null);
   const [continueError, setContinueError] = useState<string | null>(null);
+  // M6 (r2p2-s26): one in-flight drawer action at a time — clone /
+  // continue / delete used to race each other (double-tap clone made
+  // two copies; two continues raced onSelectSession). The ref flips
+  // synchronously so a same-render double-tap is also stopped.
+  const [actionBusyId, setActionBusyId] = useState<string | null>(null);
+  const actionBusyRef = useRef<string | null>(null);
+  const beginAction = (id: string): boolean => {
+    if (actionBusyRef.current) return false;
+    actionBusyRef.current = id;
+    setActionBusyId(id);
+    setContinueError(null);
+    return true;
+  };
+  const endAction = () => {
+    actionBusyRef.current = null;
+    setActionBusyId(null);
+  };
+  // M9 (r2p2-s26): dialog semantics + Escape + focus trap/return,
+  // mirroring the modals.
+  const { dialogRef } = useModalKeyboard(isOpen, onClose);
 
   const loadSessions = () => {
     getAllSessions()
@@ -153,8 +174,8 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
   // continues from it.
   const handleContinueCloud = async (e: React.MouseEvent, id: string) => {
     e.stopPropagation();
+    if (!beginAction(id)) return;
     setContinuingId(id);
-    setContinueError(null);
     try {
       const res = await fetch(`/api/handoff/${encodeURIComponent(id)}/continue`, { method: 'POST' });
       const d: unknown = await res.json().catch(() => ({}));
@@ -180,14 +201,27 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
       } catch {
         // Keep the empty local copy below.
       }
-      await saveSession({
-        id: sessionId,
-        title: chatTitle || (typeof d.title === 'string' && d.title ? d.title : 'Untitled Project'),
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-        messages,
-        mode: 'general',
-      });
+      // M6 (r2p2-s26): never overwrite an existing local session under
+      // the returned id — least of all with the empty-messages copy
+      // when the pull-down failed.
+      const existing = await getSession(sessionId).catch(() => null);
+      if (existing) {
+        await saveSession({
+          ...existing,
+          title: chatTitle || existing.title,
+          updatedAt: Date.now(),
+          messages: messages.length > 0 ? messages : existing.messages,
+        });
+      } else {
+        await saveSession({
+          id: sessionId,
+          title: chatTitle || (typeof d.title === 'string' && d.title ? d.title : 'Untitled Project'),
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+          messages,
+          mode: 'general',
+        });
+      }
       loadSessions();
       onSelectSession(sessionId);
       onClose();
@@ -195,21 +229,41 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
       setContinueError('চালিয়ে যাওয়া যায়নি — আবার চেষ্টা করুন।');
     } finally {
       setContinuingId(null);
+      endAction();
     }
   };
 
   const handleDeleteSession = async (e: React.MouseEvent, id: string) => {
     e.stopPropagation();
+    if (actionBusyRef.current) return;
     // C-LOW-17: confirm before a destructive delete — one stray tap used
     // to wipe the whole session (chat + saved history) silently.
     const title = sessions.find((s) => s.id === id)?.title || 'Untitled Project';
     if (!window.confirm(`Delete "${title}"? Its chat history will be lost. This cannot be undone.`)) return;
-    await deleteSession(id);
-    void deleteCloudSession(id);
+    if (!beginAction(id)) return;
+    try {
+      await deleteSession(id);
+    } catch {
+      // M6 (r2p2-s26): an IndexedDB failure used to be an unhandled
+      // rejection with no message and no cloud delete attempted.
+      setContinueError('মুছে ফেলা যায়নি — আবার চেষ্টা করুন।');
+      endAction();
+      return;
+    }
+    // deleteCloudSession resolves false on failure (never throws) —
+    // surface it, or the "deleted" chat quietly reappears from sync.
+    const cloudDeleted = await deleteCloudSession(id).catch(() => false);
     loadSessions();
     if (currentSessionId === id) {
       onNewChat();
     }
+    // deleteCloudSession also resolves false when signed out (no cloud
+    // copy exists) — only warn a signed-in user whose cloud delete
+    // actually failed.
+    if (!cloudDeleted && googleAuth.user) {
+      setContinueError('এই ডিভাইস থেকে মুছে গেছে, কিন্তু ক্লাউড থেকে মোছা যায়নি — চ্যাটটি আবার ফিরে আসতে পারে।');
+    }
+    endAction();
   };
 
   // Clone / remix (Step 14): server copies projects/<id>/ + the stored
@@ -218,32 +272,56 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
   // server-side), fall back to a local-only duplicate.
   const handleCloneSession = async (e: React.MouseEvent, id: string) => {
     e.stopPropagation();
+    if (!beginAction(id)) return;
     try {
-      const res = await fetch(`/api/projects/${encodeURIComponent(id)}/clone`, { method: 'POST' });
-      const d: unknown = await res.json().catch(() => ({}));
-      if (res.ok && isRecord(d) && typeof d.sessionId === 'string' && d.sessionId) {
-        const src = await getSession(id);
-        if (src) await duplicateSession(src, d.sessionId, typeof d.title === 'string' ? d.title : undefined);
+      let serverCloneId: string | null = null;
+      let serverCloneTitle: string | undefined;
+      try {
+        const res = await fetch(`/api/projects/${encodeURIComponent(id)}/clone`, { method: 'POST' });
+        const d: unknown = await res.json().catch(() => ({}));
+        if (res.ok && isRecord(d) && typeof d.sessionId === 'string' && d.sessionId) {
+          serverCloneId = d.sessionId;
+          serverCloneTitle = typeof d.title === 'string' ? d.title : undefined;
+        }
+      } catch {
+        // Server unreachable — fall through to the local-only duplicate.
+      }
+      if (serverCloneId) {
+        // M6 (r2p2-s26): the server clone EXISTS now. Never fall back
+        // to a second local-only clone under a different id (that
+        // orphaned the server copy) and never select an id with no
+        // local session saved.
+        const src = await getSession(id).catch(() => null);
+        if (!src) {
+          setContinueError('সার্ভারে কপি তৈরি হয়েছে, কিন্তু এই ডিভাইসে মূল চ্যাটটি পাওয়া যায়নি — পেজ রিলোড করে আবার দেখুন।');
+          loadSessions();
+          return;
+        }
+        try {
+          await duplicateSession(src, serverCloneId, serverCloneTitle);
+        } catch {
+          setContinueError('সার্ভারে কপি তৈরি হয়েছে, কিন্তু এই ডিভাইসে সেভ করা যায়নি — পেজ রিলোড করে আবার চেষ্টা করুন।');
+          loadSessions();
+          return;
+        }
         loadSessions();
-        onSelectSession(d.sessionId);
+        onSelectSession(serverCloneId);
         onClose();
         return;
       }
-      const src = await getSession(id);
-      if (src) {
-        const copy = await duplicateSession(src, newSessionId());
-        loadSessions();
-        onSelectSession(copy.id);
-        onClose();
+      const src = await getSession(id).catch(() => null);
+      if (!src) {
+        setContinueError('কপি করা যায়নি — মূল চ্যাটটি পাওয়া যায়নি।');
+        return;
       }
+      const copy = await duplicateSession(src, newSessionId());
+      loadSessions();
+      onSelectSession(copy.id);
+      onClose();
     } catch {
-      const src = await getSession(id);
-      if (src) {
-        const copy = await duplicateSession(src, newSessionId());
-        loadSessions();
-        onSelectSession(copy.id);
-        onClose();
-      }
+      setContinueError('কপি করা যায়নি — আবার চেষ্টা করুন।');
+    } finally {
+      endAction();
     }
   };
 
@@ -258,7 +336,7 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
       />
 
       {/* Drawer */}
-      <div className="relative w-80 max-w-[85vw] bg-[#0b1329] border-r border-slate-800 flex flex-col h-full shadow-2xl z-10 animate-slide-right">
+      <div ref={dialogRef} role="dialog" aria-modal="true" aria-label="Menu — chats and settings" tabIndex={-1} className="relative w-80 max-w-[85vw] bg-[#0b1329] border-r border-slate-800 flex flex-col h-full shadow-2xl z-10 animate-slide-right">
         {/* Top Header */}
         <div className="p-4 border-b border-slate-800 flex items-center justify-between">
           <div className="flex items-center gap-2.5">
@@ -270,7 +348,8 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
               <span className="text-[10px] text-slate-400 font-mono">Build Orchestrator</span>
             </div>
           </div>
-          <button 
+          <button
+            data-modal-autofocus
             onClick={onClose}
             aria-label="Close menu"
             className="p-1.5 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 transition-colors"
@@ -309,7 +388,7 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
           </div>
 
           {continueError && (
-            <div className="p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-[11px] leading-relaxed">
+            <div role="alert" className="p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-[11px] leading-relaxed">
               {continueError}
             </div>
           )}
@@ -325,8 +404,25 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
               return (
                 <div
                   key={row.id}
+                  // M9 (r2p2-s26): session rows were mouse/touch-only —
+                  // keyboard users could not open a chat at all.
+                  role={isCloudOnly ? undefined : 'button'}
+                  tabIndex={isCloudOnly || sessionSwitchDisabled ? undefined : 0}
+                  aria-label={isCloudOnly ? undefined : `Open chat: ${row.title}`}
+                  aria-current={isSelected ? 'true' : undefined}
+                  onKeyDown={(e) => {
+                    // Nested Clone/Delete/Continue buttons keep their own
+                    // Enter/Space — never open the chat from their keypress.
+                    if (e.target !== e.currentTarget) return;
+                    if (isCloudOnly || sessionSwitchDisabled || actionBusyId) return;
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      onSelectSession(row.id);
+                      onClose();
+                    }
+                  }}
                   onClick={() => {
-                    if (isCloudOnly || sessionSwitchDisabled) return;
+                    if (isCloudOnly || sessionSwitchDisabled || actionBusyId) return;
                     onSelectSession(row.id);
                     onClose();
                   }}
@@ -360,7 +456,7 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
                   {isCloudOnly ? (
                     <button
                       onClick={(e) => { void handleContinueCloud(e, row.id); }}
-                      disabled={continuingId === row.id || sessionSwitchDisabled}
+                      disabled={continuingId === row.id || sessionSwitchDisabled || actionBusyId !== null}
                       className="flex-shrink-0 px-2 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-[11px] font-semibold transition-colors cursor-pointer"
                       title={sessionSwitchDisabled ? 'End the live call to switch chats' : 'অ্যাপের এই কথোপকথনটি এখানে চালিয়ে যান'}
                     >
@@ -376,7 +472,7 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
                           aria-labels matching the titles. */}
                       <button
                         onClick={(e) => { void handleCloneSession(e, row.id); }}
-                        disabled={sessionSwitchDisabled}
+                        disabled={sessionSwitchDisabled || actionBusyId !== null}
                         className="p-1.5 text-slate-500 hover:text-indigo-400 disabled:opacity-50 rounded transition-opacity"
                         title={sessionSwitchDisabled ? 'End the live call to switch chats' : 'Clone / remix this project'}
                         aria-label={sessionSwitchDisabled ? 'End the live call to switch chats' : 'Clone / remix this project'}
@@ -385,7 +481,7 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
                       </button>
                       <button
                         onClick={(e) => { void handleDeleteSession(e, row.id); }}
-                        disabled={sessionSwitchDisabled}
+                        disabled={sessionSwitchDisabled || actionBusyId !== null}
                         className="p-1.5 text-slate-500 hover:text-rose-400 rounded transition-opacity"
                         title="Delete session"
                         aria-label="Delete session"

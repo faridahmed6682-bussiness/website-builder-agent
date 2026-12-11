@@ -12,6 +12,7 @@ export const PWAInstallButton: React.FC = () => {
   const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const [isInstalled, setIsInstalled] = useState(false);
   const [isIOS, setIsIOS] = useState(false);
+  const [isMobile, setIsMobile] = useState(false);
   const [showGuideModal, setShowGuideModal] = useState(false);
   // R2 S05 M-B: Escape-to-close + focus into the dialog on open + focus
   // return on close (fallback: the More button, when the trigger is
@@ -31,6 +32,10 @@ export const PWAInstallButton: React.FC = () => {
     // points is an iPad, not a Mac.
     setIsIOS(/iphone|ipad|ipod/.test(ua)
       || (window.navigator.platform === 'MacIntel' && window.navigator.maxTouchPoints > 1));
+    // L10 (r2p2-s26): a desktop browser without a deferred prompt used
+    // to get the Android phone-menu guide. Branch on a mobile UA so
+    // desktop gets desktop instructions instead.
+    setIsMobile(/android|iphone|ipad|ipod|mobile/.test(ua));
 
     const handleBeforeInstallPrompt = (e: Event) => {
       e.preventDefault();
@@ -106,7 +111,7 @@ export const PWAInstallButton: React.FC = () => {
                   <Smartphone className="w-4 h-4" />
                 </div>
                 <div>
-                  <h3 className="text-sm font-bold text-white">মোবাইলে অ্যাপ ইন্সটল করুন</h3>
+                  <h3 className="text-sm font-bold text-white">{isIOS || isMobile ? 'মোবাইলে অ্যাপ ইন্সটল করুন' : 'কম্পিউটারে অ্যাপ ইন্সটল করুন'}</h3>
                   <p className="text-[11px] text-slate-400">Nexus AI PWA App</p>
                 </div>
               </div>
@@ -131,6 +136,20 @@ export const PWAInstallButton: React.FC = () => {
                   <div className="flex items-center gap-2">
                     <Download className="w-4 h-4 text-emerald-400 flex-shrink-0" />
                     <span>২. স্ক্রল করে <strong>&quot;Add to Home Screen&quot;</strong> সিলেক্ট করুন।</span>
+                  </div>
+                </div>
+              </div>
+            ) : !isMobile ? (
+              <div className="space-y-2.5 text-xs text-slate-300 leading-relaxed">
+                <p className="text-slate-200 font-medium">কম্পিউটারে (Chrome / Edge) ইন্সটল করতে:</p>
+                <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 space-y-2">
+                  <div className="flex items-center gap-2">
+                    <Download className="w-4 h-4 text-sky-400 flex-shrink-0" />
+                    <span>১. অ্যাড্রেস বারের ডানদিকে <strong>Install</strong> আইকনে ক্লিক করুন (থাকলে)।</span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <MoreVertical className="w-4 h-4 text-emerald-400 flex-shrink-0" />
+                    <span>২. না থাকলে ব্রাউজার উইন্ডোর উপরের ডানদিকের <strong>⋮ (Menu)</strong> থেকে <strong>&quot;Install app&quot;</strong> সিলেক্ট করুন। Firefox-এ এই অপশন নেই — Chrome বা Edge ব্যবহার করুন।</span>
                   </div>
                 </div>
               </div>

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   X,
   Key,
@@ -203,6 +203,30 @@ async function postTestKey(payload: Record<string, unknown>): Promise<{ res: Res
   return doPost();
 }
 
+/** M2 (r2p2-s26): remove server-rejected entries from a pool list.
+ * Rejections carry only name+provider (names repeat), so each
+ * rejection consumes ONE matching entry — preferring `preferId` (the
+ * just-added key) when it matches, else the last match. Exported for
+ * tests. */
+export function pruneRejectedKeys(
+  list: KeyConfig[],
+  rejected: Array<{ name?: string; provider?: string; reason?: string }>,
+  preferId?: string,
+): { kept: KeyConfig[]; pruned: KeyConfig[] } {
+  const kept = [...list];
+  const pruned: KeyConfig[] = [];
+  for (const r of rejected) {
+    const candidates = kept
+      .map((k, idx) => ({ k, idx }))
+      .filter(({ k }) => k.name === r.name && (!r.provider || k.provider === r.provider));
+    if (candidates.length === 0) continue;
+    const pick = candidates.find(({ k }) => k.id === preferId) ?? candidates[candidates.length - 1];
+    pruned.push(kept[pick.idx]);
+    kept.splice(pick.idx, 1);
+  }
+  return { kept, pruned };
+}
+
 export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onKeysUpdated, fallbackFocusSelector, googleAuth, onStartRepoWork }) => {
   // Google sign-in pool routing (2026-12-06): signed in, every read and
   // write below goes through the SIGNED-IN ACCOUNT's pool
@@ -225,6 +249,44 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
   const savePoolKeysAndSync = (keys: KeyConfig[]) => (signedIn && accountId
     ? saveAccountKeysAndSync(accountId, keys)
     : saveLocalKeysAndSync(keys));
+  // M1 (r2p2-s26): pool mutations are full-list replaces — serialise
+  // them on a promise chain so two taps during a slow sync cannot
+  // snapshot the same `prev` and silently revert each other. Each
+  // mutation re-reads the list inside the critical section.
+  const identityKey = signedIn && accountId ? accountId : 'local';
+  const identityRef = useRef(identityKey);
+  identityRef.current = identityKey;
+  const loadSeqRef = useRef(0);
+  const mutationChainRef = useRef<Promise<void>>(Promise.resolve());
+  const mutationCountRef = useRef(0);
+  const [poolBusy, setPoolBusy] = useState(false);
+  const importBusyRef = useRef(false);
+  const bulkBusyRef = useRef(false);
+  const modelsSeqRef = useRef<Record<string, number>>({});
+  const newProviderRef = useRef<ApiProviderId>('gemini');
+  const newModelRef = useRef('');
+  const useCustomModelInputRef = useRef(false);
+  const newApiKeyRef = useRef('');
+  const enqueuePoolMutation = <T,>(fn: () => Promise<T>): Promise<T> => {
+    mutationCountRef.current += 1;
+    setPoolBusy(true);
+    const run = mutationChainRef.current.then(fn, fn);
+    mutationChainRef.current = run.then(() => undefined, () => undefined);
+    return run.finally(() => {
+      mutationCountRef.current -= 1;
+      if (mutationCountRef.current <= 0) setPoolBusy(false);
+    });
+  };
+  // M2 (r2p2-s26): best-effort pool write — a quota/blocked-storage
+  // throw must never escape a rollback and swallow the error report.
+  const writeListGuarded = (storageKey: string, list: KeyConfig[]): boolean => {
+    try {
+      localStorage.setItem(storageKey, JSON.stringify(list));
+      return true;
+    } catch {
+      return false;
+    }
+  };
   // One-time import offer: this browser's local pool into the account
   // pool. Shown only while signed in, the account pool is empty and the
   // local pool is not — and only when the user taps it. Copy, never
@@ -235,23 +297,55 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
   const localPoolCount = getLocalKeys().filter((k) => (k.apiKey || '').trim()).length;
   const showImportOffer = signedIn && !!accountId && !importDismissed && !importDone
     && keys.length === 0 && localPoolCount > 0;
+  const [importBusy, setImportBusy] = useState(false);
   const handleImportLocalPool = async () => {
-    if (!accountId) return;
-    const local = getLocalKeys().filter((k) => (k.apiKey || '').trim());
-    const seen = new Set<string>();
-    const toImport = local.filter((k) => {
-      if (seen.has(k.apiKey)) return false;
-      seen.add(k.apiKey);
-      return true;
-    });
-    const sync = await saveAccountKeysAndSync(accountId, toImport);
-    if (!sync.ok) {
-      // Keep the offer visible — the import did not land.
-      return;
+    if (!accountId || importBusyRef.current) return;
+    importBusyRef.current = true;
+    setImportBusy(true);
+    try {
+      await enqueuePoolMutation(async () => {
+        const prev = getAccountKeys(accountId);
+        if (prev.length > 0) {
+          setSyncError('অ্যাকাউন্টে ইতিমধ্যে key আছে — import করা হয়নি।');
+          return;
+        }
+        const local = getLocalKeys().filter((k) => (k.apiKey || '').trim());
+        const seen = new Set<string>();
+        const toImport = local.filter((k) => {
+          if (seen.has(k.apiKey)) return false;
+          seen.add(k.apiKey);
+          return true;
+        });
+        const sync = await saveAccountKeysAndSync(accountId, toImport);
+        if (!sync.ok) {
+          // M3 (r2p2-s26): revert the local mirror and SAY it failed —
+          // the offer stays visible for a retry.
+          writeListGuarded(accountStorageKey(accountId), prev);
+          setSyncError(`Import করা যায়নি: ${sync.error || 'সার্ভারে সেভ করা যায়নি'} — আবার চেষ্টা করুন।`);
+          loadKeys();
+          return;
+        }
+        if (sync.rejected.length > 0) {
+          // M3: rejected keys are pruned locally (server pool is the
+          // truth builds use) and reported; importDone stays false.
+          const { kept, pruned } = pruneRejectedKeys(toImport, sync.rejected);
+          writeListGuarded(accountStorageKey(accountId), kept);
+          setSyncError(`সার্ভার ${String(pruned.length || sync.rejected.length)}টি key নেয়নি (${sync.rejected.map((r) => r.reason || r.name || 'rejected').join('; ')}) — বাকিগুলো অ্যাকাউন্টে গেছে। বাদ পড়া key গুলো নিচের ফর্মে আলাদা করে যোগ করুন।`);
+          loadKeys();
+          onKeysUpdated?.();
+          return;
+        }
+        setSyncError(null);
+        setImportDone(true);
+        loadKeys();
+        onKeysUpdated?.();
+      });
+    } catch (err: unknown) {
+      setSyncError(`Import করা যায়নি: ${errorMessage(err)} — আবার চেষ্টা করুন।`);
+    } finally {
+      importBusyRef.current = false;
+      setImportBusy(false);
     }
-    setImportDone(true);
-    loadKeys();
-    onKeysUpdated?.();
   };
   const [newKeyName, setNewKeyName] = useState('');
   const [newApiKey, setNewApiKey] = useState('');
@@ -261,11 +355,12 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
   const [customModelId, setCustomModelId] = useState('');
   const [newBaseUrl, setNewBaseUrl] = useState('https://models.inference.ai.azure.com');
   const [liveModelsByProvider, setLiveModelsByProvider] = useState<Record<string, ModelPreset[] | undefined>>({});
-  const [isFetchingModels, setIsFetchingModels] = useState(false);
+  // L3 (r2p2-s26): fetching/error are per-provider, generation-guarded.
+  const [fetchingModelsProvider, setFetchingModelsProvider] = useState<ApiProviderId | null>(null);
   // R3 N7: a failed "Refresh Live Models" fetch must say so — the
   // curated preset list stays, but the user must know it is the saved
   // list, not a fresh live one.
-  const [liveModelsError, setLiveModelsError] = useState<string | null>(null);
+  const [liveModelsError, setLiveModelsError] = useState<{ provider: ApiProviderId; message: string } | null>(null);
   // L2 (r2p1-s26): testing is tracked PER KEY id — the old single
   // `isTesting` string let two keys' Test buttons race, so the first
   // test to settle re-enabled the still-running one and overwrote the
@@ -280,8 +375,14 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
   // M1 (r2p1-s26): a single-key save whose server sync failed — shown
   // instead of pretending the change landed.
   const [syncError, setSyncError] = useState<string | null>(null);
-  const [testResult, setTestResult] = useState<{ id: string; success: boolean; message: string } | null>(null);
+  // L2 (r2p2-s26): test results are per key id — testing key B no
+  // longer erases key A's displayed result.
+  const [testResults, setTestResults] = useState<Record<string, { success: boolean; message: string }>>({});
   const [preferOnlyFreeKeys, setPreferOnlyFreeKeys] = useState(false);
+  newProviderRef.current = newProvider;
+  newModelRef.current = newModel;
+  useCustomModelInputRef.current = useCustomModelInput;
+  newApiKeyRef.current = newApiKey;
   const [stickyKeyId, setStickyKeyId] = useState<string | null>(null);
   const [poolRuntimeMap, setPoolRuntimeMap] = useState<Record<string, PoolEntry | undefined>>({});
   // Server-side env key pool (FreeLLMAPI + GEMINI_API_KEYS): names + live
@@ -303,7 +404,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
   const [bulkError, setBulkError] = useState<string | null>(null);
   const [bulkText, setBulkText] = useState('');
   const [bulkBusy, setBulkBusy] = useState(false);
-  type BulkResult = { provider: string; hint: string; status: 'added' | 'exists' | 'failed' | 'unrecognized'; message?: string };
+  type BulkResult = { provider: string; hint: string; line: string; status: 'added' | 'exists' | 'failed' | 'unrecognized'; message?: string };
   const [bulkResults, setBulkResults] = useState<BulkResult[]>([]);
 
   const detectProvider = (line: string): 'gemini' | 'groq' | 'openrouter' | null => {
@@ -314,132 +415,152 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
   };
 
   const handleAddBulkKeys = async () => {
+    if (bulkBusyRef.current) return;
     const lines = bulkText.split('\n').map((l) => l.trim()).filter(Boolean);
-    if (!lines.length || bulkBusy) return;
+    if (!lines.length) return;
     const normGroup = normalizeClientKeyGroup(bulkGroup);
     if (!normGroup.ok) {
       setBulkError(normGroup.reason);
       return;
     }
     setBulkError(null);
+    bulkBusyRef.current = true;
     setBulkBusy(true);
     setBulkResults([]);
+    try {
+      // M1 (r2p2-s26): bulk runs inside the same serial queue as
+      // single-key mutations, re-reading the pool when its turn comes.
+      await enqueuePoolMutation(async () => {
+        const existing = readPoolKeys();
+        const seen = new Set(existing.map((k) => k.apiKey));
+        const results: BulkResult[] = [];
+        const pendingEntries: Array<{ resultIdx: number; entry: KeyConfig }> = [];
+        let testKeyForbidden = false;
 
-    const existing = readPoolKeys();
-    const seen = new Set(existing.map((k) => k.apiKey));
-    const results: BulkResult[] = [];
-    const pendingEntries: Array<{ resultIdx: number; entry: KeyConfig }> = [];
-    let testKeyForbidden = false;
-
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      const provider = detectProvider(line);
-      const hint = `${line.slice(0, 4)}…`;
-      if (!provider) {
-        results.push({ provider: 'অচেনা', hint, status: 'unrecognized', message: 'প্রোভাইডার চেনা যায়নি — AIza / AQ. / gsk_ / sk-or-v1- দিয়ে শুরু হতে হবে।' });
-        continue;
-      }
-      if (seen.has(line)) {
-        results.push({ provider, hint, status: 'exists', message: 'এই key আগেই পুলে আছে।' });
-        continue;
-      }
-      seen.add(line);
-      const model = getProviderPreset(provider).models[0]?.id || 'gemini-3.8-flash';
-
-      // Verify sequentially before adding when caller can call test-key;
-      // non-owner pairings (403) fall back to server-side verifyNewSecretsKeys.
-      if (!testKeyForbidden) {
-        try {
-          const { res, data } = await postTestKey({
-            provider,
-            apiKey: line,
-            model,
-            draft: true,
-          });
-          if (res.status === 403) {
-            testKeyForbidden = true;
-          } else if (!data) {
-            results.push({ provider, hint, status: 'failed', message: SERVER_WAKING_MESSAGE });
+        for (let i = 0; i < lines.length; i++) {
+          const line = lines[i];
+          const provider = detectProvider(line);
+          const hint = `${line.slice(0, 4)}…`;
+          if (!provider) {
+            results.push({ provider: 'অচেনা', hint, line, status: 'unrecognized', message: 'প্রোভাইডার চেনা যায়নি — AIza / AQ. / gsk_ / sk-or-v1- দিয়ে শুরু হতে হবে।' });
             continue;
-          } else {
-            const body = asTestKeyResponse(data);
-            const ok = Boolean(res.ok && (body?.success || body?.valid));
-            if (!ok) {
-              results.push({ provider, hint, status: 'failed', message: body?.message || body?.error || 'Key যাচাই ব্যর্থ হয়েছে' });
+          }
+          if (seen.has(line)) {
+            results.push({ provider, hint, line, status: 'exists', message: 'এই key আগেই পুলে আছে।' });
+            continue;
+          }
+          seen.add(line);
+          const model = getProviderPreset(provider).models[0]?.id || 'gemini-3.8-flash';
+
+          // Verify sequentially before adding when caller can call test-key;
+          // non-owner pairings (403) fall back to server-side verifyNewSecretsKeys.
+          if (!testKeyForbidden) {
+            try {
+              const { res, data } = await postTestKey({
+                provider,
+                apiKey: line,
+                model,
+                draft: true,
+              });
+              if (res.status === 403) {
+                testKeyForbidden = true;
+              } else if (!data) {
+                results.push({ provider, hint, line, status: 'failed', message: SERVER_WAKING_MESSAGE });
+                continue;
+              } else {
+                const body = asTestKeyResponse(data);
+                const ok = Boolean(res.ok && (body?.success || body?.valid));
+                if (!ok) {
+                  results.push({ provider, hint, line, status: 'failed', message: body?.message || body?.error || 'Key যাচাই ব্যর্থ হয়েছে' });
+                  continue;
+                }
+              }
+            } catch (err: unknown) {
+              const message = errorMessage(err);
+              results.push({ provider, hint, line, status: 'failed', message: /Unexpected token|is not valid JSON/i.test(message) ? SERVER_WAKING_MESSAGE : message });
               continue;
             }
           }
-        } catch (err: unknown) {
-          const message = errorMessage(err);
-          results.push({ provider, hint, status: 'failed', message: /Unexpected token|is not valid JSON/i.test(message) ? SERVER_WAKING_MESSAGE : message });
-          continue;
-        }
-      }
 
-      const uniqueName = `${provider.toUpperCase()} (${model.split('/').pop() ?? model}) #${String(i + 1)}`;
-      const entry: KeyConfig = {
-        id: `key_${String(Date.now())}_${String(i)}_${Math.random().toString(36).slice(2, 6)}`,
-        provider,
-        name: uniqueName,
-        apiKey: line,
-        model,
-        isActive: true,
-        rpmLimit: provider === 'gemini' || provider === 'groq' ? 15 : 20,
-        status: 'healthy',
-        ...(normGroup.group ? { group: normGroup.group } : {}),
-      };
-      const resultIdx = results.push({ provider, hint, status: 'added' }) - 1;
-      pendingEntries.push({ resultIdx, entry });
-    }
+          const uniqueName = `${provider.toUpperCase()} (${model.split('/').pop() ?? model}) #${String(i + 1)}`;
+          const entry: KeyConfig = {
+            id: `key_${String(Date.now())}_${String(i)}_${Math.random().toString(36).slice(2, 6)}`,
+            provider,
+            name: uniqueName,
+            apiKey: line,
+            model,
+            isActive: true,
+            rpmLimit: provider === 'gemini' || provider === 'groq' ? 15 : 20,
+            status: 'healthy',
+            ...(normGroup.group ? { group: normGroup.group } : {}),
+          };
+          const resultIdx = results.push({ provider, hint, line, status: 'added' }) - 1;
+          pendingEntries.push({ resultIdx, entry });
+        }
 
-    if (pendingEntries.length > 0) {
-      const sync = await savePoolKeysAndSync([...existing, ...pendingEntries.map((p) => p.entry)]);
-      if (!sync.ok) {
-        // Best-effort rollback, never allowed to throw (R2-P1-S27-M1):
-        // when the sync failed on quota/blocked storage the lib write
-        // already threw, so this write throws the same
-        // QuotaExceededError — and the stored value is still `existing`
-        // anyway (setItem is atomic). An unguarded throw here skipped
-        // setBulkResults/setBulkBusy(false) and stranded the modal on
-        // its spinner with no result.
-        try {
-          localStorage.setItem(poolStorageKey(), JSON.stringify(existing));
-        } catch {
-          // Quota/blocked storage — nothing stored changed, so there is
-          // nothing to roll back; the failure is reported via results.
-        }
-        for (const p of pendingEntries) {
-          results[p.resultIdx] = { ...results[p.resultIdx], status: 'failed', message: sync.error || 'সার্ভারে সেভ করা যায়নি' };
-        }
-      } else if (sync.rejected.length > 0) {
-        const rejectedMap = new Map<string, string>();
-        for (const r of sync.rejected) {
-          if (r.name) rejectedMap.set(r.name, r.reason || 'Key যাচাই ব্যর্থ হয়েছে');
-        }
-        const keptEntries: KeyConfig[] = [];
-        for (const p of pendingEntries) {
-          const rejReason = rejectedMap.get(p.entry.name);
-          if (rejReason) {
-            results[p.resultIdx] = { ...results[p.resultIdx], status: 'failed', message: rejReason };
-          } else {
-            keptEntries.push(p.entry);
+        if (pendingEntries.length > 0) {
+          const sync = await savePoolKeysAndSync([...existing, ...pendingEntries.map((p) => p.entry)]);
+          if (!sync.ok) {
+            // Best-effort rollback, never allowed to throw (R2-P1-S27-M1).
+            writeListGuarded(poolStorageKey(), existing);
+            for (const p of pendingEntries) {
+              results[p.resultIdx] = { ...results[p.resultIdx], status: 'failed', message: sync.error || 'সার্ভারে সেভ করা যায়নি' };
+            }
+          } else if (sync.rejected.length > 0) {
+            // Each rejection consumes one pending entry (names repeat
+            // across batches — M2 r2p2-s26).
+            const reasonsByName = new Map<string, string[]>();
+            for (const r of sync.rejected) {
+              if (!r.name) continue;
+              const arr = reasonsByName.get(r.name) ?? [];
+              arr.push(r.reason || 'Key যাচাই ব্যর্থ হয়েছে');
+              reasonsByName.set(r.name, arr);
+            }
+            const keptEntries: KeyConfig[] = [];
+            for (const p of pendingEntries) {
+              const reasons = reasonsByName.get(p.entry.name);
+              const rejReason = reasons && reasons.length > 0 ? reasons.shift() : undefined;
+              if (rejReason) {
+                results[p.resultIdx] = { ...results[p.resultIdx], status: 'failed', message: rejReason };
+              } else {
+                keptEntries.push(p.entry);
+              }
+            }
+            // M4 (r2p2-s26): guarded — a quota throw here used to strand
+            // bulkBusy with no results shown.
+            if (!writeListGuarded(poolStorageKey(), [...existing, ...keptEntries])) {
+              setBulkError('ব্রাউজার স্টোরেজে সেভ করা যায়নি (quota/blocked) — পুল আবার লোড করে দেখুন।');
+            }
           }
         }
-        localStorage.setItem(poolStorageKey(), JSON.stringify([...existing, ...keptEntries]));
-      }
-    }
 
-    setBulkResults(results);
-    setBulkText('');
-    setBulkBusy(false);
-    loadKeys();
-    onKeysUpdated?.();
+        setBulkResults(results);
+        // M4 (r2p2-s26): keep failed/unrecognized lines in the box for
+        // retry — the paste used to be erased even when every key
+        // failed, with only a 4-char hint left to recover from.
+        const retryLines = results
+          .filter((r) => r.status === 'failed' || r.status === 'unrecognized')
+          .map((r) => r.line);
+        setBulkText(retryLines.join('\n'));
+        loadKeys();
+        onKeysUpdated?.();
+      });
+    } catch (err: unknown) {
+      setBulkError(errorMessage(err));
+    } finally {
+      // M4: busy always clears, whatever threw.
+      bulkBusyRef.current = false;
+      setBulkBusy(false);
+    }
   };
 
   const loadKeys = () => {
-    // Signed in: the account pool. Signed out: the local browser pool.
-    // The pool-status fetch below is server-scoped by the same identity,
-    // so the Server pool section shows the account's server keys too.
+    // L1 (r2p2-s26): identity + sequence guard — a slow pool-status
+    // response from a previous identity (or before a mutation) must
+    // never overwrite the current account's runtime map/sticky key.
+    const identity = identityKey;
+    if (identityRef.current !== identity) return;
+    const seq = ++loadSeqRef.current;
     const local = readPoolKeys();
     setKeys(local);
     setPreferOnlyFreeKeys(getPreferOnlyCustomKeys());
@@ -447,6 +568,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
     fetch('/api/secrets/pool-status')
       .then(r => parseJsonSafe(r))
       .then(data => {
+        if (seq !== loadSeqRef.current || identityRef.current !== identity) return;
         if (!data) return; // HTML wake-up page — keep previous pool state
         if (!isRecord(data)) return;
         const lastId = asString(data.lastSuccessfulKeyId);
@@ -474,10 +596,18 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
   useEffect(() => {
     if (isOpen) {
       loadKeys();
-      setTestResult(null);
+      setTestResults({});
       setSyncError(null);
       setImportDismissed(false);
       setImportDone(false);
+    } else {
+      // L13 (r2p2-s26): typed secrets do not linger in state across
+      // close/reopen (the modal stays mounted while closed).
+      loadSeqRef.current += 1;
+      setNewApiKey('');
+      setBulkText('');
+      setTestResults({});
+      setSyncError(null);
     }
     // loadKeys is re-created every render; the modal reloads on open and
     // on sign-in/out while open (googleAuth.user below), not on every render.
@@ -507,6 +637,11 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
   if (!isOpen) return null;
 
   const activePreset = getProviderPreset(newProvider);
+  const draftTestResult = testResults['__draft__'];
+  // L13 (r2p2-s26): pool-status is identity-scoped, so it also lists
+  // this pool's own keys — those already render below with runtime
+  // badges. The "Server pool (env)" section shows only the rest.
+  const serverOnlyPool = poolList.filter((entry) => !keys.some((k) => k.id === entry.id));
   const availableModels: ModelPreset[] = liveModelsByProvider[newProvider] || activePreset.models;
 
   const handleProviderChange = (prov: ApiProviderId) => {
@@ -522,8 +657,16 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
   };
 
   const handleFetchLiveModels = async (prov: ApiProviderId = newProvider, keyForAuth?: string, baseUrlForAuth?: string) => {
-    setIsFetchingModels(true);
-    setLiveModelsError(null);
+    // L3 (r2p2-s26): per-provider generation guard — a slow fetch for
+    // provider A settling after switching to B must not clear B's
+    // spinner, show A's error over B, or reset the user's model pick.
+    const seq = (modelsSeqRef.current[prov] ?? 0) + 1;
+    modelsSeqRef.current[prov] = seq;
+    const isCurrent = () => modelsSeqRef.current[prov] === seq;
+    setFetchingModelsProvider(prov);
+    setLiveModelsError((prev) => (prev?.provider === prov ? null : prev));
+    const controller = new AbortController();
+    const timer = setTimeout(() => { controller.abort(); }, 20_000);
     try {
       const res = await fetch('/api/secrets/models', {
         method: 'POST',
@@ -533,64 +676,83 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
           apiKey: keyForAuth || newApiKey.trim() || undefined,
           baseUrl: baseUrlForAuth || (prov === 'custom' || prov === 'freellmapi' ? newBaseUrl.trim() : undefined),
         }),
+        signal: controller.signal,
       });
       const data = await parseJsonSafe(res);
-      if (res.ok && isRecord(data)) {
-        const models = asModelPresets(data.models);
-        if (models.length > 0) {
-          setLiveModelsByProvider(prev => ({ ...prev, [prov]: models }));
-          if (!useCustomModelInput && prov === newProvider) {
-            setNewModel(models[0].id);
-          }
+      if (!isCurrent()) return;
+      const models = res.ok && isRecord(data) ? asModelPresets(data.models) : [];
+      if (models.length > 0) {
+        setLiveModelsByProvider(prev => ({ ...prev, [prov]: models }));
+        // Only touch the selection when this provider is still the
+        // one on screen, and preserve the user's pick if it survives.
+        if (prov === newProviderRef.current && !useCustomModelInputRef.current
+          && !models.some((m) => m.id === newModelRef.current)) {
+          setNewModel(models[0].id);
         }
       } else {
-        // R3 N7: a non-OK response is a failed refresh too — keep the
-        // curated preset list, but say so instead of silently showing it.
-        setLiveModelsError('Could not reach the provider — showing the saved list');
+        // R3 N7 + L3: non-OK, non-JSON and EMPTY lists are all a
+        // failed refresh — say so, keep the saved list.
+        setLiveModelsError({ provider: prov, message: 'Could not reach the provider — showing the saved list' });
       }
     } catch {
-      // R3 N7: keep the curated preset list if the fetch fails, but
-      // surface the failure — the list on screen is stale, not live.
-      setLiveModelsError('Could not reach the provider — showing the saved list');
+      if (isCurrent()) {
+        setLiveModelsError({ provider: prov, message: 'Could not reach the provider — showing the saved list' });
+      }
     } finally {
-      setIsFetchingModels(false);
+      clearTimeout(timer);
+      if (isCurrent()) {
+        setFetchingModelsProvider((prev) => (prev === prov ? null : prev));
+      }
     }
   };
 
-  // M1 (r2p1-s26): save a mutated pool through the CHECKED sync path.
-  // On failure the local list is reverted to `prev` (the sync already
-  // wrote `next` to localStorage before the POST) and the failure is
-  // surfaced, so a key never shows as saved while the server never got
-  // it — and a deleted/deactivated key never keeps being used by
-  // builds. `rejectName` (single-add only): the server may accept the
-  // save but reject this one key — that is a failure too.
-  const applyPoolChange = async (next: KeyConfig[], prev: KeyConfig[], rejectName?: string): Promise<boolean> => {
+  // M1 (r2p1-s26) + M1/M2 (r2p2-s26): save a mutated pool through the
+  // CHECKED sync path, serialised on the mutation queue with the list
+  // re-read inside the critical section. On sync failure the local
+  // list is reverted (guarded write) and the failure surfaced. ANY
+  // server rejection — not just the just-added key's — prunes the
+  // rejected entries locally and is reported, so the pool on screen
+  // never silently diverges from the pool builds use.
+  const applyPoolChange = (
+    mutate: (prev: KeyConfig[]) => KeyConfig[] | null,
+    preferRejectId?: string,
+  ): Promise<boolean> => enqueuePoolMutation(async () => {
+   try {
+    const prev = readPoolKeys();
+    const next = mutate(prev);
+    if (!next) return false;
     const sync = await savePoolKeysAndSync(next);
-    const rejection = rejectName ? sync.rejected.find((r) => r.name === rejectName) : undefined;
-    if (!sync.ok || rejection) {
-      localStorage.setItem(poolStorageKey(), JSON.stringify(prev));
-      setSyncError(rejection?.reason || sync.error || 'সার্ভারে সেভ করা যায়নি — আবার চেষ্টা করুন।');
+    if (!sync.ok) {
+      writeListGuarded(poolStorageKey(), prev);
+      setSyncError(sync.error || 'সার্ভারে সেভ করা যায়নি — আবার চেষ্টা করুন।');
       loadKeys();
       return false;
+    }
+    if (sync.rejected.length > 0) {
+      const { kept, pruned } = pruneRejectedKeys(next, sync.rejected, preferRejectId);
+      writeListGuarded(poolStorageKey(), kept);
+      setSyncError(`সার্ভার ${String(pruned.length || sync.rejected.length)}টি key নেয়নি (${sync.rejected.map((r) => r.reason || r.name || 'rejected').join('; ')}) — সেগুলো পুল থেকে বাদ দেওয়া হয়েছে।`);
+      loadKeys();
+      onKeysUpdated?.();
+      return !(preferRejectId && pruned.some((k) => k.id === preferRejectId));
     }
     setSyncError(null);
     loadKeys();
     onKeysUpdated?.();
     return true;
-  };
+   } catch (err: unknown) {
+    setSyncError(errorMessage(err));
+    loadKeys();
+    return false;
+   }
+  });
 
   const handleAddKey = async () => {
     if (!newApiKey.trim()) return;
     const chosenModel = useCustomModelInput ? customModelId.trim() : newModel;
     if (!chosenModel) return;
     const trimmedKey = newApiKey.trim();
-    const existing = readPoolKeys();
-    // L1 (r2p1-s26): the bulk form dedupes — the single form did not,
-    // so the same key could be added twice and waste rotation slots.
-    if (existing.some((k) => k.apiKey === trimmedKey)) {
-      setSyncError('এই key আগেই পুলে আছে।');
-      return;
-    }
+    const capturedApiKey = newApiKey;
     const entry = buildKeyConfig({
       name: newKeyName.trim() || `${newProvider.toUpperCase()} (${chosenModel.split('/').pop() ?? chosenModel})`,
       apiKey: trimmedKey,
@@ -600,30 +762,39 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
       isActive: true,
       rpmLimit: newProvider === 'gemini' || newProvider === 'groq' ? 15 : 20,
     });
-    const ok = await applyPoolChange([...existing, entry], existing, entry.name);
+    const ok = await applyPoolChange((existing) => {
+      // L1 (r2p1-s26): the bulk form dedupes — the single form did not,
+      // so the same key could be added twice and waste rotation slots.
+      // Checked inside the queue against the fresh list (M1 r2p2-s26).
+      if (existing.some((k) => k.apiKey === trimmedKey)) {
+        setSyncError('এই key আগেই পুলে আছে।');
+        return null;
+      }
+      return [...existing, entry];
+    }, entry.id);
     if (!ok) return;
-    setNewKeyName('');
-    setNewApiKey('');
-    setCustomModelId('');
-    setUseCustomModelInput(false);
+    // Only clear the form if the user has not typed a new key meanwhile.
+    if (newApiKeyRef.current === capturedApiKey) {
+      setNewKeyName('');
+      setNewApiKey('');
+      setCustomModelId('');
+      setUseCustomModelInput(false);
+    }
   };
 
   const handleUpdateKeyModel = async (id: string, model: string) => {
-    const prev = readPoolKeys();
-    await applyPoolChange(prev.map((k) => (k.id === id ? { ...k, model } : k)), prev);
+    await applyPoolChange((prev) => prev.map((k) => (k.id === id ? { ...k, model } : k)));
   };
 
   const handleDeleteKey = async (id: string) => {
     // C-LOW-17: confirm before a destructive delete — a key delete is
     // irreversible and one stray tap used to wipe it silently.
     if (!window.confirm('Delete this API key? This cannot be undone.')) return;
-    const prev = readPoolKeys();
-    await applyPoolChange(prev.filter((k) => k.id !== id), prev);
+    await applyPoolChange((prev) => prev.filter((k) => k.id !== id));
   };
 
   const handleToggleKey = async (id: string) => {
-    const prev = readPoolKeys();
-    await applyPoolChange(prev.map((k) => (k.id === id ? { ...k, isActive: !k.isActive } : k)), prev);
+    await applyPoolChange((prev) => prev.map((k) => (k.id === id ? { ...k, isActive: !k.isActive } : k)));
   };
 
   const handleTogglePreferOnlyFree = () => {
@@ -636,7 +807,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
     if (!newApiKey.trim() || testingIds.has('__draft__')) return;
     const chosenModel = (useCustomModelInput ? customModelId.trim() : newModel) || availableModels[0]?.id;
     markTesting('__draft__');
-    setTestResult(null);
+    setTestResults((prev) => { const next = { ...prev }; delete next['__draft__']; return next; });
     try {
       const { res, data } = await postTestKey({
         provider: newProvider,
@@ -645,21 +816,20 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
         baseUrl: newProvider === 'custom' || newProvider === 'freellmapi' ? newBaseUrl.trim() : undefined,
       });
       if (!data) {
-        setTestResult({ id: '__draft__', success: false, message: SERVER_WAKING_MESSAGE });
+        setTestResults((prev) => ({ ...prev, '__draft__': { success: false, message: SERVER_WAKING_MESSAGE } }));
         return;
       }
       const body = asTestKeyResponse(data);
       const ok = Boolean(res.ok && (body?.success || body?.valid));
-      setTestResult({
-        id: '__draft__',
+      setTestResults((prev) => ({ ...prev, '__draft__': {
         success: ok,
         message: ok
           ? (body?.message || `Valid (${chosenModel})!`)
           : (body?.message || body?.error || 'Failed to authenticate key'),
-      });
+      } }));
     } catch (err: unknown) {
       const message = errorMessage(err);
-      setTestResult({ id: '__draft__', success: false, message: /Unexpected token|is not valid JSON/i.test(message) ? SERVER_WAKING_MESSAGE : message });
+      setTestResults((prev) => ({ ...prev, '__draft__': { success: false, message: /Unexpected token|is not valid JSON/i.test(message) ? SERVER_WAKING_MESSAGE : message } }));
     } finally {
       clearTesting('__draft__');
     }
@@ -668,7 +838,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
   const handleTestKey = async (k: KeyConfig) => {
     if (testingIds.has(k.id)) return;
     markTesting(k.id);
-    setTestResult(null);
+    setTestResults((prev) => { const next = { ...prev }; delete next[k.id]; return next; });
     try {
       const { res, data } = await postTestKey({
         provider: k.provider,
@@ -677,21 +847,20 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
         baseUrl: k.baseUrl,
       });
       if (!data) {
-        setTestResult({ id: k.id, success: false, message: SERVER_WAKING_MESSAGE });
+        setTestResults((prev) => ({ ...prev, [k.id]: { success: false, message: SERVER_WAKING_MESSAGE } }));
         return;
       }
       const body = asTestKeyResponse(data);
       const ok = Boolean(res.ok && (body?.success || body?.valid));
-      setTestResult({
-        id: k.id,
+      setTestResults((prev) => ({ ...prev, [k.id]: {
         success: ok,
         message: ok
           ? (body?.message || `Valid (${k.model})!`)
           : (body?.message || body?.error || 'Failed to authenticate key'),
-      });
+      } }));
     } catch (err: unknown) {
       const message = errorMessage(err);
-      setTestResult({ id: k.id, success: false, message: /Unexpected token|is not valid JSON/i.test(message) ? SERVER_WAKING_MESSAGE : message });
+      setTestResults((prev) => ({ ...prev, [k.id]: { success: false, message: /Unexpected token|is not valid JSON/i.test(message) ? SERVER_WAKING_MESSAGE : message } }));
     } finally {
       clearTesting(k.id);
     }
@@ -752,18 +921,39 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
                 <button
                   type="button"
                   onClick={() => void handleImportLocalPool()}
-                  className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg font-semibold cursor-pointer"
+                  disabled={importBusy || poolBusy}
+                  className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-lg font-semibold cursor-pointer"
                 >
-                  অ্যাকাউন্টে নিন
+                  {importBusy ? 'নেওয়া হচ্ছে…' : 'অ্যাকাউন্টে নিন'}
                 </button>
                 <button
                   type="button"
                   onClick={() => { setImportDismissed(true); }}
-                  className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg font-semibold cursor-pointer"
+                  disabled={importBusy}
+                  className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-300 rounded-lg font-semibold cursor-pointer"
                 >
                   পরে
                 </button>
               </div>
+            </div>
+          )}
+
+          {/* L13 (r2p2-s26): syncError renders ONCE, sticky so a failure
+              from the pool list below is visible without scrolling up. */}
+          {(syncError || poolBusy) && (
+            <div className="sticky top-0 z-10 space-y-2">
+              {poolBusy && (
+                <div role="status" className="p-2 rounded-lg border border-sky-500/30 bg-sky-500/10 text-sky-300 text-[11px] flex items-center gap-1.5">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin flex-shrink-0" />
+                  <span>সার্ভারে সেভ হচ্ছে…</span>
+                </div>
+              )}
+              {syncError && (
+                <div role="alert" className="p-2 rounded-lg border border-rose-500/30 bg-rose-500/10 text-rose-300 text-[11px] flex items-center gap-1.5">
+                  <AlertCircle className="w-3.5 h-3.5 flex-shrink-0" />
+                  <span className="break-all">{syncError}</span>
+                </div>
+              )}
             </div>
           )}
 
@@ -824,12 +1014,12 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
                   <button
                     type="button"
                     onClick={() => void handleFetchLiveModels(newProvider)}
-                    disabled={isFetchingModels}
+                    disabled={fetchingModelsProvider === newProvider}
                     className="text-[10px] text-sky-400 hover:text-sky-300 flex items-center gap-1 cursor-pointer py-1.5 px-1"
                     title="Fetch live models from provider API"
                   >
-                    <RefreshCw className={`w-3 h-3 ${isFetchingModels ? 'animate-spin' : ''}`} />
-                    <span>{isFetchingModels ? 'Fetching...' : 'Refresh Live Models'}</span>
+                    <RefreshCw className={`w-3 h-3 ${fetchingModelsProvider === newProvider ? 'animate-spin' : ''}`} />
+                    <span>{fetchingModelsProvider === newProvider ? 'Fetching...' : 'Refresh Live Models'}</span>
                   </button>
                   {/* R3 N6: same unpadded ~15px text control, same fix. */}
                   <button
@@ -844,8 +1034,8 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
 
               {/* R3 N7: the refresh failed — the select below still shows
                   the saved (curated) list, and this line says so. */}
-              {liveModelsError && (
-                <p className="text-[10px] text-rose-400">{liveModelsError}</p>
+              {liveModelsError?.provider === newProvider && (
+                <p className="text-[10px] text-rose-400">{liveModelsError.message}</p>
               )}
 
               {useCustomModelInput ? (
@@ -897,23 +1087,16 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
               />
             </div>
 
-            {testResult?.id === '__draft__' && (
+            {draftTestResult && (
               <div
                 className={`p-2 rounded-lg border text-[11px] flex items-center gap-1.5 ${
-                  testResult.success
+                  draftTestResult.success
                     ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
                     : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
                 }`}
               >
-                {testResult.success ? <CheckCircle className="w-3.5 h-3.5 flex-shrink-0" /> : <AlertCircle className="w-3.5 h-3.5 flex-shrink-0" />}
-                <span className="break-all">{testResult.message}</span>
-              </div>
-            )}
-
-            {syncError && (
-              <div className="p-2 rounded-lg border border-rose-500/30 bg-rose-500/10 text-rose-300 text-[11px] flex items-center gap-1.5">
-                <AlertCircle className="w-3.5 h-3.5 flex-shrink-0" />
-                <span>{syncError}</span>
+                {draftTestResult.success ? <CheckCircle className="w-3.5 h-3.5 flex-shrink-0" /> : <AlertCircle className="w-3.5 h-3.5 flex-shrink-0" />}
+                <span className="break-all">{draftTestResult.message}</span>
               </div>
             )}
 
@@ -930,7 +1113,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
               <button
                 type="button"
                 onClick={() => void handleAddKey()}
-                disabled={!newApiKey.trim() || (useCustomModelInput && !customModelId.trim())}
+                disabled={!newApiKey.trim() || (useCustomModelInput && !customModelId.trim()) || poolBusy}
                 className="px-4 py-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-lg font-semibold flex items-center gap-1.5 cursor-pointer"
               >
                 <Plus className="w-3.5 h-3.5" />
@@ -952,6 +1135,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
               <label className="text-[10px] text-slate-400 mb-1 block">Gmail / Group নাম (ঐচ্ছিক — রোটেশন সব Gmail-এর মধ্যে ভাগ করে চলবে):</label>
               <input
                 type="text"
+                disabled={bulkBusy}
                 value={bulkGroup}
                 onChange={(e) => { setBulkGroup(e.target.value); setBulkError(null); }}
                 placeholder="e.g. account1@gmail.com বা gmail-1"
@@ -960,6 +1144,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
               {bulkError && <p className="text-[10px] text-rose-400 mt-1">{bulkError}</p>}
             </div>
             <textarea
+              disabled={bulkBusy}
               value={bulkText}
               onChange={(e) => { setBulkText(e.target.value); }}
               placeholder={'AIza… / AQ.…\ngsk_…\nsk-or-v1-…'}
@@ -970,7 +1155,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
               <button
                 type="button"
                 onClick={() => void handleAddBulkKeys()}
-                disabled={!bulkText.trim() || bulkBusy}
+                disabled={!bulkText.trim() || bulkBusy || poolBusy}
                 className="px-4 py-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-lg font-semibold flex items-center gap-1.5 cursor-pointer"
               >
                 {bulkBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />} সবগুলো যোগ করুন
@@ -1003,16 +1188,16 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
               project, so keys from different projects each carry their own
               Hydrogen quota. Limits shown here are OBSERVED (from 429s), never
               assumed numbers. */}
-          {poolList.length > 0 && (
+          {serverOnlyPool.length > 0 && (
             <div className="space-y-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h4 className="font-bold text-slate-300 text-[11px] uppercase tracking-wider">
-                  Server pool (env) — {poolList.filter(p => p.status === 'healthy').length} live / {poolList.length} keys
+                  Server pool (env) — {serverOnlyPool.filter(p => p.status === 'healthy').length} live / {serverOnlyPool.length} keys
                 </h4>
                 <span className="text-[10px] text-slate-500">values never shown • limits observed, not assumed</span>
               </div>
               <div className="space-y-1.5">
-                {poolList.map((p) => (
+                {serverOnlyPool.map((p) => (
                   <div key={p.id} className="flex items-center justify-between gap-2 px-3 py-2 bg-slate-900/60 border border-slate-800 rounded-lg">
                     <div className="flex items-center gap-2 min-w-0">
                       <span className={`w-2 h-2 rounded-full shrink-0 ${p.status === 'healthy' ? 'bg-emerald-400' : p.limitKind === 'rpd' ? 'bg-rose-400' : 'bg-amber-400'}`} />
@@ -1038,12 +1223,6 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
 
           {/* Key Pool List */}
           <div className="space-y-2.5">
-            {syncError && (
-              <div className="p-2 rounded-lg border border-rose-500/30 bg-rose-500/10 text-rose-300 text-[11px] flex items-center gap-1.5">
-                <AlertCircle className="w-3.5 h-3.5 flex-shrink-0" />
-                <span>{syncError}</span>
-              </div>
-            )}
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h4 className="font-bold text-slate-300 text-[11px] uppercase tracking-wider">
                 Active Free Keys Pool ({keys.filter(k => k.isActive).length}/{keys.length})
@@ -1079,6 +1258,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
                 const rpmUsed = runtime?.requestsThisMinute ?? 0;
                 const rpmCap = runtime?.rpmLimit ?? k.rpmLimit;
                 const cooldownLeft = runtime?.cooldownRemainingSec ?? 0;
+                const rowTestResult = testResults[k.id];
                 return (
                   <div
                     key={k.id}
@@ -1092,6 +1272,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
                             icon) + aria-label matching the title. */}
                         <button
                           onClick={() => { void handleToggleKey(k.id); }}
+                          disabled={poolBusy}
                           className="p-1.5 text-slate-400 hover:text-white cursor-pointer"
                           title={k.isActive ? 'Deactivate' : 'Activate'}
                           aria-label={k.isActive ? 'Deactivate' : 'Activate'}
@@ -1154,6 +1335,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
                             aria-label matching the title. */}
                         <button
                           onClick={() => { void handleDeleteKey(k.id); }}
+                          disabled={poolBusy}
                           className="p-1.5 text-slate-500 hover:text-rose-400 rounded-lg cursor-pointer"
                           title="Delete key"
                           aria-label="Delete key"
@@ -1167,6 +1349,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
                     <div className="flex flex-wrap items-center gap-2 pl-7">
                       <span className="text-[10px] text-slate-400">Model:</span>
                       <select
+                        disabled={poolBusy}
                         value={hasModelInPreset ? k.model : '__custom__'}
                         onChange={(e) => {
                           if (e.target.value !== '__custom__') {
@@ -1185,12 +1368,12 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
                         )}
                       </select>
 
-                      {testResult?.id === k.id && (
+                      {rowTestResult && (
                         <span className={`text-[10px] flex items-center gap-1 ${
-                          testResult.success ? 'text-emerald-400' : 'text-rose-400'
+                          rowTestResult.success ? 'text-emerald-400' : 'text-rose-400'
                         }`}>
-                          {testResult.success ? <CheckCircle className="w-3 h-3" /> : <AlertCircle className="w-3 h-3" />}
-                          <span className="truncate max-w-[220px]" title={testResult.message}>{testResult.message}</span>
+                          {rowTestResult.success ? <CheckCircle className="w-3 h-3" /> : <AlertCircle className="w-3 h-3" />}
+                          <span className="truncate max-w-[220px]" title={rowTestResult.message}>{rowTestResult.message}</span>
                         </span>
                       )}
                     </div>

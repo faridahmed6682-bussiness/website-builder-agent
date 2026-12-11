@@ -73,6 +73,9 @@ export function ensureAudioContext(): AudioContext | null {
 export function sanitizeForSpeech(text: string): string {
   return (text || '')
     .replace(/```[\s\S]*?```/g, ' ')
+    // L8 (r2p2-s26): an UNCLOSED fence (truncated reply) used to leave
+    // the code speakable — strip from a dangling fence to end-of-text.
+    .replace(/```[\s\S]*$/, ' ')
     .replace(/`([^`]*)`/g, '$1')
     .replace(/<[^>]*>/g, ' ')
     .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
@@ -279,8 +282,15 @@ export async function speakReply(text: string, opts: SpeakOptions = {}): Promise
       // AbortSignal's `aborted` flag is narrowed to false by control flow
       // after the first check, so it cannot see a stop here.
       if (speakSeq !== seq) return;
-      const samples = base64ToFloat32(audioBase64);
-      if (samples.length === 0) throw new Error('Voice reply audio was invalid.');
+      let samples: Float32Array;
+      try {
+        samples = base64ToFloat32(audioBase64);
+      } catch {
+        throw new Error('Voice reply contained no audio.');
+      }
+      // L8 (r2p2-s26): createBuffer(1, 0, rate) throws raw — an empty
+      // payload is the friendly no-audio error instead.
+      if (samples.length === 0) throw new Error('Voice reply contained no audio.');
       const buffer = ctx.createBuffer(1, samples.length, sampleRate);
       buffer.copyToChannel(samples as Float32Array<ArrayBuffer>, 0);
       if (ctx.state === 'suspended') await ctx.resume().catch(() => undefined);

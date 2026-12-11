@@ -758,9 +758,9 @@ check('R3 N6: text controls are >= 24px tall (py-1 / py-1.5)', () => {
   // ToolsModal Copy: no own text size — it inherits text-[11px] from
   // the output-console div; py-1 of its own. 16.5 + 8 = 24.5.
   const consoleClass = classOf(toolsSrc, /className="(mt-4 rounded-xl bg-black\/60 border border-slate-800 p-3 font-mono text-\[11px\] relative)"/, 'ToolsModal output console');
-  const copyClass = classOf(toolsSrc, /className="(flex items-center gap-1 hover:text-slate-200 transition-colors cursor-pointer py-1)"/, 'ToolsModal Copy');
+  const copyClass = classOf(toolsSrc, /className="(flex items-center gap-1 hover:text-slate-200 transition-colors cursor-pointer py-1 flex-shrink-0)"/, 'ToolsModal Copy');
   const consoleIdx = toolsSrc.indexOf('mt-4 rounded-xl bg-black/60 border border-slate-800 p-3 font-mono text-[11px] relative');
-  const copyIdx = toolsSrc.indexOf('flex items-center gap-1 hover:text-slate-200 transition-colors cursor-pointer py-1');
+  const copyIdx = toolsSrc.indexOf('flex items-center gap-1 hover:text-slate-200 transition-colors cursor-pointer py-1 flex-shrink-0');
   assert.ok(consoleIdx > 0 && copyIdx > consoleIdx, 'Copy button must sit inside the text-[11px] output console (it inherits the size)');
   const copyPx = fontLineHeightPx(consoleClass, 'ToolsModal output console') + pyTotalPx(copyClass, 'ToolsModal Copy');
   assert.strictEqual(copyPx, 24.5, 'inherited text-[11px] + py-1 Copy must be 24.5px');
@@ -781,7 +781,7 @@ check('R3 N6: text controls are >= 24px tall (py-1 / py-1.5)', () => {
   const refreshHits = artifactsSrc.split('className="text-xs text-slate-400 hover:text-white flex items-center gap-1 cursor-pointer py-1"').length - 1;
   assert.strictEqual(refreshHits, 2, `expected 2 padded Artifacts Refresh buttons, got ${String(refreshHits)}`);
   mustContain(coderSrc, 'className="text-[11px] text-slate-400 hover:text-white cursor-pointer py-1 px-1.5"', 'Persona Done');
-  mustContain(toolsSrc, 'className="flex items-center gap-1 hover:text-slate-200 transition-colors cursor-pointer py-1"', 'ToolsModal Copy');
+  mustContain(toolsSrc, 'className="flex items-center gap-1 hover:text-slate-200 transition-colors cursor-pointer py-1 flex-shrink-0"', 'ToolsModal Copy');
   mustContain(secretsSrc, 'className="text-[10px] text-sky-400 hover:text-sky-300 flex items-center gap-1 cursor-pointer py-1.5 px-1"', 'Refresh Live Models');
   mustContain(secretsSrc, 'className="text-[10px] text-indigo-400 hover:text-indigo-300 underline cursor-pointer py-1.5 px-1"', 'Custom Model ID toggle (same unpadded class, fixed alongside)');
   mustNotContain(artifactsSrc, 'className="text-xs text-slate-400 hover:text-white flex items-center gap-1 cursor-pointer"', 'no unpadded Artifacts Refresh may remain');
@@ -791,15 +791,15 @@ check('R3 N6: text controls are >= 24px tall (py-1 / py-1.5)', () => {
 
 // --- R3 N7: "Refresh Live Models" failure is surfaced, not silent ---------
 check('R3 N7: a failed refresh sets an error state (network + non-OK)', () => {
-  mustContain(secretsSrc, 'const [liveModelsError, setLiveModelsError] = useState<string | null>(null);', 'liveModelsError state');
-  mustContain(secretsSrc, 'setLiveModelsError(null);', 'error cleared when a fetch starts');
-  const errSets = secretsSrc.split("setLiveModelsError('Could not reach the provider — showing the saved list')").length - 1;
+  mustContain(secretsSrc, 'useState<{ provider: ApiProviderId; message: string } | null>(null)', 'liveModelsError state (per-provider, r2p2-s26 L3)');
+  mustContain(secretsSrc, 'setLiveModelsError((prev) => (prev?.provider === prov ? null : prev));', 'error cleared when a fetch starts');
+  const errSets = secretsSrc.split("message: 'Could not reach the provider — showing the saved list'").length - 1;
   assert.strictEqual(errSets, 2, `expected 2 failure sites setting the error (catch + non-OK), got ${String(errSets)}`);
   mustNotContain(secretsSrc, '// Keep curated preset list if fetch fails', 'no silent-failure comment may remain');
 });
 check('R3 N7: the error renders and the curated list is kept, never auto-switched', () => {
-  mustContain(secretsSrc, '{liveModelsError && (', 'error renders conditionally');
-  mustContain(secretsSrc, '<p className="text-[10px] text-rose-400">{liveModelsError}</p>', 'error text next to the button');
+  mustContain(secretsSrc, '{liveModelsError?.provider === newProvider && (', 'error renders conditionally');
+  mustContain(secretsSrc, '<p className="text-[10px] text-rose-400">{liveModelsError.message}</p>', 'error text next to the button');
   // newModel auto-switches only on a non-empty live list — the error
   // paths never touch it.
   const handlerStart = secretsSrc.indexOf('const handleFetchLiveModels');
@@ -1018,7 +1018,7 @@ check('F6: on error the collapsed bar shows a badge — the panel never auto-exp
   mustContain(sandpackSrc, "aria-label={showConsole ? 'Collapse console' : activeError ? 'Expand console (1 error)' : 'Expand console'}", 'toggle announces the error count');
   // The error banner is in-flow too (flex-shrink-0, border-b): it
   // pushes the preview down, never overlays it.
-  mustContain(sandpackSrc, 'className="bg-rose-950/90 border-b border-rose-500/40 px-3.5 py-2 flex items-center justify-between gap-3 flex-shrink-0"', 'error banner is in-flow');
+  mustContain(sandpackSrc, 'className="bg-rose-950/90 border-b border-rose-500/40 px-3.5 py-2 flex items-start justify-between gap-3 flex-shrink-0"', 'error banner is in-flow');
 });
 check('F6: height budget at 360px — preview keeps >= 70% of the phone frame even with the console expanded', () => {
   // M1: frame, bar and console heights are READ OUT OF production

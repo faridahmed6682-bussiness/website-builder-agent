@@ -253,16 +253,15 @@ await check('L3: plain titles produce no escapes', () => {
 // ---------------------------------------------------------------------------
 
 await check('M1: bulk-add rollback setItem is guarded by try/catch', () => {
-  const needle = 'localStorage.setItem(poolStorageKey(), JSON.stringify(existing));';
-  const idx = SECRETS.indexOf(needle);
-  assert.ok(idx > 0, 'rollback setItem not found in SecretsModal');
-  // The rollback sits inside the !sync.ok branch; the try must open
-  // between the branch and the write.
-  const branchIdx = SECRETS.lastIndexOf('if (!sync.ok) {', idx);
-  assert.ok(branchIdx > 0, '!sync.ok branch not found');
-  const between = SECRETS.slice(branchIdx, idx);
-  assert.ok(between.includes('try {'), 'rollback write must be inside try/catch');
-  assert.ok(SECRETS.slice(idx, idx + 400).includes('catch'), 'rollback try must have a catch');
+  // r2p2-s26 M2/M4: the rollback goes through writeListGuarded, whose
+  // setItem is try/caught — a quota throw can never escape it.
+  assertPresent(SECRETS, 'writeListGuarded(poolStorageKey(), existing);', 'bulk rollback uses the guarded write');
+  const helperIdx = SECRETS.indexOf('const writeListGuarded');
+  assert.ok(helperIdx > 0, 'writeListGuarded helper not found');
+  const helper = SECRETS.slice(helperIdx, helperIdx + 400);
+  assert.ok(helper.includes('try {'), 'guarded write must open a try');
+  assert.ok(helper.includes('localStorage.setItem(storageKey, JSON.stringify(list));'), 'guarded write performs the setItem');
+  assert.ok(helper.includes('catch'), 'guarded write try must have a catch');
 });
 
 await check('L4: open-focus uses the marked element only when enabled and laid out', () => {

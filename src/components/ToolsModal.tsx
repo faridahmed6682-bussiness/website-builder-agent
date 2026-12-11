@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { 
   X, 
   Terminal, 
@@ -142,8 +142,23 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
   const [globPattern, setGlobPattern] = useState('*.tsx');
   const [searchQuery, setSearchQuery] = useState('React 19 motion');
   const [sqlQuery, setSqlQuery] = useState('SELECT * FROM users LIMIT 10;');
-  const [output, setOutput] = useState<string | null>(null);
+  // M7 (r2p2-s26): output is tagged with the tab + tool that produced
+  // it — a result can no longer render unlabelled under another tab.
+  const [output, setOutput] = useState<{ tab: ToolsTab; label: string; text: string } | null>(null);
   const [isRunning, setIsRunning] = useState(false);
+  const [runningLabel, setRunningLabel] = useState<string | null>(null);
+  const runControllerRef = useRef<AbortController | null>(null);
+  const runSeqRef = useRef(0);
+  const runCancelledRef = useRef(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const skillDetailRef = useRef<HTMLDivElement | null>(null);
+  const toolDetailRef = useRef<HTMLDivElement | null>(null);
+  const [skillFilter, setSkillFilter] = useState('');
+  const [toolFilter, setToolFilter] = useState('');
+  // L4 (r2p2-s26): loading/error for the skills list — a failed load
+  // used to render a confident "0 skills".
+  const [skillsLoading, setSkillsLoading] = useState(false);
+  const [skillsError, setSkillsError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   // L8 (r2p1-s26): the copy can fail (denied clipboard permission,
   // non-secure context) — the button must not claim "Copied" then.
@@ -154,30 +169,60 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
   const [selectedTool, setSelectedTool] = useState<RegisteredTool | null>(null);
 
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      // M7 (r2p2-s26): closing cancels any in-flight run and clears
+      // the shared slot — reopening never inherits a wedged spinner
+      // or a stale result.
+      runSeqRef.current += 1;
+      try { runControllerRef.current?.abort(); } catch { /* settled */ }
+      runControllerRef.current = null;
+      setIsRunning(false);
+      setRunningLabel(null);
+      setOutput(null);
+      return;
+    }
     let cancelled = false;
     const loadSkills = async () => {
+      setSkillsLoading(true);
       try {
         const res = await fetch('/api/skills');
-        const data: unknown = await res.json();
+        // L4 (r2p2-s26): same ok/content-type guard as the runners —
+        // a sleeping server's HTML page used to wipe the list to a
+        // confident "0 skills" via a raw res.json() throw.
+        const { body, error } = await parseToolResponse(res);
         if (cancelled) return;
-        const body = isRecord(data) ? data : {};
-        const loadedSkills = asSkillItems(body.skills);
-        const loadedTools = asRegisteredTools(body.tools);
+        if (error) throw new Error(error);
+        // Dedupe by name: duplicates would collide as React keys.
+        const dedupe = <T extends { name: string }>(items: T[]): T[] => {
+          const seen = new Set<string>();
+          return items.filter((it) => (seen.has(it.name) ? false : (seen.add(it.name), true)));
+        };
+        const loadedSkills = dedupe(asSkillItems(body.skills));
+        const loadedTools = dedupe(asRegisteredTools(body.tools));
         setSkills(loadedSkills);
         setRegisteredTools(loadedTools);
-        // Keep the user's current selection; default to the first entry
-        // only when nothing is selected yet (functional update, so the
-        // selections are not effect dependencies).
-        setSelectedSkill((prev) => prev ?? (loadedSkills.length > 0 ? loadedSkills[0] : null));
-        setSelectedTool((prev) => prev ?? (loadedTools.length > 0 ? loadedTools[0] : null));
+        setSkillsError(null);
+        // Refresh the selection to the freshly loaded object (or the
+        // first entry when it vanished) — never keep a stale playbook.
+        setSelectedSkill((prev) => loadedSkills.find((sk) => sk.name === prev?.name) ?? loadedSkills[0] ?? null);
+        setSelectedTool((prev) => loadedTools.find((t) => t.name === prev?.name) ?? loadedTools[0] ?? null);
       } catch {
-        // Skills list is best-effort — the modal works without it.
+        // Keep any previously loaded list; say the refresh failed.
+        if (!cancelled) setSkillsError('Skills list could not be loaded — the server may be waking up. Reopen Tools to retry.');
+      } finally {
+        if (!cancelled) setSkillsLoading(false);
       }
     };
     void loadSkills();
     return () => { cancelled = true; };
   }, [isOpen]);
+
+  // Abort an in-flight run on unmount; clear the copy-feedback timer.
+  useEffect(() => () => {
+    runSeqRef.current += 1;
+    try { runControllerRef.current?.abort(); } catch { /* settled */ }
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+  }, []);
 
   // R3 S05 F2: Escape-to-close + focus trap + focus into the dialog on
   // open + focus return on close, like the other dialogs. The trigger
@@ -187,180 +232,163 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
 
   if (!isOpen) return null;
 
-  const runBash = async () => {
-    if (!command.trim() || isRunning) return;
+  // M7 (r2p2-s26): every runner goes through execute() — an owned
+  // AbortController with a timeout, a Cancel affordance, and output
+  // tagged with its tab/tool. A hung call can no longer wedge every
+  // tool button until the fetch settles on its own.
+  const execute = async (
+    label: string,
+    task: (signal: AbortSignal) => Promise<string>,
+    timeoutMs = 120_000,
+  ): Promise<void> => {
+    if (runControllerRef.current) return;
+    const tab = activeTab;
+    const seq = ++runSeqRef.current;
+    const controller = new AbortController();
+    runControllerRef.current = controller;
+    runCancelledRef.current = false;
     setIsRunning(true);
+    setRunningLabel(label);
     setOutput(null);
+    const timer = setTimeout(() => {
+      try { controller.abort(new DOMException('Timed out', 'TimeoutError')); } catch { controller.abort(); }
+    }, timeoutMs);
     try {
-      const res = await fetch('/api/tools/bash', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ command }),
-      });
-      const { body, error } = await parseToolResponse(res);
-      if (error) { setOutput(`Error: ${error}`); return; }
-      setOutput(asString(body.stdout) || asString(body.stderr) || asString(body.output) || 'Command finished with no output.');
+      const text = await task(controller.signal);
+      if (seq === runSeqRef.current) setOutput({ tab, label, text });
     } catch (err: unknown) {
-      setOutput(`Error: ${errorMessage(err)}`);
+      if (seq !== runSeqRef.current) return;
+      const name = isRecord(err) && typeof err.name === 'string' ? err.name : '';
+      const text = runCancelledRef.current
+        ? `${label} cancelled.`
+        : name === 'TimeoutError'
+          ? `Error: ${label} timed out after ${String(Math.round(timeoutMs / 1000))}s — the server may be waking up or wedged. Try again.`
+          : `Error: ${errorMessage(err)}`;
+      setOutput({ tab, label, text });
     } finally {
-      setIsRunning(false);
+      clearTimeout(timer);
+      if (seq === runSeqRef.current) {
+        runControllerRef.current = null;
+        setIsRunning(false);
+        setRunningLabel(null);
+      }
     }
+  };
+
+  const cancelRun = () => {
+    runCancelledRef.current = true;
+    try { runControllerRef.current?.abort(); } catch { /* settled */ }
+  };
+
+  const postTool = async (url: string, body: Record<string, unknown> | undefined, signal: AbortSignal): Promise<Record<string, unknown>> => {
+    const res = await fetch(url, {
+      method: 'POST',
+      // No JSON content-type on a bodyless POST (express json parser
+      // rejects an empty JSON body on some versions).
+      ...(body ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {}),
+      signal,
+    });
+    const parsed = await parseToolResponse(res);
+    if (parsed.error) throw new Error(parsed.error);
+    return parsed.body;
+  };
+
+  const getTool = async (url: string, signal: AbortSignal): Promise<Record<string, unknown>> => {
+    const res = await fetch(url, { signal });
+    const parsed = await parseToolResponse(res);
+    if (parsed.error) throw new Error(parsed.error);
+    return parsed.body;
+  };
+
+  const runBash = async () => {
+    if (!command.trim()) return;
+    await execute('Bash Shell', async (signal) => {
+      const body = await postTool('/api/tools/bash', { command }, signal);
+      // L14 (r2p2-s26): stdout + stderr + exit code — a failing
+      // command that printed to both used to lose stderr and look
+      // like a success.
+      const stdout = asString(body.stdout);
+      const stderr = asString(body.stderr);
+      const exitCode = asNumber(body.exitCode);
+      const parts = [
+        exitCode !== undefined ? `[exit code ${String(exitCode)}]` : '',
+        stdout ?? '',
+        stderr ? `--- STDERR ---
+${stderr}` : '',
+        !stdout && !stderr ? (asString(body.output) ?? '') : '',
+      ].filter(Boolean);
+      return parts.join('\n') || 'Command finished with no output.';
+    }, 180_000);
   };
 
   const runGrep = async () => {
-    if (!grepPattern.trim() || isRunning) return;
-    setIsRunning(true);
-    setOutput(null);
-    try {
-      const res = await fetch('/api/tools/grep', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ pattern: grepPattern }),
-      });
-      const { body, error } = await parseToolResponse(res);
-      if (error) { setOutput(`Error: ${error}`); return; }
+    if (!grepPattern.trim()) return;
+    await execute('Grep Search', async (signal) => {
+      const body = await postTool('/api/tools/grep', { pattern: grepPattern }, signal);
       const matches = asStringArray(body.matches);
-      setOutput(matches && matches.length > 0 ? matches.join('\n') : 'No matches found.');
-    } catch (err: unknown) {
-      setOutput(`Error: ${errorMessage(err)}`);
-    } finally {
-      setIsRunning(false);
-    }
+      return matches && matches.length > 0 ? matches.join('\n') : 'No matches found.';
+    });
   };
 
   const runGlob = async () => {
-    if (!globPattern.trim() || isRunning) return;
-    setIsRunning(true);
-    setOutput(null);
-    try {
-      const res = await fetch('/api/tools/glob', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ pattern: globPattern }),
-      });
-      const { body, error } = await parseToolResponse(res);
-      if (error) { setOutput(`Error: ${error}`); return; }
+    if (!globPattern.trim()) return;
+    await execute('Find Files', async (signal) => {
+      const body = await postTool('/api/tools/glob', { pattern: globPattern }, signal);
       const files = asStringArray(body.files);
-      setOutput(files && files.length > 0 ? files.join('\n') : 'No matching files found.');
-    } catch (err: unknown) {
-      setOutput(`Error: ${errorMessage(err)}`);
-    } finally {
-      setIsRunning(false);
-    }
+      return files && files.length > 0 ? files.join('\n') : 'No matching files found.';
+    });
   };
 
   const runVerifyBuild = async () => {
-    setIsRunning(true);
-    setOutput(null);
-    try {
-      const res = await fetch('/api/tools/verify-build', { method: 'POST' });
-      const { body, error } = await parseToolResponse(res);
-      if (error) { setOutput(`Error: ${error}`); return; }
-      setOutput(asBoolean(body.success) ? `✓ TypeScript & Vite Build Passed!\n\n${asString(body.buildOutput) ?? ''}` : `✗ Verification Failed:\n${asString(body.error) ?? ''}\n${asString(body.output) ?? ''}`);
-    } catch (err: unknown) {
-      setOutput(`Error: ${errorMessage(err)}`);
-    } finally {
-      setIsRunning(false);
-    }
+    await execute('Build Verification', async (signal) => {
+      const body = await postTool('/api/tools/verify-build', undefined, signal);
+      return asBoolean(body.success)
+        ? `✓ TypeScript & Vite Build Passed!\n\n${asString(body.buildOutput) ?? ''}`
+        : `✗ Verification Failed:\n${asString(body.error) ?? ''}\n${asString(body.output) ?? ''}`;
+    }, 240_000);
   };
 
   const runGitStatus = async () => {
-    setIsRunning(true);
-    setOutput(null);
-    try {
-      const res = await fetch('/api/tools/git-status', { method: 'POST' });
-      const { body, error } = await parseToolResponse(res);
-      if (error) { setOutput(`Error: ${error}`); return; }
-      setOutput(`Branch: ${asString(body.branch) ?? ''}\nStatus:\n${asString(body.status) ?? ''}`);
-    } catch (err: unknown) {
-      setOutput(`Error: ${errorMessage(err)}`);
-    } finally {
-      setIsRunning(false);
-    }
+    await execute('Git Status', async (signal) => {
+      const body = await postTool('/api/tools/git-status', undefined, signal);
+      return `Branch: ${asString(body.branch) ?? ''}\nStatus:\n${asString(body.status) ?? ''}`;
+    });
   };
 
   const runGitDiff = async () => {
-    setIsRunning(true);
-    setOutput(null);
-    try {
-      const res = await fetch('/api/tools/git-diff', { method: 'POST' });
-      const { body, error } = await parseToolResponse(res);
-      if (error) { setOutput(`Error: ${error}`); return; }
-      setOutput(asString(body.diff) || 'No uncommitted changes detected.');
-    } catch (err: unknown) {
-      setOutput(`Error: ${errorMessage(err)}`);
-    } finally {
-      setIsRunning(false);
-    }
+    await execute('Git Diff', async (signal) => {
+      const body = await postTool('/api/tools/git-diff', undefined, signal);
+      return asString(body.diff) || 'No uncommitted changes detected.';
+    });
   };
 
   const runSecurityScan = async () => {
-    setIsRunning(true);
-    setOutput(null);
-    try {
-      const res = await fetch('/api/tools/detect-secrets', { method: 'POST' });
-      const { body, error } = await parseToolResponse(res);
-      if (error) { setOutput(`Error: ${error}`); return; }
-      setOutput(JSON.stringify(body, null, 2));
-    } catch (err: unknown) {
-      setOutput(`Error: ${errorMessage(err)}`);
-    } finally {
-      setIsRunning(false);
-    }
+    await execute('Security Scan', async (signal) => {
+      const body = await postTool('/api/tools/detect-secrets', undefined, signal);
+      return JSON.stringify(body, null, 2);
+    });
   };
 
   const runWebSearch = async () => {
-    if (!searchQuery.trim() || isRunning) return;
-    setIsRunning(true);
-    setOutput(null);
-    try {
-      const res = await fetch('/api/tools/web-search', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query: searchQuery }),
-      });
-      const { body, error } = await parseToolResponse(res);
-      if (error) { setOutput(`Error: ${error}`); return; }
-      setOutput(JSON.stringify(body, null, 2));
-    } catch (err: unknown) {
-      setOutput(`Error: ${errorMessage(err)}`);
-    } finally {
-      setIsRunning(false);
-    }
+    if (!searchQuery.trim()) return;
+    await execute('Web Search', async (signal) => {
+      const body = await postTool('/api/tools/web-search', { query: searchQuery }, signal);
+      return JSON.stringify(body, null, 2);
+    });
   };
 
   const runSql = async () => {
-    if (!sqlQuery.trim() || isRunning) return;
-    setIsRunning(true);
-    setOutput(null);
-    try {
-      const res = await fetch('/api/tools/execute-sql-query', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query: sqlQuery }),
-      });
-      const { body, error } = await parseToolResponse(res);
-      if (error) { setOutput(`Error: ${error}`); return; }
-      setOutput(JSON.stringify(body, null, 2));
-    } catch (err: unknown) {
-      setOutput(`Error: ${errorMessage(err)}`);
-    } finally {
-      setIsRunning(false);
-    }
+    if (!sqlQuery.trim()) return;
+    await execute('SQL Query', async (signal) => {
+      const body = await postTool('/api/tools/execute-sql-query', { query: sqlQuery }, signal);
+      return JSON.stringify(body, null, 2);
+    });
   };
 
   const runSandbox = async () => {
-    if (!sandboxCode.trim() || isRunning) return;
-    setIsRunning(true);
-    setOutput(null);
-    try {
-      const res = await fetch('/api/tools/sandbox', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ language: sandboxLang, code: sandboxCode }),
-      });
-      const { body, error } = await parseToolResponse(res);
-      if (error) { setOutput(`Error: ${error}`); return; }
+    if (!sandboxCode.trim()) return;
+    await execute('Code Sandbox', async (signal) => {
+      const body = await postTool('/api/tools/sandbox', { language: sandboxLang, code: sandboxCode }, signal);
       const stdout = asString(body.stdout);
       const stderr = asString(body.stderr);
       const runError = asString(body.error);
@@ -370,181 +398,112 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
         stderr ? `\n--- STDERR ---\n${stderr}` : '',
         runError ? `\n--- ERROR ---\n${runError}` : '',
       ].filter(Boolean).join('\n');
-      setOutput(summary || 'Execution completed with empty output.');
-    } catch (err: unknown) {
-      setOutput(`Error: ${errorMessage(err)}`);
-    } finally {
-      setIsRunning(false);
-    }
+      return summary || 'Execution completed with empty output.';
+    }, 180_000);
   };
 
   const runDebugAnalyze = async () => {
-    if (!debugErrorLog.trim() || isRunning) return;
-    setIsRunning(true);
-    setOutput(null);
-    try {
-      const res = await fetch('/api/tools/debug-analyze', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          errorLog: debugErrorLog,
-          filePath: debugFilePath.trim() || undefined,
-          runTypeCheck: true,
-        }),
-      });
-      const { body, error } = await parseToolResponse(res);
-      if (error) { setOutput(`Error: ${error}`); return; }
-      setOutput(JSON.stringify(body, null, 2));
-    } catch (err: unknown) {
-      setOutput(`Error: ${errorMessage(err)}`);
-    } finally {
-      setIsRunning(false);
-    }
+    if (!debugErrorLog.trim()) return;
+    await execute('Debug Analyze', async (signal) => {
+      const body = await postTool('/api/tools/debug-analyze', {
+        errorLog: debugErrorLog,
+        filePath: debugFilePath.trim() || undefined,
+        runTypeCheck: true,
+      }, signal);
+      return JSON.stringify(body, null, 2);
+    }, 180_000);
   };
 
   const runClawDoctor = async () => {
-    setIsRunning(true);
-    setOutput(null);
-    try {
-      const res = await fetch('/api/tools/claw-doctor', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ runNetworkCheck: true }),
-      });
-      const { body, error } = await parseToolResponse(res);
-      if (error) { setOutput(`Error: ${error}`); return; }
-      setOutput(JSON.stringify(body, null, 2));
-    } catch (err: unknown) {
-      setOutput(`Error: ${errorMessage(err)}`);
-    } finally {
-      setIsRunning(false);
-    }
+    await execute('Claw Doctor', async (signal) => {
+      const body = await postTool('/api/tools/claw-doctor', { runNetworkCheck: true }, signal);
+      return JSON.stringify(body, null, 2);
+    });
   };
 
   const runClawStatus = async () => {
-    setIsRunning(true);
-    setOutput(null);
-    try {
-      const res = await fetch('/api/tools/claw-status');
-      const { body, error } = await parseToolResponse(res);
-      if (error) { setOutput(`Error: ${error}`); return; }
-      setOutput(JSON.stringify(body, null, 2));
-    } catch (err: unknown) {
-      setOutput(`Error: ${errorMessage(err)}`);
-    } finally {
-      setIsRunning(false);
-    }
+    await execute('Claw Status', async (signal) => {
+      const body = await getTool('/api/tools/claw-status', signal);
+      return JSON.stringify(body, null, 2);
+    });
   };
 
   const runClawAcp = async () => {
-    setIsRunning(true);
-    setOutput(null);
-    try {
-      const res = await fetch('/api/tools/claw-acp', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'capabilities' }),
-      });
-      const { body, error } = await parseToolResponse(res);
-      if (error) { setOutput(`Error: ${error}`); return; }
-      setOutput(JSON.stringify(body, null, 2));
-    } catch (err: unknown) {
-      setOutput(`Error: ${errorMessage(err)}`);
-    } finally {
-      setIsRunning(false);
-    }
+    await execute('Claw ACP', async (signal) => {
+      const body = await postTool('/api/tools/claw-acp', { action: 'capabilities' }, signal);
+      return JSON.stringify(body, null, 2);
+    });
   };
 
   const runOmo = async () => {
-    if (!clawTaskInput.trim() || isRunning) return;
-    setIsRunning(true);
-    setOutput(null);
-    try {
-      const res = await fetch('/api/tools/omo-coordinate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ task: clawTaskInput }),
-      });
-      const { body, error } = await parseToolResponse(res);
-      if (error) { setOutput(`Error: ${error}`); return; }
-      setOutput(JSON.stringify(body, null, 2));
-    } catch (err: unknown) {
-      setOutput(`Error: ${errorMessage(err)}`);
-    } finally {
-      setIsRunning(false);
-    }
+    if (!clawTaskInput.trim()) return;
+    await execute('OmO Multi-Agent', async (signal) => {
+      const body = await postTool('/api/tools/omo-coordinate', { task: clawTaskInput }, signal);
+      return JSON.stringify(body, null, 2);
+    }, 180_000);
   };
 
   const runOmx = async () => {
-    if (!clawTaskInput.trim() || isRunning) return;
-    setIsRunning(true);
-    setOutput(null);
-    try {
-      const res = await fetch('/api/tools/omx-protocol', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ goal: clawTaskInput }),
-      });
-      const { body, error } = await parseToolResponse(res);
-      if (error) { setOutput(`Error: ${error}`); return; }
-      setOutput(JSON.stringify(body, null, 2));
-    } catch (err: unknown) {
-      setOutput(`Error: ${errorMessage(err)}`);
-    } finally {
-      setIsRunning(false);
-    }
+    if (!clawTaskInput.trim()) return;
+    await execute('OmX Protocol', async (signal) => {
+      const body = await postTool('/api/tools/omx-protocol', { goal: clawTaskInput }, signal);
+      return JSON.stringify(body, null, 2);
+    }, 180_000);
   };
 
   const runClawhip = async () => {
-    setIsRunning(true);
-    setOutput(null);
-    try {
-      const res = await fetch('/api/tools/clawhip?action=list');
-      const { body, error } = await parseToolResponse(res);
-      if (error) { setOutput(`Error: ${error}`); return; }
-      setOutput(JSON.stringify(body, null, 2));
-    } catch (err: unknown) {
-      setOutput(`Error: ${errorMessage(err)}`);
-    } finally {
-      setIsRunning(false);
-    }
+    await execute('ClawHip Events', async (signal) => {
+      const body = await getTool('/api/tools/clawhip?action=list', signal);
+      return JSON.stringify(body, null, 2);
+    });
   };
 
   const runLazyCodex = async () => {
-    if (!clawTaskInput.trim() || isRunning) return;
-    setIsRunning(true);
-    setOutput(null);
-    try {
-      const res = await fetch('/api/tools/lazycodex', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ task: clawTaskInput }),
-      });
-      const { body, error } = await parseToolResponse(res);
-      if (error) { setOutput(`Error: ${error}`); return; }
-      setOutput(JSON.stringify(body, null, 2));
-    } catch (err: unknown) {
-      setOutput(`Error: ${errorMessage(err)}`);
-    } finally {
-      setIsRunning(false);
-    }
+    if (!clawTaskInput.trim()) return;
+    await execute('LazyCodex Runner', async (signal) => {
+      const body = await postTool('/api/tools/lazycodex', { task: clawTaskInput }, signal);
+      return JSON.stringify(body, null, 2);
+    }, 180_000);
   };
 
   const copyOutput = async () => {
     if (!output) return;
+    // L14 (r2p2-s26): clear the previous feedback timer — a second
+    // copy within 2 s used to have its "Copied" cleared early.
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
     try {
-      await navigator.clipboard.writeText(output);
+      await navigator.clipboard.writeText(output.text);
       setCopied(true);
       setCopyFailed(false);
-      setTimeout(() => { setCopied(false); }, 2000);
     } catch {
       // L8 (r2p1-s26): the old `void writeText` + unconditional
       // setCopied(true) claimed "Copied" while nothing was copied, and
       // the rejection was unhandled. Show the failure instead.
       setCopyFailed(true);
-      setTimeout(() => { setCopyFailed(false); }, 2000);
+      setCopied(false);
+    }
+    copyTimerRef.current = setTimeout(() => { setCopied(false); setCopyFailed(false); }, 2000);
+  };
+
+  // L5 (r2p2-s26): on mobile the detail pane sits below the list —
+  // scroll it into view on select so the tap visibly does something.
+  const scrollDetailIntoView = (ref: React.RefObject<HTMLDivElement | null>) => {
+    if (window.innerWidth < 768) {
+      requestAnimationFrame(() => { ref.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }); });
     }
   };
+  const filteredSkills = skills.filter((sk) => {
+    const q = skillFilter.trim().toLowerCase();
+    return !q || sk.name.toLowerCase().includes(q) || (sk.category ?? '').toLowerCase().includes(q) || (sk.description ?? '').toLowerCase().includes(q);
+  });
+  // L4: tab/pipeline counts must not claim "0" while loading or after
+  // a failed load with no saved list.
+  const skillsCountLabel = skills.length > 0 ? String(skills.length) : skillsLoading ? '…' : skillsError ? '—' : '0';
+  const toolsCountLabel = registeredTools.length > 0 ? String(registeredTools.length) : skillsLoading ? '…' : skillsError ? '—' : '0';
+  const filteredTools = registeredTools.filter((t) => {
+    const q = toolFilter.trim().toLowerCase();
+    return !q || t.name.toLowerCase().includes(q) || (t.description ?? '').toLowerCase().includes(q);
+  });
 
   return (
     <div className="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm animate-fade-in" onClick={onClose}>
@@ -558,7 +517,11 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
             <div>
               <h3 className="text-sm font-bold text-white">Nexus Coding Mode — Skills & Tools</h3>
               <p className="text-[11px] text-slate-400">
-                {skills.length} Coding Skills & {registeredTools.length} Engineering Tools active in Nexus AI
+                {skillsLoading && skills.length === 0
+                  ? 'Loading skills & tools…'
+                  : skillsError && skills.length === 0
+                    ? 'Skills list unavailable — server may be waking up'
+                    : `${String(skills.length)} Coding Skills & ${String(registeredTools.length)} Engineering Tools active in Nexus AI${skillsError ? ' (saved list — refresh failed)' : ''}`}
               </p>
             </div>
           </div>
@@ -576,10 +539,10 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
         <div className="px-5 pt-3 border-b border-slate-800 flex gap-2 overflow-x-auto text-xs">
           {([
             { id: 'pipeline', label: 'ওয়ার্কফ্লো পাইপলাইন (Pipeline)', icon: Network },
-            { id: 'skills', label: `Skills (${String(skills.length)})`, icon: Sparkles },
+            { id: 'skills', label: `Skills (${skillsCountLabel})`, icon: Sparkles },
             { id: 'claw', label: 'Claw & OmO', icon: Cpu },
             { id: 'sandbox', label: 'Code Sandbox', icon: Code2 },
-            { id: 'functions', label: `Functions (${String(registeredTools.length)})`, icon: Braces },
+            { id: 'functions', label: `Functions (${toolsCountLabel})`, icon: Braces },
             { id: 'debug', label: 'Debug & Diff', icon: Bug },
             { id: 'code', label: 'Grep & Find', icon: FileSearch },
             { id: 'build', label: 'Build & Lint', icon: Hammer },
@@ -594,7 +557,7 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
             return (
               <button
                 key={tab.id}
-                onClick={() => { setActiveTab(tab.id); setOutput(null); }}
+                onClick={() => { setActiveTab(tab.id); }}
                 className={`pb-2.5 px-3 font-semibold border-b-2 transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
                   activeTab === tab.id ? 'border-indigo-500 text-indigo-400' : 'border-transparent text-slate-400 hover:text-slate-200'
                 }`}
@@ -631,7 +594,7 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
                   </div>
                   <h5 className="font-bold text-white text-xs">ইনটেন্ট ট্রায়াজ ও স্কিল নির্বাচন (Triage & Skill Check)</h5>
                   <p className="text-slate-400 text-[11px] leading-relaxed">
-                    প্রম্পটের বিষয়বস্তু শনাক্ত করে {skills.length}টি ডোমেন স্কিলের মধ্য থেকে প্রযোজ্য স্কিলগুলো (যেমন: frontend-design, pwa, firebase, cloudsql) সক্রিয় করে কাজের নিয়ম লোড করা।
+                    প্রম্পটের বিষয়বস্তু শনাক্ত করে {skillsCountLabel}টি ডোমেন স্কিলের মধ্য থেকে প্রযোজ্য স্কিলগুলো (যেমন: frontend-design, pwa, firebase, cloudsql) সক্রিয় করে কাজের নিয়ম লোড করা।
                   </p>
                   <div className="pt-1.5 border-t border-slate-800/80 flex flex-wrap gap-1 text-[10px] text-slate-500 font-mono">
                     <span className="bg-slate-950 px-1.5 py-0.5 rounded">read_skill</span>
@@ -724,51 +687,73 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
           )}
 
           {activeTab === 'skills' && (
-            <div className="grid grid-cols-1 md:grid-cols-12 gap-4">
-              <div className="md:col-span-5 space-y-1.5 max-h-[420px] overflow-y-auto pr-1">
-                {skills.map((skill) => (
-                  <button
-                    key={skill.name}
-                    onClick={() => { setSelectedSkill(skill); }}
-                    className={`w-full text-left p-2.5 rounded-xl border transition-all cursor-pointer ${
-                      selectedSkill?.name === skill.name
-                        ? 'bg-indigo-600/20 border-indigo-500/40 text-white'
-                        : 'bg-slate-900/60 border-slate-800 text-slate-300 hover:bg-slate-900'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-mono font-bold text-xs text-indigo-300">{skill.name}</span>
-                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 uppercase">{skill.category}</span>
-                    </div>
-                    <p className="text-[11px] text-slate-400 mt-1 line-clamp-2">{skill.description}</p>
-                  </button>
-                ))}
-              </div>
-              <div className="md:col-span-7 bg-slate-950/80 border border-slate-800 rounded-xl p-4 flex flex-col justify-between max-h-[420px] overflow-y-auto">
-                {selectedSkill ? (
-                  <div className="space-y-3">
-                    <div className="flex items-center justify-between border-b border-slate-800 pb-2">
-                      <h4 className="font-mono font-bold text-sm text-white">{selectedSkill.name}</h4>
-                      <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-400 border border-emerald-500/25">Active in Nexus AI</span>
-                    </div>
-                    <p className="text-slate-300 leading-relaxed">{selectedSkill.description}</p>
-                    <pre className="whitespace-pre-wrap font-mono text-[11px] text-slate-300 bg-slate-900/90 p-3 rounded-xl border border-slate-800 leading-relaxed">
-                      {selectedSkill.instructions}
-                    </pre>
-                    <div className="pt-2 border-t border-slate-800/80">
-                      <div className="text-[10px] font-bold text-slate-400 uppercase mb-1.5">Registered Server Tools ({registeredTools.length}):</div>
-                      <div className="flex flex-wrap gap-1.5">
-                        {registeredTools.map((t) => (
-                          <span key={t.name} className="px-2 py-0.5 rounded bg-slate-900 border border-slate-800 text-[10px] font-mono text-sky-300">
-                            {t.name}
-                          </span>
-                        ))}
+            <div className="space-y-2">
+              {skillsError && (
+                <div role="alert" className="p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-[11px]">{skillsError}</div>
+              )}
+              {skillsLoading && skills.length === 0 && (
+                <div className="p-2.5 rounded-xl bg-slate-900 border border-slate-800 text-slate-400 text-[11px]">Loading skills…</div>
+              )}
+              <input
+                type="text"
+                value={skillFilter}
+                onChange={(e) => { setSkillFilter(e.target.value); }}
+                placeholder="Filter skills by name, category or description…"
+                aria-label="Filter skills"
+                className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2 text-white text-xs focus:outline-none focus:border-indigo-500"
+              />
+              <div className="grid grid-cols-1 md:grid-cols-12 gap-4">
+                <div className="md:col-span-5 space-y-1.5 max-h-[420px] overflow-y-auto pr-1">
+                  {filteredSkills.slice(0, 100).map((skill) => (
+                    <button
+                      key={skill.name}
+                      onClick={() => { setSelectedSkill(skill); scrollDetailIntoView(skillDetailRef); }}
+                      className={`w-full text-left p-2.5 rounded-xl border transition-all cursor-pointer ${
+                        selectedSkill?.name === skill.name
+                          ? 'bg-indigo-600/20 border-indigo-500/40 text-white'
+                          : 'bg-slate-900/60 border-slate-800 text-slate-300 hover:bg-slate-900'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono font-bold text-xs text-indigo-300 break-all">{skill.name}</span>
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 uppercase flex-shrink-0">{skill.category}</span>
+                      </div>
+                      <p className="text-[11px] text-slate-400 mt-1 line-clamp-2">{skill.description}</p>
+                    </button>
+                  ))}
+                  {filteredSkills.length > 100 && (
+                    <p className="text-[11px] text-slate-500 px-1 py-1">Showing 100 of {filteredSkills.length} — refine the filter to see more.</p>
+                  )}
+                  {filteredSkills.length === 0 && !skillsLoading && (
+                    <p className="text-[11px] text-slate-500 px-1 py-1">{skillsError ? 'No saved skills list to show.' : 'No skills match the filter.'}</p>
+                  )}
+                </div>
+                <div ref={skillDetailRef} className="md:col-span-7 bg-slate-950/80 border border-slate-800 rounded-xl p-4 flex flex-col justify-between max-h-[420px] overflow-y-auto scroll-mt-2">
+                  {selectedSkill ? (
+                    <div className="space-y-3">
+                      <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-2">
+                        <h4 className="font-mono font-bold text-sm text-white break-all">{selectedSkill.name}</h4>
+                        <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-400 border border-emerald-500/25 flex-shrink-0">Active in Nexus AI</span>
+                      </div>
+                      <p className="text-slate-300 leading-relaxed">{selectedSkill.description}</p>
+                      <pre className="whitespace-pre-wrap break-all font-mono text-[11px] text-slate-300 bg-slate-900/90 p-3 rounded-xl border border-slate-800 leading-relaxed">
+                        {selectedSkill.instructions}
+                      </pre>
+                      <div className="pt-2 border-t border-slate-800/80">
+                        <div className="text-[10px] font-bold text-slate-400 uppercase mb-1.5">Registered Server Tools ({registeredTools.length}):</div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {registeredTools.map((t) => (
+                            <span key={t.name} className="px-2 py-0.5 rounded bg-slate-900 border border-slate-800 text-[10px] font-mono text-sky-300">
+                              {t.name}
+                            </span>
+                          ))}
+                        </div>
                       </div>
                     </div>
-                  </div>
-                ) : (
-                  <div className="text-slate-500 text-center py-8">Select a skill to inspect its playbook.</div>
-                )}
+                  ) : (
+                    <div className="text-slate-500 text-center py-8">Select a skill to inspect its playbook.</div>
+                  )}
+                </div>
               </div>
             </div>
           )}
@@ -898,6 +883,9 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
                     <button
                       key={lang}
                       onClick={() => {
+                        // L6 (r2p2-s26): tapping the already-active
+                        // language used to wipe edits with no confirm.
+                        if (lang === sandboxLang) return;
                         // C-LOW-21(h): warn before discarding user edits —
                         // switching language resets the snippet to the
                         // starter, so confirm first when the user has
@@ -940,41 +928,60 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
           )}
 
           {activeTab === 'functions' && (
-            <div className="grid grid-cols-1 md:grid-cols-12 gap-4">
-              <div className="md:col-span-5 space-y-1.5 max-h-[420px] overflow-y-auto pr-1">
-                {registeredTools.map((tool) => (
-                  <button
-                    key={tool.name}
-                    onClick={() => { setSelectedTool(tool); }}
-                    className={`w-full text-left p-2.5 rounded-xl border transition-all cursor-pointer ${
-                      selectedTool?.name === tool.name
-                        ? 'bg-indigo-600/20 border-indigo-500/40 text-white'
-                        : 'bg-slate-900/60 border-slate-800 text-slate-300 hover:bg-slate-900'
-                    }`}
-                  >
-                    <div className="font-mono font-bold text-xs text-sky-300">{tool.name}</div>
-                    <p className="text-[11px] text-slate-400 mt-1 line-clamp-2">{tool.description}</p>
-                  </button>
-                ))}
-              </div>
-              <div className="md:col-span-7 bg-slate-950/80 border border-slate-800 rounded-xl p-4 max-h-[420px] overflow-y-auto">
-                {selectedTool ? (
-                  <div className="space-y-3">
-                    <div className="flex items-center justify-between border-b border-slate-800 pb-2">
-                      <h4 className="font-mono font-bold text-sm text-white">{selectedTool.name}</h4>
-                      <span className="text-[10px] px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-300 border border-sky-500/25">Function Calling Schema</span>
+            <div className="space-y-2">
+              {skillsError && (
+                <div role="alert" className="p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-[11px]">{skillsError}</div>
+              )}
+              <input
+                type="text"
+                value={toolFilter}
+                onChange={(e) => { setToolFilter(e.target.value); }}
+                placeholder="Filter functions by name or description…"
+                aria-label="Filter functions"
+                className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2 text-white text-xs focus:outline-none focus:border-indigo-500"
+              />
+              <div className="grid grid-cols-1 md:grid-cols-12 gap-4">
+                <div className="md:col-span-5 space-y-1.5 max-h-[420px] overflow-y-auto pr-1">
+                  {filteredTools.slice(0, 100).map((tool) => (
+                    <button
+                      key={tool.name}
+                      onClick={() => { setSelectedTool(tool); scrollDetailIntoView(toolDetailRef); }}
+                      className={`w-full text-left p-2.5 rounded-xl border transition-all cursor-pointer ${
+                        selectedTool?.name === tool.name
+                          ? 'bg-indigo-600/20 border-indigo-500/40 text-white'
+                          : 'bg-slate-900/60 border-slate-800 text-slate-300 hover:bg-slate-900'
+                      }`}
+                    >
+                      <div className="font-mono font-bold text-xs text-sky-300 break-all">{tool.name}</div>
+                      <p className="text-[11px] text-slate-400 mt-1 line-clamp-2">{tool.description}</p>
+                    </button>
+                  ))}
+                  {filteredTools.length > 100 && (
+                    <p className="text-[11px] text-slate-500 px-1 py-1">Showing 100 of {filteredTools.length} — refine the filter to see more.</p>
+                  )}
+                  {filteredTools.length === 0 && !skillsLoading && (
+                    <p className="text-[11px] text-slate-500 px-1 py-1">{skillsError ? 'No saved functions list to show.' : 'No functions match the filter.'}</p>
+                  )}
+                </div>
+                <div ref={toolDetailRef} className="md:col-span-7 bg-slate-950/80 border border-slate-800 rounded-xl p-4 max-h-[420px] overflow-y-auto scroll-mt-2">
+                  {selectedTool ? (
+                    <div className="space-y-3">
+                      <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-2">
+                        <h4 className="font-mono font-bold text-sm text-white break-all">{selectedTool.name}</h4>
+                        <span className="text-[10px] px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-300 border border-sky-500/25 flex-shrink-0">Function Calling Schema</span>
+                      </div>
+                      <p className="text-slate-300 leading-relaxed">{selectedTool.description}</p>
+                      <div>
+                        <div className="text-[10px] font-bold text-slate-400 uppercase mb-1.5">JSON Parameters Schema:</div>
+                        <pre className="whitespace-pre-wrap break-all font-mono text-[11px] text-emerald-300 bg-slate-900/90 p-3 rounded-xl border border-slate-800 leading-relaxed">
+                          {JSON.stringify(selectedTool.parameters || {}, null, 2)}
+                        </pre>
+                      </div>
                     </div>
-                    <p className="text-slate-300 leading-relaxed">{selectedTool.description}</p>
-                    <div>
-                      <div className="text-[10px] font-bold text-slate-400 uppercase mb-1.5">JSON Parameters Schema:</div>
-                      <pre className="whitespace-pre-wrap font-mono text-[11px] text-emerald-300 bg-slate-900/90 p-3 rounded-xl border border-slate-800 leading-relaxed">
-                        {JSON.stringify(selectedTool.parameters || {}, null, 2)}
-                      </pre>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="text-slate-500 text-center py-8">Select a registered function to inspect its Gemini Function Calling schema.</div>
-                )}
+                  ) : (
+                    <div className="text-slate-500 text-center py-8">Select a registered function to inspect its Gemini Function Calling schema.</div>
+                  )}
+                </div>
               </div>
             </div>
           )}
@@ -1185,21 +1192,39 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
             <DesignTools />
           )}
 
-          {/* Terminal / Output Display */}
-          {output !== null && (
+          {/* M7 (r2p2-s26): running indicator + Cancel, visible on
+              every tab while a tool runs. */}
+          {isRunning && (
+            <div className="mt-4 rounded-xl bg-slate-900 border border-slate-800 px-3 py-2 flex items-center justify-between gap-2" role="status" aria-live="polite">
+              <span className="flex items-center gap-2 text-slate-300 min-w-0">
+                <Loader2 className="w-3.5 h-3.5 animate-spin flex-shrink-0" />
+                <span className="truncate">Running {runningLabel ?? 'tool'}…</span>
+              </span>
+              <button
+                type="button"
+                onClick={cancelRun}
+                className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-semibold flex-shrink-0 cursor-pointer"
+              >
+                Cancel
+              </button>
+            </div>
+          )}
+
+          {/* Terminal / Output Display — only under its own tab (M7). */}
+          {output !== null && output.tab === activeTab && (
             <div className="mt-4 rounded-xl bg-black/60 border border-slate-800 p-3 font-mono text-[11px] relative">
-              <div className="flex items-center justify-between pb-2 border-b border-slate-800/80 mb-2 text-slate-500">
-                <span>Output Console</span>
+              <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-800/80 mb-2 text-slate-500">
+                <span className="truncate">Output Console — {output.label}</span>
                 <button
-                  onClick={copyOutput}
-                  className="flex items-center gap-1 hover:text-slate-200 transition-colors cursor-pointer py-1"
+                  onClick={() => { void copyOutput(); }}
+                  className="flex items-center gap-1 hover:text-slate-200 transition-colors cursor-pointer py-1 flex-shrink-0"
                 >
                   {copied ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
                   <span>{copied ? 'Copied' : copyFailed ? 'Copy failed' : 'Copy'}</span>
                 </button>
               </div>
-              <pre className="whitespace-pre-wrap max-h-60 overflow-y-auto text-slate-300 leading-relaxed">
-                {output}
+              <pre className="whitespace-pre-wrap break-all max-h-60 overflow-y-auto text-slate-300 leading-relaxed">
+                {output.text}
               </pre>
             </div>
           )}
