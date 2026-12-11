@@ -398,6 +398,15 @@ const BASE64_SHAPE = /^[A-Za-z0-9+/]+={0,2}$/;
  * wrapper — with headroom, and bounds what one frame can ever cost
  * the 512 MB Render instance; the `ws` default is 100 MB). */
 const VOICE_LIVE_WS_MAX_PAYLOAD_BYTES = 128 * 1024;
+/** R2-P3-S18-M1: server→browser audio backpressure cap. Model audio
+ * is base64 PCM16 at ~64 KB/s; a client that stops reading (dead
+ * network, wedged background tab) made `ws` queue it unboundedly —
+ * tens of MB per stalled session on the 512 MB instance (the exact
+ * shape the screencast proxy caps with LIVE_WS_MAX_BUFFERED_BYTES).
+ * Live audio is disposable, latest-wins: past ~30 s of backlog the
+ * frames are dropped, never queued. Transcripts/status are NOT
+ * subject to this cap — they must not be dropped. */
+export const VOICE_LIVE_MAX_BUFFERED_AUDIO_BYTES = 2 * 1024 * 1024;
 /** R2-P1-S18-M2: a spoken delivery follows its injection within
  * seconds (the injection prompt asks for 1–3 sentences), so a
  * pending delivery older than this is stale — the model never
@@ -1494,18 +1503,23 @@ export class VoiceLiveSession {
         this.assistantLineSeq.splice(0, drop);
       }
       this.sendToBrowser({ type: 'transcript', role: 'model', text: assistant, final: true, turnId: voiceTurnId(this.id, 'model', assistant, this.turnSeq) });
-      // R2-P1-S18-M2 + R2-P2-S18-M1/L1: this final turn is the
-      // spoken delivery of the OLDEST pending injected result — mark
-      // THIS turn's sequence delivered, remove that token and clear
-      // ITS stale timer, so a second injection made while this one
-      // was pending still gets its own delivery marked. Only a
-      // turnComplete flush (scheduleTask) may consume a delivery: a
-      // barge-in (interrupted) partial must not spend the mark, or
-      // the resumed remainder double-records at close.
-      if (scheduleTask && this.deliveryQueue.length > 0) {
+      // R2-P1-S18-M2 + R2-P2-S18-M1/L1 + R2-P3-S18-L1: while a
+      // delivery token is pending, every flushed assistant fragment
+      // is part of that spoken delivery (the orchestrator already
+      // saved the full result), so mark THIS turn's sequence
+      // delivered — including a barge-in partial and the fragment
+      // flushed by close() at hang-up, which used to double-record.
+      // Only a turnComplete flush (scheduleTask) may CONSUME the
+      // oldest token (remove it, clear ITS stale timer): a barge-in
+      // partial must not spend the mark, or the resumed remainder
+      // would double-record instead. A second injection made while
+      // this one was pending still gets its own delivery marked.
+      if (this.deliveryQueue.length > 0) {
         this.deliveredAssistantSeqs.add(this.turnSeq);
-        const token = this.deliveryQueue.shift();
-        if (token?.timer !== undefined) clearTimeout(token.timer);
+        if (scheduleTask) {
+          const token = this.deliveryQueue.shift();
+          if (token?.timer !== undefined) clearTimeout(token.timer);
+        }
       }
     }
     if (scheduleTask && this.currentUserTurnParts.length > 0) {
@@ -1813,9 +1827,15 @@ export class VoiceLiveSession {
 
   private sendToBrowser(msg: Record<string, unknown>): void {
     try {
-      if (this.socket.readyState === WebSocket.OPEN) {
-        this.socket.send(JSON.stringify(msg));
-      }
+      if (this.socket.readyState !== WebSocket.OPEN) return;
+      // R2-P3-S18-M1: drop disposable audio behind a stalled client
+      // instead of queueing it unboundedly in `ws`. Only audio is
+      // droppable — transcripts, status and errors always go out.
+      if (
+        msg.type === 'audio'
+        && this.socket.bufferedAmount > VOICE_LIVE_MAX_BUFFERED_AUDIO_BYTES
+      ) return;
+      this.socket.send(JSON.stringify(msg));
     } catch {
       /* socket going away — close() handles teardown */
     }
@@ -1881,14 +1901,18 @@ export class VoiceLiveSession {
     this.setupWaiter = null;
     waiter?.({ ok: false, message: 'Session closed.' });
     // Flush the in-progress turn so a mid-turn disconnect keeps its words.
-    // R2-P1-S18-M2: a delivery still pending at close is stale by
-    // definition — the call is over, so it must not claim the flushed
-    // turn. Clear the token queue (and its timers) BEFORE the flush.
+    // R2-P3-S18-L1: flush BEFORE clearing the delivery queue — a
+    // delivery in progress at hang-up is exactly the flushed
+    // fragment, and flushTurn marks it delivered while its token is
+    // still pending (the old clear-first order left it unmarked, so
+    // it double-recorded on top of the orchestrator's saved result).
+    // The queue is then cleared with its timers; nothing after close
+    // may claim a later turn (there is none).
+    this.flushTurn();
     for (const token of this.deliveryQueue) {
       if (token.timer !== undefined) clearTimeout(token.timer);
     }
     this.deliveryQueue = [];
-    this.flushTurn();
     // MEM-L4: refund an unconsumed reservation — the user can end the
     // call during the "Connecting…" window, after the reserve but before
     // the ready branch consumes it (the setup waiter above settles the

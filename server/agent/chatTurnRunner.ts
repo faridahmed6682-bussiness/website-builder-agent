@@ -60,6 +60,9 @@ export interface RunChatTurnOptions {
    * result's stillRunning promise settles when the turn does, and
    * post-timeout events are dropped (R2-P2-S18-M7). */
   timeoutMs?: number;
+  /** Test seam: orchestrator implementation (defaults to
+   * handleOrchestratedChat). */
+  handleTurn?: typeof handleOrchestratedChat;
 }
 
 /** Default safety-net timeout for runChatTurnAsText (see above). */
@@ -137,6 +140,36 @@ export async function runChatTurnAsText(
 
     type Listener = () => void;
     const handlers: Record<string, Listener[]> = {};
+    // R2-P3-S18-L5: ONE completion path for both ways a turn can
+    // finish — fakeRes.end() and the orchestrator handle resolving.
+    // The fulfilment branch used to only settle stillRunning, so an
+    // end-less return left the caller hanging until the safety
+    // timeout (forever with timeoutMs: 0) and discarded the text
+    // already received in favour of a false timeout error.
+    const completeTurn = (): void => {
+      // R2-P2-S18-M7: even after a timeout, the real end settles
+      // stillRunning and runs the finish handlers the orchestrator
+      // registered — only the caller resolve is once-only.
+      settleStillRunning();
+      if (!finishHandlersRan) {
+        finishHandlersRan = true;
+        for (const fn of (handlers.finish as Listener[] | undefined) ?? []) {
+          try {
+            fn();
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+      if (finished) return;
+      finished = true;
+      clearTurnTimeout();
+      resolve({
+        text: (doneText ?? textPrefix).slice(0, 8000),
+        ...(previewUrl ? { previewUrl } : {}),
+        ...(lastError ? { error: lastError } : {}),
+      });
+    };
     const fakeRes: OrchestratedChatResponse & { _handlers: Record<string, Listener[]> } = {
       _handlers: handlers,
       setHeader() {},
@@ -189,39 +222,18 @@ export async function runChatTurnAsText(
         }
       },
       end() {
-        // R2-P2-S18-M7: even after a timeout, the real end settles
-        // stillRunning and runs the finish handlers the orchestrator
-        // registered — only the caller resolve is once-only.
-        settleStillRunning();
-        const runFinishHandlers = (): void => {
-          if (finishHandlersRan) return;
-          finishHandlersRan = true;
-          for (const fn of (handlers.finish as Listener[] | undefined) ?? []) {
-            try {
-              fn();
-            } catch {
-              /* ignore */
-            }
-          }
-        };
-        if (finished) {
-          runFinishHandlers();
-          return;
-        }
-        finished = true;
-        clearTurnTimeout();
-        runFinishHandlers();
-        resolve({
-          text: (doneText ?? textPrefix).slice(0, 8000),
-          ...(previewUrl ? { previewUrl } : {}),
-          ...(lastError ? { error: lastError } : {}),
-        });
+        completeTurn();
       },
     };
 
-    void handleOrchestratedChat(req, fakeRes).then(
+    const handleTurn = options.handleTurn ?? handleOrchestratedChat;
+    void handleTurn(req, fakeRes).then(
       () => {
-        settleStillRunning();
+        // R2-P3-S18-L5: a handle that resolves without end() is a
+        // finished turn — complete it exactly like end() (a no-op
+        // beyond stillRunning/finish-handlers when end() already ran
+        // or the timeout already resolved the caller).
+        completeTurn();
       },
       (err: unknown) => {
         // R2-P2-S18-M7: a throw after the timeout still settles

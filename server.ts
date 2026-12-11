@@ -5803,6 +5803,12 @@ service cloud.firestore {
   // without it, N keys × 60 s per-attempt timeouts stack to minutes of
   // a stuck "transcribing" spinner.
   const TRANSCRIBE_OVERALL_TIMEOUT_MS = 30_000;
+  // R2-P3-S18-L2: never START a transcribe attempt with less than
+  // this much of the overall budget left — the deadline abort that
+  // follows a near-zero-budget attempt used to be recorded as a
+  // provider/key failure, parking a healthy Groq key for 60 s
+  // (same fix as TTS_MIN_ATTEMPT_BUDGET_MS in voiceTts.ts).
+  const TRANSCRIBE_MIN_ATTEMPT_BUDGET_MS = 2_000;
   // R2P2-S22-M2: transcribe/speak each spend a live provider call
   // (shared env keys tried first on transcribe) and had no throttle —
   // a loop burned Groq/Gemini daily quota and held connections up to
@@ -5842,7 +5848,9 @@ service cloud.firestore {
       // a new attempt past it, and cap each attempt at the time left.
       const transcribeDeadline = Date.now() + TRANSCRIBE_OVERALL_TIMEOUT_MS;
       for (const desc of groqKeys) {
-        if (Date.now() >= transcribeDeadline) break;
+        // R2-P3-S18-L2: past the deadline, or too little budget left
+        // for a real attempt — stop instead of starting a doomed one.
+        if (transcribeDeadline - Date.now() < TRANSCRIBE_MIN_ATTEMPT_BUDGET_MS) break;
         const groqKey = desc.value;
         const keyOwner = desc.ownerUid;
         // M4: never send on a disabled/parked key, and reserve the
@@ -5870,14 +5878,27 @@ service cloud.firestore {
         // Bengali stays the default everywhere else (VoiceInput's
         // SpeechRecognition default is still 'bn-BD').
         form.append('response_format', 'json');
+        // R2-P3-S18-L2: usable/reserve checks above also spend
+        // budget — re-check right before the send, refunding the
+        // reservation if an attempt no longer fits.
+        if (transcribeDeadline - Date.now() < TRANSCRIBE_MIN_ATTEMPT_BUDGET_MS) {
+          await refundOnce();
+          break;
+        }
         let r: Awaited<ReturnType<typeof fetch>>;
         try {
           r = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', { method: 'POST', headers: { Authorization: `Bearer ${groqKey}` }, body: form, signal: AbortSignal.timeout(Math.min(60000, Math.max(1, transcribeDeadline - Date.now()))) });
         } catch (err: unknown) {
+          await refundOnce();
+          // R2-P3-S18-L2: the fetch signal IS the remaining overall
+          // budget, so an abort at/past the deadline is our own
+          // deadline firing — not a provider/key failure. Do not
+          // park a healthy key for it; the loop is out of budget.
+          const deadlineAbort = Date.now() >= transcribeDeadline;
+          if (deadlineAbort) break;
           // Network/timeout failure — record it (60 s cooldown, like
           // any other provider failure) and try the next key.
           // SEC-M3: transcription used to be invisible to key accounting.
-          await refundOnce();
           await recordKeyFailure('groq', groqKey, { message: errMsg(err, 'Groq Whisper request failed.') }, keyOwner).catch(() => { /* accounting must never fail the transcription */ });
           lastError = { status: 502, message: errMsg(err, 'Groq Whisper request failed.') };
           continue;
@@ -5900,16 +5921,24 @@ service cloud.firestore {
         const jErr = scrubKeyMaterial(isRecord(j) && isRecord(j.error) && typeof j.error.message === 'string' ? j.error.message : '');
         await refundOnce();
         await recordKeyFailure('groq', groqKey, { status: r.status, message: jErr || undefined }, keyOwner).catch(() => { /* accounting must never fail the transcription */ });
-        // 429 / 5xx: the key (or Groq) is throttled — try the next key.
-        if (r.status === 429 || r.status >= 500) {
+        // R2-P3-S18-L3: 401 joins 429/5xx in failing over — the dead
+        // key was just disabled by recordKeyFailure above, so the
+        // next key gets its chance in THIS request instead of the
+        // user retrying once per dead key (the TTS path already
+        // treats 401 this way). Only genuine bad-request statuses
+        // (e.g. 400) return immediately below.
+        if (r.status === 401 || r.status === 429 || r.status >= 500) {
           lastError = { status: r.status, message: jErr || `Groq Whisper failed (HTTP ${String(r.status)}).` };
           continue;
         }
         return res.status(r.status).json({ error: jErr || `Groq Whisper failed (HTTP ${String(r.status)}).` });
       }
-      // R1 voice M3: the overall deadline spent the budget — say so
-      // plainly instead of blaming the last key tried.
-      if (Date.now() >= transcribeDeadline) {
+      // R1 voice M3 + R2-P3-S18-L2: the overall deadline spent the
+      // budget (or left less than one attempt's minimum window with
+      // nothing tried) — say so plainly instead of blaming the last
+      // key tried.
+      if (Date.now() >= transcribeDeadline
+        || (!lastError && transcribeDeadline - Date.now() < TRANSCRIBE_MIN_ATTEMPT_BUDGET_MS)) {
         return res.status(502).json({ error: 'Groq Whisper timed out (30 s failover deadline).' });
       }
       return res.status(lastError?.status === 429 ? 429 : 502).json({ error: scrubKeyMaterial(lastError?.message || 'Groq Whisper failed on every configured key.') });

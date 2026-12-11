@@ -105,13 +105,18 @@ export const TTS_SPEAK_CHUNK_CHARS = 5000;
 export function splitSpeechChunks(text: string, maxChars: number = TTS_SPEAK_CHUNK_CHARS): string[] {
   const clean = (text || '').trim();
   if (!clean) return [];
-  if (clean.length <= maxChars) return [clean];
+  // R2-P3-S18-L4: clamp a non-positive/NaN/infinite cap to the
+  // default (mirroring splitTranslateChunksDetailed) — maxChars <= 0
+  // made `cut` <= 0 so `rest` never shrank and the loop below spun
+  // forever on the tab's main thread; NaN returned one over-cap chunk.
+  const cap = Number.isFinite(maxChars) && maxChars >= 1 ? Math.floor(maxChars) : TTS_SPEAK_CHUNK_CHARS;
+  if (clean.length <= cap) return [clean];
   const chunks: string[] = [];
   let rest = clean;
-  while (rest.length > maxChars) {
-    const head = rest.slice(0, maxChars);
+  while (rest.length > cap) {
+    const head = rest.slice(0, cap);
     // Sentence boundary: the last '.', '?', '!', '।' or newline in the
-    // first maxChars — only when it leaves a worthwhile chunk.
+    // first `cap` chars — only when it leaves a worthwhile chunk.
     const sentenceEnd = Math.max(
       head.lastIndexOf('. '),
       head.lastIndexOf('? '),
@@ -120,12 +125,12 @@ export function splitSpeechChunks(text: string, maxChars: number = TTS_SPEAK_CHU
       head.lastIndexOf('\n'),
     );
     let cut: number;
-    if (sentenceEnd > maxChars / 2) {
+    if (sentenceEnd > cap / 2) {
       // Keep the sentence-ending punctuation in this chunk.
       cut = sentenceEnd + 1;
     } else {
       const space = head.lastIndexOf(' ');
-      cut = space > maxChars / 2 ? space : maxChars;
+      cut = space > cap / 2 ? space : cap;
     }
     chunks.push(rest.slice(0, cut).trim());
     rest = rest.slice(cut).trim();

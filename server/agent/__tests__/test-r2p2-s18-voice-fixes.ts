@@ -209,7 +209,11 @@ async function main(): Promise<void> {
   });
 
   // --- L1: barge-in partial must not consume the delivery mark -----
-  await check('L1: interrupted partial does not consume the delivery; remainder is marked', async () => {
+  // R2-P3-S18-L1 tightened this: the partial fragment itself is also
+  // marked delivered (it is part of the spoken delivery), so NEITHER
+  // fragment reaches the close save — only the token consumption
+  // still waits for the turnComplete remainder.
+  await check('L1: interrupted partial does not consume the delivery; both fragments marked', async () => {
     const execute: VoiceTurnExecutor = () =>
       Promise.resolve({ handled: true, text: 'the result' });
     const h = makeHarness(execute);
@@ -220,7 +224,7 @@ async function main(): Promise<void> {
     h.modelSay('rest of delivery');
     await h.session.close('test-end');
     const assistant = h.saved.map((s) => s.assistantText).join('\n');
-    assert.ok(assistant.includes('partial delivery'), 'spoken partial stays in record');
+    assert.ok(!assistant.includes('partial delivery'), 'spoken partial is delivery — excluded (R2-P3-S18-L1)');
     assert.ok(!assistant.includes('rest of delivery'), 'remainder is the delivery — excluded');
     assert.ok(!h.saved.some((s) => s.userText.includes('task one')), 'executed user turn excluded');
   });
