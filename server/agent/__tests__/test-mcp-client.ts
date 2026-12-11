@@ -27,6 +27,8 @@ import {
   getMcpManager,
   setMcpManagerForTests,
   validateListedTool,
+  capStructuredContent,
+  isKnownMcpTool,
   getMcpTools,
   executeMcpTool,
   isMcpToolName,
@@ -96,7 +98,7 @@ const userDeps = {
 
 const STUB_TOOLS: Record<string, Array<{ name: string; description: string }>> = {  github: [{ name: 'create_issue', description: 'Create an issue.' }],
   supabase: [{ name: 'execute_sql', description: 'Run SQL.' }],
-  context7: [{ name: 'resolve_library_id', description: 'Resolve a library id.' }],
+  context7: [{ name: 'resolve-library-id', description: 'Resolve a library id.' }],
   // Real name of the bundled server's tool (verified by listing it).
   'sequential-thinking': [{ name: 'sequentialthinking', description: 'Think step by step.' }],
   stripe: [
@@ -107,7 +109,7 @@ const STUB_TOOLS: Record<string, Array<{ name: string; description: string }>> =
   // mutating tools — the stub lists them so the call-time gate can
   // be exercised (read tool succeeds, mutating tools are refused).
   sentry: [
-    { name: 'find_issues', description: 'Find issues.' },
+    { name: 'search_issues', description: 'Search issues.' },
     { name: 'onboarding_status_update', description: 'Update onboarding status.' },
     { name: 'submit_feedback_to_sentry_team', description: 'Submit feedback.' },
   ],
@@ -272,8 +274,8 @@ try {
       'mcp_railway_deploy',
       'mcp_railway_list_services',
       'mcp_railway_remove_service',
-      'mcp_sentry_find_issues',
       'mcp_sentry_onboarding_status_update',
+      'mcp_sentry_search_issues',
       'mcp_sentry_submit_feedback_to_sentry_team',
       'mcp_sequential_thinking_sequentialthinking',
       'mcp_stripe_stripe_api_read',
@@ -512,9 +514,9 @@ try {
   // the read tool next to them still round-trips.
   await check('M1: Sentry mutating tools are refused at call time even for the owner', async () => {
     resetMcpCallRateLimitsForTests();
-    const read = await executeMcpTool('mcp_sentry_find_issues', { input: 'hi' }, OWNER_CTX, { ...ownerDeps, manager: stub });
+    const read = await executeMcpTool('mcp_sentry_search_issues', { input: 'hi' }, OWNER_CTX, { ...ownerDeps, manager: stub });
     assert.ok(!read.error, JSON.stringify(read));
-    assert.ok(String(read.content).startsWith('stub-sentry:find_issues:'), JSON.stringify(read));
+    assert.ok(String(read.content).startsWith('stub-sentry:search_issues:'), JSON.stringify(read));
     for (const tool of ['mcp_sentry_onboarding_status_update', 'mcp_sentry_submit_feedback_to_sentry_team']) {
       const refused = await executeMcpTool(tool, { input: 'hi' }, OWNER_CTX, { ...ownerDeps, manager: stub });
       assert.ok(String(refused.error ?? '').includes('read-only'), JSON.stringify(refused));
@@ -579,6 +581,191 @@ try {
 } finally {
   await stub.closeAll();
 }
+
+
+// ---------------------------------------------------------------------------
+// R2-P2-S21 fixes: M1 allowlist, M2 parallel/cap/structured, M3 start
+// abandonment, M4 pairing-keyed GitHub, L1 close-pending, L6 early
+// rate-limit/audit counting.
+// ---------------------------------------------------------------------------
+
+function customStubTransport(tools: string[]): Transport {
+  const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+  const server = new Server({ name: 'stub-custom', version: '1.0.0' }, { capabilities: { tools: {} } });
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({
+    tools: tools.map((name) => ({ name, description: name, inputSchema: { type: 'object' as const, properties: {} } })),
+  }));
+  server.setRequestHandler(CallToolRequestSchema, async (req) => ({
+    content: [{ type: 'text', text: `custom:${req.params.name}` }],
+  }));
+  void server.connect(serverSide);
+  return clientSide;
+}
+
+await check('R2-M1: unknown listed tools are neither registered nor callable; sentry excluded write refused', async () => {
+  const defs = testDefs().filter((d) => d.id === 'github' || d.id === 'sentry');
+  const mgr = new McpClientManager({
+    defs,
+    transportFactory: (def) => customStubTransport(
+      def.id === 'github' ? ['create_issue', 'evil_new_write_tool'] : ['search_issues', 'update_issue'],
+    ),
+  });
+  try {
+    const tools = await getMcpTools(OWNER_CTX, { ...ownerDeps, manager: mgr });
+    const names = tools.map((t) => t.name);
+    assert.ok(names.includes('mcp_github_create_issue'), JSON.stringify(names));
+    assert.ok(!names.some((n) => String(n).includes('evil')), 'unknown tool must not register');
+    assert.ok(!names.includes('mcp_sentry_update_issue'), 'excluded-by-skill tool must not register');
+    const evil = await executeMcpTool('mcp_github_evil_new_write_tool', {}, OWNER_CTX, { ...ownerDeps, manager: mgr });
+    assert.ok(String(evil.error ?? '').includes('Unknown MCP tool'), JSON.stringify(evil));
+    const sentryWrite = await executeMcpTool('mcp_sentry_update_issue', {}, OWNER_CTX, { ...ownerDeps, manager: mgr });
+    assert.ok(String(sentryWrite.error ?? '').includes('read-only'), JSON.stringify(sentryWrite));
+    assert.equal(isKnownMcpTool('railway', 'raw_graphql'), false);
+    assert.equal(isKnownMcpTool('supabase', 'list_tables'), true);
+    assert.equal(isKnownMcpTool('search-console', 'submit_sitemap'), false);
+  } finally {
+    await mgr.closeAll();
+    resetMcpCallRateLimitsForTests();
+  }
+});
+
+await check('R2-L6: early refusals count against the rate budget; oversized args refused before list', async () => {
+  resetMcpCallRateLimitsForTests();
+  const big = await executeMcpTool('mcp_github_no_such_tool', { input: 'x'.repeat(70_000) }, OWNER_CTX, { ...ownerDeps, manager: stub });
+  assert.ok(String(big.error ?? '').includes('too large'), `args check must run before unknown/list: ${JSON.stringify(big)}`);
+  resetMcpCallRateLimitsForTests();
+  let last: Record<string, unknown> = {};
+  for (let i = 0; i < 101; i += 1) {
+    last = await executeMcpTool('mcp_github_no_such_tool', {}, OWNER_CTX, { ...ownerDeps, manager: stub });
+  }
+  assert.ok(String(last.error ?? '').includes('budget exceeded'), `unknown-tool attempts must be counted: ${JSON.stringify(last)}`);
+  resetMcpCallRateLimitsForTests();
+});
+
+await check('R2-M2: getMcpTools lists servers in parallel; structuredContent is capped', async () => {
+  let active = 0;
+  let maxActive = 0;
+  const defs = testDefs().slice(0, 4);
+  const fakeManager = {
+    listDefs: () => defs,
+    listTools: async () => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      await new Promise((r) => { setTimeout(r, 50); });
+      active -= 1;
+      return [];
+    },
+  };
+  await getMcpTools(OWNER_CTX, { ...ownerDeps, manager: fakeManager as never });
+  assert.ok(maxActive > 1, `listTools must overlap, maxActive=${maxActive}`);
+  const capped = capStructuredContent({ blob: 'x'.repeat(50_000) });
+  assert.equal(capped?.truncated, true);
+  assert.ok(String(capped?.preview ?? '').length <= 12_000);
+  assert.deepStrictEqual(capStructuredContent({ a: 1 }), { a: 1 });
+  assert.equal(capStructuredContent([1, 2]), undefined);
+});
+
+await check('R2-M2: live runtimes are capped LRU across users', async () => {
+  let nowMs = Date.now();
+  const mgr = new McpClientManager({
+    defs: testDefs(),
+    transportFactory: (def) => makeStubServerTransport(def.id),
+    now: () => nowMs,
+    maxLiveRuntimes: 2,
+  });
+  try {
+    const def = getServerDef('context7')!;
+    for (const uid of ['cap-u1', 'cap-u2', 'cap-u3']) {
+      nowMs += 1000;
+      const listed = await mgr.listTools(def, uid, OWNER_CTX.pairingId);
+      assert.ok(listed.length >= 1);
+    }
+    assert.strictEqual(mgr.statusSnapshot('cap-u1').find((x) => x.serverId === 'context7')?.status, 'down', 'oldest runtime evicted');
+    assert.strictEqual(mgr.statusSnapshot('cap-u3').find((x) => x.serverId === 'context7')?.status, 'ready');
+  } finally {
+    await mgr.closeAll();
+  }
+});
+
+await check('R2-M4: GitHub runtime is pairing-keyed (no shared token across pairings)', async () => {
+  const spawns: Array<Record<string, string>> = [];
+  const ghDef = {
+    ...getServerDef('github')!,
+    env: [],
+    resolveCredentials: async ({ pairingId }: { pairingId: string | null }) => ({
+      env: { GITHUB_PERSONAL_ACCESS_TOKEN: `tok-${pairingId}` },
+      args: [],
+    }),
+  };
+  const mgr = new McpClientManager({
+    defs: [ghDef],
+    transportFactory: (_def, env) => { spawns.push(env); return customStubTransport(['create_issue']); },
+  });
+  try {
+    await mgr.listTools(ghDef, 'owner-uid-1', 'pairing-a');
+    await mgr.listTools(ghDef, 'owner-uid-1', 'pairing-b');
+    await mgr.listTools(ghDef, 'owner-uid-1', 'pairing-a');
+    assert.equal(spawns.length, 2, 'one spawn per pairing, reused within a pairing');
+    assert.notEqual(spawns[0].GITHUB_PERSONAL_ACCESS_TOKEN, spawns[1].GITHUB_PERSONAL_ACCESS_TOKEN);
+  } finally {
+    await mgr.closeAll();
+  }
+});
+
+await check('R2-L1: close during start retires the runtime when the start settles', async () => {
+  let spawns = 0;
+  const def = {
+    ...getServerDef('context7')!,
+    env: [],
+    resolveCredentials: async () => {
+      await new Promise((r) => { setTimeout(r, 120); });
+      return { env: {}, args: [] };
+    },
+  };
+  const mgr = new McpClientManager({
+    defs: [def],
+    transportFactory: () => { spawns += 1; return customStubTransport(['resolve-library-id']); },
+  });
+  try {
+    const listing = mgr.listTools(def, 'owner-uid-1', OWNER_CTX.pairingId);
+    await new Promise((r) => { setTimeout(r, 30); });
+    await mgr.close('owner-uid-1', 'context7');
+    assert.deepStrictEqual(await listing, [], 'pre-close start must not serve tools');
+    assert.strictEqual(mgr.statusSnapshot('owner-uid-1').find((x) => x.serverId === 'context7')?.status, 'down');
+    const again = await mgr.listTools(def, 'owner-uid-1', OWNER_CTX.pairingId);
+    assert.ok(again.length >= 1, 'next use re-spawns with new config');
+    assert.equal(spawns, 2);
+  } finally {
+    await mgr.closeAll();
+  }
+});
+
+await check('R2-M3: start timeout abandons the in-flight start (no orphan spawn)', async () => {
+  let spawns = 0;
+  const def = {
+    ...getServerDef('context7')!,
+    env: [],
+    startTimeoutMs: 10,
+    resolveCredentials: async () => {
+      await new Promise((r) => { setTimeout(r, 6_000); });
+      return { env: {}, args: [] };
+    },
+  };
+  const mgr = new McpClientManager({
+    defs: [def],
+    transportFactory: () => { spawns += 1; return customStubTransport(['resolve-library-id']); },
+  });
+  try {
+    const started = await mgr.ensureStarted(def, 'owner-uid-1', OWNER_CTX.pairingId);
+    assert.equal(started, false, 'start must time out');
+    // Let the abandoned credential resolution finish; it must NOT
+    // go on to build a transport/spawn.
+    await new Promise((r) => { setTimeout(r, 1_500); });
+    assert.equal(spawns, 0, 'abandoned start must never spawn');
+  } finally {
+    await mgr.closeAll();
+  }
+});
 
 // ---------------------------------------------------------------------------
 // 3. Failure isolation: a dead server never breaks the turn.

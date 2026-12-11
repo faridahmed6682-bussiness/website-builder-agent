@@ -28,9 +28,10 @@
 //     pairing) OR the verified identity's role is 'admin' (centralized
 //     isAdmin() in googleSignIn.ts — role is re-derived from the email
 //     on read, never trusted as stored).
-//   - write-capable servers (ownerOnly: github, supabase) are
-//     owner/admin-only; read-only servers (context7,
-//     sequential-thinking) are available to any signed-in user.
+//   - owner-only servers (github, supabase, stripe, sentry,
+//     search-console, railway) are owner/admin-only; read-only
+//     servers (context7, sequential-thinking) are available to any
+//     signed-in user.
 //   - A failed server never breaks the turn: getMcpTools never
 //     throws and executeMcpTool returns { error } on any failure.
 //
@@ -43,11 +44,15 @@ import { isOwnerPairing } from '../agent/pairingRegistry.ts';
 import { getMcpManager, type McpClientManager, type McpServerSnapshot } from './client.ts';
 import { isMcpServerEnabledForUser } from './config.ts';
 import { getServerDef, listServerDefs } from './registry.ts';
-import { isGitHubWriteTool, isGitHubWriteAllowed, resolveGitHubAllowedRepos } from './servers/github.ts';
-import { isSupabaseWriteTool, isSupabaseWriteEnabledForTurn } from './servers/supabase.ts';
-import { isSentryWriteTool } from './servers/sentry.ts';
-import { isStripeWriteTool, isStripeWriteEnabledForTurn } from './servers/stripe.ts';
+import { GITHUB_MCP_TOOLS, isGitHubWriteTool, isGitHubWriteAllowed, resolveGitHubAllowedRepos } from './servers/github.ts';
+import { SUPABASE_MCP_TOOLS, isSupabaseWriteTool, isSupabaseWriteEnabledForTurn } from './servers/supabase.ts';
+import { SENTRY_MCP_INSPECT_TOOLS, SENTRY_MCP_WRITE_TOOLS_EXCLUDED_BY_SKILL, isSentryWriteTool } from './servers/sentry.ts';
+import { STRIPE_MCP_TOOLS, isStripeWriteTool, isStripeWriteEnabledForTurn } from './servers/stripe.ts';
+import { CONTEXT7_MCP_TOOLS } from './servers/context7.ts';
+import { SEQUENTIAL_THINKING_MCP_TOOLS } from './servers/sequential-thinking.ts';
+import { SEARCH_CONSOLE_MCP_TOOLS } from './servers/search-console.ts';
 import {
+  RAILWAY_MCP_TOOLS,
   isRailwayDestructiveTool,
   isRailwayWriteTool,
   isRailwayWriteEnabledForTurn,
@@ -234,6 +239,37 @@ export function visibleServerDefsForTurn(
   return defs.filter((d) => !d.ownerOnly);
 }
 
+/** Known-tool ALLOWLIST per server (R2-P2-S21-M1): the runtime used
+ * to register and execute EVERY tool a server listed, gating only
+ * names on the write/destructive denylists — an upstream minor
+ * release adding a write tool (supabase/context7/sequential-thinking
+ * are caret ranges) would silently become model-callable. Now a
+ * listed tool outside the server's verified partition is neither
+ * registered nor callable. Sentry's excluded-by-skill write tools
+ * are known-but-never-registerable: if one ever appears in the
+ * listing it is refused by the Sentry write gate, not registered. */
+const KNOWN_MCP_TOOLS: Record<string, readonly string[]> = {
+  github: GITHUB_MCP_TOOLS,
+  supabase: SUPABASE_MCP_TOOLS,
+  context7: CONTEXT7_MCP_TOOLS,
+  'sequential-thinking': SEQUENTIAL_THINKING_MCP_TOOLS,
+  stripe: STRIPE_MCP_TOOLS,
+  sentry: [...SENTRY_MCP_INSPECT_TOOLS, ...SENTRY_MCP_WRITE_TOOLS_EXCLUDED_BY_SKILL],
+  'search-console': SEARCH_CONSOLE_MCP_TOOLS,
+  railway: RAILWAY_MCP_TOOLS,
+};
+
+export function isKnownMcpTool(serverId: string, toolName: string): boolean {
+  return (KNOWN_MCP_TOOLS[serverId] ?? []).includes(toolName);
+}
+
+/** Registerable = known, minus Sentry's excluded-by-skill set (the
+ * inspect listing must never surface those 25). */
+export function isRegisterableMcpTool(serverId: string, toolName: string): boolean {
+  if (serverId === 'sentry') return (SENTRY_MCP_INSPECT_TOOLS as readonly string[]).includes(toolName);
+  return isKnownMcpTool(serverId, toolName);
+}
+
 async function resolveTurnIdentity(
   ctx: McpTurnContext,
   deps?: McpToolsDeps,
@@ -313,9 +349,10 @@ export async function getMcpTools(
     const manager = deps?.manager ?? getMcpManager();
     const isOwner = await isMcpOwnerTurn(ctx, deps);
     const visible = visibleServerDefsForTurn(manager.listDefs(), { signedIn: true, isOwner });
-    const out: FunctionDeclaration[] = [];
-    const seen = new Set<string>();
-    for (const def of visible) {
+    // R2-P2-S21-M2: list/start servers in PARALLEL (order preserved
+    // below) — serially, one hung enabled server delayed turn start
+    // by its full start timeout and eight cold starts stacked.
+    const perServer = await Promise.all(visible.map(async (def): Promise<Array<{ def: McpServerDef; tool: McpListedTool }>> => {
       let enabled: boolean;
       try {
         enabled = deps?.enabledForUser
@@ -324,21 +361,30 @@ export async function getMcpTools(
       } catch {
         enabled = def.defaultEnabled;
       }
-      if (!enabled) continue;
+      if (!enabled) return [];
       let tools: McpListedTool[];
       try {
         tools = await manager.listTools(def, uid, pairingId);
       } catch {
-        continue;
+        return [];
       }
-      for (const tool of tools) {
-        const declaration = mcpListedToolToDeclaration(def.id, tool);
-        const name = declaration.name;
-        if (!name || seen.has(name)) continue;
-        seen.add(name);
-        rememberNamespacedTool(name, def.id, tool.name);
-        out.push(declaration);
-      }
+      return tools
+        .filter((tool) => {
+          if (isRegisterableMcpTool(def.id, tool.name)) return true;
+          console.warn(`[mcp] Skipping unknown tool ${def.id}/${tool.name} — not in the verified allowlist (R2-P2-S21-M1).`);
+          return false;
+        })
+        .map((tool) => ({ def, tool }));
+    }));
+    const out: FunctionDeclaration[] = [];
+    const seen = new Set<string>();
+    for (const { def, tool } of perServer.flat()) {
+      const declaration = mcpListedToolToDeclaration(def.id, tool);
+      const name = declaration.name;
+      if (!name || seen.has(name)) continue;
+      seen.add(name);
+      rememberNamespacedTool(name, def.id, tool.name);
+      out.push(declaration);
     }
     return out;
   } catch {
@@ -394,9 +440,10 @@ export function mcpToOpenAITools(declarations: FunctionDeclaration[]): Array<Rec
  *   --skills inspect listing contains) are ALWAYS refused: Sentry
  *   has no write opt-in, so there is no turn in which the model may
  *   call them — same always-refuse shape as GitHub's
- *   create_repository. The other 24 write-capable Sentry tools never
- *   reach a call (the --skills inspect spawn flag keeps them
- *   unlisted), so this gate only has to cover the two listed ones.
+ *   create_repository. The other 24 write-capable Sentry tools are
+ *   kept unlisted by the --skills inspect spawn flag AND refused
+ *   here if they ever appear (isSentryWriteTool covers the
+ *   excluded-by-skill set, R2-P2-S21-M1).
  * - Railway destructive tools (delete/remove/redeploy/scale/...)
  *   run only when the turn's user message explicitly asked for that
  *   action (see isRailwayDestructiveExplicitlyRequested); `deploy`
@@ -421,17 +468,56 @@ export async function executeMcpTool(
   deps?: McpToolsDeps,
 ): Promise<Record<string, unknown>> {
   const parsed = parseMcpToolName(name);
-  if (!parsed) return { error: `Unknown MCP tool "${name}".` };
   const uid = (ctx?.googleSub || '').trim();
-  if (!uid) return { error: 'MCP tools need a signed-in user.' };
+  const pairingId = turnPairingId(ctx);
+  // R2-P2-S21-L6: rate-limit + audit-log EVERY attempt, including
+  // early refusals (unknown name, signed-out, no pairing) — the
+  // budget claims to count attempts, and a looping model must not
+  // hammer identity/list paths uncounted. Bucket by pairing when
+  // available, else by uid, else a shared anonymous bucket.
+  const rateBucket = pairingId ?? (uid ? `uid:${uid}` : 'anonymous');
+  const auditServer = parsed?.serverId ?? 'unknown';
+  const auditTool = parsed?.toolName ?? sanitizeMcpNamePart(String(name ?? '')).slice(0, 64);
+  if (!checkMcpCallRateLimit(rateBucket, auditServer)) {
+    logMcpCall(rateBucket, auditServer, auditTool, false, 'refused=rate-limited');
+    return { error: `MCP call budget exceeded for server "${auditServer}" — try again later.` };
+  }
+  // R2-P2-S21-L6: args-size validation BEFORE name resolution/list,
+  // so an oversized payload is refused before any spawn.
+  const toolArgs: Record<string, unknown> =
+    args && typeof args === 'object' && !Array.isArray(args) ? (args as Record<string, unknown>) : {};
+  let argsJson = '';
+  try {
+    argsJson = JSON.stringify(toolArgs);
+  } catch {
+    logMcpCall(rateBucket, auditServer, auditTool, false, 'refused=args-not-serializable');
+    return { error: `MCP tool "${name}" arguments are not serializable.` };
+  }
+  if (argsJson.length > MCP_MAX_ARGS_JSON_CHARS) {
+    logMcpCall(rateBucket, auditServer, auditTool, false, 'refused=args-too-large');
+    return { error: `MCP tool "${name}" arguments are too large (${argsJson.length} chars, max ${MCP_MAX_ARGS_JSON_CHARS}).` };
+  }
+  if (!parsed) {
+    logMcpCall(rateBucket, auditServer, auditTool, false, 'refused=unknown-tool');
+    return { error: `Unknown MCP tool "${name}".` };
+  }
+  if (!uid) {
+    logMcpCall(rateBucket, parsed.serverId, parsed.toolName, false, 'refused=signed-out');
+    return { error: 'MCP tools need a signed-in user.' };
+  }
   // H1 (MCP audit): no pairing cookie => no MCP call, even when the
   // caller can name a tool — the legacy identity slot is never
   // consulted for the owner check or for token resolution.
-  const pairingId = turnPairingId(ctx);
-  if (!pairingId) return { error: 'MCP tools need a signed-in browser session.' };
+  if (!pairingId) {
+    logMcpCall(rateBucket, parsed.serverId, parsed.toolName, false, 'refused=no-pairing');
+    return { error: 'MCP tools need a signed-in browser session.' };
+  }
   const manager = deps?.manager ?? getMcpManager();
   const def = manager.getDef(parsed.serverId) ?? getServerDef(parsed.serverId);
-  if (!def) return { error: `Unknown MCP server "${parsed.serverId}".` };
+  if (!def) {
+    logMcpCall(pairingId, parsed.serverId, parsed.toolName, false, 'refused=unknown-server');
+    return { error: `Unknown MCP server "${parsed.serverId}".` };
+  }
   if (def.ownerOnly && !(await isMcpOwnerTurn(ctx, deps))) {
     logMcpCall(pairingId, parsed.serverId, parsed.toolName, false, 'refused=not-owner');
     return { error: `MCP server "${def.id}" is owner-only.` };
@@ -448,6 +534,14 @@ export async function executeMcpTool(
     logMcpCall(pairingId, parsed.serverId, parsed.toolName, false, 'refused=disabled');
     return { error: `MCP server "${def.id}" is disabled for this user.` };
   }
+  // R2-P2-S21-M1 allowlist, pre-spawn: a name that matches no known
+  // tool (sanitized) is refused without listing/spawning the server.
+  const knownSanitized = (KNOWN_MCP_TOOLS[parsed.serverId] ?? [])
+    .some((t) => sanitizeMcpNamePart(t) === parsed.toolName);
+  if (!knownSanitized) {
+    logMcpCall(pairingId, parsed.serverId, parsed.toolName, false, 'refused=unknown-tool');
+    return { error: `Unknown MCP tool "${name}".` };
+  }
   // Resolve the real (unsanitized) tool name: the registration map
   // first; otherwise match the sanitized remainder against the
   // server's listed tools (sanitization is lossy: 'a-b' and 'a_b'
@@ -458,30 +552,21 @@ export async function executeMcpTool(
     try {
       const listed = await manager.listTools(def, uid, pairingId);
       const match = listed.find((t) => sanitizeMcpNamePart(t.name) === parsed.toolName);
-      if (!match) return { error: `Unknown MCP tool "${name}".` };
+      if (!match) {
+        logMcpCall(pairingId, parsed.serverId, parsed.toolName, false, 'refused=unknown-tool');
+        return { error: `Unknown MCP tool "${name}".` };
+      }
       realToolName = match.name;
     } catch {
+      logMcpCall(pairingId, parsed.serverId, parsed.toolName, false, 'refused=unavailable');
       return { error: `MCP server "${def.id}" is unavailable.` };
     }
   }
-  const toolArgs: Record<string, unknown> =
-    args && typeof args === 'object' && !Array.isArray(args) ? (args as Record<string, unknown>) : {};
-  // Low (e): refuse an oversized args payload before any spawn/call.
-  let argsJson = '';
-  try {
-    argsJson = JSON.stringify(toolArgs);
-  } catch {
-    return { error: `MCP tool "${name}" arguments are not serializable.` };
-  }
-  if (argsJson.length > MCP_MAX_ARGS_JSON_CHARS) {
-    logMcpCall(pairingId, parsed.serverId, realToolName, false, 'refused=args-too-large');
-    return { error: `MCP tool "${name}" arguments are too large (${argsJson.length} chars, max ${MCP_MAX_ARGS_JSON_CHARS}).` };
-  }
-  // Low (e): per-caller budget. Counts attempts, so a looping model
-  // cannot hammer the gate itself.
-  if (!checkMcpCallRateLimit(pairingId, parsed.serverId)) {
-    logMcpCall(pairingId, parsed.serverId, realToolName, false, 'refused=rate-limited');
-    return { error: `MCP call budget exceeded for server "${def.id}" — try again later.` };
+  // R2-P2-S21-M1: the resolved real name must be on the allowlist —
+  // a remembered/listed unknown tool never executes.
+  if (!isKnownMcpTool(parsed.serverId, realToolName)) {
+    logMcpCall(pairingId, parsed.serverId, realToolName, false, 'refused=unknown-tool');
+    return { error: `Unknown MCP tool "${name}".` };
   }
   // H3: GitHub write gate — repo allow-list, default-deny.
   if (parsed.serverId === 'github' && isGitHubWriteTool(realToolName)) {

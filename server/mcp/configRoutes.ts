@@ -21,9 +21,10 @@
 //   key pools). Plaintext is never written, never logged, never returned.
 //   allowedRepos (github only) is the repo allow-list for write tools —
 //   a write to a repo outside the list is refused, and with no list at
-//   all every write is refused (default-deny). writeEnabled (supabase
-//   only) lifts the default read-only mode; false/absent means the
-//   server spawns with --read-only.
+//   all every write is refused (default-deny). writeEnabled (supabase,
+//   stripe, railway) lifts the default read-only mode; false/absent
+//   means read-only (Supabase spawns with --read-only; Stripe/Railway
+//   write tools are refused at call time).
 //
 // Auth (fail closed, same identity path as the router-keys routes):
 // the acting uid comes ONLY from the verified Google identity for this
@@ -31,7 +32,8 @@
 // never from the request body/query. A caller with no pairing cookie
 // or no stored identity is signed out → 401. Only an owner/admin
 // (isAdmin on the verified email) may read/write the owner-only
-// servers (github, supabase) or write anything at all; a signed-in
+// servers (github, supabase, stripe, sentry, search-console,
+// railway) or write anything at all; a signed-in
 // non-owner GET sees only the read-only servers' enabled state and
 // POST always 403s for them. A non-owner can never read or write
 // another user's config — the Firestore ref is built from the token
@@ -308,10 +310,14 @@ function mcpDocRef(db: Firestore, uid: string, serverId: McpServerId) {
     .collection('mcp').doc(serverId);
 }
 
-function isMcpConfigDoc(value: unknown): value is McpConfigDoc {
+function isMcpConfigDoc(value: unknown, expectedServerId: McpServerId): value is McpConfigDoc {
   if (!value || typeof value !== 'object') return false;
   const v = value as Record<string, unknown>;
-  if (typeof v.ownerUid !== 'string' || !isMcpServerId(v.serverId)) return false;
+  // R2-P2-S21-L5: the doc must be FOR this server and schema — a
+  // mismatched serverId/schemaVersion is malformed, not a config to
+  // honour (it used to pass and read as some other server's toggle).
+  if (typeof v.ownerUid !== 'string' || v.serverId !== expectedServerId) return false;
+  if (v.schemaVersion !== 1) return false;
   if (typeof v.enabled !== 'boolean') return false;
   if (v.credentials !== undefined) {
     if (!v.credentials || typeof v.credentials !== 'object' || Array.isArray(v.credentials)) return false;
@@ -339,8 +345,11 @@ export async function readMcpConfigDoc(uid: string | null | undefined, serverId:
 /** Strict read (M3): same as readMcpConfigDoc, but a Firestore read
  * FAILURE throws instead of reading as "absent" — the caller must
  * decide the failure direction deliberately (config.ts fails closed
- * for owner-only servers, open for read-only ones). Null still means
- * absent / no store / wrong owner / malformed doc — never an error. */
+ * for owner-only servers, open for read-only ones). R2-P2-S21-L5: an
+ * EXISTING but malformed doc (bad shape, wrong serverId/schema, or
+ * ownerUid mismatch) also throws — it used to read as "absent" and
+ * silently re-enable the env default for a server the owner may
+ * have disabled. Null means truly absent / no store. */
 export async function readMcpConfigDocStrict(uid: string | null | undefined, serverId: McpServerId): Promise<McpConfigDoc | null> {
   const clean = (uid || '').trim();
   if (!clean || !isMcpServerId(serverId)) return null;
@@ -349,8 +358,9 @@ export async function readMcpConfigDocStrict(uid: string | null | undefined, ser
   const snap = await mcpDocRef(db, clean, serverId).get();
   if (!snap.exists) return null;
   const data: unknown = snap.data();
-  if (!isMcpConfigDoc(data)) return null;
-  if (data.ownerUid !== clean) return null;
+  if (!isMcpConfigDoc(data, serverId) || data.ownerUid !== clean) {
+    throw new Error(`Stored MCP config for ${serverId} is malformed — re-save it in Keys → MCP Servers.`);
+  }
   return data;
 }
 
@@ -366,7 +376,7 @@ export async function readMcpConfigDocStrict(uid: string | null | undefined, ser
 export async function writeMcpConfigDoc(
   uid: string,
   serverId: McpServerId,
-  patch: { enabled?: boolean; credentials?: Record<string, string>; allowedRepos?: string[]; writeEnabled?: boolean },
+  patch: { enabled?: boolean; credentials?: Record<string, string | null>; allowedRepos?: string[]; writeEnabled?: boolean },
 ): Promise<McpConfigDoc> {
   const clean = (uid || '').trim();
   if (!clean) throw new Error('A signed-in Google account is required to save MCP settings.');
@@ -385,12 +395,21 @@ export async function writeMcpConfigDoc(
   }
   const db = getDb();
   if (!db) throw new Error('MCP settings storage is not configured.');
-  const existing = await readMcpConfigDoc(clean, serverId);
+  // R2-P2-S21-L5: strict read — a transient read failure (or a
+  // malformed existing doc) fails the save instead of rewriting
+  // `enabled` from the env default and dropping stored fields.
+  const existing = await readMcpConfigDocStrict(clean, serverId);
   const encrypted: Record<string, string> = { ...(existing?.credentials ?? {}) };
   for (const [field, value] of Object.entries(patch.credentials ?? {})) {
-    // Low (f): an empty or non-string credential field is an honest
-    // error, never a silent skip — a save that drops a field the
-    // caller meant to set must not report success.
+    // R2-P2-S21-L3: an explicit null CLEARS the stored field — the
+    // only way to unset an optional scope field (Sentry host,
+    // Supabase projectRef, Search Console sites) or remove a
+    // compromised token. Anything else empty/non-string is an
+    // honest error (Low (f)), never a silent skip.
+    if (value === null) {
+      delete encrypted[field];
+      continue;
+    }
     if (typeof value !== 'string' || !value.trim()) {
       throw new Error(`Credential field ${field} must be a non-empty string.`);
     }
@@ -406,7 +425,11 @@ export async function writeMcpConfigDoc(
     ...(patch.writeEnabled !== undefined ? { writeEnabled: patch.writeEnabled } : existing?.writeEnabled !== undefined ? { writeEnabled: existing.writeEnabled } : {}),
     updatedAtMs: Date.now(),
   };
-  await mcpDocRef(db, clean, serverId).set(doc, { merge: true });
+  // Full-doc set, NOT merge: the doc above is complete (existing
+  // fields carried over explicitly), and merge would resurrect a
+  // cleared credential field by retaining the old credentials map
+  // when the new doc omits it (R2-P2-S21-L3).
+  await mcpDocRef(db, clean, serverId).set(doc);
   return doc;
 }
 
@@ -423,11 +446,26 @@ export async function readMcpCredentialsForSpawn(
   uid: string | null | undefined,
   serverId: McpServerId,
 ): Promise<Record<string, string> | null> {
+  const { credentials } = await readMcpCredentialsForSpawnChecked(uid, serverId);
+  return credentials;
+}
+
+/** R2-P2-S21-L2: like readMcpCredentialsForSpawn, but also reports
+ * which STORED fields failed to decrypt. "Stored but undecryptable"
+ * must not read as "absent": resolvers fail the spawn closed (no
+ * env fall-through, no scope widening from a dropped projectRef /
+ * host / siteUrls) and serverStatus surfaces it, instead of
+ * silently running as the env account or unscoped. */
+export async function readMcpCredentialsForSpawnChecked(
+  uid: string | null | undefined,
+  serverId: McpServerId,
+): Promise<{ credentials: Record<string, string> | null; undecryptableFields: string[] }> {
   const clean = (uid || '').trim();
-  if (!clean) return null;
+  if (!clean) return { credentials: null, undecryptableFields: [] };
   const env = mcpEnvCredentials(serverId);
   const doc = await readMcpConfigDoc(clean, serverId);
   const out: Record<string, string> = { ...env };
+  const undecryptableFields: string[] = [];
   if (doc?.credentials) {
     for (const [field, serialized] of Object.entries(doc.credentials)) {
       const value = await decryptSecretString(serialized);
@@ -436,19 +474,18 @@ export async function readMcpCredentialsForSpawn(
         // L2 (audit round 2): the field must read ABSENT, not fall
         // back to env — `out` starts as {...env}, so a bare
         // `continue` left the env value in place and a stored-but-
-        // undecryptable field silently resolved to env's. That
-        // defeated the per-server "never mix halves" guards (a
-        // half-stored Search Console trio read as complete; a
-        // corrupt stored Supabase token read as the env token).
-        // Deleting it lets the resolvers' whole-trio-or-nothing
-        // env fall-through apply as designed.
+        // undecryptable field silently resolved to env's.
         delete out[field];
+        undecryptableFields.push(field);
         continue;
       }
       out[field] = value;
     }
   }
-  return Object.keys(out).length > 0 ? out : null;
+  return {
+    credentials: Object.keys(out).length > 0 ? out : null,
+    undecryptableFields,
+  };
 }
 
 /** Effective enabled state for the client core at spawn time: the
@@ -464,8 +501,14 @@ export async function mcpServerEnabledForSpawn(
 ): Promise<boolean> {
   const clean = (uid || '').trim();
   if (!clean) return false;
-  const doc = await readMcpConfigDoc(clean, serverId);
-  return doc ? doc.enabled : mcpEnvDefaultEnabled(serverId);
+  try {
+    const doc = await readMcpConfigDocStrict(clean, serverId);
+    return doc ? doc.enabled : mcpEnvDefaultEnabled(serverId);
+  } catch {
+    // R2-P2-S21-L5: unreadable/malformed doc fails CLOSED for
+    // owner-only servers instead of re-enabling the env default.
+    return mcpServerDef(serverId).ownerOnly ? false : mcpEnvDefaultEnabled(serverId);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -491,6 +534,11 @@ export interface McpServerStatus {
   /** Credential fields this server accepts (field names + labels only
    * — never values). The Keys UI renders its entry form from this. */
   credentialFields: Array<{ field: string; label: string; input: 'password' | 'text' }>;
+  /** R2-P2-S21-L2: a stored credential cannot be decrypted — the
+   * server will not spawn until it is re-entered (no env fallback). */
+  credentialsUndecryptable?: boolean;
+  /** R2-P2-S21-L5: the stored config doc is malformed/unreadable. */
+  configError?: boolean;
 }
 
 async function serverStatus(
@@ -499,8 +547,29 @@ async function serverStatus(
   githubConnected: boolean,
 ): Promise<McpServerStatus> {
   const def = mcpServerDef(serverId);
-  const doc = uid ? await readMcpConfigDoc(uid, serverId) : null;
-  const enabled = doc ? doc.enabled : mcpEnvDefaultEnabled(serverId);
+  let doc: McpConfigDoc | null = null;
+  let configError = false;
+  if (uid) {
+    try {
+      doc = await readMcpConfigDocStrict(uid, serverId);
+    } catch {
+      configError = true;
+    }
+  }
+  // R2-P2-S21-L5: a malformed/unreadable doc must not display (or
+  // act as) the env default for an owner-only server.
+  const enabled = configError
+    ? (def.ownerOnly ? false : mcpEnvDefaultEnabled(serverId))
+    : doc ? doc.enabled : mcpEnvDefaultEnabled(serverId);
+  // R2-P2-S21-L2: surface undecryptable stored credentials instead
+  // of counting key presence as "set".
+  let credentialsUndecryptable = false;
+  if (uid && doc?.credentials && Object.keys(doc.credentials).length > 0) {
+    const checked = await readMcpCredentialsForSpawnChecked(uid, serverId).catch(
+      () => ({ credentials: null, undecryptableFields: [] as string[] }),
+    );
+    credentialsUndecryptable = checked.undecryptableFields.length > 0;
+  }
   // L2 (audit slice 21): credentialsSet must mean "usable" — a
   // partial env credential (SUPABASE_PROJECT_REF with no token,
   // SENTRY_HOST with no token, GSC_SITE_URL with no trio) used to
@@ -530,6 +599,7 @@ async function serverStatus(
     // env-supplied one counts as configured.
     credentialsSet = storedFields.size > 0 || Object.keys(envCreds).length > 0;
   }
+  if (credentialsUndecryptable || configError) credentialsSet = false;
   return {
     id: def.id,
     name: def.name,
@@ -538,6 +608,8 @@ async function serverStatus(
     enabled,
     credentialsSet,
     needsCredentials: def.ownerOnly && !credentialsSet,
+    ...(credentialsUndecryptable ? { credentialsUndecryptable: true } : {}),
+    ...(configError ? { configError: true } : {}),
     ...(serverId === 'github' ? { allowedRepos: doc?.allowedRepos ?? [] } : {}),
     ...(serverId === 'supabase' || serverId === 'stripe' || serverId === 'railway' ? { writeEnabled: doc?.writeEnabled ?? false } : {}),
     credentialFields: def.credentialFields,
@@ -663,7 +735,7 @@ export function registerMcpConfigRoutes(app: Express): void {
           }
           writeEnabled = body.writeEnabled;
         }
-        let credentials: Record<string, string> | undefined;
+        let credentials: Record<string, string | null> | undefined;
         if (body.credentials !== undefined) {
           if (def.credentialFields.length === 0) {
             if (serverId === 'github') {
@@ -680,10 +752,19 @@ export function registerMcpConfigRoutes(app: Express): void {
             if (!allowed.has(field)) {
               return res.status(400).json({ error: `Unknown credential field: ${field}.` });
             }
+            // R2-P2-S21-L3: explicit null clears the stored field.
+            if (value === null) {
+              credentials[field] = null;
+              continue;
+            }
             if (typeof value !== 'string' || !value.trim()) {
               return res.status(400).json({ error: `Credential field ${field} must be a non-empty string.` });
             }
-            if (value.length > 512) {
+            // R2-P2-S21-L3: siteUrls is a list (parser caps it at 50
+            // entries) — the generic 512-char cap blocked legitimate
+            // allow-lists of ~20+ properties.
+            const maxLen = field === 'siteUrls' ? 8192 : 512;
+            if (value.length > maxLen) {
               return res.status(400).json({ error: `Credential field ${field} is too long.` });
             }
             if (serverId === 'supabase' && field === 'accessToken') {
@@ -774,8 +855,9 @@ export function registerMcpConfigRoutes(app: Express): void {
             const existingDoc = await readMcpConfigDoc(identity.uid, serverId).catch(() => null);
             const present = new Set([
               ...Object.keys(existingDoc?.credentials ?? {}),
-              ...Object.keys(credentials),
+              ...Object.entries(credentials).filter(([, v]) => v !== null).map(([f]) => f),
             ]);
+            for (const [f, v] of Object.entries(credentials)) if (v === null) present.delete(f);
             const hasAnyTrio = trio.some((f) => present.has(f));
             const missing = trio.filter((f) => !present.has(f));
             if (hasAnyTrio && missing.length > 0) {
@@ -817,8 +899,8 @@ export function registerMcpConfigRoutes(app: Express): void {
             const storedSiteFields = new Set(Object.keys(storedDoc?.credentials ?? {}));
             const storedSiteUrl = storedSiteFields.has('siteUrl') ? storedCreds?.siteUrl : undefined;
             const storedSiteUrls = storedSiteFields.has('siteUrls') ? storedCreds?.siteUrls : undefined;
-            const mergedSiteUrl = (credentials.siteUrl ?? storedSiteUrl ?? '').trim();
-            const mergedSiteUrlsRaw = (credentials.siteUrls ?? storedSiteUrls ?? '').trim();
+            const mergedSiteUrl = ('siteUrl' in credentials ? credentials.siteUrl ?? '' : storedSiteUrl ?? '').trim();
+            const mergedSiteUrlsRaw = ('siteUrls' in credentials ? credentials.siteUrls ?? '' : storedSiteUrls ?? '').trim();
             if (mergedSiteUrl && !isSearchConsoleSiteUrl(mergedSiteUrl)) {
               return res.status(400).json({ error: 'The default Search Console property must be sc-domain:example.com or https://example.com/ (with trailing slash).' });
             }
@@ -852,14 +934,17 @@ export function registerMcpConfigRoutes(app: Express): void {
         // stale write flag) would keep serving after the owner saved
         // new config. Close this user's runtime for the saved server
         // on every save of a server whose spawn config lives in the
-        // doc (supabase, stripe, sentry, search-console, railway);
+        // doc (supabase, stripe, sentry, search-console, railway)
+        // plus github (R2-P2-S21-M4: an allowedRepos/enabled save
+        // must retire runtimes spawned under the old config; close
+        // covers every pairing runtime for this uid);
         // the next call re-spawns with the new config. Scoped to the
         // saved server only — other servers' runtimes are untouched.
         // Best-effort: the save already succeeded, so a restart
         // failure is logged, never turned into a failed save. Uses
         // the client core's existing close() (client.ts); no new
         // shutdown mechanism was needed.
-        if (serverId === 'supabase' || serverId === 'stripe' || serverId === 'sentry'
+        if (serverId === 'github' || serverId === 'supabase' || serverId === 'stripe' || serverId === 'sentry'
           || serverId === 'search-console' || serverId === 'railway') {
           try {
             // Lazy import, NOT a static one: servers/supabase.ts imports

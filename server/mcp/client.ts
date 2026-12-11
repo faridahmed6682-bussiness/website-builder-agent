@@ -28,6 +28,7 @@ import {
   MCP_DEFAULT_START_TIMEOUT_MS,
   MCP_FAILED_RETRY_AFTER_MS,
   MCP_IDLE_TTL_MS,
+  MCP_MAX_LIVE_RUNTIMES,
   type McpListedTool,
   type McpServerDef,
   type McpServerId,
@@ -77,11 +78,20 @@ export interface McpClientManagerOptions {
     credentialField: string,
   ) => Promise<string | null>;
   now?: () => number;
+  /** Test hook: live-runtime cap override (default MCP_MAX_LIVE_RUNTIMES). */
+  maxLiveRuntimes?: number;
 }
 
 interface ServerRuntime {
   def: McpServerDef;
   uid: string;
+  /** Pairing the runtime was spawned for. Only GitHub's credential is
+   * pairing-scoped, so only its runtime key carries the pairing
+   * (R2-P2-S21-M4); other servers key by uid alone. */
+  pairingId: string | null;
+  /** A close() arrived mid-start: retire as soon as the start settles
+   * instead of serving the pre-close config (R2-P2-S21-L1). */
+  closePending: boolean;
   status: McpServerStatus;
   lastError: string | null;
   retryAfterMs: number;
@@ -94,8 +104,31 @@ interface ServerRuntime {
   lastUsedMs: number;
 }
 
-function runtimeKey(uid: string, serverId: string): string {
-  return `${uid}::${serverId}`;
+function runtimeKey(uid: string, serverId: string, pairingId?: string | null): string {
+  // R2-P2-S21-M4: the GitHub token is pairing-scoped, so its runtime
+  // is too — two pairings under one uid must never share whichever
+  // GitHub account spawned first.
+  return serverId === 'github'
+    ? `${uid}::${serverId}::${pairingId ?? ''}`
+    : `${uid}::${serverId}`;
+}
+
+/** Cancellation token for one start attempt (R2-P2-S21-M3): the
+ * start-timeout race cannot cancel startInner, so the timeout marks
+ * the token abandoned and startInner checks it after every await —
+ * an abandoned start closes whatever it just built instead of
+ * leaving an orphaned credential-holding child. */
+interface StartToken { abandoned: boolean }
+
+/** Cap structuredContent like tool text (R2-P2-S21-M2): it used to
+ * pass through untruncated. Oversized payloads become a truncated
+ * preview object; unserializable ones are dropped. */
+export function capStructuredContent(value: unknown): Record<string, unknown> | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  let json: string;
+  try { json = JSON.stringify(value); } catch { return undefined; }
+  if (json.length <= MCP_MAX_TOOL_TEXT_CHARS) return value as Record<string, unknown>;
+  return { truncated: true, preview: json.slice(0, MCP_MAX_TOOL_TEXT_CHARS) };
 }
 
 /** Race a promise against a timeout that is CLEARED on settle (low
@@ -122,6 +155,7 @@ export class McpClientManager {
     credentialField: string,
   ) => Promise<string | null>;
   private readonly nowFn: () => number;
+  private readonly maxLiveRuntimes: number;
 
   constructor(opts: McpClientManagerOptions = {}) {
     const defs = opts.defs ?? listServerDefs();
@@ -130,6 +164,7 @@ export class McpClientManager {
     this.resolveCredentialFn =
       opts.resolveCredential ?? ((uid, serverId, field) => resolveMcpCredential(uid, serverId, field));
     this.nowFn = opts.now ?? Date.now;
+    this.maxLiveRuntimes = opts.maxLiveRuntimes ?? MCP_MAX_LIVE_RUNTIMES;
   }
 
   getDef(serverId: string): McpServerDef | null {
@@ -145,7 +180,12 @@ export class McpClientManager {
   statusSnapshot(uid: string | null | undefined): McpServerSnapshot[] {
     void this.evictIdleRuntimes();
     return [...this.defs.values()].map((def) => {
-      const rt = uid ? this.runtimes.get(runtimeKey(uid, def.id)) : undefined;
+      // GitHub runtimes are pairing-keyed; the snapshot has no
+      // pairing, so report any live runtime for this uid+server.
+      const rt = uid
+        ? [...this.runtimes.values()].find((r) => r.uid === uid && r.def.id === def.id && r.status === 'ready')
+          ?? [...this.runtimes.values()].find((r) => r.uid === uid && r.def.id === def.id)
+        : undefined;
       return {
         serverId: def.id,
         name: def.name,
@@ -158,13 +198,15 @@ export class McpClientManager {
     });
   }
 
-  private runtimeFor(def: McpServerDef, uid: string): ServerRuntime {
-    const key = runtimeKey(uid, def.id);
+  private runtimeFor(def: McpServerDef, uid: string, pairingId?: string | null): ServerRuntime {
+    const key = runtimeKey(uid, def.id, pairingId);
     let rt = this.runtimes.get(key);
     if (!rt) {
       rt = {
         def,
         uid,
+        pairingId: pairingId ?? null,
+        closePending: false,
         status: 'down',
         lastError: null,
         retryAfterMs: 0,
@@ -205,6 +247,23 @@ export class McpClientManager {
     }
   }
 
+  /** R2-P2-S21-M2: bound live children across all users. Beyond the
+   * cap, close least-recently-used ready runtimes (never the one
+   * that just started, never one mid-start). */
+  private async enforceRuntimeCap(except: ServerRuntime): Promise<void> {
+    for (;;) {
+      const live = [...this.runtimes.entries()].filter(([, r]) => r.client || r.startPromise);
+      if (live.length <= this.maxLiveRuntimes) return;
+      const victim = live
+        .filter(([, r]) => r !== except && !r.startPromise && r.status !== 'starting')
+        .sort((a, b) => a[1].lastUsedMs - b[1].lastUsedMs)[0];
+      if (!victim) return;
+      this.runtimes.delete(victim[0]);
+      await this.closeRuntime(victim[1]).catch(() => undefined);
+      victim[1].status = 'down';
+    }
+  }
+
   private markFailed(rt: ServerRuntime, message: string): void {
     rt.status = 'failed';
     rt.lastError = message;
@@ -235,17 +294,18 @@ export class McpClientManager {
     const cleanUid = (uid || '').trim();
     if (!cleanUid) return false;
     await this.evictIdleRuntimes();
-    const rt = this.runtimeFor(def, cleanUid);
+    const rt = this.runtimeFor(def, cleanUid, pairingId);
     rt.lastUsedMs = this.nowFn();
     if (rt.status === 'ready' && rt.client) return true;
     if (rt.status === 'starting' && rt.startPromise) return rt.startPromise;
     if (rt.status === 'failed' && this.nowFn() < rt.retryAfterMs) return false;
     const startTimeout = def.startTimeoutMs ?? MCP_DEFAULT_START_TIMEOUT_MS;
+    const token: StartToken = { abandoned: false };
     rt.status = 'starting';
     rt.startPromise = (async (): Promise<boolean> => {
       try {
         const ok = await withTimeout(
-          this.startInner(rt, def, cleanUid, pairingId),
+          this.startInner(rt, def, cleanUid, pairingId, token),
           startTimeout + 5_000,
           `MCP server ${def.id} start`,
         );
@@ -253,12 +313,20 @@ export class McpClientManager {
           rt.status = 'ready';
           rt.lastError = null;
           rt.lastUsedMs = this.nowFn();
+          if (rt.closePending) return await this.retireClosePending(rt);
+          await this.enforceRuntimeCap(rt);
           return true;
         }
+        if (rt.closePending) return await this.retireClosePending(rt);
         return false;
       } catch (err) {
+        // R2-P2-S21-M3: abandon the in-flight startInner — it checks
+        // the token after each await and closes what it built, so a
+        // late-finishing start cannot orphan a child.
+        token.abandoned = true;
         await this.closeRuntime(rt).catch(() => undefined);
         this.markFailed(rt, `MCP server ${def.id} failed to start: ${err instanceof Error ? err.message : 'unknown error'}`);
+        if (rt.closePending) return await this.retireClosePending(rt);
         return false;
       } finally {
         rt.startPromise = null;
@@ -268,11 +336,27 @@ export class McpClientManager {
     return rt.startPromise;
   }
 
+  /** R2-P2-S21-L1: a close() that arrived mid-start retires the
+   * runtime the moment the start settles — removed from the map (so
+   * no retry-after blocks the new config), child closed, caller told
+   * the start did not count. */
+  private async retireClosePending(rt: ServerRuntime): Promise<boolean> {
+    rt.closePending = false;
+    const key = runtimeKey(rt.uid, rt.def.id, rt.pairingId);
+    if (this.runtimes.get(key) === rt) this.runtimes.delete(key);
+    await this.closeRuntime(rt).catch(() => undefined);
+    rt.status = 'down';
+    rt.lastError = null;
+    rt.retryAfterMs = 0;
+    return false;
+  }
+
   private async startInner(
     rt: ServerRuntime,
     def: McpServerDef,
     uid: string,
     pairingId: string | null,
+    token: StartToken,
   ): Promise<boolean> {
     // 1. Entry point (allow-listed, from node_modules — never npx).
     const entry = resolveServerEntry(def);
@@ -293,6 +377,7 @@ export class McpClientManager {
         return false;
       }
       const resolved = await def.resolveCredentials({ uid, pairingId });
+      if (token.abandoned) return false;
       if (!resolved) {
         this.markFailed(rt, `MCP server ${def.id} is not configured for this user.`);
         return false;
@@ -302,6 +387,7 @@ export class McpClientManager {
     } else {
       for (const spec of def.env ?? []) {
         const value = await this.resolveCredentialFn(uid, def.id, spec.credentialField);
+        if (token.abandoned) return false;
         if (value) {
           spawnEnv[spec.name] = value;
         } else if (spec.required) {
@@ -313,6 +399,12 @@ export class McpClientManager {
     // 3. Transport + client (stderr piped and discarded — never logged).
     const env: Record<string, string> = { ...getDefaultEnvironment(), ...spawnEnv };
     const transport = await this.buildTransport(def, env, entry, extraArgs);
+    if (token.abandoned) {
+      // Built after the timeout fired: close it here — nobody else
+      // holds a reference (R2-P2-S21-M3).
+      try { await transport.close(); } catch { /* already dead */ }
+      return false;
+    }
     rt.transport = transport;
     if (transport instanceof StdioClientTransport && transport.stderr) {
       transport.stderr.on('data', () => {
@@ -320,7 +412,7 @@ export class McpClientManager {
       });
     }
     transport.onclose = () => {
-      if (!rt.closing && rt.status === 'ready') {
+      if (!rt.closing && rt.status === 'ready' && rt.transport === transport) {
         this.markFailed(rt, `MCP server ${def.id} exited.`);
       }
     };
@@ -329,7 +421,23 @@ export class McpClientManager {
       { capabilities: {} },
     );
     rt.client = client;
-    await client.connect(transport, { timeout: def.startTimeoutMs ?? MCP_DEFAULT_START_TIMEOUT_MS });
+    try {
+      await client.connect(transport, { timeout: def.startTimeoutMs ?? MCP_DEFAULT_START_TIMEOUT_MS });
+    } catch (err) {
+      if (token.abandoned) {
+        try { await client.close(); } catch { /* already dead */ }
+        if (rt.client === client) { rt.client = null; rt.transport = null; }
+        return false;
+      }
+      throw err;
+    }
+    if (token.abandoned) {
+      // Connected after the timeout fired: close the late child
+      // instead of leaving it unreachable (R2-P2-S21-M3).
+      try { await client.close(); } catch { /* already dead */ }
+      if (rt.client === client) { rt.client = null; rt.transport = null; }
+      return false;
+    }
     return true;
   }
 
@@ -362,7 +470,7 @@ export class McpClientManager {
     const cleanUid = (uid || '').trim();
     if (!cleanUid) return [];
     await this.evictIdleRuntimes();
-    const rt = this.runtimeFor(def, cleanUid);
+    const rt = this.runtimeFor(def, cleanUid, pairingId);
     rt.lastUsedMs = this.nowFn();
     if (rt.tools) return rt.tools;
     const started = await this.ensureStarted(def, cleanUid, pairingId);
@@ -402,7 +510,7 @@ export class McpClientManager {
     if (!cleanUid) return { ok: false, error: 'MCP tools need a signed-in user.' };
     await this.evictIdleRuntimes();
     const started = await this.ensureStarted(def, cleanUid, pairingId);
-    const rt = this.runtimeFor(def, cleanUid);
+    const rt = this.runtimeFor(def, cleanUid, pairingId);
     if (!started || !rt.client) {
       return { ok: false, error: rt.lastError ?? `MCP server ${def.id} is unavailable.` };
     }
@@ -422,9 +530,8 @@ export class McpClientManager {
         return { ok: false, error: `MCP tool ${def.id}/${toolName} reported an error: ${extractToolText(res.content) || 'unknown error'}` };
       }
       const out: McpCallResult = { ok: true, text: extractToolText(res.content) };
-      if (res.structuredContent && typeof res.structuredContent === 'object') {
-        out.structuredContent = res.structuredContent as Record<string, unknown>;
-      }
+      const structured = capStructuredContent(res.structuredContent);
+      if (structured) out.structuredContent = structured;
       return out;
     } catch (err) {
       // M2 (MCP audit): a transport/request failure marks the server
@@ -444,14 +551,15 @@ export class McpClientManager {
    * closes nothing, and startInner then finishes on a runtime
    * object that is no longer in the map — an orphaned child
    * holding the old config/token, never evicted. The skipped
-   * runtime stays in the map with its pre-save config; once its
-   * start settles, the idle sweep (or a later close) retires it.
+   * runtime is marked closePending and retired the moment its
+   * start settles (R2-P2-S21-L1) — under active use it would never
+   * idle out, so relying on the sweep served stale config forever.
    * L3 (audit round 2). */
   async close(uid: string, serverId?: string): Promise<void> {
     for (const [key, rt] of [...this.runtimes.entries()]) {
       if (rt.uid !== uid) continue;
       if (serverId && rt.def.id !== serverId) continue;
-      if (rt.status === 'starting' || rt.startPromise) continue;
+      if (rt.status === 'starting' || rt.startPromise) { rt.closePending = true; continue; }
       this.runtimes.delete(key);
       await this.closeRuntime(rt).catch(() => undefined);
       rt.status = 'down';
@@ -460,7 +568,7 @@ export class McpClientManager {
 
   async closeAll(): Promise<void> {
     for (const [key, rt] of [...this.runtimes.entries()]) {
-      if (rt.status === 'starting' || rt.startPromise) continue;
+      if (rt.status === 'starting' || rt.startPromise) { rt.closePending = true; continue; }
       this.runtimes.delete(key);
       await this.closeRuntime(rt).catch(() => undefined);
       rt.status = 'down';

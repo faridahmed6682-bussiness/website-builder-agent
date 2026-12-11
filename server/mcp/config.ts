@@ -30,6 +30,7 @@ import {
   readMcpConfigDoc,
   readMcpConfigDocStrict,
   readMcpCredentialsForSpawn,
+  readMcpCredentialsForSpawnChecked,
   mcpServerEnabledForSpawn,
   mcpEnvDefaultEnabled,
   type McpConfigDoc,
@@ -37,7 +38,7 @@ import {
 import type { McpServerDef, McpServerId } from './types.ts';
 
 export type { McpConfigDoc };
-export { readMcpConfigDoc, readMcpConfigDocStrict, readMcpCredentialsForSpawn, mcpServerEnabledForSpawn };
+export { readMcpConfigDoc, readMcpConfigDocStrict, readMcpCredentialsForSpawn, readMcpCredentialsForSpawnChecked, mcpServerEnabledForSpawn };
 
 /** Is this server enabled for this user? Precedence (owned by
  * configRoutes.ts): per-user config doc `enabled` > env default

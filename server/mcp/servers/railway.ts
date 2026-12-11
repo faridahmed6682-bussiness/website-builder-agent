@@ -407,7 +407,9 @@ export function railwayDestructiveGate(
  * closed (refused) rather than guessing. */
 const RAILWAY_DESTRUCTIVE_EXPLICIT_PATTERNS: Readonly<Record<string, { positive: RegExp; negative: RegExp }>> = {
   deploy: {
-    positive: /\b(deploy|redeploy)\b/i,
+    // R2-P2-S21-L4: imperative context only — a bare mention ("why
+    // did the deploy fail, just check logs") must not arm the gate.
+    positive: /(^|[.!?]\s*|\b(please|now|then|and|just|can you|could you|would you|will you)\s+)(deploy|redeploy)\b|\b(deploy|redeploy)\s+(it|this|that|the|my|our)\b/i,
     negative: /\b(don't|do not|dont|never|stop|not)\b[^.]{0,30}\b(deploy|redeploy)\b/i,
   },
   deploy_template: {
@@ -439,7 +441,7 @@ const RAILWAY_DESTRUCTIVE_EXPLICIT_PATTERNS: Readonly<Record<string, { positive:
     negative: /\b(don't|do not|dont|never|stop|not)\b[^.]{0,30}\b(set|update|change)\b/i,
   },
   scale_service: {
-    positive: /\bscale\b/i,
+    positive: /(^|[.!?]\s*|\b(please|now|then|and|just|can you|could you|would you|will you)\s+)scale\b|\bscale\s+(the|my|our|it|this|up|down|to)\b/i,
     negative: /\b(don't|do not|dont|never|stop|not)\b[^.]{0,30}\bscale\b/i,
   },
   update_service: {
@@ -463,7 +465,10 @@ const RAILWAY_DESTRUCTIVE_EXPLICIT_PATTERNS: Readonly<Record<string, { positive:
  * design, like the negation patterns; ambiguous wording fails
  * closed. */
 const RAILWAY_DESTRUCTIVE_QUESTION: RegExp =
-  /\b(should|shall|could|can|would|will|do|does|did)\s+(i|we|you|one|it|they|he|she)\b[^.]{0,40}\b(delete|remove|deploy|redeploy|scale|set|update|disconnect|destroy|terminate|kill|wipe|purge)\b/i;
+  /\b(should|shall)\s+(i|we)\b[^.]{0,40}\b(delete|remove|deploy|redeploy|scale|set|update|disconnect|destroy|terminate|kill|wipe|purge)\b|\bhow\s+(do|can|could)\s+(i|we|you)\b[^.]{0,40}\b(delete|remove|deploy|redeploy|scale|set|update|disconnect)\b/i;
+// R2-P2-S21-L4: "can/could/would/will you delete the service?" is a
+// normal imperative request form and DOES arm the gate; only
+// should/shall-I and how-do-I forms are questions about the action.
 
 /** Did the user's own message in this turn explicitly ask for this
  * destructive tool? Pure + fail-closed: no message, unknown tool,
@@ -471,18 +476,48 @@ const RAILWAY_DESTRUCTIVE_QUESTION: RegExp =
  * all read as "not explicit". The caller (tools.ts) feeds it
  * ctx.userMessage — the turn's raw user prompt, threaded from the
  * agent loops — never model output. */
+/** Bengali explicit-ask patterns (R2-P2-S21-L4): the owner's first
+ * language must arm the gate too — "সার্ভিসটা ডিলিট করো", "ডিপ্লয়
+ * করে দাও". Verb phrases: ডিলিট/মুছে/সরিয়ে + করো/ফেলো/দাও for
+ * removals, ডিপ্লয় করো/করে দাও, স্কেল করো, আপডেট করো, সেট করো,
+ * ডিসকানেক্ট করো. Negation: করো না / করবেন না / কোরো না after the
+ * action word refuses. */
+const RAILWAY_DESTRUCTIVE_BENGALI: Readonly<Record<string, RegExp>> = {
+  deploy: /(ডিপ্লয়|রিডিপ্লয়)\s*(করো|করুন|করে\s*দাও|করে\s*দিন|কর)/,
+  deploy_template: /টেমপ্লেট[^।.]{0,30}ডিপ্লয়|ডিপ্লয়[^।.]{0,30}টেমপ্লেট/,
+  delete_domain: /(ডোমেইন|ডোমেন)[^।.]{0,30}(ডিলিট|মুছে|সরিয়ে|রিমুভ)|(ডিলিট|মুছে|সরিয়ে|রিমুভ)[^।.]{0,30}(ডোমেইন|ডোমেন)/,
+  remove_service: /(সার্ভিস)[^।.]{0,30}(ডিলিট|মুছে|সরিয়ে|রিমুভ)|(ডিলিট|মুছে|সরিয়ে|রিমুভ)[^।.]{0,30}(সার্ভিস)/,
+  remove_bucket: /(বাকেট)[^।.]{0,30}(ডিলিট|মুছে|সরিয়ে|রিমুভ)|(ডিলিট|মুছে|সরিয়ে|রিমুভ)[^।.]{0,30}(বাকেট)/,
+  remove_tcp_proxy: /(প্রক্সি)[^।.]{0,30}(ডিলিট|মুছে|সরিয়ে|রিমুভ)|(ডিলিট|মুছে|সরিয়ে|রিমুভ)[^।.]{0,30}(প্রক্সি)/,
+  remove_volume: /(ভলিউম)[^।.]{0,30}(ডিলিট|মুছে|সরিয়ে|রিমুভ)|(ডিলিট|মুছে|সরিয়ে|রিমুভ)[^।.]{0,30}(ভলিউম)/,
+  set_variables: /(ভ্যারিয়েবল|ভেরিয়েবল)[^।.]{0,30}(সেট|আপডেট|পরিবর্তন|বদলে)|(সেট|আপডেট|পরিবর্তন)[^।.]{0,30}(ভ্যারিয়েবল|ভেরিয়েবল)/,
+  scale_service: /স্কেল\s*(করো|করুন|করে\s*দাও|কর)|রেপ্লিকা[^।.]{0,20}(বাড়াও|কমাও|বাড়িয়ে|কমিয়ে)/,
+  update_service: /(সার্ভিস)[^।.]{0,30}(আপডেট|পরিবর্তন)|(আপডেট|পরিবর্তন)[^।.]{0,30}(সার্ভিস)/,
+  disconnect_service_source: /(সোর্স|রিপো|গিটহাব)[^।.]{0,30}(ডিসকানেক্ট|বিচ্ছিন্ন)|(ডিসকানেক্ট|বিচ্ছিন্ন)[^।.]{0,30}(সোর্স|রিপো|গিটহাব)/,
+};
+const RAILWAY_DESTRUCTIVE_BENGALI_NEGATIVE: RegExp =
+  /(ডিপ্লয়|রিডিপ্লয়|ডিলিট|মুছে|সরিয়ে|রিমুভ|স্কেল|আপডেট|সেট|ডিসকানেক্ট)[^।.]{0,25}(করো\s*না|করবেন\s*না|কোরো\s*না|করিস\s*না|ফেলো\s*না|দিও\s*না)/;
+
 export function isRailwayDestructiveExplicitlyRequested(
   userMessage: string | null | undefined,
   toolName: string,
 ): boolean {
-  const msg = (userMessage || '').trim();
+  // "never mind, deploy it" / "don't worry, deploy it" — the
+  // negation belongs to the filler phrase, not the action
+  // (R2-P2-S21-L4 false-refusal).
+  const msg = (userMessage || '').trim()
+    .replace(/\bnever\s*mind\b/gi, '')
+    .replace(/\bdon't\s+worry\b/gi, '');
   const tool = (toolName || '').trim();
   if (!msg || !tool) return false;
   const entry = RAILWAY_DESTRUCTIVE_EXPLICIT_PATTERNS[tool];
   if (!entry) return false;
   if (entry.negative.test(msg)) return false;
+  if (RAILWAY_DESTRUCTIVE_BENGALI_NEGATIVE.test(msg)) return false;
   if (RAILWAY_DESTRUCTIVE_QUESTION.test(msg)) return false;
-  return entry.positive.test(msg);
+  if (entry.positive.test(msg)) return true;
+  const bengali = RAILWAY_DESTRUCTIVE_BENGALI[tool];
+  return bengali ? bengali.test(msg) : false;
 }
 
 /** Deploy path bound: the `deploy` tool's `path` arg is a directory
@@ -581,6 +616,10 @@ export interface RailwayMcpConfig {
   readOnly: boolean;
   /** Where the credentials came from — for honest "not configured"
    * reporting, never for logging a value. */
+  /** R2-P2-S21-L2: a stored credential field cannot be decrypted —
+   * spawn/resolve fails closed (no env fall-through, no dropped
+   * scope field widening access) until re-entered. */
+  credentialsUndecryptable?: boolean;
   source: 'user-config' | 'env' | 'none';
 }
 
@@ -699,17 +738,21 @@ export async function readRailwayMcpConfig(
   if (doc.ownerUid !== clean) return null;
   const serialized = doc.credentials?.apiToken;
   let apiToken: string | undefined;
+  let credentialsUndecryptable = false;
   if (typeof serialized === 'string') {
     try {
       const decrypted = await decryptSecretString(serialized);
       if (decrypted && isValidRailwayApiToken(decrypted)) apiToken = decrypted;
+      else credentialsUndecryptable = true;
     } catch {
       apiToken = undefined;
+      credentialsUndecryptable = true;
     }
   }
   return {
     enabled: doc.enabled,
     ...(apiToken ? { apiToken } : {}),
+    ...(credentialsUndecryptable ? { credentialsUndecryptable: true } : {}),
     // Writes need an explicit per-user opt-in (doc writeEnabled).
     readOnly: doc.writeEnabled !== true,
     source: 'user-config',
@@ -790,6 +833,7 @@ export async function resolveRailwayConfigForTurn(
   const userConfig = await readRailwayMcpConfig(uid, store);
   if (userConfig) {
     if (!userConfig.enabled) return { ...userConfig, source: 'user-config' };
+    if (userConfig.credentialsUndecryptable) return { enabled: true, readOnly: userConfig.readOnly, credentialsUndecryptable: true, source: 'none' };
     if (userConfig.apiToken) return userConfig;
     // Doc exists, enabled, but no credentials: fall through to env
     // for the TOKEN only. The doc's writeEnabled governs writability

@@ -128,7 +128,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   readMcpConfigDoc,
-  readMcpCredentialsForSpawn,
+  readMcpCredentialsForSpawnChecked,
   writeMcpConfigDoc,
 } from '../configRoutes.ts';
 import { resolveServerEntry } from '../resolveEntry.ts';
@@ -179,9 +179,11 @@ export const MCP_STRIPE_TOOL_PREFIX = 'mcp_stripe_';
 
 /** The def, in slice A's canonical shape (server/mcp/types.ts
  * McpServerDef). The registry (server/mcp/registry.ts) adapts this
- * def and wires the per-user credential hook: resolveCredentials
- * calls resolveStripeConfigForTurn + buildStripeSpawnEnv below, so
- * the key travels in env only, never on argv. `args` is empty on
+ * def as-is (NO resolveCredentials hook): the key resolves through
+ * the generic env-spec path (config.ts resolveMcpCredential ->
+ * readMcpCredentialsForSpawn, field 'apiKey'), so it travels in env
+ * only, never on argv. resolveStripeConfigForTurn below serves the
+ * write gate / state reporting, not the spawn. `args` is empty on
  * purpose: the client resolves the entry point itself via
  * resolveServerEntry (never npx) and the launcher takes no other
  * flags from us — --api-key is never used (argv leak), --tools no
@@ -396,6 +398,10 @@ export interface StripeMcpConfig {
   readOnly?: boolean;
   /** Where the credentials came from — for honest "not configured"
    * reporting, never for logging a value. */
+  /** R2-P2-S21-L2: a stored credential field cannot be decrypted —
+   * spawn/resolve fails closed (no env fall-through, no dropped
+   * scope field widening access) until re-entered. */
+  credentialsUndecryptable?: boolean;
   source: 'user-config' | 'env' | 'none';
 }
 
@@ -447,8 +453,11 @@ export async function readStripeMcpConfig(
   if (!clean) return null;
   const doc = await readMcpConfigDoc(clean, STRIPE_MCP_ID).catch(() => null);
   if (!doc) return null;
-  const creds = await readMcpCredentialsForSpawn(clean, STRIPE_MCP_ID).catch(() => null);
-  return stripeConfigFromDoc(doc, creds);
+  const checked = await readMcpCredentialsForSpawnChecked(clean, STRIPE_MCP_ID)
+    .catch(() => ({ credentials: null, undecryptableFields: [] as string[] }));
+  const cfg = stripeConfigFromDoc(doc, checked.credentials);
+  if (cfg && checked.undecryptableFields.length > 0) cfg.credentialsUndecryptable = true;
+  return cfg;
 }
 
 /** Store this user's Stripe MCP config via slice E's config layer
@@ -505,6 +514,7 @@ export async function resolveStripeConfigForTurn(
   const userConfig = await readStripeMcpConfig(uid);
   if (userConfig) {
     if (!userConfig.enabled) return { ...userConfig, source: 'user-config' };
+    if (userConfig.credentialsUndecryptable) return { enabled: true, readOnly: userConfig.readOnly, credentialsUndecryptable: true, source: 'none' };
     if (userConfig.apiKey) return userConfig;
     // Doc exists, enabled, but no credentials: fall through to env
     // for the KEY only. The doc's writeEnabled governs writability

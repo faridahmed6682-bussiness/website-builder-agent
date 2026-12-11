@@ -108,7 +108,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   readMcpConfigDoc,
-  readMcpCredentialsForSpawn,
+  readMcpCredentialsForSpawnChecked,
   writeMcpConfigDoc,
 } from '../configRoutes.ts';
 import { resolveServerEntry } from '../resolveEntry.ts';
@@ -314,7 +314,11 @@ export const SENTRY_MCP_WRITE_TOOLS: readonly string[] = Object.freeze([
 ]);
 
 export function isSentryWriteTool(toolName: string): boolean {
-  return (SENTRY_MCP_WRITE_TOOLS as readonly string[]).includes(toolName);
+  // R2-P2-S21-M1: the excluded-by-skill write tools count too — if
+  // the inspect listing ever includes one (skill drift, flag change)
+  // it must be refused, not fail open past a 2-tool denylist.
+  return (SENTRY_MCP_WRITE_TOOLS as readonly string[]).includes(toolName)
+    || (SENTRY_MCP_WRITE_TOOLS_EXCLUDED_BY_SKILL as readonly string[]).includes(toolName);
 }
 
 export function isSentryInspectTool(toolName: string): boolean {
@@ -337,6 +341,10 @@ export interface SentryMcpConfig {
   host?: string;
   /** Where the credentials came from — for honest "not configured"
    * reporting, never for logging a value. */
+  /** R2-P2-S21-L2: a stored credential field cannot be decrypted —
+   * spawn/resolve fails closed (no env fall-through, no dropped
+   * scope field widening access) until re-entered. */
+  credentialsUndecryptable?: boolean;
   source: 'user-config' | 'env' | 'none';
 }
 
@@ -382,13 +390,16 @@ export async function readSentryMcpConfig(
   if (!clean) return null;
   const doc = await readMcpConfigDoc(clean, SENTRY_MCP_ID).catch(() => null);
   if (!doc) return null;
-  const creds = await readMcpCredentialsForSpawn(clean, SENTRY_MCP_ID).catch(() => null);
+  const checked = await readMcpCredentialsForSpawnChecked(clean, SENTRY_MCP_ID)
+    .catch(() => ({ credentials: null, undecryptableFields: [] as string[] }));
+  const creds = checked.credentials;
   const token = creds?.accessToken;
   const host = creds?.host;
   return {
     enabled: doc.enabled,
     ...(token ? { accessToken: token } : {}),
     ...(host ? { host } : {}),
+    ...(checked.undecryptableFields.length > 0 ? { credentialsUndecryptable: true } : {}),
     source: 'user-config',
   };
 }
@@ -454,6 +465,7 @@ export async function resolveSentryConfigForTurn(
   const userConfig = await readSentryMcpConfig(uid);
   if (userConfig) {
     if (!userConfig.enabled) return { ...userConfig, source: 'user-config' };
+    if (userConfig.credentialsUndecryptable) return { enabled: true, credentialsUndecryptable: true, source: 'none' };
     if (userConfig.accessToken) return userConfig;
     // Doc exists, enabled, but no credentials: fall through to env
     // for the TOKEN only. The doc's host (if any) still governs —

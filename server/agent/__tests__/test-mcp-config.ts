@@ -611,6 +611,93 @@ await check('low-f: empty credential value throws instead of silently skipping',
   );
 });
 
+
+// ---------------------------------------------------------------------------
+// R2-P2-S21-L3: explicit null clears a stored field; siteUrls is not
+// bound by the generic 512-char cap.
+// ---------------------------------------------------------------------------
+await check('R2-L3: null clears a credential field; long siteUrls list saves', async () => {
+  const save = await api('POST', OWNER_PAIRING, {
+    serverId: 'sentry',
+    enabled: true,
+    credentials: { accessToken: 'sntryu_0123456789abcdef0123', host: 'sentry.example.com' },
+  });
+  assert.strictEqual(save.status, 200, save.text);
+  const clear = await api('POST', OWNER_PAIRING, { serverId: 'sentry', credentials: { host: null } });
+  assert.strictEqual(clear.status, 200, clear.text);
+  const doc = store.get(`nexus_users/${OWNER_UID}/mcp/sentry`) as Record<string, unknown>;
+  const creds = doc.credentials as Record<string, unknown>;
+  assert.ok(creds.accessToken, 'token survives a host clear');
+  assert.strictEqual('host' in creds, false, 'host must be cleared');
+  store.delete(`nexus_users/${OWNER_UID}/mcp/sentry`);
+  // 25 properties, well over 512 chars: must save (parser caps at 50).
+  const sites = Array.from({ length: 25 }, (_, i) => `https://example${i}.com/`).join(', ');
+  assert.ok(sites.length > 512);
+  const longSave = await api('POST', OWNER_PAIRING, { serverId: 'search-console', credentials: { siteUrls: sites } });
+  assert.strictEqual(longSave.status, 200, longSave.text);
+  const clearSites = await api('POST', OWNER_PAIRING, { serverId: 'search-console', credentials: { siteUrls: null } });
+  assert.strictEqual(clearSites.status, 200, clearSites.text);
+  store.delete(`nexus_users/${OWNER_UID}/mcp/search-console`);
+});
+
+// R2-P2-S21-L5: a malformed existing doc (wrong serverId / schema)
+// fails closed for owner-only servers and fails the save, instead
+// of reading as absent and re-enabling the env default.
+await check('R2-L5: malformed doc fails closed + strict write refuses', async () => {
+  const prevDoc = store.get(`nexus_users/${OWNER_UID}/mcp/supabase`);
+  process.env.SUPABASE_ACCESS_TOKEN = 'sbp_envtoken1234567890';
+  try {
+    store.set(`nexus_users/${OWNER_UID}/mcp/supabase`, {
+      ownerUid: OWNER_UID, serverId: 'stripe', schemaVersion: 1, enabled: true, updatedAtMs: Date.now(),
+    });
+    await assert.rejects(readMcpConfigDocStrict(OWNER_UID, 'supabase'), /malformed/);
+    const supabaseDef = getServerDef('supabase');
+    assert.ok(supabaseDef);
+    assert.strictEqual(await isMcpServerEnabledForUser(OWNER_UID, supabaseDef), false, 'malformed doc must not re-enable env default');
+    assert.strictEqual(await mcpServerEnabledForSpawn(OWNER_UID, 'supabase'), false);
+    await assert.rejects(
+      writeMcpConfigDoc(OWNER_UID, 'supabase', { credentials: { projectRef: 'abcdefghijklmnopqrst' } }),
+      /malformed/,
+      'credentials-only save over a malformed doc must fail, not rewrite enabled',
+    );
+    store.set(`nexus_users/${OWNER_UID}/mcp/supabase`, {
+      ownerUid: OWNER_UID, serverId: 'supabase', schemaVersion: 2, enabled: true, updatedAtMs: Date.now(),
+    });
+    await assert.rejects(readMcpConfigDocStrict(OWNER_UID, 'supabase'), /malformed/);
+  } finally {
+    delete process.env.SUPABASE_ACCESS_TOKEN;
+    if (prevDoc !== undefined) store.set(`nexus_users/${OWNER_UID}/mcp/supabase`, prevDoc);
+    else store.delete(`nexus_users/${OWNER_UID}/mcp/supabase`);
+  }
+});
+
+// R2-P2-S21-L2: undecryptable stored credentials surface in status
+// and fail the resolver closed (no env substitution / scope drop).
+await check('R2-L2: undecryptable credential surfaces + resolver fails closed', async () => {
+  const prevDoc = store.get(`nexus_users/${OWNER_UID}/mcp/supabase`);
+  process.env.SUPABASE_ACCESS_TOKEN = 'sbp_envtoken1234567890';
+  try {
+    const encToken = await encryptSecretString(SUPABASE_TOKEN);
+    store.set(`nexus_users/${OWNER_UID}/mcp/supabase`, {
+      ownerUid: OWNER_UID, serverId: 'supabase', schemaVersion: 1, enabled: true,
+      credentials: { accessToken: encToken, projectRef: 'corrupt-not-json' }, updatedAtMs: Date.now(),
+    });
+    const get = await api('GET', OWNER_PAIRING);
+    const supabase = serverById(get.json, 'supabase');
+    assert.strictEqual(supabase.credentialsUndecryptable, true, JSON.stringify(supabase));
+    assert.strictEqual(supabase.credentialsSet, false);
+    const { resolveSupabaseConfigForTurn } = await import('../../mcp/servers/supabase.ts');
+    const cfg = await resolveSupabaseConfigForTurn(OWNER_UID);
+    assert.strictEqual(cfg?.source, 'none', 'corrupt scope field must fail closed, not spawn unscoped');
+    assert.strictEqual(cfg?.accessToken, undefined);
+    assert.strictEqual(cfg?.credentialsUndecryptable, true);
+  } finally {
+    delete process.env.SUPABASE_ACCESS_TOKEN;
+    if (prevDoc !== undefined) store.set(`nexus_users/${OWNER_UID}/mcp/supabase`, prevDoc);
+    else store.delete(`nexus_users/${OWNER_UID}/mcp/supabase`);
+  }
+});
+
 // ---------------------------------------------------------------------------
 // 15. F7: the sbp_ prefix is validated at the route — a malformed
 //     accessToken 400s instead of being saved and failing at spawn
@@ -677,7 +764,7 @@ function makeStubTransport(serverId: string): Transport {
   return clientSide;
 }
 
-await check('F2: Supabase save restarts its runtime; GitHub save restarts nothing', async () => {
+await check('F2+R2-M4: Supabase and GitHub saves restart their runtimes', async () => {
   const supabaseDef = getServerDef('supabase');
   const githubDef = getServerDef('github');
   assert.ok(supabaseDef && githubDef);
@@ -704,11 +791,12 @@ await check('F2: Supabase save restarts its runtime; GitHub save restarts nothin
     assert.strictEqual(statusOf('github')?.status, 'ready');
     assert.strictEqual(spawns.supabase, 1);
     assert.strictEqual(spawns.github, 1);
-    // A GitHub save restarts nothing.
+    // R2-P2-S21-M4: a GitHub save (allowedRepos/enabled) closes the
+    // github runtime so no pairing keeps serving under old config.
     const gh = await api('POST', OWNER_PAIRING, { serverId: 'github', allowedRepos: ['owner/repo'] });
     assert.strictEqual(gh.status, 200, `POST github failed: ${gh.text}`);
     assert.strictEqual(statusOf('supabase')?.status, 'ready', 'a GitHub save must not touch the supabase runtime');
-    assert.strictEqual(statusOf('github')?.status, 'ready', 'a GitHub save must not restart the github runtime either');
+    assert.strictEqual(statusOf('github')?.status, 'down', 'a GitHub save must close the github runtime');
     assert.strictEqual(spawns.supabase, 1);
     assert.strictEqual(spawns.github, 1);
     // Saving read-only Supabase config closes the running runtime.
@@ -716,7 +804,7 @@ await check('F2: Supabase save restarts its runtime; GitHub save restarts nothin
     assert.strictEqual(supa.status, 200, `POST supabase failed: ${supa.text}`);
     assert.strictEqual(statusOf('supabase')?.status, 'down', 'the running supabase runtime must be closed on config save');
     assert.strictEqual(statusOf('supabase')?.toolCount, 0);
-    assert.strictEqual(statusOf('github')?.status, 'ready', 'the restart is scoped to supabase — github keeps running');
+    assert.strictEqual(statusOf('github')?.status, 'down', 'github stays closed until next use');
     assert.strictEqual(spawns.supabase, 1, 'no re-spawn happens until the next call');
     // The next call re-spawns a fresh runtime (new config) instead of
     // reusing the stale writable one, and serves tool calls.

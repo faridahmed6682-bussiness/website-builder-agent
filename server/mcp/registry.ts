@@ -10,6 +10,14 @@
 // the def modules cannot know about without importing the client.
 // context7 and sequential-thinking are the real slice-D defs (not
 // stubs — the slice-A stub text this header used to carry is gone).
+//
+// TEST-ONLY SURFACE (R2-P2-S21-L7): each server module also exports
+// state/spawn-spec/write/read helpers, scrub*Secrets functions and
+// (context7/sequential-thinking) standalone listers that production
+// never calls — they exist for the drift/unit tests. The LIVE paths
+// are tools.ts (registration + call gates), client.ts (spawn/list/
+// call) and configRoutes.ts (config store + routes); when behaviour
+// matters, trust those, not the per-server helpers.
 import type { McpServerDef, McpServerId } from './types.ts';
 import {
   GITHUB_MCP_DEF,

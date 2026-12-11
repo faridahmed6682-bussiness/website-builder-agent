@@ -65,7 +65,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   readMcpConfigDoc,
-  readMcpCredentialsForSpawn,
+  readMcpCredentialsForSpawnChecked,
   writeMcpConfigDoc,
 } from '../configRoutes.ts';
 import { resolveServerEntry } from '../resolveEntry.ts';
@@ -164,6 +164,10 @@ export interface SupabaseMcpConfig {
   readOnly?: boolean;
   /** Where the credentials came from — for honest "not configured"
    * reporting, never for logging a value. */
+  /** R2-P2-S21-L2: a stored credential field cannot be decrypted —
+   * spawn/resolve fails closed (no env fall-through, no dropped
+   * scope field widening access) until re-entered. */
+  credentialsUndecryptable?: boolean;
   source: 'user-config' | 'env' | 'none';
 }
 
@@ -211,6 +215,56 @@ export const SUPABASE_MCP_WRITE_TOOLS_LISTED_WHEN_READ_ONLY: readonly string[] =
   'run_notebook',
 ]);
 
+/** Every tool the installed server lists in writable mode (37, live
+ * tools/list against @supabase/mcp-server-supabase 0.21.0, no
+ * --project-ref; read-only mode lists a 23-tool subset). This is the
+ * call-time ALLOWLIST (R2-P2-S21-M1): a listed tool outside this set
+ * — e.g. a write tool added by a caret-range minor release — is
+ * refused at registration and call time instead of failing open. */
+export const SUPABASE_MCP_TOOLS: readonly string[] = Object.freeze([
+  'apply_migration',
+  'confirm_cost',
+  'create_branch',
+  'create_notebook',
+  'create_project',
+  'delete_branch',
+  'delete_feedback',
+  'delete_notebook',
+  'deploy_edge_function',
+  'execute_sql',
+  'generate_typescript_types',
+  'get_advisors',
+  'get_cost',
+  'get_edge_function',
+  'get_issues',
+  'get_notebook',
+  'get_organization',
+  'get_project',
+  'get_project_url',
+  'get_publishable_keys',
+  'list_branches',
+  'list_edge_functions',
+  'list_extensions',
+  'list_migrations',
+  'list_notebooks',
+  'list_organizations',
+  'list_projects',
+  'list_tables',
+  'merge_branch',
+  'pause_project',
+  'query_logs',
+  'rebase_branch',
+  'reset_branch',
+  'restore_project',
+  'run_notebook',
+  'search_docs',
+  'submit_feedback',
+]);
+
+export function isSupabaseMcpTool(toolName: string): boolean {
+  return (SUPABASE_MCP_TOOLS as readonly string[]).includes(toolName);
+}
+
 export function isSupabaseWriteTool(toolName: string): boolean {
   return (SUPABASE_MCP_WRITE_TOOLS as readonly string[]).includes(toolName);
 }
@@ -235,13 +289,16 @@ export async function readSupabaseMcpConfig(
   if (!clean) return null;
   const doc = await readMcpConfigDoc(clean, 'supabase').catch(() => null);
   if (!doc) return null;
-  const creds = await readMcpCredentialsForSpawn(clean, 'supabase').catch(() => null);
+  const checked = await readMcpCredentialsForSpawnChecked(clean, 'supabase')
+    .catch(() => ({ credentials: null, undecryptableFields: [] as string[] }));
+  const creds = checked.credentials;
   const token = creds?.accessToken;
   const projectRef = creds?.projectRef;
   return {
     enabled: doc.enabled,
     ...(token ? { accessToken: token } : {}),
     ...(projectRef ? { projectRef } : {}),
+    ...(checked.undecryptableFields.length > 0 ? { credentialsUndecryptable: true } : {}),
     // H3: writes need an explicit per-user opt-in (doc writeEnabled).
     readOnly: doc.writeEnabled !== true,
     source: 'user-config',
@@ -312,6 +369,9 @@ export async function resolveSupabaseConfigForTurn(
   const userConfig = await readSupabaseMcpConfig(uid);
   if (userConfig) {
     if (!userConfig.enabled) return { ...userConfig, source: 'user-config' };
+    // R2-P2-S21-L2: stored-but-undecryptable fails closed — no env
+    // token substitution, no unscoped spawn from a dropped ref.
+    if (userConfig.credentialsUndecryptable) return { enabled: true, readOnly: userConfig.readOnly, credentialsUndecryptable: true, source: 'none' };
     if (userConfig.accessToken) return userConfig;
     // Doc exists, enabled, but no credentials: fall through to env
     // for the TOKEN only. F5: the doc's writeEnabled governs

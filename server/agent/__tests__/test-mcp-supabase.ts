@@ -417,6 +417,23 @@ async function main(): Promise<void> {
         // decrypts and overrides the env ref.
         assert.equal(read!.accessToken, undefined, 'a corrupt stored token reads absent at read time, not as the env token (L2)');
         assert.equal(read!.projectRef, DUMMY_REF, 'stored projectRef still decrypts and overrides the env ref');
+        // R2-P2-S21-L2: a stored-but-undecryptable token must NOT
+        // fall through to the env token (silent account
+        // substitution) — resolve fails closed.
+        const blocked = await resolveSupabaseConfigForTurn(UID);
+        assert.equal(blocked?.source, 'none');
+        assert.equal(blocked?.accessToken, undefined, 'corrupt stored token must not resolve to env');
+        assert.equal(blocked?.credentialsUndecryptable, true);
+        // M3 fall-through still applies when NO token was ever
+        // stored (only the ref): env token + stored ref governs.
+        fakeDb.store.set(`nexus_users/${UID}/mcp/supabase`, {
+          ownerUid: UID,
+          serverId: 'supabase',
+          schemaVersion: 1,
+          enabled: true,
+          credentials: { projectRef: encRef },
+          updatedAtMs: Date.now(),
+        });
         const resolved = await resolveSupabaseConfigForTurn(UID);
         assert.ok(resolved);
         assert.equal(resolved!.accessToken, DUMMY_TOKEN, 'token falls through to env');

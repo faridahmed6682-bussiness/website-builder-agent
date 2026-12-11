@@ -93,8 +93,10 @@ export interface McpServerDef {
   /** Default when neither per-user config nor MCP_<SERVER>_ENABLED env
    * says otherwise. */
   defaultEnabled: boolean;
-  /** True for write-capable servers (github, supabase): owner/admin
-   * only, enforced at registration AND at call time. */
+  /** True for owner-only servers (github, supabase, stripe, sentry,
+   * search-console, railway): owner/admin only, enforced at
+   * registration AND at call time. Context7 and Sequential Thinking
+   * are the two read-only, any-signed-in-user servers. */
   ownerOnly: boolean;
   /** Per-call timeout in ms (default MCP_DEFAULT_CALL_TIMEOUT_MS). */
   callTimeoutMs?: number;
@@ -121,6 +123,13 @@ export const MCP_FAILED_RETRY_AFTER_MS = 60_000;
  * (lazy sweep — no keep-alive timer). Bounds the child-process count
  * when many users enable servers. */
 export const MCP_IDLE_TTL_MS = 600_000;
+
+/** Hard cap on simultaneously live (starting/ready) child runtimes
+ * across ALL users (R2-P2-S21-M2): without it, N signed-in users x
+ * the read-only servers accumulate Node children on a 512MB host
+ * until the idle TTL. Beyond the cap the least-recently-used ready
+ * runtime is closed (it re-spawns on next use). */
+export const MCP_MAX_LIVE_RUNTIMES = 12;
 
 /** Per-caller MCP call budget: at most this many tool calls per
  * (pairing, server) in MCP_CALL_RATE_WINDOW_MS. A burst past the

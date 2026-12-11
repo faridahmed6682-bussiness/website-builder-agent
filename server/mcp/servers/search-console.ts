@@ -129,7 +129,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   readMcpConfigDoc,
-  readMcpCredentialsForSpawn,
+  readMcpCredentialsForSpawnChecked,
   writeMcpConfigDoc,
 } from '../configRoutes.ts';
 import { resolveServerEntry } from '../resolveEntry.ts';
@@ -362,6 +362,10 @@ export interface SearchConsoleMcpConfig {
   partialTrio?: boolean;
   /** Where the credentials came from — for honest "not configured"
    * reporting, never for logging a value. */
+  /** R2-P2-S21-L2: a stored credential field cannot be decrypted —
+   * spawn/resolve fails closed (no env fall-through, no dropped
+   * scope field widening access) until re-entered. */
+  credentialsUndecryptable?: boolean;
   source: 'user-config' | 'env' | 'none';
 }
 
@@ -386,7 +390,9 @@ export async function readSearchConsoleMcpConfig(
   if (!clean) return null;
   const doc = await readMcpConfigDoc(clean, SEARCH_CONSOLE_MCP_ID).catch(() => null);
   if (!doc) return null;
-  const creds = await readMcpCredentialsForSpawn(clean, SEARCH_CONSOLE_MCP_ID).catch(() => null);
+  const checked = await readMcpCredentialsForSpawnChecked(clean, SEARCH_CONSOLE_MCP_ID)
+    .catch(() => ({ credentials: null, undecryptableFields: [] as string[] }));
+  const creds = checked.credentials;
   // L1 (audit slice 21): readMcpCredentialsForSpawn merges env over
   // the doc, so a partial stored trio used to arrive here already
   // completed from env — and hasSearchConsoleTrio(userConfig) in
@@ -405,6 +411,7 @@ export async function readSearchConsoleMcpConfig(
     ...(storedFields.has('refreshToken') && creds?.refreshToken ? { refreshToken: creds.refreshToken } : {}),
     ...(creds?.siteUrl ? { siteUrl: creds.siteUrl } : {}),
     ...(creds?.siteUrls ? { siteUrls: creds.siteUrls } : {}),
+    ...(checked.undecryptableFields.length > 0 ? { credentialsUndecryptable: true } : {}),
     source: 'user-config',
   };
 }
@@ -498,6 +505,7 @@ export async function resolveSearchConsoleConfigForTurn(
   const userConfig = await readSearchConsoleMcpConfig(uid);
   if (userConfig) {
     if (!userConfig.enabled) return { ...userConfig, source: 'user-config' };
+    if (userConfig.credentialsUndecryptable) return { enabled: true, credentialsUndecryptable: true, source: 'none' };
     if (hasSearchConsoleTrio(userConfig)) return userConfig;
     // Doc exists, enabled, but no complete trio: fall through to
     // env for the CREDENTIALS only. A partial stored trio is never

@@ -488,7 +488,7 @@ async function main(): Promise<void> {
       }
       for (const tool of SENTRY_MCP_WRITE_TOOLS_EXCLUDED_BY_SKILL) {
         assert.equal(isSentryInspectTool(tool), false, `${tool} must not be in the inspect set`);
-        assert.equal(isSentryWriteTool(tool), false, 'excluded tools are refused by the spawn flag, not a runtime gate');
+        assert.equal(isSentryWriteTool(tool), true, 'R2-P2-S21-M1: excluded tools are refused by spawn flag AND runtime gate');
       }
       assert.equal(SENTRY_MCP_WRITE_TOOLS_EXCLUDED_BY_SKILL.length, 25);
       assert.equal(SENTRY_MCP_INSPECT_TOOLS.length, 54);

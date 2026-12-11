@@ -719,6 +719,19 @@ async function main(): Promise<void> {
       assert.equal(isRailwayDestructiveExplicitlyRequested('the volume was removed', 'remove_volume'), false);
       // Unrelated reads never match.
       assert.equal(isRailwayDestructiveExplicitlyRequested('list my services', 'remove_service'), false);
+      // R2-P2-S21-L4: polite requests arm; bare mentions do not;
+      // Bengali asks arm; Bengali negation refuses.
+      assert.equal(isRailwayDestructiveExplicitlyRequested('can you delete the service?', 'remove_service'), true);
+      assert.equal(isRailwayDestructiveExplicitlyRequested('could you please remove the volume?', 'remove_volume'), true);
+      assert.equal(isRailwayDestructiveExplicitlyRequested('why did the deploy fail, just check logs', 'deploy'), false);
+      assert.equal(isRailwayDestructiveExplicitlyRequested('never mind, deploy it', 'deploy'), true);
+      assert.equal(isRailwayDestructiveExplicitlyRequested('show me the scale of it', 'scale_service'), false);
+      assert.equal(isRailwayDestructiveExplicitlyRequested('সার্ভিসটা ডিলিট করো', 'remove_service'), true);
+      assert.equal(isRailwayDestructiveExplicitlyRequested('অ্যাপটা ডিপ্লয় করে দাও', 'deploy'), true);
+      assert.equal(isRailwayDestructiveExplicitlyRequested('সার্ভিসটা স্কেল করো', 'scale_service'), true);
+      assert.equal(isRailwayDestructiveExplicitlyRequested('সার্ভিসটা ডিলিট করো না', 'remove_service'), false);
+      assert.equal(isRailwayDestructiveExplicitlyRequested('ভলিউমটা মুছে ফেলো', 'remove_volume'), true);
+      assert.equal(isRailwayDestructiveExplicitlyRequested('সার্ভিসটা ডিলিট করো', 'remove_volume'), false, 'Bengali ask for a different tool does not count');
       assert.equal(isRailwayDestructiveExplicitlyRequested('show me the logs', 'deploy'), false);
       // Unknown tools and missing messages fail closed.
       assert.equal(isRailwayDestructiveExplicitlyRequested('delete the service', 'raw_graphql'), false);
