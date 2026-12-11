@@ -152,6 +152,9 @@ function flowInput(resumed?: RepoWorkState | null): Parameters<typeof runRepoWor
   const { claimSession, ownerKeyForPairing } = await import('../sessionOwnership.ts');
   claimSession('import_allowed-repo_fixture1', ownerKeyForPairing('aa'.repeat(16)));
   await fs.mkdir(path.join(TMP_DIR, 'projects', 'import_allowed-repo_fixture1'), { recursive: true });
+  // L3 (pass3 S09): resume validation requires a non-empty clone —
+  // an empty fixture dir now correctly reads as an emptied clone.
+  await fs.writeFile(path.join(TMP_DIR, 'projects', 'import_allowed-repo_fixture1', 'README.md'), 'fixture\n');
 }
 
 try {
@@ -655,9 +658,12 @@ try {
     // Lexically inside the project, but the link target is outside —
     // the old lexical-only check passed this and readFile followed it.
     await fs.symlink(path.join(outside, 'secret.txt'), path.join(dir, 'link.txt'));
+    // L1 (pass3 S09): refused as a symlink entry outright (stricter
+    // than the old escape check — even an inside-pointing link is
+    // refused, since push_files would replace it with a file copy).
     await assert.rejects(
       collectRepoWorkPublishFiles(dir, ['ok.ts', 'link.txt']),
-      /escapes the project/,
+      /symlink.*link\.txt|link\.txt.*symlink/i,
     );
   });
 

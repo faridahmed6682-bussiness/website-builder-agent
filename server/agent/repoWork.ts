@@ -188,10 +188,22 @@ export function validateExplicitRepoWorkRequest(value: unknown): ExplicitRepoWor
   const repo = typeof v.repo === 'string' ? v.repo.trim() : '';
   const task = typeof v.task === 'string' ? v.task.trim() : '';
   const parts = repo.split('/');
+  // L6 (pass3 S09): ONE repo-name rule everywhere — mirror
+  // parseOwnerRepo (nexusTools.ts) exactly: owner 1-39 chars,
+  // alphanumerics/single hyphens, no leading/trailing/consecutive
+  // hyphen; repo 1-100 chars of [A-Za-z0-9._-], not '.'/'..', and no
+  // '..' anywhere inside ('owner/..foo' used to pass here and the
+  // button, then die in parseOwnerRepo at import), and never a
+  // leading '.'/'-' ('.github' excepted) — the client mirror agrees.
   if (parts.length !== 2
-    || !/^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/.test(parts[0])
+    || parts[0].length > 39
+    || !/^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$/.test(parts[0])
+    || parts[0].includes('--')
+    || parts[1].length > 100
     || !/^[A-Za-z0-9_.-]+$/.test(parts[1])
-    || /^\.+$/.test(parts[1])) {
+    || parts[1] === '.' || parts[1] === '..'
+    || parts[1].includes('..')
+    || ((parts[1].startsWith('.') || parts[1].startsWith('-')) && parts[1] !== '.github')) {
     throw new Error(
       `Repo-work request from the button was invalid: repo must be "owner/name", got ${JSON.stringify(repo)}.`,
     );
@@ -471,6 +483,53 @@ export function isProtectedBranch(name: string): boolean {
   return normalized === 'main' || normalized === 'master';
 }
 
+/**
+ * Git branch-name shape validation (single implementation; publish
+ * re-exports it). Accepts the full legal git ref charset — including
+ * '+' and '@' (L4 pass3 S09: 'release+hotfix', 'dev@team' are legal
+ * default branches) — and rejects only what git/URL handling forbids:
+ * whitespace/control, ~ ^ : ? * [ \, '..', '%' (percent-encoded
+ * dot-segment traversal), leading/trailing '/', '.lock', and
+ * '.'/'..'/empty segments.
+ */
+export function isValidGitBranchName(branch: string): boolean {
+  const clean = (branch ?? '').trim();
+  if (!clean) return false;
+  if (clean.includes('..')) return false;
+  if (clean.includes('%')) return false;
+  if (/[\s\u0000-\u001f\u007f~^:?*[\]\\]/.test(clean)) return false;
+  if (clean.startsWith('/') || clean.endsWith('/')) return false;
+  if (clean.endsWith('.lock')) return false;
+  for (const segment of clean.split('/')) {
+    if (segment === '' || segment === '.' || segment === '..') return false;
+  }
+  return true;
+}
+
+/** Per-file publish JSON budget (one push_files call). Defined here so
+ * collect can refuse oversize files before reading them whole (M4);
+ * repoWorkPublish re-exports it as REPO_WORK_PUBLISH_ARGS_BUDGET. */
+export const REPO_WORK_PUBLISH_FILE_JSON_BUDGET = 48_000;
+
+/**
+ * H1 (pass3 S09): a checkpointed publish failure that a matching
+ * re-request may resume — phase 'failed', the publish marker present
+ * (this run created the branch), and a change set to push. Older
+ * checkpoints written before publish failures checkpointed back to
+ * 'tested' are exactly this shape; without resume support the fresh
+ * re-run overwrote the marker and publish refused its own branch
+ * forever.
+ */
+export function isResumableRepoWorkPublishFailure(
+  state: RepoWorkState | null | undefined,
+): boolean {
+  return !!state
+    && state.phase === 'failed'
+    && typeof state.publishAttemptedAt === 'number'
+    && state.publishAttemptedAt > 0
+    && state.filesChanged.length > 0;
+}
+
 // ---------------------------------------------------------------------------
 // PR body
 // ---------------------------------------------------------------------------
@@ -541,6 +600,8 @@ export async function collectRepoWorkPublishFiles(
   const deleted: string[] = [];
   const binary: string[] = [];
   const directories: string[] = [];
+  const symlinks: string[] = [];
+  const executables: string[] = [];
   // L3 (pass2 S09): dedupe (a path listed twice pushed twice) and cap
   // the set before reading anything.
   const uniqueChanged = [...new Set(filesChanged)];
@@ -551,34 +612,49 @@ export async function collectRepoWorkPublishFiles(
   }
   const files: Array<{ path: string; content: string }> = [];
   const utf8 = new TextDecoder('utf-8', { fatal: true });
-  // L-s09: the escape check below compares REAL paths — resolve the
-  // import dir once (it may sit under a symlinked parent) so the
-  // comparison is like-with-like. Falls back to the lexical dir when
-  // it cannot be resolved; the per-file read still fails loudly then.
+  // M4 (pass3 S09): bound every read BEFORE it happens. A file whose
+  // bytes exceed 4x the JSON-char budget cannot fit one push_files
+  // call (UTF-8 is at most 4 bytes/char), so it is refused from its
+  // stat size alone — a coder-generated file of hundreds of MB is
+  // never buffered on the 512 MB instance. The running total of
+  // retained JSON is capped too, so 200 medium files cannot add up
+  // to an unbounded in-memory change set.
+  const MAX_FILE_BYTES = REPO_WORK_PUBLISH_FILE_JSON_BUDGET * 4;
+  const MAX_TOTAL_JSON_CHARS = REPO_WORK_PUBLISH_FILE_JSON_BUDGET * 100;
+  let totalJsonChars = 0;
   let realImportDir: string;
   try {
     realImportDir = await fs.realpath(importDir);
   } catch {
     realImportDir = path.resolve(importDir);
   }
+  const resolvedImportDir = path.resolve(importDir);
   for (const rel of uniqueChanged) {
-    // L3: a leading/trailing-space name must never be silently renamed
-    // by a trim downstream — refuse it loudly here.
     if (rel !== rel.trim()) {
       throw new Error(
         `Repo-work publish refused: changed file path ${JSON.stringify(rel)} has leading/trailing whitespace — refusing to publish it under a trimmed (different) name.`,
       );
     }
-    const abs = path.resolve(importDir, rel);
-    if (!abs.startsWith(importDir + path.sep)) {
+    const abs = path.resolve(resolvedImportDir, rel);
+    if (!abs.startsWith(resolvedImportDir + path.sep)) {
       throw new Error(`Repo-work publish refused: changed file escapes the project: ${rel}`);
     }
-    // L-s09: path.resolve is lexical — a symlink inside the import
-    // dir pointing outside it passes the check above, and readFile
-    // would follow it and push outside content. Resolve symlinks and
-    // re-check against the real import dir. A missing file (or a
-    // dangling link) fails realpath and falls through to the deleted
-    // handling below, as before.
+    // L1 (pass3 S09): a symlink entry (or a path through a symlinked
+    // directory) must never be collected as a regular file — push_files
+    // would silently replace the link with a content copy in the PR.
+    // Refuse loudly, naming it. Checked per path segment via lstat.
+    let throughSymlink = false;
+    {
+      let cursor = resolvedImportDir;
+      for (const segment of rel.split('/')) {
+        if (!segment || segment === '.') continue;
+        cursor = path.join(cursor, segment);
+        try {
+          if ((await fs.lstat(cursor)).isSymbolicLink()) { throughSymlink = true; break; }
+        } catch { break; }
+      }
+    }
+    if (throughSymlink) { symlinks.push(rel); continue; }
     let realAbs = abs;
     try {
       realAbs = await fs.realpath(abs);
@@ -592,28 +668,67 @@ export async function collectRepoWorkPublishFiles(
     try {
       const st = await fs.lstat(abs);
       if (st.isDirectory()) { directories.push(rel); continue; }
+      // M1/M4: refuse oversize from stat, before reading content.
+      if (st.size > MAX_FILE_BYTES) {
+        throw new Error(
+          `Repo-work publish refused: file "${rel}" is too large to publish `
+          + `(${st.size} bytes; one push_files call is capped at about ${REPO_WORK_PUBLISH_FILE_JSON_BUDGET} chars of JSON). `
+          + 'Split the change into smaller files or publish this file manually — nothing was pushed.',
+        );
+      }
+      // L8 (pass3 S09): push_files carries only {path, content} and
+      // the upstream server writes mode 100644 — publishing an
+      // executable script would silently strip its +x bit in the PR.
+      // Refuse loudly, naming it, instead.
+      if ((st.mode & 0o111) !== 0) { executables.push(rel); continue; }
       buf = await fs.readFile(abs);
     } catch (err) {
-      // L3: a path that is now a directory is not "deleted".
+      if (err instanceof Error && /too large to publish/.test(err.message)) throw err;
       if ((err as NodeJS.ErrnoException)?.code === 'EISDIR') directories.push(rel);
       else deleted.push(rel);
       continue;
     }
+    let content: string;
     try {
-      files.push({ path: rel, content: utf8.decode(buf) });
+      content = utf8.decode(buf);
     } catch {
       binary.push(rel);
+      continue;
     }
+    // M1: exact per-file JSON budget check at collect time — the
+    // orchestrator runs collect right after the code step, so a
+    // single >48 KB changed file is refused before verify/publish,
+    // not after a full coder+verify cycle.
+    const jsonChars = JSON.stringify({ path: rel, content }).length + 1;
+    if (jsonChars + 2 > REPO_WORK_PUBLISH_FILE_JSON_BUDGET) {
+      throw new Error(
+        `Repo-work publish refused: file "${rel}" is too large to publish `
+        + `(${content.length} chars; one push_files call is capped at about ${REPO_WORK_PUBLISH_FILE_JSON_BUDGET} chars of JSON). `
+        + 'Split the change into smaller files or publish this file manually — nothing was pushed.',
+      );
+    }
+    totalJsonChars += jsonChars;
+    if (totalJsonChars > MAX_TOTAL_JSON_CHARS) {
+      throw new Error(
+        `Repo-work publish refused: the changed files total over ${MAX_TOTAL_JSON_CHARS} chars of JSON `
+        + '(the publish total budget) — split the change into smaller tasks. Nothing was pushed.',
+      );
+    }
+    files.push({ path: rel, content });
   }
-  if (deleted.length > 0 || binary.length > 0 || directories.length > 0) {
+  if (deleted.length > 0 || binary.length > 0 || directories.length > 0
+    || symlinks.length > 0 || executables.length > 0) {
     const parts: string[] = [];
     if (directories.length > 0) parts.push(`now a directory (not a file): ${directories.join(', ')}`);
     if (deleted.length > 0) parts.push(`deleted (no longer on disk): ${deleted.join(', ')}`);
     if (binary.length > 0) parts.push(`not valid UTF-8 text (binary file): ${binary.join(', ')}`);
+    if (symlinks.length > 0) parts.push(`a symlink (push_files would replace the link with a file copy): ${symlinks.join(', ')}`);
+    if (executables.length > 0) parts.push(`executable (push_files cannot preserve the +x bit): ${executables.join(', ')}`);
     throw new Error(
       `Repo-work publish refused: changed file(s) cannot be pushed via push_files — ${parts.join('; ')}. `
-      + 'push_files can only push text content and cannot express deletions, so the publish is refused '
-      + 'rather than silently dropping files or pushing corrupted bytes.',
+      + 'push_files can only push text content and cannot express deletions, symlink entries, or file modes, '
+      + 'so the publish is refused rather than silently dropping files, changing entry types, '
+      + 'stripping executable bits, or pushing corrupted bytes.',
     );
   }
   return files;
@@ -978,7 +1093,14 @@ export async function runRepoWorkFlow(
   input: RepoWorkFlowInput,
   deps: RepoWorkFlowDeps,
 ): Promise<RepoWorkState> {
-  const resumed = input.resumed ?? null;
+  // H1 (pass3 S09): a publish failure that checkpointed 'failed' WITH
+  // the publish marker (older checkpoints) resumes as 'tested' — the
+  // branch is ours and the change set is intact, so the retry must
+  // reach publish instead of starting fresh and erasing the marker.
+  const resumedRaw = input.resumed ?? null;
+  const resumed = resumedRaw && isResumableRepoWorkPublishFailure(resumedRaw)
+    ? { ...resumedRaw, phase: 'tested' as RepoWorkPhase }
+    : resumedRaw;
   if (resumed && (resumed.phase === 'done' || resumed.phase === 'failed' || resumed.phase === 'pushed')) {
     // Terminal — or pushed with no PR yet. The single publish call
     // cannot open a PR without re-entering the push, and no 'pushed'
@@ -1053,8 +1175,34 @@ export async function runRepoWorkFlow(
     if (ctx.importSessionId && /^import_[A-Za-z0-9_.-]+$/.test(ctx.importSessionId)
       && !ctx.importSessionId.includes('..') && ctx.importDir) {
       try {
-        const st = await fs.stat(ctx.importDir);
-        cloneOk = st.isDirectory() && ensureSessionAccess(ctx.importSessionId, input.pairingId);
+        // L3 (pass3 S09): existence is not enough. A symlinked import
+        // dir, a dir resolving outside projects/, or an emptied clone
+        // (contents pruned/deleted) must not be trusted — the coder
+        // would work in an empty/wrong tree and publish that. When an
+        // import marker exists (written by github_import next to the
+        // clone), it must name this repo with a non-zero file count.
+        const lst = await fs.lstat(ctx.importDir);
+        const projectsDir = path.resolve(process.cwd(), 'projects');
+        const realDir = await fs.realpath(ctx.importDir).catch(() => '');
+        const realProjects = await fs.realpath(projectsDir).catch(() => projectsDir);
+        const entries = lst.isDirectory() && !lst.isSymbolicLink()
+          ? await fs.readdir(ctx.importDir).catch(() => [] as string[])
+          : [];
+        cloneOk = lst.isDirectory() && !lst.isSymbolicLink()
+          && realDir.startsWith(realProjects + path.sep)
+          && entries.length > 0
+          && ensureSessionAccess(ctx.importSessionId, input.pairingId);
+        if (cloneOk) {
+          try {
+            const markerRaw = await fs.readFile(
+              path.join(projectsDir, '.import-markers', `${ctx.importSessionId}.json`), 'utf-8',
+            );
+            const marker = JSON.parse(markerRaw) as { repo?: unknown; fileCount?: unknown };
+            if (typeof marker.repo === 'string'
+              && marker.repo.toLowerCase() !== ctx.repo.toLowerCase()) cloneOk = false;
+            if (typeof marker.fileCount === 'number' && !(marker.fileCount > 0)) cloneOk = false;
+          } catch { /* no marker (legacy import): non-empty + confined is the bar */ }
+        }
         if (cloneOk) {
           // M7: refresh the dir mtime so the import prune sees this
           // clone as recently used, not by its creation time.
@@ -1175,6 +1323,19 @@ export async function runRepoWorkFlow(
     deps.onPhase('done', 'done');
     return done;
   } catch (err) {
+    // H1/M3 (pass3 S09): a failure IN the publish step (push chunk
+    // error, PR-create 5xx, Stop pressed mid-publish) checkpoints
+    // back to 'tested' WITH the publish marker and the error — never
+    // terminal 'failed'. 'failed' was excluded from resume, so the
+    // identical re-request started fresh, overwrote the marker, and
+    // publish then refused its own branch forever. From 'tested' the
+    // same request resumes straight into publish on the same branch.
+    if (lastCompletedPhase === 'tested') {
+      const state = toRepoWorkState({ ...ctx, error: flowErrorText(err) }, 'tested');
+      deps.onPhase('pr-opened', 'failed');
+      await saveRepoWorkCheckpoint(state);
+      return state;
+    }
     // A step threw after the last checkpointed phase: mark the run
     // failed with the error (the failed step itself is never
     // checkpointed as done, so a resume never claims it completed).
@@ -1204,6 +1365,9 @@ export interface RepoWorkPublishModule {
       baseBranchKnown?: boolean;
       googleSub?: string | null;
       onPublishAttempted?: () => void;
+      /** M3 (pass3 S09): Stop check threaded into publish — checked
+       * before branch creation, each push chunk, and PR creation. */
+      isCancelled?: () => boolean;
     },
     deps?: unknown,
   ) => Promise<{ branch: string; defaultBranch?: string; prNumber?: number; prUrl?: string }>;

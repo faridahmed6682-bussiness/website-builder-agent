@@ -45,10 +45,14 @@
 // the single implementation, with '.' / '..' normalization, trim and
 // case-folding. It is re-exported here so existing import sites
 // (R2's publish suite) keep working; there is exactly ONE copy.
-import { isProtectedBranch, loadRepoWorkCheckpoint, saveRepoWorkCheckpoint } from './repoWork.ts';
-export { isProtectedBranch } from './repoWork.ts';
+import {
+  isProtectedBranch, isValidGitBranchName, loadRepoWorkCheckpoint,
+  saveRepoWorkCheckpoint, REPO_WORK_PUBLISH_FILE_JSON_BUDGET,
+} from './repoWork.ts';
+export { isProtectedBranch, isValidGitBranchName } from './repoWork.ts';
 import { googleUidForPairing } from './googleSignIn.ts';
-import { executeMcpTool, type McpTurnContext } from '../mcp/tools.ts';
+import { executeMcpTool, mcpCallBudgetRemaining, type McpTurnContext } from '../mcp/tools.ts';
+import { normalizePairingId } from './googleSignIn.ts';
 import { isGitHubWriteAllowed, resolveGitHubAllowedRepos } from '../mcp/servers/github.ts';
 
 /** Names a repo as "owner/name". */
@@ -69,43 +73,6 @@ export function parseRepoWorkRepo(repo: string): RepoWorkRepoParts {
     );
   }
   return { owner: parts[0], repo: parts[1] };
-}
-
-/**
- * Git branch-name shape validation — the upstream
- * `@modelcontextprotocol/server-github` `validateBranchName` rules
- * (dist/common/utils.js:42-60), plus a `.` / empty segment rejection
- * and a `%` rejection. The pinned server NEVER calls its own validator
- * (zero call sites), and `fetch` normalizes dot-segments in the URL
- * path, so a branch like `x/../../heads/main` would otherwise land
- * its push_files GET + force-PATCH on `main`. isProtectedBranch
- * (normalize-then-compare) does NOT catch that (`x/../../heads/main`
- * normalizes to `heads/main`, which is not protected) — so shape is
- * rejected outright here, before any MCP call. A derived repo-work branch
- * (`repo-work/issue-<n>-<slug>`, charset [a-z0-9-]) always passes.
- * `%` is rejected outright too (M-A): WHATWG URL normalization also
- * decodes percent-encoded dot-segments, so `repo-work/%2e%2e/main`
- * normalizes to `/refs/heads/main` in the push_files URL while `git
- * check-ref-format` accepts the literal ref — the create_branch
- * backstop does not save it. No legitimate repo-work branch contains
- * `%`, and the same rejection covers base/default branches because
- * they are validated through this one function.
- */
-export function isValidGitBranchName(branch: string): boolean {
-  const clean = (branch ?? '').trim();
-  if (!clean) return false;
-  if (clean.includes('..')) return false;
-  // M-A: any '%' is refused — '%2e' is a dot-segment after URL
-  // normalization, so '%2e%2e' traverses exactly like '..' while git
-  // accepts the literal ref (create_branch cannot backstop it).
-  if (clean.includes('%')) return false;
-  if (/[\s~^:?*[\]\\]/.test(clean)) return false;
-  if (clean.startsWith('/') || clean.endsWith('/')) return false;
-  if (clean.endsWith('.lock')) return false;
-  for (const segment of clean.split('/')) {
-    if (segment === '' || segment === '.' || segment === '..') return false;
-  }
-  return true;
 }
 
 /** Test seams. Production call sites pass no deps (defaults below). */
@@ -131,6 +98,10 @@ export interface RepoWorkPublishDeps {
    * by assertRepoWorkPublishAllowed's branch !== base-branch check).
    * publishRepoWorkChange always supplies its opts.baseBranch. */
   baseBranch?: string;
+  /** M2 (pass3 S09) test seam: remaining MCP calls in the current
+   * rate window for (bucket, server). Default: mcpCallBudgetRemaining
+   * — the same window executeMcpTool enforces. */
+  mcpBudgetRemaining?: (bucket: string, serverId: string) => number;
 }
 
 const DEFAULT_DEPS: Required<Pick<RepoWorkPublishDeps, 'resolveUid' | 'resolveAllowedRepos' | 'executeMcpTool'>> = {
@@ -298,11 +269,16 @@ export interface RepoWorkPublishOpts {
   /** H2: called the moment this run has created the push branch, so
    * the flow checkpoints publishAttemptedAt with the run. */
   onPublishAttempted?: () => void;
+  /** M3 (pass3 S09): user pressed Stop — checked before branch
+   * creation, before every push chunk, and before PR creation, so a
+   * stop during the publish window stops further outward writes. The
+   * flow checkpoints 'tested' + marker, so resume can finish later. */
+  isCancelled?: () => boolean;
 }
 
 /** H1: per-call args budget for push_files / create_pull_request —
  * safely under the MCP 64K args cap (MCP_MAX_ARGS_JSON_CHARS). */
-export const REPO_WORK_PUBLISH_ARGS_BUDGET = 48_000;
+export const REPO_WORK_PUBLISH_ARGS_BUDGET = REPO_WORK_PUBLISH_FILE_JSON_BUDGET;
 
 /**
  * H1 (pass2 S09): split the change set into push_files chunks whose
@@ -529,6 +505,41 @@ export async function publishRepoWorkChange(
   // was created. The envelope (owner/repo/branch/message) rides on
   // top of the chunk JSON, so leave headroom under the 64K cap.
   const fileChunks = chunkRepoWorkPublishFiles(opts.files);
+  // M3: cancellation gate inside publish.
+  const throwIfCancelled = (): void => {
+    if (opts.isCancelled?.()) {
+      throw new Error(
+        'Repo-work publish cancelled by the user (Stop) — no further files were pushed and no PR was opened. '
+        + 'Send "continue" (or re-send the same request) to resume publishing on the same branch.',
+      );
+    }
+  };
+  throwIfCancelled();
+  // M2 (pass3 S09): every chunk is a separate executeMcpTool call
+  // against the 100-calls/10-min (pairing, server) budget. A large
+  // change set used to hit the budget mid-push, leaving partial chunk
+  // commits on the branch with no PR. Preflight BEFORE any MCP call:
+  // chunks + fixed calls (branch, list, create PR, possible re-list,
+  // plus the default-branch search when the base is unknown) must fit
+  // the remaining window, or refuse cleanly with nothing pushed.
+  {
+    const bucket = normalizePairingId(opts.pairingId ?? null)
+      ?? ((opts.googleSub || '').trim() ? `uid:${(opts.googleSub as string).trim()}` : 'anonymous');
+    const remaining = deps?.mcpBudgetRemaining
+      ? deps.mcpBudgetRemaining(bucket, 'github')
+      : mcpCallBudgetRemaining(bucket, 'github');
+    const fixedCalls = 4 + (opts.baseBranchKnown ? 0 : 1);
+    const needed = fileChunks.length + fixedCalls;
+    if (needed > remaining) {
+      throw new Error(
+        `Repo-work publish refused: this change needs about ${needed} GitHub MCP calls `
+        + `(${fileChunks.length} push chunk(s) + ${fixedCalls} branch/PR calls) but only ${remaining} `
+        + 'call(s) remain in the current 10-minute MCP budget window — pushing now would stop '
+        + 'part-way with partial commits and no PR. Nothing was pushed; wait for the window to '
+        + 'reset and re-send the same request, or split the change into smaller tasks.',
+      );
+    }
+  }
   const commitMessage = capPublishText(opts.commitMessage, 500, 'commit message');
   const prTitle = capPublishText(opts.prTitle, 256, 'PR title');
   const prBodyCapped = capPublishText(opts.prBody ?? '', 40_000, 'PR body');
@@ -649,6 +660,7 @@ export async function publishRepoWorkChange(
       }
     } catch { /* checkpoint marker is best-effort; the flow ctx carries it too */ }
   };
+  throwIfCancelled();
   try {
     await callMcp(
       d.executeMcpTool,
@@ -691,6 +703,7 @@ export async function publishRepoWorkChange(
   // silently yield a PR for unpushed content. Paths are pushed
   // exactly as given — never trimmed into a different file (L3).
   for (let i = 0; i < fileChunks.length; i++) {
+    throwIfCancelled();
     const chunk = fileChunks[i];
     await callMcp(
       d.executeMcpTool,
@@ -754,6 +767,7 @@ export async function publishRepoWorkChange(
   // one link, not two). Draft by default (opts.draft !== false): a
   // repo-work PR is never ready for review until the owner looks at
   // it — the create_pull_request schema supports `draft`.
+  throwIfCancelled();
   const prBody = prBodyCapped;
   const draft = opts.draft !== false;
   let created: Record<string, unknown>;
