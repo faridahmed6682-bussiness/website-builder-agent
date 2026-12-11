@@ -1598,6 +1598,14 @@ export function recordModelSuccess(model: string): void {
   const u = getUsage(model);
   u.cooldownUntil = 0;
   u.lastError = undefined;
+  // R2-P3-S04-L1: a served success is stronger evidence than an earlier
+  // park — explicit attempts bypass health, so a model parked by a 404
+  // or an RPD 429 can prove itself live; without clearing the park it
+  // stayed out of every non-explicit chain for hours despite that proof.
+  u.dead = false;
+  u.deadUntil = undefined;
+  u.lastLimitKind = undefined;
+  u.lastLimitAt = undefined;
   // S04 M5: a success is a served request — it counts toward the
   // served daily/RPM budgets (non-OpenRouter caps are served-based).
   noteServedRequest(u, Date.now());
@@ -1956,8 +1964,26 @@ export async function setTaskModelPreference(
  * persist ONCE. The old route called setTaskModelPreference per entry,
  * which persisted immediately — so `POST {preferences: {coding: <ok>,
  * bogusTask: <x>}}` returned 400 but the `coding` change had already
- * landed and stayed. A batch with one bad entry now changes nothing. */
-export async function setTaskModelPreferences(
+ * landed and stayed. A batch with one bad entry now changes nothing.
+ *
+ * R2-P3-S04-L2: saves are serialised on a promise chain and applied to
+ * memory only after the persist succeeds. The old code assigned
+ * storedPreferences before the awaits, so a failed write still served
+ * the new preference until restart, and two concurrent saves could
+ * interleave so the earlier one's rename landed last and silently
+ * reverted the later (already-acknowledged) save on disk and in memory. */
+let preferenceSaveQueue: Promise<unknown> = Promise.resolve();
+export function setTaskModelPreferences(
+  entries: Array<{ task: string; modelId: string | null | undefined }>,
+  opts?: { keyedProviders?: Set<string>; task?: SelectableTask },
+): Promise<{ ok: true; preferences: ModelPreferences } | { ok: false; reason: string }> {
+  const run = preferenceSaveQueue.then(() => setTaskModelPreferencesSerialised(entries, opts));
+  // A failed save must not poison the queue for the next caller.
+  preferenceSaveQueue = run.catch(() => undefined);
+  return run;
+}
+
+async function setTaskModelPreferencesSerialised(
   entries: Array<{ task: string; modelId: string | null | undefined }>,
   opts?: { keyedProviders?: Set<string>; task?: SelectableTask },
 ): Promise<{ ok: true; preferences: ModelPreferences } | { ok: false; reason: string }> {
@@ -1979,7 +2005,9 @@ export async function setTaskModelPreferences(
       next[t] = check.id;
     }
   }
-  storedPreferences = next;
+  // R2-P3-S04-L2: persist FIRST — storedPreferences is assigned only
+  // after the rename succeeds, so a failed save changes neither disk
+  // nor memory (the route's error then tells the truth).
   await fs.mkdir(DATA_DIR, { recursive: true });
   // R2P2 S04 L3: persist the validated `next` map — NOT the
   // read-filtered view. getTaskModelPreferences() drops ids that do
@@ -1995,8 +2023,13 @@ export async function setTaskModelPreferences(
   // concurrent saves shared one temp path and could persist each
   // other's content (or fail the second rename with ENOENT).
   const tmp = `${PREFERENCES_FILE}.tmp-${String(process.pid)}-${String(Date.now())}-${Math.random().toString(36).slice(2, 10)}`;
-  await fs.writeFile(tmp, JSON.stringify(toSave, null, 2), 'utf-8');
-  await fs.rename(tmp, PREFERENCES_FILE);
+  try {
+    await fs.writeFile(tmp, JSON.stringify(toSave, null, 2), 'utf-8');
+    await fs.rename(tmp, PREFERENCES_FILE);
+  } catch (err) {
+    await fs.unlink(tmp).catch(() => undefined);
+    throw err;
+  }
   storedPreferences = toSave;
   return { ok: true, preferences: getTaskModelPreferences() };
 }

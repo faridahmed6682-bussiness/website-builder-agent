@@ -1285,6 +1285,19 @@ export function normalizeModelName(provider: string, model?: string): string {
   return model || '';
 }
 
+/** R2-P3-S04-M2: the explicit Gemini primary for a turn, derived ONLY
+ * from the admissible (safe) selection. A selection dropped by
+ * isExplicitModelAdmissible (expired free id, excluded, non-generative)
+ * must behave exactly like no selection — saved-preference / cheap-first
+ * routing — instead of normalizing the raw value into an explicit
+ * gemini-3.8-flash primary that overrides both. Pure + exported so the
+ * derivation is unit-testable. */
+export function explicitGeminiModelForSelection(safeSelectedModel: string | null): string | null {
+  return safeSelectedModel && providerOf(safeSelectedModel) === 'gemini'
+    ? normalizeModelName('gemini', safeSelectedModel)
+    : null;
+}
+
 /**
  * All-keys-429 rule for the Gemini turn loop: drop to the next live Gemini
  * model ONLY when every Gemini key has already 429'd on this model this
@@ -9845,9 +9858,10 @@ export async function handleOrchestratedChat(
     ? rawSelectedModel
     : null;
   const selectedProvider = safeSelectedModel ? providerOf(safeSelectedModel) : null;
-  const explicitGeminiModel = rawSelectedModel && (!selectedProvider || selectedProvider === 'gemini')
-    ? normalizeModelName('gemini', rawSelectedModel)
-    : null;
+  // R2-P3-S04-M2: derive from the SAFE selection only — deriving from
+  // rawSelectedModel turned a dropped inadmissible selection (e.g. the
+  // expired Muse Ember id) into an explicit gemini-3.8-flash primary.
+  const explicitGeminiModel = explicitGeminiModelForSelection(safeSelectedModel);
 
   const sessionPreviewTarget = sessionId
     ? `projects/${sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
