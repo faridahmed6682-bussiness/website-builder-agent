@@ -359,7 +359,6 @@ async function main(): Promise<void> {
         // groq 0, cached; openrouter 1) + per-model list (groq 0,
         // cached) = 5 reads. The old gate-uncached shape paid 9.
         assert.equal(fakeDb.totalReads(), 5, `expected 5 pool reads on the partial-failure turn (gate 4 + chain 1 + per-model 0), got ${String(fakeDb.totalReads())}`);
-        return 'pass';
       } finally {
         globalThis.fetch = originalFetch;
         setFailures();
