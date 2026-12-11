@@ -59,7 +59,7 @@ export function isProseWritePrompt(promptText: string): boolean {
 // Nouns alone do NOT keep it a task — "explain what a database is" names a
 // topic, not work to do.
 const EXPLAIN_RE =
-  /(^|\b)(explain|what is|what are|what does|what do|what happens|how does|how do|how is|how are|tell me about|describe|what'?s the difference|difference between)\b/i;
+  /(^|\b)(explain(?:ed|ing|s)?|define|meaning of|what is|what are|what does|what do|what happens|how does|how do|how is|how are|tell me about|describe|what'?s the difference|difference between)\b/i;
 
 // Bengali explain phrases: NO \b boundaries — JS \b is ASCII-only, so it
 // never matches around Bengali letters and would silently miss these.
@@ -175,7 +175,48 @@ const CONFIRM_RE = /^(yes|yeah|yep|sure|go ahead|continue|proceed|resume|retry|t
 // ("src/components/Button"). A generic bare "foo/bar/baz" is
 // ambiguous and falls to the fast-model classifier instead; task
 // verbs in the sentence still route real work to the loop.
-export const URL_OR_CODE_RE = /https?:\/\/|```|[a-z0-9_-]+\.(tsx?|jsx?|html|css|json|py|md)\b|\b(?=[\w.-]*[A-Za-z])[\w-]+(?:\.[\w-]+)+[/\\][\w./-]*|(?<![\w.-])(?:[/\\][\w.-]+){2,}|\b[A-Za-z]:(?:\\[\w.-]+){2,}|(?<![\w.-])\.{1,2}(?:[/\\][\w.-]+)+|\b(?:src|server|projects|public|scripts|docs|components|pages|app|lib|utils|home|usr|etc|var|tmp|Users|Documents|Desktop|workspace|node_modules|dist|build|assets|images|styles|tests|__tests__)(?:[/\\][\w.-]+){2,}/i;
+// R2-P3-S11-M4: two alternatives still matched casual phrasing.
+// (1) The dotted alternative could not tell "Node.js/React" (two
+// product names) from "example.com/page" (domain + path), and the
+// filename alternative matched "Node.js" itself. The dotted form
+// now needs a TLD-like final label or a deeper path (2+ segments
+// after the slash), and known "<Name>.js" product names are not
+// filenames. (2) The known-dir alternative matched slash lists
+// whose first word happens to be a listed dir ("home/about/contact",
+// "pages/home/about", "build/dist/assets"). A known-dir match whose
+// segments are ALL generic page/dir words is a word list, not path
+// evidence — hasUrlOrCodeSignal() below is the decision function;
+// URL_OR_CODE_RE stays exported as the raw pattern for compatibility,
+// but callers must use the helper so the generic-list filter applies.
+const URL_OR_CODE_STRONG_RE = /https?:\/\/|```|(?<![\w-])(?!(?:node|vue|next|nuxt|express|react|angular|ember|meteor|gatsby|svelte|deno|three|chart|moment|lodash|d3)\.js\b)[a-z0-9_-]+\.(tsx?|jsx?|html|css|json|py|md)\b|\b(?=[\w.-]*[A-Za-z])[\w-]+(?:\.[\w-]+)*\.(?:com|net|org|io|dev|app|co|me|info|xyz|site|online|store|tech|ai|bd|in|uk|us|edu|gov|blog|shop|pro|live|world|today|page|website|host|cloud|digital|agency|company|business|solutions|services|network|systems|group|global|one|top|club|fun|life|work|design|studio|media|news|tv|fm|gg|sh|to|ly|gl|be|cc|ws|mobi|name|asia|eu|de|fr|jp|cn|au|ca|br|ru|it|nl|es|se|no|fi|dk|pl|kr|sg|hk|my|id|th|vn|ph|pk|np|lk|mm|kh)\b[/\\][\w./-]*|\b(?=[\w.-]*[A-Za-z])[\w-]+(?:\.[\w-]+)+[/\\][\w.-]+[/\\][\w./-]*|(?<![\w.-])(?:[/\\][\w.-]+){2,}|\b[A-Za-z]:(?:\\[\w.-]+){2,}|(?<![\w.-])\.{1,2}(?:[/\\][\w.-]+)+/i;
+const KNOWN_DIR_PATH_RE = /\b(?:src|server|projects|public|scripts|docs|components|pages|app|lib|utils|home|usr|etc|var|tmp|Users|Documents|Desktop|workspace|node_modules|dist|build|assets|images|styles|tests|__tests__)(?:[/\\][\w.-]+){2,}/gi;
+export const URL_OR_CODE_RE = new RegExp(`${URL_OR_CODE_STRONG_RE.source}|${KNOWN_DIR_PATH_RE.source}`, 'i');
+// Generic page/dir words: a slash run made only of these
+// ("home/about/contact") is a menu/word list, not a file path.
+const GENERIC_PATH_SEGMENTS = new Set([
+  'src', 'server', 'projects', 'project', 'public', 'scripts', 'script', 'docs', 'doc',
+  'components', 'component', 'pages', 'page', 'app', 'lib', 'utils', 'util', 'home',
+  'usr', 'etc', 'var', 'tmp', 'users', 'documents', 'desktop', 'workspace',
+  'node_modules', 'dist', 'build', 'assets', 'asset', 'images', 'image', 'styles',
+  'style', 'tests', 'test', '__tests__', 'about', 'contact', 'blog', 'shop', 'store',
+  'products', 'product', 'services', 'service', 'gallery', 'team', 'faq', 'login',
+  'signup', 'profile', 'settings', 'dashboard', 'admin', 'index', 'main', 'static',
+  'header', 'footer', 'menu', 'section', 'client', 'data', 'files', 'file',
+]);
+
+/** True when the prompt carries a URL / code / file-path signal that
+ * must route to the agent loop. Shared by classifyIntentLocal and
+ * the orchestrator's casual pre-check so the slash rules cannot
+ * drift apart. */
+export function hasUrlOrCodeSignal(prompt: string): boolean {
+  const text = prompt || '';
+  if (URL_OR_CODE_STRONG_RE.test(text)) return true;
+  for (const match of text.matchAll(KNOWN_DIR_PATH_RE)) {
+    const segments = match[0].split(/[/\\]/).filter(Boolean);
+    if (segments.some((s) => !GENERIC_PATH_SEGMENTS.has(s.toLowerCase()))) return true;
+  }
+  return false;
+}
 
 export type HistoryTurn = { role?: string; parts?: Array<{ text?: string } | string>; text?: string; content?: string };
 
@@ -340,7 +381,7 @@ function bengaliTokens(text: string): string[] {
 // বোঝায়/কি জিনিস form — NOT the আপডেট-anchored branch, so
 // "আজকের আপডেট কি" stays a task.
 const TIME_WORD_DEFINITION_RE =
-  /\bwhat does (?:today|now|latest|current|tonight|tomorrow|yesterday) mean\b|\b(?:explain|define)\b[^.?!]{0,40}?\b(?:today|now|latest|current|tonight|tomorrow|yesterday)\b[^.?!]{0,20}?\b(?:mean|means|meaning|definition)\b|\bwhat (?:is|are) (?:a |an |the )?(?:today|now|latest|current|tonight|tomorrow|yesterday|this week|this month)\s*[?.!]*$|\b(?:today|latest|current|tonight|tomorrow|yesterday)\s+(?:mean|means|meaning|definition)\b/i;
+  /\bwhat does (?:today|now|latest|current|tonight|tomorrow|yesterday) mean\b|\b(?:explain|define)\b[^.?!]{0,40}?\b(?:today|now|latest|current|tonight|tomorrow|yesterday)\b[^.?!]{0,20}?\b(?:mean|means|meaning|definition)\b|\bwhat (?:is|are) (?:a |an |the )?(?:today|now|latest|current|tonight|tomorrow|yesterday|this week|this month)\s*[?.!]*$|\b(?:today|latest|current|tonight|tomorrow|yesterday)\s+(?:mean|means|meaning|definition)\b|^\s*(?:define|meaning of|definition of)\s+(?:today|now|latest|current|tonight|tomorrow|yesterday)\b/i;
 const PURE_DEFINITION_BN_STRONG_RE =
   /(মানে|অর্থ)\s*(কি|কী)(?:\s|$|[?।!])|(বলতে)\s*(কি|কী)\s*(বোঝা[য়য]|বুঝা[য়য])|(কি|কী)\s*(জিনিস)(?:\s|$|[?।!])/;
 
@@ -353,7 +394,22 @@ const PURE_DEFINITION_BN_STRONG_RE =
  */
 export function isCurrentQuestion(prompt: string): boolean {
   const bn = bengaliTokens(prompt);
-  if (TIME_WORD_DEFINITION_RE.test(prompt) || PURE_DEFINITION_BN_STRONG_RE.test(prompt)) return false;
+  // R2-P3-S11-L5: the definition carve-out was an unconditional
+  // early return — a compound prompt with a genuine current part
+  // ("what does today mean and what is the gold price today?",
+  // "আজকের খবর বলো, দাম মানে কি") was classified not-current and
+  // answered stale. The carve-out now covers only its own clause:
+  // split on clause separators, skip definition clauses, and let
+  // any remaining clause decide on its own signals.
+  if (TIME_WORD_DEFINITION_RE.test(prompt) || PURE_DEFINITION_BN_STRONG_RE.test(prompt)) {
+    const clauses = prompt.split(/\band\b|\bthen\b|[,;।]|\sআর\s/i).map((c) => c.trim()).filter(Boolean);
+    if (clauses.length > 1) {
+      return clauses.some(
+        (c) => !TIME_WORD_DEFINITION_RE.test(c) && !PURE_DEFINITION_BN_STRONG_RE.test(c) && isCurrentQuestion(c),
+      );
+    }
+    return false;
+  }
   const hasOtherTimeWord = /\b(today|now|latest|current|tonight|tomorrow|yesterday|this week|this month)\b/i.test(prompt);
   if (hasOtherTimeWord) return true;
   // M3 (slice 11): `live` as a recency signal only in the collocation
@@ -410,7 +466,7 @@ export function classifyIntentLocal(prompt: string, history: HistoryTurn[] = [],
   const trimmed = (prompt || '').trim();
   if (!trimmed) return 'unclear';
   // Never casual: URLs, code fences, file paths, or a task verb anywhere.
-  if (URL_OR_CODE_RE.test(trimmed)) return 'task';
+  if (hasUrlOrCodeSignal(trimmed)) return 'task';
   // Time-sensitive questions go to the agent loop so web_search can run —
   // a casual direct answer would be stale knowledge with no sources.
   // Greetings that merely contain a time word ("আজ কেমন আছো?") are

@@ -149,7 +149,7 @@ const VISION_REFUSAL_RES = [
   /\bfor security reasons\b[^.]{0,80}\bi (?:can't|cannot|won't|will not|am unable|am not able)\b/i,
   // R2-P2-S11-L4: generic refusal shapes with no image object.
   /^\s*(?:sorry|i'?m sorry)\b[^.]{0,40}?\bi (?:can't|cannot|won't|will not|am unable|am not able)\b/i,
-  /^\s*as an ai\b[^.]{0,80}?\b(?:can't|cannot|unable to|not able to)\b/i,
+  /^\s*as an ai\b[^.]{0,80}?\b(?:can't|cannot|unable to|not able to|do not have the ability|don't have the ability)\b/i,
   /\b(?:i am|i'm) unable to (?:process|help with|assist with|complete) (?:this|that|your) (?:request|task|image|screenshot|page)\b/i,
   /(?:can't|cannot|unable to|not able to)\s+(?:view|see|read|process)\s+(?:images|screenshots|photos|pictures)\b/i,
   /\bi (?:don't|do not) have access to (?:this|the|that)?\s*(?:image|screenshot|page|photo|picture)\b/i,
@@ -159,7 +159,14 @@ const VISION_REFUSAL_RES = [
   /i (?:can't|cannot|won't|will not) (?:describe|help|assist)(?:\s+\w+){0,4}?\s*(?:this|the)?\s*(?:image|screenshot|page|content)\b/i,
   /refus(?:e|ing) to (?:describe|help|assist|answer|view|process)/i,
   /(?:can't|cannot|unable to|not able to)\s+(?:view|see|read|access|process)\s+(?:this|the|that)\s+(?:image|screenshot|page|content)/i,
-  /(?:cannot|can't|unable to)\s+(?:provide|share|give)(?:\s+\w+){0,4}?\s*(?:description|details)\b/i,
+  // R2-P3-S11-L4: the provide/details shape is anchored to a
+  // first-person sentence start — unanchored it fired on quoted page
+  // text (a button labelled "I cannot provide details").
+  /(?:^|[.!]\s*)(?:i'?m sorry[,.]?\s*|sorry[,.]?\s*)?i (?:cannot|can't|won't|will not|am unable to|am not able to)\s+(?:provide|share|give)(?:\s+\w+){0,4}?\s*(?:description|details)\b/i,
+  // R2-P3-S11-L4: generic refusal shapes with no image object, anchored
+  // to a sentence start so quoted page text does not fire them.
+  /(?:^|[.!]\s*)(?:sorry[,.]?\s*)?i can't help with (?:that|this)\b/i,
+  /(?:^|[.!]\s*)(?:this|the) (?:image|screenshot|page) cannot be described\b/i,
   /i (?:don't|do not) have (?:the )?(?:ability|permission) to (?:describe|view|see|read)\s+(?:this|the)\s+(?:image|screenshot|page)/i,
   /describing (?:this|the) (?:image|screenshot|page) (?:is|would be) (?:against|not allowed|prohibited)/i,
 ];
@@ -186,30 +193,70 @@ export function isVisionRefusal(text: string): boolean {
 const LOGIN_URL_RE = /\/(login|log-in|sign-?in|signin|auth|oauth|account|signup|sign-up|register|challenge|otp|verify|verification|reset-password|forgot-password)\b/i;
 // R2-P2-S11-L3: a bare "sign in" / "log in" is a WEAK marker — most
 // commercial homepages carry it as a header link, and classifying
-// them as login pages disabled screenshot vision there. A weak
-// marker counts only with a corroborating signal (password field /
-// forgot / continue-with / create-account / verification); the
-// strong markers below count on their own.
+// them as login pages disabled screenshot vision there.
+// R2-P3-S11-L3: the strong markers and the weak+corroborating pair
+// matched ANYWHERE in the full page text, so a homepage with a
+// header sign-in link and a footer forgot-password / create-account
+// link still lost screenshot vision. Text detection now needs a
+// form signal, not just link text:
+// - challenge/OTP text (two-step verification, verification code)
+//   counts on its own — it is not homepage furniture;
+// - an email/username field label near a password label is a form;
+// - "sign in with your password" (password right after the weak
+//   marker, not "password managers" article text) is a form prompt;
+// - continue-with / create-account count only next to a weak marker
+//   or a form/continue signal, and a weak marker corroborated only
+//   by footer-link text (forgot / create account) does not count on
+//   a page that also carries commerce/nav furniture (home / cart /
+//   products / subscribe / ...) with no field labels.
 const LOGIN_WEAK_TEXT_RE = /\b(?:sign in|log ?in)\b/i;
-const LOGIN_STRONG_TEXT_RES = [
-  /continue with (google|facebook|apple|github|email)/i,
-  /forgot (your )?password/i,
-  // BRW-M6: sign-up / challenge / OTP pages are login pages too.
-  /create (a|an|your) account/i,
-  /two-step verification/i,
-  /verification code/i,
-];
-const LOGIN_CORROBORATING_RES = [
-  /\bpassword\b/i,
-  ...LOGIN_STRONG_TEXT_RES,
-];
+const LOGIN_CHALLENGE_RES = [/two-step verification/i, /verification code/i];
+const LOGIN_CONTINUE_WITH_RE = /continue with (google|facebook|apple|github|email)/i;
+const LOGIN_FORGOT_RE = /forgot (your )?password/i;
+const LOGIN_CREATE_ACCOUNT_RE = /create (a|an|your)? ?account/i;
+const LOGIN_FIELD_LABEL_RE = /\b(email|e-mail|username|user name|mobile number|phone number)\b/i;
+// A password LABEL, not article text about password managers/policies.
+const LOGIN_PASSWORD_LABEL_RE = /\bpassword\b(?!\s+(?:managers?|policy|policies|tips|security|strength|generator|vault|apps?|software|article))/i;
+const LOGIN_COMMERCE_RE = /\b(home|cart|checkout|products?|subscribe|shop|store|pricing|blog|article|wishlist|deals|sale|menu|search)\b/i;
+
+function firstIndex(re: RegExp, text: string): number {
+  const m = re.exec(text);
+  return m ? m.index : -1;
+}
 
 export function isLoginPage(url: string, pageText?: string): boolean {
   if (url && LOGIN_URL_RE.test(url)) return true;
   const text = pageText || '';
   if (!text) return false;
-  if (LOGIN_STRONG_TEXT_RES.some((re) => re.test(text))) return true;
-  return LOGIN_WEAK_TEXT_RE.test(text) && LOGIN_CORROBORATING_RES.some((re) => re.test(text));
+  if (LOGIN_CHALLENGE_RES.some((re) => re.test(text))) return true;
+  const weakAt = firstIndex(LOGIN_WEAK_TEXT_RE, text);
+  const passwordAt = firstIndex(LOGIN_PASSWORD_LABEL_RE, text);
+  const fieldAt = firstIndex(LOGIN_FIELD_LABEL_RE, text);
+  const hasFormFields = passwordAt >= 0 && fieldAt >= 0 && Math.abs(passwordAt - fieldAt) <= 200;
+  // A real form: field labels, with a weak marker, a create-account
+  // heading, or a forgot-password link naming the same form.
+  if (hasFormFields && (weakAt >= 0 || LOGIN_CREATE_ACCOUNT_RE.test(text) || LOGIN_FORGOT_RE.test(text))) return true;
+  // "sign in with your password to continue" — only connective
+  // words sit between the weak marker and the password prompt (a
+  // footer "Forgot your password?" after nav links does not count).
+  if (weakAt >= 0 && passwordAt > weakAt) {
+    const between = text.slice(weakAt, passwordAt).replace(LOGIN_WEAK_TEXT_RE, '');
+    if (/^\s*(?:with|using)?\s*(?:your|the)?\s*$/i.test(between)) return true;
+  }
+  const continueAt = firstIndex(LOGIN_CONTINUE_WITH_RE, text);
+  if (continueAt >= 0 && weakAt >= 0 && Math.abs(continueAt - weakAt) <= 80) return true;
+  // Create-account heading with a continue/form signal ("Create your
+  // account to continue") — not marketing copy ("create an account
+  // with us today for member prices").
+  if (LOGIN_CREATE_ACCOUNT_RE.test(text) && /\bto continue\b/i.test(text)) return true;
+  // Weak marker + footer-link corroboration counts only when the
+  // page carries no commerce/nav furniture — otherwise it is a
+  // homepage header link plus a footer link, not a login form.
+  if (weakAt >= 0 && !LOGIN_COMMERCE_RE.test(text)) {
+    if (LOGIN_FORGOT_RE.test(text) || LOGIN_CREATE_ACCOUNT_RE.test(text) || continueAt >= 0) return true;
+    if (passwordAt >= 0) return true;
+  }
+  return false;
 }
 
 /** Gemma-only retry chain for a refused vision call: the free Gemma 4
@@ -324,7 +371,11 @@ Start your reply with exactly PASS if there are no defects. Otherwise start with
  * text after a PASS prefix is kept as findings and FAILS the verdict
  * when it names a defect (clipped / overlapping / broken / …).
  * Exported for tests. */
-const VISUAL_QA_DEFECT_RE = /\b(clipped|clip|overlap(?:s|ping|ped)?|broken|cut off|cutoff|unreadable|misalign\w*|overflow\w*|defect\w*|issue\w*|problem\w*|blank|missing|cropped|scroll\w*|hidden|truncated|distorted|garbled|not visible|invisible)\b/i;
+// R2-P3-S11-M2: the vocabulary covers the QA prompt's own defect
+// list — clipping, blurry, low contrast, too small, cut-off,
+// not loading, unclickable named in a PASS caveat used to certify
+// the site because the parser did not know those words.
+const VISUAL_QA_DEFECT_RE = /\b(clip\w*|overlap(?:s|ping|ped)?|broken|cut[-\s]?off|unreadable|misalign\w*|overflow\w*|defect\w*|issue\w*|problem\w*|blank|missing|cropped|scroll\w*|hidden|truncated|distorted|garbled|not visible|invisible|blurry|blurred|low[-\s]contrast|too small|not loading|failed to load|fails to load|unclickable|unresponsive)\b/i;
 
 // M1 (slice 11): a defect word NEGATED by the verdict itself is not a
 // defect — "PASS, no issues found" and "PASS — page scrolls smoothly"
@@ -355,9 +406,22 @@ const VISUAL_QA_DEFECT_RE = /\b(clipped|clip|overlap(?:s|ping|ped)?|broken|cut o
 // R2-P2-S11-L1: `invisible` joins the strip list (it was only in the
 // defect test), `never` and `n't` ("isn't broken") are negation
 // heads, and `<defect>-free` compounds ("defect-free") strip too.
-const DEFECT_WORD_SRC = String.raw`(defect\w*|issue\w*|problem\w*|clipped|clip|overlap\w*|broken|overflow\w*|scroll\w*|missing|blank|hidden|invisible|truncated|distorted|garbled|unreadable|misalign\w*|cropped|cut\s*off|cutoff)`;
+// R2-P3-S11-M1: the LEADING segment (negation head to first defect
+// word) still crossed a comma-less "and" + new subject when no
+// defect word preceded it ("not bad and the footer is clipped"
+// stripped whole and PASSed). The leading segment now also stops at
+// "and"/"or" unless a defect word follows it directly (the
+// shared-negation shape), so a defect named for a new subject
+// survives the strip and fails the verdict.
+// R2-P3-S11-L1: the `n't` head gets the same repeat as the main
+// heads ("isn't broken or clipped"), and `yet` immediately after
+// the head ("not yet clipped") is part of the negation, while
+// `yet` later in the span still stops it as a contrast word.
+// R2-P3-S11-M2: DEFECT_WORD_SRC mirrors the widened defect
+// vocabulary so negations of the new words still strip.
+const DEFECT_WORD_SRC = String.raw`(defect\w*|issue\w*|problem\w*|clip\w*|overlap\w*|broken|overflow\w*|scroll\w*|missing|blank|hidden|invisible|truncated|distorted|garbled|unreadable|misalign\w*|cropped|cut[-\s]?off|blurry|blurred|low[-\s]contrast|too\s+small|unclickable|unresponsive)`;
 const NEGATED_DEFECT_RE = new RegExp(
-  `\\b(?:no|nothing|without|zero|none|not|never|free\\s+of)\\b(?:(?!\\b(?:but|however|except|although|yet)\\b)[^,.;]){0,40}?\\b${DEFECT_WORD_SRC}\\b(?:\\s+(?:or|and)\\s+${DEFECT_WORD_SRC}\\b|\\s+${DEFECT_WORD_SRC}\\b|\\s+(?:\\w+\\s+){1,2}?or\\s+${DEFECT_WORD_SRC}\\b)*|\\b\\w+n't\\b(?:(?!\\b(?:but|however|except|although|yet)\\b)[^,.;]){0,40}?\\b${DEFECT_WORD_SRC}\\b`,
+  `(?:\\b(?:no|nothing|without|zero|none|not|never|free\\s+of)\\b|\\b\\w+n't\\b)(?:\\s+yet(?=\\s))?(?:(?!\\b(?:but|however|except|although|yet)\\b)(?!\\b(?:and|or)\\b(?!\\s+${DEFECT_WORD_SRC}\\b))[^,.;]){0,40}?\\b${DEFECT_WORD_SRC}\\b(?:\\s+(?:or|and)\\s+${DEFECT_WORD_SRC}\\b|\\s+${DEFECT_WORD_SRC}\\b|\\s+(?:\\w+\\s+){1,2}?or\\s+${DEFECT_WORD_SRC}\\b)*`,
   'gi',
 );
 const DEFECT_FREE_RE = /\b(?:defect|issue|problem|clip|overflow|scroll|error|bug|glitch)s?-free\b/gi;
@@ -438,35 +502,56 @@ export async function visualQACheck(imageBase64: string, task: string): Promise<
 // "describe this", "এইটা কী?") counts too — the pronoun refers to the
 // attached image. A bare greeting or praise ("hi", "nice pic!") does
 // not: the image is incidental there and no vision call is warranted.
-const IMAGE_NOUN_RE = /\b(image|picture|photo|screenshot|pic|design)\b|ছবি|স্ক্রিনশট|ডিজাইন/i;
+// R2-P3-S11-L2: bare "design" is not an image noun ("what is a
+// design pattern?" over-triggered) — it counts only with a deictic
+// ("this design").
+const IMAGE_NOUN_RE = /\b(image|picture|photo|screenshot|pic)\b|\b(?:this|that)\s+design\b|ছবি|স্ক্রিনশট|ডিজাইন/i;
 // R2-P2-S11-M2: imperative image verbs count as the question shape —
 // "read this" / "translate this" / "এটা পড়ো" carry no "?" and no
 // what/describe verb, so the casual turn answered blind.
-const IMAGE_QUESTION_RE = /[?？]|\b(what|describe|tell|show|explain|look|see|how|why|read|translate|ocr)\b|কী|কি|ব্যাখ্যা|বুঝিয়ে|বুঝিয়ে|দেখো|বলো|পড়ো|পড়ুন|অনুবাদ/i;
+// R2-P3-S11-M3: transcribe / summarize / analyse / check join them
+// ("transcribe this" answered blind).
+const IMAGE_QUESTION_RE = /[?？]|\b(what|describe|tell|show|explain|look|see|how|why|read|translate|ocr|transcribe|summarize|summarise|analyse|analyze|check)\b|কী|কি|ব্যাখ্যা|বুঝিয়ে|বুঝিয়ে|দেখো|বলো|পড়ো|পড়ুন|অনুবাদ/i;
 // R2-P1-S11-M2: deictic reference to the attached image — "this" /
 // "that", এইটা / এটা / ওইটা. The most natural questions about an
 // uploaded image use a pronoun, not an image noun ("what is this?",
 // "describe this", "এইটা কী?").
 // R2-P2-S11-M2: more Bengali deictics (ওটা / এটি / ওটি / সেটা /
 // এখানে — "ওটা কী?", "এখানে কী লেখা?").
+// R2-P3-S11-M3: এতে / ওতে too ("এতে কী আছে?").
 // R2-P2-S11-L2: bare "it" is NOT a deictic here — "what time is it?",
 // "how is it going?" over-triggered a vision call. "it" counts only
-// as the object of a perception verb ("describe it", "read it").
-const IMAGE_DEICTIC_RE = /\b(this|that)\b|এইটা|এটা|ওইটা|ওটা|এটি|ওটি|সেটা|এখানে/i;
-const IMAGE_IT_OBJECT_RE = /\b(describe|explain|read|translate|show|look at|see)\s+(it|this|that)\b|\btell me about\s+(it|this|that)\b/i;
+// as the object of a perception verb ("describe it").
+// R2-P3-S11-L2: explain/read/see + "it" over-triggered on prior-text
+// references ("explain it to me", "I see it now") — only describe /
+// show / look at / tell me about keep the "it" object; the deictic
+// forms ("read this", "translate this") still count below.
+const IMAGE_DEICTIC_RE = /\b(this|that)\b|এইটা|এটা|ওইটা|ওটা|এটি|ওটি|সেটা|এখানে|এতে|ওতে/i;
+const IMAGE_IT_OBJECT_RE = /\b(describe|show|look at)\s+(it|this|that)\b|\btell me about\s+(it|this|that)\b/i;
+// R2-P3-S11-L2: "what is that noise?" names a non-visual subject —
+// the deictic there is not the attached image.
+const IMAGE_NONVISUAL_SUBJECT_RE = /\b(?:this|that)\s+(noise|sound|smell|song|music|voice|taste)\b/i;
 // R2-P2-S11-L2: the deictic branch uses a NARROWER question set than
 // the image-noun branch — bare tell/show/how/why anywhere in the
 // sentence over-triggered ("tell me a joke, this is boring").
-const IMAGE_DEICTIC_QUESTION_RE = /[?？]|\b(what|describe|explain|look|see|read|translate|ocr)\b|কী|কি|ব্যাখ্যা|বুঝিয়ে|বুঝিয়ে|দেখো|বলো|পড়ো|পড়ুন|অনুবাদ/i;
+// R2-P3-S11-M3: transcribe / summarize / analyse / check join the
+// imperative set here too.
+const IMAGE_DEICTIC_QUESTION_RE = /[?？]|\b(what|describe|explain|look|see|read|translate|ocr|transcribe|summarize|summarise|analyse|analyze|check)\b|কী|কি|ব্যাখ্যা|বুঝিয়ে|বুঝিয়ে|দেখো|বলো|পড়ো|পড়ুন|অনুবাদ/i;
 // R2-P2-S11-M2: bare shapes that only make sense about the attached
 // image — "কী লেখা আছে?" / "what is written?" / "what color?" / a
 // bare "explain" / "read" / "translate".
-const IMAGE_BARE_ASK_RE = /কী\s*লেখা|কি\s*লেখা|লেখা\s*আছে|\bwhat(?:'s| is)?\s+(?:\w+\s+){0,3}?written\b|^\s*what\s+colou?r\b[^.?!]{0,20}\??\s*$|^\s*(explain|describe|read|translate|ocr)\s*[?.!]*$/i;
+// R2-P3-S11-M3: "what does it say?" — the canonical screenshot ask.
+// R2-P3-S11-L2: the bare colour/written shapes take no explicit
+// non-image subject ("what colour is the sky?", "what is written
+// in the constitution?", "আমার খাতায় লেখা আছে" over-triggered);
+// a deictic subject still counts via the deictic branch below.
+const IMAGE_BARE_ASK_RE = /^\s*(?:কী|কি)\s*লেখা(?:\s*আছে)?\s*[?.!]*$|\bwhat(?:'s| is)?\s+(?:\w+\s+){0,3}?written(?:\s+(?:here|there|in it|on it|in this|on this))?\s*[?.!]*$|\bwhat does it (?:say|read)\b|^\s*what\s+colou?r(?:\s+is\s+(?:it|this|that))?\s*[?.!]*$|^\s*(explain|describe|read|translate|ocr|transcribe|summarize|summarise|analyse|analyze)\s*[?.!]*$/i;
 
 export function asksAboutImage(prompt: string): boolean {
   const text = (prompt || '').trim();
   if (!text) return false;
   if (IMAGE_BARE_ASK_RE.test(text)) return true;
+  if (IMAGE_NONVISUAL_SUBJECT_RE.test(text)) return false;
   if (IMAGE_IT_OBJECT_RE.test(text)) return true;
   if (IMAGE_NOUN_RE.test(text) && IMAGE_QUESTION_RE.test(text)) return true;
   // Deictic + question/describe shape: the pronoun IS the reference,
