@@ -68,6 +68,9 @@ const MAX_SNAPSHOT_FILE_BYTES = 1_000_000;
 export const MAX_SNAPSHOT_TOTAL_BYTES = 8 * 1024 * 1024;
 /** Bytes scanned for a NUL byte when deciding text vs binary. */
 const BINARY_PROBE_BYTES = 8192;
+/** Monotonic sequence for per-part fallback lease holders (M4) when a
+ * part carries no pin to derive one from. */
+let antigravityAttemptSeq = 0;
 
 /** The agent works in its own sandbox — its workspace files ARE the
  * deliverable, so it must not burn tokens pasting file contents into
@@ -345,7 +348,29 @@ export function antigravityCoderFn(deps: AntigravityCoderDeps = {}): CoderFn {
     // adapter is built once per run, before the parts loop, so the
     // construction-time value is the one the lease must use.
     const keys = await listGeminiKeys(holder, deps.ownerKey ?? opts.ownerKey);
-    const ordered = orderGeminiKeys(keys, opts.pinKeyId, opts.pinKeyFingerprint);
+    // R2-P3-S02-M4: when the caller (runParallelCoders) names the keys
+    // assigned to its run, sibling parts' assigned keys are NOT
+    // fallback candidates — listRouterKeys includes them (leased to
+    // the shared run holder) and same-holder re-lease would let this
+    // part run concurrently on a sibling's key, defeating distinct-
+    // key isolation. Only the pinned key and unassigned pool keys
+    // remain. Direct callers (no assigned set) keep the old order.
+    const assignedFingerprints = new Set(opts.assignedKeyFingerprints ?? []);
+    const runOwnedLeases = assignedFingerprints.size > 0;
+    // The fingerprint pin is authoritative when present (pool ids are
+    // positional and can collide across pools); the id pin only
+    // identifies the pinned key when no fingerprint was supplied.
+    const isPinnedKey = (k: RouterKey): boolean =>
+      opts.pinKeyFingerprint
+        ? keyFingerprint(k.key) === opts.pinKeyFingerprint
+        : !!opts.pinKeyId && k.id === opts.pinKeyId;
+    const ordered = orderGeminiKeys(keys, opts.pinKeyId, opts.pinKeyFingerprint)
+      .filter((k) => !assignedFingerprints.has(keyFingerprint(k.key)) || isPinnedKey(k));
+    // Fallback keys are leased under a per-part holder, never the run
+    // holder: two sibling parts falling back at once must not share
+    // one fallback key via same-holder re-lease, and releasing a
+    // fallback must not drop a lease another part still holds.
+    const partHolder = `${holder}:part:${(opts.pinKeyFingerprint ?? opts.pinKeyId ?? `attempt-${String(++antigravityAttemptSeq)}`).slice(0, 16)}`;
     const prompt = [ANTIGRAVITY_SYSTEM_PROMPT, stripCoderFormatSuffix(opts.user), ANTIGRAVITY_WORKSPACE_NOTE].join("\n\n");
 
     let attemptedAny = false;
@@ -359,7 +384,15 @@ export function antigravityCoderFn(deps: AntigravityCoderDeps = {}): CoderFn {
       }
       const remainingMs = deadlineAt - Date.now();
       if (remainingMs <= 0) break;
-      const didLease = await leaseKeyWithOwner(leased, holder).catch(() => false);
+      // M4: the pinned key's lease belongs to the run (leased under
+      // the run holder at assignment, refreshed by the run, released
+      // in the run's finally) — this adapter only refreshes it here
+      // and must never release it mid-wave. A fallback key is leased
+      // distinctively under the per-part holder and released below.
+      // Direct callers (no assigned set) keep lease+release here.
+      const callerOwnedKey = runOwnedLeases && isPinnedKey(leased);
+      const attemptHolder = runOwnedLeases && !callerOwnedKey ? partHolder : holder;
+      const didLease = await leaseKeyWithOwner(leased, attemptHolder).catch(() => false);
       if (!didLease) continue;
       attemptedAny = true;
 
@@ -473,8 +506,14 @@ export function antigravityCoderFn(deps: AntigravityCoderDeps = {}): CoderFn {
         };
       } finally {
         // Release the lease even when the task threw — a leaked lease
-        // blocks the key for the whole 10-min TTL.
-        await releaseKeyWithOwner(leased, holder).catch(() => undefined);
+        // blocks the key for the whole 10-min TTL. M4 exception: a
+        // caller-owned pinned key's run lease is NOT released here;
+        // the run releases it in its finally, so a finished part
+        // cannot free its key for another session mid-wave (and a
+        // later wave reusing the key still holds its lease).
+        if (!callerOwnedKey) {
+          await releaseKeyWithOwner(leased, attemptHolder).catch(() => undefined);
+        }
         await rm(snapshotDir, { recursive: true, force: true }).catch(() => undefined);
         if (extractedDir && extractedDir !== snapshotDir) {
           await rm(extractedDir, { recursive: true, force: true }).catch(() => undefined);
