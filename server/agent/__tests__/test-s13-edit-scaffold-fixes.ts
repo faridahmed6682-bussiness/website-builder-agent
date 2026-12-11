@@ -461,15 +461,16 @@ await check('R2 L5: a symlinked src/ dir pointing inside the session counts as R
   const base = await mkTmp();
   try {
     const dir = path.join(base, 'projects', 'l5-sess');
-    // The real .tsx lives where the walk never looks on its own
-    // (node_modules is skipped by name) — it is reachable ONLY
-    // through the symlinked src/ dir.
-    await fs.mkdir(path.join(dir, 'node_modules', '.vendor'), { recursive: true });
+    // R2-P3-S13-L2 superseded the old hiding place: an alias into a
+    // node_modules SUBdirectory is no longer traversed (segment
+    // rule), so the real .tsx lives in a plain in-session dir and
+    // src/ links to it.
+    await fs.mkdir(path.join(dir, 'vendor-src'), { recursive: true });
     await fs.writeFile(
-      path.join(dir, 'node_modules', '.vendor', 'App.tsx'),
+      path.join(dir, 'vendor-src', 'App.tsx'),
       "import { ShoppingCart } from 'lucide-react';\nexport default function App() { return <div/>; }\n",
     );
-    await fs.symlink(path.join(dir, 'node_modules', '.vendor'), path.join(dir, 'src'));
+    await fs.symlink(path.join(dir, 'vendor-src'), path.join(dir, 'src'));
     // No React signal in the plan text — the disk walk must find it.
     const res = await ensureScaffold({ sessionDir: dir, sessionId: 'l5-sess', planText: 'Build a shop site.' });
     assert.strictEqual(res.isReact, true, 'the symlinked src/ dir must yield the React signal');

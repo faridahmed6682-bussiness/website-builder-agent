@@ -485,7 +485,12 @@ await check('M8: session-relative rename/move and owner repo rename work', async
     const moved = await executeServerTool('move_file', { SourcePath: 'src/b.ts', DestinationPath: 'src/c.ts' }, () => {}, ctx) as Record<string, unknown>;
     assert.strictEqual(moved.success, true, JSON.stringify(moved));
     assert.ok(fsSync.existsSync(path.join(base, 'projects', 'sess_m8', 'src', 'c.ts')));
-    const repoRenamed = await executeServerTool('rename_symbol', { File: 'server/agent/x.ts', Symbol: 'repoFn', NewName: 'repoFn2' }, () => {}, ctx) as Record<string, unknown>;
+    // R2-P3-S13-M2: a plain repo-shaped spelling in a session turn is
+    // ambiguous when the session copy is missing — the repo file is
+    // named by absolute path instead (existence never retargets).
+    const ambiguous = await executeServerTool('rename_symbol', { File: 'server/agent/x.ts', Symbol: 'repoFn', NewName: 'repoFn2' }, () => {}, ctx) as Record<string, unknown>;
+    assert.strictEqual(typeof ambiguous.error, 'string', JSON.stringify(ambiguous));
+    const repoRenamed = await executeServerTool('rename_symbol', { File: path.join(base, 'server', 'agent', 'x.ts'), Symbol: 'repoFn', NewName: 'repoFn2' }, () => {}, ctx) as Record<string, unknown>;
     assert.strictEqual(repoRenamed.success, true, JSON.stringify(repoRenamed));
     assert.ok((await fs.readFile(path.join(base, 'server', 'agent', 'y.ts'), 'utf-8')).includes('repoFn2'));
   } finally {

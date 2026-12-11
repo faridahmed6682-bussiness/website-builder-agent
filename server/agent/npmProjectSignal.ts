@@ -95,6 +95,10 @@ const SKIP_DIRS = new Set(['node_modules', '.git', 'dist']);
  * false negative.
  */
 const MAX_SCAN_FILES = 200;
+/** R2-P3-S13-L2: directory-visit budget for listCodeFiles, like
+ * hasTsxFile's — the file cap alone cannot stop a tree of many
+ * empty/code-free directories being walked unbounded. */
+const MAX_SCAN_DIRS = 200;
 const MAX_HEAD_BYTES = 8192;
 
 /** Node builtins — a `from 'fs'` import is not an npm dependency. */
@@ -381,8 +385,24 @@ function stripJsonc(raw: string): string {
     if (c === ',') {
       // Trailing comma: drop it when the next significant char is
       // } or ] (string contents never reach here — copied above).
+      // R2-P3-S13-L3: skip comments as well as whitespace — the valid
+      // JSONC shape `["./src/*"], /* alias */ }` kept its comma, the
+      // parse threw, and configured aliases were silently missed.
       let j = i + 1;
-      while (j < n && /\s/.test(raw[j] as string)) j++;
+      for (;;) {
+        while (j < n && /\s/.test(raw[j] as string)) j++;
+        if (raw[j] === '/' && raw[j + 1] === '/') {
+          const nl = raw.indexOf('\n', j);
+          j = nl === -1 ? n : nl;
+          continue;
+        }
+        if (raw[j] === '/' && raw[j + 1] === '*') {
+          const end = raw.indexOf('*/', j + 2);
+          j = end === -1 ? n : end + 2;
+          continue;
+        }
+        break;
+      }
       if (raw[j] === '}' || raw[j] === ']') {
         i++;
         continue;
@@ -456,11 +476,15 @@ async function pathExists(abs: string): Promise<boolean> {
 async function listCodeFiles(dir: string, budget = MAX_SCAN_FILES): Promise<string[]> {
   const out: string[] = [];
   const seenDirs = new Set<string>();
+  let dirsSeen = 0;
   const walk = async (d: string): Promise<void> => {
     if (out.length >= budget) return;
+    // R2-P3-S13-L2: directory budget like hasTsxFile's.
+    if (dirsSeen >= MAX_SCAN_DIRS) return;
     const canon = canonicalizePath(d);
     if (seenDirs.has(canon)) return;
     seenDirs.add(canon);
+    dirsSeen++;
     let entries: import('fs').Dirent[];
     try {
       entries = await fs.readdir(d, { withFileTypes: true });
@@ -483,11 +507,13 @@ async function listCodeFiles(dir: string, budget = MAX_SCAN_FILES): Promise<stri
           // R2-P2-S13-L13: a symlink with any other name pointing at
           // node_modules/.git/dist (inside the session, so it passes
           // the canonical check) must not be traversed — it fills
-          // the scan budget with dependency files. Compare the
-          // canonical path's segments relative to the session.
-          const canonAbs = canonicalizePath(abs);
-          if (SKIP_DIRS.has(path.basename(canonAbs))) continue;
-          if (canonAbs === path.join(canonicalizePath(dir), 'node_modules')) continue;
+          // the scan budget with dependency files.
+          // R2-P3-S13-L2: compare EVERY canonical segment relative
+          // to the session, not just the basename — an alias to a
+          // SUBdirectory (deps -> node_modules/react, basename
+          // `react`) slipped past the basename check.
+          const relSegs = path.relative(canonicalizePath(dir), canonicalizePath(abs)).split(path.sep);
+          if (relSegs.some((seg) => SKIP_DIRS.has(seg))) continue;
           await walk(abs);
         } else if (st.isFile() && CODE_EXTENSIONS.has(path.extname(e.name).toLowerCase())) {
           out.push(abs);

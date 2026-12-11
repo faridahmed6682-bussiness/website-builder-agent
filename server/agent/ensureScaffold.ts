@@ -90,6 +90,12 @@ export interface EnsureScaffoldOptions {
   planText?: string;
   /** Template dir override (tests). Defaults to `server/agent/scaffold/react-vite/`. */
   templateDir?: string;
+  /** R2-P3-S13-L6: fired the moment a corrupt package.json is backed
+   * aside, BEFORE the template read/write loop can throw — the
+   * result-field surfacing alone lost the note on the failure path
+   * (the file was already renamed, callers discarded the throw, and
+   * the retry never mentioned the set-aside dependencies). */
+  onCorruptBackup?: (backupName: string) => void;
 }
 
 /** The scaffold bundle (`package.json` is the gate, but M5 writes it LAST — see ensureScaffold).
@@ -185,10 +191,11 @@ async function hasTsxFile(dir: string, budget = 200): Promise<boolean> {
           if (e.name === 'node_modules' || e.name === '.git' || e.name === 'dist') continue;
           // R2-P2-S13-L13: a differently-named symlink alias to
           // node_modules/.git/dist inside the session is not traversed.
-          const canonAbs = canonicalizePath(abs);
-          const canonBase = path.basename(canonAbs);
-          if (canonBase === 'node_modules' || canonBase === '.git' || canonBase === 'dist') continue;
-          if (canonAbs === path.join(canonicalizePath(dir), 'node_modules')) continue;
+          // R2-P3-S13-L2: every canonical segment relative to the
+          // session counts, not just the basename — an alias to a
+          // SUBdirectory (deps -> node_modules/react) slipped past.
+          const relSegs = path.relative(canonicalizePath(dir), canonicalizePath(abs)).split(path.sep);
+          if (relSegs.includes('node_modules') || relSegs.includes('.git') || relSegs.includes('dist')) continue;
           if (await walk(abs)) return true;
         }
         continue;
@@ -244,7 +251,12 @@ async function readJsonObject(abs: string): Promise<Record<string, unknown> | nu
  */
 async function backAsideCorruptPackageJson(sessionDir: string): Promise<string | null> {
   const pkgPath = path.join(sessionDir, 'package.json');
-  if (!(await pathExists(pkgPath))) return null;
+  // R2-P3-S13-M3: lstat, not stat — a BROKEN symlink named
+  // package.json is corrupt too (readJsonObject returns null), but
+  // pathExists follows it to ENOENT and reported it absent, so it
+  // was never backed aside and no anchor could be written. Renaming
+  // the link itself never touches its (missing/outside) target.
+  if (!(await lstatExists(pkgPath))) return null;
   if ((await readJsonObject(pkgPath)) !== null) return null;
   let backup = path.join(sessionDir, 'package.json.corrupt');
   for (let n = 1; await lstatExists(backup); n++) {
@@ -564,8 +576,12 @@ export async function ensureScaffold(opts: EnsureScaffoldOptions): Promise<Ensur
   // and the template is actually about to be written (a corrupt file
   // in a session that gets no template stays untouched, as before).
   let corruptPackageJsonBackedUp: string | undefined;
-  if (existingPkg === null && (await pathExists(pkgPath))) {
+  // M3: lstatExists — a broken-symlink package.json is backed aside
+  // like any other corrupt manifest so the template can be written.
+  if (existingPkg === null && (await lstatExists(pkgPath))) {
     corruptPackageJsonBackedUp = (await backAsideCorruptPackageJson(sessionDir)) ?? undefined;
+    // L6: surface NOW, before the write loop can throw and lose it.
+    if (corruptPackageJsonBackedUp) opts.onCorruptBackup?.(corruptPackageJsonBackedUp);
   }
   // The merge needs the template package.json parsed (name placeholder
   // resolved). Read it once; a failure throws and the callers are
@@ -685,7 +701,7 @@ export async function ensureMinimalPackageJson(sessionDir: string, sessionId: st
   return true;
 }
 
-export type InstallScaffoldResult = 'template' | 'minimal' | 'exists';
+export type InstallScaffoldResult = 'template' | 'minimal' | 'exists' | 'refused';
 
 /**
  * Install-path scaffold guarantee (§3 step 1): before `npm install`
@@ -724,8 +740,14 @@ export async function ensureScaffoldForInstall(
   // A corrupt package.json that ensureScaffold did not repair (a
   // non-React session gets no template) still blocks npm: back it
   // aside so the minimal fallback below can write a parseable anchor.
+  // M3: this includes a broken symlink (backAside now lstats).
   await backAsideCorruptPackageJson(sessionDir);
   await ensureMinimalPackageJson(sessionDir, sessionId);
+  // R2-P3-S13-M3: never report 'minimal' without a parseable anchor
+  // actually on disk — the old unconditional return sent npm at a
+  // dangling link with an error that never named the problem.
+  // Callers turn 'refused' into a named error.
+  if ((await readJsonObject(path.join(sessionDir, 'package.json'))) === null) return 'refused';
   return 'minimal';
 }
 

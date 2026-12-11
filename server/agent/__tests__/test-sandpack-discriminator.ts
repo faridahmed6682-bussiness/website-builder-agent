@@ -361,11 +361,13 @@ await check('R2 L7: division is still division — a / after a value does not ea
     ['axios'],
   );
 });
-await check('R2 L6: a beyond-react import reachable only through a symlinked dir IS seen', async () => {
+await check('R2 L6: a beyond-react import reachable through a symlinked dir IS seen', async () => {
+  // R2-P3-S13-L2 superseded the old hiding place: an alias into a
+  // node_modules SUBdirectory is no longer traversed (segment rule).
   const dir = await makeSession('disc-symlink-dir', {
-    'node_modules/.vendor/App.tsx': `import axios from 'axios';\nexport const client = axios;\n`,
+    'vendor-src/App.tsx': `import axios from 'axios';\nexport const client = axios;\n`,
   });
-  await fsp.symlink(path.join(dir, 'node_modules', '.vendor'), path.join(dir, 'src'));
+  await fsp.symlink(path.join(dir, 'vendor-src'), path.join(dir, 'src'));
   const sig = await npmProjectSignal(dir);
   assert.equal(sig.isRealNpmProject, true);
   assert.deepEqual(sig.beyondReactImports, ['axios']);

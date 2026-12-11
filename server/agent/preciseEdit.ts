@@ -49,6 +49,10 @@ export const AST_GREP_BIN = 'ast-grep';
 
 const AST_GREP_TIMEOUT_MS = 30000;
 const MAX_PROGRAM_FILES = 2000;
+/** R2-P3-S13-M1: directory-visit budget for the no-tsconfig walk —
+ * the file cap alone cannot stop a tree of tens of thousands of
+ * code-free directories being walked in full. */
+const MAX_PROGRAM_DIRS = 2000;
 const TS_MORPH_TIMEOUT_NOTE = 'ts-morph loads a whole TS program; allow several seconds on first use.';
 
 function isPathInsideDir(dir: string, target: string): boolean {
@@ -377,6 +381,14 @@ function loadTsMorph(): Promise<TsMorphModule | null> {
 // reserved words are not valid binding names and are refused by name
 // below instead of producing invalid code or a generic failure.
 const VALID_IDENTIFIER = /^[$_\p{ID_Start}][$_\u200C\u200D\p{ID_Continue}]*$/u;
+// R2-P3-S13-L4: ECMAScript keywords + future-reserved (`enum`) +
+// strict-mode future-reserved (`implements`/`interface`/`let`/
+// `package`/`private`/`protected`/`public`/`static` — modules are
+// strict, so `const static = …` is a SyntaxError) + `await`/`yield`.
+// Java-isms and TypeScript contextual words (`abstract`, `boolean`,
+// `byte`, `char`, `double`, `final`, `float`, `goto`, `int`, `long`,
+// `native`, `short`, `synchronized`, `transient`, `volatile`) are
+// valid binding names and must not be refused.
 const RESERVED_WORDS = new Set([
   'break', 'case', 'catch', 'class', 'const', 'continue', 'debugger',
   'default', 'delete', 'do', 'else', 'enum', 'export', 'extends',
@@ -384,9 +396,7 @@ const RESERVED_WORDS = new Set([
   'instanceof', 'new', 'null', 'return', 'super', 'switch', 'this',
   'throw', 'true', 'try', 'typeof', 'var', 'void', 'while', 'with',
   'yield', 'let', 'static', 'await', 'implements', 'interface',
-  'package', 'private', 'protected', 'public', 'abstract', 'boolean',
-  'byte', 'char', 'double', 'final', 'float', 'goto', 'int', 'long',
-  'native', 'short', 'synchronized', 'transient', 'volatile',
+  'package', 'private', 'protected', 'public',
 ]);
 const TS_SOURCE_EXTS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mts', '.cts', '.mjs', '.cjs']);
 
@@ -493,10 +503,20 @@ async function loadProject(
   // is enforced BEFORE anything is loaded into the program.
   const collected: string[] = [];
   const seenDirs = new Set<string>();
+  let dirsSeen = 0;
   const walk = async (dir: string): Promise<void> => {
     const canon = canonicalizePath(dir);
     if (seenDirs.has(canon)) return;
     seenDirs.add(canon);
+    // R2-P3-S13-M1: directory budget alongside the file cap — refuse
+    // by name (like the file cap) rather than silently truncating,
+    // which would report a rename success with references missed.
+    dirsSeen++;
+    if (dirsSeen > MAX_PROGRAM_DIRS) {
+      throw new Error(
+        `the scoped program has more than ${String(MAX_PROGRAM_DIRS)} directories — refusing to walk it for a rename/move on this host; narrow the scope with a tsconfig.json in the package.`,
+      );
+    }
     let entries: import('fs').Dirent[];
     try {
       entries = await fs.readdir(dir, { withFileTypes: true });
@@ -519,10 +539,17 @@ async function loadProject(
       }
       if (isDir) {
         if (e.name === 'node_modules' || e.name === 'dist') continue;
-        // A differently-named symlink alias to node_modules/dist is
-        // not entered either (canonical basename check).
-        const canonBase = path.basename(canonicalizePath(abs));
-        if (canonBase === 'node_modules' || canonBase === 'dist') continue;
+        // R2-P3-S13-M1: never follow a directory (symlinked or not)
+        // whose canonical path leaves the root — the old glob did not
+        // follow symlinked dirs, and traversing an outside tree paid
+        // the full walk+load cost before assertProgramInsideRoot
+        // refused. Mirror hasTsxFile/listCodeFiles: skip it.
+        if (!canonicalInside(rootDir, abs)) continue;
+        // A differently-named symlink alias to node_modules/dist (or a
+        // subdirectory of one) is not entered either: any canonical
+        // segment relative to the root counts, not just the basename.
+        const relSegs = path.relative(canonicalizePath(rootDir), canonicalizePath(abs)).split(path.sep);
+        if (relSegs.includes('node_modules') || relSegs.includes('dist')) continue;
         await walk(abs);
       } else if (isFile && TS_SOURCE_EXTS.has(path.extname(e.name).toLowerCase())) {
         collected.push(abs);

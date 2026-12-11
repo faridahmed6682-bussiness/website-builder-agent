@@ -132,6 +132,35 @@ export function parseAiderEdits(text: string, allowedFiles?: string[]): AiderEdi
       blockLines.push(allLines[li] ?? '');
       li++;
     }
+    // R2-P3-S13-L1: a stray/unclosed fence in coder prose swallows a
+    // later valid block — the valid block's opening ```ts line is not
+    // a closer (info string), so it lands in blockLines and the valid
+    // block's closing fence terminates the stray one. When the
+    // collected region contains a nested fence-open followed by a
+    // path + SEARCH marker (or SEARCH directly, the diff shape) and
+    // no SEARCH marker appears before that nested open, the outer
+    // fence was prose: restart parsing at the nested open. A genuine
+    // block whose SEARCH content contains a fence has its SEARCH
+    // marker before the nested open, so it is never restarted.
+    let restartAt = -1;
+    for (let i = 0; i < blockLines.length; i++) {
+      const l = blockLines[i] ?? '';
+      if (SEARCH_MARK.test(l)) break;
+      if (!FENCE_OPEN.test(l) || FENCE_CLOSE.test(l)) continue;
+      let j = i + 1;
+      while (j < blockLines.length && (blockLines[j] ?? '').trim() === '') j++;
+      const after = blockLines[j] ?? '';
+      if (SEARCH_MARK.test(after)) { restartAt = i; break; }
+      if (isPathLine(after)) {
+        let k = j + 1;
+        while (k < blockLines.length && (blockLines[k] ?? '').trim() === '') k++;
+        if (k < blockLines.length && SEARCH_MARK.test(blockLines[k] ?? '')) { restartAt = i; break; }
+      }
+    }
+    if (restartAt >= 0) {
+      li = fenceStartLine + 1 + restartAt;
+      continue;
+    }
     if (!closed) break; // unterminated fence — never half-apply
     const lines = blockLines;
 
