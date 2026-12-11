@@ -99,20 +99,21 @@ class FakeQuery {
     private readonly collPath: string,
     private readonly flags: FakeFlags,
     private readonly orderField: string | null = null,
+    private readonly orderDir: string | null = null,
     private readonly limitN: number | null = null,
     private readonly afterId: string | null = null,
   ) {}
 
-  orderBy(field: string): FakeQuery {
-    return new FakeQuery(this.store, this.collPath, this.flags, field, this.limitN, this.afterId);
+  orderBy(field: string, dir?: string): FakeQuery {
+    return new FakeQuery(this.store, this.collPath, this.flags, field, dir ?? null, this.limitN, this.afterId);
   }
 
   limit(n: number): FakeQuery {
-    return new FakeQuery(this.store, this.collPath, this.flags, this.orderField, n, this.afterId);
+    return new FakeQuery(this.store, this.collPath, this.flags, this.orderField, this.orderDir, n, this.afterId);
   }
 
   startAfter(doc: FakeDocSnap): FakeQuery {
-    return new FakeQuery(this.store, this.collPath, this.flags, this.orderField, this.limitN, doc.id);
+    return new FakeQuery(this.store, this.collPath, this.flags, this.orderField, this.orderDir, this.limitN, doc.id);
   }
 
   get(): Promise<{ docs: FakeDocSnap[]; size: number }> {
@@ -130,7 +131,7 @@ class FakeQuery {
       docs = [...docs].sort((a, b) => {
         const av = typeof a.data()[field] === 'number' ? (a.data()[field] as number) : 0;
         const bv = typeof b.data()[field] === 'number' ? (b.data()[field] as number) : 0;
-        return av - bv;
+        return this.orderDir === 'desc' ? bv - av : av - bv;
       });
     }
     if (this.afterId !== null) {
@@ -722,9 +723,12 @@ await checkAsync('L3: refreshSummary marks up to the last fed turn, not wall-clo
   const stub = (): Promise<string> => Promise.resolve('Stub summary.');
   const updated = await pcm.refreshSummary(mem, 30, { summarizer: stub });
   assert.equal(updated.summary, 'Stub summary.');
-  // Only the last 20 fresh turns were fed (at 6000..25000); the mark
-  // must be the last fed turn's time, not Date.now().
-  assert.equal(updated.summarizedUpToMs, 25000, `expected 25000, got ${String(updated.summarizedUpToMs)}`);
+  // R2-P2-S16-L4: only the FIRST 20 fresh messages are fed
+  // (at 1000..20000) so the remainder pages into the next refresh;
+  // the mark is the last fed message's time, not Date.now(), and
+  // the older unfed turns are not marked summarised.
+  assert.equal(updated.summarizedUpToMs, 20000, `expected 20000, got ${String(updated.summarizedUpToMs)}`);
+  assert.equal(updated.summarizedTurnCount, 10, 'covered count = user turns up to the stamp');
   assert.ok(updated.summarizedUpToMs < Date.now() - 1000, 'the mark must not be wall-clock now');
 });
 

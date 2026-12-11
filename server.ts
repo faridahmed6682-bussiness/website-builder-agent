@@ -4,7 +4,7 @@ import http from 'http';
 import { createServer as createViteServer } from 'vite';
 import path from 'path';
 import fs from 'fs/promises';
-import { lstatSync, statSync } from 'fs';
+import { lstatSync, readFileSync, statSync } from 'fs';
 import { exec, execFile } from 'child_process';
 import { promisify } from 'util';
 import { pathToFileURL } from 'url';
@@ -65,7 +65,7 @@ import { registerMcpConfigRoutes } from './server/mcp/configRoutes.ts';
 import { getMcpStatusSnapshot } from './server/mcp/index.ts';
 import { createVersion, listVersions, restoreVersion } from './server/agent/versions.ts';
 import { readLessons } from './server/agent/lessons.ts';
-import { ensureSessionAccess, ensureSessionOwnersReady, flushSessionOwnersToCloud, ownerKeyForPairing, ownerMatches, getSessionOwner, isOwnerKey, newSessionId, filterGitStatusForOwner, filterGitDiffForOwner } from './server/agent/sessionOwnership.ts';
+import { ensureSessionAccess, ensureSessionOwnersReady, flushSessionOwnersToCloud, ownerKeyForPairing, ownerMatches, getSessionOwner, isOwnerKey, newSessionId, filterGitStatusForOwner, filterGitDiffForOwner, pairingFileStem } from './server/agent/sessionOwnership.ts';
 import { isSecretBasename, isArchiveExcludedBasename } from './server/agent/secretDenyList.ts';
 import { canonicalizePath, canonicalInside } from './server/agent/pathSafety.ts';
 import { createJob, listJobs, getJob, cancelJob, cancelJobsForPairing, startJobWorker, JOB_QUEUE_FULL_MESSAGE, JOB_PAIRING_QUOTA_MESSAGE, MAX_JOB_PROMPT_CHARS, type Job } from './server/agent/jobs.ts';
@@ -302,12 +302,25 @@ export function isToolPathReadableByOwner(relativePath: string, ownerKey: string
   if (chatMatch) {
     let sessionId = chatMatch[1];
     if (sessionId.endsWith('.memory')) sessionId = sessionId.slice(0, -'.memory'.length);
-    // R2-P1-S16-M1: MEM-L2 hash-suffixed filenames — the stem is
-    // <safe>-<12hex>, not a session id. Strip the hash before the
-    // ownership lookup, or a non-owner pairing is refused its OWN chat
-    // through the model tools.
-    const hashSuffix = /-[0-9a-f]{12}$/.exec(sessionId);
-    if (hashSuffix) sessionId = sessionId.slice(0, -hashSuffix[0].length);
+    // R2-P2-S16-L10: resolve the owner from the STORED id inside the
+    // file, not filename surgery — a legacy session id ending in
+    // -<12hex> was looked up as its prefix session. Only when the
+    // file cannot be read/parsed does the hash-strip fallback apply
+    // (R2-P1-S16-M1: MEM-L2 stems are <safe>-<12hex>).
+    let storedId: string | null = null;
+    try {
+      const abs = path.join(process.cwd(), rel);
+      if (statSync(abs).size <= 2 * 1024 * 1024) {
+        const rec = JSON.parse(readFileSync(abs, 'utf-8')) as { id?: unknown; conversationId?: unknown };
+        if (typeof rec.id === 'string' && rec.id) storedId = rec.id;
+        else if (typeof rec.conversationId === 'string' && rec.conversationId) storedId = rec.conversationId;
+      }
+    } catch { /* unreadable — filename fallback below */ }
+    if (storedId) sessionId = storedId;
+    else {
+      const hashSuffix = /-[0-9a-f]{12}$/.exec(sessionId);
+      if (hashSuffix) sessionId = sessionId.slice(0, -hashSuffix[0].length);
+    }
     return ownerMatches(getSessionOwner(sessionId) ?? 'legacy', ownerKey);
   }
   // R3 S01 C-1: the owner's memory file is readable by the legacy
@@ -317,8 +330,7 @@ export function isToolPathReadableByOwner(relativePath: string, ownerKey: string
   const memoryMatch = rel.match(/^data\/memory-([A-Za-z0-9_-]+)\.md$/);
   if (memoryMatch) {
     if (ownerKey === 'legacy') return false;
-    const safeOwner = ownerKey.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64) || 'other';
-    return memoryMatch[1] === safeOwner;
+    return memoryMatch[1] === pairingFileStem(ownerKey);
   }
   if (rel === 'data' || rel.startsWith('data/')) return false;
   const projectMatch = rel.match(/^projects\/([^/]+)(?:\/|$)/);

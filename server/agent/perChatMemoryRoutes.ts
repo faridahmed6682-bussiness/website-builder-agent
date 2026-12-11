@@ -35,17 +35,20 @@ function parseTurn(body: unknown): ChatTurn | null {
   // (500 chars, like the record path's `outcome` cap) — the route is
   // public, and an uncapped multi-MB string would be stored verbatim
   // in the .memory.json and fed whole into the model prompt.
-  const cappedStrArr = (v: unknown): string[] | undefined => {
+  // R2-P2-S16-L3: count caps too, on every array — a huge
+  // toolsUsed/filesChanged list bloats the record past the Firestore
+  // doc limit (write then fails silently).
+  const cappedStrArr = (v: unknown, maxCount: number): string[] | undefined => {
     const arr = strArr(v);
-    return arr ? arr.map((s) => s.slice(0, 500)) : undefined;
+    return arr ? arr.slice(0, maxCount).map((s) => s.slice(0, 500)) : undefined;
   };
   return {
     userText: typeof turn.userText === 'string' ? turn.userText : '',
     assistantText: typeof turn.assistantText === 'string' ? turn.assistantText : '',
-    toolsUsed: strArr(turn.toolsUsed),
-    filesChanged: strArr(turn.filesChanged),
-    decisions: cappedStrArr(turn.decisions),
-    openItems: cappedStrArr(turn.openItems),
+    toolsUsed: cappedStrArr(turn.toolsUsed, 50),
+    filesChanged: cappedStrArr(turn.filesChanged, 50),
+    decisions: cappedStrArr(turn.decisions, 50),
+    openItems: cappedStrArr(turn.openItems, 20),
   };
 }
 

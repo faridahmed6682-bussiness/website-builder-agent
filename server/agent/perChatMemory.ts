@@ -96,6 +96,10 @@ const MAX_SUMMARY_CHARS = 8 * 1024;
 /** Max length of one caller-supplied decision / open-item string
  * (L8): mirrors the 500-char cap `outcome` already has. */
 const MAX_DECISION_CHARS = 500;
+/** R2-P2-S16-L3: array-count cap for filesChanged/toolsUsed — the
+ * per-string cap alone let a huge list bloat the record past the
+ * Firestore 1 MB doc limit (write then fails silently). */
+const MAX_FILES_CHANGED = 50;
 
 // ---------------------------------------------------------------------------
 // Local fallback
@@ -140,7 +144,13 @@ export function emptyMemory(conversationId: string): PerChatMemory {
   };
 }
 
-function toPerChatMemory(conversationId: string, data: unknown): PerChatMemory | null {
+function toPerChatMemory(
+  conversationId: string,
+  data: unknown,
+  // Status counting passes the filename stem and needs the stored id;
+  // every other caller forces the requested/doc id (R2-P2-S16-L2).
+  trustStoredId = false,
+): PerChatMemory | null {
   if (!data || typeof data !== 'object') return null;
   const d = data as Record<string, unknown>;
   const str = (v: unknown): string => (typeof v === 'string' ? v : '');
@@ -153,14 +163,19 @@ function toPerChatMemory(conversationId: string, data: unknown): PerChatMemory |
   // recordChatTurn re-capped it. Stored order is newest-first (the
   // write path prepends), so slice(0, MAX) keeps the newest entries.
   return {
-    conversationId: typeof d.conversationId === 'string' ? d.conversationId : conversationId,
+    // R2-P2-S16-L2: never trust the stored conversationId over the
+    // requested one — a mismatched record used to be written to (and
+    // could overwrite) another conversation's local memory file.
+    conversationId: trustStoredId && typeof d.conversationId === 'string' && d.conversationId
+      ? d.conversationId
+      : conversationId,
     // L4: the summary was the one uncapped field here (the L92
     // comment claimed caps were enforced on read, but summary came
     // back verbatim).
     summary: str(d.summary).slice(0, MAX_SUMMARY_CHARS),
     decisions: Array.isArray(d.decisions)
       ? (d.decisions as Array<Record<string, unknown>>)
-          .filter((x) => typeof x.text === 'string')
+          .filter((x) => Boolean(x) && typeof x === 'object' && typeof x.text === 'string')
           // R2-P1-S16-L3: cap each decision string too (like the
           // record path already does) — a foreign/tampered record
           // used to flow multi-MB strings into the model prompt.
@@ -169,12 +184,13 @@ function toPerChatMemory(conversationId: string, data: unknown): PerChatMemory |
       : [],
     workDone: Array.isArray(d.workDone)
       ? (d.workDone as Array<Record<string, unknown>>)
-          .filter((x) => typeof x.text === 'string')
+          .filter((x) => Boolean(x) && typeof x === 'object' && typeof x.text === 'string')
           .map((x) => ({
             text: String(x.text).slice(0, MAX_DECISION_CHARS),
             filesChanged: Array.isArray(x.filesChanged)
               ? (x.filesChanged as unknown[])
                   .filter((f): f is string => typeof f === 'string')
+                  .slice(0, MAX_FILES_CHANGED)
                   .map((f) => f.slice(0, MAX_DECISION_CHARS))
               : undefined,
             outcome: typeof x.outcome === 'string' ? x.outcome.slice(0, MAX_DECISION_CHARS) : undefined,
@@ -261,7 +277,12 @@ function clean<T extends Record<string, unknown>>(obj: T): T {
 }
 
 async function readLocalMemory(conversationId: string): Promise<PerChatMemory | null> {
-  for (const file of [memoryFilePath(conversationId), legacyMemoryFilePath(conversationId)]) {
+  // R2-P2-S16-L1: legacy fallback only when the sanitiser does not
+  // rewrite the id — otherwise the legacy filename is shared with a
+  // colliding raw id (a/b vs a:b) and may be another chat's memory.
+  const files = [memoryFilePath(conversationId)];
+  if (conversationId === safeConversationId(conversationId)) files.push(legacyMemoryFilePath(conversationId));
+  for (const file of files) {
     try {
       const raw = await fs.readFile(file, 'utf-8');
       return toPerChatMemory(conversationId, JSON.parse(raw));
@@ -278,7 +299,11 @@ async function writeLocalMemory(memory: PerChatMemory): Promise<void> {
     await fs.writeFile(memoryFilePath(memory.conversationId), JSON.stringify(memory, null, 2), 'utf-8');
     // MEM-L2 follow-up: the first hash-file write retires the pre-hash
     // legacy .memory.json (see memory.ts saveChatTurn) — best-effort.
-    await fs.unlink(legacyMemoryFilePath(memory.conversationId)).catch(() => {});
+    // L1: gated like the read fallback — never unlink a legacy file
+    // that may belong to a colliding raw id.
+    if (memory.conversationId === safeConversationId(memory.conversationId)) {
+      await fs.unlink(legacyMemoryFilePath(memory.conversationId)).catch(() => {});
+    }
   } catch {
     // best-effort — never throws
   }
@@ -339,7 +364,7 @@ async function writeCloudMemory(memory: PerChatMemory): Promise<void> {
           text: w.text.slice(0, MAX_DECISION_CHARS),
           outcome: typeof w.outcome === 'string' ? w.outcome.slice(0, MAX_DECISION_CHARS) : undefined,
           filesChanged: Array.isArray(w.filesChanged)
-            ? w.filesChanged.map((f) => f.slice(0, MAX_DECISION_CHARS))
+            ? w.filesChanged.slice(0, MAX_FILES_CHANGED).map((f) => f.slice(0, MAX_DECISION_CHARS))
             : undefined,
         }),
       ),
@@ -556,40 +581,39 @@ export async function countLocalChatTurns(conversationId: string): Promise<numbe
   }
 }
 
-/** New turns since summarizedUpToMs, from the local chat file only. */
-async function newTurnsText(conversationId: string, summarizedUpToMs: number): Promise<string> {
-  try {
-    const raw = await readChatFileRaw(conversationId);
-    if (raw === null) return '';
-    const msgs = parseLocalChatMessages(raw);
-    if (!msgs) return '';
-    const fresh = msgs.filter((m) => (m.at || 0) > summarizedUpToMs).slice(-20);
-    return fresh
-      .map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${(m.text || '').slice(0, 2000)}`)
-      .join('\n');
-  } catch {
-    return '';
-  }
-}
-
-/** L3: max `at` of the fresh turns the summariser was actually fed —
- * the last 20 turns newer than summarizedUpToMs in the local chat
- * file (exactly newTurnsText's selection), or null when the file
- * holds none — e.g. the route call ran before saveChatTurn, so the
- * summary was written from this turn's own text and wall-clock now
- * is the honest mark. The old code stamped `now`, which also marked
- * turns the summariser never saw (a turn saved between the prompt
- * build and the refresh, or any turn past the last 20) as summarised,
- * filtering them out of every future summary forever. */
-async function maxFedTurnAt(conversationId: string, summarizedUpToMs: number): Promise<number | null> {
+/** R2-P2-S16-L4: the turns actually fed to the summariser, captured
+ * BEFORE the model call. Feeds the FIRST 20 fresh messages (oldest
+ * first) so the stamp can advance exactly to the last fed message
+ * and the remainder pages into the next refresh — feeding the last
+ * 20 and stamping their max marked the older unfed turns summarised
+ * forever, and re-reading the file after the model call also marked
+ * turns saved during the call. coveredTurnCount counts user turns
+ * at or before the stamp in the same snapshot. Null when the file
+ * holds no fresh turns. */
+async function fedTurns(
+  conversationId: string,
+  summarizedUpToMs: number,
+): Promise<{ text: string; stampMs: number; coveredTurnCount: number } | null> {
   try {
     const raw = await readChatFileRaw(conversationId);
     if (raw === null) return null;
     const msgs = parseLocalChatMessages(raw);
     if (!msgs) return null;
-    const fresh = msgs.filter((m) => (m.at || 0) > summarizedUpToMs).slice(-20);
+    const fresh = msgs.filter((m) => (m.at || 0) > summarizedUpToMs);
     if (fresh.length === 0) return null;
-    return Math.max(...fresh.map((m) => m.at || 0));
+    const fed = fresh.slice(0, 20);
+    let stampMs = Math.max(...fed.map((m) => m.at || 0));
+    // Same-millisecond turns beyond the fed slice share the stamp;
+    // step back 1 ms so they stay fresh for the next refresh (the
+    // fed same-ms turns are simply re-fed, which is harmless).
+    if (fresh.length > fed.length && (fresh[fed.length].at || 0) <= stampMs) stampMs -= 1;
+    return {
+      text: fed
+        .map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${(m.text || '').slice(0, 2000)}`)
+        .join('\n'),
+      stampMs,
+      coveredTurnCount: msgs.filter((m) => m.role === 'user' && (m.at || 0) <= stampMs).length,
+    };
   } catch {
     return null;
   }
@@ -643,9 +667,12 @@ export async function refreshSummary(
         };
       }
     }
-    const turns =
-      opts?.newTurnsText ??
-      (await newTurnsText(memory.conversationId, memory.summarizedUpToMs));
+    // R2-P2-S16-L4: capture the fed turns + stamp before the model
+    // call; opts.newTurnsText is only the fallback for when the chat
+    // file does not hold the turn yet (route call before
+    // saveChatTurn), where wall-clock now / totalTurns is honest.
+    const fed = await fedTurns(memory.conversationId, memory.summarizedUpToMs);
+    const turns = fed?.text ?? opts?.newTurnsText ?? '';
     const summarizer = opts?.summarizer ?? defaultSummarizer;
     const next = (await summarizer(buildSummaryPrompt(memory.summary, turns))).trim();
     if (!next) return memory;
@@ -653,10 +680,8 @@ export async function refreshSummary(
     return {
       ...memory,
       summary: next,
-      // L3: mark only up to the turns actually fed (see
-      // maxFedTurnAt) — never wall-clock now.
-      summarizedUpToMs: (await maxFedTurnAt(memory.conversationId, memory.summarizedUpToMs)) ?? now,
-      summarizedTurnCount: totalTurns,
+      summarizedUpToMs: fed ? fed.stampMs : now,
+      summarizedTurnCount: fed ? fed.coveredTurnCount : totalTurns,
       updatedAtMs: Math.max(now, memory.updatedAtMs + 1),
     };
   } catch {
@@ -705,17 +730,25 @@ async function recordChatTurnLocked(
   try {
     const now = Date.now();
     const current = (await loadPerChatMemory(conversationId, owner)) ?? emptyMemory(conversationId);
-    const tools = (turn.toolsUsed || []).map((t) => t.trim()).filter(Boolean);
-    const files = (turn.filesChanged || []).map((f) => f.trim()).filter(Boolean);
+    const tools = (turn.toolsUsed || [])
+      .slice(0, MAX_FILES_CHANGED)
+      .map((t) => t.trim().slice(0, MAX_DECISION_CHARS))
+      .filter(Boolean);
+    const files = (turn.filesChanged || [])
+      .slice(0, MAX_FILES_CHANGED)
+      .map((f) => f.trim().slice(0, MAX_DECISION_CHARS))
+      .filter(Boolean);
     // L8: caller-supplied decisions / open items are capped per string
     // (500 chars, like `outcome` below) — a multi-MB decision used to
     // be stored verbatim in the .memory.json, fed whole into the model
     // prompt, and pushed to Firestore, where a >1 MB write fails
     // silently while the local file keeps growing.
     const decisions = (turn.decisions || [])
+      .slice(0, MAX_DECISIONS)
       .map((d) => d.trim().slice(0, MAX_DECISION_CHARS))
       .filter(Boolean);
     const openItems = (turn.openItems || [])
+      .slice(0, MAX_OPEN_ITEMS)
       .map((t) => t.trim().slice(0, MAX_DECISION_CHARS))
       .filter(Boolean);
     const hasWork = tools.length > 0 || files.length > 0 || decisions.length > 0;
@@ -758,9 +791,7 @@ async function recordChatTurnLocked(
     // New-turns text comes from the local chat file; when that file does
     // not hold the turn yet (route call before saveChatTurn), fall back to
     // this turn's own text so the summary is not written from nothing.
-    const fileTurns = await newTurnsText(conversationId, next.summarizedUpToMs);
     const turnsText =
-      fileTurns ||
       `User: ${(turn.userText || '').slice(0, 2000)}\nAssistant: ${(turn.assistantText || '').slice(0, 2000)}`;
     const refreshed = await refreshSummary(next, totalTurns, {
       summarizer: opts?.summarizer,
@@ -813,7 +844,7 @@ export async function getPerChatMemoryStatus(ownerKey?: string): Promise<PerChat
       const stem = file.replace(/\.memory\.json$/, '');
       let record: PerChatMemory | null = null;
       try {
-        record = toPerChatMemory(stem, JSON.parse(await fs.readFile(path.join(CHATS_DIR, file), 'utf-8')));
+        record = toPerChatMemory(stem, JSON.parse(await fs.readFile(path.join(CHATS_DIR, file), 'utf-8')), true);
       } catch {
         /* unreadable file — skip it */
       }
@@ -825,15 +856,40 @@ export async function getPerChatMemoryStatus(ownerKey?: string): Promise<PerChat
     const uid = getCloudUid();
     if (!db || !uid) return fallback;
     try {
-      const convs = await listCloudConversations();
-      for (const conv of convs) {
-        try {
-          const snap = await memoryRef(db, uid, conv.id).get();
-          if (!snap.exists) continue;
-          const record = toPerChatMemory(conv.id, snap.data() ?? {});
-          if (record && pairingAllows(record, owner)) chatIds.add(conv.id);
-        } catch {
-          // skip this conversation — best-effort
+      // R2-P2-S16-M6: one capped collection-group read instead of
+      // listing every conversation then a sequential get() each.
+      // The count saturates at the cap (status only). Handles
+      // without collectionGroup (test fakes) fall back to capped,
+      // parallel per-conversation reads.
+      const STATUS_CLOUD_CAP = 1000;
+      const dbGroup = db as unknown as {
+        collectionGroup?: (name: string) => {
+          limit: (n: number) => { get: () => Promise<{ docs: Array<{ data: () => Record<string, unknown>; ref?: { path?: string; parent?: { parent?: { id?: string } } } }> }> };
+        };
+      };
+      if (typeof dbGroup.collectionGroup === 'function') {
+        const snap = await dbGroup.collectionGroup('chatMemory').limit(STATUS_CLOUD_CAP).get();
+        for (const doc of snap.docs) {
+          // Scope to this uid's subtree (collectionGroup is global).
+          if (doc.ref?.path && !doc.ref.path.startsWith(`nexus_users/${uid}/`)) continue;
+          const convId = doc.ref?.parent?.parent?.id;
+          if (!convId) continue;
+          const record = toPerChatMemory(convId, doc.data() ?? {});
+          if (record && pairingAllows(record, owner)) chatIds.add(convId);
+        }
+      } else {
+        const convs = (await listCloudConversations()).slice(0, STATUS_CLOUD_CAP);
+        for (let i = 0; i < convs.length; i += 20) {
+          await Promise.all(convs.slice(i, i + 20).map(async (conv) => {
+            try {
+              const snap = await memoryRef(db, uid, conv.id).get();
+              if (!snap.exists) return;
+              const record = toPerChatMemory(conv.id, snap.data() ?? {});
+              if (record && pairingAllows(record, owner)) chatIds.add(conv.id);
+            } catch {
+              // skip this conversation — best-effort
+            }
+          }));
         }
       }
       return {

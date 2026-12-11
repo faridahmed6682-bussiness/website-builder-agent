@@ -1122,6 +1122,10 @@ export async function hydrateLiveSessionOwnersFromCloud(): Promise<{ settled: bo
   // R2-P1-S16-L4 (S07-H1 pattern, see sessionOwnership.ts): snapshot
   // the write counter before the (slow) cloud read.
   const writeSeqAtStart = liveOwnersWriteSeq;
+  // R2-P2-S16-L6: ids known at hydrate start — one closed/pruned
+  // during the cloud read must not be resurrected from the stale
+  // cloud snapshot at merge time.
+  const idsAtStart = new Set(liveSessionOwners.keys());
   const file = readLiveOwnersFileSnapshot();
   let cloud: { updatedAtMs: number; data: LiveSessionOwnersSnapshot } | null = null;
   try {
@@ -1150,6 +1154,7 @@ export async function hydrateLiveSessionOwnersFromCloud(): Promise<{ settled: bo
       let added = false;
       for (const [id, rec] of Object.entries(owners)) {
         if (file && Object.prototype.hasOwnProperty.call(file.owners, id)) continue;
+        if (idsAtStart.has(id)) continue; // closed during hydrate (S16-L6)
         if (!liveSessionOwners.has(id)) {
           liveSessionOwners.set(id, rec);
           added = true;
@@ -1177,11 +1182,13 @@ export async function hydrateLiveSessionOwnersFromCloud(): Promise<{ settled: bo
     const owners = fresh(file.owners);
     liveSessionOwners.clear();
     for (const [id, rec] of Object.entries(owners)) liveSessionOwners.set(id, rec);
-    try {
-      await mirror.save(owners, file.mtimeMs);
-    } catch {
-      /* adopt on the next hydrate — the file still holds it */
-    }
+    // L6: push through the serial save chain, not a direct save.
+    const prev = pendingLiveOwnersCloudSave ?? Promise.resolve();
+    pendingLiveOwnersCloudSave = prev
+      .catch(() => undefined)
+      .then(() => mirror.save(owners, file.mtimeMs))
+      .catch(() => undefined);
+    await pendingLiveOwnersCloudSave;
     return { settled: true, fromCloud: false };
   }
   return { settled: false, fromCloud: false };
@@ -2905,6 +2912,11 @@ export async function hydrateCookieStoreClaimsFromCloud(): Promise<{ settled: bo
   // R2-P1-S16-L4 (S07-H1 pattern, see sessionOwnership.ts): snapshot
   // the write counter before the (slow) cloud read.
   const writeSeqAtStart = cookieClaimsWriteSeq;
+  // R2-P2-S16-L6: stores claimed at hydrate start — one released
+  // during the cloud read must not be resurrected at merge time.
+  const claimedAtStart = new Set(
+    (['google', 'site'] as const).filter((store) => loadCookieStoreClaims()[store]),
+  );
   const file = readCookieClaimsFileSnapshot();
   let cloud: { updatedAtMs: number; data: CookieStoreClaims } | null = null;
   try {
@@ -2924,6 +2936,7 @@ export async function hydrateCookieStoreClaimsFromCloud(): Promise<{ settled: bo
       let added = false;
       for (const store of ['google', 'site'] as const) {
         if (cookieClaimsReleasedBeforeHydrate.has(store)) continue;
+        if (claimedAtStart.has(store)) continue; // released during hydrate (S16-L6)
         if (!live[store] && cloud.data[store]) {
           live[store] = cloud.data[store];
           added = true;
@@ -2948,11 +2961,13 @@ export async function hydrateCookieStoreClaimsFromCloud(): Promise<{ settled: bo
   }
   if (file) {
     cookieStoreClaimsCache = file.claims;
-    try {
-      await mirror.save(file.claims, file.mtimeMs);
-    } catch {
-      /* adopt on the next hydrate — the file still holds it */
-    }
+    // L6: push through the serial save chain, not a direct save.
+    const prev = pendingCookieClaimsCloudSave ?? Promise.resolve();
+    pendingCookieClaimsCloudSave = prev
+      .catch(() => undefined)
+      .then(() => mirror.save(file.claims, file.mtimeMs))
+      .catch(() => undefined);
+    await pendingCookieClaimsCloudSave;
     return { settled: true, fromCloud: false };
   }
   cookieStoreClaimsCache = { google: null, site: null };

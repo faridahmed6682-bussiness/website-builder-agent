@@ -10045,7 +10045,7 @@ export async function handleOrchestratedChat(
       sendEvent({ type: 'done', fullText: summaryText, model: 'repo-work', direct: false, apiCalls: 0 });
       await saveChatTurn(effectiveSessionId, initialLastMessage, summaryText).catch(() => {});
       if (sessionId) {
-        recordChatTurn(sessionId, { userText: initialLastMessage, assistantText: summaryText }).catch(() => {});
+        recordChatTurn(sessionId, { userText: initialLastMessage, assistantText: summaryText }, { ownerKey: turnOwnerKey }).catch(() => {});
       }
       const totals = usageTotals(usageLedger);
       recordTurnUsage(effectiveSessionId, totals, usageLedger.startedAt);
@@ -10550,7 +10550,7 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
       // the turn counter (chat file) advances; a due summary refresh may
       // still run inside recordChatTurn. Fire-and-forget, never blocks.
       if (sessionId) {
-        recordChatTurn(sessionId, { userText: initialLastMessage, assistantText: text }).catch(() => {});
+        recordChatTurn(sessionId, { userText: initialLastMessage, assistantText: text }, { ownerKey: turnOwnerKey }).catch(() => {});
       }
       const totals = usageTotals(usageLedger);
       recordTurnUsage(effectiveSessionId, totals, usageLedger.startedAt);
@@ -10635,7 +10635,7 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
     readUserMemory(turnOwnerKey).catch(() => undefined),
     readLessons(turnOwnerKey).catch(() => undefined),
     loadPersona(turnOwnerKey).catch(() => undefined),
-    sessionId ? loadPerChatMemory(sessionId).catch(() => undefined) : Promise.resolve(undefined),
+    sessionId ? loadPerChatMemory(sessionId, turnOwnerKey).catch(() => undefined) : Promise.resolve(undefined),
     sessionId ? ensureRollingSummary(sessionId, undefined, usageLedger) : Promise.resolve(null),
     !browserWork ? detectSessionDiskBuildStack(sessionId).catch(() => undefined) : Promise.resolve(undefined),
     !browserWork ? collectSessionWorkspaceNotes(sessionId).catch(() => [] as string[]) : Promise.resolve([] as string[]),
@@ -12192,7 +12192,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
       userText: initialLastMessage,
       assistantText: finalAssistantText || '',
       filesChanged: turnCheckpoint.mutatedFiles,
-    }).catch(() => {});
+    }, { ownerKey: turnOwnerKey }).catch(() => {});
   }
   if (succeeded && sessionId) {
     await createVersion(sessionId, initialLastMessage).catch(() => {});

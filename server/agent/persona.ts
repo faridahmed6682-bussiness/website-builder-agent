@@ -18,10 +18,9 @@
 // automatically once it does. Code is against the W2 contract in
 // docs/CHAT_AGENT_SITE.md: isCloudEnabled(), readIdentityDoc(),
 // writeIdentityDoc(patch).
-import crypto from 'crypto';
 import fs from 'fs/promises';
 import path from 'path';
-import { isOwnerKey } from './sessionOwnership.ts';
+import { isOwnerKey, pairingFileStem } from './sessionOwnership.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const PERSONA_FILE = path.join(DATA_DIR, 'persona.json');
@@ -32,25 +31,26 @@ const MEMORY_FILE = path.join(DATA_DIR, 'memory.md');
 /** S18-M1 (R1): persona was one shared file + one shared cloud doc, so
  * any pairing could read and overwrite the assistant's identity for
  * everyone. Persona is now per pairing, like memory (S18-H3): the
- * owner (legacy slot or an owner pairing, R2-P2-S19-L5) keeps
+ * owner (legacy slot or an owner pairing, R2-P2-S19-L5/S16-L8) keeps
  * data/persona.json (+ the cloud mirror); every other pairing gets
- * its own file and never touches the cloud doc.
- *
- * R2-P2-S19-L5: the filename carries a hash of the RAW owner key
- * (chatFileStem pattern) — sanitise+truncate alone collided distinct
- * keys (`a/b` vs `a_b`, long shared prefixes) into one shared
- * persona/memory file across pairings. */
+ * its own file and never touches the cloud doc. The filename stem is
+ * collision-proof for ids the sanitiser would rewrite (pairingFileStem
+ * hashes the RAW owner key — sanitise+truncate alone collided distinct
+ * keys like `a/b` vs `a_b` into one shared file across pairings). */
 function ownerFileStem(ownerKey: string): string {
-  const safe = ownerKey.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48) || 'other';
-  const hash = crypto.createHash('sha256').update(ownerKey).digest('hex').slice(0, 12);
-  return `${safe}-${hash}`;
+  return pairingFileStem(ownerKey);
 }
 
-/** Pre-L5 filename (sanitised only) — read as a fallback so a persona
+/** Pre-hash filename (sanitised only) — read as a fallback so a persona
  * written before the hash suffix stays reachable. */
 function legacyPersonaFileFor(ownerKey: string): string {
   const safe = ownerKey.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64) || 'other';
   return path.join(DATA_DIR, `persona-${safe}.json`);
+}
+
+/** Pre-unification persona file for an owner pairing — read fallback only. */
+function ownerPairingLegacyPersonaFile(ownerKey: string): string {
+  return path.join(DATA_DIR, `persona-${pairingFileStem(ownerKey)}.json`);
 }
 
 export function personaFileFor(ownerKey: string): string {
@@ -103,8 +103,9 @@ export type PersonaSource = 'local' | 'cloud';
 export const MAX_NAME_CHARS = 30;
 export const MAX_TEXT_CHARS = 20000;
 const MAX_FACTS = 20;
-/** R2-P2-S19-L5: per-fact cap — one huge memory.md bullet used to
- * inflate every prompt. Standing rules run ~800 chars; 4000 is ample. */
+/** Per-fact cap on every path (R2-P2-S19-L5/S16-L8, cloud merge
+ * included) — one huge fact used to inflate every prompt. Standing
+ * rules run ~800 chars; 4000 is ample. */
 const MAX_FACT_CHARS = 4000;
 
 /** Structural copy of W2's IdentityDoc (durableMemory.ts) — the Firestore
@@ -287,8 +288,9 @@ function sanitiseSnapshot(raw: unknown): Snapshot {
   if (Array.isArray(obj.facts)) {
     base.facts = obj.facts
       .filter((f): f is string => typeof f === 'string')
-      .map((f) => f.slice(0, MAX_FACT_CHARS))
-      .slice(0, MAX_FACTS);
+      .slice(0, MAX_FACTS)
+      .map((f) => f.slice(0, MAX_FACT_CHARS));
+
   }
   return base;
 }
@@ -298,14 +300,20 @@ async function readLocalPersona(ownerKey = 'legacy'): Promise<Snapshot> {
     const raw = await fs.readFile(personaFileFor(ownerKey), 'utf-8');
     return sanitiseSnapshot(JSON.parse(raw));
   } catch {
-    // L5 migration: fall back to the pre-hash filename (also covers an
-    // owner pairing whose persona was written to its own file before
-    // owner pairings shared the owner's file).
+    // Fallbacks: an owner pairing whose persona only exists in its
+    // pre-unification persona-<pairing>.json still sees it (the next
+    // save migrates it to persona.json); likewise the pre-hash
+    // sanitised filename (L5/L8 migration).
     if (ownerKey && ownerKey !== 'legacy') {
-      try {
-        const raw = await fs.readFile(legacyPersonaFileFor(ownerKey), 'utf-8');
-        return sanitiseSnapshot(JSON.parse(raw));
-      } catch { /* no legacy file either */ }
+      const fallbacks = isOwnerKey(ownerKey)
+        ? [ownerPairingLegacyPersonaFile(ownerKey), legacyPersonaFileFor(ownerKey)]
+        : [legacyPersonaFileFor(ownerKey)];
+      for (const file of fallbacks) {
+        try {
+          const raw = await fs.readFile(file, 'utf-8');
+          return sanitiseSnapshot(JSON.parse(raw));
+        } catch { /* try the next legacy name */ }
+      }
     }
     return defaultSnapshot();
   }
@@ -362,7 +370,10 @@ function extractCloudFacts(doc: IdentityDocShape): string[] {
  * silently resurrected by the stale local value on the next load (and
  * the resurrected text was then pushed back to the cloud). */
 function pickText(winner: unknown, loser: string): string {
-  return typeof winner === 'string' ? winner : loser;
+  // R2-P2-S16-L8: cloud text is capped like the local path — an
+  // oversized cloud field must not flow uncapped into every prompt
+  // and the local mirror.
+  return typeof winner === 'string' ? winner.slice(0, MAX_TEXT_CHARS) : loser;
 }
 
 /** Load the effective snapshot + where it effectively came from.

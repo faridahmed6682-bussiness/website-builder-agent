@@ -210,6 +210,24 @@ await check('C-1 A can read its own HASH-SUFFIXED chat + per-chat memory (R2-P1-
     'another pairing must still NOT read it',
   );
 });
+await check('L10: legacy id ending in -<12hex> resolves by stored id, not prefix (R2-P2-S16)', async () => {
+  claimSession('hexprefix', PAIRING_B);
+  claimSession('hexprefix-abcdef123456', PAIRING_A);
+  await fs.writeFile(
+    path.join(TMP_DIR, 'data', 'chats', 'hexprefix-abcdef123456.json'),
+    JSON.stringify({ id: 'hexprefix-abcdef123456', title: 'hex', createdAt: 1, updatedAt: 2, messages: [] }),
+    'utf-8',
+  );
+  assert.strictEqual(
+    isToolPathReadableByOwner('data/chats/hexprefix-abcdef123456.json', PAIRING_B),
+    false,
+    'the prefix session owner must not gain the hex-suffixed session',
+  );
+  assert.strictEqual(
+    isToolPathReadableByOwner('data/chats/hexprefix-abcdef123456.json', PAIRING_A),
+    true,
+  );
+});
 await check('C-1 B cannot read legacy chat (stored data, no record)', () => {
   assert.strictEqual(isToolPathReadableByOwner('data/chats/session_legacy.json', PAIRING_B), false);
   assert.strictEqual(isToolPathReadableByOwner('data/chats/session_legacy.json', 'legacy'), true);

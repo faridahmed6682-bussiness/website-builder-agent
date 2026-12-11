@@ -85,6 +85,22 @@ function safeSessionId(sessionId: string): string {
   return (sessionId || 'default').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80) || 'default';
 }
 
+/** R2-P2-S16/S19: per-pairing file stem (memory-<stem>.md,
+ * persona-<stem>.json, lessons-<stem>.md). A pairing id that is
+ * already filename-safe and fits keeps its exact legacy stem, so
+ * existing files are untouched (real pairing ids are 32-hex). An id
+ * the sanitiser would rewrite or truncate gains a hash of the RAW
+ * id, so two such ids that sanitise identically (a/b vs a:b, or a
+ * shared 64-char prefix) no longer share one file. The old shared
+ * file for a colliding id is deliberately NOT read as a fallback —
+ * it may belong to the other colliding id. */
+export function pairingFileStem(ownerKey: string): string {
+  if (/^[A-Za-z0-9_-]{1,64}$/.test(ownerKey)) return ownerKey;
+  const safe = ownerKey.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64) || 'other';
+  const hash = crypto.createHash('sha256').update(ownerKey).digest('hex').slice(0, 12);
+  return `${safe}-${hash}`;
+}
+
 // ---------------------------------------------------------------------------
 // Session-owner registry (data/session-owners.json)
 // ---------------------------------------------------------------------------
@@ -253,6 +269,11 @@ async function runSessionOwnersHydrate(): Promise<{ settled: boolean; fromCloud:
   }
   // S07-H1: snapshot the write counter before the (slow) cloud read.
   const writeSeqAtStart = ownersWriteSeq;
+  // R2-P2-S16-L6: ids known locally when the hydrate starts. A record
+  // deleted/pruned while the cloud read is in flight is present here
+  // but absent from the live cache at merge time — the merge below
+  // must not resurrect it from the stale cloud snapshot.
+  const idsAtStart = new Set(Object.keys(loadOwners()));
   const file = readOwnersFileSnapshot();
   let cloud: { updatedAtMs: number; data: SessionOwnersSnapshot } | null = null;
   try {
@@ -272,6 +293,7 @@ async function runSessionOwnersHydrate(): Promise<{ settled: boolean; fromCloud:
       let added = false;
       for (const [id, rec] of Object.entries(cloud.data)) {
         if (ownersDeletedBeforeHydrate.has(id)) continue;
+        if (idsAtStart.has(id)) continue; // deleted during hydrate (S16-L6)
         if (!Object.prototype.hasOwnProperty.call(live, id)) {
           live[id] = rec;
           added = true;
@@ -431,11 +453,15 @@ export function pruneSessionOwners(
   const owners = loadOwners();
   const ids = Object.keys(owners);
   if (ids.length <= maxRecords) return 0;
+  // R2-P2-S16-M4: one directory read for the whole prune, not one
+  // per record (at the 5000 cap the old shape did ~5000 readdirSync
+  // calls synchronously on every claim).
+  const chatStems = readChatStemSet();
   const withAge = ids
     .map((id) => ({
       id,
       createdAt: owners[id].createdAt,
-      hasData: sessionHasStoredData(id),
+      hasData: sessionHasStoredData(id, chatStems),
     }))
     .sort((a, b) => a.createdAt - b.createdAt);
   // Collect the doomed ids first, then rebuild the registry without
@@ -526,40 +552,41 @@ export function resetSessionOwnershipForTests(): void {
   ownersDeletedBeforeHydrate.clear();
 }
 
-function sessionHasStoredData(sessionId: string): boolean {
-  const safe = safeSessionId(sessionId);
-  const cwd = process.cwd();
-  const candidates = [
-    path.join(cwd, 'data', 'chats', `${safe}.json`),
-    path.join(cwd, 'data', 'chats', `${safe}.memory.json`),
-    path.join(cwd, 'projects', safe),
-  ];
-  for (const p of candidates) {
-    try {
-      fs.statSync(p);
-      return true;
-    } catch {
-      /* absent — try the next candidate */
-    }
-  }
-  // R2-P1-S16-H1: since MEM-L2 every chat file is hash-suffixed
-  // (<safe>-<12hex>.json / <safe>-<12hex>.memory.json) and saveChatTurn
-  // unlinks the legacy file after the first hash write, so a chat-only
-  // session's only files are hash-suffixed — none of the candidates
-  // above match. Without this the legacy-ownership fallback and the
-  // prune has-data guard are dead for every current chat. `safe`
-  // holds only [A-Za-z0-9_-] (see safeSessionId), so it is safe to
-  // interpolate into the pattern.
+/** R2-P2-S16-M4: the set of session stems that have a chat file,
+ * from ONE directory read. Both the full stem (legacy filename,
+ * including a legacy id that itself ends in -<12hex>) and the
+ * hash-stripped stem (MEM-L2 filename) are added; a false positive
+ * only ever makes a session legacy-owned (fail closed). */
+function readChatStemSet(): Set<string> {
+  const stems = new Set<string>();
   try {
-    const names = fs.readdirSync(path.join(cwd, 'data', 'chats'));
-    const hashFile = new RegExp(`^${safe}-[0-9a-f]{12}(\\.memory)?\\.json$`);
+    const names = fs.readdirSync(path.join(process.cwd(), 'data', 'chats'));
     for (const name of names) {
-      if (hashFile.test(name)) return true;
+      const m = /^(.+?)(\.memory)?\.json$/.exec(name);
+      if (!m) continue;
+      stems.add(m[1]);
+      const stripped = m[1].replace(/-[0-9a-f]{12}$/, '');
+      if (stripped !== m[1]) stems.add(stripped);
     }
   } catch {
-    /* no chats dir — no hash-suffixed data */
+    /* no chats dir — no chat data */
   }
-  return false;
+  return stems;
+}
+
+function sessionHasStoredData(sessionId: string, chatStems?: Set<string>): boolean {
+  const safe = safeSessionId(sessionId);
+  const cwd = process.cwd();
+  // R2-P1-S16-H1: since MEM-L2 every chat file is hash-suffixed
+  // (<safe>-<12hex>.json / .memory.json) — the stem set covers the
+  // hash names and the pre-hash legacy names in one read (M4).
+  if ((chatStems ?? readChatStemSet()).has(safe)) return true;
+  try {
+    fs.statSync(path.join(cwd, 'projects', safe));
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -570,11 +597,15 @@ function sessionHasStoredData(sessionId: string): boolean {
  * handlers, handoff and status call this inline, without awaiting.
  */
 export function getSessionOwner(sessionId: string): string | null {
+  return getSessionOwnerWithStems(sessionId, undefined);
+}
+
+function getSessionOwnerWithStems(sessionId: string, chatStems: Set<string> | undefined): string | null {
   const id = safeSessionId(sessionId);
   try {
     const owners = loadOwners();
     if (Object.prototype.hasOwnProperty.call(owners, id)) return owners[id].owner;
-    if (sessionHasStoredData(id)) return LEGACY_OWNER;
+    if (sessionHasStoredData(id, chatStems)) return LEGACY_OWNER;
     return null;
   } catch {
     return null;
@@ -587,11 +618,14 @@ export function getSessionOwner(sessionId: string): string | null {
  * a session by re-claiming it). Sessions with stored data but no record
  * are legacy-owned (see getSessionOwner) and are NOT claimed here.
  */
-export function claimSession(sessionId: string, ownerKey: string): void {
+export function claimSession(sessionId: string, ownerKey: string): boolean {
   const id = safeSessionId(sessionId);
   const owners = loadOwners();
-  if (Object.prototype.hasOwnProperty.call(owners, id)) return;
-  if (sessionHasStoredData(id)) return; // pre-existing data: legacy-owned
+  // R2-P2-S16-M3: report whether the caller now holds the claim —
+  // import paths used to ignore a refused claim and write into a
+  // session recorded to another pairing.
+  if (Object.prototype.hasOwnProperty.call(owners, id)) return owners[id].owner === ownerKey;
+  if (sessionHasStoredData(id)) return false; // pre-existing data: legacy-owned
   owners[id] = { owner: ownerKey, createdAt: Date.now() };
   ownersDeletedBeforeHydrate.delete(id);
   // R3 MEMORY L4: keep the registry bounded. pruneSessionOwners saves
@@ -599,6 +633,7 @@ export function claimSession(sessionId: string, ownerKey: string): void {
   // runs only when nothing was pruned — one whole-file write per claim.
   // S07-M2: the just-claimed id is exempt from its own prune.
   if (pruneSessionOwners(undefined, id) === 0) saveOwners();
+  return true;
 }
 
 /** R2-P2-S19-L3: release a claim this caller made (github_import
@@ -659,8 +694,10 @@ export function filterOwnedSessionIds(
 ): string[] {
   const caller = ownerKeyForPairing(pairingId);
   const out: string[] = [];
+  // R2-P2-S16-M4: one chats-directory read for the whole list.
+  const chatStems = readChatStemSet();
   for (const id of sessionIds) {
-    const owner = getSessionOwner(id);
+    const owner = getSessionOwnerWithStems(id, chatStems);
     if (owner === null) {
       // Unclaimed: listed for the legacy caller only (first use claims
       // it — see ensureSessionAccess). An owner pairing reaches an

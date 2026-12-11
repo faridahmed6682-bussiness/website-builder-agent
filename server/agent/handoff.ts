@@ -31,8 +31,8 @@
 import crypto from 'crypto';
 import fs from 'fs/promises';
 import path from 'path';
-import { chatFileStem, chatWriteLockKey, listChats, loadChat, withMemoryWriteLock } from './memory.ts';
-import { claimSession, getSessionOwner, ownerMatches } from './sessionOwnership.ts';
+import { chatFileStem, chatWriteLockKey, listChats, loadChat, serialiseChatWithinBudget, withMemoryWriteLock } from './memory.ts';
+import { claimSession, getSessionOwner, isOwnerKey, ownerMatches } from './sessionOwnership.ts';
 import { isOwnerPairing } from './pairingRegistry.ts';
 import type { ChatMessage, StoredChat } from './memory.ts';
 
@@ -132,6 +132,10 @@ interface DurableMemoryClient {
   getStatus: () => Promise<DurableStatus>;
   listCloudConversations: () => Promise<CloudConversation[]>;
   getCloudMessages: (conversationId: string) => Promise<CloudMessage[]>;
+  // R2-P2-S16-L5: degraded-aware variants — a failed cloud read must
+  // not read as "empty cloud" on the import path.
+  listCloudConversationsDetailed: () => Promise<{ conversations: CloudConversation[]; degraded: boolean }>;
+  getCloudMessagesDetailed: (conversationId: string) => Promise<{ messages: CloudMessage[]; degraded: boolean }>;
   upsertCloudConversation: (conv: CloudConversation) => Promise<void>;
   upsertCloudMessage: (conversationId: string, msg: CloudMessage) => Promise<void>;
 }
@@ -188,6 +192,30 @@ async function loadDurableMemory(): Promise<DurableMemoryClient | null> {
       isFn(mod.getCloudMessages)
         ? ((await (mod.getCloudMessages as (id: string) => Promise<unknown>)(conversationId)) as CloudMessage[])
         : [],
+    listCloudConversationsDetailed: async () => {
+      if (isFn(mod.listCloudConversationsDetailed)) {
+        return (await (mod.listCloudConversationsDetailed as () => Promise<unknown>)()) as {
+          conversations: CloudConversation[];
+          degraded: boolean;
+        };
+      }
+      const conversations = isFn(mod.listCloudConversations)
+        ? ((await (mod.listCloudConversations as () => Promise<unknown>)()) as CloudConversation[])
+        : [];
+      return { conversations, degraded: false };
+    },
+    getCloudMessagesDetailed: async (conversationId: string) => {
+      if (isFn(mod.getCloudMessagesDetailed)) {
+        return (await (mod.getCloudMessagesDetailed as (id: string) => Promise<unknown>)(conversationId)) as {
+          messages: CloudMessage[];
+          degraded: boolean;
+        };
+      }
+      const messages = isFn(mod.getCloudMessages)
+        ? ((await (mod.getCloudMessages as (id: string) => Promise<unknown>)(conversationId)) as CloudMessage[])
+        : [];
+      return { messages, degraded: false };
+    },
     upsertCloudConversation: async (conv: CloudConversation) => {
       if (isFn(mod.upsertCloudConversation)) {
         await (mod.upsertCloudConversation as (c: CloudConversation) => Promise<void>)(conv);
@@ -231,15 +259,23 @@ function chatPath(sessionId: string): string {
   return path.join(CHATS_DIR, `${chatFileStem(sessionId)}.json`);
 }
 
+async function writeLocalChat(chat: StoredChat): Promise<void> {
+  // R2-P1-S16-M4: serialised on the same per-chat lock as saveChatTurn
+  // (see memory.ts) — an import landing while a turn's save is in
+  // flight used to lose one side's whole-file write.
+  return withMemoryWriteLock(chatWriteLockKey(chat.id), () => writeLocalChatLocked(chat));
+}
+
 /** Write assuming the caller already holds the per-chat lock
- * (R2-P2-S19-M6: continueInSite holds the lock across its whole
- * load-merge-write, so the write itself must not re-take it — the
- * lock is not re-entrant). Atomic tmp+rename (L6). */
+ * (R2-P2-S19-M6 / S16-M2: continueInSite holds the lock across its
+ * whole load-merge-write, so the write itself must not re-take it —
+ * the lock is not re-entrant). Atomic tmp+rename (S19-L6) of the
+ * capped shared serialiser's output (S16-M7). */
 async function writeLocalChatLocked(chat: StoredChat): Promise<void> {
   await fs.mkdir(CHATS_DIR, { recursive: true });
   const file = chatPath(chat.id);
   const tmp = `${file}.tmp-${String(process.pid)}-${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}`;
-  await fs.writeFile(tmp, JSON.stringify(chat, null, 2), 'utf-8');
+  await fs.writeFile(tmp, serialiseChatWithinBudget(chat).serialised, 'utf-8');
   await fs.rename(tmp, file);
   // MEM-L2 follow-up: the first hash-file write retires the pre-hash
   // legacy file (see memory.ts saveChatTurn) — best-effort, never throws.
@@ -450,7 +486,15 @@ export function mergeCloudMessagesIntoLocal(
   cloud.forEach((cm, i) => {
     merged.set(cm.id, cloudLocal[i]);
   });
-  for (const { msg, occurrence } of localOnly) merged.set(localMessageId(msg, occurrence), msg);
+  // R2-P2-S16-L5: content-twin dedupe (same as durableMemory) — a
+  // previously down-synced app message exists locally under a derived
+  // id, not the cloud app id; keeping both duplicates the turn on
+  // every re-import.
+  const cloudContent = new Set(cloudLocal.map((m) => `${m.role}\n${String(m.at)}\n${m.text}`));
+  for (const { msg, occurrence } of localOnly) {
+    if (cloudContent.has(`${msg.role}\n${String(msg.at)}\n${msg.text}`)) continue;
+    merged.set(localMessageId(msg, occurrence), msg);
+  }
   const sorted = [...merged.values()].sort((a, b) => a.at - b.at);
   const kept = sorted.slice(-500);
   const keptSet = new Set(kept);
@@ -496,7 +540,11 @@ export async function continueInSite(
   const client = await loadDurableMemory();
   if (!client) throw new HandoffError(503, 'Cloud memory is not configured.');
 
-  const cloudList = await client.listCloudConversations();
+  // R2-P2-S16-L5: degraded reads fail the import instead of writing
+  // an empty/phantom merge and reporting success.
+  const { conversations: cloudList, degraded: listDegraded } =
+    await client.listCloudConversationsDetailed();
+  if (listDegraded) throw new HandoffError(503, 'Cloud memory is unavailable — please try again.');
   const cloud = cloudList.find((c) => c && c.id === cleanCloudId);
   if (!cloud) throw new HandoffError(404, 'Cloud conversation not found.');
 
@@ -508,17 +556,14 @@ export async function continueInSite(
   // disk; the stored chat.id is the raw target too.
   const target = targetSessionId && targetSessionId.trim() ? targetSessionId.trim() : cleanCloudId;
   const sameId = target === cleanCloudId;
+  const caller = ownerKey || 'legacy';
 
   // Fetch cloud messages BEFORE the lock (network must not block turn
   // saves); the local read-merge-write below runs under the per-chat
-  // lock, so a turn saved in between is merged, not lost (M6).
-  let cloudMessages: CloudMessage[] = [];
-  let cloudMessagesError: unknown = null;
-  try {
-    cloudMessages = await client.getCloudMessages(cleanCloudId);
-  } catch (err: unknown) {
-    cloudMessagesError = err;
-  }
+  // lock, so a turn saved in between is merged, not lost (M6/M2).
+  const { messages: cloudMessages, degraded: msgsDegraded } =
+    await client.getCloudMessagesDetailed(cleanCloudId);
+  if (msgsDegraded) throw new HandoffError(503, 'Cloud memory is unavailable — please try again.');
 
   return withMemoryWriteLock(chatWriteLockKey(target), async () => {
     const existing = await loadChat(target);
@@ -528,7 +573,7 @@ export async function continueInSite(
       // legacy-owned target belongs to the owner, so an owner pairing
       // may import over it (R3 S01 C-1).
       const targetOwner = getSessionOwner(target);
-      if (targetOwner !== null && !ownerMatches(targetOwner, ownerKey || 'legacy')) {
+      if (targetOwner !== null && !ownerMatches(targetOwner, caller)) {
         throw new HandoffError(409, 'A local chat already uses that session id.');
       }
       if (sameId && existing.updatedAt >= cloud.updatedAtMs) {
@@ -543,7 +588,6 @@ export async function continueInSite(
       if (!sameId) {
         throw new HandoffError(409, 'A local chat already uses that session id.');
       }
-      if (cloudMessagesError) throw new HandoffError(503, 'Cloud messages could not be loaded.');
       // Same id and cloud is newer: merge (M82) — local-only turns survive.
       const merged = mergeCloudMessagesIntoLocal(existing.messages, cloudMessages);
       const mergedChat: StoredChat = {
@@ -553,9 +597,15 @@ export async function continueInSite(
         updatedAt: cloud.updatedAtMs,
         messages: merged.messages,
       };
-      // Claim for the caller when unclaimed (a legacy-owned chat stays
-      // legacy-owned, which owner pairings can still open).
-      claimSession(target, ownerKey || 'legacy');
+      // R2-P2-S16-M3: claim inside the lock and honour a refused
+      // claim (owner imports claim the shared 'legacy' pool; a
+      // legacy-owned chat stays legacy-owned, which owner pairings
+      // can still open).
+      claimSession(target, isOwnerKey(caller) ? 'legacy' : caller);
+      const mergedOwner = getSessionOwner(target);
+      if (mergedOwner === null || !ownerMatches(mergedOwner, caller)) {
+        throw new HandoffError(409, 'A local chat already uses that session id.');
+      }
       await writeLocalChatLocked(mergedChat);
       return {
         sessionId: mergedChat.id,
@@ -577,7 +627,16 @@ export async function continueInSite(
       }
     }
 
-    if (cloudMessagesError) throw new HandoffError(503, 'Cloud messages could not be loaded.');
+    // R2-P2-S16-M3: claim inside the lock after the successful fetch
+    // and honour a refused claim — a target recorded to another
+    // pairing (claimed but still empty, so no chat file existed at
+    // first check) must never receive the owner's conversation.
+    // Owner imports claim the shared 'legacy' pool.
+    claimSession(target, isOwnerKey(caller) ? 'legacy' : caller);
+    const targetOwner = getSessionOwner(target);
+    if (targetOwner === null || !ownerMatches(targetOwner, caller)) {
+      throw new HandoffError(409, 'A local chat already uses that session id.');
+    }
     const sorted = [...cloudMessages].sort((a, b) => a.createdAtMs - b.createdAtMs);
     const kept = sorted.slice(-500);
     const chat: StoredChat = {
@@ -587,7 +646,6 @@ export async function continueInSite(
       updatedAt: cloud.updatedAtMs,
       messages: kept.map(cloudToLocalMessage),
     };
-    claimSession(target, ownerKey || 'legacy');
     await writeLocalChatLocked(chat);
     return {
       sessionId: chat.id,
@@ -640,7 +698,9 @@ export async function syncSiteTurnToCloud(sessionId: string, ownerKey?: string):
     // Conversation: skip when the cloud row is newer (updatedAtMs wins).
     let isScheduled = false;
     let conversationUpserted = false;
-    const cloudList = await client.listCloudConversations();
+    const { conversations: cloudList, degraded: listDegraded } =
+      await client.listCloudConversationsDetailed();
+    if (listDegraded) return { ...empty, error: 'Cloud memory is unavailable — please try again.' };
     const cloudExisting = cloudList.find((c) => c.id === chat.id);
     if (cloudExisting) {
       isScheduled = cloudExisting.isScheduled;
@@ -669,7 +729,9 @@ export async function syncSiteTurnToCloud(sessionId: string, ownerKey?: string):
     }
 
     // Messages: upsert only ids the cloud does not have yet.
-    const cloudMessages = await client.getCloudMessages(chat.id);
+    const { messages: cloudMessages, degraded: msgsDegraded } =
+      await client.getCloudMessagesDetailed(chat.id);
+    if (msgsDegraded) return { ...empty, error: 'Cloud memory is unavailable — please try again.' };
     const cloudIds = new Set(cloudMessages.map((m) => m.id));
     let messagesUpserted = 0;
     let messagesSkipped = 0;

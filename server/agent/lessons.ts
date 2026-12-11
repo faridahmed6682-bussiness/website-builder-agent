@@ -10,7 +10,7 @@
 // the save_lesson tool. The file is plain text — the user can read and edit it.
 import fs from 'fs/promises';
 import path from 'path';
-import { ownerKeyForPairing } from './sessionOwnership.ts';
+import { ownerKeyForPairing, pairingFileStem } from './sessionOwnership.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 export const LESSONS_FILE = path.join(DATA_DIR, 'lessons.md');
@@ -26,8 +26,7 @@ export const LESSONS_FILE = path.join(DATA_DIR, 'lessons.md');
 export function lessonsFileFor(ownerKey?: string): string {
   const owner = ownerKeyForPairing(ownerKey ?? null);
   if (!owner || owner === 'legacy') return LESSONS_FILE;
-  const safe = owner.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64) || 'other';
-  return path.join(DATA_DIR, `lessons-${safe}.md`);
+  return path.join(DATA_DIR, `lessons-${pairingFileStem(owner)}.md`);
 }
 
 const DEFAULT_LESSONS_OTHER = `# Lessons — mistakes this agent has made and fixed (plain text, editable).

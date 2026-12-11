@@ -20,7 +20,7 @@
 import fs from 'fs/promises';
 import path from 'path';
 import crypto from 'node:crypto';
-import { claimSession, filterOwnedSessionIds, ownerKeyForPairing } from './sessionOwnership.ts';
+import { claimSession, filterOwnedSessionIds, isOwnerKey, ownerKeyForPairing, pairingFileStem } from './sessionOwnership.ts';
 import { isArchiveExcludedBasename, isSecretBasename } from './secretDenyList.ts';
 import { StreamingZipWriter, ZIP_ENTRY_MAX_BYTES, ZIP_MAX_ENTRIES } from './streamZip.ts';
 
@@ -143,9 +143,19 @@ async function storeChatImage(sessionId: string, image: string): Promise<string 
  * memory. The owner's personal seed below is NEVER copied into a
  * second pairing's file. */
 export function memoryFileFor(ownerKey: string): string {
-  if (!ownerKey || ownerKey === 'legacy') return MEMORY_FILE;
-  const safe = ownerKey.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64) || 'other';
-  return path.join(DATA_DIR, `memory-${safe}.md`);
+  // R2-P2-S16-L8: an owner pairing is the same human as the legacy
+  // owner — it shares data/memory.md (the shared owner pool, like
+  // facts/sessions/per-chat records), never a split memory file.
+  if (!ownerKey || isOwnerKey(ownerKey)) return MEMORY_FILE;
+  return path.join(DATA_DIR, `memory-${pairingFileStem(ownerKey)}.md`);
+}
+
+/** Pre-L8 per-pairing file for an owner pairing (memory-<pairing>.md).
+ * Read as a merge fallback so facts saved there before the owner pool
+ * was unified are not orphaned; the next append migrates them into
+ * data/memory.md through readUserMemory's merged view. */
+function ownerPairingLegacyMemoryFile(ownerKey: string): string {
+  return path.join(DATA_DIR, `memory-${pairingFileStem(ownerKey)}.md`);
 }
 
 const DEFAULT_MEMORY_OTHER = `# User memory — durable facts about this user (plain text, editable).
@@ -246,7 +256,7 @@ export function trimUserMemoryToBudget(content: string, maxBytes: number = USER_
 export async function readUserMemory(ownerKey?: string): Promise<string> {
   const owner = ownerKeyForPairing(ownerKey ?? null);
   const file = memoryFileFor(owner);
-  const seed = owner === 'legacy' ? DEFAULT_MEMORY : DEFAULT_MEMORY_OTHER;
+  const seed = isOwnerKey(owner) ? DEFAULT_MEMORY : DEFAULT_MEMORY_OTHER;
   let base: string;
   try {
     base = await fs.readFile(file, 'utf-8');
@@ -254,6 +264,20 @@ export async function readUserMemory(ownerKey?: string): Promise<string> {
     await ensureDataDir();
     await fs.writeFile(file, seed, 'utf-8').catch(() => {});
     base = seed;
+  }
+  // R2-P2-S16-L8 fallback: merge fact lines from an owner pairing's
+  // pre-unification memory-<pairing>.md (see above) so they stay
+  // visible and migrate on the next append.
+  if (owner !== 'legacy' && isOwnerKey(owner)) {
+    try {
+      const orphan = await fs.readFile(ownerPairingLegacyMemoryFile(owner), 'utf-8');
+      const have = factLineSet(base);
+      const extra = [...factLineSet(orphan)].filter((t) => !have.has(t));
+      if (extra.length > 0) {
+        if (!base.endsWith('\n')) base += '\n';
+        base = trimUserMemoryToBudget(base + extra.map((t) => `- ${t}\n`).join(''));
+      }
+    } catch { /* no pre-unification file — nothing to merge */ }
   }
   // Durable-memory read-through (chat-agent SITE phase): when cloud is
   // enabled, facts stored in Firestore are merged into the returned text
@@ -263,7 +287,10 @@ export async function readUserMemory(ownerKey?: string): Promise<string> {
   try {
     const dm = await import('./durableMemory.ts');
     if (dm.isCloudEnabled()) {
-      const facts = await dm.listFacts(owner);
+      // R2-P2-S16-M6: bounded newest-first fetch — the merge keeps at
+      // most READ_USER_MEMORY_MAX_CLOUD_FACTS, so downloading the
+      // whole fact pool on every turn was pure amplification.
+      const facts = await dm.listFactsRecent(owner, READ_USER_MEMORY_MAX_CLOUD_FACTS);
       // L94: dedupe against the parsed EXACT fact lines, not a substring
       // test — a cloud fact that merely contains (or is contained in)
       // existing text must still be merged, not silently dropped.
@@ -272,16 +299,17 @@ export async function readUserMemory(ownerKey?: string): Promise<string> {
         .map((f) => (f.text || '').trim())
         .filter((t) => t && !have.has(t));
       // R2-P1-S16-M2: cap the merge — newest facts first, within the
-      // byte budget (listFacts is oldest-first, so walk from the end).
-      const newest = extra.slice(-READ_USER_MEMORY_MAX_CLOUD_FACTS);
+      // byte budget (listFactsRecent is newest-first).
+      const newest = extra.slice(0, READ_USER_MEMORY_MAX_CLOUD_FACTS);
       let bytes = 0;
       const capped: string[] = [];
-      for (let i = newest.length - 1; i >= 0; i--) {
-        const lineBytes = Buffer.byteLength(`- ${newest[i]}\n`, 'utf-8');
+      for (const fact of newest) {
+        const lineBytes = Buffer.byteLength(`- ${fact}\n`, 'utf-8');
         if (bytes + lineBytes > READ_USER_MEMORY_MAX_CLOUD_FACT_BYTES && capped.length > 0) break;
         bytes += lineBytes;
-        capped.unshift(newest[i]);
+        capped.push(fact);
       }
+      capped.reverse(); // oldest-first in the merged text, as before
       if (capped.length > 0) {
         if (!base.endsWith('\n')) base += '\n';
         base += capped.map((t) => `- ${t}\n`).join('');
@@ -311,9 +339,12 @@ export async function appendUserMemory(line: string, ownerKey?: string): Promise
   if (!clean) return;
   const owner = ownerKeyForPairing(ownerKey ?? null);
   const file = memoryFileFor(owner);
-  // F5: serialised per owner (see withMemoryWriteLock) — a concurrent
-  // turn's append must not overwrite this fact, or vice versa.
-  return withMemoryWriteLock(`memory:${owner}`, async () => {
+  // F5: serialised per owner file (see withMemoryWriteLock) — a
+  // concurrent turn's append must not overwrite this fact, or vice
+  // versa. R2-P2-S16-L8: owner pairings share the legacy file, so
+  // they must share its lock key too.
+  const lockOwner = isOwnerKey(owner) ? 'legacy' : owner;
+  return withMemoryWriteLock(`memory:${lockOwner}`, async () => {
     const current = await readUserMemory(owner);
     // L94: exact-line dedupe (see factLineSet) — a fact that is a
     // substring of an existing line is still a new fact.
@@ -337,7 +368,8 @@ export async function appendUserMemory(line: string, ownerKey?: string): Promise
           text: clean,
           createdAtMs: now,
           updatedAtMs: now,
-          pairing: owner,
+          // L8: stamp the shared owner pool, not the pairing id.
+          pairing: lockOwner,
         });
       }
     } catch { /* cloud unavailable — local save stands */ }
@@ -346,9 +378,11 @@ export async function appendUserMemory(line: string, ownerKey?: string): Promise
 
 export async function setUserMemory(content: string, ownerKey?: string): Promise<void> {
   const owner = ownerKeyForPairing(ownerKey ?? null);
-  // F5: same per-owner lock as appendUserMemory — a set racing an
-  // append to the same file would otherwise lose one of the writes.
-  return withMemoryWriteLock(`memory:${owner}`, async () => {
+  // F5: same per-owner-file lock as appendUserMemory — a set racing
+  // an append to the same file would otherwise lose one of the
+  // writes (L8: owner pairings share the legacy lock key).
+  const lockOwner = isOwnerKey(owner) ? 'legacy' : owner;
+  return withMemoryWriteLock(`memory:${lockOwner}`, async () => {
     await ensureDataDir();
     // R4 F-02: a whole-file set is trimmed to the budget (newest kept) —
     // the POST /api/memory route additionally rejects payloads over the
@@ -360,6 +394,7 @@ export async function setUserMemory(content: string, ownerKey?: string): Promise
     // locally, reporting success, and letting the next read resurrect
     // the "deleted" fact from the cloud.
     let cloudDegraded = false;
+    let cloudDeleteFailed = false;
     try {
       const dm = await import('./durableMemory.ts');
       if (dm.isCloudEnabled()) {
@@ -380,14 +415,23 @@ export async function setUserMemory(content: string, ownerKey?: string): Promise
           await fs.writeFile(memoryFileFor(owner), trimmed, 'utf-8');
           for (const fact of cloudFacts) {
             const text = (fact.text || '').trim();
-            if (text && !keep.has(text)) await dm.deleteFact(fact.id);
+            // R2-P2-S16-M5: a failed cloud delete must not report
+            // success — the fact would resurrect on the next read.
+            // Attempt every delete, then fail the edit so the user
+            // can retry (the retry re-reads and re-deletes).
+            if (text && !keep.has(text) && !(await dm.deleteFact(fact.id))) {
+              cloudDeleteFailed = true;
+            }
           }
-          return;
+          if (!cloudDeleteFailed) return;
         }
       }
     } catch { /* cloud unavailable — local save stands */ }
     if (cloudDegraded) {
       throw new Error('Cloud memory is unavailable — the edit was not saved, so a deleted fact cannot be silently restored from the cloud on the next read.');
+    }
+    if (cloudDeleteFailed) {
+      throw new Error('A deleted fact could not be removed from cloud memory — please save the edit again so it is not silently restored on the next read.');
     }
     await fs.writeFile(memoryFileFor(owner), trimmed, 'utf-8');
   });
@@ -514,16 +558,16 @@ async function loadChatByStoredId(sessionId: string): Promise<StoredChat | null>
     return null;
   }
   let best: StoredChat | null = null;
-  let bestHash = false;
+  let bestRank = -1;
   for (const f of files) {
     if (!f.endsWith('.json') || f.endsWith('.memory.json')) continue;
     try {
       const chat = JSON.parse(await fs.readFile(path.join(CHATS_DIR, f), 'utf-8')) as StoredChat;
       if (typeof chat.id !== 'string' || chat.id !== wanted || !Array.isArray(chat.messages)) continue;
-      const isHashFile = /-[0-9a-f]{12}\.json$/.test(f);
-      if (!best || (isHashFile && !bestHash)) {
+      const rank = f === `${chatFileStem(chat.id)}.json` ? 2 : /-[0-9a-f]{12}\.json$/.test(f) ? 1 : 0;
+      if (!best || rank > bestRank) {
         best = chat;
-        bestHash = isHashFile;
+        bestRank = rank;
       }
     } catch {
       /* skip corrupt / non-chat files */
@@ -637,6 +681,26 @@ function trimChatToBudget(chat: StoredChat): { serialised: string; dropped: Chat
   return { serialised, dropped };
 }
 
+export const CHAT_MAX_TITLE_CHARS = 200;
+
+/** R2-P2-S16-M7: the one capped chat serialiser every writer uses —
+ * saveChatTurn already truncated per-message text and trimmed to the
+ * file budget, but the cloud-import writers (durableMemory.syncDown,
+ * handoff.continueInSite) pretty-printed cloud rows verbatim, so one
+ * foreign conversation with multi-MB message text/title created a
+ * multi-MB local file re-parsed on every load/list/backup. Caps:
+ * title, per-message text, 500 messages, summary, whole-file bytes.
+ * Mutates `chat` to the capped shape and returns the serialised text
+ * plus any messages dropped by the byte budget. */
+export function serialiseChatWithinBudget(chat: StoredChat): { serialised: string; dropped: ChatMessage[] } {
+  chat.title = (chat.title || 'Untitled chat').slice(0, CHAT_MAX_TITLE_CHARS);
+  if (typeof chat.summary === 'string') chat.summary = chat.summary.slice(0, CHAT_MAX_SUMMARY_CHARS);
+  chat.messages = (Array.isArray(chat.messages) ? chat.messages : [])
+    .slice(-500)
+    .map((m) => ({ ...m, text: truncateStoredText(typeof m.text === 'string' ? m.text : '') }));
+  return trimChatToBudget(chat);
+}
+
 /** Persist a refreshed rolling summary (Step 3). `upTo` counts the stored
  * messages, from the start, that the summary covers. saveChatTurn spreads
  * the existing chat object, so the summary survives later turns.
@@ -680,7 +744,7 @@ export async function listChats(ownerKey?: string): Promise<Array<{ id: string; 
     // recompute the stem from the stored id (the filename hashes the
     // RAW id, the stored id is the sanitised form), so a hash-suffixed
     // filename wins, and on a tie the newer updatedAt wins.
-    const byId = new Map<string, { file: string; hash: boolean; chat: StoredChat }>();
+    const byId = new Map<string, { file: string; rank: number; chat: StoredChat }>();
     for (const f of files) {
       if (!f.endsWith('.json')) continue;
       // F1 (Critical): per-chat memory files (<stem>.memory.json) live
@@ -696,13 +760,17 @@ export async function listChats(ownerKey?: string): Promise<Array<{ id: string; 
         if (typeof chat.id !== 'string' || !chat.id) continue;
         if (!Array.isArray(chat.messages)) continue;
         const prev = byId.get(chat.id);
-        const isHashFile = /-[0-9a-f]{12}\.json$/.test(f);
+        // R2-P2-S16-L10: prefer the exact hash stem for the stored
+        // id, then any hash-shaped name, then the legacy name — a
+        // legacy id ending in -<12hex> must not outrank the real
+        // hash file merely by its shape.
+        const rank = f === `${chatFileStem(chat.id)}.json` ? 2 : /-[0-9a-f]{12}\.json$/.test(f) ? 1 : 0;
         if (
           !prev ||
-          (isHashFile && !prev.hash) ||
-          (isHashFile === prev.hash && chat.updatedAt > prev.chat.updatedAt)
+          rank > prev.rank ||
+          (rank === prev.rank && chat.updatedAt > prev.chat.updatedAt)
         ) {
-          byId.set(chat.id, { file: f, hash: isHashFile, chat });
+          byId.set(chat.id, { file: f, rank, chat });
         }
       } catch { /* skip corrupt files */ }
     }
@@ -856,16 +924,67 @@ export async function cloneProject(sourceId: string, ownerKey?: string): Promise
   const now = Date.now();
   const title = srcChat ? `Copy of ${srcChat.title || safe}` : `Copy of ${safe}`;
   if (srcChat) {
+    // R2-P2-S16-L9: cloned messages get their OWN copies of attached
+    // chat images — sharing the source's refs meant pruning/deleting
+    // the source images broke the clone.
+    const messages: ChatMessage[] = [];
+    for (const m of srcChat.messages) {
+      let image = m.image;
+      if (image && image.startsWith('chat-images/')) {
+        const name = image.slice('chat-images/'.length);
+        if (name && !name.includes('/') && !name.includes('\\') && !name.includes('..')) {
+          const ext = path.extname(name).slice(0, 10);
+          const copyName = `${safeSessionId(newId)}-${String(now)}-${Math.random().toString(36).slice(2, 8)}${ext}`;
+          try {
+            await fs.mkdir(CHAT_IMAGES_DIR, { recursive: true });
+            await fs.copyFile(path.join(CHAT_IMAGES_DIR, name), path.join(CHAT_IMAGES_DIR, copyName));
+            image = `chat-images/${copyName}`;
+          } catch { /* source image gone — keep the original ref */ }
+        }
+      }
+      messages.push(image === m.image ? m : { ...m, image });
+    }
     const clone: StoredChat = {
       ...srcChat,
       id: newId,
       title,
       createdAt: now,
       updatedAt: now,
+      messages,
     };
     await fs.mkdir(CHATS_DIR, { recursive: true });
-    await fs.writeFile(chatPath(newId), JSON.stringify(clone), 'utf-8');
+    await fs.writeFile(chatPath(newId), serialiseChatWithinBudget(clone).serialised, 'utf-8');
+    // R2-P2-S16-L9: copy the per-chat memory too, re-stamped to the
+    // clone id (and the clone's owner pool) — the clone used to open
+    // with no summary/decisions/work memory at all.
+    try {
+      const candidates = [
+        path.join(CHATS_DIR, `${chatFileStem(safe)}.memory.json`),
+        ...(safe === safeSessionId(safe) ? [path.join(CHATS_DIR, `${safe}.memory.json`)] : []),
+      ];
+      for (const candidate of candidates) {
+        try {
+          const rec = JSON.parse(await fs.readFile(candidate, 'utf-8')) as Record<string, unknown>;
+          rec.conversationId = newId;
+          rec.pairing = ownerKey === undefined || isOwnerKey(ownerKey) ? 'legacy' : ownerKey;
+          rec.updatedAtMs = now;
+          await fs.writeFile(
+            path.join(CHATS_DIR, `${chatFileStem(newId)}.memory.json`),
+            JSON.stringify(rec, null, 2),
+            'utf-8',
+          );
+          break;
+        } catch { /* try the legacy filename next */ }
+      }
+    } catch { /* per-chat memory copy is best-effort */ }
   }
+  // R2-P2-S16-L9: version checkpoints clone with the project.
+  try {
+    const srcVersions = path.join(VERSIONS_DIR, safe);
+    if ((await fs.stat(srcVersions)).isDirectory()) {
+      await copyDirRecursive(srcVersions, path.join(VERSIONS_DIR, newId));
+    }
+  } catch { /* no checkpoints for this session */ }
   return { sessionId: newId, title, url: hasDir ? `/projects/${newId}/index.html` : null, files };
 }
 
@@ -1028,51 +1147,73 @@ export async function streamBackup(out: NodeJS.WritableStream, ownerKey?: string
   } catch {
     skipped.push('memory.md (over the 5 MB per-file limit — left out of this backup)');
   }
+  // R2-P2-S16-L9: collect the owned session ids + referenced chat
+  // images while zipping chats, so versions/project dirs/images for
+  // chat-only sessions (no index.html project) ride along too — the
+  // old backup only added versions inside the listProjects loop and
+  // never added data/chat-images/ at all.
+  const backupSessionIds = new Set<string>();
+  const backupImageNames = new Set<string>();
   try {
     const chats = await fs.readdir(CHATS_DIR);
     // MEM-L2: the owned set is built from the STORED chat.id inside each
     // file, not the filename stem — filenames now carry a hash suffix
     // (chatFileStem), so a stem is no longer the session id and the
     // ownership lookup would miss every chat.
-    let ownedFiles: Set<string> | null = null;
-    if (ownerKey !== undefined) {
-      ownedFiles = new Set<string>();
-      for (const f of chats) {
-        if (!f.endsWith('.json')) continue;
-        try {
-          const chat = JSON.parse(await fs.readFile(path.join(CHATS_DIR, f), 'utf-8')) as StoredChat & { conversationId?: unknown };
-          // R2-P1-S16-L1: a .memory.json record carries conversationId,
-          // not id — reading id alone left every per-chat memory file
-          // out of a non-legacy owner pairing's backup.
-          const id =
-            typeof chat.id === 'string' && chat.id
-              ? chat.id
-              : typeof chat.conversationId === 'string'
-                ? chat.conversationId
-                : '';
-          if (filterOwnedSessionIds([id], ownerKey === 'legacy' ? null : ownerKey).length > 0) ownedFiles.add(f);
-        } catch { /* corrupt file — leave it out of an owner-filtered backup */ }
+    interface ChatFileInfo { id: string; rank: number; images: string[] }
+    const infos = new Map<string, ChatFileInfo>();
+    for (const f of chats) {
+      if (!f.endsWith('.json')) continue;
+      try {
+        const chat = JSON.parse(await fs.readFile(path.join(CHATS_DIR, f), 'utf-8')) as StoredChat & { conversationId?: unknown };
+        // R2-P1-S16-L1: a .memory.json record carries conversationId,
+        // not id — reading id alone left every per-chat memory file
+        // out of a non-legacy owner pairing's backup.
+        const id =
+          typeof chat.id === 'string' && chat.id
+            ? chat.id
+            : typeof chat.conversationId === 'string'
+              ? chat.conversationId
+              : '';
+        const images: string[] = [];
+        if (Array.isArray(chat.messages)) {
+          for (const m of chat.messages) {
+            if (m && typeof m.image === 'string' && m.image.startsWith('chat-images/')) {
+              const name = m.image.slice('chat-images/'.length);
+              if (name && !name.includes('/') && !name.includes('\\') && !name.includes('..')) images.push(name);
+            }
+          }
+        }
+        // R2-P2-S16-L10: exact hash stem > hash-shaped > legacy.
+        const exact = id && (f === `${chatFileStem(id)}.json` || f === `${chatFileStem(id)}.memory.json`);
+        const rank = exact ? 2 : /-[0-9a-f]{12}(\.memory)?\.json$/.test(f) ? 1 : 0;
+        infos.set(f, { id, rank, images });
+      } catch { /* corrupt file — leave it out of an owner-filtered backup */ }
+    }
+    const ownedFiles: Set<string> | null = ownerKey === undefined ? null : new Set<string>();
+    if (ownedFiles) {
+      for (const [f, info] of infos) {
+        if (info.id && filterOwnedSessionIds([info.id], ownerKey === 'legacy' ? null : ownerKey).length > 0) {
+          ownedFiles.add(f);
+        }
       }
     }
     // MEM-L2 follow-up: a legacy file can still sit beside its
-    // hash-suffixed twin — zip only the preferred copy per stored id
-    // (the hash file when both exist), so a backup never carries the
-    // same chat twice. A file whose stored id cannot be read keeps its
-    // own key and is never deduped away.
+    // hash-suffixed twin — zip only the preferred copy per stored id,
+    // so a backup never carries the same chat twice. A file whose
+    // stored id cannot be read keeps its own key.
     const preferredFiles = new Set<string>();
     {
-      const byKey = new Map<string, { file: string; hash: boolean }>();
+      const byKey = new Map<string, { file: string; rank: number }>();
       for (const f of chats) {
         if (!f.endsWith('.json')) continue;
-        let key = `file:${f}`;
-        try {
-          const rec = JSON.parse(await fs.readFile(path.join(CHATS_DIR, f), 'utf-8')) as { id?: unknown; conversationId?: unknown };
-          if (typeof rec.id === 'string' && rec.id) key = `chat:${rec.id}`;
-          else if (typeof rec.conversationId === 'string' && rec.conversationId) key = `mem:${rec.conversationId}`;
-        } catch { /* unparseable — keep the file under its own key */ }
-        const isHashFile = /-[0-9a-f]{12}(\.memory)?\.json$/.test(f);
+        const info = infos.get(f);
+        const key = info?.id
+          ? `${f.endsWith('.memory.json') ? 'mem' : 'chat'}:${info.id}`
+          : `file:${f}`;
+        const rank = info?.rank ?? 0;
         const prev = byKey.get(key);
-        if (!prev || (isHashFile && !prev.hash)) byKey.set(key, { file: f, hash: isHashFile });
+        if (!prev || rank > prev.rank) byKey.set(key, { file: f, rank });
       }
       for (const { file } of byKey.values()) preferredFiles.add(file);
     }
@@ -1082,13 +1223,35 @@ export async function streamBackup(out: NodeJS.WritableStream, ownerKey?: string
       if (ownedFiles && !ownedFiles.has(f)) continue;
       const res = await zip.addFile(`chats/${f}`, path.join(CHATS_DIR, f));
       if (res !== 'added') skipped.push(`chats/${f}`);
+      const info = infos.get(f);
+      if (info?.id) backupSessionIds.add(info.id);
+      for (const name of info?.images ?? []) backupImageNames.add(name);
     }
   } catch { /* no chats yet */ }
+  // Chat images referenced by the backed-up chats (L9).
+  for (const name of backupImageNames) {
+    const res = await zip.addFile(`chat-images/${name}`, path.join(CHAT_IMAGES_DIR, name));
+    if (res === 'skipped-too-large' || res === 'skipped-too-many' || res === 'skipped-archive-full') skipped.push(`chat-images/${name}`);
+  }
   const projects = await listProjects(ownerKey);
+  const projectIds = new Set(projects.map((p) => p.sessionId));
   for (const p of projects) {
+    backupSessionIds.add(p.sessionId);
     await addProjectDirToZip(zip, path.join(PROJECTS_DIR, p.sessionId), `projects/${p.sessionId}`, skipped);
-    // MEM-M2: checkpoints for the same owned sessions ride along.
-    await addVersionsDirToZip(zip, p.sessionId, skipped);
+  }
+  // L9: project dirs for known sessions that listProjects skipped
+  // (no index.html yet), plus version checkpoints for EVERY backed-up
+  // session — including chat-only sessions with no project at all.
+  for (const sessionId of backupSessionIds) {
+    if (!projectIds.has(sessionId)) {
+      const dir = path.join(PROJECTS_DIR, safeSessionId(sessionId));
+      try {
+        if ((await fs.stat(dir)).isDirectory()) {
+          await addProjectDirToZip(zip, dir, `projects/${safeSessionId(sessionId)}`, skipped);
+        }
+      } catch { /* no project dir for this session */ }
+    }
+    await addVersionsDirToZip(zip, safeSessionId(sessionId), skipped);
   }
   if (skipped.length > 0) {
     // L1: the skipped-list entry itself is an addBuffer — guard it

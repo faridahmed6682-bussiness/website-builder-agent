@@ -508,8 +508,9 @@ async function main(): Promise<void> {
   // --- R1 H3: syncUp stamps pairing: owner, never re-pushes visible
   // facts, and migrates pairing-stamped owner facts to legacy.
   await checkAsync('R1 H3: syncUp stamps pairing: owner, skips visible facts, migrates to legacy', async () => {
+    // R2-P2-S16-L8: an owner pairing shares the legacy memory file.
     fs.writeFileSync(
-      path.join(tmp, 'data', 'memory-pairing-owner.md'),
+      path.join(tmp, 'data', 'memory.md'),
       '- Second browser new fact.\n',
       'utf-8',
     );
