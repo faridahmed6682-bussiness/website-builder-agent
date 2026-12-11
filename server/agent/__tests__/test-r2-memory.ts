@@ -370,6 +370,10 @@ await check('F9 500 voice turns keep at most the last 200 transcript lines', () 
 const { setCachedToolResult, getCachedToolResult, DIRECT_CACHE_MAX_ENTRY_BYTES } = await import('../directTools.ts');
 
 await check('F12 oversized tool result is not cached, small one is', async () => {
+  // R2-P3-S20-L4: view_file entries need a real file fingerprint —
+  // a result for a nonexistent file is never cached at all.
+  await fs.writeFile(path.join(process.cwd(), 'big.txt'), 'big');
+  await fs.writeFile(path.join(process.cwd(), 'small.txt'), 'small result');
   const bigArgs = { path: 'big.txt' };
   await setCachedToolResult('view_file', bigArgs, 'x'.repeat(DIRECT_CACHE_MAX_ENTRY_BYTES + 1000));
   const bigHit = await getCachedToolResult('view_file', bigArgs);
