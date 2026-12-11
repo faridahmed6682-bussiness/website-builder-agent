@@ -201,7 +201,11 @@ for (const mode of ['error400body-then-ok', 'errortype-then-ok'] as FetchMode[])
     const thrown = await route([MODEL, MODEL2]);
     fetchMode = 'ok';
     assert.strictEqual(thrown, null, `the turn must fail over and succeed, got: ${thrown instanceof Error ? thrown.message : String(thrown)}`);
-    assert.deepStrictEqual(fetchCalls, [MODEL, MODEL2],
+    // The chain may reorder by health stats between the two modes
+    // (s04), so pin the L2 invariant: exactly two sends, on two
+    // DIFFERENT models — never a second key of the same model.
+    assert.strictEqual(fetchCalls.length, 2, `expected exactly 2 sends, got ${JSON.stringify(fetchCalls)}`);
+    assert.deepStrictEqual([...fetchCalls].sort(), [MODEL, MODEL2].sort(),
       'the error body must break to the NEXT MODEL (pre-fix: next key of the same model, parking each)');
     const keysAfter = await routerKeys.listRouterKeys('gemini', { unfiltered: true });
     const now = Date.now();
