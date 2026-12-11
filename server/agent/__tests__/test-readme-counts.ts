@@ -171,6 +171,25 @@ check('README §9 Part A known limit is not stale (R2-P2-S30-L2)', () => {
   assert.ok(readme.includes('live proof'), 'README §9 must keep the honest pending live-proof note');
 });
 
+check('FIREBASE_CONFIG_ENCRYPTION_KEY_PREVIOUS declared on every deploy surface (R2-P3-S30-L2)', () => {
+  // The rotation escape hatch (decrypt under the old env key, re-encrypt
+  // on read) is useless if no deploy surface mentions it: an operator
+  // rotating FIREBASE_CONFIG_ENCRYPTION_KEY per the docs would orphan
+  // the stored Firebase config.
+  const v = 'FIREBASE_CONFIG_ENCRYPTION_KEY_PREVIOUS';
+  assert.ok(renderYaml.includes(`- key: ${v}`), `render.yaml must declare ${v} (sync: false)`);
+  assert.ok(envExample.includes(`${v}=`), `.env.example must declare ${v}`);
+  assert.ok(readme.includes(`\`${v}\``), `README \u00a72 must document ${v}`);
+  assert.ok(readme.includes('rotation-only'), 'README must flag the previous key as rotation-only');
+});
+
+check('README \u00a716 suite description names verify-templates-step11 (R2-P3-S30-L4)', () => {
+  // npm test runs scripts/verify-templates-step11.ts explicitly (it is
+  // not a *-proof.mts), so \u00a716 must list it or readers undercount the
+  // suite gates by one.
+  assert.ok(readme.includes('scripts/verify-templates-step11.ts'), 'README \u00a716 must name scripts/verify-templates-step11.ts as part of npm test');
+});
+
 if (failures.length > 0) {
   console.error(`readme-counts: ${String(failures.length)}/${String(checks)} checks failed:`);
   for (const f of failures) console.error(`  - ${f}`);

@@ -84,6 +84,7 @@ never ask for them in chat.
 | `BROWSER_WORKER_URL` / `BROWSER_WORKER_KEY` / `BROWSER_WORKER_URL2` | no | The user's existing browser worker (Nexus) for `browse_task` / `browse_job` / `browse_vision` / `build_site`. |
 | `GOOGLE_OAUTH_CLIENT_ID` / `GOOGLE_OAUTH_CLIENT_SECRET` / `GOOGLE_OAUTH_REFRESH_TOKEN` | no | Google APIs (Gmail/Calendar/Drive/Docs tools). |
 | `FIREBASE_CONFIG_ENCRYPTION_KEY` | no | 64 hex chars (or base64 32 bytes) for the encrypted Firebase config store. When unset, a machine-local key is generated once in `data/` (0600). |
+| `FIREBASE_CONFIG_ENCRYPTION_KEY_PREVIOUS` | no | **rotation-only**: when rotating `FIREBASE_CONFIG_ENCRYPTION_KEY`, set this to the old value (same 64-hex/base64 format) so a config encrypted under it stays readable; it is re-encrypted under the new key on first read, after which this can be removed. |
 | `FIREBASE_TOKEN` | no | One-time `npx firebase-tools login:ci` output; only for Deploy to Firebase Hosting. |
 | `APP_URL` | no | Public service URL (used for the GitHub OAuth callback URL). |
 | `SERVER_AUTH_TOKEN` | **yes (durability)** | Durable pairing/auth token. Without it the token regenerates on redeploy (browsers must re-pair) and the GitHub-token / key-pool encryption keys derived from it change, orphaning stored data. Set once in Render env vars; do not rotate casually. |
@@ -595,7 +596,8 @@ The model itself is stateless — memory comes from the system:
 > This section is a dated snapshot — `npm test` (the full suite, every
 > `server/agent/__tests__/test-*.ts` and `src/lib/__tests__/test-*.ts`
 > file plus the `scripts/*-proof.mts`
-> proofs) is the living verification record. Bullets without a marker
+> proofs and `scripts/verify-templates-step11.ts`) is the living
+> verification record. Bullets without a marker
 > were true on 2026-12-02; bullets marked **[re-checked 2026-12-10]**
 > were re-verified on 2026-12-10. `server/agent/__tests__/test-readme-counts.ts` fails if
 > the skill/tool counts in this README drift from the live registry.
