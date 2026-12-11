@@ -373,6 +373,9 @@ async function persistKeyListAndSync(
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ keys }),
+      // R2-P3-S26-M1: a hung sync POST wedged the modal's serial
+      // mutation queue forever (every control disabled, no cancel).
+      signal: AbortSignal.timeout(30_000),
     });
     const ct = res.headers.get('content-type') || '';
     const data: unknown = ct.includes('application/json') ? await res.json().catch(() => null) : null;
@@ -390,6 +393,7 @@ async function persistKeyListAndSync(
     const rejected: SyncRejectedItem[] = rawRej
       .filter((r): r is Record<string, unknown> => typeof r === 'object' && r !== null)
       .map((r) => ({
+        id: typeof r.id === 'string' ? r.id : undefined,
         provider: typeof r.provider === 'string' ? r.provider : undefined,
         name: typeof r.name === 'string' ? r.name : undefined,
         reason: typeof r.reason === 'string' ? r.reason : undefined,
@@ -419,6 +423,7 @@ export function saveLocalKeys(keys: KeyConfig[]): void {
 }
 
 export interface SyncRejectedItem {
+  id?: string;
   provider?: string;
   name?: string;
   reason?: string;

@@ -48,6 +48,23 @@ export function useSpeaking(): boolean {
   );
 }
 
+/** R2-P3-S26-L11: race a promise against a deadline — resolves
+ * true if it settled fulfilled in time, false on timeout/rejection.
+ * A suspended AudioContext's resume() can stay pending until a user
+ * gesture; speakReply must still settle when stopped. Exported for
+ * tests. */
+export async function settleWithin(promise: Promise<unknown>, timeoutMs: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise.then(() => true, () => false),
+      new Promise<boolean>((resolve) => { timer = setTimeout(() => { resolve(false); }, timeoutMs); }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 export function isSpeaking(): boolean {
   return speaking;
 }
@@ -262,7 +279,18 @@ export async function speakReply(text: string, opts: SpeakOptions = {}): Promise
       if (speakSeq !== seq) return;
       const fetchP = nextFetch ?? fetchChunk(chunkIndex);
       nextFetch = null;
-      const { audioBase64, sampleRate } = await fetchP;
+      let fetched: { audioBase64: string; sampleRate: number };
+      try {
+        fetched = await fetchP;
+      } catch (err) {
+        // R2-P3-S26-L11: stop/supersede during the fetch aborts it —
+        // that is a stop, not a failure: resolve silently per the
+        // documented contract. A timeout while still current (same
+        // generation) remains a real rejection.
+        if (speakSeq !== seq) return;
+        throw err;
+      }
+      const { audioBase64, sampleRate } = fetched;
       // R3 voice R3-4: start the NEXT chunk's fetch only after the
       // current chunk's fetch has resolved — the old code started it
       // before the await above, so a chunk-0 failure still spent
@@ -293,7 +321,10 @@ export async function speakReply(text: string, opts: SpeakOptions = {}): Promise
       if (samples.length === 0) throw new Error('Voice reply contained no audio.');
       const buffer = ctx.createBuffer(1, samples.length, sampleRate);
       buffer.copyToChannel(samples as Float32Array<ArrayBuffer>, 0);
-      if (ctx.state === 'suspended') await ctx.resume().catch(() => undefined);
+      // R2-P3-S26-L11: resume() on a suspended context can hang
+      // until a gesture — race it so stopSpeaking still settles
+      // this promise (the generation check below then returns).
+      if (ctx.state === 'suspended') await settleWithin(ctx.resume(), 2000);
       if (speakSeq !== seq) return;
       // The source is created outside the promise so the finally block can
       // compare against a plain local — a source assigned only inside the

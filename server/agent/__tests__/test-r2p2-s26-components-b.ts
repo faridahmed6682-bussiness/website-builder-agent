@@ -90,7 +90,7 @@ const DRAWER = read('components/SidebarDrawer.tsx');
 pin(DRAWER.includes('beginAction') && DRAWER.includes('actionBusyRef'), 'M6 drawer actions serialised');
 pin(DRAWER.includes('serverCloneId') && DRAWER.includes('Never fall back'), 'M6 no local fallback after server clone');
 pin(DRAWER.includes('existing.messages') && DRAWER.includes('cloudDeleted'), 'M6 continue preserves local, delete surfaces cloud failure');
-pin(DRAWER.includes('role="dialog"') && DRAWER.includes('useModalKeyboard') && DRAWER.includes("role={isCloudOnly ? undefined : 'button'}"), 'M9 dialog semantics + keyboard rows');
+pin(DRAWER.includes('role="dialog"') && DRAWER.includes('useModalKeyboard') && DRAWER.includes('aria-label={`Open chat: ${row.title}`}') && !DRAWER.includes("role={isCloudOnly ? undefined : 'button'}"), 'M9 dialog semantics + real title button (r2p3 L5, stricter)');
 
 const TOOLS = read('components/ToolsModal.tsx');
 pin(TOOLS.includes('const execute =') && TOOLS.includes('cancelRun') && TOOLS.includes('output.tab === activeTab'), 'M7 timeout/cancel/tagged output');
@@ -127,7 +127,7 @@ pin(TTS.includes('return typeof rate === \'number\' && rate >= 8000 && rate <= 4
 
 pin(VOICE.includes('KEEPS the transcript'), 'M5 SR stop-tap keeps transcript, only transcribing tap cancels');
 pin(DRAWER.includes('!cloudDeleted && googleAuth.user'), 'M6 no cloud-delete warning when signed out');
-pin(DRAWER.includes('e.target !== e.currentTarget'), 'M9 nested buttons keep their own Enter/Space');
+pin(!DRAWER.includes('e.target !== e.currentTarget') && DRAWER.includes('nested interactive is invalid ARIA'), 'M9/L5 no nested interactive row (r2p3, stricter)');
 pin(TOOLS.includes('skillsCountLabel') && TOOLS.includes('toolsCountLabel'), 'L4 tab/pipeline counts never claim 0 on load failure');
 
 console.log(`test-r2p2-s26-components-b: ${String(checks)} checks passed`);

@@ -130,6 +130,22 @@ function asRegisteredTools(value: unknown): RegisteredTool[] {
   return Array.isArray(value) ? value.filter(isRegisteredTool) : [];
 }
 
+/** R2-P3-S26-L7: a 200 body without array `skills`/`tools` (partial
+ * deploy, route change, `{}`) is a LOAD ERROR, not a confident
+ * "0 skills" — returns null so the caller keeps the previous list.
+ * Genuinely empty arrays are valid. Exported for tests. */
+export function parseSkillsPayload(body: Record<string, unknown>): { skills: SkillItem[]; tools: RegisteredTool[] } | null {
+  if (!Array.isArray(body.skills) || !Array.isArray(body.tools)) return null;
+  const dedupe = <T extends { name: string }>(items: T[]): T[] => {
+    const seen = new Set<string>();
+    return items.filter((it) => (seen.has(it.name) ? false : (seen.add(it.name), true)));
+  };
+  return {
+    skills: dedupe(asSkillItems(body.skills)),
+    tools: dedupe(asRegisteredTools(body.tools)),
+  };
+}
+
 export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
   const [activeTab, setActiveTab] = useState<ToolsTab>('pipeline');
   const [command, setCommand] = useState('git status');
@@ -144,7 +160,7 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
   const [sqlQuery, setSqlQuery] = useState('SELECT * FROM users LIMIT 10;');
   // M7 (r2p2-s26): output is tagged with the tab + tool that produced
   // it — a result can no longer render unlabelled under another tab.
-  const [output, setOutput] = useState<{ tab: ToolsTab; label: string; text: string } | null>(null);
+  const [output, setOutput] = useState<{ tab: ToolsTab; label: string; text: string; input?: string } | null>(null);
   const [isRunning, setIsRunning] = useState(false);
   const [runningLabel, setRunningLabel] = useState<string | null>(null);
   const runControllerRef = useRef<AbortController | null>(null);
@@ -185,20 +201,18 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
     const loadSkills = async () => {
       setSkillsLoading(true);
       try {
-        const res = await fetch('/api/skills');
+        // R2-P3-S26-L7: deadline — a hung connection left
+        // skillsLoading true for as long as the modal stayed open.
+        const res = await fetch('/api/skills', { signal: AbortSignal.timeout(20_000) });
         // L4 (r2p2-s26): same ok/content-type guard as the runners —
         // a sleeping server's HTML page used to wipe the list to a
         // confident "0 skills" via a raw res.json() throw.
         const { body, error } = await parseToolResponse(res);
         if (cancelled) return;
         if (error) throw new Error(error);
-        // Dedupe by name: duplicates would collide as React keys.
-        const dedupe = <T extends { name: string }>(items: T[]): T[] => {
-          const seen = new Set<string>();
-          return items.filter((it) => (seen.has(it.name) ? false : (seen.add(it.name), true)));
-        };
-        const loadedSkills = dedupe(asSkillItems(body.skills));
-        const loadedTools = dedupe(asRegisteredTools(body.tools));
+        const parsed = parseSkillsPayload(body);
+        if (!parsed) throw new Error('Skills payload had the wrong shape');
+        const { skills: loadedSkills, tools: loadedTools } = parsed;
         setSkills(loadedSkills);
         setRegisteredTools(loadedTools);
         setSkillsError(null);
@@ -240,6 +254,10 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
     label: string,
     task: (signal: AbortSignal) => Promise<string>,
     timeoutMs = 120_000,
+    // R2-P3-S26-L8: the exact input captured at tap time, echoed
+    // above the output — inputs stay editable mid-run, so a result
+    // must never be read against a different command/snippet.
+    inputEcho?: string,
   ): Promise<void> => {
     if (runControllerRef.current) return;
     const tab = activeTab;
@@ -255,7 +273,7 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
     }, timeoutMs);
     try {
       const text = await task(controller.signal);
-      if (seq === runSeqRef.current) setOutput({ tab, label, text });
+      if (seq === runSeqRef.current) setOutput({ tab, label, text, input: inputEcho });
     } catch (err: unknown) {
       if (seq !== runSeqRef.current) return;
       const name = isRecord(err) && typeof err.name === 'string' ? err.name : '';
@@ -264,7 +282,7 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
         : name === 'TimeoutError'
           ? `Error: ${label} timed out after ${String(Math.round(timeoutMs / 1000))}s — the server may be waking up or wedged. Try again.`
           : `Error: ${errorMessage(err)}`;
-      setOutput({ tab, label, text });
+      setOutput({ tab, label, text, input: inputEcho });
     } finally {
       clearTimeout(timer);
       if (seq === runSeqRef.current) {
@@ -318,7 +336,7 @@ ${stderr}` : '',
         !stdout && !stderr ? (asString(body.output) ?? '') : '',
       ].filter(Boolean);
       return parts.join('\n') || 'Command finished with no output.';
-    }, 180_000);
+    }, 180_000, command);
   };
 
   const runGrep = async () => {
@@ -327,7 +345,7 @@ ${stderr}` : '',
       const body = await postTool('/api/tools/grep', { pattern: grepPattern }, signal);
       const matches = asStringArray(body.matches);
       return matches && matches.length > 0 ? matches.join('\n') : 'No matches found.';
-    });
+    }, 120_000, grepPattern);
   };
 
   const runGlob = async () => {
@@ -336,7 +354,7 @@ ${stderr}` : '',
       const body = await postTool('/api/tools/glob', { pattern: globPattern }, signal);
       const files = asStringArray(body.files);
       return files && files.length > 0 ? files.join('\n') : 'No matching files found.';
-    });
+    }, 120_000, globPattern);
   };
 
   const runVerifyBuild = async () => {
@@ -374,7 +392,7 @@ ${stderr}` : '',
     await execute('Web Search', async (signal) => {
       const body = await postTool('/api/tools/web-search', { query: searchQuery }, signal);
       return JSON.stringify(body, null, 2);
-    });
+    }, 120_000, searchQuery);
   };
 
   const runSql = async () => {
@@ -382,7 +400,7 @@ ${stderr}` : '',
     await execute('SQL Query', async (signal) => {
       const body = await postTool('/api/tools/execute-sql-query', { query: sqlQuery }, signal);
       return JSON.stringify(body, null, 2);
-    });
+    }, 120_000, sqlQuery);
   };
 
   const runSandbox = async () => {
@@ -399,7 +417,7 @@ ${stderr}` : '',
         runError ? `\n--- ERROR ---\n${runError}` : '',
       ].filter(Boolean).join('\n');
       return summary || 'Execution completed with empty output.';
-    }, 180_000);
+    }, 180_000, `${sandboxLang}:\n${sandboxCode}`);
   };
 
   const runDebugAnalyze = async () => {
@@ -411,7 +429,7 @@ ${stderr}` : '',
         runTypeCheck: true,
       }, signal);
       return JSON.stringify(body, null, 2);
-    }, 180_000);
+    }, 180_000, debugFilePath.trim() ? `${debugFilePath.trim()}\n${debugErrorLog}` : debugErrorLog);
   };
 
   const runClawDoctor = async () => {
@@ -440,7 +458,7 @@ ${stderr}` : '',
     await execute('OmO Multi-Agent', async (signal) => {
       const body = await postTool('/api/tools/omo-coordinate', { task: clawTaskInput }, signal);
       return JSON.stringify(body, null, 2);
-    }, 180_000);
+    }, 180_000, clawTaskInput);
   };
 
   const runOmx = async () => {
@@ -448,7 +466,7 @@ ${stderr}` : '',
     await execute('OmX Protocol', async (signal) => {
       const body = await postTool('/api/tools/omx-protocol', { goal: clawTaskInput }, signal);
       return JSON.stringify(body, null, 2);
-    }, 180_000);
+    }, 180_000, clawTaskInput);
   };
 
   const runClawhip = async () => {
@@ -463,7 +481,7 @@ ${stderr}` : '',
     await execute('LazyCodex Runner', async (signal) => {
       const body = await postTool('/api/tools/lazycodex', { task: clawTaskInput }, signal);
       return JSON.stringify(body, null, 2);
-    }, 180_000);
+    }, 180_000, clawTaskInput);
   };
 
   const copyOutput = async () => {
@@ -1223,6 +1241,11 @@ ${stderr}` : '',
                   <span>{copied ? 'Copied' : copyFailed ? 'Copy failed' : 'Copy'}</span>
                 </button>
               </div>
+              {output.input && (
+                <pre className="whitespace-pre-wrap break-all max-h-24 overflow-y-auto text-sky-300/90 leading-relaxed pb-2 mb-2 border-b border-slate-800/80">
+                  {`$ ${output.input}`}
+                </pre>
+              )}
               <pre className="whitespace-pre-wrap break-all max-h-60 overflow-y-auto text-slate-300 leading-relaxed">
                 {output.text}
               </pre>

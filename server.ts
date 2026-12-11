@@ -643,6 +643,9 @@ export type VerifyKeyFn = (
 export const UNVERIFIED_KEY_MESSAGE = 'Could not verify this key — check the key and try again.';
 
 export interface RejectedSecretKey {
+  // R2-P3-S26-M2: the rejected key's id — names repeat by design, so
+  // the client must prune by id, never guess among same-name keys.
+  id: string;
   provider: string;
   name: string;
   reason: string;
@@ -694,13 +697,13 @@ export async function verifyNewSecretsKeys(
     // valid label is stored trimmed (blank means no label).
     const label = normalizeProjectId(k.projectId);
     if (!label.ok) {
-      rejected.push({ provider: k.provider, name: k.name || '', reason: label.reason });
+      rejected.push({ id: k.id, provider: k.provider, name: k.name || '', reason: label.reason });
       continue;
     }
     k.projectId = label.projectId;
     const grp = normalizeKeyGroup(k.group);
     if (!grp.ok) {
-      rejected.push({ provider: k.provider, name: k.name || '', reason: grp.reason });
+      rejected.push({ id: k.id, provider: k.provider, name: k.name || '', reason: grp.reason });
       continue;
     }
     k.group = grp.group;
@@ -709,7 +712,7 @@ export async function verifyNewSecretsKeys(
     // a blank key landed in the pool. Reject it; only a value already
     // in the pool skips re-verification.
     if (!value) {
-      rejected.push({ provider: k.provider, name: k.name || '', reason: 'Key value is empty.' });
+      rejected.push({ id: k.id, provider: k.provider, name: k.name || '', reason: 'Key value is empty.' });
       continue;
     }
     if (knownValues.has(value)) { accepted.push(k); continue; }
@@ -717,7 +720,7 @@ export async function verifyNewSecretsKeys(
     // can carry thousands of new keys. Keys past the cap are rejected
     // with a plain-words reason instead of being verified.
     if (verifiedCount >= MAX_KEY_VERIFY_BATCH) {
-      rejected.push({ provider: k.provider, name: k.name || '', reason: `Too many new keys in one save — at most ${String(MAX_KEY_VERIFY_BATCH)} new keys are verified per save. Save the rest in a second batch.` });
+      rejected.push({ id: k.id, provider: k.provider, name: k.name || '', reason: `Too many new keys in one save — at most ${String(MAX_KEY_VERIFY_BATCH)} new keys are verified per save. Save the rest in a second batch.` });
       continue;
     }
     verifiedCount++;
@@ -735,7 +738,7 @@ export async function verifyNewSecretsKeys(
     if (ok) {
       await recordKeySuccess(k.provider, value, {}, googleSub ?? undefined).catch((e: unknown) => { console.error('[verify] Failed to record verify as a use:', e); });
       accepted.push(k);
-    } else rejected.push({ provider: k.provider, name: k.name || '', reason: UNVERIFIED_KEY_MESSAGE });
+    } else rejected.push({ id: k.id, provider: k.provider, name: k.name || '', reason: UNVERIFIED_KEY_MESSAGE });
   }
   return { accepted, rejected };
 }

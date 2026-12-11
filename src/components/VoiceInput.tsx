@@ -329,6 +329,10 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({
     // instead of mistranscribing as Bengali. (The SpeechRecognition
     // path above keeps 'bn-BD' as its default: Web Speech has no
     // auto-detect, and Bengali-first is the user's default.)
+    // R2-P3-S26-M9: track the granted stream outside the try — if
+    // MediaRecorder construction or start() throws, the catch below
+    // stops its tracks instead of leaking a hot mic.
+    let grantedStream: MediaStream | null = null;
     try {
       // M6: flip the guard synchronously, before the await — a second
       // tap now hits the guard above instead of starting a second
@@ -336,6 +340,7 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({
       startingRef.current = true;
       const generation = startGenerationRef.current;
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      grantedStream = stream;
       // R2-P2-S18-M3 + S26-M5: unmounted/cancelled during the
       // permission prompt — stop the just-granted stream; never
       // start the recorder.
@@ -364,6 +369,12 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({
         } catch { /* already stopped */ }
       }, MAX_RECORDING_MS);
     } catch (e: unknown) {
+      // R2-P3-S26-M9: never leave a granted mic stream live after a
+      // failed recorder setup.
+      grantedStream?.getTracks().forEach((t) => { t.stop(); });
+      if (recorderRef.current && grantedStream && recorderRef.current.stream === grantedStream) {
+        recorderRef.current = null;
+      }
       if (isCurrent()) {
         setError('Microphone unavailable: ' + (errorMessage(e) || 'permission denied'));
         setState('error');

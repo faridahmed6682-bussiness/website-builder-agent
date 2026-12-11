@@ -148,6 +148,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   }, [isOpen]);
   const adopt = async (id: string) => {
     if (adoptingId) return;
+    // R2-P3-S26-L6: adoption grants full owner access and is not
+    // undoable from this UI — confirm first, naming the browser.
+    if (!window.confirm(`Adopt browser ${id.slice(0, 8)} as owner? It will get full owner access immediately. This cannot be undone here.`)) return;
     setAdoptingId(id);
     setAdoptError(null);
     try {
@@ -284,7 +287,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               {(pairings.status === 'ready' || pairings.status === 'error') && (
                 <button
                   onClick={() => { void loadPairings(); }}
-                  className="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg font-medium text-[11px] cursor-pointer"
+                  // R2-P3-S26-L6: Refresh during adopt superseded the
+                  // adopt's own reload and reported a false failure.
+                  disabled={adoptingId !== null}
+                  className="px-2 py-1 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 rounded-lg font-medium text-[11px] cursor-pointer"
                 >
                   Refresh
                 </button>

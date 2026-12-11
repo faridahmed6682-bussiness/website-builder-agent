@@ -26,7 +26,6 @@ import {
   getLocalKeys,
   getPreferOnlyCustomKeys,
   setPreferOnlyCustomKeys,
-  getLastSuccessfulKeyId,
   setLastSuccessfulKeyId,
   normalizeClientKeyGroup,
   buildKeyConfig,
@@ -194,6 +193,11 @@ async function postTestKey(payload: Record<string, unknown>): Promise<{ res: Res
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
+      // R2-P3-S26-M1: bulk verify runs INSIDE the serial mutation
+      // queue — one hung test-key request wedged the whole pool
+      // (all controls disabled) until the browser timeout. A hung
+      // call now settles as a reported failure and the queue drains.
+      signal: AbortSignal.timeout(30_000),
     });
     return { res, data: await parseJsonSafe(res) };
   };
@@ -203,29 +207,77 @@ async function postTestKey(payload: Record<string, unknown>): Promise<{ res: Res
   return doPost();
 }
 
-/** M2 (r2p2-s26): remove server-rejected entries from a pool list.
- * Rejections carry only name+provider (names repeat), so each
- * rejection consumes ONE matching entry — preferring `preferId` (the
- * just-added key) when it matches, else the last match. Exported for
- * tests. */
+/** M2 (r2p2-s26) + R2-P3-S26-M2: remove server-rejected entries
+ * from a pool list. Rejections now carry the key `id` (names repeat
+ * by design) and prune by id exactly. A legacy id-less rejection
+ * prunes only when it is unambiguous — `preferId` (the just-added
+ * key) matches, or exactly one entry matches name+provider. When
+ * several same-name entries match and nothing disambiguates, NOTHING
+ * is pruned and the rejection is returned in `ambiguous` for the
+ * caller to surface — guessing deleted valid keys one per sync
+ * while the rejected key survived. Exported for tests. */
 export function pruneRejectedKeys(
   list: KeyConfig[],
-  rejected: Array<{ name?: string; provider?: string; reason?: string }>,
+  rejected: Array<{ id?: string; name?: string; provider?: string; reason?: string }>,
   preferId?: string,
-): { kept: KeyConfig[]; pruned: KeyConfig[] } {
+): { kept: KeyConfig[]; pruned: KeyConfig[]; ambiguous: Array<{ name?: string; provider?: string; reason?: string }> } {
   const kept = [...list];
   const pruned: KeyConfig[] = [];
+  const ambiguous: Array<{ name?: string; provider?: string; reason?: string }> = [];
   for (const r of rejected) {
+    if (r.id) {
+      const idx = kept.findIndex((k) => k.id === r.id);
+      if (idx >= 0) {
+        pruned.push(kept[idx]);
+        kept.splice(idx, 1);
+      }
+      continue;
+    }
     const candidates = kept
       .map((k, idx) => ({ k, idx }))
       .filter(({ k }) => k.name === r.name && (!r.provider || k.provider === r.provider));
     if (candidates.length === 0) continue;
-    const pick = candidates.find(({ k }) => k.id === preferId) ?? candidates[candidates.length - 1];
+    const preferred = candidates.find(({ k }) => k.id === preferId);
+    if (!preferred && candidates.length > 1) {
+      ambiguous.push(r);
+      continue;
+    }
+    const pick = preferred ?? candidates[0];
     pruned.push(kept[pick.idx]);
     kept.splice(pick.idx, 1);
   }
-  return { kept, pruned };
+  return { kept, pruned, ambiguous };
 }
+
+/** R2-P3-S26-M4: three-way merge of a pool mutation onto a list
+ * another tab wrote during our sync. The diff prev->next (removed /
+ * changed / added ids) is applied to `current` — re-running the
+ * mutate function itself would double-toggle or dupe-reject.
+ * Exported for tests. */
+export function mergePoolChange(prev: KeyConfig[], next: KeyConfig[], current: KeyConfig[]): KeyConfig[] {
+  const prevById = new Map(prev.map((k) => [k.id, k]));
+  const nextById = new Map(next.map((k) => [k.id, k]));
+  const removed = new Set(prev.filter((k) => !nextById.has(k.id)).map((k) => k.id));
+  const changed = new Map(
+    next.filter((k) => prevById.has(k.id) && JSON.stringify(prevById.get(k.id)) !== JSON.stringify(k))
+      .map((k) => [k.id, k]),
+  );
+  const added = next.filter((k) => !prevById.has(k.id));
+  const merged = current
+    .filter((k) => !removed.has(k.id))
+    .map((k) => changed.get(k.id) ?? k);
+  for (const entry of added) {
+    if (!merged.some((k) => k.id === entry.id || k.apiKey === entry.apiKey)) merged.push(entry);
+  }
+  return merged;
+}
+
+// R2-P3-S26-M4: the mutation queue is MODULE-level, shared by both
+// SecretsModal mounts (coding + fallback branches in App) — a mode
+// switch remounting the other instance mid-mutation used to give
+// each instance its own chain over the same full-list replace.
+const mutationChainRef = { current: Promise.resolve() };
+const mutationCountRef = { current: 0 };
 
 export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onKeysUpdated, fallbackFocusSelector, googleAuth, onStartRepoWork }) => {
   // Google sign-in pool routing (2026-12-06): signed in, every read and
@@ -257,8 +309,6 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
   const identityRef = useRef(identityKey);
   identityRef.current = identityKey;
   const loadSeqRef = useRef(0);
-  const mutationChainRef = useRef<Promise<void>>(Promise.resolve());
-  const mutationCountRef = useRef(0);
   const [poolBusy, setPoolBusy] = useState(false);
   const importBusyRef = useRef(false);
   const bulkBusyRef = useRef(false);
@@ -302,8 +352,15 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
     if (!accountId || importBusyRef.current) return;
     importBusyRef.current = true;
     setImportBusy(true);
+    const capturedIdentity = identityKey;
     try {
       await enqueuePoolMutation(async () => {
+        // R2-P3-S26-M3: identity switched while queued — never write
+        // into the previous account silently.
+        if (identityRef.current !== capturedIdentity) {
+          setSyncError('অ্যাকাউন্ট বদলে গেছে — import করা হয়নি। আবার চেষ্টা করুন।');
+          return;
+        }
         const prev = getAccountKeys(accountId);
         if (prev.length > 0) {
           setSyncError('অ্যাকাউন্টে ইতিমধ্যে key আছে — import করা হয়নি।');
@@ -328,9 +385,11 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
         if (sync.rejected.length > 0) {
           // M3: rejected keys are pruned locally (server pool is the
           // truth builds use) and reported; importDone stays false.
-          const { kept, pruned } = pruneRejectedKeys(toImport, sync.rejected);
+          // R2-P3-S26-M2: ambiguous same-name rejections prune
+          // nothing and are named as such instead of guessed.
+          const { kept, ambiguous } = pruneRejectedKeys(toImport, sync.rejected);
           writeListGuarded(accountStorageKey(accountId), kept);
-          setSyncError(`সার্ভার ${String(pruned.length || sync.rejected.length)}টি key নেয়নি (${sync.rejected.map((r) => r.reason || r.name || 'rejected').join('; ')}) — বাকিগুলো অ্যাকাউন্টে গেছে। বাদ পড়া key গুলো নিচের ফর্মে আলাদা করে যোগ করুন।`);
+          setSyncError(`সার্ভার ${String(sync.rejected.length)}টি key নেয়নি (${sync.rejected.map((r) => r.reason || r.name || 'rejected').join('; ')}) — বাকিগুলো অ্যাকাউন্টে গেছে।${ambiguous.length > 0 ? ` একই নামের ${String(ambiguous.length)}টি key-র মধ্যে কোনটি বাদ পড়েছে বোঝা যায়নি বলে কোনোটিই মোছা হয়নি — নাম বদলে আবার সেভ করুন।` : ''} বাদ পড়া key গুলো নিচের ফর্মে আলাদা করে যোগ করুন।`);
           loadKeys();
           onKeysUpdated?.();
           return;
@@ -404,7 +463,10 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
   const [bulkError, setBulkError] = useState<string | null>(null);
   const [bulkText, setBulkText] = useState('');
   const [bulkBusy, setBulkBusy] = useState(false);
-  type BulkResult = { provider: string; hint: string; line: string; status: 'added' | 'exists' | 'failed' | 'unrecognized'; message?: string };
+  // R2-P3-S26-L1: no `line` — the pasted key itself is never kept
+  // in result state (only the 4-char hint renders); retry lines
+  // live only in bulkText, composed from a handler-local array.
+  type BulkResult = { provider: string; hint: string; status: 'added' | 'exists' | 'failed' | 'unrecognized'; message?: string };
   const [bulkResults, setBulkResults] = useState<BulkResult[]>([]);
 
   const detectProvider = (line: string): 'gemini' | 'groq' | 'openrouter' | null => {
@@ -424,6 +486,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
       return;
     }
     setBulkError(null);
+    const capturedIdentity = identityKey;
     bulkBusyRef.current = true;
     setBulkBusy(true);
     setBulkResults([]);
@@ -431,9 +494,16 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
       // M1 (r2p2-s26): bulk runs inside the same serial queue as
       // single-key mutations, re-reading the pool when its turn comes.
       await enqueuePoolMutation(async () => {
+        // R2-P3-S26-M3: identity switched while queued — abort
+        // visibly instead of writing to the previous account.
+        if (identityRef.current !== capturedIdentity) {
+          setBulkError('অ্যাকাউন্ট বদলে গেছে — key যোগ করা হয়নি। আবার চেষ্টা করুন।');
+          return;
+        }
         const existing = readPoolKeys();
         const seen = new Set(existing.map((k) => k.apiKey));
         const results: BulkResult[] = [];
+        const resultLines: string[] = [];
         const pendingEntries: Array<{ resultIdx: number; entry: KeyConfig }> = [];
         let testKeyForbidden = false;
 
@@ -442,11 +512,11 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
           const provider = detectProvider(line);
           const hint = `${line.slice(0, 4)}…`;
           if (!provider) {
-            results.push({ provider: 'অচেনা', hint, line, status: 'unrecognized', message: 'প্রোভাইডার চেনা যায়নি — AIza / AQ. / gsk_ / sk-or-v1- দিয়ে শুরু হতে হবে।' });
+            resultLines.push(line); results.push({ provider: 'অচেনা', hint, status: 'unrecognized', message: 'প্রোভাইডার চেনা যায়নি — AIza / AQ. / gsk_ / sk-or-v1- দিয়ে শুরু হতে হবে।' });
             continue;
           }
           if (seen.has(line)) {
-            results.push({ provider, hint, line, status: 'exists', message: 'এই key আগেই পুলে আছে।' });
+            resultLines.push(line); results.push({ provider, hint, status: 'exists', message: 'এই key আগেই পুলে আছে।' });
             continue;
           }
           seen.add(line);
@@ -465,19 +535,19 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
               if (res.status === 403) {
                 testKeyForbidden = true;
               } else if (!data) {
-                results.push({ provider, hint, line, status: 'failed', message: SERVER_WAKING_MESSAGE });
+                resultLines.push(line); results.push({ provider, hint, status: 'failed', message: SERVER_WAKING_MESSAGE });
                 continue;
               } else {
                 const body = asTestKeyResponse(data);
                 const ok = Boolean(res.ok && (body?.success || body?.valid));
                 if (!ok) {
-                  results.push({ provider, hint, line, status: 'failed', message: body?.message || body?.error || 'Key যাচাই ব্যর্থ হয়েছে' });
+                  resultLines.push(line); results.push({ provider, hint, status: 'failed', message: body?.message || body?.error || 'Key যাচাই ব্যর্থ হয়েছে' });
                   continue;
                 }
               }
             } catch (err: unknown) {
               const message = errorMessage(err);
-              results.push({ provider, hint, line, status: 'failed', message: /Unexpected token|is not valid JSON/i.test(message) ? SERVER_WAKING_MESSAGE : message });
+              resultLines.push(line); results.push({ provider, hint, status: 'failed', message: /Unexpected token|is not valid JSON/i.test(message) ? SERVER_WAKING_MESSAGE : message });
               continue;
             }
           }
@@ -494,41 +564,82 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
             status: 'healthy',
             ...(normGroup.group ? { group: normGroup.group } : {}),
           };
-          const resultIdx = results.push({ provider, hint, line, status: 'added' }) - 1;
+          resultLines.push(line);
+          const resultIdx = results.push({ provider, hint, status: 'added' }) - 1;
           pendingEntries.push({ resultIdx, entry });
         }
 
         if (pendingEntries.length > 0) {
-          const sync = await savePoolKeysAndSync([...existing, ...pendingEntries.map((p) => p.entry)]);
+          // R2-P3-S26-M3: sign-out/in during the slow sequential
+          // verify must not land these keys in the previous account.
+          if (identityRef.current !== capturedIdentity) {
+            setBulkError('অ্যাকাউন্ট বদলে গেছে — key যোগ করা হয়নি। আবার চেষ্টা করুন।');
+            setBulkResults(results.map((r) => (r.status === 'added' ? { ...r, status: 'failed' as const, message: 'অ্যাকাউন্ট বদলে গেছে' } : r)));
+            setBulkText(resultLines.filter((_, i) => results[i].status !== 'exists').join('\n'));
+            return;
+          }
+          // R2-P3-S26-M4: re-read immediately before the full-list
+          // POST and merge onto the fresh list — another tab's
+          // toggle/delete during the verify loop is no longer
+          // silently reverted by our stale `existing` snapshot.
+          const freshBase = readPoolKeys();
+          const freshValues = new Set(freshBase.map((k) => k.apiKey));
+          const toSave = pendingEntries.filter((p) => !freshValues.has(p.entry.apiKey));
+          const sync = await savePoolKeysAndSync([...freshBase, ...toSave.map((p) => p.entry)]);
           if (!sync.ok) {
             // Best-effort rollback, never allowed to throw (R2-P1-S27-M1).
-            writeListGuarded(poolStorageKey(), existing);
+            writeListGuarded(poolStorageKey(), freshBase);
             for (const p of pendingEntries) {
               results[p.resultIdx] = { ...results[p.resultIdx], status: 'failed', message: sync.error || 'সার্ভারে সেভ করা যায়নি' };
             }
           } else if (sync.rejected.length > 0) {
-            // Each rejection consumes one pending entry (names repeat
-            // across batches — M2 r2p2-s26).
-            const reasonsByName = new Map<string, string[]>();
+            // R2-P3-S26-M2: match rejections to pending entries by
+            // key id. A name-only (legacy) rejection consumes a
+            // pending entry only when no pre-existing key shares
+            // that name — otherwise it may be the existing key the
+            // server rejected, and guessing would delete the new
+            // valid key while keeping the rejected one.
+            const rejectedIds = new Map<string, string>();
+            const nameReasons = new Map<string, string[]>();
             for (const r of sync.rejected) {
-              if (!r.name) continue;
-              const arr = reasonsByName.get(r.name) ?? [];
-              arr.push(r.reason || 'Key যাচাই ব্যর্থ হয়েছে');
-              reasonsByName.set(r.name, arr);
-            }
-            const keptEntries: KeyConfig[] = [];
-            for (const p of pendingEntries) {
-              const reasons = reasonsByName.get(p.entry.name);
-              const rejReason = reasons && reasons.length > 0 ? reasons.shift() : undefined;
-              if (rejReason) {
-                results[p.resultIdx] = { ...results[p.resultIdx], status: 'failed', message: rejReason };
-              } else {
-                keptEntries.push(p.entry);
+              if (r.id) rejectedIds.set(r.id, r.reason || 'Key যাচাই ব্যর্থ হয়েছে');
+              else if (r.name) {
+                const arr = nameReasons.get(r.name) ?? [];
+                arr.push(r.reason || 'Key যাচাই ব্যর্থ হয়েছে');
+                nameReasons.set(r.name, arr);
               }
             }
+            const existingNames = new Set(freshBase.map((k) => `${k.provider}:${k.name}`));
+            let ambiguousCount = 0;
+            const keptEntries: KeyConfig[] = [];
+            for (const p of toSave) {
+              const byId = rejectedIds.get(p.entry.id);
+              if (byId) {
+                results[p.resultIdx] = { ...results[p.resultIdx], status: 'failed', message: byId };
+                continue;
+              }
+              const reasons = nameReasons.get(p.entry.name);
+              if (reasons && reasons.length > 0) {
+                if (existingNames.has(`${p.entry.provider}:${p.entry.name}`)) {
+                  ambiguousCount += 1;
+                  keptEntries.push(p.entry);
+                  continue;
+                }
+                const rejReason = reasons.shift();
+                results[p.resultIdx] = { ...results[p.resultIdx], status: 'failed', message: rejReason };
+                continue;
+              }
+              keptEntries.push(p.entry);
+            }
+            if (ambiguousCount > 0) {
+              setBulkError(`একই নামের ${String(ambiguousCount)}টি key-র মধ্যে কোনটি সার্ভার নেয়নি বোঝা যায়নি — কোনোটিই মোছা হয়নি। নাম বদলে আবার সেভ করুন।`);
+            }
             // M4 (r2p2-s26): guarded — a quota throw here used to strand
-            // bulkBusy with no results shown.
-            if (!writeListGuarded(poolStorageKey(), [...existing, ...keptEntries])) {
+            // bulkBusy with no results shown. Entries the server
+            // rejected by id are also pruned from the fresh base if
+            // they were pre-existing keys.
+            const prunedBase = freshBase.filter((k) => !rejectedIds.has(k.id));
+            if (!writeListGuarded(poolStorageKey(), [...prunedBase, ...keptEntries])) {
               setBulkError('ব্রাউজার স্টোরেজে সেভ করা যায়নি (quota/blocked) — পুল আবার লোড করে দেখুন।');
             }
           }
@@ -539,8 +650,9 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
         // retry — the paste used to be erased even when every key
         // failed, with only a 4-char hint left to recover from.
         const retryLines = results
-          .filter((r) => r.status === 'failed' || r.status === 'unrecognized')
-          .map((r) => r.line);
+          .map((r, i) => ({ r, line: resultLines[i] }))
+          .filter(({ r }) => r.status === 'failed' || r.status === 'unrecognized')
+          .map(({ line }) => line);
         setBulkText(retryLines.join('\n'));
         loadKeys();
         onKeysUpdated?.();
@@ -564,7 +676,10 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
     const local = readPoolKeys();
     setKeys(local);
     setPreferOnlyFreeKeys(getPreferOnlyCustomKeys());
-    setStickyKeyId(getLastSuccessfulKeyId());
+    // R2-P3-S26-L2: sticky/runtime state is identity-scoped — it is
+    // cleared on open/identity change and only repopulated by the
+    // pool-status fetch below, never seeded from the previous
+    // identity's global local value.
     fetch('/api/secrets/pool-status')
       .then(r => parseJsonSafe(r))
       .then(data => {
@@ -595,6 +710,16 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
 
   useEffect(() => {
     if (isOpen) {
+      // R2-P3-S26-L2: clear the previous identity's runtime map /
+      // server-pool list / sticky key BEFORE the fetch settles — a
+      // failed fetch used to leave them rendering under the new
+      // identity indefinitely.
+      setPoolRuntimeMap({});
+      setPoolList([]);
+      setStickyKeyId(null);
+      // R2-P3-S26-L1: stale bulk outcome never greets on reopen.
+      setBulkResults([]);
+      setBulkError(null);
       loadKeys();
       setTestResults({});
       setSyncError(null);
@@ -606,6 +731,8 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
       loadSeqRef.current += 1;
       setNewApiKey('');
       setBulkText('');
+      setBulkResults([]);
+      setBulkError(null);
       setTestResults({});
       setSyncError(null);
     }
@@ -613,6 +740,21 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
     // on sign-in/out while open (googleAuth.user below), not on every render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, googleAuth?.user]);
+
+  // R2-P3-S26-M4: another tab wrote the pool (full-list replace) —
+  // reload so this tab's list is not stale until reopen, and its
+  // next mutation re-reads/merges instead of reverting that write.
+  useEffect(() => {
+    if (!isOpen) return;
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === poolStorageKey()) loadKeys();
+    };
+    window.addEventListener('storage', onStorage);
+    return () => { window.removeEventListener('storage', onStorage); };
+    // poolStorageKey/loadKeys are re-created every render; the
+    // listener rebinds on open and on identity change.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, identityKey]);
 
   // R3 S05 F2: Escape-to-close + focus trap + focus into the dialog on
   // open + focus return on close, like the other seven dialogs.
@@ -644,7 +786,20 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
   const serverOnlyPool = poolList.filter((entry) => !keys.some((k) => k.id === entry.id));
   const availableModels: ModelPreset[] = liveModelsByProvider[newProvider] || activePreset.models;
 
+  // R2-P3-S26-L3: a test result describes the exact key/model that
+  // was tested — editing any draft field clears it, so a green
+  // result never appears to validate a different, untested key.
+  const clearDraftTestResult = () => {
+    setTestResults((prev) => {
+      if (!('__draft__' in prev)) return prev;
+      const next = { ...prev };
+      delete next['__draft__'];
+      return next;
+    });
+  };
+
   const handleProviderChange = (prov: ApiProviderId) => {
+    clearDraftTestResult();
     setNewProvider(prov);
     const preset = getProviderPreset(prov);
     const list = liveModelsByProvider[prov] || preset.models;
@@ -716,36 +871,71 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
   const applyPoolChange = (
     mutate: (prev: KeyConfig[]) => KeyConfig[] | null,
     preferRejectId?: string,
-  ): Promise<boolean> => enqueuePoolMutation(async () => {
+  ): Promise<boolean> => {
+    const capturedIdentity = identityKey;
+    return enqueuePoolMutation(async () => {
    try {
-    const prev = readPoolKeys();
-    const next = mutate(prev);
-    if (!next) return false;
-    const sync = await savePoolKeysAndSync(next);
-    if (!sync.ok) {
-      writeListGuarded(poolStorageKey(), prev);
-      setSyncError(sync.error || 'সার্ভারে সেভ করা যায়নি — আবার চেষ্টা করুন।');
+    // R2-P3-S26-M3: identity switched while queued — abort visibly
+    // instead of writing into the previous account.
+    if (identityRef.current !== capturedIdentity) {
+      setSyncError('অ্যাকাউন্ট বদলে গেছে — পরিবর্তনটি সেভ করা হয়নি। আবার চেষ্টা করুন।');
       loadKeys();
       return false;
     }
-    if (sync.rejected.length > 0) {
-      const { kept, pruned } = pruneRejectedKeys(next, sync.rejected, preferRejectId);
-      writeListGuarded(poolStorageKey(), kept);
-      setSyncError(`সার্ভার ${String(pruned.length || sync.rejected.length)}টি key নেয়নি (${sync.rejected.map((r) => r.reason || r.name || 'rejected').join('; ')}) — সেগুলো পুল থেকে বাদ দেওয়া হয়েছে।`);
+    // R2-P3-S26-M4: cross-tab merge/retry. The list is re-read
+    // immediately before each POST; if another tab wrote during
+    // our sync (storage now differs from what we wrote), the
+    // mutation is re-applied onto that fresh list and re-synced
+    // instead of silently reverting the other tab's change.
+    let basePrev: KeyConfig[] | null = null;
+    let baseNext: KeyConfig[] | null = null;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const prev = readPoolKeys();
+      const next: KeyConfig[] | null = basePrev && baseNext
+        ? mergePoolChange(basePrev, baseNext, prev)
+        : mutate(prev);
+      if (!next) return false;
+      basePrev = prev;
+      baseNext = next;
+      const sync = await savePoolKeysAndSync(next);
+      if (!sync.ok) {
+        writeListGuarded(poolStorageKey(), prev);
+        setSyncError(sync.error || 'সার্ভারে সেভ করা যায়নি — আবার চেষ্টা করুন।');
+        loadKeys();
+        return false;
+      }
+      let written = next;
+      let rejectedPrefer = false;
+      if (sync.rejected.length > 0) {
+        const { kept, pruned, ambiguous } = pruneRejectedKeys(next, sync.rejected, preferRejectId);
+        written = kept;
+        writeListGuarded(poolStorageKey(), kept);
+        setSyncError(`সার্ভার ${String(sync.rejected.length)}টি key নেয়নি (${sync.rejected.map((r) => r.reason || r.name || 'rejected').join('; ')}) — ${ambiguous.length > 0 ? `একই নামের ${String(ambiguous.length)}টির মধ্যে কোনটি বাদ পড়েছে বোঝা যায়নি বলে সেগুলো মোছা হয়নি, নাম বদলে আবার সেভ করুন` : 'সেগুলো পুল থেকে বাদ দেওয়া হয়েছে'}।`);
+        rejectedPrefer = Boolean(preferRejectId && pruned.some((k) => k.id === preferRejectId));
+      } else {
+        setSyncError(null);
+      }
+      const after = readPoolKeys();
+      // Canonical compare: readPoolKeys normalizes row key order, so
+      // a raw JSON.stringify would differ on every mutation and
+      // force pointless re-syncs.
+      const canonical = (list: KeyConfig[]) => JSON.stringify(list.map((k) => Object.fromEntries(Object.entries(k).sort(([a], [b]) => a.localeCompare(b)))));
+      if (canonical(after) !== canonical(written) && attempt < 2) {
+        continue; // external write landed during sync — merge onto it
+      }
       loadKeys();
       onKeysUpdated?.();
-      return !(preferRejectId && pruned.some((k) => k.id === preferRejectId));
+      return !rejectedPrefer;
     }
-    setSyncError(null);
     loadKeys();
-    onKeysUpdated?.();
     return true;
    } catch (err: unknown) {
     setSyncError(errorMessage(err));
     loadKeys();
     return false;
    }
-  });
+    });
+  };
 
   const handleAddKey = async () => {
     if (!newApiKey.trim()) return;
@@ -783,6 +973,8 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
   };
 
   const handleUpdateKeyModel = async (id: string, model: string) => {
+    // R2-P3-S26-L3: the row's test result was for the old model.
+    setTestResults((prev) => { const next = { ...prev }; delete next[id]; return next; });
     await applyPoolChange((prev) => prev.map((k) => (k.id === id ? { ...k, model } : k)));
   };
 
@@ -899,7 +1091,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
               prompt — the pool below is the local browser pool then. */}
           {googleAuth && (
             <div className="flex items-center justify-between gap-2 px-1">
-              <GoogleSignInButton auth={googleAuth} variant="inline" />
+              <GoogleSignInButton auth={googleAuth} variant="inline" disabled={poolBusy || bulkBusy || importBusy} />
               {signedIn && (
                 <span className="text-[10px] text-slate-500 flex-shrink-0">আপনার অ্যাকাউন্টের key pool</span>
               )}
@@ -1024,7 +1216,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
                   {/* R3 N6: same unpadded ~15px text control, same fix. */}
                   <button
                     type="button"
-                    onClick={() => { setUseCustomModelInput(!useCustomModelInput); }}
+                    onClick={() => { setUseCustomModelInput(!useCustomModelInput); clearDraftTestResult(); }}
                     className="text-[10px] text-indigo-400 hover:text-indigo-300 underline cursor-pointer py-1.5 px-1"
                   >
                     {useCustomModelInput ? 'Preset List' : 'Custom Model ID'}
@@ -1042,14 +1234,14 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
                 <input
                   type="text"
                   value={customModelId}
-                  onChange={(e) => { setCustomModelId(e.target.value); }}
+                  onChange={(e) => { setCustomModelId(e.target.value); clearDraftTestResult(); }}
                   placeholder="Enter exact model slug (e.g. google/gemma-4-31b-it:free)"
                   className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-2 text-white font-mono text-xs focus:outline-none focus:border-indigo-500"
                 />
               ) : (
                 <select
                   value={newModel}
-                  onChange={(e) => { setNewModel(e.target.value); }}
+                  onChange={(e) => { setNewModel(e.target.value); clearDraftTestResult(); }}
                   className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-2 text-white font-mono text-xs focus:outline-none focus:border-indigo-500"
                 >
                   {availableModels.map((m) => (
@@ -1068,7 +1260,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
                 <input
                   type="text"
                   value={newBaseUrl}
-                  onChange={(e) => { setNewBaseUrl(e.target.value); }}
+                  onChange={(e) => { setNewBaseUrl(e.target.value); clearDraftTestResult(); }}
                   placeholder="https://models.inference.ai.azure.com"
                   className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-2 text-white font-mono text-xs focus:outline-none focus:border-indigo-500"
                 />
@@ -1081,7 +1273,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
               <input
                 type="password"
                 value={newApiKey}
-                onChange={(e) => { setNewApiKey(e.target.value); }}
+                onChange={(e) => { setNewApiKey(e.target.value); clearDraftTestResult(); }}
                 placeholder={activePreset.keyPlaceholder}
                 className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-2 text-white font-mono text-xs focus:outline-none focus:border-indigo-500"
               />
