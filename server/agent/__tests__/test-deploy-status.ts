@@ -209,9 +209,13 @@ try {
     setEnv('RENDER_DEPLOY_HOOK_URL', 'https://api.render.com/deploy/srv-test?key=test');
     setEnv('RENDER_API_KEY', undefined);
     setEnv('RENDER_SERVICE_URL', undefined);
-    const s = await deployStatus();
+    // R2-P3-S10-L9: the env hook counts only for the owner pairing
+    // (C1b) — a null pairing must not see it as set.
+    const s = await deployStatus({ pairingId: OWNER_PAIRING });
     assert.strictEqual(s.githubConnected, false);
     assert.strictEqual(s.deployHookConfigured, true);
+    const anonHook = await deployStatus();
+    assert.strictEqual(anonHook.deployHookConfigured, false, 'null pairing must not see the owner env hook');
     assert.strictEqual(s.renderApiConfigured, false);
     assert.strictEqual(s.serviceUrlConfigured, false);
     setEnv('RENDER_DEPLOY_HOOK_URL', undefined);

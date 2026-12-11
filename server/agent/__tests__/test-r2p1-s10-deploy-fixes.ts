@@ -468,7 +468,7 @@ try {
     clearDeployJobsForTests();
   });
 
-  await check('L2: an in-flight deploy restores as `triggered` with its guard held', async () => {
+  await check('L2/L8: a pre-trigger in-flight deploy restores as retryable error, not `triggered`', async () => {
     setEnv('RENDER_API_KEY', TEST_API_KEY);
     hangPush = true;
     const job = await startDeploy({ sessionId: 'session_test', repo: 'test-user/l2-hang-shop', pairingId: OWNER_PAIRING });
@@ -487,17 +487,16 @@ try {
     await restoreDeployJobs();
     const restored = getDeployJob(job.id);
     assert.ok(restored, 'the in-flight job must come back from durable storage');
-    assert.strictEqual(restored.stage, 'triggered', 'a job that was still running comes back as `triggered`, not as a stale `pushing`');
+    // R2-P3-S10-L8: this job died while PUSHING — nothing was ever
+    // triggered on Render, so it must not claim to be running there
+    // or hold a 30-minute retry block. (A render-triggered job
+    // still restores as `triggered`; pinned in the r2p3 suite.)
+    assert.strictEqual(restored.stage, 'error', 'a pre-trigger job comes back retryable, not as `triggered`');
     assert.match(restored.message, /server restarted/i, 'the restored job must say the server restarted');
-    assert.ok(restored.guardKey, 'the restored job must carry its guard key');
-    assert.strictEqual(
-      deployInFlightGuardForTests(restored.guardKey),
-      job.id,
-      'the guard for the restored job must be re-hydrated, so a retry returns it instead of double-deploying',
-    );
-    // A retry for the same repo returns the restored job (guard held).
+    assert.match(restored.message, /deploy again/i);
+    // A retry for the same repo starts a NEW job (no guard hold).
     const retry = await startDeploy({ sessionId: 'session_test', repo: 'test-user/l2-hang-shop', pairingId: OWNER_PAIRING });
-    assert.strictEqual(retry.id, job.id, 'a retry after the restart must return the restored job');
+    assert.notStrictEqual(retry.id, job.id, 'a retry after the restart must start fresh');
     clearDeployJobsForTests();
     // hangPush stays true (same reason as the L1 check): this body
     // stays hung on the stubbed fetch and can never write again.

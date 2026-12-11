@@ -159,6 +159,11 @@ interface RecordedCall {
 }
 const renderCalls: RecordedCall[] = [];
 let creates = 0;
+/** R2-P3-S10-L2: the real Render GET /services/{id} returns the
+ * linked repo+branch, and stored-service reuse now requires that
+ * confirmation — track created services so the stub answers with
+ * the real shape instead of an unconfirmable one. */
+const createdServices = new Map<string, { repo: string; branch: string }>();
 let createShouldFail = false;
 /** S10-M1 pin: when true the Render service LIST answers 404, so
  * findRenderServiceByName must throw instead of reading it as "no
@@ -212,6 +217,7 @@ globalThis.fetch = (input: unknown, init?: RequestInit): Promise<Response> => {
       const repoBody = (body as Record<string, unknown> | undefined) || {};
       const repoUrl = typeof repoBody.repo === 'string' ? repoBody.repo : '';
       const slug = repoUrl.split('/').pop() || 'site';
+      createdServices.set(id, { repo: repoUrl, branch: typeof repoBody.branch === 'string' ? repoBody.branch : 'main' });
       return Promise.resolve(
         jsonResponse(201, {
           service: { id, serviceDetails: { url: `https://${slug}.onrender.com` } },
@@ -238,8 +244,9 @@ globalThis.fetch = (input: unknown, init?: RequestInit): Promise<Response> => {
     }
     const serviceMatch = url.match(/^https:\/\/api\.render\.com\/v1\/services\/([^/]+)$/);
     if (serviceMatch && method === 'GET') {
+      const known = createdServices.get(serviceMatch[1]);
       return Promise.resolve(
-        jsonResponse(200, { service: { id: serviceMatch[1], serviceDetails: { url: 'https://fallback.onrender.com' } } }),
+        jsonResponse(200, { service: { id: serviceMatch[1], repo: known?.repo, branch: known?.branch, serviceDetails: { url: 'https://fallback.onrender.com' } } }),
       );
     }
     return Promise.resolve(jsonResponse(404, { message: 'not found (test stub)' }));

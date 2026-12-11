@@ -198,12 +198,15 @@ export async function createStaticSite(
       // failure of its own propagates — it already says "try again"
       // instead of guessing.)
       let reattached = await findRenderServiceByName(apiKey, opts.name, { repoUrl: opts.repoUrl, branch: opts.branch }, fetchFn);
-      if (!reattached) {
-        // R2-P2-S10-L8 residual: the just-created service may not be
-        // visible in the list yet (or sit past the pagination cap on
-        // the first read) — one short-delay re-list before the
-        // rename-the-repo advice is allowed to stand.
-        await new Promise((r) => setTimeout(r, 500));
+      // R2-P3-S10-L1: the just-created service may not be visible in
+      // the list yet — re-list with growing delays before the
+      // rename-the-repo advice is allowed to stand. (An incomplete
+      // pagination-capped list now throws inside listRenderServices
+      // instead of reading as "absent", so the advice can no longer
+      // be produced by a truncated list either.)
+      for (const delayMs of [500, 1500]) {
+        if (reattached) break;
+        await new Promise((r) => setTimeout(r, delayMs));
         reattached = await findRenderServiceByName(apiKey, opts.name, { repoUrl: opts.repoUrl, branch: opts.branch }, fetchFn);
       }
       if (reattached) {
@@ -347,12 +350,17 @@ export async function listRenderServices(
 ): Promise<RenderListedService[]> {
   // R1 S02 L1: the old code fetched one page of 100 and stopped — a
   // workspace with more services could miss the one to re-attach. The
-  // list response carries a `cursor` for the next page; follow it
-  // (capped at 10 pages). The FIRST request is exactly
+  // list response carries a `cursor` for the next page; follow it.
+  // R2-P3-S10-L1: the cap is 50 pages (5000 services) and hitting it
+  // with a cursor still outstanding THROWS — a truncated list must
+  // never read as "service absent" (that produced duplicate creates
+  // and misleading rename-the-repo advice for the user's own
+  // service past the old 10-page cap). The FIRST request is exactly
   // /services?limit=100, as before, so existing stubs still match.
+  const MAX_PAGES = 50;
   const out: RenderListedService[] = [];
   let cursor: string | undefined;
-  for (let page = 0; page < 10; page++) {
+  for (let page = 0; page < MAX_PAGES; page++) {
     const query = cursor ? `/services?limit=100&cursor=${encodeURIComponent(cursor)}` : '/services?limit=100';
     const body = await renderRequest(apiKey, query, { method: 'GET' }, fetchFn);
     // R2-P2-S10-L9: a shape-less 200 ({} / empty body) is NOT an
@@ -395,8 +403,11 @@ export async function listRenderServices(
     const next =
       stringField(lastItem, 'cursor') ??
       (!Array.isArray(body) && isRecord(body) ? stringField(body, 'cursor') : undefined);
-    if (!next) break;
+    if (!next) { cursor = undefined; break; }
     cursor = next;
+  }
+  if (cursor) {
+    throw new Error(`Render API /services list is incomplete — more than ${String(MAX_PAGES * 100)} services and the list did not end; refusing to treat a truncated list as complete. Try again.`);
   }
   return out;
 }

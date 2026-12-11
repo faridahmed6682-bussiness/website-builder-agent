@@ -165,6 +165,12 @@ globalThis.fetch = (input: unknown, init?: RequestInit): Promise<Response> => {
         deployId: 'dep-first',
       }));
     }
+    // R2-P3-S10-L1: re-attach reads the latest deploy first; an
+    // unreadable answer now refuses to trigger. The orphan's last
+    // deploy is terminal, so this deploy triggers its own commit.
+    if (/^https:\/\/api\.render\.com\/v1\/services\/[^/]+\/deploys\?limit=1$/.test(url) && method === 'GET') {
+      return Promise.resolve(jsonResponse(200, [{ deploy: { id: 'dep-old', status: 'live' }, cursor: 'c' }]));
+    }
     const triggerMatch = url.match(/^https:\/\/api\.render\.com\/v1\/services\/([^/]+)\/deploys$/);
     if (triggerMatch && method === 'POST') {
       return Promise.resolve(jsonResponse(201, { deploy: { id: 'dep-triggered' } }));
