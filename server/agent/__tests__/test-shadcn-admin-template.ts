@@ -60,6 +60,13 @@ await check('template files contain zero Clerk references and zero placeholder/m
     'src/features/tables.tsx',
     'src/features/settings.tsx',
     'src/features/auth.tsx',
+    // R2-P2-S30-L4: first-use files — without firebase.json the CLI
+    // refuses `firebase deploy --only firestore`; without .env.example
+    // the six VITE_FIREBASE_* vars are named nowhere in the template.
+    'firebase.json',
+    '.env.example',
+    'firestore.rules',
+    'firestore.indexes.json',
   ];
   for (const rel of required) {
     assert.ok(typeof files[rel] === 'string' && files[rel].length > 0, `Missing template file: ${rel}`);
@@ -68,6 +75,26 @@ await check('template files contain zero Clerk references and zero placeholder/m
     assert.ok(!/@clerk\/|clerk-react|ClerkProvider/i.test(content), `Clerk reference found in ${rel}`);
     const markers = scanForPlaceholderMarkers(content, { includeRendered: false });
     assert.deepStrictEqual(markers, [], `Placeholder markers found in ${rel}: ${markers.join(', ')}`);
+  }
+});
+
+await check('firebase.json points at the shipped rules/indexes and .env.example names all six vars (R2-P2-S30-L4)', async () => {
+  const files = await readProjectTemplateFiles('shadcn-admin');
+  const firebaseJson = JSON.parse(files['firebase.json']) as {
+    firestore?: { rules?: string; indexes?: string };
+  };
+  assert.strictEqual(firebaseJson.firestore?.rules, 'firestore.rules');
+  assert.strictEqual(firebaseJson.firestore?.indexes, 'firestore.indexes.json');
+  for (const v of [
+    'VITE_FIREBASE_API_KEY',
+    'VITE_FIREBASE_AUTH_DOMAIN',
+    'VITE_FIREBASE_PROJECT_ID',
+    'VITE_FIREBASE_STORAGE_BUCKET',
+    'VITE_FIREBASE_MESSAGING_SENDER_ID',
+    'VITE_FIREBASE_APP_ID',
+  ]) {
+    assert.ok(files['.env.example'].includes(`${v}=`), `.env.example must name ${v}`);
+    assert.ok(files['src/lib/firebase.ts'].includes(v), `firebase.ts must read ${v} (env example must not drift from code)`);
   }
 });
 

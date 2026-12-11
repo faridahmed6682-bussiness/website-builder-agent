@@ -17,9 +17,15 @@ Use `server/agent/templates/shadcn-admin/` as the clean starter structure for mu
 - `src/features/auth.tsx` — Firebase Email/Password sign-in, sign-up, and sign-out
 
 ## Firebase setup (first use)
-The template ships `firestore.rules` and `firestore.indexes.json` at the
-template root. Before first use, from the generated project directory, publish
-them with `firebase deploy --only firestore` (or paste them into the Firebase
+The template ships `firebase.json`, `firestore.rules`,
+`firestore.indexes.json` and `.env.example` at the template root. Copy
+`.env.example` to `.env` and fill in the six Firebase web-config vars it
+names (`VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_AUTH_DOMAIN`,
+`VITE_FIREBASE_PROJECT_ID`, `VITE_FIREBASE_STORAGE_BUCKET`,
+`VITE_FIREBASE_MESSAGING_SENDER_ID`, `VITE_FIREBASE_APP_ID`) — without
+them the dashboard shows its unconfigured state. Before first use, from
+the generated project directory, publish the rules/indexes with
+`firebase deploy --only firestore` (or paste them into the Firebase
 console: Firestore Database > Rules / Indexes). Without them the dashboard
 fails on first use: the records query (`where('userId', '==', uid)` +
 `orderBy('createdAtMs', 'desc')`) needs the `admin_records (userId ASC,

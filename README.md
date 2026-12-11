@@ -86,6 +86,9 @@ never ask for them in chat.
 | `FIREBASE_CONFIG_ENCRYPTION_KEY` | no | 64 hex chars (or base64 32 bytes) for the encrypted Firebase config store. When unset, a machine-local key is generated once in `data/` (0600). |
 | `FIREBASE_TOKEN` | no | One-time `npx firebase-tools login:ci` output; only for Deploy to Firebase Hosting. |
 | `APP_URL` | no | Public service URL (used for the GitHub OAuth callback URL). |
+| `SERVER_AUTH_TOKEN` | **yes (durability)** | Durable pairing/auth token. Without it the token regenerates on redeploy (browsers must re-pair) and the GitHub-token / key-pool encryption keys derived from it change, orphaning stored data. Set once in Render env vars; do not rotate casually. |
+| `KEY_POOL_ENCRYPTION_KEY` | **yes (durability)** | 64 hex chars (or base64 32 bytes) encrypting per-user key pools. Fallback chain: derived from `SERVER_AUTH_TOKEN`, then a machine-local file key (lost on redeploy, orphaning stored pool keys). |
+| `VITE_FIREBASE_API_KEY` / `VITE_FIREBASE_AUTH_DOMAIN` / `VITE_FIREBASE_PROJECT_ID` / `VITE_FIREBASE_APP_ID` | yes for Google sign-in | Firebase web config read by `src/lib/firebaseClient.ts`. **Build-time** vars — Vite inlines them during `npm run build`, so they must be set before the build, not just at runtime. Without all four, Google sign-in reports "not configured". |
 | `PORT` | no | Default 3000. |
 
 ### Key entry — two ways (same result)
@@ -127,9 +130,9 @@ optional external override (`FREE_LLM_API_URL` + `FREE_LLM_API_KEY`).
 
 ## 4. What the agent has — tools & skills (verified live)
 
-- **670 skills** (649 after the Nexus-hi registry + 5 new skills
+- **670 skills** (649 after the Nexus-hi registry, the 5 new skills
   (`code-review`, `testing`, `security-audit`, `accessibility`,
-  `performance-optimization`) + the three skill-import batches, then
+  `performance-optimization`) and the three skill-import batches, then
   + 12 Pocock (`pocock-*`) + 6 Addy Osmani + `ponytail` + `nonhuman`
   + `shadcn-admin-dashboard` = 670 — most entries
   are short stubs whose full text lives in their `SKILL.md` where one
@@ -439,10 +442,10 @@ agent clones the repo, does the task on a new branch (never
 main/master), and opens a draft pull request onto the repo's
 default branch. The repo is added to the GitHub allow-list
 automatically when missing, and the button stays disabled until
-GitHub is connected. **Known limit:** repo-work import itself is
-under a parallel fix (`github_import` currently fails on some repos
-with an auth error) — the button, preview, and PR flow are shipped;
-the clone step is being fixed separately.
+GitHub is connected. **Known limit:** the repo-work clone auth fix
+shipped at `d03970c` (installation-token mint fallback + retry-bare on
+auth failure in the import path); the end-to-end draft-PR live proof
+against real GitHub is still pending.
 
 ### Deploy button (one click)
 

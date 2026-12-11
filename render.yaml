@@ -126,5 +126,23 @@ services:
       # derived from SERVER_AUTH_TOKEN, then a machine-local file key.
       - key: KEY_POOL_ENCRYPTION_KEY
         sync: false
+      # Durable pairing/auth token (R2-P2-S30-M1): without it the token
+      # regenerates on redeploy (browsers must re-pair) and the keys
+      # derived from it (GitHub-token / key-pool encryption fallbacks)
+      # change, orphaning stored data. Set once, never rotate casually.
+      - key: SERVER_AUTH_TOKEN
+        sync: false
+      # Firebase web config for Google sign-in (R2-P2-S30-M1). Vite
+      # inlines VITE_* vars at BUILD time, so these must exist before
+      # `npm run build` runs — a Blueprint deploy must prompt for them.
+      # Without all four, sign-in reports "not configured".
+      - key: VITE_FIREBASE_API_KEY
+        sync: false
+      - key: VITE_FIREBASE_AUTH_DOMAIN
+        sync: false
+      - key: VITE_FIREBASE_PROJECT_ID
+        sync: false
+      - key: VITE_FIREBASE_APP_ID
+        sync: false
       - key: APP_URL
         sync: false

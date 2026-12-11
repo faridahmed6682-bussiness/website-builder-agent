@@ -45,6 +45,7 @@ const readme = await fs.readFile(path.resolve(process.cwd(), 'README.md'), 'utf-
 const indexHtml = await fs.readFile(path.resolve(process.cwd(), 'index.html'), 'utf-8');
 const metadata = JSON.parse(await fs.readFile(path.resolve(process.cwd(), 'metadata.json'), 'utf-8')) as Record<string, unknown>;
 const renderYaml = await fs.readFile(path.resolve(process.cwd(), 'render.yaml'), 'utf-8');
+const envExample = await fs.readFile(path.resolve(process.cwd(), '.env.example'), 'utf-8');
 
 const skills = CODING_SKILLS_REGISTRY.length;
 const tools = serverTools.length;
@@ -105,7 +106,9 @@ check('README §4 skill-count parenthetical adds up to the live total (R2-P1-S30
   // 649 after the import batches + 12 Pocock + 6 Addy Osmani + ponytail
   // + nonhuman + shadcn-admin-dashboard = 670. The old parenthetical
   // read 649 + 6 = 655 and never named the top-3 batches.
-  assert.ok(readme.includes('649 after the Nexus-hi registry'), 'README §4 must anchor the composition at 649');
+  assert.ok(readme.includes('649 after the Nexus-hi registry, the 5 new skills'), 'README §4 must anchor 649 AFTER the 5 new skills and import batches (R2-P2-S30-L1)');
+  assert.ok(!readme.includes('649 after the Nexus-hi registry + 5'), 'README §4 must not double-count the 5 new skills on top of 649 (R2-P2-S30-L1)');
+  assert.strictEqual(649 + 12 + 6 + 1 + 1 + 1, skills, 'README §4 composition must arithmetically sum to the live skill count');
   assert.ok(readme.includes('12 Pocock'), 'README §4 must name the 12 Pocock skills');
   assert.ok(readme.includes('6 Addy Osmani'), 'README §4 must name the 6 Addy Osmani skills');
   assert.ok(readme.includes('`ponytail` + `nonhuman`'), 'README §4 must name ponytail + nonhuman');
@@ -138,6 +141,34 @@ check('README §16 marks the 2026-12-10 re-checks (R2-P1-S30-L4)', () => {
   assert.ok(readme.includes('re-checked 2026-12-10'), '§16 must note the 2026-12-10 re-check');
   assert.ok(readme.includes('[re-checked 2026-12-10]'), '§16 must mark which bullets were re-checked on 2026-12-10');
   assert.ok(!readme.includes('The numbers below were true\n> on 2026-12-02'), '§16 must not still claim all numbers are the 2026-12-02 snapshot');
+});
+
+check('durability env vars declared on every deploy surface (R2-P2-S30-M1)', () => {
+  // SERVER_AUTH_TOKEN / KEY_POOL_ENCRYPTION_KEY / VITE_FIREBASE_* were
+  // each missing from at least one of render.yaml / .env.example /
+  // README §2, so a fresh deploy following the repo silently lost
+  // pairing durability, pool-key durability, or Google sign-in.
+  const vars = [
+    'SERVER_AUTH_TOKEN',
+    'KEY_POOL_ENCRYPTION_KEY',
+    'VITE_FIREBASE_API_KEY',
+    'VITE_FIREBASE_AUTH_DOMAIN',
+    'VITE_FIREBASE_PROJECT_ID',
+    'VITE_FIREBASE_APP_ID',
+  ];
+  for (const v of vars) {
+    assert.ok(renderYaml.includes(`- key: ${v}`), `render.yaml must declare ${v} so a Blueprint deploy prompts for it`);
+    assert.ok(envExample.includes(`${v}=`), `.env.example must declare ${v}`);
+    assert.ok(readme.includes(`\`${v}\``), `README §2 must document ${v}`);
+  }
+  assert.ok(readme.includes('**Build-time**'), 'README §2 must flag the VITE_FIREBASE_* vars as build-time');
+});
+
+check('README §9 Part A known limit is not stale (R2-P2-S30-L2)', () => {
+  assert.ok(!readme.includes('currently fails on some repos'), 'README §9 must not call the shipped clone fix broken');
+  assert.ok(!readme.includes('clone step is being fixed separately'), 'README §9 must not say the clone fix is still in flight');
+  assert.ok(readme.includes('clone auth fix'), 'README §9 must state the clone auth fix shipped');
+  assert.ok(readme.includes('live proof'), 'README §9 must keep the honest pending live-proof note');
 });
 
 if (failures.length > 0) {

@@ -12,11 +12,22 @@ import globals from 'globals';
 
 export default defineConfig(
   {
-    // server/agent/skills is vendored/adapted upstream skill content and is
-    // excluded from tsconfig.json too — the project service has no project
-    // for these 4 files, so typed linting fatals on them. Ignore them here
-    // as well instead of forcing them into a project they do not belong to.
-    ignores: ['dist/**', 'node_modules/**', 'dev-dist/**', 'public/**', 'server/agent/skills/**'],
+    // server/agent/skills is vendored/adapted upstream skill content (a
+    // tree of hundreds of files) and server/agent/scaffold holds versioned
+    // project templates — both are excluded from tsconfig.json too, so the
+    // project service has no project for them and typed linting fatals on
+    // them. Ignore them here as well instead of forcing them into a
+    // project they do not belong to. dist-server/** is the esbuild bundle
+    // output of `npm run build` (gitignored) — never lint the bundle.
+    ignores: [
+      'dist/**',
+      'dist-server/**',
+      'node_modules/**',
+      'dev-dist/**',
+      'public/**',
+      'server/agent/skills/**',
+      'server/agent/scaffold/**',
+    ],
   },
   js.configs.recommended,
   ...tseslint.configs.recommendedTypeChecked,
