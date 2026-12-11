@@ -297,7 +297,8 @@ await check('S19 schedule reminder carries ownerKey', () => {
   const src = readRepo('server/agent/geminiService.ts');
   const idx = src.indexOf("case 'schedule':");
   assert.ok(idx > 0);
-  assert.match(src.slice(idx, idx + 1600), /ownerKey: ownerKeyForPairing\(execCtx\?\.pairingId \?\? null\)/);
+  // R2-P3-S19-L2: owner-slot reminders stamp 'legacy' (shared pool).
+  assert.match(src.slice(idx, idx + 1600), /ownerKey: isOwnerKey\(ownerKeyForPairing\(execCtx\?\.pairingId \?\? null\)\) \? LEGACY_OWNER : ownerKeyForPairing\(execCtx\?\.pairingId \?\? null\)/);
 });
 
 console.log(`\n${String(checks - failures.length)}/${String(checks)} checks passed`);

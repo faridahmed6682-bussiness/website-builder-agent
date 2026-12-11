@@ -255,7 +255,9 @@ await check('L3: plain titles produce no escapes', () => {
 await check('M1: bulk-add rollback setItem is guarded by try/catch', () => {
   // r2p2-s26 M2/M4: the rollback goes through writeListGuarded, whose
   // setItem is try/caught — a quota throw can never escape it.
-  assertPresent(SECRETS, 'writeListGuarded(poolStorageKey(), existing);', 'bulk rollback uses the guarded write');
+  // R2-P3-S26-M4: rollback restores the FRESH base re-read before
+  // the POST, not the stale pre-verify snapshot.
+  assertPresent(SECRETS, 'writeListGuarded(poolStorageKey(), freshBase);', 'bulk rollback uses the guarded write');
   const helperIdx = SECRETS.indexOf('const writeListGuarded');
   assert.ok(helperIdx > 0, 'writeListGuarded helper not found');
   const helper = SECRETS.slice(helperIdx, helperIdx + 400);
