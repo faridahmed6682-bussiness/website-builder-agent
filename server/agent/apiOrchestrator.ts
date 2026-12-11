@@ -10,7 +10,7 @@ import { matchSkillsForPrompt, getSkillByName } from "./skillsRegistry.ts";
 import { autoDeployWebsiteFromText, getNexusSystemInstruction, prepareGeminiHistoryAndLastMessage, type SystemInstructionOptions } from "./websiteDeployer.ts";
 import { routeTurnModel, turnReasoningEffort, classifyTask, modeTurnTask, cheapChain, chatOnce, chatChain, firstCheapOpenRouterFreeModel, type PlanningEffort } from "./llmClient.ts";
 import { getRouterApiKey, isRouterKeyVisibleTo, NO_PROVIDER_KEYS_MESSAGE, NO_PROVIDER_KEYS_CODE, KEY_POOL_READ_FAILED_MESSAGE } from "../router/keys.ts";
-import { decideIntent, getCasualSystem, TASK_VERBS, URL_OR_CODE_RE, isMidTaskConfirmation, detectPreferredBuildStack, type BuildStack } from "./intentGate.ts";
+import { decideIntent, getCasualSystem, TASK_VERBS, hasUrlOrCodeSignal, isMidTaskConfirmation, detectPreferredBuildStack, type BuildStack } from "./intentGate.ts";
 import { loadPerChatMemory, buildPerChatMemoryBlock, recordChatTurn } from "./perChatMemory.ts";
 import { buildBasePrompt, loadPersona } from "./persona.ts";
 import { matchDirectCommand, resolveBrowserWork, getCachedToolResult, setCachedToolResult, applyDirectEdit } from "./directTools.ts";
@@ -3319,11 +3319,22 @@ export async function executeToolWithLiveEvents(
               addLlmStep(execCtx.usageLedger, { kind: 'vision', agent: 'vision', model: desc.model, tier: costTierOfModel(desc.model), promptTokens: 1000, completionTokens: estimateTokens(desc.text), estimated: true, note: 'live view after browser action (login page, text-described)' });
             }
             attached = true;
-          } catch { /* fall through to frame vision */ }
+          } catch { /* text description failed — handled below, never by screenshot */ }
         }
 
-        if (!attached) {
-          const frame = !isLoginUrl && secondaryRes.status === 'fulfilled'
+        // R2-P3-S11-M5: a KNOWN login page whose text description
+        // failed (or whose page-text fetch rejected) must never fall
+        // through to frame vision — that sent the sign-in screenshot
+        // to the vision chain, breaking the "never a screenshot"
+        // invariant. Attach an honest note instead; the frame path
+        // below runs only for non-login pages.
+        if (!attached && isLoginUrl) {
+          toolResult = { liveView: '(login page — could not describe from page text; no screenshot sent)', ...(liveElements ? { liveElements } : {}), ...toolResult };
+          attached = true;
+        }
+
+        if (!attached && !isLoginUrl) {
+          const frame = secondaryRes.status === 'fulfilled'
             ? (secondaryRes.value as { image: string })
             : await getLiveFrame(liveId).catch(() => null);
           const b64 = (frame?.image || '').replace(/^data:image\/\w+;base64,/, '');
@@ -3815,9 +3826,9 @@ function isCasualOrConversationalOnly(promptText: string): boolean {
   // with a trailing bare `|[/\\]`, which matched ANY "/" — the precise
   // pattern the M2 fix removed from the intent gate ("and/or", "yes/no",
   // "50/50", "12/25" all returned "not casual" here). It now shares
-  // URL_OR_CODE_RE from intentGate.ts, so the two slash rules cannot
-  // drift apart again.
-  if (URL_OR_CODE_RE.test(trimmed)) {
+  // hasUrlOrCodeSignal from intentGate.ts, so the two slash rules
+  // cannot drift apart again.
+  if (hasUrlOrCodeSignal(trimmed)) {
     return false;
   }
   if (isActionOrBuildPrompt(trimmed)) {
@@ -10246,10 +10257,16 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
             lastMessage += `\n\n[LIVE VIEW — login page, described from page text (no screenshot sent):\n${desc.text.slice(0, 1200)}]`;
             addLlmStep(usageLedger, { kind: 'vision', agent: 'vision', model: desc.model, tier: costTierOfModel(desc.model), promptTokens: 1000, completionTokens: estimateTokens(desc.text), estimated: true, note: 'live view on browser open (login page, text-described)' });
             attached = true;
-          } catch { /* fall through to frame vision */ }
+          } catch { /* text description failed — handled below, never by screenshot */ }
         }
-        if (!attached) {
-          const frame = !isLoginOpen && secondaryRes.status === 'fulfilled'
+        // R2-P3-S11-M5: same gate as the post-action attach — a known
+        // login page never falls through to a screenshot.
+        if (!attached && isLoginOpen) {
+          lastMessage += `\n\n[LIVE VIEW — login page; could not describe from page text, and no screenshot was sent.]`;
+          attached = true;
+        }
+        if (!attached && !isLoginOpen) {
+          const frame = secondaryRes.status === 'fulfilled'
             ? (secondaryRes.value as { image: string })
             : await getLiveFrame(browserWorkLiveSessionId).catch(() => null);
           const b64 = (frame?.image || '').replace(/^data:image\/\w+;base64,/, '');

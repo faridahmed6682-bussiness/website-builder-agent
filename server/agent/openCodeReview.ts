@@ -69,9 +69,14 @@ function capText(text: string, n: number): string {
  * R2-P2-S11-L6: anchored to the `ocr version` label (or a bare
  * whole-output version) — the first `x.y.z` anywhere let another
  * component's version (e.g. a runtime version printed first)
- * satisfy the 1.11.1 advisory floor for an older ocr. */
+ * satisfy the 1.11.1 advisory floor for an older ocr.
+ * R2-P3-S11-L6: the label must be `ocr version` (or `ocr vX.Y.Z`)
+ * specifically — any `ocr` mention followed within 30 chars by a
+ * version let "ocr (built with go 1.22.0) version 1.9.0" parse as
+ * the runtime's 1.22.0 and satisfy the floor for an older binary. */
 export function parseOcrVersion(output: string): string | null {
-  const labelled = /\bocr\b[^0-9\n]{0,30}?(\d+)\.(\d+)\.(\d+)/i.exec(output);
+  const labelled = /\bocr\s+version\b[^0-9\n]{0,20}?(\d+)\.(\d+)\.(\d+)/i.exec(output)
+    ?? /\bocr\s+v(\d+)\.(\d+)\.(\d+)/i.exec(output);
   if (labelled) return `${labelled[1]}.${labelled[2]}.${labelled[3]}`;
   const bare = /^\s*v?(\d+)\.(\d+)\.(\d+)\s*$/.exec(output);
   return bare ? `${bare[1]}.${bare[2]}.${bare[3]}` : null;
@@ -144,12 +149,19 @@ const DELEGATE_FILE_EXT_RE = /\.(tsx?|jsx?|mts|cts|js|css|scss|html|json|md|py|g
 
 /** A delegate-preview entry counts as a file only with a path
  * separator or a known source extension, no whitespace, and no
- * leading dash (flag-shaped entries are never file paths). */
+ * leading dash (flag-shaped entries are never file paths).
+ * R2-P3-S11-L6: absolute paths and parent-escaping (`..`) entries
+ * are rejected too — delegate files are repo-relative, and
+ * "../etc/passwd" / "/etc/passwd" must never reach the argv. */
 function isDelegateFilePath(entry: string): boolean {
-  return entry.length > 0 && !entry.startsWith('-') && !/\s/.test(entry) && (entry.includes('/') || DELEGATE_FILE_EXT_RE.test(entry));
+  if (entry.length === 0 || entry.startsWith('-') || /\s/.test(entry)) return false;
+  if (entry.startsWith('/') || entry.startsWith('\\') || entry.startsWith('~') || /^[A-Za-z]:/.test(entry)) return false;
+  if (entry.split(/[/\\]/).includes('..')) return false;
+  return entry.includes('/') || DELEGATE_FILE_EXT_RE.test(entry);
 }
 
-function parseDelegateFiles(stdout: string): string[] {
+/** Exported for tests (R2-P3-S11-L6 path-filter pins). */
+export function parseDelegateFiles(stdout: string): string[] {
   const trimmed = stdout.trim();
   if (!trimmed) return [];
   try {
