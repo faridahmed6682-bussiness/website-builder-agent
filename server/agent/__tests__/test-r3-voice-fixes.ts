@@ -169,7 +169,7 @@ check('R3-3: closeSocket() settles the pending connect with false', () => {
 check('R3-4: the next chunk is prefetched only after the current fetch resolves', () => {
   assertOrder(
     TTS_PLAYER,
-    'const { audioBase64, sampleRate } = await fetchP;',
+    'fetched = await fetchP;',
     'nextFetch = fetchChunk(chunkIndex + 1);',
     'speakReply must await the current chunk before starting the next fetch',
   );

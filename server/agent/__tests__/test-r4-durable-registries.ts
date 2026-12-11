@@ -425,7 +425,11 @@ await check('H2: the pairing registry + session owners survive a redeploy', asyn
   assert.strictEqual(pairingsHydrated.fromCloud, true, 'pairings must come from the cloud record');
   assert.strictEqual(isOwnerPairing(PAIRING_OWNER), true, 'the owner pairing must survive a redeploy');
   assert.strictEqual(isOwnerPairing(PAIRING_B), false, 'a second pairing must still not be the owner');
-  assert.strictEqual(getSessionOwner('session_x'), PAIRING_OWNER, 'the session owner must survive a redeploy');
+  // R2-P3-S16-M1: an owner pairing's claim is recorded into the
+  // shared legacy pool, so the surviving owner reads 'legacy' —
+  // access assertions below pin that the owner pairing (and only
+  // it, besides legacy) keeps access after the redeploy.
+  assert.strictEqual(getSessionOwner('session_x'), 'legacy', 'the session owner (legacy pool) must survive a redeploy');
   assert.strictEqual(ensureSessionAccess('session_x', PAIRING_OWNER), true, 'the owner keeps access');
   assert.strictEqual(ensureSessionAccess('session_x', PAIRING_B), false, 'a second pairing still cannot use the owner session');
 });
