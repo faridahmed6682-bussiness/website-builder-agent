@@ -338,6 +338,11 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   const [readerBusy, setReaderBusy] = useState(false);
   const [readerError, setReaderError] = useState<string | null>(null);
   const [translatedText, setTranslatedText] = useState<string | null>(null);
+  // R2-P2-S11-M4: partial-translation warning (failed/empty chunks,
+  // capped page text) shown above the translated text — the route
+  // always returned the counters, the panel dropped them and a
+  // partial translation looked complete.
+  const [translateWarning, setTranslateWarning] = useState<string | null>(null);
   const [translateLang, setTranslateLang] = useState('bn');
   const [translateBusy, setTranslateBusy] = useState(false);
   const [pdfBusy, setPdfBusy] = useState(false);
@@ -1623,6 +1628,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     if (!activeTab) return;
     setReaderOpen(true);
     setTranslatedText(null);
+    setTranslateWarning(null);
     setReaderError(null);
     setReaderBusy(true);
     try {
@@ -1668,6 +1674,20 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
         return;
       }
       setTranslatedText(text);
+      // R2-P2-S11-M4: surface missing passages / truncation, same
+      // wording as the agent tool's note (nexusTools execBrowserTranslate).
+      const failed = typeof json.failedChunks === 'number' ? json.failedChunks : 0;
+      const skipped = typeof json.skippedEmptyChunks === 'number' ? json.skippedEmptyChunks : 0;
+      const totalChunks = typeof json.chunks === 'number' ? json.chunks : 0;
+      const notes: string[] = [];
+      const missing = failed + skipped;
+      if (missing > 0) {
+        notes.push(`${String(missing)} of ${String(totalChunks)} passage${totalChunks === 1 ? '' : 's'} could not be translated and ${missing === 1 ? 'is' : 'are'} missing from the text below`);
+      }
+      if (json.truncated === true) {
+        notes.push('the page text was capped, so only the first part of the page was translated');
+      }
+      setTranslateWarning(notes.length > 0 ? `Partial translation: ${notes.join('; ')}.` : null);
       if (typeof json.targetLang === 'string' && json.targetLang) setTranslateLang(json.targetLang);
     } catch (err) {
       if (myId !== translateReqIdRef.current) return;
@@ -2652,7 +2672,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
               </select>
             )}
             <button
-              onClick={() => { setReaderOpen(false); setTranslatedText(null); setReaderError(null); }}
+              onClick={() => { setReaderOpen(false); setTranslatedText(null); setTranslateWarning(null); setReaderError(null); }}
               className="p-1 text-slate-400 hover:text-white rounded-md transition-colors cursor-pointer flex-shrink-0"
               title="Close reader"
               aria-label="Close reader"
@@ -2665,7 +2685,12 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
           ) : readerError ? (
             <p className="text-[11px] text-amber-300">{readerError}</p>
           ) : (
-            <p className="text-xs text-slate-300 whitespace-pre-wrap leading-relaxed">{translatedText ?? readerText}</p>
+            <>
+              {translatedText !== null && translateWarning && (
+                <p className="text-[11px] text-amber-300 mb-1">{translateWarning}</p>
+              )}
+              <p className="text-xs text-slate-300 whitespace-pre-wrap leading-relaxed">{translatedText ?? readerText}</p>
+            </>
           )}
         </div>
       )}

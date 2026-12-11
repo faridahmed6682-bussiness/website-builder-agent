@@ -127,6 +127,29 @@ echo "unknown command: $*" >&2; exit 2`;
   console.log('failing delegate preview: skipped with reason, brief unchanged, no throw');
 }
 
+// --- 5b. R2-P2-S11-L6: wrong-component version + flag-shaped JSON files -----
+{
+  const script = `if [ "$1" = "--version" ]; then printf 'go version 9.9.9\nocr version 1.10.0\n'; exit 0; fi
+echo "unknown command: $*" >&2; exit 2`;
+  const bin = await writeStubOcr(path.join(tmpDir, 'bin-wrong-version'), script);
+  process.env.OCR_CLI_PATH = bin;
+  const resolved = await resolveOcrBinary();
+  assert.strictEqual(resolved.version, '1.10.0', `the ocr-labelled version must win over an earlier component version, got ${resolved.version ?? ''}`);
+  assert.strictEqual(resolved.available, false, 'ocr 1.10.0 must be refused even when another component prints 9.9.9 first');
+  console.log('wrong-component version first: ocr label wins, floor enforced');
+}
+{
+  const script = `if [ "$1" = "--version" ]; then echo "ocr version 1.12.0"; exit 0; fi
+if [ "$1" = "delegate" ] && [ "$2" = "preview" ]; then echo '["--help", "-rf", "a b.ts", "1.11.1", "src/a.ts"]'; exit 0; fi
+if [ "$1" = "delegate" ] && [ "$2" = "rule" ]; then echo "RULES for $3"; exit 0; fi
+echo "unknown command: $*" >&2; exit 2`;
+  const bin = await writeStubOcr(path.join(tmpDir, 'bin-flag-files'), script);
+  process.env.OCR_CLI_PATH = bin;
+  const res = await runOcrDelegation({ cwd: tmpDir });
+  assert.deepStrictEqual(res.files, ['src/a.ts'], `flag-shaped / whitespace / version-like JSON entries must be filtered, got: ${res.files.join(',')}`);
+  console.log('flag-shaped JSON file entries: filtered before delegate rule');
+}
+
 delete process.env.OCR_CLI_PATH;
 
 // --- 6. Source hygiene ----------------------------------------------------------

@@ -65,10 +65,16 @@ function capText(text: string, n: number): string {
   return t.length <= n ? t : `${t.slice(0, n)}…`;
 }
 
-/** Parse the first `x.y.z` in `ocr --version` output, or null. */
+/** Parse the `ocr` version from `ocr --version` output, or null.
+ * R2-P2-S11-L6: anchored to the `ocr version` label (or a bare
+ * whole-output version) — the first `x.y.z` anywhere let another
+ * component's version (e.g. a runtime version printed first)
+ * satisfy the 1.11.1 advisory floor for an older ocr. */
 export function parseOcrVersion(output: string): string | null {
-  const m = /(\d+)\.(\d+)\.(\d+)/.exec(output);
-  return m ? `${m[1]}.${m[2]}.${m[3]}` : null;
+  const labelled = /\bocr\b[^0-9\n]{0,30}?(\d+)\.(\d+)\.(\d+)/i.exec(output);
+  if (labelled) return `${labelled[1]}.${labelled[2]}.${labelled[3]}`;
+  const bare = /^\s*v?(\d+)\.(\d+)\.(\d+)\s*$/.exec(output);
+  return bare ? `${bare[1]}.${bare[2]}.${bare[3]}` : null;
 }
 
 /** Compare two `x.y.z` versions: -1 / 0 / 1. */
@@ -136,6 +142,13 @@ export interface OcrDelegationResult {
  * line ("1.11.1") is not mistaken for a selected file. */
 const DELEGATE_FILE_EXT_RE = /\.(tsx?|jsx?|mts|cts|js|css|scss|html|json|md|py|go|java|kt|kts|rs|c|cc|cpp|h|hpp|vue|svelte|yaml|yml|toml|xml|sh)$/i;
 
+/** A delegate-preview entry counts as a file only with a path
+ * separator or a known source extension, no whitespace, and no
+ * leading dash (flag-shaped entries are never file paths). */
+function isDelegateFilePath(entry: string): boolean {
+  return entry.length > 0 && !entry.startsWith('-') && !/\s/.test(entry) && (entry.includes('/') || DELEGATE_FILE_EXT_RE.test(entry));
+}
+
 function parseDelegateFiles(stdout: string): string[] {
   const trimmed = stdout.trim();
   if (!trimmed) return [];
@@ -147,7 +160,10 @@ function parseDelegateFiles(stdout: string): string[] {
         ? (parsed as { files: unknown[] }).files
         : null);
     if (list) {
-      return list.filter((f): f is string => typeof f === 'string' && f.length > 0);
+      // R2-P2-S11-L6: JSON entries get the same shape filter as line
+      // entries, plus a leading-dash reject — a "-rf"-style entry
+      // would be parsed as a CLI flag by `ocr delegate rule`.
+      return list.filter((f): f is string => typeof f === 'string' && isDelegateFilePath(f.trim())).map((f) => f.trim());
     }
   } catch {
     // Not JSON — fall through to line parsing.
@@ -161,7 +177,7 @@ function parseDelegateFiles(stdout: string): string[] {
   return trimmed
     .split('\n')
     .map((l) => l.trim().replace(/^[*-]\s+/, ''))
-    .filter((l) => l.length > 0 && !/\s/.test(l) && (l.includes('/') || DELEGATE_FILE_EXT_RE.test(l)));
+    .filter(isDelegateFilePath);
 }
 
 /**

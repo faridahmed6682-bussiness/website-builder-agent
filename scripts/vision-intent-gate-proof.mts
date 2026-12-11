@@ -51,6 +51,18 @@ for (const q of [
   'is this real?',
   'এইটা কী?',
   'এটা কেমন?',
+  // R2-P2-S11-M2: imperative verbs, more Bengali deictics, bare shapes.
+  'read this',
+  'translate this',
+  'এটা পড়ো',
+  'ওটা কী?',
+  'এটি কী?',
+  'সেটা কী?',
+  'এখানে কী লেখা?',
+  'কী লেখা আছে?',
+  'what color?',
+  'explain',
+  'describe it',
 ]) {
   ok(`asks about the image -> true: "${q}"`, () => {
     assert.equal(asksAboutImage(q), true, `expected true for "${q}"`);
@@ -64,6 +76,10 @@ for (const q of [
   'this picture is beautiful',
   'build a site like this design',
   '',
+  // R2-P2-S11-L2: bare "it" / unrelated tell+this must not over-trigger.
+  'what time is it?',
+  'how is it going?',
+  'tell me a joke, this is boring',
 ]) {
   ok(`does not ask about the image -> false: "${q}"`, () => {
     assert.equal(asksAboutImage(q), false, `expected false for "${q}"`);

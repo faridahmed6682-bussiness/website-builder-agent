@@ -61,7 +61,7 @@ delete process.env.RENDER_EXTERNAL_URL;
 delete process.env.SITE_URL;
 delete process.env.PUBLIC_URL;
 
-const { isVisionRefusal, isLoginPage, describeLiveView, describeLivePageText, gemmaVisionChain, BROWSER_VISION_SEED } = await import('../vision.ts');
+const { isVisionRefusal, isLoginPage, describeLiveView, describeLivePageText, describeImage, visualQACheck, gemmaVisionChain, BROWSER_VISION_SEED } = await import('../vision.ts');
 const { CHEAP_SEED } = await import('../llmClient.ts');
 const { setCatalogIdsForTests } = await import('../modelChain.ts');
 const { executeNexusTool } = await import('../nexusTools.ts');
@@ -137,6 +137,18 @@ await check('refusal: exact "for security reasons" wording and other refusal phr
   assert.strictEqual(isVisionRefusal(''), false, 'empty text is not a refusal (it is an empty reply)');
 });
 
+await check('R2-P2-S11-L4: generic refusals count, quoted security text does not', () => {
+  for (const r of [
+    'Sorry, I cannot assist with this request.',
+    'I am unable to process this request.',
+    'As an AI, I cannot view images.',
+    'I do not have access to the image.',
+  ]) {
+    assert.strictEqual(isVisionRefusal(r), true, r);
+  }
+  assert.strictEqual(isVisionRefusal('The page shows a banner: sign in for security reasons.'), false, 'quoted page text is not a refusal');
+});
+
 await check('refusal: a real description is NOT a refusal', () => {
   assert.strictEqual(isVisionRefusal('The page shows a login form with a Sign in button and a password field.'), false);
   assert.strictEqual(isVisionRefusal('I cannot see the submit button clearly — it is cut off at the edge.'), false, 'a partial description must not be misread as a refusal');
@@ -156,6 +168,12 @@ await check('login detection: URL markers and visible-text markers', () => {
   assert.strictEqual(isLoginPage('https://example.com/page', 'Welcome to our shop. We sell tea and biscuits.'), false);
   assert.strictEqual(isLoginPage('https://example.com/page'), false);
   assert.strictEqual(isLoginPage(''), false);
+});
+
+await check('R2-P2-S11-L3: header sign-in link alone is not a login page', () => {
+  assert.strictEqual(isLoginPage('https://example.com/', 'Home Products Sign in Cart Checkout'), false);
+  assert.strictEqual(isLoginPage('https://example.com/', 'Home Log in Products'), false);
+  assert.strictEqual(isLoginPage('https://example.com/page', 'Sign in Email Password'), true, 'weak marker + password corroborates');
 });
 
 // ---------------------------------------------------------------------------
@@ -201,6 +219,29 @@ await check('describeLiveView: double refusal throws so callers fall back to pag
   ];
   await assert.rejects(() => describeLiveView('aGVsbG8=', 'sign in'), /refused/, 'a double refusal must throw, never return the refusal as an answer');
   assert.strictEqual(llmCalls.length, 2, 'both legs must have been tried');
+});
+
+await check('R2-P2-S11-M5: describeImage refusal retries Gemma, double refusal throws', async () => {
+  resetLlm();
+  llmReplies = ["I can't describe this image for security reasons.", 'A shop homepage with a green header and product cards.'];
+  const out = await describeImage('aGVsbG8=', 'image/jpeg', { forBuild: false });
+  assert.ok(out.brief.includes('shop homepage'), 'the Gemma brief must be returned, not the refusal');
+  assert.strictEqual(llmCalls.length, 2, 'a refusal must trigger exactly one retry');
+  assert.strictEqual(llmCalls[1].model, 'google/gemma-4-31b-it:free', 'the retry must be Gemma');
+  resetLlm();
+  llmReplies = ["I can't describe this image for security reasons.", 'Sorry, I cannot assist with this request.'];
+  await assert.rejects(() => describeImage('aGVsbG8=', 'image/jpeg', { forBuild: false }), /refused/, 'a double refusal must throw so the text-only fallback engages');
+});
+
+await check('R2-P2-S11-M5: visualQACheck refusal retries Gemma, double refusal throws', async () => {
+  resetLlm();
+  llmReplies = ['Sorry, I cannot assist with this request.', 'PASS'];
+  const qa = await visualQACheck('aGVsbG8=', 'proof page');
+  assert.strictEqual(qa.passed, true, 'the Gemma verdict must be used');
+  assert.strictEqual(llmCalls.length, 2, 'a refusal must trigger exactly one retry');
+  resetLlm();
+  llmReplies = ['Sorry, I cannot assist with this request.', 'As an AI, I cannot view images.'];
+  await assert.rejects(() => visualQACheck('aGVsbG8=', 'proof page'), /refused/, 'a double refusal must throw so QA skips with a reason');
 });
 
 // ---------------------------------------------------------------------------

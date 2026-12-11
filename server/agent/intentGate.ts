@@ -165,7 +165,17 @@ const CONFIRM_RE = /^(yes|yeah|yep|sure|go ahead|continue|proceed|resume|retry|t
 // contains a letter, while dates and decimal divisions are all
 // digits/dots. Exported so the orchestrator's cheap pre-check
 // (isCasualOrConversationalOnly) shares it instead of drifting.
-export const URL_OR_CODE_RE = /https?:\/\/|```|[a-z0-9_-]+\.(tsx?|jsx?|html|css|json|py|md)\b|\b(?=[\w.-]*[A-Za-z])[\w-]+(?:\.[\w-]+)+[/\\][\w./-]*|(?=[/\\][\w./-]*[A-Za-z])(?:[/\\][\w.-]+){2,}/i;
+// R2-P2-S11-M3: the bare path alternative matched any two slash-joined
+// letter segments wherever they sat, so slash-separated word lists
+// ("what does yes/no/maybe mean?", "what is TCP/IP/UDP?") routed to
+// the agent loop. A slash run now looks like a path in context: a
+// leading-slash absolute path not glued to a word ("/usr/local/bin"),
+// a ./ ../ relative path, a drive-letter path, or a relative path
+// whose first segment is a known top-level directory
+// ("src/components/Button"). A generic bare "foo/bar/baz" is
+// ambiguous and falls to the fast-model classifier instead; task
+// verbs in the sentence still route real work to the loop.
+export const URL_OR_CODE_RE = /https?:\/\/|```|[a-z0-9_-]+\.(tsx?|jsx?|html|css|json|py|md)\b|\b(?=[\w.-]*[A-Za-z])[\w-]+(?:\.[\w-]+)+[/\\][\w./-]*|(?<![\w.-])(?:[/\\][\w.-]+){2,}|\b[A-Za-z]:(?:\\[\w.-]+){2,}|(?<![\w.-])\.{1,2}(?:[/\\][\w.-]+)+|\b(?:src|server|projects|public|scripts|docs|components|pages|app|lib|utils|home|usr|etc|var|tmp|Users|Documents|Desktop|workspace|node_modules|dist|build|assets|images|styles|tests|__tests__)(?:[/\\][\w.-]+){2,}/i;
 
 export type HistoryTurn = { role?: string; parts?: Array<{ text?: string } | string>; text?: string; content?: string };
 
@@ -320,6 +330,20 @@ function bengaliTokens(text: string): string[] {
   return (text || '').split(/[^\u0980-\u09FF]+/).filter(Boolean);
 }
 
+// R2-P2-S11-L5: a pure definition OF a time word ("what does today
+// mean?", "explain what latest means", "আজ মানে কি") names the time
+// word as the TOPIC, not a recency signal — the update/আপডেট
+// carve-outs below never covered the other time words. Narrow shapes
+// only: the time word must sit in the definition slot, so "explain
+// what is happening today" and "what is the latest update" stay
+// time-sensitive. The Bengali shape is the strong মানে/অর্থ/বলতে…
+// বোঝায়/কি জিনিস form — NOT the আপডেট-anchored branch, so
+// "আজকের আপডেট কি" stays a task.
+const TIME_WORD_DEFINITION_RE =
+  /\bwhat does (?:today|now|latest|current|tonight|tomorrow|yesterday) mean\b|\b(?:explain|define)\b[^.?!]{0,40}?\b(?:today|now|latest|current|tonight|tomorrow|yesterday)\b[^.?!]{0,20}?\b(?:mean|means|meaning|definition)\b|\bwhat (?:is|are) (?:a |an |the )?(?:today|now|latest|current|tonight|tomorrow|yesterday|this week|this month)\s*[?.!]*$|\b(?:today|latest|current|tonight|tomorrow|yesterday)\s+(?:mean|means|meaning|definition)\b/i;
+const PURE_DEFINITION_BN_STRONG_RE =
+  /(মানে|অর্থ)\s*(কি|কী)(?:\s|$|[?।!])|(বলতে)\s*(কি|কী)\s*(বোঝা[য়য]|বুঝা[য়য])|(কি|কী)\s*(জিনিস)(?:\s|$|[?।!])/;
+
 /**
  * True when the prompt is a time-sensitive question that needs the
  * agent loop (and web_search). Time words alone suffice; a topic word
@@ -329,6 +353,7 @@ function bengaliTokens(text: string): string[] {
  */
 export function isCurrentQuestion(prompt: string): boolean {
   const bn = bengaliTokens(prompt);
+  if (TIME_WORD_DEFINITION_RE.test(prompt) || PURE_DEFINITION_BN_STRONG_RE.test(prompt)) return false;
   const hasOtherTimeWord = /\b(today|now|latest|current|tonight|tomorrow|yesterday|this week|this month)\b/i.test(prompt);
   if (hasOtherTimeWord) return true;
   // M3 (slice 11): `live` as a recency signal only in the collocation

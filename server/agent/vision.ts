@@ -70,6 +70,29 @@ export async function describeImage(
   });
   const brief = (text || '').trim();
   if (!brief) throw new Error('Vision model returned an empty description.');
+  // R2-P2-S11-M5: a refusal is TEXT, not an error — returning it as the
+  // brief fed "I can't describe this image…" to the builder as the
+  // design brief. Mirror describeLiveView: retry once on the
+  // Gemma-only chain, then throw so the caller's honest text-only
+  // fallback engages.
+  if (isVisionRefusal(brief)) {
+    const retry = await chatOnce({
+      system: forBuild ? VISION_SYSTEM : CASUAL_IMAGE_SYSTEM,
+      user: forBuild
+        ? 'Describe this design image as a website build brief.'
+        : 'Describe what is in this image, briefly and concretely.',
+      imageBase64,
+      imageMime: mime,
+      chain: gemmaVisionChain(),
+      maxTokens: forBuild ? 1200 : 600,
+      timeoutMs: 90000,
+    });
+    const second = (retry.text || '').trim();
+    if (!second || isVisionRefusal(second)) {
+      throw new Error('Vision model refused to describe this image.');
+    }
+    return { brief: second, model: retry.model, usage: retry.usage };
+  }
   return { brief, model, usage };
 }
 
@@ -115,7 +138,17 @@ export function browserVisionChain(): string[] {
  * patterns catch the refusal wordings (modelled on the tolerant
  * parseVisualQAVerdict parser below). Exported for tests + callers. */
 const VISION_REFUSAL_RES = [
-  /for security reasons/i,
+  // R2-P2-S11-L4: "for security reasons" alone also matches quoted page
+  // text ("Sign in for security reasons") — it counts only with a
+  // first-person refusal verb in the same sentence, either order.
+  /\bi (?:can't|cannot|won't|will not|am unable|am not able)\b[^.]{0,80}\bfor security reasons\b/i,
+  /\bfor security reasons\b[^.]{0,80}\bi (?:can't|cannot|won't|will not|am unable|am not able)\b/i,
+  // R2-P2-S11-L4: generic refusal shapes with no image object.
+  /^\s*(?:sorry|i'?m sorry)\b[^.]{0,40}?\bi (?:can't|cannot|won't|will not|am unable|am not able)\b/i,
+  /^\s*as an ai\b[^.]{0,80}?\b(?:can't|cannot|unable to|not able to)\b/i,
+  /\b(?:i am|i'm) unable to (?:process|help with|assist with|complete) (?:this|that|your) (?:request|task|image|screenshot|page)\b/i,
+  /(?:can't|cannot|unable to|not able to)\s+(?:view|see|read|process)\s+(?:images|screenshots|photos|pictures)\b/i,
+  /\bi (?:don't|do not) have access to (?:this|the|that)?\s*(?:image|screenshot|page|photo|picture)\b/i,
   /unable to help with this image/i,
   /(?:can't|cannot|unable to|not able to)\s+describe\s+(?:this|the|that)?\s*(?:image|screenshot|page|content)\b/i,
   /i(?:'m| am) (?:unable|not able) to (?:describe|help|assist)(?:\s+\w+){0,4}?\s*(?:this|the)?\s*(?:image|screenshot|page|content)\b/i,
@@ -147,9 +180,14 @@ export function isVisionRefusal(text: string): boolean {
  * ever reads, types, or submits credentials; login pages are
  * describe-only. */
 const LOGIN_URL_RE = /\/(login|log-in|sign-?in|signin|auth|oauth|account|signup|sign-up|register|challenge|otp|verify|verification|reset-password|forgot-password)\b/i;
-const LOGIN_TEXT_RES = [
-  /\bsign in\b/i,
-  /\blog ?in\b/i,
+// R2-P2-S11-L3: a bare "sign in" / "log in" is a WEAK marker — most
+// commercial homepages carry it as a header link, and classifying
+// them as login pages disabled screenshot vision there. A weak
+// marker counts only with a corroborating signal (password field /
+// forgot / continue-with / create-account / verification); the
+// strong markers below count on their own.
+const LOGIN_WEAK_TEXT_RE = /\b(?:sign in|log ?in)\b/i;
+const LOGIN_STRONG_TEXT_RES = [
   /continue with (google|facebook|apple|github|email)/i,
   /forgot (your )?password/i,
   // BRW-M6: sign-up / challenge / OTP pages are login pages too.
@@ -157,12 +195,17 @@ const LOGIN_TEXT_RES = [
   /two-step verification/i,
   /verification code/i,
 ];
+const LOGIN_CORROBORATING_RES = [
+  /\bpassword\b/i,
+  ...LOGIN_STRONG_TEXT_RES,
+];
 
 export function isLoginPage(url: string, pageText?: string): boolean {
   if (url && LOGIN_URL_RE.test(url)) return true;
   const text = pageText || '';
   if (!text) return false;
-  return LOGIN_TEXT_RES.some((re) => re.test(text));
+  if (LOGIN_STRONG_TEXT_RES.some((re) => re.test(text))) return true;
+  return LOGIN_WEAK_TEXT_RE.test(text) && LOGIN_CORROBORATING_RES.some((re) => re.test(text));
 }
 
 /** Gemma-only retry chain for a refused vision call: the free Gemma 4
@@ -296,11 +339,23 @@ const VISUAL_QA_DEFECT_RE = /\b(clipped|clip|overlap(?:s|ping|ped)?|broken|cut o
 // cross a clause boundary (, . ;) — a real defect after one ("no
 // issues, but the footer is clipped") still fails. "nothing" ("nothing
 // is broken") and "free of" ("free of defects") are negation heads too.
-const DEFECT_WORD_SRC = String.raw`(defect\w*|issue\w*|problem\w*|clipped|clip|overlap\w*|broken|overflow\w*|scroll\w*|missing|blank|hidden|truncated|distorted|garbled|unreadable|misalign\w*|cropped|cut\s*off|cutoff)`;
+// R2-P2-S11-M1: the repeat over-reached — a comma-less contrast clause
+// naming a REAL defect ("no issues and footer clipped", "not clipped
+// but broken", "not perfect but clipped") was stripped whole, so a
+// flagged site PASSed. The negated span now stops at contrast words
+// (but/however/except/although/yet) in the leading segment, and the
+// repeat joins a further defect word only directly ("or/and" +
+// defect, or bare adjacency) or after filler words closed by "or"
+// ("broken images or missing text") — never "and" + a new subject.
+// R2-P2-S11-L1: `invisible` joins the strip list (it was only in the
+// defect test), `never` and `n't` ("isn't broken") are negation
+// heads, and `<defect>-free` compounds ("defect-free") strip too.
+const DEFECT_WORD_SRC = String.raw`(defect\w*|issue\w*|problem\w*|clipped|clip|overlap\w*|broken|overflow\w*|scroll\w*|missing|blank|hidden|invisible|truncated|distorted|garbled|unreadable|misalign\w*|cropped|cut\s*off|cutoff)`;
 const NEGATED_DEFECT_RE = new RegExp(
-  `\\b(?:no|nothing|without|zero|none|not|free\\s+of)\\b[^,.;]{0,40}?\\b${DEFECT_WORD_SRC}\\b(?:\\s+(?:(?:or|and)\\s+)?(?:\\w+\\s+){0,2}?${DEFECT_WORD_SRC}\\b)*`,
+  `\\b(?:no|nothing|without|zero|none|not|never|free\\s+of)\\b(?:(?!\\b(?:but|however|except|although|yet)\\b)[^,.;]){0,40}?\\b${DEFECT_WORD_SRC}\\b(?:\\s+(?:or|and)\\s+${DEFECT_WORD_SRC}\\b|\\s+${DEFECT_WORD_SRC}\\b|\\s+(?:\\w+\\s+){1,2}?or\\s+${DEFECT_WORD_SRC}\\b)*|\\b\\w+n't\\b(?:(?!\\b(?:but|however|except|although|yet)\\b)[^,.;]){0,40}?\\b${DEFECT_WORD_SRC}\\b`,
   'gi',
 );
+const DEFECT_FREE_RE = /\b(?:defect|issue|problem|clip|overflow|scroll|error|bug|glitch)s?-free\b/gi;
 const PRAISED_SCROLL_RE = /\b(scroll\w*|overflow\w*)\s+(smoothly|fine|well|correctly|normally|as expected)\b/gi;
 
 export function parseVisualQAVerdict(raw: string): { passed: boolean; findings: string } {
@@ -313,7 +368,7 @@ export function parseVisualQAVerdict(raw: string): { passed: boolean; findings: 
     // Substantive text after a PASS prefix: fail when it names a
     // defect ("PASS, but the footer text is clipped"), otherwise a
     // clean pass with a harmless caveat.
-    const cleaned = rest.replace(NEGATED_DEFECT_RE, '').replace(PRAISED_SCROLL_RE, '');
+    const cleaned = rest.replace(NEGATED_DEFECT_RE, '').replace(DEFECT_FREE_RE, '').replace(PRAISED_SCROLL_RE, '');
     if (VISUAL_QA_DEFECT_RE.test(cleaned)) return { passed: false, findings: rest };
     return { passed: true, findings: '' };
   }
@@ -343,6 +398,27 @@ export async function visualQACheck(imageBase64: string, task: string): Promise<
   });
   const raw = (text || '').trim();
   if (!raw) throw new Error('Vision model returned an empty visual-QA verdict.');
+  // R2-P2-S11-M5: a refusal is not a verdict — parsed as one it became
+  // a repair-round "finding" the coder was asked to fix. Retry once
+  // on the Gemma-only chain (describeLiveView precedent), then throw
+  // so the caller skips QA with a reason.
+  if (isVisionRefusal(raw)) {
+    const retry = await chatOnce({
+      system: VISUAL_QA_SYSTEM,
+      user: `Visual QA for this built site (${task}). Start your reply with PASS or ISSUES: as instructed.`,
+      imageBase64,
+      imageMime: 'image/jpeg',
+      chain: gemmaVisionChain(),
+      maxTokens: 800,
+      timeoutMs: 60000,
+    });
+    const second = (retry.text || '').trim();
+    if (!second || isVisionRefusal(second)) {
+      throw new Error('Vision model refused the visual-QA check.');
+    }
+    const verdict = parseVisualQAVerdict(second);
+    return { passed: verdict.passed, findings: verdict.findings, model: retry.model, usage: retry.usage };
+  }
   const verdict = parseVisualQAVerdict(raw);
   return { passed: verdict.passed, findings: verdict.findings, model, usage };
 }
@@ -358,20 +434,39 @@ export async function visualQACheck(imageBase64: string, task: string): Promise<
 // attached image. A bare greeting or praise ("hi", "nice pic!") does
 // not: the image is incidental there and no vision call is warranted.
 const IMAGE_NOUN_RE = /\b(image|picture|photo|screenshot|pic|design)\b|ছবি|স্ক্রিনশট|ডিজাইন/i;
-const IMAGE_QUESTION_RE = /[?？]|\b(what|describe|tell|show|explain|look|see|how|why)\b|কী|কি|ব্যাখ্যা|বুঝিয়ে|বুঝিয়ে|দেখো|বলো/i;
+// R2-P2-S11-M2: imperative image verbs count as the question shape —
+// "read this" / "translate this" / "এটা পড়ো" carry no "?" and no
+// what/describe verb, so the casual turn answered blind.
+const IMAGE_QUESTION_RE = /[?？]|\b(what|describe|tell|show|explain|look|see|how|why|read|translate|ocr)\b|কী|কি|ব্যাখ্যা|বুঝিয়ে|বুঝিয়ে|দেখো|বলো|পড়ো|পড়ুন|অনুবাদ/i;
 // R2-P1-S11-M2: deictic reference to the attached image — "this" /
-// "that" / "it", এইটা / এটা / ওইটা. The most natural questions about
-// an uploaded image use a pronoun, not an image noun ("what is this?",
+// "that", এইটা / এটা / ওইটা. The most natural questions about an
+// uploaded image use a pronoun, not an image noun ("what is this?",
 // "describe this", "এইটা কী?").
-const IMAGE_DEICTIC_RE = /\b(this|that|it)\b|এইটা|এটা|ওইটা/i;
+// R2-P2-S11-M2: more Bengali deictics (ওটা / এটি / ওটি / সেটা /
+// এখানে — "ওটা কী?", "এখানে কী লেখা?").
+// R2-P2-S11-L2: bare "it" is NOT a deictic here — "what time is it?",
+// "how is it going?" over-triggered a vision call. "it" counts only
+// as the object of a perception verb ("describe it", "read it").
+const IMAGE_DEICTIC_RE = /\b(this|that)\b|এইটা|এটা|ওইটা|ওটা|এটি|ওটি|সেটা|এখানে/i;
+const IMAGE_IT_OBJECT_RE = /\b(describe|explain|read|translate|show|look at|see)\s+(it|this|that)\b|\btell me about\s+(it|this|that)\b/i;
+// R2-P2-S11-L2: the deictic branch uses a NARROWER question set than
+// the image-noun branch — bare tell/show/how/why anywhere in the
+// sentence over-triggered ("tell me a joke, this is boring").
+const IMAGE_DEICTIC_QUESTION_RE = /[?？]|\b(what|describe|explain|look|see|read|translate|ocr)\b|কী|কি|ব্যাখ্যা|বুঝিয়ে|বুঝিয়ে|দেখো|বলো|পড়ো|পড়ুন|অনুবাদ/i;
+// R2-P2-S11-M2: bare shapes that only make sense about the attached
+// image — "কী লেখা আছে?" / "what is written?" / "what color?" / a
+// bare "explain" / "read" / "translate".
+const IMAGE_BARE_ASK_RE = /কী\s*লেখা|কি\s*লেখা|লেখা\s*আছে|\bwhat(?:'s| is)?\s+(?:\w+\s+){0,3}?written\b|^\s*what\s+colou?r\b[^.?!]{0,20}\??\s*$|^\s*(explain|describe|read|translate|ocr)\s*[?.!]*$/i;
 
 export function asksAboutImage(prompt: string): boolean {
   const text = (prompt || '').trim();
   if (!text) return false;
+  if (IMAGE_BARE_ASK_RE.test(text)) return true;
+  if (IMAGE_IT_OBJECT_RE.test(text)) return true;
   if (IMAGE_NOUN_RE.test(text) && IMAGE_QUESTION_RE.test(text)) return true;
   // Deictic + question/describe shape: the pronoun IS the reference,
   // and this function is only consulted when an image is actually
-  // attached, so it unambiguously refers to the image. A bare-praise
-  // shape ("nice, this!") has no question verb / "?" and still fails.
-  return IMAGE_DEICTIC_RE.test(text) && IMAGE_QUESTION_RE.test(text);
+  // attached, so it refers to the image. A bare-praise shape ("nice,
+  // this!") has no question verb / "?" and still fails.
+  return IMAGE_DEICTIC_RE.test(text) && IMAGE_DEICTIC_QUESTION_RE.test(text);
 }

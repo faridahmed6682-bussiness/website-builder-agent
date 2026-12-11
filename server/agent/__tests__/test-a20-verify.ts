@@ -202,6 +202,27 @@ await check('R2-P1-S11-M1: a real defect after a negation still fails', () => {
   assert.equal(v.passed, false, 'caveat naming a defect must fail');
   assert.ok(v.findings.includes('clipped'), `finding kept: ${v.findings}`);
 });
+await check('R2-P2-S11-M1: comma-less contrast caveat after a negation still fails', () => {
+  for (const v of [
+    'PASS, no issues and footer clipped',
+    'PASS, not clipped but broken',
+    'PASS, no defects but hero broken',
+    'PASS, not perfect but clipped',
+  ]) {
+    assert.equal(parseVisualQAVerdict(v).passed, false, v);
+  }
+});
+await check('R2-P2-S11-L1: invisible / -free / isn\'t / never negations pass', () => {
+  for (const v of [
+    'PASS, no invisible text',
+    'PASS, defect-free',
+    'PASS, issue-free',
+    "PASS, isn't broken",
+    'PASS, never clipped',
+  ]) {
+    assert.deepEqual(parseVisualQAVerdict(v), { passed: true, findings: '' }, v);
+  }
+});
 await check('R2-P1-S11-L1/L2: describeLiveView / visualQACheck throw on an empty image', async () => {
   for (const fn of [describeLiveView, visualQACheck]) {
     for (const bad of ['', '   ']) {

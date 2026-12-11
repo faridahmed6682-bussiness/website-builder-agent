@@ -240,6 +240,13 @@ await check('splitTranslateChunks: short text stays whole, long text splits capp
   }
 });
 
+await check('R2-P2-S11-L7: non-positive / NaN chunk cap clamps instead of hanging or ignoring the cap', () => {
+  assert.ok(splitTranslateChunks('hello world this is text', 0).length >= 1, 'cap 0 must terminate');
+  assert.ok(splitTranslateChunks('hello world', -5).length >= 1, 'negative cap must terminate');
+  const nanChunks = splitTranslateChunks('x'.repeat(7000), Number.NaN);
+  assert.ok(nanChunks.length >= 3 && nanChunks.every((c) => c.length <= 3000), 'NaN cap must fall back to the default cap');
+});
+
 await check('translateText: returns the model translation in Bengali by default', async () => {
   const out = await translateText('Hello world. This is a test page.', undefined);
   assert.strictEqual(out.targetLang, 'bn');
@@ -499,6 +506,11 @@ await check('LiveBrowserPanel: reader, translate, PDF/print, ad-block, viewport,
     'handleViewportToggle',
     'readerOpen',
     'translatedText',
+    // R2-P2-S11-M4: partial-translation counters must reach the overlay.
+    'translateWarning',
+    'json.failedChunks',
+    'json.skippedEmptyChunks',
+    'json.truncated',
     'translateLang',
     'adblockById',
     'viewportMobileById',

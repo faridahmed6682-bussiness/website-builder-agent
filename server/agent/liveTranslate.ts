@@ -85,19 +85,23 @@ export interface TranslateChunk {
  * then sentence ends, then a hard cut — never an empty chunk, never
  * over the cap. Pure function — exported for tests. */
 export function splitTranslateChunksDetailed(text: string, maxChars = MAX_TRANSLATE_CHUNK_CHARS): TranslateChunk[] {
+  // R2-P2-S11-L7 (also covers S18-L7): a non-positive cap looped
+  // forever (cut stayed 0, rest never shrank) and NaN silently
+  // ignored the cap. Clamp to the default chunk size.
+  const cap = Number.isFinite(maxChars) && maxChars >= 1 ? Math.floor(maxChars) : MAX_TRANSLATE_CHUNK_CHARS;
   const chunks: TranslateChunk[] = [];
   const push = (piece: string, sep: string): void => {
     const trimmed = piece.trim();
     if (trimmed) chunks.push({ text: trimmed, sep });
   };
   let rest = (text || '').replace(/\r\n/g, '\n');
-  while (rest.length > maxChars) {
-    const window = rest.slice(0, maxChars);
+  while (rest.length > cap) {
+    const window = rest.slice(0, cap);
     // Prefer a paragraph break, then a sentence end, then a space.
     let cut = window.lastIndexOf('\n\n');
-    if (cut < maxChars / 2) cut = window.lastIndexOf('. ');
-    if (cut < maxChars / 2) cut = window.lastIndexOf('\n');
-    if (cut < maxChars / 2) cut = window.lastIndexOf(' ');
+    if (cut < cap / 2) cut = window.lastIndexOf('. ');
+    if (cut < cap / 2) cut = window.lastIndexOf('\n');
+    if (cut < cap / 2) cut = window.lastIndexOf(' ');
     // The separator is what stood at the cut point in the source:
     // a paragraph break stays a paragraph break, a sentence end
     // stays a single space, a hard cut stays glued (mid-word).
@@ -108,7 +112,7 @@ export function splitTranslateChunksDetailed(text: string, maxChars = MAX_TRANSL
       else if (window[cut] === ' ') sep = ' ';
       else if (window[cut] === '\n') sep = '\n';
     }
-    if (cut <= 0) cut = maxChars;
+    if (cut <= 0) cut = cap;
     else if (window[cut] === ' ') cut += 1;
     else if (window.slice(cut, cut + 2) === '. ') cut += 2;
     else if (window.slice(cut, cut + 2) === '\n\n') cut += 2;

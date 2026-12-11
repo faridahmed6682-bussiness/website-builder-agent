@@ -255,6 +255,33 @@ await check('S11-M3: real paths and domains still route to the agent loop', () =
   }
 });
 
+// --- R2-P2-S11-M3: slash-separated word lists are not file paths ----------
+await check('S11-M3 (pass2): slash word lists stay out of the agent loop', () => {
+  for (const q of [
+    'what does yes/no/maybe mean?',
+    'he/she/they pronouns?',
+    'what is TCP/IP/UDP?',
+    'what are read/write/execute permissions?',
+    'morning/afternoon/evening greeting?',
+  ]) {
+    assert.notEqual(classifyIntentLocal(q), 'task', q);
+  }
+  for (const q of ['src/components/Button', '/usr/local/bin', 'example.com/page', 'src/index.ts']) {
+    assert.equal(classifyIntentLocal(q), 'task', q);
+  }
+});
+
+// --- R2-P2-S11-L5: definitions of time words are not current questions ---
+await check('S11-L5: pure definitions of time words stay casual', () => {
+  for (const q of ['what does today mean?', 'explain what latest means', 'আজ মানে কি']) {
+    assert.equal(isCurrentQuestion(q), false, q);
+    assert.equal(classifyIntentLocal(q), 'casual', q);
+  }
+  for (const q of ['what is the latest update', 'আজকের খবর', 'আজকের আপডেট কি', 'what is the gold price today?']) {
+    assert.equal(isCurrentQuestion(q), true, q);
+  }
+});
+
 // --- Cleanup ---------------------------------------------------------------
 Date.now = realNow;
 await fs.rm(tmp, { recursive: true, force: true }).catch(() => {});
