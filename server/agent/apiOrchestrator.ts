@@ -11147,7 +11147,9 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
     preloadedBuildContext?.userLessons !== undefined ? Promise.resolve(preloadedBuildContext.userLessons) : readLessons(turnOwnerKey).catch(() => undefined),
     preloadedBuildContext?.persona !== undefined ? Promise.resolve(preloadedBuildContext.persona) : loadPersona(turnOwnerKey).catch(() => undefined),
     preloadedBuildContext?.perChatMem !== undefined ? Promise.resolve(preloadedBuildContext.perChatMem) : sessionId ? loadPerChatMemory(sessionId, turnOwnerKey).catch(() => undefined) : Promise.resolve(undefined),
-    sessionId ? ensureRollingSummary(sessionId, undefined, usageLedger) : Promise.resolve(null),
+    // R2-P3-S17-L7: .catch like every sibling pre-loop read — a summary
+    // failure must degrade to window-only, never reject the whole batch.
+    sessionId ? ensureRollingSummary(sessionId, undefined, usageLedger).catch(() => null) : Promise.resolve(null),
     preloadedBuildContext?.diskStack !== undefined ? Promise.resolve(preloadedBuildContext.diskStack) : !browserWork ? detectSessionDiskBuildStack(sessionId).catch(() => undefined) : Promise.resolve(undefined),
     preloadedBuildContext?.contextNotes !== undefined ? Promise.resolve(preloadedBuildContext.contextNotes) : !browserWork ? collectSessionWorkspaceNotes(sessionId).catch(() => [] as string[]) : Promise.resolve([] as string[]),
     rawTargetUrl
@@ -12806,19 +12808,30 @@ export async function resumeInterruptedChatTurns(): Promise<number> {
     // cancelled (settled to failed at load) had its still-running
     // checkpoint resurrected headlessly after a restart, invisibly
     // burning quota and writing files. Mark it interrupted instead.
-    // Only a checkpoint whose job is absent entirely may resume. If
-    // the job list itself failed to load, job-owned checkpoints are
-    // left untouched for the next boot (fail closed, never guess).
+    // R2-P3-S17-L1: a checkpoint whose job is ABSENT also fails
+    // closed. Absence is not proof the job never existed: an
+    // unreadable/corrupt jobs.json loads as an empty list (listJobs
+    // resolves, so jobsLoadFailed stays false), and a terminal row
+    // can be dropped by the load cap / createJob trim — in each case
+    // the old "absent may resume" rule resurrected exactly the
+    // cancelled work H1 closed. A live job's checkpoint is driven by
+    // the job pump (activeJobIds skip above), so no legitimate
+    // auto-resume needs the absent case; leave it interrupted for
+    // explicit resume. If the job list itself failed to load,
+    // job-owned checkpoints are left untouched for the next boot
+    // (fail closed, never guess).
     if (cp.jobId) {
       if (jobsLoadFailed) continue;
       const job = jobById.get(cp.jobId);
-      if (job && (job.status === 'done' || job.status === 'failed' || job.cancelRequested)) {
-        const note = job.cancelRequested || job.error === 'Cancelled by the user.'
-          ? 'Not auto-resumed at boot: the background job for this turn was cancelled by the user, so the interrupted turn stays stopped. Resume it explicitly (e.g. "Continue") to pick it up again.'
-          : 'Not auto-resumed at boot: the background job for this turn already finished, so the interrupted checkpoint is retired instead of re-driven. Resume it explicitly (e.g. "Continue") to pick it up again.';
+      if (!job || job.status === 'done' || job.status === 'failed' || job.cancelRequested) {
+        const note = !job
+          ? 'Not auto-resumed at boot: the background job record for this turn could not be found (the jobs file may have been unreadable, or the finished job was trimmed), so the interrupted turn stays stopped rather than guessing. Resume it explicitly (e.g. "Continue") to pick it up again.'
+          : job.cancelRequested || job.error === 'Cancelled by the user.'
+            ? 'Not auto-resumed at boot: the background job for this turn was cancelled by the user, so the interrupted turn stays stopped. Resume it explicitly (e.g. "Continue") to pick it up again.'
+            : 'Not auto-resumed at boot: the background job for this turn already finished, so the interrupted checkpoint is retired instead of re-driven. Resume it explicitly (e.g. "Continue") to pick it up again.';
         console.log(
           `[turnState] Skipping interrupted turn ${cp.turnId} for session ${cp.sessionId} ` +
-          `(job ${cp.jobId} is ${job.status}${job.cancelRequested ? ', cancel requested' : ''}) — marking it interrupted, not auto-resuming.`,
+          `(job ${cp.jobId} is ${job ? `${job.status}${job.cancelRequested ? ', cancel requested' : ''}` : 'absent from the job list'}) — marking it interrupted, not auto-resuming.`,
         );
         await markInterruptedCheckpoint(cp, note).catch((err) => {
           console.error(`[turnState] Failed to mark terminal-job interrupted turn ${cp.turnId} as interrupted:`, err);

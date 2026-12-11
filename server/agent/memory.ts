@@ -758,6 +758,12 @@ export async function saveChatTurn(sessionId: string, userText: string, assistan
  * updateChatSummary (R3 MEMORY L6: the summary writer used to bypass
  * the budget entirely, growing a capped file by ≤ 8 KB). */
 function trimChatToBudget(chat: StoredChat): { serialised: string; dropped: ChatMessage[] } {
+  // R2-P3-S17-L7: never persist a corrupt summary index (string/object/
+  // NaN from a hand-edited chat file) — it freezes the rolling summary.
+  if (chat.summaryUpTo !== undefined
+    && (typeof chat.summaryUpTo !== 'number' || !Number.isFinite(chat.summaryUpTo) || chat.summaryUpTo < 0)) {
+    delete chat.summaryUpTo;
+  }
   // R2-P3-S16-M3: linear — per-message serialised sizes computed
   // once and the drop prefix decided in one pass, then a single
   // final stringify. The old loop re-stringified the whole chat per
@@ -796,9 +802,26 @@ export const CHAT_MAX_TITLE_CHARS = 200;
  * Mutates `chat` to the capped shape and returns the serialised text
  * plus any messages dropped by the byte budget. */
 export function serialiseChatWithinBudget(chat: StoredChat): { serialised: string; dropped: ChatMessage[] } {
-  chat.title = (chat.title || 'Untitled chat').slice(0, CHAT_MAX_TITLE_CHARS);
+  chat.title = (typeof chat.title === 'string' && chat.title ? chat.title : 'Untitled chat').slice(0, CHAT_MAX_TITLE_CHARS);
+  // R2-P3-S17-L7 (writer side): a corrupt/imported summary of the wrong
+  // type must not be persisted — ensureRollingSummary would hand it to
+  // summaryTurn and crash the turn. Same for a non-numeric summaryUpTo.
   if (typeof chat.summary === 'string') chat.summary = chat.summary.slice(0, CHAT_MAX_SUMMARY_CHARS);
-  chat.messages = (Array.isArray(chat.messages) ? chat.messages : [])
+  else delete chat.summary;
+  if (typeof chat.summaryUpTo !== 'number' || !Number.isFinite(chat.summaryUpTo) || chat.summaryUpTo < 0) {
+    delete chat.summaryUpTo;
+  }
+  const allMessages = Array.isArray(chat.messages) ? chat.messages : [];
+  // R2-P3-S17-L2: the 500-slice drops the oldest messages, so
+  // summaryUpTo (counted against the pre-slice array) shifts down by
+  // the drop count, exactly as saveChatTurn does (R2-P2-S17-M1).
+  // Without this an imported/merged >500-message chat persisted an
+  // inflated index and the rolling summary froze.
+  const slicedOff = Math.max(0, allMessages.length - 500);
+  if (slicedOff > 0 && chat.summaryUpTo !== undefined) {
+    chat.summaryUpTo = Math.max(0, chat.summaryUpTo - slicedOff);
+  }
+  chat.messages = allMessages
     .slice(-500)
     .map((m) => ({ ...m, text: truncateStoredText(typeof m.text === 'string' ? m.text : '') }));
   return trimChatToBudget(chat);

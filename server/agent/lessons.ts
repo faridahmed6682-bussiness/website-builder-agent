@@ -80,7 +80,26 @@ async function readLessonsFile(file: string, seed: string, failOnUnreadable = fa
       return seed;
     }
     await ensureDataDir();
-    await fs.writeFile(file, seed, 'utf-8').catch((e: unknown) => { console.error('[lessons] Failed to persist default lessons:', e); });
+    // R2-P3-S17-L5: the seed write is EXCLUSIVE ('wx') and this read
+    // path runs outside recordLesson's save queue — a plain writeFile
+    // delayed past a concurrent recordLessonNow (which seeded,
+    // appended, and renamed its entry into place) truncated the file
+    // back to the seed and silently deleted the recorded lesson.
+    // With 'wx' the late seed fails with EEXIST instead; re-read and
+    // return the file that appeared (it may already carry the lesson).
+    try {
+      await fs.writeFile(file, seed, { encoding: 'utf-8', flag: 'wx' });
+    } catch (e: unknown) {
+      if ((e as NodeJS.ErrnoException)?.code === 'EEXIST') {
+        try {
+          return await fs.readFile(file, 'utf-8');
+        } catch (readErr: unknown) {
+          if (failOnUnreadable) throw readErr;
+          return seed;
+        }
+      }
+      console.error('[lessons] Failed to persist default lessons:', e);
+    }
     return seed;
   }
 }

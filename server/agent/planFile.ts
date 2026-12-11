@@ -76,8 +76,21 @@ export function normalizePlanFile(raw: string, sessionId?: string | null): strin
   // both sides spell the same path. `src/main.tsx.` (PARTS line ending
   // a sentence) used to keep its dot and never tick off.
   let f = (raw || '').trim().replace(/^['"`]+|['"`]+$/g, '');
+  // R2-P3-S17-M1: planners wrap filenames in markdown/bracket/brace
+  // decoration (`**src/App.tsx**`, `[src/App.tsx]`, `{src/main.tsx}`)
+  // and end list entries with a colon (`src/App.tsx:`). The wrapped
+  // spellings never matched doneSet/disk in syncPlanTasksProgress, so
+  // finished tasks stayed unchecked forever. Strip the wrappers here —
+  // the ONE shared normaliser, so parallelBuild inherits it. Repeated
+  // passes cover combined wrappers (`**[src/App.tsx]:**`).
+  for (let i = 0; i < 4; i++) {
+    const before = f;
+    f = f.replace(/^[*[\]{(]+/, '').replace(/[*[\]})]+$/, '').replace(/:+$/, '').trim();
+    f = f.replace(/^['"`]+|['"`]+$/g, '').trim();
+    if (f === before) break;
+  }
   f = f.replace(/^\.\/+/, '').replace(/^[/\\]+/, '').replace(/\\/g, '/').trim();
-  f = f.replace(/[.,;)]+$/, '');
+  f = f.replace(/[.,;):]+$/, '');
   if (!f || f.split('/').includes('..')) return null;
   // R2-P2-S02-L7: a trailing slash names a DIRECTORY, not a file —
   // `projects/` / `src/` must never become a part "file".
@@ -329,8 +342,15 @@ export function buildPlanFiles(task: string, planText: string, sessionId?: strin
       for (const f of p.files) lines.push(`- [ ] ${f}`);
       lines.push('');
     }
-    const inParts = new Set(parts.flatMap((p) => p.files));
-    const unassigned = files.filter((f) => !inParts.has(f));
+    // R2-P3-S17-L6: compare on the session-target dedupe key
+    // (lowercased), not exact strings — `src/App.tsx` in PARTS vs
+    // `projects/<session>/src/App.tsx` (or a case variant) mined from
+    // FILE OPERATIONS is the SAME file and must not reappear under
+    // "Unassigned files".
+    const inParts = new Set(
+      parts.flatMap((p) => p.files).map((f) => planFileDedupeKey(f, sessionId).toLowerCase()),
+    );
+    const unassigned = files.filter((f) => !inParts.has(planFileDedupeKey(f, sessionId).toLowerCase()));
     if (unassigned.length) {
       lines.push('## Unassigned files');
       for (const f of unassigned) lines.push(`- [ ] ${f}`);
@@ -464,7 +484,12 @@ export async function persistPlanFiles(
 }
 
 function normalizeTaskEntry(raw: string, safeSession: string): string {
-  let cleaned = raw.trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
+  // R2-P3-S17-M1: a tasks.md written before the wrapper fix can carry
+  // `**src/App.tsx**` / `[src/App.tsx]` / `src/App.tsx:` entries —
+  // strip the same wrappers normalizePlanFile does so they can tick off.
+  let cleaned = raw.trim()
+    .replace(/^[*[\]{(]+/, '').replace(/[*[\]})]+$/, '').replace(/:+$/, '').trim()
+    .replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
   // R2-P1-S17-L5: reject any `..` segment — path.resolve(dir, entry)
   // would otherwise escape the session dir in the fs.stat completion
   // check, so a tasks.md entry like `../../package.json` (planner

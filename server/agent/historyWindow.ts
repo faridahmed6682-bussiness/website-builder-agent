@@ -118,7 +118,10 @@ export function splitHistoryWindow<T>(
 
 /** The text block prepended (as a user turn) when a summary exists. */
 export function formatSummaryBlock(summary: string): string {
-  return `[CONVERSATION SUMMARY — condensed from earlier turns no longer shown in full. Use it for context (what was built, decisions made, pending items); do not repeat it back verbatim.\n${summary.trim()}]`;
+  // R2-P3-S17-L7 defence in depth: a corrupt non-string summary must
+  // never throw here (see ensureRollingSummary's type guards).
+  const text = typeof summary === 'string' ? summary : '';
+  return `[CONVERSATION SUMMARY — condensed from earlier turns no longer shown in full. Use it for context (what was built, decisions made, pending items); do not repeat it back verbatim.\n${text.trim()}]`;
 }
 
 /** A summary as a single user turn, in the shape both loops accept. */
@@ -290,10 +293,19 @@ export async function ensureRollingSummary(
   } catch {
     return empty;
   }
-  if (!stored || stored.messages.length === 0) return empty;
+  // R2-P3-S17-L7: loadChat returns unvalidated disk JSON — type-guard
+  // every field this function trusts. A non-string summary used to be
+  // handed to summaryTurn (summary.trim() throws inside the turn), a
+  // string/object summaryUpTo froze refresh forever, and a non-array
+  // messages slipped past the length check. Corrupt values degrade to
+  // window-only / fresh-summary, per the fail-soft contract.
+  if (!stored || !Array.isArray(stored.messages) || stored.messages.length === 0) return empty;
   const { dropped } = splitHistoryWindow(stored.messages);
-  const prevSummary = stored.summary || '';
-  const prevUpTo = stored.summaryUpTo || 0;
+  const prevSummary = typeof stored.summary === 'string' ? stored.summary : '';
+  const prevUpTo = typeof stored.summaryUpTo === 'number'
+    && Number.isFinite(stored.summaryUpTo) && stored.summaryUpTo > 0
+    ? Math.floor(stored.summaryUpTo)
+    : 0;
   let summary = prevSummary;
   let summaryUpTo = prevUpTo;
   let refreshed = false;
