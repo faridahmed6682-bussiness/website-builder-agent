@@ -183,6 +183,8 @@ await check('L2 parseOwnerRepo accepts owner/repo and full URLs', () => {
   assert.deepStrictEqual(parseOwnerRepo('facebook/react'), { owner: 'facebook', repo: 'react' });
   assert.deepStrictEqual(parseOwnerRepo('https://github.com/facebook/react.git'), { owner: 'facebook', repo: 'react' });
   assert.deepStrictEqual(parseOwnerRepo('github.com/owner/repo'), { owner: 'owner', repo: 'repo' });
+  assert.deepStrictEqual(parseOwnerRepo('www.github.com/owner/repo'), { owner: 'owner', repo: 'repo' });
+  assert.deepStrictEqual(parseOwnerRepo('https://GitHub.com/owner/repo'), { owner: 'owner', repo: 'repo' });
 });
 await check('L2 parseOwnerRepo rejects prose, trailing paths and dot segments', () => {
   for (const bad of ['see facebook/react and google/go', 'owner/repo/tree/main', 'owner/repo extra words', 'owner/..', '../repo', 'owner/.', 'just-a-word']) {

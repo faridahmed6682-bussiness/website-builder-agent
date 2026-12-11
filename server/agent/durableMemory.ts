@@ -517,7 +517,7 @@ async function writeLocalChat(chat: LocalChat): Promise<void> {
     );
     // MEM-L2 follow-up: the first hash-file write retires the pre-hash
     // legacy file (see memory.ts saveChatTurn) — best-effort, never throws.
-    await fs.unlink(path.join(CHATS_DIR, `${safeSessionId(chat.id)}.json`)).catch(() => {});
+    if (chat.id === safeSessionId(chat.id)) await fs.unlink(path.join(CHATS_DIR, `${safeSessionId(chat.id)}.json`)).catch(() => {});
   });
 }
 

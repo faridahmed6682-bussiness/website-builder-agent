@@ -124,7 +124,7 @@ export function typeGateResultFromCheck(result: ProjectCheckResult): TypeGateRes
       issues: [],
     };
   }
-  if (result.timedOut) {
+  if (result.timedOut && result.issues.length === 0) {
     return {
       ok: false,
       brief: `Type gate did not complete — ${result.typeCheckError ?? 'the TypeScript check timed out'} (no verdict). Retry the check; do not edit source files to fix this — no type/import issue was found.`,
@@ -157,9 +157,10 @@ export function typeGateResultFromCheck(result: ProjectCheckResult): TypeGateRes
       : '';
   return {
     ok: false,
-    brief: `Type gate failed — ${String(result.issues.length)} type/import issue(s) in ${String(result.filesChecked)} file(s), caught before preview (fix these in the workspace files, then verify again):\n${lines.join('\n')}${extra}${crash}`,
+    brief: `Type gate failed — ${String(result.issues.length)} type/import issue(s) in ${String(result.filesChecked)} file(s), caught before preview (fix these in the workspace files, then verify again):\n${lines.join('\n')}${extra}${crash}${result.timedOut ? '\n- (the check also timed out, so more issues may exist beyond these)' : ''}`,
     filesChecked: result.filesChecked,
     issues: result.issues,
+    ...(result.timedOut ? { timedOut: true } : {}),
     ...(result.typeCheckError !== undefined ? { typeCheckError: result.typeCheckError } : {}),
   };
 }

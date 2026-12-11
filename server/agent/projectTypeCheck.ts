@@ -1315,14 +1315,23 @@ export async function checkProjectImportsAndTypes(
 ): Promise<ProjectCheckResult> {
   const timeoutMs = opts?.timeoutMs ?? PROJECT_CHECK_TIMEOUT_MS;
   const deadlineMs = Date.now() + timeoutMs;
-  const timedOutResult = (filesChecked: number): ProjectCheckResult => ({
+  // Auditor fix (round 2 pass 1): a deadline hit AFTER issues were
+  // collected (import validation / earlier type-check chunks) must
+  // carry those issues — discarding them made the gate brief falsely
+  // assert "no type/import issue was found" and the repair loop
+  // ignored real deterministic errors.
+  const timedOutResult = (
+    filesChecked: number,
+    collectedIssues: ProjectIssue[] = [],
+    collectedUnlisted: string[] = [],
+  ): ProjectCheckResult => ({
     ok: false,
     filesChecked,
-    issues: [],
+    issues: collectedIssues,
     typeCheckRan: false,
     typeCheckError: `TypeScript check timed out after ${formatTimeoutBudget(timeoutMs)}`,
     timedOut: true,
-    unlistedDependencies: [],
+    unlistedDependencies: collectedUnlisted,
   });
   const resolvedDir = path.resolve(projectDir);
   const allRelFiles: string[] = [];
@@ -1582,7 +1591,7 @@ export async function checkProjectImportsAndTypes(
     const tsCodeRelFiles = codeRelFiles.filter((f) => /\.(?:ts|tsx)$/i.test(f));
     typeCheckRan = tsCodeRelFiles.length > 0;
     for (let start = 0; start < tsCodeRelFiles.length; start += MAX_CHECKED_FILES) {
-      if (Date.now() > deadlineMs) return timedOutResult(codeRelFiles.length);
+      if (Date.now() > deadlineMs) return timedOutResult(codeRelFiles.length, issues, [...unlistedDeps]);
       const chunkAbs = tsCodeRelFiles.slice(start, start + MAX_CHECKED_FILES).map((rel) => path.join(resolvedDir, rel));
       const tsIssues = runInProcessTypeCheck(resolvedDir, chunkAbs, declaredDeps, allRelSet, tsPaths);
       for (const issue of tsIssues) pushIssue(issue);

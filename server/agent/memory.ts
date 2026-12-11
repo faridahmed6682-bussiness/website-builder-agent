@@ -463,6 +463,11 @@ export async function readChatFileRaw(sessionId: string): Promise<string | null>
   try {
     return await fs.readFile(chatPath(sessionId), 'utf-8');
   } catch {
+    // Legacy fallback only for the sanitised form: a raw id the
+    // sanitiser rewrites (a:b) shares its legacy filename with a
+    // colliding raw id (a/b), so the legacy file may be a DIFFERENT
+    // chat (same reasoning as the loadChat scan gate below).
+    if (sessionId !== safeSessionId(sessionId)) return null;
     try {
       return await fs.readFile(legacyChatPath(sessionId), 'utf-8');
     } catch {
@@ -595,7 +600,7 @@ export async function saveChatTurn(sessionId: string, userText: string, assistan
       () => true,
       () => false,
     );
-    if (hashWritten) await fs.unlink(legacyChatPath(sessionId)).catch(() => {});
+    if (hashWritten && sessionId === safeSessionId(sessionId)) await fs.unlink(legacyChatPath(sessionId)).catch(() => {});
     });
 }
 
@@ -648,7 +653,7 @@ export async function updateChatSummary(sessionId: string, summary: string, upTo
       () => true,
       () => false,
     );
-    if (hashWritten) await fs.unlink(legacyChatPath(sessionId)).catch(() => {});
+    if (hashWritten && sessionId === safeSessionId(sessionId)) await fs.unlink(legacyChatPath(sessionId)).catch(() => {});
   });
 }
 
