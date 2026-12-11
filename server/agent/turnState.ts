@@ -57,6 +57,23 @@ export interface PersistedOpenAIMessageSummary {
   tool_calls?: Array<{ id: string; type: 'function'; function: { name: string; arguments: string } }>;
 }
 
+/** R2-P3-S01-M2: cap persisted tool-call arguments WITHOUT slicing
+ * inside the JSON string. The old 2000-char slice persisted truncated,
+ * unparseable arguments for any large write, and strict providers
+ * rejected the boot-resumed tail with a 400 on every key. Arguments up
+ * to the cap persist whole (the record byte budget still bounds the
+ * tail); larger ones become a valid-JSON placeholder — the tool
+ * result that follows still records what the call did. */
+export const PERSISTED_TOOL_CALL_ARGUMENTS_MAX_CHARS = 8000;
+export function capPersistedToolCallArguments(raw: unknown): string {
+  const text = typeof raw === 'string' ? raw : '';
+  if (text.length <= PERSISTED_TOOL_CALL_ARGUMENTS_MAX_CHARS) return text;
+  return JSON.stringify({
+    _truncated: true,
+    _note: `Tool arguments omitted from the checkpoint (${String(text.length)} chars); the following tool result records the outcome.`,
+  });
+}
+
 export interface TurnCheckpointSnapshot {
   roundsCompleted: number;
   mutatedFiles: string[];
@@ -275,6 +292,14 @@ function enqueueCloudSave(safeId: string, fn: () => Promise<void>): Promise<void
   return next;
 }
 
+/** R2-P3-S01-L2: wait for every queued cloud checkpoint write to land.
+ * Finalize no longer awaits the cloud half (disk-first is the
+ * durability story), so tests and shutdown paths that need the cloud
+ * copy current flush explicitly instead. Never throws. */
+export async function flushTurnCheckpointCloudWrites(): Promise<void> {
+  await Promise.allSettled([...cloudWriteQueues.values()]);
+}
+
 /** Age source for a record: updatedAt, falling back to startedAt for
  * records written before updatedAt existed. Non-finite when both are
  * missing — callers treat that as infinitely old (fail closed). */
@@ -414,7 +439,7 @@ export function normalizePersistedTurnRecord(value: unknown): PersistedTurnRecor
                 ? {
                     tool_calls: m.tool_calls.filter(isRecord).flatMap((tc) =>
                       typeof tc.id === 'string' && isRecord(tc.function) && typeof tc.function.name === 'string'
-                        ? [{ id: tc.id, type: 'function' as const, function: { name: tc.function.name, arguments: str(tc.function.arguments) } }]
+                        ? [{ id: tc.id, type: 'function' as const, function: { name: tc.function.name, arguments: capPersistedToolCallArguments(str(tc.function.arguments)) } }]
                         : []),
                   }
                 : {}),
@@ -565,7 +590,7 @@ function sanitizeRecordForDisk(record: PersistedTurnRecord): PersistedTurnRecord
                   ? {
                       tool_calls: m.tool_calls.filter(isRecord).flatMap((tc) =>
                         typeof tc.id === 'string' && isRecord(tc.function)
-                          ? [{ id: tc.id, type: 'function' as const, function: { name: scrubText(tc.function.name, 200), arguments: scrubText(tc.function.arguments, 2000) } }]
+                          ? [{ id: tc.id, type: 'function' as const, function: { name: scrubText(tc.function.name, 200), arguments: capPersistedToolCallArguments(typeof tc.function.arguments === 'string' ? scrubKeyMaterial(tc.function.arguments) : '') } }]
                           : []),
                     }
                   : {}),
@@ -683,7 +708,10 @@ async function writeTurnCheckpointToDisk(
   await fs.rename(tmpPath, target);
 }
 
-export async function saveTurnCheckpoint(record: PersistedTurnRecord): Promise<void> {
+export async function saveTurnCheckpoint(
+  record: PersistedTurnRecord,
+  options?: { awaitCloudSave?: boolean },
+): Promise<void> {
   const safeSession = sanitizeCheckpointSessionId(record.sessionId);
   const sanitized = sanitizeRecordForDisk({
     ...record,
@@ -701,9 +729,15 @@ export async function saveTurnCheckpoint(record: PersistedTurnRecord): Promise<v
   // record back up to the cloud.
   const store = durableTurnStore;
   if (store) {
-    await enqueueCloudSave(safeSession, () => store.save(record.sessionId, sanitized, sanitized.updatedAt)).catch(() => {
+    const cloudSave = enqueueCloudSave(safeSession, () => store.save(record.sessionId, sanitized, sanitized.updatedAt)).catch(() => {
       // Swallowed: the disk cache still holds the snapshot.
     });
+    // R2-P3-S01-L2: finalize passes awaitCloudSave:false — the disk
+    // write above is already durable, and a slow/hung Firestore write
+    // must not delay turn settlement (detached-job status, flag
+    // clearing). The per-session queue still orders the cloud write
+    // against every other save for the session.
+    if (options?.awaitCloudSave !== false) await cloudSave;
   }
 }
 
@@ -1015,6 +1049,11 @@ export async function interruptStaleRunningCheckpoint(
   return markTurnCheckpointInterrupted(record);
 }
 
+/** R2-P3-S01-M3: stable prefix of the one-live-turn-per-session
+ * refusal, so the jobs pump can recognise a session-busy start (and
+ * re-queue the job) without string-matching a copy of the message. */
+export const TURN_ALREADY_RUNNING_ERROR_PREFIX = 'A turn is already running for this session';
+
 export function createActiveTurn(params: {
   sessionId: string;
   ownerKey: string;
@@ -1055,7 +1094,7 @@ export function createActiveTurn(params: {
   const existing = latestTurnBySession.get(safeSession);
   if (existing && existing.record.status === 'running') {
     throw new Error(
-      `A turn is already running for this session (turn ${existing.record.turnId}); ` +
+      `${TURN_ALREADY_RUNNING_ERROR_PREFIX} (turn ${existing.record.turnId}); ` +
         'wait for it to finish or stop it before starting another.',
     );
   }
@@ -1157,6 +1196,11 @@ export async function getTurnRecordForSession(
 }
 
 function scheduleTurnSave(turn: ActiveTurn, immediate = false): void {
+  // R2-P3-S01-M3: a superseded turn (force-finalised while hung, then
+  // a newer turn took the session) must not checkpoint over the newer
+  // turn's record when it wakes and emits/syncs.
+  const latest = latestTurnBySession.get(sanitizeCheckpointSessionId(turn.record.sessionId));
+  if (latest && latest !== turn) return;
   turn.checkpointDirty = true;
   // R2-P2-S01-L6: coalesce — one save in flight per turn, plus at most
   // one queued follow-up carrying the LATEST record. Important events
@@ -1680,10 +1724,20 @@ export async function finalizeActiveTurn(
   // so the map and the checkpoint stay identical.
   const sanitized = enforceFinalizedRecordBudget(sanitizeRecordForDisk(rec));
   const safeSession = sanitizeCheckpointSessionId(rec.sessionId);
-  recentFinalizedBySession.set(safeSession, sanitized);
-  if (recentFinalizedBySession.size > MAX_RECENT_TURNS) {
-    const oldest = recentFinalizedBySession.keys().next().value;
-    if (oldest !== undefined) recentFinalizedBySession.delete(oldest);
+  // R2-P3-S01-M3: a force-finalised stuck turn that finally wakes and
+  // settles AFTER a newer turn took the session must not overwrite the
+  // newer turn's retained record or checkpoint file. Its own record
+  // was already persisted by the force-finalize.
+  const supersededByNewerTurn = (() => {
+    const latest = latestTurnBySession.get(safeSession);
+    return !!latest && latest !== turn;
+  })();
+  if (!supersededByNewerTurn) {
+    recentFinalizedBySession.set(safeSession, sanitized);
+    if (recentFinalizedBySession.size > MAX_RECENT_TURNS) {
+      const oldest = recentFinalizedBySession.keys().next().value;
+      if (oldest !== undefined) recentFinalizedBySession.delete(oldest);
+    }
   }
   activeTurnsById.delete(rec.turnId);
   if (latestTurnBySession.get(safeSession) === turn) {
@@ -1691,8 +1745,7 @@ export async function finalizeActiveTurn(
   }
   // R2-P2-S01-L6: the final save below supersedes any coalesced queued
   // save, and subscribers end BEFORE awaiting it — a slow cloud write
-  // must not delay SSE close. The save itself is still awaited so the
-  // terminal record is durable when finalize resolves.
+  // must not delay SSE close.
   turn.saveQueued = false;
   for (const sub of [...turn.subscribers]) {
     if (!sub.closed) {
@@ -1707,7 +1760,35 @@ export async function finalizeActiveTurn(
   }
   turn.subscribers.clear();
 
-  await saveTurnCheckpoint(sanitized);
+  if (supersededByNewerTurn) return;
+  // R2-P3-S01-L2: await the DISK half only — the terminal record is
+  // durable on disk when finalize resolves; the cloud mirror is
+  // enqueued in per-session order but a slow/hung Firestore write no
+  // longer delays turn settlement (detached status polls, cancel-flag
+  // clearing) behind it.
+  await saveTurnCheckpoint(sanitized, { awaitCloudSave: false });
+}
+
+/** R2-P3-S01-M3: force-finalise a turn stuck past the job safety
+ * timeout so its session is usable again. The job cancel flag alone
+ * only asks the turn to stop at its next boundary — a turn hung
+ * inside a tool/verify/save never reaches one, so its ActiveTurn
+ * bricked the session (every later turn threw "already running") and
+ * the pump's next same-session job failed permanently. Only the
+ * session's current running turn, and only when it belongs to the
+ * timed-out job, is finalised. If the hung turn later wakes, its own
+ * settle is superseded-guarded in finalizeActiveTurn /
+ * scheduleTurnSave so it cannot clobber the newer turn. */
+export async function forceFinalizeStuckTurn(
+  sessionId: string,
+  jobId: string | undefined,
+  finalError: string,
+): Promise<boolean> {
+  const active = getActiveTurnForSession(sessionId);
+  if (!active) return false;
+  if (jobId && active.record.jobId !== jobId) return false;
+  await finalizeActiveTurn(active, { status: 'error', finalError });
+  return true;
 }
 
 export function listActiveTurnsForOwner(callerOwnerKey: string): PersistedTurnRecord[] {

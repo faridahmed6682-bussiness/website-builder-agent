@@ -60,15 +60,26 @@ await check('H1 pre-registration cancel survives clear-at-start', () => {
 });
 
 await check('H1 stale cancel predating the turn is cleared', () => {
+  // R2-P3-S01-H1 (stricter): only the SESSION flag can be stale. A
+  // turnId/jobId flag predating entry is a deliberate cancel of this
+  // unique turn (job cancel / revoke while the pump was starting it)
+  // and must be honoured, never cleared.
   const sessionId = 's01_h1_stale';
+  orch.cancelTurn(sessionId);
+  const snapshot = orch.snapshotTurnCancellation(sessionId, 'turn_s01_h1_new', 'job_s01_h1_new');
+  const cancelled = orch.clearStaleTurnCancellation(sessionId, 'turn_s01_h1_new', 'job_s01_h1_new', snapshot);
+  assert.equal(cancelled, false);
+  assert.equal(orch.isTurnCancelledFor({ sessionId, turnId: 'turn_s01_h1_new', jobId: 'job_s01_h1_new' }), false);
+
   const turnId = 'turn_s01_h1_stale';
   const jobId = 'job_s01_h1_stale';
   orch.cancelTurn(sessionId, turnId);
   orch.cancelJobTurn(jobId);
-  const snapshot = orch.snapshotTurnCancellation(sessionId, turnId, jobId);
-  const cancelled = orch.clearStaleTurnCancellation(sessionId, turnId, jobId, snapshot);
-  assert.equal(cancelled, false);
-  assert.equal(orch.isTurnCancelledFor({ sessionId, turnId, jobId }), false);
+  const snapshot2 = orch.snapshotTurnCancellation(sessionId, turnId, jobId);
+  assert.equal(orch.clearStaleTurnCancellation(sessionId, turnId, jobId, snapshot2), true);
+  assert.equal(orch.isTurnCancelledFor({ sessionId, turnId, jobId }), true);
+  orch.clearTurnCancellation(sessionId, turnId);
+  orch.clearJobTurnCancellation(jobId);
 });
 
 await check('H1 abort signal polls the turnId flag', async () => {
@@ -97,9 +108,11 @@ await check('M1 prefetch run stops at the first barrier', () => {
 
 // M2: the three mutating tools count as file writes with resolved paths.
 await check('M2 move_file/rename_symbol/ast_grep_rewrite are mutations', () => {
+  // R2-P3-S01-M1 (stricter): the move source is recorded too, so a
+  // later read of it cannot answer pre-move content.
   assert.deepEqual(
     orch.toolCallMutation('move_file', { success: true }, { SourcePath: 'a.ts', DestinationPath: 'b.ts' }),
-    { mutated: true, files: ['b.ts'] },
+    { mutated: true, files: ['b.ts', 'a.ts'] },
   );
   assert.deepEqual(
     orch.toolCallMutation('rename_symbol', { success: true }, { File: 'src/a.ts', Symbol: 'x', NewName: 'y' }),
@@ -273,8 +286,10 @@ await check('L6 save coalescing + subscriber-end ordering are wired', () => {
   const src = readRepo('server/agent/turnState.ts');
   assert.match(src, /saveQueued/);
   const fin = src.indexOf('export async function finalizeActiveTurn');
-  const body = src.slice(fin, fin + 6000);
+  const body = src.slice(fin, fin + 7000);
   assert.ok(body.indexOf('sub.res.end()') < body.indexOf('await saveTurnCheckpoint'), 'subscribers must end before awaiting the save');
+  // R2-P3-S01-L2 (stricter): finalize awaits the disk half only.
+  assert.match(body, /saveTurnCheckpoint\(sanitized, \{ awaitCloudSave: false \}\)/);
 });
 
 // S19 merge note: schedule tool stamps the owner key.
