@@ -37,8 +37,9 @@ import { getFirestore, type Firestore, type QueryDocumentSnapshot, type QuerySna
 import fs from 'fs/promises';
 import path from 'path';
 import crypto from 'node:crypto';
-import { claimSession, getSessionOwner, isOwnerKey, ownerMatches, pairingFileStem } from './sessionOwnership.ts';
-import { chatWriteLockKey, serialiseChatWithinBudget, withMemoryWriteLock } from './memory.ts';
+import { claimSession, filterOwnedSessionIds, getSessionOwner, isOwnerKey, ownerMatches, pairingFileStem } from './sessionOwnership.ts';
+import { chatWriteLockKey, parseStoredChat, serialiseChatWithinBudget, trimUserMemoryToBudget, withMemoryWriteLock } from './memory.ts';
+import { getOwnerPairingIds } from './pairingRegistry.ts';
 
 // ---------------------------------------------------------------------------
 // Shapes (verbatim app shapes — docs/CHAT_AGENT_SITE.md)
@@ -401,32 +402,16 @@ const LOCAL_MEMORY_MAX_BYTES = 512 * 1024;
 const LOCAL_MEMORY_MAX_LINE_CHARS = 8 * 1024;
 
 /** Trim memory text to the byte budget, oldest fact lines first —
- * the same rule as memory.ts trimUserMemoryToBudget. */
+ * the same rule (and linear implementation, R2-P3-S16-M3) as
+ * memory.ts trimUserMemoryToBudget. */
 function trimMemoryTextToBudget(content: string): string {
-  if (Buffer.byteLength(content, 'utf-8') <= LOCAL_MEMORY_MAX_BYTES) return content;
-  const lines = content.split('\n');
-  while (lines.length > 1 && Buffer.byteLength(lines.join('\n'), 'utf-8') > LOCAL_MEMORY_MAX_BYTES) {
-    const factIdx = lines.findIndex((l) => l.startsWith('- '));
-    if (factIdx === -1) lines.shift();
-    else lines.splice(factIdx, 1);
-  }
-  let out = lines.join('\n');
-  if (Buffer.byteLength(out, 'utf-8') > LOCAL_MEMORY_MAX_BYTES) {
-    const bytes = Buffer.from(out, 'utf-8');
-    out = bytes.subarray(bytes.length - LOCAL_MEMORY_MAX_BYTES).toString('utf-8');
-  }
-  return out;
+  return trimUserMemoryToBudget(content, LOCAL_MEMORY_MAX_BYTES);
 }
 
-async function appendLocalMemoryFacts(texts: string[], owner = 'legacy'): Promise<number> {
-  if (texts.length === 0) return 0;
-  // R2-P2-S16-M2: whole-file read-modify-write — serialise on the
-  // same memory:<owner-file> lock as appendUserMemory/setUserMemory,
-  // or a sync racing a turn loses/resurrects a fact.
-  const lockOwner = isOwnerKey(owner) ? 'legacy' : owner;
-  return withMemoryWriteLock(`memory:${lockOwner}`, () => appendLocalMemoryFactsLocked(texts, owner));
-}
-
+// R2-P2-S16-M2 / R2-P3-S16-M2: whole-file read-modify-write — the
+// caller (syncDown) holds the memory:<owner-file> lock across its
+// cloud read and this append, the same lock appendUserMemory /
+// setUserMemory take, or a sync racing a delete resurrects a fact.
 async function appendLocalMemoryFactsLocked(texts: string[], owner: string): Promise<number> {
   try {
     await fs.mkdir(DATA_DIR, { recursive: true });
@@ -479,8 +464,12 @@ async function readLocalChat(id: string): Promise<LocalChat | null> {
       // truncated write) must NOT hide the legacy file — the old
       // `return null` here skipped the fallback the catch below
       // exists for. Fall through and try the legacy file next.
-      if (!chat || typeof chat !== 'object' || !Array.isArray((chat as { messages?: unknown }).messages)) continue;
-      return chat as LocalChat;
+      // R2-P3-S16-L7: the stored id must also match the requested
+      // id (or its sanitised form) — a mismatched file is another
+      // conversation's, never this one's merge base.
+      const parsed = parseStoredChat(chat, id);
+      if (!parsed) continue;
+      return parsed;
     } catch {
       // try the legacy filename next
     }
@@ -612,13 +601,23 @@ export async function getStatus(ownerKey?: string): Promise<MemoryStatus> {
   };
   try {
     const localFacts = await readOwnerMemoryFacts(owner);
-    const localChats = (await listLocalChats()).filter(
-      // R1 L2: ownerMatches, exactly like syncUp — a legacy-owned chat
-      // belongs to a re-paired owner pairing too, so it counts here
-      // instead of being reported as 0.
-      (c) => ownerMatches(getSessionOwner(c.id) ?? 'legacy', owner),
-    );
-    fallback.counts = { facts: localFacts.length, conversations: localChats.length };
+    // R2-P3-S16-M4: count local chats from filenames + the owner
+    // registry — the old path read and JSON-parsed every chat file
+    // (up to 512 KB each) just to count and owner-filter them. The
+    // hash suffix is stripped to the stored (sanitised) id, legacy
+    // twins dedupe into the same id, and one batched owner filter
+    // applies the same rule as syncUp (R1 L2: legacy-owned chats
+    // count for a re-paired owner pairing too).
+    let localChatCount = 0;
+    try {
+      const ids = new Set<string>();
+      for (const f of await fs.readdir(CHATS_DIR)) {
+        if (!f.endsWith('.json') || f.endsWith('.memory.json')) continue;
+        ids.add(f.slice(0, -'.json'.length).replace(/-[0-9a-f]{12}$/, ''));
+      }
+      localChatCount = filterOwnedSessionIds([...ids], owner === 'legacy' ? null : owner).length;
+    } catch { /* no chats dir — zero local chats */ }
+    fallback.counts = { facts: localFacts.length, conversations: localChatCount };
     if (!isCloudEnabled()) return fallback;
     const db = getDb();
     const cloudUid = getUid();
@@ -885,34 +884,46 @@ export async function listFactsRecent(ownerKey: string, limit: number): Promise<
     const owner = ownerKey || 'legacy';
     const visible: Fact[] = [];
     const seen = new Set<string>();
-    let scanned = 0;
     let exhausted = false;
     let lastDoc: QueryDocumentSnapshot | null = null;
-    const scanCap = Math.max(limit * 5, 500);
-    while (visible.length < limit && scanned < scanCap) {
-      const pageSize = Math.min(500, scanCap - scanned);
-      const query = factsRef(db, uid).orderBy('updatedAtMs', 'desc').limit(pageSize);
+    // R2-P3-S16-L2: no scan cap — pages of 500 until `limit` visible
+    // facts are collected or the ordered scan exhausts. The old
+    // max(limit*5, 500) cap silently returned a short list when
+    // other pairings' newer facts filled the scan window, with older
+    // own facts never reached.
+    while (visible.length < limit) {
+      const query = factsRef(db, uid).orderBy('updatedAtMs', 'desc').limit(500);
       const page: QuerySnapshot = lastDoc ? await query.startAfter(lastDoc).get() : await query.get();
       const docs = page.docs;
       if (docs.length === 0) { exhausted = true; break; }
-      scanned += docs.length;
       for (const d of docs) {
         const fact = toFact(d.id, d.data());
         seen.add(fact.id);
         if (ownerMatches(fact.pairing || 'legacy', owner)) visible.push(fact);
         if (visible.length >= limit) break;
       }
-      if (docs.length < pageSize) { exhausted = true; break; }
+      if (docs.length < 500) { exhausted = true; break; }
       lastDoc = docs[docs.length - 1];
     }
     if (exhausted && visible.length < limit) {
-      const snap = await factsRef(db, uid).limit(500).get();
-      for (const d of snap.docs) {
-        if (seen.has(d.id)) continue;
-        const data = d.data();
-        if (typeof data.updatedAtMs === 'number') continue; // ordered scan already covered it
-        const fact = toFact(d.id, data);
-        if (ownerMatches(fact.pairing || 'legacy', owner)) visible.push(fact);
+      // Facts missing updatedAtMs are invisible to the ordered query;
+      // page the whole collection by document id (R2-P3-S16-L2: the
+      // old single unordered .limit(500) scan hid legacy facts past
+      // the first 500 docs) and merge those docs back in.
+      let last: QueryDocumentSnapshot | null = null;
+      for (;;) {
+        const query = factsRef(db, uid).orderBy('__name__').limit(500);
+        const page: QuerySnapshot = last ? await query.startAfter(last).get() : await query.get();
+        if (page.docs.length === 0) break;
+        for (const d of page.docs) {
+          if (seen.has(d.id)) continue;
+          const data = d.data();
+          if (typeof data.updatedAtMs === 'number') continue; // ordered scan already covered it
+          const fact = toFact(d.id, data);
+          if (ownerMatches(fact.pairing || 'legacy', owner)) visible.push(fact);
+        }
+        if (page.docs.length < 500) break;
+        last = page.docs[page.docs.length - 1];
       }
     }
     visible.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
@@ -925,25 +936,46 @@ export async function listFactsRecent(ownerKey: string, limit: number): Promise<
 /** R2-P2-S16-M6: aggregation count() for status — counting must not
  * download every document. Returns null when the handle has no
  * count() (test fakes) so the caller falls back to listing, and
- * throws on a real failure so the caller can flag degraded. Note:
- * the pairing-filtered count cannot see pre-stamp facts with no
- * pairing field (they are legacy-owned); every write path stamps
- * pairing now, so only pre-stamp docs undercount in STATUS only —
- * sync/merge reads still see them via listFactsPaged. */
+ * throws on a real failure so the caller can flag degraded.
+ * R2-P3-S16-L2: pre-stamp facts (no pairing field, legacy pool) are
+ * counted via total-minus-stamped, so status no longer undercounts
+ * exactly the legacy pool. */
 async function countVisibleFacts(owner: string): Promise<number | null> {
   const db = getDb();
   const uid = getUid();
   if (!db || !uid) return null;
   const ref = factsRef(db, uid) as unknown as {
     where?: (field: string, op: string, value: unknown) => { count?: () => { get: () => Promise<{ data: () => { count: number } }> } };
+    count?: () => { get: () => Promise<{ data: () => { count: number } }> };
   };
-  if (typeof ref.where !== 'function') return null;
-  const query = isOwnerKey(owner)
-    ? ref.where('pairing', 'in', owner === 'legacy' ? ['legacy'] : ['legacy', owner])
-    : ref.where('pairing', '==', owner);
-  if (typeof query.count !== 'function') return null;
-  const snap = await query.count().get();
-  return snap.data().count;
+  if (typeof ref.where !== 'function' || typeof ref.count !== 'function') return null;
+  const countOf = async (q: { count?: () => { get: () => Promise<{ data: () => { count: number } }> } }): Promise<number | null> => {
+    if (typeof q.count !== 'function') return null;
+    return (await q.count().get()).data().count;
+  };
+  // Stamped facts visible to the caller. The owner pool is every
+  // owner pairing's stamp plus 'legacy' (R2-P3-S16-M1 symmetry);
+  // when the pool is too large for one `in` query, fall back to
+  // listing (null) rather than undercounting.
+  let stampedVisible: number | null;
+  if (isOwnerKey(owner)) {
+    const pool = [...new Set(['legacy', ...getOwnerPairingIds()])];
+    if (pool.length > 30) return null;
+    stampedVisible = await countOf(ref.where('pairing', 'in', pool));
+  } else {
+    stampedVisible = await countOf(ref.where('pairing', '==', owner));
+  }
+  if (stampedVisible === null) return null;
+  if (!isOwnerKey(owner)) return stampedVisible;
+  // R2-P3-S16-L2: pre-stamp facts have no pairing field, so no
+  // pairing query can count them — they are the legacy pool's.
+  // Count them as total minus docs carrying a pairing value.
+  const [total, withPairing] = await Promise.all([
+    countOf(ref),
+    countOf(ref.where('pairing', '!=', null)),
+  ]);
+  if (total === null || withPairing === null) return null;
+  return stampedVisible + Math.max(0, total - withPairing);
 }
 
 async function countCloudConversations(): Promise<number | null> {
@@ -1125,19 +1157,30 @@ export async function getCloudMessagesDetailed(conversationId: string): Promise<
     // unordered scan merges those legacy messages back in.
     if (snap.docs.length < 500) {
       try {
-        const extra = await conversationsRef(db, uid).doc(conversationId).collection('messages').limit(500).get();
+        // R2-P3-S16-L2: page by document id until exhausted — the
+        // old single .limit(500) scan hid legacy messages past the
+        // first 500 docs.
         const seenIds = new Set(out.map((m) => m.id));
-        for (const d of extra.docs) {
-          if (seenIds.has(d.id)) continue;
-          const data = d.data();
-          if (typeof data.createdAtMs === 'number') continue;
-          out.push(clean({
-            id: d.id,
-            text: typeof data.text === 'string' ? data.text : '',
-            role: typeof data.role === 'string' ? data.role : 'ASSISTANT',
-            toolLabel: typeof data.toolLabel === 'string' ? data.toolLabel : undefined,
-            createdAtMs: 0,
-          }));
+        let last: QueryDocumentSnapshot | null = null;
+        for (;;) {
+          const query = conversationsRef(db, uid).doc(conversationId).collection('messages')
+            .orderBy('__name__').limit(500);
+          const extra: QuerySnapshot = last ? await query.startAfter(last).get() : await query.get();
+          if (extra.docs.length === 0) break;
+          for (const d of extra.docs) {
+            if (seenIds.has(d.id)) continue;
+            const data = d.data();
+            if (typeof data.createdAtMs === 'number') continue;
+            out.push(clean({
+              id: d.id,
+              text: typeof data.text === 'string' ? data.text : '',
+              role: typeof data.role === 'string' ? data.role : 'ASSISTANT',
+              toolLabel: typeof data.toolLabel === 'string' ? data.toolLabel : undefined,
+              createdAtMs: 0,
+            }));
+          }
+          if (extra.docs.length < 500) break;
+          last = extra.docs[extra.docs.length - 1];
         }
       } catch { /* supplementary scan is best-effort */ }
     }
@@ -1286,15 +1329,23 @@ export async function syncDown(ownerKey = 'legacy'): Promise<SyncDownResult> {
     let degraded = false;
 
     // Facts first — cheap, independent of conversations.
-    const { facts: cloudFacts, degraded: factsDegraded } = await listFactsPaged(owner);
-    if (factsDegraded) {
-      degraded = true;
-    } else {
+    // R2-P3-S16-M2: hold the memory lock across the cloud-fact read
+    // -> append. setUserMemory holds the same lock across its cloud
+    // read -> local write -> cloud deletes; with only the append
+    // locked, a delete landing between syncDown's cloud read and its
+    // append was resurrected from the stale `fresh` list.
+    const factLockOwner = isOwnerKey(owner) ? 'legacy' : owner;
+    await withMemoryWriteLock(`memory:${factLockOwner}`, async () => {
+      const { facts: cloudFacts, degraded: factsDegraded } = await listFactsPaged(owner);
+      if (factsDegraded) {
+        degraded = true;
+        return;
+      }
       const localFacts = await readOwnerMemoryFacts(owner);
       const have = new Set(localFacts);
       const fresh = cloudFacts.map((f) => f.text.trim()).filter((t) => t && !have.has(t));
-      out.facts = await appendLocalMemoryFacts(fresh, owner);
-    }
+      out.facts = await appendLocalMemoryFactsLocked(fresh, owner);
+    });
 
     // Conversations + messages.
     const { conversations: cloudConvs, degraded: convsDegraded } = await listCloudConversationsDetailed();
@@ -1347,7 +1398,7 @@ export async function syncDown(ownerKey = 'legacy'): Promise<SyncDownResult> {
               const mergedChanged =
                 mergedIds.size !== localIds.size || [...mergedIds].some((id) => !localIds.has(id));
               if (mergedChanged) {
-                await writeLocalChatLocked({ ...local, messages: merged.messages });
+                await writeLocalChatLocked({ ...local, id: conv.id, messages: merged.messages });
                 out.messages += Math.max(0, merged.messages.length - local.messages.length);
                 out.messagesPreserved += merged.preserved;
                 out.messagesDropped += merged.dropped;

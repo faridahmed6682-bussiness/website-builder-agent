@@ -496,12 +496,14 @@ async function main(): Promise<void> {
     assert.ok(texts.includes('Legacy fact for owner.'), 'legacy fact must be visible to the re-paired owner');
     assert.ok(texts.includes('Second browser fact.'), 'own pairing fact must be visible');
     assert.ok(!texts.includes('Foreign pairing fact.'), 'foreign pairing fact must stay hidden');
-    // The legacy browser still sees only legacy facts.
+    // R2-P3-S16-M1: the owner pool is symmetric — the legacy browser
+    // sees the owner pairing's facts too (same human), never a
+    // foreign pairing's.
     const legacyFacts = await dm.listFacts('legacy');
     assert.deepEqual(
       legacyFacts.map((f) => f.text),
-      ['Legacy fact for owner.'],
-      'legacy browser must see only legacy facts',
+      ['Legacy fact for owner.', 'Second browser fact.'],
+      'legacy browser must see the shared owner pool, not foreign facts',
     );
   });
 

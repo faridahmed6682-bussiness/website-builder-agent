@@ -209,6 +209,14 @@ function toPerChatMemory(
   };
 }
 
+/** R2-P3-S16-L4: capped parse of a stored record for cloneProject's
+ * per-chat memory copy — the clone must not write a record verbatim
+ * past the read caps. */
+export function capPerChatMemoryRecord(conversationId: string, data: unknown): PerChatMemory | null {
+  return toPerChatMemory(conversationId, data);
+}
+
+
 /**
  * M80 — the ownership gate every load/record/save runs through. The
  * caller key defaults to 'legacy' (pre-Feature-B owner / Bearer app
@@ -601,12 +609,21 @@ async function fedTurns(
     if (!msgs) return null;
     const fresh = msgs.filter((m) => (m.at || 0) > summarizedUpToMs);
     if (fresh.length === 0) return null;
-    const fed = fresh.slice(0, 20);
+    // R2-P3-S16-L6: feed in TIMESTAMP order, not file order — a
+    // backdated unfed turn beyond the first-20 file slice used to
+    // fall at/under the stamp and be excluded from every future
+    // refresh while coveredTurnCount claimed it. Oldest-first by
+    // `at` (stable for ties) means every unfed turn is at or after
+    // the stamp.
+    const ordered = [...fresh].sort((a, b) => (a.at || 0) - (b.at || 0));
+    const fed = ordered.slice(0, 20);
     let stampMs = Math.max(...fed.map((m) => m.at || 0));
     // Same-millisecond turns beyond the fed slice share the stamp;
     // step back 1 ms so they stay fresh for the next refresh (the
     // fed same-ms turns are simply re-fed, which is harmless).
-    if (fresh.length > fed.length && (fresh[fed.length].at || 0) <= stampMs) stampMs -= 1;
+    if (ordered.length > fed.length && (ordered[fed.length].at || 0) <= stampMs) {
+      stampMs = (ordered[fed.length].at || 0) - 1;
+    }
     return {
       text: fed
         .map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${(m.text || '').slice(0, 2000)}`)
@@ -856,41 +873,25 @@ export async function getPerChatMemoryStatus(ownerKey?: string): Promise<PerChat
     const uid = getCloudUid();
     if (!db || !uid) return fallback;
     try {
-      // R2-P2-S16-M6: one capped collection-group read instead of
-      // listing every conversation then a sequential get() each.
-      // The count saturates at the cap (status only). Handles
-      // without collectionGroup (test fakes) fall back to capped,
-      // parallel per-conversation reads.
+      // R2-P3-S16-L3: read only this uid's subtree — the old
+      // collection-group read scanned every nexus_users/* subtree,
+      // so other uids' docs consumed the cap and were read into the
+      // process before being discarded. Capped, parallel
+      // per-conversation reads under nexus_users/{uid} instead; the
+      // count saturates at the cap (status only).
       const STATUS_CLOUD_CAP = 1000;
-      const dbGroup = db as unknown as {
-        collectionGroup?: (name: string) => {
-          limit: (n: number) => { get: () => Promise<{ docs: Array<{ data: () => Record<string, unknown>; ref?: { path?: string; parent?: { parent?: { id?: string } } } }> }> };
-        };
-      };
-      if (typeof dbGroup.collectionGroup === 'function') {
-        const snap = await dbGroup.collectionGroup('chatMemory').limit(STATUS_CLOUD_CAP).get();
-        for (const doc of snap.docs) {
-          // Scope to this uid's subtree (collectionGroup is global).
-          if (doc.ref?.path && !doc.ref.path.startsWith(`nexus_users/${uid}/`)) continue;
-          const convId = doc.ref?.parent?.parent?.id;
-          if (!convId) continue;
-          const record = toPerChatMemory(convId, doc.data() ?? {});
-          if (record && pairingAllows(record, owner)) chatIds.add(convId);
-        }
-      } else {
-        const convs = (await listCloudConversations()).slice(0, STATUS_CLOUD_CAP);
-        for (let i = 0; i < convs.length; i += 20) {
-          await Promise.all(convs.slice(i, i + 20).map(async (conv) => {
-            try {
-              const snap = await memoryRef(db, uid, conv.id).get();
-              if (!snap.exists) return;
-              const record = toPerChatMemory(conv.id, snap.data() ?? {});
-              if (record && pairingAllows(record, owner)) chatIds.add(conv.id);
-            } catch {
-              // skip this conversation — best-effort
-            }
-          }));
-        }
+      const convs = (await listCloudConversations()).slice(0, STATUS_CLOUD_CAP);
+      for (let i = 0; i < convs.length; i += 20) {
+        await Promise.all(convs.slice(i, i + 20).map(async (conv) => {
+          try {
+            const snap = await memoryRef(db, uid, conv.id).get();
+            if (!snap.exists) return;
+            const record = toPerChatMemory(conv.id, snap.data() ?? {});
+            if (record && pairingAllows(record, owner)) chatIds.add(conv.id);
+          } catch {
+            // skip this conversation — best-effort
+          }
+        }));
       }
       return {
         mode: 'cloud',

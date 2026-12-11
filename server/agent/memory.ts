@@ -20,7 +20,7 @@
 import fs from 'fs/promises';
 import path from 'path';
 import crypto from 'node:crypto';
-import { claimSession, filterOwnedSessionIds, isOwnerKey, ownerKeyForPairing, pairingFileStem } from './sessionOwnership.ts';
+import { claimSession, filterOwnedSessionIds, getSessionOwner, isOwnerKey, ownerKeyForPairing, ownerMatches, pairingFileStem, sessionOwnersForIds, sessionRegistryKey } from './sessionOwnership.ts';
 import { isArchiveExcludedBasename, isSecretBasename } from './secretDenyList.ts';
 import { StreamingZipWriter, ZIP_ENTRY_MAX_BYTES, ZIP_MAX_ENTRIES } from './streamZip.ts';
 
@@ -61,6 +61,13 @@ function truncateStoredText(text: string): string {
 export const CHAT_IMAGES_MAX_FILES = 200;
 export const CHAT_IMAGES_MAX_BYTES = 200 * 1024 * 1024;
 
+// Test-only override for the per-owner file cap (a test cannot store
+// 200 images). Production never calls this.
+let chatImagesMaxFilesOverride: number | null = null;
+export function setChatImagesCapsForTests(maxFiles: number | null): void {
+  chatImagesMaxFilesOverride = maxFiles;
+}
+
 /** Delete one stored chat image by the relative ref kept in a message
  * (`chat-images/<name>`). Refuses anything that is not a plain file
  * name inside the image directory. Best-effort — a missing file is not
@@ -75,16 +82,32 @@ export async function deleteChatImage(ref: string | undefined): Promise<void> {
 /** Enforce the L3 directory budget (oldest first). Runs after every
  * store, so the directory can only exceed the budget by one file
  * between stores. Best-effort — a prune failure never fails the turn. */
-async function pruneChatImages(): Promise<void> {
+async function pruneChatImages(uploaderSessionId: string): Promise<void> {
   let names: string[];
   try {
     names = await fs.readdir(CHAT_IMAGES_DIR);
   } catch {
     return;
   }
+  // R2-P3-S16-L1: the budget is PER OWNER — one pairing's uploads
+  // used to evict every other pairing's images oldest-first. Only
+  // images belonging to the uploader's owner pool are candidates;
+  // each pool is pruned on its own stores. The session stem is the
+  // filename prefix before `-<timestamp>-<random>.<ext>`; an image
+  // whose session has no owner record is legacy-pool (pre-ownership
+  // images are the owner's, like stored chats).
+  const poolOf = (owner: string | null): string => (owner === null || isOwnerKey(owner) ? 'legacy' : owner);
+  const uploaderPool = poolOf(getSessionOwner(uploaderSessionId));
+  const stemOf = (name: string): string => {
+    const m = /^(.+)-\d+-[a-z0-9]+\.[a-z0-9]+$/i.exec(name);
+    return m ? m[1] : name;
+  };
+  const owners = sessionOwnersForIds([...new Set(names.map(stemOf))]);
+  const maxFiles = chatImagesMaxFilesOverride ?? CHAT_IMAGES_MAX_FILES;
   const sized: Array<{ name: string; size: number; mtimeMs: number }> = [];
   let total = 0;
   for (const name of names) {
+    if (poolOf(owners.get(stemOf(name)) ?? null) !== uploaderPool) continue;
     try {
       const st = await fs.stat(path.join(CHAT_IMAGES_DIR, name));
       if (!st.isFile()) continue;
@@ -92,11 +115,11 @@ async function pruneChatImages(): Promise<void> {
       total += st.size;
     } catch { /* vanished mid-prune — ignore */ }
   }
-  if (sized.length <= CHAT_IMAGES_MAX_FILES && total <= CHAT_IMAGES_MAX_BYTES) return;
+  if (sized.length <= maxFiles && total <= CHAT_IMAGES_MAX_BYTES) return;
   sized.sort((a, b) => a.mtimeMs - b.mtimeMs); // oldest first
   let remaining = sized.length;
   for (const entry of sized) {
-    if (remaining <= CHAT_IMAGES_MAX_FILES && total <= CHAT_IMAGES_MAX_BYTES) break;
+    if (remaining <= maxFiles && total <= CHAT_IMAGES_MAX_BYTES) break;
     // L5: a failed delete used to count as deleted (total/remaining
     // decremented anyway), so pruning could stop early with the
     // directory still over budget. Decrement only on success — a
@@ -127,10 +150,10 @@ async function storeChatImage(sessionId: string, image: string): Promise<string 
     if (!buf.length || buf.length > 10 * 1024 * 1024) return null;
     const ext = mime === 'image/png' ? 'png' : mime === 'image/webp' ? 'webp' : mime === 'image/gif' ? 'gif' : 'jpg';
     await fs.mkdir(CHAT_IMAGES_DIR, { recursive: true });
-    const name = `${safeSessionId(sessionId)}-${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
+    const name = `${sessionRegistryKey(sessionId)}-${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
     await fs.writeFile(path.join(CHAT_IMAGES_DIR, name), buf);
     // R3 MEMORY L3: enforce the directory budget after every store.
-    await pruneChatImages().catch(() => {});
+    await pruneChatImages(sessionId).catch(() => {});
     return `chat-images/${name}`;
   } catch {
     return null;
@@ -240,12 +263,24 @@ export const READ_USER_MEMORY_MAX_CLOUD_FACT_BYTES = 64 * 1024;
 export function trimUserMemoryToBudget(content: string, maxBytes: number = USER_MEMORY_MAX_BYTES): string {
   if (Buffer.byteLength(content, 'utf-8') <= maxBytes) return content;
   const lines = content.split('\n');
-  while (lines.length > 1 && Buffer.byteLength(lines.join('\n'), 'utf-8') > maxBytes) {
-    const factIdx = lines.findIndex((l) => l.startsWith('- '));
-    if (factIdx === -1) lines.shift();
-    else lines.splice(factIdx, 1);
+  // R2-P3-S16-M3: linear — per-line byte sizes computed once, the
+  // drop set decided in one pass. The old loop re-joined the whole
+  // text per dropped line (O(n^2) on a large fact merge). Drop order
+  // is unchanged: oldest `- ` fact lines first, then leading lines,
+  // always keeping at least one line.
+  const sizes = lines.map((l) => Buffer.byteLength(l, 'utf-8'));
+  let total = sizes.reduce((a, b) => a + b, 0) + Math.max(0, lines.length - 1);
+  const dropped = new Set<number>();
+  const dropOrder = [
+    ...lines.map((l, i) => (l.startsWith('- ') ? i : -1)).filter((i) => i >= 0),
+    ...lines.map((l, i) => (l.startsWith('- ') ? -1 : i)).filter((i) => i >= 0),
+  ];
+  for (const idx of dropOrder) {
+    if (total <= maxBytes || lines.length - dropped.size <= 1) break;
+    dropped.add(idx);
+    total -= sizes[idx] + 1; // the line plus one separator
   }
-  let out = lines.join('\n');
+  let out = lines.filter((_, i) => !dropped.has(i)).join('\n');
   if (Buffer.byteLength(out, 'utf-8') > maxBytes) {
     const bytes = Buffer.from(out, 'utf-8');
     out = bytes.subarray(bytes.length - maxBytes).toString('utf-8');
@@ -296,7 +331,10 @@ export async function readUserMemory(ownerKey?: string): Promise<string> {
       // existing text must still be merged, not silently dropped.
       const have = factLineSet(base);
       const extra = facts
-        .map((f) => (f.text || '').trim())
+        // R2-P3-S16-M6: cap each fact before the byte-budget loop —
+        // one oversized cloud fact used to be pushed whole (the loop
+        // exempted the first fact), defeating the prompt budget.
+        .map((f) => (f.text || '').trim().slice(0, USER_MEMORY_MAX_LINE_CHARS))
         .filter((t) => t && !have.has(t));
       // R2-P1-S16-M2: cap the merge — newest facts first, within the
       // byte budget (listFactsRecent is newest-first).
@@ -305,7 +343,7 @@ export async function readUserMemory(ownerKey?: string): Promise<string> {
       const capped: string[] = [];
       for (const fact of newest) {
         const lineBytes = Buffer.byteLength(`- ${fact}\n`, 'utf-8');
-        if (bytes + lineBytes > READ_USER_MEMORY_MAX_CLOUD_FACT_BYTES && capped.length > 0) break;
+        if (bytes + lineBytes > READ_USER_MEMORY_MAX_CLOUD_FACT_BYTES) break;
         bytes += lineBytes;
         capped.push(fact);
       }
@@ -520,12 +558,54 @@ export async function readChatFileRaw(sessionId: string): Promise<string | null>
   }
 }
 
+/** R2-P3-S16-L7: validate a parsed chat file before trusting it —
+ * the stored id must be the requested id or its sanitised form (the
+ * stored-id convention), and messages must be well-shaped. A
+ * mismatched/tampered/colliding file is treated as absent instead
+ * of merging one conversation's turns into another's. */
+export function parseStoredChat(data: unknown, sessionId: string): StoredChat | null {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+  const d = data as Record<string, unknown>;
+  if (typeof d.id !== 'string' || (d.id !== sessionId && d.id !== safeSessionId(sessionId))) return null;
+  if (!Array.isArray(d.messages)) return null;
+  const messages: ChatMessage[] = [];
+  for (const m of d.messages as unknown[]) {
+    if (!m || typeof m !== 'object') continue;
+    const msg = m as Record<string, unknown>;
+    if (msg.role !== 'user' && msg.role !== 'model') continue;
+    if (typeof msg.text !== 'string') continue;
+    messages.push({
+      role: msg.role,
+      text: msg.text,
+      at: typeof msg.at === 'number' && Number.isFinite(msg.at) ? msg.at : 0,
+      ...(typeof msg.image === 'string' ? { image: msg.image } : {}),
+    });
+  }
+  const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+  return {
+    id: d.id,
+    title: typeof d.title === 'string' && d.title ? d.title : 'Untitled chat',
+    createdAt: num(d.createdAt),
+    updatedAt: num(d.updatedAt),
+    messages,
+    ...(typeof d.summary === 'string' ? { summary: d.summary } : {}),
+    ...(typeof d.summaryUpTo === 'number' ? { summaryUpTo: d.summaryUpTo } : {}),
+  };
+}
+
 export async function loadChat(sessionId: string): Promise<StoredChat | null> {
   try {
     const raw = await readChatFileRaw(sessionId);
-    if (raw !== null) return JSON.parse(raw) as StoredChat;
+    if (raw !== null) {
+      const chat = parseStoredChat(JSON.parse(raw) as unknown, sessionId);
+      if (chat) return chat;
+      // Mismatched/corrupt file at the definitive filename: absent
+      // for a raw id; a sanitised-form caller may still find the
+      // real chat by stored-id scan below.
+      if (sessionId !== safeSessionId(sessionId)) return null;
+    }
   } catch {
-    return null;
+    if (sessionId !== safeSessionId(sessionId)) return null;
   }
   // R2-P1-S16-L6: the filename lookups hash the id they are given, but
   // the file was filed under the hash of the RAW id — callers that pass
@@ -550,30 +630,41 @@ export async function loadChat(sessionId: string): Promise<StoredChat | null> {
  * (sanitised) session id — the L6 fallback for loadChat. Prefers a
  * hash-suffixed file, like listChats. Never throws. */
 async function loadChatByStoredId(sessionId: string): Promise<StoredChat | null> {
-  const wanted = safeSessionId(sessionId);
+  const map = await readChatsByStoredId();
+  return map.get(safeSessionId(sessionId)) ?? null;
+}
+
+/** R2-P3-S16-M4: one directory pass building stored-id -> chat
+ * (hash file preferred over its legacy twin, as listChats ranks
+ * them). listProjects used to call loadChat per project, and every
+ * project without a chat file triggered a full scan of every chat —
+ * O(projects x chats) reads per listing. */
+async function readChatsByStoredId(): Promise<Map<string, StoredChat>> {
+  const byId = new Map<string, { rank: number; chat: StoredChat }>();
   let files: string[];
   try {
     files = await fs.readdir(CHATS_DIR);
   } catch {
-    return null;
+    return new Map();
   }
-  let best: StoredChat | null = null;
-  let bestRank = -1;
   for (const f of files) {
     if (!f.endsWith('.json') || f.endsWith('.memory.json')) continue;
     try {
-      const chat = JSON.parse(await fs.readFile(path.join(CHATS_DIR, f), 'utf-8')) as StoredChat;
-      if (typeof chat.id !== 'string' || chat.id !== wanted || !Array.isArray(chat.messages)) continue;
+      const parsed: unknown = JSON.parse(await fs.readFile(path.join(CHATS_DIR, f), 'utf-8'));
+      const storedId = parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>).id : null;
+      if (typeof storedId !== 'string' || !storedId) continue;
+      const chat = parseStoredChat(parsed, storedId);
+      if (!chat) continue;
       const rank = f === `${chatFileStem(chat.id)}.json` ? 2 : /-[0-9a-f]{12}\.json$/.test(f) ? 1 : 0;
-      if (!best || rank > bestRank) {
-        best = chat;
-        bestRank = rank;
+      const prev = byId.get(chat.id);
+      if (!prev || rank > prev.rank || (rank === prev.rank && chat.updatedAt > prev.chat.updatedAt)) {
+        byId.set(chat.id, { rank, chat });
       }
     } catch {
       /* skip corrupt / non-chat files */
     }
   }
-  return best;
+  return new Map([...byId.entries()].map(([id, v]) => [id, v.chat]));
 }
 
 function titleFrom(text: string): string {
@@ -667,17 +758,29 @@ export async function saveChatTurn(sessionId: string, userText: string, assistan
  * updateChatSummary (R3 MEMORY L6: the summary writer used to bypass
  * the budget entirely, growing a capped file by ≤ 8 KB). */
 function trimChatToBudget(chat: StoredChat): { serialised: string; dropped: ChatMessage[] } {
-  const dropped: ChatMessage[] = [];
+  // R2-P3-S16-M3: linear — per-message serialised sizes computed
+  // once and the drop prefix decided in one pass, then a single
+  // final stringify. The old loop re-stringified the whole chat per
+  // dropped message (~440 x ~2 MB for one max-size import).
   let serialised = JSON.stringify(chat);
-  while (Buffer.byteLength(serialised, 'utf-8') > CHAT_MAX_FILE_BYTES && chat.messages.length > 2) {
-    const droppedMsg = chat.messages.shift();
-    if (droppedMsg) dropped.push(droppedMsg);
-    serialised = JSON.stringify(chat);
+  let total = Buffer.byteLength(serialised, 'utf-8');
+  if (total <= CHAT_MAX_FILE_BYTES || chat.messages.length <= 2) {
+    return { serialised, dropped: [] };
   }
-  if (dropped.length > 0 && chat.summaryUpTo !== undefined) {
+  const sizes = chat.messages.map((m) => Buffer.byteLength(JSON.stringify(m), 'utf-8'));
+  let drop = 0;
+  while (total > CHAT_MAX_FILE_BYTES && chat.messages.length - drop > 2) {
+    total -= sizes[drop] + 1; // the message plus one array separator
+    drop += 1;
+  }
+  const dropped = chat.messages.slice(0, drop);
+  chat.messages = chat.messages.slice(drop);
+  if (chat.summaryUpTo !== undefined) {
+    // summaryUpTo only shrinks, so this cannot grow the serialised
+    // form past the computed total.
     chat.summaryUpTo = Math.max(0, chat.summaryUpTo - dropped.length);
-    serialised = JSON.stringify(chat);
   }
+  serialised = JSON.stringify(chat);
   return { serialised, dropped };
 }
 
@@ -808,6 +911,8 @@ export async function listProjects(ownerKey?: string): Promise<Array<{ sessionId
   } catch {
     return out;
   }
+  // R2-P3-S16-M4: one stored-id map for the whole listing.
+  const chatsById = await readChatsByStoredId();
   for (const name of entries) {
     const dir = path.join(PROJECTS_DIR, name);
     try {
@@ -817,7 +922,7 @@ export async function listProjects(ownerKey?: string): Promise<Array<{ sessionId
       // L9: count files + bytes RECURSIVELY — a project with nested
       // assets/ subdirectories used to report only its top-level files.
       const { files, sizeBytes } = await walkProjectDir(dir);
-      const chat = await loadChat(name);
+      const chat = chatsById.get(name);
       out.push({
         sessionId: name,
         title: chat?.title || name,
@@ -896,7 +1001,10 @@ async function copyDirRecursive(src: string, dest: string): Promise<number> {
 export async function cloneProject(sourceId: string, ownerKey?: string): Promise<{ sessionId: string; title: string; url: string | null; files: number } | null> {
   const safe = safeSessionId(sourceId);
   const srcDir = path.join(PROJECTS_DIR, safe);
-  const srcChat = await loadChat(safe);
+  // R2-P3-S16-L4: a raw id the sanitiser rewrites must load by its
+  // own hash filename — loading the sanitised form scans by stored
+  // id and can return a colliding id's chat.
+  const srcChat = await loadChat(sourceId === safe ? safe : sourceId);
   let hasDir = false;
   try { hasDir = (await fs.stat(srcDir)).isDirectory(); } catch { /* no project dir */ }
   if (!hasDir && !srcChat) return null;
@@ -934,7 +1042,7 @@ export async function cloneProject(sourceId: string, ownerKey?: string): Promise
         const name = image.slice('chat-images/'.length);
         if (name && !name.includes('/') && !name.includes('\\') && !name.includes('..')) {
           const ext = path.extname(name).slice(0, 10);
-          const copyName = `${safeSessionId(newId)}-${String(now)}-${Math.random().toString(36).slice(2, 8)}${ext}`;
+          const copyName = `${sessionRegistryKey(newId)}-${String(now)}-${Math.random().toString(36).slice(2, 8)}${ext}`;
           try {
             await fs.mkdir(CHAT_IMAGES_DIR, { recursive: true });
             await fs.copyFile(path.join(CHAT_IMAGES_DIR, name), path.join(CHAT_IMAGES_DIR, copyName));
@@ -958,23 +1066,40 @@ export async function cloneProject(sourceId: string, ownerKey?: string): Promise
     // clone id (and the clone's owner pool) — the clone used to open
     // with no summary/decisions/work memory at all.
     try {
+      // R2-P3-S16-L4: candidates derive from the RAW source id (the
+      // record for a sanitised id lives under the raw id's hash
+      // stem), the legacy filename is only a candidate when the
+      // sanitiser does not rewrite the id (else it is the shared
+      // colliding filename), the stored conversationId must match
+      // the source, and the record is re-capped through the per-chat
+      // parser before writing.
+      const stems = [...new Set([chatFileStem(sourceId), chatFileStem(safe)])];
       const candidates = [
-        path.join(CHATS_DIR, `${chatFileStem(safe)}.memory.json`),
-        ...(safe === safeSessionId(safe) ? [path.join(CHATS_DIR, `${safe}.memory.json`)] : []),
+        ...stems.map((stem) => path.join(CHATS_DIR, `${stem}.memory.json`)),
+        ...(sourceId === safe ? [path.join(CHATS_DIR, `${safe}.memory.json`)] : []),
       ];
+      const { capPerChatMemoryRecord } = await import('./perChatMemory.ts');
       for (const candidate of candidates) {
         try {
-          const rec = JSON.parse(await fs.readFile(candidate, 'utf-8')) as Record<string, unknown>;
-          rec.conversationId = newId;
-          rec.pairing = ownerKey === undefined || isOwnerKey(ownerKey) ? 'legacy' : ownerKey;
-          rec.updatedAtMs = now;
+          const rawRec: unknown = JSON.parse(await fs.readFile(candidate, 'utf-8'));
+          const storedId = rawRec && typeof rawRec === 'object'
+            ? (rawRec as Record<string, unknown>).conversationId
+            : null;
+          if (storedId !== sourceId && storedId !== safe) continue;
+          const capped = capPerChatMemoryRecord(newId, rawRec);
+          if (!capped) continue;
+          const stamp = typeof capped.pairing === 'string' && capped.pairing ? capped.pairing : 'legacy';
+          const caller = ownerKey === undefined ? 'legacy' : ownerKey;
+          if (!ownerMatches(stamp, caller) && !(isOwnerKey(stamp) && isOwnerKey(caller))) continue;
+          capped.pairing = ownerKey === undefined || isOwnerKey(ownerKey) ? 'legacy' : ownerKey;
+          capped.updatedAtMs = now;
           await fs.writeFile(
             path.join(CHATS_DIR, `${chatFileStem(newId)}.memory.json`),
-            JSON.stringify(rec, null, 2),
+            JSON.stringify(capped, null, 2),
             'utf-8',
           );
           break;
-        } catch { /* try the legacy filename next */ }
+        } catch { /* try the next candidate */ }
       }
     } catch { /* per-chat memory copy is best-effort */ }
   }
@@ -1196,10 +1321,15 @@ export async function streamBackup(out: NodeJS.WritableStream, ownerKey?: string
     }
     const ownedFiles: Set<string> | null = ownerKey === undefined ? null : new Set<string>();
     if (ownedFiles) {
+      // R2-P3-S16-M4: ONE batched owner filter for every chat file —
+      // the per-file call re-read the chats directory synchronously
+      // once per chat.
+      const ownedIds = new Set(filterOwnedSessionIds(
+        [...new Set([...infos.values()].map((i) => i.id).filter(Boolean))],
+        ownerKey === 'legacy' ? null : ownerKey,
+      ));
       for (const [f, info] of infos) {
-        if (info.id && filterOwnedSessionIds([info.id], ownerKey === 'legacy' ? null : ownerKey).length > 0) {
-          ownedFiles.add(f);
-        }
+        if (info.id && ownedIds.has(info.id)) ownedFiles.add(f);
       }
     }
     // MEM-L2 follow-up: a legacy file can still sit beside its
@@ -1208,18 +1338,26 @@ export async function streamBackup(out: NodeJS.WritableStream, ownerKey?: string
     // stored id cannot be read keeps its own key.
     const preferredFiles = new Set<string>();
     {
-      const byKey = new Map<string, { file: string; rank: number }>();
+      // R2-P3-S16-L5: dedupe keyed on filename stem + stored id —
+      // two distinct raw ids that sanitise to the same stored id
+      // live in distinct hash files and BOTH ride along; only the
+      // pre-hash legacy twin of a hash file is dropped.
+      const hashKeys = new Set<string>();
       for (const f of chats) {
         if (!f.endsWith('.json')) continue;
         const info = infos.get(f);
-        const key = info?.id
-          ? `${f.endsWith('.memory.json') ? 'mem' : 'chat'}:${info.id}`
-          : `file:${f}`;
-        const rank = info?.rank ?? 0;
-        const prev = byKey.get(key);
-        if (!prev || rank > prev.rank) byKey.set(key, { file: f, rank });
+        if (info?.id && (info.rank ?? 0) > 0) {
+          hashKeys.add(`${f.endsWith('.memory.json') ? 'mem' : 'chat'}:${info.id}`);
+        }
       }
-      for (const { file } of byKey.values()) preferredFiles.add(file);
+      for (const f of chats) {
+        if (!f.endsWith('.json')) continue;
+        const info = infos.get(f);
+        if (!info?.id) { preferredFiles.add(f); continue; }
+        const kind = f.endsWith('.memory.json') ? 'mem' : 'chat';
+        if ((info.rank ?? 0) === 0 && hashKeys.has(`${kind}:${info.id}`)) continue;
+        preferredFiles.add(f);
+      }
     }
     for (const f of chats) {
       if (!f.endsWith('.json')) continue;
@@ -1244,6 +1382,22 @@ export async function streamBackup(out: NodeJS.WritableStream, ownerKey?: string
   for (const p of projects) {
     backupSessionIds.add(p.sessionId);
     await addProjectDirToZip(zip, path.join(PROJECTS_DIR, p.sessionId), `projects/${p.sessionId}`, skipped);
+  }
+  // R2-P3-S16-L5: also seed session ids from the projects/ and
+  // data/versions/ directory names (owner-filtered) — a project dir
+  // without index.html and without a chat file, or a versions-only
+  // session, used to be omitted entirely.
+  {
+    const seeded = new Set<string>();
+    for (const dir of [PROJECTS_DIR, VERSIONS_DIR]) {
+      try {
+        for (const name of await fs.readdir(dir)) seeded.add(name);
+      } catch { /* no such directory yet */ }
+    }
+    const allowed = ownerKey === undefined
+      ? [...seeded]
+      : filterOwnedSessionIds([...seeded], ownerKey === 'legacy' ? null : ownerKey);
+    for (const id of allowed) backupSessionIds.add(id);
   }
   // L9: project dirs for known sessions that listProjects skipped
   // (no index.html yet), plus version checkpoints for EVERY backed-up
