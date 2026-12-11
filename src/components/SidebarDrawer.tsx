@@ -81,6 +81,13 @@ interface SidebarDrawerProps {
       lands in the new one) — the session-switch controls are disabled
       until the call ends. App passes liveCallActive. */
   sessionSwitchDisabled?: boolean;
+  /** R2-P3-S27-M3: called (and awaited) before a session delete so
+   * App can tombstone its ordered save queue — a queued captured-
+   * object save landing after the delete resurrects the session. */
+  onBeforeDeleteSession?: (id: string) => Promise<void>;
+  /** R2-P3-S27-M3: the delete failed — lift the queue tombstone so
+   * saves for the still-existing session flow again. */
+  onDeleteSessionAborted?: (id: string) => void;
 }
 
 export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
@@ -99,6 +106,8 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
   activeKeysCount,
   googleAuth,
   sessionSwitchDisabled,
+  onBeforeDeleteSession,
+  onDeleteSessionAborted,
 }) => {
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   // Cloud conversations from the app (via Firestore) — merged with the
@@ -312,8 +321,12 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
     if (!window.confirm(`Delete "${title}"? Its chat history will be lost. This cannot be undone.`)) return;
     if (!beginAction(id)) return;
     try {
+      // R2-P3-S27-M3: drop + block queued saves for this session and
+      // let any running save land BEFORE deleting, or it resurrects.
+      await onBeforeDeleteSession?.(id);
       await deleteSession(id);
     } catch {
+      onDeleteSessionAborted?.(id);
       // M6 (r2p2-s26): an IndexedDB failure used to be an unhandled
       // rejection with no message and no cloud delete attempted.
       setContinueError('মুছে ফেলা যায়নি — আবার চেষ্টা করুন।');

@@ -2,6 +2,7 @@ import { ActionStep, KeyMetadata } from '../types/secrets';
 import { getLocalKeys, getPreferOnlyCustomKeys, getLastSuccessfulKeyId, setLastSuccessfulKeyId } from './secretsManager';
 import { getFreshGoogleIdToken } from './useGoogleAuth';
 import { DEFAULT_SSE_INACTIVITY_TIMEOUT_MS } from './streamReattach';
+import { parseActionSteps } from './db';
 
 export type { KeyMetadata };
 
@@ -452,6 +453,95 @@ export interface TurnStatusFetchResult {
   reachable: boolean;
 }
 
+const TURN_STATUSES = new Set(['running', 'done', 'exhausted', 'error', 'cancelled']);
+
+function asStringArray(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return value.filter((entry): entry is string => typeof entry === 'string');
+}
+
+/** R2-P3-S27-L4: narrow a turn-status snapshot field by field
+ * instead of casting the whole payload after exists/turnId.
+ * Required identity/status/timestamp fields must be well-typed or
+ * the snapshot is null; optional fields survive only with the
+ * right type (callers dereference teamStatuses/pendingQuestion/
+ * actionSteps/file lists directly). */
+export function parseTurnStatusSnapshot(value: unknown): TurnStatusSnapshot | null {
+  if (!isRecord(value) || value.exists !== true) return null;
+  if (typeof value.turnId !== 'string' || !value.turnId) return null;
+  if (typeof value.sessionId !== 'string') return null;
+  if (typeof value.status !== 'string' || !TURN_STATUSES.has(value.status)) return null;
+  if (typeof value.startedAt !== 'number' || !Number.isFinite(value.startedAt)) return null;
+  if (typeof value.updatedAt !== 'number' || !Number.isFinite(value.updatedAt)) return null;
+  const snapshot: TurnStatusSnapshot = {
+    exists: true,
+    turnId: value.turnId,
+    sessionId: value.sessionId,
+    status: value.status as TurnStatusSnapshot['status'],
+    startedAt: value.startedAt,
+    updatedAt: value.updatedAt,
+  };
+  if (typeof value.prompt === 'string') snapshot.prompt = value.prompt;
+  if (typeof value.mode === 'string') snapshot.mode = value.mode;
+  if (typeof value.finishedAt === 'number' && Number.isFinite(value.finishedAt)) snapshot.finishedAt = value.finishedAt;
+  if (Array.isArray(value.actionSteps)) snapshot.actionSteps = parseActionSteps(value.actionSteps);
+  const activityLogs = asStringArray(value.activityLogs);
+  if (activityLogs) snapshot.activityLogs = activityLogs;
+  if (typeof value.actionLog === 'string' || value.actionLog === null) snapshot.actionLog = value.actionLog;
+  const modifiedFiles = asStringArray(value.modifiedFiles);
+  if (modifiedFiles) snapshot.modifiedFiles = modifiedFiles;
+  if (typeof value.committedText === 'string') snapshot.committedText = value.committedText;
+  if (typeof value.latestImageUrl === 'string') snapshot.latestImageUrl = value.latestImageUrl;
+  if (typeof value.previewUrl === 'string') snapshot.previewUrl = value.previewUrl;
+  if (isRecord(value.keyInfo)) {
+    const keyInfo: KeyMetadata = {};
+    if (typeof value.keyInfo.keyId === 'string') keyInfo.keyId = value.keyInfo.keyId;
+    if (typeof value.keyInfo.keyName === 'string') keyInfo.keyName = value.keyInfo.keyName;
+    if (typeof value.keyInfo.model === 'string') keyInfo.model = value.keyInfo.model;
+    if (typeof value.keyInfo.provider === 'string') keyInfo.provider = value.keyInfo.provider;
+    if (typeof value.keyInfo.isCustomKey === 'boolean') keyInfo.isCustomKey = value.keyInfo.isCustomKey;
+    snapshot.keyInfo = keyInfo;
+  }
+  if (Array.isArray(value.teamStatuses)) {
+    snapshot.teamStatuses = value.teamStatuses
+      .filter(isRecord)
+      .filter((row) => typeof row.agent === 'string' && typeof row.status === 'string')
+      .map((row) => ({
+        agent: row.agent as string,
+        status: row.status as string,
+        ...(typeof row.detail === 'string' ? { detail: row.detail } : {}),
+      }));
+  }
+  if (value.pendingQuestion === null) {
+    snapshot.pendingQuestion = null;
+  } else if (isRecord(value.pendingQuestion) && typeof value.pendingQuestion.questionId === 'string'
+    && Array.isArray(value.pendingQuestion.questions)) {
+    const questions: AskQuestionItem[] = [];
+    for (const row of value.pendingQuestion.questions) {
+      if (!isRecord(row) || typeof row.question !== 'string') continue;
+      const options = asStringArray(row.options);
+      if (!options) continue;
+      questions.push({
+        question: row.question,
+        options,
+        ...(typeof row.is_multi_select === 'boolean' ? { is_multi_select: row.is_multi_select } : {}),
+      });
+    }
+    snapshot.pendingQuestion = { questionId: value.pendingQuestion.questionId, questions };
+  }
+  if ('usage' in value) snapshot.usage = value.usage;
+  const doneFiles = asStringArray(value.doneFiles);
+  if (doneFiles) snapshot.doneFiles = doneFiles;
+  const pendingFiles = asStringArray(value.pendingFiles);
+  if (pendingFiles) snapshot.pendingFiles = pendingFiles;
+  const failedFiles = asStringArray(value.failedFiles);
+  if (failedFiles) snapshot.failedFiles = failedFiles;
+  if (typeof value.finalError === 'string') snapshot.finalError = value.finalError;
+  if (typeof value.isAuthError === 'boolean') snapshot.isAuthError = value.isAuthError;
+  if (typeof value.isExhausted === 'boolean') snapshot.isExhausted = value.isExhausted;
+  return snapshot;
+}
+
 export async function fetchTurnStatusDetailed(sessionId: string): Promise<TurnStatusFetchResult> {
   if (!sessionId) return { snapshot: null, reachable: false };
   try {
@@ -463,10 +553,9 @@ export async function fetchTurnStatusDetailed(sessionId: string): Promise<TurnSt
     // "unreachable" (R2-P1-S27-L1). The shape check below maps the
     // unparseable body to { snapshot: null, reachable: true }.
     const data: unknown = await res.json().catch(() => null);
-    if (!isRecord(data) || data.exists !== true || typeof data.turnId !== 'string') {
-      return { snapshot: null, reachable: true };
-    }
-    return { snapshot: data as unknown as TurnStatusSnapshot, reachable: true };
+    const snapshot = parseTurnStatusSnapshot(data);
+    if (!snapshot) return { snapshot: null, reachable: true };
+    return { snapshot, reachable: true };
   } catch {
     return { snapshot: null, reachable: false };
   }

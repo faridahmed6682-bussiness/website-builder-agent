@@ -69,13 +69,14 @@ function slugifyTask(task?: string): string {
   return folded.replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
 }
 
-/** True when slugifying loses task text: after accent folding, any
- * remaining non-ASCII letter/digit (Bengali, CJK, Cyrillic…) is dropped
- * from the slug, so distinct tasks can derive the same branch
- * (R2-P2-S27-M4). Mirrors the server. */
+/** True when slugifying loses task text: any character other than an
+ * ASCII letter/digit, whitespace or hyphen is dropped or folded by
+ * the slug — Bengali/CJK/Cyrillic (R2-P2-S27-M4) and, per
+ * R2-P3-S27-L3, emoji/symbols, punctuation and accents too
+ * (`fix 🚀` vs `fix 🐛`, `café` vs `cafe` used to collide).
+ * Mirrors the server. */
 function slugLosesTaskText(task?: string): boolean {
-  const folded = (task ?? '').normalize('NFD').replace(/[̀-ͯ]/g, '');
-  return /[^\x00-\x7F]/.test(folded.replace(/[^\p{L}\p{N}]/gu, ''));
+  return /[^A-Za-z0-9\s-]/.test((task ?? '').trim());
 }
 
 /**

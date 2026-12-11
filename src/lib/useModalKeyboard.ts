@@ -93,8 +93,37 @@ export function resolveTrapTarget(
 // may act on Escape (R3 S05 F6) or trap Tab (R4 S05 M1).
 interface OpenModalEntry {
   close: () => void;
+  /** The dialog element, so a closing top modal can hand focus into
+   * the modal beneath it (R2-P3-S27-L1). */
+  dialog: HTMLElement | null;
 }
 const openModals: OpenModalEntry[] = [];
+
+/** Move focus into a dialog: its marked autofocus element when
+ * enabled/laid out, else its first focusable control, else the
+ * dialog itself. Shared by open and by stacked-close hand-off. */
+export function focusIntoDialog(dialog: HTMLElement): void {
+  const marked = dialog.querySelector<HTMLElement>('[data-modal-autofocus]');
+  const target =
+    marked && !marked.hasAttribute('disabled') && marked.getClientRects().length > 0
+      ? marked
+      : collectFocusable(dialog)[0];
+  (target ?? dialog).focus();
+}
+
+/** R2-P3-S27-L1: what closing a modal does with focus.
+ * - 'focus-remaining': the TOP modal closed over a still-open lower
+ *   one — focus must move INTO that modal, not strand on <body>.
+ * - 'suppress': a lower modal closed under a top one — never steal
+ *   focus from behind the top dialog (R2-P2-S27-L9).
+ * - 'return-trigger': no modal remains — the normal focus return. */
+export function resolveModalCloseFocusAction(
+  wasTopmost: boolean,
+  remainingModals: number,
+): 'focus-remaining' | 'suppress' | 'return-trigger' {
+  if (remainingModals <= 0) return 'return-trigger';
+  return wasTopmost ? 'focus-remaining' : 'suppress';
+}
 
 export function useModalKeyboard(
   open: boolean,
@@ -124,24 +153,17 @@ export function useModalKeyboard(
     // reliable capture there.
     triggerAtOpenRef.current = triggerRef.current ?? (document.activeElement as HTMLElement | null);
     const dialog = dialogRef.current;
-    if (dialog) {
-      // Reuse collectFocusable for the fallback so a disabled (or
-      // hidden) first control is never picked — focusing a disabled
-      // control is a no-op and would leave focus outside the dialog.
-      // The marked autofocus element is used only when it is enabled
-      // and laid out (R2-P1-S27-L4: AskQuestionModal's Skip button is
-      // marked but disabled while submitting); otherwise fall back to
-      // the first focusable control.
-      const marked = dialog.querySelector<HTMLElement>('[data-modal-autofocus]');
-      const target =
-        marked && !marked.hasAttribute('disabled') && marked.getClientRects().length > 0
-          ? marked
-          : collectFocusable(dialog)[0];
-      (target ?? dialog).focus();
-    }
+    // Reuse collectFocusable for the fallback so a disabled (or
+    // hidden) first control is never picked — focusing a disabled
+    // control is a no-op and would leave focus outside the dialog.
+    // The marked autofocus element is used only when it is enabled
+    // and laid out (R2-P1-S27-L4: AskQuestionModal's Skip button is
+    // marked but disabled while submitting); otherwise fall back to
+    // the first focusable control.
+    if (dialog) focusIntoDialog(dialog);
     // R3 S05 F6: register in the open-modal stack so Escape closes only
     // the topmost dialog when several are open at once.
-    const entry: OpenModalEntry = { close: () => { onCloseRef.current(); } };
+    const entry: OpenModalEntry = { close: () => { onCloseRef.current(); }, dialog };
     openModals.push(entry);
     const onKeyDown = (e: KeyboardEvent) => {
       // R2-P2-S27-L9: Escape/Tab during IME composition belongs to the
@@ -188,11 +210,21 @@ export function useModalKeyboard(
     return () => {
       document.removeEventListener('keydown', onKeyDown);
       const idx = openModals.indexOf(entry);
+      const wasTopmost = idx >= 0 && idx === openModals.length - 1;
       if (idx >= 0) openModals.splice(idx, 1);
-      // R2-P2-S27-L9: a LOWER modal closing programmatically while a
-      // top modal is still open must not steal focus behind the top
-      // dialog — focus return only runs when no modal remains.
-      if (openModals.length > 0) return;
+      // R2-P2-S27-L9 + R2-P3-S27-L1: a LOWER modal closing under a
+      // top modal must not steal focus; but the TOP modal closing
+      // over a remaining lower one must hand focus INTO that modal
+      // instead of stranding it on <body> outside the dialog.
+      const closeAction = resolveModalCloseFocusAction(wasTopmost, openModals.length);
+      if (closeAction === 'suppress') return;
+      if (closeAction === 'focus-remaining') {
+        const remaining = openModals[openModals.length - 1];
+        if (remaining?.dialog && document.contains(remaining.dialog)) {
+          focusIntoDialog(remaining.dialog);
+        }
+        return;
+      }
       // Focus return: the trigger may be hidden by now (the phone More
       // menu closes when the dialog opens), so only focus it when it is
       // still laid out; otherwise fall back to the given control(s).

@@ -109,12 +109,19 @@ export class CoalescingSessionSaveQueue {
   private queues = new Map<string, QueuedWrite[]>();
   private running = new Set<string>();
   private idleWaiters = new Map<string, Array<() => void>>();
+  /** R2-P3-S27-M3: sessions being deleted. Pending writes are dropped
+   * and new writes refused (resolved without running) until the
+   * tombstone is explicitly cleared — a queued captured-object save
+   * (`saveSession(full/fetched)`) landing after the delete used to
+   * resurrect the deleted session in IndexedDB. */
+  private tombstoned = new Set<string>();
 
   enqueue(
     sessionId: string,
     write: () => Promise<void>,
     options?: { coalesceKey?: string; supersedeCoalesced?: boolean },
   ): Promise<void> {
+    if (this.tombstoned.has(sessionId)) return Promise.resolve();
     return new Promise<void>((resolve) => {
       const queue = this.queues.get(sessionId) ?? [];
       this.queues.set(sessionId, queue);
@@ -140,6 +147,31 @@ export class CoalescingSessionSaveQueue {
       queue.push({ write, coalesceKey: options?.coalesceKey, resolve });
       void this.drain(sessionId);
     });
+  }
+
+  /** R2-P3-S27-M3: tombstone a session for deletion — drop every
+   * still-pending write (their waiters resolve; the state they
+   * carried is being deleted), refuse new writes, and resolve once
+   * any already-running write has landed, so the caller can delete
+   * after it and nothing queued can resurrect the session. The
+   * tombstone stays until clearTombstone (explicit re-open, or the
+   * delete failing). */
+  async cancelAndBlock(sessionId: string): Promise<void> {
+    this.tombstoned.add(sessionId);
+    const queue = this.queues.get(sessionId) ?? [];
+    this.queues.set(sessionId, []);
+    for (const pending of queue) pending.resolve();
+    await this.whenIdle(sessionId);
+  }
+
+  /** Lift a delete tombstone (session explicitly re-opened, or the
+   * delete was aborted/failed and saves must flow again). */
+  clearTombstone(sessionId: string): void {
+    this.tombstoned.delete(sessionId);
+  }
+
+  isTombstoned(sessionId: string): boolean {
+    return this.tombstoned.has(sessionId);
   }
 
   /** Resolves when no write for the session is running or queued. */

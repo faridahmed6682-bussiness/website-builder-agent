@@ -85,6 +85,62 @@ function asGoogleUserProfile(value: unknown): GoogleUserProfile | null {
   };
 }
 
+/** R2-P3-S27-M1: explicit signed-out intent. Set when sign-out starts,
+ * cleared only by a successful explicit sign-in (or a sign-out that
+ * failed before the server session was revoked). While set, refresh()
+ * must not auto-align (re-POST sign-in for a restored Firebase
+ * session) — that silently undid sign-outs, deterministically when
+ * firebaseSignOut threw and the session survived to the next load.
+ * Persisted in localStorage so the intent survives a browser
+ * restart, matching the Firebase session's own persistence. */
+export const SIGNED_OUT_INTENT_KEY = 'nexus_google_signed_out';
+
+interface IntentStorage {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem(key: string): void;
+}
+
+function intentStorage(storage?: IntentStorage): IntentStorage | null {
+  if (storage) return storage;
+  try {
+    return typeof localStorage !== 'undefined' ? localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+export function markSignedOutIntent(storage?: IntentStorage): void {
+  try { intentStorage(storage)?.setItem(SIGNED_OUT_INTENT_KEY, '1'); } catch { /* blocked storage */ }
+}
+
+export function clearSignedOutIntent(storage?: IntentStorage): void {
+  try { intentStorage(storage)?.removeItem(SIGNED_OUT_INTENT_KEY); } catch { /* blocked storage */ }
+}
+
+export function hasSignedOutIntent(storage?: IntentStorage): boolean {
+  try { return intentStorage(storage)?.getItem(SIGNED_OUT_INTENT_KEY) === '1'; } catch { return false; }
+}
+
+/** R2-P3-S27-M1: may refresh() fire the alignment sign-in POST?
+ * Only for the current generation, with no signed-out intent, a
+ * token, and a Firebase uid that still matches the one the probe
+ * read (re-checked immediately before the POST), when the slot
+ * profile is missing/mismatched. */
+export function shouldAutoAlignGoogleSession(args: {
+  generationCurrent: boolean;
+  signedOutIntent: boolean;
+  hasToken: boolean;
+  fbUid: string | undefined;
+  freshFbUid: string | undefined;
+  profileUid: string | undefined;
+  mismatch: boolean;
+}): boolean {
+  if (!args.generationCurrent || args.signedOutIntent || !args.hasToken) return false;
+  if (!args.fbUid || args.freshFbUid !== args.fbUid) return false;
+  return args.mismatch || !args.profileUid || args.profileUid !== args.fbUid;
+}
+
 async function parseJsonSafe(res: Response): Promise<unknown> {
   const ct = res.headers.get('content-type') || '';
   if (!ct.includes('application/json')) return null;
@@ -170,6 +226,11 @@ export function useGoogleAuth(): GoogleAuthState {
   // it and resurrected the signed-out profile (wrong pool scoping),
   // and a stale null probe could clear a fresh sign-in.
   const generationRef = useRef(0);
+  // R2-P3-S27-M1: an alignment sign-in POST already in flight when
+  // the user signs out (or signs in as another account) must settle
+  // BEFORE the disconnect/sign-in POST, or it can land last and
+  // re-populate the slot with the old identity.
+  const alignmentInFlightRef = useRef<Promise<unknown> | null>(null);
 
   // Re-reads the Firebase ID token and re-fetches the server connection.
   // Best-effort, mirroring GitHubConnectButton.refresh(): a failed probe
@@ -185,29 +246,45 @@ export function useGoogleAuth(): GoogleAuthState {
       // signed-out / the wrong account while turns acted as the
       // token account. Re-POST sign-in (verified server-side) to
       // align the slot with the token identity.
-      if (idToken && fbUid && (mismatch || !profile || profile.uid !== fbUid)) {
-        // R2-P3-S06-L3: generation-guard the POST itself, not just
-        // setUser — a slow refresh that captured the mismatch
-        // before sign-out began used to still POST sign-in after
-        // the disconnect completed, resurrecting the server slot
-        // (and owner reclaim) while the UI showed signed out. A
-        // superseded generation, or a Firebase user that is no
-        // longer the token's account, must not POST at all.
-        if (generation !== generationRef.current) return;
-        if (getFirebaseAuth()?.currentUser?.uid !== fbUid) return;
-        try {
+      // R2-P3-S27-M1: signed-out intent suppresses both the alignment
+      // POST and any slot profile a racing sign-in re-populated.
+      // shouldAutoAlignGoogleSession also carries the R2-P3-S06-L3
+      // guards: a superseded generation, or a Firebase user that is
+      // no longer the token's account, must not POST at all (it
+      // would resurrect the server slot after disconnect).
+      if (hasSignedOutIntent()) {
+        if (generation === generationRef.current) setUser(null);
+        return;
+      }
+      if (shouldAutoAlignGoogleSession({
+        generationCurrent: generation === generationRef.current,
+        signedOutIntent: hasSignedOutIntent(),
+        hasToken: Boolean(idToken),
+        fbUid,
+        freshFbUid: getFirebaseAuth()?.currentUser?.uid,
+        profileUid: profile?.uid,
+        mismatch,
+      }) && idToken) {
+        const alignment = (async (): Promise<GoogleUserProfile | null> => {
           const res = await fetch('/api/google/signin', {
             method: 'POST',
             headers: { Authorization: `Bearer ${idToken}` },
           });
           const data = await parseJsonSafe(res);
-          const aligned = res.ok ? asGoogleUserProfile(data) : null;
+          return res.ok ? asGoogleUserProfile(data) : null;
+        })();
+        alignmentInFlightRef.current = alignment;
+        try {
+          const aligned = await alignment;
           if (aligned) {
             if (generation === generationRef.current) setUser(aligned);
             return;
           }
-        } catch { /* alignment failed — handled below */ }
-        // R2-P3-S06-L3: the mismatch is proven, so the slot profile
+        } catch { /* alignment failed — handled below */ } finally {
+          if (alignmentInFlightRef.current === alignment) alignmentInFlightRef.current = null;
+        }
+        // R2-P3-S06-L3: alignment did not produce the token account's
+        // profile and the mismatch is proven, so the slot profile
         // is NOT the token account — showing it would re-present
         // the wrong account. Show signed-out instead.
         if (generation === generationRef.current) setUser(null);
@@ -269,6 +346,10 @@ export function useGoogleAuth(): GoogleAuthState {
       // anywhere on the client.
       const result = await signInWithPopup(auth, new GoogleAuthProvider());
       const idToken = await result.user.getIdToken();
+      // R2-P3-S27-M1: let any in-flight alignment POST for the
+      // previous identity settle first, so it cannot land after this
+      // sign-in and re-populate the slot with the old account.
+      await alignmentInFlightRef.current?.catch(() => null);
       const res = await fetch('/api/google/signin', {
         method: 'POST',
         headers: { Authorization: `Bearer ${idToken}` },
@@ -283,6 +364,9 @@ export function useGoogleAuth(): GoogleAuthState {
       // Invalidate probes started during the popup (onAuthStateChanged
       // fires refresh) so a late null cannot clear this sign-in.
       generationRef.current += 1;
+      // R2-P3-S27-M1: an explicit successful sign-in is the only
+      // thing that lifts signed-out intent.
+      clearSignedOutIntent();
       setUser(profile);
     } catch (err: unknown) {
       // A Firebase popup error carries a machine code — map it to a
@@ -305,7 +389,14 @@ export function useGoogleAuth(): GoogleAuthState {
     // Invalidate in-flight probes first: none may resurrect the
     // profile after this sign-out clears it.
     generationRef.current += 1;
+    // R2-P3-S27-M1: record intent BEFORE the disconnect POST so a
+    // refresh probe racing this sign-out cannot fire an alignment
+    // sign-in POST that lands after the disconnect.
+    markSignedOutIntent();
     setError(null);
+    // R2-P3-S27-M1: an alignment POST already in flight must land
+    // BEFORE the disconnect below, never after it.
+    await alignmentInFlightRef.current?.catch(() => null);
     try {
       const auth = getFirebaseAuth();
       const fbUser = auth?.currentUser ?? null;
@@ -343,6 +434,11 @@ export function useGoogleAuth(): GoogleAuthState {
       generationRef.current += 1;
       setUser(null);
     } catch (err: unknown) {
+      // The server session was NOT revoked (disconnect failed), so
+      // the user is still signed in — lift the intent again. (The
+      // firebaseSignOut-throws path above does not reach here: the
+      // server session is gone and the intent must stay.)
+      clearSignedOutIntent();
       setError(err instanceof Error ? err.message : 'Failed to sign out of Google');
       throw err;
     }

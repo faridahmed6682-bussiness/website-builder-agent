@@ -62,8 +62,9 @@ await check('M4: mixed ASCII+Bengali tasks differing only in Bengali do not coll
   const b = deriveRepoWorkBranchPreview('owner/repo', undefined, 'fix পেমেন্ট');
   assert.notStrictEqual(a, b);
   assert.strictEqual(a, deriveRepoWorkBranch('owner/repo', undefined, 'fix লগইন'));
-  // Pure-ASCII / folded-Latin tasks keep their readable slug, no hash.
-  assert.strictEqual(deriveRepoWorkBranchPreview('owner/repo', undefined, 'fix café bug'), 'repo-work/fix-cafe-bug');
+  // Pure-ASCII tasks keep their readable slug, no hash; an accented
+  // task hashes (R2-P3-S27-L3: café vs cafe must not collide).
+  assert.match(deriveRepoWorkBranchPreview('owner/repo', undefined, 'fix café bug'), /^repo-work\/fix-cafe-bug-[0-9a-f]{8}$/);
   assert.strictEqual(deriveRepoWorkBranchPreview('owner/repo', undefined, 'fix the login bug'), 'repo-work/fix-the-login-bug');
 });
 
@@ -242,7 +243,7 @@ await check('M5: useGoogleAuth sequences refresh/signIn/signOut/unmount (source)
 await check('L9: modal skips focus-return under a top modal and ignores IME Escape (source)', () => {
   const src = read('lib/useModalKeyboard.ts');
   assert.ok(src.includes('e.isComposing'), 'IME composition guard present');
-  assert.ok(/openModals\.length > 0/.test(src), 'focus-return skipped while another modal is open');
+  assert.ok(src.includes('resolveModalCloseFocusAction'), 'stacked-close focus decision present (R2-P3-S27-L1)');
 });
 
 if (failures.length > 0) {

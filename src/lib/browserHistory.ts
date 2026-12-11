@@ -21,7 +21,17 @@ export interface AddressHistoryStore {
  * address history (R2-P2-S08-L5, owns deduped S27-L6). Matched on
  * the param name's segments so `access_token`/`reset-token`/`api_key`
  * are caught without dropping innocent params like `monkey`. */
-const SENSITIVE_QUERY_PARAM = /(^|[_-])(token|password|passwd|secret|auth|api[_-]?key|access[_-]?key|session|code|signature|sig|credential|reset)([_-]|$)/i;
+const SENSITIVE_QUERY_PARAM = /(^|[_-])(token|password|passwd|passphrase|pass|pwd|secret|auth|api[_-]?key|access[_-]?key|key|jwt|otp|session|code|signature|sig|credential|reset)([_-]|$)/i;
+
+/** R2-P3-S27-L2: split camelCase before segment matching, so
+ * `accessToken`/`sessionId`/`authToken` are caught like their
+ * snake_case forms (the segment regex alone persisted them verbatim). */
+function isSensitiveQueryParam(name: string): boolean {
+  const segmented = name
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2');
+  return SENSITIVE_QUERY_PARAM.test(segmented);
+}
 
 /** A URL worth remembering: http(s) only, no about:blank, no empty
  * input. Fragments are dropped (same page, different anchor), and so
@@ -45,7 +55,7 @@ export function normalizeHistoryUrl(raw: unknown): string | null {
   parsed.username = '';
   parsed.password = '';
   for (const key of [...parsed.searchParams.keys()]) {
-    if (SENSITIVE_QUERY_PARAM.test(key)) parsed.searchParams.delete(key);
+    if (isSensitiveQueryParam(key)) parsed.searchParams.delete(key);
   }
   return parsed.toString();
 }
