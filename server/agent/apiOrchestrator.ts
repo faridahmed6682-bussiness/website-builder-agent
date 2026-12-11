@@ -30,6 +30,8 @@ import {
   collectRepoWorkPublishFiles,
   summarizeRepoWorkVerify,
   loadRepoWorkCheckpoint,
+  repoWorkRequestMatchesCheckpoint,
+  hasRepoWorkPullUrl,
   runRepoWorkFlow,
   loadRepoWorkPublish,
   REPO_WORK_SUBTURN_MARKER,
@@ -41,7 +43,9 @@ import {
 } from "./repoWork.ts";
 // Allow-list read for the repo-work gate — the SAME read path the MCP
 // call-time gate uses (resolveGitHubAllowedRepos: per-user doc + env).
-import { resolveGitHubAllowedRepos } from "../mcp/servers/github.ts";
+import { resolveGitHubAllowedRepos, GITHUB_MCP_DEF, resolveGitHubMcpToken } from "../mcp/servers/github.ts";
+import { isMcpServerEnabledForUser } from "../mcp/config.ts";
+import { googleUidForPairing } from "./googleSignIn.ts";
 import { createVersion } from "./versions.ts";
 import { splitHistoryWindow, ensureRollingSummary, summaryTurn } from "./historyWindow.ts";
 import { readLessons, recordLesson } from "./lessons.ts";
@@ -9110,11 +9114,13 @@ export async function resolveTurnGoogleSub(req: {
  * alone is the detector; this gate keeps a bare mention ("I like
  * foo/bar") from starting a clone + push + PR. An issue number or a
  * github.com URL counts as a trigger on its own. */
-const REPO_WORK_TRIGGER_RE =
-  /\b(fix|fixing|fixed|implement|implementing|resolve|resolving|close|closing|address|addressing|work on|working on|update|updating|change|changing|patch|patching|build|building|add|adding|refactor|refactoring|handle|handling|investigate|repair|repairing|correct|correcting|improve|improving|modify|modifying|create|creating|write|writing|develop|developing)\b/i;
+export const REPO_WORK_TRIGGER_RE =
+  /(?:\b(?:fix|fixing|fixed|implement|implementing|resolve|resolving|close|closing|address|addressing|work on|working on|update|updating|change|changing|patch|patching|build|building|add|adding|refactor|refactoring|handle|handling|investigate|repair|repairing|correct|correcting|improve|improving|modify|modifying|create|creating|write|writing|develop|developing)\b|ঠিক কর|বদলাও|বদলে দাও|যোগ কর|তৈরি কর|আপডেট কর|পরিবর্তন কর|সমাধান কর|মেরামত কর|উন্নত কর|লিখে দাও|বানাও|কাজ কর)/i;
 
-/** "Continue"-style resumes of an interrupted repo-work run. */
-const REPO_WORK_CONTINUE_RE = /^\s*(continue|resume|carry on|keep going)\b/i;
+/** "Continue"-style resumes of an interrupted repo-work run (M3:
+ * Bengali forms included — the owner's language must resume too). */
+export const REPO_WORK_CONTINUE_RE =
+  /^\s*(?:(?:continue|resume|carry on|keep going)\b|চালিয়ে যাও|চালিয়ে যান|আবার চালাও|আবার শুরু করো|আবার শুরু করুন|চালু করো|চালু রাখো|এগিয়ে যাও)/i;
 
 /** R2-P1-S09 H1: parse the import session id out of a github_import
  * success message. The id is built from the RAW repo name
@@ -9125,6 +9131,13 @@ const REPO_WORK_CONTINUE_RE = /^\s*(continue|resume|carry on|keep going)\b/i;
  * with a misleading ENOENT after a successful clone. */
 export function parseRepoWorkImportSessionId(message: string | null | undefined): string | null {
   const match = /projects\/(import_[A-Za-z0-9_.-]+)/.exec(message ?? '');
+  return match ? match[1] : null;
+}
+
+/** M2: read the clone's checked-out (default) branch out of the
+ * github_import success message ("Default branch: develop."). */
+export function parseRepoWorkImportDefaultBranch(message: string | null | undefined): string | null {
+  const match = /Default branch: ([A-Za-z0-9_./-]+)\./.exec(message ?? '');
   return match ? match[1] : null;
 }
 
@@ -9144,8 +9157,10 @@ function repoWorkPhaseLabel(phase: RepoWorkPhase): string {
 /** Snapshot of a directory's files (relative path → size + mtime), so
  * the code-change step can report exactly which files the coder
  * touched. node_modules / .git are never part of a change. */
-async function snapshotRepoWorkFiles(dir: string): Promise<Map<string, { size: number; mtimeMs: number }>> {
-  const out = new Map<string, { size: number; mtimeMs: number }>();
+export async function snapshotRepoWorkFiles(
+  dir: string,
+): Promise<Map<string, { size: number; mtimeMs: number; linkTarget?: string }>> {
+  const out = new Map<string, { size: number; mtimeMs: number; linkTarget?: string }>();
   const walk = async (d: string, rel: string): Promise<void> => {
     const entries = await fs.readdir(d, { withFileTypes: true }).catch(() => null);
     if (!entries) return;
@@ -9155,6 +9170,12 @@ async function snapshotRepoWorkFiles(dir: string): Promise<Map<string, { size: n
       const childAbs = path.join(d, entry.name);
       if (entry.isDirectory()) {
         await walk(childAbs, childRel);
+      } else if (entry.isSymbolicLink()) {
+        // L6: Dirent.isFile() is false for a symlink, so edits through
+        // a repo symlink were invisible. Record link + target.
+        const st = await fs.lstat(childAbs).catch(() => null);
+        const target = await fs.readlink(childAbs).catch(() => '');
+        if (st) out.set(childRel, { size: st.size, mtimeMs: st.mtimeMs, linkTarget: target });
       } else if (entry.isFile()) {
         const st = await fs.stat(childAbs).catch(() => null);
         if (st) out.set(childRel, { size: st.size, mtimeMs: st.mtimeMs });
@@ -9166,14 +9187,15 @@ async function snapshotRepoWorkFiles(dir: string): Promise<Map<string, { size: n
 }
 
 /** Files added, modified, or deleted between two snapshots. */
-function diffRepoWorkSnapshots(
-  before: Map<string, { size: number; mtimeMs: number }>,
-  after: Map<string, { size: number; mtimeMs: number }>,
+export function diffRepoWorkSnapshots(
+  before: Map<string, { size: number; mtimeMs: number; linkTarget?: string }>,
+  after: Map<string, { size: number; mtimeMs: number; linkTarget?: string }>,
 ): string[] {
   const changed: string[] = [];
   for (const [rel, meta] of after) {
     const prev = before.get(rel);
-    if (!prev || prev.size !== meta.size || prev.mtimeMs !== meta.mtimeMs) changed.push(rel);
+    if (!prev || prev.size !== meta.size || prev.mtimeMs !== meta.mtimeMs
+      || prev.linkTarget !== meta.linkTarget) changed.push(rel);
   }
   for (const rel of before.keys()) {
     if (!after.has(rel)) changed.push(rel);
@@ -9214,6 +9236,7 @@ interface RepoWorkStepDepsParams {
   jobId?: string;
   sendEvent: SseSendEvent;
   publishModule: RepoWorkPublishModule;
+  isCancelled?: () => boolean;
 }
 
 /** The real step implementations for runRepoWorkFlow. The execCtx
@@ -9221,9 +9244,10 @@ interface RepoWorkStepDepsParams {
  * claims the clone for this browser and the MCP issue read runs under
  * the caller's own GitHub connection. */
 function buildRepoWorkStepDeps(params: RepoWorkStepDepsParams): RepoWorkFlowDeps {
-  const { sessionId, pairingId, googleSub, jobId, sendEvent, publishModule } = params;
+  const { sessionId, pairingId, googleSub, jobId, sendEvent, publishModule, isCancelled } = params;
   const toolCtx: ToolExecutionContext = { sessionId, pairingId, googleSub, jobId };
   return {
+    isCancelled,
     onPhase(phase, status) {
       const label = repoWorkPhaseLabel(phase);
       sendEvent({
@@ -9254,7 +9278,8 @@ function buildRepoWorkStepDeps(params: RepoWorkStepDepsParams): RepoWorkFlowDeps
       }
       const importDir = path.resolve(process.cwd(), 'projects', importSessionId);
       await fs.stat(importDir);
-      return { importSessionId, importDir };
+      const defaultBranch = parseRepoWorkImportDefaultBranch(message);
+      return { importSessionId, importDir, ...(defaultBranch ? { defaultBranch } : {}) };
     },
 
     async readIssue(ctx) {
@@ -9291,6 +9316,7 @@ function buildRepoWorkStepDeps(params: RepoWorkStepDepsParams): RepoWorkFlowDeps
       if (!ctx.importSessionId || !ctx.importDir) {
         throw new Error('Repo-work code change has no imported project to work in (import step did not run).');
       }
+      const codeStepStartedAt = Date.now();
       const before = await snapshotRepoWorkFiles(ctx.importDir);
       // Dynamic import (never static): chatTurnRunner imports this
       // orchestrator, so a static import would be a cycle. The coder
@@ -9316,13 +9342,28 @@ function buildRepoWorkStepDeps(params: RepoWorkStepDepsParams): RepoWorkFlowDeps
       // edits the snapshot misses, e.g. same-size same-mtime writes).
       try {
         const subCheckpoint = await loadTurnCheckpoint(ctx.importSessionId);
-        for (const f of subCheckpoint?.modifiedFiles ?? []) {
-          const rel = f.replace(/^projects\/[^/]+\//, '').replace(/^\//, '');
-          if (rel && !changed.includes(rel)) changed.push(rel);
+        // L6: merge ONLY this sub-turn's files — a checkpoint from an
+        // earlier sub-turn in the same import session (started before
+        // this code step) must not re-add untouched files, and only
+        // paths under THIS import dir map into the change set.
+        const fresh = !!subCheckpoint
+          && typeof subCheckpoint.startedAt === 'number'
+          && subCheckpoint.startedAt >= codeStepStartedAt - 2000;
+        if (fresh) {
+          const prefix = `projects/${ctx.importSessionId}/`;
+          for (const f of subCheckpoint.modifiedFiles ?? []) {
+            if (!f.startsWith(prefix)) continue;
+            const rel = f.slice(prefix.length);
+            if (!rel || rel.includes('..')) continue;
+            if (!changed.includes(rel)) changed.push(rel);
+          }
         }
       } catch {
         // Snapshot diff alone is enough; the merge is best-effort.
       }
+      // M7: mark the clone recently used for the import prune.
+      const now = new Date();
+      await fs.utimes(ctx.importDir, now, now).catch(() => {});
       return { filesChanged: changed.sort() };
     },
 
@@ -9385,10 +9426,15 @@ function buildRepoWorkStepDeps(params: RepoWorkStepDepsParams): RepoWorkFlowDeps
         prBody: buildRepoWorkPrBody(prState),
         ...(ctx.issueNumber !== undefined ? { issueNumber: ctx.issueNumber } : {}),
         pairingId: ctx.pairingId,
-        // M1 provenance: the publish step checks this session's
-        // checkpoint for the same repo + branch before pushing to
-        // an already-existing branch.
+        // H2 provenance: publish requires the publishAttemptedAt
+        // marker in this session's checkpoint before pushing to an
+        // already-existing branch, and records it via this callback
+        // the moment this run creates the branch.
         sessionId: ctx.sessionId,
+        baseBranchKnown: ctx.baseBranchKnown === true,
+        // M5: publish under the exact uid the gates checked.
+        googleSub,
+        onPublishAttempted: () => { ctx.publishAttemptedAt = Date.now(); },
       });
       return {
         prNumber: result.prNumber,
@@ -9403,6 +9449,12 @@ function buildRepoWorkStepDeps(params: RepoWorkStepDepsParams): RepoWorkFlowDeps
 
 /** Human turn-end summary for a finished (or failed) repo-work run. */
 function repoWorkSummaryText(state: RepoWorkState): string {
+  if (state.error && /cancelled by the user/i.test(state.error)
+    && state.phase !== 'done' && state.phase !== 'pr-opened') {
+    return state.phase === 'failed'
+      ? `⏸️ Repo-work cancelled for ${state.repo} before it started — nothing was published. Re-send the request to start again.`
+      : `⏸️ Repo-work cancelled for ${state.repo} at phase '${state.phase}' — nothing was published. Send "continue" (or চালিয়ে যাও) to resume this run.`;
+  }
   if (state.phase === 'done' && state.prUrl) {
     return `✅ Repo-work done: ${state.repo} → ${state.prUrl} (branch ${state.branch}, ${state.filesChanged.length} file(s) changed). Tests: ${state.testSummary || 'no tests run'}.`;
   }
@@ -9721,10 +9773,16 @@ export async function handleOrchestratedChat(
   const repoWorkResume = !repoWorkParsed && !!existingRepoWork
     && existingRepoWork.phase !== 'done' && existingRepoWork.phase !== 'failed'
     && (req.resumeFromRestart || REPO_WORK_CONTINUE_RE.test(initialLastMessage));
+  // H3: same repo is NOT enough to resume — the new request must
+  // match the checkpointed run (same issue / same task / continue),
+  // otherwise the new task was silently discarded and the old change
+  // published as its answer.
   const repoWorkSameRepo = !!repoWorkParsed && !!existingRepoWork
-    && existingRepoWork.repo.toLowerCase() === repoWorkParsed.repo.toLowerCase()
-    && existingRepoWork.phase !== 'done' && existingRepoWork.phase !== 'failed';
-  if (repoWorkIsTrigger || repoWorkResume) {
+    && existingRepoWork.phase !== 'done' && existingRepoWork.phase !== 'failed'
+    && repoWorkRequestMatchesCheckpoint(repoWorkParsed, existingRepoWork);
+  const repoWorkPullUrl = !explicitRepoWork && hasRepoWorkPullUrl(initialLastMessage)
+    && REPO_WORK_TRIGGER_RE.test(initialLastMessage);
+  if (repoWorkIsTrigger || repoWorkResume || repoWorkPullUrl) {
     const resumeState = (repoWorkSameRepo || repoWorkResume) ? existingRepoWork : null;
     // On a resume the CHECKPOINT is the truth of the in-flight run
     // (its task/issue/branch describe the change already made); a
@@ -9736,6 +9794,9 @@ export async function handleOrchestratedChat(
       // A malformed explicit (button) request fails the turn loudly
       // here — inside the repo-work error path — never silently.
       if (explicitRepoWorkError) throw explicitRepoWorkError;
+      if (repoWorkPullUrl && !repoWorkParsed) {
+        throw new Error('Repo-work cannot start from a pull-request URL yet — give the repo (owner/repo) plus an issue number or task instead, and the change will open as a new draft PR.');
+      }
       // Gate 1 — owner-only (isOwnerKey on the turn's owner key).
       if (!isOwnerKey(turnOwnerKey)) {
         throw new Error('Repo-work mode is owner-only — this browser is not the owner browser.');
@@ -9764,10 +9825,39 @@ export async function handleOrchestratedChat(
       // any work starts, and fail LOUDLY if it is missing, so the turn
       // never does the work and then silently skips the push/PR.
       const publishModule = await loadRepoWorkPublish();
+      // M5 preflight: everything publish needs, checked BEFORE the
+      // clone/coder work — one identity (gate uid === publish uid),
+      // GitHub MCP enabled, and a stored GitHub token for this
+      // pairing. A run that can never publish fails in milliseconds
+      // with the real reason, not after verify. Skipped when the
+      // resumed run already pushed/opened its PR (nothing to publish).
+      const needsPublish = !(resumeState
+        && (resumeState.phase === 'pr-opened' || resumeState.phase === 'pushed'));
+      if (needsPublish) {
+        if (!turnGoogleSub) {
+          throw new Error('Repo-work refused: sign in with Google first — publishing needs your verified identity for the GitHub MCP tools.');
+        }
+        const publishUid = await googleUidForPairing(req.pairingId ?? null).catch(() => null);
+        if (publishUid !== turnGoogleSub) {
+          throw new Error('Repo-work refused: the saved sign-in in this browser Google sign-in does not match the turn identity — sign in again in this browser, then re-send the request. (Checked before any work, so nothing was cloned or changed.)');
+        }
+        const mcpEnabled = await isMcpServerEnabledForUser(turnGoogleSub, GITHUB_MCP_DEF).catch(() => false);
+        if (!mcpEnabled) {
+          throw new Error('Repo-work refused: GitHub MCP is disabled for your account — enable it in Keys → MCP Servers (GitHub), then re-send the request.');
+        }
+        const mcpToken = await resolveGitHubMcpToken(req.pairingId ?? null).catch(() => null);
+        if (!mcpToken) {
+          throw new Error('Repo-work refused: GitHub is not connected for this browser — connect GitHub (OAuth or a personal access token) in Keys, then re-send the request.');
+        }
+      }
       if (existingRepoWork
         && existingRepoWork.phase !== 'done' && existingRepoWork.phase !== 'failed'
-        && existingRepoWork.repo.toLowerCase() !== targetRepo.toLowerCase()) {
-        sendEvent({ type: 'action', action: `Repo-work: abandoning the interrupted ${existingRepoWork.repo} run (phase '${existingRepoWork.phase}') for this new request.` });
+        && !resumeState) {
+        // H3: abandoning covers a different repo AND a different task
+        // on the same repo — always named, never silent.
+        sendEvent({ type: 'action', action: `Repo-work: abandoning the interrupted ${existingRepoWork.repo} run (phase '${existingRepoWork.phase}', task: ${existingRepoWork.task.slice(0, 80)}) for this new request.` });
+      } else if (resumeState && repoWorkParsed) {
+        sendEvent({ type: 'action', action: `Repo-work: resuming the interrupted ${resumeState.repo} run (phase '${resumeState.phase}', task: ${resumeState.task.slice(0, 80)}).` });
       }
       const deps = buildRepoWorkStepDeps({
         sessionId: effectiveSessionId,
@@ -9776,6 +9866,9 @@ export async function handleOrchestratedChat(
         jobId: req.jobId,
         sendEvent,
         publishModule,
+        // M4: Stop must stop the flow — checked before every phase
+        // and immediately before publish.
+        isCancelled: () => isTurnCancelledFor({ sessionId: effectiveSessionId, jobId: req.jobId }),
       });
       const finalState = await runRepoWorkFlow(
         {
@@ -9787,6 +9880,7 @@ export async function handleOrchestratedChat(
           task: targetTask,
           branch: repoWorkBranch,
           baseBranch: resumeState?.baseBranch ?? 'main',
+          baseBranchKnown: resumeState?.baseBranchKnown ?? false,
           resumed: resumeState,
         },
         deps,

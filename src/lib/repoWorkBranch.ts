@@ -182,12 +182,13 @@ export function isValidRepoWorkButtonRequest(
   const parts = (repo || '').trim().split('/');
   if (parts.length !== 2) return false;
   if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/.test(parts[0])) return false;
-  if (!/^[A-Za-z0-9_.-]+$/.test(parts[1])) return false;
+  if (!/^[A-Za-z0-9_.-]+$/.test(parts[1]) || /^\.+$/.test(parts[1])) return false;
   // File-path guard (audit fix, FreeAI): "types/ecommerce.ts" is a
   // file reference, not a repo — without this the button showed a
   // branch preview and only failed loudly server-side.
   if (looksLikeRepoWorkFilePath(parts[0], parts[1])) return false;
-  if (!(task || '').trim()) return false;
-  if (issueNumber !== undefined && (!Number.isInteger(issueNumber) || issueNumber <= 0)) return false;
+  if (!(task || '').trim() || (task || '').trim().length > 2000) return false;
+  if (issueNumber !== undefined
+    && (!Number.isInteger(issueNumber) || issueNumber <= 0 || issueNumber > 9_999_999_999)) return false;
   return true;
 }

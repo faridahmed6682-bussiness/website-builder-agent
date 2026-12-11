@@ -68,6 +68,11 @@ class FakeMcp {
     if (Array.isArray(canned)) canned = canned.shift();
     if (canned instanceof Error) throw canned;
     if (canned) return canned;
+    // M2: an uncaptured base must resolve via search — the default
+    // fake answers the lookup with default_branch main.
+    if (name === 'mcp_github_search_repositories') {
+      return { content: JSON.stringify({ items: [{ full_name: 'owner/repo', default_branch: 'main' }] }) };
+    }
     return { content: 'ok' };
   };
 

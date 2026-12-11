@@ -808,6 +808,17 @@ export async function disconnectGitHubToken(pairingId?: string | null): Promise<
  * getter after getGitHubToken, which no longer sets module state, so a
  * stale error from another pairing/request could be reported here, or a
  * genuine decrypt failure could surface as plain "not connected". */
+/** L2 (pass2 S09): a 403 with rate-limit headers (or a 429) is
+ * GitHub throttling, not a dead credential. */
+function isGitHubRateLimitError(err: unknown): boolean {
+  const e = err as { status?: unknown; response?: { headers?: Record<string, unknown> } };
+  if (e?.status === 429) return true;
+  if (e?.status !== 403) return false;
+  const h = e.response?.headers ?? {};
+  return String(h['x-ratelimit-remaining'] ?? '') === '0'
+    || h['retry-after'] !== undefined;
+}
+
 export async function getGitHubTokenWithError(pairingId?: string | null): Promise<{ token: { token: string; source: GitHubTokenSource } | null; error: string | null }> {
   // C1b: the shared resolution gate (see githubTokenAccess). A
   // null/malformed/revoked pairing resolves nothing — the legacy
@@ -835,7 +846,7 @@ export async function getGitHubTokenWithError(pairingId?: string | null): Promis
   const legacy = await readStoredGitHubTokenWithError(null);
   if (legacy.token) return { token: { token: legacy.token, source: (legacy.meta as GitHubConnectionMeta).source }, error: null };
   if (legacy.error) return { token: null, error: legacy.error };
-  const envToken = process.env.GITHUB_TOKEN;
+  const envToken = process.env.GITHUB_TOKEN?.trim(); // S09: whitespace-only env is no token
   if (envToken) {
     // L7: apply the `repo` scope check to the env token too — status
     // used to report it not-connected for lacking scope while deploys
@@ -864,9 +875,15 @@ export async function getGitHubTokenWithError(pairingId?: string | null): Promis
       // GitHub unreachable. Same 401/403 discipline as
       // getGitHubConnection below.
       const status = (err as { status?: unknown })?.status;
-      if (status === 401 || status === 403) {
+      // L2: only a 401 proves the token dead. A 403 is at least as
+      // likely rate-limiting/abuse/SSO — refusing a valid env token
+      // on it broke every clone until the window passed.
+      if (status === 401) {
         console.error(`[github-auth] GITHUB_TOKEN env token was rejected by GitHub (HTTP ${String(status)}) — it is expired or revoked. Replace it in the Render dashboard env vars.`);
         return { token: null, error: `The GITHUB_TOKEN env token was rejected by GitHub (HTTP ${String(status)}) — it is expired or revoked. Replace it in the Render dashboard env vars.` };
+      }
+      if (isGitHubRateLimitError(err)) {
+        console.warn('[github-auth] GitHub rate-limited the GITHUB_TOKEN env token check (HTTP 403/429) — keeping the token; it is not proven dead.');
       }
       // Cannot tell — fall through and return the token.
     }
@@ -919,6 +936,9 @@ export async function getGitHubConnection(pairingId?: string | null): Promise<
       if (userRes.data.avatar_url) liveAvatar = userRes.data.avatar_url;
     } catch (err) {
       const status = (err as { status?: unknown })?.status;
+      if (isGitHubRateLimitError(err)) {
+        return { connected: false, error: 'GitHub rate-limited the connection check — the stored token is not proven dead. Wait a few minutes and try again.' };
+      }
       if (status === 401 || status === 403) {
         return { connected: false, error: 'The stored GitHub token was rejected by GitHub — it may have been revoked. Reconnect GitHub.' };
       }
@@ -943,7 +963,7 @@ export async function getGitHubConnection(pairingId?: string | null): Promise<
   // getGitHubToken) — a non-owner pairing with no stored token is not
   // connected, even when the owner has GITHUB_TOKEN set.
   if (!access.mayUseLegacy) return { connected: false };
-  const envToken = process.env.GITHUB_TOKEN;
+  const envToken = process.env.GITHUB_TOKEN?.trim(); // S09: whitespace-only env is no token
   if (envToken) {
     try {
       const octokit = new Octokit({ auth: envToken, request: { timeout: 30_000 } });
@@ -962,6 +982,9 @@ export async function getGitHubConnection(pairingId?: string | null): Promise<
       // apart: a rejected token is a credential problem, anything else
       // is GitHub being unreachable.
       const status = (err as { status?: unknown })?.status;
+      if (isGitHubRateLimitError(err)) {
+        return { connected: false, error: 'GitHub rate-limited the connection check — the GITHUB_TOKEN env token is not proven dead. Wait a few minutes and try again.' };
+      }
       if (status === 401 || status === 403) {
         return { connected: false, error: 'The GITHUB_TOKEN env token was rejected by GitHub — check it is still valid.' };
       }

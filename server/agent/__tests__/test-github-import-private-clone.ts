@@ -214,7 +214,17 @@ fs.writeFileSync(
     '      exit 128',
     '    fi',
     '  fi',
+    `  if [ -f "${tmpRoot}/git-fail-ratelimit" ]; then`,
+    `    echo "fatal: unable to access 'https://github.com/${OWNER}/shaadi-mubarak.git/': The requested URL returned error: 403" >&2`,
+    `    echo "remote: API rate limit exceeded" >&2`,
+    '    exit 128',
+    '  fi',
     '  mkdir -p "$dest/src"',
+    `  if [ -f "${tmpRoot}/git-with-node-modules" ]; then`,
+    '    mkdir -p "$dest/node_modules/pkg" "$dest/.git"',
+    '    printf "ref: refs/heads/develop\\n" > "$dest/.git/HEAD"',
+    '    i=0; while [ $i -lt 250 ]; do printf "x" > "$dest/node_modules/pkg/f$i.js"; i=$((i+1)); done',
+    '  fi',
     '  printf "<!doctype html><html><body>shaadi mubarak</body></html>\\n" > "$dest/index.html"',
     '  printf "export default function App() { return null; }\\n" > "$dest/src/App.tsx"',
     '  printf "# shaadi-mubarak (imported)\\n" > "$dest/README.md"',
@@ -272,7 +282,7 @@ function readGitAttempts(): string[] {
 }
 
 function clearGitControl(): void {
-  for (const f of ['git-fail-auth', 'git-fail-auth-echo', 'git-fail-authed-only', 'git-fail-dead-only', 'git-fail-network', 'git-fail-non-auth-raw-echo', 'git-fail-notfound-authed-only', 'git-env.txt', 'git-attempts.log', 'git-last-header.txt']) {
+  for (const f of ['git-fail-auth', 'git-fail-auth-echo', 'git-fail-authed-only', 'git-fail-dead-only', 'git-fail-network', 'git-fail-non-auth-raw-echo', 'git-fail-notfound-authed-only', 'git-fail-ratelimit', 'git-with-node-modules', 'git-env.txt', 'git-attempts.log', 'git-last-header.txt']) {
     try { fs.unlinkSync(path.join(tmpRoot, f)); } catch { /* absent: fine */ }
   }
 }
@@ -283,13 +293,13 @@ function clearGitControl(): void {
 // store a "dead" token without live GitHub (storeGitHubToken validates
 // via GET /user) and to make getAuthenticated() answer 401/500.
 const realFetch = globalThis.fetch;
-function stubGitHubApi(status: number, body: unknown): void {
+function stubGitHubApi(status: number, body: unknown, extraHeaders: Record<string, string> = {}): void {
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     if (url.startsWith('https://api.github.com/')) {
       return new Response(JSON.stringify(body), {
         status,
-        headers: { 'Content-Type': 'application/json', 'x-oauth-scopes': 'repo' },
+        headers: { 'Content-Type': 'application/json', 'x-oauth-scopes': 'repo', ...extraHeaders },
       });
     }
     return realFetch(input, init);
@@ -661,6 +671,46 @@ try {
     assert.strictEqual(attempts[1], 'VALUE0=', `second attempt must be bare (no Authorization header), got: ${String(attempts[1])}`);
   });
 
+  // M6+M2 (pass2): committed node_modules is deleted (not limit-exempt
+  // kept), and the clone's default branch is reported.
+  await check('M6/M2 committed node_modules deleted; default branch captured', async () => {
+    noWorker();
+    clearGitControl();
+    fs.writeFileSync(path.join(tmpRoot, 'git-with-node-modules'), '', 'utf-8');
+    const res = await doImport();
+    assert.strictEqual(res.success, true, `expected success, got ${JSON.stringify(res)}`);
+    assert.ok(String(res.message || '').includes('Default branch: develop.'), `message must name default branch, got: ${String(res.message || '')}`);
+    const m = /projects\/(import_[A-Za-z0-9_.-]+)\//.exec(String(res.message || ''));
+    assert.ok(m, 'import id in message');
+    assert.ok(!fs.existsSync(path.join(tmpRoot, 'projects', m[1], 'node_modules')), 'node_modules must be deleted');
+    clearGitControl();
+  });
+
+  // L2 (pass2): rate-limit 403 is named as rate limiting, not retried
+  // down the credential chain, not reported as not-connected.
+  await check('L2 rate-limit clone failure: named, single attempt', async () => {
+    noWorker();
+    clearGitControl();
+    fs.writeFileSync(path.join(tmpRoot, 'git-fail-ratelimit'), '', 'utf-8');
+    const res = await doImport();
+    assert.strictEqual(res.success, undefined);
+    assert.match(String(res.error || ''), /rate-limited/i);
+    assert.strictEqual(readGitAttempts().length, 1);
+    clearGitControl();
+  });
+
+  // L2/L7 (pass2): env token with surrounding whitespace is trimmed,
+  // and a rate-limit 403 does not refuse it as dead.
+  await check('L2/L7 env token trimmed; rate-limit 403 keeps it', async () => {
+    process.env.GITHUB_TOKEN = '  env-token-value  ';
+    try {
+      stubGitHubApi(403, { message: 'API rate limit exceeded' }, { 'x-ratelimit-remaining': '0' });
+      const kept = await getGitHubTokenWithError(null);
+      assert.strictEqual(kept.token?.token, 'env-token-value');
+    } finally {
+      restoreFetch();
+      delete process.env.GITHUB_TOKEN;
+    }
   // R2-P2-S09-C1 (Pass 2 Critical) — the minted App token is
   // owner-pairing-only. A non-owner pairing with no stored token must
   // never trigger a mint: a private repo fails with the clear error

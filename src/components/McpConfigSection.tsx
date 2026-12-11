@@ -321,15 +321,22 @@ export const McpConfigSection: React.FC<{
     try {
       // Allow-list add first when the repo is not listed yet: the
       // turn's owner + allow-list gates refuse unlisted repos.
-      const current = (githubReposDraft ?? (server.allowedRepos ?? []).join(', '))
-        .split(',').map((s) => s.trim()).filter(Boolean);
-      if (!current.some((r) => r.toLowerCase() === repo.toLowerCase())) {
-        const saved = await postConfig('github', { allowedRepos: [...current, repo] });
+      // L4: post ONLY the SAVED list + this repo — an unsaved draft
+      // (including unintended removals) must not be persisted as a
+      // side effect of clicking "Connect repo". The draft itself is
+      // kept, with the repo appended so a later manual save does not
+      // silently drop it again.
+      const savedList = [...(server.allowedRepos ?? [])];
+      if (!savedList.some((r) => r.toLowerCase() === repo.toLowerCase())) {
+        const saved = await postConfig('github', { allowedRepos: [...savedList, repo] });
         if (!saved) {
           setError('Could not add the repo to the allow-list — repo work was not started.');
           return;
         }
-        setGithubReposDraft(null);
+        if (githubReposDraft !== null
+          && !githubReposDraft.split(',').some((r) => r.trim().toLowerCase() === repo.toLowerCase())) {
+          setGithubReposDraft(githubReposDraft.trim() ? `${githubReposDraft.replace(/,\s*$/, '')}, ${repo}` : repo);
+        }
       }
       onStartRepoWork({ repo, ...(issueNumber !== undefined ? { issueNumber } : {}), task });
     } finally {

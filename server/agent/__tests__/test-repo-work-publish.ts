@@ -299,13 +299,16 @@ await check('publish: default branch read via MCP wins over stale opts.baseBranc
   assert.strictEqual(pr.base, 'main', 'PR base is the MCP-read default branch');
 });
 
-await check('publish: failed default-branch read falls back to opts.baseBranch', async () => {
+await check('publish: failed default-branch read falls back to a CAPTURED baseBranch (M2)', async () => {
   const script = happyScript();
   script.mcp_github_search_repositories = [errorResult('search unavailable')];
   const mock = mockMcp(script);
-  const result = await publishRepoWorkChange(baseOpts(), depsWithMock(mock.executeMcpTool));
+  // M2: only a base captured from the clone may stand when search
+  // fails — an uncaptured 'main' guess now refuses (pass2 suite).
+  const opts = { ...baseOpts(), baseBranchKnown: true };
+  const result = await publishRepoWorkChange(opts, depsWithMock(mock.executeMcpTool));
   assert.strictEqual(result.prNumber, 42);
-  const pr = mock.calls[4].args as Record<string, unknown>;
+  const pr = mock.calls.find((c) => c.name === 'mcp_github_create_pull_request')?.args as Record<string, unknown>;
   assert.strictEqual(pr.base, 'main');
 });
 
@@ -338,8 +341,10 @@ await check('publish: branch already exists continues to push + PR (branch is ou
   const script = happyScript();
   script.mcp_github_create_branch = [errorResult('Validation Failed: Reference already exists')];
   const mock = mockMcp(script);
-  // M1 provenance: this session's checkpoint records the same repo +
-  // branch, so the pre-existing branch is this run's own.
+  // H2 provenance: this session's checkpoint carries the publish
+  // marker from a previous attempt of THIS run, so the pre-existing
+  // branch is this run's own. (Repo+branch alone — written before
+  // publish on every run — proved nothing; see pass2 suite.)
   const provenanceState: RepoWorkState = {
     sessionId: PROVENANCE_SESSION,
     pairingId: TEST_PAIRING_ID,
@@ -350,6 +355,7 @@ await check('publish: branch already exists continues to push + PR (branch is ou
     phase: 'tested',
     filesChanged: ['server/agent/example.ts'],
     testSummary: '',
+    publishAttemptedAt: Date.now() - 1000,
   };
   await saveRepoWorkCheckpoint(provenanceState);
   const opts = baseOpts();
@@ -367,7 +373,7 @@ await check('publish: branch already exists with NO checkpoint refuses (not ours
   opts.sessionId = 'sess_no_such_checkpoint';
   await assert.rejects(
     () => publishRepoWorkChange(opts, depsWithMock(mock.executeMcpTool)),
-    /already exists.*not recorded for this repo-work run/i,
+    /already exists.*did not create it/i,
   );
   assert.strictEqual(
     mock.calls.filter((c) => c.name === 'mcp_github_push_files').length,
@@ -395,7 +401,7 @@ await check('publish: branch already exists with a checkpoint for ANOTHER branch
   opts.sessionId = 'sess_other_branch';
   await assert.rejects(
     () => publishRepoWorkChange(opts, depsWithMock(mock.executeMcpTool)),
-    /already exists.*not recorded for this repo-work run/i,
+    /already exists.*did not create it/i,
   );
   assert.strictEqual(
     mock.calls.filter((c) => c.name === 'mcp_github_push_files').length,

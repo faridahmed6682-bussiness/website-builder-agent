@@ -45,7 +45,7 @@
 // the single implementation, with '.' / '..' normalization, trim and
 // case-folding. It is re-exported here so existing import sites
 // (R2's publish suite) keep working; there is exactly ONE copy.
-import { isProtectedBranch, loadRepoWorkCheckpoint } from './repoWork.ts';
+import { isProtectedBranch, loadRepoWorkCheckpoint, saveRepoWorkCheckpoint } from './repoWork.ts';
 export { isProtectedBranch } from './repoWork.ts';
 import { googleUidForPairing } from './googleSignIn.ts';
 import { executeMcpTool, type McpTurnContext } from '../mcp/tools.ts';
@@ -285,6 +285,68 @@ export interface RepoWorkPublishOpts {
    * already exists, the checkpoint for this session must record the
    * same repo + branch, or the push is refused. */
   sessionId?: string;
+  /** M2: baseBranch was captured from the clone (the branch actually
+   * checked out). When true it wins over the search lookup and a
+   * failed lookup is harmless; when false/absent the default branch
+   * MUST resolve via search or publish refuses before creating a
+   * branch — never a silent 'main' guess. */
+  baseBranchKnown?: boolean;
+  /** M5: the turn's verified uid, resolved once by the orchestrator
+   * preflight (gate uid === publish uid). When supplied, publish does
+   * not re-resolve identity from the pairing slot. */
+  googleSub?: string | null;
+  /** H2: called the moment this run has created the push branch, so
+   * the flow checkpoints publishAttemptedAt with the run. */
+  onPublishAttempted?: () => void;
+}
+
+/** H1: per-call args budget for push_files / create_pull_request —
+ * safely under the MCP 64K args cap (MCP_MAX_ARGS_JSON_CHARS). */
+export const REPO_WORK_PUBLISH_ARGS_BUDGET = 48_000;
+
+/**
+ * H1 (pass2 S09): split the change set into push_files chunks whose
+ * JSON stays under the budget. A single file that cannot fit in one
+ * chunk throws a clear size error — the caller refuses BEFORE
+ * creating the branch, so no orphan branch is left behind.
+ */
+export function chunkRepoWorkPublishFiles(
+  files: RepoWorkPublishFile[],
+  budget: number = REPO_WORK_PUBLISH_ARGS_BUDGET,
+): RepoWorkPublishFile[][] {
+  const chunks: RepoWorkPublishFile[][] = [];
+  let current: RepoWorkPublishFile[] = [];
+  let currentSize = 2; // []
+  for (const file of files) {
+    const fileSize = JSON.stringify(file).length + 1;
+    if (fileSize + 2 > budget) {
+      throw new Error(
+        `Repo-work publish refused: file "${file.path}" is too large to publish `
+        + `(${file.content.length} chars; one push_files call is capped at about ${budget} chars of JSON). `
+        + 'Split the change into smaller files or publish this file manually — nothing was pushed.',
+      );
+    }
+    if (current.length > 0 && currentSize + fileSize > budget) {
+      chunks.push(current);
+      current = [];
+      currentSize = 2;
+    }
+    current.push(file);
+    currentSize += fileSize;
+  }
+  if (current.length > 0) chunks.push(current);
+  return chunks;
+}
+
+/** Truncate PR body/title/commit text so the create_pull_request args
+ * always fit the MCP cap (H1: a long free-text task used to fail the
+ * PR step after the push had already succeeded). */
+function capPublishText(text: string, max: number, label: string): string {
+  const clean = text ?? '';
+  if (clean.length <= max) return clean;
+  return `${clean.slice(0, max)}
+
+… (${label} truncated to fit the publish size limit)`;
 }
 
 /**
@@ -295,7 +357,9 @@ export interface RepoWorkPublishOpts {
  */
 export function isSafeRepoWorkPushPath(filePath: string): boolean {
   if (typeof filePath !== 'string') return false;
-  const clean = filePath.replace(/\\/g, '/').trim();
+  // L3: never trim a push path into a different file.
+  if (filePath !== filePath.trim()) return false;
+  const clean = filePath.replace(/\\/g, '/');
   if (!clean || clean.startsWith('/') || /^[A-Za-z]:\//.test(clean)) return false;
   const segments = clean.split('/');
   if (segments.some((s) => s === '' || s === '.' || s === '..')) return false;
@@ -451,24 +515,50 @@ export async function publishRepoWorkChange(
   if (!(opts.prTitle || '').trim()) {
     throw new Error('Repo-work publish refused: prTitle must not be empty.');
   }
+  // L3: duplicate paths would push duplicate entries — refuse loudly
+  // (collectRepoWorkPublishFiles dedupes upstream).
+  const seenPaths = new Set<string>();
+  for (const file of opts.files) {
+    if (seenPaths.has(file.path)) {
+      throw new Error(`Repo-work publish refused: duplicate changed file path ${JSON.stringify(file.path)}.`);
+    }
+    seenPaths.add(file.path);
+  }
+  // H1 preflight: chunk now, before the guard and before any MCP
+  // write — a single oversize file refuses here, not after the branch
+  // was created. The envelope (owner/repo/branch/message) rides on
+  // top of the chunk JSON, so leave headroom under the 64K cap.
+  const fileChunks = chunkRepoWorkPublishFiles(opts.files);
+  const commitMessage = capPublishText(opts.commitMessage, 500, 'commit message');
+  const prTitle = capPublishText(opts.prTitle, 256, 'PR title');
+  const prBodyCapped = capPublishText(opts.prBody ?? '', 40_000, 'PR body');
 
   const d = resolveDeps(deps);
+  // M5: one identity for gate + publish. When the orchestrator
+  // preflight supplied the turn uid, use exactly that; only direct
+  // callers without one fall back to the pairing-slot resolution.
+  const suppliedUid = (opts.googleSub || '').trim() || null;
+  const effectiveDeps: RepoWorkPublishDeps = suppliedUid
+    ? { ...deps, resolveUid: async () => suppliedUid }
+    : (deps ?? {});
 
   // (a) Guard first — with the caller's base branch, so branch ===
   // base branch is refused before any MCP write is attempted.
   await assertRepoWorkPublishAllowed(opts.repo, branch, opts.pairingId ?? null, {
-    ...deps,
+    ...effectiveDeps,
     baseBranch: baseBranchOpt,
   });
 
   // The MCP turn context: uid from the same identity read the gate
   // uses. Without it executeMcpTool refuses outright — which is the
   // loud failure we want, never a silent fallback.
-  let uid: string | null = null;
-  try {
-    uid = await d.resolveUid(opts.pairingId ?? null);
-  } catch {
-    uid = null;
+  let uid: string | null = suppliedUid;
+  if (!uid) {
+    try {
+      uid = await d.resolveUid(opts.pairingId ?? null);
+    } catch {
+      uid = null;
+    }
   }
   if (!uid) {
     throw new Error(
@@ -479,37 +569,47 @@ export async function publishRepoWorkChange(
   const ctx: McpTurnContext = { googleSub: uid, pairingId: opts.pairingId ?? null };
   const repoLabel = `${owner}/${repoName}`;
 
-  // (c) Default branch via MCP read (search_repositories), else the
-  // caller's baseBranch. A wrong caller base is corrected here — and
-  // re-guarded, since the branch must not be the true default either.
+  // (c) Default/base branch (M2). A base captured from the clone
+  // (baseBranchKnown) is the branch the files were actually edited
+  // on — it wins outright and no search is needed. Otherwise the
+  // default MUST resolve via search_repositories: a failed/empty
+  // lookup refuses BEFORE any branch is created, never a silent
+  // 'main' guess that opens the PR against the wrong base.
   let defaultBranch = baseBranchOpt;
-  try {
-    const search = await callMcp(
-      d.executeMcpTool,
-      ctx,
-      'mcp_github_search_repositories',
-      { query: `repo:${repoLabel}` },
-      'default-branch lookup',
-    );
-    const found = parseMcpJsonContent(search, 'default-branch lookup');
-    const items = (found as { items?: unknown } | null)?.items;
-    if (Array.isArray(items)) {
-      const match = items.find((item) => {
-        const it = item as { full_name?: unknown } | null;
-        return it && typeof it.full_name === 'string'
-          && it.full_name.toLowerCase() === repoLabel;
-      }) as { default_branch?: unknown } | undefined;
-      if (match && typeof match.default_branch === 'string' && match.default_branch.trim()) {
-        defaultBranch = match.default_branch.trim();
+  if (!opts.baseBranchKnown) {
+    let resolved: string | null = null;
+    try {
+      const search = await callMcp(
+        d.executeMcpTool,
+        ctx,
+        'mcp_github_search_repositories',
+        { query: `repo:${repoLabel}` },
+        'default-branch lookup',
+      );
+      const found = parseMcpJsonContent(search, 'default-branch lookup');
+      const items = (found as { items?: unknown } | null)?.items;
+      if (Array.isArray(items)) {
+        const match = items.find((item) => {
+          const it = item as { full_name?: unknown } | null;
+          return it && typeof it.full_name === 'string'
+            && it.full_name.toLowerCase() === repoLabel;
+        }) as { default_branch?: unknown } | undefined;
+        if (match && typeof match.default_branch === 'string' && match.default_branch.trim()) {
+          resolved = match.default_branch.trim();
+        }
       }
+    } catch {
+      resolved = null;
     }
-  } catch (err) {
-    // A failed default-branch read is not fatal: the caller's
-    // baseBranch stands, and the push/PR steps below still fail loudly
-    // if MCP itself is down. Only a branch === resolved-default clash
-    // is fatal — and that can only be known when the read succeeded.
-    if (err instanceof Error && /branch .* is the base branch/i.test(err.message)) throw err;
-    defaultBranch = baseBranchOpt;
+    if (!resolved) {
+      throw new Error(
+        `Repo-work publish refused: the default branch of ${repoLabel} could not be determined `
+        + '(the repository lookup failed or returned no match) and no base branch was captured '
+        + 'from the clone — refusing to guess "main" and open a PR against the wrong base. '
+        + 'Nothing was pushed; re-run the request.',
+      );
+    }
+    defaultBranch = resolved;
   }
   if (branch.toLowerCase() === defaultBranch.toLowerCase()) {
     throw new Error(
@@ -531,6 +631,24 @@ export async function publishRepoWorkChange(
       `Repo-work publish refused: resolved default branch "${defaultBranch}" is not a valid git branch name.`,
     );
   }
+  // H2 provenance: record the marker the moment THIS run creates the
+  // branch — in the flow ctx (via callback) and in the checkpoint —
+  // so a later retry can prove the branch is ours. A checkpoint that
+  // only records the intended branch (written before publish on every
+  // run) proves nothing and must never authorise pushing to a
+  // pre-existing foreign branch.
+  const recordPublishAttempt = async (): Promise<void> => {
+    try { opts.onPublishAttempted?.(); } catch { /* marker callback is best-effort */ }
+    const sessionId = (opts.sessionId || '').trim();
+    if (!sessionId) return;
+    try {
+      const state = await loadRepoWorkCheckpoint(sessionId, opts.pairingId ?? null);
+      if (state && state.repo.toLowerCase() === repoLabel && state.branch === branch
+        && !state.publishAttemptedAt) {
+        await saveRepoWorkCheckpoint({ ...state, publishAttemptedAt: Date.now() });
+      }
+    } catch { /* checkpoint marker is best-effort; the flow ctx carries it too */ }
+  };
   try {
     await callMcp(
       d.executeMcpTool,
@@ -539,42 +657,58 @@ export async function publishRepoWorkChange(
       { owner, repo: repoName, branch, from_branch: defaultBranch },
       'branch creation',
     );
+    await recordPublishAttempt();
   } catch (err) {
     if (!isAlreadyExistsError(err)) throw err;
     const sessionId = (opts.sessionId || '').trim();
     let ours = false;
     if (sessionId) {
       const state = await loadRepoWorkCheckpoint(sessionId, opts.pairingId ?? null);
+      // Ours ONLY with the publish marker from a previous attempt of
+      // this run, in a non-terminal phase. 'done'/'pr-opened' means
+      // that run finished (its PR may be merged) — re-pushing onto
+      // its branch would hijack it.
       ours = !!state
         && state.repo.toLowerCase() === repoLabel
-        && state.branch === branch;
+        && state.branch === branch
+        && typeof state.publishAttemptedAt === 'number'
+        && state.publishAttemptedAt > 0
+        && (state.phase === 'tested' || state.phase === 'failed' || state.phase === 'pushed');
     }
     if (!ours) {
       throw new Error(
         `Repo-work publish refused: branch "${branch}" already exists in ${repoLabel} `
-        + 'and is not recorded for this repo-work run — refusing to push to a branch this run '
+        + 'and this run did not create it (no publish marker for this run) — refusing to push to a branch this run '
         + 'did not create. Re-run the request with a different task so a new branch is derived.',
       );
     }
   }
 
-  // (b) Push the files in a single commit to the new branch. Any
-  // failure here fails LOUDLY (M4): the upstream push has no
-  // "already exists" success path, so tolerating a failed push would
-  // silently yield a PR for unpushed content.
-  await callMcp(
-    d.executeMcpTool,
-    ctx,
-    'mcp_github_push_files',
-    {
-      owner,
-      repo: repoName,
-      branch,
-      files: opts.files.map((f) => ({ path: f.path.trim(), content: f.content })),
-      message: opts.commitMessage,
-    },
-    'file push',
-  );
+  // (b) Push the files to the new branch in budget-sized chunks (H1:
+  // one push_files call for the whole set exceeded the MCP 64K args
+  // cap for any medium change). Each chunk is its own commit. Any
+  // failure fails LOUDLY (M4): tolerating a failed push would
+  // silently yield a PR for unpushed content. Paths are pushed
+  // exactly as given — never trimmed into a different file (L3).
+  for (let i = 0; i < fileChunks.length; i++) {
+    const chunk = fileChunks[i];
+    await callMcp(
+      d.executeMcpTool,
+      ctx,
+      'mcp_github_push_files',
+      {
+        owner,
+        repo: repoName,
+        branch,
+        files: chunk.map((f) => ({ path: f.path, content: f.content })),
+        message: fileChunks.length > 1
+          ? `${commitMessage} (part ${i + 1}/${fileChunks.length})`
+          : commitMessage,
+      },
+      'file push',
+    );
+    await recordPublishAttempt();
+  }
 
   // (d) Duplicate-PR detection before creating: an open PR whose head
   // is this branch (same base) is the existing PR — return it.
@@ -620,7 +754,7 @@ export async function publishRepoWorkChange(
   // one link, not two). Draft by default (opts.draft !== false): a
   // repo-work PR is never ready for review until the owner looks at
   // it — the create_pull_request schema supports `draft`.
-  const prBody = opts.prBody;
+  const prBody = prBodyCapped;
   const draft = opts.draft !== false;
   let created: Record<string, unknown>;
   try {
@@ -628,7 +762,7 @@ export async function publishRepoWorkChange(
       d.executeMcpTool,
       ctx,
       'mcp_github_create_pull_request',
-      { owner, repo: repoName, title: opts.prTitle, body: prBody, head: branch, base: defaultBranch, draft },
+      { owner, repo: repoName, title: prTitle, body: prBody, head: branch, base: defaultBranch, draft },
       'pull-request creation',
     );
   } catch (err) {

@@ -80,6 +80,15 @@ export interface RepoWorkState {
    * does not re-read the issue. */
   importSessionId?: string;
   issueBody?: string;
+  /** H2 (pass2 S09): set ONLY after this run successfully created the
+   * push branch (or pushed to it). Branch provenance requires this
+   * marker — a checkpoint that merely records the intended branch
+   * (written at imported/changed/tested, before publish) proves
+   * nothing about who created a pre-existing branch. */
+  publishAttemptedAt?: number;
+  /** M2 (pass2 S09): true when baseBranch was captured from the clone
+   * itself (the branch actually checked out), not guessed as 'main'. */
+  baseBranchKnown?: boolean;
 }
 
 /** Marker the orchestrator puts in the coder sub-turn's prompt.
@@ -93,7 +102,9 @@ export const REPO_WORK_SUBTURN_MARKER = '[repo-work-subturn]';
 // ---------------------------------------------------------------------------
 
 function stripTrailingRepoPunct(name: string): string {
-  return name.replace(/[._-]+$/, '');
+  // L1 (pass2 S09): '_' is a legal trailing repo-name character
+  // (owner/my_repo_) — only '.'/'-' sentence punctuation is stripped.
+  return name.replace(/[.-]+$/, '');
 }
 
 /** Owner words that can never be the owner half of a repo slug in
@@ -179,7 +190,8 @@ export function validateExplicitRepoWorkRequest(value: unknown): ExplicitRepoWor
   const parts = repo.split('/');
   if (parts.length !== 2
     || !/^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/.test(parts[0])
-    || !/^[A-Za-z0-9_.-]+$/.test(parts[1])) {
+    || !/^[A-Za-z0-9_.-]+$/.test(parts[1])
+    || /^\.+$/.test(parts[1])) {
     throw new Error(
       `Repo-work request from the button was invalid: repo must be "owner/name", got ${JSON.stringify(repo)}.`,
     );
@@ -197,7 +209,8 @@ export function validateExplicitRepoWorkRequest(value: unknown): ExplicitRepoWor
   }
   let issueNumber: number | undefined;
   if (v.issueNumber !== undefined && v.issueNumber !== null) {
-    if (typeof v.issueNumber !== 'number' || !Number.isInteger(v.issueNumber) || v.issueNumber <= 0) {
+    if (typeof v.issueNumber !== 'number' || !Number.isInteger(v.issueNumber) || v.issueNumber <= 0
+      || v.issueNumber > 9_999_999_999) {
       throw new Error('Repo-work request from the button was invalid: issueNumber must be a positive number.');
     }
     issueNumber = v.issueNumber;
@@ -225,19 +238,24 @@ export function parseRepoWorkRequest(
   const trimmed = text.trim();
   if (!trimmed) return null;
 
-  // 1. github.com URL form (with or without scheme): the URL token is
-  // removed whole, so /issues/N never leaks into the task.
-  const urlToken = /((?:https?:\/\/)?github\.com\/\S+)/i.exec(trimmed);
+  // 1. github.com URL form (with or without scheme). L1 (pass2 S09):
+  // the host must sit at a token boundary — `evil.com/github.com/o/r`
+  // and `xgithub.com/o/r` are NOT github.com URLs and must not parse
+  // as that repo. The URL token is removed whole, so /issues/N never
+  // leaks into the task.
+  const urlToken = /(?:^|[\s"'`(\[{<])((?:https?:\/\/)?(?:www\.)?github\.com\/\S+)/i.exec(trimmed);
   if (urlToken) {
     const token = urlToken[1];
     const parts = /github\.com\/([A-Za-z0-9][A-Za-z0-9-]{0,38})\/([A-Za-z0-9_.-]+)/i.exec(token);
-    if (parts) {
-      // Issue reference inside the URL: '/issues/N' first, then a
-      // trailing '#N' on the repo URL ('.../owner/repo#123' — the
-      // '#N' is part of the URL token, so it must be read here,
-      // not left for the bare-slug path).
-      const issueInUrl = /\/issues\/(\d+)/.exec(token);
-      const hashInUrl = issueInUrl ? null : /#(\d+)/.exec(token);
+    if (parts && !/^\.+$/.test(parts[2])) {
+      // Path segments after owner/repo decide the reference kind:
+      // only a DIRECT /issues/N counts as an issue, and a /pull/N URL
+      // is a PR reference this flow cannot honour — refuse to parse
+      // it as a fresh repo task (the orchestrator reports it loudly).
+      const afterRepo = token.slice((parts.index ?? 0) + parts[0].length);
+      if (/^\/pull\/\d+/.test(afterRepo)) return null;
+      const issueInUrl = /^\/issues\/(\d{1,10})(?![0-9])/.exec(afterRepo);
+      const hashInUrl = issueInUrl ? null : /^#(\d{1,10})(?![0-9])/.exec(afterRepo);
       const rawIssue = issueInUrl ? Number(issueInUrl[1])
         : hashInUrl ? Number(hashInUrl[1]) : undefined;
       const issueNumber = rawIssue !== undefined && rawIssue > 0 ? rawIssue : undefined;
@@ -245,7 +263,8 @@ export function parseRepoWorkRequest(
       const repoName = stripTrailingRepoPunct(
         stripTrailingRepoPunct(parts[2]).replace(/\.git$/i, ''),
       );
-      const task = cleanRemainderToTask(trimmed.replace(urlToken[1], ' '), null);
+      if (!repoName || /^\.+$/.test(repoName)) return null;
+      const task = cleanRemainderToTask(trimmed.replace(token, ' '), null);
       if (!task) return null;
       return {
         repo: `${parts[1]}/${repoName}`,
@@ -267,6 +286,7 @@ export function parseRepoWorkRequest(
   let slugMatch: RegExpExecArray | null = null;
   for (const m of noUrls.matchAll(slugRe)) {
     if (REPO_WORK_OWNER_STOPWORDS.has(m[1].toLowerCase())) continue;
+    if (/^\.+$/.test(stripTrailingRepoPunct(m[2]))) continue;
     // A `word/word.ext` match is a file path, not a repo ("fix
     // types/ecommerce.ts …" must not become repo "types/ecommerce.ts"):
     // keep scanning for a later real slug instead of returning null.
@@ -276,12 +296,29 @@ export function parseRepoWorkRequest(
   }
   if (!slugMatch) return null;
   const repo = `${slugMatch[1]}/${stripTrailingRepoPunct(slugMatch[2])}`;
-  // Issue reference: "issue #?N" first, then a bare "#N".
-  // Issue numbers are positive: '#0' is not an issue (L2).
-  const issueRef = /(?:issue\s+#?(\d+))|#(\d+)/i.exec(noUrls);
-  const rawIssue = issueRef ? Number(issueRef[1] ?? issueRef[2]) : undefined;
+  const slugEnd = slugMatch.index + slugMatch[0].length;
+  // Issue reference (L1): an explicit "issue #?N" anywhere counts; a
+  // BARE "#N" counts only adjacent to the slug (owner/repo#12,
+  // owner/repo #12, #12 owner/repo) — an unrelated "#99" later in the
+  // message must not become a Fixes #99 link. >10 digits is not an
+  // issue number (L4).
+  let issueRef: RegExpExecArray | null = /issue\s+#?(\d{1,10})(?![0-9])/i.exec(noUrls);
+  let issueDigits = issueRef ? issueRef[1] : undefined;
+  if (!issueRef) {
+    const bareRe = /#(\d{1,10})(?![0-9])/g;
+    for (const m of noUrls.matchAll(bareRe)) {
+      const gapAfterSlug = m.index - slugEnd;
+      const gapBeforeSlug = slugMatch.index - (m.index + m[0].length);
+      if ((gapAfterSlug >= 0 && gapAfterSlug <= 2) || (gapBeforeSlug >= 0 && gapBeforeSlug <= 2)) {
+        issueRef = m;
+        issueDigits = m[1];
+        break;
+      }
+    }
+  }
+  const rawIssue = issueDigits !== undefined ? Number(issueDigits) : undefined;
   const issueNumber = rawIssue !== undefined && rawIssue > 0 ? rawIssue : undefined;
-  const remainder = noUrls.slice(0, slugMatch.index) + ' ' + noUrls.slice(slugMatch.index + slugMatch[0].length);
+  const remainder = noUrls.slice(0, slugMatch.index) + ' ' + noUrls.slice(slugEnd);
   const task = cleanRemainderToTask(remainder, issueRef ? issueRef[0] : null);
   if (!task) return null;
   return {
@@ -289,6 +326,49 @@ export function parseRepoWorkRequest(
     ...(issueNumber !== undefined ? { issueNumber } : {}),
     task,
   };
+}
+
+/** True when the text carries a github.com pull-request URL — repo-work
+ * cannot honour PR context, so the orchestrator refuses it loudly
+ * instead of starting fresh work that ignores the PR (L1). */
+export function hasRepoWorkPullUrl(text: string): boolean {
+  return /(?:^|[\s"'`(\[{<])(?:https?:\/\/)?(?:www\.)?github\.com\/[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9_.-]+\/pull\/\d+/i
+    .test(text ?? '');
+}
+
+const REPO_WORK_CONTINUE_WORDS: ReadonlySet<string> = new Set([
+  'continue', 'resume', 'carry on', 'keep going',
+  'চালিয়ে যাও', 'চালিয়ে যান', 'আবার চালাও', 'আবার শুরু করো',
+  'আবার শুরু করুন', 'চালু করো', 'চালু রাখো', 'এগিয়ে যাও',
+]);
+
+function normalizeRepoWorkTask(task: string): string {
+  return (task ?? '').toLowerCase().replace(/\s+/g, ' ').trim().replace(/[.!।]+$/, '').trim();
+}
+
+/**
+ * H3 (pass2 S09): does a fresh same-repo request actually continue the
+ * checkpointed run? Resume only on a real match — same issue number,
+ * the same task text, or a bare continue phrase. A different task or
+ * a different issue is NEW work: the caller abandons the interrupted
+ * run WITH a notice instead of silently publishing its old change as
+ * the answer to the new request.
+ */
+export function repoWorkRequestMatchesCheckpoint(
+  parsed: { repo: string; issueNumber?: number; task: string },
+  checkpoint: RepoWorkState,
+): boolean {
+  if (parsed.repo.toLowerCase() !== checkpoint.repo.toLowerCase()) return false;
+  if (parsed.issueNumber !== undefined && checkpoint.issueNumber !== undefined) {
+    return parsed.issueNumber === checkpoint.issueNumber;
+  }
+  const task = normalizeRepoWorkTask(parsed.task);
+  if (!task || REPO_WORK_CONTINUE_WORDS.has(task)) return true;
+  if (task === normalizeRepoWorkTask(checkpoint.task)) return true;
+  // Same issue named on one side only + identical task already handled
+  // above; an issue on the new request that the checkpoint lacks (or
+  // vice versa) with different task text is a different request.
+  return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -443,6 +523,15 @@ export async function collectRepoWorkPublishFiles(
 ): Promise<Array<{ path: string; content: string }>> {
   const deleted: string[] = [];
   const binary: string[] = [];
+  const directories: string[] = [];
+  // L3 (pass2 S09): dedupe (a path listed twice pushed twice) and cap
+  // the set before reading anything.
+  const uniqueChanged = [...new Set(filesChanged)];
+  if (uniqueChanged.length > 200) {
+    throw new Error(
+      `Repo-work publish refused: ${uniqueChanged.length} changed files is over the 200-file publish limit.`,
+    );
+  }
   const files: Array<{ path: string; content: string }> = [];
   const utf8 = new TextDecoder('utf-8', { fatal: true });
   // L-s09: the escape check below compares REAL paths — resolve the
@@ -455,7 +544,14 @@ export async function collectRepoWorkPublishFiles(
   } catch {
     realImportDir = path.resolve(importDir);
   }
-  for (const rel of filesChanged) {
+  for (const rel of uniqueChanged) {
+    // L3: a leading/trailing-space name must never be silently renamed
+    // by a trim downstream — refuse it loudly here.
+    if (rel !== rel.trim()) {
+      throw new Error(
+        `Repo-work publish refused: changed file path ${JSON.stringify(rel)} has leading/trailing whitespace — refusing to publish it under a trimmed (different) name.`,
+      );
+    }
     const abs = path.resolve(importDir, rel);
     if (!abs.startsWith(importDir + path.sep)) {
       throw new Error(`Repo-work publish refused: changed file escapes the project: ${rel}`);
@@ -477,9 +573,13 @@ export async function collectRepoWorkPublishFiles(
     }
     let buf: Buffer;
     try {
+      const st = await fs.lstat(abs);
+      if (st.isDirectory()) { directories.push(rel); continue; }
       buf = await fs.readFile(abs);
-    } catch {
-      deleted.push(rel);
+    } catch (err) {
+      // L3: a path that is now a directory is not "deleted".
+      if ((err as NodeJS.ErrnoException)?.code === 'EISDIR') directories.push(rel);
+      else deleted.push(rel);
       continue;
     }
     try {
@@ -488,8 +588,9 @@ export async function collectRepoWorkPublishFiles(
       binary.push(rel);
     }
   }
-  if (deleted.length > 0 || binary.length > 0) {
+  if (deleted.length > 0 || binary.length > 0 || directories.length > 0) {
     const parts: string[] = [];
+    if (directories.length > 0) parts.push(`now a directory (not a file): ${directories.join(', ')}`);
     if (deleted.length > 0) parts.push(`deleted (no longer on disk): ${deleted.join(', ')}`);
     if (binary.length > 0) parts.push(`not valid UTF-8 text (binary file): ${binary.join(', ')}`);
     throw new Error(
@@ -557,11 +658,21 @@ function isValidRepoWorkState(v: unknown): v is RepoWorkState {
   if (typeof v.phase !== 'string' || !(REPO_WORK_PHASES as readonly string[]).includes(v.phase)) return false;
   if (!Array.isArray(v.filesChanged) || !v.filesChanged.every((f) => typeof f === 'string')) return false;
   if (typeof v.testSummary !== 'string') return false;
-  if (v.issueNumber !== undefined && (typeof v.issueNumber !== 'number' || !(v.issueNumber > 0))) return false;
+  if (v.issueNumber !== undefined && (typeof v.issueNumber !== 'number'
+    || !Number.isInteger(v.issueNumber) || !(v.issueNumber > 0)
+    || v.issueNumber > 9_999_999_999)) return false;
   if (v.prNumber !== undefined && typeof v.prNumber !== 'number') return false;
   if (v.prUrl !== undefined && typeof v.prUrl !== 'string') return false;
   if (v.error !== undefined && typeof v.error !== 'string') return false;
-  if (v.importSessionId !== undefined && typeof v.importSessionId !== 'string') return false;
+  // M1: the import id becomes a path under projects/ — only the exact
+  // import_<name> shape (no '/', no '..') may ever be trusted.
+  if (v.importSessionId !== undefined
+    && (typeof v.importSessionId !== 'string'
+      || !/^import_[A-Za-z0-9_.-]+$/.test(v.importSessionId)
+      || v.importSessionId.includes('..'))) return false;
+  if (v.publishAttemptedAt !== undefined
+    && (typeof v.publishAttemptedAt !== 'number' || !(v.publishAttemptedAt > 0))) return false;
+  if (v.baseBranchKnown !== undefined && typeof v.baseBranchKnown !== 'boolean') return false;
   if (v.issueBody !== undefined && typeof v.issueBody !== 'string') return false;
   return true;
 }
@@ -618,6 +729,9 @@ export async function loadRepoWorkCheckpoint(
     if (!isRecord(parsed) || !isRecord(parsed.state)) return null;
     if (typeof parsed.updatedAt !== 'number' || !Number.isFinite(parsed.updatedAt)) return null;
     if (Date.now() - parsed.updatedAt > RESUME_STALENESS_MS) return null;
+    // A future-dated checkpoint would never go stale — treat anything
+    // beyond a small clock skew as corrupt/absent.
+    if (parsed.updatedAt - Date.now() > 5 * 60 * 1000) return null;
     const state = parsed.state as unknown as RepoWorkState;
     if (!isValidRepoWorkState(state)) return null;
     if (sanitizeCheckpointSessionId(state.sessionId) !== sanitizeCheckpointSessionId(sessionId)) return null;
@@ -716,6 +830,8 @@ export interface RepoWorkFlowInput {
   task: string;
   branch: string;
   baseBranch: string;
+  /** M2: baseBranch was captured from a real clone, not guessed. */
+  baseBranchKnown?: boolean;
   /** A checkpointed state to resume from (null/undefined = fresh run). */
   resumed?: RepoWorkState | null;
 }
@@ -738,6 +854,10 @@ export interface RepoWorkFlowContext {
   issueBody?: string;
   filesChanged: string[];
   testSummary: string;
+  /** M2: baseBranch came from the clone's checked-out branch. */
+  baseBranchKnown?: boolean;
+  /** H2: set by the publish step once THIS run created the branch. */
+  publishAttemptedAt?: number;
   prNumber?: number;
   prUrl?: string;
   error?: string;
@@ -749,7 +869,11 @@ export interface RepoWorkFlowDeps {
   onPhase(phase: RepoWorkPhase, status: 'started' | 'done' | 'skipped' | 'failed'): void;
   /** Clone the repo into a session project (claim-before-clone, same
    * ownership as github_import). Returns the import session id + dir. */
-  importRepo(ctx: RepoWorkFlowContext): Promise<{ importSessionId: string; importDir: string }>;
+  importRepo(ctx: RepoWorkFlowContext): Promise<{ importSessionId: string; importDir: string; defaultBranch?: string }>;
+  /** M4: user pressed Stop — checked before every phase and again
+   * immediately before publish. On cancel the flow checkpoints the
+   * last completed phase (resumable) and never publishes. */
+  isCancelled?: () => boolean;
   /** Read the issue via the MCP GitHub tools. Null when the run has
    * no issue number (task-only mode — the phase still completes). */
   readIssue(ctx: RepoWorkFlowContext): Promise<{ title: string; body: string } | null>;
@@ -813,6 +937,8 @@ function toRepoWorkState(ctx: RepoWorkFlowContext, phase: RepoWorkPhase): RepoWo
     ...(ctx.error !== undefined ? { error: ctx.error } : {}),
     ...(ctx.importSessionId !== undefined ? { importSessionId: ctx.importSessionId } : {}),
     ...(ctx.issueBody !== undefined ? { issueBody: ctx.issueBody } : {}),
+    ...(ctx.publishAttemptedAt !== undefined ? { publishAttemptedAt: ctx.publishAttemptedAt } : {}),
+    ...(ctx.baseBranchKnown !== undefined ? { baseBranchKnown: ctx.baseBranchKnown } : {}),
   };
 }
 
@@ -868,11 +994,13 @@ export async function runRepoWorkFlow(
     ...(resumed?.issueBody !== undefined ? { issueBody: resumed.issueBody } : {}),
     ...(resumed?.prNumber !== undefined ? { prNumber: resumed.prNumber } : {}),
     ...(resumed?.prUrl !== undefined ? { prUrl: resumed.prUrl } : {}),
+    ...((resumed?.publishAttemptedAt) !== undefined ? { publishAttemptedAt: resumed.publishAttemptedAt } : {}),
+    baseBranchKnown: resumed?.baseBranchKnown ?? input.baseBranchKnown ?? false,
   };
   if (ctx.importSessionId && !ctx.importDir) {
     ctx.importDir = path.resolve(process.cwd(), 'projects', ctx.importSessionId);
   }
-  const resumedPhase = resumed?.phase as RepoWorkPhase | undefined;
+  let resumedPhase = resumed?.phase as RepoWorkPhase | undefined;
 
   const fail = async (phase: RepoWorkPhase, err: unknown): Promise<RepoWorkState> => {
     const failed = toRepoWorkState({ ...ctx, error: flowErrorText(err) }, 'failed');
@@ -881,7 +1009,61 @@ export async function runRepoWorkFlow(
     return failed;
   };
 
+  // M4: cancellation gate. Returns the resumable state to report when
+  // the user stopped the turn, or null to continue. The checkpoint
+  // keeps the last COMPLETED phase, so a later continue resumes
+  // exactly here — and publish is never reached after a stop.
+  let lastCompletedPhase: RepoWorkPhase | null = resumedPhase ?? null;
+  const cancelledState = async (): Promise<RepoWorkState | null> => {
+    if (!deps.isCancelled?.()) return null;
+    const phase = lastCompletedPhase ?? 'failed';
+    const state = toRepoWorkState(
+      { ...ctx, error: 'Cancelled by the user (Stop) — repo-work stopped before publishing. Send "continue" to resume this run.' },
+      phase,
+    );
+    await saveRepoWorkCheckpoint(state);
+    return state;
+  };
+
+  // M1: a resume must prove its clone still exists and belongs to this
+  // pairing before any step trusts projects/<importSessionId>. A
+  // pruned/missing clone before the code change simply re-imports;
+  // after the code change the edits live only in that clone, so the
+  // run fails loudly instead of coding in an empty directory and
+  // publishing that as the repo change.
+  if (resumedPhase && stepAlreadyDone('import', resumedPhase)) {
+    let cloneOk = false;
+    if (ctx.importSessionId && /^import_[A-Za-z0-9_.-]+$/.test(ctx.importSessionId)
+      && !ctx.importSessionId.includes('..') && ctx.importDir) {
+      try {
+        const st = await fs.stat(ctx.importDir);
+        cloneOk = st.isDirectory() && ensureSessionAccess(ctx.importSessionId, input.pairingId);
+        if (cloneOk) {
+          // M7: refresh the dir mtime so the import prune sees this
+          // clone as recently used, not by its creation time.
+          const now = new Date();
+          await fs.utimes(ctx.importDir, now, now).catch(() => {});
+        }
+      } catch { cloneOk = false; }
+    }
+    if (!cloneOk) {
+      if (stepAlreadyDone('code', resumedPhase)) {
+        return await fail(resumedPhase, new Error(
+          'Repo-work resume refused: the imported clone is gone (pruned or deleted) and the code change lived only in it — re-send the request to start again. Nothing was published.',
+        ));
+      }
+      // Before the code change nothing is lost: re-import from scratch
+      // (keep any issue body already read).
+      ctx.importSessionId = undefined;
+      ctx.importDir = undefined;
+      ctx.baseBranchKnown = false;
+      resumedPhase = undefined;
+      lastCompletedPhase = null;
+    }
+  }
+
   try {
+    { const c = await cancelledState(); if (c) return c; }
     // 1. Import / clone.
     if (resumedPhase && stepAlreadyDone('import', resumedPhase)) {
       deps.onPhase('imported', 'skipped');
@@ -890,10 +1072,18 @@ export async function runRepoWorkFlow(
       const imported = await deps.importRepo(ctx);
       ctx.importSessionId = imported.importSessionId;
       ctx.importDir = imported.importDir;
+      // M2: the clone's checked-out branch is the true base — capture
+      // it now so publish never guesses 'main' for a master/develop repo.
+      if (imported.defaultBranch) {
+        ctx.baseBranch = imported.defaultBranch;
+        ctx.baseBranchKnown = true;
+      }
+      lastCompletedPhase = 'imported';
       await saveRepoWorkCheckpoint(toRepoWorkState(ctx, 'imported'));
       deps.onPhase('imported', 'done');
     }
 
+    { const c = await cancelledState(); if (c) return c; }
     // 2. Read the issue via MCP (skipped in task-only mode).
     if (resumedPhase && stepAlreadyDone('issue', resumedPhase)) {
       deps.onPhase('issue-read', 'skipped');
@@ -901,10 +1091,12 @@ export async function runRepoWorkFlow(
       deps.onPhase('issue-read', 'started');
       const issue = await deps.readIssue(ctx);
       if (issue) ctx.issueBody = issue.body;
+      lastCompletedPhase = 'issue-read';
       await saveRepoWorkCheckpoint(toRepoWorkState(ctx, 'issue-read'));
       deps.onPhase('issue-read', 'done');
     }
 
+    { const c = await cancelledState(); if (c) return c; }
     // 3. Code change via the existing coder path.
     if (resumedPhase && stepAlreadyDone('code', resumedPhase)) {
       deps.onPhase('changed', 'skipped');
@@ -912,10 +1104,12 @@ export async function runRepoWorkFlow(
       deps.onPhase('changed', 'started');
       const changed = await deps.applyCodeChange(ctx);
       ctx.filesChanged = [...changed.filesChanged];
+      lastCompletedPhase = 'changed';
       await saveRepoWorkCheckpoint(toRepoWorkState(ctx, 'changed'));
       deps.onPhase('changed', 'done');
     }
 
+    { const c = await cancelledState(); if (c) return c; }
     // 4. Build + tests. A red build fails the flow — nothing is
     // published from a build that does not pass.
     if (resumedPhase && stepAlreadyDone('verify', resumedPhase)) {
@@ -927,10 +1121,14 @@ export async function runRepoWorkFlow(
       if (!verified.ok) {
         return await fail('tested', new Error(verified.summary || 'Build or tests failed.'));
       }
+      lastCompletedPhase = 'tested';
       await saveRepoWorkCheckpoint(toRepoWorkState(ctx, 'tested'));
       deps.onPhase('tested', 'done');
     }
 
+    // M4: the last gate before the outward write — a Stop pressed
+    // during verify/code must never become a pushed branch + PR.
+    { const c = await cancelledState(); if (c) return c; }
     // 5. Publish: push to the new branch + open the PR (one
     // idempotent R2 call). Never reached for resumed 'pushed' /
     // 'pr-opened' (returned above).
@@ -945,7 +1143,11 @@ export async function runRepoWorkFlow(
       // branch — checkpoint it, so the stored baseBranch (and the
       // 'pushed' manual-PR message that reads it) names the true
       // base instead of the caller's 'main' guess.
-      if (published.resolvedBaseBranch) ctx.baseBranch = published.resolvedBaseBranch;
+      if (published.resolvedBaseBranch) {
+        ctx.baseBranch = published.resolvedBaseBranch;
+        ctx.baseBranchKnown = true;
+      }
+      lastCompletedPhase = 'pr-opened';
       await saveRepoWorkCheckpoint(toRepoWorkState(ctx, 'pr-opened'));
       deps.onPhase('pr-opened', 'done');
     }
@@ -982,6 +1184,9 @@ export interface RepoWorkPublishModule {
       /** Chat session id of the run (M1 provenance: the publish
        * step checks the checkpoint for this session). */
       sessionId?: string;
+      baseBranchKnown?: boolean;
+      googleSub?: string | null;
+      onPublishAttempted?: () => void;
     },
     deps?: unknown,
   ) => Promise<{ branch: string; defaultBranch?: string; prNumber?: number; prUrl?: string }>;

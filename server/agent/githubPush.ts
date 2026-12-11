@@ -241,7 +241,8 @@ export async function ensureRepo(
         + '(the account lookup failed) — the repo was NOT created. Check the GitHub connection and try again.',
       );
     }
-    if (login !== owner) {
+    // L7: GitHub logins are case-insensitive.
+    if (login.toLowerCase() !== owner.toLowerCase()) {
       throw new Error(
         `Cannot create repo ${owner}/${repo}: the connected GitHub account is "${login}", and repos can only be created under that account — use "${login}/${repo}" (or push to an existing ${owner}/${repo} instead).`,
       );

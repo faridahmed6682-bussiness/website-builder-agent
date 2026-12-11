@@ -88,6 +88,9 @@ function fullState(overrides: Partial<RepoWorkState> = {}): RepoWorkState {
     testSummary: 'tests: 12 passed, 0 failed',
     prNumber: 42,
     prUrl: 'https://github.com/owner/allowed-repo/pull/42',
+    // M1 (pass2): a resumed run must prove its clone exists — the
+    // fixture dir is created in TMP_DIR/projects below.
+    importSessionId: 'import_allowed-repo_fixture1',
     ...overrides,
   };
 }
@@ -140,6 +143,15 @@ function flowInput(resumed?: RepoWorkState | null): Parameters<typeof runRepoWor
     baseBranch: 'main',
     resumed: resumed ?? null,
   };
+}
+
+{
+  // Claim like a real github_import (claim-before-clone), else the
+  // fixture dir reads as legacy-owned and M1 resume validation
+  // correctly refuses it for this pairing.
+  const { claimSession, ownerKeyForPairing } = await import('../sessionOwnership.ts');
+  claimSession('import_allowed-repo_fixture1', ownerKeyForPairing('aa'.repeat(16)));
+  await fs.mkdir(path.join(TMP_DIR, 'projects', 'import_allowed-repo_fixture1'), { recursive: true });
 }
 
 try {

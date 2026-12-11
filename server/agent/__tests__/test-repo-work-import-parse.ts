@@ -161,7 +161,7 @@ try {
     for (let i = 0; i < 5; i++) {
       const dir = path.join(projectsDir, `import_cap_${i}`);
       await fs.promises.mkdir(dir, { recursive: true });
-      const t = new Date(now - (5 - i) * 60 * 1000);
+      const t = new Date(now - (5 - i) * 2 * 60 * 60 * 1000); // >1h grace (M7)
       await fs.promises.utimes(dir, t, t);
     }
     const removed = await pruneImportedRepos(root2, { maxCount: 3, now });
@@ -170,6 +170,30 @@ try {
     assert.ok(!(await fs.promises.stat(path.join(projectsDir, 'import_cap_1')).catch(() => null)), 'second-oldest over-cap dir must be gone');
     assert.ok(await fs.promises.stat(path.join(projectsDir, 'import_cap_4')).catch(() => null), 'newest dir must survive');
     assert.strictEqual(await pruneImportedRepos(path.join(tmpDir, 'no-such-root')), 0);
+  });
+
+  await check('M7: prune protects checkpointed + grace-window imports', async () => {
+    const root3 = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'wba-rw-import-prune-m7-'));
+    const projectsDir = path.join(root3, 'projects');
+    await fs.promises.mkdir(projectsDir, { recursive: true });
+    const now = Date.now();
+    const mk = async (name: string, ageMs: number) => {
+      const dir = path.join(projectsDir, name);
+      await fs.promises.mkdir(dir, { recursive: true });
+      const t = new Date(now - ageMs);
+      await fs.promises.utimes(dir, t, t);
+    };
+    await mk('import_checkpointed_old', 10 * 24 * 60 * 60 * 1000);
+    await mk('import_grace_fresh', 5 * 60 * 1000);
+    await mk('import_plain_old', 3 * 60 * 60 * 1000);
+    const removed = await pruneImportedRepos(root3, {
+      now, maxCount: 1,
+      protectedImportIds: new Set(['import_checkpointed_old']),
+    });
+    assert.strictEqual(removed, 1);
+    assert.ok(await fs.promises.stat(path.join(projectsDir, 'import_checkpointed_old')).catch(() => null), 'checkpointed clone survives');
+    assert.ok(await fs.promises.stat(path.join(projectsDir, 'import_grace_fresh')).catch(() => null), 'grace clone survives');
+    assert.ok(!(await fs.promises.stat(path.join(projectsDir, 'import_plain_old')).catch(() => null)), 'plain over-cap clone evicted');
   });
 } finally {
   process.chdir(ORIGINAL_CWD);

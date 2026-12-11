@@ -11,7 +11,7 @@ import { promisify } from 'util';
 const execFilePromise = promisify(execFile);
 import { fetchAllowlisted } from './ssrfFetch.ts';
 import fs from 'fs/promises';
-import { readFileSync, readdirSync, statSync, type Dirent } from 'fs';
+import { readFileSync, type Dirent } from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { Octokit } from 'octokit';
@@ -29,6 +29,7 @@ import { loadStore, saveStoreSoon, enforceVectorStoreCap, enforceNexusStoreCaps,
 import * as googleApis from './googleApis.ts';
 import { startDeploy } from './deployService.ts';
 import { ownerKeyForPairing, getSessionOwner, ensureSessionAccess, isOwnerKey, claimSession, ownerMatches } from './sessionOwnership.ts';
+import { getCheckpointsDir, RESUME_STALENESS_MS } from './turnState.ts';
 import { recordBrowseJob, getBrowseJob } from './browseJobRegistry.ts';
 import { parseBoltActions, BoltActionRunner, normalizeBoltAction } from './boltActions.ts';
 
@@ -1579,7 +1580,14 @@ const IMPORT_MAX_TOTAL_BYTES = 10 * 1024 * 1024;
  * are ANCHORED (`returned error: 40[13]`, `HTTP 40[13]`) so a repo or
  * owner name containing `401`/`403` in an otherwise non-auth error is
  * not misclassified as an auth failure. */
+function isRateLimitCloneFailure(msg: string): boolean {
+  return /rate limit|secondary rate|abuse detection|too many requests|returned error: 429|HTTP 429/i.test(msg);
+}
+
 function isAuthCloneFailure(msg: string): boolean {
+  // L2: a rate-limit 403 is not a credential rejection — retrying
+  // down the credential chain only hammers GitHub harder.
+  if (isRateLimitCloneFailure(msg)) return false;
   return /could not read Username|could not read Password|Authentication failed|Invalid username or password|repository .* not found|remote: Repository not found|returned error: 40[13]|HTTP 40[13]/i.test(msg);
 }
 
@@ -1596,13 +1604,45 @@ function isAuthCloneFailure(msg: string): boolean {
  * and once at boot (wireNexusScheduler). */
 const IMPORT_PRUNE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const IMPORT_PRUNE_MAX_COUNT = 20;
+/** M7: a clone younger than this is never count-evicted — it may be
+ * downloading or being coded in right now. */
+const IMPORT_PRUNE_GRACE_MS = 60 * 60 * 1000;
+/** M7: import ids with a clone in flight in this process. */
+const activeImportIds = new Set<string>();
+
+/** M7: import ids a non-terminal, non-stale repo-work checkpoint will
+ * resume from — pruning one would break that run (see M1). */
+async function checkpointProtectedImportIds(now: number): Promise<Set<string>> {
+  const protectedIds = new Set<string>();
+  try {
+    const dir = getCheckpointsDir();
+    const names = await fs.readdir(dir).catch(() => [] as string[]);
+    for (const name of names) {
+      if (!name.endsWith('.repo-work.json')) continue;
+      try {
+        const parsed: unknown = JSON.parse(await fs.readFile(path.join(dir, name), 'utf-8'));
+        const rec = parsed as { updatedAt?: unknown; state?: { importSessionId?: unknown; phase?: unknown } };
+        if (typeof rec.updatedAt !== 'number' || now - rec.updatedAt > RESUME_STALENESS_MS) continue;
+        const phase = rec.state?.phase;
+        if (phase === 'done' || phase === 'failed') continue;
+        const id = rec.state?.importSessionId;
+        if (typeof id === 'string' && id.startsWith('import_')) protectedIds.add(id);
+      } catch { /* unreadable checkpoint: protect nothing extra */ }
+    }
+  } catch { /* no checkpoint dir: nothing protected */ }
+  return protectedIds;
+}
 
 export async function pruneImportedRepos(
   rootDir: string = process.cwd(),
-  opts: { maxAgeMs?: number; maxCount?: number; now?: number } = {},
+  opts: {
+    maxAgeMs?: number; maxCount?: number; now?: number;
+    graceMs?: number; protectedImportIds?: ReadonlySet<string>;
+  } = {},
 ): Promise<number> {
   const maxAgeMs = opts.maxAgeMs ?? IMPORT_PRUNE_MAX_AGE_MS;
   const maxCount = opts.maxCount ?? IMPORT_PRUNE_MAX_COUNT;
+  const graceMs = opts.graceMs ?? IMPORT_PRUNE_GRACE_MS;
   const now = opts.now ?? Date.now();
   const projectsDir = path.join(rootDir, 'projects');
   let entries;
@@ -1611,6 +1651,15 @@ export async function pruneImportedRepos(
   } catch {
     return 0; // No projects/ dir (or unreadable) — nothing to prune.
   }
+  // M7: never evict a checkpointed resume clone, an in-flight clone,
+  // or (for the count cap) a clone inside the grace window. Age
+  // eviction still applies past maxAgeMs unless checkpointed/active —
+  // a resumable checkpoint goes stale in 24h, well before 7 days.
+  const protectedIds = new Set<string>([
+    ...activeImportIds,
+    ...(opts.protectedImportIds ?? []),
+    ...(await checkpointProtectedImportIds(now)),
+  ]);
   const imports: { name: string; mtimeMs: number }[] = [];
   for (const e of entries) {
     if (!e.isDirectory() || !e.name.startsWith('import_')) continue;
@@ -1619,15 +1668,21 @@ export async function pruneImportedRepos(
       imports.push({ name: e.name, mtimeMs: st.mtimeMs });
     } catch { /* Unreadable dir: leave it alone. */ }
   }
-  // Oldest first, so both the age cut and the count cap evict the
-  // stalest imports first; the just-created import is always newest.
   imports.sort((a, b) => a.mtimeMs - b.mtimeMs);
   const doomed = new Set<string>();
   for (const imp of imports) {
+    if (protectedIds.has(imp.name)) continue;
     if (now - imp.mtimeMs > maxAgeMs) doomed.add(imp.name);
   }
   const survivors = imports.filter((i) => !doomed.has(i.name));
-  for (let i = 0; i < survivors.length - maxCount; i++) doomed.add(survivors[i].name);
+  let excess = survivors.length - maxCount;
+  for (const imp of survivors) {
+    if (excess <= 0) break;
+    if (protectedIds.has(imp.name)) continue;
+    if (now - imp.mtimeMs < graceMs) continue;
+    doomed.add(imp.name);
+    excess -= 1;
+  }
   let removed = 0;
   for (const name of doomed) {
     try {
@@ -1674,6 +1729,8 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
   // R2-P1-S19-L1: destDir lives here too, so the catch can remove the
   // partial checkout on ANY failure (see below).
   let destDir = '';
+  let importId = '';
+  let destCreated = false;
   try {
     if (token) {
       tokenSource = 'stored';
@@ -1697,7 +1754,11 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
         console.warn(`[github-import] installation-token mint failed for ${owner}/${repo}: ${errMsg(mintErr).slice(0, 200)}`);
       }
     }
-    const importId = `import_${repo}_${Date.now().toString(36)}`;
+    // L5: a random suffix — two same-millisecond imports of the same
+    // repo used to derive the identical id/dir, and the loser's
+    // cleanup deleted the winner's clone.
+    importId = `import_${repo}_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+    activeImportIds.add(importId);
     // Clone-ownership (live 2026-12-06 ~04:17): the import used to
     // create projects/import_<repo>_<time>/ with NO ownership record,
     // so getSessionOwner() classified it 'legacy' (stored data, no
@@ -1715,7 +1776,11 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
     // pairing is still refused.
     claimSession(importId, ownerKeyForPairing(pairingId ?? null));
     destDir = path.resolve(process.cwd(), 'projects', importId);
-    await fs.mkdir(destDir, { recursive: true });
+    await fs.mkdir(path.dirname(destDir), { recursive: true });
+    // L5: non-recursive mkdir — EEXIST means a collision, never a
+    // shared dir another import's cleanup can delete.
+    await fs.mkdir(destDir);
+    destCreated = true;
 
     // S19 F2: never embed the token in the clone URL or argv — Node's
     // execFile failure message embeds the invoked command line, so a
@@ -1767,36 +1832,58 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
       const abortCtl = new AbortController();
       let cloneAbortedForLimit = false;
       let cloneDone = false;
-      const sizeWatch = setInterval(() => {
-        if (cloneDone) return;
-        try {
-          let total = 0;
-          const du = (dir: string): boolean => {
-            let entries;
-            try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return false; }
-            for (const e of entries) {
-              const abs = path.join(dir, e.name);
-              if (e.isDirectory()) { if (du(abs)) return true; }
-              else {
-                try { total += statSync(abs).size; } catch { /* unreadable file: ignore, the walk below counts it */ }
-                if (total > IMPORT_MAX_TOTAL_BYTES) return true;
+      // M6: async watchdog — the old synchronous recursive walk every
+      // 250ms blocked the event loop for file-heavy repos, and
+      // statSync followed symlinks (a link to a big outside file
+      // counted toward the abort). lstat counts a link as a link.
+      const watchSize = async (): Promise<void> => {
+        while (!cloneDone) {
+          await new Promise((r) => setTimeout(r, 750));
+          if (cloneDone) return;
+          try {
+            let total = 0;
+            let visited = 0;
+            const du = async (dir: string): Promise<boolean> => {
+              let entries;
+              try { entries = await fs.readdir(dir, { withFileTypes: true }); } catch { return false; }
+              for (const e of entries) {
+                if (cloneDone) return false;
+                visited += 1;
+                if (visited > 20_000) return false; // partial count; post-clone walk is the backstop
+                const abs = path.join(dir, e.name);
+                if (e.isDirectory()) { if (await du(abs)) return true; }
+                else {
+                  try { total += (await fs.lstat(abs)).size; } catch { /* unreadable: walk below counts it */ }
+                  if (total > IMPORT_MAX_TOTAL_BYTES) return true;
+                }
               }
+              return false;
+            };
+            if (await du(destDir)) {
+              cloneAbortedForLimit = true;
+              abortCtl.abort();
+              return;
             }
-            return false;
-          };
-          if (du(destDir)) {
-            cloneAbortedForLimit = true;
-            abortCtl.abort();
-          }
-        } catch { /* the watchdog must never break the clone */ }
-      }, 250);
+          } catch { /* the watchdog must never break the clone */ }
+        }
+      };
+      const sizeWatch = watchSize();
       let cloneError: unknown = null;
       try {
         await execFilePromise('git', cloneArgs, { timeout: 60000, env: envForToken(attemptToken), signal: abortCtl.signal });
-      } catch (err: unknown) { cloneError = err; } finally { cloneDone = true; clearInterval(sizeWatch); }
+      } catch (err: unknown) { cloneError = err; } finally { cloneDone = true; }
+      void sizeWatch;
+      // M6: the watchdog may have fired while git still exited 0 —
+      // the limit verdict stands even on clone success.
+      if (!cloneError && cloneAbortedForLimit) {
+        await fs.rm(destDir, { recursive: true, force: true }).catch(() => {});
+        activeImportIds.delete(importId);
+        return { error: `GitHub import refused: ${owner}/${repo} is over the 10 MB total limit during download (200 files / 200 KB each / 10 MB total). Nothing was kept.` };
+      }
       if (!cloneError) break;
       if (cloneAbortedForLimit) {
         await fs.rm(destDir, { recursive: true, force: true }).catch(() => {});
+        activeImportIds.delete(importId);
         return { error: `GitHub import refused: ${owner}/${repo} is over the 10 MB total limit during download (200 files / 200 KB each / 10 MB total). Nothing was kept.` };
       }
       if (!isAuthCloneFailure(errMsg(cloneError))) throw cloneError;
@@ -1835,6 +1922,15 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
       }
       throw cloneError;
     }
+    // M2: capture the checked-out (default) branch from .git/HEAD
+    // before removing .git — repo-work publish uses it as the true
+    // PR base instead of guessing 'main'.
+    let defaultBranch = '';
+    try {
+      const head = await fs.readFile(path.join(destDir, '.git', 'HEAD'), 'utf-8');
+      const m = /^ref: refs\/heads\/(.+)$/m.exec(head.trim());
+      if (m && /^[A-Za-z0-9_./-]+$/.test(m[1].trim())) defaultBranch = m[1].trim();
+    } catch { /* no HEAD readable: publish resolves via search */ }
     // Remove .git so it's a working directory for the agent
     await fs.rm(path.join(destDir, '.git'), { recursive: true, force: true }).catch(() => {});
 
@@ -1848,12 +1944,21 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
       const entries = await fs.readdir(dir, { withFileTypes: true });
       for (const e of entries) {
         if (limitBreach) return;
-        if (e.name === 'node_modules' || e.name === '.git') continue;
         const abs = path.join(dir, e.name);
+        if (e.name === 'node_modules') {
+          // M6: a committed node_modules used to skip the limits
+          // entirely (unbounded disk). Delete it like .git — the
+          // coder reinstalls dependencies; snapshot/publish already
+          // exclude it. A symlinked node_modules loses only the link.
+          if (e.isSymbolicLink()) await fs.unlink(abs).catch(() => {});
+          else await fs.rm(abs, { recursive: true, force: true }).catch(() => {});
+          continue;
+        }
+        if (e.name === '.git') continue;
         if (e.isDirectory()) await walk(abs);
         else {
           let size = 0;
-          try { size = (await fs.stat(abs)).size; } catch { /* unreadable file: count it, skip its bytes */ }
+          try { size = (await fs.lstat(abs)).size; } catch { /* unreadable file: count it, skip its bytes */ }
           if (size > IMPORT_MAX_FILE_BYTES) { limitBreach = `file ${e.name} is over the 200 KB per-file limit`; return; }
           importedCount++;
           importedBytes += size;
@@ -1865,6 +1970,7 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
     await walk(destDir);
     if (limitBreach) {
       await fs.rm(destDir, { recursive: true, force: true }).catch(() => {});
+      activeImportIds.delete(importId);
       return { error: `GitHub import refused: ${owner}/${repo} is ${limitBreach} (200 files / 200 KB each / 10 MB total). Nothing was kept.` };
     }
 
@@ -1878,17 +1984,19 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
       // R2-P1-S19-L1: same cleanup as the limit-breach path — a failed
       // import must not litter projects/ with a partial checkout.
       await fs.rm(destDir, { recursive: true, force: true }).catch(() => {});
+      activeImportIds.delete(importId);
       return { error: `Import into projects/${importId}/ could not be opened by this browser (ownership check failed for this pairing). The partial import was removed; ask the owner browser to retry the import.` };
     }
 
     // R2-P1-S09 L2: bound the accumulated import dirs after every
     // successful import (best-effort; a prune failure must never fail
     // the import itself).
+    activeImportIds.delete(importId);
     await pruneImportedRepos().catch(() => {});
 
     return {
       success: true,
-      message: `Successfully cloned and imported full repository ${owner}/${repo} (${String(importedCount)} files, ${String(Math.round(importedBytes / 1024))} KB total — within the 200-file / 200 KB-per-file / 10 MB limits) into ${path.relative(process.cwd(), destDir)}/. Ready for work.${retriedBareAfterCredential ? ' Note: the GitHub credential for this browser was rejected by GitHub, so this public repository was imported without credentials. If private repositories fail, reconnect GitHub in Keys or check the Nexus Agent GitHub App installation.' : ''}`,
+      message: `Successfully cloned and imported full repository ${owner}/${repo} (${String(importedCount)} files, ${String(Math.round(importedBytes / 1024))} KB total — within the 200-file / 200 KB-per-file / 10 MB limits) into ${path.relative(process.cwd(), destDir)}/.${defaultBranch ? ` Default branch: ${defaultBranch}.` : ''} Ready for work.${retriedBareAfterCredential ? ' Note: the GitHub credential for this browser was rejected by GitHub, so this public repository was imported without credentials. If private repositories fail, reconnect GitHub in Keys or check the Nexus Agent GitHub App installation.' : ''}`,
     };
   } catch (err: unknown) {
     // R2-P1-S19-L1: the old catch returned the scrubbed error but never
@@ -1897,7 +2005,9 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
     // its .git plus a claimed session pointing at partial data, and
     // repeated failures littered projects/ on a small ephemeral disk.
     // Remove the partial checkout, matching the limit-breach path.
-    if (destDir) await fs.rm(destDir, { recursive: true, force: true }).catch(() => {});
+    // L5: only remove a dir THIS import created — an EEXIST collision
+    // dir belongs to the other import.
+    if (destDir && destCreated) await fs.rm(destDir, { recursive: true, force: true }).catch(() => {});
     // S19 F2 backstop: scrub ALL THREE tokens (raw and base64 forms)
     // out of any error text before it is returned as a tool result.
     // The stored and minted tokens differ, so each is scrubbed in turn;
@@ -1916,7 +2026,22 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
     // private (or does not exist) and no credential this browser has
     // can read it. The bare retry already proved it is not a
     // stale-credential problem — a public repo would have cloned bare.
+    if (importId) activeImportIds.delete(importId);
+    // L2 (pass2 S09): name the actual failure class instead of always
+    // claiming "not connected" — a valid token without access, a
+    // rate limit, and no credential at all need different remedies.
+    if (isRateLimitCloneFailure(scrubbed)) {
+      return { error: `GitHub import failed for ${owner}/${repo}: GitHub rate-limited the request (HTTP 403/429) — this is not a credential problem. Wait a few minutes and try again.` };
+    }
     if (isAuthCloneFailure(scrubbed)) {
+      const hadCredential = Boolean(storedToken || mintedToken);
+      const notFound = /repository .* not found|remote: Repository not found/i.test(scrubbed);
+      if (hadCredential && notFound) {
+        return { error: `GitHub import failed for ${owner}/${repo}: the connected GitHub credential has no access to this repository, or the repository does not exist. Check the repo name and that the connected account (or the Nexus Agent GitHub App installation) can read ${owner}/${repo} — reconnecting a working connection will not help.` };
+      }
+      if (hadCredential) {
+        return { error: `GitHub import failed for ${owner}/${repo}: this looks like a private repository (or one that does not exist), and GitHub rejected the connected credential for this browser. Connect GitHub again (OAuth or a personal access token) in Keys, or check the Nexus Agent GitHub App installation on ${owner}/${repo}, then try again.` };
+      }
       return { error: `GitHub import failed for ${owner}/${repo}: this looks like a private repository or a repository that does not exist, and no credential this browser can use could read it. Connect GitHub (OAuth or a personal access token) in Keys, or — on the owner browser — make sure the Nexus Agent GitHub App is installed on ${owner}/${repo} (its installation token is owner-only), then try again.` };
     }
     return { error: `Git clone import failed for ${owner}/${repo}: ${scrubbed}` };
