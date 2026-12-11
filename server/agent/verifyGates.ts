@@ -124,6 +124,20 @@ async function dirExists(targetPath: string): Promise<boolean> {
   }
 }
 
+/** R2-P2-S12-L8: a killed process (timeout / buffer cap) must not
+ * have its partial stdout accepted as a completed verdict — only a
+ * clean non-zero exit (code 1 with JSON) counts. */
+function execErrorWasKilled(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const rec = err as { killed?: unknown; signal?: unknown; code?: unknown };
+  return (
+    rec.killed === true ||
+    (typeof rec.signal === 'string' && rec.signal.length > 0) ||
+    rec.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' ||
+    rec.code === 'ETIMEDOUT'
+  );
+}
+
 function extractExecStdout(err: unknown): string {
   if (err && typeof err === 'object' && 'stdout' in err) {
     const out = (err as { stdout?: unknown }).stdout;
@@ -317,8 +331,9 @@ export async function runKnipGate(
     stdout = typeof execRes.stdout === 'string' ? execRes.stdout : '';
   } catch (err: unknown) {
     // Knip exits with code 1 when unused files/exports exist, while still
-    // emitting valid JSON to stdout.
-    stdout = extractExecStdout(err);
+    // emitting valid JSON to stdout. R2-P2-S12-L8: a timeout/buffer
+    // kill is NOT that exit — its stdout is not a verdict.
+    stdout = execErrorWasKilled(err) ? '' : extractExecStdout(err);
     if (!stdout.trim()) {
       return {
         ran: false,
@@ -346,11 +361,13 @@ export async function runKnipGate(
   }
 
   const summary = parseKnipJsonOutput(stdout);
-  const warnings = buildKnipWarnings(summary);
-  const issueCount = warnings.length;
+  const allWarnings = buildKnipWarnings(summary);
+  const issueCount = allWarnings.length;
+  // R2-P2-S12-L8: cap returned warnings; issueCount stays the total.
+  const warnings = allWarnings.slice(0, 200);
   const advisory =
     issueCount > 0
-      ? `Knip dead-code check (${String(issueCount)} warning${issueCount === 1 ? '' : 's'}): ${warnings.slice(0, 6).join('; ')}${issueCount > 6 ? `; +${String(issueCount - 6)} more` : ''}`
+      ? `Knip dead-code check (${String(issueCount)} warning${issueCount === 1 ? '' : 's'}): ${allWarnings.slice(0, 6).join('; ')}${issueCount > 6 ? `; +${String(issueCount - 6)} more` : ''}`
       : '';
 
   return {
@@ -375,7 +392,12 @@ export function parseAislopJsonOutput(raw: string): ParsedAislopReport | null {
   if (!parsed) return null;
 
   const rawScore = parsed.score;
-  const score = typeof rawScore === 'number' && Number.isFinite(rawScore) ? rawScore : null;
+  // R2-P2-S12-L8: clamp to the 0-100 scale — 150 used to pass any
+  // threshold and -5 forced repair.
+  const score =
+    typeof rawScore === 'number' && Number.isFinite(rawScore)
+      ? Math.min(100, Math.max(0, rawScore))
+      : null;
   const label = getStr(parsed, 'label') || (score === null ? 'not scored' : 'unknown');
   const scoreable =
     typeof parsed.scoreable === 'boolean'
@@ -392,6 +414,9 @@ export function parseAislopJsonOutput(raw: string): ParsedAislopReport | null {
       const message = getStr(rec, 'message');
       if (!message) continue;
       const line = getNum(rec, 'line');
+      // R2-P2-S12-L8: cap returned diagnostics (was unbounded within
+      // the 4 MB buffer).
+      if (diagnostics.length >= 100) break;
       diagnostics.push({
         filePath: getStr(rec, 'filePath') || '',
         engine: getStr(rec, 'engine') || '',
@@ -434,10 +459,34 @@ const AISLOP_SCOREABLE_EXTS = new Set(['js', 'jsx', 'ts', 'tsx', 'mjs', 'cjs', '
  * trees. */
 const SCOREABLE_WALK_MAX_DEPTH = 12;
 const SCOREABLE_WALK_MAX_ENTRIES = 20_000;
-export async function hasScoreableJsTsFiles(targetDir: string): Promise<boolean> {
+export interface ScoreableWalkResult {
+  scoreable: boolean;
+  /** R2-P2-S12-L8: the walk bound was hit before a verdict — this is
+   * NOT the same as genuinely static, and callers must not skip the
+   * gate as "static build" on it. */
+  boundHit: boolean;
+}
+
+export async function hasScoreableJsTsFilesDetailed(
+  targetDir: string,
+  opts?: { maxEntries?: number; maxDepth?: number },
+): Promise<ScoreableWalkResult> {
+  const maxEntries = opts?.maxEntries ?? SCOREABLE_WALK_MAX_ENTRIES;
+  const maxDepth = opts?.maxDepth ?? SCOREABLE_WALK_MAX_DEPTH;
+  const root = path.resolve(targetDir);
   let visited = 0;
+  let boundHit = false;
+  const visitedRealDirs = new Set<string>();
   const walk = async (dir: string, depth: number): Promise<boolean> => {
-    if (depth > SCOREABLE_WALK_MAX_DEPTH || visited >= SCOREABLE_WALK_MAX_ENTRIES) return false;
+    if (depth > maxDepth || visited >= maxEntries) {
+      boundHit = true;
+      return false;
+    }
+    // R2-P2-S12-L8: follow symlinked dirs inside the root, once per
+    // real path (cycle guard); symlinked files count by extension.
+    const realDir = await fs.realpath(dir).catch(() => null);
+    if (realDir === null || visitedRealDirs.has(realDir)) return false;
+    visitedRealDirs.add(realDir);
     let entries: import('node:fs').Dirent[];
     try {
       entries = await fs.readdir(dir, { withFileTypes: true });
@@ -446,19 +495,41 @@ export async function hasScoreableJsTsFiles(targetDir: string): Promise<boolean>
     }
     for (const e of entries) {
       visited++;
-      if (visited > SCOREABLE_WALK_MAX_ENTRIES) return false;
+      if (visited > maxEntries) {
+        boundHit = true;
+        return false;
+      }
       if (e.name.startsWith('.') || e.name === 'node_modules' || e.name === 'dist') continue;
       const child = path.join(dir, e.name);
-      if (e.isDirectory()) {
+      let isDir = e.isDirectory();
+      let isFile = e.isFile();
+      if (e.isSymbolicLink()) {
+        const st = await fs.stat(child).catch(() => null);
+        if (!st) continue;
+        isDir = st.isDirectory();
+        isFile = st.isFile();
+        if (isDir) {
+          const real = await fs.realpath(child).catch(() => null);
+          const rel = real ? path.relative(root, real) : '..';
+          if (!real || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) continue;
+        }
+      }
+      if (isDir) {
         if (await walk(child, depth + 1)) return true;
-      } else if (e.isFile()) {
+        if (boundHit) return false;
+      } else if (isFile) {
         const ext = e.name.includes('.') ? (e.name.split('.').pop() || '').toLowerCase() : '';
         if (AISLOP_SCOREABLE_EXTS.has(ext)) return true;
       }
     }
     return false;
   };
-  return walk(path.resolve(targetDir), 0);
+  const scoreable = await walk(root, 0);
+  return { scoreable, boundHit: boundHit && !scoreable };
+}
+
+export async function hasScoreableJsTsFiles(targetDir: string): Promise<boolean> {
+  return (await hasScoreableJsTsFilesDetailed(targetDir)).scoreable;
 }
 
 /**
@@ -493,7 +564,14 @@ export async function runAislopGate(
   // scoreable, and the scan can only return score: null. Skip before
   // spawning the (up to 30 s) subprocess when the dir has no
   // package.json AND no scoreable JS/TS files.
-  if (!(await fileExists(path.join(resolvedDir, 'package.json'))) && !(await hasScoreableJsTsFiles(resolvedDir))) {
+  const scoreableWalk = await hasScoreableJsTsFilesDetailed(resolvedDir);
+  // R2-P2-S12-L8: bound-hit is unknown, not static — run the scan and
+  // let aislop decide instead of skipping on a false "static" verdict.
+  if (
+    !(await fileExists(path.join(resolvedDir, 'package.json'))) &&
+    !scoreableWalk.scoreable &&
+    !scoreableWalk.boundHit
+  ) {
     return {
       ran: false,
       skipped: true,
@@ -536,7 +614,7 @@ export async function runAislopGate(
     });
     stdout = typeof execRes.stdout === 'string' ? execRes.stdout : '';
   } catch (err: unknown) {
-    stdout = extractExecStdout(err);
+    stdout = execErrorWasKilled(err) ? '' : extractExecStdout(err);
     if (!stdout.trim()) {
       return {
         ran: false,

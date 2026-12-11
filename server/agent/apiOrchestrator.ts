@@ -5130,7 +5130,17 @@ export async function runDeterministicCompileCheck(
   const brief = ok
     ? (message || 'Compile check passed.')
     : timedOut
-      ? 'Compile check timed out after 30s — the check did not complete, so TypeScript was not verified (not a pass).'
+      ? // R2-P2-S12-L3: a timeout that DID collect deterministic
+        // issues must name them — the generic sentence discarded the
+        // real errors already found.
+        [
+          'Compile check timed out after 30s — the check did not complete, so TypeScript was not verified (not a pass).',
+          message,
+          output ? output.slice(0, 600) : '',
+        ]
+          .filter(Boolean)
+          .join('\n')
+          .slice(0, 1000)
       : ([message, output ? output.slice(0, 600) : ''].filter(Boolean).join('\n').slice(0, 1000) || 'Compile check failed.');
   execCtx.lastCompileVerdict = { ok, brief, atMs: Date.now(), ...(timedOut ? { timedOut: true } : {}) };
   return { ok, brief, timedOut };
@@ -5216,8 +5226,11 @@ export async function verifyBuiltSite(
         // the model must not "fix" code for an infra timeout. Matches
         // the final-check convention
         // (`deterministicFailure: !finalCompile.timedOut`).
+        // R2-P2-S12-L3: a timeout WITH collected issues is a
+        // deterministic failure (like the crash arm) — only a
+        // zero-issue timeout is no-verdict.
         const noVerdict =
-          typeGate.timedOut === true ||
+          (typeGate.timedOut === true && typeGate.issues.length === 0) ||
           (typeGate.typeCheckError !== undefined && typeGate.issues.length === 0);
         return { ok: false, brief: truncateFindingsAtBullet(typeGate.brief), deterministicFailure: !noVerdict };
       }

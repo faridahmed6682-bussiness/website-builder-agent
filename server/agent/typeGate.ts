@@ -71,6 +71,8 @@ export interface TypeGateResult {
    * must not treat the failure as deterministic — there is nothing in
    * the source files to fix. */
   timedOut?: boolean;
+  /** R2-P2-S12-L4: true issue total when the list was capped. */
+  totalIssues?: number;
 }
 
 /** Issues named in the repair brief — the checker already caps each
@@ -147,9 +149,11 @@ export function typeGateResultFromCheck(result: ProjectCheckResult): TypeGateRes
   const lines = shown.map(
     (issue) => `- ${issue.file}${issue.line !== undefined ? `:${String(issue.line)}` : ''} [${issue.code}] ${issue.message}`,
   );
+  // R2-P2-S12-L4: report the true total, not the capped list length.
+  const totalIssues = result.totalIssues ?? result.issues.length;
   const extra =
-    result.issues.length > shown.length
-      ? `\n- …and ${String(result.issues.length - shown.length)} more issue(s)`
+    totalIssues > shown.length
+      ? `\n- …and ${String(totalIssues - shown.length)} more issue(s) (${String(shown.length)} of ${String(totalIssues)} shown)`
       : '';
   const crash =
     result.typeCheckError !== undefined
@@ -157,9 +161,10 @@ export function typeGateResultFromCheck(result: ProjectCheckResult): TypeGateRes
       : '';
   return {
     ok: false,
-    brief: `Type gate failed — ${String(result.issues.length)} type/import issue(s) in ${String(result.filesChecked)} file(s), caught before preview (fix these in the workspace files, then verify again):\n${lines.join('\n')}${extra}${crash}${result.timedOut ? '\n- (the check also timed out, so more issues may exist beyond these)' : ''}`,
+    brief: `Type gate failed — ${String(totalIssues)} type/import issue(s) in ${String(result.filesChecked)} file(s), caught before preview (fix these in the workspace files, then verify again):\n${lines.join('\n')}${extra}${crash}${result.timedOut ? '\n- (the check also timed out, so more issues may exist beyond these)' : ''}`,
     filesChecked: result.filesChecked,
     issues: result.issues,
+    ...(result.totalIssues !== undefined ? { totalIssues: result.totalIssues } : {}),
     ...(result.timedOut ? { timedOut: true } : {}),
     ...(result.typeCheckError !== undefined ? { typeCheckError: result.typeCheckError } : {}),
   };

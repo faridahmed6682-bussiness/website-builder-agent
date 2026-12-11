@@ -12,7 +12,7 @@ import { DatabaseSync } from "node:sqlite";
 import { deployHtmlFile } from "./websiteDeployer.ts";
 import { countExactOccurrences } from "./aiderEditFormat.ts";
 import { isProtectedWorkspaceFile, SESSION_WRITABLE_CONFIG_FILES } from "./planFile.ts";
-import { checkProjectImportsAndTypes, invalidateProjectCheckCache, hasTypeScriptCodeFiles, readMergedTsConfigJson, contentHashIfSmall } from "./projectTypeCheck.ts";
+import { checkProjectImportsAndTypes, invalidateProjectCheckCache, hasTypeScriptCodeFiles, readMergedTsConfigJson, contentHashIfSmall, FINGERPRINT_CONTENT_HASH_MAX_BYTES, FINGERPRINT_TOTAL_HASH_MAX_BYTES } from "./projectTypeCheck.ts";
 import { ensureScaffoldForInstall, verifyInstalledPackages, readDeclaredPackageNames } from "./ensureScaffold.ts";
 import { isRealNpmProject } from "./npmProjectSignal.ts";
 import { canonicalizeToolArgs } from "./agentLoop.ts";
@@ -2236,8 +2236,16 @@ export async function ownedSessionProjectDir(execCtx?: ToolExecutionContext): Pr
  * .git/dist skipped; capped at `cap` entries). Exported for tests. */
 export async function listFilesWithExtension(dir: string, exts: string[], cap = 200): Promise<string[]> {
   const out: string[] = [];
+  // R2-P2-S12-L1: symlinked dirs/files were invisible (Dirent
+  // isDirectory/isFile are false for links), so tsc inputs under a
+  // symlinked dir never entered the fingerprint or root list. Follow
+  // links once per real dir (cycle guard).
+  const visitedRealDirs = new Set<string>();
   const walk = async (d: string): Promise<void> => {
     if (out.length >= cap) return;
+    const realDir = await fs.realpath(d).catch(() => null);
+    if (realDir === null || visitedRealDirs.has(realDir)) return;
+    visitedRealDirs.add(realDir);
     let entries: import('fs').Dirent[];
     try {
       entries = await fs.readdir(d, { withFileTypes: true });
@@ -2247,10 +2255,18 @@ export async function listFilesWithExtension(dir: string, exts: string[], cap = 
     for (const e of entries) {
       if (out.length >= cap) return;
       const abs = path.join(d, e.name);
-      if (e.isDirectory()) {
+      let isDir = e.isDirectory();
+      let isFile = e.isFile();
+      if (e.isSymbolicLink()) {
+        const st = await fs.stat(abs).catch(() => null);
+        if (!st) continue;
+        isDir = st.isDirectory();
+        isFile = st.isFile();
+      }
+      if (isDir) {
         if (e.name === 'node_modules' || e.name === '.git' || e.name === 'dist') continue;
         await walk(abs);
-      } else if (e.isFile() && exts.some((x) => e.name.endsWith(x))) {
+      } else if (isFile && exts.some((x) => e.name.endsWith(x))) {
         out.push(abs);
       }
     }
@@ -2697,7 +2713,7 @@ export async function resolveBaselineProjectDir(sessionId: string | undefined, r
  * (node_modules/.git/dist excluded, via listFilesWithExtension). A
  * missing or unreadable dir has no TypeScript, so it returns false. */
 export async function projectHasTypeScript(projectDir: string): Promise<boolean> {
-  const found = await listFilesWithExtension(projectDir, ['.ts', '.tsx'], 1);
+  const found = await listFilesWithExtension(projectDir, ['.ts', '.tsx', '.mts', '.cts'], 1);
   return found.length > 0;
 }
 
@@ -3258,7 +3274,7 @@ export async function runLazyCodex(task: string, targetFiles: string[] = [], max
     // wrong tree.
     const tsRelevant = targetFiles.length > 0
       ? targetFiles.some((f) => /\.(?:ts|tsx|mts|cts)$/i.test(f))
-      : (await listFilesWithExtension(projectDir, ['.ts', '.tsx'])).length > 0;
+      : (await listFilesWithExtension(projectDir, ['.ts', '.tsx', '.mts', '.cts'], 1)).length > 0;
     if (!tsRelevant) {
       status = 'skipped';
       tscResult = { clean: false, output: 'Baseline type-check skipped — the task involves no TypeScript files.' };
@@ -6174,14 +6190,51 @@ function setTscRunCache(key: string, entry: TscRunCacheEntry): void {
  * bases), so any input tsc consumes invalidates the cache. Exported
  * for tests.
  */
-export async function tscRunFingerprint(projectDir: string): Promise<string> {
+export async function tscRunFingerprint(
+  projectDir: string,
+  opts?: { deadlineMs?: number },
+): Promise<string> {
   const parts: string[] = [];
-  const files = await listFilesWithExtension(projectDir, ['.ts', '.tsx'], Number.POSITIVE_INFINITY);
+  // R2-P2-S12-M3: deadline + total hash budget + periodic yield — the
+  // old uncapped synchronous hash pass ran on EVERY compile/lint call
+  // (cache hit or not) and could stall the event loop past budget.
+  // Past the deadline the fingerprint carries a unique token so no
+  // stale verdict can replay and the stored verdict never re-hits.
+  const deadlineMs = opts?.deadlineMs ?? Date.now() + 30_000;
+  let hashedBytes = 0;
+  let hashCapped = false;
+  const hashWithBudget = async (abs: string): Promise<string | null> => {
+    try {
+      const st = await fs.stat(abs);
+      if (!st.isFile() || st.size > FINGERPRINT_CONTENT_HASH_MAX_BYTES) return null;
+      if (hashedBytes + st.size > FINGERPRINT_TOTAL_HASH_MAX_BYTES) {
+        hashCapped = true;
+        return null;
+      }
+      hashedBytes += st.size;
+    } catch {
+      return null;
+    }
+    return contentHashIfSmall(abs);
+  };
+  // R2-P2-S12-L1: fingerprint what tsc actually consumes — JS/JSX an
+  // allowJs program reads, JSON modules (resolveJsonModule), and
+  // .mts/.cts/.d.ts files were all invisible before.
+  const files = await listFilesWithExtension(
+    projectDir,
+    ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.json'],
+    Number.POSITIVE_INFINITY,
+  );
+  let visitedFiles = 0;
   for (const f of [...files, path.join(projectDir, 'tsconfig.json')]) {
+    if (++visitedFiles % 64 === 0) {
+      if (Date.now() > deadlineMs) return `deadline-exceeded:${String(Date.now())}`;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
     // R2-P1-S12-L1: content-hash small files (see projectTypeCheck.ts
     // contentHashIfSmall) so a same-size, same-millisecond rewrite
     // still invalidates; large files keep mtime/size.
-    const hash = contentHashIfSmall(f);
+    const hash = await hashWithBudget(f);
     if (hash !== null) {
       parts.push(`${f}:sha256:${hash}`);
       continue;
@@ -6199,7 +6252,7 @@ export async function tscRunFingerprint(projectDir: string): Promise<string> {
   const { extraTsConfigFiles } = readMergedTsConfigJson(projectDir);
   for (const rel of extraTsConfigFiles) {
     const abs = path.join(projectDir, rel);
-    const hash = contentHashIfSmall(abs);
+    const hash = await hashWithBudget(abs);
     if (hash !== null) {
       parts.push(`tsconfig-ref:${rel}:sha256:${hash}`);
       continue;
@@ -6221,6 +6274,13 @@ export async function tscRunFingerprint(projectDir: string): Promise<string> {
   // invalidates), plus every tsconfig reached via `extends`.
   for (const depFile of ['package.json', 'package-lock.json', path.join('node_modules', '.package-lock.json')]) {
     const abs = path.join(projectDir, depFile);
+    // R2-P2-S12-L1: content-hash package.json/lockfiles when small —
+    // a same-size/same-ms `type`/`types` edit was invisible.
+    const depHash = await hashWithBudget(abs);
+    if (depHash !== null) {
+      parts.push(`${depFile}:sha256:${depHash}`);
+      continue;
+    }
     try {
       const st = await fs.stat(abs);
       parts.push(`${depFile}:${String(st.mtimeMs)}:${String(st.size)}`);
@@ -6269,13 +6329,21 @@ export async function tscRunFingerprint(projectDir: string): Promise<string> {
       } catch { /* fall through */ }
       return '?';
     };
+    // R2-P2-S12-L1: symlinked (pnpm-style) package entries count too.
+    const isDirEntry = async (e: import('fs').Dirent, abs: string): Promise<boolean> => {
+      if (e.isDirectory()) return true;
+      if (!e.isSymbolicLink()) return false;
+      const st = await fs.stat(abs).catch(() => null);
+      return st?.isDirectory() === true;
+    };
     for (const entry of entries) {
-      if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+      if (entry.name.startsWith('.')) continue;
+      if (!(await isDirEntry(entry, path.join(nmDir, entry.name)))) continue;
       if (entry.name.startsWith('@')) {
         try {
           const scoped = await fs.readdir(path.join(nmDir, entry.name), { withFileTypes: true });
           for (const sub of scoped) {
-            if (!sub.isDirectory()) continue;
+            if (!(await isDirEntry(sub, path.join(nmDir, entry.name, sub.name)))) continue;
             installed.push(`${entry.name}/${sub.name}@${await readVersion(path.join(nmDir, entry.name, sub.name))}`);
           }
         } catch { /* unreadable scope — skip it */ }
@@ -6299,7 +6367,7 @@ export async function tscRunFingerprint(projectDir: string): Promise<string> {
     } catch { break; }
     if (!extendsTarget) break;
     const targetAbs = path.resolve(path.dirname(tsconfigPath), extendsTarget);
-    const extendsHash = contentHashIfSmall(targetAbs);
+    const extendsHash = await hashWithBudget(targetAbs);
     if (extendsHash !== null) {
       parts.push(`tsconfig-extends:${targetAbs}:sha256:${extendsHash}`);
     } else {
@@ -6313,6 +6381,8 @@ export async function tscRunFingerprint(projectDir: string): Promise<string> {
     }
     tsconfigPath = targetAbs;
   }
+  if (hashCapped) parts.push('hashcap:1');
+  if (Date.now() > deadlineMs) return `deadline-exceeded:${String(Date.now())}`;
   return parts.join('|');
 }
 
@@ -6353,7 +6423,7 @@ export async function missingReactScaffold(projectDir: string): Promise<string[]
   if (!(await isRealNpmProject(projectDir))) return null;
   let tsFiles: string[] = [];
   try {
-    tsFiles = await listFilesWithExtension(projectDir, ['.ts', '.tsx']);
+    tsFiles = await listFilesWithExtension(projectDir, ['.ts', '.tsx', '.mts', '.cts'], Number.POSITIVE_INFINITY);
   } catch {
     /* fall through — no listable TS files means no gate */
   }
@@ -6633,7 +6703,11 @@ export async function runCompileAppletCheck(
   if ('error' in owned) return { success: false, message: owned.error };
   const projectDir = owned.dir;
   let tsFiles: string[] = [];
-  try { tsFiles = await listFilesWithExtension(projectDir, ['.ts', '.tsx']); } catch { /* fall through */ }
+  // R2-P2-S12-M4: uncapped + .mts/.cts — the 200 cap meant files past
+  // #200 were never passed to tsc in the no-tsconfig branch yet the
+  // branch reported success, and .mts/.cts-only projects reported
+  // "nothing to compile" as success.
+  try { tsFiles = await listFilesWithExtension(projectDir, ['.ts', '.tsx', '.mts', '.cts'], Number.POSITIVE_INFINITY); } catch { /* fall through */ }
   if (tsFiles.length === 0) {
     clearCompileFailureTracking(projectDir);
     if (execCtx?.sessionId) recordCompileVerdict(execCtx.sessionId, { ok: true, typeErrors: false, atMs: Date.now() });
@@ -6650,6 +6724,9 @@ export async function runCompileAppletCheck(
   // in-process check is the second layer if the entry gate is ever
   // bypassed.)
   if (await missingReactScaffold(projectDir)) {
+    // R2-P2-S12-L3: record a verdict on EVERY compile outcome — an
+    // earlier ok:true must not survive a failed compile.
+    if (execCtx?.sessionId) recordCompileVerdict(execCtx.sessionId, { ok: false, typeErrors: false, atMs: Date.now() });
     return { success: false, message: reactScaffoldGateMessage('compile'), output: '' };
   }
   const hasLocalNodeModules = await fs.stat(path.join(projectDir, 'node_modules')).then((s) => s.isDirectory()).catch(() => false);
@@ -6671,6 +6748,7 @@ export async function runCompileAppletCheck(
     // once package.json exists and declares the deps).
     const hasPkgJson = await fs.stat(path.join(projectDir, 'package.json')).then((s) => s.isFile()).catch(() => false);
     if (!hasPkgJson && (await sessionHasReactSignal(tsFiles)) && (await isRealNpmProject(projectDir))) {
+      if (execCtx?.sessionId) recordCompileVerdict(execCtx.sessionId, { ok: false, typeErrors: false, atMs: Date.now() });
       return { success: false, message: NO_PACKAGE_JSON_COMPILE_MESSAGE, output: '' };
     }
     // M9: checkProjectImportsAndTypes caches per project dir +
@@ -6681,6 +6759,14 @@ export async function runCompileAppletCheck(
     // verification — say so instead of claiming TypeScript passed.
     if (checkRes.typeCheckError) {
       const output = checkRes.issues.map((i) => `${i.file}${i.line ? `:${String(i.line)}` : ''} [${i.code}] ${i.message}`).join('\n');
+      // R2-P2-S12-L3: record the failed verdict (was missing here).
+      if (execCtx?.sessionId) {
+        recordCompileVerdict(execCtx.sessionId, {
+          ok: false,
+          typeErrors: checkRes.issues.some((i) => /^TS\d+/.test(i.code) || i.category === 'type-error'),
+          atMs: Date.now(),
+        });
+      }
       return {
         success: false,
         message: `Build check did not complete — the TypeScript check failed to run (${checkRes.typeCheckError}). TypeScript was not verified.`,
@@ -6711,7 +6797,7 @@ export async function runCompileAppletCheck(
       const repeatNote = repeated ? REPEATED_COMPILE_FAILURE_NOTE : '';
       return {
         success: false,
-        message: `Build failed with TypeScript/import errors: ${shown}${checkRes.issues.length > 5 ? ` (+${String(checkRes.issues.length - 5)} more — see output)` : ''}.${installHint}${repeatNote}`,
+        message: `Build failed with TypeScript/import errors: ${shown}${(checkRes.totalIssues ?? checkRes.issues.length) > 5 ? ` (+${String((checkRes.totalIssues ?? checkRes.issues.length) - 5)} more — see output)` : ''}.${installHint}${repeatNote}`,
         output,
         ...(repeated ? { repeatedFailure: true } : {}),
       };
@@ -6774,6 +6860,7 @@ export async function runCompileAppletCheck(
     // retry re-runs the check. Detection via execTimedOut, which
     // covers the killed/ETIMEDOUT shapes (VER-L3(b)).
     if (execTimedOut(compErr)) {
+      if (execCtx?.sessionId) recordCompileVerdict(execCtx.sessionId, { ok: false, typeErrors: false, atMs: Date.now() });
       return {
         success: false,
         message: 'tsc timed out after 30s',
@@ -8127,7 +8214,8 @@ export async function executeServerTool(
         if ('error' in ownedLint) return { success: false, message: ownedLint.error };
         const lintDir = ownedLint.dir;
         let tsFiles: string[] = [];
-        try { tsFiles = await listFilesWithExtension(lintDir, ['.ts', '.tsx']); } catch { /* fall through */ }
+        // R2-P2-S12-M4: uncapped + .mts/.cts (see compile_applet).
+        try { tsFiles = await listFilesWithExtension(lintDir, ['.ts', '.tsx', '.mts', '.cts'], Number.POSITIVE_INFINITY); } catch { /* fall through */ }
         if (tsFiles.length === 0) return { success: true, message: 'No TypeScript files in this session project — nothing to lint.', output: '' };
         const hasLocalNodeModules = await fs.stat(path.join(lintDir, 'node_modules')).then((s) => s.isDirectory()).catch(() => false);
         if (!hasLocalNodeModules) {
@@ -8174,7 +8262,7 @@ export async function executeServerTool(
               : '';
             return {
               success: false,
-              message: `Lint/type errors detected: ${shown}${checkRes.issues.length > 5 ? ` (+${String(checkRes.issues.length - 5)} more — see output)` : ''}.${installHint}`,
+              message: `Lint/type errors detected: ${shown}${(checkRes.totalIssues ?? checkRes.issues.length) > 5 ? ` (+${String((checkRes.totalIssues ?? checkRes.issues.length) - 5)} more — see output)` : ''}.${installHint}`,
               output,
             };
           }
