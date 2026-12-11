@@ -38,6 +38,15 @@ import {
 /** Cap on tool-result text handed back to the model (context guard). */
 export const MCP_MAX_TOOL_TEXT_CHARS = 12_000;
 
+/** R2-P3-S21-L6: bounds on one listed tool. A bloated upstream
+ * listing (caret-range minor release) must not poison every turn's
+ * declarations: descriptions are truncated, an oversized/deep
+ * inputSchema skips the tool, an oversized outputSchema is dropped. */
+export const MCP_MAX_TOOL_DESCRIPTION_CHARS = 2_000;
+export const MCP_MAX_TOOL_SCHEMA_CHARS = 12_000;
+export const MCP_MAX_TOOL_NAME_CHARS = 128;
+const MCP_MAX_TOOL_SCHEMA_DEPTH = 32;
+
 export interface McpCallResult {
   ok: boolean;
   /** Joined text content (truncated) on success. */
@@ -100,8 +109,16 @@ interface ServerRuntime {
   transport: Transport | null;
   startPromise: Promise<boolean> | null;
   closing: boolean;
-  /** Last list/call/start use (ms epoch) — idle eviction (low b). */
+  /** Last real use (ms epoch) — idle eviction (low b). Stamped on
+   * start and on tool calls / fresh listings only: a cached-list hit
+   * must NOT refresh it (R2-P3-S21-M1), or listing every turn keeps
+   * every child alive forever and the idle TTL never fires. */
   lastUsedMs: number;
+  /** R2-P3-S21-L5: calls/fresh listings currently in flight on this
+   * runtime. Busy runtimes are never cap/idle victims — closing one
+   * mid-call fails work that may still complete server-side and
+   * invites a duplicate retry of a write. */
+  inFlight: number;
 }
 
 function runtimeKey(uid: string, serverId: string, pairingId?: string | null): string {
@@ -216,6 +233,7 @@ export class McpClientManager {
         startPromise: null,
         closing: false,
         lastUsedMs: this.nowFn(),
+        inFlight: 0,
       };
       this.runtimes.set(key, rt);
     }
@@ -237,6 +255,8 @@ export class McpClientManager {
     const toClose: ServerRuntime[] = [];
     for (const [key, rt] of [...this.runtimes.entries()]) {
       if (rt.status === 'starting' || rt.startPromise) continue;
+      // R2-P3-S21-L5: never evict a runtime with work in flight.
+      if (rt.inFlight > 0) continue;
       if (now - rt.lastUsedMs < MCP_IDLE_TTL_MS) continue;
       this.runtimes.delete(key);
       toClose.push(rt);
@@ -249,19 +269,61 @@ export class McpClientManager {
 
   /** R2-P2-S21-M2: bound live children across all users. Beyond the
    * cap, close least-recently-used ready runtimes (never the one
-   * that just started, never one mid-start). */
+   * that just started, never one mid-start, never one with work in
+   * flight — R2-P3-S21-L5; if every candidate is busy the cap is
+   * exceeded temporarily rather than closing live work). This is
+   * now only the backstop: the cap is reserved BEFORE spawning
+   * (reserveStartSlot, R2-P3-S21-M1), so parallel first turns can
+   * no longer all spawn before enforcement runs. */
   private async enforceRuntimeCap(except: ServerRuntime): Promise<void> {
     for (;;) {
       const live = [...this.runtimes.entries()].filter(([, r]) => r.client || r.startPromise);
       if (live.length <= this.maxLiveRuntimes) return;
       const victim = live
-        .filter(([, r]) => r !== except && !r.startPromise && r.status !== 'starting')
+        .filter(([, r]) => r !== except && !r.startPromise && r.status !== 'starting' && r.inFlight === 0)
         .sort((a, b) => a[1].lastUsedMs - b[1].lastUsedMs)[0];
       if (!victim) return;
       this.runtimes.delete(victim[0]);
       await this.closeRuntime(victim[1]).catch(() => undefined);
       victim[1].status = 'down';
     }
+  }
+
+  /** R2-P3-S21-M1: reserve a live-runtime slot BEFORE spawning,
+   * counting starting runtimes against the budget. Synchronous —
+   * the caller marks itself 'starting' in the same tick, so N
+   * parallel first turns cannot all pass the check (the old
+   * post-start enforcement excluded every mid-start victim and
+   * peak children were unbounded). When the budget is full, LRU
+   * idle ready runtimes (never busy — L5) are selected as victims,
+   * removed from the map here and closed by the caller BEFORE it
+   * spawns; when no victim can free a slot the start is refused
+   * (null) instead of spawning past the cap. Returns the victims
+   * to close (possibly empty). */
+  private reserveStartSlot(rt: ServerRuntime): ServerRuntime[] | null {
+    const live = [...this.runtimes.entries()]
+      .filter(([, r]) => r !== rt && (r.client || r.startPromise));
+    if (live.length < this.maxLiveRuntimes) return [];
+    const victims: ServerRuntime[] = [];
+    const candidates = live
+      .filter(([, r]) => !r.startPromise && r.status !== 'starting' && r.inFlight === 0)
+      .sort((a, b) => a[1].lastUsedMs - b[1].lastUsedMs);
+    let count = live.length;
+    for (const [key, victim] of candidates) {
+      if (count < this.maxLiveRuntimes) break;
+      this.runtimes.delete(key);
+      victims.push(victim);
+      count -= 1;
+    }
+    if (count >= this.maxLiveRuntimes) {
+      // No slot could be freed — put the victims back untouched and
+      // refuse this start rather than spawning past the cap.
+      for (const victim of victims) {
+        this.runtimes.set(runtimeKey(victim.uid, victim.def.id, victim.pairingId), victim);
+      }
+      return null;
+    }
+    return victims;
   }
 
   private markFailed(rt: ServerRuntime, message: string): void {
@@ -295,15 +357,35 @@ export class McpClientManager {
     if (!cleanUid) return false;
     await this.evictIdleRuntimes();
     const rt = this.runtimeFor(def, cleanUid, pairingId);
-    rt.lastUsedMs = this.nowFn();
+    // R2-P3-S21-M1: no lastUsedMs stamp here — reusing a ready
+    // runtime for a cached listing is not "use" that should defer
+    // idle eviction. Stamps happen on start success and on calls.
     if (rt.status === 'ready' && rt.client) return true;
     if (rt.status === 'starting' && rt.startPromise) return rt.startPromise;
     if (rt.status === 'failed' && this.nowFn() < rt.retryAfterMs) return false;
+    // R2-P3-S21-M1: reserve the cap slot synchronously, in the same
+    // tick that marks this runtime 'starting' below — parallel
+    // starts count each other and cannot overshoot the cap.
+    const capVictims = this.reserveStartSlot(rt);
+    if (capVictims === null) {
+      rt.status = 'down';
+      rt.lastError = `MCP server ${def.id} was not started: the live-runtime cap (${this.maxLiveRuntimes}) is full of busy servers. Try again shortly.`;
+      return false;
+    }
     const startTimeout = def.startTimeoutMs ?? MCP_DEFAULT_START_TIMEOUT_MS;
     const token: StartToken = { abandoned: false };
     rt.status = 'starting';
     rt.startPromise = (async (): Promise<boolean> => {
       try {
+        // Close cap victims BEFORE spawning, so peak children never
+        // exceed the cap even while a victim is shutting down. A
+        // victim close is time-bounded — a hung close must not hang
+        // this start (the victim is already out of the map).
+        for (const victim of capVictims) {
+          await withTimeout(this.closeRuntime(victim), 5_000, `MCP server ${victim.def.id} cap close`)
+            .catch(() => undefined);
+          victim.status = 'down';
+        }
         const ok = await withTimeout(
           this.startInner(rt, def, cleanUid, pairingId, token),
           startTimeout + 5_000,
@@ -315,6 +397,11 @@ export class McpClientManager {
           rt.lastUsedMs = this.nowFn();
           if (rt.closePending) return await this.retireClosePending(rt);
           await this.enforceRuntimeCap(rt);
+          // R2-P3-S21-L1: a close() arriving DURING cap enforcement
+          // only sets closePending (startPromise is still non-null)
+          // — re-check after that last await or the close is dropped
+          // and the runtime serves pre-close config indefinitely.
+          if (rt.closePending) return await this.retireClosePending(rt);
           return true;
         }
         if (rt.closePending) return await this.retireClosePending(rt);
@@ -471,10 +558,12 @@ export class McpClientManager {
     if (!cleanUid) return [];
     await this.evictIdleRuntimes();
     const rt = this.runtimeFor(def, cleanUid, pairingId);
-    rt.lastUsedMs = this.nowFn();
+    // R2-P3-S21-M1: a cached-list hit does not refresh lastUsedMs —
+    // listing every turn must not keep the child alive forever.
     if (rt.tools) return rt.tools;
     const started = await this.ensureStarted(def, cleanUid, pairingId);
     if (!started || !rt.client) return [];
+    rt.inFlight += 1;
     try {
       const res = await withTimeout(
         rt.client.listTools(undefined, { timeout: def.callTimeoutMs ?? MCP_DEFAULT_CALL_TIMEOUT_MS }),
@@ -491,9 +580,16 @@ export class McpClientManager {
       rt.lastUsedMs = this.nowFn();
       return tools;
     } catch (err) {
-      await this.closeRuntime(rt).catch(() => undefined);
-      this.markFailed(rt, `MCP server ${def.id} failed to list tools: ${err instanceof Error ? err.message : 'unknown error'}`);
+      // Only fail the runtime if it is still the mapped one — an
+      // explicit close during the listing already retired it, and
+      // markFailed on the orphan would resurrect stale state (L5).
+      if (this.runtimes.get(runtimeKey(rt.uid, rt.def.id, rt.pairingId)) === rt) {
+        await this.closeRuntime(rt).catch(() => undefined);
+        this.markFailed(rt, `MCP server ${def.id} failed to list tools: ${err instanceof Error ? err.message : 'unknown error'}`);
+      }
       return [];
+    } finally {
+      rt.inFlight -= 1;
     }
   }
 
@@ -515,6 +611,7 @@ export class McpClientManager {
       return { ok: false, error: rt.lastError ?? `MCP server ${def.id} is unavailable.` };
     }
     rt.lastUsedMs = this.nowFn();
+    rt.inFlight += 1;
     try {
       const res = await withTimeout(
         rt.client.callTool(
@@ -538,10 +635,16 @@ export class McpClientManager {
       // down (fail fast until retry-after) instead of leaving it
       // 'ready' so every later call pays another full timeout. A
       // tool-level isError above is NOT a server failure and does not
-      // mark it down.
-      await this.closeRuntime(rt).catch(() => undefined);
-      this.markFailed(rt, `MCP server ${def.id} failed during call to ${toolName}: ${err instanceof Error ? err.message : 'unknown error'}`);
+      // mark it down. Only when this runtime is still the mapped
+      // one — an explicit close mid-call already retired it (L5).
+      if (this.runtimes.get(runtimeKey(rt.uid, rt.def.id, rt.pairingId)) === rt) {
+        await this.closeRuntime(rt).catch(() => undefined);
+        this.markFailed(rt, `MCP server ${def.id} failed during call to ${toolName}: ${err instanceof Error ? err.message : 'unknown error'}`);
+      }
       return { ok: false, error: `MCP tool ${def.id}/${toolName} failed: ${err instanceof Error ? err.message : 'unknown error'}` };
+    } finally {
+      rt.inFlight -= 1;
+      rt.lastUsedMs = this.nowFn();
     }
   }
 
@@ -566,6 +669,28 @@ export class McpClientManager {
     }
   }
 
+  /** R2-P3-S21-M2: close every runtime spawned for one pairing
+   * (optionally one server), whatever uid it was spawned under.
+   * The GitHub credential is pairing-scoped, so its lifecycle
+   * routes (connect / disconnect / unpair / revoke) retire the warm
+   * runtime by pairing — a ready runtime is otherwise reused
+   * without re-resolving credentials and the old token (a PAT stays
+   * valid at GitHub after disconnect) would keep serving under
+   * active use. Mid-start runtimes get closePending, same as
+   * close(). A null pairing closes nothing. */
+  async closeByPairing(pairingId: string | null | undefined, serverId?: string): Promise<void> {
+    const clean = (pairingId || '').trim();
+    if (!clean) return;
+    for (const [key, rt] of [...this.runtimes.entries()]) {
+      if (rt.pairingId !== clean) continue;
+      if (serverId && rt.def.id !== serverId) continue;
+      if (rt.status === 'starting' || rt.startPromise) { rt.closePending = true; continue; }
+      this.runtimes.delete(key);
+      await this.closeRuntime(rt).catch(() => undefined);
+      rt.status = 'down';
+    }
+  }
+
   async closeAll(): Promise<void> {
     for (const [key, rt] of [...this.runtimes.entries()]) {
       if (rt.status === 'starting' || rt.startPromise) { rt.closePending = true; continue; }
@@ -576,14 +701,37 @@ export class McpClientManager {
   }
 }
 
+/** R2-P3-S21-L6: serialized-size + depth bound for one schema.
+ * Iterative walk (a deeply nested schema must not blow the stack
+ * while being measured); unserializable/circular reads as oversized. */
+function schemaWithinBounds(schema: Record<string, unknown>): boolean {
+  let json: string;
+  try { json = JSON.stringify(schema); } catch { return false; }
+  if (json.length > MCP_MAX_TOOL_SCHEMA_CHARS) return false;
+  const stack: Array<{ value: unknown; depth: number }> = [{ value: schema, depth: 0 }];
+  while (stack.length > 0) {
+    const { value, depth } = stack.pop() as { value: unknown; depth: number };
+    if (depth > MCP_MAX_TOOL_SCHEMA_DEPTH) return false;
+    if (value && typeof value === 'object') {
+      for (const child of Object.values(value as Record<string, unknown>)) {
+        stack.push({ value: child, depth: depth + 1 });
+      }
+    }
+  }
+  return true;
+}
+
 /** Validate one listed tool: name must be a non-empty string and
  * inputSchema must be a JSON-schema object (type 'object'); a missing
  * inputSchema defaults to an empty object schema. Returns null for a
- * malformed tool (skip it, never crash). */
+ * malformed tool (skip it, never crash). R2-P3-S21-L6 size bounds:
+ * name capped, description truncated, oversized/deep inputSchema
+ * skips the tool, oversized outputSchema is dropped (the tool stays
+ * callable; its response schema is advisory). */
 export function validateListedTool(tool: unknown): McpListedTool | null {
   if (!tool || typeof tool !== 'object') return null;
   const t = tool as Record<string, unknown>;
-  if (typeof t.name !== 'string' || !t.name) return null;
+  if (typeof t.name !== 'string' || !t.name || t.name.length > MCP_MAX_TOOL_NAME_CHARS) return null;
   const rawSchema = t.inputSchema;
   let inputSchema: Record<string, unknown>;
   if (rawSchema === undefined) {
@@ -594,13 +742,20 @@ export function validateListedTool(tool: unknown): McpListedTool | null {
     inputSchema = rawSchema as Record<string, unknown>;
     if (inputSchema.type !== undefined && inputSchema.type !== 'object') return null;
     if (inputSchema.properties !== undefined && (typeof inputSchema.properties !== 'object' || Array.isArray(inputSchema.properties))) return null;
+    if (!schemaWithinBounds(inputSchema)) return null;
   }
+  const description = typeof t.description === 'string'
+    ? (t.description.length > MCP_MAX_TOOL_DESCRIPTION_CHARS
+      ? `${t.description.slice(0, MCP_MAX_TOOL_DESCRIPTION_CHARS - 1)}…`
+      : t.description)
+    : undefined;
   const out: McpListedTool = {
     name: t.name,
-    ...(typeof t.description === 'string' ? { description: t.description } : {}),
+    ...(description !== undefined ? { description } : {}),
     inputSchema,
   };
-  if (t.outputSchema && typeof t.outputSchema === 'object' && !Array.isArray(t.outputSchema)) {
+  if (t.outputSchema && typeof t.outputSchema === 'object' && !Array.isArray(t.outputSchema)
+    && schemaWithinBounds(t.outputSchema as Record<string, unknown>)) {
     out.outputSchema = t.outputSchema as Record<string, unknown>;
   }
   return out;

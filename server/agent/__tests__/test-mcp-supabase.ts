@@ -67,8 +67,20 @@ class FakeCollectionRef {
 
 class FakeFirestore {
   readonly store = new Map<string, AnyRecord>();
+  private txChain: Promise<unknown> = Promise.resolve();
   collection(name: string): FakeCollectionRef {
     return new FakeCollectionRef(this.store, name);
+  }
+  // R2-P3-S21-L7: writeMcpConfigDoc runs read-merge-write in a
+  // transaction; the fake serializes transactions like Firestore
+  // contention retry would, so concurrent saves cannot interleave.
+  runTransaction<T>(fn: (tx: { get: (ref: FakeDocRef) => Promise<FakeSnapshot>; set: (ref: FakeDocRef, data: AnyRecord) => void }) => Promise<T>): Promise<T> {
+    const run = this.txChain.then(() => fn({
+      get: (ref) => ref.get(),
+      set: (ref, data) => { void ref.set(data); },
+    }));
+    this.txChain = run.catch(() => undefined);
+    return run;
   }
 }
 
@@ -518,12 +530,13 @@ async function main(): Promise<void> {
       }
     });
 
-    await check('per-user config: ownerUid mismatch reads as not-found', async () => {
+    await check('per-user config: ownerUid mismatch fails closed (R2-P3-L3)', async () => {
       // No doc under the other uid at all.
       assert.equal(await readSupabaseMcpConfig(OTHER_UID), null);
       assert.equal(await resolveSupabaseConfigForTurn(OTHER_UID), null);
       // A doc planted under the other uid but stamped with this uid's
-      // ownerUid is tampered — it must read as not-found, never served.
+      // ownerUid is tampered — it must fail CLOSED (disabled
+      // sentinel, no env fall-through), never served.
       fakeDb.store.set(`nexus_users/${OTHER_UID}/mcp/supabase`, {
         ownerUid: UID,
         serverId: 'supabase',
@@ -531,7 +544,10 @@ async function main(): Promise<void> {
         enabled: true,
         updatedAtMs: Date.now(),
       });
-      assert.equal(await readSupabaseMcpConfig(OTHER_UID), null);
+      const tampered = await readSupabaseMcpConfig(OTHER_UID);
+      assert.equal(tampered?.configError, true);
+      assert.equal(tampered?.enabled, false);
+      assert.equal(tampered?.accessToken, undefined);
       fakeDb.store.delete(`nexus_users/${OTHER_UID}/mcp/supabase`);
       // The owner's own read still works after the probe.
       assert.equal((await readSupabaseMcpConfig(UID))?.accessToken, DUMMY_TOKEN);

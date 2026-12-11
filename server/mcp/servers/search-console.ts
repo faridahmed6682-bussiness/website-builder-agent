@@ -128,7 +128,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
-  readMcpConfigDoc,
+  readMcpConfigDocStrict,
   readMcpCredentialsForSpawnChecked,
   writeMcpConfigDoc,
 } from '../configRoutes.ts';
@@ -366,6 +366,10 @@ export interface SearchConsoleMcpConfig {
    * spawn/resolve fails closed (no env fall-through, no dropped
    * scope field widening access) until re-entered. */
   credentialsUndecryptable?: boolean;
+  /** R2-P3-S21-L3: the stored doc is malformed/unreadable —
+   * resolve fails closed (disabled, read-only, no env credentials
+   * or env write flags) instead of reading the doc as absent. */
+  configError?: boolean;
   source: 'user-config' | 'env' | 'none';
 }
 
@@ -388,10 +392,19 @@ export async function readSearchConsoleMcpConfig(
 ): Promise<SearchConsoleMcpConfig | null> {
   const clean = cleanUid(uid);
   if (!clean) return null;
-  const doc = await readMcpConfigDoc(clean, SEARCH_CONSOLE_MCP_ID).catch(() => null);
+  // R2-P3-S21-L3: strict read — a malformed/unreadable doc is a
+  // fail-closed sentinel (disabled, no env fall-through), never
+  // "absent" (which resolved env credentials + env write flags).
+  let doc;
+  try {
+    doc = await readMcpConfigDocStrict(clean, SEARCH_CONSOLE_MCP_ID);
+  } catch {
+    return { enabled: false, configError: true, source: 'none' };
+  }
   if (!doc) return null;
   const checked = await readMcpCredentialsForSpawnChecked(clean, SEARCH_CONSOLE_MCP_ID)
-    .catch(() => ({ credentials: null, undecryptableFields: [] as string[] }));
+    .catch(() => ({ credentials: null, undecryptableFields: [] as string[], configError: true }));
+  if (checked.configError) return { enabled: false, configError: true, source: 'none' };
   const creds = checked.credentials;
   // L1 (audit slice 21): readMcpCredentialsForSpawn merges env over
   // the doc, so a partial stored trio used to arrive here already
@@ -551,6 +564,9 @@ export function searchConsoleMcpState(config: SearchConsoleMcpConfig | null): Se
       reason:
         'Search Console MCP is not configured: no per-user Search Console OAuth credentials and no GSC_CLIENT_ID / GSC_CLIENT_SECRET / GSC_REFRESH_TOKEN env vars. Add the OAuth trio (Keys tab) or set the env vars on Render.',
     };
+  }
+  if (config.configError) {
+    return { status: 'not-configured', reason: 'Stored Search Console MCP config is malformed — re-save it in Keys → MCP Servers. The server stays off (no env fall-through) until then.' };
   }
   // Partial trio is checked BEFORE enabled: the env path reports a
   // partial trio as enabled:false, and 'disabled' would be the wrong

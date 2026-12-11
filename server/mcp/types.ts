@@ -127,9 +127,18 @@ export const MCP_IDLE_TTL_MS = 600_000;
 /** Hard cap on simultaneously live (starting/ready) child runtimes
  * across ALL users (R2-P2-S21-M2): without it, N signed-in users x
  * the read-only servers accumulate Node children on a 512MB host
- * until the idle TTL. Beyond the cap the least-recently-used ready
- * runtime is closed (it re-spawns on next use). */
+ * until the idle TTL. Reserved BEFORE spawning, counting starting
+ * runtimes (R2-P3-S21-M1): beyond the cap the least-recently-used
+ * idle ready runtime is closed to free a slot (it re-spawns on
+ * next use), and a start that cannot free a slot is refused. */
 export const MCP_MAX_LIVE_RUNTIMES = 12;
+
+/** R2-P3-S21-M1: most MCP declarations shipped in one turn. Relevance
+ * gating (tools.ts) normally keeps a turn to one or two servers;
+ * this bounds the explicit/all-servers case (~189 declarations)
+ * so MCP can never crowd out the core tools' context. Explicitly
+ * named servers are kept first. */
+export const MCP_MAX_DECLARATIONS_PER_TURN = 120;
 
 /** Per-caller MCP call budget: at most this many tool calls per
  * (pairing, server) in MCP_CALL_RATE_WINDOW_MS. A burst past the

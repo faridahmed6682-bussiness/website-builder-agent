@@ -97,8 +97,20 @@ class FakeCollection {
   }
 }
 
+let txChain: Promise<unknown> = Promise.resolve();
 const fakeDb = {
   collection: (name: string): FakeCollection => new FakeCollection(name),
+  // R2-P3-S21-L7: serialized transactions, like Firestore
+  // contention retry — concurrent saves cannot interleave their
+  // read-merge-write.
+  runTransaction<T>(fn: (tx: { get: (ref: FakeDoc) => Promise<{ exists: boolean; data: () => unknown }>; set: (ref: FakeDoc, data: unknown) => void }) => Promise<T>): Promise<T> {
+    const run = txChain.then(() => fn({
+      get: (ref) => ref.get(),
+      set: (ref, data) => { void ref.set(data); },
+    }));
+    txChain = run.catch(() => undefined);
+    return run;
+  },
 };
 
 // ---------------------------------------------------------------------------
@@ -817,6 +829,113 @@ await check('F2+R2-M4: Supabase and GitHub saves restart their runtimes', async 
     await stub.closeAll();
   } finally {
     setMcpManagerForTests(null);
+  }
+});
+
+
+// R2-P3-S21-L7: concurrent saves for the same server must not lose
+// each other's changes (transactional read-merge-write).
+await check('R2-P3-L7: concurrent config saves both survive', async () => {
+  store.delete(`nexus_users/${OWNER_UID}/mcp/stripe`);
+  await Promise.all([
+    writeMcpConfigDoc(OWNER_UID, 'stripe', { credentials: { apiKey: 'rk_test_concurrent_save_key_123' } }),
+    writeMcpConfigDoc(OWNER_UID, 'stripe', { enabled: false, writeEnabled: true }),
+  ]);
+  const doc = await readMcpConfigDoc(OWNER_UID, 'stripe');
+  assert.ok(doc);
+  assert.strictEqual(doc.enabled, false, 'toggle save survives');
+  assert.strictEqual(doc.writeEnabled, true, 'writeEnabled save survives');
+  const creds = await readMcpCredentialsForSpawn(OWNER_UID, 'stripe');
+  assert.strictEqual(creds?.apiKey, 'rk_test_concurrent_save_key_123', 'credential save survives');
+  store.delete(`nexus_users/${OWNER_UID}/mcp/stripe`);
+});
+
+// R2-P3-S21-L3: a malformed stored doc must fail EVERY resolver
+// closed — no env credentials, no env write flags — not read as
+// absent. Covers the generic checked read plus each per-server
+// resolver and the GitHub allow-list.
+await check('R2-P3-L3: malformed doc fails all resolvers closed (no env fall-through)', async () => {
+  const { readMcpCredentialsForSpawnChecked } = await import('../../mcp/configRoutes.ts');
+  const { resolveSupabaseConfigForTurn, isSupabaseWriteEnabledForTurn } = await import('../../mcp/servers/supabase.ts');
+  const { resolveStripeConfigForTurn, isStripeWriteEnabledForTurn } = await import('../../mcp/servers/stripe.ts');
+  const { resolveSentryConfigForTurn } = await import('../../mcp/servers/sentry.ts');
+  const { resolveSearchConsoleConfigForTurn } = await import('../../mcp/servers/search-console.ts');
+  const { resolveRailwayConfigForTurn, isRailwayWriteEnabledForTurn } = await import('../../mcp/servers/railway.ts');
+  const { resolveGitHubAllowedRepos } = await import('../../mcp/servers/github.ts');
+  const envKeys = [
+    'SUPABASE_ACCESS_TOKEN', 'SUPABASE_MCP_ALLOW_WRITES', 'STRIPE_SECRET_KEY', 'STRIPE_MCP_ALLOW_WRITES',
+    'SENTRY_AUTH_TOKEN', 'GSC_CLIENT_ID', 'GSC_CLIENT_SECRET', 'GSC_REFRESH_TOKEN',
+    'RAILWAY_API_TOKEN', 'RAILWAY_MCP_ALLOW_WRITES', 'GITHUB_MCP_ALLOWED_REPOS',
+  ];
+  const prevEnv = new Map(envKeys.map((k) => [k, process.env[k]]));
+  const servers = ['supabase', 'stripe', 'sentry', 'search-console', 'railway', 'github'] as const;
+  const prevDocs = new Map(servers.map((s) => [s, store.get(`nexus_users/${OWNER_UID}/mcp/${s}`)]));
+  process.env.SUPABASE_ACCESS_TOKEN = 'sbp_envtoken1234567890';
+  process.env.SUPABASE_MCP_ALLOW_WRITES = '1';
+  process.env.STRIPE_SECRET_KEY = 'rk_test_envkey1234567890';
+  process.env.STRIPE_MCP_ALLOW_WRITES = '1';
+  process.env.SENTRY_AUTH_TOKEN = 'sntryu_envtoken1234567890';
+  process.env.GSC_CLIENT_ID = 'env-client.apps.googleusercontent.com';
+  process.env.GSC_CLIENT_SECRET = 'env-secret-value';
+  process.env.GSC_REFRESH_TOKEN = 'env-refresh-value';
+  process.env.RAILWAY_API_TOKEN = 'railway-env-token-1234567890';
+  process.env.RAILWAY_MCP_ALLOW_WRITES = '1';
+  process.env.GITHUB_MCP_ALLOWED_REPOS = 'owner/repo';
+  try {
+    for (const s of servers) {
+      // Malformed: enabled is not a boolean (owner may have disabled).
+      store.set(`nexus_users/${OWNER_UID}/mcp/${s}`, {
+        ownerUid: OWNER_UID, serverId: s, schemaVersion: 1, enabled: 'yes', updatedAtMs: Date.now(),
+      });
+    }
+    const checked = await readMcpCredentialsForSpawnChecked(OWNER_UID, 'supabase');
+    assert.strictEqual(checked.configError, true, 'checked read flags the malformed doc');
+    assert.strictEqual(checked.credentials, null, 'no env credentials for a malformed doc');
+    assert.strictEqual(await readMcpCredentialsForSpawn(OWNER_UID, 'stripe'), null);
+
+    const supa = await resolveSupabaseConfigForTurn(OWNER_UID);
+    assert.strictEqual(supa?.configError, true);
+    assert.strictEqual(supa?.accessToken, undefined, 'supabase must not resolve the env token');
+    assert.strictEqual(await isSupabaseWriteEnabledForTurn(OWNER_UID), false, 'env write flag must not apply');
+
+    const stripe = await resolveStripeConfigForTurn(OWNER_UID);
+    assert.strictEqual(stripe?.configError, true);
+    assert.strictEqual(stripe?.apiKey, undefined);
+    assert.strictEqual(await isStripeWriteEnabledForTurn(OWNER_UID), false);
+
+    const sentry = await resolveSentryConfigForTurn(OWNER_UID);
+    assert.strictEqual(sentry?.configError, true);
+    assert.strictEqual(sentry?.accessToken, undefined);
+
+    const gsc = await resolveSearchConsoleConfigForTurn(OWNER_UID);
+    assert.strictEqual(gsc?.configError, true);
+    assert.strictEqual(gsc?.clientId, undefined, 'env OAuth trio must not apply');
+
+    // Railway reads through its own store; inject the malformed doc.
+    const railwayStore = {
+      read: async () => ({
+        ownerUid: OWNER_UID, serverId: 'railway', schemaVersion: 1,
+        enabled: 'yes', updatedAtMs: Date.now(),
+      }),
+      write: async () => undefined,
+    };
+    const railway = await resolveRailwayConfigForTurn(OWNER_UID, railwayStore as never);
+    assert.strictEqual(railway?.configError, true);
+    assert.strictEqual(railway?.apiToken, undefined, 'railway must not resolve the env token');
+    assert.strictEqual(await isRailwayWriteEnabledForTurn(OWNER_UID, railwayStore as never), false);
+
+    assert.deepStrictEqual(await resolveGitHubAllowedRepos(OWNER_UID), [], 'malformed github doc: no repos, env list included');
+  } finally {
+    for (const k of envKeys) {
+      const v = prevEnv.get(k);
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    for (const s of servers) {
+      const prev = prevDocs.get(s);
+      if (prev !== undefined) store.set(`nexus_users/${OWNER_UID}/mcp/${s}`, prev);
+      else store.delete(`nexus_users/${OWNER_UID}/mcp/${s}`);
+    }
   }
 });
 

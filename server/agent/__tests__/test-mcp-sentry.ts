@@ -84,8 +84,20 @@ class FakeCollectionRef {
 
 class FakeFirestore {
   readonly store = new Map<string, AnyRecord>();
+  private txChain: Promise<unknown> = Promise.resolve();
   collection(name: string): FakeCollectionRef {
     return new FakeCollectionRef(this.store, name);
+  }
+  // R2-P3-S21-L7: writeMcpConfigDoc runs read-merge-write in a
+  // transaction; the fake serializes transactions like Firestore
+  // contention retry would, so concurrent saves cannot interleave.
+  runTransaction<T>(fn: (tx: { get: (ref: FakeDocRef) => Promise<FakeSnapshot>; set: (ref: FakeDocRef, data: AnyRecord) => void }) => Promise<T>): Promise<T> {
+    const run = this.txChain.then(() => fn({
+      get: (ref) => ref.get(),
+      set: (ref, data) => { void ref.set(data); },
+    }));
+    this.txChain = run.catch(() => undefined);
+    return run;
   }
 }
 

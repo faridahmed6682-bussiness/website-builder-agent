@@ -34,10 +34,11 @@ import {
   mcpServerEnabledForSpawn,
   mcpEnvDefaultEnabled,
   type McpConfigDoc,
+  type McpCredentialsChecked,
 } from './configRoutes.ts';
 import type { McpServerDef, McpServerId } from './types.ts';
 
-export type { McpConfigDoc };
+export type { McpConfigDoc, McpCredentialsChecked };
 export { readMcpConfigDoc, readMcpConfigDocStrict, readMcpCredentialsForSpawn, readMcpCredentialsForSpawnChecked, mcpServerEnabledForSpawn };
 
 /** Is this server enabled for this user? Precedence (owned by

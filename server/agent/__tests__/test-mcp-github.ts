@@ -164,6 +164,12 @@ try {
     assert.equal(githubMcp.isGitHubWriteAllowed('create_issue', {}, allowed), false, 'a write with no target repo is refused');
     assert.equal(githubMcp.isGitHubWriteAllowed('create_issue', { owner: 'owner', repo: 'repo' }, []), false, 'an empty list denies every write');
     assert.equal(githubMcp.isGitHubWriteAllowed('create_repository', { name: 'new-repo' }, allowed), false, 'create_repository can never be allow-listed');
+    // R2-P3-S21-L4: fork's owner/repo name the SOURCE; the
+    // destination account/org was never allow-list checked, so
+    // fork is always refused even for an allow-listed source.
+    assert.equal(githubMcp.isGitHubWriteAllowed('fork_repository', { owner: 'owner', repo: 'repo' }, allowed), false, 'fork_repository always refused');
+    assert.equal(githubMcp.isGitHubWriteAllowed('fork_repository', { owner: 'owner', repo: 'repo', organization: 'some-org' }, allowed), false, 'fork to an org always refused');
+    assert.equal(githubMcp.GITHUB_MCP_WRITE_TOOLS_REQUIRING_REPO.includes('fork_repository'), false);
     assert.equal(githubMcp.isGitHubWriteAllowed('get_file_contents', { owner: 'anyone', repo: 'anything' }, []), true, 'read tools are never gated');
     assert.equal(githubMcp.isGitHubWriteTool('push_files'), true);
     assert.equal(githubMcp.isGitHubWriteTool('search_repositories'), false);

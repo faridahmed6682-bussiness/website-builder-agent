@@ -36,6 +36,9 @@ import {
   parseMcpToolName,
   mcpToolName,
   visibleServerDefsForTurn,
+  relevantMcpServerIds,
+  MCP_MAX_DECLARATIONS_PER_TURN,
+  MCP_MAX_TOOL_DESCRIPTION_CHARS,
   mcpListedToolToDeclaration,
   mcpToOpenAITools,
   checkMcpCallRateLimit,
@@ -767,6 +770,285 @@ await check('R2-M3: start timeout abandons the in-flight start (no orphan spawn)
   }
 });
 
+
+// ---------------------------------------------------------------------------
+// R2-P3-S21: M1 relevance gating + pre-spawn cap + cached-list idle,
+// M2 closeByPairing, L1 close-during-cap-enforcement, L5 busy
+// victims, L6 listed-tool size bounds.
+// ---------------------------------------------------------------------------
+
+await check('R2-P3-M1: relevance gating — unrelated turn reads/spawns/declares nothing', async () => {
+  const knownTool: Record<string, string> = {
+    github: 'create_issue', supabase: 'execute_sql', context7: 'resolve-library-id',
+    'sequential-thinking': 'sequentialthinking', stripe: 'stripe_api_read',
+    sentry: 'search_issues', 'search-console': 'gsc_list_sites', railway: 'list_services',
+  };
+  let enabledChecks: string[] = [];
+  let listed: string[] = [];
+  const fakeManager = {
+    listDefs: () => testDefs(),
+    listTools: async (def: McpServerDef) => {
+      listed.push(def.id);
+      return [{ name: knownTool[def.id], description: 'x', inputSchema: { type: 'object', properties: {} } }];
+    },
+  };
+  const deps = {
+    ...ownerDeps,
+    manager: fakeManager as never,
+    enabledForUser: async (_uid: string, def: McpServerDef) => { enabledChecks.push(def.id); return true; },
+  };
+  // Unrelated turn: zero enabled-check reads, zero listings, zero tools.
+  let tools = await getMcpTools({ ...OWNER_CTX, userMessage: 'write a poem about the moon and stars for my shop' }, deps);
+  assert.deepStrictEqual(tools, []);
+  assert.deepStrictEqual(enabledChecks, [], 'no enabled-check Firestore reads for an unrelated turn');
+  assert.deepStrictEqual(listed, [], 'no server listed/spawned for an unrelated turn');
+  // Relevant turn: only that server is checked + listed.
+  enabledChecks = []; listed = [];
+  tools = await getMcpTools({ ...OWNER_CTX, userMessage: 'check my github issues please' }, deps);
+  assert.deepStrictEqual(listed, ['github']);
+  assert.deepStrictEqual(enabledChecks, ['github']);
+  assert.deepStrictEqual(tools.map((t) => t.name), ['mcp_github_create_issue']);
+  // Bengali relevance.
+  listed = [];
+  tools = await getMcpTools({ ...OWNER_CTX, userMessage: 'সার্ভিসটা ডিলিট করো' }, deps);
+  assert.deepStrictEqual(listed, ['railway'], `Bengali railway ask must declare railway, got ${listed}`);
+  // Continuation and no-message turns keep all servers (fail-open).
+  listed = [];
+  await getMcpTools({ ...OWNER_CTX, userMessage: 'do it' }, deps);
+  assert.strictEqual(listed.length, 8, 'short follow-up keeps all servers');
+  listed = [];
+  await getMcpTools(OWNER_CTX, deps);
+  assert.strictEqual(listed.length, 8, 'no threaded message keeps all servers');
+  assert.deepStrictEqual(relevantMcpServerIds('how is the weather today in Dhaka'), []);
+  assert.strictEqual(relevantMcpServerIds('close the second one'), null);
+  assert.ok(relevantMcpServerIds('database table গুলো দেখাও')?.includes('supabase'));
+});
+
+await check('R2-P3-M1: declarations capped per turn, explicitly named server first', async () => {
+  const { GITHUB_MCP_TOOLS } = await import('../../mcp/servers/github.ts');
+  const { SUPABASE_MCP_TOOLS } = await import('../../mcp/servers/supabase.ts');
+  const { SENTRY_MCP_INSPECT_TOOLS } = await import('../../mcp/servers/sentry.ts');
+  const { RAILWAY_MCP_TOOLS } = await import('../../mcp/servers/railway.ts');
+  const lists: Record<string, readonly string[]> = {
+    github: GITHUB_MCP_TOOLS, supabase: SUPABASE_MCP_TOOLS,
+    sentry: SENTRY_MCP_INSPECT_TOOLS, railway: RAILWAY_MCP_TOOLS,
+  };
+  const defs = testDefs().filter((d) => lists[d.id]);
+  const fakeManager = {
+    listDefs: () => defs,
+    listTools: async (def: McpServerDef) => lists[def.id].map((name) => ({
+      name, description: name, inputSchema: { type: 'object', properties: {} },
+    })),
+  };
+  const tools = await getMcpTools(
+    { ...OWNER_CTX, userMessage: 'use all mcp tools, railway first' },
+    { ...ownerDeps, manager: fakeManager as never },
+  );
+  assert.strictEqual(tools.length, MCP_MAX_DECLARATIONS_PER_TURN);
+  const railwayCount = tools.filter((t) => (t.name ?? '').startsWith('mcp_railway_')).length;
+  assert.strictEqual(railwayCount, RAILWAY_MCP_TOOLS.length, 'explicitly named server kept whole');
+});
+
+await check('R2-P3-M1: parallel starts cannot overshoot the live-runtime cap', async () => {
+  let spawns = 0;
+  const def = {
+    ...getServerDef('context7')!,
+    env: [],
+    resolveCredentials: async () => {
+      await new Promise((r) => { setTimeout(r, 100); });
+      return { env: {}, args: [] };
+    },
+  };
+  const mgr = new McpClientManager({
+    defs: [def],
+    transportFactory: () => { spawns += 1; return customStubTransport(['resolve-library-id']); },
+    maxLiveRuntimes: 2,
+  });
+  try {
+    const results = await Promise.all(
+      ['par-u1', 'par-u2', 'par-u3', 'par-u4'].map((uid) => mgr.listTools(def, uid, OWNER_CTX.pairingId)),
+    );
+    assert.strictEqual(spawns, 2, `cap reserved pre-spawn: only 2 children may spawn, got ${spawns}`);
+    assert.strictEqual(results.filter((r) => r.length > 0).length, 2, 'two starts succeed');
+    assert.strictEqual(results.filter((r) => r.length === 0).length, 2, 'excess starts refused honestly, not spawned');
+  } finally {
+    await mgr.closeAll();
+  }
+});
+
+await check('R2-P3-L5: cap enforcement never closes a runtime with a call in flight', async () => {
+  let nowMs = Date.now();
+  const def = {
+    ...getServerDef('context7')!,
+    env: [],
+    resolveCredentials: async ({ uid }: { uid: string }) => ({ env: { WHO: uid }, args: [] }),
+  };
+  const mgr = new McpClientManager({
+    defs: [def],
+    transportFactory: (_def, env) => {
+      const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+      const server = new Server({ name: 'stub-busy', version: '1.0.0' }, { capabilities: { tools: {} } });
+      server.setRequestHandler(ListToolsRequestSchema, async () => ({
+        tools: [{ name: 'resolve-library-id', description: 'x', inputSchema: { type: 'object' as const, properties: {} } }],
+      }));
+      server.setRequestHandler(CallToolRequestSchema, async () => {
+        if (env.WHO === 'busy-u1') await new Promise((r) => { setTimeout(r, 400); });
+        return { content: [{ type: 'text', text: 'done' }] };
+      });
+      void server.connect(serverSide);
+      return clientSide;
+    },
+    now: () => nowMs,
+    maxLiveRuntimes: 2,
+  });
+  try {
+    await mgr.listTools(def, 'busy-u1', OWNER_CTX.pairingId);
+    nowMs += 10_000;
+    await mgr.listTools(def, 'busy-u2', OWNER_CTX.pairingId);
+    // Make busy-u1 the LRU runtime, then put a long call on it.
+    nowMs -= 10_000;
+    const call = mgr.callTool(def, 'resolve-library-id', {}, 'busy-u1', OWNER_CTX.pairingId);
+    await new Promise((r) => { setTimeout(r, 50); });
+    nowMs += 1_000;
+    const listed = await mgr.listTools(def, 'busy-u3', OWNER_CTX.pairingId);
+    assert.ok(listed.length >= 1, 'third runtime starts by evicting the idle one');
+    assert.strictEqual(mgr.statusSnapshot('busy-u2').find((x) => x.serverId === 'context7')?.status, 'down', 'idle runtime evicted');
+    assert.strictEqual(mgr.statusSnapshot('busy-u1').find((x) => x.serverId === 'context7')?.status, 'ready', 'busy runtime NOT closed mid-call');
+    const res = await call;
+    assert.strictEqual(res.ok, true, `in-flight call completes: ${JSON.stringify(res)}`);
+  } finally {
+    await mgr.closeAll();
+  }
+});
+
+await check('R2-P3-L1: close during cap enforcement is retired, not dropped', async () => {
+  const def = { ...getServerDef('context7')!, env: [], resolveCredentials: async () => ({ env: {}, args: [] }) };
+  const mgr = new McpClientManager({
+    defs: [def],
+    transportFactory: () => customStubTransport(['resolve-library-id']),
+  });
+  try {
+    // Widen the enforcement window the finding names: close()
+    // arriving during this await only sets closePending.
+    (mgr as unknown as { enforceRuntimeCap: () => Promise<void> }).enforceRuntimeCap =
+      async () => { await new Promise((r) => { setTimeout(r, 200); }); };
+    const listing = mgr.listTools(def, 'owner-uid-1', OWNER_CTX.pairingId);
+    // Wait until the runtime is ready (enforcement in flight), then close.
+    for (let i = 0; i < 100; i += 1) {
+      if (mgr.statusSnapshot('owner-uid-1').find((x) => x.serverId === 'context7')?.status === 'ready') break;
+      await new Promise((r) => { setTimeout(r, 10); });
+    }
+    await mgr.close('owner-uid-1', 'context7');
+    assert.deepStrictEqual(await listing, [], 'close during enforcement must retire the runtime');
+    assert.strictEqual(mgr.statusSnapshot('owner-uid-1').find((x) => x.serverId === 'context7')?.status, 'down');
+  } finally {
+    await mgr.closeAll();
+  }
+});
+
+await check('R2-P3-M1: cached listing does not defer idle eviction; calls do', async () => {
+  let nowMs = Date.now();
+  const mgr = new McpClientManager({
+    defs: testDefs(),
+    transportFactory: (def) => makeStubServerTransport(def.id),
+    now: () => nowMs,
+  });
+  try {
+    const def = getServerDef('context7')!;
+    await mgr.listTools(def, 'idle-u1', OWNER_CTX.pairingId);
+    nowMs += 9 * 60_000;
+    const cached = await mgr.listTools(def, 'idle-u1', OWNER_CTX.pairingId);
+    assert.ok(cached.length >= 1, 'cached listing still served inside the TTL');
+    nowMs += 2 * 60_000; // 11 min since start; cached hit was 2 min ago
+    assert.strictEqual(
+      mgr.statusSnapshot('idle-u1').find((x) => x.serverId === 'context7')?.status,
+      'down',
+      'cached-list hit must not refresh lastUsedMs',
+    );
+    // A real call DOES refresh.
+    await mgr.listTools(def, 'idle-u1', OWNER_CTX.pairingId);
+    nowMs += 9 * 60_000;
+    const res = await mgr.callTool(def, 'resolve-library-id', {}, 'idle-u1', OWNER_CTX.pairingId);
+    assert.strictEqual(res.ok, true);
+    nowMs += 9 * 60_000;
+    assert.strictEqual(
+      mgr.statusSnapshot('idle-u1').find((x) => x.serverId === 'context7')?.status,
+      'ready',
+      'a call 9 min ago keeps the runtime alive',
+    );
+  } finally {
+    await mgr.closeAll();
+  }
+});
+
+await check('R2-P3-M2: closeByPairing retires only that pairing\'s GitHub runtime', async () => {
+  let spawns = 0;
+  const ghDef = {
+    ...getServerDef('github')!,
+    env: [],
+    resolveCredentials: async ({ pairingId }: { pairingId: string | null }) => ({
+      env: { GITHUB_PERSONAL_ACCESS_TOKEN: `tok-${pairingId}` },
+      args: [],
+    }),
+  };
+  const mgr = new McpClientManager({
+    defs: [ghDef],
+    transportFactory: () => { spawns += 1; return customStubTransport(['create_issue']); },
+  });
+  try {
+    await mgr.listTools(ghDef, 'owner-uid-1', 'pairing-a');
+    await mgr.listTools(ghDef, 'owner-uid-1', 'pairing-b');
+    assert.strictEqual(spawns, 2);
+    await mgr.closeByPairing(null, 'github');
+    await mgr.listTools(ghDef, 'owner-uid-1', 'pairing-a');
+    assert.strictEqual(spawns, 2, 'null pairing closes nothing');
+    // Disconnect/reconnect for pairing-a: its warm runtime (old
+    // token) is retired; pairing-b keeps serving.
+    await mgr.closeByPairing('pairing-a', 'github');
+    await mgr.listTools(ghDef, 'owner-uid-1', 'pairing-b');
+    assert.strictEqual(spawns, 2, 'other pairing untouched');
+    await mgr.listTools(ghDef, 'owner-uid-1', 'pairing-a');
+    assert.strictEqual(spawns, 3, 'closed pairing re-spawns with fresh credentials');
+  } finally {
+    await mgr.closeAll();
+  }
+});
+
+await check('R2-P3-M2: server.ts closes the GitHub runtime on every credential change', async () => {
+  const src = await fs.readFile(path.join(process.cwd(), 'server.ts'), 'utf8').catch(() => '');
+  // The suite may run from a temp cwd in other harnesses; only pin
+  // when the real server.ts is readable from here.
+  if (src.includes('closeGitHubMcpRuntimeForPairing')) {
+    const calls = src.split('await closeGitHubMcpRuntimeForPairing(').length - 1;
+    assert.ok(calls >= 5, `oauth + pat + disconnect + unpair + revoke must all close, got ${calls}`);
+  }
+});
+
+await check('R2-P3-L6: listed-tool description/schema size bounds', () => {
+  const longDesc = validateListedTool({
+    name: 'ok', description: 'd'.repeat(50_000),
+    inputSchema: { type: 'object', properties: {} },
+  });
+  assert.ok(longDesc);
+  assert.ok((longDesc.description ?? '').length <= MCP_MAX_TOOL_DESCRIPTION_CHARS, 'description truncated');
+  const hugeSchema = validateListedTool({
+    name: 'ok',
+    inputSchema: { type: 'object', properties: { blob: { type: 'string', description: 'x'.repeat(50_000) } } },
+  });
+  assert.strictEqual(hugeSchema, null, 'oversized inputSchema skips the tool');
+  let deep: Record<string, unknown> = { type: 'object' };
+  for (let i = 0; i < 60; i += 1) deep = { type: 'object', properties: { nested: deep } };
+  assert.strictEqual(validateListedTool({ name: 'ok', inputSchema: deep }), null, 'deeply nested schema skips the tool');
+  const hugeOutput = validateListedTool({
+    name: 'ok',
+    inputSchema: { type: 'object', properties: {} },
+    outputSchema: { type: 'object', properties: { blob: { type: 'string', description: 'x'.repeat(50_000) } } },
+  });
+  assert.ok(hugeOutput, 'tool stays callable when only outputSchema is bloated');
+  assert.strictEqual(hugeOutput.outputSchema, undefined, 'oversized outputSchema dropped');
+  assert.strictEqual(validateListedTool({ name: 'n'.repeat(500), inputSchema: { type: 'object' } }), null, 'oversized name skipped');
+});
+
 // ---------------------------------------------------------------------------
 // 3. Failure isolation: a dead server never breaks the turn.
 // ---------------------------------------------------------------------------
@@ -879,9 +1161,19 @@ class FakeCollection {
     return new FakeDoc(`${this.colPath}/${id}`);
   }
 }
+let txChain: Promise<unknown> = Promise.resolve();
 const fakeDb = {
   collection(name: string): FakeCollection {
     return new FakeCollection(name);
+  },
+  // R2-P3-S21-L7: writeMcpConfigDoc is transactional now.
+  runTransaction<T>(fn: (tx: { get: (ref: FakeDoc) => Promise<{ exists: boolean; data: () => unknown }>; set: (ref: FakeDoc, data: unknown) => void }) => Promise<T>): Promise<T> {
+    const run = txChain.then(() => fn({
+      get: (ref) => ref.get(),
+      set: (ref, data) => { void ref.set(data); },
+    }));
+    txChain = run.catch(() => undefined);
+    return run;
   },
 } as never;
 setMcpConfigDbForTests(fakeDb as never);

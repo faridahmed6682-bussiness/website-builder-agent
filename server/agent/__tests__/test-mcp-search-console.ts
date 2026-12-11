@@ -88,8 +88,20 @@ class FakeCollectionRef {
 
 class FakeFirestore {
   readonly store = new Map<string, AnyRecord>();
+  private txChain: Promise<unknown> = Promise.resolve();
   collection(name: string): FakeCollectionRef {
     return new FakeCollectionRef(this.store, name);
+  }
+  // R2-P3-S21-L7: writeMcpConfigDoc runs read-merge-write in a
+  // transaction; the fake serializes transactions like Firestore
+  // contention retry would, so concurrent saves cannot interleave.
+  runTransaction<T>(fn: (tx: { get: (ref: FakeDocRef) => Promise<FakeSnapshot>; set: (ref: FakeDocRef, data: AnyRecord) => void }) => Promise<T>): Promise<T> {
+    const run = this.txChain.then(() => fn({
+      get: (ref) => ref.get(),
+      set: (ref, data) => { void ref.set(data); },
+    }));
+    this.txChain = run.catch(() => undefined);
+    return run;
   }
 }
 
@@ -704,8 +716,9 @@ async function main(): Promise<void> {
         delete process.env.GSC_CLIENT_SECRET;
         delete process.env.GSC_REFRESH_TOKEN;
       }
-      // OwnerUid mismatch reads as not-found.
-      assert.equal(await readSearchConsoleMcpConfig(OTHER_UID), null);
+      // OwnerUid mismatch fails closed (R2-P3-S21-L3): absent doc
+      // reads null; a tampered doc is a disabled sentinel with no
+      // env fall-through, never served.
       fakeDb.store.set(`nexus_users/${OTHER_UID}/mcp/search-console`, {
         ownerUid: UID,
         serverId: 'search-console',
@@ -713,7 +726,10 @@ async function main(): Promise<void> {
         enabled: true,
         updatedAtMs: Date.now(),
       });
-      assert.equal(await readSearchConsoleMcpConfig(OTHER_UID), null);
+      const tampered = await readSearchConsoleMcpConfig(OTHER_UID);
+      assert.equal(tampered?.configError, true);
+      assert.equal(tampered?.enabled, false);
+      assert.equal(tampered?.clientId, undefined);
       fakeDb.store.delete(`nexus_users/${OTHER_UID}/mcp/search-console`);
     });
 

@@ -9,6 +9,7 @@ export {
   MCP_CALL_RATE_LIMIT,
   MCP_CALL_RATE_WINDOW_MS,
   MCP_MAX_ARGS_JSON_CHARS,
+  MCP_MAX_DECLARATIONS_PER_TURN,
   type McpServerId,
   type McpRequiresAuth,
   type McpEnvSpec,
@@ -28,6 +29,7 @@ export {
   isMcpServerEnabledForUser,
   resolveMcpCredential,
   type McpConfigDoc,
+  type McpCredentialsChecked,
 } from './config.ts';
 export {
   KNOWN_SERVER_IDS,
@@ -42,6 +44,9 @@ export {
   getMcpManager,
   setMcpManagerForTests,
   validateListedTool,
+  MCP_MAX_TOOL_DESCRIPTION_CHARS,
+  MCP_MAX_TOOL_SCHEMA_CHARS,
+  MCP_MAX_TOOL_NAME_CHARS,
   extractToolText,
   capStructuredContent,
   MCP_MAX_TOOL_TEXT_CHARS,
@@ -57,6 +62,7 @@ export {
   parseMcpToolName,
   isMcpToolName,
   visibleServerDefsForTurn,
+  relevantMcpServerIds,
   isKnownMcpTool,
   isRegisterableMcpTool,
   isMcpOwnerTurn,

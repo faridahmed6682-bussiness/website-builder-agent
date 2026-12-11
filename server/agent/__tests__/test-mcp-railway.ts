@@ -532,11 +532,13 @@ async function main(): Promise<void> {
       }
     });
 
-    await check('per-user config: ownerUid mismatch reads as not-found', async () => {
+    await check('per-user config: ownerUid mismatch fails closed (R2-P3-L3)', async () => {
       assert.equal(await readRailwayMcpConfig(OTHER_UID, store as never), null);
       assert.equal(await resolveRailwayConfigForTurn(OTHER_UID, store as never), null);
       // A doc planted under the other uid but stamped with this
-      // uid's ownerUid is tampered — it must read as not-found.
+      // uid's ownerUid is tampered — it must fail CLOSED (disabled
+      // sentinel, no env fall-through), never serve the other
+      // user's config and never read as absent.
       store.docs.set(OTHER_UID, {
         ownerUid: UID,
         serverId: 'railway',
@@ -544,7 +546,13 @@ async function main(): Promise<void> {
         enabled: true,
         updatedAtMs: Date.now(),
       });
-      assert.equal(await readRailwayMcpConfig(OTHER_UID, store as never), null);
+      const tampered = await readRailwayMcpConfig(OTHER_UID, store as never);
+      assert.equal(tampered?.configError, true);
+      assert.equal(tampered?.enabled, false);
+      assert.equal(tampered?.apiToken, undefined);
+      const tamperedResolved = await resolveRailwayConfigForTurn(OTHER_UID, store as never);
+      assert.equal(tamperedResolved?.configError, true);
+      assert.equal(tamperedResolved?.apiToken, undefined);
       store.docs.delete(OTHER_UID);
       assert.equal((await readRailwayMcpConfig(UID, store as never))?.apiToken, DUMMY_TOKEN);
     });
@@ -733,6 +741,22 @@ async function main(): Promise<void> {
       assert.equal(isRailwayDestructiveExplicitlyRequested('ভলিউমটা মুছে ফেলো', 'remove_volume'), true);
       assert.equal(isRailwayDestructiveExplicitlyRequested('সার্ভিসটা ডিলিট করো', 'remove_volume'), false, 'Bengali ask for a different tool does not count');
       assert.equal(isRailwayDestructiveExplicitlyRequested('show me the logs', 'deploy'), false);
+      // R2-P3-S21-L2: mentions/questions/reports never arm, for ANY
+      // destructive tool; a separate imperative clause still does.
+      assert.equal(isRailwayDestructiveExplicitlyRequested('how does delete service work in Railway? just checking logs', 'remove_service'), false);
+      assert.equal(isRailwayDestructiveExplicitlyRequested('how to delete the service', 'remove_service'), false);
+      assert.equal(isRailwayDestructiveExplicitlyRequested('what happens if I delete the volume?', 'remove_volume'), false);
+      assert.equal(isRailwayDestructiveExplicitlyRequested('the build broke and deploy failed yesterday, check the logs', 'deploy'), false);
+      assert.equal(isRailwayDestructiveExplicitlyRequested('the delete service button is not working', 'remove_service'), false);
+      assert.equal(isRailwayDestructiveExplicitlyRequested('check the logs, then delete the service', 'remove_service'), true);
+      assert.equal(isRailwayDestructiveExplicitlyRequested('please set the env variables', 'set_variables'), true);
+      assert.equal(isRailwayDestructiveExplicitlyRequested('how do I set the env variables?', 'set_variables'), false);
+      assert.equal(isRailwayDestructiveExplicitlyRequested('disconnect the source', 'disconnect_service_source'), true);
+      assert.equal(isRailwayDestructiveExplicitlyRequested('সার্ভিসটা ডিলিট করা উচিত?', 'remove_service'), false, 'Bengali should-question must not arm');
+      assert.equal(isRailwayDestructiveExplicitlyRequested('ডিপ্লয় করলে কী হবে?', 'deploy'), false, 'Bengali what-if must not arm');
+      assert.equal(isRailwayDestructiveExplicitlyRequested('সার্ভিসটা কীভাবে ডিলিট করবো?', 'remove_service'), false, 'Bengali how-to must not arm');
+      assert.equal(isRailwayDestructiveExplicitlyRequested('ডোমেইনটা ডিলিট করে দাও', 'delete_domain'), true);
+      assert.equal(isRailwayDestructiveExplicitlyRequested('ভ্যারিয়েবলগুলো সেট করো', 'set_variables'), true);
       // Unknown tools and missing messages fail closed.
       assert.equal(isRailwayDestructiveExplicitlyRequested('delete the service', 'raw_graphql'), false);
       assert.equal(isRailwayDestructiveExplicitlyRequested(null, 'remove_service'), false);
