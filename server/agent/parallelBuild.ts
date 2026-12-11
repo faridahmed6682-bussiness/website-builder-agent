@@ -116,35 +116,86 @@ export const PARALLEL_CODERS_MAX: number = (() => {
  * math says does not fit, spending the safety margin by design).
  */
 export function memoryAwareCoderCap(coderEngine?: CoderEngine): number {
-  // R2-P2-S02-M2: subtract slots other in-flight runs have reserved —
-  // the cap is a process-wide budget on the single Render instance,
-  // not a per-run allowance every concurrent run may spend in full.
-  return Math.max(0, rawMemoryCoderCap(coderEngine) - reservedCoderSlots);
+  // R2-P2-S02-M2 + R2-P3-S02-M1: subtract the MB other in-flight runs
+  // have reserved — the cap is a process-wide budget on the single
+  // Render instance, not a per-run allowance every concurrent run may
+  // spend in full. Accounting is in MB, not slots: an Antigravity
+  // coder reserves 64 MB and a chat coder 32 MB, so subtracting a
+  // plain slot count under-subtracted Antigravity reservations from a
+  // chat run's cap (and over-subtracted the reverse).
+  return memoryCoderCapFromHeadroom(heapHeadroomMB(), reservedCoderMB, coderEngine, reservedCoderSlots);
+}
+
+/** Per-coder heap reserve for an engine (see the cap docstring). */
+function coderReserveMB(coderEngine?: CoderEngine): number {
+  return coderEngine === 'antigravity' ? 64 : 32;
+}
+
+/** MB between current heapUsed and the 70%-of-ceiling planning line. */
+function heapHeadroomMB(): number {
+  const ceilingMB = oldSpaceCeilingMB();
+  const heapUsedMB = process.memoryUsage().heapUsed / 1048576;
+  return ceilingMB * 0.70 - heapUsedMB;
+}
+
+/**
+ * Pure cap math (R2-P3-S02-M1): how many coders of `coderEngine` fit
+ * in `headroomMB` once `reservedMB` already promised to other runs is
+ * subtracted. The PARALLEL_CODERS_MAX concurrency clamp is also
+ * process-wide: `reservedSlots` coders already running in other runs
+ * count against it, so two runs cannot each launch a full cap when
+ * heap headroom is plentiful (the slot-count subtraction this
+ * replaced provided that bound implicitly). Exported so the
+ * mixed-engine accounting is testable without filling the heap.
+ */
+export function memoryCoderCapFromHeadroom(headroomMB: number, reservedMB: number, coderEngine?: CoderEngine, reservedSlots = 0): number {
+  const affordable = Math.floor(Math.max(0, headroomMB - Math.max(0, reservedMB)) / coderReserveMB(coderEngine));
+  return Math.min(Math.max(0, PARALLEL_CODERS_MAX - Math.max(0, reservedSlots)), affordable);
 }
 
 /** Heap-only cap, before other runs' reservations (M2). */
 function rawMemoryCoderCap(coderEngine?: CoderEngine): number {
-  const ceilingMB = oldSpaceCeilingMB();
-  const heapUsedMB = process.memoryUsage().heapUsed / 1048576;
-  const targetMB = ceilingMB * 0.70;
-  if (heapUsedMB >= targetMB) return 0;
-  const reserveMB = coderEngine === 'antigravity' ? 64 : 32;
-  const affordable = Math.floor((targetMB - heapUsedMB) / reserveMB);
-  return Math.min(PARALLEL_CODERS_MAX, affordable);
+  return memoryCoderCapFromHeadroom(heapHeadroomMB(), 0, coderEngine);
 }
 
 /**
- * R2-P2-S02-M2: process-wide reserved coder slots. A run reserves its
- * wave's slots synchronously before launching (no await between the
- * cap read and the reservation, so two runs cannot both claim the
- * same headroom) and releases them when the wave settles.
- * memoryAwareCoderCap subtracts this counter, so concurrent runs
- * share the one heap budget instead of each launching a full cap.
+ * R2-P2-S02-M2 + R2-P3-S02-M1: process-wide reserved coder memory. A
+ * run reserves its wave's MB synchronously before launching (no await
+ * between the cap read and the reservation, so two runs cannot both
+ * claim the same headroom) and releases them when the wave settles.
+ * memoryAwareCoderCap subtracts this counter, so concurrent runs —
+ * including mixed-engine runs — share the one heap budget instead of
+ * each launching a full cap. The slot count is kept alongside for
+ * observability/tests; the MB figure is the one the cap math uses.
  */
+let reservedCoderMB = 0;
 let reservedCoderSlots = 0;
 /** Test-only: slots currently reserved by in-flight waves. */
 export function reservedParallelCoderSlots(): number {
   return reservedCoderSlots;
+}
+/** Test-only: MB currently reserved by in-flight waves. */
+export function reservedParallelCoderMB(): number {
+  return reservedCoderMB;
+}
+
+/**
+ * R2-P3-S02-M2: FIFO queue of runs waiting for reservation headroom.
+ * Without it the slot holder re-acquired synchronously between waves
+ * (release in the wave finally, next acquire before any await), so a
+ * waiting run's poll timer could never fire in the gap and it starved
+ * for the holder's entire wave sequence while holding its leases and
+ * claim. Now a run that cannot claim headroom queues, later acquirers
+ * (including the holder's next wave) queue behind it, and a release
+ * wakes the head of the queue. The wait is also bounded
+ * (reservationWaitMs) and stops on cancellation / turn deadline, so a
+ * waiter defers to the serial main agent instead of holding its
+ * leases indefinitely.
+ */
+interface SlotWaiter { wake: () => void }
+const slotWaitQueue: SlotWaiter[] = [];
+function wakeSlotQueueHead(): void {
+  slotWaitQueue[0]?.wake();
 }
 
 /** Per-worker output cap — matches the per-round loop cap (STEP 10). */
@@ -723,6 +774,14 @@ export type CoderFn = (opts: {
    * coder's router calls carry it so its own leased key stays
    * selectable. Custom coderFns may ignore it. */
   leaseHolder?: string;
+  /** R2-P3-S02-M4: fingerprints of every key assigned to this run
+   * (part keys + supplied spares), leased under leaseHolder. The
+   * Antigravity adapter must never fall back onto a sibling part's
+   * assigned key (distinct-key isolation) and must not release the
+   * pinned key's lease — the run owns it and releases it in its
+   * finally. Absent for direct adapter callers, who own their leases
+   * through the adapter as before. Chat coders ignore it. */
+  assignedKeyFingerprints?: string[];
   /** R1 M2: the calling pairing's owner key — the coder's router calls
    * draw only the caller's own keys (+ shared env keys). Custom
    * coderFns may ignore it; defaultCoderFn forwards it to chatOnce. */
@@ -1274,6 +1333,16 @@ export async function runParallelCoders(opts: {
   /** Injectable memory cap (defaults to memoryAwareCoderCap) so tests
    * can drive cap transitions without filling the heap. */
   memoryCapFn?: (coderEngine?: CoderEngine) => number;
+  /** R2-P3-S02-M2: bound on waiting for other runs' reservations to
+   * free headroom. Past the bound the remaining parts/retries defer
+   * (reported skipped/failed for the serial main agent) instead of
+   * holding this run's leases and claim for the holder's whole wave
+   * sequence. Defaults to 30s; injectable so tests can observe the
+   * bound without waiting it out. */
+  reservationWaitMs?: number;
+  /** Heartbeat step interval (defaults to 15s). Injectable so tests
+   * can observe heartbeat behaviour without waiting a full tick. */
+  heartbeatIntervalMs?: number;
 }): Promise<ParallelBuildResult> {
   const startedAt = Date.now();
   const empty: ParallelBuildResult = {
@@ -1295,6 +1364,11 @@ export async function runParallelCoders(opts: {
   /** The key a part runs on: rotation over the handed keys, so parts
    * beyond the key count reuse keys in later waves (M3). */
   const keyForPart = (i: number): RouterKey => keys[i % keys.length];
+  // R2-P3-S02-M4: every key this run owns a lease on (part keys +
+  // supplied spares) — threaded to coder calls so the Antigravity
+  // adapter never falls back onto a sibling's assigned key and never
+  // releases the run's lease on its pinned key.
+  const assignedKeyFingerprints = [...keys, ...suppliedSpares].map((k) => keyFingerprint(k.key));
   // R2-P1-S02-M1: the caller leased these keys under this holder before
   // calling; a run that never starts must release them HERE — the
   // finally below only releases keys this function leased itself, and
@@ -1593,17 +1667,23 @@ export async function runParallelCoders(opts: {
     };
 
     /** Emit a parallel-coder update on its stable step id, carrying the
-     * current per-file list (details) and summary (output). */
+     * current per-file list (details) and summary (output).
+     * R2-P3-S02-M3: NEVER throws — a UI-callback fault must not fail a
+     * part, abort the retry merge loop, or lose the partial result
+     * (the heartbeat already assumed this). Callers that wrapped emits
+     * in try/catch keep working; the wrap here is the root fix. */
     const emitCoderStep = (i: number, label: string, status: 'running' | 'done' | 'error', output: string, durationSec?: number): void => {
-      onAgentStep?.({
-        id: stepIds[i],
-        kind: 'agent',
-        label,
-        detail: renderFileDetail(i),
-        output,
-        status,
-        ...(durationSec !== undefined ? { durationSec } : {}),
-      });
+      try {
+        onAgentStep?.({
+          id: stepIds[i],
+          kind: 'agent',
+          label,
+          detail: renderFileDetail(i),
+          output,
+          status,
+          ...(durationSec !== undefined ? { durationSec } : {}),
+        });
+      } catch { /* UI callback fault — the build result must survive it */ }
     };
 
     /** Key-group line, appended to a step's output when the coder's key
@@ -1632,40 +1712,105 @@ export async function runParallelCoders(opts: {
      * - Cap 0 from heap pressure: a tryRun-originated run DEFERS
      *   (returns 0 — remaining parts/retries are reported skipped for
      *   the serial main agent, M1); a direct caller keeps waves of 1.
-     * - Cap 0 only because other runs hold every slot: wait for a
-     *   slot to free (or cancellation) instead of exceeding the cap.
+     * - Cap 0 only because other runs hold every slot: wait in a
+     *   process-wide FIFO queue (R2-P3-S02-M2 — the holder's next wave
+     *   queues behind an existing waiter instead of re-claiming
+     *   synchronously and starving it), bounded by reservationWaitMs
+     *   and stopped by cancellation / the turn deadline; past the
+     *   bound the run defers like the heap-driven 0 case.
+     * - Stop/deadline is checked before claiming and again after the
+     *   lease refresh (R2-P3-S02-L2): a stopped turn launches nothing.
      * - Leases are refreshed before the wave launches (M6).
      * Returns the wave size (0 = defer/stop); the caller MUST call
      * releaseWaveSlots(size) when the wave settles.
      */
     const capFn = opts.memoryCapFn ?? memoryAwareCoderCap;
-    const acquireWaveSlots = async (maxWanted: number): Promise<number> => {
-      for (;;) {
-        const cap = capFn(opts.coderEngine);
-        if (cap > 0) {
-          const size = Math.min(cap, maxWanted, keys.length);
-          reservedCoderSlots += size;
-          await refreshLeases();
-          return size;
-        }
-        // Cap 0: heap-driven (raw cap also 0) vs reservation-driven.
-        // With an injected capFn the raw heap cap is unknowable, so a
-        // 0 is treated as heap-driven (the test seam drives deferral).
-        const heapDriven = opts.memoryCapFn ? true : rawMemoryCoderCap(opts.coderEngine) === 0;
-        if (heapDriven) {
-          if (opts.deferOnMemoryCapZero) return 0;
-          // Direct-caller opt-in: waves of 1, still reserved so other
-          // runs see the slot as taken.
-          reservedCoderSlots += 1;
-          await refreshLeases();
-          return 1;
-        }
-        if (opts.isCancelled?.()) return 0;
-        await new Promise<void>((r) => setTimeout(r, 100));
-      }
+    // R2-P3-S02-M2/L2: a wave must never launch for a stopped turn —
+    // Stop pressed, or the turn deadline reached (through the same
+    // isTurnTimeLimitEnforced gate as the run-abort watch below).
+    const turnDeadlineReached = (): boolean =>
+      isTurnTimeLimitEnforced(opts.execCtx) && !!opts.execCtx.turnDeadlineMs && Date.now() >= opts.execCtx.turnDeadlineMs;
+    const runStopped = (): boolean => (opts.isCancelled?.() ?? false) || turnDeadlineReached();
+    const reservationWaitMs = opts.reservationWaitMs ?? 30_000;
+    const reserveWave = (size: number): void => {
+      reservedCoderSlots += size;
+      reservedCoderMB += size * coderReserveMB(opts.coderEngine);
     };
     const releaseWaveSlots = (size: number): void => {
       reservedCoderSlots = Math.max(0, reservedCoderSlots - size);
+      reservedCoderMB = Math.max(0, reservedCoderMB - size * coderReserveMB(opts.coderEngine));
+      // R2-P3-S02-M2: freed headroom goes to the FIFO head first.
+      wakeSlotQueueHead();
+    };
+    const acquireWaveSlots = async (maxWanted: number): Promise<number> => {
+      const waitStartedAt = Date.now();
+      let ticket: SlotWaiter | null = null;
+      const dequeue = (): void => {
+        if (!ticket) return;
+        const idx = slotWaitQueue.indexOf(ticket);
+        if (idx >= 0) slotWaitQueue.splice(idx, 1);
+        ticket = null;
+        wakeSlotQueueHead();
+      };
+      try {
+        for (;;) {
+          // L2: check before claiming — Stop between waves (or during
+          // the previous wave's merge) launches nothing further; the
+          // caller's deferral reporting runs instead.
+          if (runStopped()) return 0;
+          const myTurn = slotWaitQueue.length === 0 || (ticket !== null && slotWaitQueue[0] === ticket);
+          if (myTurn) {
+            const cap = capFn(opts.coderEngine);
+            if (cap > 0) {
+              const size = Math.min(cap, maxWanted, keys.length);
+              reserveWave(size);
+              dequeue();
+              await refreshLeases();
+              // L2: Stop landed during the sequential lease refresh —
+              // hand the reservation back and launch nothing.
+              if (runStopped()) {
+                releaseWaveSlots(size);
+                return 0;
+              }
+              return size;
+            }
+            // Cap 0: heap-driven (raw cap also 0) vs reservation-driven.
+            // With an injected capFn the raw heap cap is unknowable, so a
+            // 0 is treated as heap-driven (the test seam drives deferral).
+            const heapDriven = opts.memoryCapFn ? true : rawMemoryCoderCap(opts.coderEngine) === 0;
+            if (heapDriven) {
+              if (opts.deferOnMemoryCapZero) return 0;
+              // Direct-caller opt-in: waves of 1, still reserved so other
+              // runs see the slot as taken.
+              reserveWave(1);
+              dequeue();
+              await refreshLeases();
+              if (runStopped()) {
+                releaseWaveSlots(1);
+                return 0;
+              }
+              return 1;
+            }
+            // Reservation-driven 0: fall through to the FIFO wait.
+          }
+          if (!ticket) {
+            ticket = { wake: () => undefined };
+            slotWaitQueue.push(ticket);
+          }
+          // M2: bounded wait — past the bound, defer to the serial
+          // main agent rather than holding leases/claim for the
+          // holder's whole wave sequence. Cancellation and the turn
+          // deadline are re-checked at the top of every loop pass.
+          if (Date.now() - waitStartedAt >= reservationWaitMs) return 0;
+          const myTicket = ticket;
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, 100);
+            myTicket.wake = () => { clearTimeout(timer); resolve(); };
+          });
+        }
+      } finally {
+        dequeue();
+      }
     };
     logMemoryUsage(`parallel-build session=${opts.sessionId} spawning ${String(n)} coders in memory-capped waves, ${parts.map((p) => p.title).join(' | ')} ${heapLimitSummary()}`);
 
@@ -1709,7 +1854,7 @@ export async function runParallelCoders(opts: {
       // would re-arm the coder abort even while the limit is supposed
       // to be off (in live the limit is disabled and the deadline is
       // deleted, so this is inert there — but it must stay inert).
-      if (isTurnTimeLimitEnforced(opts.execCtx) && opts.execCtx.turnDeadlineMs && Date.now() >= opts.execCtx.turnDeadlineMs) {
+      if (turnDeadlineReached()) {
         runAbort.abort(new DOMException('Turn deadline reached', 'AbortError'));
       }
     };
@@ -1730,7 +1875,7 @@ export async function runParallelCoders(opts: {
           );
         } catch { /* a UI callback fault must not kill the timer/process */ }
       }
-    }, 15_000);
+    }, opts.heartbeatIntervalMs ?? 15_000);
     heartbeatTimer.unref?.();
 
     const mergePart = async (i: number, text: string, attempt: number, durationMs: number, filesOverride?: string[], groupNameOverride?: string): Promise<{ wroteAny: boolean; allWrittenElsewhere: boolean; cancelledMidMerge: boolean; writeError?: string; retryableError?: string; perFileErrors: Record<string, string>; deterministicErrorFiles: string[] }> => {
@@ -2002,6 +2147,7 @@ export async function runParallelCoders(opts: {
             pinKeyId: keyForPart(i).id,
             pinKeyFingerprint: keyFingerprint(keyForPart(i).key),
             leaseHolder,
+            assignedKeyFingerprints,
             ownerKey: runOwnerKey,
             googleSub: runGoogleSub,
             maxTokens: parallelCoderMaxTokensForPart(part.files.length),
@@ -2162,7 +2308,9 @@ export async function runParallelCoders(opts: {
       for (let w = 0; w < parts.length;) {
         const waveSize = await acquireWaveSlots(parts.length - w);
         if (waveSize === 0) {
-          const cancelledNow = opts.isCancelled?.() ?? false;
+          // M2/L2: 0 can mean heap deferral, reservation-wait bound,
+          // Stop, or turn deadline — name the stopped cases honestly.
+          const cancelledNow = runStopped();
           for (let i = w; i < parts.length; i++) {
             deferredParts.add(i);
             wroteAnyByPart[i] = false;
@@ -2349,7 +2497,7 @@ export async function runParallelCoders(opts: {
       // first attempt was Antigravity) is conservative for it. Results
       // are collected in failedIdx order, exactly as Promise.allSettled
       // over the whole list returned them.
-      const retryOnePart = async (i: number, p: number): Promise<{ text: string; model: string; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_tokens?: number }; keyId?: string; provider?: string; userPrompt: string; startedAt: number; endedAt: number }> => {
+      const retryOnePartInner = async (i: number, p: number): Promise<{ text: string; model: string; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_tokens?: number }; keyId?: string; provider?: string; userPrompt: string; startedAt: number; endedAt: number }> => {
         const s = Date.now();
         retryStartedAt[p] = s;
         const spare = spareKeys[p];
@@ -2396,6 +2544,12 @@ export async function runParallelCoders(opts: {
           pinKeyId: spare?.id,
           pinKeyFingerprint: spare ? keyFingerprint(spare.key) : undefined,
           leaseHolder,
+          // M4: include lazily assigned spares too — a sibling retry's
+          // spare is as assigned as a first-pass part key.
+          assignedKeyFingerprints: [
+            ...assignedKeyFingerprints,
+            ...spareKeys.flatMap((sk) => (sk ? [keyFingerprint(sk.key)] : [])),
+          ],
           ownerKey: runOwnerKey,
           googleSub: runGoogleSub,
           maxTokens: parallelCoderMaxTokensForPart(retryFiles.length),
@@ -2409,17 +2563,33 @@ export async function runParallelCoders(opts: {
           usage, keyId, provider, userPrompt, startedAt: s, endedAt: Date.now(),
         };
       };
+      // R2-P3-S02-L1: a retry that throws leaves activeCoders at once
+      // (the heartbeat must not keep it 'running'); a fulfilled retry
+      // stays active until its merge completes in the loop below,
+      // which deletes it per part.
+      const retryOnePart = async (i: number, p: number): ReturnType<typeof retryOnePartInner> => {
+        try {
+          return await retryOnePartInner(i, p);
+        } catch (err) {
+          activeCoders.delete(i);
+          throw err;
+        }
+      };
       const retrySettled: Array<PromiseSettledResult<Awaited<ReturnType<typeof retryOnePart>>>> = [];
       // R2-P2-S02-M1: retries deferred by a 0 memory cap (never ran).
+      // M2/L2: also deferred by the reservation-wait bound or a
+      // stopped turn — the reason names which.
       const deferredRetries = new Set<number>();
+      let deferredRetryReason = 'retry deferred: memory cap reached';
       // R2-P1-S02-M2 + R2-P2-S02-M1/M2: same per-wave slot acquisition
       // as the first pass.
       for (let w = 0; w < failedIdx.length;) {
         const waveSize = await acquireWaveSlots(failedIdx.length - w);
         if (waveSize === 0) {
+          if (runStopped()) deferredRetryReason = 'retry deferred: cancelled before launch';
           for (let p = w; p < failedIdx.length; p++) {
             deferredRetries.add(p);
-            retrySettled.push({ status: 'rejected', reason: new Error('retry deferred: memory cap reached') });
+            retrySettled.push({ status: 'rejected', reason: new Error(deferredRetryReason) });
           }
           break;
         }
@@ -2479,8 +2649,8 @@ export async function runParallelCoders(opts: {
           partResults[i] = {
             ...prev, status: 'failed',
             failureReason: prev.failureReason
-              ? `${prev.failureReason}; retry deferred: memory cap reached`
-              : 'retry deferred: memory cap reached',
+              ? `${prev.failureReason}; ${deferredRetryReason}`
+              : deferredRetryReason,
           };
           try {
             emitCoderStep(
@@ -2490,6 +2660,7 @@ export async function runParallelCoders(opts: {
               withGroup(renderCompletionOutput(i, 1), spareGroup),
             );
           } catch { /* UI callback fault must not abort the loop */ }
+          activeCoders.delete(i); // L1: never launched / merge settled
           continue;
         }
         // R2-P2-S02-M5: cancellation is re-checked at EVERY iteration —
@@ -2526,6 +2697,7 @@ export async function runParallelCoders(opts: {
             withGroup(`Cancelled before retry merge — retry output discarded.\n${renderCompletionOutput(i, 1)}`, spareGroup),
             Math.max(0.1, (Date.now() - (retryStartedAt[p] ?? startedAt)) / 1000),
           );
+          activeCoders.delete(i); // L1: cancelled retry is not running
           continue;
         }
         if (rs.status === 'rejected') {
@@ -2553,6 +2725,7 @@ export async function runParallelCoders(opts: {
             // L36: real elapsed time, not a hardcoded 0.1s.
             Math.max(0.1, (Date.now() - (retryStartedAt[p] ?? Date.now())) / 1000),
           );
+          activeCoders.delete(i); // L1: rejected retry is not running
           continue;
         }
         const v = rs.value;
@@ -2584,6 +2757,7 @@ export async function runParallelCoders(opts: {
               withGroup(`Retry merge/callback error: ${msg.slice(0, 200)}\n${renderCompletionOutput(i, 2)}`, spareGroup),
               Math.max(0.1, retryDurationMs / 1000));
           } catch { /* swallow repeat callback fault */ }
+          activeCoders.delete(i); // L1: merge settled (threw) — not running
           continue;
         }
         if (spareGroup) {
@@ -2626,6 +2800,9 @@ export async function runParallelCoders(opts: {
         // copies; the run returns right after this block, so they
         // become GC-eligible with the function frame.
         if (wroteAny) dropRetainedText(i);
+        // L1: merge complete — the heartbeat must not flip this part
+        // back to 'running' during later merges / preview deploy.
+        activeCoders.delete(i);
       }
     }
 
@@ -2675,8 +2852,12 @@ export async function runParallelCoders(opts: {
     // no-op for a key this holder never leased, so releasing the whole
     // leased set is always safe. R2-P2-S02-L3: supplied spares (used or
     // not) and excess keys are released too — ownership transferred to
-    // this run when they were handed in.
-    const toRelease = [...leasedKeys, ...suppliedSpares, ...excessKeys];
+    // this run when they were handed in. R2-P3-S02-M4: the part keys
+    // are included explicitly — the Antigravity adapter no longer
+    // releases its pinned key's run lease mid-wave, and a pinned key
+    // the adapter leased after the last refresh may not be in
+    // leasedKeys yet; holder-only release makes this safe either way.
+    const toRelease = [...keys, ...leasedKeys, ...suppliedSpares, ...excessKeys];
     const seenRelease = new Set<string>();
     const dedupedRelease = toRelease.filter((k) => {
       const id = `${k.provider}:${k.key}`;
