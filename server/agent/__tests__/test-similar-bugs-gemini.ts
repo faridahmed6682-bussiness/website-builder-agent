@@ -487,34 +487,40 @@ try {
     });
   }
 
-  // 15. Audit #11a: tscRunCache compile↔lint sharing. The fingerprint
-  // is mtime/size, so a same-size edit with the mtime restored keeps
-  // the fingerprint identical — lint must reuse compile's cached
-  // verdict (success) even though the file now has a type error.
+  // 15. Audit #11a: tscRunCache compile↔lint sharing. A same-size edit
+  // with the mtime restored keeps the fingerprint identical — lint must
+  // reuse compile's cached verdict (success) even though the file now
+  // has a type error. R2-P1-S12-L1 superseded the small-file version of
+  // this setup: files <= 1 MiB are now content-hashed, so such an edit
+  // DOES change the fingerprint (pinned by test-bg-compile-fix L1).
+  // Files over 1 MiB still fingerprint by mtime/size only, so pad past
+  // that bound to keep distinguishing cache reuse from a re-run.
   await check('lint_applet reuses compile_applet cached tsc verdict when nothing changed', async () => {
     clearTscRunCache();
+    const pad = `//${'x'.repeat(1_100_000)}\n`;
     const dir = makeSession('tsc-cache', {
       'package.json': JSON.stringify({ name: 'tsc-cache', dependencies: {} }),
       'package-lock.json': JSON.stringify({ name: 'tsc-cache', lockfileVersion: 3, packages: { '': { name: 'tsc-cache', dependencies: {} } } }),
       'tsconfig.json': JSON.stringify({ compilerOptions: { strict: true, target: 'es2020', module: 'esnext', moduleResolution: 'bundler' }, include: ['src'] }),
-      'src/index.ts': 'const a: number = 1;\nexport default a;\n',
+      'src/index.ts': `${pad}const a: number = 1;\nexport default a;\n`,
       'node_modules/.package-lock.json': '{}',
     });
     const compile = await executeServerTool('compile_applet', {}, undefined, { sessionId: 'tsc-cache' }) as Record<string, unknown>;
     assert.equal(compile.success, true, `compile should pass on the clean file, got ${JSON.stringify(compile)}`);
     // Same-size type error ('number' -> 'string', 6 chars each) with
     // the mtime pinned to the same round value it had at compile time:
-    // the fingerprint is mtime/size, so it is unchanged and the cached
-    // verdict must be reused. (Pinning to a round ms value matters —
-    // restoring the original sub-ms mtime would drift by <1ms and
-    // change the fingerprint.)
+    // the padded file is over the 1 MiB content-hash bound, so its
+    // fingerprint is mtime/size, unchanged, and the cached verdict must
+    // be reused. (Pinning to a round ms value matters — restoring the
+    // original sub-ms mtime would drift by <1ms and change the
+    // fingerprint.)
     const idxPath = path.join(dir, 'src', 'index.ts');
     const fixedTime = new Date(1700000000000);
     fs.utimesSync(idxPath, fixedTime, fixedTime);
     // Re-run compile so the cached fingerprint is the pinned one.
     const compile2 = await executeServerTool('compile_applet', {}, undefined, { sessionId: 'tsc-cache' }) as Record<string, unknown>;
     assert.equal(compile2.success, true, `compile should pass on the clean file, got ${JSON.stringify(compile2)}`);
-    fs.writeFileSync(idxPath, 'const a: string = 1;\nexport default a;\n', 'utf-8');
+    fs.writeFileSync(idxPath, `${pad}const a: string = 1;\nexport default a;\n`, 'utf-8');
     fs.utimesSync(idxPath, fixedTime, fixedTime);
     const lint = await executeServerTool('lint_applet', {}, undefined, { sessionId: 'tsc-cache' }) as Record<string, unknown>;
     assert.equal(lint.success, true, `lint must reuse the cached compile verdict when the fingerprint is unchanged, got ${JSON.stringify(lint)}`);

@@ -89,6 +89,25 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+// Race a promise against a deadline whose timer is CLEARED when the
+// promise settles. The old `sleep(ms).then(throw)` races left the
+// losing timer live, so the process could not exit until it fired —
+// the R2-L3 300 s race hung this file for the full runner timeout
+// after all 13 checks had passed.
+async function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => { reject(new Error(message)); }, ms);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 function fingerprintFor(key: string): string {
   return crypto.createHash('sha256').update(key.trim()).digest('hex');
 }
@@ -192,10 +211,11 @@ try {
         consecutiveFailures: 1,
       }),
     });
-    const reserved = await Promise.race([
+    const reserved = await withTimeout(
       keyState.reserveDailyUse('groq', FAKE_GROQ_POISON),
-      sleep(30000).then(() => { throw new Error('reserveDailyUse never settled — M1 deadlock'); }),
-    ]);
+      30000,
+      'reserveDailyUse never settled — M1 deadlock',
+    );
     assert.strictEqual(reserved, true, 'the reserve must succeed once the load completes');
     const onDisk = await fs.readFile(path.join(TMP_DIR, 'data', 'key-state.json'), 'utf-8');
     assert.ok(!onDisk.includes(FAKE_GROQ_POISON), 'the scrubbed rewrite must have removed the echoed key from disk');
@@ -642,10 +662,11 @@ try {
         // Generous exit bound: under the loaded box a tsx child can
         // take minutes just to import the module graph (the parent
         // run itself took ~20 min); 60 s was a timeout, not a failure.
-        await Promise.race([
+        await withTimeout(
           Promise.all([pA, pB]),
-          sleep(300000).then(() => { throw new Error(`L3 child processes did not exit (round ${round})`); }),
-        ]);
+          300000,
+          `L3 child processes did not exit (round ${round})`,
+        );
         const cA = await fs.readFile(path.join(TMP_DIR, `l3-cipher-${round}-a.txt`), 'utf-8');
         const cB = await fs.readFile(path.join(TMP_DIR, `l3-cipher-${round}-b.txt`), 'utf-8');
         assert.strictEqual(await decryptSecretString(cA), `slice05-l3-${round}-a`, `round ${round}: first child ciphertext must decrypt`);

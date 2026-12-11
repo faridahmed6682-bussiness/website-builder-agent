@@ -219,14 +219,20 @@ try {
   // Step 3a (direct, H7 half): same-size edit with a pinned mtime keeps
   // the fingerprint identical, so compile reuses the cached verdict —
   // until invalidateTscRunCache drops it, after which compile re-runs
-  // and fails on the type error.
+  // and fails on the type error. R2-P1-S12-L1 superseded the small-file
+  // version of this setup: files <= 1 MiB are now content-hashed, so a
+  // same-size/same-mtime edit to a small file DOES change the
+  // fingerprint (pinned by test-bg-compile-fix L1). Files over 1 MiB
+  // still fingerprint by mtime/size only, so pad past that bound to
+  // keep distinguishing cache reuse from a re-run.
   await check('invalidateTscRunCache drops the cached tsc verdict so the next compile re-runs', async () => {
     clearTscRunCache();
+    const pad = `//${'x'.repeat(1_100_000)}\n`;
     const d = makeSession('bvf-tsc-inv', {
       'package.json': JSON.stringify({ name: 'bvf-tsc-inv', dependencies: {} }),
       'package-lock.json': JSON.stringify({ name: 'bvf-tsc-inv', lockfileVersion: 3, packages: { '': { name: 'bvf-tsc-inv', dependencies: {} } } }),
       'tsconfig.json': JSON.stringify({ compilerOptions: { strict: true, target: 'es2020', module: 'esnext', moduleResolution: 'bundler' }, include: ['src'] }),
-      'src/index.ts': 'const a: number = 1;\nexport default a;\n',
+      'src/index.ts': `${pad}const a: number = 1;\nexport default a;\n`,
       'node_modules/.package-lock.json': '{}',
     });
     const compile = await executeServerTool('compile_applet', {}, undefined, { sessionId: 'bvf-tsc-inv' }) as Record<string, unknown>;
@@ -236,7 +242,7 @@ try {
     fs.utimesSync(idxPath, fixedTime, fixedTime);
     const compile2 = await executeServerTool('compile_applet', {}, undefined, { sessionId: 'bvf-tsc-inv' }) as Record<string, unknown>;
     assert.equal(compile2.success, true, `compile should pass on the clean file, got ${JSON.stringify(compile2)}`);
-    fs.writeFileSync(idxPath, 'const a: string = 1;\nexport default a;\n', 'utf-8');
+    fs.writeFileSync(idxPath, `${pad}const a: string = 1;\nexport default a;\n`, 'utf-8');
     fs.utimesSync(idxPath, fixedTime, fixedTime);
     const cached = await executeServerTool('compile_applet', {}, undefined, { sessionId: 'bvf-tsc-inv' }) as Record<string, unknown>;
     assert.equal(cached.success, true, `compile must reuse the cached verdict while the fingerprint is unchanged, got ${JSON.stringify(cached)}`);

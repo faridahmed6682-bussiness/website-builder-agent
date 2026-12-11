@@ -328,10 +328,22 @@ export function setFirestoreTransactionTimeoutMsForTests(ms: number | null): voi
  * (userKeyPools.ts imports nothing from googleSignIn.ts, so there is
  * no cycle). */
 export async function getWithReadTimeout<T>(promise: Promise<T>, timeoutMs: number = firestoreReadTimeoutMsOverride ?? FIRESTORE_READ_TIMEOUT_MS): Promise<T> {
-  return Promise.race([
-    promise,
-    sleep(timeoutMs).then(() => { throw new Error('Firestore read timeout'); }),
-  ]);
+  // The timeout timer MUST be cleared once the race settles: the old
+  // sleep()-race left a live timer per call (2.5 s reads, 10 s
+  // transactions), so a process that had finished its work stayed
+  // alive until the longest outstanding timer fired — that is what
+  // hung test-slice05-key-pools on exit (60 s test override).
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => { reject(new Error('Firestore read timeout')); }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 /** Cheap Firestore reachability probe for boot: one short-timeout read
