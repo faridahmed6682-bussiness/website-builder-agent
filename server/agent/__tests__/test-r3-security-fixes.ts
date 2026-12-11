@@ -123,7 +123,7 @@ const {
   getGitHubToken,
   readStoredGitHubToken,
   setCloudHandleForTests,
-  storeGitHubToken,
+  storeLegacyGitHubTokenForTests,
 } = await import('../githubAuth.ts');
 import type { Firestore } from 'firebase-admin/firestore';
 const { listRouterKeys } = await import('../../router/keys.ts');
@@ -180,7 +180,7 @@ try {
   // -------------------------------------------------------------------------
   await check('M1: PAT disconnect with GITHUB_TOKEN set warns about BOTH the PAT and the env token', async () => {
     setEnv('GITHUB_TOKEN', FAKE_GH_ENV);
-    await storeGitHubToken(FAKE_GH_PAT, 'pat');
+    await storeLegacyGitHubTokenForTests(FAKE_GH_PAT, 'pat');
     const before = await getGitHubConnection(OWNER_PAIRING);
     const beforeSource = before.connected ? before.source : 'none';
     assert.strictEqual(before.connected, true, 'precondition: stored PAT connected');
@@ -207,7 +207,7 @@ try {
 
   await check('M1: PAT disconnect with NO env token warns about the PAT only', async () => {
     setEnv('GITHUB_TOKEN', undefined);
-    await storeGitHubToken(FAKE_GH_PAT, 'pat');
+    await storeLegacyGitHubTokenForTests(FAKE_GH_PAT, 'pat');
     const result = await disconnectGitHubToken(OWNER_PAIRING);
     assert.strictEqual(result.success, true);
     assert.ok(
@@ -223,7 +223,7 @@ try {
 
   await check('M1: OAuth disconnect with GITHUB_TOKEN set warns about the env token (no PAT warning)', async () => {
     setEnv('GITHUB_TOKEN', FAKE_GH_ENV);
-    await storeGitHubToken('gho_test-oauth-token-r3', 'oauth');
+    await storeLegacyGitHubTokenForTests('gho_test-oauth-token-r3', 'oauth');
     const result = await disconnectGitHubToken(OWNER_PAIRING);
     assert.strictEqual(result.success, true);
     assert.ok(

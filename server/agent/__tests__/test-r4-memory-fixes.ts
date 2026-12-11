@@ -101,7 +101,7 @@ const {
   getGitHubToken,
   readStoredGitHubToken,
   setCloudHandleForTests,
-  storeGitHubToken,
+  storeLegacyGitHubTokenForTests,
 } = await import('../githubAuth.ts');
 // C1b: legacy-slot resolution is owner-pairing-only; the disconnect
 // check runs as a recorded owner pairing (registry in the temp cwd).
@@ -243,7 +243,7 @@ try {
       // Store the PAT while GitHub is reachable (store needs /user
       // for the login), then take GitHub down for the disconnect.
       userShouldFail = false;
-      await storeGitHubToken(TEST_TOKEN_PAT, 'pat');
+      await storeLegacyGitHubTokenForTests(TEST_TOKEN_PAT, 'pat');
       assert.ok(await readStoredGitHubToken(), 'precondition: PAT must be stored');
       userShouldFail = true;
       const result = await disconnectGitHubToken(OWNER_PAIRING);

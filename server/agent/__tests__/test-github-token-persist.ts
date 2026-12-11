@@ -46,7 +46,7 @@ const {
   getGitHubTokenReadError,
   readStoredGitHubToken,
   setCloudHandleForTests,
-  storeGitHubToken,
+  storeLegacyGitHubTokenForTests,
 } = await import('../githubAuth.ts');
 // C1b: legacy-slot resolution is owner-pairing-only, so every ambient
 // "legacy owner" resolution below runs as a recorded owner pairing
@@ -235,7 +235,7 @@ try {
 
   await check('store writes to Firestore, not the file, when cloud is configured', async () => {
     useCloud();
-    const meta = await storeGitHubToken(TEST_TOKEN_A, 'oauth');
+    const meta = await storeLegacyGitHubTokenForTests(TEST_TOKEN_A, 'oauth');
     assert.strictEqual(meta.login, 'test-user');
     assert.strictEqual(meta.source, 'oauth');
     const doc = fake.store.get(tokenDocPath()) as Record<string, unknown> | undefined;
@@ -264,7 +264,7 @@ try {
   await check('Firestore wins over a stale local file', async () => {
     // Store a DIFFERENT token via the local file path (cloud off).
     useLocalOnly();
-    await storeGitHubToken(TEST_TOKEN_B, 'pat');
+    await storeLegacyGitHubTokenForTests(TEST_TOKEN_B, 'pat');
     assert.ok(await readIfExists(TOKEN_FILE), 'local file must exist after local-only store');
     // Cloud back on: the Firestore copy (token A) must win.
     useCloud();
@@ -285,7 +285,7 @@ try {
 
   await check('file fallback still works when cloud is not configured', async () => {
     useLocalOnly();
-    const meta = await storeGitHubToken(TEST_TOKEN_C, 'oauth');
+    const meta = await storeLegacyGitHubTokenForTests(TEST_TOKEN_C, 'oauth');
     assert.strictEqual(meta.login, 'test-user');
     assert.strictEqual(fake.store.size, 0, 'nothing must be written to Firestore when cloud is off');
     assert.ok(await readIfExists(TOKEN_FILE), 'local file must exist after local-only store');
@@ -302,7 +302,7 @@ try {
     // key is used (the pre-change behaviour).
     setEnv('SERVER_AUTH_TOKEN', undefined);
     setEnv('GITHUB_TOKEN_ENCRYPTION_KEY', undefined);
-    await storeGitHubToken(TEST_TOKEN_D, 'pat');
+    await storeLegacyGitHubTokenForTests(TEST_TOKEN_D, 'pat');
     assert.ok(await readIfExists(KEY_FILE), 'file key must have been generated');
     assert.ok(await readIfExists(TOKEN_FILE), 'local file must exist');
     // Now the server token is configured (the post-change world): the
@@ -321,7 +321,7 @@ try {
     await removeIfExists(KEY_FILE);
     setEnv('SERVER_AUTH_TOKEN', undefined);
     setEnv('GITHUB_TOKEN_ENCRYPTION_KEY', '22'.repeat(32));
-    const meta = await storeGitHubToken(TEST_TOKEN_C, 'pat');
+    const meta = await storeLegacyGitHubTokenForTests(TEST_TOKEN_C, 'pat');
     assert.strictEqual(meta.source, 'pat');
     assert.strictEqual(await readIfExists(KEY_FILE), null, 'no file key must be generated when an env key is set');
     const read = await readStoredGitHubToken();
@@ -335,7 +335,7 @@ try {
     useCloud();
     setEnv('SERVER_AUTH_TOKEN', TEST_SERVER_TOKEN);
     setEnv('GITHUB_TOKEN_ENCRYPTION_KEY', '');
-    await storeGitHubToken(TEST_TOKEN_B, 'pat');
+    await storeLegacyGitHubTokenForTests(TEST_TOKEN_B, 'pat');
     const result = await disconnectGitHubToken(OWNER_PAIRING);
     assert.strictEqual(result.success, true);
     assert.ok(
@@ -400,7 +400,7 @@ try {
     setEnv('GITHUB_TOKEN_ENCRYPTION_KEY', '');
     await removeIfExists(TOKEN_FILE);
     await removeIfExists(KEY_FILE);
-    await storeGitHubToken(TEST_TOKEN_C, 'pat');
+    await storeLegacyGitHubTokenForTests(TEST_TOKEN_C, 'pat');
     // Corrupt the ciphertext so decryption fails with every key.
     const raw = await readIfExists(TOKEN_FILE);
     assert.ok(raw, 'token file must exist before corrupting it');
@@ -441,7 +441,7 @@ try {
     setEnv('SERVER_AUTH_TOKEN', TEST_SERVER_TOKEN);
     setEnv('GITHUB_TOKEN_ENCRYPTION_KEY', '');
     setEnv('GITHUB_TOKEN', 'ghp_FAKEENVTOKEN');
-    await storeGitHubToken(TEST_TOKEN_A, 'oauth');
+    await storeLegacyGitHubTokenForTests(TEST_TOKEN_A, 'oauth');
     fake.failGet = () => true;
     try {
       const token = await getGitHubToken(OWNER_PAIRING);
@@ -473,7 +473,7 @@ try {
     setEnv('SERVER_AUTH_TOKEN', TEST_SERVER_TOKEN);
     setEnv('GITHUB_TOKEN_ENCRYPTION_KEY', '');
     setEnv('GITHUB_TOKEN', '');
-    await storeGitHubToken(TEST_TOKEN_A, 'oauth');
+    await storeLegacyGitHubTokenForTests(TEST_TOKEN_A, 'oauth');
     setEnv('GITHUB_OAUTH_CLIENT_ID', 'test-client-id');
     setEnv('GITHUB_OAUTH_CLIENT_SECRET', 'test-client-secret');
     revokeStatus = 204;
@@ -508,7 +508,7 @@ try {
     setEnv('SERVER_AUTH_TOKEN', TEST_SERVER_TOKEN);
     setEnv('GITHUB_TOKEN_ENCRYPTION_KEY', '');
     setEnv('GITHUB_TOKEN', '');
-    await storeGitHubToken(TEST_TOKEN_A, 'oauth');
+    await storeLegacyGitHubTokenForTests(TEST_TOKEN_A, 'oauth');
     ghScopes = 'read:user';
     try {
       const conn = await getGitHubConnection(OWNER_PAIRING);
@@ -530,7 +530,7 @@ try {
     useCloud();
     setEnv('SERVER_AUTH_TOKEN', TEST_SERVER_TOKEN);
     setEnv('GITHUB_TOKEN_ENCRYPTION_KEY', '');
-    await storeGitHubToken(TEST_TOKEN_A, 'oauth');
+    await storeLegacyGitHubTokenForTests(TEST_TOKEN_A, 'oauth');
     ghUserStatus = 401;
     try {
       const conn = await getGitHubConnection(OWNER_PAIRING);
@@ -550,7 +550,7 @@ try {
     useCloud();
     setEnv('SERVER_AUTH_TOKEN', TEST_SERVER_TOKEN);
     setEnv('GITHUB_TOKEN_ENCRYPTION_KEY', '');
-    await storeGitHubToken(TEST_TOKEN_A, 'oauth');
+    await storeLegacyGitHubTokenForTests(TEST_TOKEN_A, 'oauth');
     // No OAuth App credentials: revokeOAuthToken reports
     // { revoked: false, alreadyGone: false } without ever calling
     // GitHub — the revocation cannot be confirmed.
@@ -571,7 +571,7 @@ try {
     useCloud();
     setEnv('SERVER_AUTH_TOKEN', TEST_SERVER_TOKEN);
     setEnv('GITHUB_TOKEN_ENCRYPTION_KEY', '');
-    await storeGitHubToken(TEST_TOKEN_D, 'oauth');
+    await storeLegacyGitHubTokenForTests(TEST_TOKEN_D, 'oauth');
     setEnv('GITHUB_OAUTH_CLIENT_ID', 'test-client-id');
     setEnv('GITHUB_OAUTH_CLIENT_SECRET', 'test-client-secret');
     revokeStatus = 500;
@@ -590,7 +590,7 @@ try {
     useCloud();
     setEnv('SERVER_AUTH_TOKEN', TEST_SERVER_TOKEN);
     setEnv('GITHUB_TOKEN_ENCRYPTION_KEY', '');
-    await storeGitHubToken(TEST_TOKEN_D, 'oauth');
+    await storeLegacyGitHubTokenForTests(TEST_TOKEN_D, 'oauth');
     setEnv('GITHUB_OAUTH_CLIENT_ID', 'test-client-id');
     setEnv('GITHUB_OAUTH_CLIENT_SECRET', 'test-client-secret');
     // 404 = the user already revoked the token in GitHub Settings —
@@ -615,7 +615,7 @@ try {
     // — the R3 M1 check above ends with GITHUB_TOKEN='' (and the
     // intervening checks never restore it), so set it explicitly here.
     setEnv('GITHUB_TOKEN', 'ghp_FAKEENVTOKEN');
-    await storeGitHubToken(TEST_TOKEN_C, 'oauth');
+    await storeLegacyGitHubTokenForTests(TEST_TOKEN_C, 'oauth');
     setEnv('GITHUB_OAUTH_CLIENT_ID', 'test-client-id');
     setEnv('GITHUB_OAUTH_CLIENT_SECRET', 'test-client-secret');
     revokeStatus = 204;
@@ -647,7 +647,7 @@ try {
     setEnv('SERVER_AUTH_TOKEN', TEST_SERVER_TOKEN);
     setEnv('GITHUB_TOKEN_ENCRYPTION_KEY', '');
     setEnv('GITHUB_TOKEN', 'ghp_FAKEENVTOKEN');
-    await storeGitHubToken(TEST_TOKEN_B, 'pat');
+    await storeLegacyGitHubTokenForTests(TEST_TOKEN_B, 'pat');
     const result = await disconnectGitHubToken(OWNER_PAIRING);
     assert.strictEqual(result.success, true);
     assert.ok(
