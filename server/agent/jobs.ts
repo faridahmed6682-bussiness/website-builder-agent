@@ -76,6 +76,27 @@ export interface Job {
 
 export type JobRunner = (job: Job) => Promise<{ summary: string; previewUrl?: string; filesChanged?: string[]; tokenUsage?: JobTokenUsage }>;
 
+/** R2-P3-S07-H3: thrown by the runner when background work must fail
+ * closed (the pairing registry hydrate has not settled, so a
+ * revocation check would read an unread registry). The pump puts
+ * the job back to 'queued' and retries later instead of marking it
+ * failed or — worse — running it. */
+export class JobDeferredError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'JobDeferredError';
+  }
+}
+
+/** Pairing ids referenced by queued/working jobs (R2-P3-S07-L2:
+ * the pairing cap prune must not evict a pairing with live jobs).
+ * Sync peek at the in-memory list; empty before the first load. */
+export function referencedJobPairingIds(): string[] {
+  return [...new Set(jobs
+    .filter((j) => (j.status === 'queued' || j.status === 'working') && j.pairingId)
+    .map((j) => j.pairingId as string))];
+}
+
 let jobs: Job[] = [];
 let jobsLoaded = false;
 let workerRunning = false;
@@ -544,6 +565,17 @@ async function pump(): Promise<void> {
           job.tokenUsage = result.tokenUsage;
         }
       } catch (err: unknown) {
+        if (err instanceof JobDeferredError && !job.cancelRequested) {
+          // R2-P3-S07-H3: fail closed — leave the job queued for a
+          // later pump instead of running it against an unread
+          // registry or failing it outright.
+          job.status = 'queued';
+          job.note = 'Waiting for the pairing registry to finish loading — will retry.';
+          await saveJobs().catch((e: unknown) => { console.error('[jobs] Failed to persist deferred job state:', e); });
+          const retry = setTimeout(() => { void pump(); }, 30_000);
+          retry.unref?.();
+          return;
+        }
         // Typed message: an Error's message (or its String() form when
         // the message is empty), a thrown string/number/boolean as-is,
         // 'Job failed' for anything else (a thrown object stringifies

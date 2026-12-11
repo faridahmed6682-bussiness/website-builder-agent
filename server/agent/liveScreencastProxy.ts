@@ -22,7 +22,7 @@ import http from 'node:http';
 import type { Duplex } from 'node:stream';
 import { WebSocket, WebSocketServer } from 'ws';
 import { resolvePairingId } from '../auth.ts';
-import { isPairingRevoked } from './pairingRegistry.ts';
+import { ensurePairingRegistryReady, isPairingRevoked } from './pairingRegistry.ts';
 import { canAccessLiveSession, ensureLiveSessionOwnersReady, getWorkerConfig, startLiveKeepAlive, workerBaseForLiveSession } from './browserWorker.ts';
 import { ownerKeyForPairing } from './sessionOwnership.ts';
 
@@ -287,6 +287,10 @@ export function attachLiveScreencast(
     // longer requires the server token (the 401 branch is deleted).
     // The pairing checks below (revocation, pairing id, ownership)
     // are independent and stay in force.
+    // R2-P3-S07-M5: hydrate BOTH registries before the revocation
+    // read (the live-owners ensure used to run after it, and the
+    // pairing registry was never ensured on this path at all).
+    await Promise.all([ensurePairingRegistryReady(), ensureLiveSessionOwnersReady()]);
     // R2 L-4: a revoked pairing may not open a new screencast stream.
     if (isPairingRevoked(resolvePairingId(req))) {
       rejectUpgrade(socket, 403, 'Forbidden', 'This browser pairing has been revoked.');
@@ -306,10 +310,6 @@ export function attachLiveScreencast(
     // pairing must never be able to watch (or keep-alive) a session it
     // did not open. Sessions that predate ownership tracking belong to
     // the legacy owner only.
-    // R4 S03-M5: hydrate the durable live-session map first, so a
-    // stream opened right after a restart is not 403'd on a record
-    // that survived in Firestore.
-    await ensureLiveSessionOwnersReady();
     if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
       rejectUpgrade(socket, 403, 'Forbidden', 'This live browser session belongs to another browser.');
       return;

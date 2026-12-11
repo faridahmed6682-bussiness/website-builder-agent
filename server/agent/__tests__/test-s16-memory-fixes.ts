@@ -346,7 +346,7 @@ await checkAsync('F8: saveGatedMirror drops saves until load settles, then passe
   assert.equal(saved, 1, 'a save after load settled must go through');
 });
 
-await checkAsync('F8: saveGatedMirror opens the gate even when load throws', async () => {
+await checkAsync('F8: saveGatedMirror keeps the gate closed when load throws (R2-P3-S07-H2)', async () => {
   let saved = 0;
   const inner = {
     load: async (): Promise<{ updatedAtMs: number; data: unknown } | null> => {
@@ -360,7 +360,7 @@ await checkAsync('F8: saveGatedMirror opens the gate even when load throws', asy
   assert.ok(gated);
   await gated.load().catch(() => undefined);
   await gated.save({}, 1);
-  assert.equal(saved, 1, 'a throwing load must still open the gate (best-effort save)');
+  assert.equal(saved, 0, 'a throwing load must keep the gate closed: no whole-document push over an unread cloud record');
 });
 
 // F8 wiring: a claim landing while the session-owners hydrate is still

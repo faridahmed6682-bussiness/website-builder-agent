@@ -65,10 +65,10 @@ import { registerMcpConfigRoutes } from './server/mcp/configRoutes.ts';
 import { getMcpStatusSnapshot } from './server/mcp/index.ts';
 import { createVersion, listVersions, restoreVersion } from './server/agent/versions.ts';
 import { readLessons } from './server/agent/lessons.ts';
-import { ensureSessionAccess, ensureSessionOwnersReady, flushSessionOwnersToCloud, ownerKeyForPairing, ownerMatches, getSessionOwner, isOwnerKey, newSessionId, filterGitStatusForOwner, filterGitDiffForOwner, pairingFileStem } from './server/agent/sessionOwnership.ts';
+import { ensureSessionAccess, ensureSessionOwnersReady, flushSessionOwnersToCloud, ownerKeyForPairing, ownerMatches, getSessionOwner, isOwnerKey, newSessionId, filterGitStatusForOwner, filterGitDiffForOwner, pairingFileStem, waitForSessionOwnersHydrated, listSessionOwnerKeys } from './server/agent/sessionOwnership.ts';
 import { isSecretBasename, isArchiveExcludedBasename } from './server/agent/secretDenyList.ts';
 import { canonicalizePath, canonicalInside } from './server/agent/pathSafety.ts';
-import { createJob, listJobs, getJob, cancelJob, cancelJobsForPairing, startJobWorker, JOB_QUEUE_FULL_MESSAGE, JOB_PAIRING_QUOTA_MESSAGE, MAX_JOB_PROMPT_CHARS, type Job } from './server/agent/jobs.ts';
+import { createJob, listJobs, getJob, cancelJob, cancelJobsForPairing, startJobWorker, JOB_QUEUE_FULL_MESSAGE, JOB_PAIRING_QUOTA_MESSAGE, MAX_JOB_PROMPT_CHARS, JobDeferredError, referencedJobPairingIds, type Job } from './server/agent/jobs.ts';
 import { mountRouter, routerStatus, routerUsageSummary } from './server/router/index.ts';
 import { agentUsageSummary, lastTurnUsage, byAgentPromptCompletion, flushPersistedUsage } from './server/agent/usage.ts';
 import { addRouterKey, removeRouterKey, routerKeyStatus, routerKeyCounts, isRouterKeyVisibleTo, type RouterProvider } from './server/router/keys.ts';
@@ -111,14 +111,14 @@ import {
   listRunningTurnIds,
   forceFinalizeStuckTurn,
 } from './server/agent/turnState.ts';
-import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, getLiveSnapshot, getLiveHistory, setLiveSessionPaused, isPoolFullError, isLiveTabCapError, isWorkerSessionGoneError, isWorkerPausedError, isDownloadNotFoundError, canAccessLiveSession, canAccessCookieStore, claimCookieStoreOwner, tryClaimCookieStoreOwner, releaseCookieStoreOwner, restoreCookieStoreOwner, sealCookieStoreIfOccupied, getCookieStoreOwner, ensureCookieStoreClaimsReady, flushCookieStoreClaimsToCloud, ensureLiveSessionOwnersReady, readoptLiveSessions, validateLiveSessionCookies, waitForWorkerReady, pingWorker, isWorkerConfigured, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies, getSiteCookiesStatus, importSiteCookies, clearSiteCookies, getLiveSessionCookies, setLiveSessionCookies, liveFindText, liveClearFind, livePageText, uploadLiveFile, listLiveDownloads, getLiveDownload, listLivePopups, adoptLiveSession, listLivePermissions, decideLivePermission, liveReaderText, liveSetViewport, livePagePdf, liveSetAdBlock, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, MAX_LIVE_UPLOAD_BYTES, validateLiveAction, validateLiveInput, base64DecodedByteLength, isValidBase64, contentDispositionAttachment, safeDownloadMimeType, clientSafeErrorMessage } from './server/agent/browserWorker.ts';
+import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, getLiveSnapshot, getLiveHistory, setLiveSessionPaused, isPoolFullError, isLiveTabCapError, isWorkerSessionGoneError, isWorkerPausedError, isDownloadNotFoundError, canAccessLiveSession, canAccessCookieStore, claimCookieStoreOwner, tryClaimCookieStoreOwner, releaseCookieStoreOwner, restoreCookieStoreOwner, sealCookieStoreIfOccupied, getCookieStoreOwner, ensureCookieStoreClaimsReady, flushCookieStoreClaimsToCloud, ensureLiveSessionOwnersReady, readoptLiveSessions, validateLiveSessionCookies, waitForWorkerReady, pingWorker, isWorkerConfigured, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies, getSiteCookiesStatus, importSiteCookies, clearSiteCookies, getLiveSessionCookies, setLiveSessionCookies, liveFindText, liveClearFind, livePageText, uploadLiveFile, listLiveDownloads, getLiveDownload, listLivePopups, adoptLiveSession, listLivePermissions, decideLivePermission, liveReaderText, liveSetViewport, livePagePdf, liveSetAdBlock, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, MAX_LIVE_UPLOAD_BYTES, validateLiveAction, validateLiveInput, base64DecodedByteLength, isValidBase64, contentDispositionAttachment, safeDownloadMimeType, clientSafeErrorMessage, listCookieStoreClaimOwners, listLiveSessionOwnerKeys } from './server/agent/browserWorker.ts';
 import { initDurableRegistries } from './server/agent/durableRegistries.ts';
 import { initDurableTurnStore, pruneDiskTurnCheckpoints, pruneDurableTurnCheckpoints } from './server/agent/durableTurnStore.ts';
 import { translateLivePage, normalizeTranslateLang } from './server/agent/liveTranslate.ts';
 import { registerLiveTabs } from './server/agent/liveKeepAlive.ts';
 import { searchWeb } from './server/agent/webSearch.ts';
 import { attachVoiceLive, closeAllVoiceLiveSessions, closeVoiceLiveSessionsForOwner, bindVoiceConversationId, VOICE_LIVE_MODELS } from './server/agent/voiceLive.ts';
-import { registerPairing, removePairing, revokePairing, listPairings, adoptOwnerPairing, isPairingRevoked, isOwnerPairing, ensurePairingRegistryReady, flushPairingRegistryToCloud, canOwnerCancelRevokedWork, relinquishOwnerPairing } from './server/agent/pairingRegistry.ts';
+import { registerPairing, removePairing, revokePairing, listPairings, adoptOwnerPairing, isPairingRevoked, isOwnerPairing, ensurePairingRegistryReady, flushPairingRegistryToCloud, canOwnerCancelRevokedWork, relinquishOwnerPairing, waitForPairingRegistryHydrated, onPairingRegistryHydrated, listRevokedPairingIds, setPairingReferenceProvider } from './server/agent/pairingRegistry.ts';
 import { attachLiveScreencast, closeLiveScreencastsForOwner, acquireLiveStreamSlot, releaseLiveStreamSlot } from './server/agent/liveScreencastProxy.ts';
 import { flushStoreSave } from './server/agent/nexusStore.ts';
 import { flushBuildCache } from './server/agent/buildCache.ts';
@@ -892,7 +892,13 @@ export async function startServer() {
   // cloud mirror), the same lazy-retry shape as the cookie routes.
   app.use('/api', toAsyncHandler(async (req, res, next) => {
     const url = req.originalUrl || '';
-    if (url.startsWith('/api/auth/') || url === '/api/health' || url.startsWith('/api/health?')) {
+    // R2-P3-S07-M1: POST /api/google/signin is exempt from the
+    // revocation refusal — its handler mints a fresh pairing for a
+    // revoked presentation (R2-P2-S07-M2), but the middleware used
+    // to 403 the known-revoked browser before that recovery ran.
+    const isGoogleSignin = req.method === 'POST'
+      && (url === '/api/google/signin' || url.startsWith('/api/google/signin?'));
+    if (url.startsWith('/api/auth/') || url === '/api/health' || url.startsWith('/api/health?') || isGoogleSignin) {
       next();
       return;
     }
@@ -1071,24 +1077,17 @@ export async function startServer() {
     await Promise.all([ensurePairingRegistryReady(), ensureCookieStoreClaimsReady()]);
     const pairingId = resolvePairingId(req);
     try { removePairing(pairingId || ''); } catch { /* registry write failed — unpair still succeeds */ }
-    await flushPairingRegistryToCloud();
-    // R2-P2-S07-M3: mirror the revoke handler's work/claim cleanup.
-    // Unpair used to leave detached/live turns, queued/working jobs,
-    // voice/screencast sessions and cookie-store claims running under
-    // the removed id — worse than revoked work, because the pump /
-    // resume revocation checks read a deleted record as not-revoked
-    // and the owner-cancel override requires a revoked record, so
-    // nobody could stop it. Removal above already cleared any owner
+    // R2-P3-S07-M2: cancel the pairing's work FIRST, before any
+    // flush/delete awaits — the cancels used to land after up to
+    // ~20 s of flushes, during which a turn could finish and the
+    // pump could even START a queued job (a deleted record reads
+    // not-revoked). R2-P2-S07-M3 cleanup set unchanged: detached/
+    // live turns, queued/working jobs, voice/screencast sessions,
+    // cookie-store claims. Removal above already cleared any owner
     // flag, so cancelTurnsForOwner matches this pairing exactly and
     // cannot touch legacy turns. Best-effort: unpair already succeeded.
     if (pairingId) {
       const unpairedOwner = ownerKeyForPairing(pairingId);
-      closeVoiceLiveSessionsForOwner(unpairedOwner).catch(() => undefined);
-      try { closeLiveScreencastsForOwner(unpairedOwner); } catch { /* unpair already recorded */ }
-      for (const store of ['google', 'site'] as const) {
-        if (getCookieStoreOwner(store) === unpairedOwner) releaseCookieStoreOwner(store);
-      }
-      await flushCookieStoreClaimsToCloud();
       try {
         // Guard: if the removal above failed and this pairing is
         // still recorded as owner, ownerMatches would also match
@@ -1099,7 +1098,14 @@ export async function startServer() {
         const { working } = await cancelJobsForPairing(pairingId);
         for (const jobId of working) cancelJobTurn(jobId);
       } catch { /* unpair already recorded */ }
+      closeVoiceLiveSessionsForOwner(unpairedOwner).catch(() => undefined);
+      try { closeLiveScreencastsForOwner(unpairedOwner); } catch { /* unpair already recorded */ }
+      for (const store of ['google', 'site'] as const) {
+        if (getCookieStoreOwner(store) === unpairedOwner) releaseCookieStoreOwner(store);
+      }
     }
+    await flushPairingRegistryToCloud();
+    if (pairingId) await flushCookieStoreClaimsToCloud();
     // R2-P1-S06-L9: mirror revoke — best-effort delete the pairing's
     // stored GitHub token and Google identity, so orphaned credentials
     // do not accumulate under an id nobody holds anymore (the cookie
@@ -1145,13 +1151,22 @@ export async function startServer() {
     const id = strVal(req.params.id);
     if (!id) return res.status(400).json({ error: 'pairing id is required' });
     if (!revokePairing(id)) return res.status(404).json({ error: 'Pairing not found or already revoked.' });
+    const revokedOwner = ownerKeyForPairing(id);
+    // R2-P3-S07-M2: stop the pairing's work FIRST — detached/live
+    // turns, queued/running jobs, voice and screencast sessions —
+    // before the flushes and credential deletes below (up to ~20 s
+    // of awaits during which the work kept running and could
+    // finish). R2-P1-S07-H1/R2 L-4 cleanup set unchanged.
+    try {
+      cancelTurnsForOwner(revokedOwner);
+    } catch { /* revocation already recorded */ }
+    try {
+      const { working } = await cancelJobsForPairing(id);
+      for (const jobId of working) cancelJobTurn(jobId);
+    } catch { /* revocation already recorded */ }
+    closeVoiceLiveSessionsForOwner(revokedOwner).catch(() => undefined);
+    try { closeLiveScreencastsForOwner(revokedOwner); } catch { /* revocation already recorded */ }
     await flushPairingRegistryToCloud();
-    // R2 L-4: revoking must also drop the pairing's live sessions — a
-    // revoked browser's open voice call / screencast stream would
-    // otherwise keep running after the revoke. Best-effort: the
-    // revocation itself is already recorded above.
-    closeVoiceLiveSessionsForOwner(ownerKeyForPairing(id)).catch(() => undefined);
-    try { closeLiveScreencastsForOwner(ownerKeyForPairing(id)); } catch { /* revocation already recorded */ }
     // R1 L9: revoking must also delete the pairing's stored GitHub
     // token — otherwise the encrypted token sits in Firestore under a
     // dead id indefinitely — and release any cookie-store claims it
@@ -1170,30 +1185,12 @@ export async function startServer() {
     // not here.)
     const identityDisconnected = await disconnectFirebaseIdentity(id).catch(() => ({ success: false }));
     if (!identityDisconnected.success) console.warn(`[pairings] Revoked pairing ${id}: its stored Google identity could not be deleted (the cloud store was unreachable — the sign-in is still stored).`);
-    const revokedOwner = ownerKeyForPairing(id);
     for (const store of ['google', 'site'] as const) {
       if (getCookieStoreOwner(store) === revokedOwner) releaseCookieStoreOwner(store);
     }
     // R2-P2-S07-L1: flush the release — a redeploy right after revoke
     // used to restore the claim from the cloud document.
     await flushCookieStoreClaimsToCloud();
-    // R2-P1-S07-H1: revoking must also stop the pairing's in-flight
-    // work — its detached/live chat turns and its queued/running
-    // background jobs — the same way voice/screencast are closed
-    // above. Without this the revoked browser's build kept running to
-    // completion, burning quota and writing files, and nobody could
-    // stop it (both cancel routes 403'd the owner too). Best-effort
-    // and server-side: the cancel routes' request-scoped ownership
-    // gates are bypassed here, and the jobs pump / runJobTurn /
-    // detached-turn start / boot resume re-check revocation so work
-    // that slips past this handler still never runs.
-    try {
-      cancelTurnsForOwner(revokedOwner);
-    } catch { /* revocation already recorded */ }
-    try {
-      const { working } = await cancelJobsForPairing(id);
-      for (const jobId of working) cancelJobTurn(jobId);
-    } catch { /* revocation already recorded */ }
     res.json({ success: true });
   }));
   // R3 S01 M-6: adopt a pairing into the owner set — the owner's own
@@ -6864,12 +6861,18 @@ service cloud.firestore {
   // with a fake Response that buffers SSE events. The job's chat history is
   // saved under its sessionId, so the user can reopen it like any chat.
   async function runJobTurn(job: Job): Promise<{ summary: string; previewUrl?: string; filesChanged?: string[]; tokenUsage?: Job['tokenUsage'] }> {
-    // R2-P2-S07-H1: hydrate before the revocation check below — the
-    // pump may pick a job up while a slow boot hydrate is still in
-    // flight, and isPairingRevoked against an unhydrated (on Render:
-    // wiped) registry reads a revoked pairing as live. Bounded +
-    // cooled down inside ensure*Ready; a no-op once hydrated.
-    await Promise.all([ensurePairingRegistryReady(), ensureSessionOwnersReady()]);
+    // R2-P3-S07-H3: background work waits for the hydrate to SETTLE
+    // (no request latency to protect) and fails closed — the job
+    // stays queued — when it has not within the bound. The bounded
+    // ensure timed out / cooled down and the revocation check below
+    // then read a wiped registry as live.
+    const [pairingHydrated, ownersHydrated] = await Promise.all([
+      waitForPairingRegistryHydrated(),
+      waitForSessionOwnersHydrated(),
+    ]);
+    if (!pairingHydrated || !ownersHydrated) {
+      throw new JobDeferredError('Pairing registry hydrate has not settled yet.');
+    }
     return new Promise((resolve, reject) => {
       // R2-P1-S07-H1: never run a job whose pairing was revoked after
       // the pump picked it up (defence in depth — the pump checks
@@ -7111,14 +7114,49 @@ service cloud.firestore {
   // (S07-H1). If the bound expires with a hydrate still in flight,
   // runJobTurn and the resume wrapper below re-await the ensures
   // (bounded, cooled down) before their revocation checks.
+  // R2-P3-S07-L2: the pairing cap prune must never evict a pairing
+  // still referenced by sessions, live jobs, cookie claims or live
+  // sessions (its data would stay usable while its record — the
+  // owner's revoke/adopt handle — vanished).
+  setPairingReferenceProvider(() => new Set([
+    ...listSessionOwnerKeys(),
+    ...referencedJobPairingIds(),
+    ...listCookieStoreClaimOwners(),
+    ...listLiveSessionOwnerKeys(),
+  ]));
+  // R2-P3-S07-H3: when the pairing hydrate first settles, stop any
+  // work started in the window under a pairing the cloud record
+  // says is revoked (turns/jobs/voice/screencast + cookie claims).
+  onPairingRegistryHydrated(() => {
+    for (const revokedId of listRevokedPairingIds()) {
+      const revokedOwner = ownerKeyForPairing(revokedId);
+      try { cancelTurnsForOwner(revokedOwner); } catch { /* best-effort */ }
+      void cancelJobsForPairing(revokedId)
+        .then(({ working }) => { for (const jobId of working) cancelJobTurn(jobId); })
+        .catch(() => undefined);
+      closeVoiceLiveSessionsForOwner(revokedOwner).catch(() => undefined);
+      try { closeLiveScreencastsForOwner(revokedOwner); } catch { /* best-effort */ }
+      void (async () => {
+        await ensureCookieStoreClaimsReady();
+        let released = false;
+        for (const store of ['google', 'site'] as const) {
+          if (getCookieStoreOwner(store) === revokedOwner) {
+            releaseCookieStoreOwner(store);
+            released = true;
+          }
+        }
+        if (released) await flushCookieStoreClaimsToCloud();
+      })().catch(() => undefined);
+    }
+  });
   await initDurableRegistries();
 
   wireNexusScheduler();
   startJobWorker(runJobTurn);
-  void (async () => {
-    await Promise.all([ensurePairingRegistryReady(), ensureSessionOwnersReady()]);
-    await resumeInterruptedChatTurns();
-  })().catch((e: unknown) => {
+  // R2-P3-S07-H3: resumeInterruptedChatTurns itself waits for the
+  // registries to settle and fails closed (checkpoints stay
+  // interrupted) when they have not.
+  void resumeInterruptedChatTurns().catch((e: unknown) => {
     console.error('[turnState] Failed to resume interrupted turns:', e);
   });
 

@@ -16,8 +16,10 @@
 // cloud save) — and is then pushed UP to the cloud at once. A stale
 // file never silently overrides a Firestore record.
 export interface CloudMirror<T> {
-  /** The cloud record, or null when no record exists / the cloud is
-   * unavailable / the stored shape fails validation. Never throws. */
+  /** The cloud record, or null when no record exists / the stored
+   * shape fails validation. THROWS on a transport failure
+   * (R2-P3-S07-H2/H3) so a hydrate can tell "empty" from "unread"
+   * and stay unsettled instead of settling on a guess. */
   load(): Promise<{ updatedAtMs: number; data: T } | null>;
   /** Persist a snapshot with its write time. Never throws (a failed
    * write resolves — the file still holds the snapshot and the next
