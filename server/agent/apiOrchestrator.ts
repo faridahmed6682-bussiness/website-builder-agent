@@ -8,7 +8,7 @@ import { serverTools, executeServerTool, isRecord, strField, listSessionHtmlFile
 import { getMcpTools, executeMcpTool, isMcpToolName, mcpToOpenAITools } from "../mcp/index.ts";
 import { matchSkillsForPrompt, getSkillByName } from "./skillsRegistry.ts";
 import { autoDeployWebsiteFromText, getNexusSystemInstruction, prepareGeminiHistoryAndLastMessage, type SystemInstructionOptions } from "./websiteDeployer.ts";
-import { routeTurnModel, turnReasoningEffort, classifyTask, modeTurnTask, pickPlanningEffort, planningChain, cheapChain, chatOnce, chatChain, firstCheapOpenRouterFreeModel, type PlanningEffort } from "./llmClient.ts";
+import { routeTurnModel, turnReasoningEffort, classifyTask, modeTurnTask, cheapChain, chatOnce, chatChain, firstCheapOpenRouterFreeModel, type PlanningEffort } from "./llmClient.ts";
 import { getRouterApiKey, isRouterKeyVisibleTo, NO_PROVIDER_KEYS_MESSAGE, NO_PROVIDER_KEYS_CODE, KEY_POOL_READ_FAILED_MESSAGE } from "../router/keys.ts";
 import { decideIntent, getCasualSystem, TASK_VERBS, URL_OR_CODE_RE, isMidTaskConfirmation, detectPreferredBuildStack, type BuildStack } from "./intentGate.ts";
 import { loadPerChatMemory, buildPerChatMemoryBlock, recordChatTurn } from "./perChatMemory.ts";
@@ -1336,7 +1336,7 @@ export function orchestratorTurnTask(prompt: string): TaskKind {
 // now covers 'coding' turns as well as 'chat' turns. The stored
 // Hydrogen primary is NOT prepended and Hydrogen sits LAST as a
 // fallback that should essentially never be reached. Hydrogen stays
-// for the planning invoker, debugging, review passes, and the parallel
+// for planning sub-calls, debugging, review passes, and the parallel
 // coders (codingChain, untouched) — the tool loop itself never burns
 // it. Planning turns keep Hydrogen first, unchanged. An explicit user
 // pick is always honored, and FREE_LLM_API_ROUTING=off preserves the
@@ -10979,7 +10979,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
         { status: 'running' }
       );
 
-      const buildExecCtx = (invoker: (sys: string, usr: string) => Promise<string>): ToolExecutionContext => {
+      const buildExecCtx = (): ToolExecutionContext => {
         // Multi-tab: seed the turn's live tabs from the Browser tab so the
         // agent can drive tabs the user opened (not only its own). The
         // active tab is the one the user is looking at (else the first).
@@ -11061,7 +11061,6 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           // loops' syncCheckpoint() carries it back into the
           // checkpoint, so a verdict survives key rotations.
           lastCompileVerdict: turnCheckpoint.compileVerdict,
-          llmInvoker: invoker,
           // Browse-job cancel: long worker polls check this every round so
           // a stopped turn ends the poll instead of hanging up to 10 min.
           // S13-H3: job turns also stop when their job is cancelled.
@@ -11134,14 +11133,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
             const candidateModel = geminiChain[modelIdx];
             usedModel = candidateModel;
             try {
-              const execCtx = buildExecCtx(async (sys, usr) => {
-                const subRes = await client.models.generateContent({
-                  model: candidateModel,
-                  contents: usr,
-                  config: { systemInstruction: sys },
-                });
-                return subRes.text || '';
-              });
+              const execCtx = buildExecCtx();
 
               fullText = await runGeminiAgentLoop(
                 client,
@@ -11181,14 +11173,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
                     // ERR-H3: same 120 s bound as the main-loop client.
                     httpOptions: { headers: { "User-Agent": "aistudio-build" }, timeout: 120_000 }
                   });
-                  const vExecCtx = buildExecCtx(async (sys, usr) => {
-                    const subRes = await client.models.generateContent({
-                      model: candidateModel,
-                      contents: usr,
-                      config: { systemInstruction: sys },
-                    });
-                    return subRes.text || '';
-                  });
+                  const vExecCtx = buildExecCtx();
                   fullText = await runGeminiAgentLoop(
                     client,
                     candidateModel,
@@ -11361,59 +11346,12 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
             ? { 'HTTP-Referer': 'https://nexus-ai.local', 'X-Title': 'Nexus AI' }
             : {};
 
-          // Planner sub-calls (Architect / Reviewer / debug analysis) run on
-          // the planning chain — strongest free reasoner, high effort by
-          // default, xhigh only for hard plans — with the same endpoint/key.
-          const execCtx = buildExecCtx(async (sys, usr) => {
-            const effort = pickPlanningEffort(usr);
-            const chain = planningChain();
-            let lastErr = '';
-            for (const model of chain) {
-              try {
-                noteModelAttempt(model, key.id);
-                // ERR-H3: bound the planner fetch — a hung provider
-                // used to stall the turn forever.
-                const subRes = await fetch(endpoint, {
-                  method: 'POST',
-                  signal: AbortSignal.timeout(60_000),
-                  headers: {
-                    'Authorization': `Bearer ${key.apiKey}`,
-                    'Content-Type': 'application/json',
-                    ...extraHeaders,
-                  },
-                  body: JSON.stringify({
-                    model,
-                    messages: [
-                      { role: 'system', content: sys },
-                      { role: 'user', content: usr },
-                    ],
-                    reasoning_effort: effort,
-                    stream: false,
-                  }),
-                });
-                const j: unknown = await subRes.json().catch(() => null);
-                const choicesArr = isRecord(j) && Array.isArray(j.choices) ? j.choices : null;
-                const firstChoice = choicesArr && isRecord(choicesArr[0]) ? choicesArr[0] : null;
-                const firstMsg = firstChoice && isRecord(firstChoice.message) ? firstChoice.message : null;
-                const content = (firstMsg ? strField(firstMsg, 'content') : undefined) || '';
-                if (subRes.ok && content) {
-                  recordModelSuccess(model);
-                  const pu = isRecord(j) && isRecord(j.usage) ? j.usage : null;
-                  const pTok = pu ? numField(pu, 'prompt_tokens') : undefined;
-                  const cTok = pu ? numField(pu, 'completion_tokens') : undefined;
-                  addLlmStep(usageLedger, { kind: 'plan', agent: 'planner', model, tier: costTierOfModel(model), promptTokens: pTok ?? estimateTokens(sys + usr), completionTokens: cTok ?? estimateTokens(content), estimated: !pu, note: 'planner sub-call' });
-                  return content;
-                }
-                recordModelFailure(model, subRes.status, subRes.headers.get('retry-after'));
-                const jErr = isRecord(j) && isRecord(j.error) ? j.error : null;
-                lastErr = (jErr ? strField(jErr, 'message') : undefined) || `HTTP ${String(subRes.status)}`;
-              } catch (e: unknown) {
-                lastErr = errMsgText(e, 'Unknown error');
-              }
-            }
-            console.warn(`[planner] All planning models failed: ${lastErr}`);
-            return '';
-          });
+          // R2-P2-S03-L4: the dead planner invoker that used to be
+          // constructed here (planning chain walked against this one
+          // key's endpoint, parking healthy foreign-provider models)
+          // is deleted — nothing ever consumed it; the OmO planner
+          // runs through chatOnce on the cheap chain.
+          const execCtx = buildExecCtx();
 
           const fullText = await streamOpenAICompatible(
             endpoint,
@@ -11743,14 +11681,6 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           sessionId,
           pairingId: req.pairingId ?? null,
           jobId: req.jobId,
-          llmInvoker: async (sys, usr) => {
-            const subRes = await client.models.generateContent({
-              model: fallbackModel,
-              contents: usr,
-              config: { systemInstruction: sys },
-            });
-            return subRes.text || '';
-          },
           isCancelled: () => isTurnCancelledFor({ sessionId, jobId: req.jobId, turnId }),
           onAgentStep: (agentStep) => {
             emitActionStep(sendEvent, agentStep.kind, agentStep.label, agentStep.detail, {

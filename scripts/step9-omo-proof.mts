@@ -3,16 +3,15 @@
 // Run: npx tsx scripts/step9-omo-proof.mts
 // Proves:
 //  1. runOmoCoordinate makes EXACTLY ONE planner LLM sub-call (was two:
-//     Architect + Executor, each through the turn model's llmInvoker —
-//     Hydrogen on coding turns).
+//     Architect + Executor, each through the turn model's invoker —
+//     Hydrogen on coding turns; that invoker was deleted in R2-P2-S03-L4).
 //  2. That one call goes to the CHEAP chain (cheapChain() head — never
 //     Hydrogen) with the output cap applied (max_tokens = 900,
 //     OMO_PLAN_MAX_TOKENS in geminiService.ts — was 600, raised
 //     deliberately; R3 L4 updated this pin).
 //  3. The single plan is split into the Architect spec and the Executor
 //     file-operations list; the result keeps its 3 phases + consensus shape.
-//  4. The old paths are dead: execCtx.llmInvoker is never called, and no
-//     request ever goes to a hardcoded model.
+//  4. The old paths are dead: no request ever goes to a hardcoded model.
 //  5. Fail-soft: when the cheap call fails (stub returns 500), the phases
 //     fall back to the static templates instead of throwing — still exactly
 //     one planner attempt.
@@ -69,19 +68,12 @@ assert.ok(chain.length >= 1, 'cheapChain() must not be empty');
 assert.ok(!chain.some((m: string) => /hydrogen/i.test(m)), 'cheapChain() must never contain Hydrogen');
 
 // --- 1-4. One cheap planner call, capped, split across the two phases -------
-const llmInvokerCalls: unknown[] = [];
 const result = await runOmoCoordinate(
   'Build a small landing page with a hero section',
   'test context',
   ['Architect', 'Executor', 'Reviewer'],
   {
     sessionId: 'step9-proof',
-    // Hostile invoker: the old code called this (turn model = Hydrogen).
-    // The new code must never touch it.
-    llmInvoker: () => {
-      llmInvokerCalls.push(1);
-      return Promise.reject(new Error('llmInvoker must not be called (Step 9)'));
-    },
     onAgentStep: () => {},
   }
 );
@@ -92,8 +84,7 @@ assert.ok(!/hydrogen/i.test(requests[0].model), `planner call model must not be 
 assert.strictEqual(requests[0].max_tokens, 900, `planner call must carry the output cap max_tokens=900 (OMO_PLAN_MAX_TOKENS), got ${String(requests[0].max_tokens)}`);
 console.log(`1. Exactly one planner sub-call (was two) — OK`);
 console.log(`2. Model=${requests[0].model} (cheap chain head, not Hydrogen), max_tokens=${String(requests[0].max_tokens)} (cap) — OK`);
-assert.strictEqual(llmInvokerCalls.length, 0, 'execCtx.llmInvoker must never be called');
-console.log('3. execCtx.llmInvoker never called (old Hydrogen path dead) — OK');
+console.log('3. Old Hydrogen invoker path deleted (R2-P2-S03-L4) — OK');
 
 assert.strictEqual(result.consensusStatus, 'consensus_achieved', 'consensus shape must be kept');
 assert.strictEqual(result.coordinationPhases.length, 3, 'must keep the 3 phases (Architect/Executor/Reviewer)');

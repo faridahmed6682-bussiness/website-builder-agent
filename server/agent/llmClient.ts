@@ -212,7 +212,11 @@ function verifiedEnvChain(varName: string): string[] | null {
   const verified = verifyLive(override);
   const dropped = override.filter((m) => !verified.includes(m) && !m.startsWith('auto:'));
   if (dropped.length) console.warn(`[llm] Env ${varName} models not in the live catalog, dropped: ${dropped.join(', ')}`);
-  const kept = [...verified, ...override.filter((m) => m.startsWith('auto:'))];
+  // R2-P2-S03-L5: preserve the operator's order (an auto: entry placed
+  // first stays first) and dedupe, first occurrence wins — the old
+  // [...verified, ...auto] moved auto: entries to the end and kept
+  // duplicates, so one model could be attempted twice per call.
+  const kept = [...new Set(override.filter((m) => m.startsWith('auto:') || verified.includes(m)))];
   return kept.length ? kept : null;
 }
 
@@ -325,7 +329,18 @@ export interface ChatOnceOptions {
   imageMime?: string;
   chain?: string[];
   maxTokens?: number;
+  /** Per-attempt budget on the external path; whole-call budget on the
+   * embedded path unless overallTimeoutMs is also given. An explicit
+   * value is honoured as-is (no 5 s floor — R2-P2-S03-L1: a
+   * deadline-capped caller passing <5 s of remaining budget must not
+   * be silently granted 5 s). Default 60 s, capped at 120 s. */
   timeoutMs?: number;
+  /** R2-P2-S03-L1: cap for the WHOLE chain on both paths. Deadline-
+   * capped callers (OmO planner, liveTranslate) pass their remaining
+   * budget here so external failover cannot run past the deadline
+   * (the old external budget was min(chain x timeoutMs, 180 s)
+   * regardless of the caller's deadline). */
+  overallTimeoutMs?: number;
   /**
    * ERR-L2: the caller's abort signal (a Stop, or an outer timeout).
    * Threaded into the embedded router (RouterChatRequest.signal) and
@@ -392,14 +407,23 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
   // (server/router/) serves the request. The router does its own
   // quality-ordered failover, so one call here walks the whole chain.
   const useEmbeddedRouter = !baseUrl || !apiKey;
-  const chain = opts.chain?.length ? opts.chain : chatChain();
-  const timeoutMs = Math.min(Math.max(opts.timeoutMs || 60000, 5000), 120000);
+  const chain = [...new Set(opts.chain?.length ? opts.chain : chatChain())];
+  // R2-P2-S03-L1: the 5 s floor applies only to the default — an
+  // explicit smaller timeoutMs is a deadline-capped caller's remaining
+  // budget and is honoured as given.
+  const timeoutMs = opts.timeoutMs !== undefined
+    ? Math.min(Math.max(opts.timeoutMs, 1), 120000)
+    : 60000;
   // ORC-M7: an OVERALL deadline for the whole chain — the old code gave
   // every model its own full timeoutMs, so a 12-model chain could run
   // 12x the budget (up to 24 min). The deadline caps the total at
   // min(chain.length * timeoutMs, 180s); each attempt gets only the
   // time left on it, and no new attempt starts once it is spent.
-  const overallBudgetMs = Math.min(chain.length * timeoutMs, 180_000);
+  const overallBudgetMs = Math.min(
+    chain.length * timeoutMs,
+    180_000,
+    ...(opts.overallTimeoutMs !== undefined ? [Math.max(opts.overallTimeoutMs, 1)] : []),
+  );
   const deadlineMs = Date.now() + overallBudgetMs;
   const remainingMs = (): number => deadlineMs - Date.now();
   const userContent: MessageContent = opts.imageBase64
@@ -426,7 +450,13 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
     // another full timeout. The caller's own signal is combined with
     // it, so a Stop cancels the in-flight provider fetch too.
     const controller = new AbortController();
-    const embeddedTimeoutMs = Math.min(timeoutMs, Math.max(remainingMs(), 1));
+    // R2-P2-S03-L1: with an explicit overall cap the embedded call may
+    // use the whole remaining budget (per-attempt bounds below keep a
+    // hung attempt from eating it); without one, timeoutMs stays the
+    // whole-call budget as before.
+    const embeddedTimeoutMs = opts.overallTimeoutMs !== undefined
+      ? Math.max(remainingMs(), 1)
+      : Math.min(timeoutMs, Math.max(remainingMs(), 1));
     // R2-P1-S03-L3: a plain Error, NOT AbortError — a router timeout
     // must be distinguishable by name from a real caller abort (user
     // Stop), which propagates as AbortError. The external path already
@@ -440,6 +470,10 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
     try {
       ({ response, model: usedModel } = await routeChatCompletion({
         model: chain[0],
+        // R2-P2-S03-M1: the caller's FULL chain constrains embedded
+        // failover — passing only the head let the router re-derive a
+        // quality chain and burn Hydrogen on a cheap-only sub-call.
+        chain,
         messages,
         max_tokens: opts.maxTokens || 4000,
         reasoning_effort: opts.reasoningEffort,
@@ -450,7 +484,13 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
         ownerKey: opts.ownerKey,
         googleSub: opts.googleSub ?? undefined,
         signal,
-        ...(opts.perAttemptTimeoutMs ? { perAttemptTimeoutMs: opts.perAttemptTimeoutMs } : {}),
+        // R2-P2-S03-M3: default a per-attempt bound when the caller
+        // did not set one and failover exists, so one hung attempt
+        // cannot consume the whole call budget (half the budget,
+        // capped at 45 s like parallelBuild; small deadline-capped
+        // budgets scale down instead of flooring at 10 s).
+        perAttemptTimeoutMs: opts.perAttemptTimeoutMs
+          ?? (chain.length > 1 ? Math.min(45_000, Math.max(1_000, Math.floor(embeddedTimeoutMs / 2))) : undefined),
       }));
     } finally {
       clearTimeout(timer);
@@ -509,6 +549,11 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
   // per model.
   let transportFailures = 0;
   for (const model of chain) {
+    // R2-P2-S03-L3: a pre-aborted caller signal counts no phantom
+    // attempt — check before noteModelAttempt, not after the fetch
+    // rejects. The abort reason surfaces unchanged (AbortError for a
+    // user Stop).
+    if (opts.signal?.aborted) throw opts.signal.reason;
     // ORC-M7: no new attempt starts once the overall deadline is spent.
     if (remainingMs() <= 0) {
       lastErr = new Error(`LLM chain deadline spent (${String(overallBudgetMs)}ms); no further model attempted.`);
@@ -526,6 +571,7 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
       // ORC-M7: per-attempt timeout — declared here so the catch below
       // can name it in the timeout message.
       let attemptTimeoutMs = timeoutMs;
+      const attemptStartedMs = Date.now();
       try {
         const controller = new AbortController();
         // ORC-M7: this attempt gets only the time left on the overall
@@ -550,10 +596,12 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
         } finally {
           clearTimeout(timer);
         }
-        // ORC-M7: the body read is bounded by the remaining deadline
-        // too — headers arriving in time must not let a stalled body
-        // run past the budget. Named AbortError so the catch below
-        // treats it as a model timeout (next model), not a crash.
+        // ORC-M7 + R2-P2-S03-L2: the body read is bounded by THIS
+        // attempt's deadline (attempt start + attemptTimeoutMs), not
+        // the whole remaining chain budget — a headers-fast/body-stall
+        // model used to eat every later model's budget. Named
+        // AbortError so the catch below treats it as a model timeout
+        // (next model), not a crash.
         let textTimer: ReturnType<typeof setTimeout> | undefined;
         let text: string;
         try {
@@ -564,7 +612,7 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
                 const err = new Error(`Model ${model} body read timed out`);
                 err.name = 'AbortError';
                 reject(err);
-              }, Math.max(remainingMs(), 1));
+              }, Math.max(Math.min(remainingMs(), attemptStartedMs + attemptTimeoutMs - Date.now()), 1));
             }),
           ]);
         } finally {
@@ -687,7 +735,14 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
         // ORC-M7: the second transport failure throws instead of walking
         // the rest of the chain (a dead network must not burn a timeout
         // per model).
-        if (/fetch failed|ECONNREFUSED|ENOTFOUND|EAI_AGAIN/i.test(caughtMessage(err))) {
+        // R2-P2-S03-L7: the wider network-error shapes (mirroring the
+        // orchestrator's NETWORK_ERROR_RE minus abort/timeout, handled
+        // above) — a mid-body reset surfaces as ECONNRESET / socket
+        // hang up / terminated, not "fetch failed", and used to abandon
+        // the chain. Record a no-status failure so the dead head model
+        // does not keep its health and head the next call too.
+        if (/fetch failed|network error|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EPIPE|socket hang ?up|connection (reset|aborted|closed)|undici|terminated/i.test(caughtMessage(err))) {
+          recordModelFailure(model, undefined, null, caughtMessage(err));
           transportFailures += 1;
           if (transportFailures >= 2) throw lastErr;
           break; // next model, once
@@ -763,8 +818,11 @@ export function classifyTask(prompt: string): 'coding' | 'reasoning' | 'chat' {
   // bare language word never classifies a prompt as coding on its own.
   const codingRe =
     /(\bbuild\b|\bmake\b|\bcreate\b|\bwebsite\b|\bweb[ -]?site\b|\bweb[ -]?app\b|\bapp\b|\bpage\b|\blanding\b|\bshop\b|\bstore\b|\bdashboard\b|\bportfolio\b|\bgame\b|\bcode\b|\bcoding\b|\bfix\b|\bbug\b|\berror\b|\bdebug\b|\bdeploy\b|\bhtml\b|\bcss\b|\bjavascript\b|\btypescript\b|\breact\b|\bcomponent\b|\bfunction\b|\bapi\b|\bdatabase\b|\bfirebase\b|\bbutton\b|\bform\b|\blayout\b|\bdesign\b|\bclone\b|\bimport\b|\brepo\b|\bgithub\b|\bpreview\b|\bedit\b|\bchange\b|\bupdate\b|\badd\b|\bremove\b|\bstyle\b|\bresponsive\b|\bpwa\b|\binstall\b|বানাও|বানান|তৈরি\s*করো|তৈরি\s*কর|ঠিক\s*করো|ঠিক\s*কর|সাইট|অ্যাপ|কোড|ওয়েবসাইট|দোকান|গেম|ড্যাশবোর্ড)/;
+  // R2-P2-S03-L6: whole-word matching like codingRe above — bare
+  // substrings routed "plant" / "thinking of you" / "reasonable price"
+  // to the planning/Hydrogen chain.
   const reasoningRe =
-    /(why|compare|versus|vs\.?|analyse|analyze|reason|think|plan|decide|which is better|pros and cons|trade-?off|proof|calculate|math|research|strategy|should i|what if|evaluate|review my)/;
+    /\b(why|compare|versus|vs\.?|analyse|analyze|reason|think|plan|decide|which is better|pros and cons|trade-?off|proof|calculate|math|research|strategy|should i|what if|evaluate|review my)\b/;
   // NOTE (STEP 7, P1/F4): "explain" is deliberately NOT here. Pure
   // explanations are routed to one direct cheap-model answer by the intent
   // gate; if one ever reaches the loop, it is 'chat' (cheap chain), not

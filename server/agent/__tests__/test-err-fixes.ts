@@ -95,8 +95,11 @@ await check('main-loop + fallback Gemini clients carry a 120 s httpOptions timeo
   const hits = orchSrc.match(/timeout: 120_000/g) || [];
   assert.ok(hits.length >= 3, `expected >= 3 planner-client 120 s timeouts, found ${hits.length}`);
 });
-await check('OpenAI-loop raw fetch carries AbortSignal.timeout(60_000)', () => {
-  assert.ok(orchSrc.includes('signal: AbortSignal.timeout(60_000),'), 'the planner fetch must be bounded');
+await check('dead OpenAI-loop planner fetch is gone (R2-P2-S03-L4)', () => {
+  // The 60 s-bounded raw planner fetch lived in the dead llmInvoker;
+  // the real OmO planner runs through chatOnce with its own timeout +
+  // overall cap (geminiService), so no unbounded planner fetch remains.
+  assert.ok(!orchSrc.includes('signal: AbortSignal.timeout(60_000),'), 'the dead planner fetch must stay deleted');
 });
 
 // ---------------------------------------------------------------- ERR-H4
@@ -196,7 +199,7 @@ await check('RouterChatRequest carries a signal into callProvider (source)', () 
   assert.ok(providersSrc.includes('AbortSignal.any([req.signal, AbortSignal.timeout(timeoutMs)])'), 'callProvider must combine the caller signal with the per-call timeout');
   assert.ok(routerSrc.includes('if (req.signal?.aborted)'), 'a caller abort must stop the router failover loop at once');
 });
-await check('chatOnce with an already-aborted signal rejects fast and aborts the fetch', async () => {
+await check('chatOnce with an already-aborted signal rejects fast and fetches nothing', async () => {
   process.env.GEMINI_API_KEYS = 'fake-gemini-key-for-err-l2';
   const { chatOnce } = await import('../llmClient.ts');
   const seenSignals: Array<AbortSignal | undefined> = [];
@@ -221,8 +224,10 @@ await check('chatOnce with an already-aborted signal rejects fast and aborts the
     const elapsed = Date.now() - started;
     assert.ok(thrown, 'chatOnce must reject on an aborted signal');
     assert.ok(elapsed < 3000, `an aborted chatOnce must fail fast, took ${elapsed}ms`);
-    assert.ok(seenSignals.length >= 1, 'the provider fetch must have been attempted');
-    assert.ok(seenSignals.some((s) => s?.aborted), 'the fetch signal must be aborted (the router call must stop, not run on)');
+    // R2-P2-S03-L3: a pre-aborted call counts no phantom attempt —
+    // no provider fetch may run at all (the old behaviour fetched
+    // with an already-aborted signal and counted the attempt).
+    assert.strictEqual(seenSignals.length, 0, 'no provider fetch may run for a pre-aborted call');
   } finally {
     (globalThis as { fetch: typeof fetch }).fetch = realFetch;
     process.env.GEMINI_API_KEYS = '';

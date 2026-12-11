@@ -623,6 +623,34 @@ function taskOfRequest(req: RouterChatRequest): TaskKind {
   return classified === 'reasoning' ? 'planning' : classified;
 }
 
+/** R2-P2-S03-M2: is a non-streaming 200 body a usable reply? Unparseable
+ * JSON, or a choice with neither text content nor tool/function calls,
+ * is a model failure — it must fail over, not be credited as a success
+ * (the old code recorded success before anyone checked the content, so
+ * one empty reply ended the sub-call and kept the model chain head).
+ * Tool calls with empty text are a valid reply and stay usable. */
+function nonStreamReplyUsable(text: string): { usable: boolean; reason: string } {
+  let body: unknown;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    return { usable: false, reason: 'unparseable JSON' };
+  }
+  if (!isRecord(body) || !Array.isArray(body.choices)) return { usable: false, reason: 'empty reply' };
+  const first: unknown = body.choices[0];
+  if (!isRecord(first) || !isRecord(first.message)) return { usable: false, reason: 'empty reply' };
+  const message = first.message;
+  if (Array.isArray(message.tool_calls) && message.tool_calls.length) return { usable: true, reason: '' };
+  if (isRecord(message.function_call)) return { usable: true, reason: '' };
+  const content = message.content;
+  const out = typeof content === 'string'
+    ? content
+    : Array.isArray(content)
+      ? content.map((part: unknown) => (isRecord(part) && typeof part.text === 'string' ? part.text : '')).join('')
+      : '';
+  return out.trim() ? { usable: true, reason: '' } : { usable: false, reason: 'empty reply' };
+}
+
 class RouterCodedError extends Error {
   code: string;
   constructor(message: string, code: string) {
@@ -666,6 +694,17 @@ async function refundDailyUseSafe(provider: RouterProvider, key: string, googleS
 }
 
 export async function routeChatCompletion(req: RouterChatRequest): Promise<RoutedResult> {
+  // R2-P2-S03-L3: a pre-aborted caller signal counts no phantom
+  // attempt — check unconditionally before any pool read / key loop
+  // (the old check was skipped until attemptedAnyKey, so an abort
+  // during pool reads still counted an attempt + reserve/refund).
+  const throwIfCallerAborted = (): void => {
+    if (!req.signal?.aborted) return;
+    throw req.signal.reason instanceof Error
+      ? req.signal.reason
+      : new DOMException('The operation was aborted.', 'AbortError');
+  };
+  throwIfCallerAborted();
   await loadUsage();
   // NO KEYS AT ALL: answer immediately in Bengali and point at the Keys
   // tab. Never rotate through keyless providers and never surface a
@@ -777,24 +816,46 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
       ordered.push(e.model);
     }
   };
-  pushChain(getChainForTask(task, 'gemini', 12));
-  pushChain(getChainForTask(task, undefined, 40));
-  // The explicitly requested model goes first when it is keyed and live.
-  // L2 (R1): non-generative models (embeddings, Decision 1) are never
-  // a text chain head, even when explicitly requested.
-  // F5 (R2): liveness is part of the gate — see explicitModelGoesFirst.
-  if (explicitModelGoesFirst(model, seenModels, keyedProviders)) {
-    ordered.unshift(model);
-  } else if (seenModels.has(model)) {
-    ordered.splice(ordered.indexOf(model), 1);
-    ordered.unshift(model);
+  // R2-P2-S03-M1: a caller-supplied chain is a CONSTRAINT, not a hint.
+  // Failover stays inside it, in caller order (auto: entries resolved,
+  // excluded / non-generative / unkeyed / known-dead entries dropped) —
+  // the old code passed only the head and re-derived a quality chain
+  // here, so a cheap-only planner/casual/vision sub-call failed over
+  // to Hydrogen. No chain (the /v1 mount) keeps the derivation below.
+  const callerChain = (req.chain ?? []).filter((m) => typeof m === 'string' && m.length > 0);
+  if (callerChain.length) {
+    const catalogKnown = listCatalogIds().length > 0;
+    for (const entry of callerChain) {
+      const resolved = entry.startsWith('auto:') ? resolveAutoModel(entry) : entry;
+      if (seenModels.has(resolved) || isModelExcluded(resolved) || isNonGenerativeModel(resolved)) continue;
+      if (catalogKnown && !isModelLive(resolved)) continue;
+      const entryProvider = providerOfModel(resolved);
+      if (entryProvider === 'freellmapi' || !keyedProviders.has(entryProvider)) continue;
+      seenModels.add(resolved);
+      ordered.push(resolved);
+    }
+  } else {
+    pushChain(getChainForTask(task, 'gemini', 12));
+    pushChain(getChainForTask(task, undefined, 40));
+    // The explicitly requested model goes first when it is keyed and live.
+    // L2 (R1): non-generative models (embeddings, Decision 1) are never
+    // a text chain head, even when explicitly requested.
+    // F5 (R2): liveness is part of the gate — see explicitModelGoesFirst.
+    if (explicitModelGoesFirst(model, seenModels, keyedProviders)) {
+      ordered.unshift(model);
+    } else if (seenModels.has(model)) {
+      ordered.splice(ordered.indexOf(model), 1);
+      ordered.unshift(model);
+    }
   }
   // M4 (R1): cold boot — the catalog is empty, so the chain above holds
   // at most the single explicit model. Append the cold-boot default list
   // (ROUTER_COLD_BOOT_MODELS), filtered by keyed provider, so one
   // dead/rate-limited model does not end the turn. F6 (R2): the list is
   // no longer Gemini-only — Groq/OpenRouter-only setups get depth too.
-  if (ordered.length <= 1) {
+  // R2-P2-S03-M1: never pad a caller-constrained chain with cold-boot
+  // models (Hydrogen heads that list) — the constraint is the point.
+  if (!callerChain.length && ordered.length <= 1) {
     for (const fallback of ROUTER_COLD_BOOT_MODELS) {
       if (seenModels.has(fallback) || isModelExcluded(fallback) || isNonGenerativeModel(fallback)) continue;
       // L5 (slice 23): a 'freellmapi' id has no provider in this router.
@@ -824,14 +885,8 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
   let attemptedAnyKey = false;
   let poolSkippedModel = false;
   let keysEmptyMidTurn = false;
-  const throwIfCallerAborted = (): void => {
-    if (!req.signal?.aborted) return;
-    throw req.signal.reason instanceof Error
-      ? req.signal.reason
-      : new DOMException('The operation was aborted.', 'AbortError');
-  };
   for (let modelIdx = 0; modelIdx < ordered.length; modelIdx++) {
-    if (attemptedAnyKey) throwIfCallerAborted();
+    throwIfCallerAborted();
     const chainModel = ordered[modelIdx];
     model = chainModel;
     const provider = providerOfModel(model);
@@ -891,7 +946,7 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
       ? [pinned, ...keysForModel.filter((k) => k !== pinned)]
       : keysForModel;
     for (let keyIdx = 0; keyIdx < orderedKeys.length; keyIdx++) {
-      if (attemptedAnyKey) throwIfCallerAborted();
+      throwIfCallerAborted();
       const key = orderedKeys[keyIdx];
       attemptedAnyKey = true;
       noteModelAttempt(model, key.id);
@@ -931,7 +986,7 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
       const hasMoreFallback = keyIdx + 1 < orderedKeys.length || modelIdx + 1 < ordered.length;
       const attemptTimeoutMs =
         hasMoreFallback && req.perAttemptTimeoutMs && req.perAttemptTimeoutMs > 0
-          ? Math.min(120000, Math.max(5000, req.perAttemptTimeoutMs))
+          ? Math.min(120000, Math.max(1000, req.perAttemptTimeoutMs))
           : 120000;
       try {
         const res = await callProvider(provider, model, req, key.key, attemptTimeoutMs);
@@ -959,6 +1014,20 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
               throw new Error(`Model ${model} response exceeds the ${String(Math.round(ROUTER_BODY_MAX_BYTES / 1024 / 1024))} MB size cap`);
             }
             const text = capped.text;
+            // R2-P2-S03-M2: validate BEFORE recording success. An
+            // empty/unparseable reply is a model failure: record it,
+            // count the delivered key use once (quota was consumed,
+            // key stays live — same accounting as the oversize body
+            // above), and break to the next model instead of returning
+            // it as a credited success.
+            const reply = nonStreamReplyUsable(text);
+            if (!reply.usable) {
+              recordModelFailure(model, res.status, null, reply.reason);
+              await recordRouterKeySuccess(key.id, { alreadyReserved: true }, key.googleSub ?? req.googleSub ?? undefined, key.key);
+              successRecorded = true;
+              lastErr = new Error(`Model ${model} returned ${reply.reason === 'empty reply' ? 'an empty reply' : 'unparseable JSON'}; trying next in chain.`);
+              break;
+            }
             recordModelSuccess(model);
             await recordRouterKeySuccess(key.id, { alreadyReserved: true }, key.googleSub ?? req.googleSub ?? undefined, key.key);
             successRecorded = true;
@@ -1060,6 +1129,12 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
           await refundReservationOnce();
         }
         lastErr = err instanceof Error ? err : new Error(String(err));
+        // R2-P2-S03-M3: a timeout breaks to the NEXT MODEL, not the
+        // next key — rotating keys on a hung model multiplies the
+        // per-attempt bound by the key count (10 keys x half the call
+        // budget) and no failover ever fits. A hang is a model/provider
+        // signal; 429 remains the key-rotation signal above.
+        if (isTimeout) break;
       }
     }
   }

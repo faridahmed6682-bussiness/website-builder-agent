@@ -29,7 +29,7 @@ import { fetchAllowlisted, isSsrfRefusal, isPrivateOrReservedIp } from "./ssrfFe
 import { readCappedBodyText, readCappedBodyTextOrThrow } from "./cappedBody.ts";
 import { recordLesson } from "./lessons.ts";
 import { createJob } from "./jobs.ts";
-import { chatOnce, cheapChain } from "./llmClient.ts";
+import { chatOnce, cheapChain, pickPlanningEffort } from "./llmClient.ts";
 import { loadStore, saveStoreSoon, newId } from "./nexusStore.ts";
 import { addLlmStep, costTierOfModel, estimateTokens, type TurnUsage } from "./usage.ts";
 import { getServerAuthToken } from "../auth.ts";
@@ -84,7 +84,6 @@ export interface ToolExecutionContext {
   liveSessionId?: string;
   liveSessionUrl?: string;
   liveSessions?: Array<{ id: string; url?: string }>;
-  llmInvoker?: (systemPrompt: string, userPrompt: string) => Promise<string>;
   onAskQuestion?: (questions: AskQuestionItem[]) => Promise<AskQuestionAnswerPayload>;
   /** Parallel multi-agent build (2026-11-29): set once the parallel coders
    * ran this turn, so a second omo_coordinate call in the same turn does not
@@ -2614,8 +2613,9 @@ export async function runClawPrompt(prompt: string, role: string = 'developer', 
 
 // STEP 9 (P1-2): omo_coordinate makes ONE planner sub-call on the CHEAP
 // chain (never Hydrogen) with an output cap. The old code made TWO sub-calls
-// through execCtx.llmInvoker — the turn model's invoker (Hydrogen on coding
-// turns) — plus a hardcoded gemini-3.5-flash-lite fallback. The single
+// through the turn model's invoker (Hydrogen on coding turns) — that dead
+// invoker interface was deleted in R2-P2-S03-L4 — plus a hardcoded
+// gemini-3.5-flash-lite fallback. The single
 // combined plan covers both the Architect spec and the Executor
 // file-operations list; the two phases split it on the "FILE OPERATIONS:"
 // marker. H2: when the cheap call is unavailable (no keys / router
@@ -2866,26 +2866,43 @@ export async function runReviewerBaselineTsc(
   }
 }
 
+/** R2-P2-S03-M4: the OmO planner's workspace snapshot describes the
+ * SESSION project (projects/<sessionId>/ via resolveBaselineProjectDir,
+ * the same resolution the Reviewer baseline uses), never the server
+ * repo at process.cwd() — the old snapshot grounded every plan in the
+ * website-builder-agent tree (server/, src/, projects/). No session
+ * dir yet (fresh build) says so plainly instead of inventing context.
+ * Best-effort: any read failure degrades to the fresh label. */
+export async function omoWorkspaceSnapshot(sessionId: string | undefined, repoRoot: string = process.cwd()): Promise<string> {
+  const fresh = 'Project: fresh session project (no files yet)\nTop-level entries: (none)';
+  try {
+    const projectDir = await resolveBaselineProjectDir(sessionId, repoRoot);
+    if (!projectDir) return fresh;
+    const pkgRaw = await fs.readFile(path.join(projectDir, 'package.json'), 'utf-8').catch(() => '');
+    const pkg: unknown = pkgRaw ? (JSON.parse(pkgRaw) as unknown) : null;
+    const pkgName = isRecord(pkg) && typeof pkg.name === 'string' ? pkg.name : 'session project';
+    const topEntries = await fs.readdir(projectDir, { withFileTypes: true });
+    const topList = topEntries
+      .filter(e => !['node_modules', '.git', 'dist'].includes(e.name))
+      .map(e => (e.isDirectory() ? `${e.name}/` : e.name))
+      .slice(0, 30)
+      .join(', ');
+    if (!topList) return fresh;
+    return `Project: ${pkgName}\nTop-level entries: ${topList}`;
+  } catch {
+    return fresh;
+  }
+}
+
 export async function runOmoCoordinate(
   task: string,
   context?: string,
   subAgents: string[] = ['Architect', 'Executor', 'Reviewer'],
   execCtx?: ToolExecutionContext
 ) {
-  // Gather real workspace context for sub-agents
-  let workspaceSnapshot = '';
-  try {
-    const pkgRaw = await fs.readFile(path.resolve(process.cwd(), 'package.json'), 'utf-8').catch(() => '');
-    const pkg: unknown = pkgRaw ? (JSON.parse(pkgRaw) as unknown) : null;
-    const pkgName = isRecord(pkg) && typeof pkg.name === 'string' ? pkg.name : 'workspace';
-    const topEntries = await fs.readdir(process.cwd(), { withFileTypes: true });
-    const topList = topEntries
-      .filter(e => !['node_modules', '.git', 'dist'].includes(e.name))
-      .map(e => (e.isDirectory() ? `${e.name}/` : e.name))
-      .slice(0, 30)
-      .join(', ');
-    workspaceSnapshot = `Project: ${pkgName}\nTop-level entries: ${topList}`;
-  } catch { /* workspace snapshot is best-effort — the static plan still works */ }
+  // Gather real workspace context for sub-agents — the SESSION
+  // project's snapshot (R2-P2-S03-M4), never the server repo's.
+  const workspaceSnapshot = await omoWorkspaceSnapshot(execCtx?.sessionId);
 
   // ONE planner sub-call on the cheap chain (cheapChain() — live-verified
   // cheap seeds + auto:fast floor, never Hydrogen, never a hardcoded model
@@ -2917,7 +2934,15 @@ export async function runOmoCoordinate(
       user: plannerUser,
       chain: cheapChain(),
       maxTokens: OMO_PLAN_MAX_TOKENS,
+      // R2-P2-S03-L4: planning effort reaches the real planner call
+      // (it used to reach only the dead invoker). The external path
+      // retries once without it on a 400; the embedded router maps
+      // xhigh -> high.
+      reasoningEffort: pickPlanningEffort(task),
       timeoutMs: Math.min(OMO_PLAN_TIMEOUT_MS, Math.max(turnRemainingMs(), 1)),
+      // R2-P2-S03-L1: the turn deadline caps the WHOLE chain on both
+      // paths, not just one external attempt.
+      overallTimeoutMs: Math.min(OMO_PLAN_TIMEOUT_MS, Math.max(turnRemainingMs(), 1)),
       signal: plannerAbort.signal,
       // R1 M2: the planner runs on the calling pairing's own keys (+
       // shared env keys), like every other turn-scoped router call.

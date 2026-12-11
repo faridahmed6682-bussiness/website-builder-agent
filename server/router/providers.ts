@@ -17,6 +17,16 @@ import type { RouterProvider } from './keys.ts';
 
 export interface RouterChatRequest {
   model: string;
+  /**
+   * R2-P2-S03-M1: the caller's full failover chain, in order. When
+   * present, embedded failover stays INSIDE this chain (auto: entries
+   * resolved, unkeyed/excluded/non-generative entries dropped) instead
+   * of re-deriving a quality-ordered chain from the classified task —
+   * a cheap-only sub-call (planner/casual/vision) must never fail over
+   * to Hydrogen. Absent for the /v1 mount, which keeps today's
+   * derivation. `model` stays the chain head for existing callers.
+   */
+  chain?: string[];
   // OpenAI-compatible chat payloads — the router only JSON-serialises them
   // (and narrows message records where it needs to), so `unknown` is the
   // honest type; callers pass their own concrete message/tool shapes.

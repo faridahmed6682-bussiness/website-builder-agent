@@ -185,6 +185,9 @@ export async function translateText(
         chain,
         maxTokens: 4000,
         timeoutMs: Math.min(60000, remainingMs),
+        // R2-P2-S03-L1: the overall translate budget caps the whole
+        // chain on both paths, not just one external attempt.
+        overallTimeoutMs: remainingMs,
       });
       translated = result.text;
     } catch {
