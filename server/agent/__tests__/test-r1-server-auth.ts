@@ -354,12 +354,15 @@ await check('memory status: non-legacy callers get no uid (local mode + cloud br
 // static mount is inside startServer and cannot be imported).
 // ---------------------------------------------------------------------------
 await check('projects serving: first path segment is ownership-checked before the static mount', () => {
+  // R2P3-S22-M1: the segment is derived from the CANONICAL path
+  // (symlink target + directory index.html), and every segment is
+  // ownership-checked — stricter than the lexical first segment.
   assert.ok(
-    serverSrc.includes("if (!ownerMatches(getSessionOwner(segment) ?? 'legacy', ownerKeyForPairing(resolvePairingId(req))))"),
+    serverSrc.includes("if (seg && !ownerMatches(getSessionOwner(seg) ?? 'legacy', callerKey))"),
     'the /projects middleware must 403 a foreign session id (owner pairing may still fetch legacy-owned sessions, R3 S01 C-1)',
   );
   const projectsIdx = serverSrc.indexOf("app.use('/projects', express.static");
-  const guardIdx = serverSrc.indexOf("getSessionOwner(segment) ?? 'legacy'");
+  const guardIdx = serverSrc.indexOf("getSessionOwner(seg) ?? 'legacy'");
   assert.ok(guardIdx !== -1 && guardIdx < projectsIdx, 'the ownership check must run before express.static');
 });
 
