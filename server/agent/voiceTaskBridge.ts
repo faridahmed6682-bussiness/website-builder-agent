@@ -29,6 +29,8 @@
 // so this file adds no import cycle (voiceLive itself imports nothing
 // from here at runtime).
 import { decideIntent, type MidTaskState } from './intentGate.ts';
+import { isKeyPoolReadFailed } from './userKeyPools.ts';
+import { isGoogleIdentityReadError } from './googleSignIn.ts';
 import {
   runChatTurnAsText,
   type ChatTurnResult,
@@ -66,7 +68,24 @@ export function createVoiceTurnExecutor(
     const state: MidTaskState | undefined = req.calledAnyTool
       ? { calledAnyTool: true }
       : undefined;
-    const intent = await decideIntent(text, req.history ?? [], state, req.ownerKey, req.googleSub);
+    let intent: Awaited<ReturnType<typeof decideIntent>>;
+    try {
+      intent = await decideIntent(text, req.history ?? [], state, req.ownerKey, req.googleSub);
+    } catch (err: unknown) {
+      // R2-P2-S18-M4: decideIntent deliberately rethrows coded
+      // key-pool/identity read failures — nothing ran and nothing
+      // was saved. Surface the honest plain message as a not-saved
+      // outcome (the session keeps the user line in the record and
+      // speaks this), instead of letting it become a generic
+      // "handled" failure that drops the spoken turn.
+      if (isKeyPoolReadFailed(err)) {
+        return { handled: true, saved: false, error: 'Could not read your key pool — please try again.' };
+      }
+      if (isGoogleIdentityReadError(err)) {
+        return { handled: true, saved: false, error: 'Could not verify your sign-in — please try again.' };
+      }
+      throw err;
+    }
     if (intent === 'casual') return { handled: false };
     // Task: the exact typed-message execution path. pairingId is the
     // owner key, or null for the legacy slot (ownerKeyForPairing maps
@@ -85,6 +104,9 @@ export function createVoiceTurnExecutor(
       text: result.text,
       ...(result.previewUrl ? { previewUrl: result.previewUrl } : {}),
       ...(result.error ? { error: result.error } : {}),
+      // R2-P2-S18-M7: a timed-out turn that is still running keeps
+      // the session's serial queue blocked until it settles.
+      ...(result.stillRunning ? { stillRunning: result.stillRunning } : {}),
     };
   };
 }

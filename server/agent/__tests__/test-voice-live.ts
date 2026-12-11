@@ -1291,15 +1291,17 @@ async function main(): Promise<void> {
       await waitFor(() => turnCalls.length >= 1, 5000, 'user turn executed');
       check('gate history keeps true call order: model greeting before user answer (S18 L2)', () => {
         const history = turnCalls[0].history;
-        assert.strictEqual(history.length, 2);
+        // R2-P2-S18-M5: history is the turns BEFORE the current one
+        // (snapshotted at flush) — it ends with the model's question
+        // so the mid-task confirmation check can see it; the current
+        // user answer is the prompt itself, never part of history.
+        assert.strictEqual(history.length, 1);
         const textOf = (turn: { parts?: Array<{ text?: string } | string> }): string => {
           const part = turn.parts?.[0];
           return typeof part === 'string' ? part : (part?.text ?? '');
         };
         assert.strictEqual(history[0].role, 'model');
         assert.strictEqual(textOf(history[0]), 'আপনি কী করতে চান?');
-        assert.strictEqual(history[1].role, 'user');
-        assert.strictEqual(textOf(history[1]), 'না, ধন্যবাদ');
       });
       client.ws.close();
       await waitFor(() => activeVoiceLiveCount() === 0, 5000, 'session count back to 0');

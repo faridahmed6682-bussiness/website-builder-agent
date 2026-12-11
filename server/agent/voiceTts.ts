@@ -114,6 +114,8 @@ export interface SpeakOptions {
   keyStore?: TtsKeyStore;
   /** Test seam: overall failover deadline in ms (defaults to 30 s). */
   overallTimeoutMs?: number;
+  /** Test seam: key-usability check (defaults to keyState). */
+  keyUsable?: (apiKey: string) => Promise<boolean>;
 }
 
 // ---- Unknown-value narrowing helpers (repo style: no `any`) -------------
@@ -151,7 +153,19 @@ function extractInlineAudio(body: unknown): { data: string; mimeType: string } |
       if (!isRecord(inline)) continue;
       const data = inline.data;
       const mimeType = inline.mimeType;
+      // R2-P2-S18-L6: only an AUDIO part counts — any inlineData
+      // (an image, say) used to be returned as "audio" and handed
+      // to the client's PCM player.
+      if (typeof mimeType === 'string' && mimeType && !mimeType.toLowerCase().startsWith('audio/')) {
+        continue;
+      }
       if (typeof data === 'string' && data.length > 0) {
+        // PCM16 is 2 bytes per sample: an odd decoded length is
+        // malformed audio the client cannot play — skip the part
+        // instead of passing it through to throw there.
+        const padding = data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0;
+        const decodedBytes = Math.floor((data.length * 3) / 4) - padding;
+        if (decodedBytes <= 0 || decodedBytes % 2 !== 0) continue;
         return {
           data,
           mimeType:
@@ -168,7 +182,12 @@ function extractInlineAudio(body: unknown): { data: string; mimeType: string } |
 function sampleRateFromMimeType(mimeType: string): number {
   const match = /rate=(\d+)/.exec(mimeType);
   const rate = match ? Number.parseInt(match[1], 10) : Number.NaN;
-  return Number.isFinite(rate) && rate > 0 ? rate : DEFAULT_SAMPLE_RATE_HZ;
+  // R2-P2-S18-L6: validate the range (mirroring the live path) — an
+  // absurd rate (rate=999999999) reached the client's createBuffer
+  // and threw a raw DOMException instead of degrading to 24 kHz.
+  return Number.isFinite(rate) && rate >= 8000 && rate <= 48000
+    ? rate
+    : DEFAULT_SAMPLE_RATE_HZ;
 }
 
 async function generateTtsAudio(
@@ -245,6 +264,33 @@ export async function speakText(text: string, opts: SpeakOptions = {}): Promise<
   const spoken = clean.slice(0, MAX_TTS_CHARS);
   const fetchImpl = opts.fetchImpl ?? fetch;
 
+  // R2-P2-S18-L2: arm the overall deadline BEFORE listing/scanning
+  // keys — the pool can be hundreds of keys and the sequential
+  // usability scan used to run entirely outside the 30 s budget, so
+  // speakText could exceed the client's abort while the server kept
+  // leasing/synthesising for a gone client.
+  const overallMs = opts.overallTimeoutMs ?? TTS_OVERALL_TIMEOUT_MS;
+  const deadline = Date.now() + overallMs;
+  const deadlineSignal = AbortSignal.timeout(overallMs);
+  const timeoutError = (): TtsUpstreamError =>
+    new TtsUpstreamError(502, `Gemini TTS timed out (${String(Math.round(overallMs / 1000))} s failover deadline).`);
+  /** Race a pre-loop await against the deadline. */
+  const withinDeadline = async <T>(p: Promise<T>): Promise<T> => {
+    if (Date.now() >= deadline) throw timeoutError();
+    let onAbort: (() => void) | undefined;
+    try {
+      return await Promise.race([
+        p,
+        new Promise<never>((_resolve, reject) => {
+          onAbort = () => { reject(timeoutError()); };
+          deadlineSignal.addEventListener('abort', onAbort, { once: true });
+        }),
+      ]);
+    } finally {
+      if (onAbort) deadlineSignal.removeEventListener('abort', onAbort);
+    }
+  };
+
   const ownerUid = opts.googleSub ?? undefined;
   // R2-P2-S05-M4: descriptors carry each key's OWN accounting
   // namespace — env/shared keys are no longer attributed to the
@@ -253,12 +299,13 @@ export async function speakText(text: string, opts: SpeakOptions = {}): Promise<
   try {
     allKeys = opts.keys
       ? opts.keys.map((value) => ({ value, ownerUid, source: 'pool' as const }))
-      : (
+      : await withinDeadline(
         opts.googleSub
-          ? await listProviderKeyDescriptors('gemini', opts.ownerKey, { googleSub: opts.googleSub })
-          : await listProviderKeyDescriptors('gemini', opts.ownerKey)
+          ? listProviderKeyDescriptors('gemini', opts.ownerKey, { googleSub: opts.googleSub })
+          : listProviderKeyDescriptors('gemini', opts.ownerKey),
       );
   } catch (err: unknown) {
+    if (err instanceof TtsUpstreamError) throw err;
     if (isGoogleIdentityReadError(err)) {
       throw new TtsUpstreamError(500, 'Could not verify sign-in — please try again.');
     }
@@ -278,7 +325,13 @@ export async function speakText(text: string, opts: SpeakOptions = {}): Promise<
   // request's time budget.
   const keys: ProviderKeyDescriptor[] = [];
   for (const desc of allKeys) {
-    if (await isKeyUsable('gemini', desc.value, desc.ownerUid)) keys.push(desc);
+    // R2-P2-S18-L2: the scan itself is bounded by the deadline. The
+    // injected seam sees the bare value; the default check runs in
+    // the key's OWN namespace (S05-M4).
+    const usable = opts.keyUsable
+      ? await withinDeadline(opts.keyUsable(desc.value))
+      : await withinDeadline(isKeyUsable('gemini', desc.value, desc.ownerUid));
+    if (usable) keys.push(desc);
   }
   if (!keys.length) {
     throw new TtsUpstreamError(
@@ -289,9 +342,9 @@ export async function speakText(text: string, opts: SpeakOptions = {}): Promise<
 
   let lastError: TtsUpstreamError | null = null;
   const retiredModels: string[] = [];
-  // Audit A20 M76: one deadline for the whole failover loop.
-  const deadline = Date.now() + (opts.overallTimeoutMs ?? TTS_OVERALL_TIMEOUT_MS);
-  const deadlineSignal = AbortSignal.timeout(opts.overallTimeoutMs ?? TTS_OVERALL_TIMEOUT_MS);
+  // Audit A20 M76 + R2-P2-S18-L2: the one deadline armed above
+  // covers listing, the usability scan, and the whole failover loop.
+  let leasedAny = false;
   // Audit A20 M75: one holder per call; each attempt leases its key and
   // releases it right after, so TTS never shares a key with a live call.
   const holder = `tts-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
@@ -308,6 +361,7 @@ export async function speakText(text: string, opts: SpeakOptions = {}): Promise<
         ? await opts.keyStore.lease(key, holder).catch(() => false)
         : await leaseKey('gemini', key, holder, TTS_LEASE_TTL_MS, keyOwner).catch(() => false);
       if (!leased) continue;
+      leasedAny = true;
       // R2-P2-S05-M4: reserve-then-send, like the chat path — the
       // daily-budget gate is checked atomically before the send, a
       // failed send refunds, a success counts exactly once. Project/
@@ -326,8 +380,7 @@ export async function speakText(text: string, opts: SpeakOptions = {}): Promise<
         if (refunded) return;
         refunded = true;
         await refundDailyUse('gemini', key, keyOwner).catch(() => undefined);
-      };
-      try {
+      };      try {
         const result = await generateTtsAudio(model, key, spoken, voice, fetchImpl, deadlineSignal);
         await recordKeySuccess('gemini', key, { alreadyReserved: true }, keyOwner).catch(() => undefined);
         return result;
@@ -367,7 +420,15 @@ export async function speakText(text: string, opts: SpeakOptions = {}): Promise<
     }
   }
   if (Date.now() >= deadline && !lastError) {
-    throw new TtsUpstreamError(502, 'Gemini TTS timed out (30 s failover deadline).');
+    throw timeoutError();
+  }
+  // R2-P2-S18-L2: every usable key was leased by another holder —
+  // that is "busy", not "failed on every configured key".
+  if (!leasedAny && !lastError && retiredModels.length === 0) {
+    throw new TtsUpstreamError(
+      429,
+      'All Gemini keys are busy (in use by a live call). Try again shortly.',
+    );
   }
   // R1 voice L8: the retired-model signal wins over the 429 — when the
   // primary model 404s (retired) and the fallback ends in 429, the

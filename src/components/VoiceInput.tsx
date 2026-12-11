@@ -109,6 +109,10 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({
   // start a second recorder and orphan the first mic/stream. A ref
   // flips synchronously, before any await.
   const startingRef = useRef(false);
+  // R2-P2-S18-M3: recorder-start generation — unmount bumps it, so a
+  // getUserMedia that resolves after unmount stops its stream
+  // instead of starting a recorder nobody can stop (hot mic).
+  const startGenerationRef = useRef(0);
 
   const stopAll = () => {
     try { recogRef.current?.stop(); } catch { /* recognition may already be stopped */ }
@@ -124,6 +128,7 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({
   // Contrast VoiceCall.tsx, which already ends the call on unmount.
   useEffect(() => {
     return () => {
+      startGenerationRef.current += 1;
       const recorder = recorderRef.current;
       if (recorder) recorder.onstop = null;
       stopAll();
@@ -223,7 +228,14 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({
       // tap now hits the guard above instead of starting a second
       // getUserMedia + MediaRecorder.
       startingRef.current = true;
+      const generation = startGenerationRef.current;
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      // R2-P2-S18-M3: unmounted during the permission prompt — stop
+      // the just-granted stream; never start the recorder.
+      if (generation !== startGenerationRef.current) {
+        stream.getTracks().forEach((t) => { t.stop(); });
+        return;
+      }
       const recorder = new MediaRecorder(stream);
       recorderRef.current = recorder;
       chunksRef.current = [];

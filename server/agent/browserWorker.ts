@@ -853,8 +853,14 @@ export async function waitForWorkerReady(timeoutMs = 90000, intervalMs = 5000): 
  * Render instance awake. One tiny JPEG per interval per open tab.
  * Returns a stop function — call it the moment the tab closes or the
  * session ends; never ping 24/7. Stops itself after 3 consecutive
- * failures (the session is gone). */
-export function startLiveKeepAlive(sessionId: string, intervalMs = 5 * 60 * 1000): () => void {
+ * failures (the session is gone) and reports that self-stop via
+ * `onDeath` (R2-P2-S18-L4) so a registry entry can be revived by a
+ * later re-report instead of silently staying dead. */
+export function startLiveKeepAlive(
+  sessionId: string,
+  intervalMs = 5 * 60 * 1000,
+  onDeath?: () => void,
+): () => void {
   let stopped = false;
   let consecutiveFailures = 0;
   const timer = setInterval(() => {
@@ -866,6 +872,11 @@ export function startLiveKeepAlive(sessionId: string, intervalMs = 5 * 60 * 1000
       if (consecutiveFailures >= 3) {
         stopped = true;
         clearInterval(timer);
+        try {
+          onDeath?.();
+        } catch {
+          /* a death listener must never break the timer */
+        }
       }
     });
   }, intervalMs);

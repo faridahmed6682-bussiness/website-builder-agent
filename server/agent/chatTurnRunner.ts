@@ -36,6 +36,14 @@ export interface ChatTurnResult {
   previewUrl?: string;
   /** The turn's `error` event text, when the turn failed. */
   error?: string;
+  /** R2-P2-S18-M7: present only on a timeout result — the
+   * underlying orchestrated turn is STILL running (the timeout
+   * resolves the caller, it cannot cancel the turn). Resolves when
+   * the turn actually settles (response end or throw). Callers
+   * that serialise turns (the voice queue) must wait on this
+   * before starting the next turn in the same conversation.
+   * Events arriving after the timeout are dropped, never forwarded. */
+  stillRunning?: Promise<void>;
 }
 
 export interface RunChatTurnOptions {
@@ -48,7 +56,9 @@ export interface RunChatTurnOptions {
    * legitimately run long; this only bounds a turn that never
    * finalises. Pass 0 or a negative number to disable. Note the
    * timeout resolves the caller's promise; it does not cancel the
-   * turn itself (no cancel handle exists on this path). */
+   * turn itself (no cancel handle exists on this path) — the
+   * result's stillRunning promise settles when the turn does, and
+   * post-timeout events are dropped (R2-P2-S18-M7). */
   timeoutMs?: number;
 }
 
@@ -88,6 +98,14 @@ export async function runChatTurnAsText(
     let previewUrl: string | undefined;
     let lastError: string | undefined;
     let finished = false;
+    // R2-P2-S18-M7: settles when the underlying turn actually ends
+    // (response end or throw), even after a timeout resolved the
+    // caller — handed out as result.stillRunning on timeout.
+    let settleStillRunning: () => void = () => undefined;
+    const stillRunning = new Promise<void>((resolveSettled) => {
+      settleStillRunning = resolveSettled;
+    });
+    let finishHandlersRan = false;
 
     // Slice-01 L4: the promise used to resolve only via fakeRes.end()
     // or a handleOrchestratedChat rejection, so a turn that never ended
@@ -111,6 +129,7 @@ export async function runChatTurnAsText(
           text: (doneText ?? textPrefix).slice(0, 8000),
           ...(previewUrl ? { previewUrl } : {}),
           error: `Turn timed out after ${Math.round(timeoutMs / 1000)}s without finishing`,
+          stillRunning,
         });
       }, timeoutMs);
       timeoutTimer.unref?.();
@@ -134,6 +153,11 @@ export async function runChatTurnAsText(
         return this;
       },
       write(chunk: string) {
+        // R2-P2-S18-M7: after the timeout resolved the caller, the
+        // still-running turn's events must not reach onEvent (its
+        // live_browser/preview_ready would pop UI during the NEXT
+        // turn) — drop them wholesale.
+        if (finished) return;
         for (const line of chunk.split('\n')) {
           if (!line.startsWith('data: ')) continue;
           let ev: unknown;
@@ -165,16 +189,28 @@ export async function runChatTurnAsText(
         }
       },
       end() {
-        if (finished) return;
+        // R2-P2-S18-M7: even after a timeout, the real end settles
+        // stillRunning and runs the finish handlers the orchestrator
+        // registered — only the caller resolve is once-only.
+        settleStillRunning();
+        const runFinishHandlers = (): void => {
+          if (finishHandlersRan) return;
+          finishHandlersRan = true;
+          for (const fn of (handlers.finish as Listener[] | undefined) ?? []) {
+            try {
+              fn();
+            } catch {
+              /* ignore */
+            }
+          }
+        };
+        if (finished) {
+          runFinishHandlers();
+          return;
+        }
         finished = true;
         clearTurnTimeout();
-        for (const fn of (handlers.finish as Listener[] | undefined) ?? []) {
-          try {
-            fn();
-          } catch {
-            /* ignore */
-          }
-        }
+        runFinishHandlers();
         resolve({
           text: (doneText ?? textPrefix).slice(0, 8000),
           ...(previewUrl ? { previewUrl } : {}),
@@ -183,11 +219,19 @@ export async function runChatTurnAsText(
       },
     };
 
-    void handleOrchestratedChat(req, fakeRes).catch((err: unknown) => {
-      if (finished) return;
-      finished = true;
-      clearTurnTimeout();
-      resolve({ text: '', error: errText(err).slice(0, 500) });
-    });
+    void handleOrchestratedChat(req, fakeRes).then(
+      () => {
+        settleStillRunning();
+      },
+      (err: unknown) => {
+        // R2-P2-S18-M7: a throw after the timeout still settles
+        // stillRunning so a serialised caller is never blocked forever.
+        settleStillRunning();
+        if (finished) return;
+        finished = true;
+        clearTurnTimeout();
+        resolve({ text: '', error: errText(err).slice(0, 500) });
+      },
+    );
   });
 }

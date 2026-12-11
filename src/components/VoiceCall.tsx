@@ -75,9 +75,17 @@ function stateLabel(state: LiveCallState, detail?: string): string {
  * WebSocket upgrades cannot send Authorization Bearer headers cleanly.
  * Transient network errors return ok: true so the caller's wake-retry loop
  * still wakes a sleeping Render worker. */
+/** R2-P2-S18-M3: every prepare fetch is time-bounded — the mic is
+ * already open while this runs, so a hung connection must not hold
+ * it (and the connecting UI) forever. */
+const PREPARE_FETCH_TIMEOUT_MS = 10_000;
+
 async function ensureBrowserCallSession(): Promise<{ ok: true } | { ok: false; message: string }> {
   try {
-    const meRes = await fetch('/api/auth/me', { credentials: 'include' });
+    const meRes = await fetch('/api/auth/me', {
+      credentials: 'include',
+      signal: AbortSignal.timeout(PREPARE_FETCH_TIMEOUT_MS),
+    });
     if (meRes.ok) {
       const me = (await meRes.json()) as {
         pairingId?: string | null;
@@ -87,12 +95,20 @@ async function ensureBrowserCallSession(): Promise<{ ok: true } | { ok: false; m
         return { ok: true };
       }
     }
-    const cfgRes = await fetch('/api/google/config', { credentials: 'include' });
+    const cfgRes = await fetch('/api/google/config', {
+      credentials: 'include',
+      signal: AbortSignal.timeout(PREPARE_FETCH_TIMEOUT_MS),
+    });
     const cfg = cfgRes.ok
       ? ((await cfgRes.json()) as { configured?: boolean })
       : { configured: false };
     if (cfg?.configured) {
-      const idToken = await getFreshGoogleIdToken();
+      const idToken = await Promise.race([
+        getFreshGoogleIdToken(),
+        new Promise<null>((resolve) => {
+          setTimeout(() => { resolve(null); }, PREPARE_FETCH_TIMEOUT_MS);
+        }),
+      ]);
       if (!idToken) {
         return {
           ok: false,
@@ -103,6 +119,7 @@ async function ensureBrowserCallSession(): Promise<{ ok: true } | { ok: false; m
         method: 'POST',
         credentials: 'include',
         headers: { Authorization: `Bearer ${idToken}` },
+        signal: AbortSignal.timeout(PREPARE_FETCH_TIMEOUT_MS),
       });
       if (!signInRes.ok) {
         return {
@@ -115,6 +132,7 @@ async function ensureBrowserCallSession(): Promise<{ ok: true } | { ok: false; m
     const localRes = await fetch('/api/auth/local-session', {
       method: 'POST',
       credentials: 'include',
+      signal: AbortSignal.timeout(PREPARE_FETCH_TIMEOUT_MS),
     });
     if (localRes.status === 403) {
       return {

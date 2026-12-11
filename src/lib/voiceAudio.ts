@@ -252,11 +252,19 @@ export class BrowserLiveCallAudio implements LiveCallAudio {
   private scriptNode: ScriptProcessorNode | null = null;
   private player: PcmPlayer | null = null;
   private lastLevelEmit = 0;
+  /** R2-P2-S18-M3: mic generation — stopMic() bumps it, and a
+   * startMic still awaiting getUserMedia / worklet load re-checks
+   * after each await. A stale start stops its just-opened stream
+   * and throws MIC_CANCELLED instead of wiring a hot mic into a
+   * dead call (End/unmount during the permission prompt). */
+  private micGeneration = 0;
 
   async startMic(
     onFrame: (pcm16: Int16Array) => void,
     onLevel: (level: number) => void,
   ): Promise<void> {
+    const generation = ++this.micGeneration;
+    const isStale = (): boolean => generation !== this.micGeneration;
     // lib.dom types mediaDevices as always present; an insecure context
     // or a WebView without mic exposes none of it, so read it structurally.
     const mediaDevices: MediaDevices | undefined =
@@ -281,14 +289,26 @@ export class BrowserLiveCallAudio implements LiveCallAudio {
       }
       throw new Error('MIC_UNAVAILABLE');
     }
+    // R2-P2-S18-M3: End/unmount ran during the permission prompt —
+    // stop the just-granted stream at once, never wire it up.
+    if (isStale()) {
+      stream.getTracks().forEach((t) => { t.stop(); });
+      throw new Error('MIC_CANCELLED');
+    }
     this.stream = stream;
     if (ctx.state === 'suspended') {
       await ctx.resume().catch(() => {});
+    }
+    if (isStale()) {
+      stream.getTracks().forEach((t) => { t.stop(); });
+      if (this.stream === stream) this.stream = null;
+      throw new Error('MIC_CANCELLED');
     }
     const source = ctx.createMediaStreamSource(stream);
     this.sourceNode = source;
 
     const handleFloat = (frame: Float32Array): void => {
+      if (isStale()) return;
       const now = Date.now();
       if (now - this.lastLevelEmit >= LEVEL_EMIT_MS) {
         this.lastLevelEmit = now;
@@ -306,6 +326,16 @@ export class BrowserLiveCallAudio implements LiveCallAudio {
       } finally {
         URL.revokeObjectURL(url);
       }
+      // R2-P2-S18-M3: cancelled during the worklet load — tear down
+      // only THIS start's stream/source (a restarted call's mic,
+      // sharing this object, must not be stopped).
+      if (isStale()) {
+        try { source.disconnect(); } catch { /* already disconnected */ }
+        stream.getTracks().forEach((t) => { t.stop(); });
+        if (this.stream === stream) this.stream = null;
+        if (this.sourceNode === source) this.sourceNode = null;
+        throw new Error('MIC_CANCELLED');
+      }
       const node = new AudioWorkletNode(ctx, 'live-call-mic');
       node.port.onmessage = (ev: MessageEvent<unknown>) => {
         if (ev.data instanceof Float32Array) {
@@ -320,7 +350,17 @@ export class BrowserLiveCallAudio implements LiveCallAudio {
       silent.connect(ctx.destination);
       this.workletNode = node;
       this.silentGainNode = silent;
-    } catch {
+    } catch (err) {
+      // R2-P2-S18-M3: a cancelled start must not fall through to the
+      // fallback capture path.
+      if (err instanceof Error && err.message === 'MIC_CANCELLED') throw err;
+      if (isStale()) {
+        try { source.disconnect(); } catch { /* already disconnected */ }
+        stream.getTracks().forEach((t) => { t.stop(); });
+        if (this.stream === stream) this.stream = null;
+        if (this.sourceNode === source) this.sourceNode = null;
+        throw new Error('MIC_CANCELLED');
+      }
       // ScriptProcessor fallback for WebViews without AudioWorklet —
       // deprecated, but the only capture path there.
       // eslint-disable-next-line @typescript-eslint/no-deprecated
@@ -341,6 +381,9 @@ export class BrowserLiveCallAudio implements LiveCallAudio {
   }
 
   stopMic(): void {
+    // R2-P2-S18-M3: cancel any startMic still awaiting permission /
+    // worklet load — it will stop its own stream when it resumes.
+    this.micGeneration += 1;
     if (this.workletNode) {
       this.workletNode.port.onmessage = null;
     }

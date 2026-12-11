@@ -185,6 +185,20 @@ export interface VoiceTurnOutcome {
   previewUrl?: string;
   /** The turn's failure, in plain words, when it did not complete. */
   error?: string;
+  /** R2-P2-S18-M4: false when the turn failed BEFORE the orchestrator
+   * took it (e.g. the intent gate rethrew a coded key-pool/identity
+   * read failure) — nothing was saved by the orchestrator, so the
+   * close-time transcript save must keep the user line. Absent/true
+   * for handled turns the orchestrator saved (including errored ones).
+   * An executor THROW is likewise treated as pre-save: post-save
+   * failures must return an outcome, never throw. */
+  saved?: boolean;
+  /** R2-P2-S18-M7: set when the outcome was produced by a timeout
+   * while the underlying turn is STILL running — resolves when it
+   * actually settles. The session speaks the outcome, then keeps the
+   * serial turn queue blocked on this promise so the next spoken
+   * turn never runs a second orchestrated turn concurrently. */
+  stillRunning?: Promise<void>;
 }
 
 /**
@@ -691,6 +705,9 @@ export interface VoiceLiveOptions {
    * the pre-2026-12-03 behaviour — tests that do not inject it keep
    * exactly the old behaviour. */
   executeTurn?: VoiceTurnExecutor;
+  /** Test seam: stale-delivery window (defaults to
+   * VOICE_LIVE_DELIVERY_STALE_MS). */
+  deliveryStaleMs?: number;
 }
 
 interface ResolvedDeps {
@@ -704,6 +721,7 @@ interface ResolvedDeps {
   connectLive: LiveConnectFn;
   recorder: LiveRecorder;
   executeTurn?: VoiceTurnExecutor;
+  deliveryStaleMs: number;
 }
 
 function resolveDeps(options: VoiceLiveOptions): ResolvedDeps {
@@ -718,6 +736,7 @@ function resolveDeps(options: VoiceLiveOptions): ResolvedDeps {
     connectLive: options.connectLive ?? defaultLiveConnect,
     recorder: options.recorder ?? defaultLiveRecorder,
     ...(options.executeTurn ? { executeTurn: options.executeTurn } : {}),
+    deliveryStaleMs: options.deliveryStaleMs ?? VOICE_LIVE_DELIVERY_STALE_MS,
   };
 }
 
@@ -820,17 +839,22 @@ export class VoiceLiveSession {
    * saved the full result, so the close-time save skips the
    * paraphrase. Keyed by turnSeq, same reason as executedUserSeqs. */
   private deliveredAssistantSeqs = new Set<number>();
-  /** R2-P1-S18-M2: how many injected task results are still awaiting
-   * their spoken delivery — a counter, not one boolean. Two quick
-   * task turns inject twice while the first delivery is still
-   * pending; the boolean swallowed the second delivery's mark (and a
-   * stale boolean swallowed the next casual reply). Each flush of an
-   * assistant turn consumes one pending delivery; each injection
-   * arms a stale timer that consumes one too. */
-  private pendingDeliveries = 0;
-  /** Stale timers for pending deliveries (see pendingDeliveries) —
-   * cleared on close so no timer fires into a dead session. */
-  private deliveryTimers = new Set<ReturnType<typeof setTimeout>>();
+  /** R2-P1-S18-M2 + R2-P2-S18-M1: injected task results still
+   * awaiting their spoken delivery — a QUEUE OF TOKENS, one per
+   * injection, each carrying its own stale timer. Two quick task
+   * turns inject twice while the first delivery is still pending;
+   * each delivery flush removes the OLDEST token and clears ITS
+   * timer, and a stale timer may only expire its own token. The
+   * previous bare counter let an old timer (whose delivery had
+   * already flushed) decrement a LATER delivery's pending mark, so
+   * that delivery double-recorded at close. */
+  private deliveryQueue: Array<{ timer: ReturnType<typeof setTimeout> | undefined }> = [];
+  /** R2-P2-S18-M2: true once close() has computed the transcript it
+   * will save. A queued/running voice turn that only then resolves
+   * as casual / not-saved was excluded from that save (marked
+   * executed at acceptance), so it must late-save its user line
+   * itself instead of merely unmarking. */
+  private closeTranscriptComputed = false;
   /** R2-P1-S18-L2: true once an earlier turn of this call actually
    * ran a task to completion (handled with no error). Kept apart
    * from executedUserSeqs on purpose: a turn the orchestrator
@@ -1317,8 +1341,12 @@ export class VoiceLiveSession {
         this.startLeaseHeartbeat();
         this.sendToBrowser({ type: 'ready' });
         setupSettle({ ok: true });
+        // R2-P2-S18-L5: fall through — serverContent riding in the
+        // SAME message as setupComplete is real content, not
+        // pre-setup chatter; the old unconditional return dropped it.
+      } else {
+        return; // pre-setup chatter is ignored
       }
-      return; // pre-setup chatter is ignored
     }
     const sc = msg.serverContent;
     if (!sc) return;
@@ -1420,6 +1448,22 @@ export class VoiceLiveSession {
    * delivery of that result, and the close-time save skips it (the
    * orchestrator already saved the full result). */
   private flushTurn(scheduleTask = false): void {
+    // R2-P2-S18-M5: snapshot the intent-gate inputs NOW, at flush
+    // time — history BEFORE this turn (excluding its barge-in
+    // fragments and everything after them), calledAnyTool, and the
+    // conversation. Reading them at dequeue time (the old code)
+    // included the current "হ্যাঁ" plus the model's ack and any later
+    // turns spoken while a previous build ran, so the mid-task
+    // confirmation check never saw the model's earlier question at
+    // the end of history, and a mid-call config switch re-homed a
+    // queued turn.
+    const gateSnapshot = scheduleTask
+      ? {
+          history: this.buildHistoryForGate(this.currentUserTurnParts[0]?.seq),
+          calledAnyTool: this.calledAnyTool,
+          conversationId: this.conversationId,
+        }
+      : null;
     const user = truncateTranscriptLine(this.pendingUser.trim());
     const assistant = truncateTranscriptLine(this.pendingAssistant.trim());
     this.pendingUser = '';
@@ -1450,24 +1494,36 @@ export class VoiceLiveSession {
         this.assistantLineSeq.splice(0, drop);
       }
       this.sendToBrowser({ type: 'transcript', role: 'model', text: assistant, final: true, turnId: voiceTurnId(this.id, 'model', assistant, this.turnSeq) });
-      // R2-P1-S18-M2: this final turn is the spoken delivery of one
-      // pending injected result — mark THIS turn's sequence delivered
-      // and consume one pending delivery, so a second injection made
-      // while this one was pending still gets its own delivery marked.
-      if (this.pendingDeliveries > 0) {
+      // R2-P1-S18-M2 + R2-P2-S18-M1/L1: this final turn is the
+      // spoken delivery of the OLDEST pending injected result — mark
+      // THIS turn's sequence delivered, remove that token and clear
+      // ITS stale timer, so a second injection made while this one
+      // was pending still gets its own delivery marked. Only a
+      // turnComplete flush (scheduleTask) may consume a delivery: a
+      // barge-in (interrupted) partial must not spend the mark, or
+      // the resumed remainder double-records at close.
+      if (scheduleTask && this.deliveryQueue.length > 0) {
         this.deliveredAssistantSeqs.add(this.turnSeq);
-        this.pendingDeliveries -= 1;
+        const token = this.deliveryQueue.shift();
+        if (token?.timer !== undefined) clearTimeout(token.timer);
       }
     }
     if (scheduleTask && this.currentUserTurnParts.length > 0) {
       const parts = this.currentUserTurnParts;
       this.currentUserTurnParts = [];
       const taskText = parts.map((part) => part.text).join(' ').trim();
-      if (taskText && this.deps.executeTurn && this.state === 'live') {
+      if (taskText && this.deps.executeTurn && this.state === 'live' && gateSnapshot) {
+        // R2-P2-S18-M2: mark the parts executed at ACCEPTANCE, not
+        // after execute() resolves — ending the call mid-build is
+        // the normal way to leave a long task, and the close-time
+        // save must skip a turn the orchestrator will save itself.
+        // runVoiceTurn unmarks on casual / not-saved outcomes (and
+        // late-saves if close already computed its transcript).
+        for (const part of parts) this.executedUserSeqs.add(part.seq);
         // Fire-and-forget on the serial queue: a long build must never
         // block the Live message loop, and a second task waits behind it.
         this.turnQueue = this.turnQueue
-          .then(() => this.runVoiceTurn(taskText, parts))
+          .then(() => this.runVoiceTurn(taskText, parts, gateSnapshot))
           .catch((err: unknown) => {
             console.error('[voice-live] Voice turn failed:', err);
           });
@@ -1485,13 +1541,18 @@ export class VoiceLiveSession {
    * line carries the turn sequence it was flushed with, so the merge
    * below restores call order. Capped to the last 12 turns; only the
    * mid-task confirmation check reads it. */
-  private buildHistoryForGate(): HistoryTurn[] {
+  private buildHistoryForGate(beforeSeq?: number): HistoryTurn[] {
     const turns: { seq: number; role: 'user' | 'model'; text: string }[] = [];
     this.userLines.forEach((text, i) => {
-      turns.push({ seq: this.userLineSeq[i] ?? 0, role: 'user', text });
+      const seq = this.userLineSeq[i] ?? 0;
+      // R2-P2-S18-M5: history is what came BEFORE the current turn.
+      if (beforeSeq !== undefined && seq >= beforeSeq) return;
+      turns.push({ seq, role: 'user', text });
     });
     this.assistantLines.forEach((text, i) => {
-      turns.push({ seq: this.assistantLineSeq[i] ?? 0, role: 'model', text });
+      const seq = this.assistantLineSeq[i] ?? 0;
+      if (beforeSeq !== undefined && seq >= beforeSeq) return;
+      turns.push({ seq, role: 'model', text });
     });
     turns.sort((a, b) => a.seq - b.seq);
     return turns.slice(-12).map(({ role, text }) => ({ role, parts: [{ text }] }));
@@ -1533,11 +1594,14 @@ export class VoiceLiveSession {
 
   /** Execute one spoken turn and speak the result back.
    *
-   * `parts` are the flushed user fragments of this turn — each one is
-   * marked executed (by its turnSeq) when the turn runs, so the
-   * close-time transcript save skips them (the orchestrator already
-   * saved the turn). Casual turns return handled:false and nothing is
-   * spoken back: the Live model already answered those by voice.
+   * `parts` are the flushed user fragments of this turn — each one
+   * was marked executed (by its turnSeq) at acceptance in flushTurn
+   * (R2-P2-S18-M2), so the close-time transcript save skips them
+   * even when the call ends mid-task. Casual turns return
+   * handled:false and nothing is spoken back: the Live model
+   * already answered those by voice — the acceptance mark is then
+   * removed (late-saving the user line if close already ran).
+   * `gate` is the flush-time snapshot (R2-P2-S18-M5).
    *
    * The result is injected into the Live session as client content, so
    * the model SPEAKS it and its transcription lands in chat like any
@@ -1545,64 +1609,108 @@ export class VoiceLiveSession {
    * chat never shows the result twice. If the call already ended, the
    * injection is skipped: the result is still in chat history from the
    * orchestrator's own save. */
-  private async runVoiceTurn(taskText: string, parts: Array<{ text: string; seq: number }>): Promise<void> {
+  private async runVoiceTurn(
+    taskText: string,
+    parts: Array<{ text: string; seq: number }>,
+    gate: { history: HistoryTurn[]; calledAnyTool: boolean; conversationId: string },
+  ): Promise<void> {
     const execute = this.deps.executeTurn;
     if (!execute) return;
     let outcome: VoiceTurnOutcome;
     try {
       outcome = await execute({
         text: taskText,
-        conversationId: this.conversationId,
+        conversationId: gate.conversationId,
         ownerKey: this.ownerKey,
         googleSub: this.resolvedGoogleSub ?? null,
-        history: this.buildHistoryForGate(),
-        calledAnyTool: this.calledAnyTool,
+        history: gate.history,
+        calledAnyTool: gate.calledAnyTool,
         onEvent: (ev) => {
           this.forwardTurnEvent(ev);
         },
       });
     } catch (err: unknown) {
+      // R2-P2-S18-M4: an executor throw is a PRE-SAVE failure (the
+      // intent gate rethrows coded key-pool/identity read failures
+      // before anything ran or was saved). Speak the honest plain
+      // message for the coded cases and mark the turn not-saved so
+      // the user line stays in the record — the old code marked it
+      // executed and the spoken turn vanished.
       console.error('[voice-live] Voice turn execution failed:', err);
-      outcome = { handled: true, error: 'কাজটি করতে গিয়ে সমস্যা হয়েছে।' };
+      outcome = {
+        handled: true,
+        saved: false,
+        error: isKeyPoolReadFailed(err)
+          ? 'Could not read your key pool — please try again.'
+          : isGoogleIdentityReadError(err)
+            ? 'Could not verify your sign-in — please try again.'
+            : 'কাজটি করতে গিয়ে সমস্যা হয়েছে।',
+      };
     }
-    if (!outcome.handled) return;
-    // R2-P1-S18-M1: mark by turn identity — a later casual turn with
-    // the same text keeps its own sequence and stays in the record.
-    // An errored turn is still marked: the orchestrator saved it, so
-    // the close-time save must still skip it.
-    for (const part of parts) this.executedUserSeqs.add(part.seq);
+    if (!outcome.handled || outcome.saved === false) {
+      // Casual, or failed before the orchestrator took it: the
+      // acceptance mark (R2-P2-S18-M2) must come off so the
+      // close-time save keeps the user line. If close already
+      // computed its transcript, that save excluded the line — save
+      // it late, into the conversation the turn was spoken in.
+      for (const part of parts) this.executedUserSeqs.delete(part.seq);
+      if (this.closeTranscriptComputed) {
+        const userText = parts.map((part) => part.text).join('\n');
+        try {
+          await this.deps.recorder.saveTurn(gate.conversationId, userText, '');
+        } catch (err) {
+          console.error('[voice-live] Failed to late-save voice turn to chat history:', err);
+        }
+        try {
+          await this.deps.recorder.recordTurn(gate.conversationId, userText, '', this.ownerKey);
+        } catch (err) {
+          console.error('[voice-live] Failed to late-record voice turn in per-chat memory:', err);
+        }
+      }
+      if (!outcome.handled) return;
+      // handled + not-saved: fall through to speak the error.
+    }
     // R2-P1-S18-L2: only a turn that completed without error counts
     // as having run a tool — an errored turn ran none, and counting
     // it would misroute the next casual "হ্যাঁ" into the agent loop.
     if (!outcome.error) this.calledAnyTool = true;
-    if (this.isClosed() || !this.liveHandle) return;
     const body = (outcome.error ? outcome.error : outcome.text || '').trim();
-    if (!body) return;
-    // Cap the spoken injection: the full text lives in chat history
-    // (the orchestrator saved the turn); the voice reply stays short.
-    const spoken = body.slice(0, 2000);
-    const prefix = outcome.error
-      ? '[সার্ভারের কাজটি হয়নি — কারণটা এখন ব্যবহারকারীকে মুখে জানাও, সংক্ষেপে, বাংলায়।]\n'
-      : '[সার্ভারের কাজের ফল — এটা এখন ব্যবহারকারীকে মুখে জানাও, সংক্ষেপে, বাংলায়, ১-৩ বাক্যে। নতুন কাজ শুরু করো না, নতুন প্রতিশ্রুতি দিও না।]\n';
-    // R2-P1-S18-M2: one pending delivery per injection, with a stale
-    // timer — a delivery the model never speaks stops claiming the
-    // next assistant turn once the timer fires.
-    this.pendingDeliveries += 1;
-    const staleTimer = setTimeout(() => {
-      this.deliveryTimers.delete(staleTimer);
-      if (this.pendingDeliveries > 0) this.pendingDeliveries -= 1;
-    }, VOICE_LIVE_DELIVERY_STALE_MS);
-    if (typeof staleTimer.unref === 'function') staleTimer.unref();
-    this.deliveryTimers.add(staleTimer);
-    try {
-      this.liveHandle.sendClientContent({
-        turns: [{ role: 'user', parts: [{ text: `${prefix}${spoken}` }] }],
-        turnComplete: true,
-      });
-    } catch {
-      if (this.pendingDeliveries > 0) this.pendingDeliveries -= 1;
-      clearTimeout(staleTimer);
-      this.deliveryTimers.delete(staleTimer);
+    if (!this.isClosed() && this.liveHandle && body) {
+      // Cap the spoken injection: the full text lives in chat history
+      // (the orchestrator saved the turn); the voice reply stays short.
+      const spoken = body.slice(0, 2000);
+      const prefix = outcome.error
+        ? '[সার্ভারের কাজটি হয়নি — কারণটা এখন ব্যবহারকারীকে মুখে জানাও, সংক্ষেপে, বাংলায়।]\n'
+        : '[সার্ভারের কাজের ফল — এটা এখন ব্যবহারকারীকে মুখে জানাও, সংক্ষেপে, বাংলায়, ১-৩ বাক্যে। নতুন কাজ শুরু করো না, নতুন প্রতিশ্রুতি দিও না।]\n';
+      // R2-P1-S18-M2 + R2-P2-S18-M1: one delivery TOKEN per
+      // injection, with a stale timer bound to that token — a
+      // delivery the model never speaks stops claiming a later
+      // assistant turn once ITS timer fires, and a flushed delivery
+      // clears its own timer so it can never steal a later mark.
+      const token: { timer: ReturnType<typeof setTimeout> | undefined } = { timer: undefined };
+      token.timer = setTimeout(() => {
+        const idx = this.deliveryQueue.indexOf(token);
+        if (idx >= 0) this.deliveryQueue.splice(idx, 1);
+      }, this.deps.deliveryStaleMs);
+      if (typeof token.timer.unref === 'function') token.timer.unref();
+      this.deliveryQueue.push(token);
+      try {
+        this.liveHandle.sendClientContent({
+          turns: [{ role: 'user', parts: [{ text: `${prefix}${spoken}` }] }],
+          turnComplete: true,
+        });
+      } catch {
+        const idx = this.deliveryQueue.indexOf(token);
+        if (idx >= 0) this.deliveryQueue.splice(idx, 1);
+        if (token.timer !== undefined) clearTimeout(token.timer);
+      }
+    }
+    // R2-P2-S18-M7: a timeout outcome was spoken above, but the
+    // underlying turn may still be running — keep the serial queue
+    // blocked until it actually settles, so the next spoken turn
+    // never starts a second orchestrated turn in this conversation.
+    if (outcome.stillRunning) {
+      await outcome.stillRunning.catch(() => undefined);
     }
   }
 
@@ -1775,10 +1883,11 @@ export class VoiceLiveSession {
     // Flush the in-progress turn so a mid-turn disconnect keeps its words.
     // R2-P1-S18-M2: a delivery still pending at close is stale by
     // definition — the call is over, so it must not claim the flushed
-    // turn. Clear the counter (and its timers) BEFORE the flush.
-    this.pendingDeliveries = 0;
-    for (const timer of this.deliveryTimers) clearTimeout(timer);
-    this.deliveryTimers.clear();
+    // turn. Clear the token queue (and its timers) BEFORE the flush.
+    for (const token of this.deliveryQueue) {
+      if (token.timer !== undefined) clearTimeout(token.timer);
+    }
+    this.deliveryQueue = [];
     this.flushTurn();
     // MEM-L4: refund an unconsumed reservation — the user can end the
     // call during the "Connecting…" window, after the reserve but before
@@ -1806,6 +1915,10 @@ export class VoiceLiveSession {
     // second save happens at all; the orchestrator's saves stand.
     // R2-P1-S18-M1: the skip is by turn sequence, so a genuine repeat
     // of an executed text (a later casual "হ্যাঁ") is still saved.
+    // R2-P2-S18-M2: from here the close save's contents are fixed —
+    // a still-running voice turn resolving casual/not-saved after
+    // this point late-saves its own user line (see runVoiceTurn).
+    this.closeTranscriptComputed = true;
     const userText = this.userLines
       .filter((line, i) => !this.executedUserSeqs.has(this.userLineSeq[i] ?? -1))
       .join('\n');

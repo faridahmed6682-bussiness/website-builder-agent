@@ -23,8 +23,10 @@
 import { startLiveKeepAlive } from './browserWorker.ts';
 
 export interface LiveKeepAliveOptions {
-  /** Touch starter (default startLiveKeepAlive) — injectable for tests. */
-  touch?: (sessionId: string, intervalMs?: number) => () => void;
+  /** Touch starter (default startLiveKeepAlive) — injectable for
+   * tests. R2-P2-S18-L4: the starter reports a self-stop (3
+   * consecutive failures) via onDeath so re-reporting can revive it. */
+  touch?: (sessionId: string, intervalMs?: number, onDeath?: () => void) => () => void;
   /** R2-P2-S08-L4: owning pairing key — the cap is per owner (plus a
    * global bound), so one pairing's entries cannot starve another's. */
   ownerKey?: string;
@@ -41,6 +43,10 @@ interface KeepAliveEntry {
   stop: () => void;
   lastSeenMs: number;
   ownerKey: string;
+  /** R2-P2-S18-L4: the touch self-stopped after repeated failures —
+   * the next re-report restarts it instead of only refreshing
+   * lastSeenMs on a dead entry. */
+  dead: boolean;
 }
 
 const DEFAULT_INTERVAL_MS = 5 * 60 * 1000;
@@ -62,6 +68,10 @@ export const LIVE_KEEP_ALIVE_MAX_TOTAL_ENTRIES = 40;
 
 const entries = new Map<string, KeepAliveEntry>();
 let sweepTimer: ReturnType<typeof setInterval> | null = null;
+/** R2-P2-S18-L4: the options the running sweep was armed with — a
+ * later call with different options re-arms it instead of being
+ * silently ignored forever. */
+let sweepArmedWith: { sweepIntervalMs: number; staleAfterMs: number } | null = null;
 
 function sweep(nowMs: number, staleAfterMs: number): void {
   for (const [id, entry] of [...entries]) {
@@ -77,11 +87,21 @@ function sweep(nowMs: number, staleAfterMs: number): void {
   if (entries.size === 0 && sweepTimer) {
     clearInterval(sweepTimer);
     sweepTimer = null;
+    sweepArmedWith = null;
   }
 }
 
 function ensureSweep(sweepIntervalMs: number, staleAfterMs: number): void {
-  if (sweepTimer) return;
+  if (
+    sweepTimer &&
+    sweepArmedWith &&
+    sweepArmedWith.sweepIntervalMs === sweepIntervalMs &&
+    sweepArmedWith.staleAfterMs === staleAfterMs
+  ) {
+    return;
+  }
+  if (sweepTimer) clearInterval(sweepTimer);
+  sweepArmedWith = { sweepIntervalMs, staleAfterMs };
   sweepTimer = setInterval(() => {
     sweep(Date.now(), staleAfterMs);
   }, sweepIntervalMs);
@@ -117,11 +137,30 @@ export function registerLiveTabs(
   let ownerCount = 0;
   for (const entry of entries.values()) {
     if (entry.ownerKey === ownerKey) ownerCount++;
-  }
+  }  const startTouch = (id: string, entry: KeepAliveEntry): void => {
+    entry.dead = false;
+    entry.stop = touch(id, intervalMs, () => {
+      // Only the CURRENT entry for this id may be marked dead — a
+      // stale touch's death must not kill its replacement.
+      if (entries.get(id) === entry) entry.dead = true;
+    });
+  };
   for (const id of valid) {
     const existing = entries.get(id);
     if (existing) {
       existing.lastSeenMs = now;
+      // R2-P2-S18-L4: a touch that self-stopped (transient worker
+      // outage) is revived by the panel's continued reporting —
+      // previously the entry stayed registered and fresh forever
+      // with no touch running.
+      if (existing.dead) {
+        try {
+          existing.stop();
+        } catch {
+          /* already stopped */
+        }
+        startTouch(id, existing);
+      }
       accepted++;
       continue;
     }
@@ -132,8 +171,9 @@ export function registerLiveTabs(
       dropped++;
       continue;
     }
-    const stop = touch(id, intervalMs);
-    entries.set(id, { stop, lastSeenMs: now, ownerKey });
+    const entry: KeepAliveEntry = { stop: () => undefined, lastSeenMs: now, ownerKey, dead: false };
+    entries.set(id, entry);
+    startTouch(id, entry);
     ownerCount++;
     accepted++;
   }
@@ -161,5 +201,6 @@ export function stopAllLiveKeepAlive(): void {
   if (sweepTimer) {
     clearInterval(sweepTimer);
     sweepTimer = null;
+    sweepArmedWith = null;
   }
 }

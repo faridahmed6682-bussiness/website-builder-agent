@@ -131,14 +131,30 @@ export function splitSpeechChunks(text: string, maxChars: number = TTS_SPEAK_CHU
   return chunks;
 }
 
-function base64ToFloat32(base64: string): Float32Array {
-  const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+/** R2-P2-S18-L6: decode guard — malformed base64 or an odd byte
+ * count (PCM16 is 2 bytes/sample) degrades to a plain error / a
+ * trimmed final byte instead of throwing a raw DOMException /
+ * RangeError out of speakReply. Exported for tests. */
+export function base64ToFloat32(base64: string): Float32Array {
+  let binary: string;
+  try {
+    binary = atob(base64);
+  } catch {
+    throw new Error('Voice reply audio was invalid.');
+  }
+  const evenLength = binary.length - (binary.length % 2);
+  const bytes = new Uint8Array(evenLength);
+  for (let i = 0; i < evenLength; i++) bytes[i] = binary.charCodeAt(i);
   const pcm = new Int16Array(bytes.buffer);
   const out = new Float32Array(pcm.length);
-  for (let i = 0; i < pcm.length; i++) out[i] = pcm[i] / 32768;
+  for (let i = 0; i < pcm.length; i++) out[i] = (pcm[i] ?? 0) / 32768;
   return out;
+}
+
+/** R2-P2-S18-L6: a sample rate outside the playable range falls
+ * back to 24 kHz instead of throwing in createBuffer. */
+export function validTtsSampleRate(rate: unknown): number {
+  return typeof rate === 'number' && rate >= 8000 && rate <= 48000 ? rate : 24000;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -231,10 +247,7 @@ export async function speakReply(text: string, opts: SpeakOptions = {}): Promise
       throw new Error(message);
     }
     const audioBase64 = isRecord(data) ? asString(data.audio) : undefined;
-    const sampleRate =
-      isRecord(data) && typeof data.sampleRateHz === 'number' && data.sampleRateHz > 0
-        ? data.sampleRateHz
-        : 24000;
+    const sampleRate = validTtsSampleRate(isRecord(data) ? data.sampleRateHz : undefined);
     if (!audioBase64) throw new Error('Voice reply contained no audio.');
     return { audioBase64, sampleRate };
   };
@@ -267,6 +280,7 @@ export async function speakReply(text: string, opts: SpeakOptions = {}): Promise
       // after the first check, so it cannot see a stop here.
       if (speakSeq !== seq) return;
       const samples = base64ToFloat32(audioBase64);
+      if (samples.length === 0) throw new Error('Voice reply audio was invalid.');
       const buffer = ctx.createBuffer(1, samples.length, sampleRate);
       buffer.copyToChannel(samples as Float32Array<ArrayBuffer>, 0);
       if (ctx.state === 'suspended') await ctx.resume().catch(() => undefined);

@@ -453,7 +453,7 @@ export class LiveCallClient {
     // WS attempt (and the permission prompt follows the user's tap).
     const audio = this.audio ?? new BrowserLiveCallAudio();
     this.audioImpl = audio;
-    if (!(await this.startMic(audio))) return false;
+    if (!(await this.startMic(audio, epoch))) return false;
 
     if (this.prepareConnectFn) {
       let prep: { ok: true } | { ok: false; message: string };
@@ -465,8 +465,10 @@ export class LiveCallClient {
       if (this.isEnded() || epoch !== this.startEpoch) {
         // R2-P1-S18-M3: stale run — end() already reported 'idle'
         // for this call, so report nothing; a new call's UI must
-        // never see this run's post-await 'idle'.
-        this.cleanupAudio();
+        // never see this run's post-await 'idle'. R2-P2-S18-M3: and
+        // do NOT cleanupAudio() here — end() already stopped this
+        // run's mic, and a restarted call sharing audioImpl owns it
+        // now; cleaning up would mute the new call.
         return false;
       }
       if (!prep.ok) {
@@ -479,10 +481,10 @@ export class LiveCallClient {
     for (let attempt = 1; attempt <= this.maxAttempts; attempt += 1) {
       if (this.isEnded() || epoch !== this.startEpoch) {
         // R2-P1-S18-M3: stale run — see the prepareConnect check above.
-        this.cleanupAudio();
         return false;
       }
       const ready = await this.connectOnce();
+      if (this.isEnded() || epoch !== this.startEpoch) return false;
       if (ready) {
         // A stale pre-ready error from a failed attempt must not surface
         // after a later attempt succeeded.
@@ -492,7 +494,6 @@ export class LiveCallClient {
       }
       if (this.isEnded() || epoch !== this.startEpoch) {
         // R2-P1-S18-M3: stale run — see the prepareConnect check above.
-        this.cleanupAudio();
         return false;
       }
       // Audit A20 M78: a full pool can never succeed until someone hangs
@@ -527,14 +528,15 @@ export class LiveCallClient {
         if (this.isEnded() || epoch !== this.startEpoch) {
           // R2-P1-S18-M3: stale run — the wake-retry sleep resolved
           // after end() (the exact case: end during the 5/15/30 s
-          // wait, then a new call started). Report nothing.
-          this.cleanupAudio();
+          // wait, then a new call started). Report nothing, and do
+          // not cleanupAudio() (R2-P2-S18-M3 — see above).
           return false;
         }
-        if (!(await this.startMic(audio))) return false;
+        if (!(await this.startMic(audio, epoch))) return false;
         this.setState('connecting');
       }
     }
+    if (this.isEnded() || epoch !== this.startEpoch) return false;
     this.cleanupAudio();
     // R1 voice H2: prefer the server's specific pre-ready diagnosis
     // (no-keys / keys-unavailable / setup-timeout) over the generic
@@ -546,18 +548,24 @@ export class LiveCallClient {
 
   /** Open the mic (fail-fast on denied/unavailable, with a plain message).
    * Returns false when the mic could not start (error already reported). */
-  private async startMic(audio: LiveCallAudio): Promise<boolean> {
+  private async startMic(audio: LiveCallAudio, epoch: number): Promise<boolean> {
     try {
       await audio.startMic(
         (pcm) => { this.onMicFrame(pcm); },
         (level) => { this.onMicLevel(level); },
       );
+      // R2-P2-S18-M3: ended/restarted while the mic opened — this
+      // run must not proceed (the audio layer's generation guard
+      // already stopped a cancelled stream).
+      if (this.isEnded() || epoch !== this.startEpoch) return false;
       return true;
     } catch (err) {
-      // R2-P1-S18-M3: the call was ended while the mic was starting —
-      // report nothing; end() already put the UI at 'idle', and a
-      // stale 'mic denied' error must never clear a replacement call.
-      if (this.isEnded()) return false;
+      // R2-P1-S18-M3 + R2-P2-S18-M3: the call was ended (or a new
+      // one started) while the mic was starting — report nothing;
+      // end() already put the UI at 'idle', and a stale 'mic
+      // denied'/'cancelled' error must never fail a replacement call.
+      if (this.isEnded() || epoch !== this.startEpoch) return false;
+      if (err instanceof Error && err.message === 'MIC_CANCELLED') return false;
       const message = err instanceof Error && err.message === 'MIC_DENIED'
         ? LIVE_MIC_DENIED_MESSAGE
         : LIVE_MIC_UNAVAILABLE_MESSAGE;
