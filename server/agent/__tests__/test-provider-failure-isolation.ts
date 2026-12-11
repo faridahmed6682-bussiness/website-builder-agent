@@ -396,10 +396,12 @@ async function main(): Promise<void> {
         assert.ok(fetchCalls[0].url.includes('api.groq.com'), `provider call must go to groq, got ${fetchCalls[0].url}`);
         assert.ok(!fetchCalls[0].url.includes('generativelanguage.googleapis.com'), 'the failing gemini provider must never be called');
         assert.ok(fetchCalls[0].authorization.startsWith('Bearer gsk_'), 'the groq call must carry a groq pool key (prefix only)');
-        // Gate (gemini 3 + groq 1) + chain build (gemini 3 + groq 1 +
-        // openrouter 1, cached) + per-model list (groq 0, cached) = 9 reads; the fix
-        // must not re-read every provider's pool doc per model.
-        assert.equal(fakeDb.totalReads(), 9, `expected 9 pool reads on the partial-failure turn (gate 4 + chain 5 + per-model 0), got ${String(fakeDb.totalReads())}`);
+        // R2-P3-S23-L6: the per-turn cache is created before the gate,
+        // so the gate's reads are the turn's reads — gate (gemini 3
+        // attempts, failure cached + groq 1) + chain build (gemini 0 +
+        // groq 0, cached; openrouter 1) + per-model list (groq 0,
+        // cached) = 5 reads. The old gate-uncached shape paid 9.
+        assert.equal(fakeDb.totalReads(), 5, `expected 5 pool reads on the partial-failure turn (gate 4 + chain 1 + per-model 0), got ${String(fakeDb.totalReads())}`);
         return 'pass';
       } finally {
         globalThis.fetch = originalFetch;

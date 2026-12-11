@@ -90,6 +90,51 @@ export interface RouterKeyStatus {
 
 let keys: RouterKey[] = [];
 let keysLoaded = false;
+// R2-P3-S23-M1: true when router-keys.json existed at load but could
+// not be read (non-ENOENT) or a corrupt file could not be preserved.
+// The in-memory pool is then env-only and does NOT reflect the file,
+// so saveDashboardKeys must never overwrite it from memory — that
+// would permanently delete every stored dashboard key. The flag
+// clears only after a successful re-read (recoverDashboardLoad).
+let dashboardLoadIncomplete = false;
+
+function isEnoent(err: unknown): boolean {
+  return err !== null && typeof err === 'object' && (err as { code?: unknown }).code === 'ENOENT';
+}
+
+interface StoredDashboardKey {
+  provider: RouterProvider;
+  key: string;
+  id?: string;
+  projectId?: string;
+  addedBy?: string | null;
+  group?: string;
+  googleSub?: string | null;
+}
+
+/** Parse the stored dashboard-key array; null when the top level is
+ * not an array (corrupt). Malformed entries are skipped, as before. */
+function storedDashboardEntries(parsed: unknown): StoredDashboardKey[] | null {
+  if (!Array.isArray(parsed)) return null;
+  const out: StoredDashboardKey[] = [];
+  for (const item of parsed) {
+    if (typeof item !== 'object' || item === null) continue;
+    const s = item as Record<string, unknown>;
+    const provider = s.provider === 'gemini' || s.provider === 'groq' || s.provider === 'openrouter' ? s.provider : undefined;
+    if (provider && typeof s.key === 'string' && s.key) {
+      out.push({
+        provider,
+        key: s.key,
+        id: typeof s.id === 'string' ? s.id : undefined,
+        projectId: typeof s.projectId === 'string' ? s.projectId : undefined,
+        addedBy: typeof s.addedBy === 'string' ? s.addedBy : null,
+        group: typeof s.group === 'string' ? s.group : undefined,
+        googleSub: typeof s.googleSub === 'string' ? s.googleSub : null,
+      });
+    }
+  }
+  return out;
+}
 // MEDIUM bug: loadKeys() used to set keysLoaded = true BEFORE the async
 // file read finished, so a concurrent caller during the first load saw an
 // empty pool (and assignDistinctKeys had to call listRouterKeys
@@ -249,12 +294,12 @@ async function persistedOverlay(
  * partial outage each re-read costs another full retry round (up to 3
  * Firestore reads) for the failed provider, and on a healthy turn the
  * chain re-reads a provider's doc once per model. A turn creates ONE
- * cache via createPoolReadCache (after the gate — the gate call itself
- * is deliberately left uncached: test-r1-security-fixes pins the
- * 3-argument gate call text) and threads it through its chain-builder
- * and per-model listRouterKeys calls, so each (user, provider) doc is
- * read at most once by the chain builder and never again by the
- * per-model loop. The cache is scoped to one turn and one googleSub
+ * cache via createPoolReadCache (before the gate — R2-P3-S23-L6: the
+ * gate and the configured-check read through it too, so an exhausted
+ * pool does not pay a second round of pool-doc reads) and threads it
+ * through its chain-builder and per-model listRouterKeys calls, so
+ * each (user, provider) doc is read at most once per turn. The cache
+ * is scoped to one turn and one googleSub
  * (listRouterKeys only consults it when the uids match), it expires
  * entries after POOL_READ_CACHE_TTL_MS, and it is never shared across
  * turns or users — a fresh turn always re-reads. Failures are cached
@@ -300,12 +345,12 @@ export function createPoolReadCache(googleSub: string | null | undefined): PoolR
  * selectable key the gate still returns true (the turn can proceed on
  * that key; a later listRouterKeys call re-reads the pool and throws
  * honestly if it is still failing). */
-export async function hasAnyRouterKey(leaseHolder?: string, ownerKey?: string, googleSub?: string | null): Promise<boolean> {
+export async function hasAnyRouterKey(leaseHolder?: string, ownerKey?: string, googleSub?: string | null, poolCache?: PoolReadCache | null): Promise<boolean> {
   await loadKeys();
   let poolReadFailed: unknown = null;
   for (const p of ['gemini', 'groq', 'openrouter'] as RouterProvider[]) {
     try {
-      if ((await listRouterKeys(p, { leaseHolder, ownerKey, googleSub })).length > 0) return true;
+      if ((await listRouterKeys(p, { leaseHolder, ownerKey, googleSub, poolCache })).length > 0) return true;
     } catch (err) {
       if (isKeyPoolReadFailed(err)) {
         if (!poolReadFailed) poolReadFailed = err;
@@ -330,7 +375,7 @@ export async function hasAnyRouterKey(leaseHolder?: string, ownerKey?: string, g
  * the whole server-side pool; the Firestore pool loads only with a
  * googleSub. A pool-read failure throws KEY_POOL_READ_FAILED, same
  * as listRouterKeys — never a false "nothing configured". */
-export async function hasAnyConfiguredRouterKey(opts?: { ownerKey?: string; googleSub?: string | null; unfiltered?: boolean }): Promise<boolean> {
+export async function hasAnyConfiguredRouterKey(opts?: { ownerKey?: string; googleSub?: string | null; unfiltered?: boolean; poolCache?: PoolReadCache | null }): Promise<boolean> {
   await loadKeys();
   const visible = (entry: { id: string; source: 'env' | 'dashboard' | 'secrets' | 'pool'; addedBy?: string | null; googleSub?: string | null }): boolean => {
     if (opts?.ownerKey === undefined && opts?.unfiltered !== true) {
@@ -345,7 +390,14 @@ export async function hasAnyConfiguredRouterKey(opts?: { ownerKey?: string; goog
   // (listRouterKeys drops source 'pool' otherwise) — mirror that.
   if (opts?.googleSub && (opts.ownerKey !== undefined || opts.unfiltered === true)) {
     for (const provider of USER_KEY_PROVIDERS) {
-      if ((await readPoolKeysForCall(opts.googleSub, provider)).length > 0) return true;
+      // R2-P3-S23-L6: reuse the turn's pool-read cache when threaded
+      // (same googleSub only, mirroring listRouterKeys) — the gate
+      // has just read these docs, so re-reading them uncached doubled
+      // Firestore reads on every exhausted-pool turn.
+      const rows = opts.poolCache && opts.poolCache.googleSub === opts.googleSub
+        ? await opts.poolCache.read(provider as RouterProvider)
+        : await readPoolKeysForCall(opts.googleSub, provider);
+      if (rows.length > 0) return true;
     }
   }
   return false;
@@ -388,41 +440,48 @@ async function doLoadKeys(): Promise<void> {
   if (process.env.GROQ_API_KEY) add('groq', process.env.GROQ_API_KEY, 'env');
   for (const k of parseEnvList(process.env.OPENROUTER_API_KEYS)) add('openrouter', k, 'env');
   if (process.env.OPENROUTER_API_KEY) add('openrouter', process.env.OPENROUTER_API_KEY, 'env');
+  // R2-P3-S23-M1: distinguish "no file yet" (ENOENT — genuinely no
+  // dashboard keys) from a read failure on an existing file. The old
+  // outer `catch {}` treated both as empty and cached env-only for
+  // the process lifetime, so the next dashboard add rewrote
+  // router-keys.json from memory and permanently deleted every key
+  // the failed read had missed. A non-ENOENT failure now logs and
+  // sets dashboardLoadIncomplete: routing continues env-only, but
+  // saves refuse to overwrite the unread file until a re-read
+  // succeeds (recoverDashboardLoad).
+  let raw: string | null = null;
   try {
-    const raw = await fs.readFile(KEYS_FILE, 'utf-8');
-    let stored: unknown[] = [];
+    raw = await fs.readFile(KEYS_FILE, 'utf-8');
+  } catch (readErr) {
+    if (!isEnoent(readErr)) {
+      dashboardLoadIncomplete = true;
+      console.error('[router-keys] Could not read router-keys.json — dashboard keys are unavailable until it can be read, and saves will not overwrite it:', readErr);
+    }
+  }
+  if (raw !== null) {
+    let stored: StoredDashboardKey[] = [];
     try {
       const parsed: unknown = JSON.parse(raw);
-      if (!Array.isArray(parsed)) throw new Error('router-keys.json is not an array');
-      stored = parsed;
+      const entries = storedDashboardEntries(parsed);
+      if (entries === null) throw new Error('router-keys.json is not an array');
+      stored = entries;
     } catch (parseErr) {
       // D4: a corrupt router-keys.json used to be silently discarded
       // (`catch {}` → empty pool) — the whole dashboard key list vanished
       // with no trace (same pattern as jobs.ts). Preserve the corrupt
       // file for inspection and start with env keys only.
       const backup = `${KEYS_FILE}.corrupt-${String(Date.now())}`;
-      await fs.rename(KEYS_FILE, backup).catch((e: unknown) => { console.error('[router-keys] Could not preserve corrupt router-keys.json as ' + backup + ':', e); });
+      const preserved = await fs.rename(KEYS_FILE, backup).then(() => true).catch((e: unknown) => { console.error('[router-keys] Could not preserve corrupt router-keys.json as ' + backup + ':', e); return false; });
+      // R2-P3-S23-M1: if the corrupt file could not be moved aside it
+      // is still the only copy — a save must not overwrite it either.
+      if (!preserved) dashboardLoadIncomplete = true;
       console.error(`[router-keys] router-keys.json is corrupt JSON — preserved as ${backup}, starting with env keys only:`, parseErr);
       stored = [];
     }
-    for (const item of stored) {
-      if (typeof item !== 'object' || item === null) continue;
-      const s = item as Record<string, unknown>;
-      const provider = s.provider === 'gemini' || s.provider === 'groq' || s.provider === 'openrouter' ? s.provider : undefined;
-      if (provider && typeof s.key === 'string' && s.key) {
-        add(
-          provider,
-          s.key,
-          'dashboard',
-          typeof s.id === 'string' ? s.id : undefined,
-          typeof s.projectId === 'string' ? s.projectId : undefined,
-          typeof s.addedBy === 'string' ? s.addedBy : null,
-          typeof s.group === 'string' ? s.group : undefined,
-          typeof s.googleSub === 'string' ? s.googleSub : null,
-        );
-      }
+    for (const s of stored) {
+      add(s.provider, s.key, 'dashboard', s.id, s.projectId, s.addedBy, s.group, s.googleSub);
     }
-  } catch { /* no dashboard keys yet */ }
+  }
   // Phase 5: a dashboard key's stored project label (and Gmail group)
   // is pushed into the unified store on load — only when present.
   // R2-P2-S05-L2: in the key's OWN namespace (k.googleSub) — a claimed
@@ -450,7 +509,99 @@ async function doLoadKeys(): Promise<void> {
   keysLoaded = true;
 }
 
-async function saveDashboardKeys(): Promise<void> {
+/** R2-P3-S23-M1: re-read router-keys.json after a failed boot load
+ * and merge any dashboard keys memory is missing. Clears
+ * dashboardLoadIncomplete only when the file's contents are fully
+ * accounted for (read + merged, genuinely absent, or corrupt but
+ * preserved aside). Throws — refusing the pending mutation — while
+ * the file still cannot be read, so it is never overwritten from an
+ * env-only memory image. */
+async function recoverDashboardLoad(): Promise<void> {
+  if (!dashboardLoadIncomplete) return;
+  let raw: string;
+  try {
+    raw = await fs.readFile(KEYS_FILE, 'utf-8');
+  } catch (readErr) {
+    if (isEnoent(readErr)) {
+      // The file is gone — nothing left to protect.
+      dashboardLoadIncomplete = false;
+      return;
+    }
+    throw new Error('router-keys.json could not be read, so dashboard keys cannot be changed right now (refusing to overwrite the unread file). Please try again shortly.', { cause: readErr });
+  }
+  let stored: StoredDashboardKey[];
+  try {
+    const entries = storedDashboardEntries(JSON.parse(raw) as unknown);
+    if (entries === null) throw new Error('router-keys.json is not an array');
+    stored = entries;
+  } catch (parseErr) {
+    const backup = `${KEYS_FILE}.corrupt-${String(Date.now())}`;
+    const preserved = await fs.rename(KEYS_FILE, backup).then(() => true).catch(() => false);
+    if (!preserved) {
+      throw new Error('router-keys.json is corrupt and could not be preserved aside, so dashboard keys cannot be changed right now. Please try again shortly.', { cause: parseErr });
+    }
+    console.error(`[router-keys] router-keys.json is corrupt JSON — preserved as ${backup}:`, parseErr);
+    dashboardLoadIncomplete = false;
+    return;
+  }
+  for (const s of stored) {
+    if (keys.some((k) => k.key === s.key)) continue;
+    const normGroup = normalizeKeyGroup(s.group);
+    const entry: RouterKey = {
+      id: s.id && !keys.some((k) => k.id === s.id)
+        ? s.id
+        : `dashboard-${s.provider}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+      provider: s.provider,
+      name: `${s.provider} key (dashboard)`,
+      key: s.key,
+      source: 'dashboard',
+      cooldownUntil: 0,
+      uses: 0,
+      projectId: s.projectId,
+      ...(normGroup.ok && normGroup.group ? { group: normGroup.group } : {}),
+      addedBy: s.addedBy ?? null,
+      ...(s.googleSub ? { googleSub: s.googleSub } : {}),
+    };
+    const overlay = await persistedOverlay(entry.provider, entry.key, { cooldownUntil: 0, uses: 0, invalid: false }, entry.googleSub ?? undefined);
+    entry.cooldownUntil = overlay.cooldownUntil;
+    entry.limitKind = overlay.limitKind;
+    entry.lastError = overlay.lastError;
+    entry.invalidKey = overlay.invalidKey || undefined;
+    entry.uses = overlay.uses;
+    keys.push(entry);
+    if (entry.projectId) {
+      await setProjectId(entry.provider, entry.key, entry.projectId, entry.googleSub ?? undefined).catch((e: unknown) => { console.error('[router-keys] Failed to persist project label:', e); });
+    }
+    if (entry.group) {
+      await setKeyGroup(entry.provider, entry.key, entry.group, entry.googleSub ?? undefined).catch((e: unknown) => { console.error('[router-keys] Failed to persist key group:', e); });
+    }
+  }
+  dashboardLoadIncomplete = false;
+}
+
+// R2-P3-S23-L4: saves are serialised through this queue. Each save
+// was atomic on its own (tmp + rename), but two concurrent
+// add/remove saves could rename out of order: the later mutation's
+// snapshot landed first and the earlier save's older snapshot then
+// overwrote it, silently dropping a key that was reported added
+// (the mirror image resurrected a rolled-back key). The snapshot is
+// taken inside the queued section, so renames land in mutation
+// order and rollbacks compose with concurrent saves.
+let dashboardSaveQueue: Promise<void> = Promise.resolve();
+
+function saveDashboardKeys(): Promise<void> {
+  const run = dashboardSaveQueue.then(
+    () => saveDashboardKeysNow(),
+    () => saveDashboardKeysNow(),
+  );
+  dashboardSaveQueue = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+async function saveDashboardKeysNow(): Promise<void> {
+  // R2-P3-S23-M1: never overwrite a file the boot load could not
+  // read — recover (merge) first, or refuse the save.
+  await recoverDashboardLoad();
   await fs.mkdir(DATA_DIR, { recursive: true });
   const stored = keys.filter((k) => k.source === 'dashboard').map((k) => ({
     id: k.id, provider: k.provider, key: k.key,
@@ -502,6 +653,11 @@ export async function addRouterKey(provider: RouterProvider, key: string, projec
   await loadKeys();
   const clean = (key || '').trim();
   if (!clean) throw new Error('Key is empty.');
+  // R2-P3-S23-M1: a JSON-pool add must see the keys a failed boot
+  // load missed (dedupe + the save snapshot) — recover first, or
+  // refuse while the file is unreadable. Pool (googleSub) adds never
+  // touch the JSON file and are not blocked by it.
+  if (!googleSub) await recoverDashboardLoad();
   if (keys.some((k) => k.key === clean)) throw new Error('This key is already in the pool.');
   // The same value in the synced secrets pool is the same key — don't add
   // a second copy of it to the router pool.
@@ -587,6 +743,9 @@ export async function removeRouterKey(id: string, callerOwnerKey?: string | null
     const deleted = await deletePoolKey(googleSub, provider as UserKeyProvider, poolKeyId).catch(() => false);
     return deleted ? 'ok' : 'not-found';
   }
+  // R2-P3-S23-M1: same recovery as add — a key the failed boot load
+  // missed must be findable (and the save must not drop the rest).
+  await recoverDashboardLoad();
   const idx = keys.findIndex((k) => k.id === id && k.source === 'dashboard');
   if (idx === -1) return 'not-found';
   const key = keys[idx];
