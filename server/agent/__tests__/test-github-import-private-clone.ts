@@ -718,6 +718,8 @@ try {
       restoreFetch();
       delete process.env.GITHUB_TOKEN;
     }
+  });
+
   // R2-P2-S09-C1 (Pass 2 Critical) — the minted App token is
   // owner-pairing-only. A non-owner pairing with no stored token must
   // never trigger a mint: a private repo fails with the clear error
@@ -755,7 +757,7 @@ try {
 
   // C1: a non-owner's OWN stored token still works (stored → bare),
   // but its rejection must NOT fall through to a mint.
-  await check('C1 non-owner dead stored token: stored attempt then bare, never a mint', async () => {
+  await check('C1 non-owner dead stored token: refused pre-clone (S06-L9), bare only, never a mint', async () => {
     stubGitHubApi(200, { login: 'stranger', id: 42, avatar_url: 'https://avatars.githubusercontent.com/u/42?v=4' });
     try {
       await storeGitHubToken(DEAD_TOKEN, 'pat', PAIRING_STRANGER);
@@ -767,13 +769,15 @@ try {
     mintCalls = 0;
     clearGitControl();
     fs.writeFileSync(path.join(tmpRoot, 'git-fail-dead-only'), '', 'utf-8');
-    const res = await doImport(PAIRING_STRANGER);
-    assert.strictEqual(res.success, true, `expected import success via bare retry, got ${JSON.stringify(res)}`);
+    stubGitHubApi(401, { message: 'Bad credentials' });
+    let res;
+    try { res = await doImport(PAIRING_STRANGER); } finally { restoreFetch(); }
+    assert.strictEqual(res.success, true, `expected bare import success, got ${JSON.stringify(res)}`);
     assert.strictEqual(mintCalls, 0, 'a rejected non-owner stored token must never fall through to a mint');
     const attempts = readGitAttempts();
-    assert.strictEqual(attempts.length, 2, `expected exactly 2 attempts (dead stored, then bare), got: ${JSON.stringify(attempts)}`);
-    assert.ok(attempts[0].includes(`Authorization: Basic ${DEAD_B64}`), `first attempt must carry the stranger's own stored token, got: ${String(attempts[0])}`);
-    assert.strictEqual(attempts[1], 'VALUE0=', `second attempt must be bare, got: ${String(attempts[1])}`);
+    assert.strictEqual(attempts.length, 1, `expected exactly 1 attempt (bare; dead token refused pre-clone), got: ${JSON.stringify(attempts)}`);
+    assert.strictEqual(attempts[0], 'VALUE0=', `the only attempt must be bare, got: ${String(attempts[0])}`);
+    assert.ok(!attempts.join(' ').includes(DEAD_B64), 'the dead token must never be sent');
   });
 
   // C1 bypass shapes: null (cookie-less / signed-out) and malformed
