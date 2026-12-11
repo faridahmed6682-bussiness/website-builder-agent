@@ -10706,16 +10706,20 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
       systemOptions.preferredBuildStack = preferredBuildStack;
     }
 
-    // R2-P1-S15-M1: the build/fix detector must also fire on the
-    // launch/quality phrases the BUILD_FIX_ONLY skills trigger on —
-    // 'ship to production', 'go live', 'rollback plan', 'staged
-    // rollout', 'pre-launch checklist', 'set up constraints',
-    // 'quality bar' — or shipping-and-launch and
-    // constraint-driven-development can never auto-load. (The intent
-    // gate's TASK_VERBS is deliberately NOT extended here: whether a
-    // launch phrase reaches the agent loop at all is a separate
-    // routing question.)
-    const isBuildOrFixTurn = isBuildTurn || /\b(fix|debug|repair|diagnose|error|bug|failing|broken|test|tdd|ship|launch|rollback|staged|checklist|constraints?|quality|standards?|go\s+live)\b|ফিক্স|ডিবাগ|ঠিক/i.test(initialLastMessage);
+    // R2-P1-S15-M1 + R2-P2-S15-M1: the build/fix detector must fire
+    // on EVERY phrase the BUILD_FIX_ONLY skills trigger on — launch/
+    // quality ('ship to production', 'go live', 'rollback plan',
+    // 'quality bar'), incremental ('thin slices', 'incremental
+    // implementation'), diagnosis ('root cause', 'stack trace',
+    // 'repro'), TDD ('unit tests', 'tracer bullet') and spec work
+    // ('integration branch', 'task graph') — or those skills can
+    // never auto-load on a plain turn that invokes them by their own
+    // vocabulary. The integrity test pins every gated trigger (and
+    // name) against this regex so the two lists cannot drift again.
+    // (The intent gate's TASK_VERBS is deliberately NOT extended
+    // here: whether such a phrase reaches the agent loop at all is a
+    // separate routing question.)
+    const isBuildOrFixTurn = isBuildTurn || /\b(fix|debug|repair|diagnos\w*|error|bug|failing|broken|tests?|tdd|refactor|implement|deploy|rollout|ship|launch|rollback|staged|checklist|constraints?|quality|standards?|incremental\w*|repro|go\s+live|root\s+cause|stack\s+trace|tracer\s+bullet|integration\s+branch|task\s+graph|shipping\s+junk|small\s+increments|one\s+slice\s+at\s+a\s+time|(?:thin|vertical|small)\s+slices?)\b|ফিক্স|ডিবাগ|ঠিক/i.test(initialLastMessage);
     const matchedSkills = matchSkillsForPrompt(initialLastMessage, 3, { isBuildOrFix: isBuildOrFixTurn });
     if (preferredBuildStack === 'react' && !matchedSkills.some((s) => s.name === 'frontend-developer')) {
       const feDevSkill = getSkillByName('frontend-developer');

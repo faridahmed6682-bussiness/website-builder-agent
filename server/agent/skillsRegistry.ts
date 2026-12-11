@@ -7929,7 +7929,7 @@ Motion Brew (https://motion-brew.com) is a FREE library of 100 animated React co
     name: 'pocock-research',
     category: 'pocock',
     description: 'Investigate a question against high-trust primary sources and capture the findings as a Markdown file.',
-    triggers: ['primary sources', 'research this', 'gather docs', 'look into'],
+    triggers: ['primary sources', 'research this', 'gather docs'],
     instructions: `# Pocock Research
 1. Delegate the question to a background worker agent that checks primary sources only and writes cited findings to one Markdown file.
 2. Full verbatim text: server/agent/skills/pocock/research/SKILL.md — read it with view_file before following this skill.`

@@ -1,7 +1,6 @@
 ---
 name: to-tickets
 description: Break a plan, spec, or the current conversation into a set of tracer-bullet tickets, each declaring its blocking edges, saved as one file per ticket next to the spec (or as GitHub issues in repo-work mode).
-disable-model-invocation: true
 ---
 
 # To Tickets

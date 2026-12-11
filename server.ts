@@ -6484,9 +6484,9 @@ service cloud.firestore {
 
   // Coding Mode Skills & Tools Registry (including Function Calling schemas)
   // R2 MEMORY F8: the tools list is static — serialise it once, not on
-  // every request (118 tools mapped per call, and /api/skills is polled).
+  // every request (the tools are mapped per call, and /api/skills is polled).
   // R3 MEMORY L1: the SKILLS half was still re-serialised on every poll
-  // (649 skills, ~593 KB of JSON — live: +27 MB RSS after 30 polls).
+  // (~593 KB of JSON at the time — live: +27 MB RSS after 30 polls).
   // The whole payload is now serialised ONCE into a Buffer and served
   // as-is; the registry is static for the life of the process, so the
   // cached bytes never go stale.

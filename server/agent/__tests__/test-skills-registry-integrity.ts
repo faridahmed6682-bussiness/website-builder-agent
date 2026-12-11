@@ -103,10 +103,10 @@ await check('L6: every entry has non-empty description/instructions/triggers in 
 
 await check('L6: every SKILL.md pointer in the registry resolves to a real file', async () => {
   const pointerRe = /server\/agent\/skills\/[A-Za-z0-9_./-]+\/SKILL\.md/g;
-  let pointers = 0;
+  const pointers: string[] = [];
   for (const skill of CODING_SKILLS_REGISTRY) {
     for (const rel of skill.instructions.match(pointerRe) ?? []) {
-      pointers++;
+      pointers.push(rel);
       const abs = path.resolve(process.cwd(), rel);
       const allowedRoot = path.resolve(process.cwd(), 'server', 'agent', 'skills');
       assert.ok(abs.startsWith(allowedRoot + path.sep),
@@ -114,7 +114,14 @@ await check('L6: every SKILL.md pointer in the registry resolves to a real file'
       await fs.access(abs);
     }
   }
-  assert.ok(pointers >= 600, `expected 600+ SKILL.md pointers, got ${String(pointers)}`);
+  // R2-P2-S15-L4: pin the exact count + distinctness (mirroring the
+  // exact 670 registry pin) — a >=600 floor let a typo'd/deleted/
+  // duplicated pointer pass silently. Update deliberately when
+  // skills are added or removed.
+  assert.strictEqual(pointers.length, 629,
+    `expected exactly 629 SKILL.md pointers, got ${String(pointers.length)}`);
+  assert.strictEqual(new Set(pointers).size, pointers.length,
+    'duplicate SKILL.md pointers in registry (a copied pointer inlines the wrong procedure)');
 });
 
 await check('M1: build/fix detector fires on launch/quality phrases', async () => {
@@ -137,6 +144,22 @@ await check('M1: build/fix detector fires on launch/quality phrases', async () =
   }
   assert.ok(!detector.test('explain shipping logistics'),
     'detector must NOT fire on "shipping" (word-boundary: shipping is not ship)');
+  // R2-P2-S15-M1: EVERY trigger phrase (and the exact name) of every
+  // BUILD_FIX_ONLY skill must open the gate on its own — 19 of 47
+  // gated triggers ('thin slices', 'unit tests', 'root cause',
+  // 'incremental implementation', 'stop shipping junk', ...) were
+  // gate-dead because the detector vocabulary drifted from the
+  // trigger lists. Pinning the full set means the next trigger added
+  // to a gated skill cannot silently be gate-dead.
+  for (const name of BUILD_FIX_ONLY_SKILLS) {
+    const skill = getSkillByName(name);
+    assert.ok(skill, `gated skill missing: ${name}`);
+    assert.ok(detector.test(name), `detector must fire on gated skill name: ${name}`);
+    for (const trigger of skill.triggers) {
+      assert.ok(detector.test(trigger),
+        `detector must fire on gated trigger of ${name}: ${trigger}`);
+    }
+  }
 });
 
 await check('L1: matchesWordBoundary is case-insensitive on the text', () => {
@@ -190,6 +213,29 @@ await check('L4: the multi-word triggers still fire', () => {
     '"set up constraints" must still match constraint-driven-development');
   assert.ok(names('prepare a pre-launch checklist and rollback plan to ship to production').includes('shipping-and-launch'),
     'launch phrases must still match shipping-and-launch on a build/fix turn');
+});
+
+await check('R2-P2-S15-L2: bare "look into" no longer pre-loads pocock-research', () => {
+  const research = getSkillByName('pocock-research');
+  assert.ok(research && !research.triggers.includes('look into'),
+    'pocock-research must not carry the bare "look into" trigger');
+  const names = matchSkillsForPrompt('look into this error', 5, { isBuildOrFix: false }).map((s) => s.name);
+  assert.ok(!names.includes('pocock-research'),
+    '"look into this error" must not pre-load the background-worker procedure');
+});
+
+await check('R2-P2-S15-L1: no pocock SKILL.md carries disable-model-invocation (view_file path)', async () => {
+  // The pre-loaded stubs direct the model to read the full text with
+  // view_file, which returns the raw file — frontmatter stripping
+  // only happens on the read_skill path. The vendored files must not
+  // carry the line at all (Nexus has no such concept).
+  const pocockRoot = path.resolve('server/agent/skills/pocock');
+  for (const entry of await fs.readdir(pocockRoot, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const text = await fs.readFile(path.join(pocockRoot, entry.name, 'SKILL.md'), 'utf-8');
+    assert.ok(!text.includes('disable-model-invocation'),
+      `pocock/${entry.name}/SKILL.md must not carry disable-model-invocation`);
+  }
 });
 
 console.log(`test-skills-registry-integrity: ${String(total - failures.length)}/${String(total)} checks passed`);

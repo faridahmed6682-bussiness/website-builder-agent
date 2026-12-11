@@ -1,7 +1,6 @@
 ---
 name: implement-spec
 description: "Implement the result of pocock-to-spec and pocock-to-tickets in code: one integration branch, one parallel worker agent per ticket, TDD per ticket, code review at the end."
-disable-model-invocation: true
 ---
 
 You have been provided a spec. This spec should have tickets associated with it, describing how to implement the spec. The spec and tickets are the Markdown files written by `pocock-to-spec` and `pocock-to-tickets` in the session workspace (in repo-work mode they may be GitHub issues instead).

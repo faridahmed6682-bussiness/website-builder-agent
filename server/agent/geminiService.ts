@@ -5228,13 +5228,16 @@ export async function checkPreviewPage(
 export const SKILL_FULL_TEXT_MAX_CHARS = 32 * 1024;
 
 /** R2-P1-S15-L2: strip a leading YAML frontmatter block (`---` …
- * `---`) from an inlined SKILL.md. Upstream files (notably the six
- * pocock skills) carry `disable-model-invocation: true`, which means
- * "the model must not invoke this skill" in Claude Code — but in
- * Nexus the skill IS model-invoked (auto-matched and pre-loaded), so
- * inlining the line verbatim hands the model an instruction
- * contradicting what Nexus just did. Nexus has no such concept, so
- * the whole frontmatter block is dropped, not just that one key. */
+ * `---`) from an inlined SKILL.md. Upstream files can carry
+ * `disable-model-invocation: true`, which means "the model must not
+ * invoke this skill" in Claude Code — but in Nexus the skill IS
+ * model-invoked (auto-matched and pre-loaded), so inlining the line
+ * verbatim hands the model an instruction contradicting what Nexus
+ * just did. Nexus has no such concept, so the whole frontmatter
+ * block is dropped, not just that one key. (R2-P2-S15-L1 also
+ * removed the line from the six vendored pocock files themselves,
+ * since the view_file path returns the raw file unstripped; this
+ * strip stays as defence for future imports.) */
 function stripYamlFrontmatter(raw: string): string {
   const m = raw.match(/^---\r?\n[\s\S]*?\r?\n---\r?\n/);
   return m ? raw.slice(m[0].length) : raw;
