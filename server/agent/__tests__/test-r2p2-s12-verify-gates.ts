@@ -243,7 +243,15 @@ await check('L1: tsc fingerprint sees .js/.json/package.json same-size edits + s
   await fsp.mkdir(linkProj, { recursive: true });
   await fsp.symlink(realSrc, path.join(linkProj, 'link'), 'dir');
   const listed = await listFilesWithExtension(linkProj, ['.ts'], Number.POSITIVE_INFINITY);
-  assert.equal(listed.length, 1, JSON.stringify(listed));
+  // R2-P3-S12-M2 (stricter): a symlinked dir escaping the project is
+  // NOT listed — its files must never become tsc roots/fingerprint
+  // inputs. An in-project alias still lists under its own prefix.
+  assert.equal(listed.length, 0, JSON.stringify(listed));
+  await fsp.mkdir(path.join(linkProj, 'real'), { recursive: true });
+  await fsp.writeFile(path.join(linkProj, 'real', 'y.ts'), 'export const y = 1;\n');
+  await fsp.symlink(path.join(linkProj, 'real'), path.join(linkProj, 'alias'), 'dir');
+  const listedInside = await listFilesWithExtension(linkProj, ['.ts'], Number.POSITIVE_INFINITY);
+  assert.equal(listedInside.length, 2, JSON.stringify(listedInside));
 });
 
 // L2: invalid compilerOptions via checker directly.

@@ -56,7 +56,7 @@
  * .ts/.tsx files nothing reads tsconfig.json, so a malformed one is
  * harmless there.
  */
-import { checkProjectImportsAndTypes, getTsconfigParseError, hasTypeScriptCodeFiles, type ProjectCheckResult, type ProjectIssue } from './projectTypeCheck.ts';
+import { checkProjectImportsAndTypes, getTsconfigParseError, hasTypeScriptCodeFiles, PROJECT_CHECK_TIMEOUT_MS, type ProjectCheckResult, type ProjectIssue } from './projectTypeCheck.ts';
 
 export interface TypeGateResult {
   ok: boolean;
@@ -85,7 +85,10 @@ export async function runPostMergeTypeGate(sessionDir: string): Promise<TypeGate
   // The gate is a TYPE gate; with no .ts/.tsx code files the in-process
   // type-check would return [] anyway, and the only remaining issues
   // would be non-type categories these sessions never saw before F4.
-  if (!(await hasTypeScriptCodeFiles(sessionDir))) {
+  // R2-P3-S12-M3: one shared deadline — hasTypeScriptCodeFiles used
+  // to get its own fresh 30 s, then the checker another 30 s.
+  const deadlineMs = Date.now() + PROJECT_CHECK_TIMEOUT_MS;
+  if (!(await hasTypeScriptCodeFiles(sessionDir, { deadlineMs }))) {
     return {
       ok: true,
       brief: 'Type gate skipped — no .ts/.tsx code files in this session (plain-JS session); nothing to type-check.',
@@ -105,7 +108,19 @@ export async function runPostMergeTypeGate(sessionDir: string): Promise<TypeGate
     };
   }
 
-  const result = await checkProjectImportsAndTypes(sessionDir);
+  const remainingMs = deadlineMs - Date.now();
+  if (remainingMs <= 0) {
+    return typeGateResultFromCheck({
+      ok: false,
+      filesChecked: 0,
+      issues: [],
+      typeCheckRan: false,
+      timedOut: true,
+      typeCheckError: 'TypeScript check timed out before the checker started',
+      unlistedDependencies: [],
+    });
+  }
+  const result = await checkProjectImportsAndTypes(sessionDir, { timeoutMs: remainingMs });
   return typeGateResultFromCheck(result);
 }
 
