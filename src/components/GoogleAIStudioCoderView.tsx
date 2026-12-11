@@ -598,7 +598,10 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
     try {
       const res = await fetch(`/api/projects/${encodeURIComponent(sessionId)}/files`);
       if (!res.ok) return;
-      const raw: unknown = await res.json();
+      // R2-P3-S25-L3: wake-up HTML must not throw into the catch
+      // (which reseeds initialProjectFiles) — parseJsonSafe gives
+      // null and the prior state simply stays.
+      const raw: unknown = await parseJsonSafe(res);
       if (!isRecord(raw)) return;
       // CLI-M1: ignore a slow load that resolves after a session switch.
       if (sessionId !== currentSessionIdRef.current) return;
@@ -656,7 +659,10 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(restoreBody),
               });
-              restored = restoreRes.ok;
+              // R2-P3-S25-L3: a 2xx wake-up body wrote nothing —
+              // only the server's JSON success field confirms disk.
+              const restoreData: unknown = await parseJsonSafe(restoreRes);
+              restored = restoreRes.ok && isRecord(restoreData) && restoreData.success === true;
             } catch {
               restored = false;
             }
@@ -705,6 +711,9 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       }
     } catch {
       /* ignore transient fetch failure — keep initialProjectFiles if available */
+      // R2-P3-S25-L3: a slow load for session A failing after a
+      // switch must not reseed A's files into session B.
+      if (sessionId !== currentSessionIdRef.current) return;
       if (initialProjectFiles?.exists && Object.keys(initialProjectFiles.files || {}).length > 0) {
         setProjectFiles(initialProjectFiles);
       }
@@ -1166,6 +1175,12 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   useEffect(() => {
     if (activeCoderTab !== 'artifacts') return;
     if (manuallyPickedArtifactRef.current) return;
+    // R2-P3-S25-L2: never auto-switch files under a dirty editor —
+    // the switch effect exits edit mode and the typed edits would be
+    // silently discarded (manual picks already confirm; this is the
+    // programmatic path). Auto-select resumes once edits are saved
+    // or cancelled.
+    if (isEditingArtifact && editedArtifactContent !== (artifactContent ?? '')) return;
     if (currentSessionId && projectFiles?.exists) {
       const entryRel = projectFiles.entry ? projectFiles.entry.replace(/^\//, '') : '';
       const target = entryRel
@@ -1177,7 +1192,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
     } else if (currentSessionId && currentSessionHtml && selectedArtifact !== sessionIndexPath) {
       setSelectedArtifact(sessionIndexPath);
     }
-  }, [activeCoderTab, currentSessionId, projectFiles, currentSessionHtml, sessionIndexPath, selectedArtifact]);
+  }, [activeCoderTab, currentSessionId, projectFiles, currentSessionHtml, sessionIndexPath, selectedArtifact, isEditingArtifact, editedArtifactContent, artifactContent]);
 
   // Whether a checkpoint exists for this session (C-MED-9 restore button).
   useEffect(() => {

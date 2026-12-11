@@ -46,7 +46,8 @@ hasNot('McpConfigSection.tsx', "const current = (githubReposDraft", 'M6 draft ch
 has('ArtifactsExplorer.tsx', 'currentExportContent', 'M7');
 hasNot('ArtifactsExplorer.tsx', 'artifactContent ?? currentSessionHtml', 'M7 fallback');
 // M8 per-session deploy repo
-has('DeployButton.tsx', 'nexus-deploy-repo:${sessionId', 'M8');
+has('DeployButton.tsx', "const sessionKey = sessionId || 'default';", 'M8 session key');
+has('DeployButton.tsx', 'nexus-deploy-repo:${sessionKey}', 'M8');
 hasNot('DeployButton.tsx', "localStorage.getItem('nexus-deploy-repo')", 'M8 global repo');
 // M9 AddFirebase session guard
 has('FirebaseConnectButton.tsx', 'sessionIdRef.current !== forSession', 'M9');

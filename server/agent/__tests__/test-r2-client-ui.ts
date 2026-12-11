@@ -173,7 +173,8 @@ check('S03 L4: download tap re-checks the live list first', () => {
 check('S02 M-R2-4: reopening the modal resumes a running deploy poll', () => {
   assertPresent(DEPLOY, 'resumeJobPoll', 'poll-resume helper');
   assertPresent(DEPLOY, 'jobRef', 'latest-job ref for the open effect');
-  assertPresent(DEPLOY, 'if (running !== null && !TERMINAL.has(running.stage))', 'resume condition');
+  assertPresent(DEPLOY, 'if (running !== null && !TERMINAL.has(running.stage)', 'resume condition');
+  assertPresent(DEPLOY, 'jobsBySessionRef.current.get(sessionKeyRef.current)?.id === running.id', 'resume only own-session job');
   assertPresent(DEPLOY, 'void resumeJobPoll(running.id);', 'resume call on reopen');
   assertPresent(DEPLOY, 'r.status === 404', 'lost-job handling');
   assertPresent(DEPLOY, 'setJob(null);', 'stale job cleared when the server lost it');

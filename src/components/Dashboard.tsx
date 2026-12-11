@@ -424,7 +424,9 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
     try {
       const res = await fetch(`/api/router/keys/${id}`, { method: 'DELETE' });
       const d: unknown = await parseJsonSafe(res);
-      if (!res.ok) throw new Error((isRecord(d) ? asString(d.error) : undefined) || 'Could not remove the key — please try again.');
+      // R2-P3-S25-M1: a 2xx wake-up HTML body is not a removal — only
+      // a JSON record confirms it, else the key silently stayed.
+      if (!res.ok || !isRecord(d)) throw new Error(d === null ? 'The server is waking up — the key was not removed. Please try again in a few seconds.' : (isRecord(d) ? asString(d.error) : undefined) || 'Could not remove the key — please try again.');
       void load();
     } catch (e: unknown) {
       setError(errorMessage(e));
@@ -571,7 +573,9 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
         }),
       });
       const d: unknown = await parseJsonSafe(res);
-      if (!res.ok) {
+      // R2-P3-S25-M1: require a JSON record on 2xx too — wake-up HTML
+      // used to fall through, clearing the prompt as if queued.
+      if (!res.ok || !isRecord(d)) {
         throw new Error(
           d === null
             ? 'The server is waking up — your job was not queued. Please try again in a few seconds.'
@@ -595,7 +599,8 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
     try {
       const res = await fetch(`/api/jobs/${id}/cancel`, { method: 'POST' });
       const d: unknown = await parseJsonSafe(res);
-      if (!res.ok) {
+      // R2-P3-S25-M1: same 2xx record gate as createJob.
+      if (!res.ok || !isRecord(d)) {
         throw new Error(
           d === null
             ? 'The server is waking up — the job was not cancelled. Please try again in a few seconds.'
@@ -616,8 +621,10 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
     setError(null);
     try {
       const res = await fetch(`/api/projects/${encodeURIComponent(sessionId)}/clone`, { method: 'POST' });
-      const d: unknown = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error((isRecord(d) ? asString(d.error) : undefined) || 'Clone failed');
+      const d: unknown = await parseJsonSafe(res);
+      // R2-P3-S25-M1: wake-up HTML parsed as {} and read as a
+      // successful clone — require a JSON record on 2xx.
+      if (!res.ok || !isRecord(d)) throw new Error(d === null ? 'The server is waking up — the project was not cloned. Please try again in a few seconds.' : (isRecord(d) ? asString(d.error) : undefined) || 'Clone failed');
       await load();
     } catch (e: unknown) {
       setError(errorMessage(e));

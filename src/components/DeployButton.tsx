@@ -78,7 +78,11 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
   const [status, setStatus] = useState<DeployStatus | null>(null);
   // R2-P2-S25-M8: remembered repo is per project/session, like the
   // live URL — a global value pre-filled project B with project A's repo.
-  const repoKey = `nexus-deploy-repo:${sessionId || 'default'}`;
+  // R2-P3-S25-M2: ALL deploy state is per session — job/status/error/
+  // branch/lastLiveUrl used to bleed from project A into project B
+  // (wrong live URL shown, Deploy disabled by A's running job).
+  const sessionKey = sessionId || 'default';
+  const repoKey = `nexus-deploy-repo:${sessionKey}`;
   const [repo, setRepo] = useState(() => storageGet(repoKey));
   useEffect(() => { setRepo(storageGet(repoKey)); }, [repoKey]);
   const [branch, setBranch] = useState('main');
@@ -96,11 +100,16 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
   // project in localStorage so reopening Deploy always shows where the
   // published site is.
   const [lastLiveUrl, setLastLiveUrl] = useState<string | null>(null);
-  const liveUrlKey = `nexus-deploy-live-url:${sessionId || 'default'}`;
-  const rememberLiveUrl = (url?: string | null) => {
+  const liveUrlKey = `nexus-deploy-live-url:${sessionKey}`;
+  const sessionKeyRef = useRef(sessionKey);
+  useEffect(() => { sessionKeyRef.current = sessionKey; }, [sessionKey]);
+  // Jobs are remembered per session so returning to A (whose deploy
+  // may still be running) restores A's job instead of losing it.
+  const jobsBySessionRef = useRef(new Map<string, DeployJob>());
+  const rememberLiveUrl = (url: string | null | undefined, forKey: string) => {
     if (!url) return;
-    setLastLiveUrl(url);
-    storageSet(liveUrlKey, url);
+    storageSet(`nexus-deploy-live-url:${forKey}`, url);
+    if (forKey === sessionKeyRef.current) setLastLiveUrl(url);
   };
   const [copyFailed, setCopyFailed] = useState(false);
   const copyLiveUrl = (url: string) => {
@@ -150,18 +159,22 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
   // owner/repo — remember it, so the status lookup stops using the
   // bare name (ambiguous when two owners share a repo name) and the
   // next open of the dialog asks for the exact repo.
-  const qualifyRepoFromJob = (j: DeployJob) => {
+  const qualifyRepoFromJob = (j: DeployJob, forKey: string) => {
     const m = j.repoUrl?.match(/github\.com\/([^/]+\/[^/?#]+)/);
     if (!m || !m[1]) return;
     const qualified = m[1].replace(/\.git$/, '').replace(/\/+$/, '');
-    if (!qualified || !repoRef.current.trim() || repoRef.current.includes('/')) return;
-    setRepo(qualified);
-    storageSet(repoKey, qualified);
+    const knownRepo = forKey === sessionKeyRef.current ? repoRef.current : storageGet(`nexus-deploy-repo:${forKey}`);
+    if (!qualified || !knownRepo.trim() || knownRepo.includes('/')) return;
+    storageSet(`nexus-deploy-repo:${forKey}`, qualified);
+    if (forKey === sessionKeyRef.current) setRepo(qualified);
   };
-  const rememberJob = (j: DeployJob) => {
+  const rememberJob = (j: DeployJob, forKey: string = sessionKeyRef.current) => {
+    jobsBySessionRef.current.set(forKey, j);
+    // A poll started for A must never paint A's job/URL over B.
+    if (forKey !== sessionKeyRef.current) return;
     setJob(j);
-    rememberLiveUrl(j.liveUrl);
-    qualifyRepoFromJob(j);
+    rememberLiveUrl(j.liveUrl, forKey);
+    qualifyRepoFromJob(j, forKey);
   };
   // R2 S05 M-B: Escape-to-close + focus into the dialog on open + focus
   // return on close. The trigger lives in the phone More menu, which
@@ -169,20 +182,47 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
   // the More button itself when the trigger is hidden at close time.
   const { dialogRef, triggerRef } = useModalKeyboard(open, () => { setOpen(false); }, { fallbackFocusSelector: '[aria-label="More actions"]' });
 
-  const loadStatus = async () => {
+  const loadStatus = async (repoValue: string = repo, forKey: string = sessionKeyRef.current) => {
     try {
       // Repo-aware (Feature A): the status reflects the per-repo Render
       // service record for the repo currently in the dialog, when set.
-      const qs = repo.trim() ? `?repo=${encodeURIComponent(repo.trim())}` : '';
+      const qs = repoValue.trim() ? `?repo=${encodeURIComponent(repoValue.trim())}` : '';
       const r = await fetch(`/api/deploy/status${qs}`);
       const parsed = asDeployStatus(await parseJsonSafe(r));
       if (!r.ok || !parsed) throw new Error(parsed === null && r.ok ? SERVER_WAKING_MESSAGE : `Deploy status check failed (HTTP ${String(r.status)})`);
+      if (forKey !== sessionKeyRef.current) return;
       setStatus(parsed);
       setStatusError(null);
     } catch (e: unknown) {
+      if (forKey !== sessionKeyRef.current) return;
       setStatusError(e instanceof Error ? e.message : "Couldn't check deploy status.");
     }
   };
+
+  const openRef = useRef(open);
+  useEffect(() => { openRef.current = open; }, [open]);
+  // R2-P3-S25-M2: on session switch, drop the previous project's
+  // visible deploy state and restore THIS session's own job/URL.
+  // The previous session's poll is stopped; its job stays in
+  // jobsBySessionRef and resumes when the user returns + reopens.
+  useEffect(() => {
+    if (timer.current) clearInterval(timer.current);
+    const own = jobsBySessionRef.current.get(sessionKey) ?? null;
+    setJob(own);
+    setStatus(null);
+    setStatusError(null);
+    setError(null);
+    setBranch('main');
+    setLoading(false);
+    setCopied(false);
+    setCopyFailed(false);
+    setLastLiveUrl(storageGet(liveUrlKey) || null);
+    if (openRef.current) {
+      void loadStatus(storageGet(repoKey), sessionKey);
+      if (own !== null && !TERMINAL.has(own.stage)) void resumeJobPoll(own.id, sessionKey);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- session switch only; helpers read refs
+  }, [sessionKey]);
 
   useEffect(() => {
     if (open) {
@@ -194,14 +234,17 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
       // job and resume polling when the modal reopens with a job still
       // running.
       const running = jobRef.current;
-      if (running !== null && !TERMINAL.has(running.stage)) {
+      // Only resume a job that belongs to THIS session (jobRef can
+      // lag one render behind a session switch).
+      if (running !== null && !TERMINAL.has(running.stage)
+        && jobsBySessionRef.current.get(sessionKeyRef.current)?.id === running.id) {
         void resumeJobPoll(running.id);
       }
     }
     return () => { if (timer.current) clearInterval(timer.current); };
   }, [open ]);
 
-  const poll = (jobId: string) => {
+  const poll = (jobId: string, forKey: string = sessionKeyRef.current) => {
     if (timer.current) clearInterval(timer.current);
     // R2-P2-S25-L6: one transient non-JSON/failed tick must not kill
     // polling permanently — only give up after 3 in a row.
@@ -220,12 +263,12 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
           failures += 1;
           if (failures >= 3) {
             if (timer.current) clearInterval(timer.current);
-            setError('Deploy status was lost (the server may have restarted) — press Deploy again.');
+            if (forKey === sessionKeyRef.current) setError('Deploy status was lost (the server may have restarted) — press Deploy again.');
           }
           return;
         }
         failures = 0;
-        rememberJob(j);
+        rememberJob(j, forKey);
         if (TERMINAL.has(j.stage)) {
           if (timer.current) clearInterval(timer.current);
         }
@@ -233,7 +276,7 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
         failures += 1;
         if (failures >= 3) {
           if (timer.current) clearInterval(timer.current);
-          setError('Deploy status was lost (the server may be down) — press Deploy again.');
+          if (forKey === sessionKeyRef.current) setError('Deploy status was lost (the server may be down) — press Deploy again.');
         }
       }
     };
@@ -244,10 +287,12 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
   // resume its poll. If the server no longer has the job (restart), the
   // stale job is cleared with an explanation instead of leaving Deploy
   // disabled forever on a stage that will never advance.
-  const resumeJobPoll = async (jobId: string) => {
+  const resumeJobPoll = async (jobId: string, forKey: string = sessionKeyRef.current) => {
     try {
       const r = await fetch(`/api/deploy/${jobId}`);
       if (r.status === 404) {
+        jobsBySessionRef.current.delete(forKey);
+        if (forKey !== sessionKeyRef.current) return;
         setJob(null);
         setError('The previous deploy is no longer tracked by the server (it may have restarted) — you can deploy again.');
         return;
@@ -259,24 +304,30 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
         // job on a 500, leaving Deploy disabled until a page reload.
         // Mirror the tick: clear the job and say the status could not
         // be read, so the user can deploy again.
+        jobsBySessionRef.current.delete(forKey);
+        if (forKey !== sessionKeyRef.current) return;
         setJob(null);
         setError('Deploy status could not be read (the server may have restarted) — press Deploy again.');
         return;
       }
       const j = asDeployJob(await parseJsonSafe(r));
       if (!j) {
+        jobsBySessionRef.current.delete(forKey);
+        if (forKey !== sessionKeyRef.current) return;
         setJob(null);
         setError(SERVER_WAKING_MESSAGE);
         return;
       }
-      rememberJob(j);
-      if (!TERMINAL.has(j.stage)) poll(jobId);
+      rememberJob(j, forKey);
+      if (!TERMINAL.has(j.stage)) poll(jobId, forKey);
     } catch {
       // S25 L2: a thrown re-fetch (network / server down) used to leave
       // the stale non-terminal job in place, which kept Deploy disabled
       // until a page reload — the "retry" the old comment promised was
       // unreachable. Clear the job and say the status could not be read,
       // so Deploy is usable again (mirrors the non-OK branches above).
+      jobsBySessionRef.current.delete(forKey);
+      if (forKey !== sessionKeyRef.current) return;
       setJob(null);
       setError('Deploy status could not be read (the server may be down) — press Deploy again.');
     }
@@ -284,9 +335,11 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
 
   const deploy = async () => {
     if (!repo.trim()) { setError('Repo name is required (e.g. "my-shop").'); return; }
+    const forKey = sessionKey;
     setLoading(true);
     setError(null);
     setJob(null);
+    jobsBySessionRef.current.delete(forKey);
     try {
       storageSet(repoKey, repo.trim());
       const res = await fetch('/api/deploy', {
@@ -318,15 +371,15 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
       const j = r.ok ? asDeployJob(await parseJsonSafe(r)) : null;
       if (!j) {
         // Job started; poll will pick it up even if this read failed.
-        poll(data.jobId);
+        poll(data.jobId, forKey);
         return;
       }
-      rememberJob(j);
-      if (!TERMINAL.has(j.stage)) poll(data.jobId);
+      rememberJob(j, forKey);
+      if (!TERMINAL.has(j.stage)) poll(data.jobId, forKey);
     } catch (e: unknown) {
-      setError(e instanceof Error ? e.message : 'Deploy failed');
+      if (forKey === sessionKeyRef.current) setError(e instanceof Error ? e.message : 'Deploy failed');
     } finally {
-      setLoading(false);
+      if (forKey === sessionKeyRef.current) setLoading(false);
     }
   };
 

@@ -106,7 +106,7 @@ check('LiveBrowserSession carries the history state', () => {
 
 // --- History refresh (active tab + 30 s tick) ---
 check('history refreshes on tab change and every 30 s', () => {
-  assertPresent(PANEL, 'fetch(`/api/browser/live/history?sessionId=', 'fetchHistory');
+  assertPresent(PANEL, 'getLiveJson(`/api/browser/live/history?sessionId=', 'fetchHistory');
   assertPresent(PANEL, 'const HISTORY_REFRESH_MS = 30 * 1000;', 'history refresh interval');
   assertPresent(PANEL, 'void fetchHistory(activeTabId);', 'history refresh on tab change');
 });
