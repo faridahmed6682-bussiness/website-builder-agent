@@ -80,6 +80,37 @@ const socketOwners = new Map<WebSocket, string>();
  * pairing-revoke can release slots eagerly instead of relying on a
  * socket 'close' event that may never fire. */
 const socketSlots = new Map<WebSocket, { ownerKey: string; sessionId: string }>();
+/** R2-P3-S08-L3: per-socket teardown (worker socket close + keep-alive
+ * stop + open-timer clear, idempotent), so close-all / pairing-revoke
+ * release everything eagerly instead of relying on the browser
+ * socket's 'close' event — a client that never completes the closing
+ * handshake (dead phone network, hostile revoked pairing) otherwise
+ * left the worker WS open and the 5-minute keep-alive running
+ * indefinitely, with no registry entry left to find it by. */
+const socketTeardowns = new Map<WebSocket, () => void>();
+/** Grace for the browser closing handshake before terminate(). */
+export const LIVE_WS_CLOSE_GRACE_MS = 1000;
+
+function closeBrowserSocket(ws: WebSocket, code?: number, reason?: string): void {
+  try {
+    if (code === undefined) ws.close();
+    else ws.close(code, reason);
+  } catch {
+    /* already closed */
+  }
+  // R2-P3-S08-L3: a peer that never answers the closing handshake must
+  // not hold the socket (and its buffers) open indefinitely.
+  const timer = setTimeout(() => {
+    if (ws.readyState !== WebSocket.CLOSED) {
+      try {
+        ws.terminate();
+      } catch {
+        /* already closed */
+      }
+    }
+  }, LIVE_WS_CLOSE_GRACE_MS);
+  timer.unref?.();
+}
 
 /** R2-P2-S08-M3 (owns deduped S18-M6): payload/backpressure bounds.
  * Browser→server carries only tiny ping JSON; worker→server frames
@@ -132,14 +163,14 @@ export function activeLiveScreencastCount(): number {
  * the worker sockets and keep-alives). */
 export function closeAllLiveScreencasts(): void {
   for (const ws of [...activeSockets]) {
-    try {
-      ws.close();
-    } catch {
-      /* already closed */
-    }
+    // R2-P3-S08-L3: tear down the worker socket + keep-alive now, not
+    // whenever (if ever) the browser close handshake completes.
+    socketTeardowns.get(ws)?.();
+    closeBrowserSocket(ws);
   }
   activeSockets.clear();
   socketOwners.clear();
+  socketTeardowns.clear();
   // R2-P2-S08-M2: release every WS slot eagerly — a socket whose
   // 'close' never fires must not wedge its (pairing, session) slot
   // until restart. (SSE slots are not in socketSlots and are
@@ -166,11 +197,12 @@ export function closeLiveScreencastsForOwner(ownerKey: string): void {
       releaseLiveStreamSlot(slot.ownerKey, slot.sessionId, 'ws');
       socketSlots.delete(ws);
     }
-    try {
-      ws.close(1008, 'Pairing revoked');
-    } catch {
-      /* already closed */
-    }
+    // R2-P3-S08-L3: eager teardown (see closeAll) — a revoked pairing
+    // that never answers the close handshake must not keep the worker
+    // socket / keep-alive alive.
+    socketTeardowns.get(ws)?.();
+    socketTeardowns.delete(ws);
+    closeBrowserSocket(ws, 1008, 'Pairing revoked');
   }
 }
 
@@ -410,6 +442,26 @@ export function attachLiveScreencast(
           stopKeepAlive = null;
         }
       };
+      // R2-P3-S08-L3: the one teardown every path runs (browser close,
+      // close-all, pairing revoke) — idempotent, so a late browser
+      // 'close' after an eager revoke is a no-op.
+      let tornDown = false;
+      const teardown = (): void => {
+        if (tornDown) return;
+        tornDown = true;
+        clearTimeout(openTimer);
+        stopKeepAliveIfRunning();
+        try {
+          workerWs.terminate();
+        } catch {
+          try {
+            workerWs.close();
+          } catch {
+            /* already closed */
+          }
+        }
+      };
+      socketTeardowns.set(ws, teardown);
       // Worker WS gone: close the browser socket too, whether or not
       // frames already flowed. The panel falls back to SSE polling on
       // close (the R1 M3 path), so leaving the socket open after a
@@ -427,6 +479,9 @@ export function attachLiveScreencast(
         }
       };
       workerWs.on('open', () => {
+        // R2-P3-S08-L3: revoked/closed before the worker answered —
+        // never start a keep-alive for a torn-down stream.
+        if (tornDown) return;
         workerOpen = true;
         clearTimeout(openTimer);
         stopKeepAlive = acquireSessionKeepAlive(sessionId);
@@ -462,18 +517,13 @@ export function attachLiveScreencast(
       ws.on('close', () => {
         activeSockets.delete(ws);
         socketOwners.delete(ws);
+        socketTeardowns.delete(ws);
         // R2-P2-S08-M2: release only if the slot is still this
         // socket's — close-all/revoke may have released it eagerly
         // and a NEW stream may since have taken the same slot, which
         // this late close must not free.
         if (socketSlots.delete(ws)) releaseLiveStreamSlot(ownerKey, sessionId, 'ws');
-        clearTimeout(openTimer);
-        stopKeepAliveIfRunning();
-        try {
-          workerWs.close();
-        } catch {
-          /* already closed */
-        }
+        teardown();
       });
       ws.on('error', () => {
         /* 'close' handles teardown */

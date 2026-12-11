@@ -1360,7 +1360,9 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     setStarting(true);
     setErrorMsg(null);
     try {
-      const url = urlInput.trim() || undefined;
+      // R2-P3-S08-L1: normalise like handleGo — a bare hostname typed
+      // in the URL bar must work from New Tab too, not only Go/Enter.
+      const url = normalizeBrowserUrlInput(urlInput) || undefined;
       const started = await postLive('start', { ...(url ? { url } : {}) });
       const sessionId = typeof started.sessionId === 'string' ? started.sessionId : '';
       // S25 L1: same guard as handleGo above — never add a tab with id ''.
