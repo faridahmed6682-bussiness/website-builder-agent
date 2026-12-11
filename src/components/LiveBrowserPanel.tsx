@@ -148,6 +148,24 @@ function isPausedJson(json: LiveApiResponse | null): boolean {
   return json?.paused === true;
 }
 
+const LIVE_WAKING_MESSAGE = 'সার্ভার এখন জেগে উঠছে — কয়েক সেকেন্ড অপেক্ষা করে আবার চেষ্টা করুন।';
+
+/** R2-P3-S25-L1: GET counterpart of postLive's guard — a 2xx wake-up
+ * HTML body yields json === null (never {}), so poll callers keep
+ * their prior state and one-shot readers show the waking message
+ * instead of applying a false empty state. */
+async function getLiveJson(url: string): Promise<{ res: Response; json: LiveApiResponse | null }> {
+  const res = await fetch(url);
+  const ct = res.headers.get('content-type') || '';
+  const parsed: unknown = ct.includes('application/json')
+    ? await res.json().catch(() => null)
+    : null;
+  const json = (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed))
+    ? parsed as LiveApiResponse
+    : null;
+  return { res, json };
+}
+
 async function postLive(path: string, body: Record<string, unknown>): Promise<LiveApiResponse> {
   const res = await fetch(`/api/browser/live/${path}`, {
     method: 'POST',
@@ -161,7 +179,7 @@ async function postLive(path: string, body: Record<string, unknown>): Promise<Li
     ? await res.json().catch(() => null)
     : null) as LiveApiResponse | null;
   if (res.ok && (json === null || typeof json !== 'object')) {
-    throw new Error('সার্ভার এখন জেগে উঠছে — কয়েক সেকেন্ড অপেক্ষা করে আবার চেষ্টা করুন।');
+    throw new Error(LIVE_WAKING_MESSAGE);
   }
   if (!res.ok) {
     const errMsg = typeof json?.error === 'string' ? json.error : undefined;
@@ -531,12 +549,12 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   // tab is still the active one when the answer lands.
   const fetchHistory = useCallback(async (tabId: string): Promise<void> => {
     try {
-      const res = await fetch(`/api/browser/live/history?sessionId=${encodeURIComponent(tabId)}`);
-      const json = (await res.json().catch(() => ({}))) as LiveApiResponse | null;
+      const { res, json } = await getLiveJson(`/api/browser/live/history?sessionId=${encodeURIComponent(tabId)}`);
       if (!res.ok) {
         if (json?.sessionGone === true && tabId === activeTabIdRef.current) setSessionGone(true);
         return;
       }
+      if (json === null) return; // R2-P3-S25-L1: wake-up body — keep last state
       const canGoBack = json?.canGoBack === true;
       const canGoForward = json?.canGoForward === true;
       const url = typeof json?.url === 'string' ? json.url : undefined;
@@ -565,9 +583,9 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   // with the history refresh (30 s); a failed fetch keeps the last list.
   const fetchDownloads = useCallback(async (tabId: string): Promise<void> => {
     try {
-      const res = await fetch(`/api/browser/live/downloads?sessionId=${encodeURIComponent(tabId)}`);
-      const json = (await res.json().catch(() => ({}))) as LiveApiResponse | null;
+      const { res, json } = await getLiveJson(`/api/browser/live/downloads?sessionId=${encodeURIComponent(tabId)}`);
       if (!res.ok) return;
+      if (json === null) return; // R2-P3-S25-L1: wake-up body — keep last state
       if (tabId !== activeTabIdRef.current) return;
       const list: unknown[] = Array.isArray(json?.downloads) ? json.downloads : [];
       const next: LiveDownloadItem[] = list
@@ -599,12 +617,13 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     if (!activeTab) return;
     const bytesUrl = `/api/browser/live/downloads/${encodeURIComponent(d.id)}?sessionId=${encodeURIComponent(activeTab.id)}`;
     try {
-      const res = await fetch(`/api/browser/live/downloads?sessionId=${encodeURIComponent(activeTab.id)}`);
-      const json = (await res.json().catch(() => ({}))) as LiveApiResponse | null;
+      const { res, json } = await getLiveJson(`/api/browser/live/downloads?sessionId=${encodeURIComponent(activeTab.id)}`);
       if (!res.ok) {
         showNotice('Could not check this download — the live session may be gone. Try reopening the tab.');
         return;
       }
+      // R2-P3-S25-L1: wake-up body is not "expired" — keep the row.
+      if (json === null) { showNotice(LIVE_WAKING_MESSAGE); return; }
       const list: unknown[] = Array.isArray(json?.downloads) ? json.downloads : [];
       const stillThere = list.some((x) => typeof x === 'object' && x !== null && (x as Record<string, unknown>).id === d.id);
       if (!stillThere) {
@@ -632,9 +651,9 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   // ones already open as tabs are never offered either.
   const fetchPopups = useCallback(async (tabId: string): Promise<void> => {
     try {
-      const res = await fetch(`/api/browser/live/popups?sessionId=${encodeURIComponent(tabId)}`);
-      const json = (await res.json().catch(() => ({}))) as LiveApiResponse | null;
+      const { res, json } = await getLiveJson(`/api/browser/live/popups?sessionId=${encodeURIComponent(tabId)}`);
       if (!res.ok) return;
+      if (json === null) return; // R2-P3-S25-L1: wake-up body — keep last state
       if (tabId !== activeTabIdRef.current) return;
       const list: unknown[] = Array.isArray(json?.popups) ? json.popups : [];
       const fresh = list
@@ -675,9 +694,9 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   // poll drops it from the banner.
   const fetchPermissions = useCallback(async (tabId: string): Promise<void> => {
     try {
-      const res = await fetch(`/api/browser/live/permissions?sessionId=${encodeURIComponent(tabId)}`);
-      const json = (await res.json().catch(() => ({}))) as LiveApiResponse | null;
+      const { res, json } = await getLiveJson(`/api/browser/live/permissions?sessionId=${encodeURIComponent(tabId)}`);
       if (!res.ok) return;
+      if (json === null) return; // R2-P3-S25-L1: wake-up body — keep last state
       if (tabId !== activeTabIdRef.current) return;
       const list: unknown[] = Array.isArray(json?.permissions) ? json.permissions : [];
       const next: LivePermissionItem[] = list
@@ -1575,14 +1594,14 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
   const handleCopyText = useCallback(async (): Promise<void> => {
     if (!activeTab) return;
     try {
-      const res = await fetch(`/api/browser/live/text?sessionId=${encodeURIComponent(activeTab.id)}`);
-      const json = (await res.json().catch(() => ({}))) as LiveApiResponse | null;
+      const { res, json } = await getLiveJson(`/api/browser/live/text?sessionId=${encodeURIComponent(activeTab.id)}`);
       if (!res.ok) {
         const msg = typeof json?.error === 'string' ? json.error : 'Could not read the page text.';
         if (/session is gone/i.test(msg)) setSessionGone(true);
         else showNotice(isPausedJson(json) ? 'Paused while you drive' : msg);
         return;
       }
+      if (json === null) { showNotice(LIVE_WAKING_MESSAGE); return; }
       const text = typeof json?.text === 'string' ? json.text : '';
       if (!text) {
         showNotice('No text on this page.');
@@ -1671,14 +1690,14 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     setReaderError(null);
     setReaderBusy(true);
     try {
-      const res = await fetch(`/api/browser/live/reader?sessionId=${encodeURIComponent(activeTab.id)}`);
-      const json = (await res.json().catch(() => ({}))) as LiveApiResponse | null;
+      const { res, json } = await getLiveJson(`/api/browser/live/reader?sessionId=${encodeURIComponent(activeTab.id)}`);
       if (!res.ok) {
         const msg = typeof json?.error === 'string' ? json.error : 'Could not read the page as an article.';
         if (/session is gone/i.test(msg)) setSessionGone(true);
         else setReaderError(isPausedJson(json) ? 'Paused while you drive' : msg);
         return;
       }
+      if (json === null) { setReaderError(LIVE_WAKING_MESSAGE); return; }
       setReaderTitle(typeof json?.title === 'string' ? json.title : '');
       const text = typeof json?.text === 'string' ? json.text : '';
       setReaderText(text);
@@ -1744,9 +1763,8 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     if (!activeTab) return null;
     setPdfBusy(true);
     try {
-      const res = await fetch(`/api/browser/live/pdf?sessionId=${encodeURIComponent(activeTab.id)}`);
+      const { res, json } = await getLiveJson(`/api/browser/live/pdf?sessionId=${encodeURIComponent(activeTab.id)}`);
       if (!res.ok) {
-        const json = (await res.json().catch(() => ({}))) as LiveApiResponse | null;
         const msg = typeof json?.error === 'string' ? json.error : 'Could not make a PDF of this page.';
         if (/session is gone/i.test(msg)) setSessionGone(true);
         else showNotice(isPausedJson(json) ? 'Paused while you drive' : msg);
