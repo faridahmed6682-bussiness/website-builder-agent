@@ -301,27 +301,32 @@ function candidateTokens(candidate: string): string[] {
 }
 
 /** Score a result hostname against the name tokens: 3 = exactly the main
- * site (token + one TLD, e.g. stackoverflow.com), 2 = the token is the
- * main label under another TLD or a prefix of it (stackoverflow.blog),
- * 1 = the token is a non-first dot-segment (docs.google.com for
- * "google"). 0 = no relation. */
+ * site (token + one main TLD, e.g. stackoverflow.com), 2 = the token is
+ * the registrable label under another TLD / with a subdomain
+ * (stackoverflow.blog, docs.google.com) or a hyphen-boundary prefix of
+ * it (canva-design.com). 0 = no relation — R2-P2-S20-M5: a token that
+ * is merely a non-registrable label (google.com.evil.com, registrable
+ * label "evil") or a bare prefix (canvas.com for "canva") scores 0,
+ * never a weak match that could be auto-opened as the requested site. */
 function hostScore(host: string, toks: string[]): number {
-  const segs = host.split('.');
-  const main = segs[0];
+  const segs = host.split('.').filter(Boolean);
+  if (segs.length < 2) return 0;
   const MAIN_TLDS = ['com', 'org', 'net', 'io', 'dev', 'app', 'bd', 'ai', 'xyz', 'me', 'info', 'so', 'md', 'tv', 'cc', 'fm', 'ly', 'gg', 'sh', 'to', 'is', 'in'];
+  // Registrable label: normally second-from-right; for two-part public
+  // suffixes (co.uk, com.bd, …) it is third-from-right.
+  const secondLevel = new Set(['co', 'com', 'org', 'net', 'ac', 'gov', 'edu']);
+  const registrable = segs.length >= 3 && secondLevel.has(segs[segs.length - 2])
+    ? segs[segs.length - 3]
+    : segs[segs.length - 2];
   let best = 0;
   // Multi-word names join into one label: "stack overflow" → stackoverflow.com.
+  const candidates = [...toks];
   const joined = toks.join('');
-  if (joined.length >= 4) {
-    if (MAIN_TLDS.some((d) => host === `${joined}.${d}`)) best = Math.max(best, 3);
-    else if (main === joined) best = Math.max(best, 2);
-  }
-  for (const t of toks) {
+  if (joined.length >= 4 && !candidates.includes(joined)) candidates.push(joined);
+  for (const t of candidates) {
     if (MAIN_TLDS.some((d) => host === `${t}.${d}`)) best = Math.max(best, 3);
-    else if (main === t) best = Math.max(best, 2);
-    else if (segs.includes(t)) best = Math.max(best, 1);
-    else if (t.length >= 4 && main.startsWith(t)) best = Math.max(best, 2);
-    else if (t.length >= 4 && main.length >= 4 && t.startsWith(main)) best = Math.max(best, 2);
+    else if (registrable === t) best = Math.max(best, 2);
+    else if (t.length >= 4 && registrable.startsWith(`${t}-`)) best = Math.max(best, 2);
   }
   return best;
 }
@@ -387,33 +392,44 @@ export async function resolveBrowserWork(prompt: string): Promise<BrowserWorkReq
   try {
     const results = await searchWorkerSites(`${candidate} official website`);
     const pick = pickSiteResult(results, candidate);
-    const toks = candidateTokens(candidate).filter((t) => t.length >= 3);
-    const mentioned = toks.length > 0 && results.some((r) => {
-      const hay = `${r.title || ''} ${r.snippet || ''}`.toLowerCase();
-      return toks.every((t) => hay.includes(t));
-    });
     // A score-3 result IS the site's main address — use it.
     if (pick && scoreSiteResult(pick.url, candidate) >= 3) {
       return { site: candidate, url: pick.url, action: p, resolvedVia: 'search' };
     }
-    // A weaker match (a sibling property such as stackoverflow.blog) is
-    // NOT the site when the search itself knows the real name — the old
-    // code then guessed the obvious <name>.com address and opened it in
-    // the live browser to "see whether it is right". R2-P1-S20-L7: that
-    // guess is taken exactly when the search knew the name and found no
-    // homepage — i.e. when it is most likely wrong — and a squatter or
-    // lookalike domain would be driven as the real site (any login step
-    // there goes to the wrong party). Open the search-results page
-    // instead and let the agent pick the right result from there.
-    if (mentioned) {
-      return { site: candidate, url: searchPageUrl(candidate), action: p, resolvedVia: 'search-page' };
-    }
-    // Nothing even mentions the name: take the weak match if there is
-    // one, else open the search-results page instead of guessing a
-    // domain that may belong to a squatter.
-    if (pick) return { site: candidate, url: pick.url, action: p, resolvedVia: 'search' };
+    // R2-P2-S20-M5: anything weaker is NOT auto-opened. The old
+    // fall-through opened a score-2 lookalike (canvas.com for
+    // "canva", google.com.evil.com for "google") as the requested
+    // site whenever the search snippets did not mention the name —
+    // exactly the squatter case. Open the search-results page and
+    // let the agent pick the right result from there.
+    return { site: candidate, url: searchPageUrl(candidate), action: p, resolvedVia: 'search-page' };
   } catch { /* search unavailable — fall through to the search page */ }
   return { site: candidate, url: searchPageUrl(candidate), action: p, resolvedVia: 'search-page' };
+}
+
+/** R2-P2-S20-M4: a trailing second instruction ("… and change …",
+ * "… then remove …", "… তারপর … করো") means the request is compound.
+ * Tier-0 matchers used to execute only the first clause and silently
+ * drop the rest, with no model call to notice. Compound requests
+ * fall through to the model. */
+const TRAILING_ACTION_RE =
+  /\b(?:and|then)\s+(?:please\s+)?(?:change|update|fix|remove|delete|add|rename|edit|write|create|make|move|build|deploy|run|send|replace|set)\b|(?:তারপর|এবং)\s*[^।]*?(?:করো|করুন|বদলাও|মুছে|যোগ|ঠিক\s*কর|সরাও|লিখো)/i;
+function hasTrailingAction(p: string): boolean {
+  return TRAILING_ACTION_RE.test(p);
+}
+
+/** R2-P2-S20-L1: is a trailing `in <token>` really a path? A slash, a
+ * file extension, or an existing file/dir in the project (or cwd)
+ * counts; anything else ("in Style") is part of the pattern/text and
+ * folds back — the titleM fix (Pass 1 L8) applied to grep/replace. */
+function isPathLikeTail(tail: string, projectDir: string): boolean {
+  if (tail.includes('/')) return true;
+  if (/\.[A-Za-z][A-Za-z0-9]{0,9}$/.test(tail)) return true;
+  try {
+    if (fsSync.existsSync(path.join(process.cwd(), projectDir, tail))) return true;
+    if (fsSync.existsSync(path.join(process.cwd(), tail))) return true;
+  } catch { /* treat as non-path */ }
+  return false;
 }
 
 /** Match a deterministic command. Returns null when the request needs the model. */
@@ -421,24 +437,31 @@ export function matchDirectCommand(prompt: string, sessionId?: string, origin?: 
   const p = cleanPrompt(prompt);
   if (!p) return null;
   const projectDir = sessionId ? `projects/${sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}` : 'projects';
+  // R2-P2-S20-M4: read/list/search-shaped compound requests fall
+  // through to the model whole. Deterministic edits (change title /
+  // replace) are exempt — "Fish and Chips" is a title, not a clause;
+  // their own matchers anchor the full prompt.
+  if (/^(list|show|what|my|search|find|ask|read|open|view|cat|ls|দেখাও|তালিকা|খুঁজে|খোঁজো)\b/i.test(p) && hasTrailingAction(p)) {
+    return null;
+  }
 
   // --- Lists ---------------------------------------------------------------
   // A specific file path (e.g. "show file README.md") is a read, not a list —
   // the list branch must not swallow it.
-  if (/^(list|show|দেখাও|তালিকা|ls)\b.*\b(files?|ফাইল)\b/i.test(p) && !/write|edit|create|make|delete|move/i.test(p) && !FILE_PATH_RE.test(p)) {
+  if (/^(list|show|দেখাও|তালিকা|ls)\b.*\b(files?|ফাইল)\b/i.test(p) && !/\b(write|edit|create|make|delete|move|change|update|fix|remove|add|rename|replace|build|deploy)\b/i.test(p) && !FILE_PATH_RE.test(p)) {
     return { kind: 'tool', tool: 'list_dir', args: { DirectoryPath: projectDir }, label: `⚡ Files in this project (direct — no model call)`, cacheable: true };
   }
   if (/^(list|show|what).*\b(skills?|স্কিল)\b/i.test(p)) {
-    return { kind: 'local', tool: 'list_skills', args: {}, label: '⚡ Skills list (direct — no model call)', cacheable: true };
+    return { kind: 'local', tool: 'list_skills', args: {}, label: '⚡ Skills list (direct — no model call)', cacheable: false };
   }
   if (/^(list|show|my)\b.*\b(projects?|প্রজেক্ট)\b/i.test(p)) {
-    return { kind: 'local', tool: 'list_projects', args: {}, label: '⚡ Projects (direct — no model call)', cacheable: true };
+    return { kind: 'local', tool: 'list_projects', args: {}, label: '⚡ Projects (direct — no model call)', cacheable: false };
   }
   if (/^(list|show|my)\b.*\b(chats?|conversations?|history|চ্যাট)\b/i.test(p)) {
-    return { kind: 'local', tool: 'list_chats', args: {}, label: '⚡ Past chats (direct — no model call)', cacheable: true };
+    return { kind: 'local', tool: 'list_chats', args: {}, label: '⚡ Past chats (direct — no model call)', cacheable: false };
   }
   if (/^(show|what).*\b(memory|মেমরি)\b/i.test(p)) {
-    return { kind: 'local', tool: 'show_memory', args: {}, label: '⚡ Memory (direct — no model call)', cacheable: true };
+    return { kind: 'local', tool: 'show_memory', args: {}, label: '⚡ Memory (direct — no model call)', cacheable: false };
   }
   if (/^(show|what|how much).*\b(usage|cost|খরচ|token)\b/i.test(p)) {
     return { kind: 'local', tool: 'show_usage', args: {}, label: '⚡ Usage (direct — no model call)', cacheable: false };
@@ -453,7 +476,7 @@ export function matchDirectCommand(prompt: string, sessionId?: string, origin?: 
   }
 
   // --- Read a file ----------------------------------------------------------
-  const showFile = /^(show|read|open|view|cat|দেখাও|খোলো|পড়ো|পড়ো)\b/i.test(p) && !/write|edit|create|make|delete/i.test(p);
+  const showFile = /^(show|read|open|view|cat|দেখাও|খোলো|পড়ো|পড়ো)\b/i.test(p) && !/\b(write|edit|create|make|delete|change|update|fix|remove|add|rename|replace|build|deploy)\b/i.test(p);
   if (showFile) {
     const m = FILE_PATH_RE.exec(p);
     if (m) {
@@ -481,12 +504,12 @@ export function matchDirectCommand(prompt: string, sessionId?: string, origin?: 
   // vector_store search: "search my vector store for X"
   const vsM = /^search\b.*\b(vector\s+store|memory\s+store)\b.*\bfor\b\s+(.+?)\s*$/i.exec(p);
   if (vsM && vsM[2] && vsM[2].length >= 2) {
-    return { kind: 'tool', tool: 'vector_store', args: { action: 'search', query: vsM[2] }, label: `⚡ Vector store: "${vsM[2]}" (direct — no model call)`, cacheable: true };
+    return { kind: 'tool', tool: 'vector_store', args: { action: 'search', query: vsM[2] }, label: `⚡ Vector store: "${vsM[2]}" (direct — no model call)`, cacheable: false };
   }
   // local_rag: "search my notes/corpus for X", "what do my notes say about X"
   const ragM = /^(search|ask|find|what)\b.*\b(my|local|corpus|notes?|projects?)\b.*\b(about|for|say)\b\s+(.+?)\s*$/i.exec(p);
   if (ragM && ragM[4] && ragM[4].length >= 2) {
-    return { kind: 'tool', tool: 'local_rag', args: { query: ragM[4] }, label: `⚡ Local notes: "${ragM[4]}" (direct — no model call)`, cacheable: true };
+    return { kind: 'tool', tool: 'local_rag', args: { query: ragM[4] }, label: `⚡ Local notes: "${ragM[4]}" (direct — no model call)`, cacheable: false };
   }
   // public_api_discovery: "find a free api for weather", "free apis for maps"
   const apiM = /^(find|search|show|list|give)\b.*\b(free\s+)?(public\s+)?apis?\b.*\bfor\b\s+(.+?)\s*$/i.exec(p);
@@ -494,8 +517,12 @@ export function matchDirectCommand(prompt: string, sessionId?: string, origin?: 
     return { kind: 'tool', tool: 'public_api_discovery', args: { query: apiM[4] }, label: `⚡ Free APIs for "${apiM[4]}" (direct — no model call)`, cacheable: true };
   }
   // free_tier_directory: "free hosting for a website", "what free tier database can I use"
-  const ftM = /^(?:(?:find|show|search|what|which|list|give)\b.*)?\bfree\b.*\b(tier|hosting|database|host|storage|email)\b(?:\s+for\s+(.+))?.*$/i.exec(p);
-  if (ftM) {
+  // R2-P2-S20-M4: anchored — "show me how to build a free hosting
+  // website" used to match and return the directory instead of
+  // building anything. A build/how-to verb, or trailing words the
+  // pattern does not account for, fall through to the model.
+  const ftM = /^(?:(?:find|show|search|what|which|list|give)\b[^.]*?)?\bfree\b[^.]*?\b(tier|hosting|database|host|storage|email)\b(?:\s+(?:options|services|tools|plans|sites|apps))?(?:\s+can\s+i\s+use)?(?:\s+for\s+(.+?))?\s*[?.!]?\s*$/i.exec(p);
+  if (ftM && !/\b(how\s+to|build|create|make|design|develop|write|code)\b/i.test(p)) {
     const need = (ftM[3] || ftM[2] || '').trim();
     return { kind: 'tool', tool: 'free_tier_directory', args: { query: need }, label: `⚡ Free tier: "${need || ftM[2]}" (direct — no model call)`, cacheable: true };
   }
@@ -514,13 +541,33 @@ export function matchDirectCommand(prompt: string, sessionId?: string, origin?: 
   if (findM) {
     return { kind: 'tool', tool: 'find_by_name', args: { Pattern: findM[2] }, label: `⚡ Find file "${findM[2]}" (direct — no model call)`, cacheable: true };
   }
-  const grepM = /^(search|grep|find|খুঁজে|খোঁজো)\b\s+(?:for\s+)?["']?(.+?)["']?\s*(?:in\s+([A-Za-z0-9_.\-/]+))?\s*$/i.exec(p);
-  if (grepM && grepM[2] && grepM[2].length >= 2 && !/^(file|files?)$/i.test(grepM[2])) {
+  // R2-P2-S20-L1: quoted pattern first (protected from the `in`
+  // split), then the bare form with titleM-style fold-back —
+  // "search for Login in Style" searched Pattern "Login" in path
+  // "Style" instead of the phrase "Login in Style".
+  const grepQuotedM = /^(search|grep|find|খুঁজে|খোঁজো)\b\s+(?:for\s+)?(["'])(.+?)\2\s*(?:in\s+([A-Za-z0-9_.\-/]+))?\s*$/i.exec(p);
+  const grepM = grepQuotedM
+    ? { pattern: grepQuotedM[3], tail: grepQuotedM[4] as string | undefined, quoted: true }
+    : (() => {
+        const m = /^(search|grep|find|খুঁজে|খোঁজো)\b\s+(?:for\s+)?["']?(.+?)["']?\s*(?:in\s+([A-Za-z0-9_.\-/]+))?\s*$/i.exec(p);
+        return m ? { pattern: m[2], tail: m[3] as string | undefined, quoted: false } : null;
+      })();
+  if (grepM && grepM.pattern && grepM.pattern.length >= 2 && !/^(file|files?)$/i.test(grepM.pattern)) {
+    let pattern = grepM.pattern;
+    let searchPath: string | undefined = grepM.tail;
+    if (searchPath && !isPathLikeTail(searchPath, projectDir)) {
+      // A quoted pattern is exact: a non-path tail means this was not
+      // a plain grep command — fall through rather than guess. A bare
+      // pattern folds the tail back into the phrase.
+      if (grepM.quoted) return null;
+      pattern = `${pattern} in ${searchPath}`;
+      searchPath = undefined;
+    }
     return {
       kind: 'tool',
       tool: 'grep_search',
-      args: { Pattern: grepM[2], ...(grepM[3] ? { SearchPath: grepM[3] } : {}) },
-      label: `⚡ Search "${grepM[2]}" (direct — no model call)`,
+      args: { Pattern: pattern, ...(searchPath ? { SearchPath: searchPath } : {}) },
+      label: `⚡ Search "${pattern}" (direct — no model call)`,
       cacheable: true,
     };
   }
@@ -528,7 +575,7 @@ export function matchDirectCommand(prompt: string, sessionId?: string, origin?: 
   // --- Read a skill by name -------------------------------------------------
   const skillM = /^(show|read|load)\b.*\bskill\b\s+["']?([a-z0-9][a-z0-9-]+)["']?\s*$/i.exec(p);
   if (skillM) {
-    return { kind: 'tool', tool: 'read_skill', args: { SkillName: skillM[2] }, label: `⚡ Skill "${skillM[2]}" (direct — no model call)`, cacheable: true };
+    return { kind: 'tool', tool: 'read_skill', args: { SkillName: skillM[2] }, label: `⚡ Skill "${skillM[2]}" (direct — no model call)`, cacheable: false };
   }
 
   // --- Deterministic edits (Step 14) ---------------------------------------
@@ -545,7 +592,7 @@ export function matchDirectCommand(prompt: string, sessionId?: string, origin?: 
     // the title.
     let newTitle = titleM[2];
     let fileArg: string | undefined = titleM[3];
-    if (fileArg && !fileArg.includes('/') && !/\.[A-Za-z][A-Za-z0-9]{0,9}$/.test(fileArg)) {
+    if (fileArg && !isPathLikeTail(fileArg, projectDir)) {
       newTitle = `${titleM[2]} in ${fileArg}`;
       fileArg = undefined;
     }
@@ -563,13 +610,22 @@ export function matchDirectCommand(prompt: string, sessionId?: string, origin?: 
   // match is exact, never a guess at word boundaries.
   const replaceM = /^replace\b(?:\s+text)?\s+["'](.+?)["']\s+with\s+["'](.*?)["']\s*(?:in\s+([A-Za-z0-9_.\-/]+))?\s*$/i.exec(p);
   if (replaceM && replaceM[1]) {
-    const file = resolveEditFile(replaceM[3], projectDir);
+    // R2-P2-S20-L1: same fold-back as grep/title — `replace "a" with
+    // "b" in Style` resolved file "Style" and errored; a non-path
+    // tail belongs to the replacement text.
+    let newText = replaceM[2];
+    let fileArg: string | undefined = replaceM[3];
+    if (fileArg && !isPathLikeTail(fileArg, projectDir)) {
+      newText = `${newText} in ${fileArg}`;
+      fileArg = undefined;
+    }
+    const file = resolveEditFile(fileArg, projectDir);
     if (!file) return null;
     return {
       kind: 'edit', tool: 'direct_edit', args: {},
-      label: `⚡ Replace "${replaceM[1]}" → "${replaceM[2]}" (direct — no model call)`,
+      label: `⚡ Replace "${replaceM[1]}" → "${newText}" (direct — no model call)`,
       cacheable: false,
-      edit: { op: 'replace_text', file, oldText: replaceM[1], newText: replaceM[2], projectDir },
+      edit: { op: 'replace_text', file, oldText: replaceM[1], newText, projectDir },
     };
   }
 
@@ -630,17 +686,26 @@ export async function applyDirectEdit(cmd: DirectCommand): Promise<string> {
     throw new Error(`File not found: ${path.relative(process.cwd(), abs)} — build a project first, or name a file that exists.`);
   }
   if (edit.op === 'set_title') {
+    // R2-P2-S20-L2: escape the title for HTML (a title containing
+    // `</title><script>…` or a bare &/< broke out of the element)
+    // and use a replacer FUNCTION — a replacement string interprets
+    // `$&`/`$'`/`$$` as substitution patterns, so "Price $&"
+    // re-inserted the whole old match into the file.
+    const escapedTitle = edit.newText
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
     const m = /<title[^>]*>([\s\S]*?)<\/title\s*>/i.exec(content);
     if (m) {
       // R2-P2-S13-M1: replacer function — a string replacement would
       // interpret $&, $', $$ in the title text.
-      const next = content.replace(m[0], () => `<title>${edit.newText}</title>`);
+      const next = content.replace(m[0], () => `<title>${escapedTitle}</title>`);
       await fs.writeFile(abs, next, 'utf-8');
       return `✅ Title changed to "${edit.newText}" in ${path.relative(process.cwd(), abs)} (was "${m[1]}"). No model call used.`;
     }
     const headM = /<head[^>]*>/i.exec(content);
     if (headM) {
-      const next = content.replace(headM[0], () => `${headM[0]}\n<title>${edit.newText}</title>`);
+      const next = content.replace(headM[0], () => `${headM[0]}\n<title>${escapedTitle}</title>`);
       await fs.writeFile(abs, next, 'utf-8');
       return `✅ Title set to "${edit.newText}" in ${path.relative(process.cwd(), abs)} (no <title> tag existed — one was added). No model call used.`;
     }
@@ -652,7 +717,9 @@ export async function applyDirectEdit(cmd: DirectCommand): Promise<string> {
   if (!content.includes(oldText)) {
     throw new Error(`"${oldText}" not found in ${path.relative(process.cwd(), abs)} — nothing changed.`);
   }
-  await fs.writeFile(abs, content.replace(oldText, () => edit.newText), 'utf-8'); // M1: literal replacement
+  // R2-P2-S20-L2: replacer function — `$&` etc. in the replacement
+  // are literal text, not substitution patterns.
+  await fs.writeFile(abs, content.replace(oldText, () => edit.newText), 'utf-8');
   return `✅ Replaced "${oldText}" with "${edit.newText}" in ${path.relative(process.cwd(), abs)} (first occurrence). No model call used.`;
 }
 
@@ -666,6 +733,8 @@ interface CacheEntry {
   ttlMs: number;
   mtimeMs?: number;
   size?: number;
+  /** R2-P2-S20-L3: directory fingerprint for list/grep/find entries. */
+  fingerprint?: string;
 }
 
 const CACHE = new Map<string, CacheEntry>();
@@ -700,6 +769,14 @@ async function loadPersistedCache(): Promise<void> {
   if (!cacheLoadPromise) {
     cacheLoadPromise = (async () => {
       try {
+        // R2-P2-S20-L15: cap the load size too (the 1 MB cap was
+        // write-side only) — a corrupt/huge cache file must not spike
+        // memory on startup.
+        const cacheStat = await fs.stat(CACHE_FILE).catch(() => null);
+        if (!cacheStat || cacheStat.size > CACHE_FILE_MAX_BYTES) {
+          cacheLoaded = true;
+          return;
+        }
         const raw = await fs.readFile(CACHE_FILE, 'utf-8');
         // Disk data is untrusted: a null row or a row missing fields must
         // be skipped, not asserted over — type the parse as unknown and
@@ -715,9 +792,24 @@ async function loadPersistedCache(): Promise<void> {
           // The old `!entry.result` dropped those on reload (in-memory
           // hits still worked until restart).
           if (typeof entry.key !== 'string' || !('result' in entry) || entry.result === undefined || typeof entry.at !== 'number' || typeof entry.ttlMs !== 'number') continue;
-          if (now - entry.at > entry.ttlMs) continue; // expired while the server was down
+          if (!Number.isFinite(entry.at) || !Number.isFinite(entry.ttlMs)) continue;
+          // R2-P2-S20-L15: a future `at` or huge `ttlMs` pinned stale
+          // results effectively forever — clamp both to known bounds,
+          // and re-check the per-entry byte cap on load.
+          const at = Math.min(entry.at, now);
+          const ttlMs = Math.min(Math.max(entry.ttlMs, 0), 120_000);
+          if (now - at > ttlMs) continue; // expired while the server was down
+          try {
+            const serialised: unknown = JSON.stringify(entry.result);
+            if (typeof serialised !== 'string' || Buffer.byteLength(serialised, 'utf-8') > DIRECT_CACHE_MAX_ENTRY_BYTES) continue;
+          } catch { continue; }
           if (CACHE.size >= CACHE_MAX) break;
-          CACHE.set(entry.key, { result: entry.result, at: entry.at, ttlMs: entry.ttlMs, ...(entry.mtimeMs !== undefined ? { mtimeMs: entry.mtimeMs } : {}), ...(entry.size !== undefined ? { size: entry.size } : {}) });
+          CACHE.set(entry.key, {
+            result: entry.result, at, ttlMs,
+            ...(typeof entry.mtimeMs === 'number' && Number.isFinite(entry.mtimeMs) ? { mtimeMs: entry.mtimeMs } : {}),
+            ...(typeof entry.size === 'number' && Number.isFinite(entry.size) ? { size: entry.size } : {}),
+            ...(typeof entry.fingerprint === 'string' ? { fingerprint: entry.fingerprint } : {}),
+          });
         }
       } catch { /* no cache file yet, or corrupt — start empty */ }
       cacheLoaded = true;
@@ -742,7 +834,7 @@ async function persistCacheNow(): Promise<void> {
     for (const [key, e] of CACHE) {
       try {
         JSON.stringify(e.result); // skip results that cannot be stored as JSON
-        entries.push({ key, result: e.result, at: e.at, ttlMs: e.ttlMs, ...(e.mtimeMs !== undefined ? { mtimeMs: e.mtimeMs } : {}), ...(e.size !== undefined ? { size: e.size } : {}) });
+        entries.push({ key, result: e.result, at: e.at, ttlMs: e.ttlMs, ...(e.mtimeMs !== undefined ? { mtimeMs: e.mtimeMs } : {}), ...(e.size !== undefined ? { size: e.size } : {}), ...(e.fingerprint !== undefined ? { fingerprint: e.fingerprint } : {}) });
       } catch { /* unserializable result — keep it in memory only */ }
     }
     // Keep the file small: newest entries first, cap at ~1 MB.
@@ -768,10 +860,15 @@ export async function flushDirectCache(): Promise<void> {
   await cacheSaveChain;
 }
 
+// R2-P2-S20-L3: only entries that can be VALIDATED are cacheable —
+// file reads by mtime+size, list/grep/find by directory fingerprint
+// (below), and the static offline directories by TTL. Volatile
+// locals (list_projects/list_chats/show_memory/list_skills),
+// local_rag/vector_store and read_skill have no fingerprint, so a
+// just-created chat/project/memory was invisible for the full TTL.
 const CACHEABLE_TOOLS = new Set([
   'view_file', 'fileRead', 'list_dir', 'grep_search', 'find_by_name',
-  'read_skill', 'file_grep', 'local_rag', 'vector_store', 'public_api_discovery',
-  'free_tier_directory', 'desh_api', 'list_skills', 'list_projects', 'list_chats', 'show_memory',
+  'file_grep', 'public_api_discovery', 'free_tier_directory', 'desh_api',
 ]);
 // LOW bug: git_status / git_diff are LIVE state — caching them (even for
 // 30 s) serves stale answers right after a commit or a file change. They
@@ -801,7 +898,7 @@ function cacheKey(tool: string, args: Record<string, unknown>, ownerKey?: string
  * never touches the repo root for that path, so a repo-root fallback
  * would fingerprint the wrong file again. */
 async function fileFingerprint(args: Record<string, unknown>, sessionId?: string): Promise<{ mtimeMs: number; size: number } | null> {
-  const p = (args.AbsolutePath || args.filePath || args.path) as string | undefined;
+  const p = (args.AbsolutePath || args.filePath || args.path || args.SearchPath) as string | undefined;
   if (!p || typeof p !== 'string') return null;
   const candidates: string[] = [];
   const safeSession = (sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
@@ -829,6 +926,55 @@ async function fileFingerprint(args: Record<string, unknown>, sessionId?: string
   return null;
 }
 
+/** R2-P2-S20-L3: fingerprint the directory a list/grep/find reads —
+ * entry names + mtimes + sizes (bounded walk, node_modules/.git
+ * skipped). Any file edit/add/remove inside changes it, so a cached
+ * result is never served stale after the user's own change. */
+async function dirFingerprint(tool: string, args: Record<string, unknown>, sessionId?: string): Promise<string | null> {
+  if (tool !== 'list_dir' && tool !== 'grep_search' && tool !== 'find_by_name' && tool !== 'file_grep') return null;
+  const named = (args.DirectoryPath || args.SearchPath) as string | undefined;
+  const safeSession = (sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+  let root = named && typeof named === 'string'
+    ? (path.isAbsolute(named) ? named : path.join(process.cwd(), named))
+    : path.join(process.cwd(), 'projects', safeSession);
+  // A relative SearchPath may be project-relative rather than
+  // cwd-relative — fingerprint whichever actually exists.
+  if (named && typeof named === 'string' && !path.isAbsolute(named) && safeSession) {
+    const inProject = path.join(process.cwd(), 'projects', safeSession, named);
+    const cwdExists = await fs.stat(root).then(() => true).catch(() => false);
+    if (!cwdExists && await fs.stat(inProject).then(() => true).catch(() => false)) root = inProject;
+  }
+  const parts: string[] = [];
+  const walk = async (dir: string, depth: number): Promise<void> => {
+    if (depth > 6 || parts.length >= 500) return;
+    let entries;
+    try {
+      entries = await fs.readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => (a.name < b.name ? -1 : 1));
+    for (const e of entries) {
+      if (e.name === 'node_modules' || e.name === '.git') continue;
+      const full = path.join(dir, e.name);
+      try {
+        const st = await fs.stat(full);
+        parts.push(`${path.relative(root, full)}:${String(Math.floor(st.mtimeMs))}:${String(st.size)}`);
+      } catch { /* vanished mid-walk */ }
+      if (e.isDirectory()) await walk(full, depth + 1);
+      if (parts.length >= 500) return;
+    }
+  };
+  try {
+    const rootStat = await fs.stat(root);
+    if (!rootStat.isDirectory()) return null;
+  } catch {
+    return null;
+  }
+  await walk(root, 0);
+  return parts.join('|');
+}
+
 export async function getCachedToolResult(tool: string, args: Record<string, unknown>, ownerKey?: string, sessionId?: string): Promise<{ hit: boolean; result?: unknown }> {
   if (!CACHEABLE_TOOLS.has(tool)) return { hit: false };
   await loadPersistedCache();
@@ -839,6 +985,14 @@ export async function getCachedToolResult(tool: string, args: Record<string, unk
   if (entry.mtimeMs !== undefined) {
     const fp = await fileFingerprint(args, sessionId);
     if (!fp || fp.mtimeMs !== entry.mtimeMs || fp.size !== entry.size) {
+      CACHE.delete(key);
+      CACHE_STATS.misses++;
+      return { hit: false };
+    }
+  }
+  if (entry.fingerprint !== undefined) {
+    const fp = await dirFingerprint(tool, args, sessionId);
+    if (fp === null || fp !== entry.fingerprint) {
       CACHE.delete(key);
       CACHE_STATS.misses++;
       return { hit: false };
@@ -863,6 +1017,7 @@ export async function setCachedToolResult(tool: string, args: Record<string, unk
   if (sizeBytes > DIRECT_CACHE_MAX_ENTRY_BYTES) return;
   await loadPersistedCache();
   const fp = await fileFingerprint(args, sessionId);
+  const dirFp = await dirFingerprint(tool, args, sessionId);
   const ttlMs = 120_000;
   if (CACHE.size >= CACHE_MAX) {
     const oldest = CACHE.keys().next().value;
@@ -873,6 +1028,7 @@ export async function setCachedToolResult(tool: string, args: Record<string, unk
     at: Date.now(),
     ttlMs,
     ...(fp ? { mtimeMs: fp.mtimeMs, size: fp.size } : {}),
+    ...(dirFp !== null ? { fingerprint: dirFp } : {}),
   });
   schedulePersistCache();
 }

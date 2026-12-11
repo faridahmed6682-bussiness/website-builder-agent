@@ -24,14 +24,22 @@ export const MOTION_BREW_SITE_URL = 'https://motion-brew.com';
 export const MOTION_BREW_MCP_URL = 'https://motion-brew.com/mcp';
 export const MOTION_BREW_REPO_URL = 'https://github.com/easiblu/motion-brew-components';
 
+/** R2-P2-S20-L14: validate the slug inside the builders — an unchecked
+ * `../` segment used to pass straight into the URL if a future caller
+ * handed model input to these helpers. */
+function requireMotionBrewSlug(slug: string): string {
+  if (!isMotionBrewSlug(slug)) throw new Error(`Invalid Motion Brew slug: ${String(slug)}`);
+  return slug;
+}
+
 /** Direct download URL for one component file, e.g. `blur-text` -> .../r/blur-text.tsx */
 export function motionBrewComponentUrl(slug: string): string {
-  return `${MOTION_BREW_SITE_URL}/r/${slug}.tsx`;
+  return `${MOTION_BREW_SITE_URL}/r/${requireMotionBrewSlug(slug)}.tsx`;
 }
 
 /** GitHub raw fallback for the same file (repo layout is flat: components/<slug>.tsx). */
 export function motionBrewGithubRawUrl(slug: string): string {
-  return `https://raw.githubusercontent.com/easiblu/motion-brew-components/main/components/${slug}.tsx`;
+  return `https://raw.githubusercontent.com/easiblu/motion-brew-components/main/components/${requireMotionBrewSlug(slug)}.tsx`;
 }
 
 /** A Motion Brew slug is lowercase kebab-case, e.g. `blur-text`, `magnetic-button`. */
@@ -50,20 +58,30 @@ export function isMotionBrewSlug(slug: string): boolean {
  */
 export function motionBrewDepsForImports(code: string): string[] {
   const found = new Set<string>();
-  // L9 (audit slice 20): the old regex required a `from` clause, so a
-  // side-effect import (`import 'motion/react';`) never matched and its
-  // dependency was missed. The `from …` group is now optional.
-  const importRe = /^\s*import\s+(?:[^'"]*from\s*)?['"]([^'"]+)['"]/gm;
-  for (const m of (code || '').matchAll(importRe)) {
+  // Strip comments first so a commented-out import is not counted
+  // (R2-P2-S20-L14). Block comments, then whole-line // comments.
+  const stripped = (code || '')
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/^\s*\/\/.*$/gm, '');
+  // L9 (audit slice 20): side-effect imports (`import 'motion/react';`)
+  // count. R2-P2-S20-L14: re-exports (`export { x } from 'gsap'`),
+  // dynamic imports (`await import('three')`) and `require('clsx')`
+  // count too — the old line-anchored import-only scan missed all
+  // three, so their packages were never installed.
+  const specRe =
+    /(?:^\s*import\s+(?:[^'"]*?\bfrom\s*)?|^\s*export\s+[^'"]*?\bfrom\s*|\bimport\s*\(\s*|\brequire\s*\(\s*)['"]([^'"]+)['"]/gm;
+  for (const m of stripped.matchAll(specRe)) {
     const spec = m[1];
-    if (!spec || spec.startsWith('.') || spec.startsWith('/')) continue;
-    if (spec === 'motion' || spec.startsWith('motion/')) found.add('motion');
-    else if (spec === 'gsap' || spec.startsWith('gsap/')) found.add('gsap');
-    else if (spec === 'three' || spec.startsWith('three/')) found.add('three');
-    else if (spec === '@react-three/fiber' || spec.startsWith('@react-three/fiber/')) found.add('@react-three/fiber');
-    else if (spec === 'clsx') found.add('clsx');
-    else if (spec === 'tailwind-merge') found.add('tailwind-merge');
-    // react / react-dom are the project's own deps — never listed.
+    if (!spec || spec.startsWith('.') || spec.startsWith('/') || spec.startsWith('@/') || spec.startsWith('node:')) continue;
+    // Map any specifier to its package: subpaths collapse to the
+    // package (`clsx/dist/...` -> clsx, `motion/react` -> motion) and
+    // scoped packages keep both segments (`@gsap/react`,
+    // `@react-three/fiber/...` -> @react-three/fiber).
+    const pkg = spec.startsWith('@')
+      ? spec.split('/').slice(0, 2).join('/')
+      : spec.split('/')[0];
+    if (!pkg || pkg === 'react' || pkg === 'react-dom') continue;
+    found.add(pkg);
   }
   return [...found].sort();
 }

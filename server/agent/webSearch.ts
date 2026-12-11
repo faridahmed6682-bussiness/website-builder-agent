@@ -197,7 +197,10 @@ function distinctiveTokens(query: string): string[] {
   // passed EVERYTHING). Floor is 3 for all scripts.
   return query
     .toLowerCase()
-    .split(/[\s,;:.!?()"'’।]+/)
+    // R2-P2-S20-L11: split hyphenated/slashed compounds too —
+    // `react-router` must match a "React Router" result, not require
+    // the verbatim hyphenated token.
+    .split(/[\s,;:.!?()"'’।\-/_+]+/)
     .filter((w) => w.length >= 3 && !SEARCH_STOPWORDS.has(w));
 }
 
@@ -220,7 +223,19 @@ function relevantResults(results: WebSearchResult[], query: string): WebSearchRe
     const hay = `${r.title} ${r.snippet} ${r.url}`.toLowerCase();
     let matched = 0;
     for (const t of tokens) {
-      if (tokenForms(t).some((form) => hay.includes(form))) matched += 1;
+      // R2-P2-S20-L11: Latin forms match on word boundaries only —
+      // substring matching let `cat` match `category` and `oil`
+      // match `boiler`, satisfying the majority rule with junk.
+      // Non-Latin (Bengali) forms keep substring matching, since
+      // Bengali inflection attaches suffixes to the stem.
+      const hit = tokenForms(t).some((form) => {
+        if (/^[\x00-\x7F]+$/.test(form)) {
+          const escaped = form.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          return new RegExp(`(?<![a-z0-9])${escaped}(?![a-z0-9])`).test(hay);
+        }
+        return hay.includes(form);
+      });
+      if (hit) matched += 1;
     }
     return matched >= required;
   });
@@ -246,6 +261,17 @@ function normalizeUrl(url: string): string {
   } catch {
     return url.replace(/\/$/, '');
   }
+}
+
+/** R2-P2-S20-L10: the worker leg returns pre-shaped results that never
+ * passed cleanResult — apply the same scheme/title/snippet caps. */
+function sanitizeResults(results: WebSearchResult[]): WebSearchResult[] {
+  const out: WebSearchResult[] = [];
+  for (const r of results) {
+    const hit = cleanResult(r?.title, r?.url, r?.snippet);
+    if (hit) out.push(hit);
+  }
+  return out;
 }
 
 function dedupeResults(results: WebSearchResult[]): WebSearchResult[] {
@@ -293,6 +319,15 @@ function cleanResult(title: unknown, url: unknown, snippet: unknown): WebSearchR
   const u = typeof url === 'string' ? url.trim() : '';
   const s = typeof snippet === 'string' ? snippet.trim().slice(0, SNIPPET_MAX) : '';
   if (!u || (!t && !s)) return null;
+  // R2-P2-S20-L10: only http(s) results — a provider-supplied
+  // `javascript:`/`data:`/`file:` URL must never flow into results,
+  // the Sources footer, or a downstream click handler.
+  try {
+    const parsed = new URL(u);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+  } catch {
+    return null;
+  }
   return { title: t || u, url: u, snippet: s };
 }
 
@@ -513,7 +548,12 @@ export async function searchWeb(query: string, opts: SearchWebOptions = {}): Pro
     throw new Error(`Search query too long (max ${String(MAX_SEARCH_QUERY_CHARS)} characters, got ${String(q.length)})`);
   }
   const cached = searchCache.get(q);
-  if (cached && Date.now() - cached.at < SEARCH_CACHE_TTL_MS) return cached.outcome;
+  // R2-P2-S20-L9: hand out a copy — the cached outcome/results array
+  // used to be returned by reference, so a caller mutating `results`
+  // corrupted the cache for the next caller.
+  if (cached && Date.now() - cached.at < SEARCH_CACHE_TTL_MS) {
+    return { ...cached.outcome, results: cached.outcome.results.map((r) => ({ ...r })) };
+  }
   const raceMs = typeof opts.workerRaceMs === 'number' && opts.workerRaceMs > 0 ? opts.workerRaceMs : WORKER_RACE_MS;
   const budgetMs = typeof opts.budgetMs === 'number' && opts.budgetMs > 0 ? opts.budgetMs : SEARCH_BUDGET_MS;
   const deadlineMs = Date.now() + budgetMs;
@@ -537,14 +577,19 @@ export async function searchWeb(query: string, opts: SearchWebOptions = {}): Pro
       if (oldest === undefined) break;
       searchCache.delete(oldest);
     }
-    searchCache.set(q, { outcome: flagged, at: now });
-    return flagged;
+    // R2-P2-S20-L9: never cache a `none` outcome — a transient
+    // all-legs-down moment (cold worker) made the identical retry
+    // within a minute return the cached failure without re-trying.
+    if (flagged.provider !== 'none') {
+      searchCache.set(q, { outcome: flagged, at: now });
+    }
+    return { ...flagged, results: flagged.results.map((r) => ({ ...r })) };
   };
 
   if (remainingMs() >= MIN_LEG_REMAINING_MS) {
     try {
       const workerResults = await searchWorker(q, Math.min(raceMs, remainingMs()));
-      const kept = dedupeResults(relevantResults(workerResults, q));
+      const kept = dedupeResults(relevantResults(sanitizeResults(workerResults), q));
       if (kept.length > 0) return finish({ provider: 'worker', results: kept.slice(0, MAX_RESULTS) });
     } catch { /* worker leg failed — fall through */ }
   }
@@ -552,7 +597,7 @@ export async function searchWeb(query: string, opts: SearchWebOptions = {}): Pro
   if (remainingMs() >= MIN_LEG_REMAINING_MS) {
     try {
       const searxngResults = await searchSearxng(q, deadlineMs);
-      const kept = dedupeResults(relevantResults(searxngResults, q));
+      const kept = dedupeResults(relevantResults(sanitizeResults(searxngResults), q));
       if (kept.length > 0) return finish({ provider: 'searxng', results: kept });
     } catch { /* SearXNG failed — fall through */ }
   }
@@ -560,7 +605,7 @@ export async function searchWeb(query: string, opts: SearchWebOptions = {}): Pro
   if (remainingMs() >= MIN_LEG_REMAINING_MS) {
     try {
       const ddgResults = await searchDuckDuckGo(q, deadlineMs);
-      const kept = dedupeResults(relevantResults(ddgResults, q));
+      const kept = dedupeResults(relevantResults(sanitizeResults(ddgResults), q));
       if (kept.length > 0) return finish({ provider: 'duckduckgo', results: kept });
     } catch { /* DDG failed — fall through */ }
   }
@@ -568,7 +613,7 @@ export async function searchWeb(query: string, opts: SearchWebOptions = {}): Pro
   if (remainingMs() >= MIN_LEG_REMAINING_MS) {
     try {
       const wikiResults = await searchWikipedia(q, deadlineMs);
-      const kept = dedupeResults(relevantResults(wikiResults, q));
+      const kept = dedupeResults(relevantResults(sanitizeResults(wikiResults), q));
       if (kept.length > 0) return finish({ provider: 'wikipedia', results: kept });
     } catch { /* Wikipedia failed — no results */ }
   }
@@ -597,15 +642,20 @@ export function formatSearchResults(outcome: WebSearchOutcome, query: string): s
   const staleNote = outcome.staleFallback
     ? 'Note: these came from a fallback source (DuckDuckGo/Wikipedia) because the live search services were unreachable — prices and news here may be stale; say so if you use them.'
     : '';
+  // R2-P2-S20-L10: cap the displayed URL in BOTH the result line and
+  // the footer — a single tracking URL approaching 3000 chars used to
+  // blow the budget (the last-resort branch never truncated the
+  // footer), and the orchestrator's tail cut then removed the footer.
+  const displayUrl = (url: string): string => (url.length > 200 ? `${url.slice(0, 197)}…` : url);
   const build = (results: WebSearchResult[], snippetMax: number): string => {
     const lines: string[] = [header];
     if (staleNote) lines.push(staleNote);
     for (const r of results) {
       const snippet = r.snippet ? r.snippet.slice(0, snippetMax) : '';
-      lines.push(`• ${r.title}${snippet ? ` — ${snippet}` : ''} (${r.url})`);
+      lines.push(`• ${r.title}${snippet ? ` — ${snippet}` : ''} (${displayUrl(r.url)})`);
     }
     lines.push('Sources:');
-    for (const r of results) lines.push(`- ${r.url}`);
+    for (const r of results) lines.push(`- ${displayUrl(r.url)}`);
     return lines.join('\n');
   };
   let snippetMax = SNIPPET_MAX;
@@ -622,10 +672,10 @@ export function formatSearchResults(outcome: WebSearchOutcome, query: string): s
   if (text.length > FORMAT_BUDGET_CHARS) {
     // Last resort: even one result's title + URL exceeds the budget —
     // truncate the result line, never the footer.
-    const footer = ['Sources:', ...included.map((r) => `- ${r.url}`)].join('\n');
+    const footer = ['Sources:', ...included.map((r) => `- ${displayUrl(r.url)}`)].join('\n');
     const first = included[0];
     const room = Math.max(0, FORMAT_BUDGET_CHARS - footer.length - header.length - (staleNote ? staleNote.length + 1 : 0) - 4);
-    const line = included.length ? `• ${first.title.slice(0, Math.max(0, room - first.url.length - 5))} (${first.url})` : '';
+    const line = included.length ? `• ${first.title.slice(0, Math.max(0, room - displayUrl(first.url).length - 5))} (${displayUrl(first.url)})` : '';
     text = [header, ...(staleNote ? [staleNote] : []), line, footer].filter(Boolean).join('\n');
   }
   return text;

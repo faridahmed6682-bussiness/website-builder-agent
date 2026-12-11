@@ -83,20 +83,32 @@ export function getAxeGzipBase64(): string {
 const AXE_INIT_EXPR =
   '(() => { window.__nxAxeChunks = []; return true; })()';
 
-const AXE_DECOMPRESS_AND_RUN_EXPR = [
+// R2-P2-S20-L12: ALWAYS inject our own axe under a namespaced global
+// and run that — the old `if (!window.axe)` trusted a page-supplied
+// `window.axe` (its own copy, or a stub returning no violations), so a
+// built site could report a clean scan it never underwent. The chunk
+// payload length is verified too, so a page tampering with
+// `window.__nxAxeChunks` between evaluate calls fails loudly instead
+// of silently scanning with something else. The page's own
+// `window.axe` (if any) is restored afterwards.
+function axeDecompressAndRunExpr(expectedB64Length: number): string {
+  return [
   '(async () => {',
   '  try {',
-  '    if (!window.axe) {',
-  "      const b64 = (window.__nxAxeChunks || []).join('');",
-  '      const bin = atob(b64);',
-  '      const bytes = new Uint8Array(bin.length);',
-  '      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);',
-  "      const ds = new DecompressionStream('gzip');",
-  '      const src = await new Response(new Blob([bytes]).stream().pipeThrough(ds)).text();',
-  '      (0, eval)(src);',
-  '      delete window.__nxAxeChunks;',
-  '    }',
-  "    const res = await window.axe.run(document, { resultTypes: ['violations'] });",
+  "    const b64 = (window.__nxAxeChunks || []).join('');",
+  `    if (b64.length !== ${String(expectedB64Length)}) throw new Error('axe payload length mismatch');`,
+  '    const bin = atob(b64);',
+  '    const bytes = new Uint8Array(bin.length);',
+  '    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);',
+  "    const ds = new DecompressionStream('gzip');",
+  '    const src = await new Response(new Blob([bytes]).stream().pipeThrough(ds)).text();',
+  '    const prevAxe = window.axe;',
+  '    (0, eval)(src);',
+  '    const nxAxe = window.axe;',
+  '    window.__nxAxe = nxAxe;',
+  '    if (prevAxe) window.axe = prevAxe; else delete window.axe;',
+  '    delete window.__nxAxeChunks;',
+  "    const res = await nxAxe.run(document, { resultTypes: ['violations'] });",
   '    const rawViolations = Array.isArray(res && res.violations) ? res.violations : [];',
   '    // R2-P1-S20-L2: totalViolations used to count ALL impacts (incl.',
   '    // minor/moderate) while `violations` lists only critical/serious',
@@ -135,21 +147,26 @@ const AXE_DECOMPRESS_AND_RUN_EXPR = [
   '    return JSON.stringify({ error: String(err && err.message ? err.message : err) });',
   '  }',
   '})()',
-].join('\n');
+  ].join('\n');
+}
 
 /**
  * Builds the sequence of `evaluate` expressions to transfer `axe.min.js`
  * cleanly under the browser worker's 4,000-char limit and execute `axe.run`.
  */
 export function buildAxeEvaluateExpressions(chunkSize = AXE_CHUNK_CHAR_SIZE): string[] {
-  const safeChunkSize = Math.max(512, Math.min(chunkSize, AXE_CHUNK_CHAR_SIZE));
+  // R2-P2-S20-L12: NaN chunkSize used to yield one empty chunk and a
+  // guaranteed scan error — fall back to the default.
+  const safeChunkSize = Number.isFinite(chunkSize)
+    ? Math.max(512, Math.min(Math.floor(chunkSize), AXE_CHUNK_CHAR_SIZE))
+    : AXE_CHUNK_CHAR_SIZE;
   const b64 = getAxeGzipBase64();
   const exprs: string[] = [AXE_INIT_EXPR];
   for (let i = 0; i < b64.length; i += safeChunkSize) {
     const slice = b64.slice(i, i + safeChunkSize);
     exprs.push(`(() => { window.__nxAxeChunks.push("${slice}"); return ${String(exprs.length)}; })()`);
   }
-  exprs.push(AXE_DECOMPRESS_AND_RUN_EXPR);
+  exprs.push(axeDecompressAndRunExpr(b64.length));
   return exprs;
 }
 
@@ -198,7 +215,10 @@ export function parseAxeEvaluateResult(raw: unknown): {
     const id = typeof rec.id === 'string' ? rec.id : 'unknown';
     const help = typeof rec.help === 'string' ? rec.help : id;
     const helpUrl = typeof rec.helpUrl === 'string' && rec.helpUrl ? rec.helpUrl : undefined;
-    const nodesCount = typeof rec.nodesCount === 'number' && Number.isFinite(rec.nodesCount) ? rec.nodesCount : 0;
+    // R2-P2-S20-L12: clamp out-of-range counts from the page payload.
+    const nodesCount = typeof rec.nodesCount === 'number' && Number.isFinite(rec.nodesCount)
+      ? Math.max(0, Math.floor(rec.nodesCount))
+      : 0;
     const nodesRaw = Array.isArray(rec.nodes) ? rec.nodes : [];
     const nodes: AxeViolationNode[] = [];
     for (const n of nodesRaw) {
@@ -220,10 +240,12 @@ export function parseAxeEvaluateResult(raw: unknown): {
     });
   }
 
-  const totalViolations =
+  const totalViolations = Math.max(
+    violations.length,
     typeof obj.totalViolations === 'number' && Number.isFinite(obj.totalViolations)
-      ? obj.totalViolations
-      : violations.length;
+      ? Math.max(0, Math.floor(obj.totalViolations))
+      : violations.length,
+  );
 
   return { violations, totalViolations };
 }

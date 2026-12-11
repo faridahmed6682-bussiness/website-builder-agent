@@ -97,7 +97,10 @@ export function filterToolsForRole<T extends ToolDeclarationLike>(
   declarations: readonly T[],
   role: AgentRole,
 ): T[] {
-  const allowed = ROLE_TOOL_NAMES[role];
+  // R2-P2-S20-L15: an unknown role (JS caller / cast) used to crash on
+  // `undefined.has` — return no tools instead of throwing.
+  const allowed = ROLE_TOOL_NAMES[role] as ReadonlySet<string> | undefined;
+  if (!allowed) return [];
   return declarations.filter((d) => d.name !== undefined && allowed.has(d.name));
 }
 

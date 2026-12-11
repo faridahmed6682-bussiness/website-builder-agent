@@ -130,13 +130,33 @@ export const BOLT_MAX_FILE_BYTES = 200 * 1024;
 export interface ParsedBoltArtifact {
   title: string;
   actions: BoltAction[];
+  /** R2-P2-S20-L4: actions present in the text but not parseable /
+   * not a known type / invalid operation. They used to vanish
+   * silently — 1-of-5 dropped was reported as complete success. */
+  droppedActions: number;
 }
 
-const ARTIFACT_OPEN_RE = /<boltArtifact[^>]*title="([^"]*)"[^>]*>/;
-const ACTION_RE =
-  /<boltAction\s+type="([^"]+)"(?:\s+filePath="([^"]*)")?(?:\s+operation="([^"]*)")?\s*>([\s\S]*?)<\/boltAction>/g;
+const ARTIFACT_OPEN_RE = /<boltArtifact\b[^>]*>/;
+const ARTIFACT_TITLE_RE = /\btitle\s*=\s*(?:"([^"]*)"|'([^']*)')/;
+// R2-P2-S20-L4: attributes are parsed order-insensitively, single or
+// double quotes, extra attributes tolerated — the old regex required
+// type,filePath,operation in that exact order with double quotes, so
+// `<boltAction filePath="a.ts" type="file">` vanished silently.
+const ACTION_RE = /<boltAction\b([^>]*)>([\s\S]*?)<\/boltAction>/g;
+const ATTR_RE = /([A-Za-z][A-Za-z0-9_-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
 
-/** Parse complete artifact text into its title + actions. Unknown types are skipped. */
+function parseAttrs(raw: string): Record<string, string> {
+  const attrs: Record<string, string> = {};
+  ATTR_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = ATTR_RE.exec(raw)) !== null) {
+    attrs[m[1]] = m[2] ?? m[3] ?? '';
+  }
+  return attrs;
+}
+
+/** Parse complete artifact text into its title + actions. Unparseable /
+ * unknown actions are counted in droppedActions, never silent. */
 export function parseBoltActions(text: string): ParsedBoltArtifact[] {
   const artifacts: ParsedBoltArtifact[] = [];
   if (typeof text !== 'string' || !text) return artifacts;
@@ -144,23 +164,32 @@ export function parseBoltActions(text: string): ParsedBoltArtifact[] {
   for (const block of blocks) {
     const open = block.match(ARTIFACT_OPEN_RE);
     if (!open) continue;
+    const titleMatch = open[0].match(ARTIFACT_TITLE_RE);
     const actions: BoltAction[] = [];
+    let droppedActions = 0;
     ACTION_RE.lastIndex = 0;
     let m: RegExpExecArray | null;
+    let completeActions = 0;
     while ((m = ACTION_RE.exec(block)) !== null) {
+      completeActions += 1;
       const action = actionFromMatch(m);
       if (action) actions.push(action);
+      else droppedActions += 1;
     }
-    artifacts.push({ title: open[1] || '', actions });
+    // An open tag with no close tag is a dropped action too.
+    const openTags = (block.match(/<boltAction\b/g) || []).length;
+    if (openTags > completeActions) droppedActions += openTags - completeActions;
+    artifacts.push({ title: titleMatch?.[1] ?? titleMatch?.[2] ?? '', actions, droppedActions });
   }
   return artifacts;
 }
 
 function actionFromMatch(m: RegExpExecArray): BoltAction | null {
-  const type = m[1];
-  const filePath = m[2] || '';
-  const operation = m[3] || '';
-  const content = m[4] || '';
+  const attrs = parseAttrs(m[1] || '');
+  const type = attrs.type || '';
+  const filePath = attrs.filePath || '';
+  const operation = attrs.operation || '';
+  const content = m[2] || '';
   if (!BOLT_ACTION_TYPES.has(type)) return null;
   if (type === 'file') return { type: 'file', filePath, content };
   if (type === 'shell') return { type: 'shell', content };
@@ -185,14 +214,17 @@ export class BoltActionParser {
   private onAction: (action: BoltAction, artifactTitle: string) => void;
   /** Called when a >1 MB action is dropped instead of emitted (L7) —
    * the parser otherwise has no error channel to report the loss on. */
-  private onOversize?: (detail: { droppedChars: number }) => void;
+  private onOversize?: (detail: { droppedChars: number; reason?: string }) => void;
   /** How many >1 MB actions were dropped instead of emitted (L7). */
   private droppedOversizedActions = 0;
+  /** R2-P2-S20-L4: actions dropped for any reason (unknown type,
+   * invalid operation, incomplete at finish, oversize). */
+  private droppedActions = 0;
   private artifactTitle = '';
 
   constructor(
     onAction: (action: BoltAction, artifactTitle: string) => void,
-    onOversize?: (detail: { droppedChars: number }) => void,
+    onOversize?: (detail: { droppedChars: number; reason?: string }) => void,
   ) {
     this.onAction = onAction;
     this.onOversize = onOversize;
@@ -203,20 +235,58 @@ export class BoltActionParser {
     return this.droppedOversizedActions;
   }
 
+  /** All actions dropped instead of emitted, any reason (R2-P2-S20-L4). */
+  get droppedActionCount(): number {
+    return this.droppedActions;
+  }
+
+  private reportDropped(droppedChars: number, reason: string): void {
+    this.droppedActions += 1;
+    this.onOversize?.({ droppedChars, reason });
+  }
+
   parseChunk(chunk: string): void {
     this.buffer += typeof chunk === 'string' ? chunk : '';
-    const titleMatch = this.buffer.match(ARTIFACT_OPEN_RE);
-    if (titleMatch && !this.artifactTitle) this.artifactTitle = titleMatch[1] || '';
-    ACTION_RE.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    let lastEnd = 0;
-    while ((m = ACTION_RE.exec(this.buffer)) !== null) {
-      const action = actionFromMatch(m);
-      if (action) this.onAction(action, this.artifactTitle);
-      lastEnd = ACTION_RE.lastIndex;
+    // R2-P2-S20-L4: process artifact opens/closes and actions in
+    // stream order, resetting the title per artifact — the old code
+    // set artifactTitle once and never reset it, so a second
+    // artifact's actions were delivered under the first one's title.
+    // Unknown/invalid actions are reported as dropped, not silent.
+    for (;;) {
+      const openMatch = ARTIFACT_OPEN_RE.exec(this.buffer);
+      const closeIdx = this.buffer.indexOf('</boltArtifact>');
+      ACTION_RE.lastIndex = 0;
+      const actionMatch = ACTION_RE.exec(this.buffer);
+      type Event = { index: number; end: number; kind: 'open' | 'close' | 'action'; match?: RegExpExecArray };
+      const events: Event[] = [];
+      if (openMatch) events.push({ index: openMatch.index, end: openMatch.index + openMatch[0].length, kind: 'open', match: openMatch });
+      if (closeIdx >= 0) events.push({ index: closeIdx, end: closeIdx + '</boltArtifact>'.length, kind: 'close' });
+      if (actionMatch) events.push({ index: actionMatch.index, end: ACTION_RE.lastIndex, kind: 'action', match: actionMatch });
+      if (!events.length) break;
+      events.sort((a, b) => a.index - b.index);
+      const ev = events[0];
+      // An incomplete artifact/action open tag before the earliest
+      // complete event means more stream is coming — wait for it
+      // rather than misattributing the action that follows.
+      const incompleteAt = Math.min(
+        ...['<boltArtifact', '<boltAction'].map((tag) => {
+          const i = this.buffer.indexOf(tag);
+          return i >= 0 && i < ev.index ? i : Number.POSITIVE_INFINITY;
+        }),
+      );
+      if (Number.isFinite(incompleteAt)) break;
+      if (ev.kind === 'open' && ev.match) {
+        const titleMatch = ev.match[0].match(ARTIFACT_TITLE_RE);
+        this.artifactTitle = titleMatch?.[1] ?? titleMatch?.[2] ?? '';
+      } else if (ev.kind === 'close') {
+        this.artifactTitle = '';
+      } else if (ev.kind === 'action' && ev.match) {
+        const action = actionFromMatch(ev.match);
+        if (action) this.onAction(action, this.artifactTitle);
+        else this.reportDropped(ev.match[0].length, 'unknown or invalid bolt action');
+      }
+      this.buffer = this.buffer.slice(ev.end);
     }
-    // Keep only the unparsed tail (a possibly split tag) in the buffer.
-    if (lastEnd > 0) this.buffer = this.buffer.slice(lastEnd);
     // Bound the buffer: a single action body larger than 1 MB is not a
     // bolt action, it is a paste. L7 (audit slice 20): the old
     // `slice(-1MB)` dropped the HEAD, which could remove the action's
@@ -235,16 +305,22 @@ export class BoltActionParser {
         this.buffer = '';
         if (droppedAction) {
           this.droppedOversizedActions += 1;
-          this.onOversize?.({ droppedChars });
+          this.reportDropped(droppedChars, 'oversized bolt action');
         }
       }
     }
   }
 
-  /** Flush any trailing complete action (call at end of stream). */
+  /** Flush any trailing complete action (call at end of stream).
+   * R2-P2-S20-L4: a trailing incomplete action is reported as
+   * dropped instead of discarded silently. */
   finish(): void {
     this.parseChunk('');
+    if (this.buffer.includes('<boltAction')) {
+      this.reportDropped(this.buffer.length, 'incomplete bolt action at end of stream');
+    }
     this.buffer = '';
+    this.artifactTitle = '';
   }
 }
 
@@ -400,7 +476,7 @@ export class BoltActionRunner {
       let result: unknown;
       switch (normalized.kind) {
         case 'write_file':
-          result = await this.runFileAction(state.action as FileAction);
+          result = await this.runFileAction(state.action as FileAction, controller?.signal);
           break;
         case 'preview':
           result = await this.runStartAction();
@@ -429,6 +505,15 @@ export class BoltActionRunner {
       state.executed = true;
       state.status = controller?.signal.aborted ? 'aborted' : 'complete';
     } catch (err) {
+      // R2-P2-S20-L5: an abort that landed before the write is
+      // 'aborted' with executed:false — not a failure, and the file
+      // was NOT written.
+      if (controller?.signal.aborted) {
+        state.status = 'aborted';
+        state.executed = false;
+        this.emit(state);
+        return;
+      }
       state.status = 'failed';
       state.error = err instanceof Error ? err.message : String(err);
       state.executed = true;
@@ -443,7 +528,7 @@ export class BoltActionRunner {
     this.emit(state);
   }
 
-  private async runFileAction(action: FileAction): Promise<{ filePath: string; bytes: number }> {
+  private async runFileAction(action: FileAction, signal?: AbortSignal): Promise<{ filePath: string; bytes: number }> {
     const clean = sanitizeProjectPath(action.filePath);
     if (!clean) {
       throw new Error(`Refused file path (must stay inside the project dir, no .git / node_modules): ${action.filePath}`);
@@ -488,6 +573,10 @@ export class BoltActionRunner {
     if (!canonicalInside(realRoot, realAbs)) {
       throw new Error(`Refused file path (resolves outside the project dir): ${action.filePath}`);
     }
+    // R2-P2-S20-L5: honour abort immediately before the write — the
+    // old code never checked the signal, so an aborted action's file
+    // WAS written while its record said 'aborted'.
+    if (signal?.aborted) throw new Error('Bolt file action aborted before write.');
     await fs.writeFile(abs, action.content || '', 'utf8');
     return { filePath: clean, bytes };
   }
@@ -500,7 +589,11 @@ export class BoltActionRunner {
     } catch {
       throw new Error('Nothing to preview yet — no index.html in this project. Ask the agent to build the site first.');
     }
-    const prefix = this.sessionId ? `/projects/${this.sessionId}/index.html` : '/projects/index.html';
+    // R2-P2-S20-L5: sanitise the id exactly as resolveProjectDir does
+    // — the raw id could point the preview at a different path than
+    // the dir actually written.
+    const safeSession = this.sessionId ? this.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_') : '';
+    const prefix = safeSession ? `/projects/${safeSession}/index.html` : '/projects/index.html';
     return { previewUrl: prefix };
   }
 

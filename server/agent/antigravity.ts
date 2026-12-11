@@ -34,7 +34,7 @@
 // network or the SDK. The only static import from "@google/genai" is a
 // type-only import, erased at compile time.
 import { execFile } from "node:child_process";
-import { mkdtemp, open, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, open, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -65,6 +65,57 @@ export const SNAPSHOT_DOWNLOAD_TIMEOUT_MS = 120000;
 export const MAX_SNAPSHOT_BYTES = 200 * 1024 * 1024; // 200 MB
 /** Timeout for extracting the snapshot tar. */
 export const TAR_TIMEOUT_MS = 60000;
+/** R2-P2-S20-M2: ceiling on total EXTRACTED bytes. MAX_SNAPSHOT_BYTES
+ * bounds the download only — tar auto-decompresses, so a small
+ * archive could expand to gigabytes and fill the disk. */
+export const MAX_EXTRACTED_SNAPSHOT_BYTES = 500 * 1024 * 1024;
+
+/**
+ * R2-P2-S20-M2: validate snapshot tar members BEFORE extraction. The
+ * archive is produced by a remote agent acting on model-influenced
+ * input, so it is not fully trusted: absolute paths, `..` components,
+ * and symlink/hardlink members (a link `a -> /outside` followed by
+ * `a/file` extracts through the link, outside the snapshot dir) are
+ * rejected, and the summed member sizes must fit the extracted cap.
+ * Exported for the slice test.
+ */
+export async function validateSnapshotTar(tarPath: string): Promise<void> {
+  const { stdout: namesOut } = await execFileAsync("tar", ["-tf", tarPath], {
+    timeout: TAR_TIMEOUT_MS,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  for (const rawName of namesOut.split("\n")) {
+    const name = rawName.trim();
+    if (!name) continue;
+    if (path.isAbsolute(name) || name.startsWith("/")) {
+      throw new Error(`Antigravity snapshot tar rejected: absolute member path ${name}`);
+    }
+    if (name.split("/").some((seg) => seg === "..")) {
+      throw new Error(`Antigravity snapshot tar rejected: member escapes the snapshot dir: ${name}`);
+    }
+  }
+  const { stdout: verboseOut } = await execFileAsync("tar", ["-tvf", tarPath], {
+    timeout: TAR_TIMEOUT_MS,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  let totalExtracted = 0;
+  for (const line of verboseOut.split("\n")) {
+    if (!line.trim()) continue;
+    const type = line[0];
+    if (type === "l" || type === "h") {
+      throw new Error(`Antigravity snapshot tar rejected: link member ${line.slice(0, 120)}`);
+    }
+    // GNU tar -tv: perms owner/group size date time name
+    const fields = line.trim().split(/\s+/);
+    const size = Number(fields[2]);
+    if (Number.isFinite(size) && size > 0) totalExtracted += size;
+    if (totalExtracted > MAX_EXTRACTED_SNAPSHOT_BYTES) {
+      throw new Error(
+        `Antigravity snapshot too large when extracted: over ${String(MAX_EXTRACTED_SNAPSHOT_BYTES)} bytes`,
+      );
+    }
+  }
+}
 
 const SNAPSHOT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
 
@@ -387,7 +438,19 @@ async function downloadSnapshot(opts: {
     // which made tar exit non-zero and the whole snapshot come back empty
     // even though the files had landed. Ownership from a remote snapshot
     // must never be restored on this server anyway.
-    await execFileAsync("tar", ["-xf", tarPath, "-C", opts.snapshotDir, "--no-same-owner"], { timeout: TAR_TIMEOUT_MS });
+    // R2-P2-S20-L13: a caller-supplied snapshotDir may not exist yet —
+    // tar -C into a missing dir failed and the snapshot silently came
+    // back empty. Create it first.
+    await mkdir(opts.snapshotDir, { recursive: true });
+    // R2-P2-S20-M2: validate members + extracted size before
+    // extracting, and never restore member permissions (setuid /
+    // read-only dirs) on this host.
+    await validateSnapshotTar(tarPath);
+    await execFileAsync(
+      "tar",
+      ["-xf", tarPath, "-C", opts.snapshotDir, "--no-same-owner", "--no-same-permissions"],
+      { timeout: TAR_TIMEOUT_MS },
+    );
   } finally {
     await rm(stageDir, { recursive: true, force: true });
   }
@@ -466,6 +529,10 @@ export async function startAntigravityTask(
     },
   );
   const interactionId = created.id;
+  // R2-P2-S20-L13: remember the environment id from create so the
+  // timeout / poll-failure cancel paths can delete it too (they used
+  // to discard it and leak the sandbox).
+  let environmentId: string | null = created.environment_id ?? null;
   let polls = 0;
 
   const snapshotDir =
@@ -533,6 +600,7 @@ export async function startAntigravityTask(
         interactionId,
         clientFactory,
       });
+      await deleteAntigravityEnvironment({ apiKey, environmentId, clientFactory });
       throw new Error(
         `Antigravity task ${interactionId} timed out after ${String(timeoutMs)}ms; interaction cancelled`,
       );
@@ -571,17 +639,24 @@ export async function startAntigravityTask(
     }
     if (!current) {
       await cancelAntigravityTask({ apiKey, interactionId, clientFactory });
+      await deleteAntigravityEnvironment({ apiKey, environmentId, clientFactory });
       throw new Error(
         `Antigravity task ${interactionId} poll failed after 3 attempts: ${pollError instanceof Error ? pollError.message : String(pollError)}`,
       );
     }
     polls += 1;
-    opts.onProgress?.({
-      interactionId,
-      status: current.status,
-      polls,
-      elapsedMs: Date.now() - startedAt,
-    });
+    if (current.environment_id) environmentId = current.environment_id;
+    // R2-P2-S20-L13: a throwing progress callback must not leak the
+    // run — it used to propagate out with the remote interaction
+    // still running and its environment never cancelled/deleted.
+    try {
+      opts.onProgress?.({
+        interactionId,
+        status: current.status,
+        polls,
+        elapsedMs: Date.now() - startedAt,
+      });
+    } catch { /* progress reporting must never break the task */ }
     if (TERMINAL_STATUSES.has(current.status)) {
       if (current.status === "completed") {
         return finishWithSnapshot("completed", current);

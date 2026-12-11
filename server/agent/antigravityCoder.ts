@@ -45,6 +45,7 @@ import {
   startAntigravityTask,
 } from "./antigravity.ts";
 import { KARPATHY_GUIDELINES } from "./karpathyGuidelines.ts";
+import { isSecretBasename } from "./secretDenyList.ts";
 import { isPermanentInvalidKeyError, keyFingerprint, leaseKey, releaseKey } from "./keyState.ts";
 import { listRouterKeys, recordRouterKeyFailure, type RouterKey } from "../router/keys.ts";
 import type { CoderFn } from "./parallelBuild.ts";
@@ -208,6 +209,22 @@ export async function collectSnapshotFiles(dir: string, base: string): Promise<S
       }
       if (!entry.isFile()) continue;
       const info = await stat(full);
+      // R2-P2-S20-M6: never collect secret-shaped files (.env*,
+      // credentials, *.pem/*.key, id_rsa*, .npmrc, …) — they were
+      // synthesised into the coder result and merged into the project
+      // (and model context). Counted like other omissions so the
+      // truncation note makes the exclusion visible.
+      if (
+        isSecretBasename(entry.name) ||
+        /credentials/i.test(entry.name) ||
+        /^id_(rsa|ed25519|ecdsa|dsa)/i.test(entry.name) ||
+        /\.(p12|pfx)$/i.test(entry.name)
+      ) {
+        truncated = true;
+        skippedFiles += 1;
+        skippedBytes += info.size;
+        continue;
+      }
       // R2-P1-S20-L1: a per-file oversize skip is an omission too — count
       // it and set `truncated`, so the caller's SNAPSHOT TRUNCATED note
       // covers it. The old `continue` left it invisible: a snapshot
@@ -375,6 +392,17 @@ export function antigravityCoderFn(deps: AntigravityCoderDeps = {}): CoderFn {
           const errMsg = err instanceof Error ? err.message : String(err);
           const status = extractAntigravityErrorStatus(err, errMsg);
           lastErrorMessage = errMsg;
+          // R2-P2-S20-M3: only key-shaped failures (401/403/429,
+          // incl. permanent-invalid-key which extracts as 401) justify
+          // trying the next key. A task-level failure (agent failed,
+          // requires_action, timeout, snapshot error) fails identically
+          // on every key — retrying burned the whole pool (one
+          // >=10-min task + budget per key) and recorded a failure
+          // against every healthy key. Rethrow those immediately.
+          const keyShaped = status === 401 || status === 403 || status === 429;
+          if (!keyShaped) {
+            throw new Error(`Antigravity coder failed: ${errMsg}`);
+          }
           await recordFailureFn(
             leased.id,
             status,
@@ -424,7 +452,7 @@ export function antigravityCoderFn(deps: AntigravityCoderDeps = {}): CoderFn {
           // limits — a truncation can now be per-file oversize skips
           // alone, not only the total cap, so "exceeded the total cap"
           // would be false for those.
-          text += `\n--- SNAPSHOT TRUNCATED: ${String(collected.skippedFiles)} file(s) (${String(collected.skippedBytes)} bytes) omitted — snapshot size limits exceeded (total cap ${String(MAX_SNAPSHOT_TOTAL_BYTES)} bytes; files over ${String(MAX_SNAPSHOT_FILE_BYTES)} bytes are skipped); the build continues with the ${String(files.length)} collected file(s) only ---`;
+          text += `\n--- SNAPSHOT TRUNCATED: ${String(collected.skippedFiles)} file(s) (${String(collected.skippedBytes)} bytes) omitted — snapshot limits exceeded or secret-shaped files excluded (total cap ${String(MAX_SNAPSHOT_TOTAL_BYTES)} bytes; files over ${String(MAX_SNAPSHOT_FILE_BYTES)} bytes and secret files such as .env/credentials are skipped); the build continues with the ${String(files.length)} collected file(s) only ---`;
         }
         // Memory-fix S2: the per-file strings are now redundant — the
         // joined text is the only copy the caller keeps. Drop the

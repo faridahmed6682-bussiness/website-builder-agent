@@ -2260,6 +2260,9 @@ async function execBoltActions(args: ToolArgs, execCtx?: LiveExecCtx): Promise<T
   }
   const parsed = parseBoltActions(artifact);
   const actions = parsed.flatMap((a) => a.actions);
+  // R2-P2-S20-L4: dropped (unparseable/unknown) actions must be
+  // visible — partial execution is not complete success.
+  const droppedActions = parsed.reduce((n, a) => n + (a.droppedActions || 0), 0);
   if (actions.length === 0) {
     return { error: 'No <boltAction> found in the artifact — expected <boltArtifact title="…"><boltAction type="file" filePath="…">…</boltAction></boltArtifact>.' };
   }
@@ -2285,12 +2288,13 @@ async function execBoltActions(args: ToolArgs, execCtx?: LiveExecCtx): Promise<T
     }
     return `• ${label}: ${s.status}${s.error ? ` — ${s.error}` : ''}`;
   });
-  const failed = states.filter((s) => s.status === 'failed').length;
+  const failed = states.filter((s) => s.status === 'failed').length + droppedActions;
   const wrote = states.filter((s) => s.status === 'complete' && s.action.type === 'file').length;
   return {
     success: failed === 0,
     message: `Bolt artifact: ${String(states.length)} action(s), ${String(states.filter((s) => s.status === 'complete').length)} done, ${String(failed)} failed. ${String(wrote)} file(s) written to ${path.relative(process.cwd(), runner.getProjectDir()) || 'projects/'}.`
-      + (failed > 0 ? ' Refused actions (shell/supabase) are listed below — they were not executed.' : '')
+      + (droppedActions > 0 ? ` ${String(droppedActions)} action(s) could not be parsed and were dropped — the artifact was only partially applied.` : '')
+      + (failed > droppedActions ? ' Refused actions (shell/supabase) are listed below — they were not executed.' : '')
       + '\n' + lines.join('\n'),
     actions: states.map((s) => ({
       type: s.action.type,
