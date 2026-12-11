@@ -121,7 +121,8 @@ await check('M1: applyDirectEdit keeps $&, $\', $$ literal', async () => {
       edit: { op: 'set_title', file, newText: "Cost $$5 $& $'", projectDir: base },
     });
     content = await fs.readFile(file, 'utf-8');
-    assert.ok(content.includes("<title>Cost $$5 $& $'</title>"), content);
+    // S13-M1 keeps $$/$' literal (replacer fn); S20-L2 HTML-escapes & in titles.
+    assert.ok(content.includes("<title>Cost $$5 $&amp; $'</title>"), content);
   } finally {
     await fs.rm(base, { recursive: true, force: true });
   }
