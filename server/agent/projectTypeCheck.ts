@@ -112,6 +112,9 @@ interface ImportEntry {
   hasNamespaceImport: boolean;
   namedImports: string[];
   isTypeOnly: boolean;
+  /** R2-P3-S12-L4: dynamic import with a template literal — specifier
+   * holds only the static prefix before the first interpolation. */
+  isTemplatePrefix?: boolean;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -124,8 +127,12 @@ function toPosix(p: string): string {
 
 function isCodeFile(relPath: string): boolean {
   const lower = relPath.toLowerCase();
-  if (lower === 'sw.js' || lower.endsWith('.d.ts')) return false;
+  if (lower === 'sw.js' || /\.d\.(?:ts|mts|cts)$/.test(lower)) return false;
   return CODE_EXTENSIONS.some((ext) => lower.endsWith(ext));
+}
+
+function isDeclarationFile(relPath: string): boolean {
+  return /\.d\.(?:ts|mts|cts)$/i.test(relPath);
 }
 
 function isConfigOrToolFile(relPath: string): boolean {
@@ -199,7 +206,11 @@ function resolveExtendsTarget(fromAbs: string, target: string, projectDir: strin
   const trimmed = target.trim();
   if (!trimmed) return null;
   const candidates: string[] = [];
-  if (trimmed.startsWith('.')) {
+  if (path.isAbsolute(trimmed)) {
+    // R2-P3-S12-L1: an absolute extends is a path in TS, not a package
+    // name (containment is enforced by the caller, R2-P3-S12-M2).
+    candidates.push(trimmed);
+  } else if (trimmed.startsWith('.')) {
     candidates.push(path.resolve(path.dirname(fromAbs), trimmed));
   } else {
     candidates.push(path.resolve(projectDir, 'node_modules', trimmed));
@@ -234,17 +245,30 @@ function rebaseCompilerOptions(
   opts: Record<string, unknown>,
   configDir: string,
   projectDir: string,
+  inheritedBaseUrl?: string,
 ): Record<string, unknown> {
-  if (path.resolve(configDir) === path.resolve(projectDir)) return { ...opts };
-  const out: Record<string, unknown> = { ...opts };
   const absFrom = (base: string, value: string): string =>
     path.isAbsolute(value) ? value : path.resolve(base, value);
   const rawBaseUrl = typeof opts.baseUrl === 'string' ? opts.baseUrl : undefined;
+  // R2-P3-S12-L1: a child declaring `paths` but inheriting `baseUrl`
+  // resolves targets against the inherited baseUrl (TS semantics), not
+  // the child's directory. The inherited value is already rebased to
+  // absolute unless its declaring config sat at the project root.
+  const effectiveBaseUrl =
+    rawBaseUrl !== undefined
+      ? absFrom(configDir, rawBaseUrl)
+      : inheritedBaseUrl !== undefined
+        ? absFrom(projectDir, inheritedBaseUrl)
+        : undefined;
+  if (path.resolve(configDir) === path.resolve(projectDir) && inheritedBaseUrl === undefined) {
+    return { ...opts };
+  }
+  const out: Record<string, unknown> = { ...opts };
   if (rawBaseUrl !== undefined) out.baseUrl = absFrom(configDir, rawBaseUrl);
   if (isRecord(opts.paths)) {
     // paths targets resolve relative to baseUrl when set, else to the
     // declaring config's directory.
-    const pathsBase = rawBaseUrl !== undefined ? absFrom(configDir, rawBaseUrl) : configDir;
+    const pathsBase = effectiveBaseUrl ?? configDir;
     const rebasedPaths: Record<string, unknown> = {};
     for (const [pattern, targets] of Object.entries(opts.paths)) {
       rebasedPaths[pattern] = Array.isArray(targets)
@@ -253,6 +277,9 @@ function rebaseCompilerOptions(
             const star = t.indexOf('*');
             if (star === -1) return path.resolve(pathsBase, t);
             const prefix = t.slice(0, star);
+            // R2-P3-S12-L1: target exactly "*" has an empty prefix —
+            // without the slash the wildcard glued onto the base dir.
+            if (prefix === '') return `${pathsBase}/*${t.slice(star + 1)}`;
             const resolvedPrefix = path.resolve(pathsBase, prefix);
             return `${resolvedPrefix}${prefix.endsWith('/') ? '/' : ''}*${t.slice(star + 1)}`;
           })
@@ -330,7 +357,7 @@ function loadTsConfigWithExtends(
     // isPathInside but extends targets were not, so a session tsconfig
     // could read/merge JSON outside the project. Allow only the
     // project tree and node_modules (project or workspace).
-    if (!isPathInside(projectDir, baseAbs) && !isPathInside(REPO_NODE_MODULES, baseAbs)) {
+    if (!isRealPathInside(projectDir, baseAbs) && !isRealPathInside(REPO_NODE_MODULES, baseAbs)) {
       return { config, compilerOptions: {}, error: `${rel} extends '${base}', which resolves outside the project` };
     }
     const baseRes = loadTsConfigWithExtends(baseAbs, projectDir, extraTsConfigFiles, depth + 1);
@@ -339,10 +366,29 @@ function loadTsConfigWithExtends(
     }
     merged = { ...merged, ...baseRes.compilerOptions };
   }
+  // R2-P3-S12-L1: a non-object compilerOptions (or files/include/
+  // exclude/references of the wrong shape) was silently dropped, so
+  // the checker ran on lenient defaults while tsc -p errored. Name it.
+  if (config.compilerOptions !== undefined && !isRecord(config.compilerOptions)) {
+    return { config, compilerOptions: {}, error: `${rel}: "compilerOptions" must be an object` };
+  }
+  for (const key of ['files', 'include', 'exclude'] as const) {
+    const v = config[key];
+    if (v !== undefined && !(Array.isArray(v) && v.every((e) => typeof e === 'string'))) {
+      return { config, compilerOptions: {}, error: `${rel}: "${key}" must be an array of strings` };
+    }
+  }
+  if (config.references !== undefined && !Array.isArray(config.references)) {
+    return { config, compilerOptions: {}, error: `${rel}: "references" must be an array` };
+  }
   const own = isRecord(config.compilerOptions) ? config.compilerOptions : {};
+  const inheritedBaseUrl = typeof merged.baseUrl === 'string' ? merged.baseUrl : undefined;
   return {
     config,
-    compilerOptions: { ...merged, ...rebaseCompilerOptions(own, path.dirname(absPath), projectDir) },
+    compilerOptions: {
+      ...merged,
+      ...rebaseCompilerOptions(own, path.dirname(absPath), projectDir, inheritedBaseUrl),
+    },
   };
 }
 
@@ -399,7 +445,7 @@ export function readMergedTsConfigJson(projectDir: string): {
         // the directory form, whose file is <dir>/tsconfig.json.
         candidate = refRel.endsWith('.json') ? refAbs : path.join(refAbs, 'tsconfig.json');
       }
-      if (!isPathInside(projectDir, candidate)) {
+      if (!isRealPathInside(projectDir, candidate)) {
         return `tsconfig reference '${refRel}' resolves outside the project`;
       }
       if (visitedRefs.has(path.resolve(candidate))) continue;
@@ -420,10 +466,16 @@ export function readMergedTsConfigJson(projectDir: string): {
       // fill in only when the root does not define them.
       const before = { ...baseCompilerOpts };
       Object.assign(baseCompilerOpts, refRes.compilerOptions, before);
-      if (!baseCompilerOpts.paths && isRecord(refRes.compilerOptions.paths)) {
+      // R2-P3-S12-L1: an empty root paths:{}/baseUrl:"" is absent for
+      // fill-in purposes — it used to block the referenced aliases.
+      const rootPathsEmpty =
+        !isRecord(baseCompilerOpts.paths) || Object.keys(baseCompilerOpts.paths).length === 0;
+      if (rootPathsEmpty && isRecord(refRes.compilerOptions.paths)) {
         baseCompilerOpts.paths = refRes.compilerOptions.paths;
       }
-      if (!baseCompilerOpts.baseUrl && typeof refRes.compilerOptions.baseUrl === 'string') {
+      const rootBaseUrlEmpty =
+        typeof baseCompilerOpts.baseUrl !== 'string' || baseCompilerOpts.baseUrl.trim() === '';
+      if (rootBaseUrlEmpty && typeof refRes.compilerOptions.baseUrl === 'string') {
         baseCompilerOpts.baseUrl = refRes.compilerOptions.baseUrl;
       }
       const nestedError = mergeReferences(refRes.config, path.dirname(candidate), depth + 1);
@@ -443,14 +495,31 @@ function isPathInside(baseDir: string, targetPath: string): boolean {
   return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
 }
 
+/** R2-P3-S12-M2: containment on REAL paths — lexical checks pass an
+ * in-project symlink pointing outside. Both sides are realpath'd (the
+ * base itself may sit under a symlinked tmp/workspace dir); a target
+ * that does not exist yet falls back to the lexical check. */
+function isRealPathInside(baseDir: string, targetPath: string): boolean {
+  try {
+    const realBase = fsSync.realpathSync(baseDir);
+    const realTarget = fsSync.realpathSync(targetPath);
+    return isPathInside(realBase, realTarget);
+  } catch {
+    return isPathInside(baseDir, targetPath);
+  }
+}
+
 function readTsPathConfig(projectDir: string): TsPathConfig {
   const { compilerOptions } = readMergedTsConfigJson(projectDir);
   const rawBaseUrl = typeof compilerOptions.baseUrl === 'string' ? compilerOptions.baseUrl.trim() : '.';
   // R2-P2-S12-M2: a rebased baseUrl (declared in a subdirectory base)
   // is absolute — express it relative to the project for alias joins.
-  const baseUrlRel = path.isAbsolute(rawBaseUrl)
+  const baseUrlRelRaw = path.isAbsolute(rawBaseUrl)
     ? normalizePosixSubpath(toPosix(path.relative(projectDir, rawBaseUrl)) || '.')
     : normalizePosixSubpath(rawBaseUrl || '.');
+  // R2-P3-S12-M2: an outside baseUrl must not aim alias resolution out
+  // of the project.
+  const baseUrlRel = baseUrlRelRaw.startsWith('..') ? '.' : baseUrlRelRaw;
   const paths: Record<string, string[]> = {};
   if (isRecord(compilerOptions.paths)) {
     for (const [pattern, targets] of Object.entries(compilerOptions.paths)) {
@@ -693,6 +762,9 @@ function parseExportsAndImports(relPosix: string, code: string): { exports: Expo
         // is a local name, not a named export (`import { foo }` is a
         // TS2305 error). Do NOT add stmt.name to exports.named here,
         // or a genuinely broken named import is never flagged.
+      } else if (ts.isModuleDeclaration(stmt)) {
+        // R2-P3-S12-L4: `export namespace Foo {}` / `export module Foo {}`
+        if (stmt.name && ts.isIdentifier(stmt.name)) exports.named.add(stmt.name.text);
       } else if (
         ts.isFunctionDeclaration(stmt) ||
         ts.isClassDeclaration(stmt) ||
@@ -726,21 +798,43 @@ function parseExportsAndImports(relPosix: string, code: string): { exports: Expo
   // collected), so `import('./missing')` in a JS file passed. Collect
   // them as existence-only entries (no default/named bindings to check).
   const visitDynamic = (node: ts.Node): void => {
-    if (
-      ts.isCallExpression(node) &&
-      node.arguments.length >= 1 &&
-      ts.isStringLiteral(node.arguments[0]) &&
-      (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
-        (ts.isIdentifier(node.expression) && node.expression.text === 'require'))
-    ) {
-      imports.push({
-        specifier: node.arguments[0].text,
-        line: sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1,
-        hasDefaultImport: false,
-        hasNamespaceImport: true,
-        namedImports: [],
-        isTypeOnly: false,
-      });
+    if (ts.isCallExpression(node) && node.arguments.length >= 1) {
+      const isDynamicImport = node.expression.kind === ts.SyntaxKind.ImportKeyword;
+      // R2-P3-S12-L4: member require (`module.require(...)`,
+      // `require.resolve(...)`) was invisible too.
+      const isRequire =
+        (ts.isIdentifier(node.expression) && node.expression.text === 'require') ||
+        (ts.isPropertyAccessExpression(node.expression) &&
+          (node.expression.name.text === 'require' ||
+            (ts.isIdentifier(node.expression.expression) &&
+              node.expression.expression.text === 'require' &&
+              node.expression.name.text === 'resolve')));
+      if (isDynamicImport || isRequire) {
+        const arg = node.arguments[0];
+        const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+        if (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg)) {
+          imports.push({
+            specifier: arg.text,
+            line,
+            hasDefaultImport: false,
+            hasNamespaceImport: true,
+            namedImports: [],
+            isTypeOnly: false,
+          });
+        } else if (ts.isTemplateExpression(arg) && arg.head.text) {
+          // R2-P3-S12-L4: import(`./pages/${name}`) — record the static
+          // prefix so the import loop can check the directory/package.
+          imports.push({
+            specifier: arg.head.text,
+            line,
+            hasDefaultImport: false,
+            hasNamespaceImport: true,
+            namedImports: [],
+            isTypeOnly: false,
+            isTemplatePrefix: true,
+          });
+        }
+      }
     }
     ts.forEachChild(node, visitDynamic);
   };
@@ -753,60 +847,108 @@ function parseExportsAndImports(relPosix: string, code: string): { exports: Expo
  * installed package dir? Mirrors Node resolution loosely: the exact
  * file, the file with a code/asset extension, or a directory index.
  * A subpath escaping the package (`..` segments) never resolves. */
-function bareSubpathResolvesOnDisk(pkgDir: string, subpath: string): boolean {
+const APPLICABLE_EXPORT_CONDITIONS = new Set([
+  'import', 'require', 'default', 'browser', 'production', 'module',
+]);
+
+function bareSubpathResolvesOnDisk(
+  pkgDir: string,
+  subpath: string,
+  pkgJsonCache?: Map<string, unknown>,
+): boolean {
   if (subpath.split('/').includes('..')) return false;
-  // R2-P2-S12-M1: resolve through the package's `exports` map first —
-  // a subpath that exists only via exports (`"./feature":
-  // "./dist/feature.js"`, pattern `"./*": …`) is valid even though no
-  // literal file sits at the subpath. Exact keys, `*` patterns, and
-  // condition objects/arrays are honoured; the target must exist on
-  // disk inside the package. No exports match falls back to the
-  // literal checks below (never stricter than before).
-  try {
-    const pkgJson: unknown = JSON.parse(fsSync.readFileSync(path.join(pkgDir, 'package.json'), 'utf-8'));
-    const exportsField = isRecord(pkgJson) ? pkgJson.exports : undefined;
-    if (isRecord(exportsField)) {
-      const wanted = `./${subpath}`;
-      const targetExists = (target: unknown, wildcard: string): boolean => {
-        if (typeof target === 'string') {
-          const substituted = target.replace('*', wildcard);
-          if (!substituted.startsWith('./')) return false;
-          const abs = path.resolve(pkgDir, substituted);
-          if (!isPathInside(pkgDir, abs)) return false;
-          try {
-            return fsSync.statSync(abs).isFile();
-          } catch {
-            return false;
-          }
-        }
-        if (Array.isArray(target)) return target.some((t) => targetExists(t, wildcard));
-        if (isRecord(target)) {
-          // Condition object: any condition whose target exists counts
-          // (types/import/require/default/… — the bundler picks one).
-          return Object.values(target).some((t) => targetExists(t, wildcard));
-        }
-        return false;
-      };
-      for (const [key, target] of Object.entries(exportsField)) {
-        if (!key.startsWith('.')) continue;
-        const star = key.indexOf('*');
-        if (star === -1) {
-          if (key === wanted && targetExists(target, '')) return true;
-        } else {
-          const prefix = key.slice(0, star);
-          const suffix = key.slice(star + 1);
-          if (
-            wanted.length >= prefix.length + suffix.length &&
-            wanted.startsWith(prefix) &&
-            wanted.endsWith(suffix) &&
-            targetExists(target, wanted.slice(prefix.length, wanted.length - suffix.length))
-          ) {
-            return true;
-          }
+  // R2-P3-S12-M3: parsed package.json is cached per check run — the
+  // import loop re-read/re-parsed it for every deep import.
+  let pkgJson: unknown;
+  if (pkgJsonCache?.has(pkgDir)) {
+    pkgJson = pkgJsonCache.get(pkgDir);
+  } else {
+    try {
+      pkgJson = JSON.parse(fsSync.readFileSync(path.join(pkgDir, 'package.json'), 'utf-8')) as unknown;
+    } catch {
+      pkgJson = null;
+    }
+    pkgJsonCache?.set(pkgDir, pkgJson);
+  }
+  const exportsField = isRecord(pkgJson) ? pkgJson.exports : undefined;
+  if (exportsField !== undefined) {
+    // R2-P3-S12-L6: an `exports` map is AUTHORITATIVE. The old code
+    // only ever added resolutions and fell back to literal files, so
+    // a null-blocked, types-only, node-only, or missing-target
+    // subpath passed because a file happened to sit there. Node
+    // semantics: exact key wins; else the most specific pattern
+    // (longest prefix, then longest key); a match with a null/missing
+    // target is a definitive non-resolution; no match is blocked.
+    const wanted = `./${subpath}`;
+    const targetExists = (target: unknown, wildcard: string): boolean => {
+      if (target === null) return false;
+      if (typeof target === 'string') {
+        const substituted = target.replace('*', wildcard);
+        if (!substituted.startsWith('./')) return false;
+        const abs = path.resolve(pkgDir, substituted);
+        if (!isPathInside(pkgDir, abs)) return false;
+        try {
+          return fsSync.statSync(abs).isFile();
+        } catch {
+          return false;
         }
       }
+      if (Array.isArray(target)) return target.some((t) => targetExists(t, wildcard));
+      if (isRecord(target)) {
+        // Condition object: the FIRST applicable condition in object
+        // order wins (Node); `types`/`node`/`development` never count
+        // as runtime resolution for this browser-target gate.
+        for (const [condition, value] of Object.entries(target)) {
+          if (!APPLICABLE_EXPORT_CONDITIONS.has(condition)) continue;
+          return targetExists(value, wildcard);
+        }
+        return false;
+      }
+      return false;
+    };
+    if (typeof exportsField === 'string' || Array.isArray(exportsField)) {
+      return false; // root-only sugar export: every subpath is blocked
     }
-  } catch { /* unreadable package.json — literal checks below */ }
+    if (isRecord(exportsField)) {
+      const dotKeys = Object.keys(exportsField).filter((k) => k.startsWith('.'));
+      if (dotKeys.length === 0) return false; // condition-object sugar: root only
+      if (Object.prototype.hasOwnProperty.call(exportsField, wanted)) {
+        return targetExists(exportsField[wanted], '');
+      }
+      // Deprecated folder mapping "./features/": "./dist/features/"
+      for (const key of dotKeys) {
+        if (key.endsWith('/') && wanted.startsWith(key)) {
+          const target = exportsField[key];
+          if (typeof target === 'string' && target.endsWith('/')) {
+            return targetExists(`${target}${wanted.slice(key.length)}`, '');
+          }
+          return false;
+        }
+      }
+      const patterns = dotKeys
+        .filter((k) => k.includes('*'))
+        .map((key) => {
+          const star = key.indexOf('*');
+          return { key, prefix: key.slice(0, star), suffix: key.slice(star + 1) };
+        })
+        .filter(
+          (ptn) =>
+            wanted.length >= ptn.prefix.length + ptn.suffix.length &&
+            wanted.startsWith(ptn.prefix) &&
+            wanted.endsWith(ptn.suffix),
+        )
+        .sort((a, b) => b.prefix.length - a.prefix.length || b.key.length - a.key.length);
+      if (patterns.length > 0) {
+        const best = patterns[0];
+        return targetExists(
+          exportsField[best.key],
+          wanted.slice(best.prefix.length, wanted.length - best.suffix.length),
+        );
+      }
+      return false;
+    }
+    return false;
+  }
   const base = path.join(pkgDir, ...subpath.split('/'));
   try {
     if (fsSync.statSync(base).isFile()) return true;
@@ -827,6 +969,8 @@ function bareSubpathResolvesOnDisk(pkgDir: string, subpath: string): boolean {
 function readDeclaredPackages(pkgRaw: string): {
   hasPkgJson: boolean;
   declared: Set<string>;
+  /** R2-P3-S12-L4: the package's own name (self-referencing imports). */
+  ownName?: string;
   /** R2-P2-S12-L5: set when package.json exists but cannot be parsed —
    * indistinguishable from "absent" before, which turned off declared-
    * dep suppression and emitted a wall of false missing-imports
@@ -847,15 +991,38 @@ function readDeclaredPackages(pkgRaw: string): {
   if (!isRecord(parsed)) {
     return { hasPkgJson: false, declared, parseError: 'package.json: top-level value must be a JSON object' };
   }
+  const ownName = typeof parsed.name === 'string' && parsed.name.trim() ? parsed.name.trim() : undefined;
+  // R2-P3-S12-L4: a non-object dependency section was silently
+  // ignored (declared set empty, unlisted-dep wall, no named fault).
+  const shapeErrors: string[] = [];
   // R2-P2-S12-L5: optionalDependencies count as declared too.
   for (const section of ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']) {
     const rec = parsed[section];
-    if (!isRecord(rec)) continue;
+    if (rec === undefined) continue;
+    if (!isRecord(rec)) {
+      shapeErrors.push(`package.json: "${section}" must be an object`);
+      continue;
+    }
     for (const pkg of Object.keys(rec)) {
       declared.add(pkg);
     }
   }
-  return { hasPkgJson: true, declared };
+  // R2-P3-S12-L4: bundled dependencies (array form) are declared.
+  for (const section of ['bundleDependencies', 'bundledDependencies']) {
+    const rec = parsed[section];
+    if (rec === undefined) continue;
+    if (!Array.isArray(rec) || !rec.every((e) => typeof e === 'string')) {
+      shapeErrors.push(`package.json: "${section}" must be an array of strings`);
+      continue;
+    }
+    for (const pkg of rec as string[]) declared.add(pkg);
+  }
+  return {
+    hasPkgJson: true,
+    declared,
+    ...(ownName !== undefined ? { ownName } : {}),
+    ...(shapeErrors.length > 0 ? { parseError: shapeErrors.join('; ') } : {}),
+  };
 }
 
 const VIRTUAL_VITE_AMBIENT_DTS = `
@@ -973,6 +1140,43 @@ function loadCompilerOptions(projectDir: string): ts.CompilerOptions {
     if (Array.isArray(merged.types) && !fsSync.existsSync(path.join(projectDir, 'node_modules'))) {
       delete merged.types;
     }
+    // R2-P3-S12-M2: path-valued options must not aim the in-process
+    // program outside the session (paths/baseUrl/typeRoots/rootDirs
+    // escaping via ../ loaded other sessions' files; diagnostics in
+    // the importing file then named outside literal types). Keep only
+    // targets inside the project or a node_modules tree.
+    const insideAllowed = (abs: string): boolean =>
+      isPathInside(projectDir, abs) ||
+      isPathInside(path.join(projectDir, 'node_modules'), abs) ||
+      isPathInside(REPO_NODE_MODULES, abs);
+    if (typeof merged.baseUrl === 'string' && !insideAllowed(path.resolve(projectDir, merged.baseUrl))) {
+      delete merged.baseUrl;
+    }
+    if (merged.paths) {
+      const base = typeof merged.baseUrl === 'string' ? path.resolve(projectDir, merged.baseUrl) : projectDir;
+      const cleanPaths: Record<string, string[]> = {};
+      for (const [pattern, targets] of Object.entries(merged.paths)) {
+        const kept = (targets as string[]).filter((t) => {
+          const prefix = t.split('*')[0];
+          return insideAllowed(path.resolve(base, prefix || '.'));
+        });
+        if (kept.length > 0) cleanPaths[pattern] = kept;
+      }
+      merged.paths = cleanPaths;
+    }
+    for (const key of ['typeRoots', 'rootDirs'] as const) {
+      const v = merged[key];
+      if (Array.isArray(v)) {
+        merged[key] = v.filter((entry) => insideAllowed(path.resolve(projectDir, entry)));
+      }
+    }
+    if (Array.isArray(merged.types)) {
+      // `types` entries are package names; a path-like entry escaping
+      // via ../ is not a type package.
+      merged.types = merged.types.filter(
+        (t) => !t.startsWith('.') && !path.isAbsolute(t) && !t.split('/').includes('..'),
+      );
+    }
     return merged;
   } catch {
     return defaults;
@@ -1017,6 +1221,67 @@ export function getTsconfigParseError(projectDir: string): string | null {
   return null;
 }
 
+/** R2-P3-S12-M2: the tsc `-p` branch follows a session tsconfig whose
+ * extends/files/include/paths point outside the session, compiling
+ * (and printing diagnostics from) outside files. Report the first
+ * outside input so callers refuse to run tsc instead. Extends and
+ * references containment is already enforced by the merged-config
+ * loader (realpath); this covers files/include and path-valued
+ * compilerOptions in the root + every merged config. */
+export function findTsconfigOutsideInputs(projectDir: string): string | null {
+  const resolvedDir = path.resolve(projectDir);
+  const { extraTsConfigFiles, configError } = readMergedTsConfigJson(resolvedDir);
+  if (configError !== undefined) return configError;
+  const insideAllowed = (abs: string): boolean =>
+    isRealPathInside(resolvedDir, abs) || isRealPathInside(REPO_NODE_MODULES, abs);
+  for (const rel of extraTsConfigFiles) {
+    const abs = path.join(resolvedDir, rel);
+    const parsed = parseTsConfigFile(abs, resolvedDir);
+    if ('error' in parsed) return parsed.error;
+    const config = parsed.config;
+    for (const key of ['files', 'include'] as const) {
+      const entries = config[key];
+      if (!Array.isArray(entries)) continue;
+      for (const entry of entries as string[]) {
+        const staticPart = entry.split('*')[0];
+        const target = path.resolve(path.dirname(abs), staticPart || '.');
+        if (!insideAllowed(target)) {
+          return `${rel}: "${key}" entry '${entry}' resolves outside the project`;
+        }
+      }
+    }
+    const opts = isRecord(config.compilerOptions) ? config.compilerOptions : {};
+    const baseUrlAbs =
+      typeof opts.baseUrl === 'string' ? path.resolve(path.dirname(abs), opts.baseUrl) : path.dirname(abs);
+    if (typeof opts.baseUrl === 'string' && !insideAllowed(baseUrlAbs)) {
+      return `${rel}: "baseUrl" resolves outside the project`;
+    }
+    if (isRecord(opts.paths)) {
+      for (const targets of Object.values(opts.paths)) {
+        if (!Array.isArray(targets)) continue;
+        for (const t of targets) {
+          if (typeof t !== 'string') continue;
+          const target = path.resolve(baseUrlAbs, t.split('*')[0] || '.');
+          if (!insideAllowed(target)) {
+            return `${rel}: "paths" target '${t}' resolves outside the project`;
+          }
+        }
+      }
+    }
+    for (const key of ['typeRoots', 'rootDirs'] as const) {
+      const entries = opts[key];
+      if (!Array.isArray(entries)) continue;
+      for (const entry of entries) {
+        if (typeof entry !== 'string') continue;
+        if (!insideAllowed(path.resolve(path.dirname(abs), entry))) {
+          return `${rel}: "${key}" entry '${entry}' resolves outside the project`;
+        }
+      }
+    }
+  }
+  return null;
+}
+
 /**
  * F4 (shop type gate): directory holding the REAL typescript package's
  * standard-library .d.ts files, resolved via that compiler's own
@@ -1053,10 +1318,13 @@ interface IssueCollector {
   issues: ProjectIssue[];
   total: number;
 }
+const MAX_COLLECTOR_SEEN_KEYS = 5000;
 function pushCollected(collector: IssueCollector, issue: ProjectIssue): void {
   const key = `${issue.file}:${String(issue.line ?? 0)}:${issue.code}:${issue.message}`;
   if (collector.seen.has(key)) return;
-  collector.seen.add(key);
+  // R2-P3-S12-L3: bound the dedupe set — past the cap, count without
+  // retaining every distinct diagnostic key for the whole check.
+  if (collector.seen.size < MAX_COLLECTOR_SEEN_KEYS) collector.seen.add(key);
   collector.total++;
   if (collector.issues.length < MAX_DIAGNOSTICS) collector.issues.push(issue);
 }
@@ -1068,7 +1336,13 @@ function runInProcessTypeCheck(
   allRelFilesSet: Set<string>,
   tsPaths: TsPathConfig,
   collector: IssueCollector,
-  opts?: { suppressAllBare2307?: boolean },
+  opts?: {
+    suppressAllBare2307?: boolean;
+    /** R2-P3-S12-M4: ambient declaration files rooted in every chunk. */
+    declarationFilesAbs?: string[];
+    /** R2-P3-S12-M4/L4: module names declared via `declare module`. */
+    ambientModuleNames?: Set<string>;
+  },
 ): void {
   const tsFilesAbs = codeFilesAbs.filter((f) => /\.(?:ts|tsx|mts|cts)$/i.test(f));
   if (tsFilesAbs.length === 0) return;
@@ -1083,15 +1357,63 @@ function runInProcessTypeCheck(
   const virtualEnvAbs = path.join(projectDir, '__nexus_vite_env__.d.ts');
   const origFileExists = host.fileExists.bind(host);
   const origGetSourceFile = host.getSourceFile.bind(host);
+  const origReadFile = host.readFile?.bind(host);
+  // R2-P3-S12-M2: the program may only open files inside the project,
+  // a node_modules tree (project/workspace/cwd — type resolution), or
+  // the TypeScript lib dir. A relative import or alias escaping the
+  // session (../other-session/...) resolves to nothing instead of
+  // loading outside files whose types leak into diagnostics.
+  const allowedRoots = [
+    projectDir,
+    path.join(projectDir, 'node_modules'),
+    workspaceNodeModules,
+    cwdNodeModules,
+    workspaceTsLibDir,
+    ...(rawTypeScriptLibDir() ? [rawTypeScriptLibDir() as string] : []),
+  ];
+  const realAllowedRoots = allowedRoots.map((root) => {
+    try {
+      return fsSync.realpathSync(root);
+    } catch {
+      return path.resolve(root);
+    }
+  });
+  const allowedFileCache = new Map<string, boolean>();
+  const isAllowedFile = (fileName: string): boolean => {
+    const abs = path.resolve(fileName);
+    if (abs === path.resolve(virtualEnvAbs)) return true;
+    const cached = allowedFileCache.get(abs);
+    if (cached !== undefined) return cached;
+    let allowed = false;
+    if (
+      allowedRoots.some((root) => isPathInside(root, abs)) ||
+      realAllowedRoots.some((root) => isPathInside(root, abs))
+    ) {
+      // Lexically inside — a symlinked file/dir may still escape.
+      try {
+        const real = fsSync.realpathSync(abs);
+        allowed = realAllowedRoots.some((root) => isPathInside(root, real));
+      } catch {
+        allowed = true; // does not exist; lexical verdict stands
+      }
+    }
+    allowedFileCache.set(abs, allowed);
+    return allowed;
+  };
 
   host.fileExists = (fileName) => {
     if (path.resolve(fileName) === path.resolve(virtualEnvAbs)) return true;
+    if (!isAllowedFile(fileName)) return false;
     return origFileExists(fileName);
   };
+  if (origReadFile) {
+    host.readFile = (fileName) => (isAllowedFile(fileName) ? origReadFile(fileName) : undefined);
+  }
   host.getSourceFile = (fileName, languageVersionOrOptions, onError, shouldCreateNewSourceFile) => {
     if (path.resolve(fileName) === path.resolve(virtualEnvAbs)) {
       return ts.createSourceFile(fileName, VIRTUAL_VITE_AMBIENT_DTS, languageVersionOrOptions);
     }
+    if (!isAllowedFile(fileName)) return undefined;
     return origGetSourceFile(fileName, languageVersionOrOptions, onError, shouldCreateNewSourceFile);
   };
 
@@ -1157,7 +1479,12 @@ function runInProcessTypeCheck(
 
     return moduleLiterals.map((literal, idx) => {
       const existing = origResolved?.[idx];
-      if (existing?.resolvedModule) return existing;
+      if (existing?.resolvedModule) {
+        // R2-P3-S12-M2: never hand the program an outside file.
+        return isAllowedFile(existing.resolvedModule.resolvedFileName)
+          ? existing
+          : { resolvedModule: undefined };
+      }
 
       const modName = literal.text;
       // Resolve local `@/` / tsconfig path aliases if tsconfig didn't already map them
@@ -1188,14 +1515,14 @@ function runInProcessTypeCheck(
       }
 
       const direct = ts.resolveModuleName(modName, containingFile, compilerOpts, host);
-      if (direct.resolvedModule) return direct;
+      if (direct.resolvedModule && isAllowedFile(direct.resolvedModule.resolvedFileName)) return direct;
 
       // Fallback to workspace node_modules for installed packages/types (e.g. react, @types/react, lucide-react)
       if (!modName.startsWith('.') && !modName.startsWith('/')) {
         for (const nmDir of lookupDirs) {
           const syntheticRoot = path.join(path.dirname(nmDir), '__synthetic__.ts');
           const wsRes = ts.resolveModuleName(modName, syntheticRoot, compilerOpts, host);
-          if (wsRes.resolvedModule) return wsRes;
+          if (wsRes.resolvedModule && isAllowedFile(wsRes.resolvedModule.resolvedFileName)) return wsRes;
         }
       }
       return direct;
@@ -1205,7 +1532,13 @@ function runInProcessTypeCheck(
     host.getDirectories = (dir) => origGetDirectories(dir);
   }
 
-  const rootNames = [...tsFilesAbs, virtualEnvAbs];
+  // R2-P3-S12-M4: ambient .d.ts/.d.mts/.d.cts are rooted in every
+  // chunk — imported by nobody by convention, their global/module
+  // declarations were invisible and correct code false-failed.
+  const declarationRoots = (opts?.declarationFilesAbs ?? []).filter(
+    (f) => !tsFilesAbs.includes(f) && isAllowedFile(f),
+  );
+  const rootNames = [...tsFilesAbs, ...declarationRoots, virtualEnvAbs];
   const program = ts.createProgram(rootNames, options, host);
   const rawDiagnostics = [
     ...program.getSyntacticDiagnostics(),
@@ -1229,6 +1562,18 @@ function runInProcessTypeCheck(
       if (m) {
         const spec = m[1];
         if (spec === 'vite/client' || spec === 'vite') continue;
+        // R2-P3-S12-L4: non-package specifiers (virtual:, cloudflare:,
+        // bun:, ~icons/, #imports, protocol-relative) are provided by
+        // the bundler/runtime, not npm — never a missing module here.
+        if (
+          spec.startsWith('//') ||
+          spec.startsWith('#') ||
+          spec.startsWith('~icons/') ||
+          /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(spec) ||
+          (opts?.ambientModuleNames?.has(spec) ?? false)
+        ) {
+          continue;
+        }
         if (isStaticAssetOrStyleSpecifier(spec)) {
           if (spec.startsWith('./') || spec.startsWith('../')) {
             if (resolveRelativeTarget(rel, spec, allRelFilesSet)) continue;
@@ -1256,25 +1601,26 @@ function runInProcessTypeCheck(
             const pkgRoot = extractPackageRoot(spec);
             if (opts?.suppressAllBare2307) continue;
             if (declaredDeps.has(pkgRoot) || SANDPACK_IMPLICIT_PACKAGES.has(pkgRoot)) {
-              // R2-P2-S12-M1: a declared package that is NOT installed
-              // on disk (neither project nor workspace node_modules)
-              // cannot be judged locally — Sandpack installs it in the
-              // browser, so deep imports (`zustand/middleware`,
-              // `date-fns/format`, `motion/react`) are suppressed like
-              // the bare root instead of false-failing correct code.
-              // When the package IS installed somewhere TS can see,
-              // a TS2307 on a deep subpath is real evidence (valid
-              // subpaths resolve, exports maps included) and stands.
-              const installedSomewhere = lookupDirs.some((nmDir) =>
-                fsSync.existsSync(path.join(nmDir, ...pkgRoot.split('/'))),
-              );
+              // R2-P2-S12-M1 + R2-P3-S12-M1: a declared package that
+              // is NOT installed IN THE PROJECT cannot be judged
+              // locally — Sandpack installs the declared version in
+              // the browser. The repo workspace's copy is a different,
+              // unrelated version, so its presence is not evidence
+              // about the session's deep subpaths. When the package
+              // IS installed in the project, a TS2307 on a deep
+              // subpath stands — including css subpaths, unless the
+              // asset actually resolves on disk (TS cannot resolve
+              // css even when present).
+              const projectPkgDir = path.join(projectDir, 'node_modules', ...pkgRoot.split('/'));
+              const installedInProject = projectHasNodeModules && fsSync.existsSync(projectPkgDir);
               const subpath = spec === pkgRoot ? '' : spec.slice(pkgRoot.length + 1);
+              const cleanSubpath = subpath.split('?')[0].split('#')[0];
               if (
-                !installedSomewhere ||
+                !installedInProject ||
                 subpath === '' ||
-                isStaticAssetOrStyleSpecifier(spec) ||
-                subpath === 'css' ||
-                subpath.endsWith('/css')
+                (isStaticAssetOrStyleSpecifier(spec) &&
+                  cleanSubpath !== '' &&
+                  bareSubpathResolvesOnDisk(projectPkgDir, cleanSubpath))
               ) {
                 continue;
               }
@@ -1332,6 +1678,9 @@ const projectCheckCache = new Map<string, ProjectCheckCacheEntry>();
  * re-cache its verdict. */
 const projectCheckInFlight = new Map<string, Promise<ProjectCheckResult>>();
 const projectCheckGenerations = new Map<string, number>();
+/** R2-P3-S12-L2: clearProjectCheckCache used to wipe the generations
+ * map, so a run started at generation 0 repopulated the cleared cache. */
+let projectCheckClearGeneration = 0;
 
 /** R2-P2-S12-L7: cached results are never handed out by reference —
  * a caller mutating issues/unlistedDependencies would corrupt every
@@ -1349,7 +1698,7 @@ function cloneProjectCheckResult(result: ProjectCheckResult): ProjectCheckResult
 export function clearProjectCheckCache(): void {
   projectCheckCache.clear();
   projectCheckInFlight.clear();
-  projectCheckGenerations.clear();
+  projectCheckClearGeneration++;
 }
 
 /** BVF compile (plan §3 step 3a): drop one session dir's cached
@@ -1372,9 +1721,26 @@ export function invalidateProjectCheckCache(dir: string): void {
  * package.json) — still a stable inventory token. */
 function installedPackageVersion(entryDir: string): string {
   try {
-    const parsed = JSON.parse(fsSync.readFileSync(path.join(entryDir, 'package.json'), 'utf-8')) as unknown;
-    if (typeof parsed === 'object' && parsed !== null && typeof (parsed as Record<string, unknown>).version === 'string') {
-      return (parsed as Record<string, unknown>).version as string;
+    const raw = fsSync.readFileSync(path.join(entryDir, 'package.json'), 'utf-8');
+    const parsed = JSON.parse(raw) as unknown;
+    if (isRecord(parsed)) {
+      const version = typeof parsed.version === 'string' ? parsed.version : '?';
+      // R2-P3-S12-L2: name@version alone missed same-version patches
+      // (edited types/exports/main). Hash package.json itself and
+      // stat the declared entry files.
+      const pkgHash = createHash('sha256').update(raw).digest('hex').slice(0, 12);
+      const entryStats: string[] = [];
+      for (const key of ['types', 'typings', 'main', 'module'] as const) {
+        const entry = parsed[key];
+        if (typeof entry !== 'string' || !entry) continue;
+        try {
+          const st = fsSync.statSync(path.resolve(entryDir, entry));
+          entryStats.push(`${key}:${String(st.mtimeMs)}:${String(st.size)}:${contentHashIfSmall(path.resolve(entryDir, entry)) ?? ''}`);
+        } catch {
+          entryStats.push(`${key}:missing`);
+        }
+      }
+      return `${version}#${pkgHash}#${entryStats.join(',')}`;
     }
   } catch { /* fall through */ }
   return '?';
@@ -1476,7 +1842,13 @@ function fingerprintProjectFiles(
     }
   }
   try {
-    const lock = JSON.parse(fsSync.readFileSync(path.join(resolvedDir, 'package-lock.json'), 'utf-8')) as unknown;
+    // R2-P3-S12-M3: never JSON.parse an unbounded lockfile on the
+    // event-loop thread; past the cap the content hash/mtime above
+    // still fingerprints it.
+    const lockPath = path.join(resolvedDir, 'package-lock.json');
+    if (fsSync.statSync(lockPath).size > 4 * 1024 * 1024) throw new Error('lockfile too large to parse');
+    if (deadlineMs !== undefined && Date.now() > deadlineMs) return null;
+    const lock = JSON.parse(fsSync.readFileSync(lockPath, 'utf-8')) as unknown;
     const versions: string[] = [];
     if (typeof lock === 'object' && lock !== null && !Array.isArray(lock)) {
       const packages = (lock as Record<string, unknown>).packages;
@@ -1528,7 +1900,10 @@ function fingerprintProjectFiles(
         return false;
       }
     };
+    let inventoried = 0;
     for (const entry of entries) {
+      // R2-P3-S12-M3: deadline inside the inventory loop.
+      if (deadlineMs !== undefined && ++inventoried % 64 === 0 && Date.now() > deadlineMs) return null;
       if (entry.name.startsWith('.')) continue;
       if (!isDirEntry(entry, path.join(nmDir, entry.name))) continue;
       if (entry.name.startsWith('@')) {
@@ -1550,8 +1925,30 @@ function fingerprintProjectFiles(
   } catch {
     parts.push('node_modules:missing');
   }
+  // R2-P3-S12-L2: fingerprint the include/files/types spec itself —
+  // outside-include inputs are contained (M2), but a spec change must
+  // still invalidate. Merged config content is hashed via the
+  // extraTsConfigFiles the caller passes in relFiles.
+  try {
+    const merged = readMergedTsConfigJson(resolvedDir);
+    parts.push(
+      `tsconfig-spec:${createHash('sha256')
+        .update(JSON.stringify({
+          baseUrl: merged.compilerOptions.baseUrl ?? null,
+          paths: merged.compilerOptions.paths ?? null,
+          types: merged.compilerOptions.types ?? null,
+          typeRoots: merged.compilerOptions.typeRoots ?? null,
+          extra: merged.extraTsConfigFiles,
+        }))
+        .digest('hex')
+        .slice(0, 16)}`,
+    );
+  } catch {
+    parts.push('tsconfig-spec:missing');
+  }
   let tsconfigPath = path.join(resolvedDir, 'tsconfig.json');
   for (let depth = 0; depth < 5; depth++) {
+    if (deadlineMs !== undefined && Date.now() > deadlineMs) return null;
     let extendsTarget: string | undefined;
     try {
       const parsed = JSON.parse(fsSync.readFileSync(tsconfigPath, 'utf-8')) as unknown;
@@ -1619,20 +2016,21 @@ export async function hasTypeScriptCodeFiles(
   // timeout, instead of silently skipping verification as "plain JS".
   const maxEntries = opts?.maxEntries ?? 20_000;
   const deadlineMs = opts?.deadlineMs ?? Date.now() + PROJECT_CHECK_TIMEOUT_MS;
+  const realRoot = await fs.realpath(resolvedDir).catch(() => resolvedDir);
   let visited = 0;
   let boundHit = false;
-  const visitedDirs = new Set<string>();
-  const walk = async (dir: string): Promise<boolean> => {
-    // Symlink cycle guard (R2-P2-S12-L1/L8): follow symlinked dirs
-    // only inside the project, once per real path.
+  // R2-P3-S12-M5: cycle guard is the ANCESTOR chain, not a global
+  // once-per-real-dir set — an alias prefix to an already-walked dir
+  // must still be walked under its own prefix.
+  const walk = async (dir: string, ancestors: ReadonlySet<string>): Promise<boolean> => {
     let realDir: string;
     try {
       realDir = await fs.realpath(dir);
     } catch {
       return false;
     }
-    if (visitedDirs.has(realDir)) return false;
-    visitedDirs.add(realDir);
+    if (ancestors.has(realDir)) return false;
+    const nextAncestors = new Set(ancestors).add(realDir);
     const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
     for (const entry of entries) {
       if (++visited > maxEntries || (visited % 256 === 0 && Date.now() > deadlineMs)) {
@@ -1648,14 +2046,14 @@ export async function hasTypeScriptCodeFiles(
         if (!st) continue;
         isDir = st.isDirectory();
         isFile = st.isFile();
-        if (isDir) {
-          const real = await fs.realpath(abs).catch(() => null);
-          if (!real || !isPathInside(resolvedDir, real)) continue;
-        }
+        const real = await fs.realpath(abs).catch(() => null);
+        // R2-P3-S12-M2: symlinked FILES escaping the project count
+        // for nothing here either.
+        if (!real || !isPathInside(realRoot, real)) continue;
       }
       if (isDir) {
         if (IGNORED_DIRS.has(entry.name)) continue;
-        if (await walk(abs)) return true;
+        if (await walk(abs, nextAncestors)) return true;
         if (boundHit) return false;
       } else if (isFile) {
         const rel = toPosix(path.relative(resolvedDir, abs));
@@ -1666,7 +2064,7 @@ export async function hasTypeScriptCodeFiles(
     }
     return false;
   };
-  const found = await walk(resolvedDir);
+  const found = await walk(resolvedDir, new Set());
   return found || boundHit;
 }
 
@@ -1691,7 +2089,15 @@ export async function checkProjectImportsAndTypes(
   // run; each caller still gets its own copy of the result.
   const key = `${path.resolve(projectDir)}\n${String(opts?.timeoutMs ?? PROJECT_CHECK_TIMEOUT_MS)}`;
   const existing = projectCheckInFlight.get(key);
-  if (existing) return cloneProjectCheckResult(await existing);
+  if (existing) {
+    // R2-P3-S12-L2: a joiner arriving after files changed mid-check
+    // must not receive the pre-change verdict. Wait for the shared
+    // run, then re-enter: unchanged files hit the fingerprint cache,
+    // changed files re-check.
+    await existing.catch(() => undefined);
+    if (projectCheckInFlight.get(key) === existing) projectCheckInFlight.delete(key);
+    return checkProjectImportsAndTypes(projectDir, opts);
+  }
   const run = checkProjectImportsAndTypesInner(projectDir, opts);
   projectCheckInFlight.set(key, run);
   try {
@@ -1707,6 +2113,7 @@ async function checkProjectImportsAndTypesInner(
 ): Promise<ProjectCheckResult> {
   const timeoutMs = opts?.timeoutMs ?? PROJECT_CHECK_TIMEOUT_MS;
   const generationAtStart = projectCheckGenerations.get(path.resolve(projectDir)) ?? 0;
+  const clearGenerationAtStart = projectCheckClearGeneration;
   const deadlineMs = Date.now() + timeoutMs;
   // Auditor fix (round 2 pass 1): a deadline hit AFTER issues were
   // collected (import validation / earlier type-check chunks) must
@@ -1741,15 +2148,15 @@ async function checkProjectImportsAndTypesInner(
   // with a timeout verdict instead of walking forever.
   let walkTimedOut = false;
   let walkVisited = 0;
-  const visitedRealDirs = new Set<string>();
-  const walk = async (dir: string, prefix: string): Promise<void> => {
+  const walkRealRoot = await fs.realpath(resolvedDir).catch(() => resolvedDir);
+  // R2-P3-S12-M5: ancestor-chain cycle guard (not global once-per-
+  // real-dir) so alias prefixes mirror the file list; the entry bound
+  // keeps alias blow-up inside the deadline verdict.
+  const walk = async (dir: string, prefix: string, ancestors: ReadonlySet<string>): Promise<void> => {
     if (walkTimedOut) return;
-    // R2-P2-S12-L1: symlinked dirs/files were invisible to the walk.
-    // Follow them inside the project only, once per real dir (cycle
-    // guard); a link escaping the project is not followed.
     const realDir = await fs.realpath(dir).catch(() => null);
-    if (realDir === null || visitedRealDirs.has(realDir)) return;
-    visitedRealDirs.add(realDir);
+    if (realDir === null || ancestors.has(realDir)) return;
+    const nextAncestors = new Set(ancestors).add(realDir);
     const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
     for (const entry of entries) {
       if (++walkVisited % 256 === 0 && Date.now() > deadlineMs) {
@@ -1765,22 +2172,23 @@ async function checkProjectImportsAndTypesInner(
         if (!st) continue;
         isDir = st.isDirectory();
         isFile = st.isFile();
-        if (isDir) {
-          const real = await fs.realpath(abs).catch(() => null);
-          if (!real || !isPathInside(resolvedDir, real)) continue;
-        }
+        // R2-P3-S12-M2: symlinked files escaping the project were
+        // listed/read/rooted under their inside path, leaking outside
+        // diagnostics. Containment applies to files too.
+        const real = await fs.realpath(abs).catch(() => null);
+        if (!real || !isPathInside(walkRealRoot, real)) continue;
       }
       if (isDir && IGNORED_DIRS.has(entry.name)) continue;
       const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
       if (isDir) {
-        await walk(abs, rel);
+        await walk(abs, rel, nextAncestors);
       } else if (isFile) {
         allRelFiles.push(rel);
       }
     }
   };
 
-  await walk(resolvedDir, '');
+  await walk(resolvedDir, '', new Set());
   if (walkTimedOut) {
     // R2-P2-S12-M3: filesChecked reports what was actually checked —
     // a walk timeout checked nothing yet.
@@ -1866,18 +2274,37 @@ async function checkProjectImportsAndTypesInner(
   let hasPkgJson = false;
   let declaredDeps = new Set<string>();
   let pkgParseError: string | undefined;
+  const subpackageErrors: Array<{ file: string; message: string }> = [];
   if (allRelSet.has('package.json')) {
     const pkgRaw = await fs.readFile(path.join(resolvedDir, 'package.json'), 'utf-8').catch(() => '');
     const pkgInfo = readDeclaredPackages(pkgRaw);
     hasPkgJson = pkgInfo.hasPkgJson;
     declaredDeps = pkgInfo.declared;
     pkgParseError = pkgInfo.parseError;
+    // R2-P3-S12-L4: self-referencing the package's own name is valid.
+    if (pkgInfo.ownName) declaredDeps.add(pkgInfo.ownName);
+  }
+  // R2-P3-S12-L4: monorepo subpackage manifests declare deps too —
+  // workspace-declared packages reported UNLISTED_DEP before.
+  for (const rel of allRelFiles) {
+    if (rel === 'package.json' || !rel.endsWith('/package.json')) continue;
+    if (Date.now() > deadlineMs) return timedOutResult(0);
+    const raw = await fs.readFile(path.join(resolvedDir, rel), 'utf-8').catch(() => '');
+    if (!raw) continue;
+    const info = readDeclaredPackages(raw);
+    for (const dep of info.declared) declaredDeps.add(dep);
+    if (info.ownName) declaredDeps.add(info.ownName);
+    if (info.parseError !== undefined) {
+      subpackageErrors.push({ file: rel, message: info.parseError.replace(/^package\.json/, rel) });
+    }
+    if (info.hasPkgJson) hasPkgJson = true;
   }
 
   const exportMap = new Map<string, ExportSummary>();
   const importMap = new Map<string, ImportEntry[]>();
 
   let parsedCount = 0;
+  const oversizedFiles: string[] = [];
   for (const rel of codeRelFiles) {
     // D-slice: the file-read phase is awaited, so the deadline can
     // fire between reads instead of only after the whole check.
@@ -1885,9 +2312,30 @@ async function checkProjectImportsAndTypesInner(
     if (Date.now() > deadlineMs) return timedOutResult(parsedCount);
     parsedCount++;
     const code = await fs.readFile(path.join(resolvedDir, rel), 'utf-8').catch(() => '');
+    // R2-P3-S12-M3: one pathological file's synchronous AST parse is
+    // un-preemptible — past the cap, name it instead of stalling.
+    if (code.length > 8 * 1024 * 1024) {
+      oversizedFiles.push(rel);
+      exportMap.set(rel, { hasDefault: true, hasStarExport: true, named: new Set() });
+      importMap.set(rel, []);
+      continue;
+    }
     const parsed = parseExportsAndImports(rel, code);
     exportMap.set(rel, parsed.exports);
     importMap.set(rel, parsed.imports);
+  }
+  // R2-P3-S12-M4: ambient declaration files + their `declare module`
+  // names (rooted in the type program below; the names also suppress
+  // unlisted/missing-module noise for shimmed packages).
+  const declarationRelFiles = allRelFiles.filter((f) => isDeclarationFile(f));
+  const ambientModuleNames = new Set<string>();
+  for (const rel of declarationRelFiles) {
+    if (Date.now() > deadlineMs) return timedOutResult(parsedCount);
+    const code = await fs.readFile(path.join(resolvedDir, rel), 'utf-8').catch(() => '');
+    if (code.length > 1024 * 1024) continue;
+    for (const m of code.matchAll(/declare\s+module\s+['"]([^'"]+)['"]/g)) {
+      ambientModuleNames.add(m[1]);
+    }
   }
 
   // R2-P2-S12-L4: one collector for import loop + type chunks.
@@ -1905,6 +2353,18 @@ async function checkProjectImportsAndTypesInner(
       file: 'package.json',
       code: 'PACKAGE_JSON_ERROR',
       message: pkgParseError,
+      category: 'type-error',
+    });
+  }
+
+  for (const err of subpackageErrors) {
+    pushIssue({ file: err.file, code: 'PACKAGE_JSON_ERROR', message: err.message, category: 'type-error' });
+  }
+  for (const rel of oversizedFiles) {
+    pushIssue({
+      file: rel,
+      code: 'FILE_TOO_LARGE',
+      message: `${rel} is too large to parse within the check budget — split it into smaller modules`,
       category: 'type-error',
     });
   }
@@ -1946,11 +2406,71 @@ async function checkProjectImportsAndTypesInner(
     }
   };
 
+  const pkgJsonCache = new Map<string, unknown>();
+  const tsCodeRelFilesEarly = codeRelFiles.filter((f) => /\.(?:ts|tsx|mts|cts)$/i.test(f));
+  const nonTsTotal = codeRelFiles.length - tsCodeRelFilesEarly.length;
+  let importCheckedNonTs = 0;
   for (const rel of codeRelFiles) {
+    // R2-P3-S12-M3: the import loop had no deadline test at all.
+    if (Date.now() > deadlineMs) {
+      return timedOutResult(importCheckedNonTs, issues, [...unlistedDeps], collector.total);
+    }
     const entries = importMap.get(rel) ?? [];
     for (const imp of entries) {
       const spec = imp.specifier;
-      if (!spec || spec.startsWith('http://') || spec.startsWith('https://') || spec.startsWith('data:')) {
+      if (
+        !spec ||
+        spec.startsWith('//') ||
+        spec.startsWith('#') ||
+        spec.startsWith('~icons/') ||
+        // R2-P3-S12-L4: scheme specifiers (virtual:, cloudflare:,
+        // bun:, data:, https:) are bundler/runtime-provided. A
+        // single-letter scheme is a drive path, not a scheme.
+        (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(spec) && !/^[a-zA-Z]:[\\/]/.test(spec)) ||
+        ambientModuleNames.has(spec)
+      ) {
+        continue;
+      }
+      if (imp.isTemplatePrefix) {
+        // R2-P3-S12-L4: template dynamic import — validate what the
+        // static prefix proves: a relative prefix must have files
+        // under it; a bare prefix's package must be declared.
+        if (spec.startsWith('./') || spec.startsWith('../')) {
+          const fromDir = path.posix.dirname(rel);
+          const joined = path.posix.normalize(fromDir === '.' ? spec : path.posix.join(fromDir, spec));
+          const dirPrefix = joined.endsWith('/') ? joined : `${joined}`;
+          const anyUnder =
+            resolveCandidateInSet(joined.replace(/\/$/, ''), allRelSet) !== null ||
+            allRelFiles.some((f) => f.startsWith(dirPrefix));
+          if (!anyUnder && !joined.startsWith('..')) {
+            pushIssue({
+              file: rel,
+              line: imp.line,
+              code: 'MISSING_IMPORT',
+              message: `Cannot find local module '${spec}...' imported by ${rel}`,
+              category: 'missing-import',
+            });
+          }
+        } else if (!spec.startsWith('/')) {
+          const pkgRoot = extractPackageRoot(spec.replace(/\/$/, ''));
+          if (
+            pkgRoot &&
+            !pkgRoot.startsWith('node:') &&
+            !NODE_BUILTINS.has(pkgRoot) &&
+            !SANDPACK_IMPLICIT_PACKAGES.has(pkgRoot) &&
+            hasPkgJson &&
+            !declaredDeps.has(pkgRoot)
+          ) {
+            unlistedDeps.add(pkgRoot);
+            pushIssue({
+              file: rel,
+              line: imp.line,
+              code: 'UNLISTED_DEP',
+              message: `Package '${pkgRoot}' is imported in ${rel} but missing from package.json dependencies`,
+              category: 'unlisted-dependency',
+            });
+          }
+        }
         continue;
       }
 
@@ -2017,7 +2537,7 @@ async function checkProjectImportsAndTypesInner(
           const pkgDir = path.join(resolvedDir, 'node_modules', ...pkgRoot.split('/'));
           if (fsSync.existsSync(pkgDir)) {
             const subpath = spec.slice(pkgRoot.length + 1).split('?')[0].split('#')[0];
-            if (subpath && !bareSubpathResolvesOnDisk(pkgDir, subpath)) {
+            if (subpath && !bareSubpathResolvesOnDisk(pkgDir, subpath, pkgJsonCache)) {
               pushIssue({
                 file: rel,
                 line: imp.line,
@@ -2045,11 +2565,18 @@ async function checkProjectImportsAndTypesInner(
         }
       }
     }
+    if (!/\.(?:ts|tsx|mts|cts)$/i.test(rel)) importCheckedNonTs++;
   }
 
   let typeCheckRan = false;
   let typeCheckError: string | undefined;
   let filesCheckedCount = codeRelFiles.length;
+  // R2-P3-S12-M3: hoisted so the crash path reports the same
+  // actually-checked count as timeout/early-stop (non-TS import-
+  // checked + TS files in completed chunks), not every code file.
+  let chunksDone = 0;
+  let tsChunkTotal = 0;
+  let nonTsChunkCount = codeRelFiles.length;
   try {
     // D-slice: the budget gates the synchronous ts.createProgram
     // phase — a program already running cannot be pre-empted on this
@@ -2060,9 +2587,10 @@ async function checkProjectImportsAndTypesInner(
     // the deadline first, and pushIssue dedupes diagnostics for files
     // shared across chunks (transitively imported files appear in more
     // than one program).
-    const tsCodeRelFiles = codeRelFiles.filter((f) => /\.(?:ts|tsx|mts|cts)$/i.test(f));
-    const nonTsCount = codeRelFiles.length - tsCodeRelFiles.length;
-    let chunksDone = 0;
+    const tsCodeRelFiles = tsCodeRelFilesEarly;
+    const nonTsCount = nonTsTotal;
+    tsChunkTotal = tsCodeRelFiles.length;
+    nonTsChunkCount = nonTsCount;
     for (let start = 0; start < tsCodeRelFiles.length; start += MAX_CHECKED_FILES) {
       // R2-P2-S12-L4: once the stored-issue cap is full, more chunks
       // only burn the budget producing discarded issues — stop and
@@ -2085,6 +2613,8 @@ async function checkProjectImportsAndTypesInner(
       const chunkAbs = tsCodeRelFiles.slice(start, start + MAX_CHECKED_FILES).map((rel) => path.join(resolvedDir, rel));
       runInProcessTypeCheck(resolvedDir, chunkAbs, declaredDeps, allRelSet, tsPaths, collector, {
         suppressAllBare2307: pkgParseError !== undefined,
+        declarationFilesAbs: declarationRelFiles.map((rel) => path.join(resolvedDir, rel)),
+        ambientModuleNames,
       });
       chunksDone++;
       typeCheckRan = true;
@@ -2095,6 +2625,8 @@ async function checkProjectImportsAndTypesInner(
     // never ran. Surface it: the result is not ok and callers must not
     // claim TypeScript was verified (see typeCheckError / typeCheckRan).
     typeCheckError = err instanceof Error ? err.message : String(err);
+    filesCheckedCount =
+      nonTsChunkCount + Math.min(chunksDone * MAX_CHECKED_FILES, tsChunkTotal);
   }
 
   const result: ProjectCheckResult = {
@@ -2108,8 +2640,14 @@ async function checkProjectImportsAndTypesInner(
     ...(typeCheckError !== undefined ? { typeCheckError } : {}),
   };
   // R2-P2-S12-L7: store a copy, and only if no invalidation landed
-  // while this run was in flight.
-  if ((projectCheckGenerations.get(resolvedDir) ?? 0) === generationAtStart) {
+  // while this run was in flight. R2-P3-S12-L2: crash verdicts are
+  // never cached (like timeouts/config errors) — a transient crash
+  // must not replay until a file changes.
+  if (
+    typeCheckError === undefined &&
+    projectCheckClearGeneration === clearGenerationAtStart &&
+    (projectCheckGenerations.get(resolvedDir) ?? 0) === generationAtStart
+  ) {
     setProjectCheckCache(resolvedDir, { fingerprint, result: cloneProjectCheckResult(result) });
   }
   return result;

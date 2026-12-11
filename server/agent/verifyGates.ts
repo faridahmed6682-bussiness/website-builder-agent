@@ -41,7 +41,15 @@ export const AISLOP_REPAIR_THRESHOLD = 60;
 const GATE_TIMEOUT_MS = 30_000;
 const GATE_MAX_BUFFER_BYTES = 4 * 1024 * 1024;
 
+const MAX_KNIP_SUMMARY_ITEMS = 200;
+const MAX_GATE_STRING_CHARS = 500;
+function capGateString(value: string): string {
+  return value.length > MAX_GATE_STRING_CHARS ? value.slice(0, MAX_GATE_STRING_CHARS) : value;
+}
+
 export interface KnipIssueSummary {
+  /** R2-P3-S12-L3: true total before summary arrays were capped. */
+  totalIssueCount?: number;
   unusedFiles: string[];
   unusedExports: Array<{ file: string; symbol: string; line?: number }>;
   unusedTypes: Array<{ file: string; symbol: string; line?: number }>;
@@ -146,7 +154,7 @@ function parseSymbolItems(arr: unknown): Array<{ name: string; line?: number }> 
   const items: Array<{ name: string; line?: number }> = [];
   for (const entry of arr) {
     if (typeof entry === 'string' && entry.trim()) {
-      items.push({ name: entry.trim() });
+      items.push({ name: capGateString(entry.trim()) });
       continue;
     }
     const rec = asObj(entry);
@@ -154,7 +162,7 @@ function parseSymbolItems(arr: unknown): Array<{ name: string; line?: number }> 
     const name = getStr(rec, 'name').trim();
     if (!name) continue;
     const line = getNum(rec, 'line');
-    items.push(line !== undefined ? { name, line } : { name });
+    items.push(line !== undefined ? { name: capGateString(name), line } : { name: capGateString(name) });
   }
   return items;
 }
@@ -214,6 +222,30 @@ export function parseKnipJsonOutput(raw: string): KnipIssueSummary {
       }
     }
   }
+  // R2-P3-S12-L3: summary arrays were returned whole (bounded only by
+  // the 4 MiB stdout buffer) and strings length-unbounded. Cap both;
+  // totalIssueCount keeps the true count for issueCount/advisory.
+  summary.totalIssueCount =
+    summary.unusedFiles.length +
+    summary.unusedExports.length +
+    summary.unusedTypes.length +
+    summary.unusedDependencies.length +
+    summary.unusedDevDependencies.length +
+    summary.unlistedDependencies.length +
+    summary.unresolvedImports.length;
+  summary.unusedFiles = summary.unusedFiles.slice(0, MAX_KNIP_SUMMARY_ITEMS).map(capGateString);
+  summary.unusedExports = summary.unusedExports
+    .slice(0, MAX_KNIP_SUMMARY_ITEMS)
+    .map((e) => ({ ...e, file: capGateString(e.file), symbol: capGateString(e.symbol) }));
+  summary.unusedTypes = summary.unusedTypes
+    .slice(0, MAX_KNIP_SUMMARY_ITEMS)
+    .map((e) => ({ ...e, file: capGateString(e.file), symbol: capGateString(e.symbol) }));
+  summary.unusedDependencies = summary.unusedDependencies.slice(0, MAX_KNIP_SUMMARY_ITEMS).map(capGateString);
+  summary.unusedDevDependencies = summary.unusedDevDependencies.slice(0, MAX_KNIP_SUMMARY_ITEMS).map(capGateString);
+  summary.unlistedDependencies = summary.unlistedDependencies.slice(0, MAX_KNIP_SUMMARY_ITEMS).map(capGateString);
+  summary.unresolvedImports = summary.unresolvedImports
+    .slice(0, MAX_KNIP_SUMMARY_ITEMS)
+    .map((e) => ({ ...e, file: capGateString(e.file), symbol: capGateString(e.symbol) }));
   return summary;
 }
 
@@ -255,7 +287,7 @@ export function parseAislopJsonOutput(raw: string): ParsedAislopReport | null {
     typeof rawScore === 'number' && Number.isFinite(rawScore)
       ? Math.min(100, Math.max(0, rawScore))
       : null;
-  const label = getStr(parsed, 'label') || (score === null ? 'not scored' : 'unknown');
+  const label = capGateString(getStr(parsed, 'label')) || (score === null ? 'not scored' : 'unknown');
   const scoreable =
     typeof parsed.scoreable === 'boolean'
       ? parsed.scoreable
@@ -275,11 +307,11 @@ export function parseAislopJsonOutput(raw: string): ParsedAislopReport | null {
       // the 4 MB buffer).
       if (diagnostics.length >= 100) break;
       diagnostics.push({
-        filePath: getStr(rec, 'filePath') || '',
-        engine: getStr(rec, 'engine') || '',
-        rule,
-        severity,
-        message,
+        filePath: capGateString(getStr(rec, 'filePath') || ''),
+        engine: capGateString(getStr(rec, 'engine') || ''),
+        rule: capGateString(rule),
+        severity: capGateString(severity),
+        message: capGateString(message),
         ...(line !== undefined && line > 0 ? { line } : {}),
       });
     }
@@ -316,19 +348,19 @@ export async function hasScoreableJsTsFilesDetailed(
   const maxEntries = opts?.maxEntries ?? SCOREABLE_WALK_MAX_ENTRIES;
   const maxDepth = opts?.maxDepth ?? SCOREABLE_WALK_MAX_DEPTH;
   const root = path.resolve(targetDir);
+  const realRoot = await fs.realpath(root).catch(() => root);
   let visited = 0;
   let boundHit = false;
-  const visitedRealDirs = new Set<string>();
-  const walk = async (dir: string, depth: number): Promise<boolean> => {
+  // R2-P3-S12-M5: ancestor-chain cycle guard, not global once-per-
+  // real-dir (alias prefixes must be walked under their own name).
+  const walk = async (dir: string, depth: number, ancestors: ReadonlySet<string>): Promise<boolean> => {
     if (depth > maxDepth || visited >= maxEntries) {
       boundHit = true;
       return false;
     }
-    // R2-P2-S12-L8: follow symlinked dirs inside the root, once per
-    // real path (cycle guard); symlinked files count by extension.
     const realDir = await fs.realpath(dir).catch(() => null);
-    if (realDir === null || visitedRealDirs.has(realDir)) return false;
-    visitedRealDirs.add(realDir);
+    if (realDir === null || ancestors.has(realDir)) return false;
+    const nextAncestors = new Set(ancestors).add(realDir);
     let entries: import('node:fs').Dirent[];
     try {
       entries = await fs.readdir(dir, { withFileTypes: true });
@@ -350,14 +382,12 @@ export async function hasScoreableJsTsFilesDetailed(
         if (!st) continue;
         isDir = st.isDirectory();
         isFile = st.isFile();
-        if (isDir) {
-          const real = await fs.realpath(child).catch(() => null);
-          const rel = real ? path.relative(root, real) : '..';
-          if (!real || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) continue;
-        }
+        const real = await fs.realpath(child).catch(() => null);
+        const rel = real ? path.relative(realRoot, real) : '..';
+        if (!real || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) continue;
       }
       if (isDir) {
-        if (await walk(child, depth + 1)) return true;
+        if (await walk(child, depth + 1, nextAncestors)) return true;
         if (boundHit) return false;
       } else if (isFile) {
         const ext = e.name.includes('.') ? (e.name.split('.').pop() || '').toLowerCase() : '';
@@ -366,7 +396,7 @@ export async function hasScoreableJsTsFilesDetailed(
     }
     return false;
   };
-  const scoreable = await walk(root, 0);
+  const scoreable = await walk(root, 0, new Set());
   return { scoreable, boundHit: boundHit && !scoreable };
 }
 
