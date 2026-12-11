@@ -31,6 +31,8 @@ import {
   summarizeRepoWorkVerify,
   loadRepoWorkCheckpoint,
   repoWorkRequestMatchesCheckpoint,
+  isResumableRepoWorkPublishFailure,
+  isValidGitBranchName,
   hasRepoWorkPullUrl,
   runRepoWorkFlow,
   loadRepoWorkPublish,
@@ -44,6 +46,7 @@ import {
 // Allow-list read for the repo-work gate — the SAME read path the MCP
 // call-time gate uses (resolveGitHubAllowedRepos: per-user doc + env).
 import { resolveGitHubAllowedRepos, GITHUB_MCP_DEF, resolveGitHubMcpToken } from "../mcp/servers/github.ts";
+import { markImportedRepoInUse } from "./importUseRegistry.ts";
 import { isMcpServerEnabledForUser } from "../mcp/config.ts";
 import { googleUidForPairing } from "./googleSignIn.ts";
 import { createVersion } from "./versions.ts";
@@ -9463,8 +9466,15 @@ export function parseRepoWorkImportSessionId(message: string | null | undefined)
 /** M2: read the clone's checked-out (default) branch out of the
  * github_import success message ("Default branch: develop."). */
 export function parseRepoWorkImportDefaultBranch(message: string | null | undefined): string | null {
-  const match = /Default branch: ([A-Za-z0-9_./-]+)\./.exec(message ?? '');
-  return match ? match[1] : null;
+  // L4 (pass3 S09): the import message quotes the branch
+  // (Default branch: "release+hotfix".) so legal git ref characters
+  // like '+'/'@' survive unambiguously; the legacy unquoted form is
+  // still read. Either way the name must be a valid git branch name.
+  const text = message ?? '';
+  const quoted = /Default branch: "([^"]+)"/.exec(text);
+  if (quoted) return isValidGitBranchName(quoted[1]) ? quoted[1] : null;
+  const match = /Default branch: ([A-Za-z0-9_./+@-]+)\./.exec(text);
+  return match && isValidGitBranchName(match[1]) ? match[1] : null;
 }
 
 function repoWorkPhaseLabel(phase: RepoWorkPhase): string {
@@ -9483,10 +9493,56 @@ function repoWorkPhaseLabel(phase: RepoWorkPhase): string {
 /** Snapshot of a directory's files (relative path → size + mtime), so
  * the code-change step can report exactly which files the coder
  * touched. node_modules / .git are never part of a change. */
+export interface RepoWorkSnapshotEntry {
+  size: number;
+  mtimeMs: number;
+  linkTarget?: string;
+  /** L1 (pass3 S09): hash of what a symlink points AT (target file
+   * bytes, or a bounded listing of a symlinked directory) — editing
+   * through the link changes neither link size/mtime nor the target
+   * string, so without this the edit was invisible. */
+  contentHash?: string;
+}
+
 export async function snapshotRepoWorkFiles(
   dir: string,
-): Promise<Map<string, { size: number; mtimeMs: number; linkTarget?: string }>> {
-  const out = new Map<string, { size: number; mtimeMs: number; linkTarget?: string }>();
+): Promise<Map<string, RepoWorkSnapshotEntry>> {
+  const out = new Map<string, RepoWorkSnapshotEntry>();
+  const hashSymlinkTarget = async (abs: string): Promise<string> => {
+    const hash = crypto.createHash('sha256');
+    try {
+      const st = await fs.stat(abs); // follows the link
+      if (st.isFile()) {
+        if (st.size <= 1024 * 1024) hash.update(await fs.readFile(abs));
+        else hash.update(`file:${String(st.size)}:${String(st.mtimeMs)}`);
+      } else if (st.isDirectory()) {
+        // Bounded recursive listing (names+sizes+mtimes); never
+        // follows nested symlinks, so cycles cannot loop it.
+        let visited = 0;
+        const rec = async (d: string, rel: string): Promise<void> => {
+          const entries = await fs.readdir(d, { withFileTypes: true }).catch(() => []);
+          for (const e of entries) {
+            visited += 1;
+            if (visited > 500) return;
+            if (e.name === 'node_modules' || e.name === '.git') continue;
+            const childRel = rel ? `${rel}/${e.name}` : e.name;
+            const childAbs = path.join(d, e.name);
+            if (e.isDirectory()) await rec(childAbs, childRel);
+            else {
+              const cst = await fs.lstat(childAbs).catch(() => null);
+              hash.update(`${childRel}:${String(cst?.size ?? 0)}:${String(cst?.mtimeMs ?? 0)}\n`);
+            }
+          }
+        };
+        await rec(abs, '');
+      } else {
+        hash.update(`other:${String(st.size)}:${String(st.mtimeMs)}`);
+      }
+    } catch {
+      hash.update('dangling');
+    }
+    return hash.digest('hex');
+  };
   const walk = async (d: string, rel: string): Promise<void> => {
     const entries = await fs.readdir(d, { withFileTypes: true }).catch(() => null);
     if (!entries) return;
@@ -9501,7 +9557,12 @@ export async function snapshotRepoWorkFiles(
         // a repo symlink were invisible. Record link + target.
         const st = await fs.lstat(childAbs).catch(() => null);
         const target = await fs.readlink(childAbs).catch(() => '');
-        if (st) out.set(childRel, { size: st.size, mtimeMs: st.mtimeMs, linkTarget: target });
+        if (st) {
+          out.set(childRel, {
+            size: st.size, mtimeMs: st.mtimeMs, linkTarget: target,
+            contentHash: await hashSymlinkTarget(childAbs),
+          });
+        }
       } else if (entry.isFile()) {
         const st = await fs.stat(childAbs).catch(() => null);
         if (st) out.set(childRel, { size: st.size, mtimeMs: st.mtimeMs });
@@ -9514,14 +9575,15 @@ export async function snapshotRepoWorkFiles(
 
 /** Files added, modified, or deleted between two snapshots. */
 export function diffRepoWorkSnapshots(
-  before: Map<string, { size: number; mtimeMs: number; linkTarget?: string }>,
-  after: Map<string, { size: number; mtimeMs: number; linkTarget?: string }>,
+  before: Map<string, RepoWorkSnapshotEntry>,
+  after: Map<string, RepoWorkSnapshotEntry>,
 ): string[] {
   const changed: string[] = [];
   for (const [rel, meta] of after) {
     const prev = before.get(rel);
     if (!prev || prev.size !== meta.size || prev.mtimeMs !== meta.mtimeMs
-      || prev.linkTarget !== meta.linkTarget) changed.push(rel);
+      || prev.linkTarget !== meta.linkTarget
+      || prev.contentHash !== meta.contentHash) changed.push(rel);
   }
   for (const rel of before.keys()) {
     if (!after.has(rel)) changed.push(rel);
@@ -9549,6 +9611,7 @@ function buildRepoWorkCoderPrompt(ctx: RepoWorkFlowContext): string {
     "- Implement the task (fix the issue) with minimal, focused changes, following the repo's existing style and build machinery (its own package.json scripts, configs, and tests).",
     "- Run the repo's own build and tests to verify your change; fix failures before finishing.",
     '- Do NOT push, commit, or open a pull request — the outer turn publishes the change.',
+    '- Publish limit: a single changed file over about 48 KB cannot be published through repo-work — if the task touches such a file, split the change into smaller files instead of editing the large file in place. Executable scripts and symlinks also cannot be published (their mode/link would be lost) — do not modify those.',
     '- Do NOT deploy, preview, or open a browser — this is a code change, not a website build.',
     '- When done, reply with a short summary of the files you changed and the build/test result.',
   );
@@ -9651,16 +9714,38 @@ function buildRepoWorkStepDeps(params: RepoWorkStepDepsParams): RepoWorkFlowDeps
       // session as its project — same intent gate, same agent loop,
       // same tools, same key rotation as a normal turn.
       const { runChatTurnAsText } = await import('./chatTurnRunner.ts');
-      const sub = await runChatTurnAsText(
-        {
-          messages: [{ role: 'user', parts: [{ text: buildRepoWorkCoderPrompt(ctx) }] }],
-          sessionId: ctx.importSessionId,
-          pairingId: ctx.pairingId,
-          googleSub: ctx.googleSub,
-          mode: 'coding',
-          multiAgent: true,
-        },
-      );
+      // M5: the clone is in use for the whole coder phase — prune
+      // must never evict it, however long the phase runs.
+      const releaseImportUse = markImportedRepoInUse(ctx.importSessionId);
+      // M3 (pass3 S09): propagate Stop into the coder sub-turn. It
+      // runs under the import session id, so an outer-session Stop
+      // never reached it and it kept spending keys to completion.
+      // Poll the outer cancellation and cancel the sub-turn's own
+      // session the moment it lands.
+      let cancelPoll: ReturnType<typeof setInterval> | undefined;
+      if (isCancelled) {
+        const importSessionId = ctx.importSessionId;
+        cancelPoll = setInterval(() => {
+          if (isCancelled()) cancelTurn(importSessionId);
+        }, 500);
+        cancelPoll.unref?.();
+      }
+      let sub;
+      try {
+        sub = await runChatTurnAsText(
+          {
+            messages: [{ role: 'user', parts: [{ text: buildRepoWorkCoderPrompt(ctx) }] }],
+            sessionId: ctx.importSessionId,
+            pairingId: ctx.pairingId,
+            googleSub: ctx.googleSub,
+            mode: 'coding',
+            multiAgent: true,
+          },
+        );
+      } finally {
+        if (cancelPoll) clearInterval(cancelPoll);
+        releaseImportUse();
+      }
       if (sub.error) throw new Error(`Repo-work code change failed: ${sub.error}`);
       const after = await snapshotRepoWorkFiles(ctx.importDir);
       const changed = diffRepoWorkSnapshots(before, after);
@@ -9690,7 +9775,17 @@ function buildRepoWorkStepDeps(params: RepoWorkStepDepsParams): RepoWorkFlowDeps
       // M7: mark the clone recently used for the import prune.
       const now = new Date();
       await fs.utimes(ctx.importDir, now, now).catch(() => {});
-      return { filesChanged: changed.sort() };
+      const filesChanged = changed.sort();
+      // M1 (pass3 S09): publish preflight RIGHT AFTER the code step —
+      // a single changed file over the ~48 KB publish budget (or an
+      // executable/symlink/deleted/binary entry) is refused here,
+      // before the verify cycle, instead of at the last step after
+      // clone + coder + verify all ran. Collect is stat-bounded
+      // (M4), so this read is cheap and safe.
+      if (filesChanged.length > 0) {
+        await collectRepoWorkPublishFiles(ctx.importDir, filesChanged);
+      }
+      return { filesChanged };
     },
 
     async verify(ctx) {
@@ -9761,6 +9856,8 @@ function buildRepoWorkStepDeps(params: RepoWorkStepDepsParams): RepoWorkFlowDeps
         // M5: publish under the exact uid the gates checked.
         googleSub,
         onPublishAttempted: () => { ctx.publishAttemptedAt = Date.now(); },
+        // M3: Stop during publish stops further chunks/PR creation.
+        ...(isCancelled ? { isCancelled } : {}),
       });
       return {
         prNumber: result.prNumber,
@@ -9794,6 +9891,10 @@ function repoWorkSummaryText(state: RepoWorkState): string {
     // does NOT open the PR. Do not promise a re-run recovery here.
     return `⚠️ Repo-work stopped after the push: ${state.repo} branch ${state.branch} is pushed, but the pull request was not opened (the turn was interrupted after the push). Re-running the same request will not open the PR — open it manually on GitHub from branch ${state.branch} (base: ${state.baseBranch}).`;
   }
+  if (state.phase === 'tested' && state.error) {
+    // H1: publish failed/cancelled after verify — resumable, not dead.
+    return `⚠️ Repo-work publish did not finish for ${state.repo} (branch ${state.branch}): ${scrubKeyMaterial(state.error).slice(0, 500)} The change is saved — re-send the same request (or send "continue") to retry publishing on the same branch.`;
+  }
   return `⚠️ Repo-work failed at phase '${state.phase}' for ${state.repo}: ${scrubKeyMaterial(state.error || 'unknown error').slice(0, 500)}`;
 }
 
@@ -9821,6 +9922,13 @@ export async function handleOrchestratedChat(
   } = req;
 
   const effectiveSessionId = sessionId || 'default';
+  // M5 (pass3 S09): a turn whose session IS an imported clone marks
+  // it in use for the turn's lifetime, so import prune can never
+  // count-evict the clone mid-work (plain github_import turns have
+  // no repo-work checkpoint to protect them). Released in finishTurn.
+  const releaseImportUse = effectiveSessionId.startsWith('import_')
+    ? markImportedRepoInUse(effectiveSessionId)
+    : null;
   const turnOwnerKey = (req.resumeFromRestart && req.resumeCheckpoint?.ownerKey)
     ? req.resumeCheckpoint.ownerKey
     : ownerKeyForPairing(req.pairingId ?? null);
@@ -9936,6 +10044,10 @@ export async function handleOrchestratedChat(
     // registered while this turn was finishing.
     clearTurnCancellationForFinishedTurn(sessionId, turnId, req.jobId);
     await finalizeActiveTurn(activeTurn, outcome);
+    // R2-P3-S09-M5: release the import-clone in-use mark. (The old
+    // unconditional cancel-flag clears that stood here are subsumed
+    // by the conditional clearTurnCancellationForFinishedTurn above.)
+    releaseImportUse?.();
   };
 
   // A fresh turn starts un-cancelled — a previous turn's stop must never
@@ -10103,16 +10215,22 @@ export async function handleOrchestratedChat(
   const existingRepoWork = (repoWorkIsTrigger || req.resumeFromRestart || REPO_WORK_CONTINUE_RE.test(initialLastMessage))
     ? await loadRepoWorkCheckpoint(effectiveSessionId, req.pairingId ?? null)
     : null;
-  const repoWorkResume = !repoWorkParsed && !!existingRepoWork
-    && existingRepoWork.phase !== 'done' && existingRepoWork.phase !== 'failed'
+  // H1 (pass3 S09): a 'failed' checkpoint WITH the publish marker is
+  // a resumable publish failure, not a terminal run — excluding it
+  // here made the identical re-request start fresh, overwrite the
+  // marker, and wedge the branch forever.
+  const existingResumable = !!existingRepoWork
+    && existingRepoWork.phase !== 'done'
+    && (existingRepoWork.phase !== 'failed'
+      || isResumableRepoWorkPublishFailure(existingRepoWork));
+  const repoWorkResume = !repoWorkParsed && existingResumable
     && (req.resumeFromRestart || REPO_WORK_CONTINUE_RE.test(initialLastMessage));
   // H3: same repo is NOT enough to resume — the new request must
   // match the checkpointed run (same issue / same task / continue),
   // otherwise the new task was silently discarded and the old change
   // published as its answer.
-  const repoWorkSameRepo = !!repoWorkParsed && !!existingRepoWork
-    && existingRepoWork.phase !== 'done' && existingRepoWork.phase !== 'failed'
-    && repoWorkRequestMatchesCheckpoint(repoWorkParsed, existingRepoWork);
+  const repoWorkSameRepo = !!repoWorkParsed && existingResumable
+    && repoWorkRequestMatchesCheckpoint(repoWorkParsed, existingRepoWork as RepoWorkState);
   const repoWorkPullUrl = !explicitRepoWork && hasRepoWorkPullUrl(initialLastMessage)
     && REPO_WORK_TRIGGER_RE.test(initialLastMessage);
   if (repoWorkIsTrigger || repoWorkResume || repoWorkPullUrl) {
@@ -10184,7 +10302,7 @@ export async function handleOrchestratedChat(
         }
       }
       if (existingRepoWork
-        && existingRepoWork.phase !== 'done' && existingRepoWork.phase !== 'failed'
+        && existingResumable
         && !resumeState) {
         // H3: abandoning covers a different repo AND a different task
         // on the same repo — always named, never silent.
@@ -10201,7 +10319,8 @@ export async function handleOrchestratedChat(
         publishModule,
         // M4: Stop must stop the flow — checked before every phase
         // and immediately before publish.
-        isCancelled: () => isTurnCancelledFor({ sessionId: effectiveSessionId, jobId: req.jobId }),
+        // M3: include turnId — a turn-id-only cancel was invisible.
+        isCancelled: () => isTurnCancelledFor({ sessionId: effectiveSessionId, jobId: req.jobId, turnId }),
       });
       const finalState = await runRepoWorkFlow(
         {

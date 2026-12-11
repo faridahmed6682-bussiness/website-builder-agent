@@ -686,7 +686,7 @@ try {
     fs.writeFileSync(path.join(tmpRoot, 'git-with-node-modules'), '', 'utf-8');
     const res = await doImport();
     assert.strictEqual(res.success, true, `expected success, got ${JSON.stringify(res)}`);
-    assert.ok(String(res.message || '').includes('Default branch: develop.'), `message must name default branch, got: ${String(res.message || '')}`);
+    assert.ok(String(res.message || '').includes('Default branch: "develop".'), `message must name default branch, got: ${String(res.message || '')}`);
     const m = /projects\/(import_[A-Za-z0-9_.-]+)\//.exec(String(res.message || ''));
     assert.ok(m, 'import id in message');
     assert.ok(!fs.existsSync(path.join(tmpRoot, 'projects', m[1], 'node_modules')), 'node_modules must be deleted');

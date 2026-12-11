@@ -197,16 +197,18 @@ export function isValidRepoWorkButtonRequest(
 ): boolean {
   const parts = (repo || '').trim().split('/');
   if (parts.length !== 2) return false;
-  // R2-P2-S27-L5: GitHub's owner rule — alphanumeric or single hyphens,
-  // never leading/trailing/consecutive, at most 39 chars. Repo names
-  // are at most 100 chars, never '.'/'..'-only, and never start with
-  // '.' or '-' ('.github' is the one real leading-dot repo). Without
-  // this the UI previewed a branch and allow-listed junk like
-  // 'owner/..' that only failed later server-side.
+  // L6 (pass3 S09): ONE repo-name rule — mirror the server's
+  // parseOwnerRepo / validateExplicitRepoWorkRequest exactly: owner
+  // 1-39 chars, alphanumerics/single hyphens, never
+  // leading/trailing/consecutive; repo 1-100 chars of [A-Za-z0-9._-],
+  // not '.'/'..', and no '..' anywhere inside ('owner/..foo' used to
+  // pass here, get allow-listed, then die at import), and never a
+  // leading '.'/'-' ('.github' excepted) — all validators agree.
   if (!/^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/.test(parts[0])) return false;
   if (parts[1].length > 100) return false;
   if (!/^[A-Za-z0-9_.-]+$/.test(parts[1])) return false;
-  if (/^\.+$/.test(parts[1])) return false;
+  if (parts[1] === '.' || parts[1] === '..') return false;
+  if (parts[1].includes('..')) return false;
   if ((parts[1].startsWith('.') || parts[1].startsWith('-')) && parts[1] !== '.github') return false;
   // File-path guard (audit fix, FreeAI): "types/ecommerce.ts" is a
   // file reference, not a repo — without this the button showed a

@@ -819,6 +819,31 @@ function isGitHubRateLimitError(err: unknown): boolean {
     || h['retry-after'] !== undefined;
 }
 
+/**
+ * L5 (pass3 S09): classify a GitHub connection-check failure. Only a
+ * 401 proves the token dead/revoked. A 403 without rate-limit headers
+ * is cannot-tell — SSO enforcement, abuse detection and secondary
+ * rate limiting all answer 403 — and must not be reported as
+ * "rejected — may have been revoked".
+ */
+export function classifyGitHubConnectionError(
+  status: unknown,
+  headers: Record<string, unknown> = {},
+): 'rejected' | 'rate-limited' | 'cannot-tell' | 'unreachable' {
+  if (status === 429) return 'rate-limited';
+  if (status === 403
+    && (String(headers['x-ratelimit-remaining'] ?? '') === '0'
+      || headers['retry-after'] !== undefined)) return 'rate-limited';
+  if (status === 401) return 'rejected';
+  if (status === 403) return 'cannot-tell';
+  return 'unreachable';
+}
+
+function connectionErrorClass(err: unknown): ReturnType<typeof classifyGitHubConnectionError> {
+  const e = err as { status?: unknown; response?: { headers?: Record<string, unknown> } };
+  return classifyGitHubConnectionError(e?.status, e?.response?.headers ?? {});
+}
+
 export async function getGitHubTokenWithError(pairingId?: string | null): Promise<{ token: { token: string; source: GitHubTokenSource } | null; error: string | null }> {
   // C1b: the shared resolution gate (see githubTokenAccess). A
   // null/malformed/revoked pairing resolves nothing — the legacy
@@ -935,12 +960,15 @@ export async function getGitHubConnection(pairingId?: string | null): Promise<
       if (userRes.data.login) liveLogin = userRes.data.login;
       if (userRes.data.avatar_url) liveAvatar = userRes.data.avatar_url;
     } catch (err) {
-      const status = (err as { status?: unknown })?.status;
-      if (isGitHubRateLimitError(err)) {
+      const cls = connectionErrorClass(err);
+      if (cls === 'rate-limited') {
         return { connected: false, error: 'GitHub rate-limited the connection check — the stored token is not proven dead. Wait a few minutes and try again.' };
       }
-      if (status === 401 || status === 403) {
+      if (cls === 'rejected') {
         return { connected: false, error: 'The stored GitHub token was rejected by GitHub — it may have been revoked. Reconnect GitHub.' };
+      }
+      if (cls === 'cannot-tell') {
+        return { connected: false, error: 'GitHub returned HTTP 403 for the stored token check — this is usually SSO enforcement, abuse detection, or throttling, and the token is not proven dead. Wait a few minutes, check SSO authorization, and try again.' };
       }
       return { connected: false, error: 'GitHub could not be reached to verify the stored GitHub token — try again.' };
     }
@@ -981,12 +1009,15 @@ export async function getGitHubConnection(pairingId?: string | null): Promise<
       // so a GitHub outage reported the same as no token. Tell the two
       // apart: a rejected token is a credential problem, anything else
       // is GitHub being unreachable.
-      const status = (err as { status?: unknown })?.status;
-      if (isGitHubRateLimitError(err)) {
+      const cls = connectionErrorClass(err);
+      if (cls === 'rate-limited') {
         return { connected: false, error: 'GitHub rate-limited the connection check — the GITHUB_TOKEN env token is not proven dead. Wait a few minutes and try again.' };
       }
-      if (status === 401 || status === 403) {
+      if (cls === 'rejected') {
         return { connected: false, error: 'The GITHUB_TOKEN env token was rejected by GitHub — check it is still valid.' };
+      }
+      if (cls === 'cannot-tell') {
+        return { connected: false, error: 'GitHub returned HTTP 403 for the GITHUB_TOKEN env token check — this is usually SSO enforcement, abuse detection, or throttling, and the token is not proven dead. Wait a few minutes and try again.' };
       }
       return { connected: false, error: 'GitHub could not be reached to verify the GITHUB_TOKEN env token — try again.' };
     }

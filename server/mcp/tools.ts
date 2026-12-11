@@ -146,6 +146,21 @@ function pruneExpiredRateLimitEntries(nowMs: number): void {
 
 /** True when this call is within budget (and the attempt is
  * recorded). False when the caller is over budget. */
+/**
+ * M2 (pass3 S09): how many calls remain in the current window for
+ * (pairing bucket, server) — the same sliding window
+ * checkMcpCallRateLimit enforces. Server-side multi-call flows
+ * (repo-work publish chunks) preflight against this so they refuse
+ * cleanly instead of failing mid-sequence with partial writes.
+ * Read-only: records no attempt.
+ */
+export function mcpCallBudgetRemaining(pairingId: string, serverId: string, nowMs = Date.now()): number {
+  pruneExpiredRateLimitEntries(nowMs);
+  const cutoff = nowMs - MCP_CALL_RATE_WINDOW_MS;
+  const kept = (callTimestamps.get(rateLimitKey(pairingId, serverId)) ?? []).filter((t) => t > cutoff);
+  return Math.max(0, MCP_CALL_RATE_LIMIT - kept.length);
+}
+
 export function checkMcpCallRateLimit(pairingId: string, serverId: string, nowMs = Date.now()): boolean {
   // L5: prune expired entries first — a key whose window expired
   // since its last call is gone before this key's window is judged,
