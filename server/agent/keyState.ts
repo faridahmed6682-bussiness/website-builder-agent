@@ -566,14 +566,20 @@ async function doLoadEntries(): Promise<void> {
     // A20 (M88): load the shared provider day-counters from the same
     // file; stale (non-current-day) buckets read as 0 and are dropped.
     const nextCounts = new Map<string, { day: string; count: number }>();
+    // R2-P2-S05-L7: stale-day counter rows read as 0 but were retained
+    // forever (one row per owner/provider/day, rewritten on every
+    // save). Drop non-current-day rows on load and persist the prune.
+    let staleCountsDropped = false;
     if (parsedProviderDayCounts) {
+      const today = pacificDayString();
       for (const [k, v] of Object.entries(parsedProviderDayCounts)) {
         if (!isRecord(v) || typeof v.day !== 'string' || typeof v.count !== 'number') continue;
+        if (v.day !== today) { staleCountsDropped = true; continue; }
         nextCounts.set(k, { day: v.day, count: v.count });
       }
     }
     providerDayCounts = nextCounts;
-    if (scrubbedOnLoad) {
+    if (scrubbedOnLoad || staleCountsDropped) {
       // Slice-05 M1: write DIRECTLY, never via saveEntries() here.
       // saveEntries() chains on saveQueue, and this load can run
       // INSIDE a saveQueue task (reserveDailyUse / refundDailyUse run
@@ -706,21 +712,23 @@ export async function isKeyUsable(provider: string, apiKey: string, ownerUid?: s
 export async function recordKeySuccess(
   provider: string,
   apiKey: string,
-  opts: { alreadyReserved?: boolean } = {},
+  opts: { alreadyReserved?: boolean; count?: number } = {},
   ownerUid?: string | null,
 ): Promise<KeyStateView> {
   await loadEntries();
   const now = Date.now();
   const entry = getOrCreate(provider, apiKey, ownerUid);
   rollDayBucket(entry, now);
-  entry.totalRequests++;
+  // R2-P2-S05-M2: a multi-round attempt delivers `count` requests.
+  const count = Math.max(1, Math.floor(opts.count ?? 1));
+  entry.totalRequests += count;
   // A20 (L103): a use reserved by reserveDailyUse before the send is
   // already in the budget counter — do not count it twice. A20 (M88):
   // a fresh success bumps the SHARED provider counter for Groq /
   // OpenRouter (org/account-wide budgets).
   if (!opts.alreadyReserved) {
-    entry.usesToday++;
-    bumpProviderDayCount(provider, now, ownerUid);
+    entry.usesToday += count;
+    for (let i = 0; i < count; i++) bumpProviderDayCount(provider, now, ownerUid);
   }
   entry.lastSuccessAt = now;
   entry.lastUsedAt = now;
@@ -733,6 +741,19 @@ export async function recordKeySuccess(
   if (entry.status !== 'disabled') entry.status = 'live';
   await saveEntries();
   return toView(entry, now);
+}
+
+/** R2-P2-S05-M2: count delivered requests whose daily uses were
+ * already reserved (and kept) but whose attempt ultimately failed —
+ * totalRequests only; usesToday/shared counters already hold the
+ * kept reservations, and no success state (cooldown clear) is touched. */
+export async function recordDeliveredUses(provider: string, apiKey: string, count: number, ownerUid?: string | null): Promise<void> {
+  if (count <= 0) return;
+  await loadEntries();
+  const entry = getOrCreate(provider, apiKey, ownerUid);
+  entry.totalRequests += Math.floor(count);
+  entry.lastUsedAt = Date.now();
+  await saveEntries();
 }
 
 export interface RecordKeyFailureOptions {
@@ -1040,6 +1061,14 @@ export async function pruneKeyStates(nowMs = Date.now()): Promise<number> {
     const lastActivity = Math.max(entry.lastUsedAt, entry.lastSuccessAt, entry.firstSeenAt);
     if (lastActivity < cutoff) {
       entries.delete(key);
+      dropped++;
+    }
+  }
+  // R2-P2-S05-L7: prune stale shared-counter rows too (see load).
+  const today = pacificDayString(nowMs);
+  for (const [key, row] of [...providerDayCounts]) {
+    if (row.day !== today) {
+      providerDayCounts.delete(key);
       dropped++;
     }
   }

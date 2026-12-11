@@ -104,8 +104,8 @@ await check('concurrent reserves at the boundary cannot both pass', async () => 
 });
 await check('recordKeySuccess wrapper in apiOrchestrator forwards alreadyReserved (source)', async () => {
   const src = await readRepo('server/agent/apiOrchestrator.ts');
-  assert.ok(src.includes('await recordKeySuccess(key.id, key.provider, key.apiKey, { alreadyReserved: true })'), 'both main-loop success sites must pass alreadyReserved');
-  assert.ok(src.includes("await recordKeySuccess('studio_primary_key', 'gemini', process.env.GEMINI_API_KEY, { alreadyReserved: true, skipSticky: true })"), 'the studio fallback must record with alreadyReserved too');
+  assert.ok(src.includes('await recordKeySuccess(key.id, key.provider, key.apiKey, { alreadyReserved: true, count: deliveredUses }, key.googleSub ?? null)'), 'both main-loop success sites must pass alreadyReserved (R2-P2-S05-M2: with the delivered-round count)');
+  assert.ok(src.includes("await recordKeySuccess('studio_primary_key', 'gemini', process.env.GEMINI_API_KEY, { alreadyReserved: true, skipSticky: true, count: fbDeliveredUses }, null)"), 'the studio fallback must record with alreadyReserved too');
   assert.ok(src.includes('persistReserveDailyUse(key.provider, key.apiKey)'), 'the main loop must reserve before sending');
   assert.ok(src.includes('persistRefundDailyUse('), 'failed attempts must refund');
 });
@@ -186,7 +186,7 @@ await check('SEC-L8: catalog refresh passes the requester owner key (source)', a
   // so an owner whose keys live only in the store/Firestore pool gets
   // live discovery from on-demand refresh (fix-29 step 15).
   assert.ok(mc.includes('export async function refreshCatalog(ownerKey?: string, googleSub?: string | null)'), 'refreshCatalog must take the owner key and the requester googleSub');
-  assert.ok(mc.includes("readProviderKeysFromStores('gemini', ownerKey, { googleSub })"), 'refresh must read the requester keys, not the unfiltered pool');
+  assert.ok(mc.includes("listProviderKeys('gemini', ownerKey, { googleSub })"), 'refresh must read the requester keys, not the unfiltered pool');
   const refreshStart = mc.indexOf('export async function refreshCatalog(');
   assert.ok(refreshStart >= 0, 'refreshCatalog must exist');
   const refreshBody = mc.slice(refreshStart, refreshStart + 7000);

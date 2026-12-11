@@ -20,8 +20,8 @@
 // summary refresh may run (guarded inside recordChatTurn).
 import type { Request, Response } from 'express';
 import { resolvePairingId } from '../auth.ts';
-import { listProviderKeys, parseRetryAfter } from './modelChain.ts';
-import { isKeyUsable, recordKeyFailure, recordKeySuccess, disableKey, INVALID_KEY_MESSAGE, leaseKey, releaseKey } from './keyState.ts';
+import { listProviderKeyDescriptors, parseRetryAfter, type ProviderKeyDescriptor } from './modelChain.ts';
+import { isKeyUsable, recordKeyFailure, recordKeySuccess, disableKey, INVALID_KEY_MESSAGE, leaseKey, releaseKey, reserveDailyUse, refundDailyUse, setProjectId, setKeyGroup } from './keyState.ts';
 import { recordChatTurn } from './perChatMemory.ts';
 import { bindVoiceConversationId } from './voiceLive.ts';
 import { ownerKeyForPairing } from './sessionOwnership.ts';
@@ -246,13 +246,18 @@ export async function speakText(text: string, opts: SpeakOptions = {}): Promise<
   const fetchImpl = opts.fetchImpl ?? fetch;
 
   const ownerUid = opts.googleSub ?? undefined;
-  let allKeys: string[];
+  // R2-P2-S05-M4: descriptors carry each key's OWN accounting
+  // namespace — env/shared keys are no longer attributed to the
+  // caller. The test-seam key list keeps the caller's namespace.
+  let allKeys: ProviderKeyDescriptor[];
   try {
-    allKeys = opts.keys ?? (
-      opts.googleSub
-        ? await listProviderKeys('gemini', opts.ownerKey, { googleSub: opts.googleSub })
-        : await listProviderKeys('gemini', opts.ownerKey)
-    );
+    allKeys = opts.keys
+      ? opts.keys.map((value) => ({ value, ownerUid, source: 'pool' as const }))
+      : (
+        opts.googleSub
+          ? await listProviderKeyDescriptors('gemini', opts.ownerKey, { googleSub: opts.googleSub })
+          : await listProviderKeyDescriptors('gemini', opts.ownerKey)
+      );
   } catch (err: unknown) {
     if (isGoogleIdentityReadError(err)) {
       throw new TtsUpstreamError(500, 'Could not verify sign-in — please try again.');
@@ -271,9 +276,9 @@ export async function speakText(text: string, opts: SpeakOptions = {}): Promise<
   // Skip keys keyState already parked (disabled / cooling down) — a
   // parked key is never tried, so a rate-limited key cannot burn the
   // request's time budget.
-  const keys: string[] = [];
-  for (const key of allKeys) {
-    if (await isKeyUsable('gemini', key, ownerUid)) keys.push(key);
+  const keys: ProviderKeyDescriptor[] = [];
+  for (const desc of allKeys) {
+    if (await isKeyUsable('gemini', desc.value, desc.ownerUid)) keys.push(desc);
   }
   if (!keys.length) {
     throw new TtsUpstreamError(
@@ -290,20 +295,44 @@ export async function speakText(text: string, opts: SpeakOptions = {}): Promise<
   // Audit A20 M75: one holder per call; each attempt leases its key and
   // releases it right after, so TTS never shares a key with a live call.
   const holder = `tts-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-  const keyStore = opts.keyStore ?? (ownerUid ? createScopedTtsKeyStore(ownerUid) : defaultTtsKeyStore);
   outer: for (const model of TTS_MODELS) {
-    for (const key of keys) {
+    for (const desc of keys) {
+      const key = desc.value;
+      const keyOwner = desc.ownerUid;
       // Audit A20 M76: never start a new attempt past the deadline.
       if (Date.now() >= deadline) break outer;
       // Audit A20 M75: a key leased by another holder (e.g. a live call)
-      // is skipped, not shared.
-      const leased = await keyStore.lease(key, holder).catch(() => false);
+      // is skipped, not shared. M4: the lease is in the key's own
+      // namespace (an injected store keeps its own scoping).
+      const leased = opts.keyStore
+        ? await opts.keyStore.lease(key, holder).catch(() => false)
+        : await leaseKey('gemini', key, holder, TTS_LEASE_TTL_MS, keyOwner).catch(() => false);
       if (!leased) continue;
+      // R2-P2-S05-M4: reserve-then-send, like the chat path — the
+      // daily-budget gate is checked atomically before the send, a
+      // failed send refunds, a success counts exactly once. Project/
+      // group labels land first so the reserve sees the project unit.
+      if (desc.projectId) await setProjectId('gemini', key, desc.projectId, keyOwner).catch(() => undefined);
+      if (desc.group) await setKeyGroup('gemini', key, desc.group, keyOwner).catch(() => undefined);
+      const reserved = await reserveDailyUse('gemini', key, keyOwner).catch(() => false);
+      if (!reserved) {
+        lastError = new TtsUpstreamError(429, 'Gemini daily budget reached — resets midnight Pacific.');
+        if (opts.keyStore) await opts.keyStore.release(key, holder).catch(() => undefined);
+        else await releaseKey('gemini', key, holder, keyOwner).catch(() => undefined);
+        continue;
+      }
+      let refunded = false;
+      const refundOnce = async (): Promise<void> => {
+        if (refunded) return;
+        refunded = true;
+        await refundDailyUse('gemini', key, keyOwner).catch(() => undefined);
+      };
       try {
         const result = await generateTtsAudio(model, key, spoken, voice, fetchImpl, deadlineSignal);
-        await recordKeySuccess('gemini', key, {}, ownerUid).catch(() => undefined);
+        await recordKeySuccess('gemini', key, { alreadyReserved: true }, keyOwner).catch(() => undefined);
         return result;
       } catch (err: unknown) {
+        await refundOnce();
         if (!(err instanceof TtsUpstreamError)) {
           lastError = new TtsUpstreamError(502, 'Gemini TTS failed.');
           continue;
@@ -322,17 +351,18 @@ export async function speakText(text: string, opts: SpeakOptions = {}): Promise<
             status: err.status,
             retryAfter: err.retryAfter,
             message: err.message,
-          }, ownerUid).catch(() => undefined);
+          }, keyOwner).catch(() => undefined);
           // R2-F05: a 401 means the key itself is invalid — the chat
           // path permanently disables such keys (router Phase 4A), so
           // TTS must too instead of a 24 h park that retries a dead key.
           if (err.status === 401) {
-            await disableKey('gemini', key, INVALID_KEY_MESSAGE, ownerUid).catch(() => undefined);
+            await disableKey('gemini', key, INVALID_KEY_MESSAGE, keyOwner).catch(() => undefined);
           }
         }
         // Other 4xx: bad request, not a bad key — move on unrecorded.
       } finally {
-        await keyStore.release(key, holder).catch(() => undefined);
+        if (opts.keyStore) await opts.keyStore.release(key, holder).catch(() => undefined);
+        else await releaseKey('gemini', key, holder, keyOwner).catch(() => undefined);
       }
     }
   }

@@ -41,6 +41,12 @@ export const SECRET_BASENAMES: ReadonlySet<string> = new Set([
   '.netrc',
   'id_rsa',
   'id_ed25519',
+  'id_ecdsa',
+  'id_dsa',
+  'id_ecdsa_sk',
+  'id_ed25519_sk',
+  'credentials.json',
+  '.git-credentials',
   '.oauth-config.json',
   'firebase-enc-key',
   'github-enc-key',
@@ -83,13 +89,19 @@ const SECRET_BASENAME_PREFIXES = [
 
 /** True when `name` (a basename, or a path whose basename is used) is a secret store. */
 export function isSecretBasename(name: string): boolean {
-  const base = (name || '').replace(/\\/g, '/').split('/').pop() || '';
+  // R2-P2-S05-L8: match case-insensitively — `.ENV`, `CERT.PEM` and
+  // `Router-Keys.json` are the same secret stores on a case-insensitive
+  // filesystem (and a renamed copy anywhere else).
+  const base = ((name || '').replace(/\\/g, '/').split('/').pop() || '').toLowerCase();
   if (!base) return false;
   if (SECRET_BASENAMES.has(base)) return true;
   for (const prefix of SECRET_BASENAME_PREFIXES) {
     if (base.startsWith(prefix)) return true;
   }
-  if (base.endsWith('.pem') || base.endsWith('.key')) return true;
+  if (base.startsWith('service-account') && base.endsWith('.json')) return true;
+  if (base.includes('-firebase-adminsdk-') && base.endsWith('.json')) return true;
+  if (base.endsWith('.pem') || base.endsWith('.key') || base.endsWith('.p12')
+    || base.endsWith('.pfx') || base.endsWith('.keystore') || base.endsWith('.jks')) return true;
   return false;
 }
 
@@ -104,7 +116,7 @@ export const ARCHIVE_EXCLUDED_BASENAMES: ReadonlySet<string> = new Set([
 
 /** True when a file must never be zipped, snapshotted, cloned or downloaded. */
 export function isArchiveExcludedBasename(name: string): boolean {
-  const base = (name || '').replace(/\\/g, '/').split('/').pop() || '';
+  const base = ((name || '').replace(/\\/g, '/').split('/').pop() || '').toLowerCase();
   if (!base) return false;
   if (ARCHIVE_EXCLUDED_BASENAMES.has(base)) return true;
   return isSecretBasename(base);

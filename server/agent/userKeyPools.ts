@@ -264,7 +264,7 @@ function logInvalidPoolDoc(provider: UserKeyProvider, reason: 'invalid-shape' | 
  * fresh empty-keys doc over the real one. */
 function poolDocForWrite(data: unknown, uid: string, provider: UserKeyProvider): UserKeyPoolDoc | null {
   if (data === null || data === undefined) return null;
-  if (!isPoolDoc(data)) {
+  if (!isPoolDoc(data, provider)) {
     logInvalidPoolDoc(provider, 'invalid-shape');
     throw keyPoolDocInvalidError();
   }
@@ -408,8 +408,14 @@ export function deriveKeyPoolEncryptionKey(serverToken: string): Buffer | null {
 async function readExistingFileKey(): Promise<Buffer | null> {
   try {
     return parseKey(await fs.readFile(KEY_FILE, 'utf-8'));
-  } catch {
-    return null;
+  } catch (err) {
+    // R2-P2-S05-L6: only a MISSING file reads as "no key yet". Any
+    // other read error (permission, transient IO) propagates — the
+    // old catch-all treated a valid-but-unreadable key file as
+    // corrupt, renamed it away and generated a replacement, orphaning
+    // every pool key encrypted under it.
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return null;
+    throw err;
   }
 }
 
@@ -447,13 +453,45 @@ async function generateFileKey(): Promise<Buffer> {
   const rechecked = await readExistingFileKey();
   if (rechecked) return rechecked;
   await fs.mkdir(DATA_DIR, { recursive: true });
+  // R2-P2-S05-L6: the corrupt-file path raced across processes — B
+  // could rename away the VALID file A had just created. Re-read
+  // immediately before claiming the file, and verify what was
+  // actually claimed: a claimed file that parses is a winner's key,
+  // restored exclusively (link, never overwrite) and used.
+  const beforeClaim = await readExistingFileKey();
+  if (beforeClaim) return beforeClaim;
+  let present = true;
   try {
     await fs.access(KEY_FILE);
-    const backup = `${KEY_FILE}.corrupt-${String(Date.now())}`;
-    await fs.rename(KEY_FILE, backup).catch(() => undefined);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') present = false;
+    else throw err;
+  }
+  if (present) {
+    const backup = `${KEY_FILE}.corrupt-${String(Date.now())}-${String(process.pid)}`;
+    try {
+      await fs.rename(KEY_FILE, backup);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+      // Another process claimed it first — use whatever it leaves.
+      const raced = await readExistingFileKey();
+      if (raced) return raced;
+    }
+    const claimed = parseKey(await fs.readFile(backup, 'utf-8').catch(() => ''));
+    if (claimed) {
+      try {
+        await fs.link(backup, KEY_FILE);
+        await fs.unlink(backup).catch(() => undefined);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === 'EEXIST') {
+          const current = await readExistingFileKey();
+          if (current) return current;
+        }
+        throw err;
+      }
+      return claimed;
+    }
     console.error(`[user-key-pools] Key-pool encryption key file is corrupt — preserved as ${backup}; generating a new key. Keys encrypted with the old key can no longer be decrypted and must be re-added.`);
-  } catch {
-    // No key file at all — generate one below.
   }
   const generated = crypto.randomBytes(32);
   // R2-P1-S05-L3: exclusive create — the in-process shared promise
@@ -497,7 +535,9 @@ async function getDecryptionKeys(): Promise<Buffer[]> {
   const envKey = process.env.KEY_POOL_ENCRYPTION_KEY;
   if (envKey) push(parseKey(envKey));
   push(deriveKeyPoolEncryptionKey(process.env.SERVER_AUTH_TOKEN || ''));
-  push(await readExistingFileKey());
+  // L6: an unreadable file key yields no candidate here (decryption
+  // fails closed to null) — generation is the path that must refuse.
+  push(await readExistingFileKey().catch(() => null));
   return out;
 }
 
@@ -571,28 +611,46 @@ function normalizePoolLabel(value: unknown): string | undefined {
   return trimmed;
 }
 
+// R2-P2-S05-L5: bound every stored field the way the add path bounds
+// it — a corrupt/tampered doc must fail into KEY_POOL_DOC_INVALID
+// instead of cross-sending keys, unmasking a hint, or reading an
+// over-cap pool in full.
+const MAX_POOL_KEY_NAME_CHARS = 200;
+
 function isPoolKeyEntry(value: unknown): value is UserPoolKeyEntry {
   if (!value || typeof value !== 'object') return false;
   const v = value as Record<string, unknown>;
   const enc = v.encrypted as Record<string, unknown> | undefined;
+  const labelOk = (x: unknown): boolean =>
+    x === undefined || (typeof x === 'string' && normalizePoolLabel(x) === x);
   return (
-    typeof v.id === 'string' && !!v.id &&
-    typeof v.name === 'string' &&
+    typeof v.id === 'string' && !!v.id && v.id.length <= 128 &&
+    typeof v.name === 'string' && v.name.length <= MAX_POOL_KEY_NAME_CHARS &&
     !!enc && typeof enc === 'object' &&
-    typeof enc.iv === 'string' && typeof enc.tag === 'string' && typeof enc.data === 'string' &&
-    typeof v.hint === 'string' &&
-    typeof v.addedAtMs === 'number'
+    typeof enc.iv === 'string' && !!enc.iv && enc.iv.length <= 128 &&
+    typeof enc.tag === 'string' && !!enc.tag && enc.tag.length <= 128 &&
+    typeof enc.data === 'string' && !!enc.data && enc.data.length <= 8192 &&
+    typeof v.hint === 'string' && v.hint.length <= 4 &&
+    (v.disabled === undefined || typeof v.disabled === 'boolean') &&
+    labelOk(v.projectId) && labelOk(v.group) &&
+    typeof v.addedAtMs === 'number' && Number.isFinite(v.addedAtMs) && v.addedAtMs >= 0
   );
 }
 
-function isPoolDoc(value: unknown): value is UserKeyPoolDoc {
+function isPoolDoc(value: unknown, provider?: UserKeyProvider): value is UserKeyPoolDoc {
   if (!value || typeof value !== 'object') return false;
   const v = value as Record<string, unknown>;
+  if (!Array.isArray(v.keys) || v.keys.length > MAX_KEYS_PER_PROVIDER) return false;
+  if (!v.keys.every(isPoolKeyEntry)) return false;
+  const ids = new Set((v.keys as UserPoolKeyEntry[]).map((k) => k.id));
   return (
     typeof v.ownerUid === 'string' &&
-    (v.provider === 'gemini' || v.provider === 'groq' || v.provider === 'openrouter') &&
-    Array.isArray(v.keys) &&
-    v.keys.every(isPoolKeyEntry)
+    // Bound to the doc path being read: keys stored under the wrong
+    // provider doc must never be decrypted and sent to that provider.
+    (provider !== undefined
+      ? v.provider === provider
+      : (v.provider === 'gemini' || v.provider === 'groq' || v.provider === 'openrouter')) &&
+    ids.size === v.keys.length
   );
 }
 
@@ -638,7 +696,7 @@ export async function readPool(uid: string | null | undefined, provider: UserKey
       const snap = await getWithReadTimeout(poolDocRef(handle.db, handle.uid, provider).get());
       if (!snap.exists) return null;
       const data: unknown = snap.data();
-      if (!isPoolDoc(data)) {
+      if (!isPoolDoc(data, provider)) {
         // R2-P1-S05-M1: an invalid doc reads as "no keys" (unchanged)
         // but must not be silent — log distinctly so the corruption is
         // visible in Render logs instead of surfacing only as an empty
@@ -797,7 +855,7 @@ export async function addKeysToPool(
     }
     const entry: UserPoolKeyEntry = {
       id,
-      name: (raw.name || '').trim() || `${provider} key`,
+      name: ((raw.name || '').trim() || `${provider} key`).slice(0, MAX_POOL_KEY_NAME_CHARS),
       encrypted: encryptValue(encKey, value),
       hint: value.slice(0, 4),
       ...(projectId ? { projectId } : {}),

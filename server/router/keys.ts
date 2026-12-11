@@ -392,19 +392,21 @@ async function doLoadKeys(): Promise<void> {
   } catch { /* no dashboard keys yet */ }
   // Phase 5: a dashboard key's stored project label (and Gmail group)
   // is pushed into the unified store on load — only when present.
+  // R2-P2-S05-L2: in the key's OWN namespace (k.googleSub) — a claimed
+  // dashboard key's labels/overlay used to land in the shared entry.
   for (const k of next) {
     if (k.source === 'dashboard' && k.projectId) {
-      await setProjectId(k.provider, k.key, k.projectId).catch((e: unknown) => { console.error('[router-keys] Failed to persist project label:', e); });
+      await setProjectId(k.provider, k.key, k.projectId, k.googleSub ?? undefined).catch((e: unknown) => { console.error('[router-keys] Failed to persist project label:', e); });
     }
     if (k.source === 'dashboard' && k.group) {
-      await setKeyGroup(k.provider, k.key, k.group).catch((e: unknown) => { console.error('[router-keys] Failed to persist key group:', e); });
+      await setKeyGroup(k.provider, k.key, k.group, k.googleSub ?? undefined).catch((e: unknown) => { console.error('[router-keys] Failed to persist key group:', e); });
     }
   }
   // Phase 2: rehydrate each pool key's runtime state from the unified
   // persisted store — a key parked until midnight Pacific (or 24 h for an
   // invalid key) stays parked after a restart instead of coming back live.
   for (const k of next) {
-    const overlay = await persistedOverlay(k.provider, k.key, { cooldownUntil: 0, uses: 0, invalid: false });
+    const overlay = await persistedOverlay(k.provider, k.key, { cooldownUntil: 0, uses: 0, invalid: false }, k.googleSub ?? undefined);
     k.cooldownUntil = overlay.cooldownUntil;
     k.limitKind = overlay.limitKind;
     k.lastError = overlay.lastError;

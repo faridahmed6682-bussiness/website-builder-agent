@@ -679,6 +679,274 @@ try {
       else delete process.env.SERVER_AUTH_TOKEN;
     }
   });
+
+  // ------------------------------------------------- R2-P2 (pass 2)
+  console.log('R2-P2-S05 — pass-2 fixes:');
+  const { scrubKeyMaterial } = await import('../keyScrub.ts');
+  const { isSecretBasename, isArchiveExcludedBasename } = await import('../secretDenyList.ts');
+
+  await check('L4: scrubber covers xai-/csk- shapes and bare api_key echoes', () => {
+    const xai = `xai-${'X'.repeat(40)}`;
+    const csk = `csk-${'Y'.repeat(40)}`;
+    const generic = `customkey-${'Z'.repeat(24)}`;
+    const scrubbed = scrubKeyMaterial(`err ${xai} ${csk} api_key=${generic} x-goog-api-key: ${generic}`);
+    assert.ok(!scrubbed.includes(xai), 'xai- key must be scrubbed');
+    assert.ok(!scrubbed.includes(csk), 'csk- key must be scrubbed');
+    assert.ok(!scrubbed.includes(generic), 'bare api_key echo must be scrubbed');
+  });
+
+  await check('L8: deny-list is case-insensitive and covers standard private-key names', () => {
+    for (const name of ['.ENV', 'Router-Keys.json', 'KEY-STATE.JSON.corrupt-1', 'CERT.PEM',
+      'id_ecdsa', 'id_dsa', 'id_ed25519_sk', 'cert.p12', 'cert.PFX', 'app.keystore', 'app.jks',
+      'credentials.json', '.git-credentials', 'service-account-prod.json',
+      'proj-firebase-adminsdk-abc123.json']) {
+      assert.strictEqual(isSecretBasename(name), true, `${name} must be denied`);
+    }
+    assert.strictEqual(isArchiveExcludedBasename('FIREBASE.TS'), true);
+    assert.strictEqual(isSecretBasename('index.ts'), false);
+    assert.strictEqual(isSecretBasename('service-account-notes.txt'), false);
+  });
+
+  await check('L7: stale shared day-counter rows are pruned on load/prune', async () => {
+    const today = keyState.pacificDayString();
+    await fs.writeFile(path.join(TMP_DIR, 'data', 'key-state.json'), JSON.stringify({
+      version: 1,
+      entries: {},
+      providerDayCounts: {
+        'groq:2000-01-01': { day: '2000-01-01', count: 7 },
+        [`groq:${today}`]: { day: today, count: 3 },
+      },
+    }), 'utf-8');
+    keyState.resetKeyStateCacheForTests();
+    assert.strictEqual(await keyState.providerUsesToday('groq'), 3, 'current-day row survives');
+    const onDisk = JSON.parse(await fs.readFile(path.join(TMP_DIR, 'data', 'key-state.json'), 'utf-8')) as AnyRecord;
+    const counts = onDisk.providerDayCounts as AnyRecord;
+    assert.ok(!('groq:2000-01-01' in counts), 'stale row must be dropped from disk on load');
+    assert.ok(`groq:${today}` in counts, 'current row stays');
+  });
+
+  await check('L5: pool-doc validation binds provider and bounds entry fields', async () => {
+    const UID = 'firebase-uid-test-00000000000000000007';
+    const fakeDb = new R2FakeFirestore();
+    setUserKeyPoolsCloudHandleForTests({ db: fakeDb as never, uid: UID } as never);
+    try {
+      const seeded = await addKeysToPool(UID, 'groq', [{ key: `gsk_${'F'.repeat(48)}`, name: 'l5-a' }]);
+      assert.strictEqual(seeded.added.length, 1);
+      const docPath = `nexus_users/${UID}/keyPools/groq`;
+      const valid = JSON.parse(JSON.stringify(fakeDb.store.get(docPath))) as AnyRecord;
+      const variants: Array<[string, (doc: AnyRecord) => void]> = [
+        ['wrong provider', (doc) => { doc.provider = 'gemini'; }],
+        ['hint carries the key', (doc) => { (doc.keys as AnyRecord[])[0].hint = `gsk_${'F'.repeat(48)}`; }],
+        ['duplicate ids', (doc) => { (doc.keys as AnyRecord[]).push({ ...(doc.keys as AnyRecord[])[0] }); }],
+        ['over cap', (doc) => {
+          const entry = (doc.keys as AnyRecord[])[0];
+          doc.keys = Array.from({ length: 51 }, (_, i) => ({ ...entry, id: `key-${String(i).padStart(16, '0')}` }));
+        }],
+        ['non-boolean disabled', (doc) => { (doc.keys as AnyRecord[])[0].disabled = 'yes'; }],
+        ['unbounded name', (doc) => { (doc.keys as AnyRecord[])[0].name = 'n'.repeat(500); }],
+        ['bad label', (doc) => { (doc.keys as AnyRecord[])[0].projectId = 'bad label!'; }],
+      ];
+      for (const [label, mutate] of variants) {
+        const doc = JSON.parse(JSON.stringify(valid)) as AnyRecord;
+        mutate(doc);
+        fakeDb.store.set(docPath, doc);
+        assert.strictEqual(await readPool(UID, 'groq'), null, `${label}: read must refuse the doc`);
+        await assert.rejects(
+          addKeysToPool(UID, 'groq', [{ key: `gsk_${'G'.repeat(48)}`, name: 'l5-b' }]),
+          (err: unknown) => isKeyPoolDocInvalid(err),
+          `${label}: write must refuse with KEY_POOL_DOC_INVALID`,
+        );
+      }
+      fakeDb.store.set(docPath, valid);
+      assert.ok(await readPool(UID, 'groq'), 'the valid doc still reads');
+    } finally {
+      setUserKeyPoolsCloudHandleForTests(null);
+    }
+  });
+
+  await check('L6: an unreadable-but-valid key file is never renamed away as corrupt', async () => {
+    const savedEnvKey = process.env.KEY_POOL_ENCRYPTION_KEY;
+    const savedToken = process.env.SERVER_AUTH_TOKEN;
+    delete process.env.KEY_POOL_ENCRYPTION_KEY;
+    delete process.env.SERVER_AUTH_TOKEN;
+    const keyFile = path.join(TMP_DIR, 'data', 'key-pool-enc-key');
+    try {
+      const cipher = await encryptSecretString('l6-secret');
+      assert.strictEqual(await decryptSecretString(cipher), 'l6-secret');
+      await fs.chmod(keyFile, 0o000);
+      await assert.rejects(
+        encryptSecretString('l6-other'),
+        'generation must refuse (propagate the read error), not replace the file',
+      );
+      await fs.chmod(keyFile, 0o600);
+      assert.strictEqual(await decryptSecretString(cipher), 'l6-secret',
+        'the original key file must still be in place and decrypting');
+    } finally {
+      await fs.chmod(keyFile, 0o600).catch(() => undefined);
+      if (savedEnvKey !== undefined) process.env.KEY_POOL_ENCRYPTION_KEY = savedEnvKey;
+      if (savedToken !== undefined) process.env.SERVER_AUTH_TOKEN = savedToken;
+    }
+  });
+
+  await check('M1: oversize failover is capped — two keys x chain models burn at most 2 counted uses', async () => {
+    const fakeDb = new R2FakeFirestore();
+    setUserKeyPoolsCloudHandleForTests({ db: fakeDb as never, uid: L1_UID } as never);
+    try {
+      await addKeysToPool(L1_UID, 'groq', [
+        { key: `gsk_${'T'.repeat(48)}`, name: 'p2m1-a' },
+        { key: `gsk_${'U'.repeat(48)}`, name: 'p2m1-b' },
+      ]);
+      await seedConfiguredProviderModels();
+      let fetchCalls = 0;
+      const origFetch = globalThis.fetch;
+      globalThis.fetch = (async () => {
+        fetchCalls += 1;
+        return new Response('x'.repeat(1024 * 1024 + 64), {
+          status: 200, headers: { 'Content-Type': 'application/json' },
+        });
+      }) as typeof fetch;
+      try {
+        await assert.rejects(
+          routeChatCompletion({ model: GROQ_MODEL, messages: [{ role: 'user', content: 'hi' }], ownerKey: 'legacy', googleSub: L1_UID }),
+          (err: unknown) => err instanceof Error && /size cap/.test(err.message),
+        );
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+      assert.ok(fetchCalls >= 1 && fetchCalls <= 2,
+        `oversize attempts must be capped at 2, got ${String(fetchCalls)}`);
+    } finally {
+      setUserKeyPoolsCloudHandleForTests(null);
+    }
+  });
+
+  await check('L1: a non-serializable body refunds its reservation (no phantom use)', async () => {
+    const fakeDb = new R2FakeFirestore();
+    setUserKeyPoolsCloudHandleForTests({ db: fakeDb as never, uid: L1_UID } as never);
+    const KEY_C = `gsk_${'V'.repeat(48)}`;
+    try {
+      await addKeysToPool(L1_UID, 'groq', [{ key: KEY_C, name: 'p2l1-c' }]);
+      await seedConfiguredProviderModels();
+      const circular: Record<string, unknown> = { role: 'user', content: 'hi' };
+      circular.self = circular;
+      await assert.rejects(
+        routeChatCompletion({
+          model: GROQ_MODEL,
+          messages: [circular] as never,
+          ownerKey: 'legacy', googleSub: L1_UID,
+        }),
+        (err: unknown) => err instanceof Error && /not JSON-serializable/.test(err.message),
+      );
+      const st = await keyState.getKeyState('groq', KEY_C, L1_UID);
+      assert.strictEqual(st?.usesToday ?? 0, 0, 'no request was sent — no use may stay counted');
+    } finally {
+      setUserKeyPoolsCloudHandleForTests(null);
+    }
+  });
+
+  await check('M2+L3: per-round accounting counts delivered rounds; stats are owner-scoped', async () => {
+    const orchestrator = await import('../apiOrchestrator.ts');
+    const mkKey = (id: string, value: string, googleSub?: string) => ({
+      id, provider: 'groq' as const, name: id, apiKey: value, model: 'm',
+      isActive: true, rpmLimit: 15, ...(googleSub ? { googleSub } : {}),
+    });
+    // Failure after 2 delivered rounds of 3 paced: refund only 1.
+    const failKey = mkKey('p2m2-fail', `gsk_${'W'.repeat(48)}`);
+    assert.strictEqual(await keyState.reserveDailyUse('groq', failKey.apiKey), true);
+    orchestrator.beginKeyAttemptAccounting(failKey as never);
+    for (let round = 0; round < 3; round++) {
+      await orchestrator.paceAndTrackKeyRound(failKey as never, round);
+      if (round < 2) orchestrator.noteKeyRoundDelivered(failKey as never);
+    }
+    assert.strictEqual(await orchestrator.settleKeyAttemptAccounting(failKey as never, false), 2);
+    let st = await keyState.getKeyState('groq', failKey.apiKey);
+    assert.strictEqual(st?.usesToday, 2, 'delivered rounds stay counted, the failed round refunds');
+    assert.strictEqual(st?.totalRequests, 2);
+    // Success: 3 rounds count 3, not 1.
+    const okKey = mkKey('p2m2-ok', `gsk_${'X'.repeat(48)}`);
+    assert.strictEqual(await keyState.reserveDailyUse('groq', okKey.apiKey), true);
+    orchestrator.beginKeyAttemptAccounting(okKey as never);
+    for (let round = 0; round < 3; round++) {
+      await orchestrator.paceAndTrackKeyRound(okKey as never, round);
+      orchestrator.noteKeyRoundDelivered(okKey as never);
+    }
+    const delivered = await orchestrator.settleKeyAttemptAccounting(okKey as never, true);
+    assert.strictEqual(delivered, 3);
+    await orchestrator.recordKeySuccess(okKey.id, 'groq', okKey.apiKey, { alreadyReserved: true, count: delivered }, null);
+    st = await keyState.getKeyState('groq', okKey.apiKey);
+    assert.strictEqual(st?.usesToday, 3, 'a 3-round attempt counts 3 uses');
+    assert.strictEqual(st?.totalRequests, 3);
+    // L3: same key id/value under two owners — A's disable must not
+    // drop B's key in selectBestKey.
+    const sharedValue = `gsk_${'Y'.repeat(48)}`;
+    await keyState.disableKey('groq', sharedValue, 'invalid key (401)', 'uid-owner-a');
+    const keyA = mkKey('pool-groq-same', sharedValue, 'uid-owner-a');
+    const keyB = mkKey('pool-groq-same', sharedValue, 'uid-owner-b');
+    await orchestrator.rehydrateKeyStats([keyA as never, keyB as never]);
+    assert.strictEqual(orchestrator.selectBestKey([keyA as never], 'groq').key, null,
+      'owner A disabled key stays unselectable');
+    assert.strictEqual(orchestrator.selectBestKey([keyB as never], 'groq').key?.id, 'pool-groq-same',
+      'owner B copy of the same value stays selectable');
+  });
+
+  await check('M4: descriptors carry owner namespaces; TTS reserves/refunds in the key namespace', async () => {
+    const { listProviderKeyDescriptors } = await import('../modelChain.ts');
+    const UID = 'firebase-uid-test-00000000000000000008';
+    const fakeDb = new R2FakeFirestore();
+    setUserKeyPoolsCloudHandleForTests({ db: fakeDb as never, uid: UID } as never);
+    const savedGroqEnv = process.env.GROQ_API_KEYS;
+    const envKey = `gsk_${'Z'.repeat(48)}`;
+    const poolKey = `gsk_${'1'.repeat(48)}`;
+    process.env.GROQ_API_KEYS = envKey;
+    try {
+      await addKeysToPool(UID, 'groq', [{ key: poolKey, name: 'p2m4-pool' }]);
+      const descriptors = await listProviderKeyDescriptors('groq', 'legacy', { googleSub: UID });
+      const envDesc = descriptors.find((d) => d.value === envKey);
+      const poolDesc = descriptors.find((d) => d.value === poolKey);
+      assert.ok(envDesc && envDesc.ownerUid === undefined, 'env key stays in the shared namespace');
+      assert.strictEqual(poolDesc?.ownerUid, UID, 'pool key carries its owner uid');
+    } finally {
+      if (savedGroqEnv !== undefined) process.env.GROQ_API_KEYS = savedGroqEnv;
+      else delete process.env.GROQ_API_KEYS;
+      setUserKeyPoolsCloudHandleForTests(null);
+    }
+    // TTS: success counts once in the caller namespace (test seam),
+    // failure refunds to zero.
+    const { speakText } = await import('../voiceTts.ts');
+    const ttsKey = `AIza${'T'.repeat(35)}`;
+    const audioBody = JSON.stringify({
+      candidates: [{ content: { parts: [{ inlineData: { data: 'AAAA', mimeType: 'audio/L16;rate=24000' } }] } }],
+    });
+    const okFetch = (async () => new Response(audioBody, {
+      status: 200, headers: { 'Content-Type': 'application/json' },
+    })) as typeof fetch;
+    const result = await speakText('hello', { keys: [ttsKey], googleSub: UID, fetchImpl: okFetch });
+    assert.strictEqual(result.audioBase64, 'AAAA');
+    let st = await keyState.getKeyState('gemini', ttsKey, UID);
+    assert.strictEqual(st?.usesToday, 1, 'TTS success counts exactly one reserved use');
+    const failKey = `AIza${'U'.repeat(35)}`;
+    const failFetch = (async () => new Response(
+      JSON.stringify({ error: { message: 'boom' } }),
+      { status: 500, headers: { 'Content-Type': 'application/json' } },
+    )) as typeof fetch;
+    await assert.rejects(speakText('hello', { keys: [failKey], googleSub: UID, fetchImpl: failFetch }));
+    st = await keyState.getKeyState('gemini', failKey, UID);
+    assert.strictEqual(st?.usesToday ?? 0, 0, 'TTS failure refunds its reservation');
+  });
+
+  await check('L2+M4 source pins: dashboard load and transcribe use owner namespaces + reserve', async () => {
+    const keysSrc = await fs.readFile(path.join(WORKTREE_ROOT, 'server', 'router', 'keys.ts'), 'utf-8');
+    assert.ok(keysSrc.includes('setProjectId(k.provider, k.key, k.projectId, k.googleSub ?? undefined)'),
+      'doLoadKeys must push project labels in the key owner namespace');
+    assert.ok(keysSrc.includes('persistedOverlay(k.provider, k.key, { cooldownUntil: 0, uses: 0, invalid: false }, k.googleSub ?? undefined)'),
+      'doLoadKeys overlay must read the key owner namespace');
+    const serverSrc = await fs.readFile(path.join(WORKTREE_ROOT, 'server.ts'), 'utf-8');
+    const transcribe = serverSrc.slice(serverSrc.indexOf("/api/voice/transcribe"));
+    assert.ok(transcribe.includes('listProviderKeyDescriptors'), 'transcribe uses descriptors');
+    assert.ok(transcribe.includes('reserveDailyUse'), 'transcribe reserves before sending');
+    assert.ok(transcribe.includes('isKeyUsable'), 'transcribe skips disabled/parked keys');
+  });
+
 } finally {
   setFirestoreReadTimeoutMsForTests(null);
   setFirestoreTransactionTimeoutMsForTests(null);

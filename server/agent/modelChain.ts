@@ -933,24 +933,49 @@ function isStoreKeyVisibleToOwner(addedBy: string | null, ownerKey: string | und
 // R1 M2: when the caller's ownerKey is threaded, the JSON stores are
 // filtered by addedBy (env keys stay shared) — a second pairing's
 // turns can no longer burn the owner's dashboard/secrets keys.
-async function readProviderKeysFromStores(provider: 'gemini' | 'groq' | 'openrouter', ownerKey?: string, opts?: { unfiltered?: boolean; googleSub?: string | null }): Promise<string[]> {
-  const out: string[] = [];
-  const add = (v: string | undefined) => {
+/** R2-P2-S05-M4: a provider key WITH its accounting identity. Voice
+ * paths used to receive bare values and attribute every key to the
+ * caller's uid — an env/shared key's cooldown/disable/budget then
+ * landed in the caller's namespace, never the shared one the router
+ * consults. `ownerUid` is undefined for env/unstamped (shared
+ * namespace) and the stamped/pool uid otherwise. */
+export interface ProviderKeyDescriptor {
+  value: string;
+  ownerUid?: string;
+  projectId?: string;
+  group?: string;
+  source: 'env' | 'dashboard' | 'secrets' | 'pool';
+}
+
+async function readProviderKeyDescriptorsFromStores(provider: 'gemini' | 'groq' | 'openrouter', ownerKey?: string, opts?: { unfiltered?: boolean; googleSub?: string | null }): Promise<ProviderKeyDescriptor[]> {
+  const out: ProviderKeyDescriptor[] = [];
+  const add = (v: string | undefined, desc: Omit<ProviderKeyDescriptor, 'value'>) => {
     const clean = (v || '').trim();
-    if (clean && !out.includes(clean)) out.push(clean);
+    if (!clean) return;
+    const existing = out.find((d) => d.value === clean);
+    if (existing) {
+      // Same value in a shared store and the caller's own pool: the
+      // owned copy carries the right namespace (env stays shared —
+      // it is visible to everyone by design).
+      if (existing.source !== 'env' && !existing.ownerUid && desc.ownerUid) {
+        Object.assign(existing, desc);
+      }
+      return;
+    }
+    out.push({ value: clean, ...desc });
   };
   if (provider === 'gemini') {
-    for (const k of (process.env.GEMINI_API_KEYS || '').split(',')) add(k);
-    add(process.env.GEMINI_API_KEY);
+    for (const k of (process.env.GEMINI_API_KEYS || '').split(',')) add(k, { source: 'env' });
+    add(process.env.GEMINI_API_KEY, { source: 'env' });
   } else if (provider === 'groq') {
-    for (const k of (process.env.GROQ_API_KEYS || '').split(',')) add(k);
-    add(process.env.GROQ_API_KEY);
+    for (const k of (process.env.GROQ_API_KEYS || '').split(',')) add(k, { source: 'env' });
+    add(process.env.GROQ_API_KEY, { source: 'env' });
   } else {
     // R2P2 S04 M2: OpenRouter env lists (singular + plural, like
     // router/keys.ts); the JSON stores below are provider-tagged, so
     // dashboard/secrets OpenRouter keys are read the same way.
-    for (const k of (process.env.OPENROUTER_API_KEYS || '').split(',')) add(k);
-    add(process.env.OPENROUTER_API_KEY);
+    for (const k of (process.env.OPENROUTER_API_KEYS || '').split(',')) add(k, { source: 'env' });
+    add(process.env.OPENROUTER_API_KEY, { source: 'env' });
   }
   try {
     const raw = await fs.readFile(path.join(DATA_DIR, 'router-keys.json'), 'utf-8');
@@ -958,7 +983,14 @@ async function readProviderKeysFromStores(provider: 'gemini' | 'groq' | 'openrou
     if (Array.isArray(parsed)) {
       for (const s of parsed) {
         if (isRecord(s) && s.provider === provider && typeof s.key === 'string'
-          && isStoreKeyVisibleToOwner(typeof s.addedBy === 'string' ? s.addedBy : null, ownerKey, opts?.unfiltered, opts?.googleSub, typeof s.googleSub === 'string' ? s.googleSub : null)) add(s.key);
+          && isStoreKeyVisibleToOwner(typeof s.addedBy === 'string' ? s.addedBy : null, ownerKey, opts?.unfiltered, opts?.googleSub, typeof s.googleSub === 'string' ? s.googleSub : null)) {
+          add(s.key, {
+            source: 'dashboard',
+            ...(typeof s.googleSub === 'string' && s.googleSub ? { ownerUid: s.googleSub } : {}),
+            ...(typeof s.projectId === 'string' && s.projectId ? { projectId: s.projectId } : {}),
+            ...(typeof s.group === 'string' && s.group ? { group: s.group } : {}),
+          });
+        }
       }
     }
   } catch { /* no dashboard keys yet */ }
@@ -969,7 +1001,12 @@ async function readProviderKeysFromStores(provider: 'gemini' | 'groq' | 'openrou
       for (const s of parsed) {
         if (isRecord(s) && s.provider === provider && s.isActive !== false && typeof s.apiKey === 'string'
           && isStoreKeyVisibleToOwner(typeof s.addedBy === 'string' ? s.addedBy : null, ownerKey, opts?.unfiltered, opts?.googleSub, typeof s.googleSub === 'string' ? s.googleSub : null)) {
-          add(s.apiKey);
+          add(s.apiKey, {
+            source: 'secrets',
+            ...(typeof s.googleSub === 'string' && s.googleSub ? { ownerUid: s.googleSub } : {}),
+            ...(typeof s.projectId === 'string' && s.projectId ? { projectId: s.projectId } : {}),
+            ...(typeof s.group === 'string' && s.group ? { group: s.group } : {}),
+          });
         }
       }
     }
@@ -987,7 +1024,12 @@ async function readProviderKeysFromStores(provider: 'gemini' | 'groq' | 'openrou
   // material is ever in the error.
   if (opts?.googleSub) {
     for (const row of await readPoolKeysForCall(opts.googleSub, provider)) {
-      add(row.apiKey);
+      add(row.apiKey, {
+        source: 'pool',
+        ownerUid: opts.googleSub,
+        ...(row.projectId ? { projectId: row.projectId } : {}),
+        ...(row.group ? { group: row.group } : {}),
+      });
     }
   }
   return out;
@@ -1007,7 +1049,13 @@ async function readProviderKeysFromStores(provider: 'gemini' | 'groq' | 'openrou
  * list — so the caller can tell "pool read failed" from "pool empty".
  */
 export async function listProviderKeys(provider: 'gemini' | 'groq', ownerKey?: string, opts?: { unfiltered?: boolean; googleSub?: string | null }): Promise<string[]> {
-  return readProviderKeysFromStores(provider, ownerKey, opts);
+  return (await readProviderKeyDescriptorsFromStores(provider, ownerKey, opts)).map((d) => d.value);
+}
+
+/** R2-P2-S05-M4: descriptor form of listProviderKeys — voice paths
+ * account each key in its OWN namespace (see ProviderKeyDescriptor). */
+export async function listProviderKeyDescriptors(provider: 'gemini' | 'groq', ownerKey?: string, opts?: { unfiltered?: boolean; googleSub?: string | null }): Promise<ProviderKeyDescriptor[]> {
+  return readProviderKeyDescriptorsFromStores(provider, ownerKey, opts);
 }
 
 /**
@@ -1023,7 +1071,12 @@ export async function listProviderKeys(provider: 'gemini' | 'groq', ownerKey?: s
  * list — so the caller can tell "pool read failed" from "pool empty".
  */
 export async function readGeminiKeysFromStores(ownerKey?: string, opts?: { unfiltered?: boolean; googleSub?: string | null }): Promise<string[]> {
-  return readProviderKeysFromStores('gemini', ownerKey, opts);
+  return (await readProviderKeyDescriptorsFromStores('gemini', ownerKey, opts)).map((d) => d.value);
+}
+
+/** R2-P2-S05-M4: descriptor form for the voice Live proxy. */
+export async function readGeminiKeyDescriptorsFromStores(ownerKey?: string, opts?: { unfiltered?: boolean; googleSub?: string | null }): Promise<ProviderKeyDescriptor[]> {
+  return readProviderKeyDescriptorsFromStores('gemini', ownerKey, opts);
 }
 
 // Configured-provider free models.
@@ -1095,9 +1148,9 @@ export async function seedConfiguredProviderModels(skipGemini = false): Promise<
   // Gemini entirely when the user's keys lived only in the dashboard.
   // R3 L1: this is a server-side catalog read, not a per-turn read, so
   // it passes the explicit { unfiltered: true } flag.
-  const geminiKeys = await readProviderKeysFromStores('gemini', undefined, { unfiltered: true });
-  const groqKeys = await readProviderKeysFromStores('groq', undefined, { unfiltered: true });
-  const openRouterKeys = await readProviderKeysFromStores('openrouter', undefined, { unfiltered: true });
+  const geminiKeys = await listProviderKeys('gemini', undefined, { unfiltered: true });
+  const groqKeys = await listProviderKeys('groq', undefined, { unfiltered: true });
+  const openRouterKeys = await readProviderKeyDescriptorsFromStores('openrouter', undefined, { unfiltered: true });
   // Per-login pools (2026-12-06): pool keys live in Firestore under each
   // user's uid, invisible to this uid-less server-side read — so a user
   // whose keys live ONLY in their pool would never seed their provider's
@@ -1184,14 +1237,14 @@ export async function refreshCatalog(ownerKey?: string, googleSub?: string | nul
   let keptGeminiCount = 0;
   try {
     // SEC-L8 (full-code audit, Phase 2): the discovery fetch must not
-    // burn another pairing's key. readProviderKeysFromStores puts the
+    // burn another pairing's key. listProviderKeys puts the
     // shared env keys first, then the requesting owner's own store keys
     // (owner-scoped, never unfiltered) — so geminiKeys[0] is an env key
     // when one exists, else the requester's own key. A server-side
     // refresh with no requester (boot / 24 h timer) sees env keys only
     // and skips the live fetch when there is no env key, instead of
     // spending the first key in the whole pool.
-    const geminiKeys = await readProviderKeysFromStores('gemini', ownerKey, { googleSub });
+    const geminiKeys = await listProviderKeys('gemini', ownerKey, { googleSub });
     if (geminiKeys.length) {
       liveGeminiIds = await fetchGeminiModels(geminiKeys[0]);
       let excluded = 0;
@@ -1227,7 +1280,7 @@ export async function refreshCatalog(ownerKey?: string, googleSub?: string | nul
     }
   } catch (err: unknown) {
     // F12b: a pool-read failure is not a fetch failure and not an empty
-    // pool — the coded error propagates out of readProviderKeysFromStores
+    // pool — the coded error propagates out of listProviderKeys
     // and is caught here, where the catalog refresh degrades honestly:
     // live Gemini discovery is skipped for this refresh, the pool keys
     // are treated as unknown (not absent), and the other catalog sources

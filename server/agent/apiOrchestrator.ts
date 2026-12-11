@@ -127,6 +127,7 @@ import {
   isOverDailyBudget,
   pacificDayString,
   recordKeySuccess as persistKeySuccess,
+  recordDeliveredUses as persistDeliveredUses,
   recordKeyCooldown as persistKeyCooldown,
   recordKeyFailure as persistKeyFailure,
   reserveDailyUse as persistReserveDailyUse,
@@ -1684,21 +1685,19 @@ export async function rehydrateKeyStats(keys: KeyConfig[]): Promise<void> {
   // R4 MEMORY F-10: a key deleted from .secrets.json kept its stats
   // entry in keyStatsMap forever (rehydrate only upserted). Drop
   // entries whose key id is absent from the current key list.
-  const liveIds = new Set(keys.map((k) => k.id));
+  // R2-P2-S05-L3: stats are keyed by (owner, keyId) — the same pool
+  // key id under two accounts is two records, mirroring the persisted
+  // store's (owner, provider, fingerprint) namespacing.
+  const liveIds = new Set(keys.map((k) => statsMapKey(k.id, k.googleSub)));
   for (const id of [...keyStatsMap.keys()]) {
     if (!liveIds.has(id)) keyStatsMap.delete(id);
   }
   const ownersToHydrate = new Set<string | undefined>([undefined]);
   for (const k of keys) {
     if (k.googleSub) ownersToHydrate.add(k.googleSub);
-    const existingStats = keyStatsMap.get(k.id);
-    if (existingStats) {
-      existingStats.ownerUid = k.googleSub ?? undefined;
-    }
     const st = await getPersistedKeyState(k.provider, k.apiKey, k.googleSub ?? undefined).catch(() => null);
     if (!st) continue;
-    const stats = getOrCreateStats(k.id);
-    stats.ownerUid = k.googleSub ?? undefined;
+    const stats = getOrCreateStats(k.id, k.googleSub);
     stats.cooldownUntil = st.cooldownUntil;
     stats.totalRequests = Math.max(stats.totalRequests, st.totalRequests);
     stats.lastUsedAt = Math.max(stats.lastUsedAt, st.lastUsedAt);
@@ -1869,9 +1868,15 @@ export async function saveSecrets(keys: KeyConfig[]): Promise<void> {
   return task;
 }
 
+// R2-P2-S05-L3: (owner, keyId) composite — see rehydrateKeyStats.
+function statsMapKey(keyId: string, ownerUid?: string | null): string {
+  return `${ownerUid ?? ''}\u0000${keyId}`;
+}
+
 // Clean old timestamps and return stats
-function getOrCreateStats(keyId: string): KeyRuntimeStats {
-  let stats = keyStatsMap.get(keyId);
+function getOrCreateStats(keyId: string, ownerUid?: string | null): KeyRuntimeStats {
+  const mapKey = statsMapKey(keyId, ownerUid);
+  let stats = keyStatsMap.get(mapKey);
   if (!stats) {
     stats = {
       timestamps: [],
@@ -1884,8 +1889,9 @@ function getOrCreateStats(keyId: string): KeyRuntimeStats {
       dailyResetAt: 0,
       usesToday: 0,
       dayBucket: '',
+      ...(ownerUid ? { ownerUid } : {}),
     };
-    keyStatsMap.set(keyId, stats);
+    keyStatsMap.set(mapKey, stats);
   }
   const now = Date.now();
   stats.timestamps = stats.timestamps.filter(ts => now - ts < 60_000);
@@ -1896,7 +1902,7 @@ function getOrCreateStats(keyId: string): KeyRuntimeStats {
 export function getKeyPoolStatus(keys: KeyConfig[]) {
   const now = Date.now();
   return keys.map(k => {
-    const stats = getOrCreateStats(k.id);
+    const stats = getOrCreateStats(k.id, k.googleSub);
     const inCooldown = stats.cooldownUntil > now;
     const cooldownRemainingSec = inCooldown ? Math.ceil((stats.cooldownUntil - now) / 1000) : 0;
     const requestsThisMinute = stats.timestamps.length;
@@ -1996,7 +2002,7 @@ export function selectBestKey(
 
   // Active and not yet tried in this request. Phase 2: a key disabled in
   // the persisted store is never a candidate (rehydrated at loadSecrets).
-  let candidates = keys.filter(k => k.isActive && !excludeKeyIds.has(k.id) && !getOrCreateStats(k.id).disabled);
+  let candidates = keys.filter(k => k.isActive && !excludeKeyIds.has(k.id) && !getOrCreateStats(k.id, k.googleSub).disabled);
 
   // Phase 3: pre-send daily budget — a key at/over its provider's daily
   // budget is unavailable until the Pacific day rolls over. The count is
@@ -2024,7 +2030,7 @@ export function selectBestKey(
       const budget = dailyBudgetFor(k.provider);
       if (budget !== undefined && sharedProviderUsesTodayFor(k.provider, k.googleSub) >= budget) return false;
     }
-    const stats = getOrCreateStats(k.id);
+    const stats = getOrCreateStats(k.id, k.googleSub);
     return !isOverDailyBudget(k.provider, stats.usesToday, stats.dayBucket);
   });
 
@@ -2045,12 +2051,12 @@ export function selectBestKey(
   // reselected whenever all keys had that error. The fallback is now
   // the non-permanent-error set, and an empty set means no key at all.
   const readyKeys = candidates.filter(k => {
-    const stats = getOrCreateStats(k.id);
+    const stats = getOrCreateStats(k.id, k.googleSub);
     return stats.cooldownUntil <= now;
   });
 
   const nonPermanentErrorKeys = candidates.filter(k => {
-    const stats = getOrCreateStats(k.id);
+    const stats = getOrCreateStats(k.id, k.googleSub);
     return !stats.lastError?.includes('Invalid API key');
   });
 
@@ -2063,7 +2069,7 @@ export function selectBestKey(
 
   // Filter out keys that have reached their RPM quota if others have spare RPM
   const underRpmKeys = effectiveReady.filter(k => {
-    const stats = getOrCreateStats(k.id);
+    const stats = getOrCreateStats(k.id, k.googleSub);
     return stats.timestamps.length < (k.rpmLimit || 15);
   });
 
@@ -2084,8 +2090,8 @@ export function selectBestKey(
 
   // 3. Otherwise pick the key with lowest RPM load (and earliest cooldown expiry if retrying)
   prioritizedPool.sort((a, b) => {
-    const statsA = getOrCreateStats(a.id);
-    const statsB = getOrCreateStats(b.id);
+    const statsA = getOrCreateStats(a.id, a.googleSub);
+    const statsB = getOrCreateStats(b.id, b.googleSub);
     if (statsA.cooldownUntil !== statsB.cooldownUntil) {
       return statsA.cooldownUntil - statsB.cooldownUntil;
     }
@@ -2095,6 +2101,102 @@ export function selectBestKey(
   return { key: prioritizedPool[0] };
 }
 
+
+// R2-P2-S05-M2: per-request reservation accounting for a key attempt.
+// The attempt's first reserve (SEC-M1) covers the first agent round;
+// every further paced round reserves its own daily use BEFORE sending
+// (paceAndTrackKeyRound), and planner sub-calls reserve via
+// reserveKeyExtraSend. Settlement refunds only the units that never
+// delivered — a failure after successful rounds no longer refunds the
+// whole attempt to 0, and a 16-round build counts 16 uses, not 1.
+// Keyed by the KeyConfig object: concurrent turns hold distinct
+// objects (loadSecrets per turn), so attempts never share a ledger.
+interface KeyAttemptAccounting {
+  reserved: number;
+  pacedRounds: number;
+  deliveredRounds: number;
+  deliveredExtra: number;
+}
+const keyAttemptAccounting = new WeakMap<KeyConfig, KeyAttemptAccounting>();
+
+/** Start accounting for an attempt whose first daily use is already
+ * reserved (the SEC-M1 attempt reserve). */
+export function beginKeyAttemptAccounting(key: KeyConfig): void {
+  keyAttemptAccounting.set(key, { reserved: 1, pacedRounds: 0, deliveredRounds: 0, deliveredExtra: 0 });
+}
+
+/** Mark one paced agent round as delivered (provider reply received). */
+export function noteKeyRoundDelivered(key: KeyConfig | undefined): void {
+  if (!key) return;
+  const acct = keyAttemptAccounting.get(key);
+  if (acct) acct.deliveredRounds += 1;
+}
+
+/** Reserve one daily use for a planner sub-call on this key. True when
+ * the send may proceed (including when no attempt accounting is active
+ * — direct loop callers keep their old behaviour). */
+export async function reserveKeyExtraSend(key: KeyConfig): Promise<boolean> {
+  const acct = keyAttemptAccounting.get(key);
+  if (!acct) return true;
+  const ok = await persistReserveDailyUse(key.provider, key.apiKey, key.googleSub ?? undefined).catch(() => false);
+  if (ok) acct.reserved += 1;
+  return ok;
+}
+
+/** Settle a planner sub-call reserved via reserveKeyExtraSend. */
+export async function settleKeyExtraSend(key: KeyConfig, delivered: boolean): Promise<void> {
+  const acct = keyAttemptAccounting.get(key);
+  if (!acct) return;
+  if (delivered) {
+    acct.deliveredExtra += 1;
+  } else {
+    acct.reserved -= 1;
+    await persistRefundDailyUse(key.provider, key.apiKey, key.googleSub ?? undefined).catch(() => undefined);
+  }
+}
+
+/** Bump the in-memory mirrors (project/shared maps) by `count` uses. */
+async function noteKeyUsesInMemoryMaps(provider: string, apiKey: string, ownerUid: string | null | undefined, count: number): Promise<void> {
+  if (count <= 0) return;
+  const pid = await getPersistedProjectId(provider, apiKey, ownerUid ?? undefined).catch(() => undefined);
+  const rawUnit = pid ? `project:${pid}` : `key:${keyFingerprint(apiKey)}`;
+  const unit = ownerUid ? `${ownerUid}:${rawUnit}` : rawUnit;
+  rollProjectUsesIfNeeded(Date.now());
+  projectUsesMap.set(unit, (projectUsesMap.get(unit) ?? 0) + count);
+  if (provider === 'groq' || provider === 'openrouter') {
+    const spKey = sharedProviderUsesKey(provider, ownerUid);
+    sharedProviderUsesMap.set(spKey, (sharedProviderUsesMap.get(spKey) ?? 0) + count);
+  }
+}
+
+/** Settle an attempt: refund reserved units that never delivered and
+ * return the delivered-use count. On failure the in-memory mirrors
+ * are bumped by the delivered count here; on success the caller bumps
+ * them via recordKeySuccess({ count }) so the success bookkeeping
+ * (sticky/cooldown clear) runs exactly once. */
+export async function settleKeyAttemptAccounting(key: KeyConfig, succeeded: boolean): Promise<number> {
+  const acct = keyAttemptAccounting.get(key);
+  if (!acct) return succeeded ? 1 : 0;
+  keyAttemptAccounting.delete(key);
+  let delivered = acct.deliveredRounds + acct.deliveredExtra;
+  if (succeeded && delivered === 0) delivered = 1;
+  const excess = acct.reserved - delivered;
+  for (let i = 0; i < excess; i++) {
+    await persistRefundDailyUse(key.provider, key.apiKey, key.googleSub ?? undefined).catch(() => undefined);
+  }
+  if (!succeeded && delivered > 0) {
+    const stats = getOrCreateStats(key.id, key.googleSub);
+    const now = Date.now();
+    stats.totalRequests += delivered;
+    rollStatsDayBucket(stats, now);
+    stats.usesToday += delivered;
+    stats.lastUsedAt = now;
+    await persistDeliveredUses(key.provider, key.apiKey, delivered, key.googleSub ?? undefined).catch(() => undefined);
+    await noteKeyUsesInMemoryMaps(key.provider, key.apiKey, key.googleSub, delivered);
+  }
+  return delivered;
+}
+
 // Smart RPM pacing to protect free models from exhausting per-minute rate limits during multi-step tool loops
 export async function paceAndTrackKeyRound(
   trackedKey: KeyConfig | undefined,
@@ -2102,7 +2204,7 @@ export async function paceAndTrackKeyRound(
   sendEvent?: SseSendEvent
 ): Promise<void> {
   if (!trackedKey) return;
-  const stats = getOrCreateStats(trackedKey.id);
+  const stats = getOrCreateStats(trackedKey.id, trackedKey.googleSub);
   const now = Date.now();
   const rpmLimit = Math.max(3, trackedKey.rpmLimit || 15);
 
@@ -2126,7 +2228,25 @@ export async function paceAndTrackKeyRound(
     }
   }
 
-  const freshStats = getOrCreateStats(trackedKey.id);
+  // R2-P2-S05-M2: reserve this round's daily use before sending (the
+  // attempt's initial reserve covers the first paced round). Budget
+  // exhaustion mid-loop fails the attempt so it rotates to the next
+  // key instead of sending past the cap.
+  const acct = keyAttemptAccounting.get(trackedKey);
+  if (acct) {
+    acct.pacedRounds += 1;
+    if (acct.pacedRounds > 1) {
+      const ok = await persistReserveDailyUse(trackedKey.provider, trackedKey.apiKey, trackedKey.googleSub ?? undefined).catch(() => false);
+      if (!ok) {
+        const err = new Error(`Daily budget reached for ${trackedKey.provider} — resets midnight Pacific.`) as Error & { status?: number };
+        err.status = 429;
+        throw err;
+      }
+      acct.reserved += 1;
+    }
+  }
+
+  const freshStats = getOrCreateStats(trackedKey.id, trackedKey.googleSub);
   freshStats.timestamps.push(Date.now());
   freshStats.lastUsedAt = Date.now();
 }
@@ -2150,20 +2270,22 @@ function rollStatsDayBucket(stats: KeyRuntimeStats, now: number): void {
 // provider + key value identify the entry, so the same value under another
 // pool id shares the state). In-memory behaviour is unchanged — the store
 // is the one that clears limitKind on success (rehydrated next turn).
-export async function recordKeySuccess(keyId: string, provider?: ApiProviderId, apiKey?: string, opts: { alreadyReserved?: boolean; skipSticky?: boolean } = {}, ownerUid?: string | null): Promise<void> {
+export async function recordKeySuccess(keyId: string, provider?: ApiProviderId, apiKey?: string, opts: { alreadyReserved?: boolean; skipSticky?: boolean; count?: number } = {}, ownerUid?: string | null): Promise<void> {
   // SEC-M1: skipSticky lets the studio fallback record its use without
   // overwriting the sticky key id (it persists "studio_primary", a
   // legacy value that never matches a pool id).
   if (!opts.skipSticky) persistStickyKeyId(keyId);
-  const stats = getOrCreateStats(keyId);
+  const stats = getOrCreateStats(keyId, ownerUid);
   const effectiveOwner = ownerUid !== undefined ? ownerUid : stats.ownerUid;
   const now = Date.now();
-  stats.totalRequests++;
+  // R2-P2-S05-M2: a multi-round attempt records every delivered round.
+  const count = Math.max(1, Math.floor(opts.count ?? 1));
+  stats.totalRequests += count;
   // Phase 3: the in-memory daily count moves with the persisted one, so
   // selectBestKey sees this turn's successes without waiting for the next
   // turn's rehydrate.
   rollStatsDayBucket(stats, now);
-  stats.usesToday++;
+  stats.usesToday += count;
   stats.lastUsedAt = now;
   stats.cooldownUntil = 0;
   stats.lastError = null;
@@ -2172,23 +2294,13 @@ export async function recordKeySuccess(keyId: string, provider?: ApiProviderId, 
     // the send), the persisted counter must not count it twice — the
     // in-memory bump above is independent of the persisted counter and
     // always applies.
-    await persistKeySuccess(provider, apiKey, opts, effectiveOwner ?? undefined).catch((e: unknown) => { console.error('[key-state] Failed to persist key success:', e); });
-    // Phase 5: bump this key's project unit in memory, so selectBestKey
-    // sees the success without waiting for the next turn's rehydrate.
-    // The label is read from the persisted store (loadSecrets pushed it
-    // there at rehydrate); an unlabeled key is its own unit.
-    const pid = await getPersistedProjectId(provider, apiKey, effectiveOwner ?? undefined).catch(() => undefined);
-    const rawUnit = pid ? `project:${pid}` : `key:${keyFingerprint(apiKey)}`;
-    const unit = effectiveOwner ? `${effectiveOwner}:${rawUnit}` : rawUnit;
-    rollProjectUsesIfNeeded(now);
-    projectUsesMap.set(unit, (projectUsesMap.get(unit) ?? 0) + 1);
-    // A20 (M88): bump the SHARED provider counter too, so selectBestKey
-    // sees this turn's Groq / OpenRouter successes without an async
-    // store read (mirror of keyState.ts's persisted provider counter).
-    if (provider === 'groq' || provider === 'openrouter') {
-      const spKey = sharedProviderUsesKey(provider, effectiveOwner);
-      sharedProviderUsesMap.set(spKey, (sharedProviderUsesMap.get(spKey) ?? 0) + 1);
-    }
+    // Persisted: alreadyReserved units are already in the budget
+    // counters via their reserves; count carries totalRequests.
+    await persistKeySuccess(provider, apiKey, { alreadyReserved: opts.alreadyReserved, count }, effectiveOwner ?? undefined).catch((e: unknown) => { console.error('[key-state] Failed to persist key success:', e); });
+    // Phase 5 + A20 (M88): bump the project/shared in-memory mirrors
+    // by every delivered use, so selectBestKey sees this turn's
+    // successes without waiting for the next turn's rehydrate.
+    await noteKeyUsesInMemoryMaps(provider, apiKey, effectiveOwner, count);
   }
 }
 
@@ -2200,7 +2312,7 @@ export async function recordKeySuccess(keyId: string, provider?: ApiProviderId, 
 // restarts; the way back is a successful testApiKey, which re-enables.
 // Anything else persists as a plain durationSec cooldown.
 export async function recordKeyCooldown(keyId: string, durationSec: number = 60, errorMsg?: string, provider?: ApiProviderId, apiKey?: string, status?: number, ownerUid?: string | null): Promise<void> {
-  const stats = getOrCreateStats(keyId);
+  const stats = getOrCreateStats(keyId, ownerUid);
   const effectiveOwner = ownerUid !== undefined ? ownerUid : stats.ownerUid;
   const isInvalidKey = isPermanentInvalidKeyError(status, errorMsg);
   stats.cooldownUntil = Date.now() + durationSec * 1000;
@@ -2236,7 +2348,7 @@ export async function recordKeyCooldown(keyId: string, durationSec: number = 60,
  * classified kind passed through (no re-classification from the message).
  */
 export async function recordKeyRateLimit(keyId: string, kind: RateLimitKind, retryAfterSec?: number | null, errorMsg?: string, provider?: ApiProviderId, apiKey?: string, ownerUid?: string | null): Promise<void> {
-  const stats = getOrCreateStats(keyId);
+  const stats = getOrCreateStats(keyId, ownerUid);
   const effectiveOwner = ownerUid !== undefined ? ownerUid : stats.ownerUid;
   const now = Date.now();
   stats.limitKind = kind;
@@ -6694,11 +6806,13 @@ The server will execute it immediately and send back the result so you can conti
       // meter still runs without a ledger, as before: only the ledger
       // write is skipped then.
       if (roundUsageRecorded) return;
+      roundUsageRecorded = true;
+      // R2-P2-S05-M2: this round's provider reply was delivered.
+      noteKeyRoundDelivered(trackedKey);
       const toolCallTokens = estimateTokens(JSON.stringify(nativeCalls)) + estimateTokens(JSON.stringify(textParsedCalls));
       const roundCompletionTokens = streamUsage ? streamUsage.completionTokens : estimateTokens(roundText) + toolCallTokens;
       if (roundIsRepairRound) repairOutputTokens += roundCompletionTokens;
       if (!usageLedger) return;
-      roundUsageRecorded = true;
       const toolsSentThisRound = sendToolsThisRound;
       if (streamUsage) {
         addLlmStep(usageLedger, { kind: 'llm', agent: 'coder', model: targetModel, provider: trackedKey?.provider, keyName: trackedKey?.name, tier: costTierOfModel(targetModel), promptTokens: streamUsage.promptTokens, completionTokens: roundCompletionTokens, estimated: false, note: 'provider-reported stream usage' });
@@ -7957,6 +8071,7 @@ export async function runGeminiAgentLoop(
     // schemas when tools were offered, completion from the round's
     // text + function calls (mirrors the OpenAI loop's estimate path).
     geminiRoundsRun++;
+    noteKeyRoundDelivered(trackedKey); // R2-P2-S05-M2
     if (roundReported) {
       geminiReportedRounds++;
       geminiPromptTokens = Math.max(geminiPromptTokens, roundPromptTokens);
@@ -10595,7 +10710,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
   for (const k of userKeys) {
     const effectiveOwner = k.googleSub ?? turnGoogleSub ?? undefined;
     if (effectiveOwner && !k.googleSub) k.googleSub = effectiveOwner;
-    const userStats = getOrCreateStats(k.id);
+    const userStats = getOrCreateStats(k.id, k.googleSub);
     userStats.ownerUid = effectiveOwner;
     const st = await getPersistedKeyState(k.provider, k.apiKey, effectiveOwner).catch(() => null);
     if (!st) continue;
@@ -10909,7 +11024,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
   // after the loop), and a success records with alreadyReserved so the
   // use is counted exactly once. `attemptReserved` holds the pending
   // reservation for the attempt currently running.
-  let attemptReserved: { provider: string; apiKey: string; ownerUid?: string } | null = null;
+  let attemptReserved: { key: KeyConfig } | null = null;
   const reserveKeyDailyUse = (key: KeyConfig): Promise<boolean> =>
     key.googleSub
       ? persistReserveDailyUse(key.provider, key.apiKey, key.googleSub)
@@ -10918,7 +11033,9 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
     if (!attemptReserved || succeeded) return;
     const pending = attemptReserved;
     attemptReserved = null;
-    await persistRefundDailyUse(pending.provider, pending.apiKey, pending.ownerUid).catch(() => { /* a failed refund only under-counts by one use — fail safe */ });
+    // R2-P2-S05-M2: refund only units that never delivered — rounds
+    // that already replied stay counted.
+    await settleKeyAttemptAccounting(pending.key, false).catch(() => 0);
   };
 
   while (attempts < maxAttempts && !succeeded) {
@@ -10935,7 +11052,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
 
     if (key) {
       excludedKeyIds.add(key.id);
-      getOrCreateStats(key.id).ownerUid = key.googleSub ?? undefined;
+      getOrCreateStats(key.id, key.googleSub);
       // SEC-M1: reserve one daily use BEFORE any send on this key. When
       // the budget is already exhausted the key is skipped (like the
       // router path's `continue`) instead of sending past the cap.
@@ -10945,7 +11062,8 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
         sendEvent({ type: 'action', action: `⏳ ${key.name}: daily budget reached — trying the next key...` });
         continue;
       }
-      attemptReserved = { provider: key.provider, apiKey: key.apiKey, ownerUid: key.googleSub ?? undefined };
+      beginKeyAttemptAccounting(key);
+      attemptReserved = { key };
       if (selectionReason) {
         sendEvent({ type: "action", action: `🔑 ${selectionReason}: ${key.name}` });
       }
@@ -11272,8 +11390,9 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
               : new Error(errMsgText(geminiChainErr, 'Gemini model chain failed'));
           }
 
-          await recordKeySuccess(key.id, key.provider, key.apiKey, { alreadyReserved: true });
+          const deliveredUses = await settleKeyAttemptAccounting(key, true);
           attemptReserved = null;
+          await recordKeySuccess(key.id, key.provider, key.apiKey, { alreadyReserved: true, count: deliveredUses }, key.googleSub ?? null);
           // M15: first successful model round on this key — the
           // "Selected key" step may now honestly say "Connected".
           keyConnected = true;
@@ -11356,7 +11475,10 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           // constructed here (planning chain walked against this one
           // key's endpoint, parking healthy foreign-provider models)
           // is deleted — nothing ever consumed it; the OmO planner
-          // runs through chatOnce on the cheap chain.
+          // runs through chatOnce on the cheap chain. (Merge: S05-M2's
+          // reserve/settle accounting for that invoker is moot once
+          // the invoker is gone; reserveKeyExtraSend stays exported
+          // for any future live sub-call path.)
           const execCtx = buildExecCtx();
 
           const fullText = await streamOpenAICompatible(
@@ -11378,8 +11500,9 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
             turnCheckpoint
           );
 
-          await recordKeySuccess(key.id, key.provider, key.apiKey, { alreadyReserved: true });
+          const deliveredUses = await settleKeyAttemptAccounting(key, true);
           attemptReserved = null;
+          await recordKeySuccess(key.id, key.provider, key.apiKey, { alreadyReserved: true, count: deliveredUses }, key.googleSub ?? null);
           // M15: first successful model round on this key — the
           // "Selected key" step may now honestly say "Connected".
           keyConnected = true;
@@ -11523,7 +11646,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
               saveSecrets(allSecrets).catch((e: unknown) => { console.error("[secrets] Failed to persist key state:", e); });
             }
           }).catch((e: unknown) => { console.error('[secrets] Failed to load secrets to persist key state:', e); });
-          await recordKeyCooldown(key.id, 86400, "Invalid API key", key.provider, key.apiKey, 401, key.googleSub ?? undefined);
+          await recordKeyCooldown(key.id, 86400, "Invalid API key", key.provider, key.apiKey, 401, key.googleSub ?? null);
           sendEvent({
             type: "action",
             action: `❌ ${key.name} (${key.provider.toUpperCase()} • ${activeModel}) failed (401 Unauthorized) — moving to ${nextKeyDesc}...`
@@ -11552,13 +11675,13 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           const kind = limitKind ?? (isDailyFreeLimit ? 'rpd' : null);
           let cooldownSec: number;
           if (kind) {
-            await recordKeyRateLimit(key.id, kind, kind === 'rpd' ? null : lastRetryAfterSec, errMsg, key.provider, key.apiKey, key.googleSub ?? undefined);
+            await recordKeyRateLimit(key.id, kind, kind === 'rpd' ? null : lastRetryAfterSec, errMsg, key.provider, key.apiKey, key.googleSub ?? null);
             cooldownSec = kind === 'rpd'
               ? Math.ceil((nextMidnightPacificMs() - Date.now()) / 1000)
               : Math.max(65, lastRetryAfterSec);
           } else {
             cooldownSec = isQuotaExceeded ? 60 : 15;
-            await recordKeyCooldown(key.id, cooldownSec, errMsg, key.provider, key.apiKey, errStatus, key.googleSub ?? undefined);
+            await recordKeyCooldown(key.id, cooldownSec, errMsg, key.provider, key.apiKey, errStatus, key.googleSub ?? null);
           }
           const friendly = kind
             ? limitLabel(kind, kind === 'rpd' ? undefined : cooldownSec)
@@ -11609,7 +11732,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
         await new Promise(r => setTimeout(r, waitSec * 1000));
         if (isTurnCancelledFor({ sessionId, jobId: req.jobId, turnId })) break;
         for (const k of activePool) {
-          const st = getOrCreateStats(k.id);
+          const st = getOrCreateStats(k.id, k.googleSub);
           if (st.limitKind === 'rpm' || st.limitKind === 'tpm') st.cooldownUntil = 0;
         }
         excludedKeyIds.clear();
@@ -11629,7 +11752,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
         await new Promise(r => setTimeout(r, waitSec * 1000));
         if (isTurnCancelledFor({ sessionId, jobId: req.jobId, turnId })) break;
         for (const k of activePool) {
-          const st = getOrCreateStats(k.id);
+          const st = getOrCreateStats(k.id, k.googleSub);
           if (st.lastError && isNetworkErrorMessage(st.lastError)) st.cooldownUntil = 0;
         }
         excludedKeyIds.clear();
@@ -11664,6 +11787,14 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
         sawDailyFreeLimit = true;
         continue;
       }
+      // R2-P2-S05-M2: same per-round accounting as the main attempt —
+      // a synthetic KeyConfig so pace/planner reserves land on the
+      // studio key, and settlement refunds only undelivered units.
+      const studioKey: KeyConfig = {
+        id: 'studio_primary_key', provider: 'gemini', name: 'Primary Studio Engine',
+        apiKey: process.env.GEMINI_API_KEY, model: fallbackModel, isActive: true, rpmLimit: 15,
+      };
+      beginKeyAttemptAccounting(studioKey);
       try {
         addSystemLog({
           level: 'info',
@@ -11709,7 +11840,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           initialLastMessage,
           sendEvent,
           fbExecCtx,
-          undefined,
+          studioKey,
           allowTools,
           usageLedger,
           turnCheckpoint,
@@ -11720,7 +11851,8 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
         lastUsedModel = fallbackModel;
         finalAssistantText = fullText;
         persistStickyKeyId("studio_primary");
-        await recordKeySuccess('studio_primary_key', 'gemini', process.env.GEMINI_API_KEY, { alreadyReserved: true, skipSticky: true });
+        const fbDeliveredUses = await settleKeyAttemptAccounting(studioKey, true);
+        await recordKeySuccess('studio_primary_key', 'gemini', process.env.GEMINI_API_KEY, { alreadyReserved: true, skipSticky: true, count: fbDeliveredUses }, null);
 
         if (!turnCheckpoint.didMutateFiles) {
           const deployed = await autoDeployWebsiteFromText(fullText, sessionId);
@@ -11742,7 +11874,11 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
         sendEvent({ type: "done", fullText, keyId: "studio_primary", model: fallbackModel });
         break;
       } catch (fbErr: unknown) {
-        await persistRefundDailyUse('gemini', process.env.GEMINI_API_KEY).catch(() => {});
+        // R2-P2-S05-M2: never refund/retry after success (e.g. an
+        // auto-deploy throw) — delivered rounds stay counted and the
+        // turn is already succeeded.
+        if (succeeded) break;
+        await settleKeyAttemptAccounting(studioKey, false).catch(() => 0);
         if (isTurnCancelledFor({ sessionId, jobId: req.jobId, turnId })) break;
         const fbMsg = errMsgText(fbErr);
         lastFailureMessage = fbMsg;

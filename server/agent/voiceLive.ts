@@ -120,7 +120,7 @@ import {
   type LiveServerMessage,
 } from '@google/genai';
 import { WebSocketServer, WebSocket } from 'ws';
-import { readGeminiKeysFromStores } from './modelChain.ts';
+import { readGeminiKeysFromStores, readGeminiKeyDescriptorsFromStores, type ProviderKeyDescriptor } from './modelChain.ts';
 import {
   isKeyUsable,
   isKeyOverDailyBudget,
@@ -131,6 +131,8 @@ import {
   reserveDailyUse,
   refundDailyUse,
   disableKey,
+  setProjectId,
+  setKeyGroup,
   INVALID_KEY_MESSAGE,
   KEY_LEASE_TTL_MS,
 } from './keyState.ts';
@@ -531,22 +533,38 @@ export interface LiveKeyStore {
   recordFailure(apiKey: string, status?: number, message?: string | null): Promise<void>;
 }
 
-export function createScopedLiveKeyStore(ownerUid?: string | null): LiveKeyStore {
+export function createScopedLiveKeyStore(
+  ownerUid?: string | null,
+  descriptors?: readonly ProviderKeyDescriptor[],
+): LiveKeyStore {
+  // R2-P2-S05-M4: each key is accounted in its OWN namespace — an
+  // env/shared key no longer lands in the caller's namespace. Keys
+  // with no descriptor (test seams) keep the scoped owner.
+  const byValue = new Map((descriptors ?? []).map((d) => [d.value, d]));
+  const ownerFor = (key: string): string | undefined => {
+    const desc = byValue.get(key);
+    return desc ? desc.ownerUid : (ownerUid ?? undefined);
+  };
   return {
-    isUsable: (key) => isKeyUsable('gemini', key, ownerUid),
-    isOverBudget: (key) => isKeyOverDailyBudget('gemini', key, ownerUid),
-    lease: (key, holder) => leaseKey('gemini', key, holder, KEY_LEASE_TTL_MS, ownerUid),
-    release: (key, holder) => releaseKey('gemini', key, holder, ownerUid),
-    reserveDailyUse: (key) => reserveDailyUse('gemini', key, ownerUid),
-    refundDailyUse: (key) => refundDailyUse('gemini', key, ownerUid),
-    recordSuccess: (key, opts) => recordKeySuccess('gemini', key, { alreadyReserved: opts?.alreadyReserved }, ownerUid).then(() => undefined),
+    isUsable: (key) => isKeyUsable('gemini', key, ownerFor(key)),
+    isOverBudget: (key) => isKeyOverDailyBudget('gemini', key, ownerFor(key)),
+    lease: (key, holder) => leaseKey('gemini', key, holder, KEY_LEASE_TTL_MS, ownerFor(key)),
+    release: (key, holder) => releaseKey('gemini', key, holder, ownerFor(key)),
+    reserveDailyUse: async (key) => {
+      const desc = byValue.get(key);
+      if (desc?.projectId) await setProjectId('gemini', key, desc.projectId, desc.ownerUid).catch(() => undefined);
+      if (desc?.group) await setKeyGroup('gemini', key, desc.group, desc.ownerUid).catch(() => undefined);
+      return reserveDailyUse('gemini', key, ownerFor(key));
+    },
+    refundDailyUse: (key) => refundDailyUse('gemini', key, ownerFor(key)),
+    recordSuccess: (key, opts) => recordKeySuccess('gemini', key, { alreadyReserved: opts?.alreadyReserved }, ownerFor(key)).then(() => undefined),
     recordFailure: (key, status, message) =>
-      recordKeyFailure('gemini', key, { status, message }, ownerUid)
+      recordKeyFailure('gemini', key, { status, message }, ownerFor(key))
         .then(async () => {
           // R2-F05: a 401 means the key itself is invalid — the chat path
           // permanently disables such keys (router Phase 4A); a 24 h park
           // here would keep retrying a dead key every day.
-          if (status === 401) await disableKey('gemini', key, INVALID_KEY_MESSAGE, ownerUid).catch(() => undefined);
+          if (status === 401) await disableKey('gemini', key, INVALID_KEY_MESSAGE, ownerFor(key)).catch(() => undefined);
         })
         .then(() => undefined),
   };
@@ -944,11 +962,19 @@ export class VoiceLiveSession {
     for (;;) {
       let keys: string[] = [];
       try {
-        keys = this.hasInjectedListKeys
-          ? await this.deps.listKeys()
-          : this.resolvedGoogleSub
-            ? await readGeminiKeysFromStores(this.ownerKey, { googleSub: this.resolvedGoogleSub })
-            : await readGeminiKeysFromStores(this.ownerKey);
+        if (this.hasInjectedListKeys) {
+          keys = await this.deps.listKeys();
+        } else {
+          // R2-P2-S05-M4: descriptors so the key store accounts each
+          // key in its own namespace, not the caller's.
+          const descriptors = this.resolvedGoogleSub
+            ? await readGeminiKeyDescriptorsFromStores(this.ownerKey, { googleSub: this.resolvedGoogleSub })
+            : await readGeminiKeyDescriptorsFromStores(this.ownerKey);
+          keys = descriptors.map((d) => d.value);
+          if (!this.hasInjectedKeyStore) {
+            this.deps.keyStore = createScopedLiveKeyStore(this.resolvedGoogleSub, descriptors);
+          }
+        }
       } catch (err) {
         console.error('[voice-live] Could not list Gemini keys:', err);
         if (isGoogleIdentityReadError(err)) {

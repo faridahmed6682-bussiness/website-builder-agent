@@ -885,6 +885,10 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
   // (A failure recorded while building the chain is handled earlier:
   // keyedProviders empty + poolReadFailed throws there.)
   let attemptedAnyKey = false;
+  // R2-P2-S05-M1: oversize replies are a (prompt, model) property, not
+  // a key property — cap them per turn so one huge reply cannot walk
+  // the whole key x model grid burning counted quota.
+  let oversizeAttempts = 0;
   let poolSkippedModel = false;
   let keysEmptyMidTurn = false;
   for (let modelIdx = 0; modelIdx < ordered.length; modelIdx++) {
@@ -980,6 +984,7 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
       // refund the use nor park the key that just succeeded.
       let refunded = false;
       let successRecorded = false;
+      let oversizeReply = false;
       const refundReservationOnce = (): Promise<void> => {
         if (refunded) return Promise.resolve();
         refunded = true;
@@ -1013,6 +1018,7 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
               // (no model success — the catch records the model failure).
               await recordRouterKeySuccess(key.id, { alreadyReserved: true }, key.googleSub ?? req.googleSub ?? undefined, key.key);
               successRecorded = true;
+              oversizeReply = true;
               throw new Error(`Model ${model} response exceeds the ${String(Math.round(ROUTER_BODY_MAX_BYTES / 1024 / 1024))} MB size cap`);
             }
             const text = capped.text;
@@ -1108,7 +1114,12 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
         // not a provider failure — fail fast without recording a model/key
         // failure or parking anything (callProvider throws the typed error;
         // the mount answers 400 for its code).
-        if (err instanceof NonSerializableRequestBodyError) throw err;
+        if (err instanceof NonSerializableRequestBodyError) {
+          // R2-P2-S05-L1: thrown before any fetch — refund the
+          // reservation so a client bug counts no phantom use.
+          if (!successRecorded) await refundReservationOnce();
+          throw err;
+        }
         // ERR-L2: a caller abort is not a provider failure — stop the
         // failover loop at once (every remaining key would abort
         // instantly anyway) instead of recording a 408 against each
@@ -1137,6 +1148,15 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
         // budget) and no failover ever fits. A hang is a model/provider
         // signal; 429 remains the key-rotation signal above.
         if (isTimeout) break;
+        // R2-P2-S05-M1: an oversize reply will repeat on the next key
+        // for the SAME model (identical request) — break to the next
+        // model like the 400/404 path, and fail fast after two
+        // oversize models instead of burning a counted use per model.
+        if (oversizeReply) {
+          oversizeAttempts += 1;
+          if (oversizeAttempts >= 2) throw lastErr;
+          break;
+        }
       }
     }
   }

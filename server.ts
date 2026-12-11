@@ -51,7 +51,7 @@ import {
   getTaskModelPreferences,
   setTaskModelPreference,
   setTaskModelPreferences,
-  listProviderKeys,
+  listProviderKeyDescriptors,
   type TaskKind,
 } from './server/agent/modelChain.ts';
 import { wireNexusScheduler } from './server/agent/nexusTools.ts';
@@ -72,7 +72,7 @@ import { createJob, listJobs, getJob, cancelJob, cancelJobsForPairing, startJobW
 import { mountRouter, routerStatus, routerUsageSummary } from './server/router/index.ts';
 import { agentUsageSummary, lastTurnUsage, byAgentPromptCompletion, flushPersistedUsage } from './server/agent/usage.ts';
 import { addRouterKey, removeRouterKey, routerKeyStatus, routerKeyCounts, isRouterKeyVisibleTo, type RouterProvider } from './server/router/keys.ts';
-import { recordKeySuccess, recordKeyFailure, normalizeKeyGroup } from './server/agent/keyState.ts';
+import { recordKeySuccess, recordKeyFailure, normalizeKeyGroup, isKeyUsable, reserveDailyUse, refundDailyUse, setProjectId, setKeyGroup } from './server/agent/keyState.ts';
 export { normalizeKeyGroup } from './server/agent/keyState.ts';
 import {
   handleOrchestratedChat,
@@ -5656,19 +5656,11 @@ service cloud.firestore {
       // stay shared (server-wide by design).
       const owner = ownerKeyForPairing(resolvePairingId(req));
       const googleSub = await googleSubForRequest(req);
-      const groqKeys: string[] = [];
-      const seenGroq = new Set<string>();
-      const addGroqKey = (k: string) => {
-        const clean = (k || '').trim();
-        if (clean && !seenGroq.has(clean)) { seenGroq.add(clean); groqKeys.push(clean); }
-      };
-      for (const k of (process.env.GROQ_API_KEYS || '').split(',')) addGroqKey(k);
-      addGroqKey(process.env.GROQ_API_KEY || '');
-      for (const k of await loadSecrets(googleSub ?? undefined)) {
-        if (k.provider === 'groq' && k.isActive
-          && isRouterKeyVisibleTo({ id: k.id, source: 'secrets', addedBy: k.addedBy ?? null, googleSub: k.googleSub ?? null }, owner, googleSub)) addGroqKey(k.apiKey);
-      }
-      for (const k of await listProviderKeys('groq', owner, { googleSub })) addGroqKey(k);
+      // R2-P2-S05-M4: descriptors (env + dashboard + secrets + pool,
+      // visibility-filtered) carry each key's own accounting
+      // namespace — transcribe used to attribute every key to the
+      // caller and send with no usable/budget/reserve check at all.
+      const groqKeys = await listProviderKeyDescriptors('groq', owner, { googleSub });
       if (!groqKeys.length) return res.status(400).json({ error: 'No Groq key configured (GROQ_API_KEYS env). Voice transcription needs a free Groq key.' });
       const audioBody: unknown = req.body;
       if (!(audioBody instanceof Buffer) || audioBody.length === 0) return res.status(400).json({ error: 'No audio received.' });
@@ -5676,8 +5668,26 @@ service cloud.firestore {
       // R1 voice M3: one deadline for the whole key loop — never start
       // a new attempt past it, and cap each attempt at the time left.
       const transcribeDeadline = Date.now() + TRANSCRIBE_OVERALL_TIMEOUT_MS;
-      for (const groqKey of groqKeys) {
+      for (const desc of groqKeys) {
         if (Date.now() >= transcribeDeadline) break;
+        const groqKey = desc.value;
+        const keyOwner = desc.ownerUid;
+        // M4: never send on a disabled/parked key, and reserve the
+        // daily use atomically before sending (refund on failure).
+        if (!(await isKeyUsable('groq', groqKey, keyOwner).catch(() => false))) continue;
+        if (desc.projectId) await setProjectId('groq', groqKey, desc.projectId, keyOwner).catch(() => undefined);
+        if (desc.group) await setKeyGroup('groq', groqKey, desc.group, keyOwner).catch(() => undefined);
+        const reserved = await reserveDailyUse('groq', groqKey, keyOwner).catch(() => false);
+        if (!reserved) {
+          lastError = { status: 429, message: 'Groq daily budget reached — resets midnight Pacific.' };
+          continue;
+        }
+        let refunded = false;
+        const refundOnce = async (): Promise<void> => {
+          if (refunded) return;
+          refunded = true;
+          await refundDailyUse('groq', groqKey, keyOwner).catch(() => undefined);
+        };
         const form = new FormData();
         form.append('file', new Blob([new Uint8Array(audioBody)], { type: req.headers['content-type'] || 'audio/webm' }), 'voice.webm');
         form.append('model', 'whisper-large-v3-turbo');
@@ -5694,7 +5704,8 @@ service cloud.firestore {
           // Network/timeout failure — record it (60 s cooldown, like
           // any other provider failure) and try the next key.
           // SEC-M3: transcription used to be invisible to key accounting.
-          await recordKeyFailure('groq', groqKey, { message: errMsg(err, 'Groq Whisper request failed.') }, googleSub).catch(() => { /* accounting must never fail the transcription */ });
+          await refundOnce();
+          await recordKeyFailure('groq', groqKey, { message: errMsg(err, 'Groq Whisper request failed.') }, keyOwner).catch(() => { /* accounting must never fail the transcription */ });
           lastError = { status: 502, message: errMsg(err, 'Groq Whisper request failed.') };
           continue;
         }
@@ -5702,7 +5713,7 @@ service cloud.firestore {
         if (r.ok) {
           // SEC-M3: a transcription is a real Groq use — record it so
           // the daily-budget gate and the Keys tab see voice traffic.
-          await recordKeySuccess('groq', groqKey, {}, googleSub).catch(() => { /* accounting must never fail the transcription */ });
+          await recordKeySuccess('groq', groqKey, { alreadyReserved: true }, keyOwner).catch(() => { /* accounting must never fail the transcription */ });
           return res.json({
             text: isRecord(j) && typeof j.text === 'string' ? j.text : '',
             language: isRecord(j) && typeof j.language === 'string' ? j.language : 'bn',
@@ -5714,7 +5725,8 @@ service cloud.firestore {
         // failure (401 disables the key, 429 parks it) so a dead Groq
         // key is not retried on every transcription call.
         const jErr = scrubKeyMaterial(isRecord(j) && isRecord(j.error) && typeof j.error.message === 'string' ? j.error.message : '');
-        await recordKeyFailure('groq', groqKey, { status: r.status, message: jErr || undefined }, googleSub).catch(() => { /* accounting must never fail the transcription */ });
+        await refundOnce();
+        await recordKeyFailure('groq', groqKey, { status: r.status, message: jErr || undefined }, keyOwner).catch(() => { /* accounting must never fail the transcription */ });
         // 429 / 5xx: the key (or Groq) is throttled — try the next key.
         if (r.status === 429 || r.status >= 500) {
           lastError = { status: r.status, message: jErr || `Groq Whisper failed (HTTP ${String(r.status)}).` };
