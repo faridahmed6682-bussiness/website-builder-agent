@@ -174,7 +174,10 @@ await check('poll get, snapshot download, tar and factory are all bounded', asyn
   const src = await readRepo('server/agent/antigravity.ts');
   assert.ok(src.includes('POLL_GET_TIMEOUT_MS = 30000'), 'poll GET timeout constant must exist');
   assert.ok(src.includes('get(interactionId, undefined, { timeout: POLL_GET_TIMEOUT_MS })'), 'the poll GET must pass its timeout in the options arg');
-  assert.ok(src.includes('AbortSignal.timeout(SNAPSHOT_DOWNLOAD_TIMEOUT_MS)'), 'the snapshot download must carry an abort signal');
+  // R2-P3-S20: the download timeout is also capped by the run's
+  // remaining budget and combined with the caller signal.
+  assert.ok(src.includes('Math.max(1, Math.min(SNAPSHOT_DOWNLOAD_TIMEOUT_MS, remainingMs()))'), 'the snapshot download must carry an abort signal capped by the remaining budget');
+  assert.ok(src.includes('AbortSignal.any([downloadTimeout, opts.signal])'), 'the snapshot download must honour the caller abort signal');
   assert.ok(src.includes('MAX_SNAPSHOT_BYTES = 200 * 1024 * 1024'), 'the snapshot must have a byte cap');
   assert.ok(src.includes('tarBytes.byteLength > MAX_SNAPSHOT_BYTES'), 'the cap must be enforced before writing');
   assert.ok(src.includes('{ timeout: TAR_TIMEOUT_MS }'), 'tar extraction must be bounded');
