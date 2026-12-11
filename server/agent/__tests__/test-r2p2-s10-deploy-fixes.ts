@@ -12,7 +12,8 @@
 //   L1  per-job persist chain: snapshots land in call order.
 //   L2  bare vs qualified repo names share the guard; branch case
 //       does not collide.
-//   L3  legacy-hook `triggered` holds ~2 min, message says so.
+//   L3  legacy-hook `triggered` holds ~2 min, message says so
+//       (owner pairing — C1b: a null pairing is refused earlier).
 //   L4  active-deploy cap refuses beyond MAX_ACTIVE_DEPLOYS.
 //   L5/L6 restore cap exempts in-flight jobs.
 //   L7  doc keys injective; identity checked on fetch.
@@ -44,6 +45,17 @@ process.chdir(TMP_DIR);
 const deploy = await import('../deployService.ts');
 const render = await import('../renderApi.ts');
 const { autoDeployWebsiteFromText } = await import('../websiteDeployer.ts');
+// C1b: the legacy env GitHub token and the legacy deploy hook are
+// owner-pairing-only — a null/malformed pairing resolves no token
+// and never fires the hook. The legacy-hook check (L3) therefore
+// runs as a recorded owner pairing (isolated registry file, same
+// pattern as test-deploy-status.ts); a null pairing must be refused.
+const OWNER_PAIRING = 'e5'.repeat(16);
+const { registerPairing, setPairingRegistryFileForTests, setPairingRegistryMirrorForTests } =
+  await import('../pairingRegistry.ts');
+setPairingRegistryFileForTests(path.join(TMP_DIR, 'pairings-r2p2-s10-test.json'));
+setPairingRegistryMirrorForTests(null);
+registerPairing(OWNER_PAIRING); // first registration claims ownership
 import type { Firestore } from 'firebase-admin/firestore';
 import type { DeployJob } from '../deployService.ts';
 
@@ -98,12 +110,16 @@ function jsonResponse(status: number, body: unknown): Response {
 
 // fetch stub: GitHub (hang or succeed) + legacy hook.
 let hangPush = false;
+let hookCalls = 0;
 const HOOK_URL = 'https://api.render.com/deploy/srv-hook?key=test';
 const realFetch = globalThis.fetch;
 globalThis.fetch = ((input: unknown, init?: RequestInit): Promise<Response> => {
   const url = input instanceof Request ? input.url : String(input);
   const method = (init?.method || 'GET').toUpperCase();
-  if (url === HOOK_URL && method === 'POST') return Promise.resolve(jsonResponse(200, {}));
+  if (url === HOOK_URL && method === 'POST') {
+    hookCalls += 1;
+    return Promise.resolve(jsonResponse(200, {}));
+  }
   if (url.startsWith('https://api.github.com/')) {
     if (url === 'https://api.github.com/user' && method === 'GET') {
       if (hangPush) return new Promise<Response>(() => {});
@@ -362,17 +378,34 @@ try {
     process.env.RENDER_API_KEY = '';
     process.env.RENDER_DEPLOY_HOOK_URL = HOOK_URL;
     hangPush = false;
-    deploy.clearDeployJobsForTests();
-    const before = Date.now();
-    const job = await deploy.startDeploy({ sessionId: 'session_test', repo: 'test-user/legacy-shop' });
-    const done = await waitStage(job.id, ['triggered', 'error', 'setup-needed']);
-    assert.equal(done.stage, 'triggered', done.error || done.message);
-    assert.ok(done.guardHoldUntil, 'explicit hold expiry must be set');
-    const holdMs = Date.parse(done.guardHoldUntil!) - before;
-    assert.ok(holdMs > 60_000 && holdMs <= deploy.UNTRACKED_DEPLOY_GUARD_TTL_MS + 30_000, `hold ${String(holdMs)}ms must be ~2min, not 30`);
-    assert.match(done.message, /held for 2 minutes/);
-    process.env.RENDER_DEPLOY_HOOK_URL = '';
-    deploy.clearDeployJobsForTests();
+    try {
+      // C1b: a null pairing gets neither the env GitHub token nor
+      // the owner's hook — refused as not-connected, hook unfired,
+      // and the setup steps must not offer the GITHUB_TOKEN env var
+      // (a non-owner cannot set a server env var at all).
+      deploy.clearDeployJobsForTests();
+      const anonJob = await deploy.startDeploy({ sessionId: 'session_test', repo: 'test-user/legacy-shop' });
+      const anon = await waitStage(anonJob.id, ['triggered', 'error', 'setup-needed']);
+      assert.equal(anon.stage, 'setup-needed', anon.error || anon.message);
+      assert.match(anon.error || '', /GitHub is not connected/, 'C1b: null pairing must not resolve the env token');
+      assert.doesNotMatch((anon.setupNeeded || []).join(' '), /GITHUB_TOKEN/, 'C1b: env-var alternative is owner-only');
+      assert.equal(hookCalls, 0, 'C1b: null pairing must never fire the legacy hook');
+      // The owner pairing keeps the legacy flow: env token push,
+      // then the hook, landing in `triggered` with the ~2min hold.
+      deploy.clearDeployJobsForTests();
+      const before = Date.now();
+      const job = await deploy.startDeploy({ sessionId: 'session_test', repo: 'test-user/legacy-shop', pairingId: OWNER_PAIRING });
+      const done = await waitStage(job.id, ['triggered', 'error', 'setup-needed']);
+      assert.equal(done.stage, 'triggered', done.error || done.message);
+      assert.equal(hookCalls, 1, 'owner deploy must fire the legacy hook exactly once');
+      assert.ok(done.guardHoldUntil, 'explicit hold expiry must be set');
+      const holdMs = Date.parse(done.guardHoldUntil!) - before;
+      assert.ok(holdMs > 60_000 && holdMs <= deploy.UNTRACKED_DEPLOY_GUARD_TTL_MS + 30_000, `hold ${String(holdMs)}ms must be ~2min, not 30`);
+      assert.match(done.message, /held for 2 minutes/);
+    } finally {
+      process.env.RENDER_DEPLOY_HOOK_URL = '';
+      deploy.clearDeployJobsForTests();
+    }
   });
 
   await check('L2: bare and qualified names share the guard; branch case stays distinct', async () => {
