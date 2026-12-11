@@ -56,6 +56,13 @@ const TTS_TIMEOUT_MS = 60000;
  * keys loop — without it, several stalled 60 s attempts stack up to
  * minutes of silence before the 502. */
 export const TTS_OVERALL_TIMEOUT_MS = 30_000;
+/** R2-P3-S18-L2: never START an attempt with less than this much of
+ * the overall budget left — a near-zero-budget attempt is aborted by
+ * the deadline signal almost immediately, and that self-inflicted
+ * abort used to be recorded as a provider/key failure, parking a
+ * healthy key for 60 s. (Scaled down for small test deadlines in
+ * speakText so a 300 ms overall budget can still attempt.) */
+export const TTS_MIN_ATTEMPT_BUDGET_MS = 2_000;
 /** Audit A20 M75: a TTS attempt leases its key for 2 min (covers the
  * 60 s per-attempt timeout) and releases it right after — TTS used to
  * ignore leasing entirely, so a TTS burst could 429 the key a live call
@@ -271,6 +278,10 @@ export async function speakText(text: string, opts: SpeakOptions = {}): Promise<
   // leasing/synthesising for a gone client.
   const overallMs = opts.overallTimeoutMs ?? TTS_OVERALL_TIMEOUT_MS;
   const deadline = Date.now() + overallMs;
+  // R2-P3-S18-L2: minimum budget to start an attempt (see
+  // TTS_MIN_ATTEMPT_BUDGET_MS), scaled so an explicitly small
+  // overall deadline still gets its first attempt.
+  const minAttemptBudgetMs = Math.max(0, Math.min(TTS_MIN_ATTEMPT_BUDGET_MS, overallMs / 2));
   const deadlineSignal = AbortSignal.timeout(overallMs);
   const timeoutError = (): TtsUpstreamError =>
     new TtsUpstreamError(502, `Gemini TTS timed out (${String(Math.round(overallMs / 1000))} s failover deadline).`);
@@ -352,8 +363,10 @@ export async function speakText(text: string, opts: SpeakOptions = {}): Promise<
     for (const desc of keys) {
       const key = desc.value;
       const keyOwner = desc.ownerUid;
-      // Audit A20 M76: never start a new attempt past the deadline.
-      if (Date.now() >= deadline) break outer;
+      // Audit A20 M76 + R2-P3-S18-L2: never start a new attempt past
+      // the deadline — or with so little budget left that the
+      // deadline abort is a foregone conclusion.
+      if (deadline - Date.now() < minAttemptBudgetMs) break outer;
       // Audit A20 M75: a key leased by another holder (e.g. a live call)
       // is skipped, not shared. M4: the lease is in the key's own
       // namespace (an injected store keeps its own scoping).
@@ -380,7 +393,16 @@ export async function speakText(text: string, opts: SpeakOptions = {}): Promise<
         if (refunded) return;
         refunded = true;
         await refundDailyUse('gemini', key, keyOwner).catch(() => undefined);
-      };      try {
+      };
+      try {
+        // R2-P3-S18-L2: leasing/reserving above also spends budget —
+        // re-check right before the send, refunding the reservation
+        // if the remaining budget no longer justifies an attempt.
+        if (deadline - Date.now() < minAttemptBudgetMs) {
+          lastError = timeoutError();
+          await refundOnce();
+          break outer;
+        }
         const result = await generateTtsAudio(model, key, spoken, voice, fetchImpl, deadlineSignal);
         await recordKeySuccess('gemini', key, { alreadyReserved: true }, keyOwner).catch(() => undefined);
         return result;
@@ -389,6 +411,16 @@ export async function speakText(text: string, opts: SpeakOptions = {}): Promise<
         if (!(err instanceof TtsUpstreamError)) {
           lastError = new TtsUpstreamError(502, 'Gemini TTS failed.');
           continue;
+        }
+        // R2-P3-S18-L2: our own overall-deadline abort (wrapped as a
+        // generic 502 by generateTtsAudio) is not a provider/key
+        // failure — do not recordKeyFailure/disable a healthy key
+        // for it. A real provider status (401/404/429/5xx response)
+        // still goes through the accounting below even if the
+        // deadline happened to fire at the same moment.
+        if (err.status === 502 && deadlineSignal.aborted) {
+          lastError = timeoutError();
+          break outer;
         }
         lastError = err;
         // C4: HTTP 404 is a model-level failure (retired model) — no key
@@ -419,7 +451,10 @@ export async function speakText(text: string, opts: SpeakOptions = {}): Promise<
       }
     }
   }
-  if (Date.now() >= deadline && !lastError) {
+  // R2-P3-S18-L2: no attempt ever started because the scan/lease
+  // phase spent the budget below the minimum attempt window — that
+  // is a timeout, not "busy" and not "failed on every key".
+  if (!lastError && deadline - Date.now() < minAttemptBudgetMs) {
     throw timeoutError();
   }
   // R2-P2-S18-L2: every usable key was leased by another holder —
