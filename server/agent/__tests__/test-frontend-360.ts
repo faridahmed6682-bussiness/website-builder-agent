@@ -205,7 +205,7 @@ function textControlHeightPx(classList: string, label: string): number {
 
 // --- C2: fallback input row (Image/Search modes) -------------------------
 check('C2: wrapper is p-3 below sm (336px available, not 312px)', () => {
-  mustContain(appSrc, 'className="p-3 sm:p-6 bg-gradient-to-t', 'fallback input wrapper');
+  mustContain(appSrc, 'className="p-3 sm:p-6 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:pb-[max(1.5rem,env(safe-area-inset-bottom))] bg-gradient-to-t', 'fallback input wrapper');
 });
 check('C2: left Plus cluster is px-2 below sm', () => {
   mustContain(appSrc, 'flex items-center gap-1 px-2 sm:px-3 py-2 border-r border-slate-800', 'left Plus cluster');
@@ -1056,7 +1056,10 @@ check('F6: collapsed bar is the last in-flow child (docked at the very bottom), 
   const banner = sandpackSrc.indexOf('bg-rose-950/90 border-b border-rose-500/40');
   const preview = sandpackSrc.indexOf("'flex-1 min-h-0 flex flex-col overflow-hidden'");
   const consoleBlock = sandpackSrc.indexOf('{showConsole && (');
-  const footer = sandpackSrc.indexOf('h-8 border-t border-slate-800/80 bg-[#18191d]');
+  // lastIndexOf: R2-P3-S26-L9 added a fullscreen timeout bar with
+  // the same classes BEFORE the console; the docked console bar is
+  // the LAST such bar in source order.
+  const footer = sandpackSrc.lastIndexOf('h-8 border-t border-slate-800/80 bg-[#18191d]');
   for (const [name, idx] of [['error banner', banner], ['preview wrapper', preview], ['console block', consoleBlock], ['footer bar', footer]] as const) {
     assert.ok(idx >= 0, `${name} not found in SandpackPreview source`);
   }
