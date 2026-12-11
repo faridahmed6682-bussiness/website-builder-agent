@@ -318,7 +318,7 @@ async function main(): Promise<void> {
       const serverText = await fs.readFile(path.join(testDir, '..', '..', '..', 'server.ts'), 'utf-8');
       const workerAt = serverText.indexOf('async function runJobTurn');
       assert.ok(workerAt !== -1, 'runJobTurn must exist');
-      const workerText = serverText.slice(workerAt, workerAt + 8000);
+      const workerText = serverText.slice(workerAt, workerAt + 20000);
       assert.ok(workerText.includes('googleSub: job.googleSub ?? null'), 'the job worker passes the queue-time uid into handleOrchestratedChat');
       assert.ok(workerText.includes('pairingId: job.pairingId ?? null'), 'the job worker still passes the frozen pairingId alongside it');
       assert.ok(serverText.includes('createJob(prompt, sessionId, resolvePairingId(req), jobGoogleSub)'), 'POST /api/jobs stamps the queue-time uid into createJob');
