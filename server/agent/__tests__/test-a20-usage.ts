@@ -187,6 +187,10 @@ await check('L103: two concurrent reserves at 999/1000 — exactly one succeeds'
     keyState.reserveDailyUse('groq', GROQ_B),
   ]);
   assert.strictEqual([a, b].filter(Boolean).length, 1, 'exactly one reserve may succeed at the boundary');
+  // R2-P3-S05-L4: GROQ_A was 401-disabled above — a persisted-
+  // disabled key must never reserve, so the winner is GROQ_B.
+  assert.strictEqual(a, false, 'disabled key must not reserve');
+  assert.strictEqual(b, true);
   assert.strictEqual(await keyState.providerUsesToday('groq'), 1000);
   // Refund the winner: the counter goes back to 999.
   await keyState.refundDailyUse('groq', a ? GROQ_A : GROQ_B);
@@ -202,9 +206,10 @@ await check('L103: reserve at the budget returns false (negative control)', asyn
 
 await check('L103: recordKeySuccess with alreadyReserved does not double-count', async () => {
   keyState.setProviderDayCountForTests('groq', 10);
-  assert.strictEqual(await keyState.reserveDailyUse('groq', GROQ_A), true);
+  // GROQ_B, not GROQ_A: GROQ_A is 401-disabled (R2-P3-S05-L4 gate).
+  assert.strictEqual(await keyState.reserveDailyUse('groq', GROQ_B), true);
   assert.strictEqual(await keyState.providerUsesToday('groq'), 11);
-  await keyState.recordKeySuccess('groq', GROQ_A, { alreadyReserved: true });
+  await keyState.recordKeySuccess('groq', GROQ_B, { alreadyReserved: true });
   assert.strictEqual(await keyState.providerUsesToday('groq'), 11);
   keyState.setProviderDayCountForTests('groq', 0);
 });
