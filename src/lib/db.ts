@@ -164,6 +164,12 @@ function closeDB(db: IDBDatabase): void {
 
 function openDB(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
+    // R2-P2-S27-L2: onblocked rejects, but the open request is not
+    // cancelled — when the other tab closes, onsuccess still fires.
+    // Track settlement so that late connection is closed at once
+    // instead of leaking (an untracked connection blocks the next
+    // version upgrade from another tab indefinitely).
+    let settled = false;
     if (typeof window === 'undefined') {
       reject(new Error('IndexedDB not supported in this environment'));
       return;
@@ -192,18 +198,161 @@ function openDB(): Promise<IDBDatabase> {
     // fall back (localStorage / toast) instead of sitting on an empty
     // chat with no error and no timeout.
     request.onblocked = () => {
+      settled = true;
       reject(new Error('IndexedDB upgrade blocked by an open connection in another tab'));
     };
 
     request.onsuccess = () => {
       const db = request.result;
+      if (settled) {
+        try { db.close(); } catch { /* already closed */ }
+        return;
+      }
+      settled = true;
       openDatabases.add(db);
       // If a newer version opens elsewhere, close promptly so its
       // upgrade transaction is not blocked on this connection.
       db.onversionchange = () => { closeDB(db); };
       resolve(db);
     };
-    request.onerror = () => { reject(request.error ?? new Error('IndexedDB request failed')); };
+    request.onerror = () => {
+      if (settled) return;
+      settled = true;
+      reject(request.error ?? new Error('IndexedDB request failed'));
+    };
+  });
+}
+
+// ---- localStorage fallback (R2-P2-S27-M3) -------------------------------
+// Saves/deletes land in `nexus_sessions_fallback` only while IndexedDB
+// throws; deletes also record a tombstone. The fallback used to never
+// be invalidated: once IDB recovered, outage changes vanished, and a
+// later IDB failure resurrected the stale snapshot wholesale. Now the
+// first successful IDB read reconciles it (merge, newest updatedAt
+// wins, tombstones delete) and clears both keys, so a fallback
+// snapshot never outlives a successful IDB read/write.
+const FALLBACK_KEY = 'nexus_sessions_fallback';
+const FALLBACK_DELETED_KEY = 'nexus_sessions_fallback_deleted';
+
+/** Parse the fallback snapshot — untrusted localStorage JSON, so a
+ * non-array / malformed rows yield [] / are dropped instead of being
+ * cast to ChatSession[] (R2-P2-S27-L8). */
+export function parseFallbackSessions(raw: string | null): ChatSession[] {
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((row): row is ChatSession =>
+      typeof row === 'object' && row !== null &&
+      typeof (row as ChatSession).id === 'string' && (row as ChatSession).id !== '' &&
+      typeof (row as ChatSession).title === 'string' &&
+      typeof (row as ChatSession).createdAt === 'number' &&
+      typeof (row as ChatSession).updatedAt === 'number' &&
+      Array.isArray((row as ChatSession).messages));
+  } catch {
+    return [];
+  }
+}
+
+function parseFallbackDeleted(raw: string | null): string[] {
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((id): id is string => typeof id === 'string' && id !== '');
+  } catch {
+    return [];
+  }
+}
+
+/** Merge IDB sessions with the outage fallback: tombstoned ids are
+ * gone, otherwise the newest updatedAt copy wins. Sorted newest
+ * first, like getAllSessions. */
+export function mergeFallbackSessions(
+  idbSessions: ChatSession[],
+  fallbackSessions: ChatSession[],
+  deletedIds: string[],
+): ChatSession[] {
+  const deleted = new Set(deletedIds);
+  const byId = new Map<string, ChatSession>();
+  for (const session of idbSessions) {
+    if (!deleted.has(session.id)) byId.set(session.id, session);
+  }
+  for (const session of fallbackSessions) {
+    if (deleted.has(session.id)) continue;
+    const existing = byId.get(session.id);
+    if (!existing || (session.updatedAt || 0) > (existing.updatedAt || 0)) {
+      byId.set(session.id, session);
+    }
+  }
+  return [...byId.values()].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+}
+
+interface FallbackState {
+  sessions: ChatSession[];
+  deletedIds: string[];
+  present: boolean;
+}
+
+function readFallback(): FallbackState {
+  try {
+    const rawSessions = localStorage.getItem(FALLBACK_KEY);
+    const rawDeleted = localStorage.getItem(FALLBACK_DELETED_KEY);
+    return {
+      sessions: parseFallbackSessions(rawSessions),
+      deletedIds: parseFallbackDeleted(rawDeleted),
+      present: rawSessions !== null || rawDeleted !== null,
+    };
+  } catch {
+    return { sessions: [], deletedIds: [], present: false };
+  }
+}
+
+function clearFallback(): void {
+  try { localStorage.removeItem('nexus_sessions_fallback'); } catch { /* blocked storage */ }
+  try { localStorage.removeItem(FALLBACK_DELETED_KEY); } catch { /* blocked storage */ }
+}
+
+/** After a successful IDB save/delete of one session, drop its stale
+ * fallback copy (and any tombstone) so a later reconcile cannot undo
+ * the write. Other sessions' outage changes stay for reconciliation. */
+function pruneFallbackEntry(id: string): void {
+  const fallback = readFallback();
+  if (!fallback.present) return;
+  const sessions = fallback.sessions.filter((session) => session.id !== id);
+  const deletedIds = fallback.deletedIds.filter((deletedId) => deletedId !== id);
+  try {
+    if (sessions.length === 0 && deletedIds.length === 0) {
+      clearFallback();
+      return;
+    }
+    localStorage.setItem(FALLBACK_KEY, JSON.stringify(sessions));
+    localStorage.setItem(FALLBACK_DELETED_KEY, JSON.stringify(deletedIds));
+  } catch { /* blocked storage — reconcile still merges newest-wins */ }
+}
+
+/** Delete a session + its checkpoint + checkpoint history in one
+ * transaction (R2-P2-S27-L3: delete used to leave the full chat/HTML
+ * in the checkpoint stores forever). */
+function deleteSessionStores(db: IDBDatabase, id: string): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const transaction = db.transaction(
+      [STORE_NAME, CHECKPOINT_STORE, CHECKPOINT_HISTORY_STORE],
+      'readwrite',
+    );
+    transaction.objectStore(STORE_NAME).delete(id);
+    transaction.objectStore(CHECKPOINT_STORE).delete(id);
+    const historyRequest = transaction
+      .objectStore(CHECKPOINT_HISTORY_STORE)
+      .index('sessionId')
+      .getAll(id) as IDBRequest<CheckpointHistoryEntry[]>;
+    historyRequest.onsuccess = () => {
+      const historyStore = transaction.objectStore(CHECKPOINT_HISTORY_STORE);
+      for (const entry of historyRequest.result) historyStore.delete(entry.key);
+    };
+    transaction.oncomplete = () => { resolve(); };
+    transaction.onerror = () => { reject(transaction.error ?? new Error('IndexedDB request failed')); };
+    transaction.onabort = () => { reject(transaction.error ?? new Error('IndexedDB transaction aborted')); };
   });
 }
 
@@ -211,51 +360,100 @@ export async function getAllSessions(): Promise<ChatSession[]> {
   try {
     const db = await openDB();
     try {
-      return await new Promise<ChatSession[]>((resolve, reject) => {
+      const results = await new Promise<ChatSession[]>((resolve, reject) => {
         const transaction = db.transaction(STORE_NAME, 'readonly');
         const store = transaction.objectStore(STORE_NAME);
         const request = store.getAll() as IDBRequest<ChatSession[]>;
-        let results: ChatSession[] = [];
+        let rows: ChatSession[] = [];
         request.onsuccess = () => {
-          results = request.result;
+          rows = request.result;
           // Sort descending by updatedAt
-          results.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+          rows.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
         };
         request.onerror = () => { reject(request.error ?? new Error('IndexedDB request failed')); };
         // Request success is not a commit — resolve only when the
         // transaction completes (slice-24 L2).
-        transaction.oncomplete = () => { resolve(results); };
+        transaction.oncomplete = () => { resolve(rows); };
         transaction.onerror = () => { reject(transaction.error ?? new Error('IndexedDB request failed')); };
         transaction.onabort = () => { reject(transaction.error ?? new Error('IndexedDB transaction aborted')); };
       });
+      // R2-P2-S27-M3: IDB is back — reconcile any outage fallback
+      // into IDB once, then clear it.
+      const fallback = readFallback();
+      if (!fallback.present) return results;
+      const merged = mergeFallbackSessions(results, fallback.sessions, fallback.deletedIds);
+      try {
+        const idbById = new Map(results.map((session) => [session.id, session]));
+        const winners = merged.filter((session) => {
+          const inIdb = idbById.get(session.id);
+          return !inIdb || (session.updatedAt || 0) > (inIdb.updatedAt || 0);
+        });
+        if (winners.length > 0 || fallback.deletedIds.length > 0) {
+          await new Promise<void>((resolve, reject) => {
+            const transaction = db.transaction(
+              [STORE_NAME, CHECKPOINT_STORE, CHECKPOINT_HISTORY_STORE],
+              'readwrite',
+            );
+            const store = transaction.objectStore(STORE_NAME);
+            for (const session of winners) store.put(session);
+            for (const deletedId of fallback.deletedIds) {
+              store.delete(deletedId);
+              transaction.objectStore(CHECKPOINT_STORE).delete(deletedId);
+              const historyRequest = transaction
+                .objectStore(CHECKPOINT_HISTORY_STORE)
+                .index('sessionId')
+                .getAll(deletedId) as IDBRequest<CheckpointHistoryEntry[]>;
+              historyRequest.onsuccess = () => {
+                const historyStore = transaction.objectStore(CHECKPOINT_HISTORY_STORE);
+                for (const entry of historyRequest.result) historyStore.delete(entry.key);
+              };
+            }
+            transaction.oncomplete = () => { resolve(); };
+            transaction.onerror = () => { reject(transaction.error ?? new Error('IndexedDB request failed')); };
+            transaction.onabort = () => { reject(transaction.error ?? new Error('IndexedDB transaction aborted')); };
+          });
+        }
+        clearFallback();
+      } catch (err) {
+        // Reconcile write failed — keep the fallback for the next
+        // successful read, but still return the merged view.
+        console.warn('IndexedDB fallback reconcile failed, keeping fallback:', err);
+      }
+      return merged;
     } finally { closeDB(db); }
   } catch (err) {
     console.warn('IndexedDB getAllSessions failed, falling back to localStorage:', err);
-    try {
-      const raw = localStorage.getItem('nexus_sessions_fallback');
-      return raw ? (JSON.parse(raw) as ChatSession[]) : [];
-    } catch {
-      return [];
-    }
+    const fallback = readFallback();
+    return mergeFallbackSessions([], fallback.sessions, fallback.deletedIds);
   }
 }
 
 export async function getSession(id: string): Promise<ChatSession | null> {
   try {
     const db = await openDB();
+    let result: ChatSession | null;
     try {
-      return await new Promise<ChatSession | null>((resolve, reject) => {
+      result = await new Promise<ChatSession | null>((resolve, reject) => {
         const transaction = db.transaction(STORE_NAME, 'readonly');
         const store = transaction.objectStore(STORE_NAME);
         const request = store.get(id) as IDBRequest<ChatSession | undefined>;
-        let result: ChatSession | null = null;
-        request.onsuccess = () => { result = request.result ?? null; };
+        let row: ChatSession | null = null;
+        request.onsuccess = () => { row = request.result ?? null; };
         request.onerror = () => { reject(request.error ?? new Error('IndexedDB request failed')); };
-        transaction.oncomplete = () => { resolve(result); };
+        transaction.oncomplete = () => { resolve(row); };
         transaction.onerror = () => { reject(transaction.error ?? new Error('IndexedDB request failed')); };
         transaction.onabort = () => { reject(transaction.error ?? new Error('IndexedDB transaction aborted')); };
       });
     } finally { closeDB(db); }
+    // An outage save/delete may be newer than IDB until the next
+    // getAllSessions reconcile (R2-P2-S27-M3).
+    const fallback = readFallback();
+    if (fallback.deletedIds.includes(id)) return null;
+    const fallbackCopy = fallback.sessions.find((session) => session.id === id);
+    if (fallbackCopy && (!result || (fallbackCopy.updatedAt || 0) > (result.updatedAt || 0))) {
+      return fallbackCopy;
+    }
+    return result;
   } catch (err) {
     console.warn('IndexedDB getSession failed, checking fallback:', err);
     try {
@@ -283,18 +481,20 @@ export async function saveSession(session: ChatSession): Promise<void> {
         transaction.onabort = () => { reject(transaction.error ?? new Error('IndexedDB transaction aborted')); };
       });
     } finally { closeDB(db); }
+    pruneFallbackEntry(session.id);
     return;
   } catch (err) {
     console.warn('IndexedDB saveSession failed, saving to fallback:', err);
     try {
-      const all = await getAllSessions();
-      const idx = all.findIndex(s => s.id === session.id);
-      if (idx >= 0) {
-        all[idx] = session;
-      } else {
-        all.unshift(session);
-      }
-      localStorage.setItem('nexus_sessions_fallback', JSON.stringify(all));
+      const fallback = readFallback();
+      const sessions = fallback.sessions.filter((s) => s.id !== session.id);
+      sessions.unshift(session);
+      localStorage.setItem(FALLBACK_KEY, JSON.stringify(sessions));
+      // Saving resurrects the id — drop any outage tombstone for it.
+      localStorage.setItem(
+        FALLBACK_DELETED_KEY,
+        JSON.stringify(fallback.deletedIds.filter((deletedId) => deletedId !== session.id)),
+      );
     } catch {
       // Fallback write failed (e.g. storage full or unavailable);
       // the session change is dropped silently.
@@ -306,23 +506,23 @@ export async function deleteSession(id: string): Promise<void> {
   try {
     const db = await openDB();
     try {
-      await new Promise<void>((resolve, reject) => {
-        const transaction = db.transaction(STORE_NAME, 'readwrite');
-        const store = transaction.objectStore(STORE_NAME);
-        const request = store.delete(id);
-        request.onerror = () => { reject(request.error ?? new Error('IndexedDB request failed')); };
-        transaction.oncomplete = () => { resolve(); };
-        transaction.onerror = () => { reject(transaction.error ?? new Error('IndexedDB request failed')); };
-        transaction.onabort = () => { reject(transaction.error ?? new Error('IndexedDB transaction aborted')); };
-      });
+      await deleteSessionStores(db, id);
     } finally { closeDB(db); }
+    pruneFallbackEntry(id);
     return;
   } catch (err) {
     console.warn('IndexedDB deleteSession failed:', err);
     try {
-      const all = await getAllSessions();
-      const filtered = all.filter(s => s.id !== id);
-      localStorage.setItem('nexus_sessions_fallback', JSON.stringify(filtered));
+      // Record a tombstone so the delete is applied to IDB (sessions
+      // + checkpoints) at the next successful read, instead of the
+      // session resurrecting when IDB recovers (R2-P2-S27-M3/L3).
+      const fallback = readFallback();
+      const sessions = fallback.sessions.filter((s) => s.id !== id);
+      const deletedIds = fallback.deletedIds.includes(id)
+        ? fallback.deletedIds
+        : [...fallback.deletedIds, id];
+      localStorage.setItem(FALLBACK_KEY, JSON.stringify(sessions));
+      localStorage.setItem(FALLBACK_DELETED_KEY, JSON.stringify(deletedIds));
     } catch {
       // Fallback write failed (e.g. storage full or unavailable);
       // the stale fallback entry is left in place.

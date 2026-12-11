@@ -294,7 +294,8 @@ try {
 
   await check('derive: unicode task -> ASCII-only branch, never protected', async () => {
     const branch = deriveRepoWorkBranch('owner/repo', undefined, 'исправить 🐛 баг');
-    assert.strictEqual(branch, 'repo-work/task');
+    // R2-P2-S27-M4: hashed fallback, not the shared 'repo-work/task'.
+    assert.match(branch, /^repo-work\/task-[0-9a-f]{8}$/);
     assert.ok(/^[\x00-\x7F]+$/.test(branch), branch);
     assert.strictEqual(isProtectedBranch(branch), false);
   });

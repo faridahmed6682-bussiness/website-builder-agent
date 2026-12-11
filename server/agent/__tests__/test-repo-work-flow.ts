@@ -277,7 +277,9 @@ try {
 
   await check('derive: unicode folds to ASCII, non-Latin falls back', async () => {
     assert.strictEqual(deriveRepoWorkBranch('owner/repo', undefined, 'fix café bug'), 'repo-work/fix-cafe-bug');
-    assert.strictEqual(deriveRepoWorkBranch('owner/repo', undefined, 'исправить 🐛 баг'), 'repo-work/task');
+    // R2-P2-S27-M4: a non-Latin task no longer collapses onto the shared
+    // 'repo-work/task' branch — it carries a hash of the full task text.
+    assert.match(deriveRepoWorkBranch('owner/repo', undefined, 'исправить 🐛 баг'), /^repo-work\/task-[0-9a-f]{8}$/);
   });
 
   // -----------------------------------------------------------------------

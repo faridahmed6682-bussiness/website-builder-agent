@@ -14,6 +14,17 @@
 export function isStopRequest(text: string): boolean {
   const t = (text || '').trim().toLowerCase();
   if (!t) return false;
-  if (t.includes('থাম') || t.includes('বন্ধ কর') || t.includes('কাজ বন্ধ')) return true;
-  return /(?<![A-Za-z0-9-])(stop|stopped|stopping|cancel|cancelled|canceled|cancelling|canceling)(?![A-Za-z0-9-])/i.test(t);
+  // R2-P2-S27-L7: strip NEGATED stop phrases first — "don't stop, keep
+  // going" / "বন্ধ করো না, চালিয়ে যাও" ask to CONTINUE, and matching
+  // them cancelled the running build. Only the negated phrase is
+  // removed, so "stop, don't cancel the other one" still stops, and
+  // "না, বন্ধ করো" (no — stop it) still matches: Bengali negation
+  // follows the verb, English negation precedes it.
+  const cleaned = t
+    .replace(/\b(?:don't|dont|do not|never)\s+(?:stop|stopped|stopping|cancel|cancelled|canceled|cancelling|canceling)\b/g, ' ')
+    .replace(/(?:কাজ\s+)?বন্ধ(?:\s+\S+)?\s+না(?=\s|$|[।.!?,])/g, ' ')
+    .replace(/থাম\S*\s+না(?=\s|$|[।.!?,])/g, ' ')
+    .replace(/\b(?:stop|cancel)\s+(?:(?:koro|kor|korben|kore)\s+)?na\b/g, ' ');
+  if (cleaned.includes('থাম') || cleaned.includes('বন্ধ কর') || cleaned.includes('কাজ বন্ধ')) return true;
+  return /(?<![A-Za-z0-9-])(stop|stopped|stopping|cancel|cancelled|canceled|cancelling|canceling)(?![A-Za-z0-9-])/i.test(cleaned);
 }

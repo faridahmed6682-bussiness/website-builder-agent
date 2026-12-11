@@ -21,7 +21,7 @@
 // derived or hardcoded in the client — and is carried through so a future
 // admin panel can reuse it. No admin panel is built here.
 
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import {
   GoogleAuthProvider,
   onAuthStateChanged,
@@ -164,11 +164,18 @@ export function useGoogleAuth(): GoogleAuthState {
   const [configured, setConfigured] = useState(isFirebaseConfigured);
   const [signingIn, setSigningIn] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // R2-P2-S27-M5: identity generation. Every refresh/signIn/signOut
+  // (and unmount) bumps it; only the latest generation may setUser.
+  // Without this a slow probe started before sign-out resolved after
+  // it and resurrected the signed-out profile (wrong pool scoping),
+  // and a stale null probe could clear a fresh sign-in.
+  const generationRef = useRef(0);
 
   // Re-reads the Firebase ID token and re-fetches the server connection.
   // Best-effort, mirroring GitHubConnectButton.refresh(): a failed probe
   // clears the session (signed out on first load).
   const refresh = useCallback(async (): Promise<void> => {
+    const generation = ++generationRef.current;
     try {
       const idToken = await getFreshGoogleIdToken();
       const { profile, mismatch } = await fetchConnection(idToken);
@@ -187,14 +194,14 @@ export function useGoogleAuth(): GoogleAuthState {
           const data = await parseJsonSafe(res);
           const aligned = res.ok ? asGoogleUserProfile(data) : null;
           if (aligned) {
-            setUser(aligned);
+            if (generation === generationRef.current) setUser(aligned);
             return;
           }
         } catch { /* fall through to the slot profile */ }
       }
-      setUser(profile);
+      if (generation === generationRef.current) setUser(profile);
     } catch {
-      setUser(null);
+      if (generation === generationRef.current) setUser(null);
     }
   }, []);
 
@@ -224,12 +231,16 @@ export function useGoogleAuth(): GoogleAuthState {
     });
     return () => {
       cancelled = true;
+      // Invalidate any in-flight probe so it cannot setUser after
+      // unmount (same generation guard as sign-in/out).
+      generationRef.current += 1;
       unsubscribe();
     };
   }, [refresh]);
 
   const signIn = useCallback(async (): Promise<void> => {
     if (signingIn) return;
+    generationRef.current += 1;
     setError(null);
     setSigningIn(true);
     try {
@@ -255,6 +266,9 @@ export function useGoogleAuth(): GoogleAuthState {
       }
       const profile = asGoogleUserProfile(data);
       if (!profile) throw new Error('Google sign-in succeeded but the server returned no profile.');
+      // Invalidate probes started during the popup (onAuthStateChanged
+      // fires refresh) so a late null cannot clear this sign-in.
+      generationRef.current += 1;
       setUser(profile);
     } catch (err: unknown) {
       // A Firebase popup error carries a machine code — map it to a
@@ -274,6 +288,9 @@ export function useGoogleAuth(): GoogleAuthState {
   // cleared from localStorage for the session itself (nothing was
   // stored); the per-account key list is server-side.
   const signOut = useCallback(async (): Promise<void> => {
+    // Invalidate in-flight probes first: none may resurrect the
+    // profile after this sign-out clears it.
+    generationRef.current += 1;
     setError(null);
     try {
       const auth = getFirebaseAuth();
@@ -305,6 +322,7 @@ export function useGoogleAuth(): GoogleAuthState {
       } catch (err: unknown) {
         setError(err instanceof Error ? err.message : 'Failed to sign out of Google');
       }
+      generationRef.current += 1;
       setUser(null);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to sign out of Google');

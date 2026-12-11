@@ -334,6 +334,11 @@ export class LiveCallClient {
    * was still live. end() already emitted 'idle' for its own call,
    * so the stale loop has nothing left to report. */
   private startEpoch = 0;
+  /** R2-P2-S27-M1: epoch of the start() run that currently owns
+   * audioImpl. A stale run's cleanup must only stop audio it still
+   * owns — after a replacement call starts, audioImpl (even the same
+   * injected instance) belongs to the new call. */
+  private audioOwnerEpoch = 0;
   /** Audit A20 M78: set when the server rejects the session as pool-full
    * before `ready` — start() then fails fast instead of wake-retrying. */
   private poolFullMessage: string | null = null;
@@ -453,7 +458,14 @@ export class LiveCallClient {
     // WS attempt (and the permission prompt follows the user's tap).
     const audio = this.audio ?? new BrowserLiveCallAudio();
     this.audioImpl = audio;
+    this.audioOwnerEpoch = epoch;
     if (!(await this.startMic(audio, epoch))) return false;
+    if (this.isEnded() || epoch !== this.startEpoch) {
+      // Mic opened after end()/a replacement start — stop only audio
+      // this run still owns, report nothing.
+      this.cleanupOwnAudio(epoch);
+      return false;
+    }
 
     if (this.prepareConnectFn) {
       let prep: { ok: true } | { ok: false; message: string };
@@ -465,14 +477,14 @@ export class LiveCallClient {
       if (this.isEnded() || epoch !== this.startEpoch) {
         // R2-P1-S18-M3: stale run — end() already reported 'idle'
         // for this call, so report nothing; a new call's UI must
-        // never see this run's post-await 'idle'. R2-P2-S18-M3: and
-        // do NOT cleanupAudio() here — end() already stopped this
-        // run's mic, and a restarted call sharing audioImpl owns it
-        // now; cleaning up would mute the new call.
+        // never see this run's post-await 'idle'. Cleanup is
+        // ownership-scoped (S27 cleanupOwnAudio) so a restarted call
+        // sharing audioImpl keeps its mic (S18-M3).
+        this.cleanupOwnAudio(epoch);
         return false;
       }
       if (!prep.ok) {
-        this.cleanupAudio();
+        this.cleanupOwnAudio(epoch);
         this.fail(prep.message);
         return false;
       }
@@ -481,6 +493,7 @@ export class LiveCallClient {
     for (let attempt = 1; attempt <= this.maxAttempts; attempt += 1) {
       if (this.isEnded() || epoch !== this.startEpoch) {
         // R2-P1-S18-M3: stale run — see the prepareConnect check above.
+        this.cleanupOwnAudio(epoch);
         return false;
       }
       const ready = await this.connectOnce();
@@ -494,6 +507,7 @@ export class LiveCallClient {
       }
       if (this.isEnded() || epoch !== this.startEpoch) {
         // R2-P1-S18-M3: stale run — see the prepareConnect check above.
+        this.cleanupOwnAudio(epoch);
         return false;
       }
       // Audit A20 M78: a full pool can never succeed until someone hangs
@@ -501,7 +515,7 @@ export class LiveCallClient {
       // wake-retry sleeps telling the user the service is waking up.
       const poolFullMessage = this.takePoolFullMessage();
       if (poolFullMessage) {
-        this.cleanupAudio();
+        this.cleanupOwnAudio(epoch);
         this.fail(poolFullMessage);
         return false;
       }
@@ -511,7 +525,7 @@ export class LiveCallClient {
       // burning the wake-retry sleeps.
       const authFailedMessage = this.takeAuthFailedMessage();
       if (authFailedMessage) {
-        this.cleanupAudio();
+        this.cleanupOwnAudio(epoch);
         this.fail(authFailedMessage);
         return false;
       }
@@ -528,16 +542,19 @@ export class LiveCallClient {
         if (this.isEnded() || epoch !== this.startEpoch) {
           // R2-P1-S18-M3: stale run — the wake-retry sleep resolved
           // after end() (the exact case: end during the 5/15/30 s
-          // wait, then a new call started). Report nothing, and do
-          // not cleanupAudio() (R2-P2-S18-M3 — see above).
+          // wait, then a new call started). Report nothing.
+          this.cleanupOwnAudio(epoch);
           return false;
         }
         if (!(await this.startMic(audio, epoch))) return false;
+        if (this.isEnded() || epoch !== this.startEpoch) {
+          this.cleanupOwnAudio(epoch);
+          return false;
+        }
         this.setState('connecting');
       }
     }
-    if (this.isEnded() || epoch !== this.startEpoch) return false;
-    this.cleanupAudio();
+    this.cleanupOwnAudio(epoch);
     // R1 voice H2: prefer the server's specific pre-ready diagnosis
     // (no-keys / keys-unavailable / setup-timeout) over the generic
     // message — the generic is kept only when no server message arrived
@@ -560,16 +577,20 @@ export class LiveCallClient {
       if (this.isEnded() || epoch !== this.startEpoch) return false;
       return true;
     } catch (err) {
-      // R2-P1-S18-M3 + R2-P2-S18-M3: the call was ended (or a new
-      // one started) while the mic was starting — report nothing;
-      // end() already put the UI at 'idle', and a stale 'mic
-      // denied'/'cancelled' error must never fail a replacement call.
-      if (this.isEnded() || epoch !== this.startEpoch) return false;
+      // R2-P1-S18-M3 / R2-P2-S27-M1: the call was ended (or replaced)
+      // while the mic was starting — report nothing; end() already put
+      // the UI at 'idle', and a stale 'mic denied' error must never
+      // clear (or stop the audio of) a replacement call. isEnded()
+      // alone is not enough: the replacement start() reset it.
+      if (this.isEnded() || epoch !== this.startEpoch) {
+        this.cleanupOwnAudio(epoch);
+        return false;
+      }
       if (err instanceof Error && err.message === 'MIC_CANCELLED') return false;
       const message = err instanceof Error && err.message === 'MIC_DENIED'
         ? LIVE_MIC_DENIED_MESSAGE
         : LIVE_MIC_UNAVAILABLE_MESSAGE;
-      this.cleanupAudio();
+      this.cleanupOwnAudio(epoch);
       this.fail(message);
       return false;
     }
@@ -921,6 +942,13 @@ export class LiveCallClient {
       clearTimeout(this.watchdog);
       this.watchdog = null;
     }
+  }
+
+  /** Stop mic/playback only when `epoch` still owns audioImpl
+   * (R2-P2-S27-M1) — a stale start() run must never silence the
+   * replacement call that took the audio over. */
+  private cleanupOwnAudio(epoch: number): void {
+    if (this.audioOwnerEpoch === epoch) this.cleanupAudio();
   }
 
   private cleanupAudio(): void {

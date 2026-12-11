@@ -69,12 +69,24 @@ function slugifyTask(task?: string): string {
   return folded.replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
 }
 
+/** True when slugifying loses task text: after accent folding, any
+ * remaining non-ASCII letter/digit (Bengali, CJK, Cyrillic…) is dropped
+ * from the slug, so distinct tasks can derive the same branch
+ * (R2-P2-S27-M4). Mirrors the server. */
+function slugLosesTaskText(task?: string): boolean {
+  const folded = (task ?? '').normalize('NFD').replace(/[̀-ͯ]/g, '');
+  return /[^\x00-\x7F]/.test(folded.replace(/[^\p{L}\p{N}]/gu, ''));
+}
+
 /**
  * Derive the push branch for a repo-work run. Format:
  *   repo-work/issue-<n>-<task-slug>   (with an issue)
  *   repo-work/<task-slug>             (task only)
  *   repo-work/issue-<n>               (issue, empty task)
  *   repo-work/task                    (empty task, no issue)
+ * A task whose text the ASCII slug drops (e.g. Bengali-only, or mixed
+ * "fix <Bengali>") gets a short hash of the FULL task text appended
+ * (R2-P2-S27-M4), so distinct such tasks never share one branch/PR.
  * Deterministic, ASCII-only, at most 70 chars, no trailing dash,
  * never main/master (the 'repo-work/' prefix makes that structural).
  */
@@ -89,7 +101,11 @@ export function deriveRepoWorkBranchPreview(
   let branch = 'repo-work/';
   if (hasIssue) branch += `issue-${Math.trunc(issueNumber as number)}`;
   if (slug) branch += `${hasIssue ? '-' : ''}${slug}`;
+  else if ((task ?? '').trim()) branch += `${hasIssue ? '-' : ''}task`;
   else if (!hasIssue) branch += 'task';
+  if ((task ?? '').trim() && (!slug || slugLosesTaskText(task))) {
+    branch += `-${sha256Hex(task as string).slice(0, 8)}`;
+  }
   if (branch.length > REPO_WORK_BRANCH_MAX_LEN) {
     // L-s09 mirror (server/agent/repoWork.ts): a bare truncation can
     // collide — two different long tasks sharing a ~60-char prefix
@@ -181,8 +197,17 @@ export function isValidRepoWorkButtonRequest(
 ): boolean {
   const parts = (repo || '').trim().split('/');
   if (parts.length !== 2) return false;
-  if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/.test(parts[0])) return false;
-  if (!/^[A-Za-z0-9_.-]+$/.test(parts[1]) || /^\.+$/.test(parts[1])) return false;
+  // R2-P2-S27-L5: GitHub's owner rule — alphanumeric or single hyphens,
+  // never leading/trailing/consecutive, at most 39 chars. Repo names
+  // are at most 100 chars, never '.'/'..'-only, and never start with
+  // '.' or '-' ('.github' is the one real leading-dot repo). Without
+  // this the UI previewed a branch and allow-listed junk like
+  // 'owner/..' that only failed later server-side.
+  if (!/^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/.test(parts[0])) return false;
+  if (parts[1].length > 100) return false;
+  if (!/^[A-Za-z0-9_.-]+$/.test(parts[1])) return false;
+  if (/^\.+$/.test(parts[1])) return false;
+  if ((parts[1].startsWith('.') || parts[1].startsWith('-')) && parts[1] !== '.github') return false;
   // File-path guard (audit fix, FreeAI): "types/ecommerce.ts" is a
   // file reference, not a repo — without this the button showed a
   // branch preview and only failed loudly server-side.

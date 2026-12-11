@@ -273,12 +273,35 @@ function readKeyList(storageKey: string): KeyConfig[] {
     if (!raw) return [];
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-    // localStorage data is untrusted — keep only rows shaped like a key.
-    return parsed.filter((k): k is KeyConfig =>
-      typeof k === 'object' && k !== null &&
-      typeof (k as KeyConfig).id === 'string' &&
-      typeof (k as KeyConfig).apiKey === 'string',
-    );
+    // localStorage data is untrusted — keep only rows shaped like a
+    // key (R2-P2-S27-L8: id+apiKey alone let legacy/corrupt rows with
+    // undefined provider/model/name into the chat POST and Keys UI).
+    // Provider must be a known catalog id; isActive/rpmLimit default
+    // instead of flowing through as undefined.
+    const providers = new Set(PROVIDER_CATALOG.map((preset) => preset.id));
+    const out: KeyConfig[] = [];
+    for (const row of parsed) {
+      if (typeof row !== 'object' || row === null) continue;
+      const k = row as Partial<KeyConfig>;
+      if (typeof k.id !== 'string' || !k.id) continue;
+      if (typeof k.apiKey !== 'string' || !k.apiKey) continue;
+      if (typeof k.provider !== 'string' || !providers.has(k.provider)) continue;
+      if (typeof k.name !== 'string' || !k.name) continue;
+      if (typeof k.model !== 'string' || !k.model) continue;
+      out.push({
+        ...k,
+        id: k.id,
+        apiKey: k.apiKey,
+        provider: k.provider,
+        name: k.name,
+        model: k.model,
+        isActive: typeof k.isActive === 'boolean' ? k.isActive : true,
+        rpmLimit: typeof k.rpmLimit === 'number' && Number.isFinite(k.rpmLimit) && k.rpmLimit > 0
+          ? k.rpmLimit
+          : 15,
+      });
+    }
+    return out;
   } catch (err) {
     console.error('Failed to parse local API keys:', err);
     return [];

@@ -133,7 +133,9 @@ class FakeAudio implements LiveCallAudio {
   micStarted = false;
   micStarts = 0;
   micStopped = false;
+  micStopCalls = 0;
   playbackStopped = false;
+  playbackStopCalls = 0;
   played: Array<{ pcm: Int16Array; sampleRate: number }> = [];
   failMicWith: Error | null = null;
   private onFrame: ((pcm: Int16Array) => void) | null = null;
@@ -153,6 +155,7 @@ class FakeAudio implements LiveCallAudio {
 
   stopMic(): void {
     this.micStopped = true;
+    this.micStopCalls += 1;
   }
 
   playAudio(pcm: Int16Array, sampleRate: number): void {
@@ -161,6 +164,7 @@ class FakeAudio implements LiveCallAudio {
 
   stopPlayback(): void {
     this.playbackStopped = true;
+    this.playbackStopCalls += 1;
   }
 
   driveFrame(pcm: Int16Array): void {
@@ -565,6 +569,65 @@ async function main(): Promise<void> {
     check('stale start() reports no error after end() (S18 M3)', () => {
       assert.strictEqual(cb.errors.length, 0);
     });
+  }
+
+
+  // 5a2. R2-P2-S27-M1: the S18-M3 stale-run cleanup must not stop the
+  //      REPLACEMENT call's mic/playback. Call A sleeps in wake-retry,
+  //      the user ends A and starts B (B connects and listens), then
+  //      A's sleep resolves — its cleanup used to stop B's audio while
+  //      B's UI still showed listening.
+  {
+    const fakes: FakeSocket[] = [];
+    const audio = new FakeAudio();
+    const { cb, handlers } = makeCallbacks();
+    let releaseSleep: () => void = () => undefined;
+    const sleepGate = new Promise<void>((resolve) => { releaseSleep = resolve; });
+    let sleepEntered = false;
+    let socketCount = 0;
+    const client = new LiveCallClient(handlers, {
+      audio,
+      socketFactory: (): WebSocket => {
+        const fake = new FakeSocket();
+        fakes.push(fake);
+        socketCount += 1;
+        if (socketCount === 1) {
+          queueMicrotask(() => { fake.emitOpen(); fake.emitError(); });
+        }
+        return fake as unknown as WebSocket;
+      },
+      origin: 'https://example.onrender.com',
+      maxAttempts: 3,
+      wakeDelaysMs: [5000, 15000],
+      sleep: () => { sleepEntered = true; return sleepGate; },
+    });
+    const startedA = client.start();
+    for (let i = 0; i < 100 && !sleepEntered; i += 1) await sleep(10);
+    assert.ok(sleepEntered, 'call A wake-retry sleep entered');
+    client.end();
+    const startedB = client.start();
+    for (let i = 0; i < 100 && fakes.length < 2; i += 1) await sleep(10);
+    assert.strictEqual(fakes.length, 2, 'call B opened its socket');
+    fakes[1].emitOpen();
+    fakes[1].emitMessage({ type: 'ready' });
+    assert.strictEqual(await startedB, true, 'call B connected');
+    assert.strictEqual(client.currentState, 'listening');
+    const micStopsBefore = audio.micStopCalls;
+    const playbackStopsBefore = audio.playbackStopCalls;
+    const statesBefore = cb.states.length;
+    releaseSleep();
+    assert.strictEqual(await startedA, false);
+    await sleep(10);
+    check('stale call A cleanup does not stop replacement call B mic (S27 M1)', () => {
+      assert.strictEqual(audio.micStopCalls, micStopsBefore);
+      assert.strictEqual(audio.playbackStopCalls, playbackStopsBefore);
+    });
+    check('replacement call B stays listening after stale A resolves (S27 M1)', () => {
+      assert.strictEqual(client.currentState, 'listening');
+      assert.strictEqual(cb.states.length, statesBefore);
+      assert.strictEqual(cb.errors.length, 0);
+    });
+    client.end();
   }
 
   // 5b. Pool-full (audit A20 M78): a pre-ready pool-full error fails fast

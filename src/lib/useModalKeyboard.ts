@@ -144,6 +144,10 @@ export function useModalKeyboard(
     const entry: OpenModalEntry = { close: () => { onCloseRef.current(); } };
     openModals.push(entry);
     const onKeyDown = (e: KeyboardEvent) => {
+      // R2-P2-S27-L9: Escape/Tab during IME composition belongs to the
+      // composition (e.g. cancelling a Bengali candidate), not the
+      // dialog — closing the whole dialog on it loses the form.
+      if (e.isComposing) return;
       // R3 S05 F1: focus trap — Tab / Shift+Tab cycles within the dialog
       // instead of escaping into the page behind the backdrop.
       // R4 S05 M1: the R3 S05 F6 topmost-only guard was Escape-only, so
@@ -185,6 +189,10 @@ export function useModalKeyboard(
       document.removeEventListener('keydown', onKeyDown);
       const idx = openModals.indexOf(entry);
       if (idx >= 0) openModals.splice(idx, 1);
+      // R2-P2-S27-L9: a LOWER modal closing programmatically while a
+      // top modal is still open must not steal focus behind the top
+      // dialog — focus return only runs when no modal remains.
+      if (openModals.length > 0) return;
       // Focus return: the trigger may be hidden by now (the phone More
       // menu closes when the dialog opens), so only focus it when it is
       // still laid out; otherwise fall back to the given control(s).

@@ -378,11 +378,21 @@ export function repoWorkRequestMatchesCheckpoint(
 /** Task text → branch slug: Unicode folds to ASCII (café → cafe),
  * anything not [a-z0-9] becomes '-', runs collapse, edges trimmed.
  * Non-Latin text folds to nothing (''), and the caller falls back to
- * 'task'. Stop-words are KEPT ('fix the login bug' →
+ * 'task' plus a hash of the full task (R2-P2-S27-M4). Stop-words are
+ * KEPT ('fix the login bug' →
  * 'fix-the-login-bug'). */
 function slugifyRepoWorkTask(task?: string): string {
   const folded = (task ?? '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
   return folded.replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+}
+
+/** True when slugifying loses task text: after accent folding, any
+ * remaining non-ASCII letter/digit (Bengali, CJK, Cyrillic…) is dropped
+ * from the slug, so distinct tasks can derive the same branch
+ * (R2-P2-S27-M4). Mirrors the client preview. */
+function slugLosesRepoWorkTaskText(task?: string): boolean {
+  const folded = (task ?? '').normalize('NFD').replace(/[̀-ͯ]/g, '');
+  return /[^\x00-\x7F]/.test(folded.replace(/[^\p{L}\p{N}]/gu, ''));
 }
 
 /** Max total branch length (git allows 255; 70 keeps branch names
@@ -396,6 +406,9 @@ export const MAX_REPO_WORK_BRANCH_LEN = 70;
  *   repo-work/<task-slug>             (task only)
  *   repo-work/issue-<n>               (issue, empty task)
  *   repo-work/task                    (empty task, no issue)
+ * A task whose text the ASCII slug drops (e.g. Bengali-only, or mixed
+ * "fix <Bengali>") gets a short hash of the FULL task text appended
+ * (R2-P2-S27-M4), so distinct such tasks never share one branch/PR.
  * Deterministic (same inputs → same branch), ASCII-only, at most 70
  * chars, no trailing dash, never main/master — the 'repo-work/' prefix
  * makes a protected result structurally impossible, and the caller
@@ -416,7 +429,11 @@ export function deriveRepoWorkBranch(repo: string, issueNumber?: number, task?: 
   let branch = 'repo-work/';
   if (hasIssue) branch += `issue-${Math.trunc(issueNumber as number)}`;
   if (slug) branch += `${hasIssue ? '-' : ''}${slug}`;
+  else if ((task ?? '').trim()) branch += `${hasIssue ? '-' : ''}task`;
   else if (!hasIssue) branch += 'task';
+  if ((task ?? '').trim() && (!slug || slugLosesRepoWorkTaskText(task))) {
+    branch += `-${crypto.createHash('sha256').update(task as string).digest('hex').slice(0, 8)}`;
+  }
   if (branch.length > MAX_REPO_WORK_BRANCH_LEN) {
     // L-s09: a bare truncation can collide — two different long tasks
     // sharing a ~60-char prefix derive the identical branch, so the

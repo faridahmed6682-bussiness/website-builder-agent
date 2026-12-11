@@ -190,6 +190,11 @@ var Biz = (function () {
   }
   function csvCell(v) {
     var s = String(v == null ? '' : v);
+    // Formula-injection guard: visitor-submitted name/subject/message
+    // cells starting with =, +, -, @ (or tab/CR before them) would run
+    // as a spreadsheet formula when the owner opens the export — a
+    // leading single quote forces text.
+    if (/^\\s*[=+\\-@\\t\\r]/.test(s)) s = "'" + s;
     if (/[",\\n]/.test(s)) return '"' + s.replace(/"/g, '""') + '"';
     return s;
   }
