@@ -43,7 +43,7 @@ import { keyFingerprint, fingerprintPrefix, reserveDailyUse, refundDailyUse } fr
 import { scrubKeyMaterial } from '../agent/keyScrub.ts';
 import { callProvider, NonSerializableRequestBodyError, type RouterChatRequest } from './providers.ts';
 import { isOwnerKey } from '../agent/sessionOwnership.ts';
-import { readCappedBodyText, readCappedBodyTextOrThrow } from '../agent/cappedBody.ts';
+import { readCappedBodyText } from '../agent/cappedBody.ts';
 
 // Memory-fix R6: streaming byte cap for non-stream provider bodies
 // (1 MB). A completion body is max_tokens-bounded in practice, but a
@@ -945,7 +945,20 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
             // that then exceeded the 1 MB cap as both a success and a
             // failure (the catch below records the failure). Only a
             // body read within the cap is a served turn.
-            const text = await readCappedBodyTextOrThrow(res, ROUTER_BODY_MAX_BYTES, `Model ${model} response`);
+            // Merge reconciliation with R2-P1-S05-L1: a delivered-but-
+            // oversize reply still consumed provider quota, so its use
+            // stays counted and the healthy key is not parked — the
+            // turn throws the size-cap error (model failure recorded
+            // in the catch) with no refund and no key failure.
+            const capped = await readCappedBodyText(res, ROUTER_BODY_MAX_BYTES);
+            if (capped.truncated) {
+              // Delivered: count the key use once and keep the key live
+              // (no model success — the catch records the model failure).
+              await recordRouterKeySuccess(key.id, { alreadyReserved: true }, key.googleSub ?? req.googleSub ?? undefined, key.key);
+              successRecorded = true;
+              throw new Error(`Model ${model} response exceeds the ${String(Math.round(ROUTER_BODY_MAX_BYTES / 1024 / 1024))} MB size cap`);
+            }
+            const text = capped.text;
             recordModelSuccess(model);
             await recordRouterKeySuccess(key.id, { alreadyReserved: true }, key.googleSub ?? req.googleSub ?? undefined, key.key);
             try {

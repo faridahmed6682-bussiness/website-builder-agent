@@ -14,8 +14,9 @@
 //       failure) instead of 502; Retry-After to midnight Pacific.
 //   L1: a provider-sent SSE error event mid-stream is a failed turn
 //       (onStreamError fires, no usage row).
-//   L2: a non-stream body that exceeds the 1 MB cap is a failure only —
-//       no success is recorded for it.
+//   L2: a non-stream body that exceeds the 1 MB cap throws and records
+//       no success; the delivered use stays counted, key stays live
+//       (merge-reconciled with R2-P1-S05-L1).
 //   L3: a 400/404 does not park the key (a 500 still does).
 //   L4: cancelling the metered stream with the stall reason reports the
 //       failure and records no usage; a plain cancel keeps the old
@@ -89,12 +90,14 @@ async function check(name: string, fn: () => Promise<void> | void): Promise<void
 const realFetch = globalThis.fetch;
 type FetchMode = 'ok' | 'fail-400' | 'fail-404' | 'fail-500' | 'big-body';
 let fetchMode: FetchMode = 'ok';
+let providerFetchCalls = 0;
 const okBody = JSON.stringify({ choices: [{ message: { content: 'hello' } }], usage: { prompt_tokens: 10, completion_tokens: 5 } });
 globalThis.fetch = (input: unknown, init?: unknown): Promise<Response> => {
   const url = input instanceof Request ? input.url : String(input);
   if (url.startsWith('http://127.0.0.1')) {
     return (realFetch as (a: unknown, b?: unknown) => Promise<Response>)(input, init);
   }
+  providerFetchCalls += 1;
   switch (fetchMode) {
     case 'ok':
       return Promise.resolve(new Response(okBody, { status: 200, headers: { 'Content-Type': 'application/json' } }));
@@ -260,8 +263,15 @@ await check('L3: a 404 does not park the key either', async () => {
   assert.strictEqual(rowA?.uses, 0, 'a 404 turn must not count as a use');
 });
 
-// --- L2: body over the 1 MB cap is a failure only, never a success ----------
-await check('L2: a >1 MB body is recorded as a failure only (uses stay 0)', async () => {
+// --- L2: body over the 1 MB cap is never a served success ------------------
+// Merge reconciliation with R2-P1-S05-L1: the provider DID deliver (quota
+// consumed), so the use stays counted exactly once and the healthy key is
+// not parked; the turn still throws and no success is recorded. (S23 alone
+// refunded to uses=0 + cooldown; S05 alone recorded success at headers.
+// Reconciled: counted once, key live, failure thrown.)
+await check('L2: a >1 MB body throws, counts each delivered use once, key stays live', async () => {
+  const usesBefore = (await keyStatusRow(await keyIdForValue(GEM_A)))?.uses ?? 0;
+  const fetchesBefore = providerFetchCalls;
   fetchMode = 'big-body';
   let thrown: unknown;
   try {
@@ -275,8 +285,13 @@ await check('L2: a >1 MB body is recorded as a failure only (uses stay 0)', asyn
   assert.ok(/size cap/i.test(thrown.message), `the throw must name the size cap, got: ${thrown.message}`);
   const rowA = await keyStatusRow(await keyIdForValue(GEM_A));
   assert.ok(rowA, 'GEM_A must still be listed');
-  assert.strictEqual(rowA.uses, 0, 'an over-cap turn must not count as a success (uses must stay 0)');
-  assert.strictEqual(rowA.status, 'cooldown', `the over-cap failure itself is still recorded, got status ${rowA.status}`);
+  // The chain attempts several models across both seeded keys; each
+  // delivered send counts once on its own key (exact-once per send is
+  // pinned single-key in test-slice05-key-pools R2-L1). Here: the uses
+  // must have risen (no refund back to the pre-turn level).
+  assert.ok(providerFetchCalls > fetchesBefore, 'the provider must have been called');
+  assert.ok(rowA.uses > usesBefore, `delivered over-cap sends stay counted (uses ${String(usesBefore)} -> ${String(rowA.uses)}, no refund)`);
+  assert.strictEqual(rowA.status, 'live', `the healthy key must not be parked for an oversize reply, got status ${rowA.status}`);
 });
 
 // --- L6: success must not clear a persisted disable --------------------------
