@@ -9,8 +9,11 @@
 // the 32 MB total budget is enforced with skipped[] reporting; a
 // normal project collects lazy (paths+sizes) and pushes byte-identical
 // blobs; a file that grows past 1 MB or vanishes between collect and
-// upload is skipped+reported, not buffered or fatal; the github_release
-// 100 MB cap is unchanged and its upload streams from disk.
+// upload is skipped+reported, not buffered or fatal; a file swapped
+// for a symlink to outside the project after collect is skipped, never
+// followed (P09); the github_release 100 MB cap is unchanged, its
+// upload streams from disk, and its upload_url is validated
+// (https + uploads.github.com) before the token is attached (P09).
 import assert from 'node:assert';
 import fs from 'node:fs/promises';
 import { existsSync } from 'node:fs';
@@ -192,6 +195,42 @@ try {
     assert.strictEqual(blobs.length, 1, 'oversize/vanished files never reach the blob API');
   });
 
+  await check('file swapped for a symlink after collect is skipped, never followed (P09)', async () => {
+    const dir = path.join(TMP_DIR, 'projects', 'swap');
+    await fs.mkdir(dir, { recursive: true });
+    await fs.writeFile(path.join(dir, 'index.html'), '<html>ok</html>\n');
+    await fs.writeFile(path.join(dir, 'swapped.js'), 'console.log("clean");\n');
+    // Secret OUTSIDE the project: if the upload read followed the
+    // swapped-in symlink, these bytes would be pushed under the
+    // clean repoPath swapped.js to a possibly public repo.
+    const secretMarker = 'OUTSIDE-PROJECT-SECRET-MARKER';
+    const outside = path.join(TMP_DIR, 'outside-secret.txt');
+    await fs.writeFile(outside, secretMarker + '\n');
+    const { files } = await collectProjectDir(dir);
+    assert.strictEqual(files.length, 2);
+    await fs.rm(path.join(dir, 'swapped.js'));
+    await fs.symlink(outside, path.join(dir, 'swapped.js'));
+    blobs.length = 0;
+    const result = await pushFilesToGitHub({
+      token: 'test-token',
+      owner: 'test-user',
+      repo: 'my-shop',
+      branch: 'main',
+      message: 'deploy',
+      files,
+    });
+    assert.strictEqual(result.filesPushed, 1, 'only index.html pushes');
+    assert.ok(
+      result.skipped.some((x) => x === 'swapped.js (symlink at upload)'),
+      `symlink swap must be skipped+reported: ${result.skipped.join(', ')}`,
+    );
+    assert.strictEqual(blobs.length, 1, 'symlinked file never reaches the blob API');
+    assert.ok(
+      !blobs.some((b) => b.content.includes(secretMarker)),
+      'outside-project bytes must never be pushed',
+    );
+  });
+
   await check('github_release: 100 MB cap unchanged, upload streams (R06-6)', async () => {
     const nexus = await import('../nexusTools.ts');
     // Sparse 101 MiB asset at the workspace root: stat-rejected before
@@ -228,6 +267,35 @@ try {
     assert.ok(src.includes('rel.upload_url'), 'upload must target the release upload_url');
     assert.ok(!src.includes('octokit.rest.repos.uploadReleaseAsset'), 'Octokit whole-buffer upload must be gone');
     assert.ok(!src.includes('assetBuf'), 'no retained asset Buffer may remain');
+    assert.ok(
+      src.includes('validateReleaseUploadUrl(rel.upload_url)'),
+      'upload_url must be validated before the token is attached (P09)',
+    );
+  });
+
+  await check('release upload_url validation: https + uploads.github.com only (P09)', async () => {
+    const nexus = await import('../nexusTools.ts');
+    const validate = nexus.validateReleaseUploadUrl;
+    assert.strictEqual(typeof validate, 'function', 'validator must be exported');
+    const legit = 'https://uploads.github.com/repos/o/r/releases/1/assets';
+    assert.strictEqual(validate(legit + '{?name,label}'), legit, 'template stripped, legit host passes');
+    assert.strictEqual(validate(legit), legit, 'plain legit URL passes');
+    const rejected: unknown[] = [
+      'http://uploads.github.com/repos/o/r/releases/1/assets{?name,label}', // not https
+      'https://evil.example/repos/o/r/releases/1/assets{?name,label}', // wrong host
+      'https://uploads.github.com.evil.example/assets{?name,label}', // suffix trick
+      'https://uploads.github.com@evil.example/assets{?name,label}', // userinfo trick
+      'https://user:pass@uploads.github.com/assets{?name,label}', // embedded credentials
+      'https://uploads.github.com:8443/assets{?name,label}', // non-443 port
+      'https://api.github.com/repos/o/r/releases/1/assets{?name,label}', // api host is not the upload host
+      '',
+      undefined,
+      null,
+      'not a url',
+    ];
+    for (const bad of rejected) {
+      assert.strictEqual(validate(bad), null, `must reject: ${String(bad)}`);
+    }
   });
 } finally {
   globalThis.fetch = realFetch;

@@ -4,6 +4,7 @@
 // (path guard) + GitHubRepoCreator.kt. Auth: GITHUB_TOKEN env or the
 // one-click connected token (see githubAuth.ts) — never in code.
 import fs from 'fs/promises';
+import { constants as fsConstants } from 'fs';
 import path from 'path';
 import { Octokit } from 'octokit';
 import { getGitHubConnection, getGitHubToken, normalizePairingId } from './githubAuth.ts';
@@ -35,6 +36,53 @@ export const COLLECT_MAX_FILE_BYTES = 1024 * 1024;
  * `skipped[]` like the 500-file cap. 32 MB is far above a real built
  * site (usually <5 MB) and bounds 5 concurrent deploys' upload work. */
 export const COLLECT_MAX_TOTAL_BYTES = 32 * 1024 * 1024;
+
+/**
+ * RAM S08 security fix (P09 audit): read one lazy-collected file at
+ * upload time, symlink-safe and size-capped. The collect->upload window
+ * spans network calls, so the path may have been swapped since collect:
+ * plain stat+readFile followed symlinks (a swapped-in link to a secret
+ * outside the project would be pushed under its clean repoPath) and a
+ * file growing between stat and read was buffered whole before the
+ * length check. O_NOFOLLOW makes a symlink fail the open (ELOOP)
+ * instead of being followed; O_NONBLOCK keeps a swapped-in FIFO from
+ * blocking the open; the handle is fstat'd (regular file, <=1 MB) and
+ * then read into a buffer capped at 1 MB+1, so growth mid-read is
+ * detected without ever buffering more than the cap + 1 byte.
+ * Returns the bytes, or the skipped[] suffix explaining the drop.
+ */
+async function readLazyUploadFile(
+  sourcePath: string,
+): Promise<{ buf: Buffer } | { skipSuffix: string }> {
+  let handle: Awaited<ReturnType<typeof fs.open>>;
+  try {
+    handle = await fs.open(
+      sourcePath,
+      fsConstants.O_RDONLY | fsConstants.O_NONBLOCK | (fsConstants.O_NOFOLLOW ?? 0),
+    );
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    return { skipSuffix: code === 'ELOOP' ? '(symlink at upload)' : '(unreadable at upload)' };
+  }
+  try {
+    const st = await handle.stat();
+    if (!st.isFile()) return { skipSuffix: '(unreadable at upload)' };
+    if (st.size > COLLECT_MAX_FILE_BYTES) return { skipSuffix: '(>1 MB)' };
+    const buf = Buffer.alloc(COLLECT_MAX_FILE_BYTES + 1);
+    let offset = 0;
+    while (offset < buf.length) {
+      const { bytesRead } = await handle.read(buf, offset, buf.length - offset, offset);
+      if (bytesRead === 0) break;
+      offset += bytesRead;
+    }
+    if (offset > COLLECT_MAX_FILE_BYTES) return { skipSuffix: '(>1 MB)' };
+    return { buf: buf.subarray(0, offset) };
+  } catch {
+    return { skipSuffix: '(unreadable at upload)' };
+  } finally {
+    await handle.close().catch(() => {});
+  }
+}
 
 export interface PushResult {
   repoUrl: string;
@@ -408,26 +456,17 @@ export async function pushFilesToGitHub(opts: {
         skipped.push(`${f.repoPath} (no content)`);
         continue;
       }
-      // Re-stat before reading: the file may have grown past the
-      // per-file cap (or vanished) between collect and upload. Skip
-      // and report it like every other drop instead of buffering it
-      // whole or failing the whole deploy for one file.
-      let buf: Buffer;
-      try {
-        const st = await fs.stat(f.sourcePath);
-        if (!st.isFile() || st.size > COLLECT_MAX_FILE_BYTES) {
-          skipped.push(`${f.repoPath} (>1 MB)`);
-          continue;
-        }
-        buf = await fs.readFile(f.sourcePath);
-      } catch {
-        skipped.push(`${f.repoPath} (unreadable at upload)`);
+      // The file may have grown past the per-file cap, vanished, or
+      // been swapped for a symlink between collect and upload. Read
+      // it symlink-safe and capped (readLazyUploadFile); skip and
+      // report it like every other drop instead of buffering it
+      // whole, following the link, or failing the whole deploy.
+      const lazy = await readLazyUploadFile(f.sourcePath);
+      if (!('buf' in lazy)) {
+        skipped.push(`${f.repoPath} ${lazy.skipSuffix}`);
         continue;
       }
-      if (buf.length > COLLECT_MAX_FILE_BYTES) {
-        skipped.push(`${f.repoPath} (>1 MB)`);
-        continue;
-      }
+      const buf = lazy.buf;
       isBinary = isBinary ?? isBinaryPath(f.repoPath, buf);
       content = isBinary ? buf.toString('base64') : buf.toString('utf-8');
     }

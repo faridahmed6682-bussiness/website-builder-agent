@@ -1575,6 +1575,38 @@ async function execGithubActions(args: ToolArgs, pairingId?: string | null): Pro
   }
 }
 
+/**
+ * RAM S08 security fix (P09 audit): validate a release's upload_url
+ * before the GitHub Bearer token is attached to the streamed asset
+ * upload. The old Octokit uploadReleaseAsset used Octokit's hardcoded
+ * uploads.github.com endpoint; the streamed upload trusts the host the
+ * createRelease response names, so a spoofed/compromised response
+ * could exfiltrate the token. Require https + exactly
+ * uploads.github.com (no userinfo, no non-443 port) and return the
+ * template-stripped base URL, or null to fail into the release
+ * rollback path without sending anything.
+ */
+export function validateReleaseUploadUrl(raw: unknown): string | null {
+  const base = String(raw || '').replace(/\{\?name,label\}$/, '');
+  if (!base) return null;
+  let url: URL;
+  try {
+    url = new URL(base);
+  } catch {
+    return null;
+  }
+  if (
+    url.protocol !== 'https:' ||
+    url.hostname !== 'uploads.github.com' ||
+    url.username ||
+    url.password ||
+    (url.port !== '' && url.port !== '443')
+  ) {
+    return null;
+  }
+  return base;
+}
+
 async function execGithubRelease(args: ToolArgs, pairingId?: string | null): Promise<ToolResult> {
   try {
     const missing = missingGithubField(args, ['owner', 'repo', 'tag']);
@@ -1698,8 +1730,10 @@ async function execGithubRelease(args: ToolArgs, pairingId?: string | null): Pro
         // validated above. A file that changes size mid-upload fails
         // the request (length mismatch) and rolls back below, instead
         // of silently publishing different bytes than were validated.
-        const uploadBase = String(rel.upload_url || '').replace(/\{\?name,label\}$/, '');
-        if (!uploadBase) throw new Error('GitHub did not return an upload URL for the release.');
+        // P09: never attach the Bearer token to an unvalidated host —
+        // a bad upload_url fails here and rolls the release back.
+        const uploadBase = validateReleaseUploadUrl(rel.upload_url);
+        if (!uploadBase) throw new Error('GitHub returned an unexpected upload URL for the release — refusing to send the token to an unvalidated host.');
         const uploadUrl = `${uploadBase}?name=${encodeURIComponent(assetName)}`;
         const stream = assetHandle.createReadStream();
         const res = await fetch(uploadUrl, {
