@@ -1,0 +1,453 @@
+// Worker-side MCP RPC executor (RAM two-service split, S07).
+//
+// The worker service holds NO Firebase / key-pool / GitHub env at rest
+// (DESIGN-two-service.md). For each RPC the API side — after its
+// owner/pairing/signed-out gates, which stay API-side and are NOT
+// re-implemented here — sends the spawn credentials for this one
+// (uid, pairing, server) in the request body over TLS. This module:
+//
+//   - validates serverId against the registry allow-list (defence in
+//     depth: the worker trusts only the secret-authenticated API, but
+//     a serverId outside KNOWN_SERVER_IDS is still refused, and there
+//     is no path from the request body to a spawned command — command
+//     and entry always come from the allow-listed def),
+//   - validates the runtimeKey shape (uid::pairing::credHash — see
+//     buildMcpRuntimeKey in server/mcp/remoteTransport.ts), so two
+//     users / pairings / credential sets can never share a child,
+//   - validates env keys against the def's declared env-spec names
+//     (a request cannot inject arbitrary env like NODE_OPTIONS or
+//     LD_PRELOAD into a child) and spawnArgs against a per-server
+//     flag allow-list (supabase --project-ref/--read-only, sentry
+//     --skills inspect; nothing else, ever — argv is ps-visible, so
+//     no credential may ride it either),
+//   - hands env+spawnArgs to the existing McpClientManager as the
+//     spawn credentials for that one start. Creds live only in the
+//     child process env and in a consume-and-clear closure until the
+//     spawn attempt settles; they are never persisted and never
+//     logged (log lines carry server id + outcome code only).
+//
+// Wiring (S05): internalRoutes registers POST /internal/mcp/list and
+// POST /internal/mcp/call (secret header + role gate live there) and
+// delegates via registerMcpHandler — the merge wires exactly one
+// line in the worker boot: registerMcpHandler(mcpRpcHandler).
+// MERGE NOTE: S05's validateMcpBody must also pass `spawnArgs`
+// through (it currently drops unknown fields); until it does, the
+// supabase/sentry fail-safes in validateSpawnArgs keep spawns
+// read-only. This module is self-contained (no internalRoutes
+// import) so the coordinator can merge it independently.
+import {
+  McpClientManager,
+  type McpCallResult,
+  type McpTransportFactory,
+} from '../mcp/client.ts';
+import { getServerDef, isKnownServerId, listServerDefs } from '../mcp/registry.ts';
+import {
+  MCP_MAX_ARGS_JSON_CHARS,
+  type McpListedTool,
+  type McpServerDef,
+  type McpSpawnCredentials,
+} from '../mcp/types.ts';
+
+/** One RPC request body (POST /internal/mcp/list | /internal/mcp/call).
+ * `env`/`spawnArgs` are the per-call spawn credentials the API side
+ * resolved from the user's own config — spawn-env only, never stored.
+ * `tool`/`args` are call-only. */
+export interface McpRpcRequest {
+  serverId: string;
+  runtimeKey: string;
+  env?: Record<string, string>;
+  spawnArgs?: string[];
+  tool?: string;
+  args?: Record<string, unknown>;
+}
+
+export type McpRpcListBody =
+  | { ok: true; tools: McpListedTool[] }
+  | { ok: false; error: string };
+
+export type McpRpcCallBody =
+  | { ok: true; result: McpCallResult }
+  | { ok: false; error: string };
+
+/** Handler result S05's internalRoutes can send verbatim. Outer
+ * ok=false means the RPC itself was refused BEFORE any MCP work ran
+ * (validation) — the API side may safely fall back to local
+ * execution. A tool-level failure is { ok:true, result:{ok:false} }:
+ * the call may have executed, so the API side must NOT retry it. */
+export interface McpRpcResponse<T> {
+  status: number;
+  body: T;
+}
+
+export interface McpExecutorDeps {
+  /** Test hook: manager to serve from (default: worker singleton). */
+  manager?: McpClientManager;
+  /** Test hook: base defs (default: registry allow-list). Hooks and
+   * env specs are stripped either way — see workerBaseDef. */
+  defs?: McpServerDef[];
+  /** Test hook: transport factory for the default manager. */
+  transportFactory?: McpTransportFactory;
+}
+
+const RUNTIME_KEY_SEGMENT = /^[A-Za-z0-9._-]{1,128}$/;
+const CRED_HASH_SEGMENT = /^[0-9a-f]{16,64}$/;
+const SUPABASE_PROJECT_REF = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const MAX_ENV_VALUE_CHARS = 8_192;
+const MAX_TOOL_NAME_CHARS = 128;
+
+/** Parse + validate `uid::pairing::credHash`. Both uid and pairing
+ * are mandatory: a key without them could share a credential-holding
+ * child across users, so it is refused rather than defaulted. The
+ * credHash segment makes a credential/config change spawn a fresh
+ * child instead of reusing one holding the old token (the old child
+ * is then unreachable and idle-evicts). Returns null when malformed;
+ * the key itself is never logged (the pairing segment is
+ * bearer-equivalent). */
+export function parseMcpRuntimeKey(
+  runtimeKey: unknown,
+): { uid: string; pairingId: string; credHash: string } | null {
+  if (typeof runtimeKey !== 'string') return null;
+  const parts = runtimeKey.split('::');
+  if (parts.length !== 3) return null;
+  const [uid, pairingId, credHash] = parts;
+  if (!RUNTIME_KEY_SEGMENT.test(uid) || !RUNTIME_KEY_SEGMENT.test(pairingId)) return null;
+  if (!CRED_HASH_SEGMENT.test(credHash)) return null;
+  return { uid, pairingId, credHash };
+}
+
+/** Base def for the worker: the allow-listed def with its credential
+ * hook REMOVED. The registry hooks read Firestore / stored OAuth
+ * tokens, which the worker must never do (no such env at rest);
+ * credentials arrive per-RPC instead. Env specs stay — they are the
+ * allow-list of env NAMES a request may set. */
+function workerBaseDef(def: McpServerDef): McpServerDef {
+  return { ...def, resolveCredentials: undefined };
+}
+
+let defaultManager: McpClientManager | null = null;
+let defaultBaseDefs: Map<string, McpServerDef> | null = null;
+
+function executorState(deps?: McpExecutorDeps): {
+  manager: McpClientManager;
+  baseDefs: Map<string, McpServerDef>;
+} {
+  if (deps?.manager || deps?.defs || deps?.transportFactory) {
+    const baseDefs = new Map(
+      (deps.defs ?? listServerDefs()).map((d) => [d.id, workerBaseDef(d)]),
+    );
+    const manager = deps.manager ?? new McpClientManager({
+      defs: [...baseDefs.values()],
+      transportFactory: deps.transportFactory,
+    });
+    return { manager, baseDefs };
+  }
+  if (!defaultManager || !defaultBaseDefs) {
+    defaultBaseDefs = new Map(listServerDefs().map((d) => [d.id, workerBaseDef(d)]));
+    // Lazy singleton: constructing the manager spawns nothing.
+    defaultManager = new McpClientManager({ defs: [...defaultBaseDefs.values()] });
+  }
+  return { manager: defaultManager, baseDefs: defaultBaseDefs };
+}
+
+/** Validate the request env against the def's env-spec names.
+ * Unknown keys (NODE_OPTIONS, LD_PRELOAD, …) and missing required
+ * credentials refuse the RPC before any spawn. Values are checked
+ * for shape only — never logged, never echoed in the error. */
+function validateEnv(
+  def: McpServerDef,
+  env: unknown,
+): { ok: true; env: Record<string, string> } | { ok: false; error: string } {
+  if (env === undefined) env = {};
+  if (!env || typeof env !== 'object' || Array.isArray(env)) {
+    return { ok: false, error: 'env must be an object' };
+  }
+  const allowed = new Map((def.env ?? []).map((spec) => [spec.name, spec]));
+  const out: Record<string, string> = {};
+  for (const [name, value] of Object.entries(env as Record<string, unknown>)) {
+    if (!allowed.has(name)) {
+      return { ok: false, error: `env var ${name} is not allowed for server ${def.id}` };
+    }
+    if (typeof value !== 'string' || value.length > MAX_ENV_VALUE_CHARS || value.includes('\0')) {
+      return { ok: false, error: `env var ${name} has an invalid value` };
+    }
+    if (value) out[name] = value;
+  }
+  for (const spec of def.env ?? []) {
+    if (spec.required && !out[spec.name]) {
+      return { ok: false, error: `MCP server ${def.id} is not configured for this user (missing ${spec.name})` };
+    }
+  }
+  return { ok: true, env: out };
+}
+
+/** Validate spawn args against the per-server flag allow-list. Only
+ * two servers take hook-supplied flags at all (supabase project-ref /
+ * read-only, sentry skills); every other server must send none. For
+ * sentry the inspect flag is FORCED: it is the only read-only
+ * enforcement for that server, so a request omitting it gets it
+ * appended rather than spawning the write-capable default listing. */
+function validateSpawnArgs(
+  def: McpServerDef,
+  spawnArgs: unknown,
+): { ok: true; spawnArgs: string[] } | { ok: false; error: string } {
+  // Fail-safe: spawnArgs ABSENT (undefined) is not the same as an
+  // explicit [] (API resolved writes-on). The API always sends the
+  // array; absence means an intermediary dropped the field (S05's
+  // validateMcpBody as committed does not pass spawnArgs through —
+  // the merge must add it). For supabase, --read-only is the only
+  // spawn-time write enforcement, so absence forces it rather than
+  // spawning write-capable by accident. Sentry is forced below the
+  // same way.
+  if (spawnArgs === undefined && def.id === 'supabase') {
+    return { ok: true, spawnArgs: ['--read-only'] };
+  }
+  if (spawnArgs === undefined) spawnArgs = [];
+  if (!Array.isArray(spawnArgs) || spawnArgs.some((a) => typeof a !== 'string')) {
+    return { ok: false, error: 'spawnArgs must be an array of strings' };
+  }
+  const args = spawnArgs as string[];
+  if (def.id === 'sentry') {
+    if (args.length === 0) return { ok: true, spawnArgs: ['--skills', 'inspect'] };
+    if (args.length === 2 && args[0] === '--skills' && args[1] === 'inspect') {
+      return { ok: true, spawnArgs: [...args] };
+    }
+    return { ok: false, error: `spawnArgs are not allowed for server ${def.id}` };
+  }
+  if (def.id === 'supabase') {
+    const out: string[] = [];
+    let seenProjectRef = false;
+    let seenReadOnly = false;
+    for (let i = 0; i < args.length; i += 1) {
+      if (args[i] === '--read-only' && !seenReadOnly) {
+        seenReadOnly = true;
+        out.push('--read-only');
+      } else if (
+        args[i] === '--project-ref' && !seenProjectRef
+        && typeof args[i + 1] === 'string' && SUPABASE_PROJECT_REF.test(args[i + 1])
+      ) {
+        seenProjectRef = true;
+        out.push('--project-ref', args[i + 1]);
+        i += 1;
+      } else {
+        return { ok: false, error: `spawnArgs are not allowed for server ${def.id}` };
+      }
+    }
+    return { ok: true, spawnArgs: out };
+  }
+  if (args.length > 0) {
+    return { ok: false, error: `spawnArgs are not allowed for server ${def.id}` };
+  }
+  return { ok: true, spawnArgs: [] };
+}
+
+interface ValidatedRequest {
+  def: McpServerDef;
+  /** Composite manager uid: the full runtimeKey, so the manager's
+   * internal (uid, server[, pairing]) key isolates by uid + pairing
+   * + credential set for EVERY server, not just github. */
+  managerUid: string;
+  pairingId: string;
+  env: Record<string, string>;
+  spawnArgs: string[];
+}
+
+function validateRequest(
+  body: unknown,
+  baseDefs: Map<string, McpServerDef>,
+): { ok: true; req: ValidatedRequest } | { ok: false; error: string } {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return { ok: false, error: 'request body must be an object' };
+  }
+  const raw = body as Record<string, unknown>;
+  // Allow-list first: an unknown serverId is refused before anything
+  // else is read. The raw id is never echoed (attacker-controlled).
+  if (!isKnownServerId(raw.serverId)) {
+    return { ok: false, error: 'unknown MCP server' };
+  }
+  const def = baseDefs.get(raw.serverId) ?? workerBaseDef(getServerDef(raw.serverId) as McpServerDef);
+  const key = parseMcpRuntimeKey(raw.runtimeKey);
+  if (!key) return { ok: false, error: 'runtimeKey must be uid::pairing::credHash' };
+  const env = validateEnv(def, raw.env);
+  if (!env.ok) return env;
+  const spawnArgs = validateSpawnArgs(def, raw.spawnArgs);
+  if (!spawnArgs.ok) return spawnArgs;
+  return {
+    ok: true,
+    req: {
+      def,
+      managerUid: raw.runtimeKey as string,
+      pairingId: key.pairingId,
+      env: env.env,
+      spawnArgs: spawnArgs.spawnArgs,
+    },
+  };
+}
+
+/** Def clone carrying this request's spawn credentials. The hook is
+ * consume-and-clear: the first start attempt takes the creds and the
+ * closure drops its reference, so a warm runtime's retained def
+ * object never keeps token values alive. A later retry passes a
+ * fresh clone (each RPC builds one), so clearing cannot strand a
+ * restart without credentials. */
+function defWithRequestCredentials(req: ValidatedRequest): McpServerDef {
+  let pending: McpSpawnCredentials | null = { env: req.env, args: req.spawnArgs };
+  return {
+    ...req.def,
+    env: [],
+    resolveCredentials: async () => {
+      const creds = pending;
+      pending = null;
+      return creds;
+    },
+  };
+}
+
+function refuse<T extends McpRpcListBody | McpRpcCallBody>(error: string): McpRpcResponse<T> {
+  // Value-free: error strings above name servers / env-var NAMES /
+  // shapes only, never values, args, or the runtimeKey.
+  return { status: 400, body: { ok: false, error } as T };
+}
+
+/** POST /internal/mcp/list — list one server's tools on the worker.
+ * Mirrors local manager semantics: a down/failing server lists []
+ * with ok=true (the turn proceeds without it), exactly as local
+ * listTools does. Never throws. */
+export async function handleMcpList(
+  body: unknown,
+  deps?: McpExecutorDeps,
+): Promise<McpRpcResponse<McpRpcListBody>> {
+  const { manager, baseDefs } = executorState(deps);
+  const validated = validateRequest(body, baseDefs);
+  if (!validated.ok) return refuse(validated.error);
+  const { req } = validated;
+  try {
+    const tools = await manager.listTools(
+      defWithRequestCredentials(req),
+      req.managerUid,
+      req.pairingId,
+    );
+    return { status: 200, body: { ok: true, tools } };
+  } catch {
+    // Manager methods are designed not to throw for per-server
+    // failures; this is belt-and-braces so the RPC still answers in
+    // shape (empty list = server contributes no tools this turn).
+    console.warn(`[mcp-rpc] worker list failed server=${req.def.id}`);
+    return { status: 200, body: { ok: true, tools: [] } };
+  }
+}
+
+/** POST /internal/mcp/call — call one tool on the worker. Tool-level
+ * failures return ok=true with result.ok=false (the call may have
+ * executed; the API side must not retry it locally). Only a
+ * validation refusal (nothing ran) returns ok=false / 400. */
+export async function handleMcpCall(
+  body: unknown,
+  deps?: McpExecutorDeps,
+): Promise<McpRpcResponse<McpRpcCallBody>> {
+  const { manager, baseDefs } = executorState(deps);
+  const validated = validateRequest(body, baseDefs);
+  if (!validated.ok) return refuse(validated.error);
+  const { req } = validated;
+  const raw = body as Record<string, unknown>;
+  const tool = raw.tool;
+  if (typeof tool !== 'string' || !tool || tool.length > MAX_TOOL_NAME_CHARS) {
+    return refuse('tool must be a non-empty string');
+  }
+  const args = raw.args === undefined ? {} : raw.args;
+  if (!args || typeof args !== 'object' || Array.isArray(args)) {
+    return refuse('args must be an object');
+  }
+  let argsJson: string;
+  try {
+    argsJson = JSON.stringify(args);
+  } catch {
+    return refuse('args are not serializable');
+  }
+  if (argsJson.length > MCP_MAX_ARGS_JSON_CHARS) {
+    return refuse('args are too large');
+  }
+  try {
+    const result = await manager.callTool(
+      defWithRequestCredentials(req),
+      tool,
+      args as Record<string, unknown>,
+      req.managerUid,
+      req.pairingId,
+    );
+    return { status: 200, body: { ok: true, result } };
+  } catch {
+    console.warn(`[mcp-rpc] worker call failed server=${req.def.id} tool=${tool}`);
+    return {
+      status: 200,
+      body: { ok: true, result: { ok: false, error: `MCP tool ${req.def.id}/${tool} failed on the worker.` } },
+    };
+  }
+}
+
+/** Adapter for S05's registerMcpHandler hook: McpHandler is
+ * (op, body) => Promise<unknown> and its return value is sent as
+ * the 200 JSON body. Returning the envelope body (not {status,
+ * body}) preserves the fallback contract across that seam: a
+ * validation refusal is {ok:false} in a 200, which the API side
+ * treats as provably-not-executed and falls back local; tool
+ * failures stay {ok:true, result:{ok:false}} and are never
+ * retried. handleMcpList/Call never throw, so the route's 500
+ * path (unknown outcome API-side) is unreachable from here. */
+export async function mcpRpcHandler(
+  op: 'list' | 'call',
+  body: unknown,
+  deps?: McpExecutorDeps,
+): Promise<McpRpcListBody | McpRpcCallBody> {
+  const out = op === 'list'
+    ? await handleMcpList(body, deps)
+    : await handleMcpCall(body, deps);
+  return out.body;
+}
+
+/** POST /internal/mcp/close — purge RPC (P12 §3). Body
+ * {pairingId, serverId?}: close every worker child spawned for
+ * that pairing (optionally one server) after an API-side
+ * credential/config change. Children are keyed by the full
+ * runtimeKey as managerUid, but closeByPairing matches on the
+ * runtime's pairingId, so it reaches them. INTEGRATION: S05 must
+ * add the route (secret + validation: pairingId segment shape,
+ * serverId allowlist) delegating here, and S02's declaration-
+ * cache purge must match worker key shapes
+ * (uid::pairing::hash::server) or cached declarations survive a
+ * purge that killed the children. Until the route lands, the
+ * compensating controls are credHash unreachability + idle TTL;
+ * do not claim purge parity. Never throws. */
+export async function handleMcpClose(
+  body: unknown,
+  deps?: McpExecutorDeps,
+): Promise<McpRpcResponse<{ ok: true } | { ok: false; error: string }>> {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return refuse('request body must be an object');
+  }
+  const raw = body as Record<string, unknown>;
+  if (typeof raw.pairingId !== 'string' || !RUNTIME_KEY_SEGMENT.test(raw.pairingId)) {
+    return refuse('pairingId is invalid');
+  }
+  if (raw.serverId !== undefined && !isKnownServerId(raw.serverId)) {
+    return refuse('unknown MCP server');
+  }
+  const { manager } = executorState(deps);
+  try {
+    await manager.closeByPairing(raw.pairingId, raw.serverId as string | undefined);
+  } catch {
+    console.warn('[mcp-rpc] worker purge failed');
+  }
+  return { status: 200, body: { ok: true } };
+}
+
+/** Worker shutdown hook (P12 §3): close every MCP child so
+ * credential-holding processes do not rely on parent death /
+ * stdin EOF. INTEGRATION: wire into the worker boot's graceful
+ * shutdown alongside registerMcpHandler(mcpRpcHandler). */
+export async function closeMcpExecutor(): Promise<void> {
+  if (!defaultManager) return;
+  const manager = defaultManager;
+  defaultManager = null;
+  defaultBaseDefs = null;
+  await manager.closeAll().catch(() => undefined);
+}
