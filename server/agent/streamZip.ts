@@ -41,6 +41,69 @@ export const ZIP_MAX_ENTRIES = 20_000;
  * buffer (built whole by the caller) stays small. */
 export const ZIP_MAX_SKIPPED_LISTED = 1000;
 
+/** RAM S13 (R11 F3): bounded collector for skipped paths. Callers used
+ * to push every skipped path into a plain string[] — a 100k-file tree
+ * past the entry cap held 100k path strings for the whole download,
+ * sliced to ZIP_MAX_SKIPPED_LISTED only when the list was rendered.
+ * This keeps at most that many paths and merely COUNTS the rest, so
+ * the truncation note still names the exact omitted total. */
+export class SkippedList {
+  private listed: string[] = [];
+  private total = 0;
+  private walkStopped = false;
+
+  push(skippedPath: string): void {
+    this.total += 1;
+    if (this.listed.length < ZIP_MAX_SKIPPED_LISTED) this.listed.push(skippedPath);
+  }
+
+  /** Total skipped paths seen, listed or not. */
+  get length(): number {
+    return this.total;
+  }
+
+  /** True once the stored list is full (further pushes only count). */
+  get isCapped(): boolean {
+    return this.listed.length >= ZIP_MAX_SKIPPED_LISTED;
+  }
+
+  /** The stored paths (at most ZIP_MAX_SKIPPED_LISTED). */
+  get paths(): readonly string[] {
+    return this.listed;
+  }
+
+  /** Mark that a walker stopped descending because BOTH the archive
+   * entry cap and this list's cap were hit — the total is then a
+   * lower bound, and the rendered note must say so. */
+  markWalkStopped(): void {
+    this.walkStopped = true;
+  }
+
+  get wasWalkStopped(): boolean {
+    return this.walkStopped;
+  }
+}
+
+/** Extensions whose payloads are already compressed: deflating them
+ * burns event-loop CPU and allocates a compressed copy only to store
+ * the raw bytes anyway when it fails to shrink (R11 F3). Such entries
+ * are stored raw (method 0), which every unzipper reads. */
+const STORED_RAW_EXTENSIONS = new Set([
+  'png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'heic', 'heif',
+  'mp4', 'm4v', 'webm', 'mov', 'mp3', 'm4a', 'aac', 'ogg', 'opus', 'flac',
+  'zip', 'gz', 'tgz', 'bz2', 'xz', '7z', 'rar', 'zst', 'br',
+  'pdf', 'woff', 'woff2',
+  'jar', 'war', 'ear', 'apk', 'epub', 'docx', 'xlsx', 'pptx', 'odt', 'ods', 'odp',
+]);
+
+/** True when an entry name should be stored raw instead of deflated. */
+export function isStoredRawZipName(name: string): boolean {
+  const base = name.split(/[\\/]/).pop() ?? '';
+  const dot = base.lastIndexOf('.');
+  if (dot <= 0) return false;
+  return STORED_RAW_EXTENSIONS.has(base.slice(dot + 1).toLowerCase());
+}
+
 const CRC_TABLE: Uint32Array = (() => {
   const table = new Uint32Array(256);
   for (let n = 0; n < 256; n++) {
@@ -174,12 +237,24 @@ export class StreamingZipWriter {
     return this.central.length >= ZIP_MAX_ENTRIES;
   }
 
+  /** True when no further file/directory entry can be added (the last
+   * slot is reserved for `_skipped-large-files.txt`). Walkers stop
+   * descending once this AND the skipped-list cap are both hit. */
+  get isEntryCapReached(): boolean {
+    return this.central.length >= ZIP_MAX_ENTRIES - 1;
+  }
+
   /** Render a bounded `_skipped-large-files.txt` body for a skipped-path
-   * list: at most ZIP_MAX_SKIPPED_LISTED paths, then a truncation note. */
-  static skippedListText(header: string, skipped: string[]): string {
-    const listed = skipped.slice(0, ZIP_MAX_SKIPPED_LISTED);
+   * list: at most ZIP_MAX_SKIPPED_LISTED paths, then a truncation note.
+   * Accepts the bounded SkippedList collector (the count stays exact
+   * even though only the first paths are stored) or a plain array. */
+  static skippedListText(header: string, skipped: SkippedList | string[]): string {
+    const listed = skipped instanceof SkippedList
+      ? skipped.paths
+      : skipped.slice(0, ZIP_MAX_SKIPPED_LISTED);
     const extra = skipped.length - listed.length;
-    return `${header}\n${listed.join('\n')}\n${extra > 0 ? `…and ${String(extra)} more skipped files (list truncated at ${String(ZIP_MAX_SKIPPED_LISTED)}).\n` : ''}`;
+    const stopped = skipped instanceof SkippedList && skipped.wasWalkStopped;
+    return `${header}\n${listed.join('\n')}\n${extra > 0 || stopped ? `…and ${stopped ? 'at least ' : ''}${String(extra)} more skipped files (list truncated at ${String(ZIP_MAX_SKIPPED_LISTED)}${stopped ? '; the walk stopped once the archive and list caps were both reached, so further skipped files were not counted' : ''}).\n` : ''}`;
   }
 
   /** Add one in-memory entry. Deflate is used unless it does not shrink
@@ -207,13 +282,22 @@ export class StreamingZipWriter {
       throw new Error(`StreamingZipWriter: entry name is ${String(nameBuf.length)} bytes, over the 65535-byte ZIP32 name limit — refusing (name too long)`);
     }
     const crc = zipCrc32(data);
-    let method = 8;
+    // RAM S13 (R11 F3): already-compressed types are stored raw — a
+    // level-6 deflate of a PNG/MP4/ZIP only allocated a same-size copy
+    // on the event loop before the size check below stored it raw
+    // anyway. Everything else deflates at level 1: several× faster
+    // than level 6 on shared CPU for ~5–10% larger archives, the
+    // right trade while SSE/chat share this loop.
+    let method = 0;
     // Typed as Buffer (not the deflate return's NonSharedBuffer): the
     // stored-entry branch below reassigns the caller's Buffer.
-    let payload: Buffer = deflateRawSync(data, { level: 6 });
-    if (payload.length >= data.length) {
-      method = 0;
-      payload = data;
+    let payload: Buffer = data;
+    if (data.length > 0 && !isStoredRawZipName(name)) {
+      const deflated: Buffer = deflateRawSync(data, { level: 1 });
+      if (deflated.length < data.length) {
+        method = 8;
+        payload = deflated;
+      }
     }
     // L5: ZIP32 stores offsets/sizes as UInt32 — past 4 GiB they wrap
     // silently and the archive corrupts. Refuse the entry instead:
@@ -318,9 +402,22 @@ export class StreamingZipWriter {
       // R2-P2-S13-L10: bounded read — at most cap+1 bytes however
       // much the file grows after fstat (the old readFile buffered
       // the grown file whole before the size check ran).
-      const buf = Buffer.alloc(ZIP_ENTRY_MAX_BYTES + 1);
+      // RAM S13 (R11 F3): allocate for THIS file (fstat size + 1, so
+      // growth past the statted size is still detected), not a
+      // zero-filled 5 MB buffer for every entry however small — a
+      // 500-file project churned 2.5 GB of touched memory per
+      // download. A file that really grew after fstat grows the
+      // buffer (doubling, still bounded by cap+1) and is included
+      // whole, exactly as before; past the cap it is skipped.
+      let buf = Buffer.alloc(Math.min(fst.size + 1, ZIP_ENTRY_MAX_BYTES + 1));
       let total = 0;
-      while (total <= ZIP_ENTRY_MAX_BYTES) {
+      for (;;) {
+        if (total === buf.length) {
+          if (buf.length > ZIP_ENTRY_MAX_BYTES) break;
+          const grown = Buffer.alloc(Math.min(buf.length * 2, ZIP_ENTRY_MAX_BYTES + 1));
+          buf.copy(grown, 0, 0, total);
+          buf = grown;
+        }
         const { bytesRead } = await handle.read(buf, total, buf.length - total, total);
         if (bytesRead === 0) break;
         total += bytesRead;

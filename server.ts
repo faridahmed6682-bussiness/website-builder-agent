@@ -56,7 +56,8 @@ import {
 } from './server/agent/modelChain.ts';
 import { wireNexusScheduler } from './server/agent/nexusTools.ts';
 import { readUserMemory, appendUserMemory, setUserMemory, USER_MEMORY_MAX_BYTES, loadChat, listChats, listProjects, cloneProject, streamBackup } from './server/agent/memory.ts';
-import { StreamingZipWriter, ZIP_ENTRY_MAX_BYTES, ZIP_MAX_ENTRIES } from './server/agent/streamZip.ts';
+import { SkippedList, StreamingZipWriter, ZIP_ENTRY_MAX_BYTES, ZIP_MAX_ENTRIES } from './server/agent/streamZip.ts';
+import { distStaticSetHeaders, generatedStaticSetHeaders, isMissingStaticAssetPath, NO_CACHE_CONTROL } from './server/agent/staticCacheHeaders.ts';
 import { registerPersonaRoutes } from './server/agent/personaRoutes.ts';
 import { registerMemoryRoutes } from './server/agent/memoryRoutes.ts';
 import { registerPerChatMemoryRoutes } from './server/agent/perChatMemoryRoutes.ts';
@@ -1366,7 +1367,7 @@ export async function startServer() {
   // Serve generated images statically. The server lock that used to
   // gate this mount was removed 2026-12-05 (user order); the preview
   // iframe is same-origin.
-  app.use('/generated', express.static(path.join(process.cwd(), 'public', 'generated')));
+  app.use('/generated', express.static(path.join(process.cwd(), 'public', 'generated'), { setHeaders: generatedStaticSetHeaders }));
 
   // C1 (2026-12-02): /projects used to be served with NO auth — anyone with the
   // public URL could fetch a project's .env / google-services.json /
@@ -3405,10 +3406,14 @@ export async function startServer() {
       };
 
       const zip = new StreamingZipWriter(res);
-      const skipped: string[] = [];
+      const skipped = new SkippedList();
       const addFilesToZip = async (dir: string, zipPath: string, isTopLevel = false) => {
+        // RAM S13 (R11 F3): both caps hit -> stop descending; the
+        // skipped-list note reports its count as a lower bound.
+        if (zip.isEntryCapReached && skipped.isCapped) { skipped.markWalkStopped(); return; }
         const entries = await fs.readdir(dir, { withFileTypes: true });
         for (const entry of entries) {
+          if (zip.isEntryCapReached && skipped.isCapped) { skipped.markWalkStopped(); return; }
           if (isSecretEntry(entry.name, entry.isDirectory(), isTopLevel)) continue;
           const fullPath = path.join(dir, entry.name);
           const relativePath = path.join(zipPath, entry.name);
@@ -3505,7 +3510,7 @@ export async function startServer() {
       }
 
       const zip = new StreamingZipWriter(res);
-      const skipped: string[] = [];
+      const skipped = new SkippedList();
       const ignoreList = ['node_modules', 'dist', '.git', '.next', 'nexus-project.zip'];
       // Same secret deny-list as /api/project/download above — keep the two
       // in sync: a project ZIP must never carry keys either.
@@ -3518,8 +3523,12 @@ export async function startServer() {
         return false;
       };
       const addFilesToZip = async (dir: string, zipPath: string) => {
+        // RAM S13 (R11 F3): both caps hit -> stop descending; the
+        // skipped-list note reports its count as a lower bound.
+        if (zip.isEntryCapReached && skipped.isCapped) { skipped.markWalkStopped(); return; }
         const entries = await fs.readdir(dir, { withFileTypes: true });
         for (const entry of entries) {
+          if (zip.isEntryCapReached && skipped.isCapped) { skipped.markWalkStopped(); return; }
           if (isSecretEntry(entry.name)) continue;
           const fullPath = path.join(dir, entry.name);
           const relativePath = path.join(zipPath, entry.name);
@@ -7425,9 +7434,17 @@ service cloud.firestore {
     app.use(vite.middlewares);
   } else {
     const distPath = path.join(process.cwd(), 'dist');
-    app.use(express.static(distPath));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
+    // RAM S13 (R11 F6): hashed /assets/* immutable 1y; index.html /
+    // sw.js / manifest no-cache (see staticCacheHeaders.ts).
+    app.use(express.static(distPath, { setHeaders: distStaticSetHeaders(distPath) }));
+    app.get('*', (req, res) => {
+      // A missing asset must 404, not return SPA HTML 200 (stale tab
+      // after a deploy would load index.html as its JS bundle).
+      if (isMissingStaticAssetPath(req.path)) {
+        res.status(404).send('Not found');
+        return;
+      }
+      res.sendFile(path.join(distPath, 'index.html'), { headers: { 'Cache-Control': NO_CACHE_CONTROL } });
     });
   }
 
