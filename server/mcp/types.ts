@@ -118,20 +118,54 @@ export const MCP_DEFAULT_START_TIMEOUT_MS = 30_000;
  * attempted (a dead server must never spin the turn in retries). */
 export const MCP_FAILED_RETRY_AFTER_MS = 60_000;
 
-/** Idle TTL: a (user, server) child process with no list/call for
- * this long is closed and evicted on the next public entry point
- * (lazy sweep — no keep-alive timer). Bounds the child-process count
- * when many users enable servers. */
-export const MCP_IDLE_TTL_MS = 600_000;
+/** Idle TTL: a (user, server) child process with no call for this
+ * long is closed and evicted (RAM Wave2 S02: 600 s -> 180 s, safe
+ * only because declarations are cached outside the runtime — a
+ * relevant turn re-declares from cache without respawning, and the
+ * respawn cost is paid only on a real tool call). Eviction runs on
+ * public entry points AND on an unref'd periodic sweep
+ * (MCP_IDLE_SWEEP_MS), so an idle child cannot outlive the TTL just
+ * because no MCP-relevant turn ever comes back. */
+export const MCP_IDLE_TTL_MS = 180_000;
+
+/** Period of the manager's unref'd idle-eviction sweep timer
+ * (RAM Wave2 S02). Started lazily on first spawn; unref'd so it
+ * never holds the process open. */
+export const MCP_IDLE_SWEEP_MS = 60_000;
+
+/** Declaration-cache bounds (RAM Wave2 S02): validated tool lists
+ * cached OUTSIDE the runtime, keyed by runtimeKey (uid::server,
+ * github uid::server::pairing — never server alone), so they
+ * survive idle/cap eviction of the child. Purged with the child on
+ * close()/closeByPairing() (every credential/config change routes
+ * through those) and on failure. The TTL is only a backstop for
+ * upstream/package drift within one process lifetime (a deploy
+ * restarts the process and clears the cache anyway); the entry cap
+ * bounds growth across many signed-in users (LRU). */
+export const MCP_DECLARATION_CACHE_TTL_MS = 12 * 60 * 60_000;
+export const MCP_DECLARATION_CACHE_MAX_ENTRIES = 64;
+
+/** Per-child V8 old-space cap (MB), passed as node argv in
+ * buildTransport (RAM Wave2 S02). The main server's
+ * NODE_OPTIONS=--max-old-space-size is NOT inherited by MCP
+ * children (SDK env whitelist), so without this a leaking server
+ * has a multi-GB heap ceiling on a 512 MB host. Bounds growth /
+ * runaway; idle RSS is not heap-dominated, so this is a guard,
+ * not an idle saving. */
+export const MCP_CHILD_MAX_OLD_SPACE_MB = 96;
 
 /** Hard cap on simultaneously live (starting/ready) child runtimes
- * across ALL users (R2-P2-S21-M2): without it, N signed-in users x
- * the read-only servers accumulate Node children on a 512MB host
- * until the idle TTL. Reserved BEFORE spawning, counting starting
+ * across ALL users (R2-P2-S21-M2; RAM Wave2 S02: 12 -> 4 — at
+ * ~24-68 MB PSS per child, 12 could not protect a 512 MB host;
+ * a 5th start evicts the LRU idle child, cheap now that
+ * declarations survive eviction in the cache). Without it,
+ * N signed-in users x the read-only servers accumulate Node
+ * children on a 512MB host until the idle TTL. Reserved BEFORE
+ * spawning, counting starting
  * runtimes (R2-P3-S21-M1): beyond the cap the least-recently-used
  * idle ready runtime is closed to free a slot (it re-spawns on
  * next use), and a start that cannot free a slot is refused. */
-export const MCP_MAX_LIVE_RUNTIMES = 12;
+export const MCP_MAX_LIVE_RUNTIMES = 4;
 
 /** R2-P3-S21-M1: most MCP declarations shipped in one turn. Relevance
  * gating (tools.ts) normally keeps a turn to one or two servers;

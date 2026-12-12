@@ -2,8 +2,18 @@
 //
 // One McpClientManager owns every (user, server) pair. NOTHING happens
 // at boot or at import: no spawn, no network, no config read. A server
-// starts on first use (first listTools / callTool for that user) and
-// only then.
+// starts on first use and only then. RAM Wave2 S02: validated tool
+// declarations are cached OUTSIDE the runtime (keyed by runtimeKey —
+// uid::server, github uid::server::pairing, never server alone), so
+// after the first successful list, listTools serves the cache WITHOUT
+// spawning and only callTool spawns. The cache survives idle/cap
+// eviction of the child; it is purged together with the child on
+// close()/closeByPairing() (every credential/config change routes
+// through those) and on failure, so a revoked credential's
+// declarations never outlive the disconnect. Owner/signed-out gates
+// stay upstream (tools.ts) — the cache is consulted only inside
+// listTools, downstream of them, and a signed-out (empty-uid) list
+// still returns [] before any cache read.
 //
 // FAILURE ISOLATION (the hard rule — same lesson as the key-path F11):
 // a dead/failing MCP server must NEVER break a turn or a boot. Every
@@ -24,9 +34,13 @@ import { resolveServerEntry } from './resolveEntry.ts';
 import { resolveMcpCredential } from './config.ts';
 import { listServerDefs } from './registry.ts';
 import {
+  MCP_CHILD_MAX_OLD_SPACE_MB,
+  MCP_DECLARATION_CACHE_MAX_ENTRIES,
+  MCP_DECLARATION_CACHE_TTL_MS,
   MCP_DEFAULT_CALL_TIMEOUT_MS,
   MCP_DEFAULT_START_TIMEOUT_MS,
   MCP_FAILED_RETRY_AFTER_MS,
+  MCP_IDLE_SWEEP_MS,
   MCP_IDLE_TTL_MS,
   MCP_MAX_LIVE_RUNTIMES,
   type McpListedTool,
@@ -89,6 +103,9 @@ export interface McpClientManagerOptions {
   now?: () => number;
   /** Test hook: live-runtime cap override (default MCP_MAX_LIVE_RUNTIMES). */
   maxLiveRuntimes?: number;
+  /** Test hook: idle-sweep period override (default MCP_IDLE_SWEEP_MS;
+   * 0 disables the timer). Production never sets it. */
+  idleSweepMs?: number;
 }
 
 interface ServerRuntime {
@@ -119,6 +136,13 @@ interface ServerRuntime {
    * mid-call fails work that may still complete server-side and
    * invites a duplicate retry of a write. */
   inFlight: number;
+  /** RAM Wave2 S02: the last start attempt was refused only because
+   * the live-runtime cap was full of busy servers. listTools
+   * retries those (bounded) instead of declaring nothing — with
+   * cap 4 and 8 servers listed in parallel on a cold owner turn,
+   * a refusal would otherwise permanently hide servers 5-8 (never
+   * cached, never declared, never called). */
+  capRefused: boolean;
 }
 
 function runtimeKey(uid: string, serverId: string, pairingId?: string | null): string {
@@ -162,9 +186,21 @@ function withTimeout<T>(promise: Promise<T>, ms: number, what: string): Promise<
   });
 }
 
+/** One cached declaration list (RAM Wave2 S02). Lives outside the
+ * runtime so it survives the child's idle/cap eviction. */
+interface DeclarationCacheEntry {
+  tools: McpListedTool[];
+  cachedAtMs: number;
+}
+
 export class McpClientManager {
   private readonly defs: Map<string, McpServerDef>;
   private readonly runtimes = new Map<string, ServerRuntime>();
+  /** Declaration cache keyed by runtimeKey (uid::server, github
+   * uid::server::pairing — NEVER server alone, or one user's
+   * credential-shaped listing could be declared to another).
+   * Insertion order doubles as LRU order (hits re-insert). */
+  private readonly declarationCache = new Map<string, DeclarationCacheEntry>();
   private readonly transportFactory?: McpTransportFactory;
   private readonly resolveCredentialFn: (
     uid: string,
@@ -173,6 +209,19 @@ export class McpClientManager {
   ) => Promise<string | null>;
   private readonly nowFn: () => number;
   private readonly maxLiveRuntimes: number;
+  private readonly idleSweepMs: number;
+  /** Unref'd idle-sweep timer, started lazily on first spawn. */
+  private idleSweepTimer: NodeJS.Timeout | null = null;
+  /** RAM Wave2 S02: cold-listing semaphore. At most
+   * maxLiveRuntimes cache-miss listings spawn+list concurrently;
+   * the rest queue FIFO. Without it, a cold owner turn listing 8
+   * servers in parallel against cap 4 gets 4 cap refusals (all
+   * slots busy starting, no evictable victim) and those servers
+   * never cache/declare. Queued listings proceed as earlier ones
+   * finish and become evictable idle victims — live children
+   * still never exceed the cap. */
+  private coldListActive = 0;
+  private readonly coldListWaiters: Array<() => void> = [];
 
   constructor(opts: McpClientManagerOptions = {}) {
     const defs = opts.defs ?? listServerDefs();
@@ -182,6 +231,70 @@ export class McpClientManager {
       opts.resolveCredential ?? ((uid, serverId, field) => resolveMcpCredential(uid, serverId, field));
     this.nowFn = opts.now ?? Date.now;
     this.maxLiveRuntimes = opts.maxLiveRuntimes ?? MCP_MAX_LIVE_RUNTIMES;
+    this.idleSweepMs = opts.idleSweepMs ?? MCP_IDLE_SWEEP_MS;
+  }
+
+  /** RAM Wave2 S02: start the periodic idle sweep on first spawn.
+   * Unref'd — it must never hold the process open (Render sleep /
+   * shutdown proceed regardless). Calls the SAME evictIdleRuntimes
+   * as the entry-point sweeps, so busy/mid-start protection is
+   * identical; this only closes the "no MCP turn ever comes back,
+   * child lives all day" hole. */
+  private ensureIdleSweepTimer(): void {
+    if (this.idleSweepTimer || this.idleSweepMs <= 0) return;
+    this.idleSweepTimer = setInterval(() => {
+      void this.evictIdleRuntimes().catch(() => undefined);
+    }, this.idleSweepMs);
+    this.idleSweepTimer.unref();
+  }
+
+  private stopIdleSweepTimer(): void {
+    if (this.idleSweepTimer) {
+      clearInterval(this.idleSweepTimer);
+      this.idleSweepTimer = null;
+    }
+  }
+
+  /** Cached declarations for one runtimeKey, or null. Expired
+   * entries (backstop TTL) are dropped and read as a miss. A hit
+   * re-inserts for LRU order; it does NOT touch any runtime's
+   * lastUsedMs — declaring from cache must not keep a child alive. */
+  private cachedDeclarations(key: string): McpListedTool[] | null {
+    const entry = this.declarationCache.get(key);
+    if (!entry) return null;
+    if (this.nowFn() - entry.cachedAtMs >= MCP_DECLARATION_CACHE_TTL_MS) {
+      this.declarationCache.delete(key);
+      return null;
+    }
+    this.declarationCache.delete(key);
+    this.declarationCache.set(key, entry);
+    return entry.tools;
+  }
+
+  private async acquireColdListSlot(): Promise<void> {
+    const limit = Math.max(1, this.maxLiveRuntimes);
+    if (this.coldListActive < limit) {
+      this.coldListActive += 1;
+      return;
+    }
+    // Slot is transferred by releaseColdListSlot (active unchanged).
+    await new Promise<void>((resolve) => { this.coldListWaiters.push(resolve); });
+  }
+
+  private releaseColdListSlot(): void {
+    const next = this.coldListWaiters.shift();
+    if (next) next();
+    else this.coldListActive -= 1;
+  }
+
+  private cacheDeclarations(key: string, tools: McpListedTool[]): void {
+    this.declarationCache.delete(key);
+    this.declarationCache.set(key, { tools, cachedAtMs: this.nowFn() });
+    while (this.declarationCache.size > MCP_DECLARATION_CACHE_MAX_ENTRIES) {
+      const oldest = this.declarationCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.declarationCache.delete(oldest);
+    }
   }
 
   getDef(serverId: string): McpServerDef | null {
@@ -203,12 +316,27 @@ export class McpClientManager {
         ? [...this.runtimes.values()].find((r) => r.uid === uid && r.def.id === def.id && r.status === 'ready')
           ?? [...this.runtimes.values()].find((r) => r.uid === uid && r.def.id === def.id)
         : undefined;
+      // RAM Wave2 S02: after idle eviction the child is 'down' but
+      // its declarations may still be cached (and declared next
+      // turn without spawning) — report that count. Matched on the
+      // exact uid::server key or a uid::server::pairing key, never
+      // another uid's entry.
+      let cachedToolCount = 0;
+      if (uid && !rt?.tools) {
+        const base = `${uid.trim()}::${def.id}`;
+        for (const [key, entry] of this.declarationCache.entries()) {
+          if (key === base || key.startsWith(`${base}::`)) {
+            cachedToolCount = entry.tools.length;
+            break;
+          }
+        }
+      }
       return {
         serverId: def.id,
         name: def.name,
         status: rt?.status ?? 'down',
         lastError: rt?.lastError ?? null,
-        toolCount: rt?.tools?.length ?? 0,
+        toolCount: rt?.tools?.length ?? cachedToolCount,
         readOnly: def.readOnly,
         ownerOnly: def.ownerOnly,
       };
@@ -234,6 +362,7 @@ export class McpClientManager {
         closing: false,
         lastUsedMs: this.nowFn(),
         inFlight: 0,
+        capRefused: false,
       };
       this.runtimes.set(key, rt);
     }
@@ -241,9 +370,13 @@ export class McpClientManager {
   }
 
   /** Idle eviction (low b): close + drop every runtime idle longer
-   * than MCP_IDLE_TTL_MS. Lazy sweep — called at the top of the
-   * public entry points, never on a timer, so no process holds a
-   * keep-alive. A runtime mid-start is never evicted. L7 (audit
+   * than MCP_IDLE_TTL_MS. Called at the top of the public entry
+   * points AND by the unref'd periodic sweep (RAM Wave2 S02 — the
+   * lazy-only sweep let a child live indefinitely when no
+   * MCP-relevant turn ever came back; unref means still no
+   * keep-alive). The declaration cache is deliberately NOT purged
+   * here: surviving eviction is its whole point. A runtime
+   * mid-start is never evicted. L7 (audit
    * slice 21): the map deletion happens synchronously, BEFORE the
    * first await — statusSnapshot calls this fire-and-forget, so an
    * idle runtime used to be reported as `ready` on that call because
@@ -331,6 +464,14 @@ export class McpClientManager {
     rt.lastError = message;
     rt.retryAfterMs = this.nowFn() + MCP_FAILED_RETRY_AFTER_MS;
     rt.tools = null;
+    // RAM Wave2 S02: a failed server's cached declarations are
+    // purged too — otherwise the model keeps being offered tools
+    // that always error, and a listing-shape change behind the
+    // failure (config/credential drift) would be served stale
+    // forever. Next list re-spawns + re-lists (after retry-after).
+    // Idle/cap eviction does NOT come through here, so the cache
+    // still survives eviction.
+    this.declarationCache.delete(runtimeKey(rt.uid, rt.def.id, rt.pairingId));
   }
 
   private async closeRuntime(rt: ServerRuntime): Promise<void> {
@@ -369,11 +510,15 @@ export class McpClientManager {
     const capVictims = this.reserveStartSlot(rt);
     if (capVictims === null) {
       rt.status = 'down';
+      rt.capRefused = true;
       rt.lastError = `MCP server ${def.id} was not started: the live-runtime cap (${this.maxLiveRuntimes}) is full of busy servers. Try again shortly.`;
       return false;
     }
+    rt.capRefused = false;
     const startTimeout = def.startTimeoutMs ?? MCP_DEFAULT_START_TIMEOUT_MS;
     const token: StartToken = { abandoned: false };
+    // RAM Wave2 S02: first spawn arms the unref'd idle sweep.
+    this.ensureIdleSweepTimer();
     rt.status = 'starting';
     rt.startPromise = (async (): Promise<boolean> => {
       try {
@@ -431,6 +576,10 @@ export class McpClientManager {
     rt.closePending = false;
     const key = runtimeKey(rt.uid, rt.def.id, rt.pairingId);
     if (this.runtimes.get(key) === rt) this.runtimes.delete(key);
+    // RAM Wave2 S02: cache purges with the child (close() already
+    // purged it; repeat here so no interleaving can leave the
+    // pre-close listing cached).
+    this.declarationCache.delete(key);
     await this.closeRuntime(rt).catch(() => undefined);
     rt.status = 'down';
     rt.lastError = null;
@@ -544,24 +693,80 @@ export class McpClientManager {
     }
     return new StdioClientTransport({
       command: def.command,
-      args: [entry, ...(def.args ?? []), ...extraArgs],
+      // RAM Wave2 S02: per-child heap cap as node argv (before the
+      // entry point, so it can never be confused with a server arg;
+      // argv carries no secret). The parent's NODE_OPTIONS is not
+      // inherited through the SDK env whitelist.
+      args: [`--max-old-space-size=${MCP_CHILD_MAX_OLD_SPACE_MB}`, entry, ...(def.args ?? []), ...extraArgs],
       env,
       stderr: 'pipe',
     });
   }
 
-  /** List one server's tools (cached per process lifetime, cleared on
-   * failure). Malformed tools are skipped, never fatal. Returns []
-   * (never throws) when the server is down or listing fails. */
+  /** List one server's tools. RAM Wave2 S02: declarations are
+   * cached outside the runtime (runtimeKey-keyed), so once a server
+   * has listed successfully for this uid/pairing, listing serves
+   * the cache WITHOUT spawning — a relevant turn that never calls
+   * an MCP tool costs zero child RAM, and the child spawns on the
+   * first actual callTool. Only a cache miss spawns + lists live
+   * (cold first turn unchanged). Malformed tools are skipped,
+   * never fatal. Returns [] (never throws) when the server is down
+   * or listing fails. Signed-out (empty uid) returns [] before any
+   * cache read; owner/enabled gates stay upstream in tools.ts. */
   async listTools(def: McpServerDef, uid: string, pairingId: string | null): Promise<McpListedTool[]> {
     const cleanUid = (uid || '').trim();
     if (!cleanUid) return [];
     await this.evictIdleRuntimes();
-    const rt = this.runtimeFor(def, cleanUid, pairingId);
+    const key = runtimeKey(cleanUid, def.id, pairingId);
+    const cached = this.cachedDeclarations(key);
     // R2-P3-S21-M1: a cached-list hit does not refresh lastUsedMs —
     // listing every turn must not keep the child alive forever.
-    if (rt.tools) return rt.tools;
-    const started = await this.ensureStarted(def, cleanUid, pairingId);
+    if (cached) return cached;
+    const rt = this.runtimeFor(def, cleanUid, pairingId);
+    if (rt.tools) {
+      // Runtime still holds a listing the cache lost (LRU) — serve
+      // and re-cache it without touching the child.
+      this.cacheDeclarations(key, rt.tools);
+      return rt.tools;
+    }
+    // RAM Wave2 S02: cold listings queue on the semaphore (see
+    // coldListActive) so parallel first listings beyond the cap
+    // wait for an evictable slot instead of being refused and
+    // never declaring. Cache hits above never queue.
+    await this.acquireColdListSlot();
+    try {
+      return await this.listToolsLive(def, cleanUid, pairingId, key, rt);
+    } finally {
+      this.releaseColdListSlot();
+    }
+  }
+
+  /** Cold path of listTools: spawn (bounded cap-refusal retry) +
+   * list live + populate the declaration cache. Caller holds a
+   * cold-list slot. */
+  private async listToolsLive(
+    def: McpServerDef,
+    cleanUid: string,
+    pairingId: string | null,
+    key: string,
+    rt: ServerRuntime,
+  ): Promise<McpListedTool[]> {
+    // A queued listing may find the cache/runtime filled by the
+    // listing it waited behind (same uid+server in parallel).
+    const cached = this.cachedDeclarations(key);
+    if (cached) return cached;
+    if (rt.tools) {
+      this.cacheDeclarations(key, rt.tools);
+      return rt.tools;
+    }
+    // Bounded retry only for cap refusals (slots held by busy
+    // calls, which the semaphore cannot see): ~3 s, then the
+    // honest [] — the next turn retries the cold list.
+    let started = await this.ensureStarted(def, cleanUid, pairingId);
+    for (let attempt = 0; !started && rt.capRefused && attempt < 12; attempt += 1) {
+      await new Promise((r) => { setTimeout(r, 250); });
+      started = await this.ensureStarted(def, cleanUid, pairingId);
+    }
     if (!started || !rt.client) return [];
     rt.inFlight += 1;
     try {
@@ -578,6 +783,13 @@ export class McpClientManager {
       }
       rt.tools = tools;
       rt.lastUsedMs = this.nowFn();
+      // RAM Wave2 S02: populate the declaration cache so later
+      // turns declare without spawning, even after this child is
+      // idle/cap-evicted. Only while this runtime is still the
+      // mapped one — a close() during the listing already purged
+      // the cache for a credential/config change, and re-caching
+      // the pre-close listing would resurrect it.
+      if (this.runtimes.get(key) === rt) this.cacheDeclarations(key, tools);
       return tools;
     } catch (err) {
       // Only fail the runtime if it is still the mapped one — an
@@ -659,9 +871,21 @@ export class McpClientManager {
    * idle out, so relying on the sweep served stale config forever.
    * L3 (audit round 2). */
   async close(uid: string, serverId?: string): Promise<void> {
+    // RAM Wave2 S02: purge the declaration cache together with the
+    // child — including entries whose child already idle-evicted
+    // (no runtime in the map): a config/credential change after
+    // eviction must not leave the old listing declared. Key match
+    // is boundary-exact (uid:: / uid::server[::pairing]).
+    const prefix = serverId ? `${uid}::${serverId}` : `${uid}::`;
+    for (const key of [...this.declarationCache.keys()]) {
+      if (key === prefix || key.startsWith(serverId ? `${prefix}::` : prefix)) {
+        this.declarationCache.delete(key);
+      }
+    }
     for (const [key, rt] of [...this.runtimes.entries()]) {
       if (rt.uid !== uid) continue;
       if (serverId && rt.def.id !== serverId) continue;
+      this.declarationCache.delete(key);
       if (rt.status === 'starting' || rt.startPromise) { rt.closePending = true; continue; }
       this.runtimes.delete(key);
       await this.closeRuntime(rt).catch(() => undefined);
@@ -681,9 +905,22 @@ export class McpClientManager {
   async closeByPairing(pairingId: string | null | undefined, serverId?: string): Promise<void> {
     const clean = (pairingId || '').trim();
     if (!clean) return;
+    // RAM Wave2 S02: purge cached declarations for this pairing
+    // together with the child — including entries whose child
+    // already idle-evicted. Pairing-carrying keys are
+    // uid::server::pairing (github); suffix match is exact.
+    const suffix = serverId ? `::${serverId}::${clean}` : `::${clean}`;
+    for (const key of [...this.declarationCache.keys()]) {
+      // Only pairing-carrying keys (uid::server::pairing) match —
+      // a 2-segment uid::server key must never purge by pairing.
+      if (key.split('::').length === 3 && key.endsWith(suffix)) {
+        this.declarationCache.delete(key);
+      }
+    }
     for (const [key, rt] of [...this.runtimes.entries()]) {
       if (rt.pairingId !== clean) continue;
       if (serverId && rt.def.id !== serverId) continue;
+      this.declarationCache.delete(key);
       if (rt.status === 'starting' || rt.startPromise) { rt.closePending = true; continue; }
       this.runtimes.delete(key);
       await this.closeRuntime(rt).catch(() => undefined);
@@ -691,8 +928,15 @@ export class McpClientManager {
     }
   }
 
+  /** Close every runtime + purge every cached declaration + stop
+   * the idle sweep. Wired into graceful shutdown (server.ts) so no
+   * credential-holding child outlives the parent. Mid-start
+   * runtimes retire via closePending when their start settles. */
   async closeAll(): Promise<void> {
+    this.stopIdleSweepTimer();
+    this.declarationCache.clear();
     for (const [key, rt] of [...this.runtimes.entries()]) {
+      this.declarationCache.delete(key);
       if (rt.status === 'starting' || rt.startPromise) { rt.closePending = true; continue; }
       this.runtimes.delete(key);
       await this.closeRuntime(rt).catch(() => undefined);
