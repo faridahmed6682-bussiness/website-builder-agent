@@ -23,6 +23,13 @@ const {
   pingWorkerHealth,
   VERIFY_MAX_FILES,
   VERIFY_OUTPUT_CAP_BYTES,
+  VERIFY_COLLECT_MAX_BYTES,
+  VERIFY_DEDUPE_MAX_ENTRIES,
+  VERIFY_DEDUPE_MAX_BYTES,
+  copyPackageForTests,
+  dedupeStatsForTests,
+  verifyPostDeadlineMs,
+  VerifyAbortedError,
 } = await import('../../worker/verifyExecutor.ts');
 
 let passed = 0;
@@ -491,6 +498,319 @@ await check('same jobId UUID across wake-class retries', async () => {
   assert.equal(jobIds[1], jobIds[0]);
   assert.match(String(r.deps), /vite@8/);
   srv.close();
+});
+
+
+console.log('G — audit fixes (F1/F2 npmrc+dep-spec, H1/H3/H6, AUDIT2 F1/F2/F3, M2, cp):');
+await check('AUDIT1 F1: planted .npmrc-empty-* rejected worker-side, dropped by collect', async () => {
+  for (const bad of ['.npmrc-empty-user', '.npmrc-empty-global', '.npmrc-empty-anything', 'sub/.NPMRC-EMPTY-USER']) {
+    assert.throws(
+      () => validateVerifyJob({ kind: 'build', files: [file(bad, '@evil:registry=http://127.0.0.1:9/')] }),
+      VerifyValidationError,
+      bad,
+    );
+  }
+  const projNpmrc = await fs.mkdtemp(path.join(os.tmpdir(), 'wba-verify-npmrc-'));
+  await fs.writeFile(path.join(projNpmrc, 'package.json'), '{}');
+  await fs.writeFile(path.join(projNpmrc, '.npmrc-empty-user'), '@evil:registry=http://127.0.0.1:9/');
+  const drops: string[] = [];
+  const files = await collectProjectFiles(projNpmrc, undefined, { onFidelityDrop: (d) => drops.push(...d) });
+  assert.ok(files);
+  assert.ok(!files.some((f) => f.path.includes('npmrc')), 'planted npmrc must not ship');
+  assert.ok(drops.includes('secret-file'), drops.join(','));
+  await fs.rm(projNpmrc, { recursive: true, force: true });
+  // Executor (re)writes both config paths empty after materialize.
+  const r = await executeVerifyJob({
+    kind: 'script',
+    script: 'cfg',
+    files: [file('package.json', JSON.stringify({
+      scripts: { cfg: 'node -e "const fs=require(\'fs\');console.log(\'cfglen=\'+fs.readFileSync(\'.npmrc-empty-user\',\'utf8\').length+\'/\'+fs.readFileSync(\'.npmrc-empty-global\',\'utf8\').length)"' },
+    }))],
+  });
+  assert.equal(r.exitCode, 0, r.stderr);
+  assert.match(r.stdout, /cfglen=0\/0/);
+});
+await check('AUDIT1 F2: npm: alias inner spec, overrides, workspace manifests checked', () => {
+  for (const spec of ['npm:y@file:../secret', 'npm:y@https://evil.example/x.tgz', 'npm:@scope/y@git+https://evil.example/x.git', 'npm:y@npm:z@file:../secret', 'y@file:../secret', 'user/repo', 'user/repo#main', 'git@github.com:user/repo.git']) {
+    assert.throws(
+      () => validateVerifyJob({ kind: 'build', files: [file('package.json', JSON.stringify({ dependencies: { x: spec } }))] }),
+      VerifyValidationError,
+      spec,
+    );
+  }
+  validateVerifyJob({ kind: 'build', files: [file('package.json', JSON.stringify({ dependencies: { x: 'npm:@scope/y@^1.2.3', y: 'npm:react' } }))] });
+  assert.throws(
+    () => validateVerifyJob({ kind: 'build', files: [file('package.json', JSON.stringify({ overrides: { x: 'file:../secret' } }))] }),
+    VerifyValidationError,
+  );
+  assert.throws(
+    () => validateVerifyJob({ kind: 'build', files: [file('package.json', JSON.stringify({ overrides: { 'x@^1': { y: 'git+https://evil.example/x.git' } } }))] }),
+    VerifyValidationError,
+  );
+  validateVerifyJob({ kind: 'build', files: [file('package.json', JSON.stringify({ overrides: { x: '^1.0.0', y: '$x' } }))] });
+  assert.throws(
+    () => validateVerifyJob({
+      kind: 'build',
+      files: [
+        file('package.json', JSON.stringify({ workspaces: ['packages/*'] })),
+        file('packages/a/package.json', JSON.stringify({ dependencies: { x: 'file:../../secret' } })),
+      ],
+    }),
+    VerifyValidationError,
+  );
+});
+await check('AUDIT1 F2: lockfile resolved only registry.npmjs.org; >16MB lockfile refused', () => {
+  const lock = (resolved: string): string => JSON.stringify({
+    lockfileVersion: 3,
+    packages: { '': { name: 'x' }, 'node_modules/y': { version: '1.0.0', resolved } },
+  });
+  validateVerifyJob({ kind: 'build', files: [file('package-lock.json', lock('https://registry.npmjs.org/y/-/y-1.0.0.tgz'))] });
+  for (const bad of ['https://evil.example/y.tgz', 'http://registry.npmjs.org/y.tgz', 'file:../y', 'packages/a', 'git+https://evil.example/y.git']) {
+    assert.throws(
+      () => validateVerifyJob({ kind: 'build', files: [file('package-lock.json', lock(bad))] }),
+      VerifyValidationError,
+      bad,
+    );
+  }
+  assert.throws(
+    () => validateVerifyJob({ kind: 'build', files: [file('npm-shrinkwrap.json', lock('https://evil.example/y.tgz'))] }),
+    VerifyValidationError,
+  );
+  const hugeLock = Buffer.alloc(13 * 1024 * 1024, 32).toString('base64'); // >16MB base64
+  assert.throws(
+    () => validateVerifyJob({ kind: 'build', files: [{ path: 'package-lock.json', contentB64: hugeLock }] }),
+    VerifyValidationError,
+  );
+});
+await check('AUDIT3 H1: setsid grandchild holding stdout cannot wedge the verify slot', async () => {
+  const started = Date.now();
+  const r = await executeVerifyJob({
+    kind: 'script',
+    script: 'daemon',
+    timeoutMs: 20_000,
+    files: [file('package.json', JSON.stringify({
+      scripts: { daemon: 'node -e "const {spawn}=require(\'child_process\');spawn(\'sleep\',[\'6\'],{detached:true,stdio:\'inherit\'}).unref();console.log(\'leader-done\')"' },
+    }))],
+  });
+  assert.equal(r.exitCode, 0, r.stderr);
+  assert.match(r.stdout, /leader-done/);
+  assert.ok(Date.now() - started < 10_000, `settled in ${String(Date.now() - started)}ms`);
+});
+await check('AUDIT3 H1: timeout force-settles despite setsid grandchild', async () => {
+  const started = Date.now();
+  const r = await executeVerifyJob({
+    kind: 'script',
+    script: 'daemon',
+    timeoutMs: 1_500,
+    files: [file('package.json', JSON.stringify({
+      scripts: { daemon: 'node -e "const {spawn}=require(\'child_process\');spawn(\'sleep\',[\'8\'],{detached:true,stdio:\'inherit\'}).unref();setTimeout(()=>{},60000)"' },
+    }))],
+  });
+  assert.equal(r.timedOut, true);
+  assert.ok(Date.now() - started < 12_000, `settled in ${String(Date.now() - started)}ms`);
+});
+await check('AUDIT3 H3: dedupe entry cap evicts oldest settled, recent still dedupes', async () => {
+  const counter = path.join(os.tmpdir(), `wba-verify-dedupe-${String(Date.now())}.txt`);
+  const countJob = (jobId: string) => ({
+    jobId,
+    kind: 'script' as const,
+    script: 'count',
+    files: [file('package.json', JSON.stringify({
+      scripts: { count: `node -e "require('fs').appendFileSync('${counter}','x');console.log('counted')"` },
+    }))],
+  });
+  await executeVerifyJob(countJob('dedupe-oldest-0001'));
+  // Fast filler jobs (NO_SCRIPT refusal, no spawn) past the entry cap.
+  for (let i = 0; i < VERIFY_DEDUPE_MAX_ENTRIES + 8; i += 1) {
+    await executeVerifyJob({
+      jobId: `dedupe-filler-${String(i).padStart(4, '0')}`,
+      kind: 'script',
+      script: 'nope',
+      files: [file('package.json', JSON.stringify({ scripts: {} }))],
+    });
+  }
+  const stats = dedupeStatsForTests();
+  assert.ok(stats.entries <= VERIFY_DEDUPE_MAX_ENTRIES, JSON.stringify(stats));
+  assert.ok(stats.retainedBytes <= VERIFY_DEDUPE_MAX_BYTES, JSON.stringify(stats));
+  // Oldest was evicted: same jobId re-executes. A fresh job dedupes.
+  await executeVerifyJob(countJob('dedupe-oldest-0001'));
+  assert.equal(await fs.readFile(counter, 'utf8'), 'xx');
+  await executeVerifyJob(countJob('dedupe-recent-0001'));
+  await executeVerifyJob(countJob('dedupe-recent-0001'));
+  assert.equal(await fs.readFile(counter, 'utf8'), 'xxx');
+  await fs.rm(counter, { force: true });
+});
+await check('AUDIT3 H3: dedupe byte cap bounds retained result output', async () => {
+  for (let i = 0; i < 10; i += 1) {
+    await executeVerifyJob({
+      jobId: `dedupe-spew-${String(i).padStart(4, '0')}`,
+      kind: 'script',
+      script: 'spew',
+      files: [file('package.json', JSON.stringify({
+        scripts: { spew: 'node -e "process.stdout.write(\'x\'.repeat(300*1024));process.stderr.write(\'y\'.repeat(300*1024))"' },
+      }))],
+    });
+  }
+  const stats = dedupeStatsForTests();
+  assert.ok(stats.retainedBytes <= VERIFY_DEDUPE_MAX_BYTES, JSON.stringify(stats));
+  assert.ok(stats.entries <= VERIFY_DEDUPE_MAX_ENTRIES, JSON.stringify(stats));
+});
+await check('AUDIT3 H6: huge .env harvest is capped to the head, values never ship', async () => {
+  const projEnv = await fs.mkdtemp(path.join(os.tmpdir(), 'wba-verify-big-env-'));
+  await fs.writeFile(path.join(projEnv, 'package.json'), '{}');
+  const bigEnv = `FIRST_KEY=secret-one\n${'# filler\n'.repeat(200_000)}LATE_KEY=secret-two\n`;
+  await fs.writeFile(path.join(projEnv, '.env'), bigEnv);
+  const files = await collectProjectFiles(projEnv);
+  assert.ok(files);
+  const stub = files.find((f) => f.path === '.env');
+  assert.ok(stub);
+  const stubText = Buffer.from(stub.contentB64, 'base64').toString('utf8');
+  assert.match(stubText, /FIRST_KEY=/);
+  assert.ok(!stubText.includes('LATE_KEY'), 'harvest must stop at the capped head');
+  assert.ok(!stubText.includes('secret'), 'values must never ship');
+  await fs.rm(projEnv, { recursive: true, force: true });
+});
+await check('AUDIT2 F1: collect reports symlink/empty-dir/exec-bit/env-stub drops', async () => {
+  const projDrop = await fs.mkdtemp(path.join(os.tmpdir(), 'wba-verify-drops-'));
+  await fs.mkdir(path.join(projDrop, 'src'), { recursive: true });
+  await fs.mkdir(path.join(projDrop, 'empty', 'nested'), { recursive: true });
+  await fs.writeFile(path.join(projDrop, 'package.json'), '{}');
+  await fs.writeFile(path.join(projDrop, 'src', 'a.ts'), 'export const n=1;');
+  await fs.writeFile(path.join(projDrop, 'run.sh'), '#!/bin/sh\necho hi\n', { mode: 0o755 });
+  await fs.writeFile(path.join(projDrop, '.env'), 'VITE_API=real-value');
+  await fs.symlink(path.join(projDrop, 'src', 'a.ts'), path.join(projDrop, 'src', 'link.ts'));
+  let drops: string[] = [];
+  const files = await collectProjectFiles(projDrop, undefined, { onFidelityDrop: (d) => { drops = d; } });
+  assert.ok(files);
+  for (const expected of ['symlink', 'empty-dir', 'exec-bit', 'env-stub']) {
+    assert.ok(drops.includes(expected), `${expected} in ${drops.join(',')}`);
+  }
+  assert.ok(!files.some((f) => f.path === 'src/link.ts'));
+  await fs.rm(projDrop, { recursive: true, force: true });
+});
+await check('AUDIT2 F1: advisory failure falls back local; advisory success flagged; clean failure believed', async () => {
+  const projAdv = await fs.mkdtemp(path.join(os.tmpdir(), 'wba-verify-adv-'));
+  await fs.writeFile(path.join(projAdv, 'package.json'), '{}');
+  await fs.writeFile(path.join(projAdv, 'a.ts'), 'export const n=1;');
+  await fs.symlink(path.join(projAdv, 'a.ts'), path.join(projAdv, 'link.ts'));
+  const failWorker = await stubWorker((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ exitCode: 1, stdout: '', stderr: 'link.ts missing', durationMs: 5 }));
+  });
+  assert.equal(
+    await remoteVerify({ kind: 'build', projectDir: projAdv }, { workerUrl: failWorker.url, secret: 's', log: () => undefined }),
+    null,
+    'advisory failure must not be believed',
+  );
+  failWorker.close();
+  const okWorker = await stubWorker((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ exitCode: 0, stdout: 'built', stderr: '', durationMs: 5 }));
+  });
+  const ok = await remoteVerify({ kind: 'build', projectDir: projAdv }, { workerUrl: okWorker.url, secret: 's', log: () => undefined });
+  assert.ok(ok);
+  assert.equal(ok.exitCode, 0);
+  assert.ok(ok.advisory?.includes('symlink'), JSON.stringify(ok.advisory));
+  okWorker.close();
+  const projClean = await fs.mkdtemp(path.join(os.tmpdir(), 'wba-verify-clean-'));
+  await fs.writeFile(path.join(projClean, 'package.json'), '{}');
+  const cleanFail = await stubWorker((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ exitCode: 1, stdout: '', stderr: 'real error', durationMs: 5 }));
+  });
+  const believed = await remoteVerify({ kind: 'build', projectDir: projClean }, { workerUrl: cleanFail.url, secret: 's', log: () => undefined });
+  assert.ok(believed);
+  assert.equal(believed.exitCode, 1);
+  assert.equal(believed.advisory, undefined);
+  cleanFail.close();
+  await fs.rm(projAdv, { recursive: true, force: true });
+  await fs.rm(projClean, { recursive: true, force: true });
+});
+await check('AUDIT2 F2: script timeout starts at spawn, deps copy does not shrink it', async () => {
+  const big = Buffer.alloc(20 * 1024 * 1024, 97).toString('base64');
+  const r = await executeVerifyJob({
+    kind: 'script',
+    script: 'slow',
+    timeoutMs: 4_000,
+    files: [
+      file('package.json', JSON.stringify({
+        dependencies: { react: '*', vite: '*', typescript: '*' },
+        scripts: { slow: 'node -e "setTimeout(()=>console.log(\'slow-done\'),2500)"' },
+      })),
+      { path: 'big.bin', contentB64: big },
+    ],
+  });
+  assert.equal(r.exitCode, 0, r.stderr);
+  assert.notEqual(r.timedOut, true);
+  assert.match(r.stdout, /slow-done/);
+});
+await check('AUDIT2 F3: POST deadline covers queue+copy+double-install+script', () => {
+  const deadline = verifyPostDeadlineMs(75_000, 180_000);
+  // wake + 8 queued jobs (copy 60s + 2x install 120s + script 180s)
+  // + own job (copy + 2x install + 180s) + slack.
+  assert.ok(deadline >= 75_000 + 8 * (60_000 + 240_000 + 180_000) + (60_000 + 240_000 + 180_000));
+});
+await check('AUDIT2 F3: ambiguous POST failure retries same jobId, no local double-run', async () => {
+  const jobIds: string[] = [];
+  let n = 0;
+  const srv = http.createServer((req, res) => {
+    if (req.url === '/internal/health') { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ ok: true, role: 'worker' })); return; }
+    let body = '';
+    req.on('data', (c: Buffer) => { body += c.toString(); });
+    req.on('end', () => {
+      n += 1;
+      jobIds.push(String((JSON.parse(body) as { jobId?: string }).jobId ?? ''));
+      if (n === 1) { req.socket.destroy(); return; }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ exitCode: 0, stdout: 'deduped-result', stderr: '', durationMs: 5 }));
+    });
+  });
+  await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const a = srv.address();
+  assert.ok(a && typeof a === 'object');
+  const projClean = await fs.mkdtemp(path.join(os.tmpdir(), 'wba-verify-amb-'));
+  await fs.writeFile(path.join(projClean, 'package.json'), '{}');
+  const r = await remoteVerify(
+    { kind: 'build', projectDir: projClean },
+    { workerUrl: `http://127.0.0.1:${String(a.port)}`, secret: 's', log: () => undefined },
+  );
+  assert.ok(r);
+  assert.equal(r.stdout, 'deduped-result');
+  assert.equal(jobIds.length, 2);
+  assert.equal(jobIds[1], jobIds[0]);
+  srv.close();
+  await fs.rm(projClean, { recursive: true, force: true });
+});
+await check('AUDIT3 M2: collect raw cap is 24MiB (base64 fits body limit)', async () => {
+  assert.equal(VERIFY_COLLECT_MAX_BYTES, 24 * 1024 * 1024);
+  const projBig = await fs.mkdtemp(path.join(os.tmpdir(), 'wba-verify-big-'));
+  await fs.writeFile(path.join(projBig, 'package.json'), '{}');
+  await fs.writeFile(path.join(projBig, 'big.bin'), Buffer.alloc(25 * 1024 * 1024, 97));
+  assert.equal(await collectProjectFiles(projBig), null);
+  await fs.writeFile(path.join(projBig, 'big.bin'), Buffer.alloc(23 * 1024 * 1024, 97));
+  const files = await collectProjectFiles(projBig);
+  assert.ok(files);
+  assert.ok(files.some((f) => f.path === 'big.bin'));
+  await fs.rm(projBig, { recursive: true, force: true });
+});
+await check('cp timeout/abort: copyPackage kills and throws, dest removed', async () => {
+  const { findWorkerNodeModules } = await import('../../worker/verifyExecutor.ts');
+  const workerNM = findWorkerNodeModules();
+  assert.ok(workerNM);
+  const destDir = await fs.mkdtemp(path.join(os.tmpdir(), 'wba-verify-cp-'));
+  const ctl = new AbortController();
+  ctl.abort();
+  await assert.rejects(
+    copyPackageForTests(path.join(workerNM, 'react'), path.join(destDir, 'react'), { signal: ctl.signal }),
+    VerifyAbortedError,
+  );
+  const dest = path.join(destDir, 'typescript');
+  await assert.rejects(
+    copyPackageForTests(path.join(workerNM, 'typescript'), dest, { timeoutMs: 1 }),
+    /timed out/,
+  );
+  await assert.rejects(fs.stat(dest));
+  await fs.rm(destDir, { recursive: true, force: true });
 });
 
 await fs.rm(proj, { recursive: true, force: true });

@@ -8,7 +8,7 @@
  * Covers: SERVICE_ROLE resolution, constant-time secret compare
  * (accept / wrong / wrong-length / empty / unconfigured), health
  * shape, worker-role 404 surface, api/all internal 404s, body caps
- * (verify 32 MB, MCP 2 MB), kind/serverId allowlists, path-traversal
+ * (verify 34 MB, MCP 2 MB), kind/serverId allowlists, path-traversal
  * refusal, handler hooks (S06/S07) + 501 stub, log scrubbing, no CORS.
  * P02 M1-M3: secret >=32 fail-closed, spoof-proof rate/failed-auth
  * brakes, script + MCP env allowlists, tsFiles/spawnArgs passthrough
@@ -20,6 +20,7 @@ import assert from 'node:assert';
 import http from 'node:http';
 import express from 'express';
 import {
+  bodyInFlightForTests,
   createWorkerApp,
   registerInternalRoutes,
   registerMcpHandler,
@@ -286,14 +287,55 @@ async function main(): Promise<void> {
     // Body caps: authenticated oversized bodies are 413.
     const bigVerify = JSON.stringify({
       kind: 'build',
-      files: [{ path: 'big.bin', contentB64: 'A'.repeat(33 * 1024 * 1024) }],
+      files: [{ path: 'big.bin', contentB64: 'A'.repeat(35 * 1024 * 1024) }],
     });
     const cappedVerify = await call(worker.base, 'POST', '/internal/verify', { secret: DUMMY_SECRET, rawBody: bigVerify });
     const bigMcp = JSON.stringify({ ...validMcpCall, args: { blob: 'B'.repeat(3 * 1024 * 1024) } });
     const cappedMcp = await call(worker.base, 'POST', '/internal/mcp/call', { secret: DUMMY_SECRET, rawBody: bigMcp });
-    check('body caps: verify >32MB and mcp >2MB are 413', () => {
+    check('body caps: verify >34MB and mcp >2MB are 413', () => {
       assert.equal(cappedVerify.status, 413);
       assert.equal(cappedMcp.status, 413);
+    });
+
+
+    // AUDIT3 H2: concurrent body budget — a held-open 32MB verify
+    // body reserves the in-flight budget; a second 16MB body is
+    // drained-and-discarded and answered 503 BUSY before buffering,
+    // and the reservation is released when the first client vanishes.
+    const workerUrl = new URL(worker.base);
+    const held = http.request({
+      hostname: workerUrl.hostname,
+      port: workerUrl.port,
+      path: '/internal/verify',
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'content-length': String(32 * 1024 * 1024),
+        'x-worker-secret': DUMMY_SECRET,
+      },
+    });
+    held.on('error', () => undefined);
+    held.write(`{"kind":"tsc","files":[],"pad":"${'A'.repeat(1024 * 1024)}`);
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    const secondBody = JSON.stringify({
+      kind: 'tsc',
+      files: [{ path: 'big.bin', contentB64: 'B'.repeat(16 * 1024 * 1024) }],
+    });
+    const second = await call(worker.base, 'POST', '/internal/verify', { secret: DUMMY_SECRET, rawBody: secondBody });
+    check('H2: second concurrent body over in-flight budget is 503 BUSY', () => {
+      assert.equal(second.status, 503);
+      assert.equal(second.json?.errorCode, 'BUSY');
+      assert.ok(bodyInFlightForTests().bytes >= 32 * 1024 * 1024, JSON.stringify(bodyInFlightForTests()));
+    });
+    held.destroy();
+    for (let i = 0; i < 40 && bodyInFlightForTests().count > 0; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    const afterRelease = await call(worker.base, 'POST', '/internal/verify', { secret: DUMMY_SECRET, body: validVerify });
+    check('H2: reservation released after client vanish; next body admitted', () => {
+      assert.equal(bodyInFlightForTests().count, 0);
+      assert.equal(bodyInFlightForTests().bytes, 0);
+      assert.equal(afterRelease.status, 501); // unwired stub at this point
     });
 
     const malformed = await call(worker.base, 'POST', '/internal/verify', { secret: DUMMY_SECRET, rawBody: '{nope' });

@@ -79,6 +79,15 @@ export interface VerifyResult {
   /** True when a keys-only stub .env was shipped instead of real values. */
   envStubbed?: boolean;
   /**
+   * AUDIT2 F1: collect had to drop fidelity (symlink / empty dir /
+   * exec bit / secret file / env stub), so the remote tree was NOT
+   * the local project. remoteVerify attaches the reasons and refuses
+   * to believe a failure verdict under them (local fallback instead
+   * of a bogus repair round); a success is returned flagged so
+   * callers can treat it as advisory / non-deterministic.
+   */
+  advisory?: string[];
+  /**
    * Machine-readable refusal the API side treats as "fall back to local"
    * (INSTALL_FAILED / RUNNER_UNAVAILABLE / BUSY) or mirrors locally
    * (TSCONFIG_OUTSIDE). A genuine script/tsc failure has no errorCode.
@@ -87,6 +96,11 @@ export interface VerifyResult {
 }
 
 export const VERIFY_MAX_TOTAL_BYTES = 32 * 1024 * 1024;
+/** AUDIT3 M2: API-side collect cap in RAW bytes. Base64 inflates by
+ * 4/3, so collecting 32 MiB raw produced a ~43 MiB JSON body that
+ * the worker's body cap always 413'd. 24 MiB raw -> 32 MiB base64,
+ * inside the 34 MiB body limit (internalRoutes) with JSON overhead. */
+export const VERIFY_COLLECT_MAX_BYTES = 24 * 1024 * 1024;
 export const VERIFY_MAX_FILES = 2000;
 export const VERIFY_OUTPUT_CAP_BYTES = 256 * 1024;
 export const VERIFY_WAKE_BUDGET_MS = 75_000;
@@ -158,6 +172,12 @@ export function isSecretFileName(name: string): boolean {
   if (lower === '.env.example') return false;
   if (/^\.env($|\.)/.test(lower)) return true;
   if (lower === '.npmrc' || lower === '.netrc' || lower === '.envrc') return true;
+  // AUDIT1 F1: scrubbedEnv points npm_config_userconfig/globalconfig
+  // at <tmpDir>/.npmrc-empty-{user,global}; a payload planting those
+  // exact names could set scoped registries / proxies npm would obey
+  // (env only outranks the DEFAULT registry). Reject the whole
+  // planted-config namespace, any depth, case-insensitively.
+  if (lower === '.npmrc-empty' || lower.startsWith('.npmrc-empty-')) return true;
   if (lower.endsWith('.pem') || lower.endsWith('.key')) return true;
   if (lower.endsWith('.p12') || lower.endsWith('.pfx')) return true;
   if (/^id_(rsa|ed25519|ecdsa|dsa)/.test(lower)) return true;
@@ -178,10 +198,67 @@ function isKeysOnlyEnvStub(contentB64: string): boolean {
 
 const DEP_NAME_RE = /^(@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/;
 
+const NON_REGISTRY_SPEC_RE =
+  /^(file:|link:|portal:|workspace:|git\+|git:|github:|gitlab:|bitbucket:|https?:|ftp:|ssh:|git@|\.\.?\/|\/|~\/)/i;
+
+/** One dependency spec must be a registry version/range/tag. AUDIT1
+ * F2: an `npm:` alias hides its real spec after the aliased name's
+ * LAST '@' (`npm:y@file:../secret`, `npm:@scope/y@https://…`), so
+ * the anchored prefix check must run on that inner spec (recursively
+ * — aliases can nest), not on `y@file:…`. A bare `name@<bad-spec>`
+ * value gets the same suffix check. */
+function assertRegistrySpec(name: string, rawSpec: string): void {
+  const v = rawSpec.trim();
+  const reject = (): never => {
+    throw new VerifyValidationError(
+      `non-registry dependency spec rejected (${name}: ${v.slice(0, 60)}) — local fallback`,
+    );
+  };
+  if (v.toLowerCase().startsWith('npm:')) {
+    const inner = v.slice(4).trim();
+    const at = inner.lastIndexOf('@');
+    if (at > 0) {
+      // Aliased package name must itself be a plain registry name.
+      if (!DEP_NAME_RE.test(inner.slice(0, at))) reject();
+      assertRegistrySpec(name, inner.slice(at + 1));
+    } else if (NON_REGISTRY_SPEC_RE.test(inner) || inner.includes('://') || !DEP_NAME_RE.test(inner)) {
+      reject();
+    }
+    return;
+  }
+  if (NON_REGISTRY_SPEC_RE.test(v) || v.includes('://')) reject();
+  // Bare git shorthand (`user/repo`, `user/repo#branch`) and scp-like
+  // (`git@host:user/repo`) specs are git fetches, not registry ranges.
+  if (/^[A-Za-z0-9][\w.-]*\/[\w.-]+(?:#.*)?$/.test(v)) reject();
+  if (/^[\w.-]+@[\w.-]+:/.test(v)) reject();
+  // `y@file:../secret` without the npm: prefix: npm would not treat
+  // this as a plain range either — check the suffix after last '@'.
+  const at = v.lastIndexOf('@');
+  if (at > 0 && NON_REGISTRY_SPEC_RE.test(v.slice(at + 1).trim())) reject();
+}
+
+/** npm `overrides` values are specs too, nested by selector keys
+ * (`{x: "file:…"}`, `{"x@^1": {y: "git+…"}}`, `{".": "…"}`).
+ * Recurse every string leaf. */
+function assertRegistryOverrides(node: unknown, depth: number): void {
+  if (depth > 8) {
+    throw new VerifyValidationError('overrides nested too deep — local fallback');
+  }
+  if (typeof node === 'string') {
+    assertRegistrySpec('overrides', node);
+    return;
+  }
+  if (!isRecord(node)) return;
+  for (const value of Object.values(node)) assertRegistryOverrides(value, depth + 1);
+}
+
 /** M2: only registry version specs may reach `npm install` on the
  * worker. file:/link:/git+/http-tarball specs are SSRF / local-path
  * reads from the worker's network position — reject before install;
- * the API side then falls back to local (parity for exotic projects). */
+ * the API side then falls back to local (parity for exotic projects).
+ * AUDIT1 F2: also covers `overrides`; validateVerifyJob runs this on
+ * EVERY payload package.json (workspace members included), not just
+ * the root manifest. */
 export function assertRegistryDepSpecs(pkgJsonText: string): void {
   let parsed: unknown;
   try { parsed = JSON.parse(pkgJsonText) as unknown; } catch { return; }
@@ -189,20 +266,10 @@ export function assertRegistryDepSpecs(pkgJsonText: string): void {
   for (const section of ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']) {
     if (!isRecord(parsed[section])) continue;
     for (const [name, spec] of Object.entries(parsed[section])) {
-      if (typeof spec !== 'string') continue;
-      const v = spec.trim();
-      // npm: alias to a registry package is a registry fetch; check inner.
-      const inner = v.startsWith('npm:') ? v.slice(4) : v;
-      if (
-        /^(file:|link:|portal:|git\+|git:|github:|gitlab:|bitbucket:|https?:|ftp:|\.\.?\/|\/|~\/)/i.test(inner) ||
-        inner.includes('://')
-      ) {
-        throw new VerifyValidationError(
-          `non-registry dependency spec rejected (${name}: ${v.slice(0, 60)}) — local fallback`,
-        );
-      }
+      if (typeof spec === 'string') assertRegistrySpec(name, spec);
     }
   }
+  if (parsed.overrides !== undefined) assertRegistryOverrides(parsed.overrides, 0);
 }
 
 /** Validate a whole job (caps + paths + base64). Throws VerifyValidationError. */
@@ -274,16 +341,34 @@ export function validateVerifyJob(job: unknown): Required<Pick<VerifyJob, 'kind'
       }
     }
   }
-  // M2: non-registry dep specs rejected before any install.
-  const pkgEntry = files.find((f) => f.path === 'package.json');
-  if (pkgEntry) {
-    assertRegistryDepSpecs(Buffer.from(pkgEntry.contentB64, 'base64').toString('utf8'));
+  // M2 + AUDIT1 F2: non-registry dep specs rejected before any
+  // install — in EVERY payload manifest (workspace members reach
+  // `npm install --prefix tmpDir` too), overrides included.
+  for (const f of files) {
+    if (f.path === 'package.json' || f.path.endsWith('/package.json')) {
+      assertRegistryDepSpecs(Buffer.from(f.contentB64, 'base64').toString('utf8'));
+    }
   }
-  const lockEntry = files.find((f) => f.path === 'package-lock.json');
-  if (lockEntry && lockEntry.contentB64.length <= 16 * 1024 * 1024) {
+  // Lockfile `resolved` URLs are fetch targets npm obeys verbatim:
+  // only registry.npmjs.org may appear (an https tarball on any
+  // other host, file:/link:/git+, or a workspace-relative path all
+  // refuse -> local fallback). A lockfile too large to scan cheaply
+  // refuses the install path outright instead of skipping the check
+  // (the old >16MB skip was the bypass). npm-shrinkwrap.json is
+  // honoured by npm install exactly like package-lock.json.
+  for (const lockName of ['package-lock.json', 'npm-shrinkwrap.json']) {
+    const lockEntry = files.find((f) => f.path === lockName);
+    if (!lockEntry) continue;
+    if (lockEntry.contentB64.length > 16 * 1024 * 1024) {
+      throw new VerifyValidationError(`${lockName} too large to verify (>16MB) — local fallback`);
+    }
     const lockText = Buffer.from(lockEntry.contentB64, 'base64').toString('utf8');
-    if (/"resolved"\s*:\s*"(?:file:|link:|git\+|http:\/\/)/.test(lockText)) {
-      throw new VerifyValidationError('non-registry resolved URL in package-lock.json — local fallback');
+    for (const m of lockText.matchAll(/"resolved"\s*:\s*"([^"]*)"/g)) {
+      if (!m[1].startsWith('https://registry.npmjs.org/')) {
+        throw new VerifyValidationError(
+          `non-registry resolved URL in ${lockName} (${m[1].slice(0, 60)}) — local fallback`,
+        );
+      }
     }
   }
   const tsFiles: string[] = [];
@@ -424,44 +509,93 @@ function runCommand(
     };
     child.stdout?.on('data', (c: Buffer) => { stdout = append(stdout, c); });
     child.stderr?.on('data', (c: Buffer) => { stderr = append(stderr, c); });
-    const killGroup = (signal: NodeJS.Signals): void => {
+    // AUDIT3 H1: mirror the API-side spawnHeavyChild settle
+    // discipline. Settling only on `close` wedges the single verify
+    // slot forever when a setsid'd grandchild inherits stdout/stderr
+    // (pipes never drain, close never fires, leader long dead).
+    // Settle from `exit` after a short drain window, and force-settle
+    // (destroy our pipe ends) after the SIGKILL grace. All timers are
+    // tracked and cleared on settle, and killGroup refuses to signal
+    // after settle — a stale timer must never hit a reused PGID.
+    const timers: NodeJS.Timeout[] = [];
+    const later = (ms: number, fn: () => void): void => {
+      const t = setTimeout(fn, ms);
+      t.unref();
+      timers.push(t);
+    };
+    const killGroup = (sig: NodeJS.Signals): void => {
+      if (settled) return; // never signal a possibly-reused pgid
       try {
-        if (child.pid) process.kill(-child.pid, signal);
-        else child.kill(signal);
+        if (child.pid) process.kill(-child.pid, sig);
+        else child.kill(sig);
       } catch {
-        try { child.kill(signal); } catch { /* already gone */ }
+        try { child.kill(sig); } catch { /* already gone */ }
       }
     };
-    const timer = setTimeout(() => {
-      timedOut = true;
+    let exitCode: number | null = null;
+    let exited = false;
+    const finish = (outcome: RunOutcome): void => {
+      if (settled) return;
+      settled = true;
+      for (const t of timers) clearTimeout(t);
+      signal?.removeEventListener('abort', onAbort);
+      resolve({ ...outcome, stdout: capOutput(outcome.stdout), stderr: capOutput(outcome.stderr) });
+    };
+    const finishFromExit = (): void => {
+      finish({ exitCode: timedOut || aborted ? -1 : (exitCode ?? -1), stdout, stderr, timedOut, aborted });
+    };
+    // Single-armed kill sequence shared by timeout + abort:
+    // SIGTERM -> 3s -> SIGKILL -> 2s -> force-settle.
+    let killArmed = false;
+    const armKillSequence = (): void => {
+      if (killArmed || settled) return;
+      killArmed = true;
       killGroup('SIGTERM');
-      setTimeout(() => killGroup('SIGKILL'), 3_000).unref();
-    }, timeoutMs);
+      later(3_000, () => {
+        killGroup('SIGKILL');
+        later(2_000, () => {
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          finishFromExit();
+        });
+      });
+    };
+    later(timeoutMs, () => {
+      timedOut = true;
+      armKillSequence();
+    });
     // Abort propagation (H4): client disconnect kills the running tree.
     const onAbort = (): void => {
       aborted = true;
-      killGroup('SIGTERM');
-      setTimeout(() => killGroup('SIGKILL'), 3_000).unref();
+      armKillSequence();
     };
     if (signal) {
       if (signal.aborted) onAbort();
       else signal.addEventListener('abort', onAbort, { once: true });
     }
-    const finish = (outcome: RunOutcome): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', onAbort);
-      resolve({ ...outcome, stdout: capOutput(outcome.stdout), stderr: capOutput(outcome.stderr) });
-    };
     child.on('error', (err) => {
       finish({ exitCode: -1, stdout, stderr: stderr || err.message, timedOut, aborted, spawnError: err.message });
     });
+    child.on('exit', (code) => {
+      exited = true;
+      exitCode = code;
+      // `close` additionally waits for stdio drain; a daemonised
+      // grandchild holding the pipes would block it forever. Give
+      // buffered output a short drain window, then settle from the
+      // leader's exit state (normal close wins the race).
+      later(2_000, () => {
+        if (settled) return;
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        finishFromExit();
+      });
+    });
     child.on('close', (code) => {
+      if (!exited) exitCode = code;
       // Reap any group members the main child left behind (M1 partial:
       // a setsid/daemon escape still needs a sandbox to close fully).
       killGroup('SIGTERM');
-      finish({ exitCode: timedOut || aborted ? -1 : (code ?? -1), stdout, stderr, timedOut, aborted });
+      finishFromExit();
     });
   });
 }
@@ -701,27 +835,73 @@ function platformMatches(pkg: Record<string, unknown>): boolean {
   return true;
 }
 
+/** Per-package copy bound: a hung `cp -aL` must not hold the single
+ * verify slot indefinitely (AUDIT1 F6 / AUDIT3 M9). */
+const COPY_PACKAGE_TIMEOUT_MS = 60_000;
+
+interface CopyPackageOptions {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
 /** Copy one package dereferencing symlinks. `cp -aL` is ~20x faster
  * than fs.cp on latency-bound filesystems (measured 11.3s -> ~1s for
- * the tsc seed closure in-sandbox); fs.cp is the portable fallback. */
-async function copyPackage(src: string, dest: string): Promise<void> {
+ * the tsc seed closure in-sandbox); fs.cp is the portable fallback.
+ * Timeout/abort kills cp and THROWS (no fs.cp retry — a hung copy
+ * would just hang again); the caller falls through to install /
+ * no-deps handling, and an aborted signal surfaces as ABORTED. */
+async function copyPackage(src: string, dest: string, opts?: CopyPackageOptions): Promise<void> {
+  if (opts?.signal?.aborted) throw new VerifyAbortedError('verify job aborted during deps copy');
   await fs.mkdir(path.dirname(dest), { recursive: true });
   if (process.platform !== 'win32') {
-    const ok = await new Promise<boolean>((resolve) => {
-      const child = spawn('cp', ['-aL', src, dest], { stdio: 'ignore' });
-      child.on('error', () => resolve(false));
-      child.on('close', (code) => resolve(code === 0));
+    const outcome = await new Promise<'ok' | 'failed' | 'timeout' | 'aborted'>((resolve) => {
+      const child = spawn('cp', ['-aL', src, dest], {
+        stdio: 'ignore',
+        env: { PATH: process.env.PATH ?? '' },
+      });
+      let settled = false;
+      const done = (v: 'ok' | 'failed' | 'timeout' | 'aborted'): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        opts?.signal?.removeEventListener('abort', onAbort);
+        resolve(v);
+      };
+      const timer = setTimeout(() => {
+        try { child.kill('SIGKILL'); } catch { /* gone */ }
+        done('timeout');
+      }, opts?.timeoutMs ?? COPY_PACKAGE_TIMEOUT_MS);
+      timer.unref();
+      const onAbort = (): void => {
+        try { child.kill('SIGKILL'); } catch { /* gone */ }
+        done('aborted');
+      };
+      opts?.signal?.addEventListener('abort', onAbort, { once: true });
+      child.on('error', () => done('failed'));
+      child.on('close', (code) => done(code === 0 ? 'ok' : 'failed'));
     });
-    if (ok) return;
+    if (outcome === 'ok') return;
     await fs.rm(dest, { recursive: true, force: true }).catch(() => undefined);
+    if (outcome === 'aborted') throw new VerifyAbortedError('verify job aborted during deps copy');
+    if (outcome === 'timeout') throw new Error(`deps copy timed out (${path.basename(src)})`);
   }
-  await fs.cp(src, dest, { recursive: true, dereference: true, force: false, errorOnExist: false });
+  await fs.cp(src, dest, {
+    recursive: true,
+    dereference: true,
+    force: false,
+    errorOnExist: false,
+    ...(opts?.signal ? { signal: opts.signal } : {}),
+  });
 }
+
+/** Test hook: copyPackage timeout/abort discipline without a full job. */
+export const copyPackageForTests = copyPackage;
 
 async function copyDepsClosure(
   tmpDir: string,
   workerNM: string,
   seeds: string[],
+  signal?: AbortSignal,
 ): Promise<CopyStats> {
   const started = Date.now();
   const destNM = path.join(tmpDir, 'node_modules');
@@ -733,6 +913,7 @@ async function copyDepsClosure(
   const queue: Array<{ name: string; parentDest: string | null }> =
     seeds.map((name) => ({ name, parentDest: null }));
   while (queue.length > 0) {
+    if (signal?.aborted) throw new VerifyAbortedError('verify job aborted during deps copy');
     const { name, parentDest } = queue.shift() as { name: string; parentDest: string | null };
     if (!DEP_NAME_RE.test(name)) continue;
     const candidates = parentDest
@@ -784,7 +965,7 @@ async function copyDepsClosure(
     while (cursor < planned.length) {
       const item = planned[cursor];
       cursor += 1;
-      await copyPackage(item.src, item.dest);
+      await copyPackage(item.src, item.dest, { signal });
     }
   });
   await Promise.all(workers);
@@ -868,11 +1049,12 @@ async function ensureWorkerDeps(
   if (covered && workerNM) {
     const presentSeeds = [...seeds].filter((n) => workerPkgVersion(workerNM, n) !== null);
     try {
-      const stats = await copyDepsClosure(tmpDir, workerNM, presentSeeds);
+      const stats = await copyDepsClosure(tmpDir, workerNM, presentSeeds, signal);
       const prov = `copy(${String(stats.packages)}pkgs,${String(stats.copyMs)}ms)` +
         (toolchainVersions.length > 0 ? ` ${toolchainVersions.join(' ')}` : '');
       return { error: null, provenance: prov };
-    } catch {
+    } catch (err) {
+      if (err instanceof VerifyAbortedError) throw err;
       // Copy failed: fall through to install / no-deps handling.
       await fs.rm(path.join(tmpDir, 'node_modules'), { recursive: true, force: true }).catch(() => undefined);
     }
@@ -881,9 +1063,12 @@ async function ensureWorkerDeps(
     if (workerNM) {
       const presentSeeds = [...seeds].filter((n) => workerPkgVersion(workerNM, n) !== null);
       try {
-        const stats = await copyDepsClosure(tmpDir, workerNM, presentSeeds);
+        const stats = await copyDepsClosure(tmpDir, workerNM, presentSeeds, signal);
         return { error: null, provenance: `copy(${String(stats.packages)}pkgs,${String(stats.copyMs)}ms)` };
-      } catch { /* bins will be missing -> RUNNER_UNAVAILABLE */ }
+      } catch (err) {
+        if (err instanceof VerifyAbortedError) throw err;
+        /* bins will be missing -> RUNNER_UNAVAILABLE */
+      }
     }
     return { error: null, provenance: 'none' };
   }
@@ -910,7 +1095,7 @@ async function ensureWorkerDeps(
   // copy just those missing packages in (skipExisting in closure).
   if (workerNM) {
     const seedOnly = [...seeds].filter((n) => !declared.includes(n) && workerPkgVersion(workerNM, n) !== null);
-    await copyDepsClosure(tmpDir, workerNM, seedOnly).catch(() => undefined);
+    await copyDepsClosure(tmpDir, workerNM, seedOnly, signal).catch(() => undefined);
   }
   const prov = 'install' + (toolchainVersions.length > 0 ? ` (skew-gate: ${toolchainVersions.join(' ')})` : '');
   return { error: null, provenance: prov };
@@ -1040,12 +1225,52 @@ function estimatePayloadBytes(rawJob: unknown): number {
 // settle. A retry with the same jobId returns the same execution's
 // result; it never re-runs the script. BUSY/validation throws are NOT
 // cached (the job never ran; a later retry may legitimately succeed).
-const dedupe = new Map<string, { promise: Promise<VerifyResult>; expiresAt: number }>();
+// AUDIT3 H3: retention is count- AND byte-capped (each result can
+// hold ~512KB of capped output; hundreds of fast jobs inside the TTL
+// were an unbounded heap retention on the 512MB worker), and a prune
+// timer reclaims expired entries even when no new job arrives.
+// Eviction removes oldest SETTLED entries first — in-flight entries
+// (bounded by the queue cap) are never evicted, so a concurrent
+// retry still dedupes. An evicted jobId that retries re-executes:
+// caps are sized far above any real wake-retry window.
+export const VERIFY_DEDUPE_MAX_ENTRIES = 32;
+export const VERIFY_DEDUPE_MAX_BYTES = 4 * 1024 * 1024;
+interface DedupeEntry {
+  promise: Promise<VerifyResult>;
+  expiresAt: number;
+  /** Retained result bytes (stdout+stderr), 0 while in flight. */
+  bytes: number;
+}
+const dedupe = new Map<string, DedupeEntry>();
+let dedupePruneTimer: NodeJS.Timeout | null = null;
+
 function pruneDedupe(): void {
   const now = Date.now();
   for (const [id, entry] of dedupe) {
     if (entry.expiresAt !== 0 && entry.expiresAt <= now) dedupe.delete(id);
   }
+  let retainedBytes = 0;
+  for (const entry of dedupe.values()) retainedBytes += entry.bytes;
+  // Map order = insertion order = oldest first.
+  for (const [id, entry] of dedupe) {
+    if (dedupe.size <= VERIFY_DEDUPE_MAX_ENTRIES && retainedBytes <= VERIFY_DEDUPE_MAX_BYTES) break;
+    if (entry.expiresAt === 0) continue; // in flight: never evict
+    dedupe.delete(id);
+    retainedBytes -= entry.bytes;
+  }
+}
+
+function ensureDedupePruneTimer(): void {
+  if (dedupePruneTimer) return;
+  dedupePruneTimer = setInterval(pruneDedupe, 60_000);
+  dedupePruneTimer.unref();
+}
+
+/** Test hook: dedupe retention shape (entries + retained bytes). */
+export function dedupeStatsForTests(): { entries: number; retainedBytes: number } {
+  let retainedBytes = 0;
+  for (const entry of dedupe.values()) retainedBytes += entry.bytes;
+  return { entries: dedupe.size, retainedBytes };
 }
 
 /**
@@ -1099,18 +1324,22 @@ export function executeVerifyJob(
     }
   })();
   if (job.jobId) {
-    const entry = { promise, expiresAt: 0 };
+    const entry: DedupeEntry = { promise, expiresAt: 0, bytes: 0 };
     dedupe.set(job.jobId, entry);
-    const settle = (): void => {
-      entry.expiresAt = Date.now() + VERIFY_DEDUPE_TTL_MS;
-      // Don't let a failed/aborted execution poison the key for 10min:
-      // only finished results dedupe. (BUSY/validation never cached.)
-      promise.then(
-        () => undefined,
-        () => { if (dedupe.get(job.jobId as string) === entry) dedupe.delete(job.jobId as string); },
-      );
-    };
-    promise.then(settle, settle);
+    ensureDedupePruneTimer();
+    promise.then(
+      (result) => {
+        entry.expiresAt = Date.now() + VERIFY_DEDUPE_TTL_MS;
+        entry.bytes = result.stdout.length + result.stderr.length;
+        pruneDedupe();
+      },
+      () => {
+        // Don't let a failed/aborted execution poison the key for
+        // 10min: only finished results dedupe. (BUSY/validation
+        // never cached.)
+        if (dedupe.get(job.jobId as string) === entry) dedupe.delete(job.jobId as string);
+      },
+    );
   }
   return promise;
 }
@@ -1133,6 +1362,14 @@ async function executeVerifyJobInner(
       await fs.mkdir(path.dirname(dest), { recursive: true });
       await fs.writeFile(dest, Buffer.from(file.contentB64, 'base64'));
     }
+    // AUDIT1 F1 defense in depth: the npm user/global config paths
+    // scrubbedEnv points npm at live inside tmpDir. Validation
+    // already rejects planted .npmrc-empty-* payload names; still,
+    // (re)write them EMPTY after materialization so nothing in the
+    // payload tree can ever be the config npm reads (scoped
+    // registry / proxy SSRF).
+    await fs.writeFile(path.join(tmpDir, '.npmrc-empty-user'), '');
+    await fs.writeFile(path.join(tmpDir, '.npmrc-empty-global'), '');
     const env = scrubbedEnv(tmpDir);
     const pkg = readPkg(job.files);
     const scriptName = job.kind === 'script' ? (job.script as string) : job.kind;
@@ -1193,6 +1430,14 @@ async function executeVerifyJobInner(
     if (!('steps' in plan)) return { ...plan, deps: deps.provenance, ...(envStubbed ? { envStubbed: true } : {}) };
     let combinedStdout = '';
     let combinedStderr = '';
+    // AUDIT2 F2: the script timeout budget starts at script spawn,
+    // not at job start — deps copy/install (up to 2x120s) must not
+    // shrink it. Locally install and script are separate budgets;
+    // a cold worker install previously left healthy builds seconds
+    // to run and produced false timeout verdicts. Multi-step plans
+    // share the one script deadline (local `tsc && vite build`
+    // shares the script timeout the same way).
+    const scriptDeadline = Date.now() + timeoutMs;
     for (const step of plan.steps) {
       if (signal?.aborted) {
         return resultFrom(
@@ -1200,7 +1445,7 @@ async function executeVerifyJobInner(
           startedAt, plan.label, 'ABORTED', meta,
         );
       }
-      const remaining = timeoutMs - (Date.now() - startedAt);
+      const remaining = scriptDeadline - Date.now();
       if (remaining <= 0) {
         return resultFrom(
           { exitCode: -1, stdout: combinedStdout, stderr: combinedStderr, timedOut: true },
@@ -1256,25 +1501,90 @@ async function executeVerifyJobInner(
 
 const COLLECT_SKIP_DIRS = new Set(['node_modules', '.git', 'dist', '.next', '.cache', 'coverage']);
 
+/** AUDIT3 H6: read at most capBytes+1 bytes, never whole-file.
+ * O_NOFOLLOW (posix) so a symlink swapped in after the walk cannot
+ * redirect the read outside the project. Returns null when the file
+ * exceeds the cap or cannot be opened as a plain file. */
+async function readFileCapped(
+  abs: string,
+  capBytes: number,
+  truncate = false,
+): Promise<Buffer | null> {
+  let handle: fs.FileHandle;
+  try {
+    const noFollow = fsSync.constants.O_NOFOLLOW ?? 0;
+    handle = await fs.open(abs, fsSync.constants.O_RDONLY | noFollow);
+  } catch {
+    return null;
+  }
+  try {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for (;;) {
+      const room = capBytes + 1 - total;
+      if (room <= 0) {
+        // Over cap (cap+1th byte seen): refuse, or keep the capped
+        // head when the caller only needs a prefix (.env keys).
+        return truncate ? Buffer.concat(chunks, capBytes) : null;
+      }
+      const buf = Buffer.alloc(Math.min(64 * 1024, room));
+      const { bytesRead } = await handle.read(buf, 0, buf.length, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > capBytes && !truncate) return null;
+      chunks.push(buf.subarray(0, Math.min(bytesRead, capBytes - (total - bytesRead))));
+    }
+    return Buffer.concat(chunks, total);
+  } catch {
+    return null;
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
+/** Fidelity the payload cannot carry (AUDIT2 F1). Any of these makes
+ * the remote tree differ from the local project, so a remote
+ * FAILURE under them is advisory only — remoteVerify falls back to
+ * local instead of letting it drive a bogus repair round. */
+export type VerifyFidelityDrop =
+  | 'symlink'
+  | 'empty-dir'
+  | 'exec-bit'
+  | 'secret-file'
+  | 'env-stub'
+  | 'changed-during-collect';
+
 /**
  * Collect project files for the RPC, stat-first: walk + stat everything
  * (skipping node_modules/.git/dist, symlinks, and secret files per
  * isSecretFileName) and only read contents when the total fits the
  * budget. Returns null when over budget / over caps — caller falls
- * back to local.
+ * back to local. Default budget is the 24 MiB raw collect cap (M2:
+ * base64 + JSON must fit the worker body limit).
  *
  * P13 .env stub: real .env* values never ship, but Vite builds read
  * import.meta.env / loadEnv at config time. When root .env* files are
  * excluded, a keys-only stub `.env` (KEY= empty) is synthesized from
  * their key NAMES so presence asserts pass without leaking values.
+ *
+ * AUDIT3 H6: every read is capped (env harvest: first 64 KiB, key
+ * names live there; payload files: remaining budget + 1) so a huge
+ * .env or a file growing/swapping between stat and read can never
+ * allocate past the budget. A size change between stat and read is
+ * a fidelity drop (snapshot no longer matches the tree).
  */
 export async function collectProjectFiles(
   projectDir: string,
-  budgetBytes: number = VERIFY_MAX_TOTAL_BYTES,
-  opts?: { onEnvStub?: (keyCount: number) => void },
+  budgetBytes: number = VERIFY_COLLECT_MAX_BYTES,
+  opts?: {
+    onEnvStub?: (keyCount: number) => void;
+    onFidelityDrop?: (drops: VerifyFidelityDrop[]) => void;
+  },
 ): Promise<VerifyFilePayload[] | null> {
   const found: Array<{ rel: string; abs: string; size: number }> = [];
   const envStubKeys = new Set<string>();
+  const drops = new Set<VerifyFidelityDrop>();
+  const visitedDirs: string[] = [];
   let total = 0;
   let entriesSeen = 0;
   const stack: Array<{ rel: string; depth: number }> = [{ rel: '', depth: 0 }];
@@ -1288,11 +1598,17 @@ export async function collectProjectFiles(
     } catch {
       return null;
     }
+    if (relDir) visitedDirs.push(relDir);
     for (const entry of entries) {
       entriesSeen += 1;
       if (entriesSeen > 20_000) return null;
       const rel = relDir ? `${relDir}/${entry.name}` : entry.name;
-      if (entry.isSymbolicLink()) continue;
+      if (entry.isSymbolicLink()) {
+        // A symlinked node_modules/.git is the worker-supplied tree
+        // by design, not a fidelity loss; any other symlink is.
+        if (!COLLECT_SKIP_DIRS.has(entry.name)) drops.add('symlink');
+        continue;
+      }
       if (entry.isDirectory()) {
         if (!COLLECT_SKIP_DIRS.has(entry.name)) stack.push({ rel, depth: depth + 1 });
         continue;
@@ -1302,47 +1618,65 @@ export async function collectProjectFiles(
       if (isSecretFileName(entry.name)) {
         // Root .env* (not .env.example): harvest key names for the stub.
         if (relDir === '' && /^\.env($|\.)/.test(entry.name)) {
-          try {
-            const text = await fs.readFile(path.join(projectDir, entry.name), 'utf8');
-            for (const line of text.split(/\r?\n/)) {
+          drops.add('env-stub');
+          const head = await readFileCapped(path.join(projectDir, entry.name), 64 * 1024, true);
+          if (head) {
+            for (const line of head.toString('utf8').split(/\r?\n/)) {
+              if (envStubKeys.size >= 512) break;
               const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/.exec(line);
               if (m) envStubKeys.add(m[1]);
             }
-          } catch { /* stub is best-effort */ }
+          }
+        } else {
+          drops.add('secret-file');
         }
         continue;
       }
-      let size: number;
+      let stat: fsSync.Stats;
       try {
-        size = (await fs.stat(path.join(projectDir, ...rel.split('/')))).size;
+        // lstat, not stat: a symlink swapped in after readdir must
+        // not be followed into the payload.
+        stat = await fs.lstat(path.join(projectDir, ...rel.split('/')));
       } catch {
         continue;
       }
-      total += size;
+      if (!stat.isFile()) {
+        drops.add('changed-during-collect');
+        continue;
+      }
+      // Materialization writes plain files: the exec bit is lost.
+      if ((stat.mode & 0o111) !== 0) drops.add('exec-bit');
+      total += stat.size;
       if (total > budgetBytes) return null;
-      found.push({ rel, abs: path.join(projectDir, ...rel.split('/')), size });
+      found.push({ rel, abs: path.join(projectDir, ...rel.split('/')), size: stat.size });
       if (found.length > VERIFY_MAX_FILES) return null;
     }
+  }
+  // Empty dirs vanish in a files-only payload — including dirs whose
+  // only contents were empty dirs / dropped entries.
+  for (const dir of visitedDirs) {
+    if (!found.some((f) => f.rel.startsWith(`${dir}/`))) drops.add('empty-dir');
   }
   const files: VerifyFilePayload[] = [];
   let readTotal = 0;
   for (const f of found) {
-    try {
-      const content = await fs.readFile(f.abs);
-      readTotal += content.length; // TOCTOU: re-check against budget
-      if (readTotal > budgetBytes) return null;
-      files.push({ path: f.rel, contentB64: content.toString('base64') });
-    } catch {
-      return null;
-    }
+    // Capped read (H6): allocation is bounded by the remaining
+    // budget no matter how the file grew since stat.
+    const content = await readFileCapped(f.abs, budgetBytes - readTotal);
+    if (content === null) return null;
+    if (content.length !== f.size) drops.add('changed-during-collect');
+    readTotal += content.length;
+    files.push({ path: f.rel, contentB64: content.toString('base64') });
   }
   if (envStubKeys.size > 0 && !files.some((f) => f.path === '.env')) {
     const stub = [...envStubKeys].sort().map((k) => `${k}=`).join('\n') + '\n';
     files.push({ path: '.env', contentB64: Buffer.from(stub, 'utf8').toString('base64') });
     opts?.onEnvStub?.(envStubKeys.size);
   }
+  if (drops.size > 0) opts?.onFidelityDrop?.([...drops]);
   return files;
 }
+
 
 export interface RemoteVerifyOptions {
   workerUrl?: string;
@@ -1398,6 +1732,33 @@ export async function pingWorkerHealth(
 
 const FALLBACK_ERROR_CODES = new Set(['INSTALL_FAILED', 'RUNNER_UNAVAILABLE', 'BUSY']);
 
+/** Deps-copy allowance inside the POST deadline (closure copy is
+ * bounded per package; a full toolchain closure is seconds, this is
+ * generous headroom for a cold/slow worker disk). */
+const VERIFY_COPY_ALLOWANCE_MS = 60_000;
+/** Longest script budget a queued-ahead job can hold (build). */
+const VERIFY_MAX_SCRIPT_MS = 180_000;
+
+/**
+ * AUDIT2 F3: the POST deadline must cover everything the worker may
+ * legitimately spend before answering — wake, QUEUE WAIT behind a
+ * full byte-budgeted queue, deps copy, install + legacy-peer-deps
+ * retry, and the script itself. The old wake+install+timeout
+ * deadline aborted still-running jobs, then the caller re-ran the
+ * identical build/test locally (double execution + double RAM peak,
+ * local verdict racing the remote one). The bound is long in the
+ * worst case; the caller's abort signal still cancels promptly, and
+ * a wedged worker is prevented worker-side (force-settle), so this
+ * deadline is a correctness bound, not the liveness mechanism.
+ */
+export function verifyPostDeadlineMs(wakeBudgetMs: number, timeoutMs: number): number {
+  const perJobAhead =
+    VERIFY_COPY_ALLOWANCE_MS + 2 * VERIFY_INSTALL_TIMEOUT_MS + VERIFY_MAX_SCRIPT_MS;
+  const ownJob =
+    VERIFY_COPY_ALLOWANCE_MS + 2 * VERIFY_INSTALL_TIMEOUT_MS + timeoutMs;
+  return wakeBudgetMs + VERIFY_MAX_QUEUE * perJobAhead + ownJob + 30_000;
+}
+
 /** Read a worker response body with a hard byte cap (M5): a buggy or
  * compromised worker cannot OOM the API box. Null when over cap. */
 async function readCappedBody(res: Response, capBytes: number): Promise<string | null> {
@@ -1444,10 +1805,14 @@ function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
  * which falls back immediately) inside the wake budget. Every POST
  * carries the same jobId idempotency key, and the worker dedupes it,
  * so even a wake-class retry that did reach the worker cannot
- * double-execute. 400/401/BUSY and post-POST network errors never
- * retry. Residual: an ambiguous post-POST network failure falls back
- * to local while the remote job may still run — dedupe makes a future
- * result-fetch retry safe, but it is not attempted here.
+ * double-execute. 400/401/BUSY never retry. AUDIT2 F3: the POST
+ * deadline covers queue+copy+double-install+script
+ * (verifyPostDeadlineMs), and an ambiguous post-POST network failure
+ * retries the same jobId (dedupe = same execution) twice before any
+ * local fallback, so local re-execution beside a still-running
+ * remote job needs the worker unreachable across all retries.
+ * AUDIT2 F1: a failure verdict under fidelity drops (advisory) also
+ * falls back to local rather than being believed.
  */
 export async function remoteVerify(
   job: { kind: VerifyKind; projectDir: string; script?: string; timeoutMs?: number; tsFiles?: string[] },
@@ -1467,8 +1832,10 @@ export async function remoteVerify(
       return null;
     }
     let envStubKeys = 0;
-    const files = await collectProjectFiles(job.projectDir, VERIFY_MAX_TOTAL_BYTES, {
+    let fidelityDrops: VerifyFidelityDrop[] = [];
+    const files = await collectProjectFiles(job.projectDir, VERIFY_COLLECT_MAX_BYTES, {
       onEnvStub: (n) => { envStubKeys = n; },
+      onFidelityDrop: (drops) => { fidelityDrops = drops; },
     });
     if (files === null) {
       log(`[worker-fallback] [verify-rpc] project over payload budget/cap — local fallback (${job.kind})`);
@@ -1529,12 +1896,18 @@ export async function remoteVerify(
       backoffMs = Math.min(backoffMs * 2, 30_000);
     }
 
-    // Phase 2: POST. Retry only 502/503 wake-class (no BUSY code)
-    // inside the wake budget, always with the same jobId.
+    // Phase 2: POST. Retry 502/503 wake-class (no BUSY code) inside
+    // the wake budget, always with the same jobId. AUDIT2 F3: an
+    // ambiguous network failure (reset/timeout after the POST may
+    // have been accepted) also retries the SAME jobId a bounded
+    // number of times — worker dedupe returns the original
+    // execution's result instead of re-running — before any local
+    // fallback can double-execute beside a still-running remote job.
     backoffMs = 2_000;
+    let ambiguousRetries = 0;
     for (;;) {
       if (opts?.signal?.aborted) return null;
-      const attemptTimeoutMs = wakeBudgetMs + VERIFY_INSTALL_TIMEOUT_MS + timeoutMs + 15_000;
+      const attemptTimeoutMs = verifyPostDeadlineMs(wakeBudgetMs, timeoutMs);
       let res: Response | null = null;
       let networkError = '';
       try {
@@ -1547,6 +1920,10 @@ export async function remoteVerify(
         });
       } catch (err) {
         networkError = err instanceof Error ? err.message : String(err);
+        // Undici wraps the real reason in `cause` (e.g. the redirect
+        // refusal); surface it for classification below.
+        const cause = err instanceof Error ? (err as { cause?: unknown }).cause : undefined;
+        if (cause instanceof Error && cause.message) networkError += `: ${cause.message}`;
       }
       if (res && res.ok) {
         const text = await readCappedBody(res, VERIFY_RESPONSE_CAP_BYTES).catch(() => null);
@@ -1585,6 +1962,27 @@ export async function remoteVerify(
             log(`[worker-fallback] [verify-rpc] worker ${result.errorCode} — local fallback (${job.kind})`);
             return null;
           }
+          // AUDIT2 F1: the remote tree dropped fidelity (symlink /
+          // empty dir / exec bit / secret / env stub), so it was not
+          // the local project. A FAILURE verdict under those drops
+          // is advisory only — never believed, never drives repair;
+          // fall back to the identical local run. A success is
+          // returned flagged `advisory` (non-deterministic verdict:
+          // the dropped pieces might have changed it locally).
+          const advisory = fidelityDrops.length > 0
+            ? fidelityDrops
+            : (result.envStubbed ? ['env-stub' as const] : []);
+          if (advisory.length > 0) {
+            result.advisory = [...advisory];
+            const failureVerdict =
+              result.errorCode !== 'ABORTED' &&
+              (result.exitCode !== 0 || result.timedOut === true || result.errorCode !== undefined);
+            if (failureVerdict) {
+              log(`[worker-fallback] [verify-rpc] advisory failure (${advisory.join(',')}) — local fallback (${job.kind})`);
+              return null;
+            }
+            log(`[verify-rpc] advisory success (${advisory.join(',')}) (${job.kind})`);
+          }
           return result;
         }
         log(`[worker-fallback] [verify-rpc] malformed/oversized worker response — local fallback (${job.kind})`);
@@ -1605,6 +2003,24 @@ export async function remoteVerify(
         // BUSY proves the worker is alive — no circuit failure.
         log(`[worker-fallback] [verify-rpc] worker BUSY — local fallback (${job.kind})`);
         return null;
+      }
+      // Ambiguous POST failure (AUDIT2 F3): no response at all —
+      // the job may have been accepted and may still be running.
+      // Retry the same jobId (dedupe makes it the same execution)
+      // instead of immediately re-running locally beside it. A
+      // redirect refusal is NOT ambiguous (secret must not ride it,
+      // and the job was never accepted by a worker): no retry.
+      if (
+        res === null &&
+        !opts?.signal?.aborted &&
+        !/redirect/i.test(networkError) &&
+        ambiguousRetries < 2
+      ) {
+        ambiguousRetries += 1;
+        log(`[verify-rpc] ambiguous POST failure (${networkError}) — retry same jobId ${String(ambiguousRetries)}/2 (${job.kind})`);
+        await abortableSleep(Math.min(backoffMs, 5_000), opts?.signal);
+        backoffMs = Math.min(backoffMs * 2, 30_000);
+        continue;
       }
       const wakeClass = status === 502 || status === 503;
       if (!wakeClass || elapsed() >= wakeBudgetMs) {

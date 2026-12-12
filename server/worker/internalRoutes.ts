@@ -44,8 +44,10 @@
 //      answers so the platform health check can distinguish "up but
 //      unconfigured" from "down").
 //   3. Auth runs BEFORE body parsing, so an unauthenticated caller
-//      cannot make the worker buffer/parse a 32 MB body.
-//   4. Body caps: verify ≤32 MB JSON, MCP ≤2 MB JSON (413 beyond).
+//      cannot make the worker buffer/parse a 34 MB body.
+//   4. Body caps: verify ≤34 MB JSON, MCP ≤2 MB JSON (413 beyond),
+//      plus a global in-flight body byte/count budget (503 BUSY
+//      before buffering past it — AUDIT3 H2).
 //   5. No CORS headers on internal routes, ever.
 //   6. Logs carry method/path/status only — never headers, bodies,
 //      env credentials or args. Error text AND success results
@@ -102,8 +104,21 @@ export const MCP_SERVER_IDS = [
 ] as const;
 export type WorkerMcpServerId = (typeof MCP_SERVER_IDS)[number];
 
-export const VERIFY_BODY_LIMIT_BYTES = 32 * 1024 * 1024;
+/** 24 MiB raw collect cap -> 32 MiB base64 + JSON overhead (AUDIT3
+ * M2 alignment: the old 32 MiB body cap 413'd every payload the
+ * collector was allowed to build above ~24 MiB raw). */
+export const VERIFY_BODY_LIMIT_BYTES = 34 * 1024 * 1024;
 export const MCP_BODY_LIMIT_BYTES = 2 * 1024 * 1024;
+/** AUDIT3 H2 / AUDIT1 F4: global in-flight body budget. Bodies are
+ * buffered+parsed BEFORE queue admission, so without this N
+ * concurrent authenticated POSTs each pin up to the route cap on
+ * the 512 MB worker before any BUSY rejection can happen. The
+ * budget admits one max verify body plus MCP bodies; excess is
+ * drained-and-discarded (never buffered) and answered 503 BUSY.
+ * Reservation is released once parsing finishes — retained payloads
+ * after that are bounded by the executor queue byte budget. */
+export const WORKER_BODY_INFLIGHT_MAX_BYTES = 40 * 1024 * 1024;
+export const WORKER_BODY_INFLIGHT_MAX_COUNT = 16;
 export const VERIFY_MAX_FILES = 2000;
 
 /** Minimum shared-secret length (P02 M1). A short secret on a public
@@ -253,6 +268,10 @@ export interface VerifyResultBody {
   timedOut?: boolean;
   command?: string;
   errorCode?: string;
+  /** AUDIT2 F1 advisory fidelity-drop reasons (pass-through). */
+  advisory?: string[];
+  envStubbed?: boolean;
+  deps?: string;
 }
 
 export type VerifyHandler = (
@@ -547,6 +566,16 @@ function rateKey(req: Request, trustProxy: boolean): string {
   return `sock:${socket}`;
 }
 
+/** In-flight body reservations (H2), module-global across routes:
+ * the budget protects the process, not one route. */
+let bodyInFlightBytes = 0;
+let bodyInFlightCount = 0;
+
+/** Test hook: current in-flight body reservation shape. */
+export function bodyInFlightForTests(): { bytes: number; count: number } {
+  return { bytes: bodyInFlightBytes, count: bodyInFlightCount };
+}
+
 /** JSON body parser with a hard byte cap. Hand-rolled instead of
  * express.json for one reason: body-parser destroys the socket when
  * the limit trips, so the API service sees ECONNRESET instead of a
@@ -556,11 +585,40 @@ function rateKey(req: Request, trustProxy: boolean): string {
  * middleware — only the secret-holding API service can reach it —
  * and a runaway stream is still cut off at cap + 64 MB. Malformed
  * JSON is a 400; a non-JSON content type leaves req.body undefined
- * and validation answers 400. */
+ * and validation answers 400.
+ *
+ * H2: before buffering a single byte, reserve against the global
+ * in-flight budget (Content-Length when declared, else the route
+ * cap as worst case). Over budget -> drain-and-discard, then
+ * 503 {errorCode:'BUSY'} (the API side falls back local, same as
+ * queue BUSY). A body that outgrows its reservation mid-stream
+ * (lying/absent Content-Length) must extend the reservation or it
+ * stops buffering and answers BUSY at end-of-body. */
 function jsonBodyWithCap(limitBytes: number): RequestHandler {
-  return (req, _res, next) => {
+  return (req, res, next) => {
     const contentType = String(req.headers['content-type'] ?? '').toLowerCase();
     const isJson = contentType.startsWith('application/json');
+    const declared = Number(req.headers['content-length'] ?? 'NaN');
+    let reserved = Number.isFinite(declared) && declared >= 0
+      ? Math.min(declared, limitBytes)
+      : limitBytes;
+    let overBudget =
+      bodyInFlightCount >= WORKER_BODY_INFLIGHT_MAX_COUNT ||
+      bodyInFlightBytes + reserved > WORKER_BODY_INFLIGHT_MAX_BYTES;
+    const counted = !overBudget;
+    if (overBudget) {
+      reserved = 0;
+    } else {
+      bodyInFlightBytes += reserved;
+      bodyInFlightCount += 1;
+    }
+    let released = false;
+    const release = (): void => {
+      if (released || !counted) return;
+      released = true;
+      bodyInFlightBytes -= reserved;
+      bodyInFlightCount -= 1;
+    };
     const chunks: Buffer[] = [];
     let buffered = 0;
     let total = 0;
@@ -568,6 +626,7 @@ function jsonBodyWithCap(limitBytes: number): RequestHandler {
     const fail = (status: number, message: string): void => {
       if (settled) return;
       settled = true;
+      release();
       const err = new Error(message) as Error & { status: number };
       err.status = status;
       next(err);
@@ -579,18 +638,41 @@ function jsonBodyWithCap(limitBytes: number): RequestHandler {
         fail(413, 'payload too large');
         return;
       }
-      if (isJson && buffered + chunk.length <= limitBytes) {
+      if (!isJson || overBudget) return; // drain-and-discard
+      const want = Math.min(total, limitBytes);
+      if (want > reserved) {
+        const extra = want - reserved;
+        if (bodyInFlightBytes + extra > WORKER_BODY_INFLIGHT_MAX_BYTES) {
+          // Cannot extend: stop buffering, BUSY at end-of-body.
+          overBudget = true;
+          chunks.length = 0;
+          buffered = 0;
+          release();
+          return;
+        }
+        bodyInFlightBytes += extra;
+        reserved = want;
+      }
+      if (buffered + chunk.length <= limitBytes) {
         chunks.push(chunk);
         buffered += chunk.length;
       }
     });
     req.on('end', () => {
       if (settled) return;
+      if (overBudget) {
+        settled = true;
+        release();
+        console.log(`[worker] ${req.method} ${req.path} 503 BUSY (body budget)`);
+        res.status(503).json({ error: 'worker busy', errorCode: 'BUSY' });
+        return;
+      }
       if (total > limitBytes) {
         fail(413, 'payload too large');
         return;
       }
       settled = true;
+      release();
       if (!isJson || buffered === 0) {
         req.body = undefined;
         next();
@@ -607,6 +689,15 @@ function jsonBodyWithCap(limitBytes: number): RequestHandler {
       next();
     });
     req.on('error', () => fail(400, 'Request body read failed.'));
+    // Client vanished mid-body: 'end' may never fire — release the
+    // reservation so a dead upload cannot pin the budget.
+    req.on('close', () => {
+      // req.complete = body fully received; 'end' owns settling then.
+      if (!settled && !req.complete) {
+        settled = true;
+        release();
+      }
+    });
   };
 }
 
@@ -686,7 +777,7 @@ export function registerInternalRoutes(app: Express, opts: InternalRoutesOptions
   // attacker flood cannot lock out the legitimate API service.
   const failedAuth = { windowStart: 0, count: 0 };
   // Auth BEFORE body parsing: an unauthenticated caller must not be
-  // able to make the worker buffer a 32 MB JSON body.
+  // able to make the worker buffer a 34 MB JSON body.
   const secretGuard: RequestHandler = (req, res, next) => {
     if (timingSafeSecretEqual(req.headers['x-worker-secret'], secret)) {
       next();
