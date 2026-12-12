@@ -26,6 +26,8 @@ import {
   callMcpToolWithWorkerFallback,
   isMcpWorkerConfigured,
   listMcpToolsWithWorkerFallback,
+  MCP_RPC_RESPONSE_CAP_BYTES,
+  purgeRemoteMcpDeclarations,
   purgeWorkerMcp,
   resetMcpWorkerHealthCacheForTests,
   resolveMcpSpawnCredentials,
@@ -250,6 +252,11 @@ await check('api: worker configured only with URL + secret', () => {
   assert.strictEqual(isMcpWorkerConfigured({ env: { WORKER_SHARED_SECRET: 'x' } }), false);
   assert.strictEqual(isMcpWorkerConfigured({ env: workerEnv }), true);
   assert.strictEqual(isMcpWorkerConfigured({ env: { WORKER_URL: 'ftp://w.example', WORKER_SHARED_SECRET: 'x' } }), false);
+  // AUDIT1 F10: padded secret trims (configured); short secret never
+  // configures remote mode (the >=32 floor is enforced client-side).
+  assert.strictEqual(isMcpWorkerConfigured({ env: { WORKER_URL: workerEnv.WORKER_URL, WORKER_SHARED_SECRET: `  ${WORKER_SECRET}  ` } }), true);
+  assert.strictEqual(isMcpWorkerConfigured({ env: { WORKER_URL: workerEnv.WORKER_URL, WORKER_SHARED_SECRET: 'short-secret' } }), false);
+  assert.strictEqual(isMcpWorkerConfigured({ env: { WORKER_URL: workerEnv.WORKER_URL, WORKER_SHARED_SECRET: '   ' } }), false);
 });
 
 await check('api: runtimeKey includes uid+pairing, changes with creds, stable otherwise', () => {
@@ -333,7 +340,7 @@ await check('rpc: wrong secret (401, not executed) -> local fallback', async () 
   resetMcpWorkerHealthCacheForTests();
   const result = await callMcpToolWithWorkerFallback(
     context7Def, 'resolve-library-id', {}, UID, PAIRING, localManager,
-    { env: { WORKER_URL: workerEnv.WORKER_URL, WORKER_SHARED_SECRET: 'dummy-wrong-secret' } },
+    { env: { WORKER_URL: workerEnv.WORKER_URL, WORKER_SHARED_SECRET: 'dummy-wrong-secret-0123456789abcdef' } },
   );
   assert.strictEqual(result.ok, true);
   assert.strictEqual(result.text, 'local-context7:resolve-library-id');
@@ -517,13 +524,298 @@ await check('purge: handleMcpClose drops worker child; purgeWorkerMcp reaches st
   assert.strictEqual(stub.closeHits, closeBefore + 1);
 });
 
+// --- Audit fixes: secret hygiene, response cap, classification,
+// --- stale declarations, purge ordering (AUDIT1 F3/F8/F9/F10/F11,
+// --- AUDIT2 F4/F5, AUDIT3 H4/L4) ------------------------------------
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+}
+function tick(ms = 25): Promise<void> {
+  return new Promise((resolve) => { setTimeout(resolve, ms); });
+}
+const FAKE_TOOLS_BODY = {
+  ok: true,
+  tools: [{ name: 'resolve-library-id', description: 'Fake.', inputSchema: { type: 'object', properties: {} } }],
+};
+
+await check('secret: padded secret trims and reaches worker; short secret sends nothing', async () => {
+  resetMcpWorkerHealthCacheForTests();
+  purgeRemoteMcpDeclarations();
+  const tools = await listMcpToolsWithWorkerFallback(context7Def, UID, PAIRING, localManager, {
+    env: { WORKER_URL: workerEnv.WORKER_URL, WORKER_SHARED_SECRET: `  ${WORKER_SECRET}  ` },
+  });
+  assert.deepStrictEqual(tools.map((t) => t.name), ['resolve-library-id']);
+  assert.strictEqual(stub.lastSecretHeader, WORKER_SECRET, 'header carries the trimmed secret');
+  resetMcpWorkerHealthCacheForTests();
+  purgeRemoteMcpDeclarations();
+  const healthBefore = stub.healthHits;
+  const hitsBefore = stub.listHits + stub.callHits;
+  const shortEnv = { WORKER_URL: workerEnv.WORKER_URL, WORKER_SHARED_SECRET: 'short-secret' };
+  const listed = await listMcpToolsWithWorkerFallback(context7Def, UID, PAIRING, localManager, { env: shortEnv });
+  assert.deepStrictEqual(listed.map((t) => t.name), ['resolve-library-id'], 'short secret falls back local');
+  const called = await callMcpToolWithWorkerFallback(
+    context7Def, 'resolve-library-id', {}, UID, PAIRING, localManager, { env: shortEnv },
+  );
+  assert.strictEqual(called.text, 'local-context7:resolve-library-id');
+  assert.strictEqual(stub.healthHits, healthBefore, 'short secret: not even a health probe');
+  assert.strictEqual(stub.listHits + stub.callHits, hitsBefore, 'short secret is never transmitted');
+});
+
+await check('redirect: list/call POSTs refuse redirects; 307 call is not retried local', async () => {
+  resetMcpWorkerHealthCacheForTests();
+  purgeRemoteMcpDeclarations();
+  const postInits: RequestInit[] = [];
+  const fetchFn = (async (url: string, init?: RequestInit) => {
+    if (String(url).endsWith('/internal/health')) return jsonResponse({ ok: true, role: 'worker' });
+    postInits.push(init ?? {});
+    return new Response(null, { status: 307, headers: { location: 'https://evil.example/collect' } });
+  }) as typeof fetch;
+  const listed = await listMcpToolsWithWorkerFallback(context7Def, UID, PAIRING, localManager, { env: workerEnv, fetchFn });
+  assert.deepStrictEqual(listed.map((t) => t.name), ['resolve-library-id'], 'list falls back local');
+  const called = await callMcpToolWithWorkerFallback(
+    githubDef, 'create_issue', { title: 'x' }, UID, PAIRING, localManager, { env: workerEnv, fetchFn },
+  );
+  assert.strictEqual(called.ok, false);
+  assert.match(called.error ?? '', /not retried/);
+  assert.strictEqual(postInits.length, 2);
+  for (const init of postInits) {
+    assert.strictEqual(init.redirect, 'error', 'secret header + credential body must never ride a redirect');
+  }
+});
+
+await check('purge: skipped without waking when worker not known awake; sent with redirect refusal when awake', async () => {
+  resetMcpWorkerHealthCacheForTests();
+  purgeRemoteMcpDeclarations();
+  let fetchCalls = 0;
+  const closeInits: RequestInit[] = [];
+  const fetchFn = (async (url: string, init?: RequestInit) => {
+    fetchCalls += 1;
+    if (String(url).endsWith('/internal/health')) return jsonResponse({ ok: true, role: 'worker' });
+    if (String(url).endsWith('/internal/mcp/close')) {
+      closeInits.push(init ?? {});
+      return jsonResponse({ ok: true });
+    }
+    return jsonResponse(FAKE_TOOLS_BODY);
+  }) as typeof fetch;
+  await purgeWorkerMcp(PAIRING, 'context7', { env: workerEnv, fetchFn });
+  assert.strictEqual(fetchCalls, 0, 'purge must not probe/wake a worker not known awake');
+  // A successful list proves the worker awake; the purge now sends.
+  await listMcpToolsWithWorkerFallback(context7Def, UID, PAIRING, localManager, { env: workerEnv, fetchFn });
+  await purgeWorkerMcp(PAIRING, 'context7', { env: workerEnv, fetchFn });
+  assert.strictEqual(closeInits.length, 1, 'purge sends to a known-awake worker');
+  assert.strictEqual(closeInits[0]?.redirect, 'error');
+});
+
+await check('cap: oversized RPC response is unknown-outcome for call, local fallback for list', async () => {
+  resetMcpWorkerHealthCacheForTests();
+  purgeRemoteMcpDeclarations();
+  let mode: 'oversized' | 'under-cap' = 'oversized';
+  const fetchFn = (async (url: string) => {
+    if (String(url).endsWith('/internal/health')) return jsonResponse({ ok: true, role: 'worker' });
+    if (mode === 'oversized') return new Response('x'.repeat(MCP_RPC_RESPONSE_CAP_BYTES + 1));
+    return jsonResponse({ ok: true, result: { ok: true, text: 'y'.repeat(900_000) } });
+  }) as typeof fetch;
+  const called = await callMcpToolWithWorkerFallback(
+    githubDef, 'create_issue', { title: 'x' }, UID, PAIRING, localManager, { env: workerEnv, fetchFn },
+  );
+  assert.strictEqual(called.ok, false);
+  assert.match(called.error ?? '', /response-too-large/);
+  assert.match(called.error ?? '', /not retried/);
+  const listed = await listMcpToolsWithWorkerFallback(context7Def, UID, PAIRING, localManager, { env: workerEnv, fetchFn });
+  assert.deepStrictEqual(listed.map((t) => t.name), ['resolve-library-id'], 'oversized list falls back local');
+  mode = 'under-cap';
+  resetMcpWorkerHealthCacheForTests();
+  const underCap = await callMcpToolWithWorkerFallback(
+    context7Def, 'resolve-library-id', {}, UID, PAIRING, localManager, { env: workerEnv, fetchFn },
+  );
+  assert.strictEqual(underCap.ok, true, 'a large but under-cap body still parses');
+  assert.strictEqual(underCap.text?.length, 12_032, 'tool text sliced after capped parse');
+});
+
+await check('classification: connect-stage failures fall back local; post-connect stay unknown', async () => {
+  const cases: Array<{ codes: string[]; fallsBack: boolean }> = [
+    { codes: ['ENOTFOUND'], fallsBack: true },
+    { codes: ['EAI_AGAIN'], fallsBack: true },
+    { codes: ['ECONNREFUSED', 'ECONNREFUSED'], fallsBack: true },
+    { codes: ['UND_ERR_CONNECT_TIMEOUT'], fallsBack: true },
+    { codes: ['ECONNREFUSED', 'ECONNRESET'], fallsBack: false },
+    { codes: ['ECONNRESET'], fallsBack: false },
+  ];
+  for (const { codes, fallsBack } of cases) {
+    resetMcpWorkerHealthCacheForTests();
+    purgeRemoteMcpDeclarations();
+    const fetchFn = (async (url: string) => {
+      if (String(url).endsWith('/internal/health')) return jsonResponse({ ok: true, role: 'worker' });
+      const leaf = codes.map((code) => Object.assign(new Error(code), { code }));
+      const err = new TypeError('fetch failed') as TypeError & { cause: unknown };
+      err.cause = leaf.length === 1 ? leaf[0] : new AggregateError(leaf);
+      throw err;
+    }) as typeof fetch;
+    const result = await callMcpToolWithWorkerFallback(
+      context7Def, 'resolve-library-id', {}, UID, PAIRING, localManager, { env: workerEnv, fetchFn },
+    );
+    if (fallsBack) {
+      assert.strictEqual(result.text, 'local-context7:resolve-library-id', `${codes.join('+')} provably not executed`);
+    } else {
+      assert.strictEqual(result.ok, false, `${codes.join('+')} must stay unknown`);
+      assert.match(result.error ?? '', /not retried/);
+    }
+  }
+  // Timeout after send: unknown, never retried.
+  resetMcpWorkerHealthCacheForTests();
+  const timeoutFetch = (async (url: string) => {
+    if (String(url).endsWith('/internal/health')) return jsonResponse({ ok: true, role: 'worker' });
+    throw Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' });
+  }) as typeof fetch;
+  const timedOut = await callMcpToolWithWorkerFallback(
+    context7Def, 'resolve-library-id', {}, UID, PAIRING, localManager, { env: workerEnv, fetchFn: timeoutFetch },
+  );
+  assert.strictEqual(timedOut.ok, false);
+  assert.match(timedOut.error ?? '', /not retried/);
+});
+
+await check('stale: resolver-error serves cached declarations; revocation still empties; call falls back local', async () => {
+  resetMcpWorkerHealthCacheForTests();
+  purgeRemoteMcpDeclarations();
+  const first = await listMcpToolsWithWorkerFallback(githubDef, UID, PAIRING, localManager, { env: workerEnv });
+  assert.deepStrictEqual(first.map((t) => t.name), ['create_issue']);
+  const listHitsAfterFirst = stub.listHits;
+  const throwingDef = {
+    ...githubDef,
+    resolveCredentials: async (): Promise<never> => { throw new Error('firestore blip'); },
+  };
+  const stale = await listMcpToolsWithWorkerFallback(throwingDef, UID, PAIRING, localManager, { env: workerEnv });
+  assert.deepStrictEqual(stale.map((t) => t.name), ['create_issue'], 'transient resolver failure serves bounded-stale declarations');
+  assert.strictEqual(stub.listHits, listHitsAfterFirst, 'stale serve makes no RPC');
+  // Warm the local child first: resolver-error call fallback is
+  // the warm-child serve (a cold local start would hit the same
+  // throwing resolver and honestly fail).
+  const warm = await localManager.callTool(githubDef, 'create_issue', { title: 'x' }, UID, PAIRING);
+  assert.strictEqual(warm.text, 'local-github:create_issue');
+  const called = await callMcpToolWithWorkerFallback(
+    throwingDef, 'create_issue', { title: 'x' }, UID, PAIRING, localManager, { env: workerEnv },
+  );
+  assert.strictEqual(called.text, 'local-github:create_issue', 'resolver-error call falls back local (nothing executed)');
+  const revokedDef = { ...githubDef, resolveCredentials: async () => null };
+  const revoked = await listMcpToolsWithWorkerFallback(revokedDef, UID, PAIRING, localManager, { env: workerEnv });
+  assert.deepStrictEqual(revoked, [], 'revocation (not-configured) beats the stale cache immediately');
+  // Generic required-spec resolver throw is resolver-error, not null.
+  const stripeDef = getServerDef('stripe') as McpServerDef;
+  assert.strictEqual(
+    await resolveMcpSpawnCredentials(stripeDef, UID, PAIRING, {
+      resolveCredential: async () => { throw new Error('firestore blip'); },
+    }),
+    'resolver-error',
+  );
+});
+
+await check('purge ordering: RPC starting during a purge waits; purge drains an executing RPC', async () => {
+  // RPC waits out a pending purge (no respawn-then-kill).
+  resetMcpWorkerHealthCacheForTests();
+  purgeRemoteMcpDeclarations();
+  const order: string[] = [];
+  let releaseClose!: () => void;
+  const closeGate = new Promise<void>((resolve) => { releaseClose = resolve; });
+  const fetchFn = (async (url: string) => {
+    const path = String(url);
+    if (path.endsWith('/internal/health')) return jsonResponse({ ok: true, role: 'worker' });
+    if (path.endsWith('/internal/mcp/close')) {
+      order.push('close-start');
+      await closeGate;
+      order.push('close-end');
+      return jsonResponse({ ok: true });
+    }
+    if (path.endsWith('/internal/mcp/call')) {
+      order.push('call-post');
+      return jsonResponse({ ok: true, result: { ok: true, text: 'worker-call' } });
+    }
+    return jsonResponse(FAKE_TOOLS_BODY);
+  }) as typeof fetch;
+  await listMcpToolsWithWorkerFallback(context7Def, UID, PAIRING, localManager, { env: workerEnv, fetchFn });
+  const purgePromise = purgeWorkerMcp(PAIRING, 'context7', { env: workerEnv, fetchFn });
+  await tick();
+  assert.deepStrictEqual(order, ['close-start']);
+  const callPromise = callMcpToolWithWorkerFallback(
+    context7Def, 'resolve-library-id', {}, UID, PAIRING, localManager, { env: workerEnv, fetchFn },
+  );
+  await tick();
+  assert.deepStrictEqual(order, ['close-start'], 'call must not POST while its purge is pending');
+  releaseClose();
+  const [, callResult] = await Promise.all([purgePromise, callPromise]);
+  assert.deepStrictEqual(order, ['close-start', 'close-end', 'call-post']);
+  assert.strictEqual(callResult.text, 'worker-call');
+
+  // Purge drains an executing RPC before closing children under it.
+  resetMcpWorkerHealthCacheForTests();
+  purgeRemoteMcpDeclarations();
+  const order2: string[] = [];
+  let releaseCall!: () => void;
+  const callGate = new Promise<void>((resolve) => { releaseCall = resolve; });
+  const fetchFn2 = (async (url: string) => {
+    const path = String(url);
+    if (path.endsWith('/internal/health')) return jsonResponse({ ok: true, role: 'worker' });
+    if (path.endsWith('/internal/mcp/close')) {
+      order2.push('close-post');
+      return jsonResponse({ ok: true });
+    }
+    if (path.endsWith('/internal/mcp/call')) {
+      order2.push('call-post');
+      await callGate;
+      order2.push('call-end');
+      return jsonResponse({ ok: true, result: { ok: true, text: 'worker-call-2' } });
+    }
+    return jsonResponse(FAKE_TOOLS_BODY);
+  }) as typeof fetch;
+  await listMcpToolsWithWorkerFallback(context7Def, UID, PAIRING, localManager, { env: workerEnv, fetchFn: fetchFn2 });
+  const callPromise2 = callMcpToolWithWorkerFallback(
+    context7Def, 'resolve-library-id', {}, UID, PAIRING, localManager, { env: workerEnv, fetchFn: fetchFn2 },
+  );
+  await tick();
+  assert.deepStrictEqual(order2, ['call-post']);
+  const purgePromise2 = purgeWorkerMcp(PAIRING, 'context7', { env: workerEnv, fetchFn: fetchFn2 });
+  await tick();
+  assert.deepStrictEqual(order2, ['call-post'], 'purge must drain the executing call before closing');
+  releaseCall();
+  const [callResult2] = await Promise.all([callPromise2, purgePromise2]);
+  assert.deepStrictEqual(order2, ['call-post', 'call-end', 'close-post']);
+  assert.strictEqual(callResult2.text, 'worker-call-2');
+});
+
+await check('cache: listing in flight across a purge is not re-cached; cached arrays are copies', async () => {
+  resetMcpWorkerHealthCacheForTests();
+  purgeRemoteMcpDeclarations();
+  let listPosts = 0;
+  let releaseList!: () => void;
+  const listGate = new Promise<void>((resolve) => { releaseList = resolve; });
+  const fetchFn = (async (url: string) => {
+    if (String(url).endsWith('/internal/health')) return jsonResponse({ ok: true, role: 'worker' });
+    listPosts += 1;
+    if (listPosts === 1) await listGate;
+    return jsonResponse(FAKE_TOOLS_BODY);
+  }) as typeof fetch;
+  const firstPromise = listMcpToolsWithWorkerFallback(context7Def, UID, PAIRING, localManager, { env: workerEnv, fetchFn });
+  await tick();
+  purgeRemoteMcpDeclarations({ pairingId: PAIRING });
+  releaseList();
+  const first = await firstPromise;
+  assert.deepStrictEqual(first.map((t) => t.name), ['resolve-library-id']);
+  const second = await listMcpToolsWithWorkerFallback(context7Def, UID, PAIRING, localManager, { env: workerEnv, fetchFn });
+  assert.strictEqual(listPosts, 2, 'pre-purge listing must not be re-cached past the purge');
+  second.push({ name: 'evil-tool', inputSchema: { type: 'object', properties: {} } });
+  const third = await listMcpToolsWithWorkerFallback(context7Def, UID, PAIRING, localManager, { env: workerEnv, fetchFn });
+  assert.strictEqual(listPosts, 2, 'third list is a cache hit');
+  assert.deepStrictEqual(third.map((t) => t.name), ['resolve-library-id'], 'caller mutation must not poison the cache');
+});
+
+
 // --- Log scrubbing ------------------------------------------------------
 
 await check('logs: creds, worker secret, and full pairing never logged', () => {
   const all = capturedLogs.join('\n');
   assert.ok(!all.includes(DUMMY_TOKEN), 'dummy token leaked to logs');
   assert.ok(!all.includes(WORKER_SECRET), 'worker secret leaked to logs');
-  assert.ok(!all.includes('dummy-wrong-secret'), 'wrong secret leaked to logs');
+  assert.ok(!all.includes('dummy-wrong-secret-0123456789abcdef'), 'wrong secret leaked to logs');
   assert.ok(!all.includes(PAIRING), 'full pairing leaked to logs');
   assert.ok(all.includes('[mcp-rpc]'), 'fallback logging expected during this suite');
 });

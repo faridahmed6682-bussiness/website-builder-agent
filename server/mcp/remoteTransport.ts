@@ -14,14 +14,24 @@
 //
 // Fallback (no lost turns): any failure that proves the RPC did not
 // execute — worker unreachable, wake deadline exceeded, 400/401/403/
-// 404 from the internal routes — falls back to the local manager and
-// logs one scrubbed line (server id + reason code; never the secret,
-// env values, args, or runtimeKey). The one case that must NOT fall
-// back is a tool CALL whose outcome is unknown (timeout / 5xx /
-// malformed response after the request was sent): the write may have
-// executed on the worker, and re-running it locally could execute it
-// twice. That returns an honest error instead. Listing is idempotent
-// and always falls back.
+// 404 from the internal routes, or a connect-stage network failure
+// (DNS / refused / unreachable / connect-timeout: no byte was ever
+// sent) — falls back to the local manager and logs one scrubbed
+// line (server id + reason code; never the secret, env values,
+// args, or runtimeKey). The one case that must NOT fall back is a
+// tool CALL whose outcome is unknown (timeout / 5xx / malformed or
+// oversized response after the request was sent): the write may
+// have executed on the worker, and re-running it locally could
+// execute it twice. That returns an honest error instead. Listing
+// is idempotent and always falls back.
+//
+// Secret hygiene (AUDIT1 F3/F9/F10): every secret-bearing POST sets
+// redirect:'error' (the secret header + credential body must never
+// ride a redirect to another origin), responses are stream-read
+// under a 1 MB cap before JSON.parse (a buggy/compromised worker
+// cannot OOM the API box), and the shared secret is trimmed with
+// the same >=32-char floor the worker enforces — a shorter secret
+// is never transmitted at all, remote mode simply stays off.
 //
 // Wake: both Render services sleep after 15 min idle. Before the
 // POST we ping GET /internal/health with backoff for up to
@@ -65,6 +75,22 @@ const HEALTH_ATTEMPT_TIMEOUT_MS = 10_000;
 const HEALTH_OK_CACHE_MS = 60_000;
 const MAX_LISTED_TOOLS_FROM_WORKER = 256;
 
+/** Hard cap on one MCP RPC response body (AUDIT1 F9 / AUDIT3 H4),
+ * mirroring the verify RPC's 1 MB readCappedBody: tool text and
+ * declarations are sliced/validated only AFTER parsing, so the
+ * parse input itself must be bounded. Legit bodies are far below
+ * this (call text caps at 12k chars API-side; declarations are
+ * re-validated per tool). Over-cap reads as unknown-outcome for a
+ * call (it may have executed) and local fallback for a list. */
+export const MCP_RPC_RESPONSE_CAP_BYTES = 1024 * 1024;
+
+/** Minimum shared-secret length, mirroring the worker's
+ * WORKER_SECRET_MIN_LENGTH (internalRoutes) — not imported, so the
+ * API bundle never pulls the worker routes in. Below this the
+ * worker fails closed anyway; the client must not transmit a
+ * short, guessable secret to any host that fakes a health body. */
+export const MCP_WORKER_SECRET_MIN_LENGTH = 32;
+
 export interface McpRemoteDeps {
   /** Env source (default process.env) — WORKER_URL / WORKER_SHARED_SECRET. */
   env?: Record<string, string | undefined>;
@@ -78,6 +104,9 @@ export interface McpRemoteDeps {
   ) => Promise<string | null>;
   /** Test hook: wake budget override (default MCP_WORKER_WAKE_BUDGET_MS). */
   wakeBudgetMs?: number;
+  /** Test hook: purge-ordering wait caps (see purge race guard). */
+  purgeWaitMs?: number;
+  purgeDrainMs?: number;
   /** Test hook: clock. */
   now?: () => number;
   /** Test hook: sleep between wake attempts. */
@@ -89,10 +118,18 @@ interface WorkerConfig {
   secret: string;
 }
 
+// Short-secret loud log, once per worker base per process. The
+// secret value itself is never logged.
+const notedShortSecrets = new Set<string>();
+
 function workerConfig(deps?: McpRemoteDeps): WorkerConfig | null {
   const env = deps?.env ?? process.env;
   const url = (env.WORKER_URL || '').trim();
-  const secret = env.WORKER_SHARED_SECRET || '';
+  // AUDIT1 F10: trim exactly like the verify client and the worker
+  // (Node trims header OWS, so a padded dashboard value could never
+  // match verbatim — it silently broke remote MCP while verify
+  // worked). Whitespace-only reads as unset (single-service mode).
+  const secret = (env.WORKER_SHARED_SECRET || '').trim();
   if (!url || !secret) return null;
   // P15: https + hostname allowlist (*.onrender.com or loopback),
   // no path/query/userinfo — a wrong WORKER_URL must never receive
@@ -101,6 +138,19 @@ function workerConfig(deps?: McpRemoteDeps): WorkerConfig | null {
   const validated = validateWorkerUrl(url);
   if (!validated) {
     noteInvalidWorkerUrl(url, (m) => console.warn(m));
+    return null;
+  }
+  // AUDIT1 F10: enforce the worker's >=32-char floor client-side,
+  // before anything is sent. A short secret is never transmitted
+  // (the health body that gates the first POST is unauthenticated,
+  // so a typo'd *.onrender.com tenant could otherwise collect a
+  // guessable secret + per-call credentials). Loud, once per base,
+  // local fallback — same shape as an invalid WORKER_URL.
+  if (secret.length < MCP_WORKER_SECRET_MIN_LENGTH) {
+    if (!notedShortSecrets.has(validated.base)) {
+      notedShortSecrets.add(validated.base);
+      console.warn(`[worker-fallback] WORKER_SHARED_SECRET is shorter than ${String(MCP_WORKER_SECRET_MIN_LENGTH)} characters — remote MCP disabled, executing locally; set the same >=${String(MCP_WORKER_SECRET_MIN_LENGTH)}-character secret on both services to re-enable the worker`);
+    }
     return null;
   }
   return { baseUrl: validated.base, secret };
@@ -143,19 +193,27 @@ export function buildMcpRuntimeKey(
  * (and needs a pairing — a null pairing never resolves the legacy
  * slot's token); otherwise the generic env specs from the per-user
  * config. Null = not configured for this user (server stays down,
- * same as local). Values are never logged. */
+ * same as local; a revocation reads this way and must take effect
+ * immediately). 'resolver-error' = the resolver itself failed
+ * (transient Firestore/network): AUDIT2 F4 — conflating the two
+ * made a transient blip vanish the server's tools for the turn
+ * even with warm declarations cached, where the local path would
+ * have served from its warm child/cache. Callers serve bounded-
+ * stale declarations (list) or fall back local (call) on
+ * 'resolver-error' only; null still means down. Values are never
+ * logged. */
 export async function resolveMcpSpawnCredentials(
   def: McpServerDef,
   uid: string,
   pairingId: string | null,
   deps?: McpRemoteDeps,
-): Promise<McpSpawnCredentials | null> {
+): Promise<McpSpawnCredentials | null | 'resolver-error'> {
   if (def.resolveCredentials) {
     if (!pairingId) return null;
     try {
       return await def.resolveCredentials({ uid, pairingId });
     } catch {
-      return null;
+      return 'resolver-error';
     }
   }
   const resolve = deps?.resolveCredential
@@ -166,6 +224,10 @@ export async function resolveMcpSpawnCredentials(
     try {
       value = await resolve(uid, def.id, spec.credentialField);
     } catch {
+      // A required credential whose resolver threw is a transient
+      // failure, not "not configured". An optional spec that throws
+      // still reads as absent (unchanged spawn shape).
+      if (spec.required) return 'resolver-error';
       value = null;
     }
     if (value) env[spec.name] = value;
@@ -186,12 +248,42 @@ const WAKE_NEGATIVE_CACHE_MS = 45_000;
 let wakeInFlight: { baseUrl: string; promise: Promise<WakeOutcome> } | null = null;
 let wakeNegative: { baseUrl: string; outcome: WakeOutcome; atMs: number } | null = null;
 
+/** Stamp "worker proved awake" for base. Stamped by a successful
+ * health probe AND by any successful RPC round-trip, so the purge
+ * path can tell a known-awake worker from a possibly-sleeping one
+ * without probing (probing itself wakes it — AUDIT1 F8). */
+function stampWorkerAwake(baseUrl: string, nowMs: number): void {
+  lastHealthOkAtMs = nowMs;
+  lastHealthBaseUrl = baseUrl;
+}
+
+/** Forget the awake stamp for base (POST failed at transport/auth/
+ * route level): the next RPC re-probes health instead of blind-
+ * POSTing into a dead worker inside the 60 s cache window and
+ * landing in unknown-outcome (AUDIT2 F5). */
+function clearWorkerAwakeStamp(baseUrl: string): void {
+  if (lastHealthBaseUrl === baseUrl) {
+    lastHealthOkAtMs = 0;
+    lastHealthBaseUrl = '';
+  }
+}
+
+/** True when this process saw base awake within the health-cache
+ * window — a purge POST then lands on an awake worker instead of
+ * waking a sleeping one just to close children that idle-evict. */
+function workerKnownAwake(baseUrl: string, nowMs: number): boolean {
+  return lastHealthBaseUrl === baseUrl && nowMs - lastHealthOkAtMs < HEALTH_OK_CACHE_MS;
+}
+
 /** Test-only: forget cached health state. Production never calls it. */
 export function resetMcpWorkerHealthCacheForTests(): void {
   lastHealthOkAtMs = 0;
   lastHealthBaseUrl = '';
   wakeInFlight = null;
   wakeNegative = null;
+  notedShortSecrets.clear();
+  purgeChains.clear();
+  rpcInFlight.clear();
   resetWorkerClientStateForTests();
 }
 
@@ -248,8 +340,7 @@ async function wakeWorkerInner(cfg: WorkerConfig, deps?: McpRemoteDeps): Promise
       fetchFn,
     });
     if (health === 'worker') {
-      lastHealthOkAtMs = now();
-      lastHealthBaseUrl = cfg.baseUrl;
+      stampWorkerAwake(cfg.baseUrl, now());
       return 'awake';
     }
     if (health === 'not-worker') return 'no-internal-routes';
@@ -270,6 +361,92 @@ type RpcOutcome =
   /** Sent, outcome unknown — a call must not be retried locally. */
   | { kind: 'unknown'; reason: string };
 
+/** Connect-stage failure codes: the connection was never
+ * established, so no byte of the request was sent and the RPC
+ * provably did not execute (AUDIT2 F5 — only ECONNREFUSED was
+ * recognised, so a DNS blip turned a call into unknown-outcome
+ * with no local retry). Anything after connect (reset, timeout,
+ * abort, TLS mid-flight) stays unknown. */
+const NOT_EXECUTED_NETWORK_CODES = new Set([
+  'ECONNREFUSED',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'ENETUNREACH',
+  'EHOSTUNREACH',
+  'ENETDOWN',
+  'UND_ERR_CONNECT_TIMEOUT',
+]);
+
+/** Collect string error codes from an undici failure: the error,
+ * its cause chain, and AggregateError members (Happy-Eyeballs
+ * connect failures aggregate one error per address family). */
+function collectNetworkErrorCodes(err: unknown, out: string[], depth: number): void {
+  if (!err || typeof err !== 'object' || depth > 4) return;
+  const record = err as { code?: unknown; cause?: unknown; errors?: unknown };
+  if (typeof record.code === 'string') out.push(record.code);
+  if (Array.isArray(record.errors)) {
+    for (const member of record.errors) collectNetworkErrorCodes(member, out, depth + 1);
+  }
+  if (record.cause !== undefined) collectNetworkErrorCodes(record.cause, out, depth + 1);
+}
+
+function networkErrorMentionsRedirect(err: unknown, depth: number): boolean {
+  if (!err || typeof err !== 'object' || depth > 4) return false;
+  const record = err as { message?: unknown; cause?: unknown };
+  if (typeof record.message === 'string' && /redirect/i.test(record.message)) return true;
+  return record.cause !== undefined && networkErrorMentionsRedirect(record.cause, depth + 1);
+}
+
+/** Classify a fetch rejection. Not-executed only when EVERY leaf
+ * code is a connect-stage failure (a mixed aggregate — one family
+ * refused, another reset after connect — may have sent bytes, so
+ * it stays unknown). A refused redirect is unknown: the first
+ * origin received the request and answered 3xx instead of running
+ * it, but that is not proof nothing executed behind it. */
+function classifyNetworkError(err: unknown): RpcOutcome {
+  const codes: string[] = [];
+  collectNetworkErrorCodes(err, codes, 0);
+  if (codes.length > 0 && codes.every((code) => NOT_EXECUTED_NETWORK_CODES.has(code))) {
+    if (codes.some((code) => code === 'ENOTFOUND' || code === 'EAI_AGAIN')) {
+      return { kind: 'not-executed', reason: 'dns-failure' };
+    }
+    if (codes.includes('ECONNREFUSED')) return { kind: 'not-executed', reason: 'connection-refused' };
+    if (codes.includes('UND_ERR_CONNECT_TIMEOUT')) return { kind: 'not-executed', reason: 'connect-timeout' };
+    return { kind: 'not-executed', reason: 'network-unreachable' };
+  }
+  if (networkErrorMentionsRedirect(err, 0)) return { kind: 'unknown', reason: 'redirect-refused' };
+  return { kind: 'unknown', reason: 'network-error' };
+}
+
+/** Stream-read a response body under MCP_RPC_RESPONSE_CAP_BYTES
+ * (AUDIT1 F9 / AUDIT3 H4, mirroring verify's readCappedBody).
+ * Null = over cap (body cancelled, nothing retained). The
+ * declared content-length is checked first so an honest oversize
+ * body is refused before a byte is buffered; the streaming count
+ * catches a lying/absent header. */
+async function readCappedResponseText(res: Response): Promise<string | null> {
+  const declared = Number(res.headers.get('content-length') ?? '0');
+  if (Number.isFinite(declared) && declared > MCP_RPC_RESPONSE_CAP_BYTES) {
+    await res.body?.cancel().catch(() => undefined);
+    return null;
+  }
+  if (!res.body) return '';
+  const reader = res.body.getReader();
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.length;
+    if (total > MCP_RPC_RESPONSE_CAP_BYTES) {
+      await reader.cancel().catch(() => undefined);
+      return null;
+    }
+    chunks.push(Buffer.from(value));
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
 async function postMcpRpc(
   cfg: WorkerConfig,
   path: '/internal/mcp/list' | '/internal/mcp/call',
@@ -287,15 +464,13 @@ async function postMcpRpc(
         'x-worker-secret': cfg.secret,
       },
       body: JSON.stringify(request),
+      // AUDIT1 F3: secret header + credential body must never ride
+      // a redirect (307/308 would replay both to the target origin).
+      redirect: 'error',
       signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (err) {
-    // ECONNREFUSED = nothing accepted the request, provably not
-    // executed. Anything else (timeout, reset mid-flight) is unknown.
-    const code = (err as { cause?: { code?: string }; code?: string })?.cause?.code
-      ?? (err as { code?: string })?.code;
-    if (code === 'ECONNREFUSED') return { kind: 'not-executed', reason: 'connection-refused' };
-    return { kind: 'unknown', reason: 'network-error' };
+    return classifyNetworkError(err);
   }
   if (
     res.status === 400 || res.status === 401 || res.status === 403 || res.status === 404
@@ -303,13 +478,25 @@ async function postMcpRpc(
   ) {
     // Validation refusal / secret mismatch / no such route / payload
     // too large / rate-limited / executor not wired (501 stub): the
-    // worker refused before any MCP work ran.
+    // worker refused before any MCP work ran. Body is never read —
+    // cancel it so the socket is not pinned by an unread response.
+    await res.body?.cancel().catch(() => undefined);
     return { kind: 'not-executed', reason: `http-${res.status}` };
   }
-  if (!res.ok) return { kind: 'unknown', reason: `http-${res.status}` };
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => undefined);
+    return { kind: 'unknown', reason: `http-${res.status}` };
+  }
+  let text: string | null;
+  try {
+    text = await readCappedResponseText(res);
+  } catch {
+    return { kind: 'unknown', reason: 'bad-response' };
+  }
+  if (text === null) return { kind: 'unknown', reason: 'response-too-large' };
   let body: unknown;
   try {
-    body = await res.json();
+    body = JSON.parse(text) as unknown;
   } catch {
     return { kind: 'unknown', reason: 'bad-response' };
   }
@@ -332,19 +519,29 @@ function logFallback(serverId: string, op: 'list' | 'call', reason: string): voi
   console.warn(`[worker-fallback] [mcp-rpc] worker ${op} unavailable server=${serverId} reason=${reason} — falling back to local MCP`);
 }
 
-/** Feed a POST outcome to the P15 circuit breaker. Job-level
- * refusals from a live worker (400/413/429, ok:false envelope,
- * notExecuted results) do not count; auth/route/5xx/network do. */
+/** Feed a POST outcome to the P15 circuit breaker and the awake
+ * stamp. Job-level refusals from a live worker (400/413/429,
+ * ok:false envelope, notExecuted results) do not count and keep
+ * the stamp; auth/route/5xx/network failures count and clear it,
+ * so the next RPC re-probes health instead of blind-POSTing
+ * inside the 60 s window (AUDIT2 F5). A successful round-trip
+ * re-stamps: the worker is provably awake right now. */
 function recordRpcOutcome(cfg: WorkerConfig, outcome: RpcOutcome, nowMs: number): void {
   if (outcome.kind === 'response') {
     recordWorkerSuccess(cfg.baseUrl);
+    stampWorkerAwake(cfg.baseUrl, nowMs);
     return;
   }
   if (outcome.kind === 'unknown') {
+    clearWorkerAwakeStamp(cfg.baseUrl);
     recordWorkerFailure(cfg.baseUrl, outcome.reason, (m) => console.warn(m), nowMs);
     return;
   }
-  if (['http-401', 'http-403', 'http-404', 'http-501', 'connection-refused'].includes(outcome.reason)) {
+  if ([
+    'http-401', 'http-403', 'http-404', 'http-501',
+    'connection-refused', 'dns-failure', 'connect-timeout', 'network-unreachable',
+  ].includes(outcome.reason)) {
+    clearWorkerAwakeStamp(cfg.baseUrl);
     recordWorkerFailure(cfg.baseUrl, outcome.reason, (m) => console.warn(m), nowMs);
   }
 }
@@ -354,23 +551,32 @@ interface PreparedRpc {
   request: McpRpcRequest;
   /** Declaration-cache key: uid::pairing::credHash::serverId. */
   cacheKey: string;
+  /** Declaration-index key: uid::pairing::serverId (stale lookup
+   * when credential resolution itself fails transiently). */
+  indexKey: string;
+  uid: string;
+  pairingId: string;
 }
 
 /** Shared prelude: config + credentials + runtimeKey. Returns
  * 'local' when the worker is not configured (normal single-service
  * mode, no log), 'not-configured' when this user has no credentials
  * for the server (mirror local: stays down, no local spawn either),
- * or the prepared request. */
+ * 'resolver-error' when credential resolution itself failed
+ * transiently (AUDIT2 F4: list serves bounded-stale declarations,
+ * call falls back local — a revocation is 'not-configured', never
+ * this), or the prepared request. */
 async function prepareRpc(
   def: McpServerDef,
   uid: string,
   pairingId: string,
   op: 'list' | 'call',
   deps?: McpRemoteDeps,
-): Promise<PreparedRpc | 'local' | 'not-configured'> {
+): Promise<PreparedRpc | 'local' | 'not-configured' | 'resolver-error'> {
   const cfg = workerConfig(deps);
   if (!cfg) return 'local';
   const creds = await resolveMcpSpawnCredentials(def, uid, pairingId, deps);
+  if (creds === 'resolver-error') return 'resolver-error';
   if (!creds) return 'not-configured';
   const runtimeKey = buildMcpRuntimeKey(uid, pairingId, creds);
   if (!runtimeKey) {
@@ -381,6 +587,9 @@ async function prepareRpc(
     cfg,
     request: { serverId: def.id, runtimeKey, env: creds.env, spawnArgs: creds.args },
     cacheKey: `${runtimeKey}::${def.id}`,
+    indexKey: `${uid}::${pairingId}::${def.id}`,
+    uid,
+    pairingId,
   };
 }
 
@@ -393,6 +602,124 @@ function rpcTimeoutMs(def: McpServerDef, op: 'list' | 'call' = 'call'): number {
   const once = (def.startTimeoutMs ?? MCP_DEFAULT_START_TIMEOUT_MS)
     + (def.callTimeoutMs ?? MCP_DEFAULT_CALL_TIMEOUT_MS);
   return (op === 'list' ? once * 2 : once) + 15_000;
+}
+
+// --- Purge race guard (AUDIT1 F11) ------------------------------------
+// Purges are fire-and-forget from the config-save / credential-
+// change sites, so without ordering a slow purge could land AFTER
+// the next turn respawned a fresh child (new credHash) and kill it
+// (availability), or land mid-call and close the child under an
+// executing tool (unknown outcome). Ordering, per scope
+// (worker base + uid, worker base + pairing — an RPC registers
+// under both, a purge under its one):
+//   * a purge first drains RPCs already executing in its scope
+//     (bounded: PURGE_DRAIN_MS, then it sends anyway — credential
+//     retirement must not wait out a minutes-long call);
+//   * an RPC that starts while a purge for its scope is pending
+//     waits for that purge before POSTing (bounded:
+//     PURGE_WAIT_MS), so its respawn happens after the close.
+// Scope keys carry uid/pairing in memory only, never logged, and
+// both maps clean up on settle. The caps bound the added latency;
+// past a cap the pre-guard race returns for that one operation
+// (availability only — credHash unreachability still covers the
+// credential itself).
+const PURGE_WAIT_MS = 30_000;
+const PURGE_DRAIN_MS = 15_000;
+const purgeChains = new Map<string, Promise<void>>();
+interface RpcInFlightEntry {
+  done: Promise<void>;
+  /** True while this RPC is still waiting out a pending purge —
+   * a purge drain must not wait for it (it will wait for the
+   * purge), or the two would deadlock until the caps expire. */
+  waitingForPurge: boolean;
+}
+const rpcInFlight = new Map<string, Set<RpcInFlightEntry>>();
+
+function rpcScopeKeys(baseUrl: string, uid: string, pairingId: string): string[] {
+  return [`${baseUrl}|u:${uid}`, `${baseUrl}|p:${pairingId}`];
+}
+
+function sleepMs(ms: number): Promise<void> {
+  // Unref'd: a cap timer that loses its race must not hold the
+  // process open for the rest of the cap.
+  return new Promise((resolve) => { setTimeout(resolve, ms).unref?.(); });
+}
+
+/** Register this RPC in its scopes and wait out any pending purge
+ * for them. Returns the release function (call in a finally). The
+ * waitingForPurge flag flips only after a synchronous check finds
+ * no pending purge, so a purge starting at any instant either is
+ * waited out here or drains this RPC — never neither. */
+async function beginRpcOrdering(
+  scopeKeys: string[],
+  deps?: McpRemoteDeps,
+): Promise<() => void> {
+  let settle!: () => void;
+  const entry: RpcInFlightEntry = {
+    done: new Promise<void>((resolve) => { settle = resolve; }),
+    waitingForPurge: true,
+  };
+  for (const key of scopeKeys) {
+    let set = rpcInFlight.get(key);
+    if (!set) {
+      set = new Set();
+      rpcInFlight.set(key, set);
+    }
+    set.add(entry);
+  }
+  const waitCapMs = deps?.purgeWaitMs ?? PURGE_WAIT_MS;
+  const deadline = Date.now() + waitCapMs;
+  for (;;) {
+    const pending = scopeKeys
+      .map((key) => purgeChains.get(key))
+      .filter((p): p is Promise<void> => p !== undefined);
+    if (pending.length === 0) break;
+    const left = deadline - Date.now();
+    if (left <= 0) break;
+    // A purge enqueued while we waited is picked up by the next
+    // loop iteration's synchronous check.
+    await Promise.race([Promise.allSettled(pending), sleepMs(left)]);
+  }
+  entry.waitingForPurge = false;
+  return () => {
+    for (const key of scopeKeys) {
+      const set = rpcInFlight.get(key);
+      if (set) {
+        set.delete(entry);
+        if (set.size === 0) rpcInFlight.delete(key);
+      }
+    }
+    settle();
+  };
+}
+
+/** Enqueue a purge body on its scope chain: purges for one scope
+ * run in order, each draining executing RPCs (bounded) before it
+ * sends. Never rejects. */
+function enqueuePurge(
+  scopeKey: string,
+  deps: McpRemoteDeps | undefined,
+  body: () => Promise<void>,
+): Promise<void> {
+  const previous = purgeChains.get(scopeKey) ?? Promise.resolve();
+  const run = previous.then(async () => {
+    const executing = [...(rpcInFlight.get(scopeKey) ?? [])]
+      .filter((entry) => !entry.waitingForPurge);
+    if (executing.length > 0) {
+      await Promise.race([
+        Promise.allSettled(executing.map((entry) => entry.done)),
+        sleepMs(deps?.purgeDrainMs ?? PURGE_DRAIN_MS),
+      ]);
+    }
+    await body();
+  });
+  const tracked: Promise<void> = run
+    .catch(() => undefined)
+    .finally(() => {
+      if (purgeChains.get(scopeKey) === tracked) purgeChains.delete(scopeKey);
+    });
+  purgeChains.set(scopeKey, tracked);
+  return tracked;
 }
 
 // --- API-side declaration cache (P12 §1) ------------------------------
@@ -410,31 +737,85 @@ function rpcTimeoutMs(def: McpServerDef, op: 'list' | 'call' = 'call'): number {
 // dropped spawnArgs (S05 validator, P05 §2) the worker forces
 // --read-only, and caching that shape under the writes-on hash
 // would serve it for the TTL.
-const DECLARATION_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+//
+// Stale bound (AUDIT2 F4): the TTL below is the maximum staleness
+// of a declaration list, measured from when it was listed — a hit
+// refreshes LRU order only, never the TTL, so a listing cannot be
+// served stale indefinitely under active use. Refresh happens
+// sooner on any credential/config change (new credHash => miss,
+// purge => dropped, revocation => [] before any cache read). The
+// one stale serve past a failed refresh is resolver-error: when
+// credential resolution itself throws transiently, the last
+// listing for uid::pairing::server is served within the same TTL
+// bound (declarations only — a call still needs live credentials)
+// instead of vanishing the server's tools for the turn. The local
+// manager's cache (client.ts) carries the same contract with its
+// own TTL constant; both hand out copies, never the stored array
+// (AUDIT3 L4: caller mutation must not poison other turns).
+export const MCP_REMOTE_DECLARATION_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const DECLARATION_CACHE_MAX_ENTRIES = 64;
 const declarationCache = new Map<string, { tools: McpListedTool[]; atMs: number }>();
+/** uid::pairing::serverId -> cacheKey of the last listing, for the
+ * resolver-error stale serve (the cacheKey itself needs the
+ * credHash that failed to resolve). Bounded with the cache. */
+const declarationIndex = new Map<string, string>();
+/** Bumped by every purge: a list RPC in flight across a purge must
+ * not re-cache the pre-purge listing when it lands. */
+let declarationCacheGeneration = 0;
 
 function declarationCacheGet(key: string, nowMs: number): McpListedTool[] | null {
   const hit = declarationCache.get(key);
   if (!hit) return null;
-  if (nowMs - hit.atMs > DECLARATION_CACHE_TTL_MS) {
+  if (nowMs - hit.atMs > MCP_REMOTE_DECLARATION_CACHE_TTL_MS) {
     declarationCache.delete(key);
     return null;
   }
-  // LRU refresh.
+  // LRU order refresh only — atMs (the stale bound) never moves.
   declarationCache.delete(key);
   declarationCache.set(key, hit);
-  return hit.tools;
+  return [...hit.tools];
 }
 
-function declarationCachePut(key: string, tools: McpListedTool[], nowMs: number): void {
+function declarationCachePut(
+  key: string,
+  indexKey: string,
+  tools: McpListedTool[],
+  nowMs: number,
+): void {
   declarationCache.delete(key);
-  declarationCache.set(key, { tools, atMs: nowMs });
+  declarationCache.set(key, { tools: [...tools], atMs: nowMs });
+  declarationIndex.delete(indexKey);
+  declarationIndex.set(indexKey, key);
   while (declarationCache.size > DECLARATION_CACHE_MAX_ENTRIES) {
     const oldest = declarationCache.keys().next().value;
     if (oldest === undefined) break;
     declarationCache.delete(oldest);
+    for (const [idx, cacheKey] of [...declarationIndex.entries()]) {
+      if (cacheKey === oldest) declarationIndex.delete(idx);
+    }
   }
+  while (declarationIndex.size > DECLARATION_CACHE_MAX_ENTRIES) {
+    const oldest = declarationIndex.keys().next().value;
+    if (oldest === undefined) break;
+    declarationIndex.delete(oldest);
+  }
+}
+
+/** Last listing for uid::pairing::server within the TTL bound, or
+ * null. Resolver-error path only — normal reads stay credHash-
+ * keyed behind a successful credential resolution. */
+function staleDeclarations(
+  uid: string,
+  pairingId: string,
+  serverId: McpServerId,
+  nowMs: number,
+): McpListedTool[] | null {
+  const indexKey = `${uid}::${pairingId}::${serverId}`;
+  const cacheKey = declarationIndex.get(indexKey);
+  if (!cacheKey) return null;
+  const tools = declarationCacheGet(cacheKey, nowMs);
+  if (!tools) declarationIndex.delete(indexKey);
+  return tools;
 }
 
 /** Drop cached declarations for one uid and/or pairing (all when
@@ -443,8 +824,10 @@ function declarationCachePut(key: string, tools: McpListedTool[], nowMs: number)
  * manager close; hash-keying already covers credential changes,
  * this covers same-credential shape changes. Never logs keys. */
 export function purgeRemoteMcpDeclarations(filter?: { uid?: string; pairingId?: string }): void {
+  declarationCacheGeneration += 1;
   if (!filter?.uid && !filter?.pairingId) {
     declarationCache.clear();
+    declarationIndex.clear();
     return;
   }
   for (const key of [...declarationCache.keys()]) {
@@ -452,6 +835,12 @@ export function purgeRemoteMcpDeclarations(filter?: { uid?: string; pairingId?: 
     if (filter.uid && uid !== filter.uid) continue;
     if (filter.pairingId && pairingId !== filter.pairingId) continue;
     declarationCache.delete(key);
+  }
+  for (const indexKey of [...declarationIndex.keys()]) {
+    const [uid, pairingId] = indexKey.split('::');
+    if (filter.uid && uid !== filter.uid) continue;
+    if (filter.pairingId && pairingId !== filter.pairingId) continue;
+    declarationIndex.delete(indexKey);
   }
 }
 
@@ -468,8 +857,45 @@ export async function listMcpToolsWithWorkerFallback(
   if (prepared === 'local') return localManager.listTools(def, uid, pairingId);
   if (prepared === 'not-configured') return [];
   const now = deps?.now ?? Date.now;
+  if (prepared === 'resolver-error') {
+    // AUDIT2 F4: transient credential-resolution failure — serve
+    // the last listing within its TTL bound instead of vanishing
+    // the server's tools; no listing cached => local path (its
+    // warm child/cache may still serve). A revocation reads as
+    // 'not-configured' above and never reaches this stale serve.
+    const stale = staleDeclarations(uid, pairingId, def.id, now());
+    if (stale) {
+      console.warn(`[mcp-rpc] credential resolution failed server=${def.id} — serving cached declarations within TTL`);
+      return stale;
+    }
+    logFallback(def.id, 'list', 'resolver-error');
+    return localManager.listTools(def, uid, pairingId);
+  }
   const cached = declarationCacheGet(prepared.cacheKey, now());
   if (cached) return cached;
+  // Purge race guard: wait out a pending purge for this uid/
+  // pairing, and register so a later purge drains this RPC
+  // before closing children under it.
+  const releaseRpc = await beginRpcOrdering(
+    rpcScopeKeys(prepared.cfg.baseUrl, uid, pairingId), deps,
+  );
+  try {
+    return await listViaWorker(prepared, def, uid, pairingId, localManager, deps);
+  } finally {
+    releaseRpc();
+  }
+}
+
+async function listViaWorker(
+  prepared: PreparedRpc,
+  def: McpServerDef,
+  uid: string,
+  pairingId: string,
+  localManager: McpClientManager,
+  deps?: McpRemoteDeps,
+): Promise<McpListedTool[]> {
+  const now = deps?.now ?? Date.now;
+  const generationAtStart = declarationCacheGeneration;
   const wake = await wakeWorker(prepared.cfg, deps);
   if (wake !== 'awake') {
     logFallback(def.id, 'list', wake);
@@ -495,8 +921,12 @@ export async function listMcpToolsWithWorkerFallback(
     if (parsed) tools.push(parsed);
   }
   const cacheable = tools.length > 0
-    && !(def.id === 'supabase' && !(prepared.request.spawnArgs ?? []).includes('--read-only'));
-  if (cacheable) declarationCachePut(prepared.cacheKey, tools, now());
+    && !(def.id === 'supabase' && !(prepared.request.spawnArgs ?? []).includes('--read-only'))
+    // A purge landed while this list was in flight: the listing
+    // predates the credential/config change — serve it to this
+    // caller, but do not re-cache it past the purge.
+    && declarationCacheGeneration === generationAtStart;
+  if (cacheable) declarationCachePut(prepared.cacheKey, prepared.indexKey, tools, now());
   return tools;
 }
 
@@ -518,6 +948,34 @@ export async function callMcpToolWithWorkerFallback(
   if (prepared === 'not-configured') {
     return { ok: false, error: `MCP server ${def.id} is not configured for this user.` };
   }
+  if (prepared === 'resolver-error') {
+    // AUDIT2 F4: no credentials could be resolved for the worker
+    // spawn, but nothing executed anywhere — the local manager's
+    // warm child (if any) may still serve, exactly as it would
+    // have without the worker split.
+    logFallback(def.id, 'call', 'resolver-error');
+    return localManager.callTool(def, toolName, args, uid, pairingId);
+  }
+  const releaseRpc = await beginRpcOrdering(
+    rpcScopeKeys(prepared.cfg.baseUrl, uid, pairingId), deps,
+  );
+  try {
+    return await callViaWorker(prepared, def, toolName, args, uid, pairingId, localManager, deps);
+  } finally {
+    releaseRpc();
+  }
+}
+
+async function callViaWorker(
+  prepared: PreparedRpc,
+  def: McpServerDef,
+  toolName: string,
+  args: Record<string, unknown>,
+  uid: string,
+  pairingId: string,
+  localManager: McpClientManager,
+  deps?: McpRemoteDeps,
+): Promise<McpCallResult> {
   const wake = await wakeWorker(prepared.cfg, deps);
   if (wake !== 'awake') {
     logFallback(def.id, 'call', wake);
@@ -575,13 +1033,20 @@ export async function callMcpToolWithWorkerFallback(
   };
 }
 
-/** Fire-and-forget purge RPC (P12 §3): ask the worker to close
+/** Fire-and-forget purge RPC (P12 \u00a73): ask the worker to close
  * MCP children for one pairing (optionally one server) after a
- * credential/config change API-side. Tolerates every failure —
+ * credential/config change API-side. Tolerates every failure \u2014
  * an unreachable worker's children are unreachable-by-hash and
  * idle-evict. Call sites: server.ts GitHub credential change
  * (pairing) and configRoutes config-save (uid, below). Never
- * throws, never logs the pairing/uid or secret. */
+ * throws, never logs the pairing/uid or secret.
+ *
+ * Ordering (AUDIT1 F11): the purge is enqueued on its scope chain
+ * (see purge race guard) \u2014 it drains executing RPCs for the
+ * pairing/uid (bounded) before sending, and RPCs starting after
+ * it wait for it, so a late purge cannot kill a freshly respawned
+ * child or close one under an executing call. The declaration
+ * cache purge itself is immediate and synchronous. */
 export async function purgeWorkerMcp(
   pairingId: string,
   serverId?: McpServerId,
@@ -589,7 +1054,11 @@ export async function purgeWorkerMcp(
 ): Promise<void> {
   if (!pairingId) return;
   purgeRemoteMcpDeclarations({ pairingId });
-  await purgeWorkerMcpBody({ pairingId, ...(serverId ? { serverId } : {}) }, deps);
+  const cfg = workerConfig(deps);
+  if (!cfg) return;
+  await enqueuePurge(`${cfg.baseUrl}|p:${pairingId}`, deps, () => purgeWorkerMcpBody(
+    cfg, { pairingId, ...(serverId ? { serverId } : {}) }, deps,
+  ));
 }
 
 /** Uid-scoped purge for config saves: every pairing of the uid
@@ -601,41 +1070,50 @@ export async function purgeWorkerMcpForUid(
 ): Promise<void> {
   if (!uid) return;
   purgeRemoteMcpDeclarations({ uid });
-  await purgeWorkerMcpBody({ uid, ...(serverId ? { serverId } : {}) }, deps);
+  const cfg = workerConfig(deps);
+  if (!cfg) return;
+  await enqueuePurge(`${cfg.baseUrl}|u:${uid}`, deps, () => purgeWorkerMcpBody(
+    cfg, { uid, ...(serverId ? { serverId } : {}) }, deps,
+  ));
 }
 
 async function purgeWorkerMcpBody(
+  cfg: WorkerConfig,
   body: { pairingId?: string; uid?: string; serverId?: McpServerId },
   deps?: McpRemoteDeps,
 ): Promise<void> {
-  const cfg = workerConfig(deps);
-  if (!cfg) return;
   try {
-    // P15 preflight: never send the secret to a base this process
-    // has not seen prove role=worker. A sleeping worker is not
-    // woken just to purge (hours): unreachable here means the
-    // children idle-evict under credHash unreachability.
-    if (!isWorkerVerified(cfg.baseUrl)) {
-      const health = await probeWorkerHealth(cfg.baseUrl, {
-        timeoutMs: 10_000,
-        fetchFn: deps?.fetchFn,
-      });
-      if (health !== 'worker') {
-        console.warn('[mcp-rpc] worker purge skipped (health preflight) — children idle-evict');
-        return;
-      }
+    // P15 preflight + AUDIT1 F8: never send the secret to a base
+    // this process has not seen prove role=worker, and never wake
+    // a sleeping worker just to purge (free-hours) \u2014 the old
+    // probe did exactly that despite its comment. Only a worker
+    // known awake (health/RPC success inside the 60 s window)
+    // receives the close POST; otherwise the children are
+    // unreachable-by-credHash and idle-evict (180 s sweep once the
+    // worker next wakes).
+    const nowMs = (deps?.now ?? Date.now)();
+    if (!isWorkerVerified(cfg.baseUrl) || !workerKnownAwake(cfg.baseUrl, nowMs)) {
+      console.warn('[mcp-rpc] worker purge skipped (worker not known awake) \u2014 children idle-evict');
+      return;
     }
     const fetchFn = deps?.fetchFn ?? fetch;
     const res = await fetchFn(`${cfg.baseUrl}/internal/mcp/close`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-worker-secret': cfg.secret },
       body: JSON.stringify(body),
+      // AUDIT1 F3: secret header must never ride a redirect.
+      redirect: 'error',
       signal: AbortSignal.timeout(10_000),
     });
-    if (!res.ok && res.status !== 404 && res.status !== 501) {
+    // Consume/cancel the body either way (AUDIT1 F3): an unread
+    // response pins the socket until GC.
+    await res.body?.cancel().catch(() => undefined);
+    if (res.ok) {
+      stampWorkerAwake(cfg.baseUrl, (deps?.now ?? Date.now)());
+    } else if (res.status !== 404 && res.status !== 501) {
       console.warn(`[mcp-rpc] worker purge refused status=${res.status}`);
     }
   } catch {
-    console.warn('[mcp-rpc] worker purge unreachable — children idle-evict');
+    console.warn('[mcp-rpc] worker purge unreachable \u2014 children idle-evict');
   }
 }

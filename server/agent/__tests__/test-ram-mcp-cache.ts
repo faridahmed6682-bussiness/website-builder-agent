@@ -372,6 +372,56 @@ await check('cap: cold parallel listing of all 8 servers declares all at cap 4',
   }
 });
 
+
+await check('cache: empty listing is never cached; next list re-lists live and recovers', async () => {
+  let spawns = 0;
+  const toolNames: string[] = [];
+  const mgr = new McpClientManager({
+    defs: [context7Def()],
+    transportFactory: () => { spawns += 1; return stubTransport(toolNames); },
+  });
+  try {
+    const def = context7Def();
+    assert.deepStrictEqual(await mgr.listTools(def, 'uid-1', PAIRING), []);
+    assert.strictEqual(spawns, 1);
+    toolNames.push('resolve-library-id');
+    const recovered = await mgr.listTools(def, 'uid-1', PAIRING);
+    assert.deepStrictEqual(
+      recovered.map((t) => t.name),
+      ['resolve-library-id'],
+      'empty listing must not declare [] for the whole TTL',
+    );
+    assert.strictEqual(spawns, 1, 'recovery re-lists on the warm child, no respawn');
+    // Now non-empty: cached, served without touching the child.
+    toolNames.length = 0;
+    const cached = await mgr.listTools(def, 'uid-1', PAIRING);
+    assert.deepStrictEqual(cached.map((t) => t.name), ['resolve-library-id']);
+  } finally {
+    await mgr.closeAll();
+  }
+});
+
+await check('cache: handed-out arrays are copies; caller mutation cannot poison the cache', async () => {
+  let spawns = 0;
+  const mgr = new McpClientManager({
+    defs: [context7Def()],
+    transportFactory: () => { spawns += 1; return stubTransport(['resolve-library-id']); },
+  });
+  try {
+    const def = context7Def();
+    const first = await mgr.listTools(def, 'uid-1', PAIRING);
+    first.push({ name: 'evil-tool', inputSchema: { type: 'object', properties: {} } });
+    const second = await mgr.listTools(def, 'uid-1', PAIRING);
+    assert.deepStrictEqual(second.map((t) => t.name), ['resolve-library-id']);
+    second.length = 0;
+    const third = await mgr.listTools(def, 'uid-1', PAIRING);
+    assert.deepStrictEqual(third.map((t) => t.name), ['resolve-library-id']);
+    assert.strictEqual(spawns, 1, 'all served from cache/runtime');
+  } finally {
+    await mgr.closeAll();
+  }
+});
+
 // Live spawn through the real buildTransport (no factory): proves
 // the --max-old-space-size=96 argv still initializes + lists a real
 // bundled server, and that the second list is a cache hit.

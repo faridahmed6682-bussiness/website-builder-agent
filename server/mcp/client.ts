@@ -10,7 +10,12 @@
 // eviction of the child; it is purged together with the child on
 // close()/closeByPairing() (every credential/config change routes
 // through those) and on failure, so a revoked credential's
-// declarations never outlive the disconnect. Owner/signed-out gates
+// declarations never outlive the disconnect. Stale bound (AUDIT2
+// F4): MCP_DECLARATION_CACHE_TTL_MS from listing is the maximum
+// staleness — a hit refreshes LRU order only, never the TTL —
+// and empty listings are never cached (a down server must recover
+// on the next turn, mirroring the remote cache). Cached arrays are
+// handed out as copies (AUDIT3 L4). Owner/signed-out gates
 // stay upstream (tools.ts) — the cache is consulted only inside
 // listTools, downstream of them, and a signed-out (empty-uid) list
 // still returns [] before any cache read.
@@ -262,9 +267,12 @@ export class McpClientManager {
   }
 
   /** Cached declarations for one runtimeKey, or null. Expired
-   * entries (backstop TTL) are dropped and read as a miss. A hit
-   * re-inserts for LRU order; it does NOT touch any runtime's
-   * lastUsedMs — declaring from cache must not keep a child alive. */
+   * entries (backstop TTL — the stale bound, measured from
+   * listing) are dropped and read as a miss. A hit re-inserts for
+   * LRU order but never extends cachedAtMs; it does NOT touch any
+   * runtime's lastUsedMs — declaring from cache must not keep a
+   * child alive. Returns a copy: the stored array must survive
+   * caller mutation (AUDIT3 L4). */
   private cachedDeclarations(key: string): McpListedTool[] | null {
     const entry = this.declarationCache.get(key);
     if (!entry) return null;
@@ -274,7 +282,7 @@ export class McpClientManager {
     }
     this.declarationCache.delete(key);
     this.declarationCache.set(key, entry);
-    return entry.tools;
+    return [...entry.tools];
   }
 
   private async acquireColdListSlot(): Promise<void> {
@@ -294,8 +302,13 @@ export class McpClientManager {
   }
 
   private cacheDeclarations(key: string, tools: McpListedTool[]): void {
+    // Empty listings are never cached (AUDIT2 F4, mirroring the
+    // remote cache): a server that listed nothing — down, still
+    // starting, transiently broken — must re-list next turn
+    // instead of declaring [] for the whole TTL.
+    if (tools.length === 0) return;
     this.declarationCache.delete(key);
-    this.declarationCache.set(key, { tools, cachedAtMs: this.nowFn() });
+    this.declarationCache.set(key, { tools: [...tools], cachedAtMs: this.nowFn() });
     while (this.declarationCache.size > MCP_DECLARATION_CACHE_MAX_ENTRIES) {
       const oldest = this.declarationCache.keys().next().value;
       if (oldest === undefined) break;
@@ -729,11 +742,13 @@ export class McpClientManager {
     // listing every turn must not keep the child alive forever.
     if (cached) return cached;
     const rt = this.runtimeFor(def, cleanUid, pairingId);
-    if (rt.tools) {
+    if (rt.tools && rt.tools.length > 0) {
       // Runtime still holds a listing the cache lost (LRU) — serve
-      // and re-cache it without touching the child.
+      // and re-cache it without touching the child. An empty
+      // rt.tools is not a listing to serve: fall through and
+      // re-list live (empty is never cached).
       this.cacheDeclarations(key, rt.tools);
-      return rt.tools;
+      return [...rt.tools];
     }
     // RAM Wave2 S02: cold listings queue on the semaphore (see
     // coldListActive) so parallel first listings beyond the cap
@@ -761,9 +776,9 @@ export class McpClientManager {
     // listing it waited behind (same uid+server in parallel).
     const cached = this.cachedDeclarations(key);
     if (cached) return cached;
-    if (rt.tools) {
+    if (rt.tools && rt.tools.length > 0) {
       this.cacheDeclarations(key, rt.tools);
-      return rt.tools;
+      return [...rt.tools];
     }
     // Bounded retry only for cap refusals (slots held by busy
     // calls, which the semaphore cannot see): ~3 s, then the
@@ -796,7 +811,7 @@ export class McpClientManager {
       // the cache for a credential/config change, and re-caching
       // the pre-close listing would resurrect it.
       if (this.runtimes.get(key) === rt) this.cacheDeclarations(key, tools);
-      return tools;
+      return [...tools];
     } catch (err) {
       // Only fail the runtime if it is still the mapped one — an
       // explicit close during the listing already retired it, and
