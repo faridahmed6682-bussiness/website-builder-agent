@@ -20,7 +20,7 @@ import { pushFilesToGitHub, resolveGitHubToken, sanitizeRepoPath } from './githu
 import { mintGitHubAppInstallationToken } from './githubAppToken.ts';
 import { isOwnerPairing } from './pairingRegistry.ts';
 import { normalizePairingId } from './githubAuth.ts';
-import { runBrowseTask, runBrowseJob, getScreenshot, resumeBrowseJob, isWorkerConfigured, startLiveSession, liveAction, liveInput, getLiveFrame, getLiveSnapshot, getLiveHistory, isLiveRef, snapshotHasRef, isPoolFullError, isWorkerPausedError, liveFindText, livePageText, getLiveSessionCookies, adoptLiveSession, livePermissionLabel, liveReaderText, liveSetViewport, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, MAX_LIVE_PAGE_TEXT_CHARS, canAccessLiveSession, validateLiveUrl, normalizeBrowserUrl } from './browserWorker.ts';
+import { runBrowseTask, runBrowseJob, getScreenshot, resumeBrowseJob, isWorkerConfigured, startLiveSession, liveAction, liveInput, getLiveFrame, getLiveSnapshot, getLiveHistory, isLiveRef, snapshotHasRef, isPoolFullError, isWorkerPausedError, isWorkerBodyTooLargeError, liveFindText, livePageText, getLiveSessionCookies, adoptLiveSession, livePermissionLabel, liveReaderText, liveSetViewport, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, MAX_LIVE_PAGE_TEXT_CHARS, canAccessLiveSession, validateLiveUrl, normalizeBrowserUrl } from './browserWorker.ts';
 import { translateLivePage, normalizeTranslateLang, TRANSLATE_TARGET_LANGS } from './liveTranslate.ts';
 import { searchWeb, formatSearchResults } from './webSearch.ts';
 import { chatOnce, codingChain } from './llmClient.ts';
@@ -3085,7 +3085,10 @@ async function execBrowseVision(args: ToolArgs, execCtx?: LiveExecCtx): Promise<
     // screenshot of the site's own preview passes the pairing gate on
     // /projects; foreign URLs never get the cookie (see
     // screenshotAuthCookies).
-    const shot = await getScreenshot(url, undefined, undefined, execCtx?.pairingId ?? undefined);
+    // RAM S12: cap the worker body at the 120 KB vision limit — an
+    // oversize shot is cut off mid-stream (413, mapped below to the
+    // same too-large message) instead of buffered whole then dropped.
+    const shot = await getScreenshot(url, undefined, undefined, execCtx?.pairingId ?? undefined, { maxJpegBytes: 120 * 1024 });
     const byteLen = Math.floor(shot.jpegBase64.length * 0.75);
     if (byteLen > 120 * 1024) {
       return { success: true, message: `The screenshot is too large for vision (${String(Math.round(byteLen / 1024))} KB > 120 KB cap), so here is the page text instead:\n${cap(pageText || '(no readable text)')}` };
@@ -3123,6 +3126,11 @@ async function execBrowseVision(args: ToolArgs, execCtx?: LiveExecCtx): Promise<
     }
     return { success: true, message: answer };
   } catch (err: unknown) {
+    // RAM S12: oversize screenshot (413 body cap) keeps the existing
+    // too-large outcome instead of reading as a generic vision failure.
+    if (isWorkerBodyTooLargeError(err)) {
+      return { success: true, message: `The screenshot is too large for vision (> 120 KB cap), so here is the page text instead:\n${cap(pageText || '(no readable text)')}` };
+    }
     return { success: true, message: `Vision failed (${errMsg(err)}). Page text instead:\n${cap(pageText || '(no readable text)')}` };
   }
 }

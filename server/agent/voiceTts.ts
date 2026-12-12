@@ -28,6 +28,7 @@ import { ownerKeyForPairing } from './sessionOwnership.ts';
 import { scrubKeyMaterial } from './keyScrub.ts';
 import { getGoogleIdentity, isGoogleIdentityReadError } from './googleSignIn.ts';
 import { isKeyPoolReadFailed } from './userKeyPools.ts';
+import { readCappedBodyText } from './cappedBody.ts';
 
 /** Free-tier Gemini TTS models — flash first, flash-lite as the fallback.
  * C4 (2026-12-02): the 2.5 preview TTS models shut down 18 Dec 2026 —
@@ -51,6 +52,21 @@ export const TTS_VOICES: ReadonlySet<string> = new Set([
 ]);
 
 export const MAX_TTS_CHARS = 5000;
+/** RAM S12 (R10 §5.1): cap on the provider response body, read
+ * streaming via cappedBody instead of the old unbounded res.json().
+ * The 5000-char chunk pin stays (quota contract — do not shrink);
+ * this bounds the ANSWER: 24 kHz PCM16 is 64,000 base64 chars per
+ * second of speech, so the per-char allowance below admits roughly
+ * a tenth of a second of speech per input character (far slower
+ * than any real reading) with a 1 MB floor for short replies and a
+ * 32 MB hard ceiling at the full 5000-char chunk. A body past the
+ * cap is cut off mid-stream and fails honestly as non-retryable —
+ * every key/model would return the same oversize audio, so the
+ * failover loop must not burn the pool re-asking. */
+export const TTS_MAX_RESPONSE_BYTES = 32 * 1024 * 1024;
+export function ttsResponseCapBytes(textChars: number): number {
+  return Math.max(1024 * 1024, Math.min(TTS_MAX_RESPONSE_BYTES, textChars * 6500));
+}
 const TTS_TIMEOUT_MS = 60000;
 /** Audit A20 M76: overall failover deadline across the whole models ×
  * keys loop — without it, several stalled 60 s attempts stack up to
@@ -98,11 +114,16 @@ export interface TtsResult {
 export class TtsUpstreamError extends Error {
   readonly status: number;
   readonly retryAfter: number | null;
-  constructor(status: number, message: string, retryAfter: number | null = null) {
+  /** RAM S12: deterministic failure (oversize response body) — the
+   * failover loop stops instead of re-asking every key/model for
+   * the same oversize answer, and the key is not parked for it. */
+  readonly nonRetryable: boolean;
+  constructor(status: number, message: string, retryAfter: number | null = null, nonRetryable = false) {
     super(message);
     this.name = 'TtsUpstreamError';
     this.status = status;
     this.retryAfter = retryAfter;
+    this.nonRetryable = nonRetryable;
   }
 }
 
@@ -232,7 +253,32 @@ async function generateTtsAudio(
       err instanceof Error ? err.message : 'Gemini TTS request failed.',
     );
   }
-  const body: unknown = await res.json().catch(() => null);
+  // RAM S12: capped streaming read instead of res.json() — the old
+  // read buffered the whole body (text + parsed base64 copies) with
+  // no ceiling at all on the 512 MB instance.
+  let body: unknown = null;
+  let truncated = false;
+  try {
+    const capped = await readCappedBodyText(res, ttsResponseCapBytes(text.length));
+    truncated = capped.truncated;
+    if (!truncated && capped.text) {
+      try {
+        body = JSON.parse(capped.text) as unknown;
+      } catch {
+        body = null;
+      }
+    }
+  } catch {
+    body = null;
+  }
+  if (truncated && res.ok) {
+    throw new TtsUpstreamError(
+      502,
+      'Gemini TTS returned an oversize audio response (over the size cap for this text) — not retrying other keys.',
+      null,
+      true,
+    );
+  }
   if (!res.ok) {
     throw new TtsUpstreamError(
       res.status,
@@ -423,6 +469,10 @@ export async function speakText(text: string, opts: SpeakOptions = {}): Promise<
           break outer;
         }
         lastError = err;
+        // RAM S12: deterministic failure (oversize body) — stop the
+        // whole loop; no key/model will answer smaller, and the key
+        // is not at fault, so nothing is recorded against it.
+        if (err.nonRetryable) break outer;
         // C4: HTTP 404 is a model-level failure (retired model) — no key
         // will succeed on this model, so skip the remaining keys on it
         // and move to the next model instead of burning the whole pool.

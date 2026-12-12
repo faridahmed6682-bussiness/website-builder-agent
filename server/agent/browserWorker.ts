@@ -113,6 +113,43 @@ const MAX_WORKER_ERROR_BODY_CHARS = 512;
 const MAX_WORKER_JSON_BODY_CHARS = 16_000_000;
 const MAX_WORKER_PDF_JSON_BODY_CHARS = 75_000_000;
 
+/** RAM S12 (R10 §3.1): per-endpoint body caps for the two worker JSON
+ * responses whose consumers only ever use a small slice. A screenshot
+ * is discarded by every caller above 150 KB of JPEG (visual QA) /
+ * 120 KB (browse_vision), and a snapshot is truncated to 8,000 chars
+ * before the model sees it — yet both used to be read under the 16M-
+ * char default, so one oversize body peaked at ~48 MB (chunks + join
+ * + JSON.parse copy) in order to be thrown away. The caps below are
+ * enforced WHILE streaming (readCappedBodyText cancels the reader),
+ * and the 413 they raise is a 4xx, so the primary→secondary failover
+ * never retries it on the other worker. Callers map the 413 to their
+ * existing "too large, skip" outcome (isWorkerBodyTooLargeError). */
+export const MAX_SCREENSHOT_JPEG_BYTES = 150 * 1024;
+export const MAX_LIVE_SNAPSHOT_BODY_CHARS = 256_000;
+
+/** JSON body chars that admit `jpegBytes` of base64 plus the wrapper
+ * ({jpegBase64,width,height}) with slack, so a shot exactly at the
+ * caller's byte cap still fits and is judged by the caller's own
+ * check, while anything materially larger is cut off mid-stream. */
+export function screenshotBodyCapChars(jpegBytes: number): number {
+  return Math.ceil(jpegBytes / 3) * 4 + 8192;
+}
+
+/** True for a worker body that crossed its per-endpoint cap (our
+ * streaming 413) or a worker-answered 413 — either way the payload is
+ * deterministically too large, so callers skip instead of retrying. */
+export function isWorkerBodyTooLargeError(err: unknown): boolean {
+  return errorStatus(err) === 413;
+}
+
+/** Cap label for the 413 message: MB at/above 1M chars (the pinned
+ * 'exceeds the 50 MB cap' shape), KB below it (screenshot/snapshot). */
+function bodyCapLabel(maxChars: number): string {
+  return maxChars >= 1024 * 1024
+    ? `${String(Math.round(maxChars / 1024 / 1024))} MB`
+    : `${String(Math.round(maxChars / 1024))} KB`;
+}
+
 async function readCappedErrorText(res: Response, maxChars = MAX_WORKER_ERROR_BODY_CHARS): Promise<string> {
   try {
     if (!res.body || typeof res.body.getReader !== 'function') {
@@ -147,7 +184,7 @@ async function readCappedBodyText(res: Response, maxChars = MAX_WORKER_JSON_BODY
   if (!res.body || typeof res.body.getReader !== 'function') {
     const text = await res.text();
     if (text.length > maxChars) {
-      throw httpError(`Browser worker response exceeds the ${String(Math.round(maxChars / 1024 / 1024))} MB cap`, 413);
+      throw httpError(`Browser worker response exceeds the ${bodyCapLabel(maxChars)} cap`, 413);
     }
     return text;
   }
@@ -165,7 +202,7 @@ async function readCappedBodyText(res: Response, maxChars = MAX_WORKER_JSON_BODY
     total += chunk.length;
     if (total > maxChars) {
       try { await reader.cancel(); } catch { /* already closed */ }
-      throw httpError(`Browser worker response exceeds the ${String(Math.round(maxChars / 1024 / 1024))} MB cap`, 413);
+      throw httpError(`Browser worker response exceeds the ${bodyCapLabel(maxChars)} cap`, 413);
     }
   }
   const tail = decoder.decode();
@@ -174,7 +211,7 @@ async function readCappedBodyText(res: Response, maxChars = MAX_WORKER_JSON_BODY
     total += tail.length;
   }
   if (total > maxChars) {
-    throw httpError(`Browser worker response exceeds the ${String(Math.round(maxChars / 1024 / 1024))} MB cap`, 413);
+    throw httpError(`Browser worker response exceeds the ${bodyCapLabel(maxChars)} cap`, 413);
   }
   return chunks.join('');
 }
@@ -850,7 +887,7 @@ export async function runBrowseJob(input: BrowseJobInput, opts?: { preferSeconda
  * R2 M-3: through the primary→secondary failover — visual QA and
  * browse_vision used to die with a primary outage while the spare sat
  * idle (same single-shot retry discipline as runBrowseTask). */
-export async function getScreenshot(url: string, selector?: string, viewport?: { width: number; height: number }, pairingId?: string | null): Promise<{ jpegBase64: string; width?: number; height?: number }> {
+export async function getScreenshot(url: string, selector?: string, viewport?: { width: number; height: number }, pairingId?: string | null, opts: { maxJpegBytes?: number } = {}): Promise<{ jpegBase64: string; width?: number; height?: number }> {
   // R2-P2-S08-H1/M1: scheme + SSRF gate (see assertBrowserNavigationUrl).
   await assertBrowserNavigationUrl(url);
   const cfg = getWorkerConfig();
@@ -861,6 +898,11 @@ export async function getScreenshot(url: string, selector?: string, viewport?: {
     ({ body } = await workerFetchWithFallback(cfg, '/api/screenshot', {
       method: 'POST',
       body: JSON.stringify({ url, ...(selector ? { selector } : {}), ...(viewport ? { viewport } : {}), ...(cookies ? { cookies } : {}) }),
+      // RAM S12: cap the body at the caller's usable size (default
+      // the largest consumer's 150 KB) instead of the 16M-char
+      // default — an oversize shot is cut off mid-stream with a 413
+      // the caller maps to its existing too-large skip, no retry.
+      maxBodyChars: screenshotBodyCapChars(opts.maxJpegBytes ?? MAX_SCREENSHOT_JPEG_BYTES),
     }, 60000));
   } catch (err: unknown) {
     // Pool full (4 live tabs open): the screenshot needs a free context —
@@ -2240,7 +2282,11 @@ export async function getLiveSnapshot(sessionId: string): Promise<LiveSnapshot> 
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   if (!sessionId) throw new Error('getLiveSnapshot needs a session id.');
-  const body = await liveSessionJsonFetch(cfg, sessionId, `/api/live/${encodeURIComponent(sessionId)}/snapshot`, {}, 15000, true);
+  // RAM S12: per-endpoint cap — the aria tree is truncated to
+  // MAX_LIVE_SNAPSHOT_CHARS for the model, so a multi-MB snapshot
+  // body is cut off mid-stream (413) instead of allocating ~3x its
+  // size; every caller already degrades on a snapshot failure.
+  const body = await liveSessionJsonFetch(cfg, sessionId, `/api/live/${encodeURIComponent(sessionId)}/snapshot`, { maxBodyChars: MAX_LIVE_SNAPSHOT_BODY_CHARS }, 15000, true);
   const snap = isRecord(body) ? strField(body, 'ariaSnapshot') : '';
   if (!snap) throw new Error('Browser worker returned no live snapshot (the worker may not support /snapshot yet).');
   return {
@@ -2515,12 +2561,28 @@ export async function listLiveDownloads(sessionId: string, signal?: AbortSignal)
 /** GET /api/live/:id/downloads/:id — one file's bytes (binary). The
  * list is the source of the file name/mime (the bytes route returns
  * only a body) — it is fetched first so the download keeps its name. */
-export async function getLiveDownload(sessionId: string, downloadId: string, signal?: AbortSignal): Promise<{ bytes: Buffer; fileName: string; mimeType: string }> {
+export async function getLiveDownload(
+  sessionId: string,
+  downloadId: string,
+  signal?: AbortSignal,
+  consume?: (file: { bytes: Buffer; fileName: string; mimeType: string }) => Promise<void>,
+): Promise<{ bytes: Buffer; fileName: string; mimeType: string }> {
   // R2-P2-S08-M4: one large transfer at a time (see
   // withLargeLiveTransferSlot) — concurrent 50 MB downloads/PDFs
   // OOM'd the 512 MB instance. R2-P3-S08-L4: the route's disconnect
   // signal drops a queued download and aborts a running one.
-  return withLargeLiveTransferSlot((sig) => getLiveDownloadInner(sessionId, downloadId, sig), { signal });
+  // RAM S12 (R10 §4.2): the slot used to cover only the fetch, so
+  // the route's res.send retained up to 50 MB per slow client AFTER
+  // the slot was released — N slow clients pinned N x 50 MB while
+  // the next transfer started. `consume` (the route's send, awaited
+  // to finish/close) runs INSIDE the slot, bounding retained bytes
+  // to one transfer; a second download queues behind a stalled
+  // first (the existing bounded queue) instead of piling up beside it.
+  return withLargeLiveTransferSlot(async (sig) => {
+    const file = await getLiveDownloadInner(sessionId, downloadId, sig);
+    if (consume) await consume(file);
+    return file;
+  }, { signal });
 }
 
 async function getLiveDownloadInner(sessionId: string, downloadId: string, signal?: AbortSignal): Promise<{ bytes: Buffer; fileName: string; mimeType: string }> {
@@ -4002,11 +4064,21 @@ export interface LivePagePdf { bytes: Buffer; size: number; url?: string; }
 /** Print the live page to PDF (worker 'pdf' action — Chromium
  * page.pdf, A4, backgrounds on). Returns the raw PDF bytes; the
  * route turns them into a download, the panel into a print view. */
-export async function livePagePdf(sessionId: string, signal?: AbortSignal): Promise<LivePagePdf> {
+export async function livePagePdf(
+  sessionId: string,
+  signal?: AbortSignal,
+  consume?: (pdf: LivePagePdf) => Promise<void>,
+): Promise<LivePagePdf> {
   // R2-P2-S08-M4: one large transfer at a time (see
   // withLargeLiveTransferSlot). R2-P3-S08-L4: disconnect signal as in
-  // getLiveDownload.
-  return withLargeLiveTransferSlot((sig) => livePagePdfInner(sessionId, sig), { signal });
+  // getLiveDownload. RAM S12: `consume` (the route's res.send,
+  // awaited to finish/close) runs inside the slot for the same
+  // retained-bytes bound as getLiveDownload.
+  return withLargeLiveTransferSlot(async (sig) => {
+    const pdf = await livePagePdfInner(sessionId, sig);
+    if (consume) await consume(pdf);
+    return pdf;
+  }, { signal });
 }
 
 async function livePagePdfInner(sessionId: string, signal?: AbortSignal): Promise<LivePagePdf> {
