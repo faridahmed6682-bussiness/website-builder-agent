@@ -473,6 +473,17 @@ function errNum(err: unknown, key: string): number | undefined {
   return typeof v === 'number' ? v : undefined;
 }
 
+/** RAM S12-F1 (P20): hard deadline on a slot-held send, matching the
+ * 120 s large-transfer queue wait (MAX_LARGE_TRANSFER_QUEUE_WAIT_MS
+ * in browserWorker.ts). `httpServer.requestTimeout = 0` (deliberate,
+ * for SSE turns) means nothing else ever times a send out, so without
+ * this a client that stays connected but stops reading (dead mobile
+ * radio, half-open TCP, slowloris) would hold the sole transfer slot
+ * forever and PDF/download would 429 for everyone until its socket
+ * died. On expiry the response is destroyed — that fires 'close',
+ * which resolves the waiter and releases the slot. */
+export const SEND_BYTES_DEADLINE_MS = 120_000;
+
 /** RAM S12 (R10 §4.2): send `bytes` and resolve only when the
  * response has finished or the client has gone away. The download /
  * PDF routes run this inside the large-transfer slot (the `consume`
@@ -480,23 +491,58 @@ function errNum(err: unknown, key: string): number | undefined {
  * for the whole send — a slow client can no longer pin its copy
  * while the next transfer starts beside it. A response that is
  * already gone resolves immediately (its 'close' already fired, so
- * waiting for it would hold the slot forever). */
-function sendBytesAndWaitForDone(res: Response, bytes: Buffer): Promise<void> {
+ * waiting for it would hold the slot forever). A send still running
+ * at `deadlineMs` is destroyed (S12-F1) so a stalled client releases
+ * the slot instead of blocking every later transfer. Exported for
+ * tests; production callers use the default deadline. */
+export function sendBytesAndWaitForDone(
+  res: Response,
+  bytes: Buffer,
+  deadlineMs: number = SEND_BYTES_DEADLINE_MS,
+): Promise<void> {
   if (res.destroyed || res.writableEnded) return Promise.resolve();
+  const effectiveDeadlineMs = Number.isFinite(deadlineMs) && deadlineMs > 0
+    ? deadlineMs
+    : SEND_BYTES_DEADLINE_MS;
   return new Promise<void>((resolve, reject) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const done = (): void => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
       res.removeListener('finish', done);
       res.removeListener('close', done);
       resolve();
     };
+    // No unref: the caller is actively awaiting this send inside the
+    // slot — an unref'd timer could let the wait go unsettled if it
+    // were the only pending handle (same reasoning as the queue wait).
+    timer = setTimeout(() => {
+      console.warn(
+        `[live-transfer] send of ${String(bytes.length)} bytes did not finish within `
+        + `${String(effectiveDeadlineMs)}ms — destroying the stalled response so the `
+        + 'large-transfer slot releases.',
+      );
+      try {
+        res.destroy();
+      } catch { /* already gone — done() below still releases the slot */ }
+      // destroy() fires 'close' (which resolves via done), but resolve
+      // directly too so the slot releases even if 'close' never fires.
+      done();
+    }, effectiveDeadlineMs);
     res.once('finish', done);
     res.once('close', done);
     try {
       res.send(bytes);
     } catch (err: unknown) {
-      res.removeListener('finish', done);
-      res.removeListener('close', done);
-      reject(err instanceof Error ? err : new Error(String(err)));
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        res.removeListener('finish', done);
+        res.removeListener('close', done);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
     }
   });
 }

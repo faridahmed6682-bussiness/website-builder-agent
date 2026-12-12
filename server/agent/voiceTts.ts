@@ -57,15 +57,18 @@ export const MAX_TTS_CHARS = 5000;
  * The 5000-char chunk pin stays (quota contract — do not shrink);
  * this bounds the ANSWER: 24 kHz PCM16 is 64,000 base64 chars per
  * second of speech, so the per-char allowance below admits roughly
- * a tenth of a second of speech per input character (far slower
- * than any real reading) with a 1 MB floor for short replies and a
- * 32 MB hard ceiling at the full 5000-char chunk. A body past the
+ * a fifth of a second of speech per input character (5 chars/s —
+ * S12-F2 doubled the original 6,500/char so digit/number expansion,
+ * heavy punctuation pauses, or a very slow expressive read cannot
+ * false-positive a legitimate mid-length reply into a non-retryable
+ * failure) with a 1 MB floor for short replies and a 32 MB hard
+ * ceiling (unchanged; it binds from ~2,600 chars up). A body past the
  * cap is cut off mid-stream and fails honestly as non-retryable —
  * every key/model would return the same oversize audio, so the
  * failover loop must not burn the pool re-asking. */
 export const TTS_MAX_RESPONSE_BYTES = 32 * 1024 * 1024;
 export function ttsResponseCapBytes(textChars: number): number {
-  return Math.max(1024 * 1024, Math.min(TTS_MAX_RESPONSE_BYTES, textChars * 6500));
+  return Math.max(1024 * 1024, Math.min(TTS_MAX_RESPONSE_BYTES, textChars * 13_000));
 }
 const TTS_TIMEOUT_MS = 60000;
 /** Audit A20 M76: overall failover deadline across the whole models ×

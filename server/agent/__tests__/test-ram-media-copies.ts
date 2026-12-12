@@ -6,7 +6,9 @@
 // Pins, with a stubbed worker fetch (no live worker/model):
 //   (1) the large-transfer slot is held through the route's send
 //       (getLiveDownload/livePagePdf `consume`), so a slow client
-//       cannot pin its up-to-50 MB copy beside the next transfer;
+//       cannot pin its up-to-50 MB copy beside the next transfer —
+//       but the send has a deadline (S12-F1): a stalled client is
+//       destroyed at the cap so it cannot hold the sole slot forever;
 //   (2) per-endpoint screenshot/snapshot body caps in the worker
 //       client — oversize is a 413 cut off mid-stream, never retried
 //       on the secondary worker (no retry storm), and the callers map
@@ -20,6 +22,7 @@
 //       is unchanged. The 50 MB PDF/download caps stay pinned too.
 
 import assert from 'node:assert';
+import { EventEmitter } from 'node:events';
 import { mkdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -262,6 +265,58 @@ await check('routes send inside the slot, awaited to finish/close (source pins)'
     'an already-gone response must not hold the slot waiting for a close that already fired');
 });
 
+await check('send deadline (S12-F1): a stalled client is destroyed and releases the slot', async () => {
+  const server = await import('../../../server.ts');
+  assert.strictEqual(server.SEND_BYTES_DEADLINE_MS, 120_000,
+    'send deadline matches the 120 s large-transfer queue wait');
+  type FakeRes = EventEmitter & {
+    destroyed: boolean;
+    writableEnded: boolean;
+    send: (bytes: Buffer) => FakeRes;
+    destroy: () => FakeRes;
+  };
+  const makeFakeRes = (behaviour: 'stall' | 'finish'): { res: FakeRes; destroyCalls: () => number } => {
+    const res = new EventEmitter() as FakeRes;
+    res.destroyed = false;
+    res.writableEnded = false;
+    let destroys = 0;
+    res.send = () => {
+      if (behaviour === 'finish') queueMicrotask(() => { res.writableEnded = true; res.emit('finish'); });
+      return res; // 'stall': never finishes, never closes on its own
+    };
+    res.destroy = () => {
+      destroys += 1;
+      res.destroyed = true;
+      res.emit('close');
+      return res;
+    };
+    return { res, destroyCalls: () => destroys };
+  };
+  const asResponse = (res: FakeRes): Parameters<typeof server.sendBytesAndWaitForDone>[0] =>
+    res as unknown as Parameters<typeof server.sendBytesAndWaitForDone>[0];
+
+  // Stalled send inside the slot: the queued transfer waits, then the
+  // deadline destroys the response and the slot frees for it.
+  const stalled = makeFakeRes('stall');
+  const first = withLargeLiveTransferSlot(async () => {
+    await server.sendBytesAndWaitForDone(asResponse(stalled.res), Buffer.from('hello-bytes'), 40);
+    return 'first';
+  });
+  let secondRan = false;
+  const second = withLargeLiveTransferSlot(async () => { secondRan = true; return 'second'; });
+  await sleep(15);
+  assert.strictEqual(secondRan, false, 'queued transfer still waits behind the stalled send');
+  assert.strictEqual(await first, 'first', 'the deadline resolves the stalled send instead of hanging');
+  assert.strictEqual(stalled.destroyCalls(), 1, 'the stalled response is destroyed at the deadline');
+  assert.strictEqual(await second, 'second', 'the queued transfer runs once the deadline frees the slot');
+  assert.strictEqual(secondRan, true);
+
+  // A send that finishes in time is never destroyed.
+  const healthy = makeFakeRes('finish');
+  await server.sendBytesAndWaitForDone(asResponse(healthy.res), Buffer.from('ok'), 5_000);
+  assert.strictEqual(healthy.destroyCalls(), 0, 'a finished send must not be destroyed');
+});
+
 // ---------------------------------------------------------------------------
 // (3) Data-URL image stripped from the send copy
 // ---------------------------------------------------------------------------
@@ -339,7 +394,12 @@ function ttsAudioResponse(audioB64: string): Response {
 await check('tts: 5000-char chunk pin unchanged; response cap is bounded and text-derived', () => {
   assert.strictEqual(MAX_TTS_CHARS, 5000, 'quota-pinned chunk size must not shrink');
   assert.strictEqual(ttsResponseCapBytes(5), 1024 * 1024, 'short replies keep a 1 MB floor');
-  assert.ok(ttsResponseCapBytes(5000) <= TTS_MAX_RESPONSE_BYTES, 'full chunk is hard-ceilinged');
+  // S12-F2: 13,000 body chars per input char (2x headroom over the
+  // original 6,500) so slow/expanded speech fits mid-length replies…
+  assert.strictEqual(ttsResponseCapBytes(1000), 13_000_000, 'per-char allowance is 13,000 (5 chars/s of speech)');
+  // …while the 32 MB hard ceiling is unchanged and still binds.
+  assert.strictEqual(TTS_MAX_RESPONSE_BYTES, 32 * 1024 * 1024, 'hard ceiling unchanged');
+  assert.strictEqual(ttsResponseCapBytes(5000), TTS_MAX_RESPONSE_BYTES, 'full chunk is hard-ceilinged');
   assert.ok(ttsResponseCapBytes(5000) > 19 * 1024 * 1024, 'a legitimate max-size reply still fits');
   const src = readSrc('server/agent/voiceTts.ts');
   assert.ok(!src.includes('await res.json()'), 'no unbounded res.json() read remains');
