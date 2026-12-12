@@ -96,6 +96,8 @@ import {
   hydrateServerTurnMessages,
   imageAttachSizeError,
   isTurnRunningForCloudSync,
+  JOB_POLL_RESUME_THROTTLE_MS,
+  jobPollNextDelayMs,
   jobsArrayFromResponse,
   mergeDeferredCloudPull,
   scaledImageDimensions,
@@ -410,14 +412,28 @@ export default function App() {
   // agent's queue_job tool). The chat turn's isLoading is FALSE while a job
   // runs, so without this the Send button shows ↑ with no way to stop the
   // work still running on the server (live bug 2026-11-29: the Reviewer
-  // step kept spinning while the button showed Send). Polled like the
-  // Dashboard's Jobs tab (5 s); filtered to this session only, so another
+  // step kept spinning while the button showed Send). Polled at 5 s
+  // only while a job is queued/working (RAM B1 gate — see
+  // jobPollNextDelayMs); filtered to this session only, so another
   // session's job never blocks this chat.
   const [runningJob, setRunningJob] = useState<{ id: string; sessionId: string; status: string } | null>(null);
   const runningJobRef = useRef<{ id: string; sessionId: string; status: string } | null>(null);
   // R2-P2-S24-L4: refresh sequence — a slow poll for session A must
   // never land after switching to B and block/stop-target B.
   const runningJobSeqRef = useRef(0);
+  // RAM B1 poll gate state: the pending poll timer (null = polling
+  // stopped/paused, resume is event-driven), when the last probe
+  // started (interaction-resume throttle + in-flight dedupe), when
+  // the user last interacted or a probe last succeeded (idle-timeout
+  // bound on unknown/failing retries), and the latest
+  // refreshRunningJob for timer callbacks.
+  const jobPollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const jobPollLastProbeAtRef = useRef(0);
+  const jobPollInFlightRef = useRef(false);
+  const jobPollLastActivityOrSuccessRef = useRef(0);
+  const refreshRunningJobRef = useRef<
+    ((source?: 'poll' | 'event') => Promise<{ id: string; sessionId: string; status: string } | null>) | null
+  >(null);
   // R2-P3-S24-L1: the session whose background-job state is not yet
   // known (switch/load until the first /api/jobs poll for it settles
   // with a valid body). Sends/template/live-call/restore block while
@@ -1181,55 +1197,113 @@ export default function App() {
   // before the loop sees it). Extracted (not inline in the effect) so
   // handleSend's finally can refresh it immediately when a turn ends —
   // otherwise a job queued by the turn stays invisible for up to 5 s.
-  const refreshRunningJob = useCallback(async () => {
+  // `source` distinguishes the poll timer's own probes ('poll') from
+  // event-driven refreshes (session select, turn end, interaction /
+  // visibility / online resume): only the latter count as activity
+  // for the gate's idle timeout, or a failing retry loop would keep
+  // re-arming its own deadline and never stop.
+  const refreshRunningJob = useCallback(async (source: 'poll' | 'event' = 'event') => {
     const sid = currentSessionId;
     // R2-P2-S24-L4: stamp the refresh — concurrent polls resolve in
     // network order, so a slow fetch for session A landing after a
     // switch to B used to block B and make B's Stop cancel A's job.
     const seq = ++runningJobSeqRef.current;
     if (!sid) {
+      if (jobPollTimerRef.current) clearTimeout(jobPollTimerRef.current);
+      jobPollTimerRef.current = null;
       setRunningJob(null);
       runningJobRef.current = null;
       setJobStateUnknown(null);
       return null;
     }
+    if (source === 'event') jobPollLastActivityOrSuccessRef.current = Date.now();
+    jobPollLastProbeAtRef.current = Date.now();
+    jobPollInFlightRef.current = true;
+    let probeOk = false;
+    // Last known job for THIS session only — a previous session's
+    // stale job must not count as running for the gate.
+    let next = runningJobRef.current?.sessionId === sid ? runningJobRef.current : null;
     try {
       const r = await fetch('/api/jobs');
       // A non-OK body is not "no job": keep the last known state,
       // like the network-error branch, instead of unblocking sends
-      // while a job still runs.
-      if (!r.ok) return runningJobRef.current;
-      const d: unknown = await r.json();
-      if (seq !== runningJobSeqRef.current || currentSessionIdRef.current !== sid) {
-        return runningJobRef.current;
+      // while a job still runs. (probeOk stays false, so the gate
+      // below retries within its idle timeout.)
+      if (!r.ok) {
+        // Fall through to the gate with probeOk=false.
+      } else {
+        const d: unknown = await r.json();
+        if (seq !== runningJobSeqRef.current || currentSessionIdRef.current !== sid) {
+          return runningJobRef.current;
+        }
+        // R2-P3-S24-L1: a 200 whose body lacks a jobs array is a
+        // failed read, not "no job" — keep last known state (and the
+        // unknown flag) instead of unblocking work.
+        const jobs = jobsArrayFromResponse(d);
+        if (jobs !== null) {
+          probeOk = true;
+          jobPollLastActivityOrSuccessRef.current = Date.now();
+          const job = asJobSummaries(jobs).find(
+            (j) =>
+              j.sessionId === sid &&
+              (j.status === 'queued' || j.status === 'working')
+          );
+          next = job && job.sessionId ? { id: job.id, sessionId: job.sessionId, status: job.status } : null;
+          if (jobStateUnknownRef.current === sid) setJobStateUnknown(null);
+          setRunningJob(next);
+          // Sync the ref immediately (not via the effect): callers that await
+          // this refresh and then stop the work need the fresh value now.
+          runningJobRef.current = next;
+        }
       }
-      // R2-P3-S24-L1: a 200 whose body lacks a jobs array is a
-      // failed read, not "no job" — keep last known state (and the
-      // unknown flag) instead of unblocking work.
-      const jobs = jobsArrayFromResponse(d);
-      if (jobs === null) return runningJobRef.current;
-      const job = asJobSummaries(jobs).find(
-        (j) =>
-          j.sessionId === sid &&
-          (j.status === 'queued' || j.status === 'working')
-      );
-      const next = job && job.sessionId ? { id: job.id, sessionId: job.sessionId, status: job.status } : null;
-      if (jobStateUnknownRef.current === sid) setJobStateUnknown(null);
-      setRunningJob(next);
-      // Sync the ref immediately (not via the effect): callers that await
-      // this refresh and then stop the work need the fresh value now.
-      runningJobRef.current = next;
-      return next;
     } catch {
-      // Network blip: keep the last known state; the next poll retries.
+      // Network blip: keep the last known state; the gate below
+      // decides whether the next poll retries.
+    } finally {
+      jobPollInFlightRef.current = false;
+    }
+    // A stale probe (session switched mid-flight) must not schedule
+    // or cancel the new session's poll.
+    if (seq !== runningJobSeqRef.current || currentSessionIdRef.current !== sid) {
       return runningJobRef.current;
     }
+    // RAM B1 gate: every probe result re-decides whether polling
+    // continues — 5 s while a job is queued/working (or state is
+    // unknown / probes failing, within the idle timeout), stopped
+    // when idle or hidden. Event-driven refreshes (turn end finding
+    // a just-queued job) therefore start the poll, and the probe
+    // that reports the job done/failed stops it.
+    if (jobPollTimerRef.current) clearTimeout(jobPollTimerRef.current);
+    jobPollTimerRef.current = null;
+    const delay = jobPollNextDelayMs({
+      hasRunningJob: next !== null,
+      stateUnknown: jobStateUnknownRef.current === sid,
+      probeOk,
+      documentHidden: document.hidden,
+      msSinceActivityOrSuccess: Date.now() - jobPollLastActivityOrSuccessRef.current,
+    });
+    if (delay !== null) {
+      jobPollTimerRef.current = setTimeout(() => {
+        jobPollTimerRef.current = null;
+        void refreshRunningJobRef.current?.('poll');
+      }, delay);
+    }
+    return next;
   }, [currentSessionId]);
+  refreshRunningJobRef.current = refreshRunningJob;
 
-  // Poll the background-job list for a job running under the current
-  // session (5 s, like the Dashboard's Jobs tab).
+  // Background-job poll for the current session, gated (RAM B1):
+  // one discovery probe on select/refresh, then 5 s polling only
+  // while a job is queued/working; paused while the tab is hidden;
+  // stopped when idle, with a resume probe on interaction /
+  // visibility return / back-online so a job started elsewhere (or
+  // finished while away) is picked up on return. An open idle tab
+  // therefore sends no recurring traffic and the API can spin down
+  // (750 h protection, P16-hours.md).
   useEffect(() => {
     if (!currentSessionId) {
+      if (jobPollTimerRef.current) clearTimeout(jobPollTimerRef.current);
+      jobPollTimerRef.current = null;
       setRunningJob(null);
       runningJobRef.current = null;
       setJobStateUnknown(null);
@@ -1241,11 +1315,55 @@ export default function App() {
       && jobStateUnknownRef.current !== currentSessionId) {
       setJobStateUnknown(currentSessionId);
     }
-    void refreshRunningJob();
-    const t = setInterval(() => { void refreshRunningJob(); }, 5000);
+    jobPollLastActivityOrSuccessRef.current = Date.now();
+    // force=true: discovery / leave-return probes run at once.
+    // force=false (interaction): only when polling is stopped, no
+    // probe is in flight, and the resume throttle has elapsed — so
+    // typing in an idle tab cannot turn back into a poll.
+    const probe = (force: boolean): void => {
+      if (document.hidden) return;
+      if (!force) {
+        if (jobPollTimerRef.current) return;
+        if (Date.now() - jobPollLastProbeAtRef.current < JOB_POLL_RESUME_THROTTLE_MS) return;
+        if (jobPollInFlightRef.current) return;
+      }
+      void refreshRunningJob();
+    };
+    probe(true);
+    const onVisibilityChange = (): void => {
+      if (document.hidden) {
+        // Pause: cancel the pending poll. An in-flight probe's
+        // result will not reschedule while hidden (gate), and the
+        // visibility-return probe below re-syncs on return.
+        if (jobPollTimerRef.current) clearTimeout(jobPollTimerRef.current);
+        jobPollTimerRef.current = null;
+        return;
+      }
+      jobPollLastActivityOrSuccessRef.current = Date.now();
+      probe(true);
+    };
+    const onInteraction = (): void => {
+      jobPollLastActivityOrSuccessRef.current = Date.now();
+      probe(false);
+    };
+    const onOnline = (): void => {
+      jobPollLastActivityOrSuccessRef.current = Date.now();
+      probe(true);
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('pointerdown', onInteraction);
+    window.addEventListener('keydown', onInteraction);
+    window.addEventListener('focus', onInteraction);
+    window.addEventListener('online', onOnline);
     const sid = currentSessionId;
     return () => {
-      clearInterval(t);
+      if (jobPollTimerRef.current) clearTimeout(jobPollTimerRef.current);
+      jobPollTimerRef.current = null;
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('pointerdown', onInteraction);
+      window.removeEventListener('keydown', onInteraction);
+      window.removeEventListener('focus', onInteraction);
+      window.removeEventListener('online', onOnline);
       // Leaving a fresh session ends its exemption: switching back
       // re-checks job state like any other session.
       freshSessionIdsRef.current.delete(sid);

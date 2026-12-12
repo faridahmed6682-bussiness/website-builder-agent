@@ -382,6 +382,58 @@ export function jobsArrayFromResponse(data: unknown): unknown[] | null {
   return Array.isArray(jobs) ? jobs : null;
 }
 
+/** RAM B1 (750 h protection, P16-hours.md): the /api/jobs poll gate.
+ * Render free services spin down after 15 min without inbound
+ * traffic, so ANY recurring poll keeps the API awake (and burning
+ * the shared 750 instance-hours) for as long as a tab stays open —
+ * slowing the interval cannot help, the poll must actually stop.
+ * The gate: poll every 5 s only while a job for the session is
+ * queued/working (polling is load-bearing then — it detects
+ * completion and keeps the service awake for the running job);
+ * pause while the tab is hidden; when no job is running the poll
+ * stops entirely and a single resume probe runs on the next
+ * interaction / visibility return / back-online. While the job
+ * state is still unknown or probes keep failing, retrying is what
+ * unblocks sends / detects completion, so retries continue — but
+ * only up to the idle timeout since the last interaction or
+ * successful probe, so a dead server or a forgotten tab cannot
+ * keep the service awake forever; the next interaction or
+ * visibility return resumes probing. */
+export const JOB_POLL_INTERVAL_MS = 5000;
+export const JOB_POLL_IDLE_TIMEOUT_MS = 120000;
+/** Minimum gap between interaction-triggered resume probes, so
+ * typing/clicking in an idle tab probes at most this often instead
+ * of turning back into a poll. Visibility-return and back-online
+ * probes are not throttled (leave/return must re-sync at once). */
+export const JOB_POLL_RESUME_THROTTLE_MS = 30000;
+
+/** Delay before the next /api/jobs probe, or null to stop polling
+ * (resume is event-driven: interaction / visibility / online).
+ * `msSinceActivityOrSuccess` is the time since the last user
+ * interaction or successful probe, whichever is later. */
+export function jobPollNextDelayMs(state: {
+  hasRunningJob: boolean;
+  stateUnknown: boolean;
+  probeOk: boolean;
+  documentHidden: boolean;
+  msSinceActivityOrSuccess: number;
+}): number | null {
+  // Hidden tab: pause. The visibility-return probe resumes and
+  // re-decides, so completion is still detected on return.
+  if (state.documentHidden) return null;
+  // A known queued/working job: keep polling until a probe reports
+  // it done/failed (that probe returns hasRunningJob=false below).
+  if (state.hasRunningJob && state.probeOk) return JOB_POLL_INTERVAL_MS;
+  // No job, state known, probe healthy: idle — stop entirely.
+  if (!state.hasRunningJob && !state.stateUnknown && state.probeOk) return null;
+  // State unknown and/or probes failing: retry, bounded by the
+  // idle timeout so the retry loop itself cannot pin the service
+  // awake. Interaction/visibility/online resume after the stop.
+  return state.msSinceActivityOrSuccess < JOB_POLL_IDLE_TIMEOUT_MS
+    ? JOB_POLL_INTERVAL_MS
+    : null;
+}
+
 /** R2-P3-S24-L3: /api/tools/file-write reports success in the body of
  * a 200 (`{ success: boolean }`); HTTP-ok alone is not a write. */
 export function fileWriteSucceeded(httpOk: boolean, body: unknown): boolean {
