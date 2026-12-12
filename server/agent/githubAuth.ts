@@ -1123,7 +1123,17 @@ const STATES_FILE = path.join(DATA_DIR, 'github-oauth-states.json');
  * when it arrives without a pairing cookie. pairingId null = the flow
  * was started by the legacy owner (no pairing cookie). */
 interface OAuthStateRecord { expiry: number; pairingId: string | null; }
+/** RAM S10 (R05 U10): count cap — states had a 10-min TTL but no
+ * bound on how many could be minted inside the window (and each
+ * mint re-persists the whole map). Past the cap the earliest-expiry
+ * state is evicted; that flow just re-clicks Connect. */
+export const OAUTH_STATES_MAX_ENTRIES = 1000;
 const oauthStates = new Map<string, OAuthStateRecord>();
+
+/** Test-only: how many OAuth states are currently held. */
+export function oauthStateCountForTests(): number {
+  return oauthStates.size;
+}
 let oauthStatesLoadPromise: Promise<void> | null = null;
 
 async function loadOAuthStates(): Promise<void> {
@@ -1135,6 +1145,7 @@ async function loadOAuthStates(): Promise<void> {
         if (parsed && typeof parsed === 'object') {
           const now = Date.now();
           for (const [s, exp] of Object.entries(parsed)) {
+            if (s.length > 128 || oauthStates.size >= OAUTH_STATES_MAX_ENTRIES) continue;
             // New format: { expiry, pairingId }. Old format (pre-R2): a
             // bare expiry number — loads as legacy-bound (pairingId null),
             // so a flow started just before the deploy still completes
@@ -1168,6 +1179,16 @@ function pruneOAuthStates(): void {
   const now = Date.now();
   for (const [s, rec] of oauthStates) {
     if (rec.expiry <= now) oauthStates.delete(s);
+  }
+  // RAM S10: hard count cap — evict earliest-expiry first.
+  while (oauthStates.size > OAUTH_STATES_MAX_ENTRIES) {
+    let victim: string | undefined;
+    let victimExpiry = Infinity;
+    for (const [s, rec] of oauthStates) {
+      if (rec.expiry < victimExpiry) { victim = s; victimExpiry = rec.expiry; }
+    }
+    if (victim === undefined) break;
+    oauthStates.delete(victim);
   }
 }
 
@@ -1210,6 +1231,15 @@ export async function newOAuthState(pairingId?: string | null): Promise<string> 
   }
   await loadOAuthStates();
   pruneOAuthStates();
+  while (oauthStates.size >= OAUTH_STATES_MAX_ENTRIES) {
+    let victim: string | undefined;
+    let victimExpiry = Infinity;
+    for (const [s, rec] of oauthStates) {
+      if (rec.expiry < victimExpiry) { victim = s; victimExpiry = rec.expiry; }
+    }
+    if (victim === undefined) break;
+    oauthStates.delete(victim);
+  }
   const state = crypto.randomBytes(24).toString('hex');
   oauthStates.set(state, { expiry: Date.now() + 10 * 60 * 1000, pairingId: pairingId ?? null });
   await persistOAuthStates();

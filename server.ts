@@ -797,6 +797,11 @@ export async function verifyRouterKey(
 // "no legacy identity" outcome cannot turn into a missed migration
 // later in the same process.
 const legacyAdoptionAttemptedPairings = new Set<string>();
+/** RAM S10 (R05 U5): FIFO cap — the add-only set grew per pairing
+ * presenting a bearer token, for the process lifetime. An evicted
+ * pairing simply re-attempts the (token-verified, idempotent)
+ * adoption on its next chat turn. */
+const LEGACY_ADOPTION_ATTEMPTED_MAX_ENTRIES = 1000;
 
 // Exported for in-process e2e proofs (paperclip-e2e-proof): importing
 // server.ts still boots nothing (Phase 4A guard below), but a proof
@@ -949,6 +954,27 @@ export async function startServer() {
   // proxy', 1) in startServer — Render is a single hop); without it
   // the bucket would be keyed on Render's shared proxy address, i.e.
   // global.
+  // RAM S10 (R05 U11): hard cap for every throttle map below. The
+  // lazy prune only dropped EXPIRED entries past 1,000, so distinct
+  // IPs/pairings inside one window grew a map without limit. Past
+  // the cap the oldest buckets are evicted (their budget resets —
+  // the bounded-RAM trade), never the bucket being checked.
+  const THROTTLE_MAX_ENTRIES = 5000;
+  function capThrottleMap(
+    map: Map<string, { windowStart: number; count: number }>,
+    keep: ReadonlySet<string>,
+  ): void {
+    while (map.size > THROTTLE_MAX_ENTRIES) {
+      let evicted = false;
+      for (const k of map.keys()) {
+        if (keep.has(k)) continue;
+        map.delete(k);
+        evicted = true;
+        break;
+      }
+      if (!evicted) break;
+    }
+  }
   const pairThrottle = new Map<string, { windowStart: number; count: number }>();
   const PAIR_THROTTLE_MAX = 10;
   const PAIR_THROTTLE_WINDOW_MS = 10 * 60 * 1000;
@@ -963,6 +989,7 @@ export async function startServer() {
     const entry = pairThrottle.get(key);
     if (!entry || now - entry.windowStart > PAIR_THROTTLE_WINDOW_MS) {
       pairThrottle.set(key, { windowStart: now, count: 1 });
+      capThrottleMap(pairThrottle, new Set([key]));
       return true;
     }
     entry.count += 1;
@@ -1001,6 +1028,7 @@ export async function startServer() {
       if (!entry || now - entry.windowStart > windowMs) map.set(key, { windowStart: now, count: 1 });
       else entry.count += 1;
     }
+    capThrottleMap(map, new Set(keys));
     return { allowed: true, retryAfterSeconds: 0 };
   }
   // R2P3-S22-L1/L2/L3: buckets for route families defined across the
@@ -1586,6 +1614,11 @@ export async function startServer() {
       // happens only on this first turn per pairing per boot.
       if (bearerToken && pairingId && !legacyAdoptionAttemptedPairings.has(pairingId)) {
         legacyAdoptionAttemptedPairings.add(pairingId);
+        while (legacyAdoptionAttemptedPairings.size > LEGACY_ADOPTION_ATTEMPTED_MAX_ENTRIES) {
+          const oldest = legacyAdoptionAttemptedPairings.values().next().value;
+          if (oldest === undefined) break;
+          legacyAdoptionAttemptedPairings.delete(oldest);
+        }
         try {
           const profile = await verifyFirebaseIdToken(bearerToken);
           const adoption = await adoptLegacyIdentityForPairing(pairingId, profile);

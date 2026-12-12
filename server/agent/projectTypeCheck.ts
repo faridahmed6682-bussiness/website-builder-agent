@@ -1678,7 +1678,33 @@ const projectCheckCache = new Map<string, ProjectCheckCacheEntry>();
  * store: an invalidation mid-check must not let the stale run
  * re-cache its verdict. */
 const projectCheckInFlight = new Map<string, Promise<ProjectCheckResult>>();
+/** RAM S10 (R05 U3): FIFO cap — one entry per dir ever invalidated
+ * used to accumulate for the process lifetime. Eviction only loses
+ * the invalidation guard for a dir not invalidated recently (a check
+ * in flight across 1,000 other invalidations could re-cache; the
+ * fingerprint still gates serving that verdict). */
+export const PROJECT_CHECK_GENERATIONS_MAX_ENTRIES = 1000;
 const projectCheckGenerations = new Map<string, number>();
+
+/** RAM S10 (R05 U13): the retained fingerprint is only ever compared
+ * for equality, so store its sha256 (64 chars) instead of the raw
+ * joined per-file list. */
+function hashRetainedFingerprint(fingerprint: string): string {
+  return createHash('sha256').update(fingerprint).digest('hex');
+}
+
+/** Test-only: generations-map size + one dir's generation. */
+export function projectCheckGenerationsCountForTests(): number {
+  return projectCheckGenerations.size;
+}
+export function projectCheckGenerationForTests(dir: string): number {
+  return projectCheckGenerations.get(path.resolve(dir)) ?? 0;
+}
+
+/** Test-only: the retained fingerprint for a dir (sha256 hex), or null. */
+export function projectCheckCacheFingerprintForTests(dir: string): string | null {
+  return projectCheckCache.get(path.resolve(dir))?.fingerprint ?? null;
+}
 /** R2-P3-S12-L2: clearProjectCheckCache used to wipe the generations
  * map, so a run started at generation 0 repopulated the cleared cache. */
 let projectCheckClearGeneration = 0;
@@ -1710,7 +1736,15 @@ export function clearProjectCheckCache(): void {
 export function invalidateProjectCheckCache(dir: string): void {
   const resolved = path.resolve(dir);
   projectCheckCache.delete(resolved);
-  projectCheckGenerations.set(resolved, (projectCheckGenerations.get(resolved) ?? 0) + 1);
+  const nextGeneration = (projectCheckGenerations.get(resolved) ?? 0) + 1;
+  // Delete first so a re-invalidated dir refreshes its FIFO position.
+  projectCheckGenerations.delete(resolved);
+  projectCheckGenerations.set(resolved, nextGeneration);
+  while (projectCheckGenerations.size > PROJECT_CHECK_GENERATIONS_MAX_ENTRIES) {
+    const oldest = projectCheckGenerations.keys().next().value;
+    if (oldest === undefined) break;
+    projectCheckGenerations.delete(oldest);
+  }
   for (const key of [...projectCheckInFlight.keys()]) {
     if (key.startsWith(`${resolved}\n`)) projectCheckInFlight.delete(key);
   }
@@ -1983,7 +2017,7 @@ function setProjectCheckCache(key: string, entry: ProjectCheckCacheEntry): void 
     const oldest = projectCheckCache.keys().next().value;
     if (oldest !== undefined) projectCheckCache.delete(oldest);
   }
-  projectCheckCache.set(key, entry);
+  projectCheckCache.set(key, { ...entry, fingerprint: hashRetainedFingerprint(entry.fingerprint) });
 }
 
 /**
@@ -2241,7 +2275,7 @@ async function checkProjectImportsAndTypesInner(
   );
   if (fingerprint === null) return timedOutResult(0);
   const cached = projectCheckCache.get(resolvedDir);
-  if (cached && cached.fingerprint === fingerprint) return cloneProjectCheckResult(cached.result);
+  if (cached && cached.fingerprint === hashRetainedFingerprint(fingerprint)) return cloneProjectCheckResult(cached.result);
 
   // R2-P1-S12-M2/L2: a missing/unparseable `extends` base or a
   // malformed referenced config fails the check outright with the

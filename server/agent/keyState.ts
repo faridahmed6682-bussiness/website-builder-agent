@@ -516,7 +516,9 @@ function normalizeEntry(raw: unknown): KeyStateEntry | null {
     status: raw.status === 'cooldown' || raw.status === 'limited' || raw.status === 'disabled' ? raw.status : 'live',
     cooldownUntil: typeof raw.cooldownUntil === 'number' ? raw.cooldownUntil : 0,
     limitKind: raw.limitKind === 'rpm' || raw.limitKind === 'tpm' || raw.limitKind === 'rpd' ? raw.limitKind : null,
-    lastError: typeof raw.lastError === 'string' ? scrubKeyMaterial(raw.lastError) : null,
+    // RAM S10: slice on load too — writers cap at 120, but a
+    // hand-grown file used to load an unbounded lastError whole.
+    lastError: typeof raw.lastError === 'string' ? scrubKeyMaterial(raw.lastError).slice(0, 120) : null,
     lastSuccessAt: typeof raw.lastSuccessAt === 'number' ? raw.lastSuccessAt : 0,
     lastUsedAt: typeof raw.lastUsedAt === 'number' ? raw.lastUsedAt : 0,
     totalRequests: typeof raw.totalRequests === 'number' ? raw.totalRequests : 0,

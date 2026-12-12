@@ -5884,7 +5884,16 @@ interface CompileFailureEntry {
   hash: string;
   seenByVerify: boolean;
 }
+/** RAM S10 (R05 U2): FIFO cap — a project whose last compile failed
+ * used to keep its entry for the process lifetime. Evicting the
+ * oldest only loses repeat-failure detection for a stale project. */
+export const COMPILE_FAILURE_TRACKING_MAX_ENTRIES = 500;
 const compileFailureTracking = new Map<string, CompileFailureEntry>();
+
+/** Test-only: how many entries the compile-failure map holds. */
+export function compileFailureTrackingCountForTests(): number {
+  return compileFailureTracking.size;
+}
 
 export function noteCompileFailure(
   projectDir: string,
@@ -5895,7 +5904,14 @@ export function noteCompileFailure(
   const hash = hashCompileOutput(output);
   const prev = compileFailureTracking.get(key);
   if (!prev || prev.hash !== hash) {
+    // Delete first so a re-noted project refreshes its FIFO position.
+    compileFailureTracking.delete(key);
     compileFailureTracking.set(key, { hash, seenByVerify: Boolean(opts?.fromVerify) });
+    while (compileFailureTracking.size > COMPILE_FAILURE_TRACKING_MAX_ENTRIES) {
+      const oldest = compileFailureTracking.keys().next().value;
+      if (oldest === undefined) break;
+      compileFailureTracking.delete(oldest);
+    }
     return false;
   }
   if (opts?.fromVerify) {
@@ -5921,16 +5937,39 @@ export interface CompileVerdict {
   typeErrors: boolean;
   atMs: number;
 }
+/** RAM S10 (R05 U1): FIFO cap — one entry per session that ever
+ * compiled used to accumulate for the process lifetime (the TTL was
+ * checked on read but the entry was never deleted). */
+export const COMPILE_VERDICTS_MAX_ENTRIES = 500;
 const compileVerdicts = new Map<string, CompileVerdict>();
+
+/** Test-only: how many entries the compile-verdict map holds. */
+export function compileVerdictCountForTests(): number {
+  return compileVerdicts.size;
+}
 
 export function recordCompileVerdict(sessionId: string, verdict: CompileVerdict): void {
   if (!sessionId) return;
+  // Delete first so a re-recorded session refreshes its FIFO position.
+  compileVerdicts.delete(sessionId);
   compileVerdicts.set(sessionId, verdict);
+  while (compileVerdicts.size > COMPILE_VERDICTS_MAX_ENTRIES) {
+    const oldest = compileVerdicts.keys().next().value;
+    if (oldest === undefined) break;
+    compileVerdicts.delete(oldest);
+  }
 }
 
 export function getLastCompileVerdict(sessionId: string): CompileVerdict | null {
   if (!sessionId) return null;
-  return compileVerdicts.get(sessionId) ?? null;
+  const verdict = compileVerdicts.get(sessionId) ?? null;
+  // RAM S10: an expired verdict is deleted on read, not just ignored
+  // (the only production caller already treats expired as absent).
+  if (verdict && Date.now() - verdict.atMs > COMPILE_VERDICT_TTL_MS) {
+    compileVerdicts.delete(sessionId);
+    return null;
+  }
+  return verdict;
 }
 
 export function clearCompileVerdicts(sessionId?: string): void {
@@ -6340,9 +6379,31 @@ interface TscRunCacheEntry {
  * that made them. Audit #2 F6: this is NOT a true LRU — a cache hit
  * never refreshes recency, so the name says FIFO, not LRU. */
 const TSC_RUN_CACHE_MAX_ENTRIES = 32;
+/** RAM S10 (R05 U13): the retained fingerprint is only ever compared
+ * for equality, so store its sha256 (64 chars) instead of the raw
+ * joined per-file list (MBs on a large project, ×32 entries). The
+ * retained tsc output is likewise tail-capped — callers already
+ * slice it for display, and the tail is where failures live. */
+export const TSC_RUN_CACHE_MAX_OUTPUT_CHARS = 64 * 1024;
 const tscRunCache = new Map<string, TscRunCacheEntry>();
 export function clearTscRunCache(): void {
   tscRunCache.clear();
+}
+
+function hashRetainedFingerprint(fingerprint: string): string {
+  return crypto.createHash('sha256').update(fingerprint).digest('hex');
+}
+
+/** Test-only: the retained entry for a dir (hashed fingerprint +
+ * capped output), or null. */
+export function tscRunCacheEntryForTests(dir: string): TscRunCacheEntry | null {
+  const entry = tscRunCache.get(dir) ?? tscRunCache.get(path.resolve(dir));
+  return entry ? { ...entry } : null;
+}
+
+/** Test-only: store through the production setter (hash + caps). */
+export function setTscRunCacheForTests(key: string, entry: TscRunCacheEntry): void {
+  setTscRunCache(key, entry);
 }
 
 /** BVF compile (plan §3 step 3a): drop one session dir's cached tsc
@@ -6359,7 +6420,13 @@ function setTscRunCache(key: string, entry: TscRunCacheEntry): void {
     const oldest = tscRunCache.keys().next().value;
     if (oldest !== undefined) tscRunCache.delete(oldest);
   }
-  tscRunCache.set(key, entry);
+  tscRunCache.set(key, {
+    fingerprint: hashRetainedFingerprint(entry.fingerprint),
+    success: entry.success,
+    output: entry.output.length > TSC_RUN_CACHE_MAX_OUTPUT_CHARS
+      ? entry.output.slice(-TSC_RUN_CACHE_MAX_OUTPUT_CHARS)
+      : entry.output,
+  });
 }
 
 /**
@@ -7121,7 +7188,7 @@ async function runCompileAppletCheckInner(
   // run's verdict when the files are unchanged.
   const tscFingerprint = await tscRunFingerprint(projectDir);
   const cachedTsc = tscRunCache.get(projectDir);
-  if (cachedTsc && cachedTsc.fingerprint === tscFingerprint) {
+  if (cachedTsc && cachedTsc.fingerprint === hashRetainedFingerprint(tscFingerprint)) {
     if (cachedTsc.success) {
       clearCompileFailureTracking(projectDir);
       if (execCtx?.sessionId) recordCompileVerdict(execCtx.sessionId, { ok: true, typeErrors: false, atMs: Date.now() });
@@ -8585,7 +8652,7 @@ export async function executeServerTool(
         // H7: reuse compile_applet's verdict when the files are unchanged.
         const tscFingerprint = await tscRunFingerprint(lintDir);
         const cachedTsc = tscRunCache.get(lintDir);
-        if (cachedTsc && cachedTsc.fingerprint === tscFingerprint) {
+        if (cachedTsc && cachedTsc.fingerprint === hashRetainedFingerprint(tscFingerprint)) {
           return cachedTsc.success
             ? { success: true, message: 'Linting completed successfully (type-check via tsc --noEmit; the project\'s own lint script is never executed)', output: cachedTsc.output }
             : { success: false, message: 'Lint errors detected', output: cachedTsc.output };
