@@ -37,11 +37,26 @@ services:
       # hand instead of from this file, update the dashboard
       # NODE_OPTIONS to match — the dashboard value wins on a
       # Blueprint-detached service.
+      # RAM S03: --max-semi-space-size=8 caps the young generation
+      # (default grows to ~64 MB under churn; semi=8 bounds new_space
+      # to <=16 MB, saving ~13-50 MB RSS for ~13% on an allocation-
+      # saturated micro-benchmark; real turns are network-bound).
+      # Old-space stays 256 (see above; test-r2-memory pins <= 256).
+      # Do NOT add --optimize-for-size here: Node rejects it in
+      # NODE_OPTIONS, and its CPU cost is unmeasured on a real turn.
       - key: NODE_OPTIONS
-        value: --max-old-space-size=256
+        value: --max-old-space-size=256 --max-semi-space-size=8
+      # RAM S03: glibc (Render native Node = Debian) per-thread malloc
+      # arenas retain freed native memory (Buffers/TLS/zlib/stacks);
+      # cap arenas and return freed top-of-heap to the OS sooner.
+      # Low-risk, small saving (0-20 MB after native churn).
+      - key: MALLOC_ARENA_MAX
+        value: "2"
+      - key: MALLOC_TRIM_THRESHOLD_
+        value: "65536"
       - key: DISABLE_HMR
         value: "true"
-      # MERGE (2026-11-27): ONE service — the FreeLLMAPI-compatible router
+      # MERGE (2026-11-27): the FreeLLMAPI-compatible router
       # is EMBEDDED in this service (server/router/, same port, /v1/*).
       # FREE_LLM_API_URL / FREE_LLM_API_KEY are OPTIONAL overrides for an
       # external FreeLLMAPI; leave them unset to use the embedded router.
@@ -151,4 +166,53 @@ services:
       - key: VITE_FIREBASE_APP_ID
         sync: false
       - key: APP_URL
+        sync: false
+      # Two-service split (RAM Wave2): dashboard-set, sync: false so a
+      # Blueprint sync prompts for / preserves these and never resets
+      # them to a repo value. SERVICE_ROLE unset = "all" (today's
+      # single-service behaviour); set "api" only once the worker
+      # below is live. WORKER_URL unset = local-execution fallback.
+      # WORKER_SHARED_SECRET: same value on both services, generated
+      # in the dashboard, never committed.
+      - key: SERVICE_ROLE
+        sync: false
+      - key: WORKER_URL
+        sync: false
+      - key: WORKER_SHARED_SECRET
+        sync: false
+  # Two-service split (RAM Wave2): second free web service from the
+  # SAME repo/build/start, running the same bundle in worker role
+  # (verify + MCP children move here, out of the API service's
+  # 512 MB). Worker env is deliberately minimal: NO Firebase,
+  # key-pool, or GitHub env on the worker. healthCheckPath
+  # /internal/health is only valid once the worker-role code is
+  # deployed; creating this service from the Blueprint before that
+  # code lands will fail its health check. WARNING (Blueprint sync):
+  # syncing this file against an existing dashboard-managed service
+  # overwrites every `value:` env var (and build/start/health-check)
+  # with the values here; `sync: false` vars are prompted for /
+  # preserved. Review the sync diff before applying it.
+  - type: web
+    name: website-builder-worker
+    runtime: node
+    plan: free
+    buildCommand: npm install --include=dev && npm run build
+    startCommand: node dist-server/server.js
+    healthCheckPath: /internal/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: NODE_VERSION
+        value: "22"
+      - key: NODE_OPTIONS
+        value: --max-old-space-size=256 --max-semi-space-size=8
+      - key: MALLOC_ARENA_MAX
+        value: "2"
+      - key: MALLOC_TRIM_THRESHOLD_
+        value: "65536"
+      - key: SERVICE_ROLE
+        value: worker
+      # Same value as on website-builder-agent; dashboard-set only.
+      - key: WORKER_SHARED_SECRET
         sync: false
