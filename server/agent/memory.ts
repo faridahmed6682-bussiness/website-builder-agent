@@ -22,7 +22,7 @@ import path from 'path';
 import crypto from 'node:crypto';
 import { claimSession, filterOwnedSessionIds, getSessionOwner, isOwnerKey, ownerKeyForPairing, ownerMatches, pairingFileStem, sessionOwnersForIds, projectDirStem } from './sessionOwnership.ts';
 import { isArchiveExcludedBasename, isSecretBasename } from './secretDenyList.ts';
-import { StreamingZipWriter, ZIP_ENTRY_MAX_BYTES, ZIP_MAX_ENTRIES } from './streamZip.ts';
+import { SkippedList, StreamingZipWriter, ZIP_ENTRY_MAX_BYTES, ZIP_MAX_ENTRIES } from './streamZip.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 export const MEMORY_FILE = path.join(DATA_DIR, 'memory.md');
@@ -1139,6 +1139,18 @@ export async function cloneProject(sourceId: string, ownerKey?: string): Promise
 // ---------------------------------------------------------------------------
 // Backup / export (zip: memory.md + chats + projects + key material)
 // ---------------------------------------------------------------------------
+// RAM S13 (R11 F3): once the archive entry cap AND the skipped-list
+// cap are both hit, stop descending — the rest of the tree can only
+// add unlisted skipped paths. The list note then reports its count
+// as a lower bound (SkippedList.markWalkStopped).
+function zipWalkExhausted(zip: StreamingZipWriter, skipped: SkippedList): boolean {
+  if (zip.isEntryCapReached && skipped.isCapped) {
+    skipped.markWalkStopped();
+    return true;
+  }
+  return false;
+}
+
 /** L9: add a whole project directory to the zip RECURSIVELY, preserving
  * nested paths — subdirectories used to be silently dropped from backups.
  * R3 MEMORY M1: streams into the writer instead of buffering — one file
@@ -1150,8 +1162,9 @@ async function addProjectDirToZip(
   zip: StreamingZipWriter,
   dir: string,
   zipPrefix: string,
-  skipped: string[],
+  skipped: SkippedList,
 ): Promise<void> {
+  if (zipWalkExhausted(zip, skipped)) return;
   // R2-P2-S13-L11: directory entry so empty dirs survive a restore.
   // R2-P3-S13-L5: a refused directory entry is listed like a refused
   // file — an empty dir must not vanish silently at an archive cap.
@@ -1163,6 +1176,7 @@ async function addProjectDirToZip(
     return;
   }
   for (const e of entries) {
+    if (zipWalkExhausted(zip, skipped)) return;
     const fp = path.join(dir, e.name);
     const zp = `${zipPrefix}/${e.name}`;
     // A20-H40: the backup used to copy EVERY file with only a size cap —
@@ -1198,8 +1212,9 @@ async function addProjectDirToZip(
 async function addVersionsDirToZip(
   zip: StreamingZipWriter,
   sessionId: string,
-  skipped: string[],
+  skipped: SkippedList,
 ): Promise<void> {
+  if (zipWalkExhausted(zip, skipped)) return;
   const dir = path.join(VERSIONS_DIR, sessionId);
   let versionIds: import('fs').Dirent[];
   try {
@@ -1208,6 +1223,7 @@ async function addVersionsDirToZip(
     return; // no checkpoints for this session
   }
   for (const v of versionIds) {
+    if (zipWalkExhausted(zip, skipped)) return;
     if (!v.isDirectory()) {
       skipped.push(`versions/${sessionId}/${v.name} (symlink or special file — not included)`);
       continue;
@@ -1223,6 +1239,7 @@ async function addVersionsDirToZip(
       continue;
     }
     for (const e of entries) {
+      if (zipWalkExhausted(zip, skipped)) return;
       const zp = `versions/${sessionId}/${v.name}/${e.name}`;
       if (e.name !== VERSION_META_FILENAME && (isSecretBasename(e.name) || isArchiveExcludedBasename(e.name))) {
         skipped.push(zp);
@@ -1244,8 +1261,9 @@ async function addVersionFilesToZip(
   zip: StreamingZipWriter,
   dir: string,
   zipPrefix: string,
-  skipped: string[],
+  skipped: SkippedList,
 ): Promise<void> {
+  if (zipWalkExhausted(zip, skipped)) return;
   if ((await zip.addDirectory(zipPrefix)) !== 'added') skipped.push(zipPrefix);
   let entries: import('fs').Dirent[];
   try {
@@ -1254,6 +1272,7 @@ async function addVersionFilesToZip(
     return;
   }
   for (const e of entries) {
+    if (zipWalkExhausted(zip, skipped)) return;
     const fp = path.join(dir, e.name);
     const zp = `${zipPrefix}/${e.name}`;
     if (isSecretBasename(e.name) || isArchiveExcludedBasename(e.name)) {
@@ -1286,7 +1305,7 @@ async function addVersionFilesToZip(
  * the restore/import endpoint that justified it was never built. */
 export async function streamBackup(out: NodeJS.WritableStream, ownerKey?: string): Promise<void> {
   const zip = new StreamingZipWriter(out);
-  const skipped: string[] = [];
+  const skipped = new SkippedList();
   const memory = await readUserMemory(ownerKey);
   // L1: the merged memory text is the 512 KB-trimmed local file PLUS
   // unbounded cloud facts (see F7), so it can exceed the 5 MB
