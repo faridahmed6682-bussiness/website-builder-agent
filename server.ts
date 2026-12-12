@@ -9,7 +9,7 @@ import { exec, execFile } from 'child_process';
 import { promisify } from 'util';
 import { pathToFileURL } from 'url';
 import dotenv from 'dotenv';
-import { Octokit } from 'octokit';
+import { loadOctokit } from './server/agent/lazyDeps.ts';
 import { checkServerAuthToken, getServerAuthToken, setServerAuthCookie, clearServerAuthCookie, resolvePairingId, isOwnerRequest, setPairingIdCookie, clearPairingIdCookie, SERVER_AUTH_REQUIRED_CODE } from './server/auth.ts';
 import { scrubKeyMaterial } from './server/agent/keyScrub.ts';
 import { formatMemoryUsage, heapLimitsSummary, startMemorySampler } from './server/agent/memoryInstrumentation.ts';
@@ -4419,6 +4419,7 @@ export async function startServer() {
       if (resolved.error) return res.json({ configured: false, error: resolved.error });
       const token = resolved.token?.token;
       if (!token) return res.json({ configured: false });
+      const Octokit = await loadOctokit();
       const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
       const userRes = await octokit.rest.users.getAuthenticated();
       // R2-P1-S06-L4: status live-verifies identity but never checked
@@ -4458,6 +4459,7 @@ export async function startServer() {
         res.setHeader('Retry-After', String(verifyThrottle.retryAfterSeconds));
         return res.status(429).json({ error: 'Too many token checks — please wait a minute and try again.' });
       }
+      const Octokit = await loadOctokit();
       const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
       const { data: user } = await octokit.rest.users.getAuthenticated();
       res.json({
@@ -4506,6 +4508,7 @@ export async function startServer() {
       if (!rawRepo) return res.status(400).json({ error: 'Repository name is required.' });
       const commitMessage = (bodyCommitMessage || bodyMessage).trim() || 'Sync project from Nexus AI';
 
+      const Octokit = await loadOctokit();
       const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
       const { data: user } = await octokit.rest.users.getAuthenticated();
 
