@@ -23,7 +23,76 @@ import fs from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ts } from 'ts-morph';
+// Type-only namespace for annotations (ts.Node, ts.CompilerOptions);
+// erased at compile time, loads nothing (preciseEdit.ts precedent).
+import type { ts } from 'ts-morph';
+
+/** RAM S01: ts-morph (~69 MB RSS) is loaded lazily on first checker
+ * use, never at boot — chat/health/auth must not pay for it. Bare
+ * specifier dynamic import only (esbuild --packages=external keeps it
+ * external; a local wrapper would inline). Same cached-promise
+ * pattern as preciseEdit.ts: a failed import is NOT cached, so a
+ * later call retries; only a successful import is kept. Sync helpers
+ * below take the loaded `ts` API as a parameter; the exported entry
+ * points are async and await this loader. */
+type TsApi = typeof import('ts-morph').ts;
+
+let tsPromise: Promise<TsApi | null> | null = null;
+function loadTs(): Promise<TsApi | null> {
+  if (!tsPromise) {
+    tsPromise = import('ts-morph').then(
+      (mod) => {
+        // P17 L2: a malformed/partial module must not cache undefined
+        // forever — treat it as a failed load so a later call retries.
+        if (!mod.ts) {
+          tsPromise = null;
+          return null;
+        }
+        return mod.ts;
+      },
+      () => {
+        tsPromise = null;
+        return null;
+      },
+    );
+  }
+  return tsPromise;
+}
+
+/** P17 M1: load-failure sentinels. A ts-morph load failure/timeout is
+ * an INFRASTRUCTURE failure, never a user tsconfig/code error — the
+ * entry points below return these exact strings through their error
+ * channels and callers (typeGate, runTscNoEmit compile/lint) map them
+ * to the existing "did not complete / retry" framing so no repair
+ * round is spent editing valid code. Compare by identity/equality
+ * against these exports, never by substring. */
+export const TS_LOAD_FAILED =
+  'ts-morph could not be loaded, so the TypeScript check could not run (infrastructure failure, not a code or tsconfig error)';
+export const TS_LOAD_TIMED_OUT =
+  'ts-morph load timed out, so the TypeScript check could not run (infrastructure failure, not a code or tsconfig error)';
+
+/** P17 M2: bounded load await. The first-load import must obey the
+ * caller's deadline discipline like every other awaited phase: an
+ * already-expired budget never starts the load, and a load still in
+ * flight at the deadline reports 'timeout' instead of hanging the
+ * caller. The underlying import is NOT cancelled — it keeps running
+ * and a later call shares/caches it via loadTs() — only this caller's
+ * wait is bounded. */
+async function loadTsWithin(deadlineMs: number): Promise<TsApi | null | 'timeout'> {
+  const remainingMs = deadlineMs - Date.now();
+  if (remainingMs <= 0) return 'timeout';
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      loadTs(),
+      new Promise<'timeout'>((resolve) => {
+        timer = setTimeout(() => resolve('timeout'), remainingMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
 
 const REPO_NODE_MODULES = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'node_modules');
 
@@ -178,7 +247,7 @@ function normalizePosixSubpath(rel: string): string {
 
 /** R2-P1-S12-M2/L2: parse one tsconfig file, returning its parsed
  * config or a first-error message naming the file. */
-function parseTsConfigFile(absPath: string, projectDir: string): { config: Record<string, unknown> } | { error: string } {
+function parseTsConfigFile(ts: TsApi, absPath: string, projectDir: string): { config: Record<string, unknown> } | { error: string } {
   const rel = toPosix(path.relative(projectDir, absPath)) || path.basename(absPath);
   let raw: string;
   try {
@@ -311,6 +380,7 @@ function rebaseCompilerOptions(
  * first error (missing/unparseable base, chain over the depth bound),
  * which callers surface instead of silently dropping the base. */
 function loadTsConfigWithExtends(
+  ts: TsApi,
   absPath: string,
   projectDir: string,
   extraTsConfigFiles: string[],
@@ -326,7 +396,7 @@ function loadTsConfigWithExtends(
   }
   const rel = toPosix(path.relative(projectDir, absPath)) || path.basename(absPath);
   extraTsConfigFiles.push(rel);
-  const parsed = parseTsConfigFile(absPath, projectDir);
+  const parsed = parseTsConfigFile(ts, absPath, projectDir);
   if ('error' in parsed) {
     return { config: emptyConfig, compilerOptions: {}, error: parsed.error };
   }
@@ -360,7 +430,7 @@ function loadTsConfigWithExtends(
     if (!isRealPathInside(projectDir, baseAbs) && !isRealPathInside(REPO_NODE_MODULES, baseAbs)) {
       return { config, compilerOptions: {}, error: `${rel} extends '${base}', which resolves outside the project` };
     }
-    const baseRes = loadTsConfigWithExtends(baseAbs, projectDir, extraTsConfigFiles, depth + 1);
+    const baseRes = loadTsConfigWithExtends(ts, baseAbs, projectDir, extraTsConfigFiles, depth + 1);
     if (baseRes.error !== undefined) {
       return { config, compilerOptions: {}, error: baseRes.error };
     }
@@ -392,7 +462,7 @@ function loadTsConfigWithExtends(
   };
 }
 
-export function readMergedTsConfigJson(projectDir: string): {
+type MergedTsConfig = {
   compilerOptions: Record<string, unknown>;
   extraTsConfigFiles: string[];
   /** R2-P1-S12-M2/L2: the first extends/referenced-config problem
@@ -402,14 +472,16 @@ export function readMergedTsConfigJson(projectDir: string): {
    * MISSING_IMPORT errors for every aliased import. Absent when every
    * config merged cleanly. */
   configError?: string;
-} {
+};
+
+function readMergedTsConfigJsonWithTs(ts: TsApi, projectDir: string): MergedTsConfig {
   const tsconfigPath = path.join(projectDir, 'tsconfig.json');
   if (!fsSync.existsSync(tsconfigPath)) return { compilerOptions: {}, extraTsConfigFiles: [] };
   const extraTsConfigFiles: string[] = [];
   // Root config + its `extends` chain (M2): the old code merged only
   // `references` and never looked at `extends`, so `paths`/`baseUrl`/
   // `strict` living in an extended base were silently dropped.
-  const root = loadTsConfigWithExtends(tsconfigPath, projectDir, extraTsConfigFiles, 0);
+  const root = loadTsConfigWithExtends(ts, tsconfigPath, projectDir, extraTsConfigFiles, 0);
   if (root.error !== undefined) {
     return { compilerOptions: root.compilerOptions, extraTsConfigFiles, configError: root.error };
   }
@@ -460,7 +532,7 @@ export function readMergedTsConfigJson(projectDir: string): {
         extraTsConfigFiles.push(toPosix(path.relative(projectDir, candidate)));
         return `tsconfig reference '${refRel}' could not be resolved (missing ${toPosix(path.relative(projectDir, candidate))})`;
       }
-      const refRes = loadTsConfigWithExtends(candidate, projectDir, extraTsConfigFiles, 0);
+      const refRes = loadTsConfigWithExtends(ts, candidate, projectDir, extraTsConfigFiles, 0);
       if (refRes.error !== undefined) return refRes.error;
       // Root options win over referenced ones; referenced paths/baseUrl
       // fill in only when the root does not define them.
@@ -490,6 +562,28 @@ export function readMergedTsConfigJson(projectDir: string): {
   return { compilerOptions: baseCompilerOpts, extraTsConfigFiles };
 }
 
+/** RAM S01: async entry point — loads ts-morph on first use. With no
+ * tsconfig.json there is nothing to merge, so ts-morph is not loaded
+ * at all. A load failure is a named configError (gate fails honestly,
+ * never a silent drop), and the root config stays fingerprinted. */
+export async function readMergedTsConfigJson(
+  projectDir: string,
+  opts?: { deadlineMs?: number },
+): Promise<MergedTsConfig> {
+  if (!fsSync.existsSync(path.join(projectDir, 'tsconfig.json'))) {
+    return { compilerOptions: {}, extraTsConfigFiles: [] };
+  }
+  const ts = await loadTsWithin(opts?.deadlineMs ?? Date.now() + PROJECT_CHECK_TIMEOUT_MS);
+  if (ts === null || ts === 'timeout') {
+    return {
+      compilerOptions: {},
+      extraTsConfigFiles: ['tsconfig.json'],
+      configError: ts === 'timeout' ? TS_LOAD_TIMED_OUT : TS_LOAD_FAILED,
+    };
+  }
+  return readMergedTsConfigJsonWithTs(ts, projectDir);
+}
+
 function isPathInside(baseDir: string, targetPath: string): boolean {
   const rel = path.relative(path.resolve(baseDir), path.resolve(targetPath));
   return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
@@ -509,8 +603,8 @@ function isRealPathInside(baseDir: string, targetPath: string): boolean {
   }
 }
 
-function readTsPathConfig(projectDir: string): TsPathConfig {
-  const { compilerOptions } = readMergedTsConfigJson(projectDir);
+function readTsPathConfig(ts: TsApi, projectDir: string): TsPathConfig {
+  const { compilerOptions } = readMergedTsConfigJsonWithTs(ts, projectDir);
   const rawBaseUrl = typeof compilerOptions.baseUrl === 'string' ? compilerOptions.baseUrl.trim() : '.';
   // R2-P2-S12-M2: a rebased baseUrl (declared in a subdirectory base)
   // is absolute — express it relative to the project for alias joins.
@@ -648,7 +742,7 @@ function resolveLocalAliasTarget(
   return { isAlias: false, resolved: null };
 }
 
-function parseExportsAndImports(relPosix: string, code: string): { exports: ExportSummary; imports: ImportEntry[] } {
+function parseExportsAndImports(ts: TsApi, relPosix: string, code: string): { exports: ExportSummary; imports: ImportEntry[] } {
   const scriptKind = relPosix.endsWith('.tsx')
     ? ts.ScriptKind.TSX
     : relPosix.endsWith('.jsx')
@@ -1108,7 +1202,7 @@ declare module '*.eot' {
 }
 `;
 
-function loadCompilerOptions(projectDir: string): ts.CompilerOptions {
+function loadCompilerOptions(ts: TsApi, projectDir: string): ts.CompilerOptions {
   const defaults: ts.CompilerOptions = {
     target: ts.ScriptTarget.ES2022,
     module: ts.ModuleKind.ESNext,
@@ -1127,7 +1221,7 @@ function loadCompilerOptions(projectDir: string): ts.CompilerOptions {
   };
 
   try {
-    const { compilerOptions: rawOpts } = readMergedTsConfigJson(projectDir);
+    const { compilerOptions: rawOpts } = readMergedTsConfigJsonWithTs(ts, projectDir);
     if (Object.keys(rawOpts).length === 0) return defaults;
     const converted = ts.convertCompilerOptionsFromJson(rawOpts, projectDir);
     if (converted.errors.length > 0) return defaults;
@@ -1197,7 +1291,7 @@ function loadCompilerOptions(projectDir: string): ts.CompilerOptions {
  * base, or a malformed tsconfig.app.json, fails the gate with its own
  * message instead of silently dropping the aliases it carries.
  */
-export function getTsconfigParseError(projectDir: string): string | null {
+function getTsconfigParseErrorWithTs(ts: TsApi, projectDir: string): string | null {
   const tsconfigPath = path.join(projectDir, 'tsconfig.json');
   if (!fsSync.existsSync(tsconfigPath)) return null;
   let raw: string;
@@ -1213,7 +1307,7 @@ export function getTsconfigParseError(projectDir: string): string | null {
   if (!isRecord(parsed.config)) {
     return 'tsconfig.json: top-level value must be a JSON object';
   }
-  const { compilerOptions, configError } = readMergedTsConfigJson(projectDir);
+  const { compilerOptions, configError } = readMergedTsConfigJsonWithTs(ts, projectDir);
   if (configError !== undefined) return configError;
   const converted = ts.convertCompilerOptionsFromJson(compilerOptions, projectDir);
   if (converted.errors.length > 0) {
@@ -1229,15 +1323,15 @@ export function getTsconfigParseError(projectDir: string): string | null {
  * references containment is already enforced by the merged-config
  * loader (realpath); this covers files/include and path-valued
  * compilerOptions in the root + every merged config. */
-export function findTsconfigOutsideInputs(projectDir: string): string | null {
+function findTsconfigOutsideInputsWithTs(ts: TsApi, projectDir: string): string | null {
   const resolvedDir = path.resolve(projectDir);
-  const { extraTsConfigFiles, configError } = readMergedTsConfigJson(resolvedDir);
+  const { extraTsConfigFiles, configError } = readMergedTsConfigJsonWithTs(ts, resolvedDir);
   if (configError !== undefined) return configError;
   const insideAllowed = (abs: string): boolean =>
     isRealPathInside(resolvedDir, abs) || isRealPathInside(REPO_NODE_MODULES, abs);
   for (const rel of extraTsConfigFiles) {
     const abs = path.join(resolvedDir, rel);
-    const parsed = parseTsConfigFile(abs, resolvedDir);
+    const parsed = parseTsConfigFile(ts, abs, resolvedDir);
     if ('error' in parsed) return parsed.error;
     const config = parsed.config;
     for (const key of ['files', 'include'] as const) {
@@ -1281,6 +1375,35 @@ export function findTsconfigOutsideInputs(projectDir: string): string | null {
     }
   }
   return null;
+}
+
+/** RAM S01: async entry point — no tsconfig.json means no parse error
+ * and no ts-morph load. A load failure is reported as the error (the
+ * gate fails honestly instead of falling back to lenient defaults). */
+export async function getTsconfigParseError(
+  projectDir: string,
+  opts?: { deadlineMs?: number },
+): Promise<string | null> {
+  if (!fsSync.existsSync(path.join(projectDir, 'tsconfig.json'))) return null;
+  const ts = await loadTsWithin(opts?.deadlineMs ?? Date.now() + PROJECT_CHECK_TIMEOUT_MS);
+  if (ts === null) return TS_LOAD_FAILED;
+  if (ts === 'timeout') return TS_LOAD_TIMED_OUT;
+  return getTsconfigParseErrorWithTs(ts, projectDir);
+}
+
+/** RAM S01: async entry point — no tsconfig.json means no outside
+ * inputs and no ts-morph load. A load failure refuses the tsc run
+ * (returned as the outside-input message) rather than letting an
+ * unchecked tsconfig aim tsc outside the session. */
+export async function findTsconfigOutsideInputs(
+  projectDir: string,
+  opts?: { deadlineMs?: number },
+): Promise<string | null> {
+  if (!fsSync.existsSync(path.join(path.resolve(projectDir), 'tsconfig.json'))) return null;
+  const ts = await loadTsWithin(opts?.deadlineMs ?? Date.now() + PROJECT_CHECK_TIMEOUT_MS);
+  if (ts === null) return TS_LOAD_FAILED;
+  if (ts === 'timeout') return TS_LOAD_TIMED_OUT;
+  return findTsconfigOutsideInputsWithTs(ts, projectDir);
 }
 
 /**
@@ -1331,6 +1454,7 @@ function pushCollected(collector: IssueCollector, issue: ProjectIssue): void {
 }
 
 function runInProcessTypeCheck(
+  ts: TsApi,
   projectDir: string,
   codeFilesAbs: string[],
   declaredDeps: Set<string>,
@@ -1348,7 +1472,7 @@ function runInProcessTypeCheck(
   const tsFilesAbs = codeFilesAbs.filter((f) => /\.(?:ts|tsx|mts|cts)$/i.test(f));
   if (tsFilesAbs.length === 0) return;
 
-  const options = loadCompilerOptions(projectDir);
+  const options = loadCompilerOptions(ts, projectDir);
   const host = ts.createCompilerHost(options, true);
   const projectHasNodeModules = fsSync.existsSync(path.join(projectDir, 'node_modules'));
   const cwdNodeModules = path.resolve(process.cwd(), 'node_modules');
@@ -1772,6 +1896,7 @@ export function contentHashIfSmall(absPath: string): string | null {
 export const FINGERPRINT_TOTAL_HASH_MAX_BYTES = 32 * 1024 * 1024;
 
 function fingerprintProjectFiles(
+  ts: TsApi,
   resolvedDir: string,
   relFiles: string[],
   deadlineMs?: number,
@@ -1931,7 +2056,7 @@ function fingerprintProjectFiles(
   // still invalidate. Merged config content is hashed via the
   // extraTsConfigFiles the caller passes in relFiles.
   try {
-    const merged = readMergedTsConfigJson(resolvedDir);
+    const merged = readMergedTsConfigJsonWithTs(ts, resolvedDir);
     parts.push(
       `tsconfig-spec:${createHash('sha256')
         .update(JSON.stringify({
@@ -2208,6 +2333,25 @@ async function checkProjectImportsAndTypesInner(
     return { ok: true, filesChecked: 0, issues: [], typeCheckRan: false, unlistedDependencies: [] };
   }
 
+  // RAM S01: first checker use loads ts-morph (~69 MB RSS, ~1-2 s).
+  // P17 M2: an already-expired budget never starts the load, and the
+  // load wait is bounded by the same deadline. A load failure is a
+  // no-verdict crash result (M14 semantics), not a pass, and is never
+  // cached.
+  if (Date.now() > deadlineMs) return timedOutResult(0);
+  const ts = await loadTsWithin(deadlineMs);
+  if (ts === 'timeout') return timedOutResult(0);
+  if (ts === null) {
+    return {
+      ok: false,
+      filesChecked: 0,
+      issues: [],
+      typeCheckRan: false,
+      typeCheckError: TS_LOAD_FAILED,
+      unlistedDependencies: [],
+    };
+  }
+
   // M9: share one result across compile_applet / lint_applet /
   // Sandpack-check in the same turn when nothing changed.
   // Slice-12 Finding 1: the fingerprint used to cover code files only,
@@ -2220,7 +2364,7 @@ async function checkProjectImportsAndTypesInner(
   // synchronous statSync pass — a check already past its budget must
   // not spend more of it stat-ing files to build a cache key.
   if (Date.now() > deadlineMs) return timedOutResult(0);
-  const mergedConfig = readMergedTsConfigJson(resolvedDir);
+  const mergedConfig = readMergedTsConfigJsonWithTs(ts, resolvedDir);
   const { extraTsConfigFiles } = mergedConfig;
   let { configError } = mergedConfig;
   // R2-P2-S12-L2: invalid compilerOptions VALUES (target:"bogus",
@@ -2235,6 +2379,7 @@ async function checkProjectImportsAndTypesInner(
     }
   }
   const fingerprint = fingerprintProjectFiles(
+    ts,
     resolvedDir,
     [...allRelFiles, ...extraTsConfigFiles],
     deadlineMs,
@@ -2321,7 +2466,7 @@ async function checkProjectImportsAndTypesInner(
       importMap.set(rel, []);
       continue;
     }
-    const parsed = parseExportsAndImports(rel, code);
+    const parsed = parseExportsAndImports(ts, rel, code);
     exportMap.set(rel, parsed.exports);
     importMap.set(rel, parsed.imports);
   }
@@ -2370,7 +2515,7 @@ async function checkProjectImportsAndTypesInner(
     });
   }
 
-  const tsPaths = readTsPathConfig(resolvedDir);
+  const tsPaths = readTsPathConfig(ts, resolvedDir);
   const projectHasNodeModules = fsSync.existsSync(path.join(resolvedDir, 'node_modules'));
 
   const validateResolvedTargetExports = (rel: string, imp: ImportEntry, target: string): void => {
@@ -2612,7 +2757,7 @@ async function checkProjectImportsAndTypesInner(
         );
       }
       const chunkAbs = tsCodeRelFiles.slice(start, start + MAX_CHECKED_FILES).map((rel) => path.join(resolvedDir, rel));
-      runInProcessTypeCheck(resolvedDir, chunkAbs, declaredDeps, allRelSet, tsPaths, collector, {
+      runInProcessTypeCheck(ts, resolvedDir, chunkAbs, declaredDeps, allRelSet, tsPaths, collector, {
         suppressAllBare2307: pkgParseError !== undefined,
         declarationFilesAbs: declarationRelFiles.map((rel) => path.join(resolvedDir, rel)),
         ambientModuleNames,

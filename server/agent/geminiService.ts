@@ -13,7 +13,7 @@ import { DatabaseSync } from "node:sqlite";
 import { deployHtmlFile } from "./websiteDeployer.ts";
 import { countExactOccurrences } from "./aiderEditFormat.ts";
 import { isProtectedWorkspaceFile, SESSION_WRITABLE_CONFIG_FILES } from "./planFile.ts";
-import { checkProjectImportsAndTypes, invalidateProjectCheckCache, hasTypeScriptCodeFiles, readMergedTsConfigJson, contentHashIfSmall, findTsconfigOutsideInputs, PROJECT_CHECK_TIMEOUT_MS, FINGERPRINT_CONTENT_HASH_MAX_BYTES, FINGERPRINT_TOTAL_HASH_MAX_BYTES } from "./projectTypeCheck.ts";
+import { checkProjectImportsAndTypes, invalidateProjectCheckCache, hasTypeScriptCodeFiles, readMergedTsConfigJson, contentHashIfSmall, findTsconfigOutsideInputs, PROJECT_CHECK_TIMEOUT_MS, FINGERPRINT_CONTENT_HASH_MAX_BYTES, FINGERPRINT_TOTAL_HASH_MAX_BYTES, TS_LOAD_FAILED, TS_LOAD_TIMED_OUT } from "./projectTypeCheck.ts";
 import { ensureScaffoldForInstall, verifyInstalledPackages, readDeclaredPackageNames } from "./ensureScaffold.ts";
 import { isRealNpmProject } from "./npmProjectSignal.ts";
 import { canonicalizeToolArgs } from "./agentLoop.ts";
@@ -6434,7 +6434,7 @@ export async function tscRunFingerprint(
   // R2-P1-S12-M5: every referenced/extended tsconfig is a tsc input —
   // the old fingerprint missed tsconfig.app.json entirely, so editing
   // its `paths` replayed the stale verdict.
-  const { extraTsConfigFiles } = readMergedTsConfigJson(projectDir);
+  const { extraTsConfigFiles } = await readMergedTsConfigJson(projectDir, { deadlineMs });
   for (const rel of extraTsConfigFiles) {
     const abs = path.join(projectDir, rel);
     const hash = await hashWithBudget(abs);
@@ -6615,10 +6615,16 @@ export async function runTscNoEmit(
   const tscBin = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'node_modules', '.bin', 'tsc');
   const hasTsConfig = await fs.stat(path.join(projectDir, 'tsconfig.json')).then((st) => st.isFile()).catch(() => false);
   if (hasTsConfig) {
-    const outside = findTsconfigOutsideInputs(projectDir);
+    const outside = await findTsconfigOutsideInputs(projectDir);
     if (outside !== null) {
       const err = new Error(outside) as Error & { code?: string; stdout?: string };
-      err.code = 'TSCONFIG_OUTSIDE';
+      // P17 M1: a ts-morph load failure/timeout is infrastructure, not
+      // a containment refusal — distinct code so compile/lint frame it
+      // as "did not complete / retry", never a compilation error.
+      err.code =
+        outside === TS_LOAD_FAILED || outside === TS_LOAD_TIMED_OUT
+          ? 'TS_LOAD_FAILED'
+          : 'TSCONFIG_OUTSIDE';
       err.stdout = outside;
       throw err;
     }
@@ -7165,6 +7171,18 @@ async function runCompileAppletCheckInner(
     // R2-P3-S12-L5: infra failures (E2BIG argv, containment refusal)
     // are not compilation verdicts — never cache them.
     const compCode = compErr instanceof Error && 'code' in compErr ? (compErr as { code?: unknown }).code : undefined;
+    // P17 M1: ts-morph load failure — "did not complete", not a
+    // compilation error; never cached, never counted toward
+    // repeated-failure tracking, no repair round spent on it.
+    if (compCode === 'TS_LOAD_FAILED') {
+      if (execCtx?.sessionId) recordCompileVerdict(execCtx.sessionId, { ok: false, typeErrors: false, atMs: Date.now() });
+      return {
+        success: false,
+        message: 'TypeScript check did not complete — the checker could not be loaded (infrastructure failure, not a code error). Do not edit code for this; retry.',
+        output,
+        timedOut: true,
+      };
+    }
     if (compCode !== 'E2BIG' && compCode !== 'TSCONFIG_OUTSIDE') {
       setTscRunCache(projectDir, { fingerprint: tscFingerprint, success: false, output });
     }
@@ -8611,6 +8629,16 @@ export async function executeServerTool(
             };
           }
           const lintCode = lintErr instanceof Error && 'code' in lintErr ? (lintErr as { code?: unknown }).code : undefined;
+          // P17 M1: ts-morph load failure — "did not complete", not a
+          // lint error; never cached, no repair round spent on it.
+          if (lintCode === 'TS_LOAD_FAILED') {
+            return {
+              success: false,
+              message: 'TypeScript check did not complete — the checker could not be loaded (infrastructure failure, not a code error). Do not edit code for this; retry.',
+              output,
+              timedOut: true,
+            };
+          }
           if (lintCode !== 'E2BIG' && lintCode !== 'TSCONFIG_OUTSIDE') {
             setTscRunCache(lintDir, { fingerprint: tscFingerprint, success: false, output });
           }
