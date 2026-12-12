@@ -12,6 +12,10 @@ export type { KeyMetadata };
  * without an index signature are not assignable to one that has it.) */
 export interface ChatMessage {
   role?: string;
+  /** Display image for the bubble (uploaded data-URL or generated
+   * path). Stripped from the send copy when it is a data-URL — see
+   * trimMessagesToWindow. */
+  imageUrl?: string;
 }
 
 /** One clarifying question from the server's `ask_question` SSE event —
@@ -69,14 +73,37 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  */
 export const CHAT_SEND_WINDOW_TURNS = 12;
 
+/** RAM S12 (R10 §2): the send-copy stand-in for a stripped data-URL
+ * image. The vision bytes travel ONCE per turn in the top-level
+ * `imageBase64` field; the same bytes also rode in
+ * `messages[].imageUrl` (and every prior turn's image was re-sent on
+ * every turn until it left the window), doubling the upload body and
+ * pinning a second copy in the parsed request for the whole turn.
+ * The server only reads `imageUrl` when a message has no text, where
+ * it becomes '[Attached Image: …]' — the short marker preserves that
+ * meaning without the payload. Local state / IndexedDB keep the real
+ * data-URL for display; only this send copy is stripped. Non-data
+ * URLs (generated-image paths) are small and informative — kept. */
+export const ATTACHED_IMAGE_SEND_MARKER = 'attached-image';
+
+export function stripDataUrlImageForSend<T extends ChatMessage>(message: T): T {
+  const imageUrl = message?.imageUrl;
+  if (typeof imageUrl !== 'string' || !/^\s*data:/i.test(imageUrl)) return message;
+  return { ...message, imageUrl: ATTACHED_IMAGE_SEND_MARKER };
+}
+
 export function trimMessagesToWindow(messages: ChatMessage[], windowTurns: number = CHAT_SEND_WINDOW_TURNS): ChatMessage[] {
   const list = Array.isArray(messages) ? messages : [];
   const starts: number[] = [];
   for (let i = 0; i < list.length; i++) {
     if (list[i]?.role === 'user') starts.push(i);
   }
-  if (starts.length <= windowTurns) return list;
-  return list.slice(starts[starts.length - windowTurns]);
+  const windowed = starts.length <= windowTurns
+    ? list
+    : list.slice(starts[starts.length - windowTurns]);
+  // Send copy only: never mutate the caller's messages (display and
+  // IndexedDB persistence keep the real data-URL).
+  return windowed.map(stripDataUrlImageForSend);
 }
 
 export interface ChatAIOptions {

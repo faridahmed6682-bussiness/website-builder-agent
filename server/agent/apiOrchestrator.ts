@@ -111,7 +111,7 @@ import {
   LOOP_DETECTION_REPEATS,
 } from "./agentLoop.ts";
 import { describeImage, describeLiveView, describeLivePageText, isLoginPage, visualQACheck, asksAboutImage } from "./vision.ts";
-import { getLiveFrame, getLiveSnapshot, formatLiveElements, livePageText, getScreenshot, canAccessLiveSession } from "./browserWorker.ts";
+import { getLiveFrame, getLiveSnapshot, formatLiveElements, livePageText, getScreenshot, canAccessLiveSession, isWorkerBodyTooLargeError } from "./browserWorker.ts";
 import { runPostBuildGates } from "./verifyGates.ts";
 import { runPostMergeTypeGate } from "./typeGate.ts";
 import { runAxeAccessibilityScan, formatAxeViolationFindings } from "./axeScan.ts";
@@ -5139,7 +5139,10 @@ export async function runVisualQA(
       let lastReason = 'unknown error';
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
-          const shot = await getScreenshot(publicUrl, undefined, viewport, execCtx.pairingId ?? undefined);
+          // RAM S12: cap the worker body at this pass's usable size —
+          // an oversize shot is cut off mid-stream (413) instead of
+          // being fully buffered and then discarded below.
+          const shot = await getScreenshot(publicUrl, undefined, viewport, execCtx.pairingId ?? undefined, { maxJpegBytes: LIVE_VIEW_MAX_FRAME_BYTES });
           const b64 = shot.jpegBase64 || '';
           const byteLen = Math.floor(b64.length * 0.75);
           if (!b64 || byteLen > LIVE_VIEW_MAX_FRAME_BYTES) {
@@ -5165,6 +5168,15 @@ export async function runVisualQA(
           }
           return { passed: qa.passed, findings: qa.findings };
         } catch (err: unknown) {
+          // RAM S12: an oversize screenshot (413 from the per-endpoint
+          // body cap) is deterministic — map it to the same too-large
+          // skip as the post-hoc size check above and do NOT spend
+          // the retry on re-fetching the same oversize body.
+          if (isWorkerBodyTooLargeError(err)) {
+            lastReason = `${label}: screenshot too large for vision (> ${String(Math.round(LIVE_VIEW_MAX_FRAME_BYTES / 1024))} KB cap)`;
+            console.warn(`[visual-qa] ${label} skipped: ${lastReason}`);
+            return null;
+          }
           lastReason = `${label}: ${errMsgText(err, 'unknown error')}`;
           console.warn(`[visual-qa] ${label} failed: ${lastReason}${attempt === 0 ? ' — retrying once' : ''}`);
         }

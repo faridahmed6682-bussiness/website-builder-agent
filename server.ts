@@ -475,6 +475,80 @@ function errNum(err: unknown, key: string): number | undefined {
   return typeof v === 'number' ? v : undefined;
 }
 
+/** RAM S12-F1 (P20): hard deadline on a slot-held send, matching the
+ * 120 s large-transfer queue wait (MAX_LARGE_TRANSFER_QUEUE_WAIT_MS
+ * in browserWorker.ts). `httpServer.requestTimeout = 0` (deliberate,
+ * for SSE turns) means nothing else ever times a send out, so without
+ * this a client that stays connected but stops reading (dead mobile
+ * radio, half-open TCP, slowloris) would hold the sole transfer slot
+ * forever and PDF/download would 429 for everyone until its socket
+ * died. On expiry the response is destroyed — that fires 'close',
+ * which resolves the waiter and releases the slot. */
+export const SEND_BYTES_DEADLINE_MS = 120_000;
+
+/** RAM S12 (R10 §4.2): send `bytes` and resolve only when the
+ * response has finished or the client has gone away. The download /
+ * PDF routes run this inside the large-transfer slot (the `consume`
+ * callback), so the up-to-50 MB buffer is retained under the slot
+ * for the whole send — a slow client can no longer pin its copy
+ * while the next transfer starts beside it. A response that is
+ * already gone resolves immediately (its 'close' already fired, so
+ * waiting for it would hold the slot forever). A send still running
+ * at `deadlineMs` is destroyed (S12-F1) so a stalled client releases
+ * the slot instead of blocking every later transfer. Exported for
+ * tests; production callers use the default deadline. */
+export function sendBytesAndWaitForDone(
+  res: Response,
+  bytes: Buffer,
+  deadlineMs: number = SEND_BYTES_DEADLINE_MS,
+): Promise<void> {
+  if (res.destroyed || res.writableEnded) return Promise.resolve();
+  const effectiveDeadlineMs = Number.isFinite(deadlineMs) && deadlineMs > 0
+    ? deadlineMs
+    : SEND_BYTES_DEADLINE_MS;
+  return new Promise<void>((resolve, reject) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const done = (): void => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      res.removeListener('finish', done);
+      res.removeListener('close', done);
+      resolve();
+    };
+    // No unref: the caller is actively awaiting this send inside the
+    // slot — an unref'd timer could let the wait go unsettled if it
+    // were the only pending handle (same reasoning as the queue wait).
+    timer = setTimeout(() => {
+      console.warn(
+        `[live-transfer] send of ${String(bytes.length)} bytes did not finish within `
+        + `${String(effectiveDeadlineMs)}ms — destroying the stalled response so the `
+        + 'large-transfer slot releases.',
+      );
+      try {
+        res.destroy();
+      } catch { /* already gone — done() below still releases the slot */ }
+      // destroy() fires 'close' (which resolves via done), but resolve
+      // directly too so the slot releases even if 'close' never fires.
+      done();
+    }, effectiveDeadlineMs);
+    res.once('finish', done);
+    res.once('close', done);
+    try {
+      res.send(bytes);
+    } catch (err: unknown) {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        res.removeListener('finish', done);
+        res.removeListener('close', done);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    }
+  });
+}
+
 /** R3 S03-L2 — typed pause answer for the live-browser routes: a
  * worker 409 while the user drives is a 409 + `{ paused: true }`,
  * not a generic 502 whose message merely happens to contain
@@ -524,6 +598,22 @@ function parseKeyConfigs(raw: unknown[]): KeyConfig[] {
   return out;
 }
 
+/** RAM S12 (R10 §2): belt-and-braces twin of the client's send-copy
+ * strip (trimMessagesToWindow) — an old client still sends the vision
+ * image twice (top-level imageBase64 + messages[].imageUrl data-URL,
+ * re-sent every turn). Replace data-URL imageUrls with the same short
+ * marker so the duplicate is not retained in the parsed request for
+ * the whole turn. Non-data URLs (generated-image paths) pass through;
+ * messages without a data-URL keep their identity. */
+export function stripDataUrlImagesFromMessages(messages: unknown[]): unknown[] {
+  return messages.map((message) => {
+    if (!isRecord(message)) return message;
+    const imageUrl = message.imageUrl;
+    if (typeof imageUrl !== 'string' || !/^\s*data:/i.test(imageUrl)) return message;
+    return { ...message, imageUrl: 'attached-image' };
+  });
+}
+
 export function parseOrchestratedChatRequest(body: Record<string, unknown>): OrchestratedChatRequest {
   const outFmt = body.outputFormat;
   const outputFormat = outFmt === 'auto' || outFmt === 'markdown' || outFmt === 'json' ? outFmt : undefined;
@@ -533,7 +623,7 @@ export function parseOrchestratedChatRequest(body: Record<string, unknown>): Orc
         .map((t) => ({ id: String(t.id), url: typeof t.url === 'string' ? t.url : undefined }))
     : undefined;
   return {
-    messages: Array.isArray(body.messages) ? body.messages : [],
+    messages: Array.isArray(body.messages) ? stripDataUrlImagesFromMessages(body.messages) : [],
     mode: typeof body.mode === 'string' ? body.mode : undefined,
     userKeys: Array.isArray(body.userKeys) ? parseKeyConfigs(body.userKeys) : undefined,
     keys: Array.isArray(body.keys) ? parseKeyConfigs(body.keys) : undefined,
@@ -2206,15 +2296,19 @@ export async function startServer() {
       // large-transfer slot for a caller that already left.
       const downloadAbort = new AbortController();
       res.on('close', () => { downloadAbort.abort(); });
-      const file = await getLiveDownload(sessionId, downloadId, downloadAbort.signal);
-      // R2-P2-S08-L2: the file name comes from the worker's id-keyed
-      // lookup (never a user path) and may be non-ASCII (a Bengali
-      // filename) — RFC 5987 disposition + token-shaped mime, so
-      // setHeader can never throw ERR_INVALID_CHAR into a 502.
-      res.setHeader('Content-Type', safeDownloadMimeType(file.mimeType));
-      res.setHeader('Content-Disposition', contentDispositionAttachment(file.fileName));
-      res.setHeader('Content-Length', String(file.bytes.length));
-      res.send(file.bytes);
+      // RAM S12: the send runs inside the large-transfer slot and is
+      // awaited to finish/close, so a slow client retains its copy
+      // under the slot instead of beside the next transfer.
+      await getLiveDownload(sessionId, downloadId, downloadAbort.signal, async (file) => {
+        // R2-P2-S08-L2: the file name comes from the worker's id-keyed
+        // lookup (never a user path) and may be non-ASCII (a Bengali
+        // filename) — RFC 5987 disposition + token-shaped mime, so
+        // setHeader can never throw ERR_INVALID_CHAR into a 502.
+        res.setHeader('Content-Type', safeDownloadMimeType(file.mimeType));
+        res.setHeader('Content-Disposition', contentDispositionAttachment(file.fileName));
+        res.setHeader('Content-Length', String(file.bytes.length));
+        await sendBytesAndWaitForDone(res, file.bytes);
+      });
     } catch (err: unknown) {
       // R2-P3-S08-L2/L4: queue-full is a retryable 429, not a 502; a
       // client that already disconnected gets no response at all.
@@ -2474,20 +2568,23 @@ export async function startServer() {
       // R2-P3-S08-L4: client-disconnect signal, as on the download route.
       const pdfAbort = new AbortController();
       res.on('close', () => { pdfAbort.abort(); });
-      const pdf = await livePagePdf(sessionId, pdfAbort.signal);
-      // The file name comes from the page's own host (never a user
-      // path) — strip anything that is not a hostname character so it
-      // cannot break the header.
-      let host = 'page';
-      try {
-        const parsed = new URL(pdf.url || '');
-        if (parsed.hostname) host = parsed.hostname.replace(/^www\./, '');
-      } catch { /* fall through with 'page' */ }
-      const safeName = `${host.replace(/[^A-Za-z0-9.-]/g, '-') || 'page'}.pdf`;
-      res.setHeader('Content-Type', 'application/pdf');
-      res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
-      res.setHeader('Content-Length', String(pdf.bytes.length));
-      res.send(pdf.bytes);
+      // RAM S12: send inside the large-transfer slot, awaited to
+      // finish/close (see the download route).
+      await livePagePdf(sessionId, pdfAbort.signal, async (pdf) => {
+        // The file name comes from the page's own host (never a user
+        // path) — strip anything that is not a hostname character so it
+        // cannot break the header.
+        let host = 'page';
+        try {
+          const parsed = new URL(pdf.url || '');
+          if (parsed.hostname) host = parsed.hostname.replace(/^www\./, '');
+        } catch { /* fall through with 'page' */ }
+        const safeName = `${host.replace(/[^A-Za-z0-9.-]/g, '-') || 'page'}.pdf`;
+        res.setHeader('Content-Type', 'application/pdf');
+        res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+        res.setHeader('Content-Length', String(pdf.bytes.length));
+        await sendBytesAndWaitForDone(res, pdf.bytes);
+      });
     } catch (err: unknown) {
       // R2-P3-S08-L2/L4: queue-full 429 (not 502); disconnected client
       // gets no response.
