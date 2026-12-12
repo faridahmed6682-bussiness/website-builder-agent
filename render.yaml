@@ -1,7 +1,30 @@
+# Render Blueprint — TWO free web services, same repo/build/start,
+# split by SERVICE_ROLE (RAM Wave2 two-service split):
+#   website-builder-agent   (api role, Blueprint-managed)
+#   website-builder-worker  (worker role, MANUALLY CREATED in the
+#     dashboard 2026-12-13, https://website-builder-worker-de86.onrender.com,
+#     Oregon, Free — NOT yet Blueprint-linked; see the worker block
+#     below for the adopt-on-sync procedure and duplicate risk.)
+#
+# SECRET RULE: every secret/URL env var below is `sync: false` and
+# there is NO `generateValue` anywhere in this file, deliberately.
+# The shared worker secret was generated once in the browser and set
+# to the SAME dashboard value on both services; it must never rotate.
+# generateValue would mint a fresh, different value per service on
+# any (re)creation and desync api<->worker auth. sync: false makes a
+# Blueprint sync prompt for / preserve the dashboard values instead.
+#
+# AUTO-SYNC WARNING: if the Blueprint's Auto Sync is on, pushing a
+# change to this file on the linked branch syncs WITHOUT a review
+# step. Before this file first reaches the linked branch, either
+# turn Auto Sync OFF (Blueprint > Settings) and sync manually after
+# reviewing the diff, or accept the sync described at the worker
+# block below. Never let an unreviewed sync be the first one.
 services:
   - type: web
     name: website-builder-agent
     runtime: node
+    region: oregon
     plan: free
     buildCommand: npm install --include=dev && npm run build
     # R3 PRECOMPILE (2026-12-02): plain-Node start — `npm run build` now
@@ -167,13 +190,16 @@ services:
         sync: false
       - key: APP_URL
         sync: false
-      # Two-service split (RAM Wave2): dashboard-set, sync: false so a
-      # Blueprint sync prompts for / preserves these and never resets
-      # them to a repo value. SERVICE_ROLE unset = "all" (today's
-      # single-service behaviour); set "api" only once the worker
-      # below is live. WORKER_URL unset = local-execution fallback.
-      # WORKER_SHARED_SECRET: same value on both services, generated
-      # in the dashboard, never committed.
+      # Two-service split (RAM Wave2): dashboard-set (2026-12-13),
+      # sync: false so a Blueprint sync prompts for / preserves these
+      # and never resets them to a repo value. Dashboard reality:
+      # SERVICE_ROLE is "api" on this service (kept sync: false so
+      # the sync preserves it; do NOT pin a repo value here),
+      # WORKER_URL points at the manually created worker service,
+      # and the shared secret holds the same dashboard value as on
+      # the worker. Never rotate that secret and never commit it.
+      # (Code fallback if unset: SERVICE_ROLE "all", WORKER_URL
+      # unset = local-execution fallback.)
       - key: SERVICE_ROLE
         sync: false
       - key: WORKER_URL
@@ -184,17 +210,50 @@ services:
   # SAME repo/build/start, running the same bundle in worker role
   # (verify + MCP children move here, out of the API service's
   # 512 MB). Worker env is deliberately minimal: NO Firebase,
-  # key-pool, or GitHub env on the worker. healthCheckPath
-  # /internal/health is only valid once the worker-role code is
-  # deployed; creating this service from the Blueprint before that
-  # code lands will fail its health check. WARNING (Blueprint sync):
-  # syncing this file against an existing dashboard-managed service
-  # overwrites every `value:` env var (and build/start/health-check)
-  # with the values here; `sync: false` vars are prompted for /
-  # preserved. Review the sync diff before applying it.
+  # key-pool, or GitHub env on the worker.
+  #
+  # MANUALLY CREATED — DUPLICATE-CREATE RISK / ADOPT PROCEDURE:
+  # This service ALREADY EXISTS, created by hand in the dashboard
+  # (2026-12-13): name website-builder-worker,
+  # https://website-builder-worker-de86.onrender.com, Oregon, Free,
+  # build/start exactly as below, health check still the dashboard
+  # default, env SERVICE_ROLE / NODE_ENV / NODE_VERSION /
+  # NODE_OPTIONS / MALLOC_ARENA_MAX / shared secret. It is NOT
+  # Blueprint-linked. Per Render's Blueprint docs ("Adding an
+  # existing resource"), declaring it here with matching name/type
+  # and its full current config makes the next sync ADOPT that
+  # existing service and apply this config to it, retaining env
+  # values the Blueprint does not overwrite. That adoption is the
+  # intended path — but it is only safe if the sync diff shows the
+  # EXISTING service being updated. If the diff instead proposes
+  # CREATING a new website-builder-worker (duplicate second free
+  # service: burns the shared 750 free hours, WORKER_URL still
+  # points at the manual one, secret prompt risks desync), ABORT
+  # the sync, do not apply it, and keep managing the worker by
+  # hand in the dashboard until adoption can be verified.
+  # Exact parent action before the first sync that includes this
+  # block: (1) Blueprint > Settings: set Auto Sync to No, so the
+  # push cannot sync unreviewed; (2) trigger Manual sync and read
+  # the diff — proceed only if website-builder-worker shows as an
+  # update to the existing service (same URL above afterwards),
+  # the api service keeps its dashboard SERVICE_ROLE / WORKER_URL /
+  # shared-secret values, and no secret is re-prompted with a new
+  # value; (3) after sync, verify the worker URL is unchanged and
+  # no second worker service exists; delete any duplicate before
+  # it burns free hours. If adoption cannot be confirmed, NEVER
+  # sync — mirror this block by hand in the dashboard instead.
+  #
+  # Known dashboard<->yaml deltas the adopting sync will apply:
+  # healthCheckPath /internal/health (dashboard still default —
+  # only valid once worker-role code serving that route is
+  # deployed; syncing before that code lands fails health checks)
+  # and MALLOC_TRIM_THRESHOLD_ (yaml-only; not yet in dashboard).
+  # Every `value:` env var below overwrites the dashboard value on
+  # sync; `sync: false` vars are prompted for / preserved.
   - type: web
     name: website-builder-worker
     runtime: node
+    region: oregon
     plan: free
     buildCommand: npm install --include=dev && npm run build
     startCommand: node dist-server/server.js
@@ -209,10 +268,14 @@ services:
         value: --max-old-space-size=256 --max-semi-space-size=8
       - key: MALLOC_ARENA_MAX
         value: "2"
+      # Yaml-only until the adopting sync (or a manual dashboard
+      # add): the manually created worker does not have this yet.
       - key: MALLOC_TRIM_THRESHOLD_
         value: "65536"
       - key: SERVICE_ROLE
         value: worker
-      # Same value as on website-builder-agent; dashboard-set only.
+      # Same dashboard value as on website-builder-agent; set once
+      # in the browser, never rotate, never generateValue (a fresh
+      # generated value here would desync from the api service).
       - key: WORKER_SHARED_SECRET
         sync: false

@@ -17,7 +17,19 @@
 //   - Secrets/URLs are sync: false with NO value in the repo:
 //     WORKER_SHARED_SECRET on both services, plus SERVICE_ROLE and
 //     WORKER_URL on the API service (dashboard-set, so a Blueprint
-//     sync prompts/preserves instead of resetting them).
+//     sync prompts/preserves instead of resetting them). EVERY
+//     secret/URL/ID-shaped env key on either service is sync: false,
+//     and `generateValue` appears NOWHERE (it would mint a fresh,
+//     different shared secret per service on any (re)creation and
+//     desync api<->worker; the dashboard secret must never rotate).
+//   - Both services: region oregon, plan free, autoDeploy true,
+//     build/start exactly as in the dashboard (reconciled
+//     2026-12-13: api Blueprint-managed with SERVICE_ROLE "api" in
+//     the dashboard, worker manually created and NOT yet
+//     Blueprint-linked).
+//   - The manually-created-worker adopt/duplicate warning stays in
+//     the yaml comments (sync must adopt the existing service, not
+//     create a second one; Auto Sync off before first sync).
 //
 // The suite is a NEGATIVE CONTROL: it fails on the pre-S03
 // render.yaml (single service, no semi-space cap, no MALLOC_*);
@@ -162,7 +174,9 @@ check('package.json start parity with both startCommands', () => {
     );
     assert.ok(/^ {2}- type: web$/m.test(svc.block), `${svc.name} must be type: web`);
     assert.ok(/^ {4}runtime: node$/m.test(svc.block), `${svc.name} runtime must be node`);
+    assert.ok(/^ {4}region: oregon$/m.test(svc.block), `${svc.name} region must be oregon`);
     assert.ok(/^ {4}plan: free$/m.test(svc.block), `${svc.name} plan must be free`);
+    assert.ok(/^ {4}autoDeploy: true$/m.test(svc.block), `${svc.name} autoDeploy must be true`);
   }
 });
 
@@ -208,6 +222,49 @@ check('secrets/URLs are sync: false with no repo value', () => {
     assert.ok(entry, `${svc.name} must declare ${key}`);
     assert.strictEqual(entry.syncFalse, true, `${svc.name} ${key} must be sync: false`);
     assert.strictEqual(entry.value, undefined, `${svc.name} ${key} must not carry a repo value`);
+  }
+});
+
+check('no generateValue anywhere (would mint/desync the shared secret)', () => {
+  // Config lines only: comments explaining the ban name the field.
+  const configLines = yaml.split('\n').filter((l) => !/^\s*#/.test(l)).join('\n');
+  assert.ok(
+    !configLines.includes('generateValue'),
+    'render.yaml must not use generateValue — secrets are dashboard-set sync: false',
+  );
+});
+
+check('every secret/URL/ID-shaped env key is sync: false with no repo value', () => {
+  const secretShaped = /(SECRET|TOKEN|PASSWORD|_KEY$|_KEYS$|_URL$|_URL2$|_ID$)/;
+  for (const svc of services) {
+    for (const entry of svc.env.values()) {
+      if (!secretShaped.test(entry.key)) continue;
+      assert.strictEqual(
+        entry.syncFalse,
+        true,
+        `${svc.name} ${entry.key} is secret/URL/ID-shaped and must be sync: false`,
+      );
+      assert.strictEqual(
+        entry.value,
+        undefined,
+        `${svc.name} ${entry.key} must not carry a repo value`,
+      );
+    }
+  }
+});
+
+check('manually-created worker adopt/duplicate warning stays documented', () => {
+  // The worker exists in the dashboard but is not Blueprint-linked;
+  // dropping this warning risks an unreviewed auto-sync creating a
+  // duplicate service or desyncing the shared secret.
+  for (const marker of [
+    'MANUALLY CREATED',
+    'DUPLICATE-CREATE RISK',
+    'website-builder-worker-de86.onrender.com',
+    'Auto Sync',
+    'NEVER',
+  ]) {
+    assert.ok(yaml.includes(marker), `render.yaml must keep the warning marker: ${marker}`);
   }
 });
 
