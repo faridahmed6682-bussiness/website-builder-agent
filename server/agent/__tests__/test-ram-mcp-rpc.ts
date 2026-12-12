@@ -675,6 +675,42 @@ await check('classification: connect-stage failures fall back local; post-connec
   assert.match(timedOut.error ?? '', /not retried/);
 });
 
+await check('REAUDIT B3: 503 BUSY (body budget) is not-executed -> local fallback, no circuit count; bare 503 stays unknown', async () => {
+  resetMcpWorkerHealthCacheForTests();
+  purgeRemoteMcpDeclarations();
+  let posts = 0;
+  const busyFetch = (async (url: string) => {
+    if (String(url).endsWith('/internal/health')) return jsonResponse({ ok: true, role: 'worker' });
+    posts += 1;
+    return jsonResponse({ error: 'worker busy', errorCode: 'BUSY' }, 503);
+  }) as typeof fetch;
+  // Four BUSY calls: each falls back local (job provably never
+  // ran) and each still POSTs — BUSY must not feed the circuit
+  // breaker (3 counted failures would open it and stop POSTing).
+  for (let i = 0; i < 4; i += 1) {
+    const result = await callMcpToolWithWorkerFallback(
+      context7Def, 'resolve-library-id', {}, UID, PAIRING, localManager, { env: workerEnv, fetchFn: busyFetch },
+    );
+    assert.strictEqual(result.text, 'local-context7:resolve-library-id', `BUSY call ${String(i)} falls back local`);
+  }
+  assert.strictEqual(posts, 4, 'BUSY never opens the circuit breaker');
+  const listed = await listMcpToolsWithWorkerFallback(context7Def, UID, PAIRING, localManager, { env: workerEnv, fetchFn: busyFetch });
+  assert.deepStrictEqual(listed.map((t) => t.name), ['resolve-library-id'], 'BUSY list falls back local');
+  // Bare wake-class 503 (no BUSY code): unknown outcome, no retry.
+  resetMcpWorkerHealthCacheForTests();
+  purgeRemoteMcpDeclarations();
+  const bareFetch = (async (url: string) => {
+    if (String(url).endsWith('/internal/health')) return jsonResponse({ ok: true, role: 'worker' });
+    return new Response('waking', { status: 503 });
+  }) as typeof fetch;
+  const unknown = await callMcpToolWithWorkerFallback(
+    context7Def, 'resolve-library-id', {}, UID, PAIRING, localManager, { env: workerEnv, fetchFn: bareFetch },
+  );
+  assert.strictEqual(unknown.ok, false);
+  assert.match(unknown.error ?? '', /http-503/);
+  assert.match(unknown.error ?? '', /not retried/);
+});
+
 await check('stale: resolver-error serves cached declarations; revocation still empties; call falls back local', async () => {
   resetMcpWorkerHealthCacheForTests();
   purgeRemoteMcpDeclarations();

@@ -29,6 +29,8 @@ const {
   copyPackageForTests,
   dedupeStatsForTests,
   verifyPostDeadlineMs,
+  VERIFY_TOTAL_DEADLINE_CAP_MS,
+  VERIFY_WORKER_SECRET_MIN_LENGTH,
   VerifyAbortedError,
 } = await import('../../worker/verifyExecutor.ts');
 
@@ -39,6 +41,8 @@ async function check(name: string, fn: () => Promise<void> | void): Promise<void
   console.log(`ok ${String(passed)} - ${name}`);
 }
 const b64 = (s: string): string => Buffer.from(s, 'utf8').toString('base64');
+// >=32 chars: the verify client enforces the worker secret floor (W5).
+const TEST_SECRET = 'dummy-verify-secret-for-tests-0123456789';
 const file = (p: string, content: string): { path: string; contentB64: string } => ({
   path: p,
   contentB64: b64(content),
@@ -177,7 +181,7 @@ await check('remoteVerify worker down: wake-retry then null (fallback)', async (
   const started = Date.now();
   const r = await remoteVerify(
     { kind: 'build', projectDir: proj },
-    { workerUrl: 'http://127.0.0.1:9', secret: 'test-secret', wakeBudgetMs: 1500, log: () => undefined },
+    { workerUrl: 'http://127.0.0.1:9', secret: TEST_SECRET, wakeBudgetMs: 1500, log: () => undefined },
   );
   assert.equal(r, null);
   assert.ok(Date.now() - started < 30_000);
@@ -220,12 +224,12 @@ const stubUrl = `http://127.0.0.1:${String(addr.port)}`;
 await check('remoteVerify sends secret header, retries 503 wake, returns result', async () => {
   const r = await remoteVerify(
     { kind: 'build', projectDir: proj },
-    { workerUrl: stubUrl, secret: 'test-secret', wakeBudgetMs: 30_000, log: () => undefined },
+    { workerUrl: stubUrl, secret: TEST_SECRET, wakeBudgetMs: 30_000, log: () => undefined },
   );
   assert.ok(r);
   assert.equal(r.exitCode, 0);
   assert.equal(r.stdout, 'built');
-  assert.equal(seenSecret, 'test-secret');
+  assert.equal(seenSecret, TEST_SECRET);
   assert.equal(seenKind, 'build');
   assert.equal(verifyHits, 3);
 });
@@ -241,7 +245,7 @@ await check('remoteVerify 401 (bad secret) falls back immediately, no retry stor
   const started = Date.now();
   const r = await remoteVerify(
     { kind: 'build', projectDir: proj },
-    { workerUrl: `http://127.0.0.1:${String(a.port)}`, secret: 'wrong', wakeBudgetMs: 30_000, log: () => undefined },
+    { workerUrl: `http://127.0.0.1:${String(a.port)}`, secret: `${TEST_SECRET}-wrong`, wakeBudgetMs: 30_000, log: () => undefined },
   );
   assert.equal(r, null);
   assert.ok(Date.now() - started < 10_000);
@@ -444,20 +448,20 @@ await check('BUSY 503 falls back immediately, exactly one POST', async () => {
     res.end(JSON.stringify({ errorCode: 'BUSY' }));
   });
   const started = Date.now();
-  assert.equal(await remoteVerify({ kind: 'build', projectDir: proj }, { workerUrl: w.url, secret: 's', wakeBudgetMs: 30_000, log: () => undefined }), null);
+  assert.equal(await remoteVerify({ kind: 'build', projectDir: proj }, { workerUrl: w.url, secret: TEST_SECRET, wakeBudgetMs: 30_000, log: () => undefined }), null);
   assert.equal(w.hits(), 1);
   assert.ok(Date.now() - started < 10_000);
   w.close();
 });
 await check('400 validation refusal never retries', async () => {
   const w = await stubWorker((_req, res) => { res.writeHead(400); res.end('bad'); });
-  assert.equal(await remoteVerify({ kind: 'build', projectDir: proj }, { workerUrl: w.url, secret: 's', wakeBudgetMs: 30_000, log: () => undefined }), null);
+  assert.equal(await remoteVerify({ kind: 'build', projectDir: proj }, { workerUrl: w.url, secret: TEST_SECRET, wakeBudgetMs: 30_000, log: () => undefined }), null);
   assert.equal(w.hits(), 1);
   w.close();
 });
 await check('redirect refused (secret never rides a redirect)', async () => {
   const w = await stubWorker((_req, res) => { res.writeHead(302, { location: '/internal/verify' }); res.end(); });
-  assert.equal(await remoteVerify({ kind: 'build', projectDir: proj }, { workerUrl: w.url, secret: 's', wakeBudgetMs: 30_000, log: () => undefined }), null);
+  assert.equal(await remoteVerify({ kind: 'build', projectDir: proj }, { workerUrl: w.url, secret: TEST_SECRET, wakeBudgetMs: 30_000, log: () => undefined }), null);
   assert.equal(w.hits(), 1);
   w.close();
 });
@@ -466,7 +470,7 @@ await check('oversized worker response capped -> fallback', async () => {
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ exitCode: 0, stdout: 'x'.repeat(2 * 1024 * 1024), stderr: '' }));
   });
-  assert.equal(await remoteVerify({ kind: 'build', projectDir: proj }, { workerUrl: w.url, secret: 's', wakeBudgetMs: 30_000, log: () => undefined }), null);
+  assert.equal(await remoteVerify({ kind: 'build', projectDir: proj }, { workerUrl: w.url, secret: TEST_SECRET, wakeBudgetMs: 30_000, log: () => undefined }), null);
   assert.equal(w.hits(), 1);
   w.close();
 });
@@ -490,7 +494,7 @@ await check('same jobId UUID across wake-class retries', async () => {
   assert.ok(a && typeof a === 'object');
   const r = await remoteVerify(
     { kind: 'build', projectDir: proj },
-    { workerUrl: `http://127.0.0.1:${String(a.port)}`, secret: 's', wakeBudgetMs: 30_000, log: () => undefined },
+    { workerUrl: `http://127.0.0.1:${String(a.port)}`, secret: TEST_SECRET, wakeBudgetMs: 30_000, log: () => undefined },
   );
   assert.ok(r);
   assert.equal(jobIds.length, 2);
@@ -698,7 +702,7 @@ await check('AUDIT2 F1: advisory failure falls back local; advisory success flag
     res.end(JSON.stringify({ exitCode: 1, stdout: '', stderr: 'link.ts missing', durationMs: 5 }));
   });
   assert.equal(
-    await remoteVerify({ kind: 'build', projectDir: projAdv }, { workerUrl: failWorker.url, secret: 's', log: () => undefined }),
+    await remoteVerify({ kind: 'build', projectDir: projAdv }, { workerUrl: failWorker.url, secret: TEST_SECRET, log: () => undefined }),
     null,
     'advisory failure must not be believed',
   );
@@ -707,7 +711,7 @@ await check('AUDIT2 F1: advisory failure falls back local; advisory success flag
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ exitCode: 0, stdout: 'built', stderr: '', durationMs: 5 }));
   });
-  const ok = await remoteVerify({ kind: 'build', projectDir: projAdv }, { workerUrl: okWorker.url, secret: 's', log: () => undefined });
+  const ok = await remoteVerify({ kind: 'build', projectDir: projAdv }, { workerUrl: okWorker.url, secret: TEST_SECRET, log: () => undefined });
   assert.ok(ok);
   assert.equal(ok.exitCode, 0);
   assert.ok(ok.advisory?.includes('symlink'), JSON.stringify(ok.advisory));
@@ -718,7 +722,7 @@ await check('AUDIT2 F1: advisory failure falls back local; advisory success flag
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ exitCode: 1, stdout: '', stderr: 'real error', durationMs: 5 }));
   });
-  const believed = await remoteVerify({ kind: 'build', projectDir: projClean }, { workerUrl: cleanFail.url, secret: 's', log: () => undefined });
+  const believed = await remoteVerify({ kind: 'build', projectDir: projClean }, { workerUrl: cleanFail.url, secret: TEST_SECRET, log: () => undefined });
   assert.ok(believed);
   assert.equal(believed.exitCode, 1);
   assert.equal(believed.advisory, undefined);
@@ -744,11 +748,12 @@ await check('AUDIT2 F2: script timeout starts at spawn, deps copy does not shrin
   assert.notEqual(r.timedOut, true);
   assert.match(r.stdout, /slow-done/);
 });
-await check('AUDIT2 F3: POST deadline covers queue+copy+double-install+script', () => {
-  const deadline = verifyPostDeadlineMs(75_000, 180_000);
-  // wake + 8 queued jobs (copy 60s + 2x install 120s + script 180s)
-  // + own job (copy + 2x install + 180s) + slack.
-  assert.ok(deadline >= 75_000 + 8 * (60_000 + 240_000 + 180_000) + (60_000 + 240_000 + 180_000));
+await check('AUDIT2 F3 + REAUDIT B4: POST deadline covers queue math but caps at 20min total', () => {
+  assert.equal(VERIFY_TOTAL_DEADLINE_CAP_MS, 20 * 60_000);
+  // Uncapped queue math is ~74min; the total cap binds.
+  assert.equal(verifyPostDeadlineMs(75_000, 180_000), VERIFY_TOTAL_DEADLINE_CAP_MS);
+  assert.equal(verifyPostDeadlineMs(75_000, 30_000), VERIFY_TOTAL_DEADLINE_CAP_MS);
+  assert.ok(verifyPostDeadlineMs(0, 1_000) <= VERIFY_TOTAL_DEADLINE_CAP_MS);
 });
 await check('AUDIT2 F3: ambiguous POST failure retries same jobId, no local double-run', async () => {
   const jobIds: string[] = [];
@@ -772,7 +777,7 @@ await check('AUDIT2 F3: ambiguous POST failure retries same jobId, no local doub
   await fs.writeFile(path.join(projClean, 'package.json'), '{}');
   const r = await remoteVerify(
     { kind: 'build', projectDir: projClean },
-    { workerUrl: `http://127.0.0.1:${String(a.port)}`, secret: 's', log: () => undefined },
+    { workerUrl: `http://127.0.0.1:${String(a.port)}`, secret: TEST_SECRET, log: () => undefined },
   );
   assert.ok(r);
   assert.equal(r.stdout, 'deduped-result');
@@ -811,6 +816,187 @@ await check('cp timeout/abort: copyPackage kills and throws, dest removed', asyn
   );
   await assert.rejects(fs.stat(dest));
   await fs.rm(destDir, { recursive: true, force: true });
+});
+
+console.log('H — re-audit fixes (B1 slash/scheme specs, B2 skipped-dir/non-file, B4 total deadline + ABORTED dedupe, W5 secret floor):');
+await check('REAUDIT B1: slash/backslash/unknown-scheme dep specs rejected; registry specs pass', () => {
+  for (const spec of [
+    'a/b/c', 'a/../../secret', 'a/../../../../etc/passwd', 'npm:y@a/../../secret',
+    'a/./b', 'foo/bar/baz.tgz', '..\\..\\secret', 'C:\\secret', '\\\\host\\share',
+    'catalog:', 'jsr:@scope/y@^1', 'patch:y@1.0.0', 'workspace:*', 'portal:../y',
+    'npm:y@catalog:', 'y@jsr:z', 'npm:..\\secret', 'npm:@scope/y@a/b',
+  ]) {
+    assert.throws(
+      () => validateVerifyJob({ kind: 'build', files: [file('package.json', JSON.stringify({ dependencies: { x: spec } }))] }),
+      VerifyValidationError,
+      spec,
+    );
+  }
+  // Overrides leaves get the same rule.
+  assert.throws(
+    () => validateVerifyJob({ kind: 'build', files: [file('package.json', JSON.stringify({ overrides: { x: 'a/../../secret' } }))] }),
+    VerifyValidationError,
+  );
+  // Legit registry specs: ranges, tags, alias name scope slash, $ref.
+  validateVerifyJob({ kind: 'build', files: [file('package.json', JSON.stringify({
+    dependencies: {
+      a: '^1.2.3', b: '>=1.0.0 <2.0.0', c: 'latest', d: '*', e: '1.2.x',
+      f: 'npm:@scope/y@^1.2.3', g: 'npm:react', h: '^1.0.0-beta.1+build',
+      i: '1.2.3 - 2.3.4', j: '^1.0.0 || ^2.0.0',
+    },
+    overrides: { x: '$a' },
+  }))] });
+});
+await check('REAUDIT B1: lockfile version + subdir lockfiles scanned', () => {
+  const lock = (entry: Record<string, unknown>): string => JSON.stringify({
+    lockfileVersion: 3,
+    packages: { '': { name: 'x', version: '1.0.0' }, 'node_modules/y': entry },
+  });
+  validateVerifyJob({ kind: 'build', files: [file('package-lock.json', lock({ version: '1.0.0', resolved: 'https://registry.npmjs.org/y/-/y-1.0.0.tgz' }))] });
+  for (const entry of [
+    { version: 'file:../secret' },
+    { version: 'https://evil.example/y.tgz' },
+    { version: 'a/../../secret' },
+  ]) {
+    assert.throws(
+      () => validateVerifyJob({ kind: 'build', files: [file('package-lock.json', lock(entry))] }),
+      VerifyValidationError,
+      JSON.stringify(entry),
+    );
+  }
+  assert.throws(
+    () => validateVerifyJob({ kind: 'build', files: [file('packages/a/package-lock.json', lock({ version: '1.0.0', resolved: 'https://evil.example/y.tgz' }))] }),
+    VerifyValidationError,
+    'subdir lockfile resolved must be scanned',
+  );
+});
+await check('REAUDIT B2: skipped dirs + non-file entries are fidelity drops; node_modules/.git exempt', async () => {
+  const projSkip = await fs.mkdtemp(path.join(os.tmpdir(), 'wba-verify-skip-'));
+  await fs.mkdir(path.join(projSkip, 'src'), { recursive: true });
+  await fs.mkdir(path.join(projSkip, 'dist'), { recursive: true });
+  await fs.mkdir(path.join(projSkip, 'node_modules', 'x'), { recursive: true });
+  await fs.mkdir(path.join(projSkip, '.git'), { recursive: true });
+  await fs.writeFile(path.join(projSkip, 'package.json'), '{}');
+  await fs.writeFile(path.join(projSkip, 'src', 'a.ts'), 'export const n=1;');
+  await fs.writeFile(path.join(projSkip, 'dist', 'data.json'), '{}');
+  let drops: string[] = [];
+  const files = await collectProjectFiles(projSkip, undefined, { onFidelityDrop: (d) => { drops = d; } });
+  assert.ok(files);
+  assert.ok(!files.some((f) => f.path.startsWith('dist/')));
+  assert.ok(drops.includes('skipped-dir'), drops.join(','));
+  // Advisory failure under skipped-dir falls back local (null).
+  const failWorker = await stubWorker((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ exitCode: 1, stdout: '', stderr: 'dist/data.json missing', durationMs: 5 }));
+  });
+  assert.equal(
+    await remoteVerify({ kind: 'build', projectDir: projSkip }, { workerUrl: failWorker.url, secret: TEST_SECRET, log: () => undefined }),
+    null,
+    'advisory failure under skipped-dir must not be believed',
+  );
+  failWorker.close();
+  await fs.rm(projSkip, { recursive: true, force: true });
+  // Clean tree with only node_modules/.git: no drops at all.
+  const projClean2 = await fs.mkdtemp(path.join(os.tmpdir(), 'wba-verify-clean2-'));
+  await fs.mkdir(path.join(projClean2, 'node_modules'), { recursive: true });
+  await fs.mkdir(path.join(projClean2, '.git'), { recursive: true });
+  await fs.writeFile(path.join(projClean2, 'package.json'), '{}');
+  let cleanDrops: string[] | null = null;
+  await collectProjectFiles(projClean2, undefined, { onFidelityDrop: (d) => { cleanDrops = d; } });
+  assert.equal(cleanDrops, null, 'node_modules/.git are exempt from fidelity drops');
+  await fs.rm(projClean2, { recursive: true, force: true });
+});
+await check('REAUDIT B2: FIFO entry is a non-file fidelity drop', async () => {
+  const projFifo = await fs.mkdtemp(path.join(os.tmpdir(), 'wba-verify-fifo-'));
+  await fs.writeFile(path.join(projFifo, 'package.json'), '{}');
+  const { execFileSync } = await import('node:child_process');
+  execFileSync('mkfifo', [path.join(projFifo, 'pipe')]);
+  let drops: string[] = [];
+  const files = await collectProjectFiles(projFifo, undefined, { onFidelityDrop: (d) => { drops = d; } });
+  assert.ok(files);
+  assert.ok(drops.includes('non-file'), drops.join(','));
+  await fs.rm(projFifo, { recursive: true, force: true });
+});
+await check('REAUDIT B4: ABORTED result is never dedupe-cached; retry re-executes', async () => {
+  const counter = path.join(os.tmpdir(), `wba-verify-aborted-${String(Date.now())}.txt`);
+  const job = {
+    jobId: 'aborted-dedupe-0001',
+    kind: 'script' as const,
+    script: 'count',
+    timeoutMs: 10_000,
+    files: [file('package.json', JSON.stringify({
+      scripts: { count: `node -e "require('fs').appendFileSync('${counter}','x');setTimeout(()=>console.log('done'),3000)"` },
+    }))],
+  };
+  const ctl = new AbortController();
+  const first = executeVerifyJob(job, { signal: ctl.signal });
+  setTimeout(() => ctl.abort(), 400);
+  const r1 = await first;
+  assert.equal(r1.errorCode, 'ABORTED', JSON.stringify(r1));
+  // Same jobId must NOT return the cached ABORTED verdict.
+  const r2 = await executeVerifyJob(job);
+  assert.equal(r2.exitCode, 0, r2.stderr);
+  assert.match(r2.stdout, /done/);
+  await fs.rm(counter, { force: true });
+});
+await check('REAUDIT B4: total deadline is one budget across ambiguous retries', async () => {
+  let posts = 0;
+  const srv = http.createServer((req, res) => {
+    if (req.url === '/internal/health') { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ ok: true, role: 'worker' })); return; }
+    req.resume();
+    req.on('end', () => {
+      posts += 1;
+      if (posts === 1) {
+        // Ambiguous failure after burning most of the budget.
+        setTimeout(() => req.socket.destroy(), 700);
+        return;
+      }
+      // Retry hangs: only the REMAINING budget may bound it, never
+      // a fresh full deadline.
+      setTimeout(() => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ exitCode: 0, stdout: 'late', stderr: '', durationMs: 5 })); }, 5_000).unref();
+    });
+  });
+  await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const a = srv.address();
+  assert.ok(a && typeof a === 'object');
+  const projClean = await fs.mkdtemp(path.join(os.tmpdir(), 'wba-verify-total-'));
+  await fs.writeFile(path.join(projClean, 'package.json'), '{}');
+  const started = Date.now();
+  const r = await remoteVerify(
+    { kind: 'build', projectDir: projClean },
+    { workerUrl: `http://127.0.0.1:${String(a.port)}`, secret: TEST_SECRET, totalDeadlineMs: 1_200, log: () => undefined },
+  );
+  const elapsedMs = Date.now() - started;
+  assert.equal(r, null, 'total deadline exhausted -> local fallback');
+  assert.equal(posts, 2, 'ambiguous retry happened inside the same budget');
+  assert.ok(elapsedMs >= 1_000, `budget actually spent (${String(elapsedMs)}ms)`);
+  assert.ok(elapsedMs < 2_200, `retry must not get a fresh deadline (${String(elapsedMs)}ms)`);
+  srv.close();
+  await fs.rm(projClean, { recursive: true, force: true });
+});
+await check('REAUDIT W5: verify client never transmits a <32-char secret', async () => {
+  assert.equal(VERIFY_WORKER_SECRET_MIN_LENGTH, 32);
+  const w = await stubWorker((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ exitCode: 0, stdout: 'ok', stderr: '', durationMs: 5 }));
+  });
+  const logs: string[] = [];
+  assert.equal(
+    await remoteVerify({ kind: 'build', projectDir: proj }, { workerUrl: w.url, secret: 'short-secret', log: (m) => logs.push(m) }),
+    null,
+    'short secret falls back local',
+  );
+  assert.equal(w.hits(), 0, 'short secret: no POST (and no health-gated send) reaches the worker');
+  assert.ok(logs.some((m) => m.includes('shorter than 32')), logs.join(' | '));
+  assert.equal(await pingWorkerHealth({ workerUrl: w.url, secret: 'short-secret', log: () => undefined }), false);
+  // Exactly 32 chars is configured and sends.
+  const ok = await remoteVerify(
+    { kind: 'build', projectDir: proj },
+    { workerUrl: w.url, secret: 'x'.repeat(32), log: () => undefined },
+  );
+  assert.ok(ok);
+  assert.equal(w.hits(), 1);
+  w.close();
 });
 
 await fs.rm(proj, { recursive: true, force: true });

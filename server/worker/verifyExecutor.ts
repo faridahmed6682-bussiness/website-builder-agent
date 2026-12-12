@@ -198,15 +198,25 @@ function isKeysOnlyEnvStub(contentB64: string): boolean {
 
 const DEP_NAME_RE = /^(@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/;
 
-const NON_REGISTRY_SPEC_RE =
-  /^(file:|link:|portal:|workspace:|git\+|git:|github:|gitlab:|bitbucket:|https?:|ftp:|ssh:|git@|\.\.?\/|\/|~\/)/i;
+/** Any `scheme:` prefix. `npm:` is peeled before this runs, so every
+ * remaining scheme (file:/link:/workspace:/git+https:/catalog:/jsr:/
+ * patch:/…) is non-registry by construction — fail closed instead of
+ * enumerating schemes npm happens to reject today. */
+const SPEC_SCHEME_RE = /^[A-Za-z][A-Za-z0-9+.-]*:/;
 
-/** One dependency spec must be a registry version/range/tag. AUDIT1
- * F2: an `npm:` alias hides its real spec after the aliased name's
- * LAST '@' (`npm:y@file:../secret`, `npm:@scope/y@https://…`), so
- * the anchored prefix check must run on that inner spec (recursively
- * — aliases can nest), not on `y@file:…`. A bare `name@<bad-spec>`
- * value gets the same suffix check. */
+/** One dependency spec must be a registry version/range/tag.
+ * AUDIT1 F2: an `npm:` alias hides its real spec after the aliased
+ * name's LAST '@' (`npm:y@file:../secret`, `npm:@scope/y@https://…`),
+ * so the check must run on that inner spec (recursively — aliases
+ * can nest), not on `y@file:…`; the alias NAME is the one place a
+ * '/' is legitimate (the scope separator) and is validated as a
+ * plain registry name. REAUDIT B1: everywhere else a registry
+ * version/range/tag never contains '/' or '\' — npm reads a
+ * multi-slash spec (`a/../../secret`) as a LOCAL DIRECTORY and
+ * symlinks it into node_modules from outside the job dir, and the
+ * old one-slash git-shorthand regex missed exactly that shape. So
+ * reject any slash/backslash outright, plus any unknown scheme.
+ * A bare `name@<spec>` value gets the same suffix check. */
 function assertRegistrySpec(name: string, rawSpec: string): void {
   const v = rawSpec.trim();
   const reject = (): never => {
@@ -218,23 +228,22 @@ function assertRegistrySpec(name: string, rawSpec: string): void {
     const inner = v.slice(4).trim();
     const at = inner.lastIndexOf('@');
     if (at > 0) {
-      // Aliased package name must itself be a plain registry name.
+      // Aliased package name must itself be a plain registry name
+      // (its scope slash is the only slash allowed anywhere).
       if (!DEP_NAME_RE.test(inner.slice(0, at))) reject();
       assertRegistrySpec(name, inner.slice(at + 1));
-    } else if (NON_REGISTRY_SPEC_RE.test(inner) || inner.includes('://') || !DEP_NAME_RE.test(inner)) {
+    } else if (!DEP_NAME_RE.test(inner)) {
       reject();
     }
     return;
   }
-  if (NON_REGISTRY_SPEC_RE.test(v) || v.includes('://')) reject();
-  // Bare git shorthand (`user/repo`, `user/repo#branch`) and scp-like
-  // (`git@host:user/repo`) specs are git fetches, not registry ranges.
-  if (/^[A-Za-z0-9][\w.-]*\/[\w.-]+(?:#.*)?$/.test(v)) reject();
-  if (/^[\w.-]+@[\w.-]+:/.test(v)) reject();
-  // `y@file:../secret` without the npm: prefix: npm would not treat
-  // this as a plain range either — check the suffix after last '@'.
+  if (v.includes('/') || v.includes('\\')) reject();
+  if (SPEC_SCHEME_RE.test(v)) reject();
+  // scp-like git (`git@host:user/repo` — slash already rejects it,
+  // this covers the colon form) and any other `name@<bad-spec>`:
+  // check the suffix after the last '@' under the same rules.
   const at = v.lastIndexOf('@');
-  if (at > 0 && NON_REGISTRY_SPEC_RE.test(v.slice(at + 1).trim())) reject();
+  if (at > 0) assertRegistrySpec(name, v.slice(at + 1));
 }
 
 /** npm `overrides` values are specs too, nested by selector keys
@@ -356,17 +365,29 @@ export function validateVerifyJob(job: unknown): Required<Pick<VerifyJob, 'kind'
   // refuses the install path outright instead of skipping the check
   // (the old >16MB skip was the bypass). npm-shrinkwrap.json is
   // honoured by npm install exactly like package-lock.json.
-  for (const lockName of ['package-lock.json', 'npm-shrinkwrap.json']) {
-    const lockEntry = files.find((f) => f.path === lockName);
-    if (!lockEntry) continue;
+  // REAUDIT B1 residuals: scan lockfiles at ANY depth (a script may
+  // install inside a subdir), and reject non-registry `version`
+  // values too — an entry with `version: "file:…"`/`"https://…"`
+  // and no `resolved` was previously unscanned. A resolved registry
+  // version never contains '/' or '\' or a scheme.
+  for (const lockEntry of files) {
+    const lockName = lockEntry.path.split('/').pop() ?? lockEntry.path;
+    if (lockName !== 'package-lock.json' && lockName !== 'npm-shrinkwrap.json') continue;
     if (lockEntry.contentB64.length > 16 * 1024 * 1024) {
-      throw new VerifyValidationError(`${lockName} too large to verify (>16MB) — local fallback`);
+      throw new VerifyValidationError(`${lockEntry.path} too large to verify (>16MB) — local fallback`);
     }
     const lockText = Buffer.from(lockEntry.contentB64, 'base64').toString('utf8');
     for (const m of lockText.matchAll(/"resolved"\s*:\s*"([^"]*)"/g)) {
       if (!m[1].startsWith('https://registry.npmjs.org/')) {
         throw new VerifyValidationError(
-          `non-registry resolved URL in ${lockName} (${m[1].slice(0, 60)}) — local fallback`,
+          `non-registry resolved URL in ${lockEntry.path} (${m[1].slice(0, 60)}) — local fallback`,
+        );
+      }
+    }
+    for (const m of lockText.matchAll(/"version"\s*:\s*"([^"]*)"/g)) {
+      if (m[1].includes('/') || m[1].includes('\\') || SPEC_SCHEME_RE.test(m[1])) {
+        throw new VerifyValidationError(
+          `non-registry version in ${lockEntry.path} (${m[1].slice(0, 60)}) — local fallback`,
         );
       }
     }
@@ -1333,6 +1354,15 @@ export function executeVerifyJob(
     ensureDedupePruneTimer();
     promise.then(
       (result) => {
+        // REAUDIT B4: an ABORTED result is no verdict at all (the
+        // first attempt's disconnect is precisely what aborted the
+        // job) — never cache it, or the ambiguous-failure retry
+        // hits this entry and believes ABORTED. Evict like a throw
+        // so the retry re-executes fresh.
+        if (result.errorCode === 'ABORTED') {
+          if (dedupe.get(job.jobId as string) === entry) dedupe.delete(job.jobId as string);
+          return;
+        }
         entry.expiresAt = Date.now() + VERIFY_DEDUPE_TTL_MS;
         entry.bytes = result.stdout.length + result.stderr.length;
         pruneDedupe();
@@ -1556,6 +1586,8 @@ export type VerifyFidelityDrop =
   | 'exec-bit'
   | 'secret-file'
   | 'env-stub'
+  | 'skipped-dir'
+  | 'non-file'
   | 'changed-during-collect';
 
 /**
@@ -1609,15 +1641,33 @@ export async function collectProjectFiles(
       const rel = relDir ? `${relDir}/${entry.name}` : entry.name;
       if (entry.isSymbolicLink()) {
         // A symlinked node_modules/.git is the worker-supplied tree
-        // by design, not a fidelity loss; any other symlink is.
-        if (!COLLECT_SKIP_DIRS.has(entry.name)) drops.add('symlink');
+        // by design, not a fidelity loss; any other symlink is
+        // (REAUDIT B2: a symlinked dist/.next/… drops its target's
+        // contents exactly like the real dir does).
+        if (entry.name !== 'node_modules' && entry.name !== '.git') {
+          drops.add(COLLECT_SKIP_DIRS.has(entry.name) ? 'skipped-dir' : 'symlink');
+        }
         continue;
       }
       if (entry.isDirectory()) {
-        if (!COLLECT_SKIP_DIRS.has(entry.name)) stack.push({ rel, depth: depth + 1 });
+        if (COLLECT_SKIP_DIRS.has(entry.name)) {
+          // REAUDIT B2: dist/.next/.cache/coverage are skipped at
+          // any depth, so the remote tree lacks files the local
+          // project has (src importing ../dist/data.json) — a
+          // remote failure under that drop is advisory, never
+          // believed. node_modules/.git are worker-supplied /
+          // irrelevant by design and stay exempt.
+          if (entry.name !== 'node_modules' && entry.name !== '.git') drops.add('skipped-dir');
+        } else {
+          stack.push({ rel, depth: depth + 1 });
+        }
         continue;
       }
-      if (!entry.isFile()) continue;
+      if (!entry.isFile()) {
+        // FIFO/socket/device: cannot ride the payload (REAUDIT B2).
+        drops.add('non-file');
+        continue;
+      }
       // Never ship secrets to the worker (M4 denylist).
       if (isSecretFileName(entry.name)) {
         // Root .env* (not .env.example): harvest key names for the stub.
@@ -1687,10 +1737,25 @@ export interface RemoteVerifyOptions {
   secret?: string;
   /** Wake-retry budget for health/502/503 (default 75s). Tests shrink it. */
   wakeBudgetMs?: number;
+  /** Total deadline across wake + all POST attempts (default
+   * VERIFY_TOTAL_DEADLINE_CAP_MS). Tests shrink it. */
+  totalDeadlineMs?: number;
   log?: (message: string) => void;
   /** Caller abort: stops health retries and aborts the in-flight POST. */
   signal?: AbortSignal;
 }
+
+/** Minimum shared-secret length, mirroring the worker's
+ * WORKER_SECRET_MIN_LENGTH (internalRoutes) and the MCP client's
+ * floor — not imported, so the API bundle never pulls the worker
+ * routes in. REAUDIT W5: the verify client previously had no
+ * floor, so a short secret + project files POSTed to any host
+ * faking worker health. */
+export const VERIFY_WORKER_SECRET_MIN_LENGTH = 32;
+
+// Short-secret loud log, once per worker base per process. The
+// secret value itself is never logged.
+const notedShortVerifySecrets = new Set<string>();
 
 function workerConfig(
   opts?: RemoteVerifyOptions,
@@ -1706,6 +1771,20 @@ function workerConfig(
   const validated = validateWorkerUrl(url);
   if (!validated) {
     noteInvalidWorkerUrl(url, log ?? ((m: string) => console.warn(m)));
+    return null;
+  }
+  // REAUDIT W5: enforce the >=32-char floor client-side, before
+  // anything is sent — a short, guessable secret (and the project
+  // payload) must never reach a host that merely fakes the
+  // unauthenticated health body. Loud, once per base, local
+  // fallback — same shape as the MCP client.
+  if (secret.length < VERIFY_WORKER_SECRET_MIN_LENGTH) {
+    if (!notedShortVerifySecrets.has(validated.base)) {
+      notedShortVerifySecrets.add(validated.base);
+      (log ?? ((m: string) => console.warn(m)))(
+        `[worker-fallback] WORKER_SHARED_SECRET is shorter than ${String(VERIFY_WORKER_SECRET_MIN_LENGTH)} characters — remote verify disabled, executing locally; set the same >=${String(VERIFY_WORKER_SECRET_MIN_LENGTH)}-character secret on both services to re-enable the worker`,
+      );
+    }
     return null;
   }
   return { base: validated.base, secret };
@@ -1734,7 +1813,9 @@ export async function pingWorkerHealth(
   return outcome === 'worker';
 }
 
-const FALLBACK_ERROR_CODES = new Set(['INSTALL_FAILED', 'RUNNER_UNAVAILABLE', 'BUSY']);
+// REAUDIT B4: ABORTED is no verdict (job killed by a disconnect),
+// never a believed failure — fall back local like BUSY.
+const FALLBACK_ERROR_CODES = new Set(['INSTALL_FAILED', 'RUNNER_UNAVAILABLE', 'BUSY', 'ABORTED']);
 
 /** Deps-copy allowance inside the POST deadline (closure copy is
  * bounded per package; a full toolchain closure is seconds, this is
@@ -1743,6 +1824,18 @@ const VERIFY_COPY_ALLOWANCE_MS = 60_000;
 /** Longest script budget a queued-ahead job can hold (build). */
 const VERIFY_MAX_SCRIPT_MS = 180_000;
 
+/** REAUDIT B4: hard cap on the TOTAL remote-verify deadline —
+ * wake + every POST attempt share this one budget (remaining-time,
+ * never a fresh per-attempt deadline). The uncapped queue math
+ * below is ~74 min per attempt and retries tripled it (~3.7 h
+ * pinned in one verify call, verdict describing an hour-old tree,
+ * dedupe long expired so the retry re-executed anyway). 20 min
+ * still covers wake + a realistic queue + double install + the
+ * longest script; past it the caller falls back local (the named
+ * trade: a still-queued remote job may finish beside the local
+ * run — bounded, and ABORTED results are never dedupe-cached). */
+export const VERIFY_TOTAL_DEADLINE_CAP_MS = 20 * 60_000;
+
 /**
  * AUDIT2 F3: the POST deadline must cover everything the worker may
  * legitimately spend before answering — wake, QUEUE WAIT behind a
@@ -1750,17 +1843,19 @@ const VERIFY_MAX_SCRIPT_MS = 180_000;
  * retry, and the script itself. The old wake+install+timeout
  * deadline aborted still-running jobs, then the caller re-ran the
  * identical build/test locally (double execution + double RAM peak,
- * local verdict racing the remote one). The bound is long in the
- * worst case; the caller's abort signal still cancels promptly, and
- * a wedged worker is prevented worker-side (force-settle), so this
- * deadline is a correctness bound, not the liveness mechanism.
+ * local verdict racing the remote one). REAUDIT B4 caps the total
+ * at VERIFY_TOTAL_DEADLINE_CAP_MS; remoteVerify spends it as one
+ * remaining-time budget across wake and all retries.
  */
 export function verifyPostDeadlineMs(wakeBudgetMs: number, timeoutMs: number): number {
   const perJobAhead =
     VERIFY_COPY_ALLOWANCE_MS + 2 * VERIFY_INSTALL_TIMEOUT_MS + VERIFY_MAX_SCRIPT_MS;
   const ownJob =
     VERIFY_COPY_ALLOWANCE_MS + 2 * VERIFY_INSTALL_TIMEOUT_MS + timeoutMs;
-  return wakeBudgetMs + VERIFY_MAX_QUEUE * perJobAhead + ownJob + 30_000;
+  return Math.min(
+    wakeBudgetMs + VERIFY_MAX_QUEUE * perJobAhead + ownJob + 30_000,
+    VERIFY_TOTAL_DEADLINE_CAP_MS,
+  );
 }
 
 /** Read a worker response body with a hard byte cap (M5): a buggy or
@@ -1815,6 +1910,8 @@ function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
  * retries the same jobId (dedupe = same execution) twice before any
  * local fallback, so local re-execution beside a still-running
  * remote job needs the worker unreachable across all retries.
+ * REAUDIT B4: that deadline is capped (20 min) and spent as ONE
+ * remaining-time budget across wake + all attempts.
  * AUDIT2 F1: a failure verdict under fidelity drops (advisory) also
  * falls back to local rather than being believed.
  */
@@ -1861,6 +1958,16 @@ export async function remoteVerify(
     const wakeBudgetMs = opts?.wakeBudgetMs ?? VERIFY_WAKE_BUDGET_MS;
     const startedAt = Date.now();
     const elapsed = (): number => Date.now() - startedAt;
+    // REAUDIT B4: ONE total budget across wake + every POST
+    // attempt. Each attempt gets only the remaining time — an
+    // ambiguous-failure retry never starts a fresh full deadline.
+    const totalBudgetMs = Math.min(
+      verifyPostDeadlineMs(wakeBudgetMs, timeoutMs),
+      typeof opts?.totalDeadlineMs === 'number' && Number.isFinite(opts.totalDeadlineMs) && opts.totalDeadlineMs > 0
+        ? opts.totalDeadlineMs
+        : Number.POSITIVE_INFINITY,
+    );
+    const remainingMs = (): number => totalBudgetMs - elapsed();
 
     // Phase 1 (pre-POST): health-ping until the worker is awake or the
     // wake budget ends. The job has not been sent, so retrying here
@@ -1872,7 +1979,7 @@ export async function remoteVerify(
       // P15 preflight: health must prove role=worker before the
       // secret-bearing POST below is ever sent to this base.
       const health = await probeWorkerHealth(cfg.base, {
-        timeoutMs: Math.min(10_000, Math.max(250, wakeBudgetMs - elapsed())),
+        timeoutMs: Math.min(10_000, Math.max(250, wakeBudgetMs - elapsed()), Math.max(250, remainingMs())),
         signal: opts?.signal,
       });
       if (health === 'worker') break;
@@ -1889,7 +1996,7 @@ export async function remoteVerify(
         recordWorkerFailure(cfg.base, 'health-unreachable', log);
         return null;
       }
-      const waitMs = Math.min(backoffMs, wakeBudgetMs - elapsed());
+      const waitMs = Math.min(backoffMs, wakeBudgetMs - elapsed(), remainingMs());
       if (waitMs <= 0) {
         log(`[worker-fallback] [verify-rpc] wake budget exhausted — local fallback (${job.kind})`);
         recordWorkerFailure(cfg.base, 'wake-budget-exhausted', log);
@@ -1911,7 +2018,15 @@ export async function remoteVerify(
     let ambiguousRetries = 0;
     for (;;) {
       if (opts?.signal?.aborted) return null;
-      const attemptTimeoutMs = verifyPostDeadlineMs(wakeBudgetMs, timeoutMs);
+      // REAUDIT B4: remaining-time budget — retries share the one
+      // total deadline; exhausted means local fallback, not a
+      // fresh attempt clock.
+      const attemptTimeoutMs = remainingMs();
+      if (attemptTimeoutMs <= 0) {
+        log(`[worker-fallback] [verify-rpc] total deadline (${String(totalBudgetMs)}ms) exhausted — local fallback (${job.kind})`);
+        recordWorkerFailure(cfg.base, 'deadline-exceeded', log);
+        return null;
+      }
       let res: Response | null = null;
       let networkError = '';
       try {
@@ -2018,11 +2133,14 @@ export async function remoteVerify(
         res === null &&
         !opts?.signal?.aborted &&
         !/redirect/i.test(networkError) &&
-        ambiguousRetries < 2
+        ambiguousRetries < 2 &&
+        remainingMs() > 0
       ) {
         ambiguousRetries += 1;
         log(`[verify-rpc] ambiguous POST failure (${networkError}) — retry same jobId ${String(ambiguousRetries)}/2 (${job.kind})`);
-        await abortableSleep(Math.min(backoffMs, 5_000), opts?.signal);
+        // Sleep at most half the remaining budget: the retry
+        // attempt itself must still get time inside the deadline.
+        await abortableSleep(Math.min(backoffMs, 5_000, Math.max(0, remainingMs() / 2)), opts?.signal);
         backoffMs = Math.min(backoffMs * 2, 30_000);
         continue;
       }
@@ -2038,7 +2156,7 @@ export async function remoteVerify(
         }
         return null;
       }
-      const waitMs = Math.min(backoffMs, wakeBudgetMs - elapsed());
+      const waitMs = Math.min(backoffMs, wakeBudgetMs - elapsed(), remainingMs());
       if (waitMs <= 0) {
         log(`[worker-fallback] [verify-rpc] wake budget exhausted — local fallback (${job.kind})`);
         recordWorkerFailure(cfg.base, 'wake-budget-exhausted', log);

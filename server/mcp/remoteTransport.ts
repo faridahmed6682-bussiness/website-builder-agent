@@ -483,6 +483,29 @@ async function postMcpRpc(
     await res.body?.cancel().catch(() => undefined);
     return { kind: 'not-executed', reason: `http-${res.status}` };
   }
+  if (res.status === 503) {
+    // REAUDIT B3: the worker body budget answers 503
+    // {errorCode:'BUSY'} after draining-and-discarding the body
+    // before any handler ran — the job provably never executed,
+    // so this is not-executed (local fallback, no circuit count
+    // via recordRpcOutcome), mirroring verify. A bare wake-class
+    // 503 (gateway, no BUSY code) stays unknown: it may have
+    // reached the worker. Body read is capped like any response.
+    let busy = false;
+    try {
+      const text = await readCappedResponseText(res);
+      if (text !== null) {
+        const parsed = JSON.parse(text) as unknown;
+        busy = Boolean(
+          parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+          && (parsed as Record<string, unknown>).errorCode === 'BUSY',
+        );
+      }
+    } catch { /* unparseable 503 body: wake-class, stays unknown */ }
+    return busy
+      ? { kind: 'not-executed', reason: 'worker-busy' }
+      : { kind: 'unknown', reason: 'http-503' };
+  }
   if (!res.ok) {
     await res.body?.cancel().catch(() => undefined);
     return { kind: 'unknown', reason: `http-${res.status}` };
@@ -521,7 +544,8 @@ function logFallback(serverId: string, op: 'list' | 'call', reason: string): voi
 
 /** Feed a POST outcome to the P15 circuit breaker and the awake
  * stamp. Job-level refusals from a live worker (400/413/429,
- * ok:false envelope, notExecuted results) do not count and keep
+ * 503-BUSY body budget, ok:false envelope, notExecuted results)
+ * do not count and keep
  * the stamp; auth/route/5xx/network failures count and clear it,
  * so the next RPC re-probes health instead of blind-POSTing
  * inside the 60 s window (AUDIT2 F5). A successful round-trip
