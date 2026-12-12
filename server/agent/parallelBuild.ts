@@ -1263,6 +1263,18 @@ export function diagnoseCoderOutput(text: string, allowedFiles: string[]): Coder
 }
 
 /**
+ * RAM Wave2 S11: the 500-char rawPreview kept in partResults (which
+ * outlives the run) must be a COPY, not a slice — V8 sliced strings
+ * retain their whole parent, so `text.slice(0, 500)` could keep an
+ * entire Antigravity-size coder output alive via its preview.
+ * split('')/join('') rebuilds a fresh flat string (code-unit exact,
+ * lone surrogates at the cut preserved) at trivial cost for 500 chars.
+ */
+export function rawPreviewOf(text: string): string {
+  return (text || '').slice(0, 500).split('').join('');
+}
+
+/**
  * Lease holder id for one parallel-build run — ONE holder per run (not
  * per coder): every coder key is leased under the run's holder and
  * released in runParallelCoders' finally with the same holder. Stable
@@ -1814,20 +1826,17 @@ export async function runParallelCoders(opts: {
     };
     logMemoryUsage(`parallel-build session=${opts.sessionId} spawning ${String(n)} coders in memory-capped waves, ${parts.map((p) => p.title).join(' | ')} ${heapLimitSummary()}`);
 
-    // Snapshot previous index.html and prepare merge helpers BEFORE Pass 1 so
-    // disjoint coders can merge and update UI immediately as each finishes.
+    // Prepare merge helpers BEFORE Pass 1 so disjoint coders can merge
+    // and update UI immediately as each finishes. RAM Wave2 S11: the
+    // previous index.html is NOT read here — it is only needed at
+    // preview-restore time when no part owned/wrote index.html, so it
+    // is read lazily there instead of being held for the whole run
+    // (and not read at all in the common index-owning build).
     const writtenFiles: string[] = [];
     const partResults: ParallelCoderPartResult[] = new Array(n);
     let previewUrl: string | undefined;
     let deployedHtml: string | undefined;
     let indexContent: string | undefined;
-    let previousIndexContent: string | undefined;
-    try {
-      const prevPath = opts.sessionId
-        ? path.join(process.cwd(), 'projects', opts.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_'), 'index.html')
-        : path.join(process.cwd(), 'projects', 'index.html');
-      previousIndexContent = await fs.readFile(prevPath, 'utf-8');
-    } catch { /* no previous index — nothing to restore */ }
 
     const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null;
     const safeSession = (opts.sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
@@ -2083,7 +2092,48 @@ export async function runParallelCoders(opts: {
     const retryableErrorByPart: Array<string | undefined> = new Array(n);
     const perFileErrorsByPart: Array<Record<string, string>> = Array.from({ length: n }, () => ({}));
     const deterministicErrorFilesByPart: Array<string[]> = Array.from({ length: n }, () => []);
-    const lastTextByPart: Array<string | null> = new Array(n).fill(null);
+    // RAM Wave2 S11 (drop-at-merge): after a part merges, its full
+    // coder text is replaced by just the diagnosis + copied 500-char
+    // preview below — the retry pass reads only those, so a finished
+    // coder's whole output (up to 8 MiB for Antigravity) no longer
+    // sits in heap across later waves / the retry pass, and the next
+    // wave's cap re-measure is not inflated by it. Token accounting
+    // is likewise captured at merge time (ledgerByPart) so the usage
+    // ledger never needs the text or user prompt again.
+    interface RetainedCoderOutput {
+      diagnosis: CoderOutputDiagnosis | null;
+      rawPreview: string;
+    }
+    const retainedByPart: Array<RetainedCoderOutput | null> = new Array(n).fill(null);
+    interface CoderLedgerEntry {
+      model: string;
+      promptTokens: number;
+      completionTokens: number;
+      cachedTokens?: number;
+      estimated: boolean;
+      keyName: string;
+      groupName?: string;
+    }
+    const ledgerByPart: Array<CoderLedgerEntry | null> = new Array(n).fill(null);
+    const recordLedger = (i: number, v: WorkerCallOutput): void => {
+      if (ledgerByPart[i]) return;
+      ledgerByPart[i] = {
+        model: v.model,
+        promptTokens: v.usage?.prompt_tokens ?? estimateTokens(v.userPrompt),
+        completionTokens: v.usage?.completion_tokens ?? estimateTokens(v.text),
+        cachedTokens: v.usage?.cached_tokens,
+        estimated: !v.usage,
+        keyName: v.keyId ?? keyForPart(i).id,
+        ...(keyForPart(i).group ? { groupName: keyForPart(i).group } : {}),
+      };
+    };
+    const dropFullText = (i: number): void => {
+      const item = settled[i];
+      if (item?.status === 'fulfilled') {
+        item.value.text = '';
+        item.value.userPrompt = '';
+      }
+    };
 
     // Gate overlapping parts on earlier overlapping parts so part-0 ownership
     // stays deterministic (Scenario G), while disjoint parts merge immediately!
@@ -2191,7 +2241,11 @@ export async function runParallelCoders(opts: {
               completionTokens: fulfilled ? (fulfilled.usage?.completion_tokens ?? estimateTokens(fulfilled.text || '')) : 0,
               estimated: fulfilled ? !fulfilled.usage : false,
             };
+            // S11: capture token accounting now, while the text and
+            // prompt still exist; both are dropped at merge below.
+            if (fulfilled) recordLedger(i, fulfilled);
             if (opts.isCancelled?.()) {
+              dropFullText(i);
               partResults[i] = { ...base, status: 'skipped' };
               emitCoderStep(
                 i,
@@ -2210,7 +2264,7 @@ export async function runParallelCoders(opts: {
                   ? reason
                   : 'coder call failed';
               for (const f of part.files) markFailed(f);
-              lastTextByPart[i] = null;
+              retainedByPart[i] = null;
               wroteAnyByPart[i] = false;
               retryableErrorByPart[i] = undefined;
               perFileErrorsByPart[i] = {};
@@ -2229,8 +2283,8 @@ export async function runParallelCoders(opts: {
               });
               return;
             }
-            lastTextByPart[i] = item.value.text;
-            const merged = await mergePart(i, item.value.text, 1, durationMs);
+            const text = item.value.text;
+            const merged = await mergePart(i, text, 1, durationMs);
             const wroteAny = merged.wroteAny;
             // L3: every file already written by an overlapping coder —
             // the part is done (its files are on disk), not failed.
@@ -2240,8 +2294,13 @@ export async function runParallelCoders(opts: {
             retryableErrorByPart[i] = merged.retryableError;
             perFileErrorsByPart[i] = merged.perFileErrors;
             deterministicErrorFilesByPart[i] = merged.deterministicErrorFiles;
+            // S11: diagnose ONCE at merge (the retry reads the stored
+            // diagnosis, never the full text again) and keep only the
+            // copied 500-char preview.
+            const diagnosis = done ? null : diagnoseCoderOutput(text, part.files);
+            const preview = done ? '' : rawPreviewOf(text);
             if (!done) {
-              console.warn(`[parallel-build] coder ${String(i + 1)}/${String(n)} (${key.id}, ${fulfilled?.model ?? 'unknown'}) wrote nothing — ${merged.writeError ?? diagnoseCoderOutput(item.value.text, part.files).hint}`);
+              console.warn(`[parallel-build] coder ${String(i + 1)}/${String(n)} (${key.id}, ${fulfilled?.model ?? 'unknown'}) wrote nothing — ${merged.writeError ?? diagnosis?.hint ?? 'coder wrote nothing'}`);
             }
             const firstReasons = [...new Set(Object.values(merged.perFileErrors))];
             partResults[i] = {
@@ -2252,11 +2311,15 @@ export async function runParallelCoders(opts: {
               ...(done ? {} : {
                 failureReason: firstReasons.length > 0
                   ? firstReasons.join('; ')
-                  : (merged.writeError ?? diagnoseCoderOutput(item.value.text, part.files).hint),
+                  : (merged.writeError ?? diagnosis?.hint ?? 'coder wrote nothing'),
                 ...(Object.keys(merged.perFileErrors).length > 0 ? { perFileReasons: merged.perFileErrors } : {}),
-                rawPreview: item.value.text.slice(0, 500),
+                rawPreview: preview,
               }),
             };
+            // S11 drop-at-merge: a done part retains nothing; a failed
+            // part retains only diagnosis + preview for its retry.
+            retainedByPart[i] = done ? null : { diagnosis, rawPreview: preview };
+            dropFullText(i);
             const partDoneCount = part.files.filter((f) => isWritten(f)).length;
             opts.sendEvent?.({
               type: 'action',
@@ -2273,6 +2336,22 @@ export async function runParallelCoders(opts: {
           const msg = err instanceof Error ? err.message : String(err);
           const wroteSomething = part.files.some((f) => isWritten(f));
           wroteAnyByPart[i] = wroteSomething;
+          // S11: a merge/callback throw must not lose the ledger entry
+          // or the retry diagnosis, and must not leave the full text
+          // retained either — capture both, then drop the text.
+          {
+            const item = settled[i];
+            if (item?.status === 'fulfilled') {
+              recordLedger(i, item.value);
+              if (!wroteSomething && !retainedByPart[i] && partResults[i]?.status !== 'skipped') {
+                retainedByPart[i] = {
+                  diagnosis: diagnoseCoderOutput(item.value.text, part.files),
+                  rawPreview: rawPreviewOf(item.value.text),
+                };
+              }
+              dropFullText(i);
+            }
+          }
           if (!partResults[i]) {
             for (const f of part.files) if (!isWritten(f)) markFailed(f);
             partResults[i] = {
@@ -2349,43 +2428,24 @@ export async function runParallelCoders(opts: {
 
       const ledger = opts.usageLedger;
       if (ledger) {
-        settled.forEach((s, i) => {
-          if (!s || s.status !== 'fulfilled') return;
-          const v = s.value;
-          const u = v.usage;
+        // S11: entries were captured at merge time (recordLedger) —
+        // the full texts/prompts are already dropped by now.
+        ledgerByPart.forEach((entry, i) => {
+          if (!entry) return;
           addLlmStep(ledger, {
-            kind: 'llm', agent: 'parallel-coder', model: v.model, tier: costTierOfModel(v.model),
-            promptTokens: u?.prompt_tokens ?? estimateTokens(v.userPrompt),
-            completionTokens: u?.completion_tokens ?? estimateTokens(v.text),
-            cachedTokens: u?.cached_tokens,
-            estimated: !u, note: `parallel coder ${String(i + 1)}/${String(n)} — ${parts[i].title}`,
-            keyName: v.keyId ?? keyForPart(i).id,
-            ...(keyForPart(i).group ? { groupName: keyForPart(i).group } : {}),
+            kind: 'llm', agent: 'parallel-coder', model: entry.model, tier: costTierOfModel(entry.model),
+            promptTokens: entry.promptTokens,
+            completionTokens: entry.completionTokens,
+            cachedTokens: entry.cachedTokens,
+            estimated: entry.estimated, note: `parallel coder ${String(i + 1)}/${String(n)} — ${parts[i].title}`,
+            keyName: entry.keyName,
+            ...(entry.groupName ? { groupName: entry.groupName } : {}),
           });
         });
       }
 
-      // Memory-fix round S1 (2026-12-10): drop a finished coder's
-      // retained full texts promptly. settled[i].value.text (the whole
-      // response, up to the 32k-token cap) and lastTextByPart[i] (a
-      // second full copy, kept for retry diagnosis) otherwise live
-      // until runParallelCoders returns — while the remaining coders
-      // still run. partResults already carries the 500-char preview,
-      // the ledger above already read the texts, and the merge already
-      // ran, so nothing below needs them for a part that wrote
-      // successfully. A failed part's copy is kept ONLY until the retry
-      // decision (failedIdx) is made — see below.
-      const dropRetainedText = (i: number): void => {
-        const item = settled[i];
-        if (item?.status === 'fulfilled') item.value.text = '';
-        lastTextByPart[i] = null;
-      };
-      // A part that merged successfully needs its texts no more — free
-      // them before the retry pass, so a finished coder's full text
-      // does not sit in heap while the retries run.
-      wroteAnyByPart.forEach((wrote, i) => {
-        if (wrote) dropRetainedText(i);
-      });
+      // S11: full texts were already dropped at merge time (above);
+      // failed parts retain only diagnosis + preview for the retry.
 
       if (opts.isCancelled?.()) {
         // L2: coders already ran (and may have written files) by this
@@ -2438,16 +2498,14 @@ export async function runParallelCoders(opts: {
       const hasRetryableFile = parts[i].files.some((f) => !denied.has(f) && !isWritten(f));
       return hasRetryableFile ? i : -1;
     }).filter((i) => i >= 0);
-    // Memory-fix round S1: a failed part that will NOT be retried needs
-    // its diagnosis copy no more — the retry decision (failedIdx) is
-    // made, and partResults already carries the failure reason +
-    // 500-char preview. Retried parts keep theirs: the retry pass reads
-    // lastTextByPart[i] for its diagnosis (and, on retry failure, for
-    // the rawPreview).
+    // S11: a failed part that will NOT be retried needs its retained
+    // diagnosis no more (partResults carries reason + preview).
+    // Retried parts keep theirs: the retry reads the stored diagnosis
+    // (and, on retry failure, the stored rawPreview).
     {
       const retrySet = new Set(failedIdx);
-      wroteAnyByPart.forEach((wrote, i) => {
-        if (!wrote && !retrySet.has(i)) dropRetainedText(i);
+      retainedByPart.forEach((retained, i) => {
+        if (retained && !retrySet.has(i)) retainedByPart[i] = null;
       });
     }
     if (failedIdx.length && !opts.isCancelled?.()) {
@@ -2490,13 +2548,12 @@ export async function runParallelCoders(opts: {
       // Memory-fix round S1 (2026-12-10): the retry pass is wave-batched,
       // so a burst of simultaneous retries cannot re-create the peak the
       // cap just avoided. R2-P1-S02-M2: the wave size is re-measured per
-      // wave (acquireWaveSlots), NOT the launch-time size — heap is at its
-      // post-first-pass highest here and failed parts deliberately retain
-      // their full texts. The retry always runs on the cheap CHAT chain,
-      // so the first-attempt wave size (Antigravity reserve when the
-      // first attempt was Antigravity) is conservative for it. Results
-      // are collected in failedIdx order, exactly as Promise.allSettled
-      // over the whole list returned them.
+      // wave (acquireWaveSlots), NOT the launch-time size. S11: failed
+      // parts retain only diagnosis + preview here, and each retry wave
+      // merges (dropping its texts) before the next wave launches. The
+      // retry always runs on the cheap CHAT chain, so the first-attempt
+      // wave size (Antigravity reserve when the first attempt was
+      // Antigravity) is conservative for it.
       const retryOnePartInner = async (i: number, p: number): Promise<{ text: string; model: string; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_tokens?: number }; keyId?: string; provider?: string; userPrompt: string; startedAt: number; endedAt: number }> => {
         const s = Date.now();
         retryStartedAt[p] = s;
@@ -2509,8 +2566,9 @@ export async function runParallelCoders(opts: {
           'running',
           withGroup(`${renderFileSummary(i)} · retrying missing files`, spare?.group ?? keyForPart(i)?.group),
         );
-        const firstText = lastTextByPart[i];
-        const diagnosis = firstText !== null ? diagnoseCoderOutput(firstText, parts[i].files) : null;
+        // S11: diagnosis was computed at first-attempt merge time;
+        // the full first-attempt text is long dropped.
+        const diagnosis = retainedByPart[i]?.diagnosis ?? null;
         // PAR-M2: retry only files that are neither written nor
         // deterministically denied — a denied file is never re-asked
         // (it would be denied again), and a written file is never
@@ -2575,75 +2633,30 @@ export async function runParallelCoders(opts: {
           throw err;
         }
       };
-      const retrySettled: Array<PromiseSettledResult<Awaited<ReturnType<typeof retryOnePart>>>> = [];
+      // RAM Wave2 S11: each retry wave is MERGED (and its full texts
+      // dropped) before the next wave launches — retry outputs no
+      // longer accumulate across all waves alongside the first
+      // attempts. Merge order stays failedIdx order (waves are
+      // sequential, parts merge in wave order), slots are released
+      // before merging so other runs are not blocked by disk writes,
+      // and the next wave's cap re-measure sees the freed heap.
       // R2-P2-S02-M1: retries deferred by a 0 memory cap (never ran).
       // M2/L2: also deferred by the reservation-wait bound or a
       // stopped turn — the reason names which.
-      const deferredRetries = new Set<number>();
       let deferredRetryReason = 'retry deferred: memory cap reached';
-      // R2-P1-S02-M2 + R2-P2-S02-M1/M2: same per-wave slot acquisition
-      // as the first pass.
-      for (let w = 0; w < failedIdx.length;) {
-        const waveSize = await acquireWaveSlots(failedIdx.length - w);
-        if (waveSize === 0) {
-          if (runStopped()) deferredRetryReason = 'retry deferred: cancelled before launch';
-          for (let p = w; p < failedIdx.length; p++) {
-            deferredRetries.add(p);
-            retrySettled.push({ status: 'rejected', reason: new Error(deferredRetryReason) });
-          }
-          break;
-        }
-        try {
-          const wave = failedIdx.slice(w, w + waveSize);
-          const waveResults = await Promise.allSettled(wave.map((i, k) => retryOnePart(i, w + k)));
-          retrySettled.push(...waveResults);
-        } finally {
-          releaseWaveSlots(waveSize);
-        }
-        w += waveSize;
-      }
-      if (ledger) {
-        retrySettled.forEach((rs, p) => {
-          if (rs.status !== 'fulfilled') return;
-          const i = failedIdx[p];
-          const v = rs.value;
-          const u = v.usage;
-          addLlmStep(ledger, {
-            kind: 'llm', agent: 'parallel-coder', model: v.model, tier: costTierOfModel(v.model),
-            promptTokens: u?.prompt_tokens ?? estimateTokens(v.userPrompt),
-            completionTokens: u?.completion_tokens ?? estimateTokens(v.text),
-            // Slice 1: provider-reported cached input tokens, when reported.
-            cachedTokens: u?.cached_tokens,
-            estimated: !u, note: `parallel coder ${String(i + 1)}/${String(n)} — ${parts[i].title} (retry)`,
-            keyName: v.keyId ?? spareKeys[p]?.id ?? 'unpinned',
-            ...(spareKeys[p]?.group ? { groupName: spareKeys[p].group } : {}),
-          });
-        });
-      }
-      // L1: record which key each retried part's retry actually ran
-      // under — the retryCoderFn's reported key wins; else the pinned
-      // spare (the retry was pinned to it, so it is the key the attempt
-      // ran under even when the call itself failed). renderCompletionOutput
-      // reads this for attempt 2, so the completion line names chat +
-      // the spare key, not the first attempt's engine/key.
-      failedIdx.forEach((i, p) => {
-        const spare = spareKeys[p];
-        if (spare) retryKeyByPart.set(i, { provider: spare.provider, id: spare.id });
-      });
-      retrySettled.forEach((rs, p) => {
-        if (rs.status !== 'fulfilled') return;
-        const v = rs.value;
+      type RetrySettled = PromiseSettledResult<Awaited<ReturnType<typeof retryOnePart>>>;
+      const mergeRetryPart = async (p: number, rs: RetrySettled, deferred: boolean): Promise<void> => {
         const i = failedIdx[p];
-        if (v.keyId) {
-          retryKeyByPart.set(i, { provider: v.provider ?? spareKeys[p]?.provider ?? keyForPart(i).provider, id: v.keyId });
-        }
-      });
-      for (let p = 0; p < failedIdx.length; p++) {
-        const i = failedIdx[p];
-        const rs = retrySettled[p];
         const prev = partResults[i];
         const spareGroup = spareKeys[p]?.group;
-        if (deferredRetries.has(p)) {
+        const dropRetryText = (): void => {
+          if (rs.status === 'fulfilled') {
+            rs.value.text = '';
+            rs.value.userPrompt = '';
+          }
+          retainedByPart[i] = null;
+        };
+        if (deferred) {
           // M1: the retry never launched — not retried, files stay
           // failed for the serial main agent.
           partResults[i] = {
@@ -2661,7 +2674,8 @@ export async function runParallelCoders(opts: {
             );
           } catch { /* UI callback fault must not abort the loop */ }
           activeCoders.delete(i); // L1: never launched / merge settled
-          continue;
+          dropRetryText();
+          return;
         }
         // R2-P2-S02-M5: cancellation is re-checked at EVERY iteration —
         // Stop during the retry merge loop discards the remaining
@@ -2698,7 +2712,8 @@ export async function runParallelCoders(opts: {
             Math.max(0.1, (Date.now() - (retryStartedAt[p] ?? startedAt)) / 1000),
           );
           activeCoders.delete(i); // L1: cancelled retry is not running
-          continue;
+          dropRetryText();
+          return;
         }
         if (rs.status === 'rejected') {
           const reason: unknown = rs.reason;
@@ -2713,7 +2728,8 @@ export async function runParallelCoders(opts: {
             ...(spareGroup ? { groupName: spareGroup } : {}),
             // M28: keep the first attempt's reason alongside the retry's.
             failureReason: prev.failureReason ? `first attempt: ${prev.failureReason}; retry failed: ${reasonMsg.slice(0, 200)}` : `retry failed: ${reasonMsg.slice(0, 200)}`,
-            rawPreview: lastTextByPart[i]?.slice(0, 500) ?? '',
+            // S11: first attempt's copied preview, retained at merge.
+            rawPreview: retainedByPart[i]?.rawPreview ?? '',
           };
           // The retry produced nothing, so the files stay as attempt 1
           // left them (pending, never shown done) and are named missing.
@@ -2726,16 +2742,17 @@ export async function runParallelCoders(opts: {
             Math.max(0.1, (Date.now() - (retryStartedAt[p] ?? Date.now())) / 1000),
           );
           activeCoders.delete(i); // L1: rejected retry is not running
-          continue;
+          dropRetryText();
+          return;
         }
         const v = rs.value;
         const retryDurationMs = v.endedAt - v.startedAt;
-        lastTextByPart[i] = v.text;
+        const text = v.text;
         // R2-P2-S02-M4: a retry merge/callback throw fails only this
         // part (with its accounting), never the whole run.
         let merged: Awaited<ReturnType<typeof mergePart>>;
         try {
-          merged = await mergePart(i, v.text, 2, retryDurationMs, retryFilesByPart.get(i), spareGroup);
+          merged = await mergePart(i, text, 2, retryDurationMs, retryFilesByPart.get(i), spareGroup);
         } catch (err: unknown) {
           const msg = err instanceof Error ? err.message : String(err);
           const wroteSomething = parts[i].files.some((f) => isWritten(f));
@@ -2743,12 +2760,12 @@ export async function runParallelCoders(opts: {
             ...prev, retried: true, model: v.model,
             durationMs: prev.durationMs + retryDurationMs, endedAt: v.endedAt,
             promptTokens: prev.promptTokens + (v.usage?.prompt_tokens ?? estimateTokens(v.userPrompt)),
-            completionTokens: prev.completionTokens + (v.usage?.completion_tokens ?? estimateTokens(v.text)),
+            completionTokens: prev.completionTokens + (v.usage?.completion_tokens ?? estimateTokens(text)),
             estimated: prev.estimated || !v.usage,
             status: wroteSomething ? 'done' : 'failed',
             ...(wroteSomething ? {} : {
               failureReason: prev.failureReason ? `first attempt: ${prev.failureReason}; retry merge failed: ${msg.slice(0, 200)}` : `retry merge failed: ${msg.slice(0, 200)}`,
-              rawPreview: v.text.slice(0, 500),
+              rawPreview: rawPreviewOf(text),
             }),
           };
           try {
@@ -2758,7 +2775,8 @@ export async function runParallelCoders(opts: {
               Math.max(0.1, retryDurationMs / 1000));
           } catch { /* swallow repeat callback fault */ }
           activeCoders.delete(i); // L1: merge settled (threw) — not running
-          continue;
+          dropRetryText();
+          return;
         }
         if (spareGroup) {
           partResults[i] = { ...partResults[i], groupName: spareGroup };
@@ -2768,16 +2786,18 @@ export async function runParallelCoders(opts: {
         // retry is done, not failed.
         const doneElsewhere = !wroteAny && merged.allWrittenElsewhere;
         const done = wroteAny || doneElsewhere;
+        // S11: diagnose the retry output once, then drop its full text.
+        const diagnosis = done ? null : diagnoseCoderOutput(text, parts[i].files);
         if (!done) {
-          console.warn(`[parallel-build] coder ${String(i + 1)}/${String(n)} retry (${keyForPart(i).id}, ${v.model}) wrote nothing — ${merged.writeError ?? diagnoseCoderOutput(v.text, parts[i].files).hint}`);
+          console.warn(`[parallel-build] coder ${String(i + 1)}/${String(n)} retry (${keyForPart(i).id}, ${v.model}) wrote nothing — ${merged.writeError ?? diagnosis?.hint ?? 'coder wrote nothing'}`);
         }
         // M28: preserve the first attempt's reason alongside the retry's;
-        // slice rawPreview from the RETRY's text; estimated is true if
-        // EITHER attempt was estimated.
+        // rawPreview is the copied preview of the RETRY's text; estimated
+        // is true if EITHER attempt was estimated.
         const retryReasons = [...new Set(Object.values(merged.perFileErrors))];
         const retryReason = retryReasons.length > 0
           ? retryReasons.join('; ')
-          : (merged.writeError ?? diagnoseCoderOutput(v.text, parts[i].files).hint);
+          : (merged.writeError ?? diagnosis?.hint ?? 'coder wrote nothing');
         const mergedReasons = { ...(prev.perFileReasons ?? {}), ...merged.perFileErrors };
         partResults[i] = {
           ...prev,
@@ -2786,35 +2806,98 @@ export async function runParallelCoders(opts: {
           durationMs: prev.durationMs + retryDurationMs,
           endedAt: v.endedAt,
           promptTokens: prev.promptTokens + (v.usage?.prompt_tokens ?? estimateTokens(v.userPrompt)),
-          completionTokens: prev.completionTokens + (v.usage?.completion_tokens ?? estimateTokens(v.text)),
+          completionTokens: prev.completionTokens + (v.usage?.completion_tokens ?? estimateTokens(text)),
           estimated: prev.estimated || !v.usage,
           status: done ? 'done' : 'failed',
           failureReason: done ? undefined : (prev.failureReason ? `first attempt: ${prev.failureReason}; retry: ${retryReason}` : retryReason),
           ...(Object.keys(mergedReasons).length > 0 ? { perFileReasons: mergedReasons } : {}),
-          rawPreview: done ? undefined : v.text.slice(0, 500),
+          rawPreview: done ? undefined : rawPreviewOf(text),
         };
-        // Memory-fix round S1: the retry is merged — a part that ended
-        // done needs neither attempt's text any more (partResults
-        // carries the outcome; the retry's rawPreview was sliced above
-        // only for still-failed parts). A still-failed part keeps its
-        // copies; the run returns right after this block, so they
-        // become GC-eligible with the function frame.
-        if (wroteAny) dropRetainedText(i);
+        // S11 drop-at-merge: neither attempt's full text is retained
+        // past this merge, whatever the outcome.
+        dropRetryText();
         // L1: merge complete — the heartbeat must not flip this part
         // back to 'running' during later merges / preview deploy.
         activeCoders.delete(i);
+      };
+      // R2-P1-S02-M2 + R2-P2-S02-M1/M2: same per-wave slot acquisition
+      // as the first pass; S11 merges each wave before the next launch.
+      for (let w = 0; w < failedIdx.length;) {
+        const waveSize = await acquireWaveSlots(failedIdx.length - w);
+        if (waveSize === 0) {
+          if (runStopped()) deferredRetryReason = 'retry deferred: cancelled before launch';
+          for (let p = w; p < failedIdx.length; p++) {
+            const spare = spareKeys[p];
+            if (spare) retryKeyByPart.set(failedIdx[p], { provider: spare.provider, id: spare.id });
+            await mergeRetryPart(p, { status: 'rejected', reason: new Error(deferredRetryReason) }, true);
+          }
+          break;
+        }
+        let waveResults: RetrySettled[];
+        try {
+          const wave = failedIdx.slice(w, w + waveSize);
+          waveResults = await Promise.allSettled(wave.map((i, k) => retryOnePart(i, w + k)));
+        } finally {
+          releaseWaveSlots(waveSize);
+        }
+        // Ledger + retry-key recording for this wave, before its
+        // merges drop the texts. L1: the retryCoderFn's reported key
+        // wins; else the pinned spare (the retry was pinned to it, so
+        // it is the key the attempt ran under even when the call
+        // itself failed). renderCompletionOutput reads this for
+        // attempt 2, so the completion line names chat + the spare
+        // key, not the first attempt's engine/key.
+        waveResults.forEach((rs, k) => {
+          const p = w + k;
+          const i = failedIdx[p];
+          const spare = spareKeys[p];
+          if (spare) retryKeyByPart.set(i, { provider: spare.provider, id: spare.id });
+          if (rs.status !== 'fulfilled') return;
+          const v = rs.value;
+          if (v.keyId) {
+            retryKeyByPart.set(i, { provider: v.provider ?? spare?.provider ?? keyForPart(i).provider, id: v.keyId });
+          }
+          if (ledger) {
+            const u = v.usage;
+            addLlmStep(ledger, {
+              kind: 'llm', agent: 'parallel-coder', model: v.model, tier: costTierOfModel(v.model),
+              promptTokens: u?.prompt_tokens ?? estimateTokens(v.userPrompt),
+              completionTokens: u?.completion_tokens ?? estimateTokens(v.text),
+              // Slice 1: provider-reported cached input tokens, when reported.
+              cachedTokens: u?.cached_tokens,
+              estimated: !u, note: `parallel coder ${String(i + 1)}/${String(n)} — ${parts[i].title} (retry)`,
+              keyName: v.keyId ?? spare?.id ?? 'unpinned',
+              ...(spare?.group ? { groupName: spare.group } : {}),
+            });
+          }
+        });
+        for (let k = 0; k < waveResults.length; k++) {
+          await mergeRetryPart(w + k, waveResults[k], false);
+        }
+        w += waveSize;
       }
     }
 
     // Preview fix: re-deploy the real index page's own content (kept from
     // the merge, not re-read from disk) so the live preview shows the
     // site's entry point. When no part wrote index.html at all, re-deploy
-    // the PREVIOUS session index.html (L1 snapshot above) for the same
+    // the PREVIOUS session index.html (lazily read above) for the same
     // reason. L36: only when NO part owned index.html at all — when the
     // owning part FAILED, the preview must not silently show the old
     // site while the result reports failed files.
     const indexOwned = parts.some((p) => p.files.some((f) => sessionTargetFile(f) === sessionIndexTarget));
-    const restoreContent = indexContent ?? (indexOwned ? undefined : previousIndexContent);
+    // S11 lazy read: the previous index is read only now, and only
+    // when it will actually be re-deployed (no part owned/wrote
+    // index.html, so no coder touched it during the run).
+    let restoreContent = indexContent;
+    if (restoreContent === undefined && !indexOwned && !opts.isCancelled?.()) {
+      try {
+        const prevPath = opts.sessionId
+          ? path.join(process.cwd(), 'projects', opts.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_'), 'index.html')
+          : path.join(process.cwd(), 'projects', 'index.html');
+        restoreContent = await fs.readFile(prevPath, 'utf-8');
+      } catch { /* no previous index — nothing to restore */ }
+    }
     if (restoreContent !== undefined && !opts.isCancelled?.()) {
       try {
         const redeployed = await deployHtmlFile(restoreContent, opts.sessionId);
