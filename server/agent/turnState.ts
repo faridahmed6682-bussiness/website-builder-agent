@@ -174,13 +174,45 @@ export interface SseResponseLike {
   once(event: string, listener: () => void): unknown;
   write(chunk: string): unknown;
   end(): unknown;
+  /** Node ServerResponse: bytes buffered in the socket not yet flushed.
+   * Optional — headless sinks and test doubles may not provide it. */
+  writableLength?: number;
+}
+
+/** RAM S09: one queued SSE chunk for a backpressured subscriber.
+ * `terminal` (done/error) is never dropped; `protected`
+ * (turn_started/ask_question) is dropped only when nothing else can
+ * go; `text` chunks are cumulative snapshots, so a queued one is
+ * coalesced into the newest instead of accumulating. */
+interface QueuedSseChunk {
+  chunk: string;
+  bytes: number;
+  kind: 'text' | 'terminal' | 'protected' | 'other';
 }
 
 interface TurnSubscriber {
   id: string;
   res: SseResponseLike;
-  heartbeat: ReturnType<typeof setInterval>;
+  heartbeat: ReturnType<typeof setInterval> | null;
+  /** Dead/cleaned up: queue dropped, no further writes. */
   closed: boolean;
+  /** False once the turn finalizes (or a snapshot finishes): queued
+   * chunks still flush, but no new event is accepted. */
+  accepting: boolean;
+  queue: QueuedSseChunk[];
+  queuedBytes: number;
+  /** write() returned false (or the socket buffer is over the cap):
+   * chunks queue in memory — bounded — until 'drain'. */
+  blocked: boolean;
+  drainArmed: boolean;
+  /** Chunks dropped/coalesced since the last delivered chunk; reported
+   * to the client as one aggregated `stream_gap` marker on flush. */
+  pendingGap: number;
+  endWhenDrained: boolean;
+  ended: boolean;
+  endDeadline: ReturnType<typeof setTimeout> | null;
+  cleanedUp: boolean;
+  onDead: (() => void) | null;
 }
 
 export interface ActiveTurn {
@@ -205,13 +237,40 @@ const MAX_ACTION_STEPS = 250;
 // budgets bound every finalized record kept in
 // recentFinalizedBySession, and the live record mirrors them during
 // the turn so the peak never grows uncapped either.
-const MAX_FINALIZED_RECORD_BYTES = 256 * 1024;
+export const MAX_FINALIZED_RECORD_BYTES = 256 * 1024;
 const MAX_FINALIZED_ACTION_STEPS = 50;
 const MIN_FINALIZED_ACTION_STEPS = 10;
 const MAX_CHECKPOINT_LIST_ENTRIES = 200;
 const MAX_LIVE_FILES = 200;
 const MAX_LIVE_FAILED_APIS = 50;
 const MAX_TERMINAL_FULL_TEXT_CHARS = 40000;
+
+// RAM S09 (R09 §2.2/§4): caps for the fields sanitizeRecordForDisk used
+// to spread through verbatim. Persona/instruction are capped like the
+// prompt (8,000) — the live turn reads them from the request, the
+// record copy only feeds a post-restart resume. URLs/paths get plain
+// length caps (no key scrub: a signed URL must not be mangled).
+const MAX_PERSONA_CHARS = 8000;
+const MAX_URL_CHARS = 2000;
+const MAX_FILE_ENTRY_CHARS = 512;
+const MAX_TEAM_STATUSES = 32;
+
+// RAM S09 (R09 §4.1): SSE fan-out bounds. A stalled subscriber used to
+// accumulate every chunk in Node's socket buffer (write()'s boolean
+// was ignored) and subscribers per turn were unlimited. Now each
+// subscriber queues at most MAX_SSE_QUEUED_BYTES in memory (plus one
+// never-dropped terminal chunk), and a turn accepts at most
+// MAX_TURN_SUBSCRIBERS subscribers — beyond that the NEW attach is
+// refused (marker + end) so an established subscriber, including the
+// headless job/resume sink that attaches first, is never evicted.
+export const MAX_TURN_SUBSCRIBERS = 8;
+export const MAX_SSE_QUEUED_BYTES = 256 * 1024;
+const MAX_SSE_QUEUED_CHUNKS = 128;
+// A finalized/snapshot sink whose queue never drains is force-ended
+// after this long so its bounded queue + socket cannot linger forever;
+// the client re-attaches and replays the terminal event from the
+// retained record.
+const SSE_END_DRAIN_DEADLINE_MS = 30000;
 
 const activeTurnsById = new Map<string, ActiveTurn>();
 const latestTurnBySession = new Map<string, ActiveTurn>();
@@ -392,6 +451,260 @@ function scrubOptionalText(v: unknown, maxLen = 4000): string | undefined {
   return cleaned.length > maxLen ? cleaned.slice(0, maxLen) : cleaned;
 }
 
+/** Plain length cap (no key scrub) for ids/URLs/paths, where scrubbing
+ * could mangle a legitimate value. */
+function capPlain(v: unknown, maxLen: number): string {
+  return typeof v === 'string' ? v.slice(0, maxLen) : '';
+}
+
+function capPlainOptional(v: unknown, maxLen: number): string | undefined {
+  return typeof v === 'string' ? v.slice(0, maxLen) : undefined;
+}
+
+function finiteNumber(v: unknown): number | undefined {
+  return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
+}
+
+/** RAM S09: bound an arbitrary JSON-ish value (keyInfo, usage, and the
+ * unknown "extras" every spread used to carry verbatim) by node count,
+ * depth, entry count and string length, scrubbing strings on the way.
+ * Returns undefined when the value itself cannot be kept. Scalars and
+ * the small nested shapes keyInfo/usage actually use survive intact. */
+function boundedUnknown(
+  value: unknown,
+  budget: { nodes: number },
+  maxStringChars: number,
+  depth = 0,
+): unknown {
+  if (budget.nodes-- <= 0 || depth > 4) return undefined;
+  if (typeof value === 'string') return scrubText(value, maxStringChars);
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value === 'boolean' || value === null) return value;
+  if (Array.isArray(value)) {
+    const out: unknown[] = [];
+    for (const item of value.slice(0, 32)) {
+      const bounded = boundedUnknown(item, budget, maxStringChars, depth + 1);
+      if (bounded !== undefined) out.push(bounded);
+    }
+    return out;
+  }
+  if (isRecord(value)) {
+    const out: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(value).slice(0, 32)) {
+      const bounded = boundedUnknown(item, budget, maxStringChars, depth + 1);
+      if (bounded !== undefined) out[key.slice(0, 128)] = bounded;
+    }
+    return out;
+  }
+  return undefined;
+}
+
+/** Unknown fields of a record/checkpoint/step/terminal event, bounded.
+ * Forward-compatible extras survive while small; a huge extra (the
+ * R09 §2.2 hole) is shrunk to the node/string budget instead of being
+ * retained whole. Known fields always win — callers spread this first. */
+function boundedExtras(
+  source: Record<string, unknown>,
+  knownKeys: ReadonlySet<string>,
+): Record<string, unknown> {
+  const extras: Record<string, unknown> = {};
+  const budget = { nodes: 128 };
+  for (const [key, value] of Object.entries(source)) {
+    if (knownKeys.has(key) || value === undefined) continue;
+    const bounded = boundedUnknown(value, budget, 1024);
+    if (bounded !== undefined) extras[key.slice(0, 128)] = bounded;
+  }
+  return extras;
+}
+
+const RECORD_KEYS: ReadonlySet<string> = new Set([
+  'turnId', 'sessionId', 'ownerKey', 'googleSub', 'jobId', 'mode', 'prompt',
+  'selectedModel', 'preferredProvider', 'developerPersona',
+  'customSystemInstruction', 'outputFormat', 'multiAgent', 'coderEngine',
+  'origin', 'preferOnlyCustomKeys', 'stickyKeyId', 'status', 'startedAt',
+  'updatedAt', 'finishedAt', 'actionSteps', 'activityLogs', 'actionLog',
+  'modifiedFiles', 'committedText', 'latestImageUrl', 'previewUrl',
+  'keyInfo', 'teamStatuses', 'pendingQuestion', 'usage', 'failedApis',
+  'doneFiles', 'pendingFiles', 'failedFiles', 'finalError', 'isAuthError',
+  'isExhausted', 'terminalEvent', 'checkpoint',
+]);
+const CHECKPOINT_KEYS: ReadonlySet<string> = new Set([
+  'roundsCompleted', 'mutatedFiles', 'didMutateFiles', 'calledAnyTool',
+  'planCompleted', 'skillsRead', 'repairRounds', 'roundExtensions',
+  'finalRoundExtensions', 'repairOutputTokens', 'turnStartedAtMs',
+  'verificationDone', 'continuationNudges', 'reviewed',
+  'geminiLastToolResults', 'geminiHasProgress', 'openAiTailMessages',
+  'compileVerdict',
+]);
+const STEP_KEYS: ReadonlySet<string> = new Set([
+  'id', 'kind', 'label', 'detail', 'details', 'output', 'status',
+  'toolName', 'filePath', 'durationSec', 'isError', 'timestamp',
+]);
+const FAILED_API_KEYS: ReadonlySet<string> = new Set([
+  'keyId', 'keyName', 'provider', 'model', 'reason', 'statusCode', 'timestamp',
+]);
+
+/** File-list cap: entry count AND entry length (R09 §2.2 — count was
+ * capped, length was not). `keep: 'first'` mirrors the historical
+ * slice(0, 200) on the top-level lists; checkpoint lists keep newest. */
+function capStringList(
+  value: unknown,
+  maxEntries: number,
+  keep: 'first' | 'last',
+  maxEntryChars = MAX_FILE_ENTRY_CHARS,
+): string[] {
+  if (!Array.isArray(value)) return [];
+  const strings = value.filter((f): f is string => typeof f === 'string');
+  const kept = keep === 'first' ? strings.slice(0, maxEntries) : strings.slice(-maxEntries);
+  return kept.map((f) => f.slice(0, maxEntryChars));
+}
+
+function sanitizeStep(input: unknown): TurnActionStep {
+  const s = (isRecord(input) ? input : {}) as Record<string, unknown>;
+  return {
+    ...boundedExtras(s, STEP_KEYS),
+    id: capPlain(s.id, 200),
+    kind: capPlain(s.kind, 64) || 'command',
+    label: scrubText(s.label, 300) || 'Step',
+    detail: scrubOptionalText(s.detail, 1000),
+    details: scrubOptionalText(s.details, 1000),
+    output: scrubOptionalText(s.output, 2000),
+    status: s.status === 'running' || s.status === 'error' ? s.status : 'done',
+    toolName: capPlainOptional(s.toolName, 128),
+    filePath: capPlainOptional(s.filePath, MAX_FILE_ENTRY_CHARS),
+    durationSec: finiteNumber(s.durationSec),
+    isError: typeof s.isError === 'boolean' ? s.isError : undefined,
+    timestamp: finiteNumber(s.timestamp) ?? 0,
+  } as TurnActionStep;
+}
+
+function sanitizeFailedApi(input: unknown): FailedApiAttempt {
+  const f = (isRecord(input) ? input : {}) as Record<string, unknown>;
+  return {
+    ...boundedExtras(f, FAILED_API_KEYS),
+    keyId: capPlainOptional(f.keyId, 200),
+    keyName: scrubText(f.keyName, 120),
+    provider: capPlain(f.provider, 64),
+    model: capPlain(f.model, 200),
+    reason: scrubText(f.reason, 400),
+    statusCode: finiteNumber(f.statusCode),
+    timestamp: finiteNumber(f.timestamp) ?? 0,
+  } as FailedApiAttempt;
+}
+
+function sanitizeTeamStatuses(value: unknown): TurnTeamStatus[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter(isRecord)
+    .slice(-MAX_TEAM_STATUSES)
+    .map((t) => ({
+      agent: capPlain(t.agent, 128),
+      status: capPlain(t.status, 64),
+      detail: scrubOptionalText(t.detail, 300),
+    }));
+}
+
+function sanitizePendingQuestion(value: unknown): TurnPendingQuestion | null {
+  if (!isRecord(value) || typeof value.questionId !== 'string' || !Array.isArray(value.questions)) {
+    return null;
+  }
+  return {
+    questionId: value.questionId.slice(0, 200),
+    questions: value.questions.filter(isRecord).slice(0, 16).map((q) => ({
+      question: scrubText(q.question, 2000),
+      options: (Array.isArray(q.options) ? q.options : [])
+        .filter((o): o is string => typeof o === 'string')
+        .slice(0, 16)
+        .map((o) => scrubText(o, 500)),
+      ...(typeof q.is_multi_select === 'boolean' ? { is_multi_select: q.is_multi_select } : {}),
+    })),
+  };
+}
+
+function sanitizeTerminalEvent(
+  value: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  if (!isRecord(value)) return undefined;
+  const extras = boundedExtras(value, new Set(['type', 'error', 'fullText']));
+  return {
+    ...extras,
+    type: capPlain(value.type, 64) || 'done',
+    ...(typeof value.error === 'string' ? { error: scrubText(value.error, 2000) } : {}),
+    ...(typeof value.fullText === 'string'
+      ? { fullText: scrubText(value.fullText, MAX_TERMINAL_FULL_TEXT_CHARS) }
+      : {}),
+  };
+}
+
+function sanitizeCheckpoint(
+  value: TurnCheckpointSnapshot | undefined,
+): TurnCheckpointSnapshot | undefined {
+  if (!isRecord(value)) return undefined;
+  const cp = value as unknown as Record<string, unknown>;
+  const verdict = isRecord(cp.compileVerdict)
+    ? {
+        ok: cp.compileVerdict.ok === true,
+        brief: scrubText(cp.compileVerdict.brief, 1000),
+        atMs: finiteNumber(cp.compileVerdict.atMs) ?? 0,
+        ...(typeof cp.compileVerdict.timedOut === 'boolean'
+          ? { timedOut: cp.compileVerdict.timedOut }
+          : {}),
+      }
+    : undefined;
+  return {
+    ...boundedExtras(cp, CHECKPOINT_KEYS),
+    roundsCompleted: finiteNumber(cp.roundsCompleted) ?? 0,
+    mutatedFiles: capStringList(cp.mutatedFiles, MAX_CHECKPOINT_LIST_ENTRIES, 'last'),
+    didMutateFiles: cp.didMutateFiles === true,
+    calledAnyTool: cp.calledAnyTool === true,
+    planCompleted: cp.planCompleted === true,
+    skillsRead: capStringList(cp.skillsRead, MAX_CHECKPOINT_LIST_ENTRIES, 'last'),
+    repairRounds: finiteNumber(cp.repairRounds) ?? 0,
+    roundExtensions: finiteNumber(cp.roundExtensions),
+    finalRoundExtensions: finiteNumber(cp.finalRoundExtensions),
+    repairOutputTokens: finiteNumber(cp.repairOutputTokens) ?? 0,
+    turnStartedAtMs: finiteNumber(cp.turnStartedAtMs) ?? 0,
+    verificationDone: cp.verificationDone === true,
+    continuationNudges: finiteNumber(cp.continuationNudges) ?? 0,
+    reviewed: cp.reviewed === true,
+    geminiLastToolResults: scrubOptionalText(cp.geminiLastToolResults, 1200),
+    geminiHasProgress: typeof cp.geminiHasProgress === 'boolean' ? cp.geminiHasProgress : undefined,
+    openAiTailMessages: Array.isArray(cp.openAiTailMessages)
+      ? cp.openAiTailMessages.filter(isRecord).slice(-16).map((m) => ({
+          role: (['system', 'user', 'assistant', 'tool'].includes(m.role as string)
+            ? m.role
+            : 'assistant') as PersistedOpenAIMessageSummary['role'],
+          content: m.content === null ? null : scrubText(m.content, 2000),
+          ...(typeof m.tool_call_id === 'string'
+            ? { tool_call_id: m.tool_call_id.slice(0, 200) }
+            : {}),
+          // R2-P2-S01-M4: keep tool_calls through the disk round-trip.
+          // RAM S09: count capped too (was unbounded per message).
+          ...(Array.isArray(m.tool_calls)
+            ? {
+                tool_calls: m.tool_calls.filter(isRecord).slice(0, 16).flatMap((tc) =>
+                  typeof tc.id === 'string' && isRecord(tc.function)
+                    ? [{
+                        id: tc.id.slice(0, 200),
+                        type: 'function' as const,
+                        function: {
+                          name: scrubText(tc.function.name, 200),
+                          arguments: capPersistedToolCallArguments(
+                            typeof tc.function.arguments === 'string'
+                              ? scrubKeyMaterial(tc.function.arguments)
+                              : '',
+                          ),
+                        },
+                      }]
+                    : []),
+              }
+            : {}),
+        }))
+      : undefined,
+    compileVerdict: verdict,
+  } as TurnCheckpointSnapshot;
+}
+
 /** R2-P2-S01-L2: normalise a disk-loaded record the way the cloud
  * path's validatePersistedTurnRecord does — the disk loader used to
  * validate only turnId/sessionId and cast the rest, so wrong-typed
@@ -411,41 +724,11 @@ export function normalizePersistedTurnRecord(value: unknown): PersistedTurnRecor
   const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
   const str = (v: unknown, fallback = ''): string => (typeof v === 'string' ? v : fallback);
   const optStr = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined);
+  // RAM S09: the checkpoint goes through the same capped sanitizer as
+  // the write path (list entry lengths, tail/tool-call counts, bounded
+  // extras) so a legacy/hand-grown checkpoint cannot re-enter RAM whole.
   const checkpoint = isRecord(value.checkpoint)
-    ? {
-        ...value.checkpoint,
-        roundsCompleted: num(value.checkpoint.roundsCompleted),
-        mutatedFiles: strArray(value.checkpoint.mutatedFiles),
-        didMutateFiles: value.checkpoint.didMutateFiles === true,
-        calledAnyTool: value.checkpoint.calledAnyTool === true,
-        planCompleted: value.checkpoint.planCompleted === true,
-        skillsRead: strArray(value.checkpoint.skillsRead),
-        repairRounds: num(value.checkpoint.repairRounds),
-        roundExtensions: typeof value.checkpoint.roundExtensions === 'number' ? value.checkpoint.roundExtensions : undefined,
-        finalRoundExtensions: typeof value.checkpoint.finalRoundExtensions === 'number' ? value.checkpoint.finalRoundExtensions : undefined,
-        repairOutputTokens: num(value.checkpoint.repairOutputTokens),
-        turnStartedAtMs: num(value.checkpoint.turnStartedAtMs),
-        verificationDone: value.checkpoint.verificationDone === true,
-        continuationNudges: num(value.checkpoint.continuationNudges),
-        reviewed: value.checkpoint.reviewed === true,
-        geminiLastToolResults: optStr(value.checkpoint.geminiLastToolResults),
-        geminiHasProgress: typeof value.checkpoint.geminiHasProgress === 'boolean' ? value.checkpoint.geminiHasProgress : undefined,
-        openAiTailMessages: Array.isArray(value.checkpoint.openAiTailMessages)
-          ? value.checkpoint.openAiTailMessages.filter(isRecord).map((m) => ({
-              role: (['system', 'user', 'assistant', 'tool'].includes(m.role as string) ? m.role : 'assistant') as PersistedOpenAIMessageSummary['role'],
-              content: m.content === null ? null : str(m.content),
-              ...(typeof m.tool_call_id === 'string' ? { tool_call_id: m.tool_call_id } : {}),
-              ...(Array.isArray(m.tool_calls)
-                ? {
-                    tool_calls: m.tool_calls.filter(isRecord).flatMap((tc) =>
-                      typeof tc.id === 'string' && isRecord(tc.function) && typeof tc.function.name === 'string'
-                        ? [{ id: tc.id, type: 'function' as const, function: { name: tc.function.name, arguments: capPersistedToolCallArguments(str(tc.function.arguments)) } }]
-                        : []),
-                  }
-                : {}),
-            }))
-          : undefined,
-      }
+    ? sanitizeCheckpoint(value.checkpoint as unknown as TurnCheckpointSnapshot)
     : undefined;
   return {
     ...value,
@@ -453,66 +736,34 @@ export function normalizePersistedTurnRecord(value: unknown): PersistedTurnRecor
     sessionId: value.sessionId,
     ownerKey: str(value.ownerKey, 'legacy'),
     mode: str(value.mode, 'general'),
-    prompt: str(value.prompt),
+    prompt: str(value.prompt).slice(0, 8000),
     status: value.status as TurnStatus,
     startedAt: num(value.startedAt),
     updatedAt: num(value.updatedAt),
     actionSteps: Array.isArray(value.actionSteps)
-      ? value.actionSteps.filter(isRecord).map((s) => ({
-          id: str(s.id),
-          kind: str(s.kind, 'command'),
-          label: str(s.label, 'Step'),
-          detail: optStr(s.detail),
-          details: optStr(s.details),
-          output: optStr(s.output),
-          status: (s.status === 'running' || s.status === 'error' ? s.status : 'done') as TurnActionStep['status'],
-          toolName: optStr(s.toolName),
-          filePath: optStr(s.filePath),
-          durationSec: typeof s.durationSec === 'number' ? s.durationSec : undefined,
-          isError: typeof s.isError === 'boolean' ? s.isError : undefined,
-          timestamp: num(s.timestamp),
-        }))
+      ? value.actionSteps.filter(isRecord).slice(-MAX_ACTION_STEPS).map(sanitizeStep)
       : [],
-    activityLogs: strArray(value.activityLogs),
-    actionLog: typeof value.actionLog === 'string' ? value.actionLog : null,
-    modifiedFiles: strArray(value.modifiedFiles),
-    committedText: str(value.committedText),
-    teamStatuses: Array.isArray(value.teamStatuses)
-      ? value.teamStatuses.filter(isRecord).map((t) => ({
-          agent: str(t.agent),
-          status: str(t.status),
-          detail: optStr(t.detail),
-        }))
-      : [],
-    pendingQuestion:
-      isRecord(value.pendingQuestion) &&
-      typeof value.pendingQuestion.questionId === 'string' &&
-      Array.isArray(value.pendingQuestion.questions)
-        ? (value.pendingQuestion as unknown as TurnPendingQuestion)
-        : null,
+    activityLogs: strArray(value.activityLogs).slice(-MAX_ACTIVITY_LOGS).map((l) => l.slice(0, 1000)),
+    actionLog: typeof value.actionLog === 'string' ? value.actionLog.slice(0, 1000) : null,
+    modifiedFiles: capStringList(value.modifiedFiles, 200, 'first'),
+    committedText: str(value.committedText).slice(0, 40000),
+    teamStatuses: sanitizeTeamStatuses(value.teamStatuses),
+    pendingQuestion: sanitizePendingQuestion(value.pendingQuestion),
     failedApis: Array.isArray(value.failedApis)
-      ? value.failedApis.filter(isRecord).map((f) => ({
-          keyName: str(f.keyName),
-          provider: str(f.provider),
-          model: str(f.model),
-          reason: str(f.reason),
-          ...(typeof f.keyId === 'string' ? { keyId: f.keyId } : {}),
-          ...(typeof f.statusCode === 'number' ? { statusCode: f.statusCode } : {}),
-          timestamp: num(f.timestamp),
-        }))
+      ? value.failedApis.filter(isRecord).slice(-50).map(sanitizeFailedApi)
       : [],
-    doneFiles: strArray(value.doneFiles),
-    pendingFiles: strArray(value.pendingFiles),
-    failedFiles: strArray(value.failedFiles),
-    finalError: optStr(value.finalError),
-    terminalEvent: isRecord(value.terminalEvent) ? value.terminalEvent : undefined,
+    doneFiles: capStringList(value.doneFiles, 200, 'first'),
+    pendingFiles: capStringList(value.pendingFiles, 200, 'first'),
+    failedFiles: capStringList(value.failedFiles, 200, 'first'),
+    finalError: scrubOptionalText(value.finalError, 2000),
+    terminalEvent: sanitizeTerminalEvent(isRecord(value.terminalEvent) ? value.terminalEvent : undefined),
     // Optional typed fields: wrong types read as absent, never cast.
     googleSub: typeof value.googleSub === 'string' || value.googleSub === null ? value.googleSub : undefined,
     jobId: optStr(value.jobId),
     selectedModel: optStr(value.selectedModel),
     preferredProvider: optStr(value.preferredProvider),
-    developerPersona: optStr(value.developerPersona),
-    customSystemInstruction: optStr(value.customSystemInstruction),
+    developerPersona: scrubOptionalText(value.developerPersona, MAX_PERSONA_CHARS),
+    customSystemInstruction: scrubOptionalText(value.customSystemInstruction, MAX_PERSONA_CHARS),
     outputFormat: value.outputFormat === 'auto' || value.outputFormat === 'markdown' || value.outputFormat === 'json' ? value.outputFormat : undefined,
     multiAgent: typeof value.multiAgent === 'boolean' ? value.multiAgent : undefined,
     coderEngine: optStr(value.coderEngine),
@@ -520,9 +771,12 @@ export function normalizePersistedTurnRecord(value: unknown): PersistedTurnRecor
     preferOnlyCustomKeys: typeof value.preferOnlyCustomKeys === 'boolean' ? value.preferOnlyCustomKeys : undefined,
     stickyKeyId: typeof value.stickyKeyId === 'string' || value.stickyKeyId === null ? value.stickyKeyId : undefined,
     finishedAt: typeof value.finishedAt === 'number' && Number.isFinite(value.finishedAt) ? value.finishedAt : undefined,
-    latestImageUrl: optStr(value.latestImageUrl),
-    previewUrl: optStr(value.previewUrl),
-    keyInfo: isRecord(value.keyInfo) ? value.keyInfo : undefined,
+    latestImageUrl: capPlainOptional(value.latestImageUrl, MAX_URL_CHARS),
+    previewUrl: capPlainOptional(value.previewUrl, MAX_URL_CHARS),
+    keyInfo: isRecord(value.keyInfo)
+      ? (boundedUnknown(value.keyInfo, { nodes: 256 }, 256) as Record<string, unknown>)
+      : undefined,
+    usage: value.usage === undefined ? undefined : boundedUnknown(value.usage, { nodes: 256 }, 256),
     isAuthError: typeof value.isAuthError === 'boolean' ? value.isAuthError : undefined,
     isExhausted: typeof value.isExhausted === 'boolean' ? value.isExhausted : undefined,
     checkpoint,
@@ -537,68 +791,83 @@ function sanitizeRecordForDisk(record: PersistedTurnRecord): PersistedTurnRecord
   // saveTurnCheckpoint's .catch, breaking markTurnCheckpointInterrupted
   // / interruptStaleRunningCheckpoint (500 on the stream route) and
   // leaving the record 'running' on disk at every boot.
+  //
+  // RAM S09 (R09 §2.2): the old body spread `...record` and capped only
+  // named fields, so developerPersona/customSystemInstruction (verbatim
+  // from the 2 MB request body), latestImageUrl/previewUrl, teamStatuses,
+  // keyInfo/usage, file-entry lengths, step id fields and every unknown
+  // extra rode through whole — the 256 KB finalized budget was
+  // best-effort. Now every known field is capped explicitly and unknown
+  // extras are node/string-bounded (boundedExtras); known fields win.
+  const source = (isRecord(record) ? record : {}) as unknown as Record<string, unknown>;
   return {
-    ...record,
+    ...boundedExtras(source, RECORD_KEYS),
+    turnId: capPlain(record.turnId, 200),
+    sessionId: capPlain(record.sessionId, 512),
+    ownerKey: capPlain(record.ownerKey, 512) || 'legacy',
+    googleSub:
+      typeof record.googleSub === 'string'
+        ? record.googleSub.slice(0, 200)
+        : record.googleSub === null
+          ? null
+          : undefined,
+    jobId: capPlainOptional(record.jobId, 200),
+    mode: capPlain(record.mode, 64) || 'general',
     prompt: scrubText(record.prompt, 8000),
+    selectedModel: capPlainOptional(record.selectedModel, 200),
+    preferredProvider: capPlainOptional(record.preferredProvider, 64),
+    developerPersona: scrubOptionalText(record.developerPersona, MAX_PERSONA_CHARS),
+    customSystemInstruction: scrubOptionalText(record.customSystemInstruction, MAX_PERSONA_CHARS),
+    outputFormat:
+      record.outputFormat === 'auto' || record.outputFormat === 'markdown' || record.outputFormat === 'json'
+        ? record.outputFormat
+        : undefined,
+    multiAgent: typeof record.multiAgent === 'boolean' ? record.multiAgent : undefined,
+    coderEngine: capPlainOptional(record.coderEngine, 64),
+    origin: capPlainOptional(record.origin, 64),
+    preferOnlyCustomKeys:
+      typeof record.preferOnlyCustomKeys === 'boolean' ? record.preferOnlyCustomKeys : undefined,
+    stickyKeyId:
+      typeof record.stickyKeyId === 'string'
+        ? record.stickyKeyId.slice(0, 200)
+        : record.stickyKeyId === null
+          ? null
+          : undefined,
+    status: record.status,
+    startedAt: finiteNumber(record.startedAt) ?? 0,
+    updatedAt: finiteNumber(record.updatedAt) ?? 0,
+    finishedAt: finiteNumber(record.finishedAt),
+    actionSteps: (Array.isArray(record.actionSteps) ? record.actionSteps : [])
+      .filter(isRecord)
+      .slice(-MAX_ACTION_STEPS)
+      .map(sanitizeStep),
+    activityLogs: (Array.isArray(record.activityLogs) ? record.activityLogs : [])
+      .slice(-MAX_ACTIVITY_LOGS)
+      .map((l) => scrubText(l, 1000)),
     actionLog: record.actionLog ? scrubText(record.actionLog, 1000) : null,
-    activityLogs: (Array.isArray(record.activityLogs) ? record.activityLogs : []).slice(-MAX_ACTIVITY_LOGS).map((l) => scrubText(l, 1000)),
-    actionSteps: (Array.isArray(record.actionSteps) ? record.actionSteps : []).filter(isRecord).slice(-MAX_ACTION_STEPS).map((s) => ({
-      ...s,
-      label: scrubText(s.label, 300),
-      detail: scrubOptionalText(s.detail, 1000),
-      details: scrubOptionalText(s.details, 1000),
-      output: scrubOptionalText(s.output, 2000),
-    })),
-    modifiedFiles: (Array.isArray(record.modifiedFiles) ? record.modifiedFiles : []).filter((f) => typeof f === 'string').slice(0, 200),
+    modifiedFiles: capStringList(record.modifiedFiles, 200, 'first'),
     committedText: scrubText(record.committedText, 40000),
-    failedApis: (Array.isArray(record.failedApis) ? record.failedApis : []).filter(isRecord).slice(-50).map((f) => ({
-      ...f,
-      keyName: scrubText(f.keyName, 120),
-      reason: scrubText(f.reason, 400),
-    })),
-    doneFiles: (Array.isArray(record.doneFiles) ? record.doneFiles : []).filter((f) => typeof f === 'string').slice(0, 200),
-    pendingFiles: (Array.isArray(record.pendingFiles) ? record.pendingFiles : []).filter((f) => typeof f === 'string').slice(0, 200),
-    failedFiles: (Array.isArray(record.failedFiles) ? record.failedFiles : []).filter((f) => typeof f === 'string').slice(0, 200),
+    latestImageUrl: capPlainOptional(record.latestImageUrl, MAX_URL_CHARS),
+    previewUrl: capPlainOptional(record.previewUrl, MAX_URL_CHARS),
+    keyInfo: isRecord(record.keyInfo)
+      ? (boundedUnknown(record.keyInfo, { nodes: 256 }, 256) as Record<string, unknown>)
+      : undefined,
+    teamStatuses: sanitizeTeamStatuses(record.teamStatuses),
+    pendingQuestion: sanitizePendingQuestion(record.pendingQuestion),
+    usage: record.usage === undefined ? undefined : boundedUnknown(record.usage, { nodes: 256 }, 256),
+    failedApis: (Array.isArray(record.failedApis) ? record.failedApis : [])
+      .filter(isRecord)
+      .slice(-50)
+      .map(sanitizeFailedApi),
+    doneFiles: capStringList(record.doneFiles, 200, 'first'),
+    pendingFiles: capStringList(record.pendingFiles, 200, 'first'),
+    failedFiles: capStringList(record.failedFiles, 200, 'first'),
     finalError: scrubOptionalText(record.finalError, 2000),
-    terminalEvent: record.terminalEvent
-      ? {
-          ...record.terminalEvent,
-          ...(typeof record.terminalEvent.error === 'string'
-            ? { error: scrubText(record.terminalEvent.error, 2000) }
-            : {}),
-          ...(typeof record.terminalEvent.fullText === 'string'
-            ? { fullText: scrubText(record.terminalEvent.fullText, 40000) }
-            : {}),
-        }
-      : undefined,
-    checkpoint: record.checkpoint
-      ? {
-          ...record.checkpoint,
-          // S4: mutatedFiles / skillsRead used to ride through the
-          // spread above uncapped. Bound like the other file lists
-          // (newest 200 survive).
-          mutatedFiles: (Array.isArray(record.checkpoint.mutatedFiles) ? record.checkpoint.mutatedFiles : []).slice(-MAX_CHECKPOINT_LIST_ENTRIES),
-          skillsRead: (Array.isArray(record.checkpoint.skillsRead) ? record.checkpoint.skillsRead : []).slice(-MAX_CHECKPOINT_LIST_ENTRIES),
-          geminiLastToolResults: scrubOptionalText(record.checkpoint.geminiLastToolResults, 1200),
-          openAiTailMessages: Array.isArray(record.checkpoint.openAiTailMessages)
-            ? record.checkpoint.openAiTailMessages.filter(isRecord).slice(-16).map((m) => ({
-                role: m.role,
-                content: m.content === null ? null : scrubText(m.content, 2000),
-                ...(m.tool_call_id ? { tool_call_id: m.tool_call_id } : {}),
-                // R2-P2-S01-M4: keep tool_calls through the disk round-trip.
-                ...(Array.isArray(m.tool_calls)
-                  ? {
-                      tool_calls: m.tool_calls.filter(isRecord).flatMap((tc) =>
-                        typeof tc.id === 'string' && isRecord(tc.function)
-                          ? [{ id: tc.id, type: 'function' as const, function: { name: scrubText(tc.function.name, 200), arguments: capPersistedToolCallArguments(typeof tc.function.arguments === 'string' ? scrubKeyMaterial(tc.function.arguments) : '') } }]
-                          : []),
-                    }
-                  : {}),
-              }))
-            : undefined,
-        }
-      : undefined,
-  };
+    isAuthError: typeof record.isAuthError === 'boolean' ? record.isAuthError : undefined,
+    isExhausted: typeof record.isExhausted === 'boolean' ? record.isExhausted : undefined,
+    terminalEvent: sanitizeTerminalEvent(record.terminalEvent),
+    checkpoint: sanitizeCheckpoint(record.checkpoint),
+  } as PersistedTurnRecord;
 }
 
 function recordByteSize(record: PersistedTurnRecord): number {
@@ -606,43 +875,87 @@ function recordByteSize(record: PersistedTurnRecord): number {
 }
 
 /**
- * S4 (2026-12-10, memory-fix round, research R2 §3.1): enforce the
- * per-record byte budget on a sanitized TERMINAL record before it is
- * retained in recentFinalizedBySession (and written to disk/cloud).
- * Trims oldest-first so the record stays useful — newest steps, the
- * terminal event and the file lists survive:
- *   1. only the last MAX_FINALIZED_ACTION_STEPS steps are kept;
- *   2. oldest steps are dropped down to MIN_FINALIZED_ACTION_STEPS;
- *   3. oldest activity logs are dropped;
- *   4. halve the big free-text fields, then drop tail messages;
- *   5. ONLY if still over budget: per-step tool `output` is dropped
- *      (up to 2 KB per step). Outputs are NOT dropped unconditionally:
- *      a resumed turn's checkpoint record is exactly what a re-attach
- *      reads, and it needs the compile step's output (e.g. the TS2322
- *      error text / "Build succeeded") to report a real verdict;
- *   6. absolute last resort: oldest steps are dropped below
- *      MIN_FINALIZED_ACTION_STEPS, newest survives. The terminal
- *      event itself is never dropped.
- * Mutates and returns the passed (already sanitized, freshly built)
- * record; idempotent on an already-budgeted record.
+ * S4 (2026-12-10, memory-fix round, research R2 §3.1) + RAM S09
+ * (R09 §2.2): enforce the per-record byte budget on a sanitized
+ * TERMINAL record before it is retained in recentFinalizedBySession
+ * (and written to disk/cloud). S09 makes the 256 KB cap a GUARANTEE,
+ * not best-effort: sanitizeRecordForDisk now caps every field, and the
+ * stages below can shrink everything except identity + the terminal
+ * event type. Trim order — display/metadata first, resume-critical
+ * fields (prompt, checkpoint, terminal event, newest steps) last:
+ *   0. only the last MAX_FINALIZED_ACTION_STEPS steps are kept;
+ *   1. developerPersona, then customSystemInstruction, then
+ *      latestImageUrl/previewUrl are truncated;
+ *   2. teamStatuses lose detail/count, keyInfo and usage are dropped,
+ *      file-list entry lengths shrink;
+ *   3. oldest steps drop to MIN_FINALIZED_ACTION_STEPS, activity logs
+ *      drop, committedText/terminal fullText halve, oldest OpenAI tail
+ *      messages drop (newest tail = latest tool results, kept longest);
+ *   4. unknown extras, checkpoint tail/tool-results, failedApis,
+ *      pendingQuestion go; compileVerdict keeps ok/atMs (brief shrinks);
+ *      prompt/persona/URLs shrink further; step detail/details shrink —
+ *      but step `output` is still untouched;
+ *   5. oldest steps drop below the floor, newest survives WITH its
+ *      output (bg-resume compile-output lesson: a re-attach/resume
+ *      reads the compile step's output — TS2322 text / "Build
+ *      succeeded" — to report a real verdict);
+ *   6. FINAL step: per-step `output` is dropped;
+ *   7. ultimate strip to identity + terminal + newest step skeleton,
+ *      so the return value is always <= MAX_FINALIZED_RECORD_BYTES.
+ * The terminal event itself is never dropped. Mutates and returns the
+ * passed (already sanitized, freshly built) record; idempotent on an
+ * already-budgeted record.
  */
 function enforceFinalizedRecordBudget(record: PersistedTurnRecord): PersistedTurnRecord {
+  const over = (): boolean => recordByteSize(record) > MAX_FINALIZED_RECORD_BYTES;
+  const capOptional = (
+    field: 'developerPersona' | 'customSystemInstruction' | 'latestImageUrl' | 'previewUrl',
+    maxChars: number,
+  ): void => {
+    const value = record[field];
+    if (typeof value === 'string' && value.length > maxChars) {
+      record[field] = value.slice(0, maxChars);
+    }
+  };
+
   if (record.actionSteps.length > MAX_FINALIZED_ACTION_STEPS) {
     record.actionSteps = record.actionSteps.slice(-MAX_FINALIZED_ACTION_STEPS);
   }
-  if (recordByteSize(record) <= MAX_FINALIZED_RECORD_BYTES) return record;
-  while (
-    record.actionSteps.length > MIN_FINALIZED_ACTION_STEPS &&
-    recordByteSize(record) > MAX_FINALIZED_RECORD_BYTES
-  ) {
+  if (!over()) return record;
+
+  // Stage 1+2: metadata/display fields, in order, before anything a
+  // resume or re-attach needs.
+  capOptional('developerPersona', 1000);
+  if (!over()) return record;
+  capOptional('customSystemInstruction', 1000);
+  if (!over()) return record;
+  capOptional('latestImageUrl', 512);
+  capOptional('previewUrl', 512);
+  if (!over()) return record;
+  record.teamStatuses = record.teamStatuses
+    .slice(-8)
+    .map((t) => ({ agent: t.agent, status: t.status }));
+  if (!over()) return record;
+  delete record.keyInfo;
+  if (!over()) return record;
+  delete record.usage;
+  if (!over()) return record;
+  record.modifiedFiles = capStringList(record.modifiedFiles, 200, 'first', 256);
+  record.doneFiles = capStringList(record.doneFiles, 200, 'first', 256);
+  record.pendingFiles = capStringList(record.pendingFiles, 200, 'first', 256);
+  record.failedFiles = capStringList(record.failedFiles, 200, 'first', 256);
+  if (!over()) return record;
+
+  // Stage 3: oldest-first history trims (the original S4 order).
+  while (record.actionSteps.length > MIN_FINALIZED_ACTION_STEPS && over()) {
     record.actionSteps.splice(0, Math.min(10, record.actionSteps.length - MIN_FINALIZED_ACTION_STEPS));
   }
-  if (recordByteSize(record) <= MAX_FINALIZED_RECORD_BYTES) return record;
-  while (record.activityLogs.length > 0 && recordByteSize(record) > MAX_FINALIZED_RECORD_BYTES) {
+  if (!over()) return record;
+  while (record.activityLogs.length > 0 && over()) {
     record.activityLogs.splice(0, Math.min(20, record.activityLogs.length));
   }
-  if (recordByteSize(record) <= MAX_FINALIZED_RECORD_BYTES) return record;
-  for (let i = 0; i < 12 && recordByteSize(record) > MAX_FINALIZED_RECORD_BYTES; i++) {
+  if (!over()) return record;
+  for (let i = 0; i < 24 && over(); i++) {
     if (record.committedText.length > 1024) {
       record.committedText = record.committedText.slice(0, Math.ceil(record.committedText.length / 2));
       continue;
@@ -653,27 +966,110 @@ function enforceFinalizedRecordBudget(record: PersistedTurnRecord): PersistedTur
       continue;
     }
     if (record.checkpoint?.openAiTailMessages?.length) {
-      record.checkpoint.openAiTailMessages = record.checkpoint.openAiTailMessages.slice(
-        0,
-        Math.max(0, record.checkpoint.openAiTailMessages.length - 4),
-      );
+      // Drop the OLDEST tail messages; the newest carry the latest
+      // tool results a resume continues from.
+      record.checkpoint.openAiTailMessages = record.checkpoint.openAiTailMessages.slice(4);
       continue;
     }
     break;
   }
-  if (recordByteSize(record) <= MAX_FINALIZED_RECORD_BYTES) return record;
-  // Step 5 above: outputs go only now — the record is still over
-  // budget after every other trim, so keeping them would break the
-  // 256 KB cap on the retained/persisted record.
-  for (const s of record.actionSteps) {
-    if (s.output !== undefined) delete s.output;
+  if (!over()) return record;
+
+  // Stage 4: deeper trims — still not step output, still not the
+  // resume-critical checkpoint scalars/verdict.
+  const stripExtras = (obj: Record<string, unknown>, known: ReadonlySet<string>): void => {
+    for (const key of Object.keys(obj)) {
+      if (!known.has(key)) delete obj[key];
+    }
+  };
+  stripExtras(record as unknown as Record<string, unknown>, RECORD_KEYS);
+  if (record.checkpoint) {
+    stripExtras(record.checkpoint as unknown as Record<string, unknown>, CHECKPOINT_KEYS);
+    delete record.checkpoint.openAiTailMessages;
+    delete record.checkpoint.geminiLastToolResults;
+    if (record.checkpoint.compileVerdict) {
+      record.checkpoint.compileVerdict = {
+        ...record.checkpoint.compileVerdict,
+        brief: record.checkpoint.compileVerdict.brief.slice(0, 256),
+      };
+    }
+    record.checkpoint.mutatedFiles = capStringList(record.checkpoint.mutatedFiles, 100, 'last', 256);
+    record.checkpoint.skillsRead = capStringList(record.checkpoint.skillsRead, 100, 'last', 256);
   }
-  if (recordByteSize(record) <= MAX_FINALIZED_RECORD_BYTES) return record;
-  // Step 6: absolute last resort — drop oldest steps below the floor,
-  // newest survives (a single step without output is far under budget).
-  while (record.actionSteps.length > 1 && recordByteSize(record) > MAX_FINALIZED_RECORD_BYTES) {
+  if (record.terminalEvent) {
+    stripExtras(record.terminalEvent, new Set(['type', 'error', 'fullText']));
+  }
+  for (const s of record.actionSteps) {
+    stripExtras(s as unknown as Record<string, unknown>, STEP_KEYS);
+  }
+  record.failedApis = [];
+  record.pendingQuestion = null;
+  record.actionLog = null;
+  record.activityLogs = [];
+  record.teamStatuses = [];
+  delete record.developerPersona;
+  delete record.customSystemInstruction;
+  delete record.latestImageUrl;
+  delete record.previewUrl;
+  if (record.committedText.length > 1024) record.committedText = record.committedText.slice(0, 1024);
+  const te4 = record.terminalEvent;
+  if (te4 && typeof te4.fullText === 'string' && te4.fullText.length > 1024) {
+    te4.fullText = te4.fullText.slice(0, 1024);
+  }
+  if (record.prompt.length > 2000) record.prompt = record.prompt.slice(0, 2000);
+  record.modifiedFiles = capStringList(record.modifiedFiles, 50, 'first', 128);
+  record.doneFiles = capStringList(record.doneFiles, 50, 'first', 128);
+  record.pendingFiles = capStringList(record.pendingFiles, 50, 'first', 128);
+  record.failedFiles = capStringList(record.failedFiles, 50, 'first', 128);
+  for (const s of record.actionSteps) {
+    if (s.detail && s.detail.length > 256) s.detail = s.detail.slice(0, 256);
+    if (s.details && s.details.length > 256) s.details = s.details.slice(0, 256);
+    if (s.label.length > 128) s.label = s.label.slice(0, 128);
+  }
+  if (!over()) return record;
+
+  // Stage 5: steps below the floor go before any surviving step loses
+  // its output — the newest (compile) step keeps its output longest.
+  while (record.actionSteps.length > 1 && over()) {
     record.actionSteps.splice(0, 1);
   }
+  if (!over()) return record;
+
+  // Stage 6 (final trim): step output goes only now.
+  for (const s of record.actionSteps) {
+    delete s.output;
+    delete s.detail;
+    delete s.details;
+  }
+  if (!over()) return record;
+
+  // Stage 7: ultimate strip. Identity, status, terminal event and the
+  // newest step skeleton survive; the result is a few KB, so the
+  // budget holds unconditionally.
+  delete record.checkpoint;
+  record.committedText = record.committedText.slice(0, 1024);
+  record.prompt = record.prompt.slice(0, 1000);
+  if (record.finalError) record.finalError = record.finalError.slice(0, 500);
+  if (record.terminalEvent) {
+    const te = record.terminalEvent;
+    record.terminalEvent = {
+      type: typeof te.type === 'string' ? te.type.slice(0, 64) : 'done',
+      ...(typeof te.error === 'string' ? { error: te.error.slice(0, 500) } : {}),
+      ...(typeof te.fullText === 'string' ? { fullText: te.fullText.slice(0, 1024) } : {}),
+    };
+  }
+  record.actionSteps = record.actionSteps.slice(-1).map((s) => ({
+    id: s.id.slice(0, 200),
+    kind: s.kind.slice(0, 64),
+    label: s.label.slice(0, 128),
+    status: s.status,
+    timestamp: s.timestamp,
+  }));
+  record.modifiedFiles = capStringList(record.modifiedFiles, 20, 'first', 128);
+  record.doneFiles = capStringList(record.doneFiles, 20, 'first', 128);
+  record.pendingFiles = [];
+  record.failedFiles = capStringList(record.failedFiles, 20, 'first', 128);
+  stripExtras(record as unknown as Record<string, unknown>, RECORD_KEYS);
   return record;
 }
 
@@ -713,10 +1109,17 @@ export async function saveTurnCheckpoint(
   options?: { awaitCloudSave?: boolean },
 ): Promise<void> {
   const safeSession = sanitizeCheckpointSessionId(record.sessionId);
-  const sanitized = sanitizeRecordForDisk({
+  const clean = sanitizeRecordForDisk({
     ...record,
     updatedAt: Date.now(),
   });
+  // RAM S09: a TERMINAL record is budget-enforced on every save path
+  // (finalize, mark-interrupted, boot prune), not only at finalize —
+  // otherwise the interrupted copy on disk/cloud could exceed 256 KB
+  // while the retained copy obeyed it. Running records keep the wider
+  // live caps so a mid-turn resume loses nothing.
+  const sanitized =
+    clean.status === 'running' ? clean : enforceFinalizedRecordBudget(clean);
   await enqueueDiskWrite(safeSession, async () => {
     await writeTurnCheckpointToDisk(safeSession, sanitized);
   }).catch((err) => {
@@ -1020,16 +1423,17 @@ export async function markTurnCheckpointInterrupted(
     updatedAt: now,
   };
   const safeSession = sanitizeCheckpointSessionId(record.sessionId);
-  // S4: the interrupted record is terminal too, so the same byte
-  // budget applies to the retained copy (disk/cloud write below is
-  // unchanged — saveTurnCheckpoint sanitizes as before).
-  recentFinalizedBySession.set(safeSession, enforceFinalizedRecordBudget(sanitizeRecordForDisk(updated)));
+  // S4 + RAM S09: the interrupted record is terminal too, so the same
+  // byte budget applies to the retained, persisted AND returned copy
+  // (the caller serves the return value as the snapshot).
+  const budgeted = enforceFinalizedRecordBudget(sanitizeRecordForDisk(updated));
+  recentFinalizedBySession.set(safeSession, budgeted);
   if (recentFinalizedBySession.size > MAX_RECENT_TURNS) {
     const oldest = recentFinalizedBySession.keys().next().value;
     if (oldest !== undefined) recentFinalizedBySession.delete(oldest);
   }
-  await saveTurnCheckpoint(updated);
-  return updated;
+  await saveTurnCheckpoint(budgeted);
+  return budgeted;
 }
 
 /**
@@ -1102,31 +1506,44 @@ export function createActiveTurn(params: {
     turnId,
     sessionId: params.sessionId || 'default',
     ownerKey: params.ownerKey || 'legacy',
-    jobId: params.jobId,
-    mode: params.mode || 'general',
+    jobId: capPlainOptional(params.jobId, 200),
+    mode: capPlain(params.mode, 64) || 'general',
     prompt: scrubText(params.prompt, 8000),
-    selectedModel: params.selectedModel,
-    preferredProvider: params.preferredProvider,
-    developerPersona: params.developerPersona,
-    customSystemInstruction: params.customSystemInstruction,
+    selectedModel: capPlainOptional(params.selectedModel, 200),
+    preferredProvider: capPlainOptional(params.preferredProvider, 64),
+    // RAM S09: cap at create so the LIVE record never holds the whole
+    // request-body persona either (the turn itself reads the request
+    // values; this copy only feeds a post-restart resume).
+    developerPersona: scrubOptionalText(params.developerPersona, MAX_PERSONA_CHARS),
+    customSystemInstruction: scrubOptionalText(params.customSystemInstruction, MAX_PERSONA_CHARS),
     outputFormat: params.outputFormat,
     multiAgent: params.multiAgent,
-    coderEngine: params.coderEngine,
-    origin: params.origin,
+    coderEngine: capPlainOptional(params.coderEngine, 64),
+    origin: capPlainOptional(params.origin, 64),
     preferOnlyCustomKeys: params.preferOnlyCustomKeys,
-    stickyKeyId: params.stickyKeyId,
+    stickyKeyId: typeof params.stickyKeyId === 'string' ? params.stickyKeyId.slice(0, 200) : params.stickyKeyId,
     status: 'running',
     startedAt: now,
     updatedAt: now,
-    actionSteps: params.initialActionSteps ? [...params.initialActionSteps] : [],
-    activityLogs: params.initialActivityLogs ? [...params.initialActivityLogs] : [],
-    actionLog: params.initialActivityLogs?.at(-1) ?? null,
-    modifiedFiles: params.initialModifiedFiles ? [...params.initialModifiedFiles] : [],
-    committedText: params.initialCommittedText || '',
+    // RAM S09: initial (resume-seeded) fields are capped here too, so
+    // the live-record invariant does not depend on the caller having
+    // sanitized the checkpoint it seeded from.
+    actionSteps: (params.initialActionSteps ?? [])
+      .filter(isRecord)
+      .slice(-MAX_ACTION_STEPS)
+      .map(sanitizeStep),
+    activityLogs: (params.initialActivityLogs ?? [])
+      .slice(-MAX_ACTIVITY_LOGS)
+      .map((l) => scrubText(l, 1000)),
+    actionLog: params.initialActivityLogs?.at(-1)
+      ? scrubText(params.initialActivityLogs.at(-1), 1000)
+      : null,
+    modifiedFiles: capStringList(params.initialModifiedFiles, 200, 'first'),
+    committedText: scrubText(params.initialCommittedText, 40000),
     teamStatuses: [],
     pendingQuestion: null,
-    failedApis: params.initialFailedApis ? [...params.initialFailedApis] : [],
-    doneFiles: params.initialModifiedFiles ? [...params.initialModifiedFiles] : [],
+    failedApis: (params.initialFailedApis ?? []).filter(isRecord).slice(-50).map(sanitizeFailedApi),
+    doneFiles: capStringList(params.initialModifiedFiles, 200, 'first'),
     pendingFiles: [],
     failedFiles: [],
   };
@@ -1240,15 +1657,13 @@ function scheduleTurnSave(turn: ActiveTurn, immediate = false): void {
 }
 
 export function syncTurnCheckpointData(turn: ActiveTurn, data: TurnCheckpointSnapshot): void {
-  turn.record.checkpoint = {
-    ...data,
-    // S4: mirror the disk caps in memory — the live checkpoint lists
-    // grow on every sync, so bound them here, not only at sanitize.
-    mutatedFiles: [...data.mutatedFiles].slice(-MAX_CHECKPOINT_LIST_ENTRIES),
-    skillsRead: [...data.skillsRead].slice(-MAX_CHECKPOINT_LIST_ENTRIES),
-  };
+  // S4 + RAM S09: mirror the disk caps in memory — the live checkpoint
+  // (lists, tail messages/tool-calls, compile verdict, extras) is
+  // bounded here on every sync, not only at sanitize time, so a caller
+  // cannot grow it past the sanitizer's shape.
+  turn.record.checkpoint = sanitizeCheckpoint(data);
   for (const f of data.mutatedFiles) {
-    const clean = f.replace(/^\/+/, '').trim();
+    const clean = f.replace(/^\/+/, '').trim().slice(0, MAX_FILE_ENTRY_CHARS);
     if (clean && !turn.record.doneFiles.includes(clean) && turn.record.doneFiles.length < MAX_LIVE_FILES) {
       turn.record.doneFiles.push(clean);
     }
@@ -1262,16 +1677,12 @@ export function recordTurnFailedApi(turn: ActiveTurn, attempt: FailedApiAttempt)
   if (turn.record.failedApis.length >= MAX_LIVE_FAILED_APIS) {
     turn.record.failedApis.shift();
   }
-  turn.record.failedApis.push({
-    ...attempt,
-    keyName: scrubText(attempt.keyName, 120),
-    reason: scrubText(attempt.reason, 400),
-  });
+  turn.record.failedApis.push(sanitizeFailedApi(attempt as unknown as Record<string, unknown>));
   scheduleTurnSave(turn, false);
 }
 
 export function recordTurnFailedFile(turn: ActiveTurn, filePath: string): void {
-  const clean = (filePath || '').replace(/^\/+/, '').trim();
+  const clean = (filePath || '').replace(/^\/+/, '').trim().slice(0, MAX_FILE_ENTRY_CHARS);
   // S4: mirror the sanitizer's 200 cap in memory (keeps the first 200,
   // same as the disk slice(0, 200)).
   if (clean && !turn.record.failedFiles.includes(clean) && turn.record.failedFiles.length < MAX_LIVE_FILES) {
@@ -1291,7 +1702,231 @@ export function clearPendingQuestionFromTurn(sessionId: string | undefined, ques
   }
 }
 
+// ---------------------------------------------------------------------------
+// RAM S09 (R09 §4.1): SSE backpressure. write()'s boolean used to be
+// ignored, so a stalled subscriber accumulated every chunk in Node's
+// socket buffer for the life of the turn. Now each subscriber (and each
+// one-shot snapshot stream) is a bounded sink: when write() returns
+// false — or the socket buffer is already over the cap — chunks queue
+// in memory up to MAX_SSE_QUEUED_BYTES / MAX_SSE_QUEUED_CHUNKS and
+// flush on 'drain'. Overflow drops/coalesces: `text` chunks are
+// cumulative snapshots (the client replaces, never appends), so a
+// queued text chunk is replaced by the newest; other non-terminal
+// chunks drop oldest-first. Terminal (done/error) chunks are NEVER
+// dropped — the queue may exceed the cap by that one chunk. Drops are
+// reported as one aggregated `stream_gap` marker before the next
+// delivered chunk; a client that needs the missed state re-attaches
+// and replays from the record (the existing refresh path).
+// ---------------------------------------------------------------------------
+
+/** Live sink per response object, so replaySnapshotToResponse writes
+ * through the subscriber queue when the response is attached. */
+const sseSinkByResponse = new WeakMap<SseResponseLike, TurnSubscriber>();
+
+function newSseSink(id: string, res: SseResponseLike): TurnSubscriber {
+  return {
+    id,
+    res,
+    heartbeat: null,
+    closed: false,
+    accepting: true,
+    queue: [],
+    queuedBytes: 0,
+    blocked: false,
+    drainArmed: false,
+    pendingGap: 0,
+    endWhenDrained: false,
+    ended: false,
+    endDeadline: null,
+    cleanedUp: false,
+    onDead: null,
+  };
+}
+
+function sseChunkKind(data: Record<string, unknown>): QueuedSseChunk['kind'] {
+  if (data.type === 'done' || data.type === 'error') return 'terminal';
+  if (data.type === 'text') return 'text';
+  if (data.type === 'turn_started' || data.type === 'ask_question') return 'protected';
+  return 'other';
+}
+
+function killSseSink(sub: TurnSubscriber): void {
+  sub.closed = true;
+  sub.accepting = false;
+  sub.queue = [];
+  sub.queuedBytes = 0;
+  sub.pendingGap = 0;
+  if (sseSinkByResponse.get(sub.res) === sub) sseSinkByResponse.delete(sub.res);
+  sub.onDead?.();
+}
+
+function armSseDrain(sub: TurnSubscriber): void {
+  if (sub.drainArmed || sub.closed || sub.ended) return;
+  if (typeof sub.res.once === 'function') {
+    sub.drainArmed = true;
+    try {
+      sub.res.once('drain', () => {
+        sub.drainArmed = false;
+        flushSseQueue(sub);
+      });
+      return;
+    } catch {
+      sub.drainArmed = false;
+    }
+  }
+  // No drain signal available (exotic sink): retry the flush shortly
+  // instead of holding the queue forever.
+  sub.drainArmed = true;
+  const timer = setTimeout(() => {
+    sub.drainArmed = false;
+    flushSseQueue(sub);
+  }, 100);
+  timer.unref();
+}
+
+function finishSseSinkEnd(sub: TurnSubscriber): void {
+  if (sub.ended) return;
+  sub.ended = true;
+  sub.accepting = false;
+  if (sub.endDeadline) {
+    clearTimeout(sub.endDeadline);
+    sub.endDeadline = null;
+  }
+  try {
+    sub.res.end();
+  } catch {
+    // ignore — the socket is already gone
+  }
+  killSseSink(sub);
+}
+
+/** Flush queued chunks until the socket applies backpressure again.
+ * The aggregated stream_gap marker goes out before the next real
+ * chunk so the client knows state was skipped. */
+function flushSseQueue(sub: TurnSubscriber): void {
+  if (sub.closed || sub.ended) return;
+  sub.blocked = false;
+  while (sub.queue.length > 0 || sub.pendingGap > 0) {
+    let chunk: string;
+    let queued: QueuedSseChunk | null = null;
+    if (sub.pendingGap > 0) {
+      const dropped = sub.pendingGap;
+      sub.pendingGap = 0;
+      chunk = `data: ${JSON.stringify({ type: 'stream_gap', dropped, reason: 'backpressure' })}\n\n`;
+    } else {
+      queued = sub.queue[0];
+      chunk = queued.chunk;
+    }
+    let result: unknown;
+    try {
+      result = sub.res.write(chunk);
+    } catch {
+      killSseSink(sub);
+      return;
+    }
+    // The chunk is in the socket buffer now, even when write()
+    // returns false — that only means "stop until drain".
+    if (queued) {
+      sub.queue.shift();
+      sub.queuedBytes -= queued.bytes;
+    }
+    if (result === false) {
+      sub.blocked = true;
+      armSseDrain(sub);
+      return;
+    }
+  }
+  if (sub.endWhenDrained) finishSseSinkEnd(sub);
+}
+
+/** Enforce the queue bound after an insert. Drop order: queued text
+ * first (a newer snapshot supersedes it), then oldest other, then
+ * oldest protected. Terminal chunks are never candidates, so a queue
+ * of only terminal chunks may sit over the cap until drain. */
+function enforceSseQueueBound(sub: TurnSubscriber): void {
+  while (sub.queuedBytes > MAX_SSE_QUEUED_BYTES || sub.queue.length > MAX_SSE_QUEUED_CHUNKS) {
+    let idx = sub.queue.findIndex((q) => q.kind === 'text');
+    if (idx < 0) idx = sub.queue.findIndex((q) => q.kind === 'other');
+    if (idx < 0) idx = sub.queue.findIndex((q) => q.kind === 'protected');
+    if (idx < 0) return;
+    const [dropped] = sub.queue.splice(idx, 1);
+    sub.queuedBytes -= dropped.bytes;
+    sub.pendingGap += 1;
+  }
+}
+
+/** Queue or write one event for a sink. Returns false when the sink is
+ * dead/closed (the caller detaches it); a dropped/coalesced chunk is
+ * still "alive" — the marker reports it on flush. */
+function enqueueSseEvent(sub: TurnSubscriber, data: Record<string, unknown>): boolean {
+  if (sub.closed || sub.ended || !sub.accepting) return false;
+  const chunk = `data: ${JSON.stringify(data)}\n\n`;
+  const bytes = Buffer.byteLength(chunk, 'utf8');
+  const socketBuffered =
+    typeof sub.res.writableLength === 'number' && sub.res.writableLength > MAX_SSE_QUEUED_BYTES;
+  if (!sub.blocked && sub.queue.length === 0 && sub.pendingGap === 0 && !socketBuffered) {
+    let result: unknown;
+    try {
+      result = sub.res.write(chunk);
+    } catch {
+      killSseSink(sub);
+      return false;
+    }
+    if (result === false) {
+      sub.blocked = true;
+      armSseDrain(sub);
+    }
+    return true;
+  }
+  const kind = sseChunkKind(data);
+  if (kind === 'text' || kind === 'terminal') {
+    // Coalesce: the newest cumulative text snapshot replaces any
+    // queued one (moved to the tail to keep event order honest).
+    // Terminal chunks are never dropped by the bound below, so a
+    // duplicate terminal (buggy/repeated emit) likewise replaces the
+    // queued one — exactly one terminal is ever retained, keeping
+    // the queue bounded while the latest terminal always delivers.
+    const existing = sub.queue.findIndex((q) => q.kind === kind);
+    if (existing >= 0) {
+      sub.queuedBytes -= sub.queue[existing].bytes;
+      sub.queue.splice(existing, 1);
+      sub.pendingGap += 1;
+    }
+  }
+  sub.queue.push({ chunk, bytes, kind });
+  sub.queuedBytes += bytes;
+  enforceSseQueueBound(sub);
+  if (sub.blocked || socketBuffered) {
+    sub.blocked = true;
+    armSseDrain(sub);
+  } else {
+    flushSseQueue(sub);
+  }
+  return !sub.closed;
+}
+
+/** End a sink after its queue (terminal chunk included) has flushed.
+ * A sink that never drains is force-ended at the deadline so the
+ * bounded queue + socket cannot linger; replay covers the client. */
+function endSseSinkWhenDrained(sub: TurnSubscriber): void {
+  sub.accepting = false;
+  sub.endWhenDrained = true;
+  flushSseQueue(sub);
+  if (!sub.ended && !sub.closed && !sub.endDeadline) {
+    sub.endDeadline = setTimeout(() => {
+      sub.endDeadline = null;
+      sub.queue = [];
+      sub.queuedBytes = 0;
+      sub.pendingGap = 0;
+      finishSseSinkEnd(sub);
+    }, SSE_END_DRAIN_DEADLINE_MS);
+    sub.endDeadline.unref();
+  }
+}
+
 function writeSseChunk(res: SseResponseLike, data: Record<string, unknown>): boolean {
+  const sink = sseSinkByResponse.get(res);
+  if (sink) return enqueueSseEvent(sink, data);
   try {
     res.write(`data: ${JSON.stringify(data)}\n\n`);
     return true;
@@ -1300,13 +1935,12 @@ function writeSseChunk(res: SseResponseLike, data: Record<string, unknown>): boo
   }
 }
 
-/** S4: bound the terminal event kept on the live record — `fullText`
- * is capped to the same 40,000 chars the sanitizer allows, at emit
- * time. Returns a shallow copy; the caller's `data` (and therefore
- * the SSE payload streamed to subscribers) is never modified. */
+/** S4 + RAM S09: bound the terminal event kept on the live record —
+ * fullText/error capped and extras bounded at emit time, exactly as
+ * the sanitizer will. The caller's `data` (and therefore the SSE
+ * payload streamed to subscribers) is never modified. */
 function capTerminalEventForStorage(data: Record<string, unknown>): Record<string, unknown> {
-  if (typeof data.fullText !== 'string') return { ...data };
-  return { ...data, fullText: scrubText(data.fullText, MAX_TERMINAL_FULL_TEXT_CHARS) };
+  return sanitizeTerminalEvent(data) ?? { type: capPlain(data.type, 64) || 'done' };
 }
 
 export function emitTurnEvent(turn: ActiveTurn, data: Record<string, unknown>): void {
@@ -1322,7 +1956,7 @@ export function emitTurnEvent(turn: ActiveTurn, data: Record<string, unknown>): 
       break;
     case 'image':
       if (typeof data.imageUrl === 'string') {
-        rec.latestImageUrl = data.imageUrl;
+        rec.latestImageUrl = data.imageUrl.slice(0, MAX_URL_CHARS);
       }
       break;
     case 'action':
@@ -1338,17 +1972,17 @@ export function emitTurnEvent(turn: ActiveTurn, data: Record<string, unknown>): 
     case 'action_step':
       if (isRecord(data.step)) {
         const s = data.step;
-        const stepId = typeof s.id === 'string' ? s.id : `step_${String(Date.now())}`;
+        const stepId = typeof s.id === 'string' ? s.id.slice(0, 200) : `step_${String(Date.now())}`;
         const step: TurnActionStep = {
           id: stepId,
-          kind: typeof s.kind === 'string' ? s.kind : 'command',
+          kind: typeof s.kind === 'string' ? s.kind.slice(0, 64) : 'command',
           label: scrubText(typeof s.label === 'string' ? s.label : 'Step', 300),
           detail: scrubOptionalText(s.detail, 1000),
           details: scrubOptionalText(s.details ?? s.detail, 1000),
           output: scrubOptionalText(s.output, 2000),
           status: s.status === 'running' || s.status === 'error' ? s.status : 'done',
-          toolName: typeof s.toolName === 'string' ? s.toolName : undefined,
-          filePath: typeof s.filePath === 'string' ? s.filePath : undefined,
+          toolName: capPlainOptional(s.toolName, 128),
+          filePath: capPlainOptional(s.filePath, MAX_FILE_ENTRY_CHARS),
           durationSec: typeof s.durationSec === 'number' ? s.durationSec : undefined,
           isError: typeof s.isError === 'boolean' ? s.isError : undefined,
           timestamp: typeof s.timestamp === 'number' ? s.timestamp : Date.now(),
@@ -1364,7 +1998,7 @@ export function emitTurnEvent(turn: ActiveTurn, data: Record<string, unknown>): 
           // follows `detail` when only the latter is sent, mirroring
           // the create path below.
           const patch: Partial<TurnActionStep> = {};
-          if (typeof s.kind === 'string') patch.kind = s.kind;
+          if (typeof s.kind === 'string') patch.kind = s.kind.slice(0, 64);
           if (typeof s.label === 'string') patch.label = scrubText(s.label, 300);
           if (typeof s.detail === 'string') patch.detail = scrubOptionalText(s.detail, 1000);
           if (typeof s.details === 'string' || typeof s.detail === 'string') {
@@ -1374,8 +2008,8 @@ export function emitTurnEvent(turn: ActiveTurn, data: Record<string, unknown>): 
           if (typeof s.status === 'string') {
             patch.status = s.status === 'running' || s.status === 'error' ? s.status : 'done';
           }
-          if (typeof s.toolName === 'string') patch.toolName = s.toolName;
-          if (typeof s.filePath === 'string') patch.filePath = s.filePath;
+          if (typeof s.toolName === 'string') patch.toolName = s.toolName.slice(0, 128);
+          if (typeof s.filePath === 'string') patch.filePath = s.filePath.slice(0, MAX_FILE_ENTRY_CHARS);
           if (typeof s.durationSec === 'number') patch.durationSec = s.durationSec;
           if (typeof s.isError === 'boolean') patch.isError = s.isError;
           if (typeof s.timestamp === 'number') patch.timestamp = s.timestamp;
@@ -1391,7 +2025,7 @@ export function emitTurnEvent(turn: ActiveTurn, data: Record<string, unknown>): 
       break;
     case 'file_modified':
       if (typeof data.filePath === 'string' && data.filePath) {
-        const clean = data.filePath.replace(/^\/+/, '').trim();
+        const clean = data.filePath.replace(/^\/+/, '').trim().slice(0, MAX_FILE_ENTRY_CHARS);
         if (clean) {
           // S4: mirror the sanitizer's 200 cap in memory (keeps the
           // first 200, same as the disk slice(0, 200)).
@@ -1403,49 +2037,50 @@ export function emitTurnEvent(turn: ActiveTurn, data: Record<string, unknown>): 
       break;
     case 'preview_ready':
       if (typeof data.url === 'string' && data.url) {
-        rec.previewUrl = data.url;
+        rec.previewUrl = data.url.slice(0, MAX_URL_CHARS);
         importantUpdate = true;
       }
       break;
     case 'key_info':
       if (isRecord(data.keyInfo)) {
-        rec.keyInfo = { ...data.keyInfo };
+        rec.keyInfo = boundedUnknown(data.keyInfo, { nodes: 256 }, 256) as Record<string, unknown>;
       }
       break;
     case 'key_active':
       rec.keyInfo = {
-        keyId: typeof data.keyId === 'string' ? data.keyId : undefined,
-        keyName: typeof data.keyName === 'string' ? data.keyName : undefined,
-        model: typeof data.model === 'string' ? data.model : undefined,
-        provider: typeof data.provider === 'string' ? data.provider : undefined,
+        keyId: capPlainOptional(data.keyId, 200),
+        keyName: capPlainOptional(data.keyName, 200),
+        model: capPlainOptional(data.model, 200),
+        provider: capPlainOptional(data.provider, 64),
         isCustomKey: typeof data.isCustomKey === 'boolean' ? data.isCustomKey : undefined,
       };
       break;
     case 'agent_status':
       if (typeof data.agent === 'string' && data.agent) {
         const item: TurnTeamStatus = {
-          agent: data.agent,
-          status: typeof data.status === 'string' ? data.status : '',
+          agent: data.agent.slice(0, 128),
+          status: typeof data.status === 'string' ? data.status.slice(0, 64) : '',
           detail: typeof data.detail === 'string' ? scrubText(data.detail, 300) : undefined,
         };
         const idx = rec.teamStatuses.findIndex((t) => t.agent === item.agent);
         if (idx >= 0) rec.teamStatuses[idx] = item;
-        else rec.teamStatuses.push(item);
+        else {
+          // RAM S09: distinct-agent count was unbounded.
+          if (rec.teamStatuses.length >= MAX_TEAM_STATUSES) rec.teamStatuses.shift();
+          rec.teamStatuses.push(item);
+        }
       }
       break;
     case 'ask_question':
       if (typeof data.questionId === 'string' && Array.isArray(data.questions)) {
-        rec.pendingQuestion = {
-          questionId: data.questionId,
-          questions: data.questions as TurnQuestionItem[],
-        };
+        rec.pendingQuestion = sanitizePendingQuestion(data);
         importantUpdate = true;
       }
       break;
     case 'usage':
     case 'usage_summary':
       if (data.usage !== undefined) {
-        rec.usage = data.usage;
+        rec.usage = boundedUnknown(data.usage, { nodes: 256 }, 256);
       }
       break;
     case 'done':
@@ -1475,10 +2110,10 @@ export function emitTurnEvent(turn: ActiveTurn, data: Record<string, unknown>): 
       turn.subscribers.delete(sub);
       continue;
     }
-    const ok = writeSseChunk(sub.res, data);
-    if (!ok) {
-      sub.closed = true;
-      clearInterval(sub.heartbeat);
+    // RAM S09: per-subscriber bounded queue — a backpressured
+    // subscriber queues/coalesces instead of growing the socket
+    // buffer; a dead one is detached by its cleanup (onDead).
+    if (!enqueueSseEvent(sub, data)) {
       turn.subscribers.delete(sub);
     }
   }
@@ -1499,11 +2134,54 @@ export function attachTurnSubscriber(
     // ignore if headers already set
   }
 
-  const subId = `sub_${crypto.randomBytes(6).toString('hex')}`;
-  const heartbeat = setInterval(() => {
-    if (sub.closed) return;
+  // RAM S09 (R09 §4.1): subscriber cap per turn. The NEW attach is
+  // refused (marker + end; it can re-attach and replay later) rather
+  // than evicting an established subscriber — the headless job/resume
+  // sink attaches first and must never lose the terminal event.
+  if (turn.subscribers.size >= MAX_TURN_SUBSCRIBERS) {
+    console.warn(
+      `[turnState] Refusing subscriber for turn ${turn.record.turnId}: cap of ${String(MAX_TURN_SUBSCRIBERS)} reached`,
+    );
     try {
-      res.write(': ping\n\n');
+      res.write(
+        `data: ${JSON.stringify({ type: 'stream_gap', dropped: 0, reason: 'subscriber_cap' })}\n\n`,
+      );
+      res.end();
+    } catch {
+      // ignore — the refused socket is already gone
+    }
+    return () => {};
+  }
+
+  const subId = `sub_${crypto.randomBytes(6).toString('hex')}`;
+  const sub = newSseSink(subId, res);
+
+  const cleanup = (): void => {
+    if (sub.cleanedUp) return;
+    sub.cleanedUp = true;
+    sub.closed = true;
+    sub.accepting = false;
+    sub.queue = [];
+    sub.queuedBytes = 0;
+    sub.pendingGap = 0;
+    if (sub.heartbeat) clearInterval(sub.heartbeat);
+    if (sub.endDeadline) clearTimeout(sub.endDeadline);
+    turn.subscribers.delete(sub);
+    if (sseSinkByResponse.get(res) === sub) sseSinkByResponse.delete(res);
+  };
+  sub.onDead = cleanup;
+
+  const heartbeat = setInterval(() => {
+    if (sub.closed || sub.ended) return;
+    // RAM S09: never pile pings onto a backpressured socket — the
+    // queued chunks (or the drain) prove liveness enough.
+    if (sub.blocked || sub.queue.length > 0) return;
+    try {
+      const result = res.write(': ping\n\n');
+      if (result === false) {
+        sub.blocked = true;
+        armSseDrain(sub);
+      }
     } catch {
       // Plan §5 step 4: same death as a socket close, seen from the
       // write side — log it so the next double-break is diagnosable
@@ -1517,20 +2195,7 @@ export function attachTurnSubscriber(
     }
   }, 15000);
   heartbeat.unref();
-
-  const sub: TurnSubscriber = {
-    id: subId,
-    res,
-    heartbeat,
-    closed: false,
-  };
-
-  const cleanup = () => {
-    if (sub.closed) return;
-    sub.closed = true;
-    clearInterval(sub.heartbeat);
-    turn.subscribers.delete(sub);
-  };
+  sub.heartbeat = heartbeat;
 
   // Plan §5 step 4: log unexpected subscriber deaths so the next
   // double-break is diagnosable from server logs alone. A normal turn
@@ -1554,8 +2219,9 @@ export function attachTurnSubscriber(
   }
 
   turn.subscribers.add(sub);
+  sseSinkByResponse.set(res, sub);
 
-  writeSseChunk(res, {
+  enqueueSseEvent(sub, {
     type: 'turn_started',
     turnId: turn.record.turnId,
     sessionId: turn.record.sessionId,
@@ -1565,12 +2231,11 @@ export function attachTurnSubscriber(
   if (options?.replayState) {
     replaySnapshotToResponse(turn.record, res);
     if (turn.record.status !== 'running') {
-      cleanup();
-      try {
-        res.end();
-      } catch {
-        // ignore
-      }
+      // Replay of a settled turn ends the stream — after the queued
+      // replay (terminal chunk included) has flushed, not before.
+      if (sub.heartbeat) clearInterval(sub.heartbeat);
+      turn.subscribers.delete(sub);
+      endSseSinkWhenDrained(sub);
       return cleanup;
     }
   }
@@ -1642,18 +2307,23 @@ export function streamPersistedTurnSnapshot(rec: PersistedTurnRecord, res: SseRe
   } catch {
     // ignore
   }
-  writeSseChunk(res, {
+  // RAM S09: a one-shot snapshot gets the same bounded sink as a live
+  // subscriber — replay chunks queue under backpressure and the
+  // response ends only after the terminal chunk has flushed (or the
+  // drain deadline force-ends a stalled socket).
+  const sink = newSseSink(`snapshot_${crypto.randomBytes(6).toString('hex')}`, res);
+  sink.onDead = () => {
+    if (sseSinkByResponse.get(res) === sink) sseSinkByResponse.delete(res);
+  };
+  sseSinkByResponse.set(res, sink);
+  enqueueSseEvent(sink, {
     type: 'turn_started',
     turnId: rec.turnId,
     sessionId: rec.sessionId,
     status: rec.status,
   });
   replaySnapshotToResponse(rec, res);
-  try {
-    res.end();
-  } catch {
-    // ignore
-  }
+  endSseSinkWhenDrained(sink);
 }
 
 export async function finalizeActiveTurn(
@@ -1710,18 +2380,20 @@ export async function finalizeActiveTurn(
       : t,
   );
 
-  if (outcome.doneFiles) rec.doneFiles = [...new Set(outcome.doneFiles)];
-  if (outcome.pendingFiles) rec.pendingFiles = [...new Set(outcome.pendingFiles)];
-  if (outcome.failedFiles) rec.failedFiles = [...new Set(outcome.failedFiles)];
+  // RAM S09: outcome file lists are count/entry capped like every
+  // other list (they used to replace the capped live lists whole).
+  if (outcome.doneFiles) rec.doneFiles = capStringList([...new Set(outcome.doneFiles)], 200, 'first');
+  if (outcome.pendingFiles) rec.pendingFiles = capStringList([...new Set(outcome.pendingFiles)], 200, 'first');
+  if (outcome.failedFiles) rec.failedFiles = capStringList([...new Set(outcome.failedFiles)], 200, 'first');
   if (outcome.finalError !== undefined) rec.finalError = scrubText(outcome.finalError, 2000);
   if (outcome.isAuthError !== undefined) rec.isAuthError = outcome.isAuthError;
   if (outcome.isExhausted !== undefined) rec.isExhausted = outcome.isExhausted;
 
-  // S4: enforce the per-record byte budget on the retained (and
-  // persisted) terminal record — oldest steps/logs first, outputs
-  // dropped ONLY if still over budget after the other trims, last
-  // ~50 steps kept. The same trimmed record is written to disk/cloud,
-  // so the map and the checkpoint stay identical.
+  // S4 + RAM S09: enforce the per-record byte budget on the retained
+  // (and persisted) terminal record — metadata first, resume-critical
+  // fields last, step outputs dropped only as the final trim, and the
+  // 256 KB cap guaranteed. The same trimmed record is written to
+  // disk/cloud, so the map and the checkpoint stay identical.
   const sanitized = enforceFinalizedRecordBudget(sanitizeRecordForDisk(rec));
   const safeSession = sanitizeCheckpointSessionId(rec.sessionId);
   // R2-P3-S01-M3: a force-finalised stuck turn that finally wakes and
@@ -1748,15 +2420,11 @@ export async function finalizeActiveTurn(
   // must not delay SSE close.
   turn.saveQueued = false;
   for (const sub of [...turn.subscribers]) {
-    if (!sub.closed) {
-      sub.closed = true;
-      clearInterval(sub.heartbeat);
-      try {
-        sub.res.end();
-      } catch {
-        // ignore
-      }
-    }
+    if (sub.heartbeat) clearInterval(sub.heartbeat);
+    // RAM S09: end only after the subscriber's bounded queue (the
+    // terminal chunk included) has flushed; a stalled socket is
+    // force-ended at the drain deadline and replays on re-attach.
+    if (!sub.closed) endSseSinkWhenDrained(sub);
   }
   turn.subscribers.clear();
 
