@@ -4645,7 +4645,85 @@ const TOOL_RESULT_MAX_CHARS = Number.isFinite(_toolResultMaxChars) && _toolResul
 // AGENT_LOOP_MAX_OUTPUT_TOKENS (e.g. lower it for a provider whose free
 // models cap completion below 8192).
 const _loopMaxOut = Number(process.env.AGENT_LOOP_MAX_OUTPUT_TOKENS || 8192);
-const AGENT_LOOP_MAX_OUTPUT_TOKENS = Number.isFinite(_loopMaxOut) && _loopMaxOut > 0 ? Math.floor(_loopMaxOut) : 8192;
+// RAM S14: clamp the env override to a sane ceiling — an operator typo
+// (or a huge value) must not re-open unbounded per-round accumulation.
+export const AGENT_LOOP_MAX_OUTPUT_TOKENS_CEILING = 32768;
+const AGENT_LOOP_MAX_OUTPUT_TOKENS = Number.isFinite(_loopMaxOut) && _loopMaxOut > 0 ? Math.min(AGENT_LOOP_MAX_OUTPUT_TOKENS_CEILING, Math.floor(_loopMaxOut)) : 8192;
+
+// RAM S14 (R06-5): per-round stream accumulation ceiling for both main
+// loops. Honest providers are bounded by max_tokens above (~30-60 KB a
+// round), so 2 MB of accumulated text+reasoning+tool args, a 256 KB
+// single SSE line, and 8 MB of raw stream bytes (matching the router
+// twin, ROUTER_STREAM_MAX_BYTES) never bite a well-behaved provider —
+// they only stop a buggy/dishonest one streaming without bound for the
+// 120 s round window. On breach the round aborts cleanly with a
+// model-failure error (router/llmClient capped-twin behaviour), never
+// executing a half-accumulated tool call.
+export const STREAM_ROUND_MAX_BYTES = 2 * 1024 * 1024;
+export const STREAM_LINE_MAX_BYTES = 256 * 1024;
+export const STREAM_ROUND_RAW_MAX_BYTES = 8 * 1024 * 1024;
+
+export interface RoundStreamBudget {
+  readonly usedBytes: number;
+  readonly exceeded: boolean;
+  readonly message: string;
+  /** Count `text` BEFORE appending it; false = ceiling breached, do not append. */
+  add(text: string): boolean;
+  addBytes(bytes: number): boolean;
+}
+
+export function createRoundStreamBudget(maxBytes: number = STREAM_ROUND_MAX_BYTES): RoundStreamBudget {
+  let used = 0;
+  let exceeded = false;
+  const message = streamCeilingMessage(maxBytes);
+  const addBytes = (bytes: number): boolean => {
+    if (exceeded) return false;
+    if (used + bytes > maxBytes) { exceeded = true; return false; }
+    used += bytes;
+    return true;
+  };
+  return {
+    get usedBytes() { return used; },
+    get exceeded() { return exceeded; },
+    message,
+    addBytes,
+    add: (text: string) => addBytes(Buffer.byteLength(text, 'utf8')),
+  };
+}
+
+export function streamCeilingMessage(maxBytes: number): string {
+  const size = maxBytes >= 1024 * 1024 ? `${String(Math.round(maxBytes / 1024 / 1024))} MB` : `${String(Math.round(maxBytes / 1024))} KB`;
+  return `Model stream exceeds the ${size} per-round size cap`;
+}
+
+export function streamCeilingError(maxBytes: number = STREAM_ROUND_MAX_BYTES): Error & { status: number } {
+  const err = new Error(streamCeilingMessage(maxBytes)) as Error & { status: number };
+  err.status = 502;
+  return err;
+}
+
+// RAM S14: preview coalescing — rebuilding committed+safe(roundText)
+// per chunk is O(n^2) allocation churn on a long round. Emit the first
+// preview immediately, then at most every 100 ms or 16 KB of growth;
+// the post-round committed-text event always carries the full text, so
+// no preview content is lost, only intermediate repaints.
+export const STREAM_PREVIEW_MIN_INTERVAL_MS = 100;
+export const STREAM_PREVIEW_MIN_GROWTH_CHARS = 16 * 1024;
+export function createStreamPreviewCoalescer(
+  minIntervalMs: number = STREAM_PREVIEW_MIN_INTERVAL_MS,
+  minGrowthChars: number = STREAM_PREVIEW_MIN_GROWTH_CHARS,
+): { shouldEmit(roundTextLength: number, now?: number): boolean } {
+  let lastAt = -1;
+  let lastLength = 0;
+  return {
+    shouldEmit(roundTextLength: number, now: number = Date.now()): boolean {
+      if (lastAt >= 0 && now - lastAt < minIntervalMs && roundTextLength - lastLength < minGrowthChars) return false;
+      lastAt = now;
+      lastLength = roundTextLength;
+      return true;
+    },
+  };
+}
 // Max repair rounds shared by the verify-then-fix loop and the reviewer pass.
 // R1 M5: the sharing is DELIBERATE — a repair round is a repair round,
 // whoever asked for it (a verify failure or a reviewer rejection), so one
@@ -6052,7 +6130,8 @@ export function accumulateStreamToolCallDelta(
   rawToolCalls: unknown[],
   round: number,
   knownToolNames: ReadonlySet<string> = KNOWN_TOOL_NAMES,
-): void {
+  budget?: RoundStreamBudget,
+): boolean {
   for (const tcRaw of rawToolCalls) {
     if (!isRecord(tcRaw)) continue;
     const rawIdx = numField(tcRaw, 'index');
@@ -6109,12 +6188,20 @@ export function accumulateStreamToolCallDelta(
       function: { name: '', arguments: '' },
     };
     if (tcId) existing.id = tcId;
-    if (fnName) existing.function.name += fnName;
+    // RAM S14: count name/args against the round ceiling BEFORE
+    // appending; on breach stop accumulating (caller aborts the round,
+    // so the partial call never executes).
+    if (fnName) {
+      if (budget && !budget.add(fnName)) { state.callsBySlot.set(slot, existing); return false; }
+      existing.function.name += fnName;
+    }
     if (fnArgs && !(fnArgsIsObject && existing.function.arguments)) {
+      if (budget && !budget.add(fnArgs)) { state.callsBySlot.set(slot, existing); return false; }
       existing.function.arguments += fnArgs;
     }
     state.callsBySlot.set(slot, existing);
   }
+  return true;
 }
 
 export async function streamOpenAICompatible(
@@ -6674,6 +6761,10 @@ export async function streamOpenAICompatible(
     // SSE chunk carries it (see parseSseUsageChunk). Null = estimate path.
     let streamUsage: { promptTokens: number; completionTokens: number } | null = null;
     let streamError: { message: string; status: number } | null = null;
+    // RAM S14: per-round accumulation ceiling + preview coalescer
+    // (reset with the round state on an in-place network retry).
+    let roundBudget = createRoundStreamBudget();
+    let previewCoalescer = createStreamPreviewCoalescer();
     let toolCallState = createToolCallDeltaAccumulatorState();
     let toolCallsMap = toolCallState.callsBySlot;
     let turnAbort!: ReturnType<typeof makeTurnAbortSignal>;
@@ -6870,6 +6961,7 @@ The server will execute it immediately and send back the result so you can conti
 
         const decoder = new TextDecoder();
         let buffer = '';
+        let roundRawBytes = 0;
 
         for (;;) {
           // H4: each read races a 60 s stall timer, and a Stop aborts the
@@ -6899,15 +6991,43 @@ The server will execute it immediately and send back the result so you can conti
           // a line; the old `if (done) break` dropped it (often the final
           // text/tool-call delta). The decoder is flushed too, so a split
           // multi-byte char at the end is not lost.
+          // RAM S14: raw-byte ceiling (router twin) checked before
+          // decoding, so keepalive/comment floods cannot bypass the
+          // content budget; line ceiling checked before JSON.parse.
+          if (!done) {
+            roundRawBytes += value.byteLength;
+            if (roundRawBytes > STREAM_ROUND_RAW_MAX_BYTES) {
+              streamError = { message: streamCeilingError(STREAM_ROUND_RAW_MAX_BYTES).message, status: 502 };
+              try { await reader.cancel(); } catch { /* already closed */ }
+              break;
+            }
+          }
           let lines: string[];
           if (done) {
             buffer += decoder.decode();
             lines = buffer.trim() ? [buffer] : [];
             buffer = '';
           } else {
-            buffer += decoder.decode(value, { stream: true });
+            const chunkText = decoder.decode(value, { stream: true });
+            // A partial line growing past the line cap with no newline
+            // in sight is rejected before the concat retains it.
+            if (!chunkText.includes('\n') && buffer.length + chunkText.length > STREAM_LINE_MAX_BYTES) {
+              streamError = { message: streamCeilingError(STREAM_LINE_MAX_BYTES).message, status: 502 };
+              try { await reader.cancel(); } catch { /* already closed */ }
+              break;
+            }
+            buffer += chunkText;
             lines = buffer.split('\n');
             buffer = lines.pop() || '';
+            if (buffer.length > STREAM_LINE_MAX_BYTES || lines.some((l) => l.length > STREAM_LINE_MAX_BYTES)) {
+              streamError = { message: streamCeilingError(STREAM_LINE_MAX_BYTES).message, status: 502 };
+              try { await reader.cancel(); } catch { /* already closed */ }
+              break;
+            }
+          }
+          if (done && lines.some((l) => l.length > STREAM_LINE_MAX_BYTES)) {
+            streamError = { message: streamCeilingError(STREAM_LINE_MAX_BYTES).message, status: 502 };
+            break;
           }
 
           for (const line of lines) {
@@ -6949,23 +7069,39 @@ The server will execute it immediately and send back the result so you can conti
                 (typeof choiceDelta.reasoning === 'string' && choiceDelta.reasoning) ||
                 '';
               if (reasoningChunk) {
+                if (!roundBudget.add(reasoningChunk)) {
+                  streamError = { message: roundBudget.message, status: 502 };
+                  break;
+                }
                 roundReasoning += reasoningChunk;
               }
 
               if (typeof choiceDelta.content === 'string' && choiceDelta.content.length > 0) {
+                if (!roundBudget.add(choiceDelta.content)) {
+                  streamError = { message: roundBudget.message, status: 502 };
+                  break;
+                }
                 roundText += choiceDelta.content;
-                const previewText = (committedText ? committedText + '\n\n' : '') + getSafeStreamableText(roundText);
-                if (previewText.trim()) {
-                  sendEvent({ type: 'text', text: previewText });
+                if (previewCoalescer.shouldEmit(roundText.length)) {
+                  const previewText = (committedText ? committedText + '\n\n' : '') + getSafeStreamableText(roundText);
+                  if (previewText.trim()) {
+                    sendEvent({ type: 'text', text: previewText });
+                  }
                 }
               }
 
               if (Array.isArray(choiceDelta.tool_calls)) {
-                accumulateStreamToolCallDelta(toolCallState, choiceDelta.tool_calls, round);
+                if (!accumulateStreamToolCallDelta(toolCallState, choiceDelta.tool_calls, round, KNOWN_TOOL_NAMES, roundBudget)) {
+                  streamError = { message: roundBudget.message, status: 502 };
+                  break;
+                }
               }
             }
           }
-          if (streamError) break;
+          if (streamError) {
+            try { await reader.cancel(); } catch { /* already closed */ }
+            break;
+          }
           if (done) break;
         }
         break;
@@ -6998,6 +7134,8 @@ The server will execute it immediately and send back the result so you can conti
         roundReasoning = '';
         streamUsage = null;
         streamError = null;
+        roundBudget = createRoundStreamBudget();
+        previewCoalescer = createStreamPreviewCoalescer();
         toolCallState = createToolCallDeltaAccumulatorState();
         toolCallsMap = toolCallState.callsBySlot;
       }
@@ -8257,6 +8395,10 @@ export async function runGeminiAgentLoop(
     const functionCalls: FunctionCall[] = [];
     // M5: this round's usage (last non-null usageMetadata wins within the
     // round — folded into the turn totals after the chunk loop).
+    // RAM S14: per-round accumulation ceiling + preview coalescer
+    // (reset with the round state on an in-place network retry).
+    let roundBudget = createRoundStreamBudget();
+    let previewCoalescer = createStreamPreviewCoalescer();
     let roundPromptTokens = 0;
     let roundCompletionTokens = 0;
     // R3 F-06: whether THIS round carried provider usage at all.
@@ -8325,22 +8467,42 @@ export async function runGeminiAgentLoop(
             roundPromptTokens = usageMeta.promptTokenCount;
             roundCompletionTokens = typeof usageMeta.candidatesTokenCount === 'number' ? usageMeta.candidatesTokenCount : 0;
           }
+          // RAM S14: count every accumulated piece against the round
+          // ceiling BEFORE appending; on breach release the SDK
+          // iterator and abort the round with a model-failure error
+          // (the partial round's tool calls never execute).
+          let ceilingHit = false;
           if (chunk.candidates?.[0]?.content?.parts) {
             for (const part of chunk.candidates[0].content.parts as Array<{ text?: string; thought?: boolean }>) {
               if (part.thought && part.text) {
+                if (!roundBudget.add(part.text)) { ceilingHit = true; break; }
                 roundReasoning += part.text;
               }
             }
           }
-          if (chunk.text) {
-            roundText += chunk.text;
-            const previewText = (committedText ? committedText + '\n\n' : '') + getSafeStreamableText(roundText);
-            if (previewText.trim()) {
-              sendEvent({ type: 'text', text: previewText });
+          if (!ceilingHit && chunk.text) {
+            if (!roundBudget.add(chunk.text)) {
+              ceilingHit = true;
+            } else {
+              roundText += chunk.text;
+              if (previewCoalescer.shouldEmit(roundText.length)) {
+                const previewText = (committedText ? committedText + '\n\n' : '') + getSafeStreamableText(roundText);
+                if (previewText.trim()) {
+                  sendEvent({ type: 'text', text: previewText });
+                }
+              }
             }
           }
-          if (chunk.functionCalls && chunk.functionCalls.length > 0) {
-            functionCalls.push(...chunk.functionCalls);
+          if (!ceilingHit && chunk.functionCalls && chunk.functionCalls.length > 0) {
+            if (!roundBudget.add(JSON.stringify(chunk.functionCalls))) {
+              ceilingHit = true;
+            } else {
+              functionCalls.push(...chunk.functionCalls);
+            }
+          }
+          if (ceilingHit) {
+            try { await streamIter.return?.(undefined); } catch { /* already closed */ }
+            throw streamCeilingError();
           }
         }
         break;
@@ -8371,6 +8533,8 @@ export async function runGeminiAgentLoop(
         }
         roundText = '';
         roundReasoning = '';
+        roundBudget = createRoundStreamBudget();
+        previewCoalescer = createStreamPreviewCoalescer();
         functionCalls.length = 0;
         roundPromptTokens = 0;
         roundCompletionTokens = 0;
@@ -10044,10 +10208,12 @@ export async function handleOrchestratedChat(
     multiAgent = true,
     preferOnlyCustomKeys = false,
     stickyKeyId: reqStickyKeyId = null,
-    imageBase64,
     imageMime,
     bypassCache = false
   } = req;
+  // RAM S14 (R10): `let`, released after the vision block below so the
+  // base64 copy is not pinned for the whole multi-minute turn.
+  let imageBase64: string | undefined = req.imageBase64;
 
   const effectiveSessionId = sessionId || 'default';
   // M5 (pass3 S09): a turn whose session IS an imported clone marks
@@ -11019,6 +11185,9 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
       sendEvent({ type: 'action', action: `⚠️ Could not describe the uploaded image (${scrubKeyMaterial(errMsgText(err, 'Unknown error')).slice(0, 120)}). Building from your text instead.` });
     }
   }
+  // RAM S14 (R10): vision done (or skipped) — release both copies.
+  imageBase64 = undefined;
+  req.imageBase64 = undefined;
   if (isConversationalPrompt) {
     try {
       // Persona base prompt REPLACES the old first-1500-chars-of-memory.md
