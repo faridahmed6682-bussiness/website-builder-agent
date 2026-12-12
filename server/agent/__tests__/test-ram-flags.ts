@@ -9,9 +9,10 @@
 //   - MALLOC_ARENA_MAX=2 + MALLOC_TRIM_THRESHOLD_=65536 on both.
 //   - No --optimize-for-size anywhere (Node rejects it in
 //     NODE_OPTIONS; CPU cost unmeasured on a real turn).
-//   - package.json `start` stays in parity with both render.yaml
-//     startCommands (plain node on the esbuild bundle).
-//   - Second service website-builder-worker: same build/start,
+//   - package.json `start`/`start:worker` stay in per-role parity
+//     with the render.yaml startCommands (plain node on the
+//     esbuild bundles; worker = slim dist-server/worker.js, P07).
+//   - Second service website-builder-worker: same build, slim start,
 //     healthCheckPath /internal/health, SERVICE_ROLE=worker, and a
 //     deliberately minimal env set (no Firebase / key-pool / GitHub).
 //   - Secrets/URLs are sync: false with NO value in the repo:
@@ -160,14 +161,24 @@ check('no --optimize-for-size in render.yaml config or package.json start', () =
   );
 });
 
-check('package.json start parity with both startCommands', () => {
+check('package.json start parity: api=server.js, worker=worker.js (P07)', () => {
   assert.strictEqual(pkg.scripts.start, 'node dist-server/server.js');
+  assert.strictEqual(pkg.scripts['start:worker'], 'node dist-server/worker.js');
+  assert.ok(api && worker);
+  assert.ok(
+    api.block.includes(`startCommand: ${pkg.scripts.start}`),
+    'api startCommand must match package.json start',
+  );
+  assert.ok(
+    worker.block.includes(`startCommand: ${pkg.scripts['start:worker']}`),
+    'worker startCommand must match package.json start:worker (slim entry)',
+  );
+  assert.ok(
+    !worker.block.includes('startCommand: node dist-server/server.js'),
+    'worker must not start the full bundle (P07 regression)',
+  );
   for (const svc of [api, worker]) {
     assert.ok(svc);
-    assert.ok(
-      svc.block.includes(`startCommand: ${pkg.scripts.start}`),
-      `${svc.name} startCommand must match package.json start`,
-    );
     assert.ok(
       svc.block.includes('buildCommand: npm install --include=dev && npm run build'),
       `${svc.name} buildCommand drifted`,

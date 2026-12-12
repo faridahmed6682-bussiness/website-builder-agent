@@ -224,7 +224,7 @@ await check('remoteVerify sends secret header, retries 503 wake, returns result'
 });
 await check('remoteVerify 401 (bad secret) falls back immediately, no retry storm', async () => {
   const authStub = http.createServer((req, res) => {
-    if (req.url === '/internal/health') { res.writeHead(200); res.end('{}'); return; }
+    if (req.url === '/internal/health') { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ ok: true, role: 'worker' })); return; }
     res.writeHead(401);
     res.end('unauthorized');
   });
@@ -397,7 +397,7 @@ console.log('F — client hardening (BUSY/400 no-retry, https, redirect, cap, jo
 async function stubWorker(handler: (req: http.IncomingMessage, res: http.ServerResponse, hits: () => number) => void) {
   let hits = 0;
   const srv = http.createServer((req, res) => {
-    if (req.url === '/internal/health') { res.writeHead(200); res.end('{}'); return; }
+    if (req.url === '/internal/health') { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ ok: true, role: 'worker' })); return; }
     hits += 1;
     req.resume();
     req.on('end', () => handler(req, res, () => hits));
@@ -467,7 +467,7 @@ await check('same jobId UUID across wake-class retries', async () => {
   const jobIds: string[] = [];
   let n = 0;
   const srv = http.createServer((req, res) => {
-    if (req.url === '/internal/health') { res.writeHead(200); res.end('{}'); return; }
+    if (req.url === '/internal/health') { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ ok: true, role: 'worker' })); return; }
     let body = '';
     req.on('data', (c: Buffer) => { body += c.toString(); });
     req.on('end', () => {

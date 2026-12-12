@@ -125,7 +125,9 @@ import { flushBuildCache } from './server/agent/buildCache.ts';
 import { handleVoiceSpeak, TTS_MODELS } from './server/agent/voiceTts.ts';
 import { createVoiceTurnExecutor } from './server/agent/voiceTaskBridge.ts';
 import { fetchAllowlisted, isSsrfRefusal } from './server/agent/ssrfFetch.ts';
-import { createWorkerApp, registerInternalRoutes, resolveServiceRole, resolveWorkerSecret } from './server/worker/internalRoutes.ts';
+import { registerInternalRoutes, resolveServiceRole } from './server/worker/internalRoutes.ts';
+import { startWorker } from './server/worker/workerBoot.ts';
+import { purgeWorkerMcp } from './server/mcp/remoteTransport.ts';
 
 /** Re-exported for tests (and for the model path, which used to define
  * its own copy): the SSRF allowlist lives in ssrfFetch.ts now (R3
@@ -462,6 +464,11 @@ async function closeGitHubMcpRuntimeForPairing(pairingId: string | null | undefi
   } catch (err: unknown) {
     console.error(`[github] Failed to close the GitHub MCP runtime after a credential change: ${errMsg(err)}`);
   }
+  // P12 §3: the worker-side child + cached declarations must retire
+  // too (purge RPC + API declaration-cache purge). Fire-and-forget:
+  // purgeWorkerMcp never throws, and a sleeping/unreachable worker's
+  // children are unreachable-by-credHash and idle-evict.
+  void purgeWorkerMcp(pairingId, 'github');
 }
 
 export function oauthRefusalRedirectTarget(err: unknown): string {
@@ -911,28 +918,11 @@ export async function startServer() {
   // is never logged; only whether it is configured.
   const serviceRole = resolveServiceRole();
   if (serviceRole === 'worker') {
-    const workerApp = createWorkerApp();
-    const workerServer = http.createServer(workerApp);
-    workerServer.requestTimeout = 0;
-    workerServer.headersTimeout = 65_000;
-    const workerPort = resolvePort();
-    workerServer.on('error', (err) => {
-      console.error('[worker] HTTP server error:', scrubKeyMaterial(errMsg(err)));
-    });
-    let workerShuttingDown = false;
-    const workerShutdown = (signal: string): void => {
-      if (workerShuttingDown) return;
-      workerShuttingDown = true;
-      console.log(`[worker] ${signal} received — stopping...`);
-      const forced = setTimeout(() => process.exit(0), 10_000);
-      forced.unref();
-      workerServer.close(() => process.exit(0));
-    };
-    process.once('SIGTERM', () => workerShutdown('SIGTERM'));
-    process.once('SIGINT', () => workerShutdown('SIGINT'));
-    workerServer.listen(workerPort, '0.0.0.0', () => {
-      console.log(`[worker] role=worker listening on port ${String(workerPort)} (shared secret ${resolveWorkerSecret(process.env.WORKER_SHARED_SECRET) ? 'configured' : 'NOT configured (missing or <32 chars) — internal POSTs will refuse'})`);
-    });
+    // Shared worker boot (P07): identical surface/wiring/shutdown
+    // to the slim dist-server/worker.js entry. This full-bundle
+    // path is the dev/rollback route; production worker runs the
+    // slim entry (less parent RSS + bootstrap secret scrub).
+    startWorker();
     return;
   }
 

@@ -48,6 +48,16 @@ import {
   type McpSpawnCredentials,
 } from './types.ts';
 import type { McpRpcRequest } from '../worker/mcpExecutor.ts';
+import {
+  isWorkerVerified,
+  noteInvalidWorkerUrl,
+  probeWorkerHealth,
+  recordWorkerFailure,
+  recordWorkerSuccess,
+  resetWorkerClientStateForTests,
+  validateWorkerUrl,
+  workerCircuitOpenMs,
+} from '../worker/workerClient.ts';
 
 /** Total budget for waking a sleeping worker (health ping retries). */
 export const MCP_WORKER_WAKE_BUDGET_MS = 75_000;
@@ -84,14 +94,16 @@ function workerConfig(deps?: McpRemoteDeps): WorkerConfig | null {
   const url = (env.WORKER_URL || '').trim();
   const secret = env.WORKER_SHARED_SECRET || '';
   if (!url || !secret) return null;
-  let parsed: URL;
-  try {
-    parsed = new URL(url);
-  } catch {
+  // P15: https + hostname allowlist (*.onrender.com or loopback),
+  // no path/query/userinfo — a wrong WORKER_URL must never receive
+  // the secret header or per-call MCP credentials. Refusal is loud
+  // (once per value) and falls back to local execution.
+  const validated = validateWorkerUrl(url);
+  if (!validated) {
+    noteInvalidWorkerUrl(url, (m) => console.warn(m));
     return null;
   }
-  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
-  return { baseUrl: url.replace(/\/+$/, ''), secret };
+  return { baseUrl: validated.base, secret };
 }
 
 /** True when list/call should try the worker first. */
@@ -180,12 +192,17 @@ export function resetMcpWorkerHealthCacheForTests(): void {
   lastHealthBaseUrl = '';
   wakeInFlight = null;
   wakeNegative = null;
+  resetWorkerClientStateForTests();
 }
 
 type WakeOutcome = 'awake' | 'unreachable' | 'no-internal-routes';
 
 async function wakeWorker(cfg: WorkerConfig, deps?: McpRemoteDeps): Promise<WakeOutcome> {
   const now = deps?.now ?? Date.now;
+  // P15 circuit breaker: skip the worker entirely during cooldown
+  // (callers fall back local, loudly) instead of paying the wake
+  // budget on every MCP turn while the worker is down.
+  if (workerCircuitOpenMs(cfg.baseUrl, now()) > 0) return 'unreachable';
   if (lastHealthBaseUrl === cfg.baseUrl && now() - lastHealthOkAtMs < HEALTH_OK_CACHE_MS) {
     return 'awake';
   }
@@ -201,6 +218,9 @@ async function wakeWorker(cfg: WorkerConfig, deps?: McpRemoteDeps): Promise<Wake
   const promise = wakeWorkerInner(cfg, deps).then((outcome) => {
     if (outcome !== 'awake') {
       wakeNegative = { baseUrl: cfg.baseUrl, outcome, atMs: now() };
+      // One failure per single-flight wake attempt (not per parallel
+      // caller) feeds the P15 circuit breaker.
+      recordWorkerFailure(cfg.baseUrl, `wake-${outcome}`, (m) => console.warn(m), now());
     }
     return outcome;
   }).finally(() => {
@@ -219,24 +239,21 @@ async function wakeWorkerInner(cfg: WorkerConfig, deps?: McpRemoteDeps): Promise
   for (;;) {
     const remaining = deadline - now();
     if (remaining <= 0) return 'unreachable';
-    try {
-      const res = await fetchFn(`${cfg.baseUrl}/internal/health`, {
-        method: 'GET',
-        signal: AbortSignal.timeout(Math.min(HEALTH_ATTEMPT_TIMEOUT_MS, remaining)),
-      });
-      if (res.ok) {
-        lastHealthOkAtMs = now();
-        lastHealthBaseUrl = cfg.baseUrl;
-        return 'awake';
-      }
-      // 404 = a worker build without internal routes (or WORKER_URL
-      // points at the wrong service): retrying cannot fix it, fall
-      // back local immediately instead of burning the wake budget.
-      if (res.status === 404 || res.status === 401 || res.status === 403) return 'no-internal-routes';
-      // 502/503/504 etc: still waking — retry until the deadline.
-    } catch {
-      // Connection refused / DNS / attempt timeout while waking.
+    // P15 preflight: health must prove {role:"worker"} before any
+    // secret-bearing POST. A 200 from the wrong service, or 404
+    // (old build / wrong WORKER_URL), is 'no-internal-routes':
+    // retrying cannot fix it and the secret must not be sent.
+    const health = await probeWorkerHealth(cfg.baseUrl, {
+      timeoutMs: Math.min(HEALTH_ATTEMPT_TIMEOUT_MS, remaining),
+      fetchFn,
+    });
+    if (health === 'worker') {
+      lastHealthOkAtMs = now();
+      lastHealthBaseUrl = cfg.baseUrl;
+      return 'awake';
     }
+    if (health === 'not-worker') return 'no-internal-routes';
+    // Unreachable / 502/503/504: still waking — retry to deadline.
     const left = deadline - now();
     if (left <= 0) return 'unreachable';
     await sleep(Math.min(backoffMs, left));
@@ -312,7 +329,24 @@ async function postMcpRpc(
 function logFallback(serverId: string, op: 'list' | 'call', reason: string): void {
   // Scrubbed by construction: server id + reason code only. Never
   // the secret, env values, args, runtimeKey, or worker URL.
-  console.warn(`[mcp-rpc] worker ${op} unavailable server=${serverId} reason=${reason} — falling back to local MCP`);
+  console.warn(`[worker-fallback] [mcp-rpc] worker ${op} unavailable server=${serverId} reason=${reason} — falling back to local MCP`);
+}
+
+/** Feed a POST outcome to the P15 circuit breaker. Job-level
+ * refusals from a live worker (400/413/429, ok:false envelope,
+ * notExecuted results) do not count; auth/route/5xx/network do. */
+function recordRpcOutcome(cfg: WorkerConfig, outcome: RpcOutcome, nowMs: number): void {
+  if (outcome.kind === 'response') {
+    recordWorkerSuccess(cfg.baseUrl);
+    return;
+  }
+  if (outcome.kind === 'unknown') {
+    recordWorkerFailure(cfg.baseUrl, outcome.reason, (m) => console.warn(m), nowMs);
+    return;
+  }
+  if (['http-401', 'http-403', 'http-404', 'http-501', 'connection-refused'].includes(outcome.reason)) {
+    recordWorkerFailure(cfg.baseUrl, outcome.reason, (m) => console.warn(m), nowMs);
+  }
 }
 
 interface PreparedRpc {
@@ -368,11 +402,9 @@ function rpcTimeoutMs(def: McpServerDef, op: 'list' | 'call' = 'call'): number {
 // consulted only AFTER prepareRpc resolves credentials, so
 // revocation (not-configured => []) and credential/config change
 // (new hash => miss) take effect immediately without a purge.
-// INTEGRATION NOTE: when S02's manager declaration cache lands,
-// prefer storing these entries in that map via its peek/store
-// methods so close()/closeByPairing() purge them too; until then
-// purgeRemoteMcpDeclarations() below is the hook for the config-
-// save / credential-change call sites. Empty listings are never
+// purgeRemoteMcpDeclarations() below is called from the config-
+// save / credential-change sites (via purgeWorkerMcp[ForUid]),
+// alongside the worker purge RPC. Empty listings are never
 // cached (a down server must recover on the next turn), and a
 // writes-on supabase listing is never cached: if an intermediary
 // dropped spawnArgs (S05 validator, P05 §2) the worker forces
@@ -444,6 +476,7 @@ export async function listMcpToolsWithWorkerFallback(
     return localManager.listTools(def, uid, pairingId);
   }
   const outcome = await postMcpRpc(prepared.cfg, '/internal/mcp/list', prepared.request, rpcTimeoutMs(def, 'list'), deps);
+  recordRpcOutcome(prepared.cfg, outcome, now());
   if (outcome.kind !== 'response') {
     // Listing is idempotent: any failure may fall back local.
     logFallback(def.id, 'list', outcome.reason);
@@ -497,6 +530,7 @@ export async function callMcpToolWithWorkerFallback(
     rpcTimeoutMs(def),
     deps,
   );
+  recordRpcOutcome(prepared.cfg, outcome, (deps?.now ?? Date.now)());
   if (outcome.kind === 'not-executed') {
     logFallback(def.id, 'call', outcome.reason);
     return localManager.callTool(def, toolName, args, uid, pairingId);
@@ -545,25 +579,57 @@ export async function callMcpToolWithWorkerFallback(
  * MCP children for one pairing (optionally one server) after a
  * credential/config change API-side. Tolerates every failure —
  * an unreachable worker's children are unreachable-by-hash and
- * idle-evict; a 404/501 means the route is not wired yet
- * (INTEGRATION: S05 route POST /internal/mcp/close ->
- * handleMcpClose, call sites configRoutes config-save +
- * server.ts GitHub credential change). Never throws, never logs
- * the pairing or secret. */
+ * idle-evict. Call sites: server.ts GitHub credential change
+ * (pairing) and configRoutes config-save (uid, below). Never
+ * throws, never logs the pairing/uid or secret. */
 export async function purgeWorkerMcp(
   pairingId: string,
   serverId?: McpServerId,
   deps?: McpRemoteDeps,
 ): Promise<void> {
-  const cfg = workerConfig(deps);
-  if (!cfg || !pairingId) return;
+  if (!pairingId) return;
   purgeRemoteMcpDeclarations({ pairingId });
+  await purgeWorkerMcpBody({ pairingId, ...(serverId ? { serverId } : {}) }, deps);
+}
+
+/** Uid-scoped purge for config saves: every pairing of the uid
+ * retires its worker children for the saved server. */
+export async function purgeWorkerMcpForUid(
+  uid: string,
+  serverId?: McpServerId,
+  deps?: McpRemoteDeps,
+): Promise<void> {
+  if (!uid) return;
+  purgeRemoteMcpDeclarations({ uid });
+  await purgeWorkerMcpBody({ uid, ...(serverId ? { serverId } : {}) }, deps);
+}
+
+async function purgeWorkerMcpBody(
+  body: { pairingId?: string; uid?: string; serverId?: McpServerId },
+  deps?: McpRemoteDeps,
+): Promise<void> {
+  const cfg = workerConfig(deps);
+  if (!cfg) return;
   try {
+    // P15 preflight: never send the secret to a base this process
+    // has not seen prove role=worker. A sleeping worker is not
+    // woken just to purge (hours): unreachable here means the
+    // children idle-evict under credHash unreachability.
+    if (!isWorkerVerified(cfg.baseUrl)) {
+      const health = await probeWorkerHealth(cfg.baseUrl, {
+        timeoutMs: 10_000,
+        fetchFn: deps?.fetchFn,
+      });
+      if (health !== 'worker') {
+        console.warn('[mcp-rpc] worker purge skipped (health preflight) — children idle-evict');
+        return;
+      }
+    }
     const fetchFn = deps?.fetchFn ?? fetch;
     const res = await fetchFn(`${cfg.baseUrl}/internal/mcp/close`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-worker-secret': cfg.secret },
-      body: JSON.stringify(serverId ? { pairingId, serverId } : { pairingId }),
+      body: JSON.stringify(body),
       signal: AbortSignal.timeout(10_000),
     });
     if (!res.ok && res.status !== 404 && res.status !== 501) {

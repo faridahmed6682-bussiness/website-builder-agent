@@ -2,17 +2,19 @@
 //
 // Self-contained on purpose: S05 owns server/worker/internalRoutes.ts with a
 // registerVerifyHandler hook; this module has no imports from the agent
-// code (no cycles, no heavy graph on the worker) so the coordinator can
-// wire it as:
-//   registerVerifyHandler(async (body, signal) => executeVerifyJob(body, { signal }))
-// mapping VerifyValidationError -> 400 {errorCode:'VERIFY_VALIDATION'},
+// code (no cycles, no heavy graph on the worker). wireExecutors.ts
+// wires executeVerifyJob behind the hook, mapping
+// VerifyValidationError -> 400 {errorCode:'VERIFY_VALIDATION'},
 // VerifyBusyError -> 503 {errorCode:'BUSY'} (distinct from a plain
 // wake-class 503, so the client falls back instead of retrying),
-// VerifyAbortedError -> 499, and any other throw -> 500. S05 must also
-// authenticate + cap the raw body BEFORE parsing, and pass a signal
-// that aborts on client disconnect. The API side calls remoteVerify() from
-// geminiService runTscNoEmit / runProjectScript (remote-first, identical
-// result shape, local fallback on null).
+// VerifyAbortedError -> 499, and any other throw -> 500.
+// internalRoutes authenticates + caps the raw body BEFORE parsing and
+// passes a signal that aborts on client disconnect. The API side
+// calls remoteVerify() from geminiService runTscNoEmit /
+// runProjectScript (remote-first, identical result shape, local
+// fallback on null), hardened per P15 via workerClient.ts
+// (WORKER_URL allowlist, role=worker health preflight before the
+// first secret send, circuit breaker with loud [worker-fallback]).
 //
 // Contract (DESIGN-two-service.md):
 //   POST /internal/verify  {jobId, kind, files:[{path,contentB64}], script?,
@@ -33,6 +35,14 @@ import fsSync from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  noteInvalidWorkerUrl,
+  probeWorkerHealth,
+  recordWorkerFailure,
+  recordWorkerSuccess,
+  validateWorkerUrl,
+  workerCircuitOpenMs,
+} from './workerClient.ts';
 
 export type VerifyKind = 'tsc' | 'build' | 'test' | 'script';
 
@@ -1344,21 +1354,23 @@ export interface RemoteVerifyOptions {
   signal?: AbortSignal;
 }
 
-function workerConfig(opts?: RemoteVerifyOptions): { base: string; secret: string } | null {
+function workerConfig(
+  opts?: RemoteVerifyOptions,
+  log?: (message: string) => void,
+): { base: string; secret: string } | null {
   const url = (opts?.workerUrl ?? process.env.WORKER_URL ?? '').trim();
   const secret = (opts?.secret ?? process.env.WORKER_SHARED_SECRET ?? '').trim();
   if (!url || !secret) return null;
-  try {
-    const parsed = new URL(url);
-    // M5: https only — the shared secret + project source must never
-    // cross cleartext. Plain http is allowed for loopback dev/tests.
-    const loopback =
-      parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1' || parsed.hostname === '[::1]';
-    if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && loopback)) return null;
-    return { base: url.replace(/\/+$/, ''), secret };
-  } catch {
+  // P15: https + hostname allowlist (*.onrender.com or loopback),
+  // no path/query/userinfo — a wrong WORKER_URL must never receive
+  // the secret header or project files. Refusal is loud (once per
+  // value) and falls back to local execution.
+  const validated = validateWorkerUrl(url);
+  if (!validated) {
+    noteInvalidWorkerUrl(url, log ?? ((m: string) => console.warn(m)));
     return null;
   }
+  return { base: validated.base, secret };
 }
 
 function combinedSignal(timeoutMs: number, signal?: AbortSignal): AbortSignal {
@@ -1366,22 +1378,22 @@ function combinedSignal(timeoutMs: number, signal?: AbortSignal): AbortSignal {
   return signal ? AbortSignal.any([timeout, signal]) : timeout;
 }
 
-/** Fire-and-forget wake ping (turn start). Never throws. */
+/** Fire-and-forget wake ping (intent-gated turn start). Never
+ * throws. True only when health answers {role:"worker"} — a 200
+ * from the wrong service is not a worker (P15 preflight), and the
+ * secret is never sent here. Skips while the circuit is open so a
+ * down worker is not woken just to fail again. */
 export async function pingWorkerHealth(
   opts?: RemoteVerifyOptions & { timeoutMs?: number },
 ): Promise<boolean> {
-  const cfg = workerConfig(opts);
+  const cfg = workerConfig(opts, opts?.log);
   if (!cfg) return false;
-  try {
-    const res = await fetch(`${cfg.base}/internal/health`, {
-      redirect: 'error', // never carry requests cross-origin (M5)
-      signal: combinedSignal(opts?.timeoutMs ?? 10_000, opts?.signal),
-    });
-    await res.body?.cancel().catch(() => undefined);
-    return res.ok;
-  } catch {
-    return false;
-  }
+  if (workerCircuitOpenMs(cfg.base) > 0) return false;
+  const outcome = await probeWorkerHealth(cfg.base, {
+    timeoutMs: opts?.timeoutMs ?? 10_000,
+    signal: opts?.signal,
+  });
+  return outcome === 'worker';
 }
 
 const FALLBACK_ERROR_CODES = new Set(['INSTALL_FAILED', 'RUNNER_UNAVAILABLE', 'BUSY']);
@@ -1443,15 +1455,23 @@ export async function remoteVerify(
 ): Promise<VerifyResult | null> {
   const log = opts?.log ?? ((m: string) => console.warn(m));
   try {
-    const cfg = workerConfig(opts);
+    const cfg = workerConfig(opts, log);
     if (!cfg) return null;
     if (opts?.signal?.aborted) return null;
+    // P15 circuit breaker: a worker that failed 3x consecutively is
+    // skipped for the cooldown — local fallback immediately, loud,
+    // no wake budget burned per verify.
+    const circuitMs = workerCircuitOpenMs(cfg.base);
+    if (circuitMs > 0) {
+      log(`[worker-fallback] [verify-rpc] circuit open (${String(Math.ceil(circuitMs / 1000))}s left) — local fallback (${job.kind})`);
+      return null;
+    }
     let envStubKeys = 0;
     const files = await collectProjectFiles(job.projectDir, VERIFY_MAX_TOTAL_BYTES, {
       onEnvStub: (n) => { envStubKeys = n; },
     });
     if (files === null) {
-      log(`[verify-rpc] project over payload budget/cap — local fallback (${job.kind})`);
+      log(`[worker-fallback] [verify-rpc] project over payload budget/cap — local fallback (${job.kind})`);
       return null;
     }
     if (envStubKeys > 0) {
@@ -1478,18 +1498,30 @@ export async function remoteVerify(
     let backoffMs = 2_000;
     for (;;) {
       if (opts?.signal?.aborted) return null;
-      const healthy = await pingWorkerHealth({
-        ...opts, workerUrl: cfg.base, secret: cfg.secret,
+      // P15 preflight: health must prove role=worker before the
+      // secret-bearing POST below is ever sent to this base.
+      const health = await probeWorkerHealth(cfg.base, {
         timeoutMs: Math.min(10_000, Math.max(250, wakeBudgetMs - elapsed())),
-      }).catch(() => false);
-      if (healthy) break;
+        signal: opts?.signal,
+      });
+      if (health === 'worker') break;
+      if (health === 'not-worker') {
+        // Something answered but it is not a worker (wrong
+        // WORKER_URL service / old build): retrying cannot fix it
+        // and the secret must not be sent there.
+        log(`[worker-fallback] [verify-rpc] health preflight failed (not role=worker) — local fallback (${job.kind})`);
+        recordWorkerFailure(cfg.base, 'health-not-worker', log);
+        return null;
+      }
       if (elapsed() >= wakeBudgetMs) {
-        log(`[verify-rpc] worker health never answered in ${String(wakeBudgetMs)}ms — local fallback (${job.kind})`);
+        log(`[worker-fallback] [verify-rpc] worker health never answered in ${String(wakeBudgetMs)}ms — local fallback (${job.kind})`);
+        recordWorkerFailure(cfg.base, 'health-unreachable', log);
         return null;
       }
       const waitMs = Math.min(backoffMs, wakeBudgetMs - elapsed());
       if (waitMs <= 0) {
-        log(`[verify-rpc] wake budget exhausted — local fallback (${job.kind})`);
+        log(`[worker-fallback] [verify-rpc] wake budget exhausted — local fallback (${job.kind})`);
+        recordWorkerFailure(cfg.base, 'wake-budget-exhausted', log);
         return null;
       }
       log(`[verify-rpc] worker waking (health), retry in ${String(waitMs)}ms (${job.kind})`);
@@ -1546,13 +1578,17 @@ export async function remoteVerify(
           if (result.deps || result.envStubbed) {
             log(`[verify-rpc] deps=${result.deps ?? '?'}${result.envStubbed ? ' env=stub' : ''} (${job.kind})`);
           }
+          // The worker served the job (even a refusal-shaped
+          // result): circuit closes.
+          recordWorkerSuccess(cfg.base);
           if (result.errorCode && FALLBACK_ERROR_CODES.has(result.errorCode)) {
-            log(`[verify-rpc] worker ${result.errorCode} — local fallback (${job.kind})`);
+            log(`[worker-fallback] [verify-rpc] worker ${result.errorCode} — local fallback (${job.kind})`);
             return null;
           }
           return result;
         }
-        log(`[verify-rpc] malformed/oversized worker response — local fallback (${job.kind})`);
+        log(`[worker-fallback] [verify-rpc] malformed/oversized worker response — local fallback (${job.kind})`);
+        recordWorkerFailure(cfg.base, 'malformed-response', log);
         return null;
       }
       const status = res?.status ?? 0;
@@ -1566,19 +1602,26 @@ export async function remoteVerify(
         await res.body?.cancel().catch(() => undefined);
       }
       if (busy) {
-        log(`[verify-rpc] worker BUSY — local fallback (${job.kind})`);
+        // BUSY proves the worker is alive — no circuit failure.
+        log(`[worker-fallback] [verify-rpc] worker BUSY — local fallback (${job.kind})`);
         return null;
       }
       const wakeClass = status === 502 || status === 503;
       if (!wakeClass || elapsed() >= wakeBudgetMs) {
         log(
-          `[verify-rpc] worker unavailable (${networkError || `HTTP ${String(status)}`}) after ${String(elapsed())}ms — local fallback (${job.kind})`,
+          `[worker-fallback] [verify-rpc] worker unavailable (${networkError || `HTTP ${String(status)}`}) after ${String(elapsed())}ms — local fallback (${job.kind})`,
         );
+        // 400/413/429 are job/payload refusals from a live worker;
+        // auth/route/5xx/network failures feed the breaker.
+        if (status !== 400 && status !== 413 && status !== 429) {
+          recordWorkerFailure(cfg.base, networkError ? 'network-error' : `http-${String(status)}`, log);
+        }
         return null;
       }
       const waitMs = Math.min(backoffMs, wakeBudgetMs - elapsed());
       if (waitMs <= 0) {
-        log(`[verify-rpc] wake budget exhausted — local fallback (${job.kind})`);
+        log(`[worker-fallback] [verify-rpc] wake budget exhausted — local fallback (${job.kind})`);
+        recordWorkerFailure(cfg.base, 'wake-budget-exhausted', log);
         return null;
       }
       log(`[verify-rpc] worker waking (HTTP ${String(status)}), retry same jobId in ${String(waitMs)}ms (${job.kind})`);
@@ -1586,7 +1629,7 @@ export async function remoteVerify(
       backoffMs = Math.min(backoffMs * 2, 30_000);
     }
   } catch (err) {
-    log(`[verify-rpc] unexpected failure (${err instanceof Error ? err.message : String(err)}) — local fallback (${job.kind})`);
+    log(`[worker-fallback] [verify-rpc] unexpected failure (${err instanceof Error ? err.message : String(err)}) — local fallback (${job.kind})`);
     return null;
   }
 }

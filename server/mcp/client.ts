@@ -919,14 +919,59 @@ export class McpClientManager {
     // uid::server::pairing (github); suffix match is exact.
     const suffix = serverId ? `::${serverId}::${clean}` : `::${clean}`;
     for (const key of [...this.declarationCache.keys()]) {
-      // Only pairing-carrying keys (uid::server::pairing) match —
-      // a 2-segment uid::server key must never purge by pairing.
-      if (key.split('::').length === 3 && key.endsWith(suffix)) {
+      // Only pairing-carrying keys match — a 2-segment uid::server
+      // key must never purge by pairing. Shapes (P12 §2): local
+      // uid::server::pairing (3 segments, suffix match) and worker
+      // uid::pairing::credHash::server (4) / worker github
+      // uid::pairing::credHash::github::pairing (5), where the
+      // pairing is segment 1 and the server segment 3. Without the
+      // worker shapes a purge RPC killed the children but left the
+      // cached declarations serving.
+      const segments = key.split('::');
+      const localShape = segments.length === 3 && key.endsWith(suffix);
+      const workerShape = segments.length >= 4 && segments[1] === clean
+        && (!serverId || segments[3] === serverId);
+      if (localShape || workerShape) {
         this.declarationCache.delete(key);
       }
     }
     for (const [key, rt] of [...this.runtimes.entries()]) {
       if (rt.pairingId !== clean) continue;
+      if (serverId && rt.def.id !== serverId) continue;
+      this.declarationCache.delete(key);
+      if (rt.status === 'starting' || rt.startPromise) { rt.closePending = true; continue; }
+      this.runtimes.delete(key);
+      await this.closeRuntime(rt).catch(() => undefined);
+      rt.status = 'down';
+    }
+  }
+
+  /** Close every runtime spawned under one uid (optionally one
+   * server) + purge its cached declarations (P12 §3 purge RPC,
+   * config-save path: the save is uid-scoped, so every pairing of
+   * that uid must retire, not just the saving browser's). On the
+   * worker, rt.uid is the full runtimeKey uid::pairing::credHash,
+   * so match uid exactly or as a ::-boundary prefix; declaration
+   * keys are uid::pairing::credHash::server (github +::pairing).
+   * Locally rt.uid is the bare uid and keys are uid::server[::pairing],
+   * which the same prefix rules cover. Mid-start runtimes get
+   * closePending, same as close(). */
+  async closeByUidPrefix(uid: string, serverId?: string): Promise<void> {
+    const clean = (uid || '').trim();
+    if (!clean) return;
+    for (const key of [...this.declarationCache.keys()]) {
+      if (!key.startsWith(`${clean}::`)) continue;
+      if (serverId) {
+        const segments = key.split('::');
+        // Local uid::server[::pairing]: server is segment 1.
+        // Worker uid::pairing::hash::server[::pairing]: segment 3.
+        const serverSegment = segments.length >= 4 ? segments[3] : segments[1];
+        if (serverSegment !== serverId) continue;
+      }
+      this.declarationCache.delete(key);
+    }
+    for (const [key, rt] of [...this.runtimes.entries()]) {
+      if (rt.uid !== clean && !rt.uid.startsWith(`${clean}::`)) continue;
       if (serverId && rt.def.id !== serverId) continue;
       this.declarationCache.delete(key);
       if (rt.status === 'starting' || rt.startPromise) { rt.closePending = true; continue; }

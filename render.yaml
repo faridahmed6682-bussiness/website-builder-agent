@@ -1,4 +1,4 @@
-# Render Blueprint — TWO free web services, same repo/build/start,
+# Render Blueprint — TWO free web services, same repo/build, per-role start,
 # split by SERVICE_ROLE (RAM Wave2 two-service split):
 #   website-builder-agent   (api role, Blueprint-managed)
 #   website-builder-worker  (worker role, MANUALLY CREATED in the
@@ -207,7 +207,7 @@ services:
       - key: WORKER_SHARED_SECRET
         sync: false
   # Two-service split (RAM Wave2): second free web service from the
-  # SAME repo/build/start, running the same bundle in worker role
+  # SAME repo/build, running the slim worker bundle (P07)
   # (verify + MCP children move here, out of the API service's
   # 512 MB). Worker env is deliberately minimal: NO Firebase,
   # key-pool, or GitHub env on the worker.
@@ -256,7 +256,14 @@ services:
     region: oregon
     plan: free
     buildCommand: npm install --include=dev && npm run build
-    startCommand: node dist-server/server.js
+    # P07 slim entry: same build, worker-only bundle (no vite/ts-morph/
+    # genai import graph, ~80-95 MB less parent RSS for verify/MCP
+    # peaks, plus bootstrap secret scrub). Rollback: dashboard/yaml
+    # startCommand back to node dist-server/server.js (SERVICE_ROLE=
+    # worker branch in server.ts, same surface, fatter parent).
+    # NOTE: the manually created dashboard service still starts
+    # server.js until this line is mirrored there or adopted by sync.
+    startCommand: node dist-server/worker.js
     healthCheckPath: /internal/health
     autoDeploy: true
     envVars:

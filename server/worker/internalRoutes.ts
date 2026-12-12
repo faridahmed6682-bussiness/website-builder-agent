@@ -20,11 +20,14 @@
 //   POST /internal/verify    x-worker-secret required
 //   POST /internal/mcp/list  x-worker-secret required
 //   POST /internal/mcp/call  x-worker-secret required
+//   POST /internal/mcp/close x-worker-secret required (purge RPC)
 // Everything else in worker role is 404 (see createWorkerApp).
 //
 // S05 ships the gate, not the executors: verify/MCP handlers default to
-// a 501 {error:'not-wired'} stub. S06/S07 wire the real executors via
-// registerVerifyHandler / registerMcpHandler below. Validation
+// a 501 {error:'not-wired'} stub. wireExecutors.ts wires the real
+// S06/S07 executors via registerVerifyHandler / registerMcpHandler /
+// registerMcpCloseHandler at worker boot (P05); an unwired worker
+// answering 501 is the forgotten-wiring tripwire, never silent. Validation
 // (allowlists, caps, path traversal) runs HERE, before any handler, so
 // a wired executor can trust the shape it receives — the worker still
 // re-validates even though only the secret-authenticated API can call
@@ -209,6 +212,15 @@ export function handlerErrorStatus(err: unknown): number {
     : 500;
 }
 
+/** Machine-readable error code a handler attached to a thrown
+ * {status, errorCode} error (P05 wiring: BUSY / VERIFY_VALIDATION /
+ * ABORTED), so the API client can tell a queue-full 503 from a
+ * wake-class 503. Shape-pinned; anything else is dropped. */
+export function handlerErrorCode(err: unknown): string | undefined {
+  const code = (err as { errorCode?: unknown } | null)?.errorCode;
+  return typeof code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(code) ? code : undefined;
+}
+
 // ---------------------------------------------------------------------------
 // Executor handler hooks (S06 wires verify, S07 wires MCP)
 // ---------------------------------------------------------------------------
@@ -219,6 +231,9 @@ export interface VerifyFileInput {
 }
 
 export interface VerifyRequestBody {
+  /** Client-generated idempotency key (S06 dedupe). Absent stays
+   * absent; dropping it would silently disable dedupe. */
+  jobId?: string;
   kind: VerifyKind;
   files: VerifyFileInput[];
   script?: string;
@@ -240,7 +255,12 @@ export interface VerifyResultBody {
   errorCode?: string;
 }
 
-export type VerifyHandler = (body: VerifyRequestBody) => Promise<VerifyResultBody>;
+export type VerifyHandler = (
+  body: VerifyRequestBody,
+  /** Aborts when the API client disconnects mid-job (S06 kills the
+   * verify tree instead of running it to completion pointlessly). */
+  signal?: AbortSignal,
+) => Promise<VerifyResultBody>;
 
 export interface McpRequestBody {
   serverId: WorkerMcpServerId;
@@ -262,8 +282,20 @@ export interface McpRequestBody {
 export type McpOperation = 'list' | 'call';
 export type McpHandler = (op: McpOperation, body: McpRequestBody) => Promise<unknown>;
 
+/** Purge RPC body (P12 §3): close worker MCP children for one
+ * pairing and/or one uid (config-save is uid-scoped), optionally
+ * one server. At least one of pairingId/uid is required. */
+export interface McpCloseRequestBody {
+  pairingId?: string;
+  uid?: string;
+  serverId?: WorkerMcpServerId;
+}
+
+export type McpCloseHandler = (body: McpCloseRequestBody) => Promise<unknown>;
+
 let verifyHandler: VerifyHandler | null = null;
 let mcpHandler: McpHandler | null = null;
+let mcpCloseHandler: McpCloseHandler | null = null;
 
 /** S06 hook: install the real verify executor. Pass null to unwire
  * (routes fall back to the 501 stub). Returns the previous handler. */
@@ -278,6 +310,14 @@ export function registerVerifyHandler(handler: VerifyHandler | null): VerifyHand
 export function registerMcpHandler(handler: McpHandler | null): McpHandler | null {
   const previous = mcpHandler;
   mcpHandler = handler;
+  return previous;
+}
+
+/** P12 purge hook: install the MCP close executor. Pass null to
+ * unwire (route falls back to the 501 stub). Returns previous. */
+export function registerMcpCloseHandler(handler: McpCloseHandler | null): McpCloseHandler | null {
+  const previous = mcpCloseHandler;
+  mcpCloseHandler = handler;
   return previous;
 }
 
@@ -316,6 +356,12 @@ export function validateVerifyBody(value: unknown): Validation<VerifyRequestBody
     files.push({ path: entry.path, contentB64: entry.contentB64 });
   }
   const body: VerifyRequestBody = { kind: value.kind as VerifyKind, files };
+  if (value.jobId !== undefined) {
+    if (typeof value.jobId !== 'string' || !/^[A-Za-z0-9-]{1,64}$/.test(value.jobId)) {
+      return { ok: false, error: 'Invalid jobId.' };
+    }
+    body.jobId = value.jobId;
+  }
   if (value.script !== undefined) {
     // Allowlist, not length-only (P02 M2): a package.json script name
     // is [A-Za-z0-9:_-]; shell metacharacters, paths, whitespace and
@@ -409,6 +455,35 @@ export function validateMcpBody(value: unknown, op: McpOperation): Validation<Mc
     }
     body.tool = value.tool;
     if (value.args !== undefined) body.args = value.args;
+  }
+  return { ok: true, body };
+}
+
+const MCP_CLOSE_SEGMENT = /^[A-Za-z0-9._-]{1,128}$/;
+
+export function validateMcpCloseBody(value: unknown): Validation<McpCloseRequestBody> {
+  if (!isRecord(value)) return { ok: false, error: 'Body must be a JSON object.' };
+  const body: McpCloseRequestBody = {};
+  if (value.pairingId !== undefined) {
+    if (typeof value.pairingId !== 'string' || !MCP_CLOSE_SEGMENT.test(value.pairingId)) {
+      return { ok: false, error: 'Invalid pairingId.' };
+    }
+    body.pairingId = value.pairingId;
+  }
+  if (value.uid !== undefined) {
+    if (typeof value.uid !== 'string' || !MCP_CLOSE_SEGMENT.test(value.uid)) {
+      return { ok: false, error: 'Invalid uid.' };
+    }
+    body.uid = value.uid;
+  }
+  if (!body.pairingId && !body.uid) {
+    return { ok: false, error: 'pairingId or uid is required.' };
+  }
+  if (value.serverId !== undefined) {
+    if (typeof value.serverId !== 'string' || !(MCP_SERVER_IDS as readonly string[]).includes(value.serverId)) {
+      return { ok: false, error: 'Unknown MCP server.' };
+    }
+    body.serverId = value.serverId as WorkerMcpServerId;
   }
   return { ok: true, body };
 }
@@ -660,8 +735,12 @@ export function registerInternalRoutes(app: Express, opts: InternalRoutesOptions
           res.status(501).json({ error: 'not-wired' });
           return;
         }
+        const abort = new AbortController();
+        res.once('close', () => {
+          if (!res.writableEnded) abort.abort();
+        });
         try {
-          const result = await verifyHandler(validated.body);
+          const result = await verifyHandler(validated.body, abort.signal);
           log(`[worker] POST /internal/verify 200 kind=${validated.body.kind}`);
           // P02 M3: success stdout/stderr are scrubbed too — a build
           // script that prints the shared secret (or a key shape)
@@ -669,9 +748,15 @@ export function registerInternalRoutes(app: Express, opts: InternalRoutesOptions
           res.status(200).json(scrubWorkerResult(result, secret));
         } catch (err) {
           const status = handlerErrorStatus(err);
+          const errorCode = handlerErrorCode(err);
           const message = scrubWorkerText(err instanceof Error ? err.message : String(err), secret);
           log(`[worker] POST /internal/verify ${String(status)} ${message}`);
-          if (!res.headersSent) res.status(status).json({ error: message || 'internal error' });
+          if (!res.headersSent && !res.writableEnded) {
+            res.status(status).json({
+              error: message || 'internal error',
+              ...(errorCode ? { errorCode } : {}),
+            });
+          }
         }
       })();
     },
@@ -706,19 +791,67 @@ export function registerInternalRoutes(app: Express, opts: InternalRoutesOptions
           res.status(200).json(scrubWorkerResult(result ?? {}, secret, envValues));
         } catch (err) {
           const status = handlerErrorStatus(err);
+          const errorCode = handlerErrorCode(err);
           const message = scrubWorkerText(
             err instanceof Error ? err.message : String(err),
             secret,
             envValues,
           );
           log(`[worker] POST /internal/mcp/${op} ${String(status)} ${message}`);
-          if (!res.headersSent) res.status(status).json({ error: message || 'internal error' });
+          if (!res.headersSent && !res.writableEnded) {
+            res.status(status).json({
+              error: message || 'internal error',
+              ...(errorCode ? { errorCode } : {}),
+            });
+          }
         }
       })();
     },
   ];
   app.post('/internal/mcp/list', ...mcpRoute('list'));
   app.post('/internal/mcp/call', ...mcpRoute('call'));
+
+  // Purge RPC (P12 §3): credential/config change API-side closes the
+  // worker children holding the old config. pairingId/uid are
+  // bearer-equivalent — never logged.
+  app.post(
+    '/internal/mcp/close',
+    noStore,
+    secretGuard,
+    rateGuard,
+    jsonBodyWithCap(MCP_BODY_LIMIT_BYTES),
+    (req: Request, res: Response) => {
+      void (async () => {
+        const validated = validateMcpCloseBody(req.body);
+        if (!validated.ok) {
+          log('[worker] POST /internal/mcp/close 400');
+          res.status(400).json({ error: validated.error });
+          return;
+        }
+        if (!mcpCloseHandler) {
+          log('[worker] POST /internal/mcp/close 501 (not wired)');
+          res.status(501).json({ error: 'not-wired' });
+          return;
+        }
+        try {
+          const result = await mcpCloseHandler(validated.body);
+          log(`[worker] POST /internal/mcp/close 200${validated.body.serverId ? ` server=${validated.body.serverId}` : ''}`);
+          res.status(200).json(scrubWorkerResult(result ?? { ok: true }, secret));
+        } catch (err) {
+          const status = handlerErrorStatus(err);
+          const errorCode = handlerErrorCode(err);
+          const message = scrubWorkerText(err instanceof Error ? err.message : String(err), secret);
+          log(`[worker] POST /internal/mcp/close ${String(status)} ${message}`);
+          if (!res.headersSent && !res.writableEnded) {
+            res.status(status).json({
+              error: message || 'internal error',
+              ...(errorCode ? { errorCode } : {}),
+            });
+          }
+        }
+      })();
+    },
+  );
 
   // Any other /internal path or method: 404 (no 405 — surface stays
   // indistinguishable from absent).

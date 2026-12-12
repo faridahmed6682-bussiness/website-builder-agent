@@ -1004,6 +1004,19 @@ export function registerMcpConfigRoutes(app: Express): void {
           } catch (err) {
             console.error(`[mcp-config] Failed to restart the ${serverId} runtime after a config save: ${errorMessage(err)}`);
           }
+          // P12 §3: retire the worker-side children + API/worker
+          // declaration caches too (uid-scoped purge RPC; every
+          // pairing of this uid), independent of the local close
+          // outcome above. Dynamic import for the same cycle
+          // reason: remoteTransport -> config.ts -> here.
+          // Fire-and-forget, never throws; an unreachable
+          // worker's children idle-evict unreachable-by-hash.
+          try {
+            const { purgeWorkerMcpForUid } = await import('./remoteTransport.ts');
+            void purgeWorkerMcpForUid(identity.uid, serverId);
+          } catch {
+            /* purge is best-effort; credHash unreachability covers it */
+          }
         }
         let githubConnected = false;
         if (serverId === 'github') {

@@ -26,15 +26,14 @@
 //     spawn attempt settles; they are never persisted and never
 //     logged (log lines carry server id + outcome code only).
 //
-// Wiring (S05): internalRoutes registers POST /internal/mcp/list and
-// POST /internal/mcp/call (secret header + role gate live there) and
-// delegates via registerMcpHandler — the merge wires exactly one
-// line in the worker boot: registerMcpHandler(mcpRpcHandler).
-// MERGE NOTE: S05's validateMcpBody must also pass `spawnArgs`
-// through (it currently drops unknown fields); until it does, the
-// supabase/sentry fail-safes in validateSpawnArgs keep spawns
-// read-only. This module is self-contained (no internalRoutes
-// import) so the coordinator can merge it independently.
+// Wiring: internalRoutes registers POST /internal/mcp/list|call|close
+// (secret header + role gate live there) and wireExecutors.ts
+// delegates via registerMcpHandler(mcpRpcHandler) +
+// registerMcpCloseHandler(handleMcpClose) at worker boot.
+// validateMcpBody passes `spawnArgs` through (absent vs [] preserved);
+// the supabase/sentry fail-safes in validateSpawnArgs still force
+// read-only when it is absent. This module stays internalRoutes-free
+// (no cycle); wireExecutors is the only seam.
 import {
   McpClientManager,
   type McpCallResult,
@@ -405,18 +404,16 @@ export async function mcpRpcHandler(
 }
 
 /** POST /internal/mcp/close — purge RPC (P12 §3). Body
- * {pairingId, serverId?}: close every worker child spawned for
- * that pairing (optionally one server) after an API-side
- * credential/config change. Children are keyed by the full
- * runtimeKey as managerUid, but closeByPairing matches on the
- * runtime's pairingId, so it reaches them. INTEGRATION: S05 must
- * add the route (secret + validation: pairingId segment shape,
- * serverId allowlist) delegating here, and S02's declaration-
- * cache purge must match worker key shapes
- * (uid::pairing::hash::server) or cached declarations survive a
- * purge that killed the children. Until the route lands, the
- * compensating controls are credHash unreachability + idle TTL;
- * do not claim purge parity. Never throws. */
+ * {pairingId?, uid?, serverId?} (at least one of pairingId/uid):
+ * close every worker child spawned for that pairing (GitHub
+ * credential change) and/or uid (config save is uid-scoped, so
+ * every pairing of the uid retires), optionally one server, after
+ * an API-side credential/config change. Children are keyed by the
+ * full runtimeKey as managerUid; closeByPairing matches on the
+ * runtime's pairingId and closeByUidPrefix on the uid prefix, and
+ * both purge the declaration cache including worker key shapes
+ * (uid::pairing::hash::server) and cache-only (post-eviction)
+ * entries. Never throws; pairing/uid are never logged. */
 export async function handleMcpClose(
   body: unknown,
   deps?: McpExecutorDeps,
@@ -425,15 +422,25 @@ export async function handleMcpClose(
     return refuse('request body must be an object');
   }
   const raw = body as Record<string, unknown>;
-  if (typeof raw.pairingId !== 'string' || !RUNTIME_KEY_SEGMENT.test(raw.pairingId)) {
+  const pairingId = raw.pairingId === undefined ? undefined : raw.pairingId;
+  const uid = raw.uid === undefined ? undefined : raw.uid;
+  if (pairingId !== undefined
+    && (typeof pairingId !== 'string' || !RUNTIME_KEY_SEGMENT.test(pairingId))) {
     return refuse('pairingId is invalid');
   }
+  if (uid !== undefined
+    && (typeof uid !== 'string' || !RUNTIME_KEY_SEGMENT.test(uid))) {
+    return refuse('uid is invalid');
+  }
+  if (!pairingId && !uid) return refuse('pairingId or uid is required');
   if (raw.serverId !== undefined && !isKnownServerId(raw.serverId)) {
     return refuse('unknown MCP server');
   }
+  const serverId = raw.serverId as string | undefined;
   const { manager } = executorState(deps);
   try {
-    await manager.closeByPairing(raw.pairingId, raw.serverId as string | undefined);
+    if (pairingId) await manager.closeByPairing(pairingId, serverId);
+    if (uid) await manager.closeByUidPrefix(uid, serverId);
   } catch {
     console.warn('[mcp-rpc] worker purge failed');
   }
@@ -442,8 +449,7 @@ export async function handleMcpClose(
 
 /** Worker shutdown hook (P12 §3): close every MCP child so
  * credential-holding processes do not rely on parent death /
- * stdin EOF. INTEGRATION: wire into the worker boot's graceful
- * shutdown alongside registerMcpHandler(mcpRpcHandler). */
+ * stdin EOF. Wired into workerBoot's graceful shutdown. */
 export async function closeMcpExecutor(): Promise<void> {
   if (!defaultManager) return;
   const manager = defaultManager;

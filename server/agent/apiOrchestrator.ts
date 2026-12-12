@@ -6,6 +6,7 @@ import path from "path";
 import crypto from "crypto";
 import { serverTools, executeServerTool, isRecord, strField, listSessionHtmlFiles, CORE_TOOL_NAMES, filterCoreTools, selectTurnTools, type ToolExecutionContext } from "./geminiService.ts";
 import { getMcpTools, executeMcpTool, isMcpToolName, mcpToOpenAITools } from "../mcp/index.ts";
+import { pingWorkerHealth } from "../worker/verifyExecutor.ts";
 import { matchSkillsForPrompt, getSkillByName } from "./skillsRegistry.ts";
 import { autoDeployWebsiteFromText, getNexusSystemInstruction, prepareGeminiHistoryAndLastMessage, type SystemInstructionOptions } from "./websiteDeployer.ts";
 import { routeTurnModel, turnReasoningEffort, classifyTask, modeTurnTask, cheapChain, chatOnce, chatChain, firstCheapOpenRouterFreeModel, type PlanningEffort } from "./llmClient.ts";
@@ -3984,6 +3985,11 @@ const FRONTEND_WEAK_BN_RE = /দোকান/;
 // R4 H-1: the weak "build" signal and the backend nouns that beat it.
 const FRONTEND_BUILD_VERB_RE = /\bbuild\b/i;
 const BACKEND_SIGNAL_RE = /\b(api|endpoint|backend|database|server|rest|graphql)\b/i;
+// RAM two-service (P05/P15): last intent-gated worker wake ping.
+// Throttled so parallel-coder sub-turns (which re-enter
+// handleOrchestratedChat) don't spam health checks.
+let lastWorkerPingAtMs = 0;
+
 export function isFrontendBuildPrompt(promptText: string): boolean {
   const text = promptText || '';
   if (FRONTEND_STRONG_RE.test(text)) return true;
@@ -11182,6 +11188,20 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
     // sees only env + JSON keys and throws NO_PROVIDER_KEYS.
     const intent = await decideIntent(initialLastMessage, history, midTaskState, turnOwnerKey, turnGoogleSub);
     isConversationalPrompt = intent === 'casual';
+  }
+
+  // RAM two-service (P05 §5, P15 hours): intent-gated worker wake
+  // ping. Only task turns (build/verify/MCP-capable) start the
+  // worker's Render wake clock, so the first verify/MCP RPC later
+  // in the turn doesn't pay full wake latency; casual chat-only
+  // turns never wake the worker (each wake burns the shared 750
+  // instance-hours/month for a 15-min idle window). Pure
+  // optimisation — remoteVerify/remoteTransport wake-retry on
+  // their own, and pingWorkerHealth no-ops when WORKER_URL/secret
+  // are unset or the circuit breaker is open — so fire-and-forget.
+  if (!isConversationalPrompt && Date.now() - lastWorkerPingAtMs > 60_000) {
+    lastWorkerPingAtMs = Date.now();
+    void pingWorkerHealth().catch(() => false);
   }
 
   // STEP 17 (P2/F6): vision AFTER the intent gate, not before. describeImage
