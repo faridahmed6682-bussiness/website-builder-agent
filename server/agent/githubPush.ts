@@ -13,10 +13,28 @@ import { isArchiveExcludedBasename } from './secretDenyList.ts';
 export interface PushFileInput {
   /** Repo-relative path, e.g. "index.html" or "assets/style.css". */
   repoPath: string;
-  /** File content as text, or base64 when isBinary is true. */
-  content: string;
+  /** File content as text, or base64 when isBinary is true. Omit when
+   * `sourcePath` is set — the file is then read at blob-upload time
+   * (RAM S08: collectProjectDir retains paths+sizes only, so a deploy
+   * never holds the whole project in memory). */
+  content?: string;
+  /** Absolute path to read at upload time (lazy collect). When set and
+   * `content` is omitted, pushFilesToGitHub stats + reads this file
+   * just before its blob upload and releases it right after. */
+  sourcePath?: string;
+  /** Byte size recorded at collect time (budget accounting). */
+  sizeBytes?: number;
   isBinary?: boolean;
 }
+
+/** Per-file push cap (unchanged): files over this are skipped. */
+export const COLLECT_MAX_FILE_BYTES = 1024 * 1024;
+/** RAM S08 (R06-1): total project budget for one deploy push. The old
+ * collect retained up to 500 files x 1 MB of strings (~500 MB) with no
+ * total bound; files past this budget are skipped and reported in
+ * `skipped[]` like the 500-file cap. 32 MB is far above a real built
+ * site (usually <5 MB) and bounds 5 concurrent deploys' upload work. */
+export const COLLECT_MAX_TOTAL_BYTES = 32 * 1024 * 1024;
 
 export interface PushResult {
   repoUrl: string;
@@ -378,19 +396,54 @@ export async function pushFilesToGitHub(opts: {
     baseTreeSha = commit.tree.sha;
   }
 
-  // Blobs.
+  // Blobs. RAM S08: lazy files (sourcePath, no content) are read one
+  // at a time here — at most one <=1 MB buffer (+ its base64 form) is
+  // live per push, however large the collected project is.
   const tree: Array<{ path: string; mode: '100644'; type: 'blob'; sha: string }> = [];
   for (const f of files) {
+    let content = f.content;
+    let isBinary = f.isBinary;
+    if (content === undefined) {
+      if (!f.sourcePath) {
+        skipped.push(`${f.repoPath} (no content)`);
+        continue;
+      }
+      // Re-stat before reading: the file may have grown past the
+      // per-file cap (or vanished) between collect and upload. Skip
+      // and report it like every other drop instead of buffering it
+      // whole or failing the whole deploy for one file.
+      let buf: Buffer;
+      try {
+        const st = await fs.stat(f.sourcePath);
+        if (!st.isFile() || st.size > COLLECT_MAX_FILE_BYTES) {
+          skipped.push(`${f.repoPath} (>1 MB)`);
+          continue;
+        }
+        buf = await fs.readFile(f.sourcePath);
+      } catch {
+        skipped.push(`${f.repoPath} (unreadable at upload)`);
+        continue;
+      }
+      if (buf.length > COLLECT_MAX_FILE_BYTES) {
+        skipped.push(`${f.repoPath} (>1 MB)`);
+        continue;
+      }
+      isBinary = isBinary ?? isBinaryPath(f.repoPath, buf);
+      content = isBinary ? buf.toString('base64') : buf.toString('utf-8');
+    }
+    const blobContent = content;
+    const blobBinary = isBinary;
     const { data: blob } = await apiCall(() =>
       octokit.rest.git.createBlob({
         owner,
         repo,
-        content: f.content,
-        encoding: f.isBinary ? 'base64' : 'utf-8',
+        content: blobContent,
+        encoding: blobBinary ? 'base64' : 'utf-8',
       }),
     );
     tree.push({ path: f.repoPath, mode: '100644', type: 'blob', sha: blob.sha });
   }
+  if (!tree.length) throw new Error('No files could be read for the push — every collected file was skipped (see the deploy log).');
 
   const { data: newTree } = await apiCall(() =>
     octokit.rest.git.createTree({
@@ -438,13 +491,24 @@ export async function pushFilesToGitHub(opts: {
     }
     throw err;
   }
-  return { repoUrl, commitSha: newCommit.sha, commitUrl, branch, filesPushed: files.length, skipped };
+  return { repoUrl, commitSha: newCommit.sha, commitUrl, branch, filesPushed: tree.length, skipped };
 }
 
-/** Collect a project directory into pushable files (≤500 files, ≤1 MB each). */
+/** Collect a project directory into pushable files (≤500 files, ≤1 MB
+ * each, ≤32 MB total). RAM S08 (R06-1): stat-first — a file over the
+ * per-file cap is skipped WITHOUT being read (the old code buffered
+ * it whole, then discarded it) — and only paths+sizes are retained;
+ * contents are read one at a time at blob-upload time in
+ * pushFilesToGitHub. Files past the total budget are skipped and
+ * reported in `skipped[]`, same shape as the 500-file cap; smaller
+ * files later in the walk that still fit are still collected. */
 export async function collectProjectDir(dir: string): Promise<{ files: PushFileInput[]; skipped: string[] }> {
   const files: PushFileInput[] = [];
   const skipped: string[] = [];
+  // Paths already reported in `skipped` for a size/budget reason, so
+  // the 500-file-cap remainder count below does not double-count them.
+  const sizeSkippedPaths = new Set<string>();
+  let totalBytes = 0;
   const skipDirs = new Set(['.git', 'node_modules', '.nexus_sticky_key.json']);
   // M-s09: the 500-file cap used to stop the walk with no record — a
   // >500-file project deployed incomplete with a success message. The
@@ -496,13 +560,29 @@ export async function collectProjectDir(dir: string): Promise<{ files: PushFileI
           skipped.push(`${relPath} (skipped)`);
           continue;
         }
-        const buf = await fs.readFile(abs);
-        if (buf.length > 1024 * 1024) {
-          skipped.push(`${relPath} (>1 MB)`);
+        // Stat BEFORE any read: an oversize file is never buffered.
+        let size: number;
+        try {
+          size = (await fs.stat(abs)).size;
+        } catch {
+          skipped.push(`${relPath} (unreadable)`);
+          sizeSkippedPaths.add(relPath);
           continue;
         }
-        const binary = isBinaryPath(relPath, buf);
-        files.push({ repoPath: relPath, content: binary ? buf.toString('base64') : buf.toString('utf-8'), isBinary: binary });
+        if (size > COLLECT_MAX_FILE_BYTES) {
+          skipped.push(`${relPath} (>1 MB)`);
+          sizeSkippedPaths.add(relPath);
+          continue;
+        }
+        if (totalBytes + size > COLLECT_MAX_TOTAL_BYTES) {
+          skipped.push(`${relPath} (over ${String(COLLECT_MAX_TOTAL_BYTES / (1024 * 1024))} MB deploy budget)`);
+          sizeSkippedPaths.add(relPath);
+          continue;
+        }
+        totalBytes += size;
+        // Lazy: path + size only. Binary sniffing happens at upload
+        // time on the one buffer read there.
+        files.push({ repoPath: relPath, sourcePath: abs, sizeBytes: size });
       }
     }
   }
@@ -527,8 +607,9 @@ export async function collectProjectDir(dir: string): Promise<{ files: PushFileI
           } else if (entry.isFile()) {
             if (entry.name === '.DS_Store' || skipDirs.has(entry.name)) continue;
             if (pushed.has(relPath)) continue;
+            if (sizeSkippedPaths.has(relPath)) continue;
             const st = await fs.stat(path.join(current, entry.name));
-            if (st.size > 1024 * 1024) continue;
+            if (st.size > COLLECT_MAX_FILE_BYTES) continue;
             count++;
           }
         }

@@ -1585,7 +1585,12 @@ async function execGithubRelease(args: ToolArgs, pairingId?: string | null): Pro
     // S19 F3: validate the asset BEFORE creating the release — the old
     // order published the release/tag first, so a bad asset left an
     // orphan public release and a retry failed on the existing tag.
-    let assetBuf: Buffer | null = null;
+    // RAM S08 (R06-6): the asset is STREAMED from its open handle at
+    // upload time — the old code read it whole (<=100 MB Buffer, plus
+    // Octokit's copy). The 100 MB cap itself is unchanged so the
+    // owner's large-asset flow keeps working; only the buffering goes.
+    let assetHandle: Awaited<ReturnType<typeof fs.open>> | null = null;
+    let assetSize = 0;
     let assetName = '';
     if (args.assetPath !== undefined && args.assetPath !== null && args.assetPath !== '') {
       // L9: a truthy non-string assetPath used to become '' and resolve
@@ -1642,26 +1647,38 @@ async function execGithubRelease(args: ToolArgs, pairingId?: string | null): Pro
       if (!preStat.isFile()) return { error: 'assetPath is not a file.' };
       if (preStat.size > 100 * 1024 * 1024) return { error: 'Asset is too large (100 MB cap for uploads through this tool).' };
       const handle = await fs.open(realPath, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
+      // Validate the open fd, then KEEP it open for the streamed
+      // upload below (closed in the finally around token+release+
+      // upload). Any validation failure closes it before returning.
+      let validationError: string | null = null;
       try {
         const st = await handle.stat();
-        if (!st.isFile()) return { error: 'assetPath is not a file.' };
-        if (st.size > 100 * 1024 * 1024) return { error: 'Asset is too large (100 MB cap for uploads through this tool).' };
-        try {
-          const fdPath = await fs.readlink(`/proc/self/fd/${String(handle.fd)}`);
-          if (fdPath && fdPath !== realPath && !fdPath.endsWith(' (deleted)')) {
-            return { error: 'assetPath must be inside the workspace.' };
-          }
-        } catch { /* non-Linux / no procfs: realpath check already ran */ }
-        assetBuf = await handle.readFile();
-      } finally {
+        if (!st.isFile()) validationError = 'assetPath is not a file.';
+        else if (st.size > 100 * 1024 * 1024) validationError = 'Asset is too large (100 MB cap for uploads through this tool).';
+        else {
+          assetSize = st.size;
+          try {
+            const fdPath = await fs.readlink(`/proc/self/fd/${String(handle.fd)}`);
+            if (fdPath && fdPath !== realPath && !fdPath.endsWith(' (deleted)')) {
+              validationError = 'assetPath must be inside the workspace.';
+            }
+          } catch { /* non-Linux / no procfs: realpath check already ran */ }
+        }
+      } catch (err: unknown) {
         await handle.close().catch(() => {});
+        throw err;
       }
-      if (assetBuf.length > 100 * 1024 * 1024) return { error: 'Asset is too large (100 MB cap for uploads through this tool).' };
+      if (validationError) {
+        await handle.close().catch(() => {});
+        return { error: validationError };
+      }
+      assetHandle = handle;
     }
     // Token resolution AFTER asset validation (rebase merge fix,
     // 2026-12-11): local input validation first — deterministic and
     // network-free — then the connected-state check (L2: friendly
     // message, not the raw resolver throw).
+    try {
     const token = await githubWriteToken(pairingId);
     if (!token) return { error: GITHUB_NOT_CONNECTED };
     const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
@@ -1671,16 +1688,40 @@ async function execGithubRelease(args: ToolArgs, pairingId?: string | null): Pro
       body: args.body ? toolString(args.body) : undefined,
     });
     let assetMsg = '';
-    if (assetBuf) {
-      const buf = assetBuf;
-      let up;
+    if (assetHandle) {
+      let downloadUrl = '';
       try {
-        up = await octokit.rest.repos.uploadReleaseAsset({
-          owner, repo, release_id: rel.id,
-          name: assetName,
-          data: buf as unknown as string,
-          headers: { 'content-type': 'application/octet-stream', 'content-length': String(buf.length) },
-        });
+        // Stream the asset straight from disk to GitHub's upload host
+        // (the release's upload_url template) — no whole-file Buffer
+        // and no Octokit copy. Auth/content headers match what
+        // uploadReleaseAsset sent; content-length is the fstat size
+        // validated above. A file that changes size mid-upload fails
+        // the request (length mismatch) and rolls back below, instead
+        // of silently publishing different bytes than were validated.
+        const uploadBase = String(rel.upload_url || '').replace(/\{\?name,label\}$/, '');
+        if (!uploadBase) throw new Error('GitHub did not return an upload URL for the release.');
+        const uploadUrl = `${uploadBase}?name=${encodeURIComponent(assetName)}`;
+        const stream = assetHandle.createReadStream();
+        const res = await fetch(uploadUrl, {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${token}`,
+            'content-type': 'application/octet-stream',
+            'content-length': String(assetSize),
+            accept: 'application/vnd.github+json',
+            'x-github-api-version': '2022-11-28',
+          },
+          body: stream as unknown as BodyInit,
+          // undici requires duplex:'half' for stream bodies.
+          duplex: 'half',
+          signal: AbortSignal.timeout(10 * 60_000),
+        } as RequestInit);
+        if (!res.ok) {
+          const detail = (await res.text().catch(() => '')).slice(0, 300);
+          throw new Error(`GitHub asset upload failed (HTTP ${String(res.status)})${detail ? `: ${detail}` : ''}`);
+        }
+        const up = (await res.json().catch(() => ({}))) as { browser_download_url?: string };
+        downloadUrl = up.browser_download_url || '';
       } catch (uploadErr: unknown) {
         // R2-P1-S19-M2: roll the just-published release back so a retry
         // can succeed. L9: report the rollback outcome honestly — the
@@ -1695,9 +1736,12 @@ async function execGithubRelease(args: ToolArgs, pairingId?: string | null): Pro
             : `Asset upload failed (${errMsg(uploadErr)}). The release could NOT be deleted automatically — delete release ${rel.html_url} manually before retrying.`,
         };
       }
-      assetMsg = ` Asset uploaded: ${up.data.browser_download_url || assetName}`;
+      assetMsg = ` Asset uploaded: ${downloadUrl || assetName}`;
     }
     return { success: true, message: `Release published: ${rel.html_url}${assetMsg}` };
+    } finally {
+      if (assetHandle) await assetHandle.close().catch(() => {});
+    }
   } catch (err: unknown) {
     return { error: errMsg(err) };
   }
