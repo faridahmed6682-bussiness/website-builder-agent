@@ -1,7 +1,6 @@
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 import http from 'http';
-import { createServer as createViteServer } from 'vite';
 import path from 'path';
 import fs from 'fs/promises';
 import { lstatSync, readFileSync, statSync } from 'fs';
@@ -7554,8 +7553,10 @@ service cloud.firestore {
     }
   }
 
-  // Vite Middleware
+  // Vite Middleware — dynamic import only: vite (~25 MB RSS) must not
+  // load at boot in production, where this branch never runs (RAM S01).
   if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
         middlewareMode: true,

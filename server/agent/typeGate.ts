@@ -56,7 +56,7 @@
  * .ts/.tsx files nothing reads tsconfig.json, so a malformed one is
  * harmless there.
  */
-import { checkProjectImportsAndTypes, getTsconfigParseError, hasTypeScriptCodeFiles, PROJECT_CHECK_TIMEOUT_MS, type ProjectCheckResult, type ProjectIssue } from './projectTypeCheck.ts';
+import { checkProjectImportsAndTypes, getTsconfigParseError, hasTypeScriptCodeFiles, PROJECT_CHECK_TIMEOUT_MS, TS_LOAD_FAILED, TS_LOAD_TIMED_OUT, type ProjectCheckResult, type ProjectIssue } from './projectTypeCheck.ts';
 
 export interface TypeGateResult {
   ok: boolean;
@@ -97,7 +97,22 @@ export async function runPostMergeTypeGate(sessionDir: string): Promise<TypeGate
     };
   }
 
-  const tsconfigError = getTsconfigParseError(sessionDir);
+  // P17 M2: the ts-morph first-load inside getTsconfigParseError is
+  // bounded by the gate's shared deadline, like every other phase.
+  const tsconfigError = await getTsconfigParseError(sessionDir, { deadlineMs });
+  // P17 M1: a ts-morph load failure/timeout is infrastructure, not a
+  // malformed tsconfig — report "did not complete" (no deterministic
+  // failure, no repair round spent editing a valid tsconfig.json).
+  if (tsconfigError === TS_LOAD_FAILED || tsconfigError === TS_LOAD_TIMED_OUT) {
+    return {
+      ok: false,
+      brief: `Type gate did not complete — ${tsconfigError}. This is not a code or tsconfig problem; do not edit tsconfig.json for it. Retry verification.`,
+      filesChecked: 0,
+      issues: [],
+      typeCheckError: tsconfigError,
+      ...(tsconfigError === TS_LOAD_TIMED_OUT ? { timedOut: true } : {}),
+    };
+  }
   if (tsconfigError !== null) {
     return {
       ok: false,

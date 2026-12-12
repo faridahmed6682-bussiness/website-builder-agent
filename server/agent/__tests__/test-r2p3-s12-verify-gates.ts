@@ -136,7 +136,7 @@ await check('L1: non-object compilerOptions surfaces as config error', async () 
   const dir = await proj('l1-bogus');
   await fsp.writeFile(path.join(dir, 'tsconfig.json'), JSON.stringify({ compilerOptions: 'bogus', include: ['src'] }));
   await write(dir, 'src/main.ts', 'export const x = 1;\n');
-  assert.ok(getTsconfigParseError(dir) !== null, 'expected parse error');
+  assert.ok((await getTsconfigParseError(dir)) !== null, 'expected parse error');
   const res = await run(dir);
   assert.ok(res.issues.some((i) => i.code === 'TSCONFIG_ERROR'), JSON.stringify(res.issues));
 });
