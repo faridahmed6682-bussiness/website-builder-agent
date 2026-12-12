@@ -43,6 +43,7 @@ import { getGoogleIdentity, normalizePairingId, type GoogleIdentity } from '../a
 import { isOwnerPairing } from '../agent/pairingRegistry.ts';
 import { getMcpManager, MCP_MAX_TOOL_DESCRIPTION_CHARS, type McpClientManager, type McpServerSnapshot } from './client.ts';
 import { isMcpServerEnabledForUser } from './config.ts';
+import { callMcpToolWithWorkerFallback, listMcpToolsWithWorkerFallback } from './remoteTransport.ts';
 import { getServerDef, listServerDefs } from './registry.ts';
 import { GITHUB_MCP_TOOLS, isGitHubWriteTool, isGitHubWriteAllowed, resolveGitHubAllowedRepos } from './servers/github.ts';
 import { SUPABASE_MCP_TOOLS, isSupabaseWriteTool, isSupabaseWriteEnabledForTurn } from './servers/supabase.ts';
@@ -454,7 +455,14 @@ export async function getMcpTools(
       if (!enabled) return [];
       let tools: McpListedTool[];
       try {
-        tools = await manager.listTools(def, uid, pairingId);
+        // Two-service split (S07): worker-first when WORKER_URL +
+        // secret are set, local fallback on RPC failure. All gates
+        // above (signed-out / pairing / owner / enabled) already
+        // passed before any RPC. An injected test manager means
+        // explicitly local — never RPC in tests.
+        tools = deps?.manager
+          ? await manager.listTools(def, uid, pairingId)
+          : await listMcpToolsWithWorkerFallback(def, uid, pairingId, manager);
       } catch {
         return [];
       }
@@ -661,7 +669,9 @@ export async function executeMcpTool(
   const remembered = namespacedTools.get(name);
   if (!remembered) {
     try {
-      const listed = await manager.listTools(def, uid, pairingId);
+      const listed = deps?.manager
+        ? await manager.listTools(def, uid, pairingId)
+        : await listMcpToolsWithWorkerFallback(def, uid, pairingId, manager);
       const match = listed.find((t) => sanitizeMcpNamePart(t.name) === parsed.toolName);
       if (!match) {
         logMcpCall(pairingId, parsed.serverId, parsed.toolName, false, 'refused=unknown-tool');
@@ -793,7 +803,12 @@ export async function executeMcpTool(
       return { error: 'Railway is in read-only mode — enable writes in Keys → MCP Servers (Railway) or RAILWAY_MCP_ALLOW_WRITES=1 first.' };
     }
   }
-  const result = await manager.callTool(def, realToolName, toolArgs, uid, pairingId);
+  // Worker-first when configured (see getMcpTools note); every gate
+  // above has already passed. Unknown-outcome calls are NOT retried
+  // locally (double-execute risk) — remoteTransport decides.
+  const result = deps?.manager
+    ? await manager.callTool(def, realToolName, toolArgs, uid, pairingId)
+    : await callMcpToolWithWorkerFallback(def, realToolName, toolArgs, uid, pairingId, manager);
   logMcpCall(pairingId, parsed.serverId, realToolName, result.ok);
   if (!result.ok) return { error: result.error ?? `MCP tool "${name}" failed.` };
   const out: Record<string, unknown> = { content: result.text ?? '' };

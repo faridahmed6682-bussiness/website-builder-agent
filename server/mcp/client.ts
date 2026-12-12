@@ -69,6 +69,12 @@ export interface McpCallResult {
   structuredContent?: Record<string, unknown>;
   /** Honest, value-free error on failure. */
   error?: string;
+  /** S07/P12: true only when the call provably never executed
+   * (refused before spawn: cap full of busy servers, not
+   * configured, retry-after, start failure). The remote transport
+   * may then fall back to local execution; a mid-call transport
+   * failure or tool error never sets this. */
+  notExecuted?: boolean;
 }
 
 export interface McpServerSnapshot {
@@ -815,12 +821,14 @@ export class McpClientManager {
     pairingId: string | null,
   ): Promise<McpCallResult> {
     const cleanUid = (uid || '').trim();
-    if (!cleanUid) return { ok: false, error: 'MCP tools need a signed-in user.' };
+    if (!cleanUid) return { ok: false, error: 'MCP tools need a signed-in user.', notExecuted: true };
     await this.evictIdleRuntimes();
     const started = await this.ensureStarted(def, cleanUid, pairingId);
     const rt = this.runtimeFor(def, cleanUid, pairingId);
     if (!started || !rt.client) {
-      return { ok: false, error: rt.lastError ?? `MCP server ${def.id} is unavailable.` };
+      // Pre-execution refusal (cap / not-configured / retry-after /
+      // start failure): the tool never ran (S07/P12).
+      return { ok: false, error: rt.lastError ?? `MCP server ${def.id} is unavailable.`, notExecuted: true };
     }
     rt.lastUsedMs = this.nowFn();
     rt.inFlight += 1;
