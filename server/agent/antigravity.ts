@@ -33,7 +33,7 @@
 // factory so hermetic tests can inject a mock client without touching the
 // network or the SDK. The only static import from "@google/genai" is a
 // type-only import, erased at compile time.
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { mkdir, mkdtemp, open, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -84,65 +84,184 @@ export const MAX_EXTRACTED_SNAPSHOT_BYTES = 500 * 1024 * 1024;
  * and make the collector stat every one sequentially. */
 export const MAX_SNAPSHOT_MEMBERS = 20000;
 
+/** RAM Wave2 S11: caps on the tar listing itself. Validation streams
+ * `tar -tf` / `tar -tvf` line by line (below) instead of holding both
+ * full listing strings (16 MB maxBuffer each) plus their split line
+ * arrays; these caps bound the streamed total and any single line
+ * (a member path longer than the line cap is rejected, never held). */
+export const MAX_SNAPSHOT_LISTING_BYTES = 8 * 1024 * 1024;
+export const MAX_SNAPSHOT_LISTING_LINE_CHARS = 64 * 1024;
+
+interface TarNameState { count: number }
+function validateTarName(rawName: string, state: TarNameState): void {
+  const name = rawName.trim();
+  if (!name) return;
+  state.count += 1;
+  if (state.count > MAX_SNAPSHOT_MEMBERS) {
+    throw new Error(
+      `Antigravity snapshot tar rejected: too many members (over ${String(MAX_SNAPSHOT_MEMBERS)})`,
+    );
+  }
+  if (path.isAbsolute(name) || name.startsWith("/")) {
+    throw new Error(`Antigravity snapshot tar rejected: absolute member path ${name}`);
+  }
+  if (name.split("/").some((seg) => seg === "..")) {
+    throw new Error(`Antigravity snapshot tar rejected: member escapes the snapshot dir: ${name}`);
+  }
+}
+
+interface TarVerboseState { count: number; totalExtracted: number }
+function validateTarVerboseLine(line: string, state: TarVerboseState): void {
+  if (!line.trim()) return;
+  state.count += 1;
+  if (state.count > MAX_SNAPSHOT_MEMBERS) {
+    throw new Error(
+      `Antigravity snapshot tar rejected: too many members (over ${String(MAX_SNAPSHOT_MEMBERS)})`,
+    );
+  }
+  const type = line[0];
+  if (type === "l" || type === "h") {
+    throw new Error(`Antigravity snapshot tar rejected: link member ${line.slice(0, 120)}`);
+  }
+  // R2-P3-S20-L1: only regular files and directories may extract —
+  // character/block devices (`c`/`b`) and FIFOs (`p`) used to pass
+  // and be handed to `tar -xf` (as root, mknod succeeds).
+  if (type !== "-" && type !== "d") {
+    throw new Error(
+      `Antigravity snapshot tar rejected: special member type '${type}' ${line.slice(0, 120)}`,
+    );
+  }
+  // GNU tar -tv: perms owner/group size date time name
+  const fields = line.trim().split(/\s+/);
+  const size = Number(fields[2]);
+  // R2-P3-S20-L1: an unparseable size used to contribute 0 to the
+  // extracted cap — fail validation instead of under-counting.
+  if (type === "-" && (!Number.isFinite(size) || size < 0)) {
+    throw new Error(
+      `Antigravity snapshot tar rejected: unparseable member size ${line.slice(0, 120)}`,
+    );
+  }
+  if (Number.isFinite(size) && size > 0) state.totalExtracted += size;
+  if (state.totalExtracted > MAX_EXTRACTED_SNAPSHOT_BYTES) {
+    throw new Error(
+      `Antigravity snapshot too large when extracted: over ${String(MAX_EXTRACTED_SNAPSHOT_BYTES)} bytes`,
+    );
+  }
+}
+
 /** Pure listing validation (exported for the slice test):
  * `namesOut` is `tar -tf` output, `verboseOut` is `tar -tvf`. */
 export function validateSnapshotTarListing(namesOut: string, verboseOut: string): void {
-  let memberCount = 0;
-  for (const rawName of namesOut.split("\n")) {
-    const name = rawName.trim();
-    if (!name) continue;
-    memberCount += 1;
-    if (memberCount > MAX_SNAPSHOT_MEMBERS) {
-      throw new Error(
-        `Antigravity snapshot tar rejected: too many members (over ${String(MAX_SNAPSHOT_MEMBERS)})`,
-      );
-    }
-    if (path.isAbsolute(name) || name.startsWith("/")) {
-      throw new Error(`Antigravity snapshot tar rejected: absolute member path ${name}`);
-    }
-    if (name.split("/").some((seg) => seg === "..")) {
-      throw new Error(`Antigravity snapshot tar rejected: member escapes the snapshot dir: ${name}`);
-    }
+  const nameState: TarNameState = { count: 0 };
+  for (const rawName of namesOut.split("\n")) validateTarName(rawName, nameState);
+  const verboseState: TarVerboseState = { count: 0, totalExtracted: 0 };
+  for (const line of verboseOut.split("\n")) validateTarVerboseLine(line, verboseState);
+}
+
+/**
+ * S11: stream one tar listing line by line into `onLine`, holding at
+ * most one partial line (capped) plus a pipe chunk — never the whole
+ * listing string. Total streamed bytes are capped too; exceeding
+ * either cap kills tar and rejects. Abort signal and timeout kill
+ * the child the same way execFile did.
+ */
+async function streamTarListing(
+  tarPath: string,
+  verbose: boolean,
+  timeoutMs: number,
+  signal: AbortSignal | undefined,
+  onLine: (line: string) => void,
+): Promise<void> {
+  if (signal?.aborted) {
+    throw signal.reason instanceof Error ? signal.reason : new Error("Antigravity snapshot tar listing aborted");
   }
-  let totalExtracted = 0;
-  let verboseCount = 0;
-  for (const line of verboseOut.split("\n")) {
-    if (!line.trim()) continue;
-    verboseCount += 1;
-    if (verboseCount > MAX_SNAPSHOT_MEMBERS) {
-      throw new Error(
-        `Antigravity snapshot tar rejected: too many members (over ${String(MAX_SNAPSHOT_MEMBERS)})`,
-      );
-    }
-    const type = line[0];
-    if (type === "l" || type === "h") {
-      throw new Error(`Antigravity snapshot tar rejected: link member ${line.slice(0, 120)}`);
-    }
-    // R2-P3-S20-L1: only regular files and directories may extract —
-    // character/block devices (`c`/`b`) and FIFOs (`p`) used to pass
-    // and be handed to `tar -xf` (as root, mknod succeeds).
-    if (type !== "-" && type !== "d") {
-      throw new Error(
-        `Antigravity snapshot tar rejected: special member type '${type}' ${line.slice(0, 120)}`,
-      );
-    }
-    // GNU tar -tv: perms owner/group size date time name
-    const fields = line.trim().split(/\s+/);
-    const size = Number(fields[2]);
-    // R2-P3-S20-L1: an unparseable size used to contribute 0 to the
-    // extracted cap — fail validation instead of under-counting.
-    if (type === "-" && (!Number.isFinite(size) || size < 0)) {
-      throw new Error(
-        `Antigravity snapshot tar rejected: unparseable member size ${line.slice(0, 120)}`,
-      );
-    }
-    if (Number.isFinite(size) && size > 0) totalExtracted += size;
-    if (totalExtracted > MAX_EXTRACTED_SNAPSHOT_BYTES) {
-      throw new Error(
-        `Antigravity snapshot too large when extracted: over ${String(MAX_EXTRACTED_SNAPSHOT_BYTES)} bytes`,
-      );
-    }
-  }
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn("tar", [verbose ? "-tvf" : "-tf", tarPath], {
+      ...(signal ? { signal } : {}),
+    });
+    let settled = false;
+    let failure: Error | null = null;
+    let pending = "";
+    let totalBytes = 0;
+    let stderr = "";
+    const fail = (err: Error): void => {
+      if (!failure) failure = err;
+      child.kill("SIGKILL");
+    };
+    const timer = setTimeout(() => {
+      fail(new Error(`Antigravity snapshot tar listing timed out after ${String(timeoutMs)}ms`));
+    }, timeoutMs);
+    timer.unref?.();
+    const emitLine = (line: string): boolean => {
+      if (line.length > MAX_SNAPSHOT_LISTING_LINE_CHARS) {
+        fail(new Error(
+          `Antigravity snapshot tar rejected: listing line too long (over ${String(MAX_SNAPSHOT_LISTING_LINE_CHARS)} chars)`,
+        ));
+        return false;
+      }
+      try {
+        onLine(line);
+      } catch (err) {
+        fail(err instanceof Error ? err : new Error(String(err)));
+        return false;
+      }
+      return true;
+    };
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      if (failure) return;
+      totalBytes += Buffer.byteLength(chunk, "utf8");
+      if (totalBytes > MAX_SNAPSHOT_LISTING_BYTES) {
+        fail(new Error(
+          `Antigravity snapshot tar rejected: listing too large (over ${String(MAX_SNAPSHOT_LISTING_BYTES)} bytes)`,
+        ));
+        return;
+      }
+      pending += chunk;
+      let idx = pending.indexOf("\n");
+      while (idx >= 0) {
+        const line = pending.slice(0, idx);
+        pending = pending.slice(idx + 1);
+        if (!emitLine(line)) return;
+        idx = pending.indexOf("\n");
+      }
+      if (pending.length > MAX_SNAPSHOT_LISTING_LINE_CHARS) {
+        fail(new Error(
+          `Antigravity snapshot tar rejected: listing line too long (over ${String(MAX_SNAPSHOT_LISTING_LINE_CHARS)} chars)`,
+        ));
+      }
+    });
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk: string) => {
+      if (stderr.length < 4096) stderr = (stderr + chunk).slice(0, 4096);
+    });
+    child.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(failure ?? err);
+    });
+    child.on("close", (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (failure) {
+        reject(failure);
+        return;
+      }
+      if (pending.length > 0 && !emitLine(pending)) {
+        reject(failure ?? new Error("Antigravity snapshot tar listing failed"));
+        return;
+      }
+      if (code !== 0) {
+        reject(new Error(
+          `tar ${verbose ? "-tvf" : "-tf"} failed (${code === null ? "signal" : String(code)}): ${stderr.trim().slice(0, 500)}`,
+        ));
+        return;
+      }
+      resolve();
+    });
+  });
 }
 
 export async function validateSnapshotTar(
@@ -150,14 +269,10 @@ export async function validateSnapshotTar(
   opts: { signal?: AbortSignal; timeoutMs?: number } = {},
 ): Promise<void> {
   const timeout = Math.max(1, Math.min(TAR_TIMEOUT_MS, opts.timeoutMs ?? TAR_TIMEOUT_MS));
-  const execOpts = {
-    timeout,
-    maxBuffer: 16 * 1024 * 1024,
-    ...(opts.signal ? { signal: opts.signal } : {}),
-  };
-  const { stdout: namesOut } = await execFileAsync("tar", ["-tf", tarPath], execOpts);
-  const { stdout: verboseOut } = await execFileAsync("tar", ["-tvf", tarPath], execOpts);
-  validateSnapshotTarListing(namesOut, verboseOut);
+  const nameState: TarNameState = { count: 0 };
+  await streamTarListing(tarPath, false, timeout, opts.signal, (line) => validateTarName(line, nameState));
+  const verboseState: TarVerboseState = { count: 0, totalExtracted: 0 };
+  await streamTarListing(tarPath, true, timeout, opts.signal, (line) => validateTarVerboseLine(line, verboseState));
 }
 
 const SNAPSHOT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
