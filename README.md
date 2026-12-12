@@ -11,7 +11,7 @@ one-click deploy. Free-only — Gemini / Groq / OpenRouter free tiers, $0, no ca
 
 ---
 
-## 1. Quick start — one service, one command
+## 1. Quick start — one service by default, one command
 
 ```bash
 npm install
@@ -19,7 +19,9 @@ npm run dev        # or: npx tsx server.ts   (PORT env, default 3000)
 ```
 
 Open `http://localhost:3000`. That is the whole service: the agent UI (PWA) **and**
-the embedded LLM router on the same port (`/v1/*`). No second service to deploy.
+the embedded LLM router on the same port (`/v1/*`). No second service to
+deploy in the default single-process setup (see §18 for the optional
+two-service Render split).
 
 ### Termux (phone)
 
@@ -41,21 +43,26 @@ Open `http://localhost:3000` in the phone browser. Ports are env-configurable
 1. Create the repo (see "Deploy from the parent" in the handover — the repo is
    created by the operator, not by this agent) and push this code.
 2. Render dashboard → **New → Web Service → from the repo** (or Blueprint with
-   `render.yaml` — one service, `website-builder-agent`, free plan).
+   `render.yaml` — API service `website-builder-agent`, free plan; the
+   optional worker service is §18).
    - Build: `npm install --include=dev && npm run build`
    - Start: `node dist-server/server.js`
    - Health check: `/api/health`
 3. Set the env vars below in the Render dashboard (never in code).
-4. Open the service URL. Done — one service, one link.
+4. Open the service URL. Done — one link for users (the optional §18
+   worker is internal-only and serves no UI).
 
 > The start command MUST match `render.yaml` — the Blueprint is the source of truth for the deploy (the dashboard value wins on a Blueprint-detached service, so if the service was ever set up by hand, update the dashboard to match `render.yaml`). The pre-R3 `npx tsx server.ts` start is retired: under tsx the server boots at ~338 MB RSS vs ~162 MB on plain Node, back into the failure mode R2 fixed.
 
-**Render free limits (honest):** 750 instance-hours/month per workspace (one
-always-on service fits); sleeps after 15 min idle (~1 min wake); no persistent
-disk on free — `data/` (memory, chats, projects, stored keys) is wiped on
-redeploy, so re-add keys after each deploy and use **GET /api/backup** to export
-memory + projects + chats first. Long background jobs need a keep-alive or
-Termux.
+**Render free limits (honest):** 750 instance-hours/month per workspace,
+**shared** across every free service in it (with the §18 split, API + worker
+draw from the same 750 — not 750 each); sleeps after 15 min idle (~1 min
+wake); no persistent disk on free — `data/` (memory, chats, projects, stored
+keys) is wiped on redeploy, so re-add keys after each deploy and use
+**GET /api/backup** to export memory + projects + chats first. Do **not** add
+keep-alive pingers to either service — always-awake services exhaust the
+shared hours and Render suspends free services until the next month (§18).
+Long background jobs belong on Termux, or accept the sleep/wake cycle.
 
 ---
 
@@ -91,6 +98,9 @@ never ask for them in chat.
 | `KEY_POOL_ENCRYPTION_KEY` | **yes (durability)** | 64 hex chars (or base64 32 bytes) encrypting per-user key pools. Fallback chain: derived from `SERVER_AUTH_TOKEN`, then a machine-local file key (lost on redeploy, orphaning stored pool keys). |
 | `VITE_FIREBASE_API_KEY` / `VITE_FIREBASE_AUTH_DOMAIN` / `VITE_FIREBASE_PROJECT_ID` / `VITE_FIREBASE_APP_ID` | yes for Google sign-in | Firebase web config read by `src/lib/firebaseClient.ts`. **Build-time** vars — Vite inlines them during `npm run build`, so they must be set before the build, not just at runtime. Without all four, Google sign-in reports "not configured". |
 | `PORT` | no | Default 3000. |
+| `SERVICE_ROLE` | no | Two-service split only (§18): `api` on the main service, `worker` on the worker service. Unset = `all` (single process, the default). |
+| `WORKER_URL` | no | Two-service split only (§18): worker service base URL, set on the API service only, set **last**. Unset = verify/MCP run locally (also the rollback). |
+| `WORKER_SHARED_SECRET` | split only | Two-service split only (§18): shared API↔worker secret, identical value on both services, dashboard-entered, never in code/logs/chat. |
 
 ### Key entry — two ways (same result)
 
@@ -106,8 +116,9 @@ never ask for them in chat.
 ## 3. Merge — FreeLLMAPI + agent in ONE place
 
 The agent's server embeds a FreeLLMAPI-compatible router in the same Node
-process (same port). `FREE_LLM_API_URL` is internal now; one Render service,
-one Termux command (`npm run dev`), one link.
+process (same port). `FREE_LLM_API_URL` is internal now; by default one
+Render service (optional two-service split: §18), one Termux command
+(`npm run dev`), one link.
 
 Folder layout:
 
@@ -548,7 +559,8 @@ The model itself is stateless — memory comes from the system:
 4. **Background / scheduled jobs:** say "build this by morning" — the job is
    queued (Dashboard → Jobs), the agent works in the background, the UI shows
    status + the preview on completion. **Honest limit:** on Render free the
-   service sleeps after 15 min idle, so long jobs need a keep-alive or Termux.
+   service sleeps after 15 min idle (no keep-alive pingers — §18), so long
+   jobs belong on Termux or must tolerate sleep/wake.
 5. **Voice input (Bengali first):** push-to-talk in the PWA — the browser's
    built-in speech recognition (`bn-BD`) where available, otherwise free Groq
    Whisper (`/api/voice/transcribe`, `whisper-large-v3-turbo`, language
@@ -700,8 +712,159 @@ The model itself is stateless — memory comes from the system:
   fires it when due (verified live: a 3s timer fired). It stays out of the
   model-facing allow-list — the model uses `remind` + `queue_job` for
   scheduling instead.
-- `render.yaml` (one service), `.env.example`, `.gitignore` (`data/`),
+- `render.yaml` (two-service Blueprint — §18), `.env.example`, `.gitignore`
+  (`data/`),
   `LICENSE` (MIT), `manifest.webmanifest` (PWA, verified).
+
+---
+
+## 18. Two-service deployment (optional) — API + worker
+
+> **Status:** this section documents the intended deployment. It is **not**
+> a claim that the split has been live-verified — live proof (a real build
+> turn and an MCP turn routed through the worker on Render) is still owed
+> and belongs in §16 only once it has actually happened.
+
+The default is still **one process** (§1): Termux, localhost, and a single
+Render service run everything, unchanged. The two-service split is an
+optional Render-only layout for the free tier's 512 MB per instance: the two
+memory peaks — build verification (the `tsc`/`npm` subprocess tree) and MCP
+server child processes — move to a second free instance **in the same Render
+account/workspace**, so neither peak can OOM the service that holds your
+chat, sign-in, and keys. Do not create a second Render account to harvest
+another free-hours pool — that is quota evasion and risks both accounts.
+
+```
+┌─────────────────────────────┐        ┌─────────────────────────────┐
+│ API service (existing)      │  HTTPS │ Worker service (new)        │
+│ chat UI + PWA, sign-in,     │ ─────► │ build verify subprocesses   │
+│ key pools, coders, live     │ secret │ (tsc / build / test /       │
+│ call, chats/projects state, │ header │ script) + MCP server        │
+│ embedded router             │ ◄───── │ execution                   │
+└─────────────────────────────┘ result └─────────────────────────────┘
+   stateful, holds all secrets        stateless, secret-free at rest
+```
+
+| | API service | Worker service |
+|---|---|---|
+| Build | `npm install --include=dev && npm run build` | same |
+| Start | `node dist-server/server.js` | `node dist-server/worker.js` |
+| Health check path | `/api/health` | `/internal/health` |
+| Role env | `SERVICE_ROLE` = `api` | `SERVICE_ROLE` = `worker` |
+
+- **One repo, one push, both services.** The API service keeps its existing
+  name, URL, and health check (`/api/health` — never point it at
+  `/internal/*`); the worker's health check is `/internal/health`, which is
+  only valid once worker-role code serving that route is deployed.
+- **What crosses the wire:** verify requests (project files in, exit code +
+  capped stdout/stderr out) and MCP list/call requests. Turn ownership,
+  background jobs, refresh/leave-and-return, and the live call stay on the
+  API end-to-end — the worker holds no turn state, no chats, no projects.
+- **Worker surface:** in worker role the only public route is
+  `GET /internal/health` (ok/role only, no data). The verify/MCP routes
+  require the shared-secret header and refuse every call without it;
+  everything else (UI, `/api/*`, auth) returns 404 on the worker.
+- **Secret-free worker:** no Firebase, key-pool, GitHub, router, or provider
+  env vars are set on the worker (see the env table below). Generated code
+  executes there during verification, so this is also an isolation
+  improvement over single-service. MCP credentials are sent per call over
+  TLS, used only as the child process's spawn environment, and never stored
+  or logged on the worker.
+- **Fallback, not failure:** if the worker is asleep, unreachable, or errors,
+  the API retries within a bounded wake budget and then runs verify/MCP
+  **locally**, exactly as in single-service mode. A worker outage makes
+  builds slower and brings the memory peak back — it does not lose turns.
+- **Sleep and hours (honest):** both free instances sleep after ~15 min idle
+  (~1 min wake), and the 750 free instance-hours/month are **shared** across
+  both services — not 750 each (build minutes and outbound bandwidth are
+  shared too, and one push now builds twice). The worker only wakes when a
+  turn needs verify/MCP. **No keep-alive pingers on either service, ever:**
+  two always-awake services need ~1,440 h/month and would exhaust the shared
+  pool around mid-month, after which Render suspends free services until the
+  next month and the whole site goes down. Normal bursty use is what makes
+  this fit the free tier; check workspace usage in the Render dashboard.
+
+### Env vars for the split (names only — values live in the Render dashboard)
+
+| Variable | API service | Worker service | What it is |
+|---|---|---|---|
+| `SERVICE_ROLE` | set (`api`) | set (`worker`) | Selects the role. Unset defaults to `all` — today's single-process behaviour. |
+| `WORKER_URL` | set | **never set** | Base URL of the worker service (https, no path; use the hostname Render actually assigned). This is the on-switch: unset = local execution. Set it **last**, only after the worker is deployed and healthy. |
+| `WORKER_SHARED_SECRET` | set | set (same value) | Random secret (≥32 chars) authenticating API→worker calls. Generate it yourself, enter the identical value on both services in the dashboard, never put it in code, chat, or logs, and never let a Blueprint `generateValue` mint it (a fresh value per service would desync auth). |
+| `NODE_ENV` / `NODE_VERSION` / `NODE_OPTIONS` / `MALLOC_ARENA_MAX` / `MALLOC_TRIM_THRESHOLD_` | as today | set | Runtime/memory tuning for the worker, mirroring the API service's settings (see `render.yaml`). |
+
+Everything already on the API service stays there and is **not** copied to
+the worker — in particular no `KEY_POOL_ENCRYPTION_KEY`, `SERVER_AUTH_TOKEN`,
+Firebase, GitHub, browser-worker, or provider key vars.
+
+### Order of operations (do not reorder)
+
+1. **Push first**, and let the API service deploy healthy on `/api/health`.
+   With `WORKER_URL` still unset the API runs exactly as before (local
+   execution) — a zero-risk intermediate state. Creating the worker before
+   the split code is live gives it a health path that does not exist yet.
+2. **Create the worker** in the same account/workspace (free plan, same repo
+   and branch, build/start/health-check from the table above) and set its
+   env vars from the table — nothing else.
+3. **Verify the worker standalone** before connecting anything: its
+   `/internal/health` answers ok, its internal POST routes refuse calls
+   without/with a wrong secret, and `/` plus `/api/health` return 404 there.
+   Note the actual assigned hostname.
+4. **Set `SERVICE_ROLE` and `WORKER_SHARED_SECRET`** (same secret value) on
+   the API service; confirm the site is still healthy — still local
+   execution at this point.
+5. **Set `WORKER_URL` last** on the API service. From that moment verify and
+   MCP route to the worker, with local fallback on failure.
+
+### Blueprint adopt warning — read before the first sync
+
+`render.yaml` declares both services, but the worker was **created manually
+in the dashboard and is not yet Blueprint-linked**. Declaring it in the
+Blueprint is meant to make the next sync *adopt* that existing service —
+only safe if the sync diff shows exactly that:
+
+1. **Turn Auto Sync OFF first** (Blueprint → Settings), before this
+   `render.yaml` first reaches the linked branch, so a push cannot sync
+   unreviewed.
+2. **Trigger a manual sync and read the diff before applying.** Proceed
+   only if the worker shows as an **update/adopt of the existing service**
+   (same service, same URL afterwards), the API service keeps its dashboard
+   `SERVICE_ROLE` / `WORKER_URL` / `WORKER_SHARED_SECRET` values, and no
+   secret is re-prompted with a new value.
+3. **If the diff proposes creating a new worker service, abort the sync —
+   do not apply it.** A duplicate second worker burns the shared 750 hours,
+   `WORKER_URL` would still point at the manual one, and a secret prompt
+   risks desyncing auth. Keep managing the worker by hand in the dashboard
+   (mirroring `render.yaml`) until adoption can be verified.
+4. After any sync, verify the worker URL is unchanged, no second worker
+   service exists (delete any duplicate before it burns free hours), and
+   both health paths still answer. Literal `value:` vars in `render.yaml`
+   overwrite dashboard edits on sync; `sync: false` vars are prompted
+   for / preserved — config changes go in `render.yaml` first, dashboard
+   second, and the two must match. Never rename either service: the
+   hostname changes and `WORKER_URL` breaks silently behind the fallback.
+
+### Local / Termux — single process stays the default
+
+Nothing to configure: with `SERVICE_ROLE` and `WORKER_URL` unset, the server
+runs in `all` role and verify/MCP execute in-process, exactly as before the
+split existed. `npm run dev` on localhost or Termux is unaffected.
+
+### Rollback (env-only, no code change)
+
+1. **Disable the split:** unset `WORKER_URL` on the API service and save.
+   The API restarts into local execution — single-service behaviour.
+   `SERVICE_ROLE` and `WORKER_SHARED_SECRET` may stay set; without
+   `WORKER_URL` they are inert.
+2. **Full revert:** also unset `SERVICE_ROLE` on the API (defaults to `all`),
+   then suspend or delete the worker service (prefer suspend — recreation
+   means re-entering the secret). It is stateless, so nothing is lost. No
+   code revert is needed — the split code with no `WORKER_URL` is
+   behaviour-identical to the pre-split server.
+3. **Secret rotation:** unset `WORKER_URL` first, generate a new secret, set
+   it on **both** services, then re-set `WORKER_URL`. The mismatch window is
+   covered by local fallback. If a secret or payload ever went to the wrong
+   host, rotate the secret and any MCP credentials that transited.
 
 ---
 
