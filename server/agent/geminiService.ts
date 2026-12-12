@@ -1,6 +1,7 @@
 import { Type, type FunctionDeclaration } from "@google/genai";
 import { exec, execFile, spawn, type ChildProcess } from "child_process";
 import { promisify } from "util";
+import { StringDecoder } from "node:string_decoder";
 import fs from "fs/promises";
 import fsSync from "node:fs";
 import path from "path";
@@ -217,6 +218,174 @@ async function execFilePromise(file: string, args: string[], options?: ExecOptio
     markExecTimeout(err, startedAt, timeoutMs);
     throw err;
   }
+}
+
+// --- RAM Wave2 S16: model file-tool size caps (R11 F1/F2, R06-4) ------------
+// The HTTP file routes stat-cap at 1 MB; the model tools read whole files
+// with no cap, so one multi-MB bundle/log became a string + line-array copy
+// per parallel coder on the 512 MB host. Normal files keep byte-identical
+// tool results; only over-cap files take the bounded paths below.
+/** view_file reads whole only at/under this size; above it streams lines. */
+export const FILE_TOOL_VIEW_WHOLE_MAX_BYTES = 1_000_000;
+/** Streamed view window: default lines shown, hard window cap, per-line cap. */
+export const FILE_TOOL_VIEW_DEFAULT_LINES = 160;
+export const FILE_TOOL_VIEW_MAX_LINES = 400;
+export const FILE_TOOL_VIEW_MAX_LINE_CHARS = 2_000;
+/** read_multiple_files: per-file and whole-batch byte budgets (sequential). */
+export const FILE_TOOL_MULTI_PER_FILE_MAX_BYTES = 1_000_000;
+export const FILE_TOOL_MULTI_TOTAL_MAX_BYTES = 2_000_000;
+/** replace/multi_replace refuse above this (mirrors directTools' edit cap). */
+export const FILE_TOOL_EDIT_MAX_BYTES = 2_000_000;
+
+/**
+ * Streamed ranged view for an over-cap file: scans the file in chunks,
+ * counting every line (so Total Lines / the more-lines note stay exact)
+ * while retaining only the requested window — never the whole file or a
+ * whole-file line array. Window = StartLine..EndLine when EndLine is
+ * given, else 160 lines from StartLine, hard-capped at
+ * FILE_TOOL_VIEW_MAX_LINES lines and FILE_TOOL_VIEW_MAX_LINE_CHARS chars
+ * per line (a minified one-line bundle cannot re-inflate the result).
+ * Line semantics mirror content.split('\n'): total = newlines + 1, a
+ * trailing newline yields a final empty line, '\r' stays on the line.
+ */
+async function streamViewWindow(
+  abs: string,
+  startLine: number,
+  endLineArg: number | undefined,
+): Promise<{ totalLines: number; endLine: number; sliced: string }> {
+  const windowEnd = endLineArg !== undefined
+    ? Math.min(endLineArg, startLine + FILE_TOOL_VIEW_MAX_LINES - 1)
+    : startLine + FILE_TOOL_VIEW_DEFAULT_LINES - 1;
+  const kept: string[] = [];
+  let lineNo = 1;
+  let curParts: string[] = [];
+  let curLen = 0;
+  const inWindow = (): boolean => lineNo >= startLine && lineNo <= windowEnd;
+  const feed = (text: string, endOfLine: boolean): void => {
+    if (inWindow()) {
+      if (curLen < FILE_TOOL_VIEW_MAX_LINE_CHARS) {
+        curParts.push(text.slice(0, FILE_TOOL_VIEW_MAX_LINE_CHARS - curLen));
+      }
+      curLen += text.length;
+    }
+    if (endOfLine) {
+      if (inWindow()) {
+        kept.push(curParts.join('') + (curLen > FILE_TOOL_VIEW_MAX_LINE_CHARS ? '…[line truncated]' : ''));
+      }
+      lineNo += 1;
+      curParts = [];
+      curLen = 0;
+    }
+  };
+  const decoder = new StringDecoder('utf-8');
+  const stream = fsSync.createReadStream(abs);
+  for await (const chunk of stream) {
+    const buf = decoder.write(chunk as Buffer);
+    let i = 0;
+    for (;;) {
+      const nl = buf.indexOf('\n', i);
+      if (nl < 0) { feed(buf.slice(i), false); break; }
+      feed(buf.slice(i, nl), true);
+      i = nl + 1;
+    }
+  }
+  const tail = decoder.end();
+  if (tail) feed(tail, false);
+  // Final line (split('\n') semantics): lineNo is already newlines + 1.
+  if (inWindow()) {
+    kept.push(curParts.join('') + (curLen > FILE_TOOL_VIEW_MAX_LINE_CHARS ? '…[line truncated]' : ''));
+  }
+  const totalLines = lineNo;
+  const endLine = endLineArg !== undefined && endLineArg < startLine
+    ? Math.min(totalLines, endLineArg)
+    : Math.min(totalLines, windowEnd);
+  const sliced = kept.map((line, idx) => `${String(startLine + idx)}: ${line}`).join('\n');
+  return { totalLines, endLine, sliced };
+}
+
+interface SpawnLinesResult {
+  lines: string[];
+  code: number | null;
+  stderr: string;
+  timedOut: boolean;
+  spawnError?: string;
+}
+
+/**
+ * Streaming child-process line collector for grep/find (R11 F2): replaces
+ * execFile maxBuffer 10 MB + split/filter/slice of the whole stdout.
+ * `keep` maps+filters each raw line (return null to drop it) BEFORE it
+ * counts toward keepLimit — filter-first-then-cap semantics (S22-L5) —
+ * and the child is killed as soon as keepLimit kept lines are collected,
+ * so a huge tree costs neither the 10 MB buffer nor a full scan. Retained
+ * memory is bounded by keepLimit lines + one capped partial line.
+ */
+function collectSpawnLines(
+  file: string,
+  args: string[],
+  options: { cwd: string; timeout: number },
+  keepLimit: number,
+  keep: (line: string) => string | null,
+): Promise<SpawnLinesResult> {
+  const MAX_LINE_CHARS = 8_192;
+  return new Promise((resolve) => {
+    const child = spawn(file, args, { cwd: options.cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+    const lines: string[] = [];
+    let stderr = '';
+    let timedOut = false;
+    let spawnError: string | undefined;
+    let settled = false;
+    let stopping = false;
+    const stopChild = (): void => {
+      if (stopping) return;
+      stopping = true;
+      child.kill('SIGTERM');
+      // A child ignoring SIGTERM must not hang the tool past its timeout.
+      setTimeout(() => { child.kill('SIGKILL'); }, 2_000).unref();
+    };
+    const timer = setTimeout(() => { timedOut = true; stopChild(); }, options.timeout);
+    timer.unref();
+    const decoder = new StringDecoder('utf-8');
+    let curParts: string[] = [];
+    let curLen = 0;
+    const feed = (text: string, endOfLine: boolean): void => {
+      if (curLen < MAX_LINE_CHARS) curParts.push(text.slice(0, MAX_LINE_CHARS - curLen));
+      curLen += text.length;
+      if (!endOfLine) return;
+      const raw = curParts.join('');
+      curParts = [];
+      curLen = 0;
+      if (!raw || lines.length >= keepLimit) return;
+      const keptLine = keep(raw);
+      if (keptLine !== null) {
+        lines.push(keptLine);
+        if (lines.length >= keepLimit) stopChild();
+      }
+    };
+    child.stdout?.on('data', (chunk: Buffer) => {
+      const buf = decoder.write(chunk);
+      let i = 0;
+      for (;;) {
+        const nl = buf.indexOf('\n', i);
+        if (nl < 0) { feed(buf.slice(i), false); break; }
+        feed(buf.slice(i, nl), true);
+        i = nl + 1;
+      }
+    });
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (stderr.length < 4_096) stderr += chunk.toString('utf-8').slice(0, 4_096 - stderr.length);
+    });
+    child.on('error', (err: Error) => { spawnError = err.message; });
+    child.on('close', (code: number | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const tail = decoder.end();
+      if (tail) feed(tail, false);
+      if (curLen > 0) feed('', true);
+      resolve({ lines, code, stderr, timedOut, spawnError });
+    });
+  });
 }
 
 // --- Unknown/JSON narrowing helpers (ESLint strict typing) -----------------
@@ -7414,12 +7583,22 @@ export async function executeServerTool(
         if (!isModelPathReadableByOwner(relative, modelToolOwnerKey(execCtx))) return { error: "Access denied — this project belongs to another browser." };
 
         try {
-          const content = await fs.readFile(abs, 'utf-8');
-          const lines = content.split('\n');
-          const totalLines = lines.length;
           const startLineArg = numField(toolArgs, 'StartLine');
           const startLine = startLineArg ? Math.max(1, startLineArg) : 1;
           const endLineArg = numField(toolArgs, 'EndLine');
+          // S16 (R11 F1): stat first — an over-cap file is streamed line
+          // by line keeping only the requested window, never read whole
+          // and split. A failed stat falls through to the whole-file read
+          // so its error shape (missing file, directory) is unchanged.
+          const st = await fs.stat(abs).catch(() => null);
+          if (st?.isFile() && st.size > FILE_TOOL_VIEW_WHOLE_MAX_BYTES) {
+            const win = await streamViewWindow(abs, startLine, endLineArg || undefined);
+            const moreNote = win.endLine < win.totalLines ? `\n[... ${String(win.totalLines - win.endLine)} more lines — pass StartLine/EndLine to read specific ranges]` : '';
+            return `File Path: /${relative}\nTotal Lines: ${String(win.totalLines)}\nShowing lines ${String(startLine)} to ${String(win.endLine)}\n${win.sliced}${moreNote}`;
+          }
+          const content = await fs.readFile(abs, 'utf-8');
+          const lines = content.split('\n');
+          const totalLines = lines.length;
           const defaultCap = (!startLineArg && !endLineArg && totalLines > 160) ? 160 : totalLines;
           const endLine = endLineArg ? Math.min(totalLines, endLineArg) : Math.min(totalLines, defaultCap);
           const sliced = lines.slice(startLine - 1, endLine).map((line, idx) => `${String(startLine + idx)}: ${line}`).join('\n');
@@ -7580,6 +7759,13 @@ export async function executeServerTool(
         if (modelPathWriteDenied(relative, execCtx)) return { error: "Access denied — this project belongs to another browser." };
         const replaceConfigRefusal = configEditRefusalForTypeErrors(relative, execCtx?.sessionId, strField(toolArgs, 'Justification') ?? strField(toolArgs, 'justification'));
         if (replaceConfigRefusal) return { error: replaceConfigRefusal };
+        // S16 (R11 F1): replace reads + rewrites the whole file (several
+        // full copies) — refuse over-cap files before reading, untouched.
+        // A failed stat falls through so the read error shape is unchanged.
+        const replaceStat = await fs.stat(abs).catch(() => null);
+        if (replaceStat?.isFile() && replaceStat.size > FILE_TOOL_EDIT_MAX_BYTES) {
+          return { error: `File too large to edit with replace_file_content: /${relative} is ${String(replaceStat.size)} bytes (cap ${String(FILE_TOOL_EDIT_MAX_BYTES)}). View it in ranges with view_file StartLine/EndLine, or split it into smaller files first.` };
+        }
 
         let content = await fs.readFile(abs, 'utf-8');
         // H44 (round-2): StartLine/EndLine were declared in the schema but
@@ -7699,6 +7885,11 @@ export async function executeServerTool(
         if (modelPathWriteDenied(relative, execCtx)) return { error: "Access denied — this project belongs to another browser." };
         const multiConfigRefusal = configEditRefusalForTypeErrors(relative, execCtx?.sessionId, strField(toolArgs, 'Justification') ?? strField(toolArgs, 'justification'));
         if (multiConfigRefusal) return { error: multiConfigRefusal };
+        // S16 (R11 F1): same whole-file edit cap as replace_file_content.
+        const multiStat = await fs.stat(abs).catch(() => null);
+        if (multiStat?.isFile() && multiStat.size > FILE_TOOL_EDIT_MAX_BYTES) {
+          return { error: `File too large to edit with multi_replace_file_content: /${relative} is ${String(multiStat.size)} bytes (cap ${String(FILE_TOOL_EDIT_MAX_BYTES)}). View it in ranges with view_file StartLine/EndLine, or split it into smaller files first.` };
+        }
 
         let content = await fs.readFile(abs, 'utf-8');
         for (let i = 0; i < chunks.length; i++) {
@@ -7965,26 +8156,33 @@ export async function executeServerTool(
         if (isSecretRelativePath(searchTarget)) return { error: 'Access denied — secret files cannot be searched.' };
         // R2 S01 H-1: never grep another pairing's project.
         if (!isModelPathReadableByOwner(searchTarget, modelToolOwnerKey(execCtx))) return { error: 'Access denied — this project belongs to another browser.' };
-        try {
-          const { stdout } = await execFilePromise(
-            'grep',
-            ['-rnE', pattern, '--exclude-dir=node_modules', '--exclude-dir=.git', '--exclude-dir=dist', '--', searchTarget],
-            { cwd: process.cwd(), maxBuffer: 10 * 1024 * 1024, timeout: 30_000 }
-          );
-          const grepOwner = modelToolOwnerKey(execCtx);
-          const matches = stdout.trim().split('\n').filter(Boolean)
-            .map((m) => m.replace(/^\.\//, ''))
+        // S16 (R11 F2): stream grep and kill it after 30 KEPT matches —
+        // the secret/ownership filter runs per line before counting, so
+        // the first-30-kept result is identical to filter-then-slice,
+        // without buffering up to 10 MB of stdout. -I skips binary files.
+        const grepOwner = modelToolOwnerKey(execCtx);
+        const grepRun = await collectSpawnLines(
+          'grep',
+          ['-rnEI', pattern, '--exclude-dir=node_modules', '--exclude-dir=.git', '--exclude-dir=dist', '--exclude-dir=.next', '--', searchTarget],
+          { cwd: process.cwd(), timeout: 30_000 },
+          30,
+          (raw) => {
+            const m = raw.replace(/^\.\//, '');
             // Drop any match that landed in a secret file (e.g. a grep
             // across '.' that hit .secrets.json) — never show key material.
             // R2 S01 H-1: also drop matches under a foreign session project.
-            .filter((m) => !isSecretRelativePath(m.split(':')[0]) && isModelPathReadableByOwner(m.split(':')[0], grepOwner))
-            .slice(0, 30)
-            .map((m) => (m.length > 160 ? m.slice(0, 160) + '…' : m));
-          return { pattern, count: matches.length, matches };
-        } catch (err: unknown) {
-          if (isRecord(err) && err.code === 1) return { pattern, count: 0, matches: [] };
-          return { error: errorText(err), matches: [] };
+            if (isSecretRelativePath(m.split(':')[0]) || !isModelPathReadableByOwner(m.split(':')[0], grepOwner)) return null;
+            return m.length > 160 ? m.slice(0, 160) + '…' : m;
+          },
+        );
+        if (grepRun.spawnError) return { error: grepRun.spawnError, matches: [] };
+        if (grepRun.timedOut) return { error: 'grep_search timed out after 30s', matches: [] };
+        // grep exit 1 = no matches; 2+ = a real error (bad pattern etc.).
+        // A kill after 30 kept matches leaves code null with a full page.
+        if (grepRun.code !== 0 && grepRun.code !== 1 && grepRun.lines.length < 30) {
+          return { error: grepRun.stderr.trim() || `grep exited with code ${String(grepRun.code)}`, matches: [] };
         }
+        return { pattern, count: grepRun.lines.length, matches: grepRun.lines };
       }
 
       case 'find_by_name': {
@@ -8000,22 +8198,36 @@ export async function executeServerTool(
         if (isSecretRelativePath(dir)) return { error: 'Access denied — secret paths cannot be searched.' };
         // R2 S01 H-1: never search another pairing's project.
         if (!isModelPathReadableByOwner(dir, modelToolOwnerKey(execCtx))) return { error: 'Access denied — this project belongs to another browser.' };
-        try {
-          // argv-array execFile (bug 4): the old shell string executed
-          // $(...) / backticks in the pattern.
-          const { stdout } = await execFilePromise(
-            'find',
-            [dir, '-name', pattern, '-not', '-path', '*/node_modules/*', '-not', '-path', '*/.git/*', '-not', '-path', '*/dist/*'],
-            { cwd: process.cwd(), maxBuffer: 10 * 1024 * 1024, timeout: 30_000 }
-          );
-          const findOwner = modelToolOwnerKey(execCtx);
-          const files = stdout.trim().split('\n').filter(Boolean).map(f => f.replace(/^\.\//, ''))
-            .filter((f) => !isSecretRelativePath(f) && isModelPathReadableByOwner(f, findOwner))
-            .slice(0, 100);
-          return { pattern, count: files.length, files };
-        } catch (err: unknown) {
-          return { error: errorText(err), files: [] };
+        // S16 (R11 F2): stream find and kill it after 100 KEPT results
+        // (secret/ownership filter first, as before). -prune stops the
+        // descent into node_modules/.git/dist dirs instead of walking
+        // them and filtering paths afterwards; the comma form still
+        // prints an excluded dir itself when the pattern matches it, and
+        // -type d keeps a plain file named e.g. "dist" findable — both
+        // as the old -not -path filters behaved. argv array (bug 4): no
+        // shell, so $(...) / backticks in the pattern never execute.
+        const findOwner = modelToolOwnerKey(execCtx);
+        // ! -path <root> (glob-escaped): an explicit SearchDirectory
+        // that is itself named dist/node_modules is still searched, as
+        // the old -not -path filters allowed.
+        const rootPathPattern = dir.replace(/[\\*?[\]]/g, '\\$&');
+        const findRun = await collectSpawnLines(
+          'find',
+          [dir, '(', '-type', 'd', '!', '-path', rootPathPattern, '(', '-name', 'node_modules', '-o', '-name', '.git', '-o', '-name', 'dist', ')', '(', '-name', pattern, '-print', ',', '-prune', ')', ')', '-o', '-name', pattern, '-print'],
+          { cwd: process.cwd(), timeout: 30_000 },
+          100,
+          (raw) => {
+            const f = raw.replace(/^\.\//, '');
+            if (isSecretRelativePath(f) || !isModelPathReadableByOwner(f, findOwner)) return null;
+            return f;
+          },
+        );
+        if (findRun.spawnError) return { error: findRun.spawnError, files: [] };
+        if (findRun.timedOut) return { error: 'find_by_name timed out after 30s', files: [] };
+        if (findRun.code !== 0 && findRun.lines.length < 100) {
+          return { error: findRun.stderr.trim() || `find exited with code ${String(findRun.code)}`, files: [] };
         }
+        return { pattern, count: findRun.lines.length, files: findRun.lines };
       }
 
       // Precise-edit tools (coding-power upgrade, report Part 1 #3 + #6).
@@ -9280,29 +9492,46 @@ export async function executeServerTool(
           ? toolArgs.FilePaths.filter((p): p is string => typeof p === 'string').slice(0, 10)
           : [];
         if (paths.length === 0) return { error: 'FilePaths array is required' };
-        const files = await Promise.all(
-          paths.map(async (p) => {
-            // R3 N2: same session re-root as view_file above — a bare
-            // path reads the session file, not the repo-root file.
-            const { abs, relative, isSecret } = resolveSafePath(p, false, execCtx?.sessionId);
-            if (!isPathInside(process.cwd(), abs)) return { path: p, error: 'Access denied' };
-            if (isSecret) return { path: `/${relative}`, error: 'Access denied — secret files cannot be read.' };
-            // R2 S01 H-1: ownership — same rule as view_file.
-            if (!isModelPathReadableByOwner(relative, modelToolOwnerKey(execCtx))) return { path: `/${relative}`, error: 'Access denied — this project belongs to another browser.' };
-            try {
-              const content = await fs.readFile(abs, 'utf-8');
-              const lines = content.split('\n');
-              const perFileCap = Math.max(400, Math.floor(2200 / Math.max(1, paths.length)));
-              return {
-                path: `/${relative}`,
-                totalLines: lines.length,
-                content: content.length > perFileCap ? `${content.slice(0, perFileCap)}\n…[truncated, pass StartLine/EndLine to view_file]` : content,
-              };
-            } catch (err: unknown) {
-              return { path: `/${relative}`, error: err instanceof Error ? err.message : String(err) };
+        // S16 (R11 F1): sequential reads under per-file + total byte caps
+        // — the old Promise.all read up to 10 files whole in parallel,
+        // then sliced the output to ~2200 chars. Over-cap files get an
+        // error entry redirecting to ranged view_file; normal files keep
+        // the exact same result shape and truncation.
+        const files: Array<Record<string, unknown>> = [];
+        let totalBytesRead = 0;
+        for (const p of paths) {
+          // R3 N2: same session re-root as view_file above — a bare
+          // path reads the session file, not the repo-root file.
+          const { abs, relative, isSecret } = resolveSafePath(p, false, execCtx?.sessionId);
+          if (!isPathInside(process.cwd(), abs)) { files.push({ path: p, error: 'Access denied' }); continue; }
+          if (isSecret) { files.push({ path: `/${relative}`, error: 'Access denied — secret files cannot be read.' }); continue; }
+          // R2 S01 H-1: ownership — same rule as view_file.
+          if (!isModelPathReadableByOwner(relative, modelToolOwnerKey(execCtx))) { files.push({ path: `/${relative}`, error: 'Access denied — this project belongs to another browser.' }); continue; }
+          try {
+            // A failed stat falls through to the read so a missing
+            // file keeps its original error text.
+            const st = await fs.stat(abs).catch(() => null);
+            if (st?.isFile() && st.size > FILE_TOOL_MULTI_PER_FILE_MAX_BYTES) {
+              files.push({ path: `/${relative}`, error: `File too large for read_multiple_files: ${String(st.size)} bytes (per-file cap ${String(FILE_TOOL_MULTI_PER_FILE_MAX_BYTES)}). Use view_file with StartLine/EndLine to read it in ranges.` });
+              continue;
             }
-          })
-        );
+            if (st?.isFile() && totalBytesRead + st.size > FILE_TOOL_MULTI_TOTAL_MAX_BYTES) {
+              files.push({ path: `/${relative}`, error: `read_multiple_files total size cap reached (${String(FILE_TOOL_MULTI_TOTAL_MAX_BYTES)} bytes per call). Read this file in a separate call, or use view_file with StartLine/EndLine.` });
+              continue;
+            }
+            const content = await fs.readFile(abs, 'utf-8');
+            if (st?.isFile()) totalBytesRead += st.size;
+            const lines = content.split('\n');
+            const perFileCap = Math.max(400, Math.floor(2200 / Math.max(1, paths.length)));
+            files.push({
+              path: `/${relative}`,
+              totalLines: lines.length,
+              content: content.length > perFileCap ? `${content.slice(0, perFileCap)}\n…[truncated, pass StartLine/EndLine to view_file]` : content,
+            });
+          } catch (err: unknown) {
+            files.push({ path: `/${relative}`, error: err instanceof Error ? err.message : String(err) });
+          }
+        }
         return { count: files.length, files };
       }
 
