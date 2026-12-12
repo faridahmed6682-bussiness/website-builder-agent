@@ -48,6 +48,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'path';
 import { isOwnerPairing } from './pairingRegistry.ts';
 import { isPoolStoreAvailable, isKeyPoolReadFailed, readPoolKeysForCall } from './userKeyPools.ts';
+import { readCappedBodyTextOrThrow } from './cappedBody.ts';
 
 export type TaskKind = 'coding' | 'planning' | 'chat';
 export type ModelTier = 1 | 2 | 3;
@@ -460,6 +461,28 @@ interface ModelUsage {
 }
 
 const catalog = new Map<string, DiscoveredModel>();
+/** RAM S10 (R05 U9 / R13 §3): catalog admission caps. Provider-
+ * controlled ids had no count or length bound, providers[] was
+ * append-only, the persisted load accepted any file, and catalog
+ * fetches parsed unbounded res.json() bodies. Realistic catalog is
+ * 50-90 entries, so these caps only bite a buggy/hostile upstream
+ * or a hand-grown persisted file. Existing entries always update;
+ * only NEW admissions are refused past the cap. */
+export const CATALOG_MAX_ENTRIES = 2000;
+export const CATALOG_MAX_ID_LENGTH = 200;
+export const CATALOG_MAX_PROVIDERS = 8;
+export const CATALOG_FETCH_MAX_BYTES = 4 * 1024 * 1024;
+
+function catalogAdmissionRefused(id: string): boolean {
+  return !id || id.length > CATALOG_MAX_ID_LENGTH
+    || (!catalog.has(id) && catalog.size >= CATALOG_MAX_ENTRIES);
+}
+
+function pushCatalogProvider(entry: DiscoveredModel, provider: string): void {
+  if (!entry.providers.includes(provider) && entry.providers.length < CATALOG_MAX_PROVIDERS) {
+    entry.providers.push(provider);
+  }
+}
 let catalogFetchedAt: number | null = null;
 let catalogSources: string[] = [];
 const usage = new Map<string, ModelUsage>();
@@ -529,7 +552,9 @@ export function setCatalogIdsForTests(ids: string[] | null): void {
     if (entry.source === 'test') catalog.delete(id);
   }
   if (ids) {
-    for (const id of ids) catalog.set(id, { id, providers: ['test'], source: 'test' });
+    for (const id of ids) {
+      if (!catalogAdmissionRefused(id)) catalog.set(id, { id, providers: ['test'], source: 'test' });
+    }
   }
 }
 
@@ -845,7 +870,7 @@ async function fetchFreeLLMAPI(): Promise<string[]> {
     signal: AbortSignal.timeout(20000),
   });
   if (!res.ok) throw new Error(`FreeLLMAPI /v1/models HTTP ${String(res.status)}`);
-  const body: unknown = await res.json();
+  const body: unknown = JSON.parse(await readCappedBodyTextOrThrow(res, CATALOG_FETCH_MAX_BYTES, 'FreeLLMAPI catalog response'));
   const data = isRecord(body) && Array.isArray(body.data) ? body.data : [];
   return data
     .map((m) => (isRecord(m) && typeof m.id === 'string' ? m.id : ''))
@@ -858,7 +883,7 @@ async function fetchOpenRouter(): Promise<Array<{ id: string; contextLength?: nu
     signal: AbortSignal.timeout(20000),
   });
   if (!res.ok) throw new Error(`OpenRouter /v1/models HTTP ${String(res.status)}`);
-  const body: unknown = await res.json();
+  const body: unknown = JSON.parse(await readCappedBodyTextOrThrow(res, CATALOG_FETCH_MAX_BYTES, 'OpenRouter catalog response'));
   const all = isRecord(body) && Array.isArray(body.data) ? body.data : [];
   return all.flatMap((m): Array<{ id: string; contextLength?: number }> => {
     if (!isRecord(m) || typeof m.id !== 'string' || !m.id.endsWith(':free')) return [];
@@ -884,7 +909,7 @@ export async function fetchGeminiModels(apiKey: string): Promise<string[]> {
       signal: AbortSignal.timeout(20000),
     });
     if (!res.ok) throw new Error(`Gemini /v1beta/models HTTP ${String(res.status)}`);
-    const body: unknown = await res.json();
+    const body: unknown = JSON.parse(await readCappedBodyTextOrThrow(res, CATALOG_FETCH_MAX_BYTES, 'Gemini catalog response'));
     const models = isRecord(body) && Array.isArray(body.models) ? body.models : [];
     // STEP 16 (a): NO cap on the live list. The old `.slice(0, 25)` silently
     // dropped any free model past position 25. Paid/retired models are
@@ -1191,10 +1216,11 @@ export async function seedConfiguredProviderModels(skipGemini = false): Promise<
     if (!configured) continue;
     const existing = catalog.get(m.id);
     if (!existing) {
-      catalog.set(m.id, { id: m.id, providers: [...m.providers], source: 'configured' });
+      if (catalogAdmissionRefused(m.id)) continue;
+      catalog.set(m.id, { id: m.id, providers: [...m.providers].slice(0, CATALOG_MAX_PROVIDERS), source: 'configured' });
       added++;
     } else {
-      for (const p of m.providers) if (!existing.providers.includes(p)) existing.providers.push(p);
+      for (const p of m.providers) pushCatalogProvider(existing, p);
     }
   }
   return added;
@@ -1259,9 +1285,10 @@ export async function refreshCatalog(ownerKey?: string, googleSub?: string | nul
         // ingestion like a paid/retired one — it must not re-enter the
         // catalog from a stale live list past its free window.
         if (isModelExcluded(id) || isExpiredFreeModel(id)) { excluded++; continue; }
+        if (catalogAdmissionRefused(id)) { excluded++; continue; }
         keptGemini.add(id);
         const prev = catalog.get(id) || { id, providers: [], source: 'gemini-live' };
-        if (!prev.providers.includes('gemini')) prev.providers.push('gemini');
+        pushCatalogProvider(prev, 'gemini');
         prev.source = 'gemini-live';
         catalog.set(id, prev);
       }
@@ -1304,9 +1331,10 @@ export async function refreshCatalog(ownerKey?: string, googleSub?: string | nul
       // Paid-only / retired models never enter the catalog (no billing).
       // R2P1 L1: expired time-limited free ids are dropped the same way.
       if (isModelExcluded(id) || isExpiredFreeModel(id)) { excluded++; continue; }
+      if (catalogAdmissionRefused(id)) { excluded++; continue; }
       keptFreellmapi.add(id);
       const prev = catalog.get(id) || { id, providers: [], source: 'freellmapi' };
-      if (!prev.providers.includes('freellmapi')) prev.providers.push('freellmapi');
+      pushCatalogProvider(prev, 'freellmapi');
       prev.source = 'freellmapi';
       catalog.set(id, prev);
     }
@@ -1334,9 +1362,10 @@ export async function refreshCatalog(ownerKey?: string, googleSub?: string | nul
       // R2P1 L1: expired time-limited free ids are dropped at ingestion
       // like paid/retired ones.
       if (isModelExcluded(m.id) || isExpiredFreeModel(m.id)) { excluded++; continue; }
+      if (catalogAdmissionRefused(m.id)) { excluded++; continue; }
       keptOpenRouter.add(m.id);
       const prev = catalog.get(m.id) || { id: m.id, providers: [], source: 'openrouter', contextLength: m.contextLength };
-      if (!prev.providers.includes('openrouter')) prev.providers.push('openrouter');
+      pushCatalogProvider(prev, 'openrouter');
       // S04 L3: refresh contextLength on the existing entry too — the
       // creation literal above only sets it for new entries, so a model
       // whose context window changed on OpenRouter kept the stale value
@@ -1396,6 +1425,9 @@ export async function refreshCatalog(ownerKey?: string, googleSub?: string | nul
 
 async function loadPersistedCatalog(): Promise<void> {
   try {
+    // RAM S10: a hand-grown/corrupt catalog file must not load whole.
+    const stat = await fs.stat(CATALOG_FILE);
+    if (stat.size > CATALOG_FETCH_MAX_BYTES) return;
     const raw = await fs.readFile(CATALOG_FILE, 'utf-8');
     const parsed: unknown = JSON.parse(raw);
     if (!isRecord(parsed)) return;
@@ -1406,13 +1438,16 @@ async function loadPersistedCatalog(): Promise<void> {
       if (
         isRecord(m) &&
         typeof m.id === 'string' &&
+        !catalogAdmissionRefused(m.id) &&
         !isModelExcluded(m.id) &&
         !isExpiredFreeModel(m.id) &&
         m.source !== 'configured' &&
         Array.isArray(m.providers) &&
-        typeof m.source === 'string'
+        typeof m.source === 'string' && m.source.length <= 64
       ) {
-        const providers = m.providers.filter((p): p is string => typeof p === 'string');
+        const providers = m.providers
+          .filter((p): p is string => typeof p === 'string' && p.length <= 64)
+          .slice(0, CATALOG_MAX_PROVIDERS);
         catalog.set(m.id, {
           id: m.id,
           providers,
@@ -1423,7 +1458,7 @@ async function loadPersistedCatalog(): Promise<void> {
     }
     catalogFetchedAt = typeof parsed.fetchedAt === 'number' ? parsed.fetchedAt : null;
     catalogSources = Array.isArray(parsed.sources)
-      ? parsed.sources.filter((s): s is string => typeof s === 'string')
+      ? parsed.sources.filter((s): s is string => typeof s === 'string' && s.length <= 64).slice(0, 16)
       : [];
   } catch { /* no persisted catalog yet */ }
 }

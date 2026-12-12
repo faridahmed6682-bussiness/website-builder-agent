@@ -1,6 +1,6 @@
 import { GoogleGenAI, Type, ThinkingLevel, FunctionResponse, type FunctionDeclaration, type FunctionCall, type GenerateContentConfig, type Content, type Part } from "@google/genai";
 import { fetchAllowlisted } from './ssrfFetch.ts';
-import { readCappedBodyText } from './cappedBody.ts';
+import { readCappedBodyText, readCappedBodyTextOrThrow } from './cappedBody.ts';
 import fs from "fs/promises";
 import path from "path";
 import crypto from "crypto";
@@ -121,7 +121,7 @@ import {
   getChainForTask, nextAfterFailure, noteModelAttempt, recordModelSuccess, recordModelFailure,
   parseRetryAfter, degradationBetween, handoffNote, isModelLive, isModelExcluded, isNonGenerativeModel, isExpiredFreeModel, isExplicitModelAdmissible,
   classifyRateLimit, limitLabel, nextMidnightPacificMs, firstOpenRouterFreeModel, listCatalogIds,
-  getPreferredModelForTask, providerOf,
+  getPreferredModelForTask, providerOf, CATALOG_FETCH_MAX_BYTES, CATALOG_MAX_ID_LENGTH,
   type TaskKind, type RateLimitKind,
 } from "./modelChain.ts";
 import { getGoogleIdentity, verifyFirebaseIdToken, revalidateCheckpointUid } from './googleSignIn.ts';
@@ -268,6 +268,11 @@ interface KeyRuntimeStats {
 }
 
 const keyStatsMap = new Map<string, KeyRuntimeStats>();
+
+/** RAM S10 (R13 §4): cap the in-memory lastError at 120 chars,
+ * matching the persisted key-state twin (keyState.ts) — the raw
+ * provider error text used to be retained whole per key. */
+export const KEY_STATS_LAST_ERROR_MAX_CHARS = 120;
 
 /** Test-only: how many entries the in-memory key-stats map holds
  * (R4 F-10: entries for deleted keys must be pruned on rehydrate). */
@@ -944,6 +949,13 @@ export interface SystemLogEntry {
 
 const systemLogs: SystemLogEntry[] = [];
 const MAX_LOGS = 200;
+/** RAM S10 (R05 U12 / R13 §1): the 200-entry cap had no byte cap —
+ * message/details were stored verbatim (scrubbed only), so 200
+ * provider error bodies could retain unbounded text. Truncate at
+ * store time, after scrubbing (a key straddling the cut is already
+ * gone). */
+export const SYSTEM_LOG_MESSAGE_MAX_CHARS = 2048;
+export const SYSTEM_LOG_DETAILS_MAX_CHARS = 4096;
 
 // R2 N5: key-shaped values must never be stored in a system log.
 // Provider error text is logged verbatim at several call sites
@@ -972,8 +984,8 @@ export function addSystemLog(log: Omit<SystemLogEntry, 'id' | 'timestamp'>) {
     ...log,
     // R2 N5: scrub before storing — the log outlives the turn and is
     // owner-readable, so raw provider error text must never persist.
-    message: scrubKeyMaterial(log.message),
-    ...(log.details !== undefined ? { details: scrubKeyMaterial(log.details) } : {}),
+    message: scrubKeyMaterial(log.message).slice(0, SYSTEM_LOG_MESSAGE_MAX_CHARS),
+    ...(log.details !== undefined ? { details: scrubKeyMaterial(log.details).slice(0, SYSTEM_LOG_DETAILS_MAX_CHARS) } : {}),
   };
   systemLogs.unshift(entry);
   if (systemLogs.length > MAX_LOGS) {
@@ -1186,7 +1198,9 @@ export async function fetchLiveProviderModels(
         signal: AbortSignal.timeout(8000),
       });
       if (res.ok) {
-        const json: unknown = await res.json();
+        // RAM S10 (R13 §3): capped body — the full provider list used
+        // to be parsed whole before filtering/slicing.
+        const json: unknown = JSON.parse(await readCappedBodyTextOrThrow(res, CATALOG_FETCH_MAX_BYTES, 'OpenRouter catalog response'));
         const rawModels: unknown[] = isRecord(json) && Array.isArray(json.data) ? json.data : [];
         const freeModels = rawModels
           .filter((m): m is Record<string, unknown> => {
@@ -1196,6 +1210,7 @@ export async function fetchLiveProviderModels(
             // paid/retired/non-generative ids (incl. *-tts) never reach
             // the picker even when the provider still lists them.
             // R2P1 L1: expired time-limited free ids are dropped too.
+            if (!id || id.length > CATALOG_MAX_ID_LENGTH) return false;
             if (isModelExcluded(id) || isNonGenerativeModel(id) || isExpiredFreeModel(id)) return false;
             const pricing = isRecord(m.pricing) ? m.pricing : undefined;
             return id.endsWith(':free') || id === 'openrouter/free' || (pricing?.prompt === '0' && pricing.completion === '0');
@@ -1222,7 +1237,7 @@ export async function fetchLiveProviderModels(
         signal: AbortSignal.timeout(8000),
       });
       if (res.ok) {
-        const json: unknown = await res.json();
+        const json: unknown = JSON.parse(await readCappedBodyTextOrThrow(res, CATALOG_FETCH_MAX_BYTES, 'Gemini catalog response'));
         const rawModels: unknown[] = isRecord(json) && Array.isArray(json.models) ? json.models : [];
         const live = rawModels
           .filter((m): m is Record<string, unknown> => {
@@ -1235,6 +1250,7 @@ export async function fetchLiveProviderModels(
             const displayName = strField(m, 'displayName');
             return { id, label: displayName || id, badge: 'Live · Gemini' };
           })
+          .filter((m) => m.id.length > 0 && m.id.length <= CATALOG_MAX_ID_LENGTH)
           .filter((m) => !m.id.includes('1.0') && !m.id.includes('1.5'))
           // M5 (R1): paid/retired/non-generative ids are dropped by the
           // exclusion gate HERE, before returning — never by the caller.
@@ -1254,11 +1270,11 @@ export async function fetchLiveProviderModels(
         signal: AbortSignal.timeout(8000),
       });
       if (res.ok) {
-        const json: unknown = await res.json();
+        const json: unknown = JSON.parse(await readCappedBodyTextOrThrow(res, CATALOG_FETCH_MAX_BYTES, 'Provider catalog response'));
         const rawData: unknown[] = isRecord(json) && Array.isArray(json.data) ? json.data : [];
         const list = rawData
           .map((m) => (isRecord(m) ? strField(m, 'id') : undefined))
-          .filter((id): id is string => Boolean(id))
+          .filter((id): id is string => Boolean(id) && (id as string).length <= CATALOG_MAX_ID_LENGTH)
           // M5 (R1): same exclusion gate as the other live branches.
           // R2P1 L1: expired time-limited free ids are dropped too.
           .filter((id) => !isModelExcluded(id) && !isNonGenerativeModel(id) && !isExpiredFreeModel(id))
@@ -1842,9 +1858,9 @@ export async function rehydrateKeyStats(keys: KeyConfig[]): Promise<void> {
     stats.usesToday = Math.max(persistedToday, memToday);
     stats.dayBucket = today;
     // A disabled key shows its reason, not a stale error label.
-    stats.lastError = st.status === 'disabled'
+    stats.lastError = (st.status === 'disabled'
       ? (st.disabledReason || 'Key disabled')
-      : st.lastError;
+      : st.lastError)?.slice(0, KEY_STATS_LAST_ERROR_MAX_CHARS) ?? null;
   }
   // Phase 5: push a present project label into the persisted store (only
   // when a label exists — never delete on load), then rebuild the
@@ -2484,9 +2500,9 @@ export async function recordKeyCooldown(keyId: string, durationSec: number = 60,
   // R4 M1: the in-memory copy is surfaced by getKeyPoolStatus, so a
   // provider-echoed key must be scrubbed here too — not only in the
   // persisted store (persistKeyCooldown below).
-  stats.lastError = isInvalidKey
+  stats.lastError = (isInvalidKey
     ? INVALID_KEY_MESSAGE
-    : (errorMsg ? scrubKeyMaterial(errorMsg) : 'Rate limit or failure');
+    : (errorMsg ? scrubKeyMaterial(errorMsg) : 'Rate limit or failure')).slice(0, KEY_STATS_LAST_ERROR_MAX_CHARS);
   if (provider && apiKey) {
     if (isInvalidKey) {
       // Phase 4B: a dead key is not a temporary park. Disable it in
@@ -11511,7 +11527,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
     const memToday = userStats.dayBucket === today ? userStats.usesToday : 0;
     userStats.usesToday = Math.max(persistedToday, memToday);
     userStats.dayBucket = today;
-    userStats.lastError = st.lastError;
+    userStats.lastError = st.lastError?.slice(0, KEY_STATS_LAST_ERROR_MAX_CHARS) ?? null;
     userStats.totalRequests = Math.max(userStats.totalRequests, st.totalRequests);
     userStats.lastUsedAt = Math.max(userStats.lastUsedAt, st.lastUsedAt);
   }

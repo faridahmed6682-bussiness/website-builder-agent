@@ -1701,9 +1701,23 @@ const liveCapChains = new Map<string, Promise<void>>();
 function runSerializedByOwner<T>(owner: string, fn: () => Promise<T>): Promise<T> {
   const prev = liveCapChains.get(owner) ?? Promise.resolve();
   const next = prev.then(fn, fn);
-  liveCapChains.set(owner, next.then(() => undefined, () => undefined));
+  const stored = next.then(() => undefined, () => undefined);
+  liveCapChains.set(owner, stored);
+  // RAM S10 (R05 U4): self-delete on settle like the sibling queue
+  // maps — one settled chain per owner-ever used to be retained for
+  // the process lifetime. The identity check keeps a newer chain
+  // queued behind this one from being deleted by this settle.
+  void stored.then(() => {
+    if (liveCapChains.get(owner) === stored) liveCapChains.delete(owner);
+  });
   return next;
 }
+
+/** Test-only: live-cap chain count + the serializer itself. */
+export function liveCapChainCountForTests(): number {
+  return liveCapChains.size;
+}
+export const runSerializedByOwnerForTests = runSerializedByOwner;
 
 /** POST /api/live/start {url?, width?, height?} — open a live page. */
 async function startLiveSessionInner(
