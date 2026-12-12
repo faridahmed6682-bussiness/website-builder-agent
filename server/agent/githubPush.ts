@@ -6,7 +6,8 @@
 import fs from 'fs/promises';
 import { constants as fsConstants } from 'fs';
 import path from 'path';
-import { Octokit } from 'octokit';
+import type { Octokit } from 'octokit';
+import { loadOctokit } from './lazyDeps.ts';
 import { getGitHubConnection, getGitHubToken, normalizePairingId } from './githubAuth.ts';
 import { isOwnerPairing } from './pairingRegistry.ts';
 import { isArchiveExcludedBasename } from './secretDenyList.ts';
@@ -252,6 +253,7 @@ export async function resolveGitHubToken(provided?: string, pairingId?: string |
 }
 
 export async function getGitHubLogin(token: string): Promise<string> {
+  const Octokit = await loadOctokit();
   const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
   const { data: user } = await apiCall(() => octokit.rest.users.getAuthenticated());
   return user.login;
@@ -359,6 +361,7 @@ export async function pushFilesToGitHub(opts: {
   description?: string;
 }): Promise<PushResult> {
   const token = await resolveGitHubToken(opts.token, opts.pairingId ?? null);
+  const Octokit = await loadOctokit();
   const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
   const owner = opts.owner || (await getGitHubLogin(token));
   const branch = opts.branch || 'main';

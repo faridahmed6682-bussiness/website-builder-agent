@@ -50,7 +50,7 @@ import crypto from 'node:crypto';
 import fs from 'fs/promises';
 import path from 'path';
 import type { Firestore } from 'firebase-admin/firestore';
-import { Octokit } from 'octokit';
+import { loadOctokit } from './lazyDeps.ts';
 import { getCloudUid, getFirestoreDb } from './durableMemory.ts';
 import { isOwnerPairing, isPairingRevoked } from './pairingRegistry.ts';
 import { getWithReadTimeout } from './userKeyPools.ts';
@@ -505,6 +505,7 @@ async function writeStoredGitHubToken(
   source: 'oauth' | 'pat',
   pairing: string | null,
 ): Promise<GitHubConnectionMeta> {
+  const Octokit = await loadOctokit();
   const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
   const userRes = await octokit.rest.users.getAuthenticated();
   const user = userRes.data;
@@ -908,6 +909,7 @@ export async function getGitHubTokenWithError(pairingId?: string | null): Promis
     // (network, 5xx, timeout) the token is still returned and the
     // push fails loudly if it is really unusable.
     try {
+      const Octokit = await loadOctokit();
       const octokit = new Octokit({ auth: envToken, request: { timeout: 30_000 } });
       const userRes = await octokit.rest.users.getAuthenticated();
       if (tokenRepoScope(userRes.headers) === false) {
@@ -980,6 +982,7 @@ export async function getGitHubConnection(pairingId?: string | null): Promise<
     let liveLogin = meta.login;
     let liveAvatar = meta.avatarUrl;
     try {
+      const Octokit = await loadOctokit();
       const octokit = new Octokit({ auth: stored.token, request: { timeout: 30_000 } });
       const userRes = await octokit.rest.users.getAuthenticated();
       if (tokenRepoScope(userRes.headers) === false) {
@@ -1024,6 +1027,7 @@ export async function getGitHubConnection(pairingId?: string | null): Promise<
   const envToken = process.env.GITHUB_TOKEN?.trim(); // S09: whitespace-only env is no token
   if (envToken) {
     try {
+      const Octokit = await loadOctokit();
       const octokit = new Octokit({ auth: envToken, request: { timeout: 30_000 } });
       const userRes = await octokit.rest.users.getAuthenticated();
       const user = userRes.data;

@@ -14,8 +14,8 @@ import fs from 'fs/promises';
 import { readFileSync, constants as fsConstants, type Dirent } from 'fs';
 import path from 'path';
 import crypto from 'crypto';
-import { Octokit } from 'octokit';
-import AdmZip from 'adm-zip';
+import type { Octokit } from 'octokit';
+import { loadAdmZip, loadOctokit } from './lazyDeps.ts';
 import { pushFilesToGitHub, resolveGitHubToken, sanitizeRepoPath } from './githubPush.ts';
 import { mintGitHubAppInstallationToken } from './githubAppToken.ts';
 import { isOwnerPairing } from './pairingRegistry.ts';
@@ -313,6 +313,7 @@ export function parseOwnerRepo(input: string): { owner: string; repo: string } {
 
 async function githubClient(pairingId?: string | null): Promise<Octokit> {
   const token = await resolveGitHubToken(undefined, pairingId ?? null).catch(() => '');
+  const Octokit = await loadOctokit();
   return new Octokit(token ? { auth: token, request: { timeout: 30_000 } } : { request: { timeout: 30_000 } });
 }
 
@@ -1388,6 +1389,7 @@ async function execGithubCreateRepo(args: ToolArgs, pairingId?: string | null): 
   try {
     const token = await githubWriteToken(pairingId);
     if (!token) return { error: GITHUB_NOT_CONNECTED };
+    const Octokit = await loadOctokit();
     const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
     const { data } = await octokit.rest.repos.createForAuthenticatedUser({
       name,
@@ -1464,6 +1466,7 @@ async function execGithubCreateIssue(args: ToolArgs, pairingId?: string | null):
     if (missing) return { error: `${missing} is required.` };
     const token = await githubWriteToken(pairingId);
     if (!token) return { error: GITHUB_NOT_CONNECTED };
+    const Octokit = await loadOctokit();
     const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
     const { data } = await octokit.rest.issues.create({
       owner: toolString(args.owner), repo: toolString(args.repo),
@@ -1483,6 +1486,7 @@ async function execGithubCreatePr(args: ToolArgs, pairingId?: string | null): Pr
     if (missing) return { error: `${missing} is required.` };
     const token = await githubWriteToken(pairingId);
     if (!token) return { error: GITHUB_NOT_CONNECTED };
+    const Octokit = await loadOctokit();
     const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
     const { data } = await octokit.rest.pulls.create({
       owner: toolString(args.owner), repo: toolString(args.repo),
@@ -1529,6 +1533,7 @@ async function execGithubIssuesUnified(args: ToolArgs, pairingId?: string | null
       if (!Number.isInteger(number) || number <= 0) return { error: 'number must be a positive issue number to comment on an issue.' };
       const token = await githubWriteToken(pairingId);
       if (!token) return { error: GITHUB_NOT_CONNECTED };
+      const Octokit = await loadOctokit();
       const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
       const { data } = await octokit.rest.issues.createComment({
         owner: toolString(args.owner), repo: toolString(args.repo),
@@ -1559,6 +1564,7 @@ async function execGithubActions(args: ToolArgs, pairingId?: string | null): Pro
       const ref = toolStringOr(args, 'ref', 'main');
       const token = await githubWriteToken(pairingId);
       if (!token) return { error: GITHUB_NOT_CONNECTED };
+      const Octokit = await loadOctokit();
       const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
       await octokit.rest.actions.createWorkflowDispatch({ owner, repo, workflow_id: workflow, ref });
       return { success: true, message: `Triggered workflow ${workflow} on ${ref}. Check github_actions list_runs in a minute for the result.` };
@@ -1713,6 +1719,7 @@ async function execGithubRelease(args: ToolArgs, pairingId?: string | null): Pro
     try {
     const token = await githubWriteToken(pairingId);
     if (!token) return { error: GITHUB_NOT_CONNECTED };
+    const Octokit = await loadOctokit();
     const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
     const { data: rel } = await octokit.rest.repos.createRelease({
       owner, repo, tag_name: tag,
@@ -2620,6 +2627,7 @@ async function execBuildSite(args: ToolArgs, execCtx?: LiveExecCtx): Promise<Too
     if (b64.length > Math.ceil((8 * 1024 * 1024 * 4) / 3) + 4) {
       return { error: 'build_site refused the downloaded ZIP: over the 8 MB download cap.' };
     }
+    const AdmZip = await loadAdmZip();
     const zip = new AdmZip(Buffer.from(b64, 'base64'));
     // S14-H1 (2026-12-02): the ZIP used to land in projects/<projectName>/
     // — a directory named by the model, never the requesting session — so
