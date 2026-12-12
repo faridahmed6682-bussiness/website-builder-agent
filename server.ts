@@ -125,6 +125,7 @@ import { flushBuildCache } from './server/agent/buildCache.ts';
 import { handleVoiceSpeak, TTS_MODELS } from './server/agent/voiceTts.ts';
 import { createVoiceTurnExecutor } from './server/agent/voiceTaskBridge.ts';
 import { fetchAllowlisted, isSsrfRefusal } from './server/agent/ssrfFetch.ts';
+import { createWorkerApp, registerInternalRoutes, resolveServiceRole } from './server/worker/internalRoutes.ts';
 
 /** Re-exported for tests (and for the model path, which used to define
  * its own copy): the SSRF allowlist lives in ssrfFetch.ts now (R3
@@ -805,7 +806,46 @@ const legacyAdoptionAttemptedPairings = new Set<string>();
 // via this export. A boot failure then throws here with the real error
 // instead of surfacing as a health-check timeout.
 export async function startServer() {
+  // RAM/two-service Wave 2 S05: SERVICE_ROLE=api|worker|all (default
+  // all = today's single service). Worker role boots ONLY the internal
+  // surface (GET /internal/health + secret-gated verify/MCP POSTs,
+  // everything else 404) and skips every API-side init below —
+  // Firebase, key pools, model catalog, MCP boot, frontend dist gate,
+  // voice/screencast WS — so it starts with only SERVICE_ROLE +
+  // WORKER_SHARED_SECRET set and no dist/index.html. The shared secret
+  // is never logged; only whether it is configured.
+  const serviceRole = resolveServiceRole();
+  if (serviceRole === 'worker') {
+    const workerApp = createWorkerApp();
+    const workerServer = http.createServer(workerApp);
+    workerServer.requestTimeout = 0;
+    workerServer.headersTimeout = 65_000;
+    const workerPort = resolvePort();
+    workerServer.on('error', (err) => {
+      console.error('[worker] HTTP server error:', scrubKeyMaterial(errMsg(err)));
+    });
+    let workerShuttingDown = false;
+    const workerShutdown = (signal: string): void => {
+      if (workerShuttingDown) return;
+      workerShuttingDown = true;
+      console.log(`[worker] ${signal} received — stopping...`);
+      const forced = setTimeout(() => process.exit(0), 10_000);
+      forced.unref();
+      workerServer.close(() => process.exit(0));
+    };
+    process.once('SIGTERM', () => workerShutdown('SIGTERM'));
+    process.once('SIGINT', () => workerShutdown('SIGINT'));
+    workerServer.listen(workerPort, '0.0.0.0', () => {
+      console.log(`[worker] role=worker listening on port ${String(workerPort)} (shared secret ${process.env.WORKER_SHARED_SECRET ? 'configured' : 'NOT configured — internal POSTs will refuse'})`);
+    });
+    return;
+  }
+
   const app = express();
+  // S05: in api/all role the internal tree does not exist — 404 before
+  // CORS, body parsers and the SPA catch-all can answer it (the
+  // catch-all would otherwise serve index.html for /internal/health).
+  registerInternalRoutes(app, { role: serviceRole });
   // SEC-L7 follow-up (L2): the pair/search/exec throttles key on
   // req.ip, and behind Render req.ip is the shared proxy address
   // unless Express trusts the proxy — the 10-attempt bucket would be
