@@ -125,7 +125,7 @@ import { flushBuildCache } from './server/agent/buildCache.ts';
 import { handleVoiceSpeak, TTS_MODELS } from './server/agent/voiceTts.ts';
 import { createVoiceTurnExecutor } from './server/agent/voiceTaskBridge.ts';
 import { fetchAllowlisted, isSsrfRefusal } from './server/agent/ssrfFetch.ts';
-import { createWorkerApp, registerInternalRoutes, resolveServiceRole } from './server/worker/internalRoutes.ts';
+import { createWorkerApp, registerInternalRoutes, resolveServiceRole, resolveWorkerSecret } from './server/worker/internalRoutes.ts';
 
 /** Re-exported for tests (and for the model path, which used to define
  * its own copy): the SSRF allowlist lives in ssrfFetch.ts now (R3
@@ -836,7 +836,7 @@ export async function startServer() {
     process.once('SIGTERM', () => workerShutdown('SIGTERM'));
     process.once('SIGINT', () => workerShutdown('SIGINT'));
     workerServer.listen(workerPort, '0.0.0.0', () => {
-      console.log(`[worker] role=worker listening on port ${String(workerPort)} (shared secret ${process.env.WORKER_SHARED_SECRET ? 'configured' : 'NOT configured — internal POSTs will refuse'})`);
+      console.log(`[worker] role=worker listening on port ${String(workerPort)} (shared secret ${resolveWorkerSecret(process.env.WORKER_SHARED_SECRET) ? 'configured' : 'NOT configured (missing or <32 chars) — internal POSTs will refuse'})`);
     });
     return;
   }

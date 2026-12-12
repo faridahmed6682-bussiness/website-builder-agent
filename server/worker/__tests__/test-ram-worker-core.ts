@@ -10,6 +10,11 @@
  * shape, worker-role 404 surface, api/all internal 404s, body caps
  * (verify 32 MB, MCP 2 MB), kind/serverId allowlists, path-traversal
  * refusal, handler hooks (S06/S07) + 501 stub, log scrubbing, no CORS.
+ * P02 M1-M3: secret >=32 fail-closed, spoof-proof rate/failed-auth
+ * brakes, script + MCP env allowlists, tsFiles/spawnArgs passthrough
+ * (absent vs []), success-result scrubbing, duck-typed {status}.
+ * Runner: scripts/run-all-tests.mts scans server/worker/__tests__
+ * (P05) and scrubs worker env vars from the test env.
  */
 import assert from 'node:assert';
 import http from 'node:http';
@@ -20,8 +25,14 @@ import {
   registerMcpHandler,
   registerVerifyHandler,
   resolveServiceRole,
+  resolveWorkerSecret,
   scrubWorkerText,
   timingSafeSecretEqual,
+  validateMcpBody,
+  validateVerifyBody,
+  WORKER_FAILED_AUTH_MAX,
+  WORKER_RATE_MAX,
+  WORKER_SECRET_MIN_LENGTH,
   type McpOperation,
   type McpRequestBody,
   type VerifyRequestBody,
@@ -58,9 +69,12 @@ async function call(
   base: string,
   method: string,
   path: string,
-  opts: { secret?: string; body?: unknown; rawBody?: string; origin?: string } = {},
+  opts: {
+    secret?: string; body?: unknown; rawBody?: string; origin?: string;
+    headers?: Record<string, string>;
+  } = {},
 ): Promise<Reply> {
-  const headers: Record<string, string> = {};
+  const headers: Record<string, string> = { ...(opts.headers ?? {}) };
   if (opts.secret !== undefined) headers['x-worker-secret'] = opts.secret;
   if (opts.origin) headers.origin = opts.origin;
   let body: string | undefined;
@@ -121,6 +135,75 @@ async function main(): Promise<void> {
     const scrubbed = scrubWorkerText(`boom ${DUMMY_SECRET} and Bearer abcdefghij`, DUMMY_SECRET);
     assert(!scrubbed.includes(DUMMY_SECRET));
     assert(!scrubbed.includes('abcdefghij'));
+  });
+  check('M3: scrub covers sbp_/sk_live_/sentry/railway/jwt shapes, keeps ordinary text + bare UUID', () => {
+    const shapes = [
+      'sbp_dummy0123456789abcdef0123456789',
+      'sk_live_dummy0123456789abcdef',
+      'rk_test_dummy0123456789abcdef',
+      'whsec_dummy0123456789abcdef',
+      'sntrys_dummy0123456789abcdef',
+      'https://0123456789abcdef0123456789abcdef@o123.ingest.sentry.io/456',
+      'eyJdummyheader0123.eyJdummypayload0123.dummysignature0123',
+    ];
+    for (const shape of shapes) {
+      assert(!scrubWorkerText(`err ${shape} end`, DUMMY_SECRET).includes(shape), shape);
+    }
+    const railway = scrubWorkerText(
+      'RAILWAY_API_TOKEN=123e4567-e89b-12d3-a456-426614174000 end',
+      DUMMY_SECRET,
+    );
+    assert(!railway.includes('123e4567-e89b-12d3-a456-426614174000'));
+    const plain = 'project 123e4567-e89b-12d3-a456-426614174000 built ok in 42ms';
+    assert.equal(scrubWorkerText(plain, DUMMY_SECRET), plain);
+  });
+  check('M1: resolveWorkerSecret enforces >=32, whitespace-only unconfigured', () => {
+    assert.equal(WORKER_SECRET_MIN_LENGTH, 32);
+    assert.equal(resolveWorkerSecret(undefined), undefined);
+    assert.equal(resolveWorkerSecret(''), undefined);
+    assert.equal(resolveWorkerSecret('   \t '), undefined);
+    assert.equal(resolveWorkerSecret('x'.repeat(31)), undefined);
+    assert.equal(resolveWorkerSecret('x'.repeat(32)), 'x'.repeat(32));
+    assert.equal(resolveWorkerSecret(`  ${'y'.repeat(32)}  `), 'y'.repeat(32));
+    assert.equal(timingSafeSecretEqual('short', 'short'), false);
+  });
+  check('M2: script name allowlist', () => {
+    for (const script of ['build', 'build:prod', 'test-unit_2', 'a'.repeat(64)]) {
+      assert(validateVerifyBody({ kind: 'script', files: [], script }).ok, script);
+    }
+    for (const script of ['build; rm -rf /', '$(id)', '../../evil', 'a b', 'a\nb', '', 'a'.repeat(65), 'build&&x']) {
+      assert(!validateVerifyBody({ kind: 'script', files: [], script }).ok, script);
+    }
+  });
+  check('M2: MCP env key allowlist minus dangerous keys', () => {
+    const base = { serverId: 'supabase', runtimeKey: 'k' };
+    assert(validateMcpBody({ ...base, env: { SUPABASE_ACCESS_TOKEN: DUMMY_CRED } }, 'list').ok);
+    for (const name of [
+      'LD_PRELOAD', 'LD_LIBRARY_PATH', 'DYLD_INSERT_LIBRARIES', 'NODE_OPTIONS',
+      'NODE_PATH', 'PATH', 'HOME', 'PYTHONPATH', 'GIT_SSH_COMMAND',
+      'WORKER_SHARED_SECRET', 'SERVICE_ROLE', 'lowercase_token', '__proto__',
+      'A', '1ABC', 'HAS-DASH',
+    ]) {
+      assert(!validateMcpBody({ ...base, env: { [name]: 'x' } }, 'list').ok, name);
+    }
+  });
+  check('P05: tsFiles/spawnArgs passthrough preserves absent vs []', () => {
+    const noTs = validateVerifyBody({ kind: 'tsc', files: [] });
+    assert(noTs.ok && noTs.body.tsFiles === undefined);
+    const emptyTs = validateVerifyBody({ kind: 'tsc', files: [], tsFiles: [] });
+    assert(emptyTs.ok && Array.isArray(emptyTs.body.tsFiles) && emptyTs.body.tsFiles.length === 0);
+    const someTs = validateVerifyBody({ kind: 'tsc', files: [], tsFiles: ['src/a.ts'] });
+    assert(someTs.ok && someTs.body.tsFiles?.[0] === 'src/a.ts');
+    assert(!validateVerifyBody({ kind: 'tsc', files: [], tsFiles: ['../x.ts'] }).ok);
+    const base = { serverId: 'supabase', runtimeKey: 'k', env: {} };
+    const noArgs = validateMcpBody(base, 'list');
+    assert(noArgs.ok && noArgs.body.spawnArgs === undefined);
+    const emptyArgs = validateMcpBody({ ...base, spawnArgs: [] }, 'list');
+    assert(emptyArgs.ok && Array.isArray(emptyArgs.body.spawnArgs) && emptyArgs.body.spawnArgs.length === 0);
+    const someArgs = validateMcpBody({ ...base, spawnArgs: ['--read-only'] }, 'list');
+    assert(someArgs.ok && someArgs.body.spawnArgs?.[0] === '--read-only');
+    assert(!validateMcpBody({ ...base, spawnArgs: ['x'.repeat(257)] }, 'list').ok);
+    assert(!validateMcpBody({ ...base, spawnArgs: 'x' }, 'list').ok);
   });
 
   // --- worker app --------------------------------------------------------
@@ -261,6 +344,84 @@ async function main(): Promise<void> {
       assert(!JSON.stringify(handlerError.json).includes(DUMMY_SECRET));
     });
 
+    // M3: success results are scrubbed (secret literal + key shapes),
+    // without the 500-char error cap truncating build output.
+    const longPad = 'a'.repeat(2000);
+    registerVerifyHandler(async () => ({
+      exitCode: 0,
+      stdout: `${longPad} ${DUMMY_SECRET} sbp_dummy0123456789abcdef0123456789`,
+      stderr: 'sk_live_dummy0123456789abcdef',
+      stdoutCapped: `printed ${DUMMY_SECRET}`,
+      stderrCapped: 'https://0123456789abcdef0123456789abcdef@o123.ingest.sentry.io/456',
+      durationMs: 5,
+      command: `run --token ${DUMMY_SECRET}`,
+    }));
+    const scrubbedVerify = await call(worker.base, 'POST', '/internal/verify', { secret: DUMMY_SECRET, body: validVerify });
+    check('M3: verify success stdout/stderr scrubbed, long output not truncated', () => {
+      assert.equal(scrubbedVerify.status, 200);
+      const text = JSON.stringify(scrubbedVerify.json);
+      assert(!text.includes(DUMMY_SECRET));
+      assert(!text.includes('sbp_dummy'));
+      assert(!text.includes('sk_live_dummy'));
+      assert(!text.includes('ingest.sentry.io'));
+      assert(String(scrubbedVerify.json?.stdout).length > 2000);
+    });
+
+    registerMcpHandler(async () => ({
+      content: [{ type: 'text', text: `leak ${DUMMY_SECRET} ${DUMMY_CRED} sbp_dummy0123456789abcdef0123456789` }],
+      count: 1,
+    }));
+    const scrubbedMcp = await call(worker.base, 'POST', '/internal/mcp/call', {
+      secret: DUMMY_SECRET,
+      body: { ...validMcpCall, env: { SUPABASE_ACCESS_TOKEN: DUMMY_CRED } },
+    });
+    check('M3: MCP success result deep-scrubbed incl. env cred literal', () => {
+      assert.equal(scrubbedMcp.status, 200);
+      const text = JSON.stringify(scrubbedMcp.json);
+      assert(!text.includes(DUMMY_SECRET));
+      assert(!text.includes(DUMMY_CRED));
+      assert(!text.includes('sbp_dummy'));
+      assert.equal(scrubbedMcp.json?.count, 1);
+    });
+
+    // P05 error mapping: duck-typed {status} honoured, junk -> 500.
+    registerVerifyHandler(async () => {
+      throw Object.assign(new Error(`busy ${DUMMY_SECRET}`), { status: 503 });
+    });
+    const busy = await call(worker.base, 'POST', '/internal/verify', { secret: DUMMY_SECRET, body: validVerify });
+    registerVerifyHandler(async () => {
+      throw Object.assign(new Error('weird'), { status: 200 });
+    });
+    const weird = await call(worker.base, 'POST', '/internal/verify', { secret: DUMMY_SECRET, body: validVerify });
+    registerMcpHandler(async () => {
+      throw Object.assign(new Error(`bad ${DUMMY_CRED}`), { status: 400 });
+    });
+    const mcpBad = await call(worker.base, 'POST', '/internal/mcp/call', {
+      secret: DUMMY_SECRET,
+      body: { ...validMcpCall, env: { SUPABASE_ACCESS_TOKEN: DUMMY_CRED } },
+    });
+    check('handler {status} honoured (503/400), invalid status -> 500, scrubbed', () => {
+      assert.equal(busy.status, 503);
+      assert(!JSON.stringify(busy.json).includes(DUMMY_SECRET));
+      assert.equal(weird.status, 500);
+      assert.equal(mcpBad.status, 400);
+      assert(!JSON.stringify(mcpBad.json).includes(DUMMY_CRED));
+    });
+
+    // M2 over HTTP: dangerous script/env refused before the handler.
+    const evilScript = await call(worker.base, 'POST', '/internal/verify', {
+      secret: DUMMY_SECRET,
+      body: { kind: 'script', files: [], script: 'build; rm -rf /' },
+    });
+    const evilEnv = await call(worker.base, 'POST', '/internal/mcp/list', {
+      secret: DUMMY_SECRET,
+      body: { serverId: 'supabase', runtimeKey: 'k', env: { LD_PRELOAD: '/tmp/x.so' } },
+    });
+    check('M2: evil script / LD_PRELOAD env are 400 over HTTP', () => {
+      assert.equal(evilScript.status, 400);
+      assert.equal(evilEnv.status, 400);
+    });
+
     registerVerifyHandler(null);
     registerMcpHandler(null);
     const backToStub = await call(worker.base, 'POST', '/internal/verify', { secret: DUMMY_SECRET, body: validVerify });
@@ -277,18 +438,101 @@ async function main(): Promise<void> {
     await worker.close();
   }
 
-  // --- worker without a configured secret: fail closed -------------------
-  const unconfiguredLogs: string[] = [];
-  const unconfigured = await serve(createWorkerApp({ secret: '', logger: (l) => unconfiguredLogs.push(l) }));
+  // --- worker without a usable secret: fail closed ----------------------
+  // M1: unset, whitespace-only and <32-char secrets are all
+  // unconfigured — health stays up, POSTs 401 even with the exact
+  // configured value, and the boot error is loud without leaking it.
+  for (const badSecret of ['', '   ', 'short-dummy-secret', 'x'.repeat(31)]) {
+    const badLogs: string[] = [];
+    const bad = await serve(createWorkerApp({ secret: badSecret, logger: (l) => badLogs.push(l) }));
+    try {
+      const health = await call(bad.base, 'GET', '/internal/health');
+      const post = await call(bad.base, 'POST', '/internal/verify', {
+        secret: badSecret.trim() || 'anything',
+        body: validVerify,
+      });
+      check(`secret ${JSON.stringify(badSecret.slice(0, 8))}...: health ok, POST 401, loud boot log`, () => {
+        assert.equal(health.status, 200);
+        assert.equal(post.status, 401);
+        assert(badLogs.some((l) => l.includes('ERROR') && l.includes('32')));
+        if (badSecret.trim()) assert(!badLogs.join('\n').includes(badSecret.trim()));
+      });
+    } finally {
+      await bad.close();
+    }
+  }
+  // Exactly 32 chars works; surrounding whitespace is stripped.
+  for (const [configured, provided] of [
+    ['a'.repeat(32), 'a'.repeat(32)],
+    [`  ${'b'.repeat(32)}  `, 'b'.repeat(32)],
+  ] as const) {
+    const okApp = await serve(createWorkerApp({ secret: configured, logger: () => {} }));
+    try {
+      const post = await call(okApp.base, 'POST', '/internal/verify', { secret: provided, body: validVerify });
+      check('32-char secret (padded or not) is accepted', () => assert.equal(post.status, 501));
+    } finally {
+      await okApp.close();
+    }
+  }
+
+  // --- M1 rate brakes -----------------------------------------------------
+  // Rotating spoofed X-Forwarded-For must not reset the failed-auth
+  // brake, and the brake must not lock out the real secret holder.
+  const flood = await serve(createWorkerApp({ secret: DUMMY_SECRET, logger: () => {} }));
   try {
-    const health = await call(unconfigured.base, 'GET', '/internal/health');
-    const post = await call(unconfigured.base, 'POST', '/internal/verify', { secret: 'anything', body: validVerify });
-    check('no secret configured: health ok, POSTs 401 (fail closed)', () => {
-      assert.equal(health.status, 200);
-      assert.equal(post.status, 401);
+    const attempts = WORKER_FAILED_AUTH_MAX + 30;
+    const replies: Reply[] = [];
+    for (let i = 0; i < attempts; i += 50) {
+      const batch = await Promise.all(
+        Array.from({ length: Math.min(50, attempts - i) }, (_, j) => call(
+          flood.base,
+          'POST',
+          '/internal/verify',
+          {
+            secret: 'wrong-dummy-secret-value-0123456789',
+            body: validVerify,
+            headers: { 'x-forwarded-for': `198.51.100.${String((i + j) % 250)}` },
+          },
+        )),
+      );
+      replies.push(...batch);
+    }
+    const legit = await call(flood.base, 'POST', '/internal/verify', { secret: DUMMY_SECRET, body: validVerify });
+    check('M1: rotating XFF cannot bypass global failed-auth brake; legit secret still passes', () => {
+      assert.equal(replies.filter((r) => r.status === 401).length, WORKER_FAILED_AUTH_MAX);
+      assert.equal(replies.filter((r) => r.status === 429).length, 30);
+      assert.equal(legit.status, 501);
     });
   } finally {
-    await unconfigured.close();
+    await flood.close();
+  }
+  // Authenticated brake: >WORKER_RATE_MAX correct-secret POSTs from
+  // one socket (spoofed XFF ignored) start answering 429.
+  const burst = await serve(createWorkerApp({ secret: DUMMY_SECRET, logger: () => {} }));
+  try {
+    const attempts = WORKER_RATE_MAX + 5;
+    const replies: Reply[] = [];
+    for (let i = 0; i < attempts; i += 50) {
+      const batch = await Promise.all(
+        Array.from({ length: Math.min(50, attempts - i) }, (_, j) => call(
+          burst.base,
+          'POST',
+          '/internal/mcp/list',
+          {
+            secret: DUMMY_SECRET,
+            body: validMcpList,
+            headers: { 'x-forwarded-for': `203.0.113.${String((i + j) % 250)}` },
+          },
+        )),
+      );
+      replies.push(...batch);
+    }
+    check('M1: authenticated brake keys on socket, spoofed XFF ignored', () => {
+      assert.equal(replies.filter((r) => r.status === 501).length, WORKER_RATE_MAX);
+      assert.equal(replies.filter((r) => r.status === 429).length, 5);
+    });
+  } finally {
+    await burst.close();
   }
 
   // --- api/all role: internal tree is 404, app routes unaffected ---------

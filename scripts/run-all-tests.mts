@@ -2,6 +2,8 @@
 //
 // Run: npm test   (or: npx tsx scripts/run-all-tests.mts)
 // Runs every server/agent/__tests__/test-*.ts +
+// server/worker/__tests__/test-*.ts (RAM two-service worker core —
+// P05: it sat outside the scanned dirs, so it never gated) +
 // src/lib/__tests__/test-*.ts (the client-side live-call suite —
 // R2-P2-S29-M1: it sat outside both scanned dirs, so `npm test`
 // silently never gated it) + every scripts/*-proof.mts
@@ -22,6 +24,7 @@ import { fileURLToPath } from 'node:url';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const TESTS_DIR = path.join(REPO_ROOT, 'server', 'agent', '__tests__');
+const WORKER_TESTS_DIR = path.join(REPO_ROOT, 'server', 'worker', '__tests__');
 const CLIENT_TESTS_DIR = path.join(REPO_ROOT, 'src', 'lib', '__tests__');
 const SCRIPTS_DIR = path.join(REPO_ROOT, 'scripts');
 /** Per-file wall-clock budget — a hung test fails instead of stalling CI. */
@@ -37,12 +40,15 @@ function listFiles(dir: string, predicate: (name: string) => boolean): string[] 
 
 const isTestFile = (n: string): boolean => n.startsWith('test-') && n.endsWith('.ts');
 const testFiles = listFiles(TESTS_DIR, isTestFile);
+const workerTestFiles = fs.existsSync(WORKER_TESTS_DIR)
+  ? listFiles(WORKER_TESTS_DIR, isTestFile)
+  : [];
 const clientTestFiles = listFiles(CLIENT_TESTS_DIR, isTestFile);
 const proofFiles = listFiles(SCRIPTS_DIR, (n) => n.endsWith('-proof.mts'));
 // Explicit, not globbed: if this file is renamed/deleted the spawn fails
 // and the suite goes red instead of silently dropping the gate.
 const verifyFiles = [path.join(SCRIPTS_DIR, 'verify-templates-step11.ts')];
-const files = [...testFiles, ...clientTestFiles, ...proofFiles, ...verifyFiles];
+const files = [...testFiles, ...workerTestFiles, ...clientTestFiles, ...proofFiles, ...verifyFiles];
 
 if (files.length === 0) {
   console.error('run-all-tests: no test or proof files found — refusing to report a vacuous pass.');
@@ -66,8 +72,19 @@ const results: FileResult[] = [];
 for (const file of files) {
   const rel = path.relative(REPO_ROOT, file);
   const started = Date.now();
+  // RAM two-service (P05): tests must never see a real worker
+  // config — WORKER_URL+secret would turn local verify/MCP paths
+  // into live RPCs, SERVICE_ROLE=worker would boot the wrong
+  // surface. Ram tests that need a worker set dummy values against
+  // 127.0.0.1 stubs themselves.
+  const testEnv = { ...process.env };
+  delete testEnv.WORKER_URL;
+  delete testEnv.WORKER_SHARED_SECRET;
+  delete testEnv.SERVICE_ROLE;
+  delete testEnv.WORKER_TRUST_PROXY;
   const run = spawnSync(runner, [...runnerArgs, file], {
     cwd: REPO_ROOT,
+    env: testEnv,
     encoding: 'utf-8',
     timeout: PER_FILE_TIMEOUT_MS,
     maxBuffer: 16 * 1024 * 1024,

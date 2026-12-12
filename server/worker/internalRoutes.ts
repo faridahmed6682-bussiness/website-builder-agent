@@ -35,17 +35,27 @@
 //      length-safe: both sides are SHA-256 hashed first, so
 //      crypto.timingSafeEqual always sees equal-length digests and
 //      neither content nor length leaks through an early return.
-//   2. Fail closed: no WORKER_SHARED_SECRET configured => every POST
-//      is 401 (health still answers so the platform health check can
-//      distinguish "up but unconfigured" from "down").
+//   2. Fail closed: no WORKER_SHARED_SECRET configured, a
+//      whitespace-only value, or one shorter than 32 chars => every
+//      POST is 401 and a loud boot error is logged (health still
+//      answers so the platform health check can distinguish "up but
+//      unconfigured" from "down").
 //   3. Auth runs BEFORE body parsing, so an unauthenticated caller
 //      cannot make the worker buffer/parse a 32 MB body.
 //   4. Body caps: verify ≤32 MB JSON, MCP ≤2 MB JSON (413 beyond).
 //   5. No CORS headers on internal routes, ever.
 //   6. Logs carry method/path/status only — never headers, bodies,
-//      env credentials or args. Error text is scrubbed of the shared
-//      secret and of key-shaped material before it is logged or
-//      returned. The secret itself is never logged or returned.
+//      env credentials or args. Error text AND success results
+//      (verify stdout/stderr, MCP result text) are scrubbed of the
+//      shared secret, per-call MCP env values and key-shaped
+//      material before they are logged or returned. The secret
+//      itself is never logged or returned.
+//   8. The rate brake never trusts client-supplied X-Forwarded-For:
+//      it keys on the socket address (or, only when trust-proxy is
+//      explicitly configured for Render, the proxy-appended LAST
+//      XFF entry), the bucket map is size-bounded with eviction,
+//      and a global failed-auth brake throttles secret guessing
+//      without locking out the legitimate secret holder.
 //   7. Unknown SERVICE_ROLE values throw at boot instead of silently
 //      defaulting to 'all' (a typo on the worker must not expose the
 //      full API surface).
@@ -64,7 +74,9 @@ export function resolveServiceRole(env: NodeJS.ProcessEnv = process.env): Servic
   const raw = (env.SERVICE_ROLE ?? '').trim().toLowerCase();
   if (raw === '' || raw === 'all') return 'all';
   if (raw === 'api' || raw === 'worker') return raw;
-  throw new Error(`Invalid SERVICE_ROLE "${raw}" — expected api, worker or all.`);
+  // Fixed message: never echo the value (log forging / an operator
+  // pasting a secret into the wrong var must not land in logs).
+  throw new Error('Invalid SERVICE_ROLE — expected api, worker or all.');
 }
 
 /** Verify job kinds the worker will ever run (design allowlist). */
@@ -91,27 +103,110 @@ export const VERIFY_BODY_LIMIT_BYTES = 32 * 1024 * 1024;
 export const MCP_BODY_LIMIT_BYTES = 2 * 1024 * 1024;
 export const VERIFY_MAX_FILES = 2000;
 
+/** Minimum shared-secret length (P02 M1). A short secret on a public
+ * worker URL is online-guessable; below this the worker treats the
+ * secret as unconfigured and fails closed. */
+export const WORKER_SECRET_MIN_LENGTH = 32;
+
+/** Resolve the effective shared secret: surrounding whitespace is
+ * stripped (Node trims header OWS, so a padded secret could never
+ * match verbatim), and unset / whitespace-only / shorter than
+ * WORKER_SECRET_MIN_LENGTH all resolve to undefined (unconfigured,
+ * fail closed). */
+export function resolveWorkerSecret(raw: string | undefined | null): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  return trimmed.length >= WORKER_SECRET_MIN_LENGTH ? trimmed : undefined;
+}
+
 /** Constant-time, length-safe secret comparison. Hashing both sides
  * first means timingSafeEqual always compares 32-byte digests: no
- * length leak, no early-exit content leak. An empty/unset expected
- * secret never matches (fail closed), and neither does an empty
- * provided value. */
+ * length leak, no early-exit content leak. An unset, whitespace-only
+ * or too-short expected secret never matches (fail closed), and
+ * neither does an empty provided value. */
 export function timingSafeSecretEqual(provided: unknown, expected: string | undefined | null): boolean {
   if (typeof provided !== 'string' || provided.length === 0) return false;
-  if (typeof expected !== 'string' || expected.length === 0) return false;
+  const effective = resolveWorkerSecret(expected);
+  if (!effective) return false;
   const providedDigest = crypto.createHash('sha256').update(provided, 'utf8').digest();
-  const expectedDigest = crypto.createHash('sha256').update(expected, 'utf8').digest();
+  const expectedDigest = crypto.createHash('sha256').update(effective, 'utf8').digest();
   return crypto.timingSafeEqual(providedDigest, expectedDigest);
 }
 
-/** Scrub text that is about to be logged or returned: remove every
- * literal occurrence of the shared secret, then any key-shaped
- * material (provider keys an executor error might echo), then cap. */
-export function scrubWorkerText(text: string, secret?: string | null): string {
+function scrubText(
+  text: string,
+  secret: string | undefined | null,
+  extraLiterals: readonly string[],
+  cap: number | null,
+): string {
   let out = text || '';
-  if (secret) out = out.split(secret).join('[secret-redacted]');
+  // Literal removal first (secret, then per-call env credential
+  // values — only values long enough to be credentials, so a flag
+  // value like "true" is not scrubbed out of ordinary output).
+  const literals = [secret ?? '', ...extraLiterals]
+    .filter((v) => typeof v === 'string' && v.length >= 12)
+    .sort((a, b) => b.length - a.length);
+  for (const literal of literals) out = out.split(literal).join('[secret-redacted]');
   out = scrubKeyMaterial(out);
-  return out.length > 500 ? `${out.slice(0, 500)}…` : out;
+  return cap !== null && out.length > cap ? `${out.slice(0, cap)}…` : out;
+}
+
+/** Scrub error/log text: literal secret + per-call env values +
+ * key-shaped material, capped at 500 chars. */
+export function scrubWorkerText(
+  text: string,
+  secret?: string | null,
+  extraLiterals: readonly string[] = [],
+): string {
+  return scrubText(text, secret, extraLiterals, 500);
+}
+
+/** Scrub success-result text (verify stdout/stderr, MCP results —
+ * P02 M3). Same redaction as errors but NO 500-char cap: build
+ * output is legitimately long and the executor already caps it. */
+export function scrubWorkerResultText(
+  text: string,
+  secret?: string | null,
+  extraLiterals: readonly string[] = [],
+): string {
+  return scrubText(text, secret, extraLiterals, null);
+}
+
+/** Deep-scrub every string in a handler result (objects, arrays,
+ * keys) before it is returned. Bounded depth/node count so a
+ * pathological result cannot make scrubbing itself a DoS; anything
+ * beyond the bound is replaced, never returned raw. */
+export function scrubWorkerResult(
+  value: unknown,
+  secret?: string | null,
+  extraLiterals: readonly string[] = [],
+): unknown {
+  let nodes = 0;
+  const walk = (v: unknown, depth: number): unknown => {
+    nodes += 1;
+    if (nodes > 100_000 || depth > 64) return '[truncated]';
+    if (typeof v === 'string') return scrubWorkerResultText(v, secret, extraLiterals);
+    if (Array.isArray(v)) return v.map((item) => walk(item, depth + 1));
+    if (typeof v === 'object' && v !== null) {
+      const out: Record<string, unknown> = {};
+      for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+        out[scrubWorkerResultText(k, secret, extraLiterals)] = walk(val, depth + 1);
+      }
+      return out;
+    }
+    return v;
+  };
+  return walk(value, 0);
+}
+
+/** Status a handler asked for via a thrown duck-typed {status}
+ * error (P05 wiring maps validation->400, busy->503), else 500.
+ * Duck-typed so this module never imports the executors. */
+export function handlerErrorStatus(err: unknown): number {
+  const status = (err as { status?: unknown } | null)?.status;
+  return typeof status === 'number' && Number.isInteger(status) && status >= 400 && status < 600
+    ? status
+    : 500;
 }
 
 // ---------------------------------------------------------------------------
@@ -128,13 +223,21 @@ export interface VerifyRequestBody {
   files: VerifyFileInput[];
   script?: string;
   timeoutMs?: number;
+  /** kind==='tsc' without tsconfig.json: project-relative files to
+   * check (S06). Absent stays absent — never defaulted. */
+  tsFiles?: string[];
 }
 
 export interface VerifyResultBody {
   exitCode: number;
+  stdout?: string;
+  stderr?: string;
   stdoutCapped: string;
   stderrCapped: string;
   durationMs: number;
+  timedOut?: boolean;
+  command?: string;
+  errorCode?: string;
 }
 
 export type VerifyHandler = (body: VerifyRequestBody) => Promise<VerifyResultBody>;
@@ -147,6 +250,11 @@ export interface McpRequestBody {
   /** Per-call spawn-env credentials. Used for spawn env only, never
    * persisted or logged. */
   env: Record<string, string>;
+  /** Per-server spawn flags (supabase --project-ref/--read-only,
+   * sentry --skills inspect). Absent stays absent (S07 fail-safe
+   * forces read-only); explicit [] means the API resolved writes-on.
+   * The worker re-validates per server. */
+  spawnArgs?: string[];
   tool?: string;
   args?: unknown;
 }
@@ -209,10 +317,21 @@ export function validateVerifyBody(value: unknown): Validation<VerifyRequestBody
   }
   const body: VerifyRequestBody = { kind: value.kind as VerifyKind, files };
   if (value.script !== undefined) {
-    if (typeof value.script !== 'string' || value.script.length === 0 || value.script.length > 256) {
+    // Allowlist, not length-only (P02 M2): a package.json script name
+    // is [A-Za-z0-9:_-]; shell metacharacters, paths, whitespace and
+    // newlines can never be a script name, so refuse them here even
+    // though the executor must also never shell-interpolate it.
+    if (typeof value.script !== 'string' || !/^[A-Za-z0-9:_-]{1,64}$/.test(value.script)) {
       return { ok: false, error: 'Invalid script.' };
     }
     body.script = value.script;
+  }
+  if (value.tsFiles !== undefined) {
+    if (!Array.isArray(value.tsFiles) || value.tsFiles.length > VERIFY_MAX_FILES
+      || !value.tsFiles.every((f) => isSafeRelativePath(f))) {
+      return { ok: false, error: 'Invalid tsFiles.' };
+    }
+    body.tsFiles = value.tsFiles as string[];
   }
   if (value.timeoutMs !== undefined) {
     if (typeof value.timeoutMs !== 'number' || !Number.isFinite(value.timeoutMs)
@@ -222,6 +341,28 @@ export function validateVerifyBody(value: unknown): Validation<VerifyRequestBody
     body.timeoutMs = value.timeoutMs;
   }
   return { ok: true, body };
+}
+
+/** MCP env keys that must never reach a spawn env (P02 M2): loader /
+ * runtime injection (LD_*, DYLD_*, NODE_*), search-path hijacks
+ * (PATH, PYTHONPATH, ...), shell startup hooks, git command hooks,
+ * and this worker's own configuration. Everything else must still
+ * match the uppercase credential-key pattern in validateMcpBody. */
+const DANGEROUS_MCP_ENV_PREFIXES = [
+  'LD_', 'DYLD_', 'NODE_', 'GIT_', 'NPM_', 'COREPACK_', 'ELECTRON_',
+  'PYTHON', 'RUBY', 'PERL', 'JAVA_', 'JDK_', 'OPENSSL_', 'SSL_',
+] as const;
+const DANGEROUS_MCP_ENV_KEYS = new Set([
+  'PATH', 'HOME', 'SHELL', 'USER', 'LOGNAME', 'TMPDIR', 'TEMP', 'TMP',
+  'BASH_ENV', 'ENV', 'SHELLOPTS', 'BASHOPTS', 'IFS', 'PS1', 'PS4',
+  'GCONV_PATH', 'LOCPATH', 'HOSTALIASES', 'NLSPATH', 'TZDIR',
+  'WORKER_SHARED_SECRET', 'SERVICE_ROLE', 'WORKER_URL',
+  'KEY_POOL_ENCRYPTION_KEY', 'FIREBASE_SERVICE_ACCOUNT_JSON',
+]);
+
+export function isDangerousMcpEnvKey(name: string): boolean {
+  return DANGEROUS_MCP_ENV_KEYS.has(name)
+    || DANGEROUS_MCP_ENV_PREFIXES.some((prefix) => name.startsWith(prefix));
 }
 
 export function validateMcpBody(value: unknown, op: McpOperation): Validation<McpRequestBody> {
@@ -238,7 +379,12 @@ export function validateMcpBody(value: unknown, op: McpOperation): Validation<Mc
     const entries = Object.entries(value.env);
     if (entries.length > 64) return { ok: false, error: 'Invalid env.' };
     for (const [name, val] of entries) {
-      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || typeof val !== 'string' || val.length > 16_384) {
+      // Known MCP credential keys are uppercase (SUPABASE_ACCESS_TOKEN,
+      // GITHUB_PERSONAL_ACCESS_TOKEN, ...). Lowercase/mixed keys,
+      // __proto__-style names and dangerous keys are refused outright
+      // rather than dropped, so a misbehaving caller fails loudly.
+      if (!/^[A-Z][A-Z0-9_]{1,63}$/.test(name) || isDangerousMcpEnvKey(name)
+        || typeof val !== 'string' || val.length > 16_384 || val.includes('\0')) {
         return { ok: false, error: 'Invalid env.' };
       }
       env[name] = val;
@@ -249,6 +395,14 @@ export function validateMcpBody(value: unknown, op: McpOperation): Validation<Mc
     runtimeKey: value.runtimeKey,
     env,
   };
+  if (value.spawnArgs !== undefined) {
+    if (!Array.isArray(value.spawnArgs) || value.spawnArgs.length > 16
+      || !value.spawnArgs.every((a) => typeof a === 'string' && a.length <= 256 && !a.includes('\0'))) {
+      return { ok: false, error: 'Invalid spawnArgs.' };
+    }
+    // Preserve absent-vs-[] exactly (see McpRequestBody.spawnArgs).
+    body.spawnArgs = value.spawnArgs as string[];
+  }
   if (op === 'call') {
     if (typeof value.tool !== 'string' || value.tool.length === 0 || value.tool.length > 256) {
       return { ok: false, error: 'Invalid tool.' };
@@ -265,18 +419,58 @@ export function validateMcpBody(value: unknown, op: McpOperation): Validation<Mc
 
 export interface InternalRoutesOptions {
   role?: ServiceRole;
-  /** Defaults to process.env.WORKER_SHARED_SECRET. Never logged. */
+  /** Defaults to process.env.WORKER_SHARED_SECRET. Never logged.
+   * Unset/whitespace-only/<32 chars = unconfigured (fail closed). */
   secret?: string;
+  /** Explicitly trust the proxy-appended LAST X-Forwarded-For entry
+   * as the rate-brake key (Render deployment). Default: env
+   * WORKER_TRUST_PROXY in {1,true,render,yes}, else false — the
+   * brake then keys on the socket address and client-supplied XFF
+   * is ignored entirely. */
+  trustProxy?: boolean;
   /** Injectable for tests; receives already-scrubbed lines. */
   logger?: (line: string) => void;
 }
 
-// Rate sanity (design): generous fixed window per IP on the POST
-// routes — the only legitimate caller is the API service, so this is
-// a runaway/abuse brake, not a quota. Health is exempt (platform
+// Rate sanity (design): generous fixed window on the POST routes —
+// the only legitimate caller is the API service, so this is a
+// runaway/abuse brake, not a quota. Health is exempt (platform
 // health checks + API wake pings).
-const RATE_MAX = 300;
+//
+// P02 M1: the brake must not be spoofable. Client-supplied
+// X-Forwarded-For is ignored unless trust-proxy is explicitly
+// configured, and even then only the LAST entry (appended by the
+// Render proxy, after any client-supplied entries) is used. The
+// authenticated brake keys per socket/trusted-address; failed auth
+// additionally feeds a GLOBAL brake so rotating spoofed addresses
+// cannot reset the guessing budget. The bucket map is hard-bounded
+// with expiry + LRU eviction (no unauthenticated memory DoS).
+export const WORKER_RATE_MAX = 300;
+export const WORKER_FAILED_AUTH_MAX = 100;
+export const WORKER_RATE_MAX_BUCKETS = 1000;
 const RATE_WINDOW_MS = 60_000;
+
+function resolveTrustProxy(opts: InternalRoutesOptions): boolean {
+  if (opts.trustProxy !== undefined) return opts.trustProxy;
+  const raw = (process.env.WORKER_TRUST_PROXY ?? '').trim().toLowerCase();
+  return raw === '1' || raw === 'true' || raw === 'render' || raw === 'yes';
+}
+
+/** Rate-brake key: socket address by default; with explicit
+ * trust-proxy, the proxy-appended last XFF entry if it looks like
+ * an IP, else the socket address. Never req.ip, never the first
+ * (client-controlled) XFF entry. */
+function rateKey(req: Request, trustProxy: boolean): string {
+  const socket = req.socket?.remoteAddress || 'unknown';
+  if (!trustProxy) return `sock:${socket}`;
+  const xff = req.headers['x-forwarded-for'];
+  const raw = Array.isArray(xff) ? xff.join(',') : xff;
+  if (typeof raw === 'string' && raw.length > 0) {
+    const last = raw.split(',').pop()?.trim() ?? '';
+    if (/^[0-9A-Fa-f:.]{2,64}$/.test(last) && /[0-9]/.test(last)) return `xff:${last}`;
+  }
+  return `sock:${socket}`;
+}
 
 /** JSON body parser with a hard byte cap. Hand-rolled instead of
  * express.json for one reason: body-parser destroys the socket when
@@ -353,7 +547,8 @@ function jsonBodyWithCap(limitBytes: number): RequestHandler {
  * Returns the resolved role. */
 export function registerInternalRoutes(app: Express, opts: InternalRoutesOptions = {}): ServiceRole {
   const role = opts.role ?? resolveServiceRole();
-  const secret = opts.secret ?? process.env.WORKER_SHARED_SECRET;
+  const secret = resolveWorkerSecret(opts.secret ?? process.env.WORKER_SHARED_SECRET);
+  const trustProxy = resolveTrustProxy(opts);
   const log = opts.logger ?? ((line: string) => console.log(line));
 
   if (role !== 'worker') {
@@ -365,26 +560,44 @@ export function registerInternalRoutes(app: Express, opts: InternalRoutesOptions
   }
 
   if (!secret) {
-    // Fail closed, loudly: health answers, every POST is 401.
-    log('[worker] WORKER_SHARED_SECRET is not set — internal POST routes will refuse every call.');
+    // Fail closed, loudly: health answers, every POST is 401. The
+    // message does not say which case (unset/whitespace/too short)
+    // and never includes the value or its length.
+    log(`[worker] ERROR: WORKER_SHARED_SECRET is missing or shorter than ${String(WORKER_SECRET_MIN_LENGTH)} characters — internal POST routes will refuse every call (401); health remains up.`);
   }
 
   const rateBuckets = new Map<string, { windowStart: number; count: number }>();
+  // Authenticated-request brake (runs after secretGuard, so an
+  // unauthenticated flood cannot burn the legitimate caller's
+  // budget). Bucket map is hard-bounded: expired entries are pruned
+  // first, then least-recently-used entries are evicted.
   const rateGuard: RequestHandler = (req, res, next) => {
-    const key = req.ip || 'unknown';
+    const key = rateKey(req, trustProxy);
     const now = Date.now();
-    if (rateBuckets.size > 1000) {
-      for (const [k, v] of rateBuckets) {
-        if (now - v.windowStart > RATE_WINDOW_MS) rateBuckets.delete(k);
-      }
-    }
     let bucket = rateBuckets.get(key);
-    if (!bucket || now - bucket.windowStart > RATE_WINDOW_MS) {
+    if (bucket && now - bucket.windowStart > RATE_WINDOW_MS) {
+      rateBuckets.delete(key);
+      bucket = undefined;
+    }
+    if (!bucket) {
+      if (rateBuckets.size >= WORKER_RATE_MAX_BUCKETS) {
+        for (const [k, v] of rateBuckets) {
+          if (now - v.windowStart > RATE_WINDOW_MS) rateBuckets.delete(k);
+        }
+        while (rateBuckets.size >= WORKER_RATE_MAX_BUCKETS) {
+          const oldest = rateBuckets.keys().next().value as string | undefined;
+          if (oldest === undefined) break;
+          rateBuckets.delete(oldest);
+        }
+      }
       bucket = { windowStart: now, count: 0 };
-      rateBuckets.set(key, bucket);
+    } else {
+      // Refresh LRU order (Map preserves insertion order).
+      rateBuckets.delete(key);
     }
     bucket.count += 1;
-    if (bucket.count > RATE_MAX) {
+    rateBuckets.set(key, bucket);
+    if (bucket.count > WORKER_RATE_MAX) {
       log(`[worker] ${req.method} ${req.path} 429`);
       res.status(429).json({ error: 'rate limited' });
       return;
@@ -392,15 +605,31 @@ export function registerInternalRoutes(app: Express, opts: InternalRoutesOptions
     next();
   };
 
+  // Global failed-auth brake: secret guessing is throttled no
+  // matter how the caller rotates spoofed XFF / source addresses.
+  // The correct secret is checked first and always passes, so an
+  // attacker flood cannot lock out the legitimate API service.
+  const failedAuth = { windowStart: 0, count: 0 };
   // Auth BEFORE body parsing: an unauthenticated caller must not be
   // able to make the worker buffer a 32 MB JSON body.
   const secretGuard: RequestHandler = (req, res, next) => {
-    if (!timingSafeSecretEqual(req.headers['x-worker-secret'], secret)) {
-      log(`[worker] ${req.method} ${req.path} 401`);
-      res.status(401).json({ error: 'unauthorized' });
+    if (timingSafeSecretEqual(req.headers['x-worker-secret'], secret)) {
+      next();
       return;
     }
-    next();
+    const now = Date.now();
+    if (now - failedAuth.windowStart > RATE_WINDOW_MS) {
+      failedAuth.windowStart = now;
+      failedAuth.count = 0;
+    }
+    failedAuth.count += 1;
+    if (failedAuth.count > WORKER_FAILED_AUTH_MAX) {
+      log(`[worker] ${req.method} ${req.path} 429 (failed-auth brake)`);
+      res.status(429).json({ error: 'rate limited' });
+      return;
+    }
+    log(`[worker] ${req.method} ${req.path} 401`);
+    res.status(401).json({ error: 'unauthorized' });
   };
 
   const noStore: RequestHandler = (_req, res, next) => {
@@ -415,8 +644,8 @@ export function registerInternalRoutes(app: Express, opts: InternalRoutesOptions
   app.post(
     '/internal/verify',
     noStore,
-    rateGuard,
     secretGuard,
+    rateGuard,
     jsonBodyWithCap(VERIFY_BODY_LIMIT_BYTES),
     (req: Request, res: Response) => {
       void (async () => {
@@ -434,11 +663,15 @@ export function registerInternalRoutes(app: Express, opts: InternalRoutesOptions
         try {
           const result = await verifyHandler(validated.body);
           log(`[worker] POST /internal/verify 200 kind=${validated.body.kind}`);
-          res.status(200).json(result);
+          // P02 M3: success stdout/stderr are scrubbed too — a build
+          // script that prints the shared secret (or a key shape)
+          // must not flow back to API/user-visible diagnostics.
+          res.status(200).json(scrubWorkerResult(result, secret));
         } catch (err) {
+          const status = handlerErrorStatus(err);
           const message = scrubWorkerText(err instanceof Error ? err.message : String(err), secret);
-          log(`[worker] POST /internal/verify 500 ${message}`);
-          if (!res.headersSent) res.status(500).json({ error: message || 'internal error' });
+          log(`[worker] POST /internal/verify ${String(status)} ${message}`);
+          if (!res.headersSent) res.status(status).json({ error: message || 'internal error' });
         }
       })();
     },
@@ -446,8 +679,8 @@ export function registerInternalRoutes(app: Express, opts: InternalRoutesOptions
 
   const mcpRoute = (op: McpOperation): RequestHandler[] => [
     noStore,
-    rateGuard,
     secretGuard,
+    rateGuard,
     jsonBodyWithCap(MCP_BODY_LIMIT_BYTES),
     (req: Request, res: Response) => {
       void (async () => {
@@ -462,16 +695,24 @@ export function registerInternalRoutes(app: Express, opts: InternalRoutesOptions
           res.status(501).json({ error: 'not-wired' });
           return;
         }
+        // Per-call env values are credentials: scrub their literal
+        // values from results and errors, not just key shapes.
+        const envValues = Object.values(validated.body.env);
         try {
           const result = await mcpHandler(op, validated.body);
           // serverId is allowlist-validated; runtimeKey/env/args are
           // never logged.
           log(`[worker] POST /internal/mcp/${op} 200 server=${validated.body.serverId}`);
-          res.status(200).json(result ?? {});
+          res.status(200).json(scrubWorkerResult(result ?? {}, secret, envValues));
         } catch (err) {
-          const message = scrubWorkerText(err instanceof Error ? err.message : String(err), secret);
-          log(`[worker] POST /internal/mcp/${op} 500 ${message}`);
-          if (!res.headersSent) res.status(500).json({ error: message || 'internal error' });
+          const status = handlerErrorStatus(err);
+          const message = scrubWorkerText(
+            err instanceof Error ? err.message : String(err),
+            secret,
+            envValues,
+          );
+          log(`[worker] POST /internal/mcp/${op} ${String(status)} ${message}`);
+          if (!res.headersSent) res.status(status).json({ error: message || 'internal error' });
         }
       })();
     },
@@ -514,9 +755,12 @@ export function registerInternalRoutes(app: Express, opts: InternalRoutesOptions
 export function createWorkerApp(opts: InternalRoutesOptions = {}): Express {
   const app = express();
   app.disable('x-powered-by');
-  // Render terminates TLS at a single proxy hop (same as the API app);
-  // req.ip then keys the rate brake on the real caller.
-  app.set('trust proxy', 1);
+  // P02 M1: never trust proxy headers by default — with trust proxy
+  // on, a direct attacker spoofs X-Forwarded-For and req.ip (hence
+  // the old rate brake) is attacker-controlled. The brake keys on
+  // the socket address, or the proxy-appended last XFF entry only
+  // when trust-proxy is explicitly configured (see rateKey).
+  app.set('trust proxy', false);
   registerInternalRoutes(app, { ...opts, role: 'worker' });
   app.use((_req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
