@@ -278,10 +278,14 @@ await check('L3: timeout with issues lists them; orchestrator/gemini wiring pinn
   const orch = fs.readFileSync(path.resolve(process.cwd(), 'server/agent/apiOrchestrator.ts'), 'utf-8');
   assert.ok(orch.includes('typeGate.timedOut === true && typeGate.issues.length === 0'));
   const gem = fs.readFileSync(path.resolve(process.cwd(), 'server/agent/geminiService.ts'), 'utf-8');
+  // Window 1200, widened from 400: the heavy-child busy-slot branch
+  // now sits between the timeout verdict recording and the timeout
+  // message (~596 chars), so the old pin went stale while the
+  // behaviour (verdict recorded before either return) stayed correct.
   const scaffoldIdx = gem.indexOf("reactScaffoldGateMessage('compile')");
-  assert.ok(gem.slice(Math.max(0, scaffoldIdx - 400), scaffoldIdx).includes('recordCompileVerdict'));
+  assert.ok(gem.slice(Math.max(0, scaffoldIdx - 1200), scaffoldIdx).includes('recordCompileVerdict'));
   const timeoutIdx = gem.indexOf("message: 'tsc timed out after 30s'");
-  assert.ok(gem.slice(Math.max(0, timeoutIdx - 400), timeoutIdx).includes('recordCompileVerdict'));
+  assert.ok(gem.slice(Math.max(0, timeoutIdx - 1200), timeoutIdx).includes('recordCompileVerdict'));
 });
 
 // L4: true total.

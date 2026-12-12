@@ -1945,8 +1945,17 @@ function enqueueSseEvent(sub: TurnSubscriber, data: Record<string, unknown>): bo
   if (sub.closed || sub.ended || !sub.accepting) return false;
   const chunk = `data: ${JSON.stringify(data)}\n\n`;
   const bytes = Buffer.byteLength(chunk, 'utf8');
-  const socketBuffered =
-    typeof sub.res.writableLength === 'number' && sub.res.writableLength > MAX_SSE_QUEUED_BYTES;
+  // Guard the read: a mock/proxy response whose writableLength getter
+  // throws must not crash the emit path (5 proofs died here). Unknown
+  // buffering counts as not backed up — write() below has its own
+  // try/catch and its false return still arms the bounded queue.
+  let socketBuffered = false;
+  try {
+    socketBuffered =
+      typeof sub.res.writableLength === 'number' && sub.res.writableLength > MAX_SSE_QUEUED_BYTES;
+  } catch {
+    socketBuffered = false;
+  }
   if (!sub.blocked && sub.queue.length === 0 && sub.pendingGap === 0 && !socketBuffered) {
     let result: unknown;
     try {

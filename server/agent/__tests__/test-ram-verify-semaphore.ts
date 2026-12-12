@@ -7,11 +7,11 @@
 //      without wedging the slot for the next waiter.
 //   B. Env caps: tscChildEnv carries GOMEMLIMIT=128MiB;
 //      projectScriptChildEnv replaces the server's
-//      --max-old-space-size with 128 (other flags preserved) + CI/
+//      --max-old-space-size with 192 (other flags preserved) + CI/
 //      NO_COLOR; installChildEnv is scrubbed (PATH/HOME/npm_config_*
 //      pass, secret-shaped vars do not).
 //   C. Integration through runProjectScript with stub children: two
-//      concurrent builds never overlap, the build child sees the 128
+//      concurrent builds never overlap, the build child sees the 192
 //      cap and no secret env, and a busy slot degrades to the honest
 //      exitCode -1 "cannot run" shape.
 //   D. runTscNoEmit and ensureDepsInstalled take the same slot (busy
@@ -194,9 +194,9 @@ await check('tscChildEnv: GOMEMLIMIT=128MiB, secret scrubbed, PATH kept', () => 
   assert.equal(env.RAM_S04_SECRET_TOKEN, undefined, 'secret-shaped var leaked into tsc env');
   assert.ok(env.PATH, 'PATH must pass through');
 });
-await check('projectScriptChildEnv: 256 replaced by 128, other flags + CI/NO_COLOR kept', () => {
+await check('projectScriptChildEnv: 256 replaced by 192, other flags + CI/NO_COLOR kept', () => {
   const env = projectScriptChildEnv();
-  assert.ok(env.NODE_OPTIONS?.includes('--max-old-space-size=128'), `cap missing: ${String(env.NODE_OPTIONS)}`);
+  assert.ok(env.NODE_OPTIONS?.includes('--max-old-space-size=192'), `cap missing: ${String(env.NODE_OPTIONS)}`);
   assert.ok(!env.NODE_OPTIONS?.includes('--max-old-space-size=256'), `server cap leaked: ${String(env.NODE_OPTIONS)}`);
   assert.ok(env.NODE_OPTIONS?.includes('--max-semi-space-size=8'), `other flags dropped: ${String(env.NODE_OPTIONS)}`);
   assert.equal(env.CI, 'true');
@@ -208,7 +208,7 @@ await check('projectScriptChildEnv: space-separated --max-old-space-size 256 als
   process.env.NODE_OPTIONS = '--max-semi-space-size 8 --max-old-space-size 256';
   try {
     const env = projectScriptChildEnv();
-    assert.ok(env.NODE_OPTIONS?.includes('--max-old-space-size=128'), String(env.NODE_OPTIONS));
+    assert.ok(env.NODE_OPTIONS?.includes('--max-old-space-size=192'), String(env.NODE_OPTIONS));
     assert.ok(!/(^|\s)256(\s|$)/.test(env.NODE_OPTIONS ?? ''), `bare 256 left behind: ${String(env.NODE_OPTIONS)}`);
     assert.ok(env.NODE_OPTIONS?.includes('--max-semi-space-size 8'), `semi-space value eaten: ${String(env.NODE_OPTIONS)}`);
   } finally {
@@ -280,14 +280,14 @@ await check('two concurrent builds never overlap (one heavy child globally)', as
   assert.ok(second.start >= first.end,
     `build children overlapped: ${JSON.stringify(intervals)}`);
 });
-await check('build child sees NODE_OPTIONS 128 cap and no secret env', async () => {
+await check('build child sees NODE_OPTIONS 192 cap and no secret env', async () => {
   await makeProject('ram_env', { scripts: { build: 'node ./env.mjs' } }, {
     'env.mjs': `console.log('NODE_OPTIONS=' + String(process.env.NODE_OPTIONS));\nconsole.log('SECRET=' + String(process.env.RAM_S04_SECRET_TOKEN));\nconsole.log('FIREBASE=' + String(process.env.FIREBASE_SERVICE_ACCOUNT_JSON));\nconsole.log('HOOK=' + String(process.env.RENDER_DEPLOY_HOOK_URL));\nconsole.log('CI=' + String(process.env.CI));\n`,
   });
   const r = await runProjectScript('build', { sessionId: 'ram_env' });
   assert.ok(!('error' in r) && r.success, JSON.stringify(r));
   if (!('error' in r)) {
-    assert.ok(r.output.includes('--max-old-space-size=128'), `child cap missing: ${r.output}`);
+    assert.ok(r.output.includes('--max-old-space-size=192'), `child cap missing: ${r.output}`);
     assert.ok(!r.output.includes('--max-old-space-size=256'), `server cap leaked to child: ${r.output}`);
     assert.ok(r.output.includes('SECRET=undefined'), `secret leaked to child: ${r.output}`);
     assert.ok(!r.output.includes('must-never-reach-child'), 'secret value in child output');

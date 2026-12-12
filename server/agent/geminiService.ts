@@ -6139,11 +6139,18 @@ export const HEAVY_CHILD_QUEUE_TIMEOUT_MS = 240_000;
  * the bound that actually reaches the Go heap; 128 MiB measured with
  * no slowdown on shop-size fixtures, caps pathological growth. */
 export const TSC_GOMEMLIMIT = '128MiB';
-/** R04 win 4: project build/test children get their own 128 MB
- * old-space bound instead of inheriting the server's 256 MB via
- * NODE_OPTIONS passthrough (every node child could otherwise grow a
- * second 256 MB heap next to the server's). */
-export const HEAVY_CHILD_NODE_OPTIONS = '--max-old-space-size=128';
+/** R04 win 4: project build/test children get their own old-space
+ * bound instead of inheriting the server's 256 MB via NODE_OPTIONS
+ * passthrough (every node child could otherwise grow a second
+ * 256 MB heap next to the server's). 192 MB, raised from 128: a real
+ * scaffold tsc+vite build OOMs at 128 (test-scaffold-stub-precedence),
+ * so 128 turned verification into a false failure. Budget vs the
+ * 512 MB service: the heavy-child semaphore admits exactly ONE such
+ * child at a time and the API process idle footprint is now lower
+ * after the RAM pass, so server (~256 MB cap, typically well under
+ * mid-verify) + one 192 MB child heap fits where two 128 MB trees
+ * never did — serialisation, not the per-child cap, is the guard. */
+export const HEAVY_CHILD_NODE_OPTIONS = '--max-old-space-size=192';
 
 let heavyChildActive = false;
 interface HeavyChildWaiter {
@@ -6226,7 +6233,7 @@ export function tscChildEnv(): Record<string, string | undefined> {
 
 /** Child env for project build/test scripts: scrubbed, CI/NO_COLOR
  * for deterministic output (unchanged), and NODE_OPTIONS with the
- * server's --max-old-space-size replaced by the 128 MB child bound —
+ * server's --max-old-space-size replaced by the 192 MB child bound —
  * other inherited flags (e.g. --max-semi-space-size) are preserved. */
 export function projectScriptChildEnv(): Record<string, string | undefined> {
   const env = scrubbedChildEnv();

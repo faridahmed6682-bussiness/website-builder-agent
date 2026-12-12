@@ -410,6 +410,30 @@ await check('4. backpressured subscriber queue is bounded, terminal delivered', 
 });
 
 // ---------------------------------------------------------------------------
+// 4b. Throwing writableLength getter must not crash the emit path
+// ---------------------------------------------------------------------------
+await check('4b. mock res with throwing writableLength getter still receives events', async () => {
+  const turn = createActiveTurn({
+    sessionId: 'sess_ram_sse_throwing_writable',
+    ownerKey: 'legacy',
+    mode: 'coding',
+    prompt: 'stream',
+  });
+  const client = new MockSseResponse();
+  Object.defineProperty(client, 'writableLength', {
+    get(): number { throw new Error('mock getter'); },
+  });
+  attachTurnSubscriber(turn, client, { replayState: false });
+  emitTurnEvent(turn, { type: 'text', text: 'hello' });
+  emitTurnEvent(turn, { type: 'done', fullText: 'hello world' });
+  await finalizeActiveTurn(turn, { status: 'done' });
+  const events = client.parsedEvents();
+  assert.ok(events.some((e) => e.type === 'text'), 'text delivered despite throwing getter');
+  assert.strictEqual(events.at(-1)?.type, 'done', 'terminal delivered despite throwing getter');
+  assert.strictEqual(client.ended, true);
+});
+
+// ---------------------------------------------------------------------------
 // 5. Finalize flushes queued terminal before ending the socket
 // ---------------------------------------------------------------------------
 await check('5. finalize ends socket only after queued terminal flushes', async () => {

@@ -430,7 +430,11 @@ function scrubbedEnv(tmpDir: string): Record<string, string> {
   // it, GOMEMLIMIT can (R04: 128MiB bound, no measured slowdown).
   env.GOMEMLIMIT = '128MiB';
   // Bound node children (vite/vitest/npm) below the worker's own heap.
-  env.NODE_OPTIONS = '--max-old-space-size=128 --max-semi-space-size=8';
+  // 192 MB, not 128: a real scaffold tsc+vite build OOMs at 128
+  // (test-scaffold-stub-precedence). The worker runs one verify job
+  // at a time on its own 512 MB service with a low idle footprint,
+  // so one 192 MB child heap fits the budget.
+  env.NODE_OPTIONS = '--max-old-space-size=192 --max-semi-space-size=8';
   env.npm_config_cache = path.join(tmpDir, '.npm-cache');
   env.npm_config_update_notifier = 'false';
   env.npm_config_fund = 'false';
