@@ -38,6 +38,7 @@ import {
   visibleServerDefsForTurn,
   relevantMcpServerIds,
   MCP_MAX_DECLARATIONS_PER_TURN,
+  MCP_IDLE_TTL_MS,
   MCP_MAX_TOOL_DESCRIPTION_CHARS,
   mcpListedToolToDeclaration,
   mcpToOpenAITools,
@@ -548,7 +549,8 @@ try {
   });
 
   // Low (b): a server idle past the TTL is closed + evicted on the
-  // next entry point — no keep-alive timer, just the lazy sweep.
+  // next entry point (RAM Wave2 S02 also sweeps on an unref'd
+  // timer; the entry-point sweep semantics are unchanged).
   await check('low-b: idle runtime is evicted after the TTL', async () => {
     let nowMs = Date.now();
     const timed = new McpClientManager({
@@ -572,7 +574,7 @@ try {
       const seqListed = await timed.listTools(seqDef, 'owner-uid-1', OWNER_CTX.pairingId);
       assert.ok(seqListed.length >= 1);
       assert.strictEqual(timed.statusSnapshot('owner-uid-1').find((s) => s.serverId === 'sequential-thinking')?.status, 'ready');
-      nowMs += 600_000 + 1_000;
+      nowMs += MCP_IDLE_TTL_MS + 1_000;
       // statusSnapshot runs the eviction sweep: the idle runtimes are
       // closed and read as 'down' again.
       assert.strictEqual(timed.statusSnapshot('owner-uid-1').find((s) => s.serverId === 'context7')?.status, 'down');
@@ -849,7 +851,7 @@ await check('R2-P3-M1: declarations capped per turn, explicitly named server fir
   assert.strictEqual(railwayCount, RAILWAY_MCP_TOOLS.length, 'explicitly named server kept whole');
 });
 
-await check('R2-P3-M1: parallel starts cannot overshoot the live-runtime cap', async () => {
+await check('R2-P3-M1: parallel cold listings queue at the cap, never overshoot it', async () => {
   let spawns = 0;
   const def = {
     ...getServerDef('context7')!,
@@ -868,9 +870,16 @@ await check('R2-P3-M1: parallel starts cannot overshoot the live-runtime cap', a
     const results = await Promise.all(
       ['par-u1', 'par-u2', 'par-u3', 'par-u4'].map((uid) => mgr.listTools(def, uid, OWNER_CTX.pairingId)),
     );
-    assert.strictEqual(spawns, 2, `cap reserved pre-spawn: only 2 children may spawn, got ${spawns}`);
-    assert.strictEqual(results.filter((r) => r.length > 0).length, 2, 'two starts succeed');
-    assert.strictEqual(results.filter((r) => r.length === 0).length, 2, 'excess starts refused honestly, not spawned');
+    // RAM Wave2 S02: cold listings beyond the cap QUEUE (semaphore)
+    // instead of being refused — with cap 4 and 8 servers, refusal
+    // would permanently hide servers 5-8 from declarations. Each
+    // queued listing spawns by evicting an idle predecessor, so all
+    // four declare while live children never exceed the cap (2).
+    assert.strictEqual(results.filter((r) => r.length > 0).length, 4, 'all queued cold listings declare');
+    assert.strictEqual(spawns, 4, `each uid spawned once (queued, evicting idle), got ${spawns}`);
+    const live = ['par-u1', 'par-u2', 'par-u3', 'par-u4']
+      .filter((uid) => mgr.statusSnapshot(uid).find((x) => x.serverId === 'context7')?.status === 'ready');
+    assert.ok(live.length <= 2, `live children never exceed the cap, got ${live.length}`);
   } finally {
     await mgr.closeAll();
   }
@@ -956,25 +965,32 @@ await check('R2-P3-M1: cached listing does not defer idle eviction; calls do', a
   try {
     const def = getServerDef('context7')!;
     await mgr.listTools(def, 'idle-u1', OWNER_CTX.pairingId);
-    nowMs += 9 * 60_000;
+    nowMs += 2 * 60_000; // inside the 180 s TTL (RAM Wave2 S02)
     const cached = await mgr.listTools(def, 'idle-u1', OWNER_CTX.pairingId);
     assert.ok(cached.length >= 1, 'cached listing still served inside the TTL');
-    nowMs += 2 * 60_000; // 11 min since start; cached hit was 2 min ago
+    nowMs += 2 * 60_000; // 4 min since start; cached hit was 2 min ago
     assert.strictEqual(
       mgr.statusSnapshot('idle-u1').find((x) => x.serverId === 'context7')?.status,
       'down',
       'cached-list hit must not refresh lastUsedMs',
     );
-    // A real call DOES refresh.
-    await mgr.listTools(def, 'idle-u1', OWNER_CTX.pairingId);
-    nowMs += 9 * 60_000;
+    // RAM Wave2 S02: the declaration cache survives eviction —
+    // listing again declares WITHOUT respawning the child.
+    const relisted = await mgr.listTools(def, 'idle-u1', OWNER_CTX.pairingId);
+    assert.ok(relisted.length >= 1, 'declarations served from cache after eviction');
+    assert.strictEqual(
+      mgr.statusSnapshot('idle-u1').find((x) => x.serverId === 'context7')?.status,
+      'down',
+      'cache-hit listing must not respawn the child',
+    );
+    // A real call DOES spawn + refresh.
     const res = await mgr.callTool(def, 'resolve-library-id', {}, 'idle-u1', OWNER_CTX.pairingId);
     assert.strictEqual(res.ok, true);
-    nowMs += 9 * 60_000;
+    nowMs += 2 * 60_000;
     assert.strictEqual(
       mgr.statusSnapshot('idle-u1').find((x) => x.serverId === 'context7')?.status,
       'ready',
-      'a call 9 min ago keeps the runtime alive',
+      'a call 2 min ago keeps the runtime alive',
     );
   } finally {
     await mgr.closeAll();

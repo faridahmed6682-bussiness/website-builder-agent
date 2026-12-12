@@ -1,9 +1,13 @@
 // MCP client core — public barrel. The orchestrator imports from
 // here only (never from server/mcp/* internals directly).
 export {
+  MCP_CHILD_MAX_OLD_SPACE_MB,
+  MCP_DECLARATION_CACHE_MAX_ENTRIES,
+  MCP_DECLARATION_CACHE_TTL_MS,
   MCP_DEFAULT_CALL_TIMEOUT_MS,
   MCP_DEFAULT_START_TIMEOUT_MS,
   MCP_FAILED_RETRY_AFTER_MS,
+  MCP_IDLE_SWEEP_MS,
   MCP_IDLE_TTL_MS,
   MCP_MAX_LIVE_RUNTIMES,
   MCP_CALL_RATE_LIMIT,

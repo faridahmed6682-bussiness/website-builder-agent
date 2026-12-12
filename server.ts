@@ -7604,6 +7604,15 @@ service cloud.firestore {
     } catch (e) {
       console.error('[shutdown] Failed to close voice live sessions:', e);
     }
+    // RAM Wave2 S02: close MCP child processes too — closeAll()
+    // existed but nothing called it, so credential-holding MCP
+    // children relied on parent death / stdin EOF. Raced with the
+    // same grace timeout; a hung child close cannot block exit.
+    try {
+      await withTimeout(getMcpManager().closeAll(), 'close MCP servers');
+    } catch (e) {
+      console.error('[shutdown] Failed to close MCP servers:', e);
+    }
     try {
       await withTimeout(flushStoreSave(), 'flush nexus store');
     } catch (e) {
