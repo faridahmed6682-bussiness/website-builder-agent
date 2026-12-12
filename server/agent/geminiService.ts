@@ -34,6 +34,7 @@ import { chatOnce, cheapChain, pickPlanningEffort } from "./llmClient.ts";
 import { loadStore, saveStoreSoon, newId } from "./nexusStore.ts";
 import { addLlmStep, costTierOfModel, estimateTokens, type TurnUsage } from "./usage.ts";
 import { getServerAuthToken } from "../auth.ts";
+import { remoteVerify } from "../worker/verifyExecutor.ts";
 import type { TurnCompileVerdict } from "./turnState.ts";
 
 export interface AskQuestionItem {
@@ -6622,6 +6623,32 @@ export async function runTscNoEmit(
       err.stdout = outside;
       throw err;
     }
+  }
+  // RAM two-service S06: remote-first when WORKER_URL+secret are set;
+  // null (unconfigured / over budget / worker down) falls through to
+  // the identical local execution below. Result/error shape matches
+  // execFilePromise so callers (cache, execTimedOut, TSCONFIG_OUTSIDE)
+  // cannot tell the difference.
+  const remoteTsc = await remoteVerify({
+    kind: 'tsc',
+    projectDir,
+    timeoutMs: 30000,
+    tsFiles: tsFiles
+      .map((f) => path.relative(projectDir, path.resolve(projectDir, f)).split(path.sep).join('/'))
+      .filter((f) => f && !f.startsWith('../')),
+  });
+  if (remoteTsc) {
+    if (remoteTsc.exitCode === 0) return { stdout: remoteTsc.stdout };
+    const err = new Error(remoteTsc.stderr || remoteTsc.stdout || `tsc exited ${String(remoteTsc.exitCode)}`) as Error & {
+      code?: string | number; stdout?: string; stderr?: string; timedOut?: boolean;
+    };
+    err.code = remoteTsc.errorCode ?? remoteTsc.exitCode;
+    err.stdout = remoteTsc.stdout;
+    err.stderr = remoteTsc.stderr;
+    if (remoteTsc.timedOut) err.timedOut = true;
+    throw err;
+  }
+  if (hasTsConfig) {
     return execFilePromise(tscBin, ['--noEmit', '-p', path.join(projectDir, 'tsconfig.json')], {
       cwd: projectDir,
       timeout: 30000,
@@ -6869,57 +6896,74 @@ export async function runProjectScript(
   if ('noScript' in runner) {
     return { success: true, message: runner.message, output: '', exitCode: 0, durationMs: Date.now() - startedAt, noScript: true };
   }
-  const hasLocalNodeModules = await fs.stat(path.join(projectDir, 'node_modules')).then((s) => s.isDirectory()).catch(() => false);
-  let autoInstalled = false;
-  if (!hasLocalNodeModules || 'noRunner' in runner) {
-    const inst = await ensureDepsInstalled(projectDir, execCtx?.sessionId);
-    if (!inst.success) {
-      return {
-        success: false,
-        message: `Cannot run ${kind} — automatic install failed: ${inst.message}`,
-        output: tailProjectScriptOutput(inst.output ?? ''),
-        exitCode: -1,
-        durationMs: Date.now() - startedAt,
-      };
-    }
-    if (!inst.skipped) autoInstalled = true;
-    if ('noRunner' in runner) {
-      runner = await resolveProjectScriptRunner(kind, pkg, projectDir);
-    }
-  }
-  if ('noScript' in runner) {
-    return { success: true, message: runner.message, output: '', exitCode: 0, durationMs: Date.now() - startedAt, noScript: true };
-  }
-  if ('noRunner' in runner) {
-    return { success: false, message: runner.message, output: '', exitCode: -1, durationMs: Date.now() - startedAt };
-  }
   const timeoutMs = opts?.timeoutMs ?? (kind === 'test' ? RUN_TESTS_TIMEOUT_MS : RUN_BUILD_TIMEOUT_MS);
-  const commandLabel = `${runner.command} ${runner.argv.join(' ')}`.trim();
   let combined = '';
   let exitCode = 0;
   let timedOut = false;
-  try {
-    const { stdout, stderr } = await execFilePromise(runner.command, runner.argv, {
-      cwd: projectDir,
-      timeout: timeoutMs,
-      maxBuffer: RUN_SCRIPT_MAX_BUFFER_BYTES,
-      env: { ...scrubbedChildEnv(), CI: 'true', NO_COLOR: '1' },
-    });
-    combined = `${stdout || ''}${stderr ? `\n${stderr}` : ''}`;
-  } catch (runErr: unknown) {
-    const stdout = runErr instanceof Error && 'stdout' in runErr && typeof runErr.stdout === 'string' ? runErr.stdout : '';
-    const stderr = runErr instanceof Error && 'stderr' in runErr && typeof runErr.stderr === 'string' ? runErr.stderr : '';
-    const message = runErr instanceof Error ? runErr.message : String(runErr);
-    combined = `${stdout || ''}${stderr ? `\n${stderr}` : ''}` || message;
-    const code = runErr instanceof Error && 'code' in runErr ? (runErr as { code?: unknown }).code : undefined;
-    // execFile's timeout kill arrives as code:null + signal:SIGTERM +
-    // killed:true (NOT ETIMEDOUT) — detect the kill, not the code.
-    // VER-L2: never match the message text — a vitest per-test timeout
-    // prints "timed out" into stderr, which the old /timed out/i test
-    // misreported as a 120s tool timeout.
-    const killed = runErr instanceof Error && 'killed' in runErr && (runErr as { killed?: unknown }).killed === true;
-    timedOut = code === 'ETIMEDOUT' || killed;
-    exitCode = typeof code === 'number' ? code : 1;
+  let commandLabel = '';
+  let viaLabel = '';
+  let autoInstalled = false;
+  // RAM two-service S06: remote-first when WORKER_URL+secret are set —
+  // attempted BEFORE the local auto-install so the API box pays neither
+  // install nor script RAM. Owner/scaffold/no-script gates above stay
+  // API-side and unchanged. null = identical local path below.
+  const remote = await remoteVerify({ kind, projectDir, timeoutMs });
+  if (remote) {
+    combined = `${remote.stdout || ''}${remote.stderr ? `\n${remote.stderr}` : ''}`;
+    timedOut = remote.timedOut === true;
+    exitCode = remote.exitCode < 0 ? 1 : remote.exitCode;
+    commandLabel = remote.command ?? `npm run ${kind} --`;
+    viaLabel = 'worker service';
+  } else {
+    const hasLocalNodeModules = await fs.stat(path.join(projectDir, 'node_modules')).then((s) => s.isDirectory()).catch(() => false);
+    autoInstalled = false;
+    if (!hasLocalNodeModules || 'noRunner' in runner) {
+      const inst = await ensureDepsInstalled(projectDir, execCtx?.sessionId);
+      if (!inst.success) {
+        return {
+          success: false,
+          message: `Cannot run ${kind} — automatic install failed: ${inst.message}`,
+          output: tailProjectScriptOutput(inst.output ?? ''),
+          exitCode: -1,
+          durationMs: Date.now() - startedAt,
+        };
+      }
+      if (!inst.skipped) autoInstalled = true;
+      if ('noRunner' in runner) {
+        runner = await resolveProjectScriptRunner(kind, pkg, projectDir);
+      }
+    }
+    if ('noScript' in runner) {
+      return { success: true, message: runner.message, output: '', exitCode: 0, durationMs: Date.now() - startedAt, noScript: true };
+    }
+    if ('noRunner' in runner) {
+      return { success: false, message: runner.message, output: '', exitCode: -1, durationMs: Date.now() - startedAt };
+    }
+    commandLabel = `${runner.command} ${runner.argv.join(' ')}`.trim();
+    viaLabel = runner.via;
+    try {
+      const { stdout, stderr } = await execFilePromise(runner.command, runner.argv, {
+        cwd: projectDir,
+        timeout: timeoutMs,
+        maxBuffer: RUN_SCRIPT_MAX_BUFFER_BYTES,
+        env: { ...scrubbedChildEnv(), CI: 'true', NO_COLOR: '1' },
+      });
+      combined = `${stdout || ''}${stderr ? `\n${stderr}` : ''}`;
+    } catch (runErr: unknown) {
+      const stdout = runErr instanceof Error && 'stdout' in runErr && typeof runErr.stdout === 'string' ? runErr.stdout : '';
+      const stderr = runErr instanceof Error && 'stderr' in runErr && typeof runErr.stderr === 'string' ? runErr.stderr : '';
+      const message = runErr instanceof Error ? runErr.message : String(runErr);
+      combined = `${stdout || ''}${stderr ? `\n${stderr}` : ''}` || message;
+      const code = runErr instanceof Error && 'code' in runErr ? (runErr as { code?: unknown }).code : undefined;
+      // execFile's timeout kill arrives as code:null + signal:SIGTERM +
+      // killed:true (NOT ETIMEDOUT) — detect the kill, not the code.
+      // VER-L2: never match the message text — a vitest per-test timeout
+      // prints "timed out" into stderr, which the old /timed out/i test
+      // misreported as a 120s tool timeout.
+      const killed = runErr instanceof Error && 'killed' in runErr && (runErr as { killed?: unknown }).killed === true;
+      timedOut = code === 'ETIMEDOUT' || killed;
+      exitCode = typeof code === 'number' ? code : 1;
+    }
   }
   const durationMs = Date.now() - startedAt;
   const success = exitCode === 0 && !timedOut;
@@ -6948,7 +6992,7 @@ export async function runProjectScript(
 
   return {
     success,
-    message: `${kind === 'test' ? 'Tests' : 'Build'} ${success ? 'passed' : 'failed'} — ${commandLabel} (${runner.via}) exited ${String(exitCode)} in ${String(durationMs)}ms${countsNote}${autoInstallNote}${timeoutNote}${repeatNote}`,
+    message: `${kind === 'test' ? 'Tests' : 'Build'} ${success ? 'passed' : 'failed'} — ${commandLabel} (${viaLabel}) exited ${String(exitCode)} in ${String(durationMs)}ms${countsNote}${autoInstallNote}${timeoutNote}${repeatNote}`,
     output: tailProjectScriptOutput(combined.trim()),
     exitCode,
     durationMs,
