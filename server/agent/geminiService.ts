@@ -1697,15 +1697,49 @@ export function selectTurnTools(
 }
 
 
-/** H45/H46 (round-2): child-process env with every secret-shaped variable
- * removed. The model never needs the server's keys; a command that prints
- * its env must find nothing to leak. PATH/HOME/etc. pass through so
- * npm/git/node keep working. */
+/** H45/H46 (round-2) + RAM S04/P19-H2: child-process env, ALLOWLIST
+ * based. The old name-blocklist leaked real secret names that match no
+ * KEY/TOKEN/SECRET pattern — FIREBASE_SERVICE_ACCOUNT_JSON (the whole
+ * service-account JSON), RENDER_DEPLOY_HOOK_URL (a capability URL),
+ * DATABASE_URL, *_CLIENT_ID, AGENT_FIRESTORE_UID — into project
+ * build/test scripts (arbitrary project code) and install children.
+ * Now only known dev-tooling variables pass: PATH/HOME/locale/tmp,
+ * node/npm/git config, toolchain homes, PORT/HOST for dev servers,
+ * and public-by-design client prefixes (VITE_/NEXT_PUBLIC_/PUBLIC_/
+ * REACT_APP_ — vite inlines those into the bundle anyway). Everything
+ * else, secret-shaped or not, stays server-side. npm_config_* passes
+ * except secret-shaped sub-names (registry auth/token/password). */
+const CHILD_ENV_ALLOW_EXACT = new Set([
+  'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'TERM', 'COLORTERM',
+  'LANG', 'LANGUAGE', 'TZ', 'TMPDIR', 'TEMP', 'TMP', 'HOSTNAME',
+  'PORT', 'HOST', 'CI', 'NO_COLOR', 'FORCE_COLOR', 'EDITOR', 'VISUAL',
+  'NODE_OPTIONS', 'NODE_ENV', 'NODE_PATH', 'NODE_EXTRA_CA_CERTS',
+  'SSL_CERT_FILE', 'SSL_CERT_DIR', 'REQUESTS_CA_BUNDLE', 'CURL_CA_BUNDLE',
+  'GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL',
+  'GIT_TERMINAL_PROMPT', 'DISPLAY', 'WAYLAND_DISPLAY',
+  'COREPACK_HOME', 'PNPM_HOME', 'BUN_INSTALL', 'DENO_DIR', 'DENO_INSTALL',
+  'GOPATH', 'GOROOT', 'GOCACHE', 'CARGO_HOME', 'RUSTUP_HOME',
+  'JAVA_HOME', 'ANDROID_HOME', 'ANDROID_SDK_ROOT',
+  'PYTHONPATH', 'VIRTUAL_ENV', 'CONDA_PREFIX', 'UV_CACHE_DIR',
+  'PLAYWRIGHT_BROWSERS_PATH', 'PUPPETEER_CACHE_DIR',
+  'XDG_CACHE_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME',
+  'npm_config_registry', 'npm_config_cache', 'npm_config_prefix',
+  'npm_config_userconfig', 'npm_config_globalconfig',
+]);
+const CHILD_ENV_ALLOW_PREFIXES = [
+  'LC_', 'VITE_', 'NEXT_PUBLIC_', 'PUBLIC_', 'REACT_APP_',
+  'COREPACK_', 'PNPM_', 'PLAYWRIGHT_', 'PUPPETEER_',
+];
+const CHILD_ENV_SECRET_SHAPE = /KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH|CREDENTIAL|PRIVATE|BEARER|SESSION|COOKIE|APIKEY|SERVICE_ACCOUNT|DEPLOY_HOOK|_URL$|_DSN$|CLIENT_ID/i;
 export function scrubbedChildEnv(): Record<string, string | undefined> {
   const out: Record<string, string | undefined> = {};
   for (const [k, v] of Object.entries(process.env)) {
-    if (/KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH|CREDENTIAL|PRIVATE|BEARER|SESSION|COOKIE|APIKEY/i.test(k)) continue;
-    out[k] = v;
+    if (CHILD_ENV_ALLOW_EXACT.has(k)) { out[k] = v; continue; }
+    if (/^npm_config_/i.test(k)) {
+      if (!CHILD_ENV_SECRET_SHAPE.test(k)) out[k] = v;
+      continue;
+    }
+    if (CHILD_ENV_ALLOW_PREFIXES.some((prefix) => k.startsWith(prefix))) out[k] = v;
   }
   return out;
 }
@@ -2412,13 +2446,18 @@ export async function runDebugErrorAnalysis(
     tscOutput = 'TypeScript check skipped — the reported error and target file do not appear to involve TypeScript.';
   } else {
     try {
-      const { stdout } = await execPromise('npx tsc --noEmit', { cwd: tscCwd, timeout: 15000 });
+      // RAM S04/P19-H1: heavy child — global slot + scrubbed env
+      // (was shell `npx tsc` with full process.env, unslotted).
+      const { stdout } = await execHeavyChild('npx', ['tsc', '--noEmit'], { cwd: tscCwd, timeout: 15000, env: tscChildEnv(), label: 'debug tsc --noEmit' });
       tscOutput = stdout.trim() || 'No TypeScript compiler errors.';
     } catch (err: unknown) {
       // M12: a timeout (or a missing/broken tsc) is a failed CHECK, not
       // "type errors found" — the old code told the model to fix
       // diagnostics that were never produced.
-      if (execTimedOut(err)) {
+      if (isHeavyChildBusyError(err)) {
+        tscStatus = 'check_failed';
+        tscOutput = `TypeScript check did not complete — ${err instanceof Error ? err.message : String(err)} No diagnostics were produced.`;
+      } else if (execTimedOut(err)) {
         tscStatus = 'check_failed';
         tscOutput = 'TypeScript check did not complete — the tsc run timed out after 15s (or tsc could not start). No diagnostics were produced.';
       } else {
@@ -2844,10 +2883,30 @@ export async function runReviewerBaselineTsc(
     const localBin = await resolveLocalTscBin(projectDir, repoRoot);
     const command = localBin ? `"${localBin}" --noEmit` : 'npx tsc --noEmit';
     const timeout = opts.timeoutMs ?? BASELINE_TSC_TIMEOUT_MS;
-    const execFn = opts.execFn ?? execPromise;
+    // RAM S04/P19-H1: production path is a heavy child — global slot,
+    // scrubbed env + GOMEMLIMIT, process-group kill, argv (no shell).
+    // The injectable execFn seam (tests) keeps its command-string shape.
+    const execFn = opts.execFn ?? (async (_command: string, o: { cwd: string; timeout: number }) =>
+      execHeavyChild(
+        localBin ?? 'npx',
+        localBin ? ['--noEmit'] : ['tsc', '--noEmit'],
+        { cwd: o.cwd, timeout: o.timeout, env: tscChildEnv(), label: 'baseline tsc --noEmit' },
+      ));
     try {
       await execFn(command, { cwd: projectDir, timeout });
     } catch (err: unknown) {
+      if (isHeavyChildBusyError(err)) {
+        return {
+          status: 'timeout',
+          clean: false,
+          hasBaseline: false,
+          label: 'Reviewer baseline skipped — heavy-child slot busy, continuing without a baseline',
+          detail: err instanceof Error ? err.message : String(err),
+          output: 'Baseline tsc check did not run — another verify/install child is already running; continuing without a baseline.',
+          command,
+          cwd: projectDir,
+        };
+      }
       if (isBaselineTscTimeout(err)) {
         return {
           status: 'timeout',
@@ -3378,14 +3437,18 @@ export async function runLazyCodex(task: string, targetFiles: string[] = [], max
       tscResult = { clean: false, output: 'Baseline type-check skipped — the task involves no TypeScript files.' };
     } else {
       try {
-        const { stdout } = await execPromise('npx tsc --noEmit', { cwd: projectDir, timeout: 15000 });
+        // RAM S04/P19-H1: heavy child — global slot + scrubbed env.
+        const { stdout } = await execHeavyChild('npx', ['tsc', '--noEmit'], { cwd: projectDir, timeout: 15000, env: tscChildEnv(), label: 'lazy-codex tsc --noEmit' });
         tscResult = { clean: true, output: stdout.trim() || 'No compiler errors' };
         status = 'clean';
       } catch (err: unknown) {
         // L9: a timeout/tool failure is a failed CHECK, not captured
         // diagnostics — the old code reported "diagnostics_ready" for a
         // timeout and the self-healing loop chased phantom errors.
-        if (execTimedOut(err)) {
+        if (isHeavyChildBusyError(err)) {
+          tscResult = { clean: false, output: `Type-check did not complete — ${err instanceof Error ? err.message : String(err)} No diagnostics were captured; re-run the check before attempting self-healing fixes.` };
+          status = 'check_failed';
+        } else if (execTimedOut(err)) {
           tscResult = { clean: false, output: 'Type-check did not complete — the tsc run timed out after 15s (or tsc could not start). No diagnostics were captured; re-run the check before attempting self-healing fixes.' };
           status = 'check_failed';
         } else {
@@ -5852,6 +5915,356 @@ export interface ProjectScriptResult {
 }
 
 // ============================================================================
+// RAM S04: ONE heavy verify/install child at a time, globally (R04 win 2).
+// Within a turn verification is already sequential, but two concurrent
+// turns (or a turn + a second browser) could each spawn a tsc / vite /
+// npm child at once — measured verify trees peak ~240 MB (npm+vite) on a
+// 512 MB service whose server already sits at ~220-320 MB mid-turn, so
+// two trees do not fit. Every heavy child spawned by runTscNoEmit,
+// ensureDepsInstalled, runProjectScript, the install_applet_package /
+// install_applet_dependencies tools, and the baseline/debug/lazy tsc
+// checks now takes this FIFO slot first. Explicitly OUT of scope
+// (documented residual, P19-H1): run_command/daemon bash (owner shell,
+// arbitrary commands — slotting it would serialise unrelated owner
+// work behind builds) and firebaseConnect's firebase-tools deploy
+// (separate module); the server.ts owner verify-build route likewise.
+// The slot wraps the CHILD SPAWN only, never a whole function —
+// runProjectScript calls ensureDepsInstalled, so a function-level
+// (non-reentrant) lock would deadlock the auto-install path. The queue
+// wait is bounded: past HEAVY_CHILD_QUEUE_TIMEOUT_MS the waiter fails
+// with an honest HEAVY_CHILD_BUSY error (timedOut marker set, so the
+// compile/lint catch blocks treat it as "check did not complete" and
+// never cache it as a compilation verdict) instead of parking forever.
+// 240 s covers queueing behind one full 180 s build plus a 30 s tsc.
+// The budget is PER CHILD, deliberately (P19-M4): an auto-install
+// (240 s queue + 120 s install) followed by a script (240 s + 180 s)
+// can take ~13 min worst case, and there is no AbortSignal plumbing —
+// a stopped turn's waiter still spawns. Honest BUSY beats OOM; a
+// third waiter behind two builds gets BUSY and retries at the tail.
+// ============================================================================
+export const HEAVY_CHILD_QUEUE_TIMEOUT_MS = 240_000;
+/** R04 win 5: the tsc child is a Go binary (@typescript/native) —
+ * NODE_OPTIONS caps only its JS shim, which execs away. GOMEMLIMIT is
+ * the bound that actually reaches the Go heap; 128 MiB measured with
+ * no slowdown on shop-size fixtures, caps pathological growth. */
+export const TSC_GOMEMLIMIT = '128MiB';
+/** R04 win 4: project build/test children get their own 128 MB
+ * old-space bound instead of inheriting the server's 256 MB via
+ * NODE_OPTIONS passthrough (every node child could otherwise grow a
+ * second 256 MB heap next to the server's). */
+export const HEAVY_CHILD_NODE_OPTIONS = '--max-old-space-size=128';
+
+let heavyChildActive = false;
+interface HeavyChildWaiter {
+  resolve: () => void;
+  cleanup: () => void;
+}
+const heavyChildWaiters: HeavyChildWaiter[] = [];
+
+export interface HeavyChildError extends Error {
+  code?: string | number | null;
+  signal?: string | null;
+  killed?: boolean;
+  timedOut?: boolean;
+  stdout: string;
+  stderr: string;
+}
+
+function heavyChildBusyError(label: string, waitMs: number): HeavyChildError {
+  const err = new Error(
+    `Timed out waiting ${String(waitMs)}ms for the heavy verify/install slot (${label}) — another tsc/build/test/install child is already running on this service; retry in a moment.`,
+  ) as HeavyChildError;
+  err.code = 'HEAVY_CHILD_BUSY';
+  // "Did not complete", never a verdict: execTimedOut() reads this
+  // marker first, so compile/lint report their timeout shape and do
+  // not cache the busy refusal as a compilation failure.
+  err.timedOut = true;
+  err.stdout = '';
+  err.stderr = '';
+  return err;
+}
+
+export function isHeavyChildBusyError(err: unknown): boolean {
+  return isRecord(err) && err.code === 'HEAVY_CHILD_BUSY';
+}
+
+/** Run `fn` holding the single global heavy-child slot (FIFO).
+ * Exported for tests; production callers go through execHeavyChild. */
+export async function withHeavyChildSlot<T>(
+  label: string,
+  fn: () => Promise<T>,
+  opts?: { queueTimeoutMs?: number },
+): Promise<T> {
+  if (heavyChildActive) {
+    const waitMs = opts?.queueTimeoutMs ?? HEAVY_CHILD_QUEUE_TIMEOUT_MS;
+    await new Promise<void>((resolve, reject) => {
+      const waiter: HeavyChildWaiter = { resolve, cleanup: () => {} };
+      // No unref: the caller is actively awaiting this slot — an
+      // unref'd timer lets the process exit with the wait unsettled
+      // when it is the only pending handle (browserWorker precedent).
+      const timer = setTimeout(() => {
+        const at = heavyChildWaiters.indexOf(waiter);
+        if (at < 0) return; // already handed the slot
+        heavyChildWaiters.splice(at, 1);
+        reject(heavyChildBusyError(label, waitMs));
+      }, Math.max(0, waitMs));
+      waiter.cleanup = () => { clearTimeout(timer); };
+      heavyChildWaiters.push(waiter);
+    });
+  }
+  heavyChildActive = true;
+  try {
+    return await fn();
+  } finally {
+    const next = heavyChildWaiters.shift();
+    if (next) {
+      // Hand the slot straight to the FIFO head; keep heavyChildActive
+      // true across the handoff so a newcomer cannot jump the queue.
+      next.cleanup();
+      next.resolve();
+    } else {
+      heavyChildActive = false;
+    }
+  }
+}
+
+/** Child env for the tsc subprocess: scrubbed + GOMEMLIMIT (above). */
+export function tscChildEnv(): Record<string, string | undefined> {
+  return { ...scrubbedChildEnv(), GOMEMLIMIT: TSC_GOMEMLIMIT };
+}
+
+/** Child env for project build/test scripts: scrubbed, CI/NO_COLOR
+ * for deterministic output (unchanged), and NODE_OPTIONS with the
+ * server's --max-old-space-size replaced by the 128 MB child bound —
+ * other inherited flags (e.g. --max-semi-space-size) are preserved. */
+export function projectScriptChildEnv(): Record<string, string | undefined> {
+  const env = scrubbedChildEnv();
+  const tokens = (env.NODE_OPTIONS ?? '').split(/\s+/).filter(Boolean);
+  const kept: string[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    if (/^--max-old-space-size=/.test(tokens[i])) continue;
+    if (tokens[i] === '--max-old-space-size') {
+      // Space-separated form: its numeric value is the next token.
+      if (/^\d+$/.test(tokens[i + 1] ?? '')) i++;
+      continue;
+    }
+    kept.push(tokens[i]);
+  }
+  env.NODE_OPTIONS = [...kept, HEAVY_CHILD_NODE_OPTIONS].join(' ');
+  env.CI = 'true';
+  env.NO_COLOR = '1';
+  return env;
+}
+
+/** Child env for npm install paths: scrubbedChildEnv only — the
+ * allowlist passes PATH, HOME (so ~/.npmrc still applies) and
+ * non-secret npm_config_* exactly as the install tools need; every
+ * other server variable (API keys, FIREBASE_SERVICE_ACCOUNT_JSON,
+ * RENDER_DEPLOY_HOOK_URL, registry auth, …) stays server-side
+ * instead of leaking via full process.env inheritance. No heap cap:
+ * npm's arborist legitimately needs more than the script bound on
+ * large installs, and the semaphore already serialises it. */
+export function installChildEnv(): Record<string, string | undefined> {
+  return scrubbedChildEnv();
+}
+
+interface HeavyChildOptions {
+  cwd: string;
+  timeout: number;
+  env: Record<string, string | undefined>;
+  maxBuffer?: number;
+  queueTimeoutMs?: number;
+  label?: string;
+}
+
+/** Spawn one heavy child under the global slot, in its own process
+ * group (detached on POSIX), so a timeout/maxBuffer kill takes the
+ * WHOLE tree (npm -> sh -> vite/vitest workers) instead of orphaning
+ * grandchildren that keep their RSS (R04 win 8). Error shape mirrors
+ * execFilePromise: stdout/stderr strings, numeric `code` on exit,
+ * `signal`/`killed` on a kill, and the audit-#14 `timedOut` marker
+ * (true only when OUR timeout window elapsed). */
+export async function execHeavyChild(
+  file: string,
+  args: string[],
+  options: HeavyChildOptions,
+): Promise<ExecResult> {
+  return withHeavyChildSlot(
+    options.label ?? file,
+    () => spawnHeavyChild(file, args, options),
+    { queueTimeoutMs: options.queueTimeoutMs },
+  );
+}
+
+function spawnHeavyChild(
+  file: string,
+  args: string[],
+  options: HeavyChildOptions,
+): Promise<ExecResult> {
+  const maxBuffer = options.maxBuffer ?? 1024 * 1024;
+  return new Promise<ExecResult>((resolve, reject) => {
+    const child = spawn(file, args, {
+      cwd: options.cwd,
+      env: options.env,
+      detached: process.platform !== 'win32',
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    const stdoutText = (): string => Buffer.concat(stdoutChunks).toString('utf-8');
+    const stderrText = (): string => Buffer.concat(stderrChunks).toString('utf-8');
+    let timedOut = false;
+    let maxBufferExceeded = false;
+    let weKilled = false;
+    let settled = false;
+    let exitCode: number | null = null;
+    let exitSignal: NodeJS.Signals | null = null;
+    let exited = false;
+
+    const timers: NodeJS.Timeout[] = [];
+    const later = (ms: number, fn: () => void): void => {
+      timers.push(setTimeout(fn, ms));
+    };
+
+    const settle = (err: HeavyChildError | null): void => {
+      if (settled) return;
+      settled = true;
+      for (const timer of timers) clearTimeout(timer);
+      if (err) reject(err);
+      else resolve({ stdout: stdoutText(), stderr: stderrText() });
+    };
+
+    /** Settle from the leader's exit state (used by close, by the
+     * exit+drain path, and by force-release). */
+    const settleFromExit = (): void => {
+      if (exitCode === 0 && !timedOut && !maxBufferExceeded) {
+        settle(null);
+        return;
+      }
+      const stderr = stderrText();
+      const err = new Error(
+        `Command failed: ${file} ${args.join(' ')}${stderr ? `\n${stderr}` : ''}`,
+      ) as HeavyChildError;
+      err.code = maxBufferExceeded ? 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' : exitCode;
+      err.signal = exitSignal;
+      err.killed = weKilled;
+      err.timedOut = timedOut;
+      err.stdout = stdoutText();
+      err.stderr = stderr;
+      settle(err);
+    };
+
+    const killTree = (signal: NodeJS.Signals): void => {
+      if (settled) return; // P19-M2: never signal a possibly-reused pgid
+      weKilled = true;
+      if (child.pid !== undefined && process.platform !== 'win32') {
+        try {
+          process.kill(-child.pid, signal);
+          return;
+        } catch {
+          // Group already gone (or never formed) — fall back to the
+          // direct child below.
+        }
+      }
+      try { child.kill(signal); } catch { /* already exited */ }
+    };
+
+    // SIGTERM first (execFile's timeout signal); a tree that ignores
+    // it gets SIGKILL after a grace window, then a FORCE settle so
+    // the slot can never wedge (P19-H3): a grandchild that setsid's
+    // out of the group while inheriting stdout keeps the pipe open
+    // past leader exit and past SIGKILL, so `close` may never fire.
+    // Single arm (P19-M2): timeout + maxBuffer share one sequence.
+    let killSequenceArmed = false;
+    const armKillSequence = (): void => {
+      if (killSequenceArmed || settled) return;
+      killSequenceArmed = true;
+      killTree('SIGTERM');
+      later(5000, () => {
+        killTree('SIGKILL');
+        later(2000, () => {
+          // Force-release: destroy our ends of the pipes and settle
+          // with whatever exit state we have (timedOut/maxBuffer
+          // shape). The escaped grandchild is orphaned, but the
+          // verify lane is not held hostage by it.
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          child.stdin?.destroy();
+          settleFromExit();
+        });
+      });
+    };
+
+    later(options.timeout, () => {
+      timedOut = true;
+      armKillSequence();
+    });
+
+    const collect = (isStdout: boolean) => (chunk: Buffer): void => {
+      const bytes = isStdout ? stdoutBytes : stderrBytes;
+      // P19-M1: data past an exactly-filled buffer is still overflow
+      // (execFile ERR_CHILD_PROCESS_STDIO_MAXBUFFER), not silent
+      // truncation with a success verdict.
+      if (bytes >= maxBuffer) {
+        if (chunk.length > 0 && !maxBufferExceeded) {
+          maxBufferExceeded = true;
+          armKillSequence();
+        }
+        return;
+      }
+      const room = maxBuffer - bytes;
+      const kept = chunk.length > room ? chunk.subarray(0, room) : chunk;
+      if (isStdout) { stdoutChunks.push(kept); stdoutBytes += kept.length; }
+      else { stderrChunks.push(kept); stderrBytes += kept.length; }
+      if (chunk.length > room && !maxBufferExceeded) {
+        maxBufferExceeded = true;
+        armKillSequence();
+      }
+    };
+    child.stdout?.on('data', collect(true));
+    child.stderr?.on('data', collect(false));
+    // execFile never writes to the child's stdin; close it so a
+    // script reading stdin sees EOF instead of hanging to timeout.
+    child.stdin?.on('error', () => { /* child exited first — EPIPE is not a failure */ });
+    child.stdin?.end();
+
+    child.on('error', (spawnErr: Error & { code?: string }) => {
+      const err = spawnErr as HeavyChildError;
+      err.stdout = stdoutText();
+      err.stderr = stderrText();
+      err.killed = weKilled;
+      err.timedOut = timedOut;
+      settle(err);
+    });
+    child.on('exit', (code: number | null, signal: NodeJS.Signals | null) => {
+      exited = true;
+      exitCode = code;
+      exitSignal = signal;
+      // P19-H3: `close` additionally waits for stdio to drain. If a
+      // setsid'd grandchild inherited stdout, close may never fire
+      // even though the leader is done — settle from the exit state
+      // after a short drain window (output flushed in that window
+      // is still captured; the normal close path wins the race).
+      later(2000, () => {
+        if (settled) return;
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        settleFromExit();
+      });
+    });
+    child.on('close', (code: number | null, signal: NodeJS.Signals | null) => {
+      if (!exited) {
+        exitCode = code;
+        exitSignal = signal;
+      }
+      settleFromExit();
+    });
+  });
+}
+
+// ============================================================================
 // F1: compile/repair-loop tracking & config-edit guard during type errors
 // ============================================================================
 export const REPEATED_COMPILE_FAILURE_NOTE =
@@ -6611,6 +7024,7 @@ export async function tscRunFingerprint(
 export async function runTscNoEmit(
   projectDir: string,
   tsFiles: string[],
+  opts?: { queueTimeoutMs?: number },
 ): Promise<{ stdout: string }> {
   const tscBin = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'node_modules', '.bin', 'tsc');
   const hasTsConfig = await fs.stat(path.join(projectDir, 'tsconfig.json')).then((st) => st.isFile()).catch(() => false);
@@ -6622,19 +7036,21 @@ export async function runTscNoEmit(
       err.stdout = outside;
       throw err;
     }
-    return execFilePromise(tscBin, ['--noEmit', '-p', path.join(projectDir, 'tsconfig.json')], {
+    return execHeavyChild(tscBin, ['--noEmit', '-p', path.join(projectDir, 'tsconfig.json')], {
       cwd: projectDir,
       timeout: 30000,
-      env: scrubbedChildEnv(),
+      env: tscChildEnv(),
+      queueTimeoutMs: opts?.queueTimeoutMs,
+      label: 'tsc --noEmit',
     });
   }
   const hasJsx = tsFiles.some((f) => /\.(?:tsx|jsx)$/i.test(f));
   const argvBytes = tsFiles.reduce((sum, f) => sum + f.length + 1, 0);
   if (argvBytes <= 100_000) {
-    return execFilePromise(
+    return execHeavyChild(
       tscBin,
       ['--noEmit', ...(hasJsx ? ['--jsx', 'react-jsx'] : []), ...tsFiles],
-      { cwd: projectDir, timeout: 30000, env: scrubbedChildEnv() },
+      { cwd: projectDir, timeout: 30000, env: tscChildEnv(), queueTimeoutMs: opts?.queueTimeoutMs, label: 'tsc --noEmit' },
     );
   }
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'nexus-tsc-'));
@@ -6650,10 +7066,12 @@ export async function runTscNoEmit(
         files: tsFiles,
       }),
     );
-    return await execFilePromise(tscBin, ['--noEmit', '-p', tmpConfig], {
+    return await execHeavyChild(tscBin, ['--noEmit', '-p', tmpConfig], {
       cwd: projectDir,
       timeout: 30000,
-      env: scrubbedChildEnv(),
+      env: tscChildEnv(),
+      queueTimeoutMs: opts?.queueTimeoutMs,
+      label: 'tsc --noEmit',
     });
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
@@ -6752,6 +7170,7 @@ export type EnsureDepsInstalledResult =
 export async function ensureDepsInstalled(
   projectDir: string,
   sessionId?: string,
+  opts?: { queueTimeoutMs?: number },
 ): Promise<EnsureDepsInstalledResult> {
   const pkgPath = path.join(projectDir, 'package.json');
   const lockPath = path.join(projectDir, 'package-lock.json');
@@ -6803,13 +7222,18 @@ export async function ensureDepsInstalled(
   };
 
   try {
-    await execFilePromise('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--prefix', projectDir], { cwd: projectDir, timeout: 120000 });
+    await execHeavyChild('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--prefix', projectDir], { cwd: projectDir, timeout: 120000, env: installChildEnv(), queueTimeoutMs: opts?.queueTimeoutMs, label: 'npm install' });
     const depsError = await verifyDepsInstall();
     if (depsError) return { success: false, message: depsError };
     invalidateProjectCheckCache(projectDir);
     invalidateTscRunCache(projectDir);
     return { success: true, message: `Installed package.json dependencies in ${projectDir}.` };
   } catch (firstErr: unknown) {
+    // RAM S04: queue-wait expiry is not an install failure — name the
+    // busy slot honestly instead of "npm install failed".
+    if (isHeavyChildBusyError(firstErr)) {
+      return { success: false, message: `Cannot install — ${firstErr instanceof Error ? firstErr.message : String(firstErr)}` };
+    }
     const firstMessage = firstErr instanceof Error ? firstErr.message : String(firstErr);
     const firstStderr = firstErr instanceof Error && 'stderr' in firstErr && typeof firstErr.stderr === 'string' ? firstErr.stderr : '';
     const firstStdout = firstErr instanceof Error && 'stdout' in firstErr && typeof firstErr.stdout === 'string' ? firstErr.stdout : '';
@@ -6818,13 +7242,16 @@ export async function ensureDepsInstalled(
       return { success: false, message: `npm install failed: ${firstMessage}`, output: firstStderr || firstStdout || firstMessage };
     }
     try {
-      await execFilePromise('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--legacy-peer-deps', '--prefix', projectDir], { cwd: projectDir, timeout: 120000 });
+      await execHeavyChild('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--legacy-peer-deps', '--prefix', projectDir], { cwd: projectDir, timeout: 120000, env: installChildEnv(), queueTimeoutMs: opts?.queueTimeoutMs, label: 'npm install' });
       const depsError = await verifyDepsInstall();
       if (depsError) return { success: false, message: depsError };
       invalidateProjectCheckCache(projectDir);
       invalidateTscRunCache(projectDir);
       return { success: true, message: `Installed dependencies with --legacy-peer-deps in ${projectDir}.` };
     } catch (legacyErr: unknown) {
+      if (isHeavyChildBusyError(legacyErr)) {
+        return { success: false, message: `Cannot install — ${legacyErr instanceof Error ? legacyErr.message : String(legacyErr)}` };
+      }
       const message = legacyErr instanceof Error ? legacyErr.message : String(legacyErr);
       const stderr = legacyErr instanceof Error && 'stderr' in legacyErr && typeof legacyErr.stderr === 'string' ? legacyErr.stderr : '';
       return { success: false, message: `npm install failed: ${message}`, output: stderr || message };
@@ -6840,7 +7267,7 @@ export async function ensureDepsInstalled(
 export async function runProjectScript(
   kind: ProjectScriptKind,
   execCtx?: ToolExecutionContext,
-  opts?: { timeoutMs?: number },
+  opts?: { timeoutMs?: number; queueTimeoutMs?: number },
 ): Promise<ProjectScriptResult | { error: string }> {
   const startedAt = Date.now();
   const ownerRefusal = modelToolOwnerRefusal(execCtx);
@@ -6872,11 +7299,14 @@ export async function runProjectScript(
   const hasLocalNodeModules = await fs.stat(path.join(projectDir, 'node_modules')).then((s) => s.isDirectory()).catch(() => false);
   let autoInstalled = false;
   if (!hasLocalNodeModules || 'noRunner' in runner) {
-    const inst = await ensureDepsInstalled(projectDir, execCtx?.sessionId);
+    const inst = await ensureDepsInstalled(projectDir, execCtx?.sessionId, { queueTimeoutMs: opts?.queueTimeoutMs });
     if (!inst.success) {
       return {
         success: false,
-        message: `Cannot run ${kind} — automatic install failed: ${inst.message}`,
+        // Busy-slot refusal already names the cause — don't double-wrap.
+        message: inst.message.includes('heavy verify/install slot')
+          ? `Cannot run ${kind} — ${inst.message}`
+          : `Cannot run ${kind} — automatic install failed: ${inst.message}`,
         output: tailProjectScriptOutput(inst.output ?? ''),
         exitCode: -1,
         durationMs: Date.now() - startedAt,
@@ -6898,15 +7328,31 @@ export async function runProjectScript(
   let combined = '';
   let exitCode = 0;
   let timedOut = false;
+  let outputExceeded = false;
   try {
-    const { stdout, stderr } = await execFilePromise(runner.command, runner.argv, {
+    const { stdout, stderr } = await execHeavyChild(runner.command, runner.argv, {
       cwd: projectDir,
       timeout: timeoutMs,
       maxBuffer: RUN_SCRIPT_MAX_BUFFER_BYTES,
-      env: { ...scrubbedChildEnv(), CI: 'true', NO_COLOR: '1' },
+      env: projectScriptChildEnv(),
+      queueTimeoutMs: opts?.queueTimeoutMs,
+      label: `run_${kind}`,
     });
     combined = `${stdout || ''}${stderr ? `\n${stderr}` : ''}`;
   } catch (runErr: unknown) {
+    // RAM S04: the script never started because the single heavy-child
+    // slot stayed busy past the queue wait — honest exitCode -1 (the
+    // "command never started" shape), not a script failure verdict.
+    if (isHeavyChildBusyError(runErr)) {
+      return {
+        success: false,
+        message: `Cannot run ${kind} — ${runErr instanceof Error ? runErr.message : String(runErr)}`,
+        output: '',
+        exitCode: -1,
+        durationMs: Date.now() - startedAt,
+        command: commandLabel,
+      };
+    }
     const stdout = runErr instanceof Error && 'stdout' in runErr && typeof runErr.stdout === 'string' ? runErr.stdout : '';
     const stderr = runErr instanceof Error && 'stderr' in runErr && typeof runErr.stderr === 'string' ? runErr.stderr : '';
     const message = runErr instanceof Error ? runErr.message : String(runErr);
@@ -6918,7 +7364,11 @@ export async function runProjectScript(
     // prints "timed out" into stderr, which the old /timed out/i test
     // misreported as a 120s tool timeout.
     const killed = runErr instanceof Error && 'killed' in runErr && (runErr as { killed?: unknown }).killed === true;
-    timedOut = code === 'ETIMEDOUT' || killed;
+    // P19-M5: a maxBuffer kill also sets killed:true but is not a
+    // timeout — the heavy-child error distinguishes it by code and
+    // by its timedOut marker; report it as what it is.
+    outputExceeded = code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
+    timedOut = !outputExceeded && (code === 'ETIMEDOUT' || killed);
     exitCode = typeof code === 'number' ? code : 1;
   }
   const durationMs = Date.now() - startedAt;
@@ -6927,7 +7377,11 @@ export async function runProjectScript(
   const countsNote = counts.passed !== undefined || counts.failed !== undefined
     ? ` (${counts.passed !== undefined ? `${String(counts.passed)} passed` : ''}${counts.passed !== undefined && counts.failed !== undefined ? ', ' : ''}${counts.failed !== undefined ? `${String(counts.failed)} failed` : ''})`
     : '';
-  const timeoutNote = timedOut ? ` — timed out after ${String(timeoutMs)}ms` : '';
+  const timeoutNote = timedOut
+    ? ` — timed out after ${String(timeoutMs)}ms`
+    : outputExceeded
+      ? ' — output exceeded the buffer cap and the process was killed'
+      : '';
   const autoInstallNote = autoInstalled ? ' (dependencies auto-installed)' : '';
 
   let repeatedFailure = false;
@@ -7155,6 +7609,17 @@ async function runCompileAppletCheckInner(
     // covers the killed/ETIMEDOUT shapes (VER-L3(b)).
     if (execTimedOut(compErr)) {
       if (execCtx?.sessionId) recordCompileVerdict(execCtx.sessionId, { ok: false, typeErrors: false, atMs: Date.now() });
+      // P19-M3: busy-slot queue expiry is not a 30 s tsc timeout —
+      // tsc never ran; name the real cause (timedOut shape kept so
+      // the verdict is never cached).
+      if (isHeavyChildBusyError(compErr)) {
+        return {
+          success: false,
+          message: 'tsc did not run — another verify/install child is already running (heavy-child slot busy); retry in a moment',
+          output,
+          timedOut: true,
+        };
+      }
       return {
         success: false,
         message: 'tsc timed out after 30s',
@@ -8342,7 +8807,7 @@ export async function executeServerTool(
         const argv = ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--prefix', owned.dir, ...(toolArgs.IsDevDependency || toolArgs.isDev ? ['-D'] : []), ...stringPackages];
 
         try {
-          const { stdout } = await execFilePromise('npm', argv, { cwd: owned.dir, timeout: 120000 });
+          const { stdout } = await execHeavyChild('npm', argv, { cwd: owned.dir, timeout: 120000, env: installChildEnv(), label: 'npm install' });
           // Post-install verification (BVF §3 step 1): exit 0 alone used
           // to be reported as success while the packages had landed in
           // the repo root. Every requested name must exist under the
@@ -8367,6 +8832,9 @@ export async function executeServerTool(
             stdout: stdout.trim()
           };
         } catch (instErr: unknown) {
+          if (isHeavyChildBusyError(instErr)) {
+            return { error: `Cannot install — ${instErr instanceof Error ? instErr.message : String(instErr)}` };
+          }
           const message = instErr instanceof Error ? instErr.message : String(instErr);
           const stderr = instErr instanceof Error && 'stderr' in instErr && typeof instErr.stderr === 'string' ? instErr.stderr : undefined;
           return { error: `npm install failed: ${message}`, stderr };
@@ -8458,7 +8926,7 @@ export async function executeServerTool(
             : null;
         };
         try {
-          const { stdout } = await execFilePromise('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--prefix', installDir], { cwd: installDir, timeout: 120000 });
+          const { stdout } = await execHeavyChild('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--prefix', installDir], { cwd: installDir, timeout: 120000, env: installChildEnv(), label: 'npm install' });
           const depsError = await verifyDepsInstall();
           if (depsError) return { error: depsError };
           // BVF compile (plan §3 step 3a): a successful install changed
@@ -8474,6 +8942,9 @@ export async function executeServerTool(
           }
           return { success: true, message: `Installed all package.json dependencies via npm install (${installDir}).`, stdout: stdout.trim() };
         } catch (firstErr: unknown) {
+          if (isHeavyChildBusyError(firstErr)) {
+            return { error: `Cannot install — ${firstErr instanceof Error ? firstErr.message : String(firstErr)}` };
+          }
           // M6: the second full install with --legacy-peer-deps only
           // helps for an actual peer-dependency conflict — retry only
           // when the first failure's output names one; anything else
@@ -8486,7 +8957,7 @@ export async function executeServerTool(
             return { error: `npm install failed: ${firstMessage}`, stderr: firstStderr || undefined };
           }
           try {
-            const { stdout } = await execFilePromise('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--legacy-peer-deps', '--prefix', installDir], { cwd: installDir, timeout: 120000 });
+            const { stdout } = await execHeavyChild('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--legacy-peer-deps', '--prefix', installDir], { cwd: installDir, timeout: 120000, env: installChildEnv(), label: 'npm install' });
             const depsError = await verifyDepsInstall();
             if (depsError) return { error: depsError };
             // BVF compile (plan §3 step 3a): same invalidation as the
@@ -8500,6 +8971,9 @@ export async function executeServerTool(
             }
             return { success: true, message: `Installed dependencies with --legacy-peer-deps (${installDir}).`, stdout: stdout.trim() };
           } catch (legacyErr: unknown) {
+            if (isHeavyChildBusyError(legacyErr)) {
+              return { error: `Cannot install — ${legacyErr instanceof Error ? legacyErr.message : String(legacyErr)}` };
+            }
             const message = legacyErr instanceof Error ? legacyErr.message : String(legacyErr);
             const stderr = legacyErr instanceof Error && 'stderr' in legacyErr && typeof legacyErr.stderr === 'string' ? legacyErr.stderr : undefined;
             return { error: `npm install failed: ${message}`, stderr };
@@ -8603,6 +9077,14 @@ export async function executeServerTool(
           // lint error. Timeouts are not cached, so a retry re-runs.
           // Detection via execTimedOut (VER-L3(b) shapes).
           if (execTimedOut(lintErr)) {
+            if (isHeavyChildBusyError(lintErr)) {
+              return {
+                success: false,
+                message: 'tsc did not run — another verify/install child is already running (heavy-child slot busy); retry in a moment',
+                output,
+                timedOut: true,
+              };
+            }
             return {
               success: false,
               message: 'tsc timed out after 30s',
