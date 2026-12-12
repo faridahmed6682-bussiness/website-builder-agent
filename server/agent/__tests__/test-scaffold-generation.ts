@@ -98,6 +98,13 @@ try {
     assert.ok(devDeps.vite, 'vite devDependency present');
     assert.ok(devDeps['@vitejs/plugin-react'], '@vitejs/plugin-react devDependency present');
     assert.ok(devDeps.typescript, 'typescript devDependency present');
+    // P13: toolchain ranges must match the worker/repo majors, else the
+    // remote-verify range gate fail-closes to a cold install every time.
+    // typescript stays declared (standalone `tsc` build needs it) as the
+    // same TS6 alias the repo uses.
+    assert.equal(devDeps.typescript, 'npm:@typescript/typescript6@^6.0.2');
+    assert.equal(devDeps.vite, '^8.3.0');
+    assert.equal(devDeps['@vitejs/plugin-react'], '^6.1.1');
     // R2-P3-S30-M1: react/react-dom ship no TS declarations, so the
     // scaffold's own `tsc --noEmit` build fails standalone (outside this
     // repo's node_modules) without the React type packages.

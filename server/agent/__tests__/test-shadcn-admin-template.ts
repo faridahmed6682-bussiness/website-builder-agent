@@ -98,6 +98,14 @@ await check('firebase.json points at the shipped rules/indexes and .env.example 
   }
 });
 
+await check('toolchain ranges match worker/repo majors (P13 remote-verify gate)', async () => {
+  const files = await readProjectTemplateFiles('shadcn-admin');
+  const pkg = JSON.parse(files['package.json']) as { devDependencies: Record<string, string> };
+  assert.strictEqual(pkg.devDependencies.typescript, 'npm:@typescript/typescript6@^6.0.2');
+  assert.strictEqual(pkg.devDependencies.vite, '^8.3.0');
+  assert.strictEqual(pkg.devDependencies['@vitejs/plugin-react'], '^6.1.1');
+});
+
 await check('shadcn-admin template compiles cleanly with real tsc --noEmit and vite build', async () => {
   const repoRoot = process.cwd();
   const tplDir = path.resolve(repoRoot, 'server/agent/templates/shadcn-admin');
