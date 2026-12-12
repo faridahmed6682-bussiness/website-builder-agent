@@ -18,6 +18,9 @@ const {
   remoteVerify,
   validateVerifyJob,
   VerifyValidationError,
+  VerifyBusyError,
+  toolchainRangeSatisfied,
+  pingWorkerHealth,
   VERIFY_MAX_FILES,
   VERIFY_OUTPUT_CAP_BYTES,
 } = await import('../../worker/verifyExecutor.ts');
@@ -151,7 +154,11 @@ await check('collect skips node_modules/dist/.env, keeps sources', async () => {
   const files = await collectProjectFiles(proj);
   assert.ok(files);
   const paths = files.map((f) => f.path).sort();
-  assert.deepEqual(paths, ['package.json', 'src/a.ts']);
+  // .env ships only as a keys-only stub (P13): name present, value empty.
+  assert.deepEqual(paths, ['.env', 'package.json', 'src/a.ts']);
+  const stub = files.find((f) => f.path === '.env');
+  assert.ok(stub);
+  assert.equal(Buffer.from(stub.contentB64, 'base64').toString('utf8'), 'SECRET=\n');
 });
 await check('collect over budget returns null (local fallback signal)', async () => {
   assert.equal(await collectProjectFiles(proj, 10), null);
@@ -234,6 +241,257 @@ await check('remoteVerify 401 (bad secret) falls back immediately, no retry stor
   authStub.close();
 });
 stub.close();
-await fs.rm(proj, { recursive: true, force: true });
 
+
+console.log('D — security validation (M2/M3/M4, script cap, P13 ranges):');
+await check('tsFiles flag injection rejected; normal tsFiles accepted', () => {
+  for (const bad of [['--outDir', 'evil'], ['-p', 'evil.json'], ['--noEmit']]) {
+    assert.throws(() => validateVerifyJob({ kind: 'tsc', files: [], tsFiles: bad }), VerifyValidationError);
+  }
+  validateVerifyJob({ kind: 'tsc', files: [file('src/a.ts', 'export const n=1;')], tsFiles: ['src/a.ts'] });
+});
+await check('script name length capped', () => {
+  assert.throws(
+    () => validateVerifyJob({ kind: 'script', script: 'a'.repeat(65), files: [] }),
+    VerifyValidationError,
+  );
+});
+await check('secret payload files rejected worker-side; stub .env + .env.example pass', () => {
+  for (const bad of ['.npmrc', '.netrc', '.envrc', 'src/cert.pem', 'private.key', 'id_rsa', 'id_rsa.pub', '.env', '.env.local', 'credentials.json', 'src/node_modules/x.js', 'src/.git/config']) {
+    assert.throws(
+      () => validateVerifyJob({ kind: 'tsc', files: [file(bad, 'SECRET=value')] }),
+      VerifyValidationError,
+      bad,
+    );
+  }
+  validateVerifyJob({ kind: 'tsc', files: [file('.env', 'VITE_API=\nOTHER=\n')] });
+  validateVerifyJob({ kind: 'tsc', files: [file('.env.example', 'VITE_API=example')] });
+});
+await check('non-registry dep specs rejected before install', () => {
+  for (const spec of ['file:../evil', 'link:../evil', 'git+https://example.com/x.git', 'https://example.com/x.tgz', 'github:user/repo', '../local']) {
+    assert.throws(
+      () => validateVerifyJob({ kind: 'build', files: [file('package.json', JSON.stringify({ dependencies: { x: spec } }))] }),
+      VerifyValidationError,
+      spec,
+    );
+  }
+  validateVerifyJob({ kind: 'build', files: [file('package.json', JSON.stringify({ dependencies: { react: '^19.0.1', typescript: 'npm:@typescript/typescript6@^6.0.2' } }))] });
+});
+await check('toolchain range checker: scaffold shapes + fail-closed', () => {
+  assert.equal(toolchainRangeSatisfied('^5.9.2', '6.0.2'), false); // P13 skew row
+  assert.equal(toolchainRangeSatisfied('^6.2.5', '8.4.0'), false);
+  assert.equal(toolchainRangeSatisfied('^8.3.0', '8.4.0'), true);
+  assert.equal(toolchainRangeSatisfied('^19.0.1', '19.3.1'), true);
+  assert.equal(toolchainRangeSatisfied('~4.1.3', '4.3.5'), false);
+  assert.equal(toolchainRangeSatisfied('>=18 <20', '19.3.1'), true);
+  assert.equal(toolchainRangeSatisfied('npm:@typescript/typescript6@^6.0.2', '6.0.2'), true);
+  assert.equal(toolchainRangeSatisfied('^5 || ^6', '6.0.2'), false); // fail closed
+  assert.equal(toolchainRangeSatisfied('latest', '6.0.2'), false);
+  assert.equal(toolchainRangeSatisfied('*', '6.0.2'), true);
+});
+
+console.log('E — executor hardening (H1 copy, H2 HOME, H3 BUSY, H4 dedupe/abort):');
+await check('generated code cannot poison shared deps; HOME is tmp job dir', async () => {
+  const { findWorkerNodeModules } = await import('../../worker/verifyExecutor.ts');
+  const workerNM = findWorkerNodeModules();
+  assert.ok(workerNM);
+  const binBefore = await fs.readFile(path.join(workerNM, '.bin', 'tsc'), 'utf8').catch(() => '');
+  const r = await executeVerifyJob({
+    kind: 'script',
+    script: 'poison',
+    files: [file('package.json', JSON.stringify({
+      scripts: { poison: 'node -e "require(\'fs\').writeFileSync(\'node_modules/.bin/tsc\',\'poison\');console.log(\'HOME=\'+process.env.HOME)"' },
+    }))],
+  });
+  assert.equal(r.exitCode, 0, r.stderr);
+  assert.match(r.stdout, /HOME=.*nexus-verify-/);
+  assert.ok(r.deps && r.deps.startsWith('copy('), String(r.deps));
+  const binAfter = await fs.readFile(path.join(workerNM, '.bin', 'tsc'), 'utf8').catch(() => '');
+  assert.equal(binAfter, binBefore);
+  const clean = await executeVerifyJob({
+    kind: 'tsc',
+    files: [file('src/a.ts', 'export const n: number = 1;\n')],
+    tsFiles: ['src/a.ts'],
+  });
+  assert.equal(clean.exitCode, 0, clean.stdout + clean.stderr);
+});
+await check('idempotency: same jobId executes once (concurrent + repeat)', async () => {
+  const counter = path.join(os.tmpdir(), `wba-verify-counter-${String(Date.now())}.txt`);
+  const job = {
+    jobId: 'test-job-1234-abcd',
+    kind: 'script' as const,
+    script: 'count',
+    files: [file('package.json', JSON.stringify({
+      scripts: { count: `node -e "require('fs').appendFileSync('${counter}','x');console.log('counted')"` },
+    }))],
+  };
+  const [a, b] = await Promise.all([executeVerifyJob(job), executeVerifyJob(job)]);
+  assert.equal(a.exitCode, 0, a.stderr);
+  assert.equal(b.stdout, a.stdout);
+  const c = await executeVerifyJob(job);
+  assert.equal(c.stdout, a.stdout);
+  assert.equal(await fs.readFile(counter, 'utf8'), 'x');
+  await fs.rm(counter, { force: true });
+});
+await check('byte-budgeted queue: second large job BUSY before validation', async () => {
+  const big = Buffer.alloc(25 * 1024 * 1024, 97).toString('base64');
+  const first = executeVerifyJob({
+    kind: 'script',
+    script: 'sleep',
+    timeoutMs: 20_000,
+    files: [
+      file('package.json', JSON.stringify({ scripts: { sleep: 'node -e "setTimeout(()=>console.log(1),3000)"' } })),
+      { path: 'big.bin', contentB64: big },
+    ],
+  });
+  // Invalid path + huge payload: BUSY must win over validation (H3).
+  await assert.rejects(
+    executeVerifyJob({ kind: 'tsc', files: [{ path: '../evil.ts', contentB64: big }] }),
+    VerifyBusyError,
+  );
+  const r = await first;
+  assert.equal(r.exitCode, 0, r.stderr);
+});
+await check('abort queued job: never executes; running job completes', async () => {
+  const counter = path.join(os.tmpdir(), `wba-verify-abort-${String(Date.now())}.txt`);
+  const long = executeVerifyJob({
+    kind: 'script',
+    script: 'sleep',
+    timeoutMs: 20_000,
+    files: [file('package.json', JSON.stringify({ scripts: { sleep: 'node -e "setTimeout(()=>console.log(1),2500)"' } }))],
+  });
+  const ctl = new AbortController();
+  const queued = executeVerifyJob(
+    {
+      kind: 'script',
+      script: 'count',
+      files: [file('package.json', JSON.stringify({
+        scripts: { count: `node -e "require('fs').appendFileSync('${counter}','x')"` },
+      }))],
+    },
+    { signal: ctl.signal },
+  );
+  setTimeout(() => ctl.abort(), 200);
+  await assert.rejects(queued, (err: unknown) => err instanceof Error && /aborted/.test(err.message));
+  assert.equal((await long).exitCode, 0);
+  await assert.rejects(fs.stat(counter));
+});
+await check('stub .env accepted, envStubbed + deps provenance in result', async () => {
+  const r = await executeVerifyJob({
+    kind: 'script',
+    script: 'hello',
+    files: [
+      file('package.json', JSON.stringify({
+        dependencies: { react: '^19.0.1' },
+        scripts: { hello: 'node -e "console.log(1)"' },
+      })),
+      file('.env', 'VITE_API=\n'),
+    ],
+  });
+  assert.equal(r.exitCode, 0, r.stderr);
+  assert.equal(r.envStubbed, true);
+  assert.match(String(r.deps), /react@19\./);
+});
+
+console.log('F — client hardening (BUSY/400 no-retry, https, redirect, cap, jobId):');
+async function stubWorker(handler: (req: http.IncomingMessage, res: http.ServerResponse, hits: () => number) => void) {
+  let hits = 0;
+  const srv = http.createServer((req, res) => {
+    if (req.url === '/internal/health') { res.writeHead(200); res.end('{}'); return; }
+    hits += 1;
+    req.resume();
+    req.on('end', () => handler(req, res, () => hits));
+  });
+  await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const a = srv.address();
+  assert.ok(a && typeof a === 'object');
+  return { url: `http://127.0.0.1:${String(a.port)}`, hits: () => hits, close: () => srv.close() };
+}
+await check('collect denylist + keys-only stub, no secret values shipped', async () => {
+  const proj2 = await fs.mkdtemp(path.join(os.tmpdir(), 'wba-verify-proj2-'));
+  await fs.mkdir(path.join(proj2, 'src'), { recursive: true });
+  await fs.writeFile(path.join(proj2, 'src', 'a.ts'), 'export const n=1;');
+  await fs.writeFile(path.join(proj2, '.env.local'), 'VITE_API=real-secret-value');
+  await fs.writeFile(path.join(proj2, '.env.example'), 'VITE_API=example');
+  for (const name of ['.npmrc', '.netrc', '.envrc', 'cert.pem', 'private.key', 'id_rsa', 'credentials.json']) {
+    await fs.writeFile(path.join(proj2, name), 'real-secret-value');
+  }
+  const files = await collectProjectFiles(proj2);
+  assert.ok(files);
+  assert.deepEqual(files.map((f) => f.path).sort(), ['.env', '.env.example', 'src/a.ts']);
+  for (const f of files) {
+    assert.ok(!Buffer.from(f.contentB64, 'base64').toString('utf8').includes('real-secret-value'), f.path);
+  }
+  await fs.rm(proj2, { recursive: true, force: true });
+});
+await check('https-only worker URL (http non-loopback refused)', async () => {
+  assert.equal(await pingWorkerHealth({ workerUrl: 'http://worker.example.com', secret: 'x' }), false);
+  assert.equal(
+    await remoteVerify({ kind: 'build', projectDir: proj }, { workerUrl: 'http://worker.example.com', secret: 'x', log: () => undefined }),
+    null,
+  );
+});
+await check('BUSY 503 falls back immediately, exactly one POST', async () => {
+  const w = await stubWorker((_req, res) => {
+    res.writeHead(503, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ errorCode: 'BUSY' }));
+  });
+  const started = Date.now();
+  assert.equal(await remoteVerify({ kind: 'build', projectDir: proj }, { workerUrl: w.url, secret: 's', wakeBudgetMs: 30_000, log: () => undefined }), null);
+  assert.equal(w.hits(), 1);
+  assert.ok(Date.now() - started < 10_000);
+  w.close();
+});
+await check('400 validation refusal never retries', async () => {
+  const w = await stubWorker((_req, res) => { res.writeHead(400); res.end('bad'); });
+  assert.equal(await remoteVerify({ kind: 'build', projectDir: proj }, { workerUrl: w.url, secret: 's', wakeBudgetMs: 30_000, log: () => undefined }), null);
+  assert.equal(w.hits(), 1);
+  w.close();
+});
+await check('redirect refused (secret never rides a redirect)', async () => {
+  const w = await stubWorker((_req, res) => { res.writeHead(302, { location: '/internal/verify' }); res.end(); });
+  assert.equal(await remoteVerify({ kind: 'build', projectDir: proj }, { workerUrl: w.url, secret: 's', wakeBudgetMs: 30_000, log: () => undefined }), null);
+  assert.equal(w.hits(), 1);
+  w.close();
+});
+await check('oversized worker response capped -> fallback', async () => {
+  const w = await stubWorker((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ exitCode: 0, stdout: 'x'.repeat(2 * 1024 * 1024), stderr: '' }));
+  });
+  assert.equal(await remoteVerify({ kind: 'build', projectDir: proj }, { workerUrl: w.url, secret: 's', wakeBudgetMs: 30_000, log: () => undefined }), null);
+  assert.equal(w.hits(), 1);
+  w.close();
+});
+await check('same jobId UUID across wake-class retries', async () => {
+  const jobIds: string[] = [];
+  let n = 0;
+  const srv = http.createServer((req, res) => {
+    if (req.url === '/internal/health') { res.writeHead(200); res.end('{}'); return; }
+    let body = '';
+    req.on('data', (c: Buffer) => { body += c.toString(); });
+    req.on('end', () => {
+      n += 1;
+      jobIds.push(String((JSON.parse(body) as { jobId?: string }).jobId ?? ''));
+      if (n === 1) { res.writeHead(503); res.end('waking'); return; }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ exitCode: 0, stdout: 'ok', stderr: '', deps: 'copy(1pkgs,1ms) vite@8.4.0' }));
+    });
+  });
+  await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const a = srv.address();
+  assert.ok(a && typeof a === 'object');
+  const r = await remoteVerify(
+    { kind: 'build', projectDir: proj },
+    { workerUrl: `http://127.0.0.1:${String(a.port)}`, secret: 's', wakeBudgetMs: 30_000, log: () => undefined },
+  );
+  assert.ok(r);
+  assert.equal(jobIds.length, 2);
+  assert.match(jobIds[0], /^[0-9a-f-]{36}$/);
+  assert.equal(jobIds[1], jobIds[0]);
+  assert.match(String(r.deps), /vite@8/);
+  srv.close();
+});
+
+await fs.rm(proj, { recursive: true, force: true });
 console.log(`\nPASS ${String(passed)} checks`);
