@@ -190,6 +190,31 @@ check('README \u00a716 suite description names verify-templates-step11 (R2-P3-S3
   assert.ok(readme.includes('scripts/verify-templates-step11.ts'), 'README \u00a716 must name scripts/verify-templates-step11.ts as part of npm test');
 });
 
+check('README \u00a718 documents the two-service split without claiming live proof (RAM B3)', () => {
+  // The split env names must be declared in render.yaml and documented in
+  // README \u00a72/\u00a718 (names only), the worker start/health paths must be
+  // stated, and the safety-critical operator steps (Auto Sync off +
+  // manual-sync diff check before Blueprint adopt, shared 750h, no
+  // keep-alive, rollback = unset WORKER_URL) must not be edited away.
+  for (const v of ['SERVICE_ROLE', 'WORKER_URL', 'WORKER_SHARED_SECRET']) {
+    assert.ok(renderYaml.includes(`- key: ${v}`), `render.yaml must declare ${v}`);
+    assert.ok(readme.includes(`\`${v}\``), `README must document ${v} (names only)`);
+  }
+  assert.ok(readme.includes('## 18. Two-service deployment'), 'README must carry \u00a718');
+  assert.ok(readme.includes('node dist-server/worker.js'), 'README \u00a718 must state the worker start command');
+  assert.ok(readme.includes('/internal/health'), 'README \u00a718 must state the worker health path');
+  assert.ok(readme.includes('Turn Auto Sync OFF'), 'README \u00a718 must warn to turn Blueprint Auto Sync off before the adopt sync');
+  assert.ok(readme.includes('manual sync and read the diff'), 'README \u00a718 must require the manual-sync diff check');
+  assert.ok(readme.includes('750 free instance-hours/month are **shared**'), 'README \u00a718 must state the shared 750h pool');
+  assert.ok(readme.includes('No keep-alive pingers'), 'README \u00a718 must forbid keep-alive pingers');
+  assert.ok(readme.includes('unset `WORKER_URL` on the API service'), 'README \u00a718 rollback must be unset WORKER_URL');
+  assert.ok(readme.includes('not**\n> a claim that the split has been live-verified'), 'README \u00a718 must not claim live proof');
+  // Contradictory one-service / keep-alive lines from before the split.
+  for (const stale of ['No second service to deploy.', '`render.yaml` (one service)', 'need a keep-alive']) {
+    assert.ok(!readme.includes(stale), `README must not still say "${stale}"`);
+  }
+});
+
 if (failures.length > 0) {
   console.error(`readme-counts: ${String(failures.length)}/${String(checks)} checks failed:`);
   for (const f of failures) console.error(`  - ${f}`);
