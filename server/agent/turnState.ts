@@ -711,8 +711,20 @@ function sanitizeCheckpoint(
  * fields (teamStatuses: [null], actionSteps: "x", modifiedFiles:
  * "abc") threw on replay/sanitise or replayed per character. Strict
  * on identity + status; tolerant defaults elsewhere. Unknown extra
- * fields are preserved (forward compatibility), known fields always
- * win with their normalised form. Exported for tests. */
+ * fields are preserved while small (forward compatibility), known
+ * fields always win with their normalised form. Exported for tests.
+ *
+ * AUDIT3 H5: the load path must keep the same 256 KB finalized-record
+ * guarantee as the write path. The old body spread `...value` whole —
+ * unknown extras and the id/model string fields (turnId, sessionId,
+ * ownerKey, googleSub, jobId, selectedModel, preferredProvider,
+ * coderEngine, origin, stickyKeyId) re-entered RAM uncapped, so a
+ * legacy/hand-grown/corrupt checkpoint or an older-build cloud doc
+ * defeated the budget. Now extras go through boundedExtras, every
+ * string field gets the same cap sanitizeRecordForDisk applies, and
+ * a TERMINAL record is budget-enforced before it is returned (a
+ * running record keeps the wider live caps so a resume loses
+ * nothing, exactly like saveTurnCheckpoint). */
 export function normalizePersistedTurnRecord(value: unknown): PersistedTurnRecord | null {
   if (!isRecord(value)) return null;
   if (typeof value.turnId !== 'string' || !value.turnId) return null;
@@ -723,19 +735,20 @@ export function normalizePersistedTurnRecord(value: unknown): PersistedTurnRecor
     Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
   const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
   const str = (v: unknown, fallback = ''): string => (typeof v === 'string' ? v : fallback);
-  const optStr = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined);
+  // H5: id/model fields get the same plain caps as sanitizeRecordForDisk.
+  const optStr = (v: unknown, maxLen: number): string | undefined => capPlainOptional(v, maxLen);
   // RAM S09: the checkpoint goes through the same capped sanitizer as
   // the write path (list entry lengths, tail/tool-call counts, bounded
   // extras) so a legacy/hand-grown checkpoint cannot re-enter RAM whole.
   const checkpoint = isRecord(value.checkpoint)
     ? sanitizeCheckpoint(value.checkpoint as unknown as TurnCheckpointSnapshot)
     : undefined;
-  return {
-    ...value,
-    turnId: value.turnId,
-    sessionId: value.sessionId,
-    ownerKey: str(value.ownerKey, 'legacy'),
-    mode: str(value.mode, 'general'),
+  const normalized = {
+    ...boundedExtras(value, RECORD_KEYS),
+    turnId: capPlain(value.turnId, 200),
+    sessionId: capPlain(value.sessionId, 512),
+    ownerKey: capPlain(value.ownerKey, 512) || 'legacy',
+    mode: capPlain(value.mode, 64) || 'general',
     prompt: str(value.prompt).slice(0, 8000),
     status: value.status as TurnStatus,
     startedAt: num(value.startedAt),
@@ -758,18 +771,28 @@ export function normalizePersistedTurnRecord(value: unknown): PersistedTurnRecor
     finalError: scrubOptionalText(value.finalError, 2000),
     terminalEvent: sanitizeTerminalEvent(isRecord(value.terminalEvent) ? value.terminalEvent : undefined),
     // Optional typed fields: wrong types read as absent, never cast.
-    googleSub: typeof value.googleSub === 'string' || value.googleSub === null ? value.googleSub : undefined,
-    jobId: optStr(value.jobId),
-    selectedModel: optStr(value.selectedModel),
-    preferredProvider: optStr(value.preferredProvider),
+    googleSub:
+      typeof value.googleSub === 'string'
+        ? value.googleSub.slice(0, 200)
+        : value.googleSub === null
+          ? null
+          : undefined,
+    jobId: optStr(value.jobId, 200),
+    selectedModel: optStr(value.selectedModel, 200),
+    preferredProvider: optStr(value.preferredProvider, 64),
     developerPersona: scrubOptionalText(value.developerPersona, MAX_PERSONA_CHARS),
     customSystemInstruction: scrubOptionalText(value.customSystemInstruction, MAX_PERSONA_CHARS),
     outputFormat: value.outputFormat === 'auto' || value.outputFormat === 'markdown' || value.outputFormat === 'json' ? value.outputFormat : undefined,
     multiAgent: typeof value.multiAgent === 'boolean' ? value.multiAgent : undefined,
-    coderEngine: optStr(value.coderEngine),
-    origin: optStr(value.origin),
+    coderEngine: optStr(value.coderEngine, 64),
+    origin: optStr(value.origin, 64),
     preferOnlyCustomKeys: typeof value.preferOnlyCustomKeys === 'boolean' ? value.preferOnlyCustomKeys : undefined,
-    stickyKeyId: typeof value.stickyKeyId === 'string' || value.stickyKeyId === null ? value.stickyKeyId : undefined,
+    stickyKeyId:
+      typeof value.stickyKeyId === 'string'
+        ? value.stickyKeyId.slice(0, 200)
+        : value.stickyKeyId === null
+          ? null
+          : undefined,
     finishedAt: typeof value.finishedAt === 'number' && Number.isFinite(value.finishedAt) ? value.finishedAt : undefined,
     latestImageUrl: capPlainOptional(value.latestImageUrl, MAX_URL_CHARS),
     previewUrl: capPlainOptional(value.previewUrl, MAX_URL_CHARS),
@@ -781,6 +804,11 @@ export function normalizePersistedTurnRecord(value: unknown): PersistedTurnRecor
     isExhausted: typeof value.isExhausted === 'boolean' ? value.isExhausted : undefined,
     checkpoint,
   } as PersistedTurnRecord;
+  // H5: a loaded TERMINAL record obeys the 256 KB budget before it is
+  // retained/replayed; running records keep the live caps (resume).
+  return normalized.status === 'running'
+    ? normalized
+    : enforceFinalizedRecordBudget(normalized);
 }
 
 function sanitizeRecordForDisk(record: PersistedTurnRecord): PersistedTurnRecord {
@@ -1144,9 +1172,48 @@ export async function saveTurnCheckpoint(
   }
 }
 
+/** AUDIT3 H5: hard cap on a checkpoint file read. A finalized record
+ * is <=256 KB; a running record keeps the wider live caps (250 steps,
+ * 16-message OpenAI tail, file lists) and legitimately reaches a few
+ * MB, so the cap sits well above that — its job is only to stop a
+ * legacy/hand-grown/corrupt file from being read and parsed whole
+ * into RAM. Over-cap reads as absent (the cloud copy / a fresh turn
+ * stands), never as a truncated parse. */
+export const MAX_CHECKPOINT_FILE_BYTES = 8 * 1024 * 1024;
+
+/** Read a checkpoint file with the size cap enforced BEFORE and
+ * DURING the read (stat first, then a bounded read of cap+1 bytes so
+ * growth between stat and read cannot allocate past the cap).
+ * Returns null when missing, over-cap, or unreadable. */
+async function readCheckpointRaw(target: string): Promise<string | null> {
+  let handle: Awaited<ReturnType<typeof fs.open>> | null = null;
+  try {
+    handle = await fs.open(target, 'r');
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.size > MAX_CHECKPOINT_FILE_BYTES) return null;
+    // +1 byte so growth past the stat size is detected, not truncated
+    // silently (checkpoint writes are atomic renames, so a size change
+    // mid-read means a foreign writer — fail closed on parse).
+    const buf = Buffer.alloc(stat.size + 1);
+    let total = 0;
+    while (total < buf.length) {
+      const { bytesRead } = await handle.read(buf, total, buf.length - total, total);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+    }
+    if (total > MAX_CHECKPOINT_FILE_BYTES) return null;
+    return buf.toString('utf-8', 0, total);
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
+
 async function readCheckpointFile(target: string, sessionId: string): Promise<PersistedTurnRecord | null> {
   try {
-    const raw = await fs.readFile(target, 'utf-8');
+    const raw = await readCheckpointRaw(target);
+    if (raw === null) return null;
     const parsed: unknown = JSON.parse(raw);
     // R2-P2-S01-L2: full normalisation, not a cast. R2-P2-S01-M7: the
     // record must belong to THIS session — a pre-fix colliding file
@@ -1198,6 +1265,17 @@ export async function loadTurnCheckpoint(sessionId: string): Promise<PersistedTu
     }
   } catch {
     cloud = null;
+  }
+  // AUDIT3 H5: a cloud doc is untrusted size-wise (older build,
+  // hand-grown) — run it through the same normalise/sanitise/budget
+  // path as a disk record instead of returning cloud.data whole.
+  // A doc that fails normalisation reads as absent; disk stands.
+  if (cloud) {
+    const normalized = normalizePersistedTurnRecord(cloud.data);
+    cloud =
+      normalized && normalized.sessionId === sessionId
+        ? { updatedAtMs: cloud.updatedAtMs, data: normalized }
+        : null;
   }
   if (!cloud) return disk;
   const diskMs = disk ? recordLastAliveMs(disk) : Number.NEGATIVE_INFINITY;
@@ -1334,7 +1412,10 @@ async function listInterruptedTurnCheckpointsFromDisk(maxAgeMs: number): Promise
       const baseWithSep = dir.endsWith(path.sep) ? dir : `${dir}${path.sep}`;
       if (!target.startsWith(baseWithSep)) continue;
       try {
-        const raw = await fs.readFile(target, 'utf-8');
+        // H5: same capped read as the single-session loader — the
+        // boot lister must not slurp a hand-grown file whole either.
+        const raw = await readCheckpointRaw(target);
+        if (raw === null) continue;
         const parsed: unknown = JSON.parse(raw);
         // R2-P2-S01-L2: normalise before any field is trusted.
         const normalized = normalizePersistedTurnRecord(parsed);
@@ -1388,7 +1469,9 @@ export async function listInterruptedTurnCheckpoints(maxAgeMs: number = MAX_BOOT
     bySession.set(sanitizeCheckpointSessionId(rec.sessionId), rec);
   }
   for (const entry of cloud) {
-    const data = entry.data;
+    // H5: cloud entries get the same normalise/caps as disk records
+    // before they are retained for boot resume.
+    const data = entry.data ? normalizePersistedTurnRecord(entry.data) : null;
     if (!data || data.status !== 'running') continue;
     const lastAliveMs = recordLastAliveMs(data);
     if (!Number.isFinite(lastAliveMs) || Date.now() - lastAliveMs > maxAgeMs) continue;

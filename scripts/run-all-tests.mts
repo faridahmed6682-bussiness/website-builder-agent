@@ -40,9 +40,15 @@ function listFiles(dir: string, predicate: (name: string) => boolean): string[] 
 
 const isTestFile = (n: string): boolean => n.startsWith('test-') && n.endsWith('.ts');
 const testFiles = listFiles(TESTS_DIR, isTestFile);
-const workerTestFiles = fs.existsSync(WORKER_TESTS_DIR)
-  ? listFiles(WORKER_TESTS_DIR, isTestFile)
-  : [];
+// AUDIT4 L3: no existsSync guard — if server/worker/__tests__ is
+// renamed/deleted, listFiles throws and the suite goes red instead
+// of silently dropping the worker-core gate (same philosophy as
+// the explicit verifyFiles below; agent/client dirs already throw).
+const workerTestFiles = listFiles(WORKER_TESTS_DIR, isTestFile);
+if (workerTestFiles.length === 0) {
+  console.error('run-all-tests: server/worker/__tests__ has no test-*.ts files — refusing to drop the worker gate silently.');
+  process.exit(1);
+}
 const clientTestFiles = listFiles(CLIENT_TESTS_DIR, isTestFile);
 const proofFiles = listFiles(SCRIPTS_DIR, (n) => n.endsWith('-proof.mts'));
 // Explicit, not globbed: if this file is renamed/deleted the spawn fails
@@ -77,11 +83,20 @@ for (const file of files) {
   // into live RPCs, SERVICE_ROLE=worker would boot the wrong
   // surface. Ram tests that need a worker set dummy values against
   // 127.0.0.1 stubs themselves.
+  //
+  // AUDIT4 M3: pin EMPTY STRINGS, do not delete. server.ts runs
+  // dotenv.config() at import and 10+ tests import server.ts, so a
+  // developer .env holding the split vars (the natural place when
+  // testing the split locally) re-injected them after a delete-
+  // based scrub. dotenv does not overwrite a key that already
+  // exists in the environment — even an empty one — and every
+  // reader treats empty as unset (SERVICE_ROLE '' -> 'all',
+  // WORKER_URL/secret '' -> local execution, trust-proxy '' -> off).
   const testEnv = { ...process.env };
-  delete testEnv.WORKER_URL;
-  delete testEnv.WORKER_SHARED_SECRET;
-  delete testEnv.SERVICE_ROLE;
-  delete testEnv.WORKER_TRUST_PROXY;
+  testEnv.WORKER_URL = '';
+  testEnv.WORKER_SHARED_SECRET = '';
+  testEnv.SERVICE_ROLE = '';
+  testEnv.WORKER_TRUST_PROXY = '';
   const run = spawnSync(runner, [...runnerArgs, file], {
     cwd: REPO_ROOT,
     env: testEnv,

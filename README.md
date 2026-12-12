@@ -99,8 +99,9 @@ never ask for them in chat.
 | `VITE_FIREBASE_API_KEY` / `VITE_FIREBASE_AUTH_DOMAIN` / `VITE_FIREBASE_PROJECT_ID` / `VITE_FIREBASE_APP_ID` | yes for Google sign-in | Firebase web config read by `src/lib/firebaseClient.ts`. **Build-time** vars — Vite inlines them during `npm run build`, so they must be set before the build, not just at runtime. Without all four, Google sign-in reports "not configured". |
 | `PORT` | no | Default 3000. |
 | `SERVICE_ROLE` | no | Two-service split only (§18): `api` on the main service, `worker` on the worker service. Unset = `all` (single process, the default). |
-| `WORKER_URL` | no | Two-service split only (§18): worker service base URL, set on the API service only, set **last**. Unset = verify/MCP run locally (also the rollback). |
+| `WORKER_URL` | no | Two-service split only (§18): worker service base URL, API service only. Already set in the dashboard (2026-12-13); on a fresh setup set it **last**, after the worker is healthy. Unset = verify/MCP run locally (also the rollback). |
 | `WORKER_SHARED_SECRET` | split only | Two-service split only (§18): shared API↔worker secret, identical value on both services, dashboard-entered, never in code/logs/chat. |
+| `WORKER_TRUST_PROXY` | split only | Two-service split only (§18): worker service only, value `render` (declared in `render.yaml`). Lets the worker's rate brake key on the proxy-appended last `X-Forwarded-For` entry; unset = socket-address bucket (fail-safe). Never set on the API service. |
 
 ### Key entry — two ways (same result)
 
@@ -736,13 +737,15 @@ another free-hours pool — that is quota evasion and risks both accounts.
 
 ```
 ┌─────────────────────────────┐        ┌─────────────────────────────┐
-│ API service (existing)      │  HTTPS │ Worker service (new)        │
-│ chat UI + PWA, sign-in,     │ ─────► │ build verify subprocesses   │
-│ key pools, coders, live     │ secret │ (tsc / build / test /       │
-│ call, chats/projects state, │ header │ script) + MCP server        │
-│ embedded router             │ ◄───── │ execution                   │
-└─────────────────────────────┘ result └─────────────────────────────┘
-   stateful, holds all secrets        stateless, secret-free at rest
+│ API service (existing)      │  HTTPS │ Worker service (already     │
+│ chat UI + PWA, sign-in,     │ ─────► │ created manually 2026-12-13,│
+│ key pools, coders, live     │ secret │ not yet Blueprint-linked)   │
+│ call, chats/projects state, │ header │ build verify subprocesses   │
+│ embedded router             │ ◄───── │ (tsc / build / test /       │
+└─────────────────────────────┘ result │ script) + MCP server        │
+   stateful, holds all secrets        │ execution                   │
+                                      └─────────────────────────────┘
+   stateless; no app secrets at rest (shared secret only)
 ```
 
 | | API service | Worker service |
@@ -789,32 +792,46 @@ another free-hours pool — that is quota evasion and risks both accounts.
 | Variable | API service | Worker service | What it is |
 |---|---|---|---|
 | `SERVICE_ROLE` | set (`api`) | set (`worker`) | Selects the role. Unset defaults to `all` — today's single-process behaviour. |
-| `WORKER_URL` | set | **never set** | Base URL of the worker service (https, no path; use the hostname Render actually assigned). This is the on-switch: unset = local execution. Set it **last**, only after the worker is deployed and healthy. |
+| `WORKER_URL` | set (already, in dashboard) | **never set** | Base URL of the worker service (https, no path; use the hostname Render actually assigned). This is the on-switch: unset = local execution. Already set on the API service (2026-12-13); on a fresh setup set it **last**, only after the worker is deployed and healthy. |
 | `WORKER_SHARED_SECRET` | set | set (same value) | Random secret (≥32 chars) authenticating API→worker calls. Generate it yourself, enter the identical value on both services in the dashboard, never put it in code, chat, or logs, and never let a Blueprint `generateValue` mint it (a fresh value per service would desync auth). |
+| `WORKER_TRUST_PROXY` | **never set** | set (`render`, in `render.yaml`) | Worker rate-brake proxy trust: with `render`, the brake keys on the proxy-appended last `X-Forwarded-For` entry; unset, it keys on the socket address (one shared bucket behind Render's proxy — fail-safe, just coarser). Yaml-only until the adopting sync or a manual dashboard add. |
 | `NODE_ENV` / `NODE_VERSION` / `NODE_OPTIONS` / `MALLOC_ARENA_MAX` / `MALLOC_TRIM_THRESHOLD_` | as today | set | Runtime/memory tuning for the worker, mirroring the API service's settings (see `render.yaml`). |
 
 Everything already on the API service stays there and is **not** copied to
 the worker — in particular no `KEY_POOL_ENCRYPTION_KEY`, `SERVER_AUTH_TOKEN`,
 Firebase, GitHub, browser-worker, or provider key vars.
 
-### Order of operations (do not reorder)
+### Order of operations (dashboard reality, 2026-12-13)
 
-1. **Push first**, and let the API service deploy healthy on `/api/health`.
-   With `WORKER_URL` still unset the API runs exactly as before (local
-   execution) — a zero-risk intermediate state. Creating the worker before
-   the split code is live gives it a health path that does not exist yet.
-2. **Create the worker** in the same account/workspace (free plan, same repo
-   and branch, build/start/health-check from the table above) and set its
-   env vars from the table — nothing else.
-3. **Verify the worker standalone** before connecting anything: its
-   `/internal/health` answers ok, its internal POST routes refuse calls
-   without/with a wrong secret, and `/` plus `/api/health` return 404 there.
-   Note the actual assigned hostname.
-4. **Set `SERVICE_ROLE` and `WORKER_SHARED_SECRET`** (same secret value) on
-   the API service; confirm the site is still healthy — still local
-   execution at this point.
-5. **Set `WORKER_URL` last** on the API service. From that moment verify and
-   MCP route to the worker, with local fallback on failure.
+The worker **already exists** — created manually in the dashboard in the
+same account/workspace (free plan, same repo and branch), and the API
+service **already has** `SERVICE_ROLE=api`, `WORKER_URL`, and
+`WORKER_SHARED_SECRET` set there. **Do not create another worker** — a
+second one burns the shared 750 hours and is exactly what the adopt
+warning below exists to prevent. Two dashboard settings still differ
+from the table above until the adopting sync (or a manual mirror): the
+worker start command is still `server.js` (yaml: `worker.js`) and its
+health check is still the dashboard default (yaml: `/internal/health`);
+`MALLOC_TRIM_THRESHOLD_` and `WORKER_TRUST_PROXY=render` are likewise
+yaml-only for now.
+
+1. **Before pushing this code: turn Blueprint Auto Sync OFF** (see the
+   adopt warning below), so the push cannot trigger an unreviewed sync.
+2. **Push.** Both services auto-deploy from the same repo. Until the
+   worker redeploys with worker-role code, the API's health preflight
+   sees a non-worker answer and falls back to local execution without
+   sending the secret — a benign intermediate state, not an outage.
+3. **Verify both services** after the deploy: API healthy on
+   `/api/health`; worker `/internal/health` answers ok with role
+   `worker` (once its start/health settings match the table), its
+   internal POST routes refuse calls without/with a wrong secret, and
+   `/` plus `/api/health` return 404 there. From then on verify and MCP
+   route to the worker, with local fallback on failure.
+4. **Adopt-sync per the warning below** (manual sync, read the diff
+   first) to bring the worker's start/health/env in line with
+   `render.yaml` — or mirror those settings by hand in the dashboard
+   and keep managing it there. Either way, confirm afterwards that no
+   second worker service exists.
 
 ### Blueprint adopt warning — read before the first sync
 

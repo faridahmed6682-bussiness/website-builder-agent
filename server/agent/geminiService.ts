@@ -1875,10 +1875,19 @@ export function selectTurnTools(
  * build/test scripts (arbitrary project code) and install children.
  * Now only known dev-tooling variables pass: PATH/HOME/locale/tmp,
  * node/npm/git config, toolchain homes, PORT/HOST for dev servers,
- * and public-by-design client prefixes (VITE_/NEXT_PUBLIC_/PUBLIC_/
- * REACT_APP_ — vite inlines those into the bundle anyway). Everything
- * else, secret-shaped or not, stays server-side. npm_config_* passes
- * except secret-shaped sub-names (registry auth/token/password). */
+ * proxy vars (npm install behind a proxy), Termux runtime vars
+ * (PREFIX/LD_LIBRARY_PATH/TERMUX_* — Termux binaries do not start
+ * without them), and public-by-design client prefixes (VITE_/
+ * NEXT_PUBLIC_/PUBLIC_/REACT_APP_ — vite inlines those into the
+ * bundle anyway). Everything else, secret-shaped or not, stays
+ * server-side.
+ *
+ * AUDIT3 M5: a prefix no longer waves a secret-shaped sub-name
+ * through — VITE_API_KEY, PUBLIC_SECRET, PNPM_TOKEN and friends are
+ * refused exactly like secret-shaped npm_config_* sub-names
+ * (registry auth/token/password). The prefix proves the namespace
+ * is client/tooling-facing, not that every name under it is safe
+ * to hand to arbitrary project code. */
 const CHILD_ENV_ALLOW_EXACT = new Set([
   'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'TERM', 'COLORTERM',
   'LANG', 'LANGUAGE', 'TZ', 'TMPDIR', 'TEMP', 'TMP', 'HOSTNAME',
@@ -1895,10 +1904,17 @@ const CHILD_ENV_ALLOW_EXACT = new Set([
   'XDG_CACHE_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME',
   'npm_config_registry', 'npm_config_cache', 'npm_config_prefix',
   'npm_config_userconfig', 'npm_config_globalconfig',
+  // M5 breakage side: proxies (both cases — tools disagree) and the
+  // Termux runtime pair. Proxy values can embed credentials, but a
+  // child that cannot reach the registry cannot install at all, and
+  // the operator configured them for exactly these children.
+  'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
+  'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy',
+  'PREFIX', 'LD_LIBRARY_PATH',
 ]);
 const CHILD_ENV_ALLOW_PREFIXES = [
   'LC_', 'VITE_', 'NEXT_PUBLIC_', 'PUBLIC_', 'REACT_APP_',
-  'COREPACK_', 'PNPM_', 'PLAYWRIGHT_', 'PUPPETEER_',
+  'COREPACK_', 'PNPM_', 'PLAYWRIGHT_', 'PUPPETEER_', 'TERMUX_',
 ];
 const CHILD_ENV_SECRET_SHAPE = /KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH|CREDENTIAL|PRIVATE|BEARER|SESSION|COOKIE|APIKEY|SERVICE_ACCOUNT|DEPLOY_HOOK|_URL$|_DSN$|CLIENT_ID/i;
 export function scrubbedChildEnv(): Record<string, string | undefined> {
@@ -1909,7 +1925,12 @@ export function scrubbedChildEnv(): Record<string, string | undefined> {
       if (!CHILD_ENV_SECRET_SHAPE.test(k)) out[k] = v;
       continue;
     }
-    if (CHILD_ENV_ALLOW_PREFIXES.some((prefix) => k.startsWith(prefix))) out[k] = v;
+    // M5: prefix namespaces pass only with a non-secret-shaped
+    // sub-name (the part after the prefix): VITE_PUBLIC_THING and
+    // TERMUX_VERSION pass, VITE_API_KEY / PUBLIC_SECRET /
+    // PNPM_TOKEN / TERMUX_API_KEY do not.
+    const prefix = CHILD_ENV_ALLOW_PREFIXES.find((p) => k.startsWith(p));
+    if (prefix && !CHILD_ENV_SECRET_SHAPE.test(k.slice(prefix.length))) out[k] = v;
   }
   return out;
 }

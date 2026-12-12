@@ -246,8 +246,11 @@ services:
   # Known dashboard<->yaml deltas the adopting sync will apply:
   # healthCheckPath /internal/health (dashboard still default —
   # only valid once worker-role code serving that route is
-  # deployed; syncing before that code lands fails health checks)
-  # and MALLOC_TRIM_THRESHOLD_ (yaml-only; not yet in dashboard).
+  # deployed; syncing before that code lands fails health checks),
+  # MALLOC_TRIM_THRESHOLD_ (yaml-only; not yet in dashboard) and
+  # WORKER_TRUST_PROXY=render (yaml-only; not yet in dashboard —
+  # until it lands the rate brake keys on the socket address,
+  # which is fail-safe, just one shared bucket behind the proxy).
   # Every `value:` env var below overwrites the dashboard value on
   # sync; `sync: false` vars are prompted for / preserved.
   - type: web
@@ -281,6 +284,13 @@ services:
         value: "65536"
       - key: SERVICE_ROLE
         value: worker
+      # AUDIT4 M2: the internal-route rate brake trusts only the
+      # proxy-appended last X-Forwarded-For entry when this is set
+      # (Render deployment); unset = socket-address bucket. Worker
+      # only — never set on the api service. Yaml-only until the
+      # adopting sync (or a manual dashboard add).
+      - key: WORKER_TRUST_PROXY
+        value: render
       # Same dashboard value as on website-builder-agent; set once
       # in the browser, never rotate, never generateValue (a fresh
       # generated value here would desync from the api service).

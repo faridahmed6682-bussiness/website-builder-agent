@@ -104,6 +104,9 @@ function parseServices(yaml: string): ServiceDef[] {
 }
 
 const yaml = await fs.readFile(path.join(REPO_ROOT, 'render.yaml'), 'utf-8');
+const readme = await fs.readFile(path.join(REPO_ROOT, 'README.md'), 'utf-8');
+const envExample = await fs.readFile(path.join(REPO_ROOT, '.env.example'), 'utf-8');
+const testRunner = await fs.readFile(path.join(REPO_ROOT, 'scripts', 'run-all-tests.mts'), 'utf-8');
 const pkg = JSON.parse(await fs.readFile(path.join(REPO_ROOT, 'package.json'), 'utf-8')) as {
   scripts: Record<string, string>;
 };
@@ -218,6 +221,7 @@ check('worker env is minimal (no Firebase / key-pool / GitHub)', () => {
     'NODE_VERSION',
     'SERVICE_ROLE',
     'WORKER_SHARED_SECRET',
+    'WORKER_TRUST_PROXY',
   ]);
 });
 
@@ -277,6 +281,50 @@ check('manually-created worker adopt/duplicate warning stays documented', () => 
   ]) {
     assert.ok(yaml.includes(marker), `render.yaml must keep the warning marker: ${marker}`);
   }
+});
+
+check('AUDIT4 M2: WORKER_TRUST_PROXY declared on worker only, documented everywhere', () => {
+  assert.ok(api && worker);
+  assert.strictEqual(worker.env.get('WORKER_TRUST_PROXY')?.value, 'render',
+    'worker WORKER_TRUST_PROXY must be the literal render value');
+  assert.strictEqual(api.env.get('WORKER_TRUST_PROXY'), undefined,
+    'WORKER_TRUST_PROXY must never be set on the api service');
+  assert.ok(readme.includes('`WORKER_TRUST_PROXY`'), 'README must document WORKER_TRUST_PROXY');
+  assert.ok(/^WORKER_TRUST_PROXY=$/m.test(envExample), '.env.example must carry WORKER_TRUST_PROXY (name only)');
+});
+
+check('AUDIT4 L2: .env.example carries the split vars (names only, empty values)', () => {
+  for (const v of ['SERVICE_ROLE', 'WORKER_URL', 'WORKER_SHARED_SECRET', 'WORKER_TRUST_PROXY']) {
+    assert.ok(new RegExp(`^${v}=$`, 'm').test(envExample), `.env.example must carry ${v}= with no value`);
+  }
+});
+
+check('AUDIT4 M3: test runner pins split vars empty so a local .env cannot refill them', () => {
+  for (const v of ['WORKER_URL', 'WORKER_SHARED_SECRET', 'SERVICE_ROLE', 'WORKER_TRUST_PROXY']) {
+    assert.ok(testRunner.includes(`testEnv.${v} = '';`),
+      `runner must pin ${v} to '' (dotenv does not overwrite existing keys)`);
+    assert.ok(!testRunner.includes(`delete testEnv.${v};`),
+      `runner must not delete ${v} (dotenv would refill it from .env)`);
+  }
+});
+
+check('AUDIT4 L3: runner hard-fails when the worker test dir is missing/empty', () => {
+  assert.ok(!testRunner.includes('existsSync(WORKER_TESTS_DIR)'),
+    'worker test dir must not be existsSync-guarded (silent gate drop)');
+  assert.ok(testRunner.includes('workerTestFiles.length === 0'),
+    'runner must refuse an empty worker test dir');
+});
+
+check('AUDIT4 M1: README §18 matches dashboard reality (worker already created/wired)', () => {
+  assert.ok(readme.includes('already exists'), 'README §18 must state the worker already exists');
+  assert.ok(readme.includes('Do not create another worker'),
+    'README §18 must warn against creating a second worker');
+  assert.ok(!readme.includes('Worker service (new)'),
+    'README §18 diagram must not call the worker new');
+  assert.ok(!readme.includes('**Create the worker**'),
+    'README §18 must not prescribe creating the worker');
+  assert.ok(!readme.includes('With `WORKER_URL` still unset the API runs exactly as before'),
+    'README §18 must not claim WORKER_URL is still unset');
 });
 
 if (failures.length > 0) {

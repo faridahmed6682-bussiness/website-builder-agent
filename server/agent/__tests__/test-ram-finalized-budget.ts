@@ -15,6 +15,10 @@
 // 5. Subscriber cap per turn refuses the new attach, never evicts.
 // 6. Snapshot replay under backpressure delivers terminal before end;
 //    a fast subscriber sees unchanged order with no gap marker.
+// 7. AUDIT3 H5 load path: normalize caps extras + id fields and
+//    budget-enforces terminal records; a hand-grown checkpoint file
+//    and an older-build cloud doc load within 256 KB; an over-cap
+//    checkpoint file reads as absent instead of being slurped whole.
 //
 // Run: npx tsx server/agent/__tests__/test-ram-finalized-budget.ts
 
@@ -49,9 +53,12 @@ const {
   getTurnRecordForSession,
   loadTurnCheckpoint,
   markTurnCheckpointInterrupted,
+  normalizePersistedTurnRecord,
   saveTurnCheckpoint,
+  setDurableTurnStore,
   streamPersistedTurnSnapshot,
   syncTurnCheckpointData,
+  MAX_CHECKPOINT_FILE_BYTES,
   MAX_FINALIZED_RECORD_BYTES,
   MAX_SSE_QUEUED_BYTES,
   MAX_TURN_SUBSCRIBERS,
@@ -560,6 +567,112 @@ await check('8. interrupted record <=256KB returned+disk; duplicate terminal coa
   assert.strictEqual(dones.length, 1, 'exactly one (latest) terminal retained');
   assert.ok(String(dones[0].fullText).endsWith('49'), 'latest terminal wins');
   await finalizeActiveTurn(turn, { status: 'done' });
+});
+
+// ---------------------------------------------------------------------------
+// 7. AUDIT3 H5: load-path budget (normalize / disk file / cloud doc)
+// ---------------------------------------------------------------------------
+await check('7a. normalize: extras + id fields capped, terminal record within 256 KB', () => {
+  const normalized = normalizePersistedTurnRecord({
+    turnId: 't'.repeat(5000),
+    sessionId: 'sess_ram_h5_normalize',
+    ownerKey: 'o'.repeat(5000),
+    googleSub: 'g'.repeat(5000),
+    jobId: 'j'.repeat(5000),
+    selectedModel: 'm'.repeat(5000),
+    preferredProvider: 'p'.repeat(5000),
+    coderEngine: 'c'.repeat(5000),
+    origin: 'r'.repeat(5000),
+    stickyKeyId: 'k'.repeat(5000),
+    mode: 'coding',
+    prompt: 'hi',
+    status: 'done',
+    startedAt: Date.now(),
+    updatedAt: Date.now(),
+    actionSteps: Array.from({ length: 250 }, (_, i) => ({
+      id: `s${String(i)}`, kind: 'command', label: 'L'.repeat(300),
+      detail: 'D'.repeat(1000), output: 'o'.repeat(2000),
+      status: 'done', timestamp: Date.now(),
+    })),
+    activityLogs: [], actionLog: null, modifiedFiles: [],
+    committedText: 't'.repeat(40000), teamStatuses: [],
+    pendingQuestion: null, failedApis: [], doneFiles: [],
+    pendingFiles: [], failedFiles: [],
+    hugeExtra: 'e'.repeat(2_000_000),
+    smallExtra: 'kept',
+  }) as unknown as Record<string, unknown> | null;
+  assert.ok(normalized, 'record must normalize');
+  assert.ok(recordBytes(normalized) <= MAX_FINALIZED_RECORD_BYTES,
+    `normalized terminal record ${String(recordBytes(normalized))} bytes over budget`);
+  assert.ok(String(normalized.hugeExtra ?? '').length <= 1024, 'unknown extra bounded on load');
+  assert.equal(normalized.smallExtra, 'kept', 'small forward-compatible extra preserved');
+  assert.ok(String(normalized.turnId).length <= 200, 'turnId capped');
+  assert.ok(String(normalized.ownerKey).length <= 512, 'ownerKey capped');
+  assert.ok(String(normalized.googleSub ?? '').length <= 200, 'googleSub capped');
+  assert.ok(String(normalized.jobId ?? '').length <= 200, 'jobId capped');
+  assert.ok(String(normalized.selectedModel ?? '').length <= 200, 'selectedModel capped');
+  assert.ok(String(normalized.preferredProvider ?? '').length <= 64, 'preferredProvider capped');
+  assert.ok(String(normalized.coderEngine ?? '').length <= 64, 'coderEngine capped');
+  assert.ok(String(normalized.origin ?? '').length <= 64, 'origin capped');
+  assert.ok(String(normalized.stickyKeyId ?? '').length <= 200, 'stickyKeyId capped');
+});
+
+await check('7b. hand-grown checkpoint file loads within budget; over-cap file reads absent', async () => {
+  const dir = process.env.NEXUS_TURN_CHECKPOINTS_DIR as string;
+  const sessionId = 'sess_ram_h5_disk';
+  const handGrown = {
+    turnId: 'turn_h5_disk', sessionId, ownerKey: 'legacy', mode: 'coding',
+    prompt: 'hi', status: 'done', startedAt: Date.now(), updatedAt: Date.now(),
+    actionSteps: [], activityLogs: [], actionLog: null, modifiedFiles: [],
+    committedText: 'done text', teamStatuses: [], pendingQuestion: null,
+    failedApis: [], doneFiles: [], pendingFiles: [], failedFiles: [],
+    hugeExtra: 'e'.repeat(2_000_000),
+    terminalEvent: { type: 'done', fullText: 'done text' },
+  };
+  await fs.promises.writeFile(path.join(dir, `${sessionId}.json`), JSON.stringify(handGrown), 'utf-8');
+  const loaded = await loadTurnCheckpoint(sessionId);
+  assert.ok(loaded, 'hand-grown checkpoint must load');
+  assert.ok(recordBytes(loaded) <= MAX_FINALIZED_RECORD_BYTES,
+    `disk-loaded record ${String(recordBytes(loaded))} bytes over budget`);
+  assert.ok(String((loaded as unknown as Record<string, unknown>).hugeExtra ?? '').length <= 1024,
+    'disk extra bounded');
+
+  const bigSession = 'sess_ram_h5_oversized';
+  const oversized = { ...handGrown, sessionId: bigSession, hugeExtra: 'e'.repeat(MAX_CHECKPOINT_FILE_BYTES) };
+  await fs.promises.writeFile(path.join(dir, `${bigSession}.json`), JSON.stringify(oversized), 'utf-8');
+  assert.equal(await loadTurnCheckpoint(bigSession), null,
+    'over-cap checkpoint file must read as absent, not be slurped whole');
+});
+
+await check('7c. cloud record is sanitized + budgeted on load, not returned whole', async () => {
+  const sessionId = 'sess_ram_h5_cloud';
+  const cloudRecord = {
+    turnId: 't'.repeat(5000), sessionId, ownerKey: 'legacy', mode: 'coding',
+    prompt: 'hi', status: 'done', startedAt: Date.now(), updatedAt: Date.now(),
+    actionSteps: [], activityLogs: [], actionLog: null, modifiedFiles: [],
+    committedText: 'cloud text', teamStatuses: [], pendingQuestion: null,
+    failedApis: [], doneFiles: [], pendingFiles: [], failedFiles: [],
+    hugeExtra: 'e'.repeat(2_000_000),
+    terminalEvent: { type: 'done', fullText: 'cloud text' },
+  } as unknown as PersistedTurnRecord;
+  setDurableTurnStore({
+    load: async () => ({ updatedAtMs: Date.now(), data: cloudRecord }),
+    save: async () => {},
+    delete: async () => {},
+    list: async () => [],
+  });
+  try {
+    const loaded = await loadTurnCheckpoint(sessionId);
+    assert.ok(loaded, 'cloud record must load');
+    assert.ok(recordBytes(loaded) <= MAX_FINALIZED_RECORD_BYTES,
+      `cloud-loaded record ${String(recordBytes(loaded))} bytes over budget`);
+    assert.ok(String((loaded as unknown as Record<string, unknown>).hugeExtra ?? '').length <= 1024,
+      'cloud extra bounded');
+    assert.ok(loaded.turnId.length <= 200, 'cloud turnId capped');
+    assert.equal(loaded.committedText, 'cloud text');
+  } finally {
+    setDurableTurnStore(null);
+  }
 });
 
 if (failures.length > 0) {

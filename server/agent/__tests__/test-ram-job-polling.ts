@@ -13,8 +13,12 @@
 //     return (leave/return + completion detection preserved);
 //   - stopped entirely when idle (no job, state known), resume
 //     probe on interaction (throttled) / visibility / online;
-//   - unknown-state / failing probes retry only up to the idle
-//     timeout since last interaction or successful probe.
+//   - unknown-state retries only up to the idle timeout since last
+//     interaction or successful probe;
+//   - AUDIT2 F7 / AUDIT3 M10: a KNOWN queued/working job keeps
+//     polling past that timeout even while probes keep failing
+//     (stopping stranded it undetected), and the probe fetch has a
+//     timeout so a hung connection cannot wedge the loop.
 //
 // The suite is a NEGATIVE CONTROL: it fails on the pre-B1 App.tsx
 // (unconditional setInterval poll, no gate helper).
@@ -24,6 +28,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  JOB_POLL_FETCH_TIMEOUT_MS,
   JOB_POLL_IDLE_TIMEOUT_MS,
   JOB_POLL_INTERVAL_MS,
   JOB_POLL_RESUME_THROTTLE_MS,
@@ -86,14 +91,41 @@ check('unknown state / failing probe: retries within the idle timeout, then stop
     jobPollNextDelayMs({ ...unknown, msSinceActivityOrSuccess: JOB_POLL_IDLE_TIMEOUT_MS }),
     null,
   );
-  // A known running job whose probes start failing gets the same
-  // bounded retry (completion detection), not an infinite loop.
+});
+
+check('F7/M10: known running job keeps polling past 120 s of failing probes', () => {
   const failingRunning = { ...base, hasRunningJob: true, probeOk: false };
   assert.strictEqual(jobPollNextDelayMs(failingRunning), JOB_POLL_INTERVAL_MS);
   assert.strictEqual(
     jobPollNextDelayMs({ ...failingRunning, msSinceActivityOrSuccess: JOB_POLL_IDLE_TIMEOUT_MS }),
+    JOB_POLL_INTERVAL_MS,
+    'known-running job must not stop at the idle timeout',
+  );
+  assert.strictEqual(
+    jobPollNextDelayMs({ ...failingRunning, msSinceActivityOrSuccess: 60 * 60 * 1000 }),
+    JOB_POLL_INTERVAL_MS,
+  );
+  // Hidden tab still pauses it (visibility-return probe re-syncs).
+  assert.strictEqual(
+    jobPollNextDelayMs({ ...failingRunning, documentHidden: true, msSinceActivityOrSuccess: 60 * 60 * 1000 }),
     null,
   );
+  // Unknown state with NO known job still stops at the timeout.
+  assert.strictEqual(
+    jobPollNextDelayMs({ ...base, stateUnknown: true, probeOk: false, msSinceActivityOrSuccess: JOB_POLL_IDLE_TIMEOUT_MS }),
+    null,
+  );
+});
+
+check('M10: probe fetch is timeout-bounded (hung fetch cannot wedge the loop)', () => {
+  assert.ok(JOB_POLL_FETCH_TIMEOUT_MS > JOB_POLL_INTERVAL_MS);
+  assert.ok(JOB_POLL_FETCH_TIMEOUT_MS < 15 * 60 * 1000);
+  assert.ok(app.includes('new AbortController()'), 'probe must carry an abort signal');
+  assert.ok(app.includes("fetch('/api/jobs', { signal: probeAbort.signal })"),
+    '/api/jobs fetch must use the abort signal');
+  assert.ok(app.includes('setTimeout(() => probeAbort.abort(), JOB_POLL_FETCH_TIMEOUT_MS)'),
+    'probe abort must be armed with the fetch timeout');
+  assert.ok(app.includes('clearTimeout(probeTimer)'), 'probe timer must be cleared on settle');
 });
 
 check('App.tsx: no unconditional /api/jobs interval remains', () => {

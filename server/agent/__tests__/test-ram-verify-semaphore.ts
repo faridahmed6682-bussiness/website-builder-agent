@@ -75,6 +75,18 @@ process.env.AGENT_FIRESTORE_UID = 'planted-uid';
 process.env.SOME_CLIENT_ID = 'planted-client-id';
 process.env.PORT = '3000';
 process.env.VITE_PUBLIC_THING = 'public-by-design';
+// AUDIT3 M5: secret-shaped sub-names under allowlisted prefixes, plus
+// the proxy/Termux vars that must pass for installs to work at all.
+process.env.VITE_API_KEY = 'prefix-secret-vite';
+process.env.PUBLIC_SECRET = 'prefix-secret-public';
+process.env.PNPM_TOKEN = 'prefix-secret-pnpm';
+process.env.NEXT_PUBLIC_TOKEN = 'prefix-secret-next';
+process.env.TERMUX_API_KEY = 'prefix-secret-termux';
+process.env.HTTPS_PROXY = 'http://proxy.example.invalid:8080';
+process.env.no_proxy = 'localhost,127.0.0.1';
+process.env.PREFIX = '/data/data/com.termux/files/usr';
+process.env.LD_LIBRARY_PATH = '/data/data/com.termux/files/usr/lib';
+process.env.TERMUX_VERSION = '0.118.0';
 
 const failures: string[] = [];
 let total = 0;
@@ -222,6 +234,20 @@ await check('P19-H2 allowlist: FIREBASE_SERVICE_ACCOUNT_JSON / RENDER_DEPLOY_HOO
   const env = projectScriptChildEnv();
   assert.equal(env.PORT, '3000', 'PORT must pass for dev servers');
   assert.equal(env.VITE_PUBLIC_THING, 'public-by-design', 'VITE_* is public-by-design and must pass for builds');
+});
+await check('M5: secret-shaped prefix sub-names refused; proxy + Termux vars pass', () => {
+  const refused = ['VITE_API_KEY', 'PUBLIC_SECRET', 'PNPM_TOKEN', 'NEXT_PUBLIC_TOKEN', 'TERMUX_API_KEY'];
+  for (const [name, env] of [['scrubbed', scrubbedChildEnv()], ['tsc', tscChildEnv()], ['script', projectScriptChildEnv()], ['install', installChildEnv()]] as const) {
+    for (const key of refused) {
+      assert.equal(env[key], undefined, `${key} leaked into ${name} child env via its prefix`);
+    }
+    assert.ok(!JSON.stringify(env).includes('prefix-secret'), `prefix secret value present in ${name} child env`);
+    assert.equal(env.HTTPS_PROXY, 'http://proxy.example.invalid:8080', `HTTPS_PROXY must pass (${name})`);
+    assert.equal(env.no_proxy, 'localhost,127.0.0.1', `no_proxy must pass (${name})`);
+    assert.equal(env.PREFIX, '/data/data/com.termux/files/usr', `Termux PREFIX must pass (${name})`);
+    assert.equal(env.LD_LIBRARY_PATH, '/data/data/com.termux/files/usr/lib', `Termux LD_LIBRARY_PATH must pass (${name})`);
+    assert.equal(env.TERMUX_VERSION, '0.118.0', `TERMUX_* must pass (${name})`);
+  }
 });
 
 // ------------------------------------------------- C. runProjectScript

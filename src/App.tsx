@@ -96,6 +96,7 @@ import {
   hydrateServerTurnMessages,
   imageAttachSizeError,
   isTurnRunningForCloudSync,
+  JOB_POLL_FETCH_TIMEOUT_MS,
   JOB_POLL_RESUME_THROTTLE_MS,
   jobPollNextDelayMs,
   jobsArrayFromResponse,
@@ -1223,8 +1224,15 @@ export default function App() {
     // Last known job for THIS session only — a previous session's
     // stale job must not count as running for the gate.
     let next = runningJobRef.current?.sessionId === sid ? runningJobRef.current : null;
+    // AUDIT3 M10: bound the probe — a hung fetch used to leave
+    // jobPollInFlightRef true forever and kill the poll loop. The
+    // abort covers the body read too; it lands in the catch below
+    // as a failed probe, and the gate reschedules (a known running
+    // job keeps polling through failures, F7).
+    const probeAbort = new AbortController();
+    const probeTimer = setTimeout(() => probeAbort.abort(), JOB_POLL_FETCH_TIMEOUT_MS);
     try {
-      const r = await fetch('/api/jobs');
+      const r = await fetch('/api/jobs', { signal: probeAbort.signal });
       // A non-OK body is not "no job": keep the last known state,
       // like the network-error branch, instead of unblocking sends
       // while a job still runs. (probeOk stays false, so the gate
@@ -1257,9 +1265,10 @@ export default function App() {
         }
       }
     } catch {
-      // Network blip: keep the last known state; the gate below
-      // decides whether the next poll retries.
+      // Network blip / probe timeout: keep the last known state;
+      // the gate below decides whether the next poll retries.
     } finally {
+      clearTimeout(probeTimer);
       jobPollInFlightRef.current = false;
     }
     // A stale probe (session switched mid-flight) must not schedule
@@ -1268,9 +1277,10 @@ export default function App() {
       return runningJobRef.current;
     }
     // RAM B1 gate: every probe result re-decides whether polling
-    // continues — 5 s while a job is queued/working (or state is
-    // unknown / probes failing, within the idle timeout), stopped
-    // when idle or hidden. Event-driven refreshes (turn end finding
+    // continues — 5 s while a job is queued/working (even through
+    // failing probes, F7/M10; unknown state with no known job
+    // retries only within the idle timeout), stopped when idle or
+    // hidden. Event-driven refreshes (turn end finding
     // a just-queued job) therefore start the poll, and the probe
     // that reports the job done/failed stops it.
     if (jobPollTimerRef.current) clearTimeout(jobPollTimerRef.current);

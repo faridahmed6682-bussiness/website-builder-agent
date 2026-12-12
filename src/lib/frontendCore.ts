@@ -393,14 +393,30 @@ export function jobsArrayFromResponse(data: unknown): unknown[] | null {
  * pause while the tab is hidden; when no job is running the poll
  * stops entirely and a single resume probe runs on the next
  * interaction / visibility return / back-online. While the job
- * state is still unknown or probes keep failing, retrying is what
- * unblocks sends / detects completion, so retries continue — but
- * only up to the idle timeout since the last interaction or
- * successful probe, so a dead server or a forgotten tab cannot
- * keep the service awake forever; the next interaction or
- * visibility return resumes probing. */
+ * state is still unknown, retrying is what unblocks sends, so
+ * retries continue — but only up to the idle timeout since the
+ * last interaction or successful probe, so a dead server or a
+ * forgotten tab cannot keep the service awake forever; the next
+ * interaction or visibility return resumes probing.
+ *
+ * AUDIT2 F7 / AUDIT3 M10: a KNOWN queued/working job is different —
+ * it keeps polling past the idle timeout even while probes keep
+ * failing. The old gate fell into the idle-timeout branch, so after
+ * 120 s of failed probes polling stopped with a job known to be
+ * running: completion was never detected and sends stayed blocked
+ * until the user interacted. A running job is exactly the state
+ * polling exists for (and the service is awake doing the work
+ * anyway); only a successful probe reporting done/failed, or the
+ * tab hiding, stops it. */
 export const JOB_POLL_INTERVAL_MS = 5000;
 export const JOB_POLL_IDLE_TIMEOUT_MS = 120000;
+/** AUDIT3 M10: a hung /api/jobs fetch must not wedge the poll loop
+ * (jobPollInFlightRef stuck true forever). Probes abort after this
+ * long and count as a failed probe for the gate, which reschedules
+ * (a known running job keeps polling; a waking service answers a
+ * later probe). 30 s bounds a genuinely hung connection without
+ * aborting slow-but-alive responses. */
+export const JOB_POLL_FETCH_TIMEOUT_MS = 30000;
 /** Minimum gap between interaction-triggered resume probes, so
  * typing/clicking in an idle tab probes at most this often instead
  * of turning back into a poll. Visibility-return and back-online
@@ -422,13 +438,16 @@ export function jobPollNextDelayMs(state: {
   // re-decides, so completion is still detected on return.
   if (state.documentHidden) return null;
   // A known queued/working job: keep polling until a probe reports
-  // it done/failed (that probe returns hasRunningJob=false below).
-  if (state.hasRunningJob && state.probeOk) return JOB_POLL_INTERVAL_MS;
+  // it done/failed (that probe returns hasRunningJob=false below) —
+  // including through failing probes past the idle timeout (F7/M10:
+  // stopping here strands a known-running job undetected).
+  if (state.hasRunningJob) return JOB_POLL_INTERVAL_MS;
   // No job, state known, probe healthy: idle — stop entirely.
-  if (!state.hasRunningJob && !state.stateUnknown && state.probeOk) return null;
-  // State unknown and/or probes failing: retry, bounded by the
-  // idle timeout so the retry loop itself cannot pin the service
-  // awake. Interaction/visibility/online resume after the stop.
+  if (!state.stateUnknown && state.probeOk) return null;
+  // State unknown and/or probes failing with no known job: retry,
+  // bounded by the idle timeout so the retry loop itself cannot pin
+  // the service awake. Interaction/visibility/online resume after
+  // the stop.
   return state.msSinceActivityOrSuccess < JOB_POLL_IDLE_TIMEOUT_MS
     ? JOB_POLL_INTERVAL_MS
     : null;
