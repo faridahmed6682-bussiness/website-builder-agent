@@ -91,12 +91,20 @@ export interface FreeProvider {
     requestsPerHour?: number;
     tokensPerDay?: number;
     concurrency?: number;
-    reset: 'daily' | 'hourly' | 'rolling-5h' | 'monthly' | 'none' | 'unknown';
+    reset: 'daily' | 'hourly' | 'rolling-5h' | 'rolling-7d' | 'monthly' | 'none' | 'unknown';
     note?: string;
   };
   /** Promo/beta end (ISO date); past = lane auto-disabled. */
   expiresAt?: string;
   terms: { serveVisitors: FreeServeVisitors; trainOnPrompts?: boolean; note: string };
+  /** Redistribution/data-sharing caution lane (xKiro/Nara/
+   * TokenHarbor): labelled in the synthetic key name + turn note,
+   * lowest priority, visitor turns only — never owner/private code
+   * (eligibility already fences every lane from owner turns). */
+  cautionLabel?: boolean;
+  /** Kill-switch env name when it differs from the derived
+   * FREE_PROVIDER_<ID>_ENABLED (inference.net). */
+  enabledEnvName?: string;
   /** Lower = tried first in the coding loop. */
   priority: number;
   /** Casual-chat order when it differs (Kilo trains on prompts,
@@ -106,6 +114,15 @@ export interface FreeProvider {
   stripParams?: readonly string[];
   /** GET {baseUrl}/models at runtime (rotating free lineups). */
   discoverModels?: boolean;
+  /** Task discovered models enter as. 'coding' only where native
+   * tool calling is verified; unverified lanes discover as chat
+   * and stay fenced from the tool loop. */
+  discoverTask?: 'coding' | 'chat';
+  /** Discovery accepts only provably-free ids (:free suffix, $0
+   * pricing, or an explicit free flag). Starter-credit lanes set
+   * this false: spending the credit is the point, bounded by the
+   * caps + 402 breaker. */
+  discoverFreeOnly?: boolean;
   /** Pacing for synthetic entries (paceAndTrackKeyRound). */
   rpmLimit: number;
 }
@@ -170,6 +187,26 @@ export const FREE_PROVIDERS: readonly FreeProvider[] = Object.freeze([
     rpmLimit: 10,
   },
   {
+    id: 'sensenova',
+    label: 'SenseNova',
+    baseUrl: 'https://token.sensenova.ai/v1',
+    envKeyName: 'SENSENOVA_API_KEY',
+    auth: 'bearer',
+    // Global beta pool (6.8 Flash-Lite class, native tools per
+    // research); exact free ids rotate, so discover provably-free
+    // models only — no invented static id.
+    models: [],
+    freeKind: 'beta-recurring',
+    limits: { reset: 'rolling-5h', note: 'Beta: ~1,500 req/model/5h reported (global pool); limits changeable anytime, paid tiers coming' },
+    terms: { serveVisitors: 'caution', note: 'Beta caution; no explicit visitor permission; HK/CN jurisdiction — no sensitive prompts' },
+    priority: 35,
+    stripParams: ['reasoning_effort'],
+    discoverModels: true,
+    discoverTask: 'coding',
+    discoverFreeOnly: true,
+    rpmLimit: 20,
+  },
+  {
     id: 'requesty',
     label: 'Requesty',
     baseUrl: 'https://router.requesty.ai/v1',
@@ -210,6 +247,96 @@ export const FREE_PROVIDERS: readonly FreeProvider[] = Object.freeze([
     rpmLimit: 20,
   },
   {
+    id: 'sambanova',
+    label: 'SambaNova',
+    baseUrl: 'https://api.sambanova.ai/v1',
+    envKeyName: 'SAMBANOVA_API_KEY',
+    auth: 'bearer',
+    models: [
+      { id: 'gpt-oss-120b', task: 'coding', toolCalling: 'native' },
+      { id: 'gemma-4-31B-it', task: 'cheap', toolCalling: 'native' },
+    ],
+    freeKind: 'recurring',
+    limits: { rpm: 20, rpd: 20, tokensPerDay: 200_000, reset: 'daily', note: '20 RPM / 20 req/day / 200K tok/day PER MODEL, daily reset; never link a payment method (moves account to paid tier)' },
+    terms: { serveVisitors: 'caution', note: 'All models Preview — evaluation/experimentation, not production; removable at short notice' },
+    priority: 45,
+    stripParams: ['reasoning_effort'],
+    rpmLimit: 10,
+  },
+  {
+    id: 'routeway',
+    label: 'Routeway',
+    baseUrl: 'https://api.routeway.ai/v1',
+    envKeyName: 'ROUTEWAY_API_KEY',
+    auth: 'bearer',
+    // Free set rotates as :free ids with per-model tool support.
+    models: [],
+    freeKind: 'recurring',
+    limits: { rpm: 5, rpd: 200, concurrency: 1, reset: 'daily', note: '200 req/day reset 00:00 UTC, 1 concurrent, shared low-priority queue' },
+    terms: { serveVisitors: 'caution', note: 'Free lane stated for dev/testing, not production; anti-proxy clause — overflow only, kill-switch ready' },
+    priority: 46,
+    stripParams: ['reasoning_effort'],
+    discoverModels: true,
+    discoverTask: 'coding',
+    discoverFreeOnly: true,
+    rpmLimit: 5,
+  },
+  {
+    id: 'bazaarlink',
+    label: 'BazaarLink',
+    baseUrl: 'https://api.bazaarlink.ai/v1',
+    envKeyName: 'BAZAARLINK_API_KEY',
+    auth: 'bearer',
+    // ~6 free models, ids rotate; gateway tool flow verified,
+    // per-model support checked at discovery when advertised.
+    models: [],
+    freeKind: 'recurring',
+    limits: { rpm: 10, concurrency: 2, reset: 'daily', note: '10 RPM + 60 weighted units/day shared across free models, reset 00:00 UTC; paid fallback must stay OFF' },
+    terms: { serveVisitors: 'caution', note: 'Taiwan-based; global availability not established; data handling varies by upstream route' },
+    priority: 47,
+    stripParams: ['reasoning_effort'],
+    discoverModels: true,
+    discoverTask: 'coding',
+    discoverFreeOnly: true,
+    rpmLimit: 10,
+  },
+  {
+    id: 'novita',
+    label: 'Novita AI',
+    baseUrl: 'https://api.novita.ai/openai/v1',
+    envKeyName: 'NOVITA_API_KEY',
+    auth: 'bearer',
+    models: [
+      { id: 'apodex/apodex-1.1-mini', task: 'coding', toolCalling: 'native', contextTokens: 256_000 },
+    ],
+    freeKind: 'starter',
+    limits: { rpm: 30, reset: 'none', note: 'Starter voucher + one $0 promo model (may be balance-gated/gone — 402 parks the lane); no recurring tier' },
+    terms: { serveVisitors: 'allowed', note: 'No training by default, end-user use allowed; promo model can graduate to paid' },
+    priority: 48,
+    stripParams: ['reasoning_effort'],
+    rpmLimit: 10,
+  },
+  {
+    id: 'inferencenet',
+    label: 'Inference.net',
+    baseUrl: 'https://api.inference.net/v1',
+    envKeyName: 'INFERENCE_NET_API_KEY',
+    enabledEnvName: 'FREE_PROVIDER_INFERENCE_NET_ENABLED',
+    auth: 'bearer',
+    // Starter credit lane: discovery spends the credit on the
+    // catalog as listed (tools supported); 402 = credit spent.
+    models: [],
+    freeKind: 'starter',
+    limits: { reset: 'none', note: 'One-time $5 phone-verified credit, no expiry, no reset; $0 balance = 402' },
+    terms: { serveVisitors: 'allowed', note: 'Commercial API; ZDR by default on hosted routes' },
+    priority: 52,
+    stripParams: ['reasoning_effort'],
+    discoverModels: true,
+    discoverTask: 'coding',
+    discoverFreeOnly: false,
+    rpmLimit: 10,
+  },
+  {
     id: 'kilo',
     label: 'Kilo Gateway',
     baseUrl: 'https://ai-gateway.kilo.ai/api/v1',
@@ -233,6 +360,58 @@ export const FREE_PROVIDERS: readonly FreeProvider[] = Object.freeze([
     stripParams: ['reasoning_effort'],
     discoverModels: true,
     rpmLimit: 3,
+  },
+  {
+    id: 'tokenharbor',
+    label: 'TokenHarbor',
+    baseUrl: 'https://tokenharbor.ai/v1',
+    envKeyName: 'TOKENHARBOR_API_KEY',
+    auth: 'bearer',
+    // :free routes must be enabled in the dashboard first (else
+    // 403 free_models_disabled parks the lane until env rotates).
+    models: [
+      { id: 'deepseek-v4.1-flash:free', task: 'coding', toolCalling: 'native' },
+      { id: 'mimo-v2.6-flash:free', task: 'cheap', toolCalling: 'native' },
+    ],
+    freeKind: 'recurring',
+    limits: { rpm: 60, reset: 'rolling-7d', note: 'Weekly value allowance (amount unpublished), rolling 7-day window; 60 RPM' },
+    terms: {
+      serveVisitors: 'caution',
+      trainOnPrompts: true,
+      note: 'CAUTION: free routes require data-sharing consent; upstream may train on prompts. Visitor turns only, labelled, lowest priority; never owner/private code',
+    },
+    cautionLabel: true,
+    priority: 61,
+    chatPriority: 104,
+    stripParams: ['reasoning_effort'],
+    discoverModels: true,
+    discoverTask: 'coding',
+    discoverFreeOnly: true,
+    rpmLimit: 10,
+  },
+  {
+    id: 'xkiro',
+    label: 'xKiro',
+    baseUrl: 'https://api.xkiro.com/v1',
+    envKeyName: 'XKIRO_API_KEY',
+    auth: 'bearer',
+    // Tool calling across the free set per research; ids churn,
+    // so discover provably-free models only.
+    models: [],
+    freeKind: 'recurring',
+    limits: { tokensPerDay: 500_000, reset: 'daily', note: 'Daily allowance shrank 5M -> 500K tok/day (2026-11); verify live, model ids churn' },
+    terms: {
+      serveVisitors: 'caution',
+      note: 'CAUTION: reselling/redistributing banned without written permission. Visitor turns only, labelled, lowest priority; never owner/private code',
+    },
+    cautionLabel: true,
+    priority: 62,
+    chatPriority: 105,
+    stripParams: ['reasoning_effort'],
+    discoverModels: true,
+    discoverTask: 'coding',
+    discoverFreeOnly: true,
+    rpmLimit: 10,
   },
   {
     id: 'uncloseai',
@@ -285,6 +464,142 @@ export const FREE_PROVIDERS: readonly FreeProvider[] = Object.freeze([
     discoverModels: true,
     rpmLimit: 6,
   },
+  {
+    id: 'nara',
+    label: 'NaraRouter',
+    baseUrl: 'https://router.bynara.id/v1',
+    envKeyName: 'NARA_API_KEY',
+    auth: 'bearer',
+    // Tool calling UNVERIFIED — chat/fallback fenced until a probe
+    // proves native tool_calls. Free ids churn; free-only discovery.
+    models: [],
+    freeKind: 'recurring',
+    limits: { rpm: 10, tokensPerDay: 5_000_000, reset: 'daily', note: 'Daily tokens conflict in sources (5M vs 7M/day), reset 00:00 UTC; relay, fair-use' },
+    terms: {
+      serveVisitors: 'caution',
+      note: 'CAUTION: relay; sharing/reselling access banned, upstream terms apply. Visitor turns only, labelled, lowest priority; never owner/private code',
+    },
+    cautionLabel: true,
+    priority: 96,
+    chatPriority: 103,
+    stripParams: ['reasoning_effort', 'stream_options'],
+    discoverModels: true,
+    discoverTask: 'chat',
+    discoverFreeOnly: true,
+    rpmLimit: 10,
+  },
+  {
+    id: 'sealion',
+    label: 'SEA-LION',
+    baseUrl: 'https://api.sea-lion.ai/v1',
+    envKeyName: 'SEALION_API_KEY',
+    auth: 'bearer',
+    // Hosted-API tool calling unverified — chat fenced.
+    models: [
+      { id: 'aisingapore/Qwen-SEA-LION-v4.5-27B-IT', task: 'chat', toolCalling: 'none', contextTokens: 262_000 },
+      { id: 'aisingapore/Llama-SEA-LION-v3.5-70B-R', task: 'chat', toolCalling: 'none', contextTokens: 131_000 },
+    ],
+    freeKind: 'recurring',
+    limits: { rpm: 10, reset: 'none', note: '10 req/min per user; no published daily cap' },
+    terms: { serveVisitors: 'caution', note: 'Free API POC-only, not production workloads' },
+    priority: 97,
+    stripParams: ['reasoning_effort', 'stream_options'],
+    rpmLimit: 10,
+  },
+  {
+    id: 'longcat',
+    label: 'LongCat',
+    baseUrl: 'https://api.longcat.chat/openai',
+    envKeyName: 'LONGCAT_API_KEY',
+    auth: 'bearer',
+    chatCompletionsPath: '/v1/chat/completions',
+    // Tool calling expected but unverified — chat fenced until a
+    // live probe. Starter tokens spend via discovery.
+    models: [],
+    freeKind: 'starter',
+    limits: { reset: 'none', note: 'One-time ~10M signup tokens, then paid; daily-free beta ended' },
+    terms: { serveVisitors: 'caution', note: 'Promo terms not fully published; China-hosted — disclose routing' },
+    priority: 98,
+    stripParams: ['reasoning_effort', 'stream_options'],
+    discoverModels: true,
+    discoverTask: 'chat',
+    discoverFreeOnly: false,
+    rpmLimit: 10,
+  },
+  {
+    id: 'nscale',
+    label: 'Nscale',
+    baseUrl: 'https://inference.api.nscale.com/v1',
+    envKeyName: 'NSCALE_API_KEY',
+    auth: 'bearer',
+    // Gateway tool pass-through unverified — chat fenced.
+    models: [],
+    freeKind: 'starter',
+    limits: { reset: 'none', note: 'One-time $5 credit, no recurring tier; model list churns with short retirement notice' },
+    terms: { serveVisitors: 'caution', note: 'Free-credit commercial use not stated; no log/train stated' },
+    priority: 99,
+    stripParams: ['reasoning_effort', 'stream_options'],
+    discoverModels: true,
+    discoverTask: 'chat',
+    discoverFreeOnly: false,
+    rpmLimit: 10,
+  },
+  {
+    id: 'publicai',
+    label: 'PublicAI',
+    baseUrl: 'https://api.publicai.co/v1',
+    envKeyName: 'PUBLICAI_API_KEY',
+    auth: 'bearer',
+    extraHeaders: { 'User-Agent': 'website-builder-agent free-tier' },
+    // Tool support mixed per model — chat fenced.
+    models: [],
+    freeKind: 'starter',
+    limits: { rpm: 100, reset: 'none', note: 'One-time $2 starter credit, 100 req/min/key, no reset' },
+    terms: { serveVisitors: 'caution', note: 'Nonprofit research service; visitor/commercial use not clearly granted; prompts may reach inference partners' },
+    priority: 100,
+    stripParams: ['reasoning_effort', 'stream_options'],
+    discoverModels: true,
+    discoverTask: 'chat',
+    discoverFreeOnly: false,
+    rpmLimit: 10,
+  },
+  {
+    id: 'bytez',
+    label: 'Bytez',
+    baseUrl: 'https://api.bytez.com/models/v2/openai/v1',
+    envKeyName: 'BYTEZ_API_KEY',
+    auth: 'bearer',
+    // <=7B open models, tool reliability poor — utility chat only.
+    models: [
+      { id: 'Qwen/Qwen3-4B', task: 'chat', toolCalling: 'none' },
+    ],
+    freeKind: 'starter',
+    limits: { concurrency: 1, reset: 'monthly', note: '$1 credit refreshed every 4 weeks (grant expires), open models <=7B, 1 concurrent' },
+    terms: { serveVisitors: 'caution', note: 'Commercial terms not stated; tiny utility budget' },
+    priority: 101,
+    stripParams: ['reasoning_effort', 'stream_options'],
+    rpmLimit: 5,
+  },
+  {
+    id: 'morph',
+    label: 'Morph',
+    baseUrl: 'https://api.morphllm.com/v1',
+    envKeyName: 'MORPH_API_KEY',
+    auth: 'bearer',
+    // Specialist only (Fast Apply/WarpGrep/Compact), no general
+    // free chat; billing may be locked — every failure must park
+    // gracefully (402/403 breaker) and never block other lanes.
+    models: [],
+    freeKind: 'starter',
+    limits: { reset: 'monthly', note: '200 req/month + 250K credits/month specialist free tier, monthly reset, no rollover' },
+    terms: { serveVisitors: 'caution', note: 'Commercial use not stated; specialist models only' },
+    priority: 102,
+    stripParams: ['reasoning_effort', 'stream_options'],
+    discoverModels: true,
+    discoverTask: 'chat',
+    discoverFreeOnly: false,
+    rpmLimit: 5,
+  },
 ]);
 
 export const FREE_PROVIDER_IDS: readonly string[] = FREE_PROVIDERS.map((p) => p.id);
@@ -292,6 +607,15 @@ export const FREE_PROVIDER_IDS: readonly string[] = FREE_PROVIDERS.map((p) => p.
 /** Fallback/chat-only lanes: fenced from the coding loop. */
 export const FREE_FALLBACK_PROVIDER_IDS: ReadonlySet<string> = new Set([
   'uncloseai', 'pollinations', 'aihorde',
+  // Tool calling unverified/mixed/specialist — chat fenced.
+  'nara', 'sealion', 'longcat', 'nscale', 'publicai', 'bytez', 'morph',
+]);
+
+/** Redistribution/data-sharing caution lanes: labelled, lowest
+ * priority (behind Kilo in coding, behind every fallback in
+ * chat), visitor-only. Pinned by validateFreeProviderRegistry. */
+export const FREE_CAUTION_PROVIDER_IDS: ReadonlySet<string> = new Set([
+  'xkiro', 'nara', 'tokenharbor',
 ]);
 
 const FORBIDDEN_ENV_NAMES = new Set([
@@ -355,6 +679,21 @@ export function validateFreeProviderRegistry(
     if (p.id === 'kilo' && p.terms.trainOnPrompts !== true) {
       problems.push('kilo: trainOnPrompts fence label missing');
     }
+    // Caution fencing: labelled + behind Kilo (priority 60) in the
+    // coding order; a caution lane can never be promoted silently.
+    if (FREE_CAUTION_PROVIDER_IDS.has(p.id)) {
+      if (p.cautionLabel !== true) problems.push(`${p.id}: caution lane missing cautionLabel`);
+      if (p.priority <= 60) problems.push(`${p.id}: caution lane must sit behind Kilo (lowest priority)`);
+      if (p.terms.serveVisitors !== 'caution') problems.push(`${p.id}: caution lane terms must be caution`);
+    }
+    // Fallback fencing for discovery: a chat-fenced lane must
+    // never discover coding models into the tool loop.
+    if (FREE_FALLBACK_PROVIDER_IDS.has(p.id) && p.discoverTask === 'coding') {
+      problems.push(`${p.id}: fallback lane discovers coding models (fencing breach)`);
+    }
+    if (p.discoverTask === 'coding' && FREE_FALLBACK_PROVIDER_IDS.has(p.id)) {
+      problems.push(`${p.id}: coding discovery on fallback lane`);
+    }
     if (p.expiresAt !== undefined && Number.isNaN(Date.parse(p.expiresAt))) {
       problems.push(`${p.id}: expiresAt is not a date`);
     }
@@ -384,7 +723,7 @@ function flagOn(raw: string | undefined): boolean {
 /** Per-lane kill switch: FREE_PROVIDER_<ID>_ENABLED=false parks
  * one lane without touching the rest. Absent = registry default. */
 export function isFreeProviderLaneEnabled(p: FreeProvider, env: EnvLike = process.env): boolean {
-  const raw = env[`FREE_PROVIDER_${p.id.toUpperCase()}_ENABLED`];
+  const raw = env[p.enabledEnvName ?? `FREE_PROVIDER_${p.id.toUpperCase()}_ENABLED`];
   if (flagOff(raw)) return false;
   if (flagOn(raw)) return true;
   return true;
@@ -495,9 +834,12 @@ export function noteFreeProviderFailure(
     return;
   }
   if (status === 402) {
-    // Paid wall / daily free allowance spent: park an hour, never
-    // retry within the turn (batch6 design).
-    laneBreakers.set(p.id, { untilMs: nowMs + 60 * 60_000 });
+    // Paid wall / free allowance spent: park, never retry within
+    // the turn (batch6 design). Starter-credit lanes park 24h —
+    // spent credit does not refill tomorrow (Bytez/Morph grants
+    // refresh monthly; a daily re-probe is enough to notice).
+    const parkMs = p.freeKind === 'starter' ? 24 * 60 * 60_000 : 60 * 60_000;
+    laneBreakers.set(p.id, { untilMs: nowMs + parkMs });
     return;
   }
   // 5xx / network: brief park so a dead lane is not re-probed by
@@ -668,6 +1010,28 @@ export function parseDiscoveredModels(p: FreeProvider, payload: unknown): FreeMo
       out.push({ id, task: 'chat', toolCalling: 'emulated', maxTokensFloor: 8000 });
     } else if (p.id === 'aihorde') {
       out.push({ id, task: 'chat', toolCalling: 'none', maxTokensCap: 1024 });
+    } else if (p.discoverModels && p.discoverTask) {
+      // Generic lanes (2026-12-14 keyed candidates). Free-only
+      // lanes accept provably-free ids only (:free, $0 pricing,
+      // explicit free flag) — unknown pricing is treated as paid
+      // and never called. Starter lanes spend their credit on
+      // the catalog as listed, bounded by caps + the 402 breaker.
+      const pricing = isRecord(entry.pricing) ? entry.pricing : null;
+      const zeroPriced = pricing !== null
+        && priceIsZero(pricing.prompt ?? pricing.input)
+        && priceIsZero(pricing.completion ?? pricing.output);
+      const freeFlag = entry.free === true || entry.is_free === true
+        || entry.isFree === true || entry.free_tier === true;
+      if (p.discoverFreeOnly && !id.endsWith(':free') && !zeroPriced && !freeFlag) continue;
+      const trainFlag = entry.trainingPermitted ?? entry.training_permitted
+        ?? entry.mayTrainOnYourPrompts ?? entry.may_train_on_prompts;
+      if (trainFlag === true && !p.cautionLabel) continue;
+      if (p.discoverTask === 'coding') {
+        if (toolsKnown && !toolsSupported) continue;
+        out.push({ id, task: 'coding', toolCalling: 'native' });
+      } else {
+        out.push({ id, task: 'chat', toolCalling: 'none' });
+      }
     } else {
       continue;
     }
@@ -810,6 +1174,9 @@ export function isFreeLaneModel(keyId: string | null | undefined, model: string)
   const cached = discoveryCache.get(p.id);
   if (cached?.models.some((m) => m.id === model)) return true;
   if (p.id === 'kilo' && model.endsWith(':free')) return true;
+  // Free-only discovery lanes: a :free id is the provably-free
+  // shape even before the discovery cache warms.
+  if (p.discoverFreeOnly && model.endsWith(':free')) return true;
   return false;
 }
 
@@ -838,9 +1205,11 @@ export async function buildFreeProviderKeyConfigs(
       entries: models.map((m, i) => ({
         id: freeProviderKeyId(p.id, i),
         provider: 'custom' as const,
-        name: p.terms.trainOnPrompts
-          ? `${p.label} free tier (may train on prompts)`
-          : `${p.label} free tier`,
+        name: p.cautionLabel
+          ? `${p.label} free tier (caution lane${p.terms.trainOnPrompts ? ', may train on prompts' : ''})`
+          : p.terms.trainOnPrompts
+            ? `${p.label} free tier (may train on prompts)`
+            : `${p.label} free tier`,
         apiKey: laneApiKey(p, env),
         model: m.id,
         baseUrl: freeProviderBaseUrl(p, env),

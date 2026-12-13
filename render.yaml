@@ -209,7 +209,9 @@ services:
       # FreeAI keyless free tier: server-held token + identity
       # salt, API service ONLY — never on the worker (generated
       # code executes there; the token must not be reachable from
-      # it). Unset token = free tier inert, old behaviour. The
+      # it). Unset token = FreeAI lane off; the keyless lanes below
+      # still run, bound by the same caps, unless
+      # FREE_TIER_ENABLED=off (kill switch, dashboard-only). The
       # salt keeps hashed cap identities stable across token
       # rotation; set once, dashboard-only, never committed.
       - key: FREEAI_API_TOKEN
@@ -232,6 +234,42 @@ services:
       - key: CLOUDFLARE_ACCOUNT_ID
         sync: false
       - key: CLOUDFLARE_WORKERS_AI_TOKEN
+        sync: false
+      # Keyed candidate lanes (2026-12-14): same API-only rule.
+      # Each lane is off until its key is set; unset = off, never
+      # a fallback to owner keys. Starter-credit lanes (Nscale/
+      # Novita/PublicAI/Inference.net/Bytez/Morph/LongCat) park
+      # on 402 when credit is spent. Per-lane kill switch:
+      # FREE_PROVIDER_<ID>_ENABLED=false (dashboard-only).
+      - key: XKIRO_API_KEY
+        sync: false
+      - key: SAMBANOVA_API_KEY
+        sync: false
+      - key: ROUTEWAY_API_KEY
+        sync: false
+      - key: BAZAARLINK_API_KEY
+        sync: false
+      - key: NARA_API_KEY
+        sync: false
+      - key: TOKENHARBOR_API_KEY
+        sync: false
+      - key: NSCALE_API_KEY
+        sync: false
+      - key: NOVITA_API_KEY
+        sync: false
+      - key: SEALION_API_KEY
+        sync: false
+      - key: BYTEZ_API_KEY
+        sync: false
+      - key: MORPH_API_KEY
+        sync: false
+      - key: SENSENOVA_API_KEY
+        sync: false
+      - key: PUBLICAI_API_KEY
+        sync: false
+      - key: INFERENCE_NET_API_KEY
+        sync: false
+      - key: LONGCAT_API_KEY
         sync: false
   # Two-service split (RAM Wave2): second free web service from the
   # SAME repo/build, running the slim worker bundle (P07)

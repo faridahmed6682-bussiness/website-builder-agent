@@ -44,11 +44,14 @@ function jsonResponse(body: unknown, status = 200): Response {
 }
 
 // --- registry validation ----------------------------------------------------
-await check('registry valid: 9 lanes, spec fields, env names exact', () => {
+await check('registry valid: 24 lanes, spec fields, env names exact', () => {
   assert.deepEqual(fp.validateFreeProviderRegistry(), []);
   assert.deepEqual(
     [...fp.FREE_PROVIDER_IDS].sort(),
-    ['agnes', 'aihorde', 'cloudflare', 'freeai', 'kilo', 'pollinations', 'requesty', 'uncloseai', 'zai'],
+    ['agnes', 'aihorde', 'bazaarlink', 'bytez', 'cloudflare', 'freeai', 'inferencenet',
+      'kilo', 'longcat', 'morph', 'nara', 'novita', 'nscale', 'pollinations', 'publicai',
+      'requesty', 'routeway', 'sambanova', 'sealion', 'sensenova', 'tokenharbor',
+      'uncloseai', 'xkiro', 'zai'],
   );
   const envOf = (id: string) => fp.freeProviderById(id)?.envKeyName;
   assert.equal(envOf('zai'), 'ZAI_API_KEY');
@@ -57,6 +60,58 @@ await check('registry valid: 9 lanes, spec fields, env names exact', () => {
   assert.equal(envOf('cloudflare'), 'CLOUDFLARE_WORKERS_AI_TOKEN');
   assert.deepEqual(fp.freeProviderById('cloudflare')?.extraEnvNames, ['CLOUDFLARE_ACCOUNT_ID']);
   assert.equal(envOf('freeai'), 'FREEAI_API_TOKEN');
+  // 2026-12-14 keyed candidates: exact env names, unset = off.
+  const keyedEnv: Record<string, string> = {
+    xkiro: 'XKIRO_API_KEY', sambanova: 'SAMBANOVA_API_KEY', routeway: 'ROUTEWAY_API_KEY',
+    bazaarlink: 'BAZAARLINK_API_KEY', nara: 'NARA_API_KEY', tokenharbor: 'TOKENHARBOR_API_KEY',
+    nscale: 'NSCALE_API_KEY', novita: 'NOVITA_API_KEY', sealion: 'SEALION_API_KEY',
+    bytez: 'BYTEZ_API_KEY', morph: 'MORPH_API_KEY', sensenova: 'SENSENOVA_API_KEY',
+    publicai: 'PUBLICAI_API_KEY', inferencenet: 'INFERENCE_NET_API_KEY',
+    longcat: 'LONGCAT_API_KEY',
+  };
+  for (const [id, envName] of Object.entries(keyedEnv)) {
+    assert.equal(envOf(id), envName, id);
+    assert.ok(!fp.configuredFreeProviders({}).some((p) => p.id === id), `${id} must be off when env unset`);
+    assert.ok(fp.configuredFreeProviders({ [envName]: 'test-key' }).some((p) => p.id === id), `${id} on when env set`);
+  }
+  // Per-lane kill switches, incl. the inference.net name.
+  assert.ok(!fp.configuredFreeProviders({ XKIRO_API_KEY: 'k', FREE_PROVIDER_XKIRO_ENABLED: 'false' })
+    .some((p) => p.id === 'xkiro'));
+  assert.ok(!fp.configuredFreeProviders({ INFERENCE_NET_API_KEY: 'k', FREE_PROVIDER_INFERENCE_NET_ENABLED: 'off' })
+    .some((p) => p.id === 'inferencenet'));
+  // Base URLs from research.
+  assert.equal(fp.freeProviderById('xkiro')?.baseUrl, 'https://api.xkiro.com/v1');
+  assert.equal(fp.freeProviderById('sambanova')?.baseUrl, 'https://api.sambanova.ai/v1');
+  assert.equal(fp.freeProviderById('routeway')?.baseUrl, 'https://api.routeway.ai/v1');
+  assert.equal(fp.freeProviderById('bazaarlink')?.baseUrl, 'https://api.bazaarlink.ai/v1');
+  assert.equal(fp.freeProviderById('nara')?.baseUrl, 'https://router.bynara.id/v1');
+  assert.equal(fp.freeProviderById('tokenharbor')?.baseUrl, 'https://tokenharbor.ai/v1');
+  assert.equal(fp.freeProviderById('nscale')?.baseUrl, 'https://inference.api.nscale.com/v1');
+  assert.equal(fp.freeProviderById('novita')?.baseUrl, 'https://api.novita.ai/openai/v1');
+  assert.equal(fp.freeProviderById('sealion')?.baseUrl, 'https://api.sea-lion.ai/v1');
+  assert.equal(fp.freeProviderById('bytez')?.baseUrl, 'https://api.bytez.com/models/v2/openai/v1');
+  assert.equal(fp.freeProviderById('morph')?.baseUrl, 'https://api.morphllm.com/v1');
+  assert.equal(fp.freeProviderById('sensenova')?.baseUrl, 'https://token.sensenova.ai/v1');
+  assert.equal(fp.freeProviderById('publicai')?.baseUrl, 'https://api.publicai.co/v1');
+  assert.equal(fp.freeProviderById('inferencenet')?.baseUrl, 'https://api.inference.net/v1');
+  assert.equal(fp.freeProviderById('longcat')?.baseUrl, 'https://api.longcat.chat/openai');
+  // Starter lanes marked starter; caution lanes labelled + lowest.
+  for (const id of ['nscale', 'novita', 'publicai', 'inferencenet', 'bytez', 'morph', 'longcat']) {
+    assert.equal(fp.freeProviderById(id)?.freeKind, 'starter', id);
+  }
+  for (const id of ['xkiro', 'nara', 'tokenharbor']) {
+    const lane = fp.freeProviderById(id);
+    assert.equal(lane?.cautionLabel, true, id);
+    assert.ok((lane?.priority ?? 0) > 60, `${id} behind Kilo`);
+    assert.equal(lane?.terms.serveVisitors, 'caution', id);
+  }
+  assert.equal(fp.freeProviderById('tokenharbor')?.terms.trainOnPrompts, true);
+  // Chat-fenced lanes carry no native coding model.
+  for (const id of ['nara', 'sealion', 'longcat', 'nscale', 'publicai', 'bytez', 'morph']) {
+    assert.ok(fp.FREE_FALLBACK_PROVIDER_IDS.has(id), id);
+    assert.ok(!(fp.freeProviderById(id)?.models ?? [])
+      .some((m) => m.task === 'coding' && m.toolCalling === 'native'), id);
+  }
   for (const id of ['kilo', 'pollinations', 'aihorde', 'uncloseai']) assert.equal(envOf(id), null, id);
   assert.equal(fp.freeProviderById('kilo')?.baseUrl, 'https://ai-gateway.kilo.ai/api/v1');
   assert.equal(fp.freeProviderById('zai')?.baseUrl, 'https://api.z.ai/api/paas/v4');
@@ -326,7 +381,11 @@ await check('key isolation: render.yaml API-only, no catalog/router pollution, s
   const apiBlock = renderYaml.slice(0, workerAt);
   const workerBlock = renderYaml.slice(workerAt);
   for (const key of ['ZAI_API_KEY', 'AGNES_API_KEY', 'REQUESTY_API_KEY',
-    'CLOUDFLARE_ACCOUNT_ID', 'CLOUDFLARE_WORKERS_AI_TOKEN', 'FREEAI_API_TOKEN']) {
+    'CLOUDFLARE_ACCOUNT_ID', 'CLOUDFLARE_WORKERS_AI_TOKEN', 'FREEAI_API_TOKEN',
+    'FREE_TIER_IDENTITY_SALT', 'XKIRO_API_KEY', 'SAMBANOVA_API_KEY', 'ROUTEWAY_API_KEY',
+    'BAZAARLINK_API_KEY', 'NARA_API_KEY', 'TOKENHARBOR_API_KEY', 'NSCALE_API_KEY',
+    'NOVITA_API_KEY', 'SEALION_API_KEY', 'BYTEZ_API_KEY', 'MORPH_API_KEY',
+    'SENSENOVA_API_KEY', 'PUBLICAI_API_KEY', 'INFERENCE_NET_API_KEY', 'LONGCAT_API_KEY']) {
     assert.ok(apiBlock.includes(`- key: ${key}\n        sync: false`), key);
     assert.ok(!workerBlock.includes(key), `${key} must not reach the worker`);
   }
@@ -341,7 +400,8 @@ await check('key isolation: render.yaml API-only, no catalog/router pollution, s
   // Lane env names are read only by the registry/caps/freeAi.
   for (const rel of ['server/router/keys.ts', 'server/agent/modelChain.ts', 'server/agent/llmClient.ts']) {
     const src = read(rel);
-    for (const name of ['ZAI_API_KEY', 'AGNES_API_KEY', 'REQUESTY_API_KEY', 'CLOUDFLARE_WORKERS_AI_TOKEN']) {
+    for (const name of ['ZAI_API_KEY', 'AGNES_API_KEY', 'REQUESTY_API_KEY', 'CLOUDFLARE_WORKERS_AI_TOKEN',
+      'XKIRO_API_KEY', 'SAMBANOVA_API_KEY', 'TOKENHARBOR_API_KEY', 'MORPH_API_KEY', 'LONGCAT_API_KEY']) {
       assert.ok(!src.includes(name), `${name} leaked into ${rel}`);
     }
   }
@@ -371,6 +431,155 @@ await check('caps: tier enabled by keyless lanes; one lane down does not close a
   delete process.env.FREE_TIER_ENABLED;
   caps.resetFreeTierCapsForTests();
   fp.resetFreeProvidersForTests();
+});
+
+// --- 2026-12-14 keyed candidate lanes -----------------------------------------
+await check('new lanes: coding native-only, discovery free-filter, caution labels, starter 402 park', async () => {
+  fp.resetFreeProvidersForTests();
+  const env: Record<string, string> = {
+    SENSENOVA_API_KEY: 'k', SAMBANOVA_API_KEY: 'k', ROUTEWAY_API_KEY: 'k',
+    BAZAARLINK_API_KEY: 'k', NOVITA_API_KEY: 'k', INFERENCE_NET_API_KEY: 'k',
+    TOKENHARBOR_API_KEY: 'k', XKIRO_API_KEY: 'k', NARA_API_KEY: 'k',
+    SEALION_API_KEY: 'k', LONGCAT_API_KEY: 'k', NSCALE_API_KEY: 'k',
+    PUBLICAI_API_KEY: 'k', BYTEZ_API_KEY: 'k', MORPH_API_KEY: 'k',
+  };
+  const fetchFn = (async (url: string) => {
+    const u = String(url);
+    if (u.endsWith('/models')) {
+      return jsonResponse({ data: [
+        { id: 'vendor/paid-model', pricing: { prompt: '0.001', completion: '0.002' }, supported_parameters: ['tools'] },
+        { id: 'vendor/coder:free', supported_parameters: ['tools'] },
+        { id: 'vendor/zero', pricing: { prompt: 0, completion: 0 }, supported_parameters: ['tools'] },
+        { id: 'vendor/no-tools:free', supported_parameters: ['temperature'] },
+        { id: 'vendor/mystery' },
+      ] });
+    }
+    return jsonResponse({ choices: [{ message: { content: 'ok' } }] });
+  }) as typeof fetch;
+  const keys = await fp.buildFreeProviderKeyConfigs({ env, fetchFn });
+  const laneOf = (id: string) => fp.freeProviderIdForKeyId(id);
+  // No chat-fenced lane in the coding loop, ever.
+  for (const k of keys) {
+    assert.ok(!fp.FREE_FALLBACK_PROVIDER_IDS.has(laneOf(k.id) ?? ''), `fenced lane in coding: ${k.id}`);
+  }
+  // Free-only discovery: paid/mystery/no-tools ids never called.
+  for (const k of keys) {
+    assert.ok(!['vendor/paid-model', 'vendor/mystery', 'vendor/no-tools:free'].includes(k.model)
+      || laneOf(k.id) === 'inferencenet', `${laneOf(k.id)}:${k.model}`);
+  }
+  // Static native lanes present in priority order at the head.
+  assert.deepEqual(keys.slice(0, 3).map((k) => laneOf(k.id)), ['sensenova', 'sambanova', 'routeway']);
+  // Caution lanes are lowest: with every earlier lane up they sit
+  // behind the entry cap; alone they appear, labelled.
+  const kiloAt = keys.findIndex((k) => laneOf(k.id) === 'kilo');
+  const tokenHarborAt = keys.findIndex((k) => laneOf(k.id) === 'tokenharbor');
+  assert.ok(kiloAt >= 0 && (tokenHarborAt === -1 || tokenHarborAt > kiloAt),
+    'caution lanes behind Kilo when clean lanes are up');
+  assert.ok(!keys.some((k) => laneOf(k.id) === 'xkiro'), 'xkiro lowest, beyond entry cap');
+  fp.resetFreeProvidersForTests();
+  const cautionKeys = await fp.buildFreeProviderKeyConfigs({
+    env: { TOKENHARBOR_API_KEY: 'k', XKIRO_API_KEY: 'k', FREE_PROVIDER_KILO_ENABLED: 'false' },
+    fetchFn,
+  });
+  assert.ok(cautionKeys.length > 0);
+  for (const k of cautionKeys) assert.ok(k.name.includes('caution lane'), k.name);
+  assert.ok(cautionKeys.filter((k) => laneOf(k.id) === 'tokenharbor')
+    .every((k) => k.name.includes('may train on prompts')));
+  // Starter 402 parks 24h (credit spent), recurring 402 parks 1h.
+  const now = Date.now();
+  fp.noteFreeProviderFailure('morph', { status: 402 }, env, now);
+  const morph = fp.freeProviderById('morph');
+  assert.ok(morph);
+  assert.equal(fp.isFreeProviderCircuitOpen(morph, env, now + 2 * 60 * 60_000), true, 'starter still parked at 2h');
+  assert.equal(fp.isFreeProviderCircuitOpen(morph, env, now + 25 * 60 * 60_000), false, 'starter re-probes after 24h');
+  fp.noteFreeProviderFailure('routeway', { status: 402 }, env, now);
+  const routeway = fp.freeProviderById('routeway');
+  assert.ok(routeway);
+  assert.equal(fp.isFreeProviderCircuitOpen(routeway, env, now + 2 * 60 * 60_000), false, 'recurring reopens after 1h');
+  // Morph billing-locked (403) disables until env rotates, others carry.
+  fp.resetFreeProvidersForTests();
+  fp.noteFreeProviderFailure('morph', { status: 403 }, env, now);
+  assert.equal(fp.isFreeProviderCircuitOpen(morph, env, now), true);
+  assert.equal(fp.hasAvailableFreeLane(env, 'chat', now), true, 'one lane down never closes tier');
+  fp.resetFreeProvidersForTests();
+});
+
+// --- audit fixes F1-F4 (independent audit on 454d8ab) -------------------------
+process.env.GEMINI_API_KEYS = '';
+process.env.GROQ_API_KEYS = '';
+process.env.OPENROUTER_API_KEYS = '';
+process.env.GEMINI_API_KEY = '';
+const orch = await import('../apiOrchestrator.ts');
+
+await check('F1: synthetic token fingerprint never persists (rate-limit/success/cooldown)', async () => {
+  const crypto = await import('node:crypto');
+  const fakeToken = 'fake-synthetic-token-f1';
+  const fingerprint = crypto.createHash('sha256').update(fakeToken).digest('hex');
+  const keyStateFile = path.join(tmpDir, 'data', 'key-state.json');
+  const persisted = (): string => (fs.existsSync(keyStateFile) ? fs.readFileSync(keyStateFile, 'utf-8') : '');
+  await orch.recordKeyRateLimit('env-freeai-1', 'rpm', 60, 'rate limited', 'custom', fakeToken);
+  await orch.recordKeyRateLimit('env-free-kilo-1', 'rpd', null, 'daily', 'custom', fakeToken);
+  await orch.recordKeySuccess('env-free-zai-1', 'custom', fakeToken);
+  await orch.recordKeyCooldown('env-freeai-1', 60, 'unauthorized', 'custom', fakeToken, 401);
+  assert.ok(!persisted().includes(fingerprint), 'synthetic fingerprint persisted');
+  // Control: a normal key DOES persist its fingerprint, so the
+  // assertion above can actually detect a leak.
+  await orch.recordKeyRateLimit('user-key-f1', 'rpm', 60, 'rate limited', 'custom', fakeToken);
+  assert.ok(persisted().includes(fingerprint), 'control key fingerprint missing — test cannot detect leaks');
+});
+
+await check('F3: env-freeai-/env-<lane>- ids denied in load/merge/save secrets', async () => {
+  for (const id of ['env-freellmapi', 'env-gemini-1', 'env-groq-1', 'env-openrouter-1',
+    'env-freeai-1', 'env-free-kilo-1', 'env-free-zai-2', 'env-kilo-1', 'env-zai-1',
+    'env-agnes-1', 'env-requesty-1', 'env-cloudflare-1', 'env-uncloseai-1',
+    'env-pollinations-1', 'env-aihorde-1', 'env-xkiro-1', 'env-morph-1',
+    'env-sensenova-1', 'env-inferencenet-1', 'env-longcat-1']) {
+    assert.equal(orch.isEnvSeededKeyId(id), true, id);
+  }
+  for (const id of ['user-key-1', 'pool-gemini-x', 'secrets-custom-1', 'env-1', 'freeai-1']) {
+    assert.equal(orch.isEnvSeededKeyId(id), false, id);
+  }
+  const key = (id: string) => ({
+    id, provider: 'custom' as const, name: id, apiKey: `fake-${id}`,
+    model: 'm', isActive: true, rpmLimit: 5,
+  });
+  // merge: posted synthetic entries dropped, current env kept, own key kept.
+  const merged = orch.mergeSecretsSave(
+    [key('env-gemini-1'), key('own-1')],
+    [key('env-freeai-1'), key('env-free-kilo-1'), key('env-kilo-1'), key('own-1')],
+    'legacy',
+  );
+  assert.ok(merged);
+  assert.deepEqual(merged.map((k) => k.id).sort(), ['env-gemini-1', 'own-1']);
+  // save: synthetic entries never written to .secrets.json.
+  await orch.saveSecrets([key('env-freeai-1'), key('env-free-zai-1'), key('own-2')]);
+  const onDisk = fs.readFileSync(path.join(tmpDir, '.secrets.json'), 'utf-8');
+  assert.ok(!onDisk.includes('env-freeai-') && !onDisk.includes('env-free-'), onDisk);
+  assert.ok(onDisk.includes('own-2'));
+  // load: a persisted synthetic copy is dropped, never pooled.
+  fs.writeFileSync(path.join(tmpDir, '.secrets.json'), JSON.stringify([
+    key('env-freeai-1'), key('env-free-kilo-1'), key('env-kilo-1'), key('own-3'),
+  ]));
+  const loaded = await orch.loadSecrets();
+  assert.ok(!loaded.some((k) => k.id.startsWith('env-freeai-') || k.id.startsWith('env-free-') || k.id === 'env-kilo-1'));
+  assert.ok(loaded.some((k) => k.id === 'own-3'));
+});
+
+await check('F2/F4: deferred admission hydrates first; status checks enabled + throttles before identity', () => {
+  const orchSrc = read('server/agent/apiOrchestrator.ts');
+  const slotBranch = orchSrc.indexOf('if (req.freeTierSlotId)');
+  const hydrate = orchSrc.indexOf('const capsReady = await ensureFreeTierCapsReady();');
+  const admit = orchSrc.indexOf('const admission = admitFreeTurn({');
+  assert.ok(slotBranch > 0 && hydrate > slotBranch && admit > hydrate, 'deferred admission must await hydration');
+  assert.ok(orchSrc.includes('if (!capsReady)'), 'unhydrated mirror fails closed');
+  const serverSrc = read('server.ts');
+  const statusAt = serverSrc.indexOf("app.get('/api/free-tier/status'");
+  const handler = serverSrc.slice(statusAt, serverSrc.indexOf("app.post('/api/auth/unpair'", statusAt));
+  const enabledAt = handler.indexOf('if (!freeTierEnabled())');
+  const throttleAt = handler.indexOf('dualThrottleCheck(freeTierStatusThrottle');
+  const identityAt = handler.indexOf('verifyFirebaseIdToken');
+  assert.ok(enabledAt > 0 && throttleAt > enabledAt && identityAt > throttleAt,
+    'status: enabled check + throttle before identity work');
 });
 
 console.log(`\nfree-providers: ${String(passed)} checks passed`);

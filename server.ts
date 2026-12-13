@@ -1382,8 +1382,29 @@ export async function startServer() {
   // global budget is spent — the banner never promises a closed
   // tier. Never mints a pairing (a status poll must not create
   // identities); a cookie-less caller gets the global verdict.
+  // Audit F4: light dual pairing+IP throttle (30/min) — the status
+  // route does identity work (token verify + identity read) per hit.
+  const freeTierStatusThrottle = new Map<string, { windowStart: number; count: number }>();
   app.get('/api/free-tier/status', toAsyncHandler(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
+    // Audit F4: enabled check BEFORE any identity work — a disabled
+    // tier answers the closed verdict with no token verification and
+    // no identity read at all.
+    if (!freeTierEnabled()) {
+      const status = freeTierVisitorStatus({ pairingId: null, ip: null, uid: null });
+      return res.json({
+        freeTierAvailable: false,
+        dailyLimit: status.dailyLimit,
+        remainingToday: 0,
+        resetsAt: status.resetsAt,
+        freeTierLanes: [],
+      });
+    }
+    const throttle = dualThrottleCheck(freeTierStatusThrottle, 30, 60_000, req);
+    if (!throttle.allowed) {
+      res.setHeader('Retry-After', String(throttle.retryAfterSeconds));
+      return res.status(429).json({ success: false, error: 'Too many status checks — please wait a minute and try again.' });
+    }
     const pairingId = resolvePairingId(req);
     let uid: string | null = null;
     const authHeader = req.headers.authorization;

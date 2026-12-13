@@ -36,7 +36,7 @@ import {
 import {
   admitFreeTurn, recordFreeTurnUsage, freeTierEnabled,
   recordFreeBuildEscalation, noteFreeTierUpstreamFailure,
-  noteFreeTierUpstreamSuccess, releaseFreeSlot,
+  noteFreeTierUpstreamSuccess, releaseFreeSlot, ensureFreeTierCapsReady,
 } from "./freeTierCaps.ts";
 import { loadPerChatMemory, buildPerChatMemoryBlock, recordChatTurn } from "./perChatMemory.ts";
 import { buildBasePrompt, loadPersona } from "./persona.ts";
@@ -1532,6 +1532,29 @@ export function orderGeminiChain(opts: {
   return ordered.filter((m) => !opts.failed.has(m) && liveOnly(m));
 }
 
+// Audit F3: env-seeded / synthetic key ids are server-owned and
+// read-only. The denylist must cover EVERY synthetic shape, not just
+// the original env lists: FreeAI entries (env-freeai-*), registry
+// lane entries (env-free-<lane>-*), and the bare env-<lane>-* shape
+// for every registered lane, so a client-posted or persisted copy of
+// a synthetic entry can never enter a turn pool or be written to
+// .secrets.json (where its server token would leak at rest).
+const ENV_SEEDED_KEY_ID_PREFIXES = [
+  'env-gemini-', 'env-groq-', 'env-openrouter-',
+  'env-freeai-', 'env-free-',
+  'env-zai-', 'env-agnes-', 'env-requesty-', 'env-cloudflare-',
+  'env-kilo-', 'env-uncloseai-', 'env-pollinations-', 'env-aihorde-',
+  'env-sensenova-', 'env-sambanova-', 'env-routeway-', 'env-bazaarlink-',
+  'env-novita-', 'env-inferencenet-', 'env-tokenharbor-', 'env-xkiro-',
+  'env-nara-', 'env-sealion-', 'env-longcat-', 'env-nscale-',
+  'env-publicai-', 'env-bytez-', 'env-morph-',
+] as const;
+export function isEnvSeededKeyId(id: string | null | undefined): boolean {
+  return typeof id === 'string'
+    && (id === 'env-freellmapi'
+      || ENV_SEEDED_KEY_ID_PREFIXES.some((prefix) => id.startsWith(prefix)));
+}
+
 // Build the FreeLLMAPI key entry.
 // MERGE: this entry ALWAYS exists now. With FREE_LLM_API_URL + FREE_LLM_API_KEY
 // set it points at the external FreeLLMAPI; otherwise it points at the
@@ -1734,7 +1757,7 @@ export async function loadSecrets(
   }
   // Env-seeded FreeLLMAPI key always comes first and is never stale:
   // the env var is the source of truth, so drop any persisted copy.
-  const withoutEnv = parsed.filter(k => k.id !== 'env-freellmapi' && !k.id.startsWith('env-gemini-') && !k.id.startsWith('env-groq-') && !k.id.startsWith('env-openrouter-'));
+  const withoutEnv = parsed.filter(k => !isEnvSeededKeyId(k.id));
   const envKey = buildEnvFreeLLMAPIKey();
   const envGeminiKeys = buildEnvGeminiKeys();
   const envGroqKeys = buildEnvGroqKeys();
@@ -1968,7 +1991,7 @@ export function mergeSecretsSave(
   callerGoogleSub?: string | null,
 ): KeyConfig[] | null {
   const isLegacy = callerOwnerKey === 'legacy';
-  const isEnvId = (id: string): boolean => id === 'env-freellmapi' || id.startsWith('env-gemini-') || id.startsWith('env-groq-') || id.startsWith('env-openrouter-');
+  const isEnvId = isEnvSeededKeyId;
   // A key is the caller's own when it is stamped with their pairing, or
   // (for the legacy owner) when it predates stamps (addedBy null) or is
   // stamped 'legacy'. Anything else belongs to another pairing.
@@ -1999,6 +2022,10 @@ export function mergeSecretsSave(
   });
   const out = [...kept];
   for (const p of posted) {
+    // Audit F3: a posted env-seeded/synthetic entry is dropped, never
+    // merged — the server's own copy (kept above) is the only one,
+    // and a client copy must not replace it even in memory.
+    if (p.id && isEnvId(p.id)) continue;
     const entry: KeyConfig = {
       ...p,
       addedBy: callerOwnerKey,
@@ -2023,7 +2050,7 @@ export async function saveSecrets(keys: KeyConfig[]): Promise<void> {
   // Never persist env-seeded keys: env vars own them (FreeLLMAPI key and
   // the GEMINI_API_KEYS / GROQ_API_KEYS / OPENROUTER_API_KEYS lists).
   // Persisted copies would leak key material.
-  const toSave = keys.filter(k => k.id !== 'env-freellmapi' && !k.id.startsWith('env-gemini-') && !k.id.startsWith('env-groq-') && !k.id.startsWith('env-openrouter-'));
+  const toSave = keys.filter(k => !isEnvSeededKeyId(k.id));
   for (const k of toSave) {
     k.model = normalizeModelName(k.provider, k.model);
   }
@@ -10468,6 +10495,18 @@ export async function handleOrchestratedChat(
             }
             return true;
           }
+          // Audit F2: deferred admission (no route slot — e.g. a
+          // restart-resumed turn) must hydrate the caps mirror
+          // first, exactly like the HTTP route. admitFreeTurn only
+          // fails closed once a mirror is KNOWN configured, so
+          // admitting before ensureFreeTierCapsReady() has ever run
+          // would judge daily caps against empty counters. An
+          // unhydrated/failed mirror fails closed here.
+          const capsReady = await ensureFreeTierCapsReady();
+          if (!capsReady) {
+            freeTierRefusalMessage = FREE_TIER_UNAVAILABLE_MESSAGE_BN;
+            return false;
+          }
           const admission = admitFreeTurn({
             pairingId: req.pairingId ?? null,
             ip: req.clientIp ?? null,
@@ -11939,7 +11978,12 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
         const kiloNote = freeKeys.some((k) => k.id.startsWith('env-free-kilo-'))
           ? ' শেষ বিকল্প Kilo Gateway প্রম্পট শেখার কাজে ব্যবহার করতে পারে — গোপন/ব্যক্তিগত কোড দেবেন না।'
           : '';
-        sendEvent({ type: 'action', action: `🆓 ফ্রি সার্ভিসে চলছে (${laneLabels}) — নিজের key যোগ করলে সীমা ছাড়া সব টুল পাবেন।${kiloNote}` });
+        // Caution lanes (xKiro/TokenHarbor in coding): labelled
+        // last-resort lanes — disclose before any prompt rides one.
+        const cautionNote = freeKeys.some((k) => k.name.includes('caution lane'))
+          ? ' শেষ বিকল্প হিসেবে সতর্কতামূলক (caution) লেন থাকতে পারে — গোপন/ব্যক্তিগত কোড দেবেন না।'
+          : '';
+        sendEvent({ type: 'action', action: `🆓 ফ্রি সার্ভিসে চলছে (${laneLabels}) — নিজের key যোগ করলে সীমা ছাড়া সব টুল পাবেন।${kiloNote}${cautionNote}` });
       } else if (!freeTierRefusalMessage) {
         // Admitted but every coding lane is parked/unconfigured:
         // graceful Bengali exhaustion, never an owner-key fallback.
