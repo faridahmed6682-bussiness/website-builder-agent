@@ -174,6 +174,23 @@ function validateCheckpoint(value: unknown): TurnCheckpointSnapshot | undefined 
     verificationDone: value.verificationDone === true,
     continuationNudges: asNumber(value.continuationNudges),
     reviewed: value.reviewed === true,
+    verifyFailures: typeof value.verifyFailures === 'number' ? value.verifyFailures : undefined,
+    verificationFailedThisTurn: asOptionalBoolean(value.verificationFailedThisTurn),
+    repairBriefOutstanding: asOptionalBoolean(value.repairBriefOutstanding),
+    repairMeteringActive: asOptionalBoolean(value.repairMeteringActive),
+    failedToolCalls: typeof value.failedToolCalls === 'number' ? value.failedToolCalls : undefined,
+    consecutiveToolFailures: typeof value.consecutiveToolFailures === 'number' ? value.consecutiveToolFailures : undefined,
+    lastToolFailedName: asOptionalString(value.lastToolFailedName)?.slice(0, 128),
+    lastToolFailedError: asOptionalString(value.lastToolFailedError)?.slice(0, 500),
+    toolCallCounts: isRecord(value.toolCallCounts)
+      ? Object.fromEntries(Object.entries(value.toolCallCounts).slice(0, 100)
+          .filter(([, v]) => typeof v === 'number' && Number.isFinite(v))
+          .map(([k, v]) => [k.slice(0, 500), v as number]))
+      : undefined,
+    mutatedChars: typeof value.mutatedChars === 'number' ? value.mutatedChars : undefined,
+    escalatedToOpenRouter: asOptionalBoolean(value.escalatedToOpenRouter),
+    repeatedCompileFailures: typeof value.repeatedCompileFailures === 'number' ? value.repeatedCompileFailures : undefined,
+    buildTestSkipped: asOptionalString(value.buildTestSkipped)?.slice(0, 500),
     geminiLastToolResults: asOptionalString(value.geminiLastToolResults),
     geminiHasProgress: asOptionalBoolean(value.geminiHasProgress),
     openAiTailMessages: Array.isArray(value.openAiTailMessages)
@@ -326,6 +343,9 @@ export function createFirestoreTurnStore(): DurableTurnStore | null {
 
   const mirrorFor = (sessionId: string): CloudMirror<PersistedTurnRecord> | null =>
     firestoreMirror(turnCheckpointDocId(sessionId), validatePersistedTurnRecord);
+  // A09-L2: boot calls list() twice (resume + prune) — memoise for
+  // 30s, invalidated on save/delete.
+  let listCache: { at: number; value: Array<{ sessionId: string; updatedAtMs: number; data: PersistedTurnRecord }> } | null = null;
 
   return {
     async load(sessionId: string) {
@@ -349,16 +369,25 @@ export function createFirestoreTurnStore(): DurableTurnStore | null {
         );
         return;
       }
+      listCache = null;
       const mirror = mirrorFor(sessionId);
       if (mirror) await mirror.save(stripUndefinedDeep(data), updatedAtMs);
     },
     async delete(sessionId: string) {
+      listCache = null;
       const mirror = mirrorFor(sessionId);
       if (mirror) await mirror.delete?.();
     },
     async list() {
+      if (listCache && Date.now() - listCache.at < 30_000) return listCache.value;
       try {
-        const snap = await collectionRef.get();
+        // A09-L2: prefix range query + cap instead of reading the
+        // whole serverState collection.
+        const snap = await collectionRef
+          .where('__name__', '>=', TURN_CHECKPOINT_DOC_PREFIX)
+          .where('__name__', '<', `${TURN_CHECKPOINT_DOC_PREFIX}\uf8ff`)
+          .limit(500)
+          .get();
         const out: Array<{ sessionId: string; updatedAtMs: number; data: PersistedTurnRecord }> = [];
         for (const doc of snap.docs) {
           if (!doc.id.startsWith(TURN_CHECKPOINT_DOC_PREFIX)) continue;
@@ -370,6 +399,7 @@ export function createFirestoreTurnStore(): DurableTurnStore | null {
           if (!data) continue;
           out.push({ sessionId: data.sessionId, updatedAtMs, data });
         }
+        listCache = { at: Date.now(), value: out };
         return out;
       } catch {
         return [];
@@ -417,7 +447,9 @@ export async function pruneDurableTurnCheckpoints(
   try {
     const all = await store.list();
     for (const entry of all) {
-      if (entry.data.status === 'running') continue;
+      // A09-L2: running checkpoints older than the prune age are
+      // retired too — otherwise stale running records accumulate and
+      // are re-listed every boot when resume keeps deferring.
       const last =
         entry.updatedAtMs ||
         (typeof entry.data.updatedAt === 'number' ? entry.data.updatedAt : 0) ||
@@ -473,10 +505,16 @@ export async function pruneDiskTurnCheckpoints(
     const target = path.resolve(dir, file);
     if (!target.startsWith(baseWithSep)) continue;
     try {
+      // A09-L2: capped read — a hand-grown file is not read whole.
+      const stat = await fs.stat(target);
+      if (stat.size > 8 * 1024 * 1024) {
+        if (now - stat.mtimeMs > maxAgeMs) { await fs.unlink(target); removed++; }
+        continue;
+      }
       const raw = await fs.readFile(target, 'utf-8');
       const parsed: unknown = JSON.parse(raw);
       if (!isRecord(parsed)) continue;
-      if (parsed.status === 'running') continue;
+      // Running records retire by age like terminal ones (A09-L2).
       const updatedAt = typeof parsed.updatedAt === 'number' ? parsed.updatedAt : NaN;
       const startedAt = typeof parsed.startedAt === 'number' ? parsed.startedAt : NaN;
       const last = Number.isFinite(updatedAt) ? updatedAt : startedAt;

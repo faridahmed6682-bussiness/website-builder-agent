@@ -101,6 +101,24 @@ export interface TurnCheckpointSnapshot {
    * check. `brief` is the human-readable verdict (≤1000 chars);
    * `timedOut` means the check did not complete, never a pass. */
   compileVerdict?: TurnCompileVerdict;
+  /** Pass1 A04-M2/A19-H2/M3: loop-local failure/escalation/repair state,
+   * persisted so a key rotation or boot resume does not reset the
+   * analyze-phase death guard, stuck-loop counts, reviewer large-diff
+   * chars, consecutive verify-failure escalation, or repair metering. */
+  verifyFailures?: number;
+  verificationFailedThisTurn?: boolean;
+  repairBriefOutstanding?: boolean;
+  repairMeteringActive?: boolean;
+  failedToolCalls?: number;
+  consecutiveToolFailures?: number;
+  lastToolFailedName?: string;
+  lastToolFailedError?: string;
+  toolCallCounts?: Record<string, number>;
+  mutatedChars?: number;
+  escalatedToOpenRouter?: boolean;
+  repeatedCompileFailures?: number;
+  /** A19-L3: last verify's build/test skip reason (cache gate input). */
+  buildTestSkipped?: string;
 }
 
 /** D-slice (2026-12-10): one deterministic compile verdict. Shared
@@ -534,7 +552,11 @@ const CHECKPOINT_KEYS: ReadonlySet<string> = new Set([
   'finalRoundExtensions', 'repairOutputTokens', 'turnStartedAtMs',
   'verificationDone', 'continuationNudges', 'reviewed',
   'geminiLastToolResults', 'geminiHasProgress', 'openAiTailMessages',
-  'compileVerdict',
+  'compileVerdict', 'verifyFailures', 'verificationFailedThisTurn',
+  'repairBriefOutstanding', 'repairMeteringActive', 'failedToolCalls',
+  'consecutiveToolFailures', 'lastToolFailedName', 'lastToolFailedError',
+  'toolCallCounts', 'mutatedChars', 'escalatedToOpenRouter',
+  'repeatedCompileFailures', 'buildTestSkipped',
 ]);
 const STEP_KEYS: ReadonlySet<string> = new Set([
   'id', 'kind', 'label', 'detail', 'details', 'output', 'status',
@@ -702,6 +724,23 @@ function sanitizeCheckpoint(
         }))
       : undefined,
     compileVerdict: verdict,
+    verifyFailures: finiteNumber(cp.verifyFailures),
+    verificationFailedThisTurn: typeof cp.verificationFailedThisTurn === 'boolean' ? cp.verificationFailedThisTurn : undefined,
+    repairBriefOutstanding: typeof cp.repairBriefOutstanding === 'boolean' ? cp.repairBriefOutstanding : undefined,
+    repairMeteringActive: typeof cp.repairMeteringActive === 'boolean' ? cp.repairMeteringActive : undefined,
+    failedToolCalls: finiteNumber(cp.failedToolCalls),
+    consecutiveToolFailures: finiteNumber(cp.consecutiveToolFailures),
+    lastToolFailedName: capPlainOptional(cp.lastToolFailedName, 128),
+    lastToolFailedError: scrubOptionalText(cp.lastToolFailedError, 500),
+    toolCallCounts: isRecord(cp.toolCallCounts)
+      ? Object.fromEntries(Object.entries(cp.toolCallCounts).slice(0, 100)
+          .filter(([, v]) => typeof v === 'number' && Number.isFinite(v))
+          .map(([k, v]) => [k.slice(0, 500), v as number]))
+      : undefined,
+    mutatedChars: finiteNumber(cp.mutatedChars),
+    escalatedToOpenRouter: typeof cp.escalatedToOpenRouter === 'boolean' ? cp.escalatedToOpenRouter : undefined,
+    repeatedCompileFailures: finiteNumber(cp.repeatedCompileFailures),
+    buildTestSkipped: scrubOptionalText(cp.buildTestSkipped, 500),
   } as TurnCheckpointSnapshot;
 }
 

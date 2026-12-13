@@ -232,7 +232,7 @@ export interface EscalationDecision {
  * disagree about whether one more repair is due.
  */
 export function escalationDecision(verifyFailures: number, maxRounds: number = MAX_REPAIR_ROUNDS): EscalationDecision {
-  if (verifyFailures <= 1) {
+  if (verifyFailures <= MAX_VERIFY_CHEAP_RETRIES - 1) {
     return {
       step: 'cheap-retry',
       coderChain: 'cheap',

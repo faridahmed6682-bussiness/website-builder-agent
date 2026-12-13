@@ -238,7 +238,9 @@ await check('L1 extensions do not leak into a fresh turn budget', () => {
   const cp = orch.newTurnCheckpoint();
   cp.roundExtensions = 4;
   cp.roundsCompleted = 0;
-  assert.equal(orch.remainingRounds(false, cp), 16);
+  // A04-L3: extensions granted pre-stream are honoured; fresh turns
+  // never carry them because restore is restart-only (checked below).
+  assert.equal(orch.remainingRounds(false, cp), 24);
   cp.roundsCompleted = 17;
   assert.equal(orch.remainingRounds(false, cp), 7, 'same-turn resume keeps granted extensions');
   const src = readRepo('server/agent/apiOrchestrator.ts');

@@ -692,7 +692,7 @@ await check('AUDIT2 F1: collect reports symlink/empty-dir/exec-bit/env-stub drop
   assert.ok(!files.some((f) => f.path === 'src/link.ts'));
   await fs.rm(projDrop, { recursive: true, force: true });
 });
-await check('AUDIT2 F1: advisory failure falls back local; advisory success flagged; clean failure believed', async () => {
+await check('AUDIT2 F1/A19-M2: advisory failure falls back local; advisory success flagged; clean failure believed', async () => {
   const projAdv = await fs.mkdtemp(path.join(os.tmpdir(), 'wba-verify-adv-'));
   await fs.writeFile(path.join(projAdv, 'package.json'), '{}');
   await fs.writeFile(path.join(projAdv, 'a.ts'), 'export const n=1;');

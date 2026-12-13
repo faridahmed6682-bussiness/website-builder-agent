@@ -249,9 +249,16 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
     // R2-P2-S25-L6: one transient non-JSON/failed tick must not kill
     // polling permanently — only give up after 3 in a row.
     let failures = 0;
+    let inFlight = false;
+    let seq = 0;
     const tick = async () => {
+      // A09-M8: single-flight, hidden gate, timeout, out-of-order ignore.
+      if (inFlight) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      inFlight = true;
+      const mySeq = ++seq;
       try {
-        const r = await fetch(`/api/deploy/${jobId}`);
+        const r = await fetch(`/api/deploy/${jobId}`, { signal: AbortSignal.timeout(15_000) });
         // L-R2-4: the steady-state tick never checked r.ok — if the
         // server restarted mid-poll, the 404 body
         // ({ error: 'Deploy job not found.' }) parsed as JSON, j.stage
@@ -267,6 +274,7 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
           }
           return;
         }
+        if (mySeq !== seq) return;
         failures = 0;
         rememberJob(j, forKey);
         if (TERMINAL.has(j.stage)) {
@@ -278,6 +286,8 @@ export const DeployButton: React.FC<{ sessionId?: string | null }> = ({ sessionI
           if (timer.current) clearInterval(timer.current);
           if (forKey === sessionKeyRef.current) setError('Deploy status was lost (the server may be down) — press Deploy again.');
         }
+      } finally {
+        inFlight = false;
       }
     };
     timer.current = setInterval(() => { void tick(); }, 2000);

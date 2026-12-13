@@ -159,6 +159,10 @@ export interface ToolExecutionContext {
    * type-error failures this turn, charged in executeToolWithLiveEvents
    * and added to repairRounds in checkRepairBudget. */
   repeatedCompileFailures?: number;
+  /** A19-L3: last verify's build/test skip reason, persisted into the
+   * checkpoint so the build-cache gate can refuse to cache a build
+   * whose build/tests never ran. */
+  buildTestSkipped?: string;
   /** D-slice (2026-12-10): the latest deterministic server-side
    * compile verdict this turn, set by runDeterministicCompileCheck in
    * apiOrchestrator.ts (which runs compile_applet directly after the
@@ -6019,11 +6023,11 @@ async function verifySandpackReactProject(
     ok,
     isSandpackReact: true,
     sandpackFilesChecked: scriptsChecked,
-    status: 200,
+    status: 0,
     url: rawTarget,
     title: appTitle,
     htmlBytes,
-    hasDocStructure: true,
+    hasDocStructure: false,
     hasPwaManifest: false,
     hasServiceWorker: false,
     scriptsChecked,
@@ -6103,6 +6107,8 @@ export interface ProjectScriptResult {
   noScript?: boolean;
   /** F1: true when run_build/run_tests hit the same type error failure twice. */
   repeatedFailure?: boolean;
+  /** A19-M2: remote fidelity drops — success is advisory, not clean. */
+  advisory?: string[];
 }
 
 // ============================================================================
@@ -6653,7 +6659,7 @@ function scriptExtraArgs(script: string, runner: string): string[] {
   const tokens = script.split(/\s+/).filter(Boolean);
   const idx = tokens.findIndex((t) => t === runner || t.endsWith(`/${runner}`) || t === `${runner}.cmd` || t === `${runner}.exe`);
   if (idx < 0) return [];
-  return tokens.slice(idx + 1).filter((t) => !/^(--watch|--watchAll)$/.test(t));
+  return tokens.slice(idx + 1).filter((t) => !/^--watch(All)?(=.*)?$/.test(t));
 }
 
 /** Resolve how to run the project's test/build script. Exported for tests. */
@@ -6675,6 +6681,10 @@ export async function resolveProjectScriptRunner(
   };
   if (kind === 'test') {
     if (!script) return { noScript: true, message: 'No test script in this session project\'s package.json — nothing to test.' };
+    // A19-L2: explicit watch flags hang — refuse, never strip-and-run.
+    if (/(?:^|\s)--watch(All)?(=|\s|$)/.test(script)) {
+      return { noRunner: true, message: 'Cannot run tests — the test script uses --watch mode, which never exits. Remove --watch/--watchAll from the test script, then re-run run_tests.' };
+    }
     if (/\bvitest\b/.test(script) && !/\bvitest\s+run\b/.test(script)) {
       const bin = await localBin('vitest');
       // VER-L6(a): carry the script's extra args (e.g. --coverage) —
@@ -6698,7 +6708,7 @@ export async function resolveProjectScriptRunner(
   }
   // VER-L6(b): a build script with --watch never exits — running it
   // would hang the tool until the timeout. Fail honestly instead.
-  if (script && /(?:^|\s)--watch(All)?\b/.test(script)) {
+  if (script && /(?:^|\s)--watch(All)?(=|\s|$)/.test(script)) {
     return { noRunner: true, message: 'Cannot run build — the build script uses --watch mode, which never exits. Remove --watch from the build script, then re-run run_build.' };
   }
   if (script) return { command: 'npm', argv: ['run', 'build', '--'], via: 'npm run build' };
@@ -7321,7 +7331,7 @@ export async function runTscNoEmit(
       .map((f) => path.relative(projectDir, path.resolve(projectDir, f)).split(path.sep).join('/'))
       .filter((f) => f && !f.startsWith('../')),
   });
-  if (remoteTsc) {
+  if (remoteTsc && !(remoteTsc.advisory?.length)) {
     if (remoteTsc.exitCode === 0) return { stdout: remoteTsc.stdout };
     const err = new Error(remoteTsc.stderr || remoteTsc.stdout || `tsc exited ${String(remoteTsc.exitCode)}`) as Error & {
       code?: string | number; stdout?: string; stderr?: string; timedOut?: boolean;
@@ -7595,6 +7605,9 @@ export async function runProjectScript(
   if ('noScript' in runner) {
     return { success: true, message: runner.message, output: '', exitCode: 0, durationMs: Date.now() - startedAt, noScript: true };
   }
+  if ('noRunner' in runner && /--watch/.test(runner.message)) {
+    return { success: false, message: runner.message, output: '', exitCode: -1, durationMs: Date.now() - startedAt };
+  }
   const timeoutMs = opts?.timeoutMs ?? (kind === 'test' ? RUN_TESTS_TIMEOUT_MS : RUN_BUILD_TIMEOUT_MS);
   let combined = '';
   let exitCode = 0;
@@ -7603,19 +7616,23 @@ export async function runProjectScript(
   let commandLabel = '';
   let viaLabel = '';
   let autoInstalled = false;
+  let remoteAdvisory: string[] | undefined;
   // RAM two-service S06: remote-first when WORKER_URL+secret are set —
   // attempted BEFORE the local auto-install so the API box pays neither
   // install nor script RAM. Owner/scaffold/no-script gates above stay
   // API-side and unchanged. null = identical local path below, which
   // carries the RAM S04 heavy-child semaphore/env/group-kill (the
   // worker-down path is exactly where the slot matters most).
-  const remote = await remoteVerify({ kind, projectDir, timeoutMs });
+  // A19-M2: local noRunner (missing bin/watch) is resolved locally
+  // (install/re-resolve) before any remote attempt can mislabel it.
+  const remote = 'noRunner' in runner ? null : await remoteVerify({ kind, projectDir, timeoutMs });
   if (remote) {
     combined = `${remote.stdout || ''}${remote.stderr ? `\n${remote.stderr}` : ''}`;
     timedOut = remote.timedOut === true;
     exitCode = remote.exitCode < 0 ? 1 : remote.exitCode;
     commandLabel = remote.command ?? `npm run ${kind} --`;
     viaLabel = 'worker service';
+    if (remote.advisory?.length) remoteAdvisory = remote.advisory;
   } else {
     const hasLocalNodeModules = await fs.stat(path.join(projectDir, 'node_modules')).then((s) => s.isDirectory()).catch(() => false);
     if (!hasLocalNodeModules || 'noRunner' in runner) {
@@ -7688,6 +7705,41 @@ export async function runProjectScript(
       exitCode = typeof code === 'number' ? code : 1;
     }
   }
+  // A19-M7 (local): force vite build when script doesn't invoke vite.
+  if (!remote && kind === 'build' && exitCode === 0 && !timedOut) {
+    const scriptsRec = isRecord(pkg.scripts) ? pkg.scripts : {};
+    const buildScript = typeof scriptsRec.build === 'string' ? scriptsRec.build : '';
+    const devDepsRec = isRecord(pkg.devDependencies) ? pkg.devDependencies : {};
+    const depsRec = isRecord(pkg.dependencies) ? pkg.dependencies : {};
+    let hasViteConfig = false;
+    for (const n of ['vite.config.ts','vite.config.js','vite.config.mjs','vite.config.cjs','vite.config.mts','vite.config.cts']) {
+      if (await fs.stat(path.join(projectDir, n)).then((st) => st.isFile()).catch(() => false)) { hasViteConfig = true; break; }
+    }
+    if (buildScript && !/\bvite\s+build\b/.test(buildScript) && (typeof devDepsRec.vite === 'string' || typeof depsRec.vite === 'string' || hasViteConfig)) {
+      const viteBin = path.join(projectDir, 'node_modules', '.bin', 'vite');
+      const hasBin = await fs.stat(viteBin).then((st) => st.isFile()).catch(() => false);
+      if (!hasBin) {
+        return { success: false, message: 'Cannot run build — vite is present (dependency/config) but no local vite binary was found and the build script does not invoke vite, so bundling is unverified. Run install_applet_dependencies first, then re-run run_build.', output: tailProjectScriptOutput(combined.trim()), exitCode: -1, durationMs: Date.now() - startedAt, command: commandLabel };
+      }
+      commandLabel = `${commandLabel} + vite build (forced)`;
+      try {
+        const v = await execHeavyChild(viteBin, ['build'], { cwd: projectDir, timeout: timeoutMs, maxBuffer: RUN_SCRIPT_MAX_BUFFER_BYTES, env: projectScriptChildEnv(), queueTimeoutMs: opts?.queueTimeoutMs, label: 'run_build vite' });
+        combined = `${combined}\n${v.stdout || ''}${v.stderr ? `\n${v.stderr}` : ''}`;
+      } catch (viteErr: unknown) {
+        if (isHeavyChildBusyError(viteErr)) {
+          return { success: false, message: `Cannot run build — ${viteErr instanceof Error ? viteErr.message : String(viteErr)}`, output: tailProjectScriptOutput(combined.trim()), exitCode: -1, durationMs: Date.now() - startedAt, command: commandLabel };
+        }
+        const stdout = viteErr instanceof Error && 'stdout' in viteErr && typeof viteErr.stdout === 'string' ? viteErr.stdout : '';
+        const stderr = viteErr instanceof Error && 'stderr' in viteErr && typeof viteErr.stderr === 'string' ? viteErr.stderr : '';
+        combined = `${combined}\n${stdout}${stderr ? `\n${stderr}` : ''}` || (viteErr instanceof Error ? viteErr.message : String(viteErr));
+        const code = viteErr instanceof Error && 'code' in viteErr ? (viteErr as { code?: unknown }).code : undefined;
+        const killed = viteErr instanceof Error && 'killed' in viteErr && (viteErr as { killed?: unknown }).killed === true;
+        outputExceeded = code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
+        timedOut = !outputExceeded && (code === 'ETIMEDOUT' || killed);
+        exitCode = typeof code === 'number' ? code : 1;
+      }
+    }
+  }
   const durationMs = Date.now() - startedAt;
   const success = exitCode === 0 && !timedOut;
   const counts = kind === 'test' ? parseScriptPassFail(combined) : {};
@@ -7702,12 +7754,12 @@ export async function runProjectScript(
   const autoInstallNote = autoInstalled ? ' (dependencies auto-installed)' : '';
 
   let repeatedFailure = false;
-  if (success) {
-    if (kind === 'build') {
-      clearCompileFailureTracking(projectDir);
-      if (execCtx?.sessionId) {
-        recordCompileVerdict(execCtx.sessionId, { ok: true, typeErrors: false, atMs: Date.now() });
-      }
+  if (success && !remoteAdvisory?.length) {
+    // A19-L6/M2: clean build AND test success clear stale verdicts;
+    // advisory remote success does not record a clean verdict.
+    clearCompileFailureTracking(projectDir);
+    if (execCtx?.sessionId) {
+      recordCompileVerdict(execCtx.sessionId, { ok: true, typeErrors: false, atMs: Date.now() });
     }
   } else if (!timedOut && RUN_SCRIPT_TYPE_ERROR_RE.test(combined)) {
     if (execCtx?.sessionId) {
@@ -7719,13 +7771,14 @@ export async function runProjectScript(
 
   return {
     success,
-    message: `${kind === 'test' ? 'Tests' : 'Build'} ${success ? 'passed' : 'failed'} — ${commandLabel} (${viaLabel}) exited ${String(exitCode)} in ${String(durationMs)}ms${countsNote}${autoInstallNote}${timeoutNote}${repeatNote}`,
+    message: `${kind === 'test' ? 'Tests' : 'Build'} ${success ? 'passed' : 'failed'} — ${commandLabel} (${viaLabel}) exited ${String(exitCode)} in ${String(durationMs)}ms${countsNote}${autoInstallNote}${timeoutNote}${repeatNote}${remoteAdvisory?.length ? ` (advisory: remote tree dropped ${remoteAdvisory.join(', ')} — not a clean local verdict)` : ''}`,
     output: tailProjectScriptOutput(combined.trim()),
     exitCode,
     durationMs,
     command: commandLabel,
     ...counts,
     ...(repeatedFailure ? { repeatedFailure: true } : {}),
+    ...(remoteAdvisory?.length ? { advisory: remoteAdvisory } : {}),
   };
 }
 

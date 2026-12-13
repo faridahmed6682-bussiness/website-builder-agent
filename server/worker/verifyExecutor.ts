@@ -1132,7 +1132,7 @@ function scriptExtraArgs(script: string, runner: string): string[] {
     (t) => t === runner || t.endsWith(`/${runner}`) || t === `${runner}.cmd` || t === `${runner}.exe`,
   );
   if (idx < 0) return [];
-  return tokens.slice(idx + 1).filter((t) => !/^(--watch|--watchAll)$/.test(t));
+  return tokens.slice(idx + 1).filter((t) => !/^--watch(All)?(=.*)?$/.test(t));
 }
 
 interface PlannedRun {
@@ -1173,7 +1173,7 @@ function planScriptRun(
     }
     return refusal(startedAt, `No "${scriptName}" script in package.json — nothing to run.`, 'NO_SCRIPT');
   }
-  if (/(?:^|\s)--watch(All)?\b/.test(script) && !/\bvitest\b/.test(script)) {
+  if (/(?:^|\s)--watch(All)?(=|\s|$)/.test(script)) {
     return refusal(
       startedAt,
       `Cannot run ${scriptName} — the script uses --watch mode, which never exits. Remove --watch from the script, then retry.`,
@@ -1181,6 +1181,16 @@ function planScriptRun(
     );
   }
   const hasPrePost = Boolean(scripts[`pre${scriptName}`] || scripts[`post${scriptName}`]);
+  // A19-M7: a build script that never invokes vite (tsc --noEmit / echo ok)
+  // must not pass a Vite project unverified — append a real vite build.
+  const hasViteConfig = ['vite.config.ts','vite.config.js','vite.config.mjs','vite.config.cjs','vite.config.mts','vite.config.cts'].some((n)=>{try{return fsSync.statSync(path.join(tmpDir,n)).isFile();}catch{return false;}});
+  const needsViteBuild = kind === 'build' && !/\bvite\s+build\b/.test(script) && (typeof pkg?.devDeps.vite === 'string' || hasViteConfig);
+  const withVite = (plan: PlannedRun): PlannedRun | VerifyResult => {
+    if (!needsViteBuild) return plan;
+    const bin = localBin('vite');
+    if (!bin) return refusal(startedAt, 'vite is present (devDependency/config) but no local vite binary was found after install — build script does not invoke vite, so bundling is unverified.', 'RUNNER_UNAVAILABLE');
+    return { steps: [...plan.steps, { command: bin, argv: ['build'] }], label: `${plan.label} + vite build (forced)` };
+  };
   if (!hasPrePost) {
     // Known plain shapes run their bins directly, sequentially.
     const parts = script.split('&&').map((s) => s.trim());
@@ -1204,7 +1214,7 @@ function planScriptRun(
       break;
     }
     if (known && steps.length > 0) {
-      return { steps, label: `${script} (direct bins)` };
+      return withVite({ steps, label: `${script} (direct bins)` });
     }
     if (kind === 'test' || scriptName === 'test') {
       if (/\bvitest\b/.test(script) && !/\bvitest\s+run\b/.test(script)) {
@@ -1219,7 +1229,7 @@ function planScriptRun(
       }
     }
   }
-  return npmRun;
+  return withVite(npmRun);
 }
 
 // One heavy verify job at a time on the 512MB worker (R04: no global
@@ -1644,7 +1654,7 @@ export async function collectProjectFiles(
         // by design, not a fidelity loss; any other symlink is
         // (REAUDIT B2: a symlinked dist/.next/… drops its target's
         // contents exactly like the real dir does).
-        if (entry.name !== 'node_modules' && entry.name !== '.git') {
+        if (entry.name !== 'node_modules' && entry.name !== '.git' && !(relDir === '' && entry.name === 'dist')) {
           drops.add(COLLECT_SKIP_DIRS.has(entry.name) ? 'skipped-dir' : 'symlink');
         }
         continue;
@@ -1657,7 +1667,8 @@ export async function collectProjectFiles(
           // remote failure under that drop is advisory, never
           // believed. node_modules/.git are worker-supplied /
           // irrelevant by design and stay exempt.
-          if (entry.name !== 'node_modules' && entry.name !== '.git') drops.add('skipped-dir');
+          // A19-L5: root dist/ is build output, not source — exempt.
+          if (entry.name !== 'node_modules' && entry.name !== '.git' && !(relDir === '' && entry.name === 'dist')) drops.add('skipped-dir');
         } else {
           stack.push({ rel, depth: depth + 1 });
         }
@@ -1815,7 +1826,7 @@ export async function pingWorkerHealth(
 
 // REAUDIT B4: ABORTED is no verdict (job killed by a disconnect),
 // never a believed failure — fall back local like BUSY.
-const FALLBACK_ERROR_CODES = new Set(['INSTALL_FAILED', 'RUNNER_UNAVAILABLE', 'BUSY', 'ABORTED']);
+const FALLBACK_ERROR_CODES = new Set(['INSTALL_FAILED', 'RUNNER_UNAVAILABLE', 'BUSY', 'ABORTED', 'NO_SCRIPT', 'NO_RUNNER']);
 
 /** Deps-copy allowance inside the POST deadline (closure copy is
  * bounded per package; a full toolchain closure is seconds, this is
@@ -2100,6 +2111,8 @@ export async function remoteVerify(
               log(`[worker-fallback] [verify-rpc] advisory failure (${advisory.join(',')}) — local fallback (${job.kind})`);
               return null;
             }
+            // A19-M2: advisory success returns flagged; callers must
+            // surface it and must not record a clean verdict.
             log(`[verify-rpc] advisory success (${advisory.join(',')}) (${job.kind})`);
           }
           return result;

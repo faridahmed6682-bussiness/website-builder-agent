@@ -18,6 +18,7 @@ import path from 'path';
 import { newSessionId, ownerMatches } from './sessionOwnership.ts';
 import { isPairingRevoked } from './pairingRegistry.ts';
 import { TURN_ALREADY_RUNNING_ERROR_PREFIX } from './turnState.ts';
+import type { CloudMirror } from './cloudMirror.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const JOBS_FILE = path.join(DATA_DIR, 'jobs.json');
@@ -108,6 +109,58 @@ let runner: JobRunner | null = null;
 // job — the job vanished from the list (and could never be stopped or
 // tracked). All callers now await one shared load promise.
 let jobsLoadPromise: Promise<void> | null = null;
+
+// A09-M5: Firestore mirror (durableRegistries installs it at boot) so
+// queued work survives a Render redeploy; data/jobs.json stays the
+// offline fallback. Null = file-only (local dev / tests).
+let jobsMirror: CloudMirror<Job[]> | null = null;
+export function setJobsMirror(mirror: CloudMirror<Job[]> | null): void {
+  jobsMirror = mirror;
+}
+
+/** Merge the cloud job list into the file list (union by id; the row
+ * with the later activity timestamp wins), re-apply restart
+ * transitions, and persist. Returns true when a cloud record existed. */
+export async function hydrateJobsFromCloud(): Promise<{ settled: boolean; fromCloud: boolean }> {
+  if (!jobsMirror) return { settled: true, fromCloud: false };
+  let cloud: { updatedAtMs: number; data: Job[] } | null;
+  try {
+    cloud = await jobsMirror.load();
+  } catch {
+    return { settled: false, fromCloud: false };
+  }
+  await loadJobs();
+  if (!cloud) {
+    // No cloud record yet: push the file list up so the next redeploy
+    // has it.
+    if (jobs.length > 0) void jobsMirror.save(jobs.map((j) => ({ ...j })), Date.now()).catch(() => {});
+    return { settled: true, fromCloud: false };
+  }
+  const activity = (j: Job): number => Math.max(j.finishedAt ?? 0, j.startedAt ?? 0, j.createdAt ?? 0);
+  const byId = new Map(jobs.map((j) => [j.id, j]));
+  for (const cj of cloud.data) {
+    if (!cj || typeof cj.id !== 'string' || typeof cj.prompt !== 'string' || !cj.prompt.trim()
+      || typeof cj.sessionId !== 'string' || !['queued', 'working', 'done', 'failed'].includes(cj.status)) continue;
+    const local = byId.get(cj.id);
+    if (!local || activity(cj) >= activity(local)) byId.set(cj.id, { ...cj });
+  }
+  jobs = [...byId.values()].sort((a, b) => a.createdAt - b.createdAt);
+  for (const j of jobs) {
+    if (j.status === 'working') {
+      if (j.cancelRequested) { j.status = 'failed'; j.error = 'Cancelled by the user.'; j.finishedAt = Date.now(); }
+      else if (j.pairingId && isPairingRevoked(j.pairingId)) {
+        j.status = 'failed';
+        j.error = 'Cancelled: the browser pairing that queued this job was revoked by the owner.';
+        j.finishedAt = Date.now();
+      } else { j.status = 'queued'; j.note = 'Interrupted by a server restart — re-queued.'; }
+    } else if (j.status === 'queued' && j.cancelRequested) {
+      j.status = 'failed'; j.error = 'Cancelled by the user.'; j.finishedAt = Date.now();
+    }
+  }
+  await saveJobs().catch((e: unknown) => { console.error('[jobs] Failed to persist cloud-hydrated jobs:', e); });
+  void pump();
+  return { settled: true, fromCloud: true };
+}
 
 async function loadJobs(): Promise<void> {
   if (jobsLoaded) return;
@@ -352,6 +405,8 @@ async function saveJobsNow(): Promise<void> {
   const tmp = `${JOBS_FILE}.tmp-${String(process.pid)}-${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}`;
   await fs.writeFile(tmp, JSON.stringify(jobs, null, 2), 'utf-8');
   await fs.rename(tmp, JOBS_FILE);
+  // A09-M5: mirror every save to Firestore (best-effort, never throws).
+  if (jobsMirror) void jobsMirror.save(jobs.map((j) => ({ ...j })), Date.now()).catch(() => {});
 }
 
 /** Queue capacity. R2P1-S22-L1: the queue refuses new work when full
@@ -394,6 +449,7 @@ export function jobPromptTooLongMessage(length: number): string {
 export async function createJob(prompt: string, sessionId: string, pairingId?: string | null, googleSub?: string | null): Promise<Job> {
   await loadJobs();
   const trimmedPrompt = (prompt || '').trim();
+  if (!trimmedPrompt) throw new Error('Job prompt is empty — nothing was queued.'); // A09-L6
   if (trimmedPrompt.length > MAX_JOB_PROMPT_CHARS) {
     throw new Error(jobPromptTooLongMessage(trimmedPrompt.length));
   }
@@ -455,7 +511,7 @@ export async function createJob(prompt: string, sessionId: string, pairingId?: s
     throw err;
   }
   void pump();
-  return job;
+  return { ...job }; // A09-L6: callers never hold the live registry object
 }
 
 /** List jobs visible to this pairing (S18-H9): the legacy/owner pairing
@@ -470,7 +526,7 @@ export async function createJob(prompt: string, sessionId: string, pairingId?: s
  * strict filter applies (boot-resume callers list everything). */
 export async function listJobs(pairingId?: string | null, callerOwnerKey?: string): Promise<Job[]> {
   await loadJobs();
-  const sorted = [...jobs].sort((a, b) => b.createdAt - a.createdAt);
+  const sorted = [...jobs].sort((a, b) => b.createdAt - a.createdAt).map((j) => ({ ...j })); // A09-L6 copies
   if (pairingId === undefined) return sorted;
   if (callerOwnerKey !== undefined) {
     return sorted.filter((j) => ownerMatches(j.pairingId ?? 'legacy', callerOwnerKey));
@@ -481,7 +537,8 @@ export async function listJobs(pairingId?: string | null, callerOwnerKey?: strin
 
 export async function getJob(id: string): Promise<Job | null> {
   await loadJobs();
-  return jobs.find((j) => j.id === id) || null;
+  const found = jobs.find((j) => j.id === id);
+  return found ? { ...found } : null; // A09-L6 copy
 }
 
 export async function cancelJob(id: string): Promise<boolean> {
@@ -545,30 +602,61 @@ export async function cancelJobsForPairing(pairingId: string): Promise<{ failed:
 }
 
 /** Register the turn runner (provided by the orchestrator) and start the pump. */
+let jobWorkerStopped = false;
 export function startJobWorker(runTurn: JobRunner): void {
+  jobWorkerStopped = false;
   runner = runTurn;
   void pump();
 }
+/** A09-M6: shutdown stops new job admission/pump starts. */
+export function stopJobWorker(): void { jobWorkerStopped = true; }
 
 /** R2-P3-S01-M3: how long the pump waits before retrying a job whose
  * session was busy, when no other session's job can run meanwhile. */
 export const JOB_SESSION_BUSY_RETRY_MS = 1000;
+/** A09-L3: a job waiting on a busy session backs off and eventually
+ * fails honestly instead of spinning the pump at 1s forever. */
+export const JOB_SESSION_BUSY_MAX_WAIT_MS = 30 * 60_000;
+const jobBusySince = new Map<string, number>();
+const jobBusyAttempts = new Map<string, number>();
+let deferredRetryTimer: ReturnType<typeof setTimeout> | null = null;
 
 async function pump(): Promise<void> {
-  if (workerRunning || !runner) return;
+  if (workerRunning || !runner || jobWorkerStopped) return;
   workerRunning = true;
   // Sessions whose turn start just refused as already-running: their
   // queued jobs wait (re-queued, not failed) while other sessions'
   // jobs run; when only busy-session jobs remain, wait and retry.
   const busySessions = new Set<string>();
+  // A04-M6: deferred jobs are skipped for this pump run so other
+  // sessions' jobs are not head-of-line blocked behind one deferral.
+  const deferredJobIds = new Set<string>();
   try {
     await loadJobs();
-    while (jobs.some((j) => j.status === 'queued')) {
-      const job = jobs.find((j) => j.status === 'queued' && !busySessions.has(j.sessionId));
+    while (!jobWorkerStopped && jobs.some((j) => j.status === 'queued' && !deferredJobIds.has(j.id))) {
+      const job = jobs.find((j) => j.status === 'queued' && !busySessions.has(j.sessionId) && !deferredJobIds.has(j.id));
       if (!job) {
-        // Only session-busy jobs are queued: wait for the running
-        // turn(s) to settle, then retry them.
-        await new Promise((resolve) => { setTimeout(resolve, JOB_SESSION_BUSY_RETRY_MS); });
+        // Only session-busy jobs are queued: wait (with backoff) for
+        // the running turn(s) to settle, then retry them. A09-L3:
+        // jobs busy past the max wait fail honestly.
+        let maxAttempts = 0;
+        for (const j of jobs) {
+          if (j.status !== 'queued' || deferredJobIds.has(j.id)) continue;
+          const since = jobBusySince.get(j.id);
+          if (since !== undefined && Date.now() - since >= JOB_SESSION_BUSY_MAX_WAIT_MS) {
+            j.status = 'failed';
+            j.error = 'Session stayed busy with another turn for over 30 minutes — job not run. Queue it again when the session is free.';
+            j.finishedAt = Date.now();
+            jobBusySince.delete(j.id);
+            jobBusyAttempts.delete(j.id);
+            await saveJobs().catch((e: unknown) => { console.error('[jobs] Failed to persist job state:', e); });
+          } else {
+            maxAttempts = Math.max(maxAttempts, jobBusyAttempts.get(j.id) ?? 0);
+          }
+        }
+        if (!jobs.some((j) => j.status === 'queued' && !deferredJobIds.has(j.id))) break;
+        const backoffMs = Math.min(30_000, JOB_SESSION_BUSY_RETRY_MS * 2 ** Math.min(maxAttempts, 5));
+        await new Promise((resolve) => { setTimeout(resolve, backoffMs); });
         busySessions.clear();
         continue;
       }
@@ -615,9 +703,12 @@ async function pump(): Promise<void> {
           job.tokenUsage = undefined;
         } else {
           job.status = 'done';
-          job.summary = result.summary;
-          job.previewUrl = result.previewUrl;
-          job.filesChanged = result.filesChanged;
+          // A09-L6: cap result fields at settle, like the loader does.
+          job.summary = typeof result.summary === 'string' ? result.summary.slice(0, 8000) : result.summary;
+          job.previewUrl = typeof result.previewUrl === 'string' ? result.previewUrl.slice(0, 8000) : result.previewUrl;
+          job.filesChanged = Array.isArray(result.filesChanged)
+            ? result.filesChanged.filter((f) => typeof f === 'string' && f.length <= 512).slice(0, 500)
+            : result.filesChanged;
           job.tokenUsage = result.tokenUsage;
         }
       } catch (err: unknown) {
@@ -628,9 +719,14 @@ async function pump(): Promise<void> {
           job.status = 'queued';
           job.note = 'Waiting for the pairing registry to finish loading — will retry.';
           await saveJobs().catch((e: unknown) => { console.error('[jobs] Failed to persist deferred job state:', e); });
-          const retry = setTimeout(() => { void pump(); }, 30_000);
-          retry.unref?.();
-          return;
+          // A04-M6/A09-L3: skip this job for the rest of this pump
+          // run (other sessions proceed) and arm ONE retry timer.
+          deferredJobIds.add(job.id);
+          if (!deferredRetryTimer) {
+            deferredRetryTimer = setTimeout(() => { deferredRetryTimer = null; void pump(); }, 30_000);
+            deferredRetryTimer.unref?.();
+          }
+          continue;
         }
         // Typed message: an Error's message (or its String() form when
         // the message is empty), a thrown string/number/boolean as-is,
@@ -652,6 +748,8 @@ async function pump(): Promise<void> {
         if (!job.cancelRequested && message.startsWith(TURN_ALREADY_RUNNING_ERROR_PREFIX)) {
           requeuedSessionBusy = true;
           busySessions.add(job.sessionId);
+          if (!jobBusySince.has(job.id)) jobBusySince.set(job.id, Date.now());
+          jobBusyAttempts.set(job.id, (jobBusyAttempts.get(job.id) ?? 0) + 1);
           job.status = 'queued';
           job.startedAt = undefined;
           job.finishedAt = undefined;
@@ -664,7 +762,11 @@ async function pump(): Promise<void> {
             : message.slice(0, 500);
         }
       }
-      if (!requeuedSessionBusy) job.finishedAt = Date.now();
+      if (!requeuedSessionBusy) {
+        job.finishedAt = Date.now();
+        jobBusySince.delete(job.id);
+        jobBusyAttempts.delete(job.id);
+      }
       await saveJobs().catch((e: unknown) => { console.error('[jobs] Failed to persist job state:', e); });
     }
   } finally {

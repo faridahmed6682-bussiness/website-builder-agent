@@ -2248,6 +2248,7 @@ export async function checkProjectImportsAndTypes(
   // R2-P2-S12-L7: concurrent calls for the same dir+budget share one
   // run; each caller still gets its own copy of the result.
   const key = `${path.resolve(projectDir)}\n${String(opts?.timeoutMs ?? PROJECT_CHECK_TIMEOUT_MS)}`;
+  const joinStartedAt = Date.now();
   const existing = projectCheckInFlight.get(key);
   if (existing) {
     // R2-P3-S12-L2: a joiner arriving after files changed mid-check
@@ -2256,7 +2257,12 @@ export async function checkProjectImportsAndTypes(
     // changed files re-check.
     await existing.catch(() => undefined);
     if (projectCheckInFlight.get(key) === existing) projectCheckInFlight.delete(key);
-    return checkProjectImportsAndTypes(projectDir, opts);
+    const budget = opts?.timeoutMs ?? PROJECT_CHECK_TIMEOUT_MS;
+    const remaining = budget - (Date.now() - joinStartedAt);
+    if (remaining <= 0) {
+      return { ok: false, filesChecked: 0, issues: [], typeCheckRan: false, typeCheckError: `TypeScript check timed out after ${formatTimeoutBudget(budget)}`, timedOut: true, unlistedDependencies: [] };
+    }
+    return checkProjectImportsAndTypes(projectDir, { ...opts, timeoutMs: remaining });
   }
   const run = checkProjectImportsAndTypesInner(projectDir, opts);
   projectCheckInFlight.set(key, run);
@@ -2307,19 +2313,32 @@ async function checkProjectImportsAndTypesInner(
   // the deadline inside the walk (every 256 entries) and bail out
   // with a timeout verdict instead of walking forever.
   let walkTimedOut = false;
+  let walkBoundHit = false;
   let walkVisited = 0;
+  const WALK_MAX_ENTRIES = 20_000;
+  // A19-L7: alias-diamond dirs are listed once per real dir; later
+  // prefixes remap the cached relative file list instead of re-walking.
+  const walkedRealDirs = new Map<string, string[]>();
   const walkRealRoot = await fs.realpath(resolvedDir).catch(() => resolvedDir);
   // R2-P3-S12-M5: ancestor-chain cycle guard (not global once-per-
   // real-dir) so alias prefixes mirror the file list; the entry bound
   // keeps alias blow-up inside the deadline verdict.
   const walk = async (dir: string, prefix: string, ancestors: ReadonlySet<string>): Promise<void> => {
-    if (walkTimedOut) return;
+    if (walkTimedOut || walkBoundHit) return;
     const realDir = await fs.realpath(dir).catch(() => null);
     if (realDir === null || ancestors.has(realDir)) return;
+    const cached = walkedRealDirs.get(realDir);
+    if (cached) {
+      for (const rel of cached) allRelFiles.push(prefix ? `${prefix}/${rel}` : rel);
+      return;
+    }
+    const filesBefore = allRelFiles.length;
     const nextAncestors = new Set(ancestors).add(realDir);
     const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
     for (const entry of entries) {
-      if (++walkVisited % 256 === 0 && Date.now() > deadlineMs) {
+      ++walkVisited;
+      if (walkVisited > WALK_MAX_ENTRIES) { walkBoundHit = true; return; }
+      if (walkVisited % 256 === 0 && Date.now() > deadlineMs) {
         walkTimedOut = true;
         return;
       }
@@ -2345,10 +2364,18 @@ async function checkProjectImportsAndTypesInner(
       } else if (isFile) {
         allRelFiles.push(rel);
       }
+      if (walkTimedOut || walkBoundHit) return;
+    }
+    if (!walkTimedOut && !walkBoundHit) {
+      const mine = allRelFiles.slice(filesBefore).map((rel) => prefix && rel.startsWith(`${prefix}/`) ? rel.slice(prefix.length + 1) : rel);
+      walkedRealDirs.set(realDir, mine);
     }
   };
 
   await walk(resolvedDir, '', new Set());
+  if (walkBoundHit) {
+    return { ok: false, filesChecked: 0, issues: [], typeCheckRan: false, typeCheckError: `TypeScript check stopped: project walk exceeded ${String(WALK_MAX_ENTRIES)} entries (bounded partial verdict — tree too large to verify)`, timedOut: true, unlistedDependencies: [] };
+  }
   if (walkTimedOut) {
     // R2-P2-S12-M3: filesChecked reports what was actually checked —
     // a walk timeout checked nothing yet.

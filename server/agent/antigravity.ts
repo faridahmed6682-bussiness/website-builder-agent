@@ -269,10 +269,13 @@ export async function validateSnapshotTar(
   opts: { signal?: AbortSignal; timeoutMs?: number } = {},
 ): Promise<void> {
   const timeout = Math.max(1, Math.min(TAR_TIMEOUT_MS, opts.timeoutMs ?? TAR_TIMEOUT_MS));
+  const deadline = Date.now() + timeout;
   const nameState: TarNameState = { count: 0 };
   await streamTarListing(tarPath, false, timeout, opts.signal, (line) => validateTarName(line, nameState));
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) throw new Error('Antigravity snapshot tar validation timed out');
   const verboseState: TarVerboseState = { count: 0, totalExtracted: 0 };
-  await streamTarListing(tarPath, true, timeout, opts.signal, (line) => validateTarVerboseLine(line, verboseState));
+  await streamTarListing(tarPath, true, remaining, opts.signal, (line) => validateTarVerboseLine(line, verboseState));
 }
 
 const SNAPSHOT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
@@ -310,6 +313,7 @@ export interface AntigravityTaskResult {
   files: AntigravitySnapshotFile[];
   /** Extracted snapshot contents (temp dir; caller owns cleanup). */
   snapshotDir: string;
+  snapshotError?: string;
 }
 
 export interface AntigravityProgress {
@@ -415,6 +419,18 @@ export interface StartAntigravityTaskOptions {
 
 const sleep = (ms: number) =>
   new Promise<void>((resolve) => setTimeout(resolve, ms));
+/** A18-M2/L2: cleanup must not hold abort/timeout rejection hostage. */
+async function boundedCleanup(work: Promise<unknown>, ms = 5000): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([work.catch(() => undefined), new Promise<void>((r) => { timer = setTimeout(r, ms); timer.unref?.(); })]);
+  } finally { if (timer) clearTimeout(timer); }
+}
+function errorWithUsage(message: string, interaction?: AntigravityInteractionLike): Error {
+  const err = new Error(message) as Error & { usage?: AntigravityUsage };
+  if (interaction?.usage) err.usage = toUsage(interaction.usage);
+  return err;
+}
 
 /** R2-P2-S02-H1: the abort error to throw — the signal's own reason when
  * it is an Error (parallelBuild aborts with a named DOMException). */
@@ -496,14 +512,16 @@ function failureMessage(interaction: AntigravityInteractionLike): string {
 async function listFilesRecursive(
   dir: string,
   base: string,
+  depth = 0,
 ): Promise<AntigravitySnapshotFile[]> {
+  if (depth > 32) throw new Error('Antigravity snapshot directory nesting exceeds 32 levels');
   const out: AntigravitySnapshotFile[] = [];
   const entries = await readdir(dir, { withFileTypes: true });
   for (const entry of entries) {
     const full = path.join(dir, entry.name);
     const rel = path.relative(base, full).split(path.sep).join("/");
     if (entry.isDirectory()) {
-      out.push(...(await listFilesRecursive(full, base)));
+      out.push(...(await listFilesRecursive(full, base, depth + 1)));
     } else if (entry.isFile()) {
       const info = await stat(full);
       out.push({ path: rel, size: info.size });
@@ -686,7 +704,10 @@ export async function startAntigravityTask(
   // top of the caller's cap.
   const startedAt = Date.now();
 
-  const client = await raceWithAbort(Promise.resolve(clientFactory(apiKey)), signal);
+  const client = await raceWithAbort(Promise.race([
+    Promise.resolve(clientFactory(apiKey)),
+    sleep(Math.max(1, timeoutMs - (Date.now() - startedAt))).then(() => { throw new Error(`Antigravity client creation timed out after ${String(timeoutMs)}ms`); }),
+  ]), signal);
   // NOTE: the SDK types AntigravityAgentConfig.max_total_tokens as a string
   // (int64 wire format); the brief's "<number>" is sent as String(budget).
   const created = await raceWithAbort(
@@ -702,7 +723,7 @@ export async function startAntigravityTask(
           max_total_tokens: String(budgetTokens),
         },
       },
-      { timeout: Math.min(CREATE_TIMEOUT_MS, timeoutMs) },
+      { timeout: Math.max(1, Math.min(CREATE_TIMEOUT_MS, timeoutMs - (Date.now() - startedAt))) },
     ),
     signal,
     // Aborted while create was in flight: the interaction exists now —
@@ -727,6 +748,7 @@ export async function startAntigravityTask(
   let environmentId: string | null = created.environment_id ?? null;
   let polls = 0;
 
+  const ownSnapshotDir = !opts.snapshotDir;
   const snapshotDir =
     opts.snapshotDir ??
     (await mkdtemp(path.join(tmpdir(), "antigravity-snapshot-")));
@@ -734,8 +756,13 @@ export async function startAntigravityTask(
   // R2-P3-S20-L2: every abort path cancels AND deletes the tracked
   // environment (cancel alone leaked the sandbox on Stop).
   const cancelAndDelete = async (): Promise<void> => {
-    await cancelAntigravityTask({ apiKey, interactionId, clientFactory });
-    await deleteAntigravityEnvironment({ apiKey, environmentId, clientFactory });
+    await boundedCleanup(Promise.allSettled([
+      cancelAntigravityTask({ apiKey, interactionId, clientFactory }),
+      deleteAntigravityEnvironment({ apiKey, environmentId, clientFactory }),
+    ]));
+  };
+  const boundedDelete = async (envId: string | null): Promise<void> => {
+    await boundedCleanup(deleteAntigravityEnvironment({ apiKey, environmentId: envId, clientFactory }));
   };
 
   const finishWithSnapshot = async (
@@ -747,6 +774,7 @@ export async function startAntigravityTask(
     // delete even though the id was known from create/polls.
     const envId = interaction.environment_id ?? environmentId;
     let files: AntigravitySnapshotFile[] = [];
+    let snapshotError: string | undefined;
     if (envId) {
       try {
         throwIfAborted(signal);
@@ -762,9 +790,10 @@ export async function startAntigravityTask(
         // R2-P2-S02-H1: an abort is not snapshot loss — clean up the
         // sandbox and propagate the cancellation.
         if (signal?.aborted) {
-          await deleteAntigravityEnvironment({ apiKey, environmentId: envId, clientFactory });
+          await boundedDelete(envId);
           throw abortError(signal);
         }
+        snapshotError = err instanceof Error ? err.message : String(err);
         // Snapshot loss must not turn a real agent result into a throw —
         // report the result with an empty file list instead.
         console.warn(
@@ -772,12 +801,7 @@ export async function startAntigravityTask(
           err instanceof Error ? err.message : String(err),
         );
       }
-      // Best-effort cleanup: a leftover remote sandbox costs quota/retention.
-      await deleteAntigravityEnvironment({
-        apiKey,
-        environmentId: envId,
-        clientFactory,
-      });
+      await boundedDelete(envId);
     }
     return {
       status,
@@ -787,9 +811,11 @@ export async function startAntigravityTask(
       usage: toUsage(interaction.usage),
       files,
       snapshotDir,
+      ...(snapshotError ? { snapshotError } : {}),
     };
   };
 
+  try {
   for (;;) {
     // R2-P2-S02-H1: Stop / turn deadline — cancel the remote interaction
     // and reject now, not at the wall-clock cap.
@@ -798,12 +824,7 @@ export async function startAntigravityTask(
       throw abortError(signal);
     }
     if (Date.now() - startedAt > timeoutMs) {
-      await cancelAntigravityTask({
-        apiKey,
-        interactionId,
-        clientFactory,
-      });
-      await deleteAntigravityEnvironment({ apiKey, environmentId, clientFactory });
+      await cancelAndDelete();
       throw new Error(
         `Antigravity task ${interactionId} timed out after ${String(timeoutMs)}ms; interaction cancelled`,
       );
@@ -819,7 +840,7 @@ export async function startAntigravityTask(
     for (let attempt = 1; attempt <= 3; attempt++) {
       try {
         current = await raceWithAbort(
-          client.interactions.get(interactionId, undefined, { timeout: POLL_GET_TIMEOUT_MS }),
+          client.interactions.get(interactionId, undefined, { timeout: Math.max(1, Math.min(POLL_GET_TIMEOUT_MS, timeoutMs - (Date.now() - startedAt))) }),
           signal,
         );
         pollError = null;
@@ -832,7 +853,7 @@ export async function startAntigravityTask(
         pollError = err;
         if (attempt < 3) {
           try {
-            await abortableSleep(1000 * attempt, signal);
+            await abortableSleep(Math.max(0, Math.min(1000 * attempt, timeoutMs - (Date.now() - startedAt))), signal);
           } catch {
             await cancelAndDelete();
             throw abortError(signal as AbortSignal);
@@ -841,8 +862,7 @@ export async function startAntigravityTask(
       }
     }
     if (!current) {
-      await cancelAntigravityTask({ apiKey, interactionId, clientFactory });
-      await deleteAntigravityEnvironment({ apiKey, environmentId, clientFactory });
+      await cancelAndDelete();
       throw new Error(
         `Antigravity task ${interactionId} poll failed after 3 attempts: ${pollError instanceof Error ? pollError.message : String(pollError)}`,
       );
@@ -861,6 +881,10 @@ export async function startAntigravityTask(
       });
     } catch { /* progress reporting must never break the task */ }
     if (TERMINAL_STATUSES.has(current.status)) {
+      if ((current.status === "completed" || current.status === "incomplete" || current.status === "budget_exceeded") && Date.now() - startedAt > timeoutMs) {
+        await cancelAndDelete();
+        throw errorWithUsage(`Antigravity task ${interactionId} timed out after ${String(timeoutMs)}ms; interaction cancelled`, current);
+      }
       if (current.status === "completed") {
         return finishWithSnapshot("completed", current);
       }
@@ -872,42 +896,34 @@ export async function startAntigravityTask(
         return finishWithSnapshot("incomplete", current);
       }
       if (current.status === "failed") {
-        await deleteAntigravityEnvironment({
-          apiKey,
-          environmentId,
-          clientFactory,
-        });
-        throw new Error(failureMessage(current));
+        await boundedDelete(environmentId);
+        throw errorWithUsage(failureMessage(current), current);
       }
       if (current.status === "cancelled") {
         // L8 (audit slice 20): delete the environment on this throw path
         // too — only "failed" did, so cancelled/requires_action runs
         // leaked the remote sandbox until Google-side retention reaped it.
-        await deleteAntigravityEnvironment({
-          apiKey,
-          environmentId,
-          clientFactory,
-        });
-        throw new Error(
-          `Antigravity interaction ${interactionId} was cancelled`,
+        await boundedDelete(environmentId);
+        throw errorWithUsage(
+          `Antigravity interaction ${interactionId} was cancelled`, current,
         );
       }
       // requires_action: the agent needs human input this client cannot give.
-      await deleteAntigravityEnvironment({
-        apiKey,
-        environmentId,
-        clientFactory,
-      });
-      throw new Error(
-        `Antigravity interaction ${interactionId} requires action and cannot continue unattended`,
+      await boundedDelete(environmentId);
+      throw errorWithUsage(
+        `Antigravity interaction ${interactionId} requires action and cannot continue unattended`, current,
       );
     }
     try {
-      await abortableSleep(pollMs, signal);
+      await abortableSleep(Math.max(0, Math.min(pollMs, timeoutMs - (Date.now() - startedAt))), signal);
     } catch {
       await cancelAndDelete();
       throw abortError(signal as AbortSignal);
     }
+  }
+  } catch (err) {
+    if (ownSnapshotDir) await rm(snapshotDir, { recursive: true, force: true }).catch(() => undefined);
+    throw err;
   }
 }
 
