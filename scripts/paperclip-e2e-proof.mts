@@ -409,15 +409,25 @@ console.log(`[e2e] (b) job done in ${String(asNumber(job.finishedAt) - asNumber(
 
 // --- (c) Dashboard at 360px in a real headless Chromium (CDP) ----------------
 console.log('[e2e] (c) launching headless Chromium for the 360px Dashboard check ...');
+// A24-H1: resolve a browser wherever it lives — CHROME_BIN override,
+// the pinned Playwright cache + /opt/meta-chromium (local sandbox),
+// then system Chrome/Chromium (GitHub ubuntu runners ship
+// google-chrome at /usr/bin/google-chrome, which is what makes this
+// proof able to pass in CI at all instead of being permanently red).
 const chromeCandidates = [
+  process.env.CHROME_BIN ?? '',
   path.join(homedir(), '.cache/ms-playwright/chromium_headless_shell-1148/chrome-linux/headless_shell'),
   '/opt/meta-chromium/chrome',
-];
+  '/usr/bin/google-chrome',
+  '/usr/bin/google-chrome-stable',
+  '/usr/bin/chromium',
+  '/usr/bin/chromium-browser',
+].filter(Boolean);
 let chromeBin = '';
 for (const c of chromeCandidates) {
   try { await access(c); chromeBin = c; break; } catch { /* try next */ }
 }
-assert.ok(chromeBin, 'no headless chromium binary found (checked playwright cache + /opt/meta-chromium)');
+assert.ok(chromeBin, 'no headless chromium binary found (checked CHROME_BIN, playwright cache, /opt/meta-chromium, system google-chrome/chromium)');
 console.log(`[e2e] (c) chromium: ${chromeBin}`);
 
 const CDP_PORT: number = await pickFreePort(9223);

@@ -1,0 +1,41 @@
+{
+  "$schema": "https://unpkg.com/knip@6/schema.json",
+  "entry": [
+    "server.ts",
+    "server/workerMain.ts",
+    "server/workerAppMain.ts",
+    "src/main.tsx",
+    "vite.config.ts",
+    "server/agent/__tests__/test-*.ts",
+    "server/worker/__tests__/test-*.ts",
+    "src/lib/__tests__/test-*.ts",
+    "scripts/*-proof.mts",
+    "scripts/verify-templates-step11.ts"
+  ],
+  "project": [
+    "server/**/*.ts",
+    "src/**/*.{ts,tsx}",
+    "scripts/*.mts",
+    "server.ts",
+    "vite.config.ts"
+  ],
+  "ignore": [
+    "server/agent/skills/**",
+    "server/agent/scaffold/**",
+    "server/agent/templates/**"
+  ],
+  "ignoreDependencies": [
+    "@modelcontextprotocol/server-github",
+    "@modelcontextprotocol/server-sequential-thinking",
+    "@railway/cli",
+    "@sentry/mcp-server",
+    "@stripe/mcp",
+    "@supabase/mcp-server-supabase",
+    "@upstash/context7-mcp",
+    "@getmcpads/google-search-console-mcp-server",
+    "axe-core",
+    "tailwindcss",
+    "@tailwindcss/vite",
+    "vite-plugin-pwa"
+  ]
+}

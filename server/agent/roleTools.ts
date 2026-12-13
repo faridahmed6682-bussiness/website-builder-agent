@@ -4,7 +4,7 @@
 // REFERENCE ONLY (R1 M7): no production call site wires
 // filterToolsForRole / assembleCacheStablePrompt in — and none must be
 // added to the main loop. The loop deliberately keeps its single stable
-// 100-tool set (STEP 4: 118 -> 100, already landed): a per-round tool-set
+// CORE_TOOL_NAMES set (see geminiService.ts for the live size): a per-round tool-set
 // change IS a prefix invalidation (it would kill the implicit-cache hit
 // the second half of this slice is buying), and the report's own rule is
 // "never reorder tools between turns". The role sets below are the
@@ -29,7 +29,7 @@
 //  - Main loop (both loops in apiOrchestrator.ts): ONE agent does planning
 //    + coding + browsing + review in a single tool loop, so it cannot take
 //    a per-role tool subset — and it MUST NOT (see REFERENCE ONLY above).
-//    The loop therefore keeps its single stable 96-core-tool set,
+//    The loop therefore keeps its single stable CORE_TOOL_NAMES set,
 //    offered in the same order every round.
 //
 // Cache-stable ordering: every model call is assembled as

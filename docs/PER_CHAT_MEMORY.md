@@ -1,3 +1,5 @@
+> **HISTORICAL branch/worktree header below — the work has since merged.** Read the design content, ignore branch/HOLD-PUSH lines.
+
 # Per-chat memory — contract (site + app, verbatim)
 
 User approved 2026-12-01 17:24 ("হ্যাঁ, বানাও"). His words for the design:

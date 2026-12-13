@@ -243,7 +243,7 @@ await check('render.yaml: FreeAI env on the API service only, worker spec intact
     assert.ok(apiBlock.includes(`- key: ${key}\n        sync: false`), key);
     assert.ok(!workerBlock.includes(key), `${key} must not reach the worker`);
   }
-  assert.ok(workerBlock.includes('startCommand: node dist-server/worker.js'));
+  assert.ok(workerBlock.includes('startCommand: node --max-old-space-size=256 --max-semi-space-size=8 dist-server/worker.js'));
   assert.ok(workerBlock.includes('healthCheckPath: /internal/health'));
 });
 

@@ -97,8 +97,8 @@ check('README §6 names the pinned seed order', () => {
 });
 
 check('README Render start matches render.yaml (M93)', () => {
-  assert.ok(renderYaml.includes('startCommand: node dist-server/server.js'), 'render.yaml must start with node dist-server/server.js');
-  assert.ok(readme.includes('Start: `node dist-server/server.js`'), 'README Render steps must say Start: node dist-server/server.js');
+  assert.ok(renderYaml.includes('startCommand: node --max-old-space-size=256 --max-semi-space-size=8 dist-server/server.js'), 'render.yaml must start heap-capped plain node on dist-server/server.js');
+  assert.ok(readme.includes('Start: `node --max-old-space-size=256 --max-semi-space-size=8 dist-server/server.js`'), 'README Render steps must say the heap-capped Start command');
   assert.ok(readme.toLowerCase().includes('must match `render.yaml`'), 'README must say the start command must match render.yaml');
 });
 
@@ -201,7 +201,7 @@ check('README \u00a718 documents the two-service split without claiming live pro
     assert.ok(readme.includes(`\`${v}\``), `README must document ${v} (names only)`);
   }
   assert.ok(readme.includes('## 18. Two-service deployment'), 'README must carry \u00a718');
-  assert.ok(readme.includes('node dist-server/worker.js'), 'README \u00a718 must state the worker start command');
+  assert.ok(readme.includes('dist-server/worker.js'), 'README \u00a718 must state the worker start command');
   assert.ok(readme.includes('/internal/health'), 'README \u00a718 must state the worker health path');
   assert.ok(readme.includes('Turn Auto Sync OFF'), 'README \u00a718 must warn to turn Blueprint Auto Sync off before the adopt sync');
   assert.ok(readme.includes('manual sync and read the diff'), 'README \u00a718 must require the manual-sync diff check');

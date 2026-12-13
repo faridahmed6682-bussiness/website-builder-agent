@@ -13,6 +13,7 @@
 // server/workerAppMain.ts — /proc environ residual applies there).
 
 import fs from 'node:fs';
+import dotenv from 'dotenv';
 import { startWorker } from './worker/workerBoot.ts';
 
 try {
@@ -26,6 +27,10 @@ try {
     }
     startWorker({ secret });
   } else {
+    // A15-L6: dotenv parity with server.ts for direct local runs
+    // only — never in production and never on the bootstrapped
+    // path above (a stray .env must not re-inject scrubbed vars).
+    if (process.env.NODE_ENV !== 'production') dotenv.config();
     startWorker();
   }
 } catch (err) {

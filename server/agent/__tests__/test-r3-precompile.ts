@@ -151,9 +151,11 @@ await check('P2 package.json build runs the esbuild server bundle step', async (
 
 await check('P2 render.yaml starts plain node on the bundle', async () => {
   const yaml = await fs.readFile(path.join(REPO_ROOT, 'render.yaml'), 'utf-8');
-  assert.ok(yaml.includes('startCommand: node dist-server/server.js'), 'render.yaml startCommand is not node dist-server/server.js');
+  // A15-H2: heap cap rides the startCommand; per-role builds.
+  assert.ok(yaml.includes('startCommand: node --max-old-space-size=256 --max-semi-space-size=8 dist-server/server.js'), 'render.yaml api startCommand is not heap-capped plain node on server.js');
   assert.ok(!yaml.includes('startCommand: npx tsx server.ts'), 'render.yaml still starts via tsx');
-  assert.ok(yaml.includes('npm run build'), 'render.yaml buildCommand must still run npm run build (client + server bundle)');
+  assert.ok(yaml.includes('npm ci --include=dev && npm run build:api'), 'api buildCommand must be npm ci + build:api');
+  assert.ok(yaml.includes('npm ci --include=dev && npm run build:worker'), 'worker buildCommand must be npm ci + build:worker');
 });
 
 await check('P2 dist-server/ is gitignored build output', async () => {

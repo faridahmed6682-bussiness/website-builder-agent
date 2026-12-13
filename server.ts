@@ -703,17 +703,27 @@ function toAsyncHandler(
 }
 
 function resolvePort(): number {
+  // A15-L8: validate integer 1-65535 up front with a clear config
+  // error instead of a late listen() throw on e.g. --port 99999.
+  const valid = (raw: string | undefined, source: string): number | undefined => {
+    if (raw === undefined || raw === '') return undefined;
+    const parsed = Number(raw);
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
+      throw new Error(`Invalid port from ${source}: "${raw}" (want an integer 1-65535)`);
+    }
+    return parsed;
+  };
   const portFlagIdx = process.argv.findIndex((arg) => arg === '--port' || arg === '-p');
-  if (portFlagIdx !== -1 && process.argv[portFlagIdx + 1]) {
-    const parsed = Number(process.argv[portFlagIdx + 1]);
-    if (!Number.isNaN(parsed) && parsed > 0) return parsed;
+  if (portFlagIdx !== -1) {
+    const fromFlag = valid(process.argv[portFlagIdx + 1], '--port');
+    if (fromFlag !== undefined) return fromFlag;
   }
   const eqFlag = process.argv.find((arg) => arg.startsWith('--port='));
   if (eqFlag) {
-    const parsed = Number(eqFlag.split('=')[1]);
-    if (!Number.isNaN(parsed) && parsed > 0) return parsed;
+    const fromEq = valid(eqFlag.split('=')[1], '--port=');
+    if (fromEq !== undefined) return fromEq;
   }
-  return Number(process.env.PORT) || 3000;
+  return valid(process.env.PORT, 'PORT env') ?? 3000;
 }
 
 // R-MED-6: cap for buffered fetch bodies in the generic tool endpoints
@@ -960,7 +970,25 @@ export async function startServer() {
   // unless Express trusts the proxy — the 10-attempt bucket would be
   // effectively global. Render terminates TLS at a single proxy hop,
   // so trust exactly one.
-  app.set('trust proxy', 1);
+  // A15-M6: trust the proxy only where one actually exists (Render
+  // injects RENDER_EXTERNAL_URL; production deploys set NODE_ENV).
+  // Off-Render (local/Termux) X-Forwarded-For would otherwise be
+  // spoofable for every IP-keyed brake.
+  if (process.env.RENDER_EXTERNAL_URL || process.env.NODE_ENV === 'production') {
+    app.set('trust proxy', 1);
+  }
+  // A15-M6: baseline security headers on every response (headers,
+  // not auth gating — SEC-H1 owner decision untouched). No CSP yet:
+  // Sandpack/inline boot script need a careful policy first.
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    if (process.env.NODE_ENV === 'production') {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+    next();
+  });
   const httpServer = http.createServer(app);
   // ERR-H1 (full-code audit, Phase 2): Node 22 defaults requestTimeout
   // to 300 s, but a build turn legitimately runs 300–600 s (TURN_MAX_MS
@@ -1719,6 +1747,12 @@ export async function startServer() {
       uptime: Math.round(process.uptime()),
       port: PORT,
       env: process.env.NODE_ENV || 'development',
+      // A15-M8: liveness stays 200 (Render must not flap), but the
+      // body now surfaces role + whether a worker is configured so
+      // a functionally degraded instance is visible, not just 'ok'.
+      role: serviceRole,
+      workerConfigured: Boolean(process.env.WORKER_URL),
+      freeTierEnabled: !/^(0|false|off|no)$/i.test((process.env.FREE_TIER_ENABLED || '').trim()),
       timestamp: Date.now(),
     });
   }));
@@ -8023,18 +8057,26 @@ service cloud.firestore {
   // D11: fail loudly at startup when the production build is missing —
   // otherwise the SPA catch-all serves nothing and /api/health reports
   // 'degraded' with no error in the log.
-  if (process.env.NODE_ENV === 'production') {
-    try {
-      await fs.access(path.join(process.cwd(), 'dist', 'index.html'));
-    } catch {
-      console.error('[startup] FATAL: dist/index.html is missing — the frontend build did not produce output. Refusing to start (run `npm run build` first).');
-      throw new Error('dist/index.html is missing');
-    }
+  // A15-M1: fail closed. Production static serving is the default
+  // whenever a built dist/ exists; the Vite dev middleware (unbuilt
+  // source + HMR) requires an EXPLICIT NODE_ENV=development. A
+  // hand-created/mirrored service missing NODE_ENV therefore serves
+  // the built app instead of silently becoming a public dev server.
+  let distExists = false;
+  try {
+    await fs.access(path.join(process.cwd(), 'dist', 'index.html'));
+    distExists = true;
+  } catch { /* no build yet */ }
+  const serveProduction = process.env.NODE_ENV === 'production'
+    || (process.env.NODE_ENV !== 'development' && distExists);
+  if (process.env.NODE_ENV === 'production' && !distExists) {
+    console.error('[startup] FATAL: dist/index.html is missing — the frontend build did not produce output. Refusing to start (run `npm run build` first).');
+    throw new Error('dist/index.html is missing');
   }
 
   // Vite Middleware — dynamic import only: vite (~25 MB RSS) must not
   // load at boot in production, where this branch never runs (RAM S01).
-  if (process.env.NODE_ENV !== 'production') {
+  if (!serveProduction) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {

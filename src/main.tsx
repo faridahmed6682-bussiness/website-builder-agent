@@ -4,7 +4,19 @@ import App from './App.tsx';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import './index.css';
 
-registerSW({ immediate: true });
+// A15-M2: registerType 'prompt' (vite.config.ts) — a new SW waits
+// instead of force-reloading the tab mid-turn/mid-live-call. We
+// surface it through the App banner ('nexus:sw-update' event) and
+// only activate + reload when the user taps Reload there, which
+// calls the update function stashed on window below.
+const updateSW = registerSW({
+  immediate: true,
+  onNeedRefresh() {
+    (window as unknown as { __nexusUpdateSW?: () => Promise<void> }).__nexusUpdateSW =
+      () => updateSW(true);
+    window.dispatchEvent(new Event('nexus:sw-update'));
+  },
+});
 
 // SERVER LOCK REMOVED (2026-12-05, user order): no lock screen and
 // no auth fetch wrapper — /api/* is public, no token is attached.

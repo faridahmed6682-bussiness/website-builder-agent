@@ -1,3 +1,9 @@
+// DEAD / REFERENCE-ONLY (A30-M1): no production call site imports
+// this module (only test-shadcn-admin-template.ts does). The live
+// shadcn path is the skill in skillsRegistry.ts pointing the model
+// at the template directory. Do not wire this in as a live API
+// without re-reading this banner.
+//
 import fs from 'node:fs/promises';
 import path from 'node:path';
 

@@ -1,3 +1,5 @@
+> **HISTORICAL — superseded.** Describes an AI-Studio `/app/applet` workspace that no longer exists; kept for provenance only.
+
 # Coding-Power Carried Items — Implementation & Verification Report
 
 ## Environment & Repository Caveat

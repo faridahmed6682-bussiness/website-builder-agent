@@ -96,12 +96,21 @@ if (scrubbed) {
   }
 }
 
+// A15-L9: forward the signal, then escalate to SIGKILL after a
+// grace period so a hung child cannot block platform shutdown
+// until the force-kill. Timer is cleared when the child exits.
+let killTimer: ReturnType<typeof setTimeout> | undefined;
 for (const signal of ['SIGTERM', 'SIGINT'] as const) {
   process.on(signal, () => {
     child.kill(signal);
+    killTimer ??= setTimeout(() => {
+      console.error('[worker] child did not exit within 10s of shutdown signal — SIGKILL');
+      child.kill('SIGKILL');
+    }, 10_000);
   });
 }
 child.on('exit', (code, signal) => {
+  if (killTimer) clearTimeout(killTimer);
   if (signal) {
     // Die by the same signal so the platform sees the truth.
     process.kill(process.pid, signal);

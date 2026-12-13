@@ -658,16 +658,23 @@ export default function App() {
   const [liveCallActive, setLiveCallActive] = useState(false);
   const liveCallControlRef = useRef<{ end: () => void } | null>(null);
   // R1 S05 L3 — PWA update feedback: the service worker auto-updates
-  // silently (registerSW autoUpdate lives in main.tsx), so when a new
-  // worker takes control offer a reload instead of saying nothing.
+  // silently, so when a new version is waiting offer a reload
+  // instead of saying nothing. A15-M2: registerType is 'prompt' —
+  // main.tsx fires 'nexus:sw-update' when a new SW is waiting and
+  // stashes the activator on window; controllerchange is kept as a
+  // fallback signal. Nothing reloads until the user taps Reload.
   const [swUpdateAvailable, setSwUpdateAvailable] = useState(false);
   useEffect(() => {
     // Only when a worker already controls the page (i.e. not the first
     // install) — a controllerchange then means a NEW version arrived.
-    if (!('serviceWorker' in navigator) || !navigator.serviceWorker.controller) return;
-    const onControllerChange = () => { setSwUpdateAvailable(true); };
-    navigator.serviceWorker.addEventListener('controllerchange', onControllerChange);
-    return () => { navigator.serviceWorker.removeEventListener('controllerchange', onControllerChange); };
+    const onUpdate = () => { setSwUpdateAvailable(true); };
+    window.addEventListener('nexus:sw-update', onUpdate);
+    const hasController = 'serviceWorker' in navigator && !!navigator.serviceWorker.controller;
+    if (hasController) navigator.serviceWorker.addEventListener('controllerchange', onUpdate);
+    return () => {
+      window.removeEventListener('nexus:sw-update', onUpdate);
+      if (hasController) navigator.serviceWorker.removeEventListener('controllerchange', onUpdate);
+    };
   }, []);
   const [dashboardOpen, setDashboardOpen] = useState(false);
   // Free tier (S4): the banner's "add your own key" button must land
@@ -3901,7 +3908,7 @@ export default function App() {
         {swUpdateAvailable && (
           <div className="fixed bottom-[4.5rem] left-1/2 -translate-x-1/2 z-[90] flex items-center gap-3 px-4 py-2.5 bg-indigo-600 text-white text-xs font-semibold rounded-2xl shadow-2xl max-w-[calc(100vw-32px)]">
             <span>নতুন ভার্সন এসেছে — রিলোড করলে আপডেট হবে।</span>
-            <button onClick={() => { window.location.reload(); }} className="px-2.5 py-1 bg-white text-indigo-700 rounded-lg font-bold flex-shrink-0 cursor-pointer" aria-label="Reload to update the app">Reload</button>
+            <button onClick={() => { const u = (window as unknown as { __nexusUpdateSW?: () => Promise<void> }).__nexusUpdateSW; if (u) { void u(); } else { window.location.reload(); } }} className="px-2.5 py-1 bg-white text-indigo-700 rounded-lg font-bold flex-shrink-0 cursor-pointer" aria-label="Reload to update the app">Reload</button>
             <button onClick={() => { setSwUpdateAvailable(false); }} className="p-1.5 text-white/80 hover:text-white font-bold flex-shrink-0 cursor-pointer" aria-label="Dismiss update notice">
               <X className="w-4 h-4" />
             </button>
@@ -5105,7 +5112,7 @@ export default function App() {
         {swUpdateAvailable && (
           <div className="fixed bottom-24 left-1/2 -translate-x-1/2 z-[90] flex items-center gap-3 px-4 py-2.5 bg-indigo-600 text-white text-xs font-semibold rounded-2xl shadow-2xl max-w-[calc(100vw-32px)]">
             <span>নতুন ভার্সন এসেছে — রিলোড করলে আপডেট হবে।</span>
-            <button onClick={() => { window.location.reload(); }} className="px-2.5 py-1 bg-white text-indigo-700 rounded-lg font-bold flex-shrink-0 cursor-pointer" aria-label="Reload to update the app">Reload</button>
+            <button onClick={() => { const u = (window as unknown as { __nexusUpdateSW?: () => Promise<void> }).__nexusUpdateSW; if (u) { void u(); } else { window.location.reload(); } }} className="px-2.5 py-1 bg-white text-indigo-700 rounded-lg font-bold flex-shrink-0 cursor-pointer" aria-label="Reload to update the app">Reload</button>
             <button onClick={() => { setSwUpdateAvailable(false); }} className="p-1.5 text-white/80 hover:text-white font-bold flex-shrink-0 cursor-pointer" aria-label="Dismiss update notice">
               <X className="w-4 h-4" />
             </button>

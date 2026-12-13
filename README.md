@@ -45,8 +45,8 @@ Open `http://localhost:3000` in the phone browser. Ports are env-configurable
 2. Render dashboard → **New → Web Service → from the repo** (or Blueprint with
    `render.yaml` — API service `website-builder-agent`, free plan; the
    optional worker service is §18).
-   - Build: `npm install --include=dev && npm run build`
-   - Start: `node dist-server/server.js`
+   - Build: `npm ci --include=dev && npm run build:api` (worker: `npm ci --include=dev && npm run build:worker`)
+   - Start: `node --max-old-space-size=256 --max-semi-space-size=8 dist-server/server.js` (heap cap on the start command, not `NODE_OPTIONS`, so builds are not capped)
    - Health check: `/api/health`
 3. Set the env vars below in the Render dashboard (never in code).
 4. Open the service URL. Done — one link for users (the optional §18
@@ -74,9 +74,9 @@ never ask for them in chat.
 
 | Variable | Required | What it is |
 |---|---|---|
-| `GEMINI_API_KEYS` | **yes (main)** | Comma-separated Gemini keys — **one key per Google Cloud project** (the user has 10, each from its own account). Quotas are PER PROJECT, not per key: keys from different projects each carry their own Hydrogen quota. Rotation is round-robin with per-key cooldown on 429. |
-| `GROQ_API_KEYS` | yes | Groq keys, comma-separated (user has 11). Groq free caps are **per organization** (30 RPM / 1,000 RPD per chat model) — rotation adds availability, not multiplied quota. |
-| `OPENROUTER_API_KEYS` | yes | OpenRouter keys, comma-separated (user has 8). OpenRouter free is **50 requests/day TOTAL** across free models (20 RPM, shared pool) — extra keys add availability, not quota. |
+| `GEMINI_API_KEYS` | main (or dashboard pool / keyless tier) | Comma-separated Gemini keys — **one key per Google Cloud project** (the user has 10, each from its own account). Quotas are PER PROJECT, not per key: keys from different projects each carry their own Hydrogen quota. Rotation is round-robin with per-key cooldown on 429. |
+| `GROQ_API_KEYS` | recommended | Groq keys, comma-separated (user has 11). Groq free caps are **per organization** (30 RPM / 1,000 RPD per chat model) — rotation adds availability, not multiplied quota. |
+| `OPENROUTER_API_KEYS` | recommended | OpenRouter keys, comma-separated (user has 8). OpenRouter free is **50 requests/day TOTAL** across free models (20 RPM, shared pool) — extra keys add availability, not quota. |
 | `GEMINI_API_KEY` / `GROQ_API_KEY` / `OPENROUTER_API_KEY` | no | Legacy single-key forms, merged into the lists if not already listed. |
 | `ROUTER_API_KEY` | no | Protects the embedded router's `/v1` endpoint for outside callers. When unset, a random key is generated at boot (in memory only); the agent uses it internally. |
 | `FREE_LLM_API_URL` / `FREE_LLM_API_KEY` | no | **Optional override** for an external FreeLLMAPI. Leave unset to use the embedded router. |
@@ -102,12 +102,34 @@ never ask for them in chat.
 | `WORKER_URL` | no | Two-service split only (§18): worker service base URL, API service only. Already set in the dashboard (2026-12-13); on a fresh setup set it **last**, after the worker is healthy. Unset = verify/MCP run locally (also the rollback). |
 | `WORKER_SHARED_SECRET` | split only | Two-service split only (§18): shared API↔worker secret, identical value on both services, dashboard-entered, never in code/logs/chat. |
 | `WORKER_TRUST_PROXY` | split only | Two-service split only (§18): worker service only, value `render` (declared in `render.yaml`). Lets the worker's rate brake key on the proxy-appended last `X-Forwarded-For` entry; unset = socket-address bucket (fail-safe). Never set on the API service. |
+| `FREEAI_API_TOKEN` / `FREE_TIER_IDENTITY_SALT` | keyless tier | Server-held FreeAI token + cap-identity salt for keyless visitors. **API service only — never on the worker** (generated code executes there). Unset token = FreeAI lane off; other free lanes still run. |
+| `FREE_TIER_ENABLED` | no | Kill switch: `off`/`0`/`false`/`no` parks the whole keyless free tier instantly. Declared `sync: false` in `render.yaml`. |
+| `FREE_PROVIDER_<ID>_ENABLED` | no | Per-lane kill switch (`false` parks one free-provider lane). One var per lane id, all declared in `render.yaml`. |
+| Free-lane keys (`ZAI_API_KEY`, `AGNES_API_KEY`, `REQUESTY_API_KEY`, `CLOUDFLARE_ACCOUNT_ID` + `CLOUDFLARE_WORKERS_AI_TOKEN`, `XKIRO_API_KEY`, `SAMBANOVA_API_KEY`, `ROUTEWAY_API_KEY`, `BAZAARLINK_API_KEY`, `NARA_API_KEY`, `TOKENHARBOR_API_KEY`, `NSCALE_API_KEY`, `NOVITA_API_KEY`, `SEALION_API_KEY`, `BYTEZ_API_KEY`, `MORPH_API_KEY`, `SENSENOVA_API_KEY`, `PUBLICAI_API_KEY`, `INFERENCE_NET_API_KEY`, `LONGCAT_API_KEY`) | no | Server-held free-provider lane keys; each lane is off until its key is set. **API service only — never on the worker, never in the GEMINI/GROQ/OPENROUTER lists.** Keyless lanes (Kilo/Pollinations/AI Horde/UncloseAI) need no env. |
+| `FIREBASE_SERVICE_ACCOUNT_JSON` / `AGENT_FIRESTORE_UID` | no | Durable Firestore memory; unset = silently local-only memory. |
+| MCP credential vars (`SUPABASE_ACCESS_TOKEN`/`SUPABASE_PROJECT_REF`, `STRIPE_SECRET_KEY`, `SENTRY_AUTH_TOKEN`/`SENTRY_HOST`, `RAILWAY_API_TOKEN`, `GSC_CLIENT_ID`/`GSC_CLIENT_SECRET`/`GSC_REFRESH_TOKEN`/`GSC_SITE_URL(S)`, `MCP_<SERVER>_ENABLED`, `*_MCP_ALLOW_WRITES`) | no | Server-env fallback credentials/switches for the MCP servers (per-user dashboard config is preferred). See `docs/MCP.md`. |
+| Tuning/optional (`PARALLEL_CODERS_MAX`, `HISTORY_WINDOW_TURNS`, `AGENT_LOOP_MAX_OUTPUT_TOKENS`, `TOOL_RESULT_MAX_CHARS`, `GEMINI_DAILY_BUDGET`, `GEMINI_DECISION_ENABLED`, `DISABLE_TURN_TIMEOUT`/`ENABLE_TURN_TIMEOUT`, `SEARXNG_URL`, `PUBLIC_URL`/`SITE_URL`, `FREE_LLM_API_IMAGE_MODEL`, `GITHUB_APP_INSTALLATION_ID`, `GITHUB_MCP_ALLOWED_REPOS`, `ALLOW_GITHUB_SYNC`, `DESH_API_BASE_URL`, `RENDER_OWNER_ID`, `NEXUS_RESUME_STALENESS_MS`, `NEXUS_TURN_CHECKPOINTS_DIR`, `FREE_TIER_USAGE_FILE`, `FREEAI_API_BASE_URL`) | no | All declared `sync: false` in `render.yaml` and listed empty in `.env.example` — that pair is the complete env census; this table is the summary. |
+
+
+**Keyless visitors:** with no keys of their own, visitors run on the
+free lanes above (no turn limit; concurrency 1 + owner priority +
+kill switches). Signed-in users run on their own pools. Live call is
+own-key only. Full lane/model routing: `server/agent/freeProviders.ts`.
+
+**TypeScript alias note (A25-13):** `typescript` in `package.json`
+is `npm:@typescript/typescript6` and `@typescript/native` is
+`npm:typescript@^7` — two majors side by side under swapped names,
+deliberately (build is version-sensitive; see `render.yaml`).
 
 ### Key entry — two ways (same result)
 
 1. **Dashboard Keys tab** (in the app: header → Dashboard → Keys): pick a provider,
    paste a key, Add. Per-key live/limited status is shown; values are never shown.
-   Dashboard keys are stored in `data/router-keys.json` (gitignored).
+   Signed-in users' dashboard keys live in per-login Firestore key
+   pools (`nexus_users/{uid}/keyPools`, encrypted with
+   `KEY_POOL_ENCRYPTION_KEY`); signed-out/browser-paired keys stay in
+   that browser's pairing pool. Env keys below are the server-wide
+   fallback lists.
 2. **Env vars** at deploy time: `GEMINI_API_KEYS`, `GROQ_API_KEYS`,
    `OPENROUTER_API_KEYS` (comma-separated). Env keys are read-only in the
    dashboard — unset the env var to remove one.
@@ -170,7 +192,7 @@ optional external override (`FREE_LLM_API_URL` + `FREE_LLM_API_KEY`).
   release with a ZIP/asset), `github_code_search` (search code for examples).
 
 Every registered tool has a working implementation or a clean not-configured
-error — **never a dead tool**.
+error. (Honest exceptions: `figma_import` returns "not implemented" and `focus_mode` sets no state — both fail honestly via the text-JSON fallback path; deleting or implementing them is deferred, A30-L4.)
 
 ---
 
@@ -750,8 +772,8 @@ another free-hours pool — that is quota evasion and risks both accounts.
 
 | | API service | Worker service |
 |---|---|---|
-| Build | `npm install --include=dev && npm run build` | same |
-| Start | `node dist-server/server.js` | `node dist-server/worker.js` |
+| Build | `npm ci --include=dev && npm run build:api` | `npm ci --include=dev && npm run build:worker` |
+| Start | `node --max-old-space-size=256 --max-semi-space-size=8 dist-server/server.js` | `node --max-old-space-size=256 --max-semi-space-size=8 dist-server/worker.js` |
 | Health check path | `/api/health` | `/internal/health` |
 | Role env | `SERVICE_ROLE` = `api` | `SERVICE_ROLE` = `worker` |
 

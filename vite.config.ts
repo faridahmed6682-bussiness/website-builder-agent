@@ -13,20 +13,14 @@ export default defineConfig(() => {
       react(),
       tailwindcss(),
       VitePWA({
-        registerType: 'autoUpdate',
-        includeAssets: [
-          'favicon.ico',
-          'apple-touch-icon.png',
-          'icon.svg',
-          'pwa-192x192.png',
-          'pwa-512x512.png',
-          'pwa-maskable-512x512.png',
-        ],
+        registerType: 'prompt',
         manifest: {
           id: '/',
           name: 'Nexus AI Studio',
           short_name: 'Nexus AI',
-          description: 'Full-stack AI coding studio & website builder with offline PWA support.',
+          description: 'Full-stack AI coding studio & website builder. Installable PWA; the app shell loads offline, live features need a connection.',
+          lang: 'bn',
+          categories: ['productivity', 'developer tools'],
           theme_color: '#020617',
           background_color: '#020617',
           display: 'standalone',
@@ -55,11 +49,13 @@ export default defineConfig(() => {
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
-          navigateFallbackDenylist: [/^\/api\//, /^\/projects\//, /^\/generated\//],
+          navigateFallbackDenylist: [/^\/api(\/|$)/, /^\/v1(\/|$)/, /^\/projects(\/|$)/, /^\/generated(\/|$)/, /^\/internal(\/|$)/],
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
         },
+        // A15-M4: no precaching SW in dev (stale shell across HMR
+        // sessions); opt in with PWA_DEV=1 when testing the PWA.
         devOptions: {
-          enabled: true,
+          enabled: process.env.PWA_DEV === '1',
           type: 'module',
         },
       }),
@@ -70,9 +66,12 @@ export default defineConfig(() => {
       },
     },
     server: {
-      host: '0.0.0.0',
+      // A15-M7: loopback by default (Termux/LAN exposure + DNS-
+      // rebinding host check). Opt into LAN with VITE_HOST=0.0.0.0;
+      // allowedHosts stays true only for that explicit opt-in.
+      host: process.env.VITE_HOST || '127.0.0.1',
       port: 3000,
-      allowedHosts: true as const,
+      allowedHosts: (process.env.VITE_HOST === '0.0.0.0' ? true : undefined) as true | undefined,
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
       // Do not modify—file watching is disabled to prevent flickering during agent edits.
       hmr: process.env.DISABLE_HMR !== 'true',
