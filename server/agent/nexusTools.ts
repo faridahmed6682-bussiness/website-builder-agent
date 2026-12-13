@@ -2694,15 +2694,16 @@ async function execDeploySite(args: ToolArgs, execCtx?: LiveExecCtx): Promise<To
   return { success: true, message: `Deploy started (job ${job.id}). The Deploy button in the UI polls live status — the site goes live once the job reaches 'live'.` };
 }
 
-async function execWebSearch(args: ToolArgs): Promise<ToolResult> {
+async function execWebSearch(args: ToolArgs, execCtx?: LiveExecCtx): Promise<ToolResult> {
   const q = toolString(args.query, '').trim();
   if (!q) return { error: 'web_search needs a query.' };
   try {
     // One shared implementation (server/agent/webSearch.ts): worker
     // multi-provider chain first, then SearXNG, DuckDuckGo, Wikipedia.
-    // The old DDG-instant-answers-only version returned nothing for
-    // prices, news and "latest" queries, so search usually failed.
-    const outcome = await searchWeb(q);
+    // Free-tier turns skip the worker leg (security audit 2: never
+    // wake the worker / burn its search keys for a free turn).
+    const { isFreeTierExecCtx } = await import('./freeAi.ts');
+    const outcome = await searchWeb(q, { noWorker: isFreeTierExecCtx(execCtx) });
     return { success: true, message: formatSearchResults(outcome, q) };
   } catch (err: unknown) {
     return { error: `Web search failed: ${errMsg(err)}` };
@@ -2722,7 +2723,7 @@ async function execReadPage(args: ToolArgs): Promise<ToolResult> {
   }
 }
 
-async function execGenerateImage(args: ToolArgs): Promise<ToolResult> {
+async function execGenerateImage(args: ToolArgs, execCtx?: LiveExecCtx): Promise<ToolResult> {
   const prompt = toolString(args.prompt, '').trim().slice(0, 300);
   if (!prompt) return { error: 'generate_image_pollinations needs a prompt.' };
   // L8: integer dimensions only (floats were passed through).
@@ -2763,9 +2764,31 @@ async function execGenerateImage(args: ToolArgs): Promise<ToolResult> {
       buf = Buffer.concat(chunks);
     }
     if (buf.length < 1024) return { error: 'Pollinations returned an empty image. Try a different prompt.' };
-    const fileName = `image-${crypto.randomUUID()}.${ext}`;
     const dir = path.resolve(process.cwd(), 'public/generated');
     await fs.mkdir(dir, { recursive: true });
+    // Security audit 5: TTL prune (7d) + disk quota (500 files /
+    // 200 MB) so free image generation cannot fill the disk;
+    // filename is session-scoped by a hash of the session id.
+    const TTL_MS = 7 * 24 * 3600_000;
+    let totalBytes = 0;
+    let fileCount = 0;
+    for (const name of await fs.readdir(dir).catch(() => [] as string[])) {
+      const st = await fs.stat(path.join(dir, name)).catch(() => null);
+      if (!st?.isFile()) continue;
+      if (Date.now() - st.mtimeMs > TTL_MS) {
+        await fs.unlink(path.join(dir, name)).catch(() => {});
+        continue;
+      }
+      totalBytes += st.size;
+      fileCount += 1;
+    }
+    if (fileCount >= 500 || totalBytes + buf.length > 200 * 1024 * 1024) {
+      return { error: 'Generated-image storage is full right now — try again later.' };
+    }
+    const sessionTag = execCtx?.sessionId
+      ? crypto.createHash('sha256').update(execCtx.sessionId).digest('hex').slice(0, 8)
+      : 'shared';
+    const fileName = `image-${sessionTag}-${crypto.randomUUID()}.${ext}`;
     await fs.writeFile(path.join(dir, fileName), buf);
     return { success: true, message: `Image generated: /generated/${fileName} (Pollinations, free, no key).` };
   } catch (err: unknown) {
@@ -4370,9 +4393,9 @@ export async function executeNexusTool(
       case 'bolt_actions': return await execBoltActions(args, execCtx);
       case 'build_site': return await execBuildSite(args, execCtx);
       case 'deploy_site': return await execDeploySite(args, execCtx);
-      case 'web_search': return await execWebSearch(args);
+      case 'web_search': return await execWebSearch(args, execCtx);
       case 'read_page': return await execReadPage(args);
-      case 'generate_image_pollinations': return await execGenerateImage(args);
+      case 'generate_image_pollinations': return await execGenerateImage(args, execCtx);
       case 'file_grep': return await execFileGrep(args, execCtx);
       case 'local_rag': return await execLocalRag(args, execCtx);
       case 'vector_store': return await execVectorStore(args, execCtx);

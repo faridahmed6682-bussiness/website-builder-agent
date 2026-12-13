@@ -151,7 +151,7 @@ import {
   getPreferredModelForTask, providerOf, CATALOG_FETCH_MAX_BYTES, CATALOG_MAX_ID_LENGTH,
   type TaskKind, type RateLimitKind,
 } from "./modelChain.ts";
-import { getGoogleIdentity, verifyFirebaseIdToken, revalidateCheckpointUid } from './googleSignIn.ts';
+import { getGoogleIdentity, verifyFirebaseIdToken, revalidateCheckpointUid, roleForEmail } from './googleSignIn.ts';
 import { readPoolKeysForCall, isKeyPoolReadFailed, KEY_POOL_READ_FAILED_CODE, type UserKeyProvider } from './userKeyPools.ts';
 import {
   getKeyState as getPersistedKeyState,
@@ -10601,12 +10601,24 @@ export async function handleOrchestratedChat(
         // tier; the normal path surfaces the honest pool error.
         poolReadFailed = true;
       }
+      // Security audit 1: admin from the VERIFIED token profile too
+      // (bearer-only admin with no slot identity must never enter
+      // the free tier), not only the pairing slot.
+      if (!poolReadFailed && req.idToken) {
+        try {
+          const profile = await verifyFirebaseIdToken(req.idToken);
+          if (profile.uid === turnGoogleSub
+            && roleForEmail(profile.email, profile.email_verified) === 'admin') {
+            isAdmin = true;
+          }
+        } catch { /* stale token: slot identity below decides */ }
+      }
       if (!poolReadFailed && turnGoogleSub && req.pairingId) {
         try {
           const identity = await getGoogleIdentity(req.pairingId);
           // Role counts only when the slot identity IS this turn's
           // verified account (a stale slot must not label the turn).
-          isAdmin = identity?.uid === turnGoogleSub && identity.role === 'admin';
+          isAdmin = isAdmin || (identity?.uid === turnGoogleSub && identity.role === 'admin');
         } catch {
           poolReadFailed = true; // fail closed, normal path errors honestly
         }

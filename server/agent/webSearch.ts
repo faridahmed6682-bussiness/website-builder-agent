@@ -58,6 +58,9 @@ export interface SearchWebOptions {
   workerRaceMs?: number;
   /** Overall search budget in ms (default SEARCH_BUDGET_MS). Test override only. */
   budgetMs?: number;
+  /** Free-tier turns: skip the worker leg entirely (never wake the
+   * worker or burn its search keys) — SearXNG/DDG/Wikipedia only. */
+  noWorker?: boolean;
 }
 
 const WORKER_RACE_MS = 12000;
@@ -614,7 +617,7 @@ export async function searchWeb(query: string, opts: SearchWebOptions = {}): Pro
     return { ...flagged, results: flagged.results.map((r) => ({ ...r })) };
   };
 
-  if (remainingMs() >= MIN_LEG_REMAINING_MS) {
+  if (!opts.noWorker && remainingMs() >= MIN_LEG_REMAINING_MS) {
     try {
       const workerResults = await searchWorker(q, Math.min(raceMs, remainingMs()));
       const kept = dedupeResults(relevantResults(sanitizeResults(workerResults), q));

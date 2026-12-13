@@ -248,3 +248,16 @@ await check('render.yaml: FreeAI env on the API service only, worker spec intact
 });
 
 console.log(`\nfreeai-integration: ${String(passed)} checks passed`);
+
+await check('security audit regressions: admin bearer, no-worker search, mint throttle, mirror honour', () => {
+  const serverTs = read('server.ts');
+  const nexusTs = read('server/agent/nexusTools.ts');
+  // 1: admin derived from verified token profile in orchestrator.
+  assert.ok(orchestratorTs.includes("roleForEmail(profile.email, profile.email_verified) === 'admin'"));
+  // 2: free web_search skips worker leg.
+  assert.ok(nexusTs.includes('noWorker: isFreeTierExecCtx(execCtx)'));
+  // 4: unknown presented pairing IDs are not trusted as-is.
+  assert.ok(serverTs.includes('listPairings().some((entry) => entry.id === presentedId)'));
+  // 6: route honours ensureFreeTierCapsReady return.
+  assert.ok(serverTs.includes('const capsReady = await ensureFreeTierCapsReady();'));
+});

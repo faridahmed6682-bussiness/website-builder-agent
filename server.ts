@@ -1304,11 +1304,15 @@ export async function startServer() {
   // id (owner browsers included; nothing is re-registered).
   async function mintVisitorPairing(req: Request, res: Response): Promise<{ pairingId: string } | { throttled: true }> {
     const presentedId = resolvePairingId(req);
-    if (presentedId && !isPairingRevoked(presentedId)) {
+    await ensurePairingRegistryReady();
+    if (presentedId && !isPairingRevoked(presentedId)
+      && listPairings().some((entry) => entry.id === presentedId)) {
       return { pairingId: presentedId };
     }
+    // Security audit 4: an invented/unknown presented pairing ID is
+    // NOT trusted as-is (unthrottled identity minting) — it goes
+    // through the same throttle + registration as a fresh mint.
     if (!pairAttemptAllowed(req)) return { throttled: true };
-    await ensurePairingRegistryReady();
     const pairingId = setPairingIdCookie(req, res, { forceNew: presentedId !== null });
     try {
       registerPairing(pairingId, { claimOwnerIfNone: false });
@@ -1972,7 +1976,12 @@ export async function startServer() {
           const isBuild = (parsed.mode || '').toLowerCase() === 'coding'
             || classifyTask(lastUserPromptText(parsed.messages)) === 'coding';
           freeAdmissionIsBuild = isBuild;
-          await ensureFreeTierCapsReady();
+          const capsReady = await ensureFreeTierCapsReady();
+          if (!capsReady) {
+            res.setHeader('Retry-After', '120');
+            res.status(429).json({ success: false, error: FREE_TIER_MESSAGES.FREE_TIER_UPSTREAM_DOWN.bn, code: 'FREE_TIER_UPSTREAM_DOWN', messageBn: FREE_TIER_MESSAGES.FREE_TIER_UPSTREAM_DOWN.bn, messageEn: FREE_TIER_MESSAGES.FREE_TIER_UPSTREAM_DOWN.en, retryAfterSeconds: 120 });
+            return;
+          }
           const admission = admitFreeTurn({ pairingId, ip: req.ip, uid, isBuild });
           if (!admission.ok) {
             if (admission.retryAfterSeconds) res.setHeader('Retry-After', String(admission.retryAfterSeconds));

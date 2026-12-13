@@ -45,7 +45,27 @@
 export const KEY_MATERIAL_RE =
   /AIza[0-9A-Za-z_-]{10,}|sk-[A-Za-z0-9_-]{8,}|[sr]k_(?:live|test)_[A-Za-z0-9]{8,}|whsec_[A-Za-z0-9]{8,}|sbp_[A-Za-z0-9_-]{10,}|sntrys_[A-Za-z0-9_-]{8,}|https?:\/\/[A-Fa-f0-9]{16,}@[^\s/'"<>]+|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|ghp_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{20,}|gho_[A-Za-z0-9]{20,}|ghu_[A-Za-z0-9]{20,}|ghs_[A-Za-z0-9]{20,}|ghr_[A-Za-z0-9]{20,}|gsk_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{8,}|AQ\.[A-Za-z0-9_-]{10,}|freellmapi-[A-Za-z0-9_-]{8,}|ci_live_[A-Za-z0-9_-]{8,}|sk_[A-Za-z0-9_-]{8,}|sk-bl-[A-Za-z0-9_-]{8,}|xai-[A-Za-z0-9_-]{8,}|csk-[A-Za-z0-9_-]{8,}|railway[^\s]{0,30}?token\\?["']?\s*[:=]\s*\\?["']?[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}|(?:api[_-]?key|api[_-]?token|access[_-]?token|auth[_-]?token)\\?["']?\s*[:=]\s*\\?["']?\S+|Bearer\s+\S+/gi;
 
-/** Replace key-shaped values in free text with a placeholder. */
+const LANE_TOKEN_ENV_NAMES = [
+  'FREEAI_API_TOKEN', 'ZAI_API_KEY', 'AGNES_API_KEY', 'REQUESTY_API_KEY',
+  'CLOUDFLARE_WORKERS_AI_TOKEN', 'XKIRO_API_KEY', 'SAMBANOVA_API_KEY',
+  'ROUTEWAY_API_KEY', 'BAZAARLINK_API_KEY', 'NARA_API_KEY',
+  'TOKENHARBOR_API_KEY', 'NSCALE_API_KEY', 'NOVITA_API_KEY',
+  'SEALION_API_KEY', 'BYTEZ_API_KEY', 'MORPH_API_KEY',
+  'SENSENOVA_API_KEY', 'PUBLICAI_API_KEY', 'INFERENCE_NET_API_KEY',
+  'LONGCAT_API_KEY',
+] as const;
+
+/** Replace key-shaped values in free text with a placeholder.
+ * Also scrubs the EXACT configured free-lane token values (audit 9:
+ * a lane token with an unrecognised shape echoed in an error body
+ * must never persist). Values are read from env, never logged. */
 export function scrubKeyMaterial(text: string): string {
-  return (text || '').replace(KEY_MATERIAL_RE, '[key-redacted]');
+  let out = text || '';
+  for (const name of LANE_TOKEN_ENV_NAMES) {
+    const value = process.env[name];
+    if (value && value.length >= 8 && out.includes(value)) {
+      out = out.split(value).join('[key-redacted]');
+    }
+  }
+  return out.replace(KEY_MATERIAL_RE, '[key-redacted]');
 }

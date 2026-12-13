@@ -417,6 +417,10 @@ export async function ensureFreeTierCapsReady(nowMs: number = Date.now()): Promi
   if (mirrorHydrated) return true;
   if (mirrorHydratePromise) return mirrorHydratePromise;
   if (mirrorFailed && nowMs - mirrorLastFailureMs < 60_000) return false;
+  // F2 residual: assume a mirror may exist until proven otherwise,
+  // so admission during the dynamic import fails closed instead of
+  // judging against unhydrated counters.
+  mirrorConfigured = true;
   mirrorHydratePromise = (async (): Promise<boolean> => {
     try {
       const { firestoreMirror, saveGatedMirror } = await import('./durableRegistries.ts');
