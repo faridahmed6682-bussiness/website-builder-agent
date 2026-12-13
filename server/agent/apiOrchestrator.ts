@@ -21,7 +21,11 @@ import {
   FREEAI_UNAVAILABLE_CODE, FREE_TIER_UNAVAILABLE_MESSAGE_BN,
   FREE_TIER_VERIFY_SKIPPED_NOTE_BN, FREE_TIER_TURN_NOTE,
 } from "./freeAi.ts";
-import { admitFreeTurn, recordFreeTurnUsage, freeTierEnabled } from "./freeTierCaps.ts";
+import {
+  admitFreeTurn, recordFreeTurnUsage, freeTierEnabled,
+  recordFreeBuildEscalation, noteFreeTierUpstreamFailure,
+  noteFreeTierUpstreamSuccess, releaseFreeSlot,
+} from "./freeTierCaps.ts";
 import { loadPerChatMemory, buildPerChatMemoryBlock, recordChatTurn } from "./perChatMemory.ts";
 import { buildBasePrompt, loadPersona } from "./persona.ts";
 import { matchDirectCommand, resolveBrowserWork, getCachedToolResult, setCachedToolResult, applyDirectEdit, captureDirectToolFingerprint } from "./directTools.ts";
@@ -9509,6 +9513,17 @@ export interface OrchestratedChatRequest {
    * (jobs, resumes, local) simply means the IP bucket cannot apply;
    * pairing/uid/global caps still do. */
   clientIp?: string | null;
+  /** FreeAI keyless free tier (integration): set server-side ONLY by
+   * the chat route after it admitted this turn against the caps
+   * (single admission owner — see admitFreeTierOnce). Never read
+   * from the chat body (parseOrchestratedChatRequest drops it), so
+   * a client cannot forge admission or a slot id. Absent on
+   * non-HTTP entries (voice bridge is gated before it gets here;
+   * restart-resumed turns re-admit in the orchestrator). */
+  freeTier?: boolean;
+  freeTierSlotId?: string;
+  /** Whether route admission already charged the build budget. */
+  freeTierIsBuild?: boolean;
   /** Raw Firebase ID token for this turn, set server-side from the
    * chat request's Authorization: Bearer header — never accepted from
    * the chat body/query. The turn's uid is resolved from this token
@@ -10375,13 +10390,46 @@ export async function handleOrchestratedChat(
   let freeTierCandidate = false;
   let freeTierTurn = false; // admitted + synthetic keys injected (task path)
   let freeTierAdmitted = false;
+  let freeTierSlotId: string | null = null;
   let freeTierRefusalMessage: string | null = null;
+  let freeTierRefusalCode: string | null = null;
   let freeAdmissionPromise: Promise<boolean> | null = null;
+  // SINGLE ADMISSION OWNER (integration): the HTTP chat route
+  // (server.ts) admits the turn and holds the concurrency slot
+  // BEFORE startDetachedChatTurn, passing freeTierSlotId here.
+  // admitFreeTierOnce must therefore NOT admit again for such a
+  // turn (that would double-charge daily/burst counts and take a
+  // second slot) — it only (a) charges build escalation when the
+  // route admitted as chat but the turn is really a build, and
+  // (b) records token usage + releases the slot at turn end (the
+  // route's settle-release is idempotent). Deferred admission
+  // below remains only for non-HTTP entries with no route
+  // admission (restart-resumed turns); voice/live turns are gated
+  // at the WS upgrade and jobs are never free-tier eligible, so
+  // neither reaches this path as a free turn.
   const admitFreeTierOnce = (isBuild: boolean): Promise<boolean> => {
     if (!freeAdmissionPromise) {
       freeAdmissionPromise = (async () => {
         try {
-          const admission = await admitFreeTurn({
+          if (req.freeTierSlotId) {
+            freeTierAdmitted = true;
+            freeTierSlotId = req.freeTierSlotId;
+            if (isBuild && !req.freeTierIsBuild) {
+              const escalation = recordFreeBuildEscalation({
+                pairingId: req.pairingId ?? null,
+                ip: req.clientIp ?? null,
+                uid: turnGoogleSub ?? null,
+                isBuild: true,
+              });
+              if (!escalation.ok) {
+                freeTierRefusalCode = escalation.code ?? null;
+                freeTierRefusalMessage = escalation.messageBn || FREE_TIER_UNAVAILABLE_MESSAGE_BN;
+                return false;
+              }
+            }
+            return true;
+          }
+          const admission = admitFreeTurn({
             pairingId: req.pairingId ?? null,
             ip: req.clientIp ?? null,
             uid: turnGoogleSub ?? null,
@@ -10389,8 +10437,10 @@ export async function handleOrchestratedChat(
           });
           if (admission.ok) {
             freeTierAdmitted = true;
+            freeTierSlotId = admission.slotId ?? null;
             return true;
           }
+          freeTierRefusalCode = admission.code ?? null;
           freeTierRefusalMessage = admission.messageBn || FREE_TIER_UNAVAILABLE_MESSAGE_BN;
           return false;
         } catch {
@@ -10403,14 +10453,28 @@ export async function handleOrchestratedChat(
     }
     return freeAdmissionPromise;
   };
+  let freeUsageRecorded = false;
   const recordFreeUsageOnce = async (tokens: number): Promise<void> => {
-    if (!freeTierAdmitted) return;
-    await recordFreeTurnUsage({
-      pairingId: req.pairingId ?? null,
-      ip: req.clientIp ?? null,
-      uid: turnGoogleSub ?? null,
-      tokens: Math.max(0, Math.floor(tokens) || 0),
-    }).catch(() => {});
+    if (!freeTierAdmitted || freeUsageRecorded) return;
+    freeUsageRecorded = true;
+    try {
+      // slotId releases the concurrency slot (idempotent with the
+      // route's settle-release); tokens charge the global budget.
+      recordFreeTurnUsage({
+        pairingId: req.pairingId ?? null,
+        ip: req.clientIp ?? null,
+        uid: turnGoogleSub ?? null,
+        tokens: Math.max(0, Math.floor(tokens) || 0),
+        ...(freeTierSlotId ? { slotId: freeTierSlotId } : {}),
+      });
+    } catch { /* accounting must never fail the turn */ }
+  };
+  // Slot release for settle paths that never reach a usage record
+  // (unhandled error, empty casual reply). Idempotent.
+  const releaseFreeSlotOnce = (): void => {
+    if (freeTierSlotId) {
+      try { releaseFreeSlot(freeTierSlotId); } catch { /* idempotent */ }
+    }
   };
   if (isFreeAiConfigured() && freeTierEnabled()) {
     const clientKeys = reqUserKeys || reqKeys || [];
@@ -11447,7 +11511,9 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
       // take the exact old chatOnce path below.
       if (freeTierCandidate && !(await admitFreeTierOnce(false))) {
         const refusal = freeTierRefusalMessage || FREE_TIER_UNAVAILABLE_MESSAGE_BN;
-        sendEvent({ type: 'text', text: refusal });
+        // Cap refusal shape {code, messageBn} — same contract as
+        // the route's HTTP 429 (S3 -> orchestrator -> UI, S4).
+        sendEvent({ type: 'text', text: refusal, ...(freeTierRefusalCode ? { code: freeTierRefusalCode, messageBn: refusal } : {}) });
         finalAssistantText = refusal;
         sendEvent({ type: 'done', fullText: refusal, direct: true, apiCalls: 0 });
         await saveChatTurn(effectiveSessionId, initialLastMessage, refusal).catch(() => {});
@@ -11483,10 +11549,14 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
       // FIX (2026-11-27): an empty direct answer used to be sent as `done`
       // with an empty fullText — the user saw an empty reply with no error.
       // Treat it as a failure: send the plain-words error and end.
+      if (freeTierCandidate) {
+        try { noteFreeTierUpstreamSuccess(); } catch { /* breaker bookkeeping only */ }
+      }
       if (!text.trim()) {
         const emptyDirectMsg = freeTierCandidate
           ? FREE_TIER_UNAVAILABLE_MESSAGE_BN
           : '⚠️ কোনো মডেল সাড়া দেয়নি (খালি উত্তর)। Keys ট্যাবে Gemini / Groq / OpenRouter কী-র স্থিতি চেক করুন, অথবা env vars সেট করুন (GEMINI_API_KEYS / GROQ_API_KEYS / OPENROUTER_API_KEYS)।';
+        await recordFreeUsageOnce(usage?.total_tokens ?? 0);
         sendEvent({ type: 'error', error: emptyDirectMsg });
         await finishTurn({ status: 'error', finalError: emptyDirectMsg });
         return;
@@ -11514,6 +11584,16 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
       // would see a misleading rotation error instead of the real cause).
       const msg = errMsgText(err);
       if (errCodeVal(err) === FREEAI_UNAVAILABLE_CODE) {
+        // Upstream breaker (R04 §7): 429 opens it, 401/403
+        // self-disables the tier until the token rotates. Status
+        // only — never the error body. No owner-key fallback, ever.
+        try {
+          const status = errStatusNum(err);
+          const retryAfterSeconds = isRecord(err) && typeof err.retryAfterSeconds === 'number'
+            ? err.retryAfterSeconds
+            : undefined;
+          noteFreeTierUpstreamFailure({ status, retryAfterSeconds });
+        } catch { /* breaker bookkeeping only */ }
         // FreeAI down / token rejected: graceful Bengali message only.
         // NEVER fall back to owner/env keys (pool is empty anyway).
         sendEvent({ type: 'text', text: FREE_TIER_UNAVAILABLE_MESSAGE_BN });
@@ -11844,6 +11924,8 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
     sendEvent({
       type: "error",
       error: noKeyMsg,
+      // Cap refusal shape {code, messageBn} (S3 -> UI contract).
+      ...(freeTierRefusalCode ? { code: freeTierRefusalCode, messageBn: noKeyMsg } : {}),
       isAuthError: true,
       isExhausted: hasIncompleteCheckpoint,
       doneFiles,
@@ -12505,7 +12587,11 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
               // announce as full success — surface the failed pages.
               const partialNote = deployed.partialFailure ? ` ⚠️ Partial deploy: ${deployed.partialFailure}` : '';
               // Free tier: no verify (worker wake, R04 §6) — deploy
-              // the preview, report the skip honestly below.
+              // the preview, report the skip honestly below. Verify
+              // stays skipped even when freeTierWorkerBudgetAvailable()
+              // (caps) would allow a wake: no free turn may wake the
+              // worker in this slice (also: no worker ping, no MCP,
+              // no parallel coders, compile tool withheld).
               const verification = freeTierTurn
                 ? { ok: true, brief: 'Free tier: verification skipped.' }
                 : await verifyBuiltSite(previewUrl, sendEvent, { sessionId, jobId: req.jobId, origin: req.origin, usageLedger, pairingId: req.pairingId ?? null });
@@ -12627,7 +12713,11 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
               // announce as full success — surface the failed pages.
               const partialNote = deployed.partialFailure ? ` ⚠️ Partial deploy: ${deployed.partialFailure}` : '';
               // Free tier: no verify (worker wake, R04 §6) — deploy
-              // the preview, report the skip honestly below.
+              // the preview, report the skip honestly below. Verify
+              // stays skipped even when freeTierWorkerBudgetAvailable()
+              // (caps) would allow a wake: no free turn may wake the
+              // worker in this slice (also: no worker ping, no MCP,
+              // no parallel coders, compile tool withheld).
               const verification = freeTierTurn
                 ? { ok: true, brief: 'Free tier: verification skipped.' }
                 : await verifyBuiltSite(previewUrl, sendEvent, { sessionId, jobId: req.jobId, origin: req.origin, usageLedger, pairingId: req.pairingId ?? null });
@@ -12707,6 +12797,20 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
         if (limitKind === 'rpd') sawDailyFreeLimit = true;
         const retryAfterMatch = /retry[- ]after\s*[:=]?\s*(\d+)|retry in\s+(\d+)\s*s/i.exec(errMsg);
         const retryAfterSec = retryAfterMatch ? Number(retryAfterMatch[1] || retryAfterMatch[2]) : parseRetryAfter(null);
+        if (isFreeAiKeyId(key.id)) {
+          // Upstream breaker (R04 §7) on the shared server token:
+          // strict status only (a "401" substring in a message must
+          // never self-disable the tier); 429 inferred only from
+          // the existing quota classification. The attempt loop
+          // rotates to the next FreeAI model — never to owner keys
+          // (the pool holds only synthetic FreeAI entries).
+          try {
+            noteFreeTierUpstreamFailure({
+              status: errStatus ?? (is429 ? 429 : undefined),
+              retryAfterSeconds: retryAfterSec ?? undefined,
+            });
+          } catch { /* breaker bookkeeping only */ }
+        }
         if (limitKind === 'rpm' || limitKind === 'tpm') {
           sawRpmLimit = true;
           lastRetryAfterSec = Math.max(1, Math.min(60, retryAfterSec ?? 60));
@@ -12876,6 +12980,9 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
   }
 
   await settleAttemptReservation();
+  if (freeTierTurn && succeeded) {
+    try { noteFreeTierUpstreamSuccess(); } catch { /* breaker bookkeeping only */ }
+  }
 
   const wasCancelledBeforeFallback = isTurnCancelledFor({ sessionId, jobId: req.jobId, turnId });
   // Seamless Fallback: If custom keys hit errors or rate limits, auto-fallback across resilient Gemini Studio models
@@ -13250,6 +13357,9 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
     isExhausted: finalStatus === 'exhausted',
   });
   } catch (unhandledErr: unknown) {
+    // Free-tier slot must not leak on an unhandled settle path
+    // (route settle-release is the backstop; both idempotent).
+    releaseFreeSlotOnce();
     const errText = scrubKeyMaterial(errMsgText(unhandledErr, 'Unexpected orchestrator error')).slice(0, 500);
     if (!finalized) {
       sendEvent({ type: 'error', error: errText });

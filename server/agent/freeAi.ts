@@ -339,6 +339,7 @@ export async function freeAiChatOnce(opts: {
   ];
 
   let lastStatus: number | null = null;
+  let lastRetryAfterSeconds: number | undefined;
   // Overall deadline across the chain walk: a casual answer must not
   // stack per-model timeouts into minutes (R04 awake-time budget).
   const deadlineMs = Date.now() + Math.max(timeoutMs, 90_000);
@@ -369,6 +370,10 @@ export async function freeAiChatOnce(opts: {
       }
       if (!res.ok) {
         lastStatus = res.status;
+        const retryAfter = Number(res.headers.get('retry-after'));
+        if (Number.isFinite(retryAfter) && retryAfter > 0) {
+          lastRetryAfterSeconds = Math.ceil(retryAfter);
+        }
         // Drain without reading into any log/error (body may echo
         // request material). 401/403 = token problem: every model
         // will fail the same way, so stop walking the chain.
@@ -404,8 +409,9 @@ export async function freeAiChatOnce(opts: {
       return { text, model, ...(usage ? { usage } : {}) };
     }
   }
-  const err = new Error(FREE_TIER_UNAVAILABLE_MESSAGE_BN) as Error & { code: string; status?: number };
+  const err = new Error(FREE_TIER_UNAVAILABLE_MESSAGE_BN) as Error & { code: string; status?: number; retryAfterSeconds?: number };
   err.code = FREEAI_UNAVAILABLE_CODE;
   if (lastStatus !== null) err.status = lastStatus;
+  if (lastRetryAfterSeconds !== undefined) err.retryAfterSeconds = lastRetryAfterSeconds;
   throw err;
 }

@@ -1,0 +1,235 @@
+// FreeAI keyless free tier — INTEGRATION wiring (S1+S3+S4 merge).
+// Pins the cross-slice contracts the slice tests cannot see:
+// single admission owner (route admits, orchestrator must not
+// re-admit), clientIp/freeTier* server-side only, public status
+// shape, {code,messageBn} refusal contract S3->orchestrator->UI,
+// jobs/voice/live gates, upstream breaker wiring, worker-budget
+// verify skip, render.yaml API-only secrets, and the no-fallback
+// invariant (a FreeAI failure never reaches owner/env keys).
+//
+// Run: npx tsx server/agent/__tests__/test-freeai-integration.ts
+import assert from 'node:assert';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  admitFreeTurn,
+  freeTierUsageSnapshot,
+  freeTierVisitorStatus,
+  noteFreeTierUpstreamFailure,
+  recordFreeBuildEscalation,
+  recordFreeTurnUsage,
+  releaseFreeSlot,
+  resetFreeTierCapsForTests,
+  FREE_TIER_MESSAGES,
+} from '../freeTierCaps.ts';
+import { evaluateFreeTierEligibility, freeAiChatOnce, FREEAI_UNAVAILABLE_CODE } from '../freeAi.ts';
+import { FREE_TIER_CODES, parseFreeTierStatus, parseFreeTierErrorFields } from '../../../src/lib/freeTier.ts';
+
+const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
+const read = (rel: string): string => fs.readFileSync(path.join(REPO, rel), 'utf-8');
+const serverTs = read('server.ts');
+const orchestratorTs = read('server/agent/apiOrchestrator.ts');
+const voiceLiveTs = read('server/agent/voiceLive.ts');
+const renderYaml = read('render.yaml');
+
+let passed = 0;
+async function check(name: string, fn: () => void | Promise<void>): Promise<void> {
+  await fn();
+  passed += 1;
+  console.log(`ok - ${name}`);
+}
+
+const T0 = Date.UTC(2026, 11, 13, 6, 0, 0); // Dhaka noon
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'freeai-integration-'));
+let fileSeq = 0;
+function setup(overrides: Record<string, string> = {}): void {
+  for (const key of Object.keys(process.env)) {
+    if (key.startsWith('FREE_TIER_') || key === 'FREEAI_API_TOKEN') Reflect.deleteProperty(process.env, key);
+  }
+  fileSeq += 1;
+  process.env.FREEAI_API_TOKEN = 'test-token-not-a-secret';
+  process.env.FREE_TIER_USAGE_FILE = path.join(tmpDir, `usage-${String(fileSeq)}.json`);
+  process.env.FREE_TIER_IDENTITY_SALT = 'test-salt';
+  process.env.FREE_TIER_AWAKE_TAIL_MS = '0';
+  for (const [k, v] of Object.entries(overrides)) process.env[k] = v;
+  resetFreeTierCapsForTests();
+}
+const PAIR = 'a'.repeat(32);
+
+// --- public status (S4 contract) -------------------------------------------
+await check('status: token unset => unavailable; enabled => limit/remaining/reset', () => {
+  setup();
+  delete process.env.FREEAI_API_TOKEN;
+  resetFreeTierCapsForTests();
+  const off = freeTierVisitorStatus({ pairingId: PAIR, ip: '1.2.3.4', uid: null }, { nowMs: T0 });
+  assert.equal(off.available, false);
+  setup();
+  const on = freeTierVisitorStatus({ pairingId: PAIR, ip: '1.2.3.4', uid: null }, { nowMs: T0 });
+  assert.equal(on.available, true);
+  assert.equal(on.dailyLimit, 20);
+  assert.equal(on.remainingToday, 20);
+  assert.ok(!Number.isNaN(Date.parse(on.resetsAt)));
+  // The exact payload server.ts sends parses in the S4 UI helper.
+  const parsed = parseFreeTierStatus({
+    freeTierAvailable: on.available,
+    dailyLimit: on.dailyLimit,
+    remainingToday: on.remainingToday,
+    resetsAt: on.resetsAt,
+  });
+  assert.deepEqual(parsed, { available: true, dailyLimit: 20, remainingToday: 20, resetsAt: on.resetsAt });
+});
+
+await check('status: remaining decrements per admission; breaker closes the tier', () => {
+  setup();
+  const admission = admitFreeTurn({ pairingId: PAIR, ip: '1.2.3.4', uid: null, isBuild: false }, { nowMs: T0 });
+  assert.equal(admission.ok, true);
+  const after = freeTierVisitorStatus({ pairingId: PAIR, ip: '1.2.3.4', uid: null }, { nowMs: T0 });
+  assert.equal(after.remainingToday, 19);
+  releaseFreeSlot(admission.slotId);
+  noteFreeTierUpstreamFailure({ status: 429, retryAfterSeconds: 600 }, { nowMs: T0 });
+  const closed = freeTierVisitorStatus({ pairingId: PAIR, ip: '1.2.3.4', uid: null }, { nowMs: T0 });
+  assert.equal(closed.available, false);
+});
+
+// --- single admission owner -------------------------------------------------
+await check('route admission + usage record charges exactly once, slot release idempotent', () => {
+  setup();
+  // Route admits (chat), orchestrator records tokens with the slot
+  // and the route settle-release runs too: one turn, one charge.
+  const admission = admitFreeTurn({ pairingId: PAIR, ip: '1.2.3.4', uid: null, isBuild: false }, { nowMs: T0 });
+  assert.equal(admission.ok, true);
+  recordFreeTurnUsage({ pairingId: PAIR, ip: '1.2.3.4', uid: null, tokens: 1234, slotId: admission.slotId }, { nowMs: T0 });
+  assert.equal(releaseFreeSlot(admission.slotId), false); // already released
+  const snap = freeTierUsageSnapshot({ nowMs: T0 });
+  assert.equal(snap.turns, 1);
+  assert.equal(snap.builds, 0);
+  assert.equal(snap.tokens, 1234);
+  assert.equal(snap.activeFreeTurns, 0);
+});
+
+await check('build escalation charges build budget only, refusal carries {code,messageBn}', () => {
+  setup({ FREE_TIER_PAIRING_BUILDS_DAY: '1' });
+  const admission = admitFreeTurn({ pairingId: PAIR, ip: '1.2.3.4', uid: null, isBuild: false }, { nowMs: T0 });
+  assert.equal(admission.ok, true);
+  const esc = recordFreeBuildEscalation({ pairingId: PAIR, ip: '1.2.3.4', uid: null, isBuild: true }, { nowMs: T0 });
+  assert.equal(esc.ok, true);
+  const esc2 = recordFreeBuildEscalation({ pairingId: PAIR, ip: '1.2.3.4', uid: null, isBuild: true }, { nowMs: T0 });
+  assert.equal(esc2.ok, false);
+  assert.equal(esc2.code, 'FREE_TIER_BUILD_CAP');
+  assert.ok(esc2.messageBn && esc2.messageBn.length > 0);
+  const snap = freeTierUsageSnapshot({ nowMs: T0 });
+  assert.equal(snap.turns, 1);
+  assert.equal(snap.builds, 1);
+  releaseFreeSlot(admission.slotId);
+});
+
+await check('orchestrator does not re-admit a route-admitted turn (source pin)', () => {
+  const slotBranch = orchestratorTs.indexOf('if (req.freeTierSlotId)');
+  const admitCall = orchestratorTs.indexOf('const admission = admitFreeTurn({');
+  assert.ok(slotBranch > 0 && admitCall > slotBranch, 'slot branch must precede deferred admission');
+  assert.ok(orchestratorTs.includes('recordFreeBuildEscalation({'));
+  assert.ok(orchestratorTs.includes('slotId: freeTierSlotId'));
+  assert.ok(serverTs.includes('freeTierSlotId: freeSlotId, freeTierIsBuild: freeAdmissionIsBuild'));
+});
+
+// --- server-side-only identity fields ---------------------------------------
+await check('clientIp/freeTier* are server-set only, never parsed from the body', () => {
+  assert.ok(serverTs.includes('clientIp: req.ip ?? null'));
+  const parser = serverTs.slice(
+    serverTs.indexOf('export function parseOrchestratedChatRequest'),
+    serverTs.indexOf('function toAsyncHandler'),
+  );
+  for (const field of ['clientIp', 'freeTier', 'pairingId']) {
+    assert.ok(!parser.includes(`body.${field}`), `parser must not read body.${field}`);
+  }
+});
+
+// --- refusal contract S3 -> orchestrator -> UI ------------------------------
+await check('every server refusal code is known to the UI with a Bengali message', () => {
+  for (const code of Object.keys(FREE_TIER_MESSAGES)) {
+    assert.ok((FREE_TIER_CODES as readonly string[]).includes(code), code);
+    const fields = parseFreeTierErrorFields({ code, messageBn: FREE_TIER_MESSAGES[code as keyof typeof FREE_TIER_MESSAGES].bn });
+    assert.ok(fields && fields.messageBn, code);
+  }
+  assert.ok(serverTs.includes("code: admission.code"));
+  assert.ok(orchestratorTs.includes('code: freeTierRefusalCode, messageBn:'));
+});
+
+// --- jobs / voice / live gates ----------------------------------------------
+await check('jobs, voice transcribe/speak and live-call are gated for free-tier callers', () => {
+  assert.ok(serverTs.includes('async function freeTierOnlyCaller'));
+  assert.ok(serverTs.includes('if (!freeTierEnabled()) return false;'));
+  const jobsGate = serverTs.indexOf('FREE_TIER_JOBS_MESSAGE_BN');
+  const createJobCall = serverTs.indexOf('job = await createJob(');
+  assert.ok(jobsGate > 0 && jobsGate < createJobCall);
+  assert.ok(serverTs.includes('FREE_TIER_VOICE_MESSAGE_BN'));
+  assert.ok(serverTs.includes('freeTierVoiceGate: (upgradeReq) => freeTierOnlyCaller(upgradeReq)'));
+  assert.ok(voiceLiveTs.includes('deps.freeTierVoiceGate'));
+  // Eligibility itself also refuses jobs (defence in depth).
+  const jobEligibility = evaluateFreeTierEligibility({
+    configured: true, pairingId: PAIR, ownerKey: PAIR, isOwner: false,
+    isAdmin: false, hasConfiguredKeys: false, poolReadFailed: false, isJob: true,
+  });
+  assert.equal(jobEligibility.eligible, false);
+});
+
+// --- upstream breaker wiring + no owner-pool fallback -----------------------
+await check('upstream failure/success are noted on casual and task paths', () => {
+  assert.ok(orchestratorTs.includes('noteFreeTierUpstreamFailure({'));
+  assert.ok(orchestratorTs.includes('noteFreeTierUpstreamSuccess()'));
+  assert.ok(orchestratorTs.includes('isFreeAiKeyId(key.id)'));
+});
+
+await check('no owner-pool fallback: studio fallback and escalation stay off free turns', () => {
+  assert.ok(orchestratorTs.includes('if (!succeeded && !freeTierTurn && !wasCancelledBeforeFallback'));
+  // Eligibility: owner/admin/has-keys/legacy all denied.
+  const base = {
+    configured: true, pairingId: PAIR, ownerKey: PAIR, isOwner: false,
+    isAdmin: false, hasConfiguredKeys: false, poolReadFailed: false, isJob: false,
+  };
+  assert.equal(evaluateFreeTierEligibility(base).eligible, true);
+  assert.equal(evaluateFreeTierEligibility({ ...base, isOwner: true }).eligible, false);
+  assert.equal(evaluateFreeTierEligibility({ ...base, isAdmin: true }).eligible, false);
+  assert.equal(evaluateFreeTierEligibility({ ...base, hasConfiguredKeys: true }).eligible, false);
+  assert.equal(evaluateFreeTierEligibility({ ...base, pairingId: null, ownerKey: 'legacy' }).eligible, false);
+  assert.equal(evaluateFreeTierEligibility({ ...base, configured: false }).eligible, false);
+});
+
+await check('FreeAI failure throws the unavailable code and only ever calls FreeAI', async () => {
+  const urls: string[] = [];
+  const fetchFn = (async (url: string) => {
+    urls.push(String(url));
+    return new Response('nope', { status: 503 });
+  }) as typeof fetch;
+  await assert.rejects(
+    freeAiChatOnce({ user: 'hi', env: { FREEAI_API_TOKEN: 'test-token-not-a-secret' }, fetchFn }),
+    (err: unknown) => (err as { code?: string }).code === FREEAI_UNAVAILABLE_CODE,
+  );
+  assert.ok(urls.length > 0);
+  assert.ok(urls.every((u) => u.startsWith('https://www.freeai.com/api/v1/')), urls.join(','));
+});
+
+// --- worker budget / verify --------------------------------------------------
+await check('free turns never wake the worker (verify skipped, no ping/MCP/parallel)', () => {
+  assert.ok(orchestratorTs.includes('freeTierWorkerBudgetAvailable()'));
+  assert.ok(orchestratorTs.includes('!isConversationalPrompt && !freeTierCandidate && Date.now() - lastWorkerPingAtMs'));
+  assert.ok(orchestratorTs.includes('multiAgent: freeTierCandidate ? false : multiAgent'));
+});
+
+// --- render.yaml --------------------------------------------------------------
+await check('render.yaml: FreeAI env on the API service only, worker spec intact', () => {
+  const workerAt = renderYaml.indexOf('name: website-builder-worker');
+  assert.ok(workerAt > 0);
+  const apiBlock = renderYaml.slice(0, workerAt);
+  const workerBlock = renderYaml.slice(workerAt);
+  for (const key of ['FREEAI_API_TOKEN', 'FREE_TIER_IDENTITY_SALT']) {
+    assert.ok(apiBlock.includes(`- key: ${key}\n        sync: false`), key);
+    assert.ok(!workerBlock.includes(key), `${key} must not reach the worker`);
+  }
+  assert.ok(workerBlock.includes('startCommand: node dist-server/worker.js'));
+  assert.ok(workerBlock.includes('healthCheckPath: /internal/health'));
+});
+
+console.log(`\nfreeai-integration: ${String(passed)} checks passed`);

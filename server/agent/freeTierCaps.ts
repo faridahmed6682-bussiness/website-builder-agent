@@ -976,6 +976,59 @@ export function freeTierUsageSnapshot(opts?: { nowMs?: number }): {
   };
 }
 
+/** Public, secret-free per-visitor status for GET
+ * /api/free-tier/status (integration): availability verdict plus
+ * this identity's remaining free messages today. `available` is
+ * false when the tier is disabled (token unset / kill switch),
+ * the upstream breaker is open, the token was revoked, the usage
+ * file is corrupt, or a global daily budget (turns/tokens/awake)
+ * is spent — the UI must never promise a closed tier. Identity
+ * buckets are read by hash only; nothing raw is returned. A
+ * caller with no pairing yet still gets the global verdict and
+ * the pairing daily limit (remaining counts the IP/uid buckets
+ * that already exist, else the full limit). */
+export function freeTierVisitorStatus(
+  identity: FreeTurnIdentity,
+  opts?: { nowMs?: number },
+): {
+  available: boolean;
+  dailyLimit: number;
+  remainingToday: number;
+  resetsAt: string;
+} {
+  const nowMs = opts?.nowMs ?? Date.now();
+  const cfg = freeTierCapsConfig();
+  const resetsAt = new Date(nowMs + secondsUntilDhakaMidnight(nowMs) * 1000).toISOString();
+  const dailyLimit = identity.uid ? cfg.uidTurnsPerDay : cfg.pairingTurnsPerDay;
+  if (!freeTierEnabled()) {
+    return { available: false, dailyLimit, remainingToday: 0, resetsAt };
+  }
+  const s = loadState(nowMs);
+  const day = s.days[dhakaDayKey(nowMs)] ?? emptyDay();
+  const closed =
+    stateFileError ||
+    (mirrorConfigured && !mirrorHydrated) ||
+    s.breakerUntilMs > nowMs ||
+    (s.upstreamDisabledFingerprint !== undefined &&
+      s.upstreamDisabledFingerprint === tokenFingerprint()) ||
+    day.turns >= cfg.dailyTurns ||
+    day.tokens >= cfg.dailyTokens ||
+    day.awakeApiMs >= cfg.awakeApiMsPerDay;
+  const hashed = hashTurnIdentity(identity);
+  const buckets: Array<{ key: string | null; cap: number }> = [
+    { key: hashed.pairing, cap: cfg.pairingTurnsPerDay },
+    { key: hashed.ip, cap: cfg.ipTurnsPerDay },
+    { key: hashed.uid, cap: cfg.uidTurnsPerDay },
+  ];
+  let remainingToday = dailyLimit;
+  for (const bucket of buckets) {
+    if (!bucket.key) continue;
+    const used = day.identities[bucket.key]?.turns ?? 0;
+    remainingToday = Math.min(remainingToday, Math.max(0, bucket.cap - used));
+  }
+  return { available: !closed, dailyLimit, remainingToday, resetsAt };
+}
+
 /** Test-only: drop all in-memory state so the next call reloads
  * from the usage file (restart simulation). Production never
  * calls this. */

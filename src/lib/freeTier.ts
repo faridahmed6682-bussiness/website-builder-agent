@@ -36,6 +36,10 @@ export const FREE_TIER_CODES = [
   'FREE_TIER_BUSY',
   'FREE_TIER_CLOSED_TODAY',
   'FREE_TIER_UPSTREAM_DOWN',
+  // Integration: server also sends these (visitor mint / jobs /
+  // voice gates); same {code, messageBn} contract.
+  'FREE_TIER_PAIRING_REQUIRED',
+  'FREE_TIER_DISABLED',
 ] as const;
 
 export type FreeTierCode = (typeof FREE_TIER_CODES)[number];
@@ -172,6 +176,10 @@ const FREE_TIER_CAP_MESSAGES: Record<FreeTierCode, string> = {
   FREE_TIER_CLOSED_TODAY:
     'আজকের ফ্রি সার্ভিসের বাজেট শেষ হয়ে গেছে, আগামীকাল আবার খুলবে। Keys ট্যাবে নিজের ফ্রি key যোগ করলে এখনই ব্যবহার করতে পারবেন।',
   FREE_TIER_UPSTREAM_DOWN:
+    'ফ্রি সার্ভিস এখন সাময়িকভাবে বন্ধ আছে। কিছুক্ষণ পর চেষ্টা করুন, অথবা Keys ট্যাবে নিজের key যোগ করে এখনই চালিয়ে যান।',
+  FREE_TIER_PAIRING_REQUIRED:
+    'ফ্রি সার্ভিস শুরু করতে পেজটি একবার রিফ্রেশ করে আবার চেষ্টা করুন। নিজের ফ্রি key যোগ করলেও এখনই ব্যবহার করতে পারবেন।',
+  FREE_TIER_DISABLED:
     'ফ্রি সার্ভিস এখন সাময়িকভাবে বন্ধ আছে। কিছুক্ষণ পর চেষ্টা করুন, অথবা Keys ট্যাবে নিজের key যোগ করে এখনই চালিয়ে যান।',
 };
 

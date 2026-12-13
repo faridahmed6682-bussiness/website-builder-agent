@@ -206,6 +206,16 @@ services:
         sync: false
       - key: WORKER_SHARED_SECRET
         sync: false
+      # FreeAI keyless free tier: server-held token + identity
+      # salt, API service ONLY — never on the worker (generated
+      # code executes there; the token must not be reachable from
+      # it). Unset token = free tier inert, old behaviour. The
+      # salt keeps hashed cap identities stable across token
+      # rotation; set once, dashboard-only, never committed.
+      - key: FREEAI_API_TOKEN
+        sync: false
+      - key: FREE_TIER_IDENTITY_SALT
+        sync: false
   # Two-service split (RAM Wave2): second free web service from the
   # SAME repo/build, running the slim worker bundle (P07)
   # (verify + MCP children move here, out of the API service's

@@ -73,7 +73,7 @@ import { mountRouter, routerStatus, routerUsageSummary } from './server/router/i
 import { agentUsageSummary, lastTurnUsage, byAgentPromptCompletion, flushPersistedUsage } from './server/agent/usage.ts';
 import { addRouterKey, removeRouterKey, routerKeyStatus, routerKeyCounts, isRouterKeyVisibleTo, hasAnyConfiguredRouterKey, type RouterProvider } from './server/router/keys.ts';
 import { classifyTask } from './server/agent/llmClient.ts';
-import { freeTierEnabled, shouldApplyFreeTierCaps, admitFreeTurn, releaseFreeSlot, ensureFreeTierCapsReady, noteFreeTierOwnerTurnStart, noteFreeTierOwnerTurnEnd, FREE_TIER_MESSAGES } from './server/agent/freeTierCaps.ts';
+import { freeTierEnabled, shouldApplyFreeTierCaps, admitFreeTurn, releaseFreeSlot, ensureFreeTierCapsReady, noteFreeTierOwnerTurnStart, noteFreeTierOwnerTurnEnd, freeTierVisitorStatus, FREE_TIER_MESSAGES } from './server/agent/freeTierCaps.ts';
 import { recordKeySuccess, recordKeyFailure, normalizeKeyGroup, isKeyUsable, reserveDailyUse, refundDailyUse, setProjectId, setKeyGroup } from './server/agent/keyState.ts';
 export { normalizeKeyGroup } from './server/agent/keyState.ts';
 import {
@@ -1326,6 +1326,85 @@ export async function startServer() {
     }
     res.json({ success: true, pairingId: minted.pairingId, isOwner: isOwnerPairing(minted.pairingId) });
   }));
+  // FreeAI keyless free tier (integration): is this caller a
+  // would-be free-tier user (tier enabled + keyless + non-owner +
+  // non-admin, all decided server-side)? Used to gate surfaces
+  // the free tier must not use — background jobs, voice
+  // transcribe/speak, live-call — so caps cannot be bypassed
+  // through a side door (R04 §5). Owner/admin/own-key callers and
+  // the token-unset deployment are never gated (old behaviour).
+  // Eligibility-unknown (identity/pool read failure) is NOT
+  // gated: the normal path surfaces that failure honestly.
+  async function freeTierOnlyCaller(req: { headers: { cookie?: string | string[]; authorization?: string | string[] } }): Promise<boolean> {
+    if (!freeTierEnabled()) return false;
+    if (isOwnerRequest(req)) return false;
+    const pairingId = resolvePairingId(req);
+    let uid: string | null = null;
+    let isAdmin = false;
+    const authHeader = req.headers.authorization;
+    if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+      try {
+        const profile = await verifyFirebaseIdToken(authHeader.slice('Bearer '.length).trim());
+        uid = profile.uid;
+        isAdmin = roleForEmail(profile.email, profile.email_verified) === 'admin';
+      } catch { /* stale token — pairing-slot identity below */ }
+    }
+    if (!uid && pairingId) {
+      try {
+        const identity = await getGoogleIdentity(pairingId);
+        if (identity) {
+          uid = identity.uid;
+          isAdmin = identity.role === 'admin';
+        }
+      } catch {
+        return false;
+      }
+    }
+    if (isAdmin) return false;
+    try {
+      const hasOwnKeys = await hasAnyConfiguredRouterKey({
+        ownerKey: ownerKeyForPairing(pairingId),
+        googleSub: uid,
+      });
+      return shouldApplyFreeTierCaps({ enabled: true, isOwner: false, isAdmin, hasOwnKeys });
+    } catch {
+      return false;
+    }
+  }
+  const FREE_TIER_JOBS_MESSAGE_BN = 'ফ্রি সার্ভিসে ব্যাকগ্রাউন্ড জব চলবে না — চ্যাটে সরাসরি কাজ করুন, অথবা Keys ট্যাবে নিজের ফ্রি API key যোগ করুন।';
+  const FREE_TIER_VOICE_MESSAGE_BN = 'ফ্রি সার্ভিসে ভয়েস চলবে না — লিখে মেসেজ পাঠান, অথবা Keys ট্যাবে নিজের ফ্রি API key যোগ করুন।';
+  // Public, secret-free free-tier status for the UI banner (S4
+  // contract): availability verdict + this visitor's remaining
+  // free messages today. No token, no identity, no global counts.
+  // freeTierAvailable is false when the token is unset, the kill
+  // switch is off, the upstream breaker is open, or today's
+  // global budget is spent — the banner never promises a closed
+  // tier. Never mints a pairing (a status poll must not create
+  // identities); a cookie-less caller gets the global verdict.
+  app.get('/api/free-tier/status', toAsyncHandler(async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const pairingId = resolvePairingId(req);
+    let uid: string | null = null;
+    const authHeader = req.headers.authorization;
+    if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+      try {
+        uid = (await verifyFirebaseIdToken(authHeader.slice('Bearer '.length).trim())).uid;
+      } catch { /* stale token — pairing-slot identity below */ }
+    }
+    if (!uid && pairingId) {
+      try {
+        uid = (await getGoogleIdentity(pairingId))?.uid ?? null;
+      } catch { /* status stays pairing/IP-scoped */ }
+    }
+    if (freeTierEnabled()) await ensureFreeTierCapsReady();
+    const status = freeTierVisitorStatus({ pairingId, ip: req.ip ?? null, uid });
+    res.json({
+      freeTierAvailable: status.available,
+      dailyLimit: status.dailyLimit,
+      remainingToday: status.remainingToday,
+      resetsAt: status.resetsAt,
+    });
+  }));
   app.post('/api/auth/unpair', toAsyncHandler(async (req, res) => {
     // S18-M4 (R1): unpair deletes the pairing's registry record — the id
     // no longer selects its slots if the cookie is ever replayed. (Its
@@ -1771,6 +1850,7 @@ export async function startServer() {
       // burn free quota. When the tier is disabled this whole
       // block is skipped and the route behaves exactly as before.
       let freeSlotId: string | null = null;
+      let freeAdmissionIsBuild = false;
       let ownerTurnTracked = false;
       let sessionChecked = false;
       const checkSessionAccess = (): boolean => {
@@ -1846,6 +1926,7 @@ export async function startServer() {
           if (!checkSessionAccess()) return;
           const isBuild = (parsed.mode || '').toLowerCase() === 'coding'
             || classifyTask(lastUserPromptText(parsed.messages)) === 'coding';
+          freeAdmissionIsBuild = isBuild;
           await ensureFreeTierCapsReady();
           const admission = admitFreeTurn({ pairingId, ip: req.ip, uid, isBuild });
           if (!admission.ok) {
@@ -1921,12 +2002,20 @@ export async function startServer() {
         detached = startDetachedChatTurn({
           ...parsed,
           pairingId,
+          // Integration: client IP for free-tier caps, server-side
+          // only (req.ip behind trust-proxy; never from the body —
+          // parseOrchestratedChatRequest drops any clientIp field).
+          clientIp: req.ip ?? null,
           ...(bearerToken ? { idToken: bearerToken } : {}),
           // S1 seam: explicit free-tier opt-in for this turn only,
-          // derived server-side above (never from the body). The
-          // slot id lets the seam record usage + release; release
-          // below is idempotent either way.
-          ...(freeSlotId ? { freeTier: true, freeTierSlotId: freeSlotId } : {}),
+          // derived server-side above (never from the body). This
+          // route is the SINGLE admission owner: the slot id tells
+          // the orchestrator the turn is already admitted (no
+          // second charge/slot); it records usage + releases, and
+          // the settle-release below is idempotent either way.
+          // freeTierIsBuild lets it charge build escalation only
+          // when admission was chat-classified.
+          ...(freeSlotId ? { freeTier: true, freeTierSlotId: freeSlotId, freeTierIsBuild: freeAdmissionIsBuild } : {}),
         });
       } catch (startErr: unknown) {
         if (freeSlotId) releaseFreeSlot(freeSlotId);
@@ -6180,6 +6269,12 @@ service cloud.firestore {
     // which a second pairing could spray and first-claim.
     const sessionId = strVal(body.sessionId) || newSessionId();
     if (!prompt) return res.status(400).json({ error: 'prompt is required.' });
+    // Free tier: no background jobs (R04 §5) — a queued job would
+    // run outside admission/concurrency caps. Owner/own-key and
+    // token-unset deployments unchanged.
+    if (await freeTierOnlyCaller(req)) {
+      return res.status(403).json({ success: false, error: FREE_TIER_JOBS_MESSAGE_BN, code: 'FREE_TIER_DISABLED', messageBn: FREE_TIER_JOBS_MESSAGE_BN });
+    }
     const owner = ownerKeyForPairing(resolvePairingId(req));
     if (!ensureSessionAccess(sessionId, owner)) {
       return res.status(403).json({ error: 'This chat belongs to another browser.' });
@@ -6366,6 +6461,10 @@ service cloud.firestore {
   }
   app.post('/api/voice/transcribe', voiceThrottleGuard, express.raw({ type: 'audio/*', limit: '10mb' }), toAsyncHandler(async (req, res) => {
     try {
+      // Free tier: no voice model use (R04 §5).
+      if (await freeTierOnlyCaller(req)) {
+        return res.status(403).json({ success: false, error: FREE_TIER_VOICE_MESSAGE_BN, code: 'FREE_TIER_DISABLED', messageBn: FREE_TIER_VOICE_MESSAGE_BN });
+      }
       // R-MED-3: iterate the WHOLE Groq key list — env lists plus the
       // secrets-pool Groq keys — retrying Whisper on 429/5xx. The old code
       // used only the first env key, so one rate-limited key killed voice.
@@ -6497,6 +6596,17 @@ service cloud.firestore {
   // server/agent/voiceTts.ts); public since the server lock was removed
   // 2026-12-05, like /api/voice/transcribe.
   app.post('/api/voice/speak', voiceThrottleGuard, (req, res) => {
+    // Free tier: no voice model use (R04 §5). Checked before any
+    // conversation binding or key loading.
+    void freeTierOnlyCaller(req).then((gated) => {
+      if (gated) {
+        res.status(403).json({ success: false, error: FREE_TIER_VOICE_MESSAGE_BN, code: 'FREE_TIER_DISABLED', messageBn: FREE_TIER_VOICE_MESSAGE_BN });
+        return;
+      }
+      voiceSpeakAfterFreeTierGate(req, res);
+    }).catch(() => voiceSpeakAfterFreeTierGate(req, res));
+  });
+  function voiceSpeakAfterFreeTierGate(req: Request, res: Response): void {
     // S18-M3 (R1): a voice turn records into the named conversation —
     // a pairing may only record into its own conversations, never
     // another pairing's chat (and never the shared legacy 'default').
@@ -6508,7 +6618,7 @@ service cloud.firestore {
       }
     }
     void handleVoiceSpeak(req, res);
-  });
+  }
 
   // File Delete
   app.post('/api/tools/file-delete', toAsyncHandler(async (req, res) => {
@@ -8028,7 +8138,13 @@ service cloud.firestore {
   // typed-message path (voiceTaskBridge.ts) — a spoken "build me a
   // website" builds, a spoken "open the browser and do X" drives the
   // browser — and the result is spoken back into the call.
-  attachVoiceLive(httpServer, { executeTurn: createVoiceTurnExecutor() });
+  attachVoiceLive(httpServer, {
+    executeTurn: createVoiceTurnExecutor(),
+    // Free tier: no live-call model use (R04 §5) — a keyless
+    // free-tier caller is refused at the WS upgrade, before any
+    // Gemini Live key is touched or spoken turn can run.
+    freeTierVoiceGate: (upgradeReq) => freeTierOnlyCaller(upgradeReq),
+  });
 
   // Browser parity Phase 1b — live screencast WS proxy: WS
   // /api/browser/live/stream-ws on this same server. The server holds the

@@ -714,6 +714,14 @@ export interface VoiceLiveOptions {
    * the pre-2026-12-03 behaviour — tests that do not inject it keep
    * exactly the old behaviour. */
   executeTurn?: VoiceTurnExecutor;
+  /** FreeAI keyless free tier (integration, R04 §5): when set and
+   * it resolves true for the upgrade request, the live call is
+   * refused at upgrade — free-tier callers get no voice/live-call
+   * model use and spoken turns cannot bypass admission caps.
+   * Unset (tests, token-unset deployments) = old behaviour. A
+   * gate failure resolves open: the normal key path then fails
+   * honestly for a keyless caller, owner path unaffected. */
+  freeTierVoiceGate?: (req: http.IncomingMessage) => Promise<boolean>;
   /** Test seam: stale-delivery window (defaults to
    * VOICE_LIVE_DELIVERY_STALE_MS). */
   deliveryStaleMs?: number;
@@ -730,6 +738,7 @@ interface ResolvedDeps {
   connectLive: LiveConnectFn;
   recorder: LiveRecorder;
   executeTurn?: VoiceTurnExecutor;
+  freeTierVoiceGate?: (req: http.IncomingMessage) => Promise<boolean>;
   deliveryStaleMs: number;
 }
 
@@ -745,6 +754,7 @@ function resolveDeps(options: VoiceLiveOptions): ResolvedDeps {
     connectLive: options.connectLive ?? defaultLiveConnect,
     recorder: options.recorder ?? defaultLiveRecorder,
     ...(options.executeTurn ? { executeTurn: options.executeTurn } : {}),
+    ...(options.freeTierVoiceGate ? { freeTierVoiceGate: options.freeTierVoiceGate } : {}),
     deliveryStaleMs: options.deliveryStaleMs ?? VOICE_LIVE_DELIVERY_STALE_MS,
   };
 }
@@ -2090,6 +2100,20 @@ export function attachVoiceLive(
     // second pairing holds at most 2 calls and can never lock the
     // owner out. Bearer/?token= clients carry no pairing cookie, so
     // they count as the legacy owner.
+    // Free tier gate (R04 §5): refuse before any Live key lookup
+    // or session-cap accounting.
+    if (deps.freeTierVoiceGate) {
+      let gated = false;
+      try {
+        gated = await deps.freeTierVoiceGate(req);
+      } catch {
+        gated = false;
+      }
+      if (gated) {
+        rejectUpgrade(socket, 403, 'Forbidden', 'Free tier: voice/live calls need your own API key. Please type your message instead.');
+        return;
+      }
+    }
     const pairingId = resolvePairingId(req);
     const ownerKey = ownerKeyForPairing(pairingId);
     const ownSessions = [...liveSessions].filter((s) => s.getOwnerKey() === ownerKey).length;
