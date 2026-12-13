@@ -35,6 +35,7 @@ import fsSync from 'fs';
 import path from 'path';
 import { canonicalInside } from './pathSafety.ts';
 import { searchWorkerSites, type WorkerSearchResult } from './browserWorker.ts';
+import { atomicWriteFile } from './atomicFile.ts';
 
 export type DirectKind = 'tool' | 'local' | 'edit' | 'browser';
 
@@ -931,9 +932,7 @@ async function persistCacheNow(): Promise<void> {
     await fs.mkdir(path.dirname(CACHE_FILE), { recursive: true });
     // L4: atomic save — tmp file + rename, so a crash mid-write can never
     // leave a half-written cache file behind.
-    const tmp = `${CACHE_FILE}.tmp-${String(process.pid)}`;
-    await fs.writeFile(tmp, json, 'utf-8');
-    await fs.rename(tmp, CACHE_FILE);
+    await atomicWriteFile(CACHE_FILE, json);
   } catch { /* persistence is best-effort — the in-memory cache still works */ }
 }
 

@@ -316,7 +316,13 @@ export class PendingCloudPullStore {
   }
 
   set(pending: PendingCloudPull): void {
+    this.map.delete(pending.session.id);
     this.map.set(pending.session.id, pending);
+    while (this.map.size > 100) {
+      const oldest = this.map.keys().next().value;
+      if (oldest === undefined) break;
+      this.map.delete(oldest);
+    }
   }
 
   peek(sessionId: string): PendingCloudPull | undefined {

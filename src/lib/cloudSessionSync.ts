@@ -171,6 +171,7 @@ export function parseCloudSession(value: unknown): ChatSession | null {
 export async function syncSessionToCloud(session: ChatSession, immediate = false): Promise<void> {
   if (!session?.id) return;
   const sessionId = session.id;
+  const snapshot = structuredClone(session); // snapshot before debounce
   // An explicit new sync for this id supersedes an earlier delete
   // tombstone (the session exists again); stale syncs scheduled
   // before the delete carry an older sequence and stay blocked.
@@ -196,14 +197,22 @@ export async function syncSessionToCloud(session: ChatSession, immediate = false
         if (!idToken) return; // User is not signed in; purely local persistence in IndexedDB
         if (deletedSessions.has(sessionId) || syncSeq.get(sessionId) !== seq) return;
 
-        await fetch(`/api/cloud/sessions/${encodeURIComponent(sessionId)}`, {
-          method: 'PUT',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${idToken}`,
-          },
-          body: JSON.stringify(session),
-        });
+        let lastErr: unknown = null;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          try {
+            const res = await fetch(`/api/cloud/sessions/${encodeURIComponent(sessionId)}`, {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${idToken}` },
+              body: JSON.stringify(snapshot),
+              signal: AbortSignal.timeout(15_000),
+            });
+            if (res.ok) { lastErr = null; break; }
+            lastErr = new Error(`cloud sync PUT ${String(res.status)}`);
+            if (res.status < 500) break;
+          } catch (e) { lastErr = e; }
+          await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
+        }
+        if (lastErr) throw lastErr;
       } catch (err) {
         console.warn('[cloudSessionSync] Background sync note:', err);
       }
@@ -217,7 +226,7 @@ export async function syncSessionToCloud(session: ChatSession, immediate = false
   };
 
   if (immediate) {
-    void performSync();
+    await performSync();
   } else {
     const timer = setTimeout(() => {
       syncTimers.delete(sessionId);
@@ -235,7 +244,7 @@ export async function fetchCloudSessions(): Promise<CloudSessionSummary[]> {
     const idToken = await getFreshGoogleIdToken();
     if (!idToken) return [];
 
-    const res = await fetch('/api/cloud/sessions', {
+    const res = await fetch('/api/cloud/sessions', { signal: AbortSignal.timeout(15_000),
       headers: {
         Authorization: `Bearer ${idToken}`,
       },
@@ -287,6 +296,7 @@ export async function deleteCloudSession(sessionId: string): Promise<boolean> {
     syncTimers.delete(sessionId);
   }
   deletedSessions.add(sessionId);
+  while (deletedSessions.size > 500) { const o = deletedSessions.values().next().value; if (!o) break; deletedSessions.delete(o); }
   syncSeq.set(sessionId, (syncSeq.get(sessionId) ?? 0) + 1);
   const inFlight = syncChains.get(sessionId);
   if (inFlight) await inFlight.catch(() => undefined);

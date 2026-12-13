@@ -2,6 +2,7 @@
 // Keyed by verified Firebase Auth `uid` under `nexus_users/{uid}/chatSessions/{sessionId}`.
 // Enforces strict per-user ownership and chunked storage for large multi-file projects.
 
+import { createHash } from 'node:crypto';
 import type { Firestore } from 'firebase-admin/firestore';
 import { getFirestoreDb } from './durableMemory.ts';
 
@@ -121,8 +122,19 @@ function fileChunksCollRef(db: Firestore, uid: string, sessionId: string) {
   return sessionDocRef(db, uid, sessionId).collection('fileChunks');
 }
 
-function cleanSessionId(id: string): string {
-  return (id || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+export function cleanSessionId(id: string): string {
+  const raw = id || '';
+  const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, '_');
+  if (cleaned === raw && cleaned.length <= 128) return cleaned;
+  // A20-M7: hash suffix prevents distinct ids colliding after cleaning.
+  const hash = createHash('sha256').update(raw).digest('hex').slice(0, 12);
+  return `${cleaned.slice(0, 115)}_${hash}`;
+}
+export function validCloudUid(uid: string): boolean {
+  return /^[A-Za-z0-9_-]{1,128}$/.test((uid || '').trim());
+}
+function saneTs(v: unknown, now: number): number {
+  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.min(v, now) : now;
 }
 
 /**
@@ -130,13 +142,13 @@ function cleanSessionId(id: string): string {
  */
 export async function listCloudSessions(uid: string): Promise<CloudSessionSummary[]> {
   const cleanUid = (uid || '').trim();
-  if (!cleanUid) return [];
+  if (!validCloudUid(cleanUid)) return [];
   const db = getDb();
   if (!db) return [];
 
   try {
     const coll = db.collection('nexus_users').doc(cleanUid).collection('chatSessions');
-    const snapshot = await withTimeout(coll.orderBy('updatedAt', 'desc').limit(100).get());
+    const snapshot = await withTimeout(coll.limit(500).get()); // A20-M7 paginate-ish bound, missing updatedAt included
     const summaries: CloudSessionSummary[] = [];
 
     for (const doc of snapshot.docs) {
@@ -155,7 +167,7 @@ export async function listCloudSessions(uid: string): Promise<CloudSessionSummar
       });
     }
 
-    return summaries;
+    return summaries.sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 500);
   } catch (err) {
     console.warn('[cloudSessions] listCloudSessions failed:', err);
     return [];
@@ -168,7 +180,7 @@ export async function listCloudSessions(uid: string): Promise<CloudSessionSummar
 export async function getCloudSession(uid: string, sessionId: string): Promise<CloudSessionDoc | null> {
   const cleanUid = (uid || '').trim();
   const safeSessionId = cleanSessionId(sessionId);
-  if (!cleanUid || !safeSessionId) return null;
+  if (!validCloudUid(cleanUid) || !safeSessionId) return null;
   const db = getDb();
   if (!db) return null;
 
@@ -211,8 +223,8 @@ export async function getCloudSession(uid: string, sessionId: string): Promise<C
         for (const cDoc of chunkDocs.docs) {
           const cData = cDoc.data();
           if (cData && typeof cData.files === 'object' && cData.files) {
-            const idx = typeof cData.chunkIndex === 'number' ? cData.chunkIndex : -1;
-            if (idx < 0 || byIndex.has(idx)) continue;
+            const idx = typeof cData.chunkIndex === 'number' && Number.isInteger(cData.chunkIndex) ? cData.chunkIndex : -1;
+            if (idx < 0 || idx > 500 || byIndex.has(idx)) { projectFiles.truncated = true; continue; }
             const files: Record<string, string> = {};
             for (const [k, v] of Object.entries(cData.files)) {
               if (typeof v === 'string') files[k] = v;
@@ -230,7 +242,7 @@ export async function getCloudSession(uid: string, sessionId: string): Promise<C
         // mix. Legacy chunked docs without a count keep the old
         // merge-in-index-order behaviour.
         const expected = projectFiles.chunkCount;
-        if (typeof expected === 'number') {
+        if (typeof expected === 'number' && Number.isInteger(expected) && expected >= 0 && expected <= 500) {
           let complete = true;
           for (let i = 0; i < expected; i++) {
             if (!byIndex.has(i)) {
@@ -289,10 +301,10 @@ export async function getCloudSession(uid: string, sessionId: string): Promise<C
 export async function saveCloudSession(
   uid: string,
   session: CloudSessionDoc,
-): Promise<{ success: boolean; id: string; updatedAt: number }> {
+): Promise<{ success: boolean; id: string; updatedAt: number; truncatedMessages?: boolean; truncatedActionSteps?: boolean }> {
   const cleanUid = (uid || '').trim();
   const safeSessionId = cleanSessionId(session.id);
-  if (!cleanUid || !safeSessionId) throw new Error('Invalid uid or sessionId');
+  if (!validCloudUid(cleanUid) || !safeSessionId) throw new Error('Invalid uid or sessionId');
 
   const db = getDb();
   if (!db) throw new Error('Firestore database is not available');
@@ -347,14 +359,16 @@ export async function saveCloudSession(
     id: safeSessionId,
     ownerUid: cleanUid,
     title: session.title || 'Untitled Project',
-    createdAt: session.createdAt || now,
-    updatedAt: session.updatedAt ? Math.max(session.updatedAt, now) : now,
-    messages: (session.messages || []).slice(-100), // bounded chat history window
+    createdAt: saneTs(session.createdAt, now),
+    updatedAt: now, // server time; client future ts cannot lock ordering
+    messages: (session.messages || []).slice(-100),
+    truncatedMessages: (session.messages || []).length > 100,
     mode: session.mode || 'general',
     generatedHtml: session.generatedHtml || null,
     previewUrl: session.previewUrl || null,
     modifiedFiles: session.modifiedFiles || [],
     actionSteps: (session.actionSteps || []).slice(-50),
+    truncatedActionSteps: (session.actionSteps || []).length > 50,
     projectFiles: pf
       ? {
           exists: Boolean(pf.exists),
@@ -398,8 +412,11 @@ export async function saveCloudSession(
   if (1 + chunksToWrite.length + staleChunkDocs.length > FIRESTORE_BATCH_LIMIT) {
     throw new Error('Project is too large to save to the cloud in one write.');
   }
+  const existing = await withTimeout(docRef.get());
+  if (existing.exists && existing.data()?.ownerUid !== cleanUid) throw new Error('Session belongs to another account');
+  cleanPayload.version = (typeof existing.data()?.version === 'number' ? existing.data()!.version as number : 0) + 1;
   const batch = db.batch();
-  batch.set(docRef, cleanPayload, { merge: true });
+  batch.set(docRef, cleanPayload, { merge: false }); // A20-H6 no deep-merge resurrection
   for (const chunk of chunksToWrite) {
     batch.set(chunksColl.doc(`chunk_${String(chunk.chunkIndex)}`), chunk);
   }
@@ -408,7 +425,7 @@ export async function saveCloudSession(
   }
   await withTimeout(batch.commit());
 
-  return { success: true, id: safeSessionId, updatedAt: payload.updatedAt as number };
+  return { success: true, id: safeSessionId, updatedAt: payload.updatedAt as number, truncatedMessages: payload.truncatedMessages as boolean, truncatedActionSteps: payload.truncatedActionSteps as boolean };
 }
 
 /**
@@ -417,33 +434,18 @@ export async function saveCloudSession(
 export async function deleteCloudSession(uid: string, sessionId: string): Promise<boolean> {
   const cleanUid = (uid || '').trim();
   const safeSessionId = cleanSessionId(sessionId);
-  if (!cleanUid || !safeSessionId) return false;
+  if (!validCloudUid(cleanUid) || !safeSessionId) return false;
   const db = getDb();
   if (!db) return false;
-
   try {
     const docRef = sessionDocRef(db, cleanUid, safeSessionId);
     const snap = await withTimeout(docRef.get());
-    if (snap.exists) {
-      const d = snap.data();
-      if (d && d.ownerUid === cleanUid) {
-        // Delete chunk subcollection docs
-        try {
-          // S07-M4: every Firestore call in this file carries a 4 s
-          // withTimeout — the delete path used to issue three calls
-          // with no timeout, so a hung Firestore stalled the DELETE
-          // request indefinitely (the try/catch only handles
-          // rejections, never a hang).
-          const chunks = await withTimeout(fileChunksCollRef(db, cleanUid, safeSessionId).get());
-          for (const c of chunks.docs) {
-            await withTimeout(c.ref.delete());
-          }
-        } catch {
-          /* ignore */
-        }
-        await withTimeout(docRef.delete());
-      }
-    }
+    if (!snap.exists || snap.data()?.ownerUid !== cleanUid) return false;
+    const chunks = await withTimeout(fileChunksCollRef(db, cleanUid, safeSessionId).limit(499).get());
+    const batch = db.batch();
+    for (const c of chunks.docs) batch.delete(c.ref);
+    batch.delete(docRef);
+    await withTimeout(batch.commit(), 10_000);
     return true;
   } catch (err) {
     console.warn('[cloudSessions] deleteCloudSession failed:', err);

@@ -28,6 +28,7 @@ import { createReadStream } from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { isArchiveExcludedBasename } from './secretDenyList.ts';
+import { atomicWriteFile } from './atomicFile.ts';
 
 export const MAX_VERSIONS_PER_PROJECT = 20;
 export const MAX_VERSIONS_GLOBAL = 500; // max version dirs across all projects
@@ -389,7 +390,7 @@ export async function createVersion(sessionId: string, labelText?: string): Prom
         sizeBytes: snapshotFiles.reduce((sum, f) => sum + f.size, 0),
         fingerprint: snapshotFingerprint,
       };
-      await fs.writeFile(metaPath(sessionId, versionId), JSON.stringify(meta, null, 2), 'utf-8');
+      await atomicWriteFile(metaPath(sessionId, versionId), JSON.stringify(meta, null, 2));
     } catch (e) {
       await fs.rm(dest, { recursive: true, force: true }).catch(() => {});
       throw e;

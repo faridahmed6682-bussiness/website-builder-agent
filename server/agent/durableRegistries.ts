@@ -9,7 +9,7 @@
 // was orphaned. This module moves all four to Firestore (durable)
 // with the data/ file kept as the offline fallback / local mirror:
 //
-//   nexus_users/{uid}/server-state/{cookie-store-owners,
+//   nexus_users/{uid}/serverState/{cookie-store-owners,
 //     session-owners, pairings, live-session-owners}
 //
 // One document per registry: { updatedAtMs, schemaVersion: 1, data }.
@@ -30,6 +30,7 @@
 // and the cookie routes re-try the hydrate lazily on first touch.
 // Live-session re-adoption (S03 M5) runs separately after listen()
 // — see readoptLiveSessions() in browserWorker.ts.
+import { createHash } from 'node:crypto';
 import { getCloudUid, getFirestoreDb } from './durableMemory.ts';
 import type { CloudMirror } from './cloudMirror.ts';
 import {
@@ -65,12 +66,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 /** Strict shape check for one claim record ({ owner: string,
  * claimedAt: number }) — anything else is not a record. */
+const MAX_REGISTRY_RECORDS = 5000;
+function saneTs(v: unknown): number {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= Date.now() + 300_000 ? v : 0;
+}
+function validId(id: string): boolean { return id.length > 0 && id.length <= 256 && !id.includes('/'); }
 function toClaimRecord(value: unknown): { owner: string; claimedAt: number } | null {
-  if (!isRecord(value) || typeof value.owner !== 'string' || !value.owner) return null;
-  return {
-    owner: value.owner,
-    claimedAt: typeof value.claimedAt === 'number' && Number.isFinite(value.claimedAt) ? value.claimedAt : 0,
-  };
+  if (!isRecord(value) || typeof value.owner !== 'string' || !value.owner || value.owner.length > 256) return null;
+  return { owner: value.owner, claimedAt: saneTs(value.claimedAt) };
 }
 
 /** Validate a stored cookie-store claims payload, or null when the
@@ -90,13 +93,13 @@ export function validateCookieStoreClaims(value: unknown): CookieStoreClaims | n
 /** Validate a stored session-owners payload ({ [sessionId]: { owner,
  * createdAt } }), or null on a wrong shape. */
 export function validateSessionOwners(value: unknown): SessionOwnersSnapshot | null {
-  if (!isRecord(value)) return null;
+  if (!isRecord(value) || Object.keys(value).length > MAX_REGISTRY_RECORDS) return null;
   const out: SessionOwnersSnapshot = {};
   for (const [id, rec] of Object.entries(value)) {
-    if (!isRecord(rec) || typeof rec.owner !== 'string' || !rec.owner) return null;
+    if (!validId(id) || !isRecord(rec) || typeof rec.owner !== 'string' || !rec.owner || rec.owner.length > 256) return null;
     out[id] = {
       owner: rec.owner,
-      createdAt: typeof rec.createdAt === 'number' && Number.isFinite(rec.createdAt) ? rec.createdAt : 0,
+      createdAt: saneTs(rec.createdAt),
       // Uid binding (2026-12-14 chat-ownership recovery): dropping it
       // here would lose the binding on every redeploy hydrate.
       ...(typeof rec.uid === 'string' && rec.uid !== '' && rec.uid.length <= 256
@@ -110,15 +113,15 @@ export function validateSessionOwners(value: unknown): SessionOwnersSnapshot | n
 /** Validate a stored pairing-registry payload, or null on a wrong
  * shape. */
 export function validatePairingRegistry(value: unknown): PairingRegistrySnapshot | null {
-  if (!isRecord(value)) return null;
+  if (!isRecord(value) || Object.keys(value).length > MAX_REGISTRY_RECORDS) return null;
   const out: PairingRegistrySnapshot = {};
   for (const [id, rec] of Object.entries(value)) {
-    if (!isRecord(rec) || typeof rec.createdAt !== 'number') return null;
+    if (!validId(id) || !isRecord(rec) || saneTs(rec.createdAt) === 0) return null;
     const entry: PairingRegistrySnapshot[string] = {
-      createdAt: rec.createdAt,
-      lastSeenAt: typeof rec.lastSeenAt === 'number' ? rec.lastSeenAt : rec.createdAt,
+      createdAt: saneTs(rec.createdAt),
+      lastSeenAt: saneTs(rec.lastSeenAt) || saneTs(rec.createdAt),
     };
-    if (typeof rec.revokedAt === 'number') entry.revokedAt = rec.revokedAt;
+    if (saneTs(rec.revokedAt)) entry.revokedAt = saneTs(rec.revokedAt);
     if (rec.isOwner === true) entry.isOwner = true;
     // R2-P3-S07-M4: the file reader keeps ownerRelinquished; the
     // cloud validator dropped it, so the reclaim marker died on
@@ -132,16 +135,16 @@ export function validatePairingRegistry(value: unknown): PairingRegistrySnapshot
 /** Validate a stored live-session-owners payload ({ [sessionId]:
  * { owner, createdAtMs } }), or null on a wrong shape. */
 export function validateLiveSessionOwners(value: unknown): LiveSessionOwnersSnapshot | null {
-  if (!isRecord(value)) return null;
+  if (!isRecord(value) || Object.keys(value).length > 2000) return null;
   const out: LiveSessionOwnersSnapshot = {};
   for (const [id, rec] of Object.entries(value)) {
-    if (!isRecord(rec) || typeof rec.owner !== 'string' || !rec.owner) return null;
+    if (!validId(id) || !isRecord(rec) || typeof rec.owner !== 'string' || !rec.owner || rec.owner.length > 256) return null;
     out[id] = {
       owner: rec.owner,
-      createdAtMs: typeof rec.createdAtMs === 'number' && Number.isFinite(rec.createdAtMs) ? rec.createdAtMs : 0,
+      createdAtMs: saneTs(rec.createdAtMs),
       // R2-P3-S07-M4: keep workerUrl — dropping it routed a
       // secondary-worker live session at the primary after redeploy.
-      ...(typeof rec.workerUrl === 'string' && rec.workerUrl ? { workerUrl: rec.workerUrl } : {}),
+      ...(typeof rec.workerUrl === 'string' && rec.workerUrl.length <= 512 && /^https:\/\/[A-Za-z0-9.-]+(?::\d+)?$/.test(rec.workerUrl) ? { workerUrl: rec.workerUrl } : {}),
     };
   }
   return out;
@@ -166,51 +169,74 @@ export function firestoreMirror<T>(
   const uid = getCloudUid();
   if (!db || !uid) return null;
   const ref = db.collection('nexus_users').doc(uid).collection(SERVER_STATE_COLLECTION).doc(docId);
-  // R2-P3-S06-M1: remember WHY load() returned null (see cloudMirror.ts).
   let loadOutcome: 'record' | 'empty' | 'unknown' | null = null;
+  let expectedVersion: number | null = null;
+  const withTimeout = async <U>(fn: () => Promise<U>, label: string): Promise<U> => Promise.race([
+    fn(),
+    new Promise<never>((_r, reject) => setTimeout(() => reject(new Error(`${label} timeout for ${docId}`)), 10_000)),
+  ]);
+  const loadWithOutcome = async (): Promise<{ outcome: 'record' | 'empty' | 'unknown'; record: { updatedAtMs: number; data: T } | null }> => {
+    try {
+      const snap = await withTimeout(() => ref.get(), 'cloud load');
+      if (!snap.exists) { loadOutcome = 'empty'; expectedVersion = 0; return { outcome: 'empty', record: null }; }
+      const raw = snap.data() ?? {};
+      if (!isRecord(raw)) { loadOutcome = 'unknown'; return { outcome: 'unknown', record: null }; }
+      // A20-M11: future/unknown schema is parked, never read as v1.
+      if (raw.schemaVersion !== undefined && raw.schemaVersion !== SCHEMA_VERSION) {
+        loadOutcome = 'unknown';
+        console.error(`[durable-registries] Cloud doc ${docId} has unsupported schemaVersion — parked, not overwritten.`);
+        return { outcome: 'unknown', record: null };
+      }
+      const updatedAtMs = typeof raw.updatedAtMs === 'number' && Number.isFinite(raw.updatedAtMs)
+        && raw.updatedAtMs >= 0 && raw.updatedAtMs <= Date.now() + 300_000 ? raw.updatedAtMs : null;
+      if (updatedAtMs === null) { loadOutcome = 'unknown'; return { outcome: 'unknown', record: null }; }
+      const data = validate(raw.data);
+      if (data === null) { loadOutcome = 'unknown'; return { outcome: 'unknown', record: null }; }
+      expectedVersion = typeof raw.version === 'number' && Number.isFinite(raw.version) ? raw.version : 0;
+      loadOutcome = 'record';
+      return { outcome: 'record', record: { updatedAtMs, data } };
+    } catch (err: unknown) {
+      loadOutcome = 'unknown';
+      console.error(`[durable-registries] Cloud load failed for ${docId} (registry stays unsettled, file fallback serves):`, err instanceof Error ? err.message : 'unknown error');
+      throw err;
+    }
+  };
   return {
     lastLoadOutcome: () => loadOutcome,
+    loadWithOutcome,
     async load(): Promise<{ updatedAtMs: number; data: T } | null> {
-      try {
-        const snap = await ref.get();
-        if (!snap.exists) { loadOutcome = 'empty'; return null; }
-        const raw = snap.data() ?? {};
-        if (!isRecord(raw)) { loadOutcome = 'unknown'; return null; }
-        const updatedAtMs = typeof raw.updatedAtMs === 'number' && Number.isFinite(raw.updatedAtMs)
-          ? raw.updatedAtMs
-          : 0;
-        const data = validate(raw.data);
-        if (data === null) { loadOutcome = 'unknown'; return null; }
-        loadOutcome = 'record';
-        return { updatedAtMs, data };
-      } catch (err: unknown) {
-        // R2-P3-S07-H2/H3 + S06-M1: record the unknown outcome AND
-        // throw — the hydrate stays unsettled (no settle-on-guess,
-        // no push over an unread record) and outcome-probing
-        // callers see 'unknown', never a provably-empty registry.
-        loadOutcome = 'unknown';
-        console.error(`[durable-registries] Cloud load failed for ${docId} (registry stays unsettled, file fallback serves):`, err instanceof Error ? err.message : 'unknown error');
-        throw err;
-      }
+      return (await loadWithOutcome()).record;
     },
-    async save(data: T, updatedAtMs: number): Promise<void> {
+    async save(data: T, updatedAtMs: number): Promise<boolean> {
+      const json = JSON.stringify(data);
+      // A20-H3: hard byte budget below Firestore 1 MiB.
+      if (json.length > 900_000) {
+        console.error(`[durable-registries] Cloud save REFUSED for ${docId}: SIZE ${String(json.length)} bytes exceeds 900000 budget (file copy kept, prune records).`);
+        return false;
+      }
+      const contentHash = createHash('sha256').update(json).digest('hex');
       try {
-        await ref.set({ updatedAtMs, schemaVersion: SCHEMA_VERSION, data }, { merge: false });
+        // A20-H2: transactional CAS on version — a concurrent writer
+        // cannot be silently overwritten by a stale whole-doc save.
+        await withTimeout(() => db.runTransaction(async (tx) => {
+          const snap = await tx.get(ref);
+          const current = snap.exists && isRecord(snap.data()) && typeof (snap.data() as Record<string, unknown>).version === 'number'
+            ? (snap.data() as Record<string, number>).version : 0;
+          if (expectedVersion !== null && snap.exists && current !== expectedVersion) {
+            throw new Error(`version conflict (expected ${String(expectedVersion)}, found ${String(current)})`);
+          }
+          tx.set(ref, { updatedAtMs, schemaVersion: SCHEMA_VERSION, version: current + 1, contentHash, data }, { merge: false });
+          expectedVersion = current + 1;
+        }), 'cloud save');
+        return true;
       } catch (err: unknown) {
-        // Best-effort: the file still holds the snapshot.
-        // R2-P2-S07-L3: log it (value-free) — a silently failing save
-        // (e.g. the document outgrowing Firestore's 1 MiB limit) meant
-        // revocations stopped being durable with no signal anywhere.
         console.error(`[durable-registries] Cloud save failed for ${docId} (file copy kept):`, err instanceof Error ? err.message : 'unknown error');
+        return false;
       }
     },
     async delete(): Promise<void> {
-      try {
-        await ref.delete();
-      } catch {
-        // Best-effort: the file still holds the snapshot, and the
-        // next prune retries the delete.
-      }
+      try { await withTimeout(() => ref.delete(), 'cloud delete'); expectedVersion = 0; }
+      catch (err) { console.error(`[durable-registries] Cloud delete failed for ${docId}:`, err instanceof Error ? err.message : 'unknown'); }
     },
   };
 }
@@ -229,16 +255,30 @@ export function saveGatedMirror<T>(mirror: CloudMirror<T> | null): CloudMirror<T
   if (!mirror) return null;
   let loadSettled = false;
   return {
-    // R2-P3-S06-M1: pass the outcome probe through the gate wrapper.
     lastLoadOutcome: () => mirror.lastLoadOutcome?.() ?? null,
-    async load(): Promise<{ updatedAtMs: number; data: T } | null> {
-      const result = await mirror.load();
-      loadSettled = true;
-      return result;
+    async loadWithOutcome() {
+      if (mirror.loadWithOutcome) {
+        const r = await mirror.loadWithOutcome();
+        // A20-H1: unknown outcome keeps the gate CLOSED.
+        if (r.outcome !== 'unknown') loadSettled = true;
+        return r;
+      }
+      const record = await mirror.load();
+      const outcome = mirror.lastLoadOutcome?.() ?? (record ? 'record' : 'empty');
+      if (outcome !== 'unknown') loadSettled = true;
+      return { outcome, record };
     },
-    async save(data: T, updatedAtMs: number): Promise<void> {
+    async load(): Promise<{ updatedAtMs: number; data: T } | null> {
+      const r = await this.loadWithOutcome!();
+      return r.record;
+    },
+    async save(data: T, updatedAtMs: number): Promise<boolean> {
+      if (!loadSettled) return false;
+      return (await mirror.save(data, updatedAtMs)) !== false;
+    },
+    async delete(): Promise<void> {
       if (!loadSettled) return;
-      await mirror.save(data, updatedAtMs);
+      await mirror.delete?.();
     },
   };
 }
@@ -295,10 +335,12 @@ export async function initDurableRegistries(): Promise<{ hydratedFromCloud: numb
     hydratePairingRegistryFromCloud(),
     hydrateLiveSessionOwnersFromCloud(),
   ];
+  let timedOut = false;
   const results = await Promise.race([
     Promise.allSettled(steps),
-    new Promise<[]>((resolve) => setTimeout(() => { resolve([]); }, 15000)),
+    new Promise<[]>((resolve) => setTimeout(() => { timedOut = true; resolve([]); }, 15000)),
   ]);
+  if (timedOut) console.error('[startup] Durable registries: hydration still running after 15s — registries stay unsettled/gated until each load lands; count below is partial.');
   for (const r of results) {
     if (r.status === 'fulfilled' && r.value.fromCloud) hydratedFromCloud++;
   }

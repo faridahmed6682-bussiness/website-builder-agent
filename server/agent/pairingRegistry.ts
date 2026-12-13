@@ -44,7 +44,8 @@
 
 import fs from 'fs';
 import path from 'path';
-import type { CloudMirror } from './cloudMirror.ts';
+import { CoalescingMirrorSaver, type CloudMirror, type MirrorFlushStatus } from './cloudMirror.ts';
+import { atomicWriteFileSync, preserveCorruptFile, readFileSyncCapped } from './atomicFile.ts';
 
 export interface PairingRecord {
   createdAt: number;
@@ -209,7 +210,7 @@ export function setPairingRegistryMirrorForTests(mirror: CloudMirror<PairingRegi
 function readRegistryFileSnapshot(): { registry: PairingRegistrySnapshot; mtimeMs: number } | null {
   const file = registryFilePath();
   try {
-    const parsed: unknown = JSON.parse(fs.readFileSync(file, 'utf-8'));
+    const parsed: unknown = JSON.parse(readFileSyncCapped(file));
     let mtimeMs = 0;
     try {
       mtimeMs = fs.statSync(file).mtimeMs;
@@ -240,7 +241,8 @@ function readRegistryFileSnapshot(): { registry: PairingRegistrySnapshot; mtimeM
       }
     }
     return { registry: out, mtimeMs };
-  } catch {
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') { preserveCorruptFile(file); console.error('[registry] corrupt registry file preserved:', err); }
     return null;
   }
 }
@@ -248,10 +250,7 @@ function readRegistryFileSnapshot(): { registry: PairingRegistrySnapshot; mtimeM
 /** File write only (atomic tmp-file + rename). */
 function writeRegistryFile(snapshot: PairingRegistrySnapshot): void {
   const file = registryFilePath();
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.tmp-${String(process.pid)}`;
-  fs.writeFileSync(tmp, JSON.stringify(snapshot, null, 2), 'utf-8');
-  fs.renameSync(tmp, file);
+  atomicWriteFileSync(file, JSON.stringify(snapshot, null, 2));
 }
 
 /** Hydrate the registry from the cloud mirror (merge rule: the cloud
@@ -319,8 +318,10 @@ async function runPairingRegistryHydrate(): Promise<{ settled: boolean; fromClou
   const file = readRegistryFileSnapshot();
   let cloud: { updatedAtMs: number; data: PairingRegistrySnapshot } | null = null;
   let loadFailed = false;
+  let loadOutcome: string | null = null;
   try {
-    cloud = await mirror.load();
+    if (mirror.loadWithOutcome) { const r = await mirror.loadWithOutcome(); cloud = r.record; loadOutcome = r.outcome; }
+    else { cloud = await mirror.load(); loadOutcome = mirror.lastLoadOutcome?.() ?? null; }
   } catch {
     // R2-P3-S07-H2/H3 root: a FAILED load is not an empty registry.
     // The old shape folded both into `cloud = null`, then settled on
@@ -331,7 +332,7 @@ async function runPairingRegistryHydrate(): Promise<{ settled: boolean; fromClou
     // cooldown behaviour for requests.
     loadFailed = true;
   }
-  if (loadFailed) return { settled: false, fromCloud: false };
+  if (loadFailed || loadOutcome === 'unknown') return { settled: false, fromCloud: false }; // A20-H1 unknown != empty
   const hasPreHydrateIntents = registryWrittenBeforeHydrate.size > 0
     || registryDeletedBeforeHydrate.size > 0
     || registryRelinquishBeforeHydrate.size > 0;
@@ -539,7 +540,7 @@ export async function waitForPairingRegistryHydrated(timeoutMs = 120_000): Promi
  * (inside the same 10 s bound) for that hydrate, then for the latest
  * chained save. Without this the revoke handler's flush returned as
  * if the revocation were durable while it was only in the file. */
-export async function flushPairingRegistryToCloud(): Promise<void> {
+export async function flushPairingRegistryToCloud(): Promise<MirrorFlushStatus> {
   const deadline = Date.now() + 10000;
   const bounded = async (p: Promise<unknown>): Promise<void> => {
     const remaining = deadline - Date.now();
@@ -551,8 +552,7 @@ export async function flushPairingRegistryToCloud(): Promise<void> {
     ]).finally(() => { if (timer !== undefined) clearTimeout(timer); });
   };
   if (registryHydratePromise) await bounded(registryHydratePromise);
-  const pending = pendingRegistryCloudSave;
-  if (pending) await bounded(pending);
+  return registrySaver.flush(Math.max(0, deadline - Date.now()));
 }
 
 function loadRegistry(): Record<string, PairingRecord> {
@@ -570,7 +570,7 @@ function saveRegistry(writtenIds?: string | string[]): void {
       registryWrittenBeforeHydrate.add(id);
     }
   }
-  writeRegistryFile(snapshot);
+  try { writeRegistryFile(snapshot); } catch (err) { console.error('[pairing] file write failed; cloud save still queued:', err); }
   // Write-through to the durable home (fire-and-forget — the file
   // already holds it). A failed cloud save resolves, never throws.
   // S07-M1: saves are CHAINED through pendingRegistryCloudSave, so a
@@ -584,15 +584,11 @@ function saveRegistry(writtenIds?: string | string[]): void {
 /** S07-M1: append one cloud save to the serial chain. The snapshot is
  * deep-copied at queue time (with its timestamp), so each save writes
  * exactly the state of its own call, in call order. */
+const registrySaver = new CoalescingMirrorSaver<PairingRegistrySnapshot>();
 function queueRegistryCloudSave(snapshot: PairingRegistrySnapshot, updatedAtMs: number): void {
-  const mirror = registryMirror;
-  if (!mirror) return;
-  const copy = JSON.parse(JSON.stringify(snapshot)) as PairingRegistrySnapshot;
-  const prev = pendingRegistryCloudSave ?? Promise.resolve();
-  pendingRegistryCloudSave = prev
-    .catch(() => undefined)
-    .then(() => mirror.save(copy, updatedAtMs))
-    .catch(() => undefined);
+  const mirror = registryMirror; if (!mirror) return;
+  registrySaver.enqueue(mirror, snapshot, updatedAtMs);
+  pendingRegistryCloudSave = registrySaver.promise();
 }
 
 /** Reset the in-memory cache (tests only — the file is untouched).

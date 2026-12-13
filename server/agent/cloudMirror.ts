@@ -15,7 +15,10 @@
 // newer — i.e. it holds a write the cloud has not seen yet (a failed
 // cloud save) — and is then pushed UP to the cloud at once. A stale
 // file never silently overrides a Firestore record.
+export type MirrorLoadOutcome = 'record' | 'empty' | 'unknown';
 export interface CloudMirror<T> {
+  /** A20-H1: per-call outcome (no shared mutable probe race). */
+  loadWithOutcome?(): Promise<{ outcome: MirrorLoadOutcome; record: { updatedAtMs: number; data: T } | null }>;
   /** The cloud record, or null when no record exists / the stored
    * shape fails validation. THROWS on a transport failure
    * (R2-P3-S07-H2/H3) so a hydrate can tell "empty" from "unread"
@@ -31,9 +34,43 @@ export interface CloudMirror<T> {
   /** Persist a snapshot with its write time. Never throws (a failed
    * write resolves — the file still holds the snapshot and the next
    * hydrate adopts it up). */
-  save(data: T, updatedAtMs: number): Promise<void>;
+  save(data: T, updatedAtMs: number): Promise<void | boolean>;
   /** Delete the cloud record. Optional: registries that never delete
    * need not implement it. Never throws — a failed delete resolves
    * and the next prune retries it. */
   delete?(): Promise<void>;
+}
+
+export type MirrorFlushStatus = 'saved' | 'gated' | 'timed-out' | 'failed' | 'idle';
+/** A20-M3: coalescing serial saver — only the latest snapshot is
+ * retained while a save is in flight (bounded memory), and flush
+ * reports saved/gated/timed-out/failed distinctly. */
+export class CoalescingMirrorSaver<T> {
+  private inFlight: Promise<void> | null = null;
+  private latest: { mirror: CloudMirror<T>; snapshot: T; updatedAtMs: number } | null = null;
+  private lastResult: MirrorFlushStatus = 'idle';
+  enqueue(mirror: CloudMirror<T>, snapshot: T, updatedAtMs: number): void {
+    this.latest = { mirror, snapshot: JSON.parse(JSON.stringify(snapshot)) as T, updatedAtMs };
+    if (!this.inFlight) this.inFlight = this.drain();
+  }
+  private async drain(): Promise<void> {
+    while (this.latest) {
+      const job = this.latest; this.latest = null;
+      try {
+        const r = await job.mirror.save(job.snapshot, job.updatedAtMs);
+        this.lastResult = r === false ? 'gated' : 'saved';
+      } catch { this.lastResult = 'failed'; }
+    }
+    this.inFlight = null;
+  }
+  promise(): Promise<void> | null { return this.inFlight; }
+  async flush(timeoutMs = 10_000): Promise<MirrorFlushStatus> {
+    if (!this.inFlight) return this.lastResult;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timed = await Promise.race([
+      this.inFlight.then(() => false),
+      new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(true), timeoutMs); }),
+    ]).finally(() => { if (timer !== undefined) clearTimeout(timer); });
+    return timed ? 'timed-out' : this.lastResult;
+  }
 }

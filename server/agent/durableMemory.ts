@@ -40,6 +40,7 @@ import crypto from 'node:crypto';
 import { claimSession, filterOwnedSessionIds, getSessionOwner, isOwnerKey, ownerMatches, pairingFileStem } from './sessionOwnership.ts';
 import { chatWriteLockKey, parseStoredChat, serialiseChatWithinBudget, trimUserMemoryToBudget, withMemoryWriteLock } from './memory.ts';
 import { getOwnerPairingIds } from './pairingRegistry.ts';
+import { atomicWriteFile } from './atomicFile.ts';
 
 // ---------------------------------------------------------------------------
 // Shapes (verbatim app shapes — docs/CHAT_AGENT_SITE.md)
@@ -64,6 +65,7 @@ export interface IdentityDoc {
 }
 
 export interface Fact {
+  deleted?: boolean;
   id: string;
   text: string;
   createdAtMs: number;
@@ -361,13 +363,11 @@ function memoryFileForOwner(owner: string): string {
 async function readMemoryFactsFile(file: string): Promise<{ facts: string[]; mtimeMs: number }> {
   try {
     const raw = await fs.readFile(file, 'utf-8');
-    let mtimeMs = Date.now();
-    try {
-      mtimeMs = (await fs.stat(file)).mtimeMs;
-    } catch { /* keep now */ }
+    let mtimeMs = 0;
+    try { mtimeMs = (await fs.stat(file)).mtimeMs; } catch { mtimeMs = 0; }
     return { facts: parseMemoryFacts(raw), mtimeMs };
   } catch {
-    return { facts: [], mtimeMs: Date.now() };
+    return { facts: [], mtimeMs: 0 };
   }
 }
 
@@ -423,9 +423,10 @@ async function appendLocalMemoryFactsLocked(texts: string[], owner: string): Pro
     // budget — the old raw appendFile grew data/memory.md without
     // bound on the sync path, defeating the 512 KB bound that
     // trimUserMemoryToBudget enforces on the local paths.
+    const seenFresh = new Set<string>();
     const fresh = texts
-      .map((t) => t.trim().slice(0, LOCAL_MEMORY_MAX_LINE_CHARS))
-      .filter((t) => t && !have.has(t));
+      .map((t) => t.replace(/[\r\n]+/g, ' ').trim().slice(0, LOCAL_MEMORY_MAX_LINE_CHARS))
+      .filter((t) => { if (!t || have.has(t) || seenFresh.has(t)) return false; seenFresh.add(t); return true; });
     if (fresh.length === 0) return 0;
     let raw = '';
     try {
@@ -433,7 +434,7 @@ async function appendLocalMemoryFactsLocked(texts: string[], owner: string): Pro
     } catch { /* no file yet — start empty */ }
     if (raw && !raw.endsWith('\n')) raw += '\n';
     const next = trimMemoryTextToBudget(`${raw}${fresh.map((t) => `- ${t}\n`).join('')}`);
-    await fs.writeFile(file, next, 'utf-8');
+    await atomicWriteFile(file, next);
     return fresh.length;
   } catch {
     return 0;
@@ -494,6 +495,7 @@ async function listLocalChats(): Promise<LocalChat[]> {
   for (const f of files) {
     if (!f.endsWith('.json')) continue;
     try {
+      if ((await fs.stat(path.join(CHATS_DIR, f))).size > 2 * 1024 * 1024) continue;
       const chat: unknown = JSON.parse(await fs.readFile(path.join(CHATS_DIR, f), 'utf-8'));
       if (
         chat &&
@@ -532,10 +534,9 @@ async function writeLocalChat(chat: LocalChat): Promise<void> {
  * shared capped writer, never pretty-printed verbatim. */
 async function writeLocalChatLocked(chat: LocalChat): Promise<void> {
   await fs.mkdir(CHATS_DIR, { recursive: true });
-  await fs.writeFile(
+  await atomicWriteFile(
     path.join(CHATS_DIR, `${localChatFileStem(chat.id)}.json`),
     serialiseChatWithinBudget(chat).serialised,
-    'utf-8',
   );
   // MEM-L2 follow-up: the first hash-file write retires the pre-hash
   // legacy file (see memory.ts saveChatTurn) — best-effort, never throws.
@@ -766,7 +767,9 @@ export async function writeIdentityDoc(patch: Partial<IdentityDoc> & { updatedAt
     const db = getDb();
     const uid = getUid();
     if (!db || !uid) return;
-    if (typeof patch.updatedAtMs !== 'number') return;
+    if (typeof patch.updatedAtMs !== 'number' || !Number.isFinite(patch.updatedAtMs)) return;
+    patch = { ...patch, updatedAtMs: Math.min(patch.updatedAtMs, Date.now() + 300_000) };
+    if (JSON.stringify(patch).length > 900_000) { console.error('[durableMemory] identity doc exceeds byte budget — refused'); return; }
     const ref = identityRef(db, uid);
     const data: Record<string, unknown> = { ...patch };
     if (Array.isArray(patch.userFacts)) {
@@ -786,6 +789,7 @@ export async function writeIdentityDoc(patch: Partial<IdentityDoc> & { updatedAt
       await db.runTransaction(async (tx: Transaction) => {
         const snap = await tx.get(ref);
         const current = snap.exists ? toIdentityDoc(snap.data() ?? {}, uid) : null;
+        if (current && current.ownerUid && current.ownerUid !== uid) return;
         if (current && current.updatedAtMs >= patch.updatedAtMs) return; // stale — keep cloud
         tx.set(ref, cleanData, { merge: true });
       });
@@ -810,6 +814,7 @@ function toFact(id: string, data: Record<string, unknown>): Fact {
     createdAtMs: num(data.createdAtMs),
     updatedAtMs: num(data.updatedAtMs),
     pairing: typeof data.pairing === 'string' ? data.pairing : undefined,
+    deleted: data.deleted === true,
   };
 }
 
@@ -822,7 +827,7 @@ function toFact(id: string, data: Record<string, unknown>): Fact {
  * updatedAtMs) instead of silently truncating at the first 500 — the
  * old `.limit(500)` dropped every fact past 500 with no log or count.
  * listFactsPaged also reports the total so callers can surface it. */
-export async function listFactsPaged(ownerKey?: string): Promise<{ facts: Fact[]; total: number; degraded: boolean }> {
+export async function listFactsPaged(ownerKey?: string): Promise<{ facts: Fact[]; total: number; degraded: boolean; tombstones?: Fact[] }> {
   try {
     const db = getDb();
     const uid = getUid();
@@ -851,8 +856,9 @@ export async function listFactsPaged(ownerKey?: string): Promise<{ facts: Fact[]
     // wrote before pairing stamps existed) is visible to any owner
     // pairing, not just to 'legacy' itself. Strict equality split the
     // owner's fact pool across their own browsers.
-    const visible = all.filter((f) => ownerMatches(f.pairing || 'legacy', owner));
-    return { facts: visible, total: visible.length, degraded: false };
+    const visibleAll = all.filter((f) => ownerMatches(f.pairing || 'legacy', owner));
+    const visible = visibleAll.filter((f) => !f.deleted);
+    return { facts: visible, total: visible.length, degraded: false, tombstones: visibleAll.filter((f) => f.deleted) };
   } catch (err) {
     // ERR-L6: a Firestore failure used to return an empty list — the
     // caller could not tell "no facts" from "the cloud is down", and a
@@ -1006,8 +1012,7 @@ export async function migrateOwnerPairingFactsToLegacy(ownerKey = 'legacy'): Pro
   let moved = 0;
   for (const fact of visible) {
     if (fact.pairing !== owner) continue;
-    await upsertFact({ ...fact, pairing: 'legacy' });
-    moved++;
+    if (await upsertFact({ ...fact, pairing: 'legacy' })) moved++;
   }
   return moved;
 }
@@ -1032,6 +1037,7 @@ export async function upsertFact(fact: Fact): Promise<boolean> {
           createdAtMs: fact.createdAtMs || Date.now(),
           updatedAtMs: fact.updatedAtMs || Date.now(),
           pairing: fact.pairing || 'legacy',
+          deleted: false,
         }),
         { merge: true },
       );
@@ -1058,7 +1064,7 @@ export async function deleteFact(factId: string): Promise<boolean> {
     // upsertFact) — setUserMemory must not claim success when the
     // cloud delete failed and the fact will resurrect on next read.
     if (!db || !uid || !factId) return false;
-    await factsRef(db, uid).doc(factId).delete();
+    await factsRef(db, uid).doc(factId).set({ deleted: true, deletedAtMs: Date.now(), updatedAtMs: Date.now() }, { merge: true });
     return true;
   } catch {
     // best-effort — never throws
@@ -1336,14 +1342,12 @@ export async function syncDown(ownerKey = 'legacy'): Promise<SyncDownResult> {
     // append was resurrected from the stale `fresh` list.
     const factLockOwner = isOwnerKey(owner) ? 'legacy' : owner;
     await withMemoryWriteLock(`memory:${factLockOwner}`, async () => {
-      const { facts: cloudFacts, degraded: factsDegraded } = await listFactsPaged(owner);
-      if (factsDegraded) {
-        degraded = true;
-        return;
-      }
+      const { facts: cloudFacts, degraded: factsDegraded, tombstones } = await listFactsPaged(owner);
+      if (factsDegraded) { degraded = true; return; }
       const localFacts = await readOwnerMemoryFacts(owner);
       const have = new Set(localFacts);
-      const fresh = cloudFacts.map((f) => f.text.trim()).filter((t) => t && !have.has(t));
+      const tombstoned = new Set((tombstones ?? []).map((f) => f.text.trim()));
+      const fresh = cloudFacts.map((f) => f.text.trim()).filter((t) => t && !have.has(t) && !tombstoned.has(t));
       out.facts = await appendLocalMemoryFactsLocked(fresh, owner);
     });
 
@@ -1511,14 +1515,15 @@ export async function syncUp(ownerKey = 'legacy'): Promise<SyncUpResult> {
     let degraded = false;
     let failed = false;
     const localFacts = await readOwnerMemoryFactsWithMtime(owner);
-    const { facts: cloudFacts, degraded: factsDegraded } = await listFactsPaged(owner);
-    if (factsDegraded) {
-      degraded = true;
-    } else {
+    const { facts: cloudFacts, degraded: factsDegraded, tombstones } = await listFactsPaged(owner);
+    if (factsDegraded) { degraded = true; } else {
+      const tombstoneIds = new Set((tombstones ?? []).map((f) => f.id));
+      const tombstoneTexts = new Set((tombstones ?? []).map((f) => f.text.trim()));
       const cloudById = new Map(cloudFacts.map((f) => [f.id, f]));
       const cloudByText = new Map(cloudFacts.map((f) => [f.text, f]));
       for (const text of localFacts.facts) {
         const id = factIdForText(text);
+        if (tombstoneIds.has(id) || tombstoneTexts.has(text)) continue;
         const existing = cloudById.get(id) || cloudByText.get(text);
         // Same text already in the cloud — nothing changed, no bump (L95).
         if (existing) continue;

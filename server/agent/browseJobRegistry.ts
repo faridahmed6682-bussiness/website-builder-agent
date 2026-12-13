@@ -60,8 +60,15 @@ let browseJobsLoadPromise: Promise<void> | null = null;
 
 function pruneBrowseJobs(nowMs = Date.now()): void {
   for (const [id, rec] of browseJobs) {
-    if (nowMs - rec.createdAtMs > BROWSE_JOB_RECORD_TTL_MS) browseJobs.delete(id);
+    if (!Number.isFinite(rec.createdAtMs) || rec.createdAtMs > nowMs + 300_000 || nowMs - rec.createdAtMs > BROWSE_JOB_RECORD_TTL_MS) browseJobs.delete(id);
   }
+  while (browseJobs.size > BROWSE_JOBS_MAX_RECORDS) {
+    const oldest = [...browseJobs.entries()].sort((a, b) => a[1].createdAtMs - b[1].createdAtMs)[0];
+    if (!oldest) break; browseJobs.delete(oldest[0]);
+  }
+}
+function validWorkerUrl(u: string): boolean {
+  return u.length <= 512 && /^https?:\/\/[A-Za-z0-9.-]+(?::\d+)?$/.test(u); // bare host, no path/creds; URL came from server env at record time
 }
 
 async function loadBrowseJobs(): Promise<void> {
@@ -93,7 +100,7 @@ async function doLoadBrowseJobs(): Promise<void> {
       for (const [id, rec] of Object.entries(parsed as Record<string, unknown>)) {
         if (rec && typeof rec === 'object'
           && typeof (rec as Record<string, unknown>).workerUrl === 'string'
-          && typeof (rec as Record<string, unknown>).createdAtMs === 'number') {
+          && typeof (rec as Record<string, unknown>).createdAtMs === 'number' && validWorkerUrl((rec as Record<string, unknown>).workerUrl as string)) {
           next.set(id, {
             jobId: id,
             pairingId: typeof (rec as Record<string, unknown>).pairingId === 'string'
@@ -152,14 +159,10 @@ async function doSaveBrowseJobs(): Promise<void> {
  * (a worker re-issuing an id is the same job); oldest records drop
  * past the cap. */
 export async function recordBrowseJob(jobId: string, pairingId: string | null, workerUrl: string): Promise<void> {
-  if (!jobId || !workerUrl) return;
+  if (!jobId || jobId.length > 256 || !validWorkerUrl(workerUrl)) return;
   await loadBrowseJobs();
   browseJobs.set(jobId, { jobId, pairingId: pairingId ?? null, workerUrl, createdAtMs: Date.now() });
-  if (browseJobs.size > BROWSE_JOBS_MAX_RECORDS) {
-    // The size guard above guarantees the map is non-empty here.
-    const oldest = [...browseJobs.entries()].sort((a, b) => a[1].createdAtMs - b[1].createdAtMs)[0];
-    browseJobs.delete(oldest[0]);
-  }
+  pruneBrowseJobs();
   await saveBrowseJobs();
 }
 

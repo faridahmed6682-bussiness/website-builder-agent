@@ -14,6 +14,7 @@ import { formatMemoryUsage } from '../agent/memoryInstrumentation.ts';
 import { createWorkerApp, resolveWorkerSecret } from './internalRoutes.ts';
 import { wireWorkerExecutors } from './wireExecutors.ts';
 import { closeMcpExecutor } from './mcpExecutor.ts';
+import { killActiveVerifyTrees } from './verifyExecutor.ts';
 
 /** Port resolution identical to server.ts resolvePort (flag > PORT
  * > 3000). Duplicated deliberately: importing server.ts would
@@ -84,8 +85,11 @@ export function startWorker(opts: { secret?: string } = {}): http.Server {
   server.requestTimeout = 0;
   server.headersTimeout = 65_000;
   const port = resolveWorkerPort();
+  let listening = false;
   server.on('error', (err) => {
     console.error('[worker] HTTP server error:', scrubKeyMaterial(String(err)));
+    // A06-L2: listen failure must exit for platform restart.
+    if (!listening) process.exit(1);
   });
   let shuttingDown = false;
   const shutdown = (signal: string): void => {
@@ -97,6 +101,7 @@ export function startWorker(opts: { secret?: string } = {}): http.Server {
     // P12 §3: close MCP children explicitly — credential-holding
     // processes must not rely on parent death / stdin EOF. Raced
     // so a hung close cannot block exit past the grace timer.
+    killActiveVerifyTrees();
     void Promise.race([
       closeMcpExecutor().catch(() => undefined),
       new Promise((resolve) => setTimeout(resolve, 8_000)),
@@ -112,6 +117,7 @@ export function startWorker(opts: { secret?: string } = {}): http.Server {
     'secret' in opts ? opts.secret : process.env.WORKER_SHARED_SECRET,
   ) !== undefined;
   server.listen(port, '0.0.0.0', () => {
+    listening = true;
     console.log(`[worker] role=worker executors=wired listening on port ${String(port)} (shared secret ${secretConfigured ? 'configured' : 'NOT configured (missing or <32 chars) — internal POSTs will refuse'})`);
   });
   return server;

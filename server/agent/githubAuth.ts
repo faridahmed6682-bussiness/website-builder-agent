@@ -55,6 +55,7 @@ import { getCloudUid, getFirestoreDb } from './durableMemory.ts';
 import { isOwnerPairing, isPairingRevoked } from './pairingRegistry.ts';
 import { getWithReadTimeout } from './userKeyPools.ts';
 import { isDeployedEnvironment, unlinkIfExists } from './googleSignIn.ts';
+import { atomicWriteFile } from './atomicFile.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const TOKEN_FILE = path.join(DATA_DIR, 'github-token.enc.json');
@@ -556,7 +557,8 @@ async function writeStoredGitHubToken(
     warning = 'GitHub connected, but the token was saved locally only (no cloud storage configured) — it will not survive a redeploy.';
   }
   await fs.mkdir(DATA_DIR, { recursive: true });
-  await fs.writeFile(tokenFileFor(pairing), JSON.stringify(file, null, 2), { mode: 0o600 });
+  await atomicWriteFile(tokenFileFor(pairing), JSON.stringify(file, null, 2));
+  await fs.chmod(tokenFileFor(pairing), 0o600).catch(() => {});
   return warning ? { ...meta, warning } : meta;
 }
 

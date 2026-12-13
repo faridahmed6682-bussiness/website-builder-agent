@@ -47,6 +47,7 @@ import {
   isFreeAiConfigured,
   isFreeAiKeyId,
 } from './freeAi.ts';
+import { cancelResponseBody, readCappedJson } from './cappedBody.ts';
 
 export type FreeToolCalling = 'native' | 'emulated' | 'none';
 export type FreeServeVisitors = 'allowed' | 'caution' | 'blocked' | 'unknown';
@@ -1060,11 +1061,11 @@ export async function discoverFreeProviderModels(
       signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS),
     });
     if (!res.ok) {
-      await res.text().catch(() => '');
+      await cancelResponseBody(res);
       discoveryCache.set(p.id, { atMs: nowMs, models: [], failed: true });
       return [];
     }
-    const payload: unknown = await res.json().catch(() => null);
+    const payload: unknown = await readCappedJson(res);
     const models = parseDiscoveredModels(p, payload);
     discoveryCache.set(p.id, { atMs: nowMs, models, failed: models.length === 0 });
     return models;
@@ -1335,14 +1336,14 @@ export async function freeProviderChatOnce(opts: {
         if (!res.ok) {
           lastStatus = res.status;
           const retryAfter = Number(res.headers.get('retry-after'));
-          await res.text().catch(() => ''); // drain; body never logged/returned
+          await cancelResponseBody(res); // cancel, never drain (A14-H1)
           noteFreeProviderFailure(p.id, {
             status: res.status,
             retryAfterSeconds: Number.isFinite(retryAfter) && retryAfter > 0 ? Math.ceil(retryAfter) : undefined,
           }, env);
           break; // breaker noted; next model/lane
         }
-        const data: unknown = await res.json().catch(() => null);
+        const data: unknown = await readCappedJson(res);
         const choice = (data as { choices?: Array<{ message?: { content?: unknown }; finish_reason?: unknown }> } | null)
           ?.choices?.[0];
         const text = contentToText(choice?.message?.content);

@@ -472,6 +472,17 @@ export function readSearchConsoleEnvConfig(): SearchConsoleMcpConfig {
   const siteUrl = (process.env.GSC_SITE_URL || '').trim();
   const siteUrls = (process.env.GSC_SITE_URLS || '').trim();
   const filled = [clientId, clientSecret, refreshToken].filter((v) => v.length > 0).length;
+  // A06-L4: env validated like stored credentials (partial trio
+  // keeps its honest partialTrio state below).
+  if (filled === 3 || siteUrl || siteUrls) {
+    try {
+      validateSearchConsoleCredentials({ clientId: filled === 3 ? clientId : '', clientSecret: filled === 3 ? clientSecret : '', refreshToken: filled === 3 ? refreshToken : '', siteUrl, siteUrls });
+      if (siteUrls.length > 8192 || clientSecret.length > 8192 || refreshToken.length > 8192) throw new Error('too long');
+    } catch {
+      console.warn('[mcp] GSC_* env shape invalid — Search Console MCP disabled (fix env)');
+      return { enabled: false, configError: true, source: 'none' };
+    }
+  }
   if (filled === 0) {
     return {
       enabled: false,

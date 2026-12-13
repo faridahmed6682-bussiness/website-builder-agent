@@ -29,6 +29,7 @@ import crypto from 'node:crypto';
 import { getCheckpointsDir, sanitizeCheckpointSessionId, RESUME_STALENESS_MS } from './turnState.ts';
 import { scrubKeyMaterial } from './keyScrub.ts';
 import { ensureSessionAccess } from './sessionOwnership.ts';
+import { atomicWriteFile } from './atomicFile.ts';
 
 // ---------------------------------------------------------------------------
 // State
@@ -827,9 +828,9 @@ export async function saveRepoWorkCheckpoint(state: RepoWorkState): Promise<void
   try {
     const target = resolveRepoWorkCheckpointPath(state.sessionId);
     await fs.mkdir(path.dirname(target), { recursive: true });
-    const tmpPath = `${target}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
-    await fs.writeFile(tmpPath, JSON.stringify(payload, null, 2), 'utf-8');
-    await fs.rename(tmpPath, target);
+    const json = JSON.stringify(payload, null, 2);
+    if (json.length > 1_000_000) { console.warn('[repo-work] checkpoint too large — not persisted'); return; }
+    await atomicWriteFile(target, json);
   } catch (err) {
     console.warn(`[repo-work] Failed to persist checkpoint for ${safeSession}:`, err);
   }
@@ -857,6 +858,7 @@ export async function loadRepoWorkCheckpoint(
   if (pairingId !== undefined && !ensureSessionAccess(sessionId, pairingId)) return null;
   try {
     const target = resolveRepoWorkCheckpointPath(sessionId);
+    if ((await fs.stat(target)).size > 1_000_000) return null;
     const raw = await fs.readFile(target, 'utf-8');
     const parsed: unknown = JSON.parse(raw);
     if (!isRecord(parsed) || !isRecord(parsed.state)) return null;

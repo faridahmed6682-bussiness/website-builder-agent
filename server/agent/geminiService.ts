@@ -28,7 +28,7 @@ import { ownerKeyForPairing, getSessionOwner, ensureSessionAccess, newSessionId,
 import { canonicalizePath } from "./pathSafety.ts";
 import { isSecretBasename } from "./secretDenyList.ts";
 import { fetchAllowlisted, isSsrfRefusal, isPrivateOrReservedIp } from "./ssrfFetch.ts";
-import { readCappedBodyText, readCappedBodyTextOrThrow } from "./cappedBody.ts";
+import { cancelResponseBody, readCappedBodyText, readCappedBodyTextOrThrow, readCappedBytes, readCappedJson } from "./cappedBody.ts";
 import { recordLesson } from "./lessons.ts";
 import { createJob } from "./jobs.ts";
 import { chatOnce, cheapChain, pickPlanningEffort } from "./llmClient.ts";
@@ -465,6 +465,8 @@ interface BackgroundTask {
   finishedAt?: number;
   exitCode?: number | null;
   output: string;
+  outputChunks?: string[];
+  outputChars?: number;
   /** True once older output was dropped by the F2 cap. */
   outputTruncated?: boolean;
   process?: ChildProcess;
@@ -560,13 +562,23 @@ function backgroundTaskVisibleTo(task: BackgroundTask, ownerKey: string): boolea
  * keeps each append O(cap) instead of O(total output ever). */
 function appendTaskOutput(task: BackgroundTask, chunk: string): void {
   if (!chunk) return;
-  const next = task.output + chunk;
-  if (next.length <= BACKGROUND_TASK_MAX_OUTPUT_CHARS) {
-    task.output = next;
-    return;
+  // A14-L5: chunk array + join-on-read (no O(cap) copy per chunk).
+  if (!task.outputChunks) { task.outputChunks = task.output ? [task.output] : []; task.outputChars = task.output.length; task.output = ''; }
+  let c = chunk;
+  if (c.length > BACKGROUND_TASK_MAX_OUTPUT_CHARS) { c = c.slice(-BACKGROUND_TASK_MAX_OUTPUT_CHARS); task.outputTruncated = true; }
+  task.outputChunks.push(c); task.outputChars = (task.outputChars ?? 0) + c.length;
+  while ((task.outputChars ?? 0) > BACKGROUND_TASK_MAX_OUTPUT_CHARS && task.outputChunks.length > 0) {
+    const excess: number = (task.outputChars ?? 0) - BACKGROUND_TASK_MAX_OUTPUT_CHARS;
+    const first = task.outputChunks[0];
+    task.outputTruncated = true;
+    if (first.length <= excess) { task.outputChunks.shift(); task.outputChars = (task.outputChars ?? 0) - first.length; }
+    else { task.outputChunks[0] = first.slice(excess); task.outputChars = (task.outputChars ?? 0) - excess; }
   }
-  task.output = next.slice(-BACKGROUND_TASK_MAX_OUTPUT_CHARS);
-  task.outputTruncated = true;
+}
+function taskOutput(task: BackgroundTask): string {
+  if (!task.outputChunks) return task.output;
+  task.output = task.outputChunks.join(''); task.outputChunks = undefined; task.outputChars = task.output.length;
+  return task.output;
 }
 
 /** Delete finished tasks older than the TTL. Called on every insert
@@ -609,7 +621,7 @@ export function listBackgroundTasks(ownerKey?: string) {
       // R2 MEMORY F2: the full retained output is no longer returned —
       // a chatty daemon's 128 KB per task × N tasks used to come back
       // in one response object. Callers get the tail only.
-      outputTail: task.output.slice(-2000),
+      outputTail: taskOutput(task).slice(-2000),
       outputTruncated: task.outputTruncated === true,
     }));
 }
@@ -633,7 +645,7 @@ export function manageBackgroundTask(action: 'list' | 'status' | 'kill' | 'send_
       startedAt: task.startedAt,
       finishedAt: task.finishedAt,
       exitCode: task.exitCode,
-      output: task.output.slice(-4000),
+      output: taskOutput(task).slice(-4000),
     };
   }
   if (action === 'kill') {
@@ -1932,6 +1944,12 @@ export function scrubbedChildEnv(): Record<string, string | undefined> {
     const prefix = CHILD_ENV_ALLOW_PREFIXES.find((p) => k.startsWith(p));
     if (prefix && !CHILD_ENV_SECRET_SHAPE.test(k.slice(prefix.length))) out[k] = v;
   }
+  // A14-M2: daemon/run_command Node children get an explicit small
+  // heap cap instead of inheriting the server's 256MB (or default
+  // multi-GB when NODE_OPTIONS is absent). Strip any inherited
+  // old-space token, keep other flags.
+  const kept = (out.NODE_OPTIONS ?? '').split(/\s+/).filter((t) => t && !t.startsWith('--max-old-space-size'));
+  out.NODE_OPTIONS = [...kept, '--max-old-space-size=128'].join(' ');
   return out;
 }
 
@@ -5448,7 +5466,7 @@ export async function checkPreviewPage(
         if (ctMismatch) brokenAssets.push({ url: assetRef, status: `content-type mismatch: ${ctMismatch}` });
         if (assetRef.split('?')[0].toLowerCase().endsWith('.js') || assetRef.split('?')[0].toLowerCase().endsWith('.mjs')) {
           try {
-            const jsCode = await aRes.text();
+            const cappedJs = await readCappedBodyText(aRes, 5 * 1024 * 1024); if (cappedJs.truncated) assetsWithUnknownBytes.push(assetRef); const jsCode = cappedJs.text;
             assetBytes = Buffer.byteLength(jsCode, 'utf-8');
             // M35: placeholders hiding in a fetched .js body (TODO,
             // lorem, $0.00, …) are shipped content too — rendered
@@ -5521,7 +5539,7 @@ export async function checkPreviewPage(
         const isJsTarget = /\.m?js$/i.test(t.spec.split('?')[0] || '');
         if (isJsTarget) {
           try {
-            const iCode = await iRes.text();
+            const cappedI = await readCappedBodyText(iRes, 5 * 1024 * 1024); if (cappedI.truncated) assetsWithUnknownBytes.push(t.spec); const iCode = cappedI.text;
             iBytes = Buffer.byteLength(iCode, 'utf-8');
             const esbuild = await import('esbuild');
             await esbuild.transform(iCode, { loader: 'js', format: 'esm' });
@@ -6263,7 +6281,9 @@ export function projectScriptChildEnv(): Record<string, string | undefined> {
  * npm's arborist legitimately needs more than the script bound on
  * large installs, and the semaphore already serialises it. */
 export function installChildEnv(): Record<string, string | undefined> {
-  return scrubbedChildEnv();
+  const env = scrubbedChildEnv();
+  env.NODE_OPTIONS = (env.NODE_OPTIONS ?? '').replace(/--max-old-space-size=\d+/, HEAVY_CHILD_NODE_OPTIONS);
+  return env;
 }
 
 interface HeavyChildOptions {
@@ -7321,7 +7341,7 @@ export async function runTscNoEmit(
       .map((f) => path.relative(projectDir, path.resolve(projectDir, f)).split(path.sep).join('/'))
       .filter((f) => f && !f.startsWith('../')),
   });
-  if (remoteTsc) {
+  if (remoteTsc && !(remoteTsc.exitCode === 0 && remoteTsc.advisory?.length)) {
     if (remoteTsc.exitCode === 0) return { stdout: remoteTsc.stdout };
     const err = new Error(remoteTsc.stderr || remoteTsc.stdout || `tsc exited ${String(remoteTsc.exitCode)}`) as Error & {
       code?: string | number; stdout?: string; stderr?: string; timedOut?: boolean;
@@ -7615,7 +7635,8 @@ export async function runProjectScript(
     timedOut = remote.timedOut === true;
     exitCode = remote.exitCode < 0 ? 1 : remote.exitCode;
     commandLabel = remote.command ?? `npm run ${kind} --`;
-    viaLabel = 'worker service';
+    viaLabel = remote.advisory?.length ? `worker service (advisory, fidelity drops: ${remote.advisory.join(', ')} — not a deterministic pass)` : 'worker service';
+    if (remote.advisory?.length) combined += `\n[advisory verify: fidelity drops ${remote.advisory.join(', ')}; verdict is non-deterministic]`;
   } else {
     const hasLocalNodeModules = await fs.stat(path.join(projectDir, 'node_modules')).then((s) => s.isDirectory()).catch(() => false);
     if (!hasLocalNodeModules || 'noRunner' in runner) {
@@ -8973,7 +8994,7 @@ export async function executeServerTool(
             status: 'running_in_background',
             taskId,
             message: `Started daemon task ${taskId}. Use manage_task to inspect or kill it.`,
-            output: task.output.slice(-1500),
+            output: taskOutput(task).slice(-1500),
           });
         }
 
@@ -9769,33 +9790,36 @@ export async function executeServerTool(
               const outDir = path.resolve(process.cwd(), 'public', 'generated');
               await fs.mkdir(outDir, { recursive: true });
               if (contentType.includes('application/json')) {
-                const json: unknown = await imgRes.json();
+                const json: unknown = await readCappedJson(imgRes, 16 * 1024 * 1024);
                 const data: unknown = typeof json === 'object' && json !== null ? (json as Record<string, unknown>).data : undefined;
                 const item: unknown = Array.isArray(data) ? data[0] : undefined;
                 const itemRec: Record<string, unknown> | null = typeof item === 'object' && item !== null ? item as Record<string, unknown> : null;
-                if (itemRec && typeof itemRec.b64_json === 'string' && itemRec.b64_json) {
+                if (itemRec && typeof itemRec.b64_json === 'string' && itemRec.b64_json && itemRec.b64_json.length <= 14 * 1024 * 1024) {
+                  const decoded = Buffer.from(itemRec.b64_json, 'base64');
+                  if (decoded.length > 10 * 1024 * 1024) throw new Error('generated image exceeds 10 MB cap');
                   const fileName = `${rawName}.png`;
-                  await fs.writeFile(path.join(outDir, fileName), Buffer.from(itemRec.b64_json, 'base64'));
+                  await fs.writeFile(path.join(outDir, fileName), decoded);
                   return { imageUrl: `/generated/${fileName}`, prompt, description: `Generated image asset saved to /generated/${fileName} (FreeLLMAPI)` };
                 }
                 if (itemRec && typeof itemRec.url === 'string' && itemRec.url) {
                   // R3 S01 M-3: provider-returned URL, redirect-safe.
                   const binRes = await fetchAllowlisted(itemRec.url, { signal: AbortSignal.timeout(60000) });
-                  if (binRes.ok) {
-                    const buf = Buffer.from(await binRes.arrayBuffer());
+                  if (binRes.ok && (binRes.headers.get('content-type') || '').startsWith('image/')) {
+                    const buf = await readCappedBytes(binRes, 10 * 1024 * 1024, 'generated image');
                     const fileName = `${rawName}.png`;
                     await fs.writeFile(path.join(outDir, fileName), buf);
                     return { imageUrl: `/generated/${fileName}`, prompt, description: `Generated image asset saved to /generated/${fileName} (FreeLLMAPI)` };
                   }
                 }
               } else if (contentType.startsWith('image/')) {
-                const buf = Buffer.from(await imgRes.arrayBuffer());
+                const buf = await readCappedBytes(imgRes, 10 * 1024 * 1024, 'generated image');
                 const ext = contentType.includes('jpeg') ? 'jpg' : 'png';
                 const fileName = `${rawName}.${ext}`;
                 await fs.writeFile(path.join(outDir, fileName), buf);
                 return { imageUrl: `/generated/${fileName}`, prompt, description: `Generated image asset saved to /generated/${fileName} (FreeLLMAPI)` };
               }
             } else {
+              await cancelResponseBody(imgRes);
               console.warn('FreeLLMAPI image generation failed, falling through:', imgRes.status);
             }
           } catch (imgErr: unknown) {

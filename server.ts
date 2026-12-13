@@ -3,7 +3,8 @@ import type { NextFunction, Request, Response } from 'express';
 import http from 'http';
 import path from 'path';
 import fs from 'fs/promises';
-import { lstatSync, readFileSync, statSync } from 'fs';
+import { createReadStream, lstatSync, readFileSync, statSync } from 'fs';
+import { createGzip } from 'zlib';
 import { exec, execFile } from 'child_process';
 import { promisify } from 'util';
 import { pathToFileURL } from 'url';
@@ -28,7 +29,12 @@ import {
   routeClawHipEvent,
   runLazyCodex,
   serverTools,
-  normalizePackageSpecs
+  normalizePackageSpecs,
+  withHeavyChildSlot,
+  scrubbedChildEnv,
+  projectScriptChildEnv,
+  installChildEnv,
+  tscChildEnv
 } from './server/agent/geminiService.ts';
 import { CODING_SKILLS_REGISTRY, getSkillByName } from './server/agent/skillsRegistry.ts';
 import { getFirebaseStatus, storeFirebaseConfig, deleteFirebaseConfig, parseFirebaseWebConfig, parseGoogleServicesJson, addFirebaseToProject, deployFirebaseHosting } from './server/agent/firebaseConnect.ts';
@@ -62,7 +68,7 @@ import { registerMemoryRoutes } from './server/agent/memoryRoutes.ts';
 import { registerPerChatMemoryRoutes } from './server/agent/perChatMemoryRoutes.ts';
 import { registerHandoffRoutes } from './server/agent/handoffRoutes.ts';
 import { registerMcpConfigRoutes } from './server/mcp/configRoutes.ts';
-import { getMcpManager, getMcpStatusSnapshot } from './server/mcp/index.ts';
+import { getMcpManager, getMcpStatusMode, getMcpStatusSnapshot } from './server/mcp/index.ts';
 import { createVersion, listVersions, restoreVersion } from './server/agent/versions.ts';
 import { readLessons } from './server/agent/lessons.ts';
 import { ensureSessionAccess, ensureSessionOwnersReady, flushSessionOwnersToCloud, ownerKeyForPairing, ownerMatches, getSessionOwner, getSessionOwnerUid, bindSessionUid, canAdoptSessionForUid, adoptSessionForUid, isOwnerKey, newSessionId, filterGitStatusForOwner, filterGitDiffForOwner, pairingFileStem, waitForSessionOwnersHydrated, listSessionOwnerKeys } from './server/agent/sessionOwnership.ts';
@@ -116,6 +122,10 @@ import {
 } from './server/agent/turnState.ts';
 import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, getLiveSnapshot, getLiveHistory, setLiveSessionPaused, isPoolFullError, isLiveTabCapError, isWorkerSessionGoneError, isWorkerPausedError, isDownloadNotFoundError, canAccessLiveSession, canAccessCookieStore, claimCookieStoreOwner, tryClaimCookieStoreOwner, releaseCookieStoreOwner, restoreCookieStoreOwner, sealCookieStoreIfOccupied, getCookieStoreOwner, ensureCookieStoreClaimsReady, flushCookieStoreClaimsToCloud, ensureLiveSessionOwnersReady, readoptLiveSessions, validateLiveSessionCookies, waitForWorkerReady, pingWorker, isWorkerConfigured, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies, getSiteCookiesStatus, importSiteCookies, clearSiteCookies, getLiveSessionCookies, setLiveSessionCookies, liveFindText, liveClearFind, livePageText, uploadLiveFile, listLiveDownloads, getLiveDownload, listLivePopups, adoptLiveSession, listLivePermissions, decideLivePermission, liveReaderText, liveSetViewport, livePagePdf, liveSetAdBlock, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, MAX_LIVE_UPLOAD_BYTES, validateLiveAction, validateLiveInput, base64DecodedByteLength, isValidBase64, contentDispositionAttachment, safeDownloadMimeType, clientSafeErrorMessage, isLargeLiveTransferBusyError, listCookieStoreClaimOwners, listLiveSessionOwnerKeys } from './server/agent/browserWorker.ts';
 import { initDurableRegistries } from './server/agent/durableRegistries.ts';
+import { flushFileStoreMirrors, initFileStoreMirrors } from './server/agent/fileStoreMirror.ts';
+import { flushFreeTierCaps } from './server/agent/freeTierCaps.ts';
+import { flushDirectCache } from './server/agent/directTools.ts';
+import { flushTurnCheckpointCloudWrites } from './server/agent/turnState.ts';
 import { initDurableTurnStore, pruneDiskTurnCheckpoints, pruneDurableTurnCheckpoints } from './server/agent/durableTurnStore.ts';
 import { translateLivePage, normalizeTranslateLang } from './server/agent/liveTranslate.ts';
 import { registerLiveTabs } from './server/agent/liveKeepAlive.ts';
@@ -141,6 +151,21 @@ dotenv.config();
 
 const execPromise = promisify(exec);
 const execFilePromise = promisify(execFile);
+/** A14-M6: shared in-flight budget for large-body routes
+ * (transcribe/TTS/file-write): max 3 concurrent, 503 beyond. */
+let largeBodyInFlight = 0;
+export const LARGE_BODY_MAX_CONCURRENT = 3;
+function largeBodyGuard(_req: Request, res: Response, next: NextFunction): void {
+  if (largeBodyInFlight >= LARGE_BODY_MAX_CONCURRENT) {
+    res.status(503).json({ success: false, error: 'Server busy with large uploads — try again shortly.' });
+    return;
+  }
+  largeBodyInFlight += 1;
+  let released = false;
+  const release = (): void => { if (!released) { released = true; largeBodyInFlight -= 1; } };
+  res.once('finish', release); res.once('close', release);
+  next();
+}
 
 // Path-confinement helper (LOW bug: `absolutePath.startsWith(process.cwd())`
 // is a prefix check, not a directory check — a sibling like
@@ -587,17 +612,19 @@ function toStringArrayMap(value: unknown): Record<string, string[]> | undefined 
   return out;
 }
 
+export const MAX_CHAT_KEYS = 500;
+export const MAX_CHAT_MESSAGES = 1000;
 function parseKeyConfigs(raw: unknown[]): KeyConfig[] {
   const out: KeyConfig[] = [];
-  for (const item of raw) {
+  for (const item of raw.slice(0, MAX_CHAT_KEYS)) {
     if (!isRecord(item)) continue;
     out.push({
-      id: strVal(item.id),
+      id: strVal(item.id).slice(0, 256),
       provider: strVal(item.provider) as ApiProviderId,
-      name: strVal(item.name),
+      name: strVal(item.name).slice(0, 256),
       apiKey: strVal(item.apiKey),
-      model: strVal(item.model),
-      baseUrl: typeof item.baseUrl === 'string' ? item.baseUrl : undefined,
+      model: strVal(item.model).slice(0, 256),
+      baseUrl: typeof item.baseUrl === 'string' ? item.baseUrl.slice(0, 2048) : undefined,
       isActive: Boolean(item.isActive),
       rpmLimit: typeof item.rpmLimit === 'number' ? item.rpmLimit : 15,
       projectId: item.projectId as string | undefined,
@@ -648,11 +675,11 @@ export function parseOrchestratedChatRequest(body: Record<string, unknown>): Orc
   const outputFormat = outFmt === 'auto' || outFmt === 'markdown' || outFmt === 'json' ? outFmt : undefined;
   const liveTabs = Array.isArray(body.liveTabs)
     ? body.liveTabs
-        .filter((t): t is Record<string, unknown> => isRecord(t) && typeof t.id === 'string')
+        .slice(0, 16).filter((t): t is Record<string, unknown> => isRecord(t) && typeof t.id === 'string')
         .map((t) => ({ id: String(t.id), url: typeof t.url === 'string' ? t.url : undefined }))
     : undefined;
   return {
-    messages: Array.isArray(body.messages) ? stripDataUrlImagesFromMessages(body.messages) : [],
+    messages: Array.isArray(body.messages) ? stripDataUrlImagesFromMessages(body.messages.slice(-MAX_CHAT_MESSAGES)) : [],
     mode: typeof body.mode === 'string' ? body.mode : undefined,
     userKeys: Array.isArray(body.userKeys) ? parseKeyConfigs(body.userKeys) : undefined,
     keys: Array.isArray(body.keys) ? parseKeyConfigs(body.keys) : undefined,
@@ -1016,7 +1043,7 @@ export async function startServer() {
   // hand edit — up to a few MB). It gets its own 10 MB parser,
   // registered before the global one; body-parser skips the second
   // parse once req._body is set.
-  app.post('/api/tools/file-write', express.json({ limit: '10mb' }));
+  app.post('/api/tools/file-write', largeBodyGuard, express.json({ limit: '10mb' }));
   // R2 MEMORY F5: the old global limit was 50 MB — one oversized
   // body allocated a 50 MB string plus a parsed object graph (~2–3×
   // the JSON size) transiently, ~100–150 MB against ~174 MB of
@@ -1729,7 +1756,9 @@ export async function startServer() {
   app.get('/api/mcp/status', toAsyncHandler(async (req, res) => {
     if (!isOwnerRequest(req)) return res.status(403).json({ success: false, error: 'Owner only.' });
     const identity = await getGoogleIdentity(resolvePairingId(req)).catch(() => null);
-    res.json({ success: true, servers: getMcpStatusSnapshot(identity?.uid ?? null) });
+    // A06-L3: report worker mode; snapshot only an admin identity's
+    // uid (the authorised identity), never a different account's.
+    res.json({ success: true, mode: getMcpStatusMode(), servers: getMcpStatusSnapshot(identity?.role === 'admin' ? identity.uid : null) });
   }));
 
   // D7: readiness probe (public since the server lock was removed
@@ -4788,7 +4817,7 @@ export async function startServer() {
       }
       const command = strVal(bodyRecord(req).command);
       if (!command) return res.status(400).json({ error: 'command is required' });
-      const { stdout, stderr } = await execPromise(command, { cwd: process.cwd(), timeout: 120_000 });
+      const { stdout, stderr } = await withHeavyChildSlot('owner shell', () => execPromise(command, { cwd: process.cwd(), timeout: 120_000, env: scrubbedChildEnv(), maxBuffer: 4 * 1024 * 1024 }));
       res.json({ stdout, stderr });
     } catch (error: unknown) {
       res.status(500).json({ error: errMsg(error), stdout: strField(error, 'stdout'), stderr: strField(error, 'stderr') });
@@ -6650,7 +6679,7 @@ service cloud.firestore {
     }
     next();
   }
-  app.post('/api/voice/transcribe', voiceThrottleGuard, express.raw({ type: 'audio/*', limit: '10mb' }), toAsyncHandler(async (req, res) => {
+  app.post('/api/voice/transcribe', voiceThrottleGuard, largeBodyGuard, express.raw({ type: 'audio/*', limit: '10mb' }), toAsyncHandler(async (req, res) => {
     try {
       // Free tier: no voice model use (R04 §5).
       if (await freeTierOnlyCaller(req)) {
@@ -6786,7 +6815,7 @@ service cloud.firestore {
   // Keys stay server-side (modelChain pool + keyState failover, see
   // server/agent/voiceTts.ts); public since the server lock was removed
   // 2026-12-05, like /api/voice/transcribe.
-  app.post('/api/voice/speak', voiceThrottleGuard, (req, res) => {
+  app.post('/api/voice/speak', voiceThrottleGuard, largeBodyGuard, (req, res) => {
     // Free tier: no voice model use (R04 §5). Checked before any
     // conversation binding or key loading.
     void freeTierOnlyCaller(req).then((gated) => {
@@ -7043,7 +7072,7 @@ service cloud.firestore {
       }
       const validatedPackageName = normalizedNames[0];
       const argv = ['install', '--ignore-scripts', ...(isDev ? ['-D'] : []), validatedPackageName];
-      const { stdout, stderr } = await execFilePromise('npm', argv, { cwd: process.cwd(), timeout: 300_000 });
+      const { stdout, stderr } = await withHeavyChildSlot('npm install route', () => execFilePromise('npm', argv, { cwd: process.cwd(), timeout: 300_000, env: installChildEnv(), maxBuffer: 4 * 1024 * 1024 }));
       res.json({ success: true, message: `Installed ${validatedPackageName}`, stdout, stderr });
     } catch (error: unknown) {
       res.status(500).json({ error: errMsg(error), stderr: strField(error, 'stderr') });
@@ -7060,7 +7089,7 @@ service cloud.firestore {
       if (!isOwnerRequest(req)) {
         return res.status(403).json({ error: 'Compiling the project is available only to the owner browser.', code: OWNER_PAIRING_REQUIRED_CODE });
       }
-      const { stdout, stderr } = await execPromise(`npx tsc --noEmit`, { cwd: process.cwd(), timeout: 180_000 });
+      const { stdout, stderr } = await withHeavyChildSlot('tsc route', () => execPromise(`npx tsc --noEmit`, { cwd: process.cwd(), timeout: 180_000, env: tscChildEnv(), maxBuffer: 4 * 1024 * 1024 }));
       res.json({ success: true, message: 'Compilation succeeded with 0 errors.', stdout, stderr });
     } catch (error: unknown) {
       res.status(400).json({ 
@@ -7086,7 +7115,7 @@ service cloud.firestore {
       if (!isOwnerRequest(req)) {
         return res.status(403).json({ error: 'Linting the project is available only to the owner browser.', code: OWNER_PAIRING_REQUIRED_CODE });
       }
-      const { stdout, stderr } = await execPromise(`npx tsc --noEmit`, { cwd: process.cwd(), timeout: 180_000 });
+      const { stdout, stderr } = await withHeavyChildSlot('tsc route', () => execPromise(`npx tsc --noEmit`, { cwd: process.cwd(), timeout: 180_000, env: tscChildEnv(), maxBuffer: 4 * 1024 * 1024 }));
       res.json({ success: true, message: 'Lint passed successfully.', stdout, stderr });
     } catch (error: unknown) {
       res.status(400).json({ 
@@ -7341,7 +7370,7 @@ service cloud.firestore {
       if (!isOwnerRequest(req)) {
         return res.status(403).json({ error: 'Scanning for vulnerabilities belongs to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
       }
-      const { stdout, stderr } = await execPromise('npm audit --audit-level=moderate || true', { cwd: process.cwd(), timeout: 120_000 });
+      const { stdout, stderr } = await withHeavyChildSlot('npm audit route', () => execPromise('npm audit --audit-level=moderate || true', { cwd: process.cwd(), timeout: 120_000, env: installChildEnv(), maxBuffer: 4 * 1024 * 1024 }));
       res.json({ report: stdout || stderr || 'No vulnerabilities found.' });
     } catch (error: unknown) {
       res.status(500).json({ error: errMsg(error) });
@@ -7846,8 +7875,8 @@ service cloud.firestore {
       if (!isOwnerRequest(req)) {
         return res.status(403).json({ error: 'Verifying the build is available only to the owner browser.', code: OWNER_PAIRING_REQUIRED_CODE });
       }
-      const { stdout: lintOut } = await execPromise('npx tsc --noEmit', { cwd: process.cwd(), timeout: 180_000 });
-      const { stdout: buildOut } = await execPromise('npx vite build', { cwd: process.cwd(), timeout: 300_000 });
+      const { stdout: lintOut } = await withHeavyChildSlot('tsc route', () => execPromise('npx tsc --noEmit', { cwd: process.cwd(), timeout: 180_000, env: tscChildEnv(), maxBuffer: 4 * 1024 * 1024 }));
+      const { stdout: buildOut } = await withHeavyChildSlot('vite build route', () => execPromise('npx vite build', { cwd: process.cwd(), timeout: 300_000, env: projectScriptChildEnv(), maxBuffer: 4 * 1024 * 1024 }));
       res.json({ success: true, lintOutput: lintOut.trim() || 'No TypeScript errors', buildOutput: buildOut.trim() });
     } catch (error: unknown) {
       res.status(500).json({
@@ -8049,6 +8078,22 @@ service cloud.firestore {
     const distPath = path.join(process.cwd(), 'dist');
     // RAM S13 (R11 F6): hashed /assets/* immutable 1y; index.html /
     // sw.js / manifest no-cache (see staticCacheHeaders.ts).
+    // A14-L1: gzip text assets (no compression middleware before).
+    app.use((req, res, next) => {
+      if (req.method !== 'GET' || !/\bgzip\b/.test(String(req.headers['accept-encoding'] ?? ''))) { next(); return; }
+      if (!/\.(?:js|css|html|json|svg|txt|map)$/.test(req.path)) { next(); return; }
+      const filePath = path.join(distPath, req.path === '/' ? 'index.html' : req.path);
+      if (!filePath.startsWith(distPath + path.sep)) { next(); return; }
+      let st;
+      try { st = statSync(filePath); } catch { next(); return; }
+      if (!st.isFile() || st.size < 1024) { next(); return; }
+      const types: Record<string, string> = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html', '.json': 'application/json', '.svg': 'image/svg+xml', '.txt': 'text/plain', '.map': 'application/json' };
+      res.setHeader('Content-Type', types[path.extname(filePath)] ?? 'application/octet-stream');
+      res.setHeader('Content-Encoding', 'gzip');
+      res.setHeader('Vary', 'Accept-Encoding');
+      distStaticSetHeaders(distPath)(res, filePath);
+      createReadStream(filePath).pipe(createGzip()).pipe(res);
+    });
     app.use(express.static(distPath, { setHeaders: distStaticSetHeaders(distPath) }));
     app.get('*', (req, res) => {
       // A missing asset must 404, not return SPA HTML 200 (stale tab
@@ -8160,6 +8205,7 @@ service cloud.firestore {
       })().catch(() => undefined);
     }
   });
+  await initFileStoreMirrors(); // A20-H5 restore file stores before registries/jobs load
   await initDurableRegistries();
   // FreeAI free tier (S3): hydrate persisted daily counters from
   // the Firestore mirror in the background; the chat route awaits
@@ -8274,48 +8320,32 @@ service cloud.firestore {
         if (timer) clearTimeout(timer);
       }
     };
-    try {
-      await withTimeout(closeAllVoiceLiveSessions(), 'close voice live sessions');
-    } catch (e) {
-      console.error('[shutdown] Failed to close voice live sessions:', e);
-    }
-    // RAM Wave2 S02: close MCP child processes too — closeAll()
-    // existed but nothing called it, so credential-holding MCP
-    // children relied on parent death / stdin EOF. Raced with the
-    // same grace timeout; a hung child close cannot block exit.
-    try {
-      await withTimeout(getMcpManager().closeAll(), 'close MCP servers');
-    } catch (e) {
-      console.error('[shutdown] Failed to close MCP servers:', e);
-    }
-    try {
-      await withTimeout(flushStoreSave(), 'flush nexus store');
-    } catch (e) {
-      console.error('[shutdown] Failed to flush nexus store:', e);
-    }
-    // MEM-L6: flush the persisted usage ledger too, or the last turns'
-    // usage never reaches disk on a clean shutdown.
-    try {
-      await withTimeout(flushPersistedUsage(), 'flush persisted usage');
-    } catch (e) {
-      console.error('[shutdown] Failed to flush persisted usage:', e);
-    }
-    // S14 F5: flush the debounced build-cache persist too, or a build
-    // cached within ~5 s of a redeploy is silently lost.
-    try {
-      await withTimeout(flushBuildCache(), 'flush build cache');
-    } catch (e) {
-      console.error('[shutdown] Failed to flush build cache:', e);
-    }
-    httpServer.close(() => {
-      console.log('[shutdown] HTTP server closed.');
-      // R2-P1-S14-L8: re-flush here too — a build cached during the
-      // grace window arms a fresh debounced timer that no second flush
-      // ever collected before.
-      void withTimeout(flushBuildCache(), 'flush build cache (final)')
-        .catch(() => undefined)
-        .finally(() => process.exit(0));
+    // A20-M12: stop accepting first, flush everything in parallel
+    // under one deadline, log what did not complete.
+    httpServer.close(() => console.log('[shutdown] HTTP server closed.'));
+    const flushes: Array<[string, () => Promise<unknown>]> = [
+      ['voice live sessions', () => closeAllVoiceLiveSessions()],
+      ['MCP servers', () => getMcpManager().closeAll()],
+      ['nexus store', () => flushStoreSave()],
+      ['persisted usage', () => flushPersistedUsage()],
+      ['build cache', () => flushBuildCache()],
+      ['direct cache', () => flushDirectCache()],
+      ['free tier', () => flushFreeTierCaps()],
+      ['turn checkpoints', () => flushTurnCheckpointCloudWrites()],
+      ['pairing registry', () => flushPairingRegistryToCloud()],
+      ['session owners', () => flushSessionOwnersToCloud()],
+      ['cookie claims', () => flushCookieStoreClaimsToCloud()],
+      ['file store mirrors', () => flushFileStoreMirrors()],
+    ];
+    const results = await Promise.allSettled(flushes.map(async ([label, fn]) => {
+      const r = await withTimeout(fn(), label);
+      if (r === undefined) throw new Error('timed out');
+      return label;
+    }));
+    results.forEach((r, i) => {
+      if (r.status === 'rejected') console.error(`[shutdown] flush did not complete: ${flushes[i][0]}`, r.reason instanceof Error ? r.reason.message : '');
     });
+    process.exit(0);
   };
   process.once('SIGTERM', () => void gracefulShutdown('SIGTERM'));
   process.once('SIGINT', () => void gracefulShutdown('SIGINT'));

@@ -111,7 +111,11 @@ export async function initServerAuth(): Promise<string> {
   let existing: string | null = null;
   try {
     existing = await fs.readFile(TOKEN_FILE, 'utf-8');
-  } catch { /* no token file yet — generate one below */ }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+      throw new Error('Server auth token file exists but is unreadable — refusing to generate/overwrite a new token.');
+    }
+  }
   if (existing !== null) {
     const saved = existing.trim();
     if (saved.length >= 32) {

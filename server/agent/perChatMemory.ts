@@ -30,6 +30,7 @@ import {
 } from './durableMemory.ts';
 import { ensureSessionAccess, isOwnerKey, ownerMatches } from './sessionOwnership.ts';
 import { chatOnce, cheapChain } from './llmClient.ts';
+import { atomicWriteFile } from './atomicFile.ts';
 
 // ---------------------------------------------------------------------------
 // Shape (verbatim contract, schemaVersion 1)
@@ -203,7 +204,7 @@ function toPerChatMemory(
       .slice(0, MAX_OPEN_ITEMS),
     summarizedUpToMs: num(d.summarizedUpToMs),
     summarizedTurnCount: num(d.summarizedTurnCount),
-    updatedAtMs: num(d.updatedAtMs),
+    updatedAtMs: Math.min(num(d.updatedAtMs), Date.now() + 300_000),
     schemaVersion: 1,
     pairing: typeof d.pairing === 'string' ? d.pairing : undefined,
   };
@@ -304,7 +305,7 @@ async function readLocalMemory(conversationId: string): Promise<PerChatMemory | 
 async function writeLocalMemory(memory: PerChatMemory): Promise<void> {
   try {
     await fs.mkdir(CHATS_DIR, { recursive: true });
-    await fs.writeFile(memoryFilePath(memory.conversationId), JSON.stringify(memory, null, 2), 'utf-8');
+    await atomicWriteFile(memoryFilePath(memory.conversationId), JSON.stringify(memory, null, 2));
     // MEM-L2 follow-up: the first hash-file write retires the pre-hash
     // legacy .memory.json (see memory.ts saveChatTurn) — best-effort.
     // L1: gated like the read fallback — never unlink a legacy file
@@ -343,7 +344,7 @@ async function readCloudMemory(conversationId: string): Promise<PerChatMemory | 
   try {
     const db = getFirestoreDb();
     const uid = getCloudUid();
-    if (!db || !uid || !conversationId) return null;
+    if (!db || !uid || !/^[A-Za-z0-9_-]{1,256}$/.test(conversationId)) return null;
     const snap = await memoryRef(db, uid, conversationId).get();
     if (!snap.exists) return null;
     return toPerChatMemory(conversationId, snap.data() ?? {});
@@ -396,14 +397,14 @@ async function writeCloudMemory(memory: PerChatMemory): Promise<void> {
           : null;
         // Last-writer-wins: never blind-overwrite from a stale read.
         if (current && current.updatedAtMs >= memory.updatedAtMs) return;
-        tx.set(ref, cleanData, { merge: true });
+        tx.set(ref, cleanData, { merge: false });
       });
       return;
     }
     const current = await readCloudMemory(memory.conversationId);
     // Last-writer-wins: never blind-overwrite from a stale read.
     if (current && current.updatedAtMs >= memory.updatedAtMs) return;
-    await ref.set(cleanData, { merge: true });
+    await ref.set(cleanData, { merge: false });
   } catch {
     // best-effort — never throws
   }

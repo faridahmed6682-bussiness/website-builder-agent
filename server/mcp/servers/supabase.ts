@@ -360,6 +360,10 @@ export function readSupabaseEnvConfig(): SupabaseMcpConfig {
   const projectRef = (process.env.SUPABASE_PROJECT_REF || '').trim();
   const readOnly = (process.env.SUPABASE_MCP_ALLOW_WRITES || '').trim().toLowerCase() !== '1';
   if (!token) return { enabled: false, readOnly, source: 'none' };
+  if (!/^sbp_[A-Za-z0-9]+$/.test(token) || (projectRef && !/^[a-z0-9][a-z0-9-]{0,63}$/.test(projectRef))) {
+    console.warn('[mcp] SUPABASE_ACCESS_TOKEN/SUPABASE_PROJECT_REF env shape invalid — Supabase MCP disabled (fix env)');
+    return { enabled: false, readOnly: true, configError: true, source: 'none' };
+  }
   return {
     enabled: true,
     accessToken: token,

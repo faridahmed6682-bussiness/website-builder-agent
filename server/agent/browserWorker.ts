@@ -10,7 +10,8 @@ import { getServerAuthToken, SERVER_AUTH_COOKIE, PAIRING_COOKIE } from "../auth.
 import { isOwnerPairing } from './pairingRegistry.ts';
 import { fetchUrlRefusal } from './ssrfFetch.ts';
 import { isOwnerKey, ownerMatches, LEGACY_OWNER } from './sessionOwnership.ts';
-import type { CloudMirror } from './cloudMirror.ts';
+import { CoalescingMirrorSaver, type CloudMirror, type MirrorFlushStatus } from './cloudMirror.ts';
+import { atomicWriteFileSync, preserveCorruptFile, readFileSyncCapped } from './atomicFile.ts';
 export interface WorkerConfig {
   primaryUrl: string;
   secondaryUrl: string;
@@ -1198,7 +1199,7 @@ function liveOwnersSnapshot(): LiveSessionOwnersSnapshot {
 function readLiveOwnersFileSnapshot(): { owners: LiveSessionOwnersSnapshot; mtimeMs: number } | null {
   const file = liveSessionOwnersFilePath();
   try {
-    const parsed: unknown = JSON.parse(fs.readFileSync(file, 'utf-8'));
+    const parsed: unknown = JSON.parse(readFileSyncCapped(file));
     let mtimeMs = 0;
     try {
       mtimeMs = fs.statSync(file).mtimeMs;
@@ -1235,10 +1236,7 @@ function readLiveOwnersFileSnapshot(): { owners: LiveSessionOwnersSnapshot; mtim
 function writeLiveOwnersFile(snapshot: LiveSessionOwnersSnapshot): void {
   try {
     const file = liveSessionOwnersFilePath();
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    const tmp = `${file}.tmp-${String(process.pid)}`;
-    fs.writeFileSync(tmp, JSON.stringify(snapshot, null, 2), 'utf-8');
-    fs.renameSync(tmp, file);
+    atomicWriteFileSync(file, JSON.stringify(snapshot, null, 2));
   } catch (err: unknown) {
     console.error('[browser] Failed to persist live-session owners (in-memory record kept):', err);
   }
@@ -1271,20 +1269,16 @@ function saveLiveSessionOwners(): void {
 /** R2-P2-S07-H2: append one cloud save to the serial chain (same
  * shape as pairingRegistry) so a slow earlier save can never complete
  * after a newer one and regress the whole-document cloud record. */
+const liveOwnersSaver = new CoalescingMirrorSaver<LiveSessionOwnersSnapshot>();
 function queueLiveOwnersCloudSave(snapshot: LiveSessionOwnersSnapshot, updatedAtMs: number): void {
-  const mirror = liveOwnersMirror;
-  if (!mirror) return;
-  const copy = JSON.parse(JSON.stringify(snapshot)) as LiveSessionOwnersSnapshot;
-  const prev = pendingLiveOwnersCloudSave ?? Promise.resolve();
-  pendingLiveOwnersCloudSave = prev
-    .catch(() => undefined)
-    .then(() => mirror.save(copy, updatedAtMs))
-    .catch(() => undefined);
+  const mirror = liveOwnersMirror; if (!mirror) return;
+  liveOwnersSaver.enqueue(mirror, snapshot, updatedAtMs);
+  pendingLiveOwnersCloudSave = liveOwnersSaver.promise();
 }
 
 /** Await the latest cloud write kicked off by a live-session mutation.
  * Races a 10 s timer so a hung Firestore can never stall a tab open. */
-export async function flushLiveSessionOwnersToCloud(): Promise<void> {
+export async function flushLiveSessionOwnersToCloud(): Promise<MirrorFlushStatus> {
   // R2-P3-S07-L1: mirror the other registries' flushes — wait
   // (inside one 10 s bound) for an in-flight hydrate first, because
   // the durable copy of a close/start in that window is the
@@ -1301,8 +1295,7 @@ export async function flushLiveSessionOwnersToCloud(): Promise<void> {
     ]).finally(() => { if (timer !== undefined) clearTimeout(timer); });
   };
   if (liveOwnersHydratePromise) await bounded(liveOwnersHydratePromise);
-  const pending = pendingLiveOwnersCloudSave;
-  if (pending) await bounded(pending);
+  return liveOwnersSaver.flush(Math.max(0, deadline - Date.now()));
 }
 
 /** Load the map from the file fallback once per process (sync — the
@@ -1355,12 +1348,14 @@ async function runLiveSessionOwnersHydrate(): Promise<{ settled: boolean; fromCl
   const file = readLiveOwnersFileSnapshot();
   let cloud: { updatedAtMs: number; data: LiveSessionOwnersSnapshot } | null = null;
   let loadFailed = false;
+  let loadOutcome: string | null = null;
   try {
-    cloud = await mirror.load();
+    if (mirror.loadWithOutcome) { const r = await mirror.loadWithOutcome(); cloud = r.record; loadOutcome = r.outcome; }
+    else { cloud = await mirror.load(); loadOutcome = mirror.lastLoadOutcome?.() ?? null; }
   } catch {
     loadFailed = true; // R2-P3-S07-H2: failed load != empty map
   }
-  if (loadFailed) return { settled: false, fromCloud: false };
+  if (loadFailed || loadOutcome === 'unknown') return { settled: false, fromCloud: false }; // A20-H1 unknown != empty
   const now = Date.now();
   const fresh = (owners: LiveSessionOwnersSnapshot): LiveSessionOwnersSnapshot => {
     const out: LiveSessionOwnersSnapshot = {};
@@ -3128,7 +3123,7 @@ export function setCookieStoreOwnersMirrorForTests(mirror: CloudMirror<CookieSto
 function readCookieClaimsFileSnapshot(): { claims: CookieStoreClaims; mtimeMs: number } | null {
   const file = cookieStoreOwnersFilePath();
   try {
-    const parsed: unknown = JSON.parse(fs.readFileSync(file, 'utf-8'));
+    const parsed: unknown = JSON.parse(readFileSyncCapped(file));
     let mtimeMs = 0;
     try {
       mtimeMs = fs.statSync(file).mtimeMs;
@@ -3196,12 +3191,14 @@ async function runCookieStoreClaimsHydrate(): Promise<{ settled: boolean; fromCl
   const file = readCookieClaimsFileSnapshot();
   let cloud: { updatedAtMs: number; data: CookieStoreClaims } | null = null;
   let loadFailed = false;
+  let loadOutcome: string | null = null;
   try {
-    cloud = await mirror.load();
+    if (mirror.loadWithOutcome) { const r = await mirror.loadWithOutcome(); cloud = r.record; loadOutcome = r.outcome; }
+    else { cloud = await mirror.load(); loadOutcome = mirror.lastLoadOutcome?.() ?? null; }
   } catch {
     loadFailed = true; // R2-P3-S07-H2: failed load != unclaimed
   }
-  if (loadFailed) return { settled: false, fromCloud: false };
+  if (loadFailed || loadOutcome === 'unknown') return { settled: false, fromCloud: false }; // A20-H1 unknown != empty
   const hasIntents = cookieClaimsWrittenBeforeHydrate.size > 0
     || cookieClaimsReleasedBeforeHydrate.size > 0;
   if (cookieClaimsWriteSeq !== writeSeqAtStart || hasIntents) {
@@ -3273,7 +3270,7 @@ export function listCookieStoreClaimOwners(): string[] {
  * file already holds it synchronously). Races a 10 s timer so a hung
  * Firestore can never stall a cookie route — the file is the fallback
  * and the next hydrate adopts it up. */
-export async function flushCookieStoreClaimsToCloud(): Promise<void> {
+export async function flushCookieStoreClaimsToCloud(): Promise<MirrorFlushStatus> {
   // R2-P2-S07-H2: wait (inside the same 10 s bound) for an in-flight
   // hydrate first — the durable copy of a claim/release made in that
   // window is the post-merge re-push queued when it settles.
@@ -3288,8 +3285,7 @@ export async function flushCookieStoreClaimsToCloud(): Promise<void> {
     ]).finally(() => { if (timer !== undefined) clearTimeout(timer); });
   };
   if (cookieClaimsHydratePromise) await bounded(cookieClaimsHydratePromise);
-  const pending = pendingCookieClaimsCloudSave;
-  if (pending) await bounded(pending);
+  return cookieClaimsSaver.flush(Math.max(0, deadline - Date.now()));
 }
 
 function loadCookieStoreClaims(): CookieStoreClaims {
@@ -3307,10 +3303,7 @@ function loadCookieStoreClaims(): CookieStoreClaims {
 function writeCookieStoreClaimsFile(snapshot: CookieStoreClaims): void {
   try {
     const file = cookieStoreOwnersFilePath();
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    const tmp = `${file}.tmp-${String(process.pid)}`;
-    fs.writeFileSync(tmp, JSON.stringify(snapshot, null, 2), 'utf-8');
-    fs.renameSync(tmp, file);
+    atomicWriteFileSync(file, JSON.stringify(snapshot, null, 2));
   } catch (err: unknown) {
     console.error('[browser] Failed to persist cookie-store claims (in-memory record kept):', err);
   }
@@ -3337,18 +3330,11 @@ function saveCookieStoreClaims(writtenStore?: CookieStoreKind): void {
 /** R2-P2-S07-H2: append one cloud save to the serial chain (same
  * shape as pairingRegistry) so a slow earlier save can never complete
  * after a newer one and regress the whole-document cloud record. */
+const cookieClaimsSaver = new CoalescingMirrorSaver<CookieStoreClaims>();
 function queueCookieClaimsCloudSave(snapshot: CookieStoreClaims, updatedAtMs: number): void {
-  const mirror = cookieClaimsMirror;
-  if (!mirror) return;
-  const copy: CookieStoreClaims = {
-    google: snapshot.google ? { ...snapshot.google } : null,
-    site: snapshot.site ? { ...snapshot.site } : null,
-  };
-  const prev = pendingCookieClaimsCloudSave ?? Promise.resolve();
-  pendingCookieClaimsCloudSave = prev
-    .catch(() => undefined)
-    .then(() => mirror.save(copy, updatedAtMs))
-    .catch(() => undefined);
+  const mirror = cookieClaimsMirror; if (!mirror) return;
+  cookieClaimsSaver.enqueue(mirror, snapshot, updatedAtMs);
+  pendingCookieClaimsCloudSave = cookieClaimsSaver.promise();
 }
 
 /** The persisted owner of one store, or null when it is unclaimed.

@@ -399,9 +399,9 @@ function parseKey(value: string): Buffer | null {
   return null;
 }
 
-export function deriveKeyPoolEncryptionKey(serverToken: string): Buffer | null {
+export function deriveKeyPoolEncryptionKey(serverToken: string, allowShortLegacy = false): Buffer | null {
   const t = (serverToken || '').trim();
-  if (!t) return null;
+  if (!t || (!allowShortLegacy && t.length < 32)) return null;
   return crypto.createHash('sha256').update(`nexus-key-pool-enc-v1:${t}`).digest();
 }
 
@@ -562,7 +562,7 @@ async function getDecryptionKeys(): Promise<Buffer[]> {
   };
   const envKey = process.env.KEY_POOL_ENCRYPTION_KEY;
   if (envKey) push(parseKey(envKey));
-  push(deriveKeyPoolEncryptionKey(process.env.SERVER_AUTH_TOKEN || ''));
+  push(deriveKeyPoolEncryptionKey(process.env.SERVER_AUTH_TOKEN || '', true)); // legacy decrypt only
   // L6: an unreadable file key yields no candidate here (decryption
   // fails closed to null) — generation is the path that must refuse.
   push(await readExistingFileKey().catch(() => null));
