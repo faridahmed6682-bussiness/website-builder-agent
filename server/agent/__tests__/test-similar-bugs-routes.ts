@@ -217,7 +217,7 @@ await check('M2 debug-analyze guard still confines through the read-ownership ru
 });
 await check('L1 generated-image filenames are unguessable random UUIDs', () => {
   // Extension is format-derived now (image-<uuid>.<ext>), still UUID-named.
-  assert.ok(nexusToolsText.includes('image-${crypto.randomUUID()}.${ext}'), 'nexusTools must name generated images with crypto.randomUUID()');
+  assert.ok(nexusToolsText.includes('image-${sessionTag}-${crypto.randomUUID()}.${ext}'), 'nexusTools must name generated images session-scoped + crypto.randomUUID()');
   assert.ok(!nexusToolsText.includes('image-${String(Date.now())}'), 'nexusTools must not use a Date.now() image name');
   assert.ok(geminiServiceText.includes('img_${crypto.randomUUID()}'), 'geminiService must default image names to crypto.randomUUID()');
   assert.ok(!geminiServiceText.includes('img_${String(Date.now())}'), 'geminiService must not use a Date.now() image name');
