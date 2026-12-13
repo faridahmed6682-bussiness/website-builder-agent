@@ -1235,18 +1235,18 @@ export async function newOAuthState(pairingId?: string | null): Promise<string> 
   }
   await loadOAuthStates();
   pruneOAuthStates();
-  while (oauthStates.size >= OAUTH_STATES_MAX_ENTRIES) {
-    let victim: string | undefined;
-    let victimExpiry = Infinity;
-    for (const [s, rec] of oauthStates) {
-      if (rec.expiry < victimExpiry) { victim = s; victimExpiry = rec.expiry; }
-    }
-    if (victim === undefined) break;
-    oauthStates.delete(victim);
+  // A28-M5: per-pairing cap (3 live states) and refuse at the
+  // global cap instead of evicting another pairing's flow.
+  const bound = pairingId ?? null;
+  let own = 0;
+  for (const rec of oauthStates.values()) if (rec.pairingId === bound) own += 1;
+  if (own >= 3) throw new Error('Too many GitHub connect attempts in progress — please finish or wait a few minutes.');
+  if (oauthStates.size >= OAUTH_STATES_MAX_ENTRIES) {
+    throw new Error('GitHub connect is busy right now — please try again in a few minutes.');
   }
   const state = crypto.randomBytes(24).toString('hex');
   oauthStates.set(state, { expiry: Date.now() + 10 * 60 * 1000, pairingId: pairingId ?? null });
-  await persistOAuthStates();
+  void persistOAuthStates();
   return state;
 }
 

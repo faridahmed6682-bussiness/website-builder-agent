@@ -24,7 +24,8 @@ import path from 'node:path';
 
 export const IMMUTABLE_CACHE_CONTROL = 'public, max-age=31536000, immutable';
 export const NO_CACHE_CONTROL = 'no-cache';
-export const GENERATED_NAMED_CACHE_CONTROL = 'public, max-age=86400';
+export const GENERATED_NAMED_CACHE_CONTROL = 'private, max-age=86400';
+export const GENERATED_IMMUTABLE_CACHE_CONTROL = 'private, max-age=31536000, immutable';
 
 /** Minimal structural type so this module needs no express import. */
 interface HeaderSink {
@@ -61,15 +62,17 @@ export function distCacheControl(filePath: string, distPath: string): string | n
  * `image-<uuid>.<ext>` (nexusTools) and `img_<uuid>.<ext>`
  * (geminiService default). Anything else may be overwritten. */
 export function isUuidGeneratedName(name: string): boolean {
-  return /^(?:image-|img_)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:\.[a-z0-9]+)?$/i.test(
+  return /^(?:image-(?:[0-9a-f]{8}-)?|img_)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:\.[a-z0-9]+)?$/i.test(
     baseName(name),
   );
 }
 
 /** Cache-Control for one file under public/generated/. */
 export function generatedCacheControl(filePath: string): string {
+  // A22-M1/A28-M9: generated images are per-user content — private
+  // cache only, never shared-cacheable.
   return isUuidGeneratedName(filePath)
-    ? IMMUTABLE_CACHE_CONTROL
+    ? GENERATED_IMMUTABLE_CACHE_CONTROL
     : GENERATED_NAMED_CACHE_CONTROL;
 }
 

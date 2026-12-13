@@ -470,6 +470,11 @@ export function listSessionOwnerKeys(): string[] {
   return [...new Set(Object.values(loadOwners()).map((r) => r.owner))];
 }
 
+/** A28-H1: recorded-session count for one owner (quota checks). */
+export function countSessionsForOwner(ownerKey: string): number {
+  return Object.values(loadOwners()).filter((r) => ownerMatches(r.owner, ownerKey)).length;
+}
+
 /** Await the latest cloud write kicked off by a claim/prune (the file
  * already holds it synchronously). Races a 10 s timer so a hung
  * Firestore can never stall a request. */
@@ -630,7 +635,9 @@ function queueOwnersCloudSave(snapshot: SessionOwnersSnapshot, updatedAtMs: numb
   pendingOwnersCloudSave = prev
     .catch(() => undefined)
     .then(() => mirror.save(copy, updatedAtMs))
-    .catch(() => undefined);
+    .catch((err: unknown) => {
+      console.error('[session-owners] Registry cloud save failed:', err instanceof Error ? err.message : String(err));
+    });
 }
 
 /** Reset the in-memory registry (tests only — the file is untouched).
@@ -693,6 +700,18 @@ function sessionHasStoredData(sessionId: string, chatStems?: Set<string>): boole
       fs.statSync(path.join(cwd, 'projects', dir));
       return true;
     } catch { /* no such dir */ }
+    // A01-L5: version snapshots and turn checkpoints are stored
+    // data too — a deleted project/chat with versions left must
+    // not read as unclaimed and be squatted by a known id.
+    for (const rel of [
+      path.join('data', 'versions', dir),
+      path.join('data', 'turn-checkpoints', `${dir}.json`),
+    ]) {
+      try {
+        fs.statSync(path.join(cwd, rel));
+        return true;
+      } catch { /* absent */ }
+    }
   }
   return false;
 }

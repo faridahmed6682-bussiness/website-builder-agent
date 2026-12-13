@@ -83,6 +83,7 @@ export function startWorker(opts: { secret?: string } = {}): http.Server {
   // Verify jobs run minutes; headers still bounded (server.ts parity).
   server.requestTimeout = 0;
   server.headersTimeout = 65_000;
+  server.maxConnections = 256;
   const port = resolveWorkerPort();
   server.on('error', (err) => {
     console.error('[worker] HTTP server error:', scrubKeyMaterial(String(err)));

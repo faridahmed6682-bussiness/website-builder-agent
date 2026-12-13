@@ -69,6 +69,7 @@ import crypto from 'node:crypto';
 import express from 'express';
 import type { Express, NextFunction, Request, RequestHandler, Response } from 'express';
 import { scrubKeyMaterial } from '../agent/keyScrub.ts';
+import { SlidingWindowBuckets } from '../agent/auditPass1Guards.ts';
 
 export type ServiceRole = 'api' | 'worker' | 'all';
 
@@ -631,6 +632,11 @@ function jsonBodyWithCap(limitBytes: number): RequestHandler {
       err.status = status;
       next(err);
     };
+    // A28-M4: body-phase deadline (slowloris bound).
+    const bodyTimer = setTimeout(() => { req.destroy(); fail(408, 'Request body took too long to arrive.'); }, 60_000);
+    bodyTimer.unref();
+    req.once('end', () => clearTimeout(bodyTimer));
+    req.once('close', () => clearTimeout(bodyTimer));
     req.on('data', (chunk: Buffer) => {
       total += chunk.length;
       if (total > limitBytes + 64 * 1024 * 1024) {
@@ -732,39 +738,26 @@ export function registerInternalRoutes(app: Express, opts: InternalRoutesOptions
     log(`[worker] ERROR: WORKER_SHARED_SECRET is missing or shorter than ${String(WORKER_SECRET_MIN_LENGTH)} characters — internal POST routes will refuse every call (401); health remains up.`);
   }
 
-  const rateBuckets = new Map<string, { windowStart: number; count: number }>();
-  // Authenticated-request brake (runs after secretGuard, so an
-  // unauthenticated flood cannot burn the legitimate caller's
-  // budget). Bucket map is hard-bounded: expired entries are pruned
-  // first, then least-recently-used entries are evicted.
-  const rateGuard: RequestHandler = (req, res, next) => {
-    const key = rateKey(req, trustProxy);
+  const rateBuckets = new SlidingWindowBuckets(WORKER_RATE_MAX_BUCKETS);
+  const healthBuckets = new SlidingWindowBuckets(WORKER_RATE_MAX_BUCKETS);
+  // A28-L7: count-and-summarise refusal logs per minute.
+  const refusalLogCounts = new Map<string, { windowStart: number; count: number }>();
+  const logRefusal = (kind: string, line: string): void => {
     const now = Date.now();
-    let bucket = rateBuckets.get(key);
-    if (bucket && now - bucket.windowStart > RATE_WINDOW_MS) {
-      rateBuckets.delete(key);
-      bucket = undefined;
+    const entry = refusalLogCounts.get(kind);
+    if (!entry || now - entry.windowStart > RATE_WINDOW_MS) {
+      refusalLogCounts.set(kind, { windowStart: now, count: 1 });
+      log(line);
+      return;
     }
-    if (!bucket) {
-      if (rateBuckets.size >= WORKER_RATE_MAX_BUCKETS) {
-        for (const [k, v] of rateBuckets) {
-          if (now - v.windowStart > RATE_WINDOW_MS) rateBuckets.delete(k);
-        }
-        while (rateBuckets.size >= WORKER_RATE_MAX_BUCKETS) {
-          const oldest = rateBuckets.keys().next().value as string | undefined;
-          if (oldest === undefined) break;
-          rateBuckets.delete(oldest);
-        }
-      }
-      bucket = { windowStart: now, count: 0 };
-    } else {
-      // Refresh LRU order (Map preserves insertion order).
-      rateBuckets.delete(key);
-    }
-    bucket.count += 1;
-    rateBuckets.set(key, bucket);
-    if (bucket.count > WORKER_RATE_MAX) {
-      log(`[worker] ${req.method} ${req.path} 429`);
+    entry.count += 1;
+    if (entry.count % 100 === 0) log(`${line} (x${String(entry.count)} this minute)`);
+  };
+  const rateGuard: RequestHandler = (req, res, next) => {
+    const verdict = rateBuckets.check([rateKey(req, trustProxy)], WORKER_RATE_MAX, RATE_WINDOW_MS);
+    if (!verdict.allowed) {
+      logRefusal('rate', `[worker] ${req.method} ${req.path} 429`);
+      res.setHeader('Retry-After', String(verdict.retryAfterSeconds));
       res.status(429).json({ error: 'rate limited' });
       return;
     }
@@ -775,7 +768,7 @@ export function registerInternalRoutes(app: Express, opts: InternalRoutesOptions
   // matter how the caller rotates spoofed XFF / source addresses.
   // The correct secret is checked first and always passes, so an
   // attacker flood cannot lock out the legitimate API service.
-  const failedAuth = { windowStart: 0, count: 0 };
+  const failedAuthBuckets = new SlidingWindowBuckets();
   // Auth BEFORE body parsing: an unauthenticated caller must not be
   // able to make the worker buffer a 34 MB JSON body.
   const secretGuard: RequestHandler = (req, res, next) => {
@@ -783,18 +776,14 @@ export function registerInternalRoutes(app: Express, opts: InternalRoutesOptions
       next();
       return;
     }
-    const now = Date.now();
-    if (now - failedAuth.windowStart > RATE_WINDOW_MS) {
-      failedAuth.windowStart = now;
-      failedAuth.count = 0;
-    }
-    failedAuth.count += 1;
-    if (failedAuth.count > WORKER_FAILED_AUTH_MAX) {
-      log(`[worker] ${req.method} ${req.path} 429 (failed-auth brake)`);
+    const verdict = failedAuthBuckets.check(['global'], WORKER_FAILED_AUTH_MAX, RATE_WINDOW_MS);
+    if (!verdict.allowed) {
+      logRefusal('failed-auth', `[worker] ${req.method} ${req.path} 429 (failed-auth brake)`);
+      res.setHeader('Retry-After', String(verdict.retryAfterSeconds));
       res.status(429).json({ error: 'rate limited' });
       return;
     }
-    log(`[worker] ${req.method} ${req.path} 401`);
+    logRefusal('unauthorized', `[worker] ${req.method} ${req.path} 401`);
     res.status(401).json({ error: 'unauthorized' });
   };
 
@@ -803,7 +792,13 @@ export function registerInternalRoutes(app: Express, opts: InternalRoutesOptions
     next();
   };
 
-  app.get('/internal/health', noStore, (_req: Request, res: Response) => {
+  app.get('/internal/health', noStore, (req: Request, res: Response) => {
+    const verdict = healthBuckets.check([rateKey(req, trustProxy)], 600, RATE_WINDOW_MS);
+    if (!verdict.allowed) {
+      res.setHeader('Retry-After', String(verdict.retryAfterSeconds));
+      res.status(429).json({ error: 'rate limited' });
+      return;
+    }
     res.status(200).json({ ok: true, role: 'worker' });
   });
 

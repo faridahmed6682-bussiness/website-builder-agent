@@ -2125,7 +2125,13 @@ export function attachVoiceLive(
     // is signalled over the socket instead: a pre-close error with
     // code 'pool-full', then close 1013. The client fails fast on it
     // instead of burning wake-retries.
-    if (liveSessions.size >= deps.maxSessions || ownSessions >= Math.min(deps.maxSessions, voiceLiveCapFor(ownerKey))) {
+    // A28-M6: reserve one slot of the global pool for the owner —
+    // non-owner pairings in aggregate may hold at most max-1.
+    const isOwnerCaller = voiceLiveCapFor(ownerKey) >= deps.maxSessions;
+    const nonOwnerSessions = [...liveSessions].filter((s) => voiceLiveCapFor(s.getOwnerKey()) < deps.maxSessions).length;
+    if (liveSessions.size >= deps.maxSessions
+      || (!isOwnerCaller && deps.maxSessions >= 4 && nonOwnerSessions >= deps.maxSessions - 1)
+      || ownSessions >= Math.min(deps.maxSessions, voiceLiveCapFor(ownerKey))) {
       wss.handleUpgrade(req, socket, head, (ws) => {
         try {
           ws.send(JSON.stringify({

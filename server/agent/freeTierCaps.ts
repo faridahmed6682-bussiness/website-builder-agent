@@ -380,13 +380,38 @@ function loadState(nowMs: number): FreeTierUsageState {
   return state;
 }
 
+let mirrorTimer: ReturnType<typeof setTimeout> | null = null;
+let mirrorQueuedMs = 0;
+let mirrorSaveInFlight = false;
+let mirrorSaveQueued: { snapshot: FreeTierUsageState; nowMs: number } | null = null;
+
+function persistMirror(nowMs: number): void {
+  const s = loadState(nowMs);
+  if (!mirror || !mirrorHydrated) return;
+  const snapshot = JSON.parse(JSON.stringify(s)) as FreeTierUsageState;
+  if (mirrorSaveInFlight) {
+    mirrorSaveQueued = { snapshot, nowMs };
+    return;
+  }
+  mirrorSaveInFlight = true;
+  const run = (snap: FreeTierUsageState, atMs: number): void => {
+    pendingMirrorSave = (mirror as CloudMirror<FreeTierUsageState>).save(snap, atMs)
+      .catch(() => undefined)
+      .then(() => {
+        const queued = mirrorSaveQueued;
+        mirrorSaveQueued = null;
+        if (queued) run(queued.snapshot, queued.nowMs);
+        else mirrorSaveInFlight = false;
+      });
+  };
+  run(snapshot, nowMs);
+}
+
 function persist(nowMs: number): void {
   const s = loadState(nowMs);
   s.updatedAtMs = nowMs;
   pruneOldDays(s, nowMs);
   try {
-    // M3: never overwrite a corrupt metrics file (repair stays
-    // possible); in-memory + mirror accounting continue.
     if (!stateFileError) {
       const file = usageFilePath();
       fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -395,14 +420,24 @@ function persist(nowMs: number): void {
       fs.renameSync(tmp, file);
     }
   } catch {
-    // File write failed (read-only fs): the mirror below is the
-    // durable copy on Render; in-memory counters still bind this
-    // boot. Never throw into admission.
     console.error('[free-tier] Could not persist usage file (mirror/in-memory still bind).');
   }
-  if (mirror && mirrorHydrated) {
-    const snapshot = JSON.parse(JSON.stringify(s)) as FreeTierUsageState;
-    pendingMirrorSave = mirror.save(snapshot, nowMs).catch(() => undefined);
+  // A28-L6: mirror saves debounced/coalesced (metrics only).
+  mirrorQueuedMs = nowMs;
+  if (!mirrorTimer) {
+    mirrorTimer = setTimeout(() => {
+      mirrorTimer = null;
+      persistMirror(mirrorQueuedMs);
+    }, 1000);
+    mirrorTimer.unref?.();
+  }
+}
+
+export function flushFreeTierPersist(): void {
+  if (mirrorTimer) {
+    clearTimeout(mirrorTimer);
+    mirrorTimer = null;
+    persistMirror(mirrorQueuedMs || Date.now());
   }
 }
 
@@ -525,6 +560,12 @@ interface FreeSlot {
 }
 
 const activeSlots = new Map<string, FreeSlot>();
+// A28-H6: fairness — identities refused while the slot was busy
+// queue (hashed pairing -> first-refused ms); when the slot frees,
+// the oldest waiter goes first instead of whoever polls fastest
+// or the just-finished visitor retaking it back-to-back.
+const freeWaiters = new Map<string, number>();
+const FREE_WAITER_TTL_MS = 90_000;
 let ownerActiveCount = 0;
 let lastOwnerActivityMs = 0;
 let awakeSegmentStartedMs: number | null = null;
@@ -606,8 +647,24 @@ function concurrencyRefusal(
   nowMs: number = Date.now(),
 ): FreeAdmission | null {
   reapStaleSlots(nowMs);
+  for (const [key, since] of freeWaiters) {
+    if (nowMs - since > FREE_WAITER_TTL_MS) freeWaiters.delete(key);
+  }
   if (isBuild && ownerActiveCount > 0) return refuse('FREE_TIER_BUSY', 60);
-  if (activeSlots.size >= cfg.concurrency) return refuse('FREE_TIER_BUSY', 90);
+  if (activeSlots.size >= cfg.concurrency) {
+    if (hashed.pairing && !freeWaiters.has(hashed.pairing)) {
+      if (freeWaiters.size >= 1000) freeWaiters.delete(freeWaiters.keys().next().value as string);
+      freeWaiters.set(hashed.pairing, nowMs);
+    }
+    return refuse('FREE_TIER_BUSY', 30);
+  }
+  if (freeWaiters.size > 0 && hashed.pairing) {
+    const oldestWaiter = freeWaiters.keys().next().value as string;
+    if (oldestWaiter !== hashed.pairing) {
+      if (!freeWaiters.has(hashed.pairing)) freeWaiters.set(hashed.pairing, nowMs);
+      return refuse('FREE_TIER_BUSY', 15);
+    }
+  }
   let pairingActive = 0;
   let ipActive = 0;
   let uidActive = 0;
@@ -623,6 +680,7 @@ function concurrencyRefusal(
 }
 
 function takeSlot(hashed: HashedIdentity, isBuild: boolean, nowMs: number, cfg: FreeTierCapsConfig): string {
+  if (hashed.pairing) freeWaiters.delete(hashed.pairing);
   const slotId = crypto.randomBytes(12).toString('hex');
   const wasIdle = activeSlots.size === 0;
   activeSlots.set(slotId, {
@@ -950,6 +1008,7 @@ export function resetFreeTierCapsForTests(): void {
   mirrorLastFailureMs = 0;
   pendingMirrorSave = null;
   activeSlots.clear();
+  freeWaiters.clear();
   ownerActiveCount = 0;
   lastOwnerActivityMs = 0;
   awakeSegmentStartedMs = null;

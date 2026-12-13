@@ -29,6 +29,7 @@ import { canonicalizePath } from "./pathSafety.ts";
 import { isSecretBasename } from "./secretDenyList.ts";
 import { fetchAllowlisted, isSsrfRefusal, isPrivateOrReservedIp } from "./ssrfFetch.ts";
 import { readCappedBodyText, readCappedBodyTextOrThrow } from "./cappedBody.ts";
+import { generatedImageExtension, sessionScopedImageName } from "./auditPass1Guards.ts";
 import { recordLesson } from "./lessons.ts";
 import { createJob } from "./jobs.ts";
 import { chatOnce, cheapChain, pickPlanningEffort } from "./llmClient.ts";
@@ -9734,7 +9735,10 @@ export async function executeServerTool(
       case 'generate_image': {
         const toolArgs = args as Record<string, unknown>;
         const prompt = (typeof toolArgs.Prompt === 'string' && toolArgs.Prompt) || (typeof toolArgs.prompt === 'string' && toolArgs.prompt) || 'Modern web application interface';
-        const rawName = (typeof toolArgs.ImageName === 'string' && toolArgs.ImageName ? toolArgs.ImageName : `img_${crypto.randomUUID()}`).replace(/[^a-zA-Z0-9_-]/g, '_');
+        const rawName = sessionScopedImageName(
+          typeof toolArgs.ImageName === 'string' && toolArgs.ImageName ? toolArgs.ImageName : `img_${crypto.randomUUID()}`,
+          execCtx?.sessionId,
+        );
         // Free-only image generation (R1 H1/H2): the only image leg is
         // an EXPLICITLY configured external FreeLLMAPI endpoint. The
         // embedded router has no free image backend (its
@@ -9774,8 +9778,11 @@ export async function executeServerTool(
                 const item: unknown = Array.isArray(data) ? data[0] : undefined;
                 const itemRec: Record<string, unknown> | null = typeof item === 'object' && item !== null ? item as Record<string, unknown> : null;
                 if (itemRec && typeof itemRec.b64_json === 'string' && itemRec.b64_json) {
-                  const fileName = `${rawName}.png`;
-                  await fs.writeFile(path.join(outDir, fileName), Buffer.from(itemRec.b64_json, 'base64'));
+                  const buf = Buffer.from(itemRec.b64_json, 'base64');
+                  const ext = generatedImageExtension(buf);
+                  if (!ext) return { error: 'Image provider returned data that is not a valid image (or over the 10 MB cap).', prompt };
+                  const fileName = `${rawName}.${ext}`;
+                  await fs.writeFile(path.join(outDir, fileName), buf);
                   return { imageUrl: `/generated/${fileName}`, prompt, description: `Generated image asset saved to /generated/${fileName} (FreeLLMAPI)` };
                 }
                 if (itemRec && typeof itemRec.url === 'string' && itemRec.url) {
@@ -9783,14 +9790,17 @@ export async function executeServerTool(
                   const binRes = await fetchAllowlisted(itemRec.url, { signal: AbortSignal.timeout(60000) });
                   if (binRes.ok) {
                     const buf = Buffer.from(await binRes.arrayBuffer());
-                    const fileName = `${rawName}.png`;
+                    const ext = generatedImageExtension(buf);
+                    if (!ext) return { error: 'Image provider returned data that is not a valid image (or over the 10 MB cap).', prompt };
+                    const fileName = `${rawName}.${ext}`;
                     await fs.writeFile(path.join(outDir, fileName), buf);
                     return { imageUrl: `/generated/${fileName}`, prompt, description: `Generated image asset saved to /generated/${fileName} (FreeLLMAPI)` };
                   }
                 }
               } else if (contentType.startsWith('image/')) {
                 const buf = Buffer.from(await imgRes.arrayBuffer());
-                const ext = contentType.includes('jpeg') ? 'jpg' : 'png';
+                const ext = generatedImageExtension(buf);
+                if (!ext) return { error: 'Image provider returned data that is not a valid image (or over the 10 MB cap).', prompt };
                 const fileName = `${rawName}.${ext}`;
                 await fs.writeFile(path.join(outDir, fileName), buf);
                 return { imageUrl: `/generated/${fileName}`, prompt, description: `Generated image asset saved to /generated/${fileName} (FreeLLMAPI)` };

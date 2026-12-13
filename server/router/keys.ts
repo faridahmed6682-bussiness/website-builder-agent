@@ -345,12 +345,12 @@ export function createPoolReadCache(googleSub: string | null | undefined): PoolR
  * selectable key the gate still returns true (the turn can proceed on
  * that key; a later listRouterKeys call re-reads the pool and throws
  * honestly if it is still failing). */
-export async function hasAnyRouterKey(leaseHolder?: string, ownerKey?: string, googleSub?: string | null, poolCache?: PoolReadCache | null): Promise<boolean> {
+export async function hasAnyRouterKey(leaseHolder?: string, ownerKey?: string, googleSub?: string | null, poolCache?: PoolReadCache | null, opts?: { excludeEnv?: boolean }): Promise<boolean> {
   await loadKeys();
   let poolReadFailed: unknown = null;
   for (const p of ['gemini', 'groq', 'openrouter'] as RouterProvider[]) {
     try {
-      if ((await listRouterKeys(p, { leaseHolder, ownerKey, googleSub, poolCache })).length > 0) return true;
+      if ((await listRouterKeys(p, { leaseHolder, ownerKey, googleSub, poolCache, excludeEnv: opts?.excludeEnv })).length > 0) return true;
     } catch (err) {
       if (isKeyPoolReadFailed(err)) {
         if (!poolReadFailed) poolReadFailed = err;
@@ -819,7 +819,7 @@ export async function removeRouterKey(id: string, callerOwnerKey?: string | null
  * direct/internal callers see the narrower pool. Server-side catalog
  * reads that genuinely need the whole pool pass { unfiltered: true }
  * explicitly — that flag is the only unscoped escape hatch. */
-export async function listRouterKeys(provider: RouterProvider, opts?: { leaseHolder?: string; ownerKey?: string; unfiltered?: boolean; googleSub?: string | null; poolCache?: PoolReadCache | null }): Promise<RouterKey[]> {
+export async function listRouterKeys(provider: RouterProvider, opts?: { leaseHolder?: string; ownerKey?: string; unfiltered?: boolean; googleSub?: string | null; poolCache?: PoolReadCache | null; excludeEnv?: boolean }): Promise<RouterKey[]> {
   await loadKeys();
   const now = Date.now();
   const out: RouterKey[] = [];
@@ -832,6 +832,9 @@ export async function listRouterKeys(provider: RouterProvider, opts?: { leaseHol
   // selectable loop's visibility rules exactly (env-only unscoped,
   // owner-scoped via isRouterKeyVisibleTo, unfiltered = whole pool).
   const visibleForCaller = (entry: { id: string; source: RouterKey['source']; addedBy?: string | null; googleSub?: string | null }): boolean => {
+    // A01-L8: env keys are the owner's — free-tier eligibility must
+    // not count them as the visitor's own keys.
+    if (opts?.excludeEnv && (entry.source === 'env' || entry.id.startsWith('env-'))) return false;
     if (opts?.ownerKey === undefined && opts?.unfiltered !== true) {
       return entry.source === 'env' || entry.id.startsWith('env-');
     }

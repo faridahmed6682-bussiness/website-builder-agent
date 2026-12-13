@@ -288,9 +288,9 @@ async function main(): Promise<void> {
     });
     // R2P2-S22-L3: pairing AND ip buckets — same-ip rotation stays
     // throttled, a different ip keeps its own budget.
-    await check('spec: pairing rotation from same ip stays throttled; different ip is isolated', async () => {
+    await check('spec: pairing rotation from same ip gets its own budget (A28-M1 CGNAT fairness); different ip is isolated', async () => {
       const sameIp = await probe(OWNER_B);
-      assert.equal(sameIp.status, 429, `owner B from the same ip was not throttled by owner A's burst (got ${String(sameIp.status)})`);
+      assert.equal(sameIp.status, 200, `owner B from the same ip should keep its own pairing budget (got ${String(sameIp.status)})`);
       const r = await probe(OWNER_B, '198.51.100.78');
       assert.notEqual(r.status, 429, `owner B from a different ip was throttled by owner A's burst (got ${String(r.status)})`);
       assert.equal(r.status, 200);

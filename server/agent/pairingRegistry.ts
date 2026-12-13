@@ -592,7 +592,11 @@ function queueRegistryCloudSave(snapshot: PairingRegistrySnapshot, updatedAtMs: 
   pendingRegistryCloudSave = prev
     .catch(() => undefined)
     .then(() => mirror.save(copy, updatedAtMs))
-    .catch(() => undefined);
+    .catch((err: unknown) => {
+      // A01-L6: surface cloud-save failure instead of swallowing —
+      // a silently failing whole-document save ends durability.
+      console.error('[pairings] Registry cloud save failed:', err instanceof Error ? err.message : String(err));
+    });
 }
 
 /** Reset the in-memory cache (tests only — the file is untouched).
@@ -800,8 +804,13 @@ function prunePairingRegistry(registry: Record<string, PairingRecord>, exemptId:
   try {
     referenced = pairingReferenceProvider?.() ?? referenced;
   } catch { /* a broken provider must not break registration */ }
+  // A01-L6: referenced records inactive >180 days are evictable
+  // past the cap (their sessions read legacy-owned thereafter —
+  // bounded growth wins over indefinite retention at that age).
+  const staleBefore = Date.now() - 180 * 24 * 60 * 60 * 1000;
   const candidates = ids
-    .filter((id) => id !== exemptId && registry[id].isOwner !== true && !registry[id].revokedAt && !referenced.has(id))
+    .filter((id) => id !== exemptId && registry[id].isOwner !== true && !registry[id].revokedAt
+      && (!referenced.has(id) || registry[id].lastSeenAt < staleBefore))
     .sort((a, b) => registry[a].lastSeenAt - registry[b].lastSeenAt);
   const doomed = new Set(candidates.slice(0, excess));
   if (doomed.size === 0) return;

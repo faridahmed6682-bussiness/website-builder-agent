@@ -97,6 +97,8 @@ for (const file of files) {
   testEnv.WORKER_SHARED_SECRET = '';
   testEnv.SERVICE_ROLE = '';
   testEnv.WORKER_TRUST_PROXY = '';
+  // A28-H5: tests simulate client IPs via X-Forwarded-For.
+  testEnv.TRUST_PROXY = '1';
   const run = spawnSync(runner, [...runnerArgs, file], {
     cwd: REPO_ROOT,
     env: testEnv,

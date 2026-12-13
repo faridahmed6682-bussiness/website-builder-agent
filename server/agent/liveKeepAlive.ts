@@ -41,6 +41,7 @@ export interface LiveKeepAliveOptions {
 
 interface KeepAliveEntry {
   stop: () => void;
+  firstSeenMs: number;
   lastSeenMs: number;
   ownerKey: string;
   /** R2-P2-S18-L4: the touch self-stopped after repeated failures —
@@ -65,6 +66,8 @@ export const LIVE_KEEP_ALIVE_MAX_ENTRIES = 10;
  * is what each pairing gets; this stops many pairings multiplying
  * frame-fetch intervals without limit). */
 export const LIVE_KEEP_ALIVE_MAX_TOTAL_ENTRIES = 40;
+/** A28-H3: hard keep-alive budget per tab (tab-minutes bound). */
+export const LIVE_KEEP_ALIVE_MAX_LIFETIME_MS = 2 * 60 * 60 * 1000;
 
 const entries = new Map<string, KeepAliveEntry>();
 let sweepTimer: ReturnType<typeof setInterval> | null = null;
@@ -75,7 +78,7 @@ let sweepArmedWith: { sweepIntervalMs: number; staleAfterMs: number } | null = n
 
 function sweep(nowMs: number, staleAfterMs: number): void {
   for (const [id, entry] of [...entries]) {
-    if (nowMs - entry.lastSeenMs > staleAfterMs) {
+    if (nowMs - entry.lastSeenMs > staleAfterMs || nowMs - entry.firstSeenMs > LIVE_KEEP_ALIVE_MAX_LIFETIME_MS) {
       try {
         entry.stop();
       } catch {
@@ -148,6 +151,7 @@ export function registerLiveTabs(
   for (const id of valid) {
     const existing = entries.get(id);
     if (existing) {
+      if (now - existing.firstSeenMs > LIVE_KEEP_ALIVE_MAX_LIFETIME_MS) { dropped++; continue; }
       existing.lastSeenMs = now;
       // R2-P2-S18-L4: a touch that self-stopped (transient worker
       // outage) is revived by the panel's continued reporting —
@@ -171,7 +175,7 @@ export function registerLiveTabs(
       dropped++;
       continue;
     }
-    const entry: KeepAliveEntry = { stop: () => undefined, lastSeenMs: now, ownerKey, dead: false };
+    const entry: KeepAliveEntry = { stop: () => undefined, firstSeenMs: now, lastSeenMs: now, ownerKey, dead: false };
     entries.set(id, entry);
     startTouch(id, entry);
     ownerCount++;

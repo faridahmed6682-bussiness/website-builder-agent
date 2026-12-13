@@ -3,7 +3,8 @@ import type { NextFunction, Request, Response } from 'express';
 import http from 'http';
 import path from 'path';
 import fs from 'fs/promises';
-import { lstatSync, readFileSync, statSync } from 'fs';
+import { lstatSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'fs';
+import crypto from 'crypto';
 import { exec, execFile } from 'child_process';
 import { promisify } from 'util';
 import { pathToFileURL } from 'url';
@@ -36,7 +37,8 @@ import { getGitHubConnection, getGitHubToken, getGitHubTokenWithError, isOAuthCo
 import { isGoogleSignInConfigured, verifyFirebaseIdToken, storeFirebaseIdentity, getGoogleConnection, disconnectFirebaseIdentity, getGoogleIdentity, isGoogleIdentityReadError, GOOGLE_IDENTITY_READ_FAILED, adoptLegacyIdentityForPairing, isDeployedEnvironment, roleForEmail, readLegacyIdentity } from './server/agent/googleSignIn.ts';
 import { canRestoreServerKeys, isKeyPoolReadFailed, isPoolStoreAvailable, probeKeyPoolStore } from './server/agent/userKeyPools.ts';
 import { listCloudSessions, getCloudSession, saveCloudSession, deleteCloudSession } from './server/agent/cloudSessions.ts';
-import { claimSession } from './server/agent/sessionOwnership.ts';
+import { claimSession, projectDirStem, countSessionsForOwner } from './server/agent/sessionOwnership.ts';
+import { decodeStaticPath, isLoopbackAddress, validPort, trustProxyEnabled, isCrossSiteMutation, mintShareToken, verifyShareToken, SlidingWindowBuckets } from './server/agent/auditPass1Guards.ts';
 import { startDeploy, getDeployJob, deployStatus, restoreDeployJobs } from './server/agent/deployService.ts';
 import { deployHtmlFile, refreshBlogRssForSessionDir } from './server/agent/websiteDeployer.ts';
 import {
@@ -114,7 +116,7 @@ import {
   listRunningTurnIds,
   forceFinalizeStuckTurn,
 } from './server/agent/turnState.ts';
-import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, getLiveSnapshot, getLiveHistory, setLiveSessionPaused, isPoolFullError, isLiveTabCapError, isWorkerSessionGoneError, isWorkerPausedError, isDownloadNotFoundError, canAccessLiveSession, canAccessCookieStore, claimCookieStoreOwner, tryClaimCookieStoreOwner, releaseCookieStoreOwner, restoreCookieStoreOwner, sealCookieStoreIfOccupied, getCookieStoreOwner, ensureCookieStoreClaimsReady, flushCookieStoreClaimsToCloud, ensureLiveSessionOwnersReady, readoptLiveSessions, validateLiveSessionCookies, waitForWorkerReady, pingWorker, isWorkerConfigured, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies, getSiteCookiesStatus, importSiteCookies, clearSiteCookies, getLiveSessionCookies, setLiveSessionCookies, liveFindText, liveClearFind, livePageText, uploadLiveFile, listLiveDownloads, getLiveDownload, listLivePopups, adoptLiveSession, listLivePermissions, decideLivePermission, liveReaderText, liveSetViewport, livePagePdf, liveSetAdBlock, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, MAX_LIVE_UPLOAD_BYTES, validateLiveAction, validateLiveInput, base64DecodedByteLength, isValidBase64, contentDispositionAttachment, safeDownloadMimeType, clientSafeErrorMessage, isLargeLiveTransferBusyError, listCookieStoreClaimOwners, listLiveSessionOwnerKeys } from './server/agent/browserWorker.ts';
+import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, getLiveSnapshot, getLiveHistory, setLiveSessionPaused, isPoolFullError, isLiveTabCapError, isWorkerSessionGoneError, isWorkerPausedError, isDownloadNotFoundError, canAccessLiveSession, canAccessCookieStore, claimCookieStoreOwner, tryClaimCookieStoreOwner, releaseCookieStoreOwner, restoreCookieStoreOwner, sealCookieStoreIfOccupied, getCookieStoreOwner, ensureCookieStoreClaimsReady, flushCookieStoreClaimsToCloud, ensureLiveSessionOwnersReady, readoptLiveSessions, validateLiveSessionCookies, waitForWorkerReady, pingWorker, isWorkerConfigured, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies, getSiteCookiesStatus, importSiteCookies, clearSiteCookies, getLiveSessionCookies, setLiveSessionCookies, liveFindText, liveClearFind, livePageText, uploadLiveFile, listLiveDownloads, getLiveDownload, listLivePopups, adoptLiveSession, listLivePermissions, decideLivePermission, liveReaderText, liveSetViewport, livePagePdf, liveSetAdBlock, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, MAX_LIVE_UPLOAD_BYTES, validateLiveAction, validateLiveInput, base64DecodedByteLength, isValidBase64, contentDispositionAttachment, safeDownloadMimeType, clientSafeErrorMessage, isLargeLiveTransferBusyError, listCookieStoreClaimOwners, listLiveSessionOwnerKeys, flushLiveSessionOwnersToCloud } from './server/agent/browserWorker.ts';
 import { initDurableRegistries } from './server/agent/durableRegistries.ts';
 import { initDurableTurnStore, pruneDiskTurnCheckpoints, pruneDurableTurnCheckpoints } from './server/agent/durableTurnStore.ts';
 import { translateLivePage, normalizeTranslateLang } from './server/agent/liveTranslate.ts';
@@ -703,17 +705,26 @@ function toAsyncHandler(
 }
 
 function resolvePort(): number {
+  // A01-L10: validate 1..65535 — an out-of-range value used to die
+  // at listen() with a RangeError instead of falling back cleanly.
   const portFlagIdx = process.argv.findIndex((arg) => arg === '--port' || arg === '-p');
   if (portFlagIdx !== -1 && process.argv[portFlagIdx + 1]) {
-    const parsed = Number(process.argv[portFlagIdx + 1]);
-    if (!Number.isNaN(parsed) && parsed > 0) return parsed;
+    const parsed = validPort(process.argv[portFlagIdx + 1]);
+    if (parsed !== null) return parsed;
+    console.error(`[startup] Ignoring invalid --port value "${process.argv[portFlagIdx + 1]}" (must be 1-65535).`);
   }
   const eqFlag = process.argv.find((arg) => arg.startsWith('--port='));
   if (eqFlag) {
-    const parsed = Number(eqFlag.split('=')[1]);
-    if (!Number.isNaN(parsed) && parsed > 0) return parsed;
+    const parsed = validPort(eqFlag.split('=')[1]);
+    if (parsed !== null) return parsed;
+    console.error(`[startup] Ignoring invalid --port value "${eqFlag.split('=')[1]}" (must be 1-65535).`);
   }
-  return Number(process.env.PORT) || 3000;
+  const envPort = validPort(process.env.PORT);
+  if (envPort !== null) return envPort;
+  if ((process.env.PORT ?? '').trim() !== '') {
+    console.error(`[startup] Ignoring invalid PORT env value "${process.env.PORT}" (must be 1-65535); using 3000.`);
+  }
+  return 3000;
 }
 
 // R-MED-6: cap for buffered fetch bodies in the generic tool endpoints
@@ -960,7 +971,10 @@ export async function startServer() {
   // unless Express trusts the proxy — the 10-attempt bucket would be
   // effectively global. Render terminates TLS at a single proxy hop,
   // so trust exactly one.
-  app.set('trust proxy', 1);
+  // A28-H5: trust one proxy hop ONLY on Render / explicit opt-in —
+  // elsewhere a caller-set X-Forwarded-For would reset every IP
+  // bucket at will (Termux/LAN/VPS/direct-to-origin).
+  if (trustProxyEnabled(process.env)) app.set('trust proxy', 1);
   const httpServer = http.createServer(app);
   // ERR-H1 (full-code audit, Phase 2): Node 22 defaults requestTimeout
   // to 300 s, but a build turn legitimately runs 300–600 s (TURN_MAX_MS
@@ -971,6 +985,9 @@ export async function startServer() {
   // slow header send cannot trip it either.
   httpServer.requestTimeout = 0;
   httpServer.headersTimeout = 65_000;
+  // A01-M6/A28-M4: bound total sockets; the body-phase deadline
+  // middleware below bounds slow-body trickle per connection.
+  httpServer.maxConnections = validPort(process.env.MAX_CONNECTIONS) ?? 256;
   const PORT = resolvePort();
 
   await fs.mkdir(path.join(process.cwd(), 'projects'), { recursive: true }).catch(() => {});
@@ -981,6 +998,16 @@ export async function startServer() {
   // (same host as the request, the Render external URL, or localhost dev
   // origins) gets cross-origin access. Direct requests still go through
   // the server-auth middleware below.
+  // A28-L1: every 429 carries Retry-After (default 60s when the
+  // refusing bucket did not compute a precise value).
+  app.use((_req, res, next) => {
+    const originalStatus = res.status.bind(res);
+    res.status = (code: number) => {
+      if (code === 429 && !res.getHeader('Retry-After')) res.setHeader('Retry-After', '60');
+      return originalStatus(code);
+    };
+    next();
+  });
   const allowedCorsOrigins = [
     (process.env.RENDER_EXTERNAL_URL || '').replace(/\/$/, ''),
     'http://localhost:3000',
@@ -1007,6 +1034,34 @@ export async function startServer() {
         }
         return res.status(allowed ? 204 : 403).end();
       }
+    }
+    next();
+  });
+
+  // A01-M6/A28-M4: body-phase deadline. requestTimeout stays 0 for
+  // long SSE responses, but a request body must finish arriving
+  // within 60 s or the socket is dropped (slowloris bound).
+  app.use((req, res, next) => {
+    const hasBody = req.method !== 'GET' && req.method !== 'HEAD'
+      && (req.headers['content-length'] !== undefined || req.headers['transfer-encoding'] !== undefined);
+    if (!hasBody) { next(); return; }
+    const timer = setTimeout(() => {
+      if (!res.headersSent) res.status(408).json({ error: 'Request body took too long to arrive.' });
+      req.destroy();
+    }, 60_000);
+    timer.unref();
+    req.once('end', () => clearTimeout(timer));
+    req.once('close', () => clearTimeout(timer));
+    next();
+  });
+  // A01-L7: Origin/Sec-Fetch-Site check on state-changing /api
+  // routes (defence in depth beside SameSite=Lax; an opaque-origin
+  // sandboxed preview cannot mutate the API with the owner's cookie).
+  app.use('/api', (req, res, next) => {
+    if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') { next(); return; }
+    if (isCrossSiteMutation(req.headers, req.headers.host || '', allowedCorsOrigins)) {
+      res.status(403).json({ success: false, error: 'Cross-site request refused.' });
+      return;
     }
     next();
   });
@@ -1103,78 +1158,83 @@ export async function startServer() {
   // IPs/pairings inside one window grew a map without limit. Past
   // the cap the oldest buckets are evicted (their budget resets —
   // the bounded-RAM trade), never the bucket being checked.
-  const THROTTLE_MAX_ENTRIES = 5000;
-  function capThrottleMap(
-    map: Map<string, { windowStart: number; count: number }>,
-    keep: ReadonlySet<string>,
-  ): void {
-    while (map.size > THROTTLE_MAX_ENTRIES) {
-      let evicted = false;
-      for (const k of map.keys()) {
-        if (keep.has(k)) continue;
-        map.delete(k);
-        evicted = true;
-        break;
-      }
-      if (!evicted) break;
-    }
-  }
-  const pairThrottle = new Map<string, { windowStart: number; count: number }>();
+  // A28-L2/L5/M1: sliding-window buckets (no 2x boundary burst, LRU
+  // refresh on hit, bounded map) and the IP half gets a multiple of
+  // the pairing max so CGNAT/campus-NAT neighbours do not spend each
+  // other's budget; pairing rotation still cannot reset the IP half.
+  const pairThrottle = new SlidingWindowBuckets();
   const PAIR_THROTTLE_MAX = 10;
   const PAIR_THROTTLE_WINDOW_MS = 10 * 60 * 1000;
-  function pairAttemptAllowed(req: Request): boolean {
-    const key = req.ip || 'unknown';
-    const now = Date.now();
-    if (pairThrottle.size > 1000) {
-      for (const [k, v] of pairThrottle) {
-        if (now - v.windowStart > PAIR_THROTTLE_WINDOW_MS) pairThrottle.delete(k);
-      }
-    }
-    const entry = pairThrottle.get(key);
-    if (!entry || now - entry.windowStart > PAIR_THROTTLE_WINDOW_MS) {
-      pairThrottle.set(key, { windowStart: now, count: 1 });
-      capThrottleMap(pairThrottle, new Set([key]));
-      return true;
-    }
-    entry.count += 1;
-    return entry.count <= PAIR_THROTTLE_MAX;
+  function pairAttemptCheck(req: Request): { allowed: boolean; retryAfterSeconds: number } {
+    return pairThrottle.check([`ip:${req.ip || 'unknown'}`], PAIR_THROTTLE_MAX, PAIR_THROTTLE_WINDOW_MS);
   }
-  // R2P2-S22-L3: every per-pairing throttle below checks BOTH the
-  // pairing bucket and the ip bucket, refusing when either is spent.
-  // Keying on pairing-first (the old shape) let a caller reset every
-  // budget by obtaining a fresh pairing id from the same IP. Peek
-  // first, then increment both, so a refused request consumes neither
-  // bucket. A cookie-less caller has only the ip bucket.
   function dualThrottleCheck(
-    map: Map<string, { windowStart: number; count: number }>,
+    buckets: SlidingWindowBuckets,
     max: number,
     windowMs: number,
     req: Request,
+    cost: number = 1,
   ): { allowed: boolean; retryAfterSeconds: number } {
     const pairingId = resolvePairingId(req);
-    const keys = pairingId ? [`pair:${pairingId}`, `ip:${req.ip || 'unknown'}`] : [`ip:${req.ip || 'unknown'}`];
-    const now = Date.now();
-    if (map.size > 1000) {
-      for (const [k, v] of map) {
-        if (now - v.windowStart > windowMs) map.delete(k);
-      }
-    }
-    let retryAfterSeconds = 0;
-    for (const key of keys) {
-      const entry = map.get(key);
-      if (entry && now - entry.windowStart <= windowMs && entry.count >= max) {
-        retryAfterSeconds = Math.max(retryAfterSeconds, Math.ceil((entry.windowStart + windowMs - now) / 1000));
-      }
-    }
-    if (retryAfterSeconds > 0) return { allowed: false, retryAfterSeconds };
-    for (const key of keys) {
-      const entry = map.get(key);
-      if (!entry || now - entry.windowStart > windowMs) map.set(key, { windowStart: now, count: 1 });
-      else entry.count += 1;
-    }
-    capThrottleMap(map, new Set(keys));
-    return { allowed: true, retryAfterSeconds: 0 };
+    const ipKey = `ip:${req.ip || 'unknown'}`;
+    if (!pairingId) return buckets.check([ipKey], max, windowMs, Date.now(), cost);
+    return buckets.check([`pair:${pairingId}`, ipKey], [max, max * 6], windowMs, Date.now(), cost);
   }
+  // A28-H1/H3/H4/M5/M8 + A01-M2/M3: one coarse guard for the route
+  // families that had NO bucket (file mutation, live browser, chat
+  // starts, auth mints, owner-heavy, general API). Checked before
+  // identity/pool reads and before any claim/mint in the handlers.
+  const apiGuardBuckets = {
+    chat: new SlidingWindowBuckets(),
+    liveStart: new SlidingWindowBuckets(),
+    live: new SlidingWindowBuckets(),
+    write: new SlidingWindowBuckets(),
+    auth: new SlidingWindowBuckets(),
+    heavy: new SlidingWindowBuckets(),
+    general: new SlidingWindowBuckets(),
+    health: new SlidingWindowBuckets(),
+  };
+  function apiGuardLimit(req: Request): { buckets: SlidingWindowBuckets; max: number } {
+    const url = (req.originalUrl || req.url || '').split('?')[0];
+    const method = req.method;
+    if (url === '/api/health') return { buckets: apiGuardBuckets.health, max: 120 };
+    if (url === '/api/ready') return { buckets: apiGuardBuckets.health, max: 30 };
+    if (url === '/api/gemini/chat' && method === 'POST') return { buckets: apiGuardBuckets.chat, max: 20 };
+    if (url === '/api/browser/live/start') return { buckets: apiGuardBuckets.liveStart, max: 10 };
+    if (url.startsWith('/api/browser/live/')) return { buckets: apiGuardBuckets.live, max: 240 };
+    if (
+      url.startsWith('/api/tools/file-') || url === '/api/tools/move-file'
+      || url === '/api/tools/list-dir' || url.endsWith('/restore-files')
+      || url.endsWith('/clone') || url === '/api/memory'
+      || url.startsWith('/api/persona') || url.startsWith('/api/chat-memory') || url.startsWith('/api/memory/')
+      || url.startsWith('/api/handoff')
+    ) return { buckets: apiGuardBuckets.write, max: 60 };
+    if (
+      url.startsWith('/api/auth/') || url === '/api/google/signin'
+      || url === '/api/google/disconnect' || url === '/api/github/oauth/start'
+      || url === '/api/github/oauth/callback'
+    ) return { buckets: apiGuardBuckets.auth, max: 30 };
+    if (
+      url === '/api/github/sync' || url === '/api/tools/git-commit'
+      || url === '/api/tools/detect-secrets' || url === '/api/models/refresh'
+      || url.startsWith('/api/firebase/') || url.startsWith('/api/mcp/config')
+      || url === '/api/tools/restart-server' || url === '/api/tools/set-env-variable'
+      || url === '/api/tools/execute-sql-query' || url === '/api/tools/manage-task'
+      || url.startsWith('/api/cloud/sessions') || url.startsWith('/api/skills')
+      || url === '/api/tools/claw-status' || url === '/api/memory/sync'
+    ) return { buckets: apiGuardBuckets.heavy, max: 60 };
+    return { buckets: apiGuardBuckets.general, max: method === 'GET' || method === 'HEAD' ? 1200 : 300 };
+  }
+  app.use('/api', (req, res, next) => {
+    const { buckets, max } = apiGuardLimit(req);
+    const verdict = dualThrottleCheck(buckets, max, 60_000, req);
+    if (!verdict.allowed) {
+      res.setHeader('Retry-After', String(verdict.retryAfterSeconds));
+      res.status(429).json({ success: false, error: 'Too many requests — please wait a minute and try again.', retryAfterSeconds: verdict.retryAfterSeconds });
+      return;
+    }
+    next();
+  });
   // R2P3-S22-L1/L2/L3: buckets for route families defined across the
   // whole file (downloads and file lists register before the later
   // exec/heavy buckets exist), so they live here next to
@@ -1182,25 +1242,27 @@ export async function startServer() {
   // L1: github status/connection + deploy status each live-verify the
   // caller's token (getAuthenticated) per hit — one shared 20/min
   // bucket, checked before any token resolution.
-  const githubStatusThrottle = new Map<string, { windowStart: number; count: number }>();
+  const githubStatusThrottle = new SlidingWindowBuckets();
   function githubStatusThrottleCheck(req: Request): { allowed: boolean; retryAfterSeconds: number } {
     return dualThrottleCheck(githubStatusThrottle, 20, 60_000, req);
   }
   // L2: both project ZIP downloads stream a full archive per hit —
   // the same 5/min heavy shape as backup, one shared bucket.
-  const downloadThrottle = new Map<string, { windowStart: number; count: number }>();
+  const downloadThrottle = new SlidingWindowBuckets();
   function downloadThrottleCheck(req: Request): { allowed: boolean; retryAfterSeconds: number } {
     return dualThrottleCheck(downloadThrottle, 5, 60_000, req);
   }
   // L3: both file-tree list routes walk a directory tree per hit —
   // one shared 20/min bucket (the walks also carry entry budgets).
-  const fileListThrottle = new Map<string, { windowStart: number; count: number }>();
+  const fileListThrottle = new SlidingWindowBuckets();
   function fileListThrottleCheck(req: Request): { allowed: boolean; retryAfterSeconds: number } {
     return dualThrottleCheck(fileListThrottle, 20, 60_000, req);
   }
   app.post('/api/auth/pair', toAsyncHandler(async (req, res) => {
-    if (!pairAttemptAllowed(req)) {
-      return res.status(429).json({ success: false, error: 'Too many pairing attempts — please wait a few minutes and try again.' });
+    const pairVerdict = pairAttemptCheck(req);
+    if (!pairVerdict.allowed) {
+      res.setHeader('Retry-After', String(pairVerdict.retryAfterSeconds));
+      return res.status(429).json({ success: false, error: 'Too many pairing attempts — please wait a few minutes and try again.', retryAfterSeconds: pairVerdict.retryAfterSeconds });
     }
     const token = strVal(bodyRecord(req).token).trim();
     if (!token || !checkServerAuthToken(token)) {
@@ -1263,7 +1325,12 @@ export async function startServer() {
     // a public deployment used to reopen this unauthenticated
     // bootstrap, whose first caller claimed isOwner on an ownerless
     // registry. The genuinely-local (Termux/dev) flow is unaffected.
-    if (isDeployedEnvironment() || getServerAuthToken() !== null || isGoogleSignInConfigured()) {
+    // A01-M4: loopback socket only, no forwarded headers — a LAN/
+    // tunnel/port-forwarded dev instance must not let the first
+    // remote caller claim owner.
+    const forwarded = req.headers['x-forwarded-for'] !== undefined || req.headers['x-forwarded-proto'] !== undefined;
+    if (forwarded || !isLoopbackAddress(req.socket.remoteAddress)
+      || isDeployedEnvironment() || getServerAuthToken() !== null || isGoogleSignInConfigured()) {
       return res.status(403).json({
         success: false,
         error: 'Local session bootstrap is disabled when server auth or Google sign-in is configured.',
@@ -1304,21 +1371,22 @@ export async function startServer() {
   // id (owner browsers included; nothing is re-registered).
   async function mintVisitorPairing(req: Request, res: Response): Promise<{ pairingId: string } | { throttled: true }> {
     const presentedId = resolvePairingId(req);
-    await ensurePairingRegistryReady();
-    if (presentedId && !isPairingRevoked(presentedId)
+    const registryKnown = await ensurePairingRegistryReady();
+    // A01-M5: an unknown registry may hide a revocation of the
+    // presented id — never keep/re-register it in the hydrate
+    // window; mint fresh instead (mirror Google sign-in).
+    if (registryKnown && presentedId && !isPairingRevoked(presentedId)
       && listPairings().some((entry) => entry.id === presentedId)) {
       return { pairingId: presentedId };
     }
-    // Chat-ownership live bug (2026-12-14): a presented pairing whose
-    // registry record was lost (hydrate gap, pruned record) is still
-    // a REAL pairing when it owns sessions or holds a stored Google
-    // identity — rotating it here (forceNew below) orphaned every
-    // chat that pairing owned. Keep + re-register it instead; only a
-    // presented id with no trace anywhere is treated as invented.
-    if (presentedId && !isPairingRevoked(presentedId)) {
+    // A28-H4: throttle BEFORE the expensive real-pairing probe
+    // (registry scan + identity read) for unknown ids, so rotating
+    // invented ids cannot amplify Firestore/Auth reads.
+    if (!pairAttemptCheck(req).allowed) return { throttled: true };
+    if (registryKnown && presentedId && !isPairingRevoked(presentedId)) {
       let realPairing = listSessionOwnerKeys().includes(presentedId);
       if (!realPairing) {
-        try { realPairing = (await getGoogleIdentity(presentedId)) !== null; } catch { /* unreadable slot — fall through to the throttled mint */ }
+        try { realPairing = (await getGoogleIdentity(presentedId)) !== null; } catch { /* unreadable slot — fall through to the mint */ }
       }
       if (realPairing) {
         try {
@@ -1328,10 +1396,6 @@ export async function startServer() {
         return { pairingId: presentedId };
       }
     }
-    // Security audit 4: an invented/unknown presented pairing ID is
-    // NOT trusted as-is (unthrottled identity minting) — it goes
-    // through the same throttle + registration as a fresh mint.
-    if (!pairAttemptAllowed(req)) return { throttled: true };
     const pairingId = setPairingIdCookie(req, res, { forceNew: presentedId !== null });
     try {
       registerPairing(pairingId, { claimOwnerIfNone: false });
@@ -1383,7 +1447,11 @@ export async function startServer() {
     sessionId: string,
     pairingId: string | null,
     knownIdentity?: { uid: string | null; isAdmin: boolean },
+    opts?: { claim?: boolean },
   ): Promise<{ ok: true; pairingId: string | null } | { ok: false }> {
+    // A01-L7: read routes pass claim:false — a GET must not squat
+    // an unclaimed session id; only writes/turns claim.
+    if (opts?.claim === false && getSessionOwner(sessionId) === null) return { ok: false };
     if (ensureSessionAccess(sessionId, ownerKeyForPairing(pairingId))) {
       // Bind the verified uid while the pairing still matches, so a
       // later pairing change recovers by uid alone.
@@ -1444,8 +1512,9 @@ export async function startServer() {
   // transcribe/speak, live-call — so caps cannot be bypassed
   // through a side door (R04 §5). Owner/admin/own-key callers and
   // the no-lane deployment are never gated (old behaviour).
-  // Eligibility-unknown (identity/pool read failure) is NOT
-  // gated: the normal path surfaces that failure honestly.
+  // A01-L8: eligibility-unknown (identity/pool read failure) fails
+  // CLOSED for these own-key-only surfaces (owner already returned
+  // above); env keys are the owner's, never the visitor's own.
   async function freeTierOnlyCaller(req: { headers: { cookie?: string | string[]; authorization?: string | string[] } }): Promise<boolean> {
     if (!freeTierEnabled()) return false;
     if (isOwnerRequest(req)) return false;
@@ -1468,7 +1537,7 @@ export async function startServer() {
           isAdmin = identity.role === 'admin';
         }
       } catch {
-        return false;
+        return true;
       }
     }
     if (isAdmin) return false;
@@ -1480,10 +1549,12 @@ export async function startServer() {
         undefined,
         ownerKeyForPairing(pairingId),
         uid,
+        null,
+        { excludeEnv: true },
       );
       return shouldApplyFreeTierCaps({ enabled: true, isOwner: false, isAdmin, hasOwnKeys });
     } catch {
-      return false;
+      return true;
     }
   }
   const FREE_TIER_JOBS_MESSAGE_BN = 'ফ্রি সার্ভিসে ব্যাকগ্রাউন্ড জব চলবে না — চ্যাটে সরাসরি কাজ করুন, অথবা Keys ট্যাবে নিজের ফ্রি API key যোগ করুন।';
@@ -1498,7 +1569,7 @@ export async function startServer() {
   // identities); a cookie-less caller gets the global verdict.
   // Audit F4: light dual pairing+IP throttle (30/min) — the status
   // route does identity work (token verify + identity read) per hit.
-  const freeTierStatusThrottle = new Map<string, { windowStart: number; count: number }>();
+  const freeTierStatusThrottle = new SlidingWindowBuckets();
   app.get('/api/free-tier/status', toAsyncHandler(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     // Audit F4: enabled check BEFORE any identity work — a disabled
@@ -1708,14 +1779,21 @@ export async function startServer() {
   // exists; otherwise 'degraded' (the API may still work, but the SPA
   // cannot load). Never blocks on network fetches. Still HTTP 200 so the
   // Render health check does not flap on a missing dist.
-  app.get('/api/health', toAsyncHandler(async (_req, res) => {
-    let distOk = false;
-    try {
-      await fs.access(path.join(process.cwd(), 'dist', 'index.html'));
-      distOk = true;
-    } catch { /* dist missing — degraded */ }
-    res.json({
-      status: distOk ? 'ok' : 'degraded',
+  // A01-L3/A28-M9: non-owners get status only; dist check cached.
+  let healthDistCache: { ok: boolean; atMs: number } | null = null;
+  app.get('/api/health', toAsyncHandler(async (req, res) => {
+    if (!healthDistCache || Date.now() - healthDistCache.atMs > 30_000) {
+      let distOk = false;
+      try {
+        await fs.access(path.join(process.cwd(), 'dist', 'index.html'));
+        distOk = true;
+      } catch { /* dist missing — degraded */ }
+      healthDistCache = { ok: distOk, atMs: Date.now() };
+    }
+    const status = healthDistCache.ok ? 'ok' : 'degraded';
+    if (!isOwnerRequest(req)) return res.json({ status, timestamp: Date.now() });
+    return res.json({
+      status,
       uptime: Math.round(process.uptime()),
       port: PORT,
       env: process.env.NODE_ENV || 'development',
@@ -1724,41 +1802,132 @@ export async function startServer() {
   }));
 
   // MCP server status (owner-only): per-server lifecycle + last error.
-  // No config or tokens are returned — only server ids, states, and
-  // value-free errors. Reading status starts nothing.
   app.get('/api/mcp/status', toAsyncHandler(async (req, res) => {
     if (!isOwnerRequest(req)) return res.status(403).json({ success: false, error: 'Owner only.' });
     const identity = await getGoogleIdentity(resolvePairingId(req)).catch(() => null);
     res.json({ success: true, servers: getMcpStatusSnapshot(identity?.uid ?? null) });
   }));
 
-  // D7: readiness probe (public since the server lock was removed
-  // 2026-12-05 — no auth gate on /api anymore): catalog size, key-pool
-  // counts, and whether data/ is writable.
-  app.get('/api/ready', toAsyncHandler(async (_req, res) => {
+  app.get('/api/ready', toAsyncHandler(async (req, res) => {
     const catalog = catalogStatus();
-    const keyCounts = await routerKeyCounts();
     let dataWritable = false;
     try {
-      await fs.mkdir(path.join(process.cwd(), 'data'), { recursive: true });
       await fs.access(path.join(process.cwd(), 'data'), fs.constants.W_OK);
       dataWritable = true;
     } catch { /* not writable */ }
     const ready = catalog.total > 0 && dataWritable;
-    res.status(ready ? 200 : 503).json({
+    if (!isOwnerRequest(req)) {
+      return res.status(ready ? 200 : 503).json({ ready, timestamp: Date.now() });
+    }
+    return res.status(ready ? 200 : 503).json({
       ready,
       catalogTotal: catalog.total,
       catalogFetchedAt: catalog.fetchedAt,
-      keyPools: keyCounts,
+      keyPools: await routerKeyCounts(),
       dataWritable,
       uptime: Math.round(process.uptime()),
       timestamp: Date.now(),
     });
   }));
 
-  // Serve generated images statically. The server lock that used to
-  // gate this mount was removed 2026-12-05 (user order); the preview
-  // iframe is same-origin.
+  // A22-H1/H2/M3 + A01-H1: preview/generated isolation headers.
+  // CSP sandbox (no allow-same-origin) makes preview documents an
+  // opaque origin even on top-level navigation; the iframe sandbox
+  // attribute matches (App.tsx/GoogleAIStudioCoderView.tsx).
+  const PREVIEW_CSP = "sandbox allow-scripts allow-forms allow-popups allow-modals allow-downloads; frame-ancestors 'self'";
+  function setStaticIsolationHeaders(res: Response): void {
+    res.setHeader('Content-Security-Policy', PREVIEW_CSP);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('Cross-Origin-Resource-Policy', 'same-site');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  }
+  function setProjectFileHeaders(res: Response, filePath: string): void {
+    setStaticIsolationHeaders(res);
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    const lower = filePath.toLowerCase();
+    const projectsRoot = path.resolve(process.cwd(), 'projects');
+    const segment = path.relative(projectsRoot, filePath).split(path.sep).filter(Boolean)[0];
+    if (lower.endsWith('.js') || lower.endsWith('.mjs')) {
+      // A22-H1: SW scope confined to its own session dir, never '/'.
+      if (segment) res.setHeader('Service-Worker-Allowed', `/projects/${segment}/`);
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    } else if (lower.endsWith('.webmanifest') || lower.endsWith('manifest.json')) {
+      res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+    } else if (lower.endsWith('.json')) {
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    }
+  }
+  // A22-M4: static mounts get a generous dual bucket (asset bursts
+  // are legitimate; unbounded re-fetch loops are not).
+  const staticThrottle = new SlidingWindowBuckets();
+  function staticThrottleGuard(req: Request, res: Response, next: NextFunction): void {
+    const verdict = dualThrottleCheck(staticThrottle, 1200, 60_000, req);
+    if (!verdict.allowed) {
+      res.setHeader('Retry-After', String(verdict.retryAfterSeconds));
+      res.status(429).send('Too many requests');
+      return;
+    }
+    next();
+  }
+  // A22-H3: signed expiring share tokens (see POST share-token).
+  let shareTokenSecretCache: string | null = null;
+  function shareTokenSecret(): string {
+    if (shareTokenSecretCache) return shareTokenSecretCache;
+    const envSecret = (process.env.SHARE_TOKEN_SECRET || '').trim();
+    if (envSecret.length >= 32) { shareTokenSecretCache = envSecret; return envSecret; }
+    const file = path.join(process.cwd(), 'data', '.share-token-secret');
+    try {
+      const existing = readFileSync(file, 'utf-8').trim();
+      if (existing.length >= 32) { shareTokenSecretCache = existing; return existing; }
+    } catch { /* generate below */ }
+    const generated = crypto.randomBytes(32).toString('hex');
+    try {
+      mkdirSync(path.dirname(file), { recursive: true });
+      writeFileSync(file, generated + '\n', { mode: 0o600 });
+    } catch { /* in-memory secret still binds this boot */ }
+    shareTokenSecretCache = generated;
+    return generated;
+  }
+  function shareCookieName(segment: string): string {
+    return `nexus_share_${segment.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64)}`;
+  }
+  function shareTokenFromRequest(req: Request, segment: string): string | null {
+    const query = typeof req.query.share === 'string' ? req.query.share : null;
+    if (query) return query;
+    const cookieHeader = Array.isArray(req.headers.cookie) ? req.headers.cookie.join('; ') : req.headers.cookie || '';
+    for (const part of cookieHeader.split(';')) {
+      const idx = part.indexOf('=');
+      if (idx === -1) continue;
+      if (part.slice(0, idx).trim() === shareCookieName(segment)) {
+        try { return decodeURIComponent(part.slice(idx + 1).trim()); } catch { return null; }
+      }
+    }
+    return null;
+  }
+  // A22-M1: /generated guard — decoded-path canonical confinement +
+  // forbidden basenames + isolation headers (ownership remains
+  // unguessable-name based; see audit report deferral).
+  app.use('/generated', staticThrottleGuard, (req, res, next) => {
+    const decoded = decodeStaticPath(req.path || '');
+    if (!decoded.ok || isForbiddenProjectFile(decoded.path)) {
+      res.status(403).send('Access denied');
+      return;
+    }
+    const generatedRoot = path.resolve(process.cwd(), 'public', 'generated');
+    const canonicalTarget = canonicalizePath(path.resolve(generatedRoot, `.${decoded.path}`));
+    if (!isPathInside(generatedRoot, canonicalTarget)) {
+      res.status(403).send('Access denied');
+      return;
+    }
+    const canonicalRel = path.relative(canonicalizePath(generatedRoot), canonicalTarget).replace(/\\/g, '/');
+    if (canonicalRel && isForbiddenProjectFile(canonicalRel)) {
+      res.status(403).send('Access denied');
+      return;
+    }
+    setStaticIsolationHeaders(res);
+    next();
+  });
   app.use('/generated', express.static(path.join(process.cwd(), 'public', 'generated'), { setHeaders: generatedStaticSetHeaders }));
 
   // C1 (2026-12-02): /projects used to be served with NO auth — anyone with the
@@ -1770,8 +1939,17 @@ export async function startServer() {
   // handler runs — the fallback's deny check alone is not enough
   // (google-services.json / *.pem / *.key came back 200). Reject
   // forbidden files here so neither layer can serve them.
-  app.use('/projects', (req, res, next) => {
-    if (isForbiddenProjectFile(req.path || '')) {
+  app.use('/projects', staticThrottleGuard, (req, res, next) => {
+    // A22-C1: judge the DECODED path express.static will serve —
+    // percent-encoding used to defeat ownership, the secret
+    // deny-list and symlink confinement in one move.
+    const decoded = decodeStaticPath(req.path || '');
+    if (!decoded.ok) {
+      res.status(403).send('Access denied');
+      return;
+    }
+    (req as Request & { decodedStaticPath?: string }).decodedStaticPath = decoded.path;
+    if (isForbiddenProjectFile(decoded.path)) {
       res.status(403).send('Access denied');
       return;
     }
@@ -1784,7 +1962,7 @@ export async function startServer() {
     // secret basename (.env, *.pem) inside projects/ passed the
     // lexical check above and was served.
     const projectsRoot = path.resolve(process.cwd(), 'projects');
-    const canonicalTarget = canonicalizePath(path.resolve(projectsRoot, `.${req.path || ''}`));
+    const canonicalTarget = canonicalizePath(path.resolve(projectsRoot, `.${decoded.path}`));
     if (!isPathInside(projectsRoot, canonicalTarget)) {
       res.status(403).send('Access denied');
       return;
@@ -1826,7 +2004,8 @@ export async function startServer() {
     // also judges its index.html target (see the middleware above).
     const projectsRoot = path.resolve(process.cwd(), 'projects');
     const canonicalRoot = canonicalizePath(projectsRoot);
-    const canonicalTarget = canonicalizePath(path.resolve(projectsRoot, `.${req.path || ''}`));
+    const decodedPath = (req as Request & { decodedStaticPath?: string }).decodedStaticPath ?? req.path ?? '';
+    const canonicalTarget = canonicalizePath(path.resolve(projectsRoot, `.${decodedPath}`));
     if (!isPathInside(projectsRoot, canonicalTarget)) {
       res.status(403).send('Access denied');
       return;
@@ -1866,8 +2045,25 @@ export async function startServer() {
       return;
     }
     const callerKey = ownerKeyForPairing(resolvePairingId(req));
+    // A22-H3: a valid signed share token for this exact segment
+    // grants read access (share links for non-legacy projects);
+    // redeeming it sets a path-scoped cookie so subresources load.
+    const shareSegment = segments[0];
+    const shareToken = shareSegment ? shareTokenFromRequest(req, shareSegment) : null;
+    const shareOk = Boolean(shareSegment && shareToken
+      && verifyShareToken(shareTokenSecret(), shareSegment, shareToken)
+      && segments.every((seg) => !seg || seg === shareSegment));
+    if (shareOk && shareSegment && shareToken && typeof req.query.share === 'string') {
+      res.cookie(shareCookieName(shareSegment), shareToken, {
+        httpOnly: true,
+        sameSite: 'lax',
+        secure: (req.headers['x-forwarded-proto'] === 'https') || req.protocol === 'https',
+        path: `/projects/${shareSegment}/`,
+        maxAge: 7 * 24 * 60 * 60 * 1000,
+      });
+    }
     for (const seg of segments) {
-      if (seg && !ownerMatches(getSessionOwner(seg) ?? 'legacy', callerKey)) {
+      if (seg && !shareOk && !ownerMatches(getSessionOwner(seg) ?? 'legacy', callerKey)) {
         res.status(403).send('Access denied');
         return;
       }
@@ -1877,15 +2073,7 @@ export async function startServer() {
 
   // Serve generated projects statically with PWA headers and fallback
   app.use('/projects', express.static(path.join(process.cwd(), 'projects'), {
-    setHeaders: (res, filePath) => {
-      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-      if (filePath.endsWith('.js')) {
-        res.setHeader('Service-Worker-Allowed', '/');
-        res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
-      } else if (filePath.endsWith('.webmanifest') || filePath.endsWith('.json')) {
-        res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
-      }
-    }
+    setHeaders: (res, filePath) => setProjectFileHeaders(res as unknown as Response, filePath),
   }));
   app.get(['/projects', '/projects/*'], toAsyncHandler(async (req, res) => {
     const params = req.params as Record<string, string | undefined>;
@@ -1909,13 +2097,7 @@ export async function startServer() {
       return res.status(403).send('Access denied');
     }
     let filePath = resolved;
-    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-    if (requestedFile.endsWith('.js')) {
-      res.setHeader('Service-Worker-Allowed', '/');
-      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
-    } else if (requestedFile.endsWith('.webmanifest') || requestedFile.endsWith('.json')) {
-      res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
-    }
+    setProjectFileHeaders(res, resolved);
     // D10: remember whether the request resolved to a directory — a bare
     // directory request is an index request even without a trailing slash.
     let wasDirectory = false;
@@ -1926,7 +2108,9 @@ export async function startServer() {
         filePath = path.join(filePath, 'index.html');
         stat = await fs.stat(filePath);
       }
-      if (stat.size > 20) {
+      // A22-L1: existing files of any size are served.
+      if (stat.isFile()) {
+        setProjectFileHeaders(res, filePath);
         res.sendFile(filePath); return;
       }
     } catch { /* file missing — fall through */ }
@@ -1954,9 +2138,9 @@ export async function startServer() {
     res.send(`<!DOCTYPE html>
 <!-- nexus-built-in-ready-page -->
 <html lang="en">
-<head><meta charset="UTF-8"><script src="https://cdn.tailwindcss.com"></script></head>
-<body class="bg-slate-950 text-slate-100 min-h-screen flex items-center justify-center p-6 font-sans">
-  <div class="max-w-md w-full bg-slate-900 border border-slate-800 rounded-3xl p-8 text-center shadow-2xl">
+<head><meta charset="UTF-8"><style>body{margin:0;font-family:system-ui,sans-serif;background:#020617;color:#f1f5f9;display:flex;min-height:100vh;align-items:center;justify-content:center}.card{max-width:28rem;background:#0f172a;border:1px solid #1e293b;border-radius:1.5rem;padding:2rem;text-align:center}</style></head>
+<body>
+  <div class="card">
     <div class="w-14 h-14 bg-indigo-600/20 border border-indigo-500/30 rounded-2xl flex items-center justify-center mx-auto mb-4 text-indigo-400">
       <svg class="w-7 h-7" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"/></svg>
     </div>
@@ -1971,6 +2155,33 @@ export async function startServer() {
 </html>`);
   }));
 
+  // A28-H2: global/per-pairing/per-IP active-turn caps (owner
+  // headroom reserved). Fake-key turns count exactly like own-key.
+  const activeChatTurns = { total: 0, byPairing: new Map<string, number>(), byIp: new Map<string, number>() };
+  function chatTurnAdmission(req: Request, pairingId: string | null, isOwner: boolean): { ok: true; release: () => void } | { ok: false } {
+    const pairingKey = pairingId ?? 'legacy';
+    const ipKey = req.ip || 'unknown';
+    const pairingActive = activeChatTurns.byPairing.get(pairingKey) ?? 0;
+    const ipActive = activeChatTurns.byIp.get(ipKey) ?? 0;
+    const globalCap = isOwner ? 8 : 6;
+    if (activeChatTurns.total >= globalCap || pairingActive >= 3 || ipActive >= 4) return { ok: false };
+    activeChatTurns.total += 1;
+    activeChatTurns.byPairing.set(pairingKey, pairingActive + 1);
+    activeChatTurns.byIp.set(ipKey, ipActive + 1);
+    let released = false;
+    return {
+      ok: true,
+      release: () => {
+        if (released) return;
+        released = true;
+        activeChatTurns.total = Math.max(0, activeChatTurns.total - 1);
+        const p = (activeChatTurns.byPairing.get(pairingKey) ?? 1) - 1;
+        if (p <= 0) activeChatTurns.byPairing.delete(pairingKey); else activeChatTurns.byPairing.set(pairingKey, p);
+        const i = (activeChatTurns.byIp.get(ipKey) ?? 1) - 1;
+        if (i <= 0) activeChatTurns.byIp.delete(ipKey); else activeChatTurns.byIp.set(ipKey, i);
+      },
+    };
+  }
   // Server-side Multi-Provider Orchestrated Streaming Chat endpoint
   app.post('/api/gemini/chat', toAsyncHandler(async (req, res) => {
     try {
@@ -2035,8 +2246,8 @@ export async function startServer() {
         // visitors; key holders may opt in via the UI toggle
         // (useFreeLanes, default off). Owner/admin never enter.
         const useFreeLanesOptIn = parsed.useFreeLanes === true;
-        let hasOwnKeys = clientKeys.some((k) => k.isActive && typeof k.apiKey === 'string' && k.apiKey.trim() !== '')
-          || (Boolean(process.env.GEMINI_API_KEY) && parsed.preferOnlyCustomKeys !== true);
+        // A01-L8: env keys are the owner's, not the visitor's own.
+        let hasOwnKeys = clientKeys.some((k) => k.isActive && typeof k.apiKey === 'string' && k.apiKey.trim() !== '');
         if (!isOwner) {
           if (bearerToken) {
             try {
@@ -2071,6 +2282,8 @@ export async function startServer() {
                 undefined,
                 ownerKeyForPairing(pairingId),
                 uid,
+                null,
+                { excludeEnv: true },
               );
             } catch {
               // KEY_POOL_READ_FAILED must never read as keyless.
@@ -2080,6 +2293,11 @@ export async function startServer() {
         }
         callerUid = uid;
         callerIsAdmin = isAdmin;
+        if (eligibilityUnknown && !isOwner && !isAdmin && (!hasOwnKeys || useFreeLanesOptIn)) {
+          res.setHeader('Retry-After', '30');
+          res.status(503).json({ success: false, error: 'Could not verify eligibility — please try again in a moment.', retryAfterSeconds: 30 });
+          return;
+        }
         if (!eligibilityUnknown && shouldApplyFreeTierCaps({ enabled: true, isOwner, isAdmin, hasOwnKeys, useFreeLanesOptIn })) {
           if (!pairingId) {
             // Cookie-less legacy must never enter owner scope via
@@ -2128,6 +2346,14 @@ export async function startServer() {
         }
       }
       if (!sessionChecked && !(await checkSessionAccess())) return;
+      const turnAdmission = chatTurnAdmission(req, pairingId, isOwnerRequest(req));
+      if (!turnAdmission.ok) {
+        if (freeSlotId) releaseFreeSlot(freeSlotId);
+        if (ownerTurnTracked) noteFreeTierOwnerTurnEnd();
+        res.setHeader('Retry-After', '30');
+        res.status(429).json({ success: false, error: 'Too many chat turns are already running — please wait for one to finish and try again.', retryAfterSeconds: 30 });
+        return;
+      }
       // F9 legacy→pairing migration for the already-signed-in user
       // (2026-12-06): a browser that signed in before the mint holds
       // its identity ONLY in the legacy slot, so token-less requests
@@ -2199,6 +2425,7 @@ export async function startServer() {
           ...(freeSlotId ? { freeTier: true, freeTierSlotId: freeSlotId, freeTierIsBuild: freeAdmissionIsBuild } : {}),
         });
       } catch (startErr: unknown) {
+        turnAdmission.release();
         if (freeSlotId) releaseFreeSlot(freeSlotId);
         if (ownerTurnTracked) noteFreeTierOwnerTurnEnd();
         throw startErr;
@@ -2208,10 +2435,12 @@ export async function startServer() {
       // cannot leak the free concurrency slot.
       void detached.promise.then(
         () => {
+          turnAdmission.release();
           if (freeSlotId) releaseFreeSlot(freeSlotId);
           if (ownerTurnTracked) noteFreeTierOwnerTurnEnd();
         },
         () => {
+          turnAdmission.release();
           if (freeSlotId) releaseFreeSlot(freeSlotId);
           if (ownerTurnTracked) noteFreeTierOwnerTurnEnd();
         },
@@ -2261,7 +2490,7 @@ export async function startServer() {
     // answer it — a foreign pairing gets 403 and the question stays
     // pending (it is NOT consumed by the refused attempt).
     const asker = pendingQuestionOwner(questionId);
-    if (asker !== null && asker !== ownerKeyForPairing(resolvePairingId(req))) {
+    if (asker !== null && !ownerMatches(asker, ownerKeyForPairing(resolvePairingId(req)))) {
       return res.status(403).json({ success: false, error: 'This question belongs to another browser.' });
     }
     const resolved = resolvePendingQuestion(questionId, {
@@ -2312,7 +2541,7 @@ export async function startServer() {
     }
     // Uid recovery (2026-12-14): opening the chat on a changed
     // pairing self-heals by verified uid before any refusal.
-    const access = await ensureChatSessionAccess(req, res, sessionId, resolvePairingId(req));
+    const access = await ensureChatSessionAccess(req, res, sessionId, resolvePairingId(req), undefined, { claim: false });
     if (!access.ok) {
       refuseForeignChat(res, { exists: false });
       return;
@@ -2339,7 +2568,7 @@ export async function startServer() {
     if (!sessionId) {
       return res.status(400).json({ error: 'sessionId is required' });
     }
-    const access = await ensureChatSessionAccess(req, res, sessionId, resolvePairingId(req));
+    const access = await ensureChatSessionAccess(req, res, sessionId, resolvePairingId(req), undefined, { claim: false });
     if (!access.ok) {
       refuseForeignChat(res);
       return;
@@ -2398,6 +2627,11 @@ export async function startServer() {
         return res.status(400).json({ success: false, error: 'url must be a string' });
       }
       const url = body.url;
+      // A01-M2/A28-H3: keyless free-tier callers cannot exhaust
+      // the shared live-browser pool (same gate as voice/jobs).
+      if (await freeTierOnlyCaller(req)) {
+        return res.status(403).json({ success: false, error: 'ফ্রি সার্ভিসে লাইভ ব্রাউজার চলবে না — Keys ট্যাবে নিজের ফ্রি API key যোগ করুন।', code: 'FREE_TIER_DISABLED' });
+      }
       const { width, height } = body;
       if ((width === undefined) !== (height === undefined)
         || (width !== undefined && (!Number.isInteger(width) || !Number.isInteger(height)))) {
@@ -3631,10 +3865,13 @@ export async function startServer() {
    * signed-out callers and other accounts never see it); otherwise the
    * S18-H7 pairing rule applies. */
   function isSecretsKeyVisibleTo(k: KeyConfig, owner: string, googleSub: string | null): boolean {
-    if (k.id === 'env-freellmapi' || k.id.startsWith('env-')) return true;
+    // A01-L2: env-key metadata is owner-pool only; legacy/null keys
+    // are visible symmetrically to the whole owner pool.
+    if (k.id === 'env-freellmapi' || k.id.startsWith('env-')) return isOwnerKey(owner);
     if (k.googleSub) return googleSub != null && k.googleSub === googleSub;
     const kOwner = k.addedBy ?? null;
-    return owner === 'legacy' ? kOwner === null || kOwner === 'legacy' : kOwner === owner;
+    if (kOwner === null || kOwner === 'legacy') return isOwnerKey(owner);
+    return ownerMatches(kOwner, owner);
   }
 
   // Secrets: Get stored keys with masked values and real-time status
@@ -3712,9 +3949,11 @@ export async function startServer() {
       // Checked after the restore gate, so refused restores never
       // consume budget; a save with no new keys verifies nothing and
       // is never throttled.
-      const hasNewKey = keys.some((k) => { const v = (k.apiKey || '').trim(); return Boolean(v) && !knownValues.has(v); });
+      const newKeyCount = keys.filter((k) => { const v = (k.apiKey || '').trim(); return Boolean(v) && !knownValues.has(v); }).length;
+      const hasNewKey = newKeyCount > 0;
+      let releaseVerifyLoop: (() => void) | null = null;
       if (hasNewKey) {
-        const throttle = testKeyThrottleCheck(req);
+        const throttle = batchVerifyThrottleCheck(req, newKeyCount);
         if (!throttle.allowed) {
           res.setHeader('Retry-After', String(throttle.retryAfterSeconds));
           return res.status(429).json({ error: 'Too many key saves — please wait a minute and try again.' });
@@ -3723,9 +3962,18 @@ export async function startServer() {
       // S22-H2: stop verifying when the client disconnects — with
       // requestTimeout = 0 the loop would otherwise run on for tens of
       // minutes, burning provider quota for nobody.
+      if (hasNewKey) {
+        releaseVerifyLoop = acquireVerifyLoop(req);
+        if (!releaseVerifyLoop) return res.status(429).json({ error: 'Too many key saves are already running — please wait and try again.' });
+      }
       const verifyAbort = new AbortController();
       res.on('close', () => { verifyAbort.abort(); });
-      const { accepted, rejected } = await verifyNewSecretsKeys(keys, knownValues, testApiKey, googleSub, { signal: verifyAbort.signal });
+      let accepted: KeyConfig[]; let rejected: RejectedSecretKey[];
+      try {
+        ({ accepted, rejected } = await verifyNewSecretsKeys(keys, knownValues, testApiKey, googleSub, { signal: verifyAbort.signal }));
+      } finally {
+        releaseVerifyLoop?.();
+      }
       if (verifyAbort.signal.aborted) return; // client left; nothing to save or answer
       // S18-H7: merge, don't replace. The old code wrote exactly the
       // posted list, so one POST with [] (or with only the caller's own
@@ -3776,12 +4024,33 @@ export async function startServer() {
   // checked after the owner/admin gate — anonymous and non-admin
   // callers still get their 403 and never consume the budget. Entries
   // are pruned lazily and the map is bounded by the prune.
-  const testKeyThrottle = new Map<string, { windowStart: number; count: number }>();
+  const testKeyThrottle = new SlidingWindowBuckets();
   const TEST_KEY_THROTTLE_MAX = 10;
   const TEST_KEY_THROTTLE_WINDOW_MS = 60_000;
-  function testKeyThrottleCheck(req: Request): { allowed: boolean; retryAfterSeconds: number } {
-    // R2P2-S22-L3: pairing AND ip buckets (see dualThrottleCheck).
-    return dualThrottleCheck(testKeyThrottle, TEST_KEY_THROTTLE_MAX, TEST_KEY_THROTTLE_WINDOW_MS, req);
+  function testKeyThrottleCheck(req: Request, cost: number = 1): { allowed: boolean; retryAfterSeconds: number } {
+    // A28-M2: charge per key verified, not per request.
+    return dualThrottleCheck(testKeyThrottle, TEST_KEY_THROTTLE_MAX, TEST_KEY_THROTTLE_WINDOW_MS, req, cost);
+  }
+  // A28-M2: batch verify budget charged per key (120 keys/min —
+  // bulk paste of 50 still works, 500/min oracle does not).
+  const batchVerifyThrottle = new SlidingWindowBuckets();
+  function batchVerifyThrottleCheck(req: Request, keyCount: number): { allowed: boolean; retryAfterSeconds: number } {
+    return dualThrottleCheck(batchVerifyThrottle, 120, 60_000, req, Math.max(1, keyCount));
+  }
+  // A28-M2: cap concurrent verify loops per pairing/IP.
+  const activeVerifyLoops = new Map<string, number>();
+  function acquireVerifyLoop(req: Request): (() => void) | null {
+    const key = resolvePairingId(req) ?? req.ip ?? 'unknown';
+    const active = activeVerifyLoops.get(key) ?? 0;
+    if (active >= 2) return null;
+    activeVerifyLoops.set(key, active + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const next = (activeVerifyLoops.get(key) ?? 1) - 1;
+      if (next <= 0) activeVerifyLoops.delete(key); else activeVerifyLoops.set(key, next);
+    };
   }
   app.post('/api/secrets/test-key', toAsyncHandler(async (req, res) => {
     try {
@@ -3878,7 +4147,7 @@ export async function startServer() {
         pool: poolStatus,
         googleSignedIn: googleSub !== null,
         lastSuccessfulKeyId: getLastSuccessfulKeyId(),
-        hasEnvGeminiKey: !!process.env.GEMINI_API_KEY,
+        hasEnvGeminiKey: isOwnerKey(owner) && !!process.env.GEMINI_API_KEY,
         // GEMINI_API_KEYS: one key per Google Cloud project (10 in the user's
         // case). Count only — values are never exposed.
         envGeminiKeyCount: poolStatus.filter((p) => p.id.startsWith('env-gemini-')).length,
@@ -3887,12 +4156,12 @@ export async function startServer() {
         envGroqKeyCount: poolStatus.filter((p) => p.id.startsWith('env-groq-')).length,
         envOpenRouterKeyCount: poolStatus.filter((p) => p.id.startsWith('env-openrouter-')).length,
         // FreeLLMAPI router status (env-seeded key only; the key value is never exposed)
-        hasEnvFreeLLMAPIKey: !!process.env.FREE_LLM_API_KEY,
+        hasEnvFreeLLMAPIKey: isOwnerKey(owner) && !!process.env.FREE_LLM_API_KEY,
         // D18: show the URL the server actually uses (env override, else
         // the embedded router on this same port) — the old hardcoded
         // localhost:3001 default was a different service that no longer
         // exists since the merge.
-        freeLLMAPIUrl: getFreeLLMAPIUrl(),
+        freeLLMAPIUrl: isOwnerKey(owner) ? getFreeLLMAPIUrl() : null,
         freeLLMAPIEnvModel: (process.env.FREE_LLM_API_MODEL || 'auto:balanced').trim()
       });
     } catch (err: unknown) {
@@ -4078,7 +4347,8 @@ export async function startServer() {
         return res.status(429).json({ error: 'Too many downloads — please wait a minute and try again.' });
       }
       const projectsDir = path.resolve(process.cwd(), 'projects');
-      const projectDir = path.resolve(projectsDir, rawId);
+      // A01-H2: restore into the stemmed dir ownership describes.
+      const projectDir = path.resolve(projectsDir, projectDirStem(rawId));
       if (!isPathInside(projectsDir, projectDir)) {
         return res.status(400).json({ error: 'Invalid project id.' });
       }
@@ -4344,6 +4614,49 @@ export async function startServer() {
   // Disk Rehydration — POST /api/projects/:id/restore-files
   // Safely restores project code files (and/or generatedHtml) into projects/<id>/
   // on ephemeral container restart, reload, or cloud sync.
+  // A28-H1/A01-M3: disk quotas — per-session bytes, per-owner
+  // session count, and a global free-disk floor for non-owners.
+  const MAX_SESSION_PROJECT_BYTES = 256 * 1024 * 1024;
+  const MAX_SESSIONS_PER_OWNER = 200;
+  async function directorySizeBytes(dir: string, budget: number): Promise<number> {
+    let total = 0;
+    const walk = async (current: string): Promise<void> => {
+      if (total > budget) return;
+      let entries;
+      try { entries = await fs.readdir(current, { withFileTypes: true }); } catch { return; }
+      for (const entry of entries) {
+        if (total > budget) return;
+        const full = path.join(current, entry.name);
+        if (entry.isDirectory()) await walk(full);
+        else if (entry.isFile()) {
+          try { total += (await fs.stat(full)).size; } catch { /* vanished */ }
+        }
+      }
+    };
+    await walk(dir);
+    return total;
+  }
+  async function projectQuotaRefusal(req: Request, sessionSegment: string | null, incomingBytes: number): Promise<string | null> {
+    const owner = ownerKeyForPairing(resolvePairingId(req));
+    if (!isOwnerKey(owner) && countSessionsForOwner(owner) > MAX_SESSIONS_PER_OWNER) {
+      return 'Too many projects for this browser — delete an old project and try again.';
+    }
+    if (sessionSegment) {
+      const dir = path.join(process.cwd(), 'projects', sessionSegment);
+      const existing = await directorySizeBytes(dir, MAX_SESSION_PROJECT_BYTES);
+      if (existing + incomingBytes > MAX_SESSION_PROJECT_BYTES) {
+        return 'This project is too large — remove large files and try again.';
+      }
+    }
+    if (!isOwnerRequest(req)) {
+      try {
+        const stat = await fs.statfs(process.cwd());
+        const freeBytes = Number(stat.bavail) * Number(stat.bsize);
+        if (freeBytes < 128 * 1024 * 1024) return 'Server storage is nearly full — please try again later.';
+      } catch { /* statfs unavailable — other quotas still bind */ }
+    }
+    return null;
+  }
   app.post('/api/projects/:id/restore-files', toAsyncHandler(async (req, res) => {
     try {
       const rawId = req.params.id || '';
@@ -4365,14 +4678,18 @@ export async function startServer() {
       const filesObj = isRecord(body.files) ? (body.files as Record<string, unknown>) : {};
       const generatedHtml = typeof body.generatedHtml === 'string' ? body.generatedHtml : null;
 
-      await fs.mkdir(projectDir, { recursive: true });
+      const quotaRefusal = await projectQuotaRefusal(req, projectDirStem(rawId), 4 * 1024 * 1024);
+      if (quotaRefusal) return res.status(413).json({ error: quotaRefusal });
+      // A01-H2: claim BEFORE creating the dir (claimSession refuses
+      // sessions with stored data — the just-created dir made every
+      // restore legacy-owned) and honour a refused claim.
       if (!existingOwner) {
-        claimSession(rawId, callerOwner);
-        // S07-H1: wait for the cloud write to land (bounded 10 s
-        // inside flush) so a redeploy right after the claim cannot
-        // lose the session-owner record.
+        if (!claimSession(rawId, callerOwner)) {
+          return res.status(403).json({ error: 'This project belongs to another browser.' });
+        }
         await flushSessionOwnersToCloud();
       }
+      await fs.mkdir(projectDir, { recursive: true });
 
       let restoredCount = 0;
       let totalBytes = 0;
@@ -4564,6 +4881,11 @@ export async function startServer() {
         return res.status(403).json({ error: 'This project belongs to another browser.' });
       }
 
+      const writeSegment = relativePath.replace(/\\/g, '/').startsWith('projects/')
+        ? relativePath.replace(/\\/g, '/').split('/')[1] ?? null
+        : null;
+      const writeQuota = await projectQuotaRefusal(req, writeSegment, Buffer.byteLength(content, 'utf-8'));
+      if (writeQuota) return res.status(413).json({ error: writeQuota });
       await fs.mkdir(path.dirname(absolutePath), { recursive: true });
       await fs.writeFile(absolutePath, content, 'utf-8');
       await snapshotEditedSession(sessionId, relativePath);
@@ -4806,7 +5128,7 @@ export async function startServer() {
   // the owner inside its handler, before the throttle, so a non-owner
   // hammer still gets 403 and never consumes budget. Entries are
   // pruned lazily and the map is bounded by the prune.
-  const fetchThrottle = new Map<string, { windowStart: number; count: number }>();
+  const fetchThrottle = new SlidingWindowBuckets();
   const FETCH_THROTTLE_MAX = 20;
   const FETCH_THROTTLE_WINDOW_MS = 60_000;
   function fetchRouteAllowed(req: Request): boolean {
@@ -4820,11 +5142,11 @@ export async function startServer() {
       // R2P1-S22-M2: throttled (shared 20/min fetch budget) before
       // any work — a loop here is a server-side outbound fetch per
       // call (15 s timeout, up to 1 MB downloaded).
+      const url = strVal(bodyRecord(req).url);
+      if (!url) return res.status(400).json({ error: 'url is required' });
       if (!fetchRouteAllowed(req)) {
         return res.status(429).json({ error: 'Too many fetch requests — please wait a minute and try again.' });
       }
-      const url = strVal(bodyRecord(req).url);
-      if (!url) return res.status(400).json({ error: 'url is required' });
       // R2 S01 L-3 + R3 S01 M-3: SSRF allowlist, redirect-safe — the
       // initial URL and every redirect target are re-validated, so a
       // public URL may not 302 to a private/loopback host.
@@ -4855,7 +5177,7 @@ export async function startServer() {
   // requests per minute per pairing/IP) — the keyless legs have no
   // quota of their own, so an accidental loop must not burn them.
   // Entries are pruned lazily and the map is bounded by the prune.
-  const searchThrottle = new Map<string, { windowStart: number; count: number }>();
+  const searchThrottle = new SlidingWindowBuckets();
   const SEARCH_THROTTLE_MAX = 20;
   const SEARCH_THROTTLE_WINDOW_MS = 60_000;
   function searchRouteAllowed(req: Request): boolean {
@@ -4868,14 +5190,27 @@ export async function startServer() {
   // to run unbounded shell work per pairing. 10/min is plenty for the
   // human Tools-modal flows these routes serve; the agent's own turns
   // run their tools in-process, not through these HTTP routes.
-  const execThrottle = new Map<string, { windowStart: number; count: number }>();
+  const execThrottle = new SlidingWindowBuckets();
   const EXEC_THROTTLE_MAX = 10;
   const EXEC_THROTTLE_WINDOW_MS = 60_000;
   function execRouteAllowed(req: Request): boolean {
     // R2P2-S22-L3: pairing AND ip buckets (see dualThrottleCheck).
     return dualThrottleCheck(execThrottle, EXEC_THROTTLE_MAX, EXEC_THROTTLE_WINDOW_MS, req).allowed;
   }
+  const OWNER_ONLY_EXEC_PATHS = new Set([
+    '/api/tools/bash', '/api/tools/install-package', '/api/tools/compile-project',
+    '/api/tools/lint-project', '/api/tools/sandbox', '/api/tools/verify-build',
+    '/api/tools/scan-vulnerabilities', '/api/tools/claw-doctor', '/api/tools/claw-hip',
+    '/api/tools/clawhip', '/api/tools/omo-coordinate', '/api/tools/omx-protocol',
+    '/api/tools/lazycodex',
+  ]);
   function execThrottleGuard(req: Request, res: Response, next: NextFunction): void {
+    // A28-L3: cheap owner gate before the shared IP bucket.
+    const guardPath = (req.originalUrl || '').split('?')[0];
+    if (OWNER_ONLY_EXEC_PATHS.has(guardPath) && !isOwnerRequest(req)) {
+      res.status(403).json({ error: 'This tool belongs to the owner browser.', code: OWNER_PAIRING_REQUIRED_CODE });
+      return;
+    }
     if (!execRouteAllowed(req)) {
       res.status(429).json({ error: 'Too many exec requests — please wait a minute and try again.' });
       return;
@@ -4885,10 +5220,10 @@ export async function startServer() {
   app.post('/api/tools/web-search', toAsyncHandler(async (req, res) => {
     const query = strVal(bodyRecord(req).query);
     try {
+      if (!query) return res.status(400).json({ error: 'query is required' });
       if (!searchRouteAllowed(req)) {
         return res.status(429).json({ error: 'Too many searches — please wait a minute and try again.' });
       }
-      if (!query) return res.status(400).json({ error: 'query is required' });
       const outcome = await searchWeb(query);
       const results = outcome.results.map((r) => ({ text: r.snippet || r.title, url: r.url }));
       res.json({
@@ -5243,7 +5578,8 @@ export async function startServer() {
       let hasRules = false;
       let hasSdk = false;
       if (statusSessionId) {
-        if (!ensureSessionAccess(statusSessionId, ownerKeyForPairing(resolvePairingId(req)))) {
+        const statusOwner = getSessionOwner(statusSessionId);
+        if (statusOwner === null || !ownerMatches(statusOwner, ownerKeyForPairing(resolvePairingId(req)))) {
           return res.status(403).json({ error: 'This project belongs to another browser.' });
         }
         const projectDir = sessionProjectDir(statusSessionId);
@@ -5260,8 +5596,8 @@ export async function startServer() {
       }
       res.json({
         configured: status.connected,
-        config: status.connected ? { projectId: status.projectId, authDomain: status.authDomain, storageBucket: status.storageBucket } : null,
-        projectId: status.projectId || null,
+        config: status.connected && isOwnerRequest(req) ? { projectId: status.projectId, authDomain: status.authDomain, storageBucket: status.storageBucket } : null,
+        projectId: isOwnerRequest(req) ? status.projectId || null : null,
         hasRules,
         hasSdk,
         ...(status.error ? { error: status.error } : {}),
@@ -5272,9 +5608,11 @@ export async function startServer() {
   }));
 
   // Firebase one-click connect — status (project id only, never the key)
-  app.get('/api/firebase/connection', toAsyncHandler(async (_req, res) => {
+  app.get('/api/firebase/connection', toAsyncHandler(async (req, res) => {
     try {
-      res.json(await getFirebaseStatus());
+      const status = await getFirebaseStatus();
+      // A01-L3: project/config detail is owner-only.
+      res.json(isOwnerRequest(req) ? status : { connected: status.connected });
     } catch (err: unknown) {
       res.status(500).json({ error: errMsg(err) });
     }
@@ -5724,8 +6062,18 @@ service cloud.firestore {
         return res.status(503).json({ success: false, error: 'Sign-in is temporarily unavailable while the pairing registry loads — please try again in a moment.' });
       }
       const presentedRevoked = presentedPairingId !== null && isPairingRevoked(presentedPairingId);
-      let pairingId = presentedRevoked ? null : presentedPairingId;
-      if (!pairingId) pairingId = setPairingIdCookie(req, res, { forceNew: presentedRevoked });
+      // A01-M9: account switch on the same browser rotates the
+      // pairing — the previous account's chats/projects/GitHub slot
+      // stay bound to the old pairing, not inherited by account B.
+      let accountSwitch = false;
+      if (presentedPairingId && !presentedRevoked) {
+        try {
+          const previous = await getGoogleIdentity(presentedPairingId);
+          accountSwitch = Boolean(previous && previous.uid !== profile.uid);
+        } catch { /* unreadable slot — keep pairing, store overwrites */ }
+      }
+      let pairingId = presentedRevoked || accountSwitch ? null : presentedPairingId;
+      if (!pairingId) pairingId = setPairingIdCookie(req, res, { forceNew: presentedRevoked || accountSwitch });
       // F9 legacy→pairing migration (2026-12-06): a browser that signed
       // in before the mint holds its identity ONLY in the legacy slot
       // (googleIdentities/legacy or data/google-identity.json). Adopt
@@ -5884,7 +6232,16 @@ service cloud.firestore {
       await ensurePairingRegistryReady();
       const ownerRelinquished = relinquishOwnerPairing(pairingId);
       if (ownerRelinquished) await flushPairingRegistryToCloud();
-      res.json({ success: true, ownerRelinquished });
+      // A01-M9: disconnect rotates to a fresh visitor pairing so
+      // the next person on this browser does not inherit the
+      // signed-out account's chats/projects/GitHub slot. Signing
+      // back in recovers chats by verified uid.
+      const freshPairingId = setPairingIdCookie(req, res, { forceNew: true });
+      try {
+        registerPairing(freshPairingId, { claimOwnerIfNone: false });
+        await flushPairingRegistryToCloud();
+      } catch { /* cookie still rotates */ }
+      res.json({ success: true, ownerRelinquished, pairingId: freshPairingId });
     } catch (err: unknown) { res.status(500).json({ error: errMsg(err) }); }
   }));
 
@@ -5893,19 +6250,22 @@ service cloud.firestore {
   async function resolveVerifiedUidForCloud(req: Request): Promise<string | null> {
     const auth = req.headers.authorization;
     const bearerToken = typeof auth === 'string' && auth.startsWith('Bearer ') ? auth.slice('Bearer '.length).trim() : '';
+    // A01-M8: a presented Bearer token must verify and is the ONLY
+    // identity used — never silently fall back to the pairing slot
+    // (cross-account commingling on switched browsers).
     if (bearerToken) {
       try {
         const profile = await verifyFirebaseIdToken(bearerToken);
-        if (profile?.uid) return profile.uid;
+        return profile?.uid ?? null;
       } catch {
-        // Bearer token expired/invalid — fall through to pairing identity
+        return null;
       }
     }
     try {
       const uid = await googleSubForRequest(req);
       if (uid) return uid;
     } catch {
-      //
+      // identity read failure — signed out for cloud purposes
     }
     return null;
   }
@@ -5997,8 +6357,8 @@ service cloud.firestore {
   // R2P2-S22-L2: deploy (real repo-create/push/Render work; the
   // in-flight guard is per-repo only) and backup (full zip stream per
   // hit) each get a small dedicated 5/min bucket.
-  const deployThrottle = new Map<string, { windowStart: number; count: number }>();
-  const backupThrottle = new Map<string, { windowStart: number; count: number }>();
+  const deployThrottle = new SlidingWindowBuckets();
+  const backupThrottle = new SlidingWindowBuckets();
   const HEAVY_ROUTE_THROTTLE_MAX = 5;
   const HEAVY_ROUTE_THROTTLE_WINDOW_MS = 60_000;
 
@@ -6070,12 +6430,12 @@ service cloud.firestore {
       catalog: catalogStatus(),
       models: modelChainStatus(),
       byTask: getAllModelsByTask({ voiceModels: VOICE_LIVE_MODELS, ttsModels: TTS_MODELS, ...(keyedProviders ? { keyedProviders } : {}) }),
-      preferences: getTaskModelPreferences(),
+      preferences: isOwnerRequest(req) ? getTaskModelPreferences() : {},
     });
   }));
 
-  app.get('/api/models/preferences', (_req, res) => {
-    res.json({ preferences: getTaskModelPreferences() });
+  app.get('/api/models/preferences', (req, res) => {
+    res.json({ preferences: isOwnerRequest(req) ? getTaskModelPreferences() : {} });
   });
 
   app.post('/api/models/preferences', toAsyncHandler(async (req, res) => {
@@ -6135,12 +6495,18 @@ service cloud.firestore {
   // (owner-scoped, never unfiltered), so an owner whose keys live
   // only in the store/Firestore pool now gets live discovery, while
   // a requester with no keys still fails closed on env keys only.
+  let modelsRefreshInFlight: Promise<{ freellmapi: number; openrouter: number; geminiLive: number; total: number; live: boolean }> | null = null;
   app.post('/api/models/refresh', toAsyncHandler(async (req, res) => {
     if (!isOwnerRequest(req)) {
       return res.status(403).json({ error: 'Refreshing the model catalog belongs to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
     }
     try {
-      const counts = await refreshCatalog(ownerKeyForPairing(resolvePairingId(req)), await googleSubForRequest(req));
+      // A28-M8: coalesce concurrent refreshes into one upstream walk.
+      if (!modelsRefreshInFlight) {
+        modelsRefreshInFlight = (async () => refreshCatalog(ownerKeyForPairing(resolvePairingId(req)), await googleSubForRequest(req)))()
+          .finally(() => { modelsRefreshInFlight = null; });
+      }
+      const counts = await modelsRefreshInFlight;
       res.json({ success: true, ...counts, catalog: catalogStatus() });
     } catch (err: unknown) {
       res.status(500).json({ success: false, error: err instanceof Error ? err.message : 'Catalog refresh failed.' });
@@ -6176,7 +6542,7 @@ service cloud.firestore {
       // S22-H2: throttle — each row is a sequential live provider call,
       // so a bulk paste shares the key-test budget (10/min per
       // pairing/IP, same bucket as test-key and secrets-save).
-      const batchThrottle = testKeyThrottleCheck(req);
+      const batchThrottle = batchVerifyThrottleCheck(req, body.keys.length);
       if (!batchThrottle.allowed) {
         res.setHeader('Retry-After', String(batchThrottle.retryAfterSeconds));
         return res.status(429).json({ error: 'Too many key batches — please wait a minute and try again.' });
@@ -6301,7 +6667,7 @@ service cloud.firestore {
   // R2 S01 M-2: the key list inside the status payload is filtered by
   // pairing (usage stays global — see the /api/router/keys note).
   app.get('/api/router/status', toAsyncHandler(async (req, res) => { res.json(await routerStatus(ownerKeyForPairing(resolvePairingId(req)), await googleSubForRequest(req))); }));
-  app.get('/api/router/usage', toAsyncHandler(async (_req, res) => { res.json(await routerUsageSummary()); }));
+  app.get('/api/router/usage', toAsyncHandler(async (req, res) => { res.json(await routerUsageSummary(isOwnerRequest(req))); }));
 
   // ---- Per-agent usage (Feature 1): tokens per agent + per-turn history --
   // Persisted per-turn ledger (data/agent-usage.json). Public since the
@@ -6348,7 +6714,7 @@ service cloud.firestore {
     // S18-H1: a pairing may only open its own chats. Uid recovery
     // (2026-12-14): the signed-in owner on a changed pairing adopts
     // his own chat back instead of a permanent 403.
-    const access = await ensureChatSessionAccess(req, res, req.params.id, resolvePairingId(req));
+    const access = await ensureChatSessionAccess(req, res, req.params.id, resolvePairingId(req), undefined, { claim: false });
     if (!access.ok) {
       refuseForeignChat(res);
       return;
@@ -6371,6 +6737,8 @@ service cloud.firestore {
       if (!ownerMatches(getSessionOwner(req.params.id) ?? 'legacy', owner)) {
         return res.status(403).json({ error: 'This project belongs to another browser.' });
       }
+      const cloneQuota = await projectQuotaRefusal(req, null, 0);
+      if (cloneQuota) return res.status(413).json({ error: cloneQuota });
       const cloned = await cloneProject(req.params.id, owner);
       if (!cloned) return res.status(404).json({ error: 'Project not found.' });
       res.json({ success: true, ...cloned });
@@ -6384,6 +6752,17 @@ service cloud.firestore {
   // snapshot back over projects/<id>/ (pre-restore state auto-saved).
   // These sit under /api like the other /api/projects routes — public
   // since the server lock was removed 2026-12-05.
+  // A22-H3: mint a signed expiring share link for the caller's own
+  // project (7 days). The token redeems via ?share= on /projects.
+  app.post('/api/projects/:id/share-token', toAsyncHandler(async (req, res) => {
+    const owner = ownerKeyForPairing(resolvePairingId(req));
+    if (!ownerMatches(getSessionOwner(req.params.id) ?? 'legacy', owner)) {
+      return res.status(403).json({ error: 'This project belongs to another browser.' });
+    }
+    const segment = projectDirStem(req.params.id);
+    const token = mintShareToken(shareTokenSecret(), segment, 7 * 24 * 60 * 60 * 1000);
+    res.json({ success: true, sharePath: `/projects/${segment}/index.html?share=${token}`, expiresInDays: 7 });
+  }));
   app.get('/api/projects/:id/versions', toAsyncHandler(async (req, res) => {
     try {
       // S18-H5: versions are that project's history — only its owner
@@ -6445,7 +6824,7 @@ service cloud.firestore {
   // queue_job path or a flooding Jobs panel must not fill the 50-job
   // queue for every other pairing. Checked after the session-access
   // gate below, so a foreign-session probe never consumes budget.
-  const jobCreateThrottle = new Map<string, { windowStart: number; count: number }>();
+  const jobCreateThrottle = new SlidingWindowBuckets();
   const JOB_CREATE_THROTTLE_MAX = 10;
   const JOB_CREATE_THROTTLE_WINDOW_MS = 60_000;
   function jobCreateAllowed(req: Request): boolean {
@@ -6640,7 +7019,7 @@ service cloud.firestore {
   // a loop burned Groq/Gemini daily quota and held connections up to
   // 30 s each. One shared 20/min bucket (like search/fetch), checked
   // before the raw-body parse on transcribe and before key loading.
-  const voiceThrottle = new Map<string, { windowStart: number; count: number }>();
+  const voiceThrottle = new SlidingWindowBuckets();
   const VOICE_THROTTLE_MAX = 20;
   const VOICE_THROTTLE_WINDOW_MS = 60_000;
   function voiceThrottleGuard(req: Request, res: Response, next: NextFunction): void {
@@ -6795,7 +7174,10 @@ service cloud.firestore {
         return;
       }
       voiceSpeakAfterFreeTierGate(req, res);
-    }).catch(() => voiceSpeakAfterFreeTierGate(req, res));
+    }).catch(() => {
+      // A01-L8: gate failure fails closed, never open.
+      res.status(503).json({ success: false, error: 'Could not verify eligibility — please try again in a moment.' });
+    });
   });
   function voiceSpeakAfterFreeTierGate(req: Request, res: Response): void {
     // S18-M3 (R1): a voice turn records into the named conversation —
@@ -7587,7 +7969,15 @@ service cloud.firestore {
   // as-is; the registry is static for the life of the process, so the
   // cached bytes never go stale.
   let cachedSkillsPayload: Buffer | null = null;
-  app.get('/api/skills', (_req, res) => {
+  app.get('/api/skills', (req, res) => {
+    // A01-L3: full registry + tool schemas are owner-only;
+    // other callers get names/descriptions only.
+    if (!isOwnerRequest(req)) {
+      return res.json({
+        skills: CODING_SKILLS_REGISTRY.map((sk) => ({ name: sk.name, description: sk.description })),
+        tools: serverTools.map((t) => ({ name: t.name, description: t.description })),
+      });
+    }
     cachedSkillsPayload ??= Buffer.from(
       JSON.stringify({
         skills: CODING_SKILLS_REGISTRY,
@@ -7603,6 +7993,7 @@ service cloud.firestore {
   });
 
   app.get('/api/skills/:name', (req, res) => {
+    if (!isOwnerRequest(req)) return res.status(403).json({ error: 'Skill details belong to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
     const skill = getSkillByName(req.params.name);
     if (!skill) return res.status(404).json({ error: 'Skill not found' });
     res.json(skill);
@@ -7696,8 +8087,9 @@ service cloud.firestore {
   app.post('/api/tools/claw-doctor', execThrottleGuard, clawDoctorHandler);
 
   // Claw Status: Harness runtime state & metrics (GET only)
-  app.get('/api/tools/claw-status', toAsyncHandler(async (_req, res) => {
+  app.get('/api/tools/claw-status', toAsyncHandler(async (req, res) => {
     try {
+      if (!isOwnerRequest(req)) return res.status(403).json({ error: 'Claw status belongs to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
       const result = await getClawStatus();
       res.json(result);
     } catch (error: unknown) {
@@ -8306,6 +8698,18 @@ service cloud.firestore {
       await withTimeout(flushBuildCache(), 'flush build cache');
     } catch (e) {
       console.error('[shutdown] Failed to flush build cache:', e);
+    }
+    // A01-M7: flush durable registries (pairing/session-owner/
+    // cookie-claim/live-owner cloud saves) inside the grace window.
+    try {
+      await withTimeout(Promise.all([
+        flushPairingRegistryToCloud(),
+        flushSessionOwnersToCloud(),
+        flushCookieStoreClaimsToCloud(),
+        flushLiveSessionOwnersToCloud(),
+      ]), 'flush durable registries');
+    } catch (e) {
+      console.error('[shutdown] Failed to flush durable registries:', e);
     }
     httpServer.close(() => {
       console.log('[shutdown] HTTP server closed.');

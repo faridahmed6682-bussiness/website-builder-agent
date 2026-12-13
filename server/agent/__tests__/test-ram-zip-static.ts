@@ -189,10 +189,10 @@ try {
     assert.ok(isUuidGeneratedName(`image-${uuid}.png`));
     assert.ok(isUuidGeneratedName(`img_${uuid}.jpg`));
     assert.ok(isUuidGeneratedName(`${uuid}.webp`));
-    assert.strictEqual(generatedCacheControl(`/srv/public/generated/image-${uuid}.png`), IMMUTABLE_CACHE_CONTROL);
+    assert.strictEqual(generatedCacheControl(`/srv/public/generated/image-${uuid}.png`), 'private, max-age=31536000, immutable');
     for (const n of ['hero.png', 'my-image.png', `image-${uuid}-v2.png`, 'image-not-a-uuid.png']) {
       assert.ok(!isUuidGeneratedName(n), `${n} not UUID-named`);
-      assert.strictEqual(generatedCacheControl(`/srv/public/generated/${n}`), 'public, max-age=86400');
+      assert.strictEqual(generatedCacheControl(`/srv/public/generated/${n}`), 'private, max-age=86400');
     }
   });
 
@@ -284,10 +284,10 @@ try {
       assert.ok((await spa.text()).includes('SPA-INDEX'));
 
       const genUuid = await fetch(`${origin}/generated/image-${uuid}.png`);
-      assert.strictEqual(genUuid.headers.get('cache-control'), IMMUTABLE_CACHE_CONTROL);
+      assert.strictEqual(genUuid.headers.get('cache-control'), 'private, max-age=31536000, immutable');
       await genUuid.arrayBuffer();
       const genNamed = await fetch(`${origin}/generated/hero.png`);
-      assert.strictEqual(genNamed.headers.get('cache-control'), 'public, max-age=86400');
+      assert.strictEqual(genNamed.headers.get('cache-control'), 'private, max-age=86400');
       await genNamed.arrayBuffer();
     } finally {
       server.close();

@@ -4968,7 +4968,7 @@ export default function App() {
                       srcDoc={currentSessionHtml} 
                       className="w-full h-full border-none bg-white pt-5" 
                       title={`Mobile Preview - ${currentSessionTitle}`}
-                      sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads"
+                      sandbox="allow-scripts allow-forms allow-popups allow-modals allow-downloads"
                     />
                   ) : (!currentSessionId && !currentSessionHtml) ? (
                     // CLI-M6: a new, empty chat has no site — render the
@@ -4984,7 +4984,7 @@ export default function App() {
                       src={previewUrl || `/projects/${currentSessionId}/index.html`}
                       className="w-full h-full border-none bg-white pt-5"
                       title={`Mobile Preview - ${currentSessionTitle}`}
-                      sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads"
+                      sandbox="allow-scripts allow-forms allow-popups allow-modals allow-downloads"
                     />
                   )}
                 </div>
@@ -4995,7 +4995,7 @@ export default function App() {
                     srcDoc={currentSessionHtml} 
                     className="w-full h-full border-none bg-white" 
                     title={`Live Preview - ${currentSessionTitle}`}
-                    sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads"
+                    sandbox="allow-scripts allow-forms allow-popups allow-modals allow-downloads"
                   />
                 ) : (!currentSessionId && !currentSessionHtml) ? (
                   // CLI-M6: empty state for a new chat — see the mobile
@@ -5009,7 +5009,7 @@ export default function App() {
                     src={previewUrl || `/projects/${currentSessionId}/index.html`}
                     className="w-full h-full border-none bg-white"
                     title={`Live Preview - ${currentSessionTitle}`}
-                    sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads"
+                    sandbox="allow-scripts allow-forms allow-popups allow-modals allow-downloads"
                   />
                 )
               )}

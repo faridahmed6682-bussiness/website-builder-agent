@@ -597,7 +597,10 @@ export async function executeMcpTool(
   const rateBucket = pairingId ?? (uid ? `uid:${uid}` : 'anonymous');
   const auditServer = parsed?.serverId ?? 'unknown';
   const auditTool = parsed?.toolName ?? sanitizeMcpNamePart(String(name ?? '')).slice(0, 64);
-  if (!checkMcpCallRateLimit(rateBucket, auditServer)) {
+  // A28-M6: uid bucket too — rotating pairings under one account
+  // share the budget.
+  if (!checkMcpCallRateLimit(rateBucket, auditServer)
+    || (uid && rateBucket !== `uid:${uid}` && !checkMcpCallRateLimit(`uid:${uid}`, auditServer))) {
     logMcpCall(rateBucket, auditServer, auditTool, false, 'refused=rate-limited');
     return { error: `MCP call budget exceeded for server "${auditServer}" — try again later.` };
   }

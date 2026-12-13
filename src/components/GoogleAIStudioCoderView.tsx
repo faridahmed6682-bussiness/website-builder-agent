@@ -865,9 +865,26 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   // showed "QR কোড তৈরি হচ্ছে…" forever after a failure.
   const [shareQrError, setShareQrError] = useState(false);
   const [shareCopied, setShareCopied] = useState(false);
-  const shareUrl = noProjectYet
+  const baseShareUrl = noProjectYet
     ? null
     : buildPreviewShareUrl(window.location.origin, previewUrl, currentSessionId);
+  // A22-H3: share links carry a signed, expiring token minted by
+  // the owner-only endpoint; the plain URL stays as fallback for
+  // legacy projects / mint failure.
+  const [tokenShareUrl, setTokenShareUrl] = useState<string | null>(null);
+  useEffect(() => {
+    setTokenShareUrl(null);
+    if (!shareOpen || !currentSessionId || noProjectYet) return;
+    let cancelled = false;
+    void fetch(`/api/projects/${encodeURIComponent(currentSessionId)}/share-token`, { method: 'POST' })
+      .then(async (r) => (r.ok ? (await r.json()) as { sharePath?: string } : null))
+      .then((data) => {
+        if (!cancelled && data?.sharePath) setTokenShareUrl(`${window.location.origin}${data.sharePath}`);
+      })
+      .catch(() => undefined);
+    return () => { cancelled = true; };
+  }, [shareOpen, currentSessionId, noProjectYet]);
+  const shareUrl = tokenShareUrl ?? baseShareUrl;
   useEffect(() => {
     if (!shareOpen || !shareUrl) {
       setShareQrUrl(null);
@@ -3227,7 +3244,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                       srcDoc={currentSessionHtml}
                       className="w-full h-full border-none bg-white pt-4"
                       title="Mobile Preview"
-                      sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads"
+                      sandbox="allow-scripts allow-forms allow-popups allow-modals allow-downloads"
                     />
                   ) : (
                     <iframe
@@ -3237,7 +3254,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                       src={diskPreviewSrc}
                       className="w-full h-full border-none bg-white pt-4"
                       title="Mobile Preview"
-                      sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads"
+                      sandbox="allow-scripts allow-forms allow-popups allow-modals allow-downloads"
                     />
                   )}
                 </div>
@@ -3250,7 +3267,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                     srcDoc={currentSessionHtml}
                     className="w-full h-full border-none bg-white"
                     title="Live Preview"
-                    sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads"
+                    sandbox="allow-scripts allow-forms allow-popups allow-modals allow-downloads"
                   />
                 ) : (
                   <iframe
@@ -3260,7 +3277,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                     src={diskPreviewSrc}
                     className="w-full h-full border-none bg-white"
                     title="Live Preview"
-                    sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads"
+                    sandbox="allow-scripts allow-forms allow-popups allow-modals allow-downloads"
                   />
                 )
               )}

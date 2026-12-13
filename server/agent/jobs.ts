@@ -432,6 +432,14 @@ export async function createJob(prompt: string, sessionId: string, pairingId?: s
   if (pairingLive >= MAX_LIVE_JOBS_PER_PAIRING) {
     throw new Error(JOB_PAIRING_QUOTA_MESSAGE);
   }
+  // A28-M6: uid dimension — rotating pairings under one signed-in
+  // account share the same live-job quota.
+  if (job.googleSub) {
+    const uidLive = jobs.filter(
+      (j) => j.googleSub === job.googleSub && (j.status === 'queued' || j.status === 'working'),
+    ).length;
+    if (uidLive >= MAX_LIVE_JOBS_PER_PAIRING) throw new Error(JOB_PAIRING_QUOTA_MESSAGE);
+  }
   let trimmedFinished: Job | null = null;
   let trimmedIdx = -1;
   if (jobs.length >= MAX_JOBS) {

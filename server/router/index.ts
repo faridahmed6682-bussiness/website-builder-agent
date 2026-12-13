@@ -46,6 +46,7 @@ import { scrubKeyMaterial } from '../agent/keyScrub.ts';
 import { callProvider, NonSerializableRequestBodyError, type RouterChatRequest } from './providers.ts';
 import { isOwnerKey } from '../agent/sessionOwnership.ts';
 import { readCappedBodyText } from '../agent/cappedBody.ts';
+import { SlidingWindowBuckets } from '../agent/auditPass1Guards.ts';
 
 // Memory-fix R6: streaming byte cap for non-stream provider bodies
 // (1 MB). A completion body is max_tokens-bounded in practice, but a
@@ -786,7 +787,7 @@ export function meterStreamUsage(model: string, req: RouterChatRequest, upstream
   return new Response(stream, { status: upstream.status, headers: upstream.headers });
 }
 
-export async function routerUsageSummary(includeByKey = true): Promise<{
+export async function routerUsageSummary(includeByKey = false): Promise<{
   byModel: Array<{ model: string; requests: number; promptTokens: number; completionTokens: number; totalTokens: number; estimated: boolean }>;
   /** A20 (L106): per-key attribution (12-char fingerprint prefix) —
    * the usageByKey ledger is now returned, not just recorded.
@@ -1719,6 +1720,11 @@ export function waitForResponseDrain(
 // HTTP mount (same Express app, same port — one service)
 // ---------------------------------------------------------------------------
 export function mountRouter(app: Express): void {
+  // A28-M3: failed-auth brake (correct key always passes) +
+  // completion RPM/concurrency caps.
+  const failedAuthBuckets = new SlidingWindowBuckets();
+  const completionBuckets = new SlidingWindowBuckets();
+  let activeCompletions = 0;
   const requireRouterKey = (req: Request, res: ExpressResponse, next: () => void): void => {
     // A20-L2: timing-safe compare (was `===`) — the server-token check
     // in server/auth.ts already uses crypto.timingSafeEqual.
@@ -1726,10 +1732,31 @@ export function mountRouter(app: Express): void {
     const actual = Buffer.from(req.headers.authorization || '');
     const matches = actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
     if (matches) { next(); return; }
+    const verdict = failedAuthBuckets.check(['global', `ip:${req.ip || 'unknown'}`], [100, 30], 60_000);
+    if (!verdict.allowed) {
+      res.setHeader('Retry-After', String(verdict.retryAfterSeconds));
+      res.status(429).json({ error: { message: 'Too many failed router auth attempts — please wait a minute and try again.', type: 'rate_limit_error' } });
+      return;
+    }
     res.status(401).json({ error: { message: 'Invalid router API key. Set ROUTER_API_KEY env (or use the agent itself, which calls this endpoint internally).', type: 'invalid_request_error' } });
   };
 
   app.post('/v1/chat/completions', requireRouterKey, (req, res) => {
+    const rpm = completionBuckets.check([`ip:${req.ip || 'unknown'}`], 600, 60_000);
+    if (!rpm.allowed || activeCompletions >= 8) {
+      res.setHeader('Retry-After', String(rpm.retryAfterSeconds || 30));
+      res.status(429).json({ error: { message: 'Router busy — too many completions in flight, please retry shortly.', type: 'rate_limit_error' } });
+      return;
+    }
+    activeCompletions += 1;
+    let completionReleased = false;
+    const releaseCompletion = (): void => {
+      if (completionReleased) return;
+      completionReleased = true;
+      activeCompletions = Math.max(0, activeCompletions - 1);
+    };
+    res.once('close', releaseCompletion);
+    res.once('finish', releaseCompletion);
     void (async () => {
       try {
         const body: unknown = req.body ?? {};

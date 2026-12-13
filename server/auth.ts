@@ -169,7 +169,10 @@ function parseCookies(req: { headers: { cookie?: string | string[] } }): Record<
     // out of decodeURIComponent and 500 the request — treat it as absent
     // (401) instead.
     try {
-      out[part.slice(0, idx).trim()] = decodeURIComponent(part.slice(idx + 1).trim());
+      // A01-L4: first occurrence wins — a tossed duplicate cookie
+      // later in the header must not override the real one.
+      const name = part.slice(0, idx).trim();
+      if (!(name in out)) out[name] = decodeURIComponent(part.slice(idx + 1).trim());
     } catch { /* undecodable cookie — ignore it */ }
   }
   return out;
@@ -277,6 +280,10 @@ export function clearServerAuthCookie(res: Response, _req?: Request): void {
 // without the auth cookie, which stays Strict).
 // ---------------------------------------------------------------------------
 export const PAIRING_COOKIE = 'nexus_pair_id';
+/** A01-L4: __Host- variant used on https (Secure, Path=/, no
+ * Domain — a sibling subdomain cannot toss/fixate it). Plain name
+ * remains the http/localhost + migration read. */
+export const PAIRING_COOKIE_HOST = '__Host-nexus_pair_id';
 const PAIRING_ID_RE = /^[0-9a-f]{32}$/;
 
 /** SEC-H1 (Phase 2): the pairing gate for data access — "no pairing
@@ -322,7 +329,8 @@ export function pairingAccessDecision(url: string, pairingId: string | null, rev
  * adopt that pairing (first-pair-wins / adopt flow) to give the app
  * owner powers. */
 export function resolvePairingId(req: { headers: { cookie?: string | string[]; 'x-nexus-pairing'?: string | string[] } }): string | null {
-  const raw = parseCookies(req)[PAIRING_COOKIE] || '';
+  const cookies = parseCookies(req);
+  const raw = cookies[PAIRING_COOKIE_HOST] || cookies[PAIRING_COOKIE] || '';
   if (PAIRING_ID_RE.test(raw)) return raw;
   const header = req.headers['x-nexus-pairing'];
   const headerVal = Array.isArray(header) ? header[0] || '' : header || '';
@@ -356,7 +364,7 @@ export function isOwnerRequest(req: { headers: { cookie?: string | string[] } })
 export function setPairingIdCookie(req: Request, res: Response, opts?: { forceNew?: boolean }): string {
   const existing = opts?.forceNew ? null : resolvePairingId(req);
   const id = existing || crypto.randomBytes(16).toString('hex');
-  res.cookie(PAIRING_COOKIE, id, {
+  res.cookie(requestIsHttps(req) ? PAIRING_COOKIE_HOST : PAIRING_COOKIE, id, {
     httpOnly: true,
     sameSite: 'lax',
     // R2-P2-S06-L8: on an owner pairing this cookie is effectively
@@ -372,4 +380,5 @@ export function setPairingIdCookie(req: Request, res: Response, opts?: { forceNe
 export function clearPairingIdCookie(res: Response, _req?: Request): void {
   // R2-P3-S06-L7: both variants (see clearCookieBothVariants).
   clearCookieBothVariants(res, PAIRING_COOKIE);
+  clearCookieBothVariants(res, PAIRING_COOKIE_HOST);
 }

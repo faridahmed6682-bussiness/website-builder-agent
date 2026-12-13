@@ -374,10 +374,10 @@ await check('H8: second pairing is capped at 2 live tabs', async () => {
     return true;
   });
 });
-await check('H8: legacy is capped at 4 live tabs', async () => {
+await check('H8: legacy (cookie-less) is capped at 2 live tabs (A28-H3)', async () => {
   resetLiveSessionOwnersForTests();
-  for (let i = 1; i <= 4; i++) setLiveSessionOwnerForTests(`live-leg-${String(i)}`, 'legacy');
-  await assert.rejects(startLiveSession('https://example.com', 'legacy'), /4 open tabs/);
+  for (let i = 1; i <= 2; i++) setLiveSessionOwnerForTests(`live-leg-${String(i)}`, 'legacy');
+  await assert.rejects(startLiveSession('https://example.com', 'legacy'), /2 open tabs/);
   resetLiveSessionOwnersForTests();
 });
 

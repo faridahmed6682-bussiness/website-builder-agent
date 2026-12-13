@@ -27,6 +27,7 @@ import { chatOnce, codingChain } from './llmClient.ts';
 import { browserVisionChain, isVisionRefusal, isLoginPage, gemmaVisionChain } from './vision.ts';
 import { loadStore, saveStoreSoon, enforceVectorStoreCap, enforceNexusStoreCaps, enforceDeshCacheCaps, newId, startNexusScheduler, onReminder, onWatchHit, type VectorEntry, type WatchEntry } from './nexusStore.ts';
 import { isSecretBasename } from './secretDenyList.ts';
+import { generatedImageExtension } from './auditPass1Guards.ts';
 import * as googleApis from './googleApis.ts';
 import { startDeploy } from './deployService.ts';
 import { ownerKeyForPairing, getSessionOwner, ensureSessionAccess, isOwnerKey, claimSession, ownerMatches, releaseSessionClaim, projectDirStem } from './sessionOwnership.ts';
@@ -2764,6 +2765,9 @@ async function execGenerateImage(args: ToolArgs, execCtx?: LiveExecCtx): Promise
       buf = Buffer.concat(chunks);
     }
     if (buf.length < 1024) return { error: 'Pollinations returned an empty image. Try a different prompt.' };
+    // A22-M2: magic bytes must agree with the claimed type.
+    const sniffed = generatedImageExtension(buf);
+    if (!sniffed || sniffed !== ext) return { error: 'Pollinations returned data that is not a valid image. Try a different prompt.' };
     const dir = path.resolve(process.cwd(), 'public/generated');
     await fs.mkdir(dir, { recursive: true });
     // Security audit 5: TTL prune (7d) + disk quota (500 files /
@@ -2775,7 +2779,9 @@ async function execGenerateImage(args: ToolArgs, execCtx?: LiveExecCtx): Promise
     for (const name of await fs.readdir(dir).catch(() => [] as string[])) {
       const st = await fs.stat(path.join(dir, name)).catch(() => null);
       if (!st?.isFile()) continue;
-      if (Date.now() - st.mtimeMs > TTL_MS) {
+      // A22-M2: TTL prune only Pollinations-shaped names — never
+      // another session's named image.
+      if (Date.now() - st.mtimeMs > TTL_MS && /^image-[0-9a-f]{8}-[0-9a-f-]{36}\./i.test(name)) {
         await fs.unlink(path.join(dir, name)).catch(() => {});
         continue;
       }

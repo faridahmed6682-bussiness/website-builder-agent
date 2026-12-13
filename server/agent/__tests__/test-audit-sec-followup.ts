@@ -501,8 +501,8 @@ await check('L1: grep_search and find_by_name carry timeout: 30_000', async () =
 });
 await check('L2: trust proxy is set so the pair throttle keys on the real client IP', async () => {
   const src = await readRepo('server.ts');
-  assert.ok(src.includes("app.set('trust proxy', 1)"), 'the app must trust one proxy hop (Render)');
-  assert.ok(src.includes('const key = req.ip || \'unknown\';'), 'the pair throttle still keys on req.ip (now the real client IP)');
+  assert.ok(src.includes("if (trustProxyEnabled(process.env)) app.set('trust proxy', 1);"), 'trust proxy only behind a real proxy (A28-H5)');
+  assert.ok(src.includes('ip:${req.ip'), 'the pair throttle still keys on req.ip (now the real client IP)');
 });
 await check('L4: both rejectUpgrade implementations end the socket instead of write+destroy', async () => {
   for (const rel of ['server/agent/liveScreencastProxy.ts', 'server/agent/voiceLive.ts']) {

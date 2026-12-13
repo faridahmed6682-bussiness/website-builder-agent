@@ -782,6 +782,25 @@ interface LaneBreaker {
 }
 
 const laneBreakers = new Map<string, LaneBreaker>();
+// A28-M7: local lane pacing (rpm from lane metadata) + consecutive
+// failure counts so one visitor cannot park a lane for everyone
+// with a single transient failure.
+const laneAttemptTimes = new Map<string, number[]>();
+const laneFailureCounts = new Map<string, number>();
+const laneInFlight = new Map<string, number>();
+
+export function noteFreeProviderAttempt(providerId: string, nowMs: number = Date.now()): void {
+  const arr = (laneAttemptTimes.get(providerId) ?? []).filter((t) => nowMs - t < 60_000);
+  arr.push(nowMs);
+  laneAttemptTimes.set(providerId, arr);
+}
+
+export function isFreeLanePacingExhausted(p: FreeProvider, nowMs: number = Date.now()): boolean {
+  const rpm = p.limits.rpm;
+  if (!rpm || rpm <= 0) return false;
+  const arr = (laneAttemptTimes.get(p.id) ?? []).filter((t) => nowMs - t < 60_000);
+  return arr.length >= rpm;
+}
 
 function fingerprint(value: string): string {
   return crypto.createHash('sha256').update(value).digest('hex').slice(0, 16);
@@ -792,6 +811,7 @@ export function isFreeProviderCircuitOpen(
   env: EnvLike = process.env,
   nowMs: number = Date.now(),
 ): boolean {
+  if (isFreeLanePacingExhausted(p, nowMs)) return true;
   const breaker = laneBreakers.get(p.id);
   if (!breaker) return false;
   if (breaker.disabledFingerprint) {
@@ -812,6 +832,9 @@ export function noteFreeProviderFailure(
 ): void {
   const p = freeProviderById(providerId);
   if (!p) return;
+  noteFreeProviderAttempt(providerId, nowMs);
+  const failures = (laneFailureCounts.get(p.id) ?? 0) + 1;
+  laneFailureCounts.set(p.id, failures);
   const status = input.status;
   if (status === 401 || status === 403) {
     const value = p.envKeyName ? envValue(env, p.envKeyName) : '';
@@ -825,10 +848,12 @@ export function noteFreeProviderFailure(
     return;
   }
   if (status === 429) {
+    // Provider Retry-After wins; without one, escalate from 60s
+    // on repeated failures instead of a flat 5m park per hit.
     const retrySec = input.retryAfterSeconds && input.retryAfterSeconds > 0
       ? input.retryAfterSeconds
-      : 300;
-    const parkSec = Math.min(Math.max(retrySec, 300), 3600); // 5m floor (R04 breaker shape)
+      : Math.min(60 * 2 ** (failures - 1), 3600);
+    const parkSec = Math.min(Math.max(retrySec, input.retryAfterSeconds ? 300 : 30), 3600);
     const existing = laneBreakers.get(p.id);
     laneBreakers.set(p.id, { untilMs: Math.max(existing?.untilMs ?? 0, nowMs + parkSec * 1000) });
     return;
@@ -842,8 +867,15 @@ export function noteFreeProviderFailure(
     laneBreakers.set(p.id, { untilMs: nowMs + parkMs });
     return;
   }
-  // 5xx / network: brief park so a dead lane is not re-probed by
-  // every visitor turn, without hiding a recovering lane for long.
+  // 5xx / network: brief park first, longer on repeats — one
+  // transient failure must not hide a lane for long.
+  if (failures < 2) {
+    const existing0 = laneBreakers.get(p.id);
+    if (!existing0?.disabledFingerprint) {
+      laneBreakers.set(p.id, { untilMs: Math.max(existing0?.untilMs ?? 0, nowMs + 10_000) });
+    }
+    return;
+  }
   const existing = laneBreakers.get(p.id);
   if (!existing?.disabledFingerprint) {
     laneBreakers.set(p.id, { untilMs: Math.max(existing?.untilMs ?? 0, nowMs + 30_000) });
@@ -851,6 +883,8 @@ export function noteFreeProviderFailure(
 }
 
 export function noteFreeProviderSuccess(providerId: string): void {
+  noteFreeProviderAttempt(providerId);
+  laneFailureCounts.delete(providerId);
   laneBreakers.delete(providerId);
 }
 
@@ -1296,7 +1330,9 @@ export async function freeProviderChatOnce(opts: {
   let lastStatus: number | null = null;
   let attempts = 0;
   for (const p of chatLaneOrder(env, opts.nowMs ?? Date.now())) {
-    if (Date.now() >= deadlineMs || attempts >= 24) break;
+    const laneConcurrency = p.limits.concurrency ?? 2;
+    if ((laneInFlight.get(p.id) ?? 0) >= laneConcurrency) continue;
+    if (Date.now() >= deadlineMs || attempts >= 8) break;
     const models = (await resolveFreeProviderModels(p, { env, fetchFn, nowMs: opts.nowMs }))
       .filter((m) => m.task === 'cheap' || m.task === 'chat' || m.task === 'coding')
       .sort((a, b) => {
@@ -1305,13 +1341,14 @@ export async function freeProviderChatOnce(opts: {
       })
       .slice(0, 3);
     for (const model of models) {
-      if (Date.now() >= deadlineMs || attempts >= 24) break;
+      if (Date.now() >= deadlineMs || attempts >= 8) break;
       const floor = model.maxTokensFloor ?? 0;
       const cap = model.maxTokensCap ?? Number.MAX_SAFE_INTEGER;
       const baseMaxTokens = Math.min(cap, Math.max(floor, Math.floor(opts.maxTokens ?? 800), 1));
       for (const maxTokens of [baseMaxTokens, Math.min(cap, 16_000)]) {
         if (maxTokens < baseMaxTokens) break;
         attempts += 1;
+        laneInFlight.set(p.id, (laneInFlight.get(p.id) ?? 0) + 1);
         let res: Response;
         try {
           const payload: Record<string, unknown> = {
@@ -1328,10 +1365,12 @@ export async function freeProviderChatOnce(opts: {
             signal: AbortSignal.timeout(Math.max(1, Math.min(timeoutMs, deadlineMs - Date.now()))),
           });
         } catch {
+          laneInFlight.set(p.id, Math.max(0, (laneInFlight.get(p.id) ?? 1) - 1));
           lastStatus = null;
           noteFreeProviderFailure(p.id, {}, env);
           break; // next model/lane; no detail leaks
         }
+        laneInFlight.set(p.id, Math.max(0, (laneInFlight.get(p.id) ?? 1) - 1));
         if (!res.ok) {
           lastStatus = res.status;
           const retryAfter = Number(res.headers.get('retry-after'));
@@ -1384,5 +1423,8 @@ export async function freeProviderChatOnce(opts: {
 /** Test-only: drop breaker + discovery state. */
 export function resetFreeProvidersForTests(): void {
   laneBreakers.clear();
+  laneAttemptTimes.clear();
+  laneFailureCounts.clear();
+  laneInFlight.clear();
   discoveryCache.clear();
 }

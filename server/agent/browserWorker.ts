@@ -1092,7 +1092,8 @@ export interface LiveSessionInfo {
 // than that are pruned; when the cap would block, the oldest owned
 // session is probed (a dead one is dropped) before refusing.
 const LIVE_OWNER_TTL_MS = 60 * 60 * 1000;
-const LIVE_CAP_LEGACY = 4;
+const LIVE_CAP_OWNER = 4;
+const LIVE_CAP_LEGACY = 2;
 const LIVE_CAP_OTHER = 2;
 /** R1 H2 — which worker a live session runs on. A session created
  * on the secondary (primary down at create time) is recorded here
@@ -1731,7 +1732,7 @@ async function startLiveSessionInner(
   const owner = ownerKey || 'legacy';
   // R3 S01 C-1: an owner pairing gets the owner cap (4), like the
   // legacy caller — a second pairing stays at 2.
-  const cap = owner === 'legacy' || isOwnerPairing(owner) ? LIVE_CAP_LEGACY : LIVE_CAP_OTHER;
+  const cap = isOwnerPairing(owner) ? LIVE_CAP_OWNER : LIVE_CAP_OTHER;
   // A20 M48: validate the requested size FIRST, before any wake or
   // probe — the same 200–2000 bounds liveSetViewport enforces. An
   // absurd viewport (100000×100000, negative) used to reach the
@@ -2845,7 +2846,7 @@ export async function adoptLiveSessionInner(
   }
   // R3 S01 C-1: an owner pairing gets the owner cap (4), like the
   // legacy caller — a second pairing stays at 2.
-  const cap = owner === 'legacy' || isOwnerPairing(owner) ? LIVE_CAP_LEGACY : LIVE_CAP_OTHER;
+  const cap = isOwnerPairing(owner) ? LIVE_CAP_OWNER : LIVE_CAP_OTHER;
   // S03-M1 (R2): best-effort wake before the cap probe, but only when
   // this owner actually has recorded sessions — the only case where
   // probing a cold worker could delete records. Best-effort (30 s,

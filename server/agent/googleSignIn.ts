@@ -433,6 +433,7 @@ async function persistIdentity(identity: GoogleIdentity, pairingId?: string | nu
     throw new Error('Invalid pairing id — refusing to store the Google identity in the legacy slot.');
   }
   const pairing = normalizePairingId(pairingId ?? null);
+  if (pairing) identityCache.delete(pairing);
   const stored = withRole(identity);
   if (getCloudHandle()) {
     try {
@@ -510,6 +511,16 @@ async function readIdentityRecord(docId: string, filePath: string): Promise<Goog
   }
 }
 
+// A28-H4: short-TTL identity cache so the cheap front door does
+// not pay Firestore + Admin getUser per request. 15s positive,
+// 5s negative; invalidated on persist/disconnect.
+const identityCache = new Map<string, { value: GoogleIdentity | null; expiresAt: number }>();
+export function invalidateGoogleIdentityCache(pairingId?: string | null): void {
+  const pairing = normalizePairingId(pairingId ?? null);
+  if (pairing) identityCache.delete(pairing);
+  else identityCache.clear();
+}
+
 async function readStoredIdentity(pairingId?: string | null): Promise<GoogleIdentity | null> {
   const pairing = normalizePairingId(pairingId ?? null);
   // Fix 5 (2026-12-06, structural legacy closure): a null pairing
@@ -522,7 +533,12 @@ async function readStoredIdentity(pairingId?: string | null): Promise<GoogleIden
   // slot is readable only via readLegacyIdentity (migration path
   // only, below).
   if (!pairing) return null;
-  return readIdentityRecord(pairing, identityFileFor(pairing));
+  const cached = identityCache.get(pairing);
+  if (cached && cached.expiresAt > Date.now()) return cached.value;
+  const value = await readIdentityRecord(pairing, identityFileFor(pairing));
+  if (identityCache.size >= 1000) identityCache.delete(identityCache.keys().next().value as string);
+  identityCache.set(pairing, { value, expiresAt: Date.now() + (value ? 15_000 : 5_000) });
+  return value;
 }
 
 /** The legacy-slot identity, for the adopt-first migration path ONLY
@@ -995,6 +1011,7 @@ export async function disconnectFirebaseIdentity(pairingId?: string | null): Pro
   if (!normalizePairingId(pairingId)) {
     return { success: false, error: 'Invalid pairing id — disconnect refused.' };
   }
+  identityCache.delete(normalizePairingId(pairingId) as string);
   const deleted = await deleteStoredIdentity(pairingId);
   if (!deleted) {
     return { success: false, error: 'Could not delete the stored Google sign-in — the cloud store was unreachable and the sign-in is still stored. Try again.' };
