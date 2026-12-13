@@ -618,7 +618,13 @@ export function parseTurnStatusSnapshot(value: unknown): TurnStatusSnapshot | nu
 export async function fetchTurnStatusDetailed(sessionId: string): Promise<TurnStatusFetchResult> {
   if (!sessionId) return { snapshot: null, reachable: false };
   try {
-    const res = await fetch(`/api/gemini/turns/${encodeURIComponent(sessionId)}`);
+    // Uid recovery (2026-12-14): carry the signed-in token so the
+    // server can adopt the owner's chat back when this browser's
+    // pairing changed, instead of 403ing the status poll.
+    const idToken = await getFreshGoogleIdToken();
+    const res = await fetch(`/api/gemini/turns/${encodeURIComponent(sessionId)}`, {
+      ...(idToken ? { headers: { Authorization: `Bearer ${idToken}` } } : {}),
+    });
     if (!res.ok) return { snapshot: null, reachable: false };
     // A 2xx with an empty / non-JSON body (e.g. a proxy wake-up page)
     // is a REACHABLE server with no record — it must count toward the
@@ -641,9 +647,11 @@ export async function attachToRunningTurn(
   initialText = '',
   initialImageUrl?: string,
 ): Promise<void> {
+  const idToken = await getFreshGoogleIdToken();
   const response = await fetch(`/api/gemini/turns/${encodeURIComponent(sessionId)}/stream`, {
     method: 'GET',
     signal: options?.signal,
+    ...(idToken ? { headers: { Authorization: `Bearer ${idToken}` } } : {}),
   });
   await consumeTurnSseResponse(response, callbacks, sessionId, options, initialText, initialImageUrl);
 }

@@ -97,6 +97,11 @@ export function validateSessionOwners(value: unknown): SessionOwnersSnapshot | n
     out[id] = {
       owner: rec.owner,
       createdAt: typeof rec.createdAt === 'number' && Number.isFinite(rec.createdAt) ? rec.createdAt : 0,
+      // Uid binding (2026-12-14 chat-ownership recovery): dropping it
+      // here would lose the binding on every redeploy hydrate.
+      ...(typeof rec.uid === 'string' && rec.uid !== '' && rec.uid.length <= 256
+        ? { uid: rec.uid }
+        : {}),
     };
   }
   return out;
