@@ -36,6 +36,7 @@ import {
   isModelHealthy,
   isModelLive,
   isNonGenerativeModel,
+  providerOf,
   type TaskKind,
 } from '../agent/modelChain.ts';
 import { classifyTask } from '../agent/llmClient.ts';
@@ -79,6 +80,8 @@ const USAGE_FILE = path.join(DATA_DIR, 'router-usage.json');
  * falls through to the chain head instead. Callers must narrow the
  * 'freellmapi' case out before using the result as a RouterProvider. */
 export function providerOfModel(model: string): RouterProvider | 'freellmapi' {
+  const catalogProvider = providerOf(model);
+  if (catalogProvider === 'gemini' || catalogProvider === 'groq' || catalogProvider === 'openrouter') return catalogProvider;
   const m = model.toLowerCase();
   if (m.endsWith(':free')) return 'openrouter';
   if (m.startsWith('openrouter/')) return 'openrouter';
@@ -297,8 +300,11 @@ function isKeyUsage(value: unknown): value is KeyUsage {
  * (R2-P3-S23-L5) they hold the post-boot increments — either way the
  * file rows and the in-memory rows are disjoint increments of the
  * same totals, so summing is the correct merge. */
+const clampCount = (n: number): number => Number.isFinite(n) ? Math.max(0, Math.min(1e12, Math.floor(n))) : 0;
 function mergeUsageFile(parsed: Record<string, unknown>): void {
+  let entries = 0;
   for (const [k, v] of Object.entries(parsed)) {
+    if (++entries > 5000 || k.length > 300) continue;
     // Phase 7: top-level `byKey` holds per-key attribution. A legacy
     // file has no `byKey` — it loads with an empty per-key map and gains
     // `byKey` on the next write. Per-model entries load untouched.
@@ -308,10 +314,10 @@ function mergeUsageFile(parsed: Record<string, unknown>): void {
           if (!isKeyUsage(ku)) continue;
           const cur = usageByKey.get(prefix);
           if (cur) {
-            cur.requests += ku.requests;
+            cur.requests += clampCount(ku.requests);
             cur.lastUsedAt = Math.max(cur.lastUsedAt, ku.lastUsedAt);
           } else {
-            usageByKey.set(prefix, { ...ku });
+            usageByKey.set(prefix, { requests: clampCount(ku.requests), lastUsedAt: clampCount(ku.lastUsedAt) });
           }
         }
       }
@@ -320,12 +326,12 @@ function mergeUsageFile(parsed: Record<string, unknown>): void {
     if (!isModelUsage(v)) continue;
     const cur = usageByModel.get(k);
     if (cur) {
-      cur.requests += v.requests;
-      cur.promptTokens += v.promptTokens;
-      cur.completionTokens += v.completionTokens;
+      cur.requests += clampCount(v.requests);
+      cur.promptTokens += clampCount(v.promptTokens);
+      cur.completionTokens += clampCount(v.completionTokens);
       if (v.estimated === true) cur.estimated = true;
     } else {
-      usageByModel.set(k, { requests: v.requests, promptTokens: v.promptTokens, completionTokens: v.completionTokens, estimated: v.estimated === true });
+      usageByModel.set(k, { requests: clampCount(v.requests), promptTokens: clampCount(v.promptTokens), completionTokens: clampCount(v.completionTokens), estimated: v.estimated === true });
     }
   }
 }
@@ -338,6 +344,8 @@ function mergeUsageFile(parsed: Record<string, unknown>): void {
 async function readAndMergeUsageFile(): Promise<boolean> {
   let raw: string;
   try {
+    const stat = await fs.stat(USAGE_FILE).catch(() => null);
+    if (stat && stat.size > 4 * 1024 * 1024) { console.error('[router] router-usage.json exceeds size cap — not loading.'); return false; }
     raw = await fs.readFile(USAGE_FILE, 'utf-8');
   } catch (readErr) {
     if (isEnoent(readErr)) return true;
@@ -438,12 +446,13 @@ function saveUsageSoon(): void {
  * the catalog refreshes (catalogStatus().fetchedAt changes) — the old
  * code rebuilt it from listCatalogIds() on every recordUsage call, a
  * few hundred strings allocated and discarded per served reply. */
-let cachedKnownModels: { fetchedAt: number | null; set: Set<string> } | null = null;
+let cachedKnownModels: { key: string; set: Set<string> } | null = null;
 function liveKnownModels(): Set<string> {
-  const at = catalogStatus().fetchedAt;
-  if (cachedKnownModels && cachedKnownModels.fetchedAt === at) return cachedKnownModels.set;
+  const st = catalogStatus();
+  const key = `${String(st.fetchedAt)}:${String(st.total)}:${st.sources.join(',')}`;
+  if (cachedKnownModels && cachedKnownModels.key === key) return cachedKnownModels.set;
   const set = new Set(listCatalogIds());
-  cachedKnownModels = { fetchedAt: at, set };
+  cachedKnownModels = { key, set };
   return set;
 }
 /** Test-only: the known-model Set recordUsage would use right now
@@ -474,8 +483,8 @@ function recordUsage(model: string, promptTokens: number, completionTokens: numb
   const key = normaliseUsageModel(model, known);
   const cur = usageByModel.get(key) || { requests: 0, promptTokens: 0, completionTokens: 0, estimated: false };
   cur.requests++;
-  cur.promptTokens += promptTokens;
-  cur.completionTokens += completionTokens;
+  cur.promptTokens += clampCount(promptTokens);
+  cur.completionTokens += clampCount(completionTokens);
   // A20 (L105): once estimated, the row stays estimated — a mix of
   // provider-reported and estimated turns must not present as exact.
   if (estimated) cur.estimated = true;
@@ -517,8 +526,8 @@ export function parseSseUsageChunk(json: unknown): { promptTokens: number; compl
     const details = isRecord(u.prompt_tokens_details) ? u.prompt_tokens_details : null;
     const cached = details && typeof details.cached_tokens === 'number' ? details.cached_tokens : undefined;
     return {
-      promptTokens: u.prompt_tokens,
-      completionTokens: typeof u.completion_tokens === 'number' ? u.completion_tokens : 0,
+      promptTokens: clampCount(u.prompt_tokens),
+      completionTokens: typeof u.completion_tokens === 'number' ? clampCount(u.completion_tokens) : 0,
       ...(cached !== undefined ? { cachedTokens: cached } : {}),
     };
   }
@@ -529,8 +538,8 @@ export function parseSseUsageChunk(json: unknown): { promptTokens: number; compl
     // implicit-cache read for this request.
     const cached = typeof m.cachedContentTokenCount === 'number' ? m.cachedContentTokenCount : undefined;
     return {
-      promptTokens: m.promptTokenCount,
-      completionTokens: typeof m.candidatesTokenCount === 'number' ? m.candidatesTokenCount : 0,
+      promptTokens: clampCount(m.promptTokenCount),
+      completionTokens: typeof m.candidatesTokenCount === 'number' ? clampCount(m.candidatesTokenCount) : 0,
       ...(cached !== undefined ? { cachedTokens: cached } : {}),
     };
   }
@@ -629,6 +638,8 @@ export function meterStreamUsage(model: string, req: RouterChatRequest, upstream
   const promptChars = JSON.stringify(req.messages).length + JSON.stringify(req.tools ?? []).length;
   let usage: { promptTokens: number; completionTokens: number } | null = null;
   let completionChars = 0;
+  let sawToolCall = false;
+  let finishReason: string | null = null;
   let recorded = false;
   // R2-P1-S23-L1: a provider-sent SSE error event (`data: {"error":
   // ...}` after HTTP 200 — content filter, mid-stream quota error)
@@ -692,6 +703,8 @@ export function meterStreamUsage(model: string, req: RouterChatRequest, upstream
         const delta = first && isRecord(first.delta) ? first.delta : null;
         const content = delta?.content;
         if (typeof content === 'string') completionChars += content.length;
+        if (delta && (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0)) sawToolCall = true;
+        if (first && typeof first.finish_reason === 'string') finishReason = first.finish_reason;
       }
     } catch { /* not a JSON SSE data line — ignore */ }
   };
@@ -701,6 +714,8 @@ export function meterStreamUsage(model: string, req: RouterChatRequest, upstream
     // R2-P1-S23-L1: a provider-sent error event is reported here
     // (the stream ended cleanly) — recordOnce skips the usage row.
     if (sseError) reportStreamError(sseError);
+    else if (completionChars === 0 && !sawToolCall) { sseError = 'Model returned an empty stream'; reportStreamError(sseError); }
+    else if (finishReason === 'length') { sseError = 'Model reply was truncated (finish_reason length)'; reportStreamError(sseError); }
     recordOnce();
     try { controller.close(); } catch { /* already closed */ }
   };
@@ -783,7 +798,10 @@ export function meterStreamUsage(model: string, req: RouterChatRequest, upstream
       reader.cancel().catch(() => {});
     },
   });
-  return new Response(stream, { status: upstream.status, headers: upstream.headers });
+  const headers = new Headers(upstream.headers);
+  headers.delete('content-length');
+  headers.delete('content-encoding');
+  return new Response(stream, { status: upstream.status, headers });
 }
 
 export async function routerUsageSummary(includeByKey = true): Promise<{
@@ -834,10 +852,13 @@ export interface RoutedResult {
  * boundaries, the translation override and bare-noun demotion live there.
  * The router has no TaskKind 'reasoning'; it maps to 'planning'. */
 function taskOfRequest(req: RouterChatRequest): TaskKind {
-  const text = (Array.isArray(req.messages) ? req.messages : [])
-    .filter((m): m is Record<string, unknown> => isRecord(m) && m.role === 'user')
-    .map((m) => (typeof m.content === 'string' ? m.content : ''))
-    .join('\n');
+  const users = (Array.isArray(req.messages) ? req.messages : [])
+    .filter((m): m is Record<string, unknown> => isRecord(m) && m.role === 'user');
+  const last = users[users.length - 1];
+  const text = !last ? '' : typeof last.content === 'string' ? last.content
+    : Array.isArray(last.content)
+      ? last.content.map((part: unknown) => isRecord(part) && typeof part.text === 'string' ? part.text : '').join(' ')
+      : '';
   const classified = classifyTask(text);
   return classified === 'reasoning' ? 'planning' : classified;
 }
@@ -871,6 +892,7 @@ function nonStreamReplyUsable(text: string, toolsSent: boolean): { usable: boole
     : Array.isArray(content)
       ? content.map((part: unknown) => (isRecord(part) && typeof part.text === 'string' ? part.text : '')).join('')
       : '';
+  if (first.finish_reason === 'length' && !hasToolCall) return { usable: false, reason: 'truncated reply' };
   if (out.trim()) return { usable: true, reason: '' };
   return { usable: false, reason: hasToolCall ? 'tool-call-only reply' : 'empty reply' };
 }
@@ -929,8 +951,8 @@ async function reserveDailyUseSafe(provider: RouterProvider, key: string, google
   try {
     return await reserveDailyUse(provider, key, googleSub ?? undefined);
   } catch (e: unknown) {
-    console.error('[router] reserveDailyUse failed — continuing without a persisted reservation:', e);
-    return true;
+    console.error('[router] reserveDailyUse failed — failing closed:', e);
+    return false;
   }
 }
 async function refundDailyUseSafe(provider: RouterProvider, key: string, googleSub?: string): Promise<void> {
@@ -1034,12 +1056,15 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
   // chain length (40), not a 5-attempt cap: keyless/excluded models are
   // pre-filtered OUT, so they can no longer burn attempts.
   const keyedProviders = new Set<RouterProvider>();
+  const keysCache = new Map<RouterProvider, Awaited<ReturnType<typeof listRouterKeys>>>();
   for (const p of ['gemini', 'groq', 'openrouter'] as RouterProvider[]) {
     try {
       // M1 (slice 23): thread the caller's scope — an unfiltered
       // caller (the /v1 mount) reads the whole server-side pool, not
       // just env keys.
-      if ((await listRouterKeys(p, { leaseHolder: req.leaseHolder, ownerKey: req.ownerKey, googleSub: req.googleSub, unfiltered: req.unfiltered, poolCache })).length) keyedProviders.add(p);
+      const listed = await listRouterKeys(p, { leaseHolder: req.leaseHolder, ownerKey: req.ownerKey, googleSub: req.googleSub, unfiltered: req.unfiltered, poolCache });
+      keysCache.set(p, listed);
+      if (listed.length) keyedProviders.add(p);
     } catch (err) {
       // F11: one provider's transient pool-doc failure must not kill a
       // turn that has healthy keys on another provider — skip it and
@@ -1202,6 +1227,8 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
   // (same key/model), and the flag stays dropped for that model for
   // the rest of the turn instead of cooling/skipping it.
   const effortDroppedFor = new Set<string>();
+  const truncatedRetriedFor = new Set<string>();
+  let maxTokensBoost = 0;
   // R2-P3-S23-L1: track whether every failed attempt carried the
   // same provider status, so a chain that exhausts uniformly on 429
   // (rate-limited) or 400 (request-shaped) can throw a coded error
@@ -1236,7 +1263,8 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
       // M1 (slice 23): thread the caller's scope — an unfiltered caller
       // (the /v1 mount) reads the whole server-side pool here too, not
       // just env keys (the chain builder above already does).
-      keysForModel = await listRouterKeys(provider, { leaseHolder: req.leaseHolder, ownerKey: req.ownerKey, googleSub: req.googleSub, unfiltered: req.unfiltered, poolCache });
+      keysForModel = keysCache.get(provider) ?? await listRouterKeys(provider, { leaseHolder: req.leaseHolder, ownerKey: req.ownerKey, googleSub: req.googleSub, unfiltered: req.unfiltered, poolCache });
+      keysCache.delete(provider); // invalidate after first use / any attempt records
     } catch (err) {
       // F11: a provider whose pool read fails mid-turn (after the chain
       // was built from its cached keys) drops just its own models —
@@ -1279,9 +1307,13 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
       ? keysForModel.find((k) => k.id === pinKeyId)
       : undefined;
     const pinned = pinnedKey ?? pinnedById;
-    const orderedKeys = pinned
+    const pinnedOrdered = pinned
       ? [pinned, ...keysForModel.filter((k) => k !== pinned)]
       : keysForModel;
+    const excluded = new Set(req.excludeKeyFingerprints ?? []);
+    const notSibling = pinnedOrdered.filter((k) => !excluded.has(keyFingerprint(k.key)));
+    const healthyKeys = notSibling.filter((k) => k.cooldownUntil <= Date.now());
+    const orderedKeys = healthyKeys.length > 0 ? healthyKeys : notSibling;
     for (let keyIdx = 0; keyIdx < orderedKeys.length; keyIdx++) {
       throwIfCallerAborted();
       const key = orderedKeys[keyIdx];
@@ -1333,14 +1365,15 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
       attemptedAnyKey = true;
       noteModelAttempt(model, key.id);
       const hasMoreFallback = keyIdx + 1 < orderedKeys.length || modelIdx + 1 < ordered.length;
-      const attemptTimeoutMs =
-        hasMoreFallback && req.perAttemptTimeoutMs && req.perAttemptTimeoutMs > 0
+      const attemptTimeoutMs = req.stream
+        ? 600_000
+        : hasMoreFallback && req.perAttemptTimeoutMs && req.perAttemptTimeoutMs > 0
           ? Math.min(120000, Math.max(1000, req.perAttemptTimeoutMs))
           : 120000;
       try {
         const res = await callProvider(
           provider, model,
-          effortDroppedFor.has(model) ? { ...req, reasoning_effort: undefined } : req,
+          { ...req, ...(effortDroppedFor.has(model) ? { reasoning_effort: undefined } : {}), ...(maxTokensBoost ? { max_tokens: maxTokensBoost } : {}) },
           key.key, attemptTimeoutMs,
         );
         if (res.ok) {
@@ -1403,6 +1436,14 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
             // above), and break to the next model instead of returning
             // it as a credited success.
             const reply = nonStreamReplyUsable(text, Boolean(req.tools?.length));
+            if (!reply.usable && reply.reason === 'truncated reply' && !truncatedRetriedFor.has(model)) {
+              truncatedRetriedFor.add(model);
+              maxTokensBoost = Math.min(32_000, Math.max(8_000, (req.max_tokens ?? 4_000) * 2));
+              await recordRouterKeySuccess(key.id, { alreadyReserved: true }, key.googleSub ?? req.googleSub ?? undefined, key.key);
+              successRecorded = true;
+              keyIdx -= 1;
+              continue;
+            }
             if (!reply.usable) {
               recordModelFailure(model, res.status, null, reply.reason);
               await recordRouterKeySuccess(key.id, { alreadyReserved: true }, key.googleSub ?? req.googleSub ?? undefined, key.key);
@@ -1733,10 +1774,18 @@ export function mountRouter(app: Express): void {
     void (async () => {
       try {
         const body: unknown = req.body ?? {};
-        if (!isRecord(body) || typeof body.model !== 'string' || !body.model || !Array.isArray(body.messages)) {
-          res.status(400).json({ error: { message: 'model and messages are required.', type: 'invalid_request_error' } });
+        if (!isRecord(body) || typeof body.model !== 'string' || !body.model || body.model.length > 200
+          || !Array.isArray(body.messages) || body.messages.length === 0 || body.messages.length > 200
+          || (body.max_tokens !== undefined && (!Number.isInteger(body.max_tokens) || (body.max_tokens as number) <= 0 || (body.max_tokens as number) > 128_000))
+          || (body.reasoning_effort !== undefined && !['none','minimal','low','medium','high','xhigh'].includes(String(body.reasoning_effort)))
+          || (body.tools !== undefined && (!Array.isArray(body.tools) || body.tools.length > 128))) {
+          res.status(400).json({ error: { message: 'Invalid model/messages/max_tokens/reasoning_effort/tools.', type: 'invalid_request_error' } });
           return;
         }
+        const mountAbort = new AbortController();
+        const mountDeadline = setTimeout(() => mountAbort.abort(new Error('Router mount deadline exceeded')), body.stream ? 600_000 : 180_000);
+        mountDeadline.unref();
+        res.on('close', () => { if (!res.writableEnded) mountAbort.abort(new Error('Client disconnected')); });
         // Key-pin follow-up (2026-12-01): the HTTP mount used to drop
         // pinKeyId / leaseHolder — no HTTP caller could pin at all, so the
         // leased/assigned key never reached the call path over HTTP (the
@@ -1759,6 +1808,8 @@ export function mountRouter(app: Express): void {
           pinKeyId,
           pinKeyFingerprint,
           leaseHolder,
+          signal: mountAbort.signal,
+          perAttemptTimeoutMs: 60_000,
           // M1 (slice 23): the mount holds no pairing identity — its
           // shared ROUTER_API_KEY auth has no owner/Google dimension —
           // so it reads the whole server-side pool (env + dashboard +
@@ -1769,6 +1820,7 @@ export function mountRouter(app: Express): void {
           // a googleSub is threaded, which the mount has none of).
           unfiltered: true,
         });
+        if (!stream) clearTimeout(mountDeadline);
         res.setHeader('X-Served-Model', model);
         res.setHeader('X-Served-Provider', provider);
         res.setHeader('X-Served-Key', keyName);

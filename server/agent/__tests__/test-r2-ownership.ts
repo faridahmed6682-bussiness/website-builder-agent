@@ -361,15 +361,15 @@ await check('M-7 listRouterKeys with an owner never selects a foreign key', asyn
   // pairing's dashboard/secrets keys. The explicit { unfiltered: true }
   // flag is the only unscoped escape hatch (server-side catalog reads).
   const unscoped = await listRouterKeys('gemini');
-  assert.ok(unscoped.length > 0, 'unscoped listRouterKeys still returns the shared env keys');
+  assert.strictEqual(unscoped.length, 0, 'unscoped listRouterKeys returns nothing (env owner-only)');
   assert.ok(unscoped.every((k) => k.source === 'env'), `unscoped listRouterKeys must be env-only, got ${JSON.stringify(unscoped.map((k) => k.id))}`);
   assert.ok(!unscoped.some((k) => k.id === 'rk-b'), 'unscoped listRouterKeys must not hand out B’s dashboard key');
   const catalog = await listRouterKeys('gemini', { unfiltered: true });
   assert.ok(catalog.some((k) => k.id === 'rk-b'), `unfiltered listRouterKeys keeps the old behaviour for catalog reads, got ${JSON.stringify(catalog.map((k) => k.id))}`);
 });
 await check('M-2/M-7 isRouterKeyVisibleTo follows the GET /api/secrets rule', () => {
-  assert.strictEqual(isRouterKeyVisibleTo({ id: 'x', source: 'env', addedBy: null }, PAIRING_B), true);
-  assert.strictEqual(isRouterKeyVisibleTo({ id: 'env-gemini-0', source: 'secrets', addedBy: null }, PAIRING_B), true);
+  assert.strictEqual(isRouterKeyVisibleTo({ id: 'x', source: 'env', addedBy: null }, PAIRING_B), false);
+  assert.strictEqual(isRouterKeyVisibleTo({ id: 'env-gemini-0', source: 'secrets', addedBy: null }, PAIRING_B), false);
   assert.strictEqual(isRouterKeyVisibleTo({ id: 'x', source: 'dashboard', addedBy: PAIRING_A }, PAIRING_A), true);
   assert.strictEqual(isRouterKeyVisibleTo({ id: 'x', source: 'dashboard', addedBy: PAIRING_A }, PAIRING_B), false);
   assert.strictEqual(isRouterKeyVisibleTo({ id: 'x', source: 'dashboard', addedBy: null }, 'legacy'), true);

@@ -62,9 +62,16 @@ const LANE_TOKEN_ENV_NAMES = [
 export function scrubKeyMaterial(text: string): string {
   let out = text || '';
   for (const name of LANE_TOKEN_ENV_NAMES) {
-    const value = process.env[name];
-    if (value && value.length >= 8 && out.includes(value)) {
-      out = out.split(value).join('[key-redacted]');
+    const raw = process.env[name];
+    if (!raw) continue;
+    const cleaned = raw.trim().replace(/^(['"])(.*)\1$/, '$2').trim();
+    for (const value of new Set([raw, cleaned])) {
+      if (!value) continue;
+      if (value.length >= 8) { if (out.includes(value)) out = out.split(value).join('[key-redacted]'); }
+      else {
+        const esc = value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        out = out.replace(new RegExp(`(?<![A-Za-z0-9_-])${esc}(?![A-Za-z0-9_-])`, 'g'), '[key-redacted]');
+      }
     }
   }
   return out.replace(KEY_MATERIAL_RE, '[key-redacted]');

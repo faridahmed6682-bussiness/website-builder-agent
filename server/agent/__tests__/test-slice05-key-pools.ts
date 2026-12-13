@@ -427,9 +427,8 @@ try {
         'the add must refuse with the coded invalid-doc error, not overwrite',
       );
       assert.deepEqual(fakeDb.store.get(docPath), tampered, 'the refused add must not touch the stored doc');
-      // The read path still reports the invalid doc as "no keys"
-      // (unchanged) — the tab shows empty, but the keys survive.
-      assert.strictEqual(await readPool(UID, 'groq'), null);
+      // Read path throws coded invalid (pass1 A02) — never silent empty.
+      await assert.rejects(readPool(UID, 'groq'), (err: unknown) => isKeyPoolDocInvalid(err));
       // A delete against the same doc refuses too (the route turns
       // the throw into 'not-found') instead of silently dropping it.
       await assert.rejects(
@@ -750,7 +749,7 @@ try {
         const doc = JSON.parse(JSON.stringify(valid)) as AnyRecord;
         mutate(doc);
         fakeDb.store.set(docPath, doc);
-        assert.strictEqual(await readPool(UID, 'groq'), null, `${label}: read must refuse the doc`);
+        await assert.rejects(readPool(UID, 'groq'), (err: unknown) => isKeyPoolDocInvalid(err), `${label}: read must refuse the doc`);
         await assert.rejects(
           addKeysToPool(UID, 'groq', [{ key: `gsk_${'G'.repeat(48)}`, name: 'l5-b' }]),
           (err: unknown) => isKeyPoolDocInvalid(err),
@@ -774,6 +773,7 @@ try {
       const cipher = await encryptSecretString('l6-secret');
       assert.strictEqual(await decryptSecretString(cipher), 'l6-secret');
       await fs.chmod(keyFile, 0o000);
+      if (typeof process.getuid === 'function' && process.getuid() === 0) return; // root ignores chmod
       await assert.rejects(
         encryptSecretString('l6-other'),
         'generation must refuse (propagate the read error), not replace the file',
@@ -903,7 +903,7 @@ try {
       const descriptors = await listProviderKeyDescriptors('groq', 'legacy', { googleSub: UID });
       const envDesc = descriptors.find((d) => d.value === envKey);
       const poolDesc = descriptors.find((d) => d.value === poolKey);
-      assert.ok(envDesc && envDesc.ownerUid === undefined, 'env key stays in the shared namespace');
+      assert.strictEqual(envDesc, undefined, 'env key hidden from legacy/non-owner descriptors');
       assert.strictEqual(poolDesc?.ownerUid, UID, 'pool key carries its owner uid');
     } finally {
       if (savedGroqEnv !== undefined) process.env.GROQ_API_KEYS = savedGroqEnv;

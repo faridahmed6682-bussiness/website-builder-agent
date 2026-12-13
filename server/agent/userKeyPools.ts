@@ -72,6 +72,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import type { Firestore, Transaction } from 'firebase-admin/firestore';
 import { getFirestoreDb } from './durableMemory.ts';
+import { isOwnerPairing } from './pairingRegistry.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const KEY_FILE = path.join(DATA_DIR, 'key-pool-enc-key');
@@ -135,6 +136,7 @@ export interface MaskedPoolKey {
   projectId?: string;
   group?: string;
   disabled?: boolean;
+  undecryptable?: boolean;
   addedAtMs: number;
   status: 'live' | 'disabled';
 }
@@ -548,10 +550,15 @@ async function getPrimaryEncryptionKey(): Promise<Buffer> {
   if (envKey) {
     const parsed = parseKey(envKey);
     if (parsed) return parsed;
-    console.warn('[user-key-pools] KEY_POOL_ENCRYPTION_KEY is set but not a 32-byte hex/base64 value; ignoring it.');
+    // Pass1 A02-M11: set-but-malformed must fail loudly, never
+    // silently encrypt new keys under a different key.
+    throw new Error('KEY_POOL_ENCRYPTION_KEY is set but is not a 32-byte hex/base64 value — refusing to encrypt pool keys under a fallback key. Fix the env var.');
   }
   const derived = deriveKeyPoolEncryptionKey(process.env.SERVER_AUTH_TOKEN || '');
   if (derived) return derived;
+  if (process.env.RENDER || process.env.NODE_ENV === 'production') {
+    throw new Error('KEY_POOL_ENCRYPTION_KEY is required in deployed environments — refusing the ephemeral file-key fallback.');
+  }
   return getOrCreateFileKey();
 }
 
@@ -585,28 +592,34 @@ async function getDecryptionKeys(): Promise<Buffer[]> {
   return out;
 }
 
-function encryptValue(key: Buffer, value: string): EncryptedValue {
+function encryptValue(key: Buffer, value: string, aad?: string): EncryptedValue {
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  if (aad) cipher.setAAD(Buffer.from(aad, 'utf8'));
   const data = Buffer.concat([cipher.update(value, 'utf8'), cipher.final()]);
   return { iv: iv.toString('base64'), tag: cipher.getAuthTag().toString('base64'), data: data.toString('base64') };
 }
 
-function decryptValue(key: Buffer, enc: EncryptedValue): string {
+function decryptValue(key: Buffer, enc: EncryptedValue, aad?: string): string {
   const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(enc.iv, 'base64'));
+  if (aad) decipher.setAAD(Buffer.from(aad, 'utf8'));
   decipher.setAuthTag(Buffer.from(enc.tag, 'base64'));
   return Buffer.concat([decipher.update(Buffer.from(enc.data, 'base64')), decipher.final()]).toString('utf8');
 }
 
-function tryDecrypt(enc: EncryptedValue, keys: Buffer[]): string | null {
+function tryDecrypt(enc: EncryptedValue, keys: Buffer[], aad?: string): string | null {
   for (const key of keys) {
-    try {
-      return decryptValue(key, enc);
-    } catch {
-      // Wrong key for this payload — try the next candidate.
+    // AAD-bound first (Pass1 A02-L10); legacy no-AAD payloads still open.
+    for (const candidateAad of aad ? [aad, undefined] : [undefined]) {
+      try {
+        return decryptValue(key, enc, candidateAad);
+      } catch { /* wrong key/AAD — next candidate */ }
     }
   }
   return null;
+}
+export function poolKeyAad(uid: string, provider: string, keyId: string): string {
+  return `keypool:v1:${uid}:${provider}:${keyId}`;
 }
 
 /** Encrypt one credential string for a store that keeps credentials
@@ -618,7 +631,7 @@ function tryDecrypt(enc: EncryptedValue, keys: Buffer[]): string | null {
  * stores the returned string verbatim and never logs it. */
 export async function encryptSecretString(value: string): Promise<string> {
   const key = await getPrimaryEncryptionKey();
-  return JSON.stringify(encryptValue(key, value));
+  return JSON.stringify(encryptValue(key, value, 'secret-string:v1'));
 }
 
 /** Decrypt a string produced by encryptSecretString. Returns null when
@@ -638,12 +651,17 @@ export async function decryptSecretString(serialized: string): Promise<string | 
   const enc = parsed as Record<string, unknown>;
   if (typeof enc.iv !== 'string' || typeof enc.tag !== 'string' || typeof enc.data !== 'string') return null;
   const keys = await getDecryptionKeys();
-  return tryDecrypt({ iv: enc.iv, tag: enc.tag, data: enc.data }, keys);
+  return tryDecrypt({ iv: enc.iv, tag: enc.tag, data: enc.data }, keys, 'secret-string:v1');
 }
 
 /** Stable per-value id — the same value is the same key in every pool. */
-export function poolKeyIdForValue(value: string): string {
-  return `key-${crypto.createHash('sha256').update((value || '').trim()).digest('hex').slice(0, 16)}`;
+export function poolKeyIdForValue(value: string, uid?: string | null): string {
+  const material = uid ? `${uid}\u0000${(value || '').trim()}` : (value || '').trim();
+  return `key-${crypto.createHash('sha256').update(material).digest('hex').slice(0, 16)}`;
+}
+export function safeKeyHint(value: string): string {
+  const v = (value || '').trim();
+  return v.length > 8 ? v.slice(0, 4) : '…';
 }
 
 function normalizePoolLabel(value: unknown): string | undefined {
@@ -677,6 +695,8 @@ function isPoolKeyEntry(value: unknown): value is UserPoolKeyEntry {
     typeof v.hint === 'string' && v.hint.length <= 4 &&
     (v.disabled === undefined || typeof v.disabled === 'boolean') &&
     labelOk(v.projectId) && labelOk(v.group) &&
+    (v.lastTestedAtMs === undefined || (typeof v.lastTestedAtMs === 'number' && Number.isFinite(v.lastTestedAtMs) && v.lastTestedAtMs >= 0)) &&
+    (v.lastTestedOk === undefined || typeof v.lastTestedOk === 'boolean') &&
     typeof v.addedAtMs === 'number' && Number.isFinite(v.addedAtMs) && v.addedAtMs >= 0
   );
 }
@@ -687,7 +707,11 @@ function isPoolDoc(value: unknown, provider?: UserKeyProvider): value is UserKey
   if (!Array.isArray(v.keys) || v.keys.length > MAX_KEYS_PER_PROVIDER) return false;
   if (!v.keys.every(isPoolKeyEntry)) return false;
   const ids = new Set((v.keys as UserPoolKeyEntry[]).map((k) => k.id));
+  const ciphertexts = new Set((v.keys as UserPoolKeyEntry[]).map((k) => k.encrypted.data));
   return (
+    v.schemaVersion === 1 &&
+    typeof v.updatedAtMs === 'number' && Number.isFinite(v.updatedAtMs) && v.updatedAtMs >= 0 &&
+    ciphertexts.size === v.keys.length &&
     typeof v.ownerUid === 'string' &&
     // Bound to the doc path being read: keys stored under the wrong
     // provider doc must never be decrypted and sent to that provider.
@@ -741,19 +765,16 @@ export async function readPool(uid: string | null | undefined, provider: UserKey
       if (!snap.exists) return null;
       const data: unknown = snap.data();
       if (!isPoolDoc(data, provider)) {
-        // R2-P1-S05-M1: an invalid doc reads as "no keys" (unchanged)
-        // but must not be silent — log distinctly so the corruption is
-        // visible in Render logs instead of surfacing only as an empty
-        // Keys tab (writes refuse to overwrite it — see poolDocForWrite).
         logInvalidPoolDoc(provider, 'invalid-shape');
-        return null;
+        throw keyPoolDocInvalidError();
       }
       if (data.ownerUid !== clean) {
         logInvalidPoolDoc(provider, 'wrong-owner');
-        return null;
+        throw keyPoolDocInvalidError();
       }
       return data;
     } catch (err) {
+      if (isKeyPoolDocInvalid(err)) throw err;
       lastErr = err;
       if (attempt < POOL_READ_RETRY_DELAYS_MS.length) {
         await sleep(POOL_READ_RETRY_DELAYS_MS[attempt]);
@@ -873,7 +894,7 @@ export async function addKeysToPool(
   const now = Date.now();
   for (const raw of raws) {
     const value = (raw.key || '').trim();
-    const hint = `${value.slice(0, 4)}…`;
+    const hint = value.length > 8 ? `${value.slice(0, 4)}…` : '…';
     if (!value) {
       rejected.push({ hint, reason: 'Key value is empty.' });
       continue;
@@ -882,7 +903,7 @@ export async function addKeysToPool(
       rejected.push({ hint, reason: 'Unrecognized key format for this provider.' });
       continue;
     }
-    const id = poolKeyIdForValue(value);
+    const id = poolKeyIdForValue(value, clean);
     if (seenIds.has(id)) {
       rejected.push({ hint, reason: 'This key is already in the pool.' });
       continue;
@@ -900,8 +921,8 @@ export async function addKeysToPool(
     const entry: UserPoolKeyEntry = {
       id,
       name: ((raw.name || '').trim() || `${provider} key`).slice(0, MAX_POOL_KEY_NAME_CHARS),
-      encrypted: encryptValue(encKey, value),
-      hint: value.slice(0, 4),
+      encrypted: encryptValue(encKey, value, poolKeyAad(clean, provider, id)),
+      hint: safeKeyHint(value),
       ...(projectId ? { projectId } : {}),
       ...(group ? { group } : {}),
       addedAtMs: now,
@@ -914,6 +935,17 @@ export async function addKeysToPool(
   // `landed` / `blocked` are ASSIGNED (not appended) on every
   // invocation — the SDK may retry the function, and only the final
   // invocation's values describe the committed write.
+  if (candidates.length > 0) {
+    const existingValues = new Set((await readPoolKeysForCall(clean, provider)).map((k) => k.apiKey));
+    // also disabled rows: decrypt via masked+doc read is covered by id check in mutate for same-id; value check here covers legacy ids
+    for (let i = candidates.length - 1; i >= 0; i--) {
+      const dec = tryDecrypt(candidates[i].encrypted, [encKey], poolKeyAad(clean, provider, candidates[i].id));
+      if (dec && existingValues.has(dec)) {
+        rejected.push({ hint: candidates[i].hint === '…' ? '…' : `${candidates[i].hint}…`, reason: 'This key is already in the pool.' });
+        candidates.splice(i, 1);
+      }
+    }
+  }
   let landed: MaskedPoolKey[] = [];
   let blocked: Array<{ hint: string; reason: string }> = [];
   await mutatePool(clean, provider, (doc) => {
@@ -982,7 +1014,12 @@ export async function deletePoolKey(
 export async function listMaskedPool(uid: string | null | undefined, provider: UserKeyProvider): Promise<MaskedPoolKey[]> {
   const doc = await readPool(uid, provider);
   if (!doc) return [];
-  return doc.keys.map((k) => toMasked(k, provider));
+  const clean = cleanUid(uid) || '';
+  const keys = await getDecryptionKeys();
+  return doc.keys.map((k) => ({
+    ...toMasked(k, provider),
+    ...(k.disabled ? {} : { undecryptable: tryDecrypt(k.encrypted, keys, poolKeyAad(clean, provider, k.id)) === null }),
+  }));
 }
 
 export async function listMaskedPools(uid: string | null | undefined): Promise<MaskedPoolKey[]> {
@@ -1043,7 +1080,7 @@ export async function readPoolKeysForCallDetailed(uid: string | null | undefined
   for (const entry of doc.keys) {
     if (entry.disabled) continue;
     report.attempted += 1;
-    const value = tryDecrypt(entry.encrypted, keys);
+    const value = tryDecrypt(entry.encrypted, keys, poolKeyAad(cleanUid(uid) || '', provider, entry.id));
     if (value === null) {
       report.undecryptable += 1;
       report.undecryptableIds.push(entry.id);
@@ -1133,10 +1170,15 @@ export async function readPreferences(uid: string | null | undefined): Promise<U
       ownerUid: clean,
       schemaVersion: 1,
       updatedAtMs: typeof v.updatedAtMs === 'number' ? v.updatedAtMs : Date.now(),
-      ...(typeof v.defaultModel === 'string' ? { defaultModel: v.defaultModel } : {}),
-      ...(v.chainOverrides && typeof v.chainOverrides === 'object' && !Array.isArray(v.chainOverrides)
-        ? { chainOverrides: v.chainOverrides as Record<string, string> }
-        : {}),
+      ...(typeof v.defaultModel === 'string' && v.defaultModel.length <= 200 ? { defaultModel: v.defaultModel } : {}),
+      ...(() => {
+        if (!v.chainOverrides || typeof v.chainOverrides !== 'object' || Array.isArray(v.chainOverrides)) return {};
+        const out: Record<string, string> = {};
+        for (const [k, val] of Object.entries(v.chainOverrides as Record<string, unknown>).slice(0, 32)) {
+          if (k.length <= 64 && typeof val === 'string' && val.length <= 200) out[k] = val;
+        }
+        return { chainOverrides: out };
+      })(),
     };
   } catch (err) {
     console.error('[user-key-pools] Failed to read preferences:', err);
@@ -1146,7 +1188,7 @@ export async function readPreferences(uid: string | null | undefined): Promise<U
 
 export async function writePreferences(
   uid: string | null | undefined,
-  prefs: { defaultModel?: string; chainOverrides?: Record<string, string> },
+  prefs: { defaultModel?: string | null; chainOverrides?: Record<string, string> | null },
 ): Promise<void> {
   const clean = cleanUid(uid);
   if (!clean) throw new Error('A signed-in Google account is required to save preferences.');
@@ -1160,7 +1202,12 @@ export async function writePreferences(
     schemaVersion: 1,
     updatedAtMs: Date.now(),
     ...(prefs.defaultModel !== undefined ? { defaultModel: prefs.defaultModel } : {}),
-    ...(prefs.chainOverrides !== undefined ? { chainOverrides: prefs.chainOverrides } : {}),
+    ...(prefs.chainOverrides !== undefined ? {
+      chainOverrides: prefs.chainOverrides === null ? null : Object.fromEntries(
+        Object.entries(prefs.chainOverrides).slice(0, 32)
+          .filter(([k, v]) => k.length <= 64 && typeof v === 'string' && v.length <= 200),
+      ),
+    } : {}),
   }, { merge: true }));
 }
 
@@ -1204,8 +1251,8 @@ export function claimLegacyKeysForGoogleSub<T extends LegacyKeyStamp>(
   const claimed = keys.map((k) => {
     if (k.googleSub) return k;
     const addedBy = k.addedBy ?? null;
-    const isCallersOwn = ownerKey === 'legacy'
-      ? addedBy === null || addedBy === 'legacy'
+    const isCallersOwn = (addedBy === null || addedBy === 'legacy')
+      ? ownerKey === 'legacy' || isOwnerPairing(ownerKey)
       : addedBy === ownerKey;
     if (!isCallersOwn) return k;
     claimedCount++;

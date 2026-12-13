@@ -133,7 +133,7 @@ await check('caps stub is fail-closed (S3 replaces it)', async () => {
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 }
-await check('freeAiChatOnce: max_tokens floor 8000, reasoning low, freeai endpoint only', async () => {
+await check('freeAiChatOnce: max_tokens clamped 1000-8000, reasoning low, freeai endpoint only', async () => {
   const calls: Array<{ url: string; body: Record<string, unknown>; auth: string }> = [];
   const fetchFn = (async (url: string, init: RequestInit) => {
     calls.push({
@@ -151,7 +151,7 @@ await check('freeAiChatOnce: max_tokens floor 8000, reasoning low, freeai endpoi
   assert.equal(calls.length, 1);
   assert.equal(calls[0].url, 'https://www.freeai.com/api/v1/chat/completions');
   assert.equal(calls[0].body.model, 'auto/chat:free');
-  assert.ok(Number(calls[0].body.max_tokens) >= 8000);
+  assert.ok(Number(calls[0].body.max_tokens) >= 1000 && Number(calls[0].body.max_tokens) <= 8000);
   assert.equal(calls[0].body.reasoning_effort, 'low');
   assert.ok(calls[0].auth.startsWith('Bearer '));
 });
@@ -166,7 +166,7 @@ await check('freeAiChatOnce: empty+length retries once at 16000', async () => {
   }) as typeof fetch;
   const out = await freeAiChatOnce({ user: 'hi', env: TOKEN_ENV, fetchFn });
   assert.equal(out.text, 'ok');
-  assert.deepEqual(seen, [8000, 16000]);
+  assert.deepEqual(seen, [4000, 16000]);
 });
 await check('freeAiChatOnce: 401 stops chain, coded Bengali error, token never in message', async () => {
   let calls = 0;

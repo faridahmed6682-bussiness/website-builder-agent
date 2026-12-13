@@ -195,11 +195,12 @@ await check('M2: isRouterKeyVisibleTo lets owner pairings use unstamped (legacy)
   assert.strictEqual(isRouterKeyVisibleTo({ id: 'x', source: 'dashboard', addedBy: null }, 'legacy'), true);
   assert.strictEqual(isRouterKeyVisibleTo({ id: 'x', source: 'dashboard', addedBy: PAIRING_A }, PAIRING_B), false);
   assert.strictEqual(isRouterKeyVisibleTo({ id: 'x', source: 'dashboard', addedBy: PAIRING_A }, 'legacy'), false, 'legacy does not reach another pairing’s key');
-  assert.strictEqual(isRouterKeyVisibleTo({ id: 'x', source: 'env', addedBy: null }, PAIRING_B), true, 'env keys stay shared');
+  assert.strictEqual(isRouterKeyVisibleTo({ id: 'x', source: 'env', addedBy: null }, PAIRING_B), false, 'env keys owner-only');
+  assert.strictEqual(isRouterKeyVisibleTo({ id: 'x', source: 'env', addedBy: null }, PAIRING_A), true, 'owner pairing sees env keys');
 });
 await check('M2: listProviderKeys scopes the JSON stores by owner', async () => {
   const bGemini = await listProviderKeys('gemini', PAIRING_B);
-  assert.ok(bGemini.includes(FAKE_ENV_GEMINI), 'env key stays shared for B');
+  assert.strictEqual(bGemini.includes(FAKE_ENV_GEMINI), false, 'env key not shared with B');
   assert.ok(bGemini.includes('fake-router-key-b'), 'B sees its own router key');
   assert.strictEqual(bGemini.includes('fake-router-key-a'), false, 'B must not see A’s router key');
   assert.strictEqual(bGemini.includes('fake-secret-key-a'), false, 'B must not see A’s secrets key');
@@ -208,7 +209,7 @@ await check('M2: listProviderKeys scopes the JSON stores by owner', async () => 
   assert.ok(aGemini.includes('fake-secret-key-a'), 'A sees its own secrets key');
   assert.strictEqual(aGemini.includes('fake-router-key-b'), false, 'A must not see B’s router key');
   const aGroq = await listProviderKeys('groq', PAIRING_A);
-  assert.ok(aGroq.includes(FAKE_ENV_GROQ), 'env key stays shared for A');
+  assert.ok(aGroq.includes(FAKE_ENV_GROQ), 'env key visible to owner A');
   assert.ok(aGroq.includes('fake-router-key-legacy'), 'owner A reaches the unstamped router key');
   assert.ok(aGroq.includes('fake-secret-key-legacy'), 'owner A reaches the unstamped secrets key');
   assert.strictEqual(aGroq.includes('fake-secret-key-b'), false, 'A must not see B’s secrets key');
@@ -221,7 +222,7 @@ await check('M2: listProviderKeys scopes the JSON stores by owner', async () => 
   // pairing's keys. The whole pool needs the explicit { unfiltered:
   // true } flag, reserved for server-side catalog reads.
   const unfiltered = await listProviderKeys('gemini');
-  assert.ok(unfiltered.includes(FAKE_ENV_GEMINI), 'env key stays shared unscoped');
+  assert.strictEqual(unfiltered.includes(FAKE_ENV_GEMINI), false, 'env key not handed out unscoped');
   assert.strictEqual(unfiltered.includes('fake-router-key-a'), false, 'unscoped read must not hand out A’s router key');
   assert.strictEqual(unfiltered.includes('fake-router-key-b'), false, 'unscoped read must not hand out B’s router key');
   const catalog = await listProviderKeys('gemini', undefined, { unfiltered: true });
@@ -230,7 +231,7 @@ await check('M2: listProviderKeys scopes the JSON stores by owner', async () => 
 await check('M2: listRouterKeys scopes selection by ownerKey', async () => {
   const bKeys = await listRouterKeys('gemini', { ownerKey: PAIRING_B });
   const bValues = new Set(bKeys.map((k) => k.key));
-  assert.ok(bValues.has(FAKE_ENV_GEMINI), 'env key stays selectable for B');
+  assert.strictEqual(bValues.has(FAKE_ENV_GEMINI), false, 'env key not selectable for B');
   assert.ok(bValues.has('fake-router-key-b'), 'B selects its own key');
   assert.strictEqual(bValues.has('fake-router-key-a'), false, 'B must not select A’s key');
   assert.strictEqual(bValues.has('fake-secret-key-a'), false, 'B must not select A’s secrets key');
@@ -249,7 +250,7 @@ await check('M2: routeChatCompletion threads ownerKey into listRouterKeys', asyn
   const llm = await fs.readFile(path.join(REPO_ROOT, 'server', 'agent', 'llmClient.ts'), 'utf-8');
   assert.ok(llm.includes('ownerKey: opts.ownerKey'), 'chatOnce must forward ownerKey to the embedded router');
   const decision = await fs.readFile(path.join(REPO_ROOT, 'server', 'agent', 'decisionApi.ts'), 'utf-8');
-  assert.ok(decision.includes('readGeminiKeysFromStores(opts.ownerKey)'), 'decideWithGemini must scope its pool by ownerKey');
+  assert.ok(decision.includes('readGeminiKeyDescriptorsFromStores(opts.ownerKey'), 'decideWithGemini must scope its pool by ownerKey');
   const tts = await fs.readFile(path.join(REPO_ROOT, 'server', 'agent', 'voiceTts.ts'), 'utf-8');
   // R2-P2-S05-M4: speakText reads owner-scoped key DESCRIPTORS (each
   // key's own accounting namespace), scoped by ownerKey and, when

@@ -547,10 +547,12 @@ export default function App() {
   const [freeTierStatus, setFreeTierStatus] = useState<FreeTierStatus | null>(null);
   useEffect(() => {
     let cancelled = false;
-    void fetchFreeTierStatus().then((status) => {
-      if (!cancelled && status) setFreeTierStatus(status);
-    });
-    return () => { cancelled = true; };
+    const load = () => { void fetchFreeTierStatus().then((status) => { if (!cancelled && status) setFreeTierStatus(status); }); };
+    load();
+    const timer = setInterval(load, 60_000);
+    const onFocus = () => load();
+    window.addEventListener('focus', onFocus);
+    return () => { cancelled = true; clearInterval(timer); window.removeEventListener('focus', onFocus); };
   }, []);
   const [currentActiveKeyInfo, setCurrentActiveKeyInfo] = useState<KeyMetadata | null>(null);
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);

@@ -95,8 +95,9 @@ await check('status: admission never decrements a limit; breaker closes the tier
   assert.equal(admission.ok, true);
   const after = freeTierVisitorStatus({ pairingId: PAIR, ip: '1.2.3.4', uid: null }, { nowMs: T0 });
   assert.equal(after.remainingToday, null);
-  assert.equal(after.available, true);
+  assert.equal(after.available, false, 'slot occupied: status must not promise availability');
   releaseFreeSlot(admission.slotId);
+  assert.equal(freeTierVisitorStatus({ pairingId: PAIR, ip: '1.2.3.4', uid: null }, { nowMs: T0 }).available, true);
   noteFreeTierUpstreamFailure({ status: 429, retryAfterSeconds: 600 }, { nowMs: T0 });
   const closed = freeTierVisitorStatus({ pairingId: PAIR, ip: '1.2.3.4', uid: null }, { nowMs: T0 });
   assert.equal(closed.available, false);

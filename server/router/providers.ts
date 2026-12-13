@@ -69,6 +69,7 @@ export interface RouterChatRequest {
    * which any leased key reads as reserved.
    */
   leaseHolder?: string;
+  excludeKeyFingerprints?: string[];
   /**
    * R1 M2: the calling pairing's owner key (pairing id, or 'legacy').
    * When threaded, listRouterKeys selects only the caller's own keys

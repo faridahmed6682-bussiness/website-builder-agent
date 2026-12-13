@@ -47,6 +47,7 @@ import fs from 'fs/promises';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'path';
 import { isOwnerPairing } from './pairingRegistry.ts';
+import { envProviderKeys } from './envKeys.ts';
 import { isPoolStoreAvailable, isKeyPoolReadFailed, readPoolKeysForCall } from './userKeyPools.ts';
 import { readCappedBodyTextOrThrow } from './cappedBody.ts';
 
@@ -202,15 +203,15 @@ const EXCLUDED_MODEL_PATTERNS: RegExp[] = [
   /gemini-2\.5-pro/i,
   /gemini-2\.5-flash(?!-lite)/i,
   /nano-banana/i,
-  /veo/i,
+  /(^|[-/])veo([-/.]|$)/i,
   /omni-flash/i,
-  /lyria/i,
-  /genie/i,
-  /imagen/i,
+  /(^|[-/])lyria([-/.]|$)/i,
+  /(^|[-/])genie([-/.]|$)/i,
+  /(^|[-/])imagen([-/.]|$)/i,
   /flash-image/i,
-  /-image/i,
-  /-live/i,
-  /-tts/i,
+  /-image($|-)/i,
+  /-live($|-)/i,
+  /-tts($|-)/i,
   /native-audio/i,
   /gemini-3\.7-flash/i,
   /gemini-3\.5-flash(?!-lite)/i,
@@ -219,7 +220,7 @@ const EXCLUDED_MODEL_PATTERNS: RegExp[] = [
   // live QA 2026-11-27 caught the chain offering baidu/ernie-5.5-flash
   // to a keyless server and failing with a misleading error.
   /baidu\//i,
-  /ernie/i,
+  /(^|[-/])ernie([-/.]|$)/i,
   // Scaledown Toolcall (R2P1 M1): live + $0 on OpenRouter, but it NEVER
   // generates text (constrained-decoding only) and no chain uses it as a
   // tool-calling backend — offering it as a chat/coding model was a dead
@@ -234,6 +235,17 @@ const EXCLUDED_MODEL_PATTERNS: RegExp[] = [
 /** True when a model id is paid-only, media-only, or retired — never chain it. */
 export function isModelExcluded(id: string): boolean {
   return EXCLUDED_MODEL_PATTERNS.some((re) => re.test(id));
+}
+/** Pass1 A03-M8: free-only allowlist shape for Gemini/FreeLLMAPI
+ * ingestion (denylist is only the second layer). */
+export function isFreeAllowlistedModel(id: string): boolean {
+  if (isModelExcluded(id)) return false;
+  if (id.endsWith(':free') || id === 'openrouter/free' || id.startsWith('auto:') || id.startsWith('auto/')) return true;
+  if (/^gemini-[\w.-]*(flash|hydrogen)/i.test(id)) return true;
+  if (/^gemma-/i.test(id)) return true;
+  if (/^gemini-(embedding|.*decision)/i.test(id)) return true;
+  if (id === 'openai/gpt-oss-120b' || id === 'openai/gpt-oss-20b' || id === 'qwen/qwen3.8-27b') return true;
+  return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -903,9 +915,9 @@ export async function fetchGeminiModels(apiKey: string): Promise<string[]> {
   const ids: string[] = [];
   let pageToken: string | undefined;
   for (let page = 0; page < 10; page++) {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}&pageSize=100${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`;
+    const url = `https://generativelanguage.googleapis.com/v1beta/models?pageSize=100${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`;
     const res = await fetch(url, {
-      headers: { Accept: 'application/json' },
+      headers: { Accept: 'application/json', 'x-goog-api-key': apiKey },
       signal: AbortSignal.timeout(20000),
     });
     if (!res.ok) throw new Error(`Gemini /v1beta/models HTTP ${String(res.status)}`);
@@ -922,7 +934,7 @@ export async function fetchGeminiModels(apiKey: string): Promise<string[]> {
         m.supportedGenerationMethods.includes('generateContent'),
       )
       .map((m) => (typeof m.name === 'string' ? m.name.replace(/^models\//, '') : ''))
-      .filter((id) => id && !id.includes('1.0') && !id.includes('1.5')));
+      .filter((id) => id && !/^gemini-(1\.0|1\.5)(-|$)/.test(id)));
     pageToken = isRecord(body) && typeof body.nextPageToken === 'string' && body.nextPageToken ? body.nextPageToken : undefined;
     if (!pageToken) break;
   }
@@ -984,28 +996,16 @@ async function readProviderKeyDescriptorsFromStores(provider: 'gemini' | 'groq' 
     if (!clean) return;
     const existing = out.find((d) => d.value === clean);
     if (existing) {
-      // Same value in a shared store and the caller's own pool: the
-      // owned copy carries the right namespace (env stays shared —
-      // it is visible to everyone by design).
-      if (existing.source !== 'env' && !existing.ownerUid && desc.ownerUid) {
-        Object.assign(existing, desc);
-      }
+      // Prefer caller's owned copy over env/shared (namespace isolation).
+      if (desc.ownerUid && !existing.ownerUid) Object.assign(existing, desc);
       return;
     }
     out.push({ value: clean, ...desc });
   };
-  if (provider === 'gemini') {
-    for (const k of (process.env.GEMINI_API_KEYS || '').split(',')) add(k, { source: 'env' });
-    add(process.env.GEMINI_API_KEY, { source: 'env' });
-  } else if (provider === 'groq') {
-    for (const k of (process.env.GROQ_API_KEYS || '').split(',')) add(k, { source: 'env' });
-    add(process.env.GROQ_API_KEY, { source: 'env' });
-  } else {
-    // R2P2 S04 M2: OpenRouter env lists (singular + plural, like
-    // router/keys.ts); the JSON stores below are provider-tagged, so
-    // dashboard/secrets OpenRouter keys are read the same way.
-    for (const k of (process.env.OPENROUTER_API_KEYS || '').split(',')) add(k, { source: 'env' });
-    add(process.env.OPENROUTER_API_KEY, { source: 'env' });
+  // Operator env keys are owner-only (Pass1 A02-H1): unfiltered
+  // server-side catalog reads and owner pairings only.
+  if (opts?.unfiltered || (ownerKey !== undefined && isOwnerPairing(ownerKey))) {
+    for (const k of envProviderKeys(provider)) add(k, { source: 'env' });
   }
   try {
     const raw = await fs.readFile(path.join(DATA_DIR, 'router-keys.json'), 'utf-8');
@@ -1205,6 +1205,15 @@ export async function seedConfiguredProviderModels(skipGemini = false): Promise<
   const hasOpenRouter = openRouterKeys.length > 0 || poolStoreAvailable;
   for (const m of CONFIGURED_FREE_MODELS) {
     if (isModelExcluded(m.id)) continue;
+    const configuredNow = (m.envVar === 'GEMINI_API_KEYS' && hasGemini) || (m.envVar === 'GROQ_API_KEYS' && hasGroq) || (m.envVar === 'OPENROUTER_API_KEYS' && hasOpenRouter);
+    if (!configuredNow) {
+      const existing = catalog.get(m.id);
+      if (existing && existing.source === 'configured') {
+        existing.providers = existing.providers.filter((pr) => !m.providers.includes(pr));
+        if (existing.providers.length === 0) catalog.delete(m.id);
+      }
+      continue;
+    }
     // When the live Gemini fetch succeeded, its list is authoritative —
     // the hardcoded Gemini ids are a fallback only, so skip them here.
     // EXCEPT non-generative models (embeddings): live discovery lists
@@ -1258,7 +1267,14 @@ function pruneStaleProvider(provider: string, kept: Set<string>): void {
   }
 }
 
-export async function refreshCatalog(ownerKey?: string, googleSub?: string | null): Promise<{ freellmapi: number; openrouter: number; geminiLive: number; total: number; live: boolean }> {
+let refreshCatalogInFlight: Promise<{ freellmapi: number; openrouter: number; geminiLive: number; total: number; live: boolean }> | null = null;
+export function refreshCatalog(ownerKey?: string, googleSub?: string | null): Promise<{ freellmapi: number; openrouter: number; geminiLive: number; total: number; live: boolean }> {
+  if (!refreshCatalogInFlight) {
+    refreshCatalogInFlight = refreshCatalogInner(ownerKey, googleSub).finally(() => { refreshCatalogInFlight = null; });
+  }
+  return refreshCatalogInFlight;
+}
+async function refreshCatalogInner(ownerKey?: string, googleSub?: string | null): Promise<{ freellmapi: number; openrouter: number; geminiLive: number; total: number; live: boolean }> {
   const counts = { freellmapi: 0, openrouter: 0, geminiLive: 0, total: 0 };
   const sources: string[] = [];
   // Live Gemini discovery FIRST: the live list is authoritative for which
@@ -1277,14 +1293,19 @@ export async function refreshCatalog(ownerKey?: string, googleSub?: string | nul
     // spending the first key in the whole pool.
     const geminiKeys = await listProviderKeys('gemini', ownerKey, { googleSub });
     if (geminiKeys.length) {
-      liveGeminiIds = await fetchGeminiModels(geminiKeys[0]);
+      let lastErr: unknown = null;
+      for (const k of geminiKeys.slice(0, 5)) {
+        try { liveGeminiIds = await fetchGeminiModels(k); lastErr = null; break; }
+        catch (e) { lastErr = e; }
+      }
+      if (lastErr) throw lastErr;
       let excluded = 0;
       const keptGemini = new Set<string>();
       for (const id of liveGeminiIds) {
         // R2P1 L1: an expired time-limited free id is dropped at
         // ingestion like a paid/retired one — it must not re-enter the
         // catalog from a stale live list past its free window.
-        if (isModelExcluded(id) || isExpiredFreeModel(id)) { excluded++; continue; }
+        if (!isFreeAllowlistedModel(id) || isExpiredFreeModel(id)) { excluded++; continue; }
         if (catalogAdmissionRefused(id)) { excluded++; continue; }
         keptGemini.add(id);
         const prev = catalog.get(id) || { id, providers: [], source: 'gemini-live' };
@@ -1292,7 +1313,7 @@ export async function refreshCatalog(ownerKey?: string, googleSub?: string | nul
         prev.source = 'gemini-live';
         catalog.set(id, prev);
       }
-      counts.geminiLive = liveGeminiIds.length - excluded;
+      counts.geminiLive = keptGemini.size;
       if (excluded) console.log(`[model-chain] Gemini live: dropped ${String(excluded)} paid/retired models`);
       // R2P1 L4: a source counts as live only when it admitted at
       // least one USABLE model — a list of only excluded/expired ids
@@ -1330,7 +1351,7 @@ export async function refreshCatalog(ownerKey?: string, googleSub?: string | nul
     for (const id of ids) {
       // Paid-only / retired models never enter the catalog (no billing).
       // R2P1 L1: expired time-limited free ids are dropped the same way.
-      if (isModelExcluded(id) || isExpiredFreeModel(id)) { excluded++; continue; }
+      if (!isFreeAllowlistedModel(id) || isExpiredFreeModel(id)) { excluded++; continue; }
       if (catalogAdmissionRefused(id)) { excluded++; continue; }
       keptFreellmapi.add(id);
       const prev = catalog.get(id) || { id, providers: [], source: 'freellmapi' };
@@ -1338,7 +1359,7 @@ export async function refreshCatalog(ownerKey?: string, googleSub?: string | nul
       prev.source = 'freellmapi';
       catalog.set(id, prev);
     }
-    counts.freellmapi = ids.length - excluded;
+    counts.freellmapi = keptFreellmapi.size;
     if (excluded) console.log(`[model-chain] FreeLLMAPI: dropped ${String(excluded)} paid/retired models (argon/neon/carbon/pro-preview/media/retired)`);
     // R2P1 L4: kept count, not raw list length — see the gemini-live
     // branch above.
@@ -1373,7 +1394,7 @@ export async function refreshCatalog(ownerKey?: string, googleSub?: string | nul
       if (typeof m.contextLength === 'number') prev.contextLength = m.contextLength;
       catalog.set(m.id, prev);
     }
-    counts.openrouter = models.length - excluded;
+    counts.openrouter = keptOpenRouter.size;
     if (excluded) console.log(`[model-chain] OpenRouter: dropped ${String(excluded)} paid/retired models`);
     // R2P1 L4: kept count, not raw list length — see the gemini-live
     // branch above.
@@ -1410,11 +1431,9 @@ export async function refreshCatalog(ownerKey?: string, googleSub?: string | nul
     catalogSources = sources;
     try {
       await fs.mkdir(DATA_DIR, { recursive: true });
-      await fs.writeFile(
-        CATALOG_FILE,
-        JSON.stringify({ fetchedAt: catalogFetchedAt, sources, models: [...catalog.values()] }, null, 2),
-        'utf-8',
-      );
+      const tmp = `${CATALOG_FILE}.tmp-${String(process.pid)}-${Date.now().toString(36)}`;
+      await fs.writeFile(tmp, JSON.stringify({ fetchedAt: catalogFetchedAt, sources, models: [...catalog.values()] }, null, 2), 'utf-8');
+      await fs.rename(tmp, CATALOG_FILE);
     } catch { /* persistence is best-effort */ }
   } else {
     console.warn('[model-chain] WARNING: all live catalog sources failed and no provider models were seeded — serving the existing in-memory/persisted catalog unchanged (NOT wiped).');
@@ -1595,9 +1614,11 @@ export function isModelLive(id: string): boolean {
  * back to today's verified free default. */
 export async function firstOpenRouterFreeModel(): Promise<string | null> {
   for (const [id] of catalog) {
-    if (id.endsWith(':free') && !isModelExcluded(id) && !isExpiredFreeModel(id)) return id;
+    if (id.endsWith(':free') && !isModelExcluded(id) && !isExpiredFreeModel(id) && isHealthy(id)) return id;
   }
   try {
+    const stat = await fs.stat(CATALOG_FILE);
+    if (stat.size > CATALOG_FETCH_MAX_BYTES) return null;
     const raw = await fs.readFile(CATALOG_FILE, 'utf-8');
     const parsed: unknown = JSON.parse(raw);
     const models = isRecord(parsed) && Array.isArray(parsed.models) ? parsed.models : [];
@@ -1713,9 +1734,12 @@ export function recordModelFailure(model: string, status?: number, retryAfter?: 
       u.deadUntil = undefined;
       u.lastError = 'HTTP 400 — model unavailable';
     } else {
-      u.cooldownUntil = now + 60 * 1000;
+      // Request-fault 400: no model cooldown.
       u.lastError = 'HTTP 400 — request rejected';
     }
+  } else if (status === 401 || status === 403) {
+    // Key-shaped failure: key record only, model stays healthy.
+    u.lastError = `HTTP ${String(status)} — key rejected`;
   } else {
     u.cooldownUntil = now + 60 * 1000;
     u.lastError = status ? `HTTP ${String(status)}` : 'request failed';

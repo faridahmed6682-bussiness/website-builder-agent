@@ -12,6 +12,10 @@
 //
 // Run: npx tsx server/agent/__tests__/test-gemini-decision.ts (exit 0 = pass)
 import assert from 'node:assert';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+process.chdir(fs.mkdtempSync(path.join(os.tmpdir(), 'wba-decision-')));
 
 process.env.GEMINI_API_KEYS = 'test-decision-key';
 process.env.GEMINI_API_KEY = '';
@@ -28,7 +32,14 @@ process.env.GEMINI_DECISION_ENABLED = '';
 
 const { decideWithGemini, topChoice, DecisionError, DECISIONS_ENDPOINT, DECISION_MODEL_ID } = await import('../decisionApi.ts');
 const { clearModelUsageForTests } = await import('../modelChain.ts');
+const { enableKey } = await import('../keyState.ts');
 const { classifyWithDecision, classifyWithFastModel } = await import('../intentGate.ts');
+const pairingReg = await import('../pairingRegistry.ts');
+const OWNER_PAIRING = 'aa'.repeat(16);
+pairingReg.registerPairing(OWNER_PAIRING);
+const { enterTurnIdentity } = await import('../turnIdentity.ts');
+enterTurnIdentity({ ownerKey: OWNER_PAIRING, isOwnerOrAdmin: true });
+
 
 type FetchCall = { url: string; method?: string; headers: Record<string, string>; body: string };
 const calls: FetchCall[] = [];
@@ -109,6 +120,7 @@ function check(name: string, fn: () => void | Promise<void>): Promise<void> {
   // check must not short-circuit the next check's Decision call).
   clearModelUsageForTests(DECISION_MODEL_ID);
   return Promise.resolve()
+    .then(async () => { for (const k of ['test-decision-key','test-decision-key-one','test-decision-key-two']) await enableKey('gemini', k).catch(() => undefined); })
     .then(fn)
     .catch((e: unknown) => {
       failures.push(`${name}: ${e instanceof Error ? e.message : String(e)}`);

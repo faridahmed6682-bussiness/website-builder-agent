@@ -95,9 +95,9 @@ async function main(): Promise<void> {
     assert.equal(isRouterKeyVisibleTo(entry, 'legacy', undefined), false);
   });
 
-  await check('visibility: env keys stay visible to everyone', () => {
-    assert.equal(isRouterKeyVisibleTo({ id: 'env-gemini-0', source: 'env' }, 'legacy', null), true);
-    assert.equal(isRouterKeyVisibleTo({ id: 'env-gemini-0', source: 'env' }, 'some-pairing', UID_B), true);
+  await check('visibility: env keys owner-only (pass1 A02-H1)', () => {
+    assert.equal(isRouterKeyVisibleTo({ id: 'env-gemini-0', source: 'env' }, 'legacy', null), false);
+    assert.equal(isRouterKeyVisibleTo({ id: 'env-gemini-0', source: 'env' }, 'some-pairing', UID_B), false);
   });
 
   await check('visibility: unstamped keys keep the pairing rule', () => {

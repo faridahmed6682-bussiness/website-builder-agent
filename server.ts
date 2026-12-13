@@ -73,7 +73,7 @@ import { mountRouter, routerStatus, routerUsageSummary } from './server/router/i
 import { agentUsageSummary, lastTurnUsage, byAgentPromptCompletion, flushPersistedUsage } from './server/agent/usage.ts';
 import { addRouterKey, removeRouterKey, routerKeyStatus, routerKeyCounts, isRouterKeyVisibleTo, hasAnyConfiguredRouterKey, hasAnyRouterKey, type RouterProvider } from './server/router/keys.ts';
 import { classifyTask } from './server/agent/llmClient.ts';
-import { freeTierEnabled, shouldApplyFreeTierCaps, admitFreeTurn, releaseFreeSlot, ensureFreeTierCapsReady, noteFreeTierOwnerTurnStart, noteFreeTierOwnerTurnEnd, freeTierVisitorStatus, FREE_TIER_MESSAGES } from './server/agent/freeTierCaps.ts';
+import { freeTierEnabled, shouldApplyFreeTierCaps, admitFreeTurn, releaseFreeSlot, ensureFreeTierCapsReady, noteFreeTierOwnerTurnStart, noteFreeTierOwnerTurnEnd, touchFreeTierOwnerTurn, touchFreeSlot, freeTierVisitorStatus, FREE_TIER_MESSAGES } from './server/agent/freeTierCaps.ts';
 import { freeProviderLaneStatus } from './server/agent/freeProviders.ts';
 import { recordKeySuccess, recordKeyFailure, normalizeKeyGroup, isKeyUsable, reserveDailyUse, refundDailyUse, setProjectId, setKeyGroup } from './server/agent/keyState.ts';
 export { normalizeKeyGroup } from './server/agent/keyState.ts';
@@ -591,16 +591,21 @@ function parseKeyConfigs(raw: unknown[]): KeyConfig[] {
   const out: KeyConfig[] = [];
   for (const item of raw) {
     if (!isRecord(item)) continue;
+    const provider = strVal(item.provider);
+    if (!['gemini','groq','openrouter','cerebras','mistral','grok','custom','freellmapi'].includes(provider)) continue;
+    const rawBase = typeof item.baseUrl === 'string' ? item.baseUrl.trim() : undefined;
+    let baseUrl: string | undefined;
+    if (rawBase) { try { const u = new URL(rawBase); if ((u.protocol !== 'https:' && !(u.protocol === 'http:' && ['localhost','127.0.0.1','::1'].includes(u.hostname))) || u.username || u.password) continue; baseUrl = rawBase; } catch { continue; } }
     out.push({
-      id: strVal(item.id),
-      provider: strVal(item.provider) as ApiProviderId,
-      name: strVal(item.name),
+      id: strVal(item.id).slice(0,160),
+      provider: provider as ApiProviderId,
+      name: strVal(item.name).slice(0,120),
       apiKey: strVal(item.apiKey),
       model: strVal(item.model),
-      baseUrl: typeof item.baseUrl === 'string' ? item.baseUrl : undefined,
+      baseUrl,
       isActive: Boolean(item.isActive),
-      rpmLimit: typeof item.rpmLimit === 'number' ? item.rpmLimit : 15,
-      projectId: item.projectId as string | undefined,
+      rpmLimit: typeof item.rpmLimit === 'number' && Number.isFinite(item.rpmLimit) ? Math.min(10000, Math.max(0, Math.floor(item.rpmLimit))) : 15,
+      projectId: typeof item.projectId === 'string' ? item.projectId.slice(0,64) : undefined,
       ...(typeof item.group === 'string' ? { group: item.group } : {}),
     });
   }
@@ -856,7 +861,7 @@ export async function verifyNewSecretsKeys(
       rejected.push({ id: k.id, provider: k.provider, name: k.name || '', reason: 'Key value is empty.' });
       continue;
     }
-    if (knownValues.has(value)) { accepted.push(k); continue; }
+    if (knownValues.has(`${k.provider}\u0000${value}`) || knownValues.has(value)) { accepted.push(k); continue; }
     // S22-H2: bound the live provider calls per request — a 2 MB body
     // can carry thousands of new keys. Keys past the cap are rejected
     // with a plain-words reason instead of being verified.
@@ -865,6 +870,8 @@ export async function verifyNewSecretsKeys(
       continue;
     }
     verifiedCount++;
+    const reserved = await reserveDailyUse(k.provider, value, googleSub ?? undefined).catch(() => false);
+    if (!reserved) { rejected.push({ id: k.id, provider: k.provider, name: k.name || '', reason: 'Daily budget reached for this key — try again after midnight Pacific.' }); continue; }
     let ok = false;
     try {
       const result = await verify(k.provider, value, k.model, k.baseUrl);
@@ -872,12 +879,13 @@ export async function verifyNewSecretsKeys(
     } catch {
       ok = false;
     }
+    if (!ok) await refundDailyUse(k.provider, value, googleSub ?? undefined).catch(() => undefined);
     // A20 (L104): a successful verify IS a real provider request — it
     // burns one request of the daily budget, so record it as a use
     // instead of leaving it uncounted (one invisible request per key
     // added or re-verified).
     if (ok) {
-      await recordKeySuccess(k.provider, value, {}, googleSub ?? undefined).catch((e: unknown) => { console.error('[verify] Failed to record verify as a use:', e); });
+      await recordKeySuccess(k.provider, value, { alreadyReserved: true, preservePark: true }, googleSub ?? undefined).catch((e: unknown) => { console.error('[verify] Failed to record verify as a use:', e); });
       accepted.push(k);
     } else rejected.push({ id: k.id, provider: k.provider, name: k.name || '', reason: UNVERIFIED_KEY_MESSAGE });
   }
@@ -894,13 +902,16 @@ export async function verifyRouterKey(
   verify: VerifyKeyFn = testApiKey,
   googleSub?: string | null,
 ): Promise<boolean> {
+  const reserved = await reserveDailyUse(provider, apiKey, googleSub ?? undefined).catch(() => false);
+  if (!reserved) return false;
   try {
     const result = await verify(provider, apiKey);
     if (result.success) {
-      await recordKeySuccess(provider, apiKey, {}, googleSub ?? undefined).catch((e: unknown) => { console.error('[verify] Failed to record verify as a use:', e); });
-    }
+      await recordKeySuccess(provider, apiKey, { alreadyReserved: true, preservePark: true }, googleSub ?? undefined).catch((e: unknown) => { console.error('[verify] Failed to record verify as a use:', e); });
+    } else await refundDailyUse(provider, apiKey, googleSub ?? undefined).catch(() => undefined);
     return result.success;
   } catch {
+    await refundDailyUse(provider, apiKey, googleSub ?? undefined).catch(() => undefined);
     return false;
   }
 }
@@ -1468,7 +1479,7 @@ export async function startServer() {
           isAdmin = identity.role === 'admin';
         }
       } catch {
-        return false;
+        return true; // fail closed for non-owner voice/jobs
       }
     }
     if (isAdmin) return false;
@@ -1483,7 +1494,7 @@ export async function startServer() {
       );
       return shouldApplyFreeTierCaps({ enabled: true, isOwner: false, isAdmin, hasOwnKeys });
     } catch {
-      return false;
+      return true;
     }
   }
   const FREE_TIER_JOBS_MESSAGE_BN = 'ফ্রি সার্ভিসে ব্যাকগ্রাউন্ড জব চলবে না — চ্যাটে সরাসরি কাজ করুন, অথবা Keys ট্যাবে নিজের ফ্রি API key যোগ করুন।';
@@ -1719,6 +1730,7 @@ export async function startServer() {
       uptime: Math.round(process.uptime()),
       port: PORT,
       env: process.env.NODE_ENV || 'development',
+      keyPoolStoreConfigured: Boolean(process.env.FIREBASE_SERVICE_ACCOUNT_JSON || process.env.GOOGLE_APPLICATION_CREDENTIALS),
       timestamp: Date.now(),
     });
   }));
@@ -1999,6 +2011,8 @@ export async function startServer() {
       let freeSlotId: string | null = null;
       let freeAdmissionIsBuild = false;
       let ownerTurnTracked = false;
+      const heartbeat = setInterval(() => { if (freeSlotId) touchFreeSlot(freeSlotId); if (ownerTurnTracked) touchFreeTierOwnerTurn(); }, 30_000);
+      heartbeat.unref?.();
       let sessionChecked: boolean = false;
       // Verified caller identity resolved by the free-tier block
       // below (mirrored out so the session check can bind/recover by
@@ -2036,7 +2050,7 @@ export async function startServer() {
         // (useFreeLanes, default off). Owner/admin never enter.
         const useFreeLanesOptIn = parsed.useFreeLanes === true;
         let hasOwnKeys = clientKeys.some((k) => k.isActive && typeof k.apiKey === 'string' && k.apiKey.trim() !== '')
-          || (Boolean(process.env.GEMINI_API_KEY) && parsed.preferOnlyCustomKeys !== true);
+          || (isOwner && Boolean(process.env.GEMINI_API_KEY) && parsed.preferOnlyCustomKeys !== true);
         if (!isOwner) {
           if (bearerToken) {
             try {
@@ -2199,6 +2213,7 @@ export async function startServer() {
           ...(freeSlotId ? { freeTier: true, freeTierSlotId: freeSlotId, freeTierIsBuild: freeAdmissionIsBuild } : {}),
         });
       } catch (startErr: unknown) {
+        clearInterval(heartbeat);
         if (freeSlotId) releaseFreeSlot(freeSlotId);
         if (ownerTurnTracked) noteFreeTierOwnerTurnEnd();
         throw startErr;
@@ -2208,10 +2223,12 @@ export async function startServer() {
       // cannot leak the free concurrency slot.
       void detached.promise.then(
         () => {
+          clearInterval(heartbeat);
           if (freeSlotId) releaseFreeSlot(freeSlotId);
           if (ownerTurnTracked) noteFreeTierOwnerTurnEnd();
         },
         () => {
+          clearInterval(heartbeat);
           if (freeSlotId) releaseFreeSlot(freeSlotId);
           if (ownerTurnTracked) noteFreeTierOwnerTurnEnd();
         },
@@ -3631,10 +3648,7 @@ export async function startServer() {
    * signed-out callers and other accounts never see it); otherwise the
    * S18-H7 pairing rule applies. */
   function isSecretsKeyVisibleTo(k: KeyConfig, owner: string, googleSub: string | null): boolean {
-    if (k.id === 'env-freellmapi' || k.id.startsWith('env-')) return true;
-    if (k.googleSub) return googleSub != null && k.googleSub === googleSub;
-    const kOwner = k.addedBy ?? null;
-    return owner === 'legacy' ? kOwner === null || kOwner === 'legacy' : kOwner === owner;
+    return isRouterKeyVisibleTo({ id: k.id, source: k.id.startsWith('pool-') ? 'pool' : 'secrets', addedBy: k.addedBy ?? null, googleSub: k.googleSub ?? null }, owner, googleSub);
   }
 
   // Secrets: Get stored keys with masked values and real-time status
@@ -3705,14 +3719,14 @@ export async function startServer() {
       // from the save and reported; one bad key never fails the sync.
       const keys = parseKeyConfigs(rawKeys);
       const current = await loadSecrets(googleSub ?? undefined);
-      const knownValues = new Set(current.map((k) => (k.apiKey || '').trim()).filter(Boolean));
+      const knownValues = new Set(current.flatMap((k) => { const v=(k.apiKey||'').trim(); return v ? [`${k.provider}\u0000${v}`] : []; }));
       // S22-H2: throttle — saving verifies every NEW key against its
       // provider live, so a save with new keys shares the key-test
       // budget (10/min per pairing/IP, same bucket as test-key).
       // Checked after the restore gate, so refused restores never
       // consume budget; a save with no new keys verifies nothing and
       // is never throttled.
-      const hasNewKey = keys.some((k) => { const v = (k.apiKey || '').trim(); return Boolean(v) && !knownValues.has(v); });
+      const hasNewKey = keys.some((k) => { const v = (k.apiKey || '').trim(); return Boolean(v) && !knownValues.has(`${k.provider}\u0000${v}`); });
       if (hasNewKey) {
         const throttle = testKeyThrottleCheck(req);
         if (!throttle.allowed) {
@@ -3737,6 +3751,10 @@ export async function startServer() {
       if (!merged) {
         return res.status(403).json({ error: 'One of the keys belongs to another browser.' });
       }
+      const callerOwner = ownerKeyForPairing(resolvePairingId(req));
+      const perProvider = new Map<string, number>();
+      for (const k of merged) { if ((k.addedBy ?? null) === callerOwner || (googleSub && k.googleSub === googleSub)) perProvider.set(k.provider, (perProvider.get(k.provider) ?? 0) + 1); }
+      if ([...perProvider.values()].some((n) => n > 50)) return res.status(400).json({ error: 'Too many keys for one provider — at most 50 per provider.' });
       await saveSecrets(merged);
       // R2P2 S04 L6: keys saved via the secrets pool seed the catalog
       // too (debounced; only when a genuinely new key was saved).
@@ -3877,8 +3895,8 @@ export async function startServer() {
       res.json({
         pool: poolStatus,
         googleSignedIn: googleSub !== null,
-        lastSuccessfulKeyId: getLastSuccessfulKeyId(),
-        hasEnvGeminiKey: !!process.env.GEMINI_API_KEY,
+        lastSuccessfulKeyId: getLastSuccessfulKeyId(googleSub ?? owner),
+        hasEnvGeminiKey: isOwnerKey(owner) && !!process.env.GEMINI_API_KEY,
         // GEMINI_API_KEYS: one key per Google Cloud project (10 in the user's
         // case). Count only — values are never exposed.
         envGeminiKeyCount: poolStatus.filter((p) => p.id.startsWith('env-gemini-')).length,
@@ -6203,7 +6221,7 @@ service cloud.firestore {
         const row = isRecord(raw) ? raw : {};
         const rawKey = strVal(row.key).trim();
         if (!rawKey) continue;
-        const hint = `${rawKey.slice(0, 4)}…`;
+        const hint = rawKey.length <= 8 ? '…' : `${rawKey.slice(0, 4)}…`;
         const explicitProv = strVal(row.provider);
         const provider = (explicitProv === 'gemini' || explicitProv === 'groq' || explicitProv === 'openrouter')
           ? explicitProv

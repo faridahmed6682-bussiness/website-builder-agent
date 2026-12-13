@@ -245,7 +245,7 @@ async function main(): Promise<void> {
       assert.ok(!storeKeys().some((k) => k.startsWith(`nexus_users/${UID}/keyPools/`) && k.includes('preferences')), 'no prefs doc under the keyPools tree');
     });
 
-    await check('tampered ownerUid: a doc stamped with another owner reads as not-found', async () => {
+    await check('tampered ownerUid: a doc stamped with another owner throws invalid (never silent empty)', async () => {
       const path = `nexus_users/${UID}/keyPools/groq`;
       const existing = fakeDb.store.get(path);
       if (existing) {
@@ -254,8 +254,8 @@ async function main(): Promise<void> {
         // No groq doc (deleted above) — seed a tampered one directly.
         fakeDb.store.set(path, { ownerUid: 'firebase-uid-other-99999999999999999999', keys: [] });
       }
-      assert.equal(await readPool(UID, 'groq'), null);
-      assert.equal((await readPoolKeysForCall(UID, 'groq')).length, 0);
+      await assert.rejects(() => readPool(UID, 'groq'));
+      await assert.rejects(() => readPoolKeysForCall(UID, 'groq'));
     });
 
     await check('read timeout (Fix 3): a hung .get() fails bounded with KEY_POOL_READ_FAILED, never hangs', async () => {

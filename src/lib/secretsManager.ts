@@ -261,7 +261,8 @@ export async function fetchServerAccountKeysCount(): Promise<number | null> {
       if (typeof k !== 'object' || k === null) continue;
       const id = (k as { id?: unknown }).id;
       const isActive = (k as { isActive?: unknown }).isActive;
-      if (typeof id === 'string' && !id.startsWith('env-') && id !== 'env-freellmapi' && isActive !== false) count += 1;
+      const status = (k as { status?: unknown }).status;
+      if (typeof id === 'string' && !id.startsWith('env-') && id !== 'env-freellmapi' && isActive !== false && status === 'healthy') count += 1;
     }
     return count;
   } catch {

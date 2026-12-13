@@ -850,8 +850,8 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                 <div className="flex items-start justify-between gap-3 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 mb-3">
                   <p className="text-[11px] text-emerald-100/90 leading-relaxed">
                     <span className="font-bold">ফ্রি লেন ব্যবহার করুন</span> — চালু করলে নিজের key-এর বদলে
-                    ফ্রি মডেল দিয়ে চ্যাট ও ওয়েবসাইট বানানো হবে (টার্নের সীমা নেই, একসঙ্গে একজন ফ্রি
-                    ব্যবহারকারী; কিছু ফ্রি মডেল প্রম্পট শেখার কাজে ব্যবহার করতে পারে, গোপন কোড দেবেন না)।
+                    ফ্রি মডেল দিয়ে চ্যাট ও ওয়েবসাইট বানানো হবে (টার্নের সীমা নেই, একসঙ্গে সীমিত সংখ্যক ফ্রি
+                    ব্যবহারকারী; কিছু ফ্রি মডেল আপনার প্রম্পট, কোড ও চ্যাটের ইতিহাস দেখতে বা শেখার কাজে ব্যবহার করতে পারে — গোপন/ব্যক্তিগত কিছু দেবেন না)।
                     বন্ধ থাকলে আগের মতোই নিজের key চলবে।
                   </p>
                   <button

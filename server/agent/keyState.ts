@@ -108,7 +108,10 @@ export function geminiDailyBudget(): number {
  * configured budget (no enforcement — an unknown provider is never
  * blocked by a guess). */
 export function dailyBudgetFor(provider: string): number | undefined {
-  return DAILY_BUDGET_BY_PROVIDER[(provider || '').toLowerCase()];
+  const p = (provider || '').toLowerCase();
+  // Pass1 A02-L9: read Gemini budget dynamically, not frozen at import.
+  if (p === 'gemini') return geminiDailyBudget();
+  return DAILY_BUDGET_BY_PROVIDER[p];
 }
 
 /** True when a key has used up its provider's daily budget in the CURRENT
@@ -719,7 +722,7 @@ export async function isKeyUsable(provider: string, apiKey: string, ownerUid?: s
 export async function recordKeySuccess(
   provider: string,
   apiKey: string,
-  opts: { alreadyReserved?: boolean; count?: number } = {},
+  opts: { alreadyReserved?: boolean; count?: number; preservePark?: boolean } = {},
   ownerUid?: string | null,
 ): Promise<KeyStateView> {
   await loadEntries();
@@ -740,12 +743,16 @@ export async function recordKeySuccess(
   entry.lastSuccessAt = now;
   entry.lastUsedAt = now;
   entry.consecutiveFailures = 0;
-  entry.cooldownUntil = 0;
-  entry.limitKind = null;
-  entry.lastError = null;
+  // Pass1 A02-M4: a verify-on-save success must not clear an
+  // unexpired provider park.
+  if (!(opts.preservePark && entry.cooldownUntil > now)) {
+    entry.cooldownUntil = 0;
+    entry.limitKind = null;
+    entry.lastError = null;
+  }
   // A success clears a 401/RPD park — but a manually disabled key stays
   // disabled until enableKey() is called.
-  if (entry.status !== 'disabled') entry.status = 'live';
+  if (entry.status !== 'disabled' && entry.cooldownUntil <= now) entry.status = 'live';
   await saveEntries();
   return toView(entry, now);
 }
@@ -980,6 +987,7 @@ export async function leaseKey(provider: string, apiKey: string, holder: string,
   await loadEntries();
   const entry = getOrCreate(provider, apiKey, ownerUid);
   const now = Date.now();
+  if (entry.status === 'disabled' || entry.cooldownUntil > now) return false;
   const live = liveLease(entry, now);
   if (live && live.holder !== holder) return false;
   entry.lease = { holder, expiresAt: now + Math.max(1000, ttlMs) };
