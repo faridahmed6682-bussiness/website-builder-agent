@@ -3,6 +3,12 @@ import { getLocalKeys, getPreferOnlyCustomKeys, getLastSuccessfulKeyId, setLastS
 import { getFreshGoogleIdToken } from './useGoogleAuth';
 import { DEFAULT_SSE_INACTIVITY_TIMEOUT_MS } from './streamReattach';
 import { parseActionSteps } from './db';
+import {
+  freeTierCapMessage,
+  isFreeTierCode,
+  parseFreeTierErrorFields,
+  type FreeTierCode,
+} from './freeTier';
 
 export type { KeyMetadata };
 
@@ -53,6 +59,11 @@ export interface TurnStatusSnapshot {
   finalError?: string;
   isAuthError?: boolean;
   isExhausted?: boolean;
+  /** Free-tier refusal (slice S4): the settled turn was capped, not
+      failed — App renders messageBn (or the local Bengali fallback)
+      as a friendly assistant message instead of a red error. */
+  freeTierCode?: FreeTierCode;
+  messageBn?: string;
 }
 
 /** One parsed SSE event from /api/gemini/chat — untyped JSON, narrowed per case below. */
@@ -164,9 +175,27 @@ export interface TurnStreamCallbacks {
   onAskQuestion?: (payload: { questionId: string; questions: AskQuestionItem[] }) => void;
 }
 
-function buildSseError(event: SseEvent): Error & { isAuthError?: boolean; isExhausted?: boolean } {
+/** A turn error, tagged for App's display classification. A free-tier
+    refusal (slice S4) carries `freeTierCode` and its message is the
+    Bengali cap text — App must not treat it as a rate-limit/auth
+    failure (no cooldown, no secrets modal, no red error bubble). */
+export type TurnError = Error & {
+  isAuthError?: boolean;
+  isExhausted?: boolean;
+  freeTierCode?: FreeTierCode;
+};
+
+function buildSseError(event: SseEvent): TurnError {
+  // Free-tier cap (S4): { code: 'FREE_TIER_*', messageBn } — the
+  // Bengali message is the reply text, whatever `error` also says.
+  const freeTier = parseFreeTierErrorFields(event);
+  if (freeTier) {
+    const capErr = new Error(freeTierCapMessage(freeTier.code, freeTier.messageBn)) as TurnError;
+    capErr.freeTierCode = freeTier.code;
+    return capErr;
+  }
   const message = typeof event.error === 'string' && event.error ? event.error : 'Server processing error';
-  const serverErr = new Error(message) as Error & { isAuthError?: boolean; isExhausted?: boolean };
+  const serverErr = new Error(message) as TurnError;
   serverErr.isAuthError = Boolean(event.isAuthError);
   serverErr.isExhausted = Boolean(event.isExhausted);
   return serverErr;
@@ -184,9 +213,18 @@ async function consumeTurnSseResponse(
     let errorMsg = `Server error ${String(response.status)}: ${response.statusText}`;
     let isAuthError = false;
     let isExhausted = false;
+    let freeTierCode: FreeTierCode | undefined;
     try {
       const errJson: unknown = await response.json();
-      if (isRecord(errJson) && typeof errJson.error === 'string' && errJson.error) {
+      // Free-tier cap (S4): HTTP 429 { code: 'FREE_TIER_*', messageBn }
+      // must surface as the Bengali cap message, never as a raw
+      // "Server error 429" (which App would also misread as a
+      // provider rate limit and answer with a cooldown).
+      const freeTier = parseFreeTierErrorFields(errJson);
+      if (freeTier) {
+        errorMsg = freeTierCapMessage(freeTier.code, freeTier.messageBn);
+        freeTierCode = freeTier.code;
+      } else if (isRecord(errJson) && typeof errJson.error === 'string' && errJson.error) {
         errorMsg = errJson.error;
         isAuthError = Boolean(errJson.isAuthError);
         isExhausted = Boolean(errJson.isExhausted);
@@ -194,9 +232,10 @@ async function consumeTurnSseResponse(
     } catch {
       // Non-JSON error body — keep the default server-error message.
     }
-    const err = new Error(errorMsg) as Error & { isAuthError?: boolean; isExhausted?: boolean };
+    const err = new Error(errorMsg) as TurnError;
     err.isAuthError = isAuthError;
     err.isExhausted = isExhausted;
+    if (freeTierCode) err.freeTierCode = freeTierCode;
     throw err;
   }
 
@@ -566,6 +605,11 @@ export function parseTurnStatusSnapshot(value: unknown): TurnStatusSnapshot | nu
   if (typeof value.finalError === 'string') snapshot.finalError = value.finalError;
   if (typeof value.isAuthError === 'boolean') snapshot.isAuthError = value.isAuthError;
   if (typeof value.isExhausted === 'boolean') snapshot.isExhausted = value.isExhausted;
+  // Free-tier cap on a settled turn (S4): accept the code under either
+  // `freeTierCode` or the refusal body's `code`, plus its messageBn.
+  if (isFreeTierCode(value.freeTierCode)) snapshot.freeTierCode = value.freeTierCode;
+  else if (isFreeTierCode(value.code)) snapshot.freeTierCode = value.code;
+  if (typeof value.messageBn === 'string' && value.messageBn.trim()) snapshot.messageBn = value.messageBn;
   return snapshot;
 }
 

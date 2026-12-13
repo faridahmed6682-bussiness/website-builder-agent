@@ -12,6 +12,7 @@ import { parseJsonSafe } from './SecretsModal';
 import { GoogleSignInButton } from './GoogleSignInButton';
 import type { GoogleAuthState } from '../lib/useGoogleAuth';
 import { getFreshGoogleIdToken } from '../lib/useGoogleAuth';
+import { freeTierBannerCopy, type FreeTierStatus } from '../lib/freeTier';
 
 type Tab = 'keys' | 'usage' | 'chain' | 'projects' | 'jobs';
 
@@ -316,9 +317,17 @@ interface DashboardProps {
    * account (the router pool is scoped by that identity server-side);
    * signed out it shows the sign-in prompt and today's shared pool. */
   googleAuth?: GoogleAuthState;
+  /** Free tier (S4): open on this tab (the free-tier banner's
+      "add your own key" button passes 'keys'). Undefined keeps the
+      tab the Dashboard was last left on. */
+  initialTab?: Tab;
+  /** Free tier (S4): server status when known (null = unknown).
+      The Keys tab shows the free-tier note to a keyless visitor
+      unless the server explicitly says the tier is closed. */
+  freeTierStatus?: FreeTierStatus | null;
 }
 
-export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectProject, onSelectSession, currentSessionId, sessionSwitchDisabled, googleAuth }) => {
+export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectProject, onSelectSession, currentSessionId, sessionSwitchDisabled, googleAuth, initialTab, freeTierStatus }) => {
   const { dialogRef } = useModalKeyboard(open, onClose);
   const addingKeyRef = useRef(false);
   const [addingKey, setAddingKey] = useState(false);
@@ -327,6 +336,9 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
   const [error, setError] = useState<string | null>(null);
 
   const [keys, setKeys] = useState<ProviderKey[]>([]);
+  // Free tier (S4): the empty-pool note waits for the first keys
+  // fetch, so it never flashes at a key holder on open.
+  const [keysLoaded, setKeysLoaded] = useState(false);
   const [newProvider, setNewProvider] = useState('gemini');
   const [newKey, setNewKey] = useState('');
   const [usage, setUsage] = useState<RouterUsage | null>(null);
@@ -357,6 +369,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
         const r = await fetch('/api/router/keys');
         const d: unknown = await loadJson(r);
         setKeys(asProviderKeys(isRecord(d) ? d.keys : undefined));
+        setKeysLoaded(true);
       } else if (tab === 'usage') {
         const r = await fetch('/api/router/usage');
         setUsage(asRouterUsage(await loadJson(r)));
@@ -389,6 +402,10 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
   }, [tab, chainTask]);
 
   useEffect(() => { if (open) void load(); }, [open, load]);
+  // Free tier (S4): land on the requested tab when opened with one.
+  useEffect(() => {
+    if (open && initialTab) { setTab(initialTab); setSelectedJobId(null); }
+  }, [open, initialTab]);
   useEffect(() => {
     if (!open || tab !== 'jobs') return;
     const t = setInterval(() => { void load(true); }, 5000);
@@ -808,6 +825,19 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
               {!googleAuth?.user && (
                 <p className="text-[11px] text-amber-300/90 bg-amber-500/10 border border-amber-500/30 rounded-lg px-3 py-2 mb-3 leading-relaxed">
                   Google দিয়ে সাইন ইন করুন — আপনার key pool দেখতে। সাইন ইন না করলে এখানে শেয়ার করা পুল দেখাবে, আপনার নিজের key আলাদা থাকবে না।
+                </p>
+              )}
+              {/* Free tier (S4): a keyless visitor is already covered
+                  by the free tier — say so here, where they came to
+                  add a key, instead of leaving "no keys" to read as
+                  "nothing works". Hidden for the admin/owner, once
+                  own keys exist, and when the server says the tier
+                  is closed. */}
+              {keysLoaded && keys.length === 0 && googleAuth?.user?.role !== 'admin'
+                && freeTierStatus?.available !== false && (
+                <p className="text-[11px] text-emerald-200/90 bg-emerald-500/10 border border-emerald-500/30 rounded-lg px-3 py-2 mb-3 leading-relaxed">
+                  <span className="font-bold">{freeTierBannerCopy(freeTierStatus ?? null, Boolean(googleAuth?.user)).title} — </span>
+                  {freeTierBannerCopy(freeTierStatus ?? null, Boolean(googleAuth?.user)).body}
                 </p>
               )}
               <p className="text-xs text-slate-400 mb-3 leading-relaxed">
