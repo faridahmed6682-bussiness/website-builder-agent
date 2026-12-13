@@ -1,5 +1,6 @@
 import { GoogleGenAI, Type, ThinkingLevel, FunctionResponse, type FunctionDeclaration, type FunctionCall, type GenerateContentConfig, type Content, type Part } from "@google/genai";
-import { fetchAllowlisted } from './ssrfFetch.ts';
+import { fetchAllowlisted, jinaReaderUrl, stripUrlCredentials } from './ssrfFetch.ts';
+import { wrapUntrustedWebContent } from './untrustedContent.ts';
 import { readCappedBodyText, readCappedBodyTextOrThrow } from './cappedBody.ts';
 import fs from "fs/promises";
 import path from "path";
@@ -6411,15 +6412,19 @@ export async function streamOpenAICompatible(
   // MCP tools for this turn (lazy start inside getMcpTools; [] when
   // signed out / none enabled / all down — never throws).
   const mcpToolsForTurn = allowTools && !freeTierLoop ? await getMcpTools(execCtx) : [];
+  const openAiDeclared = selectTurnTools(serverTools, {
+    pairingId: execCtx.pairingId ?? null,
+    mode,
+    prompt: rawUserPrompt,
+    browserWork: Boolean(systemOptions.browserWork),
+    isBuildOrAction: isActionOrBuildPrompt(rawUserPrompt),
+  });
+  // Pass1 A05-M10: thread the declared set so the executor refuses
+  // calls outside it (legacy fallback names stay exempt there).
+  execCtx.declaredToolNames = new Set(openAiDeclared.map((t) => t.name).filter((n): n is string => Boolean(n)));
   const openAiTools = allowTools
     ? [
-      ...toOpenAITools(selectTurnTools(serverTools, {
-        pairingId: execCtx.pairingId ?? null,
-        mode,
-        prompt: rawUserPrompt,
-        browserWork: Boolean(systemOptions.browserWork),
-        isBuildOrAction: isActionOrBuildPrompt(rawUserPrompt),
-      })).filter((t) => {
+      ...toOpenAITools(openAiDeclared).filter((t) => {
         if (!freeTierLoop) return true;
         const fn = isRecord(t.function) ? t.function : null;
         return typeof fn?.name === 'string' && isFreeTierToolAllowed(fn.name);
@@ -8234,6 +8239,8 @@ export async function runGeminiAgentLoop(
     browserWork: Boolean(systemOptions.browserWork),
     isBuildOrAction: isActionOrBuildPrompt(rawUserPrompt),
   });
+  // Pass1 A05-M10: declared-set enforcement at the executor.
+  execCtx.declaredToolNames = new Set(coreToolsForTurn.map((t) => t.name).filter((n): n is string => Boolean(n)));
   // MCP tools for this turn (lazy start; [] when signed out / none
   // enabled / all down — never throws).
   const mcpToolsForTurn = allowTools ? await getMcpTools(execCtx) : [];
@@ -11809,13 +11816,20 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
     rawTargetUrl
       ? (async (): Promise<{ ok: true; markdown: string; truncated?: boolean } | { ok: false }> => {
           try {
-            const jinaRes = await fetchAllowlisted(`https://r.jina.ai/${rawTargetUrl}`, {
+            // Pass1 A17-H1: the target itself is SSRF-checked and
+            // credential-stripped before it is handed to the Jina
+            // reader proxy — a private/credentialed URL is refused,
+            // never proxied.
+            const jina = await jinaReaderUrl(rawTargetUrl);
+            if ('refusal' in jina) return { ok: false };
+            const jinaRes = await fetchAllowlisted(jina.url, {
               headers: {
                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
                 'Accept': 'text/plain,text/markdown,*/*',
               },
               signal: AbortSignal.timeout(9000),
             });
+            if (!jinaRes.ok) void jinaRes.body?.cancel().catch(() => undefined);
             if (jinaRes.ok) {
               // Memory-fix R4: 2 MB streaming cap (same order as the
               // webFetch tool) — the body used to be read whole with
@@ -11919,11 +11933,7 @@ When modifying or adding features to the current session app, FIRST inspect the 
         type: "action",
         action: `✓ Scraped reference structure from ${rawTargetUrl}! Synthesizing matching design...`
       });
-      lastMessage += `\n\n[REFERENCE WEBSITE CONTENT - SCRAPED FROM ${rawTargetUrl}]:
----
-${scrapeOutcome.markdown}
----${scrapeOutcome.truncated ? '\n[Note: reference page truncated at the 2 MB fetch cap — only its first part is shown.]' : ''}
-BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
+      lastMessage += `\n\n[REFERENCE WEBSITE CONTENT - SCRAPED FROM ${stripUrlCredentials(rawTargetUrl)}]:\n${wrapUntrustedWebContent(scrapeOutcome.markdown, stripUrlCredentials(rawTargetUrl))}${scrapeOutcome.truncated ? '\n[Note: reference page truncated at the 2 MB fetch cap — only its first part is shown.]' : ''}\nBUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
 1. The user wants a website LIKE ${rawTargetUrl} — similar layout, sections and style, with FRESH, original content written by you.
 2. Observe its real navbar links, brand title/logo, hero tagline, buttons, content sections, pricing/feature cards, and footer — then build the same KINDS of sections with your own words and design.
 3. NEVER copy its copyrighted text, images, logos or branding. NEVER claim to copy its private source code — only the public rendered page is visible.

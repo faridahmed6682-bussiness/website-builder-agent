@@ -128,7 +128,9 @@ try {
   await check('non-empty session dir without Force is refused and stays intact', async () => {
     const r = await deleteDir('projects/session_keep');
     assert.ok(r.error, `expected an error, got ${JSON.stringify(r)}`);
-    assert.ok(r.error.includes('Force'), `error must tell the caller to pass Force, got: ${r.error}`);
+    // Pass1 A05-M4: session_keep holds a .env, so the secret-child
+    // refusal fires before the Force hint — either refusal is right.
+    assert.ok(r.error.includes('Force') || r.error.includes('secret'), `error must refuse, got: ${r.error}`);
     assert.ok(await exists(path.join(TMP_DIR, 'projects', 'session_keep', 'index.html')), 'non-empty dir must stay intact');
   });
 
@@ -151,7 +153,14 @@ try {
     assert.ok(await exists(path.join(TMP_DIR, 'projects', 'session_deep')), 'parent session dir must survive');
   });
 
-  await check('non-empty session dir with Force:true succeeds', async () => {
+  await check('session dir with secret child refuses even with Force (Pass1 A05-M4)', async () => {
+    const r = await deleteDir('projects/session_keep', true);
+    assert.ok(r.error && r.error.includes('secret'), `Force must not wipe .env, got ${JSON.stringify(r)}`);
+    assert.ok(await exists(path.join(TMP_DIR, 'projects', 'session_keep', '.env')), '.env must survive Force');
+  });
+
+  await check('non-empty session dir with Force:true succeeds once secret removed', async () => {
+    await fs.rm(path.join(TMP_DIR, 'projects', 'session_keep', '.env'));
     const r = await deleteDir('projects/session_keep', true);
     assert.ok(!r.error, `expected success, got ${JSON.stringify(r)}`);
     assert.strictEqual(await exists(path.join(TMP_DIR, 'projects', 'session_keep')), false);

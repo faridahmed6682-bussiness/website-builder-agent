@@ -9,7 +9,11 @@ import { Type, type FunctionDeclaration } from '@google/genai';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 const execFilePromise = promisify(execFile);
-import { fetchAllowlisted } from './ssrfFetch.ts';
+import { fetchAllowlisted, stripUrlCredentials } from './ssrfFetch.ts';
+import { gitHardenedEnv } from './childEnv.ts';
+import { wrapUntrustedWebContent } from './untrustedContent.ts';
+import { spendWebToolBudget, type WebToolBudget } from './webToolBudget.ts';
+import { saveGeneratedImage, readCappedImageBody, IMAGE_EXT_BY_CONTENT_TYPE } from './generatedImages.ts';
 import fs from 'fs/promises';
 import { readFileSync, constants as fsConstants, type Dirent } from 'fs';
 import path from 'path';
@@ -26,7 +30,7 @@ import { searchWeb, formatSearchResults } from './webSearch.ts';
 import { chatOnce, codingChain } from './llmClient.ts';
 import { browserVisionChain, isVisionRefusal, isLoginPage, gemmaVisionChain } from './vision.ts';
 import { loadStore, saveStoreSoon, enforceVectorStoreCap, enforceNexusStoreCaps, enforceDeshCacheCaps, newId, startNexusScheduler, onReminder, onWatchHit, type VectorEntry, type WatchEntry } from './nexusStore.ts';
-import { isSecretBasename } from './secretDenyList.ts';
+import { isSecretBasename, isSecretPath, isSecretDirName, isArchiveExcludedBasename } from './secretDenyList.ts';
 import * as googleApis from './googleApis.ts';
 import { startDeploy } from './deployService.ts';
 import { ownerKeyForPairing, getSessionOwner, ensureSessionAccess, isOwnerKey, claimSession, ownerMatches, releaseSessionClaim, projectDirStem } from './sessionOwnership.ts';
@@ -218,11 +222,17 @@ async function fetchText(url: string, timeoutMs = 20000): Promise<string> {
     // R3 S01 M-3: read_page / watch URLs are model- or user-supplied
     // and previously had NO allowlist at all — validate the URL and
     // every redirect target before fetching.
-    const res = await fetchAllowlisted(url, {
+    // Pass1 A17-L4/H1: standard ports only, embedded credentials
+    // never sent.
+    const res = await fetchAllowlisted(stripUrlCredentials(url), {
       headers: { 'User-Agent': 'Mozilla/5.0 (Linux; Android 14) NexusAI/1.1' },
       signal: controller.signal,
+      allowedPorts: [80, 443],
     });
-    if (!res.ok) throw new Error(`HTTP ${String(res.status)} fetching ${url}`);
+    if (!res.ok) {
+      void res.body?.cancel().catch(() => undefined);
+      throw new Error(`HTTP ${String(res.status)} fetching ${url}`);
+    }
     const contentLength = Number(res.headers.get('content-length') || '0');
     if (Number.isFinite(contentLength) && contentLength > FETCH_TEXT_MAX_BYTES) {
       throw new Error(`Page too large (${String(contentLength)} bytes > 2 MB cap) fetching ${url}`);
@@ -242,7 +252,10 @@ async function fetchText(url: string, timeoutMs = 20000): Promise<string> {
       const { done, value } = await reader.read();
       if (done) break;
       bytes += value.byteLength;
-      if (bytes > FETCH_TEXT_MAX_BYTES) throw new Error(`Page too large (over 2 MB cap) fetching ${url}`);
+      if (bytes > FETCH_TEXT_MAX_BYTES) {
+        await reader.cancel().catch(() => undefined);
+        throw new Error(`Page too large (over 2 MB cap) fetching ${url}`);
+      }
       text += decoder.decode(value, { stream: true });
     }
     text += decoder.decode();
@@ -311,10 +324,41 @@ export function parseOwnerRepo(input: string): { owner: string; repo: string } {
   return { owner: m[1], repo: m[2] };
 }
 
+/** Pass1 A10-L3: a credential PROBLEM (revoked token, missing repo
+ * scope, undecryptable store) must surface as itself — the old
+ * catch-all downgraded silently to anonymous reads, so private
+ * reads failed as a generic 404 and masked the broken connection.
+ * Simply-not-connected still reads anonymously (public repos). */
+function isCredentialProblem(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /rejected by GitHub|revoked|repo.? scope|decrypt|could not be decrypted|invalid.*token|token.*invalid/i.test(msg);
+}
+
 async function githubClient(pairingId?: string | null): Promise<Octokit> {
-  const token = await resolveGitHubToken(undefined, pairingId ?? null).catch(() => '');
+  let token = '';
+  try {
+    token = await resolveGitHubToken(undefined, pairingId ?? null);
+  } catch (err: unknown) {
+    if (isCredentialProblem(err)) {
+      throw new Error(`GitHub credential problem: ${err instanceof Error ? err.message : String(err)} Reconnect GitHub in Keys.`);
+    }
+    token = ''; // not connected — anonymous public reads still work
+  }
   const Octokit = await loadOctokit();
   return new Octokit(token ? { auth: token, request: { timeout: 30_000 } } : { request: { timeout: 30_000 } });
+}
+
+/** Pass1 A10-M1 (minimum + opt-in tightening): when the operator
+ * configured GITHUB_MCP_ALLOWED_REPOS, direct github write tools
+ * honour the same allowlist as the MCP gate. Unset = no change
+ * (the workflows/secret path blocks in sanitizeRepoPath always
+ * apply). Returns a refusal or null. */
+function directGithubWriteRefusal(owner: string, repo: string): string | null {
+  const raw = (process.env.GITHUB_MCP_ALLOWED_REPOS || '').trim();
+  if (!raw || !owner || !repo) return null;
+  const allowed = new Set(raw.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean));
+  if (allowed.has(`${owner}/${repo}`.toLowerCase())) return null;
+  return `Refusing direct GitHub write to ${owner}/${repo}: it is not in GITHUB_MCP_ALLOWED_REPOS. Add it to the allowlist or use a repo-work draft PR.`;
 }
 
 // ---------------------------------------------------------------------------
@@ -354,7 +398,7 @@ function chunkText(text: string, maxLen = 800): string[] {
 }
 
 const SKIP_RAG_EXT = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'mp3', 'mp4', 'apk', 'zip']);
-const SKIP_RAG_DIRS = new Set(['node_modules', 'dist', '.git', 'data']);
+const SKIP_RAG_DIRS = new Set(['node_modules', 'dist', '.git', 'data', '.aws', '.docker', '.kube', '.ssh', '.gnupg', '.azure']);
 
 /** R2 S01 H-1: nexus file tools (file_grep, local_rag) walk the workspace
  * — a file under projects/<session>/ is readable only by that session's
@@ -422,7 +466,9 @@ async function collectRagPassages(execCtx?: LiveExecCtx): Promise<Passage[]> {
         // R2-P2-S19-M4: secret-file guard (file_grep had it, RAG did
         // not) — an own-project .env/key file was chunked into
         // passages and returned by local_rag / vector_store search.
-        if (isSecretBasename(e.name)) continue;
+        // Pass1 A05-H1: segment-aware (secret dirs skipped above,
+        // data-store copies denied by basename anywhere).
+        if (isSecretPath(r)) continue;
         const ext = e.name.split('.').pop()?.toLowerCase() || '';
         if (SKIP_RAG_EXT.has(ext)) continue;
         try {
@@ -836,7 +882,7 @@ const B = (description: string) => ({ type: Type.BOOLEAN, description });
 export const nexusTools: FunctionDeclaration[] = [
   {
     name: 'github_push',
-    description: 'Push files to a GitHub repo as ONE commit via the Git Data API (no local git). Auth comes from the one-click connected GitHub account or the GITHUB_TOKEN env var — never pass a token. Blocked paths (secrets, keys, .env, .git) are refused. Creates the repo if it does not exist.',
+    description: 'Push files to a GitHub repo as ONE commit via the Git Data API (no local git). Auth comes from the one-click connected GitHub account or the GITHUB_TOKEN env var — never pass a token. Blocked paths (secrets, keys, .env, .git, .github/workflows, secret directories) are refused or skipped and named; file contents that look like key material are also refused. Creates the repo if it does not exist. Prefer github_create_pr / repo-work for reviewable changes.',
     parameters: { type: Type.OBJECT, properties: {
       owner: S('GitHub owner (user/org). Omit to use the connected account.'),
       repo: S('Repository name (no slashes or spaces).'),
@@ -900,7 +946,7 @@ export const nexusTools: FunctionDeclaration[] = [
   },
   {
     name: 'github_create_pr',
-    description: 'Create a GitHub pull request. Draft by default (draft: true) — a draft never triggers CI or reviewer notifications until the owner marks it ready; pass draft: false to open it ready for review.',
+    description: 'Create a GitHub pull request. Draft by default (draft: true) — a draft does not request reviews, but CI workflows may still run on it depending on the repo settings; pass draft: false to open it ready for review.',
     parameters: { type: Type.OBJECT, properties: {
       owner: S('Repo owner.'), repo: S('Repo name.'), title: S('PR title.'), body: S('PR body.'),
       head: S('Head branch (with the changes).'), base: S('Base branch (default main).'),
@@ -937,6 +983,7 @@ export const nexusTools: FunctionDeclaration[] = [
       tag: S('Tag name, e.g. v1.0.0.'), name: S('Release title (default = tag).'), body: S('Release notes.'),
       assetPath: S('Optional workspace file to attach, e.g. projects/my-shop.zip or a file inside the project folder.'),
       assetName: S('Optional asset filename (default = the file name).'),
+      draft: B('Create as a draft release (default false — published immediately).'),
     }, required: ['owner', 'repo', 'tag'] },
   },
   {
@@ -949,7 +996,7 @@ export const nexusTools: FunctionDeclaration[] = [
   },
   {
     name: 'github_import',
-    description: 'Import a public GitHub repo into the workspace: shallow-clones it with git (depth 1), up to 200 files / 200 KB each / 10 MB total (the download is aborted if it passes 10 MB, and imports over the limits are refused and nothing is kept), into projects/import_<repo>_<time>/. Then inspect and work on it with the file tools. Works without a token for public repos; a connected token raises rate limits.',
+    description: 'Import a GitHub repo into the workspace: shallow-clones it with git (depth 1), up to 200 files / 200 KB each / 10 MB total (the download is aborted if it passes 10 MB, and imports over the limits are refused and nothing is kept), into projects/import_<repo>_<time>/. Then inspect and work on it with the file tools. Public repos clone without a token; private repos need the connected GitHub account (or, on the owner browser, the GitHub App installation) to have access. Symlinks, nested .git, secret files/directories and .npmrc are stripped at import.',
     parameters: { type: Type.OBJECT, properties: {
       repoUrl: S('GitHub repo URL or owner/repo, e.g. https://github.com/facebook/react or tashfeenahmed/freellmapi.'),
     }, required: ['repoUrl'] },
@@ -1314,11 +1361,35 @@ async function execGithubPush(args: ToolArgs, pairingId?: string | null): Promis
       isBinary: Boolean(rec.isBinary),
     };
   });
+  // Pass1 A10-M3: caps + validation BEFORE any side effect (the old
+  // path created the repo first, then sanitised; file count/size
+  // were unbounded on the direct path). pushFilesToGitHub enforces
+  // the same caps again for its other callers.
+  if (files.length > 500) return { error: `github_push refused: ${String(files.length)} files (cap 500 per push).` };
+  let pushTotalBytes = 0;
+  for (const f of files) {
+    const bytes = Buffer.byteLength(f.content, 'utf-8');
+    if (bytes > 1024 * 1024) return { error: `github_push refused: ${f.repoPath} is over the 1 MB per-file cap.` };
+    pushTotalBytes += bytes;
+    if (!sanitizeRepoPath(f.repoPath)) {
+      return { error: `github_push refused: path "${f.repoPath}" is blocked (secret/protected/workflow path or invalid). Nothing was pushed.` };
+    }
+  }
+  if (pushTotalBytes > 32 * 1024 * 1024) return { error: 'github_push refused: total content over the 32 MB cap.' };
+  const pushBranch = toolStringOr(args, 'branch', 'main');
+  if (!isValidGitBranchName(pushBranch)) return { error: `github_push refused: "${pushBranch}" is not a valid branch name.` };
+  const pushOwner = toolString(args.owner).trim();
+  const pushRepo = toolString(args.repo).trim();
+  if (pushOwner) {
+    try { parseOwnerRepo(`${pushOwner}/${pushRepo}`); } catch (err: unknown) { return { error: errMsg(err) }; }
+    const allowRefusal = directGithubWriteRefusal(pushOwner, pushRepo);
+    if (allowRefusal) return { error: allowRefusal };
+  }
   try {
     const result = await pushFilesToGitHub({
-      owner: toolString(args.owner).trim() || undefined,
-      repo: toolString(args.repo).trim(),
-      branch: toolStringOr(args, 'branch', 'main'),
+      owner: pushOwner || undefined,
+      repo: pushRepo,
+      branch: pushBranch,
       message: toolString(args.message).trim(),
       files,
       isPrivate: Boolean(args.isPrivate),
@@ -1348,7 +1419,16 @@ function missingGithubField(args: ToolArgs, fields: string[]): string | null {
 }
 
 async function githubWriteToken(pairingId?: string | null): Promise<string> {
-  return resolveGitHubToken(undefined, pairingId ?? null).catch(() => '');
+  try {
+    return await resolveGitHubToken(undefined, pairingId ?? null);
+  } catch (err: unknown) {
+    // Pass1 A10-L3: credential problems surface; plain
+    // not-connected keeps the friendly GITHUB_NOT_CONNECTED path.
+    if (isCredentialProblem(err)) {
+      throw new Error(`GitHub credential problem: ${err instanceof Error ? err.message : String(err)} Reconnect GitHub in Keys.`);
+    }
+    return '';
+  }
 }
 
 const GITHUB_NOT_CONNECTED = 'GitHub is not connected. Connect GitHub once in the UI or set GITHUB_TOKEN.';
@@ -1408,14 +1488,19 @@ async function execGithubCreateRepo(args: ToolArgs, pairingId?: string | null): 
 
 async function execGithubRepos(args: ToolArgs, pairingId?: string | null): Promise<ToolResult> {
   try {
-    const octokit = await githubClient(pairingId);
     if (args.username) {
-      const { data } = await octokit.rest.repos.listForUser({ username: toolString(args.username), per_page: 30, sort: 'updated' });
+      // Pass1 A10-L7: another user's PUBLIC repos are listed
+      // anonymously — the authenticated client spent the caller's
+      // rate limit (and identity) for a public read.
+      const Octokit = await loadOctokit();
+      const anon = new Octokit({ request: { timeout: 30_000 } });
+      const { data } = await anon.rest.repos.listForUser({ username: toolString(args.username), per_page: 30, sort: 'updated' });
       if (!data.length) return { success: true, message: `No public repos for ${toolString(args.username)}.` };
       return { success: true, message: data.map((r) => `• ${r.full_name} — ${r.description || ''}`).join('\n') };
     }
     const token = await resolveGitHubToken(undefined, pairingId ?? null).catch(() => '');
     if (!token) return { error: GITHUB_NOT_CONNECTED };
+    const octokit = await githubClient(pairingId);
     const { data } = await octokit.rest.repos.listForAuthenticatedUser({ per_page: 30, sort: 'updated' });
     if (!data.length) return { success: true, message: 'No repos yet.' };
     return { success: true, message: data.map((r) => `• ${r.full_name} — ${r.description || ''}`).join('\n') };
@@ -1442,7 +1527,9 @@ async function execGithubFile(args: ToolArgs, pairingId?: string | null): Promis
     if (buf.includes(0)) return { error: 'That file is binary — github_file only reads text files.' };
     return { success: true, message: cap(buf.toString('utf-8')) };
   } catch (err: unknown) {
-    return { error: errStatus(err) === 404 ? 'File not found.' : errMsg(err) };
+    // Pass1 A10-L3: a 404 may mean "private repo, no usable token"
+    // — say so instead of a bare not-found.
+    return { error: errStatus(err) === 404 ? 'File not found (if this is a private repo, connect GitHub in Keys — anonymous reads only see public repos).' : errMsg(err) };
   }
 }
 
@@ -1464,6 +1551,8 @@ async function execGithubCreateIssue(args: ToolArgs, pairingId?: string | null):
   try {
     const missing = missingGithubField(args, ['owner', 'repo', 'title']);
     if (missing) return { error: `${missing} is required.` };
+    const allowRefusal = directGithubWriteRefusal(toolString(args.owner), toolString(args.repo));
+    if (allowRefusal) return { error: allowRefusal };
     const token = await githubWriteToken(pairingId);
     if (!token) return { error: GITHUB_NOT_CONNECTED };
     const Octokit = await loadOctokit();
@@ -1484,6 +1573,11 @@ async function execGithubCreatePr(args: ToolArgs, pairingId?: string | null): Pr
   try {
     const missing = missingGithubField(args, ['owner', 'repo', 'title', 'head']);
     if (missing) return { error: `${missing} is required.` };
+    const allowRefusal = directGithubWriteRefusal(toolString(args.owner), toolString(args.repo));
+    if (allowRefusal) return { error: allowRefusal };
+    if (!isValidGitBranchName(toolString(args.head)) || !isValidGitBranchName(toolStringOr(args, 'base', 'main'))) {
+      return { error: 'head/base must be valid branch names.' };
+    }
     const token = await githubWriteToken(pairingId);
     if (!token) return { error: GITHUB_NOT_CONNECTED };
     const Octokit = await loadOctokit();
@@ -1562,6 +1656,9 @@ async function execGithubActions(args: ToolArgs, pairingId?: string | null): Pro
       const workflow = toolString(args.workflow, '').trim();
       if (!workflow) return { error: 'workflow is required to trigger a run (e.g. "ci.yml").' };
       const ref = toolStringOr(args, 'ref', 'main');
+      const allowRefusal = directGithubWriteRefusal(owner, repo);
+      if (allowRefusal) return { error: allowRefusal };
+      if (!isValidGitBranchName(ref)) return { error: 'ref must be a valid branch name.' };
       const token = await githubWriteToken(pairingId);
       if (!token) return { error: GITHUB_NOT_CONNECTED };
       const Octokit = await loadOctokit();
@@ -1656,7 +1753,9 @@ async function execGithubRelease(args: ToolArgs, pairingId?: string | null): Pro
       // published to a public release. Reject secret/data/.git paths
       // outright and require the asset to be readable by the caller's
       // owner key (own project, or repo files for the owner only).
-      if (rel === 'data' || rel.startsWith('data/') || rel === '.git' || rel.startsWith('.git/') || isSecretBasename(rel)) {
+      // Pass1 A05-H1: segment-aware — .docker/config.json and
+      // friends have innocent basenames.
+      if (rel === 'data' || rel.startsWith('data/') || rel === '.git' || rel.startsWith('.git/') || isSecretPath(rel) || isArchiveExcludedBasename(rel)) {
         return { error: 'assetPath refused: secret and data files can never be published as release assets.' };
       }
       const callerOwner = ownerKeyForPairing(pairingId ?? null);
@@ -1717,6 +1816,8 @@ async function execGithubRelease(args: ToolArgs, pairingId?: string | null): Pro
     // network-free — then the connected-state check (L2: friendly
     // message, not the raw resolver throw).
     try {
+    const allowRefusal = directGithubWriteRefusal(owner, repo);
+    if (allowRefusal) return { error: allowRefusal };
     const token = await githubWriteToken(pairingId);
     if (!token) return { error: GITHUB_NOT_CONNECTED };
     const Octokit = await loadOctokit();
@@ -1725,6 +1826,8 @@ async function execGithubRelease(args: ToolArgs, pairingId?: string | null): Pro
       owner, repo, tag_name: tag,
       name: toolStringOr(args, 'name', tag),
       body: args.body ? toolString(args.body) : undefined,
+      // Pass1 A10-L4: draft option (default published, as before).
+      draft: Boolean(args.draft),
     });
     let assetMsg = '';
     if (assetHandle) {
@@ -1771,9 +1874,20 @@ async function execGithubRelease(args: ToolArgs, pairingId?: string | null): Pro
           .deleteRelease({ owner, repo, release_id: rel.id })
           .then(() => true)
           .catch(() => false);
+        // Pass1 A10-L4: deleteRelease leaves the created tag behind
+        // — a retry reused it at the old commit. Delete the tag too
+        // (best-effort; a pre-existing tag pointing elsewhere is
+        // still removed only when the release rollback succeeded).
+        let tagDeleted = false;
+        if (rolledBack) {
+          tagDeleted = await octokit.rest.git
+            .deleteRef({ owner, repo, ref: `tags/${tag}` })
+            .then(() => true)
+            .catch(() => false);
+        }
         return {
           error: rolledBack
-            ? `Asset upload failed (${errMsg(uploadErr)}). The release was deleted so you can retry.`
+            ? `Asset upload failed (${errMsg(uploadErr)}). The release${tagDeleted ? ' and its tag were' : ' was'} deleted so you can retry.${tagDeleted ? '' : ` Note: tag ${tag} may still exist — delete it before retrying if the retry complains.`}`
             : `Asset upload failed (${errMsg(uploadErr)}). The release could NOT be deleted automatically — delete release ${rel.html_url} manually before retrying.`,
         };
       }
@@ -1979,7 +2093,25 @@ export async function pruneImportedRepos(
   return removed;
 }
 
+// Pass1 A10-M4: concurrent-import cap — each clone polls the disk
+// every 100 ms and can hold 10 MB; unbounded parallel imports on
+// the 512 MB host starved everything else.
+let activeGithubImports = 0;
+const GITHUB_IMPORT_MAX_CONCURRENT = 2;
+
 async function execGithubImport(args: ToolArgs, pairingId?: string | null): Promise<ToolResult> {
+  if (activeGithubImports >= GITHUB_IMPORT_MAX_CONCURRENT) {
+    return { error: 'Two GitHub imports are already running — wait for one to finish, then retry.' };
+  }
+  activeGithubImports += 1;
+  try {
+    return await execGithubImportInner(args, pairingId);
+  } finally {
+    activeGithubImports -= 1;
+  }
+}
+
+async function execGithubImportInner(args: ToolArgs, pairingId?: string | null): Promise<ToolResult> {
   const repoUrl = toolString(args.repoUrl, '');
   let owner: string, repo: string;
   try { ({ owner, repo } = parseOwnerRepo(repoUrl)); } catch (err: unknown) { return { error: errMsg(err) }; }
@@ -2039,26 +2171,13 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
   try {
     if (token) {
       tokenSource = 'stored';
-    } else if (mayUseAppToken) {
-      // Private-clone fix (live 2026-12-10 ~21:48): a pairing with no
-      // stored GitHub token used to clone bare, and a private repo then
-      // failed with git's username prompt (`could not read Username` —
-      // no terminal on Render). For the OWNER pairing only
-      // (R2-P2-S09-C1), fall back to a short-lived GitHub App
-      // installation token minted via the browser worker, scoped to the
-      // repos the Nexus Agent App is installed on. A mint failure is
-      // NOT fatal here: public repos still clone bare below, and a
-      // private repo then fails with the clear auth error in the catch
-      // instead of the raw git prompt failure. Non-owner and
-      // cookie-less callers skip the mint entirely and clone bare.
-      try {
-        mintedToken = await mintGitHubAppInstallationToken(owner, validPairingId);
-        token = mintedToken;
-        tokenSource = 'app';
-      } catch (mintErr: unknown) {
-        console.warn(`[github-import] installation-token mint failed for ${owner}/${repo}: ${errMsg(mintErr).slice(0, 200)}`);
-      }
     }
+    // Pass1 A10-L1: no upfront App-token mint. The old flow minted a
+    // full-installation token before EVERY owner import with no
+    // stored token — including public repos that clone bare. Now the
+    // clone starts bare (or with the stored token) and a mint happens
+    // only after an auth failure proves the repo needs credentials
+    // (retry chain below). Owner-only gate unchanged.
     // L5: a random suffix — two same-millisecond imports of the same
     // repo used to derive the identical id/dir, and the loser's
     // cleanup deleted the winner's clone.
@@ -2112,16 +2231,19 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
     // a network error with fewer credentials cannot help.
     const cloneUrl = `https://github.com/${owner}/${repo}.git`;
     const cloneArgs = ['clone', '--depth', '1', cloneUrl, destDir];
+    // Pass1 A05-M1/A10-M4: scrubbed + git-hardened env — the clone
+    // child used to inherit the full server process.env. The token
+    // still rides only in the extraheader config value.
     const envForToken = (tok: string): NodeJS.ProcessEnv => (tok
       ? {
-          ...process.env,
+          ...gitHardenedEnv(),
           GIT_CONFIG_COUNT: '1',
           GIT_CONFIG_KEY_0: 'http.https://github.com/.extraheader',
           GIT_CONFIG_VALUE_0: `Authorization: Basic ${Buffer.from(`x-access-token:${tok}`).toString('base64')}`,
         }
-      : process.env);
+      : gitHardenedEnv());
     let attemptToken = token;
-    let mintedAttempted = tokenSource === 'app';
+    let mintedAttempted = false; // Pass1 A10-L1: mint only after an auth failure
     let retriedBareAfterCredential = false;
     for (;;) {
       // R2-P1-S19-M1: the F4 limits were enforced only AFTER the full
@@ -2208,7 +2330,7 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
         return { error: `GitHub import refused: ${owner}/${repo} is over the 10 MB total limit during download (200 files / 200 KB each / 10 MB total). Nothing was kept.` };
       }
       if (!isAuthCloneFailure(errMsg(cloneError))) throw cloneError;
-      if (attemptToken !== '' && !mintedAttempted && mayUseAppToken) {
+      if (!mintedAttempted && mayUseAppToken) {
         // The stored token was rejected — try a minted App token
         // before giving up on credentials (the App may be installed
         // on this repo even though the stored token is dead).
@@ -2228,7 +2350,8 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
           attemptToken = mintedToken;
           continue;
         }
-        // Mint failed — fall through to the bare attempt below.
+        // Mint failed — fall through to the bare attempt below
+        // (or throw, if this attempt already was bare).
       }
       if (attemptToken !== '') {
         // The credential was rejected and no better one exists (or
@@ -2269,6 +2392,8 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
     // from the repo and the coder/user must know. M1: files over the
     // ~48 KB publish budget are named at import, before any coding.
     const removedNodeModules: string[] = [];
+    // Pass1 A05-L6/A10-M4: stripped-at-import entries, reported.
+    const strippedAtImport: string[] = [];
     const publishOversizeFiles: string[] = [];
     const dirSizeApprox = async (dir: string): Promise<number> => {
       let total = 0;
@@ -2305,7 +2430,31 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
           else await fs.rm(abs, { recursive: true, force: true }).catch(() => {});
           continue;
         }
-        if (e.name === '.git') continue;
+        // Pass1 A05-L6/A10-M4: nested .git dirs, symlinks, secret
+        // directories/files and .npmrc are REMOVED at import — the
+        // old walk left them on disk (a planted .aws/credentials or
+        // a symlink out of the tree survived into the project).
+        if (e.name === '.git') {
+          strippedAtImport.push(childRel);
+          if (e.isSymbolicLink()) await fs.unlink(abs).catch(() => {});
+          else await fs.rm(abs, { recursive: true, force: true }).catch(() => {});
+          continue;
+        }
+        if (e.isSymbolicLink()) {
+          strippedAtImport.push(`${childRel} (symlink)`);
+          await fs.unlink(abs).catch(() => {});
+          continue;
+        }
+        if (e.isDirectory() && isSecretDirName(e.name)) {
+          strippedAtImport.push(childRel);
+          await fs.rm(abs, { recursive: true, force: true }).catch(() => {});
+          continue;
+        }
+        if (!e.isDirectory() && (isSecretPath(childRel) || isArchiveExcludedBasename(e.name) || e.name === '.npmrc')) {
+          strippedAtImport.push(childRel);
+          await fs.unlink(abs).catch(() => {});
+          continue;
+        }
         if (e.isDirectory()) await walk(abs, childRel);
         else {
           let size = 0;
@@ -2362,7 +2511,7 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
 
     return {
       success: true,
-      message: `Successfully cloned and imported full repository ${owner}/${repo} (${String(importedCount)} files, ${String(Math.round(importedBytes / 1024))} KB total — within the 200-file / 200 KB-per-file / 10 MB limits) into ${path.relative(process.cwd(), destDir)}/.${defaultBranch ? ` Default branch: "${defaultBranch}".` : ''} Ready for work.${removedNodeModules.length > 0 ? ` Note: committed node_modules was removed at import (${removedNodeModules.join(', ')}) — the imported tree differs from the repo there; dependencies must be reinstalled before building.` : ''}${publishOversizeFiles.length > 0 ? ` Note: ${publishOversizeFiles.join(', ')} exceed(s) the ~48 KB repo-work publish limit — editing that file through repo-work cannot be published in one push; split it or publish manually.` : ''}${retriedBareAfterCredential || (storedCredentialRejected && attemptToken === '') ? ' Note: the GitHub credential for this browser was rejected by GitHub, so this public repository was imported without credentials. If private repositories fail, reconnect GitHub in Keys or check the Nexus Agent GitHub App installation.' : ''}`,
+      message: `Successfully cloned and imported full repository ${owner}/${repo} (${String(importedCount)} files, ${String(Math.round(importedBytes / 1024))} KB total — within the 200-file / 200 KB-per-file / 10 MB limits) into ${path.relative(process.cwd(), destDir)}/.${defaultBranch ? ` Default branch: "${defaultBranch}".` : ''} Ready for work.${removedNodeModules.length > 0 ? ` Note: committed node_modules was removed at import (${removedNodeModules.join(', ')}) — the imported tree differs from the repo there; dependencies must be reinstalled before building.` : ''}${strippedAtImport.length > 0 ? ` Note: stripped at import for safety (${strippedAtImport.slice(0, 10).join(', ')}${strippedAtImport.length > 10 ? `, +${String(strippedAtImport.length - 10)} more` : ''}) — symlinks, nested .git, secret files/directories and .npmrc are never kept.` : ''}${publishOversizeFiles.length > 0 ? ` Note: ${publishOversizeFiles.join(', ')} exceed(s) the ~48 KB repo-work publish limit — editing that file through repo-work cannot be published in one push; split it or publish manually.` : ''}${retriedBareAfterCredential || (storedCredentialRejected && attemptToken === '') ? ' Note: the GitHub credential for this browser was rejected by GitHub, so this public repository was imported without credentials. If private repositories fail, reconnect GitHub in Keys or check the Nexus Agent GitHub App installation.' : ''}`,
     };
   } catch (err: unknown) {
     // R2-P1-S19-L1: the old catch returned the scrubbed error but never
@@ -2423,9 +2572,15 @@ async function execGithubImport(args: ToolArgs, pairingId?: string | null): Prom
 async function execBuildPage(args: ToolArgs, execCtx?: LiveExecCtx): Promise<ToolResult> {
   const description = toolString(args.description, '').trim();
   if (!description) return { error: 'build_page needs a description.' };
+  // Pass1 A05-M6: a session is required — the session-less path
+  // wrote into the shared projects/ root where every pairing's
+  // pages landed side by side.
+  if (!execCtx?.sessionId) {
+    return { error: 'build_page needs a chat session project — open a chat and ask there so the page lands in your own project.' };
+  }
   // L8: never write into another pairing's session project dir
   // (checked before the model call, not after it).
-  if (execCtx?.sessionId && !ensureSessionAccess(execCtx.sessionId, execCtx?.pairingId ?? null)) {
+  if (!ensureSessionAccess(execCtx.sessionId, execCtx?.pairingId ?? null)) {
     return { error: 'Access denied — this project belongs to another browser.' };
   }
   try {
@@ -2446,8 +2601,8 @@ async function execBuildPage(args: ToolArgs, execCtx?: LiveExecCtx): Promise<Too
     // other sessions' files. No session: keep the old global behaviour.
     // R2-P3-S19-L5: hash-suffixed stem — sanitising alone conflated
     // colliding session ids into one shared project dir.
-    const sessionDir = execCtx?.sessionId ? projectDirStem(execCtx.sessionId) : null;
-    const rel = sessionDir ? `projects/${sessionDir}/${fileName}` : `projects/${fileName}`;
+    const sessionDir = projectDirStem(execCtx.sessionId);
+    const rel = `projects/${sessionDir}/${fileName}`;
     const abs = path.resolve(process.cwd(), rel);
     await fs.mkdir(path.dirname(abs), { recursive: true });
     await fs.writeFile(abs, html, 'utf-8');
@@ -2472,7 +2627,14 @@ async function execBoltActions(args: ToolArgs, execCtx?: LiveExecCtx): Promise<T
     return { error: 'bolt_actions can only apply to this chat\'s own project.' };
   }
   const sessionId = requestedSession || turnSession;
-  if (sessionId && !ensureSessionAccess(sessionId, execCtx?.pairingId ?? null)) {
+  // Pass1 A05-M6: no session at all used to run the runner against
+  // projects/ itself — sanitizeProjectPath then allowed
+  // <foreign-session>/index.html and package.json writes at the
+  // shared root. A session is required.
+  if (!sessionId) {
+    return { error: 'bolt_actions needs a chat session project — open a chat and apply the artifact there so files land in your own project.' };
+  }
+  if (!ensureSessionAccess(sessionId, execCtx?.pairingId ?? null)) {
     return { error: 'Access denied — this project belongs to another browser.' };
   }
   const parsed = parseBoltActions(artifact);
@@ -2584,9 +2746,13 @@ async function execBuildSite(args: ToolArgs, execCtx?: LiveExecCtx): Promise<Too
   // so a foreign session is refused immediately. Without a session
   // the model-named project dir is claimed/checked the same way, so
   // one pairing cannot overwrite another's shared-name project.
-  const projectNameForAccess = (toolString(args.projectName, 'nexus-site') || 'nexus-site').replace(/[^A-Za-z0-9-_]/g, '-');
-  const accessTarget = execCtx?.sessionId || projectNameForAccess;
-  if (!ensureSessionAccess(accessTarget, execCtx?.pairingId ?? null)) {
+  // Pass1 A05-M6: a turn session is required — the session-less
+  // path claimed a model-named shared dir (projectName), so two
+  // pairings building "nexus-site" fought over one directory.
+  if (!execCtx?.sessionId) {
+    return { error: 'build_site needs a chat session project — open a chat and build there so the site lands in your own project.' };
+  }
+  if (!ensureSessionAccess(execCtx.sessionId, execCtx?.pairingId ?? null)) {
     return { error: 'Access denied — this project belongs to another browser.' };
   }
   if (!isWorkerConfigured()) {
@@ -2650,6 +2816,26 @@ async function execBuildSite(args: ToolArgs, execCtx?: LiveExecCtx): Promise<Too
     }
     await fs.mkdir(destDir, { recursive: true });
     zip.extractAllTo(destDir, true);
+    // Pass1 A05-H4/L6: strip secret files/dirs, .npmrc and symlinks
+    // the builder ZIP may have planted (same discipline as
+    // github_import) before anything installs or runs from it.
+    {
+      const stripWalk = async (dir: string, rel: string): Promise<void> => {
+        const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+        for (const e of entries) {
+          const abs = path.join(dir, e.name);
+          const childRel = rel ? `${rel}/${e.name}` : e.name;
+          if (e.isSymbolicLink() || e.name === '.npmrc'
+            || (e.isDirectory() && isSecretDirName(e.name))
+            || (!e.isDirectory() && (isSecretPath(childRel) || isArchiveExcludedBasename(e.name)))) {
+            await fs.rm(abs, { recursive: true, force: true }).catch(() => {});
+            continue;
+          }
+          if (e.isDirectory() && e.name !== 'node_modules') await stripWalk(abs, childRel);
+        }
+      };
+      await stripWalk(destDir, '');
+    }
     const entries = zip.getEntries().map((e) => e.entryName).slice(0, 20);
     const previewDir = execCtx?.sessionId ? projectDirStem(execCtx.sessionId) : projectName;
     return { success: true, message: `Site built: ${path.relative(process.cwd(), destDir)}/ (${String(filesMatch?.[1] || entries.length)} file(s)). Files: ${entries.join(', ')}. Preview it at /projects/${previewDir}/index.html.` };
@@ -2675,7 +2861,12 @@ async function execDeploySite(args: ToolArgs, execCtx?: LiveExecCtx): Promise<To
   // (publish) their project under the caller's token. The effective
   // session must be one the caller owns.
   const sessionId = requestedSession || turnSession;
-  if (sessionId && !ensureSessionAccess(sessionId, execCtx?.pairingId ?? null)) {
+  // Pass1 A05-M6: no session = deploy of whatever the shared
+  // projects/ root held. A session is required.
+  if (!sessionId) {
+    return { error: 'deploy_site needs a chat session project — open the chat whose project you want to deploy.' };
+  }
+  if (!ensureSessionAccess(sessionId, execCtx?.pairingId ?? null)) {
     return { error: 'Access denied — this project belongs to another browser.' };
   }
   const job = await startDeploy({
@@ -2697,27 +2888,38 @@ async function execDeploySite(args: ToolArgs, execCtx?: LiveExecCtx): Promise<To
 async function execWebSearch(args: ToolArgs, execCtx?: LiveExecCtx): Promise<ToolResult> {
   const q = toolString(args.query, '').trim();
   if (!q) return { error: 'web_search needs a query.' };
+  // Pass1 A17-M7: per-turn search budget.
+  const budgetRefusal = spendWebToolBudget(execCtx, 'search');
+  if (budgetRefusal) return { error: budgetRefusal };
   try {
     // One shared implementation (server/agent/webSearch.ts): worker
     // multi-provider chain first, then SearXNG, DuckDuckGo, Wikipedia.
     // Free-tier turns skip the worker leg (security audit 2: never
     // wake the worker / burn its search keys for a free turn).
     const { isFreeTierExecCtx } = await import('./freeAi.ts');
-    const outcome = await searchWeb(q, { noWorker: isFreeTierExecCtx(execCtx) });
+    // Pass1 A17-H2 (model-tool side): only owner turns may wake the
+    // worker / burn its search keys; free-tier and non-owner turns
+    // use the keyless legs.
+    const ownerTurn = isOwnerKey(ownerKeyForPairing(execCtx?.pairingId ?? null));
+    const outcome = await searchWeb(q, { noWorker: isFreeTierExecCtx(execCtx) || !ownerTurn });
     return { success: true, message: formatSearchResults(outcome, q) };
   } catch (err: unknown) {
     return { error: `Web search failed: ${errMsg(err)}` };
   }
 }
 
-async function execReadPage(args: ToolArgs): Promise<ToolResult> {
+async function execReadPage(args: ToolArgs, execCtx?: LiveExecCtx): Promise<ToolResult> {
   const url = toolString(args.url, '').trim();
   if (!url) return { error: 'read_page needs a url.' };
+  // Pass1 A17-M7: per-turn fetch budget.
+  const budgetRefusal = spendWebToolBudget(execCtx, 'fetch');
+  if (budgetRefusal) return { error: budgetRefusal };
   try {
     const html = await fetchText(url);
     const text = stripHtmlToText(html);
     if (!text) return { success: true, message: '(Page returned no readable text — it may be JS-rendered; use browse_task instead.)' };
-    return { success: true, message: cap(text) };
+    // Pass1 A17-M5: page text is untrusted data, framed as such.
+    return { success: true, message: wrapUntrustedWebContent(cap(text), stripUrlCredentials(url)) };
   } catch (err: unknown) {
     return { error: errMsg(err) };
   }
@@ -2738,59 +2940,19 @@ async function execGenerateImage(args: ToolArgs, execCtx?: LiveExecCtx): Promise
     if (!res.ok) throw new Error(`Pollinations HTTP ${String(res.status)}`);
     // L8: content-type must be an image, and the body is stream-capped
     // (arrayBuffer buffered unbounded bytes and wrote any of them as a
-    // public .png).
+    // public .png). Pass1 A05-M8: storage discipline is shared with
+    // generate_image via generatedImages.ts.
     const contentType = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
-    const extByType: Record<string, string> = {
-      'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif',
-    };
-    const ext = extByType[contentType];
-    if (!ext) return { error: `Pollinations returned a non-image response (${contentType || 'no content-type'}). Try a different prompt.` };
-    const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
-    let buf: Buffer;
-    if (!res.body) {
-      buf = Buffer.from(await res.arrayBuffer());
-      if (buf.length > MAX_IMAGE_BYTES) return { error: 'Pollinations returned an image over the 10 MB cap.' };
-    } else {
-      const reader = res.body.getReader();
-      const chunks: Buffer[] = [];
-      let bytes = 0;
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        bytes += value.byteLength;
-        if (bytes > MAX_IMAGE_BYTES) return { error: 'Pollinations returned an image over the 10 MB cap.' };
-        chunks.push(Buffer.from(value));
-      }
-      buf = Buffer.concat(chunks);
+    const ext = IMAGE_EXT_BY_CONTENT_TYPE[contentType];
+    if (!ext) {
+      void res.body?.cancel().catch(() => undefined);
+      return { error: `Pollinations returned a non-image response (${contentType || 'no content-type'}). Try a different prompt.` };
     }
-    if (buf.length < 1024) return { error: 'Pollinations returned an empty image. Try a different prompt.' };
-    const dir = path.resolve(process.cwd(), 'public/generated');
-    await fs.mkdir(dir, { recursive: true });
-    // Security audit 5: TTL prune (7d) + disk quota (500 files /
-    // 200 MB) so free image generation cannot fill the disk;
-    // filename is session-scoped by a hash of the session id.
-    const TTL_MS = 7 * 24 * 3600_000;
-    let totalBytes = 0;
-    let fileCount = 0;
-    for (const name of await fs.readdir(dir).catch(() => [] as string[])) {
-      const st = await fs.stat(path.join(dir, name)).catch(() => null);
-      if (!st?.isFile()) continue;
-      if (Date.now() - st.mtimeMs > TTL_MS) {
-        await fs.unlink(path.join(dir, name)).catch(() => {});
-        continue;
-      }
-      totalBytes += st.size;
-      fileCount += 1;
-    }
-    if (fileCount >= 500 || totalBytes + buf.length > 200 * 1024 * 1024) {
-      return { error: 'Generated-image storage is full right now — try again later.' };
-    }
-    const sessionTag = execCtx?.sessionId
-      ? crypto.createHash('sha256').update(execCtx.sessionId).digest('hex').slice(0, 8)
-      : 'shared';
-    const fileName = `image-${sessionTag}-${crypto.randomUUID()}.${ext}`;
-    await fs.writeFile(path.join(dir, fileName), buf);
-    return { success: true, message: `Image generated: /generated/${fileName} (Pollinations, free, no key).` };
+    const buf = await readCappedImageBody(res);
+    if (!buf) return { error: 'Pollinations returned an image over the 10 MB cap.' };
+    const saved = await saveGeneratedImage(buf, ext, { sessionId: execCtx?.sessionId });
+    if ('error' in saved) return { error: saved.error };
+    return { success: true, message: `Image generated: ${saved.url} (Pollinations, free, no key).` };
   } catch (err: unknown) {
     return { error: errMsg(err) };
   }
@@ -2809,7 +2971,7 @@ async function execFileGrep(args: ToolArgs, execCtx?: LiveExecCtx): Promise<Tool
   // (proven: `Cannot access 'nexusTools' before initialization`). At
   // call time both modules are fully initialised, so this resolves.
   const { isSecretRelativePath } = await import('./geminiService.ts');
-  const skipDirs = new Set(['node_modules', 'dist', '.git', 'data']);
+  const skipDirs = new Set(['node_modules', 'dist', '.git', 'data', '.aws', '.docker', '.kube', '.ssh', '.gnupg', '.azure']);
   // R2 S01 H-1: never grep another pairing's project files.
   const grepOwner = ownerKeyForPairing(execCtx?.pairingId ?? null);
   const hits: string[] = [];
@@ -3337,7 +3499,7 @@ async function execBrowseResume(args: ToolArgs, execCtx?: LiveExecCtx): Promise<
 export const MAX_LIVE_TABS = 4;
 
 type LiveTab = { id: string; url?: string; createdOnSecondary?: boolean };
-type LiveExecCtx = { sessionId?: string; pairingId?: string | null; liveSessionId?: string; liveSessionUrl?: string; liveSessions?: LiveTab[]; isCancelled?: () => boolean };
+type LiveExecCtx = { sessionId?: string; pairingId?: string | null; googleSub?: string | null; webToolBudget?: WebToolBudget; liveSessionId?: string; liveSessionUrl?: string; liveSessions?: LiveTab[]; isCancelled?: () => boolean };
 
 /** The turn's tab list, kept in sync with the legacy single-session fields
  * (liveSessionId/liveSessionUrl = the ACTIVE tab, for back-compat). */
@@ -4394,7 +4556,7 @@ export async function executeNexusTool(
       case 'build_site': return await execBuildSite(args, execCtx);
       case 'deploy_site': return await execDeploySite(args, execCtx);
       case 'web_search': return await execWebSearch(args, execCtx);
-      case 'read_page': return await execReadPage(args);
+      case 'read_page': return await execReadPage(args, execCtx);
       case 'generate_image_pollinations': return await execGenerateImage(args, execCtx);
       case 'file_grep': return await execFileGrep(args, execCtx);
       case 'local_rag': return await execLocalRag(args, execCtx);

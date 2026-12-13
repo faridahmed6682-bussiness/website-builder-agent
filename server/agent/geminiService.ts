@@ -26,8 +26,17 @@ import { addFirebaseToProject, deployFirebaseHosting } from "./firebaseConnect.t
 import { readUserMemory, appendUserMemory } from "./memory.ts";
 import { ownerKeyForPairing, getSessionOwner, ensureSessionAccess, newSessionId, LEGACY_OWNER, isOwnerKey, ownerMatches, filterGitStatusForOwner, filterGitDiffForOwner } from "./sessionOwnership.ts";
 import { canonicalizePath } from "./pathSafety.ts";
-import { isSecretBasename } from "./secretDenyList.ts";
-import { fetchAllowlisted, isSsrfRefusal, isPrivateOrReservedIp } from "./ssrfFetch.ts";
+import { isSecretBasename, hasSecretDirSegment, isSecretDirName } from "./secretDenyList.ts";
+import { scrubbedChildEnv, installChildEnv, gitHardenedEnv } from "./childEnv.ts";
+// Pass1 A05-M1: child-env scrubbing lives in the leaf childEnv.ts so
+// preciseEdit/nexusTools/server.ts can use it without a cycle;
+// re-exported here for existing callers and tests.
+export { scrubbedChildEnv, installChildEnv, gitHardenedEnv };
+import { fetchAllowlisted, isSsrfRefusal, isPrivateOrReservedIp, jinaReaderUrl, stripUrlCredentials } from "./ssrfFetch.ts";
+import { wrapUntrustedWebContent } from "./untrustedContent.ts";
+import { spendWebToolBudget, WEB_TOOL_TURN_CAPS, type WebToolBudget } from "./webToolBudget.ts";
+export { spendWebToolBudget, WEB_TOOL_TURN_CAPS, type WebToolBudget };
+import { saveGeneratedImage, readCappedImageBody, IMAGE_EXT_BY_CONTENT_TYPE, MAX_GENERATED_IMAGE_BYTES } from "./generatedImages.ts";
 import { readCappedBodyText, readCappedBodyTextOrThrow } from "./cappedBody.ts";
 import { recordLesson } from "./lessons.ts";
 import { createJob } from "./jobs.ts";
@@ -169,6 +178,19 @@ export interface ToolExecutionContext {
   /** Raw user prompt threaded by the agent orchestrator for destructive
    * tool confirmation gates (e.g. Railway MCP). */
   userMessage?: string;
+  /** Pass1 A17-M7: per-turn web tool budget counters, mutated by the
+   * search/fetch executors (search_web/web_search share `search`;
+   * webFetch/read_page share `fetch`). The orchestrator builds one
+   * execCtx per turn, so the counters are per-turn by construction;
+   * executors create the object lazily when absent (direct calls). */
+  webToolBudget?: WebToolBudget;
+  /** Pass1 A05-M10: tool names declared to the model this turn, when
+   * the orchestrator threads them. The executor refuses a call whose
+   * canonical name is neither declared nor an explicit legacy alias —
+   * a prompt-injected or hallucinated call to an undeclared tool
+   * (claw_*, bolt_actions, oauth, …) no longer dispatches. Absent =
+   * legacy/direct callers, executor allowlist still applies. */
+  declaredToolNames?: ReadonlySet<string>;
 }
 
 /** Audit #14: the exec wrappers below stamp every exec/execFile error
@@ -236,6 +258,14 @@ export const FILE_TOOL_MULTI_PER_FILE_MAX_BYTES = 1_000_000;
 export const FILE_TOOL_MULTI_TOTAL_MAX_BYTES = 2_000_000;
 /** replace/multi_replace refuse above this (mirrors directTools' edit cap). */
 export const FILE_TOOL_EDIT_MAX_BYTES = 2_000_000;
+/** Pass1 A05-M9: per-call content cap for write_to_file / replace /
+ * multi_replace. The read side was capped (above) but a single call
+ * could write/append unbounded content — disk fill on the shared
+ * host, one call at a time. Append counts existing size + new
+ * content; replace/multi count the resulting file. */
+export const FILE_TOOL_WRITE_MAX_BYTES = 2_000_000;
+/** Pass1 A05-M9: multi_replace chunk-count cap. */
+export const FILE_TOOL_MULTI_MAX_CHUNKS = 100;
 
 /**
  * Streamed ranged view for an over-cap file: scans the file in chunks,
@@ -320,7 +350,38 @@ interface SpawnLinesResult {
  * so a huge tree costs neither the 10 MB buffer nor a full scan. Retained
  * memory is bounded by keepLimit lines + one capped partial line.
  */
+// Pass1 A05-L7: grep/find/ast spawns are CPU-heavy tree scans with a
+// 30 s budget each and no concurrency bound — parallel coders could
+// stack a dozen of them on the 512 MB host. Cap concurrent scans;
+// excess calls queue briefly, then run anyway once a slot frees
+// (the per-call timeout still bounds each scan).
+const SCAN_CHILD_MAX_CONCURRENT = 2;
+let scanChildActive = 0;
+const scanChildWaiters: Array<() => void> = [];
+async function withScanChildSlot<T>(fn: () => Promise<T>): Promise<T> {
+  if (scanChildActive >= SCAN_CHILD_MAX_CONCURRENT) {
+    await new Promise<void>((resolve) => { scanChildWaiters.push(resolve); });
+  }
+  scanChildActive += 1;
+  try {
+    return await fn();
+  } finally {
+    scanChildActive -= 1;
+    scanChildWaiters.shift()?.();
+  }
+}
+
 function collectSpawnLines(
+  file: string,
+  args: string[],
+  options: { cwd: string; timeout: number },
+  keepLimit: number,
+  keep: (line: string) => string | null,
+): Promise<SpawnLinesResult> {
+  return withScanChildSlot(() => collectSpawnLinesInner(file, args, options, keepLimit, keep));
+}
+
+function collectSpawnLinesInner(
   file: string,
   args: string[],
   options: { cwd: string; timeout: number },
@@ -329,7 +390,9 @@ function collectSpawnLines(
 ): Promise<SpawnLinesResult> {
   const MAX_LINE_CHARS = 8_192;
   return new Promise((resolve) => {
-    const child = spawn(file, args, { cwd: options.cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+    // Pass1 A05-M1: scrubbed env — grep/find children used to inherit
+    // the full server process.env (every API key) for no reason.
+    const child = spawn(file, args, { cwd: options.cwd, stdio: ['ignore', 'pipe', 'pipe'], env: scrubbedChildEnv() });
     const lines: string[] = [];
     let stderr = '';
     let timedOut = false;
@@ -1192,12 +1255,12 @@ const moveTool: FunctionDeclaration = {
 
 const searchWebTool: FunctionDeclaration = {
   name: "search_web",
-  description: "Performs a web search for documentation, packages, modern code examples, and technical solutions.",
+  description: "Performs a web search for documentation, packages, modern code examples, and technical solutions. Answer from the returned results and cite their source URLs — never invent facts the results do not support. This is plain web search, not Google Search grounding.",
   parameters: {
     type: Type.OBJECT,
     properties: {
       query: { type: Type.STRING, description: "The search query." },
-      domain: { type: Type.STRING, description: "Optional domain to recommend search prioritize." },
+      domain: { type: Type.STRING, description: "Optional hostname (e.g. developer.mozilla.org) to restrict the search to that site." },
     },
     required: ["query"],
   },
@@ -1743,6 +1806,33 @@ export function filterCoreTools(declarations: FunctionDeclaration[], pairingId?:
   return declarations.filter((fn) => fn.name && CORE_TOOL_NAMES.has(fn.name) && (owner || !OWNER_ONLY_CORE_TOOLS.has(fn.name)));
 }
 
+/** Pass1 A05-M10: the non-core tools whose executors stay reachable
+ * (text-JSON fallback + legacy aliases). Anything outside
+ * CORE ∪ this set ∪ NEXUS_TOOL_NAMES is refused by the executor.
+ * bolt_actions lives in executeNexusTool (NEXUS_TOOL_NAMES). */
+export const LEGACY_EXECUTOR_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'fileRead', 'fileWrite', 'fileEdit', 'bash',
+  'claw_doctor', 'claw_status', 'claw_acp', 'claw_prompt',
+  'omx_protocol', 'clawhip_router', 'lazycodex_runner',
+  'figma_import', 'focus_mode',
+  'set_up_oauth', 'remove_oauth', 'cloudsql_update_schema',
+  'schedule',
+]);
+
+/** Alias → canonical name, for the declared-set check (M10). */
+const TOOL_NAME_ALIASES: Record<string, string> = {
+  fileRead: 'view_file',
+  fileWrite: 'write_to_file',
+  fileEdit: 'replace_file_content',
+  bash: 'run_command',
+};
+
+/** Pass1 A05-M10: claw harness tools are owner-only at the executor. */
+const CLAW_OWNER_ONLY_TOOLS: ReadonlySet<string> = new Set([
+  'claw_doctor', 'claw_status', 'claw_acp', 'claw_prompt',
+  'omx_protocol', 'clawhip_router', 'lazycodex_runner',
+]);
+
 const ESSENTIAL_TOOL_NAMES = new Set([
   'read_skill', 'view_file', 'list_dir', 'read_memory', 'save_memory',
   'save_lesson', 'ask_question', 'web_search', 'read_page', 'search_web', 'webFetch',
@@ -1867,73 +1957,7 @@ export function selectTurnTools(
 }
 
 
-/** H45/H46 (round-2) + RAM S04/P19-H2: child-process env, ALLOWLIST
- * based. The old name-blocklist leaked real secret names that match no
- * KEY/TOKEN/SECRET pattern — FIREBASE_SERVICE_ACCOUNT_JSON (the whole
- * service-account JSON), RENDER_DEPLOY_HOOK_URL (a capability URL),
- * DATABASE_URL, *_CLIENT_ID, AGENT_FIRESTORE_UID — into project
- * build/test scripts (arbitrary project code) and install children.
- * Now only known dev-tooling variables pass: PATH/HOME/locale/tmp,
- * node/npm/git config, toolchain homes, PORT/HOST for dev servers,
- * proxy vars (npm install behind a proxy), Termux runtime vars
- * (PREFIX/LD_LIBRARY_PATH/TERMUX_* — Termux binaries do not start
- * without them), and public-by-design client prefixes (VITE_/
- * NEXT_PUBLIC_/PUBLIC_/REACT_APP_ — vite inlines those into the
- * bundle anyway). Everything else, secret-shaped or not, stays
- * server-side.
- *
- * AUDIT3 M5: a prefix no longer waves a secret-shaped sub-name
- * through — VITE_API_KEY, PUBLIC_SECRET, PNPM_TOKEN and friends are
- * refused exactly like secret-shaped npm_config_* sub-names
- * (registry auth/token/password). The prefix proves the namespace
- * is client/tooling-facing, not that every name under it is safe
- * to hand to arbitrary project code. */
-const CHILD_ENV_ALLOW_EXACT = new Set([
-  'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'TERM', 'COLORTERM',
-  'LANG', 'LANGUAGE', 'TZ', 'TMPDIR', 'TEMP', 'TMP', 'HOSTNAME',
-  'PORT', 'HOST', 'CI', 'NO_COLOR', 'FORCE_COLOR', 'EDITOR', 'VISUAL',
-  'NODE_OPTIONS', 'NODE_ENV', 'NODE_PATH', 'NODE_EXTRA_CA_CERTS',
-  'SSL_CERT_FILE', 'SSL_CERT_DIR', 'REQUESTS_CA_BUNDLE', 'CURL_CA_BUNDLE',
-  'GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL',
-  'GIT_TERMINAL_PROMPT', 'DISPLAY', 'WAYLAND_DISPLAY',
-  'COREPACK_HOME', 'PNPM_HOME', 'BUN_INSTALL', 'DENO_DIR', 'DENO_INSTALL',
-  'GOPATH', 'GOROOT', 'GOCACHE', 'CARGO_HOME', 'RUSTUP_HOME',
-  'JAVA_HOME', 'ANDROID_HOME', 'ANDROID_SDK_ROOT',
-  'PYTHONPATH', 'VIRTUAL_ENV', 'CONDA_PREFIX', 'UV_CACHE_DIR',
-  'PLAYWRIGHT_BROWSERS_PATH', 'PUPPETEER_CACHE_DIR',
-  'XDG_CACHE_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME',
-  'npm_config_registry', 'npm_config_cache', 'npm_config_prefix',
-  'npm_config_userconfig', 'npm_config_globalconfig',
-  // M5 breakage side: proxies (both cases — tools disagree) and the
-  // Termux runtime pair. Proxy values can embed credentials, but a
-  // child that cannot reach the registry cannot install at all, and
-  // the operator configured them for exactly these children.
-  'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
-  'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy',
-  'PREFIX', 'LD_LIBRARY_PATH',
-]);
-const CHILD_ENV_ALLOW_PREFIXES = [
-  'LC_', 'VITE_', 'NEXT_PUBLIC_', 'PUBLIC_', 'REACT_APP_',
-  'COREPACK_', 'PNPM_', 'PLAYWRIGHT_', 'PUPPETEER_', 'TERMUX_',
-];
-const CHILD_ENV_SECRET_SHAPE = /KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH|CREDENTIAL|PRIVATE|BEARER|SESSION|COOKIE|APIKEY|SERVICE_ACCOUNT|DEPLOY_HOOK|_URL$|_DSN$|CLIENT_ID/i;
-export function scrubbedChildEnv(): Record<string, string | undefined> {
-  const out: Record<string, string | undefined> = {};
-  for (const [k, v] of Object.entries(process.env)) {
-    if (CHILD_ENV_ALLOW_EXACT.has(k)) { out[k] = v; continue; }
-    if (/^npm_config_/i.test(k)) {
-      if (!CHILD_ENV_SECRET_SHAPE.test(k)) out[k] = v;
-      continue;
-    }
-    // M5: prefix namespaces pass only with a non-secret-shaped
-    // sub-name (the part after the prefix): VITE_PUBLIC_THING and
-    // TERMUX_VERSION pass, VITE_API_KEY / PUBLIC_SECRET /
-    // PNPM_TOKEN / TERMUX_API_KEY do not.
-    const prefix = CHILD_ENV_ALLOW_PREFIXES.find((p) => k.startsWith(p));
-    if (prefix && !CHILD_ENV_SECRET_SHAPE.test(k.slice(prefix.length))) out[k] = v;
-  }
-  return out;
-}
+// Child-env allowlist: see childEnv.ts (scrubbedChildEnv).
 
 /** H45 (round-2): run_command was an unrestricted shell (`bash -c` with
  * the server's env, cwd anywhere in the workspace). An allowlist would
@@ -2304,6 +2328,33 @@ function blockedCommandReason(cmd: string, baseDir: string, ownerKey?: string): 
   for (const b of RUN_COMMAND_BLOCKED) {
     if (b.re.test(cmd)) return b.why;
   }
+  // Pass1 A05-H3: shell expansions that COMPUTE a path the literal
+  // token scan below cannot see. Brace expansion
+  // (`cat {..,x}/../data/chats/victim.json`), command substitution
+  // (`$(printf '\056\056/…')`), backticks and ANSI-C quoting
+  // ($'…') all verified as scan bypasses. None is needed for the
+  // legitimate build/test commands run_command exists for — refuse
+  // the shapes outright. `${VAR}` parameter expansion stays allowed
+  // only without a path (commandPathRefusal refuses $-tokens that
+  // contain '/'), and `{ cmd; }` groups (no comma/range inside the
+  // braces) are not brace expansion.
+  if (/\{[^}]*[,]|\{[^}]*\.\./.test(cmd)) {
+    return 'brace expansion ({a,b} / {..,x}) is not allowed in run_command — write the literal path instead';
+  }
+  if (cmd.includes("$'")) {
+    return 'ANSI-C quoting ($\'…\') is not allowed in run_command — write the literal text instead';
+  }
+  // Command substitution / backticks: refused when the inner text
+  // can COMPUTE a path (contains /, .., ~, an encoding verb, or a
+  // secret-shaped word) — `cat $(printf '\056\056/data/…')` was the
+  // bypass. Plain substitutions like `$(seq 1 300)` / `$(date)` stay
+  // allowed; they cannot name a file the scan has not seen.
+  for (const m of cmd.matchAll(/\$\(([^)]*)\)|`([^`]*)`/g)) {
+    const inner = m[1] ?? m[2] ?? '';
+    if (/[/~]|\.\.|\b(printf|echo|base64|rev|tr|xxd|od|cat|ls|find|env|printenv)\b|secret|credential|\.env|token|\.ssh|\.aws/i.test(inner)) {
+      return 'command substitution that computes a path is not allowed in run_command — write the literal path instead';
+    }
+  }
   // R3 S01 H-1: inline-code vectors (node -e / python -c / sh -c …) —
   // the payload is scanned, not just the outer command. A nested shell
   // (sh -c / bash -c) is refused outright: run_command already runs the
@@ -2324,13 +2375,18 @@ function blockedCommandReason(cmd: string, baseDir: string, ownerKey?: string): 
   if (npx) return npx;
   // Redirects (>, >>) must stay inside the confined dir — a redirect to
   // an absolute path outside it could overwrite server files.
-  const redir = cmd.match(/(?:^|[|;&\s])(?:\d*)>>?\s*("([^"]+)"|'([^']+)'|(\S+))/);
-  if (redir) {
+  // Pass1 A05-H3: scan EVERY redirect, not just the first — a benign
+  // first redirect used to wave a second, escaping one through.
+  for (const redir of cmd.matchAll(/(?:^|[|;&\s])(?:\d*)>>?\s*("([^"]+)"|'([^']+)'|(\S+))/g)) {
     const target = redir[2] || redir[3] || redir[4] || '';
-    if (target) {
-      const resolved = path.resolve(baseDir, target);
-      if (!isPathInside(baseDir, resolved)) return `redirect target ${target} is outside the working directory`;
+    if (!target) continue;
+    if (target.startsWith('~') || target.includes('$') || target.includes('{')) {
+      return `redirect target ${target} uses a shell expansion and is not allowed in run_command`;
     }
+    const resolved = path.resolve(baseDir, target);
+    if (!isPathInside(baseDir, resolved)) return `redirect target ${target} is outside the working directory`;
+    const relTarget = path.relative(process.cwd(), resolved).replace(/\\/g, '/');
+    if (isSecretRelativePath(relTarget)) return `redirect target ${target} is a secret/server store and cannot be written through run_command`;
   }
   // R2 S01 H-1: path-like tokens inside the command (cat ../../data/…,
   // cp projects/<foreign>/…, cd ..) escape the cwd confinement — scan
@@ -2378,7 +2434,11 @@ async function sessionProjectDir(sessionId: string | undefined): Promise<string 
   if (!isPathInside(path.join(process.cwd(), 'projects'), dir)) return null;
   try {
     const st = await fs.stat(dir);
-    return st.isDirectory() ? dir : null;
+    if (!st.isDirectory()) return null;
+    // Pass1 A05-L4: canonicalize — a symlinked session dir pointing
+    // outside projects/ must not become a shell/tsc cwd.
+    const real = canonicalizePath(dir);
+    return isPathInside(canonicalizePath(path.join(process.cwd(), 'projects')), real) ? real : null;
   } catch {
     return null;
   }
@@ -2526,11 +2586,24 @@ export async function runCodeInSandbox(
 ): Promise<{ success: boolean; language: string; stdout: string; stderr: string; exitCode: number; durationMs: number }> {
   const lang = (language || 'javascript').toLowerCase();
   const safeTimeout = Math.min(Math.max(timeoutMs || 10000, 1000), 15000);
-  const sandboxDir = path.join('/tmp', `nexus_sandbox_${String(Date.now())}_${Math.random().toString(36).slice(2, 7)}`);
+  // Pass1 A05-L5: this is a scratch dir, not an isolation sandbox
+  // (same uid, no namespace) — the owner gate on the tool is the
+  // boundary. What is fixed here: the old predictable
+  // /tmp/nexus_sandbox_<Date.now()>_<5 chars> name with recursive
+  // mkdir followed a pre-planted symlink; mkdtemp creates a fresh
+  // 0700 dir atomically. Code size is capped and output is bounded
+  // by maxBuffer below.
+  if ((code || '').length > 256_000) {
+    return {
+      success: false, language: lang, stdout: '',
+      stderr: 'Code too large for the sandbox (max 256000 characters).',
+      exitCode: 1, durationMs: 0,
+    };
+  }
+  const sandboxDir = await fs.mkdtemp(path.join(os.tmpdir(), 'nexus_sandbox_'));
   const startedAt = Date.now();
 
   try {
-    await fs.mkdir(sandboxDir, { recursive: true });
     let entryFile = 'snippet.js';
     let cmd = '';
 
@@ -2551,7 +2624,14 @@ export async function runCodeInSandbox(
     await fs.writeFile(path.join(sandboxDir, entryFile), code || '', 'utf-8');
 
     try {
-      const { stdout, stderr } = await execPromise(cmd, { cwd: sandboxDir, timeout: safeTimeout, env: scrubbedChildEnv() });
+      const { stdout, stderr } = await execPromise(cmd, {
+        cwd: sandboxDir,
+        timeout: safeTimeout,
+        maxBuffer: 1_000_000,
+        // HOME/TMPDIR pinned into the scratch dir so the snippet's
+        // ~ and temp files land there, not in the operator's home.
+        env: { ...scrubbedChildEnv(), HOME: sandboxDir, TMPDIR: sandboxDir },
+      });
       return {
         success: true,
         language: lang,
@@ -2711,9 +2791,12 @@ export async function runDebugErrorAnalysis(
 export async function runClawDoctor(runNetworkCheck: boolean = false) {
   const checks: Array<{ name: string; status: 'ok' | 'warn' | 'error'; message: string; details?: unknown }> = [];
 
+  // Pass1 A05-M1: every probe runs with the scrubbed child env —
+  // the doctor used to inherit the full server process.env.
+  const probeEnv = scrubbedChildEnv();
   // 1. Node.js runtime
   try {
-    const { stdout } = await execPromise('node -v');
+    const { stdout } = await execPromise('node -v', { env: probeEnv, timeout: 10000 });
     checks.push({ name: 'Node.js Runtime', status: 'ok', message: stdout.trim() });
   } catch (e: unknown) {
     checks.push({ name: 'Node.js Runtime', status: 'error', message: errorText(e) });
@@ -2721,7 +2804,7 @@ export async function runClawDoctor(runNetworkCheck: boolean = false) {
 
   // 2. Python3 runtime
   try {
-    const { stdout } = await execPromise('python3 --version');
+    const { stdout } = await execPromise('python3 --version', { env: probeEnv, timeout: 10000 });
     checks.push({ name: 'Python3 Sandbox', status: 'ok', message: stdout.trim() });
   } catch {
     checks.push({ name: 'Python3 Sandbox', status: 'warn', message: 'python3 binary not found in PATH' });
@@ -2729,21 +2812,23 @@ export async function runClawDoctor(runNetworkCheck: boolean = false) {
 
   // 3. Git binary & branch
   try {
-    const { stdout: gitVer } = await execPromise('git --version');
+    const { stdout: gitVer } = await execPromise('git --version', { env: probeEnv, timeout: 10000 });
     // L11: a failed rev-parse used to report branch 'main' as if
     // measured — report unknown when the branch was never read.
-    const { stdout: branch } = await execPromise('git rev-parse --abbrev-ref HEAD').catch(() => ({ stdout: 'unknown' }));
+    const { stdout: branch } = await execPromise('git rev-parse --abbrev-ref HEAD', { env: probeEnv, timeout: 10000 }).catch(() => ({ stdout: 'unknown' }));
     checks.push({ name: 'Git Version Control', status: 'ok', message: `${gitVer.trim()} (branch: ${branch.trim()})` });
   } catch (e: unknown) {
     checks.push({ name: 'Git Version Control', status: 'warn', message: errorText(e) });
   }
 
-  // 4. TSX binary
+  // 4. TSX binary — Pass1 A05-M1: probe the LOCAL binary only;
+  // `npx tsx -v` fetched from the registry and executed it.
   try {
-    const { stdout } = await execPromise('npx tsx -v');
+    const tsxBin = path.resolve(process.cwd(), 'node_modules/.bin/tsx');
+    const { stdout } = await execFilePromise(tsxBin, ['--version'], { env: probeEnv, timeout: 10000 });
     checks.push({ name: 'TSX TypeScript Runner', status: 'ok', message: stdout.trim() });
   } catch {
-    checks.push({ name: 'TSX TypeScript Runner', status: 'warn', message: 'npx tsx not found' });
+    checks.push({ name: 'TSX TypeScript Runner', status: 'warn', message: 'local tsx binary not found (node_modules/.bin/tsx)' });
   }
 
   // 5. Memory & Uptime
@@ -3923,6 +4008,10 @@ export async function dirContainsSecret(dirAbs: string, budget = 200): Promise<b
     for (const entry of entries) {
       if (++seen > budget) return true;
       const full = path.join(dir, entry.name);
+      // Pass1 A05-H1/M4: a secret-store directory inside the tree
+      // (.aws/, .docker/, …) makes the whole dir secret-bearing,
+      // even before descending into it.
+      if (isSecretDirName(entry.name)) return true;
       if (entry.isDirectory()) {
         if (await walk(full)) return true;
       } else if (isSecretRelativePath(path.relative(process.cwd(), full))) {
@@ -3948,6 +4037,12 @@ export function isSecretRelativePath(relative: string): boolean {
   // file guard, isForbiddenToolFile) — .git/config used to carry a
   // plaintext GitHub token and is readable via file-read otherwise.
   if (rel === '.git' || rel.startsWith('.git/')) return true;
+  // Pass1 A05-H1: secret-store DIRECTORIES anywhere in the path
+  // (.aws/.docker/.kube/.ssh/.gnupg/.azure) — the files inside have
+  // innocent basenames (.docker/config.json, .kube/config,
+  // .ssh/config), so the basename rule below never caught them and
+  // projects/<own>/.aws/credentials was readable/writable/greppable.
+  if (hasSecretDirSegment(rel)) return true;
   const base = rel.split('/').pop() || '';
   // R2 N2: delegate the basename rules to the shared deny-list
   // (secretDenyList.ts) instead of the hand-kept set this function used
@@ -4103,8 +4198,13 @@ function commandPathRefusal(cmd: string, baseDir: string, ownerKey: string): str
     if (token.includes('$') || token.includes('`')) {
       return `a path containing a shell expansion (${token}) is not allowed in run_command`;
     }
-    if (token === '~' || token.startsWith('~/')) {
+    // Pass1 A05-H3: ~<name> is another user's home (~root/…) — the
+    // old check refused only bare ~ and ~/.
+    if (token.startsWith('~')) {
       return `path ${token} is outside the working directory`;
+    }
+    if (token.includes('{') || token.includes('}')) {
+      return `path ${token} uses brace expansion and is not allowed in run_command`;
     }
     const resolved = token.startsWith('/') ? path.resolve(token) : path.resolve(baseDir, token);
     const rel = path.relative(process.cwd(), resolved).replace(/\\/g, '/');
@@ -6237,13 +6337,20 @@ export function tscChildEnv(): Record<string, string | undefined> {
  * other inherited flags (e.g. --max-semi-space-size) are preserved. */
 export function projectScriptChildEnv(): Record<string, string | undefined> {
   const env = scrubbedChildEnv();
-  const tokens = (env.NODE_OPTIONS ?? '').split(/\s+/).filter(Boolean);
+  // Pass1 A05-L3: scrubbedChildEnv no longer passes NODE_OPTIONS;
+  // read the operator's directly here, keeping benign flags and
+  // dropping code-loading ones (--require/--import/-r).
+  const tokens = (process.env.NODE_OPTIONS ?? '').split(/\s+/).filter(Boolean);
   const kept: string[] = [];
   for (let i = 0; i < tokens.length; i++) {
     if (/^--max-old-space-size=/.test(tokens[i])) continue;
     if (tokens[i] === '--max-old-space-size') {
       // Space-separated form: its numeric value is the next token.
       if (/^\d+$/.test(tokens[i + 1] ?? '')) i++;
+      continue;
+    }
+    if (/^--(require|import)(=|$)/.test(tokens[i]) || tokens[i] === '-r') {
+      if (!tokens[i].includes('=') && tokens[i + 1] && !tokens[i + 1].startsWith('-')) i++;
       continue;
     }
     kept.push(tokens[i]);
@@ -6254,17 +6361,8 @@ export function projectScriptChildEnv(): Record<string, string | undefined> {
   return env;
 }
 
-/** Child env for npm install paths: scrubbedChildEnv only — the
- * allowlist passes PATH, HOME (so ~/.npmrc still applies) and
- * non-secret npm_config_* exactly as the install tools need; every
- * other server variable (API keys, FIREBASE_SERVICE_ACCOUNT_JSON,
- * RENDER_DEPLOY_HOOK_URL, registry auth, …) stays server-side
- * instead of leaking via full process.env inheritance. No heap cap:
- * npm's arborist legitimately needs more than the script bound on
- * large installs, and the semaphore already serialises it. */
-export function installChildEnv(): Record<string, string | undefined> {
-  return scrubbedChildEnv();
-}
+// installChildEnv: see childEnv.ts (scrubbed + git hardening +
+// npm user/global config pinned to /dev/null, Pass1 A05-H4).
 
 interface HeavyChildOptions {
   cwd: string;
@@ -7455,6 +7553,115 @@ export function reactScaffoldGateMessage(action: 'build' | 'test' | 'install' | 
   return `Cannot ${action} — this session project has no package.json. Write package.json first (with a dependencies entry for every npm package the code imports), then install with install_applet_package and ${again}`;
 }
 
+
+/** Pass1 A05-H4: the only registry installs may talk to. */
+export const NPM_REGISTRY_URL = 'https://registry.npmjs.org/';
+
+/** Pass1 A05-H4: is one package.json dependency VALUE safe to hand
+ * to npm? The direct install specs were always validated
+ * (normalizePackageSpecs), but an EXISTING package.json — planted
+ * by github_import or a build_site zip — was installed as-is:
+ * `file:../..`, `git+ssh://…` (HOME preserved, so ~/.ssh was
+ * offered), `http://169.254.169.254/…tgz` (SSRF), `user/repo`
+ * shorthand and a project .npmrc registry redirect all executed
+ * or fetched attacker-chosen code/URLs, reachable by non-owners.
+ * Only registry semver ranges, dist-tags and `npm:` aliases to a
+ * registry package pass. Exported for tests. */
+export function isSafeDependencySpec(value: unknown): boolean {
+  if (typeof value !== 'string') return false;
+  const v = value.trim();
+  if (!v || v.length > 200) return false;
+  if (v.startsWith('npm:')) {
+    // npm:<name>[@<range>] alias to a registry package.
+    return isValidPackageSpec(v.slice(4));
+  }
+  // Anything with a scheme, a slash (path or user/repo shorthand),
+  // a leading dot/tilde (local path) or shell metachars is refused.
+  if (/[:/\\;$`"'()]/.test(v)) return false;
+  if (v.startsWith('.') || v.startsWith('~') || v.startsWith('-')) return false;
+  return isValidPackageRange(v);
+}
+
+const INSTALL_DEP_SECTIONS = [
+  'dependencies', 'devDependencies', 'peerDependencies',
+  'optionalDependencies', 'bundledDependencies', 'bundleDependencies',
+];
+
+/** Pass1 A05-H4: validate an install directory BEFORE npm runs in
+ * it. Returns a refusal message, or null when safe:
+ * - a project .npmrc is refused outright (registry/proxy/token
+ *   redirect; installChildEnv also pins user/global config to
+ *   /dev/null and callers pin --registry);
+ * - every dependency-section value, overrides / resolutions /
+ *   pnpm.overrides value must be a registry spec
+ *   (isSafeDependencySpec);
+ * - package-lock.json `resolved` URLs must be on the npm registry
+ *   (a planted lockfile otherwise fetches arbitrary tarballs).
+ * A missing/unparseable package.json is NOT refused here — the
+ * scaffold guarantee owns that path. Exported for tests. */
+export async function validateInstallProject(dir: string): Promise<string | null> {
+  const npmrc = await fs.lstat(path.join(dir, '.npmrc')).catch(() => null);
+  if (npmrc) {
+    return 'Refusing to install: this project contains a .npmrc, which can redirect the registry or inject credentials. Remove the .npmrc and retry — installs here always use the public npm registry.';
+  }
+  let pkg: unknown = null;
+  try {
+    pkg = JSON.parse(await fs.readFile(path.join(dir, 'package.json'), 'utf-8')) as unknown;
+  } catch { /* scaffold guarantee handles missing/broken package.json */ }
+  if (isRecord(pkg)) {
+    const checkSection = (label: string, rec: unknown): string | null => {
+      if (!isRecord(rec)) return null;
+      for (const [name, value] of Object.entries(rec)) {
+        if (isRecord(value)) {
+          // Nested overrides: { "pkg": { ".": "1.0.0", "sub": "2.0.0" } }
+          const nested = checkSection(`${label}.${name}`, value);
+          if (nested) return nested;
+          continue;
+        }
+        if (!isSafeDependencySpec(value)) {
+          // Vendored local package: file:/link: pointing INSIDE the
+          // project dir itself is the project's own code, already
+          // there — allowed. Anything escaping the project is not.
+          const v = typeof value === 'string' ? value.trim() : '';
+          const localMatch = /^(?:file|link):(.+)$/.exec(v);
+          if (localMatch) {
+            const target = path.resolve(dir, localMatch[1]);
+            if (target === dir || target.startsWith(path.resolve(dir) + path.sep)) continue;
+          }
+          return `Refusing to install: package.json ${label}["${name}"] = ${JSON.stringify(value)} is not a registry version. file:/git:/URL/path dependency specs are not installed here — use a semver range from the npm registry.`;
+        }
+      }
+      return null;
+    };
+    for (const section of INSTALL_DEP_SECTIONS) {
+      const bad = checkSection(section, pkg[section]);
+      if (bad) return bad;
+    }
+    for (const section of ['overrides', 'resolutions']) {
+      const bad = checkSection(section, pkg[section]);
+      if (bad) return bad;
+    }
+    if (isRecord(pkg.pnpm)) {
+      const bad = checkSection('pnpm.overrides', pkg.pnpm.overrides);
+      if (bad) return bad;
+    }
+  }
+  // Lockfile resolved URLs: scan the raw text for "resolved": "…"
+  // (parsing a multi-MB lockfile just for this is wasteful; the
+  // pattern is unambiguous in npm lockfiles).
+  try {
+    const lockText = await fs.readFile(path.join(dir, 'package-lock.json'), 'utf-8');
+    for (const m of lockText.matchAll(/"resolved"\s*:\s*"([^"]+)"/g)) {
+      const url = m[1] as string;
+      if (url.startsWith('file:')) continue; // vendored local package
+      if (!url.startsWith(NPM_REGISTRY_URL)) {
+        return `Refusing to install: package-lock.json resolves a package from ${url.slice(0, 120)}, not the npm registry. Delete the lockfile (or fix its resolved URLs) and retry.`;
+      }
+    }
+  } catch { /* no lockfile — nothing to check */ }
+  return null;
+}
+
 export type EnsureDepsInstalledResult =
   | { success: true; skipped?: boolean; message: string }
   | { success: false; message: string; output?: string };
@@ -7510,6 +7717,10 @@ export async function ensureDepsInstalled(
   if ((await ensureScaffoldForInstall(projectDir, sessionId ?? 'session')) === 'refused') {
     return { success: false, message: `Cannot install — ${projectDir}/package.json exists as a broken symlink or foreign entry and no parseable package.json could be written. Remove or replace that package.json entry, then retry.` };
   }
+  // Pass1 A05-H4: never npm-install an unvalidated package.json /
+  // lockfile / .npmrc (planted via import or zip).
+  const installRefusal = await validateInstallProject(projectDir);
+  if (installRefusal) return { success: false, message: installRefusal };
 
   const verifyDepsInstall = async (): Promise<string | null> => {
     const declaredAfter = [...(await readDeclaredPackageNames(projectDir, ['dependencies', 'devDependencies']))];
@@ -7521,7 +7732,7 @@ export async function ensureDepsInstalled(
   };
 
   try {
-    await execHeavyChild('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--prefix', projectDir], { cwd: projectDir, timeout: 120000, env: installChildEnv(), queueTimeoutMs: opts?.queueTimeoutMs, label: 'npm install' });
+    await execHeavyChild('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', `--registry=${NPM_REGISTRY_URL}`, '--prefix', projectDir], { cwd: projectDir, timeout: 120000, env: installChildEnv(), queueTimeoutMs: opts?.queueTimeoutMs, label: 'npm install' });
     const depsError = await verifyDepsInstall();
     if (depsError) return { success: false, message: depsError };
     invalidateProjectCheckCache(projectDir);
@@ -7541,7 +7752,7 @@ export async function ensureDepsInstalled(
       return { success: false, message: `npm install failed: ${firstMessage}`, output: firstStderr || firstStdout || firstMessage };
     }
     try {
-      await execHeavyChild('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--legacy-peer-deps', '--prefix', projectDir], { cwd: projectDir, timeout: 120000, env: installChildEnv(), queueTimeoutMs: opts?.queueTimeoutMs, label: 'npm install' });
+      await execHeavyChild('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--legacy-peer-deps', `--registry=${NPM_REGISTRY_URL}`, '--prefix', projectDir], { cwd: projectDir, timeout: 120000, env: installChildEnv(), queueTimeoutMs: opts?.queueTimeoutMs, label: 'npm install' });
       const depsError = await verifyDepsInstall();
       if (depsError) return { success: false, message: depsError };
       invalidateProjectCheckCache(projectDir);
@@ -8070,6 +8281,37 @@ export async function executeServerTool(
   }
 
   try {
+    // Pass1 A05-M10: executor allowlist. The switch below (plus the
+    // nexus delegation) used to dispatch ANY emitted name, including
+    // tools never declared to the model this turn — bolt_actions,
+    // claw_*, the bash/fileRead/fileWrite/fileEdit aliases,
+    // set_up_oauth/remove_oauth, cloudsql_update_schema. The 18
+    // non-core tools stay reachable ONLY through the explicit legacy
+    // set below (the text-JSON fallback names them deliberately);
+    // anything else is refused as unknown. When the orchestrator
+    // threads the turn's declared set (execCtx.declaredToolNames),
+    // a call outside it — alias-canonicalised — is refused too,
+    // except the legacy set the fallback depends on.
+    if (!CORE_TOOL_NAMES.has(name) && !LEGACY_EXECUTOR_TOOL_NAMES.has(name) && !NEXUS_TOOL_NAMES.has(name)) {
+      return { error: `Unknown tool: ${name}` };
+    }
+    // compile_applet / verify_live_preview are also invoked
+    // programmatically by the orchestrator's own verify loop — they
+    // must not depend on the model's declared set.
+    if (execCtx?.declaredToolNames && !LEGACY_EXECUTOR_TOOL_NAMES.has(name)
+      && !CORE_TOOL_NAMES.has(name)) {
+      const canonical = TOOL_NAME_ALIASES[name] ?? name;
+      if (!execCtx.declaredToolNames.has(canonical) && !execCtx.declaredToolNames.has(name)) {
+        return { error: `Tool ${name} was not declared for this turn and cannot be called.` };
+      }
+    }
+    // Pass1 A05-M10: the claw harness tools inspect/dispatch against
+    // the host (doctor probes, ACP, prompt dispatch) — owner-only,
+    // like run_command. They were dispatchable by any pairing.
+    if (CLAW_OWNER_ONLY_TOOLS.has(name)) {
+      const clawRefusal = modelToolOwnerRefusal(execCtx);
+      if (clawRefusal) return { error: `${name} is ${clawRefusal}` };
+    }
     // Nexus tools (57) are delegated to their own dispatcher — every one has
     // a working implementation in server/nexusTools.ts. This must run before
     // the switch below: the switch's `default:` case would otherwise return
@@ -8166,6 +8408,18 @@ export async function executeServerTool(
         if (modelPathWriteDenied(relative, execCtx)) return { error: "Access denied — this project belongs to another browser." };
         const writeConfigRefusal = configEditRefusalForTypeErrors(relative, execCtx?.sessionId, strField(toolArgs, 'Justification') ?? strField(toolArgs, 'justification'));
         if (writeConfigRefusal) return { error: writeConfigRefusal };
+        // Pass1 A05-M9: content-size cap (append counts the existing
+        // file too, so repeated appends cannot grow past the cap).
+        const codeBytes = Buffer.byteLength(code, 'utf-8');
+        if (codeBytes > FILE_TOOL_WRITE_MAX_BYTES) {
+          return { error: `Content too large to write in one call: ${String(codeBytes)} bytes (cap ${String(FILE_TOOL_WRITE_MAX_BYTES)}). Split it into smaller files or write it in parts.` };
+        }
+        if (toolArgs.Append) {
+          const existingSize = await fs.stat(abs).then((s) => s.size).catch(() => 0);
+          if (existingSize + codeBytes > FILE_TOOL_WRITE_MAX_BYTES) {
+            return { error: `Append would grow /${relative} to ${String(existingSize + codeBytes)} bytes (cap ${String(FILE_TOOL_WRITE_MAX_BYTES)}). Split the content into smaller files instead.` };
+          }
+        }
 
         // H43 (round-2): the Overwrite flag was declared in the schema but
         // ignored — every write silently replaced the file. Refuse when the
@@ -8331,6 +8585,10 @@ export async function executeServerTool(
           }
         }
 
+        // Pass1 A05-M9: resulting-file cap.
+        if (Buffer.byteLength(content, 'utf-8') > FILE_TOOL_WRITE_MAX_BYTES) {
+          return { error: `Edit would grow /${relative} past the ${String(FILE_TOOL_WRITE_MAX_BYTES)}-byte file-tool cap. Split it into smaller files first.` };
+        }
         await fs.writeFile(abs, content, 'utf-8');
 
         let previewUrl: string | undefined;
@@ -8367,6 +8625,11 @@ export async function executeServerTool(
       case 'multi_replace_file_content': {
         const rawTarget = strField(toolArgs, 'TargetFile');
         const chunks: unknown = toolArgs.ReplacementChunks || [];
+        // Pass1 A05-M9: chunk-count cap (unbounded chunks = unbounded
+        // whole-file rewrites in one call).
+        if (Array.isArray(chunks) && chunks.length > FILE_TOOL_MULTI_MAX_CHUNKS) {
+          return { error: `Too many replacement chunks: ${String(chunks.length)} (cap ${String(FILE_TOOL_MULTI_MAX_CHUNKS)} per call). Split the edit into several calls.` };
+        }
         if (!rawTarget || !Array.isArray(chunks)) {
           const receivedKeys = Object.keys(toolArgs).join(', ') || '(none)';
           return { error: `Missing required arguments: TargetFile and ReplacementChunks array are required (received args: ${receivedKeys})` };
@@ -8449,6 +8712,10 @@ export async function executeServerTool(
           }
         }
 
+        // Pass1 A05-M9: resulting-file cap.
+        if (Buffer.byteLength(content, 'utf-8') > FILE_TOOL_WRITE_MAX_BYTES) {
+          return { error: `Edit would grow /${relative} past the ${String(FILE_TOOL_WRITE_MAX_BYTES)}-byte file-tool cap. Split it into smaller files first.` };
+        }
         await fs.writeFile(abs, content, 'utf-8');
 
         let previewUrl: string | undefined;
@@ -8535,11 +8802,15 @@ export async function executeServerTool(
         }
 
         let entries: import('fs').Dirent[] = [];
+        let dirMissing = false;
         try {
           entries = await fs.readdir(abs, { withFileTypes: true });
         } catch (e: unknown) {
           if (typeof e === 'object' && e !== null && 'code' in e && (e as { code?: unknown }).code === 'ENOENT') {
-            await fs.mkdir(abs, { recursive: true }).catch(() => {});
+            // Pass1 A05-L1: listing must not CREATE directories — a
+            // read tool with a write side effect planted empty dirs
+            // (and claimed paths) wherever the model pointed it.
+            dirMissing = true;
             entries = [];
           } else {
             throw e;
@@ -8558,7 +8829,7 @@ export async function executeServerTool(
             type: e.isDirectory() ? 'directory' : 'file',
             path: path.join(relative, e.name)
           }));
-        return { directory: `/${relative}`, items };
+        return { directory: `/${relative}`, items, ...(dirMissing ? { note: 'Directory does not exist yet — nothing was created.' } : {}) };
       }
 
       case 'read_skill': {
@@ -8605,17 +8876,32 @@ export async function executeServerTool(
         if (!isPathInside(process.cwd(), targetDir) || !isModelPathReadableByOwner(targetRel, analyzeOwner)) {
           return { error: "Access denied — this project belongs to another browser." };
         }
-        const pkgPath = path.join(targetDir, 'package.json');
+        // Pass1 A05-M3: canonicalize package.json itself — a symlinked
+        // package.json pointing at ../../data/…json was parsed and its
+        // fields returned. Only a real file inside the target dir,
+        // readable by this turn and not secret, is read.
         let pkg: unknown = null;
         try {
-          pkg = JSON.parse(await fs.readFile(pkgPath, 'utf-8')) as unknown;
+          const pkgAbs = canonicalizePath(path.join(targetDir, 'package.json'));
+          const pkgRel = path.relative(process.cwd(), pkgAbs).replace(/\\/g, '/');
+          if (isPathInside(targetDir, pkgAbs) && !isSecretRelativePath(pkgRel)
+            && isModelPathReadableByOwner(pkgRel, analyzeOwner)) {
+            const pkgStat = await fs.stat(pkgAbs).catch(() => null);
+            if (pkgStat?.isFile() && pkgStat.size <= 1_000_000) {
+              pkg = JSON.parse(await fs.readFile(pkgAbs, 'utf-8')) as unknown;
+            }
+          }
         } catch { /* no package.json — report without it */ }
 
+        // Pass1 A05-L7: entry cap alongside the depth cap.
+        let analyzeEntries = 0;
+        let analyzeTruncated = false;
         const walk = async (dir: string, depth = 0): Promise<string[]> => {
           if (depth > 3) return [];
           const entries = await fs.readdir(dir, { withFileTypes: true });
           const results: string[] = [];
           for (const entry of entries) {
+            if (++analyzeEntries > 2000) { analyzeTruncated = true; break; }
             if (['node_modules', '.git', 'dist', '.next'].includes(entry.name)) continue;
             const full = path.join(dir, entry.name);
             const rel = path.relative(process.cwd(), full);
@@ -8638,10 +8924,13 @@ export async function executeServerTool(
 
         const files = await walk(targetDir);
         return {
-          root: targetDir,
+          // Pass1 A05-M3: relative root — the absolute server path
+          // leaked the host layout to any pairing.
+          root: targetRel,
           packageJson: isRecord(pkg) ? { name: strField(pkg, 'name'), scripts: pkg.scripts, dependencies: pkg.dependencies, devDependencies: pkg.devDependencies } : null,
           fileCount: files.length,
           files: files.slice(0, 120),
+          ...(analyzeTruncated ? { truncated: true, note: 'Walk stopped at 2000 entries.' } : {}),
         };
       }
 
@@ -8677,7 +8966,11 @@ export async function executeServerTool(
         const grepOwner = modelToolOwnerKey(execCtx);
         const grepRun = await collectSpawnLines(
           'grep',
-          ['-rnEI', pattern, '--exclude-dir=node_modules', '--exclude-dir=.git', '--exclude-dir=dist', '--exclude-dir=.next', '--', searchTarget],
+          // Pass1 A05-H2: -e pins the pattern as a pattern — without
+          // it, Pattern='--file=data/router-keys.json' was parsed as
+          // a grep flag (a guess-oracle for secret content). Secret
+          // dirs are excluded from the walk too (H1).
+          ['-rnEI', '-e', pattern, '--exclude-dir=node_modules', '--exclude-dir=.git', '--exclude-dir=dist', '--exclude-dir=.next', '--exclude-dir=data', '--exclude-dir=.aws', '--exclude-dir=.docker', '--exclude-dir=.kube', '--exclude-dir=.ssh', '--exclude-dir=.gnupg', '--exclude-dir=.azure', '--', searchTarget],
           { cwd: process.cwd(), timeout: 30_000 },
           30,
           (raw) => {
@@ -8769,7 +9062,13 @@ export async function executeServerTool(
         if (isSecretRelativePath(searchTarget)) return { error: 'Access denied — secret files cannot be searched.' };
         if (!isModelPathReadableByOwner(searchTarget, modelToolOwnerKey(execCtx))) return { error: 'Access denied — this project belongs to another browser.' };
         const lang = strField(toolArgs, 'Language') || undefined;
-        return await runAstGrepSearch({ pattern, lang, target: searchTarget, cwd: process.cwd() });
+        // Pass1 A05-M5: per-file filter — matches in secret/foreign
+        // files under the target never reach the model.
+        const astOwner = modelToolOwnerKey(execCtx);
+        return await runAstGrepSearch({
+          pattern, lang, target: searchTarget, cwd: process.cwd(),
+          fileFilter: (rel) => !isSecretRelativePath(rel) && isModelPathReadableByOwner(rel, astOwner),
+        });
       }
 
       case 'ast_grep_rewrite': {
@@ -8790,7 +9089,14 @@ export async function executeServerTool(
         if (modelRepoSourceWriteDenied(searchTarget, execCtx)) return { error: 'Access denied — only the owner browser may rewrite files outside projects/.' };
         if (modelPathWriteDenied(searchTarget, execCtx)) return { error: 'Access denied — this project belongs to another browser.' };
         const lang = strField(toolArgs, 'Language') || undefined;
-        return await runAstGrepRewrite({ pattern, rewrite, lang, target: searchTarget, cwd: process.cwd() });
+        // Pass1 A05-M5: any matched file that is secret/foreign (or
+        // repo source for a non-owner) refuses the whole rewrite.
+        return await runAstGrepRewrite({
+          pattern, rewrite, lang, target: searchTarget, cwd: process.cwd(),
+          fileFilter: (rel) => !isSecretRelativePath(rel)
+            && !modelPathWriteDenied(rel, execCtx)
+            && !modelRepoSourceWriteDenied(rel, execCtx),
+        });
       }
 
       case 'rename_symbol': {
@@ -8865,9 +9171,14 @@ export async function executeServerTool(
           const candidate = await sessionProjectDir(execCtx.sessionId);
           if (candidate) baseDir = candidate;
         }
-        const cwd = cwdArg ? path.resolve(baseDir, cwdArg) : baseDir;
-        if (!isPathInside(baseDir, cwd)) return { error: "Access denied — run_command Cwd must stay inside the session project." };
-        const blocked = blockedCommandReason(cmd, baseDir, modelToolOwnerKey(execCtx));
+        // Pass1 A05-L4: canonicalize the cwd (a symlinked subdir
+        // passed the lexical check while pointing outside) and scan
+        // command paths against the ACTUAL cwd, not baseDir.
+        const cwdLexical = cwdArg ? path.resolve(baseDir, cwdArg) : baseDir;
+        if (!isPathInside(baseDir, cwdLexical)) return { error: "Access denied — run_command Cwd must stay inside the session project." };
+        const cwd = canonicalizePath(cwdLexical);
+        if (!isPathInside(canonicalizePath(baseDir), cwd)) return { error: "Access denied — run_command Cwd must stay inside the session project." };
+        const blocked = blockedCommandReason(cmd, cwd, modelToolOwnerKey(execCtx));
         if (blocked) return { error: `Command refused: ${blocked}.` };
         const waitMs = Math.min(Math.max(numField(toolArgs, 'WaitMsBeforeAsync') || 8000, 500), 15000);
 
@@ -9176,7 +9487,12 @@ export async function executeServerTool(
         // Non-React sessions pass through unchanged.
         const missingScaffold = await missingReactScaffold(owned.dir);
         if (missingScaffold) return { error: reactScaffoldGateMessage('install') };
-        const argv = ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--prefix', owned.dir, ...(toolArgs.IsDevDependency || toolArgs.isDev ? ['-D'] : []), ...stringPackages];
+        // Pass1 A05-H4: `npm install <pkg>` installs the WHOLE tree,
+        // so the existing package.json/lockfile/.npmrc must validate
+        // too, not only the requested specs.
+        const installRefusal = await validateInstallProject(owned.dir);
+        if (installRefusal) return { error: installRefusal };
+        const argv = ['install', '--ignore-scripts', '--no-audit', '--no-fund', `--registry=${NPM_REGISTRY_URL}`, '--prefix', owned.dir, ...(toolArgs.IsDevDependency || toolArgs.isDev ? ['-D'] : []), ...stringPackages];
 
         try {
           const { stdout } = await execHeavyChild('npm', argv, { cwd: owned.dir, timeout: 120000, env: installChildEnv(), label: 'npm install' });
@@ -9230,7 +9546,10 @@ export async function executeServerTool(
         // a shell string.
         const owned = await ownedSessionProjectDir(execCtx);
         if ('error' in owned) return { error: owned.error };
-        const { abs } = resolveSafePath(rawDir);
+        // Pass1 A05-L7: a relative subpath resolves against the
+        // SESSION project, not the repo root (resolveSafePath with
+        // the session id re-roots it there).
+        const { abs } = resolveSafePath(rawDir, false, execCtx?.sessionId, execCtx);
         const installDir = rawDir === '.' || rawDir === '' ? owned.dir : abs;
         if (!isPathInside(owned.dir, installDir)) {
           return { error: `install_applet_dependencies: path '${rawDir}' is outside your session project.` };
@@ -9283,6 +9602,9 @@ export async function executeServerTool(
         if ((await ensureScaffoldForInstall(installDir, execCtx?.sessionId ?? 'session')) === 'refused') {
           return { error: `Cannot install — package.json in ${installDir} is a broken symlink or foreign entry and no parseable package.json could be written. Remove or replace that package.json entry, then retry install_applet_dependencies.` };
         }
+        // Pass1 A05-H4: validate specs/lockfile/.npmrc before npm.
+        const installRefusal = await validateInstallProject(installDir);
+        if (installRefusal) return { error: installRefusal };
         // Post-install verification (BVF §3 step 1): exit 0 alone is not
         // success — every declared dependency must be present under this
         // dir's node_modules, or the install did not land here.
@@ -9298,7 +9620,7 @@ export async function executeServerTool(
             : null;
         };
         try {
-          const { stdout } = await execHeavyChild('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--prefix', installDir], { cwd: installDir, timeout: 120000, env: installChildEnv(), label: 'npm install' });
+          const { stdout } = await execHeavyChild('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', `--registry=${NPM_REGISTRY_URL}`, '--prefix', installDir], { cwd: installDir, timeout: 120000, env: installChildEnv(), label: 'npm install' });
           const depsError = await verifyDepsInstall();
           if (depsError) return { error: depsError };
           // BVF compile (plan §3 step 3a): a successful install changed
@@ -9329,7 +9651,7 @@ export async function executeServerTool(
             return { error: `npm install failed: ${firstMessage}`, stderr: firstStderr || undefined };
           }
           try {
-            const { stdout } = await execHeavyChild('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--legacy-peer-deps', '--prefix', installDir], { cwd: installDir, timeout: 120000, env: installChildEnv(), label: 'npm install' });
+            const { stdout } = await execHeavyChild('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--legacy-peer-deps', `--registry=${NPM_REGISTRY_URL}`, '--prefix', installDir], { cwd: installDir, timeout: 120000, env: installChildEnv(), label: 'npm install' });
             const depsError = await verifyDepsInstall();
             if (depsError) return { error: depsError };
             // BVF compile (plan §3 step 3a): same invalidation as the
@@ -9555,7 +9877,14 @@ export async function executeServerTool(
 
       case 'delete_dir': {
         const rawTarget = typeof toolArgs.DirectoryPath === 'string' ? toolArgs.DirectoryPath : '';
-        const { abs, relative, isSecret } = resolveSafePath(rawTarget);
+        // Bare '.'/'./' fails closed as the workspace root — session
+        // re-rooting must never turn it into "delete my whole project".
+        if (rawTarget.trim() === '.' || rawTarget.trim() === './' || rawTarget.trim() === '') {
+          return { error: 'Protected directory: cannot delete the workspace root' };
+        }
+        // Pass1 A05-L7: session re-root like sibling tools — a bare
+        // 'src' means the session's src, not a refusal at repo root.
+        const { abs, relative, isSecret } = resolveSafePath(rawTarget, false, execCtx?.sessionId, execCtx);
         if (!isPathInside(process.cwd(), abs)) return { error: "Access denied" };
         if (isSecret) return { error: `Access denied — secret path ${relative} cannot be deleted.` };
         // C3 (2026-12-02): the old guard listed '.' but path.relative(cwd,
@@ -9573,8 +9902,39 @@ export async function executeServerTool(
           return { error: `Protected directory: delete_dir only removes directories inside projects/ (got /${relSlash})` };
         }
         // R2 S01 H-1: ownership — a pairing may not delete another
-        // pairing's project directory.
+        // pairing's project directory. (An existing legacy session
+        // dir cannot be first-use-claimed by a stranger:
+        // ensureSessionAccess treats stored data as legacy-owned.)
         if (modelPathWriteDenied(relSlash, execCtx)) return { error: "Access denied — this project belongs to another browser." };
+        // Pass1 A05-M4: Force used to wipe a directory containing
+        // .env / key files / protected configs without ever looking
+        // inside. Refuse when the tree contains a secret (bounded,
+        // fail-closed walk) or a protected basename anywhere.
+        if (await dirContainsSecret(abs, 2000)) {
+          return { error: `Access denied — /${relSlash} contains secret files and cannot be deleted as a directory. Delete the ordinary files individually.` };
+        }
+        {
+          let protectedSeen = 0;
+          let protectedFound: string | null = null;
+          const scanProtected = async (dir: string): Promise<void> => {
+            if (protectedFound) return;
+            const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => null);
+            if (!entries) return;
+            for (const e of entries) {
+              if (++protectedSeen > 2000) { protectedFound = '(tree too large to verify)'; return; }
+              if (['server.ts', 'package-lock.json'].includes(e.name.toLowerCase())) {
+                protectedFound = e.name;
+                return;
+              }
+              if (e.isDirectory() && e.name !== 'node_modules') await scanProtected(path.join(dir, e.name));
+              if (protectedFound) return;
+            }
+          };
+          await scanProtected(abs);
+          if (protectedFound) {
+            return { error: `Access denied — /${relSlash} contains a protected file (${protectedFound}) and cannot be deleted as a directory.` };
+          }
+        }
         // The tool promises Force gates recursion: without it, a non-empty
         // directory is refused instead of silently wiped.
         const force = Boolean(toolArgs.Force);
@@ -9641,6 +10001,13 @@ export async function executeServerTool(
           if (await dirContainsSecret(safeSrc.abs)) return { error: 'Access denied — secret files cannot be moved.' };
         }
 
+        // Pass1 A05-L7: rename silently overwrote an existing
+        // destination file. Refuse — the caller deletes it first or
+        // picks another name, on purpose.
+        const destStat = await fs.lstat(safeDest.abs).catch(() => null);
+        if (destStat) {
+          return { error: `Destination /${safeDest.relative} already exists — move will not overwrite it. Delete it first or choose a different destination.` };
+        }
         await fs.mkdir(path.dirname(safeDest.abs), { recursive: true });
         await fs.rename(safeSrc.abs, safeDest.abs);
         return { success: true, from: src, to: dest };
@@ -9650,24 +10017,40 @@ export async function executeServerTool(
         const toolArgs = args as Record<string, unknown>;
         const query = (typeof toolArgs.query === 'string' ? toolArgs.query : '').trim();
         if (!query) return { error: "Query is required" };
+        // Pass1 A17-M7: per-turn search budget.
+        const budgetRefusal = spendWebToolBudget(execCtx, 'search');
+        if (budgetRefusal) return { error: budgetRefusal };
+        // Pass1 A17-L2: `domain` was declared but never read. A valid
+        // hostname restricts the search via site:; anything else is
+        // ignored rather than spliced into the query raw.
+        const domainRaw = (typeof toolArgs.domain === 'string' ? toolArgs.domain : '').trim().toLowerCase();
+        const domain = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(domainRaw) ? domainRaw : '';
+        const effectiveQuery = domain ? `${query} site:${domain}` : query;
         // One shared implementation (server/agent/webSearch.ts): worker
         // multi-provider chain first, then SearXNG, DuckDuckGo, Wikipedia.
         // The old inline DDG-instant + Wikipedia code returned nothing for
         // prices, news and "latest" queries, so search usually failed.
-        const outcome = await searchWeb(query);
-        const results = outcome.results.slice(0, 6);
+        // Pass1 A17-H2 (model-tool side): only owner turns may wake
+        // the worker / burn its search keys.
+        const outcome = await searchWeb(effectiveQuery, {
+          noWorker: !isOwnerKey(modelToolOwnerKey(execCtx)),
+        });
+        // Pass1 A17-L2: count/results/message all describe the same
+        // result set (was slice(0,6) vs a message listing up to 8).
         return {
-          query,
-          count: results.length,
-          results,
-          message: formatSearchResults(outcome, query),
+          query: effectiveQuery,
+          provider: outcome.provider,
+          count: outcome.results.length,
+          results: outcome.results,
+          message: formatSearchResults(outcome, effectiveQuery),
         };
       }
 
       case 'git_status': {
         try {
-          const { stdout: branch } = await execPromise('git branch --show-current || echo "main"', { cwd: process.cwd() });
-          const { stdout: status } = await execPromise('git status -s || echo ""', { cwd: process.cwd() });
+          // Pass1 A05-M1: scrubbed + git-hardened env.
+          const { stdout: branch } = await execPromise('git branch --show-current || echo "main"', { cwd: process.cwd(), env: gitHardenedEnv(), timeout: 15000 });
+          const { stdout: status } = await execPromise('git status -s || echo ""', { cwd: process.cwd(), env: gitHardenedEnv(), timeout: 15000 });
           // R3 S01 M-1: git status is repo-wide — filter to the caller's own
           // paths so a turn never learns another pairing's session ids or
           // changed files (the legacy owner sees the full output).
@@ -9682,7 +10065,7 @@ export async function executeServerTool(
 
       case 'git_diff': {
         try {
-          const { stdout } = await execPromise('git diff || echo ""', { cwd: process.cwd() });
+          const { stdout } = await execPromise('git diff || echo ""', { cwd: process.cwd(), env: gitHardenedEnv(), timeout: 15000 });
           // R3 S01 M-1: git diff is repo-wide — drop file sections that
           // belong to another pairing's session project (same rule as the
           // HTTP git-diff route; the legacy owner sees the full diff).
@@ -9694,38 +10077,64 @@ export async function executeServerTool(
       }
 
       case 'detect_secrets': {
+        // Pass1 A05-M2: owner-only, and the report carries
+        // file/line/pattern ONLY. The old case had no owner gate and
+        // returned an 80-char preview of every secret-pattern line in
+        // src/ to any pairing — the preview WAS the secret. The walk
+        // is bounded and symlink-safe (a FIFO or a link to /dev/zero
+        // could hang it; symlinked files were followed).
+        const detectRefusal = modelToolOwnerRefusal(execCtx);
+        if (detectRefusal) return { error: `detect_secrets is ${detectRefusal}` };
         try {
-          const secretPatterns = [
-            /(?:api[_-]?key|secret|token|password|auth|bearer)\s*[:=]\s*['"][a-zA-Z0-9_-]{16,}['"]/gi
-          ];
-          const getFilesRecursively = async (dir: string): Promise<string[]> => {
-            const entries = await fs.readdir(dir, { withFileTypes: true });
-            const files = await Promise.all(entries.map(async (entry) => {
-              const resPath = path.resolve(dir, entry.name);
-              if (['node_modules', 'dist', '.git'].includes(entry.name)) return [];
-              return entry.isDirectory() ? getFilesRecursively(resPath) : [resPath];
-            }));
-            return files.flat();
-          };
+          // No /g flag: a global regex keeps lastIndex across test()
+          // calls and systematically misses the line after a hit.
+          const secretPattern = /(?:api[_-]?key|secret|token|password|auth|bearer)\s*[:=]\s*['"][a-zA-Z0-9_-]{16,}['"]/i;
           const srcDir = path.resolve(process.cwd(), 'src');
-          const files = await getFilesRecursively(srcDir);
-          const detected: Array<{ file: string; line: number; preview: string }> = [];
-          for (const file of files) {
-            const content = await fs.readFile(file, 'utf-8');
-            const lines = content.split('\n');
-            lines.forEach((line, index) => {
-              for (const pattern of secretPatterns) {
-                if (pattern.test(line) && !line.includes('process.env')) {
-                  detected.push({
-                    file: path.relative(process.cwd(), file),
-                    line: index + 1,
-                    preview: line.trim().slice(0, 80)
-                  });
-                }
+          const detected: Array<{ file: string; line: number; pattern: string }> = [];
+          let entriesSeen = 0;
+          let filesScanned = 0;
+          let bytesScanned = 0;
+          let truncated = false;
+          const walk = async (dir: string): Promise<void> => {
+            if (truncated) return;
+            const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+            for (const entry of entries) {
+              if (++entriesSeen > 5000 || filesScanned > 2000 || bytesScanned > 20_000_000) {
+                truncated = true;
+                return;
               }
-            });
-          }
-          return { safe: detected.length === 0, detectedCount: detected.length, detected };
+              if (['node_modules', 'dist', '.git'].includes(entry.name) || isSecretDirName(entry.name)) continue;
+              const full = path.join(dir, entry.name);
+              const lst = await fs.lstat(full).catch(() => null);
+              if (!lst || lst.isSymbolicLink()) continue; // never follow links
+              if (lst.isDirectory()) {
+                await walk(full);
+              } else if (lst.isFile()) {
+                if (lst.size > 1_000_000) continue;
+                filesScanned += 1;
+                bytesScanned += lst.size;
+                const content = await fs.readFile(full, 'utf-8').catch(() => '');
+                const lines = content.split('\n');
+                lines.forEach((line, index) => {
+                  if (secretPattern.test(line) && !line.includes('process.env')) {
+                    detected.push({
+                      file: path.relative(process.cwd(), full),
+                      line: index + 1,
+                      pattern: 'apiKey|secret|token|password|auth|bearer assignment',
+                    });
+                  }
+                });
+              }
+              if (truncated) return;
+            }
+          };
+          await walk(srcDir);
+          return {
+            safe: detected.length === 0,
+            detectedCount: detected.length,
+            detected: detected.slice(0, 100),
+            ...(truncated ? { truncated: true, note: 'Scan stopped at its entry/file/byte budget — results may be incomplete.' } : {}),
+          };
         } catch (err: unknown) {
           return { error: err instanceof Error ? err.message : String(err) };
         }
@@ -9734,7 +10143,7 @@ export async function executeServerTool(
       case 'generate_image': {
         const toolArgs = args as Record<string, unknown>;
         const prompt = (typeof toolArgs.Prompt === 'string' && toolArgs.Prompt) || (typeof toolArgs.prompt === 'string' && toolArgs.prompt) || 'Modern web application interface';
-        const rawName = (typeof toolArgs.ImageName === 'string' && toolArgs.ImageName ? toolArgs.ImageName : `img_${crypto.randomUUID()}`).replace(/[^a-zA-Z0-9_-]/g, '_');
+        const rawName = (typeof toolArgs.ImageName === 'string' && toolArgs.ImageName ? toolArgs.ImageName : 'image').replace(/[^a-zA-Z0-9_-]/g, '_');
         // Free-only image generation (R1 H1/H2): the only image leg is
         // an EXPLICITLY configured external FreeLLMAPI endpoint. The
         // embedded router has no free image backend (its
@@ -9744,6 +10153,11 @@ export async function executeServerTool(
         // sent to it. There is no Gemini fallback: gemini-2.5-flash-image
         // is a paid Nano Banana model with no free API tier, so calling
         // it would silently spend on the user's key.
+        // Pass1 A05-M8: storage mirrors generate_image_pollinations —
+        // 10 MB stream cap, content-type check, quota/TTL prune,
+        // session-scoped unique filename (ImageName is only a prefix;
+        // the old exact-name write let any pairing overwrite another's
+        // asset), canonicalized output dir.
         const freeLlmKey = (process.env.FREE_LLM_API_KEY || '').trim();
         const freeLlmImageUrl = (process.env.FREE_LLM_API_URL || '').trim();
         if (freeLlmKey && freeLlmImageUrl) {
@@ -9765,38 +10179,47 @@ export async function executeServerTool(
               signal: AbortSignal.timeout(120000),
             });
             if (imgRes.ok) {
-              const contentType = imgRes.headers.get('content-type') || '';
-              const outDir = path.resolve(process.cwd(), 'public', 'generated');
-              await fs.mkdir(outDir, { recursive: true });
+              const contentType = (imgRes.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+              const save = async (buf: Buffer, ext: string) => {
+                const saved = await saveGeneratedImage(buf, ext, { sessionId: execCtx?.sessionId, namePrefix: rawName });
+                if ('error' in saved) return { error: saved.error, prompt };
+                return { imageUrl: saved.url, prompt, description: `Generated image asset saved to ${saved.url} (FreeLLMAPI)` };
+              };
               if (contentType.includes('application/json')) {
-                const json: unknown = await imgRes.json();
+                // Capped JSON read — a b64 payload is ~4/3 the image.
+                const jsonBuf = await readCappedImageBody(imgRes, MAX_GENERATED_IMAGE_BYTES * 2);
+                if (!jsonBuf) return { error: 'Image provider returned an oversized response.', prompt };
+                const json: unknown = JSON.parse(jsonBuf.toString('utf-8')) as unknown;
                 const data: unknown = typeof json === 'object' && json !== null ? (json as Record<string, unknown>).data : undefined;
                 const item: unknown = Array.isArray(data) ? data[0] : undefined;
                 const itemRec: Record<string, unknown> | null = typeof item === 'object' && item !== null ? item as Record<string, unknown> : null;
                 if (itemRec && typeof itemRec.b64_json === 'string' && itemRec.b64_json) {
-                  const fileName = `${rawName}.png`;
-                  await fs.writeFile(path.join(outDir, fileName), Buffer.from(itemRec.b64_json, 'base64'));
-                  return { imageUrl: `/generated/${fileName}`, prompt, description: `Generated image asset saved to /generated/${fileName} (FreeLLMAPI)` };
+                  if (itemRec.b64_json.length > MAX_GENERATED_IMAGE_BYTES * 1.4) {
+                    return { error: 'Image provider returned an image over the 10 MB cap.', prompt };
+                  }
+                  return await save(Buffer.from(itemRec.b64_json, 'base64'), 'png');
                 }
                 if (itemRec && typeof itemRec.url === 'string' && itemRec.url) {
                   // R3 S01 M-3: provider-returned URL, redirect-safe.
-                  const binRes = await fetchAllowlisted(itemRec.url, { signal: AbortSignal.timeout(60000) });
+                  // Pass1 A17-L4: standard ports only.
+                  const binRes = await fetchAllowlisted(itemRec.url, { signal: AbortSignal.timeout(60000), allowedPorts: [80, 443] });
                   if (binRes.ok) {
-                    const buf = Buffer.from(await binRes.arrayBuffer());
-                    const fileName = `${rawName}.png`;
-                    await fs.writeFile(path.join(outDir, fileName), buf);
-                    return { imageUrl: `/generated/${fileName}`, prompt, description: `Generated image asset saved to /generated/${fileName} (FreeLLMAPI)` };
+                    const binType = (binRes.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+                    const ext = IMAGE_EXT_BY_CONTENT_TYPE[binType];
+                    if (!ext) return { error: `Image provider returned a non-image response (${binType || 'no content-type'}).`, prompt };
+                    const buf = await readCappedImageBody(binRes);
+                    if (!buf) return { error: 'Image provider returned an image over the 10 MB cap.', prompt };
+                    return await save(buf, ext);
                   }
                 }
-              } else if (contentType.startsWith('image/')) {
-                const buf = Buffer.from(await imgRes.arrayBuffer());
-                const ext = contentType.includes('jpeg') ? 'jpg' : 'png';
-                const fileName = `${rawName}.${ext}`;
-                await fs.writeFile(path.join(outDir, fileName), buf);
-                return { imageUrl: `/generated/${fileName}`, prompt, description: `Generated image asset saved to /generated/${fileName} (FreeLLMAPI)` };
+              } else if (IMAGE_EXT_BY_CONTENT_TYPE[contentType]) {
+                const buf = await readCappedImageBody(imgRes);
+                if (!buf) return { error: 'Image provider returned an image over the 10 MB cap.', prompt };
+                return await save(buf, IMAGE_EXT_BY_CONTENT_TYPE[contentType] as string);
               }
             } else {
               console.warn('FreeLLMAPI image generation failed, falling through:', imgRes.status);
+              void imgRes.body?.cancel().catch(() => undefined);
             }
           } catch (imgErr: unknown) {
             console.warn('FreeLLMAPI image generation fallback:', imgErr instanceof Error ? imgErr.message : String(imgErr));
@@ -9956,6 +10379,9 @@ export async function executeServerTool(
         const toolArgs = args as Record<string, unknown>;
         const targetUrl = (typeof toolArgs.url === 'string' ? toolArgs.url : '').trim();
         if (!targetUrl) return { error: "URL is required" };
+        // Pass1 A17-M7: per-turn fetch budget.
+        const budgetRefusal = spendWebToolBudget(execCtx, 'fetch');
+        if (budgetRefusal) return { url: targetUrl, error: budgetRefusal, success: false };
         // R2 S01 L-3 + R3 S01 M-3: SSRF allowlist, redirect-safe — the
         // initial URL and every redirect target are re-validated, so a
         // public URL may not 302 to a private/loopback host. R4 S01 F4:
@@ -9963,22 +10389,34 @@ export async function executeServerTool(
         // — it used to attach it for the site's own host, so an
         // unfettered webFetch of https://<site>/api/… read the owner's
         // data through the server's own API as the legacy owner.
-        // fetchAllowlisted refuses before either fetch below.
+        // Pass1 A17-H1: the TARGET is refusal-checked before the Jina
+        // proxy leg (jinaReaderUrl) — the old code checked only the
+        // r.jina.ai URL, so a private/metadata target was fetched by
+        // the proxy and embedded credentials were sent to it verbatim.
+        // A refusal is final: no fall-through to the direct leg.
+        // Pass1 A17-L4: standard ports only on both legs.
+        // Pass1 A17-M5: returned page text is wrapped as untrusted data.
+        const jina = await jinaReaderUrl(targetUrl);
+        if ('refusal' in jina) {
+          return { url: targetUrl, error: jina.refusal, success: false };
+        }
         try {
-          const jinaUrl = `https://r.jina.ai/${targetUrl}`;
-          const jinaRes = await fetchAllowlisted(jinaUrl, {
+          const jinaRes = await fetchAllowlisted(jina.url, {
             headers: {
               'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
               'Accept': 'text/plain,text/markdown,*/*',
             },
             signal: AbortSignal.timeout(10000),
+            allowedPorts: [80, 443],
           });
           if (jinaRes.ok) {
             const capped = await readCappedBodyText(jinaRes, WEB_FETCH_MAX_BYTES);
             const markdown = capped.text;
             if (markdown && markdown.length > 80) {
-              return { url: targetUrl, format: "markdown", data: markdown.slice(0, 16000), success: true, ...(capped.truncated ? { truncated: true } : {}) };
+              return { url: targetUrl, format: "markdown", data: wrapUntrustedWebContent(markdown.slice(0, 16000), stripUrlCredentials(targetUrl)), success: true, ...(capped.truncated ? { truncated: true } : {}) };
             }
+          } else {
+            void jinaRes.body?.cancel().catch(() => undefined);
           }
         } catch { /* Jina failed — try a direct fetch */ }
 
@@ -9989,12 +10427,13 @@ export async function executeServerTool(
           // /api/* as the legacy owner. Without it the fetch carries no
           // credentials (and the server lock is removed, so no token
           // exists to attach at all).
-          const res = await fetchAllowlisted(targetUrl, { headers: selfFetchHeaders(targetUrl, execCtx, true), signal: AbortSignal.timeout(8000) });
+          const res = await fetchAllowlisted(stripUrlCredentials(targetUrl), { headers: selfFetchHeaders(targetUrl, execCtx, true), signal: AbortSignal.timeout(8000), allowedPorts: [80, 443] });
           // M10: an HTTP error page is not a successful fetch — the old
           // code returned success:true with the error page as content,
           // so the model could quote it as the site's real content.
           // (Mirrors the Jina branch's res.ok check above.)
           if (!res.ok) {
+            void res.body?.cancel().catch(() => undefined);
             return { url: targetUrl, error: `HTTP ${String(res.status)}${res.statusText ? ` ${res.statusText}` : ''} fetching ${targetUrl}`, success: false };
           }
           const capped = await readCappedBodyText(res, WEB_FETCH_MAX_BYTES);
@@ -10002,7 +10441,7 @@ export async function executeServerTool(
           const cleaned = rawHtml
             .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '')
             .replace(/<style\b[^<]*(?:(?!<\/style>)<[^<]*)*<\/style>/gi, '');
-          return { url: targetUrl, format: "html", data: cleaned.slice(0, 14000), success: true, ...(capped.truncated ? { truncated: true } : {}) };
+          return { url: targetUrl, format: "html", data: wrapUntrustedWebContent(cleaned.slice(0, 14000), stripUrlCredentials(targetUrl)), success: true, ...(capped.truncated ? { truncated: true } : {}) };
         } catch (err: unknown) {
           const message = err instanceof Error ? err.message : '';
           if (isSsrfRefusal(err)) return { url: targetUrl, error: message, success: false };
@@ -10091,22 +10530,26 @@ export async function executeServerTool(
         if (!isModelPathReadableByOwner(relative, modelToolOwnerKey(execCtx))) return { error: 'Access denied — this project belongs to another browser.' };
 
         if (typeof toolArgs.ProposedContent === 'string') {
-          const tmpDir = path.join('/tmp', `nexus_diff_${String(Date.now())}`);
-          await fs.mkdir(tmpDir, { recursive: true });
+          // Pass1 A05-L5/M1: mkdtemp (the predictable name + recursive
+          // mkdir followed a pre-planted symlink) and scrubbed env.
+          if (toolArgs.ProposedContent.length > FILE_TOOL_WRITE_MAX_BYTES) {
+            return { error: `ProposedContent too large to diff in one call (cap ${String(FILE_TOOL_WRITE_MAX_BYTES)} characters).` };
+          }
+          const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'nexus_diff_'));
           const proposedPath = path.join(tmpDir, 'proposed');
           await fs.writeFile(proposedPath, toolArgs.ProposedContent, 'utf-8');
           try {
             // argv array: the old `diff -u "${abs}" ...` shell string
             // executed $(...) in a crafted TargetFile. diff exits 1 when
             // the files differ, so its stdout is read from the rejection.
-            const { stdout } = await execFilePromise('diff', ['-u', abs, proposedPath], { cwd: process.cwd() }).catch((e: unknown) => ({ stdout: typeof e === 'object' && e !== null && 'stdout' in e && typeof e.stdout === 'string' ? e.stdout : '' }));
+            const { stdout } = await execFilePromise('diff', ['-u', abs, proposedPath], { cwd: process.cwd(), env: scrubbedChildEnv(), timeout: 15000, maxBuffer: 2_000_000 }).catch((e: unknown) => ({ stdout: typeof e === 'object' && e !== null && 'stdout' in e && typeof e.stdout === 'string' ? e.stdout : '' }));
             return { file: `/${relative}`, diff: stdout.trim() || 'No differences detected.' };
           } finally {
             await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
           }
         } else {
           try {
-            const { stdout } = await execFilePromise('git', ['diff', '--', relative], { cwd: process.cwd() });
+            const { stdout } = await execFilePromise('git', ['diff', '--', relative], { cwd: process.cwd(), env: gitHardenedEnv(), timeout: 15000, maxBuffer: 2_000_000 });
             return { file: `/${relative}`, diff: stdout.trim() || 'No uncommitted git diff for this file.' };
           } catch (err: unknown) {
             return { error: err instanceof Error ? err.message : String(err) };
@@ -10203,6 +10646,11 @@ export async function executeServerTool(
         if (toolArgs.platform && platformText.toLowerCase() !== 'web') {
           return { error: "Only the 'web' platform is supported for Firebase wiring (built web apps). Android native setup is not supported by this agent." };
         }
+        // Pass1 A05-M7: session + ownership required — the old call
+        // delegated with a bare sessionId (or none, writing into
+        // projects/ itself) and no ownership check.
+        const ownedFb = await ownedSessionProjectDir(execCtx);
+        if ('error' in ownedFb) return { error: ownedFb.error };
         const result = await addFirebaseToProject(execCtx?.sessionId);
         if (!result.success) return { error: result.error || 'Firebase setup failed.' };
         return {
@@ -10221,11 +10669,19 @@ export async function executeServerTool(
         // "deployed" claim.
         const toolArgs = args as Record<string, unknown>;
         const rulesText = String(toolArgs.rules);
+        // Pass1 A05-M7: owned session dir only, canonicalized, with
+        // the directory created — the old lexical path wrote into
+        // projects/ itself (or a foreign session) with no ownership
+        // check and no mkdir.
+        const ownedDeploy = await ownedSessionProjectDir(execCtx);
+        if ('error' in ownedDeploy) return { error: ownedDeploy.error };
         if (toolArgs.rules) {
-          const dirName = execCtx?.sessionId
-            ? `projects/${execCtx.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}`
-            : 'projects';
-          await fs.writeFile(path.resolve(process.cwd(), dirName, 'firestore.rules'), rulesText, 'utf-8');
+          const rulesPath = canonicalizePath(path.join(ownedDeploy.dir, 'firestore.rules'));
+          if (!isPathInside(canonicalizePath(ownedDeploy.dir), rulesPath)) {
+            return { error: 'Access denied — firestore.rules resolves outside the session project.' };
+          }
+          await fs.mkdir(path.dirname(rulesPath), { recursive: true });
+          await fs.writeFile(rulesPath, rulesText, 'utf-8');
         }
         const deploy = await deployFirebaseHosting(execCtx?.sessionId);
         if (deploy.status === 'live') {
@@ -10371,10 +10827,16 @@ export async function executeServerTool(
         if (ownerRefusal) return { error: `cloudsql_update_schema is ${ownerRefusal}` };
         const toolArgs = args as Record<string, unknown>;
         const schemaRel = (typeof toolArgs.schemaPath === 'string' && toolArgs.schemaPath) || 'src/db/schema.ts';
-        const schemaPath = path.resolve(process.cwd(), schemaRel);
-        if (!isPathInside(process.cwd(), schemaPath)) return { error: 'Access denied — schemaPath must stay inside the workspace.' };
+        // Pass1 A05-M7: canonicalize — a symlinked parent/file wrote
+        // through to wherever the link pointed. Protected basenames
+        // are refused too, and the result reports the relative path.
+        const schemaPath = canonicalizePath(path.resolve(process.cwd(), schemaRel));
+        if (!isPathInside(canonicalizePath(process.cwd()), schemaPath)) return { error: 'Access denied — schemaPath must stay inside the workspace.' };
         const schemaRelative = path.relative(process.cwd(), schemaPath).replace(/\\/g, '/');
         if (isSecretRelativePath(schemaRelative)) return { error: 'Access denied — secret files cannot be written as a schema.' };
+        if (['server.ts', 'package.json', 'package-lock.json', 'vite.config.ts', 'tsconfig.json'].includes(path.basename(schemaRelative).toLowerCase())) {
+          return { error: 'Access denied — protected files cannot be written as a schema.' };
+        }
         if (modelRepoSourceWriteDenied(schemaRelative, execCtx)) return { error: 'Access denied — only the owner browser may write files outside projects/.' };
         try {
           await fs.access(schemaPath);
@@ -10382,12 +10844,12 @@ export async function executeServerTool(
           // its contents was validated, so "verified" was a lie, and
           // the message hardcoded src/db/schema.ts even for a custom
           // schemaPath. Name the real path and say what was checked.
-          return { success: true, schemaPath, message: `Schema file exists at ${schemaRel}` };
+          return { success: true, schemaPath: schemaRelative, message: `Schema file exists at ${schemaRel}` };
         } catch {
           await fs.mkdir(path.dirname(schemaPath), { recursive: true });
           const boilerplate = `import { pgTable, text, serial, timestamp } from 'drizzle-orm/pg-core';\n\nexport const items = pgTable('items', {\n  id: serial('id').primaryKey(),\n  name: text('name').notNull(),\n  createdAt: timestamp('created_at').defaultNow(),\n});\n`;
           await fs.writeFile(schemaPath, boilerplate, 'utf-8');
-          return { success: true, schemaPath, message: `Initialized schema boilerplate in ${schemaRel}` };
+          return { success: true, schemaPath: schemaRelative, message: `Initialized schema boilerplate in ${schemaRel}` };
         }
       }
 

@@ -54,6 +54,8 @@ import { googleUidForPairing } from './googleSignIn.ts';
 import { executeMcpTool, mcpCallBudgetRemaining, type McpTurnContext } from '../mcp/tools.ts';
 import { normalizePairingId } from './googleSignIn.ts';
 import { isGitHubWriteAllowed, resolveGitHubAllowedRepos } from '../mcp/servers/github.ts';
+import { isSafePublishPath } from './secretDenyList.ts';
+import { containsKeyMaterial } from './githubPush.ts';
 
 /** Names a repo as "owner/name". */
 export interface RepoWorkRepoParts {
@@ -332,15 +334,7 @@ function capPublishText(text: string, max: number, label: string): string {
  * on merge — it deserves a human review, not a silent push).
  */
 export function isSafeRepoWorkPushPath(filePath: string): boolean {
-  if (typeof filePath !== 'string') return false;
-  // L3: never trim a push path into a different file.
-  if (filePath !== filePath.trim()) return false;
-  const clean = filePath.replace(/\\/g, '/');
-  if (!clean || clean.startsWith('/') || /^[A-Za-z]:\//.test(clean)) return false;
-  const segments = clean.split('/');
-  if (segments.some((s) => s === '' || s === '.' || s === '..')) return false;
-  if (clean.toLowerCase().startsWith('.github/workflows/')) return false;
-  return true;
+  return isSafePublishPath(filePath);
 }
 
 export interface RepoWorkPublishResult {
@@ -477,6 +471,12 @@ export async function publishRepoWorkChange(
     if (!file || typeof file.path !== 'string' || !file.path.trim()
       || typeof file.content !== 'string') {
       throw new Error('Repo-work publish refused: every file needs a non-empty path and a string content.');
+    }
+    // Pass1 A10-H2/M2: key material in the CONTENT is refused too.
+    if (typeof file.content === 'string' && containsKeyMaterial(file.content)) {
+      throw new Error(
+        `Repo-work publish refused: ${JSON.stringify(file.path)} contains key material (a private key or provider token shape) — remove it and use an env var/secret store. Nothing was pushed.`,
+      );
     }
     if (!isSafeRepoWorkPushPath(file.path)) {
       throw new Error(

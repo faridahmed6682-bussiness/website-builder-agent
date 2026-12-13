@@ -424,6 +424,13 @@ function sanitizeProjectPath(filePath: string): string | null {
   // consults the shared deny-list; Bolt was the bypass.
   if (isArchiveExcludedBasename(joined)) return null;
   if (clean.some((seg) => isSecretDirName(seg))) return null;
+  // Pass1 A05-M6: protected basenames — server.ts / package-lock.json
+  // are never bolt-written anywhere. Session config files
+  // (package.json / tsconfig.json / vite.config.ts) stay writable:
+  // the executor now requires an owned session, so they land in the
+  // caller's own project, which is the normal bolt flow.
+  const base = (clean[clean.length - 1] || '').toLowerCase();
+  if (base === 'server.ts' || base === 'package-lock.json') return null;
   return joined;
 }
 

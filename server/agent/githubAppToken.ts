@@ -94,8 +94,32 @@ function parseInstallations(body: unknown): InstallationRecord[] {
 export async function resolveGitHubAppInstallationId(owner: string): Promise<number> {
   const envIdRaw = (process.env.GITHUB_APP_INSTALLATION_ID || '').trim();
   const envId = /^\d+$/.test(envIdRaw) ? Number(envIdRaw) : NaN;
-  if (Number.isInteger(envId) && envId > 0) return envId;
   const cfg = getWorkerConfig();
+  if (Number.isInteger(envId) && envId > 0) {
+    // Pass1 A10-L1: the env id used to be used for ANY owner — a
+    // token for the owner's installation minted while importing
+    // someone else's repo. When the worker knows which account the
+    // env installation belongs to and it is not this owner, refuse.
+    // (Unknown/unrecorded stays allowed: the env id is the
+    // operator's assertion, and the worker list is webhook-fed.)
+    if (cfg) {
+      try {
+        const { body } = await workerFetchWithFallback(cfg, '/api/github/installations', {}, WORKER_TIMEOUT_MS);
+        if (isRecord(body) && body.ok !== false) {
+          const known = parseInstallations(body).find((i) => i.installationId === envId);
+          if (known?.accountLogin && known.accountLogin.toLowerCase() !== owner.toLowerCase()) {
+            throw new Error(
+              `GITHUB_APP_INSTALLATION_ID belongs to ${known.accountLogin}, not ${owner} — refusing to mint that installation's token for ${owner}.`,
+            );
+          }
+        }
+      } catch (err: unknown) {
+        if (err instanceof Error && /refusing to mint/.test(err.message)) throw err;
+        // Worker list unreachable — env assertion stands.
+      }
+    }
+    return envId;
+  }
   if (!cfg) {
     throw new Error(
       'No GitHub App installation id is configured and the browser worker is not configured (BROWSER_WORKER_URL / BROWSER_WORKER_KEY), so no installation token can be minted. Set GITHUB_APP_INSTALLATION_ID or configure the browser worker.',

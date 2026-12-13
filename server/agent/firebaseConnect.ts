@@ -34,6 +34,26 @@ import path from 'path';
 import crypto from 'crypto';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
+import { canonicalizePath } from './pathSafety.ts';
+import { scrubbedChildEnv } from './childEnv.ts';
+
+/** Pass1 A05-M7: the session project dir for Firebase wiring —
+ * session required (the old no-session path wrote into projects/
+ * itself), canonicalized inside projects/ (a symlinked session dir
+ * escaping projects/ is refused). Ownership is checked by the
+ * executor before delegating. */
+function firebaseProjectDir(sessionId?: string): { dir: string; dirName: string } | { error: string } {
+  if (!sessionId || !/^[A-Za-z0-9_-]+$/.test(sessionId)) {
+    return { error: 'Firebase setup needs a chat session project — open a chat and ask there so files land in your own project.' };
+  }
+  const dirName = `projects/${sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+  const dir = canonicalizePath(path.resolve(process.cwd(), dirName));
+  const projectsRoot = canonicalizePath(path.resolve(process.cwd(), 'projects'));
+  if (!dir.startsWith(projectsRoot + path.sep)) {
+    return { error: 'Access denied — the session project resolves outside projects/.' };
+  }
+  return { dir, dirName };
+}
 
 const execFileAsync = promisify(execFile);
 
@@ -636,8 +656,11 @@ export async function addFirebaseToProject(sessionId?: string): Promise<{
       error: readError || 'Firebase is not connected yet. Click "Connect Firebase" once and paste the Firebase web config (or google-services.json), then try again.',
     };
   }
-  const dirName = sessionId ? `projects/${sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}` : 'projects';
-  const dir = path.resolve(process.cwd(), dirName);
+  const resolvedDir = firebaseProjectDir(sessionId);
+  if ('error' in resolvedDir) {
+    return { success: false, projectId: config.projectId, filesWritten: [], needsInstall: false, error: resolvedDir.error };
+  }
+  const { dir, dirName } = resolvedDir;
   try {
     await fs.stat(path.join(dir, 'index.html'));
   } catch {
@@ -725,16 +748,22 @@ export async function deployFirebaseHosting(sessionId?: string): Promise<
       ],
     };
   }
-  const dirName = sessionId ? `projects/${sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}` : 'projects';
-  const dir = path.resolve(process.cwd(), dirName);
+  const resolvedDir = firebaseProjectDir(sessionId);
+  if ('error' in resolvedDir) {
+    return { status: 'error', projectId: config.projectId, error: resolvedDir.error };
+  }
+  const { dir } = resolvedDir;
   try {
     // R-LOW-1: argv array via execFile — the token used to be interpolated
     // into a shell string (only quotes stripped), so a crafted token could
     // execute arbitrary shell. As an argv value it can never become code.
+    // Pass1 A05-M1: scrubbed env; the token rides in the env
+    // (firebase-tools reads FIREBASE_TOKEN itself), never in argv
+    // where /proc/<pid>/cmdline exposes it.
     const { stdout, stderr } = await execFileAsync(
       'npx',
-      ['-y', 'firebase-tools@latest', 'deploy', '--only', 'hosting', '--token', token, '--non-interactive'],
-      { cwd: dir, timeout: 300000, maxBuffer: 1024 * 1024 },
+      ['-y', 'firebase-tools@latest', 'deploy', '--only', 'hosting', '--non-interactive'],
+      { cwd: dir, timeout: 300000, maxBuffer: 1024 * 1024, env: { ...scrubbedChildEnv(), FIREBASE_TOKEN: token } },
     );
     const out = `${stdout}\n${stderr}`.slice(-3000);
     const urlMatch = out.match(/https:\/\/[a-z0-9-]+\.web\.app/g);

@@ -10,7 +10,7 @@ import type { Octokit } from 'octokit';
 import { loadOctokit } from './lazyDeps.ts';
 import { getGitHubConnection, getGitHubToken, normalizePairingId } from './githubAuth.ts';
 import { isOwnerPairing } from './pairingRegistry.ts';
-import { isArchiveExcludedBasename } from './secretDenyList.ts';
+import { isArchiveExcludedBasename, isSecretDirName, isSecretPath } from './secretDenyList.ts';
 
 export interface PushFileInput {
   /** Repo-relative path, e.g. "index.html" or "assets/style.css". */
@@ -110,6 +110,14 @@ export function sanitizeRepoPath(raw: string): string | null {
   const segments = p.split('/');
   if (segments.some((s) => s === '..' || s === '.git')) return null;
   if (segments.some((s) => /secret|credential/i.test(s))) return null;
+  // Pass1 A10-M2: secret-store DIRECTORIES (.aws/credentials,
+  // .docker/config.json, .kube/config) — the basename checks below
+  // never saw them. And A10-M1: .github/workflows/* is executable
+  // CI config; direct model pushes must not write it (repo-work PR
+  // flow has its own protected list; deploy collect inherits this).
+  if (segments.some((s) => isSecretDirName(s))) return null;
+  if (segments[0] === '.github' && segments[1] === 'workflows') return null;
+  if (isSecretPath(p)) return null;
   const fileName = segments[segments.length - 1];
   if (BLOCKED_FILENAME.test(fileName) || BLOCKED_EXTENSION.test(fileName)) return null;
   // R1 M1: the shared archive deny-list — firebase.js / firebase.ts
@@ -121,6 +129,47 @@ export function sanitizeRepoPath(raw: string): string | null {
   // the GitHub push excludes them, exactly like downloads/snapshots.
   if (isArchiveExcludedBasename(fileName)) return null;
   return p;
+}
+
+/** Pass1 A10-M3: owner/repo/branch shape validation. Branch goes
+ * into Octokit ref templates ({+ref}) — a branch like
+ * `x/../../tags/v1` or one with `..`/`~`/`^`/`:`/spaces must never
+ * reach the API. Returns a refusal string or null. */
+export function githubRefRefusal(owner: string, repo: string, branch?: string): string | null {
+  if (!/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/.test(owner)) {
+    return `Invalid GitHub owner "${owner}" — use the account/org login only.`;
+  }
+  if (!/^[A-Za-z0-9._-]{1,100}$/.test(repo) || repo === '.' || repo === '..' || repo.endsWith('.git')) {
+    return `Invalid repository name "${repo}".`;
+  }
+  if (branch !== undefined) {
+    if (!/^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/.test(branch)
+      || branch.includes('..') || branch.includes('//') || branch.endsWith('/')
+      || branch.endsWith('.lock') || branch.includes('@{')) {
+      return `Invalid branch name "${branch}".`;
+    }
+  }
+  return null;
+}
+
+/** Pass1 A10-M2: key-material content scan for text being pushed.
+ * Filename guards cannot see a key pasted into config.js. Patterns
+ * are high-confidence shapes only (private keys, provider key
+ * prefixes, GitHub tokens, AWS access keys, bearer assignments) to
+ * avoid blocking ordinary code. Firebase web apiKeys (AIza…) are
+ * deliberately NOT matched — they are public by design and the
+ * firebase.js/ts basenames are already excluded. */
+const KEY_MATERIAL_PATTERNS: RegExp[] = [
+  /-----BEGIN (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY-----/,
+  /\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}/,
+  /\bgh[pousr]_[A-Za-z0-9]{30,}/,
+  /\bgithub_pat_[A-Za-z0-9_]{20,}/,
+  /\bAKIA[0-9A-Z]{16}\b/,
+  /\bxox[baprs]-[A-Za-z0-9-]{10,}/,
+  /\bAIza[0-9A-Za-z_-]{35}\b(?![\s\S]{0,200}(?:authDomain|projectId|storageBucket))/,
+];
+export function containsKeyMaterial(text: string): boolean {
+  return KEY_MATERIAL_PATTERNS.some((re) => re.test(text));
 }
 
 function isBinaryPath(p: string, content: Buffer): boolean {
@@ -360,17 +409,27 @@ export async function pushFilesToGitHub(opts: {
   isPrivate?: boolean;
   description?: string;
 }): Promise<PushResult> {
-  const token = await resolveGitHubToken(opts.token, opts.pairingId ?? null);
-  const Octokit = await loadOctokit();
-  const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
-  const owner = opts.owner || (await getGitHubLogin(token));
   const branch = opts.branch || 'main';
   const repo = opts.repo;
-  if (!repo || /[/\s]/.test(repo)) throw new Error('Repository name must not contain "/" or spaces.');
   if (!opts.files.length) throw new Error('No files to push.');
-
-  const repoUrl = await ensureRepo(octokit, owner, repo, Boolean(opts.isPrivate), opts.description);
-
+  // Pass1 A10-M3: caps + path sanitisation + ref validation happen
+  // BEFORE any token resolution or repo creation — the old order
+  // created the repo (ensureRepo) and only then discovered every
+  // path was blocked, and accepted unbounded file counts/sizes.
+  if (opts.files.length > 500) {
+    throw new Error(`Too many files to push (${String(opts.files.length)} > 500 cap).`);
+  }
+  let declaredTotal = 0;
+  for (const f of opts.files) {
+    const size = f.sizeBytes ?? (f.content !== undefined ? Buffer.byteLength(f.content, f.isBinary ? 'base64' : 'utf-8') : 0);
+    if (size > COLLECT_MAX_FILE_BYTES) {
+      throw new Error(`File ${f.repoPath} is over the 1 MB push cap — remove it or split it.`);
+    }
+    declaredTotal += size;
+  }
+  if (declaredTotal > COLLECT_MAX_TOTAL_BYTES) {
+    throw new Error('Push is over the 32 MB total cap.');
+  }
   // Sanitise + de-duplicate (last wins). M-s09: files the guard blocks
   // are recorded in `skipped` instead of vanishing — the push used to
   // report unqualified success while the pushed tree silently lacked a
@@ -383,10 +442,28 @@ export async function pushFilesToGitHub(opts: {
       skipped.push(f.repoPath);
       continue;
     }
+    // Pass1 A10-M2: content scan for inline text (lazy files are
+    // scanned at upload time below).
+    if (f.content !== undefined && !f.isBinary && containsKeyMaterial(f.content)) {
+      skipped.push(`${clean} (contains key material)`);
+      continue;
+    }
     byPath.set(clean, { ...f, repoPath: clean });
   }
   const files = [...byPath.values()];
   if (!files.length) throw new Error('All file paths were blocked by the safety guard (secrets/keys/.env/.git paths are never pushed).');
+  if (opts.owner) {
+    const refusal = githubRefRefusal(opts.owner, repo, branch);
+    if (refusal) throw new Error(refusal);
+  } else if (githubRefRefusal('placeholder-owner', repo, branch)) {
+    throw new Error(githubRefRefusal('placeholder-owner', repo, branch) as string);
+  }
+
+  const token = await resolveGitHubToken(opts.token, opts.pairingId ?? null);
+  const Octokit = await loadOctokit();
+  const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
+  const owner = opts.owner || (await getGitHubLogin(token));
+  const repoUrl = await ensureRepo(octokit, owner, repo, Boolean(opts.isPrivate), opts.description);
 
   // Base commit/tree (if the branch exists yet).
   let headSha: string | null = null;
@@ -472,6 +549,11 @@ export async function pushFilesToGitHub(opts: {
       const buf = lazy.buf;
       isBinary = isBinary ?? isBinaryPath(f.repoPath, buf);
       content = isBinary ? buf.toString('base64') : buf.toString('utf-8');
+      // Pass1 A10-M2: lazy files get the same key-material scan.
+      if (!isBinary && containsKeyMaterial(content)) {
+        skipped.push(`${f.repoPath} (contains key material)`);
+        continue;
+      }
     }
     const blobContent = content;
     const blobBinary = isBinary;
@@ -551,7 +633,7 @@ export async function collectProjectDir(dir: string): Promise<{ files: PushFileI
   // the 500-file-cap remainder count below does not double-count them.
   const sizeSkippedPaths = new Set<string>();
   let totalBytes = 0;
-  const skipDirs = new Set(['.git', 'node_modules', '.nexus_sticky_key.json']);
+  const skipDirs = new Set(['.git', 'node_modules', '.nexus_sticky_key.json', '.aws', '.docker', '.kube', '.ssh', '.gnupg', '.azure']);
   // M-s09: the 500-file cap used to stop the walk with no record — a
   // >500-file project deployed incomplete with a success message. The
   // walk now notes where the cap stopped (capHitAt) and, after the

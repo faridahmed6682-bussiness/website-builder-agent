@@ -30,6 +30,9 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { canonicalInside, canonicalizePath } from './pathSafety.ts';
+import { scrubbedChildEnv } from './childEnv.ts';
+import { isSecretPath } from './secretDenyList.ts';
+import { PROTECTED_FILES } from './planFile.ts';
 import type {
   ClassDeclaration,
   EnumDeclaration,
@@ -112,7 +115,8 @@ let astGrepAvailableCache = false;
 export async function isAstGrepAvailable(): Promise<boolean> {
   if (astGrepAvailableCache) return true;
   try {
-    await execFilePromise(AST_GREP_BIN, ['--version'], { timeout: 10000 });
+    // Pass1 A05-M1: scrubbed env on every ast-grep spawn.
+    await execFilePromise(AST_GREP_BIN, ['--version'], { timeout: 10000, env: scrubbedChildEnv() });
     astGrepAvailableCache = true;
   } catch {
     // Not cached — a later install is picked up without a restart.
@@ -219,6 +223,11 @@ export async function runAstGrepSearch(opts: {
   /** Cap on returned matches (default 100). The rewrite path passes
    * Infinity so its changed-files list is complete (L1). */
   maxMatches?: number;
+  /** Pass1 A05-M5: per-file admissibility (workspace-relative path).
+   * Matches in files the predicate rejects are dropped — the target
+   * check alone let a search rooted at '.' return matches from
+   * secret/foreign files under it. */
+  fileFilter?: (relPath: string) => boolean;
 }): Promise<AstGrepSearchResult> {
   const pattern = opts.pattern.trim();
   if (!pattern) {
@@ -240,6 +249,7 @@ export async function runAstGrepSearch(opts: {
       cwd: opts.cwd,
       timeout: AST_GREP_TIMEOUT_MS,
       maxBuffer: 10 * 1024 * 1024,
+      env: scrubbedChildEnv(),
     }));
   } catch (err: unknown) {
     if (isEnoent(err)) {
@@ -258,8 +268,15 @@ export async function runAstGrepSearch(opts: {
   if (malformed) {
     return { available: true, pattern, count: 0, matches: [], skipped: true, reason: 'ast-grep returned output that could not be parsed as JSON — the search was not performed (format drift in the binary?). Use grep_search for a text search instead.' };
   }
+  // Pass1 A05-M5: drop matches in inadmissible files (secret /
+  // protected / foreign) before counting or returning any text.
+  const admissible = matches.filter((m) => {
+    const rel = m.file.replace(/^\.\//, '').replace(/\\/g, '/');
+    if (isSecretPath(rel)) return false;
+    return opts.fileFilter ? opts.fileFilter(rel) : true;
+  });
   const maxMatches = opts.maxMatches ?? 100;
-  return { available: true, pattern, count: matches.length, matches: matches.slice(0, maxMatches) };
+  return { available: true, pattern, count: admissible.length, matches: admissible.slice(0, maxMatches) };
 }
 
 export interface AstGrepRewriteResult {
@@ -289,6 +306,11 @@ export async function runAstGrepRewrite(opts: {
   lang?: string;
   target: string;
   cwd: string;
+  /** Pass1 A05-M5: per-file admissibility (workspace-relative path).
+   * The rewrite runs --update-all over the whole target, so if ANY
+   * matched file is inadmissible (secret/protected/foreign) the
+   * whole rewrite is refused — ast-grep cannot rewrite a subset. */
+  fileFilter?: (relPath: string) => boolean;
 }): Promise<AstGrepRewriteResult> {
   const pattern = opts.pattern.trim();
   const rewrite = opts.rewrite;
@@ -305,6 +327,29 @@ export async function runAstGrepRewrite(opts: {
   if (before.count === 0) {
     return { available: true, pattern, rewrite, applied: 0, changedFiles: [] };
   }
+  // Pass1 A05-M5: refuse the whole rewrite when any matched file is
+  // secret, protected, or rejected by the caller's ownership filter
+  // (--update-all would rewrite it too; there is no subset mode).
+  // Symlinked matched files are refused as well: writing through a
+  // link can land outside the target tree.
+  for (const file of new Set(before.matches.map((m) => m.file))) {
+    const rel = file.replace(/^\.\//, '').replace(/\\/g, '/');
+    const base = rel.split('/').pop() || '';
+    if (isSecretPath(rel) || PROTECTED_FILES.has(base.toLowerCase())
+      || (opts.fileFilter && !opts.fileFilter(rel))) {
+      return {
+        available: true, pattern, rewrite, applied: 0, changedFiles: [], skipped: true,
+        reason: `Refusing rewrite: a match is in ${rel}, which is secret/protected or belongs to another browser. Narrow SearchPath to your own project files.`,
+      };
+    }
+    const lst = await fs.lstat(path.resolve(opts.cwd, file)).catch(() => null);
+    if (lst?.isSymbolicLink()) {
+      return {
+        available: true, pattern, rewrite, applied: 0, changedFiles: [], skipped: true,
+        reason: `Refusing rewrite: ${rel} is a symlink — rewriting through it could modify a file outside the target.`,
+      };
+    }
+  }
   const targetAbs = path.resolve(opts.cwd, opts.target);
   // M2: canonical, not lexical — a symlinked directory target escaping
   // the root must be refused before any file is rewritten through it.
@@ -317,6 +362,7 @@ export async function runAstGrepRewrite(opts: {
       cwd: opts.cwd,
       timeout: AST_GREP_TIMEOUT_MS,
       maxBuffer: 10 * 1024 * 1024,
+      env: scrubbedChildEnv(),
     }));
   } catch (err: unknown) {
     if (isEnoent(err)) {
@@ -581,6 +627,28 @@ function snapshotContents(project: TsMorphProject): Map<string, string> {
   return snap;
 }
 
+/** Pass1 A05-M5: project.save() writes EVERY changed program file.
+ * Before saving, refuse when the changed set touches a secret path
+ * or a protected basename (server.ts / package.json / … anywhere) —
+ * the named-file guard in the executor cannot see reference updates
+ * landing in other files. Throws; callers report success:false and
+ * nothing has been written yet. */
+function assertChangedFilesAdmissible(
+  project: TsMorphProject,
+  before: Map<string, string>,
+  rootDir: string,
+): void {
+  for (const sf of project.getSourceFiles()) {
+    const p = sf.getFilePath();
+    if (before.get(p) === sf.getFullText()) continue;
+    const rel = path.relative(rootDir, p).replace(/\\/g, '/');
+    const base = rel.split('/').pop() || '';
+    if (isSecretPath(rel) || PROTECTED_FILES.has(base.toLowerCase())) {
+      throw new Error(`refusing to save: the change would modify ${rel}, a secret/protected file. No files were changed.`);
+    }
+  }
+}
+
 function changedFilesSince(project: TsMorphProject, before: Map<string, string>, movedFrom?: string, movedTo?: string): string[] {
   const changed: string[] = [];
   for (const sf of project.getSourceFiles()) {
@@ -685,6 +753,7 @@ export async function renameSymbol(opts: {
     const references = countReferences(target);
     const before = snapshotContents(project);
     target.rename(newName);
+    assertChangedFilesAdmissible(project, before, opts.rootDir);
     await project.save();
     const changed = changedFilesSince(project, before);
     // M3: when the scope was narrowed (no tsconfig, no session dir),
@@ -760,6 +829,7 @@ export async function moveTsFile(opts: {
     const before = snapshotContents(project);
     await fs.mkdir(path.dirname(toAbs), { recursive: true });
     sf.move(toAbs);
+    assertChangedFilesAdmissible(project, before, opts.rootDir);
     await project.save();
     const changed = changedFilesSince(project, before, fromAbs, toAbs);
     // M3: same scope-narrowing disclosure as renameSymbol.
