@@ -12,13 +12,23 @@ import { autoDeployWebsiteFromText, getNexusSystemInstruction, prepareGeminiHist
 import { routeTurnModel, turnReasoningEffort, classifyTask, modeTurnTask, cheapChain, chatOnce, chatChain, firstCheapOpenRouterFreeModel, type PlanningEffort } from "./llmClient.ts";
 import { getRouterApiKey, isRouterKeyVisibleTo, NO_PROVIDER_KEYS_MESSAGE, NO_PROVIDER_KEYS_CODE, KEY_POOL_READ_FAILED_MESSAGE } from "../router/keys.ts";
 import { decideIntent, getCasualSystem, TASK_VERBS, hasUrlOrCodeSignal, isMidTaskConfirmation, detectPreferredBuildStack, type BuildStack } from "./intentGate.ts";
+// FreeAI keyless free tier (S1): static chain + synthetic keys +
+// eligibility (freeAi.ts), admission caps (freeTierCaps.ts, S3).
+import {
+  isFreeAiConfigured, buildFreeAiKeyConfigs, isFreeAiKeyId, isFreeAiModel,
+  evaluateFreeTierEligibility, isFreeTierToolAllowed,
+  markFreeTierExecCtx, isFreeTierExecCtx, freeAiChatOnce,
+  FREEAI_UNAVAILABLE_CODE, FREE_TIER_UNAVAILABLE_MESSAGE_BN,
+  FREE_TIER_VERIFY_SKIPPED_NOTE_BN, FREE_TIER_TURN_NOTE,
+} from "./freeAi.ts";
+import { admitFreeTurn, recordFreeTurnUsage, freeTierEnabled } from "./freeTierCaps.ts";
 import { loadPerChatMemory, buildPerChatMemoryBlock, recordChatTurn } from "./perChatMemory.ts";
 import { buildBasePrompt, loadPersona } from "./persona.ts";
 import { matchDirectCommand, resolveBrowserWork, getCachedToolResult, setCachedToolResult, applyDirectEdit, captureDirectToolFingerprint } from "./directTools.ts";
 import { buildCacheKey, buildCacheConfigScope, buildCacheContextScope, buildCacheModelKey, getBuildCacheEntry, recordBuildCacheHit, noteBuildCacheGatedOut, setBuildCacheEntry, normalizeBuildPrompt, readBuildCacheProjectState, isSafeBuildCachePreviewTarget, isCacheHitSafeForProject, BUILD_CACHE_MAX_HTML_BYTES } from "./buildCache.ts";
 import { readUserMemory, saveChatTurn, loadChat, listProjects, listChats } from "./memory.ts";
 import { ownerKeyForPairing, ownerMatches, isOwnerKey, getSessionOwner, waitForSessionOwnersHydrated } from "./sessionOwnership.ts";
-import { isPairingRevoked, waitForPairingRegistryHydrated } from "./pairingRegistry.ts";
+import { isPairingRevoked, isOwnerPairing, waitForPairingRegistryHydrated } from "./pairingRegistry.ts";
 // Repo-work mode (R1, 2026-12-07): "work on an existing repo" — core
 // (parse/derive/guard/PR body/checkpoint/flow) lives in repoWork.ts;
 // this file only wires the real step implementations + turn hook.
@@ -55,7 +65,7 @@ import { splitHistoryWindow, ensureRollingSummary, summaryTurn } from "./history
 import { readLessons, recordLesson } from "./lessons.ts";
 import { newTurnUsage, addLlmStep, addToolCall, usageTotals, recordTurnUsage, costTierOfModel, estimateTokens, toolsSchemaTokensEstimate, sessionUsageSummary, type TurnUsage } from "./usage.ts";
 import { parseSseUsageChunk } from "../router/index.ts";
-import { hasAnyRouterKey } from "../router/keys.ts";
+import { hasAnyRouterKey, hasAnyConfiguredRouterKey } from "../router/keys.ts";
 import { tryRunParallelBuild, clearParallelBuildForSession, sessionFileTarget, type CoderEngine } from "./parallelBuild.ts";
 import { ensureScaffold, sessionDirFor, noteSerialScaffoldPlan, peekSerialScaffoldPlan, takeSerialScaffoldPlan, clearSerialScaffoldPlan } from "./ensureScaffold.ts";
 import { logTurnMemory } from "./memoryInstrumentation.ts";
@@ -2280,6 +2290,11 @@ export function noteKeyRoundDelivered(key: KeyConfig | undefined): void {
 export async function reserveKeyExtraSend(key: KeyConfig): Promise<boolean> {
   const acct = keyAttemptAccounting.get(key);
   if (!acct) return true;
+  // FreeAI free tier: caps module is the budget; the synthetic token
+  // must never enter persisted key-state (a persisted 401-disable
+  // would kill the tier until manual re-enable, and the fingerprint
+  // entry would outlive the turn). Ledger counts stay in-memory.
+  if (isFreeAiKeyId(key.id)) { acct.reserved += 1; return true; }
   const ok = await persistReserveDailyUse(key.provider, key.apiKey, key.googleSub ?? undefined).catch(() => false);
   if (ok) acct.reserved += 1;
   return ok;
@@ -2293,7 +2308,9 @@ export async function settleKeyExtraSend(key: KeyConfig, delivered: boolean): Pr
     acct.deliveredExtra += 1;
   } else {
     acct.reserved -= 1;
-    await persistRefundDailyUse(key.provider, key.apiKey, key.googleSub ?? undefined).catch(() => undefined);
+    if (!isFreeAiKeyId(key.id)) {
+      await persistRefundDailyUse(key.provider, key.apiKey, key.googleSub ?? undefined).catch(() => undefined);
+    }
   }
 }
 
@@ -2313,6 +2330,9 @@ export async function reserveReviewerSend(
   key: KeyConfig | undefined,
 ): Promise<{ ok: boolean; settle: (delivered: boolean) => Promise<void> }> {
   if (!key) return { ok: true, settle: async () => {} };
+  // FreeAI free tier: reviewer rides the same synthetic entry; caps
+  // already admitted the turn, no persisted reserve (see above).
+  if (isFreeAiKeyId(key.id)) return { ok: true, settle: async () => {} };
   if (keyAttemptAccounting.has(key)) {
     const ok = await reserveKeyExtraSend(key);
     return { ok, settle: async (delivered) => { if (ok) await settleKeyExtraSend(key, delivered); } };
@@ -2363,8 +2383,9 @@ export async function settleKeyAttemptAccounting(key: KeyConfig, succeeded: bool
   let delivered = acct.deliveredRounds + acct.deliveredExtra;
   if (succeeded && delivered === 0) delivered = 1;
   const excess = acct.reserved - delivered;
+  const freeKey = isFreeAiKeyId(key.id);
   for (let i = 0; i < excess; i++) {
-    await persistRefundDailyUse(key.provider, key.apiKey, key.googleSub ?? undefined).catch(() => undefined);
+    if (!freeKey) await persistRefundDailyUse(key.provider, key.apiKey, key.googleSub ?? undefined).catch(() => undefined);
   }
   if (!succeeded && delivered > 0) {
     const stats = getOrCreateStats(key.id, key.googleSub);
@@ -2373,8 +2394,10 @@ export async function settleKeyAttemptAccounting(key: KeyConfig, succeeded: bool
     rollStatsDayBucket(stats, now);
     stats.usesToday += delivered;
     stats.lastUsedAt = now;
-    await persistDeliveredUses(key.provider, key.apiKey, delivered, key.googleSub ?? undefined).catch(() => undefined);
-    await noteKeyUsesInMemoryMaps(key.provider, key.apiKey, key.googleSub, delivered);
+    if (!freeKey) {
+      await persistDeliveredUses(key.provider, key.apiKey, delivered, key.googleSub ?? undefined).catch(() => undefined);
+      await noteKeyUsesInMemoryMaps(key.provider, key.apiKey, key.googleSub, delivered);
+    }
   }
   return delivered;
 }
@@ -2417,7 +2440,7 @@ export async function paceAndTrackKeyRound(
   const acct = keyAttemptAccounting.get(trackedKey);
   if (acct) {
     acct.pacedRounds += 1;
-    if (acct.pacedRounds > 1) {
+    if (acct.pacedRounds > 1 && !isFreeAiKeyId(trackedKey.id)) {
       const ok = await persistReserveDailyUse(trackedKey.provider, trackedKey.apiKey, trackedKey.googleSub ?? undefined).catch(() => false);
       if (!ok) {
         const err = new Error(`Daily budget reached for ${trackedKey.provider} — resets midnight Pacific.`) as Error & { status?: number };
@@ -2456,7 +2479,10 @@ export async function recordKeySuccess(keyId: string, provider?: ApiProviderId, 
   // SEC-M1: skipSticky lets the studio fallback record its use without
   // overwriting the sticky key id (it persists "studio_primary", a
   // legacy value that never matches a pool id).
-  if (!opts.skipSticky) persistStickyKeyId(keyId);
+  // FreeAI free tier: never overwrite the owner's sticky key, never
+  // persist the synthetic token's state (in-memory stats only).
+  const freeKey = isFreeAiKeyId(keyId);
+  if (!opts.skipSticky && !freeKey) persistStickyKeyId(keyId);
   const stats = getOrCreateStats(keyId, ownerUid);
   const effectiveOwner = ownerUid !== undefined ? ownerUid : stats.ownerUid;
   const now = Date.now();
@@ -2471,7 +2497,7 @@ export async function recordKeySuccess(keyId: string, provider?: ApiProviderId, 
   stats.lastUsedAt = now;
   stats.cooldownUntil = 0;
   stats.lastError = null;
-  if (provider && apiKey) {
+  if (provider && apiKey && !freeKey) {
     // SEC-M1: when the use was already reserved (reserveDailyUse before
     // the send), the persisted counter must not count it twice — the
     // in-memory bump above is independent of the persisted counter and
@@ -2504,6 +2530,17 @@ export async function recordKeyCooldown(keyId: string, durationSec: number = 60,
   stats.lastError = (isInvalidKey
     ? INVALID_KEY_MESSAGE
     : (errorMsg ? scrubKeyMaterial(errorMsg) : 'Rate limit or failure')).slice(0, KEY_STATS_LAST_ERROR_MAX_CHARS);
+  if (isFreeAiKeyId(keyId)) {
+    // FreeAI free tier: in-memory cooldown/disable only — a 401 parks
+    // this chain entry for the process lifetime (circuit-breaker
+    // shape, R04 §7) without a persisted disable that would need a
+    // manual re-enable after the owner rotates the token.
+    if (isInvalidKey) {
+      stats.disabled = true;
+      stats.disabledReason = INVALID_KEY_MESSAGE;
+    }
+    return;
+  }
   if (provider && apiKey) {
     if (isInvalidKey) {
       // Phase 4B: a dead key is not a temporary park. Disable it in
@@ -3245,6 +3282,13 @@ export async function executeToolWithLiveEvents(
   execCtx: ToolExecutionContext
 ): Promise<Record<string, unknown>> {
   const argsObj = isRecord(callArgs) ? callArgs : {};
+  // FreeAI free tier (R04 §5): allowlist enforced at execution too,
+  // not only in the declarations — a text-embedded <tool_call> naming
+  // a withheld tool (MCP/GitHub/deploy/exec/browser/jobs/…) is refused
+  // here, the single dispatch point for both agent loops.
+  if (isFreeTierExecCtx(execCtx) && !isFreeTierToolAllowed(callName)) {
+    return { error: `Tool '${callName}' is not available on the free tier. Use the file tools in this session project, or ask the user to add their own API key for full tools.` };
+  }
   // Phase 5 — per-task drive budget (browserTaskBudget.ts): a
   // browser-work task that spent its actions or its time stops cleanly
   // and reports what it did and what is left, instead of looping
@@ -6296,9 +6340,15 @@ export async function streamOpenAICompatible(
     }
   }
   if (checkpoint && !checkpoint.openAiMessages) checkpoint.openAiMessages = openAiMessages;
+  // FreeAI free tier (S1/R04 §5): recognised by the synthetic key id
+  // or the marked execCtx. No MCP tools at all, declarations filtered
+  // to the free allowlist (execution re-checks in
+  // executeToolWithLiveEvents), no verify/worker wake, no escalation
+  // to OpenRouter, no modelChain catalog writes for FreeAI ids.
+  const freeTierLoop = isFreeAiKeyId(trackedKey?.id) || isFreeTierExecCtx(execCtx);
   // MCP tools for this turn (lazy start inside getMcpTools; [] when
   // signed out / none enabled / all down — never throws).
-  const mcpToolsForTurn = allowTools ? await getMcpTools(execCtx) : [];
+  const mcpToolsForTurn = allowTools && !freeTierLoop ? await getMcpTools(execCtx) : [];
   const openAiTools = allowTools
     ? [
       ...toOpenAITools(selectTurnTools(serverTools, {
@@ -6307,7 +6357,11 @@ export async function streamOpenAICompatible(
         prompt: rawUserPrompt,
         browserWork: Boolean(systemOptions.browserWork),
         isBuildOrAction: isActionOrBuildPrompt(rawUserPrompt),
-      })),
+      })).filter((t) => {
+        if (!freeTierLoop) return true;
+        const fn = isRecord(t.function) ? t.function : null;
+        return typeof fn?.name === 'string' && isFreeTierToolAllowed(fn.name);
+      }),
       ...mcpToOpenAITools(mcpToolsForTurn),
     ]
     : [];
@@ -6527,6 +6581,9 @@ export async function streamOpenAICompatible(
     // (see repairBriefOutstanding below).
     repairBriefOutstanding = false;
     if (escalatedToOpenRouter) return;
+    // Free tier never escalates to OpenRouter (no such key exists for
+    // the visitor; the parked error would just burn an attempt).
+    if (freeTierLoop) return;
     const isCheapLoop = cheapChain().includes(targetModel) || targetModel.startsWith('auto:');
     if (!isCheapLoop) return;
     const repeated = (toolCallCounts.get(key) || 0) >= 3;
@@ -6713,6 +6770,8 @@ export async function streamOpenAICompatible(
   // not act on (except via uninstructed text-embedded tool calls).
   // +2 gives one tool round to do the repair plus the summary round.
   let maxRounds = allowTools ? remainingRounds(browserWorkMode, checkpoint) : 1;
+  // Free tier per-turn cap (R04 §5: <=20 model calls).
+  if (freeTierLoop) maxRounds = Math.min(maxRounds, 20);
   // R2-P2-S01-M5: every +2 extension is recorded on the checkpoint so
   // a later key attempt / restart resumes with the granted budget.
   const grantRoundExtension = (): void => {
@@ -6753,7 +6812,7 @@ export async function streamOpenAICompatible(
       break;
     }
     await paceAndTrackKeyRound(trackedKey, round, sendEvent);
-    noteModelAttempt(targetModel, trackedKey?.id);
+    if (!freeTierLoop) noteModelAttempt(targetModel, trackedKey?.id);
     // STEP 15 (c): the final round is the summary round — like the Gemini
     // loop since step 4, it sends NO tools (the full schema is ~8,700–
     // 10,400 tokens). Any tool call made here would be executed blind:
@@ -6776,12 +6835,16 @@ export async function streamOpenAICompatible(
         // without it, so the turn never dies on this field.
         ...(streamOptionsSupported ? { stream_options: { include_usage: true } } : {}),
         // STEP 10 (P1): cap per-round output — see AGENT_LOOP_MAX_OUTPUT_TOKENS.
-        max_tokens: AGENT_LOOP_MAX_OUTPUT_TOKENS,
+        // FreeAI reasoning models spend the budget thinking first:
+        // below 8000 they return empty content (R01), so floor it.
+        max_tokens: freeTierLoop ? Math.max(8000, AGENT_LOOP_MAX_OUTPUT_TOKENS) : AGENT_LOOP_MAX_OUTPUT_TOKENS,
       };
       // reasoning_effort is honoured by FreeLLMAPI (translated to the
       // provider's thinking config). Only set for planning turns — execution
-      // uses the model default (high knee).
-      if (planningEffort) payload.reasoning_effort = planningEffort;
+      // uses the model default (high knee). Free tier always 'low'
+      // (R01 recipe; also bounds token burn per round).
+      if (freeTierLoop) payload.reasoning_effort = 'low';
+      else if (planningEffort) payload.reasoning_effort = planningEffort;
       if (useTools) {
         payload.tools = openAiTools;
         payload.tool_choice = 'auto';
@@ -6897,7 +6960,7 @@ The server will execute it immediately and send back the result so you can conti
               signal: turnAbort.signal,
               body: buildPayload(targetModel, false)
             });
-          } else if (slugMatch && slugMatch[1] && slugMatch[1] !== targetModel) {
+          } else if (slugMatch && slugMatch[1] && slugMatch[1] !== targetModel && (!freeTierLoop || isFreeAiModel(slugMatch[1]))) {
             targetModel = slugMatch[1];
             sendEvent({
               type: "action",
@@ -7348,6 +7411,9 @@ The server will execute it immediately and send back the result so you can conti
     };
 
     const verifyFinalToolRound = async (): Promise<void> => {
+      // Free tier: no verify (worker wake + RAM, R04 §6) — the
+      // post-loop note tells the visitor honestly it was skipped.
+      if (freeTierLoop) return;
       if (round !== maxRounds - 1 || !didMutateFiles || verificationDone || repairRounds >= MAX_REPAIR_ROUNDS) return;
       const previewTarget = systemOptions.sessionId
         ? `/projects/${systemOptions.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
@@ -7761,7 +7827,8 @@ The server will execute it immediately and send back the result so you can conti
     // never present a broken build as done. Verification runs first, then
     // one reviewer pass; findings go back to the model for repair
     // (max MAX_REPAIR_ROUNDS repair rounds in total).
-    if (didMutateFiles && repairRounds < MAX_REPAIR_ROUNDS) {
+    // Free tier skips verify+reviewer entirely (worker wake/RAM, R04 §6).
+    if (didMutateFiles && repairRounds < MAX_REPAIR_ROUNDS && !freeTierLoop) {
       // R1 M5: the previous repair brief is still outstanding — the model
       // answered it with text and no tool calls, so the files are
       // unchanged. Re-verifying them here would burn another repair round
@@ -7921,7 +7988,7 @@ The server will execute it immediately and send back the result so you can conti
   // compile reports ok:false for a stopped turn, which would clear a
   // genuine earlier verificationDone=true and append the failure note.
   // Leave verificationDone/verdict untouched on a cancelled turn.
-  if (didMutateFiles && (!verificationDone || !execCtx.lastCompileVerdict) && (repairCapStop as RepairBudgetCheck | null)?.capHit !== 'time' && !isTurnCancelledFor(execCtx)) {
+  if (didMutateFiles && !freeTierLoop && (!verificationDone || !execCtx.lastCompileVerdict) && (repairCapStop as RepairBudgetCheck | null)?.capHit !== 'time' && !isTurnCancelledFor(execCtx)) {
     const previewTarget = systemOptions.sessionId
       ? `/projects/${systemOptions.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
       : '/projects/index.html';
@@ -7965,6 +8032,11 @@ The server will execute it immediately and send back the result so you can conti
         committedText += `\n\n[verify-escalation: gave up after ${String(verifyFailures)} verify failures — no further repair rounds; reporting honestly.]`;
       }
     }
+  }
+  // Free tier: files were written but verify was skipped by design —
+  // say so in Bengali instead of implying a checked build (R04 §9).
+  if (freeTierLoop && didMutateFiles && !isTurnCancelledFor(execCtx)) {
+    committedText += FREE_TIER_VERIFY_SKIPPED_NOTE_BN;
   }
   // D-slice: the final check above may have set verificationDone and a
   // deterministic compile verdict — persist both before the turn ends.
@@ -8043,7 +8115,8 @@ The server will execute it immediately and send back the result so you can conti
     throw new Error('The model returned an empty response (no text produced).');
   }
   if (teamEnabled) sendEvent({ type: 'agent_status', agent: 'coder', status: 'done' });
-  recordModelSuccess(targetModel);
+  // FreeAI ids stay out of the modelChain catalog/health store.
+  if (!freeTierLoop) recordModelSuccess(targetModel);
   return committedText;
 }
 
@@ -9430,6 +9503,12 @@ export interface OrchestratedChatRequest {
    * owner's legacy token. Set server-side from the request cookie —
    * never accepted from the chat body. */
   pairingId?: string | null;
+  /** Client IP for free-tier admission caps (R04 dual pairing+IP
+   * buckets). Set server-side from the HTTP request (req.ip behind
+   * trust-proxy) — never accepted from the chat body. Null/absent
+   * (jobs, resumes, local) simply means the IP bucket cannot apply;
+   * pairing/uid/global caps still do. */
+  clientIp?: string | null;
   /** Raw Firebase ID token for this turn, set server-side from the
    * chat request's Authorization: Bearer header — never accepted from
    * the chat body/query. The turn's uid is resolved from this token
@@ -10280,6 +10359,109 @@ export async function handleOrchestratedChat(
     req.jobId,
   );
   const turnGoogleSub = await resolveTurnGoogleSub(req);
+
+  // FreeAI keyless free tier (S1): eligibility decided ONCE here, at
+  // turn start after identity resolution (R03 §1.4). Candidate only
+  // when a server token is configured AND caps are enabled AND the
+  // caller is a non-legacy, non-owner, non-admin pairing with a truly
+  // empty caller-visible pool (configured-but-exhausted does NOT
+  // qualify, pool-read failure does NOT qualify — R02 trap 3) and no
+  // client-sent keys and no env studio key. When the token is unset
+  // this whole block is skipped: owner/keyless behaviour is exactly
+  // the old path, zero added reads. Caps ADMISSION (which consumes
+  // quota) is deferred to first actual free-model use below
+  // (admitFreeTierOnce) so direct commands / cache hits / refused
+  // turns never burn a visitor's daily budget, and isBuild is known.
+  let freeTierCandidate = false;
+  let freeTierTurn = false; // admitted + synthetic keys injected (task path)
+  let freeTierAdmitted = false;
+  let freeTierRefusalMessage: string | null = null;
+  let freeAdmissionPromise: Promise<boolean> | null = null;
+  const admitFreeTierOnce = (isBuild: boolean): Promise<boolean> => {
+    if (!freeAdmissionPromise) {
+      freeAdmissionPromise = (async () => {
+        try {
+          const admission = await admitFreeTurn({
+            pairingId: req.pairingId ?? null,
+            ip: req.clientIp ?? null,
+            uid: turnGoogleSub ?? null,
+            isBuild,
+          });
+          if (admission.ok) {
+            freeTierAdmitted = true;
+            return true;
+          }
+          freeTierRefusalMessage = admission.messageBn || FREE_TIER_UNAVAILABLE_MESSAGE_BN;
+          return false;
+        } catch {
+          // Caps failure fails CLOSED: no admission, no fallback to
+          // any other key (the pool is empty by construction).
+          freeTierRefusalMessage = FREE_TIER_UNAVAILABLE_MESSAGE_BN;
+          return false;
+        }
+      })();
+    }
+    return freeAdmissionPromise;
+  };
+  const recordFreeUsageOnce = async (tokens: number): Promise<void> => {
+    if (!freeTierAdmitted) return;
+    await recordFreeTurnUsage({
+      pairingId: req.pairingId ?? null,
+      ip: req.clientIp ?? null,
+      uid: turnGoogleSub ?? null,
+      tokens: Math.max(0, Math.floor(tokens) || 0),
+    }).catch(() => {});
+  };
+  if (isFreeAiConfigured() && freeTierEnabled()) {
+    const clientKeys = reqUserKeys || reqKeys || [];
+    const hasClientKeys = clientKeys.some((k) => Boolean(k && k.isActive && k.apiKey));
+    const hasStudioEnvKey = Boolean(process.env.GEMINI_API_KEY) && !preferOnlyCustomKeys;
+    const preliminary = evaluateFreeTierEligibility({
+      configured: true,
+      pairingId: req.pairingId ?? null,
+      ownerKey: turnOwnerKey,
+      isOwner: isOwnerPairing(req.pairingId ?? null),
+      isAdmin: false,
+      hasConfiguredKeys: hasClientKeys || hasStudioEnvKey,
+      poolReadFailed: false,
+      isJob: Boolean(req.jobId),
+    });
+    if (preliminary.eligible) {
+      let hasConfiguredKeys = false;
+      let poolReadFailed = false;
+      let isAdmin = false;
+      try {
+        hasConfiguredKeys = await hasAnyConfiguredRouterKey({
+          ownerKey: turnOwnerKey,
+          googleSub: turnGoogleSub ?? null,
+        });
+      } catch {
+        // KEY_POOL_READ_FAILED (or any probe failure): never free
+        // tier; the normal path surfaces the honest pool error.
+        poolReadFailed = true;
+      }
+      if (!poolReadFailed && !hasConfiguredKeys && turnGoogleSub && req.pairingId) {
+        try {
+          const identity = await getGoogleIdentity(req.pairingId);
+          // Role counts only when the slot identity IS this turn's
+          // verified account (a stale slot must not label the turn).
+          isAdmin = identity?.uid === turnGoogleSub && identity.role === 'admin';
+        } catch {
+          poolReadFailed = true; // fail closed, normal path errors honestly
+        }
+      }
+      freeTierCandidate = evaluateFreeTierEligibility({
+        configured: true,
+        pairingId: req.pairingId ?? null,
+        ownerKey: turnOwnerKey,
+        isOwner: isOwnerPairing(req.pairingId ?? null),
+        isAdmin,
+        hasConfiguredKeys,
+        poolReadFailed,
+        isJob: Boolean(req.jobId),
+      }).eligible;
+    }
+  }
   const messages = Array.isArray(rawMessages) ? rawMessages : [];
   const promptFallback = req.resumeCheckpoint?.prompt || '';
   const initialPromptPreview = (() => {
@@ -10446,7 +10628,8 @@ export async function handleOrchestratedChat(
     developerPersona,
     customSystemInstruction,
     outputFormat,
-    multiAgent,
+    // Free tier: single coder, no planner/parallel team (R04 §5).
+    multiAgent: freeTierCandidate ? false : multiAgent,
     sessionId,
   };
   // STEP 8 (P1): isFirstBuildOfSession is snapshotted once per task turn
@@ -10703,7 +10886,12 @@ export async function handleOrchestratedChat(
   // Deterministic commands (show file / list files / git status / search)
   // run as code and go straight to the UI — the model is never involved.
   const direct = matchDirectCommand(initialLastMessage, sessionId, req.origin);
-  if (direct) {
+  // Free tier: Tier-0 direct commands obey the same allowlist as the
+  // loop (no direct browser open, git, rag/vector, or API-directory
+  // tools). Local read-only listings + deterministic session edits +
+  // allowlisted file tools still serve at zero model cost; anything
+  // else falls through to the restricted task turn.
+  if (direct && (!freeTierCandidate || direct.kind === 'local' || direct.kind === 'edit' || isFreeTierToolAllowed(direct.tool))) {
     try {
       let resultText = '';
       let servedFromCache = false;
@@ -10800,7 +10988,10 @@ export async function handleOrchestratedChat(
   // names (web search → URL, else a search-results page) — a clear
   // browser-work request never falls through to the build pipeline just
   // because the site is not in the known list.
-  const browserWork = await resolveBrowserWork(initialLastMessage);
+  // Free tier has no browser tools (R04 §5): never open a live
+  // browser session for a free candidate — the turn runs as a normal
+  // restricted task turn and the free-tier note explains the limit.
+  const browserWork = freeTierCandidate ? null : await resolveBrowserWork(initialLastMessage);
   let browserWorkLiveSessionId: string | undefined;
   // R2 L-3: the deterministic pre-turn open is one drive step. The
   // drive gate counts model-loop tool calls only, so without this the
@@ -11181,7 +11372,7 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
   if (isConversationalPrompt && !browserWork && isMidTaskConfirmation(initialLastMessage, history, midTaskState)) {
     isConversationalPrompt = false;
   }
-  if (!isConversationalPrompt && !browserWork && !req.resumeFromRestart) {
+  if (!isConversationalPrompt && !browserWork && !req.resumeFromRestart && !freeTierCandidate) {
     // R2 N4: thread the caller's owner key — the Decision 1 call inside
     // decideIntent must draw the caller's own keys, not the pool's.
     // 2026-12-06: also thread the Firebase uid — without it the router
@@ -11199,7 +11390,7 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
   // optimisation — remoteVerify/remoteTransport wake-retry on
   // their own, and pingWorkerHealth no-ops when WORKER_URL/secret
   // are unset or the circuit breaker is open — so fire-and-forget.
-  if (!isConversationalPrompt && Date.now() - lastWorkerPingAtMs > 60_000) {
+  if (!isConversationalPrompt && !freeTierCandidate && Date.now() - lastWorkerPingAtMs > 60_000) {
     lastWorkerPingAtMs = Date.now();
     void pingWorkerHealth().catch(() => false);
   }
@@ -11214,7 +11405,10 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
   // about the image itself ("what's in this image?", "describe this
   // image"). Direct commands already returned above, so they never pay
   // for vision either. A failure here still falls back to the user's text.
-  if (imageBase64 && (!isConversationalPrompt || asksAboutImage(initialLastMessage))) {
+  if (imageBase64 && freeTierCandidate) {
+    sendEvent({ type: 'action', action: '🖼️ ফ্রি সার্ভিসে ছবি দেখা যায় না — লেখা দিয়েই কাজ করছি। (Free tier cannot view images; continuing from your text.)' });
+  }
+  if (imageBase64 && !freeTierCandidate && (!isConversationalPrompt || asksAboutImage(initialLastMessage))) {
     try {
       sendEvent({ type: 'action', action: '🖼️ Image received — describing the design...' });
       // H1 (slice 11, A20 M16): the casual branch (a conversational turn
@@ -11247,26 +11441,52 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
       // brief was appended to `lastMessage` above and the cheap model needs
       // it to answer (it cannot see the image). With no image the two are
       // identical, so plain casual turns are unchanged.
-      const { text, model, usage } = await chatOnce({
-        system: await getCasualSystem(sessionId, ownerKeyForPairing(req.pairingId ?? null)),
-        user: lastMessage,
-        chain: chatChain(),
-        maxTokens: 800,
-        timeoutMs: 60000,
-        // R1 M2: the casual turn runs on the caller's own keys (+ shared
-        // env keys) — the embedded router must not burn another
-        // pairing's dashboard/secrets keys for a greeting.
-        ownerKey: ownerKeyForPairing(req.pairingId ?? null),
-        // Google sign-in (2026-12-06, Firebase Auth): the acting
-        // account's pool keys — turnGoogleSub carries the Firebase
-        // `uid` (the name is historical, never a Google `sub`).
-        googleSub: turnGoogleSub ?? undefined,
-      });
+      // Free tier casual: caps admission first (refusal = graceful
+      // Bengali cap message, no model call, no fallback to any key),
+      // then a direct FreeAI cheap-chain call. Non-free casual turns
+      // take the exact old chatOnce path below.
+      if (freeTierCandidate && !(await admitFreeTierOnce(false))) {
+        const refusal = freeTierRefusalMessage || FREE_TIER_UNAVAILABLE_MESSAGE_BN;
+        sendEvent({ type: 'text', text: refusal });
+        finalAssistantText = refusal;
+        sendEvent({ type: 'done', fullText: refusal, direct: true, apiCalls: 0 });
+        await saveChatTurn(effectiveSessionId, initialLastMessage, refusal).catch(() => {});
+        const totals = usageTotals(usageLedger);
+        recordTurnUsage(effectiveSessionId, totals, usageLedger.startedAt);
+        sendEvent({ type: 'usage_summary', usage: totals });
+        await finishTurn({ status: 'done' });
+        return;
+      }
+      const { text, model, usage } = freeTierCandidate
+        ? await freeAiChatOnce({
+            system: await getCasualSystem(sessionId, ownerKeyForPairing(req.pairingId ?? null)),
+            user: lastMessage,
+            task: 'cheap',
+            maxTokens: 800,
+            timeoutMs: 60000,
+          })
+        : await chatOnce({
+            system: await getCasualSystem(sessionId, ownerKeyForPairing(req.pairingId ?? null)),
+            user: lastMessage,
+            chain: chatChain(),
+            maxTokens: 800,
+            timeoutMs: 60000,
+            // R1 M2: the casual turn runs on the caller's own keys (+ shared
+            // env keys) — the embedded router must not burn another
+            // pairing's dashboard/secrets keys for a greeting.
+            ownerKey: ownerKeyForPairing(req.pairingId ?? null),
+            // Google sign-in (2026-12-06, Firebase Auth): the acting
+            // account's pool keys — turnGoogleSub carries the Firebase
+            // `uid` (the name is historical, never a Google `sub`).
+            googleSub: turnGoogleSub ?? undefined,
+          });
       // FIX (2026-11-27): an empty direct answer used to be sent as `done`
       // with an empty fullText — the user saw an empty reply with no error.
       // Treat it as a failure: send the plain-words error and end.
       if (!text.trim()) {
-        const emptyDirectMsg = '⚠️ কোনো মডেল সাড়া দেয়নি (খালি উত্তর)। Keys ট্যাবে Gemini / Groq / OpenRouter কী-র স্থিতি চেক করুন, অথবা env vars সেট করুন (GEMINI_API_KEYS / GROQ_API_KEYS / OPENROUTER_API_KEYS)।';
+        const emptyDirectMsg = freeTierCandidate
+          ? FREE_TIER_UNAVAILABLE_MESSAGE_BN
+          : '⚠️ কোনো মডেল সাড়া দেয়নি (খালি উত্তর)। Keys ট্যাবে Gemini / Groq / OpenRouter কী-র স্থিতি চেক করুন, অথবা env vars সেট করুন (GEMINI_API_KEYS / GROQ_API_KEYS / OPENROUTER_API_KEYS)।';
         sendEvent({ type: 'error', error: emptyDirectMsg });
         await finishTurn({ status: 'error', finalError: emptyDirectMsg });
         return;
@@ -11279,11 +11499,12 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
       // Per-chat memory: casual turn with no work records nothing — only
       // the turn counter (chat file) advances; a due summary refresh may
       // still run inside recordChatTurn. Fire-and-forget, never blocks.
-      if (sessionId) {
+      if (sessionId && !freeTierCandidate) {
         recordChatTurn(sessionId, { userText: initialLastMessage, assistantText: text }, { ownerKey: turnOwnerKey }).catch(() => {});
       }
       const totals = usageTotals(usageLedger);
       recordTurnUsage(effectiveSessionId, totals, usageLedger.startedAt);
+      await recordFreeUsageOnce(totals.totalTokens);
       sendEvent({ type: 'usage_summary', usage: totals });
       await finishTurn({ status: 'done' });
       return;
@@ -11292,6 +11513,20 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
       // through to the agent loop (it would fail the same way, and the user
       // would see a misleading rotation error instead of the real cause).
       const msg = errMsgText(err);
+      if (errCodeVal(err) === FREEAI_UNAVAILABLE_CODE) {
+        // FreeAI down / token rejected: graceful Bengali message only.
+        // NEVER fall back to owner/env keys (pool is empty anyway).
+        sendEvent({ type: 'text', text: FREE_TIER_UNAVAILABLE_MESSAGE_BN });
+        finalAssistantText = FREE_TIER_UNAVAILABLE_MESSAGE_BN;
+        sendEvent({ type: 'done', fullText: FREE_TIER_UNAVAILABLE_MESSAGE_BN, direct: true, apiCalls: 0 });
+        await saveChatTurn(effectiveSessionId, initialLastMessage, FREE_TIER_UNAVAILABLE_MESSAGE_BN).catch(() => {});
+        const totals = usageTotals(usageLedger);
+        recordTurnUsage(effectiveSessionId, totals, usageLedger.startedAt);
+        await recordFreeUsageOnce(totals.totalTokens);
+        sendEvent({ type: 'usage_summary', usage: totals });
+        await finishTurn({ status: 'done' });
+        return;
+      }
       if (errCodeVal(err) === NO_PROVIDER_KEYS_CODE || msg.includes('কোনো API key বসানো হয়নি')) {
         sendEvent({ type: 'text', text: NO_PROVIDER_KEYS_MESSAGE });
         finalAssistantText = NO_PROVIDER_KEYS_MESSAGE;
@@ -11335,7 +11570,7 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
   const BUILD_SIMILAR_RE = /(similar|like this|clone|inspired|recreate|build[^.\n]{0,60}\blike\b|make[^.\n]{0,60}\blike\b)/i;
   const urlRegex = /(https?:\/\/[^\s<>'"]+)/gi;
   const foundUrls = initialLastMessage.match(urlRegex);
-  const rawTargetUrl = (foundUrls && foundUrls.length > 0 && !browserWork && BUILD_SIMILAR_RE.test(initialLastMessage))
+  const rawTargetUrl = (foundUrls && foundUrls.length > 0 && !browserWork && !freeTierCandidate && BUILD_SIMILAR_RE.test(initialLastMessage))
     ? foundUrls[0].replace(/[),.]+$/, '')
     : null;
   if (rawTargetUrl) {
@@ -11369,7 +11604,7 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
     preloadedBuildContext?.perChatMem !== undefined ? Promise.resolve(preloadedBuildContext.perChatMem) : sessionId ? loadPerChatMemory(sessionId, turnOwnerKey).catch(() => undefined) : Promise.resolve(undefined),
     // R2-P3-S17-L7: .catch like every sibling pre-loop read — a summary
     // failure must degrade to window-only, never reject the whole batch.
-    sessionId ? ensureRollingSummary(sessionId, undefined, usageLedger).catch(() => null) : Promise.resolve(null),
+    sessionId && !freeTierCandidate ? ensureRollingSummary(sessionId, undefined, usageLedger).catch(() => null) : Promise.resolve(null),
     preloadedBuildContext?.diskStack !== undefined ? Promise.resolve(preloadedBuildContext.diskStack) : !browserWork ? detectSessionDiskBuildStack(sessionId).catch(() => undefined) : Promise.resolve(undefined),
     preloadedBuildContext?.contextNotes !== undefined ? Promise.resolve(preloadedBuildContext.contextNotes) : !browserWork ? collectSessionWorkspaceNotes(sessionId).catch(() => [] as string[]) : Promise.resolve([] as string[]),
     rawTargetUrl
@@ -11571,6 +11806,21 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
     }
   }
 
+  if (freeTierCandidate && activePool.every((k) => k.id === 'env-freellmapi')) {
+    if (await admitFreeTierOnce(isBuildTurn)) {
+      const freeKeys = buildFreeAiKeyConfigs('coding');
+      if (freeKeys.length > 0) {
+        activePool.splice(0, activePool.length, ...freeKeys);
+        freeTierTurn = true;
+        lastMessage += FREE_TIER_TURN_NOTE;
+        sendEvent({ type: 'action', action: '🆓 ফ্রি সার্ভিসে চলছে (FreeAI free tier) — নিজের key যোগ করলে সীমা ছাড়া সব টুল পাবেন।' });
+      }
+    }
+    // Admission refused: fall through to the empty-pool abort below,
+    // which shows the caps refusal message instead of no-keys.
+    if (!freeTierTurn) activePool.splice(0, activePool.length);
+  }
+
   if (activePool.length === 0) {
     const candidateFiles = [
       ...(validPriorCheckpoint?.doneFiles ?? []),
@@ -11581,7 +11831,9 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
       ? await syncPlanTasksProgress(sessionId, doneFiles)
       : [...(validPriorCheckpoint?.pendingFiles ?? [])];
     const failedFiles = [...(validPriorCheckpoint?.failedFiles ?? [])];
-    const noKeyMsg = hasIncompleteCheckpoint && (doneFiles.length > 0 || pendingFiles.length > 0)
+    const noKeyMsg = freeTierRefusalMessage
+      ? freeTierRefusalMessage
+      : hasIncompleteCheckpoint && (doneFiles.length > 0 || pendingFiles.length > 0)
       ? `⚠️ কোনো সচল প্রোভাইডার কী পাওয়া যায়নি। আগের কাজ সংরক্ষিত আছে (${String(doneFiles.length)}টি ফাইল ডিস্কে সেভড: ${doneFiles.slice(0, 8).join(', ') || 'none'})। বাকি কাজ: ${pendingFiles.slice(0, 8).join(', ') || 'none'}। Keys ট্যাবে একটি সচল API কী যোগ করে "Continue" লিখুন।`
       : "⚠️ কোনো সচল প্রোভাইডার কী পাওয়া যায়নি! Keys ট্যাবে Gemini / Groq / OpenRouter কী যুক্ত করুন, অথবা env vars সেট করুন (GEMINI_API_KEYS / GROQ_API_KEYS / OPENROUTER_API_KEYS — দেখুন README)।";
     addSystemLog({
@@ -11886,7 +12138,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
       // SEC-M1: reserve one daily use BEFORE any send on this key. When
       // the budget is already exhausted the key is skipped (like the
       // router path's `continue`) instead of sending past the cap.
-      const reserved = await reserveKeyDailyUse(key).catch(() => false);
+      const reserved = isFreeAiKeyId(key.id) ? true : await reserveKeyDailyUse(key).catch(() => false);
       if (!reserved) {
         sawDailyFreeLimit = true;
         sendEvent({ type: 'action', action: `⏳ ${key.name}: daily budget reached — trying the next key...` });
@@ -11969,7 +12221,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
         const activeTab = browserWorkLiveSessionId
           ? { id: browserWorkLiveSessionId, url: browserWork?.url }
           : seededActive;
-        return {
+        const ctx: ToolExecutionContext = {
           sessionId,
           // S13-H3: the background job this turn belongs to (undefined for
           // chat turns) — the loops stop when that job is cancelled.
@@ -12052,6 +12304,10 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
             });
           },
         };
+        // Free tier: mark so tool execution enforces the allowlist
+        // and the loop skips MCP/verify/escalation for this turn.
+        if (freeTierTurn) markFreeTierExecCtx(ctx);
+        return ctx;
       };
 
       try {
@@ -12248,7 +12504,11 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
               // R2-P3-S10-L5: a partial multi-page deploy must not
               // announce as full success — surface the failed pages.
               const partialNote = deployed.partialFailure ? ` ⚠️ Partial deploy: ${deployed.partialFailure}` : '';
-              const verification = await verifyBuiltSite(previewUrl, sendEvent, { sessionId, jobId: req.jobId, origin: req.origin, usageLedger, pairingId: req.pairingId ?? null });
+              // Free tier: no verify (worker wake, R04 §6) — deploy
+              // the preview, report the skip honestly below.
+              const verification = freeTierTurn
+                ? { ok: true, brief: 'Free tier: verification skipped.' }
+                : await verifyBuiltSite(previewUrl, sendEvent, { sessionId, jobId: req.jobId, origin: req.origin, usageLedger, pairingId: req.pairingId ?? null });
               sendEvent({ type: "file_modified", filePath: deployed.path || 'projects/index.html', action: 'created' });
               if (verification.ok) {
                 sendEvent({ type: "action", action: `✓ Website deployed to ${previewUrl}! Live Preview ready.${verification.buildTestSkipped ? ` (build/test NOT verified: ${verification.buildTestSkipped})` : ''}${partialNote}` });
@@ -12296,10 +12556,15 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           const savedForProvider = savedTaskPref && (providerOf(savedTaskPref) === key.provider || key.provider === 'freellmapi')
             ? savedTaskPref
             : null;
-          const targetModel = escalatedModel && (key.provider === 'openrouter' || key.provider === 'freellmapi')
-            ? escalatedModel
-            : (explicitNonGemini ?? savedForProvider ?? routeTurnModel(initialLastMessage, configuredModel, turnTask));
-          const turnEffort = turnReasoningEffort(initialLastMessage, turnTask);
+          // Free tier: the synthetic entry's model IS the model —
+          // visitor selectedModel / saved prefs / escalation / chain
+          // routing must never substitute a non-FreeAI id.
+          const targetModel = isFreeAiKeyId(key.id)
+            ? key.model
+            : escalatedModel && (key.provider === 'openrouter' || key.provider === 'freellmapi')
+              ? escalatedModel
+              : (explicitNonGemini ?? savedForProvider ?? routeTurnModel(initialLastMessage, configuredModel, turnTask));
+          const turnEffort = isFreeAiKeyId(key.id) ? 'low' as const : turnReasoningEffort(initialLastMessage, turnTask);
           const endpoint = getOpenAICompatibleEndpoint(key.provider, key.baseUrl);
           const extraHeaders: Record<string, string> = key.provider === 'openrouter'
             ? { 'HTTP-Referer': 'https://nexus-ai.local', 'X-Title': 'Nexus AI' }
@@ -12361,7 +12626,11 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
               // R2-P3-S10-L5: a partial multi-page deploy must not
               // announce as full success — surface the failed pages.
               const partialNote = deployed.partialFailure ? ` ⚠️ Partial deploy: ${deployed.partialFailure}` : '';
-              const verification = await verifyBuiltSite(previewUrl, sendEvent, { sessionId, jobId: req.jobId, origin: req.origin, usageLedger, pairingId: req.pairingId ?? null });
+              // Free tier: no verify (worker wake, R04 §6) — deploy
+              // the preview, report the skip honestly below.
+              const verification = freeTierTurn
+                ? { ok: true, brief: 'Free tier: verification skipped.' }
+                : await verifyBuiltSite(previewUrl, sendEvent, { sessionId, jobId: req.jobId, origin: req.origin, usageLedger, pairingId: req.pairingId ?? null });
               sendEvent({ type: "file_modified", filePath: deployed.path || 'projects/index.html', action: 'created' });
               if (verification.ok) {
                 sendEvent({ type: "action", action: `✓ Website deployed to ${previewUrl}! Live Preview ready.${verification.buildTestSkipped ? ` (build/test NOT verified: ${verification.buildTestSkipped})` : ''}${partialNote}` });
@@ -12474,7 +12743,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
             details: errMsg
           });
           key.isActive = false;
-          loadSecrets(turnGoogleSub ?? undefined).then((allSecrets) => {
+          if (!isFreeAiKeyId(key.id)) loadSecrets(turnGoogleSub ?? undefined).then((allSecrets) => {
             const existing = allSecrets.find(k => k.id === key.id);
             if (existing) {
               existing.isActive = false;
@@ -12610,7 +12879,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
 
   const wasCancelledBeforeFallback = isTurnCancelledFor({ sessionId, jobId: req.jobId, turnId });
   // Seamless Fallback: If custom keys hit errors or rate limits, auto-fallback across resilient Gemini Studio models
-  if (!succeeded && !wasCancelledBeforeFallback && !preferOnlyCustomKeys && process.env.GEMINI_API_KEY) {
+  if (!succeeded && !freeTierTurn && !wasCancelledBeforeFallback && !preferOnlyCustomKeys && process.env.GEMINI_API_KEY) {
     const client = new GoogleGenAI({
       apiKey: process.env.GEMINI_API_KEY,
       httpOptions: { headers: { "User-Agent": "aistudio-build" }, timeout: 120_000 }
@@ -12828,6 +13097,12 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
     let baseError = "⚠️ কোনো কাজ করা API বা মডেল এই মুহূর্তে পাওয়া যায়নি।";
     let finalIsAuthError = false;
 
+    if (freeTierTurn) {
+      // FreeAI failed on every chain model: one graceful Bengali
+      // message (R04 §9). No owner-key fallback was attempted, and
+      // the failed-API dump / resume-with-key hint do not apply.
+      baseError = FREE_TIER_UNAVAILABLE_MESSAGE_BN;
+    } else
     if (/কোনো API key বসানো হয়নি|NO_PROVIDER_KEYS/i.test(lastFailureMessage)) {
       baseError = NO_PROVIDER_KEYS_MESSAGE;
       finalIsAuthError = true;
@@ -12857,10 +13132,10 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
     const failedFileLine = failedFiles.length > 0
       ? `\n• ব্যর্থ ফাইল: ${failedFiles.join(', ')}`
       : '';
-    const apisLine = failedApiSummary !== 'none'
+    const apisLine = !freeTierTurn && failedApiSummary !== 'none'
       ? `\n• ব্যর্থ API/মডেলসমূহ: ${failedApiSummary}`
       : '';
-    const resumeHint = '\n• পরবর্তী ধাপ: চেকপয়েন্ট সংরক্ষিত আছে — নতুন/সক্রিয় API কী যোগ করে অথবা "Continue" লিখে বাকি কাজ শুরু করুন (সম্পন্ন ফাইলগুলো পুনরায় লেখা হবে না)।';
+    const resumeHint = freeTierTurn ? '' : '\n• পরবর্তী ধাপ: চেকপয়েন্ট সংরক্ষিত আছে — নতুন/সক্রিয় API কী যোগ করে অথবা "Continue" লিখে বাকি কাজ শুরু করুন (সম্পন্ন ফাইলগুলো পুনরায় লেখা হবে না)।';
 
     const finalUserError = `${baseError}${apisLine}${doneLine}${pendingLine}${failedFileLine}${resumeHint}`;
     finalErrorText = finalUserError;
@@ -12908,7 +13183,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
   const verificationOkForCache = !buildVerificationFailed
     && turnCheckpoint.compileVerdict?.ok !== false
     && (!turnCheckpoint.didMutateFiles || turnCheckpoint.verificationDone);
-  if (succeeded && isBuildTurn && finalAssistantText && buildCacheKeyValue && verificationOkForCache) {
+  if (succeeded && !freeTierTurn && isBuildTurn && finalAssistantText && buildCacheKeyValue && verificationOkForCache) {
     try {
       const absPreview = path.resolve(process.cwd(), sessionPreviewTarget);
       const st = await fs.stat(absPreview);
@@ -12949,7 +13224,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
   if (finalAssistantText) {
     await saveChatTurn(effectiveSessionId, initialLastMessage, finalAssistantText).catch(() => {});
   }
-  if (sessionId) {
+  if (sessionId && !freeTierTurn) {
     recordChatTurn(sessionId, {
       userText: initialLastMessage,
       assistantText: finalAssistantText || '',
@@ -12961,6 +13236,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
   }
   const totals = usageTotals(usageLedger);
   recordTurnUsage(effectiveSessionId, totals, usageLedger.startedAt);
+  await recordFreeUsageOnce(totals.totalTokens);
   recordLastTurnFiles(effectiveSessionId, turnCheckpoint.mutatedFiles);
   sendEvent({ type: 'usage_summary', usage: totals });
 
