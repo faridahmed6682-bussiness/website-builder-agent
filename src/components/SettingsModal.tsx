@@ -86,14 +86,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   // SERVER LOCK REMOVED (2026-12-05, user order): repairPairing can no
   // longer pair — there is no server token anymore. It no-ops to
   // 'no-token'; the states below stay so the button renders honestly.
-  type PairingState = 'idle' | 'busy' | 'done-owner' | 'done-nonowner' | 'failed' | 'no-token';
-  const [pairing, setPairing] = useState<PairingState>('idle');
-  const repairPairing = async () => {
-    if (pairing === 'busy') return;
-    // SERVER LOCK REMOVED (2026-12-05, user order): there is no server
-    // token anymore, so pairing is not possible — no-op to 'no-token'.
-    setPairing('no-token');
-  };
 
   // R4 S05 H1: the pairings list (owner-only on the server). Loaded
   // whenever Settings opens; a paired non-owner sees the plain
@@ -113,6 +105,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   // adopt-triggered reload racing the open load) could apply a stale
   // list last. Only the latest load of the current open may apply.
   const loadSeqRef = useRef(0);
+  const ownSeqRef = useRef(0);
   const loadPairings = async (keepOnError = false): Promise<boolean> => {
     const seq = ++loadSeqRef.current;
     try {
@@ -134,14 +127,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   useEffect(() => {
     if (!isOpen) {
       loadSeqRef.current += 1; // invalidate any in-flight load
+      ownSeqRef.current += 1;
+      setOwnPairingId('');
       return;
     }
     setPairings({ status: 'loading' });
     setAdoptError(null);
+    setOwnPairingId(''); // A13-L7: never carry a stale marker
     void loadPairings();
-    const seq = loadSeqRef.current;
+    // A13-L7: own-status has its OWN sequence — a Refresh (which
+    // bumps loadSeqRef) must not strand the "This browser" marker.
+    const ownSeq = ++ownSeqRef.current;
     void fetchOwnPairingStatus().then((s) => {
-      if (seq === loadSeqRef.current) setOwnPairingId(s.pairingId || '');
+      if (ownSeq === ownSeqRef.current) setOwnPairingId(s.pairingId || '');
     });
     // loadPairings is re-created every render; reload on open only.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -171,7 +169,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm animate-fade-in overflow-y-auto" onClick={onClose}>
-      <div ref={dialogRef} role="dialog" aria-modal="true" tabIndex={-1} onClick={(e) => { e.stopPropagation(); }} className="w-full max-w-md bg-[#0b1329] border border-slate-800 rounded-2xl shadow-2xl overflow-y-auto max-h-[90vh] my-auto flex flex-col">
+      <div ref={dialogRef} role="dialog" aria-modal="true" aria-label="Project Settings" tabIndex={-1} onClick={(e) => { e.stopPropagation(); }} className="w-full max-w-md bg-[#0b1329] border border-slate-800 rounded-2xl shadow-2xl overflow-y-auto max-h-[90vh] my-auto flex flex-col">
         {/* Header */}
         <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
           <div className="flex items-center gap-2.5">
@@ -208,7 +206,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   API Keys & Rotation Pool
                 </div>
                 <div className="text-[11px] text-slate-400">
-                  Manage Gemini, OpenRouter, and Groq API keys
+                  Manage Gemini, OpenRouter, and Groq API keys (free-lane switch: Dashboard → Keys)
                 </div>
               </div>
             </div>
@@ -242,37 +240,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               while owner actions still 403. SERVER LOCK REMOVED
               (2026-12-05): the button now no-ops to 'no-token' — see
               repairPairing. */}
-          <button
-            onClick={() => { void repairPairing(); }}
-            disabled={pairing === 'busy'}
-            className="w-full p-3.5 rounded-xl bg-slate-900 hover:bg-slate-800/80 border border-slate-800 hover:border-slate-700 flex items-center justify-between transition-all group text-left cursor-pointer disabled:opacity-50"
-          >
+          {/* A13-M8: informational only — the old button no-oped. */}
+          <div className="w-full p-3.5 rounded-xl bg-slate-900 border border-slate-800 text-left">
             <div className="flex items-center gap-3">
-              <div className="w-8 h-8 rounded-lg bg-emerald-500/20 text-emerald-400 flex items-center justify-center">
+              <div className="w-8 h-8 rounded-lg bg-emerald-500/20 text-emerald-400 flex items-center justify-center flex-shrink-0">
                 <Lock className="w-4 h-4" />
               </div>
-              <div>
-                <div className="font-bold text-white group-hover:text-indigo-300 transition-colors">
-                  {pairing === 'done-owner' ? 'Paired — owner access granted. Reloading…'
-                    : pairing === 'done-nonowner' ? 'Paired — not an owner yet'
-                    : pairing === 'failed' ? 'Pairing failed — try again'
-                    : pairing === 'no-token' ? 'No server token saved'
-                    : pairing === 'busy' ? 'Pairing…'
-                    : 'Pair this browser'}
-                </div>
+              <div className="min-w-0">
+                <div className="font-bold text-white">Browser pairing</div>
                 <div className="text-[11px] text-slate-400">
-                  {pairing === 'done-nonowner'
-                    ? 'This browser is paired, but owner access (Verify, Lint, Install) needs adopting from your owner browser — see Paired browsers below.'
-                    : pairing === 'no-token'
-                    ? 'The server lock was removed, so pairing with a token is no longer possible. Ask the owner browser to adopt this browser from Paired browsers below.'
-                    : pairing === 'failed'
-                    ? 'Could not pair — check the server is up, or ask the owner browser to adopt this browser.'
-                    : 'Pairing with a token is no longer available (server lock removed 2026-12-05). A fresh browser gains owner access by adoption from an owner browser — see Paired browsers below.'}
+                  Token pairing is no longer available (server lock removed). A fresh browser gains owner access by adoption from an owner browser — see Paired browsers below.
                 </div>
               </div>
             </div>
-            <ChevronRight className="w-4 h-4 text-slate-500 group-hover:text-slate-300 transition-transform group-hover:translate-x-0.5" />
-          </button>
+          </div>
 
           {/* Paired browsers — R4 S05 H1: the list the R3 comment
               claimed existed but did not. Only the owner sees it (the
@@ -361,7 +342,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           {/* Model info banner */}
           <div className="p-3 bg-indigo-950/30 border border-indigo-500/20 rounded-xl flex items-center gap-2.5 text-indigo-300 text-[11px]">
             <Cpu className="w-4 h-4 text-indigo-400 flex-shrink-0" />
-            <span>Nexus AI runs on Google Gemini 3.8 Flash with multi-turn tool calling.</span>
+            <span>মাল্টি-প্রোভাইডার রাউটার (Gemini / Groq / OpenRouter) + ফ্রি লেন — Dashboard-এর Keys ট্যাবে ফ্রি লেনের সুইচ, এখানে key pool ও রোটেশন।</span>
           </div>
         </div>
 

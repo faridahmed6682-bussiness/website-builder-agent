@@ -8,7 +8,7 @@
 // returning visitor is reminded again tomorrow (when the daily free
 // allowance has reset) without being nagged on every reload today.
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Sparkles, Key, X } from 'lucide-react';
 import { freeTierBannerCopy, type FreeTierStatus } from '../lib/freeTier';
 import { GoogleSignInButton } from './GoogleSignInButton';
@@ -25,9 +25,14 @@ function dhakaToday(): string {
   }
 }
 
-function dismissedToday(): boolean {
+// A13-L5: dismissal is scoped to the identity that dismissed it —
+// a shared browser's next account must not inherit it.
+function dismissedKeyFor(uid: string | null | undefined): string {
+  return `${DISMISSED_KEY}:${uid ?? 'signed-out'}`;
+}
+function dismissedToday(uid: string | null | undefined): boolean {
   try {
-    return localStorage.getItem(DISMISSED_KEY) === dhakaToday();
+    return localStorage.getItem(dismissedKeyFor(uid)) === dhakaToday();
   } catch {
     return false;
   }
@@ -42,14 +47,28 @@ interface FreeTierBannerProps {
 }
 
 export const FreeTierBanner: React.FC<FreeTierBannerProps> = ({ status, googleAuth, onOpenKeys }) => {
-  const [dismissed, setDismissed] = useState(dismissedToday);
+  const uid = googleAuth.user?.uid ?? null;
+  const [dismissed, setDismissed] = useState(() => dismissedToday(uid));
+  // Re-read on identity change, cross-tab dismissal, day rollover
+  // (visibility return), so the banner state never goes stale.
+  useEffect(() => { setDismissed(dismissedToday(uid)); }, [uid]);
+  useEffect(() => {
+    const sync = () => { setDismissed(dismissedToday(uid)); };
+    const onStorage = (e: StorageEvent) => { if (e.key === dismissedKeyFor(uid)) sync(); };
+    window.addEventListener('storage', onStorage);
+    document.addEventListener('visibilitychange', sync);
+    return () => {
+      window.removeEventListener('storage', onStorage);
+      document.removeEventListener('visibilitychange', sync);
+    };
+  }, [uid]);
   if (dismissed) return null;
 
   const signedIn = googleAuth.user !== null;
   const copy = freeTierBannerCopy(status, signedIn);
 
   const dismiss = () => {
-    try { localStorage.setItem(DISMISSED_KEY, dhakaToday()); } catch { /* blocked storage */ }
+    try { localStorage.setItem(dismissedKeyFor(uid), dhakaToday()); } catch { /* blocked storage */ }
     setDismissed(true);
   };
 

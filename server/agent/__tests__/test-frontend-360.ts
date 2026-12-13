@@ -460,7 +460,7 @@ check('H30: path sub-bar truncates with full path in title', () => {
   mustContain(artifactsSrc, '<div className="flex items-center gap-3 shrink-0">', 'save-status group never shrinks');
 });
 check('H30: tab strip scrolls horizontally', () => {
-  mustContain(artifactsSrc, 'flex items-center gap-1 min-w-0 overflow-x-auto no-scrollbar', 'tab strip scrolls');
+  mustContain(artifactsSrc, 'flex items-center gap-1 min-w-0 overflow-x-auto [scrollbar-width:thin]', 'tab strip scrolls');
 });
 check('H30: session-path budget fits at 360px (arithmetic)', () => {
   // M1: the structural inputs are read out of ArtifactsExplorer

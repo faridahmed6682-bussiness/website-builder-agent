@@ -296,6 +296,19 @@ function asJobRows(value: unknown): JobRow[] {
   return Array.isArray(value) ? value.filter(isJobRow) : [];
 }
 
+/** A13-M1: own-pool keys only — env/secrets keys are not the
+ * visitor's, matching the banner's count. */
+export function ownPoolKeys(keys: ProviderKey[]): ProviderKey[] {
+  return keys.filter((k) => k.source === 'dashboard');
+}
+/** A13-M6: provider from key prefix (bulk + single add). */
+export function detectKeyProvider(line: string): 'gemini' | 'groq' | 'openrouter' | null {
+  if (line.startsWith('AIza') || line.startsWith('AQ.')) return 'gemini';
+  if (line.startsWith('gsk_')) return 'groq';
+  if (line.startsWith('sk-or-v1-')) return 'openrouter';
+  return null;
+}
+
 interface DashboardProps {
   open: boolean;
   onClose: () => void;
@@ -345,6 +358,8 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
   const [keysLoaded, setKeysLoaded] = useState(false);
   const [newProvider, setNewProvider] = useState('gemini');
   const [newKey, setNewKey] = useState('');
+  const [bulkGroup, setBulkGroup] = useState('');
+  const [bulkText, setBulkText] = useState('');
   const [usage, setUsage] = useState<RouterUsage | null>(null);
   const [agentUsage, setAgentUsage] = useState<AgentUsage | null>(null);
   const [chainTask, setChainTask] = useState('coding');
@@ -363,7 +378,12 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
   // though only a background refresh happened. A background load skips
   // the loading indicator only — failures still surface, and a
   // successful tick clears a stale poll error.
+  const loadSeqRef = useRef(0);
   const load = useCallback(async (background = false) => {
+    // A13-M2: only the latest load may set state — tab/chain/poll/
+    // manual races used to interleave stale results.
+    const seq = ++loadSeqRef.current;
+    const stale = () => seq !== loadSeqRef.current;
     if (!background) {
       setLoading(true);
       setError(null);
@@ -372,40 +392,63 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
       if (tab === 'keys') {
         const r = await fetch('/api/router/keys');
         const d: unknown = await loadJson(r);
-        setKeys(asProviderKeys(isRecord(d) ? d.keys : undefined));
-        setKeysLoaded(true);
+        if (!stale()) { setKeys(asProviderKeys(isRecord(d) ? d.keys : undefined)); setKeysLoaded(true); }
       } else if (tab === 'usage') {
         const r = await fetch('/api/router/usage');
-        setUsage(asRouterUsage(await loadJson(r)));
+        const usageData = asRouterUsage(await loadJson(r)); if (!stale()) setUsage(usageData);
         // Per-agent usage (main-loop turns) — a failure here must not hide
         // the router usage above, so it has its own try/catch.
         try {
           const ar = await fetch('/api/agent-usage');
-          setAgentUsage(asAgentUsage(await loadJson(ar)));
-        } catch { setAgentUsage(null); }
+          const agentData = asAgentUsage(await loadJson(ar)); if (!stale()) setAgentUsage(agentData);
+        } catch { if (!stale()) setAgentUsage(null); }
       } else if (tab === 'chain') {
         const r = await fetch(`/api/models/chain?task=${chainTask}`);
-        setChain(asChainResponse(await loadJson(r)));
+        const chainData = asChainResponse(await loadJson(r)); if (!stale()) setChain(chainData);
       } else if (tab === 'projects') {
         const r = await fetch('/api/projects');
         const d: unknown = await loadJson(r);
-        setProjects(asProjectRows(isRecord(d) ? d.projects : undefined));
+        if (!stale()) setProjects(asProjectRows(isRecord(d) ? d.projects : undefined));
       } else {
         // Tab is the 5-way union above and the four cases are handled,
         // so this branch is always 'jobs' — no comparison needed.
         const r = await fetch('/api/jobs');
         const d: unknown = await loadJson(r);
-        setJobs(asJobRows(isRecord(d) ? d.jobs : undefined));
+        if (!stale()) setJobs(asJobRows(isRecord(d) ? d.jobs : undefined));
       }
-      if (background) setError(null);
+      if (background && !stale()) setError(null);
     } catch (e: unknown) {
-      setError(errorMessage(e));
+      if (!stale()) setError(errorMessage(e));
     } finally {
-      if (!background) setLoading(false);
+      if (!background && !stale()) setLoading(false);
     }
-  }, [tab, chainTask]);
+  }, [tab, chainTask, googleAuth?.user?.uid]);
 
   useEffect(() => { if (open) void load(); }, [open, load]);
+  // A13-H1/M5: identity change or close clears the loaded pool and
+  // every key draft — a stale pool/draft must never sit under a new
+  // account.
+  const dashUid = googleAuth?.user?.uid ?? null;
+  const prevDashUidRef = useRef<string | null>(dashUid);
+  useEffect(() => {
+    if (prevDashUidRef.current !== dashUid) {
+      prevDashUidRef.current = dashUid;
+      setKeys([]);
+      setKeysLoaded(false);
+      setNewKey('');
+      setBulkText('');
+      setBulkGroup('');
+      setBulkResults([]);
+    }
+  }, [dashUid]);
+  useEffect(() => {
+    if (!open) {
+      setKeysLoaded(false);
+      setNewKey('');
+      setBulkText('');
+      setBulkGroup('');
+    }
+  }, [open]);
   // Free tier (S4): land on the requested tab when opened with one.
   useEffect(() => {
     if (open && initialTab) { setTab(initialTab); setSelectedJobId(null); }
@@ -418,6 +461,17 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
 
   const addKey = async () => {
     if (!newKey.trim() || addingKeyRef.current) return;
+    // A13-M6: never send a key to the wrong provider — detect the
+    // prefix and block a mismatch before anything leaves the browser.
+    const detected = detectKeyProvider(newKey.trim());
+    if (detected && detected !== newProvider) {
+      setError(`এই key-টা ${detected} প্রোভাইডারের মনে হচ্ছে, ${newProvider} নয় — প্রোভাইডার বদলে আবার চেষ্টা করুন।`);
+      return;
+    }
+    if (!detected) {
+      setError('key-র ধরন চেনা যায়নি — Gemini (AIza…/AQ.…), Groq (gsk_…) বা OpenRouter (sk-or-v1-…) key বসান।');
+      return;
+    }
     addingKeyRef.current = true;
     setAddingKey(true);
     setLoading(true);
@@ -458,18 +512,12 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
   // Provider is auto-detected from the key prefix; unrecognized lines are
   // reported and never sent. Key VALUES are never shown back — results show
   // only provider + a 4-char hint.
-  const [bulkGroup, setBulkGroup] = useState('');
-  const [bulkText, setBulkText] = useState('');
+  // (bulk state declared with the other key state above)
   const [bulkBusy, setBulkBusy] = useState(false);
   type BulkResult = { provider: string; hint: string; status: 'added' | 'exists' | 'failed' | 'unrecognized'; message?: string };
   const [bulkResults, setBulkResults] = useState<BulkResult[]>([]);
 
-  const detectProvider = (line: string): 'gemini' | 'groq' | 'openrouter' | null => {
-    if (line.startsWith('AIza') || line.startsWith('AQ.')) return 'gemini';
-    if (line.startsWith('gsk_')) return 'groq';
-    if (line.startsWith('sk-or-v1-')) return 'openrouter';
-    return null;
-  };
+  const detectProvider = detectKeyProvider;
 
   const addBulkKeys = async () => {
     const lines = bulkText.split('\n').map((l) => l.trim()).filter(Boolean);
@@ -490,20 +538,23 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
       batchItems.push({ resultIdx, provider, key: line, hint });
     }
 
-    if (batchItems.length > 0) {
+    // A13-L4: server caps a batch at 50 — chunk client-side so a
+    // 200-300 key pool paste works; indexes are per-chunk.
+    for (let chunkStart = 0; chunkStart < batchItems.length; chunkStart += 50) {
+      const chunkItems = batchItems.slice(chunkStart, chunkStart + 50);
       try {
         const res = await fetch('/api/router/keys', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             group: bulkGroup.trim() || undefined,
-            keys: batchItems.map((item) => ({ provider: item.provider, key: item.key })),
+            keys: chunkItems.map((item) => ({ provider: item.provider, key: item.key })),
           }),
         });
         const d: unknown = await res.json().catch(() => null);
         if (!res.ok) {
           const msg = (isRecord(d) ? asString(d.error) : undefined) || `HTTP ${String(res.status)} ব্যর্থ হয়েছে`;
-          for (const item of batchItems) {
+          for (const item of chunkItems) {
             results[item.resultIdx] = { provider: item.provider, hint: item.hint, status: 'failed', message: msg };
           }
         } else if (isRecord(d) && (Array.isArray(d.added) || Array.isArray(d.rejected))) {
@@ -512,7 +563,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
           for (const a of addedArr) {
             if (!isRecord(a)) continue;
             const idx = asNumber(a.index);
-            const item = idx !== undefined ? batchItems[idx] : undefined;
+            const item = idx !== undefined ? chunkItems[idx] : undefined;
             if (item) {
               results[item.resultIdx] = { provider: item.provider, hint: item.hint, status: 'added' };
             }
@@ -520,7 +571,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
           for (const r of rejArr) {
             if (!isRecord(r)) continue;
             const idx = asNumber(r.index);
-            const item = idx !== undefined ? batchItems[idx] : undefined;
+            const item = idx !== undefined ? chunkItems[idx] : undefined;
             const st = asString(r.status);
             const status: BulkResult['status'] =
               st === 'exists' || st === 'unrecognized' || st === 'failed' ? st : 'failed';
@@ -539,13 +590,13 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
           // "verifying…" while the status says failed. Say plainly the
           // reply was unexpected and point at the Keys list, where the
           // real outcome is visible.
-          for (const item of batchItems) {
+          for (const item of chunkItems) {
             results[item.resultIdx] = { provider: item.provider, hint: item.hint, status: 'failed', message: 'সার্ভার অপ্রত্যাশিত উত্তর দিয়েছে — Keys তালিকায় দেখুন কী যোগ হয়েছে।' };
           }
         }
       } catch (e: unknown) {
         const msg = errorMessage(e);
-        for (const item of batchItems) {
+        for (const item of chunkItems) {
           results[item.resultIdx] = { provider: item.provider, hint: item.hint, status: 'failed', message: msg };
         }
       }
@@ -800,17 +851,31 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
             <button
               key={t.id}
               role="tab"
+              id={`dashboard-tab-${t.id}`}
+              aria-controls={`dashboard-panel-${t.id}`}
               aria-selected={tab === t.id}
-              onClick={() => { setTab(t.id); setSelectedJobId(null); }}
+              onClick={() => { if (tab === t.id) { void load(); } setTab(t.id); setSelectedJobId(null); }}
+              onKeyDown={(e) => {
+                if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+                const idx = tabs.findIndex((x) => x.id === tab);
+                const next = tabs[(idx + (e.key === 'ArrowRight' ? 1 : tabs.length - 1)) % tabs.length];
+                setTab(next.id); setSelectedJobId(null);
+                document.getElementById(`dashboard-tab-${next.id}`)?.focus();
+              }}
               className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold flex-shrink-0 whitespace-nowrap ${tab === t.id ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`}
             >
               {t.icon} {t.label}
             </button>
           ))}
         </div>
-        <div className="flex-1 overflow-y-auto p-5">
-          {error && <p className="text-xs text-rose-400 mb-3">{error}</p>}
-          {loading && <p className="text-xs text-slate-400 flex items-center gap-2"><Loader2 className="w-3.5 h-3.5 animate-spin" /> Loading…</p>}
+        <div className="flex-1 overflow-y-auto p-5" role="tabpanel" id={`dashboard-panel-${tab}`} aria-labelledby={`dashboard-tab-${tab}`}>
+          {error && (
+            <p role="alert" className="text-xs text-rose-400 mb-3 flex flex-wrap items-center gap-2">
+              <span className="min-w-0 break-words">{error}</span>
+              <button type="button" onClick={() => { void load(); }} className="px-2 py-1 rounded-lg bg-slate-800 text-slate-200 font-semibold flex-shrink-0">আবার চেষ্টা করুন</button>
+            </p>
+          )}
+          {loading && <p aria-live="polite" className="text-xs text-slate-400 flex items-center gap-2"><Loader2 className="w-3.5 h-3.5 animate-spin" /> Loading…</p>}
 
           {tab === 'keys' && (
             <div>
@@ -837,7 +902,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                   "nothing works". Hidden for the admin/owner, once
                   own keys exist, and when the server says the tier
                   is closed. */}
-              {keysLoaded && keys.length === 0 && googleAuth?.user?.role !== 'admin'
+              {keysLoaded && ownPoolKeys(keys).length === 0 && googleAuth?.user?.role !== 'admin'
                 && freeTierStatus?.available !== false && (
                 <p className="text-[11px] text-emerald-200/90 bg-emerald-500/10 border border-emerald-500/30 rounded-lg px-3 py-2 mb-3 leading-relaxed">
                   <span className="font-bold">{freeTierBannerCopy(freeTierStatus ?? null, Boolean(googleAuth?.user)).title} — </span>
@@ -845,14 +910,14 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                 </p>
               )}
               {googleAuth?.user && googleAuth.user.role !== 'admin'
-                && keysLoaded && keys.length > 0
+                && keysLoaded && ownPoolKeys(keys).length > 0
                 && freeTierStatus?.available !== false && (
                 <div className="flex items-start justify-between gap-3 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 mb-3">
                   <p className="text-[11px] text-emerald-100/90 leading-relaxed">
-                    <span className="font-bold">ফ্রি লেন ব্যবহার করুন</span> — চালু করলে নিজের key-এর বদলে
-                    ফ্রি মডেল দিয়ে চ্যাট ও ওয়েবসাইট বানানো হবে (টার্নের সীমা নেই, একসঙ্গে একজন ফ্রি
+                    <span className="font-bold">ফ্রি লেন ব্যবহার করুন</span> — চালু করলে চ্যাট ও ওয়েবসাইট
+                    বানানোর টার্নে নিজের key-এর বদলে ফ্রি মডেল চলবে (টার্নের সীমা নেই, একসঙ্গে একজন ফ্রি
                     ব্যবহারকারী; কিছু ফ্রি মডেল প্রম্পট শেখার কাজে ব্যবহার করতে পারে, গোপন কোড দেবেন না)।
-                    বন্ধ থাকলে আগের মতোই নিজের key চলবে।
+                    ব্যাকগ্রাউন্ড জব ও লাইভ কল সবসময় নিজের key দিয়েই চলবে। বন্ধ থাকলে আগের মতোই নিজের key চলবে।
                   </p>
                   <button
                     type="button"
@@ -861,8 +926,12 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                     aria-label="ফ্রি লেন ব্যবহার করুন"
                     onClick={() => {
                       const next = !useFreeLanes;
-                      setUseFreeLanes(googleAuth.user?.uid, next);
-                      setUseFreeLanesState(next);
+                      // A13-M7: only flip when the choice persisted.
+                      if (setUseFreeLanes(googleAuth.user?.uid, next)) {
+                        setUseFreeLanesState(next);
+                      } else {
+                        setError('সেটিংটা সেভ করা যায়নি (ব্রাউজার স্টোরেজ বন্ধ?) — আবার চেষ্টা করুন।');
+                      }
                     }}
                     className={`relative h-6 w-11 flex-shrink-0 rounded-full transition-colors ${useFreeLanes ? 'bg-emerald-500' : 'bg-slate-600'}`}
                   >
@@ -876,7 +945,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                   : 'Provider keys for the embedded router. Key values are never shown. Env keys (GEMINI_API_KEYS / GROQ_API_KEYS / OPENROUTER_API_KEYS) are read-only here — unset the env var to remove one. Limits are observed (429s), never assumed.'}
               </p>
               <div className="space-y-2 mb-4">
-                {keys.length === 0 && <p className="text-xs text-slate-500">No provider keys yet — add one below or set the env vars.</p>}
+                {keys.length === 0 && !error && keysLoaded && <p className="text-xs text-slate-500">No provider keys yet — add one below or set the env vars.</p>}
                 {keys.map((k) => (
                   // R3 N2: the row must fit 360px with the Remove button
                   // on-screen — the left group shrinks (min-w-0) and the
@@ -912,8 +981,8 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                   type="password"
                   value={newKey}
                   onChange={(e) => { setNewKey(e.target.value); }}
-                  placeholder="Paste a provider API key…" aria-label="Provider API key"
-                  className="flex-1 bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none"
+                  placeholder="Paste a provider API key…" aria-label="Provider API key" autoComplete="off" spellCheck={false}
+                  className="flex-1 min-w-0 bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none"
                 />
                 <button onClick={() => void addKey()} disabled={!newKey.trim() || addingKey} className="px-3 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-xl text-xs font-semibold flex items-center gap-1">
                   <Plus className="w-3.5 h-3.5" /> Add
@@ -938,7 +1007,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                   onChange={(e) => { setBulkText(e.target.value); }}
                   placeholder={'AIza… / AQ.…\ngsk_…\nsk-or-v1-…'}
                   rows={4}
-                  aria-label="Bulk API keys, one per line"
+                  aria-label="Bulk API keys, one per line" autoComplete="off" spellCheck={false}
                   className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none font-mono resize-y"
                 />
                 <div className="flex items-center gap-2 mt-2">
@@ -970,6 +1039,9 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
             </div>
           )}
 
+          {tab === 'usage' && !usage && !loading && (
+            <p className="text-xs text-slate-500">{error ? 'Usage লোড হয়নি — উপরের "আবার চেষ্টা করুন" চাপুন।' : 'Usage এখনো লোড হয়নি।'}</p>
+          )}
           {tab === 'usage' && usage && (
             <div>
               <div className="flex gap-4 text-xs text-slate-300 mb-3">
@@ -980,8 +1052,8 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
               {usage.byModel.length === 0 && <p className="text-xs text-slate-500">No LLM usage yet — send a message and it appears here, per model and per step.</p>}
               <div className="space-y-2">
                 {usage.byModel.map((m) => (
-                  <div key={m.model} className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs flex justify-between">
-                    <span className="text-white font-mono">{m.model}{m.estimated ? ' ~est' : ''}</span>
+                  <div key={m.model} className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs flex flex-wrap gap-x-2 justify-between">
+                    <span className="text-white font-mono break-all min-w-0">{m.model}{m.estimated ? ' ~est' : ''}</span>
                     <span className="text-slate-400">{m.requests} req · {m.promptTokens.toLocaleString()} in / {m.completionTokens.toLocaleString()} out</span>
                   </div>
                 ))}
@@ -991,7 +1063,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                   <p className="text-xs font-semibold text-white mb-2">Per-key requests</p>
                   <div className="space-y-1.5">
                     {(usage.byKey ?? []).map((k) => (
-                      <div key={k.keyPrefix} className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs flex justify-between">
+                      <div key={k.keyPrefix} className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs flex flex-wrap gap-x-2 justify-between">
                         <span className="text-white font-mono">key {k.keyPrefix}…</span>
                         <span className="text-slate-400">{k.requests} req · last {k.lastUsedAt ? new Date(k.lastUsedAt).toLocaleString() : '—'}</span>
                       </div>
@@ -1050,19 +1122,22 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
             </div>
           )}
 
+          {tab === 'chain' && (
+            <div className="flex flex-wrap items-center gap-2 mb-3">
+              <span className="text-xs text-slate-400">Task:</span>
+              {['coding', 'planning', 'chat'].map((t) => (
+                <button key={t} onClick={() => { setChainTask(t); }} className={`px-2.5 py-1 rounded-lg text-xs font-semibold ${chainTask === t ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-300'}`}>{t}</button>
+              ))}
+              {!chain && !loading && <span className="text-xs text-slate-500">{error ? 'Chain লোড হয়নি — আবার চেষ্টা করুন।' : 'Chain লোড হচ্ছে…'}</span>}
+            </div>
+          )}
           {tab === 'chain' && chain && (
             <div>
-              <div className="flex items-center gap-2 mb-3">
-                <span className="text-xs text-slate-400">Task:</span>
-                {['coding', 'planning', 'chat'].map((t) => (
-                  <button key={t} onClick={() => { setChainTask(t); }} className={`px-2.5 py-1 rounded-lg text-xs font-semibold ${chainTask === t ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-300'}`}>{t}</button>
-                ))}
-                <span className="text-xs text-slate-500 ml-2">Catalog: {chain.catalog?.total ?? 0} live models ({(chain.catalog?.sources ?? []).join(', ')})</span>
-              </div>
+              <p className="text-xs text-slate-500 mb-3 break-words">Catalog: {chain.catalog?.total ?? 0} live models ({(chain.catalog?.sources ?? []).join(', ')})</p>
               <div className="space-y-2">
                 {(chain.chain ?? []).map((e, i) => (
-                  <div key={e.model} className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs flex justify-between items-center">
-                    <span className="text-white font-mono">#{i + 1} {e.model}</span>
+                  <div key={`${e.provider}-${e.model}-${String(i)}`} className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs flex flex-wrap gap-x-2 justify-between items-center">
+                    <span className="text-white font-mono break-all min-w-0">#{i + 1} {e.model}</span>
                     <span className="text-slate-400">{e.provider} · tier {e.tier} · {e.healthy ? 'healthy' : `limited (${e.limitLabel || e.limitKind || ''})`}</span>
                   </div>
                 ))}
@@ -1073,7 +1148,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
 
           {tab === 'projects' && (
             <div>
-              {projects.length === 0 && <p className="text-xs text-slate-500">No built projects yet — ask the agent to build a website and it appears here. Projects persist on the server and survive closing the chat.</p>}
+              {projects.length === 0 && !error && <p className="text-xs text-slate-500">No built projects yet — ask the agent to build a website and it appears here. Projects persist on the server and survive closing the chat.</p>}
               <div className="space-y-2">
                 {projects.map((p) => (
                   <div key={p.sessionId} className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-2.5 flex items-center justify-between gap-2">
@@ -1158,8 +1233,8 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                   <div className="mb-4">
                     {(selectedJob.filesChanged ?? []).length > 0 ? (
                       <div className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 max-h-32 overflow-y-auto">
-                        {(selectedJob.filesChanged ?? []).slice(0, 50).map((f) => (
-                          <p key={f} className="text-[11px] text-slate-300 font-mono break-all">{f}</p>
+                        {(selectedJob.filesChanged ?? []).slice(0, 50).map((f, fi) => (
+                          <p key={`${f}-${String(fi)}`} className="text-[11px] text-slate-300 font-mono break-all">{f}</p>
                         ))}
                         {(selectedJob.filesChanged ?? []).length > 50 && (
                           <p className="text-[11px] text-slate-500">+{String((selectedJob.filesChanged ?? []).length - 50)} more</p>
@@ -1243,12 +1318,12 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                       onChange={(e) => { setJobPrompt(e.target.value); }}
                       maxLength={8000}
                       placeholder='e.g. "Build me a shop website by morning" (max 8000 characters)' aria-label="Background job prompt"
-                      className="flex-1 bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none"
+                      className="flex-1 min-w-0 bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none"
                     />
                     <button onClick={() => void createJob()} disabled={!jobPrompt.trim() || creatingJob} className="px-3 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-xl text-xs font-semibold">{creatingJob ? 'Queueing…' : 'Queue job'}</button>
                   </div>
                   <p className="text-[11px] text-slate-500 mb-3">Jobs run in the background; the agent works while you do other things. On Render free the service sleeps after 15 min idle, so long jobs need a keep-alive or Termux — see README. Tap a job to see its timeline, files and tokens.</p>
-                  {jobs.length === 0 && <p className="text-xs text-slate-500">No background jobs yet.</p>}
+                  {jobs.length === 0 && !error && <p className="text-xs text-slate-500">No background jobs yet.</p>}
                   <div className="space-y-2">
                     {jobs.map((j) => (
                       <div

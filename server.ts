@@ -179,6 +179,19 @@ export const PROJECT_SECRET_FILE_NAMES = new Set(['.secrets.json', '.env', '.env
  * (`google-services.json`), or a key extension (`*.pem`, `*.key`).
  * C1 (2026-12-02): the fallback handler used to serve these to anyone.
  * Exported for tests. */
+/** A12-H1/A26-C1: generated project HTML is untrusted code. Served
+ * with a CSP sandbox (opaque origin) so even a direct-open/share-link
+ * document cannot reach the app origin's storage or credentialed
+ * /api — the iframe sandbox attribute alone only covers embedding. */
+export const PROJECT_HTML_CSP_SANDBOX = 'sandbox allow-scripts allow-forms allow-popups allow-modals allow-downloads';
+
+/** A26-H4: binary sniff for file-read (NUL byte in the first chunk). */
+export function looksBinaryBuffer(buf: Buffer): boolean {
+  const n = Math.min(buf.length, 8192);
+  for (let i = 0; i < n; i += 1) { if (buf[i] === 0) return true; }
+  return false;
+}
+
 export function isForbiddenProjectFile(requestedFile: string): boolean {
   const rel = (requestedFile || '').replace(/\\/g, '/');
   const segments = rel.split('/').filter((s) => s.length > 0);
@@ -1879,6 +1892,9 @@ export async function startServer() {
   app.use('/projects', express.static(path.join(process.cwd(), 'projects'), {
     setHeaders: (res, filePath) => {
       res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      if (/\.html?$/i.test(filePath)) {
+        res.setHeader('Content-Security-Policy', PROJECT_HTML_CSP_SANDBOX);
+      }
       if (filePath.endsWith('.js')) {
         res.setHeader('Service-Worker-Allowed', '/');
         res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
@@ -1910,6 +1926,9 @@ export async function startServer() {
     }
     let filePath = resolved;
     res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    if (/\.html?$/i.test(requestedFile) || requestedFile.endsWith('/')) {
+      res.setHeader('Content-Security-Policy', PROJECT_HTML_CSP_SANDBOX);
+    }
     if (requestedFile.endsWith('.js')) {
       res.setHeader('Service-Worker-Allowed', '/');
       res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
@@ -4490,8 +4509,13 @@ export async function startServer() {
       if (st.size > TOOL_FILE_READ_MAX_BYTES) {
         return res.status(413).json({ error: `File too large to read (${String(st.size)} bytes exceeds the ${String(TOOL_FILE_READ_MAX_BYTES)} byte limit).` });
       }
-      const content = await fs.readFile(absolutePath, 'utf-8');
-      res.json({ content });
+      const raw = await fs.readFile(absolutePath);
+      // A26-H4: flag binary so the explorer never opens/edits it as
+      // lossy UTF-8 text (saving that back corrupts the file).
+      if (looksBinaryBuffer(raw)) {
+        return res.json({ content: '', binary: true, size: st.size });
+      }
+      res.json({ content: raw.toString('utf-8'), binary: false });
     } catch (error: unknown) {
       res.status(500).json({ error: errMsg(error) });
     }
@@ -4564,6 +4588,14 @@ export async function startServer() {
         return res.status(403).json({ error: 'This project belongs to another browser.' });
       }
 
+      // A26-H4: the explorer may never overwrite a binary file with
+      // decoded text.
+      if (isExplorerScopedRequest(body)) {
+        const existing = await fs.readFile(absolutePath).catch(() => null);
+        if (existing && looksBinaryBuffer(existing)) {
+          return res.status(415).json({ error: 'Binary files cannot be edited as text.' });
+        }
+      }
       await fs.mkdir(path.dirname(absolutePath), { recursive: true });
       await fs.writeFile(absolutePath, content, 'utf-8');
       await snapshotEditedSession(sessionId, relativePath);

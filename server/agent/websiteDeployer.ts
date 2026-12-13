@@ -578,6 +578,23 @@ export async function deployHtmlFile(
     // Enrich HTML with PWA meta tags & Service Worker if missing
     let enrichedHtml = htmlContent;
 
+    // A12-H1/A26-C1: previews now run in an OPAQUE origin (sandbox
+    // without allow-same-origin), where localStorage access throws.
+    // Install an in-memory Storage shim as the FIRST head script so
+    // generated apps that read/write storage keep working in preview
+    // (data lasts for the preview session only). No-op when real
+    // storage is reachable (direct open without the CSP sandbox).
+    if (!enrichedHtml.includes('__nexusStorageShim')) {
+      const storageShim = `<script>/*__nexusStorageShim*/(function(){function ok(n){try{var s=window[n];var k='__nexus_probe__';s.setItem(k,'1');s.removeItem(k);return true;}catch(e){return false;}}function mem(){var m={};return{getItem:function(k){k=String(k);return Object.prototype.hasOwnProperty.call(m,k)?m[k]:null;},setItem:function(k,v){m[String(k)]=String(v);},removeItem:function(k){delete m[String(k)];},clear:function(){m={};},key:function(i){var ks=Object.keys(m);return i<ks.length?ks[i]:null;},get length(){return Object.keys(m).length;}};}['localStorage','sessionStorage'].forEach(function(n){if(!ok(n)){try{Object.defineProperty(window,n,{value:mem(),configurable:true});}catch(e){}}});})();</script>`;
+      const headOpen = enrichedHtml.match(/<head[^>]*>/i);
+      if (headOpen && headOpen.index !== undefined) {
+        const at = headOpen.index + headOpen[0].length;
+        enrichedHtml = enrichedHtml.slice(0, at) + storageShim + enrichedHtml.slice(at);
+      } else {
+        enrichedHtml = storageShim + enrichedHtml;
+      }
+    }
+
     // Check if manifest link is present (entry page only — sub-pages link
     // no manifest; the service-worker registration + error bridge below run
     // on every page).
@@ -776,6 +793,12 @@ export async function deployHtmlFile(
           el.style.outline = '2px dashed #6366f1';
           el.style.outlineOffset = '1px';
         } catch (e) {}
+      }, true);
+      // A26-L2: Esc inside the preview exits parent fullscreen.
+      document.addEventListener('keydown', function(event) {
+        if (event.key === 'Escape' && window.parent && window.parent !== window) {
+          try { window.parent.postMessage({ type: 'nexus-preview-escape' }, '*'); } catch (e) {}
+        }
       }, true);
       document.addEventListener('mouseout', function(event) {
         if (!annotationEnabled) return;

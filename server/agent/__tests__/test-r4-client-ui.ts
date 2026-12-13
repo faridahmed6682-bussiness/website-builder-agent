@@ -139,10 +139,9 @@ check('S05 H1: the pairings list shows truncated ids + owner state + last-seen, 
 check('S05 H1: the Pair button no longer promises owner access it cannot give', () => {
   assertAbsent(SETTINGS, 'Claim owner access for this browser', 'old owner promise');
   assertAbsent(SETTINGS, 'Paired — reloading…', 'old blind success label');
-  assertPresent(SETTINGS, 'Paired — not an owner yet', 'honest non-owner label');
-  assertPresent(SETTINGS, 'done-nonowner', 'non-owner pair state');
-  assertPresent(SETTINGS, 'needs adopting from your owner browser', 'adopt remedy in the button');
-  assertPresent(SETTINGS, 'No server token saved', 'empty-token state');
+  // A13-M8: dead pair button replaced with informational copy.
+  assertPresent(SETTINGS, 'Token pairing is no longer available', 'honest pairing copy');
+  assertPresent(SETTINGS, 'adoption from an owner browser', 'adopt remedy');
 });
 check('S05 H1: the cookie-store 403 sends a paired browser to adoption, not back to Pair', () => {
   assertPresent(SERVER, 'The owner can adopt this browser from Settings → Paired browsers on an owner browser.', 'adopt remedy in the 403');

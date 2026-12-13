@@ -49,8 +49,9 @@ async function checkAsync(name: string, fn: () => Promise<void>): Promise<void> 
 
 check('flat status shape parses', () => {
   assert.deepStrictEqual(
+    // A13-L6: limit fields are ignored entirely (no turn limit).
     parseFreeTierStatus({ freeTierAvailable: true, dailyLimit: 20, remainingToday: 7, resetsAt: '2026-12-14T18:00:00Z' }),
-    { available: true, dailyLimit: 20, remainingToday: 7, resetsAt: '2026-12-14T18:00:00Z' },
+    { available: true },
   );
 });
 
@@ -69,14 +70,14 @@ check('no explicit boolean verdict means unknown (null), never guessed', () => {
   assert.strictEqual(parseFreeTierStatus({ dailyLimit: 20 }), null);
 });
 
-check('junk numbers are dropped, good ones floored', () => {
+check('limit fields never surface, whatever the server sends', () => {
   assert.deepStrictEqual(
     parseFreeTierStatus({ freeTierAvailable: true, dailyLimit: -3, remainingToday: 'many' }),
     { available: true },
   );
   assert.deepStrictEqual(
     parseFreeTierStatus({ freeTierAvailable: true, dailyMessageLimit: 30.9 }),
-    { available: true, dailyLimit: 30 },
+    { available: true },
   );
 });
 
@@ -106,7 +107,7 @@ await checkAsync('fetch: real status parses and only the status path is hit', as
       headers: { 'content-type': 'application/json' },
     }));
   }) as typeof fetch;
-  assert.deepStrictEqual(await fetchFreeTierStatus(stub), { available: true, dailyLimit: 20 });
+  assert.deepStrictEqual(await fetchFreeTierStatus(stub), { available: true });
   assert.strictEqual(seenUrl, '/api/free-tier/status');
 });
 
@@ -160,7 +161,7 @@ check('banner copy: Bengali, free models + train disclosure, sign-in + Keys path
 });
 
 check('banner copy: NO TURN LIMIT, server numbers never shown as a limit', () => {
-  const copy = freeTierBannerCopy({ available: true, dailyLimit: 20, remainingToday: 7 }, false);
+  const copy = freeTierBannerCopy({ available: true }, false);
   assert.ok(copy.body.includes('কোনো সীমা নেই'), 'no-limit promise');
   assert.ok(!copy.body.includes('20টি') && !copy.body.includes('7টি'), 'no daily-limit numbers');
   assert.ok(!copy.body.includes('রাত ১২টা'), 'no reset promise');

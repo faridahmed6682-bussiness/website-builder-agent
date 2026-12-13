@@ -37,9 +37,15 @@ const firebaseConfig = {
 };
 
 /** True only when all four VITE_FIREBASE_* vars are present. */
-export const isFirebaseConfigured = Boolean(
-  firebaseConfig.apiKey && firebaseConfig.authDomain && firebaseConfig.projectId && firebaseConfig.appId,
-);
+// A27-L2: shape-validate, not just presence.
+function isPlausibleFirebaseConfig(cfg: typeof firebaseConfig): boolean {
+  if (!cfg.apiKey || cfg.apiKey.length < 10) return false;
+  if (!cfg.authDomain || cfg.authDomain.includes('://') || cfg.authDomain.includes('/') || !cfg.authDomain.includes('.')) return false;
+  if (!cfg.projectId || !/^[a-z0-9][a-z0-9-]*$/.test(cfg.projectId)) return false;
+  if (!cfg.appId || !/^1:\d+:(web|ios|android):[A-Za-z0-9]+$/.test(cfg.appId)) return false;
+  return true;
+}
+export const isFirebaseConfigured = isPlausibleFirebaseConfig(firebaseConfig);
 
 let cachedApp: FirebaseApp | null = null;
 let cachedAuth: Auth | null = null;
@@ -51,9 +57,14 @@ let cachedAuth: Auth | null = null;
  */
 export function getFirebaseAuth(): Auth | null {
   if (!isFirebaseConfigured) return null;
-  if (!cachedApp) {
-    cachedApp = getApps()[0] ?? initializeApp(firebaseConfig);
+  try {
+    if (!cachedApp) {
+      const existing = getApps().find((app) => app.options.projectId === firebaseConfig.projectId);
+      cachedApp = existing ?? initializeApp(firebaseConfig, 'nexus-site');
+    }
+    if (!cachedAuth) cachedAuth = getAuth(cachedApp);
+    return cachedAuth;
+  } catch {
+    return null;
   }
-  if (!cachedAuth) cachedAuth = getAuth(cachedApp);
-  return cachedAuth;
 }

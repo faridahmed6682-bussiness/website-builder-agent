@@ -131,6 +131,22 @@ interface ProjectFilesPayload {
   truncated?: boolean;
 }
 
+/** A26-C2: content signature for project-files payloads — identical
+ * payloads must keep identity and never re-notify the parent (that
+ * identity churn was the loadProjectFiles infinite loop). */
+export function projectFilesSignature(pf: ProjectFilesPayload | null | undefined): string {
+  if (!pf) return 'null';
+  const filePart = Object.keys(pf.files || {}).sort().map((k) => {
+    const v = pf.files[k] || '';
+    let h = 2166136261;
+    for (let i = 0; i < v.length; i += 1) { h ^= v.charCodeAt(i); h = Math.imul(h, 16777619); }
+    return `${k}:${String(v.length)}:${(h >>> 0).toString(16)}`;
+  }).join('|');
+  return [pf.exists ? '1' : '0', pf.isReactProject ? '1' : '0', pf.entry || '',
+    Object.keys(pf.dependencies || {}).sort().join(','),
+    (pf.filePaths || []).join(','), pf.truncated ? 't' : '', filePart].join('::');
+}
+
 // ---- Unknown-JSON narrowing helpers -------------------------------------
 // fetch().json() returns `any`; every access below goes through these
 // guards so a malformed payload degrades to a fallback instead of an
@@ -234,7 +250,7 @@ interface GoogleAIStudioCoderViewProps {
   setPreviewKey: React.Dispatch<React.SetStateAction<number>>;
   error: string | null;
   cooldown: number;
-  handleSend: (text?: string | React.MouseEvent) => void;
+  handleSend: (text?: string | React.MouseEvent, options?: { viaEnter?: boolean }) => void;
   handleNewChat: () => void;
   handleDownloadHtml: () => void;
   handleCopyCode: () => void;
@@ -508,7 +524,24 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   // while loading or when the read failed — never seed the editor from a
   // "Loading file..." / error placeholder.
   const [artifactLoaded, setArtifactLoaded] = useState(false);
-  const [checkpointToast, setCheckpointToast] = useState<string | null>(null);
+  // A26-H3/H4: base content the edit started from, external-change
+  // conflict flag, binary flag.
+  const artifactBaseRef = useRef<string>('');
+  const editedArtifactContentRef = useRef('');
+  const [artifactConflict, setArtifactConflict] = useState(false);
+  const [artifactBinary, setArtifactBinary] = useState(false);
+  const isArtifactDirty = isEditingArtifact && editedArtifactContent !== artifactBaseRef.current;
+  const [checkpointToast, setCheckpointToastState] = useState<string | null>(null);
+  const checkpointToastIdRef = useRef(0);
+  const setCheckpointToast = useCallback((msg: string | null) => {
+    const id = ++checkpointToastIdRef.current;
+    setCheckpointToastState(msg);
+    if (msg) {
+      setTimeout(() => {
+        if (checkpointToastIdRef.current === id) setCheckpointToastState(null);
+      }, 3000);
+    }
+  }, []);
   // C-MED-9: whether a real checkpoint exists for this session (drives the
   // Restore button — it only renders when there is something to restore).
   const [hasCheckpoint, setHasCheckpoint] = useState(false);
@@ -573,6 +606,24 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
     void loadCheckpointHistory(currentSessionId);
   }, [activeCoderTab, currentSessionId, loadVersions, loadCheckpointHistory]);
   const [projectFiles, setProjectFiles] = useState<ProjectFilesPayload | null>(null);
+  // A26-C2/M5: refs so loadProjectFiles identity is stable; signature
+  // dedupe; explicit load-error/loading states (not "no project").
+  const initialProjectFilesRef = useRef(initialProjectFiles);
+  initialProjectFilesRef.current = initialProjectFiles;
+  const currentSessionHtmlRef = useRef(currentSessionHtml);
+  currentSessionHtmlRef.current = currentSessionHtml;
+  const onProjectFilesChangeRef = useRef(onProjectFilesChange);
+  onProjectFilesChangeRef.current = onProjectFilesChange;
+  const projectFilesSigRef = useRef<string>('');
+  const [projectFilesLoading, setProjectFilesLoading] = useState(false);
+  const [projectFilesLoadError, setProjectFilesLoadError] = useState<string | null>(null);
+  const applyProjectFiles = useCallback((nextPf: ProjectFilesPayload, notify: boolean) => {
+    const sig = projectFilesSignature(nextPf);
+    if (sig === projectFilesSigRef.current) return; // unchanged: keep identity, no parent churn
+    projectFilesSigRef.current = sig;
+    setProjectFiles(nextPf);
+    if (notify) onProjectFilesChangeRef.current?.(nextPf);
+  }, []);
   // M5 (slice 26): restore-to-disk failure message — loadProjectFiles used
   // to claim in-memory files were on disk while the restore POST failed
   // silently. Plus a per-session guard so a failed restore is attempted
@@ -580,6 +631,13 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   const [projectFilesRestoreError, setProjectFilesRestoreError] = useState<string | null>(null);
   const restoreAttemptedSessionRef = useRef<string | null>(null);
   const [sandpackRuntimeError, setSandpackRuntimeError] = useState(false);
+  const [previewLoadTimedOut, setPreviewLoadTimedOut] = useState(false);
+  useEffect(() => {
+    setPreviewLoadTimedOut(false);
+    if (activeCoderTab !== 'preview') return;
+    const t = setTimeout(() => { setPreviewLoadTimedOut(true); }, 20_000);
+    return () => { clearTimeout(t); };
+  }, [previewKey, activeCoderTab, currentSessionId]);
   const [sandpackShowCode, setSandpackShowCode] = useState(false);
   const [previewEngineOverride, setPreviewEngineOverride] = useState<'auto' | 'sandpack' | 'html'>('auto');
   const [isPreviewFullscreen, setIsPreviewFullscreen] = useState(false);
@@ -600,14 +658,28 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   }, [isPreviewFullscreen]);
 
   const loadProjectFiles = useCallback(async (sessionId: string) => {
+    const initialProjectFiles = initialProjectFilesRef.current;
+    const currentSessionHtml = currentSessionHtmlRef.current;
+    setProjectFilesLoading(true);
     try {
-      const res = await fetch(`/api/projects/${encodeURIComponent(sessionId)}/files`);
-      if (!res.ok) return;
+      const res = await fetch(`/api/projects/${encodeURIComponent(sessionId)}/files`, { signal: AbortSignal.timeout(30_000) });
+      if (!res.ok) {
+        if (sessionId === currentSessionIdRef.current) {
+          setProjectFilesLoadError('প্রজেক্ট ফাইল লোড করা যায়নি — সার্ভার জেগে উঠতে পারে, আবার চেষ্টা করুন।');
+        }
+        return;
+      }
       // R2-P3-S25-L3: wake-up HTML must not throw into the catch
       // (which reseeds initialProjectFiles) — parseJsonSafe gives
       // null and the prior state simply stays.
       const raw: unknown = await parseJsonSafe(res);
-      if (!isRecord(raw)) return;
+      if (!isRecord(raw)) {
+        if (sessionId === currentSessionIdRef.current) {
+          setProjectFilesLoadError('প্রজেক্ট ফাইল লোড করা যায়নি — সার্ভার জেগে উঠছে, আবার চেষ্টা করুন।');
+        }
+        return;
+      }
+      if (sessionId === currentSessionIdRef.current) setProjectFilesLoadError(null);
       // CLI-M1: ignore a slow load that resolves after a session switch.
       if (sessionId !== currentSessionIdRef.current) return;
       const filesObj: Record<string, string> = {};
@@ -635,8 +707,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
           filePaths,
           truncated: raw.truncated === true,
         };
-        setProjectFiles(nextPf);
-        onProjectFilesChange?.(nextPf);
+        applyProjectFiles(nextPf, true);
         setProjectFilesRestoreError(null);
       } else {
         // Disk files missing (e.g. Render container restart / disk wipe).
@@ -675,9 +746,8 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
             if (sessionId !== currentSessionIdRef.current) return;
             if (restored) {
               setProjectFilesRestoreError(null);
-              if (hasPersistedFiles) {
-                setProjectFiles(initialProjectFiles);
-                onProjectFilesChange?.(initialProjectFiles);
+              if (hasPersistedFiles && initialProjectFiles) {
+                applyProjectFiles(initialProjectFiles, true);
               } else {
                 // Restored from generatedHtml only — re-read disk so the
                 // UI shows what actually landed (exists branch above).
@@ -685,45 +755,28 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
               }
             } else {
               setProjectFilesRestoreError('Project files could not be restored to the server — preview and download may be missing files. Ask Nexus to rebuild, or reload and retry.');
-              setProjectFiles({
-                exists: false,
-                isReactProject: false,
-                dependencies: {},
-                files: {},
-                filePaths: [],
-              });
+              applyProjectFiles({ exists: false, isReactProject: false, dependencies: {}, files: {}, filePaths: [] }, false);
             }
           } else {
-            setProjectFiles({
-              exists: false,
-              isReactProject: false,
-              dependencies: {},
-              files: {},
-              filePaths: [],
-            });
+            applyProjectFiles({ exists: false, isReactProject: false, dependencies: {}, files: {}, filePaths: [] }, false);
           }
         } else {
           // Restore already tried (and failed) for this session visit —
           // keep the honest empty state instead of re-POSTing on every poll.
-          setProjectFiles({
-            exists: false,
-            isReactProject: false,
-            dependencies: {},
-            files: {},
-            filePaths: [],
-          });
+          applyProjectFiles({ exists: false, isReactProject: false, dependencies: {}, files: {}, filePaths: [] }, false);
         }
       }
     } catch {
-      /* ignore transient fetch failure — keep initialProjectFiles if available */
-      // R2-P3-S25-L3: a slow load for session A failing after a
-      // switch must not reseed A's files into session B.
       if (sessionId !== currentSessionIdRef.current) return;
+      // A26-M5: surface the failure instead of presenting as empty.
+      setProjectFilesLoadError('প্রজেক্ট ফাইল লোড করা যায়নি — নেটওয়ার্ক/সার্ভার সমস্যা, আবার চেষ্টা করুন।');
       if (initialProjectFiles?.exists && Object.keys(initialProjectFiles.files || {}).length > 0) {
-        setProjectFiles(initialProjectFiles);
+        applyProjectFiles(initialProjectFiles, false);
       }
+    } finally {
+      if (sessionId === currentSessionIdRef.current) setProjectFilesLoading(false);
     }
-  }, [initialProjectFiles, currentSessionHtml, onProjectFilesChange]);
+  }, [applyProjectFiles]);
 
   useEffect(() => {
     // M5 (slice 26): a fresh visit to a session gets one fresh restore
@@ -733,17 +786,32 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   }, [currentSessionId]);
 
   useEffect(() => {
+    // A26-C2: keyed on the SESSION only. initialProjectFiles identity
+    // churn (parent echoing our own payload back) must not reset the
+    // engine/history or refetch — that was the infinite loop.
     setPreviewEngineOverride('auto');
     setSandpackRuntimeError(false);
-    // Seed immediately with initialProjectFiles so Sandpack & Artifacts show without disk lag
-    setProjectFiles(initialProjectFiles ?? null);
+    setAnnotationMode(false);
+    setIsPreviewFullscreen(false);
+    setShareOpen(false);
+    projectFilesSigRef.current = '';
+    const seed = initialProjectFilesRef.current;
+    if (seed) applyProjectFiles(seed, false); else setProjectFiles(null);
     setVersions([]);
     setCheckpointHistory([]);
     if (!currentSessionId) {
       return;
     }
     void loadProjectFiles(currentSessionId);
-  }, [currentSessionId, initialProjectFiles, loadProjectFiles]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentSessionId]);
+  // Late-arriving initial files (cloud pull) for the same session:
+  // seed only when we hold nothing yet.
+  useEffect(() => {
+    if (!initialProjectFiles?.exists) return;
+    if (projectFiles?.exists && Object.keys(projectFiles.files || {}).length > 0) return;
+    applyProjectFiles(initialProjectFiles, false);
+  }, [initialProjectFiles, projectFiles, applyProjectFiles]);
 
   useEffect(() => {
     if (!currentSessionId) return;
@@ -758,7 +826,8 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
 
   const handleRestoreVersion = async (version: ProjectVersion) => {
     if (!currentSessionId || restoringVersionId) return;
-    if (!window.confirm('এই ভার্সনে ফিরে যাবেন? বর্তমান ফাইলগুলো এই ভার্সনের ফাইল দিয়ে বদলে যাবে।')) return;
+    const dirtyNote = isArtifactDirty ? ' আপনার অসেভ করা এডিট হারিয়ে যাবে।' : '';
+    if (!window.confirm(`এই ভার্সনে ফিরে যাবেন? বর্তমান ফাইলগুলো এই ভার্সনের ফাইল দিয়ে বদলে যাবে।${dirtyNote}`)) return;
     const forSession = currentSessionId;
     setRestoringVersionId(version.id);
     setVersionNotice(null);
@@ -781,22 +850,27 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       // srcDoc when set, so sync it from the restored index.html, then
       // bump previewKey so the URL-served iframe reloads too.
       try {
-        const htmlRes = await fetch(`/projects/${encodeURIComponent(currentSessionId)}/index.html?restore=${version.id}`);
+        const htmlRes = await fetch(`/projects/${encodeURIComponent(forSession)}/index.html?restore=${version.id}`);
         if (htmlRes.ok) {
           const html = await htmlRes.text();
-          onArtifactSaved?.(sessionIndexPath, html);
+          // A26-M6: re-check session after EVERY await.
+          if (currentSessionIdRef.current !== forSession) return;
+          onArtifactSaved?.(`projects/${forSession}/index.html`, html);
         }
       } catch { /* preview sync is best-effort — disk restore already succeeded */ }
-      await loadProjectFiles(currentSessionId);
+      if (currentSessionIdRef.current !== forSession) return;
+      await loadProjectFiles(forSession);
+      if (currentSessionIdRef.current !== forSession) return;
       setPreviewKey((k) => k + 1);
       setVersionNotice('✅ ভার্সন ফিরিয়ে আনা হয়েছে — প্রিভিউ আপডেট হচ্ছে');
       setTimeout(() => { setVersionNotice(null); }, 4000);
-      await loadVersions(currentSessionId);
+      await loadVersions(forSession);
     } catch (err: unknown) {
+      if (currentSessionIdRef.current !== forSession) return;
       setVersionNotice(`⚠ ফেরানো যায়নি: ${err instanceof Error && err.message ? err.message : 'অজানা ত্রুটি'}`);
       setTimeout(() => { setVersionNotice(null); }, 4000);
     } finally {
-      setRestoringVersionId(null);
+      if (currentSessionIdRef.current === forSession) setRestoringVersionId(null);
     }
   };
   // C-HIGH-1: the session-scoped index.html path — the Artifacts tree
@@ -817,11 +891,12 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   const chatInputRef = useRef<HTMLTextAreaElement | null>(null);
   const sendAnnotationModeToPreview = useCallback((enabled: boolean) => {
     try {
+      // A26-C1: preview is opaque-origin now, so targetOrigin must
+      // be '*' — but the message goes only to that iframe's window
+      // and carries just an enable flag.
       previewIframeRef.current?.contentWindow?.postMessage(
         { type: 'nexus-annotation-mode', enabled },
-        // L1 (slice 26): the preview iframe is same-origin — send to
-        // our origin, not '*'.
-        window.location.origin,
+        '*',
       );
     } catch { /* preview not mounted yet — iframe onLoad re-syncs */ }
   }, []);
@@ -853,7 +928,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
     (projectFiles?.exists && Object.keys(projectFiles.files || {}).length > 0) ||
     (initialProjectFiles?.exists && Object.keys(initialProjectFiles.files || {}).length > 0)
   );
-  const noProjectYet = !currentSessionHtml && modifiedFiles.length === 0 && !hasAnyProjectFiles;
+  const noProjectYet = !currentSessionHtml && !previewUrl && modifiedFiles.length === 0 && !hasAnyProjectFiles && !projectFilesLoading;
 
   // Phase 6 (H3): preview share + QR. shareUrl is null until a real
   // project exists — the panel then shows the honest empty state
@@ -889,7 +964,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       setTimeout(() => { setShareCopied(false); }, 2000);
     } catch {
       setCheckpointToast('⚠ লিংক কপি করা যায়নি — ঠিকানা বার থেকে কপি করুন');
-      setTimeout(() => { setCheckpointToast(null); }, 3000);
+
     }
   };
 
@@ -936,14 +1011,24 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
 
   useEffect(() => {
     const onMessage = (event: MessageEvent<unknown>) => {
-      // L1 (slice 26): only accept preview messages from our own origin —
-      // any other page/extension could otherwise inject a fake preview
-      // error (with its "Fix with Nexus" auto-prompt) or pre-fill chat.
-      if (event.origin !== window.location.origin) return;
+      // A26-M4/C1: opaque-origin preview reports origin "null" — the
+      // trust check is the SOURCE window being our preview iframe.
+      if (!previewIframeRef.current || event.source !== previewIframeRef.current.contentWindow) return;
       const data = event.data;
       if (!isRecord(data) || typeof data.type !== 'string') return;
+      if (data.type === 'nexus-preview-escape') {
+        setIsPreviewFullscreen(false);
+        setAnnotationMode(false);
+        return;
+      }
       if (data.type === 'nexus-preview-error' && isPreviewErrorPayload(data.payload)) {
-        const payload = data.payload;
+        // A26-M4: cap untrusted payload fields before state/prompt.
+        const payload = {
+          message: String(data.payload.message).slice(0, 500),
+          source: typeof data.payload.source === 'string' ? data.payload.source.slice(0, 300) : undefined,
+          line: data.payload.line,
+          col: data.payload.col,
+        };
         setPreviewErrors((prev) => {
           if (prev.some((e) => e.message === payload.message)) return prev;
           return [...prev.slice(-4), payload];
@@ -956,9 +1041,10 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       // agent loop unchanged; the model edits via replace_file_content.
       const annotatePayload = isRecord(data.payload) ? data.payload : null;
       if (data.type === 'nexus-preview-annotate' && annotatePayload && typeof annotatePayload.selector === 'string') {
-        const selector = annotatePayload.selector;
+        const selector = annotatePayload.selector.slice(0, 300);
         const text = typeof annotatePayload.text === 'string' ? annotatePayload.text : '';
-        const label = `${selector}${text ? ` — "${text.slice(0, 120)}"` : ''}`;
+        // A26-M4: element text is untrusted page content — quote it.
+        const label = `${selector}${text ? ` — (পেজের লেখা: ${JSON.stringify(text.slice(0, 120))})` : ''}`;
         const line = `এই এলিমেন্টটি বদলাও: ${label} — `;
         setInput((prev) => (prev.trim() ? `${prev.trim()}\n${line}` : line));
         setAnnotationMode(false);
@@ -977,6 +1063,15 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   useEffect(() => {
     if (activeCoderTab === 'preview') sendAnnotationModeToPreview(annotationMode);
   }, [annotationMode, activeCoderTab, previewKey, sendAnnotationModeToPreview]);
+  // A26-L2: Esc closes share panel / annotation mode.
+  useEffect(() => {
+    if (!shareOpen && !annotationMode) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') { setShareOpen(false); setAnnotationMode(false); }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => { window.removeEventListener('keydown', onKey); };
+  }, [shareOpen, annotationMode]);
 
   type ModelTaskTab = 'coding' | 'planning' | 'chat' | 'vision' | 'voice' | 'tts';
   type SelectableModelTask = 'coding' | 'planning' | 'chat' | 'vision';
@@ -1217,9 +1312,14 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
     const isSessionHtmlFile = currentSessionId
       ? selectedArtifact === sessionIndexPath
       : selectedArtifact === 'projects/index.html';
+    // A26-H3: never reseed under a dirty editor — flag conflict.
+    if (isEditingArtifact && editedArtifactContentRef.current !== artifactBaseRef.current) {
+      return;
+    }
     if (isSessionHtmlFile && currentSessionHtml) {
       setArtifactContent(currentSessionHtml);
       setArtifactLoaded(true);
+      setArtifactBinary(false);
       return;
     }
 
@@ -1286,7 +1386,18 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
         if (requestedArtifact !== selectedArtifactRef.current || requestedSessionId !== currentSessionIdRef.current) return;
         const body = isRecord(data) ? data : {};
         const content = res.ok ? asString(body.content) : undefined;
-        if (content !== undefined) {
+        if (res.ok && body.binary === true) {
+          // A26-H4: binary placeholder, never editable text.
+          setArtifactBinary(true);
+          setArtifactContent('// বাইনারি ফাইল — টেক্সট হিসেবে দেখা/এডিট করা যাবে না। ডাউনলোড করে দেখুন।');
+          setArtifactLoaded(false);
+        } else if (content !== undefined) {
+          setArtifactBinary(false);
+          // A26-H3: disk changed under an open editor = conflict.
+          if (isEditingArtifact && content !== artifactBaseRef.current
+            && editedArtifactContentRef.current !== content) {
+            setArtifactConflict(true);
+          }
           setArtifactContent(content);
           setArtifactLoaded(true);
         } else if (foundMemContent === null) {
@@ -1303,7 +1414,16 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
         }
       });
     return () => { controller.abort(); };
-  }, [activeCoderTab, selectedArtifact, currentSessionId, currentSessionHtml, sessionIndexPath, activePf?.exists, activePf?.files, modifiedFiles.length, artifactReloadTick]);
+  }, [activeCoderTab, selectedArtifact, currentSessionId, currentSessionHtml, sessionIndexPath, activePf?.exists, activePf?.files, modifiedFiles.length, artifactReloadTick, isEditingArtifact]);
+
+  useEffect(() => { editedArtifactContentRef.current = editedArtifactContent; }, [editedArtifactContent]);
+  // A26-H3: warn before unload with unsaved edits.
+  useEffect(() => {
+    if (!isArtifactDirty) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => { e.preventDefault(); };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => { window.removeEventListener('beforeunload', onBeforeUnload); };
+  }, [isArtifactDirty]);
 
   // Step 12 (P1): switching files exits edit mode and clears the save status.
   useEffect(() => {
@@ -1322,7 +1442,9 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   const handleStartEditingArtifact = () => {
     // C-MED-5: never seed the editor from a loading / error placeholder —
     // only a real read (or the in-memory session HTML) is editable.
-    if (!artifactLoaded || artifactContent === 'Loading file...') return;
+    if (!artifactLoaded || artifactBinary || artifactContent === 'Loading file...') return;
+    artifactBaseRef.current = displayedArtifactContent;
+    setArtifactConflict(false);
     setEditedArtifactContent(displayedArtifactContent);
     setArtifactSaveStatus('idle');
     setArtifactSaveError(null);
@@ -1338,6 +1460,10 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       setArtifactSaveError('File has not loaded yet — wait for the real content before saving.');
       return;
     }
+    if (artifactBinary) return;
+    // A26-H3: refuse to overwrite a file that changed on disk since
+    // editing began, unless the user explicitly confirms.
+    if (artifactConflict && !window.confirm('ফাইলটি ডিস্কে বদলে গেছে (এজেন্ট/অন্য সেভ)। আপনার সংস্করণ দিয়ে ওভাররাইট করবেন?')) return;
     const saveArtifactPath = selectedArtifact;
     const saveSessionId = currentSessionId;
     const saveContent = editedArtifactContent;
@@ -1364,13 +1490,21 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       }
       // R2-P2-S25-L19: completion for a left session/file applies nowhere.
       if (selectedArtifactRef.current !== saveArtifactPath || currentSessionIdRef.current !== saveSessionId) return;
+      // A26-H2: typed during the save? Keep editing with the newer
+      // buffer instead of discarding it.
+      const typedDuringSave = editedArtifactContentRef.current !== saveContent;
+      artifactBaseRef.current = saveContent;
+      setArtifactConflict(false);
       setArtifactContent(saveContent);
       // Sync the parent's in-memory copy (e.g. currentSessionHtml backing
       // the preview srcDoc) so the edited file actually shows in preview.
       onArtifactSaved?.(saveArtifactPath, saveContent);
-      if (saveSessionId) {
+      // A26-M2: only merge into THIS session's snapshot when the
+      // saved path is inside it ("সব ফাইল" foreign edits must not
+      // pollute the current session).
+      if (saveSessionId && saveArtifactPath.startsWith(`projects/${saveSessionId}/`)) {
         const prefix = `projects/${saveSessionId}/`;
-        const rel = saveArtifactPath.startsWith(prefix) ? saveArtifactPath.slice(prefix.length) : saveArtifactPath;
+        const rel = saveArtifactPath.slice(prefix.length);
         const key = `/${rel.replace(/^\/+/, '')}`;
         // L6 (slice 26): compute the next payload outside the updater
         // and call the parent callback there — updaters must be pure
@@ -1380,16 +1514,17 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
         if (base) {
           const nextFiles = { ...base.files, [key]: saveContent };
           const nextPf: ProjectFilesPayload = { ...base, files: nextFiles };
-          onProjectFilesChange?.(nextPf);
-          setProjectFiles(nextPf);
+          applyProjectFiles(nextPf, true);
         }
-        void loadProjectFiles(saveSessionId);
       }
+      if (saveSessionId) void loadProjectFiles(saveSessionId);
       // Remount the preview iframe so it re-renders the saved file.
       setPreviewKey((k) => k + 1);
       setArtifactSaveStatus('saved');
-      setIsEditingArtifact(false);
+      if (!typedDuringSave) setIsEditingArtifact(false);
     } catch (err: unknown) {
+      // A26-H2: same session/file guard as the success path.
+      if (selectedArtifactRef.current !== saveArtifactPath || currentSessionIdRef.current !== saveSessionId) return;
       setArtifactSaveStatus('error');
       setArtifactSaveError(err instanceof Error && err.message ? err.message : 'Save failed');
     }
@@ -1439,7 +1574,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
     const SpeechRecognition = getSpeechRecognition();
     if (!SpeechRecognition) {
       setCheckpointToast('⚠ ভয়েস টাইপিংয়ের জন্য Chrome ব্রাউজার ব্যবহার করুন।');
-      setTimeout(() => { setCheckpointToast(null); }, 3000);
+
       return;
     }
     try {
@@ -1462,7 +1597,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
         setIsListening(false);
         if (event?.error !== 'aborted') {
           setCheckpointToast('⚠ ভয়েস শোনা যায়নি — মাইক্রোফোন অনুমতি যাচাই করে আবার চেষ্টা করুন।');
-          setTimeout(() => { setCheckpointToast(null); }, 3000);
+
         }
       };
       recognition.onend = () => { recognitionRef.current = null; setIsListening(false); };
@@ -1471,7 +1606,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       recognitionRef.current = null;
       setIsListening(false);
       setCheckpointToast('⚠ ভয়েস টাইপিং শুরু করা যায়নি।');
-      setTimeout(() => { setCheckpointToast(null); }, 3000);
+
     }
   };
 
@@ -1520,7 +1655,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
     if (checkpointBusyRef.current) return;
     if (!currentSessionId) {
       setCheckpointToast("⚠ No session yet — send a message first, then save a checkpoint");
-      setTimeout(() => { setCheckpointToast(null); }, 3000);
+
       return;
     }
     const forSession = currentSessionId;
@@ -1568,7 +1703,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
     } finally {
       checkpointBusyRef.current = false;
     }
-    setTimeout(() => { setCheckpointToast(null); }, 3000);
+
   };
 
   // A20 H32: the restore toast must come from the disk-write result —
@@ -1593,18 +1728,18 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   // the exact same onRestoreCheckpoint path as the single checkpoint.
   const handleRestoreHistoryEntry = async (entry: CheckpointHistoryEntry) => {
     if (!currentSessionId || !onRestoreCheckpoint || checkpointBusyRef.current) return;
-    if (!window.confirm('এই চেকপয়েন্ট ফিরিয়ে আনবেন? বর্তমান মেসেজ ও ফাইল বদলে যাবে।')) return;
+    if (!window.confirm(`এই চেকপয়েন্ট ফিরিয়ে আনবেন? বর্তমান মেসেজ ও ফাইল বদলে যাবে।${isArtifactDirty ? ' অসেভ করা এডিট হারিয়ে যাবে।' : ''}`)) return;
     const forSession = currentSessionId;
     checkpointBusyRef.current = true;
     try {
       const res = await onRestoreCheckpoint({ ...entry, id: entry.sessionId });
       if (currentSessionIdRef.current !== forSession) return;
       setCheckpointToast(historyRestoreToast(res));
-      setTimeout(() => { setCheckpointToast(null); }, 3000);
+
     } catch {
       if (currentSessionIdRef.current === forSession) {
         setCheckpointToast('⚠ চেকপয়েন্ট ফেরানো যায়নি');
-        setTimeout(() => { setCheckpointToast(null); }, 3000);
+
       }
     } finally {
       checkpointBusyRef.current = false;
@@ -1617,25 +1752,28 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
     // no confirm and no undo. Confirm first, as Dashboard.removeKey
     // does for keys.
     if (!window.confirm('Delete this checkpoint from history? This cannot be undone.')) return;
+    const forSession = currentSessionIdRef.current;
     try {
       await deleteCheckpointHistoryEntry(entry.key);
+      if (currentSessionIdRef.current !== forSession) return;
       setCheckpointHistory((prev) => prev.filter((e) => e.key !== entry.key));
     } catch {
+      if (currentSessionIdRef.current !== forSession) return;
       setCheckpointToast('⚠ চেকপয়েন্ট মুছতে পারা যায়নি — আবার চেষ্টা করুন');
-      setTimeout(() => { setCheckpointToast(null); }, 3000);
+
     }
   };
 
   const handleRestoreCheckpoint = async () => {
     if (!currentSessionId || !onRestoreCheckpoint || checkpointBusyRef.current) return;
-    if (!window.confirm('চেকপয়েন্ট ফিরিয়ে আনবেন? বর্তমান মেসেজ ও ফাইল বদলে যাবে।')) return;
+    if (!window.confirm(`চেকপয়েন্ট ফিরিয়ে আনবেন? বর্তমান মেসেজ ও ফাইল বদলে যাবে।${isArtifactDirty ? ' অসেভ করা এডিট হারিয়ে যাবে।' : ''}`)) return;
     const forSession = currentSessionId;
     checkpointBusyRef.current = true;
     try {
       const cp = await getCheckpoint(forSession);
       if (!cp) {
         setCheckpointToast("⚠ No checkpoint saved for this session yet");
-        setTimeout(() => { setCheckpointToast(null); }, 3000);
+
         return;
       }
       const res = await onRestoreCheckpoint(cp);
@@ -1645,11 +1783,11 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
       // historyRestoreToast, same rule, in Bengali). R5 L5: same
       // honesty for files added after the checkpoint.
       setCheckpointToast(res && res.written ? (res.skippedFiles && res.skippedFiles.length > 0 && res.extraFiles && res.extraFiles.length > 0 ? '⚠ Only index.html was restored — other pages are unchanged, and files added after the checkpoint are still on disk' : res.skippedFiles && res.skippedFiles.length > 0 ? '⚠ Only index.html was restored — other pages are unchanged' : res.extraFiles && res.extraFiles.length > 0 ? '⚠ Checkpoint restored — files added after the checkpoint are still on disk' : '✓ Checkpoint restored') : historyRestoreToast(res));
-      setTimeout(() => { setCheckpointToast(null); }, 3000);
+
     } catch {
       if (currentSessionIdRef.current === forSession) {
         setCheckpointToast("⚠ Checkpoint could not be restored (storage unavailable)");
-        setTimeout(() => { setCheckpointToast(null); }, 3000);
+
       }
     } finally {
       checkpointBusyRef.current = false;
@@ -1669,7 +1807,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
     // Genuinely no project on disk: say so in the UI instead of
     // navigating to a 404 JSON page.
     setCheckpointToast('⚠ No project to download yet — build or open a project first');
-    setTimeout(() => { setCheckpointToast(null); }, 3000);
+
   };
 
   useEffect(() => {
@@ -2382,9 +2520,9 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                   value={input}
                   onChange={(e) => { setInput(e.target.value); }}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter' && !e.shiftKey) {
+                    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                       e.preventDefault();
-                      handleSend();
+                      handleSend(undefined, { viaEnter: true });
                     }
                   }}
                   placeholder="Make changes, add new features, ask for anything"
@@ -2927,19 +3065,19 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                 <button
                   onClick={() => {
                     if (shouldUseDiskIframe) {
-                      window.open(resolvedPreviewBase, '_blank');
+                      window.open(resolvedPreviewBase, '_blank', 'noopener');
                     } else if (currentSessionHtml) {
                       // Blob URL fallback when disk files aren't present:
                       // scripts/styles inline still run as normal.
                       const blob = new Blob([currentSessionHtml], { type: 'text/html;charset=utf-8' });
                       const blobUrl = URL.createObjectURL(blob);
-                      window.open(blobUrl, '_blank');
+                      window.open(blobUrl, '_blank', 'noopener');
                       // L2 (slice 26): revoke after the new tab has loaded —
                       // the old code leaked the full HTML blob on every
                       // click (LiveBrowserPanel revokes the same way, 60s).
                       setTimeout(() => { URL.revokeObjectURL(blobUrl); }, 60000);
                     } else {
-                      window.open(resolvedPreviewBase, '_blank');
+                      window.open(resolvedPreviewBase, '_blank', 'noopener');
                     }
                   }}
                   className="p-1.5 text-slate-400 hover:text-white rounded-lg transition-colors"
@@ -2991,6 +3129,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                 code for the real preview URL. */}
             {!isPreviewFullscreen && shareOpen && (
               <div className="relative flex-shrink-0 z-30">
+                <button type="button" aria-label="শেয়ার প্যানেল বন্ধ করুন" className="fixed inset-0 z-[-1] cursor-default" onClick={() => { setShareOpen(false); }} />
                 <div className="absolute right-2 top-2 w-[calc(100%-16px)] max-w-sm rounded-2xl border border-slate-700 bg-[#18191d] p-4 shadow-2xl">
                   <div className="flex items-center justify-between mb-3">
                     <span className="text-xs font-bold text-slate-200 flex items-center gap-1.5">
@@ -3094,6 +3233,21 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
 
             {/* M5 (slice 26): the disk restore failed — say so instead of
                 presenting in-memory files as if they were on disk. */}
+            {!isPreviewFullscreen && projectFilesLoadError && (
+              <div className="bg-rose-500/10 border-b border-rose-500/30 px-4 py-2.5 flex items-center justify-between gap-3 flex-shrink-0" role="alert">
+                <p className="text-xs text-rose-200 leading-relaxed min-w-0">{projectFilesLoadError}</p>
+                <button type="button" onClick={() => { if (currentSessionId) void loadProjectFiles(currentSessionId); }} className="px-2.5 py-1 rounded-lg bg-slate-800 text-slate-100 text-[11px] font-bold flex-shrink-0 cursor-pointer">আবার চেষ্টা করুন</button>
+              </div>
+            )}
+            {!isPreviewFullscreen && previewLoadTimedOut && !noProjectYet && (
+              <div className="bg-amber-500/10 border-b border-amber-500/30 px-4 py-2.5 flex items-center justify-between gap-3 flex-shrink-0" role="alert">
+                <p className="text-xs text-amber-200 min-w-0">প্রিভিউ লোড হতে দেরি হচ্ছে — সার্ভার জেগে উঠতে পারে।</p>
+                <button type="button" onClick={() => { setPreviewKey((k) => k + 1); }} className="px-2.5 py-1 rounded-lg bg-slate-800 text-slate-100 text-[11px] font-bold flex-shrink-0 cursor-pointer">রিফ্রেশ করুন</button>
+              </div>
+            )}
+            {!isPreviewFullscreen && projectFilesLoading && !hasAnyProjectFiles && (
+              <p className="px-4 py-2 text-xs text-slate-400 flex-shrink-0" aria-live="polite">প্রজেক্ট ফাইল লোড হচ্ছে…</p>
+            )}
             {!isPreviewFullscreen && projectFilesRestoreError && (
               <div className="bg-amber-500/10 border-b border-amber-500/30 px-4 py-2.5 flex items-center justify-between gap-3 flex-shrink-0">
                 <div className="flex items-center gap-2.5 min-w-0">
@@ -3223,21 +3377,21 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                     <iframe
                       key={`mob-${String(previewKey)}`}
                       ref={previewIframeRef}
-                      onLoad={() => { sendAnnotationModeToPreview(annotationMode); }}
+                      onLoad={() => { setPreviewLoadTimedOut(false); sendAnnotationModeToPreview(annotationMode); }}
                       srcDoc={currentSessionHtml}
                       className="w-full h-full border-none bg-white pt-4"
                       title="Mobile Preview"
-                      sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads"
+                      sandbox="allow-scripts allow-forms allow-popups allow-modals allow-downloads"
                     />
                   ) : (
                     <iframe
                       key={`mob-url-${String(previewKey)}`}
                       ref={previewIframeRef}
-                      onLoad={() => { sendAnnotationModeToPreview(annotationMode); }}
+                      onLoad={() => { setPreviewLoadTimedOut(false); sendAnnotationModeToPreview(annotationMode); }}
                       src={diskPreviewSrc}
                       className="w-full h-full border-none bg-white pt-4"
                       title="Mobile Preview"
-                      sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads"
+                      sandbox="allow-scripts allow-forms allow-popups allow-modals allow-downloads"
                     />
                   )}
                 </div>
@@ -3246,21 +3400,21 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
                   <iframe
                     key={`desk-${String(previewKey)}`}
                     ref={previewIframeRef}
-                    onLoad={() => { sendAnnotationModeToPreview(annotationMode); }}
+                    onLoad={() => { setPreviewLoadTimedOut(false); sendAnnotationModeToPreview(annotationMode); }}
                     srcDoc={currentSessionHtml}
                     className="w-full h-full border-none bg-white"
                     title="Live Preview"
-                    sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads"
+                    sandbox="allow-scripts allow-forms allow-popups allow-modals allow-downloads"
                   />
                 ) : (
                   <iframe
                     key={`desk-url-${String(previewKey)}`}
                     ref={previewIframeRef}
-                    onLoad={() => { sendAnnotationModeToPreview(annotationMode); }}
+                    onLoad={() => { setPreviewLoadTimedOut(false); sendAnnotationModeToPreview(annotationMode); }}
                     src={diskPreviewSrc}
                     className="w-full h-full border-none bg-white"
                     title="Live Preview"
-                    sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads"
+                    sandbox="allow-scripts allow-forms allow-popups allow-modals allow-downloads"
                   />
                 )
               )}
@@ -3281,9 +3435,9 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
           <ArtifactsExplorer
             currentSessionId={currentSessionId}
             selectedArtifact={selectedArtifact}
-            onSelectArtifact={(fp) => {
+            onSelectArtifact={(fp, opts) => {
               // R2-P2-S25-L19: never silently discard unsaved edits.
-              if (fp !== selectedArtifact && isEditingArtifact
+              if (!opts?.skipDirtyConfirm && fp !== selectedArtifact && isEditingArtifact
                 && editedArtifactContent !== (artifactContent ?? '')
                 && !window.confirm('সংরক্ষণ না করা পরিবর্তন আছে — অন্য ফাইলে গেলে সেগুলো হারিয়ে যাবে। তবু যাবেন?')) return;
               manuallyPickedArtifactRef.current = true;
@@ -3315,9 +3469,10 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
             isReactProject={Boolean(activePf?.isReactProject)}
             projectFilesContent={activePf?.files}
             onProjectFileUpdated={(filePath, content) => {
-              if (!currentSessionId) return;
+              // A26-M2: foreign-session files never merge here.
+              if (!currentSessionId || !filePath.startsWith(`projects/${currentSessionId}/`)) return;
               const prefix = `projects/${currentSessionId}/`;
-              const rel = filePath.startsWith(prefix) ? filePath.slice(prefix.length) : filePath;
+              const rel = filePath.slice(prefix.length);
               const key = `/${rel.replace(/^\/+/, '')}`;
               // L6 (slice 26): same pure-updater fix as handleSaveArtifact
               // — compute outside, call the parent callback, then set.
@@ -3325,9 +3480,10 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
               if (!base) return;
               const nextFiles = { ...base.files, [key]: content };
               const nextPf: ProjectFilesPayload = { ...base, files: nextFiles };
-              onProjectFilesChange?.(nextPf);
-              setProjectFiles(nextPf);
+              applyProjectFiles(nextPf, true);
             }}
+            artifactBinary={artifactBinary}
+            artifactConflict={artifactConflict}
             onDownloadZip={handleDownloadZip}
             versions={versions}
             versionsLoading={versionsLoading}
