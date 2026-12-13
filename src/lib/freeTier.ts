@@ -1,8 +1,8 @@
-// Keyless FreeAI free tier — client-side status, banner copy and
+// Keyless free tier (generic free-provider lanes) — client status, banner copy and
 // cap-hit message handling (slice S4, UI only).
 //
 // The free tier itself is entirely server-side: the server decides
-// eligibility, holds the FreeAI token and enforces the daily caps.
+// eligibility, holds the lane keys and enforces the daily caps.
 // NOTHING secret ever reaches this file — the only server signal the
 // UI consumes is the optional public status below.
 //
@@ -156,9 +156,12 @@ export function freeTierBannerCopy(
     ? ` আজ আর ${String(status.remainingToday)}টি ফ্রি মেসেজ বাকি আছে।`
     : '';
   const resetSentence = 'সীমা শেষ হলে ঢাকার সময় রাত ১২টার পর আবার ফ্রি ব্যবহার করা যাবে।';
+  // Lane disclosure: some free lanes (e.g. Kilo Gateway) may
+  // train on prompts — visitors must know before sending code.
+  const trainNote = ' কিছু ফ্রি মডেল প্রম্পট শেখার কাজে ব্যবহার করতে পারে, তাই গোপন বা ব্যক্তিগত কোড এখানে দেবেন না।';
   const body = signedIn
-    ? `আপনার অ্যাকাউন্টে এখনো নিজের API key নেই, তাই FreeAI-এর ফ্রি মডেল দিয়ে চ্যাট ও ওয়েবসাইট বানানো যাচ্ছে। ${limitSentence} — ${resetSentence}${remainingSentence} সীমা ছাড়া ব্যবহার করতে Keys ট্যাবে নিজের ফ্রি API key যোগ করুন।`
-    : `নিজের API key ছাড়াই FreeAI-এর ফ্রি মডেল দিয়ে এখনই চ্যাট ও ওয়েবসাইট বানাতে পারবেন। ${limitSentence} — ${resetSentence}${remainingSentence} সীমা ছাড়া ব্যবহার করতে Google দিয়ে সাইন ইন করে Keys ট্যাবে নিজের ফ্রি API key যোগ করুন।`;
+    ? `আপনার অ্যাকাউন্টে এখনো নিজের API key নেই, তাই ফ্রি মডেল দিয়ে চ্যাট ও ওয়েবসাইট বানানো যাচ্ছে। ${limitSentence} — ${resetSentence}${remainingSentence}${trainNote} সীমা ছাড়া ব্যবহার করতে Keys ট্যাবে নিজের ফ্রি API key যোগ করুন।`
+    : `নিজের API key ছাড়াই ফ্রি মডেল দিয়ে এখনই চ্যাট ও ওয়েবসাইট বানাতে পারবেন। ${limitSentence} — ${resetSentence}${remainingSentence}${trainNote} সীমা ছাড়া ব্যবহার করতে Google দিয়ে সাইন ইন করে Keys ট্যাবে নিজের ফ্রি API key যোগ করুন।`;
   return { title: 'ফ্রি টিয়ার চালু আছে', body };
 }
 

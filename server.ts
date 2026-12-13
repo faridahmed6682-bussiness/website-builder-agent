@@ -74,6 +74,7 @@ import { agentUsageSummary, lastTurnUsage, byAgentPromptCompletion, flushPersist
 import { addRouterKey, removeRouterKey, routerKeyStatus, routerKeyCounts, isRouterKeyVisibleTo, hasAnyConfiguredRouterKey, type RouterProvider } from './server/router/keys.ts';
 import { classifyTask } from './server/agent/llmClient.ts';
 import { freeTierEnabled, shouldApplyFreeTierCaps, admitFreeTurn, releaseFreeSlot, ensureFreeTierCapsReady, noteFreeTierOwnerTurnStart, noteFreeTierOwnerTurnEnd, freeTierVisitorStatus, FREE_TIER_MESSAGES } from './server/agent/freeTierCaps.ts';
+import { freeProviderLaneStatus } from './server/agent/freeProviders.ts';
 import { recordKeySuccess, recordKeyFailure, normalizeKeyGroup, isKeyUsable, reserveDailyUse, refundDailyUse, setProjectId, setKeyGroup } from './server/agent/keyState.ts';
 export { normalizeKeyGroup } from './server/agent/keyState.ts';
 import {
@@ -1332,7 +1333,7 @@ export async function startServer() {
   // the free tier must not use — background jobs, voice
   // transcribe/speak, live-call — so caps cannot be bypassed
   // through a side door (R04 §5). Owner/admin/own-key callers and
-  // the token-unset deployment are never gated (old behaviour).
+  // the no-lane deployment are never gated (old behaviour).
   // Eligibility-unknown (identity/pool read failure) is NOT
   // gated: the normal path surfaces that failure honestly.
   async function freeTierOnlyCaller(req: { headers: { cookie?: string | string[]; authorization?: string | string[] } }): Promise<boolean> {
@@ -1376,7 +1377,7 @@ export async function startServer() {
   // Public, secret-free free-tier status for the UI banner (S4
   // contract): availability verdict + this visitor's remaining
   // free messages today. No token, no identity, no global counts.
-  // freeTierAvailable is false when the token is unset, the kill
+  // freeTierAvailable is false when no lane is configured, the kill
   // switch is off, the upstream breaker is open, or today's
   // global budget is spent — the banner never promises a closed
   // tier. Never mints a pairing (a status poll must not create
@@ -1403,6 +1404,17 @@ export async function startServer() {
       dailyLimit: status.dailyLimit,
       remainingToday: status.remainingToday,
       resetsAt: status.resetsAt,
+      // Secret-free lane labels (id/label/availability/train flag
+      // only — never keys, env names, or counts that imply a user
+      // key). Lets the UI disclose e.g. Kilo's train-on-prompts.
+      freeTierLanes: freeProviderLaneStatus()
+        .filter((lane) => lane.configured)
+        .map((lane) => ({
+          id: lane.id,
+          label: lane.label,
+          available: lane.available,
+          trainOnPrompts: lane.trainOnPrompts,
+        })),
     });
   }));
   app.post('/api/auth/unpair', toAsyncHandler(async (req, res) => {

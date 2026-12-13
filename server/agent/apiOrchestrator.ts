@@ -15,12 +15,24 @@ import { decideIntent, getCasualSystem, TASK_VERBS, hasUrlOrCodeSignal, isMidTas
 // FreeAI keyless free tier (S1): static chain + synthetic keys +
 // eligibility (freeAi.ts), admission caps (freeTierCaps.ts, S3).
 import {
-  isFreeAiConfigured, buildFreeAiKeyConfigs, isFreeAiKeyId, isFreeAiModel,
+  isFreeAiKeyId,
   evaluateFreeTierEligibility, isFreeTierToolAllowed,
-  markFreeTierExecCtx, isFreeTierExecCtx, freeAiChatOnce,
+  markFreeTierExecCtx, isFreeTierExecCtx,
   FREEAI_UNAVAILABLE_CODE, FREE_TIER_UNAVAILABLE_MESSAGE_BN,
   FREE_TIER_VERIFY_SKIPPED_NOTE_BN, FREE_TIER_TURN_NOTE,
 } from "./freeAi.ts";
+// Generic free-provider registry (freeProviders.ts): lanes beyond
+// FreeAI (Z.ai/Agnes/Requesty/Cloudflare/Kilo + chat fallbacks),
+// per-lane circuit breaker, synthetic entries, chat walker.
+import {
+  isFreeTierConfigured, isFreeTierKeyId, freeProviderIdForKeyId,
+  freeProviderForKeyId, freeProviderKeyPriority,
+  freeProviderEndpointForKeyId, freeProviderHeadersForKeyId,
+  freeProviderStripParamsForKeyId, isFreeLaneModel,
+  isFreeProviderCircuitOpen, noteFreeProviderFailure,
+  noteFreeProviderSuccess, buildFreeProviderKeyConfigs,
+  freeProviderChatOnce, FREE_TIER_UNAVAILABLE_CODE,
+} from "./freeProviders.ts";
 import {
   admitFreeTurn, recordFreeTurnUsage, freeTierEnabled,
   recordFreeBuildEscalation, noteFreeTierUpstreamFailure,
@@ -2200,6 +2212,24 @@ export function selectBestKey(
     return { key: null, reason: 'No active keys remaining to try.' };
   }
 
+  // Free-tier lanes: strict registry priority (clean-terms lanes
+  // first, Kilo last), skipping lanes whose circuit breaker is
+  // open (a 429/401 on one lane must fail over to the next lane,
+  // not retry the same lane's next model). Sticky/load ordering
+  // must not reorder lanes. Owner pools never reach this branch:
+  // free entries exist only in a keyless visitor's pool.
+  if (candidates.every(k => isFreeTierKeyId(k.id))) {
+    const usable = candidates.filter(k => {
+      const lane = freeProviderForKeyId(k.id);
+      return lane !== undefined && !isFreeProviderCircuitOpen(lane, process.env, now);
+    });
+    if (usable.length === 0) {
+      return { key: null, reason: 'All free lanes are temporarily unavailable.' };
+    }
+    usable.sort((a, b) => freeProviderKeyPriority(a.id) - freeProviderKeyPriority(b.id));
+    return { key: usable[0] };
+  }
+
   // Prefer keys not currently in cooldown; if all remaining keys are in a soft cooldown (not 401-disabled), still allow testing them!
   // R1 F-15: the old final fallback returned the UNFILTERED candidates
   // pool, so when every candidate carried an 'Invalid API key' error
@@ -2298,7 +2328,7 @@ export async function reserveKeyExtraSend(key: KeyConfig): Promise<boolean> {
   // must never enter persisted key-state (a persisted 401-disable
   // would kill the tier until manual re-enable, and the fingerprint
   // entry would outlive the turn). Ledger counts stay in-memory.
-  if (isFreeAiKeyId(key.id)) { acct.reserved += 1; return true; }
+  if (isFreeTierKeyId(key.id)) { acct.reserved += 1; return true; }
   const ok = await persistReserveDailyUse(key.provider, key.apiKey, key.googleSub ?? undefined).catch(() => false);
   if (ok) acct.reserved += 1;
   return ok;
@@ -2312,7 +2342,7 @@ export async function settleKeyExtraSend(key: KeyConfig, delivered: boolean): Pr
     acct.deliveredExtra += 1;
   } else {
     acct.reserved -= 1;
-    if (!isFreeAiKeyId(key.id)) {
+    if (!isFreeTierKeyId(key.id)) {
       await persistRefundDailyUse(key.provider, key.apiKey, key.googleSub ?? undefined).catch(() => undefined);
     }
   }
@@ -2336,7 +2366,7 @@ export async function reserveReviewerSend(
   if (!key) return { ok: true, settle: async () => {} };
   // FreeAI free tier: reviewer rides the same synthetic entry; caps
   // already admitted the turn, no persisted reserve (see above).
-  if (isFreeAiKeyId(key.id)) return { ok: true, settle: async () => {} };
+  if (isFreeTierKeyId(key.id)) return { ok: true, settle: async () => {} };
   if (keyAttemptAccounting.has(key)) {
     const ok = await reserveKeyExtraSend(key);
     return { ok, settle: async (delivered) => { if (ok) await settleKeyExtraSend(key, delivered); } };
@@ -2387,7 +2417,7 @@ export async function settleKeyAttemptAccounting(key: KeyConfig, succeeded: bool
   let delivered = acct.deliveredRounds + acct.deliveredExtra;
   if (succeeded && delivered === 0) delivered = 1;
   const excess = acct.reserved - delivered;
-  const freeKey = isFreeAiKeyId(key.id);
+  const freeKey = isFreeTierKeyId(key.id);
   for (let i = 0; i < excess; i++) {
     if (!freeKey) await persistRefundDailyUse(key.provider, key.apiKey, key.googleSub ?? undefined).catch(() => undefined);
   }
@@ -2444,7 +2474,7 @@ export async function paceAndTrackKeyRound(
   const acct = keyAttemptAccounting.get(trackedKey);
   if (acct) {
     acct.pacedRounds += 1;
-    if (acct.pacedRounds > 1 && !isFreeAiKeyId(trackedKey.id)) {
+    if (acct.pacedRounds > 1 && !isFreeTierKeyId(trackedKey.id)) {
       const ok = await persistReserveDailyUse(trackedKey.provider, trackedKey.apiKey, trackedKey.googleSub ?? undefined).catch(() => false);
       if (!ok) {
         const err = new Error(`Daily budget reached for ${trackedKey.provider} — resets midnight Pacific.`) as Error & { status?: number };
@@ -2485,7 +2515,7 @@ export async function recordKeySuccess(keyId: string, provider?: ApiProviderId, 
   // legacy value that never matches a pool id).
   // FreeAI free tier: never overwrite the owner's sticky key, never
   // persist the synthetic token's state (in-memory stats only).
-  const freeKey = isFreeAiKeyId(keyId);
+  const freeKey = isFreeTierKeyId(keyId);
   if (!opts.skipSticky && !freeKey) persistStickyKeyId(keyId);
   const stats = getOrCreateStats(keyId, ownerUid);
   const effectiveOwner = ownerUid !== undefined ? ownerUid : stats.ownerUid;
@@ -2534,12 +2564,13 @@ export async function recordKeyCooldown(keyId: string, durationSec: number = 60,
   stats.lastError = (isInvalidKey
     ? INVALID_KEY_MESSAGE
     : (errorMsg ? scrubKeyMaterial(errorMsg) : 'Rate limit or failure')).slice(0, KEY_STATS_LAST_ERROR_MAX_CHARS);
-  if (isFreeAiKeyId(keyId)) {
-    // FreeAI free tier: in-memory cooldown/disable only — a 401 parks
-    // this chain entry for the process lifetime (circuit-breaker
-    // shape, R04 §7) without a persisted disable that would need a
-    // manual re-enable after the owner rotates the token.
-    if (isInvalidKey) {
+  if (isFreeTierKeyId(keyId)) {
+    // Free tier: in-memory cooldown only — never a persisted
+    // disable. Legacy FreeAI entries park for the process lifetime
+    // on 401 (R04 §7); registry lanes are owned by the per-lane
+    // circuit breaker (freeProviders.ts), which recovers when the
+    // lane's env value rotates, so their stats must not disable.
+    if (isInvalidKey && isFreeAiKeyId(keyId)) {
       stats.disabled = true;
       stats.disabledReason = INVALID_KEY_MESSAGE;
     }
@@ -2587,7 +2618,7 @@ export async function recordKeyRateLimit(keyId: string, kind: RateLimitKind, ret
     stats.cooldownUntil = now + waitSec * 1000;
     stats.lastError = limitLabel(kind, waitSec);
   }
-  if (provider && apiKey) {
+  if (provider && apiKey && !isFreeTierKeyId(keyId)) {
     await persistKeyFailure(provider, apiKey, { status: 429, retryAfter: retryAfterSec ?? null, message: errorMsg ?? null, kind }, effectiveOwner ?? undefined).catch((e: unknown) => { console.error('[key-state] Failed to persist key rate limit:', e); });
   }
 }
@@ -6349,7 +6380,7 @@ export async function streamOpenAICompatible(
   // to the free allowlist (execution re-checks in
   // executeToolWithLiveEvents), no verify/worker wake, no escalation
   // to OpenRouter, no modelChain catalog writes for FreeAI ids.
-  const freeTierLoop = isFreeAiKeyId(trackedKey?.id) || isFreeTierExecCtx(execCtx);
+  const freeTierLoop = isFreeTierKeyId(trackedKey?.id) || isFreeTierExecCtx(execCtx);
   // MCP tools for this turn (lazy start inside getMcpTools; [] when
   // signed out / none enabled / all down — never throws).
   const mcpToolsForTurn = allowTools && !freeTierLoop ? await getMcpTools(execCtx) : [];
@@ -6853,6 +6884,14 @@ export async function streamOpenAICompatible(
         payload.tools = openAiTools;
         payload.tool_choice = 'auto';
       }
+      // Per-lane param hygiene: some free upstreams reject
+      // reasoning_effort / stream_options outright (registry
+      // stripParams) — remove them rather than burn an attempt.
+      if (freeTierLoop) {
+        for (const param of freeProviderStripParamsForKeyId(trackedKey?.id)) {
+          delete payload[param];
+        }
+      }
       return JSON.stringify(payload);
     };
 
@@ -6964,7 +7003,7 @@ The server will execute it immediately and send back the result so you can conti
               signal: turnAbort.signal,
               body: buildPayload(targetModel, false)
             });
-          } else if (slugMatch && slugMatch[1] && slugMatch[1] !== targetModel && (!freeTierLoop || isFreeAiModel(slugMatch[1]))) {
+          } else if (slugMatch && slugMatch[1] && slugMatch[1] !== targetModel && (!freeTierLoop || isFreeLaneModel(trackedKey?.id, slugMatch[1]))) {
             targetModel = slugMatch[1];
             sendEvent({
               type: "action",
@@ -10476,7 +10515,7 @@ export async function handleOrchestratedChat(
       try { releaseFreeSlot(freeTierSlotId); } catch { /* idempotent */ }
     }
   };
-  if (isFreeAiConfigured() && freeTierEnabled()) {
+  if (isFreeTierConfigured() && freeTierEnabled()) {
     const clientKeys = reqUserKeys || reqKeys || [];
     const hasClientKeys = clientKeys.some((k) => Boolean(k && k.isActive && k.apiKey));
     const hasStudioEnvKey = Boolean(process.env.GEMINI_API_KEY) && !preferOnlyCustomKeys;
@@ -11507,8 +11546,9 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
       // identical, so plain casual turns are unchanged.
       // Free tier casual: caps admission first (refusal = graceful
       // Bengali cap message, no model call, no fallback to any key),
-      // then a direct FreeAI cheap-chain call. Non-free casual turns
-      // take the exact old chatOnce path below.
+      // then the generic lane walker (native cheap lanes, then
+      // keyless chat fallbacks). Non-free casual turns take the
+      // exact old chatOnce path below.
       if (freeTierCandidate && !(await admitFreeTierOnce(false))) {
         const refusal = freeTierRefusalMessage || FREE_TIER_UNAVAILABLE_MESSAGE_BN;
         // Cap refusal shape {code, messageBn} — same contract as
@@ -11524,10 +11564,9 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
         return;
       }
       const { text, model, usage } = freeTierCandidate
-        ? await freeAiChatOnce({
+        ? await freeProviderChatOnce({
             system: await getCasualSystem(sessionId, ownerKeyForPairing(req.pairingId ?? null)),
             user: lastMessage,
-            task: 'cheap',
             maxTokens: 800,
             timeoutMs: 60000,
           })
@@ -11583,7 +11622,7 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
       // through to the agent loop (it would fail the same way, and the user
       // would see a misleading rotation error instead of the real cause).
       const msg = errMsgText(err);
-      if (errCodeVal(err) === FREEAI_UNAVAILABLE_CODE) {
+      if (errCodeVal(err) === FREEAI_UNAVAILABLE_CODE || errCodeVal(err) === FREE_TIER_UNAVAILABLE_CODE) {
         // Upstream breaker (R04 §7): 429 opens it, 401/403
         // self-disables the tier until the token rotates. Status
         // only — never the error body. No owner-key fallback, ever.
@@ -11888,12 +11927,23 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
 
   if (freeTierCandidate && activePool.every((k) => k.id === 'env-freellmapi')) {
     if (await admitFreeTierOnce(isBuildTurn)) {
-      const freeKeys = buildFreeAiKeyConfigs('coding');
+      // Generic lanes: native-tool coding models only, priority
+      // order (Kilo last — may train on prompts, labelled in its
+      // key name and in the note below when it is in the pool).
+      const freeKeys = await buildFreeProviderKeyConfigs();
       if (freeKeys.length > 0) {
         activePool.splice(0, activePool.length, ...freeKeys);
         freeTierTurn = true;
         lastMessage += FREE_TIER_TURN_NOTE;
-        sendEvent({ type: 'action', action: '🆓 ফ্রি সার্ভিসে চলছে (FreeAI free tier) — নিজের key যোগ করলে সীমা ছাড়া সব টুল পাবেন।' });
+        const laneLabels = [...new Set(freeKeys.map((k) => k.name.replace(/ free tier.*$/, '')))].join(' → ');
+        const kiloNote = freeKeys.some((k) => k.id.startsWith('env-free-kilo-'))
+          ? ' শেষ বিকল্প Kilo Gateway প্রম্পট শেখার কাজে ব্যবহার করতে পারে — গোপন/ব্যক্তিগত কোড দেবেন না।'
+          : '';
+        sendEvent({ type: 'action', action: `🆓 ফ্রি সার্ভিসে চলছে (${laneLabels}) — নিজের key যোগ করলে সীমা ছাড়া সব টুল পাবেন।${kiloNote}` });
+      } else if (!freeTierRefusalMessage) {
+        // Admitted but every coding lane is parked/unconfigured:
+        // graceful Bengali exhaustion, never an owner-key fallback.
+        freeTierRefusalMessage = FREE_TIER_UNAVAILABLE_MESSAGE_BN;
       }
     }
     // Admission refused: fall through to the empty-pool abort below,
@@ -12220,7 +12270,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
       // SEC-M1: reserve one daily use BEFORE any send on this key. When
       // the budget is already exhausted the key is skipped (like the
       // router path's `continue`) instead of sending past the cap.
-      const reserved = isFreeAiKeyId(key.id) ? true : await reserveKeyDailyUse(key).catch(() => false);
+      const reserved = isFreeTierKeyId(key.id) ? true : await reserveKeyDailyUse(key).catch(() => false);
       if (!reserved) {
         sawDailyFreeLimit = true;
         sendEvent({ type: 'action', action: `⏳ ${key.name}: daily budget reached — trying the next key...` });
@@ -12561,6 +12611,10 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           const deliveredUses = await settleKeyAttemptAccounting(key, true);
           attemptReserved = null;
           await recordKeySuccess(key.id, key.provider, key.apiKey, { alreadyReserved: true, count: deliveredUses }, key.googleSub ?? null);
+          if (isFreeTierKeyId(key.id)) {
+            const laneId = freeProviderIdForKeyId(key.id);
+            if (laneId) noteFreeProviderSuccess(laneId);
+          }
           // M15: first successful model round on this key — the
           // "Selected key" step may now honestly say "Connected".
           keyConnected = true;
@@ -12645,16 +12699,20 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           // Free tier: the synthetic entry's model IS the model —
           // visitor selectedModel / saved prefs / escalation / chain
           // routing must never substitute a non-FreeAI id.
-          const targetModel = isFreeAiKeyId(key.id)
+          const targetModel = isFreeTierKeyId(key.id)
             ? key.model
             : escalatedModel && (key.provider === 'openrouter' || key.provider === 'freellmapi')
               ? escalatedModel
               : (explicitNonGemini ?? savedForProvider ?? routeTurnModel(initialLastMessage, configuredModel, turnTask));
-          const turnEffort = isFreeAiKeyId(key.id) ? 'low' as const : turnReasoningEffort(initialLastMessage, turnTask);
-          const endpoint = getOpenAICompatibleEndpoint(key.provider, key.baseUrl);
+          const turnEffort = isFreeTierKeyId(key.id) ? 'low' as const : turnReasoningEffort(initialLastMessage, turnTask);
+          // Free lanes carry their exact chat-completions URL in
+          // the registry (Z.ai /v4 base, Cloudflare account path);
+          // owner/custom keys keep the generic normalisation.
+          const endpoint = freeProviderEndpointForKeyId(key.id)
+            ?? getOpenAICompatibleEndpoint(key.provider, key.baseUrl);
           const extraHeaders: Record<string, string> = key.provider === 'openrouter'
             ? { 'HTTP-Referer': 'https://nexus-ai.local', 'X-Title': 'Nexus AI' }
-            : {};
+            : freeProviderHeadersForKeyId(key.id);
 
           // R2-P2-S03-L4: the dead planner invoker that used to be
           // constructed here (planning chain walked against this one
@@ -12687,6 +12745,10 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
           const deliveredUses = await settleKeyAttemptAccounting(key, true);
           attemptReserved = null;
           await recordKeySuccess(key.id, key.provider, key.apiKey, { alreadyReserved: true, count: deliveredUses }, key.googleSub ?? null);
+          if (isFreeTierKeyId(key.id)) {
+            const laneId = freeProviderIdForKeyId(key.id);
+            if (laneId) noteFreeProviderSuccess(laneId);
+          }
           // M15: first successful model round on this key — the
           // "Selected key" step may now honestly say "Connected".
           keyConnected = true;
@@ -12797,18 +12859,37 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
         if (limitKind === 'rpd') sawDailyFreeLimit = true;
         const retryAfterMatch = /retry[- ]after\s*[:=]?\s*(\d+)|retry in\s+(\d+)\s*s/i.exec(errMsg);
         const retryAfterSec = retryAfterMatch ? Number(retryAfterMatch[1] || retryAfterMatch[2]) : parseRetryAfter(null);
-        if (isFreeAiKeyId(key.id)) {
-          // Upstream breaker (R04 §7) on the shared server token:
-          // strict status only (a "401" substring in a message must
-          // never self-disable the tier); 429 inferred only from
-          // the existing quota classification. The attempt loop
-          // rotates to the next FreeAI model — never to owner keys
-          // (the pool holds only synthetic FreeAI entries).
+        if (isFreeTierKeyId(key.id)) {
+          // Per-lane circuit breaker: strict status only (a "401"
+          // substring in a message must never disable a lane); 429
+          // inferred only from the existing quota classification.
+          // The attempt loop rotates to the next LANE (selectBestKey
+          // skips breaker-open lanes) — never to owner keys (the
+          // pool holds only synthetic free entries). FreeAI also
+          // notes the legacy caps breaker, which now closes
+          // admission only when no lane remains available.
           try {
-            noteFreeTierUpstreamFailure({
-              status: errStatus ?? (is429 ? 429 : undefined),
-              retryAfterSeconds: retryAfterSec ?? undefined,
-            });
+            const laneId = freeProviderIdForKeyId(key.id);
+            if (laneId) {
+              noteFreeProviderFailure(laneId, {
+                status: errStatus ?? (is429 ? 429 : undefined),
+                retryAfterSeconds: retryAfterSec ?? undefined,
+              });
+              addSystemLog({
+                level: 'warn',
+                category: 'rotation',
+                keyName: key.name,
+                provider: key.provider,
+                model: activeModel,
+                message: `Free lane ${laneId} failed (${String(errStatus ?? 'network')}) — circuit breaker noted, failing over to the next free lane.`,
+              });
+            }
+            if (isFreeAiKeyId(key.id)) {
+              noteFreeTierUpstreamFailure({
+                status: errStatus ?? (is429 ? 429 : undefined),
+                retryAfterSeconds: retryAfterSec ?? undefined,
+              });
+            }
           } catch { /* breaker bookkeeping only */ }
         }
         if (limitKind === 'rpm' || limitKind === 'tpm') {
@@ -12847,7 +12928,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
             details: errMsg
           });
           key.isActive = false;
-          if (!isFreeAiKeyId(key.id)) loadSecrets(turnGoogleSub ?? undefined).then((allSecrets) => {
+          if (!isFreeTierKeyId(key.id)) loadSecrets(turnGoogleSub ?? undefined).then((allSecrets) => {
             const existing = allSecrets.find(k => k.id === key.id);
             if (existing) {
               existing.isActive = false;

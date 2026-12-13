@@ -216,6 +216,23 @@ services:
         sync: false
       - key: FREE_TIER_IDENTITY_SALT
         sync: false
+      # Generic free-provider lanes (freeProviders.ts): server-held
+      # lane keys, API service ONLY — never on the worker, never in
+      # the GEMINI/GROQ/OPENROUTER env lists (those are visible to
+      # every caller). Each lane is off until its key is set here;
+      # keyless lanes (Kilo/Pollinations/AI Horde/UncloseAI) need
+      # no env and are parked per-lane via
+      # FREE_PROVIDER_<ID>_ENABLED=false if ever needed.
+      - key: ZAI_API_KEY
+        sync: false
+      - key: AGNES_API_KEY
+        sync: false
+      - key: REQUESTY_API_KEY
+        sync: false
+      - key: CLOUDFLARE_ACCOUNT_ID
+        sync: false
+      - key: CLOUDFLARE_WORKERS_AI_TOKEN
+        sync: false
   # Two-service split (RAM Wave2): second free web service from the
   # SAME repo/build, running the slim worker bundle (P07)
   # (verify + MCP children move here, out of the API service's

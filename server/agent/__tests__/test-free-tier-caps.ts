@@ -52,7 +52,7 @@ let fileSeq = 0;
 
 function setup(overrides: Record<string, string> = {}): string {
   for (const key of Object.keys(process.env)) {
-    if (key.startsWith('FREE_TIER_') || key === 'FREEAI_API_TOKEN') Reflect.deleteProperty(process.env, key);
+    if (key.startsWith('FREE_TIER_') || key.startsWith('FREE_PROVIDER_') || key === 'FREEAI_API_TOKEN') Reflect.deleteProperty(process.env, key);
   }
   fileSeq += 1;
   const file = path.join(tmpDir, `usage-${String(fileSeq)}.json`);
@@ -77,7 +77,7 @@ function admitOk(input: Parameters<typeof admitFreeTurn>[0], nowMs = T0): string
 }
 
 function main(): void {
-  check('enabled matrix: token required, kill switch honoured', () => {
+  check('enabled matrix: any lane enables, kill switch honoured', () => {
     setup();
     assert.equal(freeTierEnabled(), true);
     process.env.FREE_TIER_ENABLED = 'false';
@@ -86,6 +86,13 @@ function main(): void {
     assert.equal(freeTierEnabled(), false);
     delete process.env.FREE_TIER_ENABLED;
     delete process.env.FREEAI_API_TOKEN;
+    // Keyless lanes (Kilo/UncloseAI/Pollinations/AI Horde) keep
+    // the tier enabled with no env key at all...
+    assert.equal(freeTierEnabled(), true);
+    // ...until every lane is parked.
+    for (const id of ['KILO', 'UNCLOSEAI', 'POLLINATIONS', 'AIHORDE']) {
+      process.env[`FREE_PROVIDER_${id}_ENABLED`] = 'false';
+    }
     assert.equal(freeTierEnabled(), false);
     const refused = admitFreeTurn({ pairingId: PAIR_A, ip: '1.2.3.4' }, { nowMs: T0 });
     assert.equal(refused.ok, false);
@@ -301,7 +308,11 @@ function main(): void {
   });
 
   check('upstream 429 breaker + 401 self-disable until token rotates', () => {
-    setup({ FREE_TIER_PAIRING_BURST_10MIN: '99', FREE_TIER_IP_BURST_10MIN: '99' });
+    // Isolate the FreeAI lane: with other lanes up, a FreeAI
+    // breaker no longer closes admission (per-lane failover).
+    setup({ FREE_TIER_PAIRING_BURST_10MIN: '99', FREE_TIER_IP_BURST_10MIN: '99',
+      FREE_PROVIDER_KILO_ENABLED: 'false', FREE_PROVIDER_UNCLOSEAI_ENABLED: 'false',
+      FREE_PROVIDER_POLLINATIONS_ENABLED: 'false', FREE_PROVIDER_AIHORDE_ENABLED: 'false' });
     noteFreeTierUpstreamFailure({ status: 429, retryAfterSeconds: 60 }, { nowMs: T0 });
     assert.equal(admitFreeTurn({ pairingId: PAIR_A, ip: '1.1.1.1' }, { nowMs: T0 }).code, 'FREE_TIER_UPSTREAM_DOWN');
     // Breaker floor is 5 min even when Retry-After says 60 s.
