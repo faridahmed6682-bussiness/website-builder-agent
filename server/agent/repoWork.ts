@@ -29,6 +29,8 @@ import crypto from 'node:crypto';
 import { getCheckpointsDir, sanitizeCheckpointSessionId, RESUME_STALENESS_MS } from './turnState.ts';
 import { scrubKeyMaterial } from './keyScrub.ts';
 import { ensureSessionAccess } from './sessionOwnership.ts';
+import { isSafePublishPath as isSafeRepoWorkPushPath } from './secretDenyList.ts';
+import { containsKeyMaterial } from './githubPush.ts';
 
 // ---------------------------------------------------------------------------
 // State
@@ -640,6 +642,14 @@ export async function collectRepoWorkPublishFiles(
     if (!abs.startsWith(resolvedImportDir + path.sep)) {
       throw new Error(`Repo-work publish refused: changed file escapes the project: ${rel}`);
     }
+    // Pass1 A10-H2: secret paths are refused BEFORE the file is read
+    // into the publish set (.env / id_rsa / .aws/credentials were
+    // collected and PR'd).
+    if (!isSafeRepoWorkPushPath(rel)) {
+      throw new Error(
+        `Repo-work publish refused: "${rel}" is a secret/protected path (secret file or directory, .git, or .github/workflows) and is never published. Remove it from the change set — nothing was pushed.`,
+      );
+    }
     // L1 (pass3 S09): a symlink entry (or a path through a symlinked
     // directory) must never be collected as a regular file — push_files
     // would silently replace the link with a content copy in the PR.
@@ -713,6 +723,12 @@ export async function collectRepoWorkPublishFiles(
       throw new Error(
         `Repo-work publish refused: the changed files total over ${MAX_TOTAL_JSON_CHARS} chars of JSON `
         + '(the publish total budget) — split the change into smaller tasks. Nothing was pushed.',
+      );
+    }
+    // Pass1 A10-M2: key material in content is refused at collect.
+    if (containsKeyMaterial(content)) {
+      throw new Error(
+        `Repo-work publish refused: "${rel}" contains key material (a private key or provider token shape) — remove it and use an env var/secret store. Nothing was pushed.`,
       );
     }
     files.push({ path: rel, content });

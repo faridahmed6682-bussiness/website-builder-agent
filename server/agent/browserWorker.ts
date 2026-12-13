@@ -2365,7 +2365,7 @@ export async function getLiveHistory(sessionId: string): Promise<LiveHistory> {
   };
 }
 
-export interface WorkerSearchResult { title: string; url: string; snippet: string; }
+export interface WorkerSearchResult { title: string; url: string; snippet: string; publishedDate?: string; }
 
 // ---------------------------------------------------------------------------
 // Phase 3 — input parity helpers (find / copy text / upload / downloads).
@@ -2921,10 +2921,20 @@ export async function adoptLiveSession(
  * R2 M-3: through the primary→secondary failover (idempotent read) —
  * a primary outage used to silently drop the worker search leg. */
 export async function searchWorkerSites(query: string, signal?: AbortSignal): Promise<WorkerSearchResult[]> {
+  return (await searchWorkerSitesDetailed(query, signal)).results;
+}
+
+/** Pass1 A17-M6: same leg, but the worker's real provider name
+ * (body.provider — tavily/firecrawl/…) and per-result publish dates
+ * are propagated instead of collapsing everything to "worker". */
+export async function searchWorkerSitesDetailed(
+  query: string,
+  signal?: AbortSignal,
+): Promise<{ results: WorkerSearchResult[]; provider?: string }> {
   const cfg = getWorkerConfig();
-  if (!cfg) return [];
+  if (!cfg) return { results: [] };
   const q = (query || '').trim();
-  if (!q) return [];
+  if (!q) return { results: [] };
   try {
     const { body } = await workerFetchWithFallback(cfg, '/api/search', {
       method: 'POST',
@@ -2932,11 +2942,24 @@ export async function searchWorkerSites(query: string, signal?: AbortSignal): Pr
       ...(signal ? { signal } : {}),
     }, 30000);
     const results: unknown[] = isRecord(body) && Array.isArray(body.results) ? body.results : [];
-    return results
-      .filter((r: unknown) => isRecord(r) && typeof r.url === 'string' && r.url !== '')
-      .map((r: unknown) => ({ title: strField(r, 'title') ?? '', url: strField(r, 'url') ?? '', snippet: strField(r, 'snippet') ?? '' }));
+    const provider = isRecord(body) && typeof body.provider === 'string' && body.provider
+      ? body.provider.slice(0, 40)
+      : undefined;
+    return {
+      provider,
+      results: results
+        .filter((r: unknown) => isRecord(r) && typeof r.url === 'string' && r.url !== '')
+        .map((r: unknown) => ({
+          title: strField(r, 'title') ?? '',
+          url: strField(r, 'url') ?? '',
+          snippet: strField(r, 'snippet') ?? '',
+          ...((strField(r, 'publishedDate') ?? strField(r, 'date'))
+            ? { publishedDate: (strField(r, 'publishedDate') ?? strField(r, 'date')) as string }
+            : {}),
+        })),
+    };
   } catch {
-    return [];
+    return { results: [] };
   }
 }
 

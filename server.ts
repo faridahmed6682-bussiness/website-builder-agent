@@ -29,11 +29,12 @@ import {
   routeClawHipEvent,
   runLazyCodex,
   serverTools,
-  normalizePackageSpecs
+  normalizePackageSpecs,
+  validateInstallProject
 } from './server/agent/geminiService.ts';
 import { CODING_SKILLS_REGISTRY, getSkillByName } from './server/agent/skillsRegistry.ts';
 import { getFirebaseStatus, storeFirebaseConfig, deleteFirebaseConfig, parseFirebaseWebConfig, parseGoogleServicesJson, addFirebaseToProject, deployFirebaseHosting } from './server/agent/firebaseConnect.ts';
-import { getGitHubConnection, getGitHubToken, getGitHubTokenWithError, isOAuthConfigured, getOAuthCallbackUrl, newOAuthState, consumeOAuthStateOwner, buildAuthorizeUrl, exchangeCodeForToken, storeGitHubToken, deleteStoredGitHubToken, disconnectGitHubToken, tokenRepoScope } from './server/agent/githubAuth.ts';
+import { getGitHubConnection, getGitHubToken, getGitHubTokenWithError, isOAuthConfigured, getOAuthCallbackUrl, newOAuthState, consumeOAuthStateOwner, peekOAuthStateOwner, burnOAuthState, buildAuthorizeUrl, exchangeCodeForToken, storeGitHubToken, deleteStoredGitHubToken, disconnectGitHubToken, tokenRepoScope } from './server/agent/githubAuth.ts';
 import { isGoogleSignInConfigured, verifyFirebaseIdToken, storeFirebaseIdentity, getGoogleConnection, disconnectFirebaseIdentity, getGoogleIdentity, isGoogleIdentityReadError, GOOGLE_IDENTITY_READ_FAILED, adoptLegacyIdentityForPairing, isDeployedEnvironment, roleForEmail, readLegacyIdentity } from './server/agent/googleSignIn.ts';
 import { canRestoreServerKeys, isKeyPoolReadFailed, isPoolStoreAvailable, probeKeyPoolStore } from './server/agent/userKeyPools.ts';
 import { listCloudSessions, getCloudSession, saveCloudSession, deleteCloudSession } from './server/agent/cloudSessions.ts';
@@ -68,7 +69,8 @@ import { getMcpManager, getMcpStatusSnapshot } from './server/mcp/index.ts';
 import { createVersion, listVersions, restoreVersion } from './server/agent/versions.ts';
 import { readLessons } from './server/agent/lessons.ts';
 import { ensureSessionAccess, ensureSessionOwnersReady, flushSessionOwnersToCloud, ownerKeyForPairing, ownerMatches, getSessionOwner, getSessionOwnerUid, bindSessionUid, canAdoptSessionForUid, adoptSessionForUid, isOwnerKey, newSessionId, filterGitStatusForOwner, filterGitDiffForOwner, pairingFileStem, waitForSessionOwnersHydrated, listSessionOwnerKeys } from './server/agent/sessionOwnership.ts';
-import { isSecretBasename, isArchiveExcludedBasename } from './server/agent/secretDenyList.ts';
+import { isSecretBasename, isArchiveExcludedBasename, hasSecretDirSegment, isSecretPath } from './server/agent/secretDenyList.ts';
+import { gitHardenedEnv, installChildEnv } from './server/agent/childEnv.ts';
 import { canonicalizePath, canonicalInside } from './server/agent/pathSafety.ts';
 import { createJob, listJobs, getJob, cancelJob, cancelJobsForPairing, startJobWorker, stopJobWorker, JOB_QUEUE_FULL_MESSAGE, JOB_PAIRING_QUOTA_MESSAGE, MAX_JOB_PROMPT_CHARS, JobDeferredError, referencedJobPairingIds, type Job } from './server/agent/jobs.ts';
 import { mountRouter, routerStatus, routerUsageSummary } from './server/router/index.ts';
@@ -240,6 +242,9 @@ export function isForbiddenToolFile(relativePath: string): boolean {
   // carry a plaintext GitHub token (sync route) and is readable via
   // file-read otherwise; no tool needs .git/ internals.
   if (rel === '.git' || rel.startsWith('.git/')) return true;
+  // Pass1 A05-H1: secret-store directories anywhere in the path
+  // (.aws/credentials, .docker/config.json, .kube/config).
+  if (hasSecretDirSegment(rel) || isSecretPath(rel)) return true;
   // A20-M3/L102/H38: basename-wide shared deny-list — prefix rules
   // cover .env.* variants, .secrets.json.corrupt-*/.tmp-* and
   // router-keys.json copies anywhere (not just data/).
@@ -5192,7 +5197,7 @@ export async function startServer() {
       // instead of an unbounded fetch + response.text().
       let response: globalThis.Response;
       try {
-        response = await fetchAllowlisted(url, { signal: AbortSignal.timeout(15000) });
+        response = await fetchAllowlisted(url, { signal: AbortSignal.timeout(15000), allowedPorts: [80, 443] });
       } catch (err: unknown) {
         if (isSsrfRefusal(err)) return res.status(400).json({ error: errMsg(err) });
         throw err;
@@ -5262,13 +5267,20 @@ export async function startServer() {
       if (!searchRouteAllowed(req)) {
         return res.status(429).json({ error: 'Too many searches — please wait a minute and try again.' });
       }
-      const outcome = await searchWeb(query);
+      if (!query) return res.status(400).json({ error: 'query is required' });
+      // Pass1 A17-H2: only the owner may wake the worker / burn its
+      // search keys through this public route; everyone else gets
+      // the keyless legs.
+      const outcome = await searchWeb(query, { noWorker: !isOwnerRequest(req) });
       const results = outcome.results.map((r) => ({ text: r.snippet || r.title, url: r.url }));
       res.json({
         results,
         abstract: outcome.results[0] ? outcome.results[0].snippet : '',
+        // Pass1 A17-M6: name the real provider; the old google.com
+        // searchUrl implied Google grounding that never happened.
         source: outcome.provider === 'none' ? 'No results' : outcome.provider,
-        searchUrl: `https://www.google.com/search?q=${encodeURIComponent(query)}`
+        provider: outcome.provider,
+        cached: outcome.cached === true,
       });
     } catch (error: unknown) {
       // A20 L53: an overlong query is a client error, not a 500.
@@ -5277,8 +5289,7 @@ export async function startServer() {
       }
       console.error('Search error:', scrubKeyMaterial(errMsg(error)));
       res.status(500).json({
-        error: "Search failed. You can use the direct link below.",
-        searchUrl: `https://www.google.com/search?q=${encodeURIComponent(query)}`
+        error: "Search failed — please try again in a moment.",
       });
     }
   }));
@@ -5293,8 +5304,8 @@ export async function startServer() {
       return res.status(429).json({ error: 'Too many searches — please wait a minute and try again.' });
     }
     try {
-      const outcome = await searchWeb(query.trim());
-      res.json({ query: query.trim(), provider: outcome.provider, results: outcome.results });
+      const outcome = await searchWeb(query.trim(), { noWorker: !isOwnerRequest(req) });
+      res.json({ query: query.trim(), provider: outcome.provider, cached: outcome.cached === true, results: outcome.results });
     } catch (error: unknown) {
       // A20 L53: an overlong query is a client error, not a 500.
       if (errMsg(error).includes('too long')) {
@@ -5485,6 +5496,9 @@ export async function startServer() {
   // replacement — it pushes only the built project via the Git Data API.
   // This endpoint is DISABLED by default; set ALLOW_GITHUB_SYNC=true to
   // re-enable it explicitly (and only if you understand what it does).
+  // Pass1 A10-M5: one sync at a time — concurrent syncs raced git
+  // init/add/commit/push in the same working tree.
+  let githubSyncInFlight = false;
   app.post('/api/github/sync', toAsyncHandler(async (req, res) => {
     if (process.env.ALLOW_GITHUB_SYNC !== 'true') {
       return res.status(403).json({ error: 'GitHub full sync is disabled by default (it force-pushes this service’s own code). Use the Deploy button / POST /api/deploy to push a built project instead. Set ALLOW_GITHUB_SYNC=true to re-enable it.' });
@@ -5494,6 +5508,10 @@ export async function startServer() {
     if (!isOwnerRequest(req)) {
       return res.status(403).json({ error: 'GitHub full sync belongs to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
     }
+    if (githubSyncInFlight) {
+      return res.status(409).json({ error: 'A GitHub sync is already running — wait for it to finish.' });
+    }
+    githubSyncInFlight = true;
     try {
       const body = bodyRecord(req);
       const clientToken = strVal(body.token);
@@ -5550,32 +5568,32 @@ export async function startServer() {
       // interpolated user.name / user.email / commitMessage / the token
       // remote URL into shell strings (only quotes escaped), so $(...) /
       // backticks in any of them executed as shell.
-      await execFilePromise('git', ['config', '--global', '--add', 'safe.directory', '*'], { cwd: process.cwd(), timeout: 60_000 }).catch(() => {});
+      await execFilePromise('git', ['config', '--global', '--add', 'safe.directory', '*'], { cwd: process.cwd(), timeout: 60_000, env: gitHardenedEnv() }).catch(() => {});
       try {
-        await execFilePromise('git', ['init', '-b', 'main'], { cwd: process.cwd(), timeout: 60_000 });
+        await execFilePromise('git', ['init', '-b', 'main'], { cwd: process.cwd(), timeout: 60_000, env: gitHardenedEnv() });
       } catch {
-        await execFilePromise('git', ['checkout', '-B', 'main'], { cwd: process.cwd(), timeout: 60_000 });
+        await execFilePromise('git', ['checkout', '-B', 'main'], { cwd: process.cwd(), timeout: 60_000, env: gitHardenedEnv() });
       }
-      await execFilePromise('git', ['config', 'user.name', user.name || user.login], { cwd: process.cwd(), timeout: 60_000 });
-      await execFilePromise('git', ['config', 'user.email', user.email || `${user.login}@users.noreply.github.com`], { cwd: process.cwd(), timeout: 60_000 });
+      await execFilePromise('git', ['config', 'user.name', user.name || user.login], { cwd: process.cwd(), timeout: 60_000, env: gitHardenedEnv() });
+      await execFilePromise('git', ['config', 'user.email', user.email || `${user.login}@users.noreply.github.com`], { cwd: process.cwd(), timeout: 60_000, env: gitHardenedEnv() });
 
       // Stage files and commit — never projects/ (every pairing's built
       // sites) or public/generated/ (generated assets): a sync used to
       // force-push all of them into the caller's repo (A20-H39).
-      await execFilePromise('git', ['add', '-A', '--', ':!projects', ':!public/generated'], { cwd: process.cwd(), timeout: 60_000 });
+      await execFilePromise('git', ['add', '-A', '--', ':!projects', ':!public/generated'], { cwd: process.cwd(), timeout: 60_000, env: gitHardenedEnv() });
       // R1 L5: defence in depth — the same staged-secret check
       // git-commit does. .gitignore covers the secret files, but a
       // secret force-added to the index earlier (or a removed
       // .gitignore entry) would otherwise be staged and force-pushed.
       // Unstage + refuse instead of pushing.
-      const { stdout: cached } = await execFilePromise('git', ['diff', '--cached', '--name-only'], { cwd: process.cwd(), timeout: 60_000 }).catch(() => ({ stdout: '' }));
+      const { stdout: cached } = await execFilePromise('git', ['diff', '--cached', '--name-only'], { cwd: process.cwd(), timeout: 60_000, env: gitHardenedEnv() }).catch(() => ({ stdout: '' }));
       const stagedSecret = cached.split('\n').map((s) => s.trim()).filter(Boolean)
         .filter((f) => isSecretBasename(path.basename(f)) || isForbiddenToolFile(f));
       if (stagedSecret.length > 0) {
-        await execFilePromise('git', ['reset', '-q', '--', ...stagedSecret], { cwd: process.cwd(), timeout: 60_000 }).catch(() => {});
+        await execFilePromise('git', ['reset', '-q', '--', ...stagedSecret], { cwd: process.cwd(), timeout: 60_000, env: gitHardenedEnv() }).catch(() => {});
         return res.status(400).json({ error: `Refusing to sync: these files hold key material and were unstaged: ${stagedSecret.join(', ')}` });
       }
-      await execFilePromise('git', ['commit', '-m', commitMessage], { cwd: process.cwd(), timeout: 60_000 }).catch(() => { /* nothing to commit */ });
+      await execFilePromise('git', ['commit', '-m', commitMessage], { cwd: process.cwd(), timeout: 60_000, env: gitHardenedEnv() }).catch(() => { /* nothing to commit */ });
 
       // Configure remote and push. A20-H39: the token NEVER persists in
       // .git/config (the old code embedded it in the remote URL, readable
@@ -5583,21 +5601,23 @@ export async function startServer() {
       // through a one-shot credential helper fed from the child-process
       // env — the token travels in memory only, never in a file or argv.
       const remoteUrl = `https://github.com/${targetOwner}/${targetRepo}.git`;
-      await execFilePromise('git', ['remote', 'remove', 'origin'], { cwd: process.cwd(), timeout: 60_000 }).catch(() => {});
-      await execFilePromise('git', ['remote', 'add', 'origin', remoteUrl], { cwd: process.cwd(), timeout: 60_000 });
-      const { stdout, stderr } = await execFilePromise('git', ['-c', 'credential.helper=!f() { echo username=x-access-token; echo password="$GIT_SYNC_TOKEN"; }; f', 'push', '-u', 'origin', 'main', '--force'], { cwd: process.cwd(), timeout: 120_000, env: { ...process.env, GIT_SYNC_TOKEN: token } });
+      await execFilePromise('git', ['remote', 'remove', 'origin'], { cwd: process.cwd(), timeout: 60_000, env: gitHardenedEnv() }).catch(() => {});
+      await execFilePromise('git', ['remote', 'add', 'origin', remoteUrl], { cwd: process.cwd(), timeout: 60_000, env: gitHardenedEnv() });
+      const { stdout, stderr } = await execFilePromise('git', ['-c', 'credential.helper=!f() { echo username=x-access-token; echo password="$GIT_SYNC_TOKEN"; }; f', 'push', '-u', 'origin', 'main', '--force'], { cwd: process.cwd(), timeout: 120_000, env: { ...gitHardenedEnv(), GIT_SYNC_TOKEN: token } });
 
+      void stdout; void stderr;
       res.json({
         success: true,
         repoUrl,
         message: `Successfully synced project to ${repoUrl}!`,
-        stdout,
-        stderr
       });
     } catch (error: unknown) {
-      // ERR-M2: scrub — a GitHub error can embed a token.
+      // ERR-M2 + Pass1 A10-M5: scrub the RETURNED error too (the old
+      // code scrubbed only the log line).
       console.error('GitHub Sync Error:', scrubKeyMaterial(errMsg(error)));
-      res.status(500).json({ error: errMsg(error, 'Failed to sync to GitHub.') });
+      res.status(500).json({ error: scrubKeyMaterial(errMsg(error, 'Failed to sync to GitHub.')) });
+    } finally {
+      githubSyncInFlight = false;
     }
   }));
 
@@ -5936,20 +5956,37 @@ service cloud.firestore {
     }
     const redirect = (params: string) => { res.redirect(`${origin}/?github=${params}`); };
     if (!code || !state) { redirect('error=invalid_state'); return; }
-    // R2 S01 M-6: the state is bound to the pairing that started the flow
-    // — the token lands in THAT pairing's slot, never the legacy one, even
-    // when the callback carries no pairing cookie (e.g. the state value
-    // was observed in the authorize URL and replayed from a fresh
-    // browser). A state with no binding (unknown, expired, or already
-    // consumed) is refused outright; the cookie is no longer consulted
-    // here at all. C1b: a null binding (flow started cookie-less before
-    // the start gate existed) is refused by the store gate below and
-    // lands on the error redirect — the legacy slot is never written.
-    const bound = await consumeOAuthStateOwner(state);
+    // R2 S01 M-6 + Pass1 A10-H1: the state is bound to the pairing
+    // that started the flow — the token lands in THAT pairing's slot,
+    // never the legacy one. A state with no binding (unknown,
+    // expired, or already consumed) is refused outright. C1b: a null
+    // binding (flow started cookie-less before the start gate
+    // existed) is refused by the store gate below and lands on the
+    // error redirect — the legacy slot is never written.
+    // Pass1 A10-H1/L5: peek (do not consume yet), then enforce the
+    // pairing-cookie binding. The old flow never compared the
+    // callback's cookie with the state's bound pairing, so an
+    // attacker who started a flow could trick a victim into
+    // authorising it and the victim's token landed in the ATTACKER's
+    // slot (login CSRF). When a pairing cookie is present it must
+    // match the bound pairing; a mismatch burns the state. A
+    // cookie-less callback still stores into the bound slot (the
+    // state itself is the credential there). The state is consumed
+    // only after a successful exchange, so a transient exchange
+    // failure no longer burns it.
+    const bound = await peekOAuthStateOwner(state);
     if (!bound.ok) { redirect('error=invalid_state'); return; }
+    const cookiePairing = resolvePairingId(req);
+    if (cookiePairing && bound.pairingId && cookiePairing !== bound.pairingId) {
+      await burnOAuthState(state);
+      redirect('error=pairing_mismatch');
+      return;
+    }
     try {
       const callbackUrl = getOAuthCallbackUrl(req.headers.origin || '', req.headers.host);
       const token = await exchangeCodeForToken(code, callbackUrl);
+      const consumed = await consumeOAuthStateOwner(state);
+      if (!consumed.ok) { redirect('error=invalid_state'); return; }
       const meta = await storeGitHubToken(token, 'oauth', bound.pairingId);
       // R2-P3-S21-M2: a warm runtime holds the previous account's
       // token — retire it so the next turn spawns as this account.
@@ -7473,8 +7510,13 @@ service cloud.firestore {
         return res.status(400).json({ error: 'Invalid package name.' });
       }
       const validatedPackageName = normalizedNames[0];
-      const argv = ['install', '--ignore-scripts', ...(isDev ? ['-D'] : []), validatedPackageName];
-      const { stdout, stderr } = await execFilePromise('npm', argv, { cwd: process.cwd(), timeout: 300_000 });
+      // Pass1 A05-H4: the existing manifest/lockfile/.npmrc must be
+      // registry-only before npm touches it, the registry is pinned,
+      // and the child env is scrubbed + git-hardened.
+      const installRefusal = await validateInstallProject(process.cwd());
+      if (installRefusal) return res.status(400).json({ error: installRefusal });
+      const argv = ['install', '--ignore-scripts', '--registry=https://registry.npmjs.org/', ...(isDev ? ['-D'] : []), validatedPackageName];
+      const { stdout, stderr } = await execFilePromise('npm', argv, { cwd: process.cwd(), timeout: 300_000, env: installChildEnv() });
       res.json({ success: true, message: `Installed ${validatedPackageName}`, stdout, stderr });
     } catch (error: unknown) {
       res.status(500).json({ error: errMsg(error), stderr: strField(error, 'stderr') });
@@ -7708,7 +7750,7 @@ service cloud.firestore {
       // R-MED-6: 15 s timeout instead of an unbounded fetch.
       let response: globalThis.Response;
       try {
-        response = await fetchAllowlisted(url, { signal: AbortSignal.timeout(15000) });
+        response = await fetchAllowlisted(url, { signal: AbortSignal.timeout(15000), ...(isOwnerRequest(req) ? {} : { allowedPorts: [80, 443] }) });
       } catch (err: unknown) {
         if (isSsrfRefusal(err)) return res.status(400).json({ error: errMsg(err), reachable: false });
         throw err;

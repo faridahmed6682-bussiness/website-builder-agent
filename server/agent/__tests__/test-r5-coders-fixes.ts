@@ -198,13 +198,13 @@ await check("N2: find_by_name over 'src' finds the session file", async () => {
 });
 await check('N2: analyze_project() with no arg analyzes the session project, not the repo root', async () => {
   const raw = await executeServerTool('analyze_project', {}, noopEvent, ctx) as { root: string; files: string[] };
-  assert.strictEqual(raw.root, sessionDir, `bare analyze must root at the session dir, got ${JSON.stringify(raw)}`);
+  assert.strictEqual(raw.root, path.relative(tmpDir, sessionDir), `bare analyze must root at the session dir, got ${JSON.stringify(raw)}`);
   assert.ok(!raw.files.some((f) => f.startsWith('src/repo-marker.ts') || f === 'src/repo-marker.ts'), `bare analyze must not list repo files, got ${raw.files.join(',')}`);
   assert.ok(raw.files.some((f) => f.includes('session-marker.ts')), `bare analyze must list session files, got ${raw.files.join(',')}`);
 });
 await check("N2: analyze_project('src') analyzes the session src/", async () => {
   const raw = await executeServerTool('analyze_project', { TargetDirectory: 'src' }, noopEvent, ctx) as { root: string; files: string[] };
-  assert.strictEqual(raw.root, sessionSrc, `explicit src analyze must root at the session src/, got ${JSON.stringify(raw)}`);
+  assert.strictEqual(raw.root, path.relative(tmpDir, sessionSrc), `explicit src analyze must root at the session src/, got ${JSON.stringify(raw)}`);
   // The walk returns cwd-relative paths, so session files carry the
   // projects/<session>/ prefix; the repo file would be bare 'src/…'.
   assert.ok(raw.files.every((f) => f.startsWith(`projects/${SESSION}/src/`)), `explicit src analyze must list only session src/ files, got ${raw.files.join(',')}`);
@@ -216,7 +216,7 @@ await check("N2: no session still lists/greps the repo root (legacy behaviour)",
   assert.strictEqual(listed.directory, '/src');
   assert.ok(listed.items.some((i) => i.name === 'repo-marker.ts'), `without a session list_dir('src') must list repo src/, got ${JSON.stringify(listed)}`);
   const analyzed = await executeServerTool('analyze_project', {}, noopEvent, {}) as { root: string };
-  assert.strictEqual(analyzed.root, tmpDir, `without a session bare analyze must still root at the workspace root, got ${JSON.stringify(analyzed)}`);
+  assert.strictEqual(analyzed.root, '.', `without a session bare analyze must still root at the workspace root, got ${JSON.stringify(analyzed)}`);
 });
 
 // --- N2 (ast-grep): explicit SearchPath re-roots; stub binary records argv
@@ -233,7 +233,7 @@ function lastStubTarget(): string {
   return tokens[tokens.length - 1];
 }
 fs.mkdirSync(stubBin, { recursive: true });
-fs.writeFileSync(path.join(stubBin, 'ast-grep'), '#!/bin/sh\necho "$@" >> "$AST_GREP_LOG"\necho \'[]\'\n');
+fs.writeFileSync(path.join(stubBin, 'ast-grep'), `#!/bin/sh\necho "$@" >> "${stubLog}"\necho '[]'\n`);
 fs.chmodSync(path.join(stubBin, 'ast-grep'), 0o755);
 process.env.AST_GREP_LOG = stubLog;
 process.env.PATH = `${stubBin}:${process.env.PATH ?? ''}`;

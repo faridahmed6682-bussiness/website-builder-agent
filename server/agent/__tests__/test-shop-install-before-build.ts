@@ -104,7 +104,7 @@ const PASS_SCRIPT = `console.log('tests running');\nconsole.log('3 passed (3)');
 // node_modules/.bin/vitest, which is exactly what the noRunner path
 // needs to re-resolve after the install.
 async function makeVitestStub(): Promise<void> {
-  const dir = path.join(tmp, 'local-pkgs', 'vitest-stub');
+  const dir = path.join(tmp, 'projects', 'shop_vitest_no_nm', 'local-pkgs', 'vitest-stub');
   await fsp.mkdir(dir, { recursive: true });
   await fsp.writeFile(path.join(dir, 'package.json'), JSON.stringify({
     name: 'vitest', version: '1.0.0', bin: { vitest: './vitest.mjs' },
@@ -135,7 +135,7 @@ await check('vitest script + no node_modules installs the stub, re-resolves, and
   await makeVitestStub();
   const dir = await makeProject('shop_vitest_no_nm', {
     scripts: { test: 'vitest' },
-    devDependencies: { vitest: 'file:../../local-pkgs/vitest-stub' },
+    devDependencies: { vitest: 'file:./local-pkgs/vitest-stub' },
   });
   assert.ok(!fs.existsSync(path.join(dir, 'node_modules')), 'fixture must start with no node_modules');
   const r = await tool('run_tests', { sessionId: 'shop_vitest_no_nm' });

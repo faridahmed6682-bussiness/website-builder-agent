@@ -130,7 +130,7 @@ await check('N3: without a binary the bare search still degrades gracefully (bin
   assert.strictEqual(raw.skipped, true);
 });
 fs.mkdirSync(stubBin, { recursive: true });
-fs.writeFileSync(path.join(stubBin, 'ast-grep'), '#!/bin/sh\necho "$@" >> "$AST_GREP_LOG"\necho \'[]\'\n');
+fs.writeFileSync(path.join(stubBin, 'ast-grep'), `#!/bin/sh\necho "$@" >> "${stubLog}"\necho '[]'\n`);
 fs.chmodSync(path.join(stubBin, 'ast-grep'), 0o755);
 process.env.AST_GREP_LOG = stubLog;
 process.env.PATH = `${stubBin}:${process.env.PATH ?? ''}`;

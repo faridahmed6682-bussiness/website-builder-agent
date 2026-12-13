@@ -516,6 +516,20 @@ async function writeStoredGitHubToken(
   if (tokenRepoScope(userRes.headers) === false) {
     throw new Error('This GitHub token does not have the `repo` scope — pushing needs it. Reconnect with a token that has repo scope (a PAT needs the repo checkbox ticked).');
   }
+  // Pass1 A10-L7: fine-grained PATs expose no scopes header, so the
+  // check above cannot tell — a token with NO repository access
+  // stored as "connected" and failed at first push. Probe repo
+  // visibility and warn (not refuse: the user may fix the token's
+  // repo selection without reconnecting).
+  let repoAccessWarning: string | undefined;
+  if (tokenRepoScope(userRes.headers) === null) {
+    try {
+      const repos = await octokit.rest.repos.listForAuthenticatedUser({ per_page: 1 });
+      if (!Array.isArray(repos.data) || repos.data.length === 0) {
+        repoAccessWarning = 'GitHub connected, but this token cannot see any repository yet — if it is a fine-grained PAT, select the repositories it may access in GitHub Settings, or pushes will fail.';
+      }
+    } catch { /* cannot tell — do not block the connect */ }
+  }
   const meta: GitHubConnectionMeta = {
     source,
     login: user.login,
@@ -533,7 +547,7 @@ async function writeStoredGitHubToken(
   // (survives redeploys), the local file otherwise. If the Firestore
   // write fails, fall back to the file so connecting still works — the
   // token just will not survive a redeploy until cloud is reachable.
-  let warning: string | undefined;
+  let warning: string | undefined = repoAccessWarning;
   if (getCloudHandle()) {
     try {
       await writeTokenToFirestore(file, pairing);
@@ -542,7 +556,7 @@ async function writeStoredGitHubToken(
       // resurrect after a later cloud delete — surface it instead
       // of swallowing the unlink failure.
       if (!(await unlinkIfExists(tokenFileFor(pairing)))) {
-        warning = 'GitHub connected and saved to cloud storage, but a stale local token copy could not be removed — disconnect may need a retry.';
+        warning = [warning, 'GitHub connected and saved to cloud storage, but a stale local token copy could not be removed — disconnect may need a retry.'].filter(Boolean).join(' ');
       }
       return warning ? { ...meta, warning } : meta;
     } catch (err) {
@@ -550,10 +564,10 @@ async function writeStoredGitHubToken(
       // R2-P2-S06-L11: the file fallback used to report plain
       // success — on a deployed host that token dies at the next
       // redeploy with no warning in the connect response.
-      warning = 'GitHub connected, but the token could only be saved locally (cloud storage unreachable) — it will not survive a redeploy. Reconnect once cloud storage is back.';
+      warning = [warning, 'GitHub connected, but the token could only be saved locally (cloud storage unreachable) — it will not survive a redeploy. Reconnect once cloud storage is back.'].filter(Boolean).join(' ');
     }
   } else if (isDeployedEnvironment()) {
-    warning = 'GitHub connected, but the token was saved locally only (no cloud storage configured) — it will not survive a redeploy.';
+    warning = [warning, 'GitHub connected, but the token was saved locally only (no cloud storage configured) — it will not survive a redeploy.'].filter(Boolean).join(' ');
   }
   await fs.mkdir(DATA_DIR, { recursive: true });
   await fs.writeFile(tokenFileFor(pairing), JSON.stringify(file, null, 2), { mode: 0o600 });
@@ -964,6 +978,14 @@ export async function getGitHubConnection(pairingId?: string | null): Promise<
   const access = githubTokenAccess(pairingId ?? null);
   if (!access) return { connected: false };
   const slots: Array<string | null> = access.mayUseLegacy ? [access.pairing, null] : [access.pairing];
+  // Pass1 A10-L2: a DEAD own-slot token (revoked / scope removed)
+  // used to block the owner's legacy/env fallback entirely — the
+  // owner read as not-connected while a working fallback existed.
+  // Dead (proven) own-slot now falls through; transient failures
+  // (rate-limit/unreachable/cannot-tell) still return immediately so
+  // the account never silently switches on a network blip. D15
+  // decrypt errors still return (never fall through silently).
+  let deadSlotError: string | null = null;
   for (const slot of slots) {
   const stored = await readStoredGitHubTokenWithError(slot);
   if (stored.token) {
@@ -986,6 +1008,10 @@ export async function getGitHubConnection(pairingId?: string | null): Promise<
       const octokit = new Octokit({ auth: stored.token, request: { timeout: 30_000 } });
       const userRes = await octokit.rest.users.getAuthenticated();
       if (tokenRepoScope(userRes.headers) === false) {
+        if (access.mayUseLegacy && slot !== null) {
+          deadSlotError = 'The stored GitHub token does not have the `repo` scope — deploys need it. Reconnect GitHub with a token that has repo scope.';
+          continue;
+        }
         return { connected: false, storedToken: true, error: 'The stored GitHub token does not have the `repo` scope — deploys need it. Reconnect GitHub with a token that has repo scope.' };
       }
       // R2-P2-S06-L9: report the LIVE login/avatar — a renamed
@@ -998,6 +1024,10 @@ export async function getGitHubConnection(pairingId?: string | null): Promise<
         return { connected: false, storedToken: true, error: 'GitHub rate-limited the connection check — the stored token is not proven dead. Wait a few minutes and try again.' };
       }
       if (cls === 'rejected') {
+        if (access.mayUseLegacy && slot !== null) {
+          deadSlotError = 'The stored GitHub token was rejected by GitHub — it may have been revoked. Reconnect GitHub.';
+          continue;
+        }
         return { connected: false, storedToken: true, error: 'The stored GitHub token was rejected by GitHub — it may have been revoked. Reconnect GitHub.' };
       }
       if (cls === 'cannot-tell') {
@@ -1031,6 +1061,7 @@ export async function getGitHubConnection(pairingId?: string | null): Promise<
       const octokit = new Octokit({ auth: envToken, request: { timeout: 30_000 } });
       const userRes = await octokit.rest.users.getAuthenticated();
       const user = userRes.data;
+      void deadSlotError; // fallback connected — dead own-slot no longer blocks (L2)
       // L-R2-9 (env path): an env token without `repo` scope is not a
       // usable connection for deploys — say so instead of reporting
       // connected and failing at push time.
@@ -1056,6 +1087,7 @@ export async function getGitHubConnection(pairingId?: string | null): Promise<
       return { connected: false, error: 'GitHub could not be reached to verify the GITHUB_TOKEN env token — try again.' };
     }
   }
+  if (deadSlotError) return { connected: false, storedToken: true, error: deadSlotError };
   return { connected: false };
 }
 
@@ -1275,6 +1307,27 @@ export async function consumeOAuthStateOwner(
   await persistOAuthStates();
   if (!rec || rec.expiry <= Date.now()) return { ok: false };
   return { ok: true, pairingId: rec.pairingId };
+}
+
+/** Pass1 A10-H1/L5: validate a state WITHOUT consuming it. The
+ * callback peeks first, checks the pairing-cookie binding, exchanges
+ * the code, and only then consumes — a failed exchange no longer
+ * burns the state, and a cookie mismatch can refuse (and burn) the
+ * state before any token exists. */
+export async function peekOAuthStateOwner(
+  state: string,
+): Promise<{ ok: true; pairingId: string | null } | { ok: false }> {
+  await loadOAuthStates();
+  pruneOAuthStates();
+  const rec = oauthStates.get(state);
+  if (!rec || rec.expiry <= Date.now()) return { ok: false };
+  return { ok: true, pairingId: rec.pairingId };
+}
+
+/** Burn a state without using it (cookie-binding mismatch). */
+export async function burnOAuthState(state: string): Promise<void> {
+  await loadOAuthStates();
+  if (oauthStates.delete(state)) await persistOAuthStates();
 }
 
 export function buildAuthorizeUrl(callbackUrl: string, state: string): string {

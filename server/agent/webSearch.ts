@@ -29,14 +29,17 @@
 // geminiService `search_web`/`webSearch` case, server.ts
 // /api/tools/web-search and GET /api/search. browserWorker.ts is a leaf
 // module (no imports), so this static import cannot create a cycle.
-import { searchWorkerSites } from './browserWorker.ts';
+import { searchWorkerSitesDetailed } from './browserWorker.ts';
 import { readCappedBodyText } from './cappedBody.ts';
 import { fetchAllowlisted } from './ssrfFetch.ts';
+import { wrapUntrustedWebContent } from './untrustedContent.ts';
 
 export interface WebSearchResult {
   title: string;
   url: string;
   snippet: string;
+  /** Pass1 A17-M6: provider-supplied publish date when present. */
+  publishedDate?: string;
 }
 
 export type WebSearchProvider = 'worker' | 'searxng' | 'duckduckgo' | 'wikipedia' | 'none';
@@ -51,6 +54,11 @@ export interface WebSearchOutcome {
    * may be stale. Surfaced in formatSearchResults as a note.
    */
   staleFallback?: boolean;
+  /** Pass1 A17-M1/M6: true when served from the identical-query cache. */
+  cached?: boolean;
+  /** Pass1 A17-M6: the worker chain's real provider (tavily, …)
+   * when the worker leg won — `provider` stays 'worker'. */
+  providerDetail?: string;
 }
 
 export interface SearchWebOptions {
@@ -92,7 +100,7 @@ const MAX_RESPONSE_BYTES = 2_000_000;
 /** Tool-result text budget for formatSearchResults (A20 M54): the
  * orchestrator caps tool results at ~3000 chars, and the Sources
  * footer must survive it. */
-const FORMAT_BUDGET_CHARS = 3000;
+const FORMAT_BUDGET_CHARS = 2700; // Pass1 A17-M5: headroom for the untrusted-content frame
 
 // Words too generic to prove a result is about the query ("news", "today",
 // "latest", "price" ...). A result must contain at least one remaining
@@ -224,12 +232,22 @@ function distinctiveTokens(query: string): string[] {
  * false "no results".
  */
 function relevantResults(results: WebSearchResult[], query: string): WebSearchResult[] {
-  const tokens = distinctiveTokens(query);
-  if (tokens.length === 0) return results;
-  const required = Math.floor(tokens.length / 2) + 1;
+  // Pass1 A17-L3: strip search operators (site:example.com) before
+  // tokenising — the operator token never appears in results and
+  // used to sink correct hits below the majority bar. Quoted phrases
+  // match as phrases, not as loose split words.
+  const phrases = [...query.matchAll(/"([^"]{3,})"/g)].map((m) => m[1].toLowerCase());
+  const operatorFree = query.replace(/\bsite:\S+/gi, ' ').replace(/"[^"]*"/g, ' ');
+  const tokens = distinctiveTokens(operatorFree);
+  if (tokens.length === 0 && phrases.length === 0) return results;
+  const units = tokens.length + phrases.length;
+  const required = Math.floor(units / 2) + 1;
   const kept = results.filter((r) => {
     const hay = `${r.title} ${r.snippet} ${r.url}`.toLowerCase();
     let matched = 0;
+    for (const phrase of phrases) {
+      if (hay.includes(phrase)) matched += 1;
+    }
     for (const t of tokens) {
       // R2-P2-S20-L11: Latin forms match on word boundaries only —
       // substring matching let `cat` match `category` and `oil`
@@ -248,7 +266,12 @@ function relevantResults(results: WebSearchResult[], query: string): WebSearchRe
     return matched >= required;
   });
   if (kept.length > 0) return kept;
-  if (/\P{ASCII}/u.test(query) && tokens.every((t) => tokenForms(t).length <= 1)) return results;
+  // Pass1 A17-L3: unmapped non-Latin queries only serve unfiltered
+  // when the results are Latin-script (genuinely unjudgeable). When
+  // results carry the same script, relevance WAS judgeable and
+  // failed — serving them anyway was junk-as-answer.
+  if (/\P{ASCII}/u.test(query) && tokens.every((t) => tokenForms(t).length <= 1)
+    && results.every((r) => !/\P{ASCII}/u.test(`${r.title} ${r.snippet}`))) return results;
   return [];
 }
 
@@ -277,7 +300,12 @@ function sanitizeResults(results: WebSearchResult[]): WebSearchResult[] {
   const out: WebSearchResult[] = [];
   for (const r of results) {
     const hit = cleanResult(r?.title, r?.url, r?.snippet);
-    if (hit) out.push(hit);
+    if (hit) {
+      if (typeof r?.publishedDate === 'string' && r.publishedDate) {
+        hit.publishedDate = collapseWhitespace(r.publishedDate).slice(0, 40);
+      }
+      out.push(hit);
+    }
   }
   return out;
 }
@@ -416,6 +444,9 @@ export async function fetchJson(url: string, timeoutMs: number, deadlineMs?: num
     signal: AbortSignal.timeout(effectiveMs),
   });
   if (!res.ok) {
+    // Pass1 A17-L5: cancel the error body — an unconsumed body holds
+    // the connection (and undici buffers) until GC.
+    void res.body?.cancel().catch(() => undefined);
     // A20 M53: 429/503 are quota/overload, not "no results" — honour
     // Retry-After and cool the provider down briefly so the next leg
     // (or the next turn) does not hammer it.
@@ -430,6 +461,7 @@ export async function fetchJson(url: string, timeoutMs: number, deadlineMs?: num
   // first, then the read body itself.
   const contentLength = Number(res.headers.get('content-length') || '0');
   if (Number.isFinite(contentLength) && contentLength > MAX_RESPONSE_BYTES) {
+    void res.body?.cancel().catch(() => undefined);
     throw new Error(`provider response too large (${String(contentLength)} bytes)`);
   }
   // R2-P1-S20-L5: the Content-Length pre-check only fires when the
@@ -444,15 +476,19 @@ export async function fetchJson(url: string, timeoutMs: number, deadlineMs?: num
 }
 
 /** Leg 1 — worker multi-provider chain. [] when unconfigured or on error. */
-async function searchWorker(query: string, raceMs: number): Promise<WebSearchResult[]> {
+async function searchWorker(
+  query: string,
+  raceMs: number,
+): Promise<{ results: WebSearchResult[]; provider?: string }> {
   // A20 L51: the race used to leave the losing fetch running to its own
   // 30 s timeout. Abort it once the race settles, either way.
   const controller = new AbortController();
   const timer = setTimeout(() => { controller.abort(); }, raceMs);
   try {
     const raced = await Promise.race([
-      searchWorkerSites(query, controller.signal).catch(() => [] as WebSearchResult[]),
-      sleep(raceMs).then(() => [] as WebSearchResult[]),
+      searchWorkerSitesDetailed(query, controller.signal)
+        .catch(() => ({ results: [] as WebSearchResult[] })),
+      sleep(raceMs).then(() => ({ results: [] as WebSearchResult[] })),
     ]);
     return raced;
   } finally {
@@ -572,18 +608,47 @@ async function wikipediaOpenSearch(term: string, deadlineMs?: number): Promise<W
  * 20 s) from a shared deadline; A20 M53: identical queries reuse the
  * cached outcome for 60 s.
  */
+/** Pass1 A17-M7: global in-flight cap — unbounded concurrent
+ * searches multiplied provider burn and socket use. Excess calls
+ * wait for a slot within their own budget, then run keyless legs
+ * only via the normal deadline logic. */
+let searchInFlight = 0;
+const SEARCH_MAX_IN_FLIGHT = 4;
+const searchWaiters: Array<() => void> = [];
+
 export async function searchWeb(query: string, opts: SearchWebOptions = {}): Promise<WebSearchOutcome> {
+  if (searchInFlight >= SEARCH_MAX_IN_FLIGHT) {
+    await Promise.race([
+      new Promise<void>((resolve) => { searchWaiters.push(resolve); }),
+      sleep(5000),
+    ]);
+  }
+  searchInFlight += 1;
+  try {
+    return await searchWebInner(query, opts);
+  } finally {
+    searchInFlight -= 1;
+    const next = searchWaiters.shift();
+    if (next) next();
+  }
+}
+
+async function searchWebInner(query: string, opts: SearchWebOptions = {}): Promise<WebSearchOutcome> {
   const q = (query || '').trim();
   if (!q) return { provider: 'none', results: [] };
   if (q.length > MAX_SEARCH_QUERY_CHARS) {
     throw new Error(`Search query too long (max ${String(MAX_SEARCH_QUERY_CHARS)} characters, got ${String(q.length)})`);
   }
-  const cached = searchCache.get(q);
+  // Pass1 A17-M1: the cache key includes the worker permission — a
+  // noWorker (free/non-owner) caller must not receive a worker-leg
+  // outcome cached by an owner search, and vice versa.
+  const cacheKey = `${opts.noWorker ? 'noworker' : 'worker'}:${q}`;
+  const cached = searchCache.get(cacheKey);
   // R2-P2-S20-L9: hand out a copy — the cached outcome/results array
   // used to be returned by reference, so a caller mutating `results`
   // corrupted the cache for the next caller.
   if (cached && Date.now() - cached.at < SEARCH_CACHE_TTL_MS) {
-    return { ...cached.outcome, results: cached.outcome.results.map((r) => ({ ...r })) };
+    return { ...cached.outcome, cached: true, results: cached.outcome.results.map((r) => ({ ...r })) };
   }
   const raceMs = typeof opts.workerRaceMs === 'number' && opts.workerRaceMs > 0 ? opts.workerRaceMs : WORKER_RACE_MS;
   const budgetMs = typeof opts.budgetMs === 'number' && opts.budgetMs > 0 ? opts.budgetMs : SEARCH_BUDGET_MS;
@@ -612,16 +677,22 @@ export async function searchWeb(query: string, opts: SearchWebOptions = {}): Pro
     // all-legs-down moment (cold worker) made the identical retry
     // within a minute return the cached failure without re-trying.
     if (flagged.provider !== 'none') {
-      searchCache.set(q, { outcome: flagged, at: now });
+      searchCache.set(cacheKey, { outcome: flagged, at: now });
     }
     return { ...flagged, results: flagged.results.map((r) => ({ ...r })) };
   };
 
   if (!opts.noWorker && remainingMs() >= MIN_LEG_REMAINING_MS) {
     try {
-      const workerResults = await searchWorker(q, Math.min(raceMs, remainingMs()));
-      const kept = dedupeResults(relevantResults(sanitizeResults(workerResults), q));
-      if (kept.length > 0) return finish({ provider: 'worker', results: kept.slice(0, MAX_RESULTS) });
+      const workerOutcome = await searchWorker(q, Math.min(raceMs, remainingMs()));
+      const kept = dedupeResults(relevantResults(sanitizeResults(workerOutcome.results), q));
+      if (kept.length > 0) {
+        return finish({
+          provider: 'worker',
+          ...(workerOutcome.provider ? { providerDetail: workerOutcome.provider } : {}),
+          results: kept.slice(0, MAX_RESULTS),
+        });
+      }
     } catch { /* worker leg failed — fall through */ }
   }
 
@@ -669,7 +740,10 @@ export function formatSearchResults(outcome: WebSearchOutcome, query: string): s
   if (outcome.results.length === 0) {
     return `No web results found for "${query}". Say so honestly — do not invent an answer.`;
   }
-  const header = `Search: ${query} (via ${outcome.provider})`;
+  const providerLabel = outcome.providerDetail
+    ? `${outcome.provider}:${outcome.providerDetail}`
+    : outcome.provider;
+  const header = `Search: ${query} (via ${providerLabel}${outcome.cached ? ', cached' : ''}) — web search results, not Google grounding; check dates before treating anything as current.`;
   const staleNote = outcome.staleFallback
     ? 'Note: these came from a fallback source (DuckDuckGo/Wikipedia) because the live search services were unreachable — prices and news here may be stale; say so if you use them.'
     : '';
@@ -685,7 +759,7 @@ export function formatSearchResults(outcome: WebSearchOutcome, query: string): s
       // R2-P3-S20-L8: collapse newlines at format time too (a
       // hand-built outcome must not forge a Sources footer either).
       const snippet = r.snippet ? collapseWhitespace(r.snippet).slice(0, snippetMax) : '';
-      lines.push(`• ${collapseWhitespace(r.title)}${snippet ? ` — ${snippet}` : ''} (${displayUrl(r.url)})`);
+      lines.push(`• ${collapseWhitespace(r.title)}${r.publishedDate ? ` [${collapseWhitespace(r.publishedDate)}]` : ''}${snippet ? ` — ${snippet}` : ''} (${displayUrl(r.url)})`);
     }
     lines.push('Sources:');
     for (const r of results) lines.push(`- ${displayUrl(r.url)}`);
@@ -711,5 +785,9 @@ export function formatSearchResults(outcome: WebSearchOutcome, query: string): s
     const line = included.length ? `• ${collapseWhitespace(first.title).slice(0, Math.max(0, room - displayUrl(first.url).length - 5))} (${displayUrl(first.url)})` : '';
     text = [header, ...(staleNote ? [staleNote] : []), line, footer].filter(Boolean).join('\n');
   }
-  return text;
+  // Pass1 A17-M5: results are untrusted web content — frame them so
+  // instructions inside a snippet are data, not commands. The
+  // Sources footer stays inside the frame (it is part of the tool
+  // result the model cites).
+  return wrapUntrustedWebContent(text, `web search: ${query}`);
 }

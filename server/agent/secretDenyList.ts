@@ -59,6 +59,42 @@ export const SECRET_BASENAMES: ReadonlySet<string> = new Set([
   // github-enc-key siblings. Its .corrupt-<ts> backups are covered by
   // the 'key-pool-enc-key' prefix rule below.
   'key-pool-enc-key',
+  // Pass1 A05-H1: secret-store basenames the list missed. Bare
+  // `credentials` is the AWS CLI file (~/.aws/credentials — also
+  // covered by the .aws segment rule, but a copy anywhere is the
+  // same material); `.pypirc` holds PyPI passwords, `.dockercfg`
+  // registry auth, `kubeconfig`/`.kubeconfig` cluster credentials,
+  // `.vault-token` a Vault token, `hosts.yml` the gh CLI token
+  // store, `.secrets` a common dotenv-style store, and the
+  // token.txt / api-key.txt spellings people actually use.
+  'credentials',
+  '.pypirc',
+  '.dockercfg',
+  'kubeconfig',
+  '.kubeconfig',
+  '.vault-token',
+  'hosts.yml',
+  '.secrets',
+  'token.txt',
+  'api-key.txt',
+  'apikey.txt',
+  'api_key.txt',
+  'application_default_credentials.json',
+  'google-credentials.json',
+  // Pass1 A05-H1: the server's own data-store basenames denied
+  // ANYWHERE, not only under data/ — a copy in a project dir is the
+  // same material (session ownership, persona, jobs, usage, deploy
+  // records, the encrypted Firebase config). Prefix rules below
+  // cover their .corrupt-<ts>/.tmp-<pid> variants.
+  'session-owners.json',
+  'cookie-store-owners.json',
+  'nexus-store.json',
+  'firebase-config.enc.json',
+  'jobs.json',
+  'persona.json',
+  'agent-usage.json',
+  'github-oauth-states.json',
+  'deploy-services.json',
 ]);
 
 /** Basename prefixes that are secret whatever follows them. */
@@ -88,6 +124,19 @@ const SECRET_BASENAME_PREFIXES = [
   // .tmp-<pid> files (writeKeyStateAtomic) escaped every deny check.
   // The prefix covers them basename-wide, like the other stores.
   'key-state.json',
+  // Pass1 A05-H1: Google OAuth client-secret downloads
+  // (client_secret_<id>.apps.googleusercontent.com.json) and the
+  // data-store variant spellings (.corrupt-<ts> / .tmp-<pid>).
+  'client_secret',
+  'session-owners.json',
+  'cookie-store-owners.json',
+  'nexus-store.json',
+  'firebase-config.enc.json',
+  'jobs.json',
+  'persona.json',
+  'agent-usage.json',
+  'github-oauth-states.json',
+  'deploy-services.json',
 ];
 
 /** True when `name` (a basename, or a path whose basename is used) is a secret store. */
@@ -115,6 +164,16 @@ export function isSecretBasename(name: string): boolean {
   if (/^secrets?\.(json|ya?ml|toml|ini|env|properties|txt)$/.test(base)) return true;
   if (/^credentials?\.(json|ya?ml|toml|ini|env|properties|txt)$/.test(base)) return true;
   if (/^id_(rsa|ed25519|ecdsa|dsa)/.test(base)) return true;
+  // Pass1 A05-H1: Terraform state holds plaintext secrets
+  // (*.tfstate / *.tfstate.backup), PuTTY private keys are .ppk,
+  // KeePass databases .kdbx. `*-credentials.json` / `*_credentials.json`
+  // (google-credentials.json and friends) is a credential store
+  // whatever the prefix. Bare `config` / `config.json` are NOT
+  // listed: they are ordinary project files — the secret ones live
+  // under .docker/.kube and are caught by the segment rule below.
+  if (base.endsWith('.tfstate') || base.endsWith('.tfstate.backup')) return true;
+  if (base.endsWith('.ppk') || base.endsWith('.kdbx')) return true;
+  if (/(^|[-_])credentials?\.json$/.test(base)) return true;
   return false;
 }
 
@@ -134,6 +193,25 @@ export function isSecretDirName(name: string): boolean {
   return SECRET_DIR_NAMES.has((name || '').toLowerCase());
 }
 
+/** True when ANY segment of a relative path names a secret-store
+ * directory (Pass1 A05-H1 / A10-H2/M2). The files inside have
+ * innocent basenames (.docker/config.json, .kube/config,
+ * .aws/credentials, .ssh/config), so every path guard — file
+ * tools, walkers, push/collect, repo-work publish, MCP write
+ * gate, release assets — must run this segment check, not only
+ * the basename check. A trailing segment counts too: the
+ * directory itself is denied, not just its contents. */
+export function hasSecretDirSegment(relPath: string): boolean {
+  const segments = (relPath || '').replace(/\\/g, '/').split('/');
+  return segments.some((seg) => isSecretDirName(seg));
+}
+
+/** True when a relative path is secret by directory segment OR by
+ * basename — the one check path guards should call. */
+export function isSecretPath(relPath: string): boolean {
+  return hasSecretDirSegment(relPath) || isSecretBasename(relPath);
+}
+
 /** Basenames excluded from archives/snapshots/clones/downloads IN
  * ADDITION to the secret list: files that embed a plaintext Firebase
  * apiKey (H40). `firebase.ts` is the Vite path (src/lib/firebase.ts);
@@ -149,4 +227,22 @@ export function isArchiveExcludedBasename(name: string): boolean {
   if (!base) return false;
   if (ARCHIVE_EXCLUDED_BASENAMES.has(base)) return true;
   return isSecretBasename(base);
+}
+
+/** Pass1 A10-H2: a repo-relative path safe to publish to GitHub —
+ * no escape, no .github/workflows, no secret file/dir. Lives in this
+ * leaf module so repoWork.ts and repoWorkPublish.ts share it without
+ * an import cycle. */
+export function isSafePublishPath(filePath: string): boolean {
+  if (typeof filePath !== 'string') return false;
+  if (filePath !== filePath.trim()) return false;
+  const clean = filePath.replace(/\\/g, '/');
+  if (!clean || clean.startsWith('/') || /^[A-Za-z]:\//.test(clean)) return false;
+  const segments = clean.split('/');
+  if (segments.some((s) => s === '' || s === '.' || s === '..')) return false;
+  if (clean.toLowerCase().startsWith('.github/workflows/')) return false;
+  if (segments.some((s) => s === '.git' || isSecretDirName(s) || /secret|credential/i.test(s))) return false;
+  if (isArchiveExcludedBasename(segments[segments.length - 1])) return false;
+  if (isSecretPath(clean)) return false;
+  return true;
 }

@@ -696,28 +696,13 @@ await check('L12: build_page from a session turn writes into projects/<session>/
     if (savedKey === undefined) delete process.env.FREE_LLM_API_KEY; else process.env.FREE_LLM_API_KEY = savedKey;
   }
 });
-await check('L12: build_page with no session keeps the old global projects/ behaviour', async () => {
+await check('L12: build_page with no session is refused (Pass1 A05-M6)', async () => {
+  // Intentional behaviour change (audit Pass1 F4): the session-less
+  // path wrote into the shared projects/ root. It now refuses.
   tmpCwd('r1-l12g-');
-  const pageHtml = '<!DOCTYPE html><html><head><title>Built</title></head><body><h1>Built page</h1></body></html>';
-  const prevFetch = globalThis.fetch;
-  const savedUrl = process.env.FREE_LLM_API_URL;
-  const savedKey = process.env.FREE_LLM_API_KEY;
-  process.env.FREE_LLM_API_URL = 'https://fake-llm-r1.invalid';
-  process.env.FREE_LLM_API_KEY = 'fake-key';
-  (globalThis as unknown as { fetch: typeof fetch }).fetch = () => Promise.resolve(new Response(JSON.stringify({
-    choices: [{ message: { content: pageHtml } }],
-    usage: { prompt_tokens: 10, completion_tokens: 20, total_tokens: 30 },
-  }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
-  try {
-    const r = await executeNexusTool('build_page', { description: 'A tea shop landing page' });
-    assert.strictEqual(errText(r), '', `build_page must succeed, got: ${JSON.stringify(r)}`);
-    const files = fs.readdirSync('projects').filter((f) => /^page-\d+-[0-9a-f]{8}\.html$/.test(f));
-    assert.strictEqual(files.length, 1, `one page directly under global projects/, got: ${files.join(', ')}`);
-  } finally {
-    globalThis.fetch = prevFetch;
-    if (savedUrl === undefined) delete process.env.FREE_LLM_API_URL; else process.env.FREE_LLM_API_URL = savedUrl;
-    if (savedKey === undefined) delete process.env.FREE_LLM_API_KEY; else process.env.FREE_LLM_API_KEY = savedKey;
-  }
+  const r = await executeNexusTool('build_page', { description: 'A tea shop landing page' });
+  assert.match(errText(r), /needs a chat session/, `no-session build_page must refuse, got: ${JSON.stringify(r)}`);
+  assert.ok(!fs.existsSync('projects') || fs.readdirSync('projects').length === 0, 'nothing written to global projects/');
 });
 
 if (failures.length > 0) {

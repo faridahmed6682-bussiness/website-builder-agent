@@ -214,6 +214,28 @@ fs.writeFileSync(
     '      exit 128',
     '    fi',
     '  fi',
+    // Pass1 A10-L1: private-repo shape — bare clone auth-fails, an
+    // authed clone succeeds (mint happens only after the bare auth
+    // failure now).
+    `  if [ -f "${tmpRoot}/git-fail-bare-only" ]; then`,
+    `    if [ -z "$GIT_CONFIG_VALUE_0" ]; then`,
+    `      echo "fatal: could not read Username for 'https://github.com': No such device or address" >&2`,
+    '      exit 128',
+    '    fi',
+    '  fi',
+    // Pass1 A10-L1 audit-8(c) shape: bare auth-fails (→ mint), then
+    // the authed clone fails NON-auth echoing the raw credential.
+    `  if [ -f "${tmpRoot}/git-fail-bare-auth-authed-echo" ]; then`,
+    `    if [ -z "$GIT_CONFIG_VALUE_0" ]; then`,
+    `      echo "fatal: could not read Username for 'https://github.com': No such device or address" >&2`,
+    '      exit 128',
+    '    fi',
+    `    hdr=$(cat "${tmpRoot}/git-last-header.txt" 2>/dev/null)`,
+    `    b64=$(printf '%s' "$hdr" | sed 's/^Authorization: Basic //')`,
+    `    raw=$(printf '%s' "$b64" | base64 -d 2>/dev/null)`,
+    `    echo "fatal: unable to access 'https://github.com/${OWNER}/shaadi-mubarak.git/': Could not resolve host: github.com (leaked credential: $raw)" >&2`,
+    '    exit 128',
+    '  fi',
     `  if [ -f "${tmpRoot}/git-fail-ratelimit" ]; then`,
     `    echo "fatal: unable to access 'https://github.com/${OWNER}/shaadi-mubarak.git/': The requested URL returned error: 403" >&2`,
     `    echo "remote: API rate limit exceeded" >&2`,
@@ -282,7 +304,7 @@ function readGitAttempts(): string[] {
 }
 
 function clearGitControl(): void {
-  for (const f of ['git-fail-auth', 'git-fail-auth-echo', 'git-fail-authed-only', 'git-fail-dead-only', 'git-fail-network', 'git-fail-non-auth-raw-echo', 'git-fail-notfound-authed-only', 'git-fail-ratelimit', 'git-with-node-modules', 'git-env.txt', 'git-attempts.log', 'git-last-header.txt']) {
+  for (const f of ['git-fail-auth', 'git-fail-auth-echo', 'git-fail-authed-only', 'git-fail-dead-only', 'git-fail-network', 'git-fail-non-auth-raw-echo', 'git-fail-notfound-authed-only', 'git-fail-ratelimit', 'git-fail-bare-only', 'git-fail-bare-auth-authed-echo', 'git-with-node-modules', 'git-env.txt', 'git-attempts.log', 'git-last-header.txt']) {
     try { fs.unlinkSync(path.join(tmpRoot, f)); } catch { /* absent: fine */ }
   }
 }
@@ -346,9 +368,10 @@ try {
     workerMode = 'ok';
     mintCalls = 0;
     clearGitControl();
+    fs.writeFileSync(path.join(tmpRoot, 'git-fail-bare-only'), '', 'utf-8');
     const res = await doImport();
     assert.strictEqual(res.success, true, `expected import success, got ${JSON.stringify(res)}`);
-    assert.strictEqual(mintCalls, 1, 'the worker mint endpoint must be called exactly once');
+    assert.strictEqual(mintCalls, 1, 'the worker mint endpoint must be called exactly once (after the bare auth failure)');
     assert.strictEqual(lastMintInstallationId, INSTALLATION_ID, `mint must target the owner-matching installation, got ${String(lastMintInstallationId)}`);
     assert.ok(workerRequests.some((r) => r.path === '/api/github/installations' && r.apiKey === WORKER_KEY), 'installations list must be fetched with the worker key');
     const env = readGitEnv();
@@ -366,6 +389,7 @@ try {
     process.env.GITHUB_APP_INSTALLATION_ID = String(INSTALLATION_ID);
     mintCalls = 0;
     clearGitControl();
+    fs.writeFileSync(path.join(tmpRoot, 'git-fail-bare-only'), '', 'utf-8');
     try {
       const res = await doImport();
       assert.strictEqual(res.success, true, `expected import success, got ${JSON.stringify(res)}`);
@@ -554,7 +578,7 @@ try {
   // auth error; the retry mints an installation token and the minted
   // clone succeeds, so the import returns success with NO "without
   // credentials" note (the bare retry was never needed).
-  await check('audit-8(a) stored-dead token + mint OK: minted clone succeeds, exactly 1 attempt (dead token refused pre-clone)', async () => {
+  await check('audit-8(a) stored-dead token + mint OK: bare auth-fails, minted clone succeeds (dead token refused pre-clone)', async () => {
     stubGitHubApi(200, { login: OWNER, id: 276883834, avatar_url: 'https://avatars.githubusercontent.com/u/276883834?v=4' });
     try {
       await storeGitHubToken(DEAD_TOKEN, 'pat', PAIRING_X);
@@ -565,7 +589,7 @@ try {
     workerMode = 'ok';
     mintCalls = 0;
     clearGitControl();
-    fs.writeFileSync(path.join(tmpRoot, 'git-fail-dead-only'), '', 'utf-8');
+    fs.writeFileSync(path.join(tmpRoot, 'git-fail-bare-only'), '', 'utf-8');
     stubGitHubApi(401, { message: 'Bad credentials' });
     let res;
     try { res = await doImport(); } finally { restoreFetch(); }
@@ -576,8 +600,8 @@ try {
     assert.ok(!msg.includes('without credentials'), `success message must NOT carry the bare-retry note, got: ${msg}`);
     assert.ok(!msg.includes(DEAD_TOKEN) && !msg.includes(MINTED_TOKEN), `success message must never contain a token, got: ${msg}`);
     const attempts = readGitAttempts();
-    assert.strictEqual(attempts.length, 1, `expected exactly 1 clone attempt (minted; dead token refused pre-clone), got: ${JSON.stringify(attempts)}`);
-    assert.ok(attempts[0].includes(`Authorization: Basic ${MINTED_B64}`), `the only attempt must carry the minted token, got: ${String(attempts[0])}`);
+    assert.strictEqual(attempts.length, 2, `expected 2 clone attempts (bare auth-fail, then minted; dead token refused pre-clone), got: ${JSON.stringify(attempts)}`);
+    assert.ok(attempts[1].includes(`Authorization: Basic ${MINTED_B64}`), `the minted attempt must carry the minted token, got: ${String(attempts[1])}`);
     assert.ok(!attempts.join(' ').includes(DEAD_B64), 'the dead token must never be sent');
     assert.ok(readGitEnv().includes(`VALUE0=Authorization: Basic ${MINTED_B64}`), 'fake git must see the minted token header on the winning attempt');
   });
@@ -634,7 +658,7 @@ try {
     useWorker();
     workerMode = 'ok';
     clearGitControl();
-    fs.writeFileSync(path.join(tmpRoot, 'git-fail-non-auth-raw-echo'), '', 'utf-8');
+    fs.writeFileSync(path.join(tmpRoot, 'git-fail-bare-auth-authed-echo'), '', 'utf-8');
     const resMinted = await doImport(PAIRING_FRESH);
     assert.strictEqual(resMinted.success, undefined, `expected import failure, got ${JSON.stringify(resMinted)}`);
     const errMinted = String(resMinted.error || '');
@@ -642,10 +666,10 @@ try {
     assert.ok(!errMinted.includes(MINTED_TOKEN), `error must never contain the minted token RAW, got: ${errMinted}`);
     assert.ok(!errMinted.includes(MINTED_B64), `error must never contain the minted token base64, got: ${errMinted}`);
     assert.ok(errMinted.includes('[REDACTED]'), `error must show the scrubbed token as [REDACTED], got: ${errMinted}`);
-    assert.strictEqual(readGitAttempts().length, 1, 'a non-auth failure must not be retried even when it leaks a credential');
+    assert.strictEqual(readGitAttempts().length, 2, 'bare auth-fail + minted non-auth failure: the non-auth failure must not be retried further');
 
     clearGitControl();
-    fs.writeFileSync(path.join(tmpRoot, 'git-fail-non-auth-raw-echo'), '', 'utf-8');
+    fs.writeFileSync(path.join(tmpRoot, 'git-fail-bare-auth-authed-echo'), '', 'utf-8');
     const resDead = await doImport();
     assert.strictEqual(resDead.success, undefined, `expected import failure, got ${JSON.stringify(resDead)}`);
     const errDead = String(resDead.error || '');
@@ -653,7 +677,7 @@ try {
     assert.ok(!errDead.includes(DEAD_TOKEN), `error must never contain the dead stored token RAW, got: ${errDead}`);
     assert.ok(!errDead.includes(DEAD_B64), `error must never contain the dead stored token base64, got: ${errDead}`);
     assert.ok(errDead.includes('[REDACTED]'), `error must show the scrubbed token as [REDACTED], got: ${errDead}`);
-    assert.strictEqual(readGitAttempts().length, 1, 'a non-auth failure must not be retried even when it leaks a credential');
+    assert.strictEqual(readGitAttempts().length, 2, 'bare auth-fail + minted non-auth failure: the non-auth failure must not be retried further');
   });
 
   // Audit finding 1 — GitHub's valid-credential-no-access shape

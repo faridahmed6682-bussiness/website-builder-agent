@@ -46,6 +46,7 @@ import { isMcpServerEnabledForUser } from './config.ts';
 import { callMcpToolWithWorkerFallback, listMcpToolsWithWorkerFallback } from './remoteTransport.ts';
 import { getServerDef, listServerDefs } from './registry.ts';
 import { GITHUB_MCP_TOOLS, isGitHubWriteTool, isGitHubWriteAllowed, resolveGitHubAllowedRepos } from './servers/github.ts';
+import { sanitizeRepoPath, containsKeyMaterial } from '../agent/githubPush.ts';
 import { SUPABASE_MCP_TOOLS, isSupabaseWriteTool, isSupabaseWriteEnabledForTurn } from './servers/supabase.ts';
 import { SENTRY_MCP_INSPECT_TOOLS, SENTRY_MCP_WRITE_TOOLS_EXCLUDED_BY_SKILL, isSentryWriteTool } from './servers/sentry.ts';
 import { STRIPE_MCP_TOOLS, isStripeWriteTool, isStripeWriteEnabledForTurn } from './servers/stripe.ts';
@@ -708,6 +709,26 @@ export async function executeMcpTool(
         return { error: 'MCP GitHub cannot create or fork repositories — create them outside the agent.' };
       }
       return { error: `MCP GitHub write refused: the target repo is not in the allowed repos list. Add it in Keys → MCP Servers (GitHub) or GITHUB_MCP_ALLOWED_REPOS.` };
+    }
+    // Pass1 A10-H2: the allowlist gate never looked at WHAT was being
+    // written — push_files/create_or_update_file could publish .env,
+    // id_rsa, .aws/credentials or .github/workflows/* into an allowed
+    // repo. Same path guard + key-material scan as direct pushes.
+    if (realToolName === 'push_files' || realToolName === 'create_or_update_file') {
+      const entries: Array<{ path?: unknown; content?: unknown }> = realToolName === 'push_files'
+        ? (Array.isArray(toolArgs.files) ? toolArgs.files as Array<{ path?: unknown; content?: unknown }> : [])
+        : [{ path: toolArgs.path, content: toolArgs.content }];
+      for (const entry of entries) {
+        const p = typeof entry.path === 'string' ? entry.path : '';
+        if (!p || sanitizeRepoPath(p) !== p.replace(/\\/g, '/')) {
+          logMcpCall(pairingId, parsed.serverId, realToolName, false, 'refused=secret-path');
+          return { error: `MCP GitHub write refused: "${p}" is a secret/protected path (secret file or directory, .git, or .github/workflows) and is never pushed.` };
+        }
+        if (typeof entry.content === 'string' && containsKeyMaterial(entry.content)) {
+          logMcpCall(pairingId, parsed.serverId, realToolName, false, 'refused=key-material');
+          return { error: `MCP GitHub write refused: "${p}" contains key material (a private key or provider token shape) — remove it and use an env var/secret store.` };
+        }
+      }
     }
   }
   // H3: Supabase write gate — read-only by default.
