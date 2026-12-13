@@ -54,6 +54,8 @@ export function isFreeTierCode(value: unknown): value is FreeTierCode {
 export interface FreeTierStatus {
   /** Server verdict: is the free tier open right now? */
   available: boolean;
+  /** Labels of live lanes that may train on prompts (server-sent). */
+  trainingLanes?: string[];
   /** Free messages per day for this visitor, when the server says. */
   dailyLimit?: number;
   /** Free messages left today for this visitor, when the server says. */
@@ -88,8 +90,13 @@ export function parseFreeTierStatus(payload: unknown): FreeTierStatus | null {
   const dailyLimit = asNonNegativeInt(src.dailyLimit) ?? asNonNegativeInt(src.dailyMessageLimit);
   const remainingToday = asNonNegativeInt(src.remainingToday);
   const resetsAt = typeof src.resetsAt === 'string' && src.resetsAt ? src.resetsAt : undefined;
+  const lanesRaw = Array.isArray(src.freeTierLanes) ? src.freeTierLanes : [];
+  const trainingLanes = lanesRaw
+    .filter((l): l is Record<string, unknown> => isRecord(l) && l.trainOnPrompts === true && typeof l.label === 'string')
+    .map((l) => l.label as string);
   return {
     available,
+    ...(trainingLanes.length ? { trainingLanes } : {}),
     ...(dailyLimit !== undefined ? { dailyLimit } : {}),
     ...(remainingToday !== undefined ? { remainingToday } : {}),
     ...(resetsAt ? { resetsAt } : {}),
@@ -133,7 +140,8 @@ export interface FreeTierBannerInputs {
     signed out, or signed in with an empty pool. The signed-in owner
     (admin) and anyone with their own keys see no change at all. */
 export function shouldShowFreeTierBanner(inputs: FreeTierBannerInputs): boolean {
-  if (inputs.serverAvailable === false) return false;
+  // Pass1 A29-H3: unknown status must not promise a live free tier.
+  if (inputs.serverAvailable !== true) return false;
   if (inputs.authLoading) return false;
   if (inputs.role === 'admin') return false;
   if (!inputs.keysCountKnown) return false;
@@ -153,12 +161,15 @@ export function freeTierBannerCopy(
   status: FreeTierStatus | null,
   signedIn: boolean,
 ): FreeTierBannerCopy {
-  void status;
-  const trainNote = ' কিছু ফ্রি মডেল প্রম্পট শেখার কাজে ব্যবহার করতে পারে, তাই গোপন বা ব্যক্তিগত কোড এখানে দেবেন না।';
+  const training = status?.trainingLanes?.length
+    ? ` এখন চালু ফ্রি লেনের মধ্যে ${status.trainingLanes.join(', ')} প্রম্পট শেখার কাজে ব্যবহার করতে পারে; কোনো কোনো লেনে প্রম্পট কিছুদিন লগ থাকতে বা অন্য দেশের সার্ভার ঘুরতে পারে — গোপন বা ব্যক্তিগত কোড এখানে দেবেন না।`
+    : ' কিছু ফ্রি মডেল প্রম্পট শেখার কাজে ব্যবহার করতে পারে, কোনো কোনো লেনে প্রম্পট কিছুদিন লগ থাকতে বা অন্য দেশের সার্ভার ঘুরতে পারে — গোপন বা ব্যক্তিগত কোড এখানে দেবেন না। ছবি বানাতে দিলে ছবির বর্ণনা (prompt) Pollinations-এর কাছে যায়।';
+  const limits = 'ফ্রি টার্নের সংখ্যার সীমা নেই, তবে ফ্রি সার্ভিসে কিছু টুল নেই: ওয়েবসাইটের শেষ যাচাই (verify), deploy, GitHub, ব্রাউজার, ভয়েস/লাইভ কল, ব্যাকগ্রাউন্ড জব আর পাঠানো ছবি পড়া ফ্রিতে হয় না (ছবি বানানো আর ওয়েব সার্চ হয়)। একসঙ্গে সীমিত সংখ্যক ফ্রি কাজ চলতে পারে এবং কোনো লাইন নেই — জায়গা ব্যস্ত থাকলে পরে নিজে আবার চেষ্টা করতে হবে।';
+  const ownKey = 'Keys ট্যাবে নিজের API key যোগ করলে ফ্রি জায়গার অপেক্ষা লাগে না এবং বেশি টুল পাওয়া যায়, তবে সেই key-এর নিজের ফ্রি সীমা (RPM/RPD) থাকে।';
   const body = signedIn
-    ? `আপনার অ্যাকাউন্টে এখনো নিজের API key নেই, তাই ফ্রি মডেল দিয়ে চ্যাট ও ওয়েবসাইট বানানো যাচ্ছে। ফ্রি টার্নের কোনো সীমা নেই — যত খুশি মেসেজ পাঠাতে পারবেন; শুধু একসঙ্গে একজন ফ্রি ব্যবহারকারী কাজ করতে পারেন, তাই মাঝে মাঝে একটু অপেক্ষা লাগতে পারে।${trainNote} অপেক্ষা ছাড়া ব্যবহার করতে Keys ট্যাবে নিজের ফ্রি API key যোগ করুন।`
-    : `নিজের API key ছাড়াই ফ্রি মডেল দিয়ে এখনই চ্যাট ও ওয়েবসাইট বানাতে পারবেন। ফ্রি টার্নের কোনো সীমা নেই — যত খুশি মেসেজ পাঠাতে পারবেন; শুধু একসঙ্গে একজন ফ্রি ব্যবহারকারী কাজ করতে পারেন, তাই মাঝে মাঝে একটু অপেক্ষা লাগতে পারে।${trainNote} অপেক্ষা ছাড়া ব্যবহার করতে Google দিয়ে সাইন ইন করে Keys ট্যাবে নিজের ফ্রি API key যোগ করুন।`;
-  return { title: 'ফ্রি টিয়ার চালু আছে', body };
+    ? `আপনার অ্যাকাউন্টে এখন সচল নিজের API key পাওয়া যাচ্ছে না, তাই ফ্রি মডেল দিয়ে চ্যাট ও ওয়েবসাইট বানানো যাচ্ছে। ${limits}${training} ${ownKey}`
+    : `নিজের API key ছাড়াই ফ্রি মডেল দিয়ে চ্যাট ও ওয়েবসাইট বানাতে পারবেন। ${limits}${training} ${ownKey} key যোগ করতে আগে Google দিয়ে সাইন ইন করুন — সাইন ইন ছাড়া যোগ করা key আলাদা করে আপনার থাকে না।`;
+  return { title: 'ফ্রি সার্ভিস চালু আছে', body };
 }
 
 /** Local Bengali fallback per refusal code (R04 §9 copy) — used only
@@ -168,19 +179,19 @@ export function freeTierBannerCopy(
 const FREE_TIER_CAP_MESSAGES: Record<FreeTierCode, string> = {
   // Legacy codes: no turn/build cap emits them any more.
   FREE_TIER_DAILY_CAP:
-    'ফ্রি সার্ভিস এখন সাময়িকভাবে ব্যস্ত আছে। একটু পর আবার চেষ্টা করুন — ফ্রি মেসেজের কোনো দৈনিক সীমা নেই।',
+    'ফ্রি সার্ভিস এখন ব্যস্ত আছে। কিছুক্ষণ পর আবার চেষ্টা করুন।',
   FREE_TIER_BUILD_CAP:
-    'ফ্রি সার্ভিস এখন সাময়িকভাবে ব্যস্ত আছে। একটু পর আবার চেষ্টা করুন — ফ্রি ওয়েবসাইট বানানোর কোনো দৈনিক সীমা নেই।',
+    'ফ্রি সার্ভিস এখন ব্যস্ত আছে। কিছুক্ষণ পর আবার চেষ্টা করুন।',
   FREE_TIER_BUSY:
-    'এখন অনেকেই ফ্রি সার্ভিস ব্যবহার করছেন, একটু ব্যস্ত আছে। ১–২ মিনিট পর আবার চেষ্টা করুন।',
+    'ফ্রি সার্ভিসের জায়গাটা এখন অন্য একটি কাজে ব্যস্ত আছে — কোনো লাইন (queue) নেই, তাই কিছুক্ষণ পর নিজে আবার চেষ্টা করতে হবে; বড় কাজ হলে অপেক্ষা বেশি হতে পারে। নিজের API key থাকলে ফ্রি জায়গার জন্য অপেক্ষা লাগে না (ফ্রি সার্ভিসের টগল চালু থাকলে বন্ধ করুন), তবে সেই key-এর নিজের ফ্রি সীমা (RPM/RPD) থাকে।',
   FREE_TIER_CLOSED_TODAY:
-    'ফ্রি সার্ভিস এখন সাময়িকভাবে বন্ধ আছে। কিছুক্ষণ পর চেষ্টা করুন — ফ্রি টার্নের কোনো সীমা নেই।',
+    'ফ্রি সার্ভিস এখন বন্ধ আছে — কখন আবার চালু হবে তা নিশ্চিত নয়, আজ নাও খুলতে পারে। পরে আবার দেখুন, অথবা নিজের API key যোগ করে চালিয়ে যান।',
   FREE_TIER_UPSTREAM_DOWN:
-    'ফ্রি সার্ভিস এখন সাময়িকভাবে বন্ধ আছে। কিছুক্ষণ পর চেষ্টা করুন, অথবা Keys ট্যাবে নিজের key যোগ করে এখনই চালিয়ে যান।',
+    'ফ্রি সার্ভিস এখন বন্ধ আছে — কখন আবার চালু হবে তা নিশ্চিত নয়, আজ নাও খুলতে পারে। পরে আবার দেখুন, অথবা Keys ট্যাবে নিজের API key যোগ করে চালিয়ে যান।',
   FREE_TIER_PAIRING_REQUIRED:
-    'ফ্রি সার্ভিস শুরু করতে পেজটি একবার রিফ্রেশ করে আবার চেষ্টা করুন। নিজের ফ্রি key যোগ করলেও এখনই ব্যবহার করতে পারবেন।',
+    'ফ্রি সার্ভিস শুরু করতে পেজটি একবার রিফ্রেশ করে আবার চেষ্টা করুন। বারবার এমন হলে ব্রাউজারে cookie চালু আছে কিনা দেখুন, অথবা Google দিয়ে সাইন ইন করুন।',
   FREE_TIER_DISABLED:
-    'ফ্রি সার্ভিস এখন সাময়িকভাবে বন্ধ আছে। কিছুক্ষণ পর চেষ্টা করুন, অথবা Keys ট্যাবে নিজের key যোগ করে এখনই চালিয়ে যান।',
+    'ফ্রি সার্ভিস এখন বন্ধ রাখা হয়েছে — কখন আবার চালু হবে তা নিশ্চিত নয়। Keys ট্যাবে নিজের API key যোগ করলে নিজের key দিয়ে চালিয়ে যেতে পারবেন।',
 };
 
 /** The Bengali text to show for a capped free turn: the server's own
@@ -194,6 +205,7 @@ export function freeTierCapMessage(code: FreeTierCode, messageBn?: string | null
 export interface FreeTierErrorFields {
   code: FreeTierCode;
   messageBn?: string;
+  retryAfterSeconds?: number;
 }
 
 /** Extract { code, messageBn } from an unknown error payload (HTTP
@@ -204,7 +216,8 @@ export function parseFreeTierErrorFields(payload: unknown): FreeTierErrorFields 
   const messageBn = typeof payload.messageBn === 'string' && payload.messageBn.trim()
     ? payload.messageBn
     : undefined;
-  return { code: payload.code, ...(messageBn ? { messageBn } : {}) };
+  const retryAfterSeconds = asNonNegativeInt(payload.retryAfterSeconds);
+  return { code: payload.code, ...(messageBn ? { messageBn } : {}), ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}) };
 }
 
 /** True for an Error tagged by gemini.ts as a free-tier refusal. */

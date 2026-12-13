@@ -28,7 +28,8 @@ import {
   routeClawHipEvent,
   runLazyCodex,
   serverTools,
-  normalizePackageSpecs
+  normalizePackageSpecs,
+  inlineSkillFullText
 } from './server/agent/geminiService.ts';
 import { CODING_SKILLS_REGISTRY, getSkillByName } from './server/agent/skillsRegistry.ts';
 import { getFirebaseStatus, storeFirebaseConfig, deleteFirebaseConfig, parseFirebaseWebConfig, parseGoogleServicesJson, addFirebaseToProject, deployFirebaseHosting } from './server/agent/firebaseConnect.ts';
@@ -433,15 +434,18 @@ function strVal(value: unknown, fallback = ''): string {
   return typeof value === 'string' ? value : fallback;
 }
 
-function errMsg(err: unknown, fallback = 'Unknown error'): string {
-  // A20 L49: worker HTTP errors carry the worker's own error text in
-  // their message — the client gets the fixed fallback instead (the
-  // detail is already in the server log via workerFetch).
+function errMsgRaw(err: unknown, fallback = 'Unknown error'): string {
   if (err instanceof Error) return clientSafeErrorMessage(err, fallback) || fallback;
   const msg = strField(err, 'message');
   if (msg) return msg;
   if (typeof err === 'string' && err) return err;
   return fallback;
+}
+/** Pass1 A23-H1: client-facing by default — scrubbed. Classifiers that
+ * regex the text still work (only key-shaped material is removed);
+ * errMsgRaw exists for the rare internal exact-match need. */
+function errMsg(err: unknown, fallback = 'Unknown error'): string {
+  return scrubKeyMaterial(errMsgRaw(err, fallback));
 }
 
 /** R4-F5: where a refused OAuth start/callback sends the user. The
@@ -671,8 +675,15 @@ export function parseOrchestratedChatRequest(body: Record<string, unknown>): Orc
     preferOnlyCustomKeys: typeof body.preferOnlyCustomKeys === 'boolean' ? body.preferOnlyCustomKeys : undefined,
     useFreeLanes: typeof body.useFreeLanes === 'boolean' ? body.useFreeLanes : undefined,
     stickyKeyId: typeof body.stickyKeyId === 'string' || body.stickyKeyId === null ? body.stickyKeyId : undefined,
-    imageBase64: typeof body.imageBase64 === 'string' ? body.imageBase64 : undefined,
-    imageMime: typeof body.imageMime === 'string' ? body.imageMime : undefined,
+    // Pass1 A16-M3: mime allowlist + base64 shape — a crafted mime was
+    // interpolated into the provider data URL verbatim.
+    ...((): { imageBase64?: string; imageMime?: string } => {
+      const mime = typeof body.imageMime === 'string' ? body.imageMime.toLowerCase() : '';
+      const b64 = typeof body.imageBase64 === 'string' ? body.imageBase64 : '';
+      if (!b64 || !['image/jpeg', 'image/png', 'image/webp', 'image/gif'].includes(mime)) return {};
+      if (b64.length > 2_800_000 || !/^[A-Za-z0-9+/=\s]+$/.test(b64)) return {};
+      return { imageBase64: b64.replace(/\s+/g, ''), imageMime: mime };
+    })(),
     bypassCache: typeof body.bypassCache === 'boolean' ? body.bypassCache : undefined,
     // Part A explicit repo-work request (Keys tab "Connect repo"
     // button): passed through structurally only — the orchestrator
@@ -951,6 +962,17 @@ export async function startServer() {
   }
 
   const app = express();
+  // Pass1 A23-M2: scrub every console.error/warn argument at the
+  // boundary — raw error objects (stack/cause/props, key-bearing URLs)
+  // must never reach Render logs verbatim.
+  for (const level of ['error', 'warn'] as const) {
+    const orig = console[level].bind(console);
+    console[level] = (...args: unknown[]) => {
+      orig(...args.map((a) => a instanceof Error
+        ? scrubKeyMaterial(a.stack || a.message).slice(0, 2000)
+        : typeof a === 'string' ? scrubKeyMaterial(a) : a));
+    };
+  }
   // S05: in api/all role the internal tree does not exist — 404 before
   // CORS, body parsers and the SPA catch-all can answer it (the
   // catch-all would otherwise serve index.html for /internal/health).
@@ -1025,6 +1047,29 @@ export async function startServer() {
   // JPEG 0.85, typically 100–400 KB, worst case ~1 MB), live-tab
   // upload base64 (500 KB cap), cookie import text (200 KB cap).
   app.use(express.json({ limit: '2mb' }));
+  // Pass1 A23-L1: every 429 carries Retry-After (+ retryAfterSeconds
+  // in JSON bodies) so clients never guess backoff per endpoint.
+  app.use((req, res, next) => {
+    // Pass1 A23-M5: correlation id on every response; 5xx logged once
+    // at the boundary (scrubbed) so a user report ties to a log line.
+    const requestId = Math.random().toString(36).slice(2, 10);
+    res.setHeader('X-Request-Id', requestId);
+    const origJson = res.json.bind(res);
+    res.json = ((body: unknown) => {
+      if (res.statusCode >= 500) {
+        const errText = isRecord(body) && typeof body.error === 'string' ? body.error : '';
+        console.error(`[api-5xx] ${req.method} ${req.path} ${String(res.statusCode)} req=${requestId} ${scrubKeyMaterial(errText).slice(0, 300)}`);
+      }
+      if (res.statusCode === 429 && !res.getHeader('Retry-After')) {
+        res.setHeader('Retry-After', '60');
+        if (isRecord(body) && body.retryAfterSeconds === undefined) {
+          return origJson({ ...body, retryAfterSeconds: 60 });
+        }
+      }
+      return origJson(body);
+    }) as typeof res.json;
+    next();
+  });
 
   // SERVER LOCK REMOVED (2026-12-05, user order "হ্যাঁ, তালা খুলে দাও"):
   // /api/* is now public — no per-install token, no lock screen. The
@@ -1349,7 +1394,7 @@ export async function startServer() {
   // adopted to the caller's pairing. A genuinely foreign chat has
   // none of those proofs and stays refused, with a Bengali message
   // and a new-chat path instead of the bare English refusal.
-  const CHAT_FOREIGN_BROWSER_MESSAGE_BN = 'এই চ্যাটটি অন্য ব্রাউজারের বলে মনে হচ্ছে — ওই ব্রাউজারে সাইন ইন করে খুলুন, অথবা নতুন চ্যাট শুরু করুন। (This chat belongs to another browser — sign in on that browser, or start a new chat.)';
+  const CHAT_FOREIGN_BROWSER_MESSAGE_BN = 'এই চ্যাটটি অন্য ব্রাউজার বা অন্য Google অ্যাকাউন্টের বলে মনে হচ্ছে — যে অ্যাকাউন্ট দিয়ে চ্যাটটি তৈরি হয়েছিল সেই অ্যাকাউন্টে সাইন ইন করে খুলুন, অথবা নতুন চ্যাট শুরু করুন।';
   function refuseForeignChat(res: Response, extra?: Record<string, unknown>): void {
     res.status(403).json({
       error: CHAT_FOREIGN_BROWSER_MESSAGE_BN,
@@ -1433,7 +1478,7 @@ export async function startServer() {
     const minted = await mintVisitorPairing(req, res);
     if ('throttled' in minted) {
       res.setHeader('Retry-After', '120');
-      return res.status(429).json({ success: false, error: FREE_TIER_MESSAGES.FREE_TIER_BUSY.bn, code: 'FREE_TIER_BUSY', retryAfterSeconds: 120 });
+      return res.status(429).json({ success: false, error: 'অল্প সময়ে অনেকবার চেষ্টা হয়েছে — ২ মিনিট পর পেজটি রিফ্রেশ করে আবার চেষ্টা করুন।', code: 'FREE_TIER_PAIRING_REQUIRED', messageBn: 'অল্প সময়ে অনেকবার চেষ্টা হয়েছে — ২ মিনিট পর পেজটি রিফ্রেশ করে আবার চেষ্টা করুন।', retryAfterSeconds: 120 });
     }
     res.json({ success: true, pairingId: minted.pairingId, isOwner: isOwnerPairing(minted.pairingId) });
   }));
@@ -1444,8 +1489,9 @@ export async function startServer() {
   // transcribe/speak, live-call — so caps cannot be bypassed
   // through a side door (R04 §5). Owner/admin/own-key callers and
   // the no-lane deployment are never gated (old behaviour).
-  // Eligibility-unknown (identity/pool read failure) is NOT
-  // gated: the normal path surfaces that failure honestly.
+  // Pass1 A23-M7: eligibility-unknown FAILS CLOSED for these own-key
+  // surfaces (owner already returned above) — a store outage must not
+  // open voice/jobs to keyless callers silently.
   async function freeTierOnlyCaller(req: { headers: { cookie?: string | string[]; authorization?: string | string[] } }): Promise<boolean> {
     if (!freeTierEnabled()) return false;
     if (isOwnerRequest(req)) return false;
@@ -1467,8 +1513,9 @@ export async function startServer() {
           uid = identity.uid;
           isAdmin = identity.role === 'admin';
         }
-      } catch {
-        return false;
+      } catch (err: unknown) {
+        console.warn('[free-tier-gate] identity read failed, failing closed:', scrubKeyMaterial(errMsg(err)).slice(0, 200));
+        return true;
       }
     }
     if (isAdmin) return false;
@@ -1482,12 +1529,13 @@ export async function startServer() {
         uid,
       );
       return shouldApplyFreeTierCaps({ enabled: true, isOwner: false, isAdmin, hasOwnKeys });
-    } catch {
-      return false;
+    } catch (err: unknown) {
+      console.warn('[free-tier-gate] key-pool read failed, failing closed:', scrubKeyMaterial(errMsg(err)).slice(0, 200));
+      return true;
     }
   }
-  const FREE_TIER_JOBS_MESSAGE_BN = 'ফ্রি সার্ভিসে ব্যাকগ্রাউন্ড জব চলবে না — চ্যাটে সরাসরি কাজ করুন, অথবা Keys ট্যাবে নিজের ফ্রি API key যোগ করুন।';
-  const FREE_TIER_VOICE_MESSAGE_BN = 'ফ্রি সার্ভিসে ভয়েস চলবে না — লিখে মেসেজ পাঠান, অথবা Keys ট্যাবে নিজের ফ্রি API key যোগ করুন।';
+  const FREE_TIER_JOBS_MESSAGE_BN = 'ফ্রি সার্ভিসে ব্যাকগ্রাউন্ড জব চলবে না — চ্যাটে সরাসরি কাজ করুন, অথবা Keys ট্যাবে নিজের API key (Gemini/Groq/OpenRouter যেকোনো একটি) যোগ করুন।';
+  const FREE_TIER_VOICE_MESSAGE_BN = 'ফ্রি সার্ভিসে ভয়েস চলবে না — লিখে মেসেজ পাঠান। ভয়েসের জন্য Keys ট্যাবে নিজের Gemini API key (কথা বলা/লাইভ কল) আর Groq API key (কথা শুনে লেখা) লাগবে — অন্য key দিলে ভয়েস চলবে না।';
   // Public, secret-free free-tier status for the UI banner (S4
   // contract): availability verdict + this visitor's remaining
   // free messages today. No token, no identity, no global counts.
@@ -1600,10 +1648,10 @@ export async function startServer() {
     // already succeeded.
     if (pairingId) {
       const tokenDeleted = await deleteStoredGitHubToken(pairingId).catch(() => false);
-      if (!tokenDeleted) console.warn(`[pairings] Unpaired ${pairingId}: its stored GitHub token could not be deleted (Firestore delete failed — the local file copy was kept).`);
+      if (!tokenDeleted) console.warn(`[pairings] Unpaired pairing (id withheld): its stored GitHub token could not be deleted (Firestore delete failed — the local file copy was kept).`);
       await closeGitHubMcpRuntimeForPairing(pairingId);
       const identityDisconnected = await disconnectFirebaseIdentity(pairingId).catch(() => ({ success: false }));
-      if (!identityDisconnected.success) console.warn(`[pairings] Unpaired ${pairingId}: its stored Google identity could not be deleted (the cloud store was unreachable — the sign-in is still stored).`);
+      if (!identityDisconnected.success) console.warn(`[pairings] Unpaired pairing (id withheld): its stored Google identity could not be deleted (the cloud store was unreachable — the sign-in is still stored).`);
     }
     clearServerAuthCookie(res, req);
     clearPairingIdCookie(res, req);
@@ -1661,7 +1709,7 @@ export async function startServer() {
     // Best-effort: the revocation is already recorded; a failed token
     // delete is logged, not reported as a revoke failure.
     const tokenDeleted = await deleteStoredGitHubToken(id).catch(() => false);
-    if (!tokenDeleted) console.warn(`[pairings] Revoked pairing ${id}: its stored GitHub token could not be deleted (Firestore delete failed — the local file copy was kept).`);
+    if (!tokenDeleted) console.warn(`[pairings] Revoked pairing (id withheld): its stored GitHub token could not be deleted (Firestore delete failed — the local file copy was kept).`);
     await closeGitHubMcpRuntimeForPairing(id);
     // R2-P1-S06-M4: revoking must also delete the pairing's stored
     // Google identity — otherwise a revoked browser's already-queued
@@ -1672,7 +1720,7 @@ export async function startServer() {
     // runJobTurn / detached turns / boot resume belongs to slice 07,
     // not here.)
     const identityDisconnected = await disconnectFirebaseIdentity(id).catch(() => ({ success: false }));
-    if (!identityDisconnected.success) console.warn(`[pairings] Revoked pairing ${id}: its stored Google identity could not be deleted (the cloud store was unreachable — the sign-in is still stored).`);
+    if (!identityDisconnected.success) console.warn(`[pairings] Revoked pairing (id withheld): its stored Google identity could not be deleted (the cloud store was unreachable — the sign-in is still stored).`);
     for (const store of ['google', 'site'] as const) {
       if (getCookieStoreOwner(store) === revokedOwner) releaseCookieStoreOwner(store);
     }
@@ -2262,7 +2310,7 @@ export async function startServer() {
     // pending (it is NOT consumed by the refused attempt).
     const asker = pendingQuestionOwner(questionId);
     if (asker !== null && asker !== ownerKeyForPairing(resolvePairingId(req))) {
-      return res.status(403).json({ success: false, error: 'This question belongs to another browser.' });
+      return res.status(403).json({ success: false, error: 'এই প্রশ্নটি অন্য ব্রাউজারের — যে ব্রাউজার/অ্যাকাউন্টে চ্যাটটি তৈরি, সেখান থেকে উত্তর দিন।' });
     }
     const resolved = resolvePendingQuestion(questionId, {
       answers: toStringArrayMap(body.answers),
@@ -2296,7 +2344,7 @@ export async function startServer() {
     const callerOwnerKey = ownerKeyForPairing(callerPairingId);
     if (!ensureSessionAccess(sessionId, callerOwnerKey)
       && !canOwnerCancelRevokedWork(callerPairingId, getSessionOwner(sessionId))) {
-      return res.status(403).json({ success: false, error: 'This chat belongs to another browser.' });
+      return res.status(403).json({ success: false, error: 'এই চ্যাটটি অন্য ব্রাউজার বা অন্য Google অ্যাকাউন্টের — সেই অ্যাকাউন্টে সাইন ইন করুন, অথবা নতুন চ্যাট শুরু করুন।' });
     }
     cancelTurn(sessionId, turnId || undefined);
     res.json({ success: true });
@@ -2444,7 +2492,7 @@ export async function startServer() {
       if (!sessionId || !action) return res.status(400).json({ success: false, error: 'sessionId and action are required' });
       // S18-H8: a pairing may only drive a live session it opened.
       if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
-        return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
+        return res.status(403).json({ success: false, error: 'এই লাইভ ব্রাউজার সেশনটি অন্য ব্রাউজারের — নিজের ব্রাউজার থেকে আবার খুলুন।' });
       }
       // 'pause'/'resume' are NOT worker /action verbs — they go through the
       // worker's dedicated /pause endpoint (Take over / Give back to agent).
@@ -2494,7 +2542,7 @@ export async function startServer() {
       if (!sessionId || !event.type) return res.status(400).json({ success: false, error: 'sessionId and event type are required' });
       // S18-H8: a pairing may only type/click in a live session it opened.
       if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
-        return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
+        return res.status(403).json({ success: false, error: 'এই লাইভ ব্রাউজার সেশনটি অন্য ব্রাউজারের — নিজের ব্রাউজার থেকে আবার খুলুন।' });
       }
       // R1 M5: allowlist + per-type field shape — unknown event types
       // and malformed payloads are 400 here, never forwarded to the
@@ -2521,7 +2569,7 @@ export async function startServer() {
       if (!sessionId) return res.status(400).json({ success: false, error: 'sessionId is required' });
       // S18-H8: a pairing may only close a live session it opened.
       if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
-        return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
+        return res.status(403).json({ success: false, error: 'এই লাইভ ব্রাউজার সেশনটি অন্য ব্রাউজারের — নিজের ব্রাউজার থেকে আবার খুলুন।' });
       }
       await closeLiveSession(sessionId);
       res.json({ success: true });
@@ -2540,7 +2588,7 @@ export async function startServer() {
       if (!sessionId) return res.status(400).json({ success: false, error: 'sessionId is required' });
       // S18-H8: a pairing may only watch a live session it opened.
       if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
-        return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
+        return res.status(403).json({ success: false, error: 'এই লাইভ ব্রাউজার সেশনটি অন্য ব্রাউজারের — নিজের ব্রাউজার থেকে আবার খুলুন।' });
       }
       const frame = await getLiveFrame(sessionId);
       // R1 L5: the worker frame endpoint returns raw JPEG bytes, so it
@@ -2569,7 +2617,7 @@ export async function startServer() {
       if (!sessionId) return res.status(400).json({ success: false, error: 'sessionId is required' });
       // S18-H8: a pairing may only watch a live session it opened.
       if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
-        return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
+        return res.status(403).json({ success: false, error: 'এই লাইভ ব্রাউজার সেশনটি অন্য ব্রাউজারের — নিজের ব্রাউজার থেকে আবার খুলুন।' });
       }
       const snapshot = await getLiveSnapshot(sessionId);
       res.json({ success: true, ...snapshot });
@@ -2595,7 +2643,7 @@ export async function startServer() {
       // S18-H8: navigation history is that session's browsing — a
       // pairing may only read a live session it opened.
       if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
-        return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
+        return res.status(403).json({ success: false, error: 'এই লাইভ ব্রাউজার সেশনটি অন্য ব্রাউজারের — নিজের ব্রাউজার থেকে আবার খুলুন।' });
       }
       const history = await getLiveHistory(sessionId);
       res.json({ success: true, ...history });
@@ -2652,7 +2700,7 @@ export async function startServer() {
       // S18-H8: find reads that session's page — a pairing may only
       // search a live session it opened.
       if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
-        return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
+        return res.status(403).json({ success: false, error: 'এই লাইভ ব্রাউজার সেশনটি অন্য ব্রাউজারের — নিজের ব্রাউজার থেকে আবার খুলুন।' });
       }
       const found = await liveFindText(sessionId, query, index);
       res.json({ success: true, ...found });
@@ -2672,7 +2720,7 @@ export async function startServer() {
       if (!sessionId) return res.status(400).json({ success: false, error: 'sessionId is required' });
       // S18-H8: same owner check as /find.
       if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
-        return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
+        return res.status(403).json({ success: false, error: 'এই লাইভ ব্রাউজার সেশনটি অন্য ব্রাউজারের — নিজের ব্রাউজার থেকে আবার খুলুন।' });
       }
       await liveClearFind(sessionId);
       res.json({ success: true });
@@ -2693,7 +2741,7 @@ export async function startServer() {
       // S18-H8: page text is that session's browsing — a pairing may
       // only read a live session it opened.
       if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
-        return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
+        return res.status(403).json({ success: false, error: 'এই লাইভ ব্রাউজার সেশনটি অন্য ব্রাউজারের — নিজের ব্রাউজার থেকে আবার খুলুন।' });
       }
       const page = await livePageText(sessionId);
       res.json({ success: true, ...page });
@@ -2717,7 +2765,7 @@ export async function startServer() {
       // S18-H8: an upload lands a file on that session's page — a
       // pairing may only upload to a live session it opened.
       if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
-        return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
+        return res.status(403).json({ success: false, error: 'এই লাইভ ব্রাউজার সেশনটি অন্য ব্রাউজারের — নিজের ব্রাউজার থেকে আবার খুলুন।' });
       }
       // Reject oversize files before the worker ever sees them — the
       // worker's express.json limit is 1 MB and the cap is 500 KB.
@@ -2755,7 +2803,7 @@ export async function startServer() {
       // S18-H8: downloads are that session's files — a pairing may only
       // list a live session it opened.
       if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
-        return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
+        return res.status(403).json({ success: false, error: 'এই লাইভ ব্রাউজার সেশনটি অন্য ব্রাউজারের — নিজের ব্রাউজার থেকে আবার খুলুন।' });
       }
       const downloads = await listLiveDownloads(sessionId);
       res.json({ success: true, downloads });
@@ -2775,7 +2823,7 @@ export async function startServer() {
       if (!sessionId || !downloadId) return res.status(400).json({ success: false, error: 'sessionId and downloadId are required' });
       // S18-H8: same owner check as the downloads list.
       if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
-        return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
+        return res.status(403).json({ success: false, error: 'এই লাইভ ব্রাউজার সেশনটি অন্য ব্রাউজারের — নিজের ব্রাউজার থেকে আবার খুলুন।' });
       }
       // R2-P3-S08-L4: if the client disconnects while queued/running,
       // drop/abort the transfer instead of holding the single
@@ -2836,7 +2884,7 @@ export async function startServer() {
       // S18-H8: cookies are that session's signed-in identity — a
       // pairing may only harvest a live session it opened.
       if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
-        return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
+        return res.status(403).json({ success: false, error: 'এই লাইভ ব্রাউজার সেশনটি অন্য ব্রাউজারের — নিজের ব্রাউজার থেকে আবার খুলুন।' });
       }
       const cookies = await getLiveSessionCookies(sessionId);
       res.json({ success: true, sessionId, count: cookies.length, cookies });
@@ -2870,7 +2918,7 @@ export async function startServer() {
       // S18-H8: injecting cookies signs the session in as someone — a
       // pairing may only inject into a live session it opened.
       if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
-        return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
+        return res.status(403).json({ success: false, error: 'এই লাইভ ব্রাউজার সেশনটি অন্য ব্রাউজারের — নিজের ব্রাউজার থেকে আবার খুলুন।' });
       }
       const result = await setLiveSessionCookies(sessionId, cookies as Array<{ name: string; value: string; domain?: string; path?: string }>);
       res.json({ success: true, sessionId, ...result });
@@ -2904,7 +2952,7 @@ export async function startServer() {
       // S18-H8: popups are that session's browsing — a pairing may only
       // list a live session it opened.
       if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
-        return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
+        return res.status(403).json({ success: false, error: 'এই লাইভ ব্রাউজার সেশনটি অন্য ব্রাউজারের — নিজের ব্রাউজার থেকে আবার খুলুন।' });
       }
       const popups = await listLivePopups(sessionId);
       res.json({ success: true, sessionId, popups });
@@ -2926,7 +2974,7 @@ export async function startServer() {
       // S18-H8: only the opener's owner may adopt its popup.
       const owner = ownerKeyForPairing(resolvePairingId(req));
       if (!canAccessLiveSession(sessionId, owner)) {
-        return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
+        return res.status(403).json({ success: false, error: 'এই লাইভ ব্রাউজার সেশনটি অন্য ব্রাউজারের — নিজের ব্রাউজার থেকে আবার খুলুন।' });
       }
       const adopted = await adoptLiveSession(popupSessionId, sessionId, owner);
       // R3 L-2: forward the opener's secondary flag — a popup adopted
@@ -2955,7 +3003,7 @@ export async function startServer() {
       // S18-H8: permission requests are that session's browsing — a
       // pairing may only read a live session it opened.
       if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
-        return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
+        return res.status(403).json({ success: false, error: 'এই লাইভ ব্রাউজার সেশনটি অন্য ব্রাউজারের — নিজের ব্রাউজার থেকে আবার খুলুন।' });
       }
       const permissions = await listLivePermissions(sessionId);
       res.json({ success: true, sessionId, permissions });
@@ -2979,7 +3027,7 @@ export async function startServer() {
       // S18-H8: answering a permission grants it to that session's page
       // — a pairing may only decide for a live session it opened.
       if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
-        return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
+        return res.status(403).json({ success: false, error: 'এই লাইভ ব্রাউজার সেশনটি অন্য ব্রাউজারের — নিজের ব্রাউজার থেকে আবার খুলুন।' });
       }
       const result = await decideLivePermission(sessionId, requestId, allow);
       res.json({ success: true, sessionId, ...result });
@@ -3005,7 +3053,7 @@ export async function startServer() {
       // S18-H8: the article is that session's browsing — a pairing
       // may only read a live session it opened.
       if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
-        return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
+        return res.status(403).json({ success: false, error: 'এই লাইভ ব্রাউজার সেশনটি অন্য ব্রাউজারের — নিজের ব্রাউজার থেকে আবার খুলুন।' });
       }
       const reader = await liveReaderText(sessionId);
       res.json({ success: true, ...reader });
@@ -3028,7 +3076,7 @@ export async function startServer() {
       // S18-H8: the page text is that session's browsing — a pairing
       // may only translate a live session it opened.
       if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
-        return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
+        return res.status(403).json({ success: false, error: 'এই লাইভ ব্রাউজার সেশনটি অন্য ব্রাউজারের — নিজের ব্রাউজার থেকে আবার খুলুন।' });
       }
       const translated = await translateLivePage(sessionId, targetLang);
       res.json({ success: true, ...translated });
@@ -3049,7 +3097,7 @@ export async function startServer() {
       // S18-H8: the PDF is that session's page — a pairing may only
       // print a live session it opened.
       if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
-        return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
+        return res.status(403).json({ success: false, error: 'এই লাইভ ব্রাউজার সেশনটি অন্য ব্রাউজারের — নিজের ব্রাউজার থেকে আবার খুলুন।' });
       }
       // R2-P3-S08-L4: client-disconnect signal, as on the download route.
       const pdfAbort = new AbortController();
@@ -3104,7 +3152,7 @@ export async function startServer() {
       // S18-H8: the viewport is that session's page — a pairing may
       // only resize a live session it opened.
       if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
-        return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
+        return res.status(403).json({ success: false, error: 'এই লাইভ ব্রাউজার সেশনটি অন্য ব্রাউজারের — নিজের ব্রাউজার থেকে আবার খুলুন।' });
       }
       let w = DESKTOP_VIEWPORT.width;
       let h = DESKTOP_VIEWPORT.height;
@@ -3154,7 +3202,7 @@ export async function startServer() {
       // S18-H8: ad-blocking changes what that session's page loads —
       // a pairing may only toggle it for a live session it opened.
       if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
-        return res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
+        return res.status(403).json({ success: false, error: 'এই লাইভ ব্রাউজার সেশনটি অন্য ব্রাউজারের — নিজের ব্রাউজার থেকে আবার খুলুন।' });
       }
       const result = await liveSetAdBlock(sessionId, enabled);
       res.json({ success: true, sessionId, ...result });
@@ -3180,7 +3228,7 @@ export async function startServer() {
     // S18-H8: a pairing may only watch a live session it opened.
     const streamOwner = ownerKeyForPairing(resolvePairingId(req));
     if (!canAccessLiveSession(sessionId, streamOwner)) {
-      res.status(403).json({ success: false, error: 'This live browser session belongs to another browser.' });
+      res.status(403).json({ success: false, error: 'এই লাইভ ব্রাউজার সেশনটি অন্য ব্রাউজারের — নিজের ব্রাউজার থেকে আবার খুলুন।' });
       return;
     }
     // Render Free worker sleeps after 15 min idle: wait for it to wake
@@ -6143,7 +6191,7 @@ service cloud.firestore {
       const counts = await refreshCatalog(ownerKeyForPairing(resolvePairingId(req)), await googleSubForRequest(req));
       res.json({ success: true, ...counts, catalog: catalogStatus() });
     } catch (err: unknown) {
-      res.status(500).json({ success: false, error: err instanceof Error ? err.message : 'Catalog refresh failed.' });
+      res.status(500).json({ success: false, error: errMsg(err, 'Catalog refresh failed.') });
     }
   }));
 
@@ -6468,7 +6516,7 @@ service cloud.firestore {
     }
     const owner = ownerKeyForPairing(resolvePairingId(req));
     if (!ensureSessionAccess(sessionId, owner)) {
-      return res.status(403).json({ error: 'This chat belongs to another browser.' });
+      return res.status(403).json({ error: 'এই চ্যাটটি অন্য ব্রাউজার বা অন্য Google অ্যাকাউন্টের — সেই অ্যাকাউন্টে সাইন ইন করুন, অথবা নতুন চ্যাট শুরু করুন।' });
     }
     // R2P1-S22-L1: throttled after the gate (see above).
     if (!jobCreateAllowed(req)) {
@@ -6670,7 +6718,7 @@ service cloud.firestore {
       // namespace — transcribe used to attribute every key to the
       // caller and send with no usable/budget/reserve check at all.
       const groqKeys = await listProviderKeyDescriptors('groq', owner, { googleSub });
-      if (!groqKeys.length) return res.status(400).json({ error: 'No Groq key configured (GROQ_API_KEYS env). Voice transcription needs a free Groq key.' });
+      if (!groqKeys.length) return res.status(400).json({ error: 'কথা শুনে লেখার জন্য Keys ট্যাবে নিজের Groq API key যোগ করুন — অন্য key দিয়ে এই কাজ হবে না।' });
       const audioBody: unknown = req.body;
       if (!(audioBody instanceof Buffer) || audioBody.length === 0) return res.status(400).json({ error: 'No audio received.' });
       let lastError: { status: number; message: string } | null = null;
@@ -6795,7 +6843,10 @@ service cloud.firestore {
         return;
       }
       voiceSpeakAfterFreeTierGate(req, res);
-    }).catch(() => voiceSpeakAfterFreeTierGate(req, res));
+    }).catch((err: unknown) => {
+      console.warn('[free-tier-gate] voice gate failed, failing closed:', scrubKeyMaterial(errMsg(err)).slice(0, 200));
+      res.status(403).json({ success: false, error: FREE_TIER_VOICE_MESSAGE_BN, code: 'FREE_TIER_DISABLED', messageBn: FREE_TIER_VOICE_MESSAGE_BN });
+    });
   });
   function voiceSpeakAfterFreeTierGate(req: Request, res: Response): void {
     // S18-M3 (R1): a voice turn records into the named conversation —
@@ -7590,7 +7641,9 @@ service cloud.firestore {
   app.get('/api/skills', (_req, res) => {
     cachedSkillsPayload ??= Buffer.from(
       JSON.stringify({
-        skills: CODING_SKILLS_REGISTRY,
+        // Pass1 A21-M1: slim list (name/category/description); full
+        // text is per-skill via /api/skills/:name.
+        skills: CODING_SKILLS_REGISTRY.map(({ name, category, description }) => ({ name, category, description })),
         tools: serverTools.map((t) => ({
           name: t.name,
           description: t.description,
@@ -7599,14 +7652,16 @@ service cloud.firestore {
       }),
       'utf-8',
     );
+    res.setHeader('Cache-Control', 'public, max-age=300');
     res.type('application/json').send(cachedSkillsPayload);
   });
 
-  app.get('/api/skills/:name', (req, res) => {
+  app.get('/api/skills/:name', toAsyncHandler(async (req, res) => {
     const skill = getSkillByName(req.params.name);
     if (!skill) return res.status(404).json({ error: 'Skill not found' });
-    res.json(skill);
-  });
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.json(await inlineSkillFullText(skill));
+  }));
 
   // Code Execution Sandbox endpoint — owner-only (R1 C-3, same hole as
   // /api/tools/bash in a different shape: the snippet runs as a real

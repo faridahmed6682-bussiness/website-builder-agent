@@ -49,6 +49,8 @@
 // throws immediately so the caller falls back, instead of paying
 // for doomed attempts against a wall already hit.
 import { readGeminiKeysFromStores, recordModelFailure, recordModelSuccess, isModelParkedOrCoolingDown } from './modelChain.ts';
+import { readCappedBodyTextOrThrow } from './cappedBody.ts';
+import { scrubKeyMaterial } from './keyScrub.ts';
 import { isKeyPoolReadFailed, KEY_POOL_READ_FAILED_CODE } from './userKeyPools.ts';
 
 export const DECISION_MODEL_ID = 'gemini-decision-1';
@@ -269,7 +271,7 @@ export async function decideWithGemini(opts: {
     // failure (rotates like a fetch failure).
     let text: string;
     try {
-      text = await res.text();
+      text = await readCappedBodyTextOrThrow(res, 256 * 1024, 'decision response');
     } catch (e) {
       clearTimeout(timer);
       const timedOut = e instanceof Error && e.name === 'AbortError';

@@ -100,11 +100,11 @@ const hangUntilAbort: Handler = (_s, init) => new Promise<never>((_resolve, reje
 });
 
 // --- M1: vision floors cannot resolve to Hydrogen ---------------------------
-await check('M1: browser/gemma vision chains floor at auto:fast, never auto:smart', () => {
+await check('M1: browser/gemma vision chains have no auto floor (vision-capable only)', () => {
   assert.ok(!vision.browserVisionChain().includes('auto:smart'), `browserVisionChain: ${vision.browserVisionChain().join(',')}`);
   assert.ok(!vision.gemmaVisionChain().includes('auto:smart'), `gemmaVisionChain: ${vision.gemmaVisionChain().join(',')}`);
-  assert.strictEqual(vision.browserVisionChain().at(-1), 'auto:fast');
-  assert.strictEqual(vision.gemmaVisionChain().at(-1), 'auto:fast');
+  assert.ok(!vision.browserVisionChain().some((m) => m.startsWith('auto:')));
+  assert.ok(!vision.gemmaVisionChain().some((m) => m.startsWith('auto:')));
 });
 
 await check('M1: vision chain failover never fetches Hydrogen', async () => {

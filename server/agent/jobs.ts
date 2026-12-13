@@ -13,6 +13,7 @@
 // (termux-wake-lock). For reliable overnight builds, Termux is the better
 // host; Render is fine for short jobs while the service is awake.
 import crypto from 'crypto';
+import { scrubKeyMaterial } from './keyScrub.ts';
 import fs from 'fs/promises';
 import path from 'path';
 import { newSessionId, ownerMatches } from './sessionOwnership.ts';
@@ -578,7 +579,7 @@ async function pump(): Promise<void> {
         job.status = 'failed';
         job.error = 'Cancelled by the user.';
         job.finishedAt = Date.now();
-        await saveJobs().catch((e: unknown) => { console.error('[jobs] Failed to persist job state:', e); });
+        await saveJobs().catch((e: unknown) => { console.error('[jobs] Failed to persist job state:', scrubKeyMaterial(e instanceof Error ? e.message : String(e))); });
         continue;
       }
       // R2-P1-S07-H1: never start a queued job whose pairing was
@@ -589,7 +590,7 @@ async function pump(): Promise<void> {
         job.status = 'failed';
         job.error = 'Cancelled: the browser pairing that queued this job was revoked by the owner.';
         job.finishedAt = Date.now();
-        await saveJobs().catch((e: unknown) => { console.error('[jobs] Failed to persist job state:', e); });
+        await saveJobs().catch((e: unknown) => { console.error('[jobs] Failed to persist job state:', scrubKeyMaterial(e instanceof Error ? e.message : String(e))); });
         continue;
       }
       job.status = 'working';
@@ -597,7 +598,7 @@ async function pump(): Promise<void> {
       job.note = undefined;
       // saveJobs throws on failure now; inside the pump a failed persist
       // must be logged, not fatal — the job itself still runs.
-      await saveJobs().catch((e: unknown) => { console.error('[jobs] Failed to persist job state:', e); });
+      await saveJobs().catch((e: unknown) => { console.error('[jobs] Failed to persist job state:', scrubKeyMaterial(e instanceof Error ? e.message : String(e))); });
       let requeuedSessionBusy = false;
       try {
         const result = await runner(job);
@@ -661,11 +662,11 @@ async function pump(): Promise<void> {
           job.status = 'failed';
           job.error = job.cancelRequested
             ? 'Cancelled by the user.'
-            : message.slice(0, 500);
+            : scrubKeyMaterial(message).slice(0, 500);
         }
       }
       if (!requeuedSessionBusy) job.finishedAt = Date.now();
-      await saveJobs().catch((e: unknown) => { console.error('[jobs] Failed to persist job state:', e); });
+      await saveJobs().catch((e: unknown) => { console.error('[jobs] Failed to persist job state:', scrubKeyMaterial(e instanceof Error ? e.message : String(e))); });
     }
   } finally {
     workerRunning = false;

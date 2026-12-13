@@ -61,7 +61,8 @@ export function distCacheControl(filePath: string, distPath: string): string | n
  * `image-<uuid>.<ext>` (nexusTools) and `img_<uuid>.<ext>`
  * (geminiService default). Anything else may be overwritten. */
 export function isUuidGeneratedName(name: string): boolean {
-  return /^(?:image-|img_)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:\.[a-z0-9]+)?$/i.test(
+  // Pass1 A16-L1: current names are image-<8hex-sessionTag>-<uuid>.<ext>.
+  return /^(?:image-(?:[0-9a-f]{8}|shared)-|image-|img_)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:\.[a-z0-9]+)?$/i.test(
     baseName(name),
   );
 }
@@ -97,4 +98,5 @@ export function distStaticSetHeaders(
 /** express.static `setHeaders` for the /generated mount. */
 export function generatedStaticSetHeaders(res: HeaderSink, filePath: string): void {
   res.setHeader('Cache-Control', generatedCacheControl(filePath));
+  res.setHeader('X-Content-Type-Options', 'nosniff');
 }

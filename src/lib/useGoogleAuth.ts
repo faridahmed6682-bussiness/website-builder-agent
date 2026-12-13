@@ -202,15 +202,15 @@ function popupErrorMessage(err: unknown): string {
   switch (code) {
     case 'auth/popup-closed-by-user':
     case 'auth/cancelled-popup-request':
-      return 'Google sign-in was closed before finishing — try again.';
+      return 'Google সাইন ইন শেষ হওয়ার আগেই বন্ধ হয়ে গেছে — আবার চেষ্টা করুন।';
     case 'auth/popup-blocked':
-      return 'The Google sign-in popup was blocked — allow popups for this site and try again.';
+      return 'Google সাইন ইন-এর পপআপ আটকে গেছে — এই সাইটের জন্য পপআপ চালু করে আবার চেষ্টা করুন।';
     case 'auth/unauthorized-domain':
-      return 'This site is not authorised for Google sign-in in Firebase yet — add its domain under Firebase Authentication → Settings → Authorised domains.';
+      return 'এই সাইটে Google সাইন ইন এখনো চালু হয়নি — সাইটের মালিককে জানান, অথবা সাইন ইন ছাড়াই ফ্রি সার্ভিস ব্যবহার করুন।';
     case 'auth/network-request-failed':
-      return 'Google sign-in failed — check the network connection and try again.';
+      return 'Google সাইন ইন হয়নি — ইন্টারনেট সংযোগ দেখে আবার চেষ্টা করুন।';
     default:
-      return err instanceof Error ? err.message : 'Google sign-in failed.';
+      return 'Google সাইন ইন হয়নি — আবার চেষ্টা করুন।';
   }
 }
 
@@ -372,7 +372,7 @@ export function useGoogleAuth(): GoogleAuthState {
       // A Firebase popup error carries a machine code — map it to a
       // readable message; a server error already carries its message.
       const code = isRecord(err) ? asString(err.code) : undefined;
-      setError(code && code.startsWith('auth/') ? popupErrorMessage(err) : err instanceof Error ? err.message : 'Google sign-in failed.');
+      setError(code && code.startsWith('auth/') ? popupErrorMessage(err) : 'Google সাইন ইন হয়নি — আবার চেষ্টা করুন।');
     } finally {
       setSigningIn(false);
     }

@@ -547,10 +547,16 @@ export default function App() {
   const [freeTierStatus, setFreeTierStatus] = useState<FreeTierStatus | null>(null);
   useEffect(() => {
     let cancelled = false;
-    void fetchFreeTierStatus().then((status) => {
-      if (!cancelled && status) setFreeTierStatus(status);
-    });
-    return () => { cancelled = true; };
+    const load = () => {
+      void fetchFreeTierStatus().then((status) => {
+        if (!cancelled) setFreeTierStatus(status);
+      });
+    };
+    load();
+    // Pass1 A29-H3: refresh — a kill-switch flip mid-session must
+    // retire the promise, not leave it up all session.
+    const timer = setInterval(load, 60_000);
+    return () => { cancelled = true; clearInterval(timer); };
   }, []);
   const [currentActiveKeyInfo, setCurrentActiveKeyInfo] = useState<KeyMetadata | null>(null);
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
@@ -2911,6 +2917,8 @@ export default function App() {
         callbacks.onAskQuestion,
       );
     } catch (err: unknown) {
+      // Pass1 A16-L3: a failed turn keeps the attachment for retry.
+      if (imageForThisTurn) setAttachedImage(imageForThisTurn);
       handleTurnStreamError(err);
     } finally {
       const wasDetached = detachOnlyAbortRef.current || isPageUnloadingRef.current;
@@ -4530,7 +4538,7 @@ export default function App() {
               <input
                 ref={imageInputRef}
                 type="file"
-                accept="image/*"
+                accept="image/jpeg,image/png,image/webp,image/gif"
                 className="hidden"
                 onChange={(e) => {
                   const file = e.target.files?.[0];
@@ -4552,7 +4560,9 @@ export default function App() {
                   reader.onload = () => {
                     const img = new Image();
                     img.onerror = () => {
-                      setError('ছবিটি খোলা যায়নি — ফাইলটি নষ্ট বা সমর্থিত ফরম্যাট নয়, অন্য একটি ছবি চেষ্টা করুন।');
+                      setError(/heic|heif/i.test(file.type + file.name)
+                        ? 'HEIC ছবি এই ব্রাউজারে খোলে না — ছবিটা JPG/PNG করে আবার পাঠান।'
+                        : 'ছবিটি খোলা যায়নি — ফাইলটি নষ্ট বা সমর্থিত ফরম্যাট নয় (JPG/PNG/WebP/GIF পাঠান)।');
                     };
                     img.onload = () => {
                       // R2-P3-S24-L6: zero-dimension images (e.g. an
@@ -4567,7 +4577,12 @@ export default function App() {
                       canvas.width = dims.width;
                       canvas.height = dims.height;
                       const ctx = canvas.getContext('2d');
-                      if (ctx) ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+                      if (ctx) {
+                        // White background: transparent PNG/SVG must not turn black in JPEG.
+                        ctx.fillStyle = '#ffffff';
+                        ctx.fillRect(0, 0, canvas.width, canvas.height);
+                        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+                      }
                       const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
                       const base64 = base64FromDataUrl(dataUrl);
                       if (!base64) {
@@ -4624,7 +4639,7 @@ export default function App() {
                   // of a dead call panel.
                   if (!liveCallMode && keysCountKnown && activeKeysCount === 0
                     && googleAuth.user?.role !== 'admin') {
-                    setError('লাইভ কল নিজের Gemini API key ছাড়া চলবে না — Keys ট্যাবে নিজের ফ্রি key যোগ করুন, অথবা লিখে মেসেজ পাঠান (ফ্রি টার্নের সীমা নেই)।');
+                    setError('লাইভ কল ফ্রি সার্ভিসে চলবে না — Keys ট্যাবে নিজের Gemini API key যোগ করুন, অথবা লিখে মেসেজ পাঠান।');
                     return;
                   }
                   setLiveCallMode((v) => !v);
@@ -4670,7 +4685,7 @@ export default function App() {
             {lastUsage && (
               <div className="flex justify-center">
                 <span className="text-[10px] text-slate-500">
-                  This turn: {lastUsage.requests ?? 0} requests · {(lastUsage.inputTokens ?? 0).toLocaleString()} in / {(lastUsage.outputTokens ?? 0).toLocaleString()} out tokens · $0.00 — free tiers only
+                  This turn: {lastUsage.requests ?? 0} requests · {(lastUsage.inputTokens ?? 0).toLocaleString()} in / {(lastUsage.outputTokens ?? 0).toLocaleString()} out tokens · ফ্রি সীমার মধ্যে হলে $0 (paid key-এর হিসাব আলাদা)
                 </span>
               </div>
             )}

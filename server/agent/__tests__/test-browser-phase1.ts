@@ -581,10 +581,10 @@ await check('M2: start/action/input/close/frame routes are owner-checked (sliced
   // pairing key goes into startLiveSession, which enforces the cap).
   const guards: Array<[string, string, string, string?]> = [
     ["app.post('/api/browser/live/start'", "app.post('/api/browser/live/action'", 'ownerKeyForPairing(resolvePairingId(req))', 'startLiveSession('],
-    ["app.post('/api/browser/live/action'", "app.post('/api/browser/live/input'", 'canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))', 'belongs to another browser'],
-    ["app.post('/api/browser/live/input'", "app.post('/api/browser/live/close'", 'canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))', 'belongs to another browser'],
-    ["app.post('/api/browser/live/close'", "app.get('/api/browser/live/frame'", 'canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))', 'belongs to another browser'],
-    ["app.get('/api/browser/live/frame'", "app.get('/api/browser/live/history'", 'canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))', 'belongs to another browser'],
+    ["app.post('/api/browser/live/action'", "app.post('/api/browser/live/input'", 'canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))', 'অন্য ব্রাউজারের'],
+    ["app.post('/api/browser/live/input'", "app.post('/api/browser/live/close'", 'canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))', 'অন্য ব্রাউজারের'],
+    ["app.post('/api/browser/live/close'", "app.get('/api/browser/live/frame'", 'canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))', 'অন্য ব্রাউজারের'],
+    ["app.get('/api/browser/live/frame'", "app.get('/api/browser/live/history'", 'canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))', 'অন্য ব্রাউজারের'],
   ];
   for (const [start, end, mustHave, alsoHave] of guards) {
     const from = serverSrc.indexOf(start);
@@ -602,7 +602,7 @@ await check('M2: the SSE stream route is owner-checked (sliced at the next route
   assert.ok(from >= 0 && to > from, 'cannot slice the /stream handler');
   const handler = serverSrc.slice(from, to);
   assert.ok(handler.includes('canAccessLiveSession(sessionId, streamOwner)'), '/stream must check the session owner (S18-H8)');
-  assert.ok(handler.includes('belongs to another browser'), '/stream must refuse a foreign session with 403');
+  assert.ok(handler.includes('অন্য ব্রাউজারের'), '/stream must refuse a foreign session with 403');
 });
 
 await check('L6: GET /api/browser/live/status exists, is owner-scoped, and reuses pingWorker', () => {

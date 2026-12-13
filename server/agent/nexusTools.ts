@@ -35,6 +35,8 @@ import { recordBrowseJob, getBrowseJob } from './browseJobRegistry.ts';
 import { parseBoltActions, BoltActionRunner, normalizeBoltAction } from './boltActions.ts';
 import { importedRepoIdsInUse } from './importUseRegistry.ts';
 import { isValidGitBranchName } from './repoWork.ts';
+import { scrubKeyMaterial } from './keyScrub.ts';
+import { readBodyCapped, reserveGeneratedSlot, saveGeneratedImage, generatedSessionTag, slicePrompt } from './generatedImages.ts';
 
 // ---------------------------------------------------------------------------
 // Types for tool arguments/results + small narrowing helpers.
@@ -76,8 +78,8 @@ function scrubSecret(text: string, secret: string): string {
 
 /** Error message for a caught value (Octokit errors also carry .status). */
 function errMsg(err: unknown): string {
-  if (err instanceof Error) return err.message;
-  if (typeof err === 'string') return err;
+  if (err instanceof Error) return scrubKeyMaterial(err.message);
+  if (typeof err === 'string') return scrubKeyMaterial(err);
   if (typeof err === 'number' || typeof err === 'boolean' || typeof err === 'bigint') return String(err);
   return 'Unknown error';
 }
@@ -1000,7 +1002,7 @@ export const nexusTools: FunctionDeclaration[] = [
   },
   {
     name: 'generate_image_pollinations',
-    description: 'Generate one image with Pollinations (free, no key, Flux model). Saves it under public/generated/ and returns its URL.',
+    description: 'Generate one image with Pollinations (free, no key, Flux model). The prompt is sent to image.pollinations.ai in the URL — never put secrets in it. Saves under public/generated/ plus a copy in the session project (generated/) and returns imageUrl + projectPath; reference projectPath from built sites so the image survives deploy.',
     parameters: { type: Type.OBJECT, properties: {
       prompt: S('Image prompt (trimmed to 300 chars).'),
       width: I('Width in px (default 512).'), height: I('Height in px (default 512).'),
@@ -2724,11 +2726,15 @@ async function execReadPage(args: ToolArgs): Promise<ToolResult> {
 }
 
 async function execGenerateImage(args: ToolArgs, execCtx?: LiveExecCtx): Promise<ToolResult> {
-  const prompt = toolString(args.prompt, '').trim().slice(0, 300);
+  const rawPrompt = toolString(args.prompt, '').trim();
+  const { text: prompt, truncated: promptTruncated } = slicePrompt(rawPrompt, 300);
   if (!prompt) return { error: 'generate_image_pollinations needs a prompt.' };
-  // L8: integer dimensions only (floats were passed through).
-  const width = Math.min(Math.max(Math.trunc(Number(args.width)) || 512, 64), 1024);
-  const height = Math.min(Math.max(Math.trunc(Number(args.height)) || 512, 64), 1024);
+  const reqW = Math.trunc(Number(args.width)) || 512;
+  const reqH = Math.trunc(Number(args.height)) || 512;
+  const width = Math.min(Math.max(reqW, 64), 1024);
+  const height = Math.min(Math.max(reqH, 64), 1024);
+  const release = reserveGeneratedSlot(generatedSessionTag(execCtx?.sessionId));
+  if (!release) return { error: 'Too many image generations in flight right now — wait for one to finish, then retry.' };
   try {
     const url = `https://image.pollinations.ai/prompt/${encodeURIComponent(prompt)}?width=${String(width)}&height=${String(height)}&model=flux&nologo=true`;
     const res = await fetch(url, {
@@ -2736,63 +2742,26 @@ async function execGenerateImage(args: ToolArgs, execCtx?: LiveExecCtx): Promise
       signal: AbortSignal.timeout(90000),
     });
     if (!res.ok) throw new Error(`Pollinations HTTP ${String(res.status)}`);
-    // L8: content-type must be an image, and the body is stream-capped
-    // (arrayBuffer buffered unbounded bytes and wrote any of them as a
-    // public .png).
     const contentType = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
-    const extByType: Record<string, string> = {
-      'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif',
+    if (!['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(contentType)) {
+      return { error: `Pollinations returned a non-image response (${contentType || 'no content-type'}). Try a different prompt.` };
+    }
+    const buf = await readBodyCapped(res);
+    const saved = await saveGeneratedImage(buf, { sessionId: execCtx?.sessionId });
+    const notes: string[] = [];
+    if (promptTruncated) notes.push(`prompt was truncated to 300 chars (was ${String(Array.from(rawPrompt).length)})`);
+    if (width !== reqW || height !== reqH) notes.push(`dimensions clamped to ${String(width)}x${String(height)} (requested ${String(reqW)}x${String(reqH)}, allowed 64-1024)`);
+    return {
+      success: true,
+      imageUrl: saved.imageUrl,
+      ...(saved.projectPath ? { projectPath: saved.projectPath } : {}),
+      width, height,
+      message: `Image generated: ${saved.imageUrl} (Pollinations, free, no key; ${String(width)}x${String(height)}).${saved.projectPath ? ` A copy is in the project at ${saved.projectPath} — reference that relative path from the built site so it survives deploy/export.` : ''}${notes.length ? ` Note: ${notes.join('; ')}.` : ''}`,
     };
-    const ext = extByType[contentType];
-    if (!ext) return { error: `Pollinations returned a non-image response (${contentType || 'no content-type'}). Try a different prompt.` };
-    const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
-    let buf: Buffer;
-    if (!res.body) {
-      buf = Buffer.from(await res.arrayBuffer());
-      if (buf.length > MAX_IMAGE_BYTES) return { error: 'Pollinations returned an image over the 10 MB cap.' };
-    } else {
-      const reader = res.body.getReader();
-      const chunks: Buffer[] = [];
-      let bytes = 0;
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        bytes += value.byteLength;
-        if (bytes > MAX_IMAGE_BYTES) return { error: 'Pollinations returned an image over the 10 MB cap.' };
-        chunks.push(Buffer.from(value));
-      }
-      buf = Buffer.concat(chunks);
-    }
-    if (buf.length < 1024) return { error: 'Pollinations returned an empty image. Try a different prompt.' };
-    const dir = path.resolve(process.cwd(), 'public/generated');
-    await fs.mkdir(dir, { recursive: true });
-    // Security audit 5: TTL prune (7d) + disk quota (500 files /
-    // 200 MB) so free image generation cannot fill the disk;
-    // filename is session-scoped by a hash of the session id.
-    const TTL_MS = 7 * 24 * 3600_000;
-    let totalBytes = 0;
-    let fileCount = 0;
-    for (const name of await fs.readdir(dir).catch(() => [] as string[])) {
-      const st = await fs.stat(path.join(dir, name)).catch(() => null);
-      if (!st?.isFile()) continue;
-      if (Date.now() - st.mtimeMs > TTL_MS) {
-        await fs.unlink(path.join(dir, name)).catch(() => {});
-        continue;
-      }
-      totalBytes += st.size;
-      fileCount += 1;
-    }
-    if (fileCount >= 500 || totalBytes + buf.length > 200 * 1024 * 1024) {
-      return { error: 'Generated-image storage is full right now — try again later.' };
-    }
-    const sessionTag = execCtx?.sessionId
-      ? crypto.createHash('sha256').update(execCtx.sessionId).digest('hex').slice(0, 8)
-      : 'shared';
-    const fileName = `image-${sessionTag}-${crypto.randomUUID()}.${ext}`;
-    await fs.writeFile(path.join(dir, fileName), buf);
-    return { success: true, message: `Image generated: /generated/${fileName} (Pollinations, free, no key).` };
   } catch (err: unknown) {
     return { error: errMsg(err) };
+  } finally {
+    release();
   }
 }
 
@@ -3217,6 +3186,8 @@ async function execBrowseVision(args: ToolArgs, execCtx?: LiveExecCtx): Promise<
       imageMime: 'image/jpeg',
       chain: visionChain,
       maxTokens: 2000,
+      ownerKey: ownerKeyForPairing(execCtx?.pairingId ?? null),
+      googleSub: execCtx?.googleSub ?? undefined,
     });
     let answer = (first.text || '').trim();
     if (isVisionRefusal(answer)) {
@@ -3227,6 +3198,8 @@ async function execBrowseVision(args: ToolArgs, execCtx?: LiveExecCtx): Promise<
         imageMime: 'image/jpeg',
         chain: gemmaVisionChain(),
         maxTokens: 2000,
+        ownerKey: ownerKeyForPairing(execCtx?.pairingId ?? null),
+        googleSub: execCtx?.googleSub ?? undefined,
       });
       answer = (retry.text || '').trim();
     }
@@ -3337,7 +3310,7 @@ async function execBrowseResume(args: ToolArgs, execCtx?: LiveExecCtx): Promise<
 export const MAX_LIVE_TABS = 4;
 
 type LiveTab = { id: string; url?: string; createdOnSecondary?: boolean };
-type LiveExecCtx = { sessionId?: string; pairingId?: string | null; liveSessionId?: string; liveSessionUrl?: string; liveSessions?: LiveTab[]; isCancelled?: () => boolean };
+type LiveExecCtx = { sessionId?: string; pairingId?: string | null; googleSub?: string | null; liveSessionId?: string; liveSessionUrl?: string; liveSessions?: LiveTab[]; isCancelled?: () => boolean };
 
 /** The turn's tab list, kept in sync with the legacy single-session fields
  * (liveSessionId/liveSessionUrl = the ACTIVE tab, for back-compat). */

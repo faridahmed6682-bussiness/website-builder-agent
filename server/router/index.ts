@@ -1771,7 +1771,7 @@ export function mountRouter(app: Express): void {
         });
         res.setHeader('X-Served-Model', model);
         res.setHeader('X-Served-Provider', provider);
-        res.setHeader('X-Served-Key', keyName);
+        res.setHeader('X-Served-Key', scrubKeyMaterial(String(keyName).replace(/[\r\n]+/g, ' ')).slice(0, 120));
         if (stream) {
           res.setHeader('Content-Type', 'text/event-stream');
           res.setHeader('Cache-Control', 'no-cache');
@@ -1902,7 +1902,7 @@ export function mountRouter(app: Express): void {
         // inventory lives behind the owner-threaded dashboard API.
         res.json(await routerStatusSummary());
       } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : 'Status failed';
+        const msg = scrubKeyMaterial(err instanceof Error ? err.message : 'Status failed');
         res.status(500).json({ error: { message: msg, type: 'server_error' } });
       }
     })();

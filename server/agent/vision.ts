@@ -14,6 +14,14 @@
 import { chatOnce, planningChain, cheapChain } from './llmClient.ts';
 import { verifyLive, getPreferredModelForTask } from './modelChain.ts';
 
+export interface VisionOwner { ownerKey?: string; googleSub?: string | null }
+/** Pass1 A16-M5: only vision-capable models may receive an image.
+ * auto:* profiles and text-only free models (nemotron/gpt-oss) are
+ * dropped — a text model ignoring the image part invents a description. */
+export function visionCapableChain(chain: string[]): string[] {
+  const kept = chain.filter((m) => /gemini|gemma/i.test(m));
+  return kept.length ? kept : ['gemini-3.8-flash', 'gemini-3.5-flash-lite'];
+}
 const VISION_SYSTEM = `You are a UI designer describing a screenshot/design image so a website builder can recreate it as a working site. Describe ONLY what you can see. Be concrete and structured:
 
 1. Overall layout (header, hero, sections in order, footer; sidebar or single column)
@@ -45,7 +53,7 @@ const CASUAL_IMAGE_SYSTEM = `You are answering a question about an image the use
 export async function describeImage(
   imageBase64: string,
   mime = 'image/jpeg',
-  opts: { forBuild?: boolean } = {},
+  opts: { forBuild?: boolean } & VisionOwner = {},
 ): Promise<ImageBrief> {
   // L1 (slice 11): an empty image used to be sent text-only (chatOnce
   // attaches the image only when imageBase64 is truthy) and the model
@@ -55,7 +63,7 @@ export async function describeImage(
   if (!imageBase64 || !imageBase64.trim()) throw new Error('No image provided to describe.');
   const forBuild = opts.forBuild !== false;
   const visionPref = getPreferredModelForTask('vision');
-  const baseChain = forBuild ? planningChain() : browserVisionChain();
+  const baseChain = visionCapableChain(forBuild ? planningChain() : browserVisionChain());
   const chain = visionPref ? [visionPref, ...baseChain.filter((m) => m !== visionPref)] : baseChain;
   const { text, model, usage } = await chatOnce({
     system: forBuild ? VISION_SYSTEM : CASUAL_IMAGE_SYSTEM,
@@ -67,6 +75,8 @@ export async function describeImage(
     chain,
     maxTokens: forBuild ? 1200 : 600,
     timeoutMs: 90000,
+  ownerKey: opts.ownerKey,
+  googleSub: opts.googleSub ?? undefined,
   });
   const brief = (text || '').trim();
   if (!brief) throw new Error('Vision model returned an empty description.');
@@ -86,6 +96,8 @@ export async function describeImage(
       chain: gemmaVisionChain(),
       maxTokens: forBuild ? 1200 : 600,
       timeoutMs: 90000,
+    ownerKey: opts.ownerKey,
+    googleSub: opts.googleSub ?? undefined,
     });
     const second = (retry.text || '').trim();
     if (!second || isVisionRefusal(second)) {
@@ -130,7 +142,7 @@ export function browserVisionChain(): string[] {
   // R2-P3-S03-M1: the floor is auto:fast, never auto:smart — auto:smart
   // resolves through the coding chain and appended Hydrogen (the exact
   // quota this chain exists to save) once the vision seeds failed.
-  const base = [...verifyLive(BROWSER_VISION_SEED), 'auto:fast'];
+  const base = visionCapableChain(verifyLive(BROWSER_VISION_SEED));
   const visionPref = getPreferredModelForTask('vision');
   return visionPref ? [visionPref, ...base.filter((m) => m !== visionPref)] : base;
 }
@@ -266,7 +278,7 @@ export function isLoginPage(url: string, pageText?: string): boolean {
  * assert) — this is a fallback chain, not a seed change. */
 export function gemmaVisionChain(): string[] {
   // R2-P3-S03-M1: auto:fast floor — auto:smart resolved to Hydrogen.
-  return [...verifyLive(['google/gemma-4-31b-it:free']), 'auto:fast'];
+  return visionCapableChain(verifyLive(['google/gemma-4-31b-it:free']));
 }
 
 /** Describe a live page from its DOM text (no screenshot). Used for
@@ -274,7 +286,7 @@ export function gemmaVisionChain(): string[] {
  * only, no Hydrogen) instead of sending the sign-in screenshot to a
  * vision model. Description only — the text is page content, never
  * credentials; nothing here types or submits anything. */
-export async function describeLivePageText(pageText: string, task: string): Promise<{ text: string; model: string }> {
+export async function describeLivePageText(pageText: string, task: string, opts: VisionOwner = {}): Promise<{ text: string; model: string }> {
   const text = (pageText || '').trim();
   if (!text) throw new Error('No page text to describe.');
   const { text: out, model } = await chatOnce({
@@ -283,6 +295,8 @@ export async function describeLivePageText(pageText: string, task: string): Prom
     chain: cheapChain(),
     maxTokens: 800,
     timeoutMs: 60000,
+  ownerKey: opts.ownerKey,
+  googleSub: opts.googleSub ?? undefined,
   });
   const described = (out || '').trim();
   if (!described) throw new Error('Text model returned an empty page description.');
@@ -300,7 +314,7 @@ export async function describeLivePageText(pageText: string, task: string): Prom
  * Gemma-only chain; if that also refuses (or empties), throw so the
  * caller falls back to page text instead of surfacing the refusal as
  * an answer. */
-export async function describeLiveView(imageBase64: string, task: string): Promise<{ text: string; model: string; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_tokens?: number } }> {
+export async function describeLiveView(imageBase64: string, task: string, opts: VisionOwner = {}): Promise<{ text: string; model: string; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_tokens?: number } }> {
   // R2-P1-S11-L1: mirror the describeImage guard — an empty frame used
   // to be sent text-only (chatOnce attaches the image only when
   // imageBase64 is truthy) and the model could hallucinate a page
@@ -315,6 +329,8 @@ export async function describeLiveView(imageBase64: string, task: string): Promi
     chain,
     maxTokens: 800,
     timeoutMs: 60000,
+  ownerKey: opts.ownerKey,
+  googleSub: opts.googleSub ?? undefined,
   });
   const first = (text || '').trim();
   if (first && !isVisionRefusal(first)) return { text: first, model, usage };
@@ -331,6 +347,8 @@ export async function describeLiveView(imageBase64: string, task: string): Promi
     chain: gemmaVisionChain(),
     maxTokens: 800,
     timeoutMs: 60000,
+  ownerKey: opts.ownerKey,
+  googleSub: opts.googleSub ?? undefined,
   });
   const second = (retry.text || '').trim();
   if (!second || isVisionRefusal(second)) {
@@ -449,7 +467,7 @@ export function parseVisualQAVerdict(raw: string): { passed: boolean; findings: 
  * vision chain as browse_vision / describeLiveView. Throws when no model answers
  * (incl. an empty reply) — callers treat that as "no QA this round" and
  * the deterministic verification result stands on its own. */
-export async function visualQACheck(imageBase64: string, task: string): Promise<{ passed: boolean; findings: string; model: string; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_tokens?: number } }> {
+export async function visualQACheck(imageBase64: string, task: string, opts: VisionOwner = {}): Promise<{ passed: boolean; findings: string; model: string; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_tokens?: number } }> {
   // R2-P1-S11-L2: same guard as describeImage/describeLiveView — an
   // empty screenshot used to be sent text-only and the model could
   // return a verdict about a screenshot it never saw (a hallucinated
@@ -464,6 +482,8 @@ export async function visualQACheck(imageBase64: string, task: string): Promise<
     chain,
     maxTokens: 800,
     timeoutMs: 60000,
+  ownerKey: opts.ownerKey,
+  googleSub: opts.googleSub ?? undefined,
   });
   const raw = (text || '').trim();
   if (!raw) throw new Error('Vision model returned an empty visual-QA verdict.');
@@ -480,6 +500,8 @@ export async function visualQACheck(imageBase64: string, task: string): Promise<
       chain: gemmaVisionChain(),
       maxTokens: 800,
       timeoutMs: 60000,
+    ownerKey: opts.ownerKey,
+    googleSub: opts.googleSub ?? undefined,
     });
     const second = (retry.text || '').trim();
     if (!second || isVisionRefusal(second)) {

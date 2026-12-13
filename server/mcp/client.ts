@@ -36,6 +36,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport, getDefaultEnvironment } from '@modelcontextprotocol/sdk/client/stdio.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { resolveServerEntry } from './resolveEntry.ts';
+import { scrubKeyMaterial } from '../agent/keyScrub.ts';
 import { resolveMcpCredential } from './config.ts';
 import { listServerDefs } from './registry.ts';
 import {
@@ -480,7 +481,7 @@ export class McpClientManager {
 
   private markFailed(rt: ServerRuntime, message: string): void {
     rt.status = 'failed';
-    rt.lastError = message;
+    rt.lastError = scrubKeyMaterial(message).slice(0, 500);
     rt.retryAfterMs = this.nowFn() + MCP_FAILED_RETRY_AFTER_MS;
     rt.tools = null;
     // RAM Wave2 S02: a failed server's cached declarations are
@@ -859,9 +860,9 @@ export class McpClientManager {
       );
       rt.lastUsedMs = this.nowFn();
       if (res.isError) {
-        return { ok: false, error: `MCP tool ${def.id}/${toolName} reported an error: ${extractToolText(res.content) || 'unknown error'}` };
+        return { ok: false, error: scrubKeyMaterial(`MCP tool ${def.id}/${toolName} reported an error: ${extractToolText(res.content) || 'unknown error'}`).slice(0, 2000) };
       }
-      const out: McpCallResult = { ok: true, text: extractToolText(res.content) };
+      const out: McpCallResult = { ok: true, text: scrubKeyMaterial(extractToolText(res.content)) };
       const structured = capStructuredContent(res.structuredContent);
       if (structured) out.structuredContent = structured;
       return out;
@@ -876,7 +877,7 @@ export class McpClientManager {
         await this.closeRuntime(rt).catch(() => undefined);
         this.markFailed(rt, `MCP server ${def.id} failed during call to ${toolName}: ${err instanceof Error ? err.message : 'unknown error'}`);
       }
-      return { ok: false, error: `MCP tool ${def.id}/${toolName} failed: ${err instanceof Error ? err.message : 'unknown error'}` };
+      return { ok: false, error: scrubKeyMaterial(`MCP tool ${def.id}/${toolName} failed: ${err instanceof Error ? err.message : 'unknown error'}`).slice(0, 500) };
     } finally {
       rt.inFlight -= 1;
       rt.lastUsedMs = this.nowFn();

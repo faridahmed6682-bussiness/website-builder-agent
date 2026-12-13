@@ -79,10 +79,10 @@ export const CODING_SKILLS_REGISTRY: SkillDefinition[] = [
   {
     name: 'gemini-interactions-api',
     category: 'ai',
-    description: 'Patterns for Deep Research agent, Omni models (video generation/editing), Live API real-time audio, and Lyria music generation.',
+    description: 'Patterns for Deep Research agent and Live API real-time audio. NOTE: this app has no video/music generation tool — do not promise Omni video or Lyria output.',
     triggers: ['interactions api', 'deep research', 'omni', 'live api', 'lyria', 'video generation'],
     instructions: `# Gemini Interactions API Skill
-1. Use server-side proxy routes for Interactions API, Deep Research, and Omni video/multimodal workflows.
+1. Use server-side proxy routes for Interactions API and Deep Research workflows. Video/music generation is NOT available in this app.
 2. Stream progress events over SSE ('text/event-stream') to keep the frontend responsive during long-running tasks.`
   },
   {
@@ -8033,8 +8033,34 @@ Motion Brew (https://motion-brew.com) is a FREE library of 100 animated React co
 // generated entries repeat their first trigger, which double-scored
 // them in matchSkillsForPrompt (+4 instead of +2). The registry is the
 // single place this is fixed, so every caller benefits.
+// Pass1 A21-H3: generic/stopword single-word triggers derived from
+// description prose ('agent' on 63 skills, 'expert' on 37…) caused
+// systematic false preloads. They are pruned at load; multi-word
+// triggers and exact names still match. Bengali triggers are added
+// for the core build skills (Bengali-first user).
+const GENERIC_TRIGGERS = new Set([
+  'agent', 'expert', 'specialist', 'design', 'building', 'comprehensive',
+  'patterns', 'with', 'reduce', 'common', 'including', 'creating', 'create',
+  'build', 'using', 'use', 'used', 'support', 'system', 'systems', 'tool',
+  'tools', 'development', 'developer', 'application', 'applications',
+  'management', 'advanced', 'modern', 'professional', 'quality', 'best',
+  'practices', 'guide', 'complete', 'full', 'new', 'help', 'work', 'research',
+  'writing', 'content', 'page', 'website', 'site', 'app',
+]);
+const BENGALI_CORE_TRIGGERS: Record<string, string[]> = {
+  'frontend-design': ['ওয়েবসাইট', 'ওয়েবসাইট', 'ল্যান্ডিং পেজ', 'ডিজাইন', 'হোমপেজ', 'পোর্টফোলিও', 'landing page', 'homepage'],
+  'frontend-developer': ['ওয়েবসাইট বানাও', 'সাইট বানাও', 'ওয়েব অ্যাপ', 'রিঅ্যাক্ট'],
+  'bd-shop-frontend': ['দোকান', 'শপ', 'ই-কমার্স', 'পণ্য', 'অর্ডার'],
+  'motion-brew-components': ['অ্যানিমেশন', 'এনিমেশন', 'মোশন', 'animation', 'animated'],
+  'applet-seo': ['এসইও', 'গুগলে আসবে'],
+  'image-generation': ['ছবি বানাও', 'ছবি তৈরি', 'ব্যানার'],
+  'bd-business-frontend': ['বুকিং', 'সেলুন', 'ব্যবসা', 'booking'],
+};
 for (const skill of CODING_SKILLS_REGISTRY) {
-  skill.triggers = [...new Set(skill.triggers.map((t) => t.trim()).filter(Boolean))];
+  skill.triggers = [...new Set(skill.triggers.map((t) => t.trim()).filter(Boolean))]
+    .filter((t) => t.includes(' ') || t.includes('-') || !GENERIC_TRIGGERS.has(t.toLowerCase()));
+  const bn = BENGALI_CORE_TRIGGERS[skill.name];
+  if (bn) skill.triggers = [...new Set([...skill.triggers, ...bn])];
 }
 
 /** Escape a literal for use inside a RegExp. */
@@ -8075,6 +8101,7 @@ export function matchesWordBoundary(text: string, needle: string): boolean {
     const prefix = startsWord ? `(^|[^\\p{L}\\p{N}])` : '';
     const suffix = endsWord ? `([^\\p{L}\\p{N}]|$)` : '';
     re = new RegExp(`${prefix}${escapeRegExp(n)}${suffix}`, 'u');
+    if (wordBoundaryRegexCache.size > 4096) wordBoundaryRegexCache.clear();
     wordBoundaryRegexCache.set(n, re);
   }
   return re.test(lowerText);
@@ -8132,7 +8159,7 @@ export function suggestSkills(name: string, limit = 5): string[] {
     }
   }
   scored.sort((a, b) => a.rank - b.rank || a.dist - b.dist || a.name.localeCompare(b.name));
-  return scored.slice(0, Math.max(1, limit)).map((s) => s.name);
+  return scored.slice(0, Math.max(0, limit)).map((s) => s.name);
 }
 
 export function listAllSkillsSummary(): Array<{ name: string; category: string; description: string; triggers: string[] }> {
@@ -8172,7 +8199,7 @@ export const BUILD_FIX_ONLY_SKILLS = new Set<string>([
  * matchSkillsForPrompt). Kept to exactly the words whose bare
  * single-word triggers this slice drops, so no other skill's
  * name-part matching changes. */
-const GENERIC_NAME_PARTS = new Set(['research', 'spec', 'constraint']);
+const GENERIC_NAME_PARTS = new Set(['research', 'spec', 'constraint', 'agent', 'design', 'expert', 'developer', 'development', 'management', 'system', 'tool', 'tools', 'pro', 'app', 'web', 'code', 'data', 'test', 'testing', 'build', 'builder', 'general', 'advanced', 'modern']);
 
 export function matchSkillsForPrompt(
   prompt: string,
@@ -8180,16 +8207,17 @@ export function matchSkillsForPrompt(
   options?: { isBuildOrFix?: boolean },
 ): SkillDefinition[] {
   const text = (prompt || '').toLowerCase();
-  if (!text.trim()) return [];
+  if (!text.trim() || maxSkills <= 0) return [];
   const allowBuildFixSkills = options?.isBuildOrFix === true;
   const scored = CODING_SKILLS_REGISTRY.map((skill) => {
     if (BUILD_FIX_ONLY_SKILLS.has(skill.name) && !allowBuildFixSkills) {
       return { skill, score: 0 };
     }
     let score = 0;
+    let strong = false;
     for (const trigger of skill.triggers) {
       const t = trigger.toLowerCase().trim();
-      if (t && matchesWordBoundary(text, t)) {
+      if (t && text.includes(t.split(/\s+/)[0]) && matchesWordBoundary(text, t)) {
         // R2-P3-S15-M1: score match specificity, not just presence.
         // A multi-word trigger matching the exact phrase ('ship to
         // production', 'quality bar', 'integration branch') is a far
@@ -8201,11 +8229,14 @@ export function matchSkillsForPrompt(
         // word in the matched trigger adds +2, so an exact phrase
         // outscores any single-word trigger + name-part combination.
         const words = t.split(/\s+/).length;
+        if (words > 1 || t.length >= 8 || skill.name.split('-').includes(t) || BUILD_FIX_ONLY_SKILLS.has(skill.name)) { strong = true; score += 1; }
+        // Core build skills' curated triggers outrank vendored duplicates.
+        if (BENGALI_CORE_TRIGGERS[skill.name]?.includes(t)) score += 4;
         score += (t.length >= 6 ? 2 : 1) + 2 * (words - 1);
       }
     }
     const name = skill.name.toLowerCase();
-    if (matchesWordBoundary(text, name)) score += 3;
+    if (text.includes(name) && matchesWordBoundary(text, name)) { score += 3; strong = true; }
     for (const part of name.split('-')) {
       // R2-P1-S15-L4 (second half): dropping the bare-word triggers
       // alone does not stop the over-fire — the hyphen-split name
@@ -8217,10 +8248,10 @@ export function matchSkillsForPrompt(
       // The full skill name above still scores, and the multi-word
       // triggers ('research this', 'write a spec', 'set up
       // constraints') still fire.
-      if (part.length >= 4 && !GENERIC_NAME_PARTS.has(part) && matchesWordBoundary(text, part)) score += 1;
+      if (part.length >= 4 && !GENERIC_NAME_PARTS.has(part) && text.includes(part) && matchesWordBoundary(text, part)) score += 1;
     }
-    return { skill, score };
-  }).filter(({ score }) => score > 0);
+    return { skill, score, strong };
+  }).filter(({ score, strong }) => score >= 4 || (strong && score >= 2));
   scored.sort((a, b) => b.score - a.score || a.skill.name.localeCompare(b.skill.name));
-  return scored.slice(0, Math.max(1, maxSkills)).map(({ skill }) => skill);
+  return scored.slice(0, maxSkills).map(({ skill }) => skill);
 }

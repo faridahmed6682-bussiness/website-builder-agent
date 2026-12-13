@@ -43,7 +43,7 @@
  * bare UUID is NOT scrubbed, it is usually a harmless project id).
  * The generic name=value arm also covers api/access/auth token. */
 export const KEY_MATERIAL_RE =
-  /AIza[0-9A-Za-z_-]{10,}|sk-[A-Za-z0-9_-]{8,}|[sr]k_(?:live|test)_[A-Za-z0-9]{8,}|whsec_[A-Za-z0-9]{8,}|sbp_[A-Za-z0-9_-]{10,}|sntrys_[A-Za-z0-9_-]{8,}|https?:\/\/[A-Fa-f0-9]{16,}@[^\s/'"<>]+|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|ghp_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{20,}|gho_[A-Za-z0-9]{20,}|ghu_[A-Za-z0-9]{20,}|ghs_[A-Za-z0-9]{20,}|ghr_[A-Za-z0-9]{20,}|gsk_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{8,}|AQ\.[A-Za-z0-9_-]{10,}|freellmapi-[A-Za-z0-9_-]{8,}|ci_live_[A-Za-z0-9_-]{8,}|sk_[A-Za-z0-9_-]{8,}|sk-bl-[A-Za-z0-9_-]{8,}|xai-[A-Za-z0-9_-]{8,}|csk-[A-Za-z0-9_-]{8,}|railway[^\s]{0,30}?token\\?["']?\s*[:=]\s*\\?["']?[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}|(?:api[_-]?key|api[_-]?token|access[_-]?token|auth[_-]?token)\\?["']?\s*[:=]\s*\\?["']?\S+|Bearer\s+\S+/gi;
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)|AIza[0-9A-Za-z_-]{10,}|sk-[A-Za-z0-9_-]{8,}|[sr]k_(?:live|test)_[A-Za-z0-9]{8,}|whsec_[A-Za-z0-9]{8,}|sbp_[A-Za-z0-9_-]{10,}|sntrys_[A-Za-z0-9_-]{8,}|https?:\/\/[A-Fa-f0-9]{16,}@[^\s/'"<>]+|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|ghp_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{20,}|gho_[A-Za-z0-9]{20,}|ghu_[A-Za-z0-9]{20,}|ghs_[A-Za-z0-9]{20,}|ghr_[A-Za-z0-9]{20,}|gsk_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{8,}|AQ\.[A-Za-z0-9_-]{10,}|freellmapi-[A-Za-z0-9_-]{8,}|ci_live_[A-Za-z0-9_-]{8,}|sk_[A-Za-z0-9_-]{8,}|sk-bl-[A-Za-z0-9_-]{8,}|xai-[A-Za-z0-9_-]{8,}|csk-[A-Za-z0-9_-]{8,}|railway[^\s]{0,30}?token\\?["']?\s*[:=]\s*\\?["']?[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}|(?:api[_-]?key|api[_-]?token|access[_-]?token|auth[_-]?token)\\?["']?\s*[:=]\s*\\?["']?\S+|Bearer\s+\S+|Basic\s+[A-Za-z0-9+/=]{8,}|sntryu_[A-Za-z0-9_-]{8,}|GOCSPX-[A-Za-z0-9_-]{8,}|rnd_[A-Za-z0-9_-]{8,}|sb_secret_[A-Za-z0-9_-]{8,}|hf_[A-Za-z0-9_-]{8,}|(?:refresh[_-]?token|client[_-]?secret|password|passwd|secret|token|cookie|session|authorization|x-goog-api-key|x-api-key)\\?["']?\s*[:=]\s*\\?["']?[^\s"',;]+|(?:api[ _-]?key|access[_-]?token|auth[_-]?token|token|secret|password)\s+is\s+\S+|\b[A-Fa-f0-9]{64}\b(?=[^\n]{0,40}sentry)|sentry[^\n]{0,40}?\b[A-Fa-f0-9]{64}\b/gi;
 
 const LANE_TOKEN_ENV_NAMES = [
   'FREEAI_API_TOKEN', 'ZAI_API_KEY', 'AGNES_API_KEY', 'REQUESTY_API_KEY',
@@ -53,14 +53,22 @@ const LANE_TOKEN_ENV_NAMES = [
   'SEALION_API_KEY', 'BYTEZ_API_KEY', 'MORPH_API_KEY',
   'SENSENOVA_API_KEY', 'PUBLICAI_API_KEY', 'INFERENCE_NET_API_KEY',
   'LONGCAT_API_KEY',
+  // Pass1 A23-M1: server/worker/router/MCP env secrets, exact-value scrubbed.
+  'SERVER_AUTH_TOKEN','BROWSER_WORKER_KEY','WORKER_SHARED_SECRET','KEY_POOL_ENCRYPTION_KEY',
+  'RENDER_API_KEY','FREE_LLM_API_KEY','ROUTER_API_KEY','GEMINI_API_KEYS','GROQ_API_KEYS',
+  'OPENROUTER_API_KEYS','SUPABASE_ACCESS_TOKEN','STRIPE_SECRET_KEY','SENTRY_AUTH_TOKEN',
+  'RAILWAY_API_TOKEN','GOOGLE_OAUTH_CLIENT_SECRET','FIREBASE_PRIVATE_KEY',
 ] as const;
 
 /** Replace key-shaped values in free text with a placeholder.
  * Also scrubs the EXACT configured free-lane token values (audit 9:
  * a lane token with an unrecognised shape echoed in an error body
  * must never persist). Values are read from env, never logged. */
-export function scrubKeyMaterial(text: string): string {
+export function scrubKeyMaterial(text: string, literalSecrets?: readonly (string | null | undefined)[]): string {
   let out = text || '';
+  for (const value of literalSecrets ?? []) {
+    if (value && value.length >= 4 && out.includes(value)) out = out.split(value).join('[key-redacted]');
+  }
   for (const name of LANE_TOKEN_ENV_NAMES) {
     const value = process.env[name];
     if (value && value.length >= 8 && out.includes(value)) {
@@ -68,4 +76,20 @@ export function scrubKeyMaterial(text: string): string {
     }
   }
   return out.replace(KEY_MATERIAL_RE, '[key-redacted]');
+}
+
+/** Pass1 A23-M2/L2: one scrubbed log line for an error — message+stack
+ * scrubbed and capped, custom props/cause objects dropped, CR/LF in
+ * the tag stripped so a name cannot forge log lines. */
+export function scrubbedErrorText(err: unknown, cap = 2000): string {
+  const raw = err instanceof Error ? (err.stack || err.message) : String(err ?? '');
+  return scrubKeyMaterial(raw).slice(0, cap);
+}
+export function logError(tag: string, err: unknown): void {
+  const safeTag = String(tag || 'error').replace(/[\r\n]+/g, ' ').slice(0, 120);
+  console.error(`[${safeTag}] ${scrubbedErrorText(err)}`);
+}
+export function scrubLogField(value: string | undefined, cap = 120): string | undefined {
+  if (value === undefined) return undefined;
+  return scrubKeyMaterial(String(value).replace(/[\r\n]+/g, ' ')).slice(0, cap);
 }

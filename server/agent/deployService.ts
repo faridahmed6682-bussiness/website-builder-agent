@@ -11,6 +11,8 @@
 // Nothing here pretends: when Render is not wired up the job ends in
 // `setup-needed` with the exact one-time steps instead of a fake success.
 import fs from 'fs/promises';
+import { readCappedBodyText } from './cappedBody.ts';
+import { scrubKeyMaterial } from './keyScrub.ts';
 import fsSync from 'fs';
 import path from 'path';
 import crypto from 'node:crypto';
@@ -532,8 +534,8 @@ function stringField(value: unknown, key: string): string | undefined {
 
 async function triggerRenderHook(hookUrl: string): Promise<{ deployId?: string }> {
   const res = await fetch(hookUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', signal: AbortSignal.timeout(30_000) });
-  const text = await res.text();
-  if (!res.ok) throw new Error(`Render deploy hook failed (HTTP ${String(res.status)}): ${text.slice(0, 200)}`);
+  const { text } = await readCappedBodyText(res, 64 * 1024);
+  if (!res.ok) throw new Error(`Render deploy hook failed (HTTP ${String(res.status)}): ${scrubKeyMaterial(text).slice(0, 200)}`);
   let body: unknown = {};
   try { body = JSON.parse(text); } catch { /* ignore */ }
   const deploy = isRecord(body) ? body.deploy : undefined;
@@ -2052,10 +2054,10 @@ export function startDeploy(opts: {
             'Connect GitHub once with the "Connect GitHub" button (OAuth App or a one-time PAT).',
             'Then press Deploy again — the push + Render deploy run in one click.',
           ],
-          error: msg,
+          error: scrubKeyMaterial(msg).slice(0, 500),
         });
       } else {
-        update({ stage: 'error', message: 'Deploy failed.', error: msg.slice(0, 500) });
+        update({ stage: 'error', message: 'Deploy failed.', error: scrubKeyMaterial(msg).slice(0, 500) });
       }
     } finally {
       // R2-H9: release the concurrency guard — a later deploy for the

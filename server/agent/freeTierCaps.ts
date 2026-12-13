@@ -121,32 +121,32 @@ export const FREE_TIER_MESSAGES: Record<FreeTierReason, { bn: string; en: string
   // Legacy codes kept for the wire contract; no turn/build cap
   // emits them any more (no turn limit, 2026-12-14).
   FREE_TIER_DAILY_CAP: {
-    bn: 'ফ্রি সার্ভিস এখন সাময়িকভাবে ব্যস্ত আছে। একটু পর আবার চেষ্টা করুন — ফ্রি মেসেজের কোনো দৈনিক সীমা নেই।',
-    en: 'The free service is temporarily busy — please try again shortly. There is no daily free-message limit.',
+    bn: 'ফ্রি সার্ভিস এখন ব্যস্ত আছে। কিছুক্ষণ পর আবার চেষ্টা করুন।',
+    en: 'The free service is busy right now — please try again shortly.',
   },
   FREE_TIER_BUILD_CAP: {
-    bn: 'ফ্রি সার্ভিস এখন সাময়িকভাবে ব্যস্ত আছে। একটু পর আবার চেষ্টা করুন — ফ্রি ওয়েবসাইট বানানোর কোনো দৈনিক সীমা নেই।',
-    en: 'The free service is temporarily busy — please try again shortly. There is no daily free-build limit.',
+    bn: 'ফ্রি সার্ভিস এখন ব্যস্ত আছে। কিছুক্ষণ পর আবার চেষ্টা করুন।',
+    en: 'The free service is busy right now — please try again shortly.',
   },
   FREE_TIER_BUSY: {
-    bn: 'এখন অনেকেই ফ্রি সার্ভিস ব্যবহার করছেন, একটু ব্যস্ত আছে। ১–২ মিনিট পর আবার চেষ্টা করুন। নিজের ফ্রি key যোগ করলে অপেক্ষা ছাড়াই ব্যবহার করতে পারবেন।',
-    en: 'The free service is busy right now — please try again in 1–2 minutes, or add your own free API key to skip the wait.',
+    bn: 'ফ্রি সার্ভিসের জায়গাটা এখন অন্য একটি কাজে ব্যস্ত আছে — কোনো লাইন (queue) নেই, তাই কিছুক্ষণ পর নিজে আবার চেষ্টা করতে হবে; বড় কাজ হলে অপেক্ষা বেশি হতে পারে। নিজের API key থাকলে ফ্রি জায়গার জন্য অপেক্ষা লাগে না (ফ্রি সার্ভিসের টগল চালু থাকলে বন্ধ করুন), তবে সেই key-এর নিজের ফ্রি সীমা (RPM/RPD) থাকে।',
+    en: 'The free slot is busy with another turn — there is no queue, so retry manually in a little while (long builds can take longer). With your own API key you skip the free slot, but that key still has its own free quotas (RPM/RPD).',
   },
   FREE_TIER_CLOSED_TODAY: {
-    bn: 'ফ্রি সার্ভিস এখন সাময়িকভাবে বন্ধ আছে। কিছুক্ষণ পর চেষ্টা করুন — ফ্রি টার্নের কোনো সীমা নেই।',
-    en: 'The free service is temporarily unavailable — please try again in a little while. There is no free-turn limit.',
+    bn: 'ফ্রি সার্ভিস এখন বন্ধ আছে — কখন আবার চালু হবে তা নিশ্চিত নয়, আজ নাও খুলতে পারে। পরে আবার দেখুন, অথবা নিজের API key যোগ করে চালিয়ে যান।',
+    en: 'The free service is currently closed and may not reopen today. Check back later, or add your own API key to continue.',
   },
   FREE_TIER_UPSTREAM_DOWN: {
-    bn: 'ফ্রি সার্ভিস এখন সাময়িকভাবে বন্ধ আছে। কিছুক্ষণ পর চেষ্টা করুন, অথবা নিজের key যোগ করে এখনই চালিয়ে যান।',
-    en: 'The free service is temporarily unavailable — please try again in a little while, or add your own key to continue now.',
+    bn: 'ফ্রি সার্ভিস এখন বন্ধ আছে — কখন আবার চালু হবে তা নিশ্চিত নয়, আজ নাও খুলতে পারে। পরে আবার দেখুন, অথবা Keys ট্যাবে নিজের API key যোগ করে চালিয়ে যান।',
+    en: 'The free service is currently unavailable and may not reopen today. Check back later, or add your own API key in the Keys tab to continue.',
   },
   FREE_TIER_PAIRING_REQUIRED: {
-    bn: 'ফ্রি সার্ভিস শুরু করতে পেজটি একবার রিফ্রেশ করে আবার চেষ্টা করুন। নিজের ফ্রি key যোগ করলেও এখনই ব্যবহার করতে পারবেন।',
-    en: 'Please refresh the page once to start the free service, or add your own free API key to continue now.',
+    bn: 'ফ্রি সার্ভিস শুরু করতে পেজটি একবার রিফ্রেশ করে আবার চেষ্টা করুন। বারবার এমন হলে ব্রাউজারে cookie চালু আছে কিনা দেখুন, অথবা Google দিয়ে সাইন ইন করুন।',
+    en: 'Refresh the page once to start the free service. If it keeps happening, allow cookies in your browser or sign in with Google.',
   },
   FREE_TIER_DISABLED: {
-    bn: 'ফ্রি সার্ভিস এখন সাময়িকভাবে বন্ধ আছে। কিছুক্ষণ পর চেষ্টা করুন, অথবা নিজের key যোগ করে এখনই চালিয়ে যান।',
-    en: 'The free service is temporarily unavailable — please try again in a little while, or add your own key to continue now.',
+    bn: 'ফ্রি সার্ভিস এখন বন্ধ রাখা হয়েছে — কখন আবার চালু হবে তা নিশ্চিত নয়। Keys ট্যাবে নিজের API key যোগ করলে নিজের key দিয়ে চালিয়ে যেতে পারবেন।',
+    en: 'The free service is currently switched off, with no guaranteed reopening time. Add your own API key in the Keys tab to continue with your own key.',
   },
 };
 
@@ -932,7 +932,8 @@ export function freeTierVisitorStatus(
   loadState(nowMs);
   const available = freeTierEnabled()
     && !(mirrorConfigured && !mirrorHydrated)
-    && hasAvailableFreeLane(process.env, 'chat', nowMs);
+    && hasAvailableFreeLane(process.env, 'chat', nowMs)
+    && hasAvailableFreeLane(process.env, 'coding', nowMs); // banner promises chat AND building (A29-H3)
   return { available, dailyLimit: null, remainingToday: null, resetsAt: null };
 }
 

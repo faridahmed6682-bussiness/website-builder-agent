@@ -14,25 +14,6 @@ import { freeTierBannerCopy, type FreeTierStatus } from '../lib/freeTier';
 import { GoogleSignInButton } from './GoogleSignInButton';
 import type { GoogleAuthState } from '../lib/useGoogleAuth';
 
-const DISMISSED_KEY = 'nexus_free_tier_banner_dismissed_on';
-
-/** Today's date in Dhaka (the free-tier reset timezone), YYYY-MM-DD. */
-function dhakaToday(): string {
-  try {
-    return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dhaka' }).format(new Date());
-  } catch {
-    return new Date().toISOString().slice(0, 10);
-  }
-}
-
-function dismissedToday(): boolean {
-  try {
-    return localStorage.getItem(DISMISSED_KEY) === dhakaToday();
-  } catch {
-    return false;
-  }
-}
-
 interface FreeTierBannerProps {
   /** Server status when known; null = endpoint absent (heuristic). */
   status: FreeTierStatus | null;
@@ -42,14 +23,15 @@ interface FreeTierBannerProps {
 }
 
 export const FreeTierBanner: React.FC<FreeTierBannerProps> = ({ status, googleAuth, onOpenKeys }) => {
-  const [dismissed, setDismissed] = useState(dismissedToday);
+  // Pass1 A29-H4: dismissal is session-only — the privacy disclosure
+  // must reappear on reload, not vanish for the whole day.
+  const [dismissed, setDismissed] = useState(false);
   if (dismissed) return null;
 
   const signedIn = googleAuth.user !== null;
   const copy = freeTierBannerCopy(status, signedIn);
 
   const dismiss = () => {
-    try { localStorage.setItem(DISMISSED_KEY, dhakaToday()); } catch { /* blocked storage */ }
     setDismissed(true);
   };
 

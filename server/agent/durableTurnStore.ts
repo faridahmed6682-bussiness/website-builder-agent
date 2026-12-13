@@ -45,6 +45,7 @@
 // terminal turns are never touched — a re-attaching client after a
 // redeploy still finds them.
 import fs from 'node:fs/promises';
+import { scrubKeyMaterial } from './keyScrub.ts';
 import path from 'node:path';
 import { getCloudUid, getFirestoreDb } from './durableMemory.ts';
 import {
@@ -297,13 +298,24 @@ export function validatePersistedTurnRecord(value: unknown): PersistedTurnRecord
   }
   if (typeof value.latestImageUrl === 'string') record.latestImageUrl = value.latestImageUrl;
   if (typeof value.previewUrl === 'string') record.previewUrl = value.previewUrl;
-  if (isRecord(value.keyInfo)) record.keyInfo = value.keyInfo;
+  if (isRecord(value.keyInfo)) {
+    const ki: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value.keyInfo)) {
+      ki[k] = typeof v === 'string' ? scrubKeyMaterial(v).slice(0, 500) : v;
+    }
+    record.keyInfo = ki;
+  }
   if (value.usage !== undefined) record.usage = value.usage;
-  if (typeof value.finalError === 'string') record.finalError = value.finalError;
+  if (typeof value.finalError === 'string') record.finalError = scrubKeyMaterial(value.finalError).slice(0, 2000);
   if (typeof value.isAuthError === 'boolean') record.isAuthError = value.isAuthError;
   if (typeof value.isExhausted === 'boolean') record.isExhausted = value.isExhausted;
   if (isRecord(value.terminalEvent)) {
-    record.terminalEvent = value.terminalEvent as Record<string, unknown>;
+    // Scrub-on-load: a record written before a scrub fix round-trips clean.
+    const te = { ...(value.terminalEvent as Record<string, unknown>) };
+    for (const k of ['error', 'message', 'finalError']) {
+      if (typeof te[k] === 'string') te[k] = scrubKeyMaterial(te[k] as string).slice(0, 2000);
+    }
+    record.terminalEvent = te;
   }
   const checkpoint = validateCheckpoint(value.checkpoint);
   if (checkpoint) record.checkpoint = checkpoint;

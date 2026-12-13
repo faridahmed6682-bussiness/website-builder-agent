@@ -73,7 +73,7 @@ export const REVIEWER_TOOL_NAMES: ReadonlySet<string> = new Set([
 export const TESTER_TOOL_NAMES: ReadonlySet<string> = new Set([
   'run_command', 'compile_applet', 'lint_applet', 'run_tests', 'run_build', 'verify_live_preview',
   'code_execution_sandbox', 'view_file', 'list_dir', 'grep_search',
-  'read_multiple_files',
+  'read_multiple_files', 'read_skill',
 ]);
 
 export const ROLE_TOOL_NAMES: Record<AgentRole, ReadonlySet<string>> = {

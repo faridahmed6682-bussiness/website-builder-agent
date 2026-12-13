@@ -382,7 +382,7 @@ await check('server.ts: four Phase 5 routes exist, each owner-checked (S18-H8, s
     assert.ok(from >= 0 && to > from, `cannot slice the ${start} handler`);
     const handler = serverSrc.slice(from, to);
     assert.ok(handler.includes('canAccessLiveSession(sessionId'), `${start} must check the session owner (S18-H8)`);
-    assert.ok(handler.includes('belongs to another browser'), `${start} must refuse a foreign session with 403`);
+    assert.ok(handler.includes('অন্য ব্রাউজারের'), `${start} must refuse a foreign session with 403`);
   }
 });
 

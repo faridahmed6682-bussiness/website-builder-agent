@@ -7,6 +7,7 @@
 // Every function returns a clean "not configured" error when the env vars
 // are missing — the tools are never registered dead.
 import { readCappedBodyText } from './cappedBody.ts';
+import { scrubKeyMaterial } from './keyScrub.ts';
 
 const TOKEN_URL = 'https://oauth2.googleapis.com/token';
 /** R2-P2-S20-L7: cap Google response bodies while streaming. */
@@ -193,7 +194,7 @@ async function googleFetch<T = unknown>(url: string, opts: RequestInit = {}, _re
     return googleFetch(url, opts, true);
   }
   if (!res.ok) {
-    throw new Error(`Google API error (HTTP ${String(res.status)}): ${text.slice(0, 200)}`);
+    throw new Error(`Google API error (HTTP ${String(res.status)}): ${scrubKeyMaterial(text).slice(0, 200)}`);
   }
   return body as T;
 }

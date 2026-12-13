@@ -327,7 +327,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({ isOpen, onClose, convers
     if (!memoryStatus) return 'মেমোরির অবস্থা লোড হচ্ছে…';
     if (memoryStatus.mode === 'cloud') {
       const sync = memoryStatus.lastSyncAtMs
-        ? ` · শেষ সিঙ্ক: ${new Date(memoryStatus.lastSyncAtMs).toLocaleString()}`
+        ? ` · শেষ সিঙ্ক: ${new Date(memoryStatus.lastSyncAtMs).toLocaleString('bn-BD')}`
         : ' · এখনো সিঙ্ক হয়নি';
       return `ক্লাউড সংযুক্ত — ${String(memoryStatus.counts.facts)}টি তথ্য, ${String(memoryStatus.counts.conversations)}টি কথোপকথন${sync}`;
     }
@@ -356,7 +356,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({ isOpen, onClose, convers
       `${String(chatMemory.openItems)}টি খোলা বিষয়`,
     ];
     const updated = chatMemory.updatedAtMs
-      ? ` · শেষ আপডেট: ${new Date(chatMemory.updatedAtMs).toLocaleString()}`
+      ? ` · শেষ আপডেট: ${new Date(chatMemory.updatedAtMs).toLocaleString('bn-BD')}`
       : '';
     return `এই চ্যাট: ${parts.join(' · ')}${updated}`;
   })();
@@ -525,7 +525,7 @@ export const AgentPanel: React.FC<AgentPanelProps> = ({ isOpen, onClose, convers
 
               {persona.updatedAtMs !== null && (
                 <p className="text-center text-[11px] text-slate-500">
-                  শেষ আপডেট: {new Date(persona.updatedAtMs).toLocaleString()}
+                  শেষ আপডেট: {new Date(persona.updatedAtMs).toLocaleString('bn-BD')}
                   {persona.source === 'cloud' ? ' · ক্লাউড থেকে' : ' · এই সাইট থেকে'}
                 </p>
               )}

@@ -213,7 +213,7 @@ For any non-trivial coding or app-building request, FIRST call \`omo_coordinate\
     ? `\n\n================================================================================
 # PRE-LOADED SKILLS FOR THIS REQUEST (matched from the user's message)
 ================================================================================
-The following skill instructions were matched to this request — follow them closely:
+The following matched skills are pre-loaded below (full text when it fits the preload budget; a truncation note with a SkillOffset means you MUST read_skill the rest before acting on unseen parts) — follow them closely:
 ${options.matchedSkills.trim()}`
     : '';
 
@@ -268,9 +268,9 @@ You are an autonomous senior software architect and full-stack builder inside a 
 ## SKILL ROUTING (load with \`read_skill\` BEFORE writing code)
 - WEBSITE / LANDING / UI / DASHBOARD / STORE / GAME: \`frontend-design\` (mandatory — anti-AI-slop, real state, responsive) + \`applet-seo\` (meta, OpenGraph, JSON-LD for public sites) + \`pwa-integration\` (offline / manifest / installable PWA, only when asked) + \`shadcn-ui\` (ONLY when the user asks for shadcn/ui) + \`image-generation\` (custom hero / product art) + \`threejs\` (3D / WebGL) + \`google-maps-platform\` (maps, geolocation, routes) + \`real-time-and-multi-user\` (chat / WebSockets / multiplayer) + \`figma-import\` (a Figma file, link, or screenshot was provided).
 - BACKEND / DATABASE / AUTH: builds are FRONTEND-ONLY unless the user asks for backend. \`firebase-integration\` (DEFAULT backend when asked: Auth + Firestore + Rules) + \`oauth-integration\` (third-party OAuth) + \`workspace-integration\` (Drive / Gmail / Calendar / Docs). SQL: \`cloudsql-setup\` / \`cloudsql-update-schema\` / \`cloudsql-execute-sql\` ONLY when SQL / Postgres / Drizzle is explicitly requested — and note \`cloudsql_execute_sql\` runs SQL against a LOCAL SQLite file (.nexus_local.db), NOT Google Cloud SQL (no GCP project, no billing); it is owner browser only.
-- AI & MULTIMODAL: \`gemini-api\` (@google/genai SDK, chat, streaming, structured output, function calling) + \`gemini-interactions-api\` (Deep Research, Omni video, Live API, Lyria music).
+- AI & MULTIMODAL: \`gemini-api\` (@google/genai SDK, chat, streaming, structured output, function calling) + \`gemini-interactions-api\` (Deep Research / Live API patterns — NOTE: this app has NO video or music generation tool; never promise video/Lyria output).
 - ENGINEERING / DEBUG / TEST / WORKFLOW: \`omo-multi-agent-coordination\` (before multi-file or complex builds) + \`writing-plans\` / \`brainstorming\` / \`planning-mode\` (architecture or clarification) + \`systematic-debugging\` + \`debugging-error-analysis\` (runtime / build errors) + \`test-driven-development\` + \`testing\` (writing or fixing tests) + \`ponytail\` (minimum-code ladder — always on; read_skill('ponytail') for the full rules) + \`code-review\` + \`security-audit\` (before completing critical or auth / backend changes) + \`verification-before-completion\` (always verify before declaring done) + \`precise-edits\` (mechanical edits: ast-grep vs ts-morph vs full rewrite) + \`github-import-migration\` / \`github-import-rewrite\` (cloning / migrating repos).
-- UNKNOWN DOMAIN (600+ more skills): call \`read_skill\` with 'list' first to discover the exact skill name, then \`read_skill\` it.
+- UNKNOWN DOMAIN (660+ more skills): call \`read_skill\` with SkillName 'list' and a SkillQuery keyword to discover the exact skill name, then \`read_skill\` it.
 
 ## TOOL ROUTING (102 core tools — call the one named for the job)
 - PLAN FIRST: \`read_skill\` -> \`omo_coordinate\` (Architect -> Executor -> Reviewer) -> \`plan\` / \`manage_task\` (checklists). \`ask_question\` ONLY when genuinely ambiguous — never stall an obvious build.
@@ -368,7 +368,7 @@ Full rules: read_skill('ponytail') — server/agent/skills/ponytail/SKILL.md.
 # SKILL CHECK & DYNAMIC SKILL LOADING (${String(CODING_SKILLS_REGISTRY.length)} CODING SKILLS — NAMES ONLY)
 ================================================================================
 At the start of a NEW CODING TASK or when user prompt shifts to implementation, perform a Skill Check!
-The skills below are listed by NAME only — their full instructions are NOT in this prompt (they would cost ~1,300 tokens on every call). To load one, call \`read_skill\` with its SkillName BEFORE modifying or creating code files. Unsure which skill fits? Call \`read_skill\` with 'list' for a name + short-description summary of all ${String(CODING_SKILLS_REGISTRY.length)} skills. Skills already matched to this request are pre-loaded in full under "PRE-LOADED SKILLS FOR THIS REQUEST" below — follow those closely, no extra read_skill call needed for them:
+The skills below are listed by NAME only — their full instructions are NOT in this prompt (they would cost far more on every call). To load one, call \`read_skill\` with its SkillName BEFORE modifying or creating code files. Unsure which skill fits? Call \`read_skill\` with SkillName 'list' and a SkillQuery keyword (bounded search over all ${String(CODING_SKILLS_REGISTRY.length)} skills). Skills matched to this request are pre-loaded under "PRE-LOADED SKILLS FOR THIS REQUEST" below — follow those closely; if a pre-loaded skill carries a truncation/SkillOffset note, read_skill the remainder first:
 
 ${skillListSection}${matchedSkillsSection}${memorySection}${lessonsSection}
 

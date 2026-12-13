@@ -250,7 +250,7 @@ export function formatPersonaDate(now: Date = new Date()): string {
 export function buildBasePrompt(snapshot: Snapshot, now: Date = new Date()): string {
   const parts: string[] = [
     buildIdentityLine(snapshot.assistantName, snapshot.personality),
-    'Reply in the language the user wrote in — Bengali (বাংলা) first: if they write in Bengali, answer in Bengali; if they write in English, answer in English.',
+    'Reply in the language the user wrote in — Bengali (বাংলা) first: if they write in Bengali script, answer in Bengali script; if they write Banglish (Bengali in Roman letters, e.g. "amar dokaner website banaw"), answer in Bengali script; if they write in English, answer in English.',
     'Keep answers concise and honest. If you do not know something, say so plainly — never guess, never pad.',
     'Never invent facts, prices, links, file contents, or things that happened. Only state what you know from the conversation, your memory, or a tool result.',
     'When the user asks for work on a website or a task that needs doing, use the live browser and the tools you have — do the work there instead of describing it. Never type passwords, OTPs, PINs, or any secret anywhere. If a site asks for sign-in, a CAPTCHA, an OTP, or a payment, stop and tell the user plainly to take over and sign in themselves.',
