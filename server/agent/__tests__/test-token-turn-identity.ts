@@ -400,7 +400,22 @@ async function main(): Promise<void> {
         'only a present Bearer token is forwarded, as idToken',
       );
       assert.ok(routeText.includes("authHeader.startsWith('Bearer ')"), 'only the Bearer scheme is accepted');
-      assert.ok(!routeText.includes('googleSub:'), 'the route must never set googleSub from the request');
+      // Free-tier admission (2026-12-13) reads the caller's configured
+      // keys with `googleSub: uid`, where uid came only from a verified
+      // Bearer token or the pairing-slot identity — that pool-lookup
+      // argument is not the turn identity. The turn itself must still
+      // never carry a route-set googleSub: pin the detached-turn call
+      // and require every other `googleSub:` in the route to be that
+      // exact verified-uid lookup.
+      const detachedAt = routeText.indexOf('startDetachedChatTurn({');
+      const detachedEnd = routeText.indexOf('} catch (startErr', detachedAt);
+      assert.ok(detachedAt !== -1 && detachedEnd !== -1, 'detached-turn call must be findable');
+      assert.ok(!routeText.slice(detachedAt, detachedEnd).includes('googleSub'), 'the route must never set googleSub on the turn from the request');
+      const googleSubUses = routeText.match(/googleSub:[^\n]*/g) || [];
+      assert.ok(
+        googleSubUses.every((use) => use.trim() === 'googleSub: uid,'),
+        `route googleSub: uses must be only the verified-uid pool lookup, found ${JSON.stringify(googleSubUses)}`,
+      );
       assert.ok(!/googleSub\s*=/.test(routeText), 'the route must never assign googleSub from the request');
       assert.ok(!routeText.includes('googleSubForRequest('), 'the route must never resolve identity from the stored slot — the Bearer credential is the only one (a comment may name googleSubForRequest)');
       assert.ok(!routeText.includes('req.query'), 'the route must never read identity from the query string');

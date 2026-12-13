@@ -48,7 +48,13 @@ const { runGeminiAgentLoop, streamOpenAICompatible } = await import('../server/a
 
 // --- 1. Source: the caps are wired to the shared constant -------------------
 const src = await fs.readFile(new URL('../server/agent/apiOrchestrator.ts', import.meta.url), 'utf-8');
-assert.ok(src.includes('max_tokens: AGENT_LOOP_MAX_OUTPUT_TOKENS'), 'buildPayload must set max_tokens from AGENT_LOOP_MAX_OUTPUT_TOKENS');
+// Free tier (2026-12-13): reasoning models floor max_tokens at 8000
+// (below that they return empty content); every non-free loop keeps
+// the exact shared cap. Pin that exact ternary, not a substring.
+assert.ok(
+  src.includes('max_tokens: freeTierLoop ? Math.max(8000, AGENT_LOOP_MAX_OUTPUT_TOKENS) : AGENT_LOOP_MAX_OUTPUT_TOKENS'),
+  'buildPayload must set max_tokens from AGENT_LOOP_MAX_OUTPUT_TOKENS (free-tier loop floored at 8000)',
+);
 const geminiCapUses = src.match(/maxOutputTokens: AGENT_LOOP_MAX_OUTPUT_TOKENS/g) || [];
 assert.strictEqual(geminiCapUses.length, 2, `Gemini loop must set maxOutputTokens in BOTH the chat config and the final-round per-request config, found ${String(geminiCapUses.length)}`);
 assert.ok(/AGENT_LOOP_MAX_OUTPUT_TOKENS = Number\.isFinite\(_loopMaxOut\)/.test(src), 'cap must fall back to the default on a bad env value');
