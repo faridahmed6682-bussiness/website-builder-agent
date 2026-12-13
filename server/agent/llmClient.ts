@@ -39,6 +39,8 @@
 import { getChainForTask, verifyLive, noteModelAttempt, recordModelSuccess, recordModelFailure, isModelFault400, getPreferredModelForTask, type TaskKind } from './modelChain.ts';
 import { scrubKeyMaterial } from './keyScrub.ts';
 import { readCappedBodyTextOrThrow } from './cappedBody.ts';
+import { isOwnerPairing } from './pairingRegistry.ts';
+import { currentTurnIdentity } from './turnIdentity.ts';
 
 // Memory-fix R5: streaming byte cap for chat-completion bodies (1 MB).
 // A completion body is max_tokens-bounded in practice, but a provider
@@ -116,11 +118,12 @@ function extractUsage(body: unknown): { prompt_tokens: number; completion_tokens
   const meta = isRecord(body.usageMetadata) ? body.usageMetadata : (isRecord(body.usage_metadata) ? body.usage_metadata : null);
   const cachedFromMeta = meta && typeof meta.cachedContentTokenCount === 'number' ? meta.cachedContentTokenCount : undefined;
   const cached = cachedFromDetails ?? cachedFromMeta;
+  const clamp = (n: number): number => Number.isFinite(n) ? Math.max(0, Math.min(10_000_000, Math.floor(n))) : 0;
   return {
-    prompt_tokens: u.prompt_tokens,
-    completion_tokens: u.completion_tokens,
-    total_tokens: typeof u.total_tokens === 'number' ? u.total_tokens : u.prompt_tokens + u.completion_tokens,
-    ...(cached !== undefined ? { cached_tokens: cached } : {}),
+    prompt_tokens: clamp(u.prompt_tokens),
+    completion_tokens: clamp(u.completion_tokens),
+    total_tokens: typeof u.total_tokens === 'number' ? clamp(u.total_tokens) : clamp(u.prompt_tokens) + clamp(u.completion_tokens),
+    ...(cached !== undefined ? { cached_tokens: clamp(cached) } : {}),
   };
 }
 
@@ -373,6 +376,7 @@ export interface ChatOnceOptions {
    * path ignores it — leasing only applies to the embedded router.
    */
   leaseHolder?: string;
+  excludeKeyFingerprints?: string[];
   /**
    * R1 M2: the calling pairing's owner key (pairing id, or 'legacy').
    * Forwarded to the embedded router so its key selection draws only
@@ -397,16 +401,40 @@ export interface ChatOnceOptions {
   /** Optional per-attempt timeout bound (ms) forwarded to the embedded router
    * when fallback keys or models remain in the chain. */
   perAttemptTimeoutMs?: number;
+  /** External FreeLLMAPI is owner/admin only (Pass1 A02-H2). */
+  isOwnerOrAdmin?: boolean;
 }
 
 /** Single non-streaming chat completion; tries each model in the chain in order. */
-export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; model: string; providerId?: string; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_tokens?: number } }> {
-  const baseUrl = (process.env.FREE_LLM_API_URL || '').replace(/\/$/, '');
+let externalModeLogged = false;
+export async function chatOnce(rawOpts: ChatOnceOptions): Promise<{ text: string; model: string; providerId?: string; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_tokens?: number } }> {
+  const turnIdn = currentTurnIdentity();
+  const opts: ChatOnceOptions = {
+    ...rawOpts,
+    ownerKey: rawOpts.ownerKey ?? turnIdn?.ownerKey,
+    googleSub: rawOpts.googleSub ?? turnIdn?.googleSub ?? undefined,
+    isOwnerOrAdmin: rawOpts.isOwnerOrAdmin ?? turnIdn?.isOwnerOrAdmin,
+  };
+  const rawBaseUrl = (process.env.FREE_LLM_API_URL || '').replace(/\/$/, '');
   const apiKey = process.env.FREE_LLM_API_KEY || '';
-  // MERGE: no external FreeLLMAPI URL/key -> the embedded in-process router
-  // (server/router/) serves the request. The router does its own
-  // quality-ordered failover, so one call here walks the whole chain.
-  const useEmbeddedRouter = !baseUrl || !apiKey;
+  let baseUrl = '';
+  if (rawBaseUrl) {
+    try {
+      const u = new URL(rawBaseUrl);
+      const loopback = u.hostname === 'localhost' || u.hostname === '127.0.0.1' || u.hostname === '::1';
+      if ((u.protocol === 'https:' || (u.protocol === 'http:' && loopback)) && !u.username && !u.password && !u.search && !u.hash) {
+        baseUrl = `${u.origin}${u.pathname.replace(/\/+$/, '')}`;
+      } else {
+        console.error('[llm] FREE_LLM_API_URL rejected (must be https or loopback, no credentials/query) — using embedded router.');
+      }
+    } catch { console.error('[llm] FREE_LLM_API_URL malformed — using embedded router.'); }
+  }
+  const externalAllowed = opts.isOwnerOrAdmin === true || isOwnerPairing(opts.ownerKey);
+  if (baseUrl && apiKey && externalAllowed && !externalModeLogged) {
+    externalModeLogged = true;
+    console.error('[llm] WARNING: external FreeLLMAPI mode active for owner/admin turns — per-user pools/budgets/leases are bypassed on that path.');
+  }
+  const useEmbeddedRouter = !baseUrl || !apiKey || !externalAllowed;
   const chain = [...new Set(opts.chain?.length ? opts.chain : chatChain())];
   // R2-P2-S03-L1: the 5 s floor applies only to the default — an
   // explicit smaller timeoutMs is a deadline-capped caller's remaining
@@ -481,6 +509,7 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
         pinKeyId: opts.pinKeyId,
         pinKeyFingerprint: opts.pinKeyFingerprint,
         leaseHolder: opts.leaseHolder,
+        excludeKeyFingerprints: opts.excludeKeyFingerprints,
         ownerKey: opts.ownerKey,
         googleSub: opts.googleSub ?? undefined,
         signal,
@@ -506,8 +535,8 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
         readCappedBodyTextOrThrow(response, LLM_BODY_MAX_BYTES, 'Embedded router response'),
         new Promise<never>((_, reject) => {
           bodyTimer = setTimeout(() => {
-            const err = new Error('Embedded router body read timed out');
-            reject(err);
+            controller.abort(new Error('Embedded router body read timed out'));
+            reject(new Error('Embedded router body read timed out'));
           }, Math.max(remainingMs(), 1));
         }),
       ]);
@@ -530,6 +559,8 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
     } catch {
       throw new Error('Embedded router returned unparseable JSON');
     }
+    const finishReason = isRecord(body) && Array.isArray(body.choices) && isRecord(body.choices[0]) ? body.choices[0].finish_reason : undefined;
+    if (finishReason === 'length') throw new Error('Embedded router returned a truncated reply (finish_reason length)');
     const out = extractContent(body);
     // S03 F3: an empty reply is a model failure, not a success — like
     // unparseable JSON (M3) it must not be returned as an answer. The
@@ -593,8 +624,9 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
             // ERR-L2: the caller's abort cancels this fetch too.
             signal: opts.signal ? AbortSignal.any([controller.signal, opts.signal]) : controller.signal,
           });
-        } finally {
+        } catch (fetchErr) {
           clearTimeout(timer);
+          throw fetchErr;
         }
         // ORC-M7 + R2-P2-S03-L2: the body read is bounded by THIS
         // attempt's deadline (attempt start + attemptTimeoutMs), not
@@ -609,6 +641,7 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
             readCappedBodyTextOrThrow(res, LLM_BODY_MAX_BYTES, `Model ${model} response`),
             new Promise<never>((_, reject) => {
               textTimer = setTimeout(() => {
+                controller.abort();
                 const err = new Error(`Model ${model} body read timed out`);
                 err.name = 'AbortError';
                 reject(err);
@@ -617,6 +650,7 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
           ]);
         } finally {
           if (textTimer) clearTimeout(textTimer);
+          clearTimeout(timer);
         }
         if (!res.ok) {
           if (res.status === 400 && effort) {
@@ -682,6 +716,12 @@ export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; m
           recordModelFailure(model, res.status, null, text.slice(0, 200));
           lastErr = new Error(`Model ${model} returned unparseable JSON; trying next in chain.`);
           break; // next model
+        }
+        const finishReason = isRecord(body) && Array.isArray(body.choices) && isRecord(body.choices[0]) ? body.choices[0].finish_reason : undefined;
+        if (finishReason === 'length') {
+          recordModelFailure(model, res.status, null, 'truncated reply');
+          lastErr = new Error(`Model ${model} returned a truncated reply; trying next in chain.`);
+          break;
         }
         const out = extractContent(body);
         // S03 F3: an empty reply is a model failure, not a success — like

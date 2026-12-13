@@ -1,6 +1,8 @@
 import { GoogleGenAI, Type, ThinkingLevel, FunctionResponse, type FunctionDeclaration, type FunctionCall, type GenerateContentConfig, type Content, type Part } from "@google/genai";
 import { fetchAllowlisted } from './ssrfFetch.ts';
 import { readCappedBodyText, readCappedBodyTextOrThrow } from './cappedBody.ts';
+import { envProviderKeys, cleanEnvKeyValue } from './envKeys.ts';
+import { enterTurnIdentity } from './turnIdentity.ts';
 import fs from "fs/promises";
 import path from "path";
 import crypto from "crypto";
@@ -36,7 +38,7 @@ import {
 import {
   admitFreeTurn, recordFreeTurnUsage, freeTierEnabled,
   recordFreeBuildEscalation, noteFreeTierUpstreamFailure,
-  noteFreeTierUpstreamSuccess, releaseFreeSlot, ensureFreeTierCapsReady,
+  noteFreeTierUpstreamSuccess, releaseFreeSlot, ensureFreeTierCapsReady, touchFreeSlot, touchFreeTierOwnerTurn, noteFreeTierOwnerTurnStart,
 } from "./freeTierCaps.ts";
 import { loadPerChatMemory, buildPerChatMemoryBlock, recordChatTurn } from "./perChatMemory.ts";
 import { buildBasePrompt, loadPersona } from "./persona.ts";
@@ -1032,25 +1034,13 @@ import fsSync from "fs";
 
 // Track last successful responding key persistently so Nexus remembers and prioritizes it across turns & restarts
 const STICKY_KEY_FILE = path.resolve(process.cwd(), '.nexus_sticky_key.json');
-let lastSuccessfulKeyId: string | null = (() => {
-  try {
-    const raw = fsSync.readFileSync(STICKY_KEY_FILE, 'utf-8');
-    const parsed: unknown = JSON.parse(raw);
-    return isRecord(parsed) && typeof parsed.keyId === 'string' ? parsed.keyId : null;
-  } catch {
-    return null;
-  }
-})();
-
-export function getLastSuccessfulKeyId(): string | null {
-  return lastSuccessfulKeyId;
+const stickyByNamespace = new Map<string,string>();
+try{const parsed:unknown=JSON.parse(fsSync.readFileSync(STICKY_KEY_FILE,'utf-8'));if(isRecord(parsed)){if(typeof parsed.keyId==='string')stickyByNamespace.set('legacy',parsed.keyId);if(isRecord(parsed.byNamespace))for(const [k,v] of Object.entries(parsed.byNamespace))if(typeof v==='string')stickyByNamespace.set(k,v);}}catch{}
+export function getLastSuccessfulKeyId(namespace: string = 'legacy'): string | null { return stickyByNamespace.get(namespace) ?? null; }
+function persistStickyKeyId(keyId: string | null, namespace: string = 'legacy') {
+  if(keyId)stickyByNamespace.set(namespace,keyId);else stickyByNamespace.delete(namespace);
+  fs.writeFile(STICKY_KEY_FILE, JSON.stringify({ byNamespace: Object.fromEntries(stickyByNamespace), updatedAt: Date.now() }), 'utf-8').catch(() => {});
 }
-
-function persistStickyKeyId(keyId: string | null) {
-  lastSuccessfulKeyId = keyId;
-  fs.writeFile(STICKY_KEY_FILE, JSON.stringify({ keyId, updatedAt: Date.now() }), 'utf-8').catch(() => {});
-}
-
 const SECRETS_FILE = path.resolve(process.cwd(), '.secrets.json');
 
 export function getFreeLLMAPIUrl(): string {
@@ -1607,9 +1597,7 @@ export function buildEnvGeminiKeys(): KeyConfig[] {
       status: 'healthy',
     });
   };
-  const list = (process.env.GEMINI_API_KEYS || '').split(',');
-  list.forEach((k, i) => { push(k, i + 1); });
-  if (process.env.GEMINI_API_KEY) push(process.env.GEMINI_API_KEY, out.length + 1);
+  envProviderKeys('gemini').forEach((k, i) => { push(k, i + 1); });
   return out;
 }
 
@@ -1623,7 +1611,7 @@ export function buildEnvGeminiKeys(): KeyConfig[] {
 export function buildEnvGroqKeys(): KeyConfig[] {
   const seen = new Set<string>();
   const out: KeyConfig[] = [];
-  const list = (process.env.GROQ_API_KEYS || '').split(',');
+  const list = envProviderKeys('groq');
   list.forEach((raw, i) => {
     const apiKey = (raw || '').trim().replace(/^["']|["']$/g, '');
     if (!apiKey || seen.has(apiKey)) return;
@@ -1660,7 +1648,7 @@ export async function buildEnvOpenRouterKeys(): Promise<KeyConfig[]> {
   const liveDefault = (await firstOpenRouterFreeModel()) || 'openrouter/free';
   const seen = new Set<string>();
   const out: KeyConfig[] = [];
-  const list = (process.env.OPENROUTER_API_KEYS || '').split(',');
+  const list = envProviderKeys('openrouter');
   list.forEach((raw, i) => {
     const apiKey = (raw || '').trim().replace(/^["']|["']$/g, '');
     if (!apiKey || seen.has(apiKey)) return;
@@ -2118,7 +2106,7 @@ export function getKeyPoolStatus(keys: KeyConfig[]) {
       isActive: k.isActive,
       rpmLimit: k.rpmLimit,
       status,
-      isPinned: k.id === lastSuccessfulKeyId,
+      isPinned: k.id === getLastSuccessfulKeyId(k.googleSub ?? 'legacy'),
       cooldownUntil: stats.cooldownUntil,
       cooldownRemainingSec,
       requestsThisMinute,
@@ -2293,7 +2281,7 @@ export function selectBestKey(
   const prioritizedPool = customKeysPool.length > 0 ? customKeysPool : pool;
 
   // 2. Sticky Key: Always try the remembered working key FIRST (unless already failed/excluded in this request)
-  const stickyId = lastSuccessfulKeyId || clientStickyKeyId || null;
+  const stickyId = clientStickyKeyId || null;
   if (stickyId && !excludeKeyIds.has(stickyId)) {
     const preferredKey = prioritizedPool.find(k => k.id === stickyId);
     if (preferredKey) {
@@ -2543,7 +2531,7 @@ export async function recordKeySuccess(keyId: string, provider?: ApiProviderId, 
   // FreeAI free tier: never overwrite the owner's sticky key, never
   // persist the synthetic token's state (in-memory stats only).
   const freeKey = isFreeTierKeyId(keyId);
-  if (!opts.skipSticky && !freeKey) persistStickyKeyId(keyId);
+  if (!opts.skipSticky && !freeKey) persistStickyKeyId(keyId, ownerUid ?? 'legacy');
   const stats = getOrCreateStats(keyId, ownerUid);
   const effectiveOwner = ownerUid !== undefined ? ownerUid : stats.ownerUid;
   const now = Date.now();
@@ -2597,7 +2585,7 @@ export async function recordKeyCooldown(keyId: string, durationSec: number = 60,
     // on 401 (R04 §7); registry lanes are owned by the per-lane
     // circuit breaker (freeProviders.ts), which recovers when the
     // lane's env value rotates, so their stats must not disable.
-    if (isInvalidKey && isFreeAiKeyId(keyId)) {
+    if (status === 401 && isFreeAiKeyId(keyId)) {
       stats.disabled = true;
       stats.disabledReason = INVALID_KEY_MESSAGE;
     }
@@ -6806,6 +6794,7 @@ export async function streamOpenAICompatible(
   // that read mandatory for front-end builds.
   const planBlockReason = (): string | null => {
     if (!requiresImplementation) return null;
+    if (!planCompleted && isFreeTierExecCtx(execCtx)) return 'PLAN-FIRST: call read_skill for each relevant skill before writing code (omo_coordinate is not available on this free turn). For front-end builds read_skill(\'frontend-design\') is required — plus read_skill(\'frontend-developer\') for React apps.';
     if (!planCompleted) return 'PLAN-FIRST: no plan step has run yet. Before writing any code, call omo_coordinate with the task (Architect → Executor → Reviewer) and read_skill for each relevant skill. For front-end builds (website, landing page, dashboard, store, portfolio, game, or any UI), read_skill(\'frontend-design\') is required — plus read_skill(\'frontend-developer\') for React apps. Only call ask_question if the request is genuinely ambiguous — otherwise plan with sensible defaults and proceed.';
     if (frontendBuild && !skillsRead.has('frontend-design')) return 'PLAN-FIRST: a plan step ran, but this is a front-end build and read_skill(\'frontend-design\') has not been called yet — it is mandatory before the first write (anti-AI-slop, real state, responsive). Call read_skill with SkillName \'frontend-design\' first, then write.';
     return null;
@@ -8510,6 +8499,7 @@ export async function runGeminiAgentLoop(
   };
   const planBlockReason = (): string | null => {
     if (!requiresImplementation) return null;
+    if (!planCompleted && isFreeTierExecCtx(execCtx)) return 'PLAN-FIRST: call read_skill for each relevant skill before writing code (omo_coordinate is not available on this free turn). For front-end builds read_skill(\'frontend-design\') is required — plus read_skill(\'frontend-developer\') for React apps.';
     if (!planCompleted) return 'PLAN-FIRST: no plan step has run yet. Before writing any code, call omo_coordinate with the task (Architect → Executor → Reviewer) and read_skill for each relevant skill. For front-end builds (website, landing page, dashboard, store, portfolio, game, or any UI), read_skill(\'frontend-design\') is required — plus read_skill(\'frontend-developer\') for React apps. Only call ask_question if the request is genuinely ambiguous — otherwise plan with sensible defaults and proceed.';
     if (frontendBuild && !skillsRead.has('frontend-design')) return 'PLAN-FIRST: a plan step ran, but this is a front-end build and read_skill(\'frontend-design\') has not been called yet — it is mandatory before the first write (anti-AI-slop, real state, responsive). Call read_skill with SkillName \'frontend-design\' first, then write.';
     return null;
@@ -10415,7 +10405,7 @@ export async function handleOrchestratedChat(
   // base64 copy is not pinned for the whole multi-minute turn.
   let imageBase64: string | undefined = req.imageBase64;
 
-  const effectiveSessionId = sessionId || 'default';
+  const effectiveSessionId = sessionId || (isOwnerPairing(req.pairingId ?? null) ? 'default' : `visitor_${req.pairingId ? crypto.createHash('sha256').update(req.pairingId).digest('hex').slice(0,16) : crypto.randomUUID().replace(/-/g,'').slice(0,16)}`);
   // M5 (pass3 S09): a turn whose session IS an imported clone marks
   // it in use for the turn's lifetime, so import prune can never
   // count-evict the clone mid-work (plain github_import turns have
@@ -10446,6 +10436,7 @@ export async function handleOrchestratedChat(
     req.jobId,
   );
   const turnGoogleSub = await resolveTurnGoogleSub(req);
+  enterTurnIdentity({ ownerKey: turnOwnerKey, googleSub: turnGoogleSub, isOwnerOrAdmin: isOwnerPairing(req.pairingId ?? null) });
 
   // FreeAI keyless free tier (S1): eligibility decided ONCE here, at
   // turn start after identity resolution (R03 §1.4). Candidate only
@@ -10537,6 +10528,8 @@ export async function handleOrchestratedChat(
     }
     return freeAdmissionPromise;
   };
+  const freeHeartbeat = setInterval(() => { if (freeTierSlotId) touchFreeSlot(freeTierSlotId); if (req.freeTierSlotId) touchFreeSlot(req.freeTierSlotId); }, 30_000);
+  freeHeartbeat.unref?.();
   let freeUsageRecorded = false;
   const recordFreeUsageOnce = async (tokens: number): Promise<void> => {
     if (!freeTierAdmitted || freeUsageRecorded) return;
@@ -10556,6 +10549,7 @@ export async function handleOrchestratedChat(
   // Slot release for settle paths that never reach a usage record
   // (unhandled error, empty casual reply). Idempotent.
   const releaseFreeSlotOnce = (): void => {
+    clearInterval(freeHeartbeat);
     if (freeTierSlotId) {
       try { releaseFreeSlot(freeTierSlotId); } catch { /* idempotent */ }
     }
@@ -10563,7 +10557,7 @@ export async function handleOrchestratedChat(
   if (isFreeTierConfigured() && freeTierEnabled()) {
     const clientKeys = reqUserKeys || reqKeys || [];
     const hasClientKeys = clientKeys.some((k) => Boolean(k && k.isActive && k.apiKey));
-    const hasStudioEnvKey = Boolean(process.env.GEMINI_API_KEY) && !preferOnlyCustomKeys;
+    const hasStudioEnvKey = Boolean(cleanEnvKeyValue(process.env.GEMINI_API_KEY)) && !preferOnlyCustomKeys && isOwnerPairing(req.pairingId ?? null);
     // Owner orders 2026-12-14: signed-in non-owner with no USABLE
     // own keys = free lanes like keyless; key holder may opt in
     // (useFreeLanes toggle, default off) to free-first. Owner/
@@ -10636,6 +10630,11 @@ export async function handleOrchestratedChat(
         isJob: Boolean(req.jobId),
       }).eligible;
     }
+  }
+  if (req.freeTierSlotId && !freeTierCandidate) {
+    // Route admitted but orchestrator eligibility differs: release
+    // the slot immediately instead of holding it during an own-key turn.
+    try { releaseFreeSlot(req.freeTierSlotId); } catch { /* idempotent */ }
   }
   const messages = Array.isArray(rawMessages) ? rawMessages : [];
   const promptFallback = req.resumeCheckpoint?.prompt || '';
@@ -10937,7 +10936,7 @@ export async function handleOrchestratedChat(
       }
       // Gate 1 — owner-only (isOwnerKey on the turn's owner key).
       if (!isOwnerKey(turnOwnerKey)) {
-        throw new Error('Repo-work mode is owner-only — this browser is not the owner browser.');
+        throw new Error(freeTierCandidate ? 'ফ্রি সার্ভিসে GitHub repo-তে কাজ করা যাবে না — নিজের key যোগ করে owner হিসেবে চেষ্টা করুন।' : 'Repo-work mode is owner-only — this browser is not the owner browser.');
       }
       // Gate 2 — allow-list, via the SAME read path the MCP call-time
       // gate uses. No uid / empty list / unlisted repo fails CLOSED.
@@ -11637,7 +11636,7 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
       }
       const { text, model, usage, providerId: freeProviderId } = freeTierCandidate
         ? await freeProviderChatOnce({
-            system: `${await getCasualSystem(sessionId, ownerKeyForPairing(req.pairingId ?? null))}\n[FREE-TIER CHAT: no turn limit; text only here — no image/video/live-call/grounding in casual chat. Website building, free Pollinations image and web_search are available in a build turn. Some free models may train on prompts; warn against secret code if asked.]`,
+            system: `You are Nexus, a helpful assistant. Reply in the user's language, warmly and briefly.\n[FREE-TIER CHAT: no turn limit; text only here — no image/video/live-call/grounding in casual chat. Website building, free Pollinations image and web_search are available in a build turn. Some free models may train on prompts; warn against secret code if asked.]`,
             user: lastMessage,
             maxTokens: 800,
             timeoutMs: 60000,
@@ -11652,6 +11651,7 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
             // env keys) — the embedded router must not burn another
             // pairing's dashboard/secrets keys for a greeting.
             ownerKey: ownerKeyForPairing(req.pairingId ?? null),
+            isOwnerOrAdmin: isOwnerPairing(req.pairingId ?? null),
             // Google sign-in (2026-12-06, Firebase Auth): the acting
             // account's pool keys — turnGoogleSub carries the Firebase
             // `uid` (the name is historical, never a Google `sub`).
@@ -11844,17 +11844,19 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
   ]);
 
   systemOptions.isFirstBuildOfSession = !hasPriorBuild;
-  if (userMemory !== undefined) systemOptions.memory = userMemory;
-  if (userLessons !== undefined) systemOptions.lessons = userLessons;
+  // Free lanes may train on prompts: never send user memory, lessons,
+  // persona or per-chat recall on a free-candidate turn.
+  if (!freeTierCandidate && userMemory !== undefined) systemOptions.memory = userMemory;
+  if (!freeTierCandidate && userLessons !== undefined) systemOptions.lessons = userLessons;
 
   try {
-    if (persona) {
+    if (!freeTierCandidate && persona) {
       systemOptions.personaPrompt = buildBasePrompt(persona);
     }
   } catch { /* persona unavailable — default persona applies */ }
 
   try {
-    if (perChatMem && systemOptions.personaPrompt) {
+    if (!freeTierCandidate && perChatMem && systemOptions.personaPrompt) {
       const perChatBlock = buildPerChatMemoryBlock(perChatMem);
       if (perChatBlock) systemOptions.personaPrompt = `${systemOptions.personaPrompt}\n\n${perChatBlock}`;
     }
@@ -11945,6 +11947,11 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
   }
   for (const k of userKeys) {
     k.model = normalizeModelName(k.provider, k.model);
+    if (allKeysMap.has(k.id) || k.id.startsWith('env-') || k.id.startsWith('pool-') || k.id === 'studio_primary_key') {
+      k.id = `client-${turnOwnerKey}-${k.id}`.slice(0, 160);
+    }
+    // dedupe same provider+value: owned/disk copy already present wins
+    if ([...allKeysMap.values()].some((e) => e.provider === k.provider && e.apiKey.trim() === k.apiKey.trim())) continue;
     allKeysMap.set(k.id, k);
   }
   // SEC-L5 (full-code audit, Phase 2): client-supplied userKeys arrive
@@ -11989,14 +11996,14 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
     Boolean(k.isActive && k.apiKey)
   );
 
-  if (process.env.GEMINI_API_KEY && !preferOnlyCustomKeys) {
-    const hasStudio = activePool.some(k => k.id === 'studio_primary_key');
+  if (cleanEnvKeyValue(process.env.GEMINI_API_KEY) && !preferOnlyCustomKeys && isOwnerPairing(req.pairingId ?? null)) {
+    const hasStudio = activePool.some(k => k.id === 'studio_primary_key' || (k.provider==='gemini' && k.apiKey.trim()===cleanEnvKeyValue(process.env.GEMINI_API_KEY)));
     if (!hasStudio) {
       activePool.push({
         id: 'studio_primary_key',
         name: 'Primary Studio Engine',
         provider: 'gemini',
-        apiKey: process.env.GEMINI_API_KEY,
+        apiKey: cleanEnvKeyValue(process.env.GEMINI_API_KEY),
         model: 'gemini-3.5-flash-lite',
         isActive: true,
         rpmLimit: 60,
@@ -12355,7 +12362,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
     // A parked tool-failure escalation overrides the provider preference:
     // the next attempt must land on an OpenRouter key (selectBestKey falls
     // back to the unfiltered pool when no OpenRouter key exists).
-    const { key, reason: selectionReason } = selectBestKey(activePool, effectivePreferredProvider, excludedKeyIds, reqStickyKeyId);
+    const { key, reason: selectionReason } = selectBestKey(activePool, effectivePreferredProvider, excludedKeyIds, reqStickyKeyId ?? getLastSuccessfulKeyId(turnGoogleSub ?? turnOwnerKey));
 
     if (key) {
       excludedKeyIds.add(key.id);
@@ -12998,7 +13005,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
         if (isAuthError) sawAuthError = true;
         if (isNetworkError) sawNetworkError = true;
 
-        const nextCandidateHint = selectBestKey(activePool, effectivePreferredProvider, excludedKeyIds, reqStickyKeyId).key;
+        const nextCandidateHint = selectBestKey(activePool, effectivePreferredProvider, excludedKeyIds, reqStickyKeyId ?? getLastSuccessfulKeyId(turnGoogleSub ?? turnOwnerKey)).key;
         const nextKeyDesc = nextCandidateHint
           ? `${nextCandidateHint.name} (${nextCandidateHint.provider.toUpperCase()})`
           : 'next fallback API';
@@ -13162,7 +13169,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
 
   const wasCancelledBeforeFallback = isTurnCancelledFor({ sessionId, jobId: req.jobId, turnId });
   // Seamless Fallback: If custom keys hit errors or rate limits, auto-fallback across resilient Gemini Studio models
-  if (!succeeded && !freeTierTurn && !wasCancelledBeforeFallback && !preferOnlyCustomKeys && process.env.GEMINI_API_KEY) {
+  if (!succeeded && !freeTierTurn && !wasCancelledBeforeFallback && !preferOnlyCustomKeys && cleanEnvKeyValue(process.env.GEMINI_API_KEY) && isOwnerPairing(req.pairingId ?? null) && !activePool.some((k)=>k.provider==='gemini' && k.apiKey.trim()===cleanEnvKeyValue(process.env.GEMINI_API_KEY))) {
     const client = new GoogleGenAI({
       apiKey: process.env.GEMINI_API_KEY,
       httpOptions: { headers: { "User-Agent": "aistudio-build" }, timeout: 120_000 }
@@ -13171,7 +13178,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
 
     for (const fallbackModel of fallbackChain) {
       if (isTurnCancelledFor({ sessionId, jobId: req.jobId, turnId })) break;
-      const fbReserved = await persistReserveDailyUse('gemini', process.env.GEMINI_API_KEY).catch(() => false);
+      const fbReserved = await persistReserveDailyUse('gemini', cleanEnvKeyValue(process.env.GEMINI_API_KEY)).catch(() => false);
       if (!fbReserved) {
         sawDailyFreeLimit = true;
         continue;
@@ -13181,7 +13188,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
       // studio key, and settlement refunds only undelivered units.
       const studioKey: KeyConfig = {
         id: 'studio_primary_key', provider: 'gemini', name: 'Primary Studio Engine',
-        apiKey: process.env.GEMINI_API_KEY, model: fallbackModel, isActive: true, rpmLimit: 15,
+        apiKey: cleanEnvKeyValue(process.env.GEMINI_API_KEY), model: fallbackModel, isActive: true, rpmLimit: 15,
       };
       beginKeyAttemptAccounting(studioKey);
       try {
@@ -13239,7 +13246,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
         succeeded = true;
         lastUsedModel = fallbackModel;
         finalAssistantText = fullText;
-        persistStickyKeyId("studio_primary");
+        persistStickyKeyId("studio_primary_key", turnOwnerKey);
         const fbDeliveredUses = await settleKeyAttemptAccounting(studioKey, true);
         await recordKeySuccess('studio_primary_key', 'gemini', process.env.GEMINI_API_KEY, { alreadyReserved: true, skipSticky: true, count: fbDeliveredUses }, null);
 

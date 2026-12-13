@@ -269,12 +269,13 @@ function main(): void {
       FREE_PROVIDER_POLLINATIONS_ENABLED: 'false', FREE_PROVIDER_AIHORDE_ENABLED: 'false' });
     noteFreeTierUpstreamFailure({ status: 429, retryAfterSeconds: 60 }, { nowMs: T0 });
     assert.equal(admitFreeTurn({ pairingId: PAIR_A, ip: '1.1.1.1' }, { nowMs: T0 }).code, 'FREE_TIER_UPSTREAM_DOWN');
-    // Breaker floor is 5 min even when Retry-After says 60 s.
+    // Breaker floor is 60 s (pass1 A11-L1): still down at +30 s,
+    // recovered by +2 min.
     assert.equal(
-      admitFreeTurn({ pairingId: PAIR_A, ip: '1.1.1.1' }, { nowMs: T0 + 2 * 60_000 }).code,
+      admitFreeTurn({ pairingId: PAIR_A, ip: '1.1.1.1' }, { nowMs: T0 + 30_000 }).code,
       'FREE_TIER_UPSTREAM_DOWN',
     );
-    releaseFreeSlot(admitOk({ pairingId: PAIR_A, ip: '1.1.1.1' }, T0 + 6 * 60_000), { nowMs: T0 + 6 * 60_000 });
+    releaseFreeSlot(admitOk({ pairingId: PAIR_A, ip: '1.1.1.1' }, T0 + 2 * 60_000), { nowMs: T0 + 2 * 60_000 });
 
     noteFreeTierUpstreamFailure({ status: 401 }, { nowMs: T0 + 7 * 60_000 });
     assert.equal(

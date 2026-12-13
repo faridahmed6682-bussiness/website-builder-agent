@@ -139,14 +139,14 @@ async function main(): Promise<void> {
       assert.equal(await pools.readPool(UID_A, 'gemini'), null);
     });
 
-    await check('tampered ownerUid: A doc re-stamped with B reads as not-found for A', async () => {
+    await check('tampered ownerUid: A doc re-stamped with B throws invalid for A', async () => {
       const docPath = `nexus_users/${UID_A}/keyPools/gemini`;
       const doc = fakeDb.store.get(docPath);
       assert.ok(doc, 'A gemini doc exists');
       fakeDb.store.set(docPath, { ...doc, ownerUid: UID_B });
       useHandle(UID_A);
-      assert.equal(await pools.readPool(UID_A, 'gemini'), null);
-      assert.deepEqual(await pools.readPoolKeysForCall(UID_A, 'gemini'), []);
+      await assert.rejects(() => pools.readPool(UID_A, 'gemini'));
+      await assert.rejects(() => pools.readPoolKeysForCall(UID_A, 'gemini'));
       // And B must not gain A's keys through the tampered stamp either
       // (the doc path is under A's uid, and B reads only B's path).
       useHandle(UID_B);

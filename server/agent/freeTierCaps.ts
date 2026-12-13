@@ -72,7 +72,7 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'node:crypto';
 import type { CloudMirror } from './cloudMirror.ts';
-import { hasAvailableFreeLane, isFreeTierConfigured, noteFreeProviderFailure, noteFreeProviderSuccess } from './freeProviders.ts';
+import { hasAvailableFreeLane, isFreeTierConfigured, noteFreeProviderFailure, noteFreeProviderSuccess, freeProviderRetryAfterSeconds } from './freeProviders.ts';
 
 export type FreeTierReason =
   | 'FREE_TIER_DAILY_CAP'
@@ -163,10 +163,10 @@ function envNumber(name: string, fallback: number): number {
  * awake budget (skips verify only), metrics storage bound. */
 export function freeTierCapsConfig(): FreeTierCapsConfig {
   return {
-    concurrency: Math.max(1, Math.floor(envNumber('FREE_TIER_CONCURRENCY', 1))),
+    concurrency: Math.min(4, Math.max(1, Math.floor(envNumber('FREE_TIER_CONCURRENCY', 1)))),
     awakeWorkerMsPerDay: envNumber('FREE_TIER_WORKER_HOURS_DAY', 0.5) * 3_600_000,
     awakeTailMs: envNumber('FREE_TIER_AWAKE_TAIL_MS', 15 * 60_000),
-    maxIdentitiesPerDay: Math.floor(envNumber('FREE_TIER_MAX_IDENTITIES_DAY', 10_000)),
+    maxIdentitiesPerDay: Math.min(2_000, Math.floor(envNumber('FREE_TIER_MAX_IDENTITIES_DAY', 1_000))),
   };
 }
 
@@ -275,11 +275,13 @@ function nonNeg(v: unknown): number {
 export function validateFreeTierUsageState(value: unknown): FreeTierUsageState | null {
   if (!isRecord(value) || value.version !== 1 || !isRecord(value.days)) return null;
   const days: Record<string, DayUsage> = {};
+  if (Object.keys(value.days).length > 40) return null;
   for (const [day, raw] of Object.entries(value.days)) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || !isRecord(raw) || !isRecord(raw.identities)) return null;
     const identities: Record<string, IdentityUsage> = {};
+    if (Object.keys(raw.identities).length > 2_000) return null;
     for (const [key, entry] of Object.entries(raw.identities)) {
-      if (!isRecord(entry)) return null;
+      if (key.length > 80 || !isRecord(entry)) return null;
       identities[key] = { turns: nonNeg(entry.turns), builds: nonNeg(entry.builds) };
     }
     days[day] = {
@@ -351,7 +353,7 @@ function usageFilePath(): string {
 
 function pruneOldDays(s: FreeTierUsageState, nowMs: number): void {
   // Keep 35 days (R04 §2): covers the monthly awake sum + audit.
-  const cutoff = dhakaDayKey(nowMs - 35 * 86_400_000);
+  const cutoff = dhakaDayKey(nowMs - 14 * 86_400_000);
   s.days = Object.fromEntries(Object.entries(s.days).filter(([day]) => day >= cutoff));
 }
 
@@ -409,6 +411,10 @@ function persistMirror(nowMs: number): void {
 
 function persist(nowMs: number): void {
   const s = loadState(nowMs);
+  for (const day of Object.values(s.days)) {
+    const keys = Object.keys(day.identities);
+    if (keys.length > 2_000) for (const k of keys.slice(2_000)) delete day.identities[k];
+  }
   s.updatedAtMs = nowMs;
   pruneOldDays(s, nowMs);
   try {
@@ -451,7 +457,7 @@ export async function ensureFreeTierCapsReady(nowMs: number = Date.now()): Promi
   loadState(nowMs);
   if (mirrorHydrated) return true;
   if (mirrorHydratePromise) return mirrorHydratePromise;
-  if (mirrorFailed && nowMs - mirrorLastFailureMs < 60_000) return false;
+  if (mirrorFailed && nowMs - mirrorLastFailureMs < 60_000) return true; // metrics-only: best-effort
   // F2 residual: assume a mirror may exist until proven otherwise,
   // so admission during the dynamic import fails closed instead of
   // judging against unhydrated counters.
@@ -490,8 +496,8 @@ export async function ensureFreeTierCapsReady(nowMs: number = Date.now()): Promi
     } catch {
       mirrorFailed = true;
       mirrorLastFailureMs = Date.now();
-      console.error('[free-tier] Usage mirror hydrate failed — free admission fails closed until it recovers.');
-      return false;
+      console.error('[free-tier] Usage mirror hydrate failed — metrics degrade to file/in-memory; free admission continues.');
+      return true;
     } finally {
       mirrorHydratePromise = null;
     }
@@ -508,6 +514,7 @@ export async function flushFreeTierCaps(): Promise<void> {
 // Identity hashing
 // ---------------------------------------------------------------------------
 
+const processSalt = crypto.randomBytes(32).toString('hex');
 function hashSalt(): string {
   // Stable operator salt preferred; otherwise derive from any
   // configured lane secret so keyless-only deployments with a
@@ -520,7 +527,7 @@ function hashSalt(): string {
     || process.env.AGNES_API_KEY
     || process.env.REQUESTY_API_KEY
     || process.env.CLOUDFLARE_WORKERS_AI_TOKEN
-    || 'free-tier-no-token';
+    || processSalt;
 }
 
 function hashIdentity(kind: 'p' | 'i' | 'u', value: string): string {
@@ -557,6 +564,7 @@ interface FreeSlot {
   uid: string | null;
   isBuild: boolean;
   startedAtMs: number;
+  lastHeartbeatMs: number;
 }
 
 const activeSlots = new Map<string, FreeSlot>();
@@ -633,11 +641,21 @@ const SLOT_TTL_MS = 30 * 60_000; // H2: leaked slots/owner count reap
 
 function reapStaleSlots(nowMs: number): void {
   for (const [id, slot] of activeSlots) {
-    if (nowMs - slot.startedAtMs > SLOT_TTL_MS) activeSlots.delete(id);
+    if (nowMs - slot.lastHeartbeatMs > SLOT_TTL_MS) activeSlots.delete(id);
   }
   if (ownerActiveCount > 0 && nowMs - lastOwnerActivityMs > SLOT_TTL_MS) {
     ownerActiveCount = 0;
   }
+}
+/** Heartbeat a live free slot / owner turn so long turns are not
+ * reaped mid-run (Pass1 A11-M1). Callers interval this during a turn. */
+export function touchFreeSlot(slotId: string | null | undefined, nowMs: number = Date.now()): void {
+  if (!slotId) return;
+  const slot = activeSlots.get(slotId);
+  if (slot) slot.lastHeartbeatMs = nowMs;
+}
+export function touchFreeTierOwnerTurn(nowMs: number = Date.now()): void {
+  if (ownerActiveCount > 0) lastOwnerActivityMs = nowMs;
 }
 
 function concurrencyRefusal(
@@ -689,6 +707,7 @@ function takeSlot(hashed: HashedIdentity, isBuild: boolean, nowMs: number, cfg: 
     uid: hashed.uid,
     isBuild,
     startedAtMs: nowMs,
+    lastHeartbeatMs: nowMs,
   });
   // Awake clock (R04 §4): starts only when this turn is what keeps
   // the API service awake — no owner activity in the previous
@@ -766,9 +785,7 @@ export function admitFreeTurn(
   // M3: counters are metrics only (no turn limit) — a corrupt
   // metrics file degrades accounting, never blocks a turn. The
   // corrupt file is still never overwritten (persist guard).
-  if (mirrorConfigured && !mirrorHydrated) {
-    return refuse('FREE_TIER_UPSTREAM_DOWN', 120);
-  }
+  // Metrics mirror is best-effort (no turn limit): never refuse here.
   // Legacy FreeAI upstream breaker / token self-disable: these
   // close admission only when NO lane is available. With other
   // lanes up, per-lane circuit breakers (freeProviders.ts) carry
@@ -780,7 +797,7 @@ export function admitFreeTurn(
     if (s.breakerUntilMs > nowMs) {
       return refuse('FREE_TIER_UPSTREAM_DOWN', Math.ceil((s.breakerUntilMs - nowMs) / 1000));
     }
-    return refuse('FREE_TIER_UPSTREAM_DOWN', 120);
+    return refuse('FREE_TIER_UPSTREAM_DOWN', freeProviderRetryAfterSeconds(nowMs) ?? 120);
   }
 
   const isBuild = input.isBuild === true;
@@ -824,6 +841,8 @@ export function recordFreeBuildEscalation(
   if (!freeTierEnabled()) return refuse('FREE_TIER_DISABLED');
   if (!input.pairingId) return refuse('FREE_TIER_PAIRING_REQUIRED');
   const cfg = freeTierCapsConfig();
+  reapStaleSlots(nowMs);
+  if (ownerActiveCount > 0) return refuse('FREE_TIER_BUSY', 60);
   const s = loadState(nowMs);
   const day = dayUsage(s, dhakaDayKey(nowMs));
   const hashed = hashTurnIdentity(input);
@@ -907,7 +926,7 @@ export function noteFreeTierUpstreamFailure(
   // availability (admission/status) reflects this failure.
   noteFreeProviderFailure('freeai', input, process.env, nowMs);
   const s = loadState(nowMs);
-  if (input.status === 401 || input.status === 403) {
+  if (input.status === 401) {
     s.upstreamDisabledFingerprint = tokenFingerprint();
     console.error('[free-tier] Upstream rejected the server token — free tier self-disabled until the token is rotated. Owner path unaffected.');
     persist(nowMs);
@@ -915,7 +934,7 @@ export function noteFreeTierUpstreamFailure(
   }
   if (input.status === 429) {
     const retryMs = (input.retryAfterSeconds ?? 0) * 1000;
-    const cooldownMs = Math.min(Math.max(retryMs, 5 * 60_000), 60 * 60_000);
+    const cooldownMs = Math.min(Math.max(retryMs, 60_000), 60 * 60_000);
     s.breakerUntilMs = Math.max(s.breakerUntilMs, nowMs + cooldownMs);
     persist(nowMs);
   }
@@ -989,8 +1008,8 @@ export function freeTierVisitorStatus(
   const nowMs = opts?.nowMs ?? Date.now();
   loadState(nowMs);
   const available = freeTierEnabled()
-    && !(mirrorConfigured && !mirrorHydrated)
-    && hasAvailableFreeLane(process.env, 'chat', nowMs);
+    && hasAvailableFreeLane(process.env, 'chat', nowMs)
+    && activeSlots.size < freeTierCapsConfig().concurrency;
   return { available, dailyLimit: null, remainingToday: null, resetsAt: null };
 }
 

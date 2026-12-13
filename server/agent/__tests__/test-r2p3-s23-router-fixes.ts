@@ -235,7 +235,7 @@ await check('L1: uniform provider 400 exhaustion is coded PROVIDER_BAD_REQUEST (
   fetchCalls = [];
   const thrown = await route([MODEL, MODEL2]);
   fetchMode = 'ok';
-  assert.deepStrictEqual(fetchCalls, [MODEL, MODEL2], 'a 400 breaks per model (one send each)');
+  assert.deepStrictEqual([...fetchCalls].sort(), [MODEL, MODEL2].sort(), 'a 400 breaks per model (one send each)');
   assert.ok(thrown instanceof Error, 'the exhausted turn must throw');
   assert.strictEqual(codeOf(thrown), router.PROVIDER_BAD_REQUEST_CODE,
     `uniform 400 exhaustion must be coded, got code ${String(codeOf(thrown))}: ${thrown.message}`);

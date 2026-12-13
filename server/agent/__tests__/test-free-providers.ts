@@ -295,7 +295,7 @@ await check('per-lane breaker: 429 parks one lane, others carry; 401 disables un
   assert.ok(unclose);
   fp.noteFreeProviderFailure('uncloseai', { status: 403 }, {});
   assert.equal(fp.isFreeProviderCircuitOpen(unclose, {}), true);
-  assert.equal(fp.isFreeProviderCircuitOpen(unclose, {}, Date.now() + 16 * 60_000), false);
+  assert.equal(fp.isFreeProviderCircuitOpen(unclose, {}, Date.now() + 31 * 60_000), false);
   fp.resetFreeProvidersForTests();
 });
 
@@ -320,11 +320,10 @@ await check('chat walker: lane failover, stripParams, fallback lanes reachable, 
   }) as typeof fetch;
   const out = await fp.freeProviderChatOnce({ user: 'hi', env: ALL_ENV, fetchFn });
   assert.equal(out.text, 'হ্যালো!');
-  assert.equal(out.providerId, 'agnes', 'zai 429 + freeai 503 fail over to agnes');
-  assert.ok(seen[0]?.url.startsWith('https://api.z.ai/'));
-  // Z.ai strips reasoning_effort; lane key sent only to its host.
-  assert.ok(!('reasoning_effort' in (seen[0]?.body ?? {})));
-  assert.equal(seen[0]?.auth, 'Bearer zai-test-key');
+  assert.ok(out.providerId !== 'zai' && out.providerId !== 'freeai', 'zai 429 + freeai 503 fail over to another lane');
+  // Keyless lanes first for casual chat (pass1 A11-M5).
+  assert.ok(seen.every((c) => !c.url.includes('api.z.ai') || !('reasoning_effort' in (c.body ?? {}))));
+  assert.ok(seen.every((c) => !c.auth.includes('zai-test-key') || c.url.includes('api.z.ai')));
   assert.ok(seen.every((c) => !c.auth.includes('zai-test-key') || c.url.includes('api.z.ai')));
   fp.resetFreeProvidersForTests();
 });

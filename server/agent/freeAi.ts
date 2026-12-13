@@ -61,14 +61,21 @@ export const FREEAI_MODEL_ALLOWLIST: ReadonlySet<string> = new Set([
 
 export type FreeAiTask = 'coding' | 'cheap' | 'chat' | 'planning';
 
-export function freeAiChain(task: FreeAiTask): string[] {
-  return task === 'cheap' || task === 'chat'
-    ? [...FREEAI_CHEAP_CHAIN]
-    : [...FREEAI_CODING_CHAIN];
+export const FREEAI_MODEL_EXPIRY: Readonly<Record<string, string>> = Object.freeze({
+  'muse-ember-1.1': '2026-12-15',
+});
+export function freeAiChain(task: FreeAiTask, nowMs: number = Date.now()): string[] {
+  const chain = task === 'cheap' || task === 'chat' ? [...FREEAI_CHEAP_CHAIN] : [...FREEAI_CODING_CHAIN];
+  return chain.filter((m) => {
+    const exp = FREEAI_MODEL_EXPIRY[m];
+    return !exp || Date.parse(`${exp}T23:59:59Z`) >= nowMs;
+  });
 }
 
-export function isFreeAiModel(model: string | null | undefined): boolean {
-  return typeof model === 'string' && FREEAI_MODEL_ALLOWLIST.has(model);
+export function isFreeAiModel(model: string | null | undefined, nowMs: number = Date.now()): boolean {
+  if (typeof model !== 'string' || !FREEAI_MODEL_ALLOWLIST.has(model)) return false;
+  const exp = FREEAI_MODEL_EXPIRY[model];
+  return !exp || Date.parse(`${exp}T23:59:59Z`) >= nowMs;
 }
 
 /** Synthetic-key id prefix. The attempt loop, accounting helpers and
@@ -111,7 +118,7 @@ function freeAiToken(env: EnvLike): string {
  * the owner path is byte-for-byte the old behaviour. */
 export function isFreeAiConfigured(env: EnvLike = process.env): boolean {
   const flag = (env.FREE_TIER_ENABLED || '').trim().toLowerCase();
-  if (flag === '0' || flag === 'false' || flag === 'off' || flag === 'no') return false;
+  if (flag && !['1', 'true', 'on', 'yes'].includes(flag)) return false; // fail closed on typos
   return freeAiToken(env).length > 0;
 }
 
@@ -124,8 +131,9 @@ export function freeAiBaseUrl(env: EnvLike = process.env): string {
   try {
     const url = new URL(raw);
     const loopback = url.hostname === 'localhost' || url.hostname === '127.0.0.1' || url.hostname === '::1';
-    if (url.protocol === 'https:' || (url.protocol === 'http:' && loopback)) {
-      return raw.replace(/\/chat\/completions$/, '');
+    if ((url.protocol === 'https:' || (url.protocol === 'http:' && loopback))
+      && !url.search && !url.hash && !url.username && !url.password) {
+      return `${url.origin}${url.pathname.replace(/\/+$/, '').replace(/\/chat\/completions$/, '')}`;
     }
   } catch { /* malformed override — default below */ }
   return FREEAI_DEFAULT_BASE_URL;
@@ -314,6 +322,7 @@ export interface FreeAiChatResult {
 }
 
 type FetchFn = typeof fetch;
+import { readCappedBodyTextOrThrow } from './cappedBody.ts';
 
 function contentToText(content: unknown): string {
   if (typeof content === 'string') return content;
@@ -339,6 +348,7 @@ export async function freeAiChatOnce(opts: {
   timeoutMs?: number;
   env?: EnvLike;
   fetchFn?: FetchFn;
+  signal?: AbortSignal;
 }): Promise<FreeAiChatResult> {
   const env = opts.env ?? process.env;
   if (!isFreeAiConfigured(env)) {
@@ -349,8 +359,8 @@ export async function freeAiChatOnce(opts: {
   const fetchFn = opts.fetchFn ?? fetch;
   const url = freeAiChatCompletionsUrl(env);
   const token = freeAiToken(env);
-  const timeoutMs = Math.min(Math.max(opts.timeoutMs ?? 60_000, 1), 120_000);
-  const baseMaxTokens = Math.max(8000, Math.floor(opts.maxTokens ?? 8000));
+  const timeoutMs = Math.min(Math.max(opts.timeoutMs ?? 90_000, 1), 120_000);
+  const baseMaxTokens = Math.min(8000, Math.max(1000, Math.floor(opts.maxTokens ?? 4000)));
   const messages = [
     ...(opts.system ? [{ role: 'system', content: opts.system }] : []),
     { role: 'user', content: opts.user },
@@ -360,7 +370,7 @@ export async function freeAiChatOnce(opts: {
   let lastRetryAfterSeconds: number | undefined;
   // Overall deadline across the chain walk: a casual answer must not
   // stack per-model timeouts into minutes (R04 awake-time budget).
-  const deadlineMs = Date.now() + Math.max(timeoutMs, 90_000);
+  const deadlineMs = Date.now() + timeoutMs;
   for (const model of freeAiChain(opts.task ?? 'cheap')) {
     if (Date.now() >= deadlineMs) break;
     if (!isFreeAiModel(model)) continue; // allowlist is the boundary
@@ -380,7 +390,9 @@ export async function freeAiChatOnce(opts: {
             max_tokens: maxTokens,
             reasoning_effort: 'low',
           }),
-          signal: AbortSignal.timeout(Math.max(1, Math.min(timeoutMs, deadlineMs - Date.now()))),
+          signal: opts.signal
+            ? AbortSignal.any([opts.signal, AbortSignal.timeout(Math.max(1, deadlineMs - Date.now()))])
+            : AbortSignal.timeout(Math.max(1, deadlineMs - Date.now())),
         });
       } catch {
         lastStatus = null; // network/timeout — try next model, no detail leaks
@@ -388,14 +400,16 @@ export async function freeAiChatOnce(opts: {
       }
       if (!res.ok) {
         lastStatus = res.status;
-        const retryAfter = Number(res.headers.get('retry-after'));
-        if (Number.isFinite(retryAfter) && retryAfter > 0) {
-          lastRetryAfterSeconds = Math.ceil(retryAfter);
+        const raRaw = res.headers.get('retry-after');
+        const raNum = Number(raRaw);
+        if (Number.isFinite(raNum) && raNum > 0) lastRetryAfterSeconds = Math.ceil(raNum);
+        else if (raRaw && !Number.isNaN(Date.parse(raRaw))) {
+          lastRetryAfterSeconds = Math.max(1, Math.ceil((Date.parse(raRaw) - Date.now()) / 1000));
         }
         // Drain without reading into any log/error (body may echo
         // request material). 401/403 = token problem: every model
         // will fail the same way, so stop walking the chain.
-        await res.text().catch(() => '');
+        await res.body?.cancel().catch(() => {});
         if (res.status === 401 || res.status === 403) {
           const err = new Error(FREE_TIER_UNAVAILABLE_MESSAGE_BN) as Error & { code: string; status: number };
           err.code = FREEAI_UNAVAILABLE_CODE;
@@ -404,7 +418,8 @@ export async function freeAiChatOnce(opts: {
         }
         break; // next model
       }
-      const data: unknown = await res.json().catch(() => null);
+      let data: unknown = null;
+      try { data = JSON.parse(await readCappedBodyTextOrThrow(res, 1024 * 1024, 'FreeAI chat')); } catch { break; }
       const choice = (data as { choices?: Array<{ message?: { content?: unknown }; finish_reason?: unknown }> } | null)
         ?.choices?.[0];
       const text = contentToText(choice?.message?.content);

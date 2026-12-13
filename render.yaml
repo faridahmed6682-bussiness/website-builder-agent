@@ -93,7 +93,7 @@ services:
         sync: false
       - key: FREE_LLM_API_MODEL
         value: auto:balanced
-      # Optional fallback: direct Gemini keys (free tier). Leave unset to
+      # OWNER-ONLY operator keys: code serves these only to the owner pairing, never to visitors/other accounts. Optional fallback: direct Gemini keys. Leave unset to
       # run FreeLLMAPI-only. GEMINI_API_KEYS = comma-separated list, one key
       # per Google Cloud project (the user has 10, each its own project, so
       # each carries its own Hydrogen quota). GEMINI_API_KEY = legacy single key.
@@ -169,6 +169,14 @@ services:
       # Dashboard-set; without it the pool key falls back to a key
       # derived from SERVER_AUTH_TOKEN, then a machine-local file key.
       - key: KEY_POOL_ENCRYPTION_KEY
+        sync: false
+      - key: FIREBASE_SERVICE_ACCOUNT_JSON
+        sync: false
+      - key: AGENT_FIRESTORE_UID
+        sync: false
+      - key: FREE_TIER_ENABLED
+        sync: false
+      - key: FREE_TIER_CONCURRENCY
         sync: false
       # Durable pairing/auth token (R2-P2-S30-M1): without it the token
       # regenerates on redeploy (browsers must re-pair) and the keys

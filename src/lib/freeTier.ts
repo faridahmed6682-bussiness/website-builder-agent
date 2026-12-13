@@ -121,6 +121,7 @@ export interface FreeTierBannerInputs {
   role: 'admin' | 'user' | null;
   /** Active own keys (server pool signed in, local pool signed out). */
   activeKeysCount: number;
+  usableKeysCount?: number;
   /** True once a definitive keys count has loaded (a failed count
       fetch keeps this false so a key holder is never told they are
       keyless). */
@@ -137,7 +138,7 @@ export function shouldShowFreeTierBanner(inputs: FreeTierBannerInputs): boolean 
   if (inputs.authLoading) return false;
   if (inputs.role === 'admin') return false;
   if (!inputs.keysCountKnown) return false;
-  if (inputs.activeKeysCount > 0) return false;
+  if (inputs.usableKeysCount !== undefined ? inputs.usableKeysCount > 0 : inputs.activeKeysCount > 0) return false;
   return true;
 }
 
@@ -156,8 +157,8 @@ export function freeTierBannerCopy(
   void status;
   const trainNote = ' কিছু ফ্রি মডেল প্রম্পট শেখার কাজে ব্যবহার করতে পারে, তাই গোপন বা ব্যক্তিগত কোড এখানে দেবেন না।';
   const body = signedIn
-    ? `আপনার অ্যাকাউন্টে এখনো নিজের API key নেই, তাই ফ্রি মডেল দিয়ে চ্যাট ও ওয়েবসাইট বানানো যাচ্ছে। ফ্রি টার্নের কোনো সীমা নেই — যত খুশি মেসেজ পাঠাতে পারবেন; শুধু একসঙ্গে একজন ফ্রি ব্যবহারকারী কাজ করতে পারেন, তাই মাঝে মাঝে একটু অপেক্ষা লাগতে পারে।${trainNote} অপেক্ষা ছাড়া ব্যবহার করতে Keys ট্যাবে নিজের ফ্রি API key যোগ করুন।`
-    : `নিজের API key ছাড়াই ফ্রি মডেল দিয়ে এখনই চ্যাট ও ওয়েবসাইট বানাতে পারবেন। ফ্রি টার্নের কোনো সীমা নেই — যত খুশি মেসেজ পাঠাতে পারবেন; শুধু একসঙ্গে একজন ফ্রি ব্যবহারকারী কাজ করতে পারেন, তাই মাঝে মাঝে একটু অপেক্ষা লাগতে পারে।${trainNote} অপেক্ষা ছাড়া ব্যবহার করতে Google দিয়ে সাইন ইন করে Keys ট্যাবে নিজের ফ্রি API key যোগ করুন।`;
+    ? `আপনার অ্যাকাউন্টে এখন নিজের সচল API key পাওয়া যাচ্ছে না, তাই ফ্রি মডেল দিয়ে চ্যাট ও ওয়েবসাইট বানানো যাচ্ছে। ফ্রি টার্নের কোনো সীমা নেই — যত খুশি মেসেজ পাঠাতে পারবেন; একসঙ্গে সীমিত সংখ্যক ফ্রি ব্যবহারকারী কাজ করতে পারেন, তাই মাঝে মাঝে একটু অপেক্ষা লাগতে পারে।${trainNote} অপেক্ষা ছাড়া ব্যবহার করতে Keys ট্যাবে নিজের ফ্রি API key যোগ করুন।`
+    : `নিজের API key ছাড়াই ফ্রি মডেল দিয়ে এখনই চ্যাট ও ওয়েবসাইট বানাতে পারবেন। ফ্রি টার্নের কোনো সীমা নেই — যত খুশি মেসেজ পাঠাতে পারবেন; একসঙ্গে সীমিত সংখ্যক ফ্রি ব্যবহারকারী কাজ করতে পারেন, তাই মাঝে মাঝে একটু অপেক্ষা লাগতে পারে।${trainNote} অপেক্ষা ছাড়া ব্যবহার করতে Google দিয়ে সাইন ইন করে Keys ট্যাবে নিজের ফ্রি API key যোগ করুন।`;
   return { title: 'ফ্রি টিয়ার চালু আছে', body };
 }
 

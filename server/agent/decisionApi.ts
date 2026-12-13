@@ -48,8 +48,11 @@
 // honours that record: while the model is parked/cooling down it
 // throws immediately so the caller falls back, instead of paying
 // for doomed attempts against a wall already hit.
-import { readGeminiKeysFromStores, recordModelFailure, recordModelSuccess, isModelParkedOrCoolingDown } from './modelChain.ts';
+import { readGeminiKeyDescriptorsFromStores, recordModelFailure, recordModelSuccess, isModelParkedOrCoolingDown, type ProviderKeyDescriptor } from './modelChain.ts';
+import { getKeyState, getKeyLease, isProjectOverDailyBudget, reserveDailyUse, refundDailyUse, recordKeySuccess, recordKeyFailure } from './keyState.ts';
+import { readCappedBodyTextOrThrow } from './cappedBody.ts';
 import { isKeyPoolReadFailed, KEY_POOL_READ_FAILED_CODE } from './userKeyPools.ts';
+import { currentTurnIdentity } from './turnIdentity.ts';
 
 export const DECISION_MODEL_ID = 'gemini-decision-1';
 export const DECISIONS_ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta/decisions';
@@ -206,13 +209,11 @@ export async function decideWithGemini(opts: {
   // DecisionError, so the caller can still tell "pool unreadable"
   // from "Decision 1 unavailable". Any other (unexpected) key-read
   // error is rethrown unchanged.
-  let keys: string[];
+  let descriptors: ProviderKeyDescriptor[];
   try {
-    keys = opts.apiKey
-      ? [opts.apiKey]
-      : opts.googleSub
-        ? await readGeminiKeysFromStores(opts.ownerKey, { googleSub: opts.googleSub })
-        : await readGeminiKeysFromStores(opts.ownerKey);
+    descriptors = opts.apiKey
+      ? [{ value: opts.apiKey, source: 'env' }]
+      : await readGeminiKeyDescriptorsFromStores(opts.ownerKey ?? currentTurnIdentity()?.ownerKey, { googleSub: opts.googleSub ?? currentTurnIdentity()?.googleSub });
   } catch (err) {
     if (isKeyPoolReadFailed(err)) {
       throw new DecisionError(
@@ -223,7 +224,21 @@ export async function decideWithGemini(opts: {
     }
     throw err;
   }
-  if (!keys.length) throw new DecisionError('decideWithGemini: no Gemini API key configured');
+  if (!descriptors.length) throw new DecisionError('decideWithGemini: no Gemini API key configured');
+  // Health/budget/lease filter + least-used rotation (Pass1 A02-M3).
+  const scored: Array<{ d: ProviderKeyDescriptor; uses: number }> = [];
+  for (const d of descriptors) {
+    if (opts.apiKey) { scored.push({ d, uses: 0 }); continue; }
+    const [state, lease, over] = await Promise.all([
+      getKeyState('gemini', d.value, d.ownerUid).catch(() => null),
+      getKeyLease('gemini', d.value, d.ownerUid).catch(() => null),
+      isProjectOverDailyBudget('gemini', d.value, d.ownerUid).catch(() => false),
+    ]);
+    if (state?.status === 'disabled' || (state && state.cooldownUntil > Date.now()) || lease || over) continue;
+    scored.push({ d, uses: state?.usesToday ?? 0 });
+  }
+  scored.sort((a, b) => a.uses - b.uses);
+  if (!scored.length) throw new DecisionError('decideWithGemini: no usable Gemini API key (disabled/cooling/over budget/leased)');
   // S04 L4: clamp timeoutMs — 0 / negative / NaN used to become
   // setTimeout(…, 0) and abort immediately, and an unbounded value
   // could stall the turn for minutes. The existing test passes 50 ms
@@ -235,10 +250,17 @@ export async function decideWithGemini(opts: {
   const timeoutMs = Number.isFinite(rawTimeoutMs) && rawTimeoutMs > 0
     ? Math.min(rawTimeoutMs, 60000)
     : DECISION_DEFAULT_TIMEOUT_MS;
-  const attempts = keys.slice(0, 2);
+  const attempts = scored.slice(0, 2).map((x) => x.d);
   let lastError: DecisionError | null = null;
   for (let i = 0; i < attempts.length; i++) {
-    const key = attempts[i];
+    const descriptor = attempts[i];
+    const key = descriptor.value;
+    let reserved = false;
+    if (!opts.apiKey) {
+      reserved = await reserveDailyUse('gemini', key, descriptor.ownerUid).catch(() => false);
+      if (!reserved) { lastError = new DecisionError('decideWithGemini: daily budget reached for key'); continue; }
+    }
+    const refund = async (): Promise<void> => { if (reserved) { reserved = false; await refundDailyUse('gemini', key, descriptor.ownerUid).catch(() => {}); } };
     const controller = new AbortController();
     const timer = setTimeout(() => { controller.abort(); }, timeoutMs);
     let res: Response;
@@ -253,6 +275,8 @@ export async function decideWithGemini(opts: {
       clearTimeout(timer);
       const timedOut = e instanceof Error && e.name === 'AbortError';
       recordModelFailure(DECISION_MODEL_ID, timedOut ? 408 : undefined);
+      // timeout/network is not a key fault — do not park the key
+      await refund();
       lastError = timedOut
         ? new DecisionError(`decideWithGemini: timed out after ${String(timeoutMs)}ms`)
         : new DecisionError(`decideWithGemini: request failed: ${e instanceof Error ? e.message : String(e)}`);
@@ -269,11 +293,12 @@ export async function decideWithGemini(opts: {
     // failure (rotates like a fetch failure).
     let text: string;
     try {
-      text = await res.text();
+      text = await readCappedBodyTextOrThrow(res, 1024 * 1024, 'Decision response');
     } catch (e) {
       clearTimeout(timer);
       const timedOut = e instanceof Error && e.name === 'AbortError';
       recordModelFailure(DECISION_MODEL_ID, timedOut ? 408 : undefined);
+      await refund();
       lastError = timedOut
         ? new DecisionError(`decideWithGemini: timed out after ${String(timeoutMs)}ms`)
         : new DecisionError(`decideWithGemini: response body read failed: ${e instanceof Error ? e.message : String(e)}`);
@@ -282,7 +307,9 @@ export async function decideWithGemini(opts: {
     }
     clearTimeout(timer);
     if (!res.ok) {
-      recordModelFailure(DECISION_MODEL_ID, res.status);
+      recordModelFailure(DECISION_MODEL_ID, res.status, res.headers.get('retry-after'), text.slice(0, 200));
+      if (!opts.apiKey && (res.status === 401 || res.status === 403 || res.status === 429)) await recordKeyFailure('gemini', key, { status: res.status, retryAfter: res.headers.get('retry-after'), message: text.slice(0, 200) }, descriptor.ownerUid).catch(() => {});
+      await refund();
       lastError = new DecisionError(`decideWithGemini: HTTP ${String(res.status)}`, res.status);
       // 404 is not key-specific — the endpoint/model is wrong, not the
       // key — so it never rotates. Other key-specific statuses do.
@@ -294,9 +321,11 @@ export async function decideWithGemini(opts: {
     try {
       body = JSON.parse(text) as unknown;
     } catch {
+      await refund();
       throw new DecisionError('decideWithGemini: invalid JSON response');
     }
     if (!isRecord(body) || !isRecord(body.answers)) {
+      await refund();
       throw new DecisionError('decideWithGemini: response has no answers object');
     }
     const answers: Record<string, DecisionAnswer> = {};
@@ -325,8 +354,8 @@ export async function decideWithGemini(opts: {
       }
       answers[key] = answer;
     }
-    // A success clears any stale cooldown/lastError record (L5).
     recordModelSuccess(DECISION_MODEL_ID);
+    if (!opts.apiKey) await recordKeySuccess('gemini', key, { alreadyReserved: reserved }, descriptor.ownerUid).catch(() => {});
     const result: DecisionResult = { answers };
     if (isRecord(body.usage) && typeof body.usage.total_input_tokens === 'number') {
       result.totalInputTokens = body.usage.total_input_tokens;

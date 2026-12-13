@@ -29,6 +29,12 @@ process.chdir(tmp);
 const mc = await import('../modelChain.ts');
 const router = await import('../../router/index.ts');
 const orch = await import('../apiOrchestrator.ts') as Record<string, unknown>;
+const pairingReg = await import('../pairingRegistry.ts');
+const OWNER_PAIRING = 'aa'.repeat(16);
+pairingReg.registerPairing(OWNER_PAIRING);
+const { enterTurnIdentity } = await import('../turnIdentity.ts');
+enterTurnIdentity({ ownerKey: OWNER_PAIRING, isOwnerOrAdmin: true });
+
 
 const failures: string[] = [];
 let checks = 0;
@@ -71,7 +77,7 @@ await check('M1: expired caller-chain entry is skipped on a cold catalog, live e
       chain: [EMBER, FLINT],
       messages: [{ role: 'user', content: 'hi' }],
       stream: false,
-      ownerKey: 'legacy',
+      ownerKey: OWNER_PAIRING,
     });
     assert.equal(after.model, FLINT, 'expired chain head must not serve past its free window');
     assert.deepEqual(attempted, [FLINT], 'expired id must never be attempted, even cold');
@@ -83,7 +89,7 @@ await check('M1: expired caller-chain entry is skipped on a cold catalog, live e
       chain: [EMBER, FLINT],
       messages: [{ role: 'user', content: 'hi' }],
       stream: false,
-      ownerKey: 'legacy',
+      ownerKey: OWNER_PAIRING,
     });
     assert.equal(before.model, EMBER, 'in-window chain head still serves first');
     assert.deepEqual(attempted, [EMBER]);

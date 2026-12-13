@@ -44,6 +44,12 @@ const modelChain = await import('../modelChain.ts');
 const geminiService = await import('../geminiService.ts');
 const vision = await import('../vision.ts');
 const router = await import('../../router/index.ts');
+const pairingReg = await import('../pairingRegistry.ts');
+const OWNER_PAIRING = 'aa'.repeat(16);
+pairingReg.registerPairing(OWNER_PAIRING);
+const { enterTurnIdentity } = await import('../turnIdentity.ts');
+enterTurnIdentity({ ownerKey: OWNER_PAIRING, isOwnerOrAdmin: true });
+
 
 const failures: string[] = [];
 let checks = 0;
@@ -210,6 +216,7 @@ await check('L1: tool-calls-only reply stays usable when tools were sent', async
     messages: [{ role: 'user', content: 'hi' }],
     tools: [{ type: 'function', function: { name: 'x', parameters: { type: 'object', properties: {} } } }],
     stream: false,
+    ownerKey: OWNER_PAIRING,
   });
   assert.strictEqual(out.model, 'gemini-3.8-flash');
   assert.deepStrictEqual(fetched(), ['gemini-3.8-flash']);

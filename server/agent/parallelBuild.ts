@@ -733,7 +733,9 @@ async function pickLeasableKey(
     else if (freshUnit) sameGroupFreshUnit.push(k);
     else fallbackSameBoth.push(k);
   }
-  for (const k of [...freshGroupAndUnit, ...freshGroupOnly, ...sameGroupFreshUnit, ...fallbackSameBoth]) {
+  const bucketed = [...freshGroupAndUnit, ...freshGroupOnly, ...sameGroupFreshUnit, ...fallbackSameBoth];
+  const ordered = [...bucketed.filter((k) => k.cooldownUntil <= Date.now()), ...bucketed.filter((k) => k.cooldownUntil > Date.now())];
+  for (const k of ordered) {
     const leased = await leaseKey(k.provider, k.key, holder, undefined, k.googleSub ?? undefined).catch(() => false);
     if (leased) return k;
   }
@@ -830,6 +832,7 @@ const defaultCoderFn: CoderFn = (opts) =>
     pinKeyId: opts.pinKeyId,
     pinKeyFingerprint: opts.pinKeyFingerprint,
     leaseHolder: opts.leaseHolder,
+    excludeKeyFingerprints: (opts.assignedKeyFingerprints ?? []).filter((f) => f !== opts.pinKeyFingerprint),
     ownerKey: opts.ownerKey,
     googleSub: opts.googleSub,
     maxTokens: opts.maxTokens,
