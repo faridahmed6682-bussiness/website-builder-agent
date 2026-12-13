@@ -33,7 +33,7 @@ import {
 import { CODING_SKILLS_REGISTRY, getSkillByName } from './server/agent/skillsRegistry.ts';
 import { getFirebaseStatus, storeFirebaseConfig, deleteFirebaseConfig, parseFirebaseWebConfig, parseGoogleServicesJson, addFirebaseToProject, deployFirebaseHosting } from './server/agent/firebaseConnect.ts';
 import { getGitHubConnection, getGitHubToken, getGitHubTokenWithError, isOAuthConfigured, getOAuthCallbackUrl, newOAuthState, consumeOAuthStateOwner, buildAuthorizeUrl, exchangeCodeForToken, storeGitHubToken, deleteStoredGitHubToken, disconnectGitHubToken, tokenRepoScope } from './server/agent/githubAuth.ts';
-import { isGoogleSignInConfigured, verifyFirebaseIdToken, storeFirebaseIdentity, getGoogleConnection, disconnectFirebaseIdentity, getGoogleIdentity, isGoogleIdentityReadError, GOOGLE_IDENTITY_READ_FAILED, adoptLegacyIdentityForPairing, isDeployedEnvironment } from './server/agent/googleSignIn.ts';
+import { isGoogleSignInConfigured, verifyFirebaseIdToken, storeFirebaseIdentity, getGoogleConnection, disconnectFirebaseIdentity, getGoogleIdentity, isGoogleIdentityReadError, GOOGLE_IDENTITY_READ_FAILED, adoptLegacyIdentityForPairing, isDeployedEnvironment, roleForEmail } from './server/agent/googleSignIn.ts';
 import { canRestoreServerKeys, isKeyPoolReadFailed, isPoolStoreAvailable, probeKeyPoolStore } from './server/agent/userKeyPools.ts';
 import { listCloudSessions, getCloudSession, saveCloudSession, deleteCloudSession } from './server/agent/cloudSessions.ts';
 import { claimSession } from './server/agent/sessionOwnership.ts';
@@ -71,7 +71,9 @@ import { canonicalizePath, canonicalInside } from './server/agent/pathSafety.ts'
 import { createJob, listJobs, getJob, cancelJob, cancelJobsForPairing, startJobWorker, JOB_QUEUE_FULL_MESSAGE, JOB_PAIRING_QUOTA_MESSAGE, MAX_JOB_PROMPT_CHARS, JobDeferredError, referencedJobPairingIds, type Job } from './server/agent/jobs.ts';
 import { mountRouter, routerStatus, routerUsageSummary } from './server/router/index.ts';
 import { agentUsageSummary, lastTurnUsage, byAgentPromptCompletion, flushPersistedUsage } from './server/agent/usage.ts';
-import { addRouterKey, removeRouterKey, routerKeyStatus, routerKeyCounts, isRouterKeyVisibleTo, type RouterProvider } from './server/router/keys.ts';
+import { addRouterKey, removeRouterKey, routerKeyStatus, routerKeyCounts, isRouterKeyVisibleTo, hasAnyConfiguredRouterKey, type RouterProvider } from './server/router/keys.ts';
+import { classifyTask } from './server/agent/llmClient.ts';
+import { freeTierEnabled, shouldApplyFreeTierCaps, admitFreeTurn, releaseFreeSlot, ensureFreeTierCapsReady, noteFreeTierOwnerTurnStart, noteFreeTierOwnerTurnEnd, FREE_TIER_MESSAGES } from './server/agent/freeTierCaps.ts';
 import { recordKeySuccess, recordKeyFailure, normalizeKeyGroup, isKeyUsable, reserveDailyUse, refundDailyUse, setProjectId, setKeyGroup } from './server/agent/keyState.ts';
 export { normalizeKeyGroup } from './server/agent/keyState.ts';
 import {
@@ -618,6 +620,26 @@ export function stripDataUrlImagesFromMessages(messages: unknown[]): unknown[] {
     if (typeof imageUrl !== 'string' || !/^\s*data:/i.test(imageUrl)) return message;
     return { ...message, imageUrl: 'attached-image' };
   });
+}
+
+/** Last user message text (free-tier build classification only —
+ * the orchestrator's intent gate remains authoritative in-turn). */
+function lastUserPromptText(messages: unknown[]): string {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const message = messages[i];
+    if (!isRecord(message)) continue;
+    if (typeof message.role === 'string' && message.role !== 'user') continue;
+    if (typeof message.content === 'string') return message.content;
+    if (typeof message.text === 'string') return message.text;
+    if (Array.isArray(message.parts)) {
+      const text = message.parts
+        .map((part) => (isRecord(part) && typeof part.text === 'string' ? part.text : ''))
+        .join(' ')
+        .trim();
+      if (text) return text;
+    }
+  }
+  return '';
 }
 
 export function parseOrchestratedChatRequest(body: Record<string, unknown>): OrchestratedChatRequest {
@@ -1267,6 +1289,43 @@ export async function startServer() {
     await flushPairingRegistryToCloud();
     res.json({ success: true, pairingId, isOwner: isOwnerPairing(pairingId) });
   }));
+  // FreeAI keyless free tier (S3): anonymous visitor pairing mint.
+  // A cookie-less visitor is otherwise the `legacy` slot — the
+  // owner's data pool (R03 §1.3) — so a free-tier turn must never
+  // run cookie-less. This mint gives the visitor their own
+  // non-owner pairing (isolated sessions/projects/quota) under the
+  // existing pair-attempt throttle (10/10 min/IP, R04 §8).
+  // claimOwnerIfNone is ALWAYS false here: a visitor mint can never
+  // claim owner powers, even on an ownerless registry — the owner
+  // claim paths (verified-admin Google sign-in, genuinely-local
+  // bootstrap) are untouched. An already-paired browser keeps its
+  // id (owner browsers included; nothing is re-registered).
+  async function mintVisitorPairing(req: Request, res: Response): Promise<{ pairingId: string } | { throttled: true }> {
+    const presentedId = resolvePairingId(req);
+    if (presentedId && !isPairingRevoked(presentedId)) {
+      return { pairingId: presentedId };
+    }
+    if (!pairAttemptAllowed(req)) return { throttled: true };
+    await ensurePairingRegistryReady();
+    const pairingId = setPairingIdCookie(req, res, { forceNew: presentedId !== null });
+    try {
+      registerPairing(pairingId, { claimOwnerIfNone: false });
+      await flushPairingRegistryToCloud();
+    } catch { /* registry write failed — cookie still isolates the visitor */ }
+    return { pairingId };
+  }
+  app.post('/api/auth/visitor-session', toAsyncHandler(async (req, res) => {
+    if (!freeTierEnabled()) {
+      return res.status(403).json({ success: false, error: FREE_TIER_MESSAGES.FREE_TIER_DISABLED.bn, code: 'FREE_TIER_DISABLED' });
+    }
+    await ensurePairingRegistryReady();
+    const minted = await mintVisitorPairing(req, res);
+    if ('throttled' in minted) {
+      res.setHeader('Retry-After', '120');
+      return res.status(429).json({ success: false, error: FREE_TIER_MESSAGES.FREE_TIER_BUSY.bn, code: 'FREE_TIER_BUSY', retryAfterSeconds: 120 });
+    }
+    res.json({ success: true, pairingId: minted.pairingId, isOwner: isOwnerPairing(minted.pairingId) });
+  }));
   app.post('/api/auth/unpair', toAsyncHandler(async (req, res) => {
     // S18-M4 (R1): unpair deletes the pairing's registry record — the id
     // no longer selects its slots if the cookie is ever replayed. (Its
@@ -1692,16 +1751,8 @@ export async function startServer() {
       // C4 (2026-12-02): the pairing id comes from the request cookie,
       // never from the chat body — it selects whose GitHub token the
       // agent's GitHub tools + deploy_site use this turn.
-      const pairingId = resolvePairingId(req);
-      // S18-H1: a chat session belongs to the pairing that first used
-      // it. A sessionId from another pairing's chat is refused before
-      // any model work — the caller can only write into (and read back)
-      // its own chats and projects.
+      let pairingId = resolvePairingId(req);
       const parsed = parseOrchestratedChatRequest(bodyRecord(req));
-      if (parsed.sessionId && !ensureSessionAccess(parsed.sessionId, ownerKeyForPairing(pairingId))) {
-        res.status(403).json({ error: 'This chat belongs to another browser.' });
-        return;
-      }
       // Token threading (slice C, 2026-12-06): forward the caller's
       // Firebase ID token to the orchestrator as `idToken` so a turn
       // can resolve the acting account even when the stored identity
@@ -1713,6 +1764,114 @@ export async function startServer() {
       const bearerToken = typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
         ? authHeader.slice('Bearer '.length).trim()
         : undefined;
+      // FreeAI keyless free tier admission (S3, R04): caps apply
+      // ONLY to a keyless non-owner non-admin turn, decided
+      // server-side here before startDetachedChatTurn. Owner,
+      // admin and own-key turns bypass caps entirely and never
+      // burn free quota. When the tier is disabled this whole
+      // block is skipped and the route behaves exactly as before.
+      let freeSlotId: string | null = null;
+      let ownerTurnTracked = false;
+      let sessionChecked = false;
+      const checkSessionAccess = (): boolean => {
+        sessionChecked = true;
+        // S18-H1: a chat session belongs to the pairing that first
+        // used it; a foreign sessionId is refused before model work.
+        if (parsed.sessionId && !ensureSessionAccess(parsed.sessionId, ownerKeyForPairing(pairingId))) {
+          res.status(403).json({ error: 'This chat belongs to another browser.' });
+          return false;
+        }
+        return true;
+      };
+      if (freeTierEnabled()) {
+        const isOwner = isOwnerRequest(req);
+        let uid: string | null = null;
+        let isAdmin = false;
+        let eligibilityUnknown = false;
+        const clientKeys = [...(parsed.userKeys ?? []), ...(parsed.keys ?? [])];
+        let hasOwnKeys = clientKeys.some((k) => typeof k.apiKey === 'string' && k.apiKey.trim() !== '');
+        if (!isOwner) {
+          if (bearerToken) {
+            try {
+              const profile = await verifyFirebaseIdToken(bearerToken);
+              uid = profile.uid;
+              isAdmin = roleForEmail(profile.email, profile.email_verified) === 'admin';
+            } catch { /* stale token — pairing-slot identity below */ }
+          }
+          if (!uid && pairingId) {
+            try {
+              const identity = await getGoogleIdentity(pairingId);
+              if (identity) {
+                uid = identity.uid;
+                isAdmin = identity.role === 'admin';
+              }
+            } catch {
+              // Identity read failure is not "signed out/keyless":
+              // skip free admission, the normal turn path reports
+              // the failure honestly.
+              eligibilityUnknown = true;
+            }
+          }
+          if (!hasOwnKeys && !isAdmin && !eligibilityUnknown) {
+            try {
+              // Configured (not merely selectable) keys count: a
+              // visitor whose keys are cooling down is an own-key
+              // user, never a free-tier user (R02 trap 3). Env /
+              // legacy-visible keys also count, so a cookie-less
+              // legacy browser with keys keeps its legacy path and
+              // is never minted away from it.
+              hasOwnKeys = await hasAnyConfiguredRouterKey({
+                ownerKey: ownerKeyForPairing(pairingId),
+                googleSub: uid,
+              });
+            } catch {
+              // KEY_POOL_READ_FAILED must never read as keyless.
+              eligibilityUnknown = true;
+            }
+          }
+        }
+        if (!eligibilityUnknown && shouldApplyFreeTierCaps({ enabled: true, isOwner, isAdmin, hasOwnKeys })) {
+          if (!pairingId) {
+            // Cookie-less legacy must never enter owner scope via
+            // the free tier: mint an isolated non-owner visitor
+            // pairing first (throttled, never claims owner).
+            const minted = await mintVisitorPairing(req, res);
+            if ('throttled' in minted) {
+              res.setHeader('Retry-After', '120');
+              res.status(429).json({ success: false, error: FREE_TIER_MESSAGES.FREE_TIER_BUSY.bn, code: 'FREE_TIER_BUSY', messageBn: FREE_TIER_MESSAGES.FREE_TIER_BUSY.bn, messageEn: FREE_TIER_MESSAGES.FREE_TIER_BUSY.en, retryAfterSeconds: 120 });
+              return;
+            }
+            pairingId = minted.pairingId;
+          }
+          if (!checkSessionAccess()) return;
+          const isBuild = (parsed.mode || '').toLowerCase() === 'coding'
+            || classifyTask(lastUserPromptText(parsed.messages)) === 'coding';
+          await ensureFreeTierCapsReady();
+          const admission = admitFreeTurn({ pairingId, ip: req.ip, uid, isBuild });
+          if (!admission.ok) {
+            if (admission.retryAfterSeconds) res.setHeader('Retry-After', String(admission.retryAfterSeconds));
+            res.status(429).json({
+              success: false,
+              error: admission.messageBn,
+              code: admission.code,
+              messageBn: admission.messageBn,
+              messageEn: admission.messageEn,
+              retryAfterSeconds: admission.retryAfterSeconds,
+            });
+            return;
+          }
+          freeSlotId = admission.slotId ?? null;
+        } else if (isOwner || isAdmin) {
+          // Session check first: tracking the owner turn before a
+          // 403 return would leak the owner-active count.
+          if (!checkSessionAccess()) return;
+          // Owner priority + awake accounting (R04 §3/§4): free
+          // builds are not admitted beside an owner turn.
+          noteFreeTierOwnerTurnStart();
+          ownerTurnTracked = true;
+        }
+      }
+      if (!sessionChecked && !checkSessionAccess()) return;
       // F9 legacy→pairing migration for the already-signed-in user
       // (2026-12-06): a browser that signed in before the mint holds
       // its identity ONLY in the legacy slot, so token-less requests
@@ -1757,7 +1916,36 @@ export async function startServer() {
       // settles — a client disconnect ends only this wait, never the
       // turn. Explicit Stop/cancel (/api/gemini/cancel) is still the
       // only way a client ends a turn early.
-      const detached = startDetachedChatTurn({ ...parsed, pairingId, ...(bearerToken ? { idToken: bearerToken } : {}) });
+      let detached: ReturnType<typeof startDetachedChatTurn>;
+      try {
+        detached = startDetachedChatTurn({
+          ...parsed,
+          pairingId,
+          ...(bearerToken ? { idToken: bearerToken } : {}),
+          // S1 seam: explicit free-tier opt-in for this turn only,
+          // derived server-side above (never from the body). The
+          // slot id lets the seam record usage + release; release
+          // below is idempotent either way.
+          ...(freeSlotId ? { freeTier: true, freeTierSlotId: freeSlotId } : {}),
+        });
+      } catch (startErr: unknown) {
+        if (freeSlotId) releaseFreeSlot(freeSlotId);
+        if (ownerTurnTracked) noteFreeTierOwnerTurnEnd();
+        throw startErr;
+      }
+      // Slot/owner release on turn settle (done/error/cancel) —
+      // attached to the detached promise so a client disconnect
+      // cannot leak the free concurrency slot.
+      void detached.promise.then(
+        () => {
+          if (freeSlotId) releaseFreeSlot(freeSlotId);
+          if (ownerTurnTracked) noteFreeTierOwnerTurnEnd();
+        },
+        () => {
+          if (freeSlotId) releaseFreeSlot(freeSlotId);
+          if (ownerTurnTracked) noteFreeTierOwnerTurnEnd();
+        },
+      );
       const activeTurn = await waitForDetachedTurnActive(detached.turnId);
       if (activeTurn) {
         // Replay state: events emitted between turn creation and this
@@ -7672,6 +7860,11 @@ service cloud.firestore {
     }
   });
   await initDurableRegistries();
+  // FreeAI free tier (S3): hydrate persisted daily counters from
+  // the Firestore mirror in the background; the chat route awaits
+  // the same promise before admission, so a slow hydrate delays
+  // only the first free turn, never boot or the owner path.
+  if (freeTierEnabled()) void ensureFreeTierCapsReady();
 
   wireNexusScheduler();
   startJobWorker(runJobTurn);
