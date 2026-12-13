@@ -248,6 +248,10 @@ interface GoogleAIStudioCoderViewProps {
       Dashboard is unreachable in General/Coding mode: its only opener
       was the fallback-view header (image/search modes). */
   onOpenDashboard?: () => void;
+  /** Free tier (S4): optional note rendered directly under the
+      header (App passes the keyless-visitor free-tier banner, or
+      null for the owner / key holders — layout unchanged then). */
+  topBanner?: React.ReactNode;
   activeKeysCount?: number;
   currentActiveKeyInfo?: KeyMetadata | null;
   activeMode: AppMode;
@@ -406,6 +410,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   onOpenSecrets,
   onOpenLogs,
   onOpenDashboard,
+  topBanner,
   activeKeysCount = 0,
   currentActiveKeyInfo,
   activeMode,
@@ -1999,6 +2004,9 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
           </div>
         </div>
       </header>
+
+      {/* Free tier (S4): keyless-visitor note under the header. */}
+      {topBanner}
 
       {/* Multi-agent team panel (Planner → Coder → Reviewer → Tester).
           Rendered here — in the same mounted tree as the Multi-Agent

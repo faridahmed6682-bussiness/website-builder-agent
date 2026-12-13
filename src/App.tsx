@@ -83,6 +83,14 @@ import { AgentPanel } from './components/AgentPanel';
 import { GoogleAIStudioCoderView } from './components/GoogleAIStudioCoderView';
 import { getLocalKeys, restoreServerKeysFromLocal, fetchServerAccountKeysCount } from './lib/secretsManager';
 import { useGoogleAuth } from './lib/useGoogleAuth';
+import { FreeTierBanner } from './components/FreeTierBanner';
+import {
+  fetchFreeTierStatus,
+  freeTierCapMessage,
+  isFreeTierCapError,
+  shouldShowFreeTierBanner,
+  type FreeTierStatus,
+} from './lib/freeTier';
 import { isStopRequest } from './lib/stopRequest';
 import { repoWorkStartBlockedMessage } from './lib/repoWorkBranch';
 import {
@@ -504,15 +512,36 @@ export default function App() {
   // Active-keys badge: signed in, the signed-in account's active keys
   // (from the server pool); signed out, the local browser pool. A failed
   // server count keeps the previous number instead of flashing 0.
+  // Free tier (slice S4): whether a DEFINITIVE keys count has loaded.
+  // The free-tier banner must never flash at a key holder (or the
+  // owner) while the count is still the initial 0 / a failed fetch.
+  const [keysCountKnown, setKeysCountKnown] = useState(false);
   const refreshActiveKeysCount = useCallback(async () => {
     if (googleAuth.user) {
       const count = await fetchServerAccountKeysCount();
-      if (count !== null) setActiveKeysCount(count);
+      if (count !== null) {
+        setActiveKeysCount(count);
+        setKeysCountKnown(true);
+      }
       return;
     }
     const keys = getLocalKeys();
     setActiveKeysCount(keys.filter(k => k.isActive).length);
+    setKeysCountKnown(true);
   }, [googleAuth.user]);
+  // Free tier (S4): optional public server signal (GET
+  // /api/free-tier/status). Null until it answers — and forever null
+  // while the endpoint does not exist — in which case the banner
+  // falls back to the keyless-visitor heuristic. An explicit
+  // available:false (kill switch / closed) always hides it.
+  const [freeTierStatus, setFreeTierStatus] = useState<FreeTierStatus | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    void fetchFreeTierStatus().then((status) => {
+      if (!cancelled && status) setFreeTierStatus(status);
+    });
+    return () => { cancelled = true; };
+  }, []);
   const [currentActiveKeyInfo, setCurrentActiveKeyInfo] = useState<KeyMetadata | null>(null);
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
   const [currentSessionId, setCurrentSessionId] = useState<string | null>(null);
@@ -631,6 +660,11 @@ export default function App() {
     return () => { navigator.serviceWorker.removeEventListener('controllerchange', onControllerChange); };
   }, []);
   const [dashboardOpen, setDashboardOpen] = useState(false);
+  // Free tier (S4): the banner's "add your own key" button must land
+  // on the Keys tab even if the Dashboard was last left on another
+  // tab. Undefined = keep the Dashboard's current tab (all other
+  // openers unchanged).
+  const [dashboardInitialTab, setDashboardInitialTab] = useState<'keys' | undefined>(undefined);
   // Mini live-browser panel in the Image/Search fallback view (bug 9):
   // LiveBrowserPanel only lived in CoderView, so a live session opened
   // from here had no visible UI at all.
@@ -1784,6 +1818,19 @@ export default function App() {
       }
     }
 
+    // Free-tier cap (S4): a capped free turn is not a failure — the
+    // Bengali messageBn (already the error's message, set in
+    // gemini.ts) renders as a normal assistant reply. No red error
+    // box, no rate-limit cooldown, no secrets modal.
+    if (isFreeTierCapError(err)) {
+      setMessages(prev => [...prev, {
+        role: 'model',
+        parts: [{ text: errMsg || freeTierCapMessage(err.freeTierCode) }],
+        isFinished: true,
+      }]);
+      return;
+    }
+
     const isExhausted = isRecord(err) && err.isExhausted === true;
     const isRateLimit = !isExhausted && (errMsg.includes('429') || /rate limit|free-models-per-day|quota/i.test(errMsg));
     const isAuthFailure = !isExhausted && (isRecord(err) && err.isAuthError === true) && !isRateLimit;
@@ -2340,7 +2387,13 @@ export default function App() {
       setPendingQuestion(null);
       setActionLog(null);
       setIsLoading(false);
-      if ((snapshot.status === 'exhausted' || snapshot.status === 'error') && snapshot.finalError) {
+      // Free-tier cap on a settled turn (S4): render the Bengali
+      // messageBn as a friendly assistant reply below — no red
+      // error box for a daily limit doing its job.
+      const freeTierText = snapshot.freeTierCode
+        ? freeTierCapMessage(snapshot.freeTierCode, snapshot.messageBn ?? snapshot.finalError)
+        : null;
+      if (!freeTierText && (snapshot.status === 'exhausted' || snapshot.status === 'error') && snapshot.finalError) {
         setError(snapshot.finalError);
       }
 
@@ -2371,6 +2424,14 @@ export default function App() {
               ? { ...m, actionSteps: settledSteps, modifiedFiles: files, isFinished: true }
               : m));
           }
+        } else if (freeTierText) {
+          updated = hydrateServerTurnMessages(
+            prev, snapshot.prompt, freeTierText, true, mkUser,
+            (text): ChatMessage => ({
+              role: 'model', parts: [{ text }], isFinished: true,
+              actionSteps: settledSteps, modifiedFiles: files,
+            }),
+          );
         } else if ((snapshot.status === 'exhausted' || snapshot.status === 'error') && snapshot.finalError) {
           updated = hydrateServerTurnMessages(
             prev, snapshot.prompt, snapshot.finalError, true, mkUser,
@@ -3595,10 +3656,32 @@ export default function App() {
   // inside either branch's JSX alone: it used to sit only in the fallback
   // branch, so the CoderView header button set dashboardOpen=true with
   // nothing mounted to render it.
+  // Free tier (S4): the keyless-visitor note, shared by both return
+  // branches below (CoderView topBanner slot + fallback under its
+  // header). Hidden for the admin/owner and key holders, while the
+  // session/keys count is still loading, when the server says the
+  // tier is closed, and during a live call (the call panel is pinned
+  // at the top and would cover it).
+  const freeTierBanner = !liveCallActive && shouldShowFreeTierBanner({
+    authLoading: googleAuth.loading,
+    role: googleAuth.user?.role ?? null,
+    activeKeysCount,
+    keysCountKnown,
+    serverAvailable: freeTierStatus ? freeTierStatus.available : null,
+  }) ? (
+    <FreeTierBanner
+      status={freeTierStatus}
+      googleAuth={googleAuth}
+      onOpenKeys={() => { setDashboardInitialTab('keys'); setDashboardOpen(true); }}
+    />
+  ) : null;
+
   const dashboardModal = (
     <Dashboard
       open={dashboardOpen}
-      onClose={() => { setDashboardOpen(false); }}
+      initialTab={dashboardInitialTab}
+      freeTierStatus={freeTierStatus}
+      onClose={() => { setDashboardOpen(false); setDashboardInitialTab(undefined); }}
       currentSessionId={currentSessionId}
       onSelectSession={(sid) => { void handleSelectSession(sid); setDashboardOpen(false); }}
       onSelectProject={(sid) => {
@@ -3651,6 +3734,7 @@ export default function App() {
           handleCopyCode={handleCopyCode}
           copiedCode={copiedCode}
           onOpenDrawer={() => { setIsDrawerOpen(true); }}
+          topBanner={freeTierBanner}
           onOpenDashboard={() => { setDashboardOpen(true); }}
           onOpenSettings={() => { setShowSettingsModal(true); }}
           onOpenTools={() => { setShowToolsModal(true); }}
@@ -3940,6 +4024,11 @@ export default function App() {
             </button>
           </div>
         </header>
+
+        {/* Free tier (S4): keyless-visitor note under the header —
+            same element the CoderView branch mounts in its topBanner
+            slot; exactly one branch renders at a time. */}
+        {freeTierBanner}
 
         {/* Multi-agent team status (Planner → Coder → Reviewer → Tester) */}
         {(showTeamPanel || teamStatuses.length > 0) && (
