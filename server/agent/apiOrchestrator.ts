@@ -11623,9 +11623,9 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
         await finishTurn({ status: 'done' });
         return;
       }
-      const { text, model, usage } = freeTierCandidate
+      const { text, model, usage, providerId: freeProviderId } = freeTierCandidate
         ? await freeProviderChatOnce({
-            system: await getCasualSystem(sessionId, ownerKeyForPairing(req.pairingId ?? null)),
+            system: `${await getCasualSystem(sessionId, ownerKeyForPairing(req.pairingId ?? null))}\n[FREE-TIER CHAT: no turn limit; text only here — no image/video/live-call/grounding in casual chat. Website building, free Pollinations image and web_search are available in a build turn. Some free models may train on prompts; warn against secret code if asked.]`,
             user: lastMessage,
             maxTokens: 800,
             timeoutMs: 60000,
@@ -11648,7 +11648,9 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
       // FIX (2026-11-27): an empty direct answer used to be sent as `done`
       // with an empty fullText — the user saw an empty reply with no error.
       // Treat it as a failure: send the plain-words error and end.
-      if (freeTierCandidate) {
+      // H1: legacy FreeAI breaker noted ONLY when the FreeAI lane
+      // actually served (walker already notes per-lane success).
+      if (freeTierCandidate && freeProviderId === 'freeai') {
         try { noteFreeTierUpstreamSuccess(); } catch { /* breaker bookkeeping only */ }
       }
       if (!text.trim()) {
@@ -11678,6 +11680,7 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
       await finishTurn({ status: 'done' });
       return;
     } catch (err: unknown) {
+      releaseFreeSlotOnce(); // H2: every casual catch path returns
       // No provider keys at all: answer in Bengali and stop — do NOT fall
       // through to the agent loop (it would fail the same way, and the user
       // would see a misleading rotation error instead of the real cause).
@@ -11686,13 +11689,18 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
         // Upstream breaker (R04 §7): 429 opens it, 401/403
         // self-disables the tier until the token rotates. Status
         // only — never the error body. No owner-key fallback, ever.
-        try {
-          const status = errStatusNum(err);
-          const retryAfterSeconds = isRecord(err) && typeof err.retryAfterSeconds === 'number'
-            ? err.retryAfterSeconds
-            : undefined;
-          noteFreeTierUpstreamFailure({ status, retryAfterSeconds });
-        } catch { /* breaker bookkeeping only */ }
+        // H1: generic free-tier exhaustion already noted per-lane
+        // breakers in the walker; only a FreeAI-specific failure
+        // notes the legacy FreeAI breaker.
+        if (errCodeVal(err) === FREEAI_UNAVAILABLE_CODE) {
+          try {
+            const status = errStatusNum(err);
+            const retryAfterSeconds = isRecord(err) && typeof err.retryAfterSeconds === 'number'
+              ? err.retryAfterSeconds
+              : undefined;
+            noteFreeTierUpstreamFailure({ status, retryAfterSeconds });
+          } catch { /* breaker bookkeeping only */ }
+        }
         // FreeAI down / token rejected: graceful Bengali message only.
         // NEVER fall back to owner/env keys (pool is empty anyway).
         sendEvent({ type: 'text', text: FREE_TIER_UNAVAILABLE_MESSAGE_BN });
@@ -12062,6 +12070,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
       isAuthError: true,
       isExhausted: hasIncompleteCheckpoint,
     });
+    releaseFreeSlotOnce(); // H2: deferred-admission slot leak
     return;
   }
 
@@ -12218,6 +12227,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
   turnCheckpoint.onSync(turnCheckpoint);
 
   let succeeded = false;
+  let freeServedByFreeAi = false; // H1: legacy breaker attribution
   // R2-P2-S14-L8: set when a chat-dumped build's preview verification
   // FAILED — such a build must not be cached and re-served. (Agent-loop
   // builds are covered at the store gate via turnCheckpoint
@@ -12749,8 +12759,9 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
             isCustomKey: key.id !== 'studio_primary_key'
           });
           succeeded = true;
+          if (isFreeAiKeyId(key.id)) freeServedByFreeAi = true;
           break;
-        } 
+        }
         else if (['openrouter', 'groq', 'cerebras', 'mistral', 'grok', 'custom', 'freellmapi'].includes(key.provider)) {
           // Quality-ordered routing: the turn's first model comes from the
           // live chain for its task (coding → cheap chain head, NOT
@@ -12883,6 +12894,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
             isCustomKey: true
           });
           succeeded = true;
+          if (isFreeAiKeyId(key.id)) freeServedByFreeAi = true;
           break;
         }
       } catch (err: unknown) {
@@ -13132,7 +13144,7 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
   }
 
   await settleAttemptReservation();
-  if (freeTierTurn && succeeded) {
+  if (freeTierTurn && succeeded && freeServedByFreeAi) {
     try { noteFreeTierUpstreamSuccess(); } catch { /* breaker bookkeeping only */ }
   }
 

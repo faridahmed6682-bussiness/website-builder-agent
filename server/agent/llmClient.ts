@@ -400,7 +400,7 @@ export interface ChatOnceOptions {
 }
 
 /** Single non-streaming chat completion; tries each model in the chain in order. */
-export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; model: string; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_tokens?: number } }> {
+export async function chatOnce(opts: ChatOnceOptions): Promise<{ text: string; model: string; providerId?: string; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_tokens?: number } }> {
   const baseUrl = (process.env.FREE_LLM_API_URL || '').replace(/\/$/, '');
   const apiKey = process.env.FREE_LLM_API_KEY || '';
   // MERGE: no external FreeLLMAPI URL/key -> the embedded in-process router

@@ -1180,7 +1180,7 @@ export function isFreeLaneModel(keyId: string | null | undefined, model: string)
   return false;
 }
 
-const CODING_ENTRY_CAP = 8;
+const CODING_ENTRY_CAP = 16; // M1 audit: 8 made last-resort lanes unreachable when many lanes configured
 
 /** Synthetic entries for the coding tool loop: native-tool coding
  * models only, lanes in priority order, round-robin (first model
@@ -1296,7 +1296,7 @@ export async function freeProviderChatOnce(opts: {
   let lastStatus: number | null = null;
   let attempts = 0;
   for (const p of chatLaneOrder(env, opts.nowMs ?? Date.now())) {
-    if (Date.now() >= deadlineMs || attempts >= 12) break;
+    if (Date.now() >= deadlineMs || attempts >= 24) break;
     const models = (await resolveFreeProviderModels(p, { env, fetchFn, nowMs: opts.nowMs }))
       .filter((m) => m.task === 'cheap' || m.task === 'chat' || m.task === 'coding')
       .sort((a, b) => {
@@ -1305,7 +1305,7 @@ export async function freeProviderChatOnce(opts: {
       })
       .slice(0, 3);
     for (const model of models) {
-      if (Date.now() >= deadlineMs || attempts >= 12) break;
+      if (Date.now() >= deadlineMs || attempts >= 24) break;
       const floor = model.maxTokensFloor ?? 0;
       const cap = model.maxTokensCap ?? Number.MAX_SAFE_INTEGER;
       const baseMaxTokens = Math.min(cap, Math.max(floor, Math.floor(opts.maxTokens ?? 800), 1));

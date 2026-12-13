@@ -212,7 +212,7 @@ await check('coding entries: native only, lane priority, Kilo last+labelled, fal
   fp.resetFreeProvidersForTests();
   const calls: string[] = [];
   const keys = await fp.buildFreeProviderKeyConfigs({ env: ALL_ENV, fetchFn: discoveryFetch(calls) });
-  assert.ok(keys.length > 0 && keys.length <= 8, `cap: ${String(keys.length)}`);
+  assert.ok(keys.length > 0 && keys.length <= 16, `cap: ${String(keys.length)}`);
   const laneOf = (id: string) => fp.freeProviderIdForKeyId(id);
   // Round-robin by lane priority: first entries are each lane's head.
   assert.deepEqual(keys.slice(0, 6).map((k) => laneOf(k.id)),
@@ -475,7 +475,8 @@ await check('new lanes: coding native-only, discovery free-filter, caution label
   const tokenHarborAt = keys.findIndex((k) => laneOf(k.id) === 'tokenharbor');
   assert.ok(kiloAt >= 0 && (tokenHarborAt === -1 || tokenHarborAt > kiloAt),
     'caution lanes behind Kilo when clean lanes are up');
-  assert.ok(!keys.some((k) => laneOf(k.id) === 'xkiro'), 'xkiro lowest, beyond entry cap');
+  const xkiroAt = keys.findIndex((k) => laneOf(k.id) === 'xkiro');
+  assert.ok(xkiroAt > kiloAt, 'xkiro lowest, reachable within raised cap (M1)');
   fp.resetFreeProvidersForTests();
   const cautionKeys = await fp.buildFreeProviderKeyConfigs({
     env: { TOKENHARBOR_API_KEY: 'k', XKIRO_API_KEY: 'k', FREE_PROVIDER_KILO_ENABLED: 'false' },

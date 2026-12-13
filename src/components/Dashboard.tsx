@@ -845,6 +845,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                 </p>
               )}
               {googleAuth?.user && googleAuth.user.role !== 'admin'
+                && keysLoaded && keys.length > 0
                 && freeTierStatus?.available !== false && (
                 <div className="flex items-start justify-between gap-3 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 mb-3">
                   <p className="text-[11px] text-emerald-100/90 leading-relaxed">

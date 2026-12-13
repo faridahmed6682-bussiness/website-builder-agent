@@ -385,12 +385,15 @@ function persist(nowMs: number): void {
   s.updatedAtMs = nowMs;
   pruneOldDays(s, nowMs);
   try {
-    const file = usageFilePath();
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    const tmp = `${file}.tmp-${String(process.pid)}`;
-    fs.writeFileSync(tmp, JSON.stringify(s));
-    fs.renameSync(tmp, file);
-    stateFileError = false;
+    // M3: never overwrite a corrupt metrics file (repair stays
+    // possible); in-memory + mirror accounting continue.
+    if (!stateFileError) {
+      const file = usageFilePath();
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      const tmp = `${file}.tmp-${String(process.pid)}`;
+      fs.writeFileSync(tmp, JSON.stringify(s));
+      fs.renameSync(tmp, file);
+    }
   } catch {
     // File write failed (read-only fs): the mirror below is the
     // durable copy on Render; in-memory counters still bind this
@@ -581,11 +584,24 @@ export function noteFreeTierOwnerActivity(nowMs: number = Date.now()): void {
   closeAwakeSegment(nowMs, false, freeTierCapsConfig());
 }
 
+const SLOT_TTL_MS = 30 * 60_000; // H2: leaked slots/owner count reap
+
+function reapStaleSlots(nowMs: number): void {
+  for (const [id, slot] of activeSlots) {
+    if (nowMs - slot.startedAtMs > SLOT_TTL_MS) activeSlots.delete(id);
+  }
+  if (ownerActiveCount > 0 && nowMs - lastOwnerActivityMs > SLOT_TTL_MS) {
+    ownerActiveCount = 0;
+  }
+}
+
 function concurrencyRefusal(
   hashed: HashedIdentity,
   isBuild: boolean,
   cfg: FreeTierCapsConfig,
+  nowMs: number = Date.now(),
 ): FreeAdmission | null {
+  reapStaleSlots(nowMs);
   if (isBuild && ownerActiveCount > 0) return refuse('FREE_TIER_BUSY', 60);
   if (activeSlots.size >= cfg.concurrency) return refuse('FREE_TIER_BUSY', 90);
   let pairingActive = 0;
@@ -638,7 +654,7 @@ export function acquireFreeSlot(
   if (!input.pairingId) return refuse('FREE_TIER_PAIRING_REQUIRED');
   const cfg = freeTierCapsConfig();
   const hashed = hashTurnIdentity(input);
-  const blocked = concurrencyRefusal(hashed, input.isBuild === true, cfg);
+  const blocked = concurrencyRefusal(hashed, input.isBuild === true, cfg, nowMs);
   if (blocked) return blocked;
   return { ok: true, slotId: takeSlot(hashed, input.isBuild === true, nowMs, cfg) };
 }
@@ -685,7 +701,9 @@ export function admitFreeTurn(
 
   const cfg = freeTierCapsConfig();
   const s = loadState(nowMs);
-  if (stateFileError) return refuse('FREE_TIER_CLOSED_TODAY', secondsUntilDhakaMidnight(nowMs));
+  // M3: counters are metrics only (no turn limit) — a corrupt
+  // metrics file degrades accounting, never blocks a turn. The
+  // corrupt file is still never overwritten (persist guard).
   if (mirrorConfigured && !mirrorHydrated) {
     return refuse('FREE_TIER_UPSTREAM_DOWN', 120);
   }
@@ -710,7 +728,7 @@ export function admitFreeTurn(
   // Concurrency / owner priority — the only admission bound
   // besides lane availability. No turn/build/burst/token/awake
   // count ever refuses a turn (owner order 2026-12-14).
-  const blocked = concurrencyRefusal(hashed, isBuild, cfg);
+  const blocked = concurrencyRefusal(hashed, isBuild, cfg, nowMs);
   if (blocked) return blocked;
 
   // Metrics only: count the turn/build; per-identity recording
@@ -894,8 +912,8 @@ export function freeTierUsageSnapshot(opts?: { nowMs?: number }): {
  * dailyLimit/remainingToday/resetsAt are always null — the UI
  * must never promise a daily limit. `available` is false only
  * when the tier is disabled (kill switch / no lane), every lane
- * is breaker-parked, or counters are untrustworthy (corrupt
- * file / unhydrated mirror, fail-closed integrity). */
+ * is breaker-parked, or the mirror is unhydrated. Corrupt
+ * metrics never close the tier (M3). */
 export function freeTierVisitorStatus(
   identity: FreeTurnIdentity,
   opts?: { nowMs?: number },
@@ -909,7 +927,6 @@ export function freeTierVisitorStatus(
   const nowMs = opts?.nowMs ?? Date.now();
   loadState(nowMs);
   const available = freeTierEnabled()
-    && !stateFileError
     && !(mirrorConfigured && !mirrorHydrated)
     && hasAvailableFreeLane(process.env, 'chat', nowMs);
   return { available, dailyLimit: null, remainingToday: null, resetsAt: null };

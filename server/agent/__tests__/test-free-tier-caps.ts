@@ -224,14 +224,27 @@ function main(): void {
     );
   });
 
-  check('corrupt usage file fails closed, never resets budgets', () => {
+  check('corrupt metrics file never blocks turns (M3)', () => {
     const file = setup();
     fs.writeFileSync(file, '{not json');
     resetFreeTierCapsForTests();
-    assert.equal(
-      admitFreeTurn({ pairingId: PAIR_A, ip: '1.1.1.1' }, { nowMs: T0 }).code,
-      'FREE_TIER_CLOSED_TODAY',
+    const admission = admitFreeTurn({ pairingId: PAIR_A, ip: '1.1.1.1' }, { nowMs: T0 });
+    assert.equal(admission.ok, true, 'metrics degrade, turn admitted');
+    releaseFreeSlot(admission.slotId, { nowMs: T0 });
+    // Corrupt file is never overwritten with empty state.
+    assert.equal(fs.readFileSync(file, 'utf8'), '{not json');
+  });
+
+  check('slot TTL reaps leaked slots + owner count (H2)', () => {
+    setup();
+    admitOk({ pairingId: PAIR_A, ip: '1.1.1.1' });
+    // Same pairing 31 minutes later: leaked slot reaped, admitted.
+    const later = admitFreeTurn(
+      { pairingId: PAIR_A, ip: '1.1.1.1' },
+      { nowMs: T0 + 31 * 60_000 },
     );
+    assert.equal(later.ok, true);
+    releaseFreeSlot(later.slotId, { nowMs: T0 + 31 * 60_000 });
   });
 
   check('identity metrics bound never refuses a new visitor', () => {

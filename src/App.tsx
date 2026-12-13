@@ -516,6 +516,16 @@ export default function App() {
   // The free-tier banner must never flash at a key holder (or the
   // owner) while the count is still the initial 0 / a failed fetch.
   const [keysCountKnown, setKeysCountKnown] = useState(false);
+  // UI M4: auth change invalidates the keys count — banner must
+  // not flash for the new identity on the old count.
+  const keysCountUserRef = useRef<string | null>(null);
+  useEffect(() => {
+    const uid = googleAuth.user?.uid ?? null;
+    if (keysCountUserRef.current !== uid) {
+      keysCountUserRef.current = uid;
+      setKeysCountKnown(false);
+    }
+  }, [googleAuth.user?.uid]);
   const refreshActiveKeysCount = useCallback(async () => {
     if (googleAuth.user) {
       const count = await fetchServerAccountKeysCount();
@@ -4608,7 +4618,17 @@ export default function App() {
                 />
               )}
               <button
-                onClick={() => { setLiveCallMode((v) => !v); }}
+                onClick={() => {
+                  // UI M1: live call is Gemini own-key only — fail
+                  // fast in Bengali for free/keyless users instead
+                  // of a dead call panel.
+                  if (!liveCallMode && keysCountKnown && activeKeysCount === 0
+                    && googleAuth.user?.role !== 'admin') {
+                    setError('লাইভ কল নিজের Gemini API key ছাড়া চলবে না — Keys ট্যাবে নিজের ফ্রি key যোগ করুন, অথবা লিখে মেসেজ পাঠান (ফ্রি টার্নের সীমা নেই)।');
+                    return;
+                  }
+                  setLiveCallMode((v) => !v);
+                }}
                 disabled={liveCallActive || cooldown > 0 || isWorkRunning || isApplyingTemplate}
                 aria-pressed={liveCallMode}
                 className={`p-2.5 rounded-xl transition-all flex items-center justify-center min-w-[44px] ${
