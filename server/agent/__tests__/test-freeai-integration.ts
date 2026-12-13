@@ -46,7 +46,7 @@ const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'freeai-integration-'));
 let fileSeq = 0;
 function setup(overrides: Record<string, string> = {}): void {
   for (const key of Object.keys(process.env)) {
-    if (key.startsWith('FREE_TIER_') || key === 'FREEAI_API_TOKEN') Reflect.deleteProperty(process.env, key);
+    if (key.startsWith('FREE_TIER_') || key.startsWith('FREE_PROVIDER_') || key === 'FREEAI_API_TOKEN') Reflect.deleteProperty(process.env, key);
   }
   fileSeq += 1;
   process.env.FREEAI_API_TOKEN = 'test-token-not-a-secret';
@@ -59,9 +59,14 @@ function setup(overrides: Record<string, string> = {}): void {
 const PAIR = 'a'.repeat(32);
 
 // --- public status (S4 contract) -------------------------------------------
-await check('status: token unset => unavailable; enabled => limit/remaining/reset', () => {
+await check('status: no lane configured => unavailable; enabled => limit/remaining/reset', () => {
   setup();
   delete process.env.FREEAI_API_TOKEN;
+  // Keyless lanes would keep the tier up; park them to pin the
+  // no-lane-configured state.
+  for (const id of ['KILO', 'UNCLOSEAI', 'POLLINATIONS', 'AIHORDE']) {
+    process.env[`FREE_PROVIDER_${id}_ENABLED`] = 'false';
+  }
   resetFreeTierCapsForTests();
   const off = freeTierVisitorStatus({ pairingId: PAIR, ip: '1.2.3.4', uid: null }, { nowMs: T0 });
   assert.equal(off.available, false);
@@ -82,7 +87,10 @@ await check('status: token unset => unavailable; enabled => limit/remaining/rese
 });
 
 await check('status: remaining decrements per admission; breaker closes the tier', () => {
-  setup();
+  // FreeAI-only isolation: with other lanes up the tier stays
+  // open on surviving lanes (per-lane breaker).
+  setup({ FREE_PROVIDER_KILO_ENABLED: 'false', FREE_PROVIDER_UNCLOSEAI_ENABLED: 'false',
+    FREE_PROVIDER_POLLINATIONS_ENABLED: 'false', FREE_PROVIDER_AIHORDE_ENABLED: 'false' });
   const admission = admitFreeTurn({ pairingId: PAIR, ip: '1.2.3.4', uid: null, isBuild: false }, { nowMs: T0 });
   assert.equal(admission.ok, true);
   const after = freeTierVisitorStatus({ pairingId: PAIR, ip: '1.2.3.4', uid: null }, { nowMs: T0 });
@@ -224,7 +232,8 @@ await check('render.yaml: FreeAI env on the API service only, worker spec intact
   assert.ok(workerAt > 0);
   const apiBlock = renderYaml.slice(0, workerAt);
   const workerBlock = renderYaml.slice(workerAt);
-  for (const key of ['FREEAI_API_TOKEN', 'FREE_TIER_IDENTITY_SALT']) {
+  for (const key of ['FREEAI_API_TOKEN', 'FREE_TIER_IDENTITY_SALT', 'ZAI_API_KEY',
+    'AGNES_API_KEY', 'REQUESTY_API_KEY', 'CLOUDFLARE_ACCOUNT_ID', 'CLOUDFLARE_WORKERS_AI_TOKEN']) {
     assert.ok(apiBlock.includes(`- key: ${key}\n        sync: false`), key);
     assert.ok(!workerBlock.includes(key), `${key} must not reach the worker`);
   }

@@ -148,10 +148,11 @@ check('server-closed verdict hides the banner; server-open keeps it', () => {
 
 // ---- Bengali copy ----------------------------------------------------
 
-check('banner copy: Bengali, FreeAI named, sign-in + Keys path, no invented limit', () => {
+check('banner copy: Bengali, free models + train disclosure, sign-in + Keys path, no invented limit', () => {
   const copy = freeTierBannerCopy(null, false);
   assert.ok(copy.title.includes('ফ্রি টিয়ার'));
-  assert.ok(copy.body.includes('FreeAI'));
+  assert.ok(copy.body.includes('ফ্রি মডেল'));
+  assert.ok(copy.body.includes('প্রম্পট শেখার'), 'train-on-prompts disclosure');
   assert.ok(copy.body.includes('সাইন ইন'));
   assert.ok(copy.body.includes('Keys ট্যাবে'));
   assert.ok(!/\d/.test(copy.body.replace('রাত ১২টা', '')), 'no invented numbers without server data');

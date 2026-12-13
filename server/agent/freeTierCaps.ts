@@ -2,9 +2,11 @@
 //
 // CONTRACT (S1 codes against this):
 //   freeTierEnabled(): boolean
-//     True only when FREEAI_API_TOKEN is set (non-empty) and
-//     FREE_TIER_ENABLED is not 'false' (also '0'/'no'/'off' disable —
-//     the R04 kill switch spelling). No token => byte-identical
+//     True when at least one free-provider lane is configured
+//     (freeProviders.ts registry: keyless lanes need no env, keyed
+//     lanes need their server env key) and FREE_TIER_ENABLED is
+//     not 'false' (also '0'/'no'/'off' disable — the R04 kill
+//     switch spelling). No lane configured => byte-identical
 //     pre-free-tier behaviour everywhere; callers must gate on this.
 //   admitFreeTurn({ pairingId, ip, uid, isBuild })
 //     -> { ok, reason?, code?, messageBn?, messageEn?,
@@ -66,6 +68,7 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'node:crypto';
 import type { CloudMirror } from './cloudMirror.ts';
+import { hasAvailableFreeLane, isFreeTierConfigured, noteFreeProviderFailure, noteFreeProviderSuccess } from './freeProviders.ts';
 
 export type FreeTierReason =
   | 'FREE_TIER_DAILY_CAP'
@@ -183,10 +186,9 @@ export function freeTierCapsConfig(): FreeTierCapsConfig {
 }
 
 export function freeTierEnabled(): boolean {
-  const token = process.env.FREEAI_API_TOKEN;
-  if (!token || token.trim() === '') return false;
-  const flag = (process.env.FREE_TIER_ENABLED || '').trim().toLowerCase();
-  return flag !== 'false' && flag !== '0' && flag !== 'no' && flag !== 'off';
+  // Any configured lane enables the tier (keyless lanes included);
+  // the kill switch and per-lane switches live in freeProviders.ts.
+  return isFreeTierConfigured(process.env);
 }
 
 /** Pure eligibility helper for the route: caps apply ONLY to a
@@ -473,7 +475,18 @@ export async function flushFreeTierCaps(): Promise<void> {
 // ---------------------------------------------------------------------------
 
 function hashSalt(): string {
-  return process.env.FREE_TIER_IDENTITY_SALT || process.env.FREEAI_API_TOKEN || 'free-tier-no-token';
+  // Stable operator salt preferred; otherwise derive from any
+  // configured lane secret so keyless-only deployments with a
+  // keyed lane still get a non-public salt. Set
+  // FREE_TIER_IDENTITY_SALT so key rotation does not reset the
+  // day's identity buckets.
+  return process.env.FREE_TIER_IDENTITY_SALT
+    || process.env.FREEAI_API_TOKEN
+    || process.env.ZAI_API_KEY
+    || process.env.AGNES_API_KEY
+    || process.env.REQUESTY_API_KEY
+    || process.env.CLOUDFLARE_WORKERS_AI_TOKEN
+    || 'free-tier-no-token';
 }
 
 function hashIdentity(kind: 'p' | 'i' | 'u', value: string): string {
@@ -730,11 +743,18 @@ export function admitFreeTurn(
   if (mirrorConfigured && !mirrorHydrated) {
     return refuse('FREE_TIER_UPSTREAM_DOWN', 120);
   }
-  if (s.upstreamDisabledFingerprint && s.upstreamDisabledFingerprint === tokenFingerprint()) {
-    return refuse('FREE_TIER_UPSTREAM_DOWN', 300);
-  }
-  if (s.breakerUntilMs > nowMs) {
-    return refuse('FREE_TIER_UPSTREAM_DOWN', Math.ceil((s.breakerUntilMs - nowMs) / 1000));
+  // Legacy FreeAI upstream breaker / token self-disable: these
+  // close admission only when NO lane is available. With other
+  // lanes up, per-lane circuit breakers (freeProviders.ts) carry
+  // the failure and the tier stays open on the surviving lanes.
+  if (!hasAvailableFreeLane(process.env, input.isBuild ? 'coding' : 'chat', nowMs)) {
+    if (s.upstreamDisabledFingerprint && s.upstreamDisabledFingerprint === tokenFingerprint()) {
+      return refuse('FREE_TIER_UPSTREAM_DOWN', 300);
+    }
+    if (s.breakerUntilMs > nowMs) {
+      return refuse('FREE_TIER_UPSTREAM_DOWN', Math.ceil((s.breakerUntilMs - nowMs) / 1000));
+    }
+    return refuse('FREE_TIER_UPSTREAM_DOWN', 120);
   }
 
   const isBuild = input.isBuild === true;
@@ -914,6 +934,9 @@ export function noteFreeTierUpstreamFailure(
   opts?: { nowMs?: number },
 ): void {
   const nowMs = opts?.nowMs ?? Date.now();
+  // Keep the FreeAI lane's circuit breaker in sync so lane
+  // availability (admission/status) reflects this failure.
+  noteFreeProviderFailure('freeai', input, process.env, nowMs);
   const s = loadState(nowMs);
   if (input.status === 401 || input.status === 403) {
     s.upstreamDisabledFingerprint = tokenFingerprint();
@@ -931,6 +954,7 @@ export function noteFreeTierUpstreamFailure(
 
 export function noteFreeTierUpstreamSuccess(opts?: { nowMs?: number }): void {
   const nowMs = opts?.nowMs ?? Date.now();
+  noteFreeProviderSuccess('freeai');
   const s = loadState(nowMs);
   if (s.breakerUntilMs > 0 && s.breakerUntilMs <= nowMs) {
     s.breakerUntilMs = 0;
@@ -1008,9 +1032,7 @@ export function freeTierVisitorStatus(
   const closed =
     stateFileError ||
     (mirrorConfigured && !mirrorHydrated) ||
-    s.breakerUntilMs > nowMs ||
-    (s.upstreamDisabledFingerprint !== undefined &&
-      s.upstreamDisabledFingerprint === tokenFingerprint()) ||
+    !hasAvailableFreeLane(process.env, 'chat', nowMs) ||
     day.turns >= cfg.dailyTurns ||
     day.tokens >= cfg.dailyTokens ||
     day.awakeApiMs >= cfg.awakeApiMsPerDay;

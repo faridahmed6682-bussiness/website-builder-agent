@@ -118,11 +118,15 @@ await check('tool allowlist: file tools only', () => {
 
 // --- caps stub fail-closed --------------------------------------------------
 await check('caps stub is fail-closed (S3 replaces it)', async () => {
+  // Keyless lanes enable the tier by default now; the kill switch
+  // is the fail-closed state this check pins.
+  process.env.FREE_TIER_ENABLED = 'off';
   assert.equal(caps.freeTierEnabled(), false);
   const admission = await caps.admitFreeTurn({ pairingId: 'p', ip: '1.2.3.4', uid: null, isBuild: false });
   assert.equal(admission.ok, false);
   assert.ok(admission.messageBn && admission.messageBn.length > 0);
   await caps.recordFreeTurnUsage({ pairingId: 'p', ip: null, uid: null, tokens: 10 });
+  delete process.env.FREE_TIER_ENABLED;
 });
 
 // --- direct chat: payload recipe + failover + no fallback -------------------
@@ -207,12 +211,12 @@ const orchSrc = fs.readFileSync(new URL('../apiOrchestrator.ts', import.meta.url
 await check('orchestrator wiring: seam, no-fallback guards, model pin', () => {
   assert.ok(orchSrc.includes("activePool.splice(0, activePool.length, ...freeKeys)"), 'activePool injection seam');
   assert.ok(orchSrc.includes('!freeTierTurn && !wasCancelledBeforeFallback'), 'studio fallback guarded');
-  assert.ok(orchSrc.includes('isFreeAiKeyId(key.id)\n            ? key.model'), 'free model pinned');
+  assert.ok(orchSrc.includes('isFreeTierKeyId(key.id)\n            ? key.model'), 'free model pinned');
   assert.ok(orchSrc.includes('admitFreeTierOnce(isBuildTurn)'), 'caps admission at seam');
   assert.ok(orchSrc.includes('hasAnyConfiguredRouterKey'), 'truly-empty pool probe');
   assert.ok(orchSrc.includes('FREEAI_UNAVAILABLE_CODE'), 'casual free error mapping');
   // Owner path: eligibility block only runs when configured+caps on.
-  assert.ok(orchSrc.includes('if (isFreeAiConfigured() && freeTierEnabled())'), 'zero-cost when token unset');
+  assert.ok(orchSrc.includes('if (isFreeTierConfigured() && freeTierEnabled())'), 'zero-cost when no lane configured');
 });
 
 const { streamOpenAICompatible, executeToolWithLiveEvents, newTurnCheckpoint } =
