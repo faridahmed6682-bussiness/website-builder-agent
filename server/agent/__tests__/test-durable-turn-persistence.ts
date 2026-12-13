@@ -409,7 +409,7 @@ await check('7. a debounced (non-important) event still reaches the cloud', asyn
   });
 });
 
-await check('9. pruneDurableTurnCheckpoints deletes old terminal docs, keeps running + fresh', async () => {
+await check('9. pruneDurableTurnCheckpoints deletes old terminal + old running docs, keeps fresh', async () => {
   const now = Date.now();
   const oldDone = makeRecord('session_prune_old', { status: 'done', updatedAt: now - 8 * 24 * 60 * 60 * 1000, startedAt: now - 8 * 24 * 60 * 60 * 1000 });
   await store.save('session_prune_old', oldDone, now - 8 * 24 * 60 * 60 * 1000);
@@ -418,10 +418,11 @@ await check('9. pruneDurableTurnCheckpoints deletes old terminal docs, keeps run
   const running = makeRecord('session_prune_running', { status: 'running', updatedAt: now - 8 * 24 * 60 * 60 * 1000, startedAt: now - 8 * 24 * 60 * 60 * 1000 });
   await store.save('session_prune_running', running, now - 8 * 24 * 60 * 60 * 1000);
   const removed = await pruneDurableTurnCheckpoints(7 * 24 * 60 * 60 * 1000, now);
-  assert.equal(removed, 1);
+  // A09-L2: stale running records retire too, not accumulate forever.
+  assert.equal(removed, 2);
   assert.equal(await store.load('session_prune_old'), null);
   assert.ok(await store.load('session_prune_fresh'));
-  assert.ok(await store.load('session_prune_running'));
+  assert.equal(await store.load('session_prune_running'), null);
 });
 
 await check('10. a throwing store (Firestore outage) degrades to disk-only', async () => {

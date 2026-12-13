@@ -623,8 +623,12 @@ export async function fetchTurnStatusDetailed(sessionId: string): Promise<TurnSt
     // pairing changed, instead of 403ing the status poll.
     const idToken = await getFreshGoogleIdToken();
     const res = await fetch(`/api/gemini/turns/${encodeURIComponent(sessionId)}`, {
+      signal: AbortSignal.timeout(30_000),
       ...(idToken ? { headers: { Authorization: `Bearer ${idToken}` } } : {}),
     });
+    // A09-M3: 404/403 JSON = reachable, no record (counts to give-up);
+    // 5xx/network = unreachable.
+    if (res.status === 404 || res.status === 403) return { snapshot: null, reachable: true };
     if (!res.ok) return { snapshot: null, reachable: false };
     // A 2xx with an empty / non-JSON body (e.g. a proxy wake-up page)
     // is a REACHABLE server with no record — it must count toward the
@@ -796,11 +800,26 @@ export async function chatWithAI(
       const streamRes = await fetch(`/api/gemini/turns/${encodeURIComponent(sid)}/stream`, {
         method: 'GET',
         signal: options?.signal,
+        ...(idToken ? { headers: { Authorization: `Bearer ${idToken}` } } : {}),
       });
       await consumeTurnSseResponse(streamRes, streamCallbacks, sid, options);
       return;
     }
     response = await postChatTurn();
+    // A09-M4: retry conflicted with a surviving turn — reattach, don't error.
+    if (sid && (response.status === 409 || response.status === 500)) {
+      const snap2 = await fetchTurnStatus(sid).catch(() => null);
+      if (snap2 && snap2.status === 'running') {
+        await response.body?.cancel().catch(() => undefined);
+        const streamRes = await fetch(`/api/gemini/turns/${encodeURIComponent(sid)}/stream`, {
+          method: 'GET',
+          signal: options?.signal,
+          ...(idToken ? { headers: { Authorization: `Bearer ${idToken}` } } : {}),
+        });
+        await consumeTurnSseResponse(streamRes, streamCallbacks, sid, options);
+        return;
+      }
+    }
   }
 
   await consumeTurnSseResponse(

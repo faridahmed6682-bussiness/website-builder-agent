@@ -363,7 +363,13 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
   // though only a background refresh happened. A background load skips
   // the loading indicator only — failures still surface, and a
   // successful tick clears a stale poll error.
+  const loadSeqRef = useRef(0);
+  const loadInFlightRef = useRef(false);
   const load = useCallback(async (background = false) => {
+    // A09-M8: single-flight background polls; out-of-order ticks ignored.
+    if (background && loadInFlightRef.current) return;
+    if (background) loadInFlightRef.current = true;
+    const seq = ++loadSeqRef.current;
     if (!background) {
       setLoading(true);
       setError(null);
@@ -393,14 +399,16 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
       } else {
         // Tab is the 5-way union above and the four cases are handled,
         // so this branch is always 'jobs' — no comparison needed.
-        const r = await fetch('/api/jobs');
+        const r = await fetch('/api/jobs', { signal: AbortSignal.timeout(15_000) });
         const d: unknown = await loadJson(r);
+        if (seq !== loadSeqRef.current) return;
         setJobs(asJobRows(isRecord(d) ? d.jobs : undefined));
       }
       if (background) setError(null);
     } catch (e: unknown) {
-      setError(errorMessage(e));
+      if (seq === loadSeqRef.current) setError(errorMessage(e));
     } finally {
+      if (background) loadInFlightRef.current = false;
       if (!background) setLoading(false);
     }
   }, [tab, chainTask]);
@@ -410,11 +418,16 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
   useEffect(() => {
     if (open && initialTab) { setTab(initialTab); setSelectedJobId(null); }
   }, [open, initialTab]);
+  const hasActiveJobs = jobs.some((j) => j.status === 'queued' || j.status === 'working');
   useEffect(() => {
-    if (!open || tab !== 'jobs') return;
-    const t = setInterval(() => { void load(true); }, 5000);
+    // A09-M8: no poll when hidden or idle (no active jobs).
+    if (!open || tab !== 'jobs' || !hasActiveJobs) return;
+    const t = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      void load(true);
+    }, 5000);
     return () => { clearInterval(t); };
-  }, [open, tab, load]);
+  }, [open, tab, load, hasActiveJobs]);
 
   const addKey = async () => {
     if (!newKey.trim() || addingKeyRef.current) return;

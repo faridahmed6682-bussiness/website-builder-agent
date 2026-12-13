@@ -27,6 +27,7 @@
 
 import fs from 'fs';
 import path from 'path';
+import type { CloudMirror } from './cloudMirror.ts';
 
 export interface BrowseJobRecord {
   jobId: string;
@@ -55,6 +56,39 @@ function browseJobsFilePath(): string {
 }
 
 let browseJobs = new Map<string, BrowseJobRecord>();
+// A09-M5: Firestore mirror so paused-job records survive redeploys.
+let browseJobsMirror: CloudMirror<Record<string, BrowseJobRecord>> | null = null;
+export function setBrowseJobsMirror(mirror: CloudMirror<Record<string, BrowseJobRecord>> | null): void {
+  browseJobsMirror = mirror;
+}
+export async function hydrateBrowseJobsFromCloud(): Promise<{ settled: boolean; fromCloud: boolean }> {
+  if (!browseJobsMirror) return { settled: true, fromCloud: false };
+  let cloud: { updatedAtMs: number; data: Record<string, BrowseJobRecord> } | null;
+  try { cloud = await browseJobsMirror.load(); } catch { return { settled: false, fromCloud: false }; }
+  await loadBrowseJobs();
+  if (!cloud) return { settled: true, fromCloud: false };
+  for (const [id, rec] of Object.entries(cloud.data)) {
+    const clean = sanitizeBrowseJobRecord(id, rec);
+    if (clean && !browseJobs.has(id)) browseJobs.set(id, clean);
+  }
+  pruneBrowseJobs();
+  await saveBrowseJobs();
+  return { settled: true, fromCloud: true };
+}
+/** A09-L1: cap/validate one stored record (disk or cloud). */
+function sanitizeBrowseJobRecord(id: string, rec: unknown): BrowseJobRecord | null {
+  if (!id || id.length > 200 || !rec || typeof rec !== 'object') return null;
+  const r = rec as Record<string, unknown>;
+  if (typeof r.workerUrl !== 'string' || !r.workerUrl || r.workerUrl.length > 512) return null;
+  if (typeof r.createdAtMs !== 'number' || !Number.isFinite(r.createdAtMs)
+    || r.createdAtMs <= 0 || r.createdAtMs > Date.now() + 60_000) return null;
+  return {
+    jobId: id,
+    pairingId: typeof r.pairingId === 'string' && r.pairingId.length <= 200 ? r.pairingId : null,
+    workerUrl: r.workerUrl,
+    createdAtMs: r.createdAtMs,
+  };
+}
 let browseJobsLoaded = false;
 let browseJobsLoadPromise: Promise<void> | null = null;
 
@@ -88,27 +122,32 @@ async function doLoadBrowseJobs(): Promise<void> {
       browseJobsLoaded = true;
       return;
     }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      // A09-L1: non-object JSON is corruption, not first boot —
+      // preserve it instead of letting the next save overwrite it.
+      const backup = `${browseJobsFilePath()}.corrupt-${String(Date.now())}`;
+      await fs.promises.rename(browseJobsFilePath(), backup).catch(() => {});
+      console.error('[browse-jobs] browse-jobs.json is not an object — preserved as ' + backup + ', starting with an empty registry.');
+      browseJobs = new Map();
+      browseJobsLoaded = true;
+      return;
+    }
     const next = new Map<string, BrowseJobRecord>();
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      for (const [id, rec] of Object.entries(parsed as Record<string, unknown>)) {
-        if (rec && typeof rec === 'object'
-          && typeof (rec as Record<string, unknown>).workerUrl === 'string'
-          && typeof (rec as Record<string, unknown>).createdAtMs === 'number') {
-          next.set(id, {
-            jobId: id,
-            pairingId: typeof (rec as Record<string, unknown>).pairingId === 'string'
-              ? (rec as Record<string, unknown>).pairingId as string
-              : null,
-            workerUrl: (rec as Record<string, unknown>).workerUrl as string,
-            createdAtMs: (rec as Record<string, unknown>).createdAtMs as number,
-          });
-        }
-      }
+    for (const [id, rec] of Object.entries(parsed as Record<string, unknown>)) {
+      const clean = sanitizeBrowseJobRecord(id, rec);
+      if (clean) next.set(id, clean);
+      if (next.size >= BROWSE_JOBS_MAX_RECORDS) break;
     }
     browseJobs = next;
     pruneBrowseJobs();
-  } catch {
-    // No file yet (first boot) — start empty.
+  } catch (err: unknown) {
+    // A09-L1: only ENOENT is first boot; other read errors preserve
+    // the file (jobs.ts pattern) instead of overwriting it on save.
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+      const backup = `${browseJobsFilePath()}.unreadable-${String(Date.now())}`;
+      await fs.promises.rename(browseJobsFilePath(), backup).catch(() => {});
+      console.error('[browse-jobs] browse-jobs.json could not be read — preserved as ' + backup + ', starting with an empty registry:', err);
+    }
     browseJobs = new Map();
   }
   browseJobsLoaded = true;
@@ -143,6 +182,7 @@ async function doSaveBrowseJobs(): Promise<void> {
     const tmp = `${file}.tmp-${String(process.pid)}-${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}`;
     await fs.promises.writeFile(tmp, JSON.stringify(snapshot, null, 2), 'utf-8');
     await fs.promises.rename(tmp, file);
+    if (browseJobsMirror) void browseJobsMirror.save(snapshot, Date.now()).catch(() => {});
   } catch (err: unknown) {
     console.error('[browse-jobs] Failed to persist browse-jobs.json (resumes may fail closed until the job is recreated):', err);
   }

@@ -970,7 +970,12 @@ export async function resumeBrowseJob(jobId: string, cookies: Array<{ name: stri
   // refuses it with a plain message before any harvest) so a malformed
   // path is never sent to the worker from any caller.
   if (!jobId) throw new Error('resumeBrowseJob needs a jobId from a paused browse_job.');
-  const base = (workerUrl || '').replace(/\/$/, '') || cfg.primaryUrl;
+  // A09-L1: never post harvested cookies (+ worker key header) to a
+  // stored URL that is not a configured worker.
+  const requested = (workerUrl || '').replace(/\/$/, '');
+  const base = requested && (requested === cfg.primaryUrl || requested === cfg.secondaryUrl)
+    ? requested
+    : cfg.primaryUrl;
   await workerFetch(cfg, base, `/api/job/${encodeURIComponent(jobId)}/resume`, {
     method: 'POST',
     body: JSON.stringify({ cookies }),

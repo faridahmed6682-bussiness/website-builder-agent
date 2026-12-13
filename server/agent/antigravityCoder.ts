@@ -54,7 +54,7 @@ import type { CoderFn } from "./parallelBuild.ts";
  * Secret-store dirs (.ssh/.aws/.gnupg/.docker/.kube/.azure) are
  * skipped via isSecretDirName and COUNTED as omissions
  * (R2-P3-S20-M3) — these two are build artefacts, skipped silently. */
-const SKIP_DIR_NAMES = new Set(["node_modules", ".git"]);
+const SKIP_DIR_NAMES = new Set(["node_modules", ".git", "dist", "build", ".next", "vendor", "coverage", ".cache", "out", "target"]);
 /** A snapshot file bigger than this is skipped (never a website source). */
 const MAX_SNAPSHOT_FILE_BYTES = 1_000_000;
 /** Total cap on snapshot content collected per coder (memory-fix S2).
@@ -69,8 +69,6 @@ const MAX_SNAPSHOT_FILE_BYTES = 1_000_000;
  * coders stay well inside the ~250 MB V8 heap. Exported for the
  * memory-fix S2 test. Do NOT raise without re-measuring live heap. */
 export const MAX_SNAPSHOT_TOTAL_BYTES = 8 * 1024 * 1024;
-/** Bytes scanned for a NUL byte when deciding text vs binary. */
-const BINARY_PROBE_BYTES = 8192;
 /** Monotonic sequence for per-part fallback lease holders (M4) when a
  * part carries no pin to derive one from. */
 let antigravityAttemptSeq = 0;
@@ -155,10 +153,8 @@ export interface AntigravityCoderDeps {
 
 /** NUL byte in the probe window = binary (image, font, archive, ...). */
 function isBinary(buf: Buffer): boolean {
-  const n = Math.min(buf.length, BINARY_PROBE_BYTES);
-  for (let i = 0; i < n; i++) {
-    if (buf[i] === 0) return true;
-  }
+  if (buf.includes(0)) return true;
+  try { new TextDecoder('utf-8', { fatal: true }).decode(buf); } catch { return true; }
   return false;
 }
 
@@ -195,8 +191,9 @@ export interface SnapshotCollection {
  * OOM); the caller surfaces the omission in the coder result text.
  * Exported for the memory-fix S2 test.
  */
-export async function collectSnapshotFiles(dir: string, base: string): Promise<SnapshotCollection> {
+export async function collectSnapshotFiles(dir: string, base: string, assignedFiles: string[] = []): Promise<SnapshotCollection> {
   const files: Array<{ rel: string; content: string }> = [];
+  const collectedRels = new Set<string>();
   let totalBytes = 0;
   let truncated = false;
   let skippedFiles = 0;
@@ -209,7 +206,8 @@ export async function collectSnapshotFiles(dir: string, base: string): Promise<S
   // R2-P3-S20-M3: count (never read) the files inside a secret-store
   // directory so the truncation note names the omission. Bounded —
   // names/sizes only, no content is touched.
-  const countSecretDir = async (d: string, budget: { left: number }): Promise<void> => {
+  const countSecretDir = async (d: string, budget: { left: number }, depth = 0): Promise<void> => {
+    if (depth > 32) { countSkipped(0); return; }
     if (budget.left <= 0) return;
     let entries;
     try {
@@ -223,14 +221,15 @@ export async function collectSnapshotFiles(dir: string, base: string): Promise<S
       budget.left -= 1;
       const full = path.join(d, entry.name);
       if (entry.isDirectory()) {
-        await countSecretDir(full, budget);
+        await countSecretDir(full, budget, depth + 1);
       } else {
         const size = await stat(full).then((s) => s.size).catch(() => 0);
         countSkipped(size);
       }
     }
   };
-  const walk = async (d: string): Promise<void> => {
+  const walk = async (d: string, depth = 0): Promise<void> => {
+    if (depth > 32) { countSkipped(0); return; }
     let entries;
     try {
       entries = await readdir(d, { withFileTypes: true });
@@ -250,6 +249,7 @@ export async function collectSnapshotFiles(dir: string, base: string): Promise<S
         const full = path.join(d, entry.name);
         const rel = path.relative(base, full).split(path.sep).join("/");
         if (rel === ".." || rel.startsWith("../") || path.isAbsolute(rel)) continue;
+        if (collectedRels.has(rel)) continue;
         if (entry.isDirectory()) {
           // R2-P3-S20-M3: secret-store directories (.docker/config.json
           // registry auth, .kube/config, .aws/config, .gnupg/*) —
@@ -258,7 +258,7 @@ export async function collectSnapshotFiles(dir: string, base: string): Promise<S
             await countSecretDir(full, { left: 1000 });
             continue;
           }
-          await walk(full);
+          await walk(full, depth + 1);
           continue;
         }
         if (!entry.isFile()) {
@@ -297,32 +297,33 @@ export async function collectSnapshotFiles(dir: string, base: string): Promise<S
           continue;
         }
         const buf = await readFile(full);
-        if (isBinary(buf)) continue;
+        if (isBinary(buf)) { countSkipped(info.size); continue; }
         totalBytes += buf.byteLength;
-        files.push({ rel, content: buf.toString("utf-8") });
+        collectedRels.add(rel); files.push({ rel, content: buf.toString("utf-8") });
       } catch {
         countSkipped(0);
       }
     }
   };
+  // A18-M4: assigned files first, before artefact/unassigned files can consume cap.
+  for (const relRaw of assignedFiles) {
+    const rel = relRaw.replace(/^\/+/, '').replace(/\\/g, '/');
+    if (!rel || rel.split('/').includes('..') || collectedRels.has(rel)) continue;
+    const full = path.join(base, rel);
+    try {
+      const info = await stat(full);
+      if (!info.isFile()) continue;
+      const name = path.basename(rel);
+      if (isSecretBasename(name) || /credentials/i.test(name)) { countSkipped(info.size); collectedRels.add(rel); continue; }
+      if (info.size > MAX_SNAPSHOT_FILE_BYTES || totalBytes + info.size > MAX_SNAPSHOT_TOTAL_BYTES) { countSkipped(info.size); collectedRels.add(rel); continue; }
+      const buf = await readFile(full);
+      if (isBinary(buf)) { countSkipped(info.size); collectedRels.add(rel); continue; }
+      totalBytes += buf.byteLength; collectedRels.add(rel); files.push({ rel, content: buf.toString('utf-8') });
+    } catch { /* missing assigned file: walk/merge will report */ }
+  }
   await walk(dir);
   files.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
   return { files, truncated, skippedFiles, skippedBytes, totalBytes };
-}
-
-/** One "--- FILE: ---" block per snapshot file (parseCoderOutput input).
- * Memory-fix S2: built in one pass instead of materialising a second
- * full-size array of per-file block strings (the old map + join held
- * files + blocks + joined text at once). Output is byte-identical to
- * the old map/join form. */
-function synthesizeFileBlocks(files: Array<{ rel: string; content: string }>): string {
-  let out = "";
-  for (let i = 0; i < files.length; i++) {
-    if (i > 0) out += "\n";
-    const f = files[i];
-    out += `--- FILE: ${f.rel} ---\n${f.content}\n--- END FILE ---`;
-  }
-  return out;
 }
 
 function extractAntigravityErrorStatus(err: unknown, message: string): number | undefined {
@@ -515,7 +516,7 @@ export function antigravityCoderFn(deps: AntigravityCoderDeps = {}): CoderFn {
           // R2-P3-S20-L3: the walk is per-entry fault-tolerant and
           // counts omissions; no all-or-nothing catch that silently
           // degraded a completed build to narration text.
-          collected = await collectSnapshotFiles(result.snapshotDir, result.snapshotDir);
+          collected = await collectSnapshotFiles(result.snapshotDir, result.snapshotDir, opts.assignedFiles ?? []);
         }
         const files = collected?.files ?? [];
         // M1 (audit slice 20): "incomplete" throws REGARDLESS of how many
@@ -526,9 +527,11 @@ export function antigravityCoderFn(deps: AntigravityCoderDeps = {}): CoderFn {
         // that). The partial files are gone with the snapshot dir, which
         // is the price of an honest failure record.
         if (result.status === "incomplete") {
-          throw new Error(
+          const err = new Error(
             `Antigravity task ${result.interactionId} incomplete: the ${String(budgetTokens)}-token budget (max_total_tokens) was exhausted before the part finished; the part is recorded as failed so the cheap-chain retry can run`,
-          );
+          ) as Error & { usage?: unknown };
+          err.usage = result.usage;
+          throw err;
         }
         const usage =
           result.usage.total_tokens > 0
@@ -539,9 +542,10 @@ export function antigravityCoderFn(deps: AntigravityCoderDeps = {}): CoderFn {
                 cached_tokens: result.usage.total_cached_tokens,
               }
             : undefined;
-        let text = files.length > 0
-          ? synthesizeFileBlocks(files)
-          : (typeof result.outputText === "string" ? result.outputText : "");
+        let text = typeof result.outputText === "string" ? result.outputText : "";
+        if ((result as { snapshotError?: string }).snapshotError) {
+          text += `\n--- SNAPSHOT UNAVAILABLE: ${(result as { snapshotError?: string }).snapshotError} ---`;
+        }
         if (collected?.truncated) {
           // Memory-fix S2: the omission must be visible to the turn —
           // the note sits outside any `--- FILE: ---` block, so
@@ -558,9 +562,9 @@ export function antigravityCoderFn(deps: AntigravityCoderDeps = {}): CoderFn {
         // array's references before returning so the file contents
         // become GC-eligible here instead of living until the adapter
         // returns (the old shape held files + joined text at once).
-        files.length = 0;
         return {
           text,
+          files,
           model: ANTIGRAVITY_MODEL,
           ...(usage ? { usage } : {}),
           keyId: leased.id,

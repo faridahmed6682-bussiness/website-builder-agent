@@ -804,7 +804,9 @@ export type CoderFn = (opts: {
    * promptly, including Antigravity (R2-P2-S02-H1). */
   signal?: AbortSignal;
   perAttemptTimeoutMs?: number;
-}) => Promise<{ text: string; model: string; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_tokens?: number };
+  /** A18-M4: files assigned to this part (snapshot collectors collect these first). */
+  assignedFiles?: string[];
+}) => Promise<{ text: string; model: string; files?: Array<{ rel: string; content: string }>; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_tokens?: number };
   /**
    * Pool id / provider of the key the coder ACTUALLY used — the
    * Antigravity adapter reports these so the usage ledger and part
@@ -837,6 +839,7 @@ const defaultCoderFn: CoderFn = (opts) =>
     googleSub: opts.googleSub,
     maxTokens: opts.maxTokens,
     timeoutMs: opts.timeoutMs,
+    overallTimeoutMs: opts.timeoutMs,
     signal: opts.signal,
     perAttemptTimeoutMs: opts.perAttemptTimeoutMs ?? Math.min(45_000, Math.max(15_000, Math.floor(opts.timeoutMs / 2))),
   });
@@ -891,13 +894,15 @@ export function coderPromptSharedPrefix(task: string, architecture: string): str
   ].join('\n');
 }
 
-export function coderUserPrompt(task: string, architecture: string, partIndex: number, partCount: number, part: BuildPart): string {
+export interface ExistingFileSeed { file: string; content: string; truncated?: boolean }
+export function coderUserPrompt(task: string, architecture: string, partIndex: number, partCount: number, part: BuildPart, existing: ExistingFileSeed[] = []): string {
   return [
     coderPromptSharedPrefix(task, architecture),
     '',
     `YOUR PART (${String(partIndex + 1)} of ${String(partCount)}): ${part.title}`,
     'Files you must write (and nothing else):',
     ...part.files.map((f) => `- ${f}`),
+    ...(existing.length ? ['', 'Current contents of your assigned files that already exist (edit these; whole-file output replaces them, Aider SEARCH must copy verbatim):', ...existing.flatMap((e) => [`--- CURRENT FILE: ${e.file}${e.truncated ? ' (truncated)' : ''} ---`, e.content, '--- END CURRENT FILE ---'])] : []),
     '',
     'Write the complete content of each file now.',
     '',
@@ -911,9 +916,9 @@ export function coderUserPrompt(task: string, architecture: string, partIndex: n
  * the main agent writes the files itself. Aligned with the system prompt
  * (M26): fences are allowed as the fallback format there, so the retry
  * must not ban them. */
-function coderRetryPrompt(task: string, architecture: string, partIndex: number, partCount: number, part: BuildPart, hint: string): string {
+function coderRetryPrompt(task: string, architecture: string, partIndex: number, partCount: number, part: BuildPart, hint: string, existing: ExistingFileSeed[] = []): string {
   return [
-    coderUserPrompt(task, architecture, partIndex, partCount, part),
+    coderUserPrompt(task, architecture, partIndex, partCount, part, existing),
     '',
     `Your previous attempt produced no usable files (${hint}). Output ONLY the file blocks in this exact format — no prose, no explanation:`,
     '--- FILE: <path> ---',
@@ -1890,13 +1895,15 @@ export async function runParallelCoders(opts: {
     }, opts.heartbeatIntervalMs ?? 15_000);
     heartbeatTimer.unref?.();
 
-    const mergePart = async (i: number, text: string, attempt: number, durationMs: number, filesOverride?: string[], groupNameOverride?: string): Promise<{ wroteAny: boolean; allWrittenElsewhere: boolean; cancelledMidMerge: boolean; writeError?: string; retryableError?: string; perFileErrors: Record<string, string>; deterministicErrorFiles: string[] }> => {
+    const mergePart = async (i: number, text: string, attempt: number, durationMs: number, filesOverride?: string[], groupNameOverride?: string, structuredFiles?: Array<{ rel: string; content: string }>): Promise<{ wroteAny: boolean; allWrittenElsewhere: boolean; cancelledMidMerge: boolean; writeError?: string; retryableError?: string; perFileErrors: Record<string, string>; deterministicErrorFiles: string[] }> => {
       const part = parts[i];
       const files = filesOverride ?? part.files;
       // R2-P2-S02-M4: a malformed coder result (non-string text) is a
       // wrote-nothing part, never a merge throw.
       const safeText = typeof text === 'string' ? text : '';
-      const parsed = parseCoderOutput(safeText, part.files);
+      const parsed = structuredFiles?.length
+        ? new Map(structuredFiles.flatMap((sf) => { const r = resolveAllowedPath(sf.rel, files); return r && typeof sf.content === 'string' ? [[r, sf.content] as [string,string]] : []; }))
+        : parseCoderOutput(safeText, part.files);
       const aiderByFile = new Map<string, AiderEdit[]>();
       for (const e of parseAiderEdits(safeText, part.files)) {
         const list = aiderByFile.get(e.file) ?? [];
@@ -1927,7 +1934,7 @@ export async function runParallelCoders(opts: {
       for (const f of files) {
         // R2-P2-S02-M5: re-check cancellation BETWEEN files — Stop
         // during a merge must not write the remaining files.
-        if (opts.isCancelled?.() && !isWritten(f)) {
+        if ((runStopped() || runAbort.signal.aborted) && !isWritten(f)) {
           cancelledMidMerge = true;
           allWrittenElsewhere = false;
           break;
@@ -1964,6 +1971,13 @@ export async function runParallelCoders(opts: {
                 (a) => opts.sendEvent?.({ type: 'action', action: a }),
                 opts.execCtx,
               );
+              if (typeof viewed === 'string' && /\[\.\.\. \d+ more lines/.test(viewed)) {
+                // A18-L7: never reconstruct/write back a truncated base.
+                content = undefined;
+                recordError(f, `Aider merge refused for ${f}: existing file exceeds the ${String(AIDER_MERGE_VIEW_END_LINE)}-line merge view; tail would be lost`, true);
+                markFailed(f);
+                continue;
+              }
               baseContent = typeof viewed === 'string' ? stripViewFileLineNumbers(viewed) : null;
               if (baseContent === null) readFailed = true;
             } catch {
@@ -2021,7 +2035,7 @@ export async function runParallelCoders(opts: {
         try {
           const res = await executeServerTool(
             'write_to_file',
-            { TargetFile: sessionTargetFile(f), CodeContent: content, ...(fromAider ? { Overwrite: true } : {}) },
+            { TargetFile: sessionTargetFile(f), CodeContent: content, Overwrite: true },
             (a) => opts.sendEvent?.({ type: 'action', action: a }),
             opts.execCtx,
           );
@@ -2082,6 +2096,7 @@ export async function runParallelCoders(opts: {
       usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_tokens?: number };
       keyId?: string;
       provider?: string;
+      files?: Array<{ rel: string; content: string }>;
       userPrompt: string;
       startedAt: number;
       endedAt: number;
@@ -2135,6 +2150,7 @@ export async function runParallelCoders(opts: {
       if (item?.status === 'fulfilled') {
         item.value.text = '';
         item.value.userPrompt = '';
+        item.value.files = undefined;
       }
     };
 
@@ -2167,6 +2183,20 @@ export async function runParallelCoders(opts: {
       return next;
     };
 
+    const readExistingSeeds = async (files: string[]): Promise<ExistingFileSeed[]> => {
+      const out: ExistingFileSeed[] = []; let total = 0;
+      for (const f of files) {
+        if (total >= 60000) break;
+        try {
+          const raw = await fs.readFile(path.join(process.cwd(), sessionTargetFile(f)), 'utf-8');
+          if (!raw) continue;
+          const cap = Math.min(20000, 60000 - total);
+          out.push({ file: f, content: raw.slice(0, cap), truncated: raw.length > cap });
+          total += Math.min(raw.length, cap);
+        } catch { /* new file */ }
+      }
+      return out;
+    };
     try {
       // Memory-fix round S1 (2026-12-10): wave batching — parts launch
       // in waves (acquireWaveSlots: memoryAwareCoderCap, re-measured per
@@ -2191,7 +2221,7 @@ export async function runParallelCoders(opts: {
         activeCoders.add(i);
         partStartedAt.set(i, s);
         emitCoderStep(i, coderLaunchLabel(i), 'running', withGroup(renderFileSummary(i), keyForPart(i)?.group));
-        const userPrompt = coderUserPrompt(opts.task, partArchitectures[i], i, n, part);
+        const userPrompt = coderUserPrompt(opts.task, partArchitectures[i], i, n, part, await readExistingSeeds(part.files));
         try {
           const callRes = await coderFn({
             system: CODER_SYSTEM,
@@ -2205,6 +2235,7 @@ export async function runParallelCoders(opts: {
             googleSub: runGoogleSub,
             maxTokens: parallelCoderMaxTokensForPart(part.files.length),
             timeoutMs: PARALLEL_CODER_TIMEOUT_MS,
+            assignedFiles: part.files,
             signal: runAbort.signal,
           });
           const value: WorkerCallOutput = {
@@ -2247,7 +2278,7 @@ export async function runParallelCoders(opts: {
             // S11: capture token accounting now, while the text and
             // prompt still exist; both are dropped at merge below.
             if (fulfilled) recordLedger(i, fulfilled);
-            if (opts.isCancelled?.()) {
+            if (runStopped() || runAbort.signal.aborted) {
               dropFullText(i);
               partResults[i] = { ...base, status: 'skipped' };
               emitCoderStep(
@@ -2287,7 +2318,7 @@ export async function runParallelCoders(opts: {
               return;
             }
             const text = item.value.text;
-            const merged = await mergePart(i, text, 1, durationMs);
+            const merged = await mergePart(i, text, 1, durationMs, undefined, undefined, fulfilled?.files);
             const wroteAny = merged.wroteAny;
             // L3: every file already written by an overlapping coder —
             // the part is done (its files are on disk), not failed.
@@ -2450,7 +2481,7 @@ export async function runParallelCoders(opts: {
       // S11: full texts were already dropped at merge time (above);
       // failed parts retain only diagnosis + preview for the retry.
 
-      if (opts.isCancelled?.()) {
+      if (runStopped() || runAbort.signal.aborted) {
         // L2: coders already ran (and may have written files) by this
         // point, so `ran` is true — false is only for cancellation
         // before launch (see the docstring above).
@@ -2511,7 +2542,7 @@ export async function runParallelCoders(opts: {
         if (retained && !retrySet.has(i)) retainedByPart[i] = null;
       });
     }
-    if (failedIdx.length && !opts.isCancelled?.()) {
+    if (failedIdx.length && !runStopped() && !runAbort.signal.aborted) {
       // Element type carries `| undefined`: the spare list may be
       // shorter than failedIdx (pool short, or a test passing fewer
       // spares), so spareKeys[p] is genuinely nullable and the retry
@@ -2557,7 +2588,7 @@ export async function runParallelCoders(opts: {
       // retry always runs on the cheap CHAT chain, so the first-attempt
       // wave size (Antigravity reserve when the first attempt was
       // Antigravity) is conservative for it.
-      const retryOnePartInner = async (i: number, p: number): Promise<{ text: string; model: string; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_tokens?: number }; keyId?: string; provider?: string; userPrompt: string; startedAt: number; endedAt: number }> => {
+      const retryOnePartInner = async (i: number, p: number): Promise<{ text: string; model: string; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_tokens?: number }; keyId?: string; provider?: string; files?: Array<{ rel: string; content: string }>; userPrompt: string; startedAt: number; endedAt: number }> => {
         const s = Date.now();
         retryStartedAt[p] = s;
         const spare = spareKeys[p];
@@ -2594,11 +2625,11 @@ export async function runParallelCoders(opts: {
         // is one (an Aider SEARCH miss tells the retry exactly which
         // SEARCH text to fix); otherwise the parser diagnosis.
         const hint = retryableErrorByPart[i] ?? (diagnosis ? diagnosis.hint : 'coder call failed');
-        const userPrompt = coderRetryPrompt(opts.task, partArchitectures[i], i, n, retryPart, hint);
+        const userPrompt = coderRetryPrompt(opts.task, partArchitectures[i], i, n, retryPart, hint, await readExistingSeeds(retryFiles));
         // Cheap-chain CHAT retry (retryCoderFn) — never a second
         // Antigravity interaction, even when the first attempt ran on
         // Antigravity.
-        const { text, model, usage, keyId, provider } = await retryCoderFn({
+        const { text, model, usage, keyId, provider, files: retryFilesStructured } = await retryCoderFn({
           system: CODER_SYSTEM,
           user: userPrompt,
           chain: cheapChain(),
@@ -2615,13 +2646,14 @@ export async function runParallelCoders(opts: {
           googleSub: runGoogleSub,
           maxTokens: parallelCoderMaxTokensForPart(retryFiles.length),
           timeoutMs: PARALLEL_CODER_TIMEOUT_MS,
+          assignedFiles: retryFiles,
           signal: runAbort.signal,
         });
         return {
           // M4: coerce malformed retry results like the first pass.
           text: typeof text === 'string' ? text : '',
           model: typeof model === 'string' ? model : 'unknown',
-          usage, keyId, provider, userPrompt, startedAt: s, endedAt: Date.now(),
+          usage, keyId, provider, files: retryFilesStructured, userPrompt, startedAt: s, endedAt: Date.now(),
         };
       };
       // R2-P3-S02-L1: a retry that throws leaves activeCoders at once
@@ -2656,6 +2688,7 @@ export async function runParallelCoders(opts: {
           if (rs.status === 'fulfilled') {
             rs.value.text = '';
             rs.value.userPrompt = '';
+            rs.value.files = undefined;
           }
           retainedByPart[i] = null;
         };
@@ -2685,7 +2718,7 @@ export async function runParallelCoders(opts: {
         // retries instead of writing them (the old code sampled once
         // before the loop). A retry that finished after Stop has its
         // output discarded, never merged.
-        if (opts.isCancelled?.()) {
+        if (runStopped() || runAbort.signal.aborted) {
           // M16: the retrying step above was emitted `running` — close
           // it as cancelled so it never spins forever after Stop.
           // R2-P2-S02-L5: the retry DID run — count its duration and,
@@ -2755,7 +2788,7 @@ export async function runParallelCoders(opts: {
         // part (with its accounting), never the whole run.
         let merged: Awaited<ReturnType<typeof mergePart>>;
         try {
-          merged = await mergePart(i, text, 2, retryDurationMs, retryFilesByPart.get(i), spareGroup);
+          merged = await mergePart(i, text, 2, retryDurationMs, retryFilesByPart.get(i), spareGroup, v.files);
         } catch (err: unknown) {
           const msg = err instanceof Error ? err.message : String(err);
           const wroteSomething = parts[i].files.some((f) => isWritten(f));
@@ -2893,7 +2926,7 @@ export async function runParallelCoders(opts: {
     // when it will actually be re-deployed (no part owned/wrote
     // index.html, so no coder touched it during the run).
     let restoreContent = indexContent;
-    if (restoreContent === undefined && !indexOwned && !opts.isCancelled?.()) {
+    if (restoreContent === undefined && !indexOwned && !runStopped() && !runAbort.signal.aborted) {
       try {
         const prevPath = opts.sessionId
           ? path.join(process.cwd(), 'projects', opts.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_'), 'index.html')
@@ -2901,7 +2934,7 @@ export async function runParallelCoders(opts: {
         restoreContent = await fs.readFile(prevPath, 'utf-8');
       } catch { /* no previous index — nothing to restore */ }
     }
-    if (restoreContent !== undefined && !opts.isCancelled?.()) {
+    if (restoreContent !== undefined && !runStopped() && !runAbort.signal.aborted) {
       try {
         const redeployed = await deployHtmlFile(restoreContent, opts.sessionId);
         if (redeployed.success && redeployed.url) {
@@ -2913,7 +2946,7 @@ export async function runParallelCoders(opts: {
 
       return {
         ran: true,
-        cancelled: false,
+        cancelled: runStopped() || runAbort.signal.aborted,
         parts: partResults,
         writtenFiles,
         failedFiles: [...failedSet.values()],
@@ -3057,6 +3090,8 @@ export async function tryRunParallelBuild(opts: {
   memoryCapFn?: (coderEngine?: CoderEngine) => number;
 }): Promise<ParallelBuildResult | null> {
   if (!opts.planText || hasParallelBuildRun(opts.sessionId) || opts.execCtx.parallelBuildRan) return null;
+  // A18-M6: external FreeLLMAPI ignores pin/lease/owner isolation; stay serial there.
+  if (!opts.coderFn && process.env.FREE_LLM_API_URL && process.env.FREE_LLM_API_KEY) return null;
   // R2-P2-S02-L1: claim the session SYNCHRONOUSLY, before the first
   // await — the old check-then-mark-at-end let two concurrent
   // invocations (or two session-less calls sharing the standalone

@@ -38,8 +38,6 @@ export const POST_BUILD_GATES_DISABLED_REASON =
   'disabled (R2-P3-S12-C1): knip/aislop execute session-authored config code, so post-build gates never spawn them against a session directory';
 
 export const AISLOP_REPAIR_THRESHOLD = 60;
-const GATE_TIMEOUT_MS = 30_000;
-const GATE_MAX_BUFFER_BYTES = 4 * 1024 * 1024;
 
 const MAX_KNIP_SUMMARY_ITEMS = 200;
 const MAX_GATE_STRING_CHARS = 500;

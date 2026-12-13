@@ -56,6 +56,9 @@ export interface DeployJob {
    * restore as retryable `error`) from one whose Render deploy may
    * still be running (restore as `triggered` with a guard hold). */
   renderTriggered?: boolean;
+  /** A09-L5: user cancelled this deploy (checked after slot
+   * acquisition and between stages, before push/trigger). */
+  cancelRequested?: boolean;
   /** Branch this deploy targets (exact case — git branches are
    * case-sensitive, R2-P2-S10-L2). */
   branch?: string;
@@ -1457,23 +1460,57 @@ function deployTargetsSameRepo(job: DeployJob, pairingId: string | null, repo: s
 export const MAX_CONCURRENT_DEPLOYS = 5;
 export const MAX_ACTIVE_DEPLOYS = 60;
 let runningDeploys = 0;
-const deployWaiters: Array<() => void> = [];
-function acquireDeploySlot(): Promise<void> {
+/** A09-L5: queued deploys time out instead of waiting forever. */
+export const DEPLOY_SLOT_QUEUE_TIMEOUT_MS = 10 * 60_000;
+interface DeployWaiter { jobId: string; grant: () => void; fail: (err: Error) => void; timer: ReturnType<typeof setTimeout> }
+const deployWaiters: DeployWaiter[] = [];
+function acquireDeploySlot(jobId: string): Promise<void> {
   if (runningDeploys < MAX_CONCURRENT_DEPLOYS) {
     runningDeploys += 1;
     return Promise.resolve();
   }
-  return new Promise((resolve) => {
-    deployWaiters.push(() => {
-      runningDeploys += 1;
-      resolve();
-    });
+  return new Promise((resolve, reject) => {
+    const waiter: DeployWaiter = {
+      jobId,
+      grant: () => { clearTimeout(waiter.timer); runningDeploys += 1; resolve(); },
+      fail: (err) => { clearTimeout(waiter.timer); reject(err); },
+      timer: setTimeout(() => {
+        const idx = deployWaiters.indexOf(waiter);
+        if (idx !== -1) deployWaiters.splice(idx, 1);
+        reject(new Error('Deploy queue timed out waiting for a free deploy slot — try again.'));
+      }, DEPLOY_SLOT_QUEUE_TIMEOUT_MS),
+    };
+    waiter.timer.unref?.();
+    deployWaiters.push(waiter);
   });
 }
 function releaseDeploySlot(): void {
   runningDeploys = Math.max(0, runningDeploys - 1);
   const next = deployWaiters.shift();
-  if (next) next();
+  if (next) next.grant();
+}
+
+/** A09-L5: cancel a queued/running deploy. Queued: removed from the
+ * slot queue at once and its guard released. Running: the flag is
+ * checked between stages (before push and before Render trigger). */
+export function cancelDeployJob(id: string): boolean {
+  const job = jobs.get(id);
+  if (!job || job.stage === 'live' || job.stage === 'error' || job.stage === 'setup-needed') return false;
+  job.cancelRequested = true;
+  job.updatedAt = new Date().toISOString();
+  const idx = deployWaiters.findIndex((w) => w.jobId === id);
+  if (idx !== -1) {
+    const [waiter] = deployWaiters.splice(idx, 1);
+    job.stage = 'error';
+    job.message = 'Deploy cancelled.';
+    job.error = 'Cancelled by the user.';
+    if (job.guardKey && inFlightDeploys.get(job.guardKey) === job.id) inFlightDeploys.delete(job.guardKey);
+    void persistDeployJob(job);
+    waiter.fail(new Error('Deploy cancelled by the user.'));
+  } else {
+    void persistDeployJob(job);
+  }
+  return true;
 }
 
 /** R2-P3-S10-L7: pure/sync validation of a deploy request — repo
@@ -1642,8 +1679,11 @@ export function startDeploy(opts: {
     if (runningDeploys >= MAX_CONCURRENT_DEPLOYS) {
       update({ message: 'Queued — waiting for a free deploy slot…' });
     }
-    await acquireDeploySlot();
+    let slotAcquired = false;
     try {
+      await acquireDeploySlot(job.id);
+      slotAcquired = true;
+      if (job.cancelRequested) throw new Error('Deploy cancelled by the user.');
       // ---- 1. Build check -------------------------------------------------
       // R2-P3-S10-L7: already validated before queueing (invalid
       // requests never reach here); re-validate after the queue wait
@@ -1662,6 +1702,7 @@ export function startDeploy(opts: {
       }
 
       // ---- 2. Push to GitHub ----------------------------------------------
+      if (job.cancelRequested) throw new Error('Deploy cancelled by the user.');
       update({ stage: 'pushing', message: `Pushing to GitHub (${ownerPart || 'your account'}/${repoName}@${branch})…` });
       const { files, skipped } = await collectProjectDir(projectDir);
       if (!files.length) throw new Error('Project folder is empty — nothing to deploy.');
@@ -1693,6 +1734,7 @@ export function startDeploy(opts: {
       // deploy automatically); later deploys trigger the stored service
       // with the pushed commit SHA, then poll to live.
       // No API key: the legacy hook path below (unchanged behaviour).
+      if (job.cancelRequested) throw new Error('Deploy cancelled by the user.');
       const apiKey = process.env.RENDER_API_KEY || '';
       const repoFull = (push.repoUrl.split('github.com/')[1] || repoName).replace(/\/$/, '');
       if (apiKey) {
@@ -2014,6 +2056,7 @@ export function startDeploy(opts: {
       const serviceId = process.env.RENDER_SERVICE_ID || (hookUrl ? parseServiceIdFromHook(hookUrl) : null);
       const dashboardUrl = serviceId ? renderDashboardUrl(serviceId) : 'https://dashboard.render.com/';
       update({ dashboardUrl });
+      if (job.cancelRequested) throw new Error('Deploy cancelled by the user.');
       update({ stage: 'deploying', renderTriggered: true, message: 'Triggering Render deploy…' });
       await triggerRenderHook(hookUrl);
       // R2-H8 (same rule as the API path): a fetched service URL outranks
@@ -2066,7 +2109,7 @@ export function startDeploy(opts: {
       // expires; releasing it here would let the natural retry start
       // a second deploy while the first is still in flight.
       if (guardKey && job.stage !== 'triggered' && inFlightDeploys.get(guardKey) === job.id) inFlightDeploys.delete(guardKey);
-      releaseDeploySlot();
+      if (slotAcquired) releaseDeploySlot();
     }
   })();
 

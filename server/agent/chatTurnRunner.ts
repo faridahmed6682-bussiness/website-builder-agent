@@ -131,7 +131,7 @@ export async function runChatTurnAsText(
         resolve({
           text: (doneText ?? textPrefix).slice(0, 8000),
           ...(previewUrl ? { previewUrl } : {}),
-          error: `Turn timed out after ${Math.round(timeoutMs / 1000)}s without finishing`,
+          error: `Turn timed out after ${Math.round(timeoutMs / 1000)}s without finishing${lastError ? ` (last error: ${lastError})` : ''}`, // A04-L5
           stillRunning,
         });
       }, timeoutMs);
@@ -211,7 +211,7 @@ export async function runChatTurnAsText(
             textPrefix = event.text.slice(0, TEXT_MAX_CHARS);
           }
           if (event.type === 'done' && typeof event.fullText === 'string' && event.fullText) {
-            doneText = event.fullText;
+            doneText = event.fullText.slice(0, TEXT_MAX_CHARS); // A04-L5: cap at store time
           }
           if (event.type === 'error' && event.error !== undefined) {
             lastError = errText(event.error).slice(0, 500);

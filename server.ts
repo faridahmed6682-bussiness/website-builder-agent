@@ -39,7 +39,7 @@ import { canRestoreServerKeys, isKeyPoolReadFailed, isPoolStoreAvailable, probeK
 import { listCloudSessions, getCloudSession, saveCloudSession, deleteCloudSession } from './server/agent/cloudSessions.ts';
 import { claimSession, projectDirStem, countSessionsForOwner } from './server/agent/sessionOwnership.ts';
 import { decodeStaticPath, isLoopbackAddress, validPort, trustProxyEnabled, isCrossSiteMutation, mintShareToken, verifyShareToken, SlidingWindowBuckets } from './server/agent/auditPass1Guards.ts';
-import { startDeploy, getDeployJob, deployStatus, restoreDeployJobs } from './server/agent/deployService.ts';
+import { startDeploy, getDeployJob, deployStatus, restoreDeployJobs, cancelDeployJob } from './server/agent/deployService.ts';
 import { deployHtmlFile, refreshBlogRssForSessionDir } from './server/agent/websiteDeployer.ts';
 import {
   initModelChain,
@@ -70,7 +70,7 @@ import { readLessons } from './server/agent/lessons.ts';
 import { ensureSessionAccess, ensureSessionOwnersReady, flushSessionOwnersToCloud, ownerKeyForPairing, ownerMatches, getSessionOwner, getSessionOwnerUid, bindSessionUid, canAdoptSessionForUid, adoptSessionForUid, isOwnerKey, newSessionId, filterGitStatusForOwner, filterGitDiffForOwner, pairingFileStem, waitForSessionOwnersHydrated, listSessionOwnerKeys } from './server/agent/sessionOwnership.ts';
 import { isSecretBasename, isArchiveExcludedBasename } from './server/agent/secretDenyList.ts';
 import { canonicalizePath, canonicalInside } from './server/agent/pathSafety.ts';
-import { createJob, listJobs, getJob, cancelJob, cancelJobsForPairing, startJobWorker, JOB_QUEUE_FULL_MESSAGE, JOB_PAIRING_QUOTA_MESSAGE, MAX_JOB_PROMPT_CHARS, JobDeferredError, referencedJobPairingIds, type Job } from './server/agent/jobs.ts';
+import { createJob, listJobs, getJob, cancelJob, cancelJobsForPairing, startJobWorker, stopJobWorker, JOB_QUEUE_FULL_MESSAGE, JOB_PAIRING_QUOTA_MESSAGE, MAX_JOB_PROMPT_CHARS, JobDeferredError, referencedJobPairingIds, type Job } from './server/agent/jobs.ts';
 import { mountRouter, routerStatus, routerUsageSummary } from './server/router/index.ts';
 import { agentUsageSummary, lastTurnUsage, byAgentPromptCompletion, flushPersistedUsage } from './server/agent/usage.ts';
 import { addRouterKey, removeRouterKey, routerKeyStatus, routerKeyCounts, isRouterKeyVisibleTo, hasAnyConfiguredRouterKey, hasAnyRouterKey, type RouterProvider } from './server/router/keys.ts';
@@ -90,6 +90,7 @@ import {
   cancelJobTurn,
   cancelTurnsForOwner,
   resumeInterruptedChatTurns,
+  stopDetachedAdmission,
   getLastTurnFiles,
   loadSecrets, 
   saveSecrets, 
@@ -115,6 +116,7 @@ import {
   listActiveTurnsForOwner,
   listRunningTurnIds,
   forceFinalizeStuckTurn,
+  flushTurnCheckpointCloudWrites,
 } from './server/agent/turnState.ts';
 import { startLiveSession, liveAction, liveInput, closeLiveSession, getLiveFrame, getLiveSnapshot, getLiveHistory, setLiveSessionPaused, isPoolFullError, isLiveTabCapError, isWorkerSessionGoneError, isWorkerPausedError, isDownloadNotFoundError, canAccessLiveSession, canAccessCookieStore, claimCookieStoreOwner, tryClaimCookieStoreOwner, releaseCookieStoreOwner, restoreCookieStoreOwner, sealCookieStoreIfOccupied, getCookieStoreOwner, ensureCookieStoreClaimsReady, flushCookieStoreClaimsToCloud, ensureLiveSessionOwnersReady, readoptLiveSessions, validateLiveSessionCookies, waitForWorkerReady, pingWorker, isWorkerConfigured, getGoogleCookiesStatus, importGoogleCookies, clearGoogleCookies, getSiteCookiesStatus, importSiteCookies, clearSiteCookies, getLiveSessionCookies, setLiveSessionCookies, liveFindText, liveClearFind, livePageText, uploadLiveFile, listLiveDownloads, getLiveDownload, listLivePopups, adoptLiveSession, listLivePermissions, decideLivePermission, liveReaderText, liveSetViewport, livePagePdf, liveSetAdBlock, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, MAX_LIVE_UPLOAD_BYTES, validateLiveAction, validateLiveInput, base64DecodedByteLength, isValidBase64, contentDispositionAttachment, safeDownloadMimeType, clientSafeErrorMessage, isLargeLiveTransferBusyError, listCookieStoreClaimOwners, listLiveSessionOwnerKeys, flushLiveSessionOwnersToCloud } from './server/agent/browserWorker.ts';
 import { initDurableRegistries } from './server/agent/durableRegistries.ts';
@@ -1269,6 +1271,7 @@ export async function startServer() {
   function fileListThrottleCheck(req: Request): { allowed: boolean; retryAfterSeconds: number } {
     return dualThrottleCheck(fileListThrottle, 20, 60_000, req);
   }
+  const cancelThrottle = new Map<string, { windowStart: number; count: number }>();
   app.post('/api/auth/pair', toAsyncHandler(async (req, res) => {
     const pairVerdict = pairAttemptCheck(req);
     if (!pairVerdict.allowed) {
@@ -2528,6 +2531,9 @@ export async function startServer() {
   // tool calls; explicit Stop/cancel is the ONLY way a client ends a turn early
   // (SSE disconnect/page reload never cancels the server turn).
   app.post('/api/gemini/cancel', (req, res) => {
+    // A09-M2: throttle cancel flood (flag eviction / abuse).
+    const ct = dualThrottleCheck(cancelThrottle, 30, 60_000, req);
+    if (!ct.allowed) { res.setHeader('Retry-After', String(ct.retryAfterSeconds)); return res.status(429).json({ success: false, error: 'Too many cancel requests — please wait a minute.' }); }
     const body = bodyRecord(req);
     const sessionId = body.sessionId;
     if (!sessionId || typeof sessionId !== 'string') {
@@ -2579,7 +2585,13 @@ export async function startServer() {
     // alone (e.g. a 'running' record with a live detached job is a
     // live turn; without one it is stale and interrupted above).
     const detachedJob = getDetachedTurnStatusForSession(sessionId);
-    return res.json({ exists: true, ...served, ...(detachedJob ? { detachedJob } : {}) });
+    // A09-M7: project to client-used fields only (no checkpoint/persona/uid).
+    const r = served as unknown as Record<string, unknown>;
+    const projected: Record<string, unknown> = { exists: true };
+    for (const k of ['turnId','sessionId','status','startedAt','updatedAt','finishedAt','prompt','mode','actionSteps','activityLogs','actionLog','modifiedFiles','committedText','latestImageUrl','previewUrl','keyInfo','teamStatuses','pendingQuestion','usage','doneFiles','pendingFiles','failedFiles','finalError','isAuthError','isExhausted','freeTierCode','messageBn']) {
+      if (r[k] !== undefined) projected[k] = r[k];
+    }
+    return res.json({ ...projected, ...(detachedJob ? { detachedJob } : {}) });
   }));
 
   app.get('/api/gemini/turns/:sessionId/stream', toAsyncHandler(async (req, res) => {
@@ -6440,6 +6452,16 @@ service cloud.firestore {
     }
     res.json(job);
   });
+  app.post('/api/deploy/:jobId/cancel', (req, res) => {
+    const job = getDeployJob(req.params.jobId);
+    if (!job) return res.status(404).json({ error: 'Deploy job not found.' });
+    const owner = job.pairingId ?? 'legacy';
+    if (!ownerMatches(owner, ownerKeyForPairing(resolvePairingId(req)))) {
+      return res.status(403).json({ error: 'This deploy job belongs to another browser.' });
+    }
+    const ok = cancelDeployJob(req.params.jobId);
+    res.json({ success: ok, stage: getDeployJob(req.params.jobId)?.stage });
+  });
 
   // ---- Model chain (live discovery + failover state + all free models) ---
   app.get('/api/models/chain', toAsyncHandler(async (req, res) => {
@@ -6981,7 +7003,8 @@ service cloud.firestore {
       // ownerMatches (legacy jobs visible to owners), matching
       // GET /api/jobs/:id and the active-turns list below.
       jobs: await listJobs(pairingId, ownerKey),
-      activeTurns: listActiveTurnsForOwner(ownerKey),
+      // A09-M7: id/session/status only — full records never ride polls.
+      activeTurns: listActiveTurnsForOwner(ownerKey).map((t) => ({ turnId: t.turnId, sessionId: t.sessionId, status: t.status, startedAt: t.startedAt, updatedAt: t.updatedAt })),
     });
   }));
   app.get('/api/jobs/:id', toAsyncHandler(async (req, res) => {
@@ -8326,18 +8349,29 @@ service cloud.firestore {
       // next same-session job failed permanently at createActiveTurn
       // and the session stayed bricked until restart. The pump also
       // re-queues (never fails) a job whose session is still busy.
-      const JOB_TURN_TIMEOUT_MS = 30 * 60 * 1000;
-      const jobTurnTimer = setTimeout(() => {
-        if (finished) return;
-        finished = true;
-        cancelJobTurn(job.id);
-        const timeoutError = `Job turn timed out after ${String(JOB_TURN_TIMEOUT_MS / 1000)}s without finishing`;
-        void forceFinalizeStuckTurn(job.sessionId, job.id, timeoutError).catch(() => {
-          // Best-effort: the pump re-queue still protects the next job.
-        });
-        reject(new Error(timeoutError));
-      }, JOB_TURN_TIMEOUT_MS);
-      jobTurnTimer.unref?.();
+      // A09-M1: inactivity timeout, not wall-clock — progressing work
+      // (any SSE event) resets it; only 30m with NO event force-finalizes.
+      // Pump serialisation: runner does not settle until turn actually
+      // ends or force-finalize + grace, so same-session work cannot overlap.
+      const JOB_TURN_INACTIVITY_MS = 30 * 60 * 1000;
+      let lastJobEventAt = Date.now();
+      let jobTurnTimer: ReturnType<typeof setInterval> | undefined;
+      const armJobWatchdog = (): void => {
+        jobTurnTimer = setInterval(() => {
+          if (finished) return;
+          if (Date.now() - lastJobEventAt < JOB_TURN_INACTIVITY_MS) return;
+          finished = true;
+          if (jobTurnTimer) clearInterval(jobTurnTimer);
+          cancelJobTurn(job.id);
+          const timeoutError = `Job turn timed out after ${String(JOB_TURN_INACTIVITY_MS / 1000)}s without progress`;
+          void forceFinalizeStuckTurn(job.sessionId, job.id, timeoutError).catch(() => undefined)
+            .then(() => new Promise((r) => setTimeout(r, 2000)))
+            .then(() => reject(new Error(timeoutError)));
+        }, 30_000);
+        jobTurnTimer.unref?.();
+      };
+      armJobWatchdog();
+      const noteJobProgress = (): void => { lastJobEventAt = Date.now(); };
       const fakeRes: OrchestratedChatResponse & { _handlers: Record<string, FakeResListener[]> } = {
         setHeader() {},
         // Stop fix (2026-11-29): handleOrchestratedChat registers
@@ -8362,6 +8396,7 @@ service cloud.firestore {
           return this;
         },
         write(chunk: string) {
+          noteJobProgress();
           for (const line of chunk.split('\n')) {
             if (!line.startsWith('data: ')) continue;
             try {
@@ -8382,7 +8417,7 @@ service cloud.firestore {
         end() {
           if (finished) return;
           finished = true;
-          clearTimeout(jobTurnTimer);
+          if (jobTurnTimer) clearInterval(jobTurnTimer);
           const finishHandlers = this._handlers.finish as FakeResListener[] | undefined;
           for (const fn of finishHandlers ?? []) {
             try { fn(); } catch { /* ignore */ }
@@ -8426,7 +8461,7 @@ service cloud.firestore {
       // pairing — there is no live token and no request cookie at run
       // time. Null for jobs queued without a verified token.
       handleOrchestratedChat({ messages: [{ role: 'user', parts: [{ text: job.prompt }] }], sessionId: job.sessionId, pairingId: job.pairingId ?? null, googleSub: job.googleSub ?? null, jobId: job.id }, fakeRes).catch((e: unknown) => {
-        if (!finished) { finished = true; clearTimeout(jobTurnTimer); reject(e instanceof Error ? e : new Error(errMsg(e))); }
+        if (!finished) { finished = true; if (jobTurnTimer) clearInterval(jobTurnTimer); reject(e instanceof Error ? e : new Error(errMsg(e))); }
       });
     });
   }
@@ -8655,6 +8690,9 @@ service cloud.firestore {
   const gracefulShutdown = async (signal: string): Promise<void> => {
     if (shuttingDown) return;
     shuttingDown = true;
+    // A09-M6: stop new background work first, close listener early.
+    try { stopJobWorker(); } catch { /* ignore */ }
+    try { stopDetachedAdmission(); } catch { /* ignore */ }
     // BVF plan §5 step 5: memory snapshot on SIGTERM/SIGINT — Render
     // sends SIGTERM on redeploy/sleep AND on OOM-kill restart, so this
     // line is what distinguishes a clean shutdown from a kill at the
@@ -8705,6 +8743,11 @@ service cloud.firestore {
       await withTimeout(getMcpManager().closeAll(), 'close MCP servers');
     } catch (e) {
       console.error('[shutdown] Failed to close MCP servers:', e);
+    }
+    try {
+      await withTimeout(flushTurnCheckpointCloudWrites(), 'flush turn checkpoint cloud writes');
+    } catch (e) {
+      console.error('[shutdown] Failed to flush turn checkpoints:', e);
     }
     try {
       await withTimeout(flushStoreSave(), 'flush nexus store');

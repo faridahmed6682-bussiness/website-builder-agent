@@ -50,12 +50,43 @@ import {
   setPairingRegistryMirror,
   type PairingRegistrySnapshot,
 } from './pairingRegistry.ts';
+import { hydrateJobsFromCloud, setJobsMirror, type Job } from './jobs.ts';
+import {
+  hydrateBrowseJobsFromCloud,
+  setBrowseJobsMirror,
+  type BrowseJobRecord,
+} from './browseJobRegistry.ts';
 
 export const SERVER_STATE_COLLECTION = 'serverState';
 export const COOKIE_STORE_OWNERS_DOC = 'cookie-store-owners';
 export const SESSION_OWNERS_DOC = 'session-owners';
 export const PAIRING_REGISTRY_DOC = 'pairings';
 export const LIVE_SESSION_OWNERS_DOC = 'live-session-owners';
+export const BACKGROUND_JOBS_DOC = 'background-jobs';
+export const BROWSE_JOBS_DOC = 'browse-jobs';
+
+/** A09-M5: validate a stored background-jobs payload (array of job
+ * rows with the identity fields); per-row repair happens in jobs.ts. */
+export function validateBackgroundJobs(value: unknown): Job[] | null {
+  if (!Array.isArray(value)) return null;
+  const out: Job[] = [];
+  for (const row of value.slice(0, 200)) {
+    if (!isRecord(row) || typeof row.id !== 'string' || typeof row.prompt !== 'string'
+      || typeof row.sessionId !== 'string' || typeof row.status !== 'string') continue;
+    out.push(row as unknown as Job);
+  }
+  return out;
+}
+
+export function validateBrowseJobs(value: unknown): Record<string, BrowseJobRecord> | null {
+  if (!isRecord(value)) return null;
+  const out: Record<string, BrowseJobRecord> = {};
+  for (const [id, rec] of Object.entries(value).slice(0, 200)) {
+    if (!isRecord(rec) || typeof rec.workerUrl !== 'string' || typeof rec.createdAtMs !== 'number') continue;
+    out[id] = rec as unknown as BrowseJobRecord;
+  }
+  return out;
+}
 
 const SCHEMA_VERSION = 1;
 
@@ -282,11 +313,15 @@ export async function initDurableRegistries(): Promise<{ hydratedFromCloud: numb
     sessionOwners: saveGatedMirror(firestoreMirror(SESSION_OWNERS_DOC, validateSessionOwners)),
     pairings: saveGatedMirror(firestoreMirror(PAIRING_REGISTRY_DOC, validatePairingRegistry)),
     liveSessions: saveGatedMirror(firestoreMirror(LIVE_SESSION_OWNERS_DOC, validateLiveSessionOwners)),
+    jobs: saveGatedMirror(firestoreMirror(BACKGROUND_JOBS_DOC, validateBackgroundJobs)),
+    browseJobs: saveGatedMirror(firestoreMirror(BROWSE_JOBS_DOC, validateBrowseJobs)),
   };
   setCookieStoreOwnersMirror(mirrors.cookieClaims);
   setSessionOwnersMirror(mirrors.sessionOwners);
   setPairingRegistryMirror(mirrors.pairings);
   setLiveSessionOwnersMirror(mirrors.liveSessions);
+  setJobsMirror(mirrors.jobs);
+  setBrowseJobsMirror(mirrors.browseJobs);
 
   let hydratedFromCloud = 0;
   const steps: Array<Promise<{ settled: boolean; fromCloud: boolean }>> = [
@@ -294,6 +329,8 @@ export async function initDurableRegistries(): Promise<{ hydratedFromCloud: numb
     hydrateSessionOwnersFromCloud(),
     hydratePairingRegistryFromCloud(),
     hydrateLiveSessionOwnersFromCloud(),
+    hydrateJobsFromCloud(),
+    hydrateBrowseJobsFromCloud(),
   ];
   const results = await Promise.race([
     Promise.allSettled(steps),
@@ -302,8 +339,8 @@ export async function initDurableRegistries(): Promise<{ hydratedFromCloud: numb
   for (const r of results) {
     if (r.status === 'fulfilled' && r.value.fromCloud) hydratedFromCloud++;
   }
-  if (mirrors.cookieClaims || mirrors.sessionOwners || mirrors.pairings || mirrors.liveSessions) {
-    console.log(`[startup] Durable registries: ${String(hydratedFromCloud)}/4 hydrated from Firestore (0 = file-only / no cloud record yet).`);
+  if (mirrors.cookieClaims || mirrors.sessionOwners || mirrors.pairings || mirrors.liveSessions || mirrors.jobs || mirrors.browseJobs) {
+    console.log(`[startup] Durable registries: ${String(hydratedFromCloud)}/6 hydrated from Firestore (0 = file-only / no cloud record yet).`);
   }
   return { hydratedFromCloud };
 }

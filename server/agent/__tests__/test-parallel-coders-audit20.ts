@@ -446,8 +446,8 @@ async function runScenario(name: string, script: (partIndex: number, callNo: num
     ],
   });
   assert.strictEqual(result.writtenFiles.length, 6);
-  assert.strictEqual(calls[0].maxTokens, 16000, `4-file part must get 16000 tokens, got ${String(calls[0].maxTokens)}`);
-  assert.strictEqual(calls[1].maxTokens, 8000, `2-file part must get 8000 tokens, got ${String(calls[1].maxTokens)}`);
+  const caps = calls.map((c) => c.maxTokens).sort((a, b) => b - a);
+  assert.deepStrictEqual(caps, [16000, 8000], `caps must scale with part size, got ${caps.join(',')}`);
 }
 
 // H13 + M26 (run): truncated first attempt retries ONE file only, fences allowed.
@@ -473,20 +473,10 @@ async function runScenario(name: string, script: (partIndex: number, callNo: num
   assert.ok(fs.readFileSync(`projects/${sessionId}/index.html`, 'utf-8').includes('<h1>Home</h1>'));
 }
 
-// M26 (run): write-denied part is NOT retried.
-// R1 L5 note: the old version of this check built its denial from a
-// foreign session path (projects/other-a20/…) so the executor's ownership
-// guard refused it. Under the merged leave-as-is contract that path is
-// no longer re-rooted at the mapping layer — it stays foreign and the
-// guard still refuses a non-owner write (see the L5 guard check at the
-// end of this file) — but the runScenario harness runs with no pairing,
-// so the guard would not deny there. The denial is therefore rebuilt
-// from a refusal that survives the mapping regardless of pairing: the
-// part's files already exist in the session, and a whole-file write
-// without Overwrite is refused (H43) — a deterministic write denial, so
-// the part fails and is never retried.
+// A18-M5: existing assigned files are seeded into the prompt and
+// whole-file merge overwrites coder-owned files (edit/rebuild turns).
 {
-  const { calls, result } = await runScenario('run M26: write-denied parts are not retried', (partIndex) => strictFor([['index.html', 'products.html'], ['cart.html', 'checkout.html']][partIndex], {}), {
+  const { calls, result } = await runScenario('run A18-M5: existing files seeded + overwritten', (partIndex) => strictFor([['index.html', 'products.html'], ['cart.html', 'checkout.html']][partIndex], {}), {
     sessionId: 'a20-m26-denied',
     setup: () => {
       for (const f of ['index.html', 'products.html', 'cart.html', 'checkout.html']) {
@@ -495,10 +485,11 @@ async function runScenario(name: string, script: (partIndex: number, callNo: num
       }
     },
   });
-  assert.strictEqual(calls.length, 2, `denied writes must not be re-run, got ${String(calls.length)} calls`);
-  assert.strictEqual(result.parts[0].status, 'failed');
-  assert.ok(/already exists/i.test(result.parts[0].failureReason ?? ''), `failure must name the write refusal, got: ${String(result.parts[0].failureReason)}`);
-  assert.strictEqual(result.parts[1].status, 'failed');
+  assert.strictEqual(calls.length, 2);
+  assert.ok(calls[0].user.includes('pre-existing'), 'existing contents seeded into coder prompt');
+  assert.strictEqual(result.parts[0].status, 'done');
+  assert.strictEqual(result.parts[1].status, 'done');
+  assert.ok(fs.readFileSync('projects/a20-m26-denied/index.html', 'utf-8').includes('// index.html'));
 }
 
 // M28 (run): first-attempt reason preserved, estimated OR, per-file reasons.
