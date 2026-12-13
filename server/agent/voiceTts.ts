@@ -111,6 +111,11 @@ export interface TtsResult {
   sampleRateHz: number;
   model: string;
   voice: string;
+  /** Pass1 A08-13: true when input exceeded MAX_TTS_CHARS and only
+   * the first chunk was spoken (was silent truncation). */
+  truncated?: boolean;
+  spokenChars?: number;
+  originalChars?: number;
 }
 
 /** Upstream failure carrying the HTTP status so the handler can map it. */
@@ -231,12 +236,14 @@ async function generateTtsAudio(
    * attempt when the overall budget is spent, not just the 60 s cap. */
   deadlineSignal?: AbortSignal,
 ): Promise<TtsResult> {
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  // Pass1 A08-10: key in the x-goog-api-key header, never the URL
+  // query (URLs land in logs/proxies).
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
   let res: Awaited<ReturnType<typeof fetch>>;
   try {
     res = await fetchImpl(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
       body: JSON.stringify({
         contents: [{ parts: [{ text }] }],
         generationConfig: {
@@ -318,6 +325,7 @@ export async function speakText(text: string, opts: SpeakOptions = {}): Promise<
   const voice = (opts.voice || TTS_DEFAULT_VOICE).trim();
   if (!TTS_VOICES.has(voice)) throw new TtsUpstreamError(400, `Unknown voice: ${voice}.`);
   const spoken = clean.slice(0, MAX_TTS_CHARS);
+  const textTruncated = clean.length > MAX_TTS_CHARS;
   const fetchImpl = opts.fetchImpl ?? fetch;
 
   // R2-P2-S18-L2: arm the overall deadline BEFORE listing/scanning
@@ -453,6 +461,9 @@ export async function speakText(text: string, opts: SpeakOptions = {}): Promise<
           break outer;
         }
         const result = await generateTtsAudio(model, key, spoken, voice, fetchImpl, deadlineSignal);
+        result.truncated = textTruncated;
+        result.spokenChars = spoken.length;
+        result.originalChars = clean.length;
         await recordKeySuccess('gemini', key, { alreadyReserved: true }, keyOwner).catch(() => undefined);
         return result;
       } catch (err: unknown) {
@@ -599,6 +610,12 @@ export async function handleVoiceSpeak(
     // record stays one entry with the whole reply, never one per chunk
     // and never just the first chunk.
     const recordText = asOptionalString(body, 'recordText');
+    // Pass1 A08-13: memory-record fields are bounded (generous caps —
+    // a chunked client sends the full reply as recordText).
+    if ((userText && userText.length > 20_000) || (recordText && recordText.length > 50_000)) {
+      res.status(400).json({ error: 'Voice turn text is too long to record.' });
+      return;
+    }
 
     // R1 M2: the voice turn runs on the caller's own Gemini keys (+
     // shared env keys) — the same owner key is reused below for the
@@ -647,6 +664,9 @@ export async function handleVoiceSpeak(
       model: result.model,
       voice: result.voice,
       format: 'pcm16',
+      truncated: result.truncated === true,
+      spokenChars: result.spokenChars ?? text.length,
+      originalChars: result.originalChars ?? text.length,
     });
   } catch (err: unknown) {
     if (err instanceof TtsUpstreamError) {

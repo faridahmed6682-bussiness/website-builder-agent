@@ -22,7 +22,7 @@ import http from 'node:http';
 import type { Duplex } from 'node:stream';
 import { WebSocket, WebSocketServer } from 'ws';
 import { resolvePairingId } from '../auth.ts';
-import { ensurePairingRegistryReady, isPairingRevoked } from './pairingRegistry.ts';
+import { ensurePairingRegistryReady, isPairingRevoked, listPairings } from './pairingRegistry.ts';
 import { canAccessLiveSession, ensureLiveSessionOwnersReady, getWorkerConfig, startLiveKeepAlive, workerBaseForLiveSession } from './browserWorker.ts';
 import { ownerKeyForPairing } from './sessionOwnership.ts';
 
@@ -311,6 +311,17 @@ export function attachLiveScreencast(
       return;
     }
     if (pathname !== LIVE_SCREENCAST_WS_PATH) return; // not ours — voice live / Vite HMR etc.
+    // Pass1 A07-L9: explicit Origin check (defence in depth beyond
+    // SameSite=Lax) — a present Origin must be same-host.
+    const origin = req.headers.origin;
+    if (typeof origin === 'string' && origin) {
+      let originHost = '';
+      try { originHost = new URL(origin).host.toLowerCase(); } catch { originHost = ''; }
+      if (!originHost || originHost !== String(req.headers.host || '').toLowerCase()) {
+        rejectUpgrade(socket, 403, 'Forbidden', 'Cross-origin live stream refused.');
+        return;
+      }
+    }
     if (!sessionId) {
       rejectUpgrade(socket, 400, 'Bad Request', 'sessionId is required');
       return;
@@ -335,6 +346,13 @@ export function attachLiveScreencast(
     // its cookie on a same-origin WS upgrade; anything else must pair
     // first (POST /api/auth/pair).
     if (resolvePairingId(req) === null) {
+      rejectUpgrade(socket, 403, 'Forbidden', 'This browser is not paired with the server. Pair again to continue.');
+      return;
+    }
+    // Pass1 A07-C1: an invented 32-hex id is not an identity — the
+    // pairing must be registered server-side.
+    const presentedPairing = resolvePairingId(req) as string;
+    if (!listPairings().some((entry) => entry.id === presentedPairing)) {
       rejectUpgrade(socket, 403, 'Forbidden', 'This browser is not paired with the server. Pair again to continue.');
       return;
     }

@@ -285,7 +285,7 @@ await check('L-2: a failover session flushes the pending mirror BEFORE the secon
   }
   assert.deepStrictEqual(getPendingCookieStoreMirrorsForTests(), [], 'the failover must flush the pending mirror');
   const deleteAt = calls.findIndex((c) => c === `DELETE ${SECONDARY}/api/live/site-cookies`);
-  const startAt = calls.findIndex((c) => c === `POST ${SECONDARY}/api/live/start {"url":"https://example.com"}`);
+  const startAt = calls.findIndex((c) => c.startsWith(`POST ${SECONDARY}/api/live/start {`)); // payload carries idempotencyKey (pass1 A07-M5)
   assert.ok(deleteAt >= 0, `the flush must DELETE the secondary site store, got: ${JSON.stringify(calls)}`);
   assert.ok(startAt >= 0, `the session must be created on the secondary, got: ${JSON.stringify(calls)}`);
   assert.ok(deleteAt < startAt, `the mirror flush (call ${String(deleteAt)}) must land BEFORE the secondary session create (call ${String(startAt)}), got: ${JSON.stringify(calls)}`);

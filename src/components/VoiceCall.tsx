@@ -89,9 +89,18 @@ async function ensureBrowserCallSession(): Promise<{ ok: true } | { ok: false; m
     if (meRes.ok) {
       const me = (await meRes.json()) as {
         pairingId?: string | null;
-        googleUser?: unknown;
+        registered?: boolean;
+        revoked?: boolean;
       };
-      if (me?.pairingId || me?.googleUser) {
+      // Pass1 A08-14: /api/auth/me never returned googleUser (dead
+      // branch), and a revoked/unregistered pairing must not read ok.
+      if (me?.revoked) {
+        return {
+          ok: false,
+          message: 'This browser pairing was revoked — pair again to start a live call.',
+        };
+      }
+      if (me?.pairingId && me?.registered) {
         return { ok: true };
       }
     }
@@ -134,7 +143,7 @@ async function ensureBrowserCallSession(): Promise<{ ok: true } | { ok: false; m
       credentials: 'include',
       signal: AbortSignal.timeout(PREPARE_FETCH_TIMEOUT_MS),
     });
-    if (localRes.status === 403) {
+    if (!localRes.ok) {
       return {
         ok: false,
         message: 'Live voice needs pairing — pair this browser first, then try the call again.',
@@ -142,6 +151,8 @@ async function ensureBrowserCallSession(): Promise<{ ok: true } | { ok: false; m
     }
     return { ok: true };
   } catch {
+    // Transient network failure (server asleep): let the wake-retry
+    // path decide — an HTTP refusal above already failed honestly.
     return { ok: true };
   }
 }

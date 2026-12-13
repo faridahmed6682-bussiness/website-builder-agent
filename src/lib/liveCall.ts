@@ -173,6 +173,7 @@ export interface LiveCallOptions {
  * WebSocket. */
 export interface LiveSocket {
   readonly readyState: number;
+  readonly bufferedAmount?: number;
   send(data: string): void;
   close(code?: number, reason?: string): void;
   onopen: ((ev: Event) => void) | null;
@@ -719,7 +720,15 @@ export class LiveCallClient {
               msg.code === 'auth-required' ||
               msg.code === 'identity-read-failed' ||
               msg.code === 'pool-read-failed' ||
-              msg.code === 'model-unavailable'
+              msg.code === 'model-unavailable' ||
+              // Pass1 A08-05: coded non-retryable rejections fail fast
+              // with the server's reason, no wake-retry burn.
+              msg.code === 'free-tier-voice' ||
+              msg.code === 'pairing-required' ||
+              msg.code === 'pairing-revoked' ||
+              msg.code === 'origin-forbidden' ||
+              msg.code === 'upgrade-throttled' ||
+              msg.code === 'voice-gate-unavailable'
             ) {
               this.authFailedMessage = msg.message || LIVE_CONNECT_FAILED_MESSAGE;
             } else if (msg.message) {
@@ -910,6 +919,9 @@ export class LiveCallClient {
   private sendMessage(msg: LiveClientMessage): void {
     const socket = this.socket;
     if (!socket || socket.readyState !== WebSocket.OPEN) return;
+    // Pass1 A08-11: drop mic frames behind a stalled socket instead
+    // of queueing them unboundedly; control messages always go.
+    if (msg.type === 'audio' && (socket.bufferedAmount ?? 0) > 256 * 1024) return;
     try {
       socket.send(JSON.stringify(msg));
     } catch { /* socket closing — the close path handles it */ }

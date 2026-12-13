@@ -363,6 +363,58 @@ export async function hasAnyRouterKey(leaseHolder?: string, ownerKey?: string, g
   return false;
 }
 
+/** Pass1 A08-01: is this key the caller's OWN key? Env keys are
+ * server-wide/shared and legacy/unstamped keys belong to the owner
+ * pool — neither makes a keyless visitor an own-key holder, however
+ * visible they are to listRouterKeys. Own means: stamped with the
+ * caller's pairing, stamped with the caller's verified uid, in the
+ * caller's uid pool, or (owner pairing only) an unstamped legacy key. */
+export function isOwnRouterKey(
+  entry: { id: string; source: 'env' | 'dashboard' | 'secrets' | 'pool'; addedBy?: string | null; googleSub?: string | null },
+  ownerKey: string,
+  googleSub?: string | null,
+): boolean {
+  if (entry.source === 'env' || entry.id === 'env-freellmapi' || entry.id.startsWith('env-')) return false;
+  if (entry.googleSub) return googleSub != null && entry.googleSub === googleSub;
+  if (entry.source === 'pool') return googleSub != null;
+  const addedBy = entry.addedBy ?? null;
+  if (addedBy === null || addedBy === 'legacy') return isOwnerPairing(ownerKey);
+  return ownerKey !== 'legacy' && addedBy === ownerKey;
+}
+
+/** Pass1 A08-01: does the caller hold any OWN key (see
+ * isOwnRouterKey)? Configured, not selectable — a cooling-down own
+ * key still makes its holder an own-key caller (the voice/live path
+ * then fails honestly as keys-unavailable, not as free-tier). A
+ * pool-read failure throws KEY_POOL_READ_FAILED, like hasAnyRouterKey,
+ * never a false "keyless". */
+export async function hasOwnRouterKey(ownerKey: string, googleSub?: string | null): Promise<boolean> {
+  await loadKeys();
+  if (keys.some((k) => isOwnRouterKey(k, ownerKey, googleSub))) return true;
+  const secrets = await readSecretsPool();
+  if (secrets.some((s) => isOwnRouterKey(
+    { id: s.id, source: 'secrets', addedBy: s.addedBy ?? null, googleSub: s.googleSub ?? null },
+    ownerKey,
+    googleSub,
+  ))) return true;
+  if (googleSub) {
+    let poolReadFailed: unknown = null;
+    for (const provider of USER_KEY_PROVIDERS) {
+      try {
+        if ((await readPoolKeysForCall(googleSub, provider)).length > 0) return true;
+      } catch (err) {
+        if (isKeyPoolReadFailed(err)) {
+          if (!poolReadFailed) poolReadFailed = err;
+          continue;
+        }
+        throw err;
+      }
+    }
+    if (poolReadFailed) throw poolReadFailed;
+  }
+  return false;
+}
+
 /** R2-P2-S23-L2: is any key CONFIGURED for this caller, selectable or
  * not? hasAnyRouterKey/listRouterKeys drop over-budget, disabled and
  * leased keys, so a pool that is already exhausted at turn start used

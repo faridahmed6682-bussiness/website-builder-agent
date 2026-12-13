@@ -35,6 +35,7 @@ import { recordBrowseJob, getBrowseJob } from './browseJobRegistry.ts';
 import { parseBoltActions, BoltActionRunner, normalizeBoltAction } from './boltActions.ts';
 import { importedRepoIdsInUse } from './importUseRegistry.ts';
 import { isValidGitBranchName } from './repoWork.ts';
+import { scrubKeyMaterial } from './keyScrub.ts';
 
 // ---------------------------------------------------------------------------
 // Types for tool arguments/results + small narrowing helpers.
@@ -76,8 +77,10 @@ function scrubSecret(text: string, secret: string): string {
 
 /** Error message for a caught value (Octokit errors also carry .status). */
 function errMsg(err: unknown): string {
-  if (err instanceof Error) return err.message;
-  if (typeof err === 'string') return err;
+  // Pass1 A07-M12: tool errors reach the model — scrub key material
+  // (worker bodies no longer ride in messages, see browserWorker).
+  if (err instanceof Error) return scrubKeyMaterial(err.message);
+  if (typeof err === 'string') return scrubKeyMaterial(err);
   if (typeof err === 'number' || typeof err === 'boolean' || typeof err === 'bigint') return String(err);
   return 'Unknown error';
 }

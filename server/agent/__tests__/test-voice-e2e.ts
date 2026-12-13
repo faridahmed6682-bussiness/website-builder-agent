@@ -30,6 +30,8 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import WebSocket from 'ws';
 import { initServerAuth } from '../../auth.ts';
+import { registerPairing } from '../pairingRegistry.ts';
+import { ensureSessionAccess } from '../sessionOwnership.ts';
 import {
   attachVoiceLive,
   activeVoiceLiveCount,
@@ -265,6 +267,8 @@ const TEST_TOKEN = 'test-server-token-0123456789abcdef0123456789';
 async function main(): Promise<void> {
   process.env.SERVER_AUTH_TOKEN = TEST_TOKEN;
   await initServerAuth();
+  registerPairing('eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', { claimOwnerIfNone: false }); // pass1 A08-03 registered pairing
+  ensureSessionAccess('chat-e2e', 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'); // pass1 A08-08 pre-owned chat
   // SERVER LOCK REMOVED (2026-12-05): no localStorage token stub — the
   // client never reads a server token anymore.
 

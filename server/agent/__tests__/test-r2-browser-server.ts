@@ -120,6 +120,7 @@ const {
   importSiteCookies,
   clearGoogleCookies,
   clearSiteCookies,
+  resetWorkerWakeCacheForTests,
 } = await import('../browserWorker.ts');
 const { translateText } = await import('../liveTranslate.ts');
 const {
@@ -239,6 +240,7 @@ globalThis.fetch = (input: unknown, init?: { body?: unknown; method?: string }):
 };
 
 function resetStub(): void {
+  resetWorkerWakeCacheForTests();
   healthSucceedAfter = 1;
   healthCalls = 0;
   workerAsleep = false;
@@ -927,7 +929,7 @@ await check('M-1: the screencast proxy dials the secondary for a secondary-creat
   const savedUrl = process.env.BROWSER_WORKER_URL || '';
   const savedUrl2 = process.env.BROWSER_WORKER_URL2 || '';
   process.env.BROWSER_WORKER_URL = 'http://127.0.0.1:1'; // dead primary
-  delete process.env.BROWSER_WORKER_URL2;
+  process.env.BROWSER_WORKER_URL2 = secondaryUrl; // configured secondary (pass1 A07-M7 pinning)
   setLiveSessionOwnerForTests(TEST_SESSION_ID, 'legacy', undefined, secondaryUrl);
   assert.strictEqual(getLiveSessionWorkerUrl(TEST_SESSION_ID), secondaryUrl, 'the session must be recorded on the secondary');
 

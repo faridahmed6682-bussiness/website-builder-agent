@@ -68,6 +68,8 @@ const bw = await import('../browserWorker.ts');
 const { runBrowseTask, validateLiveAction, normalizeBrowserUrl, setLiveSessionOwnersFileForTests, setLiveSessionOwnerForTests, resetLiveSessionOwnersForTests } = bw;
 const { normalizeBrowserUrlInput } = await import('../../../src/lib/browserHistory.ts');
 const screencast = await import('../liveScreencastProxy.ts');
+const { registerPairing } = await import('../pairingRegistry.ts');
+registerPairing('e'.repeat(32), { claimOwnerIfNone: false }); // pass1 A07-C1 registered pairing
 
 setLiveSessionOwnersFileForTests(path.join(tmpdir(), `r2p3-s08-owners-${String(process.pid)}.json`));
 

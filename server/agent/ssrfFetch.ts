@@ -119,6 +119,23 @@ export function isPrivateOrReservedIp(ip: string): boolean {
     if (g0 === 0x0064 && vals[1] === 0xff9b && vals.slice(2, 6).every((v) => v === 0)) {
       return isPrivateOrReservedIp(ipv4FromGroups(vals[6] as number, vals[7] as number));
     }
+    // Pass1 A07-M2: local-use NAT64 (64:ff9b:1::/48, RFC 8215) embeds
+    // the IPv4 in bits 48-80; judge it like the well-known prefix.
+    if (g0 === 0x0064 && vals[1] === 0xff9b && vals[2] === 0x0001) {
+      return isPrivateOrReservedIp(ipv4FromGroups(vals[3] as number, vals[4] as number));
+    }
+    // IPv4-translated SIIT (::ffff:0:0:0/96) and deprecated
+    // IPv4-compatible (::a.b.c.d) — judge the embedded IPv4.
+    if (vals.slice(0, 4).every((v) => v === 0) && vals[4] === 0xffff && vals[5] === 0) {
+      return isPrivateOrReservedIp(ipv4FromGroups(vals[6] as number, vals[7] as number));
+    }
+    if (vals.slice(0, 6).every((v) => v === 0)) {
+      return isPrivateOrReservedIp(ipv4FromGroups(vals[6] as number, vals[7] as number));
+    }
+    // 6to4 (2002::/16) and Teredo (2001::/32) embed/tunnel an IPv4 and
+    // are never legitimate fetch targets here — refuse outright.
+    if (g0 === 0x2002) return true;
+    if (g0 === 0x2001 && vals[1] === 0x0000) return true;
     if (g0 >= 0xfe80 && g0 <= 0xfebf) return true; // fe80::/10 link-local
     if (g0 >= 0xfc00 && g0 <= 0xfdff) return true; // fc00::/7 unique-local
     if (g0 >= 0xff00) return true; // ff00::/8 multicast
@@ -136,6 +153,9 @@ export async function fetchUrlRefusal(rawUrl: string): Promise<string | null> {
     return 'url must be a valid absolute URL';
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return 'only http(s) URLs may be fetched';
+  // Pass1 A07-M1: embedded credentials (http://user:pass@host/) are
+  // sent by fetch and leak through redirects/logs — refuse outright.
+  if (parsed.username || parsed.password) return 'URLs with embedded credentials may not be fetched';
   const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
   if (!host) return 'url must have a host';
   // R2-P2-S08-M1: localhost names are loopback by definition — refuse
@@ -143,7 +163,11 @@ export async function fetchUrlRefusal(rawUrl: string): Promise<string | null> {
   if (host === 'localhost' || host.endsWith('.localhost')) {
     return `refusing to fetch ${host}: private/loopback/link-local addresses may not be fetched`;
   }
-  if (process.env.NODE_ENV === 'test' && (host.endsWith('.test') || host.endsWith('.example'))) {
+  // Pass1 A07-L4: the test-suffix allowance must never reopen SSRF on
+  // a deployed host through an env typo — a Render deployment marker
+  // disables it even when NODE_ENV says test.
+  const deployed = process.env.RENDER === 'true' || Boolean(process.env.RENDER_EXTERNAL_URL);
+  if (!deployed && process.env.NODE_ENV === 'test' && (host.endsWith('.test') || host.endsWith('.example'))) {
     return null;
   }
   if (net.isIP(host)) {
@@ -156,18 +180,26 @@ export async function fetchUrlRefusal(rawUrl: string): Promise<string | null> {
     // ERR-L3: race the DNS lookup against a short timeout — a hung
     // resolver used to stall the fetch (and the turn) indefinitely.
     // A timeout lands in the same 'could not resolve' refusal below.
-    addrs = (await Promise.race([
-      dns.promises.lookup(host, { all: true }),
-      new Promise<never>((_resolve, reject) =>
-        setTimeout(() => reject(new Error(`DNS lookup timed out for ${host}`)), 5000)),
-    ])).map((a) => a.address);
+    let dnsTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      addrs = (await Promise.race([
+        dns.promises.lookup(host, { all: true }),
+        new Promise<never>((_resolve, reject) => {
+          dnsTimer = setTimeout(() => reject(new Error(`DNS lookup timed out for ${host}`)), 5000);
+          dnsTimer.unref?.();
+        }),
+      ])).map((a) => a.address);
+    } finally {
+      if (dnsTimer !== undefined) clearTimeout(dnsTimer);
+    }
   } catch {
     return `could not resolve ${host}`;
   }
   if (addrs.length === 0) return `could not resolve ${host}`;
   for (const a of addrs) {
     if (isPrivateOrReservedIp(a)) {
-      return `refusing to fetch ${host}: it resolves to a private/loopback address (${a})`;
+      // Pass1 A07-L4: do not disclose the resolved private IP.
+      return `refusing to fetch ${host}: it resolves to a private/loopback address`;
     }
   }
   return null;
@@ -240,17 +272,37 @@ export async function fetchAllowlisted(
     } catch {
       throw new SsrfRefusalError(`refusing to follow redirect to invalid URL ${location}`);
     }
+    // Pass1 A07-L5: a 307/308 keeps the body, but a stream/FormData
+    // body cannot be replayed — following would throw or send an
+    // empty body. Return the redirect response unfollowed instead.
+    if ((status === 307 || status === 308) && body !== undefined && body !== null
+      && typeof body !== 'string'
+      && !(body instanceof URLSearchParams)
+      && !(body instanceof ArrayBuffer)
+      && !ArrayBuffer.isView(body as ArrayBufferView)
+      && !(typeof Blob !== 'undefined' && body instanceof Blob)) {
+      return res;
+    }
     // 301/302/303 downgrade to GET with no body; 307/308 keep both.
     if (status === 301 || status === 302 || status === 303) {
       method = 'GET';
       body = undefined;
+      // Pass1 A07-L5: the dropped body's headers must not ride along.
+      headers.delete('content-length');
+      headers.delete('content-type');
     }
     // A credentialed self-fetch must never leak its token to another
     // origin through a redirect (undici strips Authorization on
     // cross-origin followed redirects; manual following must too).
+    // Pass1 A07-M1: strip every credential-shaped header, not just
+    // Authorization/Cookie — x-nexus-pairing / x-api-key / *token* /
+    // *auth* / *secret* / *key* all count.
     if (next.origin !== new URL(current).origin) {
-      headers.delete('authorization');
-      headers.delete('cookie');
+      for (const name of [...headers.keys()]) {
+        if (/authorization|cookie|pairing|api[-_]?key|token|auth|secret|credential/i.test(name)) {
+          headers.delete(name);
+        }
+      }
     }
     current = next.toString();
   }

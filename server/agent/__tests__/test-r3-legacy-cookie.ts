@@ -420,6 +420,30 @@ function connectWs(url: string, headers: Record<string, string>): Promise<WebSoc
   });
 }
 
+
+// Pass1 A08-05: non-retryable voice refusals accept the upgrade, send
+// a coded error frame, then close 1008 (client stops wake-retrying).
+async function expectVoiceCodedRefusal(url: string, headers: Record<string, string>, code: string): Promise<void> {
+  const seen = await new Promise<{ codes: string[]; closeCode: number }>((resolve, reject) => {
+    const codes: string[] = [];
+    const ws = new WebSocket(url, { headers });
+    const timer = setTimeout(() => reject(new Error(`no coded refusal within 5s (codes: ${codes.join(',')})`)), 5000);
+    ws.on('message', (data: unknown) => {
+      try {
+        const parsed = JSON.parse(String(data)) as { code?: unknown };
+        if (typeof parsed.code === 'string') codes.push(parsed.code);
+      } catch { /* ignore */ }
+    });
+    ws.once('close', (closeCode: number) => {
+      clearTimeout(timer);
+      resolve({ codes, closeCode });
+    });
+    ws.once('error', () => { /* close follows */ });
+  });
+  assert.ok(seen.codes.includes(code), `expected coded refusal ${code}, got ${seen.codes.join(',') || '(none)'}`);
+  assert.strictEqual(seen.closeCode, 1008);
+}
+
 const cookieFor = (pairingId: string | null): string => {
   const parts = [`nexus_auth=${TOKEN}`];
   if (pairingId) parts.push(`nexus_pair_id=${pairingId}`);
@@ -446,16 +470,9 @@ await check('D screencast: the owner passes the checks (503 = no worker, not a 4
   }
   assert.ok(err instanceof Error && err.message.includes('503'), `expected HTTP 503 (past the checks), got ${String(err)}`);
 });
-await check('D voice: a revoked pairing is refused at upgrade (403)', async () => {
+await check('D voice: a revoked pairing is refused with coded pairing-revoked (pass1 A08-05)', async () => {
   assert.strictEqual(revokePairing(PAIRING_B), true);
-  let err: unknown = null;
-  try {
-    const ws = await connectWs(`${base}/api/voice/live?token=${TOKEN}`, { Cookie: cookieFor(PAIRING_B) });
-    ws.close();
-  } catch (e: unknown) {
-    err = e;
-  }
-  assert.ok(err instanceof Error && err.message.includes('403'), `expected HTTP 403, got ${String(err)}`);
+  await expectVoiceCodedRefusal(`${base}/api/voice/live`, { Cookie: cookieFor(PAIRING_B) }, 'pairing-revoked');
 });
 await check('D screencast: a revoked pairing is refused at upgrade (403)', async () => {
   let err: unknown = null;
@@ -481,14 +498,7 @@ await check('D voice: a cookie-less caller is refused (SEC-H1 close)', async () 
   // knows the server token (it was given it at pair time), so the
   // token alone cannot stand in for a pairing any more. Pair first
   // (the lock screen is the recovery path, as for /api).
-  let err: unknown = null;
-  try {
-    const ws = await connectWs(`${base}/api/voice/live?token=${TOKEN}`, { Cookie: cookieFor(null) });
-    ws.close();
-  } catch (e: unknown) {
-    err = e;
-  }
-  assert.ok(err instanceof Error && err.message.includes('403'), `expected HTTP 403, got ${String(err)}`);
+  await expectVoiceCodedRefusal(`${base}/api/voice/live`, { Cookie: cookieFor(null) }, 'pairing-required');
 });
 
 await closeAllVoiceLiveSessions();

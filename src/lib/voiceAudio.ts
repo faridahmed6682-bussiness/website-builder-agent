@@ -166,6 +166,9 @@ export class PcmPlayer {
 
   play(pcm: Int16Array, sampleRate: number): void {
     if (pcm.length === 0) return;
+    // Pass1 A08-11: cap queued playback (~15 s) — a fast/flooding
+    // server must not schedule unbounded stale audio.
+    if (this.nextStartTime - this.ctx.currentTime > 15) return;
     if (this.ctx.state === 'suspended') {
       void this.ctx.resume().catch(() => {});
     }

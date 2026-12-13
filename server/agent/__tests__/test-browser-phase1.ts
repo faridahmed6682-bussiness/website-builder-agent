@@ -81,7 +81,10 @@ const {
   startLiveSession,
   getLiveSessionStatus,
   pingWorker,
+  resetWorkerWakeCacheForTests,
 } = await import('../browserWorker.ts');
+const { registerPairing } = await import('../pairingRegistry.ts');
+registerPairing('c'.repeat(32), { claimOwnerIfNone: false }); // pass1 A07-C1
 const {
   attachLiveScreencast,
   closeAllLiveScreencasts,
@@ -122,6 +125,7 @@ globalThis.fetch = (input: unknown): Promise<Response> => {
 // waitForWorkerReady
 // ---------------------------------------------------------------------------
 await check('waitForWorkerReady: worker answers on 3rd ping -> true', async () => {
+  resetWorkerWakeCacheForTests();
   healthCalls = 0;
   healthSucceedAfter = 3;
   assert.strictEqual(await waitForWorkerReady(5000, 10), true);
@@ -129,6 +133,7 @@ await check('waitForWorkerReady: worker answers on 3rd ping -> true', async () =
 });
 
 await check('waitForWorkerReady: worker never answers -> false within timeout', async () => {
+  resetWorkerWakeCacheForTests();
   healthCalls = 0;
   healthSucceedAfter = 0;
   const started = Date.now();
@@ -383,12 +388,15 @@ await check('proxy: worker WS down -> browser socket closes (SSE fallback signal
 // with 1011 so the panel falls back to SSE polling, release the
 // stream slot, and leave the server process alive (this test file
 // still running is the proof of that last part).
-await check('proxy: malformed worker URL -> browser socket closes 1011, slot released, server alive (S18 H1)', async () => {
+await check('proxy: malformed worker URL -> upgrade refused 503, slot released, server alive (S18 H1, pass1 A07-M7)', async () => {
   process.env.BROWSER_WORKER_URL = 'localhost:8080';
   const slotsBefore = activeLiveStreamSlotCount();
-  const client = await connectClient(testServer.url, `?sessionId=${TEST_SESSION_ID}&token=${TEST_SERVER_TOKEN}`);
-  await waitFor(() => client.closeCode !== null, 5000, 'browser socket close');
-  assert.strictEqual(client.closeCode, 1011);
+  // Pass1 A07-M7: malformed URL rejected at config read — upgrade
+  // refused (503) instead of dialling and closing 1011.
+  await assert.rejects(
+    connectClient(testServer.url, `?sessionId=${TEST_SESSION_ID}`),
+    /HTTP 503/,
+  );
   assert.strictEqual(activeLiveStreamSlotCount(), slotsBefore, 'the stream slot must be released on worker-URL failure');
   process.env.BROWSER_WORKER_URL = fakeWorker.url;
 });
