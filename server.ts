@@ -33,7 +33,7 @@ import {
 import { CODING_SKILLS_REGISTRY, getSkillByName } from './server/agent/skillsRegistry.ts';
 import { getFirebaseStatus, storeFirebaseConfig, deleteFirebaseConfig, parseFirebaseWebConfig, parseGoogleServicesJson, addFirebaseToProject, deployFirebaseHosting } from './server/agent/firebaseConnect.ts';
 import { getGitHubConnection, getGitHubToken, getGitHubTokenWithError, isOAuthConfigured, getOAuthCallbackUrl, newOAuthState, consumeOAuthStateOwner, buildAuthorizeUrl, exchangeCodeForToken, storeGitHubToken, deleteStoredGitHubToken, disconnectGitHubToken, tokenRepoScope } from './server/agent/githubAuth.ts';
-import { isGoogleSignInConfigured, verifyFirebaseIdToken, storeFirebaseIdentity, getGoogleConnection, disconnectFirebaseIdentity, getGoogleIdentity, isGoogleIdentityReadError, GOOGLE_IDENTITY_READ_FAILED, adoptLegacyIdentityForPairing, isDeployedEnvironment, roleForEmail } from './server/agent/googleSignIn.ts';
+import { isGoogleSignInConfigured, verifyFirebaseIdToken, storeFirebaseIdentity, getGoogleConnection, disconnectFirebaseIdentity, getGoogleIdentity, isGoogleIdentityReadError, GOOGLE_IDENTITY_READ_FAILED, adoptLegacyIdentityForPairing, isDeployedEnvironment, roleForEmail, readLegacyIdentity } from './server/agent/googleSignIn.ts';
 import { canRestoreServerKeys, isKeyPoolReadFailed, isPoolStoreAvailable, probeKeyPoolStore } from './server/agent/userKeyPools.ts';
 import { listCloudSessions, getCloudSession, saveCloudSession, deleteCloudSession } from './server/agent/cloudSessions.ts';
 import { claimSession } from './server/agent/sessionOwnership.ts';
@@ -65,7 +65,7 @@ import { registerMcpConfigRoutes } from './server/mcp/configRoutes.ts';
 import { getMcpManager, getMcpStatusSnapshot } from './server/mcp/index.ts';
 import { createVersion, listVersions, restoreVersion } from './server/agent/versions.ts';
 import { readLessons } from './server/agent/lessons.ts';
-import { ensureSessionAccess, ensureSessionOwnersReady, flushSessionOwnersToCloud, ownerKeyForPairing, ownerMatches, getSessionOwner, isOwnerKey, newSessionId, filterGitStatusForOwner, filterGitDiffForOwner, pairingFileStem, waitForSessionOwnersHydrated, listSessionOwnerKeys } from './server/agent/sessionOwnership.ts';
+import { ensureSessionAccess, ensureSessionOwnersReady, flushSessionOwnersToCloud, ownerKeyForPairing, ownerMatches, getSessionOwner, getSessionOwnerUid, bindSessionUid, canAdoptSessionForUid, adoptSessionForUid, isOwnerKey, newSessionId, filterGitStatusForOwner, filterGitDiffForOwner, pairingFileStem, waitForSessionOwnersHydrated, listSessionOwnerKeys } from './server/agent/sessionOwnership.ts';
 import { isSecretBasename, isArchiveExcludedBasename } from './server/agent/secretDenyList.ts';
 import { canonicalizePath, canonicalInside } from './server/agent/pathSafety.ts';
 import { createJob, listJobs, getJob, cancelJob, cancelJobsForPairing, startJobWorker, JOB_QUEUE_FULL_MESSAGE, JOB_PAIRING_QUOTA_MESSAGE, MAX_JOB_PROMPT_CHARS, JobDeferredError, referencedJobPairingIds, type Job } from './server/agent/jobs.ts';
@@ -1309,6 +1309,25 @@ export async function startServer() {
       && listPairings().some((entry) => entry.id === presentedId)) {
       return { pairingId: presentedId };
     }
+    // Chat-ownership live bug (2026-12-14): a presented pairing whose
+    // registry record was lost (hydrate gap, pruned record) is still
+    // a REAL pairing when it owns sessions or holds a stored Google
+    // identity — rotating it here (forceNew below) orphaned every
+    // chat that pairing owned. Keep + re-register it instead; only a
+    // presented id with no trace anywhere is treated as invented.
+    if (presentedId && !isPairingRevoked(presentedId)) {
+      let realPairing = listSessionOwnerKeys().includes(presentedId);
+      if (!realPairing) {
+        try { realPairing = (await getGoogleIdentity(presentedId)) !== null; } catch { /* unreadable slot — fall through to the throttled mint */ }
+      }
+      if (realPairing) {
+        try {
+          registerPairing(presentedId, { claimOwnerIfNone: false });
+          await flushPairingRegistryToCloud();
+        } catch { /* registry write failed — the kept cookie still owns its chats */ }
+        return { pairingId: presentedId };
+      }
+    }
     // Security audit 4: an invented/unknown presented pairing ID is
     // NOT trusted as-is (unthrottled identity minting) — it goes
     // through the same throttle + registration as a fresh mint.
@@ -1319,6 +1338,92 @@ export async function startServer() {
       await flushPairingRegistryToCloud();
     } catch { /* registry write failed — cookie still isolates the visitor */ }
     return { pairingId };
+  }
+  // Chat-ownership uid recovery (2026-12-14 live bug: the signed-in
+  // owner got "This chat belongs to another browser." on his own
+  // chat after his pairing changed). Pairing ownership stays the
+  // first gate; when it refuses, a server-verified uid may still
+  // prove the chat is the caller's own (uid-bound session, recorded
+  // owner's identity slot holding the same uid, or verified admin +
+  // legacy owner pool — canAdoptSessionForUid) and the session is
+  // adopted to the caller's pairing. A genuinely foreign chat has
+  // none of those proofs and stays refused, with a Bengali message
+  // and a new-chat path instead of the bare English refusal.
+  const CHAT_FOREIGN_BROWSER_MESSAGE_BN = 'এই চ্যাটটি অন্য ব্রাউজারের বলে মনে হচ্ছে — ওই ব্রাউজারে সাইন ইন করে খুলুন, অথবা নতুন চ্যাট শুরু করুন। (This chat belongs to another browser — sign in on that browser, or start a new chat.)';
+  function refuseForeignChat(res: Response, extra?: Record<string, unknown>): void {
+    res.status(403).json({
+      error: CHAT_FOREIGN_BROWSER_MESSAGE_BN,
+      code: 'CHAT_FOREIGN_BROWSER',
+      messageBn: CHAT_FOREIGN_BROWSER_MESSAGE_BN,
+      ...(extra ?? {}),
+    });
+  }
+  async function resolveVerifiedCallerIdentity(
+    req: { headers: { authorization?: string | string[] } },
+    pairingId: string | null,
+  ): Promise<{ uid: string | null; isAdmin: boolean }> {
+    const authHeader = req.headers.authorization;
+    if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+      try {
+        const profile = await verifyFirebaseIdToken(authHeader.slice('Bearer '.length).trim());
+        return { uid: profile.uid, isAdmin: roleForEmail(profile.email, profile.email_verified) === 'admin' };
+      } catch { /* stale token — pairing-slot identity below */ }
+    }
+    if (pairingId) {
+      try {
+        const identity = await getGoogleIdentity(pairingId);
+        if (identity) return { uid: identity.uid, isAdmin: identity.role === 'admin' };
+      } catch { /* unreadable slot — no proof, recovery refuses */ }
+    }
+    return { uid: null, isAdmin: false };
+  }
+  async function ensureChatSessionAccess(
+    req: Request,
+    res: Response,
+    sessionId: string,
+    pairingId: string | null,
+    knownIdentity?: { uid: string | null; isAdmin: boolean },
+  ): Promise<{ ok: true; pairingId: string | null } | { ok: false }> {
+    if (ensureSessionAccess(sessionId, ownerKeyForPairing(pairingId))) {
+      // Bind the verified uid while the pairing still matches, so a
+      // later pairing change recovers by uid alone.
+      if (knownIdentity?.uid) bindSessionUid(sessionId, ownerKeyForPairing(pairingId), knownIdentity.uid, { isAdmin: knownIdentity.isAdmin });
+      return { ok: true, pairingId };
+    }
+    const identity = knownIdentity?.uid
+      ? knownIdentity
+      : await resolveVerifiedCallerIdentity(req, pairingId);
+    if (!identity.uid) return { ok: false };
+    const recordedOwner = getSessionOwner(sessionId);
+    let ownerSlotUid: string | null = null;
+    try {
+      if (recordedOwner !== null && isOwnerKey(recordedOwner)) {
+        ownerSlotUid = (await readLegacyIdentity())?.uid ?? null;
+      } else if (recordedOwner !== null) {
+        ownerSlotUid = (await getGoogleIdentity(recordedOwner))?.uid ?? null;
+      }
+    } catch { /* unreadable owner slot — other proofs may still hold */ }
+    const proof = { callerUid: identity.uid, isAdmin: identity.isAdmin, ownerSlotUid };
+    if (!canAdoptSessionForUid({
+      recordedOwner,
+      recordedUid: getSessionOwnerUid(sessionId),
+      ...proof,
+    })) return { ok: false };
+    let targetPairingId = pairingId;
+    if (!targetPairingId && recordedOwner !== null && !isOwnerKey(recordedOwner)) {
+      // Cookie-less caller recovering a pairing-owned chat: mint a
+      // pairing for this browser instead of adopting the chat into
+      // the legacy owner pool (where owner pairings could read it).
+      targetPairingId = setPairingIdCookie(req, res);
+      try {
+        registerPairing(targetPairingId, { claimOwnerIfNone: identity.isAdmin });
+        await flushPairingRegistryToCloud();
+      } catch { /* registry write failed — adoption below still binds the chat */ }
+    }
+    if (!adoptSessionForUid(sessionId, ownerKeyForPairing(targetPairingId), proof)) {
+      return { ok: false };
+    }
+    return { ok: true, pairingId: targetPairingId };
   }
   app.post('/api/auth/visitor-session', toAsyncHandler(async (req, res) => {
     if (!freeTierEnabled()) {
@@ -1894,15 +1999,29 @@ export async function startServer() {
       let freeSlotId: string | null = null;
       let freeAdmissionIsBuild = false;
       let ownerTurnTracked = false;
-      let sessionChecked = false;
-      const checkSessionAccess = (): boolean => {
+      let sessionChecked: boolean = false;
+      // Verified caller identity resolved by the free-tier block
+      // below (mirrored out so the session check can bind/recover by
+      // uid without a second token verification).
+      let callerUid: string | null = null;
+      let callerIsAdmin = false;
+      const checkSessionAccess = async (): Promise<boolean> => {
         sessionChecked = true;
         // S18-H1: a chat session belongs to the pairing that first
         // used it; a foreign sessionId is refused before model work.
-        if (parsed.sessionId && !ensureSessionAccess(parsed.sessionId, ownerKeyForPairing(pairingId))) {
-          res.status(403).json({ error: 'This chat belongs to another browser.' });
+        // Uid recovery (2026-12-14): a signed-in caller whose pairing
+        // changed recovers his own chat by verified uid instead of
+        // being refused forever (ensureChatSessionAccess).
+        if (!parsed.sessionId) return true;
+        const access = await ensureChatSessionAccess(
+          req, res, parsed.sessionId, pairingId,
+          callerUid ? { uid: callerUid, isAdmin: callerIsAdmin } : undefined,
+        );
+        if (!access.ok) {
+          refuseForeignChat(res);
           return false;
         }
+        pairingId = access.pairingId;
         return true;
       };
       if (freeTierEnabled()) {
@@ -1959,6 +2078,8 @@ export async function startServer() {
             }
           }
         }
+        callerUid = uid;
+        callerIsAdmin = isAdmin;
         if (!eligibilityUnknown && shouldApplyFreeTierCaps({ enabled: true, isOwner, isAdmin, hasOwnKeys, useFreeLanesOptIn })) {
           if (!pairingId) {
             // Cookie-less legacy must never enter owner scope via
@@ -1972,7 +2093,7 @@ export async function startServer() {
             }
             pairingId = minted.pairingId;
           }
-          if (!checkSessionAccess()) return;
+          if (!(await checkSessionAccess())) return;
           const isBuild = (parsed.mode || '').toLowerCase() === 'coding'
             || classifyTask(lastUserPromptText(parsed.messages)) === 'coding';
           freeAdmissionIsBuild = isBuild;
@@ -1999,14 +2120,14 @@ export async function startServer() {
         } else if (isOwner || isAdmin) {
           // Session check first: tracking the owner turn before a
           // 403 return would leak the owner-active count.
-          if (!checkSessionAccess()) return;
+          if (!(await checkSessionAccess())) return;
           // Owner priority + awake accounting (R04 §3/§4): free
           // builds are not admitted beside an owner turn.
           noteFreeTierOwnerTurnStart();
           ownerTurnTracked = true;
         }
       }
-      if (!sessionChecked && !checkSessionAccess()) return;
+      if (!sessionChecked && !(await checkSessionAccess())) return;
       // F9 legacy→pairing migration for the already-signed-in user
       // (2026-12-06): a browser that signed in before the mint holds
       // its identity ONLY in the legacy slot, so token-less requests
@@ -2035,6 +2156,12 @@ export async function startServer() {
         }
         try {
           const profile = await verifyFirebaseIdToken(bearerToken);
+          // Uid recovery binding (2026-12-14): this verified profile
+          // is already paid for once per pairing per process — bind
+          // it to the session so a later pairing change recovers the
+          // chat by uid (the session check above may not have had a
+          // resolved uid on the owner path).
+          if (parsed.sessionId) bindSessionUid(parsed.sessionId, ownerKeyForPairing(pairingId), profile.uid, { isAdmin: roleForEmail(profile.email, profile.email_verified) === 'admin' });
           const adoption = await adoptLegacyIdentityForPairing(pairingId, profile);
           if (adoption.adopted) console.log('[google-signin] Adopted legacy Google identity into the pairing slot on a chat turn.');
         } catch {
@@ -2183,10 +2310,14 @@ export async function startServer() {
     if (!sessionId) {
       return res.status(400).json({ exists: false, error: 'sessionId is required' });
     }
-    const ownerKey = ownerKeyForPairing(resolvePairingId(req));
-    if (!ensureSessionAccess(sessionId, ownerKey)) {
-      return res.status(403).json({ exists: false, error: 'This chat belongs to another browser.' });
+    // Uid recovery (2026-12-14): opening the chat on a changed
+    // pairing self-heals by verified uid before any refusal.
+    const access = await ensureChatSessionAccess(req, res, sessionId, resolvePairingId(req));
+    if (!access.ok) {
+      refuseForeignChat(res, { exists: false });
+      return;
     }
+    const ownerKey = ownerKeyForPairing(access.pairingId);
     const record = await getTurnRecordForSession(sessionId, ownerKey);
     if (!record) {
       return res.status(404).json({ exists: false });
@@ -2208,10 +2339,12 @@ export async function startServer() {
     if (!sessionId) {
       return res.status(400).json({ error: 'sessionId is required' });
     }
-    const ownerKey = ownerKeyForPairing(resolvePairingId(req));
-    if (!ensureSessionAccess(sessionId, ownerKey)) {
-      return res.status(403).json({ error: 'This chat belongs to another browser.' });
+    const access = await ensureChatSessionAccess(req, res, sessionId, resolvePairingId(req));
+    if (!access.ok) {
+      refuseForeignChat(res);
+      return;
     }
+    const ownerKey = ownerKeyForPairing(access.pairingId);
     const activeTurn = getActiveTurnForSession(sessionId);
     if (activeTurn && ownerMatches(activeTurn.record.ownerKey, ownerKey)) {
       attachTurnSubscriber(activeTurn, res, { replayState: true });
@@ -6212,9 +6345,13 @@ service cloud.firestore {
 
   app.get('/api/chats', toAsyncHandler(async (req, res) => { res.json({ chats: await listChats(ownerKeyForPairing(resolvePairingId(req))) }); }));
   app.get('/api/chats/:id', toAsyncHandler(async (req, res) => {
-    // S18-H1: a pairing may only open its own chats.
-    if (!ensureSessionAccess(req.params.id, ownerKeyForPairing(resolvePairingId(req)))) {
-      return res.status(403).json({ error: 'This chat belongs to another browser.' });
+    // S18-H1: a pairing may only open its own chats. Uid recovery
+    // (2026-12-14): the signed-in owner on a changed pairing adopts
+    // his own chat back instead of a permanent 403.
+    const access = await ensureChatSessionAccess(req, res, req.params.id, resolvePairingId(req));
+    if (!access.ok) {
+      refuseForeignChat(res);
+      return;
     }
     const chat = await loadChat(req.params.id);
     if (!chat) return res.status(404).json({ error: 'Chat not found.' });

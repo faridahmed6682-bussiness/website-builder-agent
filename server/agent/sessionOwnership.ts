@@ -153,6 +153,14 @@ export function projectDirStem(sessionId: string): string {
 interface OwnerRecord {
   owner: string;
   createdAt: number;
+  /** Verified Firebase uid bound to this session (2026-12-14 live
+   * bug: pairing-cookie-only ownership orphaned the signed-in
+   * owner's chats whenever the pairing changed — cookie lost,
+   * re-sign-in mint, visitor mint). Set only from a server-verified
+   * identity (bindSessionUid / adoptSessionForUid); the same uid on
+   * a new pairing may then recover the session. Absent on records
+   * that predate the binding. */
+  uid?: string;
 }
 
 /** The registry payload as stored in Firestore / the file. */
@@ -259,6 +267,7 @@ function readOwnersFileSnapshot(): { owners: SessionOwnersSnapshot; mtimeMs: num
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
       for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
         if (v && typeof v === 'object' && typeof (v as Record<string, unknown>).owner === 'string') {
+          const uidRaw = (v as Record<string, unknown>).uid;
           out[k] = {
             // R2-P3-S16-M1: migrate owner-pairing records into the
             // shared legacy pool on load.
@@ -266,6 +275,9 @@ function readOwnersFileSnapshot(): { owners: SessionOwnersSnapshot; mtimeMs: num
             createdAt: typeof (v as Record<string, unknown>).createdAt === 'number'
               ? (v as Record<string, unknown>).createdAt as number
               : 0,
+            ...(typeof uidRaw === 'string' && uidRaw !== '' && uidRaw.length <= 256
+              ? { uid: uidRaw }
+              : {}),
           };
         }
       }
@@ -756,7 +768,11 @@ export function claimSession(sessionId: string, ownerKey: string): boolean {
     for (const key of Object.keys(owners)) {
       if (key !== safe) kept[key] = owners[key];
     }
-    kept[id] = { owner: claimOwner, createdAt: owners[safe].createdAt };
+    kept[id] = {
+      owner: claimOwner,
+      createdAt: owners[safe].createdAt,
+      ...(owners[safe].uid ? { uid: owners[safe].uid } : {}),
+    };
     ownersCache = kept;
     ownersDeletedBeforeHydrate.delete(id);
     if (pruneSessionOwners(undefined, id) === 0) saveOwners();
@@ -826,6 +842,167 @@ export function ensureSessionAccess(
       return ownerMatches(getSessionOwner(sessionId) ?? LEGACY_OWNER, caller);
     }
     return ownerMatches(owner, caller);
+  } catch {
+    return false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Uid recovery (2026-12-14 live bug): ownership was pairing-cookie-only,
+// so a changed/absent pairing orphaned the signed-in owner's own chats
+// ("This chat belongs to another browser." on his own "Hi"). A session
+// now also binds the verified Firebase uid of its owner; the same uid
+// on a new pairing recovers it. Adoption is proof-gated — see
+// canAdoptSessionForUid — so a genuinely foreign pairing stays denied.
+// ---------------------------------------------------------------------------
+
+/** The registry key + record for a session (raw-id key, or the pre-fix
+ * sanitised key), or null when no record exists. */
+function findOwnerRecord(sessionId: string): { key: string; record: OwnerRecord } | null {
+  const owners = loadOwners();
+  const key = projectDirStem(sessionId);
+  if (Object.prototype.hasOwnProperty.call(owners, key)) return { key, record: owners[key] };
+  const safe = safeSessionId(sessionId);
+  if (key !== safe && Object.prototype.hasOwnProperty.call(owners, safe)) {
+    return { key: safe, record: owners[safe] };
+  }
+  return null;
+}
+
+function validUid(uid: string | null | undefined): uid is string {
+  return typeof uid === 'string' && uid !== '' && uid.length <= 256;
+}
+
+/** The verified uid bound to this session, or null (unbound / unknown). */
+export function getSessionOwnerUid(sessionId: string): string | null {
+  try {
+    const found = findOwnerRecord(sessionId);
+    return found && validUid(found.record.uid) ? found.record.uid : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Bind a server-verified uid to a session the caller already owns by
+ * pairing (called after ensureSessionAccess passes on a signed-in
+ * turn). Never overwrites a different bound uid, never binds a
+ * session the caller does not own. A legacy-owned session with stored
+ * data but no record gains a legacy record carrying the uid (the
+ * owner pool is unchanged). Returns whether the binding now holds.
+ */
+export function bindSessionUid(
+  sessionId: string,
+  ownerKey: string,
+  uid: string,
+  opts?: { isAdmin?: boolean },
+): boolean {
+  if (!validUid(uid)) return false;
+  try {
+    const caller = ownerKeyForPairing(ownerKey);
+    const found = findOwnerRecord(sessionId);
+    // A legacy-pool chat binds only a verified admin uid: a non-admin
+    // account that happens to use the owner's browser must not stamp
+    // its uid over the owner's pool and later block admin recovery
+    // (recordedUid mismatch denies adoption). Pairing-owned chats
+    // bind their own user's uid, admin or not.
+    const recordedOwner = found ? found.record.owner : getSessionOwner(sessionId);
+    if (recordedOwner !== null && isOwnerKey(recordedOwner) && opts?.isAdmin !== true) {
+      return false;
+    }
+    if (!found) {
+      // No record: only a legacy-owned (stored-data) session may gain
+      // one here, and only for a caller who already matches legacy.
+      if (getSessionOwner(sessionId) !== LEGACY_OWNER) return false;
+      if (!ownerMatches(LEGACY_OWNER, caller)) return false;
+      const owners = loadOwners();
+      const id = projectDirStem(sessionId);
+      owners[id] = { owner: LEGACY_OWNER, createdAt: Date.now(), uid };
+      ownersDeletedBeforeHydrate.delete(id);
+      saveOwners(id);
+      return true;
+    }
+    if (!ownerMatches(found.record.owner, caller)) return false;
+    if (found.record.uid) return found.record.uid === uid;
+    found.record.uid = uid;
+    saveOwners(found.key);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export interface SessionUidAdoptionProof {
+  /** The caller's server-verified Firebase uid (never client-supplied). */
+  callerUid: string | null;
+  /** The caller verified as a site admin (roleForEmail on a verified
+   * token / stored identity). */
+  isAdmin: boolean;
+  /** Uid stored in the recorded owner's identity slot (the old
+   * pairing's slot, or the legacy slot for legacy-owned sessions),
+   * read server-side; null when that slot is empty/unreadable. */
+  ownerSlotUid: string | null;
+}
+
+/**
+ * Pure adoption decision. True only with proof the session is the
+ * caller's own:
+ *  - the session is already bound to the caller's uid, or
+ *  - the recorded owner's identity slot holds the caller's uid
+ *    (pre-binding chats: the old pairing signed in as this account), or
+ *  - the caller is a verified admin and the session sits in the
+ *    legacy owner pool (the site owner's own pre-pairing chats).
+ * A session bound to a DIFFERENT uid is never adopted, admin or not —
+ * another user's chat stays theirs. No uid, no adoption.
+ */
+export function canAdoptSessionForUid(input: {
+  recordedOwner: string | null;
+  recordedUid: string | null;
+} & SessionUidAdoptionProof): boolean {
+  const { recordedOwner, recordedUid, callerUid, isAdmin, ownerSlotUid } = input;
+  if (!validUid(callerUid) || recordedOwner === null) return false;
+  if (recordedUid) return recordedUid === callerUid;
+  if (ownerSlotUid && ownerSlotUid === callerUid) return true;
+  return isAdmin && isOwnerKey(recordedOwner);
+}
+
+/**
+ * Transfer a session to the caller's pairing under a verified-uid
+ * proof (canAdoptSessionForUid is re-checked here against the live
+ * record, so a route cannot adopt proof-less by forgetting the
+ * decision call). The uid binding is stamped either way, so the next
+ * pairing change recovers by rule 1 alone. Returns whether the
+ * caller now owns the session.
+ */
+export function adoptSessionForUid(
+  sessionId: string,
+  callerOwnerKey: string,
+  proof: SessionUidAdoptionProof,
+): boolean {
+  try {
+    const recordedOwner = getSessionOwner(sessionId);
+    if (!canAdoptSessionForUid({
+      recordedOwner,
+      recordedUid: getSessionOwnerUid(sessionId),
+      ...proof,
+    })) return false;
+    const caller = normalisedClaimOwner(ownerKeyForPairing(callerOwnerKey));
+    const owners = loadOwners();
+    const id = projectDirStem(sessionId);
+    const found = findOwnerRecord(sessionId);
+    const createdAt = found ? found.record.createdAt : Date.now();
+    if (found && found.key !== id) {
+      // Migrate a pre-fix sanitised-key record to the raw-id key.
+      const kept: Record<string, OwnerRecord> = {};
+      for (const key of Object.keys(owners)) {
+        if (key !== found.key) kept[key] = owners[key];
+      }
+      ownersCache = kept;
+    }
+    (ownersCache ?? owners)[id] = { owner: caller, createdAt, uid: proof.callerUid as string };
+    ownersDeletedBeforeHydrate.delete(id);
+    saveOwners(id);
+    return ensureSessionAccess(sessionId, callerOwnerKey);
   } catch {
     return false;
   }
