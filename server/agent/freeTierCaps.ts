@@ -11,11 +11,15 @@
 //   admitFreeTurn({ pairingId, ip, uid, isBuild })
 //     -> { ok, reason?, code?, messageBn?, messageEn?,
 //          retryAfterSeconds?, slotId? }
-//     Checks EVERY cap (burst, concurrency, per-pairing / per-IP /
-//     per-uid daily, global daily, tokens, awake budgets, upstream
-//     breaker) peek-then-increment: a refused admission consumes no
-//     budget. An admitted turn has its daily/burst counts reserved
-//     immediately and HOLDS a concurrency slot (slotId).
+//     NO TURN LIMIT (owner order 2026-12-14: "টার্নের কোনো লিমিট
+//     থাকবেনা"): no global/per-pairing/per-IP/per-uid daily turn
+//     or build counts, no burst turn caps, no daily token or
+//     awake budget stops a turn. Admission checks only: tier
+//     enabled (kill switch), non-legacy pairing, a lane available
+//     (per-lane breakers), concurrency 1 (RAM), and owner
+//     priority (no free build beside an owner turn). Counters
+//     below are metrics only and never refuse a turn. An admitted
+//     turn HOLDS a concurrency slot (slotId).
 //   recordFreeTurnUsage({ pairingId, ip, uid, tokens, ... })
 //     Records token spend (and optionally measured durations) for an
 //     admitted turn. It does NOT increment turn/build counts —
@@ -101,43 +105,36 @@ export interface FreeAdmission {
 }
 
 export interface FreeTierCapsConfig {
+  /** RAM bound only — not a turn limit. */
   concurrency: number;
-  dailyTurns: number;
-  dailyBuilds: number;
-  dailyTokens: number;
-  pairingTurnsPerDay: number;
-  pairingBuildsPerDay: number;
-  pairingBurstPer10Min: number;
-  ipTurnsPerDay: number;
-  ipBuildsPerDay: number;
-  ipBurstPer10Min: number;
-  uidTurnsPerDay: number;
-  uidBuildsPerDay: number;
-  awakeApiMsPerDay: number;
+  /** Worker-verify awake budget: skips verify, never stops a turn. */
   awakeWorkerMsPerDay: number;
-  awakeMsPerMonth: number;
   awakeTailMs: number;
+  /** Storage bound for per-identity METRICS only: past it new
+   * identities are simply not recorded; turns are never refused. */
   maxIdentitiesPerDay: number;
 }
 
 /** R04 §9 cap-hit copy: Bengali first, reset time + own-key path,
  * never blames the visitor, never names IPs/bots/upstream. */
 export const FREE_TIER_MESSAGES: Record<FreeTierReason, { bn: string; en: string }> = {
+  // Legacy codes kept for the wire contract; no turn/build cap
+  // emits them any more (no turn limit, 2026-12-14).
   FREE_TIER_DAILY_CAP: {
-    bn: 'আজকের ফ্রি মেসেজ শেষ হয়ে গেছে। আগামীকাল (ঢাকার সময় রাত ১২টার পর) আবার ফ্রি ব্যবহার করতে পারবেন। এখনই চালিয়ে যেতে চাইলে নিজের ফ্রি API key যোগ করুন — তাহলে কোনো সীমা থাকবে না।',
-    en: "Today's free messages are used up — they reset at midnight (Dhaka time), or add your own free API key for unlimited use.",
+    bn: 'ফ্রি সার্ভিস এখন সাময়িকভাবে ব্যস্ত আছে। একটু পর আবার চেষ্টা করুন — ফ্রি মেসেজের কোনো দৈনিক সীমা নেই।',
+    en: 'The free service is temporarily busy — please try again shortly. There is no daily free-message limit.',
   },
   FREE_TIER_BUILD_CAP: {
-    bn: 'আজকের ফ্রি ওয়েবসাইট বানানোর সীমা শেষ। চ্যাট এখনো চলবে, আর আগামীকাল (ঢাকার সময় রাত ১২টার পর) আবার ওয়েবসাইট বানাতে পারবেন। নিজের key যোগ করলে সীমা ছাড়াই বানাতে পারবেন।',
-    en: "Today's free website builds are used up — chat still works, builds reset at midnight (Dhaka time), or add your own free API key for unlimited builds.",
+    bn: 'ফ্রি সার্ভিস এখন সাময়িকভাবে ব্যস্ত আছে। একটু পর আবার চেষ্টা করুন — ফ্রি ওয়েবসাইট বানানোর কোনো দৈনিক সীমা নেই।',
+    en: 'The free service is temporarily busy — please try again shortly. There is no daily free-build limit.',
   },
   FREE_TIER_BUSY: {
     bn: 'এখন অনেকেই ফ্রি সার্ভিস ব্যবহার করছেন, একটু ব্যস্ত আছে। ১–২ মিনিট পর আবার চেষ্টা করুন। নিজের ফ্রি key যোগ করলে অপেক্ষা ছাড়াই ব্যবহার করতে পারবেন।',
     en: 'The free service is busy right now — please try again in 1–2 minutes, or add your own free API key to skip the wait.',
   },
   FREE_TIER_CLOSED_TODAY: {
-    bn: 'আজকের ফ্রি সার্ভিসের বাজেট শেষ হয়ে গেছে, আগামীকাল (ঢাকার সময় রাত ১২টার পর) আবার খুলবে। নিজের ফ্রি key যোগ করলে এখনই ব্যবহার করতে পারবেন।',
-    en: "Today's free-service budget is used up — it reopens at midnight (Dhaka time), or add your own free API key to continue now.",
+    bn: 'ফ্রি সার্ভিস এখন সাময়িকভাবে বন্ধ আছে। কিছুক্ষণ পর চেষ্টা করুন — ফ্রি টার্নের কোনো সীমা নেই।',
+    en: 'The free service is temporarily unavailable — please try again in a little while. There is no free-turn limit.',
   },
   FREE_TIER_UPSTREAM_DOWN: {
     bn: 'ফ্রি সার্ভিস এখন সাময়িকভাবে বন্ধ আছে। কিছুক্ষণ পর চেষ্টা করুন, অথবা নিজের key যোগ করে এখনই চালিয়ে যান।',
@@ -160,26 +157,14 @@ function envNumber(name: string, fallback: number): number {
   return Number.isFinite(n) && n >= 0 ? n : fallback;
 }
 
-/** Half-rollout defaults (R04 §3); raise via env after a week of
- * metrics. Read fresh on every call so an env change + restart is
- * the only step needed to retune. */
+/** No turn limit (owner order 2026-12-14). The old turn/build/
+ * burst/token/awake env caps are ignored if still set on the
+ * dashboard. Remaining knobs: concurrency (RAM), worker-verify
+ * awake budget (skips verify only), metrics storage bound. */
 export function freeTierCapsConfig(): FreeTierCapsConfig {
   return {
-    concurrency: Math.floor(envNumber('FREE_TIER_CONCURRENCY', 1)),
-    dailyTurns: Math.floor(envNumber('FREE_TIER_DAILY_TURNS', 100)),
-    dailyBuilds: Math.floor(envNumber('FREE_TIER_DAILY_BUILDS', 20)),
-    dailyTokens: Math.floor(envNumber('FREE_TIER_DAILY_TOKENS', 2_000_000)),
-    pairingTurnsPerDay: Math.floor(envNumber('FREE_TIER_PAIRING_TURNS_DAY', 20)),
-    pairingBuildsPerDay: Math.floor(envNumber('FREE_TIER_PAIRING_BUILDS_DAY', 3)),
-    pairingBurstPer10Min: Math.floor(envNumber('FREE_TIER_PAIRING_BURST_10MIN', 4)),
-    ipTurnsPerDay: Math.floor(envNumber('FREE_TIER_IP_TURNS_DAY', 60)),
-    ipBuildsPerDay: Math.floor(envNumber('FREE_TIER_IP_BUILDS_DAY', 8)),
-    ipBurstPer10Min: Math.floor(envNumber('FREE_TIER_IP_BURST_10MIN', 12)),
-    uidTurnsPerDay: Math.floor(envNumber('FREE_TIER_UID_TURNS_DAY', 30)),
-    uidBuildsPerDay: Math.floor(envNumber('FREE_TIER_UID_BUILDS_DAY', 5)),
-    awakeApiMsPerDay: envNumber('FREE_TIER_AWAKE_HOURS_DAY', 2) * 3_600_000,
+    concurrency: Math.max(1, Math.floor(envNumber('FREE_TIER_CONCURRENCY', 1))),
     awakeWorkerMsPerDay: envNumber('FREE_TIER_WORKER_HOURS_DAY', 0.5) * 3_600_000,
-    awakeMsPerMonth: envNumber('FREE_TIER_AWAKE_HOURS_MONTH', 100) * 3_600_000,
     awakeTailMs: envNumber('FREE_TIER_AWAKE_TAIL_MS', 15 * 60_000),
     maxIdentitiesPerDay: Math.floor(envNumber('FREE_TIER_MAX_IDENTITIES_DAY', 10_000)),
   };
@@ -199,9 +184,16 @@ export function shouldApplyFreeTierCaps(input: {
   enabled: boolean;
   isOwner: boolean;
   isAdmin: boolean;
+  /** USABLE own keys (selectable now), not merely configured:
+   * signed-in users whose keys are all exhausted/disabled get free
+   * lanes exactly like keyless visitors (owner order 2026-12-14). */
   hasOwnKeys: boolean;
+  /** Key holder explicitly opted into free lanes (UI toggle,
+   * default off). Owner/admin still never enter the free tier. */
+  useFreeLanesOptIn?: boolean;
 }): boolean {
-  return input.enabled && !input.isOwner && !input.isAdmin && !input.hasOwnKeys;
+  return input.enabled && !input.isOwner && !input.isAdmin
+    && (input.useFreeLanesOptIn === true || !input.hasOwnKeys);
 }
 
 // ---------------------------------------------------------------------------
@@ -514,54 +506,8 @@ function hashTurnIdentity(input: FreeTurnIdentity): HashedIdentity {
 }
 
 // ---------------------------------------------------------------------------
-// In-memory burst + concurrency (dualThrottleCheck shape, R04 §1)
+// Concurrency (RAM bound only — no burst/turn caps)
 // ---------------------------------------------------------------------------
-
-const BURST_WINDOW_MS = 10 * 60_000;
-const BURST_MAX_ENTRIES = 5000;
-const burstPairing = new Map<string, { windowStart: number; count: number }>();
-const burstIp = new Map<string, { windowStart: number; count: number }>();
-
-function burstPeek(
-  map: Map<string, { windowStart: number; count: number }>,
-  key: string,
-  max: number,
-  nowMs: number,
-): number {
-  const entry = map.get(key);
-  if (entry && nowMs - entry.windowStart <= BURST_WINDOW_MS && entry.count >= max) {
-    return Math.max(1, Math.ceil((entry.windowStart + BURST_WINDOW_MS - nowMs) / 1000));
-  }
-  return 0;
-}
-
-function burstIncrement(
-  map: Map<string, { windowStart: number; count: number }>,
-  key: string,
-  nowMs: number,
-): void {
-  if (map.size > 1000) {
-    for (const [k, v] of map) {
-      if (nowMs - v.windowStart > BURST_WINDOW_MS) map.delete(k);
-    }
-  }
-  const entry = map.get(key);
-  if (!entry || nowMs - entry.windowStart > BURST_WINDOW_MS) {
-    map.set(key, { windowStart: nowMs, count: 1 });
-  } else {
-    entry.count += 1;
-  }
-  while (map.size > BURST_MAX_ENTRIES) {
-    let evicted = false;
-    for (const k of map.keys()) {
-      if (k === key) continue;
-      map.delete(k);
-      evicted = true;
-      break;
-    }
-    if (!evicted) break;
-  }
-}
 
 interface FreeSlot {
   pairing: string | null;
@@ -759,84 +705,37 @@ export function admitFreeTurn(
 
   const isBuild = input.isBuild === true;
   const hashed = hashTurnIdentity(input);
-  const dayKey = dhakaDayKey(nowMs);
-  const day = dayUsage(s, dayKey);
-  const untilMidnight = secondsUntilDhakaMidnight(nowMs);
+  const day = dayUsage(s, dhakaDayKey(nowMs));
 
-  // Burst (peek both buckets; a refusal consumes neither).
-  const burstRetry = Math.max(
-    burstPeek(burstPairing, hashed.pairing as string, cfg.pairingBurstPer10Min, nowMs),
-    burstPeek(burstIp, hashed.ip, cfg.ipBurstPer10Min, nowMs),
-  );
-  if (burstRetry > 0) return refuse('FREE_TIER_BUSY', burstRetry);
-
-  // Concurrency / owner priority.
+  // Concurrency / owner priority — the only admission bound
+  // besides lane availability. No turn/build/burst/token/awake
+  // count ever refuses a turn (owner order 2026-12-14).
   const blocked = concurrencyRefusal(hashed, isBuild, cfg);
   if (blocked) return blocked;
 
-  // Daily identity buckets — every applicable bucket must pass.
-  const buckets: Array<{ key: string; turnsCap: number; buildsCap: number }> = [
-    { key: hashed.pairing as string, turnsCap: cfg.pairingTurnsPerDay, buildsCap: cfg.pairingBuildsPerDay },
-    { key: hashed.ip, turnsCap: cfg.ipTurnsPerDay, buildsCap: cfg.ipBuildsPerDay },
-  ];
-  if (hashed.uid) {
-    buckets.push({ key: hashed.uid, turnsCap: cfg.uidTurnsPerDay, buildsCap: cfg.uidBuildsPerDay });
-  }
-  for (const bucket of buckets) {
-    const usage = Object.prototype.hasOwnProperty.call(day.identities, bucket.key) ? day.identities[bucket.key] : undefined;
-    if (usage && usage.turns >= bucket.turnsCap) {
-      return refuse('FREE_TIER_DAILY_CAP', untilMidnight);
-    }
-    if (isBuild && usage && usage.builds >= bucket.buildsCap) {
-      return refuse('FREE_TIER_BUILD_CAP', untilMidnight);
-    }
-  }
-
-  // Fail closed at the distinct-identity cap (never evict).
-  const newIdentities = buckets.filter((b) => !(b.key in day.identities)).length;
-  if (Object.keys(day.identities).length + newIdentities > cfg.maxIdentitiesPerDay) {
-    return refuse('FREE_TIER_CLOSED_TODAY', untilMidnight);
-  }
-
-  // Global daily caps.
-  if (day.turns >= cfg.dailyTurns) return refuse('FREE_TIER_CLOSED_TODAY', untilMidnight);
-  if (isBuild && day.builds >= cfg.dailyBuilds) {
-    return refuse('FREE_TIER_BUILD_CAP', untilMidnight);
-  }
-  if (day.tokens >= cfg.dailyTokens) return refuse('FREE_TIER_CLOSED_TODAY', untilMidnight);
-
-  // Awake budgets (projected with the sleep tail this turn causes).
-  const segmentProjectedMs =
-    awakeSegmentStartedMs !== null
-      ? nowMs - awakeSegmentStartedMs + cfg.awakeTailMs
-      : ownerActiveCount === 0 && nowMs - lastOwnerActivityMs > cfg.awakeTailMs
-        ? cfg.awakeTailMs
-        : 0;
-  if (day.awakeApiMs + segmentProjectedMs > cfg.awakeApiMsPerDay) {
-    return refuse('FREE_TIER_CLOSED_TODAY', untilMidnight);
-  }
-  if (monthAwakeMs(s, dayKey) + segmentProjectedMs > cfg.awakeMsPerMonth) {
-    return refuse('FREE_TIER_CLOSED_TODAY', untilMidnight);
-  }
-
-  // Admitted: reserve counts, burst and the concurrency slot.
+  // Metrics only: count the turn/build; per-identity recording
+  // is storage-bounded and silently stops for new identities
+  // past the bound instead of refusing anyone.
   day.turns += 1;
   if (isBuild) day.builds += 1;
-  for (const bucket of buckets) {
-    const usage = day.identities[bucket.key] ?? (day.identities[bucket.key] = { turns: 0, builds: 0 });
-    usage.turns += 1;
-    if (isBuild) usage.builds += 1;
+  for (const key of [hashed.pairing as string, hashed.ip, ...(hashed.uid ? [hashed.uid] : [])]) {
+    const existing = day.identities[key];
+    if (existing) {
+      existing.turns += 1;
+      if (isBuild) existing.builds += 1;
+    } else if (Object.keys(day.identities).length < cfg.maxIdentitiesPerDay) {
+      day.identities[key] = { turns: 1, builds: isBuild ? 1 : 0 };
+    }
   }
-  burstIncrement(burstPairing, hashed.pairing as string, nowMs);
-  burstIncrement(burstIp, hashed.ip, nowMs);
   const slotId = takeSlot(hashed, isBuild, nowMs, cfg);
   persist(nowMs);
   return { ok: true, slotId };
 }
 
-/** A chat turn that escalates into a build mid-turn counts against
- * the build budget at escalation time (R04 §3). Increments build
- * counters only (the turn was already counted at admission). */
+/** A chat turn that escalates into a build mid-turn: metrics
+ * only — no build budget, never refused for count (no turn
+ * limit, 2026-12-14). Owner priority was already checked at
+ * admission for build turns; escalation keeps the held slot. */
 export function recordFreeBuildEscalation(
   input: FreeTurnIdentity,
   opts?: { nowMs?: number },
@@ -848,23 +747,13 @@ export function recordFreeBuildEscalation(
   const s = loadState(nowMs);
   const day = dayUsage(s, dhakaDayKey(nowMs));
   const hashed = hashTurnIdentity(input);
-  const untilMidnight = secondsUntilDhakaMidnight(nowMs);
-  const buckets: Array<{ key: string; buildsCap: number }> = [
-    { key: hashed.pairing as string, buildsCap: cfg.pairingBuildsPerDay },
-    { key: hashed.ip, buildsCap: cfg.ipBuildsPerDay },
-  ];
-  if (hashed.uid) buckets.push({ key: hashed.uid, buildsCap: cfg.uidBuildsPerDay });
-  for (const bucket of buckets) {
-    const usage = Object.prototype.hasOwnProperty.call(day.identities, bucket.key) ? day.identities[bucket.key] : undefined;
-    if (usage && usage.builds >= bucket.buildsCap) {
-      return refuse('FREE_TIER_BUILD_CAP', untilMidnight);
-    }
-  }
-  if (day.builds >= cfg.dailyBuilds) return refuse('FREE_TIER_BUILD_CAP', untilMidnight);
   day.builds += 1;
-  for (const bucket of buckets) {
-    const usage = day.identities[bucket.key] ?? (day.identities[bucket.key] = { turns: 0, builds: 0 });
-    usage.builds += 1;
+  for (const key of [hashed.pairing as string, hashed.ip, ...(hashed.uid ? [hashed.uid] : [])]) {
+    const existing = day.identities[key];
+    if (existing) existing.builds += 1;
+    else if (Object.keys(day.identities).length < cfg.maxIdentitiesPerDay) {
+      day.identities[key] = { turns: 0, builds: 1 };
+    }
   }
   persist(nowMs);
   return { ok: true };
@@ -1000,55 +889,30 @@ export function freeTierUsageSnapshot(opts?: { nowMs?: number }): {
   };
 }
 
-/** Public, secret-free per-visitor status for GET
- * /api/free-tier/status (integration): availability verdict plus
- * this identity's remaining free messages today. `available` is
- * false when the tier is disabled (token unset / kill switch),
- * the upstream breaker is open, the token was revoked, the usage
- * file is corrupt, or a global daily budget (turns/tokens/awake)
- * is spent — the UI must never promise a closed tier. Identity
- * buckets are read by hash only; nothing raw is returned. A
- * caller with no pairing yet still gets the global verdict and
- * the pairing daily limit (remaining counts the IP/uid buckets
- * that already exist, else the full limit). */
+/** Public, secret-free status for GET /api/free-tier/status:
+ * availability verdict only. NO TURN LIMIT (2026-12-14), so
+ * dailyLimit/remainingToday/resetsAt are always null — the UI
+ * must never promise a daily limit. `available` is false only
+ * when the tier is disabled (kill switch / no lane), every lane
+ * is breaker-parked, or counters are untrustworthy (corrupt
+ * file / unhydrated mirror, fail-closed integrity). */
 export function freeTierVisitorStatus(
   identity: FreeTurnIdentity,
   opts?: { nowMs?: number },
 ): {
   available: boolean;
-  dailyLimit: number;
-  remainingToday: number;
-  resetsAt: string;
+  dailyLimit: null;
+  remainingToday: null;
+  resetsAt: null;
 } {
+  void identity;
   const nowMs = opts?.nowMs ?? Date.now();
-  const cfg = freeTierCapsConfig();
-  const resetsAt = new Date(nowMs + secondsUntilDhakaMidnight(nowMs) * 1000).toISOString();
-  const dailyLimit = identity.uid ? cfg.uidTurnsPerDay : cfg.pairingTurnsPerDay;
-  if (!freeTierEnabled()) {
-    return { available: false, dailyLimit, remainingToday: 0, resetsAt };
-  }
-  const s = loadState(nowMs);
-  const day = s.days[dhakaDayKey(nowMs)] ?? emptyDay();
-  const closed =
-    stateFileError ||
-    (mirrorConfigured && !mirrorHydrated) ||
-    !hasAvailableFreeLane(process.env, 'chat', nowMs) ||
-    day.turns >= cfg.dailyTurns ||
-    day.tokens >= cfg.dailyTokens ||
-    day.awakeApiMs >= cfg.awakeApiMsPerDay;
-  const hashed = hashTurnIdentity(identity);
-  const buckets: Array<{ key: string | null; cap: number }> = [
-    { key: hashed.pairing, cap: cfg.pairingTurnsPerDay },
-    { key: hashed.ip, cap: cfg.ipTurnsPerDay },
-    { key: hashed.uid, cap: cfg.uidTurnsPerDay },
-  ];
-  let remainingToday = dailyLimit;
-  for (const bucket of buckets) {
-    if (!bucket.key) continue;
-    const used = day.identities[bucket.key]?.turns ?? 0;
-    remainingToday = Math.min(remainingToday, Math.max(0, bucket.cap - used));
-  }
-  return { available: !closed, dailyLimit, remainingToday, resetsAt };
+  loadState(nowMs);
+  const available = freeTierEnabled()
+    && !stateFileError
+    && !(mirrorConfigured && !mirrorHydrated)
+    && hasAvailableFreeLane(process.env, 'chat', nowMs);
+  return { available, dailyLimit: null, remainingToday: null, resetsAt: null };
 }
 
 /** Test-only: drop all in-memory state so the next call reloads
@@ -1064,8 +928,6 @@ export function resetFreeTierCapsForTests(): void {
   mirrorHydratePromise = null;
   mirrorLastFailureMs = 0;
   pendingMirrorSave = null;
-  burstPairing.clear();
-  burstIp.clear();
   activeSlots.clear();
   ownerActiveCount = 0;
   lastOwnerActivityMs = 0;

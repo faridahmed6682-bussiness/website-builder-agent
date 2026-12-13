@@ -71,7 +71,7 @@ import { canonicalizePath, canonicalInside } from './server/agent/pathSafety.ts'
 import { createJob, listJobs, getJob, cancelJob, cancelJobsForPairing, startJobWorker, JOB_QUEUE_FULL_MESSAGE, JOB_PAIRING_QUOTA_MESSAGE, MAX_JOB_PROMPT_CHARS, JobDeferredError, referencedJobPairingIds, type Job } from './server/agent/jobs.ts';
 import { mountRouter, routerStatus, routerUsageSummary } from './server/router/index.ts';
 import { agentUsageSummary, lastTurnUsage, byAgentPromptCompletion, flushPersistedUsage } from './server/agent/usage.ts';
-import { addRouterKey, removeRouterKey, routerKeyStatus, routerKeyCounts, isRouterKeyVisibleTo, hasAnyConfiguredRouterKey, type RouterProvider } from './server/router/keys.ts';
+import { addRouterKey, removeRouterKey, routerKeyStatus, routerKeyCounts, isRouterKeyVisibleTo, hasAnyConfiguredRouterKey, hasAnyRouterKey, type RouterProvider } from './server/router/keys.ts';
 import { classifyTask } from './server/agent/llmClient.ts';
 import { freeTierEnabled, shouldApplyFreeTierCaps, admitFreeTurn, releaseFreeSlot, ensureFreeTierCapsReady, noteFreeTierOwnerTurnStart, noteFreeTierOwnerTurnEnd, freeTierVisitorStatus, FREE_TIER_MESSAGES } from './server/agent/freeTierCaps.ts';
 import { freeProviderLaneStatus } from './server/agent/freeProviders.ts';
@@ -669,6 +669,7 @@ export function parseOrchestratedChatRequest(body: Record<string, unknown>): Orc
     // only, and only the two known engines — anything else is dropped.
     coderEngine: body.coderEngine === 'chat' || body.coderEngine === 'antigravity' ? body.coderEngine : undefined,
     preferOnlyCustomKeys: typeof body.preferOnlyCustomKeys === 'boolean' ? body.preferOnlyCustomKeys : undefined,
+    useFreeLanes: typeof body.useFreeLanes === 'boolean' ? body.useFreeLanes : undefined,
     stickyKeyId: typeof body.stickyKeyId === 'string' || body.stickyKeyId === null ? body.stickyKeyId : undefined,
     imageBase64: typeof body.imageBase64 === 'string' ? body.imageBase64 : undefined,
     imageMime: typeof body.imageMime === 'string' ? body.imageMime : undefined,
@@ -1363,10 +1364,14 @@ export async function startServer() {
     }
     if (isAdmin) return false;
     try {
-      const hasOwnKeys = await hasAnyConfiguredRouterKey({
-        ownerKey: ownerKeyForPairing(pairingId),
-        googleSub: uid,
-      });
+      // Voice/jobs/live are own-key-only surfaces: gated exactly
+      // when the caller has no USABLE own keys (the chat free-lane
+      // toggle does not unlock them).
+      const hasOwnKeys = await hasAnyRouterKey(
+        undefined,
+        ownerKeyForPairing(pairingId),
+        uid,
+      );
       return shouldApplyFreeTierCaps({ enabled: true, isOwner: false, isAdmin, hasOwnKeys });
     } catch {
       return false;
@@ -1395,7 +1400,7 @@ export async function startServer() {
       return res.json({
         freeTierAvailable: false,
         dailyLimit: status.dailyLimit,
-        remainingToday: 0,
+        remainingToday: status.remainingToday,
         resetsAt: status.resetsAt,
         freeTierLanes: [],
       });
@@ -1902,7 +1907,13 @@ export async function startServer() {
         let isAdmin = false;
         let eligibilityUnknown = false;
         const clientKeys = [...(parsed.userKeys ?? []), ...(parsed.keys ?? [])];
-        let hasOwnKeys = clientKeys.some((k) => typeof k.apiKey === 'string' && k.apiKey.trim() !== '');
+        // Owner order 2026-12-14: signed-in non-owner users with no
+        // USABLE own keys get free lanes exactly like keyless
+        // visitors; key holders may opt in via the UI toggle
+        // (useFreeLanes, default off). Owner/admin never enter.
+        const useFreeLanesOptIn = parsed.useFreeLanes === true;
+        let hasOwnKeys = clientKeys.some((k) => k.isActive && typeof k.apiKey === 'string' && k.apiKey.trim() !== '')
+          || (Boolean(process.env.GEMINI_API_KEY) && parsed.preferOnlyCustomKeys !== true);
         if (!isOwner) {
           if (bearerToken) {
             try {
@@ -1925,25 +1936,26 @@ export async function startServer() {
               eligibilityUnknown = true;
             }
           }
-          if (!hasOwnKeys && !isAdmin && !eligibilityUnknown) {
+          if (!hasOwnKeys && !isAdmin && !eligibilityUnknown && !useFreeLanesOptIn) {
             try {
-              // Configured (not merely selectable) keys count: a
-              // visitor whose keys are cooling down is an own-key
-              // user, never a free-tier user (R02 trap 3). Env /
-              // legacy-visible keys also count, so a cookie-less
-              // legacy browser with keys keeps its legacy path and
-              // is never minted away from it.
-              hasOwnKeys = await hasAnyConfiguredRouterKey({
-                ownerKey: ownerKeyForPairing(pairingId),
-                googleSub: uid,
-              });
+              // USABLE (selectable now) keys count, not merely
+              // configured: a signed-in user whose keys are all
+              // exhausted/disabled/cooling has no usable own keys
+              // and gets free lanes (owner order 2026-12-14,
+              // superseding R02 trap 3 for this case). Env keys
+              // visible to the caller still count as usable.
+              hasOwnKeys = await hasAnyRouterKey(
+                undefined,
+                ownerKeyForPairing(pairingId),
+                uid,
+              );
             } catch {
               // KEY_POOL_READ_FAILED must never read as keyless.
               eligibilityUnknown = true;
             }
           }
         }
-        if (!eligibilityUnknown && shouldApplyFreeTierCaps({ enabled: true, isOwner, isAdmin, hasOwnKeys })) {
+        if (!eligibilityUnknown && shouldApplyFreeTierCaps({ enabled: true, isOwner, isAdmin, hasOwnKeys, useFreeLanesOptIn })) {
           if (!pairingId) {
             // Cookie-less legacy must never enter owner scope via
             // the free tier: mint an isolated non-owner visitor

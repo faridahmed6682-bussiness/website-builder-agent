@@ -184,10 +184,19 @@ export interface FreeTierEligibilityInput {
   ownerKey: string;
   isOwner: boolean;
   isAdmin: boolean;
-  /** Any caller-visible configured key (selectable or not — an
-   * exhausted/disabled pool must NOT fall to free, R02 trap 3), or a
-   * client-sent key, or the env studio key. */
+  /** Any caller-visible configured key, or a client-sent key, or
+   * the env studio key. Configured-but-unusable no longer denies by
+   * itself (owner order 2026-12-14: signed-in users with no usable
+   * own keys get free lanes like keyless visitors). */
   hasConfiguredKeys: boolean;
+  /** At least one own key is actually selectable right now.
+   * Defaults to hasConfiguredKeys when omitted (conservative). */
+  hasUsableOwnKeys?: boolean;
+  /** Signed-in key holder explicitly opted into free lanes instead
+   * of own keys (UI toggle, default off). Never overrides
+   * owner/admin/job/legacy/pool-read-failed denial, and free-turn
+   * tool fencing applies whenever a free lane serves the turn. */
+  useFreeLanesOptIn?: boolean;
   poolReadFailed: boolean;
   isJob: boolean;
 }
@@ -207,7 +216,9 @@ export function evaluateFreeTierEligibility(
   if (input.isAdmin) return { eligible: false, reason: 'admin' };
   if (input.isJob) return { eligible: false, reason: 'job' };
   if (input.poolReadFailed) return { eligible: false, reason: 'pool-read-failed' };
-  if (input.hasConfiguredKeys) return { eligible: false, reason: 'has-keys' };
+  if (input.useFreeLanesOptIn) return { eligible: true, reason: 'ok' };
+  const hasUsableOwnKeys = input.hasUsableOwnKeys ?? input.hasConfiguredKeys;
+  if (hasUsableOwnKeys) return { eligible: false, reason: 'has-keys' };
   return { eligible: true, reason: 'ok' };
 }
 
@@ -241,6 +252,13 @@ export const FREE_TIER_ALLOWED_TOOLS: ReadonlySet<string> = new Set([
   'plan',
   'manage_task',
   'ask_question',
+  // Capability unification (owner order 2026-12-14): truly-free
+  // image lane (Pollinations, labelled free in its tool name) and
+  // the existing web_search tool (labelled search, NOT Gemini
+  // grounding). Gemini image/grounding stay own-key; video has no
+  // genuine free route and stays unavailable — no fake lane.
+  'generate_image_pollinations',
+  'web_search',
 ]);
 
 export function isFreeTierToolAllowed(name: string): boolean {
@@ -276,7 +294,7 @@ export const FREE_TIER_VERIFY_SKIPPED_NOTE_BN =
  * around tools it does not have (the system prompt names compile /
  * deploy / browser tools that are withheld from free turns). */
 export const FREE_TIER_TURN_NOTE =
-  '\n\n[FREE-TIER TURN: You are running on the free tier with a reduced tool set — file read/write tools inside this session project only. There is NO compile/verify, deploy, GitHub, browser, shell, install, web search/fetch, image generation, or parallel-coder tool in this turn, and no background jobs. Build with plain files (single-file HTML/CSS/JS or the existing project files), write complete working code directly with write_to_file / replace_file_content, and finish with a summary. Do not claim the build was verified.]';
+  '\n\n[FREE-TIER TURN: You are running on the free tier with a reduced tool set — file read/write tools inside this session project only. There is NO compile/verify, deploy, GitHub, browser, shell, install, web fetch, Gemini image generation, video generation, or parallel-coder tool in this turn, and no background jobs. Free image via generate_image_pollinations and web_search ARE available; web_search results are plain search, not Google Search grounding — say so when it matters. Video generation is unavailable on the free tier; say so honestly instead of pretending. Build with plain files (single-file HTML/CSS/JS or the existing project files), write complete working code directly with write_to_file / replace_file_content, and finish with a summary. Do not claim the build was verified.]';
 
 // ---------------------------------------------------------------------------
 // Direct chat completion (casual free turns; the task loop goes

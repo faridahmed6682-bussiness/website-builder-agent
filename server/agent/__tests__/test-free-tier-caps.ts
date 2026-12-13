@@ -1,6 +1,7 @@
-// FreeAI keyless free tier caps (S3 / R04) — admission matrix,
-// persistence across restart, owner bypass, legacy denial,
-// concurrency, burst, awake/token budgets, upstream breaker.
+// FreeAI keyless free tier caps — NO TURN LIMIT (owner order
+// 2026-12-14): admission matrix, persistence, owner bypass,
+// legacy denial, concurrency 1, owner priority, upstream
+// breaker. Turn/build/burst/token/awake counts never refuse.
 //
 // Run: npx tsx server/agent/__tests__/test-free-tier-caps.ts
 import assert from 'node:assert';
@@ -99,23 +100,17 @@ function main(): void {
     assert.equal(refused.code, 'FREE_TIER_DISABLED');
   });
 
-  check('half-rollout defaults (R04)', () => {
+  check('no turn limit: config carries no turn/build/burst/token/awake caps', () => {
     setup();
     delete process.env.FREE_TIER_AWAKE_TAIL_MS;
-    const cfg = freeTierCapsConfig();
+    const cfg = freeTierCapsConfig() as unknown as Record<string, unknown>;
     assert.equal(cfg.concurrency, 1);
-    assert.equal(cfg.dailyTurns, 100);
-    assert.equal(cfg.dailyBuilds, 20);
-    assert.equal(cfg.dailyTokens, 2_000_000);
-    assert.equal(cfg.pairingTurnsPerDay, 20);
-    assert.equal(cfg.pairingBuildsPerDay, 3);
-    assert.equal(cfg.pairingBurstPer10Min, 4);
-    assert.equal(cfg.ipTurnsPerDay, 60);
-    assert.equal(cfg.ipBuildsPerDay, 8);
-    assert.equal(cfg.ipBurstPer10Min, 12);
-    assert.equal(cfg.uidTurnsPerDay, 30);
-    assert.equal(cfg.uidBuildsPerDay, 5);
-    assert.equal(cfg.awakeApiMsPerDay, 2 * 3_600_000);
+    for (const gone of ['dailyTurns', 'dailyBuilds', 'dailyTokens', 'pairingTurnsPerDay',
+      'pairingBuildsPerDay', 'pairingBurstPer10Min', 'ipTurnsPerDay', 'ipBuildsPerDay',
+      'ipBurstPer10Min', 'uidTurnsPerDay', 'uidBuildsPerDay', 'awakeApiMsPerDay',
+      'awakeMsPerMonth']) {
+      assert.equal(cfg[gone], undefined, `${gone} must be gone`);
+    }
     assert.equal(cfg.awakeWorkerMsPerDay, 0.5 * 3_600_000);
   });
 
@@ -125,6 +120,10 @@ function main(): void {
     assert.equal(shouldApplyFreeTierCaps({ enabled: true, isOwner: false, isAdmin: false, hasOwnKeys: true }), false);
     assert.equal(shouldApplyFreeTierCaps({ enabled: false, isOwner: false, isAdmin: false, hasOwnKeys: false }), false);
     assert.equal(shouldApplyFreeTierCaps({ enabled: true, isOwner: false, isAdmin: false, hasOwnKeys: false }), true);
+    // Toggle opt-in: key holder enters free tier; owner/admin never.
+    assert.equal(shouldApplyFreeTierCaps({ enabled: true, isOwner: false, isAdmin: false, hasOwnKeys: true, useFreeLanesOptIn: true }), true);
+    assert.equal(shouldApplyFreeTierCaps({ enabled: true, isOwner: true, isAdmin: false, hasOwnKeys: true, useFreeLanesOptIn: true }), false);
+    assert.equal(shouldApplyFreeTierCaps({ enabled: true, isOwner: false, isAdmin: true, hasOwnKeys: true, useFreeLanesOptIn: true }), false);
   });
 
   check('legacy cookie-less denied (never owner scope via free tier)', () => {
@@ -138,54 +137,32 @@ function main(): void {
     assert.equal(freeTierUsageSnapshot({ nowMs: T0 }).turns, 0);
   });
 
-  check('per-pairing daily cap + Bengali reset/upsell message', () => {
-    setup({ FREE_TIER_PAIRING_TURNS_DAY: '2', FREE_TIER_PAIRING_BURST_10MIN: '99', FREE_TIER_CONCURRENCY: '9' });
-    releaseFreeSlot(admitOk({ pairingId: PAIR_A, ip: '1.1.1.1' }), { nowMs: T0 });
-    releaseFreeSlot(admitOk({ pairingId: PAIR_A, ip: '1.1.1.1' }), { nowMs: T0 });
-    const refused = admitFreeTurn({ pairingId: PAIR_A, ip: '1.1.1.1' }, { nowMs: T0 });
-    assert.equal(refused.code, 'FREE_TIER_DAILY_CAP');
-    assert.match(refused.messageBn ?? '', /রাত ১২টা/);
-    assert.match(refused.messageBn ?? '', /API key/);
-    assert.ok((refused.retryAfterSeconds ?? 0) > 0);
-    // Refusal consumed no budget; another pairing still admitted.
-    assert.equal(freeTierUsageSnapshot({ nowMs: T0 }).turns, 2);
-    releaseFreeSlot(admitOk({ pairingId: PAIR_B, ip: '2.2.2.2' }), { nowMs: T0 });
-  });
-
-  check('build cap separate from chat', () => {
-    setup({ FREE_TIER_PAIRING_BUILDS_DAY: '1', FREE_TIER_PAIRING_BURST_10MIN: '99', FREE_TIER_CONCURRENCY: '9' });
-    releaseFreeSlot(admitOk({ pairingId: PAIR_A, ip: '1.1.1.1', isBuild: true }), { nowMs: T0 });
-    const refused = admitFreeTurn({ pairingId: PAIR_A, ip: '1.1.1.1', isBuild: true }, { nowMs: T0 });
-    assert.equal(refused.code, 'FREE_TIER_BUILD_CAP');
-    releaseFreeSlot(admitOk({ pairingId: PAIR_A, ip: '1.1.1.1', isBuild: false }), { nowMs: T0 });
-  });
-
-  check('per-IP cap bounds pairing-minting (CGNAT bucket)', () => {
-    setup({ FREE_TIER_IP_TURNS_DAY: '2', FREE_TIER_IP_BURST_10MIN: '99', FREE_TIER_PAIRING_BURST_10MIN: '99', FREE_TIER_CONCURRENCY: '9' });
-    releaseFreeSlot(admitOk({ pairingId: PAIR_A, ip: '9.9.9.9' }), { nowMs: T0 });
-    releaseFreeSlot(admitOk({ pairingId: PAIR_B, ip: '9.9.9.9' }), { nowMs: T0 });
-    assert.equal(admitFreeTurn({ pairingId: PAIR_C, ip: '9.9.9.9' }, { nowMs: T0 }).code, 'FREE_TIER_DAILY_CAP');
-    releaseFreeSlot(admitOk({ pairingId: PAIR_C, ip: '8.8.8.8' }), { nowMs: T0 });
-  });
-
-  check('signed-in uid bucket applies across pairings', () => {
-    setup({ FREE_TIER_UID_TURNS_DAY: '1', FREE_TIER_PAIRING_BURST_10MIN: '99', FREE_TIER_IP_BURST_10MIN: '99', FREE_TIER_CONCURRENCY: '9' });
-    releaseFreeSlot(admitOk({ pairingId: PAIR_A, ip: '1.1.1.1', uid: 'uid-1' }), { nowMs: T0 });
-    assert.equal(
-      admitFreeTurn({ pairingId: PAIR_B, ip: '2.2.2.2', uid: 'uid-1' }, { nowMs: T0 }).code,
-      'FREE_TIER_DAILY_CAP',
-    );
-    releaseFreeSlot(admitOk({ pairingId: PAIR_B, ip: '2.2.2.2', uid: 'uid-2' }), { nowMs: T0 });
-  });
-
-  check('burst 4/10min shape: refused in window, allowed after', () => {
-    setup({ FREE_TIER_PAIRING_BURST_10MIN: '2', FREE_TIER_IP_BURST_10MIN: '99', FREE_TIER_CONCURRENCY: '9' });
-    releaseFreeSlot(admitOk({ pairingId: PAIR_A, ip: '1.1.1.1' }), { nowMs: T0 });
-    releaseFreeSlot(admitOk({ pairingId: PAIR_A, ip: '1.1.1.1' }), { nowMs: T0 });
-    const refused = admitFreeTurn({ pairingId: PAIR_A, ip: '1.1.1.1' }, { nowMs: T0 });
-    assert.equal(refused.code, 'FREE_TIER_BUSY');
-    assert.ok((refused.retryAfterSeconds ?? 0) > 0);
-    releaseFreeSlot(admitOk({ pairingId: PAIR_A, ip: '1.1.1.1' }, T0 + 11 * 60_000), { nowMs: T0 + 11 * 60_000 });
+  check('NO TURN LIMIT: pairing/IP/uid/build/burst counts never refuse', () => {
+    // Even with the old cap env vars set tiny, they are ignored.
+    setup({
+      FREE_TIER_DAILY_TURNS: '1', FREE_TIER_DAILY_BUILDS: '1',
+      FREE_TIER_PAIRING_TURNS_DAY: '1', FREE_TIER_PAIRING_BUILDS_DAY: '1',
+      FREE_TIER_PAIRING_BURST_10MIN: '1', FREE_TIER_IP_TURNS_DAY: '1',
+      FREE_TIER_IP_BUILDS_DAY: '1', FREE_TIER_IP_BURST_10MIN: '1',
+      FREE_TIER_UID_TURNS_DAY: '1', FREE_TIER_UID_BUILDS_DAY: '1',
+      FREE_TIER_DAILY_TOKENS: '1', FREE_TIER_AWAKE_HOURS_DAY: '0',
+      FREE_TIER_AWAKE_HOURS_MONTH: '0',
+    });
+    // 150 turns same pairing/IP/uid, mixed builds, back-to-back
+    // (burst would have refused at 1; global cap at 100).
+    for (let i = 0; i < 150; i += 1) {
+      releaseFreeSlot(
+        admitOk({ pairingId: PAIR_A, ip: '1.1.1.1', uid: 'uid-1', isBuild: i % 2 === 0 }),
+        { nowMs: T0 },
+      );
+    }
+    const snap = freeTierUsageSnapshot({ nowMs: T0 });
+    assert.equal(snap.turns, 150, 'metrics still count');
+    assert.equal(snap.builds, 75);
+    // Token spend past the old daily token cap does not close it.
+    const slot = admitOk({ pairingId: PAIR_B, ip: '2.2.2.2' });
+    recordFreeTurnUsage({ pairingId: PAIR_B, ip: '2.2.2.2', tokens: 10_000_000, slotId: slot }, { nowMs: T0 });
+    releaseFreeSlot(admitOk({ pairingId: PAIR_C, ip: '3.3.3.3', isBuild: true }), { nowMs: T0 });
   });
 
   check('global concurrency 1 + per-pairing concurrency + idempotent release', () => {
@@ -214,33 +191,12 @@ function main(): void {
     releaseFreeSlot(admitOk({ pairingId: PAIR_A, ip: '1.1.1.1', isBuild: true }), { nowMs: T0 });
   });
 
-  check('global turns/builds/tokens caps close the day', () => {
-    setup({ FREE_TIER_DAILY_TURNS: '2', FREE_TIER_PAIRING_BURST_10MIN: '99', FREE_TIER_IP_BURST_10MIN: '99', FREE_TIER_CONCURRENCY: '9' });
-    releaseFreeSlot(admitOk({ pairingId: PAIR_A, ip: '1.1.1.1' }), { nowMs: T0 });
-    releaseFreeSlot(admitOk({ pairingId: PAIR_B, ip: '2.2.2.2' }), { nowMs: T0 });
-    assert.equal(admitFreeTurn({ pairingId: PAIR_C, ip: '3.3.3.3' }, { nowMs: T0 }).code, 'FREE_TIER_CLOSED_TODAY');
-
-    setup({ FREE_TIER_DAILY_TOKENS: '100', FREE_TIER_PAIRING_BURST_10MIN: '99', FREE_TIER_IP_BURST_10MIN: '99' });
-    const slot = admitOk({ pairingId: PAIR_A, ip: '1.1.1.1' });
-    recordFreeTurnUsage({ pairingId: PAIR_A, ip: '1.1.1.1', tokens: 150, slotId: slot }, { nowMs: T0 });
-    assert.equal(freeTierUsageSnapshot({ nowMs: T0 }).tokens, 150);
-    assert.equal(freeTierUsageSnapshot({ nowMs: T0 }).activeFreeTurns, 0);
-    assert.equal(admitFreeTurn({ pairingId: PAIR_B, ip: '2.2.2.2' }, { nowMs: T0 }).code, 'FREE_TIER_CLOSED_TODAY');
-  });
-
-  check('awake budget: segment charged on release, then closed', () => {
-    setup({
-      FREE_TIER_AWAKE_HOURS_DAY: '0.001', // 3.6 s
-      FREE_TIER_PAIRING_BURST_10MIN: '99',
-      FREE_TIER_IP_BURST_10MIN: '99',
-    });
+  check('awake time is metrics only, never closes admission', () => {
+    setup({ FREE_TIER_AWAKE_HOURS_DAY: '0', FREE_TIER_AWAKE_HOURS_MONTH: '0' });
     const slot = admitOk({ pairingId: PAIR_A, ip: '1.1.1.1' });
     releaseFreeSlot(slot, { nowMs: T0 + 5_000 });
     assert.ok(freeTierUsageSnapshot({ nowMs: T0 }).awakeApiMs >= 5_000);
-    assert.equal(
-      admitFreeTurn({ pairingId: PAIR_B, ip: '2.2.2.2' }, { nowMs: T0 + 6_000 }).code,
-      'FREE_TIER_CLOSED_TODAY',
-    );
+    releaseFreeSlot(admitOk({ pairingId: PAIR_B, ip: '2.2.2.2' }, T0 + 6_000), { nowMs: T0 + 6_000 });
   });
 
   check('worker awake budget gates verify, not builds', () => {
@@ -251,24 +207,21 @@ function main(): void {
   });
 
   check('persistence across restart + hashed identities only', () => {
-    const file = setup({
-      FREE_TIER_PAIRING_TURNS_DAY: '1',
-      FREE_TIER_PAIRING_BURST_10MIN: '99',
-      FREE_TIER_IP_BURST_10MIN: '99',
-    });
+    const file = setup();
     releaseFreeSlot(admitOk({ pairingId: PAIR_A, ip: '5.5.5.5', uid: 'uid-secret-ish' }), { nowMs: T0 });
     const raw = fs.readFileSync(file, 'utf-8');
     assert.ok(!raw.includes(PAIR_A), 'raw pairing id must not be stored');
     assert.ok(!raw.includes('5.5.5.5'), 'raw IP must not be stored');
     assert.ok(!raw.includes('uid-secret-ish'), 'raw uid must not be stored');
     assert.ok(raw.includes('p:'), 'hashed pairing key stored');
-    // Restart simulation: drop in-memory state, reload from file.
+    // Restart simulation: counters reload (metrics), admission
+    // is never refused for count.
     resetFreeTierCapsForTests();
-    assert.equal(
-      admitFreeTurn({ pairingId: PAIR_A, ip: '5.5.5.5', uid: 'uid-secret-ish' }, { nowMs: T0 }).code,
-      'FREE_TIER_DAILY_CAP',
-    );
     assert.equal(freeTierUsageSnapshot({ nowMs: T0 }).turns, 1);
+    releaseFreeSlot(
+      admitOk({ pairingId: PAIR_A, ip: '5.5.5.5', uid: 'uid-secret-ish' }),
+      { nowMs: T0 },
+    );
   });
 
   check('corrupt usage file fails closed, never resets budgets', () => {
@@ -281,30 +234,18 @@ function main(): void {
     );
   });
 
-  check('identity cap fails closed for new identities only', () => {
-    setup({
-      FREE_TIER_MAX_IDENTITIES_DAY: '2', // one pairing + one IP
-      FREE_TIER_PAIRING_BURST_10MIN: '99',
-      FREE_TIER_IP_BURST_10MIN: '99',
-      FREE_TIER_CONCURRENCY: '9',
-    });
+  check('identity metrics bound never refuses a new visitor', () => {
+    setup({ FREE_TIER_MAX_IDENTITIES_DAY: '2' });
     releaseFreeSlot(admitOk({ pairingId: PAIR_A, ip: '1.1.1.1' }), { nowMs: T0 });
-    assert.equal(
-      admitFreeTurn({ pairingId: PAIR_B, ip: '2.2.2.2' }, { nowMs: T0 }).code,
-      'FREE_TIER_CLOSED_TODAY',
-    );
-    releaseFreeSlot(admitOk({ pairingId: PAIR_A, ip: '1.1.1.1' }), { nowMs: T0 });
+    // New pairing+IP past the metrics storage bound: admitted.
+    releaseFreeSlot(admitOk({ pairingId: PAIR_B, ip: '2.2.2.2' }), { nowMs: T0 });
+    releaseFreeSlot(admitOk({ pairingId: PAIR_C, ip: '3.3.3.3' }), { nowMs: T0 });
+    assert.equal(freeTierUsageSnapshot({ nowMs: T0 }).turns, 3);
   });
 
-  check('Dhaka midnight reset', () => {
+  check('Dhaka day key (metrics boundary only)', () => {
     assert.equal(dhakaDayKey(Date.UTC(2026, 11, 13, 17, 59)), '2026-12-13');
     assert.equal(dhakaDayKey(Date.UTC(2026, 11, 13, 18, 1)), '2026-12-14');
-    setup({ FREE_TIER_PAIRING_TURNS_DAY: '1', FREE_TIER_PAIRING_BURST_10MIN: '99', FREE_TIER_IP_BURST_10MIN: '99' });
-    const before = Date.UTC(2026, 11, 13, 17, 59);
-    const after = Date.UTC(2026, 11, 13, 18, 1);
-    releaseFreeSlot(admitOk({ pairingId: PAIR_A, ip: '1.1.1.1' }, before), { nowMs: before });
-    assert.equal(admitFreeTurn({ pairingId: PAIR_A, ip: '1.1.1.1' }, { nowMs: before }).code, 'FREE_TIER_DAILY_CAP');
-    releaseFreeSlot(admitOk({ pairingId: PAIR_A, ip: '1.1.1.1' }, after), { nowMs: after });
   });
 
   check('upstream 429 breaker + 401 self-disable until token rotates', () => {
@@ -334,16 +275,14 @@ function main(): void {
     );
   });
 
-  check('build escalation counts against build budget', () => {
-    setup({ FREE_TIER_PAIRING_BUILDS_DAY: '1', FREE_TIER_PAIRING_BURST_10MIN: '99', FREE_TIER_IP_BURST_10MIN: '99' });
+  check('build escalation is metrics only, never refused for count', () => {
+    setup({ FREE_TIER_PAIRING_BUILDS_DAY: '1' });
     releaseFreeSlot(admitOk({ pairingId: PAIR_A, ip: '1.1.1.1', isBuild: false }), { nowMs: T0 });
-    assert.equal(recordFreeBuildEscalation({ pairingId: PAIR_A, ip: '1.1.1.1' }, { nowMs: T0 }).ok, true);
-    assert.equal(
-      recordFreeBuildEscalation({ pairingId: PAIR_A, ip: '1.1.1.1' }, { nowMs: T0 }).code,
-      'FREE_TIER_BUILD_CAP',
-    );
+    for (let i = 0; i < 20; i += 1) {
+      assert.equal(recordFreeBuildEscalation({ pairingId: PAIR_A, ip: '1.1.1.1' }, { nowMs: T0 }).ok, true);
+    }
     assert.equal(freeTierUsageSnapshot({ nowMs: T0 }).turns, 1);
-    assert.equal(freeTierUsageSnapshot({ nowMs: T0 }).builds, 1);
+    assert.equal(freeTierUsageSnapshot({ nowMs: T0 }).builds, 20);
   });
 
   check('validate + monotonic merge never reset counters', () => {
@@ -390,8 +329,8 @@ function main(): void {
     assert.ok(admitAt > 0 && detachedAt > admitAt, 'admission must run before startDetachedChatTurn');
     assert.ok(serverTs.includes('registerPairing(pairingId, { claimOwnerIfNone: false })'));
     assert.ok(serverTs.includes("app.post('/api/auth/visitor-session'"));
-    assert.ok(serverTs.includes('shouldApplyFreeTierCaps({ enabled: true, isOwner, isAdmin, hasOwnKeys })'));
-    assert.ok(serverTs.includes('hasAnyConfiguredRouterKey({'));
+    assert.ok(serverTs.includes('shouldApplyFreeTierCaps({ enabled: true, isOwner, isAdmin, hasOwnKeys, useFreeLanesOptIn })'));
+    assert.ok(serverTs.includes('hasAnyRouterKey('), 'usable-keys probe (signed-in no usable keys => free)');
     assert.ok(serverTs.includes('freeTier: true, freeTierSlotId: freeSlotId'));
     // Owner claim path untouched: admin-gated claim still present.
     assert.ok(serverTs.includes("claimOwnerIfNone: registryKnown && identity.role === 'admin'"));

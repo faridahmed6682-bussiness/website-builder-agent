@@ -101,7 +101,7 @@ await check('eligibility matrix', () => {
 
 // --- tool allowlist ---------------------------------------------------------
 await check('tool allowlist: file tools only', () => {
-  for (const ok of ['write_to_file', 'view_file', 'list_dir', 'replace_file_content', 'plan', 'ask_question']) {
+  for (const ok of ['write_to_file', 'view_file', 'list_dir', 'replace_file_content', 'plan', 'ask_question', 'generate_image_pollinations', 'web_search']) {
     assert.equal(isFreeTierToolAllowed(ok), true, ok);
   }
   for (const no of [
@@ -109,7 +109,7 @@ await check('tool allowlist: file tools only', () => {
     'deploy_firebase', 'run_command', 'code_execution_sandbox', 'compile_applet',
     'lint_applet', 'run_tests', 'run_build', 'install_applet_dependencies',
     'browser_goto', 'browse_task', 'queue_job', 'omo_coordinate', 'webFetch',
-    'web_search', 'generate_image', 'set_up_firebase', 'cloudsql_execute_sql',
+    'generate_image', 'set_up_firebase', 'cloudsql_execute_sql',
     'gmail_send', 'remind', 'build_site', 'verify_live_preview',
   ]) {
     assert.equal(isFreeTierToolAllowed(no), false, no);

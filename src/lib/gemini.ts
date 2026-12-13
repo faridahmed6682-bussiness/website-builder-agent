@@ -5,10 +5,12 @@ import { DEFAULT_SSE_INACTIVITY_TIMEOUT_MS } from './streamReattach';
 import { parseActionSteps } from './db';
 import {
   freeTierCapMessage,
+  getUseFreeLanes,
   isFreeTierCode,
   parseFreeTierErrorFields,
   type FreeTierCode,
 } from './freeTier';
+import { getFirebaseAuth } from './firebaseClient';
 
 export type { KeyMetadata };
 
@@ -739,6 +741,9 @@ export async function chatWithAI(
       userKeys: localKeys,
       keys: localKeys,
       preferOnlyCustomKeys,
+      // Free-lane opt-in toggle (per user+browser, default off):
+      // server re-validates; owner/admin never enter free tier.
+      useFreeLanes: getUseFreeLanes(getFirebaseAuth()?.currentUser?.uid),
       stickyKeyId,
       selectedModel: options?.selectedModel,
       developerPersona: options?.developerPersona,

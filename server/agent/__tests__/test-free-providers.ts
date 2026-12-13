@@ -265,7 +265,7 @@ await check('owner fencing: eligibility denies owner/admin/has-keys for every la
   assert.equal(freeAi.evaluateFreeTierEligibility({ ...base, isAdmin: true }).reason, 'admin');
   assert.equal(freeAi.evaluateFreeTierEligibility({ ...base, hasConfiguredKeys: true }).reason, 'has-keys');
   const orch = read('server/agent/apiOrchestrator.ts');
-  assert.ok(orch.includes('freeTierCandidate && activePool.every'), 'injection only for free candidates');
+  assert.ok(orch.includes('if (freeTierCandidate) {'), 'injection only for free candidates (pool replaced)');
   assert.ok(orch.includes('!succeeded && !freeTierTurn'), 'no studio/owner fallback on free turns');
 });
 

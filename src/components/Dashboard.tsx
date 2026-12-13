@@ -12,7 +12,7 @@ import { parseJsonSafe } from './SecretsModal';
 import { GoogleSignInButton } from './GoogleSignInButton';
 import type { GoogleAuthState } from '../lib/useGoogleAuth';
 import { getFreshGoogleIdToken } from '../lib/useGoogleAuth';
-import { freeTierBannerCopy, type FreeTierStatus } from '../lib/freeTier';
+import { freeTierBannerCopy, getUseFreeLanes, setUseFreeLanes, type FreeTierStatus } from '../lib/freeTier';
 
 type Tab = 'keys' | 'usage' | 'chain' | 'projects' | 'jobs';
 
@@ -332,6 +332,10 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
   const addingKeyRef = useRef(false);
   const [addingKey, setAddingKey] = useState(false);
   const [tab, setTab] = useState<Tab>('keys');
+  const [useFreeLanes, setUseFreeLanesState] = useState(false);
+  useEffect(() => {
+    setUseFreeLanesState(getUseFreeLanes(googleAuth?.user?.uid));
+  }, [googleAuth?.user?.uid]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -839,6 +843,31 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                   <span className="font-bold">{freeTierBannerCopy(freeTierStatus ?? null, Boolean(googleAuth?.user)).title} — </span>
                   {freeTierBannerCopy(freeTierStatus ?? null, Boolean(googleAuth?.user)).body}
                 </p>
+              )}
+              {googleAuth?.user && googleAuth.user.role !== 'admin'
+                && freeTierStatus?.available !== false && (
+                <div className="flex items-start justify-between gap-3 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 mb-3">
+                  <p className="text-[11px] text-emerald-100/90 leading-relaxed">
+                    <span className="font-bold">ফ্রি লেন ব্যবহার করুন</span> — চালু করলে নিজের key-এর বদলে
+                    ফ্রি মডেল দিয়ে চ্যাট ও ওয়েবসাইট বানানো হবে (টার্নের সীমা নেই, একসঙ্গে একজন ফ্রি
+                    ব্যবহারকারী; কিছু ফ্রি মডেল প্রম্পট শেখার কাজে ব্যবহার করতে পারে, গোপন কোড দেবেন না)।
+                    বন্ধ থাকলে আগের মতোই নিজের key চলবে।
+                  </p>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={useFreeLanes}
+                    aria-label="ফ্রি লেন ব্যবহার করুন"
+                    onClick={() => {
+                      const next = !useFreeLanes;
+                      setUseFreeLanes(googleAuth.user?.uid, next);
+                      setUseFreeLanesState(next);
+                    }}
+                    className={`relative h-6 w-11 flex-shrink-0 rounded-full transition-colors ${useFreeLanes ? 'bg-emerald-500' : 'bg-slate-600'}`}
+                  >
+                    <span className={`absolute top-0.5 h-5 w-5 rounded-full bg-white transition-all ${useFreeLanes ? 'left-[22px]' : 'left-0.5'}`} />
+                  </button>
+                </div>
               )}
               <p className="text-xs text-slate-400 mb-3 leading-relaxed">
                 {googleAuth?.user

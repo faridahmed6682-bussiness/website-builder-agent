@@ -2,7 +2,10 @@
 // cap-hit message handling (slice S4, UI only).
 //
 // The free tier itself is entirely server-side: the server decides
-// eligibility, holds the lane keys and enforces the daily caps.
+// eligibility and holds the lane keys. NO TURN LIMIT (owner order
+// 2026-12-14): no daily message/build limit — only concurrency
+// (one free turn at a time), owner priority, lane availability
+// and the kill switches can make a visitor wait.
 // NOTHING secret ever reaches this file — the only server signal the
 // UI consumes is the optional public status below.
 //
@@ -10,9 +13,9 @@
 // 4182e50 — the UI degrades gracefully without it, see below):
 //   GET /api/free-tier/status  (public, no auth, no secrets)
 //     200 { "freeTierAvailable": boolean,
-//           "dailyLimit": number?,       // free messages/day for this visitor
-//           "remainingToday": number?,   // free messages left today
-//           "resetsAt": string? }        // ISO time of the Dhaka-midnight reset
+//           "dailyLimit": null,          // no turn limit — always null
+//           "remainingToday": null,
+//           "resetsAt": null }
 //   A nested { "freeTier": { "available": boolean, ... } } shape is
 //   also accepted. Until the endpoint exists the fetch 404s, the
 //   status stays null ("unknown") and the banner falls back to the
@@ -143,25 +146,18 @@ export interface FreeTierBannerCopy {
   body: string;
 }
 
-/** Bengali banner copy. Numbers appear ONLY when the server provided
-    them — the client never invents a daily limit. */
+/** Bengali banner copy. No turn limit: the copy says so plainly
+    and never invents a daily limit; the only waits are the
+    one-at-a-time concurrency queue and lane availability. */
 export function freeTierBannerCopy(
   status: FreeTierStatus | null,
   signedIn: boolean,
 ): FreeTierBannerCopy {
-  const limitSentence = status?.dailyLimit !== undefined
-    ? `প্রতিদিন সর্বোচ্চ ${String(status.dailyLimit)}টি ফ্রি মেসেজ পাঠানো যাবে`
-    : 'প্রতিদিনের একটা সীমা আছে';
-  const remainingSentence = status?.remainingToday !== undefined
-    ? ` আজ আর ${String(status.remainingToday)}টি ফ্রি মেসেজ বাকি আছে।`
-    : '';
-  const resetSentence = 'সীমা শেষ হলে ঢাকার সময় রাত ১২টার পর আবার ফ্রি ব্যবহার করা যাবে।';
-  // Lane disclosure: some free lanes (e.g. Kilo Gateway) may
-  // train on prompts — visitors must know before sending code.
+  void status;
   const trainNote = ' কিছু ফ্রি মডেল প্রম্পট শেখার কাজে ব্যবহার করতে পারে, তাই গোপন বা ব্যক্তিগত কোড এখানে দেবেন না।';
   const body = signedIn
-    ? `আপনার অ্যাকাউন্টে এখনো নিজের API key নেই, তাই ফ্রি মডেল দিয়ে চ্যাট ও ওয়েবসাইট বানানো যাচ্ছে। ${limitSentence} — ${resetSentence}${remainingSentence}${trainNote} সীমা ছাড়া ব্যবহার করতে Keys ট্যাবে নিজের ফ্রি API key যোগ করুন।`
-    : `নিজের API key ছাড়াই ফ্রি মডেল দিয়ে এখনই চ্যাট ও ওয়েবসাইট বানাতে পারবেন। ${limitSentence} — ${resetSentence}${remainingSentence}${trainNote} সীমা ছাড়া ব্যবহার করতে Google দিয়ে সাইন ইন করে Keys ট্যাবে নিজের ফ্রি API key যোগ করুন।`;
+    ? `আপনার অ্যাকাউন্টে এখনো নিজের API key নেই, তাই ফ্রি মডেল দিয়ে চ্যাট ও ওয়েবসাইট বানানো যাচ্ছে। ফ্রি টার্নের কোনো সীমা নেই — যত খুশি মেসেজ পাঠাতে পারবেন; শুধু একসঙ্গে একজন ফ্রি ব্যবহারকারী কাজ করতে পারেন, তাই মাঝে মাঝে একটু অপেক্ষা লাগতে পারে।${trainNote} অপেক্ষা ছাড়া ব্যবহার করতে Keys ট্যাবে নিজের ফ্রি API key যোগ করুন।`
+    : `নিজের API key ছাড়াই ফ্রি মডেল দিয়ে এখনই চ্যাট ও ওয়েবসাইট বানাতে পারবেন। ফ্রি টার্নের কোনো সীমা নেই — যত খুশি মেসেজ পাঠাতে পারবেন; শুধু একসঙ্গে একজন ফ্রি ব্যবহারকারী কাজ করতে পারেন, তাই মাঝে মাঝে একটু অপেক্ষা লাগতে পারে।${trainNote} অপেক্ষা ছাড়া ব্যবহার করতে Google দিয়ে সাইন ইন করে Keys ট্যাবে নিজের ফ্রি API key যোগ করুন।`;
   return { title: 'ফ্রি টিয়ার চালু আছে', body };
 }
 
@@ -170,14 +166,15 @@ export function freeTierBannerCopy(
     states the reset, offers the own-key path; never mentions IPs,
     bots, status codes or upstream names. */
 const FREE_TIER_CAP_MESSAGES: Record<FreeTierCode, string> = {
+  // Legacy codes: no turn/build cap emits them any more.
   FREE_TIER_DAILY_CAP:
-    'আজকের ফ্রি মেসেজ শেষ হয়ে গেছে। আগামীকাল (ঢাকার সময় রাত ১২টার পর) আবার ফ্রি ব্যবহার করতে পারবেন। এখনই চালিয়ে যেতে চাইলে Keys ট্যাবে নিজের ফ্রি API key যোগ করুন — তাহলে কোনো সীমা থাকবে না।',
+    'ফ্রি সার্ভিস এখন সাময়িকভাবে ব্যস্ত আছে। একটু পর আবার চেষ্টা করুন — ফ্রি মেসেজের কোনো দৈনিক সীমা নেই।',
   FREE_TIER_BUILD_CAP:
-    'আজকের ফ্রি ওয়েবসাইট বানানোর সীমা শেষ। চ্যাট এখনো চলবে, আর আগামীকাল আবার ওয়েবসাইট বানাতে পারবেন। Keys ট্যাবে নিজের key যোগ করলে সীমা ছাড়াই বানাতে পারবেন।',
+    'ফ্রি সার্ভিস এখন সাময়িকভাবে ব্যস্ত আছে। একটু পর আবার চেষ্টা করুন — ফ্রি ওয়েবসাইট বানানোর কোনো দৈনিক সীমা নেই।',
   FREE_TIER_BUSY:
     'এখন অনেকেই ফ্রি সার্ভিস ব্যবহার করছেন, একটু ব্যস্ত আছে। ১–২ মিনিট পর আবার চেষ্টা করুন।',
   FREE_TIER_CLOSED_TODAY:
-    'আজকের ফ্রি সার্ভিসের বাজেট শেষ হয়ে গেছে, আগামীকাল আবার খুলবে। Keys ট্যাবে নিজের ফ্রি key যোগ করলে এখনই ব্যবহার করতে পারবেন।',
+    'ফ্রি সার্ভিস এখন সাময়িকভাবে বন্ধ আছে। কিছুক্ষণ পর চেষ্টা করুন — ফ্রি টার্নের কোনো সীমা নেই।',
   FREE_TIER_UPSTREAM_DOWN:
     'ফ্রি সার্ভিস এখন সাময়িকভাবে বন্ধ আছে। কিছুক্ষণ পর চেষ্টা করুন, অথবা Keys ট্যাবে নিজের key যোগ করে এখনই চালিয়ে যান।',
   FREE_TIER_PAIRING_REQUIRED:
@@ -213,4 +210,43 @@ export function parseFreeTierErrorFields(payload: unknown): FreeTierErrorFields 
 /** True for an Error tagged by gemini.ts as a free-tier refusal. */
 export function isFreeTierCapError(err: unknown): err is Error & { freeTierCode: FreeTierCode } {
   return isRecord(err) && isFreeTierCode(err.freeTierCode);
+}
+
+// ---------------------------------------------------------------------------
+// Free-lane opt-in toggle (owner order 2026-12-14): a signed-in key
+// holder may choose free lanes instead of own keys. Default OFF
+// (existing behaviour unchanged), stored per user+browser
+// (localStorage key scoped by Firebase uid). The server re-validates
+// every turn: owner/admin never enter the free tier, and free-turn
+// tool fencing applies whenever a free lane serves the turn.
+// ---------------------------------------------------------------------------
+
+export function freeLanesToggleKey(uid: string): string {
+  return `nexus_use_free_lanes:${uid}`;
+}
+
+export function getUseFreeLanes(
+  uid: string | null | undefined,
+  storage: Pick<Storage, 'getItem'> | undefined =
+    typeof localStorage !== 'undefined' ? localStorage : undefined,
+): boolean {
+  if (!uid || !storage) return false;
+  try {
+    return storage.getItem(freeLanesToggleKey(uid)) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function setUseFreeLanes(
+  uid: string | null | undefined,
+  on: boolean,
+  storage: Pick<Storage, 'setItem' | 'removeItem'> | undefined =
+    typeof localStorage !== 'undefined' ? localStorage : undefined,
+): void {
+  if (!uid || !storage) return;
+  try {
+    if (on) storage.setItem(freeLanesToggleKey(uid), '1');
+    else storage.removeItem(freeLanesToggleKey(uid));
+  } catch { /* blocked storage — toggle simply does not persist */ }
 }

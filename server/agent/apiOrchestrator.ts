@@ -9588,6 +9588,12 @@ export interface OrchestratedChatRequest {
    * restart-resumed turns re-admit in the orchestrator). */
   freeTier?: boolean;
   freeTierSlotId?: string;
+  /** Client toggle (signed-in key holder opts into free lanes
+   * instead of own keys; default off/absent). A preference only —
+   * the server re-validates owner/admin/job/legacy and applies
+   * free-turn tool fencing whenever a free lane serves the turn;
+   * it never grants owner tools/MCP/GitHub. */
+  useFreeLanes?: boolean;
   /** Whether route admission already charged the build budget. */
   freeTierIsBuild?: boolean;
   /** Raw Firebase ID token for this turn, set server-side from the
@@ -10558,6 +10564,11 @@ export async function handleOrchestratedChat(
     const clientKeys = reqUserKeys || reqKeys || [];
     const hasClientKeys = clientKeys.some((k) => Boolean(k && k.isActive && k.apiKey));
     const hasStudioEnvKey = Boolean(process.env.GEMINI_API_KEY) && !preferOnlyCustomKeys;
+    // Owner orders 2026-12-14: signed-in non-owner with no USABLE
+    // own keys = free lanes like keyless; key holder may opt in
+    // (useFreeLanes toggle, default off) to free-first. Owner/
+    // admin/job/legacy never enter; fencing applies on free turns.
+    const useFreeLanesOptIn = req.useFreeLanes === true;
     const preliminary = evaluateFreeTierEligibility({
       configured: true,
       pairingId: req.pairingId ?? null,
@@ -10565,24 +10576,32 @@ export async function handleOrchestratedChat(
       isOwner: isOwnerPairing(req.pairingId ?? null),
       isAdmin: false,
       hasConfiguredKeys: hasClientKeys || hasStudioEnvKey,
+      hasUsableOwnKeys: hasClientKeys || hasStudioEnvKey,
+      useFreeLanesOptIn,
       poolReadFailed: false,
       isJob: Boolean(req.jobId),
     });
-    if (preliminary.eligible) {
-      let hasConfiguredKeys = false;
+    if (preliminary.eligible || useFreeLanesOptIn) {
+      let hasConfiguredKeys = hasClientKeys || hasStudioEnvKey;
+      let hasUsableOwnKeys = hasClientKeys || hasStudioEnvKey;
       let poolReadFailed = false;
       let isAdmin = false;
       try {
-        hasConfiguredKeys = await hasAnyConfiguredRouterKey({
-          ownerKey: turnOwnerKey,
-          googleSub: turnGoogleSub ?? null,
-        });
+        const [configured, usable] = await Promise.all([
+          hasAnyConfiguredRouterKey({
+            ownerKey: turnOwnerKey,
+            googleSub: turnGoogleSub ?? null,
+          }),
+          hasAnyRouterKey(undefined, turnOwnerKey, turnGoogleSub ?? null),
+        ]);
+        hasConfiguredKeys = hasConfiguredKeys || configured;
+        hasUsableOwnKeys = hasUsableOwnKeys || usable;
       } catch {
         // KEY_POOL_READ_FAILED (or any probe failure): never free
         // tier; the normal path surfaces the honest pool error.
         poolReadFailed = true;
       }
-      if (!poolReadFailed && !hasConfiguredKeys && turnGoogleSub && req.pairingId) {
+      if (!poolReadFailed && turnGoogleSub && req.pairingId) {
         try {
           const identity = await getGoogleIdentity(req.pairingId);
           // Role counts only when the slot identity IS this turn's
@@ -10599,6 +10618,8 @@ export async function handleOrchestratedChat(
         isOwner: isOwnerPairing(req.pairingId ?? null),
         isAdmin,
         hasConfiguredKeys,
+        hasUsableOwnKeys,
+        useFreeLanesOptIn,
         poolReadFailed,
         isJob: Boolean(req.jobId),
       }).eligible;
@@ -11964,7 +11985,13 @@ BUILD A SIMILAR SITE (INSPIRED-BY, NEVER A COPY):
     }
   }
 
-  if (freeTierCandidate && activePool.every((k) => k.id === 'env-freellmapi')) {
+  // Free candidate (keyless, signed-in no usable keys, or toggle
+  // opt-in): the synthetic free-lane pool REPLACES the whole active
+  // pool — own keys are never mixed into a free turn, and fencing
+  // (freeTierTurn/execCtx) applies. Admission refusal empties the
+  // pool so the turn shows the free refusal, never an own-key run
+  // the user opted out of / has no usable key for.
+  if (freeTierCandidate) {
     if (await admitFreeTierOnce(isBuildTurn)) {
       // Generic lanes: native-tool coding models only, priority
       // order (Kilo last — may train on prompts, labelled in its

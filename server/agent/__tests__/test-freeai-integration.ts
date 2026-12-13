@@ -59,7 +59,7 @@ function setup(overrides: Record<string, string> = {}): void {
 const PAIR = 'a'.repeat(32);
 
 // --- public status (S4 contract) -------------------------------------------
-await check('status: no lane configured => unavailable; enabled => limit/remaining/reset', () => {
+await check('status: no lane configured => unavailable; enabled => NO TURN LIMIT nulls', () => {
   setup();
   delete process.env.FREEAI_API_TOKEN;
   // Keyless lanes would keep the tier up; park them to pin the
@@ -73,9 +73,9 @@ await check('status: no lane configured => unavailable; enabled => limit/remaini
   setup();
   const on = freeTierVisitorStatus({ pairingId: PAIR, ip: '1.2.3.4', uid: null }, { nowMs: T0 });
   assert.equal(on.available, true);
-  assert.equal(on.dailyLimit, 20);
-  assert.equal(on.remainingToday, 20);
-  assert.ok(!Number.isNaN(Date.parse(on.resetsAt)));
+  assert.equal(on.dailyLimit, null);
+  assert.equal(on.remainingToday, null);
+  assert.equal(on.resetsAt, null);
   // The exact payload server.ts sends parses in the S4 UI helper.
   const parsed = parseFreeTierStatus({
     freeTierAvailable: on.available,
@@ -83,10 +83,10 @@ await check('status: no lane configured => unavailable; enabled => limit/remaini
     remainingToday: on.remainingToday,
     resetsAt: on.resetsAt,
   });
-  assert.deepEqual(parsed, { available: true, dailyLimit: 20, remainingToday: 20, resetsAt: on.resetsAt });
+  assert.deepEqual(parsed, { available: true });
 });
 
-await check('status: remaining decrements per admission; breaker closes the tier', () => {
+await check('status: admission never decrements a limit; breaker closes the tier', () => {
   // FreeAI-only isolation: with other lanes up the tier stays
   // open on surviving lanes (per-lane breaker).
   setup({ FREE_PROVIDER_KILO_ENABLED: 'false', FREE_PROVIDER_UNCLOSEAI_ENABLED: 'false',
@@ -94,7 +94,8 @@ await check('status: remaining decrements per admission; breaker closes the tier
   const admission = admitFreeTurn({ pairingId: PAIR, ip: '1.2.3.4', uid: null, isBuild: false }, { nowMs: T0 });
   assert.equal(admission.ok, true);
   const after = freeTierVisitorStatus({ pairingId: PAIR, ip: '1.2.3.4', uid: null }, { nowMs: T0 });
-  assert.equal(after.remainingToday, 19);
+  assert.equal(after.remainingToday, null);
+  assert.equal(after.available, true);
   releaseFreeSlot(admission.slotId);
   noteFreeTierUpstreamFailure({ status: 429, retryAfterSeconds: 600 }, { nowMs: T0 });
   const closed = freeTierVisitorStatus({ pairingId: PAIR, ip: '1.2.3.4', uid: null }, { nowMs: T0 });
@@ -117,19 +118,17 @@ await check('route admission + usage record charges exactly once, slot release i
   assert.equal(snap.activeFreeTurns, 0);
 });
 
-await check('build escalation charges build budget only, refusal carries {code,messageBn}', () => {
+await check('build escalation is metrics only, never refused for count', () => {
   setup({ FREE_TIER_PAIRING_BUILDS_DAY: '1' });
   const admission = admitFreeTurn({ pairingId: PAIR, ip: '1.2.3.4', uid: null, isBuild: false }, { nowMs: T0 });
   assert.equal(admission.ok, true);
   const esc = recordFreeBuildEscalation({ pairingId: PAIR, ip: '1.2.3.4', uid: null, isBuild: true }, { nowMs: T0 });
   assert.equal(esc.ok, true);
   const esc2 = recordFreeBuildEscalation({ pairingId: PAIR, ip: '1.2.3.4', uid: null, isBuild: true }, { nowMs: T0 });
-  assert.equal(esc2.ok, false);
-  assert.equal(esc2.code, 'FREE_TIER_BUILD_CAP');
-  assert.ok(esc2.messageBn && esc2.messageBn.length > 0);
+  assert.equal(esc2.ok, true, 'no build cap');
   const snap = freeTierUsageSnapshot({ nowMs: T0 });
   assert.equal(snap.turns, 1);
-  assert.equal(snap.builds, 1);
+  assert.equal(snap.builds, 2);
   releaseFreeSlot(admission.slotId);
 });
 
@@ -201,6 +200,13 @@ await check('no owner-pool fallback: studio fallback and escalation stay off fre
   assert.equal(evaluateFreeTierEligibility({ ...base, isOwner: true }).eligible, false);
   assert.equal(evaluateFreeTierEligibility({ ...base, isAdmin: true }).eligible, false);
   assert.equal(evaluateFreeTierEligibility({ ...base, hasConfiguredKeys: true }).eligible, false);
+  // Signed-in, keys configured but none usable => free lanes.
+  assert.equal(evaluateFreeTierEligibility({ ...base, hasConfiguredKeys: true, hasUsableOwnKeys: false }).eligible, true);
+  // Toggle opt-in with usable keys => free; owner/admin still denied.
+  assert.equal(evaluateFreeTierEligibility({ ...base, hasConfiguredKeys: true, hasUsableOwnKeys: true, useFreeLanesOptIn: true }).eligible, true);
+  assert.equal(evaluateFreeTierEligibility({ ...base, isOwner: true, useFreeLanesOptIn: true }).eligible, false);
+  assert.equal(evaluateFreeTierEligibility({ ...base, isAdmin: true, useFreeLanesOptIn: true }).eligible, false);
+  assert.equal(evaluateFreeTierEligibility({ ...base, isJob: true, useFreeLanesOptIn: true }).eligible, false);
   assert.equal(evaluateFreeTierEligibility({ ...base, pairingId: null, ownerKey: 'legacy' }).eligible, false);
   assert.equal(evaluateFreeTierEligibility({ ...base, configured: false }).eligible, false);
 });

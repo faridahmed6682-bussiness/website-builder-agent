@@ -155,13 +155,15 @@ check('banner copy: Bengali, free models + train disclosure, sign-in + Keys path
   assert.ok(copy.body.includes('প্রম্পট শেখার'), 'train-on-prompts disclosure');
   assert.ok(copy.body.includes('সাইন ইন'));
   assert.ok(copy.body.includes('Keys ট্যাবে'));
-  assert.ok(!/\d/.test(copy.body.replace('রাত ১২টা', '')), 'no invented numbers without server data');
+  assert.ok(copy.body.includes('কোনো সীমা নেই'), 'no turn limit stated');
+  assert.ok(!/\d/.test(copy.body), 'no invented numbers');
 });
 
-check('banner copy: server numbers shown when provided', () => {
+check('banner copy: NO TURN LIMIT, server numbers never shown as a limit', () => {
   const copy = freeTierBannerCopy({ available: true, dailyLimit: 20, remainingToday: 7 }, false);
-  assert.ok(copy.body.includes('20টি'));
-  assert.ok(copy.body.includes('7টি'));
+  assert.ok(copy.body.includes('কোনো সীমা নেই'), 'no-limit promise');
+  assert.ok(!copy.body.includes('20টি') && !copy.body.includes('7টি'), 'no daily-limit numbers');
+  assert.ok(!copy.body.includes('রাত ১২টা'), 'no reset promise');
 });
 
 check('banner copy: signed-in variant drops the sign-in prompt', () => {
@@ -178,8 +180,8 @@ check('every refusal code has a Bengali fallback with the own-key path or retry'
     assert.ok(/[\u0980-\u09FF]/.test(msg), `${code} fallback is Bengali`);
     assert.ok(!msg.includes('429') && !msg.includes('FreeAI'), `${code} leaks no status/upstream`);
   }
-  assert.ok(freeTierCapMessage('FREE_TIER_DAILY_CAP').includes('Keys ট্যাবে'));
-  assert.ok(freeTierCapMessage('FREE_TIER_DAILY_CAP').includes('রাত ১২টা'));
+  assert.ok(freeTierCapMessage('FREE_TIER_DAILY_CAP').includes('কোনো দৈনিক সীমা নেই'));
+  assert.ok(!freeTierCapMessage('FREE_TIER_DAILY_CAP').includes('রাত ১২টা'));
 });
 
 check('server messageBn always wins over the local fallback', () => {
