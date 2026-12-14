@@ -865,7 +865,7 @@ await check('R2-P1-S03-L4: reasoning-effort 400 retry counts one attempt per mod
 });
 
 await check('ORC-L4: OpenRouter attempts do not park the model; served count still does', () => {
-  setCatalogIdsForTests(['test-or-model:free', 'test-plain-model']);
+  setCatalogIdsForTests(['test-or-model:free', 'qwen/qwen3.8-27b']);
   resetOpenRouterPoolDayForTests();
   try {
     // 50 attempts on the OpenRouter model, clock advanced 61s each so
@@ -879,18 +879,18 @@ await check('ORC-L4: OpenRouter attempts do not park the model; served count sti
     // the bug this slice fixes. A plain (freellmapi) model with the
     // same 50 attempts stays in the chain; 50 SERVED requests park it.
     for (let i = 0; i < 50; i++) {
-      noteModelAttempt('test-plain-model');
+      noteModelAttempt('qwen/qwen3.8-27b');
       fakeNow += 61_000;
     }
     const chain = getChainForTask('chat', undefined, 40).map((e) => e.model);
     assert.ok(chain.includes('test-or-model:free'), `OpenRouter model must stay in the chain after 50 attempts, got ${JSON.stringify(chain)}`);
-    assert.ok(chain.includes('test-plain-model'), 'non-OpenRouter model must also stay in the chain after 50 bare attempts (S04 M5: attempts do not burn the served budget)');
-    for (let i = 0; i < 50; i++) {
-      recordModelSuccess('test-plain-model');
+    assert.ok(chain.includes('qwen/qwen3.8-27b'), 'non-OpenRouter model must also stay in the chain after 50 bare attempts (S04 M5: attempts do not burn the served budget)');
+    for (let i = 0; i < 1000; i++) { // Groq cap 1000/day (B03-M4 allowlisted id)
+      recordModelSuccess('qwen/qwen3.8-27b');
       fakeNow += 61_000;
     }
     const chainCapped = getChainForTask('chat', undefined, 40).map((e) => e.model);
-    assert.ok(!chainCapped.includes('test-plain-model'), 'non-OpenRouter model must park at its 50/day cap after 50 served requests');
+    assert.ok(!chainCapped.includes('qwen/qwen3.8-27b'), 'non-OpenRouter model must park at its 1000/day cap after 1000 served requests');
     // But 50 SERVED OpenRouter requests exhaust the persisted pool.
     for (let i = 0; i < 50; i++) noteOpenRouterServedRequest();
     assert.equal(openRouterPoolCountForTests(), 50);
