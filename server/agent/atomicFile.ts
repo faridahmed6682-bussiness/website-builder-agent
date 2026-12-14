@@ -74,7 +74,10 @@ export async function readFileHead(file: string, maxBytes: number): Promise<stri
  * fails, caller must NOT overwrite (M1). */
 export function preserveCorruptFile(file: string): string | null {
   try {
-    if (!fs.existsSync(file)) return null;
+    // Only a regular file can be corrupt JSON — a directory at the
+    // path is a persist obstacle that must stay put (moving it aside
+    // silently turned a failed save into a successful one).
+    if (!fs.statSync(file).isFile()) return null;
     const backup = `${file}.corrupt-${String(Date.now())}-${crypto.randomBytes(3).toString('hex')}`;
     fs.renameSync(file, backup);
     pruneCorruptBackups(file, 3);

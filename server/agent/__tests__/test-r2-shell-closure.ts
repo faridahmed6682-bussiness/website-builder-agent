@@ -318,7 +318,6 @@ async function api(
   body?: Record<string, unknown>,
 ): Promise<ApiOut> {
   const headers: Record<string, string> = {
-    Authorization: `Bearer ${TOKEN}`,
     'Content-Type': 'application/json',
     'X-Forwarded-For': actorIp(pairingId),
   };
@@ -340,7 +339,7 @@ async function apiGet(
   route: string,
   pairingId: string | null,
 ): Promise<ApiOut> {
-  const headers: Record<string, string> = { Authorization: `Bearer ${TOKEN}`, 'X-Forwarded-For': actorIp(pairingId) };
+  const headers: Record<string, string> = { 'X-Forwarded-For': actorIp(pairingId) }; // no Bearer: B01-L8 invalid Bearer fail-closes 503
   if (pairingId) headers.Cookie = `nexus_pair_id=${pairingId}`;
   const res = await fetch(`${base}${route}`, { method: 'GET', headers });
   const text = await res.text();

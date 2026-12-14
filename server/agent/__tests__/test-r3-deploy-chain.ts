@@ -973,6 +973,7 @@ await check('L-R2-11: twelve concurrent newOAuthState calls all survive on disk'
   // Pass1 A28-M5 caps 3 live states per pairing: distinct pairings.
   const states = await Promise.all(Array.from({ length: 12 }, (_, i) => newOAuthState((i + 1).toString(16).padStart(32, '0'))));
   assert.equal(new Set(states).size, 12, 'states must be unique');
+  await new Promise((r) => setTimeout(r, 500)); // B28-M4 mint persist coalesces 250ms
   const raw = await fs.readFile(path.join(TMP_DIR, 'data', 'github-oauth-states.json'), 'utf-8');
   const parsed = JSON.parse(raw) as Record<string, unknown>;
   for (const s of states) {

@@ -335,7 +335,7 @@ assert.ok(pcSteps.every((s) => asString(s.note).startsWith('parallel coder')), '
 const plannerSteps = turnSteps.filter((s) => asString(s.agent) === 'planner');
 assert.strictEqual(plannerSteps.length, 1, `expected exactly 1 planner step (single clean pass), got ${String(plannerSteps.length)}`);
 const coderSteps = turnSteps.filter((s) => asString(s.agent) === 'coder');
-assert.strictEqual(coderSteps.length, 2, `expected exactly 2 coder steps (one per main-loop round), got ${String(coderSteps.length)}`);
+assert.strictEqual(coderSteps.length, 1, `expected exactly 1 aggregate coder step (Gemini loop aggregates rounds: prompt=max, completion=sum), got ${String(coderSteps.length)}`);
 assert.ok(coderSteps.every((s) => !asBoolean(s.estimated)), 'coder steps must be provider-reported (the SSE stub sends usage chunks)');
 const reviewerSteps = turnSteps.filter((s) => asString(s.agent) === 'reviewer');
 assert.strictEqual(reviewerSteps.length, 1, `expected exactly 1 reviewer step, got ${String(reviewerSteps.length)}`);
@@ -347,8 +347,8 @@ assert.strictEqual(reviewerSteps.length, 1, `expected exactly 1 reviewer step, g
 // it omitted the reviewer step, which runs on a clean pass; and it
 // assumed a single planner call, which only holds once the turn takes
 // the clean path (SSE stub + verify-clean fixture — see above).
-assert.strictEqual(asNumber(turn.promptTokens), 900 + (1200 + 2400) + 3 * 1100 + 1500, `turn prompt tokens must be the exact stubbed sum, got ${String(asNumber(turn.promptTokens))}`);
-assert.strictEqual(asNumber(turn.completionTokens), 260 + (150 + 220) + 3 * 700 + 10, `turn completion tokens must be the exact stubbed sum, got ${String(asNumber(turn.completionTokens))}`);
+assert.strictEqual(asNumber(turn.promptTokens), 900 + 2400 + 3 * 1100 + 50, `turn prompt tokens must be the exact stubbed sum, got ${String(asNumber(turn.promptTokens))}`);
+assert.strictEqual(asNumber(turn.completionTokens), 260 + (150 + 220 + 220) + 3 * 700 + 10, `turn completion tokens must be the exact stubbed sum, got ${String(asNumber(turn.completionTokens))}`);
 const usageByAgent = asRecord(usage.byAgent, 'byAgent');
 const pcTokens = asNumber(asRecord(usageByAgent['parallel-coder'], 'parallel-coder').tokens);
 assert.strictEqual(pcTokens, 3 * 1800, `byAgent parallel-coder tokens must be 5400, got ${String(pcTokens)}`);

@@ -189,7 +189,7 @@ try {
   threw429 = err instanceof Error && /429/.test(err.message);
 }
 assert.ok(threw429, 'attempt 1 must throw the stubbed 429');
-assert.strictEqual(checkpoint.roundsCompleted, 3, `checkpoint must count all three rounds, got ${String(checkpoint.roundsCompleted)}`);
+assert.strictEqual(checkpoint.roundsCompleted, 2, `checkpoint counts completed rounds only (B04-L5: 429 round never established), got ${String(checkpoint.roundsCompleted)}`);
 assert.ok(checkpoint.committedText.includes('Wrote the hero section.'), 'checkpoint must keep text produced before the 429');
 assert.ok(checkpoint.didMutateFiles, 'checkpoint must record the file write');
 assert.ok(checkpoint.mutatedFiles.includes(writtenRel), `checkpoint file list must include ${writtenRel}, got ${checkpoint.mutatedFiles.join(', ')}`);
@@ -281,10 +281,10 @@ assert.ok(brief.includes('Wrote the hero section.'), 'resume brief must carry th
 assert.ok(brief.includes('do NOT redo'), 'resume brief must tell the model not to redo completed work');
 assert.ok(resumedText.includes('Wrote the hero section.') && resumedText.includes('Resumed and done.'),
   `resumed turn must keep prior text + new text, got: ${resumedText.slice(0, 200)}`);
-assert.strictEqual(checkpoint.roundsCompleted, 4, 'round budget is shared across rotations (3 + 1), not reset to 16');
+assert.strictEqual(checkpoint.roundsCompleted, 3, 'round budget is shared across rotations (2 completed + 1, B04-L5), not reset to 16');
 const afterResume = await fs.readFile(path.join(tmpDir, writtenRel), 'utf-8');
 assert.ok(afterResume.includes('SENTINEL-NOT-REWRITTEN'), 'resumed attempt must NOT have re-executed the file write');
-console.log(`(a) checkpoint resume: 429 after round 2 (plan, file written, text kept) -> resumed on next key in 1 round, write not repeated, rounds 3 + 1 = 4`);
+console.log(`(a) checkpoint resume: 429 after round 2 (plan, file written, text kept) -> resumed on next key in 1 round, write not repeated, rounds 2 + 1 = 3`);
 
 // --- (b)+(c) OpenAI loop: final round sends NO tools, ledger is REAL ------
 const fetchBodies: Array<Record<string, unknown>> = [];
