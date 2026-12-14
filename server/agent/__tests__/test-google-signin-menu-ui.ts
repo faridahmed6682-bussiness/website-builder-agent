@@ -94,7 +94,7 @@ check('hook: no admin email is hardcoded in the client', () => {
   }
 });
 check('hook: sign-out failure stays signed in (mirrors GitHub disconnect)', () => {
-  mustContain(hookSrc, 'Failed to sign out of Google', 'sign-out error surfaced');
+  mustContain(hookSrc, 'Google থেকে সাইন আউট হয়নি', 'sign-out error surfaced (Bengali, B27-L1)');
   mustContain(hookSrc, 'setUser(null)', 'user cleared only on a successful disconnect');
 });
 
@@ -173,7 +173,7 @@ check('secretsModal: signed-in pool routing + account line + import offer', () =
 // --- Dashboard: Keys tab account line + signed-out prompt -----------------
 check('dashboard: Keys tab shows the account line and the signed-out prompt', () => {
   mustContain(dashboardSrc, 'googleAuth?: GoogleAuthState', 'dashboard takes the shared auth state');
-  mustContain(dashboardSrc, '<GoogleSignInButton auth={googleAuth} variant="inline" />', 'account line in the Keys tab');
+  mustContain(dashboardSrc, '<GoogleSignInButton auth={googleAuth} variant="inline" disabled={addingKey || bulkBusy} />', 'account line in the Keys tab (disabled during key mutation, B13-H3)');
   mustContain(dashboardSrc, 'Google দিয়ে সাইন ইন করুন — আপনার key pool দেখতে', 'signed-out prompt');
   mustContain(dashboardSrc, 'আপনার অ্যাকাউন্টের key pool', 'signed-in intro names the account pool');
 });

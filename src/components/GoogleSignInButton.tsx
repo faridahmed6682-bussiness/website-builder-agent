@@ -53,10 +53,15 @@ export const GoogleSignInButton: React.FC<GoogleSignInButtonProps> = ({ auth, va
   const [avatarBroken, setAvatarBroken] = useState(false);
   // R2-P2-S25-L21: stale sign-out error/avatar must not follow a
   // user/sign-out change.
-  const userKey = user ? (user.email || user.name || 'user') : null;
+  // B27-L3: key on uid — two accounts sharing email/name must not
+  // inherit each other's avatar/error state.
+  const userKey = user ? user.uid : null;
   // A27-L4: only https avatar URLs, never leak the page URL.
   const picture = user?.picture && /^https:\/\//i.test(user.picture) ? user.picture : undefined;
   useEffect(() => { setLocalError(null); setAvatarBroken(false); }, [userKey]);
+  // B27-L3: a later successful refresh clearing the hook error also
+  // clears the stale local sign-out error.
+  useEffect(() => { if (!error) setLocalError(null); }, [error]);
 
   const handleSignOut = async () => {
     setSigningOut(true);
@@ -66,7 +71,7 @@ export const GoogleSignInButton: React.FC<GoogleSignInButtonProps> = ({ auth, va
     } catch (err: unknown) {
       // signOut already sets the hook error and (by design) leaves the
       // user signed in; the local copy is what this row renders.
-      setLocalError(err instanceof Error ? err.message : 'Failed to sign out of Google');
+      setLocalError(err instanceof Error ? err.message : 'Google থেকে সাইন আউট হয়নি — আবার চেষ্টা করুন।');
     } finally {
       setSigningOut(false);
     }

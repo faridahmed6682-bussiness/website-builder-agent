@@ -24,6 +24,7 @@
 import fs from 'fs/promises';
 import path from 'path';
 import { getSessionOwner, ownerMatches } from './sessionOwnership.ts';
+import { currentTurnIdentity } from './turnIdentity.ts';
 import { logBuildTokenBreakdown } from './buildTokenBreakdown.ts';
 
 export type CostTier = 0 | 1 | 2;
@@ -130,6 +131,8 @@ function normalisePersistedRow(raw: unknown): PersistedTurnUsage | null {
   // R5 L2: validate the identity fields (see the doc comment above).
   const rawOwner: unknown = (raw as Record<string, unknown>).owner;
   t.owner = typeof rawOwner === 'string' && rawOwner.trim() !== '' ? rawOwner : 'legacy';
+  const rawSub: unknown = (raw as Record<string, unknown>).googleSub;
+  if (typeof rawSub === 'string' && rawSub.trim() !== '') t.googleSub = rawSub; else delete t.googleSub;
   const rawSessionId: unknown = (raw as Record<string, unknown>).sessionId;
   t.sessionId = typeof rawSessionId === 'string'
     ? rawSessionId
@@ -632,6 +635,11 @@ export interface PersistedTurnUsage {
    * pairing that owned the session when the turn ran. Rows written
    * before stamping have no owner and count as legacy-owned. */
   owner?: string;
+  /** B13-M8: Firebase uid stamped at persist time (from the turn
+   * identity context) so an account switch on the same pairing does
+   * not show the previous account's turn history. Absent on rows
+   * written before stamping / signed-out turns. */
+  googleSub?: string;
   startedAt: number;
   endedAt: number;
   requests: number;
@@ -798,9 +806,11 @@ export async function persistTurnUsage(sessionId: string, totals: UsageTotals, s
   // so the summary stays exact after the trim.
   const retained = trimStepsForRetention(totals);
   const now = Date.now();
+  const turnGoogleSub = currentTurnIdentity()?.googleSub ?? undefined;
   persistedTurns.push({
     sessionId,
     owner: getSessionOwner(sessionId) ?? 'legacy',
+    ...(turnGoogleSub ? { googleSub: turnGoogleSub } : {}),
     startedAt: startedAt || now,
     endedAt: now,
     requests: retained.requests,
@@ -850,7 +860,7 @@ export async function persistTurnUsage(sessionId: string, totals: UsageTotals, s
  * turn belongs to a re-paired owner pairing too (same rule R1 H3/L2
  * applied to facts and status counts), so the owner's second browser
  * sees the same usage history instead of 0. */
-export async function agentUsageSummary(ownerKey?: string): Promise<{
+export async function agentUsageSummary(ownerKey?: string, googleSub?: string | null): Promise<{
   turns: PersistedTurnUsage[];
   turnCount: number;
   totalRequests: number;
@@ -866,9 +876,14 @@ export async function agentUsageSummary(ownerKey?: string): Promise<{
   costUsd: 0;
 }> {
   await loadPersistedTurns();
-  const visible = ownerKey === undefined
+  const visible = (ownerKey === undefined
     ? persistedTurns
-    : persistedTurns.filter((t) => ownerMatches(t.owner ?? 'legacy', ownerKey));
+    : persistedTurns.filter((t) => ownerMatches(t.owner ?? 'legacy', ownerKey)))
+    // B13-M8: signed in, only this account's stamped turns — an
+    // account switch on the same pairing must not inherit the
+    // previous account's history/session ids. Unstamped rows
+    // predate stamping and stay visible only signed-out/legacy.
+    .filter((t) => !googleSub || t.googleSub === googleSub);
   const byAgent: Record<AgentName, { requests: number; tokens: number }> = {
     planner: { requests: 0, tokens: 0 },
     coder: { requests: 0, tokens: 0 },

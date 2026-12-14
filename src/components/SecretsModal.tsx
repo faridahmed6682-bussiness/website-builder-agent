@@ -510,7 +510,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
         for (let i = 0; i < lines.length; i++) {
           const line = lines[i];
           const provider = detectProvider(line);
-          const hint = `${line.slice(0, 4)}…`;
+          const hint = provider && line.length > 8 ? `${line.slice(0, 4)}…` : '…'; // B13-L4
           if (!provider) {
             resultLines.push(line); results.push({ provider: 'অচেনা', hint, status: 'unrecognized', message: 'প্রোভাইডার চেনা যায়নি — AIza / AQ. / gsk_ / sk-or-v1- দিয়ে শুরু হতে হবে।' });
             continue;
@@ -532,7 +532,12 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
                 model,
                 draft: true,
               });
-              if (res.status === 403) {
+              if (res.status === 403 || res.status === 429) {
+                // B13-H4: owner/admin test-key is throttled at
+                // 10/min — from the 11th key every verify 429'd and
+                // was recorded failed. Like 403, fall back to
+                // save-time server verification for this and all
+                // remaining keys instead of hammering the oracle.
                 testKeyForbidden = true;
               } else if (!data) {
                 resultLines.push(line); results.push({ provider, hint, status: 'failed', message: SERVER_WAKING_MESSAGE });
@@ -708,8 +713,20 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
       .catch(() => {});
   };
 
+  const prevIdentityRef = useRef(identityKey);
   useEffect(() => {
     if (isOpen) {
+      // B13-M9: account switch while the modal is open must clear
+      // typed/pasted key drafts — they were ready to save into the
+      // newly signed-in account.
+      if (prevIdentityRef.current !== identityKey) {
+        prevIdentityRef.current = identityKey;
+        setNewApiKey('');
+        setBulkText('');
+        setBulkGroup('');
+        setBulkResults([]);
+        setBulkError(null);
+      }
       // R2-P3-S26-L2: clear the previous identity's runtime map /
       // server-pool list / sticky key BEFORE the fetch settles — a
       // failed fetch used to leave them rendering under the new
@@ -726,6 +743,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
       setImportDismissed(false);
       setImportDone(false);
     } else {
+      prevIdentityRef.current = identityKey;
       // L13 (r2p2-s26): typed secrets do not linger in state across
       // close/reopen (the modal stays mounted while closed).
       loadSeqRef.current += 1;
@@ -739,7 +757,7 @@ export const SecretsModal: React.FC<SecretsModalProps> = ({ isOpen, onClose, onK
     // loadKeys is re-created every render; the modal reloads on open and
     // on sign-in/out while open (googleAuth.user below), not on every render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isOpen, googleAuth?.user]);
+  }, [isOpen, googleAuth?.user, identityKey]);
 
   // R2-P3-S26-M4: another tab wrote the pool (full-list replace) —
   // reload so this tab's list is not stale until reopen, and its
