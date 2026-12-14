@@ -115,7 +115,7 @@ check('A25-10 template floors match root floors', () => {
 
 check('A15-M2/M3/M4/M7 PWA prompt, denylist, dev SW off, loopback dev host', () => {
   assert.ok(vite.includes("registerType: 'prompt'"));
-  assert.ok(vite.includes('/^\\/v1(\\/|$)/'));
+  assert.ok(vite.includes('/^\\/v1\\//') && vite.includes('/^\\/v1$/'));
   assert.ok(vite.includes("enabled: process.env.PWA_DEV === '1'"));
   assert.ok(vite.includes("process.env.VITE_HOST || '127.0.0.1'"));
   assert.ok(!vite.includes('includeAssets'), 'duplicate precache entries (A15-L2)');

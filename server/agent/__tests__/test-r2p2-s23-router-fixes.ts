@@ -60,6 +60,9 @@ process.env.BROWSER_WORKER_KEY = '';
 const keyState = await import('../keyState.ts');
 const routerKeys = await import('../../router/keys.ts');
 const router = await import('../../router/index.ts');
+const { registerPairing } = await import('../pairingRegistry.ts');
+// Env keys are owner-pool only (Pass1): route as registered owner.
+registerPairing('s23-router-owner');
 
 const failures: string[] = [];
 let checks = 0;
@@ -107,7 +110,7 @@ await check('M1: a circular request body refunds the reservation (no phantom use
   const fetchesBefore = providerFetchCalls;
   let thrown: unknown;
   try {
-    await router.routeChatCompletion({ model: MODEL, messages: [circular], stream: false, ownerKey: 'legacy' });
+    await router.routeChatCompletion({ model: MODEL, messages: [circular], stream: false, ownerKey: 's23-router-owner' });
   } catch (err) {
     thrown = err;
   }
@@ -124,7 +127,7 @@ await check('L3: a 200 error body (no choices) refunds and fails over to the nex
   errorBodyServed = false;
   const fetchesBefore = providerFetchCalls;
   try {
-    const result = await router.routeChatCompletion({ model: MODEL, messages: [{ role: 'user', content: 'hi' }], stream: false, ownerKey: 'legacy' });
+    const result = await router.routeChatCompletion({ model: MODEL, messages: [{ role: 'user', content: 'hi' }], stream: false, ownerKey: 's23-router-owner' });
     const text = await result.response.text();
     assert.ok(text.includes('hello'), `the failover reply must be the healthy body, got: ${text.slice(0, 120)}`);
   } finally {
@@ -142,7 +145,7 @@ await check('M2: an oversize reply makes exactly one delivered send and throws c
   fetchMode = 'big-body';
   let thrown: unknown;
   try {
-    await router.routeChatCompletion({ model: MODEL, messages: [{ role: 'user', content: 'hi' }], stream: false, ownerKey: 'legacy' });
+    await router.routeChatCompletion({ model: MODEL, messages: [{ role: 'user', content: 'hi' }], stream: false, ownerKey: 's23-router-owner' });
   } catch (err) {
     thrown = err;
   } finally {
@@ -168,7 +171,7 @@ await check('L2: all keys disabled at turn start answers KEYS_UNSELECTABLE (429)
   await keyState.disableKey('gemini', GEM_B, 'test disable');
   let thrown: unknown;
   try {
-    await router.routeChatCompletion({ model: MODEL, messages: [{ role: 'user', content: 'hi' }], stream: false, ownerKey: 'legacy' });
+    await router.routeChatCompletion({ model: MODEL, messages: [{ role: 'user', content: 'hi' }], stream: false, ownerKey: 's23-router-owner' });
   } catch (err) {
     thrown = err;
   } finally {

@@ -342,7 +342,9 @@ await check('PAR-M2: deterministic-error file is not retried; retry asks only fo
     sessionId: 'par-m2',
     setup: (dir) => {
       fs.mkdirSync(path.join(dir, 'projects', 'par-m2'), { recursive: true });
-      fs.writeFileSync(path.join(dir, 'projects', 'par-m2', 'index.html'), '<h1>EXISTING</h1>', 'utf-8');
+      // A directory at the target path is the deterministic error:
+      // an existing text file is legitimately overwritten by a build.
+      fs.mkdirSync(path.join(dir, 'projects', 'par-m2', 'index.html'), { recursive: true });
     },
     script: (partIndex, callNo) => {
       if (partIndex === 1) return '--- FILE: about.html ---\n<p>about</p>\n--- END FILE ---';
@@ -351,14 +353,14 @@ await check('PAR-M2: deterministic-error file is not retried; retry asks only fo
     },
   });
   assert.strictEqual(result.parts[0].status, 'done', `part must finish done, got ${result.parts[0].status}`);
-  assert.equal(fs.readFileSync(path.join(dir, 'projects', 'par-m2', 'index.html'), 'utf-8'), '<h1>EXISTING</h1>', 'deterministically refused file must not be overwritten');
+  assert.ok(fs.statSync(path.join(dir, 'projects', 'par-m2', 'index.html')).isDirectory(), 'deterministically refused target must remain untouched');
   assert.equal(fs.readFileSync(path.join(dir, 'projects', 'par-m2', 'cart.html'), 'utf-8'), '<p>cart</p>', 'retryable file must be written by the retry');
   const retryCall = calls.find((c) => c.user.includes('Your previous attempt'));
   assert.ok(retryCall, 'a retry call must have happened');
   assert.ok(/YOUR PART \(1 of/.test(retryCall.user), 'the retry must be for part 1');
   const filesSection = /Files you must write \(and nothing else\):\n([\s\S]*?)\nWrite the complete content/.exec(retryCall.user);
   assert.ok(filesSection, 'retry prompt must have a files list');
-  assert.ok(filesSection[1].includes('- cart.html'), 'retry must ask for cart.html');
+  assert.ok(filesSection[1].includes('cart.html'), 'retry must ask for cart.html');
   assert.ok(!filesSection[1].includes('index.html'), 'retry must NOT ask for the deterministically refused index.html');
 });
 
@@ -1072,7 +1074,8 @@ await check('VER-L6: vitest/jest extra args kept; build --watch is an honest noR
   const j = await resolveProjectScriptRunner('test', { scripts: { test: 'jest --coverage' } }, jestDir);
   assert.deepEqual((j as { argv: string[] }).argv, ['--ci', '--coverage'], 'jest extra args must be carried after --ci');
   const w = await resolveProjectScriptRunner('test', { scripts: { test: 'vitest --watch' } }, vitestDir);
-  assert.deepEqual((w as { argv: string[] }).argv, ['run'], '--watch must be dropped from vitest args');
+  // Pass1 A19-L2: watch test scripts are refused, never strip-and-run.
+  assert.ok('noRunner' in w && w.noRunner === true, `vitest --watch must be an honest noRunner, got ${JSON.stringify(w)}`);
   const b = await resolveProjectScriptRunner('build', { scripts: { build: 'vite build --watch' } }, vitestDir);
   assert.ok('noRunner' in b && b.noRunner === true, `build --watch must be an honest noRunner, got ${JSON.stringify(b)}`);
   assert.match((b as { message: string }).message, /--watch mode, which never exits/, 'message must name the --watch problem');

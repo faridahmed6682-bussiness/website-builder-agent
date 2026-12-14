@@ -1280,7 +1280,7 @@ export async function newOAuthState(pairingId?: string | null): Promise<string> 
   }
   const state = crypto.randomBytes(24).toString('hex');
   oauthStates.set(state, { expiry: Date.now() + 10 * 60 * 1000, pairingId: pairingId ?? null });
-  void persistOAuthStates();
+  await persistOAuthStates();
   return state;
 }
 

@@ -117,7 +117,8 @@ await check('L1: non-OK status is unreachable', async () => {
   try {
     stubFetch(async () => jsonResponse(false, null));
     const r = await fetchTurnStatusDetailed('sess-1');
-    assert.deepStrictEqual(r, { snapshot: null, reachable: false });
+    // Pass1 F7: httpStatus rides along for definitive-status handling.
+    assert.deepStrictEqual(r, { snapshot: null, reachable: false, httpStatus: 502 });
   } finally {
     restoreFetch();
   }

@@ -123,11 +123,12 @@ const lineFor = (s: Step, file: string): string | undefined =>
     (partIndex) => strictFor(PARTS[partIndex].files),
     {
       sessionId: 'show-details-a',
-      // Hero already exists on disk, so its whole-file write is refused
-      // (H43 exists-refusal) while Navbar's write lands.
+      // Hero target is a directory on disk, so its whole-file write
+      // deterministically fails (existing text is legitimately
+      // overwritten by a build) while Navbar's write lands.
       setup: () => {
         fs.mkdirSync('projects/show-details-a/src/components', { recursive: true });
-        fs.writeFileSync('projects/show-details-a/src/components/Hero.tsx', '// old hero\n');
+        fs.mkdirSync('projects/show-details-a/src/components/Hero.tsx', { recursive: true });
       },
     },
   );
@@ -155,7 +156,7 @@ const lineFor = (s: Step, file: string): string | undefined =>
   assert.ok(coder0[doneNav].output?.startsWith('1/2 files done'), `done summary must count 1/2 done, got: ${coder0[doneNav].output}`);
   // The failed line carries the error (the exists-refusal), with the contract.
   const failedLine = lineFor(coder0[failedHero], 'src/components/Hero.tsx') ?? '';
-  assert.ok(failedLine.includes('already exists'), `failed line must carry the write error, got: ${failedLine}`);
+  assert.ok(/EISDIR|directory/i.test(failedLine), `failed line must carry the write error, got: ${failedLine}`);
   assert.ok(failedLine.endsWith('— dark hero, Bengali copy'), `failed line must keep the contract, got: ${failedLine}`);
   assert.ok(coder0[failedHero].output?.includes('1 failed'), `failed summary must count the failure, got: ${coder0[failedHero].output}`);
   // Completion: wrote 1/2, engine/key line kept, failed file named.

@@ -185,12 +185,12 @@ await check('SEC-L8: catalog refresh passes the requester owner key (source)', a
   // refreshCatalog(ownerKeyForPairing(...), googleSubForRequest(req)) —
   // so an owner whose keys live only in the store/Firestore pool gets
   // live discovery from on-demand refresh (fix-29 step 15).
-  assert.ok(mc.includes('export async function refreshCatalog(ownerKey?: string, googleSub?: string | null)'), 'refreshCatalog must take the owner key and the requester googleSub');
-  assert.ok(mc.includes("listProviderKeys('gemini', ownerKey, { googleSub })"), 'refresh must read the requester keys, not the unfiltered pool');
-  const refreshStart = mc.indexOf('export async function refreshCatalog(');
+  assert.ok(mc.includes('export function refreshCatalog(ownerKey?: string, googleSub?: string | null)'), 'refreshCatalog must take the owner key and the requester googleSub');
+  assert.ok(mc.includes("listProviderKeys('gemini', ownerKey, { googleSub, unfiltered: ownerKey === undefined })"), 'refresh must read requester keys; unfiltered only for server-side no-requester discovery');
+  const refreshStart = mc.indexOf('export function refreshCatalog(');
   assert.ok(refreshStart >= 0, 'refreshCatalog must exist');
   const refreshBody = mc.slice(refreshStart, refreshStart + 7000);
-  assert.ok(!refreshBody.includes('unfiltered: true'), 'refresh must never read the unfiltered pool');
+  assert.ok(!refreshBody.includes('unfiltered: true'), 'refresh must never unconditionally read the unfiltered pool');
 });
 await check('SEC-L10: TTS errors are scrubbed (source)', async () => {
   const src = await readRepo('server/agent/voiceTts.ts');

@@ -116,7 +116,9 @@ assert.equal(await persistPlanFiles('cp-plan-session', 't', '   '), null, 'empty
 assert.deepEqual(extractPlanFiles('no files here'), [], 'extract on plan text without files');
 
 // --- 5. End-to-end slice handoff through tryRunParallelBuild ------------------
-const execCtx: ToolExecutionContext = { sessionId: 'cp-plan-proof', onAgentStep: () => {} };
+const { registerPairing } = await import('../server/agent/pairingRegistry.ts');
+registerPairing('cp-plan-proof-owner');
+const execCtx: ToolExecutionContext = { sessionId: 'cp-plan-proof', pairingId: 'cp-plan-proof-owner', onAgentStep: () => {} };
 const seenPrompts: string[] = [];
 const stubCoder: CoderFn = (o) => {
   seenPrompts.push(o.user);
@@ -134,11 +136,13 @@ const pb = await tryRunParallelBuild({
 });
 assert.ok(pb && pb.ran, 'parallel build ran for a 2-part plan');
 assert.equal(seenPrompts.length, 2, 'exactly 2 coder prompts (one per part)');
-const [p1, p2] = seenPrompts as [string, string];
-assert.ok(p1.includes('projects/index.html') && p1.includes('projects/styles.css'), 'part 1 prompt has its own files');
-assert.ok(!p1.includes('projects/app.js'), 'part 1 prompt has none of part 2\'s files');
-assert.ok(p2.includes('projects/app.js'), 'part 2 prompt has its own file');
-assert.ok(!p2.includes('projects/index.html'), 'part 2 prompt has none of part 1\'s files');
+// Coder launch order is not guaranteed: pick prompts by part title.
+const p1 = seenPrompts.find((u) => u.includes('Page shell')) ?? '';
+const p2 = seenPrompts.find((u) => u.includes('Interactivity')) ?? '';
+assert.ok(p1.includes('index.html') && p1.includes('styles.css'), 'part 1 prompt has its own files');
+assert.ok(!p1.includes('app.js'), 'part 1 prompt has none of part 2\'s files');
+assert.ok(p2.includes('app.js'), 'part 2 prompt has its own file');
+assert.ok(!p2.includes('index.html'), 'part 2 prompt has none of part 1\'s files');
 assert.ok(!p1.includes('FILE OPERATIONS') && !p2.includes('FILE OPERATIONS'), 'no coder gets the full file list');
 assert.deepEqual([...pb.writtenFiles].sort(), ['projects/cp-plan-proof/app.js', 'projects/cp-plan-proof/index.html', 'projects/cp-plan-proof/styles.css'], 'all files still merge (into the session dir — sessionFileTarget re-roots bare projects/<file> paths, so bare paths here would be a leak)');
 clearParallelBuildForSession('cp-plan-proof');

@@ -435,7 +435,7 @@ try {
   });
 } finally {
   process.chdir(ORIGINAL_CWD);
-  await fs.rm(TMP_DIR, { recursive: true, force: true });
+  await fs.rm(TMP_DIR, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   globalThis.fetch = realFetch;
   deploy.setDeployServicesCloudHandleForTests(null);
 }

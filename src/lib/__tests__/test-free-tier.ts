@@ -49,9 +49,9 @@ async function checkAsync(name: string, fn: () => Promise<void>): Promise<void> 
 
 check('flat status shape parses', () => {
   assert.deepStrictEqual(
-    // A13-L6: limit fields are ignored entirely (no turn limit).
+    // Pass1 F9: limit fields parse through for display copy.
     parseFreeTierStatus({ freeTierAvailable: true, dailyLimit: 20, remainingToday: 7, resetsAt: '2026-12-14T18:00:00Z' }),
-    { available: true },
+    { available: true, dailyLimit: 20, remainingToday: 7, resetsAt: '2026-12-14T18:00:00Z' },
   );
 });
 
@@ -70,14 +70,14 @@ check('no explicit boolean verdict means unknown (null), never guessed', () => {
   assert.strictEqual(parseFreeTierStatus({ dailyLimit: 20 }), null);
 });
 
-check('limit fields never surface, whatever the server sends', () => {
+check('junk limit fields dropped, valid ones floored', () => {
   assert.deepStrictEqual(
     parseFreeTierStatus({ freeTierAvailable: true, dailyLimit: -3, remainingToday: 'many' }),
     { available: true },
   );
   assert.deepStrictEqual(
     parseFreeTierStatus({ freeTierAvailable: true, dailyMessageLimit: 30.9 }),
-    { available: true },
+    { available: true, dailyLimit: 30 },
   );
 });
 
@@ -107,7 +107,7 @@ await checkAsync('fetch: real status parses and only the status path is hit', as
       headers: { 'content-type': 'application/json' },
     }));
   }) as typeof fetch;
-  assert.deepStrictEqual(await fetchFreeTierStatus(stub), { available: true });
+  assert.deepStrictEqual(await fetchFreeTierStatus(stub), { available: true, dailyLimit: 20 });
   assert.strictEqual(seenUrl, '/api/free-tier/status');
 });
 

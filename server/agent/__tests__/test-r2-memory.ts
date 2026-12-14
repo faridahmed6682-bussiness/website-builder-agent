@@ -92,7 +92,7 @@ await check('F5 global json limit is 2mb with a 10mb file-write parser', async (
   assert.ok(!src.includes("express.json({ limit: '50mb' })"), 'old 50mb limit still present');
   assert.ok(src.includes("express.json({ limit: '2mb' })"), 'global 2mb limit missing');
   assert.ok(
-    src.includes("app.post('/api/tools/file-write', express.json({ limit: '10mb' }))"),
+    src.includes("app.post('/api/tools/file-write', largeBodyGuard, express.json({ limit: '10mb' }))"),
     'file-write 10mb parser missing',
   );
 });

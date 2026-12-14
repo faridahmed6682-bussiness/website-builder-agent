@@ -159,8 +159,8 @@ await check('drop-at-merge: retry diagnosis, ledger tokens and preview survive w
   } as never);
   assert.ok(result.parts.every((p) => p.status === 'done' && p.retried), 'both parts recover on retry');
   // Truncated diagnosis was retained: retry A asks for ONE file only.
-  assert.ok(retryPrompts[0].includes('- a1.html'), 'retry A asks for a1.html');
-  assert.ok(!retryPrompts[0].includes('- a2.html'), 'truncated retry A must not re-ask for a2.html');
+  assert.ok(retryPrompts[0].includes('a1.html'), 'retry A asks for a1.html');
+  assert.ok(!retryPrompts[0].includes('a2.html'), 'truncated retry A must not re-ask for a2.html');
   assert.ok(retryPrompts[0].includes('truncated'), 'retry A hint names the truncation');
   // Ledger reuses merge-time estimates: full first-attempt tokens are
   // recorded even though the texts were dropped at merge.

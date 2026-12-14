@@ -152,7 +152,9 @@ ok('no PARTS: section -> file-list fallback groups files', () => {
 // pinned pre-Gemini-first behaviour and is stale; the all-12 branch's
 // attempt to satisfy it by reverting production to round-robin was a
 // NO-GO for exactly that reason — the proof, not production, is fixed.
-const assigned = await assignDistinctKeys(4);
+const { registerPairing } = await import('../server/agent/pairingRegistry.ts');
+registerPairing('parallel-proof-owner');
+const assigned = await assignDistinctKeys(4, undefined, 'parallel-proof-owner');
 ok('assignDistinctKeys(4) -> 3 distinct Gemini keys (pool short, Gemini-first)', () => {
   assert.equal(assigned.length, 3, `expected 3 keys, got ${String(assigned.length)}`);
   assert.equal(new Set(assigned.map((k) => k.id)).size, 3, 'key ids must be distinct');
@@ -187,11 +189,11 @@ await okAsync('assignDistinctKeys leases are visible to the holder and hidden wi
 // does) — otherwise the assignment leases (default holder) would never be
 // released by the runs' finally, and the keys would stay hidden from
 // later holder-less listRouterKeys calls in this script.
-const execCtx: ToolExecutionContext = { sessionId: 'parallel-proof', onAgentStep: () => {} };
+const execCtx: ToolExecutionContext = { sessionId: 'parallel-proof', pairingId: 'parallel-proof-owner', onAgentStep: () => {} };
 const parts = splitPlanIntoParts(PLAN_3_PARTS);
 assert.ok(parts, 'expected PLAN_3_PARTS to split into parts');
 const runHolder = parallelBuildLeaseHolder('parallel-proof');
-const keys = await assignDistinctKeys(parts.length, runHolder);
+const keys = await assignDistinctKeys(parts.length, runHolder, 'parallel-proof-owner');
 
 const coderCalls: Array<{ pinKeyId?: string; startedAt: number; endedAt: number }> = [];
 const stubCoder: CoderFn = async (o) => {
@@ -248,7 +250,7 @@ await okAsync('merge writes every part file with the right content + preview URL
   assert.deepEqual(result.failedFiles, []);
   for (const f of ['projects/index.html', 'projects/shop.html', 'projects/styles.css', 'projects/app.js']) {
     const content = await readFile(path.join(tmp, 'projects/parallel-proof', f.slice('projects/'.length)), 'utf-8');
-    assert.ok(content.includes(`MARKER-${f}`), `${f} must contain its marker`);
+    assert.ok(content.includes(`MARKER-projects/parallel-proof/${f.slice('projects/'.length)}`), `${f} must contain its marker`);
   }
   assert.ok(result.previewUrl, 'expected a preview URL from the HTML write');
   console.log('  previewUrl:', result.previewUrl);
@@ -257,7 +259,7 @@ await okAsync('merge writes every part file with the right content + preview URL
 // 6. A failing worker only fails its own files --------------------------------
 coderCalls.length = 0;
 const failingCoder: CoderFn = async (o) => {
-  if (o.user.includes('projects/styles.css')) throw new Error('stub coder boom');
+  if (o.user.includes('styles.css')) throw new Error('stub coder boom');
   return stubCoder(o);
 };
 const result2 = await runParallelCoders({
@@ -267,7 +269,7 @@ const result2 = await runParallelCoders({
   keys,
   sessionId: 'parallel-proof-2',
   leaseHolder: runHolder,
-  execCtx: { sessionId: 'parallel-proof-2', onAgentStep: () => {} },
+  execCtx: { sessionId: 'parallel-proof-2', pairingId: 'parallel-proof-owner', onAgentStep: () => {} },
   coderFn: failingCoder,
 });
 ok('failing worker -> only its files fail, other parts still merge', () => {
@@ -318,7 +320,7 @@ const cancelResult = await runParallelCoders({
   parts,
   keys,
   sessionId: 'parallel-proof-cancel',
-  execCtx: { sessionId: 'parallel-proof-cancel', onAgentStep: () => {} },
+  execCtx: { sessionId: 'parallel-proof-cancel', pairingId: 'parallel-proof-owner', onAgentStep: () => {} },
   isCancelled: () => true,
   coderFn: (o) => { cancelCalls.push(o); return Promise.resolve({ text: '', model: 'stub' }); },
 });
@@ -334,7 +336,7 @@ const hookResult = await tryRunParallelBuild({
   planText: PLAN_3_PARTS,
   task: 'Build a three-page shop',
   sessionId: 'parallel-proof-hook',
-  execCtx: { sessionId: 'parallel-proof-hook', onAgentStep: () => {} },
+  execCtx: { sessionId: 'parallel-proof-hook', pairingId: 'parallel-proof-owner', onAgentStep: () => {} },
   coderFn: stubCoder,
 });
 ok('tryRunParallelBuild merges via the hook path', () => {
@@ -346,7 +348,7 @@ const hookAgain = await tryRunParallelBuild({
   planText: PLAN_3_PARTS,
   task: 'Build a three-page shop',
   sessionId: 'parallel-proof-hook',
-  execCtx: { sessionId: 'parallel-proof-hook', onAgentStep: () => {} },
+  execCtx: { sessionId: 'parallel-proof-hook', pairingId: 'parallel-proof-owner', onAgentStep: () => {} },
   coderFn: stubCoder,
 });
 ok('second call in the same turn is a no-op (once-per-turn guard)', () => {
@@ -362,7 +364,7 @@ clearParallelBuildForSession('parallel-proof-hook');
 // the tmp pool is left clean.
 await setProjectId('gemini', 'AIzaFAKEGEMINIONE', 'proj-shared');
 await setProjectId('gemini', 'AIzaFAKEGEMINITWO', 'proj-shared');
-const diverse = await assignDistinctKeys(2);
+const diverse = await assignDistinctKeys(2, undefined, 'parallel-proof-owner');
 ok('assignDistinctKeys(2) prefers distinct Gemini project units, never Groq while Gemini keys remain', () => {
   assert.equal(diverse.length, 2, `expected 2 keys, got ${String(diverse.length)}`);
   const geminiPicked = diverse.filter((k: RouterKey) => k.provider === 'gemini');
