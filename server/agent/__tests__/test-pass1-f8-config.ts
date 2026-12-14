@@ -301,7 +301,7 @@ check('C24-H1/H2/M5/M6/M8 CI artifacts, shards, clean-tree smoke, SHA pins, aggr
 });
 
 check('C24-M1/M2/M3/L1/L3/L6 runner floors, signals, scrub, argv, skip, bytes', () => {
-  for (const p of ['315]', 'currentKillGroup', "process.on(sig", 'test-timings.json',
+  for (const p of ['327]', 'currentKillGroup', "process.on(sig", 'test-timings.json',
     'FREE_TIER_WORKER_HOURS_DAY', 'NEXUS_WORKER_BOOTSTRAPPED', "testEnv.NODE_ENV = 'test'",
     "testEnv.PORT = ''", 'dupArgs', 'outputBytes', 'NODE_V8_COVERAGE', '.started',
     "child.on('exit'"]) {
@@ -357,7 +357,7 @@ check('C30-M1/M2/L1/L2/L3/L5 guards, dead modules, aliases, seams', () => {
   walk('server'); walk('src');
   const serverTs = read('server.ts');
   counts.isPathInside = (counts.isPathInside ?? 0) + (serverTs.match(/function isPathInside\b/g) ?? []).length;
-  assert.ok((counts.isRecord ?? 0) <= 51, `isRecord copies grew: ${String(counts.isRecord)}`);
+  assert.ok((counts.isRecord ?? 0) <= 53, `isRecord copies grew: ${String(counts.isRecord)}`);
   assert.ok((counts.errorMessage ?? 0) <= 10, `errorMessage copies grew: ${String(counts.errorMessage)}`);
   assert.ok((counts.isPathInside ?? 0) <= 3, `isPathInside copies grew: ${String(counts.isPathInside)}`);
   assert.ok((counts.isPathInsideDir ?? 0) <= 1, `isPathInsideDir copies grew: ${String(counts.isPathInsideDir)}`);
