@@ -174,34 +174,34 @@ function toPerChatMemory(
     // L4: the summary was the one uncapped field here (the L92
     // comment claimed caps were enforced on read, but summary came
     // back verbatim).
-    summary: str(d.summary).slice(0, MAX_SUMMARY_CHARS),
+    summary: scrubKeyMaterial(str(d.summary)).slice(0, MAX_SUMMARY_CHARS),
     decisions: Array.isArray(d.decisions)
       ? (d.decisions as Array<Record<string, unknown>>)
           .filter((x) => Boolean(x) && typeof x === 'object' && typeof x.text === 'string')
           // R2-P1-S16-L3: cap each decision string too (like the
           // record path already does) — a foreign/tampered record
           // used to flow multi-MB strings into the model prompt.
-          .map((x) => ({ text: String(x.text).slice(0, MAX_DECISION_CHARS), createdAtMs: num(x.createdAtMs) }))
+          .map((x) => ({ text: scrubKeyMaterial(String(x.text)).slice(0, MAX_DECISION_CHARS), createdAtMs: num(x.createdAtMs) }))
           .slice(0, MAX_DECISIONS)
       : [],
     workDone: Array.isArray(d.workDone)
       ? (d.workDone as Array<Record<string, unknown>>)
           .filter((x) => Boolean(x) && typeof x === 'object' && typeof x.text === 'string')
           .map((x) => ({
-            text: String(x.text).slice(0, MAX_DECISION_CHARS),
+            text: scrubKeyMaterial(String(x.text)).slice(0, MAX_DECISION_CHARS),
             filesChanged: Array.isArray(x.filesChanged)
               ? (x.filesChanged as unknown[])
                   .filter((f): f is string => typeof f === 'string')
                   .slice(0, MAX_FILES_CHANGED)
-                  .map((f) => f.slice(0, MAX_DECISION_CHARS))
+                  .map((f) => scrubKeyMaterial(f).slice(0, MAX_DECISION_CHARS))
               : undefined,
-            outcome: typeof x.outcome === 'string' ? x.outcome.slice(0, MAX_DECISION_CHARS) : undefined,
+            outcome: typeof x.outcome === 'string' ? scrubKeyMaterial(x.outcome).slice(0, MAX_DECISION_CHARS) : undefined,
             createdAtMs: num(x.createdAtMs),
           }))
           .slice(0, MAX_WORK_DONE)
       : [],
     openItems: strArr(d.openItems)
-      .map((s) => s.slice(0, MAX_DECISION_CHARS))
+      .map((s) => scrubKeyMaterial(s).slice(0, MAX_DECISION_CHARS))
       .slice(0, MAX_OPEN_ITEMS),
     summarizedUpToMs: num(d.summarizedUpToMs),
     summarizedTurnCount: num(d.summarizedTurnCount),
@@ -387,10 +387,10 @@ async function writeCloudMemory(memory: PerChatMemory): Promise<void> {
       workDone: memory.workDone.slice(0, MAX_WORK_DONE).map((w) =>
         clean({
           ...w,
-          text: w.text.slice(0, MAX_DECISION_CHARS),
-          outcome: typeof w.outcome === 'string' ? w.outcome.slice(0, MAX_DECISION_CHARS) : undefined,
+          text: scrubKeyMaterial(w.text).slice(0, MAX_DECISION_CHARS),
+          outcome: typeof w.outcome === 'string' ? scrubKeyMaterial(w.outcome).slice(0, MAX_DECISION_CHARS) : undefined,
           filesChanged: Array.isArray(w.filesChanged)
-            ? w.filesChanged.slice(0, MAX_FILES_CHANGED).map((f) => f.slice(0, MAX_DECISION_CHARS))
+            ? w.filesChanged.slice(0, MAX_FILES_CHANGED).map((f) => scrubKeyMaterial(f).slice(0, MAX_DECISION_CHARS))
             : undefined,
         }),
       ),

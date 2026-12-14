@@ -3,6 +3,10 @@ import { registerSW } from 'virtual:pwa-register';
 import App from './App.tsx';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import './index.css';
+import { installConsoleScrub } from './lib/consoleScrub.ts';
+
+// C23-L1: scrub key-shaped material from frontend console output.
+installConsoleScrub();
 
 // A15-M2: registerType 'prompt' (vite.config.ts) — a new SW waits
 // instead of force-reloading the tab mid-turn/mid-live-call. We

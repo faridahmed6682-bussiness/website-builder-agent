@@ -1481,7 +1481,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
         setArtifactContent(draft.base);
         setArtifactLoaded(true);
         setIsEditingArtifact(true);
-        setCheckpointToast('আগের অসেভ করা এডিট ফিরিয়ে আনা হয়েছে — সেভ বা বাতিল করুন।');
+        setCheckpointToast('আগের সংরক্ষণ না-করা পরিবর্তন ফিরিয়ে আনা হয়েছে — সংরক্ষণ বা বাতিল করুন।');
       }
     }
     const isSessionHtmlFile = selectedArtifact === sessionIndexPath;

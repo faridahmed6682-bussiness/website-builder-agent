@@ -10,6 +10,9 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const src = path.join(root, 'server', 'agent', 'skills');
 const dst = path.join(root, 'dist-server', 'skills');
 
+// C21-L1: clean first — deleted/renamed SKILL.md must not linger
+// in incremental builds (dist copy is resolution candidate #1).
+fs.rmSync(dst, { recursive: true, force: true });
 let copied = 0;
 function walk(dir) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {

@@ -306,7 +306,7 @@ function chordKey(e: React.KeyboardEvent | KeyboardEvent): string | null {
 }
 
 /**
- * Live Browser tab — a Muse-like screencast of the shared live pages, now
+ * Live Browser tab — a live screencast of the shared live pages, now
  * with up to 4 tabs. Only the ACTIVE tab streams frames (one EventSource
  * at a time, same load as the old single tab); switching tabs reconnects
  * the stream and the first frame arrives immediately. Each tab keeps its

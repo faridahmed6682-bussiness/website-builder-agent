@@ -7,7 +7,7 @@
     "dev": "tsx server.ts",
     "build": "npm run lint:build && vite build && npm run build:server",
     "build:api": "npm run lint:build && vite build && esbuild server.ts --bundle --platform=node --format=esm --packages=external --minify --keep-names --outfile=dist-server/server.js && node scripts/copy-skills.mjs",
-    "build:worker": "npm run lint:worker && esbuild server/workerMain.ts --bundle --platform=node --format=esm --packages=external --minify --keep-names --outfile=dist-server/worker.js && esbuild server/workerAppMain.ts --bundle --platform=node --format=esm --packages=external --minify --keep-names --outfile=dist-server/worker-app.js",
+    "build:worker": "npm run lint:worker && esbuild server/workerMain.ts --bundle --platform=node --format=esm --packages=external --minify --keep-names --outfile=dist-server/worker.js && esbuild server/workerAppMain.ts --bundle --platform=node --format=esm --packages=external --minify --keep-names --outfile=dist-server/worker-app.js && node scripts/copy-skills.mjs",
     "build:server": "esbuild server.ts --bundle --platform=node --format=esm --packages=external --minify --keep-names --outfile=dist-server/server.js && esbuild server/workerMain.ts --bundle --platform=node --format=esm --packages=external --minify --keep-names --outfile=dist-server/worker.js && esbuild server/workerAppMain.ts --bundle --platform=node --format=esm --packages=external --minify --keep-names --outfile=dist-server/worker-app.js && node scripts/copy-skills.mjs",
     "start": "node --max-old-space-size=256 --max-semi-space-size=8 dist-server/server.js",
     "start:worker": "node --max-old-space-size=256 --max-semi-space-size=8 dist-server/worker.js",

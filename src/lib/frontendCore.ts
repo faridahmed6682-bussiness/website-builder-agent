@@ -654,7 +654,9 @@ export function imageHeaderDimensions(bytes: Uint8Array): { width: number; heigh
 export const MAX_IMAGE_PIXELS = 40_000_000;
 
 export function imagePixelError(dims: { width: number; height: number } | null): string | null {
-  if (!dims) return null;
+  // C16-M4: unparseable header fails CLOSED — the old null pass fell
+  // through to a full decode, exactly the decompression bomb.
+  if (!dims) return 'ছবিটির মাপ বোঝা যায়নি — অন্য একটি JPG/PNG ছবি পাঠান। (Could not read the image dimensions.)';
   if (dims.width <= 0 || dims.height <= 0 || dims.width * dims.height > MAX_IMAGE_PIXELS) {
     return 'ছবিটির মাপ অনেক বড় — ছোট মাপের ছবি পাঠান। (Image dimensions are too large.)';
   }
@@ -677,4 +679,43 @@ export function isAnimatedImage(bytes: Uint8Array): boolean {
     return ascii(12, 4) === 'VP8X' && (bytes[20] & 0x02) !== 0;
   }
   return false;
+}
+
+/** C16-L4: JPEG EXIF orientation (1-8) from the APP1 segment, so a
+ * resize target can swap width/height for orientations 5-8 instead
+ * of squash-resizing a rotated phone photo. Null when absent. */
+export function jpegExifOrientation(bytes: Uint8Array): number | null {
+  if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return null;
+  const u16be = (o: number): number => (bytes[o] << 8) | bytes[o + 1];
+  let o = 2;
+  while (o + 4 <= bytes.length && bytes[o] === 0xff) {
+    const marker = bytes[o + 1];
+    const len = u16be(o + 2);
+    if (len < 2) return null;
+    if (marker === 0xe1 && o + 10 <= bytes.length
+      && String.fromCharCode(...bytes.subarray(o + 4, o + 10)) === 'Exif\0\0') {
+      const tiff = o + 10;
+      if (tiff + 8 > bytes.length) return null;
+      const le = bytes[tiff] === 0x49 && bytes[tiff + 1] === 0x49;
+      const u16 = (p: number): number => (le ? bytes[p] | (bytes[p + 1] << 8) : u16be(p));
+      const u32 = (p: number): number => (le
+        ? (bytes[p] | (bytes[p + 1] << 8) | (bytes[p + 2] << 16) | (bytes[p + 3] << 24)) >>> 0
+        : ((bytes[p] << 24) | (bytes[p + 1] << 16) | (bytes[p + 2] << 8) | bytes[p + 3]) >>> 0);
+      const ifd = tiff + u32(tiff + 4);
+      if (ifd + 2 > bytes.length) return null;
+      const entries = u16(ifd);
+      for (let i = 0; i < entries; i++) {
+        const e = ifd + 2 + i * 12;
+        if (e + 12 > bytes.length) return null;
+        if (u16(e) === 0x0112) {
+          const v = u16(e + 8);
+          return v >= 1 && v <= 8 ? v : null;
+        }
+      }
+      return null;
+    }
+    if (marker === 0xda) return null; // SOS: header over
+    o += 2 + len;
+  }
+  return null;
 }

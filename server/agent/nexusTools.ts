@@ -3112,8 +3112,11 @@ async function execGenerateImage(args: ToolArgs, execCtx?: LiveExecCtx): Promise
   const reqH = Math.trunc(Number(args.height)) || 512;
   const width = Math.min(Math.max(reqW, 64), 1024);
   const height = Math.min(Math.max(reqH, 64), 1024);
-  const imgOwner = execCtx?.pairingId == null || isOwnerKey(ownerKeyForPairing(execCtx.pairingId));
-  const release = reserveGeneratedSlot(generatedSessionTag(execCtx?.pairingId || execCtx?.googleSub || execCtx?.sessionId), imgOwner);
+  // C16-H1: no pairing is NEVER the owner; identity is pairing/
+  // googleSub, never the rotatable sessionId.
+  const imgOwner = execCtx?.pairingId != null && isOwnerKey(ownerKeyForPairing(execCtx.pairingId));
+  const imgIdentity = execCtx?.pairingId || execCtx?.googleSub || 'anon-shared';
+  const release = reserveGeneratedSlot(generatedSessionTag(imgIdentity), imgOwner);
   if (!release) return { error: 'Too many image generations in flight right now — wait for one to finish, then retry.' };
   try {
     const url = `https://image.pollinations.ai/prompt/${encodeURIComponent(prompt)}?width=${String(width)}&height=${String(height)}&model=flux&nologo=true`;
@@ -3130,7 +3133,7 @@ async function execGenerateImage(args: ToolArgs, execCtx?: LiveExecCtx): Promise
       return { error: `Pollinations returned a non-image response (${contentType || 'no content-type'}). Try a different prompt.` };
     }
     const buf = await readBodyCapped(res);
-    const saved = await saveGeneratedImage(buf, { sessionId: execCtx?.sessionId, owner: imgOwner, identityKey: execCtx?.pairingId || execCtx?.googleSub || execCtx?.sessionId });
+    const saved = await saveGeneratedImage(buf, { sessionId: execCtx?.sessionId, owner: imgOwner, identityKey: imgIdentity });
     const notes: string[] = [];
     if (promptTruncated) notes.push(`prompt was truncated to 300 chars (was ${String(Array.from(rawPrompt).length)})`);
     if (width !== reqW || height !== reqH) notes.push(`dimensions clamped to ${String(width)}x${String(height)} (requested ${String(reqW)}x${String(reqH)}, allowed 64-1024)`);
@@ -3139,7 +3142,7 @@ async function execGenerateImage(args: ToolArgs, execCtx?: LiveExecCtx): Promise
       imageUrl: saved.imageUrl,
       ...(saved.projectPath ? { projectPath: saved.projectPath } : {}),
       width, height,
-      message: `Image generated: ${saved.imageUrl} (Pollinations, free, no key; ${String(width)}x${String(height)}).${saved.projectPath ? ` A copy is in the project at ${saved.projectPath} — reference that relative path from the built site so it survives deploy/export.` : ''}${notes.length ? ` Note: ${notes.join('; ')}.` : ''}`,
+      message: `Image generated: ${saved.imageUrl} (Pollinations, free, no key; ${String(width)}x${String(height)}).${saved.projectPath ? ` A copy is in the project at ${saved.projectPath} — reference that relative path from the built site so it survives deploy/export.` : ''}${saved.projectCopyError ? ` Note: project copy failed (${saved.projectCopyError}); the preview URL works but will expire in 7 days.` : ''}${notes.length ? ` Note: ${notes.join('; ')}.` : ''}`,
     };
   } catch (err: unknown) {
     return { error: errMsg(err) };

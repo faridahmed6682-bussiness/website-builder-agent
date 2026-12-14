@@ -13,6 +13,11 @@
  * template), so its photos need internet; every other template is fully
  * self-contained (single-file ones inline; multi-file ones ship their
  * own sibling CSS/JS/pages).
+ *
+ * Copy glossary (C29-L5), per surface: published template sites use
+ * Bengali হোয়াটসঅ্যাপ + Bengali digits (customer-facing); the app UI
+ * uses the WhatsApp brand name + Latin digits. Keep each surface
+ * consistent within itself.
  */
 import {
   Globe,
@@ -68,7 +73,7 @@ export const STATIC_TEMPLATES: StaticTemplate[] = [
     title: 'ব্যবসার ল্যান্ডিং পেজ',
     kind: 'Landing',
     badge: 'টেমপ্লেট • ফ্রি',
-    description: 'হিরো, সুবিধা, মূল্য ও যোগাযোগ — যেকোনো ছোট ব্যবসার জন্য।',
+    description: 'হিরো, সুবিধা, মূল্য ও যোগাযোগ — যেকোনো ছোট ব্যবসার জন্য। ভেতরের লেখা উদাহরণ — নিজের তথ্য বসিয়ে নিন।',
     icon: Globe,
     color: 'from-indigo-500/20 to-purple-500/20 border-indigo-500/30 text-indigo-300',
     html: `<!DOCTYPE html>
@@ -120,12 +125,12 @@ footer{background:#0f172a;color:#94a3b8;text-align:center;padding:28px;font-size
 <body>
 <header><div class="nav"><div class="logo">সহজ বাজার</div><a class="btn" href="#contact">যোগাযোগ করুন</a></div></header>
 <div class="hero"><div class="wrap">
-<h1>মানসম্মত পণ্য, সেরা দামে —<br>আপনার দরজায় পৌঁছে যাবে</h1>
+<h1>মানসম্মত পণ্য —<br>আপনার দরজায় পৌঁছে যাবে</h1>
 <p>রংপুরসহ সারা দেশে হোম ডেলিভারি। ক্যাশ অন ডেলিভারি সুবিধা আর বন্ধুত্বপূর্ণ সেবা।</p>
 <a class="cta" href="#plans">অর্ডার করুন</a><a class="cta2" href="#features">আরও জানুন</a>
 </div></div>
 <section id="features"><div class="wrap">
-<h2>কেন আমরাই সেরা?</h2><p class="sub">গ্রাহকের আস্থাই আমাদের সবচেয়ে বড় সম্পদ</p>
+<h2>কেন আমাদের বেছে নেবেন?</h2><p class="sub">গ্রাহকের আস্থাই আমাদের সবচেয়ে বড় সম্পদ</p>
 <div class="cards">
 <div class="card"><div class="ic">🚚</div><h3>দ্রুত ডেলিভারি</h3><p>রংপুরসহ সারা দেশে হোম ডেলিভারি।</p></div>
 <div class="card"><div class="ic">💰</div><h3>ক্যাশ অন ডেলিভারি</h3><p>পণ্য হাতে পেয়ে তারপর পেমেন্ট — কোনো আগাম ঝুঁকি নেই।</p></div>
@@ -152,7 +157,7 @@ footer{background:#0f172a;color:#94a3b8;text-align:center;padding:28px;font-size
     title: 'ক্রিয়েটিভ পোর্টফোলিও',
     kind: 'Portfolio',
     badge: 'টেমপ্লেট • ফ্রি',
-    description: 'কাজের নমুনা, দক্ষতা ও যোগাযোগ — ফ্রিল্যান্সার ও ডিজাইনারদের জন্য।',
+    description: 'কাজের নমুনা, দক্ষতা ও যোগাযোগ — ফ্রিল্যান্সার ও ডিজাইনারদের জন্য। ভেতরের লেখা উদাহরণ — নিজের তথ্য বসিয়ে নিন।',
     icon: Briefcase,
     color: 'from-fuchsia-500/20 to-pink-500/20 border-fuchsia-500/30 text-fuchsia-300',
     html: `<!DOCTYPE html>
@@ -161,9 +166,9 @@ footer{background:#0f172a;color:#94a3b8;text-align:center;padding:28px;font-size
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="theme-color" content="#0f172a">
-<title>Mehedi Hasan — Creative Designer &amp; Developer</title>
+<title>আমার পোর্টফোলিও — Creative Designer &amp; Developer</title>
 <meta name="description" content="কাজের নমুনা, দক্ষতা ও যোগাযোগ — ফ্রিল্যান্সার ও ডিজাইনারদের জন্য।">
-<meta property="og:title" content="Mehedi Hasan — Creative Designer &amp; Developer">
+<meta property="og:title" content="আমার পোর্টফোলিও — Creative Designer &amp; Developer">
 <meta property="og:description" content="কাজের নমুনা, দক্ষতা ও যোগাযোগ — ফ্রিল্যান্সার ও ডিজাইনারদের জন্য।">
 <meta property="og:type" content="website">
 <style>
@@ -205,31 +210,32 @@ footer{text-align:center;color:#64748b;padding:28px;font-size:13px}
 </head>
 <body>
 <div class="wrap">
-<header><div class="logo">Mehedi<span>.</span></div><nav><a href="#work">Work</a><a href="#skills">Skills</a><a href="#contact">Contact</a></nav></header>
+<header><div class="logo">আমার<span> পোর্টফোলিও</span></div><nav><a href="#work">Work</a><a href="#skills">Skills</a><a href="#contact">Contact</a></nav></header>
 <div class="hero">
 <div class="avatar">🔗</div>
-<h1>Hi, I'm Mehedi Hasan —<br><span>Designer &amp; Developer</span></h1>
-<p>I build clean, fast websites and brands for small businesses in Bangladesh — from landing pages to full online shops.</p>
+<!-- নিজের নাম এখানে বসান। -->
+<h1>Hi, I'm a<br><span>Designer &amp; Developer</span></h1>
+<p>I build clean, fast websites and brands for small businesses — from landing pages to full online shops.</p>
 <a class="btn" href="#work">See my work</a><a class="btn ghost" href="#contact">Hire me</a>
 </div>
 <section id="work"><h2>Selected Work</h2><div class="grid">
-<div class="card"><div class="thumb">🛍️</div><div class="body"><h3>Munsi Store — Online Shop</h3><p>Full e-commerce site with cart, bKash payment and WhatsApp orders.</p><span class="tag">E-Commerce</span></div></div>
-<div class="card"><div class="thumb">🎨</div><div class="body"><h3>Brand Identity — Crochet Studio</h3><p>Logo, packaging and Instagram kit for a handmade crochet exporter.</p><span class="tag">Branding</span></div></div>
+<div class="card"><div class="thumb">🛍️</div><div class="body"><h3>Online Shop Website</h3><p>Example project: e-commerce site with cart, mobile payment and WhatsApp orders.</p><span class="tag">E-Commerce</span></div></div>
+<div class="card"><div class="thumb">🎨</div><div class="body"><h3>Brand Identity Design</h3><p>Example project: logo, packaging and social media kit for a small brand.</p><span class="tag">Branding</span></div></div>
 <!-- Third project goes here when you have a real one — never invent a project. -->
 </div></section>
 <section id="skills"><h2>Skills</h2>
 <p style="color:#94a3b8;font-size:13px">নিচের মাত্রাগুলো নিজের মূল্যায়ন — নিজের মতো করে বদলে নিন।</p>
-<div class="skill"><div class="row"><span>HTML / CSS / JavaScript</span><span>95%</span></div><div class="bar"><i style="width:95%"></i></div></div>
-<div class="skill"><div class="row"><span>React &amp; PWA</span><span>85%</span></div><div class="bar"><i style="width:85%"></i></div></div>
-<div class="skill"><div class="row"><span>UI / UX Design</span><span>88%</span></div><div class="bar"><i style="width:88%"></i></div></div>
-<div class="skill"><div class="row"><span>Digital Marketing</span><span>80%</span></div><div class="bar"><i style="width:80%"></i></div></div>
+<div class="skill"><div class="row"><span>HTML / CSS / JavaScript</span><span>নিজের মূল্যায়ন</span></div><div class="bar"><i style="width:95%"></i></div></div>
+<div class="skill"><div class="row"><span>React &amp; PWA</span><span>নিজের মূল্যায়ন</span></div><div class="bar"><i style="width:85%"></i></div></div>
+<div class="skill"><div class="row"><span>UI / UX Design</span><span>নিজের মূল্যায়ন</span></div><div class="bar"><i style="width:88%"></i></div></div>
+<div class="skill"><div class="row"><span>Digital Marketing</span><span>নিজের মূল্যায়ন</span></div><div class="bar"><i style="width:80%"></i></div></div>
 </section>
-<section><h2>What clients say</h2><p>Real client words go here — never write an invented quote. Add a testimonial only when a real client has said it.</p><!-- Real client words go here when you have them, e.g.:
+<section><h2>What clients say</h2><!-- Real client words go here — never write an invented quote. --><!-- Real client words go here when you have them, e.g.:
 <div class="testi">"...client's real words, quoted exactly..." — Real client name, place</div>
 --></section>
-<section id="contact"><div class="contact"><h2>Let's build something great</h2><p>Available for freelance projects — reply as soon as possible.</p><p>Your real email address goes here.</p><!-- Replace with your real email address as a mailto: link only once it is real — example.com is not a real mailbox. --></div></section>
+<section id="contact"><div class="contact"><h2>Let's build something great</h2><p>Available for freelance projects — reply as soon as possible.</p><!-- Replace with your real email address as a mailto: link only once it is real — example.com is not a real mailbox. --></div></section>
 </div>
-<footer>© 2026 Mehedi Hasan • Rangpur, Bangladesh</footer>
+<footer>© 2026 আমার পোর্টফোলিও • বাংলাদেশ</footer>
 </body>
 </html>`,
   },
@@ -249,7 +255,7 @@ footer{text-align:center;color:#64748b;padding:28px;font-size:13px}
     title: 'রেস্তোরাঁ / খাবারের মেনু',
     kind: 'Restaurant',
     badge: 'টেমপ্লেট • ফ্রি',
-    description: 'বাংলা মেনু, ক্যাটাগরি ফিল্টার ও অর্ডার — রেস্তোরাঁর জন্য।',
+    description: 'বাংলা মেনু, ক্যাটাগরি ফিল্টার ও অর্ডার — রেস্তোরাঁর জন্য। ভেতরের লেখা উদাহরণ — নিজের তথ্য বসিয়ে নিন।',
     icon: UtensilsCrossed,
     color: 'from-amber-500/20 to-orange-500/20 border-amber-500/30 text-amber-300',
     html: `<!DOCTYPE html>
@@ -433,7 +439,7 @@ function bookNow(e){e.preventDefault();var phone=document.getElementById('salonP
     title: 'টিউশন / কোচিং সেন্টার',
     kind: 'Tuition',
     badge: 'টেমপ্লেট • ফ্রি',
-    description: 'বিষয়, ফি ও ভর্তি ফর্ম — কোচিং সেন্টারের জন্য।',
+    description: 'বিষয়, ফি ও ভর্তি ফর্ম — কোচিং সেন্টারের জন্য। ভেতরের লেখা উদাহরণ — নিজের তথ্য বসিয়ে নিন।',
     icon: GraduationCap,
     color: 'from-blue-500/20 to-cyan-500/20 border-blue-500/30 text-blue-300',
     html: `<!DOCTYPE html>
@@ -507,7 +513,7 @@ footer{background:#1e3a8a;color:#bfdbfe;text-align:center;padding:22px;font-size
 <tr><td>সকাল ব্যাচ</td><td>সকাল ৭টা — ১০টা</td><td>শনি – বৃহস্পতি</td></tr>
 <tr><td>বিকেল ব্যাচ</td><td>বিকেল ৩টা — ৬টা</td><td>শনি – বৃহস্পতি</td></tr>
 <tr><td>সন্ধ্যা ব্যাচ</td><td>সন্ধ্যা ৬টা — ৯টা</td><td>শনি – বৃহস্পতি</td></tr></table>
-<h2 style="margin-top:40px">আমাদের শিক্ষকবৃন্দ</h2><p class="sub">অভিজ্ঞ শিক্ষক — নিচে আসল শিক্ষকদের নাম ও বিষয় বসান।</p>
+<h2 style="margin-top:40px">আমাদের শিক্ষকবৃন্দ</h2><!-- আসল শিক্ষকদের নাম ও বিষয় এখানে বসান। -->
 <div class="teachers">
 <div class="t"><div class="av">শি</div><b>গণিত</b><br><span style="color:#64748b;font-size:13px">গণিত বিভাগ</span></div>
 <div class="t"><div class="av">শি</div><b>ইংরেজি</b><br><span style="color:#64748b;font-size:13px">ইংরেজি বিভাগ</span></div>
@@ -520,13 +526,13 @@ footer{background:#1e3a8a;color:#bfdbfe;text-align:center;padding:22px;font-size
 <label for="tuitionPhone">অভিভাবকের ফোন</label><input id="tuitionPhone" required placeholder="01XXXXXXXXX">
 <p id="admitError" style="color:#b91c1c;font-size:13px;margin-top:4px"></p>
 <button type="submit">ভর্তির আবেদন জমা দিন</button>
-</form><div id="done">✅ ধন্যবাদ! আপনার আবেদনটি পেয়েছি — ভর্তির বিষয়ে শীঘ্রই ফোন করা হবে।</div><div id="admitSend" style="display:none;margin-top:14px"></div></div>
+</form><div id="done">✅ ধন্যবাদ! আবেদনটি এই ডিভাইসে সংরক্ষিত হয়েছে।</div><div id="admitSend" style="display:none;margin-top:14px"></div></div>
 </div>
 <footer>© ২০২৬ আলো কোচিং সেন্টার • রংপুর</footer>
 <script>
 var TUITION_WHATSAPP=''; /* মালিকের জন্য: ভর্তির আবেদন WhatsApp-এ পেতে নিজের নম্বর বসান, যেমন '8801712345678' — খালি রাখলে আবেদন শুধু এই ডিভাইসে সংরক্ষিত হবে। */
 ${WHATSAPP_NORMALIZER_JS}
-function admitNow(e){e.preventDefault();var phone=document.getElementById('tuitionPhone').value.trim();var err=document.getElementById('admitError');if(!/^01[3-9]\\d{8}$/.test(phone)){if(err)err.textContent='সঠিক মোবাইল নম্বর দিন (01 দিয়ে শুরু, মোট ১১ সংখ্যা)';return false;}if(err)err.textContent='';var b={name:document.getElementById('tuitionName').value.trim(),cls:document.getElementById('tuitionClass').value,phone:phone,createdAt:new Date().toISOString()};try{var k='tuition-admissions-v1';var l=JSON.parse(localStorage.getItem(k)||'[]');if(!Array.isArray(l))l=[];l.push(b);localStorage.setItem(k,JSON.stringify(l));}catch(ex){}var send=document.getElementById('admitSend');if(send){var _wa=normalizeWhatsAppNumber(TUITION_WHATSAPP);if(_wa){var msg='আসসালামু আলাইকুম, ভর্তির আবেদন করতে চাই।\\nনাম: '+b.name+'\\nশ্রেণি: '+b.cls+'\\nফোন: '+b.phone;send.innerHTML='<a href="https://wa.me/'+_wa+'?text='+encodeURIComponent(msg)+'" target="_blank" rel="noopener" style="display:block;background:#2563eb;color:#fff;text-align:center;padding:12px;border-radius:999px;font-weight:800;text-decoration:none">হোয়াটসঅ্যাপে আবেদন পাঠান</a>';}else{send.innerHTML='<p style="color:#64748b;font-size:13px;text-align:center">আবেদনটি এই ডিভাইসে সংরক্ষিত হয়েছে — মালিকের WhatsApp নম্বর বসানো হলে এখান থেকে সরাসরি পাঠানো যাবে।</p>';}send.style.display='block';}document.getElementById('done').style.display='block';e.target.reset();return false;}
+function admitNow(e){e.preventDefault();var phone=document.getElementById('tuitionPhone').value.trim();var err=document.getElementById('admitError');if(!/^01[3-9]\\d{8}$/.test(phone)){if(err)err.textContent='সঠিক মোবাইল নম্বর দিন (01 দিয়ে শুরু, মোট ১১ সংখ্যা)';return false;}if(err)err.textContent='';var b={name:document.getElementById('tuitionName').value.trim(),cls:document.getElementById('tuitionClass').value,phone:phone,createdAt:new Date().toISOString()};try{var k='tuition-admissions-v1';var l=JSON.parse(localStorage.getItem(k)||'[]');if(!Array.isArray(l))l=[];l.push(b);localStorage.setItem(k,JSON.stringify(l));}catch(ex){}var send=document.getElementById('admitSend');if(send){var _wa=normalizeWhatsAppNumber(TUITION_WHATSAPP);if(_wa){var msg='আসসালামু আলাইকুম, ভর্তির আবেদন করতে চাই।\\nনাম: '+b.name+'\\nশ্রেণি: '+b.cls+'\\nফোন: '+b.phone;send.innerHTML='<a href="https://wa.me/'+_wa+'?text='+encodeURIComponent(msg)+'" target="_blank" rel="noopener" style="display:block;background:#2563eb;color:#fff;text-align:center;padding:12px;border-radius:999px;font-weight:800;text-decoration:none">হোয়াটসঅ্যাপে আবেদন পাঠান</a>';}else{send.innerHTML='<p style="color:#64748b;font-size:13px;text-align:center">আবেদনটি এই ডিভাইসে সংরক্ষিত হয়েছে — মালিকের WhatsApp নম্বর বসানো হলে এখান থেকে সরাসরি পাঠানো যাবে।</p>';}send.style.display='block';}var doneEl=document.getElementById('done');if(normalizeWhatsAppNumber(TUITION_WHATSAPP)){doneEl.textContent='✅ ধন্যবাদ! নিচের বোতামে হোয়াটসঅ্যাপে আবেদনটি পাঠালে ভর্তির বিষয়ে যোগাযোগ করা হবে।';}doneEl.style.display='block';e.target.reset();return false;}
 </script>
 </body>
 </html>`,
@@ -581,7 +587,7 @@ footer{background:#134e4a;color:#99f6e4;text-align:center;padding:22px;font-size
 <div class="wrap">
 <div class="notice">📢 <b>জরুরি নোটিশ (উদাহরণ):</b> আগামী শুক্রবার জুমার খুতবা শুরু দুপুর ১২:৩০ মিনিটে। মসজিদের নতুন ভবনের ছাদ ঢালাইয়ের কাজ চলছে — দানের জন্য কমিটির সঙ্গে যোগাযোগ করুন।</div>
 <h2>🕌 নামাজের সময়সূচি</h2>
-<p style="color:#475569;font-size:14px;margin-bottom:12px">উদাহরণ সময়সূচি — নিজের মসজিদের সময় বসান। নিচের সময়গুলো আসল সময় নয়।</p>
+<!-- উদাহরণ সময়সূচি — নিজের মসজিদের আসল সময় বসান; নিচের সময়গুলো আসল নয়। --><p style="color:#475569;font-size:14px;margin-bottom:12px">সময়সূচি প্রতি মাসে হালনাগাদ করা হয়।</p>
 <table>
 <tr><th>নামাজ</th><th>আজান</th><th>জামাত</th></tr>
 <tr><td>ফজর</td><td>ভোর ৫:০০</td><td class="now">ভোর ৫:৩০</td></tr>
@@ -594,7 +600,7 @@ footer{background:#134e4a;color:#99f6e4;text-align:center;padding:22px;font-size
 <div class="grid">
 <div class="card"><h3>📖 কুরআন শিক্ষা</h3><p>শিশুদের জন্য প্রতিদিন বাদ ফজর ও বাদ আসর কুরআন শিক্ষার ক্লাস। ভর্তি সম্পূর্ণ ফ্রি।</p></div>
 <div class="card"><h3>🕌 ইমাম ও খতিব</h3><p>পাঁচ ওয়াক্ত নামাজ ও জুমার খুতবা পরিচালনা করেন।</p></div>
-<div class="card"><h3>💰 এ মাসের দান</h3><p class="big">—</p><p>নিজের মসজিদের আসল দানের হিসাব ও লক্ষ্য এখানে বসান।</p></div>
+<div class="card"><h3>💰 এ মাসের দান</h3><p class="big">—</p><!-- আসল দানের হিসাব ও লক্ষ্য এখানে বসান। --></div>
 <div class="card"><h3>📅 আসন্ন অনুষ্ঠান</h3><p>ইসলামিক আলোচনা সভা — আগামী শুক্রবার বাদ মাগরিব। সবার আমন্ত্রণ রইল।</p></div>
 </div>
 <div class="donate"><h2 style="color:#fff">মসজিদের উন্নয়নে দান করুন</h2><p>সদকায়ে জারিয়া — আপনার দানেই গড়ে উঠবে আল্লাহর ঘর। দান করতে মসজিদ কমিটির সঙ্গে যোগাযোগ করুন।</p></div>
@@ -608,7 +614,7 @@ footer{background:#134e4a;color:#99f6e4;text-align:center;padding:22px;font-size
     title: 'সিভি / রিজিউমে',
     kind: 'CV',
     badge: 'টেমপ্লেট • ফ্রি',
-    description: 'পরিষ্কার, প্রিন্ট-বান্ধব সিভি — চাকরির আবেদনের জন্য।',
+    description: 'পরিষ্কার, প্রিন্ট-বান্ধব সিভি — চাকরির আবেদনের জন্য। ভেতরের লেখা উদাহরণ — নিজের তথ্য বসিয়ে নিন।',
     icon: FileText,
     color: 'from-slate-500/20 to-gray-500/20 border-slate-500/30 text-slate-300',
     html: `<!DOCTYPE html>
@@ -617,9 +623,9 @@ footer{background:#134e4a;color:#99f6e4;text-align:center;padding:22px;font-size
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="theme-color" content="#1e293b">
-<title>Mehedi Hasan — CV / Resume</title>
+<title>আমার সিভি — CV / Resume</title>
 <meta name="description" content="পরিষ্কার, প্রিন্ট-বান্ধব সিভি — চাকরির আবেদনের জন্য।">
-<meta property="og:title" content="Mehedi Hasan — CV / Resume">
+<meta property="og:title" content="আমার সিভি — CV / Resume">
 <meta property="og:description" content="পরিষ্কার, প্রিন্ট-বান্ধব সিভি — চাকরির আবেদনের জন্য।">
 <meta property="og:type" content="website">
 <style>
@@ -649,21 +655,23 @@ p{font-size:14px}
 <body>
 <div class="print-btn"><button onclick="window.print()">🖨️ Print / Save as PDF</button></div>
 <div class="page">
-<h1>Mehedi Hasan</h1>
+<!-- নিজের নাম এখানে বসান। -->
+<h1>আমার নাম</h1>
 <div class="role">Small Business Owner &amp; Web Developer</div>
-<div class="contact"><span>📍 Rangpur, Bangladesh</span><span>✉️ (your email here)</span><span>🌐 (your Facebook profile link here)</span></div>
+<!-- নিজের শহর, ইমেইল ও প্রোফাইল লিংক এখানে বসান। -->
+<div class="contact"><span>📍 বাংলাদেশ</span></div>
 <h2>Profile</h2>
-<p>Entrepreneur and self-taught web developer from Rangpur with 3+ years of experience running a retail shop and building websites for local businesses. I combine practical business sense with modern web skills — landing pages, online shops and PWA apps that work on any phone.</p>
+<p>Example profile: entrepreneur and self-taught web developer building websites for local businesses — landing pages, online shops and PWA apps that work on any phone. Replace with your own summary.</p>
 <h2>Experience</h2>
-<div class="job"><div class="row"><b>Owner — Munsi Store</b><i>2023 — Present</i></div><ul><li>Run a retail shop in Rangpur; manage sourcing, pricing and daily sales.</li><li>Built the shop's online store with cart, bKash payment and WhatsApp orders.</li><li>Run Facebook marketing and WhatsApp orders for the shop.</li></ul></div>
+<div class="job"><div class="row"><b>Owner — Example Retail Shop</b><i>2023 — Present</i></div><ul><li>Run a retail shop; manage sourcing, pricing and daily sales.</li><li>Built the shop's online store with cart, bKash payment and WhatsApp orders.</li><li>Run Facebook marketing and WhatsApp orders for the shop.</li></ul></div>
 <div class="job"><div class="row"><b>Freelance Web Developer</b><i>2024 — Present</i></div><ul><li>Built websites for local shops, coaching centres and restaurants.</li><li>Specialise in fast, mobile-first sites that work offline as PWA apps.</li></ul></div>
-<div class="job"><div class="row"><b>Handmade Crochet Exporter</b><i>2025 — Present</i></div><ul><li>Export handmade crochet products to buyers in the USA and UK.</li><li>Manage product photography, wholesale pricing and international shipping.</li></ul></div>
+<div class="job"><div class="row"><b>Online Seller</b><i>2025 — Present</i></div><ul><li>Sell products online; manage listings, pricing and delivery.</li><li>Handle product photography and customer messages.</li></ul></div>
 <h2>Skills</h2>
 <div class="skills"><span>HTML / CSS / JavaScript</span><span>React</span><span>PWA</span><span>Firebase</span><span>GitHub</span><span>Digital Marketing</span><span>Facebook Ads</span><span>Wholesale Sourcing</span></div>
 <h2>Education</h2>
-<p style="color:#64748b;font-size:13px;margin-bottom:10px">Example education — replace with your own schools and years before sending this CV.</p>
-<div class="edu"><b>HSC — Business Studies</b><br>Rangpur Govt. College • 2023</div>
-<div class="edu"><b>SSC — Science</b><br>Rangpur Zilla School • 2021</div>
+<!-- Example education — replace with your own schools and years before sending this CV. -->
+<div class="edu"><b>HSC</b></div>
+<div class="edu"><b>SSC</b></div>
 <h2>Languages</h2>
 <p>Bengali (native) • English (working proficiency)</p>
 <h2>References</h2>
@@ -749,7 +757,7 @@ footer{padding:26px;color:#9f1239;font-size:14px}
 <label for="rsvpName">আপনার নাম</label><input id="rsvpName" required placeholder="আপনার নাম">
 <label for="rsvpGuests">কতজন আসবেন?</label><select id="rsvpGuests"><option>১ জন</option><option>২ জন</option><option>৩ জন</option><option>৪+ জন</option></select>
 <button type="submit">উপস্থিতি নিশ্চিত করুন</button>
-</form><div id="done">❤️ ধন্যবাদ! আপনার উপস্থিতির অপেক্ষায় থাকব।</div><div id="rsvpSend" style="display:none;margin-top:14px"></div></div>
+</form><div id="done">❤️ ধন্যবাদ! উপস্থিতিটি এই ডিভাইসে সংরক্ষিত হয়েছে।</div><div id="rsvpSend" style="display:none;margin-top:14px"></div></div>
 </div>
 <footer>আমাদের বিয়ে • বাংলাদেশ</footer>
 <script>
@@ -766,7 +774,7 @@ document.getElementById('s').textContent=Math.floor(diff/1000)%60;
 tick();setInterval(tick,1000);
 var EVENT_WHATSAPP=''; /* আয়োজকের জন্য: RSVP WhatsApp-এ পেতে নিজের নম্বর বসান, যেমন '8801712345678' — খালি রাখলে উপস্থিতি শুধু এই ডিভাইসে সংরক্ষিত হবে। */
 ${WHATSAPP_NORMALIZER_JS}
-function rsvpNow(e){e.preventDefault();var b={name:document.getElementById('rsvpName').value.trim(),guests:document.getElementById('rsvpGuests').value,createdAt:new Date().toISOString()};try{var k='event-rsvps-v1';var l=JSON.parse(localStorage.getItem(k)||'[]');if(!Array.isArray(l))l=[];l.push(b);localStorage.setItem(k,JSON.stringify(l));}catch(ex){}var send=document.getElementById('rsvpSend');if(send){var _wa=normalizeWhatsAppNumber(EVENT_WHATSAPP);if(_wa){var msg='আসসালামু আলাইকুম, বিয়েতে আসছি।\\nনাম: '+b.name+'\\nআসবেন: '+b.guests;send.innerHTML='<a href="https://wa.me/'+_wa+'?text='+encodeURIComponent(msg)+'" target="_blank" rel="noopener" style="display:block;background:#be185d;color:#fff;text-align:center;padding:12px;border-radius:999px;font-weight:800;text-decoration:none">হোয়াটসঅ্যাপে জানান</a>';}else{send.innerHTML='<p style="color:#6b7280;font-size:13px;text-align:center">উপস্থিতিটি এই ডিভাইসে সংরক্ষিত হয়েছে — আয়োজকের WhatsApp নম্বর বসানো হলে এখান থেকে সরাসরি পাঠানো যাবে।</p>';}send.style.display='block';}document.getElementById('done').style.display='block';e.target.reset();return false;}
+function rsvpNow(e){e.preventDefault();var b={name:document.getElementById('rsvpName').value.trim(),guests:document.getElementById('rsvpGuests').value,createdAt:new Date().toISOString()};try{var k='event-rsvps-v1';var l=JSON.parse(localStorage.getItem(k)||'[]');if(!Array.isArray(l))l=[];l.push(b);localStorage.setItem(k,JSON.stringify(l));}catch(ex){}var send=document.getElementById('rsvpSend');if(send){var _wa=normalizeWhatsAppNumber(EVENT_WHATSAPP);if(_wa){var msg='আসসালামু আলাইকুম, বিয়েতে আসছি।\\nনাম: '+b.name+'\\nআসবেন: '+b.guests;send.innerHTML='<a href="https://wa.me/'+_wa+'?text='+encodeURIComponent(msg)+'" target="_blank" rel="noopener" style="display:block;background:#be185d;color:#fff;text-align:center;padding:12px;border-radius:999px;font-weight:800;text-decoration:none">হোয়াটসঅ্যাপে জানান</a>';}else{send.innerHTML='<p style="color:#6b7280;font-size:13px;text-align:center">উপস্থিতিটি এই ডিভাইসে সংরক্ষিত হয়েছে — আয়োজকের WhatsApp নম্বর বসানো হলে এখান থেকে সরাসরি পাঠানো যাবে।</p>';}send.style.display='block';}var doneEl=document.getElementById('done');if(normalizeWhatsAppNumber(EVENT_WHATSAPP)){doneEl.textContent='❤️ ধন্যবাদ! নিচের বোতামে হোয়াটসঅ্যাপে জানালে আয়োজক আপনার উপস্থিতি পাবেন।';}doneEl.style.display='block';e.target.reset();return false;}
 </script>
 </body>
 </html>`,
@@ -892,7 +900,7 @@ footer{background:#0f172a;color:#94a3b8;text-align:center;padding:26px;font-size
     title: 'জিম / ফিটনেস ক্লাব',
     kind: 'Gym',
     badge: 'টেমপ্লেট • ফ্রি',
-    description: 'ক্লাসের সময়সূচি, মেম্বারশিপ প্ল্যান ও সুবিধা — জিম বা ফিটনেস ক্লাবের জন্য।',
+    description: 'ক্লাসের সময়সূচি, মেম্বারশিপ প্ল্যান ও সুবিধা — জিম বা ফিটনেস ক্লাবের জন্য। ভেতরের লেখা উদাহরণ — নিজের তথ্য বসিয়ে নিন।',
     icon: Dumbbell,
     color: 'from-lime-500/20 to-green-500/20 border-lime-500/30 text-lime-300',
     html: `<!DOCTYPE html>
@@ -1021,7 +1029,6 @@ footer{opacity:.7;font-size:12px;margin-top:28px}
 <div class="avatar">🔗</div>
 <h1>আমার সব লিংক</h1>
 <p class="sub">বাংলাদেশ</p>
-<p class="bio">নিচের লিংকগুলো নিজের আসল প্রোফাইলের লিংক দিয়ে বদলান — যাচাই না করা হ্যান্ডেল বসাবেন না।</p>
 <p class="bio">আমার সব সোশ্যাল লিংক এক জায়গায় 👇</p>
 <div class="links">
 <div class="link"><span class="ic">📘</span>ফেসবুক পেজ<span class="go">→</span></div>
@@ -1092,7 +1099,7 @@ footer{margin-top:28px;color:#64748b;font-size:13px}
 <input type="email" id="notifyEmail" required placeholder="আপনার ইমেইল ঠিকানা" aria-label="আপনার ইমেইল ঠিকানা">
 <button type="submit">জানিয়ে দিন 🔔</button>
 </form>
-<div id="done">✅ ধন্যবাদ! লঞ্চের দিন আপনাকেই প্রথম জানানো হবে।</div>
+<div id="done">✅ ধন্যবাদ! ঠিকানাটি এই ডিভাইসে সংরক্ষিত হয়েছে।</div>
 <div id="notifySend" style="display:none;margin:18px auto 0;max-width:460px"></div>
 <div class="social"><span>ফেসবুক</span> · <span>ইমেইল</span></div><!-- নিজের আসল ফেসবুক লিংক ও ইমেইল বসালে এখানে লিংক হবে — এখনো কোনো লিংক বসানো হয়নি। -->
 <footer>© ২০২৬ সহজ বাজার • রংপুর, বাংলাদেশ</footer>
@@ -1110,7 +1117,7 @@ document.getElementById('m').textContent=Math.floor(diff/60000)%60;
 document.getElementById('s').textContent=Math.floor(diff/1000)%60;
 }
 tick();setInterval(tick,1000);
-function notifyMe(e){e.preventDefault();var email=document.getElementById('notifyEmail').value.trim();try{var k='coming-soon-notify-v1';var l=JSON.parse(localStorage.getItem(k)||'[]');if(!Array.isArray(l))l=[];l.push({email:email,createdAt:new Date().toISOString()});localStorage.setItem(k,JSON.stringify(l));}catch(ex){}var send=document.getElementById('notifySend');if(send){if(OWNER_EMAIL){send.innerHTML='<a href="mailto:'+OWNER_EMAIL+'?subject='+encodeURIComponent('লঞ্চের খবর জানতে চাই')+'&body='+encodeURIComponent('আমাকে লঞ্চের দিন জানাবেন: '+email)+'" style="display:block;background:#4f46e5;color:#fff;text-align:center;padding:12px;border-radius:999px;font-weight:800;text-decoration:none">ইমেইলে জানান</a>';}else{send.innerHTML='<p style="color:#94a3b8;font-size:13px;text-align:center">ঠিকানাটি এই ডিভাইসে সংরক্ষিত হয়েছে — মালিকের ইমেইল বসানো হলে এখান থেকে সরাসরি পাঠানো যাবে।</p>';}send.style.display='block';}document.getElementById('done').style.display='block';e.target.reset();return false;}
+function notifyMe(e){e.preventDefault();var email=document.getElementById('notifyEmail').value.trim();try{var k='coming-soon-notify-v1';var l=JSON.parse(localStorage.getItem(k)||'[]');if(!Array.isArray(l))l=[];l.push({email:email,createdAt:new Date().toISOString()});localStorage.setItem(k,JSON.stringify(l));}catch(ex){}var send=document.getElementById('notifySend');if(send){if(OWNER_EMAIL){send.innerHTML='<a href="mailto:'+OWNER_EMAIL+'?subject='+encodeURIComponent('লঞ্চের খবর জানতে চাই')+'&body='+encodeURIComponent('আমাকে লঞ্চের দিন জানাবেন: '+email)+'" style="display:block;background:#4f46e5;color:#fff;text-align:center;padding:12px;border-radius:999px;font-weight:800;text-decoration:none">ইমেইলে জানান</a>';}else{send.innerHTML='<p style="color:#94a3b8;font-size:13px;text-align:center">ঠিকানাটি এই ডিভাইসে সংরক্ষিত হয়েছে — মালিকের ইমেইল বসানো হলে এখান থেকে সরাসরি পাঠানো যাবে।</p>';}send.style.display='block';}var doneEl=document.getElementById('done');if(OWNER_EMAIL){doneEl.textContent='✅ ধন্যবাদ! নিচের বোতামে ইমেইল পাঠালে লঞ্চের দিন জানানো হবে।';}doneEl.style.display='block';e.target.reset();return false;}
 </script>
 </body>
 </html>`,

@@ -11,7 +11,7 @@
 // message (no secrets, no stack traces). Handlers never throw, and no
 // other chat's memory is ever included in a response.
 import type { Express, Request, Response } from 'express';
-import { scrubKeyMaterial } from './keyScrub.ts';
+import { routeErrorMessage as errorMessage, routeErrorStatus as errorStatus } from './keyScrub.ts';
 import { resolvePairingId } from '../auth.ts';
 import {
   loadPerChatMemory,
@@ -21,21 +21,7 @@ import {
 } from './perChatMemory.ts';
 import { ensureSessionAccess, hasSessionAccessNoClaim, ownerKeyForPairing } from './sessionOwnership.ts';
 
-function errorMessage(e: unknown): string {
-  return scrubKeyMaterial(e instanceof Error && e.message ? e.message : 'Request failed.');
-}
 
-/** B23-L3: validation/not-found throws are client errors, not 500. */
-function errorStatus(e: unknown): number {
-  const rec = (typeof e === 'object' && e !== null ? e : {}) as Record<string, unknown>;
-  const declared = typeof rec.status === 'number' ? rec.status
-    : typeof rec.statusCode === 'number' ? rec.statusCode : undefined;
-  if (declared && declared >= 400 && declared < 600) return declared;
-  const msg = e instanceof Error ? e.message : '';
-  if (/not found|no such|does not exist/i.test(msg)) return 404;
-  if (/invalid|must be|required|too (large|long|many)|exceeds|malformed/i.test(msg)) return 400;
-  return 500;
-}
 
 function parseTurn(body: unknown): ChatTurn | null {
   if (!body || typeof body !== 'object') return null;
