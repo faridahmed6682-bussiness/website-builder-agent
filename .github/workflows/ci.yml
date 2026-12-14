@@ -114,9 +114,10 @@ jobs:
           set -eu
           rm -rf dist dist-server
           npm run build:worker
-          # Worker build must not produce the frontend or skills copy.
+          # Worker build must not produce the frontend; skills copy is
+          # required (F9: worker skill resolution reads dist-server/skills).
           test ! -e dist
-          test ! -e dist-server/skills
+          test -e dist-server/skills
           test ! -e dist-server/server.js
           test -e dist-server/worker.js
           test -e dist-server/worker-app.js
