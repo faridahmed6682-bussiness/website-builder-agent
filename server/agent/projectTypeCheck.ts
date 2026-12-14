@@ -2329,7 +2329,13 @@ async function checkProjectImportsAndTypesInner(
     if (realDir === null || ancestors.has(realDir)) return;
     const cached = walkedRealDirs.get(realDir);
     if (cached) {
-      for (const rel of cached) allRelFiles.push(prefix ? `${prefix}/${rel}` : rel);
+      // B19-M3: expanded cached entries count against the walk cap.
+      for (const rel of cached) {
+        ++walkVisited;
+        if (walkVisited > WALK_MAX_ENTRIES) { walkBoundHit = true; return; }
+        if (walkVisited % 256 === 0 && Date.now() > deadlineMs) { walkTimedOut = true; return; }
+        allRelFiles.push(prefix ? `${prefix}/${rel}` : rel);
+      }
       return;
     }
     const filesBefore = allRelFiles.length;

@@ -372,6 +372,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
   // live while a job runs — no separate fetch needed.
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
   const selectedJob = selectedJobId ? jobs.find((j) => j.id === selectedJobId) ?? null : null;
+  const prevJobStatusRef = useRef<Map<string, string>>(new Map());
 
   // S25 L4: the 5 s Jobs poll used to call load() directly, which set
   // `loading` true on every tick and flashed the "Loading…" line even
@@ -444,6 +445,11 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
       setBulkText('');
       setBulkGroup('');
       setBulkResults([]);
+      // B09-L2: prior account's jobs/prompt/selection never linger.
+      setJobs([]);
+      setJobPrompt('');
+      setSelectedJobId(null);
+      prevJobStatusRef.current = new Map();
     }
   }, [dashUid]);
   useEffect(() => {
@@ -452,12 +458,38 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
       setNewKey('');
       setBulkText('');
       setBulkGroup('');
+      setJobs([]);
+      setJobPrompt('');
+      setSelectedJobId(null);
+      prevJobStatusRef.current = new Map();
     }
   }, [open]);
   // Free tier (S4): land on the requested tab when opened with one.
   useEffect(() => {
     if (open && initialTab) { setTab(initialTab); setSelectedJobId(null); }
   }, [open, initialTab]);
+  // B09-L4: browser Notification on terminal transition, only when
+  // permission was already granted (never prompt unprompted). First
+  // sight of a job only records status — no notification spam on load.
+  useEffect(() => {
+    const prev = prevJobStatusRef.current;
+    const next = new Map<string, string>();
+    for (const j of jobs) {
+      next.set(j.id, j.status);
+      const before = prev.get(j.id);
+      if (before && before !== j.status && (j.status === 'done' || j.status === 'failed')) {
+        try {
+          if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+            new Notification(j.status === 'done' ? 'Background job finished' : 'Background job failed', {
+              body: j.prompt.slice(0, 120),
+              tag: `job-${j.id}`,
+            });
+          }
+        } catch { /* notification is best-effort */ }
+      }
+    }
+    prevJobStatusRef.current = next;
+  }, [jobs]);
   const hasActiveJobs = jobs.some((j) => j.status === 'queued' || j.status === 'working');
   useEffect(() => {
     // A09-M8: no poll when hidden or idle (no active jobs).

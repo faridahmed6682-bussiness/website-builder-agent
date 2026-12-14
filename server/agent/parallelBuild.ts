@@ -55,6 +55,8 @@ import { deployHtmlFile } from './websiteDeployer.ts';
 import { addLlmStep, costTierOfModel, estimateTokens, type TurnUsage } from './usage.ts';
 import { heapLimitSummary, logMemoryUsage, oldSpaceCeilingMB } from './memoryInstrumentation.ts';
 import { isTurnTimeLimitEnforced } from './verifyEscalation.ts';
+import { isSecretPath } from './secretDenyList.ts';
+import { KEY_LEASE_TTL_MS } from './keyState.ts';
 import {
   AIDER_EDIT_FORMAT_INSTRUCTIONS,
   applyAiderEdits,
@@ -554,17 +556,35 @@ export function splitPlanIntoParts(planText: string, maxParts: number = PARALLEL
       const d = dirOf(a).localeCompare(dirOf(b));
       return d !== 0 ? d : a.localeCompare(b);
     });
-    const perPart = Math.ceil(rest.length / maxParts);
+    // B18-L5: shared-only / one-rest plans still split evenly instead
+    // of degenerating to serial or piling every asset on one part;
+    // chunk sizes differ by at most one (dealt, not ceil-chunked).
+    if (rest.length <= 1) {
+      const all = [...rest, ...shared];
+      const target = Math.min(maxParts, all.length);
+      if (target < 2) return null;
+      const dealt: BuildPart[] = Array.from({ length: target }, (_, i) => ({ title: `Part ${String(i + 1)}`, files: [] as string[] }));
+      all.forEach((f, i) => dealt[i % target].files.push(f));
+      for (const part of dealt) part.title = `Part ${String(dealt.indexOf(part) + 1)}: ${part.files.join(', ')}`;
+      return dealt.filter((part) => part.files.length > 0);
+    }
+    const target = Math.min(maxParts, rest.length);
+    const base = Math.floor(rest.length / target);
+    const rem = rest.length % target;
     const chunked: BuildPart[] = [];
-    for (let i = 0; i < rest.length; i += perPart) {
-      const files = rest.slice(i, i + perPart);
-      chunked.push({ title: `Part ${String(chunked.length + 1)}: ${files.join(', ')}`, files });
+    let at = 0;
+    for (let i = 0; i < target; i++) {
+      const size = base + (i < rem ? 1 : 0);
+      const files = rest.slice(at, at + size);
+      at += size;
+      chunked.push({ title: `Part ${String(i + 1)}: ${files.join(', ')}`, files });
     }
     if (shared.length && chunked.length > 0) {
-      const home = chunked.find((p) => p.files.some((f) => /(^|\/)index\.html$/i.test(f))) ?? chunked[0];
-      home.files.push(...shared);
+      const homeIdx = Math.max(0, chunked.findIndex((p) => p.files.some((f) => /(^|\/)index\.html$/i.test(f))));
+      shared.forEach((f, i) => chunked[(homeIdx + i) % chunked.length].files.push(f));
+      for (const part of chunked) part.title = `Part ${String(chunked.indexOf(part) + 1)}: ${part.files.join(', ')}`;
     }
-    return chunked.slice(0, maxParts);
+    return chunked;
   }
 
   // Dedupe files across parts (first part wins, on the session target —
@@ -601,6 +621,11 @@ export function splitPlanIntoParts(planText: string, maxParts: number = PARALLEL
   // H13: cap parts by dealing files evenly across them, not by folding
   // extras into the last part (which made one coder carry the whole shop).
   if (deduped.length > maxParts) return balanceParts(deduped, maxParts);
+  // B18-M7: rebalance a lopsided plan even at the cap (10/1/1/1, or a
+  // huge missing-file union part) — waves reuse keys.
+  const sizes = deduped.map((p) => p.files.length);
+  const skew = Math.max(...sizes) - Math.min(...sizes);
+  if (Math.max(...sizes) >= 6 && skew >= 3) return balanceParts(deduped, deduped.length, true);
   return deduped;
 }
 
@@ -627,7 +652,7 @@ export function splitPlanIntoParts(planText: string, maxParts: number = PARALLEL
  * Gemini-only. An unlabeled key is its own unit
  * (`key:<fingerprint>`), so unlabeled keys never block each other.
  */
-export async function assignDistinctKeys(partCount: number, holder: string = parallelBuildLeaseHolder(), ownerKey?: string, googleSub?: string | null): Promise<RouterKey[]> {
+export async function assignDistinctKeys(partCount: number, holder: string = parallelBuildLeaseHolder(), ownerKey?: string, googleSub?: string | null, opts?: { geminiOnly?: boolean }): Promise<RouterKey[]> {
   const googleSubOpt = googleSub ?? undefined;
   // F11: a pool READ failure on ONE provider must not kill the run when
   // another provider has healthy keys. Remember the FIRST pool-read
@@ -662,6 +687,12 @@ export async function assignDistinctKeys(partCount: number, holder: string = par
   }
 
   if (assigned.length > 0) {
+    return assigned;
+  }
+  // B18-M9: Antigravity leases Gemini only — never assign Groq/
+  // OpenRouter keys for it (caller stays serial / explicit chat).
+  if (opts?.geminiOnly) {
+    if (firstPoolReadFailure !== null) throw firstPoolReadFailure;
     return assigned;
   }
 
@@ -826,6 +857,30 @@ export type CoderFn = (opts: {
  * like any other failed coder. */
 export type CoderEngine = 'chat' | 'antigravity';
 
+/** B18-M4/L12: normalise usage from either CoderFn shape
+ * (prompt_tokens) or Antigravity shape (total_input_tokens), clamping
+ * malformed numbers. Undefined when nothing usable was reported. */
+export function normalizeCoderUsage(raw: unknown): { prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_tokens?: number } | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const r = raw as Record<string, unknown>;
+  const num = (...vals: unknown[]): number => {
+    for (const v of vals) if (typeof v === 'number' && Number.isFinite(v) && v > 0) return Math.floor(v);
+    return 0;
+  };
+  let prompt = num(r.prompt_tokens, r.total_input_tokens, r.input_tokens);
+  const completion = num(r.completion_tokens, r.total_output_tokens, r.output_tokens);
+  const cached = num(r.cached_tokens, r.total_cached_tokens);
+  let total = num(r.total_tokens);
+  if (prompt + completion === 0 && total > 0) prompt = total;
+  if (prompt + completion === 0) return undefined;
+  if (total < prompt + completion) total = prompt + completion;
+  return { prompt_tokens: prompt, completion_tokens: completion, total_tokens: total, ...(cached > 0 ? { cached_tokens: cached } : {}) };
+}
+export function usageFromError(err: unknown): ReturnType<typeof normalizeCoderUsage> {
+  if (!err || typeof err !== 'object') return undefined;
+  return normalizeCoderUsage((err as { usage?: unknown }).usage);
+}
+
 const defaultCoderFn: CoderFn = (opts) =>
   chatOnce({
     system: opts.system,
@@ -894,7 +949,7 @@ export function coderPromptSharedPrefix(task: string, architecture: string): str
   ].join('\n');
 }
 
-export interface ExistingFileSeed { file: string; content: string; truncated?: boolean }
+export interface ExistingFileSeed { file: string; content: string; truncated?: boolean; omitted?: boolean }
 export function coderUserPrompt(task: string, architecture: string, partIndex: number, partCount: number, part: BuildPart, existing: ExistingFileSeed[] = []): string {
   return [
     coderPromptSharedPrefix(task, architecture),
@@ -902,7 +957,9 @@ export function coderUserPrompt(task: string, architecture: string, partIndex: n
     `YOUR PART (${String(partIndex + 1)} of ${String(partCount)}): ${part.title}`,
     'Files you must write (and nothing else):',
     ...part.files.map((f) => `- ${f}`),
-    ...(existing.length ? ['', 'Current contents of your assigned files that already exist (edit these; whole-file output replaces them, Aider SEARCH must copy verbatim):', ...existing.flatMap((e) => [`--- CURRENT FILE: ${e.file}${e.truncated ? ' (truncated)' : ''} ---`, e.content, '--- END CURRENT FILE ---'])] : []),
+    ...(existing.length ? ['', 'Current contents of your assigned files that already exist. For a COMPLETE seed, whole-file output replaces it and Aider SEARCH must copy verbatim. For a TRUNCATED or OMITTED seed, NEVER whole-file replace that file (the unseen tail would be lost) — use Aider SEARCH/REPLACE edits only, or leave that file unchanged:', ...existing.flatMap((e) => e.omitted
+      ? [`--- CURRENT FILE: ${e.file} (existing file omitted — Aider edits only, do not whole-file replace) ---`, '--- END CURRENT FILE ---']
+      : [`--- CURRENT FILE: ${e.file}${e.truncated ? ' (truncated — Aider edits only, do not whole-file replace)' : ''} ---`, e.content, '--- END CURRENT FILE ---'])] : []),
     '',
     'Write the complete content of each file now.',
     '',
@@ -1048,7 +1105,9 @@ function resolveAllowedPath(raw: string, allowedFiles: string[]): string | null 
  * file body (models wrap strict blocks in ```tsx fences; the fence
  * lines are not part of the file). Loops (L35): a body wrapped in two
  * fence layers loses both, not just the outer one. */
-function stripFenceLines(content: string): string {
+function stripFenceLines(content: string, file?: string): string {
+  // B18-L11: a markdown file may legitimately start/end with a fence.
+  if (file && /\.(?:md|markdown)$/i.test(file)) return content.replace(/^\n+|\n+$/g, '');
   const ls = content.split('\n');
   while (ls.length && ls[0].trim() === '') ls.shift();
   while (ls.length && ls[ls.length - 1].trim() === '') ls.pop();
@@ -1141,14 +1200,16 @@ export function parseCoderOutput(text: string, allowedFiles: string[]): Map<stri
   // (L31 negative control stays). A later block replaces an earlier one
   // when it is longer (L38) — a stub must not beat the full version.
   const set = (file: string, content: string, explicit = false): boolean => {
-    const body = stripFenceLines(content);
+    const body = stripFenceLines(content, file);
     if (!body.trim()) {
       if (!explicit || out.has(file)) return false;
       out.set(file, '');
       return true;
     }
     if (out.has(file)) {
-      if (body.length > (out.get(file)?.length ?? 0)) out.set(file, body);
+      // B18-L11: an explicit later FILE block is a correction and wins
+      // even when shorter; fenced fallbacks keep the longer body.
+      if (explicit || body.length > (out.get(file)?.length ?? 0)) out.set(file, body);
       return true;
     }
     out.set(file, body);
@@ -1380,6 +1441,11 @@ export async function runParallelCoders(opts: {
   // released below instead of leaking to the lease TTL.
   const excessKeys = opts.keys.slice(keys.length);
   const suppliedSpares = opts.spareKeys ?? [];
+  // B18-M8: a throwing cancellation callback must never crash a timer
+  // or fail the turn — treat a throw as not-cancelled consistently.
+  const safeIsCancelled = (): boolean => {
+    try { return opts.isCancelled?.() ?? false; } catch { return false; }
+  };
   const leaseHolder = opts.leaseHolder ?? parallelBuildLeaseHolder(opts.sessionId);
   /** The key a part runs on: rotation over the handed keys, so parts
    * beyond the key count reuse keys in later waves (M3). */
@@ -1404,7 +1470,12 @@ export async function runParallelCoders(opts: {
     await releaseHandedKeys();
     return empty;
   }
-  if (opts.isCancelled?.()) {
+  // B18-M9: Antigravity needs >=2 Gemini keys; otherwise serial.
+  if (opts.coderEngine === 'antigravity' && keys.filter((k) => k.provider === 'gemini').length < 2) {
+    await releaseHandedKeys();
+    return empty;
+  }
+  if (safeIsCancelled()) {
     await releaseHandedKeys();
     return { ...empty, cancelled: true, skippedFiles: parts.flatMap((p) => p.files) };
   }
@@ -1453,26 +1524,32 @@ export async function runParallelCoders(opts: {
    * waves / one Antigravity attempt can exceed. Keys another holder
    * owns simply fail to lease, as at run start.
    */
-  const refreshLeases = async (list?: RouterKey[]): Promise<void> => {
+  let lastLeaseRefreshAt = 0;
+  const refreshLeases = async (list?: RouterKey[], force = false): Promise<void> => {
+    // B18-L10: skip sequential disk I/O while leases are far from TTL.
+    if (!force && !list && Date.now() - lastLeaseRefreshAt < KEY_LEASE_TTL_MS / 2) return; // timer only; wave refresh is explicit, before reserving
+    lastLeaseRefreshAt = Date.now();
     const targets = list ?? [...keys, ...leasedKeys, ...suppliedSpares];
     const seen = new Set<string>();
-    for (const key of targets) {
-      if (leaseRefreshStopped) return;
+    const unique = targets.filter((key) => {
       const id = `${key.provider}:${key.key}`;
-      if (seen.has(id)) continue;
+      if (seen.has(id)) return false;
       seen.add(id);
+      return true;
+    });
+    await Promise.allSettled(unique.map(async (key) => {
+      if (leaseRefreshStopped) return;
       const leased = await leaseKey(key.provider, key.key, leaseHolder, undefined, key.googleSub ?? undefined).catch(() => false);
       if (leaseRefreshStopped) {
-        // The run ended while this lease was in flight — undo it.
         if (leased) await releaseKey(key.provider, key.key, leaseHolder, key.googleSub ?? undefined).catch(() => undefined);
         return;
       }
       if (leased && !leasedKeys.some((k) => k.provider === key.provider && k.key === key.key)) {
         leasedKeys.push(key);
       }
-    }
+    }));
   };
-  await refreshLeases(keys);
+  await refreshLeases(keys, true);
   const leaseRefreshTimer = setInterval(() => { void refreshLeases(); }, 5 * 60 * 1000);
   leaseRefreshTimer.unref?.();
 
@@ -1750,7 +1827,7 @@ export async function runParallelCoders(opts: {
     // isTurnTimeLimitEnforced gate as the run-abort watch below).
     const turnDeadlineReached = (): boolean =>
       isTurnTimeLimitEnforced(opts.execCtx) && !!opts.execCtx.turnDeadlineMs && Date.now() >= opts.execCtx.turnDeadlineMs;
-    const runStopped = (): boolean => (opts.isCancelled?.() ?? false) || turnDeadlineReached();
+    const runStopped = (): boolean => safeIsCancelled() || turnDeadlineReached();
     const reservationWaitMs = opts.reservationWaitMs ?? 30_000;
     const reserveWave = (size: number): void => {
       reservedCoderSlots += size;
@@ -1772,6 +1849,7 @@ export async function runParallelCoders(opts: {
         ticket = null;
         wakeSlotQueueHead();
       };
+      let leasesRefreshedForWave = false;
       try {
         for (;;) {
           // L2: check before claiming — Stop between waves (or during
@@ -1780,18 +1858,17 @@ export async function runParallelCoders(opts: {
           if (runStopped()) return 0;
           const myTurn = slotWaitQueue.length === 0 || (ticket !== null && slotWaitQueue[0] === ticket);
           if (myTurn) {
+            // B18-L10: refresh before reserving (once per wave attempt).
+            if (!leasesRefreshedForWave) {
+              leasesRefreshedForWave = true;
+              await refreshLeases(keys);
+              if (runStopped()) return 0;
+            }
             const cap = capFn(opts.coderEngine);
             if (cap > 0) {
               const size = Math.min(cap, maxWanted, keys.length);
               reserveWave(size);
               dequeue();
-              await refreshLeases();
-              // L2: Stop landed during the sequential lease refresh —
-              // hand the reservation back and launch nothing.
-              if (runStopped()) {
-                releaseWaveSlots(size);
-                return 0;
-              }
               return size;
             }
             // Cap 0: heap-driven (raw cap also 0) vs reservation-driven.
@@ -1804,11 +1881,6 @@ export async function runParallelCoders(opts: {
               // runs see the slot as taken.
               reserveWave(1);
               dequeue();
-              await refreshLeases();
-              if (runStopped()) {
-                releaseWaveSlots(1);
-                return 0;
-              }
               return 1;
             }
             // Reservation-driven 0: fall through to the FIFO wait.
@@ -1860,7 +1932,7 @@ export async function runParallelCoders(opts: {
     const partStartedAt = new Map<number, number>();
     const checkRunAborted = (): void => {
       if (runAbort.signal.aborted) return;
-      if (opts.isCancelled?.()) {
+      if (safeIsCancelled()) {
         runAbort.abort(new DOMException('Cancelled by user', 'AbortError'));
         return;
       }
@@ -1879,7 +1951,7 @@ export async function runParallelCoders(opts: {
     const cancelWatchTimer = setInterval(checkRunAborted, 500);
     cancelWatchTimer.unref?.();
     const heartbeatTimer = setInterval(() => {
-      if (activeCoders.size === 0 || opts.isCancelled?.()) return;
+      if (activeCoders.size === 0 || safeIsCancelled()) return;
       for (const idx of activeCoders) {
         // L4: elapsed is per-part (from its own launch), not run start.
         const elapsedSec = Math.max(1, Math.round((Date.now() - (partStartedAt.get(idx) ?? startedAt)) / 1000));
@@ -1901,11 +1973,24 @@ export async function runParallelCoders(opts: {
       // R2-P2-S02-M4: a malformed coder result (non-string text) is a
       // wrote-nothing part, never a merge throw.
       const safeText = typeof text === 'string' ? text : '';
-      const parsed = structuredFiles?.length
-        ? new Map(structuredFiles.flatMap((sf) => { const r = resolveAllowedPath(sf.rel, files); return r && typeof sf.content === 'string' ? [[r, sf.content] as [string,string]] : []; }))
-        : parseCoderOutput(safeText, part.files);
+      // B18-M2: parse against the retry subset (files), not full part.
+      // B18-L4: structured duplicates keep longer; empty structured
+      // files do not block Aider; no structured hits -> try text.
+      const parsed = new Map<string, string>();
+      if (structuredFiles?.length) {
+        for (const sf of structuredFiles) {
+          if (typeof sf.content !== 'string' || !sf.content) continue;
+          const r = resolveAllowedPath(sf.rel, files);
+          if (!r) continue;
+          const prev = parsed.get(r);
+          if (prev === undefined || sf.content.length > prev.length) parsed.set(r, sf.content);
+        }
+      }
+      if (parsed.size === 0) {
+        for (const [k, v] of parseCoderOutput(safeText, files)) parsed.set(k, v);
+      }
       const aiderByFile = new Map<string, AiderEdit[]>();
-      for (const e of parseAiderEdits(safeText, part.files)) {
+      for (const e of parseAiderEdits(safeText, files)) {
         const list = aiderByFile.get(e.file) ?? [];
         list.push(e);
         aiderByFile.set(e.file, list);
@@ -2183,20 +2268,8 @@ export async function runParallelCoders(opts: {
       return next;
     };
 
-    const readExistingSeeds = async (files: string[]): Promise<ExistingFileSeed[]> => {
-      const out: ExistingFileSeed[] = []; let total = 0;
-      for (const f of files) {
-        if (total >= 60000) break;
-        try {
-          const raw = await fs.readFile(path.join(process.cwd(), sessionTargetFile(f)), 'utf-8');
-          if (!raw) continue;
-          const cap = Math.min(20000, 60000 - total);
-          out.push({ file: f, content: raw.slice(0, cap), truncated: raw.length > cap });
-          total += Math.min(raw.length, cap);
-        } catch { /* new file */ }
-      }
-      return out;
-    };
+    const readExistingSeeds = (files: string[]): Promise<ExistingFileSeed[]> =>
+      readExistingSeedsForFiles(files, opts.sessionId);
     try {
       // Memory-fix round S1 (2026-12-10): wave batching — parts launch
       // in waves (acquireWaveSlots: memoryAwareCoderCap, re-measured per
@@ -2235,11 +2308,12 @@ export async function runParallelCoders(opts: {
             googleSub: runGoogleSub,
             maxTokens: parallelCoderMaxTokensForPart(part.files.length),
             timeoutMs: PARALLEL_CODER_TIMEOUT_MS,
-            assignedFiles: part.files,
+            assignedFiles: part.files.map(sessionTargetFile),
             signal: runAbort.signal,
           });
           const value: WorkerCallOutput = {
             ...callRes,
+            usage: normalizeCoderUsage(callRes?.usage),
             // M4: coerce a malformed result so ledger/merge/preview
             // string handling can never throw on it.
             text: typeof callRes?.text === 'string' ? callRes.text : '',
@@ -2271,13 +2345,24 @@ export async function runParallelCoders(opts: {
               durationMs,
               startedAt: fulfilled ? fulfilled.startedAt : s,
               endedAt: fulfilled ? fulfilled.endedAt : Date.now(),
-              promptTokens: fulfilled ? (fulfilled.usage?.prompt_tokens ?? estimateTokens(fulfilled.userPrompt)) : 0,
-              completionTokens: fulfilled ? (fulfilled.usage?.completion_tokens ?? estimateTokens(fulfilled.text || '')) : 0,
+              promptTokens: fulfilled ? (fulfilled.usage?.prompt_tokens ?? estimateTokens(fulfilled.userPrompt)) : (usageFromError(item.status === 'rejected' ? item.reason : undefined)?.prompt_tokens ?? 0),
+              completionTokens: fulfilled ? (fulfilled.usage?.completion_tokens ?? estimateTokens(fulfilled.text || '')) : (usageFromError(item.status === 'rejected' ? item.reason : undefined)?.completion_tokens ?? 0),
               estimated: fulfilled ? !fulfilled.usage : false,
             };
             // S11: capture token accounting now, while the text and
             // prompt still exist; both are dropped at merge below.
             if (fulfilled) recordLedger(i, fulfilled);
+            else if (item.status === 'rejected') {
+              const u = usageFromError(item.reason);
+              if (u && !ledgerByPart[i]) {
+                ledgerByPart[i] = {
+                  model: 'unknown', promptTokens: u.prompt_tokens,
+                  completionTokens: u.completion_tokens, cachedTokens: u.cached_tokens,
+                  estimated: false, keyName: key.id,
+                  ...(key.group ? { groupName: key.group } : {}),
+                };
+              }
+            }
             if (runStopped() || runAbort.signal.aborted) {
               dropFullText(i);
               partResults[i] = { ...base, status: 'skipped' };
@@ -2297,7 +2382,7 @@ export async function runParallelCoders(opts: {
                 : typeof reason === 'string'
                   ? reason
                   : 'coder call failed';
-              for (const f of part.files) markFailed(f);
+              for (const f of part.files) if (!isWritten(f)) markFailed(f); // B18-L1
               retainedByPart[i] = null;
               wroteAnyByPart[i] = false;
               retryableErrorByPart[i] = undefined;
@@ -2588,6 +2673,7 @@ export async function runParallelCoders(opts: {
       // retry always runs on the cheap CHAT chain, so the first-attempt
       // wave size (Antigravity reserve when the first attempt was
       // Antigravity) is conservative for it.
+      let unpinnedRetryChain: Promise<unknown> = Promise.resolve();
       const retryOnePartInner = async (i: number, p: number): Promise<{ text: string; model: string; usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number; cached_tokens?: number }; keyId?: string; provider?: string; files?: Array<{ rel: string; content: string }>; userPrompt: string; startedAt: number; endedAt: number }> => {
         const s = Date.now();
         retryStartedAt[p] = s;
@@ -2617,6 +2703,10 @@ export async function runParallelCoders(opts: {
           ? missing.slice(0, 1)
           : missing;
         retryFilesByPart.set(i, retryFiles);
+        // B18-L2: sibling retry already wrote everything — no coder call.
+        if (retryFiles.length === 0) {
+          return { text: '', model: 'none', userPrompt: '', startedAt: s, endedAt: Date.now() };
+        }
         const retryPart: BuildPart = {
           title: retryFiles.length === parts[i].files.length ? parts[i].title : `${parts[i].title} (missing: ${retryFiles.join(', ')})`,
           files: retryFiles,
@@ -2629,7 +2719,7 @@ export async function runParallelCoders(opts: {
         // Cheap-chain CHAT retry (retryCoderFn) — never a second
         // Antigravity interaction, even when the first attempt ran on
         // Antigravity.
-        const { text, model, usage, keyId, provider, files: retryFilesStructured } = await retryCoderFn({
+        const callRetry = () => retryCoderFn({
           system: CODER_SYSTEM,
           user: userPrompt,
           chain: cheapChain(),
@@ -2646,14 +2736,25 @@ export async function runParallelCoders(opts: {
           googleSub: runGoogleSub,
           maxTokens: parallelCoderMaxTokensForPart(retryFiles.length),
           timeoutMs: PARALLEL_CODER_TIMEOUT_MS,
-          assignedFiles: retryFiles,
+          assignedFiles: retryFiles.map(sessionTargetFile),
           signal: runAbort.signal,
         });
+        // B18-L7: unpinned retries run one at a time so two siblings
+        // cannot land on the same router key concurrently.
+        let retryCallResult: Awaited<ReturnType<typeof callRetry>>;
+        if (spare) {
+          retryCallResult = await callRetry();
+        } else {
+          const run = unpinnedRetryChain.then(callRetry, callRetry);
+          unpinnedRetryChain = run.then(() => undefined, () => undefined);
+          retryCallResult = await run;
+        }
+        const { text, model, usage, keyId, provider, files: retryFilesStructured } = retryCallResult;
         return {
           // M4: coerce malformed retry results like the first pass.
           text: typeof text === 'string' ? text : '',
           model: typeof model === 'string' ? model : 'unknown',
-          usage, keyId, provider, files: retryFilesStructured, userPrompt, startedAt: s, endedAt: Date.now(),
+          usage: normalizeCoderUsage(usage), keyId, provider, files: retryFilesStructured, userPrompt, startedAt: s, endedAt: Date.now(),
         };
       };
       // R2-P3-S02-L1: a retry that throws leaves activeCoders at once
@@ -2754,10 +2855,15 @@ export async function runParallelCoders(opts: {
         if (rs.status === 'rejected') {
           const reason: unknown = rs.reason;
           const reasonMsg = reason instanceof Error ? reason.message : typeof reason === 'string' ? reason : 'coder retry failed';
+          const ru = usageFromError(reason);
           partResults[i] = {
             ...prev,
             retried: true,
             status: 'failed',
+            ...(ru ? {
+              promptTokens: prev.promptTokens + ru.prompt_tokens,
+              completionTokens: prev.completionTokens + ru.completion_tokens,
+            } : {}),
             // R2-P2-S02-L5: a rejected retry still spent its elapsed time.
             durationMs: prev.durationMs + Math.max(0, Date.now() - (retryStartedAt[p] ?? Date.now())),
             endedAt: Date.now(),
@@ -2782,6 +2888,19 @@ export async function runParallelCoders(opts: {
           return;
         }
         const v = rs.value;
+        // B18-L2: zero retry files = everything already written.
+        if ((retryFilesByPart.get(i)?.length ?? 1) === 0) {
+          const allDone = parts[i].files.every((f) => isWritten(f));
+          partResults[i] = {
+            ...prev, retried: true, status: allDone ? 'done' : 'failed',
+            failureReason: allDone ? undefined : prev.failureReason,
+            rawPreview: allDone ? undefined : prev.rawPreview,
+            endedAt: Date.now(),
+          };
+          activeCoders.delete(i);
+          dropRetryText();
+          return;
+        }
         const retryDurationMs = v.endedAt - v.startedAt;
         const text = v.text;
         // R2-P2-S02-M4: a retry merge/callback throw fails only this
@@ -2888,7 +3007,21 @@ export async function runParallelCoders(opts: {
           const i = failedIdx[p];
           const spare = spareKeys[p];
           if (spare) retryKeyByPart.set(i, { provider: spare.provider, id: spare.id });
-          if (rs.status !== 'fulfilled') return;
+          if (rs.status !== 'fulfilled') {
+            const ru = usageFromError(rs.reason);
+            if (ledger && ru) {
+              addLlmStep(ledger, {
+                kind: 'llm', agent: 'parallel-coder', model: 'unknown', tier: costTierOfModel('unknown'),
+                promptTokens: ru.prompt_tokens, completionTokens: ru.completion_tokens,
+                cachedTokens: ru.cached_tokens, estimated: false,
+                note: `parallel coder ${String(i + 1)}/${String(n)} — ${parts[i].title} (retry, failed)`,
+                keyName: spare?.id ?? 'unpinned',
+                ...(spare?.group ? { groupName: spare.group } : {}),
+              });
+            }
+            return;
+          }
+          if ((retryFilesByPart.get(i)?.length ?? 1) === 0) return;
           const v = rs.value;
           if (v.keyId) {
             retryKeyByPart.set(i, { provider: v.provider ?? spare?.provider ?? keyForPart(i).provider, id: v.keyId });
@@ -2935,6 +3068,10 @@ export async function runParallelCoders(opts: {
       } catch { /* no previous index — nothing to restore */ }
     }
     if (restoreContent !== undefined && !runStopped() && !runAbort.signal.aborted) {
+      // B18-L12: final index preview replaces any earlier page; a
+      // failed re-deploy must not leave a stale preview standing.
+      previewUrl = undefined;
+      deployedHtml = undefined;
       try {
         const redeployed = await deployHtmlFile(restoreContent, opts.sessionId);
         if (redeployed.success && redeployed.url) {
@@ -3068,6 +3205,64 @@ export function sessionFileTarget(f: string, sessionId?: string | null): string 
   return resolved;
 }
 
+/** B18-H1/M1: seed existing assigned files without ever sending
+ * secret/symlink/outside-session contents to a provider, and without
+ * buffering whole large files. Existing-but-unseeded files are marked
+ * omitted so the prompt forbids whole-file replacement. */
+export async function readExistingSeedsForFiles(
+  files: string[],
+  sessionId?: string,
+  rootDir: string = process.cwd(),
+): Promise<ExistingFileSeed[]> {
+  const out: ExistingFileSeed[] = [];
+  let total = 0;
+  const safe = (sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+  const sessionRoot = path.resolve(rootDir, 'projects', ...(safe ? [safe] : []));
+  const realSessionRoot = await fs.realpath(sessionRoot).catch(() => sessionRoot);
+  for (const f of files) {
+    const target = sessionFileTarget(f, sessionId);
+    const full = path.resolve(rootDir, target);
+    const inside = full === sessionRoot || full.startsWith(`${sessionRoot}${path.sep}`);
+    let st;
+    try { st = await fs.lstat(full); } catch { continue; /* new file */ }
+    if (!inside || isSecretPath(target) || isSecretPath(f) || st.isSymbolicLink() || !st.isFile()) {
+      out.push({ file: f, content: '', omitted: true });
+      continue;
+    }
+    const real = await fs.realpath(full).catch(() => null);
+    if (!real || !(real === realSessionRoot || real.startsWith(`${realSessionRoot}${path.sep}`))) {
+      out.push({ file: f, content: '', omitted: true });
+      continue;
+    }
+    if (st.size === 0) continue;
+    const cap = Math.min(20000, 60000 - total);
+    if (cap <= 0) {
+      out.push({ file: f, content: '', omitted: true });
+      continue;
+    }
+    try {
+      const handle = await fs.open(full, 'r');
+      try {
+        const buf = Buffer.alloc(Math.min(st.size, cap));
+        const { bytesRead } = await handle.read(buf, 0, buf.length, 0);
+        const slice = buf.subarray(0, bytesRead);
+        if (slice.includes(0)) {
+          out.push({ file: f, content: '', omitted: true });
+          continue;
+        }
+        const raw = slice.toString('utf-8');
+        const content = raw.slice(0, cap);
+        if (!content) continue;
+        out.push({ file: f, content, truncated: st.size > bytesRead || raw.length > cap });
+        total += content.length;
+      } finally { await handle.close().catch(() => undefined); }
+    } catch {
+      out.push({ file: f, content: '', omitted: true });
+    }
+  }
+  return out;
+}
+
 export async function tryRunParallelBuild(opts: {
   planText: string;
   task: string;
@@ -3118,7 +3313,8 @@ export async function tryRunParallelBuild(opts: {
     const maxPartFiles = Math.max(...parts.map((p) => p.files.length));
     const minPartFiles = Math.min(...parts.map((p) => p.files.length));
     const needsRebalance = maxPartFiles >= 7 || (maxPartFiles >= 6 && maxPartFiles - minPartFiles >= 3);
-    const desiredCoders = (parts.length < PARALLEL_CODERS_MAX && (needsRebalance || totalFiles >= 12))
+    // B18-M7: rebalance whenever skew is large, even at the cap.
+    const desiredCoders = (needsRebalance || totalFiles >= 12)
       ? Math.min(PARALLEL_CODERS_MAX, Math.max(parts.length, Math.ceil(totalFiles / 5)))
       : parts.length;
     // Phase 6: one holder for the whole run — assignDistinctKeys leases
@@ -3126,10 +3322,14 @@ export async function tryRunParallelBuild(opts: {
     // R1 M2: assign only the queuing pairing's keys (+ shared env keys).
     // 2026-12-06: without the uid the pool is invisible to the coders.
     const runGoogleSub = opts.googleSub ?? opts.execCtx.googleSub ?? null;
-    const keys = await assignDistinctKeys(desiredCoders, leaseHolder, ownerKeyForPairing(opts.execCtx.pairingId ?? null), runGoogleSub);
+    const keys = await assignDistinctKeys(desiredCoders, leaseHolder, ownerKeyForPairing(opts.execCtx.pairingId ?? null), runGoogleSub, { geminiOnly: opts.coderEngine === 'antigravity' });
     assignedKeys = keys;
     if (keys.length < 2) {
       // A run that never starts must not hold leases until the TTL.
+      await releaseAssignedKeys();
+      return null;
+    }
+    if (opts.coderEngine === 'antigravity' && keys.filter((k) => k.provider === 'gemini').length < 2) {
       await releaseAssignedKeys();
       return null;
     }
@@ -3164,8 +3364,8 @@ export async function tryRunParallelBuild(opts: {
     // Rebalance only UP (a lopsided plan split into more, smaller
     // parts when the plan shape asks for it) — never down to the
     // concurrency cap (M3).
-    const useParts = desiredCoders > parts.length
-      ? balanceParts(parts, desiredCoders, true)
+    const useParts = (needsRebalance || desiredCoders > parts.length)
+      ? balanceParts(parts, Math.max(desiredCoders, parts.length), true)
       : parts;
     // M31: coders get the plan's design section (not a blind 3000-char
     // prefix). Per-file contracts are NOT appended here: runParallelCoders

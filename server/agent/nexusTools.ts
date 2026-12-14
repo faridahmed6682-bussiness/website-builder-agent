@@ -28,7 +28,7 @@ import { translateLivePage, normalizeTranslateLang, TRANSLATE_TARGET_LANGS } fro
 import { searchWeb, formatSearchResults } from './webSearch.ts';
 import { chatOnce, codingChain } from './llmClient.ts';
 import { browserVisionChain, isVisionRefusal, isLoginPage, gemmaVisionChain } from './vision.ts';
-import { loadStore, saveStoreSoon, enforceVectorStoreCap, enforceNexusStoreCaps, enforceDeshCacheCaps, newId, startNexusScheduler, onReminder, onWatchHit, type VectorEntry, type WatchEntry } from './nexusStore.ts';
+import { loadStore, saveStoreSoon, enforceVectorStoreCap, enforceNexusStoreCaps, enforceDeshCacheCaps, newId, startNexusScheduler, stopNexusScheduler, flushNexusStore, onReminder, onWatchHit, type VectorEntry, type WatchEntry } from './nexusStore.ts';
 import { isSecretBasename, isSecretPath, isSecretDirName, isArchiveExcludedBasename } from './secretDenyList.ts';
 import * as googleApis from './googleApis.ts';
 import { startDeploy } from './deployService.ts';
@@ -2788,7 +2788,9 @@ async function execBuildSite(args: ToolArgs, execCtx?: LiveExecCtx): Promise<Too
       return { success: true, message: `Builder finished but no ZIP download was returned. ${summary.slice(0, 800)}` };
     }
     // Download the ZIP through the worker (≤8 MB) and import it.
-    const job = await runBrowseJob({ type: 'download', url: dlMatch[1] });
+    const job = await runBrowseJob({ type: 'download', url: dlMatch[1] }, {
+      onCreated: (jobId, workerUrl) => recordBrowseJob(jobId, execCtx?.pairingId ?? null, workerUrl),
+    });
     let payload: unknown = null;
     try { payload = JSON.parse(job.result || ''); } catch { /* not JSON */ }
     const b64 = recordString(payload, 'base64');
@@ -3316,17 +3318,18 @@ async function execBrowseJob(args: ToolArgs, execCtx?: LiveExecCtx): Promise<Too
       url: toolString(args.url, ''),
       selector: args.selector ? toolString(args.selector) : undefined,
       submit: Boolean(args.submit),
-    }, { isCancelled: execCtx?.isCancelled });
-    // R2 M-2 / L-2: stamp the job on the creating pairing (with the
-    // worker it runs on) the moment it exists — browse_resume
-    // enforces ownership against this record and resumes on the
-    // recorded worker. Recorded for every outcome, not only paused:
-    // a done/failed job's id is still a real worker job id.
-    await recordBrowseJob(result.jobId, execCtx?.pairingId ?? null, result.workerUrl);
+    }, {
+      isCancelled: execCtx?.isCancelled,
+      // B09-M2: ownership recorded at creation (before polling).
+      onCreated: (jobId, workerUrl) => recordBrowseJob(jobId, execCtx?.pairingId ?? null, workerUrl),
+    });
     if (['done', 'completed', 'success'].includes(result.status)) {
       return { success: true, message: result.result || '(Job finished with no result text.)' };
     }
     if (['paused', 'paused-needs-user', 'needs-user', 'waiting-user', 'challenge'].includes(result.status)) {
+      if (result.recorded === false) {
+        return { success: true, message: `Job ${result.jobId} is paused and needs you (CAPTCHA / login), BUT its ownership record could not be saved on this server, so browse_resume will refuse it (fail-closed). Solve the challenge in your browser and re-run the job instead of resuming.` };
+      }
       return { success: true, message: `Job ${result.jobId} is paused and needs you (CAPTCHA / login). Solve the challenge in your browser — open the same page in a live tab and complete it there — then call browse_resume with jobId ${result.jobId} (it harvests that tab's cookies, so the job resumes signed in).` };
     }
     return { error: `Browse job ${result.status}: ${result.error || 'failed'}` };
@@ -4524,6 +4527,11 @@ async function execScheduledBrowse(args: ToolArgs, execCtx?: LiveExecCtx): Promi
 // for timed jobs to fire — Render free sleeps when idle, documented).
 // ---------------------------------------------------------------------------
 let schedulerWired = false;
+/** B09-M5: shutdown stop+flush for the scheduler/store. */
+export async function stopNexusSchedulerAndFlush(): Promise<void> {
+  stopNexusScheduler();
+  await flushNexusStore();
+}
 export function wireNexusScheduler(): void {
   if (schedulerWired) return;
   schedulerWired = true;
@@ -4534,10 +4542,10 @@ export function wireNexusScheduler(): void {
   onReminder((r) => {
     console.log(`[nexus-reminder] ${r.dueAt} — ${r.message}`);
   });
-  onWatchHit((w) => {
-    checkWatchNow(w.id)
-      .then((msg) => { console.log(`[nexus-watch] ${w.id}: ${msg}`); })
-      .catch(() => {});
+  onWatchHit(async (w) => {
+    const msg = await checkWatchNow(w.id);
+    console.log(`[nexus-watch] ${w.id}: ${msg}`);
+    if (msg.startsWith('Watch check failed')) throw new Error(msg);
   });
 }
 

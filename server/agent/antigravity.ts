@@ -68,7 +68,7 @@ export const TAR_TIMEOUT_MS = 60000;
 /** R2-P2-S20-M2: ceiling on total EXTRACTED bytes. MAX_SNAPSHOT_BYTES
  * bounds the download only — tar auto-decompresses, so a small
  * archive could expand to gigabytes and fill the disk. */
-export const MAX_EXTRACTED_SNAPSHOT_BYTES = 500 * 1024 * 1024;
+export const MAX_EXTRACTED_SNAPSHOT_BYTES = 32 * 1024 * 1024; // B18-M5: toward 8MiB collect cap; 8 coders retain <=256MiB
 
 /**
  * R2-P2-S20-M2: validate snapshot tar members BEFORE extraction. The
@@ -494,11 +494,18 @@ async function raceWithAbort<T>(
 function toUsage(
   raw: AntigravityInteractionLike["usage"],
 ): AntigravityUsage {
+  const num = (v: unknown): number =>
+    typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.floor(v) : 0;
+  let input = num(raw?.total_input_tokens);
+  const output = num(raw?.total_output_tokens);
+  let total = num(raw?.total_tokens);
+  if (input + output === 0 && total > 0) input = total;
+  if (total < input + output) total = input + output;
   return {
-    total_tokens: raw?.total_tokens ?? 0,
-    total_input_tokens: raw?.total_input_tokens ?? 0,
-    total_output_tokens: raw?.total_output_tokens ?? 0,
-    total_cached_tokens: raw?.total_cached_tokens ?? 0,
+    total_tokens: total,
+    total_input_tokens: input,
+    total_output_tokens: output,
+    total_cached_tokens: num(raw?.total_cached_tokens),
   };
 }
 
@@ -516,18 +523,22 @@ async function listFilesRecursive(
   base: string,
   depth = 0,
 ): Promise<AntigravitySnapshotFile[]> {
-  if (depth > 32) throw new Error('Antigravity snapshot directory nesting exceeds 32 levels');
+  // B18-L8: listing is advisory — depth/unreadable dirs skip, never
+  // turn a good extracted snapshot into SNAPSHOT UNAVAILABLE.
+  if (depth > 32) return [];
   const out: AntigravitySnapshotFile[] = [];
-  const entries = await readdir(dir, { withFileTypes: true });
+  const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
   for (const entry of entries) {
     const full = path.join(dir, entry.name);
     const rel = path.relative(base, full).split(path.sep).join("/");
-    if (entry.isDirectory()) {
-      out.push(...(await listFilesRecursive(full, base, depth + 1)));
-    } else if (entry.isFile()) {
-      const info = await stat(full);
-      out.push({ path: rel, size: info.size });
-    }
+    try {
+      if (entry.isDirectory()) {
+        out.push(...(await listFilesRecursive(full, base, depth + 1)));
+      } else if (entry.isFile()) {
+        const info = await stat(full);
+        out.push({ path: rel, size: info.size });
+      }
+    } catch { /* skip unreadable entry */ }
   }
   out.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   return out;
@@ -538,23 +549,57 @@ async function listFilesRecursive(
  * Best-effort callers catch the throw and fall back to an empty file list.
  */
 let snapshotDiskActive = 0;
-const snapshotDiskWaiters: Array<() => void> = [];
+interface SnapshotDiskWaiter { grant: () => void; settled: boolean }
+const snapshotDiskWaiters: SnapshotDiskWaiter[] = [];
 export function snapshotDiskStatsForTests(): { active: number; queued: number } {
   return { active: snapshotDiskActive, queued: snapshotDiskWaiters.length };
 }
-async function withSnapshotDiskSlot<T>(fn: () => Promise<T>): Promise<T> {
+async function withSnapshotDiskSlot<T>(
+  fn: () => Promise<T>,
+  opts?: { signal?: AbortSignal; deadlineAt?: number },
+): Promise<T> {
   // A14-L2: one snapshot download/extract at a time across coders.
+  // B18-M6: queue bound matches max coders (8) x2 runs; waiters drop
+  // out on abort/deadline instead of holding a place then failing.
   if (snapshotDiskActive >= 1) {
-    if (snapshotDiskWaiters.length >= 4) throw new Error('Antigravity snapshot disk budget busy');
-    await new Promise<void>((resolve) => snapshotDiskWaiters.push(resolve));
+    if (snapshotDiskWaiters.length >= 16) throw new Error('Antigravity snapshot disk budget busy');
+    await new Promise<void>((resolve, reject) => {
+      const waiter: SnapshotDiskWaiter = {
+        settled: false,
+        grant: () => { if (!waiter.settled) { waiter.settled = true; cleanup(); resolve(); } },
+      };
+      const cleanup = (): void => {
+        if (timer) clearTimeout(timer);
+        opts?.signal?.removeEventListener('abort', onAbort);
+      };
+      const drop = (err: Error): void => {
+        if (waiter.settled) return;
+        waiter.settled = true;
+        const idx = snapshotDiskWaiters.indexOf(waiter);
+        if (idx >= 0) snapshotDiskWaiters.splice(idx, 1);
+        cleanup();
+        reject(err);
+      };
+      const onAbort = (): void => drop(new DOMException('Antigravity snapshot wait aborted', 'AbortError'));
+      let timer: NodeJS.Timeout | undefined;
+      if (opts?.deadlineAt !== undefined) {
+        const waitMs = opts.deadlineAt - Date.now();
+        if (waitMs <= 0) { reject(new Error('Antigravity snapshot skipped: task deadline reached while queued')); return; }
+        timer = setTimeout(() => drop(new Error('Antigravity snapshot skipped: task deadline reached while queued')), waitMs);
+        timer.unref?.();
+      }
+      if (opts?.signal?.aborted) { reject(new DOMException('Antigravity snapshot wait aborted', 'AbortError')); return; }
+      opts?.signal?.addEventListener('abort', onAbort, { once: true });
+      snapshotDiskWaiters.push(waiter);
+    });
   } else snapshotDiskActive += 1;
   try { return await fn(); } finally {
     const next = snapshotDiskWaiters.shift();
-    if (next) next(); else snapshotDiskActive -= 1;
+    if (next) next.grant(); else snapshotDiskActive -= 1;
   }
 }
 async function downloadSnapshot(opts: Parameters<typeof downloadSnapshotInner>[0]): Promise<AntigravitySnapshotFile[]> {
-  return withSnapshotDiskSlot(() => downloadSnapshotInner(opts));
+  return withSnapshotDiskSlot(() => downloadSnapshotInner(opts), { signal: opts.signal, deadlineAt: opts.deadlineAt });
 }
 async function downloadSnapshotInner(opts: {
   apiKey: string;
@@ -575,7 +620,7 @@ async function downloadSnapshotInner(opts: {
     throw new Error("Antigravity snapshot skipped: task deadline already reached");
   }
   const url =
-    `${SNAPSHOT_BASE_URL}/files/environment-${opts.environmentId}:download` +
+    `${SNAPSHOT_BASE_URL}/files/environment-${encodeURIComponent(opts.environmentId)}:download` +
     `?alt=media`;
   // ERR-M4: bound the download (a hung snapshot fetch used to stall
   // the task forever) and cap the bytes (a runaway sandbox must not

@@ -732,9 +732,9 @@ function tsconfigOutsideRefusal(files: VerifyFilePayload[]): string | null {
 interface PkgInfo {
   scripts: Record<string, string>;
   declared: string[];
-  /** Declared name -> version range (P13 toolchain gate). */
   ranges: Record<string, string>;
   devDeps: Record<string, unknown>;
+  deps: Record<string, unknown>;
 }
 
 function readPkg(files: VerifyFilePayload[]): PkgInfo | null {
@@ -777,6 +777,7 @@ function readPkg(files: VerifyFilePayload[]): PkgInfo | null {
       declared,
       ranges,
       devDeps: isRecord(parsed.devDependencies) ? parsed.devDependencies : {},
+      deps: isRecord(parsed.dependencies) ? parsed.dependencies : {},
     };
   } catch {
     return null;
@@ -1186,6 +1187,33 @@ interface PlannedRun {
  * (saves the ~70MB npm parent, R04), else `npm run <name> --` exactly
  * like the local runner. Returns a refusal result for watch mode /
  * missing script / missing runner. */
+function scriptUsesWatchMode(script: string): boolean {
+  const cleaned = script.replace(/--watch(All)?=(?:false|0|no)\b/gi, '');
+  if (/(?:^|\s)--watch(All)?(?:=(?:true|1|yes))?(?:\s|$)/.test(cleaned)) return true;
+  for (const segment of cleaned.split(/&&|\|\||;|\|/)) {
+    const tokens = segment.trim().split(/\s+/).filter(Boolean);
+    if (!tokens.length) continue;
+    const first = (tokens[0].split('/').pop() ?? tokens[0]).replace(/\.(?:cmd|exe)$/, '');
+    const rest = tokens.slice(1);
+    if (first === 'nodemon') return true;
+    if (first === 'tsx' && rest[0] === 'watch') return true;
+    if (first === 'tsc' && (rest.includes('-w') || rest.includes('--watch'))) return true;
+    if (first === 'vite' && (rest.length === 0 || ['dev', 'serve', 'preview'].includes(rest[0]))) return true;
+    if ((first === 'npx' || first === 'bunx') && rest[0] === 'vite' && (rest.length === 1 || ['dev', 'serve', 'preview'].includes(rest[1]))) return true;
+  }
+  return false;
+}
+function scriptInvokesViteBuild(script: string): boolean {
+  for (const segment of script.split(/&&|\|\||;|\|/)) {
+    const tokens = segment.trim().split(/\s+/).filter(Boolean);
+    const first = (tokens[0]?.split('/').pop() ?? '').replace(/\.(?:cmd|exe)$/, '');
+    if (first === 'vite' && tokens[1] === 'build') return true;
+    if ((first === 'npx' || first === 'bunx') && tokens[1] === 'vite' && tokens[2] === 'build') return true;
+    if ((first === 'pnpm' || first === 'yarn') && tokens[1] === 'exec' && tokens[2] === 'vite' && tokens[3] === 'build') return true;
+    if ((first === 'pnpm' || first === 'yarn') && tokens[1] === 'vite' && tokens[2] === 'build') return true;
+  }
+  return false;
+}
 function planScriptRun(
   kind: VerifyKind,
   scriptName: string,
@@ -1208,14 +1236,14 @@ function planScriptRun(
     label: `npm run ${scriptName} --`,
   };
   if (!script) {
-    if (kind === 'build' && typeof pkg?.devDeps.vite === 'string') {
+    if (kind === 'build' && (typeof pkg?.devDeps.vite === 'string' || typeof pkg?.deps.vite === 'string')) {
       const bin = localBin('vite');
       if (bin) return { steps: [{ command: bin, argv: ['build'] }], label: 'vite build (local bin)' };
       return refusal(startedAt, 'vite is a devDependency but no local vite binary was found after install.', 'RUNNER_UNAVAILABLE');
     }
     return refusal(startedAt, `No "${scriptName}" script in package.json — nothing to run.`, 'NO_SCRIPT');
   }
-  if (/(?:^|\s)--watch(All)?(=|\s|$)/.test(script)) {
+  if (scriptUsesWatchMode(script)) {
     return refusal(
       startedAt,
       `Cannot run ${scriptName} — the script uses --watch mode, which never exits. Remove --watch from the script, then retry.`,
@@ -1226,7 +1254,7 @@ function planScriptRun(
   // A19-M7: a build script that never invokes vite (tsc --noEmit / echo ok)
   // must not pass a Vite project unverified — append a real vite build.
   const hasViteConfig = ['vite.config.ts','vite.config.js','vite.config.mjs','vite.config.cjs','vite.config.mts','vite.config.cts'].some((n)=>{try{return fsSync.statSync(path.join(tmpDir,n)).isFile();}catch{return false;}});
-  const needsViteBuild = kind === 'build' && !/\bvite\s+build\b/.test(script) && (typeof pkg?.devDeps.vite === 'string' || hasViteConfig);
+  const needsViteBuild = kind === 'build' && !scriptInvokesViteBuild(script) && (typeof pkg?.devDeps.vite === 'string' || typeof pkg?.deps.vite === 'string' || hasViteConfig);
   const withVite = (plan: PlannedRun): PlannedRun | VerifyResult => {
     if (!needsViteBuild) return plan;
     const bin = localBin('vite');
@@ -1680,6 +1708,7 @@ export async function collectProjectFiles(
   const envStubKeys = new Set<string>();
   const drops = new Set<VerifyFidelityDrop>();
   const visitedDirs: string[] = [];
+  let rootDistSkipped = false;
   let total = 0;
   let entriesSeen = 0;
   const stack: Array<{ rel: string; depth: number }> = [{ rel: '', depth: 0 }];
@@ -1703,7 +1732,8 @@ export async function collectProjectFiles(
         // by design, not a fidelity loss; any other symlink is
         // (REAUDIT B2: a symlinked dist/.next/… drops its target's
         // contents exactly like the real dir does).
-        if (entry.name !== 'node_modules' && entry.name !== '.git' && !(relDir === '' && entry.name === 'dist')) {
+        if (relDir === '' && entry.name === 'dist') rootDistSkipped = true;
+        else if (entry.name !== 'node_modules' && entry.name !== '.git') {
           drops.add(COLLECT_SKIP_DIRS.has(entry.name) ? 'skipped-dir' : 'symlink');
         }
         continue;
@@ -1717,7 +1747,8 @@ export async function collectProjectFiles(
           // believed. node_modules/.git are worker-supplied /
           // irrelevant by design and stay exempt.
           // A19-L5: root dist/ is build output, not source — exempt.
-          if (entry.name !== 'node_modules' && entry.name !== '.git' && !(relDir === '' && entry.name === 'dist')) drops.add('skipped-dir');
+          if (relDir === '' && entry.name === 'dist') rootDistSkipped = true;
+          else if (entry.name !== 'node_modules' && entry.name !== '.git') drops.add('skipped-dir');
         } else {
           stack.push({ rel, depth: depth + 1 });
         }
@@ -1781,6 +1812,16 @@ export async function collectProjectFiles(
     if (content.length !== f.size) drops.add('changed-during-collect');
     readTotal += content.length;
     files.push({ path: f.rel, contentB64: content.toString('base64') });
+  }
+  // B19-M4: root dist exempt only when no collected source references it.
+  if (rootDistSkipped) {
+    const distRef = /(?:['"`(]\s*(?:\.\.?\/)*dist\/|\bfrom\s+['"][^'"]*dist\/|\bimport\s*\(\s*['"][^'"]*dist\/|\brequire\s*\(\s*['"][^'"]*dist\/)/;
+    const referenced = files.some((f) => {
+      if (!/\.(?:ts|tsx|js|jsx|mjs|cjs|json|html|css)$/i.test(f.path)) return false;
+      const text = Buffer.from(f.contentB64, 'base64').toString('utf8');
+      return distRef.test(text);
+    });
+    if (referenced) drops.add('skipped-dir');
   }
   if (envStubKeys.size > 0 && !files.some((f) => f.path === '.env')) {
     const stub = [...envStubKeys].sort().map((k) => `${k}=`).join('\n') + '\n';

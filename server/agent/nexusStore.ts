@@ -22,6 +22,7 @@ export interface WatchEntry {
   /** Runtime bookkeeping: last time this watch ran (ms epoch). Set on the
    * live object by the scheduler; persisted incidentally with the store. */
   _lastRun?: number;
+  _lastAttempt?: number;
 }
 export interface VectorEntry { id: string; text: string; embedding: number[]; metadata: Record<string, string>; ownerKey?: string }
 export interface DeshCacheEntry { value: unknown; expiresAt: number }
@@ -366,7 +367,7 @@ export function newId(prefix: string): string {
 // ---------------------------------------------------------------------------
 
 export type ReminderHandler = (reminder: ReminderEntry) => void;
-export type WatchHandler = (watch: WatchEntry, hit: string) => void;
+export type WatchHandler = (watch: WatchEntry, hit: string) => void | Promise<unknown>;
 
 const reminderHandlers = new Set<ReminderHandler>();
 const watchHandlers = new Set<WatchHandler>();
@@ -374,53 +375,86 @@ export function onReminder(handler: ReminderHandler): void { reminderHandlers.ad
 export function onWatchHit(handler: WatchHandler): void { watchHandlers.add(handler); }
 
 let schedulerStarted = false;
+let schedulerTimers: NodeJS.Timeout[] = [];
+const watchesInFlight = new Set<string>();
+export const WATCH_CHECK_CONCURRENCY = 3;
+
+/** B09-M5/L5: stop scheduler intervals (shutdown/tests). */
+export function stopNexusScheduler(): void {
+  for (const t of schedulerTimers) clearInterval(t);
+  schedulerTimers = [];
+  schedulerStarted = false;
+}
+/** B09-M5: flush pending store writes on shutdown. */
+export async function flushNexusStore(): Promise<void> {
+  if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
+  await saveStore().catch(() => {});
+}
 
 export function startNexusScheduler(): void {
   if (schedulerStarted) return;
   schedulerStarted = true;
-  // Every minute: fire due reminders + run due watches.
-  // The tick is async but setInterval wants a void return — run it as a
-  // fire-and-forget IIFE instead of handing it a promise.
-  setInterval(() => {
-    void (async () => {
-      try {
-        const store = await loadStore();
-        const now = new Date();
-        const due = store.reminders.filter((r) => !r.fired && new Date(r.dueAt) <= now);
-        if (due.length) {
-          // A20-M13 at-most-once: persist fired BEFORE handlers run.
-          for (const r of due) r.fired = true;
-          await saveStore();
-          for (const r of due) for (const h of reminderHandlers) { try { h(r); } catch { /* ignore */ } }
+  const reminderTick = async (): Promise<void> => {
+    try {
+      const store = await loadStore();
+      const now = new Date();
+      const due = store.reminders.filter((r) => !r.fired && new Date(r.dueAt) <= now);
+      if (due.length) {
+        for (const r of due) r.fired = true;
+        await saveStore();
+        for (const r of due) for (const h of reminderHandlers) { try { h(r); } catch { /* ignore */ } }
+      }
+    } catch { /* scheduler must never crash the server */ }
+  };
+  const watchTick = async (): Promise<void> => {
+    try {
+      const store = await loadStore();
+      const now = Date.now();
+      const due = store.watches.filter((w) => {
+        if (watchesInFlight.has(w.id)) return false;
+        const lastRun = typeof w._lastRun === 'number' && Number.isFinite(w._lastRun) ? w._lastRun : 0;
+        const lastAttempt = typeof w._lastAttempt === 'number' && Number.isFinite(w._lastAttempt) ? w._lastAttempt : 0;
+        // B09-M4: success stamps _lastRun; a failed attempt retries at
+        // the next 5-min tick instead of suppressing the full interval.
+        return now - lastRun >= Math.max(15, w.intervalMinutes) * 60 * 1000
+          && now - lastAttempt >= 5 * 60 * 1000;
+      });
+      // B09-M4: bounded worker pool — never 500 simultaneous fetches.
+      let idx = 0;
+      const worker = async (): Promise<void> => {
+        while (idx < due.length) {
+          const w = due[idx++];
+          if (watchesInFlight.has(w.id)) continue;
+          watchesInFlight.add(w.id);
+          w._lastAttempt = Date.now();
+          try {
+            for (const h of watchHandlers) await h(w, '');
+            w._lastRun = Date.now();
+          } catch { /* failed check: _lastRun untouched, retry next tick */ }
+          finally { watchesInFlight.delete(w.id); }
         }
-      } catch { /* scheduler must never crash the server */ }
-    })();
-  }, 60000);
-  // Watches run on their own interval (min 15 min, checked every 5 min).
-  setInterval(() => {
-    void (async () => {
-      try {
-        const store = await loadStore();
-        const now = Date.now();
-        let watchChanged = false;
-        for (const w of store.watches) {
-          const lastRun = typeof w._lastRun === 'number' && Number.isFinite(w._lastRun) ? w._lastRun : 0;
-          if (now - lastRun < Math.max(15, w.intervalMinutes) * 60 * 1000) continue;
-          w._lastRun = now; watchChanged = true;
-          for (const h of watchHandlers) { try { h(w, ''); } catch { /* ignore */ } }
-        }
-        if (watchChanged) saveStoreSoon();
-      } catch { /* ignore */ }
-    })();
-  }, 5 * 60 * 1000);
-  // D13: hourly sweep — prune expired Desh cache entries so the store
-  // does not accumulate dead entries between loads.
-  setInterval(() => {
-    void (async () => {
-      try {
-        const store = await loadStore();
-        if (pruneDeshCache(store)) saveStoreSoon();
-      } catch { /* ignore */ }
-    })();
-  }, 60 * 60 * 1000);
+      };
+      await Promise.all(Array.from(
+        { length: Math.min(WATCH_CHECK_CONCURRENCY, due.length) },
+        () => worker(),
+      ));
+      if (due.length) saveStoreSoon();
+    } catch { /* ignore */ }
+  };
+  const sweepTick = async (): Promise<void> => {
+    try {
+      const store = await loadStore();
+      if (pruneDeshCache(store)) saveStoreSoon();
+    } catch { /* ignore */ }
+  };
+  // B09-L5: immediate first ticks (overdue reminders/watches fire at
+  // boot, not up to 1/5 minutes later); intervals unref'd + stoppable.
+  void reminderTick();
+  void watchTick();
+  schedulerTimers = [
+    setInterval(() => { void reminderTick(); }, 60000),
+    setInterval(() => { void watchTick(); }, 5 * 60 * 1000),
+    setInterval(() => { void sweepTick(); }, 60 * 60 * 1000),
+  ];
+  for (const t of schedulerTimers) t.unref?.();
 }

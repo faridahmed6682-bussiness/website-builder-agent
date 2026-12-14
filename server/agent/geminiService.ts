@@ -611,7 +611,9 @@ function backgroundTaskKillGraceMs(): number {
 export function runningBackgroundTaskCount(ownerKey?: string): number {
   let n = 0;
   for (const t of backgroundTasks.values()) {
-    if (t.status !== 'running') continue;
+    // B09-H3: a killed task whose process group is not yet reaped
+    // still occupies its slot.
+    if (t.status !== 'running' && !(t.status === 'killed' && t.process)) continue;
     if (ownerKey !== undefined && (t.ownerKey ?? 'legacy') !== ownerKey) continue;
     n++;
   }
@@ -695,6 +697,34 @@ export function listBackgroundTasks(ownerKey?: string) {
     }));
 }
 
+/** B09-H3: signal the daemon's whole process GROUP (spawned detached
+ * on POSIX) so grandchildren (npm/node/compiler) die too, not just
+ * bash. Falls back to the child alone when no group exists. */
+export function killBackgroundTaskGroup(task: BackgroundTask, signal: NodeJS.Signals): void {
+  const proc = task.process;
+  if (!proc) return;
+  if (process.platform !== 'win32' && typeof proc.pid === 'number') {
+    try { process.kill(-proc.pid, signal); return; } catch { /* group gone — fall through */ }
+  }
+  try { proc.kill(signal); } catch { /* already dead */ }
+}
+
+/** B09-M5: shutdown — kill every daemon group, bounded wait for reap. */
+export async function stopAllBackgroundTasks(timeoutMs = 5000): Promise<void> {
+  const running = [...backgroundTasks.values()].filter((t) => t.process);
+  for (const t of running) {
+    if (t.status === 'running') { t.status = 'killed'; t.finishedAt = Date.now(); }
+    killBackgroundTaskGroup(t, 'SIGTERM');
+  }
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline && [...backgroundTasks.values()].some((t) => t.process)) {
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  for (const t of backgroundTasks.values()) {
+    if (t.process) { killBackgroundTaskGroup(t, 'SIGKILL'); t.process = undefined; }
+  }
+}
+
 export function manageBackgroundTask(action: 'list' | 'status' | 'kill' | 'send_input', taskId?: string, input?: string, ownerKey?: string) {
   const caller = ownerKey ?? 'legacy';
   if (action === 'list') {
@@ -719,7 +749,7 @@ export function manageBackgroundTask(action: 'list' | 'status' | 'kill' | 'send_
   }
   if (action === 'kill') {
     if (task.process && task.status === 'running') {
-      task.process.kill('SIGTERM');
+      killBackgroundTaskGroup(task, 'SIGTERM');
       task.status = 'killed';
       task.finishedAt = Date.now();
       // R3 MEMORY L2: the old code never scheduled TTL expiry here —
@@ -732,7 +762,10 @@ export function manageBackgroundTask(action: 'list' | 'status' | 'kill' | 'send_
       const proc = task.process;
       const killTimer = setTimeout(() => {
         if (task.process === proc && task.status === 'killed') {
-          try { proc.kill('SIGKILL'); } catch { /* already dead */ }
+          killBackgroundTaskGroup(task, 'SIGKILL');
+          // Force-release the slot if close never fires (pipes held).
+          const force = setTimeout(() => { if (task.process === proc) task.process = undefined; }, 1000);
+          force.unref();
         }
       }, backgroundTaskKillGraceMs());
       killTimer.unref();
@@ -743,7 +776,13 @@ export function manageBackgroundTask(action: 'list' | 'status' | 'kill' | 'send_
   if (!task.process || !task.process.stdin || task.status !== 'running') {
     return { error: `Task ${taskId} is not running or does not accept stdin` };
   }
-  task.process.stdin.write((input || '') + '\n');
+  try {
+    task.process.stdin.write((input || '') + '\n', (err) => {
+      if (err) appendTaskOutput(task, `\n[stdin write failed: ${err.message}]`);
+    });
+  } catch (err) {
+    return { error: `Failed to send input: ${err instanceof Error ? err.message : String(err)}` };
+  }
   return { success: true, id: task.id, message: 'Input sent to running task' };
 }
 
@@ -4607,6 +4646,8 @@ export interface PreviewPageCheck {
   /** True when the session project is a React/TSX/JSX Sandpack app compiled in-browser. */
   isSandpackReact?: boolean;
   sandpackFilesChecked?: number;
+  sandpackFilesUnchecked?: number;
+  uncheckedPages?: string[];
   status: number;
   url: string;
   title: string;
@@ -5995,21 +6036,25 @@ async function verifySandpackReactProject(
 
   const IGNORED_DIRS = new Set(['node_modules', 'dist', '.git', '.next', 'build']);
   const sourceFiles: Array<{ rel: string; abs: string }> = [];
-
-  const walk = async (dir: string, prefix: string): Promise<void> => {
-    if (sourceFiles.length >= 80) return;
+  // B19-M2: count past the 80-file cap; unchecked files/pages named.
+  let totalSourceFiles = 0;
+  const allHtmlPages: string[] = [];
+  const walk = async (dir: string, prefix: string, depth = 0): Promise<void> => {
+    if (depth > 32 || totalSourceFiles > 20000) return;
     const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+    entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const entry of entries) {
-      if (sourceFiles.length >= 80) break;
       if (entry.name.startsWith('.')) continue;
       if (entry.isDirectory() && IGNORED_DIRS.has(entry.name)) continue;
       const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
       if (isSecretRelativePath(`${sessionDirRel}/${rel}`)) continue;
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
-        await walk(full, rel);
+        await walk(full, rel, depth + 1);
       } else if (entry.isFile()) {
-        sourceFiles.push({ rel, abs: full });
+        totalSourceFiles += 1;
+        if (/\.html$/i.test(rel) && allHtmlPages.length < 200) allHtmlPages.push(rel);
+        if (sourceFiles.length < 80) sourceFiles.push({ rel, abs: full });
       }
     }
   };
@@ -6025,9 +6070,12 @@ async function verifySandpackReactProject(
   const pkgEntry = sourceFiles.find((f) => f.rel === 'package.json');
   let pkgParsed: Record<string, unknown> | null = null;
   let pkgParseError: string | null = null;
-  if (pkgEntry) {
+  // B19-M2: package.json read directly, never via capped walk.
+  const pkgAbs = path.join(sessionDirAbs, 'package.json');
+  const pkgExists = await fs.lstat(pkgAbs).then((st) => st.isFile()).catch(() => false);
+  if (pkgExists) {
     try {
-      pkgParsed = JSON.parse(await fs.readFile(pkgEntry.abs, 'utf-8')) as Record<string, unknown>;
+      pkgParsed = JSON.parse(await fs.readFile(pkgAbs, 'utf-8')) as Record<string, unknown>;
     } catch (err: unknown) {
       pkgParseError = err instanceof Error ? err.message : 'Invalid package.json';
     }
@@ -6062,7 +6110,7 @@ async function verifySandpackReactProject(
   let htmlBytes = 0;
   let appTitle = 'React Sandpack App';
 
-  if (pkgEntry && pkgParseError) {
+  if (pkgExists && pkgParseError) {
     jsSyntaxErrors.push({
       url: `/${sessionDirRel}/package.json`,
       error: pkgParseError,
@@ -6126,8 +6174,8 @@ async function verifySandpackReactProject(
   // react/react-dom TS2307 suppressed — projectTypeCheck.ts:837,1211).
   const isRealNpm = await isRealNpmProject(sessionDirAbs);
   const crossFileCheck =
-    pkgEntry || !isRealNpm ? await checkProjectImportsAndTypes(sessionDirAbs) : null;
-  if (!pkgEntry && isRealNpm) {
+    pkgExists || !isRealNpm ? await checkProjectImportsAndTypes(sessionDirAbs) : null;
+  if (!pkgExists && isRealNpm) {
     jsSyntaxErrors.push({
       url: `/${sessionDirRel}`,
       error: NO_PACKAGE_JSON_COMPILE_MESSAGE,
@@ -6157,11 +6205,17 @@ async function verifySandpackReactProject(
     });
   }
 
+  const checkedRels = new Set(sourceFiles.map((f) => f.rel));
+  const uncheckedPages = allHtmlPages
+    .filter((rel) => rel !== 'index.html' && rel !== 'public/index.html')
+    .map((rel) => `/${sessionDirRel}/${rel}`);
   const ok = hasEntryOrApp && jsSyntaxErrors.length === 0 && placeholderMarkers.length === 0;
   return {
     ok,
     isSandpackReact: true,
     sandpackFilesChecked: scriptsChecked,
+    sandpackFilesUnchecked: Math.max(0, totalSourceFiles - sourceFiles.length),
+    uncheckedPages,
     status: 0,
     url: rawTarget,
     title: appTitle,
@@ -6814,6 +6868,37 @@ function scriptExtraArgs(script: string, runner: string): string[] {
   return tokens.slice(idx + 1).filter((t) => !/^--watch(All)?(=.*)?$/.test(t));
 }
 
+/** B19-L3: watch-mode detection — --watch=false is not watch mode;
+ * tsc -w, bare vite dev server, nodemon, tsx/node --watch hang. */
+export function scriptUsesWatchMode(script: string): boolean {
+  const cleaned = script.replace(/--watch(All)?=(?:false|0|no)\b/gi, '');
+  if (/(?:^|\s)--watch(All)?(?:=(?:true|1|yes))?(?:\s|$)/.test(cleaned)) return true;
+  for (const segment of cleaned.split(/&&|\|\||;|\|/)) {
+    const tokens = segment.trim().split(/\s+/).filter(Boolean);
+    if (!tokens.length) continue;
+    const first = (tokens[0].split('/').pop() ?? tokens[0]).replace(/\.(?:cmd|exe)$/, '');
+    const rest = tokens.slice(1);
+    if (first === 'nodemon') return true;
+    if (first === 'tsx' && rest[0] === 'watch') return true;
+    if (first === 'tsc' && (rest.includes('-w') || rest.includes('--watch'))) return true;
+    if (first === 'vite' && (rest.length === 0 || ['dev', 'serve', 'preview'].includes(rest[0]))) return true;
+    if ((first === 'npx' || first === 'bunx') && rest[0] === 'vite' && (rest.length === 1 || ['dev', 'serve', 'preview'].includes(rest[1]))) return true;
+  }
+  return false;
+}
+/** B19-L4: real vite build invocation, not `echo vite build`. */
+export function scriptInvokesViteBuild(script: string): boolean {
+  for (const segment of script.split(/&&|\|\||;|\|/)) {
+    const tokens = segment.trim().split(/\s+/).filter(Boolean);
+    const first = (tokens[0]?.split('/').pop() ?? '').replace(/\.(?:cmd|exe)$/, '');
+    if (first === 'vite' && tokens[1] === 'build') return true;
+    if ((first === 'npx' || first === 'bunx') && tokens[1] === 'vite' && tokens[2] === 'build') return true;
+    if ((first === 'pnpm' || first === 'yarn') && tokens[1] === 'exec' && tokens[2] === 'vite' && tokens[3] === 'build') return true;
+    if ((first === 'pnpm' || first === 'yarn') && tokens[1] === 'vite' && tokens[2] === 'build') return true;
+  }
+  return false;
+}
+
 /** Resolve how to run the project's test/build script. Exported for tests. */
 export async function resolveProjectScriptRunner(
   kind: ProjectScriptKind,
@@ -6834,7 +6919,7 @@ export async function resolveProjectScriptRunner(
   if (kind === 'test') {
     if (!script) return { noScript: true, message: 'No test script in this session project\'s package.json — nothing to test.' };
     // A19-L2: explicit watch flags hang — refuse, never strip-and-run.
-    if (/(?:^|\s)--watch(All)?(=|\s|$)/.test(script)) {
+    if (scriptUsesWatchMode(script)) {
       return { noRunner: true, message: 'Cannot run tests — the test script uses --watch mode, which never exits. Remove --watch/--watchAll from the test script, then re-run run_tests.' };
     }
     if (/\bvitest\b/.test(script) && !/\bvitest\s+run\b/.test(script)) {
@@ -6860,7 +6945,7 @@ export async function resolveProjectScriptRunner(
   }
   // VER-L6(b): a build script with --watch never exits — running it
   // would hang the tool until the timeout. Fail honestly instead.
-  if (script && /(?:^|\s)--watch(All)?(=|\s|$)/.test(script)) {
+  if (script && scriptUsesWatchMode(script)) {
     return { noRunner: true, message: 'Cannot run build — the build script uses --watch mode, which never exits. Remove --watch from the build script, then re-run run_build.' };
   }
   if (script) return { command: 'npm', argv: ['run', 'build', '--'], via: 'npm run build' };
@@ -7981,15 +8066,20 @@ export async function runProjectScript(
     for (const n of ['vite.config.ts','vite.config.js','vite.config.mjs','vite.config.cjs','vite.config.mts','vite.config.cts']) {
       if (await fs.stat(path.join(projectDir, n)).then((st) => st.isFile()).catch(() => false)) { hasViteConfig = true; break; }
     }
-    if (buildScript && !/\bvite\s+build\b/.test(buildScript) && (typeof devDepsRec.vite === 'string' || typeof depsRec.vite === 'string' || hasViteConfig)) {
+    if (buildScript && !scriptInvokesViteBuild(buildScript) && (typeof devDepsRec.vite === 'string' || typeof depsRec.vite === 'string' || hasViteConfig)) {
       const viteBin = path.join(projectDir, 'node_modules', '.bin', 'vite');
       const hasBin = await fs.stat(viteBin).then((st) => st.isFile()).catch(() => false);
       if (!hasBin) {
         return { success: false, message: 'Cannot run build — vite is present (dependency/config) but no local vite binary was found and the build script does not invoke vite, so bundling is unverified. Run install_applet_dependencies first, then re-run run_build.', output: tailProjectScriptOutput(combined.trim()), exitCode: -1, durationMs: Date.now() - startedAt, command: commandLabel };
       }
       commandLabel = `${commandLabel} + vite build (forced)`;
+      // B19-L4: forced vite shares the one script deadline.
+      const viteTimeoutMs = timeoutMs - (Date.now() - startedAt);
+      if (viteTimeoutMs <= 0) {
+        return { success: false, message: `Build timed out after ${String(timeoutMs)}ms before forced vite build could run`, output: tailProjectScriptOutput(combined.trim()), exitCode: -1, durationMs: Date.now() - startedAt, command: commandLabel };
+      }
       try {
-        const v = await execHeavyChild(viteBin, ['build'], { cwd: projectDir, timeout: timeoutMs, maxBuffer: RUN_SCRIPT_MAX_BUFFER_BYTES, env: projectScriptChildEnv(), queueTimeoutMs: opts?.queueTimeoutMs, label: 'run_build vite' });
+        const v = await execHeavyChild(viteBin, ['build'], { cwd: projectDir, timeout: viteTimeoutMs, maxBuffer: RUN_SCRIPT_MAX_BUFFER_BYTES, env: projectScriptChildEnv(), queueTimeoutMs: opts?.queueTimeoutMs, label: 'run_build vite' });
         combined = `${combined}\n${v.stdout || ''}${v.stderr ? `\n${v.stderr}` : ''}`;
       } catch (viteErr: unknown) {
         if (isHeavyChildBusyError(viteErr)) {
@@ -8020,9 +8110,9 @@ export async function runProjectScript(
   const autoInstallNote = autoInstalled ? ' (dependencies auto-installed)' : '';
 
   let repeatedFailure = false;
-  if (success && !remoteAdvisory?.length) {
-    // A19-L6/M2: clean build AND test success clear stale verdicts;
-    // advisory remote success does not record a clean verdict.
+  const scriptTextForVerdict = isRecord(pkg.scripts) && typeof pkg.scripts[kind] === 'string' ? pkg.scripts[kind] : '';
+  if (success && !remoteAdvisory?.length && (kind === 'build' || /\btsc\b/.test(scriptTextForVerdict))) {
+    // B19-L7: only build / tsc-bearing success records compile verdict.
     clearCompileFailureTracking(projectDir);
     if (execCtx?.sessionId) {
       recordCompileVerdict(execCtx.sessionId, { ok: true, typeErrors: false, atMs: Date.now() });
@@ -9334,8 +9424,8 @@ export async function executeServerTool(
           if (runningBackgroundTaskCount() >= BACKGROUND_TASK_MAX_RUNNING) {
             return { error: `Too many background tasks are already running (${String(BACKGROUND_TASK_MAX_RUNNING)} max). Kill one with manage_task (Action: kill) or wait for one to finish, then retry.` };
           }
-          const taskId = `task_${String(Date.now())}_${Math.random().toString(36).slice(2, 6)}`;
-          const child = spawn('bash', ['-c', cmd], { cwd, stdio: ['pipe', 'pipe', 'pipe'], env: scrubbedChildEnv() });
+          const taskId = `task_${crypto.randomUUID().replace(/-/g, '')}`; // B09-L3
+          const child = spawn('bash', ['-c', cmd], { cwd, stdio: ['pipe', 'pipe', 'pipe'], env: scrubbedChildEnv(), detached: process.platform !== 'win32' }); // B09-H3 own process group
           const task: BackgroundTask = {
             id: taskId,
             command: cmd,
@@ -9350,6 +9440,19 @@ export async function executeServerTool(
           };
           child.stdout.on('data', (d: unknown) => { appendTaskOutput(task, String(d)); });
           child.stderr.on('data', (d: unknown) => { appendTaskOutput(task, String(d)); });
+          // B09-M7: spawn/stdin errors must not crash the process.
+          child.stdin?.on('error', (err: Error) => { appendTaskOutput(task, `\n[stdin error: ${err.message}]`); });
+          child.stdout?.on('error', () => {});
+          child.stderr?.on('error', () => {});
+          child.on('error', (err: Error) => {
+            appendTaskOutput(task, `\n[spawn failed: ${err.message}]`);
+            if (task.status === 'running') {
+              task.status = 'failed';
+              task.finishedAt = Date.now();
+            }
+            task.process = undefined;
+            scheduleTaskExpiry(taskId);
+          });
           child.on('close', (code) => {
             // A task killed by the runtime TTL or manage_task keeps its
             // 'killed' status — the old code overwrote it with
@@ -9375,14 +9478,16 @@ export async function executeServerTool(
           const runtimeTimer = setTimeout(() => {
             if (task.status !== 'running' || !task.process) return;
             appendTaskOutput(task, `\n[daemon terminated: exceeded the ${String(Math.round(backgroundTaskRuntimeMs() / 60000))}-minute runtime limit]`);
-            try { task.process.kill('SIGTERM'); } catch { /* already dead */ }
+            killBackgroundTaskGroup(task, 'SIGTERM');
             task.status = 'killed';
             task.finishedAt = Date.now();
             scheduleTaskExpiry(taskId);
             const proc = task.process;
             const killTimer = setTimeout(() => {
               if (task.process === proc) {
-                try { proc.kill('SIGKILL'); } catch { /* already dead */ }
+                killBackgroundTaskGroup(task, 'SIGKILL');
+                const force = setTimeout(() => { if (task.process === proc) task.process = undefined; }, 1000);
+                force.unref();
               }
             }, backgroundTaskKillGraceMs());
             killTimer.unref();
@@ -9400,6 +9505,17 @@ export async function executeServerTool(
           }
           backgroundTasks.set(taskId, task);
           await new Promise(r => setTimeout(r, 800));
+          // B09-M7: report the actual terminal status when the command
+          // already exited/failed during the initial wait.
+          if (task.status !== 'running') {
+            return await withShellChanges({
+              status: task.status,
+              taskId,
+              exitCode: task.exitCode ?? undefined,
+              message: `Daemon task ${taskId} already ${task.status} during startup.`,
+              output: taskOutput(task).slice(-1500),
+            });
+          }
           return await withShellChanges({
             status: 'running_in_background',
             taskId,
