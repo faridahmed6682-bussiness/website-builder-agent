@@ -7,18 +7,20 @@
     "dev": "tsx server.ts",
     "build": "npm run lint:build && vite build && npm run build:server",
     "build:api": "npm run lint:build && vite build && esbuild server.ts --bundle --platform=node --format=esm --packages=external --minify --keep-names --outfile=dist-server/server.js",
-    "build:worker": "npm run lint:build && esbuild server/workerMain.ts --bundle --platform=node --format=esm --packages=external --minify --keep-names --outfile=dist-server/worker.js && esbuild server/workerAppMain.ts --bundle --platform=node --format=esm --packages=external --minify --keep-names --outfile=dist-server/worker-app.js",
+    "build:worker": "npm run lint:worker && esbuild server/workerMain.ts --bundle --platform=node --format=esm --packages=external --minify --keep-names --outfile=dist-server/worker.js && esbuild server/workerAppMain.ts --bundle --platform=node --format=esm --packages=external --minify --keep-names --outfile=dist-server/worker-app.js",
     "build:server": "esbuild server.ts --bundle --platform=node --format=esm --packages=external --minify --keep-names --outfile=dist-server/server.js && esbuild server/workerMain.ts --bundle --platform=node --format=esm --packages=external --minify --keep-names --outfile=dist-server/worker.js && esbuild server/workerAppMain.ts --bundle --platform=node --format=esm --packages=external --minify --keep-names --outfile=dist-server/worker-app.js",
-    "start": "node dist-server/server.js",
-    "start:worker": "node dist-server/worker.js",
+    "start": "node --max-old-space-size=256 --max-semi-space-size=8 dist-server/server.js",
+    "start:worker": "node --max-old-space-size=256 --max-semi-space-size=8 dist-server/worker.js",
     "preview": "vite preview",
     "clean": "rm -rf dist dist-server server.js",
     "lint": "tsc --noEmit",
     "lint:build": "tsc --noEmit -p tsconfig.build.json",
-    "lint:eslint": "eslint .",
+    "lint:worker": "tsc --noEmit -p tsconfig.worker.json",
+    "lint:eslint": "node --max-old-space-size=6144 ./node_modules/eslint/bin/eslint.js .",
     "knip": "knip",
     "test": "tsx scripts/run-all-tests.mts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "knip:prod": "knip --config knip.production.json --production"
   },
   "dependencies": {
     "@codesandbox/sandpack-react": "^2.20.0",
@@ -32,6 +34,7 @@
     "@stripe/mcp": "0.3.4",
     "@supabase/mcp-server-supabase": "^0.21.0",
     "@tailwindcss/vite": "^4.3.3",
+    "@typescript/native": "npm:typescript@^7.0.2",
     "@upstash/context7-mcp": "^4.9.5",
     "@vitejs/plugin-react": "^6.1.1",
     "adm-zip": "^0.6.1",
@@ -53,26 +56,25 @@
     "ts-morph": "^28.0.0",
     "tsx": "^4.21.0",
     "typescript": "npm:@typescript/typescript6@^6.0.2",
+    "undici": "7.30.5",
     "vite": "^8.3.0",
     "vite-plugin-pwa": "^2.0.0",
     "ws": "^8.23.1"
   },
   "devDependencies": {
     "@eslint/js": "^9.39.5",
-    "@types/adm-zip": "^0.5.8",
     "@types/express": "^4.17.21",
     "@types/node": "^22.14.0",
     "@types/qrcode": "^1.5.6",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "@types/ws": "^8.18.2",
-    "@typescript/native": "npm:typescript@^7.0.2",
     "eslint": "^9.39.5",
     "globals": "^14.0.0",
     "knip": "^6.50.0",
     "typescript-eslint": "^8.74.0"
   },
   "engines": {
-    "node": ">=20.19"
+    "node": ">=22.23.4"
   }
 }

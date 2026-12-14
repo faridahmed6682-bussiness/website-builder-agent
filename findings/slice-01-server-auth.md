@@ -1,3 +1,5 @@
+> **HISTORICAL (2026-12-02 audit)** — most findings here are long fixed; do not read as current truth. Current audit state lives in the pass reports.
+
 # Slice 01 — Server entry + auth (READ-ONLY audit)
 
 Files read: `server.ts` (full, ~4499 lines), `server/auth.ts` (full), `server/agent/pairingRegistry.ts` (full, to resolve the pair/revoke flow), `server/router/index.ts` + `server/router/keys.ts` (full, to resolve the `/v1` auth mount), `server/agent/voiceLive.ts` + `server/agent/liveScreencastProxy.ts` (full, to resolve WS upgrade auth). `server/agent/auth.ts` does not exist in this checkout.

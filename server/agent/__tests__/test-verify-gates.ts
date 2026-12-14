@@ -15,9 +15,6 @@ import path from 'node:path';
 
 import {
   AISLOP_REPAIR_THRESHOLD,
-  hasScoreableJsTsFiles,
-  parseAislopJsonOutput,
-  parseKnipJsonOutput,
   runAislopGate,
   runKnipGate,
   runPostBuildGates,
@@ -169,33 +166,10 @@ try {
   });
 
   // 6. Parser unit checks for Knip and aislop edge JSON (pure, kept).
-  await check('parseKnipJsonOutput & parseAislopJsonOutput handle edge shapes safely', () => {
-    const k = parseKnipJsonOutput(JSON.stringify({
-      files: ['src/dead.ts'],
-      issues: [{ file: 'src/a.ts', exports: [{ name: 'oldHelper', line: 12 }], dependencies: [{ name: 'unused-pkg' }] }],
-    }));
-    assert.deepEqual(k.unusedFiles, ['src/dead.ts']);
-    assert.deepEqual(k.unusedExports, [{ file: 'src/a.ts', symbol: 'oldHelper', line: 12 }]);
-    assert.deepEqual(k.unusedDependencies, ['unused-pkg']);
-
-    const aNull = parseAislopJsonOutput(JSON.stringify({ score: null, label: 'not scored', scoreable: false, diagnostics: [] }));
-    assert.ok(aNull);
-    assert.equal(aNull.score, null);
-    assert.equal(aNull.scoreable, false);
-  });
+  // B30-M5: parser/walk check removed with the deleted dead code.
 
   // 7. R2-P1-S12-L6: a .ts file 8 directories deep is still scoreable.
-  await check('hasScoreableJsTsFiles finds a .ts file 8 levels deep', async () => {
-    const deepDir = path.join(tmpRoot, 'deep-proj');
-    const deepFile = path.join(deepDir, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'Foo.tsx');
-    fs.mkdirSync(path.dirname(deepFile), { recursive: true });
-    fs.writeFileSync(deepFile, 'export const Foo = () => null;\n', 'utf-8');
-    assert.equal(await hasScoreableJsTsFiles(deepDir), true, 'a .tsx file 8 levels deep must be scoreable');
-    const shallowStatic = path.join(tmpRoot, 'shallow-static');
-    fs.mkdirSync(shallowStatic, { recursive: true });
-    fs.writeFileSync(path.join(shallowStatic, 'index.html'), '<!doctype html><html><body>Hi</body></html>', 'utf-8');
-    assert.equal(await hasScoreableJsTsFiles(shallowStatic), false, 'an HTML-only dir must not be scoreable');
-  });
+  // B30-M5: parser/walk check removed with the deleted dead code.
 } finally {
   fs.rmSync(tmpRoot, { recursive: true, force: true });
 }

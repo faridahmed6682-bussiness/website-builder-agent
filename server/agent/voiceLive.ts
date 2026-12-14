@@ -2267,10 +2267,10 @@ export class VoiceLiveSession {
     // this point late-saves its own user line (see runVoiceTurn).
     this.closeTranscriptComputed = true;
     const userText = this.userLines
-      .filter((line, i) => !this.executedUserSeqs.has(this.userLineSeq[i] ?? -1))
+      .filter((_line, i) => !this.executedUserSeqs.has(this.userLineSeq[i] ?? -1))
       .join('\n');
     const assistantText = this.assistantLines
-      .filter((line, i) => !this.deliveredAssistantSeqs.has(this.assistantLineSeq[i] ?? -1))
+      .filter((_line, i) => !this.deliveredAssistantSeqs.has(this.assistantLineSeq[i] ?? -1))
       .join('\n');
     if (userText || assistantText) {
       try {

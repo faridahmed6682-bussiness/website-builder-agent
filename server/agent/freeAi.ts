@@ -325,7 +325,6 @@ export interface FreeAiChatResult {
 }
 
 type FetchFn = typeof fetch;
-import { readCappedBodyTextOrThrow } from './cappedBody.ts';
 
 function contentToText(content: unknown): string {
   if (typeof content === 'string') return content;

@@ -87,7 +87,6 @@ const {
   railwayEntryPointExists,
   readRailwayMcpConfig,
   writeRailwayMcpConfig,
-  railwayMcpEnabledByEnv,
   readRailwayEnvConfig,
   resolveRailwayConfigForTurn,
   isValidRailwayApiToken,

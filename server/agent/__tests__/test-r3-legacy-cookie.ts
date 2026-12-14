@@ -214,7 +214,7 @@ await check('M-3 a same-origin public redirect is still followed', async () => {
 });
 await check('M-3 a cross-origin redirect drops the Authorization header', async () => {
   const seen: Array<Record<string, string>> = [];
-  const stub = (url: string, init?: RequestInit): Promise<Response> => {
+  const stub = (_url: string, init?: RequestInit): Promise<Response> => {
     const headers = new Headers(init?.headers);
     seen.push({ authorization: headers.get('authorization') || '' });
     if (seen.length === 1) return Promise.resolve(stubResponse('', 302, { location: 'http://1.1.1.1/b' }));

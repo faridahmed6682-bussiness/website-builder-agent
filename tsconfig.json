@@ -23,7 +23,12 @@
     },
     "allowImportingTsExtensions": true,
     "noEmit": true,
-    "strict": true
+    "strict": true,
+    // B30-M1: unused locals/params regressed 42 -> 75 with no gate
+    // able to catch it. Both flags on (prefix intentional unused
+    // params with _).
+    "noUnusedLocals": true,
+    "noUnusedParameters": true
   },
   // server/agent/scaffold holds versioned project templates (data, not
   // repo code) — e.g. its src/main.tsx imports ./App.tsx, which only

@@ -8,7 +8,6 @@
 // false (budget exhausted) without any provider contact — its model must
 // record ZERO attempts. Pre-fix it recorded one per key.
 
-import assert from 'node:assert';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';

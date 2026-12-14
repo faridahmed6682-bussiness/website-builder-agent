@@ -45,7 +45,6 @@ const { detachedTerminalStatus } = await import('../apiOrchestrator.ts');
 const { BoltActionRunner } = await import('../boltActions.ts');
 const { fetchJson } = await import('../webSearch.ts');
 const { antigravityCoderFn } = await import('../antigravityCoder.ts');
-const { parseCoderOutput } = await import('../parallelBuild.ts');
 
 const failures: string[] = [];
 let checks = 0;

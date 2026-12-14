@@ -67,7 +67,7 @@ import { wireNexusScheduler, stopNexusSchedulerAndFlush } from './server/agent/n
 import { flushBrowseJobsToCloud } from './server/agent/browseJobRegistry.ts';
 import { readUserMemory, appendUserMemory, setUserMemory, USER_MEMORY_MAX_BYTES, loadChat, listChats, listProjects, cloneProject, streamBackup } from './server/agent/memory.ts';
 import { SkippedList, StreamingZipWriter, ZIP_ENTRY_MAX_BYTES, ZIP_MAX_ENTRIES } from './server/agent/streamZip.ts';
-import { distStaticSetHeaders, generatedStaticSetHeaders, isMissingStaticAssetPath, NO_CACHE_CONTROL } from './server/agent/staticCacheHeaders.ts';
+import { distStaticSetHeaders, generatedStaticSetHeaders, isMissingStaticAssetPath, NO_CACHE_CONTROL, distFileEtag, distNotModified } from './server/agent/staticCacheHeaders.ts';
 import { registerPersonaRoutes } from './server/agent/personaRoutes.ts';
 import { registerMemoryRoutes } from './server/agent/memoryRoutes.ts';
 import { registerPerChatMemoryRoutes } from './server/agent/perChatMemoryRoutes.ts';
@@ -77,13 +77,13 @@ import { getMcpManager, getMcpStatusMode, getMcpStatusSnapshot } from './server/
 import { createVersion, listVersions, restoreVersion } from './server/agent/versions.ts';
 import { readLessons, flushLessonsWrites } from './server/agent/lessons.ts';
 import { ensureSessionAccess, ensureSessionOwnersReady, flushSessionOwnersToCloud, ownerKeyForPairing, ownerMatches, getSessionOwner, getSessionOwnerUid, bindSessionUid, canAdoptSessionForUid, adoptSessionForUid, isOwnerKey, newSessionId, filterGitStatusForOwner, filterGitDiffForOwner, pairingFileStem, waitForSessionOwnersHydrated, listSessionOwnerKeys } from './server/agent/sessionOwnership.ts';
-import { isSecretBasename, isArchiveExcludedBasename, isArchiveExcludedPath, hasSecretDirSegment, isSecretPath } from './server/agent/secretDenyList.ts';
+import { isSecretBasename, isArchiveExcludedPath, hasSecretDirSegment, isSecretPath } from './server/agent/secretDenyList.ts';
 import { gitHardenedEnv, installChildEnv } from './server/agent/childEnv.ts';
 import { canonicalizePath, canonicalInside } from './server/agent/pathSafety.ts';
 import { createJob, listJobs, getJob, cancelJob, cancelJobsForPairing, startJobWorker, stopJobWorker, flushJobsToCloud, JOB_QUEUE_FULL_MESSAGE, JOB_PAIRING_QUOTA_MESSAGE, MAX_JOB_PROMPT_CHARS, JobDeferredError, referencedJobPairingIds, type Job } from './server/agent/jobs.ts';
 import { mountRouter, routerStatus, routerUsageSummary, flushRouterUsage } from './server/router/index.ts';
 import { agentUsageSummary, lastTurnUsage, byAgentPromptCompletion, flushPersistedUsage } from './server/agent/usage.ts';
-import { addRouterKey, addRouterKeysBulk, isRouterKeyDuplicate, removeRouterKey, routerKeyStatus, routerKeyCounts, isRouterKeyVisibleTo, hasAnyConfiguredRouterKey, hasAnyRouterKey, hasOwnRouterKey, type RouterProvider } from './server/router/keys.ts';
+import { addRouterKey, addRouterKeysBulk, isRouterKeyDuplicate, removeRouterKey, routerKeyStatus, routerKeyCounts, isRouterKeyVisibleTo, hasAnyRouterKey, hasOwnRouterKey, type RouterProvider } from './server/router/keys.ts';
 import { classifyTask } from './server/agent/llmClient.ts';
 import { freeTierEnabled, shouldApplyFreeTierCaps, admitFreeTurn, releaseFreeSlot, ensureFreeTierCapsReady, noteFreeTierOwnerTurnStart, noteFreeTierOwnerTurnEnd, touchFreeTierOwnerTurn, touchFreeSlot, freeTierVisitorStatus, FREE_TIER_MESSAGES } from './server/agent/freeTierCaps.ts';
 import { freeProviderLaneStatus, validateFreeProviderRegistryAtBoot, isFreeTierConfigured } from './server/agent/freeProviders.ts';
@@ -145,8 +145,6 @@ import { attachVoiceLive, closeAllVoiceLiveSessions, closeVoiceLiveSessionsForOw
 import { registerPairing, removePairing, revokePairing, listPairings, adoptOwnerPairing, isPairingRegistered, isPairingRevoked, isOwnerPairing, ensurePairingRegistryReady, flushPairingRegistryToCloud, canOwnerCancelRevokedWork, relinquishOwnerPairing, waitForPairingRegistryHydrated, onPairingRegistryHydrated, listRevokedPairingIds, setPairingReferenceProvider } from './server/agent/pairingRegistry.ts';
 import { attachLiveScreencast, closeLiveScreencastsForOwner, acquireLiveStreamSlot, releaseLiveStreamSlot } from './server/agent/liveScreencastProxy.ts';
 import { flushStoreSave } from './server/agent/nexusStore.ts';
-import { flushJobsToCloud } from './server/agent/jobs.ts';
-import { flushBrowseJobsToCloud } from './server/agent/browseJobRegistry.ts';
 import { flushKeyStateWrites } from './server/agent/keyState.ts';
 import { flushPersonaWrites } from './server/agent/persona.ts';
 import { flushMemoryWrites, deleteLocalChatFiles } from './server/agent/memory.ts';
@@ -5503,12 +5501,6 @@ export async function startServer() {
     }
     return { ok: true, release };
   }
-  async function projectQuotaRefusal(req: Request, sessionSegment: string | null, incomingBytes: number): Promise<string | null> {
-    const reservation = await reserveProjectBytes(req, sessionSegment, incomingBytes);
-    if (!reservation.ok) return reservation.refusal;
-    reservation.release(false);
-    return null;
-  }
   app.post('/api/projects/:id/restore-files', toAsyncHandler(async (req, res) => {
     try {
       const rawId = req.params.id || '';
@@ -9863,28 +9855,31 @@ service cloud.firestore {
     let gzipCacheBytes = 0;
     app.use((req, res, next) => {
       if (req.method !== 'GET' || !/\bgzip\b/.test(String(req.headers['accept-encoding'] ?? ''))) { next(); return; }
-      if (!/\.(?:js|css|html|json|svg|txt|map)$/.test(req.path)) { next(); return; }
+      // B15-L5: no .map (sourcemaps must not be served if a future
+      // build emits them into dist).
+      if (!/\.(?:js|css|html|json|svg|txt)$/.test(req.path)) { next(); return; }
       const filePath = path.join(distPath, req.path === '/' ? 'index.html' : req.path);
       if (!filePath.startsWith(distPath + path.sep)) { next(); return; }
       const cached0 = gzipCache.get(filePath);
       const nowMs = Date.now();
       let st: { isFile: () => boolean; size: number; mtimeMs: number } | null = null;
-      let etag: string;
-      if (cached0 && nowMs - cached0.checkedAt <= 30_000) {
-        etag = cached0.etag;
-      } else {
+      if (!cached0 || nowMs - cached0.checkedAt > 30_000) {
         try { st = statSync(filePath); } catch { next(); return; }
         if (!st.isFile() || st.size < 1024) { next(); return; }
-        etag = `W/"${String(st.size)}-${String(Math.round(st.mtimeMs))}-gz"`;
-        if (cached0 && cached0.etag === etag) cached0.checkedAt = nowMs;
+        if (cached0 && cached0.etag === distFileEtag(st.size, st.mtimeMs)) cached0.checkedAt = nowMs;
       }
-      const types: Record<string, string> = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html', '.json': 'application/json', '.svg': 'image/svg+xml', '.txt': 'text/plain', '.map': 'application/json' };
+      const size = st?.size ?? cached0!.size;
+      const mtimeMs = st?.mtimeMs ?? cached0!.mtimeMs;
+      const etag = distFileEtag(size, mtimeMs);
+      const types: Record<string, string> = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html', '.json': 'application/json', '.svg': 'image/svg+xml', '.txt': 'text/plain' };
+      res.setHeader('ETag', etag);
+      res.setHeader('Last-Modified', new Date(mtimeMs).toUTCString());
+      distStaticSetHeaders(distPath)(res, filePath);
+      if (!res.getHeader('Cache-Control')) res.setHeader('Cache-Control', NO_CACHE_CONTROL);
+      if (distNotModified(req.headers, size, mtimeMs)) { res.status(304).end(); return; }
       res.setHeader('Content-Type', types[path.extname(filePath)] ?? 'application/octet-stream');
       res.setHeader('Content-Encoding', 'gzip');
       res.setHeader('Vary', 'Accept-Encoding');
-      res.setHeader('ETag', etag);
-      distStaticSetHeaders(distPath)(res, filePath);
-      if (String(req.headers['if-none-match'] ?? '').includes(etag)) { res.status(304).end(); return; }
       const cached = gzipCache.get(filePath);
       if (cached && cached.etag === etag) {
         res.setHeader('Content-Length', String(cached.body.length));

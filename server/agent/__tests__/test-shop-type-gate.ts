@@ -31,7 +31,6 @@
 // touches the network. TMPDIR under home — never /tmp.
 import assert from 'node:assert';
 import fsp from 'node:fs/promises';
-import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 

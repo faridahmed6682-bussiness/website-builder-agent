@@ -43,7 +43,7 @@ let ghUserStatus = 200;
 let ghLogin = 'test-user';
 let revokeStatus = 204;
 const realFetch = globalThis.fetch;
-globalThis.fetch = ((input: unknown, init?: RequestInit): Promise<Response> => {
+globalThis.fetch = ((input: unknown, _init?: RequestInit): Promise<Response> => {
   const url = input instanceof Request ? input.url : String(input);
   if (url === 'https://api.github.com/user') {
     if (ghUserStatus !== 200) {

@@ -87,7 +87,7 @@ const {
 const { findRenderServiceByName, checkRenderService } = await import('../renderApi.ts');
 const { resolveGitHubToken } = await import('../githubPush.ts');
 const {
-  storeGitHubToken, storeLegacyGitHubTokenForTests,
+  storeLegacyGitHubTokenForTests,
   readStoredGitHubToken,
   deleteStoredGitHubToken,
   disconnectGitHubToken,

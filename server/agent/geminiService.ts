@@ -37,8 +37,7 @@ import { fetchAllowlisted, isSsrfRefusal, isPrivateOrReservedIp, jinaReaderUrl, 
 import { wrapUntrustedWebContent } from "./untrustedContent.ts";
 import { spendWebToolBudget, WEB_TOOL_TURN_CAPS, type WebToolBudget } from "./webToolBudget.ts";
 export { spendWebToolBudget, WEB_TOOL_TURN_CAPS, type WebToolBudget };
-import { cancelResponseBody, readCappedBodyText, readCappedBodyTextOrThrow, readCappedBytes, readCappedJson } from "./cappedBody.ts";
-import { generatedImageExtension, sessionScopedImageName } from "./auditPass1Guards.ts";
+import { readCappedBodyText, readCappedBodyTextOrThrow } from "./cappedBody.ts";
 import { recordLesson } from "./lessons.ts";
 import { readBodyCapped, reserveGeneratedSlot, saveGeneratedImage, generatedSessionTag, slicePrompt, GENERATED_MAX_BYTES } from "./generatedImages.ts";
 import { scrubKeyMaterial } from "./keyScrub.ts";
@@ -1736,9 +1735,9 @@ export const serverTools: FunctionDeclaration[] = [
 
 // ---------------------------------------------------------------------------
 // STEP 4 (P0): the single shared tool allowlist for BOTH agent loops.
-// The Gemini path used to send all 98 serverTools declarations on every
+// The Gemini path used to send every serverTools declaration on every
 // call (~10,400 tokens of schema); the OpenAI-compatible path only ever
-// sent the 100 tools below (toOpenAITools, apiOrchestrator.ts). Both loops
+// sent the CORE_TOOL_NAMES subset below (toOpenAITools, apiOrchestrator.ts). Both loops
 // now filter through CORE_TOOL_NAMES, so the Gemini path matches the
 // OpenAI path exactly. The 18 tools NOT in this set are excluded from
 // both loops' native declarations:
@@ -6174,7 +6173,6 @@ async function verifySandpackReactProject(
   let pkgJson: Record<string, unknown> | null = null;
   // L7: parse package.json ONCE and reuse the result (the old code
   // parsed it again below just to validate it).
-  const pkgEntry = sourceFiles.find((f) => f.rel === 'package.json');
   let pkgParsed: Record<string, unknown> | null = null;
   let pkgParseError: string | null = null;
   // B19-M2: package.json read directly, never via capped walk.
@@ -6312,7 +6310,6 @@ async function verifySandpackReactProject(
     });
   }
 
-  const checkedRels = new Set(sourceFiles.map((f) => f.rel));
   const uncheckedPages = allHtmlPages
     .filter((rel) => rel !== 'index.html' && rel !== 'public/index.html')
     .map((rel) => `/${sessionDirRel}/${rel}`);

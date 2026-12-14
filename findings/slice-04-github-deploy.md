@@ -1,3 +1,5 @@
+> **HISTORICAL (2026-12-02 audit)** — most findings here are long fixed; do not read as current truth. Current audit state lives in the pass reports.
+
 # Slice 04 — GitHub + deploy chain (READ-ONLY audit)
 
 Files read: `server/agent/githubPush.ts`, `server/agent/githubAuth.ts`, `server/agent/renderApi.ts`, `server/agent/deployService.ts`, `server/agent/websiteDeployer.ts` (prompt file only — no deploy logic), `server.ts` (GitHub + deploy routes, `server/auth.ts` for the auth exemptions), `src/components/DeployButton.tsx`, `src/components/GitHubConnectButton.tsx`, `.gitignore`.

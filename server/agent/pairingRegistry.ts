@@ -90,7 +90,6 @@ let registryMirror: CloudMirror<PairingRegistrySnapshot> | null | undefined = un
 let registryHydrated = false;
 let registryHydratePromise: Promise<{ settled: boolean; fromCloud: boolean }> | null = null;
 let registryLastHydrateAttemptMs = 0;
-let pendingRegistryCloudSave: Promise<void> | null = null;
 /** S07-H1: counts local registry writes (register/revoke/remove).
  * A hydrate that started before a write landed must never clobber
  * that write with a stale whole-document cloud snapshot — see
@@ -588,7 +587,6 @@ const registrySaver = new CoalescingMirrorSaver<PairingRegistrySnapshot>();
 function queueRegistryCloudSave(snapshot: PairingRegistrySnapshot, updatedAtMs: number): void {
   const mirror = registryMirror; if (!mirror) return;
   registrySaver.enqueue(mirror, snapshot, updatedAtMs);
-  pendingRegistryCloudSave = registrySaver.promise();
 }
 
 /** Reset the in-memory cache (tests only — the file is untouched).

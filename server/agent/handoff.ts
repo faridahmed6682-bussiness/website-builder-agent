@@ -260,12 +260,6 @@ function chatPath(sessionId: string): string {
   return path.join(CHATS_DIR, `${chatFileStem(sessionId)}.json`);
 }
 
-async function writeLocalChat(chat: StoredChat): Promise<void> {
-  // R2-P1-S16-M4: serialised on the same per-chat lock as saveChatTurn
-  // (see memory.ts) — an import landing while a turn's save is in
-  // flight used to lose one side's whole-file write.
-  return withMemoryWriteLock(chatWriteLockKey(chat.id), () => writeLocalChatLocked(chat));
-}
 
 /** Write assuming the caller already holds the per-chat lock
  * (R2-P2-S19-M6 / S16-M2: continueInSite holds the lock across its

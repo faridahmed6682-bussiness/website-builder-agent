@@ -33,6 +33,9 @@ import fs from 'node:fs/promises';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+// B24-L1: this file simulates client IPs via X-Forwarded-For; the
+// runner no longer forces TRUST_PROXY for every test.
+process.env.TRUST_PROXY = '1';
 
 // Fake pairing ids (test fixtures only — 32-hex slot selectors, not secrets).
 const OWNER_A = 'a'.repeat(32);

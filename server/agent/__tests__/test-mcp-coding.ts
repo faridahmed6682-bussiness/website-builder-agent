@@ -100,7 +100,7 @@ await check('sequential-thinking def shape (slice A types.ts contract)', () => {
   assert.deepStrictEqual(sequentialThinkingDef.env, []);
   assert.strictEqual(sequentialThinkingDef.readOnly, true);
   assert.strictEqual(sequentialThinkingDef.requiresAuth, 'none');
-  assert.strictEqual(sequentialThinkingDef.defaultEnabled, true);
+  assert.strictEqual(sequentialThinkingDef.defaultEnabled, Number(process.versions.node.split('.')[0]) >= 24, 'B25-M4: gated off below Node 24');
   assert.strictEqual(sequentialThinkingDef.ownerOnly, false);
   assert.ok(sequentialThinkingDef.name.length > 0 && sequentialThinkingDef.description.length > 0);
 });

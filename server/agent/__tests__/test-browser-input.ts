@@ -374,7 +374,7 @@ await check('nexusTools: browser_hover/find/copy_text exist, each with a tab par
   assert.ok(Array.isArray(find?.parameters?.required) && find.parameters.required.includes('query'), 'browser_find query must be required');
 });
 
-await check('CORE_TOOL_NAMES: contains the three input tools; size is 100', () => {
+await check('CORE_TOOL_NAMES: contains the three input tools; size is 102', () => {
   for (const name of ['browser_hover', 'browser_find', 'browser_copy_text']) {
     assert.ok(CORE_TOOL_NAMES.has(name), `CORE_TOOL_NAMES must include ${name}`);
   }

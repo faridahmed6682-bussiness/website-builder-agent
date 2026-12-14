@@ -112,7 +112,6 @@ const MSG_INSTALL = `Cannot install — this session project has no package.json
 const MSG_COMPILE = `Cannot compile — this session project has no package.json. ${CORE}compile again.`;
 const APP_TSX = `import React from 'react';\nexport default function App() { return <h1>Shop</h1>; }\n`;
 const PLAIN_TS = `export function add(a: number, b: number): number { return a + b; }\n`;
-const REACT_TS = `import React from 'react';\nexport const el = React.createElement('div');\n`;
 // Gap A: the gate fixtures below must be REAL-NPM sessions — the same
 // .tsx files PLUS a beyond-react import (lucide-react). A react-only
 // .tsx session is a Sandpack session and no longer gates; the Sandpack

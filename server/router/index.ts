@@ -35,7 +35,6 @@ import {
   isModelExcluded,
   isModelHealthy,
   isModelLive,
-  isNonGenerativeModel,
   providerOf,
   catalogVersionForCache,
   isFreeAllowlistedModel,
@@ -1406,7 +1405,6 @@ async function routeChatCompletionInner(reqIn: RouterChatRequest): Promise<Route
       attemptedAnyKey = true;
       sends++;
       noteModelAttempt(model, key.id);
-      const hasMoreFallback = keyIdx + 1 < orderedKeys.length || modelIdx + 1 < ordered.length;
       const attemptTimeoutMs = req.stream
         ? 600_000
         : Math.min(120_000, Math.max(1_000, req.perAttemptTimeoutMs && req.perAttemptTimeoutMs > 0 ? req.perAttemptTimeoutMs : 60_000));

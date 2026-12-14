@@ -7,7 +7,7 @@ import { runWithTurnIdentity, updateTurnIdentity } from './turnIdentity.ts';
 import fs from "fs/promises";
 import path from "path";
 import crypto from "crypto";
-import { serverTools, executeServerTool, isRecord, strField, listSessionHtmlFiles, CORE_TOOL_NAMES, filterCoreTools, selectTurnTools, inlineSkillFullText, type ToolExecutionContext } from "./geminiService.ts";
+import { serverTools, executeServerTool, isRecord, strField, listSessionHtmlFiles, CORE_TOOL_NAMES, selectTurnTools, inlineSkillFullText, type ToolExecutionContext } from "./geminiService.ts";
 import { getMcpTools, executeMcpTool, isMcpToolName, mcpToOpenAITools } from "../mcp/index.ts";
 import { pingWorkerHealth } from "../worker/verifyExecutor.ts";
 import { matchSkillsForPrompt, getSkillByName } from "./skillsRegistry.ts";
@@ -39,7 +39,7 @@ import {
 import {
   admitFreeTurn, recordFreeTurnUsage, freeTierEnabled,
   recordFreeBuildEscalation, noteFreeTierUpstreamFailure,
-  noteFreeTierUpstreamSuccess, releaseFreeSlot, ensureFreeTierCapsReady, touchFreeSlot, touchFreeTierOwnerTurn, noteFreeTierOwnerTurnStart,
+  noteFreeTierUpstreamSuccess, releaseFreeSlot, ensureFreeTierCapsReady, touchFreeSlot, 
 } from "./freeTierCaps.ts";
 import { loadPerChatMemory, buildPerChatMemoryBlock, recordChatTurn } from "./perChatMemory.ts";
 import { buildBasePrompt, loadPersona } from "./persona.ts";
@@ -3715,7 +3715,7 @@ const LIVE_VIEW_MAX_FRAME_BYTES = 150 * 1024;
  */
 export function parallelBuildSummaryNote(
   pb: { writtenFiles: string[]; failedFiles: string[]; unassignedPlanFiles?: string[] },
-  sessionId?: string,
+  _sessionId?: string,
   scaffoldCreated: string[] = [],
 ): string {
   const scaffoldSentence = scaffoldCreated.length

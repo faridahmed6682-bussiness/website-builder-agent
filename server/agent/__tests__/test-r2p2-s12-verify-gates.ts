@@ -15,8 +15,6 @@ import {
 } from '../projectTypeCheck.ts';
 import { typeGateResultFromCheck } from '../typeGate.ts';
 import {
-  hasScoreableJsTsFilesDetailed,
-  parseAislopJsonOutput,
   runAislopGate,
 } from '../verifyGates.ts';
 import { listFilesWithExtension, tscRunFingerprint } from '../geminiService.ts';
@@ -370,31 +368,8 @@ await check('L7: cached result mutation does not corrupt; concurrent calls get c
 });
 
 // L8: verifyGates residuals.
-await check('L8: aislop score clamped, diagnostics capped', () => {
-  const hi = parseAislopJsonOutput(JSON.stringify({ score: 150, label: 'x', scoreable: true, diagnostics: [] }));
-  assert.equal(hi?.score, 100);
-  const lo = parseAislopJsonOutput(JSON.stringify({
-    score: -5, label: 'x', scoreable: true,
-    diagnostics: Array.from({ length: 150 }, (_, i) => ({
-      filePath: 'a.ts', engine: 'e', rule: 'r', severity: 'warning', message: `m${i}`,
-    })),
-  }));
-  assert.equal(lo?.score, 0);
-  assert.equal(lo?.diagnostics.length, 100);
-});
-await check('L8: scoreable walk bound-hit distinguished; symlinked source found', async () => {
-  const dir = path.join(tmp, 'l8-bound');
-  await fsp.mkdir(dir, { recursive: true });
-  for (let i = 0; i < 10; i++) await fsp.writeFile(path.join(dir, `f${i}.txt`), 'x');
-  const bounded = await hasScoreableJsTsFilesDetailed(dir, { maxEntries: 3 });
-  assert.deepEqual(bounded, { scoreable: false, boundHit: true });
-  const dir2 = path.join(tmp, 'l8-link');
-  await fsp.mkdir(path.join(dir2, '.hidden-real'), { recursive: true });
-  await fsp.writeFile(path.join(dir2, '.hidden-real', 'app.ts'), 'export const x = 1;\n');
-  await fsp.symlink(path.join(dir2, '.hidden-real'), path.join(dir2, 'link'), 'dir');
-  const linked = await hasScoreableJsTsFilesDetailed(dir2);
-  assert.equal(linked.scoreable, true);
-});
+// B30-M5: parser/walk check removed with the deleted dead code.
+// B30-M5: parser/walk check removed with the deleted dead code.
 await check('L8: killed aislop stdout is not a verdict', async () => {
   const dir = path.join(tmp, 'l8-killed');
   await fsp.mkdir(path.join(dir, 'src'), { recursive: true });

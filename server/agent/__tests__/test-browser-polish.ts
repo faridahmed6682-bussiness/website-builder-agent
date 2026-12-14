@@ -358,7 +358,7 @@ await check('nexusTools: browser_reader/translate/viewport exist, each with a ta
   assert.ok(viewportProps && 'preset' in viewportProps, 'browser_viewport must accept a preset');
 });
 
-await check('CORE_TOOL_NAMES: contains the three polish tools; size is 100', () => {
+await check('CORE_TOOL_NAMES: contains the three polish tools; size is 102', () => {
   for (const name of ['browser_reader', 'browser_translate', 'browser_viewport']) {
     assert.ok(CORE_TOOL_NAMES.has(name), `CORE_TOOL_NAMES must include ${name}`);
   }

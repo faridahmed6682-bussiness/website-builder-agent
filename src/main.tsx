@@ -11,6 +11,17 @@ import './index.css';
 // calls the update function stashed on window below.
 const updateSW = registerSW({
   immediate: true,
+  // B15-L2: an installed PWA/tab kept open for days never discovered
+  // a new deploy (no periodic update check), so the update banner
+  // simply never appeared. Check hourly + on visibility regain.
+  onRegisteredSW(_swUrl, registration) {
+    if (!registration) return;
+    const check = () => { if (navigator.onLine) void registration.update().catch(() => undefined); };
+    setInterval(check, 60 * 60 * 1000);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') check();
+    });
+  },
   onNeedRefresh() {
     (window as unknown as { __nexusUpdateSW?: () => Promise<void> }).__nexusUpdateSW =
       () => updateSW(true);

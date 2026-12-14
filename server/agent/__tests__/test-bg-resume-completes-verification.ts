@@ -245,7 +245,7 @@ await seedInterruptedCheckpoint('sess_bg_resume_clean', APP_CLEAN);
 // disk; anything else is unexpected.
 const unexpectedFetches: string[] = [];
 const origFetch = globalThis.fetch;
-globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+globalThis.fetch = (async (input: RequestInfo | URL, _init?: RequestInit) => {
   const url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url;
   if (url.includes('/v1/chat/completions')) {
     return new Response(sseTextRound('Resumed after restart and completed verification.'), {

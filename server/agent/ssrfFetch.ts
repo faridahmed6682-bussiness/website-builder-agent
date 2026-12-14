@@ -21,11 +21,11 @@
 // Agent whose connect lookup answers ONLY with an address that
 // passed isPrivateOrReservedIp (Host header and TLS SNI still use
 // the hostname, so virtual hosting and certificates work as
-// normal). undici is a transitive dependency (via the context7 MCP
-// package), not a direct one, so the import is lazy and guarded:
-// if it ever disappears from the tree the fetch falls back to the
-// platform resolver and the TOCTOU window reopens — the redirect
-// and refusal checks still apply either way. Tests that inject
+// normal). undici is a DIRECT dependency (B25-M1/B30-M4: it used to
+// arrive only transitively via the context7 MCP package, so removing
+// that MCP would have silently disabled DNS pinning). The import
+// stays lazy+guarded, but a load failure now logs loudly instead of
+// degrading silently. Tests that inject
 // fetchImpl skip pinning (their stub owns resolution).
 //
 // This is a leaf module (node:dns / node:net only, plus the lazy
@@ -426,19 +426,18 @@ type UndiciModule = {
 let undiciModulePromise: Promise<UndiciModule | null> | null = null;
 function loadUndici(): Promise<UndiciModule | null> {
   if (!undiciModulePromise) {
-    // Literal dynamic import, guarded: undici is a transitive
-    // dependency, so a static import would break boot if the tree
-    // ever drops it; a failed load falls back to the platform
-    // resolver (documented residual in the header).
+    // Literal dynamic import, guarded: undici is a direct
+    // dependency (package.json), so a load failure means a broken
+    // install — log it loudly; the fetch falls back to the platform
+    // resolver rather than failing every request.
     undiciModulePromise = import('undici')
       .then((mod: unknown) => {
         const m = mod as Partial<UndiciModule>;
         return typeof m.Agent === 'function' ? (m as UndiciModule) : null;
       })
-      .catch(() => {
-        // B17-L5: pinning silently disabling reopens the rebinding
-        // TOCTOU — say so loudly, once.
-        console.warn('[ssrf] undici import unavailable: DNS pinning disabled, rebinding TOCTOU residual applies');
+      .catch((err: unknown) => {
+        // B17-L5: pinning silently disabling reopens the rebinding TOCTOU — say so loudly.
+        console.error('[ssrf] undici failed to load — DNS pinning DISABLED, rebinding TOCTOU residual applies, check the install:', err instanceof Error ? err.message : String(err));
         return null;
       });
   }

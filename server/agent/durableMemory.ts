@@ -521,12 +521,6 @@ async function listLocalChats(): Promise<LocalChat[]> {
   return out;
 }
 
-async function writeLocalChat(chat: LocalChat): Promise<void> {
-  // R2-P1-S16-M4: serialised on the same per-chat lock as saveChatTurn
-  // (see memory.ts) — a sync landing while a turn's save is in flight
-  // used to lose one side's whole-file write.
-  return withMemoryWriteLock(chatWriteLockKey(chat.id), () => writeLocalChatLocked(chat));
-}
 
 /** writeLocalChat for callers already holding chatWriteLockKey
  * (R2-P2-S16-M2: syncDown holds the lock across re-load→merge→write;

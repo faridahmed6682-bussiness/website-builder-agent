@@ -132,7 +132,7 @@ import {
   writeMcpConfigDoc,
 } from '../configRoutes.ts';
 import { resolveServerEntry } from '../resolveEntry.ts';
-import { McpConfigTransientError, isMcpConfigTransientError, type McpRequiresAuth, type McpServerDef, type McpServerId } from '../types.ts';
+import { McpConfigTransientError, isMcpConfigTransientError, type McpServerDef, type McpServerId } from '../types.ts';
 
 // ---------------------------------------------------------------------------
 // Upstream pin — verified against the live npm registry 2026-12-07.

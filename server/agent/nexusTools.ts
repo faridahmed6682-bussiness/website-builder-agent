@@ -14,7 +14,7 @@ import { gitHardenedEnv } from './childEnv.ts';
 import { wrapUntrustedWebContent } from './untrustedContent.ts';
 import { spendWebToolBudget, type WebToolBudget } from './webToolBudget.ts';
 import fs from 'fs/promises';
-import { readFileSync, constants as fsConstants, type Dirent } from 'fs';
+import { constants as fsConstants, type Dirent } from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import type { Octokit } from 'octokit';
@@ -29,11 +29,11 @@ import { searchWeb, formatSearchResults } from './webSearch.ts';
 import { chatOnce, codingChain } from './llmClient.ts';
 import { browserVisionChain, isVisionRefusal, isLoginPage, gemmaVisionChain } from './vision.ts';
 import { loadStore, saveStoreSoon, enforceVectorStoreCap, enforceNexusStoreCaps, enforceDeshCacheCaps, newId, startNexusScheduler, stopNexusScheduler, flushNexusStore, onReminder, onWatchHit, type VectorEntry, type WatchEntry } from './nexusStore.ts';
-import { isSecretBasename, isSecretPath, isSecretDirName, isArchiveExcludedBasename } from './secretDenyList.ts';
+import { isSecretPath, isSecretDirName, isArchiveExcludedBasename } from './secretDenyList.ts';
 import * as googleApis from './googleApis.ts';
 import { startDeploy } from './deployService.ts';
 import { ownerKeyForPairing, getSessionOwner, ensureSessionAccess, isOwnerKey, claimSession, ownerMatches, releaseSessionClaim, projectDirStem } from './sessionOwnership.ts';
-import { getCheckpointsDir, RESUME_STALENESS_MS } from './turnState.ts';
+import { getCheckpointsDir } from './turnState.ts';
 import { recordBrowseJob, getBrowseJob } from './browseJobRegistry.ts';
 import { parseBoltActions, BoltActionRunner, normalizeBoltAction } from './boltActions.ts';
 import { importedRepoIdsInUse } from './importUseRegistry.ts';
@@ -2301,7 +2301,6 @@ async function execGithubImportInner(args: ToolArgs, pairingId?: string | null):
     : '';
   let token = storedToken;
   let mintedToken = '';
-  let tokenSource: 'stored' | 'app' | 'none' = 'none';
   // R2-P1-S19-L1: destDir lives here too, so the catch can remove the
   // partial checkout on ANY failure (see below).
   let destDir = '';
@@ -2320,7 +2319,6 @@ async function execGithubImportInner(args: ToolArgs, pairingId?: string | null):
   };
   try {
     if (token) {
-      tokenSource = 'stored';
     }
     // Pass1 A10-L1: no upfront App-token mint. The old flow minted a
     // full-installation token before EVERY owner import with no
@@ -2500,7 +2498,6 @@ async function execGithubImportInner(args: ToolArgs, pairingId?: string | null):
         }
         if (mintedToken) {
           token = mintedToken;
-          tokenSource = 'app';
           attemptToken = mintedToken;
           continue;
         }

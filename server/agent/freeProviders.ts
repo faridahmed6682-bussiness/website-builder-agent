@@ -48,7 +48,7 @@ import {
   isFreeAiConfigured,
   isFreeAiKeyId,
 } from './freeAi.ts';
-import { cancelResponseBody, readCappedBodyTextOrThrow, readCappedJson } from './cappedBody.ts';
+import { cancelResponseBody, readCappedJson } from './cappedBody.ts';
 
 export type FreeToolCalling = 'native' | 'emulated' | 'none';
 export type FreeServeVisitors = 'allowed' | 'caution' | 'blocked' | 'unknown';
@@ -1142,7 +1142,6 @@ export function parseDiscoveredModels(p: FreeProvider, payload: unknown): FreeMo
     const supported = Array.isArray(entry.supported_parameters)
       ? entry.supported_parameters.filter((x): x is string => typeof x === 'string')
       : null;
-    const toolsKnown = supported !== null;
     const toolsSupported = supported?.includes('tools') === true;
     if (isNonChatEntry(entry, id)) continue;
     const price = entryPrice(entry);

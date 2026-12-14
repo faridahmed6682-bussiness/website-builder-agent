@@ -35,7 +35,6 @@ export interface NexusStoreShape {
   deshCache: Record<string, DeshCacheEntry>;
 }
 
-const EMPTY: NexusStoreShape = { goals: [], reminders: [], watches: [], vectorStore: [], deshCache: {} };
 
 let cache: NexusStoreShape | null = null;
 let saveTimer: NodeJS.Timeout | null = null;

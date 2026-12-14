@@ -36,7 +36,6 @@ import crypto from 'crypto';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { canonicalizePath } from './pathSafety.ts';
-import { scrubbedChildEnv } from './childEnv.ts';
 
 /** Pass1 A05-M7: the session project dir for Firebase wiring —
  * session required (the old no-session path wrote into projects/

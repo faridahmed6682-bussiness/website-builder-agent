@@ -49,6 +49,9 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+// B24-L1: this file simulates client IPs via X-Forwarded-For; the
+// runner no longer forces TRUST_PROXY for every test.
+process.env.TRUST_PROXY = '1';
 
 const PAIRING_B = 'bb'.repeat(16);
 // SERVER LOCK REMOVED (2026-12-05, user order): TOKEN is no longer a

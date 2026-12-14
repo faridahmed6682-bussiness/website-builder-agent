@@ -365,7 +365,7 @@ await check('delete_dir absolute inside own session succeeds', async () => {
       id: 'test-or-key', provider: 'openrouter', name: 'Test OpenRouter', apiKey: 'fake-key',
       model: 'probe-model', isActive: true, rpmLimit: 15,
     };
-    (globalThis as { fetch: typeof fetch }).fetch = ((url: string | URL, init?: RequestInit) => {
+    (globalThis as { fetch: typeof fetch }).fetch = ((_url: string | URL, init?: RequestInit) => {
       try {
         const parsed = JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as Record<string, unknown>;
         if (typeof parsed.model === 'string') models.push(parsed.model);

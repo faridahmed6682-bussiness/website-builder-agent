@@ -113,7 +113,6 @@ const {
   supabaseMcpState,
   buildSupabaseSpawn,
   buildSupabaseSpawnArgs,
-  buildSupabaseSpawnEnv,
   prefixSupabaseToolName,
   scrubSupabaseSecrets,
 } = await import('../../mcp/servers/supabase.ts');

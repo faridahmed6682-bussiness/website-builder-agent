@@ -7,9 +7,29 @@ import { VitePWA } from 'vite-plugin-pwa';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
+// B15-M5: loud bundle-size budget. Any emitted JS chunk over the
+// precache cap fails the build instead of being silently dropped
+// from the service-worker precache by workbox.
+const MAX_CHUNK_BYTES = 2.6 * 1024 * 1024;
+function chunkSizeGuard() {
+  return {
+    name: 'chunk-size-guard',
+    generateBundle(_options: unknown, bundle: Record<string, { type: string; code?: string; fileName: string }>) {
+      for (const chunk of Object.values(bundle)) {
+        if (chunk.type === 'chunk' && chunk.code && chunk.code.length > MAX_CHUNK_BYTES) {
+          throw new Error(
+            `chunk ${chunk.fileName} is ${(chunk.code.length / 1024 / 1024).toFixed(2)} MB, over the ${(MAX_CHUNK_BYTES / 1024 / 1024).toFixed(1)} MB precache budget — split it (manualChunks/lazy) instead of raising the cap silently`,
+          );
+        }
+      }
+    },
+  };
+}
+
 export default defineConfig(() => {
   return {
     plugins: [
+      chunkSizeGuard(),
       react(),
       tailwindcss(),
       VitePWA({
@@ -20,12 +40,22 @@ export default defineConfig(() => {
           short_name: 'Nexus AI',
           description: 'Full-stack AI coding studio & website builder. Installable PWA; the app shell loads offline, live features need a connection.',
           lang: 'bn',
-          categories: ['productivity', 'developer tools'],
+          // B15-L8: 'developer tools' is not a standard manifest category.
+          categories: ['productivity', 'utilities'],
           theme_color: '#020617',
           background_color: '#020617',
           display: 'standalone',
           start_url: '/',
           scope: '/',
+          shortcuts: [
+            {
+              name: 'New chat',
+              short_name: 'New chat',
+              description: 'Start a new builder chat',
+              url: '/?new=1',
+              icons: [{ src: '/pwa-192x192.png', sizes: '192x192', type: 'image/png' }],
+            },
+          ],
           icons: [
             {
               src: '/pwa-192x192.png',
@@ -47,6 +77,10 @@ export default defineConfig(() => {
             },
           ],
         },
+        // B15-L1: globPatterns already matches the manifest icons;
+        // vite-plugin-pwa appending them again duplicated every icon
+        // in the precache manifest.
+        includeManifestIcons: false,
         workbox: {
           // B14-M1: precache only the shell (index + entry chunk +
           // css/icons). Lazy chunks (coder/Sandpack/modals) are
@@ -61,7 +95,12 @@ export default defineConfig(() => {
             },
           ],
           navigateFallbackDenylist: [/^\/api\//, /^\/api$/, /^\/v1\//, /^\/v1$/, /^\/projects\//, /^\/projects$/, /^\/generated\//, /^\/generated$/, /^\/internal\//, /^\/internal$/],
-          maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
+          // B15-M5: was 5 MB — workbox SILENTLY excludes a chunk over
+          // the cap from the precache (build warning only), degrading
+          // offline/installability with no failure. Cap just above
+          // the current largest chunk; the bundle-size guard below
+          // turns growth past it into a loud build failure.
+          maximumFileSizeToCacheInBytes: 2.6 * 1024 * 1024,
         },
         // A15-M4: no precaching SW in dev (stale shell across HMR
         // sessions); opt in with PWA_DEV=1 when testing the PWA.
@@ -71,6 +110,22 @@ export default defineConfig(() => {
         },
       }),
     ],
+    build: {
+      rollupOptions: {
+        output: {
+          // B15-M5: split stable vendor code out of the app chunk so
+          // an app-only deploy does not re-download React/Firebase/
+          // Motion in the precache update on metered connections.
+          manualChunks(id: string) {
+            if (!id.includes('node_modules')) return undefined;
+            if (/node_modules\/(react|react-dom|scheduler)\//.test(id)) return 'vendor-react';
+            if (id.includes('node_modules/firebase') || id.includes('node_modules/@firebase')) return 'vendor-firebase';
+            if (/node_modules\/(motion|framer-motion)\//.test(id)) return 'vendor-motion';
+            return undefined;
+          },
+        },
+      },
+    },
     resolve: {
       dedupe: ['react', 'react-dom'],
       alias: {

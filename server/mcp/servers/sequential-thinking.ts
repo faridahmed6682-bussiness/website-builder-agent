@@ -29,15 +29,13 @@
 // AUTH — none. The package takes no API key and no env vars; the def
 // env is []. Its README/config is just `node dist/index.js` over stdio.
 //
-// NODE VERSION FLAG — the package's engines field requires node >=24,
-// but render.yaml pins NODE_VERSION "22" for the site. Node does not
-// enforce `engines` at runtime, and the server lists tools fine on the
-// local node 24 — but on Render's node 22 it runs on an unsupported
-// version, so a spawn/list failure there is possible. That is exactly
-// what the failure-isolation path below is for (the server stays down,
-// the turn proceeds); the coordinator should consider bumping
-// NODE_VERSION to 24 at integration if Sequential Thinking is wanted
-// in production.
+// NODE VERSION FLAG (B25-M4) — the package's engines field requires
+// node >=24, but render.yaml pins NODE_VERSION "22" for the site.
+// defaultEnabled is therefore gated on the runtime major below: on
+// Node 22 the server is OFF by default instead of running on an
+// unsupported runtime (MCP_SEQUENTIAL_THINKING_ENABLED=true still
+// overrides, at the operator's risk). Bump NODE_VERSION to 24 to
+// enable it in production by default.
 //
 // SCOPING — read-only, ownerOnly: false: any SIGNED-IN user gets the
 // tool; a signed-out visitor gets zero MCP tools (server/mcp/tools.ts
@@ -71,7 +69,8 @@ export const sequentialThinkingDef: McpServerDef = {
   env: [],
   readOnly: true,
   requiresAuth: 'none',
-  defaultEnabled: true,
+  // B25-M4: upstream requires Node >=24; Render/CI run 22.
+  defaultEnabled: Number(process.versions.node.split('.')[0]) >= 24,
   ownerOnly: false,
 };
 

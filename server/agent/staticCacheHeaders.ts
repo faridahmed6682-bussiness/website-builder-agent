@@ -103,3 +103,30 @@ export function generatedStaticSetHeaders(res: HeaderSink, filePath: string): vo
   res.setHeader('Cache-Control', generatedCacheControl(filePath));
   res.setHeader('X-Content-Type-Options', 'nosniff');
 }
+
+/** Weak ETag for a dist file from its stat (B15-L5). The hand-rolled
+ * gzip path used to send no ETag/Last-Modified at all, so no-cache
+ * index.html/sw.js re-downloaded in full on every revalidation
+ * instead of answering 304. */
+export function distFileEtag(size: number, mtimeMs: number): string {
+  return `W/"${String(size)}-${String(Math.floor(mtimeMs))}"`;
+}
+
+/** True when the request's validators match the file (304). */
+export function distNotModified(
+  headers: Record<string, string | string[] | undefined>,
+  size: number,
+  mtimeMs: number,
+): boolean {
+  const inm = headers['if-none-match'];
+  if (typeof inm === 'string' && inm) {
+    const etag = distFileEtag(size, mtimeMs);
+    return inm.split(',').some((v) => v.trim() === etag || v.trim() === '*');
+  }
+  const ims = headers['if-modified-since'];
+  if (typeof ims === 'string' && ims) {
+    const since = Date.parse(ims);
+    return Number.isFinite(since) && Math.floor(mtimeMs / 1000) <= Math.floor(since / 1000);
+  }
+  return false;
+}

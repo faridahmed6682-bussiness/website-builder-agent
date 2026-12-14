@@ -74,9 +74,9 @@ never ask for them in chat.
 
 | Variable | Required | What it is |
 |---|---|---|
-| `GEMINI_API_KEYS` | main (or dashboard pool / keyless tier) | Comma-separated Gemini keys — **one key per Google Cloud project** (the user has 10, each from its own account). Quotas are PER PROJECT, not per key: keys from different projects each carry their own Hydrogen quota. Rotation is round-robin with per-key cooldown on 429. |
-| `GROQ_API_KEYS` | recommended | Groq keys, comma-separated (user has 11). Groq free caps are **per organization** (30 RPM / 1,000 RPD per chat model) — rotation adds availability, not multiplied quota. |
-| `OPENROUTER_API_KEYS` | recommended | OpenRouter keys, comma-separated (user has 8). OpenRouter free is **50 requests/day TOTAL** across free models (20 RPM, shared pool) — extra keys add availability, not quota. |
+| `GEMINI_API_KEYS` | main (or dashboard pool / keyless tier) | Comma-separated Gemini keys — **one key per Google Cloud project** (the user has 10, each from its own account; counts as of 2026-12-14). Quotas are PER PROJECT, not per key: keys from different projects each carry their own Hydrogen quota. Rotation is round-robin with per-key cooldown on 429. |
+| `GROQ_API_KEYS` | recommended | Groq keys, comma-separated (user has 11, as of 2026-12-14). Groq free caps are **per organization** (30 RPM / 1,000 RPD per chat model) — rotation adds availability, not multiplied quota. |
+| `OPENROUTER_API_KEYS` | recommended | OpenRouter keys, comma-separated (user has 8, as of 2026-12-14). OpenRouter free is **50 requests/day TOTAL** across free models (20 RPM, shared pool) — extra keys add availability, not quota. |
 | `GEMINI_API_KEY` / `GROQ_API_KEY` / `OPENROUTER_API_KEY` | no | Legacy single-key forms, merged into the lists if not already listed. |
 | `ROUTER_API_KEY` | no | Protects the embedded router's `/v1` endpoint for outside callers. When unset, a random key is generated at boot (in memory only); the agent uses it internally. |
 | `FREE_LLM_API_URL` / `FREE_LLM_API_KEY` | no | **Optional override** for an external FreeLLMAPI. Leave unset to use the embedded router. |

@@ -133,7 +133,7 @@ import {
   writeMcpConfigDoc,
 } from '../configRoutes.ts';
 import { resolveServerEntry } from '../resolveEntry.ts';
-import { McpConfigTransientError, isMcpConfigTransientError, type McpRequiresAuth, type McpServerDef, type McpServerId } from '../types.ts';
+import { McpConfigTransientError, isMcpConfigTransientError, type McpServerDef, type McpServerId } from '../types.ts';
 
 // ---------------------------------------------------------------------------
 // Def (contract with slice A)
@@ -613,7 +613,7 @@ export function searchConsoleMcpState(config: SearchConsoleMcpConfig | null): Se
 
 /** Spawn argv: node <entry>. No extra args — everything the server
  * needs travels in env. Never npx, never a runtime download. */
-export function buildSearchConsoleSpawnArgs(config: SearchConsoleMcpConfig): string[] {
+export function buildSearchConsoleSpawnArgs(_config: SearchConsoleMcpConfig): string[] {
   const entry = resolveSearchConsoleEntryPoint();
   if (!entry) return [];
   return [entry];

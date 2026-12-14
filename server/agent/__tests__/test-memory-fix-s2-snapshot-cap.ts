@@ -34,7 +34,6 @@ process.env.NODE_ENV = 'test';
 const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'wba-memfix-s2-'));
 
 const { antigravityCoderFn, collectSnapshotFiles, MAX_SNAPSHOT_TOTAL_BYTES } = await import('../antigravityCoder.ts');
-const { parseCoderOutput } = await import('../parallelBuild.ts');
 
 const failures: string[] = [];
 let checks = 0;

@@ -885,17 +885,6 @@ async function disconnectGitHubTokenInner(
  * getter after getGitHubToken, which no longer sets module state, so a
  * stale error from another pairing/request could be reported here, or a
  * genuine decrypt failure could surface as plain "not connected". */
-/** L2 (pass2 S09): a 403 with rate-limit headers (or a 429) is
- * GitHub throttling, not a dead credential. */
-function isGitHubRateLimitError(err: unknown): boolean {
-  const e = err as { status?: unknown; response?: { headers?: Record<string, unknown> } };
-  if (e?.status === 429) return true;
-  if (e?.status !== 403) return false;
-  const h = e.response?.headers ?? {};
-  return String(h['x-ratelimit-remaining'] ?? '') === '0'
-    || h['retry-after'] !== undefined;
-}
-
 /**
  * L5 (pass3 S09): classify a GitHub connection-check failure. Only a
  * 401 proves the token dead/revoked. A 403 without rate-limit headers

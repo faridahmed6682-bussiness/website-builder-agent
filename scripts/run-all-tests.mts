@@ -21,7 +21,7 @@
 // gate — every "full suite: N/N" claim was unenforceable.
 //
 // DESIGN.md Rules name this file as the suite command (`npm test`).
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -68,19 +68,26 @@ if (files.length === 0) {
 // tsx ships in devDependencies; run it from the repo's own node_modules
 // (never a globally installed copy, so CI gets the pinned version).
 const tsxBin = path.join(REPO_ROOT, 'node_modules', '.bin', 'tsx');
-const runner = fs.existsSync(tsxBin) ? tsxBin : 'npx';
-const runnerArgs = fs.existsSync(tsxBin) ? [] : ['tsx'];
+// B24-M8: hard-fail instead of the old `npx tsx` fallback, which
+// silently downloaded an unpinned tsx from the network on a fresh
+// clone and masked a missing install.
+if (!fs.existsSync(tsxBin)) {
+  console.error('run-all-tests: node_modules/.bin/tsx is missing — run `npm ci` first (no npx fallback: the pinned version is the gate).');
+  process.exit(2);
+}
+const runner = tsxBin;
+const runnerArgs: string[] = [];
 
 // A24-L5: minimum-count floors per directory — a deleted test file
 // must shrink the gate loudly, not silently (worker dir already had
 // this guard above; now every source dir does). Floors sit below the
-// current counts (301/1/2/43 at 4326d98) so normal churn is fine;
-// lower a floor only in the same commit that deletes the files.
+// current counts (309/1/3/43 at ef4a225, B24-M4) minus a small churn
+// allowance; lower a floor only in the same commit that deletes files.
 const FLOORS: ReadonlyArray<readonly [string, number, number]> = [
-  ['server/agent/__tests__', testFiles.length, 290],
+  ['server/agent/__tests__', testFiles.length, 305],
   ['server/worker/__tests__', workerTestFiles.length, 1],
-  ['src/lib/__tests__', clientTestFiles.length, 2],
-  ['scripts/*-proof.mts', proofFiles.length, 40],
+  ['src/lib/__tests__', clientTestFiles.length, 3],
+  ['scripts/*-proof.mts', proofFiles.length, 42],
 ];
 for (const [dir, count, floor] of FLOORS) {
   if (count < floor) {
@@ -96,19 +103,60 @@ for (const [dir, count, floor] of FLOORS) {
 // not redden the suite. If it ever PASSES (gates closed, or the test
 // was weakened), that is an XPASS and the suite FAILS until this
 // entry is removed — the xfail can never silently mask a change.
-const EXPECTED_FAIL: ReadonlyMap<string, string> = new Map([
+interface ExpectedFail {
+  reason: string;
+  /** B24-H1: XFAIL only when the failing-check set EQUALS this list.
+   * A crash, timeout, OOM, missing summary, or any other failing
+   * check is a real FAIL — the old path-only key masked every
+   * failure mode of this file, including regressions in its other
+   * ~32 checks. */
+  checks: readonly string[];
+}
+const EXPECTED_FAIL: ReadonlyMap<string, ExpectedFail> = new Map([
   [
     'server/agent/__tests__/test-sec-h1-close.ts',
-    'owner decision 2026-12-06: SEC-H1 gates deliberately open (4 checks); remove this entry only when the gates are closed',
+    {
+      reason: 'owner decision 2026-12-06: SEC-H1 gates deliberately open (4 checks); remove this entry only when the gates are closed',
+      checks: [
+        'wiring: CORS preflight allows X-Nexus-Pairing (SEC-L3)',
+        'wiring: /api middleware applies pairingAccessDecision',
+        'wiring: /projects mount refuses a missing pairing id',
+        'wiring: /generated mount refuses a missing pairing id',
+      ],
+    },
   ],
 ]);
+
+/** Parse the child's "N check(s) failed:\n- name: message" summary.
+ * Returns the failing check names (matched against the expected list
+ * by prefix, since names themselves contain ': '), or null when no
+ * summary is present (crash/timeout — never an XFAIL). */
+function parseFailedChecks(output: string, expected: readonly string[]): string[] | null {
+  const m = /(\d+) check\(s\) failed:\n([\s\S]*)$/.exec(output);
+  if (!m) return null;
+  const lines = (m[2] ?? '').split('\n').filter((l) => l.startsWith('- '));
+  if (lines.length !== Number(m[1])) return null;
+  return lines.map((l) => {
+    const body = l.slice(2);
+    const hit = expected.find((name) => body === name || body.startsWith(`${name}: `));
+    return hit ?? body;
+  });
+}
 
 // A24-M1: argv selection. Filter/shard/list are for debugging and CI
 // sharding; a filtered run says so in its summary and is not the gate.
 const argv = process.argv.slice(2);
+// B24-M3: reject unknown flags / extra filters instead of silently
+// running the full ~31-min suite on a typo (--listt, --shard 1/4).
+const unknownArgs = argv.filter((a) => a.startsWith('--') && a !== '--list' && !a.startsWith('--shard='));
+const filterArgs = argv.filter((a) => !a.startsWith('--'));
+if (unknownArgs.length > 0 || filterArgs.length > 1) {
+  console.error(`run-all-tests: unrecognised argument(s): ${[...unknownArgs, ...filterArgs.slice(1)].join(' ')} (want [--list] [--shard=i/n] [filter])`);
+  process.exit(2);
+}
 const listOnly = argv.includes('--list');
 const shardArg = argv.find((a) => a.startsWith('--shard='));
-const filterArg = argv.find((a) => !a.startsWith('--'));
+const filterArg = filterArgs[0];
 let selected = files;
 if (filterArg) selected = selected.filter((f) => path.relative(REPO_ROOT, f).includes(filterArg));
 if (shardArg) {
@@ -137,23 +185,38 @@ const isPartialRun = selected.length !== files.length;
 // not overwrite an existing key), so a developer .env with real keys
 // cannot leak into test subprocesses and make real billed calls or
 // local-vs-CI divergence. Tests that need a var set dummies themselves.
-const SCRUBBED_ENV = [
-  'GEMINI_API_KEYS', 'GEMINI_API_KEY', 'GROQ_API_KEYS', 'GROQ_API_KEY',
-  'OPENROUTER_API_KEYS', 'OPENROUTER_API_KEY', 'FREEAI_API_TOKEN',
-  'FREE_TIER_IDENTITY_SALT', 'ROUTER_API_KEY', 'FREE_LLM_API_KEY',
-  'GITHUB_TOKEN', 'GITHUB_OAUTH_CLIENT_SECRET', 'GITHUB_TOKEN_ENCRYPTION_KEY',
-  'RENDER_API_KEY', 'RENDER_DEPLOY_HOOK_URL', 'BROWSER_WORKER_KEY',
-  'FIREBASE_TOKEN', 'FIREBASE_CONFIG_ENCRYPTION_KEY', 'FIREBASE_SERVICE_ACCOUNT_JSON',
-  'GOOGLE_OAUTH_CLIENT_SECRET', 'GOOGLE_OAUTH_REFRESH_TOKEN',
-  'KEY_POOL_ENCRYPTION_KEY', 'SERVER_AUTH_TOKEN',
-  'SUPABASE_ACCESS_TOKEN', 'STRIPE_SECRET_KEY', 'SENTRY_AUTH_TOKEN',
-  'RAILWAY_API_TOKEN', 'GSC_CLIENT_SECRET', 'GSC_REFRESH_TOKEN',
-  'ZAI_API_KEY', 'AGNES_API_KEY', 'REQUESTY_API_KEY', 'CLOUDFLARE_WORKERS_AI_TOKEN',
-  'XKIRO_API_KEY', 'SAMBANOVA_API_KEY', 'ROUTEWAY_API_KEY', 'BAZAARLINK_API_KEY',
-  'NARA_API_KEY', 'TOKENHARBOR_API_KEY', 'NSCALE_API_KEY', 'NOVITA_API_KEY',
-  'SEALION_API_KEY', 'BYTEZ_API_KEY', 'MORPH_API_KEY', 'SENSENOVA_API_KEY',
-  'PUBLICAI_API_KEY', 'INFERENCE_NET_API_KEY', 'LONGCAT_API_KEY',
-] as const;
+// B24-H3: derive the scrub list from .env.example + render.yaml so
+// it cannot drift from the env census again (the hand list missed
+// SHARE_TOKEN_SECRET, FIREBASE_CONFIG_ENCRYPTION_KEY_PREVIOUS,
+// GOOGLE_APPLICATION_CREDENTIALS, endpoint/identity vars, the
+// *_MCP_ALLOW_WRITES switches, FREE_TIER_ENABLED, ...). Extra names
+// below are read by code/platform but deliberately undeclared in
+// both files. NODE_ENV/PORT are NOT pinned: tests set their own.
+const SCRUBBED_ENV: readonly string[] = (() => {
+  const names = new Set<string>();
+  try {
+    for (const line of fs.readFileSync(path.join(REPO_ROOT, '.env.example'), 'utf-8').split('\n')) {
+      const m = /^([A-Z][A-Z0-9_]*)=/.exec(line);
+      if (m?.[1]) names.add(m[1]);
+    }
+    for (const m of fs.readFileSync(path.join(REPO_ROOT, 'render.yaml'), 'utf-8').matchAll(/- key: ([A-Z][A-Z0-9_]*)/g)) {
+      if (m[1]) names.add(m[1]);
+    }
+  } catch { /* census files unreadable: the extras below still scrub */ }
+  for (const extra of [
+    'SHARE_TOKEN_SECRET', 'FIREBASE_CONFIG_ENCRYPTION_KEY_PREVIOUS',
+    'GOOGLE_APPLICATION_CREDENTIALS', 'BROWSER_WORKER_URL', 'BROWSER_WORKER_URL2',
+    'FREEAI_API_BASE_URL', 'DESH_API_BASE_URL', 'SEARXNG_URL', 'FREE_LLM_API_URL',
+    'AGENT_FIRESTORE_UID', 'ALLOW_GITHUB_SYNC', 'RAILWAY_MCP_ALLOW_WRITES',
+    'STRIPE_MCP_ALLOW_WRITES', 'SUPABASE_MCP_ALLOW_WRITES', 'FREE_TIER_ENABLED',
+    'NODE_OPTIONS', 'TRUST_PROXY', 'WORKER_EXPECTED_HOST', 'MAX_CONNECTIONS',
+    'TURN_MAX_CONCURRENT', 'OCR_CLI_PATH',
+  ]) names.add(extra);
+  names.delete('NODE_ENV');
+  names.delete('PORT');
+  names.delete('NODE_VERSION');
+  return [...names];
+})();
 
 interface FileResult {
   file: string;
@@ -162,6 +225,7 @@ interface FileResult {
   detail: string;
   xfailReason?: string;
   skipLines: string[];
+  skipCount: number;
 }
 
 const results: FileResult[] = [];
@@ -188,14 +252,50 @@ for (const file of selected) {
   testEnv.SERVICE_ROLE = '';
   testEnv.WORKER_TRUST_PROXY = '';
   for (const name of SCRUBBED_ENV) testEnv[name] = '';
-  // A28-H5: tests simulate client IPs via X-Forwarded-For.
-  testEnv.TRUST_PROXY = '1';
-  const run = spawnSync(runner, [...runnerArgs, file], {
-    cwd: REPO_ROOT,
-    env: testEnv,
-    encoding: 'utf-8',
-    timeout: PER_FILE_TIMEOUT_MS,
-    maxBuffer: 16 * 1024 * 1024,
+  // B24-L1: TRUST_PROXY is scrubbed empty above (the production
+  // default: proxy headers untrusted). The handful of tests that
+  // simulate client IPs via X-Forwarded-For set TRUST_PROXY=1
+  // themselves, so the default configuration is the tested one.
+  // B24-L6: async spawn in its own process group so a timeout kills
+  // grandchildren (spawned servers/MCP/Chrome) too, not just the tsx
+  // child — orphans held ports and poisoned later files. Output is
+  // capped at the same 16 MB (ENOBUFS label preserved).
+  const run = await new Promise<{
+    status: number | null; signal: NodeJS.Signals | null;
+    stdout: string; stderr: string; error?: NodeJS.ErrnoException;
+  }>((resolve) => {
+    const child = spawn(runner, [...runnerArgs, file], {
+      cwd: REPO_ROOT, env: testEnv, detached: process.platform !== 'win32',
+    });
+    let stdout = ''; let stderr = ''; let settled = false;
+    const finish = (r: { status: number | null; signal: NodeJS.Signals | null; error?: NodeJS.ErrnoException }): void => {
+      if (settled) return; settled = true;
+      clearTimeout(timer);
+      resolve({ ...r, stdout, stderr });
+    };
+    const killGroup = (): void => {
+      if (child.pid) { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* gone */ } }
+      child.kill('SIGKILL');
+    };
+    const timer = setTimeout(() => {
+      const err = new Error(`timed out after ${String(PER_FILE_TIMEOUT_MS / 1000)}s`) as NodeJS.ErrnoException;
+      err.code = 'ETIMEDOUT';
+      killGroup();
+      finish({ status: null, signal: 'SIGKILL', error: err });
+    }, PER_FILE_TIMEOUT_MS);
+    const onData = (which: 'stdout' | 'stderr') => (chunk: Buffer): void => {
+      if (which === 'stdout') stdout += chunk.toString('utf-8'); else stderr += chunk.toString('utf-8');
+      if (stdout.length + stderr.length > 16 * 1024 * 1024) {
+        const err = new Error('output exceeded maxBuffer') as NodeJS.ErrnoException;
+        err.code = 'ENOBUFS';
+        killGroup();
+        finish({ status: null, signal: 'SIGKILL', error: err });
+      }
+    };
+    child.stdout?.on('data', onData('stdout'));
+    child.stderr?.on('data', onData('stderr'));
+    child.on('error', (err) => finish({ status: null, signal: null, error: err as NodeJS.ErrnoException }));
+    child.on('close', (status, signal) => finish({ status, signal }));
   });
   const ms = Date.now() - started;
   // A24-M2: keep the tail of BOTH streams (stdout carries the
@@ -207,10 +307,12 @@ for (const file of selected) {
   };
   // A24-H3: surface loud-SKIP lines from PASSING files too, so a
   // green run cannot silently mean "less was verified".
-  const skipLines = `${run.stdout ?? ''}\n${run.stderr ?? ''}`
+  // B24-L2: broader skip phrasings; the summary counts ALL matched
+  // lines (display is capped per file, the count is not).
+  const allSkipLines = `${run.stdout ?? ''}\n${run.stderr ?? ''}`
     .split('\n')
-    .filter((l) => /\(SKIP:|SKIPPED \(|skipped \(.*not verified/.test(l))
-    .slice(0, 10);
+    .filter((l) => /\(SKIP:|SKIPPED \(|\[SKIP\]|^\s*SKIP[: ]|skipped \(.*not verified/i.test(l));
+  const skipLines = allSkipLines.slice(0, 10);
   // A24-M2: full per-file logs when TEST_LOG_DIR is set (CI artifact).
   if (process.env.TEST_LOG_DIR) {
     fs.mkdirSync(process.env.TEST_LOG_DIR, { recursive: true });
@@ -245,8 +347,25 @@ for (const file of selected) {
   } else if (!ok) {
     detail = [tail(run.stdout, 'stdout'), tail(run.stderr, 'stderr')].filter(Boolean).join('\n') || `exit ${String(run.status)}`;
   }
-  const xfailReason = EXPECTED_FAIL.get(rel);
-  results.push({ file: rel, ok, ms, detail, xfailReason, skipLines });
+  // B24-H1: XFAIL only for the exact expected failing-check set on a
+  // clean non-zero exit. Crash/timeout/signal/no-summary/extra or
+  // different checks = FAIL (xfailReason stays undefined).
+  const expectedFail = EXPECTED_FAIL.get(rel);
+  let xfailReason: string | undefined;
+  if (expectedFail && !ok && !run.error && run.status !== null) {
+    const failedChecks = parseFailedChecks(`${run.stdout ?? ''}\n${run.stderr ?? ''}`, expectedFail.checks);
+    const exact = failedChecks !== null
+      && failedChecks.length === expectedFail.checks.length
+      && expectedFail.checks.every((c) => failedChecks.includes(c));
+    if (exact) {
+      xfailReason = expectedFail.reason;
+    } else {
+      detail = `EXPECTED-FAIL MISMATCH: ${rel} failed, but not with exactly the ${String(expectedFail.checks.length)} owner-declined checks (${expectedFail.checks.join(' | ')}). This is a real failure, not an XFAIL.\n${detail}`;
+    }
+  } else if (expectedFail && ok) {
+    xfailReason = expectedFail.reason; // XPASS path below
+  }
+  results.push({ file: rel, ok, ms, detail, xfailReason, skipLines, skipCount: allSkipLines.length });
   const label = xfailReason ? (ok ? 'XPASS' : 'XFAIL') : ok ? 'PASS' : 'FAIL';
   console.log(`${label} ${rel} (${((ms / 1000).toFixed(1))}s)`);
   for (const l of skipLines) console.log(`      ${l.trim()}`);
@@ -256,7 +375,7 @@ const passed = results.filter((r) => r.ok && !r.xfailReason);
 const xfailed = results.filter((r) => !r.ok && r.xfailReason);
 const xpassed = results.filter((r) => r.ok && r.xfailReason);
 const failed = results.filter((r) => !r.ok && !r.xfailReason);
-const skipCount = results.reduce((n, r) => n + r.skipLines.length, 0);
+const skipCount = results.reduce((n, r) => n + r.skipCount, 0);
 console.log(
   `\nrun-all-tests: ${String(passed.length)}/${String(results.length)} files passed` +
     (xfailed.length ? `, ${String(xfailed.length)} expected-fail (XFAIL)` : '') +

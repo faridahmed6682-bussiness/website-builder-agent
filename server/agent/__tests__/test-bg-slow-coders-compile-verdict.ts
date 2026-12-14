@@ -57,7 +57,6 @@ import path from 'node:path';
 // coders, 303–374 s each, orchestration 377.1 s, 19/19 files, compile
 // attempted 11:06:39 +06 and stamped with the generic text.
 const LIVE_CODER_SECONDS = [303, 347, 374, 320];
-const LIVE_ORCHESTRATION_SECONDS = 377.1;
 const LIVE_FILES_WRITTEN = 19;
 // Wall-clock scale for the test (1000:1): coder latencies in ms.
 const CODER_DELAYS_MS = LIVE_CODER_SECONDS; // 1000:1 scale: 303 s live -> 303 ms in-test

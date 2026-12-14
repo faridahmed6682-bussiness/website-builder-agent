@@ -32,3 +32,17 @@ dev-dist/
 # runtime file at the repo root — never commit it (its rows are one
 # pairing's data, and git-commit used to be able to stage it).
 .nexus_local.db
+
+# B15-M6: runtime output trees written into the working copy — built
+# user sites and generated images must never be staged/pushed to the
+# public repo. projects/ also holds tracked demo files, negated below.
+projects/*
+!projects/icon.svg
+!projects/index.html
+!projects/manifest.json
+!projects/pwa-192x192.png
+!projects/pwa-512x512.png
+!projects/render.yaml
+!projects/sw.js
+!projects/vercel.json
+public/generated/

@@ -9,7 +9,6 @@ import {
   ChevronDown, 
   Square, 
   ArrowUp, 
-  CheckCircle2, 
   Flag, 
   Copy, 
   Check, 
@@ -525,7 +524,7 @@ export const GoogleAIStudioCoderView: React.FC<GoogleAIStudioCoderViewProps> = (
   // and tab switches never re-open a mini panel the user collapsed.
   const lastAutoOpenedSessionRef = useRef<string | null>(null);
   const [executionDuration, setExecutionDuration] = useState<number>(0);
-  const [lastRunDuration, setLastRunDuration] = useState<number>(0);
+  const [, setLastRunDuration] = useState<number>(0);
   const [selectedModelLabel, setSelectedModelLabel] = useState<string>('Default');
   const [showModelDropdown, setShowModelDropdown] = useState(false);
   // Coder-engine picker (next to the model dropdown): which engine the

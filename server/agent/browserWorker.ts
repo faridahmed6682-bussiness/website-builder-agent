@@ -11,7 +11,7 @@ import { isOwnerPairing } from './pairingRegistry.ts';
 import { fetchUrlRefusal } from './ssrfFetch.ts';
 import { isOwnerKey, ownerMatches, LEGACY_OWNER } from './sessionOwnership.ts';
 import { CoalescingMirrorSaver, type CloudMirror, type MirrorFlushStatus } from './cloudMirror.ts';
-import { atomicWriteFileSync, preserveCorruptFile, readFileSyncCapped } from './atomicFile.ts';
+import { atomicWriteFileSync, readFileSyncCapped } from './atomicFile.ts';
 export interface WorkerConfig {
   primaryUrl: string;
   secondaryUrl: string;
@@ -296,7 +296,6 @@ async function workerFetch(
   try {
     // B17-M5: x-api-key must not ride a redirect to another origin.
     const res = await fetch(`${baseUrl}${path}`, {
-      redirect: 'manual',
       ...fetchOpts,
       // Pass2 B07-L8: never follow a redirect with the worker key header.
       redirect: 'error',
@@ -531,7 +530,6 @@ async function workerFetchBinary(
   }
   try {
     const res = await fetch(`${baseUrl}${path}`, {
-      redirect: 'manual',
       headers: { 'x-api-key': cfg.apiKey },
       // Pass2 B07-L8: never follow a redirect with the worker key header.
       redirect: 'error',
@@ -1282,7 +1280,6 @@ export interface LiveSessionInfo {
 // session is probed (a dead one is dropped) before refusing.
 const LIVE_OWNER_TTL_MS = 60 * 60 * 1000;
 const LIVE_CAP_OWNER = 4;
-const LIVE_CAP_LEGACY = 2;
 const LIVE_CAP_OTHER = 2;
 /** R1 H2 — which worker a live session runs on. A session created
  * on the secondary (primary down at create time) is recorded here
@@ -1336,7 +1333,6 @@ let liveOwnersMirror: CloudMirror<LiveSessionOwnersSnapshot> | null | undefined 
 let liveOwnersHydrated = false;
 let liveOwnersHydratePromise: Promise<{ settled: boolean; fromCloud: boolean }> | null = null;
 let liveOwnersLastHydrateAttemptMs = 0;
-let pendingLiveOwnersCloudSave: Promise<void> | null = null;
 /** R2-P1-S16-L4 (S07-H1): counts local live-session writes (start /
  * adopt / close / re-adoption). A hydrate that started before a write
  * landed must never clobber that write with a stale whole-document
@@ -1473,7 +1469,6 @@ const liveOwnersSaver = new CoalescingMirrorSaver<LiveSessionOwnersSnapshot>();
 function queueLiveOwnersCloudSave(snapshot: LiveSessionOwnersSnapshot, updatedAtMs: number): void {
   const mirror = liveOwnersMirror; if (!mirror) return;
   liveOwnersSaver.enqueue(mirror, snapshot, updatedAtMs);
-  pendingLiveOwnersCloudSave = liveOwnersSaver.promise();
 }
 
 /** Await the latest cloud write kicked off by a live-session mutation.
@@ -1786,7 +1781,6 @@ export function resetLiveSessionOwnersForTests(): void {
   liveOwnersWriteSeq = 0;
   liveOwnersDeletedBeforeHydrate.clear();
   liveOwnersLastSavedIds = new Set();
-  pendingLiveOwnersCloudSave = null;
   try {
     fs.unlinkSync(liveSessionOwnersFilePath());
   } catch {
@@ -3459,7 +3453,6 @@ let cookieClaimsMirror: CloudMirror<CookieStoreClaims> | null | undefined = unde
 let cookieClaimsHydrated = false;
 let cookieClaimsHydratePromise: Promise<{ settled: boolean; fromCloud: boolean }> | null = null;
 let cookieClaimsLastHydrateAttemptMs = 0;
-let pendingCookieClaimsCloudSave: Promise<void> | null = null;
 /** R2-P1-S16-L4 (S07-H1): counts local cookie-store writes (claim /
  * release / seal). A hydrate that started before a write landed must
  * never clobber that write with a stale whole-document cloud
@@ -3724,7 +3717,6 @@ const cookieClaimsSaver = new CoalescingMirrorSaver<CookieStoreClaims>();
 function queueCookieClaimsCloudSave(snapshot: CookieStoreClaims, updatedAtMs: number): void {
   const mirror = cookieClaimsMirror; if (!mirror) return;
   cookieClaimsSaver.enqueue(mirror, snapshot, updatedAtMs);
-  pendingCookieClaimsCloudSave = cookieClaimsSaver.promise();
 }
 
 /** The persisted owner of one store, or null when it is unclaimed.
@@ -3934,7 +3926,6 @@ export function resetCookieStoreOwnersForTests(): void {
   cookieClaimsHydrateCooldownUntilMs = 0;
   cookieClaimsWriteSeq = 0;
   clearCookieClaimsPreHydrateIntents();
-  pendingCookieClaimsCloudSave = null;
   try {
     fs.unlinkSync(cookieStoreOwnersFilePath());
   } catch {

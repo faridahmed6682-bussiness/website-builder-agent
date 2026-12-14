@@ -127,25 +127,22 @@ const P6_I = 'AIzaFAKEKEYP6I';
 try {
   // (a) Acquire succeeds on an unleased key.
   assert.equal(await leaseKey('gemini', P6_A, 'holder-a'), true);
-  ok('acquire succeeds on an unleased key', () => {
-    // leaseKey already asserted true above; the lease must be readable.
-    assert.ok(true);
-  });
   const leaseA = await getKeyLease('gemini', P6_A);
-  assert.ok(leaseA, 'expected a lease to be readable after acquiring');
-  assert.equal(leaseA.holder, 'holder-a');
+  ok('acquire succeeds on an unleased key', () => {
+    assert.ok(leaseA, 'expected a lease to be readable after acquiring');
+    assert.equal(leaseA.holder, 'holder-a');
+  });
   passed++; console.log('  PASS getKeyLease returns the acquired lease with the right holder');
 
   // (b) A second holder is blocked while the lease is live, and the first
   // holder's lease is untouched.
   assert.equal(await leaseKey('gemini', P6_A, 'holder-b'), false);
-  ok('second holder blocked while the lease is live', () => {
-    assert.ok(true);
-  });
   const leaseAfterBlock = await getKeyLease('gemini', P6_A);
-  assert.ok(leaseAfterBlock, 'the first holder lease must survive a blocked attempt');
-  assert.equal(leaseAfterBlock.holder, 'holder-a');
-  assert.equal(leaseAfterBlock.expiresAt, leaseA.expiresAt, 'a blocked attempt must not move expiresAt');
+  ok('second holder blocked while the lease is live', () => {
+    assert.ok(leaseAfterBlock, 'the first holder lease must survive a blocked attempt');
+    assert.equal(leaseAfterBlock.holder, 'holder-a');
+    assert.equal(leaseAfterBlock.expiresAt, leaseA?.expiresAt, 'a blocked attempt must not move expiresAt');
+  });
   passed++; console.log('  PASS blocked attempt leaves the first holder lease untouched');
 
   // (c) The same holder refreshes: a new expiresAt, still held by them.
@@ -167,7 +164,7 @@ try {
   assert.equal(afterRelease, null, 'getKeyLease must return null after the holder releases');
   assert.equal(await leaseKey('gemini', P6_C, 'holder-d2'), true, 'a new holder must be able to acquire after release');
   ok('release by the holder frees the key', () => {
-    assert.ok(true);
+    assert.equal(afterRelease, null);
   });
 
   // (e) Release by another holder is a no-op: the lease stays, and the
@@ -180,7 +177,8 @@ try {
   await releaseKey('gemini', P6_D, 'holder-e');
   assert.equal(await getKeyLease('gemini', P6_D), null, 'the real holder must still be able to release');
   ok('release by another holder is a no-op', () => {
-    assert.ok(true);
+    assert.ok(leaseAfterWrongRelease, 'the lease must survive a release by another holder');
+    assert.equal(leaseAfterWrongRelease.holder, 'holder-e');
   });
   // Releasing a key with no lease at all is also a no-op (no throw).
   await releaseKey('gemini', P6_E, 'holder-nobody');

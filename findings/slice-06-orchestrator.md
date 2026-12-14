@@ -1,3 +1,5 @@
+> **HISTORICAL (2026-12-02 audit)** — most findings here are long fixed; do not read as current truth. Current audit state lives in the pass reports.
+
 # Slice 6 — Orchestrator + chat loop (READ-ONLY audit)
 
 Summary: read server/agent/apiOrchestrator.ts (~6,485 lines, whole file), server/agent/intentGate.ts (whole file), server/agent/websiteDeployer.ts (whole file).

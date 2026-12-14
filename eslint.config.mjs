@@ -47,7 +47,7 @@ export default defineConfig(
   // Test/demo files and build scripts: allow `any` where the codebase
   // intentionally works with untyped data (kept narrow on purpose).
   {
-    files: ['scripts/**/*.{ts,js,mjs}'],
+    files: ['scripts/**/*.{ts,js,mjs,mts}'], // B24-M1: proof files are .mts — the relaxation never applied to them
     rules: {
       '@typescript-eslint/no-unsafe-assignment': 'off',
       '@typescript-eslint/no-unsafe-member-access': 'off',
