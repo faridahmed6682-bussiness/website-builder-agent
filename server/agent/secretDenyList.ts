@@ -95,6 +95,11 @@ export const SECRET_BASENAMES: ReadonlySet<string> = new Set([
   'agent-usage.json',
   'github-oauth-states.json',
   'deploy-services.json',
+  // Pass2 B22-H1: the share-token HMAC secret (data/.share-token-secret)
+  // was in NO deny list — a project-root download/clone/snapshot that
+  // reached it would hand out the signing key for every share link.
+  '.share-token-secret',
+  'share-token-epochs.json',
 ]);
 
 /** Basename prefixes that are secret whatever follows them. */
@@ -137,6 +142,8 @@ const SECRET_BASENAME_PREFIXES = [
   'agent-usage.json',
   'github-oauth-states.json',
   'deploy-services.json',
+  '.share-token-secret',
+  'share-token-epochs.json',
 ];
 
 /** True when `name` (a basename, or a path whose basename is used) is a secret store. */
@@ -245,4 +252,27 @@ export function isSafePublishPath(filePath: string): boolean {
   if (isArchiveExcludedBasename(segments[segments.length - 1])) return false;
   if (isSecretPath(clean)) return false;
   return true;
+}
+
+/** Pass2 B22-H1: path-aware archive/snapshot/clone/download
+ * exclusion. Basename-only checks let `.aws/config`,
+ * `.docker/config.json`, `.kube/config`, `.ssh/*`, `.gnupg/*` and
+ * arbitrary dotfiles ride out in zips, clones and snapshots. A path
+ * is excluded when ANY segment is a dotfile/dot-dir (build metadata
+ * like `.nexus-version.json` is handled by callers that explicitly
+ * allow it), a secret-store directory, or the basename is
+ * archive-excluded. */
+export function isArchiveExcludedPath(relPath: string): boolean {
+  const clean = (relPath || '').replace(/\\/g, '/');
+  const segments = clean.split('/').filter((seg) => seg !== '' && seg !== '.');
+  if (segments.length === 0) return false;
+  // Known-harmless dotfiles stay archivable; every other dot
+  // segment (file or directory) is excluded.
+  const HARMLESS_DOTFILES = new Set(['.gitignore', '.gitattributes', '.editorconfig', '.nvmrc', '.node-version']);
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i] ?? '';
+    if (isSecretDirName(seg)) return true;
+    if (seg.startsWith('.') && !(i === segments.length - 1 && HARMLESS_DOTFILES.has(seg.toLowerCase()))) return true;
+  }
+  return isArchiveExcludedBasename(segments[segments.length - 1] ?? '');
 }

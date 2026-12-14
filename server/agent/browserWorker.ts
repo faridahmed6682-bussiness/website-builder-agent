@@ -1938,6 +1938,14 @@ async function startLiveSessionInner(
   if (liveCount >= cap) {
     throw new Error(`Live browser tab limit reached (${String(cap)} open tabs for this browser) — close a tab first.`);
   }
+  // Pass2 B28-M5: reserve one of the 4 pool contexts for the owner —
+  // two visitor pairings at their 2-tab cap used to fill the pool.
+  if (cap === LIVE_CAP_OTHER && owner !== 'legacy') {
+    pruneLiveSessionOwners();
+    if (liveSessionOwners.size >= 3) {
+      throw new Error('Live browser tab limit reached (pool reserved for the owner) — close a tab first.');
+    }
+  }
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   // The worker is already awake (woken above) — start the session.
   // R1 H2: the create falls back to the secondary when the primary

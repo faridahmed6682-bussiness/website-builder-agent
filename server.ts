@@ -11,7 +11,7 @@ import { promisify } from 'util';
 import { pathToFileURL } from 'url';
 import dotenv from 'dotenv';
 import { loadOctokit } from './server/agent/lazyDeps.ts';
-import { checkServerAuthToken, getServerAuthToken, setServerAuthCookie, clearServerAuthCookie, resolvePairingId, isOwnerRequest, setPairingIdCookie, clearPairingIdCookie, SERVER_AUTH_REQUIRED_CODE } from './server/auth.ts';
+import { checkServerAuthToken, getServerAuthToken, setServerAuthCookie, clearServerAuthCookie, resolvePairingId, isOwnerRequest, requestIsHttps, setPairingIdCookie, clearPairingIdCookie, SERVER_AUTH_REQUIRED_CODE } from './server/auth.ts';
 import { scrubKeyMaterial } from './server/agent/keyScrub.ts';
 import { formatMemoryUsage, heapLimitsSummary, startMemorySampler } from './server/agent/memoryInstrumentation.ts';
 import {
@@ -44,8 +44,8 @@ import { getGitHubConnection, getGitHubToken, getGitHubTokenWithError, isOAuthCo
 import { isGoogleSignInConfigured, verifyFirebaseIdToken, storeFirebaseIdentity, getGoogleConnection, disconnectFirebaseIdentity, getGoogleIdentity, isGoogleIdentityReadError, GOOGLE_IDENTITY_READ_FAILED, adoptLegacyIdentityForPairing, isDeployedEnvironment, roleForEmail, readLegacyIdentity } from './server/agent/googleSignIn.ts';
 import { canRestoreServerKeys, isKeyPoolReadFailed, isPoolStoreAvailable, probeKeyPoolStore } from './server/agent/userKeyPools.ts';
 import { listCloudSessions, getCloudSession, saveCloudSession, deleteCloudSession } from './server/agent/cloudSessions.ts';
-import { claimSession, projectDirStem, countSessionsForOwner } from './server/agent/sessionOwnership.ts';
-import { decodeStaticPath, isLoopbackAddress, validPort, trustProxyEnabled, isCrossSiteMutation, mintShareToken, verifyShareToken, SlidingWindowBuckets } from './server/agent/auditPass1Guards.ts';
+import { claimSession, projectDirStem, countSessionsForOwner, hasSessionAccessNoClaim, listSessionIdsForOwner, withProjectDirLock } from './server/agent/sessionOwnership.ts';
+import { decodeStaticPath, isLoopbackAddress, validPort, trustProxyEnabled, isCrossSiteMutation, mintShareToken, verifyShareToken, shareTokenExpiry, normalizeRoutePath, throttleIpKey, makeLogLimiter, SlidingWindowBuckets } from './server/agent/auditPass1Guards.ts';
 import { startDeploy, getDeployJob, deployStatus, restoreDeployJobs, cancelDeployJob } from './server/agent/deployService.ts';
 import { deployHtmlFile, refreshBlogRssForSessionDir } from './server/agent/websiteDeployer.ts';
 import {
@@ -75,7 +75,7 @@ import { getMcpManager, getMcpStatusMode, getMcpStatusSnapshot } from './server/
 import { createVersion, listVersions, restoreVersion } from './server/agent/versions.ts';
 import { readLessons } from './server/agent/lessons.ts';
 import { ensureSessionAccess, ensureSessionOwnersReady, flushSessionOwnersToCloud, ownerKeyForPairing, ownerMatches, getSessionOwner, getSessionOwnerUid, bindSessionUid, canAdoptSessionForUid, adoptSessionForUid, isOwnerKey, newSessionId, filterGitStatusForOwner, filterGitDiffForOwner, pairingFileStem, waitForSessionOwnersHydrated, listSessionOwnerKeys } from './server/agent/sessionOwnership.ts';
-import { isSecretBasename, isArchiveExcludedBasename, hasSecretDirSegment, isSecretPath } from './server/agent/secretDenyList.ts';
+import { isSecretBasename, isArchiveExcludedBasename, isArchiveExcludedPath, hasSecretDirSegment, isSecretPath } from './server/agent/secretDenyList.ts';
 import { gitHardenedEnv, installChildEnv } from './server/agent/childEnv.ts';
 import { canonicalizePath, canonicalInside } from './server/agent/pathSafety.ts';
 import { createJob, listJobs, getJob, cancelJob, cancelJobsForPairing, startJobWorker, stopJobWorker, JOB_QUEUE_FULL_MESSAGE, JOB_PAIRING_QUOTA_MESSAGE, MAX_JOB_PROMPT_CHARS, JobDeferredError, referencedJobPairingIds, type Job } from './server/agent/jobs.ts';
@@ -137,7 +137,7 @@ import { runWithTurnIdentity } from './server/agent/turnIdentity.ts';
 import { registerLiveTabs, unregisterLiveTab } from './server/agent/liveKeepAlive.ts';
 import { searchWeb } from './server/agent/webSearch.ts';
 import { attachVoiceLive, closeAllVoiceLiveSessions, closeVoiceLiveSessionsForOwner, bindVoiceConversationId, VOICE_LIVE_MODELS } from './server/agent/voiceLive.ts';
-import { registerPairing, removePairing, revokePairing, listPairings, adoptOwnerPairing, isPairingRevoked, isOwnerPairing, ensurePairingRegistryReady, flushPairingRegistryToCloud, canOwnerCancelRevokedWork, relinquishOwnerPairing, waitForPairingRegistryHydrated, onPairingRegistryHydrated, listRevokedPairingIds, setPairingReferenceProvider } from './server/agent/pairingRegistry.ts';
+import { registerPairing, removePairing, revokePairing, listPairings, adoptOwnerPairing, isPairingRegistered, isPairingRevoked, isOwnerPairing, ensurePairingRegistryReady, flushPairingRegistryToCloud, canOwnerCancelRevokedWork, relinquishOwnerPairing, waitForPairingRegistryHydrated, onPairingRegistryHydrated, listRevokedPairingIds, setPairingReferenceProvider } from './server/agent/pairingRegistry.ts';
 import { attachLiveScreencast, closeLiveScreencastsForOwner, acquireLiveStreamSlot, releaseLiveStreamSlot } from './server/agent/liveScreencastProxy.ts';
 import { flushStoreSave } from './server/agent/nexusStore.ts';
 import { flushBuildCache } from './server/agent/buildCache.ts';
@@ -161,15 +161,39 @@ const execFilePromise = promisify(execFile);
 /** A14-M6: shared in-flight budget for large-body routes
  * (transcribe/TTS/file-write): max 3 concurrent, 503 beyond. */
 let largeBodyInFlight = 0;
-export const LARGE_BODY_MAX_CONCURRENT = 3;
-function largeBodyGuard(_req: Request, res: Response, next: NextFunction): void {
-  if (largeBodyInFlight >= LARGE_BODY_MAX_CONCURRENT) {
-    res.status(503).json({ success: false, error: 'Server busy with large uploads — try again shortly.' });
+let largeBodyNonOwnerInFlight = 0;
+const largeBodyByIp = new Map<string, number>();
+export const LARGE_BODY_MAX_CONCURRENT = 4;
+// Pass2 B28-H2: one slot reserved for the owner, non-owners capped
+// at 3 total and 1 per IP — a single visitor holding all slots with
+// slow 10 MB bodies used to lock the owner out of file-write.
+function largeBodyGuard(req: Request, res: Response, next: NextFunction): void {
+  const owner = isOwnerRequest(req);
+  const ipKey = req.ip || 'unknown';
+  const overTotal = largeBodyInFlight >= LARGE_BODY_MAX_CONCURRENT;
+  const overNonOwner = !owner && largeBodyNonOwnerInFlight >= LARGE_BODY_MAX_CONCURRENT - 1;
+  const overIp = !owner && (largeBodyByIp.get(ipKey) ?? 0) >= 1;
+  if (overTotal || overNonOwner || overIp) {
+    res.setHeader('Retry-After', '5');
+    res.status(503).json({ success: false, error: 'Server busy with large uploads — try again shortly.', retryAfterSeconds: 5 });
     return;
   }
   largeBodyInFlight += 1;
+  if (!owner) {
+    largeBodyNonOwnerInFlight += 1;
+    largeBodyByIp.set(ipKey, (largeBodyByIp.get(ipKey) ?? 0) + 1);
+  }
   let released = false;
-  const release = (): void => { if (!released) { released = true; largeBodyInFlight -= 1; } };
+  const release = (): void => {
+    if (released) return;
+    released = true;
+    largeBodyInFlight -= 1;
+    if (!owner) {
+      largeBodyNonOwnerInFlight -= 1;
+      const n = (largeBodyByIp.get(ipKey) ?? 1) - 1;
+      if (n <= 0) largeBodyByIp.delete(ipKey); else largeBodyByIp.set(ipKey, n);
+    }
+  };
   res.once('finish', release); res.once('close', release);
   next();
 }
@@ -264,6 +288,9 @@ const DATA_STORE_REL_PATHS = new Set([
   'data/nexus-store.json',
   'data/key-state.json',
   'data/persona.json',
+  // Pass2 B22-H1: share-token signing secret + revocation epochs.
+  'data/.share-token-secret',
+  'data/share-token-epochs.json',
 ]);
 
 /** True when a /api/tools/file-read request must be refused: the path
@@ -439,6 +466,19 @@ export function projectSessionWriteDenied(relativePath: string, req: Request): b
   return !ensureSessionAccess(m[1], ownerKeyForPairing(resolvePairingId(req)));
 }
 
+/** Pass2 B01-M3: ownership check WITHOUT claiming — quota runs
+ * before the claim so an over-cap attempt leaves no registry
+ * record. Unclaimed (null owner) is not denied here; the claim
+ * after quota decides. */
+export function projectSessionWriteDeniedNoClaim(relativePath: string, req: Request): boolean {
+  const rel = (relativePath || '').replace(/\\/g, '/');
+  const m = rel.match(/^projects\/([^/]+)(?:\/|$)/);
+  if (!m) return false;
+  const owner = getSessionOwner(m[1]);
+  if (owner === null) return false;
+  return !ownerMatches(owner, ownerKeyForPairing(resolvePairingId(req)));
+}
+
 /** R2 C-1/L-7 (2026-12-02): true when a file-tool WRITE to `rel` must be
  * refused because the path is repo source outside any session project
  * dir and the caller is not the legacy owner. R1 H-2 confined
@@ -463,8 +503,8 @@ export function repoSourceWriteDenied(relativePath: string, req: Request): boole
  * firestore.rules / src/lib/firebase.ts are never the target. Callers
  * still check ensureSessionAccess on the raw id first. Exported for tests. */
 export function sessionProjectDir(sessionId: string): string {
-  const safeId = sessionId.replace(/[^a-zA-Z0-9_-]/g, '_');
-  return path.resolve(process.cwd(), 'projects', safeId);
+  // Pass2 B01-H1: the stem — sanitise-only split-brained dotted ids.
+  return path.resolve(process.cwd(), 'projects', projectDirStem(sessionId));
 }
 
 function bodyRecord(req: Request): Record<string, unknown> {
@@ -1137,10 +1177,15 @@ export async function startServer() {
     const hasBody = req.method !== 'GET' && req.method !== 'HEAD'
       && (req.headers['content-length'] !== undefined || req.headers['transfer-encoding'] !== undefined);
     if (!hasBody) { next(); return; }
+    // Pass2 B28-H2: large-body routes get 30 s, not 60 s.
+    const deadlinePath = normalizeRoutePath(req.originalUrl || '');
+    const deadlineMs = deadlinePath === '/api/tools/file-write'
+      || deadlinePath.endsWith('/restore-files') || deadlinePath === '/api/voice/transcribe'
+      ? 30_000 : 60_000;
     const timer = setTimeout(() => {
       if (!res.headersSent) res.status(408).json({ error: 'Request body took too long to arrive.' });
       req.destroy();
-    }, 60_000);
+    }, deadlineMs);
     timer.unref();
     req.once('end', () => clearTimeout(timer));
     req.once('close', () => clearTimeout(timer));
@@ -1158,12 +1203,186 @@ export async function startServer() {
     next();
   });
 
+  // Pass2 B28-H2: revocation + apiGuard run BEFORE body parsing —
+  // a refused request must not first allocate a parsed 2-10 MB body.
+  // (Route registrations stay after the parsers, so handlers still
+  // see parsed bodies.)
+  app.use('/api', toAsyncHandler(async (req, res, next) => {
+    // Pass2 B28-H1: normalised path (case/trailing-slash variants
+    // route to the same handlers and get the same verdict).
+    const url = normalizeRoutePath(req.originalUrl || '');
+    // R2-P3-S07-M1: POST /api/google/signin is exempt from the
+    // revocation refusal — its handler mints a fresh pairing for a
+    // revoked presentation (R2-P2-S07-M2), but the middleware used
+    // to 403 the known-revoked browser before that recovery ran.
+    const isGoogleSignin = req.method === 'POST' && url === '/api/google/signin';
+    if (url === '/api/auth' || url.startsWith('/api/auth/') || url === '/api/health' || isGoogleSignin) {
+      next();
+      return;
+    }
+    // R2-P2-S07-M1: concurrent, not sequential — a hung Firestore
+    // must not stack both registries' hydrate bounds on one request.
+    await Promise.all([ensurePairingRegistryReady(), ensureSessionOwnersReady()]);
+    if (isPairingRevoked(resolvePairingId(req))) {
+      res.status(403).json({ success: false, error: 'This browser pairing was revoked by the owner. Pair again to continue.' });
+      return;
+    }
+    next();
+  }));
+
+  const pairThrottle = new SlidingWindowBuckets();
+  const PAIR_THROTTLE_MAX = 10;
+  const PAIR_THROTTLE_WINDOW_MS = 10 * 60 * 1000;
+  function pairAttemptCheck(req: Request): { allowed: boolean; retryAfterSeconds: number } {
+    return pairThrottle.check([`ip:${throttleIpKey(req.ip)}`], PAIR_THROTTLE_MAX, PAIR_THROTTLE_WINDOW_MS);
+  }
+  // Pass2 B28-M1/M3: the IP half is a FIXED max*3 (presenting any
+  // 32-hex id used to multiply it 6x), the pairing bucket exists
+  // only for REGISTERED pairings, IPv6 aggregates to /64, and the
+  // owner skips the IP half (their pairing bucket still bounds
+  // them) so a NAT flood cannot lock the owner out.
+  function dualThrottleCheck(
+    buckets: SlidingWindowBuckets,
+    max: number,
+    windowMs: number,
+    req: Request,
+    cost: number = 1,
+    opts?: { pairKeyOverride?: string; ipBucketSuffix?: string },
+  ): { allowed: boolean; retryAfterSeconds: number } {
+    const pairingId = resolvePairingId(req);
+    const ipKey = `ip:${throttleIpKey(req.ip)}${opts?.ipBucketSuffix ?? ''}`;
+    const pairKey = opts?.pairKeyOverride
+      ?? (pairingId && isPairingRegistered(pairingId) ? `pair:${pairingId}` : null);
+    if (!pairKey) return buckets.check([ipKey], max * 3, windowMs, Date.now(), cost);
+    if (isOwnerRequest(req) && !opts?.pairKeyOverride) {
+      return buckets.check([pairKey], max, windowMs, Date.now(), cost);
+    }
+    return buckets.check([pairKey, ipKey], [max, max * 3], windowMs, Date.now(), cost);
+  }
+  // A28-H1/H3/H4/M5/M8 + A01-M2/M3: one coarse guard for the route
+  // families that had NO bucket (file mutation, live browser, chat
+  // starts, auth mints, owner-heavy, general API). Checked before
+  // identity/pool reads and before any claim/mint in the handlers.
+  const apiGuardBuckets = {
+    chat: new SlidingWindowBuckets(),
+    liveStart: new SlidingWindowBuckets(),
+    live: new SlidingWindowBuckets(2000),
+    writeFiles: new SlidingWindowBuckets(),
+    writeMeta: new SlidingWindowBuckets(),
+    authSignin: new SlidingWindowBuckets(),
+    authPair: new SlidingWindowBuckets(),
+    heavy: new SlidingWindowBuckets(),
+    generalGet: new SlidingWindowBuckets(2000),
+    generalPost: new SlidingWindowBuckets(2000),
+    health: new SlidingWindowBuckets(2000),
+    ready: new SlidingWindowBuckets(2000),
+  };
+  // Pass2 B28-M2: global per-family ceilings (owner bypasses — the
+  // reserve) so distributed IPs cannot multiply a family without
+  // bound. Generous vs single-IP maxima; they bind only floods.
+  const apiGuardGlobalBuckets = new SlidingWindowBuckets(64);
+  const API_GUARD_GLOBAL_MAX: Record<string, number> = {
+    chat: 240, liveStart: 120, live: 2400, writeFiles: 600, writeMeta: 600,
+    authSignin: 300, authPair: 300, heavy: 600, generalGet: 6000,
+    generalPost: 1500, health: 600, ready: 300,
+  };
+  function apiGuardLimit(req: Request): { buckets: SlidingWindowBuckets; max: number; family: string } {
+    // Pass2 B28-H1: classify on the NORMALISED path — Express
+    // routing is case-insensitive/trailing-slash tolerant and
+    // absolute-form targets route too, so raw-originalUrl matching
+    // let /API/CHAT or /api/gemini/chat/ fall into the general
+    // bucket (20/min chat became 300/min).
+    const url = normalizeRoutePath(req.originalUrl || req.url || '');
+    const method = req.method;
+    if (url === '/api/health') return { buckets: apiGuardBuckets.health, max: 120, family: 'health' };
+    if (url === '/api/ready') return { buckets: apiGuardBuckets.ready, max: 30, family: 'ready' };
+    if (url === '/api/gemini/chat' && method === 'POST') return { buckets: apiGuardBuckets.chat, max: 20, family: 'chat' };
+    if (url === '/api/browser/live/start') return { buckets: apiGuardBuckets.liveStart, max: 10, family: 'liveStart' };
+    if (url.startsWith('/api/browser/live/')) return { buckets: apiGuardBuckets.live, max: 240, family: 'live' };
+    if (
+      url.startsWith('/api/tools/file-') || url === '/api/tools/move-file'
+      || url === '/api/tools/list-dir' || url.endsWith('/restore-files')
+      || url.endsWith('/clone')
+    ) return { buckets: apiGuardBuckets.writeFiles, max: 60, family: 'writeFiles' };
+    if (
+      url === '/api/memory' || url.startsWith('/api/persona')
+      || url.startsWith('/api/chat-memory') || url.startsWith('/api/memory/')
+      || url.startsWith('/api/handoff')
+    ) return { buckets: apiGuardBuckets.writeMeta, max: 60, family: 'writeMeta' };
+    if (
+      url === '/api/google/signin' || url === '/api/google/disconnect'
+      || url === '/api/github/oauth/start' || url === '/api/github/oauth/callback'
+    ) return { buckets: apiGuardBuckets.authSignin, max: 30, family: 'authSignin' };
+    if (url.startsWith('/api/auth/')) {
+      return { buckets: apiGuardBuckets.authPair, max: 30, family: 'authPair' };
+    }
+    if (
+      url === '/api/github/sync' || url === '/api/tools/git-commit'
+      || url === '/api/tools/detect-secrets' || url === '/api/models/refresh'
+      || url.startsWith('/api/firebase/') || url.startsWith('/api/mcp/config')
+      || url === '/api/tools/restart-server' || url === '/api/tools/set-env-variable'
+      || url === '/api/tools/execute-sql-query' || url === '/api/tools/manage-task'
+      || url.startsWith('/api/cloud/sessions') || (url.startsWith('/api/skills') && method !== 'GET' && method !== 'HEAD')
+      || url === '/api/tools/claw-status' || url === '/api/memory/sync'
+    ) return { buckets: apiGuardBuckets.heavy, max: 60, family: 'heavy' };
+    return method === 'GET' || method === 'HEAD'
+      ? { buckets: apiGuardBuckets.generalGet, max: 1200, family: 'generalGet' }
+      : { buckets: apiGuardBuckets.generalPost, max: 300, family: 'generalPost' };
+  }
+  app.use('/api', (req, res, next) => {
+    const { buckets, max, family } = apiGuardLimit(req);
+    if (!isOwnerRequest(req)) {
+      const globalVerdict = apiGuardGlobalBuckets.check(
+        [`global:${family}`], API_GUARD_GLOBAL_MAX[family] ?? 1500, 60_000,
+      );
+      if (!globalVerdict.allowed) {
+        res.setHeader('Retry-After', String(globalVerdict.retryAfterSeconds));
+        res.status(429).json({ success: false, error: 'Server busy — please wait a minute and try again.', retryAfterSeconds: globalVerdict.retryAfterSeconds });
+        return;
+      }
+    }
+    const verdict = dualThrottleCheck(buckets, max, 60_000, req);
+    if (!verdict.allowed) {
+      res.setHeader('Retry-After', String(verdict.retryAfterSeconds));
+      res.status(429).json({ success: false, error: 'Too many requests — please wait a minute and try again.', retryAfterSeconds: verdict.retryAfterSeconds });
+      return;
+    }
+    next();
+  });
+  // R2P3-S22-L1/L2/L3: buckets for route families defined across the
+  // whole file (downloads and file lists register before the later
+  // exec/heavy buckets exist), so they live here next to
+  // dualThrottleCheck. All dual pairing+ip, fixed 1-minute windows.
+  // L1: github status/connection + deploy status each live-verify the
+  // caller's token (getAuthenticated) per hit — one shared 20/min
+  // bucket, checked before any token resolution.
+  const githubStatusThrottle = new SlidingWindowBuckets();
+  function githubStatusThrottleCheck(req: Request): { allowed: boolean; retryAfterSeconds: number } {
+    return dualThrottleCheck(githubStatusThrottle, 20, 60_000, req);
+  }
+  // L2: both project ZIP downloads stream a full archive per hit —
+  // the same 5/min heavy shape as backup, one shared bucket.
+  const downloadThrottle = new SlidingWindowBuckets();
+  function downloadThrottleCheck(req: Request): { allowed: boolean; retryAfterSeconds: number } {
+    return dualThrottleCheck(downloadThrottle, 5, 60_000, req);
+  }
+  // L3: both file-tree list routes walk a directory tree per hit —
+  // one shared 20/min bucket (the walks also carry entry budgets).
+  const fileListThrottle = new SlidingWindowBuckets();
+  function fileListThrottleCheck(req: Request): { allowed: boolean; retryAfterSeconds: number } {
+    return dualThrottleCheck(fileListThrottle, 20, 60_000, req);
+  }
+  const cancelThrottle = new SlidingWindowBuckets();
   // R2 MEMORY F5: the file-write route is the ONE route that
   // legitimately takes a large JSON body (a whole file's content on a
   // hand edit — up to a few MB). It gets its own 10 MB parser,
   // registered before the global one; body-parser skips the second
   // parse once req._body is set.
   app.post('/api/tools/file-write', largeBodyGuard, express.json({ limit: '10mb' }));
+  // Pass2 B22-M5: restore-files advertises a 4 MB cap — give it a
+  // parser that can actually carry it (the 2 MB global rejected
+  // legitimate restores first).
+  app.post('/api/projects/:id/restore-files', largeBodyGuard, express.json({ limit: '5mb' }));
   // R2 MEMORY F5: the old global limit was 50 MB — one oversized
   // body allocated a 50 MB string plus a parsed object graph (~2–3×
   // the JSON size) transiently, ~100–150 MB against ~174 MB of
@@ -1172,6 +1391,9 @@ export async function startServer() {
   // JPEG 0.85, typically 100–400 KB, worst case ~1 MB), live-tab
   // upload base64 (500 KB cap), cookie import text (200 KB cap).
   app.use(express.json({ limit: '2mb' }));
+  // Pass2 B28-L4: 5xx/error log lines are rate-limited with a
+  // suppressed-count summary (a flood used to bury the log).
+  const api5xxLog = makeLogLimiter((line: string) => console.error(line));
   // Pass1 A23-L1: every 429 carries Retry-After (+ retryAfterSeconds
   // in JSON bodies) so clients never guess backoff per endpoint.
   app.use((req, res, next) => {
@@ -1183,7 +1405,7 @@ export async function startServer() {
     res.json = ((body: unknown) => {
       if (res.statusCode >= 500) {
         const errText = isRecord(body) && typeof body.error === 'string' ? body.error : '';
-        console.error(`[api-5xx] ${req.method} ${req.path} ${String(res.statusCode)} req=${requestId} ${scrubKeyMaterial(errText).slice(0, 300)}`);
+        api5xxLog(`[api-5xx] ${req.method} ${req.path} ${String(res.statusCode)} req=${requestId} ${scrubKeyMaterial(errText).slice(0, 300)}`);
       }
       if (res.statusCode === 429 && !res.getHeader('Retry-After')) {
         res.setHeader('Retry-After', '60');
@@ -1195,6 +1417,7 @@ export async function startServer() {
     }) as typeof res.json;
     next();
   });
+
 
   // SERVER LOCK REMOVED (2026-12-05, user order "হ্যাঁ, তালা খুলে দাও"):
   // /api/* is now public — no per-install token, no lock screen. The
@@ -1230,28 +1453,6 @@ export async function startServer() {
   // slips past this gate and a first-use claim can hand a stranger's
   // session to the legacy owner. A no-op once hydrated (or with no
   // cloud mirror), the same lazy-retry shape as the cookie routes.
-  app.use('/api', toAsyncHandler(async (req, res, next) => {
-    const url = req.originalUrl || '';
-    // R2-P3-S07-M1: POST /api/google/signin is exempt from the
-    // revocation refusal — its handler mints a fresh pairing for a
-    // revoked presentation (R2-P2-S07-M2), but the middleware used
-    // to 403 the known-revoked browser before that recovery ran.
-    const isGoogleSignin = req.method === 'POST'
-      && (url === '/api/google/signin' || url.startsWith('/api/google/signin?'));
-    if (url.startsWith('/api/auth/') || url === '/api/health' || url.startsWith('/api/health?') || isGoogleSignin) {
-      next();
-      return;
-    }
-    // R2-P2-S07-M1: concurrent, not sequential — a hung Firestore
-    // must not stack both registries' hydrate bounds on one request.
-    await Promise.all([ensurePairingRegistryReady(), ensureSessionOwnersReady()]);
-    if (isPairingRevoked(resolvePairingId(req))) {
-      res.status(403).json({ success: false, error: 'This browser pairing was revoked by the owner. Pair again to continue.' });
-      return;
-    }
-    next();
-  }));
-
   // Pair / unpair the browser (SERVER LOCK REMOVED 2026-12-05, user
   // order: the token check below can no longer succeed — the server
   // never initialises a token — so POST /api/auth/pair stays callable
@@ -1277,103 +1478,6 @@ export async function startServer() {
   // refresh on hit, bounded map) and the IP half gets a multiple of
   // the pairing max so CGNAT/campus-NAT neighbours do not spend each
   // other's budget; pairing rotation still cannot reset the IP half.
-  const pairThrottle = new SlidingWindowBuckets();
-  const PAIR_THROTTLE_MAX = 10;
-  const PAIR_THROTTLE_WINDOW_MS = 10 * 60 * 1000;
-  function pairAttemptCheck(req: Request): { allowed: boolean; retryAfterSeconds: number } {
-    return pairThrottle.check([`ip:${req.ip || 'unknown'}`], PAIR_THROTTLE_MAX, PAIR_THROTTLE_WINDOW_MS);
-  }
-  function dualThrottleCheck(
-    buckets: SlidingWindowBuckets,
-    max: number,
-    windowMs: number,
-    req: Request,
-    cost: number = 1,
-  ): { allowed: boolean; retryAfterSeconds: number } {
-    const pairingId = resolvePairingId(req);
-    const ipKey = `ip:${req.ip || 'unknown'}`;
-    if (!pairingId) return buckets.check([ipKey], max, windowMs, Date.now(), cost);
-    return buckets.check([`pair:${pairingId}`, ipKey], [max, max * 6], windowMs, Date.now(), cost);
-  }
-  // A28-H1/H3/H4/M5/M8 + A01-M2/M3: one coarse guard for the route
-  // families that had NO bucket (file mutation, live browser, chat
-  // starts, auth mints, owner-heavy, general API). Checked before
-  // identity/pool reads and before any claim/mint in the handlers.
-  const apiGuardBuckets = {
-    chat: new SlidingWindowBuckets(),
-    liveStart: new SlidingWindowBuckets(),
-    live: new SlidingWindowBuckets(),
-    write: new SlidingWindowBuckets(),
-    auth: new SlidingWindowBuckets(),
-    heavy: new SlidingWindowBuckets(),
-    general: new SlidingWindowBuckets(),
-    health: new SlidingWindowBuckets(),
-  };
-  function apiGuardLimit(req: Request): { buckets: SlidingWindowBuckets; max: number } {
-    const url = (req.originalUrl || req.url || '').split('?')[0];
-    const method = req.method;
-    if (url === '/api/health') return { buckets: apiGuardBuckets.health, max: 120 };
-    if (url === '/api/ready') return { buckets: apiGuardBuckets.health, max: 30 };
-    if (url === '/api/gemini/chat' && method === 'POST') return { buckets: apiGuardBuckets.chat, max: 20 };
-    if (url === '/api/browser/live/start') return { buckets: apiGuardBuckets.liveStart, max: 10 };
-    if (url.startsWith('/api/browser/live/')) return { buckets: apiGuardBuckets.live, max: 240 };
-    if (
-      url.startsWith('/api/tools/file-') || url === '/api/tools/move-file'
-      || url === '/api/tools/list-dir' || url.endsWith('/restore-files')
-      || url.endsWith('/clone') || url === '/api/memory'
-      || url.startsWith('/api/persona') || url.startsWith('/api/chat-memory') || url.startsWith('/api/memory/')
-      || url.startsWith('/api/handoff')
-    ) return { buckets: apiGuardBuckets.write, max: 60 };
-    if (
-      url.startsWith('/api/auth/') || url === '/api/google/signin'
-      || url === '/api/google/disconnect' || url === '/api/github/oauth/start'
-      || url === '/api/github/oauth/callback'
-    ) return { buckets: apiGuardBuckets.auth, max: 30 };
-    if (
-      url === '/api/github/sync' || url === '/api/tools/git-commit'
-      || url === '/api/tools/detect-secrets' || url === '/api/models/refresh'
-      || url.startsWith('/api/firebase/') || url.startsWith('/api/mcp/config')
-      || url === '/api/tools/restart-server' || url === '/api/tools/set-env-variable'
-      || url === '/api/tools/execute-sql-query' || url === '/api/tools/manage-task'
-      || url.startsWith('/api/cloud/sessions') || (url.startsWith('/api/skills') && method !== 'GET' && method !== 'HEAD')
-      || url === '/api/tools/claw-status' || url === '/api/memory/sync'
-    ) return { buckets: apiGuardBuckets.heavy, max: 60 };
-    return { buckets: apiGuardBuckets.general, max: method === 'GET' || method === 'HEAD' ? 1200 : 300 };
-  }
-  app.use('/api', (req, res, next) => {
-    const { buckets, max } = apiGuardLimit(req);
-    const verdict = dualThrottleCheck(buckets, max, 60_000, req);
-    if (!verdict.allowed) {
-      res.setHeader('Retry-After', String(verdict.retryAfterSeconds));
-      res.status(429).json({ success: false, error: 'Too many requests — please wait a minute and try again.', retryAfterSeconds: verdict.retryAfterSeconds });
-      return;
-    }
-    next();
-  });
-  // R2P3-S22-L1/L2/L3: buckets for route families defined across the
-  // whole file (downloads and file lists register before the later
-  // exec/heavy buckets exist), so they live here next to
-  // dualThrottleCheck. All dual pairing+ip, fixed 1-minute windows.
-  // L1: github status/connection + deploy status each live-verify the
-  // caller's token (getAuthenticated) per hit — one shared 20/min
-  // bucket, checked before any token resolution.
-  const githubStatusThrottle = new SlidingWindowBuckets();
-  function githubStatusThrottleCheck(req: Request): { allowed: boolean; retryAfterSeconds: number } {
-    return dualThrottleCheck(githubStatusThrottle, 20, 60_000, req);
-  }
-  // L2: both project ZIP downloads stream a full archive per hit —
-  // the same 5/min heavy shape as backup, one shared bucket.
-  const downloadThrottle = new SlidingWindowBuckets();
-  function downloadThrottleCheck(req: Request): { allowed: boolean; retryAfterSeconds: number } {
-    return dualThrottleCheck(downloadThrottle, 5, 60_000, req);
-  }
-  // L3: both file-tree list routes walk a directory tree per hit —
-  // one shared 20/min bucket (the walks also carry entry budgets).
-  const fileListThrottle = new SlidingWindowBuckets();
-  function fileListThrottleCheck(req: Request): { allowed: boolean; retryAfterSeconds: number } {
-    return dualThrottleCheck(fileListThrottle, 20, 60_000, req);
-  }
-  const cancelThrottle = new SlidingWindowBuckets();
   app.post('/api/auth/pair', toAsyncHandler(async (req, res) => {
     const pairVerdict = pairAttemptCheck(req);
     if (!pairVerdict.allowed) {
@@ -1554,7 +1658,11 @@ export async function startServer() {
       try {
         const profile = await verifyFirebaseIdToken(authHeader.slice('Bearer '.length).trim());
         return { uid: profile.uid, isAdmin: roleForEmail(profile.email, profile.email_verified) === 'admin' };
-      } catch { /* stale token — pairing-slot identity below */ }
+      } catch {
+        // Pass2 B01-L8: a presented-but-invalid Bearer must not fall
+        // back to the pairing slot's (possibly admin) identity.
+        return { uid: null, isAdmin: false };
+      }
     }
     if (pairingId) {
       try {
@@ -1656,7 +1764,10 @@ export async function startServer() {
         const profile = await verifyFirebaseIdToken(authHeader.slice('Bearer '.length).trim());
         uid = profile.uid;
         isAdmin = roleForEmail(profile.email, profile.email_verified) === 'admin';
-      } catch { /* stale token — pairing-slot identity below */ }
+      } catch {
+        // Pass2 B01-L8: invalid Bearer — no slot fallback (fail closed).
+        return 'unknown';
+      }
     }
     if (!uid && pairingId) {
       try {
@@ -1729,12 +1840,13 @@ export async function startServer() {
     const pairingId = resolvePairingId(req);
     let uid: string | null = null;
     const authHeader = req.headers.authorization;
+    let bearerInvalid = false;
     if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
       try {
         uid = (await verifyFirebaseIdToken(authHeader.slice('Bearer '.length).trim())).uid;
-      } catch { /* stale token — pairing-slot identity below */ }
+      } catch { bearerInvalid = true; /* Pass2 B01-L8: no slot fallback */ }
     }
-    if (!uid && pairingId) {
+    if (!uid && !bearerInvalid && pairingId) {
       try {
         uid = (await getGoogleIdentity(pairingId))?.uid ?? null;
       } catch { /* status stays pairing/IP-scoped */ }
@@ -1994,8 +2106,12 @@ export async function startServer() {
     const projectsRoot = path.resolve(process.cwd(), 'projects');
     const segment = path.relative(projectsRoot, filePath).split(path.sep).filter(Boolean)[0];
     if (lower.endsWith('.js') || lower.endsWith('.mjs')) {
-      // A22-H1: SW scope confined to its own session dir, never '/'.
-      if (segment) res.setHeader('Service-Worker-Allowed', `/projects/${segment}/`);
+      // A22-H1 + Pass2 B22-L4: SW scope confined to its own session
+      // dir, never '/'; only a plain dir-name segment is trusted in
+      // the header value.
+      if (segment && /^[A-Za-z0-9_-]+$/.test(segment)) {
+        res.setHeader('Service-Worker-Allowed', `/projects/${encodeURIComponent(segment)}/`);
+      }
       res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
     } else if (lower.endsWith('.webmanifest') || lower.endsWith('manifest.json')) {
       res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
@@ -2005,14 +2121,80 @@ export async function startServer() {
   }
   // A22-M4: static mounts get a generous dual bucket (asset bursts
   // are legitimate; unbounded re-fetch loops are not).
-  const staticThrottle = new SlidingWindowBuckets();
+  const staticThrottle = new SlidingWindowBuckets(2000);
   function staticThrottleGuard(req: Request, res: Response, next: NextFunction): void {
-    const verdict = dualThrottleCheck(staticThrottle, 1200, 60_000, req);
+    // Pass2 B22-L6: share-link traffic keys on the shared segment
+    // (a popular link's viewers do not drain each other's IP
+    // bucket), and anonymous traffic uses its own IP bucket so a
+    // NAT flood cannot consume paired users' budget.
+    const segMatch = /^\/([^/]+)/.exec(req.path || '');
+    const segment = segMatch?.[1];
+    const hasShare = typeof req.query.share === 'string'
+      || (segment !== undefined && (req.headers.cookie || '').includes(`nexus_share_`));
+    let verdict: { allowed: boolean; retryAfterSeconds: number };
+    if (hasShare && segment) {
+      verdict = staticThrottle.check([`share:${segment}`], 1200, 60_000);
+    } else if (!resolvePairingId(req)) {
+      verdict = dualThrottleCheck(staticThrottle, 1200, 60_000, req, 1, { ipBucketSuffix: ':anon' });
+    } else {
+      verdict = dualThrottleCheck(staticThrottle, 1200, 60_000, req);
+    }
     if (!verdict.allowed) {
       res.setHeader('Retry-After', String(verdict.retryAfterSeconds));
       res.status(429).send('Too many requests');
       return;
     }
+    next();
+  }
+  // Pass2 B28-H4: static byte budget — request-count buckets let a
+  // caller pull unbounded bytes (range requests included). Bytes
+  // actually written are charged per pairing/IP per minute; a
+  // caller already over budget is refused before serving.
+  const staticByteWindows = new Map<string, { windowStart: number; bytes: number }>();
+  function staticByteBudgetGuard(req: Request, res: Response, next: NextFunction): void {
+    if (isOwnerRequest(req)) { next(); return; }
+    const pairingId = resolvePairingId(req);
+    const keys: Array<{ key: string; max: number }> = [
+      { key: `ip:${throttleIpKey(req.ip)}`, max: 384 * 1024 * 1024 },
+    ];
+    if (pairingId && isPairingRegistered(pairingId)) {
+      keys.push({ key: `pair:${pairingId}`, max: 128 * 1024 * 1024 });
+    }
+    const now = Date.now();
+    for (const { key, max } of keys) {
+      const w = staticByteWindows.get(key);
+      if (w && now - w.windowStart < 60_000 && w.bytes >= max) {
+        res.setHeader('Retry-After', String(Math.max(1, Math.ceil((w.windowStart + 60_000 - now) / 1000))));
+        res.status(429).send('Too many bytes — please wait a minute and try again.');
+        return;
+      }
+    }
+    const charge = (chunk: unknown): void => {
+      const n = typeof chunk === 'string' ? Buffer.byteLength(chunk)
+        : Buffer.isBuffer(chunk) ? chunk.length
+        : chunk instanceof Uint8Array ? chunk.byteLength : 0;
+      if (n <= 0) return;
+      const at = Date.now();
+      for (const { key } of keys) {
+        let w = staticByteWindows.get(key);
+        if (!w || at - w.windowStart >= 60_000) {
+          w = { windowStart: at, bytes: 0 };
+          staticByteWindows.set(key, w);
+        }
+        w.bytes += n;
+      }
+      if (staticByteWindows.size > 5000) staticByteWindows.clear();
+    };
+    const origWrite = res.write.bind(res) as (...args: unknown[]) => boolean;
+    const origEnd = res.end.bind(res) as (...args: unknown[]) => Response;
+    res.write = ((chunk: unknown, ...rest: unknown[]) => {
+      charge(chunk);
+      return origWrite(chunk, ...rest);
+    }) as typeof res.write;
+    res.end = ((chunk?: unknown, ...rest: unknown[]) => {
+      if (chunk !== undefined && typeof chunk !== 'function') charge(chunk);
+      return origEnd(chunk, ...rest);
+    }) as typeof res.end;
     next();
   }
   // A22-H3: signed expiring share tokens (see POST share-token).
@@ -2050,10 +2232,43 @@ export async function startServer() {
     }
     return null;
   }
+  // Pass2 B22-M2: per-segment share-token revocation epochs.
+  let shareEpochsCache: Record<string, number> | null = null;
+  function shareEpochs(): Record<string, number> {
+    if (shareEpochsCache) return shareEpochsCache;
+    try {
+      const parsed: unknown = JSON.parse(readFileSync(path.join(process.cwd(), 'data', 'share-token-epochs.json'), 'utf-8'));
+      shareEpochsCache = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? Object.fromEntries(Object.entries(parsed as Record<string, unknown>)
+          .filter(([, v]) => typeof v === 'number' && Number.isInteger(v) && v >= 0)) as Record<string, number>
+        : {};
+    } catch {
+      shareEpochsCache = {};
+    }
+    return shareEpochsCache;
+  }
+  function shareEpochFor(segment: string): number {
+    return shareEpochs()[segment] ?? 0;
+  }
+  function bumpShareEpoch(segment: string): number {
+    const epochs = shareEpochs();
+    epochs[segment] = (epochs[segment] ?? 0) + 1;
+    try {
+      mkdirSync(path.join(process.cwd(), 'data'), { recursive: true });
+      writeFileSync(path.join(process.cwd(), 'data', 'share-token-epochs.json'), JSON.stringify(epochs), { mode: 0o600 });
+    } catch { /* in-memory epoch still revokes this boot */ }
+    return epochs[segment];
+  }
   // A22-M1: /generated guard — decoded-path canonical confinement +
   // forbidden basenames + isolation headers (ownership remains
   // unguessable-name based; see audit report deferral).
-  app.use('/generated', staticThrottleGuard, (req, res, next) => {
+  app.use('/generated', staticThrottleGuard, staticByteBudgetGuard, toAsyncHandler(async (req, res, next) => {
+    // Pass2 B22-M8: a revoked pairing loses /generated too.
+    await ensurePairingRegistryReady();
+    if (isPairingRevoked(resolvePairingId(req))) {
+      res.status(403).send('Access denied');
+      return;
+    }
     const decoded = decodeStaticPath(req.path || '');
     if (!decoded.ok || isForbiddenProjectFile(decoded.path)) {
       res.status(403).send('Access denied');
@@ -2072,7 +2287,7 @@ export async function startServer() {
     }
     setStaticIsolationHeaders(res);
     next();
-  });
+  }));
   app.use('/generated', express.static(path.join(process.cwd(), 'public', 'generated'), { setHeaders: generatedStaticSetHeaders }));
 
   // C1 (2026-12-02): /projects used to be served with NO auth — anyone with the
@@ -2084,7 +2299,7 @@ export async function startServer() {
   // handler runs — the fallback's deny check alone is not enough
   // (google-services.json / *.pem / *.key came back 200). Reject
   // forbidden files here so neither layer can serve them.
-  app.use('/projects', staticThrottleGuard, (req, res, next) => {
+  app.use('/projects', staticThrottleGuard, staticByteBudgetGuard, (req, res, next) => {
     // A22-C1: judge the DECODED path express.static will serve —
     // percent-encoding used to defeat ownership, the secret
     // deny-list and symlink confinement in one move.
@@ -2168,6 +2383,15 @@ export async function startServer() {
     } catch { /* missing target — static/fallback answer 404 */ }
     const segment = segments[0];
     if (!segment) {
+      // Pass2 B22-H2: bare /projects is the legacy root site — it
+      // was served to anyone (incl. revoked pairings). It is
+      // legacy-owned like root files: owner pool only.
+      await Promise.all([ensurePairingRegistryReady(), ensureSessionOwnersReady()]);
+      if (isPairingRevoked(resolvePairingId(req))
+        || !ownerMatches('legacy', ownerKeyForPairing(resolvePairingId(req)))) {
+        res.status(403).send('Access denied');
+        return;
+      }
       next();
       return;
     }
@@ -2185,26 +2409,31 @@ export async function startServer() {
     // session's project files indefinitely, and ownerMatches read a
     // stale isOwner cache.
     await Promise.all([ensurePairingRegistryReady(), ensureSessionOwnersReady()]);
-    if (isPairingRevoked(resolvePairingId(req))) {
+    const callerKey = ownerKeyForPairing(resolvePairingId(req));
+    // A22-H3 + Pass2 B22-M2: a valid signed share token for this
+    // exact segment, bound to its recorded owner + revocation
+    // epoch, grants read access; redeeming it sets a path-scoped
+    // cookie (remaining token life, Secure on https) so
+    // subresources load. A revoked pairing holding a valid share
+    // link may still read through the link.
+    const shareSegment = segments[0];
+    const shareToken = shareSegment ? shareTokenFromRequest(req, shareSegment) : null;
+    const shareOwner = shareSegment ? (getSessionOwner(shareSegment) ?? 'legacy') : 'legacy';
+    const shareOk = Boolean(shareSegment && shareToken
+      && verifyShareToken(shareTokenSecret(), shareSegment, shareToken, Date.now(), shareOwner, shareEpochFor(shareSegment))
+      && segments.every((seg) => !seg || seg === shareSegment));
+    if (isPairingRevoked(resolvePairingId(req)) && !shareOk) {
       res.status(403).send('Access denied');
       return;
     }
-    const callerKey = ownerKeyForPairing(resolvePairingId(req));
-    // A22-H3: a valid signed share token for this exact segment
-    // grants read access (share links for non-legacy projects);
-    // redeeming it sets a path-scoped cookie so subresources load.
-    const shareSegment = segments[0];
-    const shareToken = shareSegment ? shareTokenFromRequest(req, shareSegment) : null;
-    const shareOk = Boolean(shareSegment && shareToken
-      && verifyShareToken(shareTokenSecret(), shareSegment, shareToken)
-      && segments.every((seg) => !seg || seg === shareSegment));
     if (shareOk && shareSegment && shareToken && typeof req.query.share === 'string') {
+      const exp = shareTokenExpiry(shareToken);
       res.cookie(shareCookieName(shareSegment), shareToken, {
         httpOnly: true,
         sameSite: 'lax',
-        secure: (req.headers['x-forwarded-proto'] === 'https') || req.protocol === 'https',
+        secure: requestIsHttps(req),
         path: `/projects/${shareSegment}/`,
-        maxAge: 7 * 24 * 60 * 60 * 1000,
+        maxAge: exp ? Math.max(0, exp - Date.now()) : 0,
       });
     }
     for (const seg of segments) {
@@ -2269,6 +2498,22 @@ export async function startServer() {
       || requestedFile.endsWith('/index.html')
       || requestedFile.endsWith('/');
     if (!isIndexRequest) {
+      // Pass2 B22-M6: SPA client routes — an extensionless missing
+      // path under an existing project serves that project's index
+      // (the router takes over), instead of a bare 404.
+      const seg = requestedFile.split('/')[0];
+      const lastSeg = requestedFile.split('/').pop() || '';
+      if (seg && !lastSeg.includes('.')) {
+        const projectIndex = path.join(projectsRoot, seg, 'index.html');
+        try {
+          const st = await fs.stat(projectIndex);
+          if (st.isFile()) {
+            setProjectFileHeaders(res, projectIndex);
+            res.sendFile(projectIndex);
+            return;
+          }
+        } catch { /* no project index — 404 below */ }
+      }
       return res.status(404).send('Project file not found');
     }
 
@@ -2280,7 +2525,9 @@ export async function startServer() {
     // H47 (round-2): the marker below lets verify_live_preview tell this
     // built-in placeholder apart from a real build — without it, the ready
     // page (HTTP 200, valid HTML) verified as a working site.
-    res.send(`<!DOCTYPE html>
+    // Pass2 B22-M6: a missing index is a 404 (body still renders in
+    // the preview iframe), not a 200 placeholder.
+    res.status(404).send(`<!DOCTYPE html>
 <!-- nexus-built-in-ready-page -->
 <html lang="en">
 <head><meta charset="UTF-8"><style>body{margin:0;font-family:system-ui,sans-serif;background:#020617;color:#f1f5f9;display:flex;min-height:100vh;align-items:center;justify-content:center}.card{max-width:28rem;background:#0f172a;border:1px solid #1e293b;border-radius:1.5rem;padding:2rem;text-align:center}</style></head>
@@ -2398,14 +2645,19 @@ export async function startServer() {
         let hasOwnKeys = clientKeys.some((k) => k.isActive && typeof k.apiKey === 'string' && k.apiKey.trim() !== '')
           || (isOwner && Boolean(process.env.GEMINI_API_KEY) && parsed.preferOnlyCustomKeys !== true);
         if (!isOwner) {
+          let bearerInvalid = false;
           if (bearerToken) {
             try {
               const profile = await verifyFirebaseIdToken(bearerToken);
               uid = profile.uid;
               isAdmin = roleForEmail(profile.email, profile.email_verified) === 'admin';
-            } catch { /* stale token — pairing-slot identity below */ }
+            } catch {
+              // Pass2 B01-L8: invalid Bearer — never the slot identity.
+              bearerInvalid = true;
+              eligibilityUnknown = true;
+            }
           }
-          if (!uid && pairingId) {
+          if (!uid && !bearerInvalid && pairingId) {
             try {
               const identity = await getGoogleIdentity(pairingId);
               if (identity) {
@@ -2765,7 +3017,37 @@ export async function startServer() {
   // cache per pairing for 5 min (frame/input routes are frequent);
   // registration/revocation are re-checked on every request, and
   // negatives are never cached (adding a key unlocks at once).
-  const liveGateCache = new Map<string, number>();
+  // Pass2 B01-L6/B28-L5: positive verdicts cache 60 s (was 5 min),
+  // negatives 30 s (were uncached — every denied poll re-read the
+  // identity + pool), and secrets/sign-in/disconnect invalidate.
+  const liveGateCache = new Map<string, { until: number; verdict: 'allow' | 'deny' }>();
+  function invalidateLiveGate(pairingId?: string | null): void {
+    if (pairingId) liveGateCache.delete(pairingId);
+    else liveGateCache.clear();
+  }
+  // Pass2 B28-M9: coalesce concurrent frame/snapshot/text reads per
+  // session (250 ms frame cache) — polling multiplied worker load.
+  const liveReadInflight = new Map<string, Promise<unknown>>();
+  const liveFrameCache = new Map<string, { at: number; value: unknown }>();
+  async function liveReadCoalesced<T>(key: string, fn: () => Promise<T>, cacheMs: number = 0): Promise<T> {
+    if (cacheMs > 0) {
+      const hit = liveFrameCache.get(key);
+      if (hit && Date.now() - hit.at < cacheMs) return hit.value as T;
+    }
+    const existing = liveReadInflight.get(key);
+    if (existing) return existing as Promise<T>;
+    const promise = fn().then((value) => {
+      if (cacheMs > 0) {
+        if (liveFrameCache.size > 64) liveFrameCache.clear();
+        liveFrameCache.set(key, { at: Date.now(), value });
+      }
+      return value;
+    }).finally(() => {
+      if (liveReadInflight.get(key) === promise) liveReadInflight.delete(key);
+    });
+    liveReadInflight.set(key, promise);
+    return promise;
+  }
   const liveStartThrottle = new SlidingWindowBuckets();
   const liveHeavyThrottle = new SlidingWindowBuckets();
   const liveKeepaliveThrottle = new SlidingWindowBuckets();
@@ -2775,13 +3057,33 @@ export async function startServer() {
   let liveStartsInFlight = 0;
   app.use('/api/browser/live', toAsyncHandler(async (req, res, next) => {
     res.setHeader('Cache-Control', 'no-store');
+    // Pass2 B28-L5/H1: throttles BEFORE the gate's identity/pool
+    // reads, classified on the normalised subpath (/start/ and
+    // /START used to classify as read=600 instead of start=10).
+    const subPath = normalizeRoutePath(req.originalUrl || '')
+      .replace(/^\/api\/browser\/live/, '') || '/';
+    const throttle = subPath === '/start'
+      ? dualThrottleCheck(liveStartThrottle, 10, 60_000, req)
+      : ((subPath === '/google-cookies' || subPath === '/site-cookies') && req.method !== 'GET') || subPath === '/pdf' || subPath.startsWith('/downloads/')
+        ? dualThrottleCheck(liveHeavyThrottle, 5, 60_000, req)
+        : subPath === '/keepalive'
+          ? dualThrottleCheck(liveKeepaliveThrottle, 12, 60_000, req)
+          : subPath === '/stream'
+            ? dualThrottleCheck(liveStreamThrottle, 20, 60_000, req)
+            : subPath === '/action' || subPath === '/input' || subPath === '/upload'
+              ? dualThrottleCheck(liveInputThrottle, 900, 60_000, req)
+              : dualThrottleCheck(liveReadThrottle, 600, 60_000, req);
+    if (!throttle.allowed) {
+      res.setHeader('Retry-After', String(throttle.retryAfterSeconds));
+      return res.status(429).json({ success: false, error: 'Too many live browser requests — please wait a minute and try again.' });
+    }
     await ensureLiveSessionOwnersReady();
     await ensurePairingRegistryReady();
     if (!isOwnerRequest(req)) {
       const pairingId = resolvePairingId(req);
       const registered = pairingId !== null
         && !isPairingRevoked(pairingId)
-        && listPairings().some((entry) => entry.id === pairingId);
+        && isPairingRegistered(pairingId);
       if (!registered) {
         return res.status(403).json({
           success: false,
@@ -2789,12 +3091,17 @@ export async function startServer() {
           error: 'লাইভ ব্রাউজার শুধু মালিক ও নিজের API key থাকা ব্যবহারকারীর জন্য — Keys ট্যাবে নিজের ফ্রি API key যোগ করুন। (Live browser needs your own API key — add one in the Keys tab.)',
         });
       }
-      const cachedUntil = liveGateCache.get(pairingId as string) ?? 0;
-      if (cachedUntil <= Date.now()) {
+      const cached = liveGateCache.get(pairingId as string);
+      if (!cached || cached.until <= Date.now()) {
         const verdict = await ownKeyGateVerdict(req);
         if (verdict === 'unknown') {
           return res.status(503).json({ success: false, code: 'LIVE_BROWSER_GATE_UNAVAILABLE', error: 'Could not verify your keys — please try again.' });
         }
+        if (liveGateCache.size > 1000) liveGateCache.clear();
+        liveGateCache.set(pairingId as string, {
+          until: Date.now() + (verdict === 'allow' ? 60_000 : 30_000),
+          verdict,
+        });
         if (verdict === 'deny') {
           return res.status(403).json({
             success: false,
@@ -2802,28 +3109,13 @@ export async function startServer() {
             error: 'লাইভ ব্রাউজার শুধু মালিক ও নিজের API key থাকা ব্যবহারকারীর জন্য — Keys ট্যাবে নিজের ফ্রি API key যোগ করুন। (Live browser needs your own API key — add one in the Keys tab.)',
           });
         }
-        if (liveGateCache.size > 1000) liveGateCache.clear();
-        liveGateCache.set(pairingId as string, Date.now() + 5 * 60 * 1000);
+      } else if (cached.verdict === 'deny') {
+        return res.status(403).json({
+          success: false,
+          code: 'LIVE_BROWSER_OWN_KEY_REQUIRED',
+          error: 'লাইভ ব্রাউজার শুধু মালিক ও নিজের API key থাকা ব্যবহারকারীর জন্য — Keys ট্যাবে নিজের ফ্রি API key যোগ করুন। (Live browser needs your own API key — add one in the Keys tab.)',
+        });
       }
-    }
-    // Pass1 A07-H2: dual pairing+IP throttles by route weight. Wake
-    // loops, pool exhaustion and large-transfer hogging were
-    // unbounded; input/read caps stay generous for panel polling.
-    const path = req.path;
-    const throttle = path === '/start'
-      ? dualThrottleCheck(liveStartThrottle, 10, 60_000, req)
-      : ((path === '/google-cookies' || path === '/site-cookies') && req.method !== 'GET') || path === '/pdf' || path.startsWith('/downloads/')
-        ? dualThrottleCheck(liveHeavyThrottle, 5, 60_000, req)
-        : path === '/keepalive'
-          ? dualThrottleCheck(liveKeepaliveThrottle, 12, 60_000, req)
-          : path === '/stream'
-            ? dualThrottleCheck(liveStreamThrottle, 20, 60_000, req)
-            : path === '/action' || path === '/input' || path === '/upload'
-              ? dualThrottleCheck(liveInputThrottle, 900, 60_000, req)
-              : dualThrottleCheck(liveReadThrottle, 600, 60_000, req);
-    if (!throttle.allowed) {
-      res.setHeader('Retry-After', String(throttle.retryAfterSeconds));
-      return res.status(429).json({ success: false, error: 'Too many live browser requests — please wait a minute and try again.' });
     }
     next();
   }));
@@ -3020,7 +3312,7 @@ export async function startServer() {
       if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
         return res.status(403).json({ success: false, error: 'এই লাইভ ব্রাউজার সেশনটি অন্য ব্রাউজারের — নিজের ব্রাউজার থেকে আবার খুলুন।' });
       }
-      const frame = await getLiveFrame(sessionId);
+      const frame = await liveReadCoalesced(`frame:${sessionId}`, () => getLiveFrame(sessionId), 250);
       // R1 L5: the worker frame endpoint returns raw JPEG bytes, so it
       // carries no dimensions — the route no longer promises width /
       // height it never fills (the WS screencast path still carries
@@ -3049,7 +3341,7 @@ export async function startServer() {
       if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
         return res.status(403).json({ success: false, error: 'এই লাইভ ব্রাউজার সেশনটি অন্য ব্রাউজারের — নিজের ব্রাউজার থেকে আবার খুলুন।' });
       }
-      const snapshot = await getLiveSnapshot(sessionId);
+      const snapshot = await liveReadCoalesced(`snapshot:${sessionId}`, () => getLiveSnapshot(sessionId));
       // Pass1 A07-L12: cap at the HTTP layer (worker body already
       // capped; the panel gets a truncation flag, not 256 KB).
       const aria = typeof snapshot.ariaSnapshot === 'string' ? snapshot.ariaSnapshot : '';
@@ -3183,7 +3475,7 @@ export async function startServer() {
       if (!canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))) {
         return res.status(403).json({ success: false, error: 'এই লাইভ ব্রাউজার সেশনটি অন্য ব্রাউজারের — নিজের ব্রাউজার থেকে আবার খুলুন।' });
       }
-      const page = await livePageText(sessionId);
+      const page = await liveReadCoalesced(`text:${sessionId}`, () => livePageText(sessionId));
       res.json({ success: true, ...page });
     } catch (err: unknown) {
       if (isWorkerSessionGoneError(err)) {
@@ -4251,6 +4543,13 @@ export async function startServer() {
       // is never throttled.
       const newKeyCount = keys.filter((k) => { const v = (k.apiKey || '').trim(); return Boolean(v) && !knownValues.has(`${k.provider}\u0000${v}`); }).length;
       const hasNewKey = newKeyCount > 0;
+      if (!hasNewKey) {
+        const saveThrottle = dualThrottleCheck(secretsSaveThrottle, 30, 60_000, req);
+        if (!saveThrottle.allowed) {
+          res.setHeader('Retry-After', String(saveThrottle.retryAfterSeconds));
+          return res.status(429).json({ error: 'Too many key saves — please wait a minute and try again.' });
+        }
+      }
       let releaseVerifyLoop: (() => void) | null = null;
       if (hasNewKey) {
         const throttle = batchVerifyThrottleCheck(req, newKeyCount);
@@ -4289,7 +4588,12 @@ export async function startServer() {
       const perProvider = new Map<string, number>();
       for (const k of merged) { if ((k.addedBy ?? null) === callerOwner || (googleSub && k.googleSub === googleSub)) perProvider.set(k.provider, (perProvider.get(k.provider) ?? 0) + 1); }
       if ([...perProvider.values()].some((n) => n > 50)) return res.status(400).json({ error: 'Too many keys for one provider — at most 50 per provider.' });
-      await saveSecrets(merged);
+      // Pass2 B28-M8: skip the whole-pool rewrite when nothing changed.
+      const stable = (list: KeyConfig[]): string => JSON.stringify(
+        [...list].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)),
+      );
+      if (stable(merged) !== stable(current)) await saveSecrets(merged);
+      invalidateLiveGate(resolvePairingId(req));
       // R2P2 S04 L6: keys saved via the secrets pool seed the catalog
       // too (debounced; only when a genuinely new key was saved).
       if (hasNewKey && accepted.length) {
@@ -4339,23 +4643,36 @@ export async function startServer() {
   // bulk paste of 50 still works, 500/min oracle does not).
   const batchVerifyThrottle = new SlidingWindowBuckets();
   function batchVerifyThrottleCheck(req: Request, keyCount: number): { allowed: boolean; retryAfterSeconds: number } {
-    return dualThrottleCheck(batchVerifyThrottle, 120, 60_000, req, Math.max(1, keyCount));
+    // Pass2 B28-M8/L1: charge at most the per-request verify cap.
+    return dualThrottleCheck(batchVerifyThrottle, 120, 60_000, req, Math.min(50, Math.max(1, keyCount)));
   }
-  // A28-M2: cap concurrent verify loops per pairing/IP.
+  // A28-M2 + Pass2 B28-M8: concurrent verify loops capped globally
+  // (4), per IP (2) and per pairing (2) — the pairing key alone was
+  // forgeable/rotatable.
   const activeVerifyLoops = new Map<string, number>();
+  let activeVerifyLoopsTotal = 0;
   function acquireVerifyLoop(req: Request): (() => void) | null {
-    const key = resolvePairingId(req) ?? req.ip ?? 'unknown';
-    const active = activeVerifyLoops.get(key) ?? 0;
-    if (active >= 2) return null;
-    activeVerifyLoops.set(key, active + 1);
+    const keys = [`ip:${throttleIpKey(req.ip)}`];
+    const pairingId = resolvePairingId(req);
+    if (pairingId) keys.push(`pair:${pairingId}`);
+    if (activeVerifyLoopsTotal >= 4) return null;
+    if (keys.some((k) => (activeVerifyLoops.get(k) ?? 0) >= 2)) return null;
+    activeVerifyLoopsTotal += 1;
+    for (const k of keys) activeVerifyLoops.set(k, (activeVerifyLoops.get(k) ?? 0) + 1);
     let released = false;
     return () => {
       if (released) return;
       released = true;
-      const next = (activeVerifyLoops.get(key) ?? 1) - 1;
-      if (next <= 0) activeVerifyLoops.delete(key); else activeVerifyLoops.set(key, next);
+      activeVerifyLoopsTotal = Math.max(0, activeVerifyLoopsTotal - 1);
+      for (const k of keys) {
+        const next = (activeVerifyLoops.get(k) ?? 1) - 1;
+        if (next <= 0) activeVerifyLoops.delete(k); else activeVerifyLoops.set(k, next);
+      }
     };
   }
+  // Pass2 B28-M8: no-new-key saves still load + re-save the whole
+  // pool — give them their own bucket.
+  const secretsSaveThrottle = new SlidingWindowBuckets();
   app.post('/api/secrets/test-key', toAsyncHandler(async (req, res) => {
     try {
       // Google sign-in (2026-12-06): an admin-signed-in user may test
@@ -4531,10 +4848,14 @@ export async function startServer() {
         res.setHeader('Retry-After', String(downloadThrottleResult.retryAfterSeconds));
         return res.status(429).json({ error: 'Too many downloads — please wait a minute and try again.' });
       }
+      if (downloadSessionId === '.' || downloadSessionId === '..') {
+        return res.status(400).json({ error: 'Invalid project id.' });
+      }
       const downloadProjectsDir = path.resolve(process.cwd(), 'projects');
-      const downloadSafeId = downloadSessionId.replace(/[^a-zA-Z0-9_-]/g, '_');
+      // Pass2 B01-H1: stem, not sanitise-only.
+      const downloadSafeId = projectDirStem(downloadSessionId);
       const projectDir = path.resolve(downloadProjectsDir, downloadSafeId);
-      if (!isPathInside(downloadProjectsDir, projectDir)) {
+      if (projectDir === downloadProjectsDir || !isPathInside(downloadProjectsDir, projectDir)) {
         return res.status(400).json({ error: 'Invalid project id.' });
       }
       try {
@@ -4554,9 +4875,10 @@ export async function startServer() {
       // hand-kept set missed .env.* variants, corrupt/tmp secret files
       // and firebase.js (plaintext Firebase apiKey in every Firebase-wired
       // project), so a project ZIP could still leak API keys.
-      const isSecretEntry = (name: string, isDir: boolean, isTopLevel: boolean): boolean => {
+      const isSecretEntry = (name: string, isDir: boolean, isTopLevel: boolean, rel: string): boolean => {
         if (ignoreList.includes(name)) return true;
-        if (isArchiveExcludedBasename(name)) return true;
+        // Pass2 B22-H1: path-aware (.aws/config, dotfiles, …).
+        if (isArchiveExcludedPath(rel)) return true;
         if (isDir && isTopLevel && name === 'data') return true;
         return false;
       };
@@ -4570,9 +4892,9 @@ export async function startServer() {
         const entries = await fs.readdir(dir, { withFileTypes: true });
         for (const entry of entries) {
           if (zip.isEntryCapReached && skipped.isCapped) { skipped.markWalkStopped(); return; }
-          if (isSecretEntry(entry.name, entry.isDirectory(), isTopLevel)) continue;
-          const fullPath = path.join(dir, entry.name);
           const relativePath = path.join(zipPath, entry.name);
+          if (isSecretEntry(entry.name, entry.isDirectory(), isTopLevel, relativePath)) continue;
+          const fullPath = path.join(dir, entry.name);
           // R1 L3: never follow a symlink out of the workspace — a link
           // to data/ or outside would be zipped under an innocent name.
           // (addFile lstat-guards too, belt-and-braces.)
@@ -4637,7 +4959,7 @@ export async function startServer() {
   app.get('/api/projects/:id/download', toAsyncHandler(async (req, res) => {
     try {
       const rawId = req.params.id || '';
-      if (!rawId || rawId.includes('/') || rawId.includes('\\') || rawId.includes('..')) {
+      if (!rawId || rawId === '.' || rawId.includes('/') || rawId.includes('\\') || rawId.includes('..')) {
         return res.status(400).json({ error: 'Invalid project id.' });
       }
       // S18-H5: a pairing may only download its own projects.
@@ -4674,9 +4996,9 @@ export async function startServer() {
       // A20-H40/M85: the shared deny-list (secretDenyList.ts) — the old
       // hand-kept set missed .env.* variants, corrupt/tmp secret files
       // and firebase.js (plaintext Firebase apiKey).
-      const isSecretEntry = (name: string): boolean => {
+      const isSecretEntry = (name: string, rel: string): boolean => {
         if (ignoreList.includes(name)) return true;
-        if (isArchiveExcludedBasename(name)) return true;
+        if (isArchiveExcludedPath(rel)) return true;
         return false;
       };
       const addFilesToZip = async (dir: string, zipPath: string) => {
@@ -4686,9 +5008,9 @@ export async function startServer() {
         const entries = await fs.readdir(dir, { withFileTypes: true });
         for (const entry of entries) {
           if (zip.isEntryCapReached && skipped.isCapped) { skipped.markWalkStopped(); return; }
-          if (isSecretEntry(entry.name)) continue;
-          const fullPath = path.join(dir, entry.name);
           const relativePath = path.join(zipPath, entry.name);
+          if (isSecretEntry(entry.name, relativePath)) continue;
+          const fullPath = path.join(dir, entry.name);
           // R1 L3: never follow a symlink out of the project — a link
           // to data/ or outside would be zipped under an innocent name.
           // (addFile lstat-guards too, belt-and-braces.)
@@ -4744,15 +5066,17 @@ export async function startServer() {
   app.get('/api/projects/:id/files', toAsyncHandler(async (req, res) => {
     try {
       const rawId = req.params.id || '';
-      if (!rawId || rawId.includes('/') || rawId.includes('\\') || rawId.includes('..')) {
+      if (!rawId || rawId === '.' || rawId.includes('/') || rawId.includes('\\') || rawId.includes('..')) {
         return res.status(400).json({ error: 'Invalid project id.' });
       }
       if (!ownerMatches(getSessionOwner(rawId) ?? 'legacy', ownerKeyForPairing(resolvePairingId(req)))) {
         return res.status(403).json({ error: 'This project belongs to another browser.' });
       }
       const projectsDir = path.resolve(process.cwd(), 'projects');
-      const projectDir = path.resolve(projectsDir, rawId);
-      if (!isPathInside(projectsDir, projectDir)) {
+      // Pass2 B01-H1/B22-C1: stem — raw id '.' resolved to the
+      // projects/ ROOT and listed every session's files.
+      const projectDir = path.resolve(projectsDir, projectDirStem(rawId));
+      if (projectDir === projectsDir || !isPathInside(projectsDir, projectDir)) {
         return res.status(400).json({ error: 'Invalid project id.' });
       }
 
@@ -4807,7 +5131,18 @@ export async function startServer() {
       let totalBytes = 0;
       let truncated = false;
 
-      const walk = async (dir: string, relPrefix: string): Promise<void> => {
+      // Pass2 B22-L1: two passes — entry/config files first so the
+      // 80-file cap cannot starve package.json/index/src entry;
+      // binary content is sniffed and skipped, and the byte charge
+      // is the actual content length.
+      const isPriorityRel = (rel: string): boolean => (
+        rel === 'package.json' || rel === 'index.html'
+        || /^src\/(main|App|index)\.(tsx|jsx|ts|js|css)$/.test(rel)
+        || /^(vite|tailwind|postcss)\.config\./.test(rel)
+        || /^tsconfig.*\.json$/.test(rel)
+      );
+      const seenRels = new Set<string>();
+      const walk = async (dir: string, relPrefix: string, priorityOnly: boolean): Promise<void> => {
         if (filePaths.length >= MAX_FILES || totalBytes >= MAX_TOTAL_BYTES || walkEntries >= MAX_WALK_ENTRIES) {
           truncated = true;
           return;
@@ -4832,8 +5167,10 @@ export async function startServer() {
           if (!isPathInside(projectDir, full)) continue;
 
           if (entry.isDirectory()) {
-            await walk(full, rel);
+            await walk(full, rel, priorityOnly);
           } else if (entry.isFile()) {
+            if (seenRels.has(rel)) continue;
+            if (priorityOnly !== isPriorityRel(rel)) continue;
             const ext = path.extname(entry.name).toLowerCase();
             if (BINARY_EXTS.has(ext) || entry.name === 'nexus-project.zip') continue;
             try {
@@ -4842,17 +5179,21 @@ export async function startServer() {
                 truncated = true;
                 continue;
               }
-              const content = await fs.readFile(full, 'utf-8');
+              const raw = await fs.readFile(full);
+              if (looksBinaryBuffer(raw)) continue;
+              const content = raw.toString('utf-8');
               const sandpackKey = `/${rel}`;
               files[sandpackKey] = content;
               filePaths.push(`projects/${rawId}/${rel}`);
+              seenRels.add(rel);
               totalBytes += Buffer.byteLength(content, 'utf-8');
             } catch { /* skip unreadable file */ }
           }
         }
       };
 
-      await walk(projectDir, '');
+      await walk(projectDir, '', true);
+      await walk(projectDir, '', false);
 
       const fileKeys = Object.keys(files);
       const hasTsxOrJsx = fileKeys.some((k) => /\.(tsx|jsx)$/i.test(k));
@@ -4922,49 +5263,138 @@ export async function startServer() {
   // session count, and a global free-disk floor for non-owners.
   const MAX_SESSION_PROJECT_BYTES = 256 * 1024 * 1024;
   const MAX_SESSIONS_PER_OWNER = 200;
+  const MAX_OWNER_PROJECT_BYTES = 1024 * 1024 * 1024;
   async function directorySizeBytes(dir: string, budget: number): Promise<number> {
+    // Pass2 B01-M2: entry + depth budgets — millions of zero-byte
+    // files walked forever on every write. Over-entry reads as
+    // over-budget (refuse).
     let total = 0;
-    const walk = async (current: string): Promise<void> => {
-      if (total > budget) return;
+    let entriesSeen = 0;
+    const walk = async (current: string, depth: number): Promise<void> => {
+      if (total > budget || depth > 64) return;
       let entries;
       try { entries = await fs.readdir(current, { withFileTypes: true }); } catch { return; }
       for (const entry of entries) {
         if (total > budget) return;
+        entriesSeen += 1;
+        if (entriesSeen > 50_000) { total = budget + 1; return; }
         const full = path.join(current, entry.name);
-        if (entry.isDirectory()) await walk(full);
+        if (entry.isDirectory()) await walk(full, depth + 1);
         else if (entry.isFile()) {
           try { total += (await fs.stat(full)).size; } catch { /* vanished */ }
         }
       }
     };
-    await walk(dir);
+    await walk(dir, 0);
     return total;
   }
-  async function projectQuotaRefusal(req: Request, sessionSegment: string | null, incomingBytes: number): Promise<string | null> {
+  // Pass2 B01-M2/B22-H3/B28-M6: byte reservations. Check-then-write
+  // raced (parallel restores/clones each passed, together they
+  // filled the disk); incoming bytes are now reserved before the
+  // write and released after, per session, per owner and globally.
+  // Per-owner total cap 1 GiB for non-owner pairings (measured
+  // total cached 60 s); session-count cap binds at >= 200 for a
+  // NEW session; the free-disk floor accounts reservations.
+  let reservedProjectBytesGlobal = 0;
+  const reservedProjectBytesByOwner = new Map<string, number>();
+  const reservedProjectBytesBySession = new Map<string, number>();
+  const ownerProjectBytesCache = new Map<string, { bytes: number; at: number }>();
+  async function measureOwnerProjectBytes(owner: string): Promise<number> {
+    const hit = ownerProjectBytesCache.get(owner);
+    if (hit && Date.now() - hit.at < 60_000) return hit.bytes;
+    let total = 0;
+    for (const stem of listSessionIdsForOwner(owner)) {
+      total += await directorySizeBytes(
+        path.join(process.cwd(), 'projects', stem),
+        MAX_OWNER_PROJECT_BYTES,
+      );
+      if (total > MAX_OWNER_PROJECT_BYTES) break;
+    }
+    ownerProjectBytesCache.set(owner, { bytes: total, at: Date.now() });
+    return total;
+  }
+  type ProjectReservation =
+    | { ok: true; release: (success: boolean) => void }
+    | { ok: false; refusal: string };
+  async function reserveProjectBytes(
+    req: Request,
+    sessionSegment: string | null,
+    incomingBytes: number,
+    opts?: { claimingNew?: boolean },
+  ): Promise<ProjectReservation> {
     const owner = ownerKeyForPairing(resolvePairingId(req));
-    if (!isOwnerKey(owner) && countSessionsForOwner(owner) > MAX_SESSIONS_PER_OWNER) {
-      return 'Too many projects for this browser — delete an old project and try again.';
+    const incoming = Math.max(0, incomingBytes);
+    // Reserve first (synchronously), validate after — no race window.
+    reservedProjectBytesGlobal += incoming;
+    reservedProjectBytesByOwner.set(owner, (reservedProjectBytesByOwner.get(owner) ?? 0) + incoming);
+    if (sessionSegment) {
+      reservedProjectBytesBySession.set(
+        sessionSegment,
+        (reservedProjectBytesBySession.get(sessionSegment) ?? 0) + incoming,
+      );
+    }
+    let released = false;
+    const release = (success: boolean): void => {
+      if (released) return;
+      released = true;
+      reservedProjectBytesGlobal = Math.max(0, reservedProjectBytesGlobal - incoming);
+      const o = (reservedProjectBytesByOwner.get(owner) ?? incoming) - incoming;
+      if (o <= 0) reservedProjectBytesByOwner.delete(owner);
+      else reservedProjectBytesByOwner.set(owner, o);
+      if (sessionSegment) {
+        const v = (reservedProjectBytesBySession.get(sessionSegment) ?? incoming) - incoming;
+        if (v <= 0) reservedProjectBytesBySession.delete(sessionSegment);
+        else reservedProjectBytesBySession.set(sessionSegment, v);
+      }
+      if (success && incoming > 0) {
+        const hit = ownerProjectBytesCache.get(owner);
+        if (hit) hit.bytes += incoming;
+      }
+    };
+    const refuse = (refusal: string): ProjectReservation => {
+      release(false);
+      return { ok: false, refusal };
+    };
+    if (!isOwnerKey(owner)) {
+      const claimingNew = opts?.claimingNew
+        ?? (sessionSegment !== null && getSessionOwner(sessionSegment) === null);
+      if (claimingNew && countSessionsForOwner(owner) >= MAX_SESSIONS_PER_OWNER) {
+        return refuse('Too many projects for this browser — delete an old project and try again.');
+      }
+      const ownerTotal = await measureOwnerProjectBytes(owner);
+      if (ownerTotal + (reservedProjectBytesByOwner.get(owner) ?? 0) > MAX_OWNER_PROJECT_BYTES) {
+        return refuse('This browser has reached its total project storage limit — delete an old project and try again.');
+      }
     }
     if (sessionSegment) {
       const dir = path.join(process.cwd(), 'projects', sessionSegment);
       const existing = await directorySizeBytes(dir, MAX_SESSION_PROJECT_BYTES);
-      if (existing + incomingBytes > MAX_SESSION_PROJECT_BYTES) {
-        return 'This project is too large — remove large files and try again.';
+      const reserved = reservedProjectBytesBySession.get(sessionSegment) ?? 0;
+      if (existing + reserved > MAX_SESSION_PROJECT_BYTES) {
+        return refuse('This project is too large — remove large files and try again.');
       }
     }
     if (!isOwnerRequest(req)) {
       try {
         const stat = await fs.statfs(process.cwd());
         const freeBytes = Number(stat.bavail) * Number(stat.bsize);
-        if (freeBytes < 128 * 1024 * 1024) return 'Server storage is nearly full — please try again later.';
+        if (freeBytes - reservedProjectBytesGlobal < 128 * 1024 * 1024) {
+          return refuse('Server storage is nearly full — please try again later.');
+        }
       } catch { /* statfs unavailable — other quotas still bind */ }
     }
+    return { ok: true, release };
+  }
+  async function projectQuotaRefusal(req: Request, sessionSegment: string | null, incomingBytes: number): Promise<string | null> {
+    const reservation = await reserveProjectBytes(req, sessionSegment, incomingBytes);
+    if (!reservation.ok) return reservation.refusal;
+    reservation.release(false);
     return null;
   }
   app.post('/api/projects/:id/restore-files', toAsyncHandler(async (req, res) => {
     try {
       const rawId = req.params.id || '';
-      if (!rawId || rawId.includes('/') || rawId.includes('\\') || rawId.includes('..')) {
+      if (!rawId || rawId === '.' || rawId.includes('/') || rawId.includes('\\') || rawId.includes('..')) {
         return res.status(400).json({ error: 'Invalid project id.' });
       }
       const callerOwner = ownerKeyForPairing(resolvePairingId(req));
@@ -4973,8 +5403,11 @@ export async function startServer() {
         return res.status(403).json({ error: 'This project belongs to another browser.' });
       }
       const projectsDir = path.resolve(process.cwd(), 'projects');
-      const projectDir = path.resolve(projectsDir, rawId);
-      if (!isPathInside(projectsDir, projectDir)) {
+      // Pass2 B01-H1/B22-C1: stem — raw id '.' resolved to the
+      // projects/ ROOT and overwrote every session's files.
+      const stem = projectDirStem(rawId);
+      const projectDir = path.resolve(projectsDir, stem);
+      if (projectDir === projectsDir || !isPathInside(projectsDir, projectDir)) {
         return res.status(400).json({ error: 'Invalid project id.' });
       }
 
@@ -4982,85 +5415,120 @@ export async function startServer() {
       const filesObj = isRecord(body.files) ? (body.files as Record<string, unknown>) : {};
       const generatedHtml = typeof body.generatedHtml === 'string' ? body.generatedHtml : null;
 
-      const quotaRefusal = await projectQuotaRefusal(req, projectDirStem(rawId), 4 * 1024 * 1024);
-      if (quotaRefusal) return res.status(413).json({ error: quotaRefusal });
-      // A01-H2: claim BEFORE creating the dir (claimSession refuses
-      // sessions with stored data — the just-created dir made every
-      // restore legacy-owned) and honour a refused claim.
-      if (!existingOwner) {
-        if (!claimSession(rawId, callerOwner)) {
-          return res.status(403).json({ error: 'This project belongs to another browser.' });
-        }
-        await flushSessionOwnersToCloud();
-      }
-      await fs.mkdir(projectDir, { recursive: true });
-
-      let restoredCount = 0;
-      let totalBytes = 0;
-      let indexRestored = false;
+      // Pass2 B22-M5: normalise-then-dedupe FIRST ('./index.html',
+      // 'a//index.html' and 'index.html' are one entry), caps and
+      // the actual byte total computed before any write.
       const MAX_RESTORE_FILES = 120;
       const MAX_FILE_BYTES = 350 * 1024;
       const MAX_TOTAL_RESTORE_BYTES = 4 * 1024 * 1024;
-      // R2P1-S22-L4: report what the caps skipped — the old response
-      // said success:true with only restoredCount, so a 120+-file /
-      // 4 MB+ project restored partially with no signal at all, and
-      // the visible symptom was a broken preview with no error to
-      // explain it.
       const totalRequested = Object.values(filesObj).filter((v) => typeof v === 'string').length;
-
+      const normalised = new Map<string, string>();
       for (const [rawRelPath, contentVal] of Object.entries(filesObj)) {
         if (typeof contentVal !== 'string') continue;
-        if (restoredCount >= MAX_RESTORE_FILES || totalBytes >= MAX_TOTAL_RESTORE_BYTES) break;
-
-        const cleanRel = rawRelPath.replace(/\\/g, '/').replace(/^\/+/, '').trim();
+        const cleanRel = rawRelPath.replace(/\\/g, '/').replace(/^\/+/, '').trim()
+          .split('/').filter((seg) => seg !== '' && seg !== '.').join('/');
         if (!cleanRel || cleanRel.split('/').includes('..')) continue;
         if (isForbiddenProjectFile(cleanRel) || isForbiddenToolFile(cleanRel)) continue;
-
-        const targetAbs = path.resolve(projectDir, cleanRel);
-        if (!isPathInside(projectDir, targetAbs)) continue;
-
-        const byteLen = Buffer.byteLength(contentVal, 'utf-8');
-        if (byteLen > MAX_FILE_BYTES || totalBytes + byteLen > MAX_TOTAL_RESTORE_BYTES) continue;
-
-        await fs.mkdir(path.dirname(targetAbs), { recursive: true });
-        await fs.writeFile(targetAbs, contentVal, 'utf-8');
-        totalBytes += byteLen;
-        restoredCount++;
-        if (cleanRel === 'index.html') indexRestored = true;
+        normalised.set(cleanRel, contentVal);
       }
-
-      // R2P1-S22-L4: every entry not restored above — over a cap, a
-      // forbidden/traversal path, a non-string value, or past the file
-      // cap break — counts as skipped, so partial restores are visible.
-      let skippedCount = totalRequested - restoredCount;
-
-      // S22-M4: sync generatedHtml only when the restore did not already
-      // write index.html — the old code unconditionally clobbered a
-      // restored (different) index.html afterwards, never counted its
-      // bytes against the total cap (up to 350 KB over), and
-      // under-reported what was written.
+      const entries: Array<{ rel: string; content: string; byteLen: number }> = [];
+      let totalBytes = 0;
+      for (const [rel, content] of normalised) {
+        if (entries.length >= MAX_RESTORE_FILES) break;
+        const byteLen = Buffer.byteLength(content, 'utf-8');
+        if (byteLen > MAX_FILE_BYTES || totalBytes + byteLen > MAX_TOTAL_RESTORE_BYTES) continue;
+        entries.push({ rel, content, byteLen });
+        totalBytes += byteLen;
+      }
+      const indexRestored = entries.some((e) => e.rel === 'index.html');
+      let generatedIndex: { content: string; byteLen: number } | null = null;
+      let skippedCount = totalRequested - entries.length;
       if (generatedHtml && !indexRestored) {
-        const indexAbs = path.resolve(projectDir, 'index.html');
-        if (isPathInside(projectDir, indexAbs)) {
-          const indexByteLen = Buffer.byteLength(generatedHtml, 'utf-8');
-          if (indexByteLen <= MAX_FILE_BYTES && totalBytes + indexByteLen <= MAX_TOTAL_RESTORE_BYTES) {
-            await fs.writeFile(indexAbs, generatedHtml, 'utf-8');
-            totalBytes += indexByteLen;
-            restoredCount++;
-            try {
-              await deployHtmlFile(generatedHtml, rawId, 'index.html');
-            } catch {
-              /* ignore deploy note */
-            }
-          } else {
-            // R2P1-S22-L4: the generated index.html was over the caps —
-            // count it as skipped, not silently dropped.
-            skippedCount += 1;
-          }
+        const byteLen = Buffer.byteLength(generatedHtml, 'utf-8');
+        if (byteLen <= MAX_FILE_BYTES && totalBytes + byteLen <= MAX_TOTAL_RESTORE_BYTES) {
+          generatedIndex = { content: generatedHtml, byteLen };
+          totalBytes += byteLen;
+        } else {
+          skippedCount += 1;
         }
       }
 
-      res.json({ success: true, restoredCount, skippedCount, totalRequested, partial: skippedCount > 0 });
+      // Quota on ACTUAL bytes, reserved (B01-M2), before claiming.
+      const reservation = await reserveProjectBytes(req, stem, totalBytes);
+      if (!reservation.ok) return res.status(413).json({ error: reservation.refusal });
+      try {
+        // A01-H2: claim BEFORE creating the dir and honour refusal.
+        if (!existingOwner) {
+          if (!claimSession(rawId, callerOwner)) {
+            reservation.release(false);
+            return res.status(403).json({ error: 'This project belongs to another browser.' });
+          }
+          await flushSessionOwnersToCloud();
+        }
+        // Pass2 B22-M5/M9: snapshot first, stage the overlay on a
+        // copy of the live dir, swap atomically — under the
+        // per-project lock. A failure leaves the live dir untouched.
+        const restoredCount = await withProjectDirLock(rawId, async () => {
+          await createVersion(rawId, 'before restore').catch(() => null);
+          const rand = `${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}`;
+          const stageDir = path.join(projectsDir, `.restore-tmp-${stem}-${rand}`);
+          const backupDir = path.join(projectsDir, `.restore-backup-${stem}-${rand}`);
+          await fs.mkdir(stageDir, { recursive: true });
+          try {
+            // Seed the stage with the live dir (partial overlay).
+            const copyTree = async (src: string, dest: string): Promise<void> => {
+              let dirEntries;
+              try { dirEntries = await fs.readdir(src, { withFileTypes: true }); } catch { return; }
+              for (const e of dirEntries) {
+                const from = path.join(src, e.name);
+                const to = path.join(dest, e.name);
+                if (e.isDirectory()) {
+                  await fs.mkdir(to, { recursive: true });
+                  await copyTree(from, to);
+                } else if (e.isFile()) {
+                  await fs.copyFile(from, to);
+                }
+              }
+            };
+            await copyTree(projectDir, stageDir);
+            let count = 0;
+            for (const entry of entries) {
+              const targetAbs = path.resolve(stageDir, entry.rel);
+              if (!isPathInside(stageDir, targetAbs)) continue;
+              await fs.mkdir(path.dirname(targetAbs), { recursive: true });
+              await fs.writeFile(targetAbs, entry.content, 'utf-8');
+              count += 1;
+            }
+            if (generatedIndex) {
+              await fs.writeFile(path.join(stageDir, 'index.html'), generatedIndex.content, 'utf-8');
+              count += 1;
+            }
+            const destExists = await fs.stat(projectDir).then(() => true).catch(() => false);
+            if (destExists) await fs.rename(projectDir, backupDir);
+            try {
+              await fs.rename(stageDir, projectDir);
+            } catch (swapErr) {
+              if (destExists) await fs.rename(backupDir, projectDir).catch(() => {});
+              throw swapErr;
+            }
+            await fs.rm(backupDir, { recursive: true, force: true }).catch(() => {});
+            return count;
+          } catch (err) {
+            await fs.rm(stageDir, { recursive: true, force: true }).catch(() => {});
+            throw err;
+          }
+        });
+        if (generatedIndex) {
+          try {
+            await deployHtmlFile(generatedIndex.content, rawId, 'index.html');
+          } catch { /* ignore deploy note */ }
+        }
+        reservation.release(true);
+        res.json({ success: true, restoredCount, skippedCount, totalRequested, partial: skippedCount > 0 });
+      } catch (err) {
+        reservation.release(false);
+        throw err;
+      }
     } catch (error: unknown) {
       res.status(500).json({ error: errMsg(error) });
     }
@@ -5129,16 +5597,30 @@ export async function startServer() {
    * session project after the write (best effort — a snapshot failure
    * never fails the write). The session comes from the request body when
    * given, else from a projects/<session>/... path. */
+  // Pass2 B28-M7: hand-edit snapshots debounce per session (1/min,
+  // trailing) — every edit used to copy the whole project.
+  const snapshotDebounce = new Map<string, ReturnType<typeof setTimeout>>();
+  const snapshotLastAt = new Map<string, number>();
   async function snapshotEditedSession(sessionIdArg: unknown, relativePath: string): Promise<void> {
-    // S22-L4: the session comes from the WRITTEN path — the old code
-    // preferred the body's sessionId, so when it disagreed with the
-    // session in filePath the snapshot landed on the body session while
-    // the actually-edited session got none. The body value is only a
-    // fallback for paths outside projects/.
     const fromPath = relativePath.startsWith('projects/') ? relativePath.split('/')[1] : undefined;
     const sessionId = fromPath ?? (typeof sessionIdArg === 'string' && sessionIdArg ? sessionIdArg : undefined);
     if (!sessionId) return;
-    try { await createVersion(sessionId, 'hand edit'); } catch { /* best effort */ }
+    const now = Date.now();
+    const last = snapshotLastAt.get(sessionId) ?? 0;
+    if (now - last >= 60_000 && !snapshotDebounce.has(sessionId)) {
+      snapshotLastAt.set(sessionId, now);
+      try { await createVersion(sessionId, 'hand edit'); } catch { /* best effort */ }
+      return;
+    }
+    if (!snapshotDebounce.has(sessionId)) {
+      const timer = setTimeout(() => {
+        snapshotDebounce.delete(sessionId);
+        snapshotLastAt.set(sessionId, Date.now());
+        void createVersion(sessionId, 'hand edit').catch(() => null);
+      }, Math.max(1_000, 60_000 - (now - last)));
+      timer.unref();
+      snapshotDebounce.set(sessionId, timer);
+    }
   }
 
   app.post('/api/tools/file-write', toAsyncHandler(async (req, res) => {
@@ -5176,25 +5658,29 @@ export async function startServer() {
       if (repoSourceWriteDenied(relativePath, req)) {
         return res.status(403).json({ error: 'Only the owner browser may write files outside projects/' });
       }
-      // R1 H-2: a pairing may not overwrite another pairing's project.
-      // The body sessionId is checked too when the target is a project
-      // file — the PWA deploy below writes into that session's project.
-      if (projectSessionWriteDenied(relativePath, req)) {
+      // R1 H-2 + Pass2 B01-M3: ownership WITHOUT claiming first —
+      // quota/reservation runs before any claim, so an over-cap
+      // attempt leaves no registry record.
+      if (projectSessionWriteDeniedNoClaim(relativePath, req)) {
         return res.status(403).json({ error: 'This project belongs to another browser.' });
       }
-      if (
-        relativePath.replace(/\\/g, '/').startsWith('projects/') &&
-        typeof sessionId === 'string' && sessionId &&
-        !ensureSessionAccess(sessionId, ownerKeyForPairing(resolvePairingId(req)))
-      ) {
-        return res.status(403).json({ error: 'This project belongs to another browser.' });
-      }
-
       const writeSegment = relativePath.replace(/\\/g, '/').startsWith('projects/')
         ? relativePath.replace(/\\/g, '/').split('/')[1] ?? null
         : null;
-      const writeQuota = await projectQuotaRefusal(req, writeSegment, Buffer.byteLength(content, 'utf-8'));
-      if (writeQuota) return res.status(413).json({ error: writeQuota });
+      const writeReservation = await reserveProjectBytes(
+        req, writeSegment, Buffer.byteLength(content, 'utf-8'),
+      );
+      if (!writeReservation.ok) return res.status(413).json({ error: writeReservation.refusal });
+      // Claim now (quota passed), then write under the reservation.
+      const claimDenied = projectSessionWriteDenied(relativePath, req)
+        || (relativePath.replace(/\\/g, '/').startsWith('projects/')
+          && typeof sessionId === 'string' && sessionId
+          && !ensureSessionAccess(sessionId, ownerKeyForPairing(resolvePairingId(req))));
+      if (claimDenied) {
+        writeReservation.release(false);
+        return res.status(403).json({ error: 'This project belongs to another browser.' });
+      }
+      (req as Request & { writeReservation?: { release: (ok: boolean) => void } }).writeReservation = writeReservation;
       // A26-H4: the explorer may never overwrite a binary file with
       // decoded text.
       if (isExplorerScopedRequest(body)) {
@@ -5205,6 +5691,8 @@ export async function startServer() {
       }
       await fs.mkdir(path.dirname(absolutePath), { recursive: true });
       await fs.writeFile(absolutePath, content, 'utf-8');
+      (req as Request & { writeReservation?: { release: (ok: boolean) => void } })
+        .writeReservation?.release(true);
       await snapshotEditedSession(sessionId, relativePath);
 
       // Step 11: writing a projects/*.html file runs the same deployHtmlFile
@@ -5274,8 +5762,8 @@ export async function startServer() {
       if (repoSourceWriteDenied(relativePath, req)) {
         return res.status(403).json({ error: 'Only the owner browser may write files outside projects/' });
       }
-      // R1 H-2: same project-ownership rule as file-write.
-      if (projectSessionWriteDenied(relativePath, req)) {
+      // R1 H-2 + Pass2 B01-M3: no-claim check; claim after quota.
+      if (projectSessionWriteDeniedNoClaim(relativePath, req)) {
         return res.status(403).json({ error: 'This project belongs to another browser.' });
       }
 
@@ -5289,7 +5777,19 @@ export async function startServer() {
       }
 
       const newContent = content.replace(oldText, newText);
+      // Pass2 B01-M2: file-edit had NO quota call — charge the growth.
+      const editSegment = relativePath.replace(/\\/g, '/').startsWith('projects/')
+        ? relativePath.replace(/\\/g, '/').split('/')[1] ?? null
+        : null;
+      const delta = Math.max(0, Buffer.byteLength(newContent, 'utf-8') - Buffer.byteLength(content, 'utf-8'));
+      const editReservation = await reserveProjectBytes(req, editSegment, delta);
+      if (!editReservation.ok) return res.status(413).json({ error: editReservation.refusal });
+      if (projectSessionWriteDenied(relativePath, req)) {
+        editReservation.release(false);
+        return res.status(403).json({ error: 'This project belongs to another browser.' });
+      }
       await fs.writeFile(absolutePath, newContent, 'utf-8');
+      editReservation.release(true);
       await snapshotEditedSession(undefined, relativePath);
       res.json({ success: true });
     } catch (error: unknown) {
@@ -5446,11 +5946,38 @@ export async function startServer() {
   // hammer still gets 403 and never consumes budget. Entries are
   // pruned lazily and the map is bounded by the prune.
   const fetchThrottle = new SlidingWindowBuckets();
+  const oauthStartThrottle = new SlidingWindowBuckets();
+  const signinMintThrottle = new SlidingWindowBuckets();
   const FETCH_THROTTLE_MAX = 20;
   const FETCH_THROTTLE_WINDOW_MS = 60_000;
   function fetchRouteAllowed(req: Request): boolean {
     // R2P2-S22-L3: pairing AND ip buckets (see dualThrottleCheck).
     return dualThrottleCheck(fetchThrottle, FETCH_THROTTLE_MAX, FETCH_THROTTLE_WINDOW_MS, req).allowed;
+  }
+  // Pass2 B28-M9: outbound-fetch concurrency cap with owner reserve
+  // (8 global, non-owner 6) — a loop of slow allowlisted fetches
+  // pinned unbounded sockets/buffers.
+  let outboundFetchInFlight = 0;
+  let outboundFetchInFlightNonOwner = 0;
+  function acquireOutboundFetchSlot(req: Request, res: Response): boolean {
+    const owner = isOwnerRequest(req);
+    if (outboundFetchInFlight >= 8 || (!owner && outboundFetchInFlightNonOwner >= 6)) {
+      res.setHeader('Retry-After', '5');
+      res.status(503).json({ error: 'Too many outbound fetches in flight — please retry in a moment.' });
+      return false;
+    }
+    outboundFetchInFlight += 1;
+    if (!owner) outboundFetchInFlightNonOwner += 1;
+    let released = false;
+    const release = (): void => {
+      if (released) return;
+      released = true;
+      outboundFetchInFlight = Math.max(0, outboundFetchInFlight - 1);
+      if (!owner) outboundFetchInFlightNonOwner = Math.max(0, outboundFetchInFlightNonOwner - 1);
+    };
+    res.once('finish', release);
+    res.once('close', release);
+    return true;
   }
 
   // Web Fetch
@@ -5464,6 +5991,7 @@ export async function startServer() {
       if (!fetchRouteAllowed(req)) {
         return res.status(429).json({ error: 'Too many fetch requests — please wait a minute and try again.' });
       }
+      if (!acquireOutboundFetchSlot(req, res)) return;
       // R2 S01 L-3 + R3 S01 M-3: SSRF allowlist, redirect-safe — the
       // initial URL and every redirect target are re-validated, so a
       // public URL may not 302 to a private/loopback host.
@@ -5523,7 +6051,7 @@ export async function startServer() {
   ]);
   function execThrottleGuard(req: Request, res: Response, next: NextFunction): void {
     // A28-L3: cheap owner gate before the shared IP bucket.
-    const guardPath = (req.originalUrl || '').split('?')[0];
+    const guardPath = normalizeRoutePath(req.originalUrl || req.url || '');
     if (OWNER_ONLY_EXEC_PATHS.has(guardPath) && !isOwnerRequest(req)) {
       res.status(403).json({ error: 'This tool belongs to the owner browser.', code: OWNER_PAIRING_REQUIRED_CODE });
       return;
@@ -5611,9 +6139,8 @@ export async function startServer() {
         if (!ensureSessionAccess(requestedSessionId, owner)) {
           return res.status(403).json({ error: 'This project belongs to another browser.' });
         }
-        const safeSessionId = requestedSessionId.replace(/[^a-zA-Z0-9_-]/g, '_');
         const projectsRoot = path.resolve(process.cwd(), 'projects');
-        analyzeRoot = path.resolve(projectsRoot, safeSessionId);
+        analyzeRoot = path.resolve(projectsRoot, projectDirStem(requestedSessionId));
         if (!isPathInside(projectsRoot, analyzeRoot)) {
           return res.status(400).json({ error: 'Invalid project id.' });
         }
@@ -6211,8 +6738,19 @@ service cloud.firestore {
       res.redirect(oauthRefusalRedirectTarget(new Error('Pair this browser first, then connect GitHub.')));
       return;
     }
-    const state = await newOAuthState(pairingId);
-    res.redirect(buildAuthorizeUrl(callbackUrl, state));
+    // Pass2 B28-M4: start brake (10/10min per pairing+IP) and the
+    // per-IP live-state cap inside newOAuthState; a refusal redirects
+    // instead of 500ing on a top-level navigation.
+    if (!dualThrottleCheck(oauthStartThrottle, 10, 600_000, req).allowed) {
+      res.redirect(oauthRefusalRedirectTarget(new Error('Too many GitHub connect attempts — please wait a few minutes and try again.')));
+      return;
+    }
+    try {
+      const state = await newOAuthState(pairingId, throttleIpKey(req.ip));
+      res.redirect(buildAuthorizeUrl(callbackUrl, state));
+    } catch (err: unknown) {
+      res.redirect(oauthRefusalRedirectTarget(err instanceof Error ? err : new Error('Could not start GitHub connect.')));
+    }
   }));
   app.get('/api/github/oauth/callback', toAsyncHandler(async (req, res) => {
     const code = queryStr(req.query.code);
@@ -6251,7 +6789,13 @@ service cloud.firestore {
     const bound = await peekOAuthStateOwner(state);
     if (!bound.ok) { redirect('error=invalid_state'); return; }
     const cookiePairing = resolvePairingId(req);
-    if (cookiePairing && bound.pairingId && cookiePairing !== bound.pairingId) {
+    // Pass2 B01-M4: the cookie must be PRESENT and equal — a
+    // cookie-less callback (attacker-started flow authorised by a
+    // victim whose browser blocks the cookie, or a stripped-cookie
+    // replay) no longer stores into the bound slot. The Lax pairing
+    // cookie rides the top-level GET back from github.com, so the
+    // real flow is unaffected; a cookie-blocked flow restarts.
+    if (!cookiePairing || !bound.pairingId || cookiePairing !== bound.pairingId) {
       await burnOAuthState(state);
       redirect('error=pairing_mismatch');
       return;
@@ -6419,10 +6963,51 @@ service cloud.firestore {
         try {
           const previous = await getGoogleIdentity(presentedPairingId);
           accountSwitch = Boolean(previous && previous.uid !== profile.uid);
-        } catch { /* unreadable slot — keep pairing, store overwrites */ }
+        } catch {
+          // Pass2 B01-M1: unreadable previous identity fails CLOSED
+          // (treat as a switch, rotate) — chats recover by uid.
+          accountSwitch = true;
+        }
       }
-      let pairingId = presentedRevoked || accountSwitch ? null : presentedPairingId;
-      if (!pairingId) pairingId = setPairingIdCookie(req, res, { forceNew: presentedRevoked || accountSwitch });
+      // Pass2 B28-M4: a presented id the registry has never seen is
+      // kept only with real-pairing proof (identity slot or session
+      // ownership, mirroring mintVisitorPairing) — an invented id is
+      // replaced by a server-minted one, never registered as-is.
+      let forgedPresented = false;
+      if (presentedPairingId && !presentedRevoked && !accountSwitch
+        && !isPairingRegistered(presentedPairingId)) {
+        let realPairing = listSessionOwnerKeys().includes(presentedPairingId);
+        if (!realPairing) {
+          try { realPairing = (await getGoogleIdentity(presentedPairingId)) !== null; } catch { realPairing = false; }
+        }
+        forgedPresented = !realPairing;
+      }
+      const mintingNew = presentedRevoked || accountSwitch || forgedPresented || !presentedPairingId;
+      if (mintingNew) {
+        // Pass2 B28-M4: mint brakes — per-IP and per-uid, 10/10min.
+        const ipBrake = pairAttemptCheck(req);
+        const uidBrake = dualThrottleCheck(signinMintThrottle, 10, 600_000, req, 1, {
+          pairKeyOverride: `uid:${profile.uid}`,
+          ipBucketSuffix: ':signin-uid',
+        });
+        if (!ipBrake.allowed || !uidBrake.allowed) {
+          return res.status(429).json({ success: false, error: 'Too many sign-in attempts from this network — please wait a few minutes and try again.' });
+        }
+      }
+      // Pass2 B01-M1: on an account switch the owner flag is
+      // relinquished on the OLD pairing before rotating — it used to
+      // stay orphaned there (whoever later held that cookie had
+      // owner powers). A verified admin re-claims on the new pairing
+      // after registration below.
+      if (accountSwitch && presentedPairingId) {
+        try {
+          relinquishOwnerPairing(presentedPairingId);
+          await flushPairingRegistryToCloud();
+        } catch { /* registration below still proceeds */ }
+        invalidateLiveGate(presentedPairingId);
+      }
+      let pairingId = mintingNew ? null : presentedPairingId;
+      if (!pairingId) pairingId = setPairingIdCookie(req, res, { forceNew: mintingNew });
       // F9 legacy→pairing migration (2026-12-06): a browser that signed
       // in before the mint holds its identity ONLY in the legacy slot
       // (googleIdentities/legacy or data/google-identity.json). Adopt
@@ -6508,6 +7093,11 @@ service cloud.firestore {
         // registry — on a hydrate timeout the unseen cloud record
         // may already hold an owner.
         registerPairing(pairingId, { claimOwnerIfNone: registryKnown && identity.role === 'admin' });
+        // Pass2 B01-M1: verified admin after an account switch (or a
+        // fresh mint while the old pairing held the flag) re-claims
+        // owner on THIS pairing in the same step.
+        if (identity.role === 'admin' && accountSwitch) adoptOwnerPairing(pairingId);
+        invalidateLiveGate(pairingId);
         // R2-P2-S06-L1: a non-admin account signing in on the
         // owner's browser must not keep owner powers on the pairing
         // cookie alone — relinquish (a later verified-admin sign-in
@@ -6585,6 +7175,7 @@ service cloud.firestore {
       // the next person on this browser does not inherit the
       // signed-out account's chats/projects/GitHub slot. Signing
       // back in recovers chats by verified uid.
+      invalidateLiveGate(pairingId);
       const freshPairingId = setPairingIdCookie(req, res, { forceNew: true });
       try {
         registerPairing(freshPairingId, { claimOwnerIfNone: false });
@@ -6682,7 +7273,9 @@ service cloud.firestore {
       const result = await saveCloudSession(uid, sessionDoc);
       res.json(result);
     } catch (err: unknown) {
-      res.status(500).json({ error: errMsg(err) });
+      // Pass2 B01-M2: per-uid cloud quota refusal is a 413, not 500.
+      const message = errMsg(err);
+      res.status(/cloud (session|storage) limit/i.test(message) ? 413 : 500).json({ error: message });
     }
   }));
 
@@ -7093,14 +7686,33 @@ service cloud.firestore {
       // clone legacy-owned (pre-Feature-B) projects, like the list
       // routes already allow.
       const owner = ownerKeyForPairing(resolvePairingId(req));
+      if (!req.params.id || req.params.id === '.' || req.params.id === '..') {
+        return res.status(400).json({ error: 'Invalid project id.' });
+      }
       if (!ownerMatches(getSessionOwner(req.params.id) ?? 'legacy', owner)) {
         return res.status(403).json({ error: 'This project belongs to another browser.' });
       }
-      const cloneQuota = await projectQuotaRefusal(req, null, 0);
-      if (cloneQuota) return res.status(413).json({ error: cloneQuota });
-      const cloned = await cloneProject(req.params.id, owner);
-      if (!cloned) return res.status(404).json({ error: 'Project not found.' });
-      res.json({ success: true, ...cloned });
+      // Pass2 B22-H3: measure the source (bounded walk) and RESERVE
+      // those bytes before copying — clone used to charge 0.
+      const sourceBytes = await directorySizeBytes(
+        path.join(process.cwd(), 'projects', projectDirStem(req.params.id)),
+        MAX_SESSION_PROJECT_BYTES,
+      );
+      const cloneReservation = await reserveProjectBytes(req, null, sourceBytes, { claimingNew: true });
+      if (!cloneReservation.ok) return res.status(413).json({ error: cloneReservation.refusal });
+      try {
+        const cloned = await cloneProject(req.params.id, owner);
+        if (!cloned) {
+          cloneReservation.release(false);
+          return res.status(404).json({ error: 'Project not found.' });
+        }
+        cloneReservation.release(true);
+        res.json({ success: true, ...cloned });
+      } catch (e: unknown) {
+        cloneReservation.release(false);
+        const message = errMsg(e, 'Clone failed.');
+        res.status(/too large|budget/i.test(message) ? 413 : 500).json({ error: message });
+      }
     } catch (e: unknown) {
       res.status(500).json({ error: errMsg(e, 'Clone failed.') });
     }
@@ -7115,12 +7727,38 @@ service cloud.firestore {
   // project (7 days). The token redeems via ?share= on /projects.
   app.post('/api/projects/:id/share-token', toAsyncHandler(async (req, res) => {
     const owner = ownerKeyForPairing(resolvePairingId(req));
-    if (!ownerMatches(getSessionOwner(req.params.id) ?? 'legacy', owner)) {
+    // Pass2 B22-M2: mint only for a project with a RECORDED owner
+    // matching the caller (legacy stored-data owner counts) whose
+    // dir exists — a token for a nonexistent/unclaimed id used to
+    // become a live link the moment anyone created that project.
+    const recordedOwner = getSessionOwner(req.params.id);
+    if (recordedOwner === null) {
+      return res.status(404).json({ error: 'Project not found.' });
+    }
+    if (!ownerMatches(recordedOwner, owner)) {
       return res.status(403).json({ error: 'This project belongs to another browser.' });
     }
     const segment = projectDirStem(req.params.id);
-    const token = mintShareToken(shareTokenSecret(), segment, 7 * 24 * 60 * 60 * 1000);
+    const projectDir = path.join(process.cwd(), 'projects', segment);
+    const dirExists = await fs.stat(projectDir).then((st) => st.isDirectory()).catch(() => false);
+    if (!dirExists) return res.status(404).json({ error: 'Project not found.' });
+    const token = mintShareToken(
+      shareTokenSecret(), segment, 7 * 24 * 60 * 60 * 1000, Date.now(), recordedOwner, shareEpochFor(segment),
+    );
     res.json({ success: true, sharePath: `/projects/${segment}/index.html?share=${token}`, expiresInDays: 7 });
+  }));
+  // Pass2 B01-L7/B22-M2: revoke every outstanding share link for the
+  // project (epoch bump — old tokens fail verification at once).
+  app.post('/api/projects/:id/share-token/revoke', toAsyncHandler(async (req, res) => {
+    const owner = ownerKeyForPairing(resolvePairingId(req));
+    const recordedOwner = getSessionOwner(req.params.id);
+    if (recordedOwner === null) return res.status(404).json({ error: 'Project not found.' });
+    if (!ownerMatches(recordedOwner, owner)) {
+      return res.status(403).json({ error: 'This project belongs to another browser.' });
+    }
+    const segment = projectDirStem(req.params.id);
+    const epoch = bumpShareEpoch(segment);
+    res.json({ success: true, revoked: true, epoch });
   }));
   app.get('/api/projects/:id/versions', toAsyncHandler(async (req, res) => {
     try {
@@ -7145,7 +7783,7 @@ service cloud.firestore {
       }
       const restored = await restoreVersion(req.params.id, req.params.v);
       if (!restored) return res.status(404).json({ error: 'Version not found.' });
-      res.json({ success: true, version: restored, previewUrl: `/projects/${req.params.id}/index.html` });
+      res.json({ success: true, version: restored, previewUrl: `/projects/${projectDirStem(req.params.id)}/index.html` });
     } catch (e: unknown) {
       res.status(400).json({ error: errMsg(e, 'Restore failed.') });
     }
@@ -7710,7 +8348,7 @@ service cloud.firestore {
           if (!listSessionId || !ensureSessionAccess(listSessionId, listOwner)) {
             return res.status(403).json({ error: 'Access denied — listing the workspace root belongs to the owner; pass sessionId to list your project.' });
           }
-          const safeListSessionId = listSessionId.replace(/[^a-zA-Z0-9_-]/g, '_');
+          const safeListSessionId = projectDirStem(listSessionId);
           targetDir = path.resolve(process.cwd(), 'projects', safeListSessionId);
           relDir = `projects/${safeListSessionId}`;
           relSlash = relDir;
@@ -8034,6 +8672,7 @@ service cloud.firestore {
       if (!fetchRouteAllowed(req)) {
         return res.status(429).json({ error: 'Too many fetch requests — please wait a minute and try again.' });
       }
+      if (!acquireOutboundFetchSlot(req, res)) return;
       const reqBody = bodyRecord(req);
       const url = strVal(reqBody.url);
       const method = strVal(reqBody.method, 'GET') || 'GET';
@@ -8078,6 +8717,7 @@ service cloud.firestore {
       if (!fetchRouteAllowed(req)) {
         return res.status(429).json({ error: 'Too many fetch requests — please wait a minute and try again.' });
       }
+      if (!acquireOutboundFetchSlot(req, res)) return;
       const url = strVal(bodyRecord(req).url);
       if (!url) return res.status(400).json({ error: 'url is required' });
       // R2 S01 L-3 + R3 S01 M-3: SSRF allowlist, redirect-safe (see
@@ -8236,6 +8876,7 @@ service cloud.firestore {
       if (!fetchRouteAllowed(req)) {
         return res.status(429).json({ error: 'Too many fetch requests — please wait a minute and try again.' });
       }
+      if (!acquireOutboundFetchSlot(req, res)) return;
       const reqBody = bodyRecord(req);
       const webhookUrl = strVal(reqBody.webhookUrl);
       const message = strVal(reqBody.message);
@@ -8351,10 +8992,11 @@ service cloud.firestore {
         if (!treeSessionId) {
           return res.status(403).json({ error: 'Access denied — the workspace file listing belongs to the owner; pass ?sessionId=... to list your project.' });
         }
-        if (!ensureSessionAccess(treeSessionId, owner)) {
+        // Pass2 B01-L1: a GET never claims.
+        if (!hasSessionAccessNoClaim(treeSessionId, owner)) {
           return res.status(403).json({ error: 'This project belongs to another browser.' });
         }
-        const safeTreeSessionId = treeSessionId.replace(/[^a-zA-Z0-9_-]/g, '_');
+        const safeTreeSessionId = projectDirStem(treeSessionId);
         const treeProjectDir = path.resolve(process.cwd(), 'projects', safeTreeSessionId);
         try {
           const treeStat = await fs.stat(treeProjectDir);
@@ -8399,6 +9041,10 @@ service cloud.firestore {
   app.get('/api/skills', (req, res) => {
     // A01-L3: full registry + tool schemas are owner-only;
     // other callers get names/descriptions only.
+    // Pass2 B01-L3: same URL, cookie-varying body — private + Vary
+    // on BOTH branches, never public.
+    res.setHeader('Cache-Control', 'private, max-age=300');
+    res.setHeader('Vary', 'Cookie');
     if (!isOwnerRequest(req)) {
       return res.json({
         skills: CODING_SKILLS_REGISTRY.map((sk) => ({ name: sk.name, description: sk.description })),
@@ -8418,7 +9064,6 @@ service cloud.firestore {
       }),
       'utf-8',
     );
-    res.setHeader('Cache-Control', 'public, max-age=300');
     res.type('application/json').send(cachedSkillsPayload);
   });
 
@@ -8426,7 +9071,8 @@ service cloud.firestore {
     if (!isOwnerRequest(req)) return res.status(403).json({ error: 'Skill details belong to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
     const skill = getSkillByName(req.params.name);
     if (!skill) return res.status(404).json({ error: 'Skill not found' });
-    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.setHeader('Cache-Control', 'private, max-age=300');
+    res.setHeader('Vary', 'Cookie');
     res.json(await inlineSkillFullText(skill));
   }));
 
@@ -8890,22 +9536,56 @@ service cloud.firestore {
     app.use(vite.middlewares);
   } else {
     const distPath = path.join(process.cwd(), 'dist');
+    // Pass2 B28-H4: dist static + gzip + catch-all were the only
+    // unthrottled surface — same static bucket as /projects.
+    app.use(staticThrottleGuard);
     // RAM S13 (R11 F6): hashed /assets/* immutable 1y; index.html /
     // sw.js / manifest no-cache (see staticCacheHeaders.ts).
     // A14-L1: gzip text assets (no compression middleware before).
+    // Pass2 B28-H4: gzipped bytes cached by path+mtime+size (32 MB
+    // total, files <= 2 MB, stat revalidated every 30 s) instead of
+    // a fresh createGzip + statSync per hit.
+    const gzipCache = new Map<string, { mtimeMs: number; size: number; checkedAt: number; body: Buffer }>();
+    let gzipCacheBytes = 0;
+    const { gzipSync } = await import('zlib');
     app.use((req, res, next) => {
       if (req.method !== 'GET' || !/\bgzip\b/.test(String(req.headers['accept-encoding'] ?? ''))) { next(); return; }
       if (!/\.(?:js|css|html|json|svg|txt|map)$/.test(req.path)) { next(); return; }
       const filePath = path.join(distPath, req.path === '/' ? 'index.html' : req.path);
       if (!filePath.startsWith(distPath + path.sep)) { next(); return; }
-      let st;
-      try { st = statSync(filePath); } catch { next(); return; }
-      if (!st.isFile() || st.size < 1024) { next(); return; }
+      const cached = gzipCache.get(filePath);
+      const nowMs = Date.now();
+      let st: { isFile: () => boolean; size: number; mtimeMs: number } | null = null;
+      if (!cached || nowMs - cached.checkedAt > 30_000) {
+        try { st = statSync(filePath); } catch { next(); return; }
+        if (!st.isFile() || st.size < 1024) { next(); return; }
+        if (cached) cached.checkedAt = nowMs;
+      }
       const types: Record<string, string> = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html', '.json': 'application/json', '.svg': 'image/svg+xml', '.txt': 'text/plain', '.map': 'application/json' };
       res.setHeader('Content-Type', types[path.extname(filePath)] ?? 'application/octet-stream');
       res.setHeader('Content-Encoding', 'gzip');
       res.setHeader('Vary', 'Accept-Encoding');
       distStaticSetHeaders(distPath)(res, filePath);
+      if (cached && (!st || (cached.mtimeMs === st.mtimeMs && cached.size === st.size))) {
+        res.setHeader('Content-Length', String(cached.body.length));
+        res.end(cached.body);
+        return;
+      }
+      if (st && st.size <= 2 * 1024 * 1024) {
+        try {
+          const body = gzipSync(readFileSync(filePath));
+          if (cached) gzipCacheBytes -= cached.body.length;
+          if (gzipCacheBytes + body.length > 32 * 1024 * 1024) {
+            gzipCache.clear();
+            gzipCacheBytes = 0;
+          }
+          gzipCache.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, checkedAt: nowMs, body });
+          gzipCacheBytes += body.length;
+          res.setHeader('Content-Length', String(body.length));
+          res.end(body);
+          return;
+        } catch { /* fall through to streaming */ }
+      }
       createReadStream(filePath).pipe(createGzip()).pipe(res);
     });
     app.use(express.static(distPath, { setHeaders: distStaticSetHeaders(distPath) }));
@@ -8922,8 +9602,9 @@ service cloud.firestore {
 
   // D11: final error middleware — logs the error and returns JSON for
   // /api/* (instead of Express's default HTML error page).
+  const apiErrorLog = makeLogLimiter((line: string) => console.error(line));
   app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
-    console.error('[api-error]', req.method, req.path, scrubKeyMaterial(errMsg(err)));
+    apiErrorLog(`[api-error] ${req.method} ${req.path} ${scrubKeyMaterial(errMsg(err))}`);
     if (res.headersSent) { next(err); return; }
     // R2 obs-1: body-parser errors carry their own status (413 entity
     // too large, 400 malformed JSON) — the old code answered 500 for
@@ -9121,15 +9802,18 @@ service cloud.firestore {
       ]).finally(() => process.exit(0));
     }, 10000);
     forcedExit.unref();
-    const withTimeout = async <T>(p: Promise<T>, label: string): Promise<T | undefined> => {
+    // Pass2 B01-L5: unique sentinel — a void flush resolving
+    // undefined used to read as a timeout and log a false failure.
+    const SHUTDOWN_TIMEOUT = Symbol('shutdown-timeout');
+    const withTimeout = async <T>(p: Promise<T>, label: string): Promise<T | typeof SHUTDOWN_TIMEOUT> => {
       let timer: NodeJS.Timeout | undefined;
       try {
         return await Promise.race([
           p,
-          new Promise<undefined>((resolve) => {
+          new Promise<typeof SHUTDOWN_TIMEOUT>((resolve) => {
             timer = setTimeout(() => {
               console.error(`[shutdown] ${label} timed out — continuing shutdown.`);
-              resolve(undefined);
+              resolve(SHUTDOWN_TIMEOUT);
             }, 8000);
           }),
         ]);
@@ -9157,7 +9841,7 @@ service cloud.firestore {
     ];
     const results = await Promise.allSettled(flushes.map(async ([label, fn]) => {
       const r = await withTimeout(fn(), label);
-      if (r === undefined) throw new Error('timed out');
+      if (r === SHUTDOWN_TIMEOUT) throw new Error('timed out');
       return label;
     }));
     results.forEach((r, i) => {

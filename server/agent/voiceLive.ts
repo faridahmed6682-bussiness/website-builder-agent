@@ -140,11 +140,12 @@ import { saveChatTurn } from './memory.ts';
 import { newTurnUsage, addLlmStep, usageTotals, recordTurnUsage, costTierOfModel, estimateTokens } from './usage.ts';
 import { recordChatTurn } from './perChatMemory.ts';
 import { hasSessionAccessNoClaim, ownerKeyForPairing } from './sessionOwnership.ts';
-import { ensurePairingRegistryReady, isPairingRevoked, isOwnerPairing, listPairings } from './pairingRegistry.ts';
+import { ensurePairingRegistryReady, isPairingRegistered, isPairingRevoked, isOwnerPairing } from './pairingRegistry.ts';
 import { resolvePairingId } from '../auth.ts';
 import { getGoogleIdentity, isGoogleIdentityReadError } from './googleSignIn.ts';
 import { isKeyPoolReadFailed } from './userKeyPools.ts';
 import { scrubKeyMaterial } from './keyScrub.ts';
+import { SlidingWindowBuckets, clientIpFromForwarded, throttleIpKey, trustProxyEnabled } from './auditPass1Guards.ts';
 import type { HistoryTurn } from './intentGate.ts';
 
 /** One progress event from an executed voice turn (a parsed SSE event
@@ -2184,8 +2185,11 @@ export class VoiceLiveSession {
 // Mounting on the existing http server.
 // ---------------------------------------------------------------------------
 const liveSessions = new Set<VoiceLiveSession>();
-/** Pass1 A08-03: per-IP voice upgrade attempts (timestamps, 60 s). */
-const voiceUpgradeHits = new Map<string, number[]>();
+/** Pass1 A08-03 + Pass2 B01-L4/B28-H3: per-IP voice upgrade
+ * attempts in a bounded bucket; the IP is the socket address (or
+ * the proxy-appended last XFF entry when a proxy is trusted) —
+ * the first XFF entry is caller-supplied and was rotation-trivial. */
+const voiceUpgradeBuckets = new SlidingWindowBuckets(2000);
 const attachedServers = new WeakMap<object, { closeAll(): Promise<void>; activeCount(): number }>();
 
 export function activeVoiceLiveCount(): number {
@@ -2263,19 +2267,13 @@ export function attachVoiceLive(
     // Upgrade throttle per IP — invented pairings previously reached
     // identity/pool reads at whatever rate the caller chose.
     {
-      const forwarded = req.headers['x-forwarded-for'];
-      const ip = (typeof forwarded === 'string' && forwarded.split(',')[0]?.trim())
-        || req.socket.remoteAddress || 'unknown';
-      const nowMs = Date.now();
-      const hits = (voiceUpgradeHits.get(ip) ?? []).filter((t) => nowMs - t < 60_000);
-      hits.push(nowMs);
-      voiceUpgradeHits.set(ip, hits);
-      if (voiceUpgradeHits.size > 1000) {
-        for (const [key, times] of voiceUpgradeHits) {
-          if (times.every((t) => nowMs - t >= 60_000)) voiceUpgradeHits.delete(key);
-        }
-      }
-      if (hits.length > 60) {
+      const ip = throttleIpKey(clientIpFromForwarded(
+        req.headers['x-forwarded-for'],
+        req.socket.remoteAddress,
+        trustProxyEnabled(process.env),
+      ));
+      const verdict = voiceUpgradeBuckets.check([`ip:${ip}`, 'global'], [60, 240], 60_000);
+      if (!verdict.allowed) {
         rejectCoded('upgrade-throttled', 'Too many live-call attempts — wait a minute and retry.');
         return;
       }
@@ -2308,7 +2306,7 @@ export function attachVoiceLive(
     }
     // Pass1 A08-03: an invented 32-hex id is not an identity — the
     // pairing must be registered server-side.
-    if (!listPairings().some((entry) => entry.id === resolvePairingId(req))) {
+    if (!isPairingRegistered(resolvePairingId(req))) {
       rejectCoded('pairing-required', 'This browser is not paired with the server. Pair again to continue.');
       return;
     }

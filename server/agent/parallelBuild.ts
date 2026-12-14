@@ -50,7 +50,7 @@ import { listRouterKeys, type RouterKey, type RouterProvider } from '../router/k
 import { isKeyPoolReadFailed } from './userKeyPools.ts';
 import { keyFingerprint, leaseKey, releaseKey } from './keyState.ts';
 import { executeServerTool, type ToolExecutionContext } from './geminiService.ts';
-import { ownerKeyForPairing } from './sessionOwnership.ts';
+import { ownerKeyForPairing, projectDirStem } from './sessionOwnership.ts';
 import { deployHtmlFile } from './websiteDeployer.ts';
 import { addLlmStep, costTierOfModel, estimateTokens, type TurnUsage } from './usage.ts';
 import { heapLimitSummary, logMemoryUsage, oldSpaceCeilingMB } from './memoryInstrumentation.ts';
@@ -1847,7 +1847,7 @@ export async function runParallelCoders(opts: {
     let indexContent: string | undefined;
 
     const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null;
-    const safeSession = (opts.sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+    const safeSession = opts.sessionId ? projectDirStem(opts.sessionId) : '';
     const sessionIndexTarget = safeSession ? `projects/${safeSession}/index.html` : 'projects/index.html';
 
     // Run-scoped cancellation/deadline signal + periodic elapsed-time progress
@@ -2929,7 +2929,7 @@ export async function runParallelCoders(opts: {
     if (restoreContent === undefined && !indexOwned && !runStopped() && !runAbort.signal.aborted) {
       try {
         const prevPath = opts.sessionId
-          ? path.join(process.cwd(), 'projects', opts.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_'), 'index.html')
+          ? path.join(process.cwd(), 'projects', projectDirStem(opts.sessionId), 'index.html')
           : path.join(process.cwd(), 'projects', 'index.html');
         restoreContent = await fs.readFile(prevPath, 'utf-8');
       } catch { /* no previous index — nothing to restore */ }
@@ -3007,7 +3007,7 @@ export async function runParallelCoders(opts: {
  * told the prefixed path, never the bare name.
  */
 export function sessionFileTarget(f: string, sessionId?: string | null): string {
-  const safe = (sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+  const safe = sessionId ? projectDirStem(sessionId) : '';
   const base = safe ? `projects/${safe}` : 'projects';
   // A20-H2: normalize first (backslashes, leading /, . and ..) and clamp
   // anything escaping back inside the session dir (basename) — a part

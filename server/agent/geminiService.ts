@@ -24,7 +24,7 @@ import { nexusTools, executeNexusTool, NEXUS_TOOL_NAMES } from "./nexusTools.ts"
 import { searchWeb, formatSearchResults } from "./webSearch.ts";
 import { addFirebaseToProject, deployFirebaseHosting } from "./firebaseConnect.ts";
 import { readUserMemory, appendUserMemory } from "./memory.ts";
-import { ownerKeyForPairing, getSessionOwner, ensureSessionAccess, newSessionId, LEGACY_OWNER, isOwnerKey, ownerMatches, filterGitStatusForOwner, filterGitDiffForOwner } from "./sessionOwnership.ts";
+import { ownerKeyForPairing, getSessionOwner, ensureSessionAccess, newSessionId, LEGACY_OWNER, isOwnerKey, ownerMatches, filterGitStatusForOwner, filterGitDiffForOwner, projectDirStem } from "./sessionOwnership.ts";
 import { canonicalizePath } from "./pathSafety.ts";
 import { isSecretBasename, hasSecretDirSegment, isSecretDirName } from "./secretDenyList.ts";
 import { scrubbedChildEnv, installChildEnv, gitHardenedEnv } from "./childEnv.ts";
@@ -3834,7 +3834,7 @@ function resolveSafePath(userPath: string, isWebsiteTarget: boolean = false, ses
   // `projects/<file>` both land in the session dir. Paths that already
   // name a session dir (3+ segments) are left alone — the executor's
   // ownership guard is the enforcement for those.
-  const safeSession = (sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+  const safeSession = sessionId ? projectDirStem(sessionId) : '';
   // R3 H1: absolute paths name their location already — never re-root
   // them into projects/<session>/ (a model echoing back an absolute
   // path from a previous result must read/write that exact file).
@@ -4375,7 +4375,7 @@ export function verifyPreviewTargetRefusal(rawTarget: string, execCtx?: ToolExec
   // turn must not verify (or enumerate, via sibling discovery) another
   // session's pages. When the caller has a session id, the target's
   // session segment must be that session.
-  const ownSession = (execCtx?.sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+  const ownSession = execCtx?.sessionId ? projectDirStem(execCtx.sessionId) : '';
   const sessionRefusal = (pathname: string): string | null => {
     if (!ownSession) return null;
     const seg = pathname.match(/^\/projects\/([A-Za-z0-9_-]+)\//)?.[1] || '';
@@ -5846,7 +5846,7 @@ export function resolvePreviewSessionDir(
   const rel = dirMatch
     ? `projects/${dirMatch[1]}`
     : execCtx?.sessionId
-      ? `projects/${execCtx.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}`
+      ? `projects/${projectDirStem(execCtx.sessionId)}`
       : null;
   if (!rel) return null;
 
@@ -6301,7 +6301,10 @@ let heavyChildActive = false;
 interface HeavyChildWaiter {
   resolve: () => void;
   cleanup: () => void;
+  priority: boolean;
 }
+// Pass2 B28-M5: bounded waiter queue (was unbounded FIFO).
+export const MAX_HEAVY_CHILD_WAITERS = 20;
 const heavyChildWaiters: HeavyChildWaiter[] = [];
 
 export interface HeavyChildError extends Error {
@@ -6336,12 +6339,18 @@ export function isHeavyChildBusyError(err: unknown): boolean {
 export async function withHeavyChildSlot<T>(
   label: string,
   fn: () => Promise<T>,
-  opts?: { queueTimeoutMs?: number },
+  opts?: { queueTimeoutMs?: number; priority?: boolean },
 ): Promise<T> {
   if (heavyChildActive) {
     const waitMs = opts?.queueTimeoutMs ?? HEAVY_CHILD_QUEUE_TIMEOUT_MS;
+    // Owner-shell labels (and explicit priority) jump queued
+    // non-priority waiters; the queue itself is bounded.
+    const priority = opts?.priority === true || /owner/i.test(label);
+    if (heavyChildWaiters.length >= MAX_HEAVY_CHILD_WAITERS && !priority) {
+      throw heavyChildBusyError(label, 0);
+    }
     await new Promise<void>((resolve, reject) => {
-      const waiter: HeavyChildWaiter = { resolve, cleanup: () => {} };
+      const waiter: HeavyChildWaiter = { resolve, cleanup: () => {}, priority };
       // No unref: the caller is actively awaiting this slot — an
       // unref'd timer lets the process exit with the wait unsettled
       // when it is the only pending handle (browserWorker precedent).
@@ -6352,7 +6361,13 @@ export async function withHeavyChildSlot<T>(
         reject(heavyChildBusyError(label, waitMs));
       }, Math.max(0, waitMs));
       waiter.cleanup = () => { clearTimeout(timer); };
-      heavyChildWaiters.push(waiter);
+      if (priority) {
+        const i = heavyChildWaiters.findIndex((w) => !w.priority);
+        if (i >= 0) heavyChildWaiters.splice(i, 0, waiter);
+        else heavyChildWaiters.push(waiter);
+      } else {
+        heavyChildWaiters.push(waiter);
+      }
     });
   }
   heavyChildActive = true;
@@ -8472,7 +8487,7 @@ export async function executeServerTool(
         if (isSecret) return { error: `Access denied — secret file ${relative} cannot be overwritten.` };
         if (isProtected) {
           const base = path.basename(requested).toLowerCase();
-          const safeSid = (execCtx?.sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+          const safeSid = execCtx?.sessionId ? projectDirStem(execCtx.sessionId) : '';
           // R2 N2: the refusal names the REQUESTED target, never the
           // re-rooted path — a bare `package.json` is not a "system root
           // file projects/<session>/package.json". The hint still says
@@ -8551,7 +8566,7 @@ export async function executeServerTool(
         } else if (relative.startsWith('projects/') && /\.(tsx|jsx|ts|css)$/i.test(relative)) {
           const seg = relative.split('/')[1];
           const sid = execCtx?.sessionId
-            ? execCtx.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')
+            ? projectDirStem(execCtx.sessionId)
             : seg && !seg.includes('.') ? seg : '';
           previewUrl = sid ? `/projects/${sid}/index.html` : '/projects/index.html';
         }
@@ -8600,7 +8615,7 @@ export async function executeServerTool(
         // file-edit route).
         if (isProtected) {
           const base = path.basename(requested).toLowerCase();
-          const safeSid = (execCtx?.sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+          const safeSid = execCtx?.sessionId ? projectDirStem(execCtx.sessionId) : '';
           // R2 N2: the refusal names the REQUESTED target, never the
           // re-rooted path (same rule as the write_to_file refusal
           // above) — the hint says where a session-scoped config file
@@ -8699,7 +8714,7 @@ export async function executeServerTool(
         } else if (relative.startsWith('projects/') && /\.(tsx|jsx|ts|css)$/i.test(relative)) {
           const seg = relative.split('/')[1];
           const sid = execCtx?.sessionId
-            ? execCtx.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')
+            ? projectDirStem(execCtx.sessionId)
             : seg && !seg.includes('.') ? seg : '';
           previewUrl = sid ? `/projects/${sid}/index.html` : '/projects/index.html';
         }
@@ -8736,7 +8751,7 @@ export async function executeServerTool(
         // (same gap as replace_file_content above).
         if (isProtected) {
           const base = path.basename(requested).toLowerCase();
-          const safeSid = (execCtx?.sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+          const safeSid = execCtx?.sessionId ? projectDirStem(execCtx.sessionId) : '';
           // R2 N2: the refusal names the REQUESTED target, never the
           // re-rooted path (same rule as the write_to_file refusal
           // above) — the hint says where a session-scoped config file
@@ -9938,7 +9953,7 @@ export async function executeServerTool(
         // restarts this server.)
         const port = Number(process.env.PORT) || 3000;
         const previewPath = execCtx?.sessionId
-          ? `/projects/${execCtx.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
+          ? `/projects/${projectDirStem(execCtx.sessionId)}/index.html`
           : '/projects/index.html';
         try {
           // R1 F-04 (lock removed 2026-12-05): /projects used to be
@@ -10346,7 +10361,7 @@ export async function executeServerTool(
       case 'verify_live_preview': {
         const port = Number(process.env.PORT) || 3000;
         const defaultPath = execCtx?.sessionId
-          ? `/projects/${execCtx.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
+          ? `/projects/${projectDirStem(execCtx.sessionId)}/index.html`
           : '/projects/index.html';
         const rawTarget = ((typeof toolArgs.targetUrl === 'string' && toolArgs.targetUrl) || defaultPath).trim();
         // R4 S01 F5: refuse non-preview targets before any fetch — an

@@ -31,6 +31,7 @@
 // answer, that call costs tokens. The goal is: no model call unless a model
 // is actually needed.
 import fs from 'fs/promises';
+import { projectDirStem } from './sessionOwnership.ts';
 import fsSync from 'fs';
 import path from 'path';
 import { canonicalInside } from './pathSafety.ts';
@@ -140,7 +141,7 @@ export function resolveBrowserOpenUrl(sessionId: string | undefined, origin?: st
   if (!base) return null;
   const cwd = process.cwd();
   const candidates = sessionId
-    ? [`projects/${sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`, 'projects/index.html']
+    ? [`projects/${projectDirStem(sessionId)}/index.html`, 'projects/index.html']
     : ['projects/index.html'];
   for (const c of candidates) {
     try {
@@ -471,7 +472,7 @@ function isPathLikeTail(tail: string, projectDir: string): boolean {
 export function matchDirectCommand(prompt: string, sessionId?: string, origin?: string): DirectCommand | null {
   const p = cleanPrompt(prompt);
   if (!p) return null;
-  const projectDir = sessionId ? `projects/${sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}` : 'projects';
+  const projectDir = sessionId ? `projects/${projectDirStem(sessionId)}` : 'projects';
   // R2-P2-S20-M4 + R2-P3-S20-M1: compound requests fall through to
   // the model whole, whatever shape they start with (list, git,
   // search, …). Deterministic edits (change title / replace) are
@@ -988,7 +989,7 @@ async function fileFingerprint(args: Record<string, unknown>, sessionId?: string
   const p = (args.AbsolutePath || args.filePath || args.path || args.SearchPath) as string | undefined;
   if (!p || typeof p !== 'string') return null;
   const candidates: string[] = [];
-  const safeSession = (sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+  const safeSession = sessionId ? projectDirStem(sessionId) : '';
   if (safeSession && !path.isAbsolute(p)) {
     const normalized = path.posix.normalize(p.replace(/^[/\\]+/, '').replace(/\\/g, '/'));
     const escapes = normalized === '..' || normalized.startsWith('../');
@@ -1029,7 +1030,7 @@ const FILE_CACHE_TOOLS = new Set(['view_file', 'fileRead']);
 async function dirFingerprint(tool: string, args: Record<string, unknown>, sessionId?: string): Promise<string | null> {
   if (!DIR_CACHE_TOOLS.has(tool)) return null;
   const named = (args.DirectoryPath || args.SearchPath) as string | undefined;
-  const safeSession = (sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+  const safeSession = sessionId ? projectDirStem(sessionId) : '';
   let root = named && typeof named === 'string'
     ? (path.isAbsolute(named) ? named : path.join(process.cwd(), named))
     : path.join(process.cwd(), 'projects', safeSession);

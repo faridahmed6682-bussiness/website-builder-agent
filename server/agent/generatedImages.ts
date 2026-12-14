@@ -9,6 +9,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { canonicalizePath } from './pathSafety.ts';
 import { generatedImageExtension } from './auditPass1Guards.ts';
+import { projectDirStem } from './sessionOwnership.ts';
 
 export const GENERATED_MAX_BYTES = 10 * 1024 * 1024;
 /** A05-M8 name for the same cap (both generators share one store). */
@@ -184,7 +185,8 @@ async function saveGeneratedImageChecked(
   const fileName = `image-${tag}-${crypto.randomUUID()}.${ext}`;
   await fs.writeFile(path.join(dir, fileName), buf);
   let projectPath: string | undefined;
-  const sessionId = (opts.sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+  // Pass2 B01-H1: project copy lands in the stem dir.
+  const sessionId = opts.sessionId ? projectDirStem(opts.sessionId) : '';
   if (sessionId) {
     try {
       const projDir = path.resolve(process.cwd(), 'projects', sessionId, 'generated');

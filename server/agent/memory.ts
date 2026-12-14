@@ -20,8 +20,8 @@
 import fs from 'fs/promises';
 import path from 'path';
 import crypto from 'node:crypto';
-import { claimSession, filterOwnedSessionIds, getSessionOwner, isOwnerKey, ownerKeyForPairing, ownerMatches, pairingFileStem, sessionOwnersForIds, projectDirStem } from './sessionOwnership.ts';
-import { isArchiveExcludedBasename, isSecretBasename } from './secretDenyList.ts';
+import { claimSession, filterOwnedSessionIds, getSessionOwner, isOwnerKey, ownerKeyForPairing, ownerMatches, pairingFileStem, releaseSessionClaim, sessionOwnersForIds, projectDirStem, withProjectDirLock } from './sessionOwnership.ts';
+import { isArchiveExcludedPath } from './secretDenyList.ts';
 import { SkippedList, StreamingZipWriter, ZIP_ENTRY_MAX_BYTES, ZIP_MAX_ENTRIES } from './streamZip.ts';
 import { atomicWriteFile } from './atomicFile.ts';
 
@@ -938,8 +938,8 @@ export async function listChats(ownerKey?: string): Promise<Array<{ id: string; 
 /** List built projects, newest first. When ownerKey is given, only
  * that pairing's projects are listed (S18-H5). Without it, all projects
  * are listed (legacy behaviour for internal callers). */
-export async function listProjects(ownerKey?: string): Promise<Array<{ sessionId: string; title: string; updatedAt: number; files: number; sizeBytes: number; url: string }>> {
-  const out: Array<{ sessionId: string; title: string; updatedAt: number; files: number; sizeBytes: number; url: string }> = [];
+export async function listProjects(ownerKey?: string): Promise<Array<{ sessionId: string; title: string; updatedAt: number; files: number; sizeBytes: number; url: string; truncated?: boolean }>> {
+  const out: Array<{ sessionId: string; title: string; updatedAt: number; files: number; sizeBytes: number; url: string; truncated?: boolean }> = [];
   let entries: string[] = [];
   try {
     entries = await fs.readdir(PROJECTS_DIR);
@@ -948,7 +948,14 @@ export async function listProjects(ownerKey?: string): Promise<Array<{ sessionId
   }
   // R2-P3-S16-M4: one stored-id map for the whole listing.
   const chatsById = await readChatsByStoredId();
+  // Pass2 B22-M3: project dirs are stems — a chat stored under its
+  // raw id must still title its stem dir.
+  const chatsByStem = new Map<string, StoredChat>();
+  for (const [id, chat] of chatsById) chatsByStem.set(projectDirStem(id), chat);
   for (const name of entries) {
+    // Pass2 B22-M3: staging dirs (.restore-tmp-*, .restore-keep-*)
+    // are not projects.
+    if (name.startsWith('.')) continue;
     const dir = path.join(PROJECTS_DIR, name);
     try {
       const st = await fs.stat(dir);
@@ -956,14 +963,15 @@ export async function listProjects(ownerKey?: string): Promise<Array<{ sessionId
       await fs.stat(path.join(dir, 'index.html'));
       // L9: count files + bytes RECURSIVELY — a project with nested
       // assets/ subdirectories used to report only its top-level files.
-      const { files, sizeBytes } = await walkProjectDir(dir);
-      const chat = chatsById.get(name);
+      const { files, sizeBytes, truncated } = await walkProjectDirCached(dir, st.mtimeMs);
+      const chat = chatsById.get(name) ?? chatsByStem.get(name);
       out.push({
         sessionId: name,
         title: chat?.title || name,
         updatedAt: Math.max(st.mtimeMs, chat?.updatedAt || 0),
         files,
         sizeBytes,
+        ...(truncated ? { truncated: true } : {}),
         url: `/projects/${name}/index.html`,
       });
     } catch { /* not a project dir (no index.html) */ }
@@ -975,10 +983,25 @@ export async function listProjects(ownerKey?: string): Promise<Array<{ sessionId
 }
 
 /** L9: recursive file count + byte total for one project directory
- * (same walk shape as copyDirRecursive below; skips oversized files). */
-async function walkProjectDir(dir: string): Promise<{ files: number; sizeBytes: number }> {
+ * (same walk shape as copyDirRecursive below; skips oversized files).
+ * Pass2 B22-M3: bounded (5,000 entries / depth 32, truncation
+ * reported) and cached by dir mtime for 30 s — the listing walked
+ * every project tree in full on every call. */
+const projectWalkCache = new Map<string, { mtimeMs: number; at: number; files: number; sizeBytes: number; truncated: boolean }>();
+async function walkProjectDirCached(dir: string, mtimeMs: number): Promise<{ files: number; sizeBytes: number; truncated: boolean }> {
+  const hit = projectWalkCache.get(dir);
+  if (hit && hit.mtimeMs === mtimeMs && Date.now() - hit.at < 30_000) return hit;
+  const budget = { entries: 0, truncated: false };
+  const { files, sizeBytes } = await walkProjectDir(dir, 0, budget);
+  const entry = { mtimeMs, at: Date.now(), files, sizeBytes, truncated: budget.truncated };
+  if (projectWalkCache.size > 1000) projectWalkCache.clear();
+  projectWalkCache.set(dir, entry);
+  return entry;
+}
+async function walkProjectDir(dir: string, depth: number, budget: { entries: number; truncated: boolean }): Promise<{ files: number; sizeBytes: number }> {
   let files = 0;
   let sizeBytes = 0;
+  if (depth > 32) { budget.truncated = true; return { files, sizeBytes }; }
   let entries: import('fs').Dirent[];
   try {
     entries = await fs.readdir(dir, { withFileTypes: true });
@@ -986,10 +1009,12 @@ async function walkProjectDir(dir: string): Promise<{ files: number; sizeBytes: 
     return { files, sizeBytes };
   }
   for (const e of entries) {
+    budget.entries += 1;
+    if (budget.entries > 5000) { budget.truncated = true; break; }
     const fp = path.join(dir, e.name);
     try {
       if (e.isDirectory()) {
-        const sub = await walkProjectDir(fp);
+        const sub = await walkProjectDir(fp, depth + 1, budget);
         files += sub.files;
         sizeBytes += sub.sizeBytes;
       } else if (e.isFile()) {
@@ -1006,21 +1031,40 @@ async function walkProjectDir(dir: string): Promise<{ files: number; sizeBytes: 
 // ---------------------------------------------------------------------------
 // Clone / remix a project (Step 14)
 // ---------------------------------------------------------------------------
-async function copyDirRecursive(src: string, dest: string): Promise<number> {
+interface CopyBudget { entries: number; files: number; bytes: number }
+async function copyDirRecursive(
+  src: string,
+  dest: string,
+  opts?: { allowVersionMeta?: boolean; budget?: CopyBudget; base?: string },
+): Promise<number> {
+  const budget = opts?.budget ?? { entries: 0, files: 0, bytes: 0 };
+  const base = opts?.base ?? src;
   await fs.mkdir(dest, { recursive: true });
   let count = 0;
   const entries = await fs.readdir(src, { withFileTypes: true });
   for (const e of entries) {
-    // A20-M85: a clone must never resurrect a secret the user deleted —
-    // secret stores and Firebase key files are skipped, like backups.
-    if (isArchiveExcludedBasename(e.name)) continue;
     const s = path.join(src, e.name);
+    const rel = path.relative(base, s);
+    // A20-M85 + Pass2 B22-H1: a clone must never resurrect a secret —
+    // path-aware exclusion (.aws/config, .docker/config.json,
+    // dotfiles), not basename-only. Version meta rides along only
+    // for a version-tree clone.
+    const isVersionMeta = opts?.allowVersionMeta === true && e.name === VERSION_META_FILENAME;
+    if (!isVersionMeta && isArchiveExcludedPath(rel)) continue;
+    // Pass2 B22-H3: clone copy caps (entries/files/bytes).
+    budget.entries += 1;
+    if (budget.entries > 20_000) throw new Error('Clone exceeds the 20,000-entry copy limit.');
     const d = path.join(dest, e.name);
     if (e.isDirectory()) {
-      count += await copyDirRecursive(s, d);
+      count += await copyDirRecursive(s, d, { ...opts, budget, base });
     } else if (e.isFile()) {
       const st = await fs.stat(s);
       if (st.size > 10 * 1024 * 1024) continue; // skip oversized files
+      budget.files += 1;
+      budget.bytes += st.size;
+      if (budget.files > 10_000 || budget.bytes > 256 * 1024 * 1024) {
+        throw new Error('Clone exceeds the copy size limit (10,000 files / 256 MB).');
+      }
       await fs.copyFile(s, d);
       count++;
     }
@@ -1034,8 +1078,15 @@ async function copyDirRecursive(src: string, dest: string): Promise<number> {
  * null when the source session does not exist at all. When ownerKey is
  * given, the clone is claimed for that pairing (S18-H5). */
 export async function cloneProject(sourceId: string, ownerKey?: string): Promise<{ sessionId: string; title: string; url: string | null; files: number } | null> {
+  // Pass2 B22-M9: serialise against restore/snapshot of the source.
+  return withProjectDirLock(sourceId, () => cloneProjectUnlocked(sourceId, ownerKey));
+}
+
+async function cloneProjectUnlocked(sourceId: string, ownerKey?: string): Promise<{ sessionId: string; title: string; url: string | null; files: number } | null> {
   const safe = safeSessionId(sourceId);
-  const srcDir = path.join(PROJECTS_DIR, safe);
+  // Pass2 B01-H1/B22-C1: source dir is the stem, like everywhere.
+  const stem = projectDirStem(sourceId);
+  const srcDir = path.join(PROJECTS_DIR, stem);
   // R2-P3-S16-L4: a raw id the sanitiser rewrites must load by its
   // own hash filename — loading the sanitised form scans by stored
   // id and can return a colliding id's chat.
@@ -1053,7 +1104,7 @@ export async function cloneProject(sourceId: string, ownerKey?: string): Promise
   // suffix whole (the random part also makes two clones in the same
   // millisecond distinct, which the timestamp alone did not).
   const suffix = `-copy-${String(Date.now())}-${Math.random().toString(36).slice(2, 10)}`;
-  const newId = `${safe.slice(0, Math.max(0, 80 - suffix.length))}${suffix}`;
+  const newId = `${stem.slice(0, Math.max(0, 80 - suffix.length))}${suffix}`;
   // Claim the clone BEFORE any file exists for it: claimSession refuses
   // sessions that already have stored data (they belong to legacy), so
   // claiming after the copy would leave the clone legacy-owned.
@@ -1061,11 +1112,19 @@ export async function cloneProject(sourceId: string, ownerKey?: string): Promise
     if (!claimSession(newId, ownerKey)) return null; // A20-M6 honour refused claim
   }
   let files = 0;
-  if (hasDir) {
-    files = await copyDirRecursive(srcDir, path.join(PROJECTS_DIR, newId));
+  // Pass2 B22-H3: a failed/over-cap clone rolls back — no partial
+  // project dir, chat, versions or claim left behind.
+  try {
+    if (hasDir) {
+      files = await copyDirRecursive(srcDir, path.join(PROJECTS_DIR, newId));
+    }
+  } catch (err) {
+    await fs.rm(path.join(PROJECTS_DIR, newId), { recursive: true, force: true }).catch(() => {});
+    if (ownerKey !== undefined) releaseSessionClaim(newId, ownerKey);
+    throw err;
   }
   const now = Date.now();
-  const title = srcChat ? `Copy of ${srcChat.title || safe}` : `Copy of ${safe}`;
+  const title = srcChat ? `Copy of ${srcChat.title || stem}` : `Copy of ${stem}`;
   if (srcChat) {
     // R2-P2-S16-L9: cloned messages get their OWN copies of attached
     // chat images — sharing the source's refs meant pruning/deleting
@@ -1139,9 +1198,9 @@ export async function cloneProject(sourceId: string, ownerKey?: string): Promise
   }
   // R2-P2-S16-L9: version checkpoints clone with the project.
   try {
-    const srcVersions = path.join(VERSIONS_DIR, safe);
+    const srcVersions = path.join(VERSIONS_DIR, stem);
     if ((await fs.stat(srcVersions)).isDirectory()) {
-      await copyDirRecursive(srcVersions, path.join(VERSIONS_DIR, newId));
+      await copyDirRecursive(srcVersions, path.join(VERSIONS_DIR, newId), { allowVersionMeta: true });
     }
   } catch { /* no checkpoints for this session */ }
   return { sessionId: newId, title, url: hasDir ? `/projects/${newId}/index.html` : null, files };
@@ -1194,7 +1253,9 @@ async function addProjectDirToZip(
     // secret stores, .pem/.key, dotfiles and firebase.js (plaintext
     // Firebase apiKey) all landed in the ZIP. Same shared deny-list as
     // the download endpoints, plus dotfiles.
-    if (e.name.startsWith('.') || isSecretBasename(e.name) || isArchiveExcludedBasename(e.name)) {
+    // Pass2 B22-H1: judge the project-relative path, not the basename.
+    const relInProject = zp.split('/').slice(2).join('/');
+    if (isArchiveExcludedPath(relInProject)) {
       skipped.push(zp);
       continue;
     }
@@ -1252,7 +1313,7 @@ async function addVersionsDirToZip(
     for (const e of entries) {
       if (zipWalkExhausted(zip, skipped)) return;
       const zp = `versions/${sessionId}/${v.name}/${e.name}`;
-      if (e.name !== VERSION_META_FILENAME && (isSecretBasename(e.name) || isArchiveExcludedBasename(e.name))) {
+      if (e.name !== VERSION_META_FILENAME && isArchiveExcludedPath(e.name)) {
         skipped.push(zp);
         continue;
       }
@@ -1286,7 +1347,8 @@ async function addVersionFilesToZip(
     if (zipWalkExhausted(zip, skipped)) return;
     const fp = path.join(dir, e.name);
     const zp = `${zipPrefix}/${e.name}`;
-    if (isSecretBasename(e.name) || isArchiveExcludedBasename(e.name)) {
+    const relInVersion = zp.split('/').slice(3).join('/');
+    if (isArchiveExcludedPath(relInVersion)) {
       skipped.push(zp);
       continue;
     }
@@ -1457,14 +1519,14 @@ export async function streamBackup(out: NodeJS.WritableStream, ownerKey?: string
   // session — including chat-only sessions with no project at all.
   for (const sessionId of backupSessionIds) {
     if (!projectIds.has(sessionId)) {
-      const dir = path.join(PROJECTS_DIR, safeSessionId(sessionId));
+      const dir = path.join(PROJECTS_DIR, projectDirStem(sessionId));
       try {
         if ((await fs.stat(dir)).isDirectory()) {
-          await addProjectDirToZip(zip, dir, `projects/${safeSessionId(sessionId)}`, skipped);
+          await addProjectDirToZip(zip, dir, `projects/${projectDirStem(sessionId)}`, skipped);
         }
       } catch { /* no project dir for this session */ }
     }
-    await addVersionsDirToZip(zip, safeSessionId(sessionId), skipped);
+    await addVersionsDirToZip(zip, projectDirStem(sessionId), skipped);
   }
   if (skipped.length > 0) {
     // L1: the skipped-list entry itself is an addBuffer — guard it

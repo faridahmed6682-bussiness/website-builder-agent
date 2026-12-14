@@ -6,6 +6,7 @@ import { CODING_SKILLS_REGISTRY } from './skillsRegistry.ts';
 import { splitHistoryWindow } from './historyWindow.ts';
 import { buildBasePrompt, defaultSnapshot } from './persona.ts';
 import { REPAIR_CONFIG_GUARDRAIL } from './verifyEscalation.ts';
+import { projectDirStem } from './sessionOwnership.ts';
 
 /**
  * R2 M1: the PWA icon files every deployed manifest references.
@@ -40,6 +41,11 @@ export async function copyPwaIcons(targetDir: string): Promise<string[]> {
   if (!publicDir) return [];
   const copied: string[] = [];
   for (const name of PWA_ICON_FILES) {
+    try {
+      // Pass2 B22-M7: never overwrite the site's own icon.
+      await fs.access(path.join(targetDir, name));
+      continue;
+    } catch { /* absent — copy below */ }
     try {
       await fs.copyFile(path.join(publicDir, name), path.join(targetDir, name));
       copied.push(name);
@@ -191,7 +197,7 @@ For any non-trivial coding or app-building request, FIRST call \`omo_coordinate\
     : '';
 
   const sessionPreviewTarget = options.sessionId
-    ? `projects/${options.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
+    ? `projects/${projectDirStem(options.sessionId)}/index.html`
     : 'projects/index.html';
 
   // Skill list is generated from CODING_SKILLS_REGISTRY (single source of
@@ -447,7 +453,7 @@ Phase 6: Scannable Structured Reporting
 
 2. React + TypeScript + Tailwind + Firebase (In-Browser Sandpack Runtime) Mode:
    - SMART DEFAULT (applies to ALL site types — interactive apps, dashboards, shops, blogs, service-business and media sites, landing pages, portfolios): build it in **React + TypeScript + Tailwind CSS** by default (matching Google AI Studio style). The multi-page shop/blog/business/media modes below are built the same way — same pages, same features, same configs — as a multi-page React app (.tsx files under src/), not as plain .html files. Only build plain HTML when the user explicitly asked for plain/vanilla HTML.
-   - Call \`read_skill('frontend-design')\` and \`read_skill('frontend-developer')\` first, then write modular React + TypeScript files directly inside \`projects/${options.sessionId ? options.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_') : '<sessionId>'}/\`:
+   - Call \`read_skill('frontend-design')\` and \`read_skill('frontend-developer')\` first, then write modular React + TypeScript files directly inside \`projects/${options.sessionId ? projectDirStem(options.sessionId) : '<sessionId>'}/\`:
      * \`package.json\` with \`"react": "^18.3.1"\`, \`"react-dom": "^18.3.1"\`, \`"lucide-react"\`, and any needed client npm packages (e.g. \`"firebase"\`, \`"recharts"\`, \`"clsx"\`, \`"tailwind-merge"\`, \`"framer-motion"\`).
      * \`index.html\` with \`<title>\`, Google Fonts if helpful, \`<div id="root"></div>\`, and \`<script type="module" src="/src/main.tsx"></script>\`.
      * \`src/index.css\` (Tailwind utility classes work automatically via Play CDN in Sandpack — avoid PostCSS-only plugins).
@@ -520,7 +526,7 @@ When the user asks for a photo gallery / গ্যালারি / lightbox / p
 - Action over talk: call tools directly instead of saying what tool you will call next.
 - Provide concise, scannable completion summaries without pasting source files into chat.${
   options.preferredBuildStack === 'react'
-    ? `\n\n[ACTIVE BUILD STACK SMART DEFAULT: REACT + TYPESCRIPT + TAILWIND (SANDPACK)]\nThis task is suited for a modular React + TypeScript + Tailwind CSS app inside projects/${options.sessionId ? options.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_') : '<sessionId>'}/ (do NOT build it as a single-file plain HTML page unless the user explicitly requested plain HTML). Write projects/${options.sessionId ? options.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_') : '<sessionId>'}/package.json, index.html, src/index.css, src/main.tsx, src/App.tsx, and src/components/*.tsx cleanly, then verify with compile_applet and verify_live_preview.`
+    ? `\n\n[ACTIVE BUILD STACK SMART DEFAULT: REACT + TYPESCRIPT + TAILWIND (SANDPACK)]\nThis task is suited for a modular React + TypeScript + Tailwind CSS app inside projects/${options.sessionId ? projectDirStem(options.sessionId) : '<sessionId>'}/ (do NOT build it as a single-file plain HTML page unless the user explicitly requested plain HTML). Write projects/${options.sessionId ? projectDirStem(options.sessionId) : '<sessionId>'}/package.json, index.html, src/index.css, src/main.tsx, src/App.tsx, and src/components/*.tsx cleanly, then verify with compile_applet and verify_live_preview.`
     : ''
 }`;
 }
@@ -625,7 +631,7 @@ export async function deployHtmlFile(
       const swRegisterScript = `
   <!-- PWA Service Worker Registration & Install Prompt (Auto-injected by Nexus AI) -->
   <script>
-    if ('serviceWorker' in navigator) {
+    if ('serviceWorker' in navigator && location.origin !== 'null') {
       window.addEventListener('load', function() {
         navigator.serviceWorker.register('./sw.js').then(function(reg) {
           console.log('Nexus PWA Service Worker registered:', reg.scope);
@@ -823,7 +829,8 @@ export async function deployHtmlFile(
     // legacy no-session path.
     const projectsDir = path.resolve(process.cwd(), 'projects');
     await fs.mkdir(projectsDir, { recursive: true });
-    const safeSessionId = sessionId ? sessionId.replace(/[^a-zA-Z0-9_-]/g, '_') : null;
+    // Pass2 B01-H1/B22-C1: the stem, like every other project path.
+    const safeSessionId = sessionId ? projectDirStem(sessionId) : null;
     const targetDir = safeSessionId ? path.join(projectsDir, safeSessionId) : projectsDir;
     await fs.mkdir(targetDir, { recursive: true });
     // R2 M1: ship the manifest's icons with the site (best-effort —
@@ -849,7 +856,9 @@ export async function deployHtmlFile(
     const precachePages = Array.from(new Set([...listedPages, safeFileName]))
       .sort((a, b) => (a === 'index.html' ? -1 : b === 'index.html' ? 1 : a.localeCompare(b)));
     const precacheUrls = ['./', ...precachePages.map((f) => `./${f}`), './manifest.webmanifest', './icon.svg', './pwa-192x192.png', './pwa-512x512.png'];
-    const precacheBlock = precacheUrls.map((u) => `  '${u}',`).join('\n');
+    // Pass2 B22-M7: JSON-escaped — a page filename with a quote used
+    // to break out of the single-quoted JS string in sw.js.
+    const precacheBlock = precacheUrls.map((u) => `  ${JSON.stringify(u)},`).join('\n');
 
     // A20 M70: the cache name depends on CONTENT, not on write time —
     // the page set plus the hash of every .js/.css asset in the
@@ -1048,12 +1057,20 @@ self.addEventListener('fetch', (event) => {
     await fs.writeFile(path.join(targetDir, safeFileName), enrichedHtml, 'utf-8');
     const manifestPath = path.join(targetDir, 'manifest.webmanifest');
     const swPath = path.join(targetDir, 'sw.js');
-    let writeManifest = isIndexPage;
-    if (!writeManifest) {
-      try { await fs.access(manifestPath); } catch { writeManifest = true; }
-    }
+    // Pass2 B22-M7: a user-authored manifest/sw.js is never clobbered
+    // — only an absent file or our own generated one (marker) is
+    // rewritten.
+    let existingManifest: string | null = null;
+    try { existingManifest = await fs.readFile(manifestPath, 'utf-8'); } catch { /* absent */ }
+    const manifestIsOurs = existingManifest === null || existingManifest.includes('built with Nexus AI');
+    let writeManifest = isIndexPage && manifestIsOurs;
+    if (!writeManifest && existingManifest === null) writeManifest = true;
     if (writeManifest) await fs.writeFile(manifestPath, manifestContent, 'utf-8');
-    await fs.writeFile(swPath, swContent, 'utf-8');
+    let existingSw: string | null = null;
+    try { existingSw = await fs.readFile(swPath, 'utf-8'); } catch { /* absent */ }
+    if (existingSw === null || existingSw.includes('Nexus PWA Service Worker (Auto-generated')) {
+      await fs.writeFile(swPath, swContent, 'utf-8');
+    }
 
     // SEO files for the built site (best-effort — never fails the deploy).
     // baseUrl: explicit option (execCtx.origin) first, then the Render /
@@ -1086,7 +1103,14 @@ self.addEventListener('fetch', (event) => {
 export function extractPrecacheUrls(swContent: string): string[] | null {
   const m = (swContent || '').match(/const PRECACHE_URLS = \[([\s\S]*?)\];/);
   if (!m) return null;
-  return Array.from(m[1].matchAll(/'([^']+)'/g)).map((x) => x[1]);
+  // Pass2 B22-M7: precache entries are JSON strings now; accept the
+  // old single-quoted form too (already-deployed sw.js files).
+  const urls: string[] = [];
+  for (const x of m[1].matchAll(/"((?:[^"\\]|\\.)*)"|'([^']+)'/g)) {
+    if (x[2] !== undefined) { urls.push(x[2]); continue; }
+    try { urls.push(JSON.parse(`"${x[1]}"`) as string); } catch { /* skip malformed */ }
+  }
+  return urls;
 }
 
 /**

@@ -1160,7 +1160,7 @@ const STATES_FILE = path.join(DATA_DIR, 'github-oauth-states.json');
  * flow, so the callback stores the token in THAT pairing's slot even
  * when it arrives without a pairing cookie. pairingId null = the flow
  * was started by the legacy owner (no pairing cookie). */
-interface OAuthStateRecord { expiry: number; pairingId: string | null; }
+interface OAuthStateRecord { expiry: number; pairingId: string | null; ip?: string; }
 /** RAM S10 (R05 U10): count cap — states had a 10-min TTL but no
  * bound on how many could be minted inside the window (and each
  * mint re-persists the whole map). Past the cap the earliest-expiry
@@ -1199,6 +1199,7 @@ async function loadOAuthStates(): Promise<void> {
                 oauthStates.set(s, {
                   expiry: rec.expiry,
                   pairingId: typeof rec.pairingId === 'string' ? rec.pairingId : null,
+                  ...(typeof rec.ip === 'string' && rec.ip.length <= 64 ? { ip: rec.ip } : {}),
                 });
               }
             }
@@ -1261,7 +1262,20 @@ async function persistOAuthStates(): Promise<void> {
   await run;
 }
 
-export async function newOAuthState(pairingId?: string | null): Promise<string> {
+// Pass2 B28-M4: minting persisted the whole states file per state;
+// coalesce mints within 250 ms into one write. Consume/burn stay
+// immediate (single-use must survive a restart).
+let persistDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+function persistOAuthStatesDebounced(): void {
+  if (persistDebounceTimer) return;
+  persistDebounceTimer = setTimeout(() => {
+    persistDebounceTimer = null;
+    void persistOAuthStates();
+  }, 250);
+  persistDebounceTimer.unref?.();
+}
+
+export async function newOAuthState(pairingId?: string | null, ipKey?: string): Promise<string> {
   // R2-P2-S06-L2: never bind a state to an invalid pairing id —
   // the callback would store the token into the legacy slot.
   if (pairingId && !normalizePairingId(pairingId)) {
@@ -1273,14 +1287,21 @@ export async function newOAuthState(pairingId?: string | null): Promise<string> 
   // global cap instead of evicting another pairing's flow.
   const bound = pairingId ?? null;
   let own = 0;
-  for (const rec of oauthStates.values()) if (rec.pairingId === bound) own += 1;
+  let ownIp = 0;
+  for (const rec of oauthStates.values()) {
+    if (rec.pairingId === bound) own += 1;
+    if (ipKey && rec.ip === ipKey) ownIp += 1;
+  }
   if (own >= 3) throw new Error('Too many GitHub connect attempts in progress — please finish or wait a few minutes.');
+  // Pass2 B28-M4: per-IP live-state cap — pairing rotation filled
+  // the global 1,000-state cap and locked everyone out.
+  if (ipKey && ownIp >= 10) throw new Error('Too many GitHub connect attempts from this network — please wait a few minutes.');
   if (oauthStates.size >= OAUTH_STATES_MAX_ENTRIES) {
     throw new Error('GitHub connect is busy right now — please try again in a few minutes.');
   }
   const state = crypto.randomBytes(24).toString('hex');
-  oauthStates.set(state, { expiry: Date.now() + 10 * 60 * 1000, pairingId: pairingId ?? null });
-  await persistOAuthStates();
+  oauthStates.set(state, { expiry: Date.now() + 10 * 60 * 1000, pairingId: pairingId ?? null, ...(ipKey ? { ip: ipKey } : {}) });
+  persistOAuthStatesDebounced();
   return state;
 }
 

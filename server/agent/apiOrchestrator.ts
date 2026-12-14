@@ -46,7 +46,7 @@ import { buildBasePrompt, loadPersona } from "./persona.ts";
 import { matchDirectCommand, resolveBrowserWork, getCachedToolResult, setCachedToolResult, applyDirectEdit, captureDirectToolFingerprint } from "./directTools.ts";
 import { buildCacheKey, buildCacheConfigScope, buildCacheContextScope, buildCacheModelKey, getBuildCacheEntry, recordBuildCacheHit, noteBuildCacheGatedOut, setBuildCacheEntry, normalizeBuildPrompt, readBuildCacheProjectState, isSafeBuildCachePreviewTarget, isCacheHitSafeForProject, BUILD_CACHE_MAX_HTML_BYTES } from "./buildCache.ts";
 import { readUserMemory, saveChatTurn, loadChat, listProjects, listChats } from "./memory.ts";
-import { ownerKeyForPairing, ownerMatches, isOwnerKey, getSessionOwner, waitForSessionOwnersHydrated } from "./sessionOwnership.ts";
+import { ownerKeyForPairing, ownerMatches, isOwnerKey, getSessionOwner, waitForSessionOwnersHydrated, projectDirStem } from "./sessionOwnership.ts";
 import { isPairingRevoked, isOwnerPairing, waitForPairingRegistryHydrated } from "./pairingRegistry.ts";
 // Repo-work mode (R1, 2026-12-07): "work on an existing repo" — core
 // (parse/derive/guard/PR body/checkpoint/flow) lives in repoWork.ts;
@@ -722,26 +722,53 @@ export function maxConcurrentTurns(): number {
   return Number.isFinite(n) && n >= 1 ? Math.min(16, Math.floor(n)) : 3;
 }
 let runningTurnSlots = 0;
-const turnSlotWaiters: Array<{ free: boolean; resolve: (ok: boolean) => void }> = [];
+interface TurnSlotWaiter {
+  free: boolean;
+  owner: boolean;
+  settled: boolean;
+  resolve: (ok: boolean) => void;
+}
+const turnSlotWaiters: TurnSlotWaiter[] = [];
 export function turnSemaphoreStatsForTests(): { running: number; queued: number } {
   return { running: runningTurnSlots, queued: turnSlotWaiters.length };
 }
-async function acquireTurnSlot(free: boolean): Promise<boolean> {
+/** Pass2 B28-M10: queued waiters carry a deadline (free 5 min,
+ * non-free 15 min) and a cancel poll — a waiter used to sit forever
+ * holding its detached/free admission, and a watchdog-settled queued
+ * turn later executed outside all accounting. Priority: owner >
+ * non-free > free. */
+async function acquireTurnSlot(
+  free: boolean,
+  opts?: { owner?: boolean; isCancelled?: () => boolean },
+): Promise<boolean> {
   if (runningTurnSlots < maxConcurrentTurns() && turnSlotWaiters.length === 0) { runningTurnSlots += 1; return true; }
   if (turnSlotWaiters.length >= 20) return false;
   return await new Promise<boolean>((resolve) => {
-    const waiter = { free, resolve };
-    // Non-free ahead of queued free turns (owner priority lane).
-    if (!free) {
-      const i = turnSlotWaiters.findIndex((w) => w.free);
-      if (i >= 0) { turnSlotWaiters.splice(i, 0, waiter); return; }
-    }
-    turnSlotWaiters.push(waiter);
+    const waiter: TurnSlotWaiter = { free, owner: opts?.owner === true, settled: false, resolve };
+    const rank = (w: TurnSlotWaiter): number => (w.owner ? 0 : w.free ? 2 : 1);
+    const i = turnSlotWaiters.findIndex((w) => rank(w) > rank(waiter));
+    if (i >= 0) turnSlotWaiters.splice(i, 0, waiter);
+    else turnSlotWaiters.push(waiter);
+    const deadlineMs = free ? 5 * 60_000 : 15 * 60_000;
+    const startedAt = Date.now();
+    const timer = setInterval(() => {
+      if (waiter.settled) { clearInterval(timer); return; }
+      const cancelled = opts?.isCancelled?.() === true;
+      if (cancelled || Date.now() - startedAt >= deadlineMs) {
+        clearInterval(timer);
+        waiter.settled = true;
+        const idx = turnSlotWaiters.indexOf(waiter);
+        if (idx >= 0) turnSlotWaiters.splice(idx, 1);
+        resolve(false);
+      }
+    }, 5_000);
+    timer.unref();
   });
 }
 function releaseTurnSlot(): void {
-  const next = turnSlotWaiters.shift();
-  if (next) next.resolve(true); // slot transfers
+  let next = turnSlotWaiters.shift();
+  while (next && next.settled) next = turnSlotWaiters.shift();
+  if (next) { next.settled = true; next.resolve(true); } // slot transfers
   else runningTurnSlots = Math.max(0, runningTurnSlots - 1);
 }
 
@@ -848,14 +875,28 @@ export const MAX_CONCURRENT_DETACHED_TURNS = 4;
 export const MAX_CONCURRENT_DETACHED_TURNS_PER_OWNER = 2;
 let detachedTurnsExecuting = 0;
 const detachedExecutingByOwner = new Map<string, number>();
-const detachedAdmissionQueue: Array<{ ownerKey: string; launch: () => void }> = [];
+// Pass2 B28-M5: bounded queue with owner priority + a 10-minute
+// queue deadline (expire settles the job, never launches it).
+export const MAX_QUEUED_DETACHED_TURNS = 40;
+export const MAX_QUEUED_DETACHED_TURNS_PER_OWNER = 4;
+interface DetachedQueueEntry {
+  ownerKey: string;
+  owner: boolean;
+  launch: () => void;
+  expire: () => void;
+  timer: ReturnType<typeof setTimeout> | null;
+}
+const detachedAdmissionQueue: DetachedQueueEntry[] = [];
 
 let detachedAdmissionStopped = false;
 /** A09-M6: shutdown — no new detached turns launch; queued settle error. */
 export function stopDetachedAdmission(): void {
   detachedAdmissionStopped = true;
   const queued = detachedAdmissionQueue.splice(0);
-  for (const e of queued) e.launch();
+  for (const e of queued) {
+    if (e.timer) clearTimeout(e.timer);
+    e.launch();
+  }
 }
 function pumpDetachedAdmission(): void {
   if (detachedAdmissionStopped) return;
@@ -865,6 +906,7 @@ function pumpDetachedAdmission(): void {
     if ((detachedExecutingByOwner.get(entry.ownerKey) ?? 0) >= MAX_CONCURRENT_DETACHED_TURNS_PER_OWNER) continue;
     detachedAdmissionQueue.splice(i, 1);
     i--;
+    if (entry.timer) clearTimeout(entry.timer);
     detachedTurnsExecuting++;
     detachedExecutingByOwner.set(entry.ownerKey, (detachedExecutingByOwner.get(entry.ownerKey) ?? 0) + 1);
     entry.launch();
@@ -983,29 +1025,53 @@ export function startDetachedChatTurn(req: OrchestratedChatRequest): DetachedTur
       // progress for 2 min (or 60 min with no progress at all),
       // force-finalize so the session frees; zombie-settle guards
       // prevent the hung turn clobbering a newer record.
+      // Pass2 B28-M10: the watchdog starts only AFTER the turn slot
+      // is acquired — it used to force-finalize a still-queued turn,
+      // whose waiter then executed later outside all accounting.
       let cancelSeenAt = 0;
-      const watchdog = setInterval(() => {
-        if (job.status !== 'running') { clearInterval(watchdog); return; }
+      let slotAcquiredAt = 0;
+      let watchdog: ReturnType<typeof setInterval> | null = null;
+      const startWatchdog = (): void => {
+        watchdog = setInterval(() => {
+        if (job.status !== 'running') { if (watchdog) clearInterval(watchdog); return; }
         const active = getTurnById(turnId);
-        const lastProgress = active?.record.updatedAt ?? startedAt;
+        const lastProgress = active?.record.updatedAt ?? slotAcquiredAt;
         const cancelled = isTurnCancelledFor({ sessionId, turnId, jobId: req.jobId });
         if (cancelled && cancelSeenAt === 0) cancelSeenAt = Date.now();
         const hungAfterCancel = cancelled && cancelSeenAt > 0
           && Date.now() - cancelSeenAt >= 120_000 && lastProgress <= cancelSeenAt;
         const hungNoProgress = Date.now() - lastProgress >= 60 * 60_000;
         if (hungAfterCancel || hungNoProgress) {
-          clearInterval(watchdog);
+          if (watchdog) clearInterval(watchdog);
           void forceFinalizeStuckTurn(sessionId, req.jobId,
             hungAfterCancel ? 'Turn stopped — force-finalized after hanging past Stop with no progress.' : 'Turn force-finalized after 60 minutes with no progress.')
             .catch(() => false)
             .then(() => settle(hungAfterCancel ? 'cancelled' : 'error',
               hungAfterCancel ? undefined : 'Turn force-finalized after 60 minutes with no progress.'));
         }
-      }, 30_000);
-      watchdog.unref();
+        }, 30_000);
+        watchdog.unref();
+      };
       void (async (): Promise<void> => {
-        const acquired = await acquireTurnSlot((req as { freeTier?: boolean }).freeTier === true);
-        if (!acquired) throw new Error('Server busy: too many concurrent turns. Try again shortly.');
+        const acquired = await acquireTurnSlot((req as { freeTier?: boolean }).freeTier === true, {
+          owner: isOwnerKey(ownerKey),
+          isCancelled: () => settled || isTurnCancelledFor({ sessionId, turnId, jobId: req.jobId }),
+        });
+        if (!acquired) {
+          if (settled || isTurnCancelledFor({ sessionId, turnId, jobId: req.jobId })) {
+            settle('cancelled');
+            return;
+          }
+          throw new Error('Server busy: too many concurrent turns. Try again shortly.');
+        }
+        // Re-check after acquiring: never run a settled/cancelled turn.
+        if (settled || isTurnCancelledFor({ sessionId, turnId, jobId: req.jobId })) {
+          releaseTurnSlot();
+          settle('cancelled');
+          return;
+        }
+        slotAcquiredAt = Date.now();
+        startWatchdog();
         try {
           await handleOrchestratedChat({ ...req, turnId }, headlessRes);
         } finally { releaseTurnSlot(); }
@@ -1042,7 +1108,7 @@ export function startDetachedChatTurn(req: OrchestratedChatRequest): DetachedTur
       settle('error', message.slice(0, 500) || 'Turn failed.');
     },
       ).finally(() => {
-        clearInterval(watchdog);
+        if (watchdog) clearInterval(watchdog);
         detachedTurnsExecuting = Math.max(0, detachedTurnsExecuting - 1);
         detachedExecutingByOwner.set(ownerKey, Math.max(0, (detachedExecutingByOwner.get(ownerKey) ?? 1) - 1));
         pumpDetachedAdmission();
@@ -1053,8 +1119,36 @@ export function startDetachedChatTurn(req: OrchestratedChatRequest): DetachedTur
     } else if (detachedAdmissionStopped) {
       settle('error', 'Server is shutting down — turn not started.');
     } else {
-      detachedAdmissionQueue.push({ ownerKey, launch });
-      pumpDetachedAdmission();
+      const owner = isOwnerKey(ownerKey);
+      const queuedForOwner = detachedAdmissionQueue.filter((e) => e.ownerKey === ownerKey).length;
+      if (detachedAdmissionQueue.length >= MAX_QUEUED_DETACHED_TURNS
+        || (!owner && queuedForOwner >= MAX_QUEUED_DETACHED_TURNS_PER_OWNER)) {
+        settle('error', 'Server busy: too many turns queued. Try again shortly.');
+      } else {
+        const entry: DetachedQueueEntry = {
+          ownerKey,
+          owner,
+          launch,
+          expire: () => settle('error', 'Turn waited too long in the queue and was not started. Try again.'),
+          timer: null,
+        };
+        entry.timer = setTimeout(() => {
+          const idx = detachedAdmissionQueue.indexOf(entry);
+          if (idx < 0) return; // already launched
+          detachedAdmissionQueue.splice(idx, 1);
+          entry.expire();
+        }, 10 * 60_000);
+        entry.timer.unref();
+        // Owner lane: ahead of every queued non-owner turn.
+        if (owner) {
+          const i = detachedAdmissionQueue.findIndex((e) => !e.owner);
+          if (i >= 0) detachedAdmissionQueue.splice(i, 0, entry);
+          else detachedAdmissionQueue.push(entry);
+        } else {
+          detachedAdmissionQueue.push(entry);
+        }
+        pumpDetachedAdmission();
+      }
     }
   }
 
@@ -3541,7 +3635,7 @@ export async function executeToolWithLiveEvents(
   if (isTurnTimeLimitEnforced(execCtx) && execCtx.turnDeadlineMs !== undefined && Date.now() >= execCtx.turnDeadlineMs) {
     return { error: 'Turn time budget spent (10 min) — tool call not started.' };
   }
-  const mapped = mapToolToActionStep(callName, argsObj, execCtx.sessionId ? `projects/${execCtx.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}` : undefined);
+  const mapped = mapToolToActionStep(callName, argsObj, execCtx.sessionId ? `projects/${projectDirStem(execCtx.sessionId)}` : undefined);
   const stepId = `step_${String(Date.now())}_${Math.random().toString(36).slice(2, 7)}`;
   const startTime = Date.now();
   const richInputDetail = formatStepInputSummary(callName, argsObj, mapped.detail);
@@ -4719,7 +4813,7 @@ export function normalizeBatchFilePath(raw: string, sessionId: string | undefine
   // so `pages/../x` and `pages/../..` are judged by where they really
   // point — the executor (resolveSafePath) normalizes the same way.
   cleaned = path.posix.normalize(cleaned);
-  const safe = (sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+  const safe = sessionId ? projectDirStem(sessionId) : '';
   // R3 N2/N3: '.' is the session dir itself once reads re-root — a
   // workspace-wide grep / bare list_dir over '.' must normalize to the
   // session dir (not 'projects/<session>/.'), or the overlap check in
@@ -5155,7 +5249,7 @@ export async function sessionHasPriorBuild(sessionId: string | undefined): Promi
   // L3: no session means no prior build — never read the shared
   // 'projects/index.html' (another session's site / the legacy file).
   if (!sessionId) return false;
-  const dirName = `projects/${sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+  const dirName = `projects/${projectDirStem(sessionId)}`;
   try {
     await fs.stat(path.resolve(process.cwd(), dirName, 'index.html'));
     return true;
@@ -5185,7 +5279,7 @@ export async function collectSessionWorkspaceNotes(
   baseDir: string = process.cwd(),
 ): Promise<string[]> {
   const sessionDir = sessionId
-    ? `projects/${sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}`
+    ? `projects/${projectDirStem(sessionId)}`
     : 'projects';
   const notes: string[] = [];
 
@@ -5222,7 +5316,7 @@ export async function detectSessionDiskBuildStack(
   baseDir: string = process.cwd(),
 ): Promise<BuildStack | null> {
   if (!sessionId) return null;
-  const sessionDir = path.resolve(baseDir, 'projects', sessionId.replace(/[^a-zA-Z0-9_-]/g, '_'));
+  const sessionDir = path.resolve(baseDir, 'projects', projectDirStem(sessionId));
   for (const candidate of ['src/App.tsx', 'App.tsx', 'src/App.jsx', 'App.jsx']) {
     try {
       const st = await fs.stat(path.join(sessionDir, candidate));
@@ -5465,7 +5559,7 @@ const axeScanFingerprints = new WeakMap<ToolExecutionContext, { fingerprint: str
  * Exported for tests. */
 export function axeScanFingerprint(sessionId?: string): string | null {
   if (!sessionId) return null;
-  const dir = path.resolve(process.cwd(), 'projects', sessionId.replace(/[^a-zA-Z0-9_-]/g, '_'));
+  const dir = path.resolve(process.cwd(), 'projects', projectDirStem(sessionId));
   const parts: string[] = [];
   const walk = (d: string, rel: string): void => {
     if (parts.length >= 500) return;
@@ -5781,7 +5875,7 @@ export function shellWrittenChars(toolName: string, toolResult: unknown, session
   // same-named repo-root files (that inflated the count and could
   // skip the reviewer on the chars leg).
   if (!sessionId) return 0;
-  const base = path.resolve(process.cwd(), 'projects', sessionId.replace(/[^a-zA-Z0-9_-]/g, '_'));
+  const base = path.resolve(process.cwd(), 'projects', projectDirStem(sessionId));
   let total = 0;
   for (const f of changed) {
     try {
@@ -5913,7 +6007,7 @@ export async function verifyBuiltSite(
     // M38 (20-agent audit): count recursively — nested pages count as
     // pages too.
     const sessionDirName = execCtx.sessionId
-      ? `projects/${execCtx.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}`
+      ? `projects/${projectDirStem(execCtx.sessionId)}`
       : 'projects';
     const sessionDir = path.resolve(process.cwd(), sessionDirName);
     if (execCtx.sessionId && !execCtx.parallelBuildRan) {
@@ -6305,7 +6399,7 @@ export async function buildReviewBrief(sessionId: string | undefined, rawUserPro
   if (!sessionId) {
     return `User request: ${rawUserPrompt.slice(0, 500)}\n(No session project to review — no built files were listed.)`;
   }
-  const dirName = `projects/${sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+  const dirName = `projects/${projectDirStem(sessionId)}`;
   try {
     const dir = path.resolve(process.cwd(), dirName);
     const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
@@ -7803,7 +7897,7 @@ The server will execute it immediately and send back the result so you can conti
       if (freeTierLoop) return;
       if (round !== maxRounds - 1 || !didMutateFiles || verificationDone || repairRounds >= MAX_REPAIR_ROUNDS) return;
       const previewTarget = systemOptions.sessionId
-        ? `/projects/${systemOptions.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
+        ? `/projects/${projectDirStem(systemOptions.sessionId)}/index.html`
         : '/projects/index.html';
       if (teamEnabled) sendEvent({ type: 'agent_status', agent: 'tester', status: 'working' });
       const verification = await verifyBuiltSite(previewTarget, sendEvent, execCtx);
@@ -8225,7 +8319,7 @@ The server will execute it immediately and send back the result so you can conti
       // loop, which verifies once and reports the true repair count.
       if (repairBriefOutstanding) break;
       const previewTarget = systemOptions.sessionId
-        ? `/projects/${systemOptions.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
+        ? `/projects/${projectDirStem(systemOptions.sessionId)}/index.html`
         : '/projects/index.html';
       if (!verificationDone) {
         if (teamEnabled) sendEvent({ type: 'agent_status', agent: 'tester', status: 'working' });
@@ -8382,7 +8476,7 @@ The server will execute it immediately and send back the result so you can conti
   // Leave verificationDone/verdict untouched on a cancelled turn.
   if (didMutateFiles && !freeTierLoop && (!verificationDone || !execCtx.lastCompileVerdict) && (repairCapStop as RepairBudgetCheck | null)?.capHit !== 'time' && !isTurnCancelledFor(execCtx)) {
     const previewTarget = systemOptions.sessionId
-      ? `/projects/${systemOptions.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
+      ? `/projects/${projectDirStem(systemOptions.sessionId)}/index.html`
       : '/projects/index.html';
     // D-slice (2026-12-10, diagnosis §8.2.1): deterministic compile
     // FIRST — the model may never have called compile_applet, and
@@ -9159,7 +9253,7 @@ export async function runGeminiAgentLoop(
     const verifyFinalToolRound = async (): Promise<string | null> => {
       if (round !== maxRounds - 1 || !didMutateFiles || verificationDone || repairRounds >= MAX_REPAIR_ROUNDS) return null;
       const previewTarget = systemOptions.sessionId
-        ? `/projects/${systemOptions.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
+        ? `/projects/${projectDirStem(systemOptions.sessionId)}/index.html`
         : '/projects/index.html';
       const verification = await verifyBuiltSite(previewTarget, sendEvent, execCtx);
       repairMeteringActive = false; // A19-M4: metering ends at the verify verdict
@@ -9603,7 +9697,7 @@ export async function runGeminiAgentLoop(
       // loop, which verifies once and reports the true repair count.
       if (repairBriefOutstanding) break;
       const previewTarget = systemOptions.sessionId
-        ? `/projects/${systemOptions.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
+        ? `/projects/${projectDirStem(systemOptions.sessionId)}/index.html`
         : '/projects/index.html';
       if (!verificationDone) {
         const verification = await verifyBuiltSite(previewTarget, sendEvent, execCtx);
@@ -9735,7 +9829,7 @@ export async function runGeminiAgentLoop(
   // failing" verdict or lose a genuine earlier verificationDone=true.
   if (didMutateFiles && (!verificationDone || !execCtx.lastCompileVerdict) && (repairCapStop as RepairBudgetCheck | null)?.capHit !== 'time' && !isTurnCancelledFor(execCtx)) {
     const previewTarget = systemOptions.sessionId
-      ? `/projects/${systemOptions.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
+      ? `/projects/${projectDirStem(systemOptions.sessionId)}/index.html`
       : '/projects/index.html';
     // D-slice (2026-12-10, diagnosis §8.2.1): deterministic compile
     // FIRST — mirror of the OpenAI loop's final check above. A compile
@@ -10052,7 +10146,7 @@ export function filterOwnedLiveTabs(
 }
 
 async function verifyFilesOnDisk(sessionId: string | undefined, candidates: Iterable<string>): Promise<string[]> {
-  const safe = (sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+  const safe = sessionId ? projectDirStem(sessionId) : '';
   const baseSessionDir = safe ? path.resolve(process.cwd(), 'projects', safe) : null;
   const workspaceRoot = path.resolve(process.cwd());
   const verified: string[] = [];
@@ -11225,7 +11319,7 @@ export async function handleOrchestratedChat(
   const explicitGeminiModel = explicitGeminiModelForSelection(safeSelectedModel);
 
   const sessionPreviewTarget = sessionId
-    ? `projects/${sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/index.html`
+    ? `projects/${projectDirStem(sessionId)}/index.html`
     : 'projects/index.html';
   
   // Merge server-stored chat history (memory): if the client sent only the
@@ -13828,7 +13922,7 @@ When modifying or adding features to the current session app, FIRST inspect the 
             for (const rel of serialScaffold.created) {
               sendEvent({
                 type: 'file_modified',
-                filePath: `projects/${sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}/${rel}`,
+                filePath: `projects/${projectDirStem(sessionId)}/${rel}`,
                 action: 'created',
               });
             }
