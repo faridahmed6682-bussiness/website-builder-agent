@@ -476,6 +476,8 @@ services:
         sync: false
       - key: NEXUS_TURN_CHECKPOINTS_DIR
         sync: false
+      - key: NEXUS_VERIFY_SANDBOX
+        sync: false
       - key: PARALLEL_CODERS_MAX
         sync: false
       - key: PUBLIC_URL
@@ -622,6 +624,9 @@ services:
         value: "65536"
       - key: SERVICE_ROLE
         value: worker
+      # Pass4 C1: verify /proc sandbox kill switch (off = unsandboxed).
+      - key: NEXUS_VERIFY_SANDBOX
+        sync: false
       # AUDIT4 M2: the internal-route rate brake trusts only the
       # proxy-appended last X-Forwarded-For entry when this is set
       # (Render deployment); unset = socket-address bucket. Worker
