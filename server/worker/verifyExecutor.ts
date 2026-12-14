@@ -1330,6 +1330,12 @@ function planScriptRun(
   const scripts = pkg?.scripts ?? {};
   const script = scripts[scriptName] ?? '';
   const localBin = (name: string): string | null => {
+    // C25-M2: tsc resolves to the explicit @typescript/native bin
+    // when seeded — .bin/tsc is a collision winner vs @typescript/old.
+    if (name === 'tsc') {
+      const native = path.join(tmpDir, 'node_modules', '@typescript', 'native', 'bin', 'tsc');
+      try { if (fsSync.statSync(native).isFile()) return native; } catch { /* fall through */ }
+    }
     const bin = path.join(tmpDir, 'node_modules', '.bin', name);
     try {
       return fsSync.statSync(bin).isFile() ? bin : null;
@@ -1621,8 +1627,11 @@ async function executeVerifyJobInner(
       const deps = await ensureWorkerDeps(tmpDir, pkg, env, startedAt, job.kind, scriptText, signal);
       if (deps.error) return deps.error;
       const meta: ResultMeta = { deps: deps.provenance, envStubbed };
-      // tsc bin from the per-job copy/install, never the shared tree.
-      const tscBin = path.join(tmpDir, 'node_modules', '.bin', 'tsc');
+      // tsc bin from the per-job copy/install, never the shared
+      // tree; explicit @typescript/native path when seeded (C25-M2
+      // bin collision), .bin/tsc only as the install-only fallback.
+      const nativeTscBin = path.join(tmpDir, 'node_modules', '@typescript', 'native', 'bin', 'tsc');
+      const tscBin = (() => { try { return fsSync.statSync(nativeTscBin).isFile() ? nativeTscBin : path.join(tmpDir, 'node_modules', '.bin', 'tsc'); } catch { return path.join(tmpDir, 'node_modules', '.bin', 'tsc'); } })();
       const hasTsConfig = job.files.some((f) => f.path === 'tsconfig.json');
       let argv: string[];
       if (hasTsConfig) {

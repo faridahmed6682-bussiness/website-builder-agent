@@ -218,6 +218,9 @@ today (`go build` in upstream `cmd/github-mcp-server`; release
 binaries exist), so the revisit trigger is satisfiable in principle.
 The remaining work is vendoring/shipping that binary, not a
 transport change — but it is still a separate change, not a bump.
+**Re-check by 2027-01-14** (C25-M3): schedule the stdio-binary
+vendoring, or re-date this decision with the blocker. Any advisory
+touching the nested sdk 1.0.1 / zod 3 tree is an immediate trigger.
 
 ## Figma: not added
 
@@ -251,26 +254,20 @@ behind the pairing gate, read-only by default, restricted key
 (`rk_…`) recommended, no `--api-key` argv (the key travels in env
 only), and full secret keys refused from 2027-01-11.
 
-## Sentry server: Node version note
+## Node version (C25-H1, fixed 2026-12-14)
 
-`@sentry/mcp-server@4.6.0` declares `engines: node >= 22.15`.
-`render.yaml` pins `NODE_VERSION` `"22"` — Render installs the
-latest 22.x, which should satisfy it, but confirm the deployed
-Node is ≥ 22.15 if the Sentry server ever fails to start on prod
-(the failure-isolation path keeps the turn working meanwhile).
-
-## Known limitation: Sequential Thinking on Node 22
-
-`@modelcontextprotocol/server-sequential-thinking` declares
-`engines: node >= 24`, but `render.yaml` pins `NODE_VERSION`
-`"22"` (the build's TypeScript 6 alias setup is version-sensitive,
-and the pin was not bumped for this). Node does not enforce
-`engines` at runtime, and the server lists tools fine on Node 24
-locally — but on Render's Node 22 it runs on an unsupported
-version, so a spawn/list failure there is possible. That is
-exactly what the failure-isolation path is for (the server stays
-down, the turn proceeds); if Sequential Thinking is wanted in
-production, bump `NODE_VERSION` to 24 and verify the build first.
+Node is pinned **24.22.1** in `render.yaml` (both services), CI and
+`.nvmrc`; root `engines` is `^24.22.1 || >=26.12.1`. That is the
+whole-tree intersection: transitive `@firebase/*` need `>=24.12`,
+sequential-thinking `>=24`, search-console
+`^22.23.4||^24.22.1||>=26.12.1`, Sentry `>=22.15`. With
+`engine-strict=true`, `npm ci` on Node 22 hard-fails EBADENGINE —
+`scripts/check-node-engines.mjs` guards the pin in CI.
+Sequential Thinking is therefore **default on** in production (the
+runtime-major gate in `mcpEnvDefaultEnabled` still protects older
+local runtimes; `MCP_SEQUENTIAL_THINKING_ENABLED` overrides).
+Dashboard caveat: a hand-set `NODE_VERSION` env on either Render
+service overrides `render.yaml` — it must read `24.22.1`.
 
 ## Provenance / maintenance status (A25-02/14/15, checked 2026-12-14)
 
@@ -287,4 +284,4 @@ a server is added or bumped.
 | railway | `@railway/cli@5.77.2` | Railway | maintained; postinstall fetches platform binary | user's Railway token |
 | context7 | `@upstash/context7-mcp` | Upstash | maintained | optional API key |
 | search-console | `@getmcpads/google-search-console-mcp-server@2.1.2` | small-scope publisher | verify before trusting with broad scopes | user's GSC OAuth |
-| sequential-thinking | `@modelcontextprotocol/server-sequential-thinking` | MCP project | maintained; `SEE LICENSE IN LICENSE`; needs Node >=24 (see limitation above) | none |
+| sequential-thinking | `@modelcontextprotocol/server-sequential-thinking` | MCP project | maintained; `SEE LICENSE IN LICENSE`; needs Node >=24 (pin satisfies it) | none |

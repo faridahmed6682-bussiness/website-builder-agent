@@ -49,7 +49,7 @@
 // defaults on when SUPABASE_ACCESS_TOKEN is set (the owner put a token
 // in env, so the server is usable).
 import type { Express, Request, Response } from 'express';
-import { scrubKeyMaterial } from '../agent/keyScrub.ts';
+import { scrubbedErrorMessage as errorMessage } from '../agent/guards.ts';
 import type { Firestore } from 'firebase-admin/firestore';
 import { resolvePairingId } from '../auth.ts';
 import { getGoogleIdentity, verifyFirebaseIdToken, roleForEmail } from '../agent/googleSignIn.ts';
@@ -184,11 +184,21 @@ function envEnabledName(id: McpServerId): string {
   return `MCP_${id.replace(/-/g, '_').toUpperCase()}_ENABLED`;
 }
 
+/** C25-M1: sequential-thinking upstream requires Node >=24. The def
+ * field alone was bypassed by this env-default path (the normal
+ * enable route), so the gate lives here; env flag still overrides. */
+export function sequentialThinkingDefaultEnabled(
+  nodeMajor: number = Number(process.versions.node.split('.')[0]),
+): boolean {
+  return nodeMajor >= 24;
+}
+
 /** Effective default enabled state when the user stored no toggle. */
 export function mcpEnvDefaultEnabled(id: McpServerId): boolean {
   const flag = envFlag(envEnabledName(id));
   if (flag !== null) return flag;
-  if (id === 'context7' || id === 'sequential-thinking') return true;
+  if (id === 'context7') return true;
+  if (id === 'sequential-thinking') return sequentialThinkingDefaultEnabled();
   if (id === 'supabase') return Boolean((process.env.SUPABASE_ACCESS_TOKEN || '').trim());
   if (id === 'stripe') return Boolean((process.env.STRIPE_SECRET_KEY || '').trim());
   if (id === 'sentry') return Boolean((process.env.SENTRY_AUTH_TOKEN || '').trim());
@@ -753,9 +763,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
 
-function errorMessage(err: unknown): string {
-  return scrubKeyMaterial(err instanceof Error && err.message ? err.message : 'Request failed.');
-}
 
 function errorStatus(e: unknown): number {
   const rec = (typeof e === 'object' && e !== null ? e : {}) as Record<string, unknown>;

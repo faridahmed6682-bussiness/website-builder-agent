@@ -10722,7 +10722,10 @@ service cloud.firestore {
     const gzipInflight = new Map<string, Promise<Buffer>>();
     let gzipCacheBytes = 0;
     app.use((req, res, next) => {
-      if (req.method !== 'GET' || !acceptsGzip(req.headers['accept-encoding'])) { next(); return; }
+      // C15-L7: Range requests fall through to express.static
+      // (which answers 206/Content-Range) instead of a full 200
+      // gzip body that wastes metered bytes. C14-L1: q=0 honoured.
+      if (req.method !== 'GET' || req.headers.range || !acceptsGzip(req.headers['accept-encoding'])) { next(); return; }
       // B15-L5: no .map (sourcemaps must not be served if a future
       // build emits them into dist).
       if (!/\.(?:js|css|html|json|svg|txt)$/.test(req.path)) { next(); return; }

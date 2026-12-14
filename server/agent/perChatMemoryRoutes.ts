@@ -11,7 +11,7 @@
 // message (no secrets, no stack traces). Handlers never throw, and no
 // other chat's memory is ever included in a response.
 import type { Express, Request, Response } from 'express';
-import { scrubKeyMaterial } from './keyScrub.ts';
+import { scrubbedErrorMessage as errorMessage } from './guards.ts';
 import { resolvePairingId } from '../auth.ts';
 import {
   loadPerChatMemory,
@@ -23,9 +23,6 @@ import { ensureSessionAccess, hasSessionAccessNoClaim, ownerKeyForPairing } from
 import { getGoogleIdentity } from './googleSignIn.ts';
 import { runWithTurnIdentity } from './turnIdentity.ts';
 
-function errorMessage(e: unknown): string {
-  return scrubKeyMaterial(e instanceof Error && e.message ? e.message : 'Request failed.');
-}
 
 /** B23-L3: validation/not-found throws are client errors, not 500. */
 function errorStatus(e: unknown): number {

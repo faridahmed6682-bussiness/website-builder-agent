@@ -1053,6 +1053,11 @@ export default function App() {
   // fallback signal. Nothing reloads until the user taps Reload.
   const [swUpdateAvailable, setSwUpdateAvailable] = useState(false);
   useEffect(() => {
+    // C15-L2: registerSW(immediate) can fire onNeedRefresh before
+    // this effect subscribes — the event is lost but main.tsx
+    // stashed the activator on window. Check it on mount so the
+    // banner is not lost to the race.
+    if ((window as unknown as { __nexusUpdateSW?: unknown }).__nexusUpdateSW) setSwUpdateAvailable(true);
     // Only when a worker already controls the page (i.e. not the first
     // install) — a controllerchange then means a NEW version arrived.
     const onUpdate = () => { setSwUpdateAvailable(true); };
@@ -3879,6 +3884,21 @@ export default function App() {
     setSessionProjectFiles(null);
     setPreviewKey(k => k + 1);
   };
+
+  // C15-L3: manifest shortcut /?new=1 — start a fresh chat and
+  // strip the param so a reload/share does not re-trigger it.
+  const newChatShortcutHandledRef = useRef(false);
+  useEffect(() => {
+    if (newChatShortcutHandledRef.current) return;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('new') !== '1') return;
+    newChatShortcutHandledRef.current = true;
+    params.delete('new');
+    const qs = params.toString();
+    window.history.replaceState(null, '', `${window.location.pathname}${qs ? `?${qs}` : ''}${window.location.hash}`);
+    void handleNewChat();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- mount-only shortcut; handleNewChat reads refs/setters
+  }, []);
 
   const handleSelectSession = async (id: string) => {
     // R2-P3-S27-M3: explicitly re-opening a session lifts any delete

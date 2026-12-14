@@ -1,13 +1,15 @@
 import { projectDirStem } from './projectStem';
 /**
- * Preview share URL (Phase 6, H3) — pure, no DOM, unit-tested in node.
+ * DEAD / REFERENCE-ONLY (C30-L1): no production caller imports this
+ * module — the UI mints token share URLs server-side
+ * (GoogleAIStudioCoderView data.sharePath). Kept only because tests
+ * pin its session/fallback rules; excluded from the production
+ * typecheck (tsconfig.build.json) and knip:prod. Do not wire it in
+ * as the live share path without re-reading this banner.
  *
- * Only a session-scoped preview is shareable. The shared
- * `/projects/index.html` fallback is not a real site, and without a
- * session there is nothing to share — both return null so the UI shows
- * the honest "no preview yet" state instead of a QR code for a
- * placeholder URL. A QR code is only ever rendered for the URL this
- * function returns.
+ * Preview share URL (Phase 6, H3) — pure, no DOM, unit-tested in node.
+ * Only a session-scoped preview is shareable; the shared
+ * `/projects/index.html` fallback and a missing session return null.
  */
 export function buildPreviewShareUrl(
   origin: string,

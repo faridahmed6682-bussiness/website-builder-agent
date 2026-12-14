@@ -29,13 +29,13 @@
 // AUTH — none. The package takes no API key and no env vars; the def
 // env is []. Its README/config is just `node dist/index.js` over stdio.
 //
-// NODE VERSION FLAG (B25-M4) — the package's engines field requires
-// node >=24, but render.yaml pins NODE_VERSION "22" for the site.
-// defaultEnabled is therefore gated on the runtime major below: on
-// Node 22 the server is OFF by default instead of running on an
-// unsupported runtime (MCP_SEQUENTIAL_THINKING_ENABLED=true still
-// overrides, at the operator's risk). Bump NODE_VERSION to 24 to
-// enable it in production by default.
+// NODE VERSION FLAG (B25-M4/C25-H1) — the package's engines field
+// requires node >=24; render.yaml/CI/.nvmrc now pin Node 24.22.1
+// (the whole-tree intersection), so it is ON by default in
+// production. defaultEnabled stays gated on the runtime major for
+// older local runtimes (MCP_SEQUENTIAL_THINKING_ENABLED=true still
+// overrides, at the operator's risk); the env-default enable path
+// applies the same gate (configRoutes sequentialThinkingDefaultEnabled).
 //
 // SCOPING — read-only, ownerOnly: false: any SIGNED-IN user gets the
 // tool; a signed-out visitor gets zero MCP tools (server/mcp/tools.ts
@@ -69,7 +69,7 @@ export const sequentialThinkingDef: McpServerDef = {
   env: [],
   readOnly: true,
   requiresAuth: 'none',
-  // B25-M4: upstream requires Node >=24; Render/CI run 22.
+  // B25-M4: upstream requires Node >=24; Render/CI pin 24.22.1.
   defaultEnabled: Number(process.versions.node.split('.')[0]) >= 24,
   ownerOnly: false,
 };

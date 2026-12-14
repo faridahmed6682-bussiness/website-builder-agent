@@ -15,6 +15,7 @@
 // message (no secrets, no stack traces). Handlers never throw.
 import type { Express, Request, Response } from 'express';
 import { scrubKeyMaterial } from './keyScrub.ts';
+import { scrubbedErrorMessage as errorMessage } from './guards.ts';
 import { resolvePairingId } from '../auth.ts';
 import { ownerKeyForPairing } from './sessionOwnership.ts';
 import {
@@ -24,9 +25,6 @@ import {
   listCloudConversations,
 } from './handoff.ts';
 
-function errorMessage(e: unknown): string {
-  return scrubKeyMaterial(e instanceof Error && e.message ? e.message : 'Request failed.');
-}
 
 function errorStatus(e: unknown): number {
   const rec = (typeof e === 'object' && e !== null ? e : {}) as Record<string, unknown>;

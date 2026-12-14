@@ -22,7 +22,8 @@
     "src/lib/__tests__/**",
     "server/agent/motionBrew.ts",
     "server/agent/openCodeReview.ts",
-    "server/agent/roleTools.ts"
+    "server/agent/roleTools.ts",
+    "src/lib/share.ts"
   ],
   "ignoreDependencies": [
     "@modelcontextprotocol/server-github",

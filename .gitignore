@@ -46,3 +46,8 @@ projects/*
 !projects/sw.js
 !projects/vercel.json
 public/generated/
+# C15-L4: test-runner logs (CI TEST_LOG_DIR + local shard dirs) and
+# SQLite journal/WAL siblings of the ignored local demo store.
+test-logs/
+.test-logs*/
+.nexus_local.db-*

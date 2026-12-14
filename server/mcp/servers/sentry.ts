@@ -20,12 +20,9 @@
 //                (NEVER npx — no runtime download; the bare binary
 //                defaults to the `mcp` subcommand, so no subcommand
 //                arg is needed)
-//   engines    : node >=22.15 (package.json). Render pins NODE_VERSION
-//                "22" (render.yaml) — the coordinator must confirm the
-//                deployed Node is >=22.15 (Render installs the latest
-//                22.x for a major pin; if it ever lands below 22.15 the
-//                spawn fails cleanly — see failure isolation — and the
-//                pin must be raised, e.g. NODE_VERSION "22.15.0").
+//   engines    : node >=22.15 (package.json), satisfied by the
+//                exact Node 24.22.1 pin (C25-H1; render.yaml/CI/.nvmrc,
+//                guarded by scripts/check-node-engines.mjs).
 //   token via  : env SENTRY_AUTH_TOKEN ONLY. --access-token /
 //                SENTRY_ACCESS_TOKEN are deprecated (still work, print
 //                a stderr warning) and are NOT used here: argv is

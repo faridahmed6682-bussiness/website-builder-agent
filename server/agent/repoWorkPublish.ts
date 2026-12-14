@@ -280,7 +280,6 @@ export interface RepoWorkPublishOpts {
 
 /** H1: per-call args budget for push_files / create_pull_request —
  * safely under the MCP 64K args cap (MCP_MAX_ARGS_JSON_CHARS). */
-export const REPO_WORK_PUBLISH_ARGS_BUDGET = REPO_WORK_PUBLISH_FILE_JSON_BUDGET;
 
 /**
  * H1 (pass2 S09): split the change set into push_files chunks whose
@@ -290,7 +289,7 @@ export const REPO_WORK_PUBLISH_ARGS_BUDGET = REPO_WORK_PUBLISH_FILE_JSON_BUDGET;
  */
 export function chunkRepoWorkPublishFiles(
   files: RepoWorkPublishFile[],
-  budget: number = REPO_WORK_PUBLISH_ARGS_BUDGET,
+  budget: number = REPO_WORK_PUBLISH_FILE_JSON_BUDGET,
 ): RepoWorkPublishFile[][] {
   const chunks: RepoWorkPublishFile[][] = [];
   let current: RepoWorkPublishFile[] = [];

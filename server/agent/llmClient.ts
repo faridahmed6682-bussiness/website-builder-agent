@@ -301,15 +301,9 @@ export function firstCheapOpenRouterFreeModel(): string | null {
   return cheapChain().find((m) => m.endsWith(':free')) ?? null;
 }
 
-// Backwards-compatible names (now dynamic — call the getters for fresh chains).
-export const CODING_MODEL_CHAIN = CODING_SEED;
-export const REASONING_MODEL_CHAIN = PLANNING_SEED;
-export const CHAT_MODEL_CHAIN = CHAT_SEED;
-export const PLANNING_MODEL_CHAIN = PLANNING_SEED;
-/** The execution chain is the CHEAP chain: the tool loop runs on Flash-Lite /
- * auto:fast (Tier 1). Hydrogen (coding chain) is reserved for planning,
- * debugging and review — see routeTurnModel. */
-export const EXECUTION_MODEL_CHAIN = CHEAP_SEED;
+// C30-L3: *_MODEL_CHAIN aliases deleted (no callers) — the *_SEED
+// constants and the dynamic chain getters are the one naming scheme.
+// The execution chain is the CHEAP chain (see routeTurnModel).
 
 export type PlanningEffort = 'low' | 'medium' | 'high' | 'xhigh';
 

@@ -25,7 +25,7 @@
 //     the pairing slot on every call (fresh store read, never cached).
 //   - Boot resume never re-drives a stale checkpoint (Fix 4):
 //     listInterruptedTurnCheckpoints applies a 24h staleness bound
-//     (MAX_BOOT_RESUME_AGE_MS) by default — an overnight interruption
+//     (RESUME_STALENESS_MS) by default — an overnight interruption
 //     still resumes, a days-old checkpoint does not — and a caller
 //     that needs unbound listing (manual resume) may pass a larger
 //     maxAgeMs.
@@ -89,7 +89,7 @@ const {
   saveTurnCheckpoint,
   listInterruptedTurnCheckpoints,
   getCheckpointsDir,
-  MAX_BOOT_RESUME_AGE_MS,
+  RESUME_STALENESS_MS,
 } = await import('../turnState.ts');
 const { executeServerTool } = await import('../geminiService.ts');
 const { NO_PROVIDER_KEYS_CODE, NO_PROVIDER_KEYS_MESSAGE } = await import('../../router/keys.ts');
@@ -468,7 +468,7 @@ async function main(): Promise<void> {
     });
 
     await check('fix4: listInterruptedTurnCheckpoints excludes checkpoints older than the 24h boot bound (and a manual caller can pass a larger bound)', async () => {
-      assert.equal(MAX_BOOT_RESUME_AGE_MS, 24 * 60 * 60 * 1000, 'the boot-resume bound is one day: an overnight interruption still resumes, a week-old checkpoint never re-drives headlessly');
+      assert.equal(RESUME_STALENESS_MS, 24 * 60 * 60 * 1000, 'the boot-resume bound is one day: an overnight interruption still resumes, a week-old checkpoint never re-drives headlessly');
       await saveTurnCheckpoint(makeCheckpoint('session_fix4_fresh', PAIRING_A));
       // saveTurnCheckpoint always stamps updatedAt: Date.now(), so a
       // genuinely old checkpoint can only exist as a file written

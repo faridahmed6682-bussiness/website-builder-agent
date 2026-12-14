@@ -126,6 +126,8 @@ const {
   writeMcpConfigDoc,
   readMcpCredentialsForSpawn,
   mcpServerEnabledForSpawn,
+  sequentialThinkingDefaultEnabled,
+  mcpEnvDefaultEnabled,
 } = await import('../../mcp/configRoutes.ts');
 const { encryptSecretString, decryptSecretString } = await import('../userKeyPools.ts');
 const { isMcpServerEnabledForUser } = await import('../../mcp/config.ts');
@@ -139,6 +141,18 @@ const { Server } = await import('@modelcontextprotocol/sdk/server/index.js');
 const { ListToolsRequestSchema, CallToolRequestSchema } = await import('@modelcontextprotocol/sdk/types.js');
 
 setMcpConfigDbForTests(fakeDb as unknown as Firestore);
+
+// C25-M1: the sequential-thinking Node>=24 gate lives in the
+// env-default enable path (not only the def field it used to bypass).
+await check('c25-m1: sequential-thinking default gated on Node major in env-default path', () => {
+  assert.strictEqual(sequentialThinkingDefaultEnabled(22), false);
+  assert.strictEqual(sequentialThinkingDefaultEnabled(23), false);
+  assert.strictEqual(sequentialThinkingDefaultEnabled(24), true);
+  assert.strictEqual(sequentialThinkingDefaultEnabled(26), true);
+  // No env flag set (deleted above): default follows the runtime.
+  assert.strictEqual(mcpEnvDefaultEnabled('sequential-thinking'), sequentialThinkingDefaultEnabled());
+  assert.strictEqual(mcpEnvDefaultEnabled('context7'), true);
+});
 
 const app = express();
 app.use(express.json());

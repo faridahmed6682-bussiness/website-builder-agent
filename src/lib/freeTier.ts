@@ -21,6 +21,8 @@
 // friendly assistant message — never a raw "Server error 429", never
 // the rate-limit cooldown, never the secrets modal.
 
+import { isRecord } from './guards.ts';
+
 /** Refusal codes the server may send for a capped free-tier turn. */
 export const FREE_TIER_CODES = [
   'FREE_TIER_DAILY_CAP',
@@ -54,9 +56,6 @@ export interface FreeTierStatus {
   resetsAt?: string;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null;
-}
 
 function asNonNegativeInt(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0

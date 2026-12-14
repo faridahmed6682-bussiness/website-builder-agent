@@ -1,5 +1,8 @@
-// MCP client core — public barrel. The orchestrator imports from
-// here only (never from server/mcp/* internals directly).
+// MCP client core — public barrel for the orchestrator-facing
+// surface. NOTE (C30-L3): some callers still import internals
+// directly (apiOrchestrator -> servers/github.ts + config.ts,
+// server.ts, repoWorkPublish.ts, worker/mcpExecutor.ts) — this
+// barrel is the preferred entry, not an enforced boundary.
 export {
   MCP_CHILD_MAX_OLD_SPACE_MB,
   MCP_DECLARATION_CACHE_MAX_ENTRIES,

@@ -1,7 +1,9 @@
 # CI — typecheck, per-role Render builds + boot smoke, then the full
-# test suite sharded across 4 matrix jobs (B24-H2: the old single
-# sequential job ran ~31 min against a 45-min ceiling with no failure
-# artifacts; a timeout left only a truncated log).
+# test suite sharded across 6 duration-weighted matrix jobs.
+# Evidence (C24-H2): near-final local suite = 88.8 min sequential;
+# 4-shard alphabetical round-robin replayed to 24.1/20.2/22.7/21.8 min
+# of test time alone against a 30-min job timeout. Now: 6 shards,
+# LPT assignment from scripts/test-timings.json, 40-min timeout.
 # The suite is scripts/run-all-tests.mts (every test-*.ts + *-proof.mts,
 # per-file pass/fail aggregation, non-zero exit on any failure; the one
 # owner-decision expected failure, test-sec-h1-close, is reported XFAIL
@@ -9,14 +11,20 @@
 # fail — B24-H1 — and an unexpected pass fails the run).
 # Least-privilege token; no push+PR duplicate runs (push gates main;
 # feature branches gate via their PR). Concurrency cancels superseded
-# PR runs only — main runs are never cancelled (B15-M3: a cancelled
-# main run meant a deployed commit might never get a green CI).
-# npm audit is reported non-gating until the known transitive
-# advisories (tar/glob under @railway/cli) are triaged/overridden —
-# tracked deferral, re-check on every Dependabot major for
-# @railway/cli. Actions are tag-pinned; Dependabot watches
-# github-actions weekly. SHA-pinning deferred: SHAs must be verified
-# against the registry, not written from memory.
+# PR runs only — main runs are never cancelled (B15-M3).
+# Node is pinned EXACTLY 24.22.1 everywhere (C25-H1: transitive
+# @firebase/* >=24.12, sequential-thinking >=24, search-console
+# ^22.23.4||^24.22.1||>=26.12.1; engine-strict=true makes npm ci
+# EBADENGINE on Node 22). scripts/check-node-engines.mjs guards it.
+# Actions are SHA-pinned (C24-M6; v4 tag SHAs verified via
+# git ls-remote 2026-12-14; Dependabot updates the pins weekly).
+# Advisory deferrals WITH EXPIRY (C15-L8): npm audit + eslint stay
+# non-gating until 2027-01-14 (tar/glob transitive advisories under
+# @railway/cli / workbox; eslint strictTypeChecked backlog) — after
+# that date either gate them or re-date here with a reason. knip and
+# knip:prod DO gate, on --max-issues ratchet baselines in package.json
+# (measured 2026-12-14; lower the baseline when issues are fixed,
+# never raise it without naming the new issues in the commit).
 name: CI
 
 on:
@@ -36,85 +44,148 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: '22'
+          node-version: '24.22.1'
           cache: npm
+      # C25-H1: fail with the offending package named if a bump
+      # raised an engines floor past the pinned Node.
+      - run: node scripts/check-node-engines.mjs
       - run: npm ci
-      # Surface known-vulnerable tree on every run. Not yet a gate:
-      # the lockfile carries deprecated transitive packages
-      # (tar/glob under @railway/cli) whose advisories must be
-      # triaged/overridden first, or CI is red for a known reason
-      # and carries no signal.
+      # C25-L2: install-script products must actually work after a
+      # fresh install (esbuild binary validation, railway binary
+      # fetch) — the ignore-scripts deferral's verification half.
+      - run: ./node_modules/.bin/esbuild --version && ./node_modules/.bin/railway --version
+      # Surface known-vulnerable tree on every run. Not yet a gate
+      # (expiry in header): deprecated transitive tar/glob advisories
+      # must be triaged/overridden first, or CI is red for a known
+      # reason and carries no signal.
       - run: npm audit --audit-level=high
         continue-on-error: true
       # Full typecheck incl. tests/scripts; the per-role builds below
       # typecheck production sources only (tsconfig.build.json), so
       # the two are no longer the same check twice.
       - run: npm run lint
-      # B15-L3/B24-M7: exercise the EXACT Render build commands, not
-      # just `npm run build` — a breakage specific to build:api /
-      # build:worker must fail here, not on Render.
-      - run: npm run build:api
-      - run: npm run build:worker
-      # C14-L6: assert minified server bundle size (unminified was 4.3MB).
-      - name: Bundle size assert
+      # B15-L3/C24-M5: exercise the EXACT Render build commands, each
+      # role in a CLEAN tree — building both into one tree let the
+      # api boot see worker bundles (and vice versa) that Render
+      # never produces, masking per-role gaps.
+      - name: Build api (Render build:api) + precache/skills proof
         run: |
+          set -eu
+          npm run build:api
+          # C15-M1: offline shell closure must be precached.
+          node scripts/check-precache.mjs
+          # C24-M4: copied skills must equal source skills (629).
+          src_count=$(find server/agent/skills -name SKILL.md | wc -l)
+          dst_count=$(find dist-server/skills -name SKILL.md | wc -l)
+          echo "skills: source=$src_count dist=$dst_count"
+          test "$src_count" = "$dst_count"
+          test "$dst_count" = "629"
+          # C14-L6: assert minified server bundle size (unminified was 4.3MB).
           size=$(stat -c%s dist-server/server.js)
           echo "dist-server/server.js: $size bytes"
           if [ "$size" -gt 2621440 ]; then echo "server bundle over 2.5MB — minification regressed"; exit 1; fi
-      # Boot smoke of both production start commands (heap flags
-      # mirrored from render.yaml) with a health curl each.
-      - name: Boot smoke (api + worker bundles)
+          # Api build must not produce worker bundles.
+          test ! -e dist-server/worker.js
+          test ! -e dist-server/worker-app.js
+      - name: Boot smoke (api bundle, clean tree)
         run: |
           set -u
-          PORT=3101 NODE_ENV=production node --max-old-space-size=256 --max-semi-space-size=8 dist-server/server.js > /tmp/api-boot.log 2>&1 &
+          PORT=3101 NODE_ENV=production SERVICE_ROLE=api node --max-old-space-size=256 --max-semi-space-size=8 dist-server/server.js > /tmp/api-boot.log 2>&1 &
           API_PID=$!
-          PORT=3102 NODE_ENV=production SERVICE_ROLE=worker node --max-old-space-size=256 --max-semi-space-size=8 dist-server/worker.js > /tmp/worker-boot.log 2>&1 &
-          WORKER_PID=$!
-          trap 'kill $API_PID $WORKER_PID 2>/dev/null || true' EXIT
+          trap 'kill $API_PID 2>/dev/null || true' EXIT
           ok=0
           for i in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:3101/api/health > /dev/null && curl -fsS http://127.0.0.1:3102/internal/health > /dev/null; then ok=1; break; fi
+            if curl -fsS --max-time 5 http://127.0.0.1:3101/api/health > /dev/null; then ok=1; break; fi
             sleep 2
           done
           if [ "$ok" != 1 ]; then
-            echo "boot smoke FAILED"; tail -50 /tmp/api-boot.log; tail -50 /tmp/worker-boot.log; exit 1
+            echo "api boot smoke FAILED"; tail -50 /tmp/api-boot.log; exit 1
           fi
-          echo "boot smoke ok"
-      # B24-M1/B30-M2/M3: knip + eslint were configured but gated
-      # nothing (and eslint OOMed at the default heap — the script
-      # now raises it). Non-blocking until triaged to green; the
-      # output is visible on every run so they cannot rot silently.
+          # SPA shell + public skills list answer on the api bundle.
+          curl -fsS --max-time 5 http://127.0.0.1:3101/ | grep -q 'id="root"'
+          curl -fsS --max-time 5 http://127.0.0.1:3101/api/skills > /dev/null
+          echo "api boot smoke ok"
+      - name: Build worker (Render build:worker, clean tree)
+        run: |
+          set -eu
+          rm -rf dist dist-server
+          npm run build:worker
+          # Worker build must not produce the frontend or skills copy.
+          test ! -e dist
+          test ! -e dist-server/skills
+          test ! -e dist-server/server.js
+          test -e dist-server/worker.js
+          test -e dist-server/worker-app.js
+      - name: Boot smoke (worker bundle, clean tree)
+        run: |
+          set -u
+          PORT=3102 NODE_ENV=production SERVICE_ROLE=worker node --max-old-space-size=256 --max-semi-space-size=8 dist-server/worker.js > /tmp/worker-boot.log 2>&1 &
+          WORKER_PID=$!
+          trap 'kill $WORKER_PID 2>/dev/null || true' EXIT
+          ok=0
+          for i in $(seq 1 30); do
+            if curl -fsS --max-time 5 http://127.0.0.1:3102/internal/health > /dev/null; then ok=1; break; fi
+            sleep 2
+          done
+          if [ "$ok" != 1 ]; then
+            echo "worker boot smoke FAILED"; tail -50 /tmp/worker-boot.log; exit 1
+          fi
+          echo "worker boot smoke ok"
+      # C24-M6/C30-M1: knip gates on ratchet baselines (package.json
+      # --max-issues); a NEW unused file/export/type reddens CI.
       - run: npm run knip
-        continue-on-error: true
       - run: npm run knip:prod
-        continue-on-error: true
+      # eslint: non-gating until the header expiry; step timeout so
+      # an OOM/hang is visible instead of eating the job budget.
       - run: npm run lint:eslint
         continue-on-error: true
+        timeout-minutes: 10
 
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6]
     env:
       TEST_LOG_DIR: test-logs
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: '22'
+          node-version: '24.22.1'
           cache: npm
+      - run: node scripts/check-node-engines.mjs
       - run: npm ci
-      - run: npm test -- --shard=${{ matrix.shard }}/4
-      # B24-H2: per-file logs survive a failure/timeout as an artifact.
-      - if: failure()
-        uses: actions/upload-artifact@v4
+      - run: npm test -- --shard=${{ matrix.shard }}/6
+      # C24-H1: !cancelled() (not failure()) — a job hitting the
+      # timeout ends CANCELLED, which is exactly when the per-file
+      # logs (streamed, incl. the hung file's partial output and
+      # .started marker) are needed. Retention bounded (C24-L2).
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: test-logs-shard-${{ matrix.shard }}
           path: test-logs
           if-no-files-found: ignore
+          retention-days: 14
+
+  # C24-M8: single aggregator check — branch protection / Render
+  # checksPass require THIS job, so shard-count changes cannot
+  # silently un-require a check.
+  ci-ok:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [lint-build, test]
+    if: ${{ always() }}
+    steps:
+      - name: Require lint-build and all test shards green
+        run: |
+          echo "lint-build: ${{ needs.lint-build.result }}"
+          echo "test: ${{ needs.test.result }}"
+          test "${{ needs.lint-build.result }}" = "success"
+          test "${{ needs.test.result }}" = "success"

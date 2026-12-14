@@ -14,14 +14,14 @@
 //     ONLY via a key FILE path (GOOGLE_APPLICATION_CREDENTIALS);
 //     a pasted key would need a temp file on disk per spawn.
 //   - @ni-c/google-search-console-mcp 0.3.0 — Node stdio with
-//     pasteable credentials, but requires Node >= 24 and Render pins
-//     NODE_VERSION "22" (render.yaml) — blocked on this runtime.
+//     pasteable credentials, requires Node >= 24 (satisfied since
+//     the C25-H1 pin to 24.22.1; not re-evaluated as a swap).
 //   - google-search-console-mcp (russjeffery) — stdio, but its
 //     credential is a blob minted by a hosted setup page.
 //   - suganthan-gsc-mcp 2.5.1 — Node, but its setup is an interactive
 //     `npx ... setup` wizard that opens a browser.
-// This one is the only candidate that is Node 22-compatible
-// (engines ^22.23.4 || ^24.22.1 || >=26.12.1, CI covers Node 22),
+// This one is the candidate whose engines
+// (^22.23.4 || ^24.22.1 || >=26.12.1) admit the pinned Node 24.22.1,
 // stdio, and headless-authenticating: the OAuth trio
 // (GSC_CLIENT_ID / GSC_CLIENT_SECRET / GSC_REFRESH_TOKEN) is
 // pasteable values, no browser and no interactive flow at spawn
