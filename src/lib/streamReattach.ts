@@ -28,9 +28,27 @@ export function streamBreakReattachDelayMs(attempt: number): number {
 /** Default client SSE inactivity timeout (3x the 15s server heartbeat). */
 export const DEFAULT_SSE_INACTIVITY_TIMEOUT_MS = 45_000;
 
-/** True for the "reply stream ended with no done event" family of errors. */
-export function isStreamBreakError(message: string): boolean {
-  return /no done event|reply stream ended|stream stalled/i.test(message);
+/** Pass2 B12-M1/M4: typed stream-break classification. The watchdog
+ * message is Bengali, so message-text matching silently died when the
+ * copy was translated; errors now carry `isStreamBreak` / a
+ * TimeoutError name and classification reads those first. The text
+ * regex stays only as a fallback for legacy plain Errors. */
+export function isStreamBreakError(err: unknown): boolean {
+  if (typeof err === 'object' && err !== null) {
+    const tagged = err as { isStreamBreak?: unknown; name?: unknown; message?: unknown };
+    if (tagged.isStreamBreak === true) return true;
+    if (tagged.name === 'TimeoutError') return true;
+    return typeof tagged.message === 'string'
+      && /no done event|reply stream ended|stream stalled/i.test(tagged.message);
+  }
+  return typeof err === 'string'
+    && /no done event|reply stream ended|stream stalled/i.test(err);
+}
+
+/** True for a header/body timeout (distinct from user Stop). */
+export function isTimeoutError(err: unknown): boolean {
+  return typeof err === 'object' && err !== null
+    && (err as { name?: unknown }).name === 'TimeoutError';
 }
 
 /** True when the turn has settled — the UI can render it from a snapshot. */

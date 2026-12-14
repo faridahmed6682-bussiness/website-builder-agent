@@ -140,7 +140,7 @@ import { saveChatTurn } from './memory.ts';
 import { newTurnUsage, addLlmStep, usageTotals, recordTurnUsage, costTierOfModel, estimateTokens } from './usage.ts';
 import { recordChatTurn } from './perChatMemory.ts';
 import { claimSession, getSessionOwner, hasSessionAccessNoClaim, ownerKeyForPairing } from './sessionOwnership.ts';
-import { ensurePairingRegistryReady, isPairingRegistered, isPairingRevoked, isOwnerPairing, listPairings } from './pairingRegistry.ts';
+import { ensurePairingRegistryReady, isPairingRegistered, isPairingRevoked, isOwnerPairing } from './pairingRegistry.ts';
 import { resolvePairingId } from '../auth.ts';
 import { getGoogleIdentity, isGoogleIdentityReadError } from './googleSignIn.ts';
 import { isKeyPoolReadFailed } from './userKeyPools.ts';
