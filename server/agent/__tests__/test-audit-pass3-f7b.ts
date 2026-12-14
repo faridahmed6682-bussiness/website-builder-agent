@@ -245,7 +245,8 @@ await check('wiring pins: toggle, guards, tombstone, authRejected', () => {
   const server = read('server.ts');
   assert.ok(server.includes('authRejected: true'));
   assert.ok(server.includes('googleDisconnectTombstones'));
-  assert.ok(server.includes('serialiseSecretsSave'));
+  // Pass3 merge: C13-M3 serialisation now lives in mutateSecrets (C02-M4 mutex).
+  assert.ok(server.includes('mutateSecrets'));
   assert.ok(!server.includes('pairingId, uid: identity.uid'));
   const cloudSrc = read('src/lib/cloudSessionSync.ts');
   assert.ok(cloudSrc.includes('onSignedOutIntent(clearCloudSyncIdentityState)'));

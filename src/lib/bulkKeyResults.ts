@@ -12,6 +12,7 @@
 // the same input, and an input the server never mentions is
 // reported as unconfirmed (kept for retry), never as added/exists.
 // Key values are never read here — only provider + masked hint.
+import { isRecord } from './guards.ts';
 
 export type BulkKeyStatus = 'added' | 'exists' | 'failed' | 'unrecognized';
 
@@ -28,9 +29,6 @@ export interface BulkChunkItem {
   hint: string;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null;
-}
 
 function asString(value: unknown): string | undefined {
   return typeof value === 'string' ? value : undefined;

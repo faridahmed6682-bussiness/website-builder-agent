@@ -123,10 +123,9 @@ await check('C16-H2 junk in generated/ does not poison quota; project copy kept'
       fs.writeFileSync(path.join(junkDir, `junk${String(i)}.bin`), Buffer.alloc(1024 * 1024));
     }
     const saved = await saveGeneratedImage(PNG_1PX, { sessionId: 'sess-a', owner: false, identityKey: 'pairing-a' });
-    assert.ok(saved.fileName.startsWith('image-f-'), saved.fileName);
+    // Pass3 merge: C22-M5 no-tag public name (owner/tag in sidecar index).
+    assert.ok(/^image-[0-9a-f-]{36}\.(?:png|jpg|webp|gif)$/.test(saved.fileName), saved.fileName);
     assert.ok(saved.projectPath);
-    // 16-hex identity tag (C16-L5).
-    assert.ok(/^image-f-[0-9a-f]{16}-/.test(saved.fileName), saved.fileName);
     assert.strictEqual(generatedSessionTag('x').length, 16);
     // Old project copy (past TTL) is NOT pruned (C16-M1); old public
     // copy IS pruned.
