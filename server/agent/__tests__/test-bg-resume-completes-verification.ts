@@ -148,6 +148,8 @@ process.chdir(tmpDir);
 const { saveTurnCheckpoint, getTurnRecordForSession } = await import('../turnState.ts');
 const { resumeInterruptedChatTurns } = await import('../apiOrchestrator.ts');
 const { ownerKeyForPairing, ensureSessionAccess } = await import('../sessionOwnership.ts');
+const { registerPairing } = await import('../pairingRegistry.ts');
+registerPairing('pair_bg_e3');
 const { getLastCompileVerdict } = await import('../geminiService.ts');
 
 const failures: string[] = [];

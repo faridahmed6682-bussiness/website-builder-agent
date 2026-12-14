@@ -454,7 +454,7 @@ await check('PAR-M4: Antigravity coder prompt has no --- FILE: --- / Aider forma
   assert.ok(!/aider/i.test(capturedPrompt), 'prompt must not mention Aider');
   assert.ok(!/SEARCH\/REPLACE/i.test(capturedPrompt), 'prompt must not mention SEARCH/REPLACE');
   assert.ok(capturedPrompt.includes('Write index.html with a dark hero.'), 'the user task must survive in the prompt');
-  assert.ok(out && typeof out.text === 'string' && out.text.includes('index.html'), 'coder fn must return the snapshot file as its result');
+  assert.ok(out?.files?.some((f) => f.rel === 'index.html'), 'coder fn must return the snapshot file as its result');
 });
 
 await check('PAR-L1: fallback warning names the provider that actually leased a key', async () => {

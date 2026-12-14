@@ -526,7 +526,7 @@ await check('single-page success brief carries SEO/perf issues as advisory', asy
     fs.writeFileSync(path.join(sessionDir, 'index.html'), goodPage('').replace('<body>', '<body style="color:#0f172a;background-color:#ffffff">'), 'utf-8');
     const clean = await verifyBuiltSite(`/projects/${sessionId}/index.html`, noEvent, { sessionId });
     assert.equal(clean.ok, true, clean.brief);
-    assert.ok(!clean.brief.includes('Advisory'), `clean page must have no advisory: ${clean.brief}`);
+    assert.ok(!clean.brief.includes('missing meta description') && !clean.brief.includes('oversized image'), `clean page must have no SEO/perf advisory: ${clean.brief}`);
   } finally {
     globalThis.fetch = realFetch;
   }

@@ -28,6 +28,8 @@ import type { AddressInfo } from 'node:net';
 import { speakText, handleVoiceSpeak, TtsUpstreamError, TTS_VOICES, TTS_PRIMARY_MODEL, TTS_FALLBACK_MODEL, TTS_MODELS, type TtsKeyStore } from '../voiceTts.ts';
 import { getKeyState, resetKeyStateCacheForTests } from '../keyState.ts';
 import { ensureSessionAccess } from '../sessionOwnership.ts';
+import { registerPairing, adoptOwnerPairing } from '../pairingRegistry.ts';
+for (const id of ['tts-owner-pairing', 'some-other-pairing', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa']) { registerPairing(id); adoptOwnerPairing(id); }
 
 const failures: string[] = [];
 let checks = 0;
@@ -371,7 +373,7 @@ async function main(): Promise<void> {
       const app = express();
       app.use(express.json());
       app.post('/api/voice/speak', (req, res) => {
-        void handleVoiceSpeak(req, res);
+        void handleVoiceSpeak(req, res, { ownerKey: 'tts-owner-pairing' });
       });
       const server = createHttpServer(app);
       await new Promise<void>((resolve) => {
@@ -552,7 +554,7 @@ async function main(): Promise<void> {
       });
       app.post('/api/voice/speak-own', (req, res) => {
         void handleVoiceSpeak(req, res, {
-          ownerKey: 'legacy',
+          ownerKey: 'tts-owner-pairing',
           recordTurn: (conversationId, turn, ownerKey) => {
             recorded.push({ conversationId, userText: turn.userText, ownerKey });
             return Promise.resolve();
@@ -598,7 +600,7 @@ async function main(): Promise<void> {
         assert.strictEqual(recorded.length, 1);
         assert.strictEqual(recorded[0]?.conversationId, 'default');
         assert.strictEqual(recorded[0]?.userText, 'হ্যালো বলো');
-        assert.strictEqual(recorded[0]?.ownerKey, 'legacy');
+        assert.strictEqual(recorded[0]?.ownerKey, 'tts-owner-pairing');
         // Pass1 A08-08: voice bind no longer first-use claims — the
         // chat must already be owned by the pairing (as after a typed
         // turn) for the record to land.
@@ -638,7 +640,7 @@ async function main(): Promise<void> {
       app.use(express.json());
       app.post('/api/voice/speak', (req, res) => {
         void handleVoiceSpeak(req, res, {
-          ownerKey: 'legacy',
+          ownerKey: 'tts-owner-pairing',
           recordTurn: (conversationId, turn) => {
             recorded.push({ conversationId, userText: turn.userText, assistantText: turn.assistantText });
             return Promise.resolve();

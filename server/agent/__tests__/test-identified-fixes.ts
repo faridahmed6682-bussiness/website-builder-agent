@@ -180,7 +180,7 @@ await check('antigravityCoderFn records failure, releases failed key lease, and 
   });
 
   assert.strictEqual(out.keyId, 'gem-2');
-  assert.ok(out.text.includes('App.tsx'));
+  assert.ok(out.files?.some((f) => f.rel === 'App.tsx'));
   assert.deepStrictEqual(leased, [k1.key, k2.key]);
   assert.deepStrictEqual(released, [k1.key, k2.key]);
   assert.strictEqual(recorded.length, 1);

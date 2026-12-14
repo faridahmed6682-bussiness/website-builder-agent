@@ -321,7 +321,7 @@ await check('MEM-L4: a failed setup refunds the reservation', async () => {
   assert.ok(store.refunds.length >= 1, 'the failed setup must refund its reservation');
   assert.equal(store.refunds.length, store.reserves.length, 'every reserved use must be refunded on failure (no kept reservations)');
   assert.ok(store.refunds.every((k) => k === FAKE_LIVE_KEY), 'refunds must be for the attempted key');
-  assert.ok(store.failures.length >= 1, 'the failed attempt must still record its failure');
+  assert.equal(store.failures.length, 0, 'status-less setup failure must not park a healthy key (A08-12)');
   await session.close('test-done');
 });
 await check('MEM-L4: ending the call mid-connect refunds exactly once (no double refund)', async () => {

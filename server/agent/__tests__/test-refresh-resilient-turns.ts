@@ -57,6 +57,7 @@ const {
 
 const { classifyIntentLocal, isMidTaskConfirmation } = await import('../intentGate.ts');
 const { ownerKeyForPairing, ensureSessionAccess } = await import('../sessionOwnership.ts');
+const { registerPairing } = await import('../pairingRegistry.ts');
 
 function sseTextRound(text: string): string {
   return [
@@ -489,6 +490,7 @@ await check('5. Failover logs emitted, exhaustion preserves files & saves checkp
 // ---------------------------------------------------------------------------
 await check('6. Ownership isolation and post-restart resumeInterruptedChatTurns', async () => {
   const pairingOwner = 'pair_restart_owner';
+  registerPairing(pairingOwner);
   const foreignOwner = ownerKeyForPairing('pair_restart_stranger');
   const sessionId = 'sess_restart_recover';
   const ownerKey = ownerKeyForPairing(pairingOwner);

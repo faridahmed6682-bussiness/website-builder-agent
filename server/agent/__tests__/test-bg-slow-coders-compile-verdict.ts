@@ -171,6 +171,8 @@ const { executeToolWithLiveEvents } = await import('../apiOrchestrator.ts');
 const { getLastCompileVerdict, clearCompileVerdicts } = await import('../geminiService.ts');
 const { parsePlanParts } = await import('../planFile.ts');
 const { ownerKeyForPairing, ensureSessionAccess } = await import('../sessionOwnership.ts');
+const { registerPairing } = await import('../pairingRegistry.ts');
+registerPairing('pair_bg_e1');
 
 const failures: string[] = [];
 async function check(name: string, fn: () => Promise<void> | void): Promise<void> {

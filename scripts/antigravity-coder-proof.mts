@@ -165,13 +165,14 @@ assert.ok(
 assert.deepStrictEqual(leaseCalls[0], { apiKey: FAKE_KEY_A, holder: 'parallel-build:test-session' }, 'pinned key leased first');
 assert.ok(releaseCalls.some((r) => r.apiKey === FAKE_KEY_A), 'lease released');
 
-// Snapshot files become FILE blocks; junk never does.
-assert.ok(result.text.includes('--- FILE: index.html ---'), 'index.html block synthesized');
-assert.ok(result.text.includes('--- FILE: src/app.js ---'), 'src/app.js block synthesized');
-assert.ok(!result.text.includes('node_modules'), 'node_modules skipped');
-assert.ok(!result.text.includes('Evil should be skipped'), 'node_modules content skipped');
-assert.ok(!result.text.includes('.git'), '.git skipped');
-assert.ok(!result.text.includes('logo.png'), 'binary skipped');
+// Snapshot files ride structured result.files; junk never does.
+const resultRels = (result.files ?? []).map((f) => f.rel);
+assert.ok(resultRels.includes('index.html'), 'index.html collected');
+assert.ok(resultRels.includes('src/app.js'), 'src/app.js collected');
+assert.ok(!resultRels.some((r) => r.includes('node_modules')), 'node_modules skipped');
+assert.ok(!(result.files ?? []).some((f) => f.content.includes('Evil should be skipped')), 'node_modules content skipped');
+assert.ok(!resultRels.some((r) => r.includes('.git')), '.git skipped');
+assert.ok(!resultRels.includes('logo.png'), 'binary skipped');
 assert.ok(!result.text.includes(FAKE_KEY_A), 'text never contains the key');
 assert.strictEqual(result.model, ANTIGRAVITY_MODEL, 'Hydrogen pinned');
 assert.strictEqual(result.model, 'gemini-4-hydrogen', 'model is gemini-4-hydrogen');
@@ -183,11 +184,10 @@ assert.deepStrictEqual(
 assert.strictEqual(result.keyId, 'gemini-test-A', 'keyId reported for the ledger');
 assert.strictEqual(result.provider, 'gemini', 'provider reported for the ledger');
 
-// parseCoderOutput recovers exactly the assigned files.
-const parsed = parseCoderOutput(result.text, ['index.html', 'src/app.js']);
-assert.strictEqual(parsed.size, 2, 'both files parsed');
-assert.strictEqual(parsed.get('index.html'), INDEX_HTML, 'index.html content exact');
-assert.strictEqual(parsed.get('src/app.js'), APP_JS, 'app.js content exact');
+// Structured files carry exactly the assigned files.
+assert.strictEqual(result.files?.length, 2, 'both files collected');
+assert.strictEqual(result.files?.find((f) => f.rel === 'index.html')?.content, INDEX_HTML, 'index.html content exact');
+assert.strictEqual(result.files?.find((f) => f.rel === 'src/app.js')?.content, APP_JS, 'app.js content exact');
 
 // The adapter-owned snapshot dir is removed after the read.
 await assert.rejects(stat(String(taskCalls[0].opts.snapshotDir)), 'snapshot dir removed');

@@ -91,7 +91,7 @@ await check('429 failure: records and tries next key', async () => {
   const out = await coder({ system: 's', user: 'u', chain: [], maxTokens: 100, timeoutMs: 1000 });
   assert.strictEqual(calls, 2);
   assert.strictEqual(recorded, 1);
-  assert.ok(out.text.includes('a.txt'));
+  assert.ok(out.files?.some((f) => f.rel === 'a.txt'));
 });
 
 // --- M6: secret snapshot files excluded ---
