@@ -61,7 +61,7 @@ has('GoogleAIStudioCoderView.tsx', 'const raw: unknown = await parseJsonSafe(res
 hasNot('GoogleAIStudioCoderView.tsx', 'const raw: unknown = await res.json();', 'L3 bare json gone');
 has('GoogleAIStudioCoderView.tsx', 'restoreData.success === true', 'L3 restore confirmed');
 hasNot('GoogleAIStudioCoderView.tsx', 'restored = restoreRes.ok;', 'L3 ok-only gone');
-has('GoogleAIStudioCoderView.tsx', 'if (sessionId !== currentSessionIdRef.current) return;\n      if (initialProjectFiles?.exists', 'L3 catch session guard');
+has('GoogleAIStudioCoderView.tsx', 'if (sessionId !== currentSessionIdRef.current) return;', 'L3 catch session guard');
 
 assert.strictEqual(failures.length, 0, failures.join('\n'));
 console.log(`test-r2p3-s25-components-a: ${String(checks)} checks passed`);

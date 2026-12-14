@@ -9,21 +9,10 @@
 // NOTHING secret ever reaches this file — the only server signal the
 // UI consumes is the optional public status below.
 //
-// SERVER SIGNAL NEEDED FOR INTEGRATION (does not exist yet at base
-// 4182e50 — the UI degrades gracefully without it, see below):
-//   GET /api/free-tier/status  (public, no auth, no secrets)
-//     200 { "freeTierAvailable": boolean,
-//           "dailyLimit": null,          // no turn limit — always null
-//           "remainingToday": null,
-//           "resetsAt": null }
-//   A nested { "freeTier": { "available": boolean, ... } } shape is
-//   also accepted. Until the endpoint exists the fetch 404s, the
-//   status stays null ("unknown") and the banner falls back to the
-//   client-side heuristic in shouldShowFreeTierBanner (signed-out or
-//   keyless visitor, never the admin/owner, never a key holder).
-//   When the server DOES answer, an explicit freeTierAvailable:false
-//   (kill switch / closed today / upstream down) always hides the
-//   banner, so the UI never promises a free tier that is off.
+// Server signal: GET /api/free-tier/status EXISTS (server.ts) and
+// returns { freeTierAvailable: boolean } (nested shape also accepted).
+// No limit fields are parsed or promised (no turn limit). An explicit
+// freeTierAvailable:false always hides the banner.
 //
 // Cap-hit contract (R04 §9): the server refuses a capped free turn
 // with HTTP 429 { code, messageBn } or streams the Bengali messageBn
@@ -52,25 +41,13 @@ export function isFreeTierCode(value: unknown): value is FreeTierCode {
 }
 
 export interface FreeTierStatus {
-  /** Server verdict: is the free tier open right now? */
   available: boolean;
-  /** Free messages per day for this visitor, when the server says. */
-  dailyLimit?: number;
-  /** Free messages left today for this visitor, when the server says. */
-  remainingToday?: number;
-  /** ISO timestamp of the next reset (Dhaka midnight), when given. */
-  resetsAt?: string;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
 
-function asNonNegativeInt(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0
-    ? Math.floor(value)
-    : undefined;
-}
 
 /** Narrow an unknown status payload. Returns null when the payload
     carries no explicit availability verdict — "unknown" is a
@@ -84,16 +61,7 @@ export function parseFreeTierStatus(payload: unknown): FreeTierStatus | null {
       ? nested.available
       : undefined;
   if (available === undefined) return null;
-  const src: Record<string, unknown> = nested ?? payload;
-  const dailyLimit = asNonNegativeInt(src.dailyLimit) ?? asNonNegativeInt(src.dailyMessageLimit);
-  const remainingToday = asNonNegativeInt(src.remainingToday);
-  const resetsAt = typeof src.resetsAt === 'string' && src.resetsAt ? src.resetsAt : undefined;
-  return {
-    available,
-    ...(dailyLimit !== undefined ? { dailyLimit } : {}),
-    ...(remainingToday !== undefined ? { remainingToday } : {}),
-    ...(resetsAt ? { resetsAt } : {}),
-  };
+  return { available };
 }
 
 /** GET /api/free-tier/status — best-effort. Any failure (endpoint not
@@ -104,7 +72,7 @@ export async function fetchFreeTierStatus(
   fetchImpl: typeof fetch = fetch,
 ): Promise<FreeTierStatus | null> {
   try {
-    const res = await fetchImpl('/api/free-tier/status', { credentials: 'include' });
+    const res = await fetchImpl('/api/free-tier/status', { credentials: 'include', signal: AbortSignal.timeout(10_000) });
     if (!res.ok) return null;
     const data: unknown = await res.json().catch(() => null);
     return parseFreeTierStatus(data);
@@ -241,13 +209,13 @@ export function getUseFreeLanes(
 
 export function setUseFreeLanes(
   uid: string | null | undefined,
-  on: boolean,
-  storage: Pick<Storage, 'setItem' | 'removeItem'> | undefined =
-    typeof localStorage !== 'undefined' ? localStorage : undefined,
-): void {
-  if (!uid || !storage) return;
+  enabled: boolean,
+): boolean {
+  if (!uid) return false;
   try {
-    if (on) storage.setItem(freeLanesToggleKey(uid), '1');
-    else storage.removeItem(freeLanesToggleKey(uid));
-  } catch { /* blocked storage — toggle simply does not persist */ }
+    localStorage.setItem(freeLanesToggleKey(uid), enabled ? '1' : '0');
+    return getUseFreeLanes(uid) === enabled;
+  } catch {
+    return false;
+  }
 }

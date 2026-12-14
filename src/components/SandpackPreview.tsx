@@ -60,6 +60,31 @@ const BUILD_ONLY_DEPS = new Set([
   'typescript-eslint',
 ]);
 
+/** A26-M7: does this project actually use Tailwind? The Play CDN
+ * (with its preflight reset) used to be injected into EVERY project
+ * without a CDN link, restyling plain-CSS projects. */
+export function projectUsesTailwind(files: Record<string, string>): boolean {
+  let utilityHits = 0;
+  for (const [filePath, code] of Object.entries(files)) {
+    if (typeof code !== 'string') continue;
+    if (/tailwind\.config\./.test(filePath)) return true;
+    if (/\.css$/i.test(filePath) && /@tailwind\s|@import\s+["']tailwindcss["']/.test(code)) return true;
+    if (filePath.endsWith('package.json') && /"tailwindcss"|"@tailwindcss\//.test(code)) return true;
+    if (/cdn\.tailwindcss\.com|@tailwindcss\/browser/.test(code)) return true;
+    if (/\.(tsx|jsx|html?)$/i.test(filePath)) {
+      const classAttrs = code.match(/class(?:Name)?\s*=\s*["'`][^"'`]*["'`]/g) ?? [];
+      for (const attr of classAttrs) {
+        const tokens = attr.split(/\s+/);
+        for (const token of tokens) {
+          if (/^(flex|grid|hidden|block|p[xytblr]?-\d|m[xytblr]?-\d|text-(xs|sm|base|lg|xl|\d)|bg-|w-|h-|rounded|shadow|items-|justify-|gap-\d|font-(bold|semibold|medium)|border)/.test(token.replace(/^["'`]|["'`]$/g, ''))) utilityHits += 1;
+        }
+      }
+      if (utilityHits >= 3) return true;
+    }
+  }
+  return false;
+}
+
 function stripCssTailwindDirectives(css: string): string {
   return css
     .replace(/^\s*@import\s+["']tailwindcss["'];?\s*$/gm, '/* tailwindcss provided by Play CDN */')
@@ -275,12 +300,13 @@ export function prepareSandpackConfig(
   const sandpackFiles: Record<string, { code: string; hidden?: boolean; active?: boolean }> = {};
   const userVisibleFiles: string[] = [];
 
+  const usesTailwind = projectUsesTailwind(normalized);
   for (const [filePath, code] of Object.entries(normalized)) {
     // /index.html, /package.json and Vite /tsconfig.json are adapted for Sandpack's CRA-TS bundler
     if (filePath === '/index.html' || filePath === '/package.json' || filePath === '/tsconfig.json') continue;
 
     let transformed = code;
-    if (/\.css$/i.test(filePath)) {
+    if (/\.css$/i.test(filePath) && usesTailwind) {
       transformed = stripCssTailwindDirectives(code);
     } else if (/\.(tsx|jsx|ts|js)$/i.test(filePath)) {
       transformed = sanitizeTsForSandpack(code, /\.(tsx|ts)$/i.test(filePath));
@@ -432,7 +458,7 @@ if (rootEl) {
     (userVisibleFiles.length > 0 ? userVisibleFiles[0] : entry);
 
   const visibleFiles = userVisibleFiles.length > 0 ? userVisibleFiles : [entry];
-  const externalResources = hasTailwindCdn ? [] : ['https://cdn.tailwindcss.com'];
+  const externalResources = hasTailwindCdn || !usesTailwind ? [] : ['https://cdn.tailwindcss.com'];
 
   const signature = Object.keys(normalized)
     .sort()
@@ -587,13 +613,22 @@ const SandpackInner: React.FC<SandpackInnerProps> = ({
           {!fullscreen && showCode && (
             <>
               <SandpackFileExplorer className="hidden md:block max-w-[210px] border-r border-slate-800" />
-              <SandpackCodeEditor
-                showTabs
-                showLineNumbers
-                showInlineErrors
-                wrapContent
-                className="flex-1 min-w-0 h-full"
-              />
+              {/* A26-H1: read-only — edits here never synced back to
+                  projectFiles/disk and were silently lost. Editing
+                  happens in the Artifacts explorer. */}
+              <div className="flex-1 min-w-0 h-full flex flex-col">
+                <div className="px-3 py-1.5 text-[11px] text-slate-400 bg-slate-900 border-b border-slate-800">
+                  শুধু দেখার জন্য — কোড বদলাতে Artifacts (ফাইল) থেকে এডিট করুন।
+                </div>
+                <SandpackCodeEditor
+                  showTabs
+                  showLineNumbers
+                  showInlineErrors
+                  wrapContent
+                  readOnly
+                  className="flex-1 min-w-0 h-full"
+                />
+              </div>
             </>
           )}
           <SandpackFrame

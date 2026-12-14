@@ -20,6 +20,8 @@ export type { KeyMetadata };
  * without an index signature are not assignable to one that has it.) */
 export interface ChatMessage {
   role?: string;
+  parts?: Array<{ text: string }>;
+  text?: string;
   /** Display image for the bubble (uploaded data-URL or generated
    * path). Stripped from the send copy when it is a data-URL — see
    * trimMessagesToWindow. */
@@ -105,18 +107,39 @@ export function stripDataUrlImageForSend<T extends ChatMessage>(message: T): T {
   return { ...message, imageUrl: ATTACHED_IMAGE_SEND_MARKER };
 }
 
+/** A12-M8: project a message to the wire shape only — App's richer
+ * ChatMessage (actionSteps with outputs, modifiedFiles, keyInfo,
+ * runDuration) used to ride along on every turn. */
+export function projectMessageForSend(message: ChatMessage): ChatMessage {
+  const out: ChatMessage = { role: message?.role };
+  if (Array.isArray(message?.parts)) {
+    out.parts = message.parts
+      .filter((part) => part && typeof part.text === 'string')
+      .map((part) => ({ text: part.text }));
+  }
+  if (typeof message?.text === 'string') out.text = message.text;
+  if (typeof message?.imageUrl === 'string' && message.imageUrl) {
+    out.imageUrl = /^\s*data:/i.test(message.imageUrl) ? ATTACHED_IMAGE_SEND_MARKER : message.imageUrl;
+  }
+  return out;
+}
+
 export function trimMessagesToWindow(messages: ChatMessage[], windowTurns: number = CHAT_SEND_WINDOW_TURNS): ChatMessage[] {
   const list = Array.isArray(messages) ? messages : [];
   const starts: number[] = [];
   for (let i = 0; i < list.length; i++) {
     if (list[i]?.role === 'user') starts.push(i);
   }
-  const windowed = starts.length <= windowTurns
-    ? list
-    : list.slice(starts[starts.length - windowTurns]);
+  // A12-M8: no user message at all (legacy/model-only list) used to
+  // send the ENTIRE list — cap it to the same window size.
+  const windowed = starts.length === 0
+    ? list.slice(-windowTurns * 2)
+    : starts.length <= windowTurns
+      ? list
+      : list.slice(starts[starts.length - windowTurns]);
   // Send copy only: never mutate the caller's messages (display and
   // IndexedDB persistence keep the real data-URL).
-  return windowed.map(stripDataUrlImageForSend);
+  return windowed.map(projectMessageForSend);
 }
 
 export interface ChatAIOptions {
@@ -175,6 +198,32 @@ export interface TurnStreamCallbacks {
   onActionStep?: (step: ActionStep) => void;
   onFileModified?: (file: { filePath: string; action?: string }) => void;
   onAskQuestion?: (payload: { questionId: string; questions: AskQuestionItem[] }) => void;
+  /** A12-M2: server said the turn was cancelled (done.cancelled). */
+  onCancelled?: () => void;
+  /** A12-M1: server dropped stream events (stream_gap). */
+  onStreamGap?: (reason: string) => void;
+}
+
+/** A12-M7: fetch with a time-to-headers bound. The timer clears once
+ * headers arrive, so a long SSE body is never cut by it; the caller's
+ * signal (Stop) still aborts at any point. */
+export async function fetchWithHeaderTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+): Promise<Response> {
+  const controller = new AbortController();
+  const callerSignal = init.signal ?? undefined;
+  const onCallerAbort = () => { controller.abort(); };
+  if (callerSignal?.aborted) controller.abort();
+  else callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
+  const timer = setTimeout(() => { controller.abort(); }, timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+    callerSignal?.removeEventListener('abort', onCallerAbort);
+  }
 }
 
 /** A turn error, tagged for App's display classification. A free-tier
@@ -252,6 +301,10 @@ async function consumeTurnSseResponse(
   let accumulatedText = initialText;
   let latestImageUrl: string | undefined = initialImageUrl;
   let sawDone = false;
+  // A12-M1: stream_gap bookkeeping — dropped events are resynced from
+  // the turn snapshot before this function returns.
+  let streamGapDirty = false;
+  let subscriberCapGap = false;
 
   const readChunkWithWatchdog = (): Promise<ReadableStreamReadResult<Uint8Array>> => {
     if (inactivityMs <= 0) {
@@ -331,13 +384,16 @@ async function consumeTurnSseResponse(
         break;
 
       case 'action_step':
-        if (event.step && callbacks.onActionStep) {
-          const step = event.step as ActionStep & { detail?: string };
-          callbacks.onActionStep({
-            ...step,
-            details: step.details || step.detail,
-            output: typeof step.output === 'string' ? step.output : undefined,
-          });
+        if (isRecord(event.step) && callbacks.onActionStep) {
+          // A12-L2: narrow like the snapshot path — a malformed live
+          // step must not flow into state/persistence by cast.
+          const raw = event.step;
+          const parsed = parseActionSteps([{
+            ...raw,
+            details: typeof raw.details === 'string' ? raw.details
+              : typeof raw.detail === 'string' ? raw.detail : undefined,
+          }]);
+          if (parsed[0]) callbacks.onActionStep(parsed[0]);
         }
         break;
 
@@ -352,16 +408,35 @@ async function consumeTurnSseResponse(
 
       case 'ask_question':
         if (typeof event.questionId === 'string' && event.questionId && Array.isArray(event.questions) && callbacks.onAskQuestion) {
-          callbacks.onAskQuestion({
-            questionId: event.questionId,
-            questions: event.questions as AskQuestionItem[],
-          });
+          // A12-L2: narrow each question (options must be strings) —
+          // a malformed payload crashed AskQuestionModal's render.
+          const questions: AskQuestionItem[] = [];
+          for (const row of event.questions) {
+            if (!isRecord(row) || typeof row.question !== 'string') continue;
+            const opts = asStringArray(row.options);
+            if (!opts) continue;
+            questions.push({
+              question: row.question,
+              options: opts,
+              ...(typeof row.is_multi_select === 'boolean' ? { is_multi_select: row.is_multi_select } : {}),
+            });
+          }
+          if (questions.length > 0) {
+            callbacks.onAskQuestion({ questionId: event.questionId, questions });
+          }
         }
         break;
 
       case 'key_info':
-        if (event.keyInfo && callbacks.onKeyInfo) {
-          callbacks.onKeyInfo(event.keyInfo as KeyMetadata);
+        if (isRecord(event.keyInfo) && callbacks.onKeyInfo) {
+          const k = event.keyInfo;
+          callbacks.onKeyInfo({
+            keyId: typeof k.keyId === 'string' ? k.keyId : undefined,
+            keyName: typeof k.keyName === 'string' ? k.keyName : undefined,
+            model: typeof k.model === 'string' ? k.model : undefined,
+            provider: typeof k.provider === 'string' ? k.provider : undefined,
+            isCustomKey: typeof k.isCustomKey === 'boolean' ? k.isCustomKey : undefined,
+          });
         }
         break;
 
@@ -435,12 +510,35 @@ async function consumeTurnSseResponse(
         break;
       }
 
+      case 'stream_gap': {
+        // A12-M1: the server dropped non-terminal events for this
+        // subscriber (backpressure) or refused the subscription
+        // (subscriber_cap, stream ends with no done). Mark dirty;
+        // the snapshot resync after the loop restores
+        // preview/files/steps before finalizing.
+        streamGapDirty = true;
+        const reason = typeof event.reason === 'string' ? event.reason : 'backpressure';
+        if (reason === 'subscriber_cap') subscriberCapGap = true;
+        callbacks.onStreamGap?.(reason);
+        break;
+      }
+
       case 'error': {
         throw buildSseError(event);
       }
 
       case 'done': {
         sawDone = true;
+        // A12-M2: done.fullText is the authoritative final text —
+        // cancelled-at-entry and direct paths send it with NO
+        // preceding text event, and it was discarded (cancelled
+        // turns vanished / settled as success, stale text shown).
+        if (typeof event.fullText === 'string' && event.fullText
+          && event.fullText !== accumulatedText) {
+          accumulatedText = event.fullText;
+          callbacks.onUpdateText(accumulatedText, latestImageUrl);
+        }
+        if (event.cancelled === true) callbacks.onCancelled?.();
         const doneKeyId =
           (typeof event.activeKeyId === 'string' && event.activeKeyId) ||
           (typeof event.keyId === 'string' && event.keyId) ||
@@ -477,8 +575,10 @@ async function consumeTurnSseResponse(
       try {
         const parsed: unknown = JSON.parse(jsonStr);
         if (isRecord(parsed)) event = parsed;
-      } catch (parseErr) {
-        console.warn('Failed to parse SSE event data:', jsonStr, parseErr);
+      } catch {
+        // A12-L2: log only the size — the full payload can be a
+        // megabyte text chunk (and key metadata) on a phone console.
+        console.warn('Failed to parse SSE event data (bytes):', jsonStr.length);
         continue;
       }
       if (!event) continue;
@@ -496,7 +596,44 @@ async function consumeTurnSseResponse(
       }
     } catch { /* unparseable tail — still a truncated stream */ }
   }
+  // A12-M1: resync dropped state from the turn snapshot. Best-effort:
+  // a failed snapshot fetch never fails a turn that already settled.
+  const resyncFromSnapshot = async (): Promise<boolean> => {
+    if (!sessionId) return false;
+    try {
+      const { snapshot } = await fetchTurnStatusDetailed(sessionId);
+      if (!snapshot) return false;
+      if (snapshot.committedText && snapshot.committedText !== accumulatedText) {
+        accumulatedText = snapshot.committedText;
+        callbacks.onUpdateText(accumulatedText, snapshot.latestImageUrl ?? latestImageUrl);
+      } else if (snapshot.latestImageUrl && snapshot.latestImageUrl !== latestImageUrl) {
+        latestImageUrl = snapshot.latestImageUrl;
+        callbacks.onUpdateText(accumulatedText, latestImageUrl);
+      }
+      for (const step of snapshot.actionSteps ?? []) callbacks.onActionStep?.(step);
+      for (const filePath of snapshot.modifiedFiles ?? []) {
+        callbacks.onFileModified?.({ filePath });
+      }
+      if (snapshot.keyInfo) callbacks.onKeyInfo?.(snapshot.keyInfo);
+      if (snapshot.previewUrl) {
+        callbacks.onPreviewReady(snapshot.previewUrl, undefined, sessionId);
+      }
+      if (snapshot.status === 'cancelled') callbacks.onCancelled?.();
+      return snapshot.status !== 'running';
+    } catch {
+      return false;
+    }
+  };
+  if (sawDone && streamGapDirty) {
+    await resyncFromSnapshot();
+  }
   if (!sawDone) {
+    // A12-M1: subscriber-cap refusal ends the stream with no done —
+    // if the turn already settled, hydrate from the snapshot and
+    // finish cleanly instead of burning the re-attach budget against
+    // a full subscriber set. Still running: surface as a stream
+    // break so App's re-attach/poll chain owns it.
+    if (subscriberCapGap && await resyncFromSnapshot()) return;
     throw new Error('The reply stream ended before the server finished (no done event) — the reply may be incomplete. Please send the message again.');
   }
 }
@@ -517,8 +654,12 @@ export async function fetchTurnStatus(sessionId: string): Promise<TurnStatusSnap
 export interface TurnStatusFetchResult {
   /** The snapshot, or null when the server has no record for the session. */
   snapshot: TurnStatusSnapshot | null;
-  /** False when the request itself failed (offline, proxy down, non-2xx). */
+  /** False when the request itself failed (offline, proxy down, 5xx).
+   * A12-M6: a definitive 401/403/404 is REACHABLE with no snapshot —
+   * the silent poll then counts it toward its give-up streak instead
+   * of polling a permanent refusal forever. */
   reachable: boolean;
+  httpStatus?: number;
 }
 
 const TURN_STATUSES = new Set(['running', 'done', 'exhausted', 'error', 'cancelled']);
@@ -622,14 +763,15 @@ export async function fetchTurnStatusDetailed(sessionId: string): Promise<TurnSt
     // server can adopt the owner's chat back when this browser's
     // pairing changed, instead of 403ing the status poll.
     const idToken = await getFreshGoogleIdToken();
-    const res = await fetch(`/api/gemini/turns/${encodeURIComponent(sessionId)}`, {
-      signal: AbortSignal.timeout(30_000),
+    // A12-M7: bounded — a hung status fetch stalled the silent poll
+    // inside its await indefinitely.
+    const res = await fetchWithHeaderTimeout(`/api/gemini/turns/${encodeURIComponent(sessionId)}`, {
       ...(idToken ? { headers: { Authorization: `Bearer ${idToken}` } } : {}),
-    });
-    // A09-M3: 404/403 JSON = reachable, no record (counts to give-up);
-    // 5xx/network = unreachable.
-    if (res.status === 404 || res.status === 403) return { snapshot: null, reachable: true };
-    if (!res.ok) return { snapshot: null, reachable: false };
+    }, 20_000);
+    if (!res.ok) {
+      const definitive = res.status === 401 || res.status === 403 || res.status === 404;
+      return { snapshot: null, reachable: definitive, httpStatus: res.status };
+    }
     // A 2xx with an empty / non-JSON body (e.g. a proxy wake-up page)
     // is a REACHABLE server with no record — it must count toward the
     // silent poll's missing-record give-up valve, not reset it as
@@ -652,11 +794,13 @@ export async function attachToRunningTurn(
   initialImageUrl?: string,
 ): Promise<void> {
   const idToken = await getFreshGoogleIdToken();
-  const response = await fetch(`/api/gemini/turns/${encodeURIComponent(sessionId)}/stream`, {
+  // A12-M7: bound time-to-headers (the body watchdog only covers
+  // reads once headers arrive).
+  const response = await fetchWithHeaderTimeout(`/api/gemini/turns/${encodeURIComponent(sessionId)}/stream`, {
     method: 'GET',
     signal: options?.signal,
     ...(idToken ? { headers: { Authorization: `Bearer ${idToken}` } } : {}),
-  });
+  }, 60_000);
   await consumeTurnSseResponse(response, callbacks, sessionId, options, initialText, initialImageUrl);
 }
 
@@ -733,7 +877,7 @@ export async function chatWithAI(
     onAskQuestion,
   };
 
-  const postChatTurn = (): Promise<Response> => fetch('/api/gemini/chat', {
+  const postChatTurn = (): Promise<Response> => fetchWithHeaderTimeout('/api/gemini/chat', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -750,12 +894,14 @@ export async function chatWithAI(
       // the server uses it to resolve a bare "open the site" request to the
       // current project's preview URL for the live browser.
       origin: typeof window !== 'undefined' ? window.location.origin : undefined,
+      // A12-M8: the pool rides once (server: userKeys || keys).
       userKeys: localKeys,
-      keys: localKeys,
       preferOnlyCustomKeys,
       // Free-lane opt-in toggle (per user+browser, default off):
       // server re-validates; owner/admin never enter free tier.
-      useFreeLanes: getUseFreeLanes(getFirebaseAuth()?.currentUser?.uid),
+      // A27-H1: only read the toggle when a token will actually be
+      // sent — a signed-out-intent browser must not act as that uid.
+      useFreeLanes: idToken ? getUseFreeLanes(getFirebaseAuth()?.currentUser?.uid) : false,
       stickyKeyId,
       selectedModel: options?.selectedModel,
       developerPersona: options?.developerPersona,
@@ -774,7 +920,7 @@ export async function chatWithAI(
       // button — structured params, never free-text parsing.
       repoWork: options?.repoWork,
     }),
-  });
+  }, 90_000);
 
   let response = await postChatTurn();
   if (response.status === 502) {
@@ -793,16 +939,20 @@ export async function chatWithAI(
     await sleepWithSignal(options?.retry502DelayMs ?? CHAT_502_RETRY_DELAY_MS, options?.signal);
     const sid = sessionId;
     const snap = sid ? await fetchTurnStatus(sid) : null;
+    // A12-L3: the survivor must be THIS prompt's turn — a still-running
+    // detached turn for an older prompt must not swallow the new one.
+    const lastUserText = [...messages].reverse()
+      .find((m) => m.role === 'user')?.parts?.map((part) => part.text).join(' ').trim();
+    const promptMatches = !snap?.prompt || !lastUserText
+      || snap.prompt.trim() === lastUserText;
     const survivor = snap
       && snap.status === 'running'
+      && promptMatches
       && Date.now() - snap.startedAt < CHAT_502_SURVIVOR_MAX_AGE_MS;
     if (survivor && sid) {
-      const streamRes = await fetch(`/api/gemini/turns/${encodeURIComponent(sid)}/stream`, {
-        method: 'GET',
-        signal: options?.signal,
-        ...(idToken ? { headers: { Authorization: `Bearer ${idToken}` } } : {}),
-      });
-      await consumeTurnSseResponse(streamRes, streamCallbacks, sid, options);
+      // A27-L5: attach through the shared path so the Authorization
+      // header (uid recovery) and header timeout apply here too.
+      await attachToRunningTurn(sid, streamCallbacks, options);
       return;
     }
     response = await postChatTurn();

@@ -69,9 +69,9 @@ await check('M1: auto-align requires current generation, no intent, same uid', a
   // Wiring: refresh checks intent before the POST; signOut marks it
   // before disconnect; only successful signIn clears it.
   const src = read('lib/useGoogleAuth.ts');
-  assert.ok(src.indexOf('hasSignedOutIntent()') < src.indexOf("fetch('/api/google/signin'"),
+  assert.ok(src.indexOf('hasSignedOutIntent()') < src.indexOf("fetchAuth('/api/google/signin'"),
     'intent checked before alignment POST');
-  assert.ok(src.indexOf('markSignedOutIntent()') < src.indexOf("fetch(\n        '/api/google/disconnect'"),
+  assert.ok(src.indexOf('markSignedOutIntent()') < src.indexOf("fetchAuth(\n        '/api/google/disconnect'"),
     'intent marked before disconnect POST');
   assert.ok(src.includes('await alignmentInFlightRef.current'),
     'sign-out/sign-in wait out an in-flight alignment POST');

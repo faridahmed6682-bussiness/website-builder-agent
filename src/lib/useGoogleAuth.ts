@@ -24,8 +24,10 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import {
   GoogleAuthProvider,
-  onAuthStateChanged,
+  getRedirectResult,
+  onIdTokenChanged,
   signInWithPopup,
+  signInWithRedirect,
   signOut as firebaseSignOut,
 } from 'firebase/auth';
 import { getFirebaseAuth, isFirebaseConfigured } from './firebaseClient';
@@ -75,9 +77,11 @@ function asGoogleUserProfile(value: unknown): GoogleUserProfile | null {
   const email = asString(value.email);
   const picture = asString(value.picture);
   const uid = asString(value.uid) ?? asString(value.sub);
-  if (!uid && !name && !email) return null;
+  // A27-M2: a profile without a uid is not adoptable — it could carry
+  // role:'admin' with no identity to cross-check against Firebase.
+  if (!uid) return null;
   return {
-    uid: uid ?? '',
+    uid,
     ...(name ? { name } : {}),
     ...(email ? { email } : {}),
     ...(picture ? { picture } : {}),
@@ -162,12 +166,22 @@ async function parseJsonSafe(res: Response): Promise<unknown> {
  * the cached token while it is still valid and refreshes it when it
  * has expired. */
 export async function getFreshGoogleIdToken(): Promise<string | undefined> {
+  // A27-H1: signed-out intent gates the DATA plane too, not just the
+  // UI probe — when the Firebase session survives a sign-out, every
+  // token consumer (chat, cloud sync, jobs, voice re-sign-in) used to
+  // keep acting as that account while the UI showed signed out.
+  if (hasSignedOutIntent()) return undefined;
   try {
     const auth = getFirebaseAuth();
     const fbUser = auth?.currentUser ?? null;
     if (!fbUser) return undefined;
     try {
-      return await fbUser.getIdToken();
+      // A27-M3: bound the refresh — a hung token fetch blocked the
+      // chat POST before it started, with no link to Stop.
+      return await Promise.race([
+        fbUser.getIdToken(),
+        new Promise<undefined>((resolve) => { setTimeout(() => { resolve(undefined); }, 10_000); }),
+      ]);
     } catch {
       return undefined;
     }
@@ -176,23 +190,38 @@ export async function getFreshGoogleIdToken(): Promise<string | undefined> {
   }
 }
 
+/** A27-M3: every auth fetch is time-bounded (sleeping Render). */
+async function fetchAuth(path: string, init?: RequestInit, timeoutMs = 20_000): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => { controller.abort(); }, timeoutMs);
+  try {
+    return await fetch(path, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** GET /api/google/connection with the Firebase ID token as the Bearer
     token when one is available. Returns the server profile when the
     session is connected, null otherwise. */
-async function fetchConnection(idToken?: string): Promise<{ profile: GoogleUserProfile | null; mismatch: boolean }> {
-  const res = await fetch(
+async function fetchConnection(idToken?: string): Promise<{ profile: GoogleUserProfile | null; mismatch: boolean; transient: boolean }> {
+  const res = await fetchAuth(
     '/api/google/connection',
     idToken ? { headers: { Authorization: `Bearer ${idToken}` } } : undefined,
   );
   const data = await parseJsonSafe(res);
+  // A27-M1: a 5xx / wake-up HTML page is TRANSIENT, not signed-out.
+  // Only a definitive answer (2xx JSON, or 401/403) may clear the user.
+  const transient = (!res.ok && res.status !== 401 && res.status !== 403) || data === null;
+  if (transient) return { profile: null, mismatch: false, transient: true };
   // R2-P2-S06-M3: the server verifies the bearer and reports when
   // the pairing slot holds a different account (or none) than the
   // token — refresh() then re-signs-in to align the slot.
   const mismatch = isRecord(data) && data.mismatch === true;
   if (isRecord(data) && data.connected === true) {
-    return { profile: asGoogleUserProfile(data), mismatch };
+    return { profile: asGoogleUserProfile(data), mismatch, transient: false };
   }
-  return { profile: null, mismatch };
+  return { profile: null, mismatch, transient: false };
 }
 
 /** Friendly message for a Firebase Auth popup failure. The raw error
@@ -209,8 +238,18 @@ function popupErrorMessage(err: unknown): string {
       return 'This site is not authorised for Google sign-in in Firebase yet — add its domain under Firebase Authentication → Settings → Authorised domains.';
     case 'auth/network-request-failed':
       return 'Google sign-in failed — check the network connection and try again.';
+    case 'auth/web-storage-unsupported':
+    case 'auth/operation-not-supported-in-this-environment':
+      return 'Google sign-in is not supported in this browser view — open the site in Chrome and try again.';
+    case 'auth/too-many-requests':
+      return 'Too many sign-in attempts — wait a few minutes and try again.';
+    case 'auth/user-disabled':
+      return 'This Google account has been disabled for this app.';
+    case 'auth/internal-error':
+      return 'Google sign-in hit an internal error — try again.';
     default:
-      return err instanceof Error ? err.message : 'Google sign-in failed.';
+      // A27-M6: never leak raw Firebase English into the Bengali UI.
+      return 'Google sign-in failed — try again.';
   }
 }
 
@@ -231,15 +270,39 @@ export function useGoogleAuth(): GoogleAuthState {
   // BEFORE the disconnect/sign-in POST, or it can land last and
   // re-populate the slot with the old identity.
   const alignmentInFlightRef = useRef<Promise<unknown> | null>(null);
+  // A27-M4/L3: synchronous re-entry guards (state updates async, so
+  // two fast clicks / two instances could both enter).
+  const signingInRef = useRef(false);
+  const signingOutRef = useRef(false);
+  // A27-M1: bounded background retry after a transient probe failure.
+  const probeRetryRef = useRef<{ timer: ReturnType<typeof setTimeout> | null; attempts: number }>({ timer: null, attempts: 0 });
+  const lastProbeAtRef = useRef(0);
 
   // Re-reads the Firebase ID token and re-fetches the server connection.
   // Best-effort, mirroring GitHubConnectButton.refresh(): a failed probe
   // clears the session (signed out on first load).
   const refresh = useCallback(async (): Promise<void> => {
     const generation = ++generationRef.current;
+    lastProbeAtRef.current = Date.now();
+    const scheduleProbeRetry = (): void => {
+      // A27-M1: transient failure keeps the previous user and retries
+      // in the background (bounded) instead of signing out in the UI
+      // until reload.
+      if (probeRetryRef.current.timer || probeRetryRef.current.attempts >= 5) return;
+      probeRetryRef.current.attempts += 1;
+      probeRetryRef.current.timer = setTimeout(() => {
+        probeRetryRef.current.timer = null;
+        void refresh();
+      }, 5_000);
+    };
     try {
       const idToken = await getFreshGoogleIdToken();
-      const { profile, mismatch } = await fetchConnection(idToken);
+      const { profile, mismatch, transient } = await fetchConnection(idToken);
+      if (transient) {
+        if (generation === generationRef.current) scheduleProbeRetry();
+        return;
+      }
+      probeRetryRef.current.attempts = 0;
       const fbUid = getFirebaseAuth()?.currentUser?.uid;
       // R2-P2-S06-M3: a restored Firebase session in a browser whose
       // pairing slot is empty or holds another account used to show
@@ -266,7 +329,7 @@ export function useGoogleAuth(): GoogleAuthState {
         mismatch,
       }) && idToken) {
         const alignment = (async (): Promise<GoogleUserProfile | null> => {
-          const res = await fetch('/api/google/signin', {
+          const res = await fetchAuth('/api/google/signin', {
             method: 'POST',
             headers: { Authorization: `Bearer ${idToken}` },
           });
@@ -276,8 +339,9 @@ export function useGoogleAuth(): GoogleAuthState {
         alignmentInFlightRef.current = alignment;
         try {
           const aligned = await alignment;
-          if (aligned) {
-            if (generation === generationRef.current) setUser(aligned);
+          // A27-M2: adopt only the Firebase account's own profile.
+          if (aligned && aligned.uid === fbUid) {
+            if (generation === generationRef.current) { setUser(aligned); setError(null); }
             return;
           }
         } catch { /* alignment failed — handled below */ } finally {
@@ -290,15 +354,29 @@ export function useGoogleAuth(): GoogleAuthState {
         if (generation === generationRef.current) setUser(null);
         return;
       }
-      if (generation === generationRef.current) setUser(profile);
+      // A27-M2: a slot profile for a different account than the
+      // Firebase session is never adopted as-is.
+      if (profile && fbUid && profile.uid !== fbUid) {
+        if (generation === generationRef.current) setUser(null);
+        return;
+      }
+      if (generation === generationRef.current) {
+        setUser(profile);
+        if (profile) setError(null); // A27-L1: success clears stale error
+      }
     } catch {
-      if (generation === generationRef.current) setUser(null);
+      // A27-M1: network failure is transient — keep the previous
+      // user, retry in the background.
+      if (generation === generationRef.current) scheduleProbeRetry();
     }
   }, []);
 
   useEffect(() => {
     setConfigured(isFirebaseConfigured);
-    const auth = getFirebaseAuth();
+    // A27-L2: a malformed config must degrade to not-configured,
+    // never crash the effect.
+    let auth: ReturnType<typeof getFirebaseAuth> = null;
+    try { auth = getFirebaseAuth(); } catch { auth = null; }
     if (!auth) {
       // Not configured — no Firebase session can exist; the sign-in
       // button shows the setup notice instead.
@@ -317,23 +395,63 @@ export function useGoogleAuth(): GoogleAuthState {
     // Firebase restores the session itself (IndexedDB persistence), so a
     // returning user arrives here already signed in — probe the server
     // connection with a fresh ID token to confirm the site session.
-    const unsubscribe = onAuthStateChanged(auth, () => {
+    // A27-M5: onIdTokenChanged (not just auth-state) so token refresh
+    // revalidates role/profile; focus/visibility re-probes (throttled)
+    // so admin promotion/demotion shows without a reload.
+    const unsubscribe = onIdTokenChanged(auth, () => {
       void refresh().finally(settle);
     });
+    // A27-M6: complete a redirect sign-in (popup-blocked fallback).
+    void getRedirectResult(auth).then(async (result) => {
+      if (!result || cancelled) return;
+      try {
+        const idToken = await result.user.getIdToken();
+        const res = await fetchAuth('/api/google/signin', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${idToken}` },
+        });
+        const data = await parseJsonSafe(res);
+        const profile = res.ok ? asGoogleUserProfile(data) : null;
+        if (profile && profile.uid === result.user.uid && !cancelled) {
+          clearSignedOutIntent();
+          generationRef.current += 1;
+          setUser(profile);
+          setError(null);
+        } else if (!cancelled) {
+          markSignedOutIntent();
+          await firebaseSignOut(auth).catch(() => {});
+          setError('Google sign-in failed on the server — try again.');
+        }
+      } catch {
+        if (!cancelled) setError('Google sign-in failed — try again.');
+      }
+    }).catch(() => { /* no redirect pending */ });
+    const onVisible = (): void => {
+      if (document.visibilityState !== 'visible') return;
+      if (Date.now() - lastProbeAtRef.current < 60_000) return;
+      void refresh();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('focus', onVisible);
     return () => {
       cancelled = true;
       // Invalidate any in-flight probe so it cannot setUser after
       // unmount (same generation guard as sign-in/out).
       generationRef.current += 1;
+      if (probeRetryRef.current.timer) clearTimeout(probeRetryRef.current.timer);
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('focus', onVisible);
       unsubscribe();
     };
   }, [refresh]);
 
   const signIn = useCallback(async (): Promise<void> => {
-    if (signingIn) return;
+    if (signingInRef.current) return; // A27-M4: ref guard, not state
+    signingInRef.current = true;
     generationRef.current += 1;
     setError(null);
     setSigningIn(true);
+    let popupSucceeded = false;
     try {
       const auth = getFirebaseAuth();
       if (!auth) {
@@ -344,23 +462,41 @@ export function useGoogleAuth(): GoogleAuthState {
       // header for the server exchange — never in a JSON body (a body
       // token lands in request logs / error reports) and never stored
       // anywhere on the client.
-      const result = await signInWithPopup(auth, new GoogleAuthProvider());
+      let result;
+      try {
+        result = await signInWithPopup(auth, new GoogleAuthProvider());
+      } catch (popupErr: unknown) {
+        // A27-M6: popup-blocked / unsupported-environment falls back
+        // to the redirect flow (completed in the mount effect).
+        const popupCode = isRecord(popupErr) ? asString(popupErr.code) : undefined;
+        if (popupCode === 'auth/popup-blocked'
+          || popupCode === 'auth/operation-not-supported-in-this-environment') {
+          await signInWithRedirect(auth, new GoogleAuthProvider());
+          return;
+        }
+        throw popupErr;
+      }
+      popupSucceeded = true;
       const idToken = await result.user.getIdToken();
       // R2-P3-S27-M1: let any in-flight alignment POST for the
       // previous identity settle first, so it cannot land after this
       // sign-in and re-populate the slot with the old account.
       await alignmentInFlightRef.current?.catch(() => null);
-      const res = await fetch('/api/google/signin', {
+      const res = await fetchAuth('/api/google/signin', {
         method: 'POST',
         headers: { Authorization: `Bearer ${idToken}` },
       });
       const data = await parseJsonSafe(res);
       if (!res.ok) {
-        const message = isRecord(data) && typeof data.error === 'string' ? data.error : 'Google sign-in failed on the server.';
-        throw new Error(message);
+        // A27-M6: server error text is not shown raw either.
+        throw new Error('Google sign-in failed on the server — try again.');
       }
       const profile = asGoogleUserProfile(data);
       if (!profile) throw new Error('Google sign-in succeeded but the server returned no profile.');
+      // A27-M2: the adopted profile must be the popup account's.
+      if (profile.uid !== result.user.uid) {
+        throw new Error('Google sign-in returned a different account — try again.');
+      }
       // Invalidate probes started during the popup (onAuthStateChanged
       // fires refresh) so a late null cannot clear this sign-in.
       generationRef.current += 1;
@@ -369,14 +505,24 @@ export function useGoogleAuth(): GoogleAuthState {
       clearSignedOutIntent();
       setUser(profile);
     } catch (err: unknown) {
-      // A Firebase popup error carries a machine code — map it to a
-      // readable message; a server error already carries its message.
+      // A27-H2: popup succeeded but the server exchange failed — roll
+      // the Firebase session back (and mark intent so a racing
+      // alignment cannot resurrect the slot) instead of leaving a
+      // live session under a signed-out UI.
+      if (popupSucceeded) {
+        markSignedOutIntent();
+        generationRef.current += 1;
+        setUser(null);
+        const authNow = (() => { try { return getFirebaseAuth(); } catch { return null; } })();
+        if (authNow) await firebaseSignOut(authNow).catch(() => {});
+      }
       const code = isRecord(err) ? asString(err.code) : undefined;
       setError(code && code.startsWith('auth/') ? popupErrorMessage(err) : err instanceof Error ? err.message : 'Google sign-in failed.');
     } finally {
+      signingInRef.current = false;
       setSigningIn(false);
     }
-  }, [signingIn]);
+  }, []);
 
   // Sign-out mirrors GitHubConnectButton.disconnect(): on failure, stay
   // signed in and show the error — a failed disconnect must not claim a
@@ -386,6 +532,9 @@ export function useGoogleAuth(): GoogleAuthState {
   // cleared from localStorage for the session itself (nothing was
   // stored); the per-account key list is server-side.
   const signOut = useCallback(async (): Promise<void> => {
+    if (signingOutRef.current) return; // A27-L3: hook-level guard
+    signingOutRef.current = true;
+    try {
     // Invalidate in-flight probes first: none may resurrect the
     // profile after this sign-out clears it.
     generationRef.current += 1;
@@ -404,8 +553,11 @@ export function useGoogleAuth(): GoogleAuthState {
       // Firebase user is already gone (expired/cleared in another
       // tab) — the route authorises by pairing cookie, and skipping
       // it left the stored identity to resurrect on the next probe.
-      const idToken = fbUser ? await getFreshGoogleIdToken() : undefined;
-      const res = await fetch(
+      // NOTE: intent is already marked, so getFreshGoogleIdToken
+      // would refuse (A27-H1) — read the token directly here; this
+      // disconnect is the one call that must carry it.
+      const idToken = fbUser ? await fbUser.getIdToken().catch(() => undefined) : undefined;
+      const res = await fetchAuth(
         '/api/google/disconnect',
         {
           method: 'POST',
@@ -420,8 +572,10 @@ export function useGoogleAuth(): GoogleAuthState {
       // when the pairing cookie was gone but the Firebase session
       // persisted: every attempt threw before firebaseSignOut.
       if (!res.ok && res.status !== 401) {
-        const message = isRecord(data) && typeof data.error === 'string' ? data.error : 'Failed to sign out of Google';
-        throw new Error(message);
+        // Definitive server refusal: still signed in — lift intent.
+        const httpErr = new Error('Failed to sign out of Google') as Error & { definitive?: boolean };
+        httpErr.definitive = true;
+        throw httpErr;
       }
       // The server session is gone, so the site session is over even if
       // the local Firebase sign-out below throws — clear the local user
@@ -434,13 +588,23 @@ export function useGoogleAuth(): GoogleAuthState {
       generationRef.current += 1;
       setUser(null);
     } catch (err: unknown) {
-      // The server session was NOT revoked (disconnect failed), so
-      // the user is still signed in — lift the intent again. (The
-      // firebaseSignOut-throws path above does not reach here: the
-      // server session is gone and the intent must stay.)
-      clearSignedOutIntent();
-      setError(err instanceof Error ? err.message : 'Failed to sign out of Google');
-      throw err;
+      // A27-L3: only a DEFINITIVE refusal lifts intent. A lost
+      // response may mean the disconnect DID land server-side —
+      // clearing intent then auto-aligns and silently signs back in.
+      // Keep intent, drop the local session, and say so.
+      if (isRecord(err) && err.definitive === true) {
+        clearSignedOutIntent();
+        setError(err instanceof Error ? err.message : 'Failed to sign out of Google');
+        throw err;
+      }
+      generationRef.current += 1;
+      setUser(null);
+      const authNow = (() => { try { return getFirebaseAuth(); } catch { return null; } })();
+      if (authNow) await firebaseSignOut(authNow).catch(() => {});
+      setError('Sign-out could not be confirmed — you are signed out on this browser.');
+    }
+    } finally {
+      signingOutRef.current = false;
     }
   }, []);
 

@@ -106,6 +106,8 @@ interface QueuedWrite {
  * carries the final state, so queued chunk saves behind it are pure
  * delay). A failed write never blocks the queue. */
 export class CoalescingSessionSaveQueue {
+  /** A12-M10: notified when a queued write fails. */
+  onWriteError: ((sessionId: string, err: unknown) => void) | null = null;
   private queues = new Map<string, QueuedWrite[]>();
   private running = new Set<string>();
   private idleWaiters = new Map<string, Array<() => void>>();
@@ -196,8 +198,9 @@ export class CoalescingSessionSaveQueue {
         if (!next) break;
         try {
           await next.write();
-        } catch {
-          // A failed save never blocks later saves for the session.
+        } catch (err) {
+          // A12-M10: never block later saves, but surface the failure.
+          try { this.onWriteError?.(sessionId, err); } catch { /* listener */ }
         }
         next.resolve();
       }

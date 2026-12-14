@@ -51,7 +51,7 @@ interface DirItem {
 interface ArtifactsExplorerProps {
   currentSessionId: string | null;
   selectedArtifact: string;
-  onSelectArtifact: (filePath: string) => void;
+  onSelectArtifact: (filePath: string, opts?: { skipDirtyConfirm?: boolean }) => void;
   artifactContent: string | null;
   artifactLoaded: boolean;
   isEditingArtifact: boolean;
@@ -85,6 +85,14 @@ interface ArtifactsExplorerProps {
   onRefreshProjectFiles?: () => void;
   projectFilesContent?: Record<string, string>;
   onProjectFileUpdated?: (filePath: string, content: string) => void;
+  artifactBinary?: boolean;
+  artifactConflict?: boolean;
+}
+
+const BINARY_EXTENSIONS = new Set(['png','jpg','jpeg','gif','webp','ico','bmp','avif','woff','woff2','ttf','otf','eot','zip','gz','tar','pdf','mp3','mp4','wav','ogg','webm','exe','dll','so','dylib','bin','wasm']);
+export function isBinaryFileName(name: string): boolean {
+  const ext = name.toLowerCase().split('.').pop() || '';
+  return BINARY_EXTENSIONS.has(ext);
 }
 
 const HIDDEN_WORKSPACE_NAMES = new Set([
@@ -190,8 +198,8 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
   onSaveArtifact,
   artifactSaveStatus,
   artifactSaveError,
-  copiedCode,
-  onCopyCode,
+  copiedCode: _copiedCode,
+  onCopyCode: _onCopyCode,
   currentSessionHtml,
   modifiedFiles,
   projectFilePaths,
@@ -211,7 +219,30 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
   onRefreshProjectFiles,
   projectFilesContent,
   onProjectFileUpdated,
+  artifactBinary = false,
+  artifactConflict = false,
 }) => {
+  void onProjectFileUpdated; void _copiedCode; void _onCopyCode;
+  // A26-M1: explorer-owned copied state (parent's copied session HTML).
+  const [fileCopied, setFileCopied] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copyCurrentFile = async () => {
+    if (artifactBinary || isBinaryFileName(selectedArtifact)) {
+      setExportNotice('বাইনারি ফাইল টেক্সট হিসেবে কপি করা যাবে না — ডাউনলোড করুন।');
+      return;
+    }
+    const contentToCopy = currentExportContent();
+    if (contentToCopy === null) { setExportNotice('This file has not loaded yet — wait for it to load before copying.'); return; }
+    if (!navigator.clipboard?.writeText) { setExportNotice('ক্লিপবোর্ড পাওয়া যায়নি — ফাইল ডাউনলোড করে নিন।'); return; }
+    try {
+      await navigator.clipboard.writeText(contentToCopy);
+      setFileCopied(true);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => { setFileCopied(false); }, 2000);
+    } catch {
+      setExportNotice('কপি করা যায়নি — আবার চেষ্টা করুন।');
+    }
+  };
   const [subView, setSubView] = useState<'code' | 'history'>('code');
   const [explorerOpen, setExplorerOpen] = useState(true);
   const [explorerScope, setExplorerScope] = useState<'session' | 'workspace'>('session');
@@ -230,6 +261,7 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
   // generation guard so a slow fetch for session A cannot bleed into B.
   const [dirErrors, setDirErrors] = useState<Record<string, string | undefined>>({});
   const fetchGenRef = useRef(0);
+  const dirSeqRef = useRef<Record<string, number>>({});
   const [searchError, setSearchError] = useState<string | null>(null);
   const [exportNotice, setExportNotice] = useState<string | null>(null);
   const [showAllLines, setShowAllLines] = useState(false);
@@ -264,10 +296,11 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
     );
     return merged
       .filter((fp) => {
-        if (!fp) return false;
-        if (!sessionDirPrefix) return false;
-        // Keep files belonging to the active session (or explicitly scoped relative paths)
-        return fp.startsWith(`${sessionDirPrefix}/`) || fp === sessionDirPrefix || !fp.startsWith('projects/');
+        if (!fp || !sessionDirPrefix) return false;
+        // A26-L5: only this session's files; bare/legacy duplicates
+        // and hidden dirs (node_modules/dist/.git) never list here.
+        if (fp.split('/').some((seg) => HIDDEN_WORKSPACE_NAMES.has(seg))) return false;
+        return fp.startsWith(`${sessionDirPrefix}/`);
       })
       .sort((a, b) => a.localeCompare(b));
   }, [projectFilePaths, modifiedFiles, sessionDirPrefix, projectFilesContent]);
@@ -288,6 +321,11 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
     setGlobMatches(null);
     setSearchQuery('');
     setTreeError(null);
+    setSubView('code');
+    setSearchOpen(false);
+    setExportMenuOpen(false);
+    setExplorerOpen(true);
+    setFileCopied(false);
   }, [currentSessionId]);
 
   useEffect(() => { setShowAllLines(false); setExportNotice(null); }, [selectedArtifact]);
@@ -315,7 +353,8 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
     const key = dirPath === '' ? EXPLORER_PROJECTS_ROOT : normalizeRelPath(dirPath) || EXPLORER_PROJECTS_ROOT;
     if (!force && key in dirCache) return;
     const gen = fetchGenRef.current;
-    const isCurrent = (): boolean => fetchGenRef.current === gen;
+    const seq = (dirSeqRef.current[key] = (dirSeqRef.current[key] ?? 0) + 1);
+    const isCurrent = (): boolean => fetchGenRef.current === gen && dirSeqRef.current[key] === seq;
     setLoadingDirs((prev) => ({ ...prev, [key]: true }));
     if (key === EXPLORER_PROJECTS_ROOT || key === sessionDirPrefix) setTreeError(null);
     const synthesize = (): boolean => {
@@ -395,6 +434,19 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
       void fetchDir(sessionDirPrefix);
     }
   }, [explorerScope, sessionDirPrefix, sessionFiles.length, fetchDir]);
+
+  // A26-M3: agent create/delete, restore, save change sessionFiles —
+  // refetch expanded dirs so the tree never resurrects deleted files.
+  const sessionFilesSig = sessionFiles.join('|');
+  const prevSessionFilesSigRef = useRef(sessionFilesSig);
+  useEffect(() => {
+    if (prevSessionFilesSigRef.current === sessionFilesSig) return;
+    prevSessionFilesSigRef.current = sessionFilesSig;
+    for (const d of Object.keys(expandedDirs)) {
+      if (expandedDirs[d]) void fetchDir(d, true);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionFilesSig]);
 
   // Debounced file search via /api/tools/glob (projects/ only — see below)
   useEffect(() => {
@@ -489,11 +541,17 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
     if (openTabs.length <= 1) return;
     const idx = openTabs.indexOf(tabPath);
     const nextTabs = openTabs.filter((t) => t !== tabPath);
-    setOpenTabs(nextTabs);
     if (normalizeRelPath(selectedArtifact) === tabPath) {
+      // A26-L1: confirm BEFORE mutating tabs; cancelling keeps the
+      // open file's tab.
+      if (isEditingArtifact && editedArtifactContent !== (artifactContent ?? '')
+        && !window.confirm('সংরক্ষণ না করা পরিবর্তন আছে — ট্যাব বন্ধ করলে হারিয়ে যাবে। তবু বন্ধ করবেন?')) {
+        return;
+      }
       const nextTarget = nextTabs[Math.max(0, idx - 1)] || nextTabs[0];
-      if (nextTarget) onSelectArtifact(nextTarget);
+      if (nextTarget) onSelectArtifact(nextTarget, { skipDirtyConfirm: true });
     }
+    setOpenTabs(nextTabs);
   };
 
   const handleRefreshAll = () => {
@@ -522,6 +580,17 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
     return isSessionIndex ? currentSessionHtml : null;
   };
   const handleDownloadCurrentFile = () => {
+    // A26-H4: binary downloads come from disk, never decoded text.
+    if (artifactBinary || isBinaryFileName(selectedArtifact)) {
+      const a = document.createElement('a');
+      a.href = `/${normalizeRelPath(selectedArtifact)}`;
+      a.download = selectedArtifact.split('/').pop() || 'file';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setExportMenuOpen(false);
+      return;
+    }
     const content = currentExportContent();
     if (content === null) {
       setExportNotice('This file has not loaded yet — wait for it to load before downloading.');
@@ -547,7 +616,7 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
   const normalizedSelected = normalizeRelPath(selectedArtifact);
   const selectedFileName = normalizedSelected.split('/').pop() || normalizedSelected;
   const selectedExt = getFileExtension(normalizedSelected);
-  const isProtectedWritePath = PROTECTED_WRITE_PATHS.has(normalizedSelected);
+  const isProtectedWritePath = !normalizedSelected.startsWith('projects/') && PROTECTED_WRITE_PATHS.has(normalizedSelected.split('/').pop() || ''); // project package.json/vite.config are editable by design
 
   const displayText =
     artifactContent !== null
@@ -562,8 +631,11 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
   }, [displayText]);
 
   const editLinesCount = useMemo(() => {
-    const count = editedArtifactContent.split('\n').length;
-    return Math.max(1, count);
+    let count = 1;
+    for (let i = 0; i < editedArtifactContent.length; i += 1) {
+      if (editedArtifactContent.charCodeAt(i) === 10) count += 1;
+    }
+    return count;
   }, [editedArtifactContent]);
 
   const renderTreeNodes = (dirPath: string, depth: number): React.ReactNode => {
@@ -605,6 +677,7 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
           <div key={item.path}>
             <button
               type="button"
+              aria-expanded={isOpen}
               onClick={() => { handleToggleDir(item.path); }}
               className="w-full flex items-center gap-1.5 py-1.5 pr-2 text-left text-[12px] text-[#e3e3e3] hover:bg-[#23252a] rounded-md transition-colors cursor-pointer"
               style={{ paddingLeft: `${String(depth * 14 + 8)}px` }}
@@ -632,6 +705,7 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
         <button
           key={item.path}
           type="button"
+          aria-current={isActive ? 'true' : undefined}
           onClick={() => { handleOpenFile(item.path); }}
           title={item.path}
           className={cn(
@@ -755,27 +829,15 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
-                    const contentToCopy = currentExportContent();
-                    if (contentToCopy === null) { setExportNotice('This file has not loaded yet — wait for it to load before copying.'); return; }
-                    if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') return;
-                    // R2-P1-S25-L7: only flip to "Copied Code" once the
-                    // write lands — onCopyCode() is what sets copiedCode,
-                    // so a rejected write must not call it (and the menu
-                    // stays open for a retry).
-                    void navigator.clipboard.writeText(contentToCopy).then(() => {
-                      onCopyCode();
-                      setExportMenuOpen(false);
-                    }).catch(() => { /* no false "Copied" — the button stays honest */ });
-                  }}
+                  onClick={() => { void copyCurrentFile().then(() => { setExportMenuOpen(false); }); }}
                   className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-xs text-slate-200 hover:bg-[#2c2f36] text-left cursor-pointer"
                 >
-                  {copiedCode ? (
+                  {fileCopied ? (
                     <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                   ) : (
                     <Copy className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                   )}
-                  <span>{copiedCode ? 'Copied Code' : 'Copy Current File'}</span>
+                  <span>{fileCopied ? 'Copied Code' : 'Copy Current File'}</span>
                 </button>
               </div>
             </>
@@ -1003,10 +1065,10 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
           )}
 
           {/* Right Column: File Tabs + Code Editor / Viewer */}
-          <section className="flex-1 min-w-0 flex flex-col bg-[#131314] overflow-hidden">
+          <section role="tabpanel" id="artifact-panel" aria-label={normalizedSelected} className="flex-1 min-w-0 flex flex-col bg-[#131314] overflow-hidden">
             {/* Open File Tabs & Editor Controls */}
             <div className="h-10 border-b border-[#24252a] bg-[#18191b] px-2 flex items-center justify-between gap-2 flex-shrink-0">
-              <div role="tablist" aria-label="Open files" className="flex items-center gap-1 min-w-0 overflow-x-auto no-scrollbar">
+              <div role="tablist" aria-label="Open files" className="flex items-center gap-1 min-w-0 overflow-x-auto [scrollbar-width:thin]">
                 {!explorerOpen && (
                   <button
                     type="button"
@@ -1033,6 +1095,8 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
                       <button
                         type="button"
                         role="tab"
+                        id={`artifact-tab-${tabIdx}`}
+                        aria-controls="artifact-panel"
                         aria-selected={isActive}
                         tabIndex={isActive ? 0 : -1}
                         data-tab-path={tabPath}
@@ -1096,7 +1160,8 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
                     <button
                       type="button"
                       onClick={onCancelEditingArtifact}
-                      className="px-2.5 py-1 bg-[#26282d] hover:bg-[#32343b] text-slate-200 rounded-md text-xs font-medium transition-colors cursor-pointer"
+                      disabled={artifactSaveStatus === 'saving'}
+                      className="px-2.5 py-1 bg-[#26282d] hover:bg-[#32343b] disabled:opacity-50 text-slate-200 rounded-md text-xs font-medium transition-colors cursor-pointer"
                     >
                       Cancel
                     </button>
@@ -1128,7 +1193,7 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
                       <button
                         type="button"
                         onClick={onStartEditingArtifact}
-                        disabled={!artifactLoaded || artifactContent === 'Loading file...'}
+                        disabled={!artifactLoaded || artifactBinary || isBinaryFileName(normalizedSelected) || artifactContent === 'Loading file...'}
                         className="px-2.5 py-1 bg-[#26282d] hover:bg-[#32343b] disabled:opacity-50 disabled:cursor-not-allowed text-slate-200 rounded-md text-xs font-medium flex items-center gap-1 transition-colors cursor-pointer"
                         title={!artifactLoaded ? 'Waiting for file to load…' : 'Edit file'}
                         aria-label={!artifactLoaded ? 'Waiting for file to load…' : 'Edit file'}
@@ -1140,23 +1205,12 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
 
                     <button
                       type="button"
-                      onClick={() => {
-                        const contentToCopy = currentExportContent();
-                        if (contentToCopy === null) { setExportNotice('This file has not loaded yet — wait for it to load before copying.'); return; }
-                    if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') return;
-                        // R2-P1-S25-L7: only flip to the "Copied" check
-                        // once the write lands — onCopyCode() is what
-                        // sets copiedCode, so a rejected write must not
-                        // call it.
-                        void navigator.clipboard.writeText(contentToCopy).then(() => {
-                          onCopyCode();
-                        }).catch(() => { /* no false "Copied" — the button stays honest */ });
-                      }}
+                      onClick={() => { void copyCurrentFile(); }}
                       className="p-1.5 bg-[#26282d] hover:bg-[#32343b] text-slate-200 rounded-md text-xs flex items-center gap-1 transition-colors cursor-pointer"
                       title="Copy file contents"
                       aria-label="Copy file contents"
                     >
-                      {copiedCode ? (
+                      {fileCopied ? (
                         <Check className="w-3.5 h-3.5 text-emerald-400" />
                       ) : (
                         <Copy className="w-3.5 h-3.5" />
@@ -1192,6 +1246,16 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
               </div>
             </div>
 
+            {artifactConflict && (
+              <div role="alert" className="px-3 py-2 bg-amber-500/10 border-b border-amber-500/30 text-[11px] text-amber-200 flex-shrink-0">
+                ⚠ ফাইলটি ডিস্কে বদলে গেছে — সেভ করলে আপনার সংস্করণ ওভাররাইট করবে (সেভের সময় নিশ্চিত করতে বলা হবে)।
+              </div>
+            )}
+            {artifactBinary && (
+              <div className="px-3 py-2 bg-slate-800 border-b border-slate-700 text-[11px] text-slate-300 flex-shrink-0">
+                বাইনারি ফাইল — এডিট/কপি বন্ধ, ডাউনলোড করে দেখুন।
+              </div>
+            )}
             {/* Code Canvas */}
             {isEditingArtifact ? (
               <div className="flex-1 flex min-h-0 overflow-hidden bg-[#18191b]">
@@ -1213,27 +1277,55 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
                     }
                   }}
                   onKeyDown={(e) => {
+                    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+                      e.preventDefault();
+                      void onSaveArtifact();
+                      return;
+                    }
                     if (e.key === 'Tab') {
                       e.preventDefault();
                       const el = e.currentTarget;
                       const start = el.selectionStart;
                       const end = el.selectionEnd;
-                      const next =
-                        editedArtifactContent.slice(0, start) +
-                        '  ' +
-                        editedArtifactContent.slice(end);
-                      onChangeEditedArtifactContent(next);
+                      const value = editedArtifactContent;
+                      const lineStart = value.lastIndexOf('\n', start - 1) + 1;
+                      const selected = value.slice(lineStart, end);
+                      let next: string;
+                      let newStart = start;
+                      let newEnd = end;
+                      if (e.shiftKey) {
+                        const dedented = selected.replace(/^ {1,2}/gm, '');
+                        next = value.slice(0, lineStart) + dedented + value.slice(end);
+                        newStart = Math.max(lineStart, start - (selected.length - dedented.length));
+                        newEnd = lineStart + dedented.length;
+                      } else if (selected.includes('\n')) {
+                        const indented = selected.replace(/^/gm, '  ');
+                        next = value.slice(0, lineStart) + indented + value.slice(end);
+                        newStart = start + 2;
+                        newEnd = lineStart + indented.length;
+                      } else {
+                        next = value.slice(0, start) + '  ' + value.slice(end);
+                        newStart = start + 2;
+                        newEnd = start + 2;
+                      }
+                      // execCommand preserves native undo where available.
+                      el.focus();
+                      el.setSelectionRange(lineStart, end);
+                      if (!document.execCommand('insertText', false, next.slice(lineStart, next.length - (value.length - end)))) {
+                        onChangeEditedArtifactContent(next);
+                      }
                       requestAnimationFrame(() => {
-                        el.selectionStart = start + 2;
-                        el.selectionEnd = start + 2;
+                        el.selectionStart = newStart;
+                        el.selectionEnd = newEnd;
                       });
                     }
                   }}
                   spellCheck={false}
                   aria-label={`Edit ${normalizedSelected}`}
                   className={cn(
-                    'flex-1 py-3 px-3 bg-[#18191b] text-slate-200 font-mono text-xs leading-6 focus:outline-none resize-none overflow-auto',
-                    wordWrap ? 'whitespace-pre-wrap' : 'whitespace-pre'
+                    // A26-M8/L4: no wrap in edit mode (gutter alignment),
+                    // visible focus ring.
+                    'flex-1 py-3 px-3 bg-[#18191b] text-slate-200 font-mono text-xs leading-6 focus:outline-none focus:ring-1 focus:ring-indigo-500/60 resize-none overflow-auto whitespace-pre'
                   )}
                 />
               </div>
@@ -1242,7 +1334,7 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
                 <div className={cn('min-w-full', wordWrap ? 'w-full' : 'w-max')}>
                   {/* R2-P2-S25-L15: cap rendered rows so a huge file does
                       not freeze the phone; Show all is explicit. */}
-                  {(showAllLines ? codeLines : codeLines.slice(0, 1500)).map((line, idx) => {
+                  {(showAllLines ? codeLines.slice(0, 6000) : codeLines.slice(0, 1500)).map((line, idx) => {
                     const useHighlight = idx < 2500 && line.length <= 600;
                     return (
                       <div
@@ -1263,10 +1355,10 @@ export const ArtifactsExplorer: React.FC<ArtifactsExplorerProps> = ({
                       </div>
                     );
                   })}
-                  {!showAllLines && codeLines.length > 1500 && (
+                  {codeLines.length > 1500 && (
                     <div className="px-3 py-3 text-xs text-slate-400 flex flex-wrap items-center gap-2">
-                      <span>Showing first 1500 of {codeLines.length} lines.</span>
-                      <button type="button" onClick={() => { setShowAllLines(true); }} className="px-2.5 py-1 bg-[#26282d] hover:bg-[#32343b] text-slate-200 rounded-md font-medium cursor-pointer">Show all lines</button>
+                      <span>Showing first {showAllLines ? Math.min(6000, codeLines.length) : 1500} of {codeLines.length} lines{showAllLines && codeLines.length > 6000 ? ' (capped for phone performance — download for the rest)' : ''}.</span>
+                      {!showAllLines && <button type="button" onClick={() => { setShowAllLines(true); }} className="px-2.5 py-1 bg-[#26282d] hover:bg-[#32343b] text-slate-200 rounded-md font-medium cursor-pointer">Show more lines</button>}
                     </div>
                   )}
                 </div>

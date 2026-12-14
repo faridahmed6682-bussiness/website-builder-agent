@@ -59,6 +59,17 @@ import {
 import { speakReply, stopSpeaking, useSpeaking, sanitizeForSpeech } from './components/voiceTtsPlayer';
 
 const UNSENT_DRAFT_KEY = 'nexus_unsent_prompt_draft';
+// A12-L4: drafts are scoped per session.
+function draftKeyFor(sessionId: string | null): string {
+  return `${UNSENT_DRAFT_KEY}:${sessionId ?? 'new'}`;
+}
+function loadDraftFor(sessionId: string | null): string {
+  try {
+    return localStorage.getItem(draftKeyFor(sessionId))
+      ?? (sessionId === null ? localStorage.getItem(UNSENT_DRAFT_KEY) : null)
+      ?? '';
+  } catch { return ''; }
+}
 import type { LucideIcon } from 'lucide-react';
 import { cn } from './lib/utils';
 import { PWAInstallButton } from './components/PWAInstallButton';
@@ -130,6 +141,7 @@ import {
   checkpointExtraFiles,
   type ChatSession,
   type PersistedProjectFiles,
+  parseActionSteps,
 } from './lib/db';
 import {
   syncSessionToCloud,
@@ -252,6 +264,7 @@ interface ChatMessageKeyInfo {
 }
 
 interface ChatMessage {
+  id?: string;
   role: 'user' | 'model';
   parts: ChatMessagePart[];
   /** Legacy plain-text field read by the rebuild/redo lookup. */
@@ -307,16 +320,56 @@ function asBoolean(value: unknown): boolean | undefined {
   return typeof value === 'boolean' ? value : undefined;
 }
 
-function isChatMessage(value: unknown): value is ChatMessage {
-  if (!isRecord(value)) return false;
-  if (value.role !== 'user' && value.role !== 'model') return false;
-  if (!Array.isArray(value.parts)) return false;
-  return value.parts.every((part) => isRecord(part) && typeof part.text === 'string');
+// A12-M3: rebuild persisted messages field-by-field — one malformed
+// cloud/legacy record (imageUrl:123, actionSteps:'x') used to crash
+// render and crash-loop the app on the poisoned latest session.
+export function sanitizeChatMessage(value: unknown): ChatMessage | null {
+  if (!isRecord(value)) return null;
+  if (value.role !== 'user' && value.role !== 'model') return null;
+  if (!Array.isArray(value.parts)) return null;
+  const parts: ChatMessagePart[] = [];
+  for (const part of value.parts) {
+    if (isRecord(part) && typeof part.text === 'string') parts.push({ text: part.text });
+  }
+  if (parts.length === 0 && typeof value.text !== 'string') return null;
+  const msg: ChatMessage = { role: value.role, parts: parts.length ? parts : [{ text: value.text as string }] };
+  if (typeof value.id === 'string' && value.id) msg.id = value.id;
+  if (typeof value.text === 'string') msg.text = value.text;
+  if (typeof value.imageUrl === 'string' && value.imageUrl) msg.imageUrl = value.imageUrl;
+  if (typeof value.isFinished === 'boolean') msg.isFinished = value.isFinished;
+  if (typeof value.isError === 'boolean') msg.isError = value.isError;
+  if (isRecord(value.keyInfo)) {
+    msg.keyInfo = {
+      keyName: asString(value.keyInfo.keyName),
+      isCustomKey: asBoolean(value.keyInfo.isCustomKey),
+      model: asString(value.keyInfo.model),
+    };
+  }
+  const steps = parseActionSteps(value.actionSteps);
+  if (steps.length) msg.actionSteps = steps;
+  if (Array.isArray(value.modifiedFiles)) {
+    msg.modifiedFiles = value.modifiedFiles.filter((f): f is string => typeof f === 'string');
+  }
+  if (typeof value.runDuration === 'number' && Number.isFinite(value.runDuration)) msg.runDuration = value.runDuration;
+  return msg;
 }
 
 function toChatMessages(value: unknown): ChatMessage[] {
-  return Array.isArray(value) ? value.filter(isChatMessage) : [];
+  if (!Array.isArray(value)) return [];
+  const out: ChatMessage[] = [];
+  for (const row of value) {
+    const msg = sanitizeChatMessage(row);
+    if (msg) out.push(msg);
+  }
+  return out;
 }
+
+/** A12-M3: narrow session scalar/list fields at load sites. */
+function safeTitle(v: unknown): string { return typeof v === 'string' && v ? v : 'Live Canvas'; }
+function safeStringList(v: unknown): string[] {
+  return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
+}
+function safeHtml(v: unknown): string | null { return typeof v === 'string' && v ? v : null; }
 
 function isJobSummary(value: unknown): value is JobSummary {
   if (!isRecord(value)) return false;
@@ -351,13 +404,7 @@ function thrownName(err: unknown): string | undefined {
 
 export default function App() {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [input, setInput] = useState<string>(() => {
-    try {
-      return localStorage.getItem(UNSENT_DRAFT_KEY) || '';
-    } catch {
-      return '';
-    }
-  });
+  const [input, setInput] = useState<string>(() => loadDraftFor(null));
   // Voice calling Slice A — spoken replies.
   // `speaking` is the shared player's live state (useSpeaking subscribes
   // to the module store). `speakingMessageIndex` marks which bubble's
@@ -528,10 +575,15 @@ export default function App() {
   }, [googleAuth.user?.uid]);
   const refreshActiveKeysCount = useCallback(async () => {
     if (googleAuth.user) {
-      const count = await fetchServerAccountKeysCount();
-      if (count !== null) {
-        setActiveKeysCount(count);
-        setKeysCountKnown(true);
+      // A12-L7: retry a failed count instead of unknown forever.
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const count = await fetchServerAccountKeysCount();
+        if (count !== null) {
+          setActiveKeysCount(count);
+          setKeysCountKnown(true);
+          return;
+        }
+        await new Promise<void>((r) => { setTimeout(r, 3000); });
       }
       return;
     }
@@ -545,15 +597,21 @@ export default function App() {
   // falls back to the keyless-visitor heuristic. An explicit
   // available:false (kill switch / closed) always hides it.
   const [freeTierStatus, setFreeTierStatus] = useState<FreeTierStatus | null>(null);
-  useEffect(() => {
-    let cancelled = false;
-    const load = () => { void fetchFreeTierStatus().then((status) => { if (!cancelled && status) setFreeTierStatus(status); }); };
-    load();
-    const timer = setInterval(load, 60_000);
-    const onFocus = () => load();
-    window.addEventListener('focus', onFocus);
-    return () => { cancelled = true; clearInterval(timer); window.removeEventListener('focus', onFocus); };
+  const refreshFreeTierStatus = useCallback(() => {
+    void fetchFreeTierStatus().then((status) => { if (status) setFreeTierStatus(status); });
   }, []);
+  useEffect(() => {
+    refreshFreeTierStatus();
+    const timer = setInterval(refreshFreeTierStatus, 60_000);
+    const onVisible = () => { if (document.visibilityState === 'visible') refreshFreeTierStatus(); };
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('focus', refreshFreeTierStatus);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('focus', refreshFreeTierStatus);
+    };
+  }, [refreshFreeTierStatus]);
   const [currentActiveKeyInfo, setCurrentActiveKeyInfo] = useState<KeyMetadata | null>(null);
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
   const [currentSessionId, setCurrentSessionId] = useState<string | null>(null);
@@ -580,6 +638,15 @@ export default function App() {
   // this file goes through it, so no writer can regress the stored
   // turn by landing after a fresher save.
   const sessionSaveQueueRef = useRef(new CoalescingSessionSaveQueue());
+  const saveErrorShownRef = useRef(false);
+  useEffect(() => {
+    sessionSaveQueueRef.current.onWriteError = () => {
+      if (saveErrorShownRef.current) return;
+      saveErrorShownRef.current = true;
+      setError('চ্যাট সেভ করা যায়নি (ব্রাউজার স্টোরেজ পূর্ণ/বন্ধ?) — জায়গা খালি করে আবার চেষ্টা করুন।');
+      setTimeout(() => { saveErrorShownRef.current = false; }, 30_000);
+    };
+  }, []);
   const saveSessionOrdered = (
     sessionId: string,
     write: () => Promise<void>,
@@ -623,9 +690,18 @@ export default function App() {
     pendingCloudPullRef.current.clearForAccount(googleAuth.user?.uid ?? null);
   }, [googleAuth.user]);
 
+  const projectFilesSigBySessionRef = useRef(new Map<string, string>());
   const handleProjectFilesChange = useCallback((files: PersistedProjectFiles) => {
     const sid = currentSessionIdRef.current;
     if (!sid) return;
+    // A26-C2: unchanged payload = no state churn, no save, no cloud sync.
+    const sig = JSON.stringify([
+      files.exists, files.isReactProject, files.entry || '',
+      Object.keys(files.files || {}).sort().map((k) => `${k}:${String((files.files[k] || '').length)}`),
+      (files.filePaths || []).join(','),
+    ]);
+    if (projectFilesSigBySessionRef.current.get(sid) === sig) return;
+    projectFilesSigBySessionRef.current.set(sid, sig);
     setSessionProjectFiles(files);
     projectFilesBySessionRef.current.set(sid, files);
     // R2-P2-S24-L1: ordered — this fires during a running turn and
@@ -672,6 +748,7 @@ export default function App() {
     return () => { navigator.serviceWorker.removeEventListener('controllerchange', onControllerChange); };
   }, []);
   const [dashboardOpen, setDashboardOpen] = useState(false);
+  useEffect(() => { if (dashboardOpen) { refreshFreeTierStatus(); void refreshActiveKeysCount(); } }, [dashboardOpen, refreshFreeTierStatus, refreshActiveKeysCount]);
   // Free tier (S4): the banner's "add your own key" button must land
   // on the Keys tab even if the Dashboard was last left on another
   // tab. Undefined = keep the Dashboard's current tab (all other
@@ -830,7 +907,7 @@ export default function App() {
   // into session B's composer (the abort lands after the new session
   // is already loaded). Restore sites check the session before writing
   // it back into the input.
-  const pendingAckDraftRef = useRef<{ text: string; sessionId: string } | null>(null);
+  const pendingAckDraftRef = useRef<{ text: string; sessionId: string; image?: { dataUrl: string; base64: string; mime: string } | null } | null>(null);
   // R2-P1-S24-L5: the template offline-fallback blob URL — revoked
   // before a new one is created and on session switch / new chat, so a
   // failed-save template apply stops leaking one live blob URL per
@@ -867,6 +944,7 @@ export default function App() {
     try {
       const res = await fetch('/api/gemini/answer-question', {
         method: 'POST',
+        signal: AbortSignal.timeout(30_000),
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           questionId: pendingQuestion.questionId,
@@ -895,6 +973,7 @@ export default function App() {
     try {
       const res = await fetch('/api/gemini/answer-question', {
         method: 'POST',
+        signal: AbortSignal.timeout(30_000),
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           questionId: pendingQuestion.questionId,
@@ -927,14 +1006,10 @@ export default function App() {
   useEffect(() => {
     if (pendingAckDraftRef.current !== null && !input) return;
     try {
-      if (input) {
-        localStorage.setItem(UNSENT_DRAFT_KEY, input);
-      } else {
-        localStorage.removeItem(UNSENT_DRAFT_KEY);
-      }
-    } catch {
-      // Ignore storage quota / privacy mode errors
-    }
+      const key = draftKeyFor(currentSessionIdRef.current);
+      if (input) localStorage.setItem(key, input);
+      else localStorage.removeItem(key);
+    } catch { /* storage */ }
   }, [input]);
 
   // Load latest chat session from IndexedDB on startup
@@ -949,25 +1024,21 @@ export default function App() {
         setCurrentSessionId(latest.id);
         currentSessionIdRef.current = latest.id;
         const latestMessages = toChatMessages(latest.messages);
-        setCurrentSessionTitle(latest.title || 'Live Canvas');
+        setCurrentSessionTitle(safeTitle(latest.title));
         setMessages(latestMessages);
         setActiveMode(isAppMode(latest.mode) ? latest.mode : loadStoredActiveMode());
 
-        if (latest.modifiedFiles && latest.modifiedFiles.length > 0) {
-          setModifiedFiles(latest.modifiedFiles);
-          modifiedFilesRef.current = latest.modifiedFiles;
-        }
-        if (latest.actionSteps && latest.actionSteps.length > 0) {
-          setActionSteps(latest.actionSteps);
-          actionStepsRef.current = latest.actionSteps;
-        }
+        const latestFiles = safeStringList(latest.modifiedFiles);
+        if (latestFiles.length > 0) { setModifiedFiles(latestFiles); modifiedFilesRef.current = latestFiles; }
+        const latestSteps = parseActionSteps(latest.actionSteps);
+        if (latestSteps.length > 0) { setActionSteps(latestSteps); actionStepsRef.current = latestSteps; }
         if (latest.projectFiles) {
           setSessionProjectFiles(latest.projectFiles);
           projectFilesBySessionRef.current.set(latest.id, latest.projectFiles);
         }
 
         // Extract or load this session's specific generated website
-        const html = latest.generatedHtml || extractHtmlFromChatMessages(latestMessages);
+        const html = safeHtml(latest.generatedHtml) || extractHtmlFromChatMessages(latestMessages);
         if (html) {
           setCurrentSessionHtml(html);
         }
@@ -985,7 +1056,10 @@ export default function App() {
         // /projects/index.html).
         setPreviewUrl('');
       }
-    }).catch((err: unknown) => { console.warn("Failed to load initial session from IndexedDB:", err); });
+    }).catch((err: unknown) => {
+      console.warn("Failed to load initial session from IndexedDB:", err);
+      setError('আগের চ্যাট লোড করা যায়নি — পেজ রিফ্রেশ করে আবার চেষ্টা করুন।');
+    });
   }, []);
 
   // Apply a whole session record to the live UI (cloud pull / merged
@@ -994,11 +1068,11 @@ export default function App() {
   const applySessionToUi = (sess: ChatSession, messagesOverride?: ChatMessage[]): void => {
     const sessMessages = messagesOverride ?? toChatMessages(sess.messages);
     setMessages(sessMessages);
-    setCurrentSessionTitle(sess.title || 'Live Canvas');
+    setCurrentSessionTitle(safeTitle(sess.title));
     setActiveMode(isAppMode(sess.mode) ? sess.mode : loadStoredActiveMode());
-    const sessHtml = sess.generatedHtml || extractHtmlFromChatMessages(sessMessages) || null;
+    const sessHtml = safeHtml(sess.generatedHtml) || extractHtmlFromChatMessages(sessMessages) || null;
     setCurrentSessionHtml(sessHtml);
-    const sessPreviewUrl = sess.previewUrl || `/projects/${sess.id}/index.html`;
+    const sessPreviewUrl = (typeof sess.previewUrl === 'string' && sess.previewUrl.startsWith('/')) ? sess.previewUrl : `/projects/${sess.id}/index.html`;
     setPreviewUrl(`${window.location.origin}${sessPreviewUrl}?t=${String(Date.now())}`);
     setPreviewKey((k) => k + 1);
     // R2-P2-S24-L2: a pulled session is not the cached build.
@@ -1017,10 +1091,12 @@ export default function App() {
         void restoreSessionFilesToDisk(sess.id, { generatedHtml: sessHtml });
       }
     }
-    setModifiedFiles(sess.modifiedFiles ?? []);
-    modifiedFilesRef.current = sess.modifiedFiles ?? [];
-    setActionSteps(sess.actionSteps ?? []);
-    actionStepsRef.current = sess.actionSteps ?? [];
+    const sessFiles = safeStringList(sess.modifiedFiles);
+    setModifiedFiles(sessFiles);
+    modifiedFilesRef.current = sessFiles;
+    const sessSteps = parseActionSteps(sess.actionSteps);
+    setActionSteps(sessSteps);
+    actionStepsRef.current = sessSteps;
   };
 
   // Cloud session sync when user signs in with Google:
@@ -1161,12 +1237,15 @@ export default function App() {
     }
   }, [googleAuth.loading, googleAuth.user]);
 
+  const lastScrollAtRef = useRef(0);
   const scrollToBottom = () => {
-    // R2-P2-S24-L6: only follow the stream while the reader is near
-    // the bottom; a reader who scrolled up stays where they are.
     if (!nearBottomRef.current) return;
+    // A12-M9: throttle + instant while streaming.
+    const nowMs = Date.now();
+    if (isLoadingRef.current && nowMs - lastScrollAtRef.current < 250) return;
+    lastScrollAtRef.current = nowMs;
     programmaticScrollRef.current = true;
-    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    messagesEndRef.current?.scrollIntoView({ behavior: isLoadingRef.current ? 'auto' : 'smooth' });
     window.setTimeout(() => { programmaticScrollRef.current = false; }, 400);
   };
   const handleMessagesScroll = (): void => {
@@ -1468,18 +1547,25 @@ export default function App() {
     // settles it again on the same values — idempotent).
     settleTeamStatuses(true);
     if (currentSessionId) {
-      fetch('/api/gemini/cancel', {
+      void fetch('/api/gemini/cancel', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(15_000),
         body: JSON.stringify({
           sessionId: currentSessionId,
           ...(currentTurnIdRef.current ? { turnId: currentTurnIdRef.current } : {}),
         }),
-      }).catch(() => {});
+      }).then((res) => {
+        if (!res.ok) setError('সার্ভারে কাজ থামানো নিশ্চিত করা যায়নি — কাজটি চলতে পারে।');
+      }).catch(() => {
+        setError('সার্ভারে কাজ থামানো নিশ্চিত করা যায়নি — কাজটি চলতে পারে।');
+      });
     }
     const job = runningJobRef.current;
     if (job) {
-      fetch(`/api/jobs/${job.id}/cancel`, { method: 'POST' }).catch(() => {});
+      void fetch(`/api/jobs/${job.id}/cancel`, { method: 'POST', signal: AbortSignal.timeout(15_000) })
+        .then((res) => { if (!res.ok) setError('ব্যাকগ্রাউন্ড জব থামানো নিশ্চিত করা যায়নি।'); })
+        .catch(() => { setError('ব্যাকগ্রাউন্ড জব থামানো নিশ্চিত করা যায়নি।'); });
       // Do NOT clear runningJob here: the poll clears it only once the
       // server reports the job done/failed, so the Stop button stays a
       // Stop button (and no new turn starts) until the work has actually
@@ -1744,7 +1830,17 @@ export default function App() {
   // can never be stamped `error` with the generic text (the 11:06:39
   // compile_applet stamp). See outcomeForSnapshotStatus.
 
+  const pendingKeyInfoRef = useRef<KeyMetadata | null>(null);
+  const lastChunkSaveAtRef = useRef(0);
   const createTurnStreamHandlers = (sessionId: string) => ({
+    onCancelled: () => {
+      // A12-M2: server cancelled verdict settles as cancelled.
+      turnSettledRef.current = { kind: 'cancelled' };
+      turnFailedRef.current = false;
+    },
+    onStreamGap: (_reason: string) => {
+      setActionLog('স্ট্রিমে কিছু আপডেট হারিয়েছে — সার্ভার থেকে মিলিয়ে নেওয়া হচ্ছে…');
+    },
     onUpdateText: (text: string, imageUrl?: string) => {
       lastStreamedTextRef.current = text;
       setMessages(prev => {
@@ -1763,12 +1859,18 @@ export default function App() {
             role: 'model',
             parts: [{ text }],
             imageUrl,
+            // A12-M11: stamp key info that arrived before the bubble.
+            keyInfo: pendingKeyInfoRef.current ?? undefined,
             actionSteps: actionStepsRef.current,
             modifiedFiles: modifiedFilesRef.current,
             isFinished: false,
           }];
         }
-        if (sessionId) {
+        // A12-M9: throttle chunk persistence (coalescing queue already
+        // dedupes; this bounds enqueue churn on a 4GB phone).
+        const nowMs = Date.now();
+        if (sessionId && nowMs - lastChunkSaveAtRef.current >= 400) {
+          lastChunkSaveAtRef.current = nowMs;
           // R2-P1-S24-L3: ordered — a slow chunk save must never land
           // after the turn-end save and regress the stored turn.
           // R2-P2-S24-M5: coalesced — only the newest pending chunk
@@ -1786,7 +1888,8 @@ export default function App() {
     },
     onAction: (action: string) => {
       setActionLog(action);
-      setActivityLogs(prev => [...prev, action]);
+      // A12-M9: cap the activity log (server replay cap is ~120).
+      setActivityLogs(prev => [...prev.slice(-119), action]);
     },
     onRotateKey: (_keyId: string, cooldownSec: number) => {
       setActionLog(`Rate limit detected on key. Auto-rotated to backup key (${String(cooldownSec)}s cooldown).`);
@@ -1794,9 +1897,12 @@ export default function App() {
     onPreviewReady: handlePreviewReady,
     onKeyInfo: (keyInfo: KeyMetadata) => {
       setCurrentActiveKeyInfo(keyInfo);
+      // A12-M11: stash; only stamp an UNFINISHED bubble, never the
+      // previous turn's finished one.
+      pendingKeyInfoRef.current = keyInfo;
       setMessages(prev => {
         const last = prev.at(-1);
-        if (last && last.role === 'model') {
+        if (last && last.role === 'model' && !last.isFinished) {
           return [...prev.slice(0, -1), { ...last, keyInfo }];
         }
         return prev;
@@ -1827,6 +1933,7 @@ export default function App() {
       // session and must not receive this prompt.
       if (draft.sessionId === currentSessionIdRef.current) {
         setInput(cur => cur || draft.text);
+        if (draft.image) setAttachedImage((cur) => cur ?? draft.image ?? null);
       }
     }
 
@@ -1835,40 +1942,51 @@ export default function App() {
     // gemini.ts) renders as a normal assistant reply. No red error
     // box, no rate-limit cooldown, no secrets modal.
     if (isFreeTierCapError(err)) {
-      setMessages(prev => [...prev, {
-        role: 'model',
-        parts: [{ text: errMsg || freeTierCapMessage(err.freeTierCode) }],
-        isFinished: true,
-      }]);
+      refreshFreeTierStatus();
+      const capText = errMsg || freeTierCapMessage(err.freeTierCode);
+      setMessages(prev => {
+        const last = prev.at(-1);
+        if (last?.role === 'model' && !last.isFinished) {
+          return [...prev.slice(0, -1), { ...last, parts: [{ text: capText }], isFinished: true }];
+        }
+        return [...prev, { role: 'model', parts: [{ text: capText }], isFinished: true }];
+      });
       return;
     }
 
+    // A12-L1: structured flags first; substring only as tight fallback.
     const isExhausted = isRecord(err) && err.isExhausted === true;
-    const isRateLimit = !isExhausted && (errMsg.includes('429') || /rate limit|free-models-per-day|quota/i.test(errMsg));
-    const isAuthFailure = !isExhausted && (isRecord(err) && err.isAuthError === true) && !isRateLimit;
+    const structuredAuth = isRecord(err) && err.isAuthError === true;
+    const isRateLimit = !isExhausted && !structuredAuth
+      && (/\b429\b/.test(errMsg) || /rate limit|free-models-per-day/i.test(errMsg));
+    const isAuthFailure = !isExhausted && structuredAuth && !isRateLimit;
+    const retryAfterSec = isRecord(err) && typeof err.retryAfterSec === 'number' && err.retryAfterSec > 0
+      ? Math.min(600, Math.ceil(err.retryAfterSec)) : null;
 
     let replyText: string;
     if (isExhausted) {
       replyText = errMsg || "⚠️ সব API চেষ্টা ব্যর্থ হয়েছে — চেকপয়েন্ট সংরক্ষিত আছে।";
-      setError(replyText);
     } else if (isRateLimit) {
       replyText = errMsg || "ফ্রি মডেলের দৈনিক লিমিট (Rate Limit) পূর্ণ হয়েছে। অনুগ্রহ করে একটু অপেক্ষা করুন অথবা 🔑 মেনুতে নতুন API কী যুক্ত করুন।";
-      setError(replyText);
-      setCooldown(30);
-    } else if (isAuthFailure || errMsg.includes('কার্যকর API Key') || errMsg.includes('UNAUTHENTICATED')) {
+      setCooldown(retryAfterSec ?? 30);
+    } else if (isAuthFailure || errMsg.includes('কার্যকর API Key')) {
       replyText = errMsg || "বৈধ API Key প্রয়োজন। অনুগ্রহ করে 🔑 API Keys মেনুতে আপনার Google AI Studio বা OpenRouter API Key যুক্ত করুন।";
-      setError(replyText);
-      setShowSecretsModal(true);
+      // A12-L1: no auto-open stealing focus.
     } else {
       replyText = errMsg || "একটি সাময়িক সমস্যা হয়েছে। অনুগ্রহ করে আবার চেষ্টা করুন।";
-      setError(replyText);
     }
-    setMessages(prev => [...prev, {
-      role: 'model',
-      parts: [{ text: replyText }],
-      isError: true,
-      isFinished: true,
-    }]);
+    // A12-M5: complete the in-flight bubble instead of orphaning it
+    // and appending a second error bubble.
+    setMessages(prev => {
+      const last = prev.at(-1);
+      if (last?.role === 'model' && !last.isFinished) {
+        const partial = last.parts.map((part) => part.text).join('').trim();
+        const text = partial && !replyText.startsWith(partial) ? `${partial}\n\n${replyText}` : replyText;
+        return [...prev.slice(0, -1), { ...last, parts: [{ text }], isError: true, isFinished: true }];
+      }
+      if (last?.role === 'model' && last.isError && last.parts[0]?.text === replyText) return prev;
+      return [...prev, { role: 'model', parts: [{ text: replyText }], isError: true, isFinished: true }];
+    });
   };
 
   // Plan §5 step 2, extended 2026-12-10 (slice C): the terminal point of
@@ -2032,7 +2150,7 @@ export default function App() {
     turnFailedRef.current = true;
     const errName = thrownName(err);
     const errMsg = thrownMessage(err);
-    if (errName === 'AbortError' || /aborted|AbortError/i.test(errMsg)) {
+    if (errName === 'AbortError' || (userStoppedRef.current && /aborted/i.test(errMsg))) {
       if (isPageUnloadingRef.current || detachOnlyAbortRef.current) {
         return;
       }
@@ -2043,6 +2161,7 @@ export default function App() {
         // sent in (see showTurnError above).
         if (draft.sessionId === currentSessionIdRef.current) {
           setInput(cur => cur || draft.text);
+          if (draft.image) setAttachedImage((cur) => cur ?? draft.image ?? null);
         }
       }
       setMessages(prev => {
@@ -2101,6 +2220,14 @@ export default function App() {
       }
     }
 
+    // A12-M6: attach HTTP error after ack — re-check snapshot before
+    // stamping failed (turn may still be running).
+    const sid2 = currentSessionIdRef.current;
+    if (sid2 && turnAckedRef.current && /Server error (401|403|404|5\d\d)/.test(errMsg)) {
+      reattachPendingRef.current = true;
+      queueMicrotask(() => { void settleFromSnapshotOrShowError(sid2, err); });
+      return;
+    }
     showTurnError(err);
   };
 
@@ -2276,6 +2403,7 @@ export default function App() {
           ...prev.slice(0, -1),
           {
             ...last,
+            keyInfo: last.keyInfo ?? pendingKeyInfoRef.current ?? undefined,
             actionSteps: settledSteps,
             modifiedFiles: finalFiles,
             runDuration: finalDuration,
@@ -2673,7 +2801,7 @@ export default function App() {
     };
   }, []);
 
-  const handleSend = async (overrideText?: string | React.MouseEvent, options?: { bypassCache?: boolean; repoWork?: { repo: string; issueNumber?: number; task: string } }) => {
+  const handleSend = async (overrideText?: string | React.MouseEvent, options?: { bypassCache?: boolean; viaEnter?: boolean; repoWork?: { repo: string; issueNumber?: number; task: string } }) => {
     const textToSend = typeof overrideText === 'string' ? overrideText : input;
     const trimmed = (textToSend || '').trim();
     // R2-P2-S24-M3: a template apply is writing files from snapshots
@@ -2723,7 +2851,12 @@ export default function App() {
         appendStoppedNote();
         return;
       }
-      if (typeof overrideText !== 'string') {
+      if (options?.viaEnter && trimmed && !isStopRequest(trimmed)) {
+        // A12-L5: typed Enter while running must not stop the turn.
+        setError(sendBlockedMessage({
+          liveCallActive: false, workRunning: true, cooldownSeconds: 0, applyingTemplate: false,
+        }));
+      } else if (typeof overrideText !== 'string') {
         stopCurrentTurn();
       } else if (!isStopRequest(trimmed)) {
         // R2-P2-S24-L2: rebuild/analyze/starter taps while work runs
@@ -2753,10 +2886,8 @@ export default function App() {
     // Keep the prompt persisted in localStorage until the server acknowledges with turn_started.
     // (The un-acked draft ref is set below, once the session id is known.)
     try {
-      localStorage.setItem(UNSENT_DRAFT_KEY, textToSend);
-    } catch {
-      // ignore storage errors
-    }
+      localStorage.setItem(draftKeyFor(currentSessionIdRef.current), textToSend);
+    } catch { /* storage */ }
 
     // Voice turn? Consumed here — the finally block closes over this
     // local, so a transcript typed mid-turn arms the NEXT turn only.
@@ -2853,7 +2984,7 @@ export default function App() {
     // need the draft's own session id.
     liveTurnSessionIdsRef.current.add(sessionId);
     lastSettledTurnIdRef.current = null;
-    pendingAckDraftRef.current = { text: textToSend, sessionId };
+    pendingAckDraftRef.current = { text: textToSend, sessionId, image: imageForThisTurn };
 
     const callbacks = createTurnStreamHandlers(sessionId);
 
@@ -2887,10 +3018,11 @@ export default function App() {
             currentTurnIdRef.current = info.turnId;
             pendingAckDraftRef.current = null;
             try {
-              localStorage.removeItem(UNSENT_DRAFT_KEY);
-            } catch {
-              // ignore storage errors
-            }
+              // A12-L4: only clear the stored draft if it is still
+              // the sent text (user may have typed a new one).
+              const key = draftKeyFor(sessionId);
+              if (localStorage.getItem(key) === textToSend) localStorage.removeItem(key);
+            } catch { /* storage */ }
           },
           onUsage: (u: unknown) => { setLastUsage(asTurnUsage(u)); },
           onAgentStatus: (st) => {
@@ -3060,6 +3192,7 @@ export default function App() {
         let res: Response;
         try {
           res = await fetch('/api/tools/file-write', {
+            signal: AbortSignal.timeout(30_000),
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ filePath, content: f.html, sessionId }),
@@ -3299,6 +3432,7 @@ export default function App() {
     revokeTemplateBlobUrl();
     setPreviewUrl('');
     setMessages([]);
+    setInput(loadDraftFor(null));
     setError(null);
     setActivityLogs([]);
     setActionSteps([]);
@@ -3392,29 +3526,21 @@ export default function App() {
       if (session) {
         setCurrentSessionId(session.id);
         currentSessionIdRef.current = session.id;
+        setInput(loadDraftFor(session.id));
         const sessionMessages = toChatMessages(session.messages);
-        setCurrentSessionTitle(session.title || 'Live Canvas');
+        setCurrentSessionTitle(safeTitle(session.title));
         setMessages(sessionMessages);
         setActiveMode(isAppMode(session.mode) ? session.mode : loadStoredActiveMode());
         setError(null);
         setCachedBuild(null);
         setActivityLogs([]);
 
-        if (session.modifiedFiles && session.modifiedFiles.length > 0) {
-          setModifiedFiles(session.modifiedFiles);
-          modifiedFilesRef.current = session.modifiedFiles;
-        } else {
-          setModifiedFiles([]);
-          modifiedFilesRef.current = [];
-        }
-
-        if (session.actionSteps && session.actionSteps.length > 0) {
-          setActionSteps(session.actionSteps);
-          actionStepsRef.current = session.actionSteps;
-        } else {
-          setActionSteps([]);
-          actionStepsRef.current = [];
-        }
+        const sessFiles2 = safeStringList(session.modifiedFiles);
+        setModifiedFiles(sessFiles2);
+        modifiedFilesRef.current = sessFiles2;
+        const sessSteps2 = parseActionSteps(session.actionSteps);
+        setActionSteps(sessSteps2);
+        actionStepsRef.current = sessSteps2;
 
         // R2-P2-S24-L5: consult the bounded cache when the stored
         // record has no project files yet (its write may still be
@@ -3430,7 +3556,7 @@ export default function App() {
         }
 
         // Extract or load this session's specific generated website
-        let html = session.generatedHtml;
+        let html = safeHtml(session.generatedHtml) || undefined;
         if (!html && sessionMessages.length) {
           html = extractHtmlFromChatMessages(sessionMessages) || undefined;
           if (html) {
@@ -3449,7 +3575,7 @@ export default function App() {
           files: cachedProjectFiles?.files,
           generatedHtml: html || undefined,
         });
-        const sessionUrl = session.previewUrl || `/projects/${session.id}/index.html`;
+        const sessionUrl = (typeof session.previewUrl === 'string' && session.previewUrl.startsWith('/')) ? session.previewUrl : `/projects/${session.id}/index.html`;
         setPreviewUrl(`${window.location.origin}${sessionUrl}?t=${String(Date.now())}`);
         setPreviewKey(k => k + 1);
         setLiveBrowserTabs([]);
@@ -3465,14 +3591,16 @@ export default function App() {
         enqueueDeferredCloudPullMerge(session.id, { consume: true });
         // R2-P1-S24-M1: retry the attach (see the initial load).
         void syncAndAttachSessionTurnWithRetry(session.id, selectSeq);
-      } else if (jobStateUnknownRef.current === id) {
-        setJobStateUnknown(currentSessionIdRef.current);
+      } else {
+        if (jobStateUnknownRef.current === id) setJobStateUnknown(currentSessionIdRef.current);
+        setError('এই চ্যাটটি পাওয়া যায়নি — হয়তো মুছে গেছে।');
       }
     } catch (err) {
       if (jobStateUnknownRef.current === id) {
         setJobStateUnknown(currentSessionIdRef.current);
       }
       console.warn("Failed to switch session:", err);
+      setError('চ্যাট খোলা যায়নি — আবার চেষ্টা করুন।');
     }
   };
 
@@ -3549,6 +3677,7 @@ export default function App() {
     try {
       const res = await fetch('/api/tools/file-write', {
         method: 'POST',
+        signal: AbortSignal.timeout(30_000),
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           filePath: `projects/${cp.id}/index.html`,
@@ -3565,6 +3694,7 @@ export default function App() {
         if (name === 'index.html') continue;
         try {
           const sub = await fetch('/api/tools/file-write', {
+            signal: AbortSignal.timeout(30_000),
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -3740,7 +3870,7 @@ export default function App() {
           setPreviewKey={setPreviewKey}
           error={error}
           cooldown={cooldown}
-          handleSend={(text) => void handleSend(text)}
+          handleSend={(text, opts) => void handleSend(text, opts)}
           handleNewChat={() => void handleNewChat()}
           handleDownloadHtml={handleDownloadHtml}
           handleCopyCode={handleCopyCode}
@@ -4159,9 +4289,12 @@ export default function App() {
               </div>
             </div>
           )}
-          {messages.map((m, i) => (
-            <div key={i} className={cn(
-              "flex gap-4 max-w-4xl mx-auto w-full",
+          {messages.map((m, i) => {
+            const fullText = m.parts.map((part) => part.text).join('\n');
+            if (m.role === 'model' && !fullText.trim() && !m.imageUrl) return null;
+            return (
+            <div key={m.id ?? `${m.role}-${String(i)}-${fullText.slice(0, 24)}`} className={cn(
+              "flex gap-4 max-w-4xl mx-auto w-full min-w-0",
               m.role === 'user' ? "flex-row-reverse" : "flex-row"
             )}>
               <div className={cn(
@@ -4171,17 +4304,21 @@ export default function App() {
                 {m.role === 'user' ? <User className="w-5 h-5" /> : <Bot className="w-5 h-5" />}
               </div>
               <div className={cn(
-                "flex flex-col gap-2 max-w-[80%]",
+                "flex flex-col gap-2 max-w-[80%] min-w-0",
                 m.role === 'user' ? "items-end" : "items-start"
               )}>
-                {m.role === 'model' && (
+                {m.role === 'model' && (m.keyInfo?.keyName || m.keyInfo?.model) && (
                   <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400 mb-0.5">
+                    {m.keyInfo?.keyName && (
                     <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-sky-500/10 text-sky-300 font-medium border border-sky-500/25">
-                      🔑 {m.keyInfo?.keyName || (m.keyInfo?.isCustomKey ? 'Custom Secret Key' : 'Primary Studio Engine')}
+                      🔑 {m.keyInfo.keyName}
                     </span>
+                    )}
+                    {m.keyInfo?.model && (
                     <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-slate-800 text-slate-300 font-mono border border-slate-700/60">
-                      ⚡ {m.keyInfo?.model || 'gemini-3.5-flash-lite'}
+                      ⚡ {m.keyInfo.model}
                     </span>
+                    )}
                     {m.keyInfo?.isCustomKey && (
                       <span className="text-emerald-400 font-medium text-[10px] flex items-center gap-1">
                         <span className="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
@@ -4190,18 +4327,24 @@ export default function App() {
                     )}
                   </div>
                 )}
+                {fullText.trim() && (
                 <div className={cn(
-                  "px-4 py-3 rounded-2xl text-sm leading-relaxed",
+                  "px-4 py-3 rounded-2xl text-sm leading-relaxed whitespace-pre-wrap break-words [overflow-wrap:anywhere] min-w-0 max-w-full",
                   m.role === 'user' ? "bg-slate-800 text-white rounded-tr-none" : m.isError ? "bg-rose-500/10 border border-rose-500/30 text-rose-200 rounded-tl-none" : "bg-slate-900 border border-slate-800 rounded-tl-none"
                 )}>
-                  {m.parts[0]?.text || ''}
+                  {fullText.split(/(https?:\/\/[^\s<]+)/g).map((seg, segIdx) => (
+                    /^https?:\/\//.test(seg)
+                      ? <a key={segIdx} href={seg} target="_blank" rel="noreferrer noopener" className="underline break-all">{seg}</a>
+                      : <span key={segIdx}>{seg}</span>
+                  ))}
                 </div>
+                )}
                 {/* Voice calling Slice A — speaker button on agent replies:
                     tap to hear the reply spoken (tap again to stop). Error
                     bubbles and empty replies get no button. */}
-                {m.role === 'model' && !m.isError && (m.parts[0]?.text || '').trim() && (
+                {m.role === 'model' && !m.isError && fullText.trim() && (
                   <button
-                    onClick={() => { playMessageAloud(i, m.parts[0]?.text || ''); }}
+                    onClick={() => { playMessageAloud(i, fullText); }}
                     title={speaking && speakingMessageIndex === i ? 'Stop speaking' : 'Hear this reply spoken'}
                     className="inline-flex items-center gap-1.5 px-2.5 py-1 mt-0.5 rounded-lg text-[11px] font-medium text-slate-400 hover:text-slate-200 hover:bg-slate-800/80 transition-all w-fit"
                   >
@@ -4214,10 +4357,10 @@ export default function App() {
                   </button>
                 )}
                 {m.imageUrl && (
-                  <img src={m.imageUrl} className="rounded-xl w-full max-w-sm border border-slate-800 shadow-2xl" alt="Generated" />
+                  <img src={m.imageUrl} loading="lazy" decoding="async" referrerPolicy="no-referrer" onError={(e) => { e.currentTarget.style.display = 'none'; }} className="rounded-xl w-full max-w-sm border border-slate-800 shadow-2xl" alt={m.role === 'user' ? 'আপনার পাঠানো ছবি' : 'তৈরি করা ছবি'} />
                 )}
                 {/* Instant Live Preview Button inside message when website code is generated */}
-                {m.role === 'model' && ((m.parts[0]?.text || '').includes('```html') || (m.parts[0]?.text || '').includes('<!DOCTYPE') || (m.parts[0]?.text || '').includes('projects/index.html')) && (
+                {m.role === 'model' && (currentSessionHtml || currentSessionId) && (fullText.includes('```html') || fullText.includes('<!DOCTYPE')) && (
                   <button
                     onClick={() => {
                       const extracted = extractHtmlFromChatMessages([m]);
@@ -4241,7 +4384,8 @@ export default function App() {
                 )}
               </div>
             </div>
-          ))}
+            );
+          })}
           {/* R2-P1-S24-L4: the in-scroll error copy is removed — the
               pinned banner above the input (below) renders the same
               error and stays visible while scrolling. */}
@@ -4288,13 +4432,13 @@ export default function App() {
                     {activityLogs.map((log, idx) => (
                       <div key={idx} className="flex items-start gap-2.5 text-slate-400">
                         <span className="text-indigo-400 mt-0.5 text-[11px] font-bold flex-shrink-0">[{idx + 1}]</span>
-                        <span className="leading-relaxed">{log}</span>
+                        <span className="leading-relaxed min-w-0 break-words [overflow-wrap:anywhere]">{log}</span>
                       </div>
                     ))}
                     {actionLog && (
                       <div className="flex items-start gap-2.5 text-indigo-300 font-semibold bg-indigo-950/40 p-2 rounded-xl border border-indigo-500/30 animate-pulse">
                         <span className="text-amber-400 mt-0.5 flex-shrink-0">▶</span>
-                        <span className="leading-relaxed">{actionLog}</span>
+                        <span className="leading-relaxed min-w-0 break-words [overflow-wrap:anywhere]">{actionLog}</span>
                       </div>
                     )}
                   </div>
@@ -4311,7 +4455,7 @@ export default function App() {
                         {modifiedFiles.map((file, idx) => (
                           <div key={idx} className="flex items-center gap-1.5 bg-emerald-500/10 border border-emerald-500/30 px-2.5 py-1 rounded-md text-[11px] text-emerald-400 font-mono">
                             <div className="w-1.5 h-1.5 bg-emerald-400 rounded-full animate-pulse" />
-                            <span>{file}</span>
+                            <span className="break-all min-w-0">{file}</span>
                           </div>
                         ))}
                       </div>
@@ -4326,9 +4470,9 @@ export default function App() {
 
         {/* Error banner */}
         {error && (
-          <div className="px-6 -mb-2 max-w-4xl mx-auto w-full">
+          <div className="px-3 sm:px-6 -mb-2 max-w-4xl mx-auto w-full">
             <div role="alert" className="p-3 bg-rose-500/10 border border-rose-500/25 rounded-2xl text-rose-300 text-xs flex items-center justify-between gap-3 shadow-lg">
-              <div className="flex-1 whitespace-pre-wrap">{error}</div>
+              <div className="flex-1 min-w-0 whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{error}</div>
               <button
                 onClick={() => { setError(null); }}
                 className="p-1.5 text-rose-300/80 hover:text-rose-200 flex-shrink-0 cursor-pointer"
@@ -4392,7 +4536,11 @@ export default function App() {
 
         {/* R2-P2-S24-L7: polite status announcements for screen readers. */}
         <div aria-live="polite" className="sr-only">
-          {isLoading ? (actionLog || 'কাজ চলছে…') : ''}
+          {isLoading
+            ? (actionLog || 'কাজ চলছে…')
+            : error
+              ? error
+              : (() => { const last = messages.at(-1); return last?.role === 'model' && last.isFinished ? last.parts.map((part) => part.text).join(' ').slice(0, 300) : ''; })()}
         </div>
 
         {/* Input — FRONTEND-360 C2: below sm the wrapper is p-3 (not p-6)
@@ -4497,12 +4645,18 @@ export default function App() {
               <textarea
                 value={input}
                 rows={1}
+                ref={(el) => {
+                  if (el) {
+                    el.style.height = 'auto';
+                    el.style.height = `${String(Math.min(el.scrollHeight, 160))}px`;
+                  }
+                }}
                 onChange={(e) => { setInput(e.target.value); }}
                 // R2-P2-S24-L6: an Enter confirming a Bengali IME
                 // composition must not send the message.
                 // R2-P3-S24-L4: multiline composer — Enter sends,
                 // Shift+Enter inserts a newline for long prompts.
-                onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); void handleSend(); } }}
+                onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); void handleSend(undefined, { viaEnter: true }); } }}
                 aria-label={activeMode === 'image' ? 'ছবির ডেসক্রিপশন লিখুন (Describe the image)' : 'সার্চ করতে লিখুন (Type to search)'}
                 placeholder={
                   activeMode === 'image' ? "ছবির বিস্তারিত ডেসক্রিপশন লিখুন..." :
@@ -4593,6 +4747,7 @@ export default function App() {
               >
                 <ImagePlus className="w-5 h-5 text-white" />
               </button>
+              <div className={attachedImage ? 'hidden sm:contents' : 'contents'}>
               {liveCallMode ? (
                 <VoiceCall
                   disabled={cooldown > 0 || isWorkRunning || isApplyingTemplate || isRestoringCheckpoint || jobStateUnknown !== null}
@@ -4624,6 +4779,11 @@ export default function App() {
                   // UI M1: live call is Gemini own-key only — fail
                   // fast in Bengali for free/keyless users instead
                   // of a dead call panel.
+                  if (!liveCallMode && !keysCountKnown && googleAuth.user?.role !== 'admin') {
+                    setError('key আছে কিনা যাচাই হচ্ছে — এক মুহূর্ত পরে আবার চেষ্টা করুন।');
+                    void refreshActiveKeysCount();
+                    return;
+                  }
                   if (!liveCallMode && keysCountKnown && activeKeysCount === 0
                     && googleAuth.user?.role !== 'admin') {
                     setError('লাইভ কল নিজের Gemini API key ছাড়া চলবে না — Keys ট্যাবে নিজের ফ্রি key যোগ করুন, অথবা লিখে মেসেজ পাঠান (ফ্রি টার্নের সীমা নেই)।');
@@ -4641,6 +4801,7 @@ export default function App() {
               >
                 <Phone className="w-5 h-5 text-white" />
               </button>
+              </div>
               {/* C2: px-2 below sm — same fixed-chrome saving as the left cluster. */}
               <div className="px-2 sm:px-3">
                 {/* Same Stop behaviour as the coding view: while ANY work
@@ -4703,8 +4864,8 @@ export default function App() {
             {/* Live Preview Header — R1 S05 L4: scrolls horizontally on
                 narrow screens instead of clipping its controls. */}
             {!isSplitPreviewFullscreen && (
-            <div className="h-16 border-b border-slate-800 flex items-center justify-between px-4 sm:px-6 bg-slate-900/80 backdrop-blur-md flex-shrink-0 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-              <div className="flex items-center gap-2.5 overflow-hidden mr-2">
+            <div className="h-16 border-b border-slate-800 flex items-center justify-between px-3 sm:px-6 bg-slate-900/80 backdrop-blur-md flex-shrink-0 min-w-0">
+              <div className="flex items-center gap-2.5 overflow-hidden mr-2 min-w-0 flex-shrink">
                 <Globe className="w-4 h-4 text-indigo-400 flex-shrink-0" />
                 <div className="flex items-center gap-2 truncate">
                   <span className="text-xs font-bold uppercase tracking-wider text-slate-300">
@@ -4721,8 +4882,8 @@ export default function App() {
                 </span>
               </div>
 
-              {/* Viewport & Action Controls */}
-              <div className="flex items-center gap-1 sm:gap-1.5 flex-shrink-0">
+              {/* Viewport & Action Controls — scrollable, Close pinned after */}
+              <div className="flex items-center gap-1 sm:gap-1.5 min-w-0 overflow-x-auto [scrollbar-width:thin]">
                 {/* STEP 13 (P1): cached-build label + "rebuild anyway" — shown
                     only when the last build was served from the build cache
                     (zero model calls). */}
@@ -4859,11 +5020,13 @@ export default function App() {
                       // same result (the built HTML in a new tab), and
                       // scripts/styles inside it run as normal.
                       const blob = new Blob([currentSessionHtml], { type: 'text/html;charset=utf-8' });
-                      window.open(URL.createObjectURL(blob), '_blank');
+                      const blobUrl = URL.createObjectURL(blob);
+                      window.open(blobUrl, '_blank', 'noopener');
+                      setTimeout(() => { URL.revokeObjectURL(blobUrl); }, 60_000);
                     } else if (currentSessionId) {
                       // CLI-M6: a new, empty chat has no site to open —
                       // never fall back to the shared /projects/index.html.
-                      window.open(previewUrl || `/projects/${currentSessionId}/index.html`, '_blank');
+                      window.open(previewUrl || `/projects/${currentSessionId}/index.html`, '_blank', 'noopener');
                     }
                   }}
                   className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-all"
@@ -4886,16 +5049,15 @@ export default function App() {
                   <Maximize2 className="w-4 h-4" />
                 </button>
 
-                {/* Close Preview */}
-                <button 
-                  onClick={() => { setShowCodePreview(false); }} 
-                  className="p-1.5 hover:bg-slate-800 rounded-lg text-slate-400 hover:text-white transition-all ml-1"
-                  title="Close Preview (প্রিভিউ বন্ধ করুন)"
-                  aria-label="Close Preview (প্রিভিউ বন্ধ করুন)"
-                >
-                  <X className="w-4 h-4" />
-                </button>
               </div>
+              <button
+                onClick={() => { setShowCodePreview(false); }}
+                className="p-2 hover:bg-slate-800 rounded-lg text-slate-300 hover:text-white transition-all ml-1 flex-shrink-0"
+                title="Close Preview (প্রিভিউ বন্ধ করুন)"
+                aria-label="Close Preview (প্রিভিউ বন্ধ করুন)"
+              >
+                <X className="w-5 h-5" />
+              </button>
             </div>
             )}
 
@@ -4936,10 +5098,10 @@ export default function App() {
             )}>
               {previewTab === 'code' && !isSplitPreviewFullscreen ? (
                 <div className="w-full h-full bg-[#0b0f19] border border-slate-800/80 rounded-2xl p-4 font-mono text-xs overflow-auto select-text shadow-inner flex flex-col">
-                  <div className="flex items-center justify-between pb-3 mb-3 border-b border-slate-800 flex-shrink-0">
+                  <div className="flex flex-wrap items-center justify-between gap-2 pb-3 mb-3 border-b border-slate-800 flex-shrink-0 min-w-0">
                     <div className="flex items-center gap-2">
                       <FileCode className="w-4 h-4 text-indigo-400" />
-                      <span className="font-bold text-slate-200">
+                      <span className="font-bold text-slate-200 truncate min-w-0">
                         {currentSessionTitle}.html (PWA Standalone)
                       </span>
                       <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 font-semibold">

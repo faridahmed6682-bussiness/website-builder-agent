@@ -59,7 +59,7 @@ check('hook: uses the Firebase Auth web SDK, no GIS script', () => {
   mustNotContain(hookSrc, 'GOOGLE_SIGNIN_CLIENT_ID', 'no GIS client id in the hook');
 });
 check('hook: calls the signin + connection + disconnect endpoints (no nonce, no config fetch)', () => {
-  mustContain(hookSrc, "fetch('/api/google/signin'", 'signin POST');
+  mustContain(hookSrc, "fetchAuth('/api/google/signin'", 'signin POST');
   mustContain(hookSrc, "'/api/google/connection'", 'connection probe');
   mustContain(hookSrc, "'/api/google/disconnect'", 'disconnect POST');
   mustNotContain(hookSrc, '/api/google/nonce', 'no nonce endpoint in the Firebase flow');

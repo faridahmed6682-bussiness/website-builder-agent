@@ -96,7 +96,7 @@ has('ArtifactsExplorer.tsx', 'fetchGenRef', 'L14 gen');
 has('ArtifactsExplorer.tsx', 'dirErrors', 'L14 dir error');
 // L15 tabs keyboard + line cap
 has('ArtifactsExplorer.tsx', 'ArrowRight', 'L15 tabs');
-has('ArtifactsExplorer.tsx', 'Showing first 1500', 'L15 cap');
+has('ArtifactsExplorer.tsx', 'Showing first {showAllLines', 'L15 cap');
 // L16 live panel tab reset + url dirty
 has('LiveBrowserPanel.tsx', 'urlDirtyRef', 'L16 url');
 has('LiveBrowserPanel.tsx', 'setReaderOpen(false)', 'L16 reset');
