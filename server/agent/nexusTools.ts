@@ -13,7 +13,6 @@ import { fetchAllowlisted, stripUrlCredentials } from './ssrfFetch.ts';
 import { gitHardenedEnv } from './childEnv.ts';
 import { wrapUntrustedWebContent } from './untrustedContent.ts';
 import { spendWebToolBudget, type WebToolBudget } from './webToolBudget.ts';
-import { saveGeneratedImage, readCappedImageBody, IMAGE_EXT_BY_CONTENT_TYPE } from './generatedImages.ts';
 import fs from 'fs/promises';
 import { readFileSync, constants as fsConstants, type Dirent } from 'fs';
 import path from 'path';
@@ -41,6 +40,7 @@ import { importedRepoIdsInUse } from './importUseRegistry.ts';
 import { isValidGitBranchName } from './repoWork.ts';
 import { readFileSyncCapped } from './atomicFile.ts';
 import { scrubKeyMaterial } from './keyScrub.ts';
+import { readBodyCapped, reserveGeneratedSlot, saveGeneratedImage, generatedSessionTag, slicePrompt } from './generatedImages.ts';
 
 // ---------------------------------------------------------------------------
 // Types for tool arguments/results + small narrowing helpers.
@@ -1051,7 +1051,7 @@ export const nexusTools: FunctionDeclaration[] = [
   },
   {
     name: 'generate_image_pollinations',
-    description: 'Generate one image with Pollinations (free, no key, Flux model). Saves it under public/generated/ and returns its URL.',
+    description: 'Generate one image with Pollinations (free, no key, Flux model). The prompt is sent to image.pollinations.ai in the URL — never put secrets in it. Saves under public/generated/ plus a copy in the session project (generated/) and returns imageUrl + projectPath; reference projectPath from built sites so the image survives deploy.',
     parameters: { type: Type.OBJECT, properties: {
       prompt: S('Image prompt (trimmed to 300 chars).'),
       width: I('Width in px (default 512).'), height: I('Height in px (default 512).'),
@@ -2930,11 +2930,15 @@ async function execReadPage(args: ToolArgs, execCtx?: LiveExecCtx): Promise<Tool
 }
 
 async function execGenerateImage(args: ToolArgs, execCtx?: LiveExecCtx): Promise<ToolResult> {
-  const prompt = toolString(args.prompt, '').trim().slice(0, 300);
+  const rawPrompt = toolString(args.prompt, '').trim();
+  const { text: prompt, truncated: promptTruncated } = slicePrompt(rawPrompt, 300);
   if (!prompt) return { error: 'generate_image_pollinations needs a prompt.' };
-  // L8: integer dimensions only (floats were passed through).
-  const width = Math.min(Math.max(Math.trunc(Number(args.width)) || 512, 64), 1024);
-  const height = Math.min(Math.max(Math.trunc(Number(args.height)) || 512, 64), 1024);
+  const reqW = Math.trunc(Number(args.width)) || 512;
+  const reqH = Math.trunc(Number(args.height)) || 512;
+  const width = Math.min(Math.max(reqW, 64), 1024);
+  const height = Math.min(Math.max(reqH, 64), 1024);
+  const release = reserveGeneratedSlot(generatedSessionTag(execCtx?.sessionId));
+  if (!release) return { error: 'Too many image generations in flight right now — wait for one to finish, then retry.' };
   try {
     const url = `https://image.pollinations.ai/prompt/${encodeURIComponent(prompt)}?width=${String(width)}&height=${String(height)}&model=flux&nologo=true`;
     const res = await fetch(url, {
@@ -2942,23 +2946,27 @@ async function execGenerateImage(args: ToolArgs, execCtx?: LiveExecCtx): Promise
       signal: AbortSignal.timeout(90000),
     });
     if (!res.ok) throw new Error(`Pollinations HTTP ${String(res.status)}`);
-    // L8: content-type must be an image, and the body is stream-capped
-    // (arrayBuffer buffered unbounded bytes and wrote any of them as a
-    // public .png). Pass1 A05-M8: storage discipline is shared with
-    // generate_image via generatedImages.ts.
     const contentType = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
-    const ext = IMAGE_EXT_BY_CONTENT_TYPE[contentType];
-    if (!ext) {
+    if (!['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(contentType)) {
       void res.body?.cancel().catch(() => undefined);
       return { error: `Pollinations returned a non-image response (${contentType || 'no content-type'}). Try a different prompt.` };
     }
-    const buf = await readCappedImageBody(res);
-    if (!buf) return { error: 'Pollinations returned an image over the 10 MB cap.' };
-    const saved = await saveGeneratedImage(buf, ext, { sessionId: execCtx?.sessionId });
-    if ('error' in saved) return { error: saved.error };
-    return { success: true, message: `Image generated: ${saved.url} (Pollinations, free, no key).` };
+    const buf = await readBodyCapped(res);
+    const saved = await saveGeneratedImage(buf, { sessionId: execCtx?.sessionId });
+    const notes: string[] = [];
+    if (promptTruncated) notes.push(`prompt was truncated to 300 chars (was ${String(Array.from(rawPrompt).length)})`);
+    if (width !== reqW || height !== reqH) notes.push(`dimensions clamped to ${String(width)}x${String(height)} (requested ${String(reqW)}x${String(reqH)}, allowed 64-1024)`);
+    return {
+      success: true,
+      imageUrl: saved.imageUrl,
+      ...(saved.projectPath ? { projectPath: saved.projectPath } : {}),
+      width, height,
+      message: `Image generated: ${saved.imageUrl} (Pollinations, free, no key; ${String(width)}x${String(height)}).${saved.projectPath ? ` A copy is in the project at ${saved.projectPath} — reference that relative path from the built site so it survives deploy/export.` : ''}${notes.length ? ` Note: ${notes.join('; ')}.` : ''}`,
+    };
   } catch (err: unknown) {
     return { error: errMsg(err) };
+  } finally {
+    release();
   }
 }
 
@@ -3383,6 +3391,8 @@ async function execBrowseVision(args: ToolArgs, execCtx?: LiveExecCtx): Promise<
       imageMime: 'image/jpeg',
       chain: visionChain,
       maxTokens: 2000,
+      ownerKey: ownerKeyForPairing(execCtx?.pairingId ?? null),
+      googleSub: execCtx?.googleSub ?? undefined,
     });
     let answer = (first.text || '').trim();
     if (isVisionRefusal(answer)) {
@@ -3393,6 +3403,8 @@ async function execBrowseVision(args: ToolArgs, execCtx?: LiveExecCtx): Promise<
         imageMime: 'image/jpeg',
         chain: gemmaVisionChain(),
         maxTokens: 2000,
+        ownerKey: ownerKeyForPairing(execCtx?.pairingId ?? null),
+        googleSub: execCtx?.googleSub ?? undefined,
       });
       answer = (retry.text || '').trim();
     }

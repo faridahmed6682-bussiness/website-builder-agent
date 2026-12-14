@@ -231,6 +231,24 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ isOpen, onClose }) => {
     return () => { cancelled = true; };
   }, [isOpen]);
 
+  // Pass1 A21-M1: list is slim; fetch the full skill text on select.
+  useEffect(() => {
+    if (!isOpen || !selectedSkill || selectedSkill.instructions) return;
+    let cancelled = false;
+    const name = selectedSkill.name;
+    void fetch(`/api/skills/${encodeURIComponent(name)}`, { signal: AbortSignal.timeout(20_000) })
+      .then(async (res) => {
+        const { body, error } = await parseToolResponse(res);
+        if (cancelled || error) return;
+        const instructions = asString(body.instructions);
+        if (instructions) {
+          setSelectedSkill((prev) => (prev?.name === name ? { ...prev, instructions } : prev));
+        }
+      })
+      .catch(() => { /* detail stays description-only */ });
+    return () => { cancelled = true; };
+  }, [isOpen, selectedSkill]);
+
   // Abort an in-flight run on unmount; clear the copy-feedback timer.
   useEffect(() => () => {
     runSeqRef.current += 1;
@@ -755,7 +773,7 @@ ${stderr}` : '',
                       </div>
                       <p className="text-slate-300 leading-relaxed">{selectedSkill.description}</p>
                       <pre className="whitespace-pre-wrap break-all font-mono text-[11px] text-slate-300 bg-slate-900/90 p-3 rounded-xl border border-slate-800 leading-relaxed">
-                        {selectedSkill.instructions}
+                        {selectedSkill.instructions || 'Loading full skill text…'}
                       </pre>
                       <div className="pt-2 border-t border-slate-800/80">
                         <div className="text-[10px] font-bold text-slate-400 uppercase mb-1.5">Registered Server Tools ({registeredTools.length}):</div>

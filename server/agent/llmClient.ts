@@ -459,7 +459,7 @@ export async function chatOnce(rawOpts: ChatOnceOptions): Promise<{ text: string
         { type: 'text', text: opts.user },
         {
           type: 'image_url',
-          image_url: { url: `data:${opts.imageMime || 'image/jpeg'};base64,${opts.imageBase64}` },
+          image_url: { url: `data:${['image/jpeg','image/png','image/webp','image/gif'].includes((opts.imageMime || '').toLowerCase()) ? (opts.imageMime as string).toLowerCase() : 'image/jpeg'};base64,${opts.imageBase64}` },
         },
       ]
     : opts.user;

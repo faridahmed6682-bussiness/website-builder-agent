@@ -14,6 +14,9 @@
 // network (see server/agent/__tests__/test-render-auto-deploy.ts); it
 // defaults to the global fetch, evaluated at call time.
 
+import { scrubKeyMaterial } from './keyScrub.ts';
+import { readCappedBodyText } from './cappedBody.ts';
+
 const RENDER_API_BASE = 'https://api.render.com/v1';
 const TIMEOUT_MS = 30_000;
 
@@ -78,9 +81,9 @@ async function renderRequest(
     headers: renderHeaders(apiKey, init.headers),
     signal: AbortSignal.timeout(TIMEOUT_MS),
   });
-  const text = await res.text();
+  const { text } = await readCappedBodyText(res, 256 * 1024);
   if (!res.ok) {
-    throw new Error(`Render API ${path} failed (HTTP ${String(res.status)}): ${text.slice(0, 200)}`);
+    throw new Error(`Render API ${path} failed (HTTP ${String(res.status)}): ${scrubKeyMaterial(text).slice(0, 200)}`);
   }
   if (!text) return {};
   try {

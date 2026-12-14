@@ -51,6 +51,7 @@
 import { readGeminiKeyDescriptorsFromStores, recordModelFailure, recordModelSuccess, isModelParkedOrCoolingDown, type ProviderKeyDescriptor } from './modelChain.ts';
 import { getKeyState, getKeyLease, isProjectOverDailyBudget, reserveDailyUse, refundDailyUse, recordKeySuccess, recordKeyFailure } from './keyState.ts';
 import { readCappedBodyTextOrThrow } from './cappedBody.ts';
+import { scrubKeyMaterial } from './keyScrub.ts';
 import { isKeyPoolReadFailed, KEY_POOL_READ_FAILED_CODE } from './userKeyPools.ts';
 import { currentTurnIdentity } from './turnIdentity.ts';
 
@@ -293,7 +294,7 @@ export async function decideWithGemini(opts: {
     // failure (rotates like a fetch failure).
     let text: string;
     try {
-      text = await readCappedBodyTextOrThrow(res, 1024 * 1024, 'Decision response');
+      text = await readCappedBodyTextOrThrow(res, 256 * 1024, 'decision response');
     } catch (e) {
       clearTimeout(timer);
       const timedOut = e instanceof Error && e.name === 'AbortError';

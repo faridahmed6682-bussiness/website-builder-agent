@@ -1,41 +1,48 @@
-// Generated-image storage discipline, shared by generate_image
-// (geminiService) and generate_image_pollinations (nexusTools).
-//
-// Pass1 A05-M8: generate_image buffered an unbounded download and
-// wrote public/generated/<ImageName>.png for any pairing —
-// same-name overwrite, no quota/TTL, symlinked dir not
-// canonicalized. The pollinations path already had the right
-// discipline (10 MB stream cap, content-type check, 500-file /
-// 200 MB quota, 7-day TTL, session-scoped names); this module is
-// that discipline, extracted so both tools share it.
-
+// Pass1 A16: one shared generated-image store for both generators
+// (Pollinations + FreeLLMAPI). Bounded reads, magic-byte verification,
+// UUID names, global + per-session quota with in-flight reservation,
+// TTL prune of the public copy, and a project copy so built sites keep
+// working after deploy/export/TTL (the public /generated URL is only
+// a same-origin preview convenience).
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { canonicalizePath } from './pathSafety.ts';
 import { generatedImageExtension } from './auditPass1Guards.ts';
 
-export const MAX_GENERATED_IMAGE_BYTES = 10 * 1024 * 1024;
-const GENERATED_TTL_MS = 7 * 24 * 3600_000;
-const GENERATED_MAX_FILES = 500;
-const GENERATED_MAX_TOTAL_BYTES = 200 * 1024 * 1024;
-
+export const GENERATED_MAX_BYTES = 10 * 1024 * 1024;
+/** A05-M8 name for the same cap (both generators share one store). */
+export const MAX_GENERATED_IMAGE_BYTES = GENERATED_MAX_BYTES;
 export const IMAGE_EXT_BY_CONTENT_TYPE: Record<string, string> = {
   'image/png': 'png',
   'image/jpeg': 'jpg',
   'image/webp': 'webp',
   'image/gif': 'gif',
 };
+const GLOBAL_MAX_FILES = 500;
+const GLOBAL_MAX_BYTES = 200 * 1024 * 1024;
+const SESSION_MAX_FILES = 50;
+const SESSION_MAX_BYTES = 40 * 1024 * 1024;
+const TTL_MS = 7 * 24 * 3600_000;
 
-/** Stream a response body with a hard byte cap. Returns null when
- * the cap is crossed (the reader is cancelled, not drained). */
-export async function readCappedImageBody(
-  res: Response,
-  maxBytes: number = MAX_GENERATED_IMAGE_BYTES,
-): Promise<Buffer | null> {
+export type GeneratedImageExt = 'png' | 'jpg' | 'webp' | 'gif';
+
+/** Magic-byte sniff; returns null for anything that is not a real
+ * png/jpeg/webp/gif (SVG/HTML masquerading as .png is refused). */
+export function sniffImageExt(buf: Buffer): GeneratedImageExt | null {
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'png';
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'jpg';
+  if (buf.length >= 6 && buf.toString('ascii', 0, 4) === 'GIF8') return 'gif';
+  if (buf.length >= 12 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') return 'webp';
+  return null;
+}
+
+/** Stream-capped body read; cancels the reader on overflow (A16-L7). */
+export async function readBodyCapped(res: Response, cap = GENERATED_MAX_BYTES): Promise<Buffer> {
   if (!res.body) {
     const buf = Buffer.from(await res.arrayBuffer());
-    return buf.length > maxBytes ? null : buf;
+    if (buf.length > cap) throw new Error(`response over the ${String(Math.round(cap / 1024 / 1024))} MB cap`);
+    return buf;
   }
   const reader = res.body.getReader();
   const chunks: Buffer[] = [];
@@ -44,68 +51,154 @@ export async function readCappedImageBody(
     const { done, value } = await reader.read();
     if (done) break;
     bytes += value.byteLength;
-    if (bytes > maxBytes) {
-      await reader.cancel().catch(() => undefined);
-      return null;
+    if (bytes > cap) {
+      await reader.cancel().catch(() => {});
+      throw new Error(`response over the ${String(Math.round(cap / 1024 / 1024))} MB cap`);
     }
     chunks.push(Buffer.from(value));
   }
   return Buffer.concat(chunks);
 }
 
-/**
- * Save a generated image under public/generated/ with quota + TTL
- * pruning and a session-scoped unique filename (never a
- * caller-chosen exact name, so one pairing cannot overwrite
- * another's asset). The directory is canonicalized: a symlinked
- * public/generated escaping public/ is refused.
- */
+/** A05-M8 capped read: null (not a throw) when the cap is crossed. */
+export async function readCappedImageBody(
+  res: Response,
+  maxBytes: number = GENERATED_MAX_BYTES,
+): Promise<Buffer | null> {
+  try {
+    return await readBodyCapped(res, maxBytes);
+  } catch {
+    return null;
+  }
+}
+
+// In-flight reservations (A16-M1): concurrent calls reserve a slot
+// before fetching, so check-then-write cannot overshoot the quotas.
+const inFlight = new Map<string, number>();
+export function reserveGeneratedSlot(sessionTag: string): (() => void) | null {
+  const total = [...inFlight.values()].reduce((a, b) => a + b, 0);
+  if (total >= 4 || (inFlight.get(sessionTag) ?? 0) >= 2) return null;
+  inFlight.set(sessionTag, (inFlight.get(sessionTag) ?? 0) + 1);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const n = (inFlight.get(sessionTag) ?? 1) - 1;
+    if (n <= 0) inFlight.delete(sessionTag); else inFlight.set(sessionTag, n);
+  };
+}
+
+export function generatedSessionTag(sessionId?: string | null): string {
+  return sessionId
+    ? crypto.createHash('sha256').update(sessionId).digest('hex').slice(0, 8)
+    : 'shared';
+}
+
+export interface SavedGeneratedImage {
+  fileName: string;
+  imageUrl: string;
+  /** A05-M8 alias of imageUrl. */
+  url: string;
+  /** Project-relative copy (generated/<file>) when a session project
+   * exists — reference THIS from built sites; it survives deploy. */
+  projectPath?: string;
+  bytes: number;
+  ext: GeneratedImageExt;
+}
+
 export async function saveGeneratedImage(
   buf: Buffer,
-  ext: string,
-  opts?: { sessionId?: string; namePrefix?: string },
-): Promise<{ fileName: string; url: string } | { error: string }> {
-  if (buf.length > MAX_GENERATED_IMAGE_BYTES) {
-    return { error: 'Generated image is over the 10 MB cap.' };
+  opts?: { sessionId?: string | null; label?: string },
+): Promise<SavedGeneratedImage>;
+export async function saveGeneratedImage(
+  buf: Buffer,
+  claimedExt: string,
+  opts?: { sessionId?: string | null; namePrefix?: string },
+): Promise<SavedGeneratedImage | { error: string }>;
+export async function saveGeneratedImage(
+  buf: Buffer,
+  optsOrExt: { sessionId?: string | null; label?: string } | string = {},
+  maybeOpts: { sessionId?: string | null; namePrefix?: string } = {},
+): Promise<SavedGeneratedImage | { error: string }> {
+  // A05-M8 call shape (buf, claimedExt, opts) reports failures as
+  // { error }; the A16 shape (buf, opts) throws. Both share the
+  // checks below: magic bytes must agree with any claimed ext
+  // (A22-M2), quota/TTL, canonicalized dir, UUID name.
+  const claimedExt = typeof optsOrExt === 'string' ? optsOrExt : null;
+  const opts = typeof optsOrExt === 'string' ? maybeOpts : optsOrExt;
+  try {
+    return await saveGeneratedImageChecked(buf, claimedExt, opts);
+  } catch (err) {
+    if (claimedExt === null) throw err;
+    return { error: err instanceof Error ? err.message : String(err) };
   }
-  if (buf.length < 1024) {
-    return { error: 'Generated image is empty or truncated. Try a different prompt.' };
+}
+
+async function saveGeneratedImageChecked(
+  buf: Buffer,
+  claimedExt: string | null,
+  opts: { sessionId?: string | null; label?: string; namePrefix?: string },
+): Promise<SavedGeneratedImage> {
+  const ext = sniffImageExt(buf);
+  if (!ext || generatedImageExtension(buf) !== ext) {
+    throw new Error('generated bytes are not a png/jpeg/webp/gif image');
   }
-  // A22-M2: magic bytes must agree with the claimed extension —
-  // provider Content-Type is not trusted.
-  if (generatedImageExtension(buf) !== ext) {
-    return { error: 'Generated image data is not a valid image of the claimed type.' };
+  if (claimedExt !== null && claimedExt !== ext) {
+    throw new Error('Generated image data is not a valid image of the claimed type.');
   }
+  if (buf.length < 1024) throw new Error('Generated image is empty or truncated. Try a different prompt.');
+  if (buf.length > GENERATED_MAX_BYTES) throw new Error('generated image over the 10 MB cap');
+  const tag = generatedSessionTag(opts.sessionId);
   const publicDir = path.resolve(process.cwd(), 'public');
   const dir = path.join(publicDir, 'generated');
   await fs.mkdir(dir, { recursive: true });
+  // A05-M8: a symlinked public/generated escaping public/ is refused.
   const realDir = canonicalizePath(dir);
   const realPublic = canonicalizePath(publicDir);
   if (realDir !== realPublic && !realDir.startsWith(realPublic + path.sep)) {
-    return { error: 'Generated-image directory resolves outside public/ — refusing to write through a symlink.' };
+    throw new Error('Generated-image directory resolves outside public/ — refusing to write through a symlink.');
   }
   let totalBytes = 0;
   let fileCount = 0;
+  let sessionBytes = 0;
+  let sessionCount = 0;
   for (const name of await fs.readdir(dir).catch(() => [] as string[])) {
     const st = await fs.stat(path.join(dir, name)).catch(() => null);
     if (!st?.isFile()) continue;
     // A22-M2: TTL-prune only generated-shaped names — never another
     // session's (or a hand-placed) named asset.
-    if (Date.now() - st.mtimeMs > GENERATED_TTL_MS && /-[0-9a-f]{8}-[0-9a-f-]{36}\.(?:png|jpg|webp|gif)$/i.test(name)) {
-      await fs.unlink(path.join(dir, name)).catch(() => undefined);
+    if (Date.now() - st.mtimeMs > TTL_MS && /-[0-9a-f]{8}-[0-9a-f-]{36}\.(?:png|jpg|webp|gif)$/i.test(name)) {
+      await fs.unlink(path.join(dir, name)).catch(() => {});
       continue;
     }
     totalBytes += st.size;
     fileCount += 1;
+    if (name.startsWith(`image-${tag}-`)) { sessionBytes += st.size; sessionCount += 1; }
   }
-  if (fileCount >= GENERATED_MAX_FILES || totalBytes + buf.length > GENERATED_MAX_TOTAL_BYTES) {
-    return { error: 'Generated-image storage is full right now — try again later.' };
+  if (fileCount >= GLOBAL_MAX_FILES || totalBytes + buf.length > GLOBAL_MAX_BYTES) {
+    throw new Error('Generated-image storage is full right now — try again later.');
   }
-  const sessionTag = opts?.sessionId
-    ? crypto.createHash('sha256').update(opts.sessionId).digest('hex').slice(0, 8)
-    : 'shared';
-  const prefix = (opts?.namePrefix || 'image').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 40) || 'image';
-  const fileName = `${prefix}-${sessionTag}-${crypto.randomUUID()}.${ext}`;
+  if (sessionCount >= SESSION_MAX_FILES || sessionBytes + buf.length > SESSION_MAX_BYTES) {
+    throw new Error('This session has reached its generated-image limit — reuse an earlier image or start a new chat.');
+  }
+  const fileName = `image-${tag}-${crypto.randomUUID()}.${ext}`;
   await fs.writeFile(path.join(dir, fileName), buf);
-  return { fileName, url: `/generated/${fileName}` };
+  let projectPath: string | undefined;
+  const sessionId = (opts.sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+  if (sessionId) {
+    try {
+      const projDir = path.resolve(process.cwd(), 'projects', sessionId, 'generated');
+      await fs.mkdir(projDir, { recursive: true });
+      await fs.writeFile(path.join(projDir, fileName), buf);
+      projectPath = `generated/${fileName}`;
+    } catch { /* preview copy still works; project copy is best-effort */ }
+  }
+  return { fileName, imageUrl: `/generated/${fileName}`, url: `/generated/${fileName}`, projectPath, bytes: buf.length, ext };
+}
+
+/** Surrogate-safe prompt slice (A16-L2). */
+export function slicePrompt(prompt: string, max: number): { text: string; truncated: boolean } {
+  const chars = Array.from(prompt);
+  if (chars.length <= max) return { text: prompt, truncated: false };
+  return { text: chars.slice(0, max).join(''), truncated: true };
 }

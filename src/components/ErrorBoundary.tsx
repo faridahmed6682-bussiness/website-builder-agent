@@ -19,11 +19,11 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
   }
 
   static getDerivedStateFromError(error: unknown): ErrorBoundaryState {
-    return { hasError: true, message: error instanceof Error ? error.message : String(error) };
+    return { hasError: true, message: (error instanceof Error ? error.message : String(error)).slice(0, 300) };
   }
 
   componentDidCatch(error: unknown, info: React.ErrorInfo) {
-    console.error('Nexus error boundary caught a render error:', error, info.componentStack);
+    console.error('Nexus error boundary caught a render error:', error instanceof Error ? error.message.slice(0, 300) : 'unknown');
   }
 
   render() {

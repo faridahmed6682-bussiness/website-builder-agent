@@ -7,7 +7,7 @@ import { enterTurnIdentity } from './turnIdentity.ts';
 import fs from "fs/promises";
 import path from "path";
 import crypto from "crypto";
-import { serverTools, executeServerTool, isRecord, strField, listSessionHtmlFiles, CORE_TOOL_NAMES, filterCoreTools, selectTurnTools, type ToolExecutionContext } from "./geminiService.ts";
+import { serverTools, executeServerTool, isRecord, strField, listSessionHtmlFiles, CORE_TOOL_NAMES, filterCoreTools, selectTurnTools, inlineSkillFullText, type ToolExecutionContext } from "./geminiService.ts";
 import { getMcpTools, executeMcpTool, isMcpToolName, mcpToOpenAITools } from "../mcp/index.ts";
 import { pingWorkerHealth } from "../worker/verifyExecutor.ts";
 import { matchSkillsForPrompt, getSkillByName } from "./skillsRegistry.ts";
@@ -1182,6 +1182,9 @@ export function addSystemLog(log: Omit<SystemLogEntry, 'id' | 'timestamp'>) {
     // R2 N5: scrub before storing — the log outlives the turn and is
     // owner-readable, so raw provider error text must never persist.
     message: scrubKeyMaterial(log.message).slice(0, SYSTEM_LOG_MESSAGE_MAX_CHARS),
+    ...(log.keyName !== undefined ? { keyName: scrubKeyMaterial(String(log.keyName).replace(/[\r\n]+/g, ' ')).slice(0, 120) } : {}),
+    ...(log.provider !== undefined ? { provider: scrubKeyMaterial(String(log.provider).replace(/[\r\n]+/g, ' ')).slice(0, 80) } : {}),
+    ...(log.model !== undefined ? { model: scrubKeyMaterial(String(log.model).replace(/[\r\n]+/g, ' ')).slice(0, 120) } : {}),
     ...(log.details !== undefined ? { details: scrubKeyMaterial(log.details).slice(0, SYSTEM_LOG_DETAILS_MAX_CHARS) } : {}),
   };
   systemLogs.unshift(entry);
@@ -1191,7 +1194,7 @@ export function addSystemLog(log: Omit<SystemLogEntry, 'id' | 'timestamp'>) {
 }
 
 export function getSystemLogs(): SystemLogEntry[] {
-  return systemLogs;
+  return [...systemLogs];
 }
 
 export function clearSystemLogs(): void {
@@ -3780,7 +3783,7 @@ export async function executeToolWithLiveEvents(
         if (isLoginUrl && secondaryRes.status === 'fulfilled') {
           try {
             const page = secondaryRes.value as { text: string };
-            const desc = await describeLivePageText(page.text, execCtx.browserWork.task);
+            const desc = await describeLivePageText(page.text, execCtx.browserWork.task, { ownerKey: ownerKeyForPairing(execCtx.pairingId ?? null), googleSub: execCtx.googleSub ?? null });
             execCtx.liveViewCount = (execCtx.liveViewCount || 0) + 1;
             toolResult = { liveView: `(login page, described from page text — no screenshot sent) ${desc.text.slice(0, 1200)}`, ...(liveElements ? { liveElements } : {}), ...toolResult };
             if (execCtx.usageLedger) {
@@ -3809,7 +3812,7 @@ export async function executeToolWithLiveEvents(
           const byteLen = Math.floor(b64.length * 0.75);
           if (b64 && byteLen <= LIVE_VIEW_MAX_FRAME_BYTES) {
             try {
-              const view = await describeLiveView(b64, execCtx.browserWork.task);
+              const view = await describeLiveView(b64, execCtx.browserWork.task, { ownerKey: ownerKeyForPairing(execCtx.pairingId ?? null), googleSub: execCtx.googleSub ?? null });
               execCtx.liveViewCount = (execCtx.liveViewCount || 0) + 1;
               if (view.text) {
                 toolResult = { liveView: view.text.slice(0, 1200), ...(liveElements ? { liveElements } : {}), ...toolResult };
@@ -3822,7 +3825,7 @@ export async function executeToolWithLiveEvents(
               // Vision refused or failed (e.g. unlisted sign-in URL): fall back to DOM page text.
               try {
                 const page = await livePageText(liveId);
-                const desc = await describeLivePageText(page.text, execCtx.browserWork.task);
+                const desc = await describeLivePageText(page.text, execCtx.browserWork.task, { ownerKey: ownerKeyForPairing(execCtx.pairingId ?? null), googleSub: execCtx.googleSub ?? null });
                 execCtx.liveViewCount = (execCtx.liveViewCount || 0) + 1;
                 toolResult = { liveView: `(described from page text — vision unavailable) ${desc.text.slice(0, 1200)}`, ...(liveElements ? { liveElements } : {}), ...toolResult };
                 if (execCtx.usageLedger) {
@@ -3938,7 +3941,7 @@ export async function executeToolWithLiveEvents(
     }
   }
 
-  if ((callName === "generateImage" || callName === "generate_image") && toolResult.imageUrl) {
+  if ((callName === "generateImage" || callName === "generate_image" || callName === "generate_image_pollinations") && toolResult.imageUrl) {
     sendEvent({ type: "image", imageUrl: toolResult.imageUrl });
   }
 
@@ -5403,11 +5406,17 @@ function recordLastTurnFiles(sessionId: string, filesChanged: string[]): void {
 // FreeLLMAPI auto strategies to rotate through when the router errors.
 const FREELLMAPI_AUTO_STRATEGIES = ['auto:balanced', 'auto:fast', 'auto:reliable', 'auto:smart', 'auto:cheap'];
 
-function truncateToolOutput(value: unknown): string {
-  const text = typeof value === 'string' ? value : JSON.stringify(value ?? null);
-  if (text.length <= TOOL_RESULT_MAX_CHARS) return text;
-  return text.slice(0, TOOL_RESULT_MAX_CHARS) +
-    `\n…[truncated: ${String(text.length - TOOL_RESULT_MAX_CHARS)} more chars omitted — use grep_search / view_file on a narrow target instead of dumping whole files]`;
+// Pass1 A21-C1 + A23-M8: read_skill gets its own budget (the 2,400-char
+// generic cap cut 626/629 skills to their stub+adaptation-notes head),
+// and every tool result is scrubbed before it enters model context.
+export const READ_SKILL_MAX_CHARS = 20_000;
+export function truncateToolOutput(value: unknown, toolName?: string): string {
+  const cap = toolName === 'read_skill' ? READ_SKILL_MAX_CHARS : TOOL_RESULT_MAX_CHARS;
+  const raw = typeof value === 'string' ? value : JSON.stringify(value ?? null);
+  const text = scrubKeyMaterial(raw);
+  if (text.length <= cap) return text;
+  return text.slice(0, cap) +
+    `\n…[truncated: ${String(text.length - cap)} more chars omitted — ${toolName === 'read_skill' ? 'call read_skill again with SkillOffset to page the rest' : 'use grep_search / view_file on a narrow target instead of dumping whole files'}]`;
 }
 
 // S4 Visual QA: screenshot the live preview via the browser worker and
@@ -5537,7 +5546,7 @@ export async function runVisualQA(
             console.warn(`[visual-qa] ${label} skipped: ${lastReason}`);
             return null;
           }
-          const qa = await visualQACheck(b64, `${label} live preview of ${targetUrl}`);
+          const qa = await visualQACheck(b64, `${label} live preview of ${targetUrl}`, { ownerKey: ownerKeyForPairing(execCtx.pairingId ?? null), googleSub: execCtx.googleSub ?? null });
           if (execCtx.usageLedger) {
             addLlmStep(execCtx.usageLedger, { kind: 'vision', agent: 'vision', model: qa.model, tier: costTierOfModel(qa.model), promptTokens: qa.usage?.prompt_tokens ?? 1000, completionTokens: qa.usage?.completion_tokens ?? estimateTokens(qa.findings), cachedTokens: qa.usage?.cached_tokens, estimated: !qa.usage, note: `visual QA (${label}) after verify_live_preview` });
           }
@@ -7961,7 +7970,7 @@ The server will execute it immediately and send back the result so you can conti
         turnReadCache.noteMutation(toolName, toolResult, parsedArgs);
         if (!cachedResult) turnReadCache.set(toolName, parsedArgs, toolResult);
         noteToolCall(toolName, parsedArgs, toolResult);
-        const resultText = truncateToolOutput(toolResult);
+        const resultText = truncateToolOutput(toolResult, toolName);
         nativeResults.set(tc, resultText);
         openAiMessages.push({
           role: 'tool',
@@ -8094,7 +8103,7 @@ The server will execute it immediately and send back the result so you can conti
         turnReadCache.noteMutation(tc.name, toolResult, tc.args);
         if (!cachedResult) turnReadCache.set(tc.name, tc.args, toolResult);
         noteToolCall(tc.name, tc.args, toolResult);
-        const resultText = truncateToolOutput(toolResult);
+        const resultText = truncateToolOutput(toolResult, tc.name);
         textResults.set(tc, resultText);
         resultSummaries.push({ tool: tc.name, result: resultText });
       }
@@ -9333,7 +9342,7 @@ export async function runGeminiAgentLoop(
         }
         const okFr = new FunctionResponse();
         okFr.name = call.name;
-        const okOutput = truncateToolOutput(toolResult);
+        const okOutput = truncateToolOutput(toolResult, call.name);
         okFr.response = { output: okOutput };
         geminiResults.set(call, okOutput);
         validResponses.push({ functionResponse: okFr });
@@ -9496,7 +9505,7 @@ export async function runGeminiAgentLoop(
             if (typeof f === 'string') mutatedFiles.add(f);
           }
         }
-        const resultText = truncateToolOutput(toolResult);
+        const resultText = truncateToolOutput(toolResult, tc.name);
         geminiTextResults.set(tc, resultText);
         results.push({ tool: tc.name, result: resultText });
       }
@@ -9885,19 +9894,22 @@ async function runLocalDirectCommand(tool: string, sessionId?: string, pairingId
       if (!s) return 'No usage recorded yet this session.';
       return `Usage this session (${String(s.turns)} turns): ${String(s.requests)} requests, ${String(s.totalTokens)} tokens, ${String(s.toolCalls)} tool calls (${String(s.toolCacheHits)} served from cache), ${String(s.directTurns)} direct (zero-cost) turns.`;
     }
-    case 'list_skills':
-      return `Skills (${String(CODING_SKILLS_REGISTRY.length)}):\n` + CODING_SKILLS_REGISTRY.map((sk) => `- ${sk.name}: ${sk.description}`).join('\n');
+    case 'list_skills': {
+      const cats = [...new Set(CODING_SKILLS_REGISTRY.map((sk) => sk.category))].sort();
+      return `Skills: ${String(CODING_SKILLS_REGISTRY.length)} in ${String(cats.length)} categories (${cats.join(', ')}). Ask "show skill <name>" for one skill, or search in the Tools panel. First 40: ` + CODING_SKILLS_REGISTRY.slice(0, 40).map((sk) => sk.name).join(', ');
+    }
     default:
       return `Unknown direct command: ${tool}`;
   }
 }
 
-function formatDirectResult(_tool: string, result: unknown): string {
-  if (typeof result === 'string') return result.slice(0, 8000);
-  if (isRecord(result) && typeof result.content === 'string') return result.content.slice(0, 8000);
-  if (isRecord(result) && typeof result.message === 'string' && result.error) return result.message.slice(0, 2000);
+function formatDirectResult(tool: string, result: unknown): string {
+  const cap = tool === 'read_skill' || tool === 'show_skill' ? READ_SKILL_MAX_CHARS : 8000;
+  if (typeof result === 'string') return scrubKeyMaterial(result).slice(0, cap);
+  if (isRecord(result) && typeof result.content === 'string') return scrubKeyMaterial(result.content).slice(0, cap);
+  if (isRecord(result) && typeof result.message === 'string' && result.error) return scrubKeyMaterial(result.message).slice(0, 2000);
   const text = JSON.stringify(result, null, 2) || '';
-  return text.slice(0, 8000);
+  return scrubKeyMaterial(text).slice(0, cap);
 }
 
 // Transport/network failures (fetch failed, ECONNRESET, socket hang up,
@@ -11623,7 +11635,7 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
         if (isLoginOpen && secondaryRes.status === 'fulfilled') {
           try {
             const page = secondaryRes.value as { text: string };
-            const desc = await describeLivePageText(page.text, browserWork.action);
+            const desc = await describeLivePageText(page.text, browserWork.action, { ownerKey: turnOwnerKey, googleSub: turnGoogleSub });
             lastMessage += `\n\n[LIVE VIEW — login page, described from page text (no screenshot sent):\n${desc.text.slice(0, 1200)}]`;
             addLlmStep(usageLedger, { kind: 'vision', agent: 'vision', model: desc.model, tier: costTierOfModel(desc.model), promptTokens: 1000, completionTokens: estimateTokens(desc.text), estimated: true, note: 'live view on browser open (login page, text-described)' });
             attached = true;
@@ -11642,7 +11654,7 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
           const b64 = (frame?.image || '').replace(/^data:image\/\w+;base64,/, '');
           if (b64 && Math.floor(b64.length * 0.75) <= LIVE_VIEW_MAX_FRAME_BYTES) {
             try {
-              const view = await describeLiveView(b64, browserWork.action);
+              const view = await describeLiveView(b64, browserWork.action, { ownerKey: turnOwnerKey, googleSub: turnGoogleSub });
               if (view.text) {
                 lastMessage += `\n\n[LIVE VIEW — what is visible in the browser right now:\n${view.text.slice(0, 1200)}]`;
                 addLlmStep(usageLedger, { kind: 'vision', agent: 'vision', model: view.model, tier: costTierOfModel(view.model), promptTokens: view.usage?.prompt_tokens ?? 1000, completionTokens: view.usage?.completion_tokens ?? estimateTokens(view.text), estimated: !view.usage, note: 'live view on browser open' });
@@ -11650,7 +11662,7 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
             } catch {
               try {
                 const page = await livePageText(browserWorkLiveSessionId);
-                const desc = await describeLivePageText(page.text, browserWork.action);
+                const desc = await describeLivePageText(page.text, browserWork.action, { ownerKey: turnOwnerKey, googleSub: turnGoogleSub });
                 lastMessage += `\n\n[LIVE VIEW — described from page text (vision unavailable):\n${desc.text.slice(0, 1200)}]`;
                 addLlmStep(usageLedger, { kind: 'vision', agent: 'vision', model: desc.model, tier: costTierOfModel(desc.model), promptTokens: 1000, completionTokens: estimateTokens(desc.text), estimated: true, note: 'live view on browser open (text fallback)' });
               } catch { /* no initial view — the model drives from tool results */ }
@@ -11969,7 +11981,11 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
   // image"). Direct commands already returned above, so they never pay
   // for vision either. A failure here still falls back to the user's text.
   if (imageBase64 && freeTierCandidate) {
-    sendEvent({ type: 'action', action: '🖼️ ফ্রি সার্ভিসে ছবি দেখা যায় না — লেখা দিয়েই কাজ করছি। (Free tier cannot view images; continuing from your text.)' });
+    sendEvent({ type: 'action', action: '🖼️ ফ্রি সার্ভিসে আপনার পাঠানো ছবিটা পড়া যায় না (ছবি বানানো আলাদা — সেটা ফ্রিতেই হয়)। ছবিটা না দেখেই শুধু লেখা দিয়ে কাজ হবে; নিজের Gemini API key থাকলে ফ্রি লেনের টগল বন্ধ করলে ছবিটা পড়া যাবে।' });
+    lastMessage += '\n\n[IMAGE ATTACHED BUT NOT VIEWABLE on the free tier — you cannot see it. Do not guess or describe its contents; say plainly that the attached image could not be read on this tier and answer from the text only.]';
+  } else if (imageBase64 && isConversationalPrompt && !asksAboutImage(initialLastMessage)) {
+    sendEvent({ type: 'action', action: '🖼️ ছবিটা পেয়েছি, তবে এই মেসেজে ছবি নিয়ে কিছু জিজ্ঞেস করা হয়নি বলে ছবিটা পড়া হয়নি। ছবি নিয়ে জানতে চাইলে জিজ্ঞেস করুন।' });
+    lastMessage += '\n\n[IMAGE ATTACHED BUT NOT READ this turn — do not describe or guess its contents.]';
   }
   if (imageBase64 && !freeTierCandidate && (!isConversationalPrompt || asksAboutImage(initialLastMessage))) {
     try {
@@ -11981,7 +11997,7 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
       // description, not a build brief — the casual turn is told to
       // ANSWER about the image, not to build a site from it. Build
       // turns keep the planning chain and the build-brief label.
-      const { brief, model, usage: visionUsage } = await describeImage(imageBase64, imageMime || 'image/jpeg', { forBuild: !isConversationalPrompt });
+      const { brief, model, usage: visionUsage } = await describeImage(imageBase64, imageMime || 'image/jpeg', { forBuild: !isConversationalPrompt, ownerKey: turnOwnerKey, googleSub: turnGoogleSub });
       lastMessage += isConversationalPrompt
         ? `\n\n[IMAGE DESCRIPTION — the user uploaded an image and asked about it:\n${brief}]`
         : `\n\n[IMAGE DESIGN BRIEF — the user uploaded a design image. Build a site matching this design:\n${brief}]`;
@@ -12057,7 +12073,7 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
       if (!text.trim()) {
         const emptyDirectMsg = freeTierCandidate
           ? FREE_TIER_UNAVAILABLE_MESSAGE_BN
-          : '⚠️ কোনো মডেল সাড়া দেয়নি (খালি উত্তর)। Keys ট্যাবে Gemini / Groq / OpenRouter কী-র স্থিতি চেক করুন, অথবা env vars সেট করুন (GEMINI_API_KEYS / GROQ_API_KEYS / OPENROUTER_API_KEYS)।';
+          : '⚠️ কোনো মডেল সাড়া দেয়নি (খালি উত্তর)। Keys ট্যাবে আপনার Gemini / Groq / OpenRouter API key সচল আছে কিনা দেখুন, অথবা কিছুক্ষণ পর আবার চেষ্টা করুন।';
         await recordFreeUsageOnce(usage?.total_tokens ?? 0);
         sendEvent({ type: 'error', error: emptyDirectMsg });
         await finishTurn({ status: 'error', finalError: emptyDirectMsg });
@@ -12293,9 +12309,13 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
       }
     }
     if (matchedSkills.length > 0) {
-      systemOptions.matchedSkills = matchedSkills
-        .map(s => `### ${s.name}\n${s.instructions}`)
-        .join('\n\n');
+      // Pass1 A21-H1: preload the real (budgeted) skill text, not the
+      // ~600-char stub that itself says "read the file first".
+      const preloaded = await Promise.all(matchedSkills.map(async (sk) => {
+        const full = await inlineSkillFullText(sk, { maxChars: 7000 }).catch(() => sk);
+        return `### ${sk.name}\n${full.instructions}`;
+      }));
+      systemOptions.matchedSkills = preloaded.join('\n\n');
       sendEvent({
         type: "action",
         action: `📚 Skills loaded: ${matchedSkills.map(s => s.name).join(', ')}`
@@ -12420,16 +12440,15 @@ When modifying or adding features to the current session app, FIRST inspect the 
         activePool.splice(0, activePool.length, ...freeKeys);
         freeTierTurn = true;
         lastMessage += FREE_TIER_TURN_NOTE;
-        const laneLabels = [...new Set(freeKeys.map((k) => k.name.replace(/ free tier.*$/, '')))].join(' → ');
         const kiloNote = freeKeys.some((k) => k.id.startsWith('env-free-kilo-'))
           ? ' শেষ বিকল্প Kilo Gateway প্রম্পট শেখার কাজে ব্যবহার করতে পারে — গোপন/ব্যক্তিগত কোড দেবেন না।'
           : '';
         // Caution lanes (xKiro/TokenHarbor in coding): labelled
         // last-resort lanes — disclose before any prompt rides one.
         const cautionNote = freeKeys.some((k) => k.name.includes('caution lane'))
-          ? ' শেষ বিকল্প হিসেবে সতর্কতামূলক (caution) লেন থাকতে পারে — গোপন/ব্যক্তিগত কোড দেবেন না।'
+          ? ' শেষ বিকল্প লেনে প্রম্পট কিছুদিন লগ থাকতে বা অন্য দেশের সার্ভার/অংশীদার প্রতিষ্ঠানের কাছে যেতে পারে — গোপন/ব্যক্তিগত কোড দেবেন না।'
           : '';
-        sendEvent({ type: 'action', action: `🆓 ফ্রি সার্ভিসে চলছে (${laneLabels}) — নিজের key যোগ করলে সীমা ছাড়া সব টুল পাবেন।${kiloNote}${cautionNote}` });
+        sendEvent({ type: 'action', action: `🆓 এই টার্নটা ফ্রি সার্ভিসে চলছে — প্রম্পটটা তৃতীয় পক্ষের ফ্রি মডেলের কাছে যাচ্ছে, গোপন/ব্যক্তিগত কোড দেবেন না। নিজের API key থাকলে ফ্রি জায়গার অপেক্ষা লাগে না ও বেশি টুল পাওয়া যায়, তবে সেই key-এর নিজের ফ্রি সীমা থাকে।${kiloNote}${cautionNote}` });
       } else if (!freeTierRefusalMessage) {
         // Admitted but every coding lane is parked/unconfigured:
         // graceful Bengali exhaustion, never an owner-key fallback.
@@ -12455,7 +12474,7 @@ When modifying or adding features to the current session app, FIRST inspect the 
       ? freeTierRefusalMessage
       : hasIncompleteCheckpoint && (doneFiles.length > 0 || pendingFiles.length > 0)
       ? `⚠️ কোনো সচল প্রোভাইডার কী পাওয়া যায়নি। আগের কাজ সংরক্ষিত আছে (${String(doneFiles.length)}টি ফাইল ডিস্কে সেভড: ${doneFiles.slice(0, 8).join(', ') || 'none'})। বাকি কাজ: ${pendingFiles.slice(0, 8).join(', ') || 'none'}। Keys ট্যাবে একটি সচল API কী যোগ করে "Continue" লিখুন।`
-      : "⚠️ কোনো সচল প্রোভাইডার কী পাওয়া যায়নি! Keys ট্যাবে Gemini / Groq / OpenRouter কী যুক্ত করুন, অথবা env vars সেট করুন (GEMINI_API_KEYS / GROQ_API_KEYS / OPENROUTER_API_KEYS — দেখুন README)।";
+      : "⚠️ কোনো সচল API key পাওয়া যায়নি! Keys ট্যাবে Gemini / Groq / OpenRouter API key যোগ করুন।";
     addSystemLog({
       level: 'error',
       category: 'auth',

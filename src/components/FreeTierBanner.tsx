@@ -4,39 +4,14 @@
 // admin/owner, never a key holder) and owns the status fetch + the
 // Dashboard/sign-in actions. No token or secret ever reaches here.
 //
-// Dismissal is remembered for the rest of the Dhaka day only, so a
-// returning visitor is reminded again tomorrow (when the daily free
-// allowance has reset) without being nagged on every reload today.
+// Dismissal is session-only (Pass1 A29-H4): the privacy disclosure
+// must reappear on reload, not vanish for the whole day.
 
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import { Sparkles, Key, X } from 'lucide-react';
 import { freeTierBannerCopy, type FreeTierStatus } from '../lib/freeTier';
 import { GoogleSignInButton } from './GoogleSignInButton';
 import type { GoogleAuthState } from '../lib/useGoogleAuth';
-
-const DISMISSED_KEY = 'nexus_free_tier_banner_dismissed_on';
-
-/** Today's date in Dhaka (the free-tier reset timezone), YYYY-MM-DD. */
-function dhakaToday(): string {
-  try {
-    return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dhaka' }).format(new Date());
-  } catch {
-    return new Date().toISOString().slice(0, 10);
-  }
-}
-
-// A13-L5: dismissal is scoped to the identity that dismissed it —
-// a shared browser's next account must not inherit it.
-function dismissedKeyFor(uid: string | null | undefined): string {
-  return `${DISMISSED_KEY}:${uid ?? 'signed-out'}`;
-}
-function dismissedToday(uid: string | null | undefined): boolean {
-  try {
-    return localStorage.getItem(dismissedKeyFor(uid)) === dhakaToday();
-  } catch {
-    return false;
-  }
-}
 
 interface FreeTierBannerProps {
   /** Server status when known; null = endpoint absent (heuristic). */
@@ -47,28 +22,15 @@ interface FreeTierBannerProps {
 }
 
 export const FreeTierBanner: React.FC<FreeTierBannerProps> = ({ status, googleAuth, onOpenKeys }) => {
-  const uid = googleAuth.user?.uid ?? null;
-  const [dismissed, setDismissed] = useState(() => dismissedToday(uid));
-  // Re-read on identity change, cross-tab dismissal, day rollover
-  // (visibility return), so the banner state never goes stale.
-  useEffect(() => { setDismissed(dismissedToday(uid)); }, [uid]);
-  useEffect(() => {
-    const sync = () => { setDismissed(dismissedToday(uid)); };
-    const onStorage = (e: StorageEvent) => { if (e.key === dismissedKeyFor(uid)) sync(); };
-    window.addEventListener('storage', onStorage);
-    document.addEventListener('visibilitychange', sync);
-    return () => {
-      window.removeEventListener('storage', onStorage);
-      document.removeEventListener('visibilitychange', sync);
-    };
-  }, [uid]);
+  // Pass1 A29-H4: dismissal is session-only — the privacy disclosure
+  // must reappear on reload, not vanish for the whole day.
+  const [dismissed, setDismissed] = useState(false);
   if (dismissed) return null;
 
   const signedIn = googleAuth.user !== null;
   const copy = freeTierBannerCopy(status, signedIn);
 
   const dismiss = () => {
-    try { localStorage.setItem(dismissedKeyFor(uid), dhakaToday()); } catch { /* blocked storage */ }
     setDismissed(true);
   };
 

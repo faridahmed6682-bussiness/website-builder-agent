@@ -14,6 +14,7 @@
 // Every handler catches its own errors and answers 500 with a plain error
 // message (no secrets, no stack traces). Handlers never throw.
 import type { Express, Request, Response } from 'express';
+import { scrubKeyMaterial } from './keyScrub.ts';
 import { resolvePairingId } from '../auth.ts';
 import { ownerKeyForPairing } from './sessionOwnership.ts';
 import {
@@ -24,7 +25,7 @@ import {
 } from './handoff.ts';
 
 function errorMessage(e: unknown): string {
-  return e instanceof Error && e.message ? e.message : 'Request failed.';
+  return scrubKeyMaterial(e instanceof Error && e.message ? e.message : 'Request failed.');
 }
 
 export function registerHandoffRoutes(app: Express): void {

@@ -342,7 +342,7 @@ await check('server.ts: /history + /keepalive routes exist, sessionGone flag sen
   assert.ok(historyFrom >= 0 && historyTo > historyFrom, 'cannot slice the /history handler');
   const historyHandler = src.slice(historyFrom, historyTo);
   assert.ok(historyHandler.includes('canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))'), '/history must check the session owner (S18-H8)');
-  assert.ok(historyHandler.includes('belongs to another browser'), '/history must refuse a foreign session with 403');
+  assert.ok(historyHandler.includes('অন্য ব্রাউজারের'), '/history must refuse a foreign session with 403');
   const keepaliveFrom = src.indexOf("app.post('/api/browser/live/keepalive'");
   const keepaliveTo = src.indexOf("app.post('/api/browser/live/find'", keepaliveFrom);
   assert.ok(keepaliveFrom >= 0 && keepaliveTo > keepaliveFrom, 'cannot slice the /keepalive handler');

@@ -295,10 +295,10 @@ export function isFreeTierExecCtx(ctx: object | null | undefined): boolean {
 // ---------------------------------------------------------------------------
 
 export const FREE_TIER_UNAVAILABLE_MESSAGE_BN =
-  '⚠️ ফ্রি সার্ভিস এখন সাময়িকভাবে বন্ধ আছে। কিছুক্ষণ পর আবার চেষ্টা করুন, অথবা Keys ট্যাবে নিজের ফ্রি API key যোগ করে এখনই চালিয়ে যান — তাহলে কোনো সীমা থাকবে না।';
+  '⚠️ ফ্রি সার্ভিস এখন বন্ধ আছে — কখন আবার চালু হবে তা নিশ্চিত নয়। পরে আবার দেখুন, অথবা Keys ট্যাবে নিজের API key যোগ করে চালিয়ে যান (সেই key-এর নিজের ফ্রি সীমা থাকে)।';
 
 export const FREE_TIER_VERIFY_SKIPPED_NOTE_BN =
-  '\n\n[ওয়েবসাইট তৈরি হয়েছে। ফ্রি সার্ভিসে শেষ যাচাইটা (verify) বাদ দেওয়া হয়েছে — নিজের key থাকলে প্রতিবার যাচাইসহ তৈরি হয়।]';
+  '\n\n[ফ্রি সার্ভিসে শেষ যাচাইটা (verify) বাদ দেওয়া হয়েছে, তাই এই কাজটা যাচাই করা হয়নি — সফল হয়েছে কিনা নিজে খুলে দেখুন। নিজের API key থাকলে সাধারণত যাচাইসহ তৈরি হয়, তবে সময় শেষ হলে বা থামালে সেখানেও যাচাই বাদ যেতে পারে।]';
 
 /** Appended to the free turn's prompt so the model does not plan
  * around tools it does not have (the system prompt names compile /

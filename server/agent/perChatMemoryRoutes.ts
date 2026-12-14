@@ -11,6 +11,7 @@
 // message (no secrets, no stack traces). Handlers never throw, and no
 // other chat's memory is ever included in a response.
 import type { Express, Request, Response } from 'express';
+import { scrubKeyMaterial } from './keyScrub.ts';
 import { resolvePairingId } from '../auth.ts';
 import {
   loadPerChatMemory,
@@ -21,7 +22,7 @@ import {
 import { ensureSessionAccess, ownerKeyForPairing } from './sessionOwnership.ts';
 
 function errorMessage(e: unknown): string {
-  return e instanceof Error && e.message ? e.message : 'Request failed.';
+  return scrubKeyMaterial(e instanceof Error && e.message ? e.message : 'Request failed.');
 }
 
 function parseTurn(body: unknown): ChatTurn | null {

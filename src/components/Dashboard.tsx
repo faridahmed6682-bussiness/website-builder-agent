@@ -726,7 +726,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
     const h = Math.floor(m / 60);
     return `${String(h)}h ${String(m % 60)}m`;
   };
-  const formatTime = (ts?: number | null): string => (ts ? new Date(ts).toLocaleString() : '—');
+  const formatTime = (ts?: number | null): string => (ts ? new Date(ts).toLocaleString('bn-BD') : '—');
   // Tokens by agent for one job, most tokens first (tester is 0 by
   // design — it makes no model calls).
   const jobAgentRows = (job: JobRow): Array<[string, { promptTokens: number; completionTokens: number }]> => {
@@ -924,16 +924,17 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                 && freeTierStatus?.available !== false && (
                 <div className="flex items-start justify-between gap-3 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 mb-3">
                   <p className="text-[11px] text-emerald-100/90 leading-relaxed">
-                    <span className="font-bold">ফ্রি লেন ব্যবহার করুন</span> — চালু করলে চ্যাট ও ওয়েবসাইট
-                    বানানোর টার্নে নিজের key-এর বদলে ফ্রি মডেল চলবে (টার্নের সীমা নেই, একসঙ্গে একজন ফ্রি
-                    ব্যবহারকারী; কিছু ফ্রি মডেল আপনার প্রম্পট, কোড ও চ্যাটের ইতিহাস দেখতে বা শেখার কাজে ব্যবহার করতে পারে — গোপন/ব্যক্তিগত কিছু দেবেন না)।
-                    ব্যাকগ্রাউন্ড জব ও লাইভ কল সবসময় নিজের key দিয়েই চলবে। বন্ধ থাকলে আগের মতোই নিজের key চলবে।
+                    <span className="font-bold">ফ্রি সার্ভিস ব্যবহার করুন</span> — চালু করলে চ্যাট ও ওয়েবসাইট
+                    বানানোর টার্নে নিজের API key-এর বদলে ফ্রি মডেল চলবে (টার্নের সংখ্যার সীমা নেই, একসঙ্গে একজন ফ্রি
+                    ব্যবহারকারী; কিছু টুল ফ্রিতে নেই; কিছু ফ্রি মডেল আপনার প্রম্পট, কোড ও চ্যাটের ইতিহাস দেখতে বা শেখার কাজে ব্যবহার করতে পারে — গোপন/ব্যক্তিগত কিছু দেবেন না)।
+                    ব্যাকগ্রাউন্ড জব ও লাইভ কল সবসময় নিজের key দিয়েই চলবে। বন্ধ থাকলে সাধারণত নিজের key চলবে — তবে নিজের
+                    সব key সীমায় পৌঁছে গেলে বা বন্ধ থাকলে তখনও ফ্রি সার্ভিসে যেতে পারে।
                   </p>
                   <button
                     type="button"
                     role="switch"
                     aria-checked={useFreeLanes}
-                    aria-label="ফ্রি লেন ব্যবহার করুন"
+                    aria-label="ফ্রি সার্ভিস ব্যবহার করুন"
                     onClick={() => {
                       const next = !useFreeLanes;
                       // A13-M7: only flip when the choice persisted.
@@ -951,11 +952,11 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
               )}
               <p className="text-xs text-slate-400 mb-3 leading-relaxed">
                 {googleAuth?.user
-                  ? `Provider keys for the embedded router, saved under your signed-in Google account (${googleAuth.user.email || googleAuth.user.name || 'signed-in account'}). Key values are never shown. Env keys (GEMINI_API_KEYS / GROQ_API_KEYS / OPENROUTER_API_KEYS) are read-only here — unset the env var to remove one. Limits are observed (429s), never assumed.`
-                  : 'Provider keys for the embedded router. Key values are never shown. Env keys (GEMINI_API_KEYS / GROQ_API_KEYS / OPENROUTER_API_KEYS) are read-only here — unset the env var to remove one. Limits are observed (429s), never assumed.'}
+                  ? `আপনার Google অ্যাকাউন্টে (${googleAuth.user.email || googleAuth.user.name || 'signed-in account'}) সেভ করা API key-গুলো এখানে থাকে। Key-এর মান কখনো দেখানো হয় না। প্রতিটি key-এর নিজের ফ্রি সীমা (RPM/RPD) থাকে।`
+                  : 'এখানে API key যোগ করা যায়, তবে সাইন ইন ছাড়া যোগ করা key আলাদা করে আপনার থাকে না — আগে Google দিয়ে সাইন ইন করুন। Key-এর মান কখনো দেখানো হয় না।'}
               </p>
               <div className="space-y-2 mb-4">
-                {keys.length === 0 && !error && keysLoaded && <p className="text-xs text-slate-500">No provider keys yet — add one below or set the env vars.</p>}
+                {keys.length === 0 && !error && keysLoaded && <p className="text-xs text-slate-500">এখনো কোনো API key নেই — নিচে যোগ করুন।</p>}
                 {keys.map((k) => (
                   // R3 N2: the row must fit 360px with the Remove button
                   // on-screen — the left group shrinks (min-w-0) and the
@@ -1057,7 +1058,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
               <div className="flex gap-4 text-xs text-slate-300 mb-3">
                 <span>Requests: <b className="text-white">{usage.totalRequests}</b></span>
                 <span>Total tokens: <b className="text-white">{usage.totalTokens.toLocaleString()}</b></span>
-                <span>Cost: <b className="text-emerald-400">$0.00</b> (free tiers only)</span>
+                <span>খরচ: <b className="text-emerald-400">ফ্রি সীমার মধ্যে হলে $0</b> (নিজের paid key যোগ করলে সেই provider-এর হিসাব আলাদা)</span>
               </div>
               {usage.byModel.length === 0 && <p className="text-xs text-slate-500">No LLM usage yet — send a message and it appears here, per model and per step.</p>}
               <div className="space-y-2">
@@ -1075,7 +1076,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                     {(usage.byKey ?? []).map((k) => (
                       <div key={k.keyPrefix} className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs flex flex-wrap gap-x-2 justify-between">
                         <span className="text-white font-mono">key {k.keyPrefix}…</span>
-                        <span className="text-slate-400">{k.requests} req · last {k.lastUsedAt ? new Date(k.lastUsedAt).toLocaleString() : '—'}</span>
+                        <span className="text-slate-400">{k.requests} req · last {k.lastUsedAt ? new Date(k.lastUsedAt).toLocaleString('bn-BD') : '—'}</span>
                       </div>
                     ))}
                   </div>
@@ -1114,7 +1115,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                       <div key={`${String(t.startedAt ?? '')}-${String(i)}`} className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-2">
                         <div className="flex items-center justify-between gap-2 text-xs">
                           <span className="text-white font-medium truncate" title={t.sessionId}>{(t.sessionId ?? '').slice(0, 20)}</span>
-                          <span className="text-slate-400 shrink-0">{t.startedAt ? new Date(t.startedAt).toLocaleString() : '—'} · {(t.totalTokens ?? 0).toLocaleString()} tok</span>
+                          <span className="text-slate-400 shrink-0">{t.startedAt ? new Date(t.startedAt).toLocaleString('bn-BD') : '—'} · {(t.totalTokens ?? 0).toLocaleString()} tok</span>
                         </div>
                         {agentRowsForTurn(t).map(([agent, a]) => (
                           <div key={agent} className="flex items-center justify-between gap-2 text-[11px] mt-1">
@@ -1164,7 +1165,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                   <div key={p.sessionId} className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-2.5 flex items-center justify-between gap-2">
                     <div className="text-xs min-w-0">
                       <p className="text-white font-medium truncate">{p.sessionId}</p>
-                      <p className="text-slate-400">{p.files} files · updated {p.updatedAt ? new Date(p.updatedAt).toLocaleString() : '—'}</p>
+                      <p className="text-slate-400">{p.files} files · updated {p.updatedAt ? new Date(p.updatedAt).toLocaleString('bn-BD') : '—'}</p>
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
                       <button
@@ -1270,7 +1271,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                             <span className="text-slate-400">{(t.promptTokens + t.completionTokens).toLocaleString()} tok ({t.promptTokens.toLocaleString()} in / {t.completionTokens.toLocaleString()} out)</span>
                           </div>
                         ))}
-                        <p className="text-[11px] text-slate-500">Cost $0.00 — free tiers only. Tester is 0 by design (no model calls).</p>
+                        <p className="text-[11px] text-slate-500">ফ্রি সীমার মধ্যে খরচ $0; নিজের paid key থাকলে provider-এর হিসাব আলাদা।</p>
                       </div>
                     ) : (
                       <p className="text-xs text-slate-500">{selectedJob.status === 'done' ? 'No token data recorded for this turn (jobs finished before this update have none).' : 'No token data yet.'}</p>

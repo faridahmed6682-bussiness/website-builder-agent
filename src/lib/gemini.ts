@@ -11,6 +11,7 @@ import {
   type FreeTierCode,
 } from './freeTier';
 import { getFirebaseAuth } from './firebaseClient';
+import { parseApiError } from './apiError';
 
 export type { KeyMetadata };
 
@@ -245,7 +246,7 @@ function buildSseError(event: SseEvent): TurnError {
     capErr.freeTierCode = freeTier.code;
     return capErr;
   }
-  const message = typeof event.error === 'string' && event.error ? event.error : 'Server processing error';
+  const message = parseApiError(event, 'সার্ভারে সমস্যা হয়েছে — আবার চেষ্টা করুন।');
   const serverErr = new Error(message) as TurnError;
   serverErr.isAuthError = Boolean(event.isAuthError);
   serverErr.isExhausted = Boolean(event.isExhausted);
@@ -261,7 +262,7 @@ async function consumeTurnSseResponse(
   initialImageUrl?: string,
 ): Promise<void> {
   if (!response.ok) {
-    let errorMsg = `Server error ${String(response.status)}: ${response.statusText}`;
+    let errorMsg = response.status === 429 ? 'এখন অনেক অনুরোধ আসছে — একটু পর আবার চেষ্টা করুন।' : 'সার্ভার এখন সাড়া দিচ্ছে না (ঘুম থেকে উঠতে পারে) — একটু পর আবার চেষ্টা করুন।';
     let isAuthError = false;
     let isExhausted = false;
     let freeTierCode: FreeTierCode | undefined;
@@ -275,8 +276,8 @@ async function consumeTurnSseResponse(
       if (freeTier) {
         errorMsg = freeTierCapMessage(freeTier.code, freeTier.messageBn);
         freeTierCode = freeTier.code;
-      } else if (isRecord(errJson) && typeof errJson.error === 'string' && errJson.error) {
-        errorMsg = errJson.error;
+      } else if (isRecord(errJson)) {
+        errorMsg = parseApiError(errJson, errorMsg);
         isAuthError = Boolean(errJson.isAuthError);
         isExhausted = Boolean(errJson.isExhausted);
       }
@@ -329,7 +330,7 @@ async function consumeTurnSseResponse(
         void reader.cancel().catch(() => {});
         reject(
           new Error(
-            `The reply stream stalled after ${String(Math.round(inactivityMs / 1000))}s with no data (reply stream ended) — re-attaching.`,
+            `উত্তর আসা থেমে গেছে (${String(Math.round(inactivityMs / 1000))} সেকেন্ড কোনো তথ্য আসেনি) — আবার যুক্ত হচ্ছি।`,
           ),
         );
       }, inactivityMs);
@@ -578,7 +579,7 @@ async function consumeTurnSseResponse(
       } catch {
         // A12-L2: log only the size — the full payload can be a
         // megabyte text chunk (and key metadata) on a phone console.
-        console.warn('Failed to parse SSE event data (bytes):', jsonStr.length);
+        console.warn('Failed to parse SSE event data (payload withheld, bytes):', jsonStr.length);
         continue;
       }
       if (!event) continue;

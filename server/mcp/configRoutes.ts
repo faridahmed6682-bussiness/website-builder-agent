@@ -49,6 +49,7 @@
 // defaults on when SUPABASE_ACCESS_TOKEN is set (the owner put a token
 // in env, so the server is usable).
 import type { Express, Request, Response } from 'express';
+import { scrubKeyMaterial } from '../agent/keyScrub.ts';
 import type { Firestore } from 'firebase-admin/firestore';
 import { resolvePairingId } from '../auth.ts';
 import { getGoogleIdentity } from '../agent/googleSignIn.ts';
@@ -697,7 +698,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function errorMessage(err: unknown): string {
-  return err instanceof Error && err.message ? err.message : 'Request failed.';
+  return scrubKeyMaterial(err instanceof Error && err.message ? err.message : 'Request failed.');
 }
 
 export function registerMcpConfigRoutes(app: Express): void {
@@ -966,7 +967,7 @@ export function registerMcpConfigRoutes(app: Express): void {
         }
         const db = getDb();
         if (!db) {
-          return res.status(500).json({ error: 'MCP settings storage is not configured.' });
+          return res.status(503).json({ error: 'MCP সেটিংসের স্টোরেজ এখন চালু নেই — পরে আবার চেষ্টা করুন।' });
         }
         await writeMcpConfigDoc(identity.uid, serverId, {
           ...(body.enabled !== undefined ? { enabled: body.enabled as boolean } : {}),

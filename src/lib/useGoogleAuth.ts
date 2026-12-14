@@ -231,25 +231,25 @@ function popupErrorMessage(err: unknown): string {
   switch (code) {
     case 'auth/popup-closed-by-user':
     case 'auth/cancelled-popup-request':
-      return 'Google sign-in was closed before finishing — try again.';
+      return 'Google সাইন ইন শেষ হওয়ার আগেই বন্ধ হয়ে গেছে — আবার চেষ্টা করুন।';
     case 'auth/popup-blocked':
-      return 'The Google sign-in popup was blocked — allow popups for this site and try again.';
+      return 'Google সাইন ইন-এর পপআপ আটকে গেছে — এই সাইটের জন্য পপআপ চালু করে আবার চেষ্টা করুন।';
     case 'auth/unauthorized-domain':
-      return 'This site is not authorised for Google sign-in in Firebase yet — add its domain under Firebase Authentication → Settings → Authorised domains.';
+      return 'এই সাইটে Google সাইন ইন এখনো চালু হয়নি — সাইটের মালিককে জানান, অথবা সাইন ইন ছাড়াই ফ্রি সার্ভিস ব্যবহার করুন।';
     case 'auth/network-request-failed':
-      return 'Google sign-in failed — check the network connection and try again.';
+      return 'Google সাইন ইন হয়নি — ইন্টারনেট সংযোগ দেখে আবার চেষ্টা করুন।';
     case 'auth/web-storage-unsupported':
     case 'auth/operation-not-supported-in-this-environment':
-      return 'Google sign-in is not supported in this browser view — open the site in Chrome and try again.';
+      return 'এই ব্রাউজার ভিউতে Google সাইন ইন চলবে না — Chrome-এ সাইটটি খুলে আবার চেষ্টা করুন।';
     case 'auth/too-many-requests':
-      return 'Too many sign-in attempts — wait a few minutes and try again.';
+      return 'অনেকবার সাইন ইন চেষ্টা হয়েছে — কয়েক মিনিট অপেক্ষা করে আবার চেষ্টা করুন।';
     case 'auth/user-disabled':
-      return 'This Google account has been disabled for this app.';
+      return 'এই Google অ্যাকাউন্টটি এই অ্যাপের জন্য বন্ধ করা আছে।';
     case 'auth/internal-error':
-      return 'Google sign-in hit an internal error — try again.';
+      return 'Google সাইন ইনে সমস্যা হয়েছে — আবার চেষ্টা করুন।';
     default:
       // A27-M6: never leak raw Firebase English into the Bengali UI.
-      return 'Google sign-in failed — try again.';
+      return 'Google সাইন ইন হয়নি — আবার চেষ্টা করুন।';
   }
 }
 
@@ -517,7 +517,7 @@ export function useGoogleAuth(): GoogleAuthState {
         if (authNow) await firebaseSignOut(authNow).catch(() => {});
       }
       const code = isRecord(err) ? asString(err.code) : undefined;
-      setError(code && code.startsWith('auth/') ? popupErrorMessage(err) : err instanceof Error ? err.message : 'Google sign-in failed.');
+      setError(code && code.startsWith('auth/') ? popupErrorMessage(err) : 'Google সাইন ইন হয়নি — আবার চেষ্টা করুন।');
     } finally {
       signingInRef.current = false;
       setSigningIn(false);

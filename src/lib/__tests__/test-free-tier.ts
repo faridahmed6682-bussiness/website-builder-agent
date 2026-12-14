@@ -118,11 +118,12 @@ const keylessVisitor = {
   role: null,
   activeKeysCount: 0,
   keysCountKnown: true,
-  serverAvailable: null,
+  serverAvailable: true,
 } as const;
 
-check('keyless signed-out visitor sees the banner (endpoint unknown)', () => {
+check('keyless signed-out visitor sees the banner only when server confirms open', () => {
   assert.strictEqual(shouldShowFreeTierBanner({ ...keylessVisitor }), true);
+  assert.strictEqual(shouldShowFreeTierBanner({ ...keylessVisitor, serverAvailable: null }), false);
 });
 
 check('signed-in keyless user sees the banner', () => {
@@ -151,18 +152,19 @@ check('server-closed verdict hides the banner; server-open keeps it', () => {
 
 check('banner copy: Bengali, free models + train disclosure, sign-in + Keys path, no invented limit', () => {
   const copy = freeTierBannerCopy(null, false);
-  assert.ok(copy.title.includes('ফ্রি টিয়ার'));
+  assert.ok(copy.title.includes('ফ্রি সার্ভিস'));
   assert.ok(copy.body.includes('ফ্রি মডেল'));
   assert.ok(copy.body.includes('প্রম্পট শেখার'), 'train-on-prompts disclosure');
   assert.ok(copy.body.includes('সাইন ইন'));
   assert.ok(copy.body.includes('Keys ট্যাবে'));
-  assert.ok(copy.body.includes('কোনো সীমা নেই'), 'no turn limit stated');
+  assert.ok(copy.body.includes('টার্নের সংখ্যার সীমা নেই'), 'no turn-count limit, honestly scoped');
+  assert.ok(copy.body.includes('কিছু টুল নেই'), 'tool limits disclosed');
   assert.ok(!/\d/.test(copy.body), 'no invented numbers');
 });
 
 check('banner copy: NO TURN LIMIT, server numbers never shown as a limit', () => {
-  const copy = freeTierBannerCopy({ available: true }, false);
-  assert.ok(copy.body.includes('কোনো সীমা নেই'), 'no-limit promise');
+  const copy = freeTierBannerCopy({ available: true, dailyLimit: 20, remainingToday: 7 }, false);
+  assert.ok(copy.body.includes('টার্নের সংখ্যার সীমা নেই'), 'no turn-count limit');
   assert.ok(!copy.body.includes('20টি') && !copy.body.includes('7টি'), 'no daily-limit numbers');
   assert.ok(!copy.body.includes('রাত ১২টা'), 'no reset promise');
 });
@@ -181,7 +183,7 @@ check('every refusal code has a Bengali fallback with the own-key path or retry'
     assert.ok(/[\u0980-\u09FF]/.test(msg), `${code} fallback is Bengali`);
     assert.ok(!msg.includes('429') && !msg.includes('FreeAI'), `${code} leaks no status/upstream`);
   }
-  assert.ok(freeTierCapMessage('FREE_TIER_DAILY_CAP').includes('কোনো দৈনিক সীমা নেই'));
+  assert.ok(!freeTierCapMessage('FREE_TIER_DAILY_CAP').includes('অনেকেই'));
   assert.ok(!freeTierCapMessage('FREE_TIER_DAILY_CAP').includes('রাত ১২টা'));
 });
 

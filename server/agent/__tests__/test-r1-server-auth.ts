@@ -330,7 +330,7 @@ await check('answer-question: owner stamped at creation, route 403s a foreign pa
     'the answer route must consult the asking pairing',
   );
   assert.ok(
-    serverSrc.includes('This question belongs to another browser.'),
+    serverSrc.includes('এই প্রশ্নটি অন্য ব্রাউজারের'),
     'a foreign answer must be a 403 that leaves the question pending',
   );
 });
