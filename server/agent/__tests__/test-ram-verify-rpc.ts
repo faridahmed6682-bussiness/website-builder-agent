@@ -873,21 +873,23 @@ await check('REAUDIT B1: lockfile version + subdir lockfiles scanned', () => {
 await check('REAUDIT B2: skipped dirs + non-file entries are fidelity drops; node_modules/.git exempt', async () => {
   const projSkip = await fs.mkdtemp(path.join(os.tmpdir(), 'wba-verify-skip-'));
   await fs.mkdir(path.join(projSkip, 'src'), { recursive: true });
-  await fs.mkdir(path.join(projSkip, 'dist'), { recursive: true });
+  // Nested dist: root dist/ is build output and exempt from fidelity
+  // drops (A19-L5); a nested skipped dir still drops source files.
+  await fs.mkdir(path.join(projSkip, 'src', 'dist'), { recursive: true });
   await fs.mkdir(path.join(projSkip, 'node_modules', 'x'), { recursive: true });
   await fs.mkdir(path.join(projSkip, '.git'), { recursive: true });
   await fs.writeFile(path.join(projSkip, 'package.json'), '{}');
   await fs.writeFile(path.join(projSkip, 'src', 'a.ts'), 'export const n=1;');
-  await fs.writeFile(path.join(projSkip, 'dist', 'data.json'), '{}');
+  await fs.writeFile(path.join(projSkip, 'src', 'dist', 'data.json'), '{}');
   let drops: string[] = [];
   const files = await collectProjectFiles(projSkip, undefined, { onFidelityDrop: (d) => { drops = d; } });
   assert.ok(files);
-  assert.ok(!files.some((f) => f.path.startsWith('dist/')));
+  assert.ok(!files.some((f) => f.path.startsWith('src/dist/')));
   assert.ok(drops.includes('skipped-dir'), drops.join(','));
   // Advisory failure under skipped-dir falls back local (null).
   const failWorker = await stubWorker((_req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ exitCode: 1, stdout: '', stderr: 'dist/data.json missing', durationMs: 5 }));
+    res.end(JSON.stringify({ exitCode: 1, stdout: '', stderr: 'src/dist/data.json missing', durationMs: 5 }));
   });
   assert.equal(
     await remoteVerify({ kind: 'build', projectDir: projSkip }, { workerUrl: failWorker.url, secret: TEST_SECRET, log: () => undefined }),

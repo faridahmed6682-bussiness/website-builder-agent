@@ -226,7 +226,11 @@ try {
     '2. Styling — files: projects/styles.css, projects/app.js',
   ].join('\n');
   const holder = parallelBuildLeaseHolder('keypin-proof');
-  const keys = await assignDistinctKeys(2, holder);
+  // Env keys are owner-pool only: assign as the registered owner
+  // pairing, exactly as the production caller scopes by execCtx.
+  const { registerPairing } = await import('../server/agent/pairingRegistry.ts');
+  registerPairing('keypin-proof-owner');
+  const keys = await assignDistinctKeys(2, holder, 'keypin-proof-owner');
   assert.equal(keys.length, 2, `expected 2 assigned keys, got ${String(keys.length)}`);
   const assignedFps = new Set(keys.map((k) => keyFingerprint(k.key)));
   calls.length = 0;
@@ -236,7 +240,7 @@ try {
     parts: splitPlanIntoParts(PLAN_2_PARTS) ?? [],
     keys,
     sessionId: 'keypin-proof',
-    execCtx: { sessionId: 'keypin-proof', onAgentStep: () => {} },
+    execCtx: { sessionId: 'keypin-proof', pairingId: 'keypin-proof-owner', onAgentStep: () => {} },
     leaseHolder: holder,
   });
   await ok('each coder call uses its assigned leased key (real defaultCoderFn)', () => {
