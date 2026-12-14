@@ -295,8 +295,8 @@ await check('M1 static: the /api middleware awaits both registry ensures concurr
 });
 
 await check('M2 static: Google sign-in hydrates and mints fresh for a revoked id before storing identity', () => {
-  const signin = sliceFrom("app.post('/api/google/signin'", 9000);
-  assert.ok(signin.indexOf('ensurePairingRegistryReady()') < signin.indexOf('storeFirebaseIdentity(pairingId, profile)'), 'hydrate before identity store');
+  const signin = sliceFrom("app.post('/api/google/signin'", 17000); // Pass3 lengthened the route; store is ~9.5k in
+  assert.ok(signin.indexOf('ensurePairingRegistryReady()') >= 0 && signin.indexOf('ensurePairingRegistryReady()') < signin.indexOf('storeFirebaseIdentity(pairingId, profile)'), 'hydrate before identity store');
   assert.ok(signin.includes('isPairingRevoked(presentedPairingId)'), 'presented id revocation is checked');
   assert.ok(signin.includes('presentedRevoked || accountSwitch') && signin.includes('forceNew: mintingNew'), 'a revoked presented id mints a fresh pairing');
 });

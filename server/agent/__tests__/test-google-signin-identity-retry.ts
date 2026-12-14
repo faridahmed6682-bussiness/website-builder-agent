@@ -396,14 +396,14 @@ async function main(): Promise<void> {
       const serverText = await fs.readFile(path.join(testDir, '..', '..', '..', 'server.ts'), 'utf-8');
       const routeAt = serverText.indexOf("app.post('/api/google/signin'");
       assert.ok(routeAt !== -1, 'sign-in route must exist');
-      const routeText = serverText.slice(routeAt, routeAt + 8000); // R2-P2-S06-M4 hydrate/revocation checks lengthened the route
+      const routeText = serverText.slice(routeAt, routeAt + 17000); // Pass3 lengthened the route (identity/owner relinquish); store is ~9.5k in
       const verifyAt = routeText.indexOf('verifyFirebaseIdToken(idToken)');
       // R2-P2-S07-M2: the mint forces a fresh id when the presented
       // pairing was revoked — pin that exact call, not the old bare one.
       const mintAt = routeText.indexOf('if (!pairingId) pairingId = setPairingIdCookie(req, res, { forceNew: mintingNew });');
       assert.ok(verifyAt !== -1 && mintAt !== -1, 'route must verify and mint (forceNew when the presented pairing was revoked)');
       assert.ok(verifyAt < mintAt, 'verification must precede the pairing-cookie mint so a failed sign-in leaves no fresh pairing id');
-      assert.ok(routeText.includes('storeFirebaseIdentity(pairingId, profile)'), 'verified profile must be stored under the minted pairing');
+      assert.ok(routeText.includes('const identity = await storeFirebaseIdentity(pairingId, profile)'), 'verified profile must be stored under the minted pairing');
     });
   } finally {
     setFirestoreReadTimeoutMsForTests(null);

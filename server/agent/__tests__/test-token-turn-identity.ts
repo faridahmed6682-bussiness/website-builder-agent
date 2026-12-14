@@ -466,10 +466,22 @@ async function main(): Promise<void> {
       assert.ok(loadCalls.length > 0, 'loadSecrets call sites must exist');
       for (const arg of loadCalls) {
         assert.ok(
-          arg === '' || arg === 'turnGoogleSub ?? undefined' || arg === 'turnGoogleSub ?? undefined, { failOnPoolReadError: true }',
+          arg === '' || arg === 'turnGoogleSub ?? undefined' || arg === 'turnGoogleSub ?? undefined, { failOnPoolReadError: true }'
+            // Pass3 C02-M4: mutateSecrets(googleSub, ...) loads inside
+            // the secrets mutex; its googleSub param only ever comes
+            // from verified callers (asserted below), never body/query.
+            || arg === 'googleSub ?? undefined',
           `loadSecrets must take no uid or the resolved turn uid only, got: ${arg}`,
         );
       }
+      assert.ok(orchText.includes('export function mutateSecrets<T>(googleSub: string | null | undefined,'), 'mutateSecrets uid is a typed server-side param');
+      assert.ok(orchText.includes('void updateSecretsKeyState(key.id, turnGoogleSub ?? undefined,'), 'auto-heal passes the resolved turn uid into mutateSecrets');
+      const serverText2 = await fs.readFile(path.join(TEST_DIR, '..', '..', '..', 'server.ts'), 'utf-8');
+      const secretsAt = serverText2.indexOf("app.post('/api/secrets'");
+      const secretsRoute = serverText2.slice(secretsAt, secretsAt + 9000);
+      assert.ok(secretsRoute.includes('const googleSub = await googleSubForRequest(req);'), 'secrets route uid comes from the verified request identity');
+      assert.ok(secretsRoute.includes('await mutateSecrets(googleSub,'), 'secrets route passes only that verified uid to mutateSecrets');
+      assert.ok(!secretsRoute.includes('mutateSecrets(body') && !secretsRoute.includes('mutateSecrets(req.'), 'no body/query uid reaches mutateSecrets');
       assert.ok(!orchText.includes('loadSecrets(req.'), 'no loadSecrets call may take a request field');
       assert.ok(!orchText.includes('loadSecrets(body'), 'no loadSecrets call may take a body field');
     });

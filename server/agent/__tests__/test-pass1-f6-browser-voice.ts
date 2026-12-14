@@ -101,6 +101,7 @@ async function main(): Promise<void> {
         'x-nexus-pairing': 'p'.repeat(32),
         'x-api-key': 'secret',
         'x-custom': 'keep',
+        accept: 'text/html',
       },
       fetchImpl: fetchImpl as never,
     });
@@ -110,7 +111,11 @@ async function main(): Promise<void> {
     assert.strictEqual(seen[1].cookie, undefined);
     assert.strictEqual(seen[1]['x-nexus-pairing'], undefined);
     assert.strictEqual(seen[1]['x-api-key'], undefined);
-    assert.strictEqual(seen[1]['x-custom'], 'keep');
+    // Pass3 C17-L5: cross-origin hops keep ONLY the safe allowlist —
+    // a custom header can carry a secret too, so x-custom drops;
+    // allowlisted accept survives.
+    assert.strictEqual(seen[1]['x-custom'], undefined);
+    assert.strictEqual(seen[1].accept, 'text/html');
   });
 
   // A07-H3 bare-domain extraction.

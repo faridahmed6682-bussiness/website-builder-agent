@@ -71,6 +71,15 @@ const { CHEAP_SEED } = await import('../llmClient.ts');
 const { setCatalogIdsForTests } = await import('../modelChain.ts');
 const { executeNexusTool } = await import('../nexusTools.ts');
 const { resetLiveSessionOwnersForTests } = await import('../browserWorker.ts');
+// Pass3 C03-M2/H4: 'legacy'/null pairing is no longer internal/owner
+// proof, so browse_vision's external-LLM path (the llm.test stub)
+// only runs for a registered owner pairing — register one in a temp
+// registry (never the real data/pairings.json).
+const { registerPairing, setPairingRegistryFileForTests } = await import('../pairingRegistry.ts');
+const { tmpdir } = await import('node:os');
+setPairingRegistryFileForTests(path.join(tmpdir(), `audit-browser-pairings-${String(process.pid)}.json`));
+const OWNER_PAIRING = 'aa'.repeat(16);
+registerPairing(OWNER_PAIRING); // first registration claims owner
 const { prepareSandpackConfig } = await import('../../../src/components/SandpackPreview.tsx');
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
@@ -207,6 +216,12 @@ function liveCtx(): { liveSessions: { id: string; url?: string }[]; liveSessionI
   };
 }
 
+// browse_vision spends the vision LLM: run it as the owner pairing
+// (C03: a null/legacy pairing may not spend env/external keys).
+function ownerCtx(): { liveSessions: { id: string; url?: string }[]; liveSessionId: string; liveSessionUrl: string; pairingId: string } {
+  return { ...liveCtx(), pairingId: OWNER_PAIRING };
+}
+
 // ---------------------------------------------------------------------------
 // BRW-M1 — ref click + snapshot failure falls back to coordinates
 // ---------------------------------------------------------------------------
@@ -306,7 +321,7 @@ await check('BRW-M6: isLoginPage recognises signup/register/challenge/otp/verify
 await check('BRW-L7: one shared word does NOT skip vision', async () => {
   resetAll();
   llmReplies = ['The banner is red.'];
-  const result = await executeNexusTool('browse_vision', { url: 'https://color.example/page', question: 'what color is banner' }, liveCtx());
+  const result = await executeNexusTool('browse_vision', { url: 'https://color.example/page', question: 'what color is banner' }, ownerCtx());
   assert.ok(!result.error, `vision path must succeed, got: ${JSON.stringify(result)}`);
   assert.ok(screenshotCalls > 0, 'a single shared word ("color") must not skip the screenshot');
   assert.ok(llmCalls > 0, 'vision must be called for the genuinely visual question');
@@ -314,7 +329,7 @@ await check('BRW-L7: one shared word does NOT skip vision', async () => {
 
 await check('BRW-L7: a strict majority of question words still answers from text', async () => {
   resetAll();
-  const result = await executeNexusTool('browse_vision', { url: 'https://banner.example/page', question: 'what color is banner' }, liveCtx());
+  const result = await executeNexusTool('browse_vision', { url: 'https://banner.example/page', question: 'what color is banner' }, ownerCtx());
   assert.ok(!result.error, `text path must succeed, got: ${JSON.stringify(result)}`);
   assert.strictEqual(screenshotCalls, 0, 'a majority match must answer from page text with no screenshot');
   const message = typeof result.message === 'string' ? result.message : '';
@@ -328,7 +343,7 @@ await check('BRW-L6: browse_vision on a >2 MB page does not answer from its text
   resetAll();
   hugePage = true;
   llmReplies = ['The banner is red.'];
-  const result = await executeNexusTool('browse_vision', { url: 'https://huge.example/page', question: 'what color is banner' }, liveCtx());
+  const result = await executeNexusTool('browse_vision', { url: 'https://huge.example/page', question: 'what color is banner' }, ownerCtx());
   assert.ok(!result.error, `vision fallback must succeed, got: ${JSON.stringify(result)}`);
   const message = typeof result.message === 'string' ? result.message : '';
   assert.ok(!message.includes('Answered from the page text'), 'an over-cap page must never be answered from its text');

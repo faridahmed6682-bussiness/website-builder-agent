@@ -588,7 +588,9 @@ await check('M2: start/action/input/close/frame routes are owner-checked (sliced
   // /start has no session yet: ownership-by-creation (the caller's
   // pairing key goes into startLiveSession, which enforces the cap).
   const guards: Array<[string, string, string, string?]> = [
-    ["app.post('/api/browser/live/start'", "app.post('/api/browser/live/action'", 'ownerKeyForPairing(resolvePairingId(req))', 'startLiveSession('],
+    // Pass3: start resolves the pairing once (identity + owner key
+    // from the same id) — pin that wiring, checked below too.
+    ["app.post('/api/browser/live/start'", "app.post('/api/browser/live/action'", 'ownerKeyForPairing(startPairingId)', 'startLiveSession('],
     ["app.post('/api/browser/live/action'", "app.post('/api/browser/live/input'", 'canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))', 'অন্য ব্রাউজারের'],
     ["app.post('/api/browser/live/input'", "app.post('/api/browser/live/close'", 'canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))', 'অন্য ব্রাউজারের'],
     ["app.post('/api/browser/live/close'", "app.get('/api/browser/live/frame'", 'canAccessLiveSession(sessionId, ownerKeyForPairing(resolvePairingId(req)))', 'অন্য ব্রাউজারের'],
@@ -602,6 +604,8 @@ await check('M2: start/action/input/close/frame routes are owner-checked (sliced
     assert.ok(handler.includes(mustHave), `${start} must contain ${mustHave}`);
     if (alsoHave) assert.ok(handler.includes(alsoHave), `${start} must contain ${alsoHave}`);
   }
+  const startHandler = serverSrc.slice(serverSrc.indexOf("app.post('/api/browser/live/start'"), serverSrc.indexOf("app.post('/api/browser/live/action'"));
+  assert.ok(startHandler.includes('const startPairingId = resolvePairingId(req);'), 'start owner key must derive from the resolved pairing id');
 });
 
 await check('M2: the SSE stream route is owner-checked (sliced at the next route)', () => {

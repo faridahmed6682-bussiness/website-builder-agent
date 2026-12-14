@@ -13,8 +13,9 @@
 //     onAssistantTranscript (both with the server's turnId dedupe key)
 //   - model audio drives the client into `speaking`, and a server
 //     `interrupted` stops playback and returns it to `listening`
-//   - the client's ?conversationId= reaches the server and the turn is
-//     recorded into exactly that conversation (audit A20 H34)
+//   - the client's conversationId reaches the server in the config
+//     frame (Pass3 C08-L3: never the WS URL) and the turn is recorded
+//     into exactly that conversation (audit A20 H34)
 //   - no key value ever appears in any message the client receives
 //   - SERVER LOCK REMOVED (2026-12-05, user order): the client
 //     connects with NO token at all and the server accepts the upgrade
@@ -336,9 +337,9 @@ async function main(): Promise<void> {
       assert.strictEqual(client.currentState, 'listening');
       assert.ok(states.includes('listening'));
     });
-    check('conversationId rides the WS URL (H34); the single attempt carries no token (lock removed)', () => {
+    check('conversationId rides the config frame, not the WS URL (H34 + Pass3 C08-L3); single attempt, no token', () => {
       assert.strictEqual(socketUrls.length, 1, 'one attempt, no token retry anymore');
-      assert.ok((socketUrls[0] || '').includes('conversationId=chat-e2e'));
+      assert.ok(!(socketUrls[0] || '').includes('conversationId'), 'C08-L3: conversationId must not ride the URL (access logs)');
       assert.ok(!(socketUrls[0] || '').includes('token='), 'the URL must not carry a token');
     });
 

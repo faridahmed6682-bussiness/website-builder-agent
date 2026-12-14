@@ -488,7 +488,8 @@ await check('M1 static: startLiveSession wakes before the cap probe; adopt does 
   const startTo = workerSrc.indexOf('/** POST /api/live/:id/action', startFrom);
   const startFn = workerSrc.slice(startFrom, startTo);
   assert.ok(
-    startFn.indexOf('waitForWorkerReady()') < startFn.indexOf('liveSessionCountFor(owner)') && startFn.indexOf('waitForWorkerReady()') >= 0,
+    // Pass3: wake carries timeout/interval/abort-signal args.
+    startFn.indexOf('waitForWorkerReady(') < startFn.indexOf('liveSessionCountFor(owner)') && startFn.indexOf('waitForWorkerReady(') >= 0,
     'startLiveSession must wake the worker before probing the cap',
   );
   assert.ok(!startFn.includes('getLiveFrame'), 'startLiveSession must not probe with a frame fetch');

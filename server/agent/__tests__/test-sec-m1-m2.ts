@@ -155,10 +155,14 @@ await check('SEC-M3: /api/voice/transcribe records + scrubs (source)', async () 
 });
 await check('SEC-L4: key-state + OAuth state files are written 0600 (source)', async () => {
   const ks = await readRepo('server/agent/keyState.ts');
-  assert.ok(ks.includes('mode: 0o600') || ks.includes('{ mode: 0o600 }'), 'writeKeyStateAtomic must write the tmp file 0600');
-  assert.ok(ks.includes('chmod') && ks.includes('0o600'), 'writeKeyStateAtomic must chmod 0600 after rename');
+  // Pass3 C20-M12: both go through atomicWriteFile({mode:0o600}),
+  // which chmods the tmp file to the mode BEFORE rename (C05-M3/B20-M7)
+  // — stronger than chmod-after-rename (no world-readable window).
+  assert.ok(ks.includes('atomicWriteFile(KEY_STATE_FILE, JSON.stringify(file), { mode: 0o600 })'), 'key-state must write 0600 via atomicWriteFile');
   const gh = await readRepo('server/agent/githubAuth.ts');
-  assert.ok(gh.includes('mode: 0o600') && gh.includes('chmod'), 'persistOAuthStates must write 0600 too');
+  assert.ok(gh.includes('atomicWriteFile(STATES_FILE, JSON.stringify(obj), { mode: 0o600 })'), 'persistOAuthStates must write 0600 via atomicWriteFile');
+  const af = await readRepo('server/agent/atomicFile.ts');
+  assert.ok(af.includes('await fsp.chmod(tmp, mode)'), 'atomicWriteFile must chmod the tmp file to the requested mode before rename');
 });
 await check('SEC-L7: pair route is throttled 10/10min (source)', async () => {
   const src = await readRepo('server.ts');
