@@ -348,7 +348,7 @@ await check('M-2 routerKeyStatus lists only the caller’s keys + env keys', asy
   const legacyIds = legacyKeys.map((k) => k.id);
   assert.ok(!legacyIds.includes('rk-legacy') && !legacyIds.includes('sk-legacy'), `B02-H1: bare legacy owns nothing, got ${JSON.stringify(legacyIds)}`);
   assert.ok(!legacyIds.includes('rk-a') && !legacyIds.includes('sk-a'), `legacy must not see A keys, got ${JSON.stringify(legacyIds)}`);
-  const allKeys = await routerKeyStatus();
+  const allKeys = await routerKeyStatus(undefined, undefined, { unfiltered: true }) /* C03-L8: unscoped status fails closed; internal listing is explicit */;
   assert.ok(allKeys.length >= 6, `unfiltered listing must still return everything, got ${String(allKeys.length)}`);
 });
 await check('M-7 listRouterKeys with an owner never selects a foreign key', async () => {

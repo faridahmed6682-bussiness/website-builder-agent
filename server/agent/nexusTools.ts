@@ -2915,7 +2915,8 @@ async function execBuildPage(args: ToolArgs, execCtx?: LiveExecCtx): Promise<Too
     const { text, model } = await chatOnce({
       // B03-H3: server-internal sub-call (turn identity still wins).
       internal: true,
-      ownerKey: ownerKeyForPairing(execCtx?.pairingId ?? null),
+      // C03-M2: absent pairing = absent owner, never bare 'legacy'.
+      ownerKey: execCtx?.pairingId ?? undefined,
       googleSub: execCtx?.googleSub ?? undefined,
       system: 'You are a web designer. Output ONLY a complete single-file HTML page (inline CSS, no external files) for the request below. No markdown fences, no explanation.',
       user: description,
@@ -3741,7 +3742,8 @@ async function execBrowseVision(args: ToolArgs, execCtx?: LiveExecCtx): Promise<
       imageMime: 'image/jpeg',
       chain: visionChain,
       maxTokens: 2000,
-      ownerKey: ownerKeyForPairing(execCtx?.pairingId ?? null),
+      // C03-M2: absent pairing = absent owner, never bare 'legacy'.
+      ownerKey: execCtx?.pairingId ?? undefined,
       googleSub: execCtx?.googleSub ?? undefined,
     });
     let answer = (first.text || '').trim();
@@ -3755,7 +3757,8 @@ async function execBrowseVision(args: ToolArgs, execCtx?: LiveExecCtx): Promise<
         imageMime: 'image/jpeg',
         chain: gemmaVisionChain(),
         maxTokens: 2000,
-        ownerKey: ownerKeyForPairing(execCtx?.pairingId ?? null),
+        // C03-M2: absent pairing = absent owner, never bare 'legacy'.
+        ownerKey: execCtx?.pairingId ?? undefined,
         googleSub: execCtx?.googleSub ?? undefined,
       });
       answer = (retry.text || '').trim();

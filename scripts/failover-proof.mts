@@ -285,15 +285,20 @@ const result = await routeChatCompletion({
 const servedText = await result.response.text();
 console.log('  served model:', result.model, '| provider:', result.provider, '| key:', result.keyName);
 console.log('  provider calls:', calls.filter((c) => c.model).map((c) => `${String(c.model)}@${String(c.key)}`).join(' | '));
-ok('router reaches Gemini despite keyless OpenRouter :free models in catalog', () => {
-  assert.equal(result.provider, 'gemini');
+ok('router reaches a keyed provider despite keyless OpenRouter :free models in catalog', () => {
+  // C03-M3: both Gemini keys are parked by the Hydrogen 429s, so the
+  // parked-only Flash model defers behind the healthy Groq key
+  // instead of burning sends on parked keys.
+  assert.equal(result.provider, 'groq');
   assert.ok(!result.model.endsWith(':free'));
 });
 ok('all keys tried on model 1 before dropping to model 2 (same-model rotation)', () => {
   const hydrogenCalls = calls.filter((c) => c.model === 'gemini-4-hydrogen');
   assert.equal(hydrogenCalls.length, 2, `expected 2 keys tried on hydrogen, got ${String(hydrogenCalls.length)}`);
-  assert.equal(result.model, 'gemini-3.8-flash');
-  assert.ok(servedText.includes('gemini-3.8-flash'));
+  // C03-M3: next served model is the healthy-key Groq model; Flash
+  // (parked keys only) is deferred, not attempted on parked keys.
+  assert.equal(result.model, 'openai/gpt-oss-120b');
+  assert.ok(servedText.includes('groq ok'));
 });
 
 // 5. HTTP-date Retry-After ----------------------------------------------------
@@ -304,7 +309,7 @@ const key = geminiKeys[0];
 assert.ok(key, 'expected a gemini key');
 const httpDate = new Date(Date.now() + 300_000).toUTCString(); // 300 s out
 await recordRouterKeyFailure(key.id, 429, httpDate, 'rate limit');
-const status = (await routerKeyStatus()).find((k) => k.id === key.id);
+const status = (await routerKeyStatus(undefined, undefined, { unfiltered: true }) /* C03-L8: unscoped status fails closed; internal listing is explicit */).find((k) => k.id === key.id);
 assert.ok(status, 'expected routerKeyStatus entry for key');
 console.log('  key cooldown retryInSec for HTTP-date Retry-After (300s):', status.retryInSec);
 ok('HTTP-date Retry-After honoured (~300 s, not the 65 s floor)', () => {
@@ -525,9 +530,11 @@ const KS_ORCH = 'AIzaFAKEKEYSTATEORCH';
   console.log('  budget-run provider calls:', calls.filter((c) => c.model).map((c) => `${String(c.model)}@${String(c.key)}`).join(' | '));
   ok('dailyBudget: router never sends on an at-budget key', () => {
     assert.ok(!calls.some((c) => (c.key || '').startsWith('AIzaFAKEKEYO')), `no call may use AIzaFAKEKEYONE, got ${JSON.stringify(calls)}`);
-    assert.ok(calls.some((c) => (c.key || '').startsWith('AIzaFAKEKEYT')), 'AIzaFAKEKEYTWO must serve instead');
-    assert.equal(budgetResult.model, 'gemini-3.8-flash');
-    assert.ok(budgetText.includes('gemini-3.8-flash'));
+    // C03-M3: AIzaFAKEKEYTWO is still parked from the earlier
+    // Hydrogen 429, so parked-only Gemini models defer behind the
+    // healthy Groq key; the at-budget key is never sent either way.
+    assert.equal(budgetResult.provider, 'groq');
+    assert.ok(budgetText.includes('groq ok'));
   });
 
   // 19. Orchestrator: selectBestKey skips an at-budget key after rehydrate,

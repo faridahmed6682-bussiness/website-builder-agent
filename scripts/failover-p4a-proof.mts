@@ -232,7 +232,7 @@ try {
   });
 
   await check('4c routerKeyStatus shows disabled router key as limited', async () => {
-    const status = await routerKeyStatus();
+    const status = await routerKeyStatus(undefined, undefined, { unfiltered: true }) /* C03-L8: unscoped status fails closed; internal listing is explicit */;
     // Pin the exact key disabled in 4a by its router id — the old
     // fallback passed if ANY other disabled Gemini key was 'limited'.
     const target = status.find((k) => k.id === disabledRouterKeyId);
@@ -261,7 +261,7 @@ try {
     resetKeyStateCacheForTests(); // simulated restart
     const after = await listRouterKeys('groq', { unfiltered: true });
     assert.ok(!after.some((k) => k.key === SECRETS_GROQ_KEY), 'disabled secrets key must stay dropped after restart');
-    const status = await routerKeyStatus();
+    const status = await routerKeyStatus(undefined, undefined, { unfiltered: true }) /* C03-L8: unscoped status fails closed; internal listing is explicit */;
     const entry = status.find((k) => k.source === 'secrets' && k.provider === 'groq');
     assert.ok(entry, 'secrets key must still appear in routerKeyStatus');
     assert.strictEqual(entry.status, 'limited');

@@ -177,10 +177,10 @@ try {
   // In-memory copies: router pool + orchestrator stats
   // -------------------------------------------------------------------------
   await check('M1: recordRouterKeyFailure echoing the env key itself shows no key in routerKeyStatus and persists none', async () => {
-    const envId = (await routerKeyStatus()).find((k) => k.provider === 'gemini' && k.id.startsWith('gemini-env-'))?.id;
+    const envId = (await routerKeyStatus(undefined, undefined, { unfiltered: true }) /* C03-L8: unscoped status fails closed; internal listing is explicit */).find((k) => k.provider === 'gemini' && k.id.startsWith('gemini-env-'))?.id;
     assert.ok(envId, 'env key listed before failure');
     await recordRouterKeyFailure(envId, 500, null, `Gemini 500 bad key ${FAKE_ENV_GEMINI} and ${FAKE_SK_R4}`);
-    const list = await routerKeyStatus();
+    const list = await routerKeyStatus(undefined, undefined, { unfiltered: true }) /* C03-L8: unscoped status fails closed; internal listing is explicit */;
     const env = list.find((k) => k.id === envId);
     assert.ok(env, 'the env key must be listed');
     assert.strictEqual((env.limitLabel || '').includes(FAKE_ENV_GEMINI), false, 'router status must not show the echoed env key');

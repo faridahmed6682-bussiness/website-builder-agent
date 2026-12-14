@@ -562,7 +562,13 @@ export async function hasAnyConfiguredRouterKey(opts?: { ownerKey?: string; goog
         // C02-L1/M2: one masked read (incl. disabled presence);
         // coded failures remembered and rethrown when nothing
         // configured was found — never a false "nothing here".
-        void opts.poolCache;
+        // L6: consult the threaded per-turn cache first (same uid
+        // only); a usable cached row proves configured without a
+        // second pool-doc read. An empty usable list still falls
+        // through to the masked read (disabled/undecryptable
+        // presence counts as configured, B02-M2).
+        if (opts.poolCache && opts.poolCache.googleSub === opts.googleSub
+          && (await opts.poolCache.read(provider as RouterProvider)).length > 0) return true;
         if ((await listMaskedPool(opts.googleSub, provider)).length > 0) return true;
       } catch (err) {
         if (isKeyPoolReadFailed(err) || isKeyPoolDocInvalid(err)) { poolFailure ??= err; continue; }
@@ -922,7 +928,10 @@ async function visibleKeyCountForCap(provider: RouterProvider, ownerKey: string,
 export async function addRouterKeysBulk(provider: RouterProvider, entries: BulkAddEntry[], addedBy?: string | null, googleSub?: string | null): Promise<BulkAddResult[]> {
   const clean = entries.slice(0, 100).map((e) => ({ ...e, value: (e.value || '').trim() }));
   // C02-M7: bare legacy owns nothing — refuse instead of orphaning.
-  if (!googleSub && (!addedBy || addedBy === 'legacy')) {
+  // An absent addedBy is a server-internal/owner-local seed (the HTTP
+  // route always passes an explicit ownerKey, 'legacy' when
+  // cookie-less), so only the explicit legacy stamp is refused.
+  if (!googleSub && addedBy === 'legacy') {
     return clean.map((_e, index) => ({ index, reason: 'Pair this browser or sign in with Google first — keys added without a pairing cannot be kept as yours.' }));
   }
   if (googleSub) {
@@ -981,7 +990,8 @@ async function addRouterKeyInner(provider: RouterProvider, key: string, projectI
   const clean = (key || '').trim();
   if (!clean) throw new Error('Key is empty.');
   if (clean.length > 4096) throw new Error('Key is too long.');
-  if ((projectId || '').trim().length > 64) throw new Error('Project label is too long — use at most 64 characters.');
+  // C02-L4: one label limit on every path (server normalize + pool: 40).
+  if ((projectId || '').trim().length > 40) throw new Error('Project label is too long — use at most 40 characters.');
   // R2-P3-S23-M1: a JSON-pool add must see the keys a failed boot
   // load missed (dedupe + the save snapshot) — recover first, or
   // refuse while the file is unreadable. Pool (googleSub) adds never
@@ -994,7 +1004,10 @@ async function addRouterKeyInner(provider: RouterProvider, key: string, projectI
   // error naming a pool it cannot see. Env copies are visible to
   // everyone, so they still block.
   const callerOwnerKey = addedBy ?? 'legacy';
-  if (!googleSub && callerOwnerKey === 'legacy') {
+  // C02-M7: explicit 'legacy' = cookie-less HTTP caller — refuse
+  // instead of orphaning. Absent addedBy = server-internal/owner
+  // seed into the legacy slot (visible to the owner pairing).
+  if (!googleSub && addedBy === 'legacy') {
     throw new Error('Pair this browser or sign in with Google first — keys added without a pairing cannot be kept as yours.');
   }
   if (keys.some((k) => k.provider === provider && k.key === clean && isRouterKeyVisibleTo(k, callerOwnerKey, googleSub))) {

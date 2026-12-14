@@ -182,6 +182,10 @@ try {
   await releaseKey('gemini', KEY_B, 'holder-x');
 
   // (d) HTTP mount forwards the pin from the POST body.
+  // C03-C1: the mount is identity-scoped — register the owner pairing
+  // and thread it in the body (identity-less loopback fails closed).
+  const { registerPairing: registerKeypinOwner } = await import('../server/agent/pairingRegistry.ts');
+  registerKeypinOwner('keypin-proof-owner');
   const app = express();
   app.use(express.json());
   mountRouter(app);
@@ -204,6 +208,7 @@ try {
         messages: [{ role: 'user', content: 'http pin check' }],
         stream: false,
         pinKeyFingerprint: fpB,
+        ownerKey: 'keypin-proof-owner', // C03-C1 identity-scoped mount
       }),
     });
     assert.equal(httpRes.status, 200, `HTTP mount must answer 200, got ${String(httpRes.status)}`);

@@ -78,7 +78,7 @@ const metered = meterStreamUsage('probe-model-step15', { model: 'probe-model-ste
 const relayed = await metered.text();
 assert.ok(relayed.includes('Hello '), 'metered stream must pass content through unchanged');
 assert.ok(relayed.includes('"prompt_tokens":123'), 'metered stream must pass the usage chunk through unchanged');
-let summary = await routerUsageSummary();
+let summary = await routerUsageSummary(true) /* C03-M11: byModel is owner-only */;
 let row = summary.byModel.find((m) => m.model === 'probe-model-step15');
 assert.ok(row, 'metered model must appear in router usage');
 assert.strictEqual(row.requests, 1, 'one streamed request recorded');
@@ -95,7 +95,7 @@ const sseNoUsage = [
 const metered2 = meterStreamUsage('probe-model-step15-est', { model: 'probe-model-step15-est', messages: [{ role: 'user', content: 'hello there, this is a longer prompt' }] },
   new Response(sseNoUsage, { status: 200, headers: { 'Content-Type': 'text/event-stream' } }));
 await metered2.text();
-summary = await routerUsageSummary();
+summary = await routerUsageSummary(true) /* C03-M11: byModel is owner-only */;
 row = summary.byModel.find((m) => m.model === 'probe-model-step15-est');
 assert.ok(row && row.promptTokens > 0 && row.completionTokens > 0,
   `no-usage fallback must record estimates > 0, got ${JSON.stringify(row)}`);
