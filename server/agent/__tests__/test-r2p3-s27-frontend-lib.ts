@@ -82,11 +82,17 @@ await check('M2: equal-updatedAt differing fallback copy wins; identical keeps I
   const db = await import('../../../src/lib/db');
   const idb = { id: 's', title: 'idb', createdAt: 1, updatedAt: 100, messages: [] };
   const outage = { id: 's', title: 'outage edit', createdAt: 1, updatedAt: 100, messages: [] };
-  assert.strictEqual(db.fallbackSessionWins(outage, idb), true);
+  // Pass3 C20-M8 (annotated pin): equal timestamp + differing content
+  // must NOT overwrite — neither copy is provably newer, so the
+  // stored IDB copy stands. A strictly newer fallback still wins.
+  assert.strictEqual(db.fallbackSessionWins(outage, idb), false);
   assert.strictEqual(db.fallbackSessionWins({ ...idb }, idb), false);
   assert.strictEqual(db.fallbackSessionWins({ ...outage, updatedAt: 99 }, idb), false);
+  assert.strictEqual(db.fallbackSessionWins({ ...outage, updatedAt: 101 }, idb), true);
   const merged = db.mergeFallbackSessions([idb], [outage], []);
-  assert.strictEqual(merged[0]?.title, 'outage edit');
+  assert.strictEqual(merged[0]?.title, 'idb');
+  const mergedNewer = db.mergeFallbackSessions([idb], [{ ...outage, updatedAt: 101 }], []);
+  assert.strictEqual(mergedNewer[0]?.title, 'outage edit');
 });
 
 await check('M2: winners judged against fresh rows; only applied entries cleared', async () => {
@@ -345,7 +351,11 @@ await check('L7: worklet module registers once per context, retries after failur
 // ---- L8: share URL encodes the session id -----------------------------------
 await check('L8: preview share URL encodes a hostile session id', () => {
   const url = buildPreviewShareUrl('https://example.com', '', '../admin?x=1#frag');
-  assert.strictEqual(url, 'https://example.com/projects/..%2Fadmin%3Fx%3D1%23frag/index.html');
+  // Pass3 (annotated pin): the id goes through projectDirStem —
+  // sanitised to a single safe segment + hash suffix, stronger than
+  // percent-encoding (no ../, ? or # can survive at all).
+  assert.match(url ?? '', /^https:\/\/example\.com\/projects\/[A-Za-z0-9_-]+-[0-9a-f]{12}\/index\.html$/);
+  assert.ok(!(url ?? '').includes('..') && !(url ?? '').includes('?') && !(url ?? '').includes('#'));
   assert.strictEqual(
     buildPreviewShareUrl('https://example.com', '', 'session_abc123'),
     'https://example.com/projects/session_abc123/index.html',

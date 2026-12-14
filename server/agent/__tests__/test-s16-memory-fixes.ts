@@ -188,7 +188,7 @@ async function checkAsync(name: string, fn: () => Promise<void>): Promise<void> 
     console.log(`  ok: ${name}`);
   } catch (err) {
     failures.push(`${name}: ${err instanceof Error ? err.message : String(err)}`);
-    console.log(`  FAIL: ${name}`);
+    console.log(`  FAIL: ${name}: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
 
@@ -423,6 +423,13 @@ await checkAsync('F8: a claim during a hung hydrate does not roll back the cloud
     false,
     'no cloud write may land while the hydrate has not loaded yet',
   );
+  // Pass3: mirror loads now run through the per-doc save chain, so
+  // the deferred gets land a tick after init starts — wait for all
+  // six registry loads to be pending before releasing them.
+  for (let i = 0; i < 100 && pending.size < 6; i++) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.equal(pending.size, 6, 'all six registry loads must be pending');
   // Release the loads: a NEWER cloud session-owners record (so the
   // cloud wins the merge), nothing for the other three registries.
   const now = Date.now() + 60_000;

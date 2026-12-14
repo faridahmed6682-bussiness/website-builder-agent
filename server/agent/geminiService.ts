@@ -4583,7 +4583,8 @@ export function modelRepoSourceWriteDenied(relative: string, execCtx?: ToolExecu
  * a path position is refused outright (the shell would expand it past
  * this scan). */
 function commandPathRefusal(cmd: string, baseDir: string, ownerKey: string): string | null {
-  const candidates = new Set<string>();
+  // token -> carries an UNQUOTED glob char (only those expand)
+  const candidates = new Map<string, boolean>();
   // Split on whitespace + shell operators; command substitution and
   // quotes are stripped per word below (the literal path still shows).
   // NOTE: `$` is deliberately NOT a split char — `$HOME/...` must stay
@@ -4593,9 +4594,53 @@ function commandPathRefusal(cmd: string, baseDir: string, ownerKey: string): str
   // B05-H1: normalize as the shell would before tokenizing —
   // quote concatenation anywhere (da''ta/x, .e''nv), backslash
   // escapes (\/etc\/passwd, ..\/..\/data/x).
-  const normalizedCmd = cmd.replace(/['"]/g, '').replace(/\\(.)/g, '$1');
-  for (const raw of normalizedCmd.split(/[\s|;&<>()`]+/)) {
-    if (!raw) continue;
+  // Pass3-merge R5: tokenize quote-AWARE instead of stripping quotes
+  // first. The value is still the unquoted literal (so da''ta/x and
+  // "data/x" are judged as paths), but a glob char inside quotes or
+  // backslash-escaped is literal to the shell and must not refuse a
+  // harmless command — node -e "a ? b : c" was refused for its
+  // quoted '?'. Only UNQUOTED *, ?, [ can expand past this scan.
+  const words: Array<{ text: string; unquotedGlob: boolean }> = [];
+  {
+    let cur = '';
+    let curGlob = false;
+    let quote: "'" | '"' | null = null;
+    const flush = (): void => {
+      if (cur) words.push({ text: cur, unquotedGlob: curGlob });
+      cur = '';
+      curGlob = false;
+    };
+    for (let i = 0; i < cmd.length; i++) {
+      const ch = cmd[i] as string;
+      if (quote === "'") {
+        if (ch === "'") quote = null;
+        else cur += ch;
+        continue;
+      }
+      if (quote === '"') {
+        if (ch === '"') { quote = null; continue; }
+        if (ch === '\\' && i + 1 < cmd.length && '"\\$`'.includes(cmd[i + 1] as string)) {
+          cur += cmd[i + 1];
+          i++;
+          continue;
+        }
+        cur += ch;
+        continue;
+      }
+      if (ch === "'" || ch === '"') { quote = ch; continue; }
+      if (ch === '\\' && i + 1 < cmd.length) {
+        // Escaped char is literal (\/ -> /, \* -> literal *).
+        cur += cmd[i + 1];
+        i++;
+        continue;
+      }
+      if (/[\s|;&<>()`]/.test(ch)) { flush(); continue; }
+      if (ch === '*' || ch === '?' || ch === '[') curGlob = true;
+      cur += ch;
+    }
+    flush();
+  }
+  for (const { text: raw, unquotedGlob } of words) {
     const word = raw.replace(/,+$/, '');
     if (!word) continue;
     if (word.includes('://')) continue; // URL, not a filesystem path
@@ -4605,14 +4650,14 @@ function commandPathRefusal(cmd: string, baseDir: string, ownerKey: string): str
     // Pass3 C05-H2: curl @file / -F f=@file upload spelling — the
     // leading @ is curl syntax, the rest is a filesystem path.
     if (value.startsWith('@')) value = value.slice(1);
-    if (value) candidates.add(value);
+    if (value) candidates.set(value, (candidates.get(value) ?? false) || unquotedGlob);
   }
-  for (const token of candidates) {
+  for (const [token, unquotedGlob] of candidates) {
     // B05-H1 + Pass3 C05-H2: globs expand past the scan. A plain
     // extension glob in the cwd (*.ts) stays allowed; anything that
     // can match a secret basename (*, *.json, [a-z]*.json, r*,
     // da*, *.*) or carries a slash/dot/secret keyword is refused.
-    if (/[*?[]/.test(token)) {
+    if (unquotedGlob && /[*?[]/.test(token)) {
       const safeExtGlob = /^(\*|\[[^\]]+\]\*?)(\.[A-Za-z0-9_-]+)+$/.test(token)
         && !/\.(json|env|pem|key|ya?ml|toml|ini|properties|txt|tfstate|ppk|kdbx|p12|pfx|keystore|jks)$/i.test(token)
         && !/env|data|secret|credential|token/i.test(token);

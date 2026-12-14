@@ -147,13 +147,16 @@ await check('B16-H1/H2/M3 quota partitions, project copies counted, mutex', asyn
   process.chdir(tmp);
   try {
     const saved = await saveGeneratedImage(PNG_1PX, { sessionId: 'sess.1', owner: false, identityKey: 'pairing-a' });
-    assert.ok(saved.fileName.startsWith('image-f-'), saved.fileName);
+    // C22-M5 (annotated pin): no identity tag in the public name —
+    // image-<uuid>.<ext> for free and owner alike; the index carries
+    // the owner/free distinction.
+    assert.match(saved.fileName, /^image-[0-9a-f-]{36}\.png$/, saved.fileName);
     assert.ok(saved.projectPath);
     // L4: project dir uses the shared stem rule (dot -> _ + hash).
     const projDirs = fs.readdirSync(path.join(tmp, 'projects'));
     assert.ok(projDirs[0].startsWith('sess_1-'), projDirs.join(','));
     const ownerSaved = await saveGeneratedImage(PNG_1PX, { sessionId: 'owner-sess', owner: true, identityKey: 'owner' });
-    assert.ok(ownerSaved.fileName.startsWith('image-o-'));
+    assert.match(ownerSaved.fileName, /^image-[0-9a-f-]{36}\.png$/, ownerSaved.fileName);
     // Concurrent saves all land (mutex serialises quota scan+write).
     const many = await Promise.all(Array.from({ length: 6 }, (_, i) =>
       saveGeneratedImage(PNG_1PX, { sessionId: `s${String(i)}`, owner: true, identityKey: `id${String(i)}` })));

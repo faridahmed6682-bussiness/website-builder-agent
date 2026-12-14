@@ -133,9 +133,11 @@ async function main(): Promise<void> {
     assert.equal(timingSafeSecretEqual('', ''), false);
   });
   check('scrubWorkerText removes secret + key material', () => {
-    const scrubbed = scrubWorkerText(`boom ${DUMMY_SECRET} and Bearer abcdefghij`, DUMMY_SECRET);
+    const scrubbed = scrubWorkerText(`boom ${DUMMY_SECRET} and Bearer abcdefghij0123456789`, DUMMY_SECRET);
     assert(!scrubbed.includes(DUMMY_SECRET));
-    assert(!scrubbed.includes('abcdefghij'));
+    // Opaque (digit-bearing) Bearer tokens scrub; a short alpha-only
+    // word after Bearer is prose and survives by design (B23-M5).
+    assert(!scrubbed.includes('abcdefghij0123456789'));
   });
   check('M3: scrub covers sbp_/sk_live_/sentry/railway/jwt shapes, keeps ordinary text + bare UUID', () => {
     const shapes = [

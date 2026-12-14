@@ -52,6 +52,11 @@ export const KEY_MATERIAL_RE = new RegExp([
   String.raw`(?<![A-Za-z0-9_-])(?:x-goog-api-key|x-api-key|x-auth-token|x-auth|x-session-id|x-csrf-token|x-access-token)\\?["']?(?:\s*[:=]\s*|\s+)\\?["']?` + PLACEHOLDER + OPAQUE,
   String.raw`(?<![A-Za-z0-9_-])Bearer\s+` + PLACEHOLDER + String.raw`(?=[^\s\\"',;]*[0-9\-_./+=]|[^\s\\"',;]{16,})[^\s\\"',;]{4,}`,
   String.raw`(?<![A-Za-z0-9_-])Basic\s+(?=[A-Za-z0-9+/=]*[0-9+/=])[A-Za-z0-9+/=]{8,}`,
+  // Sentry-style DSN (hex public key as username): the WHOLE url
+  // goes, host included — this arm must precede the userinfo arms
+  // below, which would otherwise consume only scheme+key and leave
+  // the ingest host/project id behind.
+  String.raw`https?:\/\/[A-Fa-f0-9]{16,}@[^\s/'"<>]+`,
   // URL userinfo (empty user allowed: redis://:pass@host) and
   // token-as-username (https://<long-opaque>@github.com/…).
   String.raw`(?<![A-Za-z0-9+.-])[a-z][a-z0-9+.-]*://[^\s/'"<>@:]*:[^\s/'"<>@]+@`,
@@ -67,7 +72,6 @@ export const KEY_MATERIAL_RE = new RegExp([
   String.raw`(?<![A-Za-z0-9_-])1\/\/0[A-Za-z0-9_-]{10,}`,
   String.raw`\b\d{8,10}:[A-Za-z0-9_-]{35}\b`,
   String.raw`(?<![A-Za-z0-9_-])[MN][A-Za-z0-9_-]{23,}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}`,
-  String.raw`https?:\/\/[A-Fa-f0-9]{16,}@[^\s/'"<>]+`,
   String.raw`eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`,
   String.raw`railway[^\s]{0,30}?token\\?["']?\s*[:=]\s*\\?["']?[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}`,
   // Short password/passphrase values (C23-L5): quoted 4+ chars.

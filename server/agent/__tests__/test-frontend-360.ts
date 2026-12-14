@@ -52,7 +52,7 @@
 //   R4 N2 four more unpadded text controls + three error-bubble links get py-1/py-1.5
 //   R4 N3 SecretsModal per-key Test is py-1.5 (27px, was 23px)
 //   R4 N4 LiveBrowserPanel recent-address rows get py-1 (24.5px)
-//   R4 N5 live proof pins the real sizes: Send 32x32, VoiceCall 40x36 below sm
+//   R4 N5 live proof pins the real sizes: Send 40x40 (deliberate R2 design), VoiceCall 40x36 below sm
 //   F6  preview console docked at the very bottom as a thin collapsed
 //       bar (h-8): collapsed by default, expandable only by tapping
 //       the toggle, in-flow so it shrinks the preview instead of
@@ -446,8 +446,10 @@ check('M69: header budget fits at 360px', () => {
   const toggleGapPx = tokenPx(header, /flex items-center gap-([\d.]+) px-[\d.]+ min-h-10 rounded-md text-xs/, 'toggle button gap');
   const togglePadPx = tokenPx(header, /flex items-center gap-[\d.]+ px-([\d.]+) min-h-10 rounded-md text-xs/, 'toggle button px');
   const toggleIconPx = tokenPx(header, /<Code2 className="w-([\d.]+) h-[\d.]+"/, 'Code icon width');
-  const codeLabel = header.match(/<span>(Code)<\/span>/)?.[1];
-  const historyLabel = header.match(/<span>(History)<\/span>/)?.[1];
+  // Pass3 Bengali-first labels (annotated pin): কোড / ইতিহাস / রপ্তানি
+  // replaced Code / History / Export in the Artifacts header.
+  const codeLabel = header.match(/<span>(কোড)<\/span>/)?.[1];
+  const historyLabel = header.match(/<span>(ইতিহাস)<\/span>/)?.[1];
   assert.ok(codeLabel && historyLabel, 'toggle labels must exist in source');
   const toggleBtnPx = 2 * togglePadPx + toggleIconPx + toggleGapPx;
   const toggleContainerPx = 2 * tokenPx(header, /bg-\[#111214\] p-([\d.]+) rounded-lg/, 'toggle container padding');
@@ -460,7 +462,7 @@ check('M69: header budget fits at 360px', () => {
   const exportGapPx = tokenPx(header, /inline-flex items-center gap-([\d.]+) px-[\d.]+ py-[\d.]+ rounded-lg text-xs/, 'Export gap');
   const exportPadPx = tokenPx(header, /inline-flex items-center gap-[\d.]+ px-([\d.]+) py-[\d.]+ rounded-lg text-xs/, 'Export px');
   const exportIconPx = tokenPx(header, /<ChevronDown className="w-([\d.]+) h-[\d.]+[^"]*"/, 'Export chevron width');
-  const exportLabel = header.match(/<span>(Export)<\/span>/)?.[1];
+  const exportLabel = header.match(/<span>(রপ্তানি)<\/span>/)?.[1];
   assert.ok(exportLabel, 'Export label must exist in source');
   const exportPx = 2 * exportPadPx + exportGapPx + exportLabel.length * 6 + exportIconPx;
   // Gaps: header justify-between gap-2 (left group <-> right group) +
@@ -468,7 +470,7 @@ check('M69: header budget fits at 360px', () => {
   const headerGapPx = tokenPx(header, /justify-between gap-([\d.]+)/, 'header gap');
   const rightGapPx = tokenPx(header, /flex items-center gap-([\d.]+) relative shrink-0/, 'right group gap');
   const fixedPx = togglePx + refreshPx + exportPx + headerGapPx + rightGapPx;
-  assert.strictEqual(fixedPx, 266);
+  assert.strictEqual(fixedPx, 260); // Bengali labels: (3+6+7) chars vs (4+7+6) before, -6px at 6px/char
   assert.ok(fits(fixedPx, availablePx, 0), `M69 budget must fit: ${String(fixedPx)} > 336`);
   // Conditional History count badge ("· N", text-[11px]) adds at most
   // one toggle gap plus 5 chars ("· 123") — the budget still fits then.

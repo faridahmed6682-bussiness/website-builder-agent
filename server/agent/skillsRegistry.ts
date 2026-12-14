@@ -8056,7 +8056,11 @@ const BENGALI_CORE_TRIGGERS: Record<string, string[]> = {
   'applet-seo': ['এসইও', 'গুগলে আসবে'],
   'image-generation': ['ছবি বানাও', 'ছবি তৈরি', 'ব্যানার', 'image generation', 'generate image'],
   'bd-business-frontend': ['বুকিং', 'সেলুন', 'ব্যবসা', 'booking'],
-  'bd-blog-frontend': ['ব্লগ', 'blog'],
+  // Pass3-merge R5: build-intent phrases — bare ব্লগ/blog stay weak on
+  // chat (BARE_NOUN_CORE_TRIGGERS), but "আমার ব্লগ বানাও" is a build
+  // request and must preload the blog skill.
+  'bd-blog-frontend': ['ব্লগ', 'blog', 'ব্লগ বানাও', 'ব্লগ ওয়েবসাইট', 'blog website', 'build a blog'],
+  'bd-media-frontend': ['গ্যালারি', 'gallery', 'ছবির গ্যালারি', 'গ্যালারি বানাও', 'photo gallery', 'gallery website'],
   // C21-M3: Bengali + plain-English domain vocabulary for the top
   // build intents (only 9/670 skills had any Bengali trigger).
   'auth-integration-engineer': ['লগইন', 'লগইন সিস্টেম', 'সাইন ইন', 'login page', 'login system'],
@@ -8073,7 +8077,7 @@ const BENGALI_CORE_TRIGGERS: Record<string, string[]> = {
 };
 // C21-M3: bare core nouns over-fire on non-build chat ("আমার দোকানের
 // হিসাব", "অর্ডার ট্র্যাক করো") — on chat turns they score weakly.
-const BARE_NOUN_CORE_TRIGGERS = new Set(['দোকান', 'শপ', 'পণ্য', 'অর্ডার', 'ব্যবসা', 'ব্লগ', 'blog']);
+const BARE_NOUN_CORE_TRIGGERS = new Set(['দোকান', 'শপ', 'পণ্য', 'অর্ডার', 'ব্যবসা', 'ব্লগ', 'blog', 'গ্যালারি', 'gallery']);
 for (const skill of CODING_SKILLS_REGISTRY) {
   skill.triggers = [...new Set(skill.triggers.map((t) => t.trim()).filter(Boolean))]
     .filter((t) => t.includes(' ') || t.includes('-') || !GENERIC_TRIGGERS.has(t.toLowerCase()));

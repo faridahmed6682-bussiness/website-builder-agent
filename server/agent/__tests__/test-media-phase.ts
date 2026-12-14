@@ -272,6 +272,9 @@ try {
   assert.ok(galleryJs && galleryCss, 'gallery.js + gallery.css in GALLERY_FILES');
   fs.writeFileSync(path.join(sessionDir, 'gallery.js'), galleryJs.html);
   fs.writeFileSync(path.join(sessionDir, 'gallery.css'), galleryCss.html);
+  // Pass3 C17-M2: loopback verify targets must be on THIS server's
+  // port — declare 8787 as the server port for the stub base.
+  process.env.PORT = '8787';
   const verifyBase = 'http://localhost:8787';
   const goodRes = await executeServerTool(
     'verify_live_preview',
