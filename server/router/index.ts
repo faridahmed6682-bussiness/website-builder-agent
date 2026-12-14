@@ -835,7 +835,8 @@ export async function routerUsageSummary(includeByKey = false): Promise<{
   costUsd: 0;
 }> {
   await loadUsage();
-  const byModel = !includeByKey ? [] : [...usageByModel.entries()]
+  // SEC-L2 gates byKey only; byModel aggregates are not per-key data.
+  const byModel = [...usageByModel.entries()]
     .map(([model, u]) => ({ model, requests: u.requests, promptTokens: u.promptTokens, completionTokens: u.completionTokens, totalTokens: u.promptTokens + u.completionTokens, estimated: u.estimated }))
     .sort((a, b) => b.totalTokens - a.totalTokens);
   const byKey = includeByKey
@@ -1283,7 +1284,6 @@ async function routeChatCompletionInner(reqIn: RouterChatRequest): Promise<Route
   };
   let sends = 0;
   const MAX_ROUTE_SENDS = 24;
-  for (let pass = 0; pass < 2; pass++) {
   for (let modelIdx = 0; modelIdx < ordered.length; modelIdx++) {
     if (sends >= MAX_ROUTE_SENDS) break;
     throwIfCallerAborted();
@@ -1350,8 +1350,11 @@ async function routeChatCompletionInner(reqIn: RouterChatRequest): Promise<Route
     const notSibling = pinnedOrdered.filter((k) => !excluded.has(keyFingerprint(k.key)));
     const healthyKeys = notSibling.filter((k) => k.cooldownUntil <= Date.now());
     const parkedKeys = notSibling.filter((k) => k.cooldownUntil > Date.now());
-    // Parked keys only in pass 2, after every healthy key/model.
-    const orderedKeys = pass === 0 ? healthyKeys : parkedKeys;
+    // Parked keys are last resort on THIS model before dropping to the
+    // next model (p9f) — a 429 parks the key for the model that
+    // rejected it, the next Gemini model may still serve on it, and
+    // Gemini-first ordering must not jump to another provider first.
+    const orderedKeys = [...healthyKeys, ...parkedKeys];
     if (!orderedKeys.length) continue;
     for (let keyIdx = 0; keyIdx < orderedKeys.length; keyIdx++) {
       throwIfCallerAborted();
@@ -1661,7 +1664,6 @@ async function routeChatCompletionInner(reqIn: RouterChatRequest): Promise<Route
         if (isTimeout && modelIdx + 1 < ordered.length) break;
       }
     }
-  }
   }
   // F11: no model was ever attempted because every model was skipped
   // on a pool-read failure — say so honestly instead of throwing the

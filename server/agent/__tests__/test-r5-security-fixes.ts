@@ -269,7 +269,7 @@ try {
     try {
       let thrown: unknown;
       try {
-        await chatOnce({ user: 'hi', chain: ['fake-model-r5'], timeoutMs: 5000 });
+        await chatOnce({ internal: true, user: 'hi', chain: ['fake-model-r5'], timeoutMs: 5000 });
       } catch (err: unknown) {
         thrown = err;
       }

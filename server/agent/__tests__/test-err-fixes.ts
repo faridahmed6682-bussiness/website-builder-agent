@@ -220,7 +220,7 @@ await check('chatOnce with an already-aborted signal rejects fast and fetches no
     const started = Date.now();
     let thrown: unknown = null;
     try {
-      await chatOnce({ user: 'hi', chain: ['gemini-3.8-flash'], timeoutMs: 5000, signal: AbortSignal.abort() });
+      await chatOnce({ internal: true, user: 'hi', chain: ['gemini-3.8-flash'], timeoutMs: 5000, signal: AbortSignal.abort() });
     } catch (err) {
       thrown = err;
     }
@@ -266,7 +266,7 @@ await check('chatOnce timeout aborts the in-flight router call (5 s)', async () 
     const started = Date.now();
     let thrown: unknown = null;
     try {
-      await chatOnce({ user: 'hi', chain: ['gemini-3.8-flash'], timeoutMs: 5000 });
+      await chatOnce({ internal: true, user: 'hi', chain: ['gemini-3.8-flash'], timeoutMs: 5000 });
     } catch (err) {
       thrown = err;
     }
@@ -303,7 +303,7 @@ await check('R2-P1-S03-L3: embedded router timeout is a plain Error, not AbortEr
   try {
     let thrown: unknown = null;
     try {
-      await chatOnce({ user: 'hi', chain: ['gemini-3.8-flash'], timeoutMs: 5000 });
+      await chatOnce({ internal: true, user: 'hi', chain: ['gemini-3.8-flash'], timeoutMs: 5000 });
     } catch (err) {
       thrown = err;
     }
@@ -335,7 +335,7 @@ await check('R2-P1-S03-L3 (negative control): a real caller abort still surfaces
   try {
     let thrown: unknown = null;
     try {
-      await chatOnce({ user: 'hi', chain: ['gemini-3.8-flash'], timeoutMs: 5000, signal: AbortSignal.abort() });
+      await chatOnce({ internal: true, user: 'hi', chain: ['gemini-3.8-flash'], timeoutMs: 5000, signal: AbortSignal.abort() });
     } catch (err) {
       thrown = err;
     }

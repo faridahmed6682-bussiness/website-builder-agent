@@ -714,7 +714,7 @@ await check('ORC-M7: second transport failure throws instead of looping the chai
   }) as typeof fetch;
   try {
     await assert.rejects(
-      () => chatOnce({ user: 'hi', chain: ['model-a', 'model-b', 'model-c'], timeoutMs: 5000 }),
+      () => chatOnce({ internal: true, user: 'hi', chain: ['model-a', 'model-b', 'model-c'], timeoutMs: 5000 }),
       /fetch failed/,
     );
     assert.equal(fetchCalls, 2, `exactly 2 attempts before throwing, got ${fetchCalls}`);
@@ -737,7 +737,7 @@ await check('ORC-M7: overall chain deadline stops the chain (faked clock)', asyn
   }) as typeof fetch;
   try {
     await assert.rejects(
-      () => chatOnce({ user: 'hi', chain: ['model-a', 'model-b', 'model-c'], timeoutMs: 5000 }),
+      () => chatOnce({ internal: true, user: 'hi', chain: ['model-a', 'model-b', 'model-c'], timeoutMs: 5000 }),
       /deadline spent/i,
     );
     assert.equal(fetchCalls, 1, `deadline must stop the chain after the first attempt, got ${fetchCalls}`);
@@ -760,7 +760,7 @@ await check('R2-P1-S03-L1: 402 and provider 408 fail over to the next model inst
     return new Response(JSON.stringify({ choices: [{ message: { content: 'third model answered' } }] }), { status: 200 });
   }) as typeof fetch;
   try {
-    const out = await chatOnce({ user: 'hi', chain: ['model-a', 'model-b', 'model-c'], timeoutMs: 5000 });
+    const out = await chatOnce({ internal: true, user: 'hi', chain: ['model-a', 'model-b', 'model-c'], timeoutMs: 5000 });
     assert.strictEqual(out.model, 'model-c');
     assert.strictEqual(out.text, 'third model answered');
     assert.equal(fetchCalls, 3, `expected 3 attempts, got ${fetchCalls}`);
@@ -785,7 +785,7 @@ await check('R2-P1-S03-L2: request-shaped 400 fails fast without walking the cha
   }) as typeof fetch;
   try {
     await assert.rejects(
-      () => chatOnce({ user: 'hi', chain: ['model-l2a', 'model-l2b'], timeoutMs: 5000 }),
+      () => chatOnce({ internal: true, user: 'hi', chain: ['model-l2a', 'model-l2b'], timeoutMs: 5000 }),
       /LLM request rejected \(HTTP 400\)/,
     );
     assert.equal(fetchCalls, 1, `a request-fault 400 must fail fast after the first attempt, got ${fetchCalls}`);
@@ -811,7 +811,7 @@ await check('R2-P1-S03-L2 (negative control): model-fault 400 still walks to the
     return new Response(JSON.stringify({ choices: [{ message: { content: 'second model answered' } }] }), { status: 200 });
   }) as typeof fetch;
   try {
-    const out = await chatOnce({ user: 'hi', chain: ['model-a', 'model-b'], timeoutMs: 5000 });
+    const out = await chatOnce({ internal: true, user: 'hi', chain: ['model-a', 'model-b'], timeoutMs: 5000 });
     assert.strictEqual(out.model, 'model-b');
     assert.strictEqual(out.text, 'second model answered');
     assert.equal(fetchCalls, 2, `expected 2 attempts, got ${fetchCalls}`);
@@ -842,7 +842,7 @@ await check('R2-P1-S03-L4: reasoning-effort 400 retry counts one attempt per mod
     // 20 attempts and trip the 20 RPM self-throttle (unhealthy);
     // one count per call records 10 and stays healthy.
     for (let i = 0; i < 10; i++) {
-      const out = await chatOnce({ user: 'hi', chain: ['test-or-model:free'], reasoningEffort: 'high', timeoutMs: 5000 });
+      const out = await chatOnce({ internal: true, user: 'hi', chain: ['test-or-model:free'], reasoningEffort: 'high', timeoutMs: 5000 });
       assert.strictEqual(out.text, 'answered');
     }
     assert.equal(fetchCalls, 20, `expected 20 fetches (10 x effort-400 + retry), got ${fetchCalls}`);

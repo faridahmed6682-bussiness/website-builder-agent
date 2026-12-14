@@ -108,7 +108,7 @@ await check('M1: embedded failover never leaves the caller chain (no Hydrogen)',
   handler = async (model) => (model === 'gemini-3.5-flash-lite'
     ? new Response(JSON.stringify({ error: { message: 'model not found' } }), { status: 404 })
     : okJson('from-flash'));
-  const out = await llm.chatOnce({ user: 'hi', chain: ['gemini-3.5-flash-lite', 'gemini-3.8-flash'], timeoutMs: 10000 });
+  const out = await llm.chatOnce({ internal: true, user: 'hi', chain: ['gemini-3.5-flash-lite', 'gemini-3.8-flash'], timeoutMs: 10000 });
   assert.strictEqual(out.text, 'from-flash');
   assert.strictEqual(out.model, 'gemini-3.8-flash');
   assert.deepStrictEqual(fetchedModels, ['gemini-3.5-flash-lite', 'gemini-3.8-flash'],
@@ -119,7 +119,7 @@ await check('M1: embedded failover never leaves the caller chain (no Hydrogen)',
 await check('M2: empty embedded reply fails over and records a model failure', async () => {
   fetchedModels.length = 0;
   handler = async (model) => (model === 'gemini-3.6-flash' ? okJson('   ') : okJson('real-answer'));
-  const out = await llm.chatOnce({ user: 'hi', chain: ['gemini-3.6-flash', 'gemini-3.1-flash-lite'], timeoutMs: 10000 });
+  const out = await llm.chatOnce({ internal: true, user: 'hi', chain: ['gemini-3.6-flash', 'gemini-3.1-flash-lite'], timeoutMs: 10000 });
   assert.strictEqual(out.text, 'real-answer');
   assert.deepStrictEqual(fetchedModels, ['gemini-3.6-flash', 'gemini-3.1-flash-lite']);
   const row = modelChain.modelChainStatus().find((e) => e.model === 'gemini-3.6-flash');
@@ -131,7 +131,7 @@ await check('M2: unparseable embedded reply fails over', async () => {
   handler = async (model) => (model === 'gemini-3.1-flash-lite'
     ? new Response('not json at all', { status: 200 })
     : okJson('parsed-answer'));
-  const out = await llm.chatOnce({ user: 'hi', chain: ['gemini-3.1-flash-lite', 'gemini-3.8-flash'], timeoutMs: 10000 });
+  const out = await llm.chatOnce({ internal: true, user: 'hi', chain: ['gemini-3.1-flash-lite', 'gemini-3.8-flash'], timeoutMs: 10000 });
   assert.strictEqual(out.text, 'parsed-answer');
   assert.deepStrictEqual(fetchedModels, ['gemini-3.1-flash-lite', 'gemini-3.8-flash']);
 });
@@ -141,7 +141,7 @@ await check('M3: hung first embedded attempt fails over within timeoutMs', async
   fetchedModels.length = 0;
   handler = (model, init) => (model === 'gemini-3.8-flash' ? hangUntilAbort(model, init) : Promise.resolve(okJson('second-model')));
   const started = Date.now();
-  const out = await llm.chatOnce({ user: 'hi', chain: ['gemini-3.8-flash', 'gemini-3.6-flash'], timeoutMs: 3000 });
+  const out = await llm.chatOnce({ internal: true, user: 'hi', chain: ['gemini-3.8-flash', 'gemini-3.6-flash'], timeoutMs: 3000 });
   const elapsed = Date.now() - started;
   assert.strictEqual(out.text, 'second-model');
   assert.ok(elapsed < 3000, `failover must fit the 3000ms budget, took ${String(elapsed)}ms`);
@@ -154,7 +154,7 @@ await check('L3: pre-aborted embedded call fetches nothing', async () => {
   handler = async () => okJson('should-not-run');
   let thrown: unknown = null;
   try {
-    await llm.chatOnce({ user: 'hi', chain: ['gemini-3.8-flash'], timeoutMs: 5000, signal: AbortSignal.abort() });
+    await llm.chatOnce({ internal: true, user: 'hi', chain: ['gemini-3.8-flash'], timeoutMs: 5000, signal: AbortSignal.abort() });
   } catch (err) { thrown = err; }
   assert.ok(thrown !== null && typeof thrown === 'object' && (thrown as { name?: string }).name === 'AbortError', 'caller abort must surface as AbortError');
   assert.deepStrictEqual(fetchedModels, [], 'no provider fetch may run for a pre-aborted call');
@@ -195,7 +195,7 @@ await check('L7: ECONNRESET/socket-hang-up fails over and records a failure', as
     if (model === 'ext-a') throw new Error('read ECONNRESET socket hang up');
     return okJson('ext-answer');
   };
-  const out = await llm.chatOnce({ user: 'hi', chain: ['ext-a', 'ext-b'], timeoutMs: 5000 });
+  const out = await llm.chatOnce({ internal: true, user: 'hi', chain: ['ext-a', 'ext-b'], timeoutMs: 5000 });
   assert.strictEqual(out.text, 'ext-answer');
   assert.deepStrictEqual(fetchedModels, ['ext-a', 'ext-b']);
   const row = modelChain.modelChainStatus().find((e) => e.model === 'ext-a');
@@ -211,7 +211,7 @@ await check('L2: stalled external body is bounded by the attempt budget', async 
     return okJson('after-stall');
   };
   const started = Date.now();
-  const out = await llm.chatOnce({ user: 'hi', chain: ['ext-c', 'ext-d'], timeoutMs: 800, overallTimeoutMs: 6000 });
+  const out = await llm.chatOnce({ internal: true, user: 'hi', chain: ['ext-c', 'ext-d'], timeoutMs: 800, overallTimeoutMs: 6000 });
   const elapsed = Date.now() - started;
   assert.strictEqual(out.text, 'after-stall');
   assert.ok(elapsed < 3000, `body stall must end at the 800ms attempt bound, took ${String(elapsed)}ms`);
@@ -223,7 +223,7 @@ await check('L1: overallTimeoutMs caps the whole external chain', async () => {
   const started = Date.now();
   let thrown: unknown = null;
   try {
-    await llm.chatOnce({ user: 'hi', chain: ['ext-e', 'ext-f', 'ext-g'], timeoutMs: 1000, overallTimeoutMs: 1500 });
+    await llm.chatOnce({ internal: true, user: 'hi', chain: ['ext-e', 'ext-f', 'ext-g'], timeoutMs: 1000, overallTimeoutMs: 1500 });
   } catch (err) { thrown = err; }
   const elapsed = Date.now() - started;
   assert.ok(thrown instanceof Error, 'the capped chain must throw');
@@ -236,7 +236,7 @@ await check('L3: pre-aborted external call fetches nothing', async () => {
   handler = async () => okJson('should-not-run');
   let thrown: unknown = null;
   try {
-    await llm.chatOnce({ user: 'hi', chain: ['ext-h'], timeoutMs: 5000, signal: AbortSignal.abort() });
+    await llm.chatOnce({ internal: true, user: 'hi', chain: ['ext-h'], timeoutMs: 5000, signal: AbortSignal.abort() });
   } catch (err) { thrown = err; }
   assert.ok(thrown !== null && typeof thrown === 'object' && (thrown as { name?: string }).name === 'AbortError', 'caller abort must surface as AbortError');
   assert.deepStrictEqual(fetchedModels, [], 'no fetch may run for a pre-aborted external call');

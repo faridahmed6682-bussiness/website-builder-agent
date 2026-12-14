@@ -451,7 +451,11 @@ export async function chatOnce(rawOpts: ChatOnceOptions): Promise<{ text: string
   const useEmbeddedRouter = !baseUrl || !apiKey || !externalAllowed;
   const maxTokens = Math.max(1, Math.min(128_000, Math.floor(opts.maxTokens || 4000)));
   const rawChain = [...new Set(opts.chain?.length ? opts.chain : chatChain())];
-  const chain = rawChain.filter((m) => m.startsWith('auto:') || isExplicitModelAdmissible(m));
+  // B03 admissibility gates the EMBEDDED router only; external
+  // FreeLLMAPI ids are that router's own namespace (auto:*/ext-*).
+  const chain = useEmbeddedRouter
+    ? rawChain.filter((m) => m.startsWith('auto:') || isExplicitModelAdmissible(m))
+    : rawChain;
   // R2-P2-S03-L1: the 5 s floor applies only to the default — an
   // explicit smaller timeoutMs is a deadline-capped caller's remaining
   // budget and is honoured as given.

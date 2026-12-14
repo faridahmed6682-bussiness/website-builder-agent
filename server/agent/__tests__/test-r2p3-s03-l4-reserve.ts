@@ -54,8 +54,8 @@ globalThis.fetch = (async (_url: unknown, init?: { body?: string }) => {
     { status: 200, headers: { 'Content-Type': 'application/json' } });
 }) as typeof fetch;
 
-const callA = llm.chatOnce({ user: 'hi', chain: ['gemini-3.8-flash'], timeoutMs: 30000 });
-const callB = llm.chatOnce({ user: 'hi', chain: ['gemini-3.6-flash'], timeoutMs: 30000 });
+const callA = llm.chatOnce({ internal: true, user: 'hi', chain: ['gemini-3.8-flash'], timeoutMs: 30000 });
+const callB = llm.chatOnce({ internal: true, user: 'hi', chain: ['gemini-3.6-flash'], timeoutMs: 30000 });
 // One settles (the budget loser throws) while the winner hangs in fetch.
 const first = await Promise.race([
   callA.then(() => 'A' as const, () => 'A' as const),

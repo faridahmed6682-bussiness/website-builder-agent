@@ -82,27 +82,27 @@ const isHealthyInStatus = (id: string): boolean =>
 
 // --- H1: capped / 404-parked models re-enter chains on the next day ---
 await check('H1: capped and 404-parked models recover next day with no attempt in between', () => {
-  setCatalogIdsForTests(['r5-capped-model', 'r5-control-model']);
+  setCatalogIdsForTests(['r5-capped-model:free', 'gemini-9.9-flash']);
   try {
-    assert.equal(inChain('r5-capped-model'), true, 'capped model starts in chain');
-    assert.equal(inChain('r5-control-model'), true, 'control model starts in chain');
+    assert.equal(inChain('r5-capped-model:free'), true, 'capped model starts in chain');
+    assert.equal(inChain('gemini-9.9-flash'), true, 'control model starts in chain');
     // Hit the 50/day cap for the test provider (dailyCap 50). S04 M5:
     // caps count SERVED requests, not attempts — bare noteModelAttempt
     // calls no longer trip the cap (timeouts / 5xx must not burn the
     // daily budget), so the cap is reached with 50 served successes.
-    for (let i = 0; i < 50; i++) recordModelSuccess('r5-capped-model');
-    assert.equal(inChain('r5-capped-model'), false, 'capped model leaves the chain on day 1');
-    assert.equal(inChain('r5-control-model'), true, 'control stays in the chain on day 1');
+    for (let i = 0; i < 50; i++) recordModelSuccess('r5-capped-model:free');
+    assert.equal(inChain('r5-capped-model:free'), false, 'capped model leaves the chain on day 1');
+    assert.equal(inChain('gemini-9.9-flash'), true, 'control stays in the chain on day 1');
     // 404-park the control model ("dead for the day").
-    recordModelFailure('r5-control-model', 404);
-    assert.equal(inChain('r5-control-model'), false, '404-parked model leaves the chain on day 1');
+    recordModelFailure('gemini-9.9-flash', 404);
+    assert.equal(inChain('gemini-9.9-flash'), false, '404-parked model leaves the chain on day 1');
     // Advance 26h -> next UTC day. NO attempt/record call for either
     // model (the router can only attempt models already in the chain).
     fakeNow += 26 * 3600 * 1000;
-    assert.equal(inChain('r5-capped-model'), true, 'capped model is back in the chain on day 2');
-    assert.equal(inChain('r5-control-model'), true, '404-parked model is back in the chain on day 2');
-    assert.equal(isHealthyInStatus('r5-capped-model'), true, 'status reports the capped model healthy on day 2');
-    assert.equal(isHealthyInStatus('r5-control-model'), true, 'status reports the 404-parked model healthy on day 2');
+    assert.equal(inChain('r5-capped-model:free'), true, 'capped model is back in the chain on day 2');
+    assert.equal(inChain('gemini-9.9-flash'), true, '404-parked model is back in the chain on day 2');
+    assert.equal(isHealthyInStatus('r5-capped-model:free'), true, 'status reports the capped model healthy on day 2');
+    assert.equal(isHealthyInStatus('gemini-9.9-flash'), true, 'status reports the 404-parked model healthy on day 2');
   } finally {
     setCatalogIdsForTests(null);
   }
@@ -114,14 +114,14 @@ await check('H1: a still-valid RPD park survives the UTC day rollover until midn
   // the next UTC day — 15h later the UTC day has rolled but the
   // Pacific day has not.
   fakeNow = Date.parse('2026-12-03T10:00:00Z');
-  setCatalogIdsForTests(['r5-rpd-model']);
+  setCatalogIdsForTests(['r5-rpd-model:free']);
   try {
-    recordModelFailure('r5-rpd-model', 429, null, 'quota exceeded: requests per day');
-    assert.equal(inChain('r5-rpd-model'), false, 'RPD-parked model leaves the chain');
+    recordModelFailure('r5-rpd-model:free', 429, null, 'quota exceeded: requests per day');
+    assert.equal(inChain('r5-rpd-model:free'), false, 'RPD-parked model leaves the chain');
     fakeNow += 15 * 3600 * 1000; // 2026-12-04T01:00Z, still 2026-12-03 Pacific
-    assert.equal(inChain('r5-rpd-model'), false, 'RPD park still holds before midnight Pacific');
+    assert.equal(inChain('r5-rpd-model:free'), false, 'RPD park still holds before midnight Pacific');
     fakeNow += 11 * 3600 * 1000; // 2026-12-04T12:00Z, past midnight Pacific
-    assert.equal(inChain('r5-rpd-model'), true, 'RPD-parked model is back after midnight Pacific');
+    assert.equal(inChain('r5-rpd-model:free'), true, 'RPD-parked model is back after midnight Pacific');
   } finally {
     setCatalogIdsForTests(null);
   }

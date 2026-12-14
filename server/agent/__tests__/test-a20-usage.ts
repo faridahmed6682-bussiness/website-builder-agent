@@ -158,7 +158,7 @@ await check('M91: chatOnce 401 moves to the next model instead of aborting', asy
   try {
     process.env.FREE_LLM_API_URL = 'https://fake-freellm.example';
     process.env.FREE_LLM_API_KEY = 'fake-key';
-    const out = await llm.chatOnce({ user: 'hi', chain: ['model-a', 'model-b'] });
+    const out = await llm.chatOnce({ internal: true, user: 'hi', chain: ['model-a', 'model-b'] });
     assert.strictEqual(out.model, 'model-b');
     assert.strictEqual(out.text, 'second model answered');
     assert.strictEqual(calls, 2);
