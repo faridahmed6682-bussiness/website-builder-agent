@@ -333,11 +333,34 @@ try {
   // Live catalog rows may be unselectable for a keyless visitor; seed
   // the persisted coder setting (the same store the dropdown writes)
   // and reload so the longest short label is on the button.
+  // Pass3 C08-M5: live-call mode is gated on holding an own Gemini
+  // key — seed one dummy local key (never sent; no call is started)
+  // so the Phone toggle can enter live mode for the geometry check.
+  await evalJs(`localStorage.setItem('nexus_api_keys_pool', JSON.stringify([{ id: 'proof-key', apiKey: 'proof-dummy-key', provider: 'gemini', name: 'Proof', model: 'gemini-3.8-flash', isActive: true }])); 'ok'`);
+  // Pass3 C26-M4: Artifacts is empty-state-only without a session —
+  // seed one IndexedDB session (the store App loads latest from) so
+  // the M69 header/Export geometry below has a real session scope.
+  await evalJs(`new Promise((resolve, reject) => {
+    const req = indexedDB.open('nexus_ai_studio_db');
+    req.onsuccess = () => {
+      const db = req.result;
+      const tx = db.transaction('sessions', 'readwrite');
+      tx.objectStore('sessions').put({ id: 'session_proof360', title: 'Proof', createdAt: Date.now(), updatedAt: Date.now(), messages: [], mode: 'general' });
+      tx.oncomplete = () => { db.close(); resolve('seeded'); };
+      tx.onerror = () => reject(tx.error);
+    };
+    req.onerror = () => reject(req.error);
+  })`);
   await evalJs(`localStorage.setItem('nexus_coder_settings_v1', JSON.stringify({ selectedModel: 'gemini-3.8-flash', coderEngine: 'chat', developerPersona: '', customSystemInstruction: '', outputFormat: 'auto', multiAgent: true })); location.reload(); 'ok'`);
   await waitFor(`document.querySelector('[title^="Dashboard"]') ? 'mounted' : null`, 'app remount after model seed');
   await sleep(800);
-  await evalJs(`document.querySelector('[aria-label="Switch to live voice call"]')?.click(); 'ok'`);
-  await sleep(700);
+  // Pass3-merge R5: wait for the toggle to exist (the old optional
+  // click silently no-opped when CoderView had not remounted yet,
+  // leaving live.call null) and for the VoiceCall button to render.
+  await waitFor(`document.querySelector('[aria-label="Switch to live voice call"]') ? 'live-toggle' : null`, 'live-call toggle after remount');
+  await evalJs(`document.querySelector('[aria-label="Switch to live voice call"]').click(); 'ok'`);
+  await waitFor(`document.querySelector('[aria-label="Start a live voice call"]') ? 'live-call-btn' : null`, 'VoiceCall button in live mode');
+  await sleep(300);
   const live = asRecord(await evalJs(`(() => {
     const send = document.querySelector('[aria-label="Send message"]');
     const card = send ? send.closest('div.rounded-3xl') : null;
@@ -367,10 +390,10 @@ try {
   // artifacts top bar is h-11 (44px); the only h-12 in the CoderView is
   // the preview toolbar, a mutually-exclusive render branch.
   await evalJs(`[...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Artifacts').click(); 'ok'`);
-  await waitFor(`[...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Export') ? 'artifacts' : null`, 'Artifacts tab (Export button)');
+  await waitFor(`[...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'রপ্তানি') ? 'artifacts' : null`, 'Artifacts tab (রপ্তানি/Export button)');
   await sleep(500);
   // Open the Export menu — the ZIP item only renders while it is open.
-  await evalJs(`[...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Export').click(); 'ok'`);
+  await evalJs(`[...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'রপ্তানি').click(); 'ok'`);
   await waitFor(`[...document.querySelectorAll('span')].find(s => s.textContent.trim() === 'Download All (ZIP)') ? 'zip-item' : null`, 'Export menu (Download All (ZIP))');
   const art = asRecord(await evalJs(`(() => {
     const r = (el) => el ? (() => { const b = el.getBoundingClientRect(); return { x: b.x, y: b.y, width: b.width, height: b.height, right: b.right, bottom: b.bottom }; })() : null;

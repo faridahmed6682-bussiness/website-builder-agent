@@ -72,7 +72,9 @@ await check('A01-L7 cross-site mutation detection', () => {
 });
 
 await check('A22-M2 image sniffing + session-scoped names', () => {
-  const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(4), Buffer.from('IHDR'), Buffer.alloc(25), Buffer.from('IEND'), Buffer.alloc(8)]); // B16-L2 full structure
+  // B16-L2/C16-L1 full structure: sig + IHDR chunk (len+type+13 data
+  // +CRC) + IEND as the FINAL 12-byte chunk (len 0 + type + CRC).
+  const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(4), Buffer.from('IHDR'), Buffer.alloc(17), Buffer.alloc(4), Buffer.from('IEND'), Buffer.alloc(4)]);
   assert.strictEqual(generatedImageExtension(png), 'png');
   assert.strictEqual(generatedImageExtension(Buffer.from('<html>nope</html>')), null);
   assert.strictEqual(generatedImageExtension(Buffer.alloc(0)), null);
@@ -121,8 +123,10 @@ await check('source pins: isolation, gates, quotas', async () => {
   assert.ok(server.includes('if (trustProxyEnabled(process.env))'), 'conditional trust proxy');
   const app = await fs.readFile(new URL('../../../src/App.tsx', import.meta.url), 'utf-8');
   const coder = await fs.readFile(new URL('../../../src/components/GoogleAIStudioCoderView.tsx', import.meta.url), 'utf-8');
-  assert.ok(!app.includes('allow-same-origin'), 'App preview iframes isolated');
-  assert.ok(!coder.includes('allow-same-origin'), 'Coder preview iframes isolated');
+  // The word may appear in comments ("no allow-same-origin"); the
+  // invariant is that no sandbox ATTRIBUTE grants it.
+  assert.ok(!/sandbox="[^"]*allow-same-origin/.test(app), 'App preview iframes isolated');
+  assert.ok(!/sandbox="[^"]*allow-same-origin/.test(coder), 'Coder preview iframes isolated');
 });
 
 if (failures.length > 0) {

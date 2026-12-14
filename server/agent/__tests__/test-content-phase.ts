@@ -188,6 +188,9 @@ try {
   fs.writeFileSync(path.join(sessionDir, 'blog.js'), badJs);
   const noSeoHtml = '<!DOCTYPE html><html><head></head><body><h1>One</h1><h1>Two</h1></body></html>';
   fs.writeFileSync(path.join(sessionDir, 'about.html'), noSeoHtml);
+  // Pass3 C17-M2: loopback verify targets must be on THIS server's
+  // port — declare 8787 as the server port for the stub base.
+  process.env.PORT = '8787';
   const verifyBase = 'http://localhost:8787';
   const allRes = await executeServerTool(
     'verify_live_preview',
@@ -342,7 +345,9 @@ assert.equal(Blog.setLang('xx'), 'bn', 'invalid language falls back to Bengali')
 assert.equal(Blog.getLang(), 'bn', 'fallback persisted as Bengali');
 // Post detail render fills the page (and hides comments on a missing post).
 Blog.renderPostDetail('choto-dokan-online-shop');
-assert.equal(mustEl('postTitle').textContent, 'ছোট দোকান থেকে অনলাইন শপ — আমার যাত্রা', 'post detail fills the title');
+// Seed posts are labelled উদাহরণ লেখা (example) — no invented
+// first-person journey (annotated pin).
+assert.equal(mustEl('postTitle').textContent, 'ছোট দোকান থেকে অনলাইন শপ (উদাহরণ লেখা)', 'post detail fills the title');
 assert.ok(mustEl('postBody').innerHTML.includes('অনলাইনে বিক্রি'), 'post detail fills the body');
 Blog.renderPostDetail('no-such-post');
 assert.equal(mustEl('postTitle').textContent, 'এই লেখাটি পাওয়া যায়নি।', 'missing post shows the not-found message');

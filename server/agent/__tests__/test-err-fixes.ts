@@ -126,7 +126,7 @@ console.log('ERR-M1 / ERR-M5 / ERR-M6 / ERR-M7:');
 await check('ERR-M1: the forced-exit timer is armed before the cleanup awaits', () => {
   const i = serverSrc.indexOf('const gracefulShutdown');
   assert.ok(i >= 0, 'gracefulShutdown must exist');
-  const body = serverSrc.slice(i, i + 4000);
+  const body = serverSrc.slice(i, i + 9000); // Pass3 phased flush list lengthened the body
   const timerAt = body.indexOf('Forced exit after 10 s grace');
   const voiceAt = body.indexOf('closeAllVoiceLiveSessions');
   const storeAt = body.indexOf('flushStoreSave');

@@ -71,9 +71,25 @@ const EXPECTED_DROPPED = sorted([
 // below, so adding a tool can never make this proof and
 // test-routing-matrix.ts contradict each other again.
 const allNames = names(serverTools);
+// Pass3 C16-M5/F9 (annotated pin): generate_image is owner-only AND
+// withheld entirely while the shared FreeLLM backend is unconfigured
+// (this proof deletes FREE_LLM_API_* above), so the owner set here is
+// CORE minus generate_image (101 of 102). With a configured backend
+// the owner set is the full 102 — asserted right below.
 const coreDecls = filterCoreTools(serverTools);
-assert.strictEqual(coreDecls.length, CORE_TOOL_NAMES.size, `filterCoreTools should keep every core tool, got ${String(coreDecls.length)} of ${String(CORE_TOOL_NAMES.size)}`);
-assert.deepStrictEqual(sorted(names(coreDecls)), sorted([...CORE_TOOL_NAMES]), 'filtered declarations must equal CORE_TOOL_NAMES');
+assert.strictEqual(CORE_TOOL_NAMES.size, 102, 'core registry stays 102');
+assert.strictEqual(coreDecls.length, CORE_TOOL_NAMES.size - 1, `unconfigured: filterCoreTools should keep every core tool except generate_image, got ${String(coreDecls.length)} of ${String(CORE_TOOL_NAMES.size)}`);
+assert.deepStrictEqual(sorted(names(coreDecls)), sorted([...CORE_TOOL_NAMES].filter((n) => n !== 'generate_image')), 'unconfigured filtered declarations must equal CORE_TOOL_NAMES minus generate_image');
+process.env.FREE_LLM_API_KEY = 'proof-dummy-key';
+process.env.FREE_LLM_API_URL = 'https://llm.invalid';
+try {
+  const configured = filterCoreTools(serverTools);
+  assert.strictEqual(configured.length, CORE_TOOL_NAMES.size, 'configured owner set must be the full core set');
+  assert.deepStrictEqual(sorted(names(configured)), sorted([...CORE_TOOL_NAMES]), 'configured filtered declarations must equal CORE_TOOL_NAMES');
+} finally {
+  delete process.env.FREE_LLM_API_KEY;
+  delete process.env.FREE_LLM_API_URL;
+}
 
 const dropped = sorted(allNames.filter((n) => !CORE_TOOL_NAMES.has(n)));
 assert.deepStrictEqual(dropped, EXPECTED_DROPPED, `dropped set mismatch: ${JSON.stringify(dropped)}`);
@@ -98,7 +114,7 @@ const geminiBefore = estimateTokens(JSON.stringify(serverTools));
 const geminiAfter = estimateTokens(JSON.stringify(coreDecls));
 const openAiTools = toOpenAITools(serverTools);
 const openAiTokens = estimateTokens(JSON.stringify(openAiTools));
-assert.strictEqual(openAiTools.length, CORE_TOOL_NAMES.size, `OpenAI path should send ${String(CORE_TOOL_NAMES.size)} tools, got ${String(openAiTools.length)}`);
+assert.strictEqual(openAiTools.length, coreDecls.length, `OpenAI path should send the same ${String(coreDecls.length)} tools as Gemini (unconfigured: no generate_image), got ${String(openAiTools.length)}`);
 assert.deepStrictEqual(sorted(openAiTools.map((t) => asString(asRecord(asRecord(t).function).name))), sorted(names(coreDecls)),
   'Gemini-after and OpenAI name sets must be identical');
 assert.ok(geminiAfter < geminiBefore, 'Gemini schema tokens must drop');

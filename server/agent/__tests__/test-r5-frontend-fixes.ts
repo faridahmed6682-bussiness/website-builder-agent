@@ -77,15 +77,16 @@ check('N1: no stale M69+H30 selector remains in the live proof', () => {
   mustNotContain(proofSrc, "b.textContent.trim() === 'Copy'", 'stale text-based Copy finder');
   // Negative control — the old waitFor expression itself must be gone:
   // re-adding it would resurrect the 30s timeout.
-  mustNotContain(proofSrc, "waitFor(`document.querySelector('[aria-label=", 'stale waitFor form');
+  mustNotContain(proofSrc, "waitFor(`document.querySelector('[aria-label=\"Download Entire Project (ZIP)\"]'", 'stale ZIP waitFor form');
 });
 check('N1: proof opens the Export menu and waits for the ZIP item', () => {
-  mustContain(proofSrc, "find(b => b.textContent.trim() === 'Export').click()", 'proof clicks the Export button');
+  // Bengali-first label রপ্তানি replaced Export (annotated pin).
+  mustContain(proofSrc, "find(b => b.textContent.trim() === 'রপ্তানি').click()", 'proof clicks the রপ্তানি (Export) button');
   mustContain(proofSrc, "find(s => s.textContent.trim() === 'Download All (ZIP)')", 'proof finds the Download All (ZIP) menu item');
   mustContain(proofSrc, 'Export menu (Download All (ZIP))', 'proof waits for the ZIP item to render');
   // The ZIP item only renders while the menu is open, so the wait must
   // come after the Export click, not before it.
-  const clickIdx = proofSrc.indexOf("find(b => b.textContent.trim() === 'Export').click()");
+  const clickIdx = proofSrc.indexOf("find(b => b.textContent.trim() === 'রপ্তানি').click()");
   const waitIdx = proofSrc.indexOf("await waitFor(`[...document.querySelectorAll('span')]");
   assert.ok(clickIdx > 0 && waitIdx > clickIdx, 'Export click must precede the ZIP wait');
 });
@@ -108,11 +109,13 @@ check('N1: proof closes the Export menu afterwards, and the Send / VoiceCall pin
   const shotIdx = proofSrc.indexOf("shot('artifacts-360.png')");
   const closeIdx = proofSrc.indexOf('[aria-label="Close export menu"]');
   assert.ok(shotIdx > 0 && closeIdx > shotIdx, 'menu must close after the artifacts screenshot, before the next section');
-  // Collateral guard (standing L79 adjudication): Send stays 32x32 and
-  // VoiceCall 40x36 below sm — the N1 rewrite must not disturb them.
-  mustContain(proofSrc, 'sendRect.width === 32 && sendRect.height === 32', 'proof L79 assert still pins 32x32');
+  // Collateral guard (standing L79 adjudication, Pass3-merge R5
+  // annotated pin): Send is 40x40 by deliberate R2 design (w-10 h-10,
+  // C26-L2) and VoiceCall 40x36 below sm — the N1 rewrite must not
+  // disturb them.
+  mustContain(proofSrc, 'sendRect.width === 40 && sendRect.height === 40', 'proof L79 assert still pins 40x40');
   mustContain(proofSrc, 'liveCallBtn.width === 40 && liveCallBtn.height === 36', 'proof H29 residual assert still pins 40x36');
-  mustNotContain(proofSrc, '40x40', 'no stale 40x40 pin may remain in the proof');
+  mustNotContain(proofSrc, 'sendRect.width === 32', 'no stale 32x32 Send pin may remain in the proof');
 });
 
 // --- N2: SandpackPreview Console toggle is py-1 (24.5px) ------------------

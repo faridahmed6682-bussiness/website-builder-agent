@@ -181,7 +181,11 @@ await check('M1: sanitizeRepoPath blocks Firebase + secret stores, allows ordina
   assert.strictEqual(sanitizeRepoPath('projects/x/router-keys.json'), null, 'router-keys.json must never be pushed');
   assert.strictEqual(sanitizeRepoPath('index.html'), 'index.html');
   assert.strictEqual(sanitizeRepoPath('app.js'), 'app.js');
-  assert.strictEqual(sanitizeRepoPath('src/lib/firebase-config.ts'), 'src/lib/firebase-config.ts', 'a differently-named config file is not a Firebase module');
+  // Pass3 (annotated pin): firebase-config.* is archive-excluded too
+  // — it carries the plaintext Firebase apiKey exactly like
+  // firebase.ts, so it must never reach a pushed repo either.
+  assert.strictEqual(sanitizeRepoPath('src/lib/firebase-config.ts'), null, 'firebase-config carries the apiKey and is excluded');
+  assert.strictEqual(sanitizeRepoPath('src/lib/app-config.ts'), 'src/lib/app-config.ts', 'an ordinary config file is allowed');
 });
 
 // ---------------------------------------------------------------------------
@@ -428,7 +432,9 @@ await check('L4: maskSecretApiKey hides env keys from non-owners only', () => {
 await check('L4: GET /api/secrets uses the mask for env keys', async () => {
   const slice = await routeSlice("app.get('/api/secrets'");
   assert.ok(slice.includes('maskSecretApiKey('), 'the secrets list must mask through maskSecretApiKey');
-  assert.ok(slice.includes('isOwnerKey(owner)'), 'the mask must depend on the caller being the owner');
+  // Pass3 (annotated pin): isOwnerPairing(owner), stricter than
+  // isOwnerKey — a cookie-less legacy caller no longer unmasks env keys.
+  assert.ok(slice.includes('isOwnerPairing(owner)'), 'the mask must depend on the caller being the owner pairing');
 });
 
 // ---------------------------------------------------------------------------

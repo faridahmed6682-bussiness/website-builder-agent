@@ -141,8 +141,10 @@ await check('F5: dropdown panel fits 360px (200px wide below sm, capped like the
   // the viewport whatever sits in the row. The old right-anchored
   // geometry (button right edge ≈184 once the coder button joined the
   // row) spanned −16..184 and clipped the left edge.
+  // Pass3 row gained flex-wrap + gap-2 (annotated pin); it is still
+  // the relative anchor the model panel hangs from.
   assert.ok(
-    src.includes('flex items-center justify-between pt-1 relative'),
+    src.includes('flex flex-wrap items-center justify-between gap-2 pt-1 relative'),
     'input row is not relative (model panel anchor)',
   );
   assert.ok(
@@ -170,7 +172,7 @@ await check('F5 (R2 N1): coder-engine picker is out of the input row', () => {
   const src = readSrc('src/components/GoogleAIStudioCoderView.tsx');
   const toggle = src.indexOf('setShowCoderEngineDropdown(!showCoderEngineDropdown)');
   const textarea = src.indexOf('ref={chatInputRef}');
-  const row = src.indexOf('flex items-center justify-between pt-1 relative');
+  const row = src.indexOf('flex flex-wrap items-center justify-between gap-2 pt-1 relative'); // Pass3 flex-wrap row
   assert.ok(toggle >= 0 && textarea >= 0 && row >= 0, 'coder toggle / textarea / input row not found');
   assert.ok(toggle < textarea && textarea < row, 'coder-engine picker must sit above the textarea, not in the input row');
   const rowSlice = src.slice(row, src.indexOf('{showModelDropdown && ('));

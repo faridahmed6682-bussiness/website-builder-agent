@@ -54,9 +54,24 @@ async function check(name: string, fn: () => Promise<void> | void): Promise<void
 }
 
 await check('1. selectTurnTools narrows tool sets per mode/intent while keeping filterCoreTools at 102', () => {
+  // Pass3 C16-M5/F9 (annotated pin): CORE registry is 102, but
+  // generate_image is owner-only and withheld while the shared
+  // FreeLLM backend is unconfigured (no FREE_LLM_API_* in this test
+  // env) — owner set is 101 unconfigured, full 102 configured.
+  delete process.env.FREE_LLM_API_KEY;
+  delete process.env.FREE_LLM_API_URL;
   const allCore = filterCoreTools(serverTools, null);
   assert.strictEqual(CORE_TOOL_NAMES.size, 102);
-  assert.strictEqual(allCore.length, 102);
+  assert.strictEqual(allCore.length, 101);
+  assert.ok(!allCore.some((t) => t.name === 'generate_image'), 'unconfigured: generate_image withheld');
+  process.env.FREE_LLM_API_KEY = 'test-dummy-key';
+  process.env.FREE_LLM_API_URL = 'https://llm.invalid';
+  try {
+    assert.strictEqual(filterCoreTools(serverTools, null).length, 102, 'configured owner set is the full 102');
+  } finally {
+    delete process.env.FREE_LLM_API_KEY;
+    delete process.env.FREE_LLM_API_URL;
+  }
 
   const browserTools = selectTurnTools(serverTools, { mode: 'general', prompt: 'open page', browserWork: true });
   assert.ok(browserTools.length > 10 && browserTools.length <= 28, `browserWork should be compact, got ${String(browserTools.length)}`);
@@ -65,7 +80,10 @@ await check('1. selectTurnTools narrows tool sets per mode/intent while keeping 
 
   const imageTools = selectTurnTools(serverTools, { mode: 'image', prompt: 'draw a logo' });
   assert.ok(imageTools.length <= 20, `image mode should be compact, got ${String(imageTools.length)}`);
-  assert.ok(imageTools.some((t) => t.name === 'generate_image'));
+  // Unconfigured backend: generate_image withheld (C16-M5), the free
+  // Pollinations tool is the image lane that remains.
+  assert.ok(!imageTools.some((t) => t.name === 'generate_image'));
+  assert.ok(imageTools.some((t) => t.name === 'generate_image_pollinations'));
 
   const searchTools = selectTurnTools(serverTools, { mode: 'search', prompt: 'latest js news' });
   assert.ok(searchTools.length <= 20, `search mode should be compact, got ${String(searchTools.length)}`);

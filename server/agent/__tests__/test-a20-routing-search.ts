@@ -689,11 +689,19 @@ await check('R1 H1/H2/M3: generate_image with no image endpoint fails honestly',
 await check('R1 H2: generate_image with a failing external endpoint still fails honestly', async () => {
   setMode('searxng-ok');
   fetchLog.length = 0;
+  // Pass3 C16-M5/F9 + C17-L3 (annotated): generate_image on the
+  // shared backend is owner-only (a pairing-less call is never the
+  // owner) and the env URL must pass validateFreeLlmApiUrl (https,
+  // or http loopback only) — so register an owner pairing and use
+  // an https endpoint for the attempt this check measures.
+  const { registerPairing } = await import('../pairingRegistry.ts');
+  const ownerPairing = 'a2'.repeat(16);
+  registerPairing(ownerPairing);
   process.env.FREE_LLM_API_KEY = 'test-key';
-  process.env.FREE_LLM_API_URL = 'http://llm.test';
+  process.env.FREE_LLM_API_URL = 'https://llm.test';
   process.env.GEMINI_API_KEY = 'AIzaFakeKeyForTest';
   try {
-    const res = await executeServerTool('generate_image', { prompt: 'A blue logo' }, undefined, { sessionId: 'a20' }) as Record<string, unknown>;
+    const res = await executeServerTool('generate_image', { prompt: 'A blue logo' }, undefined, { sessionId: 'a20', pairingId: ownerPairing }) as Record<string, unknown>;
     assert.strictEqual(typeof res.error, 'string', 'a failing external endpoint must fail honestly');
     assert.ok((res.error as string).includes('Free image backend answered HTTP'), `error must name the backend failure, got ${String(res.error)}`);
     assert.strictEqual(res.imageUrl, undefined);
@@ -702,7 +710,7 @@ await check('R1 H2: generate_image with a failing external endpoint still fails 
     // endpoint is base + /images/generations, the same convention the
     // chat path uses (base + /chat/completions) — the configured URL
     // carries its own /v1 when the provider needs one.
-    assert.ok(fetchLog.some((u) => u === 'http://llm.test/images/generations'), `must attempt the configured external endpoint, got ${fetchLog.join(', ')}`);
+    assert.ok(fetchLog.some((u) => u === 'https://llm.test/images/generations'), `must attempt the configured external endpoint, got ${fetchLog.join(', ')}`);
     assert.ok(!fetchLog.some((u) => u.includes('127.0.0.1')), 'must never fall back to the local router');
     assert.ok(!fetchLog.some((u) => u.includes('generativelanguage.googleapis.com')), 'must never call the paid Gemini image model');
     assert.ok(!JSON.stringify(res).includes('picsum'), 'must never present a stock photo as generated');

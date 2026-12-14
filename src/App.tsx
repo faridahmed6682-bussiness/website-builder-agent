@@ -883,7 +883,7 @@ export default function App() {
       timer = setTimeout(() => {
         if (document.visibilityState === 'visible') refreshFreeTierStatus();
         schedule();
-      }, 120_000 + Math.floor(Math.random() * 30_000));
+      }, 600_000 + Math.floor(Math.random() * 60_000));
     };
     schedule();
     const onVisible = () => { if (document.visibilityState === 'visible') refreshFreeTierStatus(); };

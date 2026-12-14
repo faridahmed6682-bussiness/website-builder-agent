@@ -4970,8 +4970,15 @@ function convertSchemaToJsonSchema(schema: unknown): Record<string, unknown> {
 }
 
 export function toOpenAITools(declarations: FunctionDeclaration[]): Array<Record<string, unknown>> {
+  // Pass3 C16-M5 parity with filterCoreTools: generate_image is
+  // withheld while the shared FreeLLM backend is unconfigured, on
+  // BOTH declaration paths (owner gating already happened upstream
+  // in selectTurnTools/filterCoreTools).
+  const imageBackendConfigured = Boolean((process.env.FREE_LLM_API_KEY || '').trim()
+    && (process.env.FREE_LLM_API_URL || '').trim());
   return declarations
-    .filter((fn) => fn.name && OPENAI_CORE_TOOL_NAMES.has(fn.name))
+    .filter((fn) => fn.name && OPENAI_CORE_TOOL_NAMES.has(fn.name)
+      && (fn.name !== 'generate_image' || imageBackendConfigured))
     .map((fn) => ({
       type: 'function',
       function: {
