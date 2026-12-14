@@ -49,7 +49,7 @@ import { getServerDef, listServerDefs } from './registry.ts';
 import { isGitHubWriteTool, isGitHubWriteAllowed, resolveGitHubAllowedRepos } from './servers/github.ts';
 import { sanitizeRepoPath, containsKeyMaterial } from '../agent/githubPush.ts';
 import { isSecretPath } from '../agent/secretDenyList.ts';
-import { scrubKeyMaterial } from '../agent/keyScrub.ts';
+import { scrubKeyMaterial, scrubDeep } from '../agent/keyScrub.ts';
 import { isSupabaseWriteTool, isSupabaseWriteEnabledForTurn } from './servers/supabase.ts';
 import { SENTRY_MCP_INSPECT_TOOLS, isSentryWriteTool } from './servers/sentry.ts';
 import { isStripeWriteTool, isStripeWriteEnabledForTurn } from './servers/stripe.ts';
@@ -61,6 +61,9 @@ import {
   railwayDestructiveGate,
   isRailwayDestructiveExplicitlyRequested,
   isRailwayDeployPathAllowed,
+  isRailwayVariableValueTool,
+  isRailwayVariableValuesExplicitlyRequested,
+  redactRailwayVariableValues,
 } from './servers/railway.ts';
 import {
   MCP_CALL_RATE_LIMIT,
@@ -874,23 +877,36 @@ export async function executeMcpTool(
           : undefined,
       });
   logMcpCall(pairingId, parsed.serverId, realToolName, result.ok);
-  if (!result.ok) return { error: result.error ?? `MCP tool "${name}" failed.` };
-  // Pass3 C10-M3: scrub key material from GitHub read results
-  // (file contents, issue/PR text, search hits) before the model
-  // sees them — committed secrets must not echo into the turn.
-  if (parsed.serverId === 'github') {
-    const out: Record<string, unknown> = { content: scrubKeyMaterial(result.text ?? '') };
-    if (result.structuredContent) {
-      try {
-        out.structuredContent = JSON.parse(scrubKeyMaterial(JSON.stringify(result.structuredContent)));
-      } catch {
-        out.structuredContent = result.structuredContent;
-      }
-    }
-    return out;
+  // Pass4 H2: Railway variable-bearing tools are names-only unless
+  // the user's own message explicitly asked to see the values —
+  // list_variables otherwise dumps every env value (DB passwords,
+  // API keys) into the model context. Applies to error text too,
+  // which can echo the same values.
+  const railwayValuesRedacted = parsed.serverId === 'railway'
+    && isRailwayVariableValueTool(realToolName)
+    && !isRailwayVariableValuesExplicitlyRequested(ctx.userMessage);
+  if (!result.ok) {
+    const rawError = result.error ?? `MCP tool "${name}" failed.`;
+    const errorText = railwayValuesRedacted
+      ? redactRailwayVariableValues(realToolName, rawError, undefined).text
+      : rawError;
+    return { error: scrubKeyMaterial(errorText) };
   }
-  const out: Record<string, unknown> = { content: result.text ?? '' };
-  if (result.structuredContent) out.structuredContent = result.structuredContent;
+  let resultText = result.text ?? '';
+  let structured: unknown = result.structuredContent;
+  if (railwayValuesRedacted) {
+    const redacted = redactRailwayVariableValues(realToolName, resultText, structured);
+    resultText = redacted.text;
+    structured = redacted.structuredContent;
+  }
+  // Pass3 C10-M3 + Pass4 H2: scrub key material from ALL MCP results
+  // before the model sees them, not just GitHub reads — Supabase /
+  // Stripe / Sentry / Railway / search results echo committed or
+  // configured secrets just as readily. scrubDeep fails closed
+  // (truncates) beyond its budget; the old GitHub-only path returned
+  // the RAW structuredContent when its JSON round-trip failed.
+  const out: Record<string, unknown> = { content: scrubKeyMaterial(resultText) };
+  if (structured) out.structuredContent = scrubDeep(structured);
   return out;
 }
 

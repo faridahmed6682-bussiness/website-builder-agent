@@ -23,7 +23,7 @@ import { pushFilesToGitHub, resolveGitHubToken, sanitizeRepoPath, containsKeyMat
 import { mintGitHubAppInstallationToken } from './githubAppToken.ts';
 import { isOwnerPairing } from './pairingRegistry.ts';
 import { normalizePairingId } from './githubAuth.ts';
-import { runBrowseTask, runBrowseJob, getScreenshot, resumeBrowseJob, isWorkerConfigured, startLiveSession, liveAction, liveInput, getLiveFrame, getLiveSnapshot, getLiveHistory, isLiveRef, snapshotHasRef, isPoolFullError, isWorkerPausedError, isWorkerBodyTooLargeError, liveFindText, livePageText, getLiveSessionCookies, setLiveSessionCookies, adoptLiveSession, livePermissionLabel, liveReaderText, liveSetViewport, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, MAX_LIVE_PAGE_TEXT_CHARS, canAccessLiveSession, validateLiveUrl, normalizeBrowserUrl } from './browserWorker.ts';
+import { runBrowseTask, runBrowseJob, getScreenshot, resumeBrowseJob, isWorkerConfigured, startLiveSession, liveAction, liveInput, getLiveFrame, getLiveSnapshot, getLiveHistory, isLiveRef, snapshotHasRef, isPoolFullError, isWorkerPausedError, isWorkerBodyTooLargeError, liveFindText, livePageText, getLiveSessionCookies, setLiveSessionCookies, adoptLiveSession, livePermissionLabel, liveReaderText, liveSetViewport, MOBILE_VIEWPORT, DESKTOP_VIEWPORT, MAX_LIVE_PAGE_TEXT_CHARS, canAccessLiveSession, validateLiveUrl, normalizeBrowserUrl, assertLiveStartCookieStoreAllowed } from './browserWorker.ts';
 import { translateLivePage, normalizeTranslateLang, TRANSLATE_TARGET_LANGS } from './liveTranslate.ts';
 import { searchWeb, formatSearchResults } from './webSearch.ts';
 import { chatOnce, codingChain } from './llmClient.ts';
@@ -3661,8 +3661,44 @@ async function execDeshApi(args: ToolArgs): Promise<ToolResult> {
   }
 }
 
-async function execBrowseTask(args: ToolArgs): Promise<ToolResult> {
+/** Pass4 H1: browse_task / browse_job / browse_vision (screenshot)
+ * create worker browser contexts exactly like a live tab, and the
+ * worker applies its GLOBAL google/site cookie stores to every new
+ * context — so a non-owner turn could browse signed in as the owner
+ * even though live starts are gated (Pass3 C07-H1). Same gate here:
+ * owner pairing or verified admin identity is exempt; anyone else
+ * (including NO pairing — null must never fall through to the
+ * 'legacy' owner slot, per the login-persistence audit) is refused
+ * while either store is occupied, and a probe failure fails closed.
+ * The live-start error text points at browse_task as the fallback,
+ * which is wrong here, so refusals are reworded for these tools. */
+async function assertBrowseCookieStoreAllowed(execCtx?: LiveExecCtx): Promise<void> {
+  const pairingId = execCtx?.pairingId ?? null;
+  if (pairingId && isOwnerPairing(pairingId)) return;
+  let isAdmin = false;
+  if (pairingId) {
+    try {
+      const identity = await getGoogleIdentity(pairingId);
+      // A threaded googleSub that disagrees with the pairing's stored
+      // identity forfeits admin (same rule as browserProfileScopeForExecCtx).
+      isAdmin = identity?.role === 'admin'
+        && (execCtx?.googleSub == null || identity.uid === execCtx.googleSub);
+    } catch { isAdmin = false; }
+  }
   try {
+    await assertLiveStartCookieStoreAllowed(pairingId ?? 'no-pairing', isAdmin);
+  } catch (err: unknown) {
+    const status = (err as { status?: unknown } | null)?.status;
+    if (status === 503) {
+      throw new Error('Browsing is unavailable right now — the saved sign-in store could not be checked. Please try again in a moment.');
+    }
+    throw new Error('Browsing is owner-only while a saved sign-in is stored — a visitor browser would open signed in as the owner. Ask the owner to clear the saved sign-in, or use read_page / web_search instead.');
+  }
+}
+
+async function execBrowseTask(args: ToolArgs, execCtx?: LiveExecCtx): Promise<ToolResult> {
+  try {
+    await assertBrowseCookieStoreAllowed(execCtx);
     const text = await runBrowseTask(toolString(args.task, ''), args.url ? toolString(args.url) : undefined);
     return { success: true, message: text || '(The browser worker returned no text.)' };
   } catch (err: unknown) {
@@ -3672,6 +3708,7 @@ async function execBrowseTask(args: ToolArgs): Promise<ToolResult> {
 
 async function execBrowseJob(args: ToolArgs, execCtx?: LiveExecCtx): Promise<ToolResult> {
   try {
+    await assertBrowseCookieStoreAllowed(execCtx);
     const result = await runBrowseJob({
       type: args.type ? toolString(args.type) : 'read',
       url: toolString(args.url, ''),
@@ -3730,7 +3767,15 @@ async function execBrowseVision(args: ToolArgs, execCtx?: LiveExecCtx): Promise<
     }
     return { success: true, message: 'This looks like a sign-in page, but no readable page text was found — I cannot describe it from a screenshot. Open it in the live browser (browser_goto) and read the live tab text, or ask the user what it says.' };
   }
-  // 2. Screenshot (last resort), capped at 120 KB.
+  // 2. Screenshot (last resort), capped at 120 KB. Pass4 H1: the
+  // screenshot is a worker browser context (global cookie stores
+  // apply), so it is gated like a live start; the direct page-text
+  // paths above fetch without cookies and stay available to all.
+  try {
+    await assertBrowseCookieStoreAllowed(execCtx);
+  } catch (err: unknown) {
+    return { success: true, message: `${errMsg(err)} Page text instead:\n${cap(pageText || '(no readable text)')}` };
+  }
   try {
     // SEC-H1 (Phase 2): the turn's pairing id rides along so a
     // screenshot of the site's own preview passes the pairing gate on
@@ -5028,7 +5073,7 @@ export async function executeNexusTool(
       case 'public_api_discovery': return execPublicApiDiscovery(args);
       case 'free_tier_directory': return execFreeTierDirectory(args);
       case 'desh_api': return await execDeshApi(args);
-      case 'browse_task': return await execBrowseTask(args);
+      case 'browse_task': return await execBrowseTask(args, execCtx);
       case 'browse_job': return await execBrowseJob(args, execCtx);
       case 'browse_vision': return await execBrowseVision(args, execCtx);
       case 'browse_resume': return await execBrowseResume(args, execCtx);

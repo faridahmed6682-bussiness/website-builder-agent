@@ -1034,6 +1034,131 @@ export function prefixRailwayToolName(rawName: string): string {
   return `${MCP_RAILWAY_TOOL_PREFIX}${rawName}`;
 }
 
+
+// ---------------------------------------------------------------------------
+// Pass4 H2: variable VALUES are names-only by default
+// ---------------------------------------------------------------------------
+//
+// list_variables returns every env var VALUE on the service —
+// DATABASE_URL passwords, API keys, the lot — straight into the
+// model's context (and from there into chat history / logs), even
+// when the user only asked which variables exist. The same echo can
+// ride set_variables / add_reference_variable results, and
+// get_service_config can embed a variables map. So for these tools
+// the result is reduced to names-only ([redacted] values) unless
+// the USER's own message this turn explicitly asked to see the
+// values — never model output, never tool args (same rule as the
+// destructive gate). Key-shaped values stay scrubbed by
+// scrubKeyMaterial in tools.ts even when values were asked for.
+
+export const RAILWAY_VARIABLE_VALUE_TOOLS: readonly string[] = Object.freeze([
+  'list_variables',
+  'set_variables',
+  'add_reference_variable',
+  'get_service_config',
+]);
+
+export function isRailwayVariableValueTool(toolName: string): boolean {
+  return (RAILWAY_VARIABLE_VALUE_TOOLS as readonly string[]).includes(toolName);
+}
+
+/** True ONLY when the user's message explicitly asks to SEE variable
+ * values ("show the values", "what is the value of X", "মানসহ
+ * দেখাও"). "List/show the variables" alone is names-only; a negated
+ * ask never arms it. Fail-closed on no message. */
+export function isRailwayVariableValuesExplicitlyRequested(
+  userMessage: string | null | undefined,
+): boolean {
+  const msg = (userMessage || '').trim();
+  if (!msg) return false;
+  // Negations win outright: "don't show the values", "মান দেখিও না".
+  if (/\b(don'?t|do not|never|not)\b[^.!?\n]{0,40}\b(values?|মান|ভ্যালু)\b/i.test(msg)) return false;
+  if (/(মান|ভ্যালু)[^।.!?\n]{0,20}(দেখিও না|দেখাবেন না|দিও না|দেবেন না)/.test(msg)) return false;
+  if (/মানসহ|ভ্যালুসহ/.test(msg)) return true;
+  if (/(মান|ভ্যালু)\s*(দেখাও|দেখান|দাও|দিন|কত|কী|কি\b)/.test(msg)) return true;
+  if (/(দেখাও|দেখান|বলো|বলুন)[^।.!?\n]{0,30}(মান|ভ্যালু)/.test(msg)) return true;
+  const lower = msg.toLowerCase();
+  if (/\b(unredacted|actual|full|real|complete)\s+(variable\s+)?values?\b/.test(lower)) return true;
+  if (/\bvalues?\s+of\b/.test(lower)) return true;
+  if (/\b(show|reveal|display|print|give|tell|include|with|see)\b[^.!?\n]{0,40}\bvalues?\b/.test(lower)) return true;
+  if (/\bwhat('s| is| are)\b[^.!?\n]{0,40}\b(values?|set to)\b/.test(lower)) return true;
+  return false;
+}
+
+const ENV_NAME_RE = /^[A-Z][A-Z0-9_]{2,}$/;
+const VARIABLES_KEY_RE = /^(variables?|env|environment_?variables?|env_?vars?)$/i;
+
+function redactVariableTree(value: unknown, inVariables: boolean, namesOnly: boolean, depth: number): unknown {
+  if (depth > 32) return '[redacted]';
+  if (Array.isArray(value)) {
+    return value.map((v) => redactVariableTree(v, inVariables, namesOnly, depth + 1));
+  }
+  if (value === null || typeof value !== 'object') {
+    return inVariables ? '[redacted]' : value;
+  }
+  const obj = value as Record<string, unknown>;
+  const hasNameValue = ('name' in obj || 'key' in obj) && 'value' in obj;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    const scalar = v === null || typeof v !== 'object';
+    if (k === 'value' && (hasNameValue || inVariables || namesOnly)) {
+      out[k] = '[redacted]';
+    } else if (VARIABLES_KEY_RE.test(k)) {
+      out[k] = redactVariableTree(v, true, namesOnly, depth + 1);
+    } else if (inVariables) {
+      out[k] = scalar ? '[redacted]' : redactVariableTree(v, true, namesOnly, depth + 1);
+    } else if (scalar && ENV_NAME_RE.test(k) && (namesOnly || k.includes('_'))) {
+      // Map shape { DATABASE_URL: "...", PORT: "3000" }.
+      out[k] = '[redacted]';
+    } else {
+      out[k] = redactVariableTree(v, false, namesOnly, depth + 1);
+    }
+  }
+  return out;
+}
+
+function redactVariableText(text: string, namesOnly: boolean): string {
+  const trimmed = text.trim();
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      return JSON.stringify(redactVariableTree(parsed, false, namesOnly, 0), null, 2);
+    } catch { /* fall through to line redaction */ }
+  }
+  // "NAME=value" / "NAME: value" lines. Names-only tools redact any
+  // assignment line; get_service_config keeps ordinary config lines
+  // and redacts only ALL_CAPS env-name assignments.
+  const namePart = namesOnly ? '[A-Za-z_][A-Za-z0-9_.-]*' : '[A-Z][A-Z0-9_]{2,}';
+  const lineRe = new RegExp(`^(\\s*(?:[-*\\u2022]\\s*)?${namePart})\\s*[:=]\\s*\\S.*$`, 'gm');
+  let out = text.replace(lineRe, '$1=[redacted]');
+  // Inline assignment in prose (error echoes): "failed reading
+  // DATABASE_URL=postgres://…" — the line anchor above misses it.
+  out = out.replace(/\b([A-Z][A-Z0-9_]{2,})=[^\s"']+/g, '$1=[redacted]');
+  // Inline JSON-ish pairs in otherwise free text: "DATABASE_URL": "..."
+  out = out.replace(/"([A-Z][A-Z0-9_]{2,})"\s*:\s*"(?:[^"\\]|\\.)*"/g, '"$1": "[redacted]"');
+  if (namesOnly) {
+    out = out.replace(/"(value)"\s*:\s*"(?:[^"\\]|\\.)*"/gi, '"$1": "[redacted]"');
+  }
+  return out;
+}
+
+/** Reduce a variable-bearing Railway result to names-only. Pure. */
+export function redactRailwayVariableValues(
+  toolName: string,
+  text: string,
+  structuredContent: unknown,
+): { text: string; structuredContent: unknown } {
+  const namesOnly = toolName !== 'get_service_config';
+  const redactedText = redactVariableText(text || '', namesOnly);
+  const note = '[Variable values redacted — names only. Ask explicitly to show the values if you need them.]';
+  return {
+    text: redactedText ? `${redactedText}\n${note}` : note,
+    structuredContent: structuredContent === undefined
+      ? undefined
+      : redactVariableTree(structuredContent, false, namesOnly, 0),
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Secret scrubbing — no credential value in any log/error output
 // ---------------------------------------------------------------------------
