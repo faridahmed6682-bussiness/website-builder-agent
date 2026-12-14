@@ -259,6 +259,12 @@ export class McpClientManager {
    * (explicit || heavy-child mode) so verify exit cannot uncap MCP
    * beside a still-running heavy child, nor vice versa. */
   private explicitVerifyRamMode = false;
+  /** Pass4 C1: verify mutual-exclusion gate (worker only, set by
+   * purgeAllForVerifyExclusion). While on, no credential-holding
+   * child may spawn or serve calls — verify project
+   * code on the same box could read its env via /proc. Cached
+   * declarations still serve (not credentials). */
+  private verifyExclusion = false;
   private budgetAttached = false;
   private budgetUnregister: (() => void) | null = null;
   /** C06-M3: runtimes whose close timed out — counted against the
@@ -291,6 +297,53 @@ export class McpClientManager {
     }
     await Promise.all(toClose.map(async (rt) => { await this.closeRuntime(rt).catch(() => undefined); rt.status = 'down'; })); // C06-L1 parallel
   }
+
+  /** Pass4 C1: purge EVERY runtime — busy and mid-start included —
+   * before a verify job runs project code on this box.
+   * Warm MCP children carry spawn credentials in env, readable by
+   * same-UID verify code via /proc/<pid>/environ; idle-only eviction
+   * (above, a RAM measure) leaves busy children exposed. Mid-start
+   * runtimes retire via closePending and are awaited here so the
+   * credential-holding child is actually gone before verify starts,
+   * bounded by timeoutMs (a hung close must not wedge verify; the
+   * closeRuntime SIGTERM/SIGKILL escalation keeps running past the
+   * bound). Declaration cache is kept: declarations are not
+   * credentials and listTools can serve them without spawning.
+   * In-flight calls on purged children fail — the honest cost of
+   * mutual exclusion, only paid when the verify /proc sandbox is
+   * unavailable. Unlike closeAll, the manager stays usable (idle
+   * sweep + RAM-budget registration untouched). */
+  async purgeAllForVerifyExclusion(timeoutMs = 10_000): Promise<void> {
+    // Gate FIRST, synchronously, so a list/call handler already past
+    // the mcpExecutor gate cannot spawn a fresh child behind the
+    // purge snapshot (ensureStarted/listTools/callTool re-check).
+    this.verifyExclusion = true;
+    const waits: Array<Promise<unknown>> = [];
+    for (const [key, rt] of [...this.runtimes.entries()]) {
+      if (rt.status === 'starting' || rt.startPromise) {
+        rt.closePending = true;
+        if (rt.startPromise) waits.push(rt.startPromise.catch(() => undefined));
+        continue;
+      }
+      this.runtimes.delete(key);
+      if (rt.client || rt.transport || rt.tmpDir) {
+        waits.push(this.closeRuntime(rt).catch(() => undefined).then(() => { rt.status = 'down'; }));
+      } else {
+        rt.status = 'down';
+      }
+    }
+    if (waits.length === 0) return;
+    await Promise.race([
+      Promise.all(waits),
+      new Promise((resolve) => { const t = setTimeout(resolve, timeoutMs); t.unref(); }),
+    ]);
+  }
+
+  /** Pass4 C1: lift the mutual-exclusion gate (verify finished).
+   * The mcpExecutor refcount owns pairing; this only mirrors it. */
+  clearVerifyExclusion(): void { this.verifyExclusion = false; }
+  /** Test/observability: is the exclusion gate on? */
+  verifyExclusionActive(): boolean { return this.verifyExclusion; }
 
   constructor(opts: McpClientManagerOptions = {}) {
     const defs = opts.defs ?? listServerDefs();
@@ -635,7 +688,12 @@ export class McpClientManager {
   async ensureStarted(def: McpServerDef, uid: string, pairingId: string | null): Promise<boolean> {
     const cleanUid = (uid || '').trim();
     if (!cleanUid) return false;
+    // Pass4 C1 backstop: never spawn/reuse a credential child while
+    // verify exclusion holds, even for a caller that entered before
+    // the gate engaged.
+    if (this.verifyExclusion) return false;
     await this.evictIdleRuntimes();
+    if (this.verifyExclusion) return false;
     const rt = this.runtimeFor(def, cleanUid, pairingId);
     // R2-P3-S21-M1: no lastUsedMs stamp here — reusing a ready
     // runtime for a cached listing is not "use" that should defer
@@ -901,6 +959,11 @@ export class McpClientManager {
       this.cacheDeclarations(key, rt.tools);
       return cloneListedTools(rt.tools);
     }
+    // Pass4 C1: exclusion — cached declarations above still serve,
+    // but a cold listing would spawn a credential child beside
+    // verify project code. Empty is never cached; next turn
+    // re-lists.
+    if (this.verifyExclusion) return [];
     // RAM Wave2 S02: cold listings queue on the semaphore (see
     // coldListActive) so parallel first listings beyond the cap
     // wait for an evictable slot instead of being refused and
@@ -1004,6 +1067,12 @@ export class McpClientManager {
   ): Promise<McpCallResult> {
     const cleanUid = (uid || '').trim();
     if (!cleanUid) return { ok: false, error: 'MCP tools need a signed-in user.', notExecuted: true };
+    // Pass4 C1: exclusion refusal deliberately omits notExecuted —
+    // the API side must not fall back to a local credential child
+    // beside its own local verify path. Retry after verify.
+    if (this.verifyExclusion) {
+      return { ok: false, error: 'MCP is paused while a build verification runs on the worker — retry shortly.' };
+    }
     await this.evictIdleRuntimes();
     const started = await this.ensureStarted(def, cleanUid, pairingId);
     const rt = this.runtimeFor(def, cleanUid, pairingId);

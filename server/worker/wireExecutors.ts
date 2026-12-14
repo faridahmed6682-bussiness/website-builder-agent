@@ -18,7 +18,7 @@ import {
   VerifyBusyError,
   VerifyValidationError,
 } from './verifyExecutor.ts';
-import { clearVerifyRamMode, evictIdleMcpForVerify, handleMcpClose, mcpRpcHandler, setVerifyRunningForRamBudget } from './mcpExecutor.ts';
+import { beginMcpVerifyExclusion, clearVerifyRamMode, endMcpVerifyExclusion, handleMcpClose, mcpRpcHandler, setVerifyRunningForRamBudget } from './mcpExecutor.ts';
 
 /** Error carrying an HTTP status + machine code internalRoutes
  * honours (duck-typed there so internalRoutes never imports the
@@ -50,7 +50,13 @@ export function wireWorkerExecutors(deps: WireExecutorsDeps = {}): () => void {
     // A06-H2/A14-M3: evict idle MCP children + cap MCP to 1 while
     // verify runs (joint RAM budget on the 512MB worker).
     setVerifyRunningForRamBudget(true);
-    await evictIdleMcpForVerify().catch(() => undefined);
+    // Pass4 C1: purge every MCP runtime and refuse new MCP spawns
+    // for the job's duration. The verify sandbox masks environs of
+    // pids alive at spawn (supervisor/worker), but an MCP child
+    // spawned mid-job would be unmasked — mutual exclusion is the
+    // only closure for MCP credentials, and it also subsumes the
+    // idle-eviction RAM measure above.
+    await beginMcpVerifyExclusion().catch(() => undefined);
     try {
       return await runVerify(body, { signal });
     } catch (err) {
@@ -66,6 +72,7 @@ export function wireWorkerExecutors(deps: WireExecutorsDeps = {}): () => void {
       if (err instanceof VerifyAbortedError) throw httpError(499, err.message, 'ABORTED');
       throw err;
     } finally {
+      endMcpVerifyExclusion();
       clearVerifyRamMode();
     }
   };

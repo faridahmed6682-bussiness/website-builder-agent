@@ -444,10 +444,14 @@ function scrubbedEnv(tmpDir: string): Record<string, string> {
   const env: Record<string, string> = {};
   // HOME is NOT passed through (H2): the worker's real HOME may hold
   // ~/.npmrc tokens / git credential helpers. Children get the tmp job
-  // dir as HOME. NOTE: same-UID /proc/<parent>/environ secret exposure
-  // cannot be fixed here — that is bootstrap/sandbox scope (different
-  // UID / private /proc) or an explicit owner waiver; env scrubbing
-  // alone must not be claimed as secret isolation.
+  // dir as HOME. NOTE: env scrubbing alone is NOT secret isolation —
+  // same-UID project code could read /proc/<pid>/environ of the
+  // supervisor (WORKER_SHARED_SECRET) and of warm MCP children (spawn
+  // credentials). Pass4 C1 mitigation below (verify sandbox) covers
+  // /proc for verify children when user namespaces are available;
+  // when they are not, wireExecutors enforces MCP/verify mutual
+  // exclusion instead. The supervisor environ remains the residual
+  // in that fallback (see workerMain.ts).
   for (const key of ['PATH', 'TMPDIR', 'LANG', 'LC_ALL', 'TZ', 'SystemRoot', 'windir']) {
     const v = process.env[key];
     if (v) env[key] = v;
@@ -497,6 +501,127 @@ export function findWorkerNodeModules(): string | null {
   return null;
 }
 
+// ===========================================================================
+// Pass4 C1 — verify-child /proc sandbox.
+//
+// Threat: verify children execute project/dependency code (build/test
+// scripts, npm lifecycle scripts during install) as the SAME UID as
+// the worker. Env scrubbing does not stop that code reading
+// /proc/<pid>/environ of sibling processes: the supervisor's initial
+// environ still carries WORKER_SHARED_SECRET (workerMain.ts), and
+// warm MCP children carry their spawn credentials in env. /proc
+// environ is owner-readable, and same UID passes that check.
+//
+// Mitigation when the platform allows unprivileged user namespaces:
+// run every verify command inside `unshare --user --map-root-user
+// --mount`, bind-masking /dev/null over the environ+cmdline of every
+// pid existing at spawn (supervisor, worker, warm MCP children),
+// then drop the capability bounding set (setpriv) before exec'ing
+// the real command so the masks cannot simply be unmounted from
+// inside (verified: umount fails after the drop). Alternatives
+// rejected empirically: a fresh procfs mount (--mount-proc /
+// hidepid) fails EPERM under container masked-path mounts, and an
+// empty tmpfs over all of /proc breaks the native tsc binary
+// (Go runtime panics on readlink /proc/self/exe) — masking only the
+// credential-bearing files keeps /proc/self/exe and friends working
+// for the toolchain. Opt out with NEXUS_VERIFY_SANDBOX=off.
+//
+// Masking covers pids alive at spawn; an MCP child spawned DURING
+// the job would not be masked. wireExecutors therefore always
+// enforces MCP/verify mutual exclusion (purge + gate) regardless of
+// sandbox state — the sandbox's job is the supervisor/worker
+// environ, exclusion's job is MCP credentials. When namespaces are
+// unavailable (probe fails — e.g. AppArmor userns restrictions,
+// seccomp, non-Linux), verify still runs unsandboxed (never break
+// the verdict path) with exclusion still applied; the supervisor
+// environ secret remains readable in that fallback — a different
+// UID / hidepid platform sandbox is the only full closure there.
+//
+// Residual even when sandboxed: same-UID filesystem access outside
+// /proc (worker tmp dirs, readable files), signals to sibling
+// processes, and raw-syscall namespace escapes by determined code
+// are NOT closed by this. It removes the trivial environ read.
+// ===========================================================================
+
+const VERIFY_SANDBOX_MARKER = 'nexus-verify-sandbox-unavailable';
+const VERIFY_SANDBOX_WRAPPER =
+  'n=0; for d in /proc/[0-9]*; do'
+  + ' mount --bind /dev/null "$d/environ" 2>/dev/null && n=$((n+1));'
+  + ' mount --bind /dev/null "$d/cmdline" 2>/dev/null; done;'
+  + ` [ "$n" -gt 0 ] || { echo ${VERIFY_SANDBOX_MARKER} >&2; exit 126; };`
+  + ' exec setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all --nnp "$@"';
+
+/** Pure argv builder (test-pinned): wrap one command in the sandbox. */
+export function buildSandboxedCommand(
+  command: string,
+  argv: string[],
+): { command: string; argv: string[] } {
+  return {
+    command: 'unshare',
+    argv: [
+      '--user', '--map-root-user', '--mount', '--propagation', 'private',
+      'sh', '-c', VERIFY_SANDBOX_WRAPPER, 'sh', command, ...argv,
+    ],
+  };
+}
+
+let sandboxProbe: Promise<boolean> | null = null;
+let sandboxWarned = false;
+
+function sandboxOptedOut(): boolean {
+  const v = (process.env.NEXUS_VERIFY_SANDBOX ?? '').trim().toLowerCase();
+  return v === 'off' || v === '0' || v === 'false';
+}
+
+/** One cached probe of the exact sandbox chain (unshare + environ
+ * bind-mask + setpriv cap drop). The probe child carries a canary
+ * in its env and asserts no /proc/<pid>/environ readable from
+ * inside contains it, and that /proc/self/exe still resolves (the
+ * native tsc binary needs it). Never throws; false = run
+ * unsandboxed (MCP exclusion upstream still applies). */
+export function verifySandboxActive(): Promise<boolean> {
+  sandboxProbe ??= (async (): Promise<boolean> => {
+    if (process.platform !== 'linux' || sandboxOptedOut()) return false;
+    const probeScript = [
+      "const fs = require('fs');",
+      "try { fs.readlinkSync('/proc/self/exe'); } catch { process.exit(1); }",
+      "for (const e of fs.readdirSync('/proc')) {",
+      "  if (!/^\\d+$/.test(e)) continue;",
+      "  try { if (fs.readFileSync('/proc/' + e + '/environ', 'utf8').includes('nexus-sandbox-probe-canary')) process.exit(1); } catch {}",
+      '}',
+    ].join('\n');
+    const probe = buildSandboxedCommand(process.execPath, ['-e', probeScript]);
+    const ok = await new Promise<boolean>((resolve) => {
+      let settled = false;
+      const done = (v: boolean): void => { if (!settled) { settled = true; resolve(v); } };
+      try {
+        const child = spawn(probe.command, probe.argv, {
+          env: { PATH: process.env.PATH ?? '', NEXUS_SANDBOX_PROBE: 'nexus-sandbox-probe-canary' },
+          stdio: 'ignore',
+        });
+        const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* gone */ } done(false); }, 3_000);
+        timer.unref();
+        child.on('error', () => { clearTimeout(timer); done(false); });
+        child.on('close', (code) => { clearTimeout(timer); done(code === 0); });
+      } catch {
+        done(false);
+      }
+    });
+    if (!ok && !sandboxWarned) {
+      sandboxWarned = true;
+      console.warn('[verify] /proc sandbox unavailable (user namespaces blocked?) — verify children run unsandboxed; MCP/verify mutual exclusion applies, supervisor environ residual remains (Pass4 C1)');
+    }
+    return ok;
+  })();
+  return sandboxProbe;
+}
+
+/** Test hook: forget the cached probe (env/platform changes). */
+export function resetVerifySandboxProbeForTests(): void {
+  sandboxProbe = null;
+  sandboxWarned = false;
+}
+
 interface RunOutcome {
   exitCode: number;
   stdout: string;
@@ -529,8 +654,10 @@ export function activeVerifyTreeCount(): number { return activeVerifyPgids.size;
 
 /** Spawn detached (own process group) so a timeout kills the whole tree
  * — npm -> sh -> vite/vitest workers included (R04: local execFile
- * timeout orphans grandchildren). */
-function runCommand(
+ * timeout orphans grandchildren). Pass4 C1: sandboxed (environ-masked /proc)
+ * whenever the probe passed; the wrapper execs the real command, so
+ * pid/pgid/exit-code/signal semantics are unchanged. */
+async function runCommand(
   command: string,
   argv: string[],
   cwd: string,
@@ -538,6 +665,8 @@ function runCommand(
   env: Record<string, string>,
   signal?: AbortSignal,
 ): Promise<RunOutcome> {
+  const sandboxed = await verifySandboxActive();
+  const spawnSpec = sandboxed ? buildSandboxedCommand(command, argv) : { command, argv };
   return new Promise((resolve) => {
     let stdoutChunks: string[] = []; let stdoutChars = 0;
     let stderrChunks: string[] = []; let stderrChars = 0;
@@ -545,7 +674,7 @@ function runCommand(
     let timedOut = false;
     let aborted = false;
     let settled = false;
-    const child = spawn(command, argv, {
+    const child = spawn(spawnSpec.command, spawnSpec.argv, {
       cwd,
       env,
       detached: true,
@@ -595,6 +724,15 @@ function runCommand(
     const finish = (outcome: RunOutcome): void => {
       if (settled) return;
       settled = true;
+      // Pass4 C1: sandbox mount failed at runtime despite a passing
+      // probe — forget the probe so the next job re-probes (and the
+      // MCP exclusion upstream re-engages if it now fails). A script
+      // forging the marker only forces a re-probe, never a bypass:
+      // this job already ran sandboxed-or-not on the old probe.
+      if (sandboxed && outcome.exitCode === 126 && outcome.stderr.includes(VERIFY_SANDBOX_MARKER)) {
+        sandboxProbe = null;
+        console.warn('[verify] sandbox mount failed at runtime — probe invalidated, next job re-probes (Pass4 C1)');
+      }
       if (child.pid) activeVerifyPgids.delete(child.pid);
       for (const t of timers) clearTimeout(t);
       signal?.removeEventListener('abort', onAbort);

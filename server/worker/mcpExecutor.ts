@@ -329,6 +329,36 @@ function refuse<T extends McpRpcListBody | McpRpcCallBody>(error: string): McpRp
   return { status: 400, body: { ok: false, error } as T };
 }
 
+/** Pass4 C1 MCP/verify mutual exclusion. When the verify /proc
+ * environ mask covers pids alive at verify spawn, but an MCP
+ * child spawned DURING the job would be unmasked and same-UID
+ * project code could read its spawn credentials from
+ * /proc/<pid>/environ. wireExecutors therefore purges every MCP
+ * runtime before such a verify job and holds this gate for its
+ * duration: no new credential-holding child may spawn while project
+ * code runs. Refusal shapes preserve the RPC contract — list answers
+ * [] with ok=true (empty is never declaration-cached on either side,
+ * so MCP recovers next turn) and call answers a tool-level failure
+ * (ok=true, result.ok=false) so the API side does NOT retry locally
+ * and spawn the credential child beside its own local verify
+ * fallback. Refcounted: verify jobs queue serially, but overlapping
+ * handler invocations must not clear each other's gate. */
+let verifyExclusionRefCount = 0;
+export function isMcpVerifyExclusionActive(): boolean { return verifyExclusionRefCount > 0; }
+
+/** Engage exclusion + purge all MCP runtimes. Call BEFORE the verify
+ * job starts; pair every call with endMcpVerifyExclusion. */
+export async function beginMcpVerifyExclusion(): Promise<void> {
+  verifyExclusionRefCount += 1;
+  if (defaultManager) {
+    await defaultManager.purgeAllForVerifyExclusion().catch(() => undefined);
+  }
+}
+export function endMcpVerifyExclusion(): void {
+  verifyExclusionRefCount = Math.max(0, verifyExclusionRefCount - 1);
+  if (verifyExclusionRefCount === 0) defaultManager?.clearVerifyExclusion();
+}
+
 /** POST /internal/mcp/list — list one server's tools on the worker.
  * Mirrors local manager semantics: a down/failing server lists []
  * with ok=true (the turn proceeds without it), exactly as local
@@ -337,6 +367,7 @@ export async function handleMcpList(
   body: unknown,
   deps?: McpExecutorDeps,
 ): Promise<McpRpcResponse<McpRpcListBody>> {
+  if (isMcpVerifyExclusionActive()) return { status: 200, body: { ok: true, tools: [] } };
   const { manager, baseDefs } = executorState(deps);
   const validated = validateRequest(body, baseDefs);
   if (!validated.ok) return refuse(validated.error);
@@ -362,6 +393,15 @@ export async function handleMcpCall(
   body: unknown,
   deps?: McpExecutorDeps,
 ): Promise<McpRpcResponse<McpRpcCallBody>> {
+  if (isMcpVerifyExclusionActive()) {
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        result: { ok: false, error: 'MCP is paused while a build verification runs on the worker — retry shortly.' },
+      },
+    };
+  }
   const { manager, baseDefs } = executorState(deps);
   const validated = validateRequest(body, baseDefs);
   if (!validated.ok) return refuse(validated.error);
@@ -538,14 +578,15 @@ export async function closeMcpExecutor(): Promise<void> {
   await manager.closeAll().catch(() => undefined);
 }
 
-/** A06-H2/A14-M3 joint RAM budget: before a verify job, evict idle
- * MCP children so verify tree + MCP children never share 512MB.
- * Busy children (in-flight call) are left; verify queue is serial.
- * B06-H1: spawns during verify are NOT refused — they are capped at
- * 1 live child. The mode propagates to an existing manager here, is
- * applied at construction in executorState, and is mirrored into the
- * process-wide childRamBudget so any manager created mid-verify (or
- * recreated after closeMcpExecutor) starts capped. */
+/** A06-H2/A14-M3 joint RAM budget: cap MCP at 1 live child while a
+ * verify job runs so verify tree + MCP children never share 512MB.
+ * (Pass4 C1 exclusion above now also purges + gates MCP during
+ * worker verify; the cap still governs heavy-child mode and any
+ * manager created mid-verify.) The mode propagates to an existing
+ * manager here, is applied at construction in executorState, and is
+ * mirrored into the process-wide childRamBudget so any manager
+ * created mid-verify (or recreated after closeMcpExecutor) starts
+ * capped. */
 export function setVerifyRunningForRamBudget(running: boolean): void {
   if (running) {
     verifyRamRefCount += 1;
@@ -562,10 +603,6 @@ export function setVerifyRunningForRamBudget(running: boolean): void {
   }
 }
 export function isVerifyRunningForRamBudget(): boolean { return verifyRamRefCount > 0; }
-export async function evictIdleMcpForVerify(): Promise<void> {
-  if (!defaultManager) return;
-  await defaultManager.evictIdleForVerify().catch(() => undefined);
-}
 
 export function clearVerifyRamMode(): void {
   setVerifyRunningForRamBudget(false);

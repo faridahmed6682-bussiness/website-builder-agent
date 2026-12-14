@@ -21,13 +21,18 @@
 // heap only and its /proc environ never contains it. This
 // supervisor's own /proc environ still contains the secret —
 // generated code could read the SUPERVISOR's environ instead.
-// Residual, honestly: same-UID /proc is only fully closed by a
-// different UID / hidepid sandbox, which Render free does not
-// offer. The scrub removes the secret from the process that
-// spawns generated code and from every descendant env; it does
-// not make the secret unreadable to same-UID code that goes
-// looking at parent processes. (The server.ts SERVICE_ROLE=worker
-// rollback path carries the same residual in-process.)
+// Pass4 C1 mitigation: verify children run with sibling environs bind-masked
+// (user+mount namespace + capability drop, probed in
+// verifyExecutor) whenever the platform allows unprivileged user
+// namespaces, which closes that read; when it does not, MCP
+// runtimes are purged + gated for the verify duration so MCP
+// credentials are not resident, but this supervisor's environ
+// remains readable to same-UID generated code. Residual,
+// honestly: that fallback is only fully closed by a different
+// UID / hidepid sandbox, which Render free does not offer. (The
+// server.ts SERVICE_ROLE=worker rollback path carries the same
+// residual in-process, plus the secret in the worker's own
+// environ.)
 //
 // Supervisor cost: bare node (~60 MB RSS on this VM class) stays
 // resident forwarding SIGTERM/SIGINT and exiting with the child's

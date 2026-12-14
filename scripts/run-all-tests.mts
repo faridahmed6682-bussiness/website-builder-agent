@@ -87,7 +87,7 @@ const runnerArgs: string[] = [];
 // lower only in the same commit that deletes them.
 const FLOORS: ReadonlyArray<readonly [string, number, number]> = [
   ['server/agent/__tests__', testFiles.length, 327],
-  ['server/worker/__tests__', workerTestFiles.length, 1],
+  ['server/worker/__tests__', workerTestFiles.length, 2],
   ['src/lib/__tests__', clientTestFiles.length, 5],
   ['scripts/*-proof.mts', proofFiles.length, 43],
 ];
