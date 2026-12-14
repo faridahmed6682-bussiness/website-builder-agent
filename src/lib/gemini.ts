@@ -11,6 +11,7 @@ import {
   type FreeTierCode,
 } from './freeTier';
 import { parseApiError } from './apiError';
+import { allowedChatImageUrl } from './frontendCore';
 
 export type { KeyMetadata };
 
@@ -386,8 +387,12 @@ async function consumeTurnSseResponse(
   const decoder = new TextDecoder();
   let buffer = '';
   let accumulatedText = initialText;
-  let latestImageUrl: string | undefined = initialImageUrl;
-  const imageUrls: string[] = initialImageUrl ? [initialImageUrl] : [];
+  // Pass5 M5: live image origins are allowlisted like persisted
+  // ones (Pass4 M5) — a foreign imageUrl in an SSE/snapshot/seed
+  // must not render as a tracking beacon or persist into state.
+  const seedImageUrl = allowedChatImageUrl(initialImageUrl);
+  let latestImageUrl: string | undefined = seedImageUrl;
+  const imageUrls: string[] = seedImageUrl ? [seedImageUrl] : [];
   let sawDone = false;
   // A12-M1: stream_gap bookkeeping — dropped events are resynced from
   // the turn snapshot before this function returns.
@@ -465,13 +470,15 @@ async function consumeTurnSseResponse(
         callbacks.onUpdateText(accumulatedText, latestImageUrl, [...imageUrls]);
         break;
 
-      case 'image':
-        if (typeof event.imageUrl === 'string') {
-          latestImageUrl = event.imageUrl;
-          if (!imageUrls.includes(event.imageUrl)) { imageUrls.push(event.imageUrl); if (imageUrls.length > 12) imageUrls.splice(0, imageUrls.length - 12); }
+      case 'image': {
+        const imageUrl = allowedChatImageUrl(event.imageUrl);
+        if (imageUrl) {
+          latestImageUrl = imageUrl;
+          if (!imageUrls.includes(imageUrl)) { imageUrls.push(imageUrl); if (imageUrls.length > 12) imageUrls.splice(0, imageUrls.length - 12); }
         }
         callbacks.onUpdateText(accumulatedText, latestImageUrl, [...imageUrls]);
         break;
+      }
 
       case 'action':
         if (typeof event.action === 'string' && event.action) {
@@ -859,9 +866,17 @@ export function parseTurnStatusSnapshot(value: unknown): TurnStatusSnapshot | nu
   const modifiedFiles = asStringArray(value.modifiedFiles);
   if (modifiedFiles) snapshot.modifiedFiles = modifiedFiles;
   if (typeof value.committedText === 'string') snapshot.committedText = value.committedText;
-  if (typeof value.latestImageUrl === 'string') snapshot.latestImageUrl = value.latestImageUrl;
-  const snapImageUrls = asStringArray(value.imageUrls);
-  if (snapImageUrls) snapshot.imageUrls = snapImageUrls.slice(-12);
+  // Pass5 M5: snapshot images are live-server input — allowlist
+  // both fields (resync/App render them directly).
+  const latestImageUrl = allowedChatImageUrl(value.latestImageUrl);
+  if (latestImageUrl) snapshot.latestImageUrl = latestImageUrl;
+  if (Array.isArray(value.imageUrls)) {
+    const urls = value.imageUrls
+      .map((u) => allowedChatImageUrl(u))
+      .filter((u): u is string => Boolean(u))
+      .slice(-12);
+    if (urls.length) snapshot.imageUrls = urls;
+  }
   if (typeof value.previewUrl === 'string') snapshot.previewUrl = value.previewUrl;
   if (isRecord(value.keyInfo)) {
     const keyInfo: KeyMetadata = {};

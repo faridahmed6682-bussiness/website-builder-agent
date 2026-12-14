@@ -221,7 +221,7 @@ await check('L4: cloud session nested fields narrowed, unknown stripped', async 
     messages: [
       {
         role: 'user', parts: [{ text: 'hi' }, { text: 42 }, 'junk'],
-        imageUrl: 'https://x/y.png', junkField: { evil: true },
+        imageUrl: '/generated/y.png', junkField: { evil: true },
         keyInfo: { keyName: 'K', model: 7 },
       },
       { role: 'system', parts: [{ text: 'drop me' }] },
@@ -244,7 +244,7 @@ await check('L4: cloud session nested fields narrowed, unknown stripped', async 
   assert.strictEqual(session.messages.length, 1);
   const message = session.messages[0] as unknown as Record<string, unknown>;
   assert.deepStrictEqual(message.parts, [{ text: 'hi' }]);
-  assert.strictEqual(message.imageUrl, 'https://x/y.png');
+  assert.strictEqual(message.imageUrl, '/generated/y.png'); // Pass5 M5 allowlisted origin
   assert.strictEqual('junkField' in message, false);
   assert.deepStrictEqual(message.keyInfo, { keyName: 'K' });
   assert.strictEqual(session.actionSteps?.length, 1);

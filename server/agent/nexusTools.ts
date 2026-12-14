@@ -3122,6 +3122,12 @@ async function execBuildSite(args: ToolArgs, execCtx?: LiveExecCtx): Promise<Too
     ? `Open ${siteUrl}. If a Google sign-in page appears and nobody is signed in, stop and reply exactly LOGIN_REQUIRED. Create a new app build named "${projectName}" with this prompt: ${prompt}. Wait for the build to finish (up to 10 minutes). If a free-quota or limit error appears, reply exactly LIMIT_REACHED. When the build is done, download the project ZIP. End your summary with DOWNLOAD: <download URL or file path, or NONE> and FILES: <number of files>.`
     : `Open ${siteUrl}. If a sign-in page appears and nobody is signed in, stop and reply exactly LOGIN_REQUIRED. Create a new project named "${projectName}" with this prompt: ${prompt}. Wait for the build to finish (up to 10 minutes). If a limit error appears, reply exactly LIMIT_REACHED. When the build is done, download the project ZIP. End your summary with DOWNLOAD: <download URL or file path, or NONE> and FILES: <number of files>.`;
   try {
+    // Pass5 HIGH: build_site drives the worker browser (AI Studio /
+    // Lovable) where the GLOBAL google/site cookie stores apply —
+    // same owner-only gate as browse_task/browse_job (Pass4 H1),
+    // before BOTH worker calls, or a visitor turn browses/builds
+    // signed in as the owner.
+    await assertBrowseCookieStoreAllowed(execCtx);
     const summary = await runBrowseTask(task, siteUrl);
     if (/LOGIN_REQUIRED/.test(summary)) {
       return { error: 'The builder needs a signed-in Google/Lovable session in the worker browser (LOGIN_REQUIRED). Sign in once in the worker browser, then try again.' };
@@ -3135,6 +3141,10 @@ async function execBuildSite(args: ToolArgs, execCtx?: LiveExecCtx): Promise<Too
       return { success: true, message: `Builder finished but no ZIP download was returned. ${summary.slice(0, 800)}` };
     }
     // Download the ZIP through the worker (≤8 MB) and import it.
+    // Pass5 HIGH: re-gate — a store occupied during the (up to
+    // 10-minute) build must not let the download job open a worker
+    // context signed in as the owner either.
+    await assertBrowseCookieStoreAllowed(execCtx);
     const job = await runBrowseJob({ type: 'download', url: dlMatch[1] }, {
       onCreated: (jobId, workerUrl) => recordBrowseJob(jobId, execCtx?.pairingId ?? null, workerUrl),
     });
@@ -3661,7 +3671,8 @@ async function execDeshApi(args: ToolArgs): Promise<ToolResult> {
   }
 }
 
-/** Pass4 H1: browse_task / browse_job / browse_vision (screenshot)
+/** Pass4 H1 + Pass5 HIGH: browse_task / browse_job / browse_vision
+ * (screenshot) / build_site (runBrowseTask + download runBrowseJob)
  * create worker browser contexts exactly like a live tab, and the
  * worker applies its GLOBAL google/site cookie stores to every new
  * context — so a non-owner turn could browse signed in as the owner

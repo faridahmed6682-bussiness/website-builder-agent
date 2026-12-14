@@ -154,7 +154,7 @@ await checkAsync('live imageUrls capped (C12-M5)', async () => {
     let count = 0;
     const events = ['data: {"type":"turn_started","turnId":"t1"}'];
     for (let i = 0; i < 15; i++) {
-      events.push(`data: {"type":"image","imageUrl":"https://x.example/${String(i)}.png"}`);
+      events.push(`data: {"type":"image","imageUrl":"/generated/${String(i)}.png"}`); // Pass5 M5 allowlisted origin
     }
     events.push('data: {"type":"done","fullText":"ok"}', '');
     mockSse(events.join('\n\n'));

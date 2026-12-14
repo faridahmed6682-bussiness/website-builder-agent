@@ -6,6 +6,7 @@ import {
   onSignedOutIntent,
 } from './useGoogleAuth';
 import { parseActionSteps } from './db';
+import { allowedChatImageUrl } from './frontendCore';
 import type { ChatSession, PersistedProjectFiles, StoredChatMessage } from './db';
 
 export interface CloudSessionSummary {
@@ -159,7 +160,20 @@ function parseStoredMessage(value: unknown): StoredChatMessage | null {
   }
   const message: Record<string, unknown> = { role: value.role, parts };
   if (typeof value.text === 'string') message.text = value.text;
-  if (typeof value.imageUrl === 'string') message.imageUrl = value.imageUrl;
+  // Pass5 M5: cloud records are untrusted — image origins go through
+  // the same allowlist as sanitizeChatMessage (Pass4 M5), not a bare
+  // string copy, or a poisoned cloud copy renders a tracking beacon
+  // on every device that pulls it. imageUrls (all generated images
+  // of the turn) is preserved the same way, capped at 12.
+  const imageUrl = allowedChatImageUrl(value.imageUrl);
+  if (imageUrl) message.imageUrl = imageUrl;
+  if (Array.isArray(value.imageUrls)) {
+    const urls = value.imageUrls
+      .map((u) => allowedChatImageUrl(u))
+      .filter((u): u is string => Boolean(u))
+      .slice(-12);
+    if (urls.length) message.imageUrls = urls;
+  }
   if (typeof value.isFinished === 'boolean') message.isFinished = value.isFinished;
   if (typeof value.isError === 'boolean') message.isError = value.isError;
   if (isRecord(value.keyInfo)) {
