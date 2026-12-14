@@ -432,7 +432,7 @@ await check('L2: closing agent_status is emitted for cancelled-before-launch and
   const sessionId2 = nextSession('l2b');
   const events2: Array<Record<string, unknown>> = [];
   await assert.rejects(tryRunParallelBuild({
-    planText: plan, task: 'build', sessionId: sessionId2, execCtx: { sessionId: sessionId2 } as never,
+    planText: plan, task: 'build', sessionId: sessionId2, execCtx: { sessionId: sessionId2, pairingId: 's02-owner' } as never,
     sendEvent: (e: Record<string, unknown>) => { events2.push(e); },
     // First call is tryRun's gate; the throw lands inside the run,
     // after the working status was emitted.

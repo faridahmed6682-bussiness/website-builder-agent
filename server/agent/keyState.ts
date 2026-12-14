@@ -983,11 +983,11 @@ function liveLease(entry: KeyStateEntry, now: number): KeyLease | null {
 
 /** Acquire a lease on a key (or refresh it when already held by the same
  * holder). Returns false when a live lease is held by another holder. */
-export async function leaseKey(provider: string, apiKey: string, holder: string, ttlMs: number = KEY_LEASE_TTL_MS, ownerUid?: string | null): Promise<boolean> {
+export async function leaseKey(provider: string, apiKey: string, holder: string, ttlMs: number = KEY_LEASE_TTL_MS, ownerUid?: string | null, opts?: { ignoreCooldown?: boolean }): Promise<boolean> {
   await loadEntries();
   const entry = getOrCreate(provider, apiKey, ownerUid);
   const now = Date.now();
-  if (entry.status === 'disabled' || entry.cooldownUntil > now) return false;
+  if (entry.status === 'disabled' || (!opts?.ignoreCooldown && entry.cooldownUntil > now)) return false;
   const live = liveLease(entry, now);
   if (live && live.holder !== holder) return false;
   entry.lease = { holder, expiresAt: now + Math.max(1000, ttlMs) };

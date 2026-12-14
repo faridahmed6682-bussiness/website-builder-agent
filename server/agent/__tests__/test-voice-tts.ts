@@ -594,11 +594,11 @@ async function main(): Promise<void> {
         const own = await realFetch(`${base}/api/voice/speak-own`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ text: 'হ্যালো', conversationId: 'default', userText: 'হ্যালো বলো' }),
+          body: JSON.stringify({ text: 'হ্যালো', conversationId: 'voice-tts-owner-pairing', userText: 'হ্যালো বলো' }),
         });
         assert.strictEqual(own.status, 200);
         assert.strictEqual(recorded.length, 1);
-        assert.strictEqual(recorded[0]?.conversationId, 'default');
+        assert.strictEqual(recorded[0]?.conversationId, 'voice-tts-owner-pairing');
         assert.strictEqual(recorded[0]?.userText, 'হ্যালো বলো');
         assert.strictEqual(recorded[0]?.ownerKey, 'tts-owner-pairing');
         // Pass1 A08-08: voice bind no longer first-use claims — the
@@ -661,7 +661,7 @@ async function main(): Promise<void> {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             text: 'first chunk of a long reply',
-            conversationId: 'default',
+            conversationId: 'voice-tts-owner-pairing',
             userText: 'লম্বা উত্তর দাও',
             recordText: 'first chunk of a long reply, continued in the second chunk, and finished here',
           }),

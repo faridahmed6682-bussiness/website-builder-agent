@@ -416,7 +416,8 @@ export async function speakText(text: string, opts: SpeakOptions = {}): Promise<
   // Audit A20 M75: one holder per call; each attempt leases its key and
   // releases it right after, so TTS never shares a key with a live call.
   const holder = `tts-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-  outer: for (const model of TTS_MODELS) {
+  outer: for (let modelIdx = 0; modelIdx < TTS_MODELS.length; modelIdx++) {
+    const model = TTS_MODELS[modelIdx];
     for (const desc of keys) {
       const key = desc.value;
       const keyOwner = desc.ownerUid;
@@ -429,7 +430,7 @@ export async function speakText(text: string, opts: SpeakOptions = {}): Promise<
       // namespace (an injected store keeps its own scoping).
       const leased = opts.keyStore
         ? await opts.keyStore.lease(key, holder).catch(() => false)
-        : await leaseKey('gemini', key, holder, TTS_LEASE_TTL_MS, keyOwner).catch(() => false);
+        : await leaseKey('gemini', key, holder, TTS_LEASE_TTL_MS, keyOwner, { ignoreCooldown: modelIdx > 0 }).catch(() => false);
       if (!leased) continue;
       leasedAny = true;
       // R2-P2-S05-M4: reserve-then-send, like the chat path — the

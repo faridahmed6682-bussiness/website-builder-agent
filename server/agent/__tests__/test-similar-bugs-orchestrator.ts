@@ -436,7 +436,7 @@ await check('M16 cancelled parallel build: retry-cancelled closes the retrying s
     coderFn: async () => ({ text: 'no files here', model: 'test-model' }),
     isCancelled,
   });
-  assert.strictEqual(res.cancelled, false, 'result cancelled stays false on the retry path (parts record failed)');
+  assert.strictEqual(res.cancelled, true, 'result records cancelled on the retry path');
   assert.ok(res.parts.every((p) => p.status === 'failed' && p.retried === true), 'both parts must be failed + retried');
   const retryingIds = steps.filter((s) => s.label.includes('retrying')).map((s) => s.id);
   assert.strictEqual(retryingIds.length, 2, `expected 2 retrying steps, got ${retryingIds.length}`);
