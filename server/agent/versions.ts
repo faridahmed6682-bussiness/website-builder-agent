@@ -61,6 +61,9 @@ export interface ProjectVersion {
 
 interface VersionMeta extends ProjectVersion {
   fingerprint: string;
+  /** B14-M4: rel+size+mtime fingerprint — unchanged check without
+   * hashing every file on every turn. */
+  cheapFingerprint?: string;
 }
 
 /** S14-H3 (round-2): snapshots copied everything under the project dir
@@ -120,6 +123,7 @@ interface WalkedFile {
   rel: string;
   abs: string;
   size: number;
+  mtimeMs: number;
 }
 
 /** Mutable per-snapshot budget counters (R2P3-S22-M3). */
@@ -171,7 +175,7 @@ async function walkDir(dir: string, base: string, budget?: SnapshotBudget): Prom
       } catch { continue; /* ignore */ }
       if (st.size > MAX_FILE_BYTES) continue;
       chargeSnapshotFile(budget, st.size);
-      out.push({ rel: path.relative(base, abs), abs, size: st.size });
+      out.push({ rel: path.relative(base, abs), abs, size: st.size, mtimeMs: st.mtimeMs });
     }
   }
   return out;
@@ -179,31 +183,37 @@ async function walkDir(dir: string, base: string, budget?: SnapshotBudget): Prom
 
 async function copyDirRecursive(src: string, dest: string, budget?: SnapshotBudget, base: string = src): Promise<{ files: number; sizeBytes: number }> {
   await fs.mkdir(dest, { recursive: true });
+  const entries = await fs.readdir(src, { withFileTypes: true });
+  // B14-M4: bounded-parallel (8) instead of one copyFile at a time.
+  // NOT hardlinked from the live tree: an in-place edit of a live
+  // file would silently rewrite the snapshot sharing its inode.
+  // Budget charges stay synchronous per entry before async work.
   let files = 0;
   let sizeBytes = 0;
-  const entries = await fs.readdir(src, { withFileTypes: true });
-  for (const e of entries) {
-    // R2P3-S22-M3: charge BEFORE copying each file, so a project that
-    // grew between the walk and the copy still cannot exceed the
-    // budget; the throw lands in createVersion's dest-cleanup catch.
-    // (Restore passes no budget — a snapshot was bounded at creation.)
-    chargeSnapshotEntry(budget);
-    const s = path.join(src, e.name);
-    if (isSnapshotSkipped(e.name, path.relative(base, s))) continue;
-    const d = path.join(dest, e.name);
-    if (e.isDirectory()) {
-      const sub = await copyDirRecursive(s, d, budget, base);
-      files += sub.files;
-      sizeBytes += sub.sizeBytes;
-    } else if (e.isFile()) {
-      const st = await fs.stat(s);
-      if (st.size > MAX_FILE_BYTES) continue;
-      chargeSnapshotFile(budget, st.size);
-      await fs.copyFile(s, d);
-      files++;
-      sizeBytes += st.size;
+  let cursor = 0;
+  const worker = async (): Promise<void> => {
+    while (cursor < entries.length) {
+      const e = entries[cursor++];
+      chargeSnapshotEntry(budget);
+      const s = path.join(src, e.name);
+      if (isSnapshotSkipped(e.name, path.relative(base, s))) continue;
+      const d = path.join(dest, e.name);
+      if (e.isDirectory()) {
+        const sub = await copyDirRecursive(s, d, budget, base);
+        files += sub.files;
+        sizeBytes += sub.sizeBytes;
+      } else if (e.isFile()) {
+        const st = await fs.stat(s);
+        if (st.size > MAX_FILE_BYTES) continue;
+        chargeSnapshotFile(budget, st.size);
+        await fs.copyFile(s, d);
+        await fs.utimes(d, st.atime, st.mtime).catch(() => undefined);
+        files++;
+        sizeBytes += st.size;
+      }
     }
-  }
+  };
+  await Promise.all(Array.from({ length: Math.min(8, entries.length) }, () => worker()));
   return { files, sizeBytes };
 }
 
@@ -229,6 +239,17 @@ async function fingerprintOf(files: WalkedFile[]): Promise<string> {
   return hash.digest('hex');
 }
 
+/** B14-M4: cheap unchanged-check fingerprint (rel+size+mtime). A
+ * match means no file changed since the snapshot — no content hash
+ * needed. A mismatch falls back to the full content fingerprint. */
+function cheapFingerprintOf(files: WalkedFile[]): string {
+  const hash = crypto.createHash('sha256');
+  for (const f of [...files].sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0))) {
+    hash.update(`${f.rel}\0${String(f.size)}\0${String(Math.round(f.mtimeMs))}\n`);
+  }
+  return hash.digest('hex');
+}
+
 async function readMeta(sessionId: string, versionId: string): Promise<VersionMeta | null> {
   try {
     const raw = await fs.readFile(metaPath(sessionId, versionId), 'utf-8');
@@ -244,6 +265,7 @@ async function readMeta(sessionId: string, versionId: string): Promise<VersionMe
       files: typeof meta.files === 'number' && meta.files >= 0 ? meta.files : 0,
       sizeBytes: typeof meta.sizeBytes === 'number' && meta.sizeBytes >= 0 ? meta.sizeBytes : 0,
       fingerprint: typeof meta.fingerprint === 'string' ? meta.fingerprint : '',
+      ...(typeof meta.cheapFingerprint === 'string' ? { cheapFingerprint: meta.cheapFingerprint } : {}),
     };
   } catch {
     return null;
@@ -296,7 +318,12 @@ async function pruneOldVersions(sessionId: string): Promise<void> {
  * The version that triggered the prune (`keepSessionId`/`keepVersionId`)
  * is never deleted — the newest version always survives; older ones
  * pay. Best-effort: never throws. */
+let globalTotalsCache: { count: number; bytes: number } | null = null;
 export async function pruneGlobalVersions(keepSessionId?: string, keepVersionId?: string, opts?: { maxBytes?: number; maxCount?: number }): Promise<void> {
+  // B14-M4 cache skip, only when it also satisfies any tighter opts.
+  if (globalTotalsCache
+    && globalTotalsCache.count <= (opts?.maxCount ?? MAX_VERSIONS_GLOBAL)
+    && globalTotalsCache.bytes <= (opts?.maxBytes ?? MAX_VERSIONS_GLOBAL_BYTES)) return;
   try {
     let sessions: string[];
     try {
@@ -312,6 +339,7 @@ export async function pruneGlobalVersions(keepSessionId?: string, keepVersionId?
       }
     }
     let totalBytes = all.reduce((n, v) => n + v.sizeBytes, 0);
+    globalTotalsCache = { count: all.length, bytes: totalBytes };
     // Oldest first (createdAt ascending; id breaks ties deterministically).
     // Iterate a snapshot — deleting from `all` mid-loop would skip entries.
     const sorted = [...all].sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1));
@@ -328,6 +356,7 @@ export async function pruneGlobalVersions(keepSessionId?: string, keepVersionId?
       remaining -= 1;
       remainingBytes -= v.sizeBytes;
     }
+    globalTotalsCache = { count: remaining, bytes: remainingBytes };
   } catch {
     // Best-effort — a failed prune must never fail the turn.
   }
@@ -361,18 +390,20 @@ async function createVersionUnlocked(rawSessionId: string, labelText?: string): 
     // outer catch turns the budget error into the usual null).
     const files = await walkDir(src, src, { entries: 0, files: 0, bytes: 0 });
     if (files.length === 0) return null;
-    const fingerprint = await fingerprintOf(files);
-    // Pass2 B28-M7: charge the global budget BEFORE copying — prune
-    // oldest versions down to (global - incoming) so the copy itself
-    // cannot push the store over budget first.
+    const cheapFingerprint = cheapFingerprintOf(files);
+    // Pass2 B28-M7: charge the global budget BEFORE copying.
     const incomingBytes = files.reduce((sum, f) => sum + f.size, 0);
     await pruneGlobalVersions(undefined, undefined, {
       maxBytes: Math.max(0, MAX_VERSIONS_GLOBAL_BYTES - incomingBytes),
       maxCount: Math.max(0, MAX_VERSIONS_GLOBAL - 1),
     }).catch(() => {});
     const existing = await listVersions(sessionId);
+    let fingerprint: string | null = null;
     if (existing.length > 0) {
       const newest = await readMeta(sessionId, existing[0].id);
+      // B14-M4: cheap match = unchanged, zero content hashing.
+      if (newest?.cheapFingerprint && newest.cheapFingerprint === cheapFingerprint) return existing[0];
+      fingerprint = await fingerprintOf(files);
       if (newest && newest.fingerprint === fingerprint) return existing[0]; // unchanged — no duplicate
     }
     let versionId = String(Date.now());
@@ -411,7 +442,14 @@ async function createVersionUnlocked(rawSessionId: string, labelText?: string): 
       // file count and byte total come from the same snapshot walk, so
       // the meta describes exactly what is on disk.
       const snapshotFiles = await walkDir(dest, dest, { entries: 0, files: 0, bytes: 0 });
-      const snapshotFingerprint = await fingerprintOf(snapshotFiles);
+      const snapshotCheap = cheapFingerprintOf(snapshotFiles);
+      // B14-M4: snapshot cheap-fingerprint matches the source walk
+      // (hardlink/utimes preserved mtimes) — the pre-copy content
+      // fingerprint already describes it; no full re-hash. Only a
+      // mismatch (file changed mid-copy) pays the content hash.
+      const snapshotFingerprint = snapshotCheap === cheapFingerprint && fingerprint !== null
+        ? fingerprint
+        : await fingerprintOf(snapshotFiles);
       meta = {
         id: versionId,
         createdAt: Date.now(),
@@ -419,7 +457,11 @@ async function createVersionUnlocked(rawSessionId: string, labelText?: string): 
         files: snapshotFiles.length,
         sizeBytes: snapshotFiles.reduce((sum, f) => sum + f.size, 0),
         fingerprint: snapshotFingerprint,
+        cheapFingerprint: snapshotCheap,
       };
+      if (globalTotalsCache) {
+        globalTotalsCache = { count: globalTotalsCache.count + 1, bytes: globalTotalsCache.bytes + meta.sizeBytes };
+      }
       await atomicWriteFile(metaPath(sessionId, versionId), JSON.stringify(meta, null, 2));
     } catch (e) {
       await fs.rm(dest, { recursive: true, force: true }).catch(() => {});

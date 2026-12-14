@@ -8084,12 +8084,14 @@ const wordBoundaryRegexCache = new Map<string, RegExp>();
 export function matchesWordBoundary(text: string, needle: string): boolean {
   const n = (needle || '').toLowerCase().trim();
   if (!n) return false;
-  // R2-P1-S15-L1: the needle is lowercased above, so the text must be
-  // lowercased too — the regex has no `i` flag, and a caller passing
-  // mixed-case text ('Add OG:Image tags') would otherwise miss every
-  // trigger. The sole production caller already lowercases, but the
-  // exported helper must be correct on its own.
-  const lowerText = (text || '').toLowerCase();
+  return matchesWordBoundaryLower((text || '').toLowerCase(), n);
+}
+
+/** B14-M6: pre-lowercased text + pre-normalized needle — the hot
+ * path must not re-lowercase the whole prompt per gated check. */
+function matchesWordBoundaryLower(lowerText: string, n: string): boolean {
+  // R2-P1-S15-L1: needle and text are both lowercased by the caller
+  // (exported wrapper above / matchSkillsForPrompt index below).
   let re = wordBoundaryRegexCache.get(n);
   if (!re) {
     // A trigger ending (or starting) in punctuation — e.g. 'og:' or
@@ -8202,6 +8204,44 @@ export const BUILD_FIX_ONLY_SKILLS = new Set<string>([
  * name-part matching changes. */
 const GENERIC_NAME_PARTS = new Set(['research', 'spec', 'constraint', 'agent', 'design', 'expert', 'developer', 'development', 'management', 'system', 'tool', 'tools', 'pro', 'app', 'web', 'code', 'data', 'test', 'testing', 'build', 'builder', 'general', 'advanced', 'modern']);
 
+/** B14-M6: normalized match index, built once at load — lowercased
+ * triggers with first word + word count + strong/core flags, and
+ * lowercased name + parts. Per turn this replaces ~10k
+ * toLowerCase/trim/split normalizations. */
+interface SkillMatchIndexEntry {
+  skill: SkillDefinition;
+  nameLower: string;
+  nameParts: string[];
+  triggers: Array<{ t: string; firstWord: string; words: number; strong: boolean; core: boolean }>;
+}
+let skillMatchIndex: SkillMatchIndexEntry[] | null = null;
+function getSkillMatchIndex(): SkillMatchIndexEntry[] {
+  if (skillMatchIndex) return skillMatchIndex;
+  skillMatchIndex = CODING_SKILLS_REGISTRY.map((skill) => {
+    const nameLower = skill.name.toLowerCase();
+    const nameParts = nameLower.split('-');
+    return {
+      skill,
+      nameLower,
+      nameParts,
+      triggers: skill.triggers
+        .map((trigger) => {
+          const t = trigger.toLowerCase().trim();
+          const words = t ? t.split(/\s+/).length : 0;
+          return {
+            t,
+            firstWord: t.split(/\s+/)[0] ?? '',
+            words,
+            strong: words > 1 || t.length >= 8 || nameParts.includes(t) || BUILD_FIX_ONLY_SKILLS.has(skill.name),
+            core: BENGALI_CORE_TRIGGERS[skill.name]?.includes(t) ?? false,
+          };
+        })
+        .filter((x) => x.t),
+    };
+  });
+  return skillMatchIndex;
+}
+
 export function matchSkillsForPrompt(
   prompt: string,
   maxSkills: number = 3,
@@ -8210,15 +8250,14 @@ export function matchSkillsForPrompt(
   const text = (prompt || '').toLowerCase();
   if (!text.trim() || maxSkills <= 0) return [];
   const allowBuildFixSkills = options?.isBuildOrFix === true;
-  const scored = CODING_SKILLS_REGISTRY.map((skill) => {
+  const scored = getSkillMatchIndex().map(({ skill, nameLower: name, nameParts, triggers }) => {
     if (BUILD_FIX_ONLY_SKILLS.has(skill.name) && !allowBuildFixSkills) {
       return { skill, score: 0 };
     }
     let score = 0;
     let strong = false;
-    for (const trigger of skill.triggers) {
-      const t = trigger.toLowerCase().trim();
-      if (t && text.includes(t.split(/\s+/)[0]) && matchesWordBoundary(text, t)) {
+    for (const { t, firstWord, words, strong: triggerStrong, core } of triggers) {
+      if (text.includes(firstWord) && matchesWordBoundaryLower(text, t)) {
         // R2-P3-S15-M1: score match specificity, not just presence.
         // A multi-word trigger matching the exact phrase ('ship to
         // production', 'quality bar', 'integration branch') is a far
@@ -8229,16 +8268,14 @@ export function matchSkillsForPrompt(
         // top-3 preload (9 of 47 gated trigger phrases). Each extra
         // word in the matched trigger adds +2, so an exact phrase
         // outscores any single-word trigger + name-part combination.
-        const words = t.split(/\s+/).length;
-        if (words > 1 || t.length >= 8 || skill.name.split('-').includes(t) || BUILD_FIX_ONLY_SKILLS.has(skill.name)) { strong = true; score += 1; }
+        if (triggerStrong) { strong = true; score += 1; }
         // Core build skills' curated triggers outrank vendored duplicates.
-        if (BENGALI_CORE_TRIGGERS[skill.name]?.includes(t)) score += 4;
+        if (core) score += 4;
         score += (t.length >= 6 ? 2 : 1) + 2 * (words - 1);
       }
     }
-    const name = skill.name.toLowerCase();
-    if (text.includes(name) && matchesWordBoundary(text, name)) { score += 3; strong = true; }
-    for (const part of name.split('-')) {
+    if (text.includes(name) && matchesWordBoundaryLower(text, name)) { score += 3; strong = true; }
+    for (const part of nameParts) {
       // R2-P1-S15-L4 (second half): dropping the bare-word triggers
       // alone does not stop the over-fire — the hyphen-split name
       // parts score the same words ('research' in pocock-research,
@@ -8249,7 +8286,7 @@ export function matchSkillsForPrompt(
       // The full skill name above still scores, and the multi-word
       // triggers ('research this', 'write a spec', 'set up
       // constraints') still fire.
-      if (part.length >= 4 && !GENERIC_NAME_PARTS.has(part) && text.includes(part) && matchesWordBoundary(text, part)) score += 1;
+      if (part.length >= 4 && !GENERIC_NAME_PARTS.has(part) && text.includes(part) && matchesWordBoundaryLower(text, part)) score += 1;
     }
     return { skill, score, strong };
   }).filter(({ score, strong }) => score >= 4 || (strong && score >= 2));

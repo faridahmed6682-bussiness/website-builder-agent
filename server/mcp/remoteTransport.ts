@@ -43,6 +43,7 @@
 import { createHash } from 'node:crypto';
 import {
   capStructuredContent,
+  cloneListedTools,
   validateListedTool,
   MCP_MAX_TOOL_TEXT_CHARS,
   type McpCallResult,
@@ -176,15 +177,16 @@ export function buildMcpRuntimeKey(
   creds: McpSpawnCredentials,
 ): string | null {
   if (!RUNTIME_KEY_SEGMENT.test(uid) || !RUNTIME_KEY_SEGMENT.test(pairingId)) return null;
-  const envPart = Object.keys(creds.env).sort()
-    .map((name) => `${name}=${creds.env[name]}`)
-    .join('\n');
+  // B06-L2: unambiguous JSON encoding (a value containing
+  // "\n<NAME>=" could collide two env sets under name=value lines)
+  // and 128 bits instead of 64 (worker segment allows 16-64 hex).
   const hash = createHash('sha256')
-    .update(envPart)
-    .update('\0')
-    .update(creds.args.join('\0'))
+    .update(JSON.stringify([
+      Object.keys(creds.env).sort().map((name) => [name, creds.env[name]]),
+      creds.args,
+    ]))
     .digest('hex')
-    .slice(0, 16);
+    .slice(0, 32);
   return `${uid}::${pairingId}::${hash}`;
 }
 
@@ -797,7 +799,7 @@ function declarationCacheGet(key: string, nowMs: number): McpListedTool[] | null
   // LRU order refresh only — atMs (the stale bound) never moves.
   declarationCache.delete(key);
   declarationCache.set(key, hit);
-  return [...hit.tools];
+  return cloneListedTools(hit.tools); // B06-L3
 }
 
 function declarationCachePut(
@@ -807,7 +809,7 @@ function declarationCachePut(
   nowMs: number,
 ): void {
   declarationCache.delete(key);
-  declarationCache.set(key, { tools: [...tools], atMs: nowMs });
+  declarationCache.set(key, { tools: cloneListedTools(tools), atMs: nowMs }); // B06-L3
   declarationIndex.delete(indexKey);
   declarationIndex.set(indexKey, key);
   while (declarationCache.size > DECLARATION_CACHE_MAX_ENTRIES) {

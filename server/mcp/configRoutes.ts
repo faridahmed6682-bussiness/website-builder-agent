@@ -56,6 +56,7 @@ import { getGoogleIdentity } from '../agent/googleSignIn.ts';
 import { getGitHubConnection } from '../agent/githubAuth.ts';
 import { getFirestoreDb } from '../agent/durableMemory.ts';
 import { encryptSecretString, decryptSecretString } from '../agent/userKeyPools.ts';
+import { McpConfigTransientError, isMcpConfigTransientError } from './types.ts';
 
 // H5 (MCP audit): the helpers below refuse a null uid INSIDE
 // themselves (fail closed at the helper level, not just at the
@@ -246,6 +247,26 @@ export function mcpEnvCredentials(id: McpServerId): Record<string, string> {
   return out;
 }
 
+/** B06-L1: env-granted writes (doc absent only — a present doc's
+ * writeEnabled governs, mirroring the per-server resolvers). */
+export function mcpEnvWriteEnabled(id: McpServerId): boolean {
+  const name = id === 'supabase' ? 'SUPABASE_MCP_ALLOW_WRITES'
+    : id === 'stripe' ? 'STRIPE_MCP_ALLOW_WRITES'
+    : id === 'railway' ? 'RAILWAY_MCP_ALLOW_WRITES' : null;
+  return name !== null && (process.env[name] || '').trim().toLowerCase() === '1';
+}
+
+/** B06-L1: env repo allow-list (union with the doc list, mirroring
+ * resolveGitHubAllowedRepos). */
+export function mcpEnvAllowedRepos(): string[] {
+  const out: string[] = [];
+  for (const part of (process.env.GITHUB_MCP_ALLOWED_REPOS || '').split(',')) {
+    const clean = part.trim().toLowerCase();
+    if (clean && isGitHubRepoAllowEntry(clean) && !out.includes(clean)) out.push(clean);
+  }
+  return out;
+}
+
 // ---------------------------------------------------------------------------
 // Firestore store (test override mirrors userKeyPools.ts)
 // ---------------------------------------------------------------------------
@@ -356,7 +377,14 @@ export async function readMcpConfigDocStrict(uid: string | null | undefined, ser
   if (!clean || !isMcpServerId(serverId)) return null;
   const db = getDb();
   if (!db) return null;
-  const snap = await mcpDocRef(db, clean, serverId).get();
+  let snap;
+  try {
+    snap = await mcpDocRef(db, clean, serverId).get();
+  } catch (err) {
+    // B06-M1: transport failure is TRANSIENT, distinct from a
+    // malformed doc (parseMcpConfigSnap below, plain Error).
+    throw new McpConfigTransientError(err instanceof Error ? err.message : 'MCP config read failed');
+  }
   return parseMcpConfigSnap(snap, clean, serverId);
 }
 
@@ -485,6 +513,10 @@ export interface McpCredentialsChecked {
    * applied — resolvers must fail closed, not resolve env
    * credentials/write flags for a doc the owner may have disabled. */
   configError?: boolean;
+  /** B06-M1: configError was a transient read failure, not a
+   * malformed doc — resolvers rethrow so the resolver-error path
+   * (stale declarations / local fallback) can engage. */
+  transientError?: boolean;
 }
 
 /** R2-P2-S21-L2: like readMcpCredentialsForSpawn, but also reports
@@ -507,9 +539,9 @@ export async function readMcpCredentialsForSpawnChecked(
   let doc: McpConfigDoc | null;
   try {
     doc = await readMcpConfigDocStrict(clean, serverId);
-  } catch {
+  } catch (err) {
     console.error(`[mcp-config] Stored MCP config for ${serverId} is malformed or unreadable — refusing env credential fall-through.`);
-    return { credentials: null, undecryptableFields: [], configError: true };
+    return { credentials: null, undecryptableFields: [], configError: true, transientError: isMcpConfigTransientError(err) };
   }
   const out: Record<string, string> = { ...env };
   const undecryptableFields: string[] = [];
@@ -657,8 +689,13 @@ async function serverStatus(
     needsCredentials: def.ownerOnly && !credentialsSet,
     ...(credentialsUndecryptable ? { credentialsUndecryptable: true } : {}),
     ...(configError ? { configError: true } : {}),
-    ...(serverId === 'github' ? { allowedRepos: doc?.allowedRepos ?? [] } : {}),
-    ...(serverId === 'supabase' || serverId === 'stripe' || serverId === 'railway' ? { writeEnabled: doc?.writeEnabled ?? false } : {}),
+    // B06-L1: EFFECTIVE values (doc ?? env / doc ∪ env), mirroring
+    // the resolvers — the UI must not show read-only/no-repos while
+    // spawn is writable, nor hide that a doc save flips env writes.
+    ...(serverId === 'github' ? { allowedRepos: [...new Set([...(doc?.allowedRepos ?? []), ...mcpEnvAllowedRepos()])] } : {}),
+    ...(serverId === 'supabase' || serverId === 'stripe' || serverId === 'railway'
+      ? { writeEnabled: configError ? false : doc ? doc.writeEnabled === true : mcpEnvWriteEnabled(serverId) }
+      : {}),
     credentialFields: def.credentialFields,
   };
 }

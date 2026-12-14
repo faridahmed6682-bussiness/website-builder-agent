@@ -26,6 +26,30 @@ const syncTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const syncSeq = new Map<string, number>();
 const syncChains = new Map<string, Promise<void>>();
 const deletedSessions = new Set<string>();
+/** B20-M10: snapshots awaiting their debounce, flushed with
+ * keepalive on pagehide so closing the tab inside the 1200 ms
+ * window no longer loses the last turn's cloud copy. */
+const pendingSnapshots = new Map<string, ChatSession>();
+let lastIdToken: string | null = null;
+let pagehideHooked = false;
+function hookPagehideFlush(): void {
+  if (pagehideHooked || typeof window === 'undefined') return;
+  pagehideHooked = true;
+  window.addEventListener('pagehide', () => {
+    for (const [id, snapshot] of pendingSnapshots) {
+      if (deletedSessions.has(id) || !lastIdToken) continue;
+      try {
+        void fetch(`/api/cloud/sessions/${encodeURIComponent(id)}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${lastIdToken}` },
+          body: JSON.stringify(snapshot),
+          keepalive: true,
+        }).catch(() => undefined);
+      } catch { /* unload */ }
+    }
+    pendingSnapshots.clear();
+  });
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
@@ -172,6 +196,8 @@ export async function syncSessionToCloud(session: ChatSession, immediate = false
   if (!session?.id) return;
   const sessionId = session.id;
   const snapshot = structuredClone(session); // snapshot before debounce
+  hookPagehideFlush();
+  pendingSnapshots.set(sessionId, snapshot);
   // An explicit new sync for this id supersedes an earlier delete
   // tombstone (the session exists again); stale syncs scheduled
   // before the delete carry an older sequence and stay blocked.
@@ -194,7 +220,8 @@ export async function syncSessionToCloud(session: ChatSession, immediate = false
       try {
         if (deletedSessions.has(sessionId) || syncSeq.get(sessionId) !== seq) return;
         const idToken = await getFreshGoogleIdToken();
-        if (!idToken) return; // User is not signed in; purely local persistence in IndexedDB
+        if (!idToken) { pendingSnapshots.delete(sessionId); return; } // not signed in; local only
+        lastIdToken = idToken;
         if (deletedSessions.has(sessionId) || syncSeq.get(sessionId) !== seq) return;
 
         let lastErr: unknown = null;
@@ -206,12 +233,33 @@ export async function syncSessionToCloud(session: ChatSession, immediate = false
               body: JSON.stringify(snapshot),
               signal: AbortSignal.timeout(15_000),
             });
-            if (res.ok) { lastErr = null; break; }
+            if (res.ok) {
+              lastErr = null;
+              // B20-M5: surface server-side truncation instead of
+              // silently believing the whole session is in cloud.
+              const body: unknown = await res.json().catch(() => null);
+              if (isRecord(body) && (body.truncatedMessages === true || body.truncatedActionSteps === true)) {
+                console.warn('[cloudSessionSync] Cloud copy truncated by server caps:', {
+                  messages: body.truncatedMessages === true,
+                  actionSteps: body.truncatedActionSteps === true,
+                });
+                try { window.dispatchEvent(new CustomEvent('nexus-cloud-truncated', { detail: { sessionId } })); } catch { /* no window */ }
+              }
+              break;
+            }
+            if (res.status === 409) {
+              // B20-H4: a newer cloud copy exists (other tab/device);
+              // this stale snapshot must not overwrite it.
+              console.warn('[cloudSessionSync] Stale snapshot rejected by server (newer cloud copy kept).');
+              lastErr = null;
+              break;
+            }
             lastErr = new Error(`cloud sync PUT ${String(res.status)}`);
             if (res.status < 500) break;
           } catch (e) { lastErr = e; }
           await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
         }
+        pendingSnapshots.delete(sessionId);
         if (lastErr) throw lastErr;
       } catch (err) {
         console.warn('[cloudSessionSync] Background sync note:', err);
@@ -310,7 +358,27 @@ export async function deleteCloudSession(sessionId: string): Promise<boolean> {
         Authorization: `Bearer ${idToken}`,
       },
     });
-    return res.ok;
+    // B20-L3: trust the body, not just the status line.
+    if (!res.ok) return false;
+    const body: unknown = await res.json().catch(() => null);
+    return isRecord(body) ? body.success !== false : true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * B20-H5: delete every server-side copy of a chat (chat file,
+ * per-chat memory, durable conversation, project dir, versions,
+ * turn checkpoint) so it cannot resurrect after deletion.
+ */
+export async function deleteServerSessionData(sessionId: string): Promise<boolean> {
+  pendingSnapshots.delete(sessionId);
+  try {
+    const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/server-data`, { method: 'DELETE' });
+    if (!res.ok) return false;
+    const body: unknown = await res.json().catch(() => null);
+    return isRecord(body) ? body.success === true : false;
   } catch {
     return false;
   }

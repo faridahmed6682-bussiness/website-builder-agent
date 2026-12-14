@@ -1374,16 +1374,37 @@ export function clearSystemLogs(): void {
 }
 
 import fsSync from "fs";
-import { atomicWriteFile } from './atomicFile.ts';
+import { atomicWriteFile, readFileHead } from './atomicFile.ts';
 
 // Track last successful responding key persistently so Nexus remembers and prioritizes it across turns & restarts
 const STICKY_KEY_FILE = path.resolve(process.cwd(), '.nexus_sticky_key.json');
 const stickyByNamespace = new Map<string,string>();
 try{const parsed:unknown=JSON.parse(fsSync.readFileSync(STICKY_KEY_FILE,'utf-8'));if(isRecord(parsed)){if(typeof parsed.keyId==='string')stickyByNamespace.set('legacy',parsed.keyId);if(isRecord(parsed.byNamespace))for(const [k,v] of Object.entries(parsed.byNamespace))if(typeof v==='string')stickyByNamespace.set(k,v);}}catch{}
 export function getLastSuccessfulKeyId(namespace: string = 'legacy'): string | null { return stickyByNamespace.get(namespace) ?? null; }
+/** B14-L4: LRU cap — one entry per namespace forever was a slow leak
+ * + whole-map rewrite amplification. B14-M5: persistence debounced
+ * (2 s) instead of a full atomic rewrite per success. */
+const STICKY_MAX_NAMESPACES = 500;
+let stickyPersistTimer: NodeJS.Timeout | null = null;
 function persistStickyKeyId(keyId: string | null, namespace: string = 'legacy') {
-  if(keyId)stickyByNamespace.set(namespace,keyId);else stickyByNamespace.delete(namespace);
-  atomicWriteFile(STICKY_KEY_FILE, JSON.stringify({ byNamespace: Object.fromEntries(stickyByNamespace), updatedAt: Date.now() })).catch(() => {});
+  stickyByNamespace.delete(namespace);
+  if(keyId)stickyByNamespace.set(namespace,keyId);
+  while (stickyByNamespace.size > STICKY_MAX_NAMESPACES) {
+    const oldest = stickyByNamespace.keys().next().value;
+    if (oldest === undefined) break;
+    stickyByNamespace.delete(oldest);
+  }
+  if (stickyPersistTimer) return;
+  stickyPersistTimer = setTimeout(() => {
+    stickyPersistTimer = null;
+    atomicWriteFile(STICKY_KEY_FILE, JSON.stringify({ byNamespace: Object.fromEntries(stickyByNamespace), updatedAt: Date.now() })).catch(() => {});
+  }, 2000);
+  stickyPersistTimer.unref?.();
+}
+/** B20-H6: flush the debounced sticky-key write on shutdown. */
+export async function flushStickyKeyId(): Promise<void> {
+  if (stickyPersistTimer) { clearTimeout(stickyPersistTimer); stickyPersistTimer = null; }
+  await atomicWriteFile(STICKY_KEY_FILE, JSON.stringify({ byNamespace: Object.fromEntries(stickyByNamespace), updatedAt: Date.now() })).catch(() => {});
 }
 const SECRETS_FILE = path.resolve(process.cwd(), '.secrets.json');
 
@@ -2339,6 +2360,8 @@ async function writeSecretsAtomic(toSave: KeyConfig[]): Promise<void> {
 // concurrent saveSecrets calls used to interleave their writes and the
 // loser silently overwrote the winner's keys.
 let saveSecretsQueue: Promise<void> = Promise.resolve();
+/** B20-H6: shutdown flush for the secrets save queue. */
+export async function flushSecretsWrites(): Promise<void> { await saveSecretsQueue.catch(() => undefined); }
 
 // S18-H7 — merge, don't replace, on POST /api/secrets. The old route
 // wrote exactly the posted list to .secrets.json, so one POST with []
@@ -5298,8 +5321,8 @@ export function streamCeilingError(maxBytes: number = STREAM_ROUND_MAX_BYTES): E
 // preview immediately, then at most every 100 ms or 16 KB of growth;
 // the post-round committed-text event always carries the full text, so
 // no preview content is lost, only intermediate repaints.
-export const STREAM_PREVIEW_MIN_INTERVAL_MS = 100;
-export const STREAM_PREVIEW_MIN_GROWTH_CHARS = 16 * 1024;
+export const STREAM_PREVIEW_MIN_INTERVAL_MS = 250; // B14-M7: cumulative-text events at 10fps were O(n^2) SSE bytes
+export const STREAM_PREVIEW_MIN_GROWTH_CHARS = 32 * 1024;
 export function createStreamPreviewCoalescer(
   minIntervalMs: number = STREAM_PREVIEW_MIN_INTERVAL_MS,
   minGrowthChars: number = STREAM_PREVIEW_MIN_GROWTH_CHARS,
@@ -5446,7 +5469,7 @@ export async function collectSessionWorkspaceNotes(
   try {
     const stat = await fs.stat(abs);
     if (stat.isFile() && stat.size > 40) {
-      const head = await fs.readFile(abs, 'utf-8').then((c) => c.slice(0, 600)).catch(() => '');
+      const head = (await readFileHead(abs, 4096)).slice(0, 600); // B14-L2
       const titleMatch = head.match(/<title>([^<]+)<\/title>/i);
       notes.push(`- ${target} exists (${String(stat.size)} bytes${titleMatch ? `, title: "${titleMatch[1].trim()}"` : ''})`);
       return notes;
@@ -6577,10 +6600,10 @@ export async function buildReviewBrief(sessionId: string | undefined, rawUserPro
         lines.push(`- ${f.name} (${String(st.size)} bytes)`);
       } catch { /* ignore */ }
     }
-    const html = await fs.readFile(path.join(dir, 'index.html'), 'utf-8').catch(() => '');
+    const html = await readFileHead(path.join(dir, 'index.html'), 8192); // B14-L2
     if (html) lines.push(`\nMain index.html (first 1500 chars):\n${html.slice(0, 1500)}`);
     for (const rel of ['package.json', 'src/App.tsx', 'App.tsx', 'src/App.jsx', 'App.jsx']) {
-      const content = await fs.readFile(path.join(dir, rel), 'utf-8').catch(() => '');
+      const content = await readFileHead(path.join(dir, rel), 8192); // B14-L2
       if (content) {
         lines.push(`\n${rel} (first 1500 chars):\n${content.slice(0, 1500)}`);
       }

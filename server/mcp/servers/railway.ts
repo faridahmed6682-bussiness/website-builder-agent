@@ -141,7 +141,7 @@ import { isOwnerRequest } from '../../auth.ts';
 import { getFirestoreDb } from '../../agent/durableMemory.ts';
 import { encryptSecretString, decryptSecretString } from '../../agent/userKeyPools.ts';
 import { resolveServerEntry } from '../resolveEntry.ts';
-import type { McpServerDef } from '../types.ts';
+import { McpConfigTransientError, type McpServerDef } from '../types.ts';
 
 // ---------------------------------------------------------------------------
 // Def (contract with the coordinator)
@@ -772,7 +772,13 @@ export async function readRailwayMcpConfig(
   let doc: RailwayMcpConfigDoc | null;
   try {
     doc = await resolved.read(clean);
-  } catch {
+  } catch (err) {
+    // B06-M1: only the malformed-doc throw is fail-closed config;
+    // a transport failure is transient and rethrows so the
+    // resolver-error path can engage.
+    if (!(err instanceof Error) || !err.message.includes('malformed')) {
+      throw new McpConfigTransientError(err instanceof Error ? err.message : 'Railway MCP config read failed');
+    }
     // R2-P3-S21-L3: malformed/unreadable doc fails CLOSED — a
     // disabled, read-only sentinel the resolver returns as-is,
     // never an env fall-through.

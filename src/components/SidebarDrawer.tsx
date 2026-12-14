@@ -17,7 +17,7 @@ import {
 } from 'lucide-react';
 import { getAllSessions, getSession, saveSession, deleteSession, duplicateSession, ChatSession, StoredChatMessage } from '../lib/db';
 import { newSessionId } from '../lib/sessionId';
-import { deleteCloudSession } from '../lib/cloudSessionSync';
+import { deleteCloudSession, deleteServerSessionData } from '../lib/cloudSessionSync';
 import { GoogleSignInButton } from './GoogleSignInButton';
 import { useModalKeyboard } from '../lib/useModalKeyboard';
 import type { GoogleAuthState } from '../lib/useGoogleAuth';
@@ -336,6 +336,16 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
     // deleteCloudSession resolves false on failure (never throws) —
     // surface it, or the "deleted" chat quietly reappears from sync.
     const cloudDeleted = await deleteCloudSession(id).catch(() => false);
+    // B20-H5/L1: server-side copies (chat file, memory, project,
+    // versions, checkpoint) and local drafts go too — otherwise the
+    // deleted chat resurrects from server sync.
+    const serverDeleted = await deleteServerSessionData(id).catch(() => false);
+    try {
+      for (let i = localStorage.length - 1; i >= 0; i--) {
+        const k = localStorage.key(i);
+        if (k && k.startsWith('nexus_unsent_prompt_draft:') && k.endsWith(`:${id}`)) localStorage.removeItem(k);
+      }
+    } catch { /* blocked storage */ }
     // R2-P3-S26-M6: remove the id from cloudConvs immediately —
     // otherwise the merge re-renders the just-deleted chat as a
     // cloud-only row until reopen. Reload cloud only when the
@@ -350,8 +360,8 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
     // deleteCloudSession also resolves false when signed out (no cloud
     // copy exists) — only warn a signed-in user whose cloud delete
     // actually failed.
-    if (!cloudDeleted && googleAuth.user) {
-      setContinueError('এই ডিভাইস থেকে মুছে গেছে, কিন্তু ক্লাউড থেকে মোছা যায়নি — চ্যাটটি আবার ফিরে আসতে পারে।');
+    if ((!cloudDeleted && googleAuth.user) || !serverDeleted) {
+      setContinueError('এই ডিভাইস থেকে মুছে গেছে, কিন্তু সার্ভার/ক্লাউড থেকে পুরোপুরি মোছা যায়নি — চ্যাটটি আবার ফিরে আসতে পারে।');
     }
     endAction();
   };

@@ -132,7 +132,7 @@ import {
   writeMcpConfigDoc,
 } from '../configRoutes.ts';
 import { resolveServerEntry } from '../resolveEntry.ts';
-import type { McpRequiresAuth, McpServerDef, McpServerId } from '../types.ts';
+import { McpConfigTransientError, isMcpConfigTransientError, type McpRequiresAuth, type McpServerDef, type McpServerId } from '../types.ts';
 
 // ---------------------------------------------------------------------------
 // Upstream pin — verified against the live npm registry 2026-12-07.
@@ -461,12 +461,14 @@ export async function readStripeMcpConfig(
   let doc;
   try {
     doc = await readMcpConfigDocStrict(clean, STRIPE_MCP_ID);
-  } catch {
+  } catch (err) {
+    if (isMcpConfigTransientError(err)) throw err; // B06-M1
     return { enabled: false, readOnly: true, configError: true, source: 'none' };
   }
   if (!doc) return null;
   const checked = await readMcpCredentialsForSpawnChecked(clean, STRIPE_MCP_ID)
-    .catch(() => ({ credentials: null, undecryptableFields: [] as string[], configError: true }));
+    .catch(() => ({ credentials: null, undecryptableFields: [] as string[], configError: true, transientError: false }));
+  if (checked.transientError) throw new McpConfigTransientError(); // B06-M1
   if (checked.configError) return { enabled: false, readOnly: true, configError: true, source: 'none' };
   const cfg = stripeConfigFromDoc(doc, checked.credentials);
   if (cfg && checked.undecryptableFields.length > 0) cfg.credentialsUndecryptable = true;

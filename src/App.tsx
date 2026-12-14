@@ -1,7 +1,7 @@
 /**
  * Nexus AI - Intelligent Builder & Orchestrator
  */
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useRef, useCallback, lazy, Suspense, type ComponentProps } from 'react';
 import { 
   Send, 
   Bot, 
@@ -59,16 +59,49 @@ import {
 import { speakReply, stopSpeaking, useSpeaking, sanitizeForSpeech } from './components/voiceTtsPlayer';
 
 const UNSENT_DRAFT_KEY = 'nexus_unsent_prompt_draft';
-// A12-L4: drafts are scoped per session.
+// B20-L1: drafts are scoped per session AND per account — a draft
+// typed under one Google account must not surface under another on a
+// shared browser. Scope is set from the auth state in App.
+let draftAccountScope = 'anon';
+function setDraftAccountScope(uid: string | null): void {
+  draftAccountScope = uid ? `u:${uid}` : 'anon';
+}
 function draftKeyFor(sessionId: string | null): string {
-  return `${UNSENT_DRAFT_KEY}:${sessionId ?? 'new'}`;
+  return `${UNSENT_DRAFT_KEY}:${draftAccountScope}:${sessionId ?? 'new'}`;
 }
 function loadDraftFor(sessionId: string | null): string {
   try {
     return localStorage.getItem(draftKeyFor(sessionId))
-      ?? (sessionId === null ? localStorage.getItem(UNSENT_DRAFT_KEY) : null)
+      // Legacy unscoped draft: adopt once for the signed-out scope.
+      ?? (draftAccountScope === 'anon' ? localStorage.getItem(`${UNSENT_DRAFT_KEY}:${sessionId ?? 'new'}`) : null)
+      ?? (sessionId === null && draftAccountScope === 'anon' ? localStorage.getItem(UNSENT_DRAFT_KEY) : null)
       ?? '';
   } catch { return ''; }
+}
+/** B20-L1: remove every account scope's draft for a deleted session. */
+export function clearDraftsForSession(sessionId: string): void {
+  try {
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(`${UNSENT_DRAFT_KEY}:`) && k.endsWith(`:${sessionId}`)) localStorage.removeItem(k);
+    }
+  } catch { /* blocked storage */ }
+}
+/** B20-L5: one shared storage-failure notice instead of silent
+ * swallows — settings that fail to persist say so once. */
+let storageNoticeShown = false;
+function safeLocalSet(key: string, value: string): boolean {
+  try {
+    localStorage.setItem(key, value);
+    return true;
+  } catch {
+    if (!storageNoticeShown) {
+      storageNoticeShown = true;
+      console.warn('[storage] localStorage write failed (quota/private mode) — settings/drafts will not persist.');
+      try { window.dispatchEvent(new CustomEvent('nexus-storage-unavailable')); } catch { /* no window */ }
+    }
+    return false;
+  }
 }
 import type { LucideIcon } from 'lucide-react';
 import { cn } from './lib/utils';
@@ -76,22 +109,38 @@ import { PWAInstallButton } from './components/PWAInstallButton';
 import { GitHubConnectButton } from './components/GitHubConnectButton';
 import { DeployButton } from './components/DeployButton';
 import { FirebaseConnectButton, AddFirebaseButton } from './components/FirebaseConnectButton';
-import { Dashboard } from './components/Dashboard';
-import { LiveBrowserPanel } from './components/LiveBrowserPanel';
+const DashboardInner = lazy(() => import('./components/Dashboard').then((m) => ({ default: m.Dashboard })));
+const LiveBrowserPanelInner = lazy(() => import('./components/LiveBrowserPanel').then((m) => ({ default: m.LiveBrowserPanel })));
 import { VoiceInput } from './components/VoiceInput';
 import { VoiceCall } from './components/VoiceCall';
 import { TeamStatus, type AgentStatus } from './components/TeamStatus';
 import { OfflineIndicator } from './components/OfflineIndicator';
-import { ToolsModal } from './components/ToolsModal';
-import { GitHubSyncModal } from './components/GitHubSyncModal';
-import { FirebaseModal } from './components/FirebaseModal';
-import { SettingsModal } from './components/SettingsModal';
-import { SecretsModal } from './components/SecretsModal';
-import { LogsModal } from './components/LogsModal';
+const ToolsModalInner = lazy(() => import('./components/ToolsModal').then((m) => ({ default: m.ToolsModal })));
+const GitHubSyncModalInner = lazy(() => import('./components/GitHubSyncModal').then((m) => ({ default: m.GitHubSyncModal })));
+const FirebaseModalInner = lazy(() => import('./components/FirebaseModal').then((m) => ({ default: m.FirebaseModal })));
+const SettingsModalInner = lazy(() => import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal })));
+const SecretsModalInner = lazy(() => import('./components/SecretsModal').then((m) => ({ default: m.SecretsModal })));
+const LogsModalInner = lazy(() => import('./components/LogsModal').then((m) => ({ default: m.LogsModal })));
 import { AskQuestionModal, PendingQuestionPrompt } from './components/AskQuestionModal';
 import { SidebarDrawer } from './components/SidebarDrawer';
+// B14-M1: heavy views/modals load as separate chunks on first open
+// instead of inflating the initial bundle (Sandpack/coder included).
+function lazyWrap<T extends React.ComponentType<any>>(Inner: T, fallback: React.ReactNode = null) {
+  return function LazyWrapped(props: ComponentProps<T>) {
+    return <Suspense fallback={fallback}><Inner {...props} /></Suspense>;
+  };
+}
+const Dashboard = lazyWrap(DashboardInner);
+const LiveBrowserPanel = lazyWrap(LiveBrowserPanelInner);
+const ToolsModal = lazyWrap(ToolsModalInner);
+const GitHubSyncModal = lazyWrap(GitHubSyncModalInner);
+const FirebaseModal = lazyWrap(FirebaseModalInner);
+const SettingsModal = lazyWrap(SettingsModalInner);
+const SecretsModal = lazyWrap(SecretsModalInner);
+const LogsModal = lazyWrap(LogsModalInner);
 import { AgentPanel } from './components/AgentPanel';
-import { GoogleAIStudioCoderView } from './components/GoogleAIStudioCoderView';
+const GoogleAIStudioCoderViewInner = lazy(() => import('./components/GoogleAIStudioCoderView').then((m) => ({ default: m.GoogleAIStudioCoderView })));
+const GoogleAIStudioCoderView = lazyWrap(GoogleAIStudioCoderViewInner, <div className="flex min-h-screen items-center justify-center text-slate-400">লোড হচ্ছে…</div>);
 import { getLocalKeys, restoreServerKeysFromLocal, fetchServerAccountKeysCount } from './lib/secretsManager';
 import { useGoogleAuth } from './lib/useGoogleAuth';
 import { FreeTierBanner } from './components/FreeTierBanner';
@@ -551,6 +600,10 @@ export default function App() {
   // only the profile (name/email/picture/role) — the ID token is POSTed
   // once for the server exchange and never stored.
   const googleAuth = useGoogleAuth();
+  useEffect(() => { setDraftAccountScope(googleAuth.user?.uid ?? null); }, [googleAuth.user]);
+  // B14-M7: render only the newest messages by default — a long
+  // history re-rendered in full on every streaming preview tick.
+  const [visibleMessageCount, setVisibleMessageCount] = useState(60);
   // R2-P3-S24-M4: live mirror read by async chains that must abort
   // the moment sign-in lands (local-keys restore). Assigned during
   // render so it never lags a committed auth change.
@@ -695,9 +748,16 @@ export default function App() {
     const sid = currentSessionIdRef.current;
     if (!sid) return;
     // A26-C2: unchanged payload = no state churn, no save, no cloud sync.
+    // B20-M1: content hash, not length only — a same-length edit
+    // (colour/price/text swap) used to dedupe away and never persist.
+    const hashOf = (s: string): string => {
+      let h1 = 0x811c9dc5;
+      for (let i = 0; i < s.length; i++) { h1 ^= s.charCodeAt(i); h1 = Math.imul(h1, 0x01000193); }
+      return (h1 >>> 0).toString(36);
+    };
     const sig = JSON.stringify([
       files.exists, files.isReactProject, files.entry || '',
-      Object.keys(files.files || {}).sort().map((k) => `${k}:${String((files.files[k] || '').length)}`),
+      Object.keys(files.files || {}).sort().map((k) => `${k}:${String((files.files[k] || '').length)}:${hashOf(files.files[k] || '')}`),
       (files.filePaths || []).join(','),
     ]);
     if (projectFilesSigBySessionRef.current.get(sid) === sig) return;
@@ -848,14 +908,10 @@ export default function App() {
   // used to be written only at session creation, so switching mode
   // and sending in an existing session reverted on reload.
   useEffect(() => {
-    try {
-      localStorage.setItem(CODER_SETTINGS_KEY, JSON.stringify({
-        selectedModel, coderEngine, developerPersona,
-        customSystemInstruction, outputFormat, multiAgent,
-      } satisfies CoderSettings));
-    } catch {
-      // Ignore storage quota / privacy mode errors.
-    }
+    safeLocalSet(CODER_SETTINGS_KEY, JSON.stringify({
+      selectedModel, coderEngine, developerPersona,
+      customSystemInstruction, outputFormat, multiAgent,
+    } satisfies CoderSettings)); // B20-L5
   }, [selectedModel, coderEngine, developerPersona, customSystemInstruction, outputFormat, multiAgent]);
   const handleSetActiveMode = (mode: AppMode): void => {
     setActiveMode(mode);
@@ -863,11 +919,7 @@ export default function App() {
     // R2-P3-S24-L7: persist even with no session open (the choice
     // used to vanish on reload/select), and stamp + cloud-sync the
     // session save like every other session write.
-    try {
-      localStorage.setItem(ACTIVE_MODE_KEY, mode);
-    } catch {
-      // Ignore storage quota / privacy mode errors.
-    }
+    safeLocalSet(ACTIVE_MODE_KEY, mode); // B20-L5
     const sid = currentSessionIdRef.current;
     if (sid) {
       void saveSessionOrdered(sid, async () => {
@@ -1014,7 +1066,7 @@ export default function App() {
     if (pendingAckDraftRef.current !== null && !input) return;
     try {
       const key = draftKeyFor(currentSessionIdRef.current);
-      if (input) localStorage.setItem(key, input);
+      if (input) safeLocalSet(key, input); // B20-L5
       else localStorage.removeItem(key);
     } catch { /* storage */ }
   }, [input]);
@@ -4298,7 +4350,13 @@ export default function App() {
               </div>
             </div>
           )}
-          {messages.map((m, i) => {
+          {messages.length > visibleMessageCount && (
+            <button type="button" onClick={() => setVisibleMessageCount((c) => c + 60)} className="mx-auto block rounded-full border border-slate-700 px-4 py-1.5 text-xs text-slate-300">
+              আগের মেসেজ দেখুন ({String(messages.length - visibleMessageCount)}টি বাকি)
+            </button>
+          )}
+          {messages.slice(Math.max(0, messages.length - visibleMessageCount)).map((m, ri) => {
+            const i = Math.max(0, messages.length - visibleMessageCount) + ri;
             const fullText = m.parts.map((part) => part.text).join('\n');
             if (m.role === 'model' && !fullText.trim() && !m.imageUrl) return null;
             return (

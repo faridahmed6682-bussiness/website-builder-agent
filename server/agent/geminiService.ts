@@ -49,6 +49,8 @@ import { addLlmStep, costTierOfModel, estimateTokens, type TurnUsage } from "./u
 import { getServerAuthToken } from "../auth.ts";
 import { remoteVerify } from "../worker/verifyExecutor.ts";
 import type { TurnCompileVerdict } from "./turnState.ts";
+import { daemonCapForBudget, enterHeavyChildMode, exitHeavyChildMode, noteDaemonFinished, noteDaemonStarted, noteScanChildFinished, noteScanChildStarted, scanChildCapForBudget } from "./childRamBudget.ts";
+import { readFileHead } from "./atomicFile.ts";
 
 export interface AskQuestionItem {
   question: string;
@@ -363,33 +365,42 @@ interface SpawnLinesResult {
 // excess calls queue briefly, then run anyway once a slot frees
 // (the per-call timeout still bounds each scan).
 const SCAN_CHILD_MAX_CONCURRENT = 2;
+/** B14-L3: bounded queue + wait timeout — a cancelled/stale scan
+ * must not run minutes later behind dead work. */
+const SCAN_CHILD_MAX_WAITERS = 16;
+const SCAN_CHILD_WAIT_TIMEOUT_MS = 30_000;
 let scanChildActive = 0;
 const scanChildWaiters: Array<() => void> = [];
 async function withScanChildSlot<T>(fn: () => Promise<T>): Promise<T> {
-  // B05-L2: slot transfer (a woken waiter owns the slot — a new
-  // arrival cannot overtake it), bounded queue, wait timeout.
-  if (scanChildActive >= SCAN_CHILD_MAX_CONCURRENT || scanChildWaiters.length > 0) {
-    if (scanChildWaiters.length >= 16) throw new Error('Too many concurrent file scans — try again shortly.');
+  // Union B05-L2/B14: dynamic cap beside heavy child, slot transfer
+  // (woken waiter owns the slot), bounded queue + wait timeout.
+  const cap = Math.min(SCAN_CHILD_MAX_CONCURRENT, scanChildCapForBudget());
+  if (scanChildActive >= cap || scanChildWaiters.length > 0) {
+    if (scanChildWaiters.length >= SCAN_CHILD_MAX_WAITERS) {
+      throw new Error('Too many file scans are already queued — retry in a moment.');
+    }
     await new Promise<void>((resolve, reject) => {
       const waiter = (): void => { clearTimeout(timer); resolve(); };
       const timer = setTimeout(() => {
-        const idx = scanChildWaiters.indexOf(waiter);
-        if (idx >= 0) scanChildWaiters.splice(idx, 1);
-        reject(new Error('Timed out waiting for a file-scan slot — try again shortly.'));
-      }, 30_000);
+        const at = scanChildWaiters.indexOf(waiter);
+        if (at >= 0) scanChildWaiters.splice(at, 1);
+        reject(new Error('Timed out waiting for a file-scan slot — retry in a moment.'));
+      }, SCAN_CHILD_WAIT_TIMEOUT_MS);
       timer.unref();
       scanChildWaiters.push(waiter);
     });
-    // Slot was transferred by the releaser; count already includes us.
+    // Slot transferred by releaser; scanChildActive already counts us.
   } else {
     scanChildActive += 1;
   }
+  noteScanChildStarted();
   try {
     return await fn();
   } finally {
+    noteScanChildFinished();
     const next = scanChildWaiters.shift();
-    if (next) next(); // transfer slot, count unchanged
-    else scanChildActive -= 1;
+    if (next && scanChildActive <= Math.min(SCAN_CHILD_MAX_CONCURRENT, scanChildCapForBudget())) next();
+    else { scanChildActive -= 1; if (next) scanChildWaiters.unshift(next); }
   }
 }
 
@@ -400,7 +411,12 @@ function collectSpawnLines(
   keepLimit: number,
   keep: (line: string) => string | null,
 ): Promise<SpawnLinesResult> {
-  return withScanChildSlot(() => collectSpawnLinesInner(file, args, options, keepLimit, keep));
+  // B14-L3: queue refusal/timeout reads as a spawn error, never a throw.
+  return withScanChildSlot(() => collectSpawnLinesInner(file, args, options, keepLimit, keep))
+    .catch((err: unknown) => ({
+      lines: [], code: null, stderr: '', timedOut: false,
+      spawnError: err instanceof Error ? err.message : 'file scan unavailable',
+    }));
 }
 
 function collectSpawnLinesInner(
@@ -6516,9 +6532,17 @@ export async function withHeavyChildSlot<T>(
     });
   }
   heavyChildActive = true;
+  // B14-H1: joint budget — evict idle local MCP children and cap
+  // MCP/scan/daemon spawns BEFORE the heavy child starts, so the
+  // subsystem caps cannot sum past the 512 MB cgroup (worker-down
+  // local fallback included). Exit restores the normal caps; the
+  // FIFO handoff keeps heavy mode across back-to-back heavy jobs
+  // only via the refcount of the next entrant.
+  await enterHeavyChildMode();
   try {
     return await fn();
   } finally {
+    exitHeavyChildMode();
     const next = heavyChildWaiters.shift();
     if (next) {
       // Hand the slot straight to the FIFO head; keep heavyChildActive
@@ -7752,14 +7776,14 @@ export async function missingReactScaffold(projectDir: string): Promise<string[]
   if (!(await isRealNpmProject(projectDir))) return null;
   let tsFiles: string[] = [];
   try {
-    tsFiles = await listFilesWithExtension(projectDir, ['.ts', '.tsx', '.mts', '.cts'], Number.POSITIVE_INFINITY);
+    tsFiles = await listFilesWithExtension(projectDir, ['.ts', '.tsx', '.mts', '.cts'], 2000); // B14-L2: sniff needs a bounded list
   } catch {
     /* fall through — no listable TS files means no gate */
   }
   if (tsFiles.some((f) => f.endsWith('.tsx'))) return missingScaffoldFiles(projectDir);
   for (const f of tsFiles) {
     try {
-      const head = (await fs.readFile(f, 'utf-8')).slice(0, 8192);
+      const head = await readFileHead(f, 8192); // B14-L2 ranged read
       if (/\bfrom\s+['"]react['"]/.test(head) || /require\(\s*['"]react['"]\)/.test(head) || /react\/jsx-runtime/.test(head)) {
         return await missingScaffoldFiles(projectDir);
       }
@@ -9544,11 +9568,14 @@ export async function executeServerTool(
           if (ownRunning >= BACKGROUND_TASK_MAX_RUNNING_PER_PAIRING) {
             return { error: `Too many background tasks are already running for this browser (${String(ownRunning)} of ${String(BACKGROUND_TASK_MAX_RUNNING_PER_PAIRING)} max per browser). Kill one with manage_task (Action: kill) or wait for one to finish, then retry.` };
           }
-          if (runningBackgroundTaskCount() >= BACKGROUND_TASK_MAX_RUNNING) {
-            return { error: `Too many background tasks are already running (${String(BACKGROUND_TASK_MAX_RUNNING)} max). Kill one with manage_task (Action: kill) or wait for one to finish, then retry.` };
+          // B14-H1: reduced daemon cap while a heavy child runs.
+          const daemonCap = daemonCapForBudget(BACKGROUND_TASK_MAX_RUNNING);
+          if (runningBackgroundTaskCount() >= daemonCap) {
+            return { error: `Too many background tasks are already running (${String(daemonCap)} max${daemonCap < BACKGROUND_TASK_MAX_RUNNING ? ' while a build/verify child is running' : ''}). Kill one with manage_task (Action: kill) or wait for one to finish, then retry.` };
           }
           const taskId = `task_${crypto.randomUUID().replace(/-/g, '')}`; // B09-L3
           const child = spawn('bash', ['-c', cmd], { cwd, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'], env: gitHardenedEnv() });
+          noteDaemonStarted(); // B14-H1 budget accounting
           const task: BackgroundTask = {
             id: taskId,
             command: cmd,
@@ -9577,6 +9604,7 @@ export async function executeServerTool(
             scheduleTaskExpiry(taskId);
           });
           child.on('close', (code) => {
+            noteDaemonFinished(); // B14-H1 budget accounting
             // A task killed by the runtime TTL or manage_task keeps its
             // 'killed' status — the old code overwrote it with
             // 'failed' here (a SIGTERM/SIGKILL exit is not code 0).

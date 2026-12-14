@@ -69,7 +69,7 @@ import {
   writeMcpConfigDoc,
 } from '../configRoutes.ts';
 import { resolveServerEntry } from '../resolveEntry.ts';
-import type { McpServerDef } from '../types.ts';
+import { McpConfigTransientError, isMcpConfigTransientError, type McpServerDef } from '../types.ts';
 
 // ---------------------------------------------------------------------------
 // Def (contract with slice A)
@@ -297,12 +297,14 @@ export async function readSupabaseMcpConfig(
   let doc;
   try {
     doc = await readMcpConfigDocStrict(clean, 'supabase');
-  } catch {
+  } catch (err) {
+    if (isMcpConfigTransientError(err)) throw err; // B06-M1
     return { enabled: false, readOnly: true, configError: true, source: 'none' };
   }
   if (!doc) return null;
   const checked = await readMcpCredentialsForSpawnChecked(clean, 'supabase')
-    .catch(() => ({ credentials: null, undecryptableFields: [] as string[], configError: true }));
+    .catch(() => ({ credentials: null, undecryptableFields: [] as string[], configError: true, transientError: false }));
+  if (checked.transientError) throw new McpConfigTransientError(); // B06-M1
   if (checked.configError) return { enabled: false, readOnly: true, configError: true, source: 'none' };
   const creds = checked.credentials;
   const token = creds?.accessToken;

@@ -75,7 +75,7 @@ export const KNOWN_SERVER_IDS: readonly McpServerId[] = [
 export const githubDef: McpServerDef = {
   ...GITHUB_MCP_DEF,
   resolveCredentials: async ({ pairingId }) => {
-    const resolved = await resolveGitHubMcpToken(pairingId ?? null).catch(() => null);
+    const resolved = await resolveGitHubMcpToken(pairingId ?? null); // never throws (null = not connected)
     if (!resolved) return null;
     return { env: buildGitHubMcpEnv(resolved.token), args: [] };
   },
@@ -89,7 +89,7 @@ export const githubDef: McpServerDef = {
 export const supabaseDef: McpServerDef = {
   ...SUPABASE_MCP_DEF,
   resolveCredentials: async ({ uid }) => {
-    const cfg = await resolveSupabaseConfigForTurn(uid).catch(() => null);
+    const cfg = await resolveSupabaseConfigForTurn(uid);
     if (!cfg || !cfg.enabled || !cfg.accessToken) return null;
     // buildSupabaseSpawnArgs returns [entry, ...flags] — the client
     // supplies the entry itself, so only the flags are kept.
@@ -123,7 +123,7 @@ export const stripeDef: McpServerDef = {
 export const sentryDef: McpServerDef = {
   ...SENTRY_MCP_DEF,
   resolveCredentials: async ({ uid }) => {
-    const cfg = await resolveSentryConfigForTurn(uid).catch(() => null);
+    const cfg = await resolveSentryConfigForTurn(uid);
     if (!cfg || !cfg.enabled || !cfg.accessToken) return null;
     // buildSentrySpawnArgs returns [entry, ...flags] — the client
     // supplies the entry itself, so only the flags are kept.
@@ -148,7 +148,7 @@ export const sentryDef: McpServerDef = {
 export const searchConsoleDef: McpServerDef = {
   ...SEARCH_CONSOLE_MCP_DEF,
   resolveCredentials: async ({ uid }) => {
-    const cfg = await resolveSearchConsoleConfigForTurn(uid).catch(() => null);
+    const cfg = await resolveSearchConsoleConfigForTurn(uid);
     if (!cfg || !cfg.enabled) return null;
     // §6 (MCP-5 audit): never spawn without the full trio — an
     // enabled doc with a partial trio (or none) would spawn a server
@@ -167,7 +167,7 @@ export const searchConsoleDef: McpServerDef = {
 export const railwayDef: McpServerDef = {
   ...RAILWAY_MCP_DEF,
   resolveCredentials: async ({ uid }) => {
-    const cfg = await resolveRailwayConfigForTurn(uid).catch(() => null);
+    const cfg = await resolveRailwayConfigForTurn(uid);
     if (!cfg || !cfg.enabled || !cfg.apiToken) return null;
     if (!railwayEntryPointExists()) return null;
     return { env: buildRailwaySpawnEnv(cfg), args: [] };

@@ -379,6 +379,30 @@ export async function flushTurnCheckpointCloudWrites(): Promise<void> {
   await Promise.allSettled([...cloudWriteQueues.values()]);
 }
 
+/** B20-H6: flush BOTH checkpoint queues (disk first, then cloud) —
+ * shutdown previously awaited only the cloud half. */
+export async function flushTurnCheckpointWrites(): Promise<void> {
+  await Promise.allSettled([...writeQueues.values()]);
+  await flushTurnCheckpointCloudWrites();
+}
+
+/** B20-H5: delete a session's turn checkpoint (disk + cloud),
+ * ordered after any queued save so it cannot resurrect. */
+export async function deleteTurnCheckpoint(sessionId: string): Promise<void> {
+  const safeSession = sanitizeCheckpointSessionId(sessionId);
+  await enqueueDiskWrite(safeSession, async () => {
+    await fs.rm(resolveCheckpointPathForKey(safeSession), { force: true }).catch(() => undefined);
+    const legacyKey = legacySanitizeCheckpointSessionId(sessionId);
+    if (legacyKey !== safeSession) {
+      await fs.rm(resolveCheckpointPathForKey(legacyKey), { force: true }).catch(() => undefined);
+    }
+  }).catch(() => undefined);
+  const store = durableTurnStore;
+  if (store) {
+    await enqueueCloudSave(safeSession, async () => { await store.delete(sessionId); }).catch(() => undefined);
+  }
+}
+
 /** Age source for a record: updatedAt, falling back to startedAt for
  * records written before updatedAt existed. Non-finite when both are
  * missing — callers treat that as infinitely old (fail closed). */

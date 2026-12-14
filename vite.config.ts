@@ -48,7 +48,18 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
-          globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
+          // B14-M1: precache only the shell (index + entry chunk +
+          // css/icons). Lazy chunks (coder/Sandpack/modals) are
+          // runtime-cached on first use instead of downloading the
+          // whole app on first visit.
+          globPatterns: ['index.html', 'assets/index-*.{js,css}', '*.{ico,png,svg}'],
+          runtimeCaching: [
+            {
+              urlPattern: /\/assets\/.*\.(?:js|css)$/,
+              handler: 'CacheFirst',
+              options: { cacheName: 'nexus-chunks', expiration: { maxEntries: 64, maxAgeSeconds: 30 * 24 * 60 * 60 } },
+            },
+          ],
           navigateFallbackDenylist: [/^\/api\//, /^\/api$/, /^\/v1\//, /^\/v1$/, /^\/projects\//, /^\/projects$/, /^\/generated\//, /^\/generated$/, /^\/internal\//, /^\/internal$/],
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
         },

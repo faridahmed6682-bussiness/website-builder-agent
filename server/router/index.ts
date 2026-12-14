@@ -441,6 +441,13 @@ export function flushRouterUsageForTests(): Promise<void> {
   return queueUsageSave();
 }
 
+/** B20-H6: production shutdown flush — cancel the debounce and
+ * write now through the real queue. */
+export async function flushRouterUsage(): Promise<void> {
+  if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
+  await queueUsageSave().catch((e: unknown) => { console.error('[router] Failed to persist usage on shutdown:', e); });
+}
+
 function saveUsageSoon(): void {
   if (saveTimer) return;
   saveTimer = setTimeout(() => {

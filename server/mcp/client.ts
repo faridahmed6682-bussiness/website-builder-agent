@@ -41,6 +41,7 @@ import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { resolveServerEntry } from './resolveEntry.ts';
 import { scrubKeyMaterial } from '../agent/keyScrub.ts';
 import { resolveMcpCredential } from './config.ts';
+import { isHeavyChildModeActive, onHeavyChildModeChange } from '../agent/childRamBudget.ts';
 import { listServerDefs } from './registry.ts';
 import {
   MCP_CHILD_MAX_OLD_SPACE_MB,
@@ -202,6 +203,13 @@ function withTimeout<T>(promise: Promise<T>, ms: number, what: string): Promise<
   });
 }
 
+/** B06-L3: deep-copy listed tools on cache put/get — a shallow array
+ * copy handed out shared inputSchema objects, so downstream schema
+ * mutation poisoned the cached listing for every later turn. */
+export function cloneListedTools(tools: McpListedTool[]): McpListedTool[] {
+  try { return structuredClone(tools); } catch { return tools.map((t) => ({ ...t })); }
+}
+
 /** One cached declaration list (RAM Wave2 S02). Lives outside the
  * runtime so it survives the child's idle/cap eviction. */
 interface DeclarationCacheEntry {
@@ -239,7 +247,25 @@ export class McpClientManager {
   private coldListActive = 0;
   private readonly coldListWaiters: Array<() => void> = [];
   private globalInFlightCalls = 0;
-  private verifyRamMode = false;
+  // B06-H1/B14-H1: a manager first created DURING a verify/heavy job
+  // starts capped at 1 — the refcount lives in childRamBudget, not
+  // only in whoever happened to exist when the job started.
+  private verifyRamMode = isHeavyChildModeActive();
+  private budgetAttached = false;
+  /** Join the joint child-RAM budget (B14-H1): heavy-child admission
+   * evicts idle MCP children + caps at 1; heavy exit restores cap.
+   * Idempotent; called for the process-wide managers (API + worker). */
+  attachToChildRamBudget(): void {
+    if (this.budgetAttached) return;
+    this.budgetAttached = true;
+    if (isHeavyChildModeActive()) this.setVerifyRamMode(true);
+    onHeavyChildModeChange(async (active) => {
+      if (active) await this.evictIdleForVerify();
+      else this.setVerifyRamMode(false);
+    });
+  }
+  /** Test/observability: is the cap-1 RAM mode currently on? */
+  verifyRamModeActive(): boolean { return this.verifyRamMode; }
   /** A06-H2: while a verify job runs on this worker, MCP cap drops
    * to 1 live child (joint 512MB budget). */
   setVerifyRamMode(on: boolean): void { this.verifyRamMode = on; }
@@ -305,7 +331,7 @@ export class McpClientManager {
     }
     this.declarationCache.delete(key);
     this.declarationCache.set(key, entry);
-    return [...entry.tools];
+    return cloneListedTools(entry.tools);
   }
 
   private async acquireColdListSlot(): Promise<boolean> {
@@ -338,7 +364,7 @@ export class McpClientManager {
     // instead of declaring [] for the whole TTL.
     if (tools.length === 0) return;
     this.declarationCache.delete(key);
-    this.declarationCache.set(key, { tools: [...tools], cachedAtMs: this.nowFn() });
+    this.declarationCache.set(key, { tools: cloneListedTools(tools), cachedAtMs: this.nowFn() });
     while (this.declarationCache.size > MCP_DECLARATION_CACHE_MAX_ENTRIES) {
       const oldest = this.declarationCache.keys().next().value;
       if (oldest === undefined) break;
@@ -531,14 +557,34 @@ export class McpClientManager {
     rt.transport = null;
     rt.tools = null;
     if (client) {
-      try {
-        await client.close();
-      } catch {
-        // Already dead — nothing to do.
-      }
+      // B06-M4: EVERY close is time-bounded, not just cap victims — a
+      // wedged child whose transport close never settles must not
+      // stall verify admission or every later list/call. The runtime
+      // is already out of (or leaving) the map; a late close is
+      // harmless.
+      await withTimeout(client.close(), 5_000, `MCP server ${rt.def.id} close`).catch(() => undefined);
     }
     if (tmpDir) await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
     rt.closing = false;
+  }
+
+  /** B06-M2: discard artifacts of an abandoned/failed start — close
+   * what was built, remove the tmp HOME, null the refs — so the next
+   * start cannot orphan the previous tmpDir/client by overwriting. */
+  private async discardStartArtifacts(
+    rt: ServerRuntime,
+    artifacts: { client?: Client | null; transport?: Transport | null; tmpDir?: string },
+  ): Promise<void> {
+    if (artifacts.client) {
+      await withTimeout(artifacts.client.close(), 5_000, `MCP server ${rt.def.id} abandoned close`).catch(() => undefined);
+    } else if (artifacts.transport) {
+      await withTimeout(artifacts.transport.close(), 5_000, `MCP server ${rt.def.id} abandoned close`).catch(() => undefined);
+    }
+    if (rt.client === artifacts.client) rt.client = null;
+    if (rt.transport === artifacts.transport) rt.transport = null;
+    const tmpDir = artifacts.tmpDir ?? rt.tmpDir;
+    if (rt.tmpDir === tmpDir) rt.tmpDir = undefined;
+    if (tmpDir) await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
   }
 
   /** Start (or reuse) one user's server. Single-flight: concurrent
@@ -601,6 +647,9 @@ export class McpClientManager {
           return true;
         }
         if (rt.closePending) return await this.retireClosePending(rt);
+        // B06-M2: a non-ready settle must not leave client/tmpDir
+        // referenced for the next start to orphan.
+        if (rt.client || rt.tmpDir) await this.closeRuntime(rt).catch(() => undefined);
         return false;
       } catch (err) {
         // R2-P2-S21-M3: abandon the in-flight startInner — it checks
@@ -700,8 +749,8 @@ export class McpClientManager {
     const transport = await this.buildTransport(def, env, entry, extraArgs, tmpDir);
     if (token.abandoned) {
       // Built after the timeout fired: close it here — nobody else
-      // holds a reference (R2-P2-S21-M3).
-      try { await transport.close(); } catch { /* already dead */ }
+      // holds a reference (R2-P2-S21-M3). B06-M2: tmp HOME too.
+      await this.discardStartArtifacts(rt, { transport, tmpDir });
       return false;
     }
     rt.transport = transport;
@@ -713,6 +762,9 @@ export class McpClientManager {
     transport.onclose = () => {
       if (!rt.closing && rt.status === 'ready' && rt.transport === transport) {
         this.markFailed(rt, `MCP server ${def.id} exited.`);
+        // B06-M2: exited child leaves client/transport/tmpDir behind;
+        // clean now or the post-retry restart orphans them.
+        void this.closeRuntime(rt).catch(() => undefined);
       }
     };
     const client = new Client(
@@ -724,8 +776,7 @@ export class McpClientManager {
       await client.connect(transport, { timeout: def.startTimeoutMs ?? MCP_DEFAULT_START_TIMEOUT_MS });
     } catch (err) {
       if (token.abandoned) {
-        try { await client.close(); } catch { /* already dead */ }
-        if (rt.client === client) { rt.client = null; rt.transport = null; }
+        await this.discardStartArtifacts(rt, { client, transport, tmpDir });
         return false;
       }
       throw err;
@@ -733,8 +784,7 @@ export class McpClientManager {
     if (token.abandoned) {
       // Connected after the timeout fired: close the late child
       // instead of leaving it unreachable (R2-P2-S21-M3).
-      try { await client.close(); } catch { /* already dead */ }
-      if (rt.client === client) { rt.client = null; rt.transport = null; }
+      await this.discardStartArtifacts(rt, { client, transport, tmpDir });
       return false;
     }
     return true;
@@ -795,7 +845,7 @@ export class McpClientManager {
       // rt.tools is not a listing to serve: fall through and
       // re-list live (empty is never cached).
       this.cacheDeclarations(key, rt.tools);
-      return [...rt.tools];
+      return cloneListedTools(rt.tools);
     }
     // RAM Wave2 S02: cold listings queue on the semaphore (see
     // coldListActive) so parallel first listings beyond the cap
@@ -825,7 +875,7 @@ export class McpClientManager {
     if (cached) return cached;
     if (rt.tools && rt.tools.length > 0) {
       this.cacheDeclarations(key, rt.tools);
-      return [...rt.tools];
+      return cloneListedTools(rt.tools);
     }
     // Bounded retry only for cap refusals (slots held by busy
     // calls, which the semaphore cannot see): ~3 s, then the
@@ -858,7 +908,7 @@ export class McpClientManager {
       // the cache for a credential/config change, and re-caching
       // the pre-close listing would resurrect it.
       if (this.runtimes.get(key) === rt) this.cacheDeclarations(key, tools);
-      return [...tools];
+      return cloneListedTools(tools);
     } catch (err) {
       // Only fail the runtime if it is still the mapped one — an
       // explicit close during the listing already retired it, and
@@ -1154,7 +1204,13 @@ let defaultManager: McpClientManager | null = null;
 
 /** The process-wide manager (allow-listed registry defs). */
 export function getMcpManager(): McpClientManager {
-  if (!defaultManager) defaultManager = new McpClientManager();
+  if (!defaultManager) {
+    defaultManager = new McpClientManager();
+    // B14-H1: API-side joint budget — heavy-child admission evicts
+    // idle local MCP children and caps spawns at 1 beside the heavy
+    // child (worker-asleep local fallback included).
+    defaultManager.attachToChildRamBudget();
+  }
   return defaultManager;
 }
 

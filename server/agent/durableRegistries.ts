@@ -234,19 +234,22 @@ export function firestoreMirror<T>(
   // B09-H1: saves serialise through one chain per document — two
   // rapid whole-document saves can no longer race their transactions.
   let saveChain: Promise<boolean> = Promise.resolve(true);
-  const saveOnce = async (data: T, updatedAtMs: number, isRetry: boolean): Promise<boolean> => {
+  const saveOnce = async (data: T, updatedAtMs: number): Promise<boolean> => {
       const json = JSON.stringify(data);
-      // A20-H3: hard byte budget below Firestore 1 MiB.
-      if (json.length > 900_000) {
-        console.error(`[durable-registries] Cloud save REFUSED for ${docId}: SIZE ${String(json.length)} bytes exceeds 900000 budget (file copy kept, prune records).`);
+      // A20-H3 + B20-M2: hard budget below Firestore 1 MiB, measured
+      // in UTF-8 BYTES (json.length is UTF-16 units — Bengali-heavy
+      // payloads passed the check then failed Firestore's limit).
+      const jsonBytes = Buffer.byteLength(json, 'utf-8');
+      if (jsonBytes > 900_000) {
+        console.error(`[durable-registries] Cloud save REFUSED for ${docId}: SIZE ${String(jsonBytes)} bytes exceeds 900000 budget (file copy kept, prune records).`);
         return false;
       }
       const contentHash = createHash('sha256').update(json).digest('hex');
-      try {
-        // A20-H2: transactional CAS on version — a concurrent writer
-        // cannot be silently overwritten by a stale whole-doc save.
-        // B09-H1: expectedVersion updates only AFTER the transaction
-        // commits — the callback may run/retry without committing.
+      // B20-H3: expectedVersion is assigned ONLY after runTransaction
+      // resolves, from the version the callback committed. Assigning
+      // inside the callback poisoned every later save when the commit
+      // then failed/timed out (callback may also run more than once).
+      const attempt = async (): Promise<boolean> => {
         let committedVersion: number | null = null;
         await withTimeout(() => db.runTransaction(async (tx) => {
           const snap = await tx.get(ref);
@@ -260,17 +263,27 @@ export function firestoreMirror<T>(
         }), 'cloud save');
         if (committedVersion !== null) expectedVersion = committedVersion;
         return true;
+      };
+      try {
+        return await attempt();
       } catch (err: unknown) {
-        const message = err instanceof Error ? err.message : 'unknown error';
-        // B09-H1: one conflict retry after reload (expectedVersion is
-        // refreshed by the load) instead of dropping the newest state.
-        if (!isRetry && /version conflict/.test(message)) {
+        const msg = err instanceof Error ? err.message : 'unknown error';
+        if (msg.includes('version conflict')) {
+          // B20-H3 recovery: reload once so expectedVersion matches
+          // reality again (one failure must not poison the process),
+          // then retry ONCE only when our snapshot is at least as new
+          // as the cloud record (LWW) — otherwise the newer cloud
+          // record stands and the next local save carries forward.
           try {
-            await loadWithOutcome();
-            return await saveOnce(data, updatedAtMs, true);
-          } catch { /* fall through to failure log */ }
+            const reloaded = await loadWithOutcome();
+            if (reloaded.outcome !== 'unknown' && (!reloaded.record || updatedAtMs >= reloaded.record.updatedAtMs)) {
+              return await attempt();
+            }
+            console.error(`[durable-registries] Cloud save for ${docId} lost LWW to a newer cloud record — not overwriting.`);
+            return false;
+          } catch { /* reload failed; fall through to the log below */ }
         }
-        console.error(`[durable-registries] Cloud save failed for ${docId} (file copy kept):`, message);
+        console.error(`[durable-registries] Cloud save failed for ${docId} (file copy kept):`, msg);
         return false;
       }
   };
@@ -281,13 +294,13 @@ export function firestoreMirror<T>(
       return (await loadWithOutcome()).record;
     },
     async save(data: T, updatedAtMs: number): Promise<boolean> {
-      const run = saveChain.then(() => saveOnce(data, updatedAtMs, false));
+      const run = saveChain.then(() => saveOnce(data, updatedAtMs));
       saveChain = run.catch(() => false);
       return run;
     },
-    async delete(): Promise<void> {
-      try { await withTimeout(() => ref.delete(), 'cloud delete'); expectedVersion = 0; }
-      catch (err) { console.error(`[durable-registries] Cloud delete failed for ${docId}:`, err instanceof Error ? err.message : 'unknown'); }
+    async delete(): Promise<boolean> {
+      try { await withTimeout(() => ref.delete(), 'cloud delete'); expectedVersion = 0; return true; }
+      catch (err) { console.error(`[durable-registries] Cloud delete failed for ${docId}:`, err instanceof Error ? err.message : 'unknown'); return false; }
     },
   };
 }
@@ -327,9 +340,9 @@ export function saveGatedMirror<T>(mirror: CloudMirror<T> | null): CloudMirror<T
       if (!loadSettled) return false;
       return (await mirror.save(data, updatedAtMs)) !== false;
     },
-    async delete(): Promise<void> {
-      if (!loadSettled) return;
-      await mirror.delete?.();
+    async delete(): Promise<boolean> {
+      if (!loadSettled) return false;
+      return (await mirror.delete?.()) !== false;
     },
   };
 }

@@ -48,6 +48,11 @@ export interface CloudSessionDoc {
   modifiedFiles?: string[];
   actionSteps?: unknown[];
   projectFiles?: CloudProjectFiles;
+  /** B20-H4: optimistic-concurrency version + the client's own
+   * updatedAt, stored separately from the server-stamped updatedAt
+   * so a stale tab/device PUT can be rejected instead of winning. */
+  version?: number;
+  clientUpdatedAt?: number;
 }
 
 export interface CloudSessionSummary {
@@ -148,7 +153,14 @@ export async function listCloudSessions(uid: string): Promise<CloudSessionSummar
 
   try {
     const coll = db.collection('nexus_users').doc(cleanUid).collection('chatSessions');
-    const snapshot = await withTimeout(coll.limit(500).get()); // A20-M7 paginate-ish bound, missing updatedAt included
+    // B20-M6: newest-first order so the 500 cap keeps the NEWEST
+    // sessions (unordered limit returned an arbitrary id subset).
+    let snapshot;
+    try {
+      snapshot = await withTimeout(coll.orderBy('updatedAt', 'desc').limit(500).get());
+    } catch {
+      snapshot = await withTimeout(coll.limit(500).get());
+    }
     const summaries: CloudSessionSummary[] = [];
 
     for (const doc of snapshot.docs) {
@@ -286,6 +298,8 @@ export async function getCloudSession(uid: string, sessionId: string): Promise<C
       modifiedFiles: Array.isArray(data.modifiedFiles) ? data.modifiedFiles : [],
       actionSteps: Array.isArray(data.actionSteps) ? data.actionSteps : [],
       projectFiles,
+      ...(typeof data.version === 'number' ? { version: data.version } : {}),
+      ...(typeof data.clientUpdatedAt === 'number' ? { clientUpdatedAt: data.clientUpdatedAt } : {}),
     };
 
     return doc;
@@ -308,7 +322,7 @@ const cloudQuotaCache = new Map<string, { count: number; totalBytes: number; at:
 export async function saveCloudSession(
   uid: string,
   session: CloudSessionDoc,
-): Promise<{ success: boolean; id: string; updatedAt: number; truncatedMessages?: boolean; truncatedActionSteps?: boolean }> {
+): Promise<{ success: boolean; id: string; updatedAt: number; version?: number; stale?: boolean; truncatedMessages?: boolean; truncatedActionSteps?: boolean }> {
   const cleanUid = (uid || '').trim();
   const safeSessionId = cleanSessionId(session.id);
   if (!validCloudUid(cleanUid) || !safeSessionId) throw new Error('Invalid uid or sessionId');
@@ -368,6 +382,8 @@ export async function saveCloudSession(
     title: session.title || 'Untitled Project',
     createdAt: saneTs(session.createdAt, now),
     updatedAt: now, // server time; client future ts cannot lock ordering
+    // B20-H4: client's snapshot time (clamped) for LWW comparison.
+    clientUpdatedAt: saneTs(session.updatedAt, now),
     messages: (session.messages || []).slice(-100),
     truncatedMessages: (session.messages || []).length > 100,
     mode: session.mode || 'general',
@@ -419,49 +435,70 @@ export async function saveCloudSession(
   if (1 + chunksToWrite.length + staleChunkDocs.length > FIRESTORE_BATCH_LIMIT) {
     throw new Error('Project is too large to save to the cloud in one write.');
   }
-  const existing = await withTimeout(docRef.get());
-  if (existing.exists && existing.data()?.ownerUid !== cleanUid) throw new Error('Session belongs to another account');
+  // Pass2 union: F1 per-uid quota (count+bytes, storedBytes) checked
+  // before the F5 transactional LWW/CAS write; quota cache is only
+  // updated after a non-stale commit.
+  const existingPre = await withTimeout(docRef.get());
+  if (existingPre.exists && existingPre.data()?.ownerUid !== cleanUid) throw new Error('Session belongs to another account');
   const storedBytes = utf8Bytes(JSON.stringify(cleanPayload))
     + chunksToWrite.reduce((n, c) => n + utf8Bytes(JSON.stringify(c.files)), 0);
   cleanPayload.storedBytes = storedBytes;
-  {
-    let quota = cloudQuotaCache.get(cleanUid);
-    if (!quota || Date.now() - quota.at > 60_000) {
-      const coll = db.collection('nexus_users').doc(cleanUid).collection('chatSessions');
-      const snap = await withTimeout(coll.limit(500).get());
-      quota = {
-        count: snap.docs.length,
-        totalBytes: snap.docs.reduce((n, d) => {
-          const v = (d.data() as Record<string, unknown>).storedBytes;
-          return n + (typeof v === 'number' && v > 0 ? v : 0);
-        }, 0),
-        at: Date.now(),
+  let quota = cloudQuotaCache.get(cleanUid);
+  if (!quota || Date.now() - quota.at > 60_000) {
+    const coll = db.collection('nexus_users').doc(cleanUid).collection('chatSessions');
+    const snap = await withTimeout(coll.limit(500).get());
+    quota = {
+      count: snap.docs.length,
+      totalBytes: snap.docs.reduce((n, d) => {
+        const v = (d.data() as Record<string, unknown>).storedBytes;
+        return n + (typeof v === 'number' && v > 0 ? v : 0);
+      }, 0),
+      at: Date.now(),
+    };
+    cloudQuotaCache.set(cleanUid, quota);
+  }
+  const oldBytes = typeof existingPre.data()?.storedBytes === 'number' ? existingPre.data()!.storedBytes as number : 0;
+  if (!existingPre.exists && quota.count >= MAX_CLOUD_SESSIONS_PER_UID) {
+    throw new Error(`Cloud session limit reached (${String(MAX_CLOUD_SESSIONS_PER_UID)}) — delete an old session first.`);
+  }
+  if (quota.totalBytes - oldBytes + storedBytes > MAX_CLOUD_BYTES_PER_UID) {
+    throw new Error('Cloud storage limit reached for this account — delete old sessions first.');
+  }
+  // B20-H4: LWW/CAS inside a transaction — a stale tab/device whose
+  // snapshot predates the stored clientUpdatedAt is rejected as stale.
+  const incomingClientUpdatedAt = cleanPayload.clientUpdatedAt as number;
+  let outcome: { stale: boolean; version: number; updatedAt: number } = { stale: false, version: 0, updatedAt: now };
+  await withTimeout(db.runTransaction(async (tx) => {
+    const existing = await tx.get(docRef);
+    if (existing.exists && existing.data()?.ownerUid !== cleanUid) throw new Error('Session belongs to another account');
+    const storedClientUpdatedAt = typeof existing.data()?.clientUpdatedAt === 'number'
+      ? existing.data()!.clientUpdatedAt as number : null;
+    if (existing.exists && storedClientUpdatedAt !== null && incomingClientUpdatedAt < storedClientUpdatedAt) {
+      outcome = {
+        stale: true,
+        version: typeof existing.data()?.version === 'number' ? existing.data()!.version as number : 0,
+        updatedAt: typeof existing.data()?.updatedAt === 'number' ? existing.data()!.updatedAt as number : now,
       };
-      cloudQuotaCache.set(cleanUid, quota);
+      return;
     }
-    const oldBytes = typeof existing.data()?.storedBytes === 'number' ? existing.data()!.storedBytes as number : 0;
-    if (!existing.exists && quota.count >= MAX_CLOUD_SESSIONS_PER_UID) {
-      throw new Error(`Cloud session limit reached (${String(MAX_CLOUD_SESSIONS_PER_UID)}) — delete an old session first.`);
+    const version = (typeof existing.data()?.version === 'number' ? existing.data()!.version as number : 0) + 1;
+    cleanPayload.version = version;
+    outcome = { stale: false, version, updatedAt: now };
+    tx.set(docRef, cleanPayload, { merge: false });
+    for (const chunk of chunksToWrite) {
+      tx.set(chunksColl.doc(`chunk_${String(chunk.chunkIndex)}`), chunk);
     }
-    if (quota.totalBytes - oldBytes + storedBytes > MAX_CLOUD_BYTES_PER_UID) {
-      throw new Error('Cloud storage limit reached for this account — delete old sessions first.');
+    for (const stale of staleChunkDocs) {
+      tx.delete(stale.ref);
     }
-    quota.totalBytes = Math.max(0, quota.totalBytes - oldBytes + storedBytes);
-    if (!existing.exists) quota.count += 1;
-    quota.at = Date.now();
+  }), 10_000);
+  if (outcome.stale) {
+    return { success: false, stale: true, id: safeSessionId, updatedAt: outcome.updatedAt, version: outcome.version };
   }
-  cleanPayload.version = (typeof existing.data()?.version === 'number' ? existing.data()!.version as number : 0) + 1;
-  const batch = db.batch();
-  batch.set(docRef, cleanPayload, { merge: false }); // A20-H6 no deep-merge resurrection
-  for (const chunk of chunksToWrite) {
-    batch.set(chunksColl.doc(`chunk_${String(chunk.chunkIndex)}`), chunk);
-  }
-  for (const stale of staleChunkDocs) {
-    batch.delete(stale.ref);
-  }
-  await withTimeout(batch.commit());
-
-  return { success: true, id: safeSessionId, updatedAt: payload.updatedAt as number, truncatedMessages: payload.truncatedMessages as boolean, truncatedActionSteps: payload.truncatedActionSteps as boolean };
+  quota.totalBytes = Math.max(0, quota.totalBytes - oldBytes + storedBytes);
+  if (!existingPre.exists) quota.count += 1;
+  quota.at = Date.now();
+  return { success: true, id: safeSessionId, updatedAt: payload.updatedAt as number, version: outcome.version, truncatedMessages: payload.truncatedMessages as boolean, truncatedActionSteps: payload.truncatedActionSteps as boolean };
 }
 
 /**
@@ -476,7 +513,10 @@ export async function deleteCloudSession(uid: string, sessionId: string): Promis
   try {
     const docRef = sessionDocRef(db, cleanUid, safeSessionId);
     const snap = await withTimeout(docRef.get());
-    if (!snap.exists || snap.data()?.ownerUid !== cleanUid) return false;
+    // B20-L3: already-gone is success (idempotent delete); a doc
+    // owned by someone else is not ours to delete and reads false.
+    if (!snap.exists) return true;
+    if (snap.data()?.ownerUid !== cleanUid) return false;
     const chunks = await withTimeout(fileChunksCollRef(db, cleanUid, safeSessionId).limit(499).get());
     const batch = db.batch();
     for (const c of chunks.docs) batch.delete(c.ref);
