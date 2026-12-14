@@ -201,12 +201,28 @@ export async function callProvider(
   } catch {
     throw new NonSerializableRequestBodyError();
   }
+  // C03-M3: for streams timeoutMs bounds the header wait only — a
+  // healthy long stream must not die at the per-attempt bound. The
+  // caller's own signal still bounds the whole stream.
+  if (req.stream) {
+    const headerAbort = new AbortController();
+    const timer = setTimeout(() => headerAbort.abort(new DOMException('The operation timed out.', 'TimeoutError')), timeoutMs);
+    timer.unref?.();
+    try {
+      return await fetch(endpoint, {
+        method: 'POST',
+        headers,
+        body: bodyJson,
+        signal: req.signal ? AbortSignal.any([req.signal, headerAbort.signal]) : headerAbort.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
   return fetch(endpoint, {
     method: 'POST',
     headers,
     body: bodyJson,
-    // ERR-L2: combine the caller's abort with the per-call timeout
-    // bound — either one cancels the provider fetch.
     signal: req.signal
       ? AbortSignal.any([req.signal, AbortSignal.timeout(timeoutMs)])
       : AbortSignal.timeout(timeoutMs),

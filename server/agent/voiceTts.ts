@@ -675,7 +675,7 @@ export async function handleVoiceSpeak(
       if (bound) {
         const record = deps.recordTurn ??
           ((id: string, turn: { userText: string; assistantText: string }, owner?: string) =>
-            recordChatTurn(id, turn, { ownerKey: owner }));
+            recordChatTurn(id, turn, { ownerKey: owner, googleSub }));
         void record(bound, {
           userText,
           assistantText: recordText ?? text.slice(0, 50_000),

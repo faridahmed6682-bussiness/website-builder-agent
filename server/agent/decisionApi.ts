@@ -48,7 +48,7 @@
 // honours that record: while the model is parked/cooling down it
 // throws immediately so the caller falls back, instead of paying
 // for doomed attempts against a wall already hit.
-import { readGeminiKeyDescriptorsFromStores, recordModelFailure, recordModelSuccess, isModelParkedOrCoolingDown, type ProviderKeyDescriptor } from './modelChain.ts';
+import { readGeminiKeyDescriptorsFromStores, recordModelFailure, recordModelSuccess, isModelParkedOrCoolingDown, servingKeyNamespace, type ProviderKeyDescriptor } from './modelChain.ts';
 import { getKeyState, getKeyLease, isProjectOverDailyBudget, reserveDailyUse, refundDailyUse, recordKeySuccess, recordKeyFailure } from './keyState.ts';
 import { readCappedBodyTextOrThrow } from './cappedBody.ts';
 import { isKeyPoolReadFailed, KEY_POOL_READ_FAILED_CODE } from './userKeyPools.ts';
@@ -274,7 +274,7 @@ export async function decideWithGemini(opts: {
     } catch (e) {
       clearTimeout(timer);
       const timedOut = e instanceof Error && e.name === 'AbortError';
-      recordModelFailure(DECISION_MODEL_ID, timedOut ? 408 : undefined);
+      recordModelFailure(DECISION_MODEL_ID, timedOut ? 408 : undefined, null, null, servingKeyNamespace(descriptor.ownerUid));
       // timeout/network is not a key fault — do not park the key
       await refund();
       lastError = timedOut
@@ -297,7 +297,7 @@ export async function decideWithGemini(opts: {
     } catch (e) {
       clearTimeout(timer);
       const timedOut = e instanceof Error && e.name === 'AbortError';
-      recordModelFailure(DECISION_MODEL_ID, timedOut ? 408 : undefined);
+      recordModelFailure(DECISION_MODEL_ID, timedOut ? 408 : undefined, null, null, servingKeyNamespace(descriptor.ownerUid));
       await refund();
       lastError = timedOut
         ? new DecisionError(`decideWithGemini: timed out after ${String(timeoutMs)}ms`)
@@ -307,7 +307,7 @@ export async function decideWithGemini(opts: {
     }
     clearTimeout(timer);
     if (!res.ok) {
-      recordModelFailure(DECISION_MODEL_ID, res.status, res.headers.get('retry-after'), text.slice(0, 200));
+      recordModelFailure(DECISION_MODEL_ID, res.status, res.headers.get('retry-after'), text.slice(0, 200), servingKeyNamespace(descriptor.ownerUid));
       if (!opts.apiKey && (res.status === 401 || res.status === 403 || res.status === 429)) await recordKeyFailure('gemini', key, { status: res.status, retryAfter: res.headers.get('retry-after'), message: text.slice(0, 200) }, descriptor.ownerUid).catch(() => {});
       await refund();
       lastError = new DecisionError(`decideWithGemini: HTTP ${String(res.status)}`, res.status);
@@ -354,7 +354,7 @@ export async function decideWithGemini(opts: {
       }
       answers[key] = answer;
     }
-    recordModelSuccess(DECISION_MODEL_ID);
+    recordModelSuccess(DECISION_MODEL_ID, servingKeyNamespace(descriptor.ownerUid));
     if (!opts.apiKey) await recordKeySuccess('gemini', key, { alreadyReserved: reserved }, descriptor.ownerUid).catch(() => {});
     const result: DecisionResult = { answers };
     if (isRecord(body.usage) && typeof body.usage.total_input_tokens === 'number') {

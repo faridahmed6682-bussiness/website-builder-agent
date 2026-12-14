@@ -627,18 +627,18 @@ export interface LiveRecorder {
    * 42360cc — a call with no owner defaults to 'legacy' and is silently
    * refused for a paired owner's conversation). The session passes its
    * ownerKey here; the default recorder forwards it as opts.ownerKey. */
-  recordTurn(conversationId: string, userText: string, assistantText: string, ownerKey?: string): Promise<void>;
+  recordTurn(conversationId: string, userText: string, assistantText: string, ownerKey?: string, googleSub?: string | null): Promise<void>;
 }
 
 export const defaultLiveRecorder: LiveRecorder = {
   saveTurn: (conversationId, userText, assistantText) =>
     saveChatTurn(conversationId, userText, assistantText),
-  recordTurn: (conversationId, userText, assistantText, ownerKey) =>
+  recordTurn: (conversationId, userText, assistantText, ownerKey, googleSub) =>
     recordChatTurn(conversationId, {
       userText,
       assistantText,
       toolsUsed: ['voice-live'],
-    }, { ownerKey }).then(() => undefined),
+    }, { ownerKey, googleSub }).then(() => undefined),
 };
 
 export interface LiveSessionHandle {
@@ -1772,7 +1772,7 @@ export class VoiceLiveSession {
               if (this.closeTranscriptComputed) {
                 const userText = parts.map((part) => part.text).join('\n');
                 await this.deps.recorder.saveTurn(gateSnapshot.conversationId, userText, '').catch(() => undefined);
-                await this.deps.recorder.recordTurn(gateSnapshot.conversationId, userText, '', this.ownerKey).catch(() => undefined);
+                await this.deps.recorder.recordTurn(gateSnapshot.conversationId, userText, '', this.ownerKey, this.resolvedGoogleSub ?? null).catch(() => undefined);
               }
               return;
             }
@@ -1916,7 +1916,7 @@ export class VoiceLiveSession {
           console.error('[voice-live] Failed to late-save voice turn to chat history:', err);
         }
         try {
-          await this.deps.recorder.recordTurn(gate.conversationId, userText, '', this.ownerKey);
+          await this.deps.recorder.recordTurn(gate.conversationId, userText, '', this.ownerKey, this.resolvedGoogleSub ?? null);
         } catch (err) {
           console.error('[voice-live] Failed to late-record voice turn in per-chat memory:', err);
         }
@@ -2283,7 +2283,7 @@ export class VoiceLiveSession {
         // Audit A20 H35: forward the session owner so the merge branch's
         // recordChatTurn accepts the turn for a paired owner (no owner
         // defaults to 'legacy' and is silently refused).
-        await this.deps.recorder.recordTurn(this.conversationId, userText, assistantText, this.ownerKey);
+        await this.deps.recorder.recordTurn(this.conversationId, userText, assistantText, this.ownerKey, this.resolvedGoogleSub ?? null);
       } catch (err) {
         console.error('[voice-live] Failed to record voice turn in per-chat memory:', err);
       }

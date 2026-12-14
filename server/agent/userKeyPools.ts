@@ -910,12 +910,13 @@ export interface AddPoolKeysInput {
 }
 
 export interface AddPoolKeysResult {
-  added: MaskedPoolKey[];
+  /** C02-M3 + C03-M9: per-candidate results keyed by input INDEX
+   * (hints collide — every Gemini key shares AIza). `added` rows also
+   * carry their input index. Server contract: hint is always
+   * first4+ellipsis; added id is the bare pool id here, callers
+   * prefix pool-<provider>- for the API shape. */
+  added: Array<MaskedPoolKey & { index: number }>;
   rejected: Array<{ hint: string; reason: string; index: number }>;
-  /** C02-M3: per-candidate results keyed by input INDEX (hints
-   * collide — every Gemini key shares AIza). Server contract:
-   * hint is always first4+ellipsis; added id is the bare pool id
-   * here, callers prefix pool-<provider>- for the API shape. */
   results: Array<{ index: number; id?: string; hint: string; reason?: string }>;
 }
 
@@ -977,7 +978,7 @@ export async function addKeysToPool(
   if (candidates.length === 0) return { added: [], rejected, results: rejected.map((r) => ({ index: r.index, hint: r.hint, reason: r.reason })) };
   const encKey = await getPrimaryEncryptionKey();
   const decryptionKeys = await getDecryptionKeys();
-  let landed: MaskedPoolKey[] = [];
+  let landed: Array<MaskedPoolKey & { index: number }> = [];
   let blocked: AddPoolKeysResult['rejected'] = [];
   let landedResults: AddPoolKeysResult['results'] = [];
   await mutatePool(clean, provider, (doc) => {
@@ -990,7 +991,7 @@ export async function addKeysToPool(
     };
     const ids = new Set(existing.keys.map((k) => k.id));
     const nextKeys = [...existing.keys];
-    const landedNow: MaskedPoolKey[] = [];
+    const landedNow: Array<MaskedPoolKey & { index: number }> = [];
     const blockedNow: AddPoolKeysResult['rejected'] = [];
     const landedNowResults: AddPoolKeysResult['results'] = [];
     // Value dedupe INSIDE the transaction against ALL rows incl.
@@ -1023,7 +1024,7 @@ export async function addKeysToPool(
       nextKeys.push(entry);
       ids.add(id);
       existingValues.set(cand.value, entry);
-      landedNow.push(toMasked(entry, provider));
+      landedNow.push({ ...toMasked(entry, provider), index: cand.index });
       landedNowResults.push({ index: cand.index, id, hint: `${cand.hint}…` });
     }
     landed = landedNow;

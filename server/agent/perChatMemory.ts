@@ -72,6 +72,7 @@ export interface ChatTurn {
 export interface RecordChatTurnOptions {
   totalTurns?: number;
   summarizer?: Summarizer;
+  googleSub?: string | null;
   /** Owner key of the caller ('legacy' when omitted). The turn is
    * recorded only when the caller may use this conversation (M80). */
   ownerKey?: string;
@@ -85,7 +86,7 @@ export interface PerChatMemoryStatus {
 }
 
 /** Injectable summariser (tests pass a stub; production uses the cheap model). */
-export type Summarizer = (prompt: string) => Promise<string>;
+export type Summarizer = (prompt: string, identity?: { ownerKey?: string; googleSub?: string | null }) => Promise<string>;
 
 const SUMMARY_LAG_TURNS = 5;
 const MAX_DECISIONS = 50;
@@ -654,10 +655,12 @@ async function fedTurns(
   }
 }
 
-async function defaultSummarizer(prompt: string): Promise<string> {
+async function defaultSummarizer(prompt: string, identity?: { ownerKey?: string; googleSub?: string | null }): Promise<string> {
   const { text } = await chatOnce({
-    // B03-H3: server-internal sub-call (turn identity still wins).
-    internal: true,
+    // C03-H4: never internal/unfiltered — scoped to the chat owner;
+    // identity-less/legacy fails closed (summary kept as-is).
+    ownerKey: identity?.ownerKey,
+    googleSub: identity?.googleSub ?? undefined,
     system: 'You summarise a chat concisely. Reply with only the summary.',
     user: prompt,
     chain: cheapChain(),
@@ -683,7 +686,7 @@ async function defaultSummarizer(prompt: string): Promise<string> {
 export async function refreshSummary(
   memory: PerChatMemory,
   totalTurns: number,
-  opts?: { summarizer?: Summarizer; newTurnsText?: string },
+  opts?: { summarizer?: Summarizer; newTurnsText?: string; ownerKey?: string; googleSub?: string | null },
 ): Promise<PerChatMemory> {
   try {
     if (!shouldRefreshSummary(memory, totalTurns)) return memory;
@@ -711,7 +714,7 @@ export async function refreshSummary(
     const fed = await fedTurns(memory.conversationId, memory.summarizedUpToMs);
     const turns = fed?.text ?? opts?.newTurnsText ?? '';
     const summarizer = opts?.summarizer ?? defaultSummarizer;
-    const next = (await summarizer(buildSummaryPrompt(memory.summary, turns))).trim();
+    const next = (await summarizer(buildSummaryPrompt(memory.summary, turns), { ownerKey: opts?.ownerKey, googleSub: opts?.googleSub })).trim();
     if (!next) return memory;
     const now = Date.now();
     return {
@@ -833,6 +836,8 @@ async function recordChatTurnLocked(
     const refreshed = await refreshSummary(next, totalTurns, {
       summarizer: opts?.summarizer,
       newTurnsText: turnsText,
+      ownerKey: owner,
+      googleSub: opts?.googleSub,
     });
     if (!hasWork && refreshed === next) return null; // nothing recorded
     await savePerChatMemory(refreshed, owner);

@@ -160,7 +160,7 @@ await check('M2: an oversize reply makes exactly one delivered send and throws c
   // L3 error-body failover above) — the serving key stays live.
   const serving = (await routerKeys.listRouterKeys('gemini', { unfiltered: true })).find((k) => k.key === GEM_B);
   assert.ok(serving, 'GEM_B must still be selectable after the oversize reply');
-  const rows = await routerKeys.routerKeyStatus();
+  const rows = await routerKeys.routerKeyStatus('s23-router-owner');
   assert.strictEqual(rows.find((r) => r.id === serving.id)?.status, 'live', 'the serving key must not be parked for an oversize reply');
   assert.strictEqual(router.routerMountErrorResponse(thrown).status, 413, 'the mount must answer a non-retryable 413, not 502');
 });
@@ -236,7 +236,7 @@ await check('L1: a store-disabled router-pool key shows limited in routerKeyStat
   // Disabled via another path that never touches this process's
   // RouterKey object (orchestrator / manual disable).
   await keyState.disableKey('gemini', GEM_C, 'disabled elsewhere');
-  const rows = await routerKeys.routerKeyStatus();
+  const rows = await routerKeys.routerKeyStatus('s23-router-owner');
   const row = rows.find((r) => r.id === id);
   assert.ok(row, 'the dashboard key must be listed');
   assert.strictEqual(row.status, 'limited', `a persisted-disabled key must not show live, got ${row.status}`);

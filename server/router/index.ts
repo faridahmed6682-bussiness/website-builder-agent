@@ -38,6 +38,7 @@ import {
   providerOf,
   catalogVersionForCache,
   isFreeAllowlistedModel,
+  servingKeyNamespace,
   type TaskKind,
 } from '../agent/modelChain.ts';
 import { classifyTask } from '../agent/llmClient.ts';
@@ -90,7 +91,7 @@ export function providerOfModel(model: string): RouterProvider | 'freellmapi' {
   if (!isFreeAllowlistedModel(model)) return 'freellmapi';
   if (m.endsWith(':free') || m === 'openrouter/free') return 'openrouter';
   if (m === 'openai/gpt-oss-120b' || m === 'openai/gpt-oss-20b' || m === 'qwen/qwen3.8-27b') return 'groq';
-  if (/^gemini-/.test(m) || /^gemma-/.test(m)) return 'gemini';
+  if (/^gemini-/.test(m)) return 'gemini'; // C03-L1: bare gemma never guessed Gemini
   return 'freellmapi'; // unrecognised id — the external FreeLLMAPI's, not Gemini's
 }
 
@@ -215,7 +216,7 @@ function autoModelCandidates(auto: string): string[] {
 /** A20 (L105): whether the token numbers are provider-reported (false)
  * or a ~1-token-per-4-chars estimate (true). The Usage tab shows "~est"
  * for estimated rows instead of presenting estimates as exact numbers. */
-interface ModelUsage { requests: number; promptTokens: number; completionTokens: number; estimated: boolean; }
+interface ModelUsage { requests: number; promptTokens: number; completionTokens: number; estimated: boolean; estimatedAt?: number; }
 /** Phase 7 (byKey): per-key attribution — requests served by a key plus
  * when it last served one, keyed by the key's 12-char fingerprint prefix.
  * Never a key value, never a full fingerprint. */
@@ -287,7 +288,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function isModelUsage(value: unknown): value is ModelUsage {
   if (!isRecord(value)) return false;
   return typeof value.requests === 'number' && typeof value.promptTokens === 'number' && typeof value.completionTokens === 'number'
-    && (value.estimated === undefined || typeof value.estimated === 'boolean');
+    && (value.estimated === undefined || typeof value.estimated === 'boolean')
+    && (value.estimatedAt === undefined || typeof value.estimatedAt === 'number');
 }
 function isKeyUsage(value: unknown): value is KeyUsage {
   if (!isRecord(value)) return false;
@@ -329,13 +331,13 @@ function mergeUsageFile(parsed: Record<string, unknown>): void {
       cur.requests += clampCount(v.requests);
       cur.promptTokens += clampCount(v.promptTokens);
       cur.completionTokens += clampCount(v.completionTokens);
-      if (v.estimated === true) cur.estimated = true;
+      if (v.estimated === true) { cur.estimated = true; cur.estimatedAt = Math.max(cur.estimatedAt ?? 0, v.estimatedAt ?? 0); }
     } else {
       if (usageByModel.size >= ROUTER_USAGE_MAX_MODELS) {
         const oldest = usageByModel.keys().next().value;
         if (oldest !== undefined) usageByModel.delete(oldest);
       }
-      usageByModel.set(k, { requests: clampCount(v.requests), promptTokens: clampCount(v.promptTokens), completionTokens: clampCount(v.completionTokens), estimated: v.estimated === true });
+      usageByModel.set(k, { requests: clampCount(v.requests), promptTokens: clampCount(v.promptTokens), completionTokens: clampCount(v.completionTokens), estimated: v.estimated === true, estimatedAt: v.estimatedAt });
     }
   }
   while (usageByKey.size > ROUTER_USAGE_MAX_KEYS) {
@@ -499,11 +501,13 @@ function recordUsage(model: string, promptTokens: number, completionTokens: numb
   const key = normaliseUsageModel(model, known);
   const cur = usageByModel.get(key) || { requests: 0, promptTokens: 0, completionTokens: 0, estimated: false };
   cur.requests++;
-  cur.promptTokens += clampCount(promptTokens);
-  cur.completionTokens += clampCount(completionTokens);
-  // A20 (L105): once estimated, the row stays estimated — a mix of
-  // provider-reported and estimated turns must not present as exact.
-  if (estimated) cur.estimated = true;
+  // C03-L11: per-call clamp 10M (lifetime totals still clamp 1e12).
+  const clampPerCall = (n: number): number => Math.min(10_000_000, clampCount(n));
+  cur.promptTokens += clampPerCall(promptTokens);
+  cur.completionTokens += clampPerCall(completionTokens);
+  // C03-L11: estimated flag is a 24 h window, not sticky forever.
+  if (estimated) { cur.estimated = true; cur.estimatedAt = Date.now(); }
+  else if (cur.estimatedAt !== undefined && Date.now() - cur.estimatedAt > 24 * 3600 * 1000) cur.estimated = false;
   if (!usageByModel.has(key) && usageByModel.size >= ROUTER_USAGE_MAX_MODELS) {
     const oldest = usageByModel.keys().next().value;
     if (oldest !== undefined && oldest !== key) {
@@ -645,7 +649,7 @@ class ProviderErrorBodyError extends Error {
 // a usage chunk arrived, otherwise an estimate from the streamed content
 // (completion) and the request messages + tools (prompt). The wrapper is
 // transparent to the relay in mountRouter (it just reads response.body).
-export function meterStreamUsage(model: string, req: RouterChatRequest, upstream: Response, keyPrefix?: string, onStreamError?: (message: string) => void, onStreamSuccess?: () => void): Response {
+export function meterStreamUsage(model: string, req: RouterChatRequest, upstream: Response, keyPrefix?: string, onStreamError?: (message: string, servedContent: boolean) => void, onStreamSuccess?: () => void): Response {
   const upstreamBody = upstream.body;
   if (!upstreamBody) {
     recordUsage(model, estimateTokensFromChars(JSON.stringify(req.messages).length + JSON.stringify(req.tools ?? []).length), 0, keyPrefix);
@@ -665,7 +669,6 @@ export function meterStreamUsage(model: string, req: RouterChatRequest, upstream
   let sseError: string | null = null;
   // R2-P1-S23-L4: the relay abandoned the stream (stall/timeout) —
   // also a failed turn, not a later success.
-  let abandoned = false;
   // The failure is reported at most once — a stream can both carry an
   // error event and then fail its read, and the caller's callback
   // records a key failure + refunds the reservation each time it runs.
@@ -674,7 +677,7 @@ export function meterStreamUsage(model: string, req: RouterChatRequest, upstream
     if (errorReported) return;
     errorReported = true;
     try {
-      onStreamError?.(message);
+      onStreamError?.(message, completionChars > 0 || sawToolCall);
     } catch { /* failure reporting must never break the error event below */ }
   };
   const recordOnce = (): void => {
@@ -682,7 +685,10 @@ export function meterStreamUsage(model: string, req: RouterChatRequest, upstream
     recorded = true;
     // R2-P1-S23-L1/L4: a stream that errored mid-stream or was
     // abandoned is not a served turn — no usage row for it.
-    if (sseError || abandoned) return;
+    // C03-M11: every delivered send is metered once — an SSE error
+    // or abandonment after the provider accepted the request still
+    // consumed quota. (Reservation refund is the caller's decision,
+    // gated on content below.)
     // A20 (L105): provider-reported usage when a usage chunk arrived,
     // otherwise a character-count estimate — flagged, never exact.
     if (usage) recordUsage(model, usage.promptTokens, usage.completionTokens, keyPrefix, false);
@@ -719,20 +725,29 @@ export function meterStreamUsage(model: string, req: RouterChatRequest, upstream
         const delta = first && isRecord(first.delta) ? first.delta : null;
         const content = delta?.content;
         if (typeof content === 'string') completionChars += content.length;
+        // C03-M11: reasoning deltas are content, not an empty stream.
+        for (const field of ['reasoning', 'reasoning_content']) {
+          const r = delta?.[field];
+          if (typeof r === 'string') completionChars += r.length;
+        }
         if (delta && (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0)) sawToolCall = true;
         if (first && typeof first.finish_reason === 'string') finishReason = first.finish_reason;
       }
     } catch { /* not a JSON SSE data line — ignore */ }
   };
+  let successReported = false;
+  const reportSuccessOnce = (): void => {
+    if (successReported) return;
+    successReported = true;
+    try { onStreamSuccess?.(); } catch { /* accounting only */ }
+  };
   const finish = (controller: ReadableStreamDefaultController<Uint8Array>): void => {
     if (finished) return;
     finished = true;
-    // R2-P1-S23-L1: a provider-sent error event is reported here
-    // (the stream ended cleanly) — recordOnce skips the usage row.
     if (sseError) reportStreamError(sseError);
     else if (completionChars === 0 && !sawToolCall) { sseError = 'Model returned an empty stream'; reportStreamError(sseError); }
     else if (finishReason === 'length') { sseError = 'Model reply was truncated (finish_reason length)'; reportStreamError(sseError); }
-    else { try { onStreamSuccess?.(); } catch { /* accounting only */ } }
+    else reportSuccessOnce();
     recordOnce();
     try { controller.close(); } catch { /* already closed */ }
   };
@@ -803,7 +818,6 @@ export function meterStreamUsage(model: string, req: RouterChatRequest, upstream
       // skips the usage row. A plain cancel (consumer went away)
       // keeps the old accounting: the usage recorded so far stands.
       if (reason === ROUTER_STREAM_STALL_REASON) {
-        abandoned = true;
         reportStreamError('Upstream stream stalled (no data for 60 s)');
       }
       // A provider error event already seen is a failed turn even if
@@ -811,6 +825,9 @@ export function meterStreamUsage(model: string, req: RouterChatRequest, upstream
       // loop reported it in its finally; pull-based flow must do it
       // here, since no further pull will run finish()).
       if (sseError) reportStreamError(sseError);
+      // C03-M11: plain cancel after content = served send: record
+      // success (key/model/OpenRouter pool) as well as usage.
+      else if (reason !== ROUTER_STREAM_STALL_REASON && (completionChars > 0 || sawToolCall)) reportSuccessOnce();
       recordOnce();
       reader.cancel().catch(() => {});
     },
@@ -835,10 +852,11 @@ export async function routerUsageSummary(includeByKey = false): Promise<{
   costUsd: 0;
 }> {
   await loadUsage();
-  // SEC-L2 gates byKey only; byModel aggregates are not per-key data.
-  const byModel = [...usageByModel.entries()]
-    .map(([model, u]) => ({ model, requests: u.requests, promptTokens: u.promptTokens, completionTokens: u.completionTokens, totalTokens: u.promptTokens + u.completionTokens, estimated: u.estimated }))
-    .sort((a, b) => b.totalTokens - a.totalTokens);
+  // C03-M11: byModel totals are owner-only too (includeByKey is the
+  // owner flag) — non-owners/mount get empty aggregates.
+  const byModel = includeByKey ? [...usageByModel.entries()]
+    .map(([model, u]) => ({ model, requests: u.requests, promptTokens: u.promptTokens, completionTokens: u.completionTokens, totalTokens: u.promptTokens + u.completionTokens, estimated: u.estimated && (u.estimatedAt === undefined || Date.now() - u.estimatedAt <= 24 * 3600 * 1000) }))
+    .sort((a, b) => b.totalTokens - a.totalTokens) : [];
   const byKey = includeByKey
     ? [...usageByKey.entries()]
       .map(([keyPrefix, u]) => ({ keyPrefix, requests: u.requests, lastUsedAt: u.lastUsedAt }))
@@ -870,13 +888,18 @@ export interface RoutedResult {
  * boundaries, the translation override and bare-noun demotion live there.
  * The router has no TaskKind 'reasoning'; it maps to 'planning'. */
 function taskOfRequest(req: RouterChatRequest): TaskKind {
+  // C03-L11: classify from the FIRST substantive user message —
+  // tool-result turns append synthetic user messages that derived
+  // chat chains for coding work.
   const users = (Array.isArray(req.messages) ? req.messages : [])
     .filter((m): m is Record<string, unknown> => isRecord(m) && m.role === 'user');
-  const last = users[users.length - 1];
-  const text = !last ? '' : typeof last.content === 'string' ? last.content
-    : Array.isArray(last.content)
-      ? last.content.map((part: unknown) => isRecord(part) && typeof part.text === 'string' ? part.text : '').join(' ')
+  const textOf = (m: Record<string, unknown>): string => typeof m.content === 'string' ? m.content
+    : Array.isArray(m.content)
+      ? m.content.map((part: unknown) => isRecord(part) && typeof part.text === 'string' ? part.text : '').join(' ')
       : '';
+  const substantive = users.map(textOf).filter((t) => t.trim().length >= 8
+    && !/^(tool result|function result|observation)[:\s]/i.test(t.trim()));
+  const text = substantive[0] ?? (users.length ? textOf(users[users.length - 1]) : '');
   const classified = classifyTask(text);
   return classified === 'reasoning' ? 'planning' : classified;
 }
@@ -982,10 +1005,16 @@ async function refundDailyUseSafe(provider: RouterProvider, key: string, googleS
 }
 
 export async function routeChatCompletion(req: RouterChatRequest): Promise<RoutedResult> {
-  const identity = currentTurnIdentity() ?? { ownerKey: req.ownerKey, googleSub: req.googleSub };
-  return runWithTurnIdentity(identity, () => routeChatCompletionInner(req));
+  // C03-M1/C1: explicit request identity wins over ALS; ALS only
+  // fills gaps. Captured once — stream callbacks reuse it.
+  const als = currentTurnIdentity();
+  const explicit = req.ownerKey !== undefined || req.googleSub !== undefined;
+  const identity = explicit
+    ? { ownerKey: req.ownerKey, googleSub: req.googleSub, isOwnerOrAdmin: undefined }
+    : { ownerKey: als?.ownerKey, googleSub: als?.googleSub, isOwnerOrAdmin: als?.isOwnerOrAdmin };
+  return runWithTurnIdentity(identity, () => routeChatCompletionInner(req, identity));
 }
-async function routeChatCompletionInner(reqIn: RouterChatRequest): Promise<RoutedResult> {
+async function routeChatCompletionInner(reqIn: RouterChatRequest, capturedIdentity: { ownerKey?: string; googleSub?: string | null }): Promise<RoutedResult> {
   const req: RouterChatRequest = {
     ...reqIn,
     ...(typeof reqIn.max_tokens === 'number'
@@ -1283,11 +1312,18 @@ async function routeChatCompletionInner(reqIn: RouterChatRequest): Promise<Route
     }
   };
   let sends = 0;
+  let reserveFailures = 0;
   const MAX_ROUTE_SENDS = 24;
+  const deferredModels: string[] = [];
+  let deferredPass = false;
   for (let modelIdx = 0; modelIdx < ordered.length; modelIdx++) {
+    if (modelIdx >= ordered.length) break;
     if (sends >= MAX_ROUTE_SENDS) break;
     throwIfCallerAborted();
+    if (deferredModels.length && modelIdx >= ordered.length - deferredModels.length) deferredPass = true;
     const chainModel = ordered[modelIdx];
+    // C03-M11: max_tokens boost belongs to the truncated model only.
+    if (chainModel !== model) maxTokensBoost = 0;
     model = chainModel;
     const provider = providerOfModel(model);
     // L5 (slice 23): 'freellmapi' ids never enter `ordered` (pushChain
@@ -1350,10 +1386,19 @@ async function routeChatCompletionInner(reqIn: RouterChatRequest): Promise<Route
     const notSibling = pinnedOrdered.filter((k) => !excluded.has(keyFingerprint(k.key)));
     const healthyKeys = notSibling.filter((k) => k.cooldownUntil <= Date.now());
     const parkedKeys = notSibling.filter((k) => k.cooldownUntil > Date.now());
-    // Parked keys are last resort on THIS model before dropping to the
-    // next model (p9f) — a 429 parks the key for the model that
-    // rejected it, the next Gemini model may still serve on it, and
-    // Gemini-first ordering must not jump to another provider first.
+    // C03-M3: parked keys must not burn the send budget ahead of a
+    // later model with healthy keys. Defer parked-only models to a
+    // second pass (deferredModels) when any later model is healthy;
+    // otherwise they remain last resort in place.
+    if (healthyKeys.length === 0 && parkedKeys.length > 0 && !deferredPass) {
+      const laterHealthy = ordered.slice(modelIdx + 1).some((later) => {
+        const lp = providerOfModel(later);
+        if (lp === 'freellmapi') return false;
+        const cached = keysCache.get(lp);
+        return cached !== undefined && cached.some((k) => k.cooldownUntil <= Date.now());
+      });
+      if (laterHealthy) { deferredModels.push(chainModel); ordered.push(chainModel); continue; }
+    }
     const orderedKeys = [...healthyKeys, ...parkedKeys];
     if (!orderedKeys.length) continue;
     for (let keyIdx = 0; keyIdx < orderedKeys.length; keyIdx++) {
@@ -1369,6 +1414,8 @@ async function routeChatCompletionInner(reqIn: RouterChatRequest): Promise<Route
       // (key.googleSub) — an env key stays in the shared namespace.
       const reserved = await reserveDailyUseSafe(provider, key.key, key.googleSub ?? undefined);
       if (!reserved) {
+        // C03-M3: reserve failures count toward a loop bound.
+        if (++reserveFailures > 96) break;
         // R2-P1-S23-M1: daily-budget exhaustion is a coded error, not a
         // generic lastErr — the mount answers 429 with a Retry-After
         // to midnight Pacific instead of a failover-able 502.
@@ -1407,9 +1454,16 @@ async function routeChatCompletionInner(reqIn: RouterChatRequest): Promise<Route
       }
       attemptedAnyKey = true;
       sends++;
-      noteModelAttempt(model, key.id);
+      // C03-M1: health namespace = serving key's owner, not caller.
+      const healthNs = servingKeyNamespace(key.googleSub, key.addedBy);
+      noteModelAttempt(model, key.id, healthNs);
+      // C03-M3: stream attempts honour perAttemptTimeoutMs when the
+      // caller supplied one (mount passes 60 s header bound via its
+      // own deadline for the body); default stays 600 s.
       const attemptTimeoutMs = req.stream
-        ? 600_000
+        ? (req.perAttemptTimeoutMs && req.perAttemptTimeoutMs > 0
+          ? Math.min(600_000, Math.max(1_000, req.perAttemptTimeoutMs))
+          : 600_000)
         : Math.min(120_000, Math.max(1_000, req.perAttemptTimeoutMs && req.perAttemptTimeoutMs > 0 ? req.perAttemptTimeoutMs : 60_000));
       try {
         const res = await callProvider(
@@ -1444,6 +1498,7 @@ async function routeChatCompletionInner(reqIn: RouterChatRequest): Promise<Route
               // 502. One delivered send proves the cap; stop there.
               await recordRouterKeySuccess(key.id, { alreadyReserved: true }, key.googleSub ?? req.googleSub ?? undefined, key.key);
               successRecorded = true;
+              recordUsage(model, estimateTokensFromChars(JSON.stringify(req.messages).length + JSON.stringify(req.tools ?? []).length), estimateTokensFromChars(ROUTER_BODY_MAX_BYTES), keyPrefix, true);
               throw new RouterCodedError(`Model ${model} response exceeds the ${String(Math.round(ROUTER_BODY_MAX_BYTES / 1024 / 1024))} MB size cap`, RESPONSE_TOO_LARGE_CODE);
             }
             const text = capped.text;
@@ -1464,6 +1519,8 @@ async function routeChatCompletionInner(reqIn: RouterChatRequest): Promise<Route
               const errMsg = sseErrorMessage(body);
               const choices = isRecord(body) && Array.isArray(body.choices) ? body.choices : null;
               if (errMsg && (!choices || choices.length === 0)) {
+                // C03-M11: delivered error body consumed quota — meter it.
+                recordUsage(model, estimateTokensFromChars(JSON.stringify(req.messages).length + JSON.stringify(req.tools ?? []).length), estimateTokensFromChars(text.length), keyPrefix, true);
                 // R2-P3-S23-L2: carry the body's status class so the
                 // catch can mirror the HTTP-status path (400/404
                 // breaks to the next model, parks nothing).
@@ -1479,6 +1536,8 @@ async function routeChatCompletionInner(reqIn: RouterChatRequest): Promise<Route
             const reply = nonStreamReplyUsable(text, Boolean(req.tools?.length));
             if (!reply.usable && reply.reason === 'truncated reply' && !truncatedRetriedFor.has(model)) {
               truncatedRetriedFor.add(model);
+              // C03-M11: meter the truncated first send too.
+              recordUsage(model, estimateTokensFromChars(JSON.stringify(req.messages).length + JSON.stringify(req.tools ?? []).length), estimateTokensFromChars(text.length), keyPrefix, true);
               maxTokensBoost = Math.min(32_000, Math.max(8_000, (req.max_tokens ?? 4_000) * 2));
               await recordRouterKeySuccess(key.id, { alreadyReserved: true }, key.googleSub ?? req.googleSub ?? undefined, key.key);
               successRecorded = true;
@@ -1486,14 +1545,15 @@ async function routeChatCompletionInner(reqIn: RouterChatRequest): Promise<Route
               continue;
             }
             if (!reply.usable) {
-              recordModelFailure(model, res.status, null, reply.reason);
+              recordUsage(model, estimateTokensFromChars(JSON.stringify(req.messages).length + JSON.stringify(req.tools ?? []).length), estimateTokensFromChars(text.length), keyPrefix, true);
+              recordModelFailure(model, res.status, null, reply.reason, healthNs);
               await recordRouterKeySuccess(key.id, { alreadyReserved: true }, key.googleSub ?? req.googleSub ?? undefined, key.key);
               successRecorded = true;
               lastErr = new Error(`Model ${model} returned ${reply.reason === 'empty reply' ? 'an empty reply' : reply.reason === 'tool-call-only reply' ? 'a tool-call-only reply to a tool-less request' : 'unparseable JSON'}; trying next in chain.`);
               noteAttemptFailure(null);
               break;
             }
-            recordModelSuccess(model);
+            recordModelSuccess(model, healthNs);
             await recordRouterKeySuccess(key.id, { alreadyReserved: true }, key.googleSub ?? req.googleSub ?? undefined, key.key);
             successRecorded = true;
             if (bodyParsed) {
@@ -1524,15 +1584,17 @@ async function routeChatCompletionInner(reqIn: RouterChatRequest): Promise<Route
           // fires during consumption (after this function returned), so
           // it only ever affects the NEXT turn.
           return {
-            response: meterStreamUsage(model, req, res, keyPrefix, (message) => {
-              runWithTurnIdentity(currentTurnIdentity() ?? { ownerKey: req.ownerKey, googleSub: req.googleSub }, () => {
-                recordModelFailure(model, undefined, null, message);
+            response: meterStreamUsage(model, req, res, keyPrefix, (message, servedContent) => {
+              // C03-M1: captured identity/namespace, never ALS-at-callback.
+              runWithTurnIdentity(capturedIdentity, () => {
+                recordModelFailure(model, undefined, null, message, healthNs);
               });
               void recordRouterKeyFailure(key.id, undefined, null, message, key.googleSub ?? req.googleSub ?? undefined, key.key).catch(() => {});
-              void refundReservationOnce();
+              // C03-M11: content was served — quota consumed, no refund.
+              if (!servedContent) void refundReservationOnce();
             }, () => {
-              runWithTurnIdentity(currentTurnIdentity() ?? { ownerKey: req.ownerKey, googleSub: req.googleSub }, () => {
-                recordModelSuccess(model);
+              runWithTurnIdentity(capturedIdentity, () => {
+                recordModelSuccess(model, healthNs);
               });
               void recordRouterKeySuccess(key.id, { alreadyReserved: true }, key.googleSub ?? req.googleSub ?? undefined, key.key).catch(() => {});
             }),
@@ -1564,7 +1626,7 @@ async function routeChatCompletionInner(reqIn: RouterChatRequest): Promise<Route
           keyIdx -= 1; // retry the same key, now without the flag
           continue;
         }
-        recordModelFailure(model, res.status, retryAfter, errText);
+        recordModelFailure(model, res.status, retryAfter, errText, healthNs);
         // R2-P1-S23-L3: a 400/404 is a model/request problem, never a
         // key-health signal — record the model failure only, then break
         // to the next model below. Recording a key failure here parked
@@ -1608,7 +1670,7 @@ async function routeChatCompletionInner(reqIn: RouterChatRequest): Promise<Route
         // failover instead of burning a counted use per remaining
         // key/model on the identical request.
         if (err instanceof RouterCodedError && err.code === RESPONSE_TOO_LARGE_CODE) {
-          recordModelFailure(model, undefined, null, err.message);
+          recordModelFailure(model, undefined, null, err.message, healthNs);
           throw err;
         }
         // ERR-L2: a caller abort is not a provider failure — stop the
@@ -1628,7 +1690,7 @@ async function routeChatCompletionInner(reqIn: RouterChatRequest): Promise<Route
         // and break to the next model instead of parking every key
         // for 60 s while re-sending the identical request.
         if (err instanceof ProviderErrorBodyError && (err.status === 400 || err.status === 404)) {
-          recordModelFailure(model, err.status, null, err.message);
+          recordModelFailure(model, err.status, null, err.message, healthNs);
           if (!successRecorded) await refundReservationOnce();
           lastErr = err;
           noteAttemptFailure(err.status);
@@ -1643,7 +1705,7 @@ async function routeChatCompletionInner(reqIn: RouterChatRequest): Promise<Route
         // (429/401/5xx) records that status, so a 429 body parks the
         // key under the 429 rule instead of the generic 60 s park.
         const bodyStatus = err instanceof ProviderErrorBodyError ? err.status : undefined;
-        recordModelFailure(model, isTimeout ? 408 : bodyStatus, null, errMsg);
+        recordModelFailure(model, isTimeout ? 408 : bodyStatus, null, errMsg, healthNs);
         if (!successRecorded) {
           await recordRouterKeyFailure(key.id, isTimeout ? 408 : bodyStatus, null, errMsg, key.googleSub ?? req.googleSub ?? undefined, key.key);
           await refundReservationOnce();
@@ -1665,6 +1727,7 @@ async function routeChatCompletionInner(reqIn: RouterChatRequest): Promise<Route
       }
     }
   }
+  // (deferred parked-only models were appended to `ordered` inline)
   // F11: no model was ever attempted because every model was skipped
   // on a pool-read failure — say so honestly instead of throwing the
   // stale "no provider key" lastErr. When at least one model WAS
@@ -1830,7 +1893,8 @@ export function mountRouter(app: Express): void {
   };
 
   app.post('/v1/chat/completions', requireRouterKey, (req, res) => {
-    const rpm = completionBuckets.check([`ip:${throttleIpKey(req.ip || 'unknown')}`], 600, 60_000);
+    // C03-L7: external holders 60/min; loopback agent calls 600/min.
+    const rpm = completionBuckets.check([`ip:${throttleIpKey(req.ip || 'unknown')}`], isLoopback(req) ? 600 : 60, 60_000);
     const concurrencyCap = isLoopback(req) ? 8 : 6;
     if (!rpm.allowed || activeCompletions >= concurrencyCap) {
       res.setHeader('Retry-After', String(rpm.retryAfterSeconds || 30));
@@ -1873,11 +1937,28 @@ export function mountRouter(app: Express): void {
           res.status(400).json({ error: { message: 'Invalid stream/tool_choice.', type: 'invalid_request_error' } });
           return;
         }
+        // C03-L7: bound serialized payload sizes before routing.
+        const serializedSize = (v: unknown): number => {
+          try { return JSON.stringify(v)?.length ?? 0; } catch { return Number.POSITIVE_INFINITY; }
+        };
+        if (serializedSize(body.messages) > 2_000_000
+          || serializedSize(body.tools ?? []) > 512_000
+          || serializedSize(body.tool_choice ?? '') > 4_000) {
+          res.status(413).json({ error: { message: 'Request payload too large.', type: 'invalid_request_error' } });
+          return;
+        }
         const boundedStr = (v: unknown, max: number): string | undefined =>
           typeof v === 'string' && v && v.length <= max ? v : undefined;
         const pinKeyId = boundedStr(body.pinKeyId, 200);
         const pinKeyFingerprint = boundedStr(body.pinKeyFingerprint, 128);
         const leaseHolder = boundedStr(body.leaseHolder, 200);
+        // C03-C1: caller identity scopes the mount. Identity-bearing
+        // calls are ALWAYS scoped; identity-less loopback fails
+        // closed (legacy scope = no env/unstamped keys); only a
+        // non-loopback operator credential holder stays unfiltered.
+        const mountOwnerKey = boundedStr(body.ownerKey, 200);
+        const mountGoogleSub = boundedStr(body.googleSub, 200);
+        const mountScoped = mountOwnerKey !== undefined || mountGoogleSub !== undefined || isLoopback(req);
         const stream = body.stream === true;
         const { response, model, provider, keyName } = await routeChatCompletion({
           model: body.model,
@@ -1892,15 +1973,9 @@ export function mountRouter(app: Express): void {
           leaseHolder,
           signal: mountAbort.signal,
           perAttemptTimeoutMs: 60_000,
-          // M1 (slice 23): the mount holds no pairing identity — its
-          // shared ROUTER_API_KEY auth has no owner/Google dimension —
-          // so it reads the whole server-side pool (env + dashboard +
-          // secrets) by design. Without this the mount saw env keys
-          // only and answered NO_PROVIDER_KEYS on a deploy whose keys
-          // live only in the Keys tab / secrets pool. Per-account
-          // Firestore pool keys stay out of reach (they load only when
-          // a googleSub is threaded, which the mount has none of).
-          unfiltered: true,
+          ownerKey: mountScoped ? (mountOwnerKey ?? 'legacy') : undefined,
+          googleSub: mountGoogleSub ?? null,
+          unfiltered: !mountScoped,
         });
         if (!stream) clearTimeout(mountDeadline);
         res.setHeader('X-Served-Model', model);

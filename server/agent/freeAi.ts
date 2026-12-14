@@ -65,18 +65,27 @@ export type FreeAiTask = 'coding' | 'cheap' | 'chat' | 'planning';
 export const FREEAI_MODEL_EXPIRY: Readonly<Record<string, string>> = Object.freeze({
   'muse-ember-1.1': '2026-12-15',
 });
+/** C03-L9: exact expiry instants, aligned with modelChain
+ * (muse-ember free window ends 11:59pm PT 15 Dec 2026 =
+ * 2026-12-16T08:00:00Z). Bare ids carry a re-verify deadline:
+ * fail closed after it until the $0 listing is rechecked. */
+export const FREEAI_MODEL_EXPIRY_MS: Readonly<Record<string, number>> = Object.freeze({
+  'muse-ember-1.1': Date.UTC(2026, 11, 16, 8, 0, 0),
+  'nemotron-3.5-lightning-free': Date.UTC(2027, 0, 14, 0, 0, 0),
+  'flint-v1.1': Date.UTC(2027, 0, 14, 0, 0, 0),
+});
 export function freeAiChain(task: FreeAiTask, nowMs: number = Date.now()): string[] {
   const chain = task === 'cheap' || task === 'chat' ? [...FREEAI_CHEAP_CHAIN] : [...FREEAI_CODING_CHAIN];
   return chain.filter((m) => {
-    const exp = FREEAI_MODEL_EXPIRY[m];
-    return !exp || Date.parse(`${exp}T23:59:59Z`) >= nowMs;
+    const exp = FREEAI_MODEL_EXPIRY_MS[m];
+    return exp === undefined || exp > nowMs;
   });
 }
 
 export function isFreeAiModel(model: string | null | undefined, nowMs: number = Date.now()): boolean {
   if (typeof model !== 'string' || !FREEAI_MODEL_ALLOWLIST.has(model)) return false;
-  const exp = FREEAI_MODEL_EXPIRY[model];
-  return !exp || Date.parse(`${exp}T23:59:59Z`) >= nowMs;
+  const exp = FREEAI_MODEL_EXPIRY_MS[model];
+  return exp === undefined || exp > nowMs;
 }
 
 /** Synthetic-key id prefix. The attempt loop, accounting helpers and

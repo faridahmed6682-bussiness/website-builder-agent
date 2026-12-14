@@ -2761,6 +2761,7 @@ async function execBuildPage(args: ToolArgs, execCtx?: LiveExecCtx): Promise<Too
       // B03-H3: server-internal sub-call (turn identity still wins).
       internal: true,
       ownerKey: ownerKeyForPairing(execCtx?.pairingId ?? null),
+      googleSub: execCtx?.googleSub ?? undefined,
       system: 'You are a web designer. Output ONLY a complete single-file HTML page (inline CSS, no external files) for the request below. No markdown fences, no explanation.',
       user: description,
       chain: codingChain(),

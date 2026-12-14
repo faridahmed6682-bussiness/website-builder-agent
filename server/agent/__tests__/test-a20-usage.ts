@@ -119,7 +119,7 @@ await check('M90/M92: two keys in one project share one budget; the Keys tab say
   assert.strictEqual(await keyState.isProjectOverDailyBudget('gemini', GEM_A), true);
   assert.strictEqual(await keyState.isProjectOverDailyBudget('gemini', GEM_B), true);
   assert.deepStrictEqual(await routerKeys.listRouterKeys('gemini', { unfiltered: true }), []);
-  const statuses = await routerKeys.routerKeyStatus();
+  const statuses = await routerKeys.routerKeyStatus(undefined, undefined, { unfiltered: true }); // C03-L8 explicit
   const gemRows = statuses.filter((s) => s.provider === 'gemini');
   assert.ok(gemRows.length >= 2, 'both gemini keys must be listed');
   for (const row of gemRows) {
@@ -362,7 +362,7 @@ await check('L105: a stream with no usage chunk is flagged estimated', async () 
   const upstream = new Response(sse, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
   const metered = router.meterStreamUsage('gemini-3.5-flash-lite', { model: 'gemini-3.5-flash-lite', messages: [{ role: 'user', content: 'hi' }] }, upstream, 'abcdef123456');
   await metered.text();
-  const summary = await router.routerUsageSummary();
+  const summary = await router.routerUsageSummary(true); // C03-M11 owner-only byModel
   const row = summary.byModel.find((m) => m.model === 'gemini-3.5-flash-lite');
   assert.ok(row, 'model row must exist');
   assert.strictEqual(row.estimated, true, 'estimate rows must be flagged, not presented as exact');

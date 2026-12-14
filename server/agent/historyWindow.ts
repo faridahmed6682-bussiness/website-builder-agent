@@ -162,6 +162,8 @@ export type Summarizer = (opts: {
   system: string;
   user: string;
   maxTokens: number;
+  ownerKey?: string;
+  googleSub?: string | null;
 }) => Promise<string | SummarizerResult>;
 
 /** Default summarizer: one cheap-model call (cheapChain — never Hydrogen). */
@@ -169,10 +171,13 @@ async function defaultSummarizer(opts: {
   system: string;
   user: string;
   maxTokens: number;
+  ownerKey?: string;
+  googleSub?: string | null;
 }): Promise<SummarizerResult> {
   const { text, model, usage } = await chatOnce({
-    // B03-H3: server-internal sub-call (turn identity still wins).
-    internal: true,
+    // C03-H4: scoped to the turn owner (ALS fills gaps); never internal.
+    ownerKey: opts.ownerKey,
+    googleSub: opts.googleSub ?? undefined,
     system: opts.system,
     user: opts.user,
     chain: cheapChain(),
@@ -200,7 +205,8 @@ export async function buildRollingSummary(
   // R2-P2-S17-L4: receives the summarizer step (provider usage or a
   // labelled estimate, including a failed attempt's prompt estimate)
   // so the caller can record it in the turn ledger.
-  onStep?: (step: { model?: string; promptTokens: number; completionTokens: number; cachedTokens?: number; estimated: boolean; failed?: boolean }) => void
+  onStep?: (step: { model?: string; promptTokens: number; completionTokens: number; cachedTokens?: number; estimated: boolean; failed?: boolean }) => void,
+  identity?: { ownerKey?: string; googleSub?: string | null }
 ): Promise<string> {
   const droppedText = droppedTurns
     .map((m) => `${historyRoleOf(m) === 'model' ? 'Assistant' : 'User'}: ${historyTextOf(m)}`)
@@ -217,7 +223,7 @@ export async function buildRollingSummary(
     .filter(Boolean)
     .join('\n\n');
   try {
-    const result = await summarizer({ system: SUMMARY_SYSTEM, user, maxTokens: 400 });
+    const result = await summarizer({ system: SUMMARY_SYSTEM, user, maxTokens: 400, ownerKey: identity?.ownerKey, googleSub: identity?.googleSub });
     const out = (typeof result === 'string' ? result : result.text).trim();
     if (onStep) {
       const reported = typeof result === 'string' ? undefined : result.usage;
@@ -280,7 +286,8 @@ export async function ensureRollingSummary(
   summarizer?: Summarizer,
   // R2-P2-S17-L4: the turn's usage ledger — the summary model call
   // is recorded there instead of being invisible in usage accounting.
-  usageLedger?: TurnUsage
+  usageLedger?: TurnUsage,
+  identity?: { ownerKey?: string; googleSub?: string | null }
 ): Promise<RollingSummaryState> {
   const empty: RollingSummaryState = {
     summary: '',
@@ -330,7 +337,7 @@ export async function ensureRollingSummary(
           estimated: step.estimated,
           note: step.failed ? 'rolling summary (failed attempt)' : 'rolling summary',
         });
-      });
+      }, identity);
       if (next) {
         summaryFailures.delete(sessionId);
         summary = next;

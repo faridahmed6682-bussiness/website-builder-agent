@@ -830,6 +830,22 @@ const laneBreakers = new Map<string, LaneBreaker>();
 const laneAttemptTimes = new Map<string, number[]>();
 const laneFailureCounts = new Map<string, number>();
 const laneInFlight = new Map<string, number>();
+/** C03-M10: shared lane concurrency accounting for walker + coders. */
+export function freeLaneSlotAvailable(providerId: string): boolean {
+  const p = freeProviderById(providerId);
+  if (!p) return false;
+  return (laneInFlight.get(providerId) ?? 0) < (p.limits.concurrency ?? 2);
+}
+export function acquireFreeLaneSlot(keyId: string | null | undefined): string | null {
+  const p = freeProviderForKeyId(keyId);
+  if (!p) return null;
+  laneInFlight.set(p.id, (laneInFlight.get(p.id) ?? 0) + 1);
+  return p.id;
+}
+export function releaseFreeLaneSlot(providerId: string | null): void {
+  if (!providerId) return;
+  laneInFlight.set(providerId, Math.max(0, (laneInFlight.get(providerId) ?? 1) - 1));
+}
 // B11-M7: per-model breaker for model-shaped faults.
 const modelBreakers = new Map<string, { failures: number; untilMs: number; lastFailureMs?: number }>();
 const laneReprobeCounts = new Map<string, number>();
@@ -898,9 +914,9 @@ export function noteFreeProviderFailure(
     if (input.model) {
       const k = `${p.id}:${input.model}`;
       const prev = modelBreakers.get(k);
-      // C11-L3: decay — a failure >24h after the last starts fresh.
-      const decayed = !prev || (prev.lastFailureMs !== undefined && nowMs - prev.lastFailureMs > 24 * 60 * 60_000);
-      const n = (decayed ? 0 : prev.failures) + 1;
+      // Pass3 merge: decay after 1 h quiet (C03-M10; C11-L3 same fix).
+      const decayed = prev && prev.lastFailureMs !== undefined && nowMs - prev.lastFailureMs > 60 * 60_000;
+      const n = (decayed ? 0 : (prev?.failures ?? 0)) + 1;
       modelBreakers.set(k, { failures: n, lastFailureMs: nowMs, untilMs: n >= 2 ? nowMs + Math.min(30 * 60_000, 5 * 60_000 * 2 ** (n - 2)) : 0 });
       if (modelBreakers.size > 500) modelBreakers.delete(modelBreakers.keys().next().value as string);
     }
@@ -918,8 +934,9 @@ export function noteFreeProviderFailure(
   if (status === 403) {
     const reprobes = (laneReprobeCounts.get(p.id) ?? 0) + 1;
     laneReprobeCounts.set(p.id, reprobes);
-    // C11-L5: bounded re-probes, then a long park.
-    const parkMs = reprobes > 5 ? 30 * 24 * 60 * 60_000 : Math.min(30 * 60_000 * 2 ** Math.min(failures - 1, 5), 24 * 60 * 60_000);
+    // Pass3 merge (C11-L5 + C03-M10): bounded re-probes park at most
+    // 2 h each; after >5 reprobes the lane is treated as dead (30 d).
+    const parkMs = reprobes > 5 ? 30 * 24 * 60 * 60_000 : Math.min(30 * 60_000 * 2 ** Math.min(failures - 1, 2), 2 * 60 * 60_000);
     if (!preserveDisabled) laneBreakers.set(p.id, { untilMs: Math.max(existing?.untilMs ?? 0, nowMs + parkMs), updatedAtMs: nowMs });
     return;
   }
@@ -1084,6 +1101,16 @@ interface DiscoveryCacheEntry {
 
 const discoveryCache = new Map<string, DiscoveryCacheEntry>();
 const discoveryYielded = new Set<string>();
+/** C03-L10: bounded cache; rotation evicts other fingerprints. */
+function setDiscoveryCache(cacheKey: string, entry: DiscoveryCacheEntry): void {
+  const lanePrefix = `${cacheKey.split(':')[0]}:`;
+  for (const [k, v] of discoveryCache) {
+    const ttl = v.failed ? DISCOVERY_FAILURE_TTL_MS : DISCOVERY_TTL_MS;
+    if (k !== cacheKey && (k.startsWith(lanePrefix) || Date.now() - v.atMs >= ttl)) discoveryCache.delete(k);
+  }
+  discoveryCache.set(cacheKey, entry);
+  while (discoveryCache.size > 128) discoveryCache.delete(discoveryCache.keys().next().value as string);
+}
 const discoveryInFlight = new Map<string, Promise<FreeModel[]>>();
 const DISCOVERY_TTL_MS = 60 * 60_000;
 const DISCOVERY_FAILURE_TTL_MS = 5 * 60_000;
@@ -1132,6 +1159,13 @@ export function isExpiredPromoModel(id: string, nowMs: number = Date.now()): boo
   const bare = id.replace(/:free$/, '').split('/').pop() ?? id;
   const exp = FREEAI_MODEL_EXPIRY[bare] ?? FREEAI_MODEL_EXPIRY[id];
   return exp !== undefined && freeExpiryEndMs(exp) < nowMs;
+}
+/** C03-M10: any single nonzero price component vetoes free-only. */
+function hasNonzeroPriceComponent(entry: Record<string, unknown>): boolean {
+  if (!isRecord(entry.pricing)) return false;
+  const a = priceValue(entry.pricing.prompt ?? entry.pricing.input);
+  const b = priceValue(entry.pricing.completion ?? entry.pricing.output);
+  return (a !== null && a > 0) || (b !== null && b > 0);
 }
 function truthyFlag(v: unknown): boolean {
   return v === true || v === 1 || (typeof v === 'string' && ['true','yes','1'].includes(v.trim().toLowerCase()));
@@ -1182,7 +1216,7 @@ export function parseDiscoveredModels(p: FreeProvider, payload: unknown, nowMs: 
     if (isExpiredPromoModel(id, nowMs)) continue; // C11-M9
     if (pricingMalformed(entry)) continue; // C11-M8
     const price = entryPrice(entry);
-    const nonzeroPriced = price !== null && price > 0;
+    const nonzeroPriced = hasNonzeroPriceComponent(entry);
     if (p.id === 'kilo') {
       if (nonzeroPriced) continue; // B11-M4: pricing vetoes :free
       // Keyless only for :free models (plus the documented auto
@@ -1250,7 +1284,15 @@ export async function discoverFreeProviderModels(
     if (nowMs - cached.atMs < ttl) return cached.models;
   }
   const inFlight = discoveryInFlight.get(cacheKey);
-  if (inFlight && !opts.signal) return inFlight; // C11-L4: don't bind signal callers
+  // Pass3 merge (C11-L4 + C03-M10): non-signal callers join the
+  // in-flight discovery directly; signal callers join but retry on
+  // their own if the first caller's abort emptied the result.
+  if (inFlight && !opts.signal) return inFlight;
+  if (inFlight) {
+    const joined = await inFlight;
+    if (joined.length || opts.signal?.aborted || discoveryCache.has(cacheKey)) return joined;
+    return discoverFreeProviderModels(p, opts);
+  }
   const fetchFn = opts.fetchFn ?? fetch;
   const timeoutMs = opts.deadlineMs !== undefined
     ? Math.max(1, Math.min(DISCOVERY_TIMEOUT_MS, opts.deadlineMs - Date.now()))
@@ -1266,19 +1308,18 @@ export async function discoverFreeProviderModels(
       });
       if (!res.ok) {
         await cancelResponseBody(res);
-        discoveryCache.set(cacheKey, { atMs: nowMs, models: [], failed: true });
+        setDiscoveryCache(cacheKey, { atMs: nowMs, models: [], failed: true });
         return [];
       }
       const payload: unknown = await readCappedJson(res);
       const models = parseDiscoveredModels(p, payload, opts.nowMs ?? nowMs);
       if (models.length > 0) discoveryYielded.add(p.id);
       else console.error(`[freeProviders] discovery yielded 0 usable models for lane ${p.id}`);
-      discoveryCache.set(cacheKey, { atMs: nowMs, models, failed: models.length === 0 });
-      while (discoveryCache.size > 64) discoveryCache.delete(discoveryCache.keys().next().value as string);
+      setDiscoveryCache(cacheKey, { atMs: nowMs, models, failed: models.length === 0 });
       return models;
     } catch {
       // Caller-abort failures are not cached for everyone.
-      if (!opts.signal?.aborted) discoveryCache.set(cacheKey, { atMs: nowMs, models: [], failed: true });
+      if (!opts.signal?.aborted) setDiscoveryCache(cacheKey, { atMs: nowMs, models: [], failed: true });
       return [];
     } finally {
       discoveryInFlight.delete(cacheKey);

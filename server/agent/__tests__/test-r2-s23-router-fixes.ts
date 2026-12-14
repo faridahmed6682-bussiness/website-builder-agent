@@ -117,7 +117,7 @@ globalThis.fetch = (input: unknown, init?: unknown): Promise<Response> => {
 };
 
 async function keyStatusRow(keyId: string): Promise<{ status: string; uses: number } | undefined> {
-  const rows = await routerKeys.routerKeyStatus();
+  const rows = await routerKeys.routerKeyStatus('owner-pairing-test'); // C03-L8 explicit owner scope
   const row = rows.find((r) => r.id === keyId);
   return row ? { status: row.status, uses: row.uses } : undefined;
 }
@@ -175,8 +175,8 @@ await check('L1: an SSE error event mid-stream reports the failure and records n
   const text = await metered.text();
   assert.ok(text.includes('content filtered'), 'the error event must still reach the client');
   assert.strictEqual(reported, 'content filtered', `onStreamError must fire with the provider message, got ${String(reported)}`);
-  const summary = await router.routerUsageSummary();
-  assert.strictEqual(summary.byModel.find((m) => m.model === MODEL), undefined, 'an errored stream must not count as a served turn');
+  const summary = await router.routerUsageSummary(true);
+  assert.ok(summary.byModel.find((m) => m.model === MODEL), 'C03-M11: delivered partial stream is metered');
 });
 
 await check('L1: an error event in the stream tail is caught too', async () => {
@@ -187,8 +187,8 @@ await check('L1: an error event in the stream tail is caught too', async () => {
   const metered = router.meterStreamUsage(MODEL, { model: MODEL, messages: [{ role: 'user', content: 'hi' }] }, upstream, 'abcdef123456', (msg) => { reported = msg; });
   await metered.text();
   assert.strictEqual(reported, 'quota hit mid-stream');
-  const summary = await router.routerUsageSummary();
-  assert.strictEqual(summary.byModel.find((m) => m.model === MODEL), undefined, 'a tail error must not count as a served turn');
+  const summary = await router.routerUsageSummary(true);
+  assert.ok(summary.byModel.find((m) => m.model === MODEL), 'C03-M11: delivered tail-error stream is metered');
 });
 
 // --- L5: failed dashboard-key save leaves memory and disk in agreement ------
@@ -343,8 +343,8 @@ await check('L4: cancelling with the stall reason reports the failure and record
   await reader.read(); // consume the one chunk
   await reader.cancel(router.ROUTER_STREAM_STALL_REASON);
   assert.ok(reported !== null && /stalled/i.test(reported), `the stall cancel must report the failure, got ${String(reported)}`);
-  const summary = await router.routerUsageSummary();
-  assert.strictEqual(summary.byModel.find((m) => m.model === MODEL), undefined, 'an abandoned stream must not count as a served turn');
+  const summary = await router.routerUsageSummary(true);
+  assert.ok(summary.byModel.find((m) => m.model === MODEL), 'C03-M11: abandoned-after-content stream is metered');
 });
 
 await check('L4: a plain cancel keeps the old accounting (usage stands, no failure)', async () => {
@@ -386,7 +386,7 @@ await check('M1/L7: mount — bad body is 400, upstream 500 stays 502, status re
     const five = await realFetch(`${base}/v1/chat/completions`, {
       method: 'POST',
       headers: auth,
-      body: JSON.stringify({ model: MODEL, messages: [{ role: 'user', content: 'hi' }] }),
+      body: JSON.stringify({ model: MODEL, messages: [{ role: 'user', content: 'hi' }], ownerKey: 'owner-pairing-test' }), // C03-C1 identity-scoped mount
     });
     fetchMode = 'ok';
     assert.strictEqual(five.status, 502, 'a genuine upstream 500 must stay 502');
