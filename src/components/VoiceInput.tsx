@@ -311,10 +311,18 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({
           // Whisper recorder instead of dead-ending every retry.
           const kind = ev?.error || '';
           if (kind === 'network' || kind === 'service-not-allowed'
-            || kind === 'language-not-supported' || kind === 'audio-capture') {
+            || kind === 'language-not-supported') {
+            // Pass3 C08-M8: no auto-start — recording begins only on
+            // the user's next tap; audio-capture is a mic problem,
+            // not an SR-service problem, so it never falls back.
             srUnavailableRef.current = true;
             setState('idle');
-            setTimeout(() => { if (mountedRef.current) void startRef.current?.(); }, 0);
+            setError('আবার মাইক বোতামে চাপ দিন — এবার রেকর্ডার দিয়ে শোনা হবে।');
+            return;
+          }
+          if (kind === 'audio-capture') {
+            setState('error');
+            setError('মাইক পাওয়া যাচ্ছে না — মাইক অনুমতি যাচাই করে আবার চেষ্টা করুন।');
             return;
           }
           if (kind === 'no-speech' || kind === 'aborted') {

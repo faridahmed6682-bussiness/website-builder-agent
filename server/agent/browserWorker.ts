@@ -735,11 +735,16 @@ export function isDownloadNotFoundError(err: unknown): boolean {
  * only right after a navigation verb, so a version number like
  * 10.0.0.5 in prose is not treated as a target). Ordinary prose with
  * no URL yields nothing. */
-export function extractTaskNavigationTargets(task: string): string[] {
+export const MAX_TASK_NAVIGATION_TARGETS = 20;
+
+/** Pass3 C07-H2: full extraction result — runBrowseTask fails closed
+ * when ordinary targets exceed the DNS-check cap instead of
+ * truncating (a 21st ordinary-looking domain resolving private was
+ * deterministically crowded out of the gate). */
+export function extractTaskNavigationTargetsDetailed(task: string): { targets: string[]; ordinaryCount: number } {
   const out: string[] = [];
   const seen = new Set<string>();
   const push = (raw: string): void => {
-    // Strip sentence punctuation / markdown closers glued to the token.
     let token = raw.replace(/[.,;:!?]+$/, '');
     while (/[)\]}>]$/.test(token) && !token.includes('(')) token = token.slice(0, -1).replace(/[.,;:!?]+$/, '');
     if (!token || seen.has(token)) return;
@@ -747,17 +752,35 @@ export function extractTaskNavigationTargets(task: string): string[] {
     out.push(token);
   };
   const tail = String.raw`[^\s<>"'()\[\]{}]*`;
-  // Pass2 B07-H1: normalise unicode/spaced dots FIRST and run EVERY
-  // pattern (IP spellings included) on the normalised text — the old
-  // code normalised only for domains, so `127. 0. 0. 1` / `127\u30020\u30020\u30021`
-  // extracted nothing. Digit-dot-digit collapsing repeats for chains.
-  let normalised = task.replace(/[\u3002\uFF0E\uFF61]/g, '.');
+  // Pass3 C07-H2: Chromium strips tab/newline/CR inside URLs and
+  // treats fullwidth colon/slashes and backslashes as URL syntax —
+  // normalise all of those BEFORE extraction, or `ht\ttp:127.0.0.1`,
+  // `http：／／127.0.0.1` and `http:\\127.0.0.1` extract nothing
+  // while the browser resolves them to loopback.
+  let normalised = task
+    .replace(/[\u0009\u000a\u000d]/g, '')
+    .replace(/[\u3002\uFF0E\uFF61]/g, '.')
+    .replace(/\uFF1A/g, ':')
+    .replace(/[\uFF0F\u29F8\uFF3C]/g, '/')
+    .replace(/\\/g, '/');
   for (let i = 0; i < 4; i += 1) {
     normalised = normalised
       .replace(/(\d)\s*\.\s*(?=\d)/g, '$1.')
       .replace(/([a-z0-9-])\s+\.\s+([a-z0-9-])/gi, '$1.$2');
   }
-  for (const m of normalised.matchAll(new RegExp(String.raw`\b(?:https?|file|ftp|wss?):\/\/${tail}`, 'gi'))) push(m[0]);
+  // Scheme URLs with ANY slash count (http:host, http:/host,
+  // http://host all resolve the same in WHATWG/Chromium). The host
+  // part must look host-like so prose like "note: see page" and
+  // "https: the" extract nothing.
+  const schemeHost = String.raw`(?:\[[0-9a-fA-F:]+\]|[a-z0-9-]+(?:\.[a-z0-9-]+)*)(?::\d+)?(?:/${tail})?`;
+  for (const m of normalised.matchAll(new RegExp(String.raw`\b(https?|file|ftp|wss?):/*(${schemeHost})`, 'gi'))) {
+    const hostPart = m[2].split(/[:/]/)[0];
+    // A bare word after the scheme with no dot/port/path is prose
+    // ("http: example"), not a navigation target.
+    if (!hostPart.includes('.') && !m[2].includes(':') && !m[2].includes('/')
+      && hostPart.toLowerCase() !== 'localhost' && !/^\d+$/.test(hostPart)) continue;
+    push(`${m[1].toLowerCase()}://${m[2]}`);
+  }
   for (const m of normalised.matchAll(new RegExp(String.raw`\b(?:javascript|data|vbscript|about|blob|chrome|view-source):${tail}`, 'gi'))) push(m[0]);
   for (const m of normalised.matchAll(new RegExp(String.raw`(?:^|[\s("'])\/\/${tail}`, 'g'))) {
     push(`https:${m[0].trim().replace(/^[("']/, '')}`);
@@ -765,33 +788,31 @@ export function extractTaskNavigationTargets(task: string): string[] {
   for (const m of normalised.matchAll(new RegExp(String.raw`\[[0-9a-fA-F:]+\](?::\d+)?(?:\/${tail})?`, 'g'))) {
     push(`http://${m[0]}`);
   }
-  const bareHost = String.raw`(?:[a-z0-9-]+\.)*localhost|\d{1,3}(?:\.\d{1,3}){3}|0x[0-9a-fA-F]+|0o[0-7]+|\d{7,}`;
+  // Pass3 C07-H2: short IP spellings (127.1, 0177.1, 127.0.1, bare 0)
+  // resolve to loopback/0.0.0.0 in Chromium — they belong in the
+  // bare-host set alongside dotted quads and decimal/hex/octal.
+  const bareHost = String.raw`(?:[a-z0-9-]+\.)*localhost|\d{1,4}(?:\.\d{1,3}){1,3}|0x[0-9a-fA-F]+|0o[0-7]+|\d{7,}|0`;
   const withPortOrPath = new RegExp(String.raw`\b(?:${bareHost})(?::\d+(?:\/${tail})?|\/${tail})`, 'gi');
   for (const m of normalised.matchAll(withPortOrPath)) push(`http://${m[0]}`);
   const navVerb = /(?:open|visit|go to|navigate(?: to)?|browse(?: to)?|fetch|load|read|check|goto)\s+(?:the\s+|this\s+)?$/i;
-  // Pass2 B07-H1: bare decimal/hex/octal loopback after a nav verb
-  // (`open 2130706433`, `open 0x7f000001`) — Chromium resolves both
-  // to 127.0.0.1, and the old bare pattern covered only
-  // localhost/dotted-quad, so they extracted nothing.
   const bare = new RegExp(String.raw`\b(?:${bareHost})\b`, 'gi');
   for (const m of normalised.matchAll(bare)) {
     const before = normalised.slice(Math.max(0, (m.index ?? 0) - 40), m.index ?? 0);
     if (navVerb.test(before)) push(`http://${m[0]}`);
   }
-  // Pass1 A07-H3: bare DOMAINS are navigation targets too — a domain
-  // whose A record is private (127.0.0.1.nip.io, lvh.me, any attacker
-  // domain) used to sail through unchecked while its scheme-URL
-  // spelling was gated. Check: (a) known private-resolving suffixes
-  // anywhere, (b) domain with port/path anywhere, (c) bare domain
-  // right after a navigation verb.
   const domainCore = String.raw`(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}`;
   const fileExt = /\.(?:pdf|png|jpe?g|gif|svg|webp|json|txt|md|csv|zip|mp3|mp4|docx?|xlsx?)$/i;
+  // Pass3 C07-H2: unlisted intranet suffixes (corp, home, localdomain,
+  // onion-adjacent internal names) are suspicious anywhere, and known
+  // single-label metadata names are targets even in prose.
+  const privateSuffixRe = /(?:^|\.)(?:nip\.io|sslip\.io|lvh\.me|localtest\.me|local|internal|home\.arpa|lan|intranet|corp|home|localdomain|invalid|onion)$/;
   const privateSuffix = new RegExp(String.raw`\b${domainCore}(?::\d+)?(?:\/${tail})?`, 'gi');
   for (const m of normalised.matchAll(privateSuffix)) {
     const host = m[0].split(/[:/]/)[0].toLowerCase();
-    if (/(?:^|\.)(?:nip\.io|sslip\.io|lvh\.me|localtest\.me|local|internal|home\.arpa|lan|intranet)$/.test(host)) {
-      push(`http://${m[0]}`);
-    }
+    if (privateSuffixRe.test(host)) push(`http://${m[0]}`);
+  }
+  for (const m of normalised.matchAll(/\b(?:instance-data|metadata\.google\.internal)\b(?:(?::\d+)?(?:\/[^\s<>"'()\[\]{}]*)?)/gi)) {
+    push(`http://${m[0]}`);
   }
   const domainWithPortOrPath = new RegExp(String.raw`\b${domainCore}(?::\d+(?:\/${tail})?|\/${tail})`, 'gi');
   for (const m of normalised.matchAll(domainWithPortOrPath)) {
@@ -803,28 +824,43 @@ export function extractTaskNavigationTargets(task: string): string[] {
     const before = normalised.slice(Math.max(0, (m.index ?? 0) - 40), m.index ?? 0);
     if (navVerb.test(before)) push(`http://${m[0]}`);
   }
-  // Pass2 B07-H1: the old `out.slice(0, 20)` let 20 benign targets
-  // crowd a private target out of the gate while the full text was
-  // forwarded. Suspicious targets (dangerous scheme, localhost,
-  // IP-literal / decimal / hex / octal host, private suffix) are
-  // checked FIRST and uncapped; only ordinary public-looking
-  // targets share the 20-target DNS bound. A task naming more than
-  // 20 ordinary targets still forwards only after every suspicious
-  // one passed — the residual is a public domain resolving private,
-  // which the worker-side interception requirement already covers.
+  // Single-label intranet names after a nav verb / with port/path
+  // (`open instance-data`, `open fileserver:8080/x`) — a bare
+  // hyphenated word in prose stays prose.
+  const singleLabelPort = new RegExp(String.raw`\b([a-z][a-z0-9-]{1,62}):\d+(?:\/${tail})?`, 'gi');
+  for (const m of normalised.matchAll(singleLabelPort)) {
+    if (fileExt.test(m[1])) continue;
+    push(`http://${m[0]}`);
+  }
+  const singleLabelPath = new RegExp(String.raw`\b([a-z][a-z0-9-]{1,62})\/${tail}`, 'gi');
+  for (const m of normalised.matchAll(singleLabelPath)) {
+    if (fileExt.test(m[1])) continue;
+    const before = normalised.slice(Math.max(0, (m.index ?? 0) - 40), m.index ?? 0);
+    if (navVerb.test(before)) push(`http://${m[0]}`);
+  }
+  const bareSingle = /\b([a-z][a-z0-9]*-[a-z0-9-]+)\b/gi;
+  for (const m of normalised.matchAll(bareSingle)) {
+    const before = normalised.slice(Math.max(0, (m.index ?? 0) - 40), m.index ?? 0);
+    if (navVerb.test(before)) push(`http://${m[0]}`);
+  }
   const suspicious = (t: string): boolean => {
     if (/^(?:file|ftp|wss?|javascript|data|vbscript|about|blob|chrome|view-source):/i.test(t) && !/^https?:/i.test(t)) return true;
     let host = '';
     try { host = new URL(t).hostname.toLowerCase(); } catch { return true; }
     if (host === 'localhost' || host.endsWith('.localhost')) return true;
-    if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) return true;
+    if (/^\d{1,3}(?:\.\d{1,3}){0,3}$/.test(host)) return true;
     if (/^(?:0x[0-9a-f]+|0o[0-7]+|\d{7,})$/.test(host)) return true;
-    if (host.includes(':')) return true; // IPv6 literal
-    return /(?:^|\.)(?:nip\.io|sslip\.io|lvh\.me|localtest\.me|local|internal|home\.arpa|lan|intranet)$/.test(host);
+    if (host.includes(':')) return true;
+    if (!host.includes('.')) return true; // single-label intranet
+    return privateSuffixRe.test(host);
   };
   const risky = out.filter(suspicious);
   const ordinary = out.filter((t) => !suspicious(t));
-  return [...risky, ...ordinary.slice(0, 20)];
+  return { targets: [...risky, ...ordinary.slice(0, MAX_TASK_NAVIGATION_TARGETS)], ordinaryCount: ordinary.length };
+}
+
+export function extractTaskNavigationTargets(task: string): string[] {
+  return extractTaskNavigationTargetsDetailed(task).targets;
 }
 
 /** POST /api/browse {task, url?} — returns the worker's summary/result text.
@@ -852,7 +888,11 @@ export async function runBrowseTask(task: string, url?: string): Promise<string>
   // public page that redirects / JS-navigates to a private target is
   // followed by the worker browser — the worker must intercept
   // requests and refuse private/loopback/metadata targets itself.
-  for (const target of extractTaskNavigationTargets(task)) {
+  const extracted = extractTaskNavigationTargetsDetailed(task);
+  if (extracted.ordinaryCount > MAX_TASK_NAVIGATION_TARGETS) {
+    throw new Error(`Browse task names too many sites (${extracted.ordinaryCount} ordinary targets, max ${MAX_TASK_NAVIGATION_TARGETS} checked) — split the task so every site can be safety-checked before browsing.`);
+  }
+  for (const target of extracted.targets) {
     await assertBrowserNavigationUrl(target);
   }
   const cfg = getWorkerConfig();
@@ -910,6 +950,16 @@ const NEEDS_USER = new Set(['paused', 'paused-needs-user', 'needs-user', 'waitin
  * the poll returns immediately as 'cancelled'; after 5 CONSECUTIVE
  * transport errors the poll fails fast instead of waiting out the deadline.
  */
+/** Pass3 C07-M6: best-effort worker cancel for a job (by id, or by
+ * the create idempotency key when the create response was lost).
+ * Older workers may not expose the endpoint — failure is swallowed;
+ * the job then runs out on the worker (stated residual). */
+async function cancelBrowseJobOnWorker(cfg: WorkerConfig, base: string, idOrKey: string): Promise<void> {
+  try {
+    await workerFetch(cfg, base, `/api/job/${encodeURIComponent(idOrKey)}/cancel`, { method: 'POST', body: '{}' }, 10000);
+  } catch { /* best effort */ }
+}
+
 export async function runBrowseJob(input: BrowseJobInput, opts?: { preferSecondary?: boolean; isCancelled?: () => boolean; onCreated?: (jobId: string, workerUrl: string) => Promise<boolean> }): Promise<BrowseJobResult> {
   if (!input.url) throw new Error('browse_job requires a url.');
   // R2-P2-S08-H1/M1: scheme + SSRF gate (see assertBrowserNavigationUrl).
@@ -917,7 +967,9 @@ export async function runBrowseJob(input: BrowseJobInput, opts?: { preferSeconda
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   // Flat top-level JSON body — never wrapped in `params`.
-  const createBody = JSON.stringify({ type: input.type || 'read', ...input, idempotencyKey: newIdempotencyKey() });
+  if (opts?.isCancelled?.()) return { jobId: '', workerUrl: cfg.primaryUrl, recorded: false, status: 'cancelled', error: 'Cancelled by the user before the job started.' };
+  const jobIdempotencyKey = newIdempotencyKey();
+  const createBody = JSON.stringify({ type: input.type || 'read', ...input, idempotencyKey: jobIdempotencyKey });
   let created: unknown;
   let base = cfg.primaryUrl;
   try {
@@ -941,17 +993,32 @@ export async function runBrowseJob(input: BrowseJobInput, opts?: { preferSeconda
         base = cfg.secondaryUrl;
       } catch (secondaryErr: unknown) {
         if (!isRetryableWorkerError(secondaryErr)) throw secondaryErr;
+        // Pass3 C07-M6: the secondary may have created the job and
+        // lost the response — cancel by idempotency key before the
+        // primary create so a side-effecting job never runs twice.
+        await cancelBrowseJobOnWorker(cfg, cfg.secondaryUrl, jobIdempotencyKey);
         created = await workerFetch(cfg, cfg.primaryUrl, '/api/job', {
           method: 'POST',
           body: createBody,
         }, 30000);
         base = cfg.primaryUrl;
       }
+    } else if (cfg.secondaryUrl) {
+      // Pass3 C07-M6: manual failover (not workerFetchWithFallback)
+      // so an ambiguous primary failure cancels by idempotency key
+      // before the secondary create — no double execution.
+      try {
+        created = await workerFetch(cfg, cfg.primaryUrl, '/api/job', { method: 'POST', body: createBody }, 30000);
+        base = cfg.primaryUrl;
+      } catch (primaryErr: unknown) {
+        if (!isRetryableWorkerError(primaryErr)) throw primaryErr;
+        await cancelBrowseJobOnWorker(cfg, cfg.primaryUrl, jobIdempotencyKey);
+        created = await workerFetch(cfg, cfg.secondaryUrl, '/api/job', { method: 'POST', body: createBody }, 30000);
+        base = cfg.secondaryUrl;
+      }
     } else {
-      ({ body: created, baseUrl: base } = await workerFetchWithFallback(cfg, '/api/job', {
-        method: 'POST',
-        body: createBody,
-      }, 30000));
+      created = await workerFetch(cfg, cfg.primaryUrl, '/api/job', { method: 'POST', body: createBody }, 30000);
+      base = cfg.primaryUrl;
     }
   } catch (err: unknown) {
     // Pool full (4 live tabs open): surface the close-a-tab guidance
@@ -966,16 +1033,22 @@ export async function runBrowseJob(input: BrowseJobInput, opts?: { preferSeconda
   if (opts?.onCreated) {
     recorded = await opts.onCreated(jobId, base).catch(() => false);
   }
+  if (opts?.isCancelled?.()) {
+    await cancelBrowseJobOnWorker(cfg, base, jobId);
+    return { jobId, workerUrl: base, recorded, status: 'cancelled', error: 'Cancelled by the user.' };
+  }
   const deadline = Date.now() + 10 * 60 * 1000;
   const MAX_CONSECUTIVE_TRANSPORT_ERRORS = 5;
   let consecutiveErrors = 0;
   let last: unknown = {};
   while (Date.now() < deadline) {
     if (opts?.isCancelled?.()) {
+      await cancelBrowseJobOnWorker(cfg, base, jobId);
       return { jobId, workerUrl: base, recorded, status: 'cancelled', error: 'Cancelled by the user.' };
     }
     await new Promise((r) => setTimeout(r, 5000));
     if (opts?.isCancelled?.()) {
+      await cancelBrowseJobOnWorker(cfg, base, jobId);
       return { jobId, workerUrl: base, recorded, status: 'cancelled', error: 'Cancelled by the user.' };
     }
     try {
@@ -1012,6 +1085,7 @@ export async function runBrowseJob(input: BrowseJobInput, opts?: { preferSeconda
       return {
         jobId,
         workerUrl: base,
+        recorded,
         status,
         error: 'Job paused — it needs you (CAPTCHA / login). Solve the challenge in your browser, then resume the job.',
       };
@@ -1129,9 +1203,17 @@ export async function resumeBrowseJob(jobId: string, cookies: LiveSessionCookie[
   // path is never sent to the worker from any caller.
   if (!jobId) throw new Error('resumeBrowseJob needs a jobId from a paused browse_job.');
   const base = pinnedWorkerBase(cfg, workerUrl);
+  // Pass3 C07-L10: harvested cookies run the same validate+clean as
+  // the inject route before forwarding (empty stays allowed).
+  let cleaned: LiveSessionCookie[] = [];
+  if (Array.isArray(cookies) && cookies.length > 0) {
+    const shapeError = validateLiveSessionCookies(cookies);
+    if (shapeError) throw new Error(shapeError);
+    cleaned = cleanLiveSessionCookies(cookies);
+  }
   await workerFetch(cfg, base, `/api/job/${encodeURIComponent(jobId)}/resume`, {
     method: 'POST',
-    body: JSON.stringify({ cookies }),
+    body: JSON.stringify({ cookies: cleaned }),
   }, 30000);
   return true;
 }
@@ -1167,11 +1249,12 @@ export async function pingWorker(): Promise<boolean> {
  * instead of failing fast. Returns true when the worker answered, false
  * on timeout (or when the worker is not configured — no pointless wait).
  * Never throws. */
-export async function waitForWorkerReady(timeoutMs = 90000, intervalMs = 5000): Promise<boolean> {
+export async function waitForWorkerReady(timeoutMs = 90000, intervalMs = 5000, signal?: AbortSignal): Promise<boolean> {
   if (!getWorkerConfig()) return false;
   // Pass1 A07-L14: a worker that answered moments ago needs no wake
   // poll at all (tab-open latency on the hot path).
   if (Date.now() - workerLastReadyAtMs < 30_000) return true;
+  if (signal?.aborted) return false;
   const deadline = Date.now() + timeoutMs;
   // Pass1 A07-H2: one shared wake loop — N concurrent starts used to
   // run N ping loops against a sleeping worker. A caller whose
@@ -1191,7 +1274,19 @@ export async function waitForWorkerReady(timeoutMs = 90000, intervalMs = 5000): 
       });
     }
     const shared = workerWakeInFlight;
-    if (await shared.promise) return true;
+    // Pass3 C07-M1: a disconnected caller stops waiting immediately
+    // instead of holding the start queue through the whole wake.
+    const woke = signal
+      ? await Promise.race([
+          shared.promise,
+          new Promise<boolean>((resolve) => {
+            if (signal.aborted) resolve(false);
+            else signal.addEventListener('abort', () => resolve(false), { once: true });
+          }),
+        ])
+      : await shared.promise;
+    if (signal?.aborted) return false;
+    if (woke) return true;
     if (Date.now() >= deadline) return false;
     // Shared loop gave up before our deadline — loop again for the rest.
   }
@@ -1287,7 +1382,7 @@ const LIVE_CAP_OTHER = 2;
  * instead of 404ing on the primary (same idea as resumeBrowseJob's
  * per-job workerUrl). Absent = the primary (every pre-fix record,
  * and the common case). */
-interface LiveSessionOwnerRecord { owner: string; createdAtMs: number; workerUrl?: string }
+interface LiveSessionOwnerRecord { owner: string; createdAtMs: number; lastSeenMs?: number; cookieStoreExempt?: boolean; workerUrl?: string }
 const liveSessionOwners = new Map<string, LiveSessionOwnerRecord>();
 
 /** Durable live-session owners (R4 S03-M5): the map used to be
@@ -1372,9 +1467,13 @@ export function setLiveSessionOwnersMirrorForTests(mirror: CloudMirror<LiveSessi
 function liveOwnersSnapshot(): LiveSessionOwnersSnapshot {
   const out: LiveSessionOwnersSnapshot = {};
   for (const [id, rec] of liveSessionOwners) {
-    out[id] = rec.workerUrl
-      ? { owner: rec.owner, createdAtMs: rec.createdAtMs, workerUrl: rec.workerUrl }
-      : { owner: rec.owner, createdAtMs: rec.createdAtMs };
+    out[id] = {
+      owner: rec.owner,
+      createdAtMs: rec.createdAtMs,
+      ...(rec.lastSeenMs ? { lastSeenMs: rec.lastSeenMs } : {}),
+      ...(rec.cookieStoreExempt ? { cookieStoreExempt: true } : {}),
+      ...(rec.workerUrl ? { workerUrl: rec.workerUrl } : {}),
+    };
   }
   return out;
 }
@@ -1395,9 +1494,12 @@ export function sanitizeLiveOwnersSnapshot(raw: unknown): LiveSessionOwnersSnaps
     if (typeof r.owner !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(r.owner)) continue;
     const createdRaw = typeof r.createdAtMs === 'number' && Number.isFinite(r.createdAtMs) ? r.createdAtMs : 0;
     const workerUrl = typeof r.workerUrl === 'string' ? validateWorkerBaseUrl(r.workerUrl) : null;
+    const lastSeenRaw = typeof r.lastSeenMs === 'number' && Number.isFinite(r.lastSeenMs) ? r.lastSeenMs : 0;
     entries.push([id, {
       owner: r.owner,
       createdAtMs: Math.min(Math.max(0, createdRaw), now),
+      ...(lastSeenRaw > 0 ? { lastSeenMs: Math.min(lastSeenRaw, now) } : {}),
+      ...(r.cookieStoreExempt === true ? { cookieStoreExempt: true } : {}),
       ...(workerUrl ? { workerUrl } : {}),
     }]);
   }
@@ -1659,7 +1761,7 @@ function pruneLiveSessionOwners(now = Date.now()): void {
   ensureLiveOwnersLoaded();
   let deleted = 0;
   for (const [id, rec] of liveSessionOwners) {
-    if (now - rec.createdAtMs > LIVE_OWNER_TTL_MS) {
+    if (now - Math.max(rec.createdAtMs, rec.lastSeenMs ?? 0) > LIVE_OWNER_TTL_MS) {
       liveSessionOwners.delete(id);
       deleted++;
     }
@@ -1690,13 +1792,26 @@ export function canAccessLiveSession(sessionId: string, ownerKey: string): boole
   // an owner pairing claims the legacy slot's data. A non-owner
   // pairing still fails both branches.
   if (!rec) return ownerMatches(LEGACY_OWNER, ownerKey);
-  const allowed = ownerMatches(rec.owner, ownerKey);
+  let allowed = ownerMatches(rec.owner, ownerKey);
+  // Pass3 C07-H1: a non-owner tab created at/after a cookie-store
+  // claim may have opened with the owner's stored sign-in applied
+  // (the worker store is global). Such pre-fix tabs are no longer
+  // drivable by the visitor; tabs created before the claim never
+  // received the store, and owner/admin-created tabs are exempt.
+  if (allowed && !rec.cookieStoreExempt && !isOwnerKey(ownerKey)) {
+    for (const store of ['google', 'site'] as const) {
+      const claimedAt = getCookieStoreClaimedAt(store);
+      if (claimedAt !== null && rec.createdAtMs >= claimedAt) { allowed = false; break; }
+    }
+  }
   // Pass1 A07-M10: successful access refreshes the record (throttled
   // to one save per 5 min per session) so a tab kept alive by
   // stream/keepalive past the hour does not lose its record mid-use
   // and fall into the no-record branch.
-  if (allowed && Date.now() - rec.createdAtMs > 5 * 60 * 1000) {
-    rec.createdAtMs = Date.now();
+  if (allowed && Date.now() - Math.max(rec.createdAtMs, rec.lastSeenMs ?? 0) > 5 * 60 * 1000) {
+    // Pass3 C07-H1: refresh lastSeen, never createdAtMs — the H1
+    // claim comparison depends on the true creation time.
+    rec.lastSeenMs = Date.now();
     saveLiveSessionOwners();
   }
   return allowed;
@@ -1934,11 +2049,44 @@ export function liveCapChainCountForTests(): number {
 }
 export const runSerializedByOwnerForTests = runSerializedByOwner;
 
+
+/** Pass3 C07-H1: the worker's google/site cookie stores are GLOBAL —
+ * the worker applies them to every new live session and the start
+ * contract has no per-pairing store / apply-cookies flag. Until the
+ * worker grows one, a non-owner/non-admin live start is refused
+ * while either store is occupied, so a visitor tab can never open
+ * signed in as the owner. Occupied = a recorded claim (incl. the
+ * 'unknown' seal) OR the worker status probe reporting stored
+ * cookies (a pre-tracking store has no claim). A 404 probe means
+ * the worker build has no store endpoints at all (nothing stored
+ * through them); any other probe failure fails closed. Cookie
+ * values are never read here — status is counts/domains only.
+ * Returns true when the caller is exempt (owner/admin). */
+export async function assertLiveStartCookieStoreAllowed(owner: string, isAdmin?: boolean): Promise<boolean> {
+  if (isAdmin === true || isOwnerKey(owner)) return true;
+  const occupied = getCookieStoreOwner('google') !== null || getCookieStoreOwner('site') !== null;
+  let stored = occupied;
+  if (!stored) {
+    for (const probe of [getGoogleCookiesStatus, getSiteCookiesStatus]) {
+      try {
+        if ((await probe()).stored) { stored = true; break; }
+      } catch (err: unknown) {
+        if (errorStatus(err) === 404) continue;
+        throw httpError('Live browser is unavailable right now — the saved sign-in store could not be checked. Please try again in a moment.', 503);
+      }
+    }
+  }
+  if (stored) {
+    throw httpError('Live browser is owner-only while a saved sign-in is stored — a visitor tab would open signed in as the owner. Ask the owner to clear the saved sign-in, or use browse_task instead.', 403);
+  }
+  return false;
+}
+
 /** POST /api/live/start {url?, width?, height?} — open a live page. */
 async function startLiveSessionInner(
   url?: string,
   ownerKey?: string,
-  opts?: { width?: number; height?: number; signal?: AbortSignal },
+  opts?: { width?: number; height?: number; signal?: AbortSignal; isAdmin?: boolean },
 ): Promise<LiveSessionInfo> {
   if (opts?.signal?.aborted) throw httpError('Live browser start cancelled — the requesting client disconnected.', 499);
   // S18-H8: per-pairing tab cap (2 per second pairing, 4 for legacy) —
@@ -1990,13 +2138,18 @@ async function startLiveSessionInner(
     // records either; waking first just avoids probing a cold worker.
     // (When the worker is unconfigured the cap is still enforced
     // below, exactly as before — no pointless wait.)
-    const ready = await waitForWorkerReady();
+    const ready = await waitForWorkerReady(90000, 5000, opts?.signal);
+    if (opts?.signal?.aborted) throw httpError('Live browser start cancelled — the requesting client disconnected.', 499);
     if (!ready) throw new Error('Browser worker did not wake up in time — please try again in a moment.');
   }
   // Pass1 A07-L14 (partial): the wake is shared/recent-cached above;
   // the cap probe still runs whenever records exist — it is also the
   // dead-record cleanup (M1/S03-M4), so skipping it below cap would
   // leave gone sessions holding records until TTL.
+  // Pass3 C07-H1: gate BEFORE any create (see helper). Non-exempt
+  // starts are also pinned to the primary: the secondary may hold a
+  // mirrored store the primary probe cannot see.
+  const cookieStoreExempt = cfg ? await assertLiveStartCookieStoreAllowed(owner, opts?.isAdmin) : false;
   const recordedCount = ownedLiveSessionCount(owner);
   const liveCount = recordedCount > 0 ? await liveSessionCountFor(owner) : 0;
   if (liveCount >= cap) {
@@ -2037,10 +2190,21 @@ async function startLiveSessionInner(
   });
   let body: unknown;
   let createdOn = cfg.primaryUrl;
+  const closeByIdempotency = async (base: string): Promise<void> => {
+    await workerFetch(cfg, base, '/api/live/close-by-idempotency', {
+      method: 'POST',
+      body: JSON.stringify({ idempotencyKey }),
+    }, 5000).catch(() => undefined);
+  };
   try {
-    body = await workerFetch(cfg, cfg.primaryUrl, '/api/live/start', { method: 'POST', body: startPayload }, 30000);
+    body = await workerFetch(cfg, cfg.primaryUrl, '/api/live/start', { method: 'POST', body: startPayload, ...(opts?.signal ? { signal: opts.signal } : {}) }, 30000);
   } catch (primaryErr: unknown) {
-    if (!cfg.secondaryUrl || !isRetryableWorkerError(primaryErr)) throw withPoolFullHint(primaryErr);
+    // Pass3 C07-M1: EVERY retryable failure is ambiguous (a transport
+    // reset after the create landed orphans the tab exactly like a
+    // 5xx) — always attempt close-by-idempotency on the primary,
+    // even when there is no failover (non-exempt primary pin, H1).
+    if (isRetryableWorkerError(primaryErr)) await closeByIdempotency(cfg.primaryUrl);
+    if (!cookieStoreExempt || !cfg.secondaryUrl || !isRetryableWorkerError(primaryErr)) throw withPoolFullHint(primaryErr);
     // Pass2 B07-M4: an AMBIGUOUS primary failure (5xx / abort after
     // the create may have landed) can orphan a signed-in tab on the
     // primary while the secondary create succeeds. Best in-repo
@@ -2050,18 +2214,9 @@ async function startLiveSessionInner(
     // the worker must implement close-by-idempotency-key (or dedupe
     // creates by it across workers) for this to actually reclaim
     // the context; until then the orphan lives until idle-sweep.
-    const primaryStatus = errorStatus(primaryErr);
-    const ambiguous = (typeof primaryStatus === 'number' && primaryStatus >= 500)
-      || (primaryErr instanceof Error && primaryErr.name === 'AbortError');
-    if (ambiguous) {
-      await workerFetch(cfg, cfg.primaryUrl, '/api/live/close-by-idempotency', {
-        method: 'POST',
-        body: JSON.stringify({ idempotencyKey }),
-      }, 5000).catch(() => undefined);
-    }
     await retryPendingCookieStoreMirrors();
     try {
-      body = await workerFetch(cfg, cfg.secondaryUrl, '/api/live/start', { method: 'POST', body: startPayload }, 30000);
+      body = await workerFetch(cfg, cfg.secondaryUrl, '/api/live/start', { method: 'POST', body: startPayload, ...(opts?.signal ? { signal: opts.signal } : {}) }, 30000);
       createdOn = cfg.secondaryUrl;
     } catch (secondaryErr: unknown) {
       // Same 404 discipline as workerFetchWithFallback: when the
@@ -2073,10 +2228,21 @@ async function startLiveSessionInner(
     }
   }
   const id = strField(body, 'sessionId') || strField(body, 'id') || '';
-  if (!id) throw new Error('Browser worker did not return a live session id.');
+  // Pass3 C07-L2: an id outside the owner-record charset would be
+  // dropped by the sanitiser on restart, orphaning the tab — refuse
+  // it now and reclaim the context instead.
+  if (!id || !/^[A-Za-z0-9_-]{1,128}$/.test(id)) {
+    await closeByIdempotency(createdOn);
+    throw new Error('Browser worker did not return a usable live session id.');
+  }
+  if (opts?.signal?.aborted) {
+    await closeByIdempotency(createdOn);
+    throw httpError('Live browser start cancelled — the requesting client disconnected.', 499);
+  }
   liveSessionOwners.set(id, {
     owner,
     createdAtMs: Date.now(),
+    ...(cookieStoreExempt ? { cookieStoreExempt: true } : {}),
     ...(createdOn !== cfg.primaryUrl ? { workerUrl: createdOn } : {}),
   });
   // R4 L-2: the pending-mirror flush already ran BEFORE the
@@ -2096,7 +2262,7 @@ async function startLiveSessionInner(
 export async function startLiveSession(
   url?: string,
   ownerKey?: string,
-  opts?: { width?: number; height?: number; signal?: AbortSignal },
+  opts?: { width?: number; height?: number; signal?: AbortSignal; isAdmin?: boolean },
 ): Promise<LiveSessionInfo> {
   return runSerializedByOwner(ownerKey || 'legacy', () => startLiveSessionInner(url, ownerKey, opts), opts?.signal);
 }
@@ -2659,6 +2825,19 @@ export function buildFindExpression(query: string, index: number): string {
   const target = ${String(Math.trunc(index) || 0)};
   if (!q || !document.body) return { count: 0, index: -1, found: false };
   const needle = q.toLowerCase();
+  const visCache = new Map();
+  const visible = (el) => {
+    if (!el) return false;
+    if (visCache.has(el)) return visCache.get(el);
+    let v = true;
+    try {
+      if (el.closest && el.closest('[hidden],[aria-hidden="true"]')) v = false;
+      else if (el.checkVisibility) v = el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+      else { const cs = getComputedStyle(el); v = cs.display !== 'none' && cs.visibility !== 'hidden' && cs.opacity !== '0'; }
+    } catch { v = true; }
+    visCache.set(el, v);
+    return v;
+  };
   const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, { acceptNode: (n) => {
     const p = n.parentElement;
     if (!p) return NodeFilter.FILTER_REJECT;
@@ -2667,9 +2846,13 @@ export function buildFindExpression(query: string, index: number): string {
     return NodeFilter.FILTER_ACCEPT;
   } });
   const ranges = [];
-  let node;
+  const deadline = Date.now() + 1500;
+  let node, nodes = 0, chars = 0;
   while ((node = walker.nextNode()) && ranges.length < 500) {
-    const text = node.nodeValue || '';
+    if (++nodes > 20000 || chars > 2000000 || (nodes % 512 === 0 && Date.now() > deadline)) break;
+    if (!visible(node.parentElement)) continue;
+    const text = (node.nodeValue || '').slice(0, 200000);
+    chars += text.length;
     const lower = text.toLowerCase();
     let from = 0;
     for (;;) {
@@ -2679,9 +2862,6 @@ export function buildFindExpression(query: string, index: number): string {
       range.setStart(node, at);
       range.setEnd(node, at + q.length);
       ranges.push(range);
-      // S08 L-4: enforce the 500-match cap inside this node too — the
-      // outer guard is only re-checked between nodes, so one large
-      // text node could push thousands of Range objects.
       if (ranges.length >= 500) break;
       from = at + q.length;
     }
@@ -2734,6 +2914,47 @@ export interface LivePageText { text: string; length: number; truncated: boolean
 /** The live page's visible text (innerText, capped). True text
  * selection is impossible on an image stream — this read path is the
  * honest substitute: the panel copies from here, the agent reads it. */
+/** Pass3 C07-M5: budgeted visible-text walk — node/time caps,
+ * computed visibility (display:none / visibility / opacity, not just
+ * [hidden]), and text sliced to the remaining cap BEFORE trim so one
+ * huge text node cannot freeze the tab. Exported for tests. */
+export function buildPageTextExpression(): string {
+  return `(() => {
+  if (!document.body) return '';
+  const cap = ${String(MAX_LIVE_PAGE_TEXT_CHARS + 1)};
+  const skip = new Set(['SCRIPT','STYLE','NOSCRIPT','IFRAME','SVG']);
+  const visCache = new Map();
+  const visible = (el) => {
+    if (visCache.has(el)) return visCache.get(el);
+    let v = true;
+    try {
+      if (el.closest && el.closest('[hidden],[aria-hidden="true"]')) v = false;
+      else if (el.checkVisibility) v = el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+      else { const cs = getComputedStyle(el); v = cs.display !== 'none' && cs.visibility !== 'hidden' && cs.opacity !== '0'; }
+    } catch { v = true; }
+    visCache.set(el, v);
+    return v;
+  };
+  const parts = [];
+  let total = 0, nodes = 0;
+  const deadline = Date.now() + 1500;
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  let node;
+  while ((node = walker.nextNode())) {
+    if (++nodes > 20000 || (nodes % 512 === 0 && Date.now() > deadline)) break;
+    const p = node.parentElement;
+    if (!p || skip.has(p.tagName)) continue;
+    if (!visible(p)) continue;
+    const t = (node.nodeValue || '').slice(0, cap).trim();
+    if (!t) continue;
+    parts.push(t);
+    total += t.length + 1;
+    if (total > cap) break;
+  }
+  return parts.join('\\n').slice(0, cap);
+})()`;
+}
+
 export async function livePageText(sessionId: string): Promise<LivePageText> {
   const cfg = getWorkerConfig();
   if (!cfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
@@ -2741,7 +2962,7 @@ export async function livePageText(sessionId: string): Promise<LivePageText> {
   // Pass2 B07-M8: capped visible-text walk — the old expression
   // materialised full body innerText (layout + hidden text) before
   // slicing, freezing large/hostile pages.
-  const expression = `(() => { if (!document.body) return ''; const cap = ${String(MAX_LIVE_PAGE_TEXT_CHARS + 1)}; const skip = new Set(['SCRIPT','STYLE','NOSCRIPT','IFRAME','SVG']); const parts = []; let total = 0; const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT); let node; while ((node = walker.nextNode())) { const p = node.parentElement; if (!p || skip.has(p.tagName)) continue; if (p.closest && p.closest('[hidden],[aria-hidden="true"]')) continue; const t = (node.nodeValue || '').trim(); if (!t) continue; parts.push(t); total += t.length + 1; if (total > cap) break; } return parts.join('\\n').slice(0, cap); })()`;
+  const expression = buildPageTextExpression();
   const result = await liveAction(sessionId, 'evaluate', { expression });
   const text = isRecord(result) && typeof result.result === 'string' ? result.result : '';
   const truncated = text.length > MAX_LIVE_PAGE_TEXT_CHARS;
@@ -2916,24 +3137,31 @@ export interface LiveSessionCookie {
 
 /** Shape one harvested cookie: name+value required, everything else
  * best-effort. Returns null for entries that cannot be applied back. */
-function normalizeLiveCookie(c: unknown): LiveSessionCookie | null {
+export function normalizeLiveCookie(c: unknown): LiveSessionCookie | null {
   if (!isRecord(c)) return null;
   const name = strField(c, 'name');
   // Pass2 B07-H2: empty-value deletion cookies round-trip too
   // (value may be '' when expires marks deletion); a missing value
   // still drops the entry.
   const value = typeof c.value === 'string' ? c.value : null;
-  if (!name || value === null) return null;
+  // Pass3 C07-L10: bound harvested fields the same way the inject
+  // validator does — an unbounded name/value/domain/path from the
+  // worker flowed straight into resume/inject payloads.
+  if (!name || value === null || !COOKIE_NAME_RE.test(name)) return null;
+  if (value.length > MAX_LIVE_COOKIE_VALUE_CHARS || /[;\u0000-\u001f\u007f]/.test(value)) return null;
   const cookie: LiveSessionCookie = { name, value };
   const domain = strField(c, 'domain');
-  if (domain) cookie.domain = domain;
+  if (domain && domain.length <= 253 && COOKIE_DOMAIN_RE.test(domain)) cookie.domain = domain;
   const path = strField(c, 'path');
-  if (path) cookie.path = path;
+  if (path && path.length <= 1024 && path.startsWith('/') && !/[\s\u0000-\u001f\u007f]/.test(path)) cookie.path = path;
   const expires = numField(c, 'expires');
   if (expires !== undefined) cookie.expires = expires;
   if (typeof c.httpOnly === 'boolean') cookie.httpOnly = c.httpOnly;
   if (typeof c.secure === 'boolean') cookie.secure = c.secure;
   if (c.sameSite === 'Strict' || c.sameSite === 'Lax' || c.sameSite === 'None') cookie.sameSite = c.sameSite;
+  // Pass3 C07-L10: sameSite None without secure is rejected by
+  // Playwright/Chromium on re-inject — normalise secure on.
+  if (cookie.sameSite === 'None' && cookie.secure !== true) cookie.secure = true;
   return cookie;
 }
 
@@ -3089,12 +3317,13 @@ export async function listLivePopups(sessionId: string): Promise<LivePopup[]> {
   if (!sessionId) throw new Error('listLivePopups needs a session id.');
   const body = await liveSessionJsonFetch(cfg, sessionId, `/api/live/${encodeURIComponent(sessionId)}/popups`, {}, 15000, true);
   const list: unknown[] = isRecord(body) && Array.isArray(body.popups) ? body.popups : [];
-  return list
+  // Pass3 C07-L5: bound count + field sizes (worker/page-controlled).
+  return list.slice(0, 50)
     .filter((p: unknown): p is Record<string, unknown> => isRecord(p))
     .map((p) => ({
-      sessionId: strField(p, 'sessionId') || '',
-      url: strField(p, 'url') || '',
-      title: strField(p, 'title') || '',
+      sessionId: (strField(p, 'sessionId') || '').slice(0, 128),
+      url: (strField(p, 'url') || '').slice(0, 2048),
+      title: (strField(p, 'title') || '').slice(0, 300),
     }))
     .filter((p) => p.sessionId !== '');
 }
@@ -3107,12 +3336,12 @@ export async function listLivePermissions(sessionId: string): Promise<LivePermis
   if (!sessionId) throw new Error('listLivePermissions needs a session id.');
   const body = await liveSessionJsonFetch(cfg, sessionId, `/api/live/${encodeURIComponent(sessionId)}/permissions`, {}, 15000, true);
   const list: unknown[] = isRecord(body) && Array.isArray(body.permissions) ? body.permissions : [];
-  return list
+  return list.slice(0, 50)
     .filter((p: unknown): p is Record<string, unknown> => isRecord(p))
     .map((p) => ({
-      id: strField(p, 'id') || '',
-      type: strField(p, 'type') || '',
-      origin: strField(p, 'origin') || '',
+      id: (strField(p, 'id') || '').slice(0, 128),
+      type: (strField(p, 'type') || '').slice(0, 64),
+      origin: (strField(p, 'origin') || '').slice(0, 512),
     }))
     .filter((p) => p.id !== '');
 }
@@ -3170,9 +3399,10 @@ export async function adoptLiveSessionInner(
   sessionId: string,
   openerSessionId: string,
   ownerKey?: string,
+  opts?: { isAdmin?: boolean },
 ): Promise<{ id: string; url?: string; createdOnSecondary?: boolean }> {
   const owner = ownerKey || 'legacy';
-  if (!sessionId) throw new Error('adoptLiveSession needs a popup session id.');
+  if (!sessionId || !/^[A-Za-z0-9_-]{1,128}$/.test(sessionId)) throw new Error('adoptLiveSession needs a popup session id.');
   if (!openerSessionId) throw new Error('adoptLiveSession needs the opener session id.');
   // S18-H8: only the opener's owner may adopt its popup.
   if (!canAccessLiveSession(openerSessionId, owner)) {
@@ -3228,7 +3458,15 @@ export async function adoptLiveSessionInner(
   const adoptCfg = getWorkerConfig();
   if (!adoptCfg) throw new Error('Browser worker is not configured (set BROWSER_WORKER_URL + BROWSER_WORKER_KEY).');
   const popupBody = await liveSessionJsonFetch(adoptCfg, openerSessionId, `/api/live/${encodeURIComponent(sessionId)}`, {}, 15000, true);
-  const status = { id: strField(popupBody, 'sessionId') || sessionId, url: strField(popupBody, 'url') };
+  // Pass3 C07-L5: refuse a worker-echoed id that differs from the
+  // requested popup id — recording the requested id while returning
+  // another would hand the panel a tab it cannot drive (or worse,
+  // one belonging to someone else).
+  const echoedId = strField(popupBody, 'sessionId');
+  if (echoedId && echoedId !== sessionId) {
+    throw new Error('Browser worker returned a different popup session id — adoption refused.');
+  }
+  const status = { id: sessionId, url: strField(popupBody, 'url') };
   const openerWorkerUrl = getLiveSessionWorkerUrl(openerSessionId);
   // R3 L-2: the adopted popup runs on the opener's worker — a popup
   // adopted from a secondary opener runs on the secondary, so it
@@ -3238,9 +3476,13 @@ export async function adoptLiveSessionInner(
   // explanation). A pre-fix opener record has no workerUrl, which
   // means the primary — no flag, as before.
   const createdOnSecondary = Boolean(openerWorkerUrl && openerWorkerUrl !== adoptCfg.primaryUrl);
+  const openerRecord = liveSessionOwners.get(openerSessionId);
   liveSessionOwners.set(sessionId, {
     owner,
-    createdAtMs: Date.now(),
+    // Pass3 C07-H1: the popup shares the opener's context — inherit
+    // its creation time/exemption so the claim comparison is the same.
+    createdAtMs: openerRecord?.createdAtMs ?? Date.now(),
+    ...(openerRecord?.cookieStoreExempt || opts?.isAdmin === true || isOwnerKey(owner) ? { cookieStoreExempt: true } : {}),
     ...(openerWorkerUrl ? { workerUrl: openerWorkerUrl } : {}),
   });
   // R4 S03-M5: persist the adopted owner record (see startLiveSession).
@@ -3255,8 +3497,9 @@ export async function adoptLiveSession(
   sessionId: string,
   openerSessionId: string,
   ownerKey?: string,
+  opts?: { isAdmin?: boolean },
 ): Promise<{ id: string; url?: string; createdOnSecondary?: boolean }> {
-  return runSerializedByOwner(ownerKey || 'legacy', () => adoptLiveSessionInner(sessionId, openerSessionId, ownerKey));
+  return runSerializedByOwner(ownerKey || 'legacy', () => adoptLiveSessionInner(sessionId, openerSessionId, ownerKey, opts));
 }
 
 /** POST /api/search {q} — the worker's 11-leg web search (Tavily → … →
@@ -3287,7 +3530,7 @@ export async function searchWorkerSitesDetailed(
       body: JSON.stringify({ q }),
       ...(signal ? { signal } : {}),
     }, 30000);
-    const results: unknown[] = isRecord(body) && Array.isArray(body.results) ? body.results : [];
+    const results: unknown[] = isRecord(body) && Array.isArray(body.results) ? body.results.slice(0, 50) : [];
     const provider = isRecord(body) && typeof body.provider === 'string' && body.provider
       ? body.provider.slice(0, 40)
       : undefined;
@@ -3296,9 +3539,9 @@ export async function searchWorkerSitesDetailed(
       results: results
         .filter((r: unknown) => isRecord(r) && typeof r.url === 'string' && r.url !== '')
         .map((r: unknown) => ({
-          title: strField(r, 'title') ?? '',
-          url: strField(r, 'url') ?? '',
-          snippet: strField(r, 'snippet') ?? '',
+          title: (strField(r, 'title') ?? '').slice(0, 300),
+          url: (strField(r, 'url') ?? '').slice(0, 2048),
+          snippet: (strField(r, 'snippet') ?? '').slice(0, 1000),
           ...((strField(r, 'publishedDate') ?? strField(r, 'date'))
             ? { publishedDate: (strField(r, 'publishedDate') ?? strField(r, 'date')) as string }
             : {}),
@@ -3746,6 +3989,14 @@ export function getCookieStoreOwner(store: CookieStoreKind): string | null {
  * was dead code that promised route behaviour the routes never
  * offered; 'legacy' now matches only a store recorded as owned by
  * 'legacy', like any other owner key. */
+export function getCookieStoreClaimedAt(store: CookieStoreKind): number | null {
+  try {
+    return loadCookieStoreClaims()[store]?.claimedAt ?? null;
+  } catch {
+    return null;
+  }
+}
+
 export function canAccessCookieStore(store: CookieStoreKind, ownerKey: string, opts?: { forImport?: boolean }): boolean {
   const owner = getCookieStoreOwner(store);
   if (owner === null) return opts?.forImport === true && isOwnerKey(ownerKey);
@@ -4074,6 +4325,8 @@ function pruneExpiredCookieStoreMirrors(now = Date.now()): void {
     if (mirror.method === 'DELETE') continue;
     if (mirror.expiresAtMs !== undefined && mirror.expiresAtMs <= now) {
       pendingCookieStoreMirrors.set(key, { ...mirror, cookiesText: undefined, expired: true, expiresAtMs: undefined });
+      // Persisted form is already payload-free/expired for POSTs, so
+      // no rewrite is needed here.
     }
   }
   for (const [store, mirror] of [...lastLandedCookieStoreMirror.entries()]) {
@@ -4085,6 +4338,75 @@ function pruneExpiredCookieStoreMirrors(now = Date.now()): void {
 
 const pendingCookieStoreMirrors = new Map<string, PendingCookieStoreMirror>();
 let retryingPendingCookieStoreMirrors = false;
+
+// Pass3 C07-M7: pending mirrors survive a restart. Only payload-free
+// state is persisted (store + method + expired flag) — cookie values
+// NEVER touch disk. A restored DELETE replays as-is; a restored POST
+// becomes an expired divergence marker (re-import required), exactly
+// like a payload that aged out in memory.
+let pendingMirrorsLoaded = false;
+let pendingMirrorsFileOverride: string | null = null;
+let pendingMirrorRetryTimer: ReturnType<typeof setInterval> | null = null;
+export function setPendingCookieStoreMirrorsFileForTests(filePath: string | null): void {
+  pendingMirrorsFileOverride = filePath;
+  pendingMirrorsLoaded = false;
+}
+function pendingMirrorsFilePath(): string {
+  return pendingMirrorsFileOverride
+    || path.join(path.resolve(process.cwd(), 'data'), 'cookie-store-mirrors.json');
+}
+function savePendingCookieStoreMirrors(): void {
+  try {
+    const entries = [...pendingCookieStoreMirrors.values()].map((m) => ({
+      store: m.store,
+      method: m.method,
+      ...(m.method === 'POST' ? { expired: true } : {}),
+    }));
+    atomicWriteFileSync(pendingMirrorsFilePath(), JSON.stringify(entries));
+  } catch { /* best effort — in-memory record kept */ }
+  updatePendingMirrorRetryTimer();
+}
+function ensurePendingCookieStoreMirrorsLoaded(): void {
+  if (pendingMirrorsLoaded) return;
+  pendingMirrorsLoaded = true;
+  try {
+    const parsed: unknown = JSON.parse(readFileSyncCapped(pendingMirrorsFilePath()));
+    if (!Array.isArray(parsed)) return;
+    for (const entry of parsed.slice(0, 8)) {
+      if (!isRecord(entry)) continue;
+      const store = entry.store === 'google' || entry.store === 'site' ? entry.store : null;
+      const method = entry.method === 'POST' || entry.method === 'DELETE' ? entry.method : null;
+      if (!store || !method) continue;
+      const key = pendingCookieStoreMirrorKey(store, method);
+      if (pendingCookieStoreMirrors.has(key)) continue;
+      pendingCookieStoreMirrors.set(key, {
+        store,
+        storePath: store === 'site' ? '/api/live/site-cookies' : '/api/live/google-cookies',
+        method,
+        seq: nextCookieStoreMirrorSeq(),
+        ...(method === 'POST' ? { expired: true } : {}),
+      });
+    }
+  } catch { /* no file yet */ }
+  updatePendingMirrorRetryTimer();
+}
+function updatePendingMirrorRetryTimer(): void {
+  const wanted = pendingCookieStoreMirrors.size > 0;
+  if (wanted && !pendingMirrorRetryTimer) {
+    pendingMirrorRetryTimer = setInterval(() => { void retryPendingCookieStoreMirrors(); }, 5 * 60 * 1000);
+    pendingMirrorRetryTimer.unref?.();
+  } else if (!wanted && pendingMirrorRetryTimer) {
+    clearInterval(pendingMirrorRetryTimer);
+    pendingMirrorRetryTimer = null;
+  }
+}
+/** Test-only: drop in-memory pending mirrors and reload from disk
+ * (simulated restart). */
+export function reloadPendingCookieStoreMirrorsForTests(): void {
+  pendingCookieStoreMirrors.clear();
+  pendingMirrorsLoaded = false;
+  ensurePendingCookieStoreMirrorsLoaded();
+}
 
 /** R5 M-1: one sequence for every cookie-store mirror write and
  * pending entry. A write stamps its seq when its mirror fetch
@@ -4112,6 +4434,7 @@ const lastLandedCookieStoreMirror = new Map<'google' | 'site', PendingCookieStor
  * concurrent writes can fail out of order, and the newer payload is
  * the one the secondary must eventually receive. */
 function recordPendingCookieStoreMirror(mirror: PendingCookieStoreMirror): void {
+  ensurePendingCookieStoreMirrorsLoaded();
   pruneExpiredCookieStoreMirrors();
   if (mirror.method !== 'DELETE' && mirror.expiresAtMs === undefined && !mirror.expired) {
     mirror.expiresAtMs = Date.now() + PENDING_MIRROR_RETENTION_MS;
@@ -4120,6 +4443,7 @@ function recordPendingCookieStoreMirror(mirror: PendingCookieStoreMirror): void 
   const existing = pendingCookieStoreMirrors.get(key);
   if (!existing || existing.seq < mirror.seq) {
     pendingCookieStoreMirrors.set(key, mirror);
+    savePendingCookieStoreMirrors();
   }
 }
 
@@ -4137,6 +4461,7 @@ export function getPendingCookieStoreMirrorsForTests(): Array<{ store: string; m
  * divergence warning survives a reload instead of dying with the
  * write-time response. */
 export function hasPendingCookieStoreMirror(store: 'google' | 'site'): boolean {
+  ensurePendingCookieStoreMirrorsLoaded();
   pruneExpiredCookieStoreMirrors();
   return [...pendingCookieStoreMirrors.values()].some((m) => m.store === store);
 }
@@ -4152,9 +4477,11 @@ export function hasPendingCookieStoreMirror(store: 'google' | 'site'): boolean {
  * write, BEFORE the flush replays the remaining (other-store)
  * entries. */
 function dropPendingCookieStoreMirrorsForStore(store: 'google' | 'site', writeSeq: number): void {
+  let dropped = false;
   for (const [key, mirror] of [...pendingCookieStoreMirrors.entries()]) {
-    if (mirror.store === store && mirror.seq < writeSeq) pendingCookieStoreMirrors.delete(key);
+    if (mirror.store === store && mirror.seq < writeSeq) { pendingCookieStoreMirrors.delete(key); dropped = true; }
   }
+  if (dropped) savePendingCookieStoreMirrors();
 }
 
 /** Clear all pending mirrors (tests). */
@@ -4162,6 +4489,8 @@ export function resetPendingCookieStoreMirrorsForTests(): void {
   pendingCookieStoreMirrors.clear();
   lastLandedCookieStoreMirror.clear();
   cookieStoreMirrorSeq = 0;
+  pendingMirrorsLoaded = true;
+  savePendingCookieStoreMirrors();
 }
 
 /** Retry every pending cookie-store mirror against the secondary.
@@ -4169,6 +4498,7 @@ export function resetPendingCookieStoreMirrorsForTests(): void {
  * pending for the next retry. Returns the counts so callers (and
  * tests) can tell a flushed mirror from a still-diverged store. */
 export async function retryPendingCookieStoreMirrors(): Promise<{ retried: number; succeeded: number; failed: number }> {
+  ensurePendingCookieStoreMirrorsLoaded();
   pruneExpiredCookieStoreMirrors();
   const cfg = getWorkerConfig();
   if (!cfg || !cfg.secondaryUrl || pendingCookieStoreMirrors.size === 0) {
@@ -4215,6 +4545,7 @@ export async function retryPendingCookieStoreMirrors(): Promise<{ retried: numbe
         const stillCurrent = pendingCookieStoreMirrors.get(key);
         if (stillCurrent && stillCurrent.seq === mirror.seq) {
           pendingCookieStoreMirrors.delete(key);
+          savePendingCookieStoreMirrors();
           succeeded += 1;
         } else {
           // The entry was superseded while the replay was in flight.
@@ -4345,9 +4676,10 @@ export function validateCookieImportText(cookiesText: string, store: 'google' | 
     const trimmed = line.trim();
     if (!trimmed) continue;
     if (trimmed.startsWith('#') && !trimmed.startsWith('#HttpOnly_')) { kept.push(line); continue; }
+    const httpOnlyPrefix = line.startsWith('#HttpOnly_') ? '#HttpOnly_' : '';
     const fields = line.replace(/^#HttpOnly_/, '').split('\t');
     if (fields.length < 7) continue;
-    const [domain, , pathField, , expires, name, ...valueParts] = fields as [string, string, string, string, string, string, ...string[]];
+    const [domain, includeSub, pathField, , expires, name, ...valueParts] = fields as [string, string, string, string, string, string, ...string[]];
     const value = valueParts.join('\t');
     if (!COOKIE_DOMAIN_RE.test(domain.trim())) continue;
     if (!pathField.startsWith('/') || pathField.length > 1024) continue;
@@ -4365,7 +4697,11 @@ export function validateCookieImportText(cookiesText: string, store: 'google' | 
       if (!googleHost) continue;
     }
     keptCookieLines += 1;
-    kept.push(line);
+    // Pass3 C07-L4: sign-in stores must never carry secure=FALSE
+    // cookies (they would leak over plain http) — force TRUE, and
+    // normalise the include-subdomains flag to a real boolean.
+    const includeSubNorm = /^(?:true|1)$/i.test((includeSub || '').trim()) ? 'TRUE' : 'FALSE';
+    kept.push(`${httpOnlyPrefix}${domain.trim()}\t${includeSubNorm}\t${pathField}\tTRUE\t${expires.trim()}\t${name.trim()}\t${value}`);
   }
   if (cookieLines === 0) {
     throw new Error('No valid cookies found in that file — export a Netscape cookies.txt and try again.');
@@ -4487,23 +4823,50 @@ export const MAX_LIVE_READER_CHARS = 8000;
 export function buildReaderExpression(): string {
   return `(() => {
   const title = document.title || '';
-  const skip = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'NAV', 'HEADER', 'FOOTER', 'ASIDE', 'FORM', 'BUTTON', 'IFRAME', 'SVG', 'SELECT', 'TEXTAREA']);
+  const skip = new Set(['SCRIPT','STYLE','NOSCRIPT','NAV','HEADER','FOOTER','ASIDE','FORM','BUTTON','IFRAME','SVG','SELECT','TEXTAREA']);
+  const deadline = Date.now() + 1500;
   let root = document.querySelector('article') || document.querySelector('main') || document.querySelector('[role="main"]');
   if (!root) {
-    // Pass2 B07-M8: score by textContent length (no layout thrash
-    // from innerText on every nested div/section — that was O(n^2)
-    // and froze the tab on large DOMs), with an element-count cap.
-    let best = null, bestScore = 0, scanned = 0;
-    for (const el of document.querySelectorAll('div,section')) {
-      if (++scanned > 2000) break;
-      const ps = el.querySelectorAll('p').length;
-      if (ps < 2) continue;
-      const len = (el.textContent || '').length;
-      const score = ps * 100 + Math.min(len, 5000);
+    // Pass3 C07-M5: single pass over paragraphs, scoring ancestors —
+    // no per-div querySelectorAll/textContent (that was O(n^2)).
+    const scores = new Map();
+    let scanned = 0;
+    for (const p of document.querySelectorAll('p')) {
+      if (++scanned > 5000 || (scanned % 512 === 0 && Date.now() > deadline)) break;
+      const len = Math.min((p.textContent || '').length, 2000);
+      if (len < 20) continue;
+      let a = p.parentElement, depth = 0;
+      while (a && depth < 6) {
+        if (a.tagName === 'DIV' || a.tagName === 'SECTION') {
+          const cur = scores.get(a) || { ps: 0, len: 0 };
+          cur.ps += 1; cur.len += len;
+          scores.set(a, cur);
+        }
+        a = a.parentElement; depth += 1;
+      }
+    }
+    let best = null, bestScore = 0;
+    for (const [el, sc] of scores) {
+      if (sc.ps < 2) continue;
+      const score = sc.ps * 100 + Math.min(sc.len, 5000);
       if (score > bestScore) { best = el; bestScore = score; }
     }
     root = best || document.body;
   }
+  if (!root) return { title, text: '' };
+  const visCache = new Map();
+  const visible = (el) => {
+    if (visCache.has(el)) return visCache.get(el);
+    let v = true;
+    try {
+      if (el.closest && el.closest('[hidden],[aria-hidden="true"]')) v = false;
+      else if (el.checkVisibility) v = el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+      else { const cs = getComputedStyle(el); v = cs.display !== 'none' && cs.visibility !== 'hidden' && cs.opacity !== '0'; }
+    } catch { v = true; }
+    visCache.set(el, v);
+    return v;
+  };
+  const cap = ${String(MAX_LIVE_READER_CHARS + 1)};
   const parts = [];
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, { acceptNode: (n) => {
     const p = n.parentElement;
@@ -4512,17 +4875,15 @@ export function buildReaderExpression(): string {
     while (a && a !== root) { if (skip.has(a.tagName)) return NodeFilter.FILTER_REJECT; a = a.parentElement; }
     return NodeFilter.FILTER_ACCEPT;
   } });
-  let node, collected = 0;
+  let node, collected = 0, nodes = 0;
   while ((node = walker.nextNode())) {
-    // Pass2 B07-M8: skip hidden text (invisible prompt-injection
-    // surface) and stop collecting once past the cap instead of
-    // materialising the whole page first.
+    if (++nodes > 20000 || (nodes % 512 === 0 && Date.now() > deadline)) break;
     const p = node.parentElement;
-    if (p && p.closest && p.closest('[hidden],[aria-hidden="true"]')) continue;
-    const t = (node.nodeValue || '').trim();
-    if (t) { parts.push(t); collected += t.length + 1; if (collected > ${'${String(MAX_LIVE_READER_CHARS + 1)}'}) break; }
+    if (!p || !visible(p)) continue;
+    const t = (node.nodeValue || '').slice(0, cap).trim();
+    if (t) { parts.push(t); collected += t.length + 1; if (collected > cap) break; }
   }
-  const text = parts.join('\\n').replace(/\\n{3,}/g, '\\n\\n').slice(0, ${String(MAX_LIVE_READER_CHARS + 1)});
+  const text = parts.join('\\n').replace(/\\n{3,}/g, '\\n\\n').slice(0, cap);
   return { title, text };
 })()`;
 }

@@ -62,6 +62,8 @@ async function callCookieStore(
     method,
     headers: { 'Content-Type': 'application/json' },
     ...(body ? { body: JSON.stringify(body) } : {}),
+    // Pass3 C07-L4: bounded — a hung import spun forever.
+    signal: AbortSignal.timeout(60_000),
   });
   const json: unknown = await parseJsonSafe(res);
   // R2-P2-S25-M4: 2xx wake-up HTML is not "0 cookies / deleted" — it
@@ -191,6 +193,10 @@ const CookieImportSection: React.FC<CookieImportSectionProps> = ({
   const handleImport = async () => {
     if (busy) return;
     const cookiesText = fileContentRef.current || pasteText;
+    if (cookiesText.length > 200_000) {
+      setMsg({ kind: 'err', text: 'পেস্ট করা লেখা অনেক বড় — শুধু দরকারি সাইটের cookies export করে আবার চেষ্টা করুন।' });
+      return;
+    }
     if (!cookiesText.trim()) {
       setMsg({ kind: 'err', text: 'প্রথমে cookies.txt ফাইলটি বেছে নিন, অথবা নিচের বাক্সে তার বিষয়বস্তু পেস্ট করুন।' });
       return;
@@ -321,6 +327,7 @@ const CookieImportSection: React.FC<CookieImportSectionProps> = ({
           {/* Paste fallback */}
           <textarea
             value={pasteText}
+            maxLength={200_000}
             onChange={(e) => {
               setPasteText(e.target.value);
               // R2-P2-S25-L11: typing/pasting makes paste the source —

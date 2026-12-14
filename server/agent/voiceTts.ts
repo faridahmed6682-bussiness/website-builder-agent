@@ -24,7 +24,8 @@ import { resolvePairingId } from '../auth.ts';
 import { listProviderKeyDescriptors, parseRetryAfter, type ProviderKeyDescriptor } from './modelChain.ts';
 import { isKeyUsable, recordKeyFailure, recordKeySuccess, disableKey, INVALID_KEY_MESSAGE, leaseKey, releaseKey, reserveDailyUse, refundDailyUse, setProjectId, setKeyGroup } from './keyState.ts';
 import { recordChatTurn } from './perChatMemory.ts';
-import { bindVoiceConversationId } from './voiceLive.ts';
+import { bindVoiceConversationIdAsync } from './voiceLive.ts';
+import { recordVoiceUsageRow } from './usage.ts';
 import { ownerKeyForPairing } from './sessionOwnership.ts';
 import { scrubKeyMaterial } from './keyScrub.ts';
 import { getGoogleIdentity, isGoogleIdentityReadError } from './googleSignIn.ts';
@@ -358,6 +359,16 @@ export async function speakText(text: string, opts: SpeakOptions = {}): Promise<
     }
   };
 
+  // Pass3 C08-L4: bound keyStore awaits like the deadline race.
+  const boundedKeyStore = async <T,>(promise: Promise<T>, fallback: T): Promise<T> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        promise.catch(() => fallback),
+        new Promise<T>((resolve) => { timer = setTimeout(() => resolve(fallback), 10_000); }),
+      ]);
+    } finally { if (timer !== undefined) clearTimeout(timer); }
+  };
   const ownerUid = opts.googleSub ?? undefined;
   // R2-P2-S05-M4: descriptors carry each key's OWN accounting
   // namespace — env/shared keys are no longer attributed to the
@@ -432,8 +443,8 @@ export async function speakText(text: string, opts: SpeakOptions = {}): Promise<
       // is skipped, not shared. M4: the lease is in the key's own
       // namespace (an injected store keeps its own scoping).
       const leased = opts.keyStore
-        ? await opts.keyStore.lease(key, holder).catch(() => false)
-        : await leaseKey('gemini', key, holder, TTS_LEASE_TTL_MS, keyOwner, { ignoreCooldown: modelIdx > 0 }).catch(() => false);
+        ? await boundedKeyStore(opts.keyStore.lease(key, holder), false)
+        : await boundedKeyStore(leaseKey('gemini', key, holder, TTS_LEASE_TTL_MS, keyOwner, { ignoreCooldown: modelIdx > 0 }), false);
       if (!leased) continue;
       leasedAny = true;
       // R2-P2-S05-M4: reserve-then-send, like the chat path — the
@@ -442,7 +453,7 @@ export async function speakText(text: string, opts: SpeakOptions = {}): Promise<
       // group labels land first so the reserve sees the project unit.
       if (desc.projectId) await setProjectId('gemini', key, desc.projectId, keyOwner).catch(() => undefined);
       if (desc.group) await setKeyGroup('gemini', key, desc.group, keyOwner).catch(() => undefined);
-      const reserved = await reserveDailyUse('gemini', key, keyOwner).catch(() => false);
+      const reserved = await boundedKeyStore(reserveDailyUse('gemini', key, keyOwner), false);
       if (!reserved) {
         lastError = new TtsUpstreamError(429, 'Gemini daily budget reached — resets midnight Pacific.');
         if (opts.keyStore) await opts.keyStore.release(key, holder).catch(() => undefined);
@@ -450,10 +461,14 @@ export async function speakText(text: string, opts: SpeakOptions = {}): Promise<
         continue;
       }
       let refunded = false;
+      let fetchStarted = false;
       const refundOnce = async (): Promise<void> => {
         if (refunded) return;
         refunded = true;
-        await refundDailyUse('gemini', key, keyOwner).catch(() => undefined);
+        // Pass3 C08-L4: disconnect after the provider request
+        // started may already have spent quota — no refund.
+        if (fetchStarted && opts.signal?.aborted) return;
+        await boundedKeyStore(refundDailyUse('gemini', key, keyOwner), undefined);
       };
       try {
         // R2-P3-S18-L2: leasing/reserving above also spends budget —
@@ -464,11 +479,12 @@ export async function speakText(text: string, opts: SpeakOptions = {}): Promise<
           await refundOnce();
           break outer;
         }
+        fetchStarted = true;
         const result = await generateTtsAudio(model, key, spoken, voice, fetchImpl, deadlineSignal);
         result.truncated = textTruncated;
         result.spokenChars = spoken.length;
         result.originalChars = clean.length;
-        await recordKeySuccess('gemini', key, { alreadyReserved: true }, keyOwner).catch(() => undefined);
+        await boundedKeyStore(recordKeySuccess('gemini', key, { alreadyReserved: true }, keyOwner), undefined);
         return result;
       } catch (err: unknown) {
         await refundOnce();
@@ -499,12 +515,14 @@ export async function speakText(text: string, opts: SpeakOptions = {}): Promise<
           break;
         }
         // 401/429/5xx: the key (or Google) is at fault — park it, try next.
-        if (err.status === 401 || err.status === 429 || err.status >= 500) {
-          await recordKeyFailure('gemini', key, {
+        if (err.status === 401 || err.status === 403 || err.status === 429 || err.status >= 500) {
+          // Pass3 C08-L6: park permission-dead (403) keys too, so
+          // the next request does not re-pay the same dead keys.
+          await boundedKeyStore(recordKeyFailure('gemini', key, {
             status: err.status,
             retryAfter: err.retryAfter,
             message: err.message,
-          }, keyOwner).catch(() => undefined);
+          }, keyOwner), undefined);
           // R2-F05: a 401 means the key itself is invalid — the chat
           // path permanently disables such keys (router Phase 4A), so
           // TTS must too instead of a 24 h park that retries a dead key.
@@ -519,13 +537,17 @@ export async function speakText(text: string, opts: SpeakOptions = {}): Promise<
         // can differ, a shared one cannot succeed hundreds of times).
         if (err.status === 403) {
           consecutive403 += 1;
-          if (consecutive403 >= 3) break outer;
+          // Pass3 C08-L6: cap at 12 distinct dead keys — a working
+          // 4th key behind three dead ones must be reachable, while
+          // a shared permission error still cannot burn hundreds.
+          if (consecutive403 >= 12) break outer;
           continue;
         }
+        consecutive403 = 0;
         if (err.status >= 400 && err.status < 500 && err.status !== 401 && err.status !== 429) break outer;
       } finally {
-        if (opts.keyStore) await opts.keyStore.release(key, holder).catch(() => undefined);
-        else await releaseKey('gemini', key, holder, keyOwner).catch(() => undefined);
+        if (opts.keyStore) await boundedKeyStore(opts.keyStore.release(key, holder), undefined);
+        else await boundedKeyStore(releaseKey('gemini', key, holder, keyOwner), undefined);
       }
     }
   }
@@ -670,8 +692,18 @@ export async function handleVoiceSpeak(
     // entry is ever duplicated.
     // Audit A20 H35: bind the id to the caller's pairing first — a
     // foreign id is dropped, never recorded into another pairing's chat.
+    recordVoiceUsageRow({
+      sessionId: conversationId || `voice-tts:${ownerKey}`,
+      ownerKey,
+      googleSub,
+      model: result.model,
+      provider: 'gemini',
+      note: 'voice-tts (estimate)',
+      promptTokens: Math.ceil((result.spokenChars ?? text.length) / 4),
+      completionTokens: Math.ceil(result.audioBase64.length / 64),
+    });
     if (conversationId && userText) {
-      const bound = bindVoiceConversationId(conversationId, ownerKey);
+      const bound = await bindVoiceConversationIdAsync(conversationId, ownerKey, { uid: googleSub, isAdmin: false });
       if (bound) {
         const record = deps.recordTurn ??
           ((id: string, turn: { userText: string; assistantText: string }, owner?: string) =>
@@ -693,6 +725,8 @@ export async function handleVoiceSpeak(
       originalChars: result.originalChars ?? text.length,
     });
   } catch (err: unknown) {
+    // Pass3 C08-L4: never write JSON to a destroyed socket.
+    if (res.destroyed || res.writableEnded) return;
     if (err instanceof TtsUpstreamError) {
       res.status(err.status === 429 ? 429 : err.status === 400 ? 400 : err.status === 500 ? 500 : 502).json({
         // SEC-L10: scrub at the client-facing boundary too — the message

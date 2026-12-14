@@ -36,6 +36,9 @@ export interface BrowseJobRecord {
   /** Worker the job runs on — the resume must go here, not the primary. */
   workerUrl: string;
   createdAtMs: number;
+  /** Pass3 C07-L9: lifecycle for prune order — paused jobs (waiting
+   * on the user) are pruned last, terminal first. */
+  status?: 'running' | 'paused' | 'terminal';
 }
 
 /** Paused jobs wait on the user — keep records a full day. */
@@ -74,7 +77,9 @@ export async function hydrateBrowseJobsFromCloud(): Promise<{ settled: boolean; 
   try { cloud = await browseJobsMirror.load(); } catch { return { settled: false, fromCloud: false }; }
   await loadBrowseJobs();
   if (!cloud) return { settled: true, fromCloud: false };
+  let hydrated = 0;
   for (const [id, rec] of Object.entries(cloud.data)) {
+    if (++hydrated > 1000) break; // Pass3 C07-L9: bounded hydration
     const clean = sanitizeBrowseJobRecord(id, rec);
     if (clean && !browseJobs.has(id)) browseJobs.set(id, clean);
   }
@@ -103,6 +108,7 @@ function sanitizeBrowseJobRecord(id: string, rec: unknown): BrowseJobRecord | nu
     pairingId: typeof r.pairingId === 'string' ? r.pairingId : null,
     workerUrl: r.workerUrl,
     createdAtMs: r.createdAtMs,
+    ...(r.status === 'running' || r.status === 'paused' || r.status === 'terminal' ? { status: r.status } : {}),
   };
 }
 let browseJobsLoaded = false;
@@ -113,7 +119,9 @@ function pruneBrowseJobs(nowMs = Date.now()): void {
     if (!Number.isFinite(rec.createdAtMs) || rec.createdAtMs > nowMs + 300_000 || nowMs - rec.createdAtMs > BROWSE_JOB_RECORD_TTL_MS) browseJobs.delete(id);
   }
   while (browseJobs.size > BROWSE_JOBS_MAX_RECORDS) {
-    const oldest = [...browseJobs.entries()].sort((a, b) => a[1].createdAtMs - b[1].createdAtMs)[0];
+    // Pass3 C07-L9: terminal first, then running, paused last.
+    const rank = (r: BrowseJobRecord): number => (r.status === 'terminal' ? 0 : r.status === 'paused' ? 2 : 1);
+    const oldest = [...browseJobs.entries()].sort((a, b) => rank(a[1]) - rank(b[1]) || a[1].createdAtMs - b[1].createdAtMs)[0];
     if (!oldest) break; browseJobs.delete(oldest[0]);
   }
 }
@@ -237,10 +245,29 @@ async function doSaveBrowseJobs(): Promise<void> {
 export async function recordBrowseJob(jobId: string, pairingId: string | null, workerUrl: string): Promise<boolean> {
   if (!isValidBrowseJobId(jobId) || (pairingId !== null && !isValidBrowseJobId(pairingId)) || !validWorkerUrl(workerUrl)) return false;
   await loadBrowseJobs();
-  browseJobs.set(jobId, { jobId, pairingId: pairingId ?? null, workerUrl, createdAtMs: Date.now() });
+  // Pass3 C07-L9: keep-first on owner mismatch — a re-issued id must
+  // never transfer resume ownership to another pairing.
+  const existing = browseJobs.get(jobId);
+  if (existing && existing.pairingId !== (pairingId ?? null)) return false;
+  browseJobs.set(jobId, {
+    jobId,
+    pairingId: pairingId ?? null,
+    workerUrl,
+    createdAtMs: existing?.createdAtMs ?? Date.now(),
+    status: 'running',
+  });
   pruneBrowseJobs();
   await saveBrowseJobs();
   return browseJobs.has(jobId);
+}
+
+/** Pass3 C07-L9: lifecycle update for prune order (paused last). */
+export async function markBrowseJobStatus(jobId: string, status: 'running' | 'paused' | 'terminal'): Promise<void> {
+  await loadBrowseJobs();
+  const rec = browseJobs.get(jobId);
+  if (!rec || rec.status === status) return;
+  rec.status = status;
+  await saveBrowseJobs();
 }
 
 /** The record for a job id, or null when this server never created it

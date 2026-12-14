@@ -230,9 +230,16 @@ export function stopSpeaking(): void {
  * lookahead is exactly one chunk, not all of them: if the user stops
  * mid-reply, at most one unplayed chunk's quota is already spent.
  */
+export const TTS_MAX_SPEAK_CHUNKS = 12;
+
 export async function speakReply(text: string, opts: SpeakOptions = {}): Promise<void> {
   const spoken = sanitizeForSpeech(text);
-  const chunks = splitSpeechChunks(spoken);
+  // Pass3 C08-L9: cap total spoken chunks (quota + time) — a huge
+  // reply no longer burns unbounded TTS units; truncation is spoken.
+  let chunks = splitSpeechChunks(spoken);
+  if (chunks.length > TTS_MAX_SPEAK_CHUNKS) {
+    chunks = [...chunks.slice(0, TTS_MAX_SPEAK_CHUNKS), 'বাকি অংশ অনেক লম্বা, তাই এখানেই থামছি।'];
+  }
   if (!chunks.length) return;
   stopSpeaking();
   const ctx = ensureAudioContext();

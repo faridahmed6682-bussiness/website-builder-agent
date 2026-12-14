@@ -28,7 +28,8 @@
 // The executor types live in voiceLive.ts and are imported type-only,
 // so this file adds no import cycle (voiceLive itself imports nothing
 // from here at runtime).
-import { decideIntent, type MidTaskState } from './intentGate.ts';
+import { decideIntent, classifyIntentLocal, type MidTaskState } from './intentGate.ts';
+import { recordVoiceUsageRow } from './usage.ts';
 import { isKeyPoolReadFailed } from './userKeyPools.ts';
 import { isGoogleIdentityReadError } from './googleSignIn.ts';
 import {
@@ -70,7 +71,23 @@ export function createVoiceTurnExecutor(
       : undefined;
     let intent: Awaited<ReturnType<typeof decideIntent>>;
     try {
+      // Pass3 C08-M3: meter the fast-model classification when the
+      // local check is unclear (a real provider call, previously
+      // invisible in Usage).
+      const needsModel = classifyIntentLocal(text, req.history ?? [], state) === 'unclear';
       intent = await decideIntent(text, req.history ?? [], state, req.ownerKey, req.googleSub);
+      if (needsModel) {
+        recordVoiceUsageRow({
+          sessionId: req.conversationId,
+          ownerKey: req.ownerKey,
+          googleSub: req.googleSub ?? null,
+          model: 'intent-classifier',
+          provider: 'gemini',
+          note: 'voice-intent (estimate)',
+          promptTokens: Math.ceil(text.length / 4) + 80,
+          completionTokens: 2,
+        });
+      }
     } catch (err: unknown) {
       // R2-P2-S18-M4: decideIntent deliberately rethrows coded
       // key-pool/identity read failures — nothing ran and nothing

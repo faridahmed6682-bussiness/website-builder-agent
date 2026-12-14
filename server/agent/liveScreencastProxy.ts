@@ -25,6 +25,7 @@ import { resolvePairingId } from '../auth.ts';
 import { ensurePairingRegistryReady, isPairingRevoked, listPairings } from './pairingRegistry.ts';
 import { canAccessLiveSession, ensureLiveSessionOwnersReady, getWorkerConfig, startLiveKeepAlive, workerBaseForLiveSession } from './browserWorker.ts';
 import { ownerKeyForPairing } from './sessionOwnership.ts';
+import { SlidingWindowBuckets, clientIpFromForwarded, throttleIpKey, trustProxyEnabled } from './auditPass1Guards.ts';
 
 /** WS path the Browser tab connects to (same origin as the site). */
 export const LIVE_SCREENCAST_WS_PATH = '/api/browser/live/stream-ws';
@@ -76,6 +77,10 @@ export function buildWorkerStreamUrl(workerUrl: string, sessionId: string, apiKe
 }
 
 const attachedServers = new WeakSet<http.Server>();
+/** Pass3 C07-M3: upgrade throttle + pending cap, mirroring voice. */
+const screencastUpgradeBuckets = new SlidingWindowBuckets(2000);
+let pendingScreencastUpgrades = 0;
+export const SCREENCAST_UPGRADE_MAX_PENDING = 20;
 const activeSockets = new Set<WebSocket>();
 /** R2 L-4: owner per proxied socket, so a pairing revoke can close
  * only that pairing's streams (activeSockets alone carries no owner). */
@@ -330,6 +335,35 @@ export function attachLiveScreencast(
       rejectUpgrade(socket, 400, 'Bad Request', 'sessionId is required');
       return;
     }
+    {
+      const ip = throttleIpKey(clientIpFromForwarded(
+        req.headers['x-forwarded-for'],
+        req.socket.remoteAddress,
+        trustProxyEnabled(process.env),
+      ));
+      const verdict = screencastUpgradeBuckets.check([`ip:${ip}`, 'global'], [60, 240], 60_000);
+      if (!verdict.allowed) {
+        rejectUpgrade(socket, 429, 'Too Many Requests', 'Too many live stream attempts — wait a minute and retry.');
+        return;
+      }
+    }
+    if (pendingScreencastUpgrades >= SCREENCAST_UPGRADE_MAX_PENDING) {
+      rejectUpgrade(socket, 429, 'Too Many Requests', 'Too many live stream attempts — wait a minute and retry.');
+      return;
+    }
+    pendingScreencastUpgrades += 1;
+    const pendingTimer = setTimeout(() => {
+      try { socket.destroy(); } catch { /* gone */ }
+    }, 20_000);
+    pendingTimer.unref?.();
+    try {
+      await handleUpgradeGated(req, socket, head, sessionId);
+    } finally {
+      clearTimeout(pendingTimer);
+      pendingScreencastUpgrades -= 1;
+    }
+  };
+  const handleUpgradeGated = async (req: http.IncomingMessage, socket: Duplex, head: Buffer, sessionId: string): Promise<void> => {
     // SERVER LOCK REMOVED (2026-12-05, user order): the WS upgrade no
     // longer requires the server token (the 401 branch is deleted).
     // The pairing checks below (revocation, pairing id, ownership)
@@ -521,7 +555,30 @@ export function attachLiveScreencast(
       workerWs.on('close', onWorkerGone);
       workerWs.on('error', onWorkerGone);
       let lastPingForwardAtMs = 0;
+      let lastRecheckAtMs = Date.now();
+      const inboundWindow: number[] = [];
       ws.on('message', (data) => {
+        // Pass3 C07-M3: inbound rate bound (parse cost included).
+        {
+          const nowMs = Date.now();
+          while (inboundWindow.length > 0 && nowMs - (inboundWindow[0] ?? 0) >= 10_000) inboundWindow.shift();
+          inboundWindow.push(nowMs);
+          if (inboundWindow.length > 600) { closeBrowserSocket(ws, 1008, 'Message flood'); return; }
+          if (inboundWindow.length > 300) return;
+        }
+        // Pass3 C07-M2: periodic revocation/gate recheck on ping.
+        if (Date.now() - lastRecheckAtMs >= 30_000) {
+          lastRecheckAtMs = Date.now();
+          void (async () => {
+            const pairingId = resolvePairingId(req);
+            let allowed = pairingId !== null && !isPairingRevoked(pairingId)
+              && canAccessLiveSession(sessionId, ownerKey);
+            if (allowed && options.ownKeyGate) {
+              try { allowed = !(await options.ownKeyGate(req)); } catch { allowed = false; }
+            }
+            if (!allowed) closeBrowserSocket(ws, 1008, 'Live browser access was revoked.');
+          })().catch(() => undefined);
+        }
         // The panel sends nothing but pings; forward them so the worker
         // answers pong. Anything else is ignored (no input rides the WS —
         // clicks/keys go through the /api/browser/live/* HTTP routes).
