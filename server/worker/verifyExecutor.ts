@@ -49,6 +49,9 @@ export type VerifyKind = 'tsc' | 'build' | 'test' | 'script';
 export interface VerifyFilePayload {
   path: string;
   contentB64: string;
+  /** C19-L7: permission bits (exec preserved) + mtime, materialized. */
+  mode?: number;
+  mtimeMs?: number;
 }
 
 export interface VerifyJob {
@@ -61,6 +64,8 @@ export interface VerifyJob {
   timeoutMs?: number;
   /** kind==='tsc' without tsconfig.json: project-relative files to check. */
   tsFiles?: string[];
+  /** C19-L7: empty directories to materialize (fidelity, not a drop). */
+  emptyDirs?: string[];
 }
 
 export interface VerifyResult {
@@ -339,7 +344,11 @@ export function validateVerifyJob(job: unknown): Required<Pick<VerifyJob, 'kind'
     if (isSecretFileName(base) && !(base === '.env' && isKeysOnlyEnvStub(b64))) {
       throw new VerifyValidationError(`secret file rejected in payload: ${rel}`);
     }
-    files.push({ path: rel, contentB64: b64 });
+    const mode = typeof entry.mode === 'number' && Number.isInteger(entry.mode) && entry.mode >= 0 && entry.mode <= 0o777
+      ? entry.mode : undefined;
+    const mtimeMs = typeof entry.mtimeMs === 'number' && Number.isFinite(entry.mtimeMs) && entry.mtimeMs >= 0
+      ? entry.mtimeMs : undefined;
+    files.push({ path: rel, contentB64: b64, ...(mode !== undefined ? { mode } : {}), ...(mtimeMs !== undefined ? { mtimeMs } : {}) });
   }
   // File/dir conflicts (a and a/b) are a validation error, not a 500.
   for (const rel of seen) {
@@ -411,10 +420,18 @@ export function validateVerifyJob(job: unknown): Required<Pick<VerifyJob, 'kind'
     typeof job.timeoutMs === 'number' && Number.isFinite(job.timeoutMs)
       ? Math.min(300_000, Math.max(1_000, Math.floor(job.timeoutMs)))
       : DEFAULT_TIMEOUT_MS[kind];
+  const emptyDirs: string[] = [];
+  if (job.emptyDirs !== undefined) {
+    if (!Array.isArray(job.emptyDirs) || job.emptyDirs.length > VERIFY_MAX_FILES) {
+      throw new VerifyValidationError('emptyDirs must be an array within the file cap');
+    }
+    for (const d of job.emptyDirs) emptyDirs.push(validateVerifyPath(d));
+  }
   return {
     ...(jobId ? { jobId } : {}),
     kind,
     files,
+    ...(emptyDirs.length > 0 ? { emptyDirs } : {}),
     ...(typeof job.script === 'string' ? { script: job.script } : {}),
     ...(tsFiles.length > 0 ? { tsFiles } : {}),
     timeoutMs,
@@ -1090,13 +1107,14 @@ async function ensureWorkerDeps(
     for (const name of declared) {
       const version = workerPkgVersion(workerNM, name);
       if (version === null) { covered = false; break; }
-      if (TOOLCHAIN_PACKAGES.has(name)) {
-        toolchainVersions.push(`${name}@${version}`);
-        const range = ranges[name];
-        if (range !== undefined && !toolchainRangeSatisfied(range, version)) {
-          covered = false; // skew: fail closed to install (P13)
-          break;
-        }
+      if (TOOLCHAIN_PACKAGES.has(name)) toolchainVersions.push(`${name}@${version}`);
+      // C19-M3: EVERY declared range gates the copy path, not just
+      // toolchain — zod@^3 must not verify against worker zod 4.
+      // Unparseable/dist-tag ranges fail closed to a real install.
+      const range = ranges[name];
+      if (range !== undefined && !toolchainRangeSatisfied(range, version)) {
+        covered = false;
+        break;
       }
     }
   }
@@ -1187,32 +1205,120 @@ interface PlannedRun {
  * (saves the ~70MB npm parent, R04), else `npm run <name> --` exactly
  * like the local runner. Returns a refusal result for watch mode /
  * missing script / missing runner. */
-function scriptUsesWatchMode(script: string): boolean {
-  const cleaned = script.replace(/--watch(All)?=(?:false|0|no)\b/gi, '');
-  if (/(?:^|\s)--watch(All)?(?:=(?:true|1|yes))?(?:\s|$)/.test(cleaned)) return true;
-  for (const segment of cleaned.split(/&&|\|\||;|\|/)) {
-    const tokens = segment.trim().split(/\s+/).filter(Boolean);
-    if (!tokens.length) continue;
-    const first = (tokens[0].split('/').pop() ?? tokens[0]).replace(/\.(?:cmd|exe)$/, '');
-    const rest = tokens.slice(1);
-    if (first === 'nodemon') return true;
-    if (first === 'tsx' && rest[0] === 'watch') return true;
-    if (first === 'tsc' && (rest.includes('-w') || rest.includes('--watch'))) return true;
-    if (first === 'vite' && (rest.length === 0 || ['dev', 'serve', 'preview'].includes(rest[0]))) return true;
-    if ((first === 'npx' || first === 'bunx') && rest[0] === 'vite' && (rest.length === 1 || ['dev', 'serve', 'preview'].includes(rest[1]))) return true;
+/**
+ * C19-M6/L2: shell-segment parsing for script trust. A vite build /
+ * tsc / watch command only counts on the SUCCESS path: `vite build
+ * || true` swallows failure, `true || vite build` may never run it,
+ * and a pipe masks the exit status — none of those may verify clean.
+ * Segments split on &&, ||, ;, |, & with the preceding operator kept.
+ */
+interface ScriptSegment { op: string; text: string }
+function scriptSegments(script: string): ScriptSegment[] {
+  const out: ScriptSegment[] = [];
+  const re = /(\|\||&&|[;|&])/g;
+  let last = 0;
+  let op = '';
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(script))) {
+    out.push({ op, text: script.slice(last, m.index) });
+    op = m[1];
+    last = m.index + m[1].length;
+  }
+  out.push({ op, text: script.slice(last) });
+  return out;
+}
+/** Strip env/cross-env prefixes and VAR=value assignments; return words. */
+function segmentWords(text: string): string[] {
+  let words = text.trim().split(/\s+/).filter(Boolean);
+  for (;;) {
+    if (words[0] === 'cross-env' || words[0] === 'env') { words = words.slice(1); continue; }
+    if (words[0] && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) { words = words.slice(1); continue; }
+    break;
+  }
+  return words;
+}
+function segmentHead(text: string): string {
+  const w = segmentWords(text)[0] ?? '';
+  return w.replace(/^.*\//, '').replace(/\.(cmd|exe|bat)$/i, '');
+}
+/** True when segment i runs unconditionally-ish and its failure is not
+ * swallowed by a following || / pipe segment. */
+function segmentOnSuccessPath(segs: ScriptSegment[], i: number): boolean {
+  if (segs[i].op === '||' || segs[i].op === '|') return false;
+  const next = segs[i + 1];
+  if (next && (next.op === '||' || next.op === '|')) return false;
+  return true;
+}
+export function scriptInvokesViteBuild(script: string): boolean {
+  const segs = scriptSegments(script);
+  return segs.some((seg, i) => {
+    if (!segmentOnSuccessPath(segs, i)) return false;
+    const words = segmentWords(seg.text);
+    const head = segmentHead(seg.text);
+    if (head === 'vite') return words[1] === 'build';
+    if (head === 'npx' || head === 'bunx') {
+      const rest = words.slice(1).filter((w) => !w.startsWith('-'));
+      return (rest[0] ?? '').replace(/^.*\//, '') === 'vite' && rest[1] === 'build';
+    }
+    return false;
+  });
+}
+/** C19-L8: script actually invokes tsc as a command (not `echo tsc`). */
+export function scriptInvokesTsc(script: string): boolean {
+  const segs = scriptSegments(script);
+  return segs.some((seg, i) => {
+    if (!segmentOnSuccessPath(segs, i)) return false;
+    const words = segmentWords(seg.text);
+    const head = segmentHead(seg.text);
+    if (head === 'tsc') return true;
+    if (head === 'npx' || head === 'bunx') {
+      const rest = words.slice(1).filter((w) => !w.startsWith('-'));
+      return (rest[0] ?? '').replace(/^.*\//, '') === 'tsc';
+    }
+    if ((head === 'pnpm' || head === 'yarn') && words[1] === 'exec') {
+      return (words[2] ?? '').replace(/^.*\//, '') === 'tsc';
+    }
+    return false;
+  });
+}
+
+export function scriptUsesWatchMode(script: string): boolean {
+  script = script.replace(/--watch(All)?=(?:false|0|no)/gi, '');
+  // C19-L2: segment-head detection — cross-env prefixes stripped,
+  // npx tsc -w / vite --host / next dev / npm run dev caught, and
+  // `echo --watch` no longer refused.
+  for (const seg of scriptSegments(script)) {
+    const words = segmentWords(seg.text);
+    const head = segmentHead(seg.text);
+    const rest = words.slice(1);
+    const hasWatchFlag = rest.some((w) => w === '-w' || w === '--watch' || w.startsWith('--watch='));
+    if (head === 'tsc' && hasWatchFlag) return true;
+    if (head === 'npx' || head === 'bunx') {
+      const cmd = rest.filter((w) => !w.startsWith('-'));
+      if ((cmd[0] ?? '').replace(/^.*\//, '') === 'tsc' && hasWatchFlag) return true;
+      if ((cmd[0] ?? '').replace(/^.*\//, '') === 'vite' && cmd[1] !== 'build') return true;
+    }
+    if ((head === 'pnpm' || head === 'yarn') && words[1] === 'exec') {
+      const cmd = (words[2] ?? '').replace(/^.*\//, '');
+      if (cmd === 'tsc' && hasWatchFlag) return true;
+      if (cmd === 'vite' && words[3] !== 'build') return true;
+    }
+    if (head === 'vite' && rest[0] !== 'build') return true;
+    if ((head === 'next' || head === 'astro' || head === 'nuxt') && rest[0] === 'dev') return true;
+    if ((head === 'npm' || head === 'pnpm' || head === 'yarn') && rest[0] === 'run' && rest[1] === 'dev') return true;
+    if (head === 'nodemon') return true;
+    if (head === 'node' && hasWatchFlag) return true;
+    if (head === 'tsx' && (rest[0] === 'watch' || hasWatchFlag)) return true;
+    if (head === 'webpack' && hasWatchFlag) return true;
   }
   return false;
 }
-function scriptInvokesViteBuild(script: string): boolean {
-  for (const segment of script.split(/&&|\|\||;|\|/)) {
-    const tokens = segment.trim().split(/\s+/).filter(Boolean);
-    const first = (tokens[0]?.split('/').pop() ?? '').replace(/\.(?:cmd|exe)$/, '');
-    if (first === 'vite' && tokens[1] === 'build') return true;
-    if ((first === 'npx' || first === 'bunx') && tokens[1] === 'vite' && tokens[2] === 'build') return true;
-    if ((first === 'pnpm' || first === 'yarn') && tokens[1] === 'exec' && tokens[2] === 'vite' && tokens[3] === 'build') return true;
-    if ((first === 'pnpm' || first === 'yarn') && tokens[1] === 'vite' && tokens[2] === 'build') return true;
-  }
-  return false;
+
+export function parseFailedTestCount(text: string): number {
+  let failed = 0;
+  for (const m of text.matchAll(/(\d+)\s+failed\b/gi)) failed = Math.max(failed, Number(m[1]));
+  for (const m of text.matchAll(/Tests?:\s+(\d+)\s+failed/gi)) failed = Math.max(failed, Number(m[1]));
+  return failed;
 }
 function planScriptRun(
   kind: VerifyKind,
@@ -1482,6 +1588,19 @@ async function executeVerifyJobInner(
       }
       await fs.mkdir(path.dirname(dest), { recursive: true });
       await fs.writeFile(dest, Buffer.from(file.contentB64, 'base64'));
+      // C19-L7: preserve exec bit + mtime through materialization.
+      if (file.mode !== undefined) await fs.chmod(dest, file.mode).catch(() => undefined);
+      if (file.mtimeMs !== undefined) {
+        const when = new Date(file.mtimeMs);
+        await fs.utimes(dest, when, when).catch(() => undefined);
+      }
+    }
+    for (const dir of job.emptyDirs ?? []) {
+      const dest = path.resolve(tmpDir, ...dir.split('/'));
+      if (!dest.startsWith(tmpDir + path.sep)) {
+        throw new VerifyValidationError(`emptyDir escapes tmp dir: ${dir}`);
+      }
+      await fs.mkdir(dest, { recursive: true });
     }
     // AUDIT1 F1 defense in depth: the npm user/global config paths
     // scrubbedEnv points npm at live inside tmpDir. Validation
@@ -1604,8 +1723,11 @@ async function executeVerifyJobInner(
         );
       }
     }
+    // C19-M6: `vitest run || true` exits 0 with failing tests — a
+    // parsed failed count > 0 is a failure verdict, never clean.
+    const failedCount = parseFailedTestCount(`${combinedStdout}\n${combinedStderr}`);
     return resultFrom(
-      { exitCode: 0, stdout: capOutput(combinedStdout), stderr: capOutput(combinedStderr), timedOut: false },
+      { exitCode: failedCount > 0 ? 1 : 0, stdout: capOutput(combinedStdout), stderr: capOutput(combinedStderr), timedOut: false },
       startedAt,
       plan.label,
       undefined,
@@ -1675,6 +1797,7 @@ export type VerifyFidelityDrop =
   | 'env-stub'
   | 'skipped-dir'
   | 'non-file'
+  | 'hardlink'
   | 'changed-during-collect';
 
 /**
@@ -1702,9 +1825,11 @@ export async function collectProjectFiles(
   opts?: {
     onEnvStub?: (keyCount: number) => void;
     onFidelityDrop?: (drops: VerifyFidelityDrop[]) => void;
+    /** C19-L7: empty dirs carried in the job, not dropped. */
+    onEmptyDirs?: (dirs: string[]) => void;
   },
 ): Promise<VerifyFilePayload[] | null> {
-  const found: Array<{ rel: string; abs: string; size: number }> = [];
+  const found: Array<{ rel: string; abs: string; size: number; mode: number; mtimeMs: number; ctimeMs: number; ino: number }> = [];
   const envStubKeys = new Set<string>();
   const drops = new Set<VerifyFidelityDrop>();
   const visitedDirs: string[] = [];
@@ -1789,19 +1914,20 @@ export async function collectProjectFiles(
         drops.add('changed-during-collect');
         continue;
       }
-      // Materialization writes plain files: the exec bit is lost.
-      if ((stat.mode & 0o111) !== 0) drops.add('exec-bit');
+      // C19-L7: exec bit + mtime ride the payload (no drop); a
+      // hardlink's identity cannot, so it is named.
+      if (stat.nlink > 1) drops.add('hardlink');
       total += stat.size;
       if (total > budgetBytes) return null;
-      found.push({ rel, abs: path.join(projectDir, ...rel.split('/')), size: stat.size });
+      found.push({ rel, abs: path.join(projectDir, ...rel.split('/')), size: stat.size, mode: stat.mode & 0o777, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, ino: stat.ino });
       if (found.length > VERIFY_MAX_FILES) return null;
     }
   }
   // Empty dirs vanish in a files-only payload — including dirs whose
   // only contents were empty dirs / dropped entries.
-  for (const dir of visitedDirs) {
-    if (!found.some((f) => f.rel.startsWith(`${dir}/`))) drops.add('empty-dir');
-  }
+  // C19-L7: empty dirs are materialized worker-side via the job.
+  const emptyDirs = visitedDirs.filter((dir) => !found.some((f) => f.rel.startsWith(`${dir}/`)));
+  if (emptyDirs.length > 0) opts?.onEmptyDirs?.(emptyDirs);
   const files: VerifyFilePayload[] = [];
   let readTotal = 0;
   for (const f of found) {
@@ -1810,16 +1936,27 @@ export async function collectProjectFiles(
     const content = await readFileCapped(f.abs, budgetBytes - readTotal);
     if (content === null) return null;
     if (content.length !== f.size) drops.add('changed-during-collect');
+    // C19-L7: same-size change between stat and read — re-stat and
+    // compare identity/timestamps.
+    const after = await fs.lstat(f.abs).catch(() => null);
+    if (!after || after.ino !== f.ino || after.size !== f.size || after.mtimeMs !== f.mtimeMs || after.ctimeMs !== f.ctimeMs) {
+      drops.add('changed-during-collect');
+    }
     readTotal += content.length;
-    files.push({ path: f.rel, contentB64: content.toString('base64') });
+    files.push({ path: f.rel, contentB64: content.toString('base64'), mode: f.mode, mtimeMs: f.mtimeMs });
   }
   // B19-M4: root dist exempt only when no collected source references it.
   if (rootDistSkipped) {
-    const distRef = /(?:['"`(]\s*(?:\.\.?\/)*dist\/|\bfrom\s+['"][^'"]*dist\/|\bimport\s*\(\s*['"][^'"]*dist\/|\brequire\s*\(\s*['"][^'"]*dist\/)/;
+    // C19-M4: any quoted/backtick string containing dist as a path
+    // segment (./dist, ../dist, /dist/app.js, "dist", script text
+    // "node dist/x.js", path.join(__dirname,"dist","x")) counts;
+    // distribution/ does not. All text-ish files scanned.
+    const distRef = /(?:['"`]dist(?:\/|['"`])|['"`][^'"`\n]*[^A-Za-z0-9_-]dist(?:\/|['"`]))/;
     const referenced = files.some((f) => {
-      if (!/\.(?:ts|tsx|js|jsx|mjs|cjs|json|html|css)$/i.test(f.path)) return false;
-      const text = Buffer.from(f.contentB64, 'base64').toString('utf8');
-      return distRef.test(text);
+      if (/\.(?:png|jpe?g|gif|webp|ico|woff2?|ttf|otf|eot|mp4|webm|mp3|wav|zip|gz|pdf|wasm|bin|exe|dll|so|dylib)$/i.test(f.path)) return false;
+      const buf = Buffer.from(f.contentB64, 'base64');
+      if (!buf.includes('dist')) return false;
+      return distRef.test(buf.toString('utf8'));
     });
     if (referenced) drops.add('skipped-dir');
   }
@@ -2035,9 +2172,11 @@ export async function remoteVerify(
     }
     let envStubKeys = 0;
     let fidelityDrops: VerifyFidelityDrop[] = [];
+    let emptyDirs: string[] = [];
     const files = await collectProjectFiles(job.projectDir, VERIFY_COLLECT_MAX_BYTES, {
       onEnvStub: (n) => { envStubKeys = n; },
       onFidelityDrop: (drops) => { fidelityDrops = drops; },
+      onEmptyDirs: (dirs) => { emptyDirs = dirs; },
     });
     if (files === null) {
       log(`[worker-fallback] [verify-rpc] project over payload budget/cap — local fallback (${job.kind})`);
@@ -2054,6 +2193,7 @@ export async function remoteVerify(
       files,
       ...(job.script ? { script: job.script } : {}),
       ...(job.tsFiles && job.tsFiles.length > 0 ? { tsFiles: job.tsFiles } : {}),
+      ...(emptyDirs.length > 0 ? { emptyDirs } : {}),
       timeoutMs,
     });
     const wakeBudgetMs = opts?.wakeBudgetMs ?? VERIFY_WAKE_BUDGET_MS;

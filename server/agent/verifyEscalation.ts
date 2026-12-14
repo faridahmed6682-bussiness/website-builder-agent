@@ -143,6 +143,9 @@ export interface RepairBudgetState {
   repairOutputTokens: number;
   /** Wall-clock start of the turn (Date.now() ms). 0 = unset. */
   turnStartedAtMs: number;
+  /** C19-M1: repeated-compile charges included in repairRounds, so
+   * the cap note can name dispatched rounds vs charges honestly. */
+  repeatedCompileFailures?: number;
 }
 
 export interface RepairBudgetCheck {
@@ -169,7 +172,7 @@ export function repairBudgetCheck(
     return {
       allowed: false,
       capHit: 'rounds',
-      detail: `repair round budget spent (${String(state.repairRounds)} of ${String(MAX_REPAIR_ROUNDS)} repair rounds already used)`,
+      detail: `repair round budget spent (${String(state.repairRounds - (state.repeatedCompileFailures ?? 0))} dispatched repair round(s) + ${String(state.repeatedCompileFailures ?? 0)} repeated-compile charge(s) = ${String(state.repairRounds)} of ${String(MAX_REPAIR_ROUNDS)} already used)`,
     };
   }
   if (state.verifyFailures >= MAX_REPAIR_ROUNDS + 1) {

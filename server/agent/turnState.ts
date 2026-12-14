@@ -120,6 +120,12 @@ export interface TurnCheckpointSnapshot {
   repeatedCompileFailures?: number;
   /** A19-L3: last verify's build/test skip reason (cache gate input). */
   buildTestSkipped?: string;
+  repairMeteringRounds?: number;
+  visualQaSkippedNoted?: boolean;
+  buildTestSkippedNoted?: boolean;
+  gatesSkippedNoted?: boolean;
+  visualQaSkipped?: string;
+  gatesSkipped?: string;
 }
 
 /** D-slice (2026-12-10): one deterministic compile verdict. Shared
@@ -595,7 +601,9 @@ const CHECKPOINT_KEYS: ReadonlySet<string> = new Set([
   'repairBriefOutstanding', 'repairMeteringActive', 'verifyEscalationParked', 'failedToolCalls',
   'consecutiveToolFailures', 'lastToolFailedName', 'lastToolFailedError',
   'toolCallCounts', 'mutatedChars', 'escalatedToOpenRouter',
-  'repeatedCompileFailures', 'buildTestSkipped',
+  'repeatedCompileFailures', 'buildTestSkipped', 'repairMeteringRounds',
+  'visualQaSkippedNoted', 'buildTestSkippedNoted', 'gatesSkippedNoted',
+  'visualQaSkipped', 'gatesSkipped',
 ]);
 const STEP_KEYS: ReadonlySet<string> = new Set([
   'id', 'kind', 'label', 'detail', 'details', 'output', 'status',
@@ -781,6 +789,12 @@ function sanitizeCheckpoint(
     escalatedToOpenRouter: typeof cp.escalatedToOpenRouter === 'boolean' ? cp.escalatedToOpenRouter : undefined,
     repeatedCompileFailures: finiteNumber(cp.repeatedCompileFailures),
     buildTestSkipped: scrubOptionalText(cp.buildTestSkipped, 500),
+    repairMeteringRounds: finiteNumber(cp.repairMeteringRounds),
+    visualQaSkippedNoted: typeof cp.visualQaSkippedNoted === 'boolean' ? cp.visualQaSkippedNoted : undefined,
+    buildTestSkippedNoted: typeof cp.buildTestSkippedNoted === 'boolean' ? cp.buildTestSkippedNoted : undefined,
+    gatesSkippedNoted: typeof cp.gatesSkippedNoted === 'boolean' ? cp.gatesSkippedNoted : undefined,
+    visualQaSkipped: scrubOptionalText(cp.visualQaSkipped, 500),
+    gatesSkipped: scrubOptionalText(cp.gatesSkipped, 500),
   } as TurnCheckpointSnapshot;
 }
 

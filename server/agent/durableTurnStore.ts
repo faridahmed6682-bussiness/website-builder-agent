@@ -229,6 +229,12 @@ function validateCheckpoint(value: unknown): TurnCheckpointSnapshot | undefined 
     escalatedToOpenRouter: asOptionalBoolean(value.escalatedToOpenRouter),
     repeatedCompileFailures: typeof value.repeatedCompileFailures === 'number' ? value.repeatedCompileFailures : undefined,
     buildTestSkipped: asOptionalString(value.buildTestSkipped)?.slice(0, 500),
+    repairMeteringRounds: typeof value.repairMeteringRounds === 'number' ? value.repairMeteringRounds : undefined,
+    visualQaSkippedNoted: asOptionalBoolean(value.visualQaSkippedNoted),
+    buildTestSkippedNoted: asOptionalBoolean(value.buildTestSkippedNoted),
+    gatesSkippedNoted: asOptionalBoolean(value.gatesSkippedNoted),
+    visualQaSkipped: asOptionalString(value.visualQaSkipped)?.slice(0, 500),
+    gatesSkipped: asOptionalString(value.gatesSkipped)?.slice(0, 500),
     geminiLastToolResults: asOptionalString(value.geminiLastToolResults),
     geminiHasProgress: asOptionalBoolean(value.geminiHasProgress),
     openAiTailMessages: Array.isArray(value.openAiTailMessages)

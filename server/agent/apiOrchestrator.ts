@@ -4165,7 +4165,7 @@ export async function executeToolWithLiveEvents(
   // runProjectScript) — the verify run is where repair rounds are
   // actually spent, and a failure already armed via compile_applet is
   // a re-arm there, never a second charge (see noteCompileFailure).
-  if ((callName === 'compile_applet' || callName === 'run_build' || callName === 'run_tests') && toolResult.repeatedFailure === true) {
+  if (!execCtx.inVerifyDispatch && (callName === 'compile_applet' || callName === 'run_build' || callName === 'run_tests') && toolResult.repeatedFailure === true) { // C19-M1: verify dispatch charges via its own repair round
     execCtx.repeatedCompileFailures = (execCtx.repeatedCompileFailures ?? 0) + 1;
   }
 
@@ -4216,6 +4216,7 @@ export async function executeToolWithLiveEvents(
       console.warn(`[omo] plan sanity check flagged: ${persistedPlan.sanity.issues.join('; ')}`);
     }
     // B04-M4: Stop during plan persistence must not launch coders.
+    const ledgerStepsBefore = execCtx.usageLedger?.steps.length ?? 0;
     const pb = isTurnCancelledFor(execCtx) ? null : await tryRunParallelBuild({
       planText,
       task: strField(argsObj, 'task') || '',
@@ -4229,6 +4230,13 @@ export async function executeToolWithLiveEvents(
       // Firestore pool keys only when the uid is threaded through.
       googleSub: execCtx.googleSub ?? null,
     });
+    // C19-L4: parallel-coder completion tokens meter against the
+    // repair token budget (folded at budget check / checkpoint sync).
+    if (execCtx.usageLedger) {
+      const coderTokens = execCtx.usageLedger.steps.slice(ledgerStepsBefore)
+        .reduce((sum, step) => sum + (step.completionTokens ?? 0), 0);
+      if (coderTokens > 0) execCtx.repairExtraOutputTokens = (execCtx.repairExtraOutputTokens ?? 0) + coderTokens;
+    }
     if (pb && pb.ran && !pb.cancelled && !isTurnCancelledFor(execCtx)) {
       // BVF scaffold guarantee (§1 step 3): the coders may never have
       // been asked to write package.json / vite.config.ts / tsconfig.json
@@ -6012,6 +6020,13 @@ export interface TurnCheckpoint {
   escalatedToOpenRouter: boolean;
   repeatedCompileFailures: number;
   buildTestSkipped?: string;
+  /** C19-L4/L5: persisted metering + note flags + skip channels. */
+  repairMeteringRounds?: number;
+  visualQaSkippedNoted?: boolean;
+  buildTestSkippedNoted?: boolean;
+  gatesSkippedNoted?: boolean;
+  visualQaSkipped?: string;
+  gatesSkipped?: string;
   /** Live sync callback to persist progress to turnState.ts. */
   onSync?: (cp: TurnCheckpoint) => void;
   /** Report an API/model failover attempt inside the loop. */
@@ -6338,10 +6353,19 @@ export async function runVisualQA(
 export async function verifyProjectBuildAndTests(
   sendEvent: SseSendEvent,
   execCtx: ToolExecutionContext,
-): Promise<{ ok: boolean; brief: string; skipped?: string }> {
+): Promise<{ ok: boolean; brief: string; skipped?: string; deterministic?: boolean }> {
   const skipped: string[] = [];
   for (const toolName of ['run_build', 'run_tests'] as const) {
-    const result = await executeToolWithLiveEvents(toolName, {}, sendEvent, execCtx);
+    // C19-M1: inner repeats are charged by this dispatch's repair
+    // round, not again per tool call.
+    const prevInVerify = execCtx.inVerifyDispatch;
+    execCtx.inVerifyDispatch = true;
+    let result: Record<string, unknown>;
+    try {
+      result = await executeToolWithLiveEvents(toolName, {}, sendEvent, execCtx);
+    } finally {
+      execCtx.inVerifyDispatch = prevInVerify;
+    }
     const errStr = strField(result, 'error');
     if (errStr) {
       // Owner / session refusal: the run cannot happen on this turn —
@@ -6377,6 +6401,9 @@ export async function verifyProjectBuildAndTests(
         ok: false,
         brief: `${fileSummary ? `${fileSummary}\n` : ''}${label}: ${message}${output ? `\n${output}` : ''}`,
         skipped: skipped.length > 0 ? skipped.join('; ') : undefined,
+        // C19-M5: infra failures (timeout/busy/install) are not code.
+        deterministic: result.deterministic !== false &&
+          !/timed out|heavy verify\/install slot|automatic install failed/i.test(message),
       };
     }
   }
@@ -6551,6 +6578,8 @@ export async function runDeterministicCompileCheck(
     return { ok: false, brief, timedOut: false };
   }
   let result: Record<string, unknown>;
+  const prevInVerify = execCtx.inVerifyDispatch;
+  execCtx.inVerifyDispatch = true; // C19-M1
   try {
     result = await executeToolWithLiveEvents('compile_applet', {}, sendEvent, execCtx);
   } catch (err: unknown) {
@@ -6559,6 +6588,8 @@ export async function runDeterministicCompileCheck(
     const brief = `Compile check did not complete — the checker threw (${err instanceof Error ? err.message : String(err)}). TypeScript was not verified.`;
     execCtx.lastCompileVerdict = { ok: false, brief, atMs: Date.now() };
     return { ok: false, brief, timedOut: false };
+  } finally {
+    execCtx.inVerifyDispatch = prevInVerify;
   }
   const timedOut = result.timedOut === true;
   const message = strField(result, 'message') || strField(result, 'error') || '';
@@ -6664,8 +6695,16 @@ export async function verifyBuiltSite(
     // post-build gates below: never scan the shared 'projects/' dir).
     // Dependency-free in-process checker — needs no node_modules, so it
     // does not depend on the install slice's work.
+    let suppressedTypePkgs: string[] = [];
     if (execCtx.sessionId) {
       const typeGate = await runPostMergeTypeGate(sessionDir);
+      suppressedTypePkgs = typeGate.suppressedUninstalledPackages ?? [];
+      if (typeGate.ok && suppressedTypePkgs.length > 0) {
+        // C19-M2: advisory pass — named skip, never cached clean;
+        // gate re-runs after build/test auto-install below.
+        const note = `type gate: declared package(s) not installed locally (${suppressedTypePkgs.join(', ')}) — types degraded/substituted, not fully type-verified`;
+        execCtx.buildTestSkipped = execCtx.buildTestSkipped ? `${execCtx.buildTestSkipped}; ${note}` : note;
+      }
       if (!typeGate.ok) {
         // R2-P1-S12-M4: a timeout (or a crash that named no actionable
         // issue) is "no verdict", not a deterministic failure — the
@@ -6753,7 +6792,10 @@ export async function verifyBuiltSite(
       // "verified" must not imply knip/aislop ran.
       const gatesSkippedNote = gates.knip?.skippedReason
         ? `Code-quality gates (knip/aislop) did not run: ${gates.knip.skippedReason}`
-        : '';
+        : !execCtx.sessionId
+          ? 'Code-quality gates (knip/aislop) did not run: no session project to gate' // C19-L8
+          : '';
+      if (gatesSkippedNote) execCtx.gatesSkipped = gatesSkippedNote;
       if (gates.repairFindings.length > 0) {
         return {
           ok: false,
@@ -6783,7 +6825,8 @@ export async function verifyBuiltSite(
           : '';
         const sandpackBuildTestSkipped = (sandpackScripts.length > 0
           ? `Sandpack preview (no node_modules) — ${sandpackScripts.map((k) => `npm run ${k}`).join(' and ')} did not run`
-          : 'Sandpack preview (no node_modules) — no build/test script ran') + sandpackTruncationNote;
+          : 'Sandpack preview (no node_modules) — no build/test script ran') + sandpackTruncationNote +
+          (suppressedTypePkgs.length > 0 ? `; type gate: declared package(s) not installed locally (${suppressedTypePkgs.join(', ')}) — not fully type-verified` : '');
         execCtx.buildTestSkipped = sandpackBuildTestSkipped;
         const sandpackAdvisoryParts = [
           ...seoIssues.map((x) => `SEO: ${x}`),
@@ -6815,13 +6858,28 @@ export async function verifyBuiltSite(
       const spentBeforeBuildTest = deadlineSpent();
       if (spentBeforeBuildTest) return spentBeforeBuildTest;
       const buildTest = await verifyProjectBuildAndTests(sendEvent, execCtx);
+      // C19-M2: after auto-install, re-run the type gate — a now-real
+      // type error fails deterministically; still-suppressed keeps
+      // the advisory skip (merged below, never overwritten).
+      let typeGateRerunFailure: string | null = null;
+      if (suppressedTypePkgs.length > 0 && execCtx.sessionId && buildTest.ok) {
+        const rerun = await runPostMergeTypeGate(sessionDir);
+        if (!rerun.ok) typeGateRerunFailure = rerun.brief;
+        else if ((rerun.suppressedUninstalledPackages ?? []).length === 0) {
+          suppressedTypePkgs = [];
+          delete execCtx.buildTestSkipped;
+        }
+      }
       // L12: name the skipped build/test runs in every delivered
       // brief — a verdict that never ran the project's build or tests
       // must not imply they ran. Defined once here so the failure
       // returns below share the ok-path note.
       const skippedNote = buildTest.skipped ? ` — build/tests skipped: ${buildTest.skipped}` : '';
       if (!buildTest.ok) {
-        return { ok: false, brief: `${buildTest.brief}${skippedNote}`, deterministicFailure: true, skipped: buildTest.skipped };
+        return { ok: false, brief: `${buildTest.brief}${skippedNote}`, deterministicFailure: buildTest.deterministic ?? true, skipped: buildTest.skipped };
+      }
+      if (typeGateRerunFailure) {
+        return { ok: false, brief: truncateFindingsAtBullet(typeGateRerunFailure), deterministicFailure: true, skipped: buildTest.skipped };
       }
       // VER-M4: pages past the check cap are NOT verified — a success
       // brief must not claim the site is verified when pages were never
@@ -6835,7 +6893,10 @@ export async function verifyBuiltSite(
       // passed — say so in the success brief (and as its own channel)
       // instead of letting "Preview OK" imply the build and tests ran
       // and passed.
-      const buildTestSkipped = buildTest.skipped;
+      const suppressedNote = suppressedTypePkgs.length > 0
+        ? `type gate: declared package(s) not installed locally (${suppressedTypePkgs.join(', ')}) — types degraded/substituted, not fully type-verified`
+        : undefined;
+      const buildTestSkipped = [buildTest.skipped, suppressedNote].filter(Boolean).join('; ') || undefined;
       execCtx.buildTestSkipped = buildTestSkipped;
       const buildTestNote = buildTestSkipped ? ` — build/test NOT verified: ${buildTestSkipped}` : '';
       // S4: deterministic checks passed — now LOOK at the page. Visual
@@ -6848,6 +6909,7 @@ export async function verifyBuiltSite(
       // caller can tell the USER, not only the model — the deterministic
       // result stands, but the visual appearance was not reviewed.
       const visualQaSkipped = visual.skippedReasons.length > 0 ? visual.skippedReasons.join('; ') : undefined;
+      if (visualQaSkipped) execCtx.visualQaSkipped = visualQaSkipped;
       // M42: in single-page mode SEO/perf issues are report-only — they
       // used to vanish from the success brief entirely. Carry them as
       // advisory text so a missing <title> or an over-weight page is
@@ -6862,7 +6924,7 @@ export async function verifyBuiltSite(
       ];
       const advisoryNote = advisory.length > 0 ? ` Advisory — ${advisory.join('; ')}` : '';
       if (visual.ran && !visual.passed) {
-        return { ok: false, brief: `Preview loads OK (HTTP ${String(statusVal ?? '')}, ${String(htmlBytesVal)} bytes), but VISUAL QA found issues:\n- ${visual.brief}${skippedNote}`, visualQaSkipped, deterministicFailure: false, skipped: buildTest.skipped };
+        return { ok: false, brief: `Preview loads OK (HTTP ${String(statusVal ?? '')}, ${String(htmlBytesVal)} bytes), but VISUAL QA found issues:\n- ${visual.brief}${skippedNote}`, visualQaSkipped, deterministicFailure: false, skipped: buildTestSkipped };
       }
       // R1 H2 (narrowed — F-03): a SKIPPED visual QA is a verification
       // failure ONLY when a public URL exists but QA still did not run
@@ -6880,7 +6942,7 @@ export async function verifyBuiltSite(
       // cannot fix an infra skip, so after the budget the turn reports
       // honestly instead of claiming "Preview OK".
       if (!visual.ran && previewPublicUrl(targetUrl, execCtx)) {
-        return { ok: false, brief: `Preview loads OK (HTTP ${String(statusVal ?? '')}, ${String(htmlBytesVal)} bytes), but VISUAL QA did not run — ${visual.brief} — so the build is unverified, not confirmed good.${skippedNote}`, visualQaSkipped: visual.brief, deterministicFailure: false, skipped: buildTest.skipped };
+        return { ok: false, brief: `Preview loads OK (HTTP ${String(statusVal ?? '')}, ${String(htmlBytesVal)} bytes), but VISUAL QA did not run — ${visual.brief} — so the build is unverified, not confirmed good.${skippedNote}`, visualQaSkipped: visual.brief, deterministicFailure: false, skipped: buildTestSkipped };
       }
       // H19: visual QA covers the above-fold viewports only — say so,
       // and name any pass that was skipped, instead of implying full
@@ -6889,7 +6951,7 @@ export async function verifyBuiltSite(
       const visualNote = visual.ran
         ? ` — visual QA passed (above-fold viewports only; below-fold content was not visually checked)${visualQaSkipped ? `; skipped: ${visualQaSkipped}` : ''}.${axeSuffix}`
         : ` — ${visual.brief}`;
-      return { ok: true, brief: `Preview OK (HTTP ${String(statusVal ?? '')}, ${String(htmlBytesVal)} bytes, ${String(scriptsCheckedVal)} inline scripts, ${String(assetsCheckedVal)} assets${pagesNote}${perfTotal !== null ? `, page weight ${String(perfTotal)} bytes (${String(perfImages ?? 0)} image bytes)` : ''}${unknownBytesNote}${uncheckedAssetsNote})${visualNote}${advisoryNote}${buildTestNote}`, visualQaSkipped, buildTestSkipped, ...(gatesSkippedNote ? { gatesSkipped: gatesSkippedNote } : {}), skipped: buildTest.skipped };
+      return { ok: true, brief: `Preview OK (HTTP ${String(statusVal ?? '')}, ${String(htmlBytesVal)} bytes, ${String(scriptsCheckedVal)} inline scripts, ${String(assetsCheckedVal)} assets${pagesNote}${perfTotal !== null ? `, page weight ${String(perfTotal)} bytes (${String(perfImages ?? 0)} image bytes)` : ''}${unknownBytesNote}${uncheckedAssetsNote})${visualNote}${advisoryNote}${buildTestNote}`, visualQaSkipped, buildTestSkipped, ...(gatesSkippedNote ? { gatesSkipped: gatesSkippedNote } : {}), skipped: buildTestSkipped };
     }
     const problems: string[] = [];
     const errStr = strField(result, 'error');
@@ -6983,15 +7045,18 @@ export async function verifyBuiltSite(
     const spentBeforeBuildTest = deadlineSpent();
     if (spentBeforeBuildTest) return spentBeforeBuildTest;
     const buildTest = await verifyProjectBuildAndTests(sendEvent, execCtx);
+    if (buildTest.skipped) execCtx.buildTestSkipped = buildTest.skipped; // C19-L8
     if (!buildTest.ok) {
       const previewBrief = problems.length > 0 ? problems.join('\n- ') : 'Live preview verification failed for an unknown reason.';
-      return { ok: false, brief: `${buildTest.brief}\n- ${previewBrief}`, deterministicFailure: true, skipped: buildTest.skipped };
+      return { ok: false, brief: `${buildTest.brief}\n- ${previewBrief}`, deterministicFailure: buildTest.deterministic ?? true, skipped: buildTest.skipped };
     }
     // L12: when the build/test step itself was skipped, say so in the
     // delivered brief — a failed verification must not imply the
     // project's build or tests ran.
     const buildTestsSkippedNote = buildTest.skipped ? ` — build/tests skipped: ${buildTest.skipped}` : '';
-    return { ok: false, brief: `${problems.length > 0 ? problems.join('\n- ') : 'Live preview verification failed for an unknown reason.'}${buildTestsSkippedNote}`, deterministicFailure: true, skipped: buildTest.skipped };
+    // C19-M5: a preview FETCH error alone is infra, not code.
+    const fetchOnly = problems.length > 0 && problems.every((pr) => pr.startsWith('fetch error:'));
+    return { ok: false, brief: `${problems.length > 0 ? problems.join('\n- ') : 'Live preview verification failed for an unknown reason.'}${buildTestsSkippedNote}`, deterministicFailure: !fetchOnly, skipped: buildTest.skipped };
   } catch (err: unknown) {
     return { ok: false, brief: `verification crashed: ${errMsgText(err, 'unknown error')}`, deterministicFailure: false };
   }
@@ -7062,7 +7127,7 @@ export async function runReviewerPass(
   reviewBrief: string,
   usageLedger?: TurnUsage,
   trackedKey?: KeyConfig
-): Promise<{ approved: boolean; findings: string; skipped?: boolean }> {
+): Promise<{ approved: boolean; findings: string; skipped?: boolean; completionTokens?: number }> {
   // R2-P3-S05-L1: reserve the reviewer send on the attempt key first;
   // a budget refusal skips the review instead of sending past the gate.
   const reserve = await reserveReviewerSend(trackedKey);
@@ -7099,19 +7164,21 @@ export async function runReviewerPass(
     const firstChoice = isRecord(choices[0]) ? choices[0] : undefined;
     const msgObj = firstChoice && isRecord(firstChoice.message) ? firstChoice.message : undefined;
     const text = (msgObj ? strField(msgObj, 'content') || '' : '').trim();
-    if (usageLedger && text) {
+    let reviewerCompletionTokens = 0;
+    if (text) {
       const ru = isRecord(json) && isRecord(json.usage) ? json.usage : undefined;
       const pTok = ru ? numField(ru, 'prompt_tokens') : undefined;
       const cTok = ru ? numField(ru, 'completion_tokens') : undefined;
-      addLlmStep(usageLedger, { kind: 'review', agent: 'reviewer', model, tier: costTierOfModel(model), promptTokens: pTok ?? estimateTokens(reviewBrief), completionTokens: cTok ?? estimateTokens(text), estimated: !ru, note: 'reviewer pass' });
+      reviewerCompletionTokens = cTok ?? estimateTokens(text);
+      if (usageLedger) addLlmStep(usageLedger, { kind: 'review', agent: 'reviewer', model, tier: costTierOfModel(model), promptTokens: pTok ?? estimateTokens(reviewBrief), completionTokens: reviewerCompletionTokens, estimated: !ru, note: 'reviewer pass' });
     }
     await reserve.settle(true);
     if (!text) return { approved: false, skipped: true, findings: 'reviewer returned no text' };
     // H50 (round-2): a clean pass is exactly "APPROVED" and nothing else.
     // The old /^approved\b/i prefix match approved "Approved, but …" —
     // a qualified approval with real findings was reported as a pass.
-    if (/^approved$/i.test(text)) return { approved: true, findings: '' };
-    return { approved: false, findings: text.slice(0, 2000) };
+    if (/^approved$/i.test(text)) return { approved: true, findings: '', completionTokens: reviewerCompletionTokens };
+    return { approved: false, findings: text.slice(0, 2000), completionTokens: reviewerCompletionTokens };
   } catch {
     await reserve.settle(false);
     return { approved: false, skipped: true, findings: 'reviewer request failed (network/model error)' };
@@ -7134,7 +7201,7 @@ export async function runGeminiReviewerPass(
   reviewBrief: string,
   usageLedger?: TurnUsage,
   trackedKey?: KeyConfig
-): Promise<{ approved: boolean; findings: string; skipped?: boolean }> {
+): Promise<{ approved: boolean; findings: string; skipped?: boolean; completionTokens?: number }> {
   // R2-P3-S05-L1: same reserve-then-send as runReviewerPass.
   const reserve = await reserveReviewerSend(trackedKey);
   if (!reserve.ok) {
@@ -7150,17 +7217,19 @@ export async function runGeminiReviewerPass(
       },
     });
     const text = (res.text || '').trim();
-    if (usageLedger && text) {
+    let reviewerCompletionTokens = 0;
+    if (text) {
       const meta = res.usageMetadata;
       const pTok = typeof meta?.promptTokenCount === 'number' ? meta.promptTokenCount : undefined;
       const cTok = typeof meta?.candidatesTokenCount === 'number' ? meta.candidatesTokenCount : undefined;
-      addLlmStep(usageLedger, { kind: 'review', agent: 'reviewer', model, tier: costTierOfModel(model), promptTokens: pTok ?? estimateTokens(reviewBrief), completionTokens: cTok ?? estimateTokens(text), estimated: pTok === undefined, note: 'reviewer pass' });
+      reviewerCompletionTokens = cTok ?? estimateTokens(text);
+      if (usageLedger) addLlmStep(usageLedger, { kind: 'review', agent: 'reviewer', model, tier: costTierOfModel(model), promptTokens: pTok ?? estimateTokens(reviewBrief), completionTokens: reviewerCompletionTokens, estimated: pTok === undefined, note: 'reviewer pass' });
     }
     await reserve.settle(true);
     if (!text) return { approved: false, skipped: true, findings: 'reviewer returned no text' };
     // H50: a clean pass is exactly "APPROVED" and nothing else.
-    if (/^approved$/i.test(text)) return { approved: true, findings: '' };
-    return { approved: false, findings: text.slice(0, 2000) };
+    if (/^approved$/i.test(text)) return { approved: true, findings: '', completionTokens: reviewerCompletionTokens };
+    return { approved: false, findings: text.slice(0, 2000), completionTokens: reviewerCompletionTokens };
   } catch {
     await reserve.settle(false);
     return { approved: false, skipped: true, findings: 'reviewer request failed (network/model error)' };
@@ -7491,6 +7560,18 @@ async function streamOpenAICompatibleInner(
     checkpoint.escalatedToOpenRouter = escalatedToOpenRouter;
     checkpoint.repeatedCompileFailures = execCtx.repeatedCompileFailures ?? checkpoint.repeatedCompileFailures;
     checkpoint.buildTestSkipped = execCtx.buildTestSkipped;
+    checkpoint.visualQaSkipped = execCtx.visualQaSkipped;
+    checkpoint.gatesSkipped = execCtx.gatesSkipped;
+    // C19-L4: fold parallel-coder tokens, persist metering/note flags.
+    if (execCtx.repairExtraOutputTokens) {
+      repairOutputTokens += execCtx.repairExtraOutputTokens;
+      execCtx.repairExtraOutputTokens = 0;
+      checkpoint.repairOutputTokens = repairOutputTokens;
+    }
+    checkpoint.repairMeteringRounds = repairMeteringRounds;
+    checkpoint.visualQaSkippedNoted = visualQaSkippedNoted;
+    checkpoint.buildTestSkippedNoted = buildTestSkippedNoted;
+    checkpoint.gatesSkippedNoted = gatesSkippedNoted;
     checkpoint.onSync?.(checkpoint);
   };
   let continuationNudges = checkpoint?.continuationNudges ?? 0;
@@ -7757,7 +7838,7 @@ async function streamOpenAICompatibleInner(
    * a wasted repair attempt even though no verify round dispatched it. */
   const checkRepairBudget = (deterministicFailure: boolean, prospectiveVerifyFailures: number): RepairBudgetCheck =>
     repairBudgetCheck(
-      { repairRounds: repairRounds + (execCtx.repeatedCompileFailures ?? 0), verifyFailures: prospectiveVerifyFailures, repairOutputTokens, turnStartedAtMs: isTurnTimeLimitEnforced(execCtx) ? turnStartedAtMs : 0 },
+      { repairRounds: repairRounds + (execCtx.repeatedCompileFailures ?? 0), verifyFailures: prospectiveVerifyFailures, repairOutputTokens: repairOutputTokens + (execCtx.repairExtraOutputTokens ?? 0), turnStartedAtMs: isTurnTimeLimitEnforced(execCtx) ? turnStartedAtMs : 0, repeatedCompileFailures: execCtx.repeatedCompileFailures ?? 0 },
       { nowMs: Date.now(), deterministicFailure },
     );
   /** Record a cap hit: live event now, clear note in the delivered text
@@ -7773,7 +7854,7 @@ async function streamOpenAICompatibleInner(
   // verify brief carries it, but callers ignore the brief on success,
   // so the user would never learn the appearance was not reviewed.
   // Appended once per turn (every verify success site calls this).
-  let visualQaSkippedNoted = false;
+  let visualQaSkippedNoted = checkpoint?.visualQaSkippedNoted ?? committedText.includes('[Note: visual QA was skipped'); // C19-L4
   const noteVisualQaSkipped = (verification: { visualQaSkipped?: string }): void => {
     if (!verification.visualQaSkipped || visualQaSkippedNoted) return;
     visualQaSkippedNoted = true;
@@ -7783,8 +7864,8 @@ async function streamOpenAICompatibleInner(
   // carries buildTestSkipped, but callers ignore the brief on success,
   // so a no-script project used to deliver "Preview OK" with nothing
   // saying the build/tests never ran. Appended once per turn.
-  let buildTestSkippedNoted = false;
-  let gatesSkippedNoted = false;
+  let buildTestSkippedNoted = checkpoint?.buildTestSkippedNoted ?? committedText.includes('[Note: build/test NOT verified'); // C19-L4
+  let gatesSkippedNoted = checkpoint?.gatesSkippedNoted ?? committedText.includes('does not include those code-quality gates');
   const noteGatesSkipped = (verification: { gatesSkipped?: string }): void => {
     if (!verification.gatesSkipped || gatesSkippedNoted) return;
     gatesSkippedNoted = true;
@@ -7806,7 +7887,7 @@ async function streamOpenAICompatibleInner(
   // could not switch on this key — it is named in the final note.
   let verifyFailures = checkpoint?.verifyFailures ?? 0;
   let repairMeteringActive = checkpoint?.repairMeteringActive ?? false;
-  let repairMeteringRounds = 0; // B19-L5: metering ends after 3 rounds with no verdict
+  let repairMeteringRounds = checkpoint?.repairMeteringRounds ?? 0; // C19-L4 persisted
   let repairBriefOutstanding = checkpoint?.repairBriefOutstanding ?? false;
   let verifyEscalationParked = checkpoint?.verifyEscalationParked ?? ''; // B19-L5: persisted across rotation/restart
   // R1 M1: stuck-loop detection (Qwen's loop detection, agentLoop.ts).
@@ -9083,6 +9164,7 @@ The server will execute it immediately and send back the result so you can conti
           // chain head, never the loop's (possibly escalated) model.
           repairMeteringActive = false; // A19-M4: metering ends at the reviewer verdict
           const review = await runReviewerPass(endpoint, apiKey, reviewerCheapModel(targetModel), headers, brief, usageLedger, trackedKey);
+          repairOutputTokens += review.completionTokens ?? 0; // C19-L4
           if (teamEnabled) sendEvent({ type: 'agent_status', agent: 'reviewer', status: review.approved ? 'done' : 'failed' });
           // H50: the reviewer itself being unreachable is not a finding —
           // starting a repair round with an empty findings list would send
@@ -9452,6 +9534,18 @@ export async function runGeminiAgentLoop(
     checkpoint.escalatedToOpenRouter = geminiEscalatedToOpenRouter;
     checkpoint.repeatedCompileFailures = execCtx.repeatedCompileFailures ?? checkpoint.repeatedCompileFailures;
     checkpoint.buildTestSkipped = execCtx.buildTestSkipped;
+    checkpoint.visualQaSkipped = execCtx.visualQaSkipped;
+    checkpoint.gatesSkipped = execCtx.gatesSkipped;
+    // C19-L4: fold parallel-coder tokens, persist metering/note flags.
+    if (execCtx.repairExtraOutputTokens) {
+      repairOutputTokens += execCtx.repairExtraOutputTokens;
+      execCtx.repairExtraOutputTokens = 0;
+      checkpoint.repairOutputTokens = repairOutputTokens;
+    }
+    checkpoint.repairMeteringRounds = repairMeteringRounds;
+    checkpoint.visualQaSkippedNoted = visualQaSkippedNoted;
+    checkpoint.buildTestSkippedNoted = buildTestSkippedNoted;
+    checkpoint.gatesSkippedNoted = gatesSkippedNoted;
     checkpoint.onSync?.(checkpoint);
   };
   let continuationNudges = checkpoint?.continuationNudges ?? 0;
@@ -9485,7 +9579,7 @@ export async function runGeminiAgentLoop(
   // executeToolWithLiveEvents) — same rule as the OpenAI loop's gate.
   const checkRepairBudget = (deterministicFailure: boolean, prospectiveVerifyFailures: number): RepairBudgetCheck =>
     repairBudgetCheck(
-      { repairRounds: repairRounds + (execCtx.repeatedCompileFailures ?? 0), verifyFailures: prospectiveVerifyFailures, repairOutputTokens, turnStartedAtMs: isTurnTimeLimitEnforced(execCtx) ? turnStartedAtMs : 0 },
+      { repairRounds: repairRounds + (execCtx.repeatedCompileFailures ?? 0), verifyFailures: prospectiveVerifyFailures, repairOutputTokens: repairOutputTokens + (execCtx.repairExtraOutputTokens ?? 0), turnStartedAtMs: isTurnTimeLimitEnforced(execCtx) ? turnStartedAtMs : 0, repeatedCompileFailures: execCtx.repeatedCompileFailures ?? 0 },
       { nowMs: Date.now(), deterministicFailure },
     );
   const noteRepairCap = (check: RepairBudgetCheck, brief: string): void => {
@@ -9497,7 +9591,7 @@ export async function runGeminiAgentLoop(
   };
   // VER-M4: surface a skipped visual QA in the delivered text (see the
   // OpenAI loop — same once-per-turn note).
-  let visualQaSkippedNoted = false;
+  let visualQaSkippedNoted = checkpoint?.visualQaSkippedNoted ?? committedText.includes('[Note: visual QA was skipped'); // C19-L4
   const noteVisualQaSkipped = (verification: { visualQaSkipped?: string }): void => {
     if (!verification.visualQaSkipped || visualQaSkippedNoted) return;
     visualQaSkippedNoted = true;
@@ -9507,8 +9601,8 @@ export async function runGeminiAgentLoop(
   // carries buildTestSkipped, but callers ignore the brief on success,
   // so a no-script project used to deliver "Preview OK" with nothing
   // saying the build/tests never ran. Appended once per turn.
-  let buildTestSkippedNoted = false;
-  let gatesSkippedNoted = false;
+  let buildTestSkippedNoted = checkpoint?.buildTestSkippedNoted ?? committedText.includes('[Note: build/test NOT verified'); // C19-L4
+  let gatesSkippedNoted = checkpoint?.gatesSkippedNoted ?? committedText.includes('does not include those code-quality gates');
   const noteGatesSkipped = (verification: { gatesSkipped?: string }): void => {
     if (!verification.gatesSkipped || gatesSkippedNoted) return;
     gatesSkippedNoted = true;
@@ -9526,7 +9620,7 @@ export async function runGeminiAgentLoop(
   // escalation for the final note).
   let verifyFailures = checkpoint?.verifyFailures ?? 0;
   let repairMeteringActive = checkpoint?.repairMeteringActive ?? false;
-  let repairMeteringRounds = 0; // B19-L5: metering ends after 3 rounds with no verdict
+  let repairMeteringRounds = checkpoint?.repairMeteringRounds ?? 0; // C19-L4 persisted
   // VER-M5: the last verify/reviewer failure, recorded as a lesson when
   // a later repair round fixes it (mirror of the OpenAI loop — the
   // Gemini loop never recorded lessons, so its fixes taught nothing).
@@ -10501,6 +10595,7 @@ export async function runGeminiAgentLoop(
           // chain head, never the loop's (possibly escalated) model.
           repairMeteringActive = false; // A19-M4: metering ends at the reviewer verdict
           const review = await runGeminiReviewerPass(client, reviewerCheapModel(targetModel), brief, usageLedger, trackedKey);
+          repairOutputTokens += review.completionTokens ?? 0; // C19-L4
           // H50: the reviewer itself being unreachable is not a finding —
           // starting a repair round with an empty findings list would send
           // the model to "fix" nothing. Log the skip and deliver.
@@ -13583,6 +13678,12 @@ When modifying or adding features to the current session app, FIRST inspect the 
         turnCheckpoint.escalatedToOpenRouter = Boolean(savedCp.escalatedToOpenRouter);
         turnCheckpoint.repeatedCompileFailures = savedCp.repeatedCompileFailures ?? 0;
         turnCheckpoint.buildTestSkipped = savedCp.buildTestSkipped;
+        turnCheckpoint.repairMeteringRounds = savedCp.repairMeteringRounds ?? 0;
+        turnCheckpoint.visualQaSkippedNoted = savedCp.visualQaSkippedNoted;
+        turnCheckpoint.buildTestSkippedNoted = savedCp.buildTestSkippedNoted;
+        turnCheckpoint.gatesSkippedNoted = savedCp.gatesSkippedNoted;
+        turnCheckpoint.visualQaSkipped = savedCp.visualQaSkipped;
+        turnCheckpoint.gatesSkipped = savedCp.gatesSkipped;
       }
       if (req.resumeFromRestart) {
         // R2-P2-S01-M5: restore granted extensions together with the
@@ -13687,6 +13788,12 @@ When modifying or adding features to the current session app, FIRST inspect the 
       escalatedToOpenRouter: cp.escalatedToOpenRouter,
       repeatedCompileFailures: cp.repeatedCompileFailures,
       buildTestSkipped: cp.buildTestSkipped,
+      repairMeteringRounds: cp.repairMeteringRounds,
+      visualQaSkippedNoted: cp.visualQaSkippedNoted,
+      buildTestSkippedNoted: cp.buildTestSkippedNoted,
+      gatesSkippedNoted: cp.gatesSkippedNoted,
+      visualQaSkipped: cp.visualQaSkipped,
+      gatesSkipped: cp.gatesSkipped,
       geminiLastToolResults: cp.geminiLastToolResults || undefined,
       geminiHasProgress: cp.geminiHasProgress,
       openAiTailMessages: openAiTail,
@@ -13940,6 +14047,8 @@ When modifying or adding features to the current session app, FIRST inspect the 
         if (freeTierTurn) markFreeTierExecCtx(ctx);
         ctx.repeatedCompileFailures = turnCheckpoint.repeatedCompileFailures;
         ctx.buildTestSkipped = turnCheckpoint.buildTestSkipped;
+        ctx.visualQaSkipped = turnCheckpoint.visualQaSkipped;
+        ctx.gatesSkipped = turnCheckpoint.gatesSkipped;
         sharedExecCtx = ctx;
         return ctx;
       };
@@ -14226,9 +14335,18 @@ When modifying or adding features to the current session app, FIRST inspect the 
               // (caps) would allow a wake: no free turn may wake the
               // worker in this slice (also: no worker ping, no MCP,
               // no parallel coders, compile tool withheld).
+              const chatExecCtx: ToolExecutionContext = { sessionId, jobId: req.jobId, origin: req.origin, usageLedger, pairingId: req.pairingId ?? null };
               const verification = freeTierTurn
-                ? { ok: true, brief: 'Free tier: verification skipped.' }
-                : await verifyBuiltSite(previewUrl, sendEvent, { sessionId, jobId: req.jobId, origin: req.origin, usageLedger, pairingId: req.pairingId ?? null });
+                ? { ok: true, brief: 'Free tier: verification skipped.', buildTestSkipped: 'free tier — verification skipped' }
+                : await verifyBuiltSite(previewUrl, sendEvent, chatExecCtx);
+              // C19-L5: chat dump is a mutation; skip channels reach
+              // the checkpoint so advisory builds are never cached.
+              turnCheckpoint.didMutateFiles = true;
+              if (deployed.path) turnCheckpoint.mutatedFiles = [...new Set([...turnCheckpoint.mutatedFiles, deployed.path])];
+              turnCheckpoint.buildTestSkipped = verification.buildTestSkipped ?? chatExecCtx.buildTestSkipped;
+              turnCheckpoint.visualQaSkipped = verification.visualQaSkipped ?? chatExecCtx.visualQaSkipped;
+              turnCheckpoint.gatesSkipped = verification.gatesSkipped ?? chatExecCtx.gatesSkipped;
+              turnCheckpoint.verificationDone = verification.ok && !turnCheckpoint.buildTestSkipped && !turnCheckpoint.visualQaSkipped && !turnCheckpoint.gatesSkipped;
               sendEvent({ type: "file_modified", filePath: deployed.path || 'projects/index.html', action: 'created' });
               if (verification.ok) {
                 sendEvent({ type: "action", action: `✓ Website deployed to ${previewUrl}! Live Preview ready.${verification.buildTestSkipped ? ` (build/test NOT verified: ${verification.buildTestSkipped})` : ''}${partialNote}` });
@@ -14361,9 +14479,18 @@ When modifying or adding features to the current session app, FIRST inspect the 
               // (caps) would allow a wake: no free turn may wake the
               // worker in this slice (also: no worker ping, no MCP,
               // no parallel coders, compile tool withheld).
+              const chatExecCtx: ToolExecutionContext = { sessionId, jobId: req.jobId, origin: req.origin, usageLedger, pairingId: req.pairingId ?? null };
               const verification = freeTierTurn
-                ? { ok: true, brief: 'Free tier: verification skipped.' }
-                : await verifyBuiltSite(previewUrl, sendEvent, { sessionId, jobId: req.jobId, origin: req.origin, usageLedger, pairingId: req.pairingId ?? null });
+                ? { ok: true, brief: 'Free tier: verification skipped.', buildTestSkipped: 'free tier — verification skipped' }
+                : await verifyBuiltSite(previewUrl, sendEvent, chatExecCtx);
+              // C19-L5: chat dump is a mutation; skip channels reach
+              // the checkpoint so advisory builds are never cached.
+              turnCheckpoint.didMutateFiles = true;
+              if (deployed.path) turnCheckpoint.mutatedFiles = [...new Set([...turnCheckpoint.mutatedFiles, deployed.path])];
+              turnCheckpoint.buildTestSkipped = verification.buildTestSkipped ?? chatExecCtx.buildTestSkipped;
+              turnCheckpoint.visualQaSkipped = verification.visualQaSkipped ?? chatExecCtx.visualQaSkipped;
+              turnCheckpoint.gatesSkipped = verification.gatesSkipped ?? chatExecCtx.gatesSkipped;
+              turnCheckpoint.verificationDone = verification.ok && !turnCheckpoint.buildTestSkipped && !turnCheckpoint.visualQaSkipped && !turnCheckpoint.gatesSkipped;
               sendEvent({ type: "file_modified", filePath: deployed.path || 'projects/index.html', action: 'created' });
               if (verification.ok) {
                 sendEvent({ type: "action", action: `✓ Website deployed to ${previewUrl}! Live Preview ready.${verification.buildTestSkipped ? ` (build/test NOT verified: ${verification.buildTestSkipped})` : ''}${partialNote}` });
@@ -14723,6 +14850,12 @@ When modifying or adding features to the current session app, FIRST inspect the 
             // R2-P3-S10-L5: surface partial multi-page failures.
             const partialNote = deployed.partialFailure ? ` ⚠️ Partial deploy: ${deployed.partialFailure}` : '';
             const verification = await verifyBuiltSite(previewUrl, sendEvent, fbExecCtx);
+            turnCheckpoint.didMutateFiles = true;
+            if (deployed.path) turnCheckpoint.mutatedFiles = [...new Set([...turnCheckpoint.mutatedFiles, deployed.path])];
+            turnCheckpoint.buildTestSkipped = verification.buildTestSkipped ?? fbExecCtx.buildTestSkipped;
+            turnCheckpoint.visualQaSkipped = verification.visualQaSkipped ?? fbExecCtx.visualQaSkipped;
+            turnCheckpoint.gatesSkipped = verification.gatesSkipped ?? fbExecCtx.gatesSkipped;
+            turnCheckpoint.verificationDone = verification.ok && !turnCheckpoint.buildTestSkipped && !turnCheckpoint.visualQaSkipped && !turnCheckpoint.gatesSkipped;
             sendEvent({ type: "file_modified", filePath: deployed.path || 'projects/index.html', action: 'created' });
             if (verification.ok) {
               sendEvent({ type: "action", action: `✓ Website deployed to ${previewUrl}! Live Preview ready.${verification.buildTestSkipped ? ` (build/test NOT verified: ${verification.buildTestSkipped})` : ''}${partialNote}` });
@@ -14939,6 +15072,8 @@ When modifying or adding features to the current session app, FIRST inspect the 
   const verificationOkForCache = !buildVerificationFailed
     && turnCheckpoint.compileVerdict?.ok !== false
     && !turnCheckpoint.buildTestSkipped
+    && !turnCheckpoint.visualQaSkipped
+    && !turnCheckpoint.gatesSkipped
     && (!turnCheckpoint.didMutateFiles || turnCheckpoint.verificationDone);
   if (succeeded && !freeTierTurn && isBuildTurn && finalAssistantText && buildCacheKeyValue && verificationOkForCache) {
     try {

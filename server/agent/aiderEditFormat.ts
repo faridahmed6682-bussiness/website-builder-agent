@@ -72,6 +72,19 @@ function resolveAiderPath(raw: string, allowedFiles: string[]): string | null {
   if (!f) return null;
   const lower = f.toLowerCase();
   for (const a of allowedFiles) if (a.toLowerCase() === lower) return a;
+  // C18-H1: session-prefixed coder path vs bare allowed (or vice versa)
+  // must resolve by path suffix before the basename fallback, or a part
+  // owning two same-basename files (components/index + pages/index)
+  // resolves BOTH to null. Longest suffix match wins; a tie is ambiguous.
+  const suffixHits = allowedFiles.filter((a) => {
+    const al = a.toLowerCase();
+    return lower.endsWith(`/${al}`) || al.endsWith(`/${lower}`);
+  });
+  if (suffixHits.length > 0) {
+    suffixHits.sort((x, y) => y.length - x.length);
+    if (suffixHits.length === 1 || suffixHits[0].length > suffixHits[1].length) return suffixHits[0];
+    return null;
+  }
   const base = lower.split('/').pop() || lower;
   const hits = allowedFiles.filter((a) => (a.toLowerCase().split('/').pop() || a.toLowerCase()) === base);
   return hits.length === 1 ? hits[0] : null;

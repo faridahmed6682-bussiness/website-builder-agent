@@ -166,6 +166,10 @@ export interface ProjectCheckResult {
   totalIssues?: number;
   /** R2-P2-S12-L4: set when more issues exist than `issues` shows. */
   issuesTruncated?: boolean;
+  /** C19-M2: declared packages not installed in the project whose
+   * TS2307 was suppressed or whose types came from the workspace
+   * substitute — a pass with these is advisory, never fully clean. */
+  suppressedUninstalledPackages?: string[];
 }
 
 interface ExportSummary {
@@ -1467,6 +1471,8 @@ function runInProcessTypeCheck(
     declarationFilesAbs?: string[];
     /** R2-P3-S12-M4/L4: module names declared via `declare module`. */
     ambientModuleNames?: Set<string>;
+    /** C19-M2: shared across chunks. */
+    suppressedUninstalled?: Set<string>;
   },
 ): void {
   const tsFilesAbs = codeFilesAbs.filter((f) => /\.(?:ts|tsx|mts|cts)$/i.test(f));
@@ -1647,7 +1653,17 @@ function runInProcessTypeCheck(
         for (const nmDir of lookupDirs) {
           const syntheticRoot = path.join(path.dirname(nmDir), '__synthetic__.ts');
           const wsRes = ts.resolveModuleName(modName, syntheticRoot, compilerOpts, host);
-          if (wsRes.resolvedModule && isAllowedFile(wsRes.resolvedModule.resolvedFileName)) return wsRes;
+          if (wsRes.resolvedModule && isAllowedFile(wsRes.resolvedModule.resolvedFileName)) {
+            // C19-M2: types substituted from OUTSIDE the project for a
+            // declared-but-uninstalled package = advisory pass.
+            const pkgRoot = extractPackageRoot(modName);
+            const projectNm = path.join(projectDir, 'node_modules');
+            if (nmDir !== projectNm && declaredDeps.has(pkgRoot) &&
+              !fsSync.existsSync(path.join(projectNm, ...pkgRoot.split('/')))) {
+              opts?.suppressedUninstalled?.add(pkgRoot);
+            }
+            return wsRes;
+          }
         }
       }
       return direct;
@@ -1724,7 +1740,10 @@ function runInProcessTypeCheck(
           const aliasHit = resolveLocalAliasTarget(spec, tsPaths, allRelFilesSet);
           if (!aliasHit.isAlias) {
             const pkgRoot = extractPackageRoot(spec);
-            if (opts?.suppressAllBare2307) continue;
+            if (opts?.suppressAllBare2307) {
+              if (declaredDeps.has(pkgRoot)) opts?.suppressedUninstalled?.add(pkgRoot);
+              continue;
+            }
             if (declaredDeps.has(pkgRoot) || SANDPACK_IMPLICIT_PACKAGES.has(pkgRoot)) {
               // R2-P2-S12-M1 + R2-P3-S12-M1: a declared package that
               // is NOT installed IN THE PROJECT cannot be judged
@@ -1747,6 +1766,10 @@ function runInProcessTypeCheck(
                   cleanSubpath !== '' &&
                   bareSubpathResolvesOnDisk(projectPkgDir, cleanSubpath))
               ) {
+                // C19-M2: suppressed because not installed locally.
+                if (!installedInProject && declaredDeps.has(pkgRoot)) {
+                  opts?.suppressedUninstalled?.add(pkgRoot);
+                }
                 continue;
               }
             }
@@ -1842,6 +1865,9 @@ function cloneProjectCheckResult(result: ProjectCheckResult): ProjectCheckResult
     issues: result.issues.map((issue) => ({ ...issue })),
     ...(result.unlistedDependencies !== undefined
       ? { unlistedDependencies: [...result.unlistedDependencies] }
+      : {}),
+    ...(result.suppressedUninstalledPackages !== undefined
+      ? { suppressedUninstalledPackages: [...result.suppressedUninstalledPackages] }
       : {}),
   };
 }
@@ -1940,16 +1966,30 @@ function fingerprintProjectFiles(
   const hashWithBudget = (abs: string): string | null => {
     try {
       const st = fsSync.statSync(abs);
-      if (!st.isFile() || st.size > FINGERPRINT_CONTENT_HASH_MAX_BYTES) return null;
+      if (!st.isFile()) return null;
+      // C19-L5: files >1MiB hash in chunks within the total budget
+      // instead of falling back to mtime/size blind.
       if (hashedBytes + st.size > FINGERPRINT_TOTAL_HASH_MAX_BYTES) {
         hashCapped = true;
         return null;
       }
       hashedBytes += st.size;
+      if (st.size <= FINGERPRINT_CONTENT_HASH_MAX_BYTES) return contentHashIfSmall(abs);
+      const fd = fsSync.openSync(abs, 'r');
+      try {
+        const hash = createHash('sha256');
+        const buf = Buffer.alloc(64 * 1024);
+        let read: number;
+        while ((read = fsSync.readSync(fd, buf, 0, buf.length, null)) > 0) {
+          hash.update(buf.subarray(0, read));
+        }
+        return hash.digest('hex').slice(0, 16);
+      } finally {
+        fsSync.closeSync(fd);
+      }
     } catch {
       return null;
     }
-    return contentHashIfSmall(abs);
   };
   const parts: string[] = [];
   const seen = new Set<string>();
@@ -1975,7 +2015,7 @@ function fingerprintProjectFiles(
     }
     try {
       const st = fsSync.statSync(abs);
-      parts.push(`${rel}:${String(st.mtimeMs)}:${String(st.size)}`);
+      parts.push(`${rel}:${String(st.mtimeMs)}:${String(st.ctimeMs)}:${String(st.ino)}:${String(st.size)}`); // C19-L5
     } catch {
       parts.push(`${rel}:missing`);
     }
@@ -1996,7 +2036,7 @@ function fingerprintProjectFiles(
     }
     try {
       const st = fsSync.statSync(path.join(resolvedDir, rel));
-      parts.push(`${rel}:${String(st.mtimeMs)}:${String(st.size)}`);
+      parts.push(`${rel}:${String(st.mtimeMs)}:${String(st.ctimeMs)}:${String(st.ino)}:${String(st.size)}`); // C19-L5
     } catch {
       parts.push(`${rel}:missing`);
     }
@@ -2084,6 +2124,36 @@ function fingerprintProjectFiles(
     parts.push(`node_modules:${createHash('sha256').update(installed.join(',')).digest('hex').slice(0, 16)}`);
   } catch {
     parts.push('node_modules:missing');
+  }
+  // C19-L5: bounded transitive .d.ts inventory under node_modules —
+  // an edited nested type file must invalidate the cached verdict.
+  try {
+    const nmRoot = path.join(resolvedDir, 'node_modules');
+    const dtsTokens: string[] = [];
+    const stack: Array<{ dir: string; depth: number }> = [{ dir: nmRoot, depth: 0 }];
+    let seenEntries = 0;
+    while (stack.length > 0 && seenEntries < 20000 && dtsTokens.length < 2000) {
+      if (deadlineMs !== undefined && seenEntries % 256 === 0 && Date.now() > deadlineMs) return null;
+      const { dir, depth } = stack.pop() as { dir: string; depth: number };
+      let entries: import('node:fs').Dirent[] = [];
+      try { entries = fsSync.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+      for (const entry of entries) {
+        seenEntries += 1;
+        const abs = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          if (depth < 5) stack.push({ dir: abs, depth: depth + 1 });
+        } else if (entry.isFile() && /\.d\.(?:ts|mts|cts)$/i.test(entry.name)) {
+          try {
+            const st = fsSync.statSync(abs);
+            dtsTokens.push(`${path.relative(nmRoot, abs)}:${String(st.size)}:${String(st.mtimeMs)}:${contentHashIfSmall(abs) ?? ''}`);
+          } catch { /* skip */ }
+        }
+      }
+    }
+    dtsTokens.sort();
+    parts.push(`dts:${createHash('sha256').update(dtsTokens.join(',')).digest('hex').slice(0, 16)}:${String(dtsTokens.length)}`);
+  } catch {
+    parts.push('dts:missing');
   }
   // R2-P3-S12-L2: fingerprint the include/files/types spec itself —
   // outside-include inputs are contained (M2), but a spec change must
@@ -2327,7 +2397,19 @@ async function checkProjectImportsAndTypesInner(
     if (walkTimedOut || walkBoundHit) return;
     const realDir = await fs.realpath(dir).catch(() => null);
     if (realDir === null || ancestors.has(realDir)) return;
-    const cached = walkedRealDirs.get(realDir);
+    // C19-L6: an alias into an ignored tree (node_modules/dist/…)
+    // under another name is still ignored — never expanded to the
+    // entry bound. (Project root itself exempt: prefix ''.)
+    if (prefix && realDir !== walkRealRoot) {
+      const relReal = path.relative(walkRealRoot, realDir);
+      if (relReal && !relReal.startsWith('..') &&
+        relReal.split(path.sep).some((seg) => IGNORED_DIRS.has(seg))) return;
+    }
+    // C19-L6: cache key includes the ancestor chain — a listing
+    // gathered while a cycle subdir was blocked must not replay
+    // where that subdir is reachable.
+    const cacheKey = `${realDir}\n${[...ancestors].sort().join('\n')}`;
+    const cached = walkedRealDirs.get(cacheKey);
     if (cached) {
       // B19-M3: expanded cached entries count against the walk cap.
       for (const rel of cached) {
@@ -2374,7 +2456,7 @@ async function checkProjectImportsAndTypesInner(
     }
     if (!walkTimedOut && !walkBoundHit) {
       const mine = allRelFiles.slice(filesBefore).map((rel) => prefix && rel.startsWith(`${prefix}/`) ? rel.slice(prefix.length + 1) : rel);
-      walkedRealDirs.set(realDir, mine);
+      walkedRealDirs.set(cacheKey, mine);
     }
   };
 
@@ -2781,6 +2863,7 @@ async function checkProjectImportsAndTypesInner(
     if (!/\.(?:ts|tsx|mts|cts)$/i.test(rel)) importCheckedNonTs++;
   }
 
+  const suppressedUninstalled = new Set<string>();
   let typeCheckRan = false;
   let typeCheckError: string | undefined;
   let filesCheckedCount = codeRelFiles.length;
@@ -2828,6 +2911,7 @@ async function checkProjectImportsAndTypesInner(
         suppressAllBare2307: pkgParseError !== undefined,
         declarationFilesAbs: declarationRelFiles.map((rel) => path.join(resolvedDir, rel)),
         ambientModuleNames,
+        suppressedUninstalled,
       });
       chunksDone++;
       typeCheckRan = true;
@@ -2850,6 +2934,9 @@ async function checkProjectImportsAndTypesInner(
     unlistedDependencies: [...unlistedDeps],
     totalIssues: collector.total,
     issuesTruncated: collector.total > issues.length,
+    ...(suppressedUninstalled.size > 0
+      ? { suppressedUninstalledPackages: [...suppressedUninstalled].sort() }
+      : {}),
     ...(typeCheckError !== undefined ? { typeCheckError } : {}),
   };
   // R2-P2-S12-L7: store a copy, and only if no invalidation landed
