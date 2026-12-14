@@ -161,10 +161,14 @@ function syncEnvKeys(): void {
     keys = keys.filter((k) => !(k.provider === provider && k.source === 'env' && !wantedSet.has(k.key)));
     for (const value of wanted) {
       if (keys.some((k) => k.provider === provider && k.key === value && (k.addedBy == null || k.addedBy === 'legacy') && !k.googleSub)) continue;
+      // B13-M6: count+1 can re-mint a surviving key's id after a
+      // removal — advance until the id is actually unused.
+      let suffix = keys.filter((k) => k.provider === provider).length + 1;
+      while (keys.some((k) => k.id === `${provider}-env-${String(suffix)}`)) suffix += 1;
       keys.push({
         id: stableEnvKeyId(provider, value),
         provider,
-        name: `${provider} key ${String(keys.filter((k) => k.provider === provider).length + 1)} (env)`,
+        name: `${provider} key ${String(suffix)} (env)`,
         key: value,
         source: 'env',
         cooldownUntil: 0,
@@ -258,6 +262,9 @@ async function readSecretsPool(): Promise<SecretsPoolEntry[]> {
       }
       const normGroup = normalizeKeyGroup(k.group);
       return [{
+        // B13-M3: a missing/empty id produced duplicate React keys
+        // and ambiguous rows — synthesise a stable id from a hash
+        // fingerprint (never the value itself).
         id: typeof k.id === 'string' && k.id ? k.id : `secrets-${k.provider}-${crypto.createHash('sha256').update(apiKey).digest('hex').slice(0, 12)}`,
         provider: k.provider,
         apiKey,
@@ -548,7 +555,9 @@ async function doLoadKeys(): Promise<void> {
     let uniqueId = source === 'env' ? stableEnvKeyId(provider, key)
       : id || `${provider}-${source}-${crypto.createHash('sha256').update(`${namespace}:${key}`).digest('hex').slice(0, 12)}`;
     if (next.some((k) => k.id === uniqueId)) {
-      uniqueId = `${uniqueId}-${crypto.createHash('sha256').update(`${namespace}:${provider}:${key}`).digest('hex').slice(0, 8)}`;
+      let suffix = 2;
+      while (next.some((k) => k.id === `${uniqueId}-${String(suffix)}`)) suffix += 1;
+      uniqueId = `${uniqueId}-${String(suffix)}`;
     }
     next.push({
       id: uniqueId,
@@ -672,9 +681,14 @@ async function recoverDashboardLoad(): Promise<void> {
     return;
   }
   for (const s of stored) {
+    // B13-M5: namespace+provider+value dedupe, mirroring doLoadKeys
+    // — value-only dropped another account's/pairing's copy.
     const ns = s.googleSub ? `g:${s.googleSub}` : s.addedBy && s.addedBy !== 'legacy' ? `p:${s.addedBy}` : '';
-    const nsOf = (k: RouterKey): string => k.googleSub ? `g:${k.googleSub}` : k.addedBy && k.addedBy !== 'legacy' ? `p:${k.addedBy}` : '';
-    if (keys.some((k) => k.provider === s.provider && k.key === s.key && nsOf(k) === ns)) continue;
+    const sameNamespace = (k: RouterKey): boolean => {
+      const kns = k.googleSub ? `g:${k.googleSub}` : k.addedBy && k.addedBy !== 'legacy' ? `p:${k.addedBy}` : '';
+      return kns === ns;
+    };
+    if (keys.some((k) => k.provider === s.provider && k.key === s.key && sameNamespace(k))) continue;
     const normGroup = normalizeKeyGroup(s.group);
     const entry: RouterKey = {
       id: s.id && !keys.some((k) => k.id === s.id)
@@ -763,6 +777,50 @@ async function saveDashboardKeysNow(): Promise<void> {
     throw e;
   }
   await fs.chmod(KEYS_FILE, 0o600).catch(() => {});
+}
+
+/** B13-M1: is this value already in a store VISIBLE to the caller?
+ * The add routes check this BEFORE live verification, so re-adding
+ * an existing key burns no provider request / daily-budget
+ * reservation. Same visibility scope as addRouterKey's own checks. */
+// B13-M1: short-lived pool-read cache for duplicate checks — a
+// 50-key batch must not pay 50 Firestore pool reads. Invalidated
+// on pool add/remove below; a stale hit only costs one verify
+// (addRouterKey re-checks), never a wrong add.
+const poolDuplicateCache = new Map<string, { at: number; promise: Promise<PoolKeyForCall[]> }>();
+function poolKeysForDuplicateCheck(googleSub: string, provider: RouterProvider): Promise<PoolKeyForCall[]> {
+  const cacheKey = `${googleSub}\u0000${provider}`;
+  const hit = poolDuplicateCache.get(cacheKey);
+  if (hit && Date.now() - hit.at < 10_000) return hit.promise;
+  const promise = readPoolKeysForCall(googleSub, provider as UserKeyProvider);
+  poolDuplicateCache.set(cacheKey, { at: Date.now(), promise });
+  promise.catch(() => { poolDuplicateCache.delete(cacheKey); });
+  return promise;
+}
+function invalidatePoolDuplicateCache(googleSub?: string | null): void {
+  if (!googleSub) return;
+  for (const k of [...poolDuplicateCache.keys()]) {
+    if (k.startsWith(`${googleSub}\u0000`)) poolDuplicateCache.delete(k);
+  }
+}
+
+export async function isRouterKeyDuplicate(
+  provider: RouterProvider,
+  key: string,
+  ownerKey: string,
+  googleSub?: string | null,
+): Promise<boolean> {
+  await loadKeys();
+  const clean = (key || '').trim();
+  if (!clean) return false;
+  if (keys.some((k) => k.provider === provider && k.key === clean && isRouterKeyVisibleTo(k, ownerKey, googleSub))) return true;
+  if ((await readSecretsPool()).some((k) => k.provider === provider && k.apiKey === clean
+    && isRouterKeyVisibleTo({ id: k.id, source: 'secrets', addedBy: k.addedBy ?? null, googleSub: k.googleSub ?? null }, ownerKey, googleSub))) return true;
+  if (googleSub) {
+    const poolKeys = await poolKeysForDuplicateCheck(googleSub, provider);
+    if (poolKeys.some((k) => k.apiKey === clean)) return true;
+  }
+  return false;
 }
 
 /** Add a provider key from the dashboard. Returns the key id (never the value).
@@ -865,6 +923,7 @@ async function addRouterKeyInner(provider: RouterProvider, key: string, projectI
     if (cleanGroup) {
       await setKeyGroup(provider, clean, cleanGroup, googleSub).catch((e: unknown) => { console.error('[router-keys] Failed to persist key group:', e); });
     }
+    invalidatePoolDuplicateCache(googleSub);
     return { id: `pool-${provider}-${poolId}` };
   }
   const ownerCount = keys.filter((k) => k.source === 'dashboard' && k.provider === provider
@@ -930,6 +989,7 @@ async function removeRouterKeyInner(id: string, callerOwnerKey?: string | null, 
     if (!poolKeyId.startsWith('key-')) return 'not-found';
     if (!googleSub) return 'forbidden';
     const deleted = await deletePoolKey(googleSub, provider as UserKeyProvider, poolKeyId);
+    if (deleted) invalidatePoolDuplicateCache(googleSub);
     return deleted ? 'ok' : 'not-found';
   }
   // R2-P3-S23-M1: same recovery as add — a key the failed boot load
@@ -1383,6 +1443,13 @@ export async function routerKeyStatus(ownerKey?: string, googleSub?: string | nu
   // keys + the server-wide env keys are listed (no owner = unfiltered,
   // for the readiness probe's counts).
   const list: RouterKeyStatus[] = [];
+  // B13-M3: the same value in two stores showed twice (inflating
+  // counts, possibly with different statuses). Collect with the
+  // value (server-side only, stripped before return) and keep one
+  // row per provider+value, preferring the deletable/own row:
+  // pool > dashboard > secrets > env.
+  const collected: Array<{ row: RouterKeyStatus; value: string; priority: number }> = [];
+  const hintFor = (value: string): string => (value.length > 4 ? `…${value.slice(-4)}` : '…');
   // A20 (M90): a key the pre-send GATE drops (daily budget reached)
   // is surfaced here as 'limited' with a gate label — the Keys tab
   // must say the gate (not the provider) dropped it, instead of
@@ -1405,8 +1472,10 @@ export async function routerKeyStatus(ownerKey?: string, googleSub?: string | nu
     if (await isProviderOverDailyBudget(provider, owner ?? undefined)) {
       return `Shared daily budget reached (gate, not provider) — ${provider === 'groq' ? 'Groq 1,000/day per org' : 'OpenRouter 50/day account-wide'}`;
     }
+    // B13-M4: selection also drops per-key over-budget keys — the
+    // status must say so instead of showing 'live'.
     if (await isKeyOverDailyBudget(provider, apiKey, owner ?? undefined)) {
-      return 'Daily budget reached for this key (gate, not provider)';
+      return 'Daily budget reached for this key (gate, not provider) — try again after midnight Pacific';
     }
     return null;
   };
@@ -1431,7 +1500,7 @@ export async function routerKeyStatus(ownerKey?: string, googleSub?: string | nu
     const status: RouterKeyStatus['status'] = gateLabel
       ? 'limited'
       : (overlay.cooldownUntil > now ? (limitKind === 'rpd' || overlay.invalidKey ? 'limited' : 'cooldown') : 'live');
-    list.push({
+    collected.push({ value: k.key, priority: k.source === 'dashboard' ? 3 : 1, row: {
       id: k.id,
       provider: k.provider,
       name: k.name,
@@ -1439,10 +1508,12 @@ export async function routerKeyStatus(ownerKey?: string, googleSub?: string | nu
       status,
       limitKind,
       limitLabel: gateLabel || overlay.lastError || k.lastError || undefined,
-      retryInSec: retryInSec ? Math.min(retryInSec, 86_400) : undefined,
+      retryInSec: overlay.invalidKey ? undefined : (retryInSec ? Math.min(retryInSec, 86_400) : undefined),
       uses: overlay.uses,
+      hint: hintFor(k.key),
+      ...(overlay.invalidKey ? { disabled: true } : {}),
       ...(k.group ? { group: k.group } : {}),
-    });
+    } });
   }
   // Secrets-pool keys (added in the "Free API Keys" panel) are listed too,
   // marked source 'secrets' — otherwise the Keys tab claims "No provider
@@ -1463,7 +1534,7 @@ export async function routerKeyStatus(ownerKey?: string, googleSub?: string | nu
     const cd = overlay.cooldownUntil;
     const invalid = overlay.invalidKey;
     const gateLabel = await gateLabelFor(s.provider, s.apiKey, s.googleSub ?? undefined).catch(() => null);
-    list.push({
+    collected.push({ value: s.apiKey, priority: 2, row: {
       id: s.id,
       provider: s.provider,
       name: s.name || `${s.provider} key (secrets)`,
@@ -1471,10 +1542,12 @@ export async function routerKeyStatus(ownerKey?: string, googleSub?: string | nu
       status: gateLabel ? 'limited' : (cd > now ? (overlay.limitKind === 'rpd' || invalid ? 'limited' : 'cooldown') : 'live'),
       limitKind: overlay.limitKind,
       limitLabel: gateLabel || overlay.lastError || (invalid ? 'Invalid API key — check the key' : undefined),
-      retryInSec: cd > now ? Math.min(Math.ceil((cd - now) / 1000), 86_400) : undefined,
+      retryInSec: invalid ? undefined : (cd > now ? Math.min(Math.ceil((cd - now) / 1000), 86_400) : undefined),
       uses: overlay.uses,
+      hint: hintFor(s.apiKey),
+      ...(invalid ? { disabled: true } : {}),
       ...(s.group ? { group: s.group } : {}),
-    });
+    } });
   }
   // Google sign-in (2026-12-06): the signed-in account's Firestore pool
   // rows (masked — values are decrypted in memory only to overlay the
@@ -1495,7 +1568,7 @@ export async function routerKeyStatus(ownerKey?: string, googleSub?: string | nu
         const usableRow = usable.get(row.id);
         if (usableRow && statusSeen(provider, usableRow.apiKey)) continue;
         if (!usableRow) {
-          list.push({
+          collected.push({ value: `pool-row:${row.id}`, priority: 4, row: {
             id: `pool-${provider}-${row.id}`,
             provider,
             name: row.name,
@@ -1507,13 +1580,13 @@ export async function routerKeyStatus(ownerKey?: string, googleSub?: string | nu
             undecryptable: row.disabled !== true,
             ...(row.hint ? { hint: row.hint } : {}),
             ...(row.group ? { group: row.group } : {}),
-          });
+          } });
           continue;
         }
         const overlay = await persistedOverlay(provider, usableRow.apiKey, { cooldownUntil: 0, uses: 0, invalid: false }, googleSub);
         const cd = overlay.cooldownUntil;
         const gateLabel = await gateLabelFor(provider, usableRow.apiKey, googleSub).catch(() => null);
-        list.push({
+        collected.push({ value: usableRow.apiKey, priority: 4, row: {
           id: `pool-${provider}-${row.id}`,
           provider,
           name: row.name,
@@ -1521,12 +1594,33 @@ export async function routerKeyStatus(ownerKey?: string, googleSub?: string | nu
           status: gateLabel ? 'limited' : (cd > now ? (overlay.limitKind === 'rpd' || overlay.invalidKey ? 'limited' : 'cooldown') : 'live'),
           limitKind: overlay.limitKind,
           limitLabel: gateLabel || overlay.lastError || (overlay.invalidKey ? 'Invalid API key — check the key' : undefined),
-          retryInSec: cd > now ? Math.min(Math.ceil((cd - now) / 1000), 86_400) : undefined,
+          retryInSec: overlay.invalidKey ? undefined : (cd > now ? Math.min(Math.ceil((cd - now) / 1000), 86_400) : undefined),
           uses: overlay.uses,
+          hint: hintFor(usableRow.apiKey),
+          ...(overlay.invalidKey ? { disabled: true } : {}),
           ...(row.group ? { group: row.group } : {}),
-        });
+        } });
       }
     }
+  }
+  const bestByValue = new Map<string, { row: RouterKeyStatus; priority: number }>();
+  for (const entry of collected) {
+    const dedupeKey = `${entry.row.provider}\u0000${entry.value}`;
+    const prev = bestByValue.get(dedupeKey);
+    if (!prev || entry.priority > prev.priority) bestByValue.set(dedupeKey, entry);
+  }
+  const kept = new Set([...bestByValue.values()].map((e) => e.row));
+  const seenIds = new Set<string>();
+  for (const entry of collected) {
+    if (!kept.has(entry.row)) continue;
+    // B13-M3: ids unique in the returned list (React keys).
+    if (seenIds.has(entry.row.id)) {
+      let suffix = 2;
+      while (seenIds.has(`${entry.row.id}-${String(suffix)}`)) suffix += 1;
+      entry.row.id = `${entry.row.id}-${String(suffix)}`;
+    }
+    seenIds.add(entry.row.id);
+    list.push(entry.row);
   }
   return list;
 }

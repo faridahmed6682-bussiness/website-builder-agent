@@ -77,12 +77,14 @@ check('projectFilesSignature stable + content-sensitive', () => {
 });
 
 // A13-M1/M6
-check('ownPoolKeys excludes env/secrets', () => {
+check('ownPoolKeys counts dashboard/pool/secrets, excludes env (B13-H1)', () => {
   const keys = [
     { id: '1', name: 'a', provider: 'gemini', source: 'dashboard', status: 'live', uses: 0 },
     { id: '2', name: 'b', provider: 'gemini', source: 'env', status: 'live', uses: 0 },
+    { id: '3', name: 'c', provider: 'gemini', source: 'pool', status: 'live', uses: 0 },
+    { id: '4', name: 'd', provider: 'gemini', source: 'secrets', status: 'live', uses: 0 },
   ];
-  assert.strictEqual(ownPoolKeys(keys).length, 1);
+  assert.strictEqual(ownPoolKeys(keys).length, 3);
 });
 check('detectKeyProvider prefixes', () => {
   assert.strictEqual(detectKeyProvider('AIzaX'), 'gemini');

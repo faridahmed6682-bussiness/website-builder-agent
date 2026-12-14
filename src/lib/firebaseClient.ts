@@ -49,6 +49,22 @@ export const isFirebaseConfigured = isPlausibleFirebaseConfig(firebaseConfig);
 
 let cachedApp: FirebaseApp | null = null;
 let cachedAuth: Auth | null = null;
+let initFailed = false;
+
+/** B27-M8: true when config is present but init failed — the hook
+ * surfaces this as not-configured instead of a generic failure on
+ * every click. */
+export function isFirebaseInitFailed(): boolean {
+  return initFailed;
+}
+
+function configMatches(app: FirebaseApp): boolean {
+  const o = app.options;
+  return o.projectId === firebaseConfig.projectId
+    && o.apiKey === firebaseConfig.apiKey
+    && o.appId === firebaseConfig.appId
+    && o.authDomain === firebaseConfig.authDomain;
+}
 
 /**
  * The Firebase Auth instance, or null when the client is not configured.
@@ -59,12 +75,40 @@ export function getFirebaseAuth(): Auth | null {
   if (!isFirebaseConfigured) return null;
   try {
     if (!cachedApp) {
-      const existing = getApps().find((app) => app.options.projectId === firebaseConfig.projectId);
-      cachedApp = existing ?? initializeApp(firebaseConfig, 'nexus-site');
+      // B27-M8: adopt an existing app only on a FULL config match
+      // (name alone / projectId alone could adopt another app's
+      // credentials); otherwise initialise under a config-derived
+      // name so a stale 'nexus-site' app cannot wedge init forever.
+      const existing = getApps().find((app) => configMatches(app));
+      if (existing) {
+        cachedApp = existing;
+      } else {
+        // Keep the historical 'nexus-site' name when it is free
+        // (Auth persistence is keyed by app name — renaming would
+        // sign everyone out once); derive a name only when a
+        // mismatched app already holds it.
+        const holder = getApps().find((app) => app.name === 'nexus-site');
+        if (!holder) {
+          cachedApp = initializeApp(firebaseConfig, 'nexus-site');
+        } else {
+          let hash = 0;
+          const seed = `${firebaseConfig.projectId}:${firebaseConfig.appId}`;
+          for (let i = 0; i < seed.length; i += 1) hash = ((hash << 5) - hash + seed.charCodeAt(i)) | 0;
+          const name = `nexus-site-${firebaseConfig.projectId}-${(hash >>> 0).toString(36)}`;
+          const named = getApps().find((app) => app.name === name);
+          cachedApp = named && configMatches(named) ? named : initializeApp(firebaseConfig, named ? `${name}-${String(getApps().length)}` : name);
+        }
+      }
     }
     if (!cachedAuth) cachedAuth = getAuth(cachedApp);
+    initFailed = false;
     return cachedAuth;
   } catch {
+    if (!initFailed) {
+      initFailed = true;
+      // Diagnostic only — no config values logged.
+      console.error('[firebase] Auth initialisation failed — sign-in is unavailable on this page.');
+    }
     return null;
   }
 }

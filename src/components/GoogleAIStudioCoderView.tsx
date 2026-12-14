@@ -73,7 +73,6 @@ import {
   type CheckpointRestoreResult,
 } from '../lib/db';
 import QRCode from 'qrcode';
-import { buildPreviewShareUrl } from '../lib/share';
 import {
   openPreviewInNewTab,
   isSafeSessionPreviewUrl,

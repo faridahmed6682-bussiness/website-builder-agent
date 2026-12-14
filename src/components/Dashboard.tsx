@@ -27,6 +27,9 @@ interface ProviderKey {
   retryInSec?: number;
   uses: number;
   group?: string;
+  disabled?: boolean;
+  undecryptable?: boolean;
+  hint?: string;
 }
 
 interface UsageModelRow {
@@ -144,6 +147,18 @@ function asNumber(value: unknown): number | undefined {
   return typeof value === 'number' ? value : undefined;
 }
 
+// B13-H3/M7: an external abort (close/identity change) plus a
+// hard timeout, without AbortSignal.any (older phone browsers).
+function combinedAbortSignal(external: AbortSignal, timeoutMs: number): AbortSignal {
+  const controller = new AbortController();
+  const timer = setTimeout(() => { controller.abort(new DOMException('Timed out', 'TimeoutError')); }, timeoutMs);
+  const onAbort = (): void => { clearTimeout(timer); controller.abort(external.reason); };
+  if (external.aborted) onAbort();
+  else external.addEventListener('abort', onAbort, { once: true });
+  controller.signal.addEventListener('abort', () => { clearTimeout(timer); }, { once: true });
+  return controller.signal;
+}
+
 function errorMessage(err: unknown): string {
   if (err instanceof Error) return err.message;
   if (typeof err === 'string') return err;
@@ -165,18 +180,62 @@ async function loadJson(res: Response): Promise<unknown> {
 
 function isProviderKey(value: unknown): value is ProviderKey {
   if (!isRecord(value)) return false;
-  return typeof value.id === 'string'
+  // B13-L3: optional fields are type-validated too — a malformed
+  // limitLabel/retryInSec must not reach the render.
+  return typeof value.id === 'string' && value.id !== ''
     && typeof value.name === 'string'
     && typeof value.provider === 'string'
     && typeof value.source === 'string'
     && typeof value.status === 'string'
-    && typeof value.uses === 'number';
+    && typeof value.uses === 'number' && Number.isFinite(value.uses)
+    && (value.limitLabel === undefined || typeof value.limitLabel === 'string')
+    && (value.retryInSec === undefined || (typeof value.retryInSec === 'number' && Number.isFinite(value.retryInSec)))
+    && (value.group === undefined || typeof value.group === 'string')
+    && (value.disabled === undefined || typeof value.disabled === 'boolean')
+    && (value.undecryptable === undefined || typeof value.undecryptable === 'boolean')
+    && (value.hint === undefined || typeof value.hint === 'string');
 }
 
 function asProviderKeys(value: unknown): ProviderKey[] {
-  return Array.isArray(value)
-    ? value.filter(isProviderKey).map((k) => ({ ...k, group: asString((k as unknown as Record<string, unknown>).group) }))
-    : [];
+  if (!Array.isArray(value)) return [];
+  const seenIds = new Set<string>();
+  const out: ProviderKey[] = [];
+  for (const k of value.filter(isProviderKey)) {
+    // B13-M3/L3: clean object (no unvalidated spread), unique ids.
+    let id = k.id;
+    if (seenIds.has(id)) {
+      let suffix = 2;
+      while (seenIds.has(`${id}-${String(suffix)}`)) suffix += 1;
+      id = `${id}-${String(suffix)}`;
+    }
+    seenIds.add(id);
+    out.push({
+      id, name: k.name, provider: k.provider, source: k.source, status: k.status,
+      uses: k.uses,
+      ...(k.limitLabel ? { limitLabel: k.limitLabel } : {}),
+      ...(k.retryInSec !== undefined ? { retryInSec: k.retryInSec } : {}),
+      ...(k.group ? { group: k.group } : {}),
+      ...(k.disabled ? { disabled: true } : {}),
+      ...(k.undecryptable ? { undecryptable: true } : {}),
+      ...(k.hint ? { hint: k.hint } : {}),
+    });
+  }
+  return out;
+}
+
+/** B13-L1: human retry duration — never raw 2592000s. */
+export function formatRetryIn(sec: number): string {
+  if (!Number.isFinite(sec) || sec <= 0) return '';
+  if (sec < 60) return `${String(Math.ceil(sec))}s`;
+  if (sec < 3600) return `${String(Math.ceil(sec / 60))}m`;
+  if (sec < 86_400) return `${String(Math.ceil(sec / 3600))}h`;
+  return `${String(Math.ceil(sec / 86_400))}d`;
+}
+
+/** B13-L4: bulk-result hint — recognized keys only, and never for
+ * short strings (a pasted password must not render its first 4). */
+export function bulkKeyHint(line: string, recognized: boolean): string {
+  return recognized && line.length > 8 ? `${line.slice(0, 4)}…` : '…';
 }
 
 function isUsageModelRow(value: unknown): value is UsageModelRow {
@@ -296,10 +355,14 @@ function asJobRows(value: unknown): JobRow[] {
   return Array.isArray(value) ? value.filter(isJobRow) : [];
 }
 
-/** A13-M1: own-pool keys only — env/secrets keys are not the
- * visitor's, matching the banner's count. */
+/** B13-H1: the caller's OWN keys — dashboard JSON pool, signed-in
+ * Firestore pool ('pool', the normal signed-in path) and the
+ * Secrets-panel pool ('secrets', visibility-filtered server-side
+ * to the caller). Only env keys are not the visitor's. Counting
+ * 'dashboard' alone hid the free-lane toggle from every signed-in
+ * pool user and showed them the keyless free-tier note. */
 export function ownPoolKeys(keys: ProviderKey[]): ProviderKey[] {
-  return keys.filter((k) => k.source === 'dashboard');
+  return keys.filter((k) => k.source === 'dashboard' || k.source === 'pool' || k.source === 'secrets');
 }
 /** A13-M6: provider from key prefix (bulk + single add). */
 export function detectKeyProvider(line: string): 'gemini' | 'groq' | 'openrouter' | null {
@@ -343,6 +406,17 @@ interface DashboardProps {
 export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectProject, onSelectSession, currentSessionId, sessionSwitchDisabled, googleAuth, initialTab, freeTierStatus }) => {
   const { dialogRef } = useModalKeyboard(open, onClose);
   const addingKeyRef = useRef(false);
+  // B13-H3: identity + open refs for mutation guards — add/bulk
+  // capture the uid at start and re-check it between chunks, and
+  // closing the modal aborts in-flight key mutations instead of
+  // letting them land/repopulate after the close-clear.
+  const dashUid = googleAuth?.user?.uid ?? null;
+  const dashUidRef = useRef<string | null>(dashUid);
+  dashUidRef.current = dashUid;
+  const openRef = useRef(open);
+  openRef.current = open;
+  const keyMutationAbortRef = useRef<AbortController | null>(null);
+  const [nowTick, setNowTick] = useState(() => Date.now());
   const [addingKey, setAddingKey] = useState(false);
   const [tab, setTab] = useState<Tab>('keys');
   const [useFreeLanes, setUseFreeLanesState] = useState(false);
@@ -395,23 +469,23 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
     }
     try {
       if (tab === 'keys') {
-        const r = await fetch('/api/router/keys');
+        const r = await fetch('/api/router/keys', { signal: AbortSignal.timeout(30_000) });
         const d: unknown = await loadJson(r);
         if (!stale()) { setKeys(asProviderKeys(isRecord(d) ? d.keys : undefined)); setKeysLoaded(true); }
       } else if (tab === 'usage') {
-        const r = await fetch('/api/router/usage');
+        const r = await fetch('/api/router/usage', { signal: AbortSignal.timeout(30_000) });
         const usageData = asRouterUsage(await loadJson(r)); if (!stale()) setUsage(usageData);
         // Per-agent usage (main-loop turns) — a failure here must not hide
         // the router usage above, so it has its own try/catch.
         try {
-          const ar = await fetch('/api/agent-usage');
+          const ar = await fetch('/api/agent-usage', { signal: AbortSignal.timeout(30_000) });
           const agentData = asAgentUsage(await loadJson(ar)); if (!stale()) setAgentUsage(agentData);
         } catch { if (!stale()) setAgentUsage(null); }
       } else if (tab === 'chain') {
-        const r = await fetch(`/api/models/chain?task=${chainTask}`);
+        const r = await fetch(`/api/models/chain?task=${chainTask}`, { signal: AbortSignal.timeout(30_000) });
         const chainData = asChainResponse(await loadJson(r)); if (!stale()) setChain(chainData);
       } else if (tab === 'projects') {
-        const r = await fetch('/api/projects');
+        const r = await fetch('/api/projects', { signal: AbortSignal.timeout(30_000) });
         const d: unknown = await loadJson(r);
         if (!stale()) setProjects(asProjectRows(isRecord(d) ? d.projects : undefined));
       } else {
@@ -423,7 +497,9 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
       }
       if (background && !stale()) setError(null);
     } catch (e: unknown) {
-      if (!stale()) setError(errorMessage(e));
+      if (!stale()) setError(e instanceof Error && (e.name === 'TimeoutError' || e.name === 'AbortError')
+        ? 'সার্ভার থেকে উত্তর আসতে দেরি হচ্ছে — আবার চেষ্টা করুন।'
+        : errorMessage(e));
     } finally {
       if (background) loadInFlightRef.current = false;
       if (!background && !stale()) setLoading(false);
@@ -434,11 +510,11 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
   // A13-H1/M5: identity change or close clears the loaded pool and
   // every key draft — a stale pool/draft must never sit under a new
   // account.
-  const dashUid = googleAuth?.user?.uid ?? null;
   const prevDashUidRef = useRef<string | null>(dashUid);
   useEffect(() => {
     if (prevDashUidRef.current !== dashUid) {
       prevDashUidRef.current = dashUid;
+      keyMutationAbortRef.current?.abort();
       setKeys([]);
       setKeysLoaded(false);
       setNewKey('');
@@ -454,6 +530,9 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
   }, [dashUid]);
   useEffect(() => {
     if (!open) {
+      // B13-H3/L5: close cancels in-flight key mutations and clears
+      // bulk results too — stale outcomes must not greet reopen.
+      keyMutationAbortRef.current?.abort();
       setKeysLoaded(false);
       setNewKey('');
       setBulkText('');
@@ -462,6 +541,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
       setJobPrompt('');
       setSelectedJobId(null);
       prevJobStatusRef.current = new Map();
+      setBulkResults([]);
     }
   }, [open]);
   // Free tier (S4): land on the requested tab when opened with one.
@@ -501,6 +581,15 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
     return () => { clearInterval(t); };
   }, [open, tab, load, hasActiveJobs]);
 
+  // B13-L5: tick once a second while a job detail is open and the
+  // job is still running, so "running for…" is not stale between
+  // 5 s polls.
+  useEffect(() => {
+    if (!open || tab !== 'jobs' || !selectedJobId) return;
+    const t = setInterval(() => { setNowTick(Date.now()); }, 1000);
+    return () => { clearInterval(t); };
+  }, [open, tab, selectedJobId]);
+
   const addKey = async () => {
     if (!newKey.trim() || addingKeyRef.current) return;
     // A13-M6: never send a key to the wrong provider — detect the
@@ -517,36 +606,55 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
     addingKeyRef.current = true;
     setAddingKey(true);
     setLoading(true);
+    // B13-H3: capture identity; an account switch (or close) during
+    // the verify must not land/report under the new account.
+    const capturedUid = dashUidRef.current;
+    const abort = new AbortController();
+    keyMutationAbortRef.current = abort;
     try {
       const res = await fetch('/api/router/keys', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ provider: newProvider, key: newKey.trim() }),
+        signal: combinedAbortSignal(abort.signal, 60_000),
       });
+      if (dashUidRef.current !== capturedUid || !openRef.current) return;
       // R2-P1-S25-M1: parse through loadJson() like load() does — a bare
       // res.json() on Render's HTML wake-up page threw a raw SyntaxError
       // before the !res.ok check ever ran.
       await loadJson(res);
+      if (dashUidRef.current !== capturedUid || !openRef.current) return;
       setNewKey('');
       void load();
-    } catch (e: unknown) { setError(errorMessage(e)); } finally { addingKeyRef.current = false; setAddingKey(false); setLoading(false); }
+    } catch (e: unknown) {
+      if (dashUidRef.current === capturedUid && openRef.current) {
+        setError(e instanceof Error && (e.name === 'TimeoutError' || e.name === 'AbortError')
+          ? 'key যাচাইয়ে দেরি হচ্ছে — Keys তালিকা দেখে আবার চেষ্টা করুন।'
+          : errorMessage(e));
+      }
+    } finally { addingKeyRef.current = false; setAddingKey(false); setLoading(false); }
   };
 
-  const removeKey = async (id: string) => {
-    // C-LOW-17: confirm before a destructive delete.
-    if (!window.confirm('Remove this provider key? This cannot be undone.')) return;
+  const removeKey = async (id: string, label?: string) => {
+    // C-LOW-17: confirm before a destructive delete. B13-L2: name
+    // the exact row (provider + hint) so same-name keys are not
+    // deleted by guesswork.
+    if (!window.confirm(`Remove this provider key${label ? ` (${label})` : ''}? This cannot be undone.`)) return;
+    const capturedUid = dashUidRef.current;
     // S25 L6: the DELETE result used to be ignored entirely — a failed
     // delete was only discoverable because the key reappeared after
     // the refresh. Surface the failure instead of reloading over it.
     try {
-      const res = await fetch(`/api/router/keys/${id}`, { method: 'DELETE' });
+      const res = await fetch(`/api/router/keys/${encodeURIComponent(id)}`, { method: 'DELETE', signal: AbortSignal.timeout(30_000) });
       const d: unknown = await parseJsonSafe(res);
       // R2-P3-S25-M1: a 2xx wake-up HTML body is not a removal — only
       // a JSON record confirms it, else the key silently stayed.
       if (!res.ok || !isRecord(d)) throw new Error(d === null ? 'The server is waking up — the key was not removed. Please try again in a few seconds.' : (isRecord(d) ? asString(d.error) : undefined) || 'Could not remove the key — please try again.');
-      void load();
+      if (dashUidRef.current === capturedUid) void load();
     } catch (e: unknown) {
-      setError(errorMessage(e));
+      setError(e instanceof Error && (e.name === 'TimeoutError' || e.name === 'AbortError')
+        ? 'key মুছতে দেরি হচ্ছে — আবার চেষ্টা করুন।'
+        : errorMessage(e));
     }
   };
 
@@ -566,12 +674,20 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
     if (!lines.length || bulkBusy) return;
     setBulkBusy(true);
     setBulkResults([]);
+    // B13-H3: capture identity + an abort handle (close/identity
+    // change aborts). Re-checked before every chunk and before any
+    // state write, so chunks never land in another account and a
+    // closed modal is never repopulated.
+    const capturedUid = dashUidRef.current;
+    const abort = new AbortController();
+    keyMutationAbortRef.current = abort;
+    const identityGone = (): boolean => dashUidRef.current !== capturedUid || !openRef.current || abort.signal.aborted;
 
     const results: BulkResult[] = [];
     const batchItems: Array<{ resultIdx: number; provider: 'gemini' | 'groq' | 'openrouter'; key: string; hint: string }> = [];
     for (const line of lines) {
       const provider = detectProvider(line);
-      const hint = `${line.slice(0, 4)}…`;
+      const hint = bulkKeyHint(line, provider !== null);
       if (!provider) {
         results.push({ provider: 'অচেনা', hint, status: 'unrecognized', message: 'প্রোভাইডার চেনা যায়নি — AIza / AQ. / gsk_ / sk-or-v1- দিয়ে শুরু হতে হবে।' });
         continue;
@@ -582,73 +698,114 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
 
     // A13-L4: server caps a batch at 50 — chunk client-side so a
     // 200-300 key pool paste works; indexes are per-chunk.
+    // B13-M2: the server batch budget is 120 keys/min, so a large
+    // paste WILL 429 part-way — wait out Retry-After and retry the
+    // same chunk (bounded) instead of failing every key in it.
+    let stoppedForIdentity = false;
     for (let chunkStart = 0; chunkStart < batchItems.length; chunkStart += 50) {
+      if (identityGone()) { stoppedForIdentity = true; break; }
       const chunkItems = batchItems.slice(chunkStart, chunkStart + 50);
-      try {
-        const res = await fetch('/api/router/keys', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            group: bulkGroup.trim() || undefined,
-            keys: chunkItems.map((item) => ({ provider: item.provider, key: item.key })),
-          }),
-        });
-        const d: unknown = await res.json().catch(() => null);
-        if (!res.ok) {
-          const msg = (isRecord(d) ? asString(d.error) : undefined) || `HTTP ${String(res.status)} ব্যর্থ হয়েছে`;
+      let attempt = 0;
+      for (;;) {
+        attempt += 1;
+        try {
+          const res = await fetch('/api/router/keys', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              group: bulkGroup.trim() || undefined,
+              keys: chunkItems.map((item) => ({ provider: item.provider, key: item.key })),
+            }),
+            // B13-M7: bounded — 50 sequential verifies get a generous
+            // but finite window; close/identity aborts sooner.
+            signal: combinedAbortSignal(abort.signal, 240_000),
+          });
+          // B13-L6: same content-type gate as everywhere else — a
+          // wake-up HTML 200 is "server waking", not per-key failure.
+          const d: unknown = await parseJsonSafe(res);
+          if (res.status === 429 && attempt <= 4 && !identityGone()) {
+            const retryAfterSec = Number(res.headers.get('Retry-After'));
+            const waitMs = Math.min(65_000, Math.max(2_000, (Number.isFinite(retryAfterSec) && retryAfterSec > 0 ? retryAfterSec : 60) * 1000));
+            for (const item of chunkItems) {
+              results[item.resultIdx] = { provider: item.provider, hint: item.hint, status: 'failed', message: `সার্ভারের সীমা — ${String(Math.ceil(waitMs / 1000))} সেকেন্ড অপেক্ষা করে আবার চেষ্টা হচ্ছে…` };
+            }
+            if (!identityGone()) setBulkResults([...results]);
+            await new Promise<void>((resolve) => {
+              const t = setTimeout(resolve, waitMs);
+              abort.signal.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });
+            });
+            if (identityGone()) { stoppedForIdentity = true; }
+            else continue;
+            break;
+          }
+          if (!res.ok || d === null) {
+            const msg = d === null
+              ? 'সার্ভার জেগে উঠছে — কয়েক সেকেন্ড পর আবার চেষ্টা করুন।'
+              : (isRecord(d) ? asString(d.error) : undefined) || `HTTP ${String(res.status)} ব্যর্থ হয়েছে`;
+            for (const item of chunkItems) {
+              results[item.resultIdx] = { provider: item.provider, hint: item.hint, status: 'failed', message: msg };
+            }
+          } else if (isRecord(d) && (Array.isArray(d.added) || Array.isArray(d.rejected))) {
+            const addedArr = Array.isArray(d.added) ? d.added : [];
+            const rejArr = Array.isArray(d.rejected) ? d.rejected : [];
+            for (const a of addedArr) {
+              if (!isRecord(a)) continue;
+              const idx = asNumber(a.index);
+              const item = idx !== undefined ? chunkItems[idx] : undefined;
+              if (item) {
+                results[item.resultIdx] = { provider: item.provider, hint: item.hint, status: 'added' };
+              }
+            }
+            for (const r of rejArr) {
+              if (!isRecord(r)) continue;
+              const idx = asNumber(r.index);
+              const item = idx !== undefined ? chunkItems[idx] : undefined;
+              const st = asString(r.status);
+              const status: BulkResult['status'] =
+                st === 'exists' || st === 'unrecognized' || st === 'failed' ? st : 'failed';
+              if (item) {
+                results[item.resultIdx] = {
+                  provider: item.provider,
+                  hint: item.hint,
+                  status,
+                  message: asString(r.reason) || 'ব্যর্থ হয়েছে',
+                };
+              }
+            }
+          } else {
+            // R2-P1-S25-L2: a 200 in any other shape — say plainly
+            // the reply was unexpected and point at the Keys list.
+            for (const item of chunkItems) {
+              results[item.resultIdx] = { provider: item.provider, hint: item.hint, status: 'failed', message: 'সার্ভার অপ্রত্যাশিত উত্তর দিয়েছে — Keys তালিকায় দেখুন কী যোগ হয়েছে।' };
+            }
+          }
+        } catch (e: unknown) {
+          if (identityGone()) { stoppedForIdentity = true; break; }
+          const msg = e instanceof Error && e.name === 'TimeoutError'
+            ? 'যাচাইয়ে অনেক দেরি হচ্ছে — Keys তালিকা দেখে বাকিগুলো আবার চেষ্টা করুন।'
+            : errorMessage(e);
           for (const item of chunkItems) {
             results[item.resultIdx] = { provider: item.provider, hint: item.hint, status: 'failed', message: msg };
           }
-        } else if (isRecord(d) && (Array.isArray(d.added) || Array.isArray(d.rejected))) {
-          const addedArr = Array.isArray(d.added) ? d.added : [];
-          const rejArr = Array.isArray(d.rejected) ? d.rejected : [];
-          for (const a of addedArr) {
-            if (!isRecord(a)) continue;
-            const idx = asNumber(a.index);
-            const item = idx !== undefined ? chunkItems[idx] : undefined;
-            if (item) {
-              results[item.resultIdx] = { provider: item.provider, hint: item.hint, status: 'added' };
-            }
-          }
-          for (const r of rejArr) {
-            if (!isRecord(r)) continue;
-            const idx = asNumber(r.index);
-            const item = idx !== undefined ? chunkItems[idx] : undefined;
-            const st = asString(r.status);
-            const status: BulkResult['status'] =
-              st === 'exists' || st === 'unrecognized' || st === 'failed' ? st : 'failed';
-            if (item) {
-              results[item.resultIdx] = {
-                provider: item.provider,
-                hint: item.hint,
-                status,
-                message: asString(r.reason) || 'ব্যর্থ হয়েছে',
-              };
-            }
-          }
-        } else {
-          // R2-P1-S25-L2: a 200 in any other shape used to leave every
-          // item "failed / যাচাই হচ্ছে…" — the placeholder says
-          // "verifying…" while the status says failed. Say plainly the
-          // reply was unexpected and point at the Keys list, where the
-          // real outcome is visible.
-          for (const item of chunkItems) {
-            results[item.resultIdx] = { provider: item.provider, hint: item.hint, status: 'failed', message: 'সার্ভার অপ্রত্যাশিত উত্তর দিয়েছে — Keys তালিকায় দেখুন কী যোগ হয়েছে।' };
-          }
         }
-      } catch (e: unknown) {
-        const msg = errorMessage(e);
-        for (const item of chunkItems) {
-          results[item.resultIdx] = { provider: item.provider, hint: item.hint, status: 'failed', message: msg };
-        }
+        break;
       }
+      if (stoppedForIdentity) break;
+      if (!identityGone()) setBulkResults([...results]);
     }
 
+    setBulkBusy(false);
+    // B13-H3: identity changed / modal closed mid-bulk — write
+    // nothing back (the identity/close effect already cleared the
+    // drafts); already-submitted chunks are visible on next load.
+    if (identityGone()) return;
+    if (stoppedForIdentity) {
+      setError('অ্যাকাউন্ট বদলে গেছে — বাকি key যোগ করা হয়নি। আবার চেষ্টা করুন।');
+    }
     setBulkResults(results);
     // R2-P2-S25-L1: keep failed/unrecognized lines for fix/retry —
     // only added/exists lines leave the box.
     setBulkText(lines.filter((_, i) => results[i]?.status === 'failed' || results[i]?.status === 'unrecognized').join('\n'));
-    setBulkBusy(false);
     void load();
   };
 
@@ -927,7 +1084,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                   (the server scopes it by the signed-in identity). */}
               {googleAuth && (
                 <div className="flex items-center justify-between gap-2 mb-3">
-                  <GoogleSignInButton auth={googleAuth} variant="inline" />
+                  <GoogleSignInButton auth={googleAuth} variant="inline" disabled={addingKey || bulkBusy} />
                   {googleAuth.user && (
                     <span className="text-[10px] text-slate-500 flex-shrink-0">আপনার অ্যাকাউন্টের key pool</span>
                   )}
@@ -1001,13 +1158,17 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                     <div className="flex items-center gap-2 text-xs min-w-0">
                       <span className={`w-2 h-2 flex-shrink-0 rounded-full ${k.status === 'live' ? 'bg-emerald-400' : k.status === 'limited' ? 'bg-rose-400' : 'bg-amber-400'}`} />
                       <span className="text-white font-medium truncate">{k.name}</span>
+                      {k.hint && <span className="text-slate-500 font-mono flex-shrink-0">{k.hint}</span>}
                       <span className="text-slate-400 flex-shrink-0 whitespace-nowrap">· {k.provider} · {k.source}</span>
-                      <span className="text-slate-400 truncate">{k.status === 'live' ? 'live' : k.limitLabel || k.status}{k.retryInSec ? ` (${String(k.retryInSec)}s)` : ''}</span>
-                      {k.group && <span className="hidden sm:inline text-sky-300 truncate max-w-[120px]">· {k.group}</span>}
+                      {(k.disabled || k.undecryptable) && (
+                        <span className="flex-shrink-0 px-1.5 py-0.5 rounded text-[9px] font-bold bg-rose-500/15 text-rose-300 border border-rose-500/30">{k.undecryptable ? 'পড়া যায়নি' : 'বন্ধ'}</span>
+                      )}
+                      <span className="text-slate-400 truncate">{k.status === 'live' ? 'live' : k.limitLabel || k.status}{k.retryInSec && !k.disabled ? ` (${formatRetryIn(k.retryInSec)})` : ''}</span>
+                      {k.group && <span className="text-sky-300 truncate max-w-[80px] sm:max-w-[120px]">· {k.group}</span>}
                       <span className="hidden sm:inline text-slate-500">· {k.uses} uses</span>
                     </div>
-                    {k.source === 'dashboard' && (
-                      <button onClick={() => void removeKey(k.id)} className="p-1.5 flex-shrink-0 text-slate-400 hover:text-rose-400" title="Remove key" aria-label="Remove key">
+                    {(k.source === 'dashboard' || k.source === 'pool') && (
+                      <button onClick={() => void removeKey(k.id, `${k.provider}${k.hint ? ` ${k.hint}` : ''}${k.group ? ` · ${k.group}` : ''}`)} className="p-1.5 flex-shrink-0 text-slate-400 hover:text-rose-400" title="Remove key" aria-label="Remove key">
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
                     )}
@@ -1087,6 +1248,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
           )}
           {tab === 'usage' && usage && (
             <div>
+              <p className="text-[11px] text-slate-500 mb-3 leading-relaxed">নিচের মোট হিসাব (Requests / মডেল অনুযায়ী) পুরো সার্ভারের — সব ব্যবহারকারীর মিলিয়ে। Per-agent ইতিহাস আপনার অ্যাকাউন্ট/ব্রাউজারের।</p>
               <div className="flex gap-4 text-xs text-slate-300 mb-3">
                 <span>Requests: <b className="text-white">{usage.totalRequests}</b></span>
                 <span>Total tokens: <b className="text-white">{usage.totalTokens.toLocaleString()}</b></span>
@@ -1177,6 +1339,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
           {tab === 'chain' && chain && (
             <div>
               <p className="text-xs text-slate-500 mb-3 break-words">Catalog: {chain.catalog?.total ?? 0} live models ({(chain.catalog?.sources ?? []).join(', ')})</p>
+              <p className="text-[11px] text-slate-500 mb-3 leading-relaxed">Chain-এর অবস্থা পুরো সার্ভারের — অন্য ব্যবহারকারীর সীমায় পৌঁছানো মডেলও এখানে limited দেখাতে পারে।</p>
               <div className="space-y-2">
                 {(chain.chain ?? []).map((e, i) => (
                   <div key={`${e.provider}-${e.model}-${String(i)}`} className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs flex flex-wrap gap-x-2 justify-between items-center">
@@ -1185,7 +1348,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                   </div>
                 ))}
               </div>
-              <p className="text-[11px] text-slate-500 mt-3">Quality-ordered failover: on 429 / 5xx / timeout the request moves to the next entry, same task, same tier if possible. Hydrogen is first for coding, rotated across all 10 Gemini keys before any fallback.</p>
+              <p className="text-[11px] text-slate-500 mt-3">Quality-ordered failover: on 429 / 5xx / timeout the request moves to the next entry, same task, same tier if possible. Hydrogen is first for coding, rotated across the available Gemini keys before any fallback.</p>
             </div>
           )}
 
@@ -1193,7 +1356,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
             <div>
               {projects.length === 0 && !error && <p className="text-xs text-slate-500">No built projects yet — ask the agent to build a website and it appears here. Projects persist on the server and survive closing the chat.</p>}
               <div className="space-y-2">
-                {projects.map((p) => (
+                {projects.slice(0, 50).map((p) => (
                   <div key={p.sessionId} className="bg-slate-800 border border-slate-700 rounded-xl px-3 py-2.5 flex items-center justify-between gap-2">
                     <div className="text-xs min-w-0">
                       <p className="text-white font-medium truncate">{p.sessionId}</p>
@@ -1224,6 +1387,9 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
             </div>
           )}
 
+          {tab === 'projects' && projects.length > 50 && (
+            <p className="text-[11px] text-slate-500 mt-2">আরও {String(projects.length - 50)}টি প্রজেক্ট আছে — প্রথম ৫০টি দেখানো হচ্ছে।</p>
+          )}
           {tab === 'jobs' && (
             <div>
               {/* Feature 2 — task history: tapping a row opens its detail
@@ -1255,7 +1421,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                     <div className="flex items-center gap-2">
                       <span className={`w-2 h-2 rounded-full shrink-0 ${selectedJob.status === 'done' ? 'bg-emerald-400' : selectedJob.status === 'failed' ? 'bg-rose-400' : 'bg-slate-700'}`} />
                       <span className="text-slate-300 shrink-0">{selectedJob.status === 'failed' ? 'Failed' : 'Finished'}</span>
-                      <span className="text-slate-500 truncate">{selectedJob.finishedAt ? formatTime(selectedJob.finishedAt) : selectedJob.status === 'working' ? `running for ${formatDuration(Date.now() - (selectedJob.startedAt || Date.now()))}…` : '—'}</span>
+                      <span className="text-slate-500 truncate">{selectedJob.finishedAt ? formatTime(selectedJob.finishedAt) : selectedJob.status === 'working' ? `running for ${formatDuration(nowTick - (selectedJob.startedAt || nowTick))}…` : '—'}</span>
                     </div>
                     <div className="flex items-center gap-2">
                       <span className="w-2 h-2 rounded-full bg-indigo-400 shrink-0" />
@@ -1264,7 +1430,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                         {selectedJob.startedAt && selectedJob.finishedAt
                           ? formatDuration(selectedJob.finishedAt - selectedJob.startedAt)
                           : selectedJob.startedAt
-                            ? `${formatDuration(Date.now() - selectedJob.startedAt)} so far`
+                            ? `${formatDuration(nowTick - selectedJob.startedAt)} so far`
                             : '—'}
                       </span>
                     </div>
@@ -1368,7 +1534,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                   <p className="text-[11px] text-slate-500 mb-3">Jobs run in the background; the agent works while you do other things. On Render free the service sleeps after 15 min idle, so long jobs need a keep-alive or Termux — see README. Tap a job to see its timeline, files and tokens.</p>
                   {jobs.length === 0 && !error && <p className="text-xs text-slate-500">No background jobs yet.</p>}
                   <div className="space-y-2">
-                    {jobs.map((j) => (
+                    {jobs.slice(0, 50).map((j) => (
                       <div
                         key={j.id}
                         className="bg-slate-800 border border-slate-700 hover:border-slate-500 rounded-xl px-3 py-2.5 text-xs"
@@ -1396,6 +1562,9 @@ export const Dashboard: React.FC<DashboardProps> = ({ open, onClose, onSelectPro
                       </div>
                     ))}
                   </div>
+                  {jobs.length > 50 && (
+                    <p className="text-[11px] text-slate-500">আরও {String(jobs.length - 50)}টি জব আছে — প্রথম ৫০টি দেখানো হচ্ছে।</p>
+                  )}
                 </>
               )}
             </div>

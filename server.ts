@@ -83,7 +83,7 @@ import { canonicalizePath, canonicalInside } from './server/agent/pathSafety.ts'
 import { createJob, listJobs, getJob, cancelJob, cancelJobsForPairing, startJobWorker, stopJobWorker, flushJobsToCloud, JOB_QUEUE_FULL_MESSAGE, JOB_PAIRING_QUOTA_MESSAGE, MAX_JOB_PROMPT_CHARS, JobDeferredError, referencedJobPairingIds, type Job } from './server/agent/jobs.ts';
 import { mountRouter, routerStatus, routerUsageSummary, flushRouterUsage } from './server/router/index.ts';
 import { agentUsageSummary, lastTurnUsage, byAgentPromptCompletion, flushPersistedUsage } from './server/agent/usage.ts';
-import { addRouterKey, addRouterKeysBulk, removeRouterKey, routerKeyStatus, routerKeyCounts, isRouterKeyVisibleTo, hasAnyConfiguredRouterKey, hasAnyRouterKey, hasOwnRouterKey, type RouterProvider } from './server/router/keys.ts';
+import { addRouterKey, addRouterKeysBulk, isRouterKeyDuplicate, removeRouterKey, routerKeyStatus, routerKeyCounts, isRouterKeyVisibleTo, hasAnyConfiguredRouterKey, hasAnyRouterKey, hasOwnRouterKey, type RouterProvider } from './server/router/keys.ts';
 import { classifyTask } from './server/agent/llmClient.ts';
 import { freeTierEnabled, shouldApplyFreeTierCaps, admitFreeTurn, releaseFreeSlot, ensureFreeTierCapsReady, noteFreeTierOwnerTurnStart, noteFreeTierOwnerTurnEnd, touchFreeTierOwnerTurn, touchFreeSlot, freeTierVisitorStatus, FREE_TIER_MESSAGES } from './server/agent/freeTierCaps.ts';
 import { freeProviderLaneStatus, validateFreeProviderRegistryAtBoot, isFreeTierConfigured } from './server/agent/freeProviders.ts';
@@ -7692,16 +7692,11 @@ service cloud.firestore {
       if (body.keys.length > MAX_KEY_VERIFY_BATCH) {
         return res.status(400).json({ error: `At most ${String(MAX_KEY_VERIFY_BATCH)} keys per batch — split a larger paste into smaller batches.` });
       }
-      // S22-H2: throttle — each row is a sequential live provider call,
-      // so a bulk paste shares the key-test budget (10/min per
-      // pairing/IP, same bucket as test-key and secrets-save).
-      const batchThrottle = batchVerifyThrottleCheck(req, body.keys.length);
-      if (!batchThrottle.allowed) {
-        res.setHeader('Retry-After', String(batchThrottle.retryAfterSeconds));
-        return res.status(429).json({ error: 'Too many key batches — please wait a minute and try again.' });
-      }
-      // S22-H2: abort on client disconnect — requestTimeout = 0 lets the
-      // loop run on after the client leaves, burning quota for nobody.
+      // B13-M1/M10: pre-validate every row (format vs provider,
+      // duplicate-in-pool) BEFORE any live verify, so a re-paste or
+      // a mismatched provider/key pair burns no provider request
+      // and never sends a credential to the wrong provider. Only
+      // rows that will actually verify consume throttle budget.
       let clientGone = false;
       res.on('close', () => { clientGone = true; });
       const topGroup = normalizeKeyGroup(body.group);
@@ -7716,22 +7711,20 @@ service cloud.firestore {
       const rejected: Array<{ index: number; provider: string; hint: string; status: 'exists' | 'failed' | 'unrecognized'; reason: string }> = [];
       const verifiedRows: Array<{ index: number; provider: RouterProvider; rawKey: string; hint: string; projectId?: string; group?: string }> = [];
       const batchSeen = new Set<string>();
+      const candidates: Array<{ index: number; provider: RouterProvider; rawKey: string; hint: string; projectId?: string; group?: string }> = [];
       for (let i = 0; i < body.keys.length; i++) {
-        // S22-H2: the client left — stop verifying and answer nothing.
-        if (clientGone) return;
         const raw = body.keys[i];
         const row = isRecord(raw) ? raw : {};
         const rawKey = strVal(row.key).trim();
         if (!rawKey) continue;
         const hint = rawKey.length <= 8 ? '…' : `${rawKey.slice(0, 4)}…`;
         const explicitProv = strVal(row.provider);
-        const provider = (explicitProv === 'gemini' || explicitProv === 'groq' || explicitProv === 'openrouter')
-          ? explicitProv
-          : detectBatchProvider(rawKey);
-        if (!provider) {
-          rejected.push({ index: i, provider: explicitProv || 'unknown', hint, status: 'unrecognized', reason: 'Unrecognized key format — expected Gemini (AIza…/AQ.…), Groq (gsk_…), or OpenRouter (sk-or-v1-…).' });
+        const detected = detectBatchProvider(rawKey);
+        if (!detected || (explicitProv && explicitProv !== detected)) {
+          rejected.push({ index: i, provider: explicitProv || 'unknown', hint, status: 'unrecognized', reason: detected ? `Key format looks like ${detected}, not ${explicitProv} — it was not sent to the wrong provider.` : 'Unrecognized key format — expected Gemini (AIza…/AQ.…), Groq (gsk_…), or OpenRouter (sk-or-v1-…).' });
           continue;
         }
+        const provider = detected;
         if (batchSeen.has(rawKey)) {
           rejected.push({ index: i, provider, hint, status: 'exists', reason: 'Duplicate key in paste.' });
           continue;
@@ -7747,26 +7740,48 @@ service cloud.firestore {
           rejected.push({ index: i, provider, hint, status: 'failed', reason: rowGroup.reason });
           continue;
         }
-        if (!(await verifyRouterKey(provider, rawKey, testApiKey, googleSub))) {
-          rejected.push({ index: i, provider, hint, status: 'failed', reason: UNVERIFIED_KEY_MESSAGE });
+        if (await isRouterKeyDuplicate(provider, rawKey, ownerKey, googleSub)) {
+          rejected.push({ index: i, provider, hint, status: 'exists', reason: 'This key is already in the pool.' });
           continue;
         }
-        verifiedRows.push({ index: i, provider, rawKey, hint, ...(label.projectId ? { projectId: label.projectId } : {}), ...(rowGroup.group ? { group: rowGroup.group } : {}) });
+        candidates.push({ index: i, provider, rawKey, hint, ...(label.projectId ? { projectId: label.projectId } : {}), ...(rowGroup.group ? { group: rowGroup.group } : {}) });
       }
-      // B02-M6: one bulk add per provider (signed-in = one pool
-      // transaction) instead of a full pool read/write per key.
-      for (const provider of ['gemini', 'groq', 'openrouter'] as RouterProvider[]) {
-        const rows = verifiedRows.filter((r) => r.provider === provider);
-        if (!rows.length) continue;
-        const results = await addRouterKeysBulk(provider, rows.map((r) => ({ value: r.rawKey, projectId: r.projectId, group: r.group })), ownerKey, googleSub);
-        for (const result of results) {
-          const row = rows[result.index];
-          if (result.id) {
-            added.push({ index: row.index, id: result.id, provider, hint: row.hint, ...(row.group ? { group: row.group } : {}) });
-          } else {
-            const msg = result.reason ?? 'rejected';
-            rejected.push({ index: row.index, provider, hint: row.hint, status: msg.includes('already in the pool') ? 'exists' : 'failed', reason: msg });
+      if (candidates.length > 0) {
+        // Union B13-M1/M10 + B02-M6: throttle/loop-cap charged per
+        // key actually verified, verify each, then ONE bulk add per
+        // provider (signed-in = one pool transaction).
+        const batchThrottle = batchVerifyThrottleCheck(req, candidates.length);
+        if (!batchThrottle.allowed) {
+          res.setHeader('Retry-After', String(batchThrottle.retryAfterSeconds));
+          return res.status(429).json({ error: 'Too many key batches — please wait a minute and try again.' });
+        }
+        const releaseVerifyLoop = acquireVerifyLoop(req);
+        if (!releaseVerifyLoop) return res.status(429).json({ error: 'Too many key saves are already running — please wait and try again.' });
+        try {
+          for (const cand of candidates) {
+            if (clientGone) return;
+            if (!(await verifyRouterKey(cand.provider, cand.rawKey, testApiKey, googleSub))) {
+              rejected.push({ index: cand.index, provider: cand.provider, hint: cand.hint, status: 'failed', reason: UNVERIFIED_KEY_MESSAGE });
+              continue;
+            }
+            verifiedRows.push(cand);
           }
+          for (const provider of ['gemini', 'groq', 'openrouter'] as RouterProvider[]) {
+            const rows = verifiedRows.filter((r) => r.provider === provider);
+            if (!rows.length) continue;
+            const results = await addRouterKeysBulk(provider, rows.map((r) => ({ value: r.rawKey, projectId: r.projectId, group: r.group })), ownerKey, googleSub);
+            for (const result of results) {
+              const row = rows[result.index];
+              if (result.id) {
+                added.push({ index: row.index, id: result.id, provider, hint: row.hint, ...(row.group ? { group: row.group } : {}) });
+              } else {
+                const msg = result.reason ?? 'rejected';
+                rejected.push({ index: row.index, provider, hint: row.hint, status: msg.includes('already in the pool') ? 'exists' : 'failed', reason: msg });
+              }
+            }
+          }
+        } finally {
+          releaseVerifyLoop();
         }
       }
       added.sort((a, b) => a.index - b.index);
@@ -7794,6 +7809,18 @@ service cloud.firestore {
       // Phase 4A: verify-on-save — a key that fails verification is
       // rejected with a plain-words error and never enters the pool.
       const clean = key.trim();
+      // B13-M1: format must match the provider (never send a
+      // credential to the wrong provider) and a duplicate is
+      // refused before any live verify burns quota/budget.
+      const detectedSingle = clean.startsWith('AIza') || clean.startsWith('AQ.') ? 'gemini'
+        : clean.startsWith('gsk_') ? 'groq'
+        : clean.startsWith('sk-or-v1-') ? 'openrouter' : null;
+      if (!detectedSingle || detectedSingle !== provider) {
+        return res.status(400).json({ error: detectedSingle ? `Key format looks like ${detectedSingle}, not ${provider} — it was not sent to the wrong provider.` : 'Unrecognized key format — expected Gemini (AIza…/AQ.…), Groq (gsk_…), or OpenRouter (sk-or-v1-…).' });
+      }
+      if (await isRouterKeyDuplicate(provider, clean, ownerKey, googleSub)) {
+        return res.status(400).json({ error: 'This key is already in the pool.' });
+      }
       // R2P1-S22-M1: the single-key path shares the key-test budget
       // (10/min per pairing/IP, same bucket as the batch and
       // secrets-save paths) — each save is one sequential live
@@ -7806,10 +7833,25 @@ service cloud.firestore {
         res.setHeader('Retry-After', String(singleThrottle.retryAfterSeconds));
         return res.status(429).json({ error: 'Too many key saves — please wait a minute and try again.' });
       }
-      if (!(await verifyRouterKey(provider, clean, testApiKey, googleSub))) {
-        return res.status(400).json({ error: UNVERIFIED_KEY_MESSAGE });
+      // B13-M10: single adds also draw from the shared 120/min
+      // batch verify budget, so single+batch combined cannot exceed
+      // it; and the verify loop is concurrency-capped like secrets.
+      const sharedThrottle = batchVerifyThrottleCheck(req, 1);
+      if (!sharedThrottle.allowed) {
+        res.setHeader('Retry-After', String(sharedThrottle.retryAfterSeconds));
+        return res.status(429).json({ error: 'Too many key saves — please wait a minute and try again.' });
       }
-      const { id } = await addRouterKey(provider, clean, label.projectId, ownerKey, grp.group, googleSub);
+      const releaseSingleVerify = acquireVerifyLoop(req);
+      if (!releaseSingleVerify) return res.status(429).json({ error: 'Too many key saves are already running — please wait and try again.' });
+      let id: string;
+      try {
+        if (!(await verifyRouterKey(provider, clean, testApiKey, googleSub))) {
+          return res.status(400).json({ error: UNVERIFIED_KEY_MESSAGE });
+        }
+        ({ id } = await addRouterKey(provider, clean, label.projectId, ownerKey, grp.group, googleSub));
+      } finally {
+        releaseSingleVerify();
+      }
       // R2P2 S04 L6: seed/refresh the catalog for the new provider.
       scheduleCatalogRefreshAfterKeyAdd(ownerKey, googleSub);
       res.json({ success: true, id });
@@ -7833,7 +7875,7 @@ service cloud.firestore {
   // Persisted per-turn ledger (data/agent-usage.json). Public since the
   // server lock was removed 2026-12-05.
   // Cost is always $0.00 — free tiers only (Gemini + Groq + OpenRouter).
-  app.get('/api/agent-usage', toAsyncHandler(async (req, res) => { res.json(await agentUsageSummary(ownerKeyForPairing(resolvePairingId(req)))); }));
+  app.get('/api/agent-usage', toAsyncHandler(async (req, res) => { res.json(await agentUsageSummary(ownerKeyForPairing(resolvePairingId(req)), await googleSubForRequest(req))); }));
 
   // ---- Memory / chats / projects / backup / lessons ------------------------
   // S18-H3: memory is per-pairing — read/write only the caller's file.
