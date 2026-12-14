@@ -81,10 +81,10 @@ import { canonicalizePath, canonicalInside } from './server/agent/pathSafety.ts'
 import { createJob, listJobs, getJob, cancelJob, cancelJobsForPairing, startJobWorker, stopJobWorker, JOB_QUEUE_FULL_MESSAGE, JOB_PAIRING_QUOTA_MESSAGE, MAX_JOB_PROMPT_CHARS, JobDeferredError, referencedJobPairingIds, type Job } from './server/agent/jobs.ts';
 import { mountRouter, routerStatus, routerUsageSummary } from './server/router/index.ts';
 import { agentUsageSummary, lastTurnUsage, byAgentPromptCompletion, flushPersistedUsage } from './server/agent/usage.ts';
-import { addRouterKey, removeRouterKey, routerKeyStatus, routerKeyCounts, isRouterKeyVisibleTo, hasAnyConfiguredRouterKey, hasAnyRouterKey, hasOwnRouterKey, type RouterProvider } from './server/router/keys.ts';
+import { addRouterKey, addRouterKeysBulk, removeRouterKey, routerKeyStatus, routerKeyCounts, isRouterKeyVisibleTo, hasAnyConfiguredRouterKey, hasAnyRouterKey, hasOwnRouterKey, type RouterProvider } from './server/router/keys.ts';
 import { classifyTask } from './server/agent/llmClient.ts';
 import { freeTierEnabled, shouldApplyFreeTierCaps, admitFreeTurn, releaseFreeSlot, ensureFreeTierCapsReady, noteFreeTierOwnerTurnStart, noteFreeTierOwnerTurnEnd, touchFreeTierOwnerTurn, touchFreeSlot, freeTierVisitorStatus, FREE_TIER_MESSAGES } from './server/agent/freeTierCaps.ts';
-import { freeProviderLaneStatus } from './server/agent/freeProviders.ts';
+import { freeProviderLaneStatus, validateFreeProviderRegistryAtBoot, isFreeTierConfigured } from './server/agent/freeProviders.ts';
 import { recordKeySuccess, recordKeyFailure, normalizeKeyGroup, isKeyUsable, reserveDailyUse, refundDailyUse, setProjectId, setKeyGroup } from './server/agent/keyState.ts';
 export { normalizeKeyGroup } from './server/agent/keyState.ts';
 import {
@@ -1826,6 +1826,7 @@ export async function startServer() {
       const status = freeTierVisitorStatus({ pairingId: null, ip: null, uid: null });
       return res.json({
         freeTierAvailable: false,
+        freeTierBusy: false,
         dailyLimit: status.dailyLimit,
         remainingToday: status.remainingToday,
         resetsAt: status.resetsAt,
@@ -1855,20 +1856,16 @@ export async function startServer() {
     const status = freeTierVisitorStatus({ pairingId, ip: req.ip ?? null, uid });
     res.json({
       freeTierAvailable: status.available,
+      freeTierBusy: status.busy,
       dailyLimit: status.dailyLimit,
       remainingToday: status.remainingToday,
       resetsAt: status.resetsAt,
-      // Secret-free lane labels (id/label/availability/train flag
-      // only — never keys, env names, or counts that imply a user
-      // key). Lets the UI disclose e.g. Kilo's train-on-prompts.
+      // B11-L4: only train-on-prompts labels are public (UI
+      // disclosure); lane ids/availability/configured set stay
+      // server-side.
       freeTierLanes: freeProviderLaneStatus()
-        .filter((lane) => lane.configured)
-        .map((lane) => ({
-          id: lane.id,
-          label: lane.label,
-          available: lane.available,
-          trainOnPrompts: lane.trainOnPrompts,
-        })),
+        .filter((lane) => lane.configured && lane.trainOnPrompts)
+        .map((lane) => ({ label: lane.label, trainOnPrompts: true })),
     });
   }));
   app.post('/api/auth/unpair', toAsyncHandler(async (req, res) => {
@@ -2051,7 +2048,7 @@ export async function startServer() {
       // a functionally degraded instance is visible, not just 'ok'.
       role: serviceRole,
       workerConfigured: Boolean(process.env.WORKER_URL),
-      freeTierEnabled: !/^(0|false|off|no)$/i.test((process.env.FREE_TIER_ENABLED || '').trim()),
+      freeTierEnabled: freeTierEnabled() && isFreeTierConfigured(),
       timestamp: Date.now(),
     });
   }));
@@ -2624,7 +2621,7 @@ export async function startServer() {
         );
         if (!access.ok) {
           refuseForeignChat(res);
-          return false;
+          clearInterval(heartbeat); return false;
         }
         pairingId = access.pairingId;
         return true;
@@ -2642,8 +2639,10 @@ export async function startServer() {
         const useFreeLanesOptIn = parsed.useFreeLanes === true;
         // A01-L8: env keys are the owner's, not the visitor's own —
         // they count as own keys only for the owner himself.
-        let hasOwnKeys = clientKeys.some((k) => k.isActive && typeof k.apiKey === 'string' && k.apiKey.trim() !== '')
-          || (isOwner && Boolean(process.env.GEMINI_API_KEY) && parsed.preferOnlyCustomKeys !== true);
+        // B11-M1: client-sent presence alone is not usable — dead
+        // browser keys must not deny free lanes. Usability is
+        // probed below (keyState + server stores).
+        let hasOwnKeys = (isOwner && Boolean(process.env.GEMINI_API_KEY) && parsed.preferOnlyCustomKeys !== true);
         if (!isOwner) {
           let bearerInvalid = false;
           if (bearerToken) {
@@ -2672,6 +2671,12 @@ export async function startServer() {
             }
           }
           if (!hasOwnKeys && !isAdmin && !eligibilityUnknown && !useFreeLanesOptIn) {
+            for (const k of clientKeys) {
+              if (!k.isActive || typeof k.apiKey !== 'string' || !k.apiKey.trim()) continue;
+              if (await isKeyUsable(k.provider, k.apiKey.trim(), uid).catch(() => false)) { hasOwnKeys = true; break; }
+            }
+          }
+          if (!hasOwnKeys && !isAdmin && !eligibilityUnknown && !useFreeLanesOptIn) {
             try {
               // USABLE (selectable now) keys count, not merely
               // configured: a signed-in user whose keys are all
@@ -2697,7 +2702,7 @@ export async function startServer() {
         if (eligibilityUnknown && !isOwner && !isAdmin && (!hasOwnKeys || useFreeLanesOptIn)) {
           res.setHeader('Retry-After', '30');
           res.status(503).json({ success: false, error: 'Could not verify eligibility — please try again in a moment.', retryAfterSeconds: 30 });
-          return;
+          clearInterval(heartbeat); return;
         }
         if (!eligibilityUnknown && shouldApplyFreeTierCaps({ enabled: true, isOwner, isAdmin, hasOwnKeys, useFreeLanesOptIn })) {
           if (!pairingId) {
@@ -2708,11 +2713,11 @@ export async function startServer() {
             if ('throttled' in minted) {
               res.setHeader('Retry-After', '120');
               res.status(429).json({ success: false, error: FREE_TIER_MESSAGES.FREE_TIER_BUSY.bn, code: 'FREE_TIER_BUSY', messageBn: FREE_TIER_MESSAGES.FREE_TIER_BUSY.bn, messageEn: FREE_TIER_MESSAGES.FREE_TIER_BUSY.en, retryAfterSeconds: 120 });
-              return;
+              clearInterval(heartbeat); return;
             }
             pairingId = minted.pairingId;
           }
-          if (!(await checkSessionAccess())) return;
+          if (!(await checkSessionAccess())) { clearInterval(heartbeat); return; }
           const isBuild = (parsed.mode || '').toLowerCase() === 'coding'
             || classifyTask(lastUserPromptText(parsed.messages)) === 'coding';
           freeAdmissionIsBuild = isBuild;
@@ -2720,7 +2725,7 @@ export async function startServer() {
           if (!capsReady) {
             res.setHeader('Retry-After', '120');
             res.status(429).json({ success: false, error: FREE_TIER_MESSAGES.FREE_TIER_UPSTREAM_DOWN.bn, code: 'FREE_TIER_UPSTREAM_DOWN', messageBn: FREE_TIER_MESSAGES.FREE_TIER_UPSTREAM_DOWN.bn, messageEn: FREE_TIER_MESSAGES.FREE_TIER_UPSTREAM_DOWN.en, retryAfterSeconds: 120 });
-            return;
+            clearInterval(heartbeat); return;
           }
           const admission = admitFreeTurn({ pairingId, ip: req.ip, uid, isBuild });
           if (!admission.ok) {
@@ -2733,13 +2738,13 @@ export async function startServer() {
               messageEn: admission.messageEn,
               retryAfterSeconds: admission.retryAfterSeconds,
             });
-            return;
+            clearInterval(heartbeat); return;
           }
           freeSlotId = admission.slotId ?? null;
         } else if (isOwner || isAdmin) {
           // Session check first: tracking the owner turn before a
           // 403 return would leak the owner-active count.
-          if (!(await checkSessionAccess())) return;
+          if (!(await checkSessionAccess())) { clearInterval(heartbeat); return; }
           // Owner priority + awake accounting (R04 §3/§4): free
           // builds are not admitted beside an owner turn.
           noteFreeTierOwnerTurnStart();
@@ -2753,7 +2758,7 @@ export async function startServer() {
         if (ownerTurnTracked) noteFreeTierOwnerTurnEnd();
         res.setHeader('Retry-After', '30');
         res.status(429).json({ success: false, error: 'Too many chat turns are already running — please wait for one to finish and try again.', retryAfterSeconds: 30 });
-        return;
+        clearInterval(heartbeat); return;
       }
       // F9 legacy→pairing migration for the already-signed-in user
       // (2026-12-06): a browser that signed in before the mint holds
@@ -7513,6 +7518,7 @@ service cloud.firestore {
       };
       const added: Array<{ index: number; id: string; provider: RouterProvider; hint: string; group?: string }> = [];
       const rejected: Array<{ index: number; provider: string; hint: string; status: 'exists' | 'failed' | 'unrecognized'; reason: string }> = [];
+      const verifiedRows: Array<{ index: number; provider: RouterProvider; rawKey: string; hint: string; projectId?: string; group?: string }> = [];
       const batchSeen = new Set<string>();
       for (let i = 0; i < body.keys.length; i++) {
         // S22-H2: the client left — stop verifying and answer nothing.
@@ -7549,20 +7555,26 @@ service cloud.firestore {
           rejected.push({ index: i, provider, hint, status: 'failed', reason: UNVERIFIED_KEY_MESSAGE });
           continue;
         }
-        try {
-          const { id } = await addRouterKey(provider, rawKey, label.projectId, ownerKey, rowGroup.group, googleSub);
-          added.push({ index: i, id, provider, hint, ...(rowGroup.group ? { group: rowGroup.group } : {}) });
-        } catch (err: unknown) {
-          const msg = errMsg(err);
-          rejected.push({
-            index: i,
-            provider,
-            hint,
-            status: msg.includes('already in the pool') ? 'exists' : 'failed',
-            reason: msg,
-          });
+        verifiedRows.push({ index: i, provider, rawKey, hint, ...(label.projectId ? { projectId: label.projectId } : {}), ...(rowGroup.group ? { group: rowGroup.group } : {}) });
+      }
+      // B02-M6: one bulk add per provider (signed-in = one pool
+      // transaction) instead of a full pool read/write per key.
+      for (const provider of ['gemini', 'groq', 'openrouter'] as RouterProvider[]) {
+        const rows = verifiedRows.filter((r) => r.provider === provider);
+        if (!rows.length) continue;
+        const results = await addRouterKeysBulk(provider, rows.map((r) => ({ value: r.rawKey, projectId: r.projectId, group: r.group })), ownerKey, googleSub);
+        for (const result of results) {
+          const row = rows[result.index];
+          if (result.id) {
+            added.push({ index: row.index, id: result.id, provider, hint: row.hint, ...(row.group ? { group: row.group } : {}) });
+          } else {
+            const msg = result.reason ?? 'rejected';
+            rejected.push({ index: row.index, provider, hint: row.hint, status: msg.includes('already in the pool') ? 'exists' : 'failed', reason: msg });
+          }
         }
       }
+      added.sort((a, b) => a.index - b.index);
+      rejected.sort((a, b) => a.index - b.index);
       // R2P2 S04 L6: a newly added provider's models must appear
       // without waiting for boot / 24 h / manual refresh (debounced).
       if (added.length) scheduleCatalogRefreshAfterKeyAdd(ownerKey, googleSub);
@@ -9706,6 +9718,7 @@ service cloud.firestore {
   // the Firestore mirror in the background; the chat route awaits
   // the same promise before admission, so a slow hydrate delays
   // only the first free turn, never boot or the owner path.
+  validateFreeProviderRegistryAtBoot();
   if (freeTierEnabled()) void ensureFreeTierCapsReady();
 
   wireNexusScheduler();

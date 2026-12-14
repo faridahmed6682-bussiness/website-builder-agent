@@ -2589,6 +2589,7 @@ async function execBuildPage(args: ToolArgs, execCtx?: LiveExecCtx): Promise<Too
   }
   try {
     const { text, model } = await chatOnce({
+      ownerKey: ownerKeyForPairing(execCtx?.pairingId ?? null),
       system: 'You are a web designer. Output ONLY a complete single-file HTML page (inline CSS, no external files) for the request below. No markdown fences, no explanation.',
       user: description,
       chain: codingChain(),

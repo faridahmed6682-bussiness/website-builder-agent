@@ -42,6 +42,8 @@ export function isFreeTierCode(value: unknown): value is FreeTierCode {
 
 export interface FreeTierStatus {
   available: boolean;
+  /** Slot busy right now (available stays true; retry shortly). */
+  busy?: boolean;
   /** Labels of live lanes that may train on prompts (server-sent). */
   trainingLanes?: string[];
   /** Free messages per day for this visitor, when the server says. */
@@ -83,8 +85,11 @@ export function parseFreeTierStatus(payload: unknown): FreeTierStatus | null {
   const trainingLanes = lanesRaw
     .filter((l): l is Record<string, unknown> => isRecord(l) && l.trainOnPrompts === true && typeof l.label === 'string')
     .map((l) => l.label as string);
+  const busy = typeof src.freeTierBusy === 'boolean' ? src.freeTierBusy
+    : typeof src.busy === 'boolean' ? src.busy : undefined;
   return {
     available,
+    ...(busy !== undefined ? { busy } : {}),
     ...(trainingLanes.length ? { trainingLanes } : {}),
     ...(dailyLimit !== undefined ? { dailyLimit } : {}),
     ...(remainingToday !== undefined ? { remainingToday } : {}),

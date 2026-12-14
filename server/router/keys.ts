@@ -25,11 +25,11 @@
 import fs from 'fs/promises';
 import path from 'path';
 import crypto from 'crypto';
-import { classifyRateLimit, limitLabel, parseRetryAfter, type RateLimitKind } from '../agent/modelChain.ts';
+import { classifyRateLimit, limitLabel, nextMidnightPacificMs, parseRetryAfter, type RateLimitKind } from '../agent/modelChain.ts';
 import { isOwnerPairing } from '../agent/pairingRegistry.ts';
 import { disableKey, getKeyState, getKeyLease, isKeyOverDailyBudget, isProjectOverDailyBudget, isProviderOverDailyBudget, dailyBudgetFor, isPermanentInvalidKeyError, recordKeyFailure, recordKeySuccess, setProjectId, setKeyGroup, normalizeKeyGroup, INVALID_KEY_MESSAGE, type KeyStateView } from '../agent/keyState.ts';
 import { scrubKeyMaterial } from '../agent/keyScrub.ts';
-import { addKeysToPool, deletePoolKey, readPoolKeysForCall, listMaskedPool, isKeyPoolReadFailed, KEY_POOL_READ_FAILED_CODE, USER_KEY_PROVIDERS, type UserKeyProvider, type PoolKeyForCall } from '../agent/userKeyPools.ts';
+import { addKeysToPool, deletePoolKey, readPoolKeysForCall, listMaskedPool, isKeyPoolReadFailed, isKeyPoolDocInvalid, KEY_POOL_READ_FAILED_CODE, USER_KEY_PROVIDERS, type UserKeyProvider, type PoolKeyForCall } from '../agent/userKeyPools.ts';
 import { envProviderKeys, cleanEnvKeyValue } from '../agent/envKeys.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -147,6 +147,9 @@ function storedDashboardEntries(parsed: unknown): StoredDashboardKey[] | null {
 // — the same pattern jobs.ts already uses.
 let keysLoadPromise: Promise<void> | null = null;
 
+function stableEnvKeyId(provider: RouterProvider, value: string): string {
+  return `${provider}-env-${crypto.createHash('sha256').update(value).digest('hex').slice(0, 12)}`;
+}
 function syncEnvKeys(): void {
   // Env lists are re-read on every load: tests/proofs (and a dashboard
   // env edit + wake) set them after first import; the cached pool must
@@ -159,7 +162,7 @@ function syncEnvKeys(): void {
     for (const value of wanted) {
       if (keys.some((k) => k.provider === provider && k.key === value && (k.addedBy == null || k.addedBy === 'legacy') && !k.googleSub)) continue;
       keys.push({
-        id: `${provider}-env-${String(keys.filter((k) => k.provider === provider).length + 1)}`,
+        id: stableEnvKeyId(provider, value),
         provider,
         name: `${provider} key ${String(keys.filter((k) => k.provider === provider).length + 1)} (env)`,
         key: value,
@@ -174,7 +177,9 @@ function syncEnvKeys(): void {
 
 async function loadKeys(): Promise<void> {
   if (keysLoaded) { syncEnvKeys(); return; }
-  if (!keysLoadPromise) keysLoadPromise = doLoadKeys();
+  if (!keysLoadPromise) {
+    keysLoadPromise = doLoadKeys().catch((e: unknown) => { keysLoadPromise = null; throw e; });
+  }
   await keysLoadPromise;
   syncEnvKeys();
 }
@@ -232,28 +237,28 @@ interface SecretsPoolEntry {
   googleSub?: string | null;
 }
 
-let secretsPoolCache: { mtimeMs: number; size: number; entries: SecretsPoolEntry[] } | null = null;
+let secretsPoolCache: { hash: string; entries: SecretsPoolEntry[] } | null = null;
 async function readSecretsPool(): Promise<SecretsPoolEntry[]> {
   try {
     const stat = await fs.stat(SECRETS_FILE).catch(() => null);
-    if (stat && secretsPoolCache && secretsPoolCache.mtimeMs === stat.mtimeMs && secretsPoolCache.size === stat.size) {
-      return secretsPoolCache.entries;
-    }
+    if (stat && stat.size > 4_000_000) { console.error('[router-keys] .secrets.json too large — ignoring'); return []; }
     const raw = await fs.readFile(SECRETS_FILE, 'utf-8');
+    const hash = crypto.createHash('sha256').update(raw).digest('hex');
+    if (secretsPoolCache && secretsPoolCache.hash === hash) return secretsPoolCache.entries;
     const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    const entries = parsed.flatMap((item): SecretsPoolEntry[] => {
+    if (!Array.isArray(parsed)) { console.error('[router-keys] .secrets.json is not an array — ignoring (file preserved)'); return []; }
+    const entries = parsed.slice(0, 1000).flatMap((item): SecretsPoolEntry[] => {
       if (typeof item !== 'object' || item === null) return [];
       const k = item as Record<string, unknown>;
       if (k.provider !== 'gemini' && k.provider !== 'groq' && k.provider !== 'openrouter') return [];
       if (typeof k.apiKey !== 'string') return [];
       const apiKey = k.apiKey.trim();
-      if (!apiKey || k.isActive === false || k.id === 'env-freellmapi' || apiKey === ROUTER_API_KEY) {
+      if (!apiKey || apiKey.length > 4096 || k.isActive === false || k.id === 'env-freellmapi' || apiKey === ROUTER_API_KEY) {
         return [];
       }
       const normGroup = normalizeKeyGroup(k.group);
       return [{
-        id: typeof k.id === 'string' ? k.id : '',
+        id: typeof k.id === 'string' && k.id ? k.id : `secrets-${k.provider}-${crypto.createHash('sha256').update(apiKey).digest('hex').slice(0, 12)}`,
         provider: k.provider,
         apiKey,
         name: typeof k.name === 'string' ? k.name : undefined,
@@ -264,9 +269,10 @@ async function readSecretsPool(): Promise<SecretsPoolEntry[]> {
         googleSub: typeof k.googleSub === 'string' ? k.googleSub : null,
       }];
     });
-    if (stat) secretsPoolCache = { mtimeMs: stat.mtimeMs, size: stat.size, entries };
+    secretsPoolCache = { hash, entries };
     return entries;
-  } catch {
+  } catch (e) {
+    if (!isEnoent(e)) console.error('[router-keys] Could not read .secrets.json — secrets keys unavailable this read (file preserved):', e);
     return [];
   }
 }
@@ -280,6 +286,12 @@ const secretsUses = new Map<string, number>();
 // reported as `limited` in routerKeyStatus, like the router pool's
 // `invalidKey` flag. Cleared by a later success.
 const secretsInvalidKey = new Set<string>();
+function pruneSecretsRuntime(): void {
+  for (const m of [secretsCooldownUntil, secretsUses]) {
+    while (m.size > 2000) m.delete(m.keys().next().value as string);
+  }
+  while (secretsInvalidKey.size > 2000) secretsInvalidKey.delete(secretsInvalidKey.values().next().value as string);
+}
 
 // ---------------------------------------------------------------------------
 // Phase 2: persisted key state (server/agent/keyState.ts)
@@ -390,7 +402,7 @@ export async function hasAnyRouterKey(leaseHolder?: string, ownerKey?: string, g
     try {
       if ((await listRouterKeys(p, { leaseHolder, ownerKey, googleSub, poolCache, excludeEnv: opts?.excludeEnv })).length > 0) return true;
     } catch (err) {
-      if (isKeyPoolReadFailed(err)) {
+      if (isKeyPoolReadFailed(err) || isKeyPoolDocInvalid(err)) {
         if (!poolReadFailed) poolReadFailed = err;
         continue;
       }
@@ -439,9 +451,10 @@ export async function hasOwnRouterKey(ownerKey: string, googleSub?: string | nul
     let poolReadFailed: unknown = null;
     for (const provider of USER_KEY_PROVIDERS) {
       try {
-        if ((await readPoolKeysForCall(googleSub, provider)).length > 0) return true;
+        // Configured presence incl. disabled/undecryptable (B02-M2).
+        if ((await listMaskedPool(googleSub, provider)).length > 0) return true;
       } catch (err) {
-        if (isKeyPoolReadFailed(err)) {
+        if (isKeyPoolReadFailed(err) || isKeyPoolDocInvalid(err)) {
           if (!poolReadFailed) poolReadFailed = err;
           continue;
         }
@@ -482,10 +495,14 @@ export async function hasAnyConfiguredRouterKey(opts?: { ownerKey?: string; goog
       // (same googleSub only, mirroring listRouterKeys) — the gate
       // has just read these docs, so re-reading them uncached doubled
       // Firestore reads on every exhausted-pool turn.
-      const rows = opts.poolCache && opts.poolCache.googleSub === opts.googleSub
-        ? await opts.poolCache.read(provider as RouterProvider)
-        : await readPoolKeysForCall(opts.googleSub, provider);
-      if (rows.length > 0) return true;
+      try {
+        if (opts.poolCache && opts.poolCache.googleSub === opts.googleSub
+          && (await opts.poolCache.read(provider as RouterProvider)).length > 0) return true;
+        if ((await listMaskedPool(opts.googleSub, provider)).length > 0) return true;
+      } catch (err) {
+        if (isKeyPoolReadFailed(err) || isKeyPoolDocInvalid(err)) continue;
+        throw err;
+      }
     }
   }
   return false;
@@ -519,8 +536,13 @@ async function doLoadKeys(): Promise<void> {
     if (!key || seen.has(seenKey)) return;
     seen.add(seenKey);
     const normGroup = normalizeKeyGroup(group);
+    let uniqueId = source === 'env' ? stableEnvKeyId(provider, key)
+      : id || `${provider}-${source}-${crypto.createHash('sha256').update(`${namespace}:${key}`).digest('hex').slice(0, 12)}`;
+    if (next.some((k) => k.id === uniqueId)) {
+      uniqueId = `${uniqueId}-${crypto.createHash('sha256').update(`${namespace}:${provider}:${key}`).digest('hex').slice(0, 8)}`;
+    }
     next.push({
-      id: id || `${provider}-${source}-${String(next.filter((k) => k.provider === provider).length + 1)}`,
+      id: uniqueId,
       provider,
       name: `${provider} key ${String(next.filter((k) => k.provider === provider).length + 1)} (${source})`,
       key,
@@ -641,7 +663,9 @@ async function recoverDashboardLoad(): Promise<void> {
     return;
   }
   for (const s of stored) {
-    if (keys.some((k) => k.key === s.key)) continue;
+    const ns = s.googleSub ? `g:${s.googleSub}` : s.addedBy && s.addedBy !== 'legacy' ? `p:${s.addedBy}` : '';
+    const nsOf = (k: RouterKey): string => k.googleSub ? `g:${k.googleSub}` : k.addedBy && k.addedBy !== 'legacy' ? `p:${k.addedBy}` : '';
+    if (keys.some((k) => k.provider === s.provider && k.key === s.key && nsOf(k) === ns)) continue;
     const normGroup = normalizeKeyGroup(s.group);
     const entry: RouterKey = {
       id: s.id && !keys.some((k) => k.id === s.id)
@@ -745,7 +769,49 @@ async function saveDashboardKeysNow(): Promise<void> {
  * shared JSON file, and the returned id is `pool-<provider>-<keyId>` —
  * so a signed-in user's Keys-tab adds land in their own pool, and a
  * signed-out add keeps the old JSON path exactly as before. */
+let keyMutationQueue: Promise<unknown> = Promise.resolve();
+function serialiseKeyMutation<T>(fn: () => Promise<T>): Promise<T> {
+  const run = keyMutationQueue.then(fn, fn);
+  keyMutationQueue = run.then(() => undefined, () => undefined);
+  return run;
+}
 export async function addRouterKey(provider: RouterProvider, key: string, projectId?: string, addedBy?: string | null, group?: string, googleSub?: string | null): Promise<{ id: string }> {
+  return serialiseKeyMutation(() => addRouterKeyInner(provider, key, projectId, addedBy, group, googleSub));
+}
+/** Bulk add: one pool transaction per provider (B02-M6). Signed-in
+ * path batches through addKeysToPool once; JSON path adds serially. */
+export interface BulkAddEntry { value: string; projectId?: string; group?: string }
+export interface BulkAddResult { index: number; id?: string; reason?: string }
+/** B02-M6: bulk add — signed-in path is ONE pool transaction per
+ * provider (not one read/decrypt/write per key); JSON path stays
+ * serial through the mutation queue. Per-entry results preserved. */
+export async function addRouterKeysBulk(provider: RouterProvider, entries: BulkAddEntry[], addedBy?: string | null, googleSub?: string | null): Promise<BulkAddResult[]> {
+  const clean = entries.slice(0, 100).map((e) => ({ ...e, value: (e.value || '').trim() }));
+  if (googleSub) {
+    const { added, rejected } = await addKeysToPool(googleSub, provider as UserKeyProvider,
+      clean.map((e) => ({ key: e.value, name: `${provider} key (dashboard)`, ...(e.projectId ? { projectId: e.projectId } : {}), ...(e.group ? { group: e.group } : {}) })));
+    const addedByHint = new Map<string, string[]>();
+    for (const a of added) { const q = addedByHint.get(a.hint) ?? []; q.push(a.id); addedByHint.set(a.hint, q); }
+    const rejectedByHint = new Map<string, string[]>();
+    for (const r of rejected) { const q = rejectedByHint.get(r.hint) ?? []; q.push(r.reason); rejectedByHint.set(r.hint, q); }
+    return clean.map((e, index) => {
+      const hint = e.value.length > 8 ? `${e.value.slice(0, 4)}…` : '…';
+      const id = addedByHint.get(hint)?.shift();
+      if (id) return { index, id };
+      const reason = rejectedByHint.get(hint)?.shift() ?? 'This key is already in the pool.';
+      return { index, reason };
+    });
+  }
+  const results: BulkAddResult[] = [];
+  for (let index = 0; index < clean.length; index++) {
+    try {
+      const { id } = await addRouterKey(provider, clean[index].value, clean[index].projectId, addedBy, clean[index].group, null);
+      results.push({ index, id });
+    } catch (e) { results.push({ index, reason: e instanceof Error ? e.message : 'rejected' }); }
+  }
+  return results;
+}
+async function addRouterKeyInner(provider: RouterProvider, key: string, projectId?: string, addedBy?: string | null, group?: string, googleSub?: string | null): Promise<{ id: string }> {
   await loadKeys();
   const clean = (key || '').trim();
   if (!clean) throw new Error('Key is empty.');
@@ -838,6 +904,9 @@ export async function addRouterKey(provider: RouterProvider, key: string, projec
  * signed-out caller can never delete a pool key); a JSON-pool key stamped
  * with a googleSub can only be deleted by that same account. */
 export async function removeRouterKey(id: string, callerOwnerKey?: string | null, googleSub?: string | null): Promise<'ok' | 'not-found' | 'forbidden'> {
+  return serialiseKeyMutation(() => removeRouterKeyInner(id, callerOwnerKey, googleSub));
+}
+async function removeRouterKeyInner(id: string, callerOwnerKey?: string | null, googleSub?: string | null): Promise<'ok' | 'not-found' | 'forbidden'> {
   await loadKeys();
   if (id.startsWith('pool-')) {
     // id shape: pool-<provider>-<poolKeyId>, poolKeyId = 'key-<16 hex>'
@@ -874,7 +943,9 @@ export async function removeRouterKey(id: string, callerOwnerKey?: string | null
   // ANY pairing, so the pairing check must not veto its own delete
   // (mirrors isCallersOwn in mergeSecretsSave).
   const googleOwner = Boolean(key.googleSub) && googleSub === key.googleSub;
-  if (!googleOwner && caller !== 'legacy' && owner !== caller) return 'forbidden';
+  // B02-H1: bare 'legacy' (cookie-less) owns nothing. Owner pairing
+  // may delete unstamped/any JSON key; others only their own stamp.
+  if (!googleOwner && !isOwnerPairing(caller) && !(owner !== null && owner !== 'legacy' && owner === caller)) return 'forbidden';
   keys.splice(idx, 1);
   try {
     await saveDashboardKeys();
@@ -936,7 +1007,11 @@ export async function listRouterKeys(provider: RouterProvider, opts?: { leaseHol
     if (!visibleForCaller(k)) continue;
     if (seen.has(k.key)) continue;
     seen.add(k.key);
-    out.push({ ...k });
+    const overlay = await persistedOverlay(k.provider, k.key, {
+      cooldownUntil: k.cooldownUntil, uses: k.uses, invalid: k.invalidKey === true,
+    }, k.googleSub ?? undefined);
+    out.push({ ...k, cooldownUntil: overlay.cooldownUntil, limitKind: overlay.limitKind ?? k.limitKind,
+      lastError: overlay.lastError ?? k.lastError, invalidKey: overlay.invalidKey || undefined, uses: overlay.uses });
   }
   for (const s of (await readSecretsPool()).filter((x) => x.provider === provider)) {
     if (!visibleForCaller({ id: s.id, source: 'secrets', addedBy: s.addedBy ?? null, googleSub: s.googleSub ?? null })) continue;
@@ -1106,6 +1181,7 @@ function interleaveByGroup(
 }
 
 export async function recordRouterKeyFailure(keyId: string, status?: number, retryAfter?: string | null, message?: string | null, googleSub?: string | null, keyValue?: string): Promise<void> {
+  pruneSecretsRuntime();
   await loadKeys();
   // Owner namespace for the persisted health state: the key's own
   // Firebase uid when known (dashboard/secrets stamp, or the pool id's
@@ -1128,7 +1204,7 @@ export async function recordRouterKeyFailure(keyId: string, status?: number, ret
     const provider = keyId.slice('pool-'.length).split('-')[0];
     return provider === 'gemini' || provider === 'groq' || provider === 'openrouter' ? provider : null;
   };
-  const k = keys.find((x) => x.id === keyId);
+  const k = keys.find((x) => x.id === keyId && (keyValue === undefined || x.key === keyValue));
   if (!k) {
     // Secrets-pool key (not in the router pool): record the cooldown in the
     // secrets runtime map so selection skips it until the cooldown passes.
@@ -1142,7 +1218,7 @@ export async function recordRouterKeyFailure(keyId: string, status?: number, ret
       // Phase 2: persist through the unified store (same value, any pool
       // id → one entry). A failed persist must never break the chat path —
       // the in-memory park above is already set.
-      const s = (await readSecretsPool()).find((x) => x.id === keyId);
+      const s = (await readSecretsPool()).find((x) => x.id === keyId && (keyValue === undefined || x.apiKey === keyValue));
       if (s) {
         // recordKeyFailure FIRST (counters + lastUsedAt for prune
         // accounting), then disableKey — disableKey alone doesn't update
@@ -1159,10 +1235,7 @@ export async function recordRouterKeyFailure(keyId: string, status?: number, ret
     if (status === 429) {
       const kind = classifyRateLimit(status, message);
       if (kind === 'rpd') {
-        const now = new Date();
-        const pt = new Date(now.toLocaleString('en-US', { timeZone: 'America/Los_Angeles' }));
-        const msToMidnight = (24 * 60 * 60 * 1000) - ((pt.getHours() * 3600 + pt.getMinutes() * 60 + pt.getSeconds()) * 1000 + pt.getMilliseconds());
-        secretsCooldownUntil.set(keyId, Date.now() + Math.max(msToMidnight, 60_000));
+        secretsCooldownUntil.set(keyId, Math.max(nextMidnightPacificMs(), Date.now() + 60_000));
       } else {
         // parseRetryAfter (not parseInt): an HTTP-date Retry-After parses
         // as NaN under parseInt and silently fell back to the 65 s floor.
@@ -1172,7 +1245,7 @@ export async function recordRouterKeyFailure(keyId: string, status?: number, ret
     } else {
       secretsCooldownUntil.set(keyId, Date.now() + 60_000);
     }
-    const s = (await readSecretsPool()).find((x) => x.id === keyId);
+    const s = (await readSecretsPool()).find((x) => x.id === keyId && (keyValue === undefined || x.apiKey === keyValue));
     if (s) await persistFailureForValue(s.provider, s.apiKey, s.googleSub ?? undefined);
     else {
       const poolProvider = poolProviderForId();
@@ -1186,10 +1259,7 @@ export async function recordRouterKeyFailure(keyId: string, status?: number, ret
     k.limitKind = kind;
     if (kind === 'rpd') {
       // Daily limit — park until midnight Pacific (same rule as the chain).
-      const now = new Date();
-      const pt = new Date(now.toLocaleString('en-US', { timeZone: 'America/Los_Angeles' }));
-      const msToMidnight = (24 * 60 * 60 * 1000) - ((pt.getHours() * 3600 + pt.getMinutes() * 60 + pt.getSeconds()) * 1000 + pt.getMilliseconds());
-      k.cooldownUntil = Date.now() + Math.max(msToMidnight, 60_000);
+      k.cooldownUntil = Math.max(nextMidnightPacificMs(), Date.now() + 60_000);
     } else {
       k.cooldownUntil = Date.now() + Math.max(65, ra ?? 0) * 1000;
     }
@@ -1224,7 +1294,7 @@ export async function recordRouterKeyFailure(keyId: string, status?: number, ret
  * it a second time (it still bumps totalRequests and clears parks). */
 export async function recordRouterKeySuccess(keyId: string, opts: { alreadyReserved?: boolean } = {}, googleSub?: string | null, keyValue?: string): Promise<void> {
   await loadKeys();
-  const k = keys.find((x) => x.id === keyId);
+  const k = keys.find((x) => x.id === keyId && (keyValue === undefined || x.key === keyValue));
   if (!k) {
     // MEDIUM bug: the `uses` counter was never incremented, so key
     // selection (least-used first) never rotated and the dashboard always
@@ -1235,7 +1305,7 @@ export async function recordRouterKeySuccess(keyId: string, opts: { alreadyReser
     secretsInvalidKey.delete(keyId);
     // Phase 2: persist through the unified store (a failed persist must
     // never break the chat path — the in-memory counters above are set).
-    const s = (await readSecretsPool()).find((x) => x.id === keyId);
+    const s = (await readSecretsPool()).find((x) => x.id === keyId && (keyValue === undefined || x.apiKey === keyValue));
     if (s) await recordKeySuccess(s.provider, s.apiKey, opts, s.googleSub ?? undefined).catch((e: unknown) => { console.error('[router-keys] Failed to persist key success state:', e); });
     else if (keyId.startsWith('pool-') && keyValue) {
       const provider = keyId.slice('pool-'.length).split('-')[0];
@@ -1293,7 +1363,7 @@ export function isRouterKeyVisibleTo(
   // a different account never sees it, whatever the pairing stamp says.
   if (entry.googleSub) return googleSub != null && entry.googleSub === googleSub;
   const addedBy = entry.addedBy ?? null;
-  if (addedBy === null || addedBy === 'legacy') return ownerKey === 'legacy' || isOwnerPairing(ownerKey);
+  if (addedBy === null || addedBy === 'legacy') return isOwnerPairing(ownerKey); // B02-H1: bare legacy owns nothing
   return addedBy === ownerKey;
 }
 
@@ -1310,6 +1380,12 @@ export async function routerKeyStatus(ownerKey?: string, googleSub?: string | nu
   // silently showing no live key. The gate budgets are safe defaults
   // (Gemini 500/day per project, configurable via GEMINI_DAILY_BUDGET;
   // Groq 1,000/day shared; OpenRouter 50/day shared).
+  const seenStatus = new Set<string>();
+  const statusSeen = (provider: string, value: string): boolean => {
+    const k = `${provider}:${crypto.createHash('sha256').update(value).digest('hex')}`;
+    if (seenStatus.has(k)) return true;
+    seenStatus.add(k); return false;
+  };
   const gateLabelFor = async (provider: RouterProvider, apiKey: string, owner?: string | null): Promise<string | null> => {
     if (provider === 'gemini') {
       if (await isProjectOverDailyBudget(provider, apiKey, owner ?? undefined)) {
@@ -1320,9 +1396,13 @@ export async function routerKeyStatus(ownerKey?: string, googleSub?: string | nu
     if (await isProviderOverDailyBudget(provider, owner ?? undefined)) {
       return `Shared daily budget reached (gate, not provider) — ${provider === 'groq' ? 'Groq 1,000/day per org' : 'OpenRouter 50/day account-wide'}`;
     }
+    if (await isKeyOverDailyBudget(provider, apiKey, owner ?? undefined)) {
+      return 'Daily budget reached for this key (gate, not provider)';
+    }
     return null;
   };
   for (const k of keys.filter((k) => ownerKey === undefined || isRouterKeyVisibleTo(k, ownerKey, googleSub))) {
+    if (statusSeen(k.provider, k.key)) continue;
     // R2-P2-S23-L1: overlay the persisted state here too, exactly as
     // the secrets/pool loops below do. The router-pool loop used to
     // read only the in-memory flags, so a key disabled/cooled via a
@@ -1350,7 +1430,7 @@ export async function routerKeyStatus(ownerKey?: string, googleSub?: string | nu
       status,
       limitKind,
       limitLabel: gateLabel || overlay.lastError || k.lastError || undefined,
-      retryInSec: retryInSec || undefined,
+      retryInSec: retryInSec ? Math.min(retryInSec, 86_400) : undefined,
       uses: overlay.uses,
       ...(k.group ? { group: k.group } : {}),
     });
@@ -1363,6 +1443,7 @@ export async function routerKeyStatus(ownerKey?: string, googleSub?: string | nu
   for (const s of await readSecretsPool()) {
     // R2 S01 M-2: same pairing filter as the dashboard keys above.
     if (ownerKey !== undefined && !isRouterKeyVisibleTo({ id: s.id, source: 'secrets', addedBy: s.addedBy ?? null, googleSub: s.googleSub ?? null }, ownerKey, googleSub)) continue;
+    if (statusSeen(s.provider, s.apiKey)) continue;
     // Phase 2: overlay the persisted state (cold-start rehydrate + the
     // unified use counts), same as listRouterKeys above.
     const overlay = await persistedOverlay(s.provider, s.apiKey, {
@@ -1381,7 +1462,7 @@ export async function routerKeyStatus(ownerKey?: string, googleSub?: string | nu
       status: gateLabel ? 'limited' : (cd > now ? (overlay.limitKind === 'rpd' || invalid ? 'limited' : 'cooldown') : 'live'),
       limitKind: overlay.limitKind,
       limitLabel: gateLabel || overlay.lastError || (invalid ? 'Invalid API key — check the key' : undefined),
-      retryInSec: cd > now ? Math.ceil((cd - now) / 1000) : undefined,
+      retryInSec: cd > now ? Math.min(Math.ceil((cd - now) / 1000), 86_400) : undefined,
       uses: overlay.uses,
       ...(s.group ? { group: s.group } : {}),
     });
@@ -1403,6 +1484,7 @@ export async function routerKeyStatus(ownerKey?: string, googleSub?: string | nu
       const usable = new Map((await readPoolKeysForCall(googleSub, provider)).map((r) => [r.id, r]));
       for (const row of masked) {
         const usableRow = usable.get(row.id);
+        if (usableRow && statusSeen(provider, usableRow.apiKey)) continue;
         if (!usableRow) {
           list.push({
             id: `pool-${provider}-${row.id}`,
@@ -1430,7 +1512,7 @@ export async function routerKeyStatus(ownerKey?: string, googleSub?: string | nu
           status: gateLabel ? 'limited' : (cd > now ? (overlay.limitKind === 'rpd' || overlay.invalidKey ? 'limited' : 'cooldown') : 'live'),
           limitKind: overlay.limitKind,
           limitLabel: gateLabel || overlay.lastError || (overlay.invalidKey ? 'Invalid API key — check the key' : undefined),
-          retryInSec: cd > now ? Math.ceil((cd - now) / 1000) : undefined,
+          retryInSec: cd > now ? Math.min(Math.ceil((cd - now) / 1000), 86_400) : undefined,
           uses: overlay.uses,
           ...(row.group ? { group: row.group } : {}),
         });

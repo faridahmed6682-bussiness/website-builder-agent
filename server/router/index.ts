@@ -37,6 +37,8 @@ import {
   isModelLive,
   isNonGenerativeModel,
   providerOf,
+  catalogVersionForCache,
+  isFreeAllowlistedModel,
   type TaskKind,
 } from '../agent/modelChain.ts';
 import { classifyTask } from '../agent/llmClient.ts';
@@ -48,6 +50,7 @@ import { callProvider, NonSerializableRequestBodyError, type RouterChatRequest }
 import { isOwnerKey } from '../agent/sessionOwnership.ts';
 import { readCappedBodyText } from '../agent/cappedBody.ts';
 import { SlidingWindowBuckets } from '../agent/auditPass1Guards.ts';
+import { runWithTurnIdentity, currentTurnIdentity } from '../agent/turnIdentity.ts';
 
 // Memory-fix R6: streaming byte cap for non-stream provider bodies
 // (1 MB). A completion body is max_tokens-bounded in practice, but a
@@ -84,13 +87,11 @@ export function providerOfModel(model: string): RouterProvider | 'freellmapi' {
   const catalogProvider = providerOf(model);
   if (catalogProvider === 'gemini' || catalogProvider === 'groq' || catalogProvider === 'openrouter') return catalogProvider;
   const m = model.toLowerCase();
-  if (m.endsWith(':free')) return 'openrouter';
-  if (m.startsWith('openrouter/')) return 'openrouter';
-  if (m.startsWith('openai/gpt-oss') || m.startsWith('qwen/qwen3.8')) return 'groq';
-  if (/^(google\/)?gemini/.test(m) || /^gemma/.test(m) || m.startsWith('google/gemma')) return 'gemini';
-  if (m.startsWith('nvidia/') || m.startsWith('particle-ai/') || m.startsWith('inclusionai/') || m.startsWith('baidu/') || m.startsWith('liquid/') || m.startsWith('recursive/')) return 'openrouter';
-  if (m.startsWith('groq/')) return 'groq';
-  if (/groq/i.test(m)) return 'groq'; // modelChain.providerOf: any id naming groq is a Groq model
+  // Cold catalog: only provably-free shapes place (B03-L2).
+  if (!isFreeAllowlistedModel(model)) return 'freellmapi';
+  if (m.endsWith(':free') || m === 'openrouter/free') return 'openrouter';
+  if (m === 'openai/gpt-oss-120b' || m === 'openai/gpt-oss-20b' || m === 'qwen/qwen3.8-27b') return 'groq';
+  if (/^gemini-/.test(m) || /^gemma-/.test(m)) return 'gemini';
   return 'freellmapi'; // unrecognised id — the external FreeLLMAPI's, not Gemini's
 }
 
@@ -136,11 +137,7 @@ export function explicitModelGoesFirst(
   // being sent to Gemini for a 404).
   const provider = providerOfModel(model);
   const keyed = provider !== 'freellmapi' && keyedProviders.has(provider);
-  return (
-    keyed &&
-    !seenModels.has(model) &&
-    live
-  );
+  return keyed && !seenModels.has(model) && live && isModelHealthy(model);
 }
 
 function resolveAutoModel(auto: string): string {
@@ -171,10 +168,12 @@ function resolveAutoModel(auto: string): string {
     case 'auto:cheap':
       return cheap();
     case 'auto:balanced':
-    default:
       return chain('chat')[0] || 'gemini-3.8-flash';
+    default:
+      return ''; // unknown auto:* is rejected, never widened (B03-L2)
   }
 }
+export const KNOWN_AUTO_MODELS: ReadonlySet<string> = new Set(['auto:smart','auto:reliable','auto:fast','auto:cheap','auto:balanced']);
 
 /**
  * Ordered candidates for an `auto:` profile, head = resolveAutoModel.
@@ -205,8 +204,9 @@ function autoModelCandidates(auto: string): string[] {
         'google/gemma-4-26b-a4b-it:free',
       ];
     case 'auto:balanced':
-    default:
       return [head, 'gemini-3.8-flash', 'openai/gpt-oss-120b', 'google/gemma-4-31b-it:free'];
+    default:
+      return [];
   }
 }
 
@@ -311,8 +311,8 @@ function mergeUsageFile(parsed: Record<string, unknown>): void {
     // `byKey` on the next write. Per-model entries load untouched.
     if (k === 'byKey') {
       if (isRecord(v)) {
-        for (const [prefix, ku] of Object.entries(v)) {
-          if (!isKeyUsage(ku)) continue;
+        for (const [prefix, ku] of Object.entries(v).slice(0, ROUTER_USAGE_MAX_KEYS)) {
+          if (prefix.length > 64 || !isKeyUsage(ku)) continue;
           const cur = usageByKey.get(prefix);
           if (cur) {
             cur.requests += clampCount(ku.requests);
@@ -332,8 +332,17 @@ function mergeUsageFile(parsed: Record<string, unknown>): void {
       cur.completionTokens += clampCount(v.completionTokens);
       if (v.estimated === true) cur.estimated = true;
     } else {
+      if (usageByModel.size >= ROUTER_USAGE_MAX_MODELS) {
+        const oldest = usageByModel.keys().next().value;
+        if (oldest !== undefined) usageByModel.delete(oldest);
+      }
       usageByModel.set(k, { requests: clampCount(v.requests), promptTokens: clampCount(v.promptTokens), completionTokens: clampCount(v.completionTokens), estimated: v.estimated === true });
     }
+  }
+  while (usageByKey.size > ROUTER_USAGE_MAX_KEYS) {
+    const oldest = usageByKey.keys().next().value;
+    if (oldest === undefined) break;
+    usageByKey.delete(oldest);
   }
 }
 
@@ -450,7 +459,7 @@ function saveUsageSoon(): void {
 let cachedKnownModels: { key: string; set: Set<string> } | null = null;
 function liveKnownModels(): Set<string> {
   const st = catalogStatus();
-  const key = `${String(st.fetchedAt)}:${String(st.total)}:${st.sources.join(',')}`;
+  const key = `${String(catalogVersionForCache())}:${String(st.fetchedAt)}:${String(st.total)}:${st.sources.join(',')}`;
   if (cachedKnownModels && cachedKnownModels.key === key) return cachedKnownModels.set;
   const set = new Set(listCatalogIds());
   cachedKnownModels = { key, set };
@@ -630,7 +639,7 @@ class ProviderErrorBodyError extends Error {
 // a usage chunk arrived, otherwise an estimate from the streamed content
 // (completion) and the request messages + tools (prompt). The wrapper is
 // transparent to the relay in mountRouter (it just reads response.body).
-export function meterStreamUsage(model: string, req: RouterChatRequest, upstream: Response, keyPrefix?: string, onStreamError?: (message: string) => void): Response {
+export function meterStreamUsage(model: string, req: RouterChatRequest, upstream: Response, keyPrefix?: string, onStreamError?: (message: string) => void, onStreamSuccess?: () => void): Response {
   const upstreamBody = upstream.body;
   if (!upstreamBody) {
     recordUsage(model, estimateTokensFromChars(JSON.stringify(req.messages).length + JSON.stringify(req.tools ?? []).length), 0, keyPrefix);
@@ -717,6 +726,7 @@ export function meterStreamUsage(model: string, req: RouterChatRequest, upstream
     if (sseError) reportStreamError(sseError);
     else if (completionChars === 0 && !sawToolCall) { sseError = 'Model returned an empty stream'; reportStreamError(sseError); }
     else if (finishReason === 'length') { sseError = 'Model reply was truncated (finish_reason length)'; reportStreamError(sseError); }
+    else { try { onStreamSuccess?.(); } catch { /* accounting only */ } }
     recordOnce();
     try { controller.close(); } catch { /* already closed */ }
   };
@@ -755,7 +765,7 @@ export function meterStreamUsage(model: string, req: RouterChatRequest, upstream
         // skipped it) — a provider error event sent as the final line
         // with no trailing newline must still be caught.
         if (buffer) {
-          for (const line of buffer.split('\n')) processLine(line, false);
+          for (const line of buffer.split('\n')) processLine(line, true);
           buffer = '';
         }
         finish(controller);
@@ -819,7 +829,7 @@ export async function routerUsageSummary(includeByKey = false): Promise<{
   costUsd: 0;
 }> {
   await loadUsage();
-  const byModel = [...usageByModel.entries()]
+  const byModel = !includeByKey ? [] : [...usageByModel.entries()]
     .map(([model, u]) => ({ model, requests: u.requests, promptTokens: u.promptTokens, completionTokens: u.completionTokens, totalTokens: u.promptTokens + u.completionTokens, estimated: u.estimated }))
     .sort((a, b) => b.totalTokens - a.totalTokens);
   const byKey = includeByKey
@@ -965,6 +975,15 @@ async function refundDailyUseSafe(provider: RouterProvider, key: string, googleS
 }
 
 export async function routeChatCompletion(req: RouterChatRequest): Promise<RoutedResult> {
+  const identity = currentTurnIdentity() ?? { ownerKey: req.ownerKey, googleSub: req.googleSub };
+  return runWithTurnIdentity(identity, () => routeChatCompletionInner(req));
+}
+async function routeChatCompletionInner(reqIn: RouterChatRequest): Promise<RoutedResult> {
+  const req: RouterChatRequest = {
+    ...reqIn,
+    ...(typeof reqIn.max_tokens === 'number'
+      ? { max_tokens: Math.max(1, Math.min(128_000, Math.floor(reqIn.max_tokens))) } : {}),
+  };
   // R2-P2-S03-L3: a pre-aborted caller signal counts no phantom
   // attempt — check unconditionally before any pool read / key loop
   // (the old check was skipped until attemptedAnyKey, so an abort
@@ -1047,7 +1066,10 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
   let poolReadFailed: unknown = null;
   const task = taskOfRequest(req);
   let model = req.model || 'auto:balanced';
-  if (model.startsWith('auto:')) model = resolveAutoModel(model);
+  if (model.startsWith('auto:')) {
+    if (!KNOWN_AUTO_MODELS.has(model)) throw new RouterCodedError(`Unknown auto model: ${model}`, INVALID_REQUEST_BODY_CODE);
+    model = resolveAutoModel(model);
+  }
   let lastErr = new Error('No provider key is configured. Add Gemini / Groq / OpenRouter keys in the Keys tab or as env vars (GEMINI_API_KEYS / GROQ_API_KEYS / OPENROUTER_API_KEYS).');
 
   // Chain for this turn, built ONCE (not re-derived per failure):
@@ -1178,7 +1200,10 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
       ordered.unshift(model);
     } else if (seenModels.has(model)) {
       ordered.splice(ordered.indexOf(model), 1);
-      ordered.unshift(model);
+      if (isModelHealthy(model)) ordered.unshift(model); else ordered.push(model);
+    } else if (isExplicitModelAdmissible(model) && providerOfModel(model) !== 'freellmapi'
+        && keyedProviders.has(providerOfModel(model) as RouterProvider)) {
+      ordered.push(model); // unhealthy explicit: last resort only
     }
   }
   // M4 (R1): cold boot — the catalog is empty, so the chain above holds
@@ -1188,9 +1213,9 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
   // no longer Gemini-only — Groq/OpenRouter-only setups get depth too.
   // R2-P2-S03-M1: never pad a caller-constrained chain with cold-boot
   // models (Hydrogen heads that list) — the constraint is the point.
-  if (!callerChain.length && ordered.length <= 1) {
+  if (!callerChain.length && ordered.length <= 1 && listCatalogIds().length === 0) {
     for (const fallback of ROUTER_COLD_BOOT_MODELS) {
-      if (seenModels.has(fallback) || isModelExcluded(fallback) || isNonGenerativeModel(fallback)) continue;
+      if (seenModels.has(fallback) || !isExplicitModelAdmissible(fallback)) continue;
       // L5 (slice 23): a 'freellmapi' id has no provider in this router.
       const fallbackProvider = providerOfModel(fallback);
       if (fallbackProvider === 'freellmapi' || !keyedProviders.has(fallbackProvider)) continue;
@@ -1250,7 +1275,11 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
       exhaustionRetryAfterSec = Math.max(exhaustionRetryAfterSec ?? 0, retryAfterSec);
     }
   };
+  let sends = 0;
+  const MAX_ROUTE_SENDS = 24;
+  for (let pass = 0; pass < 2; pass++) {
   for (let modelIdx = 0; modelIdx < ordered.length; modelIdx++) {
+    if (sends >= MAX_ROUTE_SENDS) break;
     throwIfCallerAborted();
     const chainModel = ordered[modelIdx];
     model = chainModel;
@@ -1315,12 +1344,12 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
     const notSibling = pinnedOrdered.filter((k) => !excluded.has(keyFingerprint(k.key)));
     const healthyKeys = notSibling.filter((k) => k.cooldownUntil <= Date.now());
     const parkedKeys = notSibling.filter((k) => k.cooldownUntil > Date.now());
-    // Parked keys are last resort on THIS model before dropping to the
-    // next model (a 429 on every healthy key rotates to the parked
-    // key, same model — p9f), never before a healthy key.
-    const orderedKeys = [...healthyKeys, ...parkedKeys];
+    // Parked keys only in pass 2, after every healthy key/model.
+    const orderedKeys = pass === 0 ? healthyKeys : parkedKeys;
+    if (!orderedKeys.length) continue;
     for (let keyIdx = 0; keyIdx < orderedKeys.length; keyIdx++) {
       throwIfCallerAborted();
+      if (sends >= MAX_ROUTE_SENDS) break;
       const key = orderedKeys[keyIdx];
       // A20 (L103): reserve one daily use BEFORE sending — the
       // check-then-send race let two turns both pass at 499/500 and
@@ -1368,13 +1397,12 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
         throwIfCallerAborted();
       }
       attemptedAnyKey = true;
+      sends++;
       noteModelAttempt(model, key.id);
       const hasMoreFallback = keyIdx + 1 < orderedKeys.length || modelIdx + 1 < ordered.length;
       const attemptTimeoutMs = req.stream
         ? 600_000
-        : hasMoreFallback && req.perAttemptTimeoutMs && req.perAttemptTimeoutMs > 0
-          ? Math.min(120000, Math.max(1000, req.perAttemptTimeoutMs))
-          : 120000;
+        : Math.min(120_000, Math.max(1_000, req.perAttemptTimeoutMs && req.perAttemptTimeoutMs > 0 ? req.perAttemptTimeoutMs : 60_000));
       try {
         const res = await callProvider(
           provider, model,
@@ -1476,12 +1504,9 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
             }
             return { response: new Response(text, { status: res.status, headers: { 'Content-Type': 'application/json' } }), model, provider, keyName: key.name };
           }
-          // Streaming: the success is recorded at headers, as before —
-          // a mid-stream failure is corrected by the onStreamError
-          // callback (L1 slice 23 / R2-P1-S23-L1).
-          recordModelSuccess(model);
-          await recordRouterKeySuccess(key.id, { alreadyReserved: true }, key.googleSub ?? req.googleSub ?? undefined, key.key);
-          successRecorded = true;
+          // Streaming success deferred until first content/clean
+          // finish via meter callback (B03-M8) — not at headers.
+          successRecorded = true; // reservation consumed unless stream errors (refund in callback)
           // Streaming: meter the SSE (usage chunk when the provider sends
           // one, estimates otherwise) — never recordUsage(model, 0, 0).
           // L1 (slice 23): the turn was recorded as a success at headers;
@@ -1492,14 +1517,16 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
           // it only ever affects the NEXT turn.
           return {
             response: meterStreamUsage(model, req, res, keyPrefix, (message) => {
-              recordModelFailure(model, undefined, null, message);
+              runWithTurnIdentity(currentTurnIdentity() ?? { ownerKey: req.ownerKey, googleSub: req.googleSub }, () => {
+                recordModelFailure(model, undefined, null, message);
+              });
               void recordRouterKeyFailure(key.id, undefined, null, message, key.googleSub ?? req.googleSub ?? undefined, key.key).catch(() => {});
-              // R2-P1-S05-L1: single-shot — the mid-stream death is the
-              // one refund for this attempt (the success recorded at
-              // headers is provisional for streams, so this path still
-              // refunds; the catch's successRecorded skip does not
-              // apply here).
               void refundReservationOnce();
+            }, () => {
+              runWithTurnIdentity(currentTurnIdentity() ?? { ownerKey: req.ownerKey, googleSub: req.googleSub }, () => {
+                recordModelSuccess(model);
+              });
+              void recordRouterKeySuccess(key.id, { alreadyReserved: true }, key.googleSub ?? req.googleSub ?? undefined, key.key).catch(() => {});
             }),
             model,
             provider,
@@ -1629,6 +1656,7 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
         if (isTimeout && modelIdx + 1 < ordered.length) break;
       }
     }
+  }
   }
   // F11: no model was ever attempted because every model was skipped
   // on a pool-read failure — say so honestly instead of throwing the
@@ -1833,10 +1861,17 @@ export function mountRouter(app: Express): void {
         // path both go through here). Forward the validated string
         // fields; unknown/missing fields simply mean "no pin", exactly
         // as before. pinKeyFingerprint is a SHA-256 hex, never a value.
-        const pinKeyId = typeof body.pinKeyId === 'string' && body.pinKeyId ? body.pinKeyId : undefined;
-        const pinKeyFingerprint = typeof body.pinKeyFingerprint === 'string' && body.pinKeyFingerprint ? body.pinKeyFingerprint : undefined;
-        const leaseHolder = typeof body.leaseHolder === 'string' && body.leaseHolder ? body.leaseHolder : undefined;
-        const stream = Boolean(body.stream);
+        if ((body.stream !== undefined && typeof body.stream !== 'boolean')
+          || (body.tool_choice !== undefined && typeof body.tool_choice !== 'string' && !isRecord(body.tool_choice))) {
+          res.status(400).json({ error: { message: 'Invalid stream/tool_choice.', type: 'invalid_request_error' } });
+          return;
+        }
+        const boundedStr = (v: unknown, max: number): string | undefined =>
+          typeof v === 'string' && v && v.length <= max ? v : undefined;
+        const pinKeyId = boundedStr(body.pinKeyId, 200);
+        const pinKeyFingerprint = boundedStr(body.pinKeyFingerprint, 128);
+        const leaseHolder = boundedStr(body.leaseHolder, 200);
+        const stream = body.stream === true;
         const { response, model, provider, keyName } = await routeChatCompletion({
           model: body.model,
           messages: body.messages as unknown[],

@@ -112,7 +112,8 @@ type EnvLike = Record<string, string | undefined>;
 /** The server token, or ''. NOT exported: callers get configured-ness
  * and built key configs, never the raw value to pass around/log. */
 function freeAiToken(env: EnvLike): string {
-  return (env.FREEAI_API_TOKEN || '').trim().replace(/^["']|["']$/g, '');
+  const v = (env.FREEAI_API_TOKEN || '').trim();
+  return v.length >= 2 && ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) ? v.slice(1, -1) : v;
 }
 
 /** Kill switch: FREE_TIER_ENABLED=0/false/off/no disables instantly.
@@ -362,7 +363,7 @@ export async function freeAiChatOnce(opts: {
   const url = freeAiChatCompletionsUrl(env);
   const token = freeAiToken(env);
   const timeoutMs = Math.min(Math.max(opts.timeoutMs ?? 90_000, 1), 120_000);
-  const baseMaxTokens = Math.min(8000, Math.max(1000, Math.floor(opts.maxTokens ?? 4000)));
+  const baseMaxTokens = Math.max(8000, Math.min(16000, Math.floor(opts.maxTokens ?? 8000))); // reasoning floor
   const messages = [
     ...(opts.system ? [{ role: 'system', content: opts.system }] : []),
     { role: 'user', content: opts.user },
@@ -433,11 +434,11 @@ export async function freeAiChatOnce(opts: {
       const usageRaw = (data as { usage?: { prompt_tokens?: unknown; completion_tokens?: unknown; total_tokens?: unknown } } | null)?.usage;
       const usage = usageRaw && typeof usageRaw.prompt_tokens === 'number'
         ? {
-            prompt_tokens: usageRaw.prompt_tokens,
-            completion_tokens: typeof usageRaw.completion_tokens === 'number' ? usageRaw.completion_tokens : 0,
+            prompt_tokens: Math.max(0, Math.min(10_000_000, Math.floor(usageRaw.prompt_tokens) || 0)),
+            completion_tokens: typeof usageRaw.completion_tokens === 'number' ? Math.max(0, Math.min(10_000_000, Math.floor(usageRaw.completion_tokens) || 0)) : 0,
             total_tokens: typeof usageRaw.total_tokens === 'number'
-              ? usageRaw.total_tokens
-              : usageRaw.prompt_tokens + (typeof usageRaw.completion_tokens === 'number' ? usageRaw.completion_tokens : 0),
+              ? Math.max(0, Math.min(20_000_000, Math.floor(usageRaw.total_tokens) || 0))
+              : Math.max(0, Math.floor(usageRaw.prompt_tokens) || 0),
           }
         : undefined;
       return { text, model, ...(usage ? { usage } : {}) };

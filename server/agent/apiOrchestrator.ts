@@ -33,7 +33,7 @@ import {
   freeProviderEndpointForKeyId, freeProviderHeadersForKeyId,
   freeProviderStripParamsForKeyId, isFreeLaneModel,
   isFreeProviderCircuitOpen, noteFreeProviderFailure,
-  noteFreeProviderSuccess, buildFreeProviderKeyConfigs,
+  noteFreeProviderSuccess, buildFreeProviderKeyConfigs, noteFreeProviderAttempt, freeProviderById,
   freeProviderChatOnce, FREE_TIER_UNAVAILABLE_CODE,
 } from "./freeProviders.ts";
 import {
@@ -152,11 +152,11 @@ import {
   getChainForTask, nextAfterFailure, noteModelAttempt, recordModelSuccess, recordModelFailure,
   parseRetryAfter, degradationBetween, handoffNote, isModelLive, isModelExcluded, isNonGenerativeModel, isExpiredFreeModel, isExplicitModelAdmissible,
   classifyRateLimit, limitLabel, nextMidnightPacificMs, firstOpenRouterFreeModel, listCatalogIds,
-  getPreferredModelForTask, providerOf, CATALOG_FETCH_MAX_BYTES, CATALOG_MAX_ID_LENGTH,
+  getPreferredModelForTask, providerOf, CATALOG_FETCH_MAX_BYTES, CATALOG_MAX_ID_LENGTH, validateFreeLlmApiUrl,
   type TaskKind, type RateLimitKind,
 } from "./modelChain.ts";
 import { getGoogleIdentity, verifyFirebaseIdToken, revalidateCheckpointUid, roleForEmail } from './googleSignIn.ts';
-import { readPoolKeysForCall, isKeyPoolReadFailed, KEY_POOL_READ_FAILED_CODE, type UserKeyProvider } from './userKeyPools.ts';
+import { readPoolKeysForCall, isKeyPoolReadFailed, isKeyPoolDocInvalid, KEY_POOL_READ_FAILED_CODE, type UserKeyProvider } from './userKeyPools.ts';
 import {
   getKeyState as getPersistedKeyState,
   isOverDailyBudget,
@@ -212,6 +212,8 @@ export interface KeyConfig {
    * this key (per-user Firestore pool keys, or JSON-pool keys claimed /
    * stamped while signed in). A stamped key is visible only to that account. */
   googleSub?: string | null;
+  maxTokensCap?: number;
+  maxTokensFloor?: number;
 }
 
 export type SseSendEvent = (data: Record<string, unknown>) => void;
@@ -1313,7 +1315,7 @@ export function getFreeLLMAPIUrl(): string {
   // MERGE: FREE_LLM_API_URL is now an OPTIONAL override for an external
   // FreeLLMAPI. Default is the embedded router on this same service
   // (http://127.0.0.1:<PORT>/v1) — one service, one port, no second deploy.
-  const raw = (process.env.FREE_LLM_API_URL || '').trim().replace(/\/+$/, '');
+  const raw = validateFreeLlmApiUrl(process.env.FREE_LLM_API_URL);
   if (raw) return raw;
   const port = process.env.PORT || '3000';
   return `http://127.0.0.1:${port}/v1`;
@@ -2050,7 +2052,7 @@ export async function loadSecrets(
       try {
         poolRows = await readPoolKeysForCall(googleSub, provider);
       } catch (err) {
-        if (isKeyPoolReadFailed(err)) {
+        if (isKeyPoolReadFailed(err) || isKeyPoolDocInvalid(err)) {
           if (!firstPoolReadFailure) firstPoolReadFailure = err;
         }
         continue;
@@ -2254,8 +2256,10 @@ export function mergeSecretsSave(
   // caller) can never modify it, whatever the pairing stamp says.
   const isCallersOwn = (owner: string | null, googleSub?: string | null): boolean => {
     if (googleSub) return callerGoogleSub != null && googleSub === callerGoogleSub;
-    return isLegacy ? owner === null || owner === 'legacy' : owner === callerOwnerKey;
+    if (owner === null || owner === 'legacy') return isOwnerPairing(callerOwnerKey); // B02-H1
+    return owner === callerOwnerKey;
   };
+  void isLegacy;
   for (const p of posted) {
     if (!p.id || isEnvId(p.id)) continue;
     const existing = current.find((k) => k.id === p.id);
@@ -2766,6 +2770,10 @@ export async function paceAndTrackKeyRound(
     }
   }
 
+  if (isFreeTierKeyId(trackedKey.id)) {
+    const laneId = freeProviderIdForKeyId(trackedKey.id);
+    if (laneId) noteFreeProviderAttempt(laneId);
+  }
   const freshStats = getOrCreateStats(trackedKey.id, trackedKey.googleSub);
   freshStats.timestamps.push(Date.now());
   freshStats.lastUsedAt = Date.now();
@@ -7306,7 +7314,10 @@ export async function streamOpenAICompatible(
         // STEP 10 (P1): cap per-round output — see AGENT_LOOP_MAX_OUTPUT_TOKENS.
         // FreeAI reasoning models spend the budget thinking first:
         // below 8000 they return empty content (R01), so floor it.
-        max_tokens: freeTierLoop ? Math.max(8000, AGENT_LOOP_MAX_OUTPUT_TOKENS) : AGENT_LOOP_MAX_OUTPUT_TOKENS,
+        max_tokens: freeTierLoop
+          ? Math.min(trackedKey?.maxTokensCap ?? Number.MAX_SAFE_INTEGER,
+              Math.max(trackedKey?.maxTokensFloor ?? 8000, AGENT_LOOP_MAX_OUTPUT_TOKENS))
+          : AGENT_LOOP_MAX_OUTPUT_TOKENS,
       };
       // reasoning_effort is honoured by FreeLLMAPI (translated to the
       // provider's thinking config). Only set for planning turns — execution
@@ -11016,6 +11027,7 @@ export async function handleOrchestratedChat(
   freeHeartbeat.unref?.();
   let freeUsageRecorded = false;
   const recordFreeUsageOnce = async (tokens: number): Promise<void> => {
+    clearInterval(freeHeartbeat);
     if (!freeTierAdmitted || freeUsageRecorded) return;
     freeUsageRecorded = true;
     try {
@@ -11054,14 +11066,21 @@ export async function handleOrchestratedChat(
       isOwner: isOwnerPairing(req.pairingId ?? null),
       isAdmin: false,
       hasConfiguredKeys: hasClientKeys || hasStudioEnvKey,
-      hasUsableOwnKeys: hasClientKeys || hasStudioEnvKey,
+      hasUsableOwnKeys: hasStudioEnvKey, // client keys probed below (dead keys don't deny)
       useFreeLanesOptIn,
       poolReadFailed: false,
       isJob: Boolean(req.jobId),
     });
     if (preliminary.eligible || useFreeLanesOptIn) {
       let hasConfiguredKeys = hasClientKeys || hasStudioEnvKey;
-      let hasUsableOwnKeys = hasClientKeys || hasStudioEnvKey;
+      let hasUsableOwnKeys = hasStudioEnvKey;
+      // Client-sent keys count usable only if not known-dead
+      // (disabled/cooldown in keyState) — B11-M1.
+      for (const k of clientKeys) {
+        if (!k?.isActive || !k.apiKey) continue;
+        const st = await getPersistedKeyState(k.provider, k.apiKey, turnGoogleSub ?? undefined).catch(() => null);
+        if (!st || (st.status !== 'disabled' && st.cooldownUntil <= Date.now())) { hasUsableOwnKeys = true; break; }
+      }
       let poolReadFailed = false;
       let isAdmin = false;
       try {
@@ -11115,6 +11134,7 @@ export async function handleOrchestratedChat(
       }).eligible;
     }
   }
+  if (!freeTierCandidate && !req.freeTierSlotId) clearInterval(freeHeartbeat);
   if (req.freeTierSlotId && !freeTierCandidate) {
     // Route admitted but orchestrator eligibility differs: release
     // the slot immediately instead of holding it during an own-key turn.
@@ -12174,6 +12194,12 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
         return;
       }
       addLlmStep(usageLedger, { kind: 'llm', agent: 'main', model, tier: costTierOfModel(model), promptTokens: usage?.prompt_tokens ?? estimateTokens(initialLastMessage), completionTokens: usage?.completion_tokens ?? estimateTokens(text), estimated: !usage });
+      if (freeTierCandidate && freeProviderId) {
+        const lane = freeProviderById(freeProviderId);
+        if (lane?.terms.trainOnPrompts || lane?.cautionLabel) {
+          sendEvent({ type: 'action', action: `⚠️ এই উত্তরটা ${lane.label} ফ্রি লেন থেকে এসেছে${lane.terms.trainOnPrompts ? ' — এই লেন আপনার লেখা মডেল শেখাতে ব্যবহার করতে পারে, গোপন কোড/চাবি দেবেন না' : ' (সতর্ক লেন)'}` });
+        }
+      }
       sendEvent({ type: 'text', text });
       finalAssistantText = text;
       sendEvent({ type: 'done', fullText: text, model, direct: false, apiCalls: 1 });
@@ -13260,7 +13286,7 @@ When modifying or adding features to the current session app, FIRST inspect the 
           await recordKeySuccess(key.id, key.provider, key.apiKey, { alreadyReserved: true, count: deliveredUses }, key.googleSub ?? null);
           if (isFreeTierKeyId(key.id)) {
             const laneId = freeProviderIdForKeyId(key.id);
-            if (laneId) noteFreeProviderSuccess(laneId);
+            if (laneId) noteFreeProviderSuccess(laneId, undefined, key.model);
           }
           // M15: first successful model round on this key — the
           // "Selected key" step may now honestly say "Connected".
@@ -13395,7 +13421,7 @@ When modifying or adding features to the current session app, FIRST inspect the 
           await recordKeySuccess(key.id, key.provider, key.apiKey, { alreadyReserved: true, count: deliveredUses }, key.googleSub ?? null);
           if (isFreeTierKeyId(key.id)) {
             const laneId = freeProviderIdForKeyId(key.id);
-            if (laneId) noteFreeProviderSuccess(laneId);
+            if (laneId) noteFreeProviderSuccess(laneId, undefined, key.model);
           }
           // M15: first successful model round on this key — the
           // "Selected key" step may now honestly say "Connected".
@@ -13523,6 +13549,7 @@ When modifying or adding features to the current session app, FIRST inspect the 
               noteFreeProviderFailure(laneId, {
                 status: errStatus ?? (is429 ? 429 : undefined),
                 retryAfterSeconds: retryAfterSec ?? undefined,
+                model: key.model,
               });
               addSystemLog({
                 level: 'warn',

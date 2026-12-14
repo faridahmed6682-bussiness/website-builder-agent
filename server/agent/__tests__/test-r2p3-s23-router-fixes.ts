@@ -62,6 +62,8 @@ process.env.AGENT_FIRESTORE_UID = '';
 const keyState = await import('../keyState.ts');
 const routerKeys = await import('../../router/keys.ts');
 const router = await import('../../router/index.ts');
+const pairingRegistry = await import('../pairingRegistry.ts');
+pairingRegistry.registerPairing('owner-pairing-test', { claimOwnerIfNone: true });
 
 const failures: string[] = [];
 let checks = 0;
@@ -112,7 +114,7 @@ function codeOf(err: unknown): unknown {
 }
 async function route(chain: string[]): Promise<unknown> {
   try {
-    const result = await router.routeChatCompletion({ model: chain[0], chain, messages: [{ role: 'user', content: 'hi' }], stream: false, ownerKey: 'legacy' });
+    const result = await router.routeChatCompletion({ model: chain[0], chain, messages: [{ role: 'user', content: 'hi' }], stream: false, ownerKey: 'owner-pairing-test' });
     await result.response.text();
     return null;
   } catch (err) {
@@ -182,7 +184,7 @@ await check('L4: concurrent dashboard adds all land in the file; concurrent remo
     assert.ok(values.includes(k), 'every concurrently added key must be in router-keys.json (pre-fix: out-of-order renames dropped some)');
   }
   const removeIds = added.slice(0, 4).map((a) => a.id);
-  const results = await Promise.all(removeIds.map((id) => routerKeys.removeRouterKey(id)));
+  const results = await Promise.all(removeIds.map((id) => routerKeys.removeRouterKey(id, 'owner-pairing-test')));
   assert.deepStrictEqual(results, ['ok', 'ok', 'ok', 'ok'], 'concurrent removes must all succeed');
   const after = storedDashboardValues();
   for (const k of batch.slice(0, 4)) assert.ok(!after.includes(k), 'removed keys must stay removed from the file');

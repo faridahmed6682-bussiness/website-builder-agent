@@ -166,7 +166,7 @@ await check('freeAiChatOnce: empty+length retries once at 16000', async () => {
   }) as typeof fetch;
   const out = await freeAiChatOnce({ user: 'hi', env: TOKEN_ENV, fetchFn });
   assert.equal(out.text, 'ok');
-  assert.deepEqual(seen, [4000, 16000]);
+  assert.deepEqual(seen, [8000, 16000]); // reasoning floor 8000
 });
 await check('freeAiChatOnce: 401 stops chain, coded Bengali error, token never in message', async () => {
   let calls = 0;

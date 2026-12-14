@@ -544,10 +544,17 @@ await check('F3: env-freeai-/env-<lane>- ids denied in load/merge/save secrets',
     model: 'm', isActive: true, rpmLimit: 5,
   });
   // merge: posted synthetic entries dropped, current env kept, own key kept.
-  const merged = orch.mergeSecretsSave(
+  // B02-H1: bare cookie-less legacy cannot modify unstamped keys.
+  assert.equal(orch.mergeSecretsSave(
     [key('env-gemini-1'), key('own-1')],
-    [key('env-freeai-1'), key('env-free-kilo-1'), key('env-kilo-1'), key('own-1')],
+    [key('own-1')],
     'legacy',
+  ), null);
+  const ownKey = { ...key('own-1'), addedBy: 'own-pairing' };
+  const merged = orch.mergeSecretsSave(
+    [key('env-gemini-1'), ownKey],
+    [key('env-freeai-1'), key('env-free-kilo-1'), key('env-kilo-1'), ownKey],
+    'own-pairing',
   );
   assert.ok(merged);
   assert.deepEqual(merged.map((k) => k.id).sort(), ['env-gemini-1', 'own-1']);
