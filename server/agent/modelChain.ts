@@ -46,6 +46,7 @@
 import fs from 'fs/promises';
 import { mkdirSync } from 'node:fs';
 import path from 'path';
+import crypto from 'crypto';
 import { isOwnerPairing } from './pairingRegistry.ts';
 import { envProviderKeys } from './envKeys.ts';
 import { isPoolStoreAvailable, isKeyPoolReadFailed, readPoolKeysForCall } from './userKeyPools.ts';
@@ -68,6 +69,9 @@ export interface DiscoveredModel {
   providers: string[];
   contextLength?: number;
   source: string;
+  /** C03-M5: seeded only because the pool store exists (no key seen
+   * anywhere) — visible for pool holders, unselectable without a key. */
+  seededUnkeyed?: boolean;
 }
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -246,11 +250,13 @@ export function isFreeAllowlistedModel(id: string): boolean {
   if (id === 'auto:smart' || id === 'auto:balanced' || id === 'auto:fast') return true;
   if (/^auto\/[a-z0-9-]+:free$/i.test(id)) return true;
   // Anchored known-free shapes (B03-M4): no -pro/-ultra/-paid tails.
-  if (/^gemini-[a-z0-9.]+-(flash|hydrogen)(-(lite|preview|exp|latest|\d+(\.\d+)?))*$/i.test(id)) return true;
+  // C03-L1: known generations only — a future gemini-9-flash-preview
+  // is not admitted sight-unseen; decision shape is anchored.
+  if (/^gemini-(?:2\.5|3(?:\.\d+)?|4(?:\.\d+)?)-(flash|hydrogen)(-(lite|preview|exp|latest|\d+(\.\d+)?))*$/i.test(id)) return true;
   if (/^gemini-(flash|hydrogen)(-(lite|preview|exp|latest))*$/i.test(id)) return true;
   if (/^gemma-\d+(\.\d+)?(-\d+b)?(-it)?$/i.test(id)) return true;
   if (/^gemini-embedding(-\d+)?$/i.test(id)) return true;
-  if (/^gemini-[a-z0-9.-]*decision[a-z0-9.-]*$/i.test(id)) return true;
+  if (/^gemini-decision-\d+(\.\d+)?$/i.test(id)) return true;
   if (id === 'openai/gpt-oss-120b' || id === 'openai/gpt-oss-20b' || id === 'qwen/qwen3.8-27b') return true;
   return false;
 }
@@ -261,7 +267,19 @@ export function validateFreeLlmApiUrl(raw: string | undefined | null): string | 
   if (!v) return null;
   try {
     const url = new URL(v);
-    const loopback = url.hostname === 'localhost' || url.hostname === '127.0.0.1' || url.hostname === '::1';
+    const host = url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    const loopback = host === 'localhost' || host === '127.0.0.1' || host === '::1';
+    // C03-L2: https to private/link-local/metadata hosts is refused
+    // (SSRF guard parity); only http loopback (embedded/local) stays.
+    const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+    const privateIpv4 = ipv4 !== null && (() => {
+      const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
+      return a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31)
+        || (a === 192 && b === 168) || (a === 169 && b === 254) || (a === 100 && b >= 64 && b <= 127) || a === 0;
+    })();
+    const privateHost = privateIpv4 || host === '::1' || host.startsWith('fe80:') || host.startsWith('fc') || host.startsWith('fd')
+      || host.endsWith('.local') || host === 'metadata.google.internal' || host === 'localhost';
+    if (url.protocol === 'https:' && privateHost) return null;
     if (!((url.protocol === 'https:') || (url.protocol === 'http:' && loopback))) return null;
     if (url.username || url.password || url.search || url.hash) return null;
     return `${url.origin}${url.pathname.replace(/\/+$/, '')}`;
@@ -348,17 +366,32 @@ export function isExplicitModelAdmissible(id: string): boolean {
 // id got the default budget under a mislabelled name in
 // modelChainStatus. An uncatalogued slash id is a model that should
 // not be in a chain at all; it gets the honest 'freellmapi' default.
-export function providerOf(id: string): string {
-  const entry = catalog.get(id);
-  if (entry && entry.providers.length > 0) return entry.providers[0];
-  if (id.endsWith(':free')) return 'openrouter';
-  // R5 L1: the bare auto-router id does not end with ':free' and is not
-  // in the catalog, so it fell through to the 'freellmapi' default —
-  // and its served requests then bypassed the persisted OpenRouter
-  // 50/day pool counter (isOpenRouterModel depends on this).
-  if (id === 'openrouter/free') return 'openrouter';
+/** C03-H2: the provider an id SHAPE provably belongs to, or null.
+ * Stored catalog labels are never trusted over shape: an allowlisted
+ * Groq id labelled 'openrouter' would otherwise be sent to
+ * openrouter.ai where it is the PAID variant. */
+export function expectedProviderForModelId(id: string): string | null {
+  if (id === 'auto:smart' || id === 'auto:balanced' || id === 'auto:fast' || id === 'auto:reliable' || id === 'auto:cheap') return 'freellmapi';
+  if (/^auto\/[a-z0-9-]+:free$/i.test(id)) return 'freellmapi';
   if (id === 'openai/gpt-oss-120b' || id === 'openai/gpt-oss-20b' || id === 'qwen/qwen3.8-27b') return 'groq';
-  if (id.startsWith('gemini') || id.startsWith('gemma-')) return 'gemini';
+  if (id.endsWith(':free') || id === 'openrouter/free') return 'openrouter';
+  if (/^gemini-/i.test(id)) return 'gemini';
+  return null;
+}
+export function isProviderConsistentWithModelId(id: string, provider: string): boolean {
+  const expected = expectedProviderForModelId(id);
+  return expected === null || expected === provider;
+}
+export function providerOf(id: string): string {
+  const expected = expectedProviderForModelId(id);
+  const entry = catalog.get(id);
+  // C03-L1: bare gemma-* is Gemini only when the catalog says so —
+  // never guessed from the bare shape alone.
+  if (/^gemma-/i.test(id) && !id.endsWith(':free')) {
+    return entry?.providers.includes('gemini') ? 'gemini' : 'freellmapi';
+  }
+  if (expected) return expected;
+  if (entry && entry.providers.length > 0) return entry.providers[0];
   if (/groq/i.test(id)) return 'groq';
   return 'freellmapi';
 }
@@ -511,6 +544,8 @@ function catalogAdmissionRefused(id: string): boolean {
 }
 
 function pushCatalogProvider(entry: DiscoveredModel, provider: string): void {
+  // C03-H2: never attach a provider label inconsistent with the id shape.
+  if (!isProviderConsistentWithModelId(entry.id, provider)) return;
   if (!entry.providers.includes(provider) && entry.providers.length < CATALOG_MAX_PROVIDERS) {
     entry.providers.push(provider);
   }
@@ -530,6 +565,28 @@ export function modelHealthNamespace(explicit?: string): string {
   return 'shared';
 }
 const globalDeadModels = new Map<string, number>(); // model -> untilMs (0 = UTC day)
+/** C03-H3: per-namespace dead reports; global promotion needs >=2
+ * distinct namespaces (or a catalog-absent id). */
+const deadReportsByModel = new Map<string, Map<string, number>>();
+function noteDeadReport(model: string, ns: string, untilMs: number): void {
+  let reports = deadReportsByModel.get(model);
+  if (!reports) { reports = new Map(); deadReportsByModel.set(model, reports); }
+  for (const [k, until] of [...reports]) if (until <= Date.now()) reports.delete(k);
+  reports.set(ns, untilMs);
+  if (reports.size > 64) reports.delete(reports.keys().next().value as string);
+  if (deadReportsByModel.size > 500) deadReportsByModel.delete(deadReportsByModel.keys().next().value as string);
+  if (reports.size >= 2 || !catalog.has(model)) globalDeadModels.set(model, untilMs);
+}
+function clearDeadReport(model: string, ns: string): void {
+  const reports = deadReportsByModel.get(model);
+  if (reports) {
+    reports.delete(ns);
+    if (reports.size === 0) deadReportsByModel.delete(model);
+  }
+  // Success clears only its own namespace (C03-H3): the global park
+  // stands while another namespace's report still supports it.
+  if (!reports || reports.size < 2) globalDeadModels.delete(model);
+}
 function isGloballyDead(id: string): boolean {
   const until = globalDeadModels.get(id);
   if (until === undefined) return false;
@@ -541,6 +598,16 @@ function isGloballyDead(id: string): boolean {
  * A key is dropped when its map entry is evicted or the id enters
  * the catalog (see resolveUncataloguedModelKey). */
 const uncataloguedUsageKeys = new Set<string>();
+/** C03-L5: uncatalogued admission budget is per health namespace. */
+const uncataloguedByNs = new Map<string, Set<string>>();
+function uncataloguedSetFor(ns: string): Set<string> {
+  let set = uncataloguedByNs.get(ns);
+  if (!set) {
+    if (uncataloguedByNs.size >= 256) uncataloguedByNs.delete(uncataloguedByNs.keys().next().value as string);
+    set = new Set(); uncataloguedByNs.set(ns, set);
+  }
+  return set;
+}
 
 /** R4 MEMORY F-01 / S04 M-2: the model-usage map is bounded. A distinct
  * entry used to be created per distinct client-supplied model string,
@@ -662,6 +729,10 @@ function pacificDayStringLocal(nowMs = Date.now()): string {
 
 let openRouterPoolLoaded = false;
 
+/** C03-L4: namespace ids are hashed at rest; 'shared' stays plain. */
+function poolNsKey(ns: string): string {
+  return ns === 'shared' ? 'shared' : `h:${crypto.createHash('sha256').update(ns).digest('hex').slice(0, 24)}`;
+}
 function loadOpenRouterPoolDay(): void {
   if (openRouterPoolLoaded) return;
   openRouterPoolLoaded = true;
@@ -672,10 +743,16 @@ function loadOpenRouterPoolDay(): void {
       const byNs: Record<string, number> = {};
       if (isRecord(parsed.byNs)) {
         for (const [k, v] of Object.entries(parsed.byNs).slice(0, 200)) {
-          if (k.length <= 128 && typeof v === 'number' && Number.isFinite(v) && v >= 0) byNs[k] = Math.floor(v);
+          if (k.length <= 128 && typeof v === 'number' && Number.isFinite(v) && v >= 0) {
+            const key = k === 'shared' || k.startsWith('h:') ? k : poolNsKey(k);
+            byNs[key] = (byNs[key] ?? 0) + Math.floor(v);
+          }
         }
       }
-      openRouterPoolDay = { dayKey: parsed.day, count: Math.floor(parsed.count), byNs };
+      // C03-L4: legacy file without byNs — seed shared from count so
+      // the gate does not reset on upgrade.
+      if (Object.keys(byNs).length === 0 && Math.floor(parsed.count) > 0) byNs.shared = Math.floor(parsed.count);
+      openRouterPoolDay = { dayKey: parsed.day, count: Object.values(byNs).reduce((a, b) => a + b, 0), byNs };
     } else {
       console.error('[model-chain] OpenRouter pool file invalid — preserved, count NOT silently reset to a fresh pool without trace');
       preserveCorruptFile(OPENROUTER_POOL_FILE);
@@ -702,10 +779,15 @@ export function noteOpenRouterServedRequest(namespace?: string): void {
   const today = pacificDayStringLocal();
   if (openRouterPoolDay.dayKey !== today) openRouterPoolDay = { dayKey: today, count: 0, byNs: {} };
   const ns = modelHealthNamespace(namespace);
-  openRouterPoolDay.byNs[ns] = (openRouterPoolDay.byNs[ns] ?? 0) + 1;
-  openRouterPoolDay.count = openRouterPoolDay.byNs[ns];
+  const key = poolNsKey(ns);
+  if (!(key in openRouterPoolDay.byNs) && Object.keys(openRouterPoolDay.byNs).length >= 200) {
+    const oldest = Object.keys(openRouterPoolDay.byNs).find((k) => k !== 'shared');
+    if (oldest) delete openRouterPoolDay.byNs[oldest];
+  }
+  openRouterPoolDay.byNs[key] = (openRouterPoolDay.byNs[key] ?? 0) + 1;
+  openRouterPoolDay.count = Object.values(openRouterPoolDay.byNs).reduce((a, b) => a + b, 0);
   // S04 M6: the same served request counts against the shared 20 RPM window.
-  noteOpenRouterServedMinute(Date.now());
+  noteOpenRouterServedMinute(Date.now(), ns);
   saveOpenRouterPoolDay();
 }
 
@@ -713,7 +795,7 @@ export function noteOpenRouterServedRequest(namespace?: string): void {
  * stored day is not today). */
 export function openRouterPoolCountForTests(): number {
   loadOpenRouterPoolDay();
-  return openRouterPoolDay.dayKey === pacificDayStringLocal() ? (openRouterPoolDay.byNs[modelHealthNamespace()] ?? openRouterPoolDay.count ?? 0) : 0;
+  return openRouterPoolDay.dayKey === pacificDayStringLocal() ? (openRouterPoolDay.byNs[poolNsKey(modelHealthNamespace())] ?? 0) : 0;
 }
 
 /** Test-only: drop the in-memory pool cache (and the count) so the
@@ -733,7 +815,7 @@ function openRouterPoolExhausted(namespace?: string): boolean {
   loadOpenRouterPoolDay();
   if (openRouterPoolDay.dayKey !== pacificDayStringLocal()) return false;
   const ns = modelHealthNamespace(namespace);
-  return (openRouterPoolDay.byNs[ns] ?? 0) >= 50;
+  return (openRouterPoolDay.byNs[poolNsKey(ns)] ?? 0) >= 50;
 }
 
 /** S04 M6: served OpenRouter requests in the last rolling minute,
@@ -748,8 +830,8 @@ const openRouterMinuteStampsByNs = new Map<string, number[]>();
  * per-minute window. Called from noteOpenRouterServedRequest — the
  * single served-signal funnel (success or provider HTTP error, never
  * a 408/transport failure). */
-function noteOpenRouterServedMinute(now: number): void {
-  const ns = modelHealthNamespace();
+function noteOpenRouterServedMinute(now: number, namespace?: string): void {
+  const ns = modelHealthNamespace(namespace);
   const arr = (openRouterMinuteStampsByNs.get(ns) ?? []).filter((t) => now - t < 60000);
   arr.push(now);
   openRouterMinuteStampsByNs.set(ns, arr);
@@ -757,9 +839,9 @@ function noteOpenRouterServedMinute(now: number): void {
 }
 
 /** S04 M6: served OpenRouter requests in the current rolling minute. */
-function openRouterMinuteServedCount(): number {
+function openRouterMinuteServedCount(namespace?: string): number {
   const now = Date.now();
-  const ns = modelHealthNamespace();
+  const ns = modelHealthNamespace(namespace);
   const arr = (openRouterMinuteStampsByNs.get(ns) ?? []).filter((t) => now - t < 60000);
   openRouterMinuteStampsByNs.set(ns, arr);
   return arr.length;
@@ -785,12 +867,12 @@ function isUsageParked(u: ModelUsage): boolean {
   return u.dayKey === todayKey();
 }
 
-function usageKeyFor(id: string, admit = true): string {
-  const resolved = resolveUncataloguedModelKey(id, (c) => catalog.has(c), uncataloguedUsageKeys, admit);
-  const ns = modelHealthNamespace();
+function usageKeyFor(id: string, admit = true, namespace?: string): string {
+  const ns = modelHealthNamespace(namespace);
+  const resolved = resolveUncataloguedModelKey(id, (c) => catalog.has(c), uncataloguedSetFor(ns), admit);
   return ns === 'shared' ? resolved : `${ns}\u0000${resolved}`;
 }
-function getUsage(id: string): ModelUsage {
+function getUsage(id: string, namespace?: string): ModelUsage {
   // R4 F-01: the key is bounded — an uncatalogued client-supplied id
   // keeps its own entry only within the shared uncatalogued budget,
   // otherwise it lands in the 'unknown' bucket (see
@@ -800,7 +882,7 @@ function getUsage(id: string): ModelUsage {
   // uncatalogued (junk) entries, then the 'unknown' bucket, and only
   // as a last resort a catalog entry — a junk flood must never push
   // live models (and their 404 parks / cooldowns) out of the map.
-  const key = usageKeyFor(id);
+  const key = usageKeyFor(id, true, namespace);
   const u = usage.get(key);
   const day = todayKey();
   if (!u || u.dayKey !== day) {
@@ -856,10 +938,16 @@ function getUsage(id: string): ModelUsage {
           break;
         }
       }
-      if (victim === undefined) victim = oldestBlocked;
+      // C03-L5: never evict a parked/cooling entry — when every
+      // entry is blocked the new record stays unstored (returned
+      // fresh below) instead of dropping a live park.
+      if (victim === undefined && oldestBlocked !== undefined) return fresh;
       if (victim !== undefined) {
         usage.delete(victim);
-        uncataloguedUsageKeys.delete(victim);
+        const bareVictim = victim.includes('\u0000') ? victim.slice(victim.indexOf('\u0000') + 1) : victim;
+        const victimNs = victim.includes('\u0000') ? victim.slice(0, victim.indexOf('\u0000')) : 'shared';
+        uncataloguedByNs.get(victimNs)?.delete(bareVictim);
+        uncataloguedUsageKeys.delete(bareVictim);
       }
     }
     usage.set(key, fresh);
@@ -885,14 +973,14 @@ function getUsage(id: string): ModelUsage {
  * exception: a still-valid RPD park (deadUntil in the future) is
  * keyed to midnight Pacific, up to 8h after the UTC day rolls over —
  * it stays parked until its own deadline, not the UTC date change. */
-function peekUsage(id: string): ModelUsage {
-  const resolved = resolveUncataloguedModelKey(id, (candidate) => catalog.has(candidate), uncataloguedUsageKeys, false);
-  // Junk ids past the uncatalogued budget must not inherit the
-  // shared unknown bucket's park (B03-L4).
-  if (resolved === MODEL_USAGE_UNKNOWN_BUCKET && id !== MODEL_USAGE_UNKNOWN_BUCKET && !uncataloguedUsageKeys.has(id)) {
+function peekUsage(id: string, namespace?: string): ModelUsage {
+  const ns = modelHealthNamespace(namespace);
+  const admitted = uncataloguedByNs.get(ns) ?? new Set<string>();
+  const resolved = resolveUncataloguedModelKey(id, (candidate) => catalog.has(candidate), admitted, false);
+  if (resolved === MODEL_USAGE_UNKNOWN_BUCKET && id !== MODEL_USAGE_UNKNOWN_BUCKET && !admitted.has(id)) {
     return { dayKey: todayKey(), dayCount: 0, minuteStamps: [], servedDayCount: 0, servedMinuteStamps: [], cooldownUntil: 0, dead: false };
   }
-  const key = usageKeyFor(id, false);
+  const key = usageKeyFor(id, false, namespace);
   const stored = usage.get(key);
   if (!stored) return { dayKey: todayKey(), dayCount: 0, minuteStamps: [], servedDayCount: 0, servedMinuteStamps: [], cooldownUntil: 0, dead: false };
   if (stored.dayKey !== todayKey() && !(stored.dead && stored.deadUntil && stored.deadUntil > Date.now())) {
@@ -905,9 +993,9 @@ function peekUsage(id: string): ModelUsage {
  * cooldown (RPM/TPM/5xx) is still live — callers with a fallback
  * (the Decisions API) skip straight to it instead of paying for
  * doomed attempts against a wall already recorded here. */
-export function isModelParkedOrCoolingDown(id: string): boolean {
+export function isModelParkedOrCoolingDown(id: string, namespace?: string): boolean {
   if (isGloballyDead(id)) return true;
-  const u = peekUsage(id);
+  const u = peekUsage(id, namespace);
   return isUsageParked(u) || u.cooldownUntil > Date.now();
 }
 
@@ -915,7 +1003,9 @@ export function isModelParkedOrCoolingDown(id: string): boolean {
 export function clearModelUsageForTests(id: string): void {
   for (const k of [...usage.keys()]) if (k === id || k.endsWith(`\u0000${id}`)) usage.delete(k);
   uncataloguedUsageKeys.delete(id);
+  for (const set of uncataloguedByNs.values()) set.delete(id);
   globalDeadModels.delete(id);
+  deadReportsByModel.delete(id);
 }
 
 /** Test-only: attempts counted for one model today (noteModelAttempt). */
@@ -949,14 +1039,14 @@ function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null;
 }
 
-async function fetchFreeLLMAPI(): Promise<string[]> {
+async function fetchFreeLLMAPI(deadlineMs?: number): Promise<string[]> {
   const baseUrl = validateFreeLlmApiUrl(process.env.FREE_LLM_API_URL);
   const apiKey = process.env.FREE_LLM_API_KEY || '';
   if (!baseUrl || !apiKey) return [];
   const res = await fetch(`${baseUrl}/models`, {
     redirect: 'manual',
     headers: { Authorization: `Bearer ${apiKey}` },
-    signal: AbortSignal.timeout(20000),
+    signal: AbortSignal.timeout(Math.max(1, Math.min(20000, (deadlineMs ?? Date.now() + 20000) - Date.now()))),
   });
   if (!res.ok) throw new Error(`FreeLLMAPI /v1/models HTTP ${String(res.status)}`);
   const body: unknown = JSON.parse(await readCappedBodyTextOrThrow(res, CATALOG_FETCH_MAX_BYTES, 'FreeLLMAPI catalog response'));
@@ -966,17 +1056,17 @@ async function fetchFreeLLMAPI(): Promise<string[]> {
     .filter(Boolean);
 }
 
-async function fetchOpenRouter(): Promise<Array<{ id: string; contextLength?: number }>> {
+async function fetchOpenRouter(deadlineMs?: number): Promise<Array<{ id: string; contextLength?: number }>> {
   const res = await fetch('https://openrouter.ai/api/v1/models', {
     headers: { Accept: 'application/json' },
-    signal: AbortSignal.timeout(20000),
+    signal: AbortSignal.timeout(Math.max(1, Math.min(20000, (deadlineMs ?? Date.now() + 20000) - Date.now()))),
   });
   if (!res.ok) throw new Error(`OpenRouter /v1/models HTTP ${String(res.status)}`);
   const body: unknown = JSON.parse(await readCappedBodyTextOrThrow(res, CATALOG_FETCH_MAX_BYTES, 'OpenRouter catalog response'));
   const all = isRecord(body) && Array.isArray(body.data) ? body.data : [];
   return all.flatMap((m): Array<{ id: string; contextLength?: number }> => {
     if (!isRecord(m) || typeof m.id !== 'string' || !m.id.endsWith(':free')) return [];
-    return [{ id: m.id, contextLength: typeof m.context_length === 'number' ? m.context_length : undefined }];
+    return [{ id: m.id, contextLength: typeof m.context_length === 'number' && Number.isFinite(m.context_length) ? Math.max(0, Math.min(10_000_000, Math.floor(m.context_length))) : undefined }];
   });
 }
 
@@ -985,18 +1075,19 @@ async function fetchOpenRouter(): Promise<Array<{ id: string; contextLength?: nu
 // one Gemini key, keep only models that support generateContent, drop the
 // retired 1.0/1.5 generations, strip the `models/` prefix. Exclusion of
 // paid/media models happens at ingestion (isModelExcluded), not here.
-export async function fetchGeminiModels(apiKey: string): Promise<string[]> {
+export async function fetchGeminiModels(apiKey: string, deadlineMs?: number): Promise<string[]> {
   // ORC-M6: follow nextPageToken — the old single fetch silently dropped
   // every model past the first page (the live list is ~100+ models, and
   // the API pages at 50 by default). Safety cap: 10 pages.
   const ids: string[] = [];
   let pageToken: string | undefined;
   for (let page = 0; page < 10; page++) {
+    if (deadlineMs !== undefined && Date.now() >= deadlineMs) break;
     const url = `https://generativelanguage.googleapis.com/v1beta/models?pageSize=100${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`;
     const res = await fetch(url, {
       redirect: 'manual',
       headers: { Accept: 'application/json', 'x-goog-api-key': apiKey },
-      signal: AbortSignal.timeout(20000),
+      signal: AbortSignal.timeout(Math.max(1, Math.min(20000, (deadlineMs ?? Date.now() + 20000) - Date.now()))),
     });
     if (!res.ok) throw new Error(`Gemini /v1beta/models HTTP ${String(res.status)}`);
     const body: unknown = JSON.parse(await readCappedBodyTextOrThrow(res, CATALOG_FETCH_MAX_BYTES, 'Gemini catalog response'));
@@ -1085,13 +1176,21 @@ async function readProviderKeyDescriptorsFromStores(provider: 'gemini' | 'groq' 
   if (opts?.unfiltered || opts?.envOnly || (ownerKey !== undefined && isOwnerPairing(ownerKey))) {
     for (const k of envProviderKeys(provider)) add(k, { source: 'env' });
   }
-  if (opts?.envOnly) return out;
+  if (opts?.envOnly) return filterDisabledDescriptors(provider, out);
+  // C03-M6: bounded reads (size + entry caps, like readSecretsPool)
+  // and disabled/inactive rows never handed out.
+  const readCappedJsonArray = async (file: string): Promise<unknown[]> => {
+    const stat = await fs.stat(file).catch(() => null);
+    if (!stat || stat.size > 4_000_000) return [];
+    const parsed: unknown = JSON.parse(await fs.readFile(file, 'utf-8'));
+    return Array.isArray(parsed) ? parsed.slice(0, 1000) : [];
+  };
   try {
-    const raw = await fs.readFile(path.join(DATA_DIR, 'router-keys.json'), 'utf-8');
-    const parsed: unknown = JSON.parse(raw);
+    const parsed = await readCappedJsonArray(path.join(DATA_DIR, 'router-keys.json'));
     if (Array.isArray(parsed)) {
       for (const s of parsed) {
         if (isRecord(s) && s.provider === provider && typeof s.key === 'string'
+          && s.disabled !== true && s.isActive !== false && s.status !== 'disabled'
           && isStoreKeyVisibleToOwner(typeof s.addedBy === 'string' ? s.addedBy : null, ownerKey, opts?.unfiltered, opts?.googleSub, typeof s.googleSub === 'string' ? s.googleSub : null)) {
           add(s.key, {
             source: 'dashboard',
@@ -1104,11 +1203,10 @@ async function readProviderKeyDescriptorsFromStores(provider: 'gemini' | 'groq' 
     }
   } catch { /* no dashboard keys yet */ }
   try {
-    const raw = await fs.readFile(path.join(process.cwd(), '.secrets.json'), 'utf-8');
-    const parsed: unknown = JSON.parse(raw);
+    const parsed = await readCappedJsonArray(path.join(process.cwd(), '.secrets.json'));
     if (Array.isArray(parsed)) {
       for (const s of parsed) {
-        if (isRecord(s) && s.provider === provider && s.isActive !== false && typeof s.apiKey === 'string'
+        if (isRecord(s) && s.provider === provider && s.isActive !== false && s.disabled !== true && s.status !== 'disabled' && typeof s.apiKey === 'string'
           && isStoreKeyVisibleToOwner(typeof s.addedBy === 'string' ? s.addedBy : null, ownerKey, opts?.unfiltered, opts?.googleSub, typeof s.googleSub === 'string' ? s.googleSub : null)) {
           add(s.apiKey, {
             source: 'secrets',
@@ -1141,7 +1239,34 @@ async function readProviderKeyDescriptorsFromStores(provider: 'gemini' | 'groq' 
       });
     }
   }
-  return out;
+  return filterDisabledDescriptors(provider, out);
+}
+
+/** C03-M6: overlay persisted disabled state (data/key-state.json,
+ * read directly — keyState imports this module) so voice/decision/
+ * discovery callers never receive a disabled key. Bounded read;
+ * a missing/corrupt file filters nothing (other gates still apply). */
+async function filterDisabledDescriptors(
+  provider: 'gemini' | 'groq' | 'openrouter',
+  descriptors: ProviderKeyDescriptor[],
+): Promise<ProviderKeyDescriptor[]> {
+  if (!descriptors.length) return descriptors;
+  try {
+    const file = path.join(DATA_DIR, 'key-state.json');
+    const stat = await fs.stat(file).catch(() => null);
+    if (!stat || stat.size > 4_000_000) return descriptors;
+    const parsed: unknown = JSON.parse(await fs.readFile(file, 'utf-8'));
+    const entries = isRecord(parsed) && isRecord(parsed.entries) ? parsed.entries : null;
+    if (!entries) return descriptors;
+    return descriptors.filter((d) => {
+      const fp = crypto.createHash('sha256').update(d.value.trim()).digest('hex');
+      const key = d.ownerUid ? `${d.ownerUid}:${provider}:${fp}` : `${provider}:${fp}`;
+      const entry = entries[key];
+      return !(isRecord(entry) && entry.status === 'disabled');
+    });
+  } catch {
+    return descriptors;
+  }
 }
 
 /**
@@ -1258,9 +1383,11 @@ export async function seedConfiguredProviderModels(skipGemini = false): Promise<
   // Gemini entirely when the user's keys lived only in the dashboard.
   // R3 L1: this is a server-side catalog read, not a per-turn read, so
   // it passes the explicit { unfiltered: true } flag.
-  const geminiKeys = await listProviderKeys('gemini', undefined, { unfiltered: true });
-  const groqKeys = await listProviderKeys('groq', undefined, { unfiltered: true });
-  const openRouterKeys = await readProviderKeyDescriptorsFromStores('openrouter', undefined, { unfiltered: true });
+  const [geminiKeys, groqKeys, openRouterKeys] = await Promise.all([
+    listProviderKeys('gemini', undefined, { unfiltered: true }),
+    listProviderKeys('groq', undefined, { unfiltered: true }),
+    readProviderKeyDescriptorsFromStores('openrouter', undefined, { unfiltered: true }),
+  ]);
   // Per-login pools (2026-12-06): pool keys live in Firestore under each
   // user's uid, invisible to this uid-less server-side read — so a user
   // whose keys live ONLY in their pool would never seed their provider's
@@ -1276,6 +1403,11 @@ export async function seedConfiguredProviderModels(skipGemini = false): Promise<
   const poolStoreAvailable = isPoolStoreAvailable();
   const hasGemini = geminiKeys.length > 0 || poolStoreAvailable;
   const hasGroq = groqKeys.length > 0 || poolStoreAvailable;
+  // C03-M5: seeded solely on pool-store existence = unkeyed seed.
+  const unkeyedSeed = (envVar: string): boolean => poolStoreAvailable && (
+    (envVar === 'GEMINI_API_KEYS' && geminiKeys.length === 0)
+    || (envVar === 'GROQ_API_KEYS' && groqKeys.length === 0)
+    || (envVar === 'OPENROUTER_API_KEYS' && openRouterKeys.length === 0));
   // R2P1 M2 + R2P2 S04 M2: OpenRouter counts as configured from ANY
   // store (env, dashboard Keys tab, secrets pool) or a per-login
   // pool — the pass-1 fix read env + pool only, so a dashboard-only
@@ -1306,10 +1438,11 @@ export async function seedConfiguredProviderModels(skipGemini = false): Promise<
     const existing = catalog.get(m.id);
     if (!existing) {
       if (catalogAdmissionRefused(m.id)) continue;
-      catalog.set(m.id, { id: m.id, providers: [...m.providers].slice(0, CATALOG_MAX_PROVIDERS), source: 'configured' });
+      catalog.set(m.id, { id: m.id, providers: [...m.providers].slice(0, CATALOG_MAX_PROVIDERS), source: 'configured', ...(unkeyedSeed(m.envVar) ? { seededUnkeyed: true } : {}) });
       added++;
     } else {
       for (const p of m.providers) pushCatalogProvider(existing, p);
+      if (!unkeyedSeed(m.envVar)) delete existing.seededUnkeyed;
     }
   }
   return added;
@@ -1347,20 +1480,41 @@ function pruneStaleProvider(provider: string, kept: Set<string>): void {
   }
 }
 
-let refreshCatalogInFlight: Promise<{ freellmapi: number; openrouter: number; geminiLive: number; total: number; live: boolean }> | null = null;
+type RefreshCounts = { freellmapi: number; openrouter: number; geminiLive: number; total: number; live: boolean };
+let refreshCatalogInFlight: Promise<RefreshCounts> | null = null;
 let refreshInFlightIdentity = '';
-export function refreshCatalog(ownerKey?: string, googleSub?: string | null): Promise<{ freellmapi: number; openrouter: number; geminiLive: number; total: number; live: boolean }> {
+/** C03-M4: at most ONE queued follow-up; latest identity wins. */
+let queuedRefresh: { promise: Promise<RefreshCounts>; ownerKey?: string; googleSub?: string | null } | null = null;
+let lastRefreshCompletedAt = 0;
+export function refreshCatalog(ownerKey?: string, googleSub?: string | null): Promise<RefreshCounts> {
   const identity = `${ownerKey ?? ''}\u0000${googleSub ?? ''}`;
   if (refreshCatalogInFlight) {
-    if (identity === refreshInFlightIdentity || (!ownerKey && !googleSub)) return refreshCatalogInFlight;
-    // Different requester: queue a follow-up with their identity.
-    return refreshCatalogInFlight.then(() => refreshCatalog(ownerKey, googleSub));
+    if (identity === refreshInFlightIdentity && (ownerKey || googleSub)) return refreshCatalogInFlight; // identity-less (key-add) must queue a follow-up: in-flight may predate the new key
+    if (queuedRefresh) {
+      queuedRefresh.ownerKey = ownerKey;
+      queuedRefresh.googleSub = googleSub;
+      return queuedRefresh.promise;
+    }
+    const promise = refreshCatalogInFlight.then(() => {
+      const q = queuedRefresh;
+      queuedRefresh = null;
+      return refreshCatalog(q?.ownerKey, q?.googleSub);
+    });
+    queuedRefresh = { promise, ownerKey, googleSub };
+    return promise;
   }
   refreshInFlightIdentity = identity;
-  refreshCatalogInFlight = refreshCatalogInner(ownerKey, googleSub).finally(() => { refreshCatalogInFlight = null; refreshInFlightIdentity = ''; });
+  refreshCatalogInFlight = refreshCatalogInner(ownerKey, googleSub)
+    .finally(() => { refreshCatalogInFlight = null; refreshInFlightIdentity = ''; lastRefreshCompletedAt = Date.now(); });
   return refreshCatalogInFlight;
 }
-async function refreshCatalogInner(ownerKey?: string, googleSub?: string | null): Promise<{ freellmapi: number; openrouter: number; geminiLive: number; total: number; live: boolean }> {
+/** C03-M4: ms since last completed refresh (route throttle seam). */
+export function catalogRefreshAgeMs(): number {
+  return lastRefreshCompletedAt ? Date.now() - lastRefreshCompletedAt : Number.POSITIVE_INFINITY;
+}
+async function refreshCatalogInner(ownerKey?: string, googleSub?: string | null): Promise<RefreshCounts> {
+  // C03-M4: overall 60 s deadline across all provider fetches.
+  const refreshDeadlineMs = Date.now() + 60_000;
   const counts = { freellmapi: 0, openrouter: 0, geminiLive: 0, total: 0 };
   const sources: string[] = [];
   // Live Gemini discovery FIRST: the live list is authoritative for which
@@ -1381,7 +1535,7 @@ async function refreshCatalogInner(ownerKey?: string, googleSub?: string | null)
     if (geminiKeys.length) {
       let lastErr: unknown = null;
       for (const k of geminiKeys.slice(0, 3)) {
-        try { liveGeminiIds = await fetchGeminiModels(k); lastErr = null; break; }
+        try { liveGeminiIds = await fetchGeminiModels(k, refreshDeadlineMs); lastErr = null; break; }
         catch (e) { lastErr = e; }
       }
       if (lastErr) throw lastErr;
@@ -1391,7 +1545,7 @@ async function refreshCatalogInner(ownerKey?: string, googleSub?: string | null)
         // R2P1 L1: an expired time-limited free id is dropped at
         // ingestion like a paid/retired one — it must not re-enter the
         // catalog from a stale live list past its free window.
-        if (!isFreeAllowlistedModel(id) || isExpiredFreeModel(id)) { excluded++; continue; }
+        if (!isFreeAllowlistedModel(id) || isExpiredFreeModel(id) || expectedProviderForModelId(id) !== 'gemini') { excluded++; continue; }
         if (catalogAdmissionRefused(id)) { excluded++; admissionRefused++; continue; }
         keptGemini.add(id);
         const prev = catalog.get(id) || { id, providers: [], source: 'gemini-live' };
@@ -1431,7 +1585,7 @@ async function refreshCatalogInner(ownerKey?: string, googleSub?: string | null)
     }
   }
   try {
-    const ids = await fetchFreeLLMAPI();
+    const ids = Date.now() < refreshDeadlineMs ? await fetchFreeLLMAPI(refreshDeadlineMs) : [];
     let excluded = 0; let admissionRefused = 0;
     const keptFreellmapi = new Set<string>();
     for (const id of ids) {
@@ -1462,13 +1616,13 @@ async function refreshCatalogInner(ownerKey?: string, googleSub?: string | null)
     console.warn(`[model-chain] FreeLLMAPI catalog fetch failed: ${err instanceof Error ? err.message : String(err)}`);
   }
   try {
-    const models = await fetchOpenRouter();
+    const models = Date.now() < refreshDeadlineMs ? await fetchOpenRouter(refreshDeadlineMs) : [];
     let excluded = 0; let admissionRefused = 0;
     const keptOpenRouter = new Set<string>();
     for (const m of models) {
       // R2P1 L1: expired time-limited free ids are dropped at ingestion
       // like paid/retired ones.
-      if (isModelExcluded(m.id) || isExpiredFreeModel(m.id)) { excluded++; continue; }
+      if (!isFreeAllowlistedModel(m.id) || isExpiredFreeModel(m.id) || expectedProviderForModelId(m.id) !== 'openrouter') { excluded++; continue; }
       if (catalogAdmissionRefused(m.id)) { excluded++; admissionRefused++; continue; }
       keptOpenRouter.add(m.id);
       const prev = catalog.get(m.id) || { id: m.id, providers: [], source: 'openrouter', contextLength: m.contextLength };
@@ -1477,7 +1631,7 @@ async function refreshCatalogInner(ownerKey?: string, googleSub?: string | null)
       // creation literal above only sets it for new entries, so a model
       // whose context window changed on OpenRouter kept the stale value
       // in the persisted catalog indefinitely.
-      if (typeof m.contextLength === 'number') prev.contextLength = m.contextLength;
+      if (typeof m.contextLength === 'number') prev.contextLength = Math.max(0, Math.min(10_000_000, Math.floor(m.contextLength)));
       catalog.set(m.id, prev);
     }
     counts.openrouter = keptOpenRouter.size;
@@ -1531,42 +1685,50 @@ async function refreshCatalogInner(ownerKey?: string, googleSub?: string | null)
 async function loadPersistedCatalog(): Promise<void> {
   catalogVersion++;
   try {
-    // RAM S10: a hand-grown/corrupt catalog file must not load whole.
     const stat = await fs.stat(CATALOG_FILE);
     if (stat.size > CATALOG_FETCH_MAX_BYTES) return;
     const raw = await fs.readFile(CATALOG_FILE, 'utf-8');
     const parsed: unknown = JSON.parse(raw);
     if (!isRecord(parsed)) return;
     const models = Array.isArray(parsed.models) ? parsed.models : [];
-    for (const m of models) {
-      // 'configured'-source models are re-seeded from the env on each boot;
-      // drop stale ones here so removing a provider's keys removes its models.
+    const KNOWN_SOURCES = new Set(['gemini-live', 'freellmapi', 'openrouter', 'configured']);
+    const seenIds = new Set<string>();
+    for (const m of models.slice(0, CATALOG_MAX_ENTRIES)) {
       if (
         isRecord(m) &&
         typeof m.id === 'string' &&
+        !seenIds.has(m.id) &&
         !catalogAdmissionRefused(m.id) &&
         isFreeAllowlistedModel(m.id) &&
         !isExpiredFreeModel(m.id) &&
         m.source !== 'configured' &&
         Array.isArray(m.providers) &&
-        typeof m.source === 'string' && m.source.length <= 64
+        typeof m.source === 'string' && KNOWN_SOURCES.has(m.source)
       ) {
+        seenIds.add(m.id);
         const KNOWN = new Set(['gemini', 'groq', 'openrouter', 'freellmapi']);
-        const providers = m.providers
-          .filter((p): p is string => typeof p === 'string' && KNOWN.has(p))
+        // C03-H2: provider labels must be consistent with id shape —
+        // inconsistent labels are stripped, and an entry whose only
+        // labels were inconsistent is dropped whole (never routed
+        // to the wrong/paid provider).
+        const providers = [...new Set(m.providers
+          .filter((p): p is string => typeof p === 'string' && KNOWN.has(p) && isProviderConsistentWithModelId(m.id as string, p)))]
           .slice(0, CATALOG_MAX_PROVIDERS);
         if (!providers.length) continue;
         catalog.set(m.id, {
           id: m.id,
           providers,
-          contextLength: typeof m.contextLength === 'number' ? m.contextLength : undefined,
+          contextLength: typeof m.contextLength === 'number' && Number.isFinite(m.contextLength)
+            ? Math.max(0, Math.min(10_000_000, Math.floor(m.contextLength))) : undefined,
           source: m.source,
         });
       }
     }
-    catalogFetchedAt = typeof parsed.fetchedAt === 'number' ? parsed.fetchedAt : null;
+    // C03-M5: future fetchedAt clamps to now; sources whitelisted.
+    catalogFetchedAt = typeof parsed.fetchedAt === 'number' && Number.isFinite(parsed.fetchedAt)
+      ? Math.min(parsed.fetchedAt, Date.now()) : null;
     catalogSources = Array.isArray(parsed.sources)
-      ? parsed.sources.filter((s): s is string => typeof s === 'string' && s.length <= 64).slice(0, 16)
+      ? parsed.sources.filter((s): s is string => typeof s === 'string' && KNOWN_SOURCES.has(s)).slice(0, 16)
       : [];
   } catch { /* no persisted catalog yet */ }
 }
@@ -1668,15 +1830,16 @@ export function modelChainStatus(): ModelStatusEntry[] {
     // refresh prune — chains/picker already omit it; status must too.
     if (isExpiredFreeModel(id)) continue;
     const u = peekUsage(id);
-    const inCooldown = u.cooldownUntil > now;
-    const parked = u.dead && (!u.deadUntil || now < u.deadUntil);
+    const shared = peekUsage(id, 'shared'); // C03-M1: serving-key (shared) health is visible too
+    const inCooldown = u.cooldownUntil > now || shared.cooldownUntil > now;
+    const parked = (u.dead && (!u.deadUntil || now < u.deadUntil)) || (shared.dead && (!shared.deadUntil || now < shared.deadUntil));
     out.push({
       model: id,
       provider: providerOf(id),
-      healthy: isHealthy(id),
+      healthy: isHealthy(id) && isHealthy(id, 'shared'),
       limitKind: u.lastLimitKind,
       limitLabel: u.lastLimitKind ? limitLabel(u.lastLimitKind, inCooldown ? Math.ceil((u.cooldownUntil - now) / 1000) : undefined) : undefined,
-      cooldownRemainingSec: inCooldown ? Math.ceil((u.cooldownUntil - now) / 1000) : 0,
+      cooldownRemainingSec: inCooldown ? Math.ceil((Math.max(u.cooldownUntil, shared.cooldownUntil) - now) / 1000) : 0,
       dailyResetAt: parked && u.deadUntil ? u.deadUntil : undefined,
       lastError: u.lastError,
     });
@@ -1712,9 +1875,11 @@ export async function firstOpenRouterFreeModel(): Promise<string | null> {
     const raw = await fs.readFile(CATALOG_FILE, 'utf-8');
     const parsed: unknown = JSON.parse(raw);
     const models = isRecord(parsed) && Array.isArray(parsed.models) ? parsed.models : [];
-    for (const m of models) {
-      if (isRecord(m) && typeof m.id === 'string' && m.id.endsWith(':free') && isFreeAllowlistedModel(m.id) && !isExpiredFreeModel(m.id) && isHealthy(m.id)) return m.id;
-    }
+    const persisted = models
+      .flatMap((m) => (isRecord(m) && typeof m.id === 'string' ? [m.id] : []))
+      .filter((id) => id.endsWith(':free') && isFreeAllowlistedModel(id) && !isExpiredFreeModel(id) && isHealthy(id))
+      .sort((a, b) => scoreModel(b, 'chat') - scoreModel(a, 'chat') || a.localeCompare(b));
+    if (persisted.length) return persisted[0];
   } catch { /* no persisted catalog yet */ }
   return null;
 }
@@ -1731,8 +1896,8 @@ export function parseRetryAfter(value: string | null | undefined): number | null
   return null;
 }
 
-export function noteModelAttempt(model: string, keyId?: string): void {
-  const u = getUsage(model);
+export function noteModelAttempt(model: string, keyId?: string, namespace?: string): void {
+  const u = getUsage(model, namespace);
   const now = Date.now();
   pruneMinuteStamps(u, now);
   u.minuteStamps.push(now);
@@ -1745,9 +1910,9 @@ export function noteModelAttempt(model: string, keyId?: string): void {
   if (keyId === '__never__') u.dayCount += 0;
 }
 
-export function recordModelSuccess(model: string): void {
-  globalDeadModels.delete(model);
-  const u = getUsage(model);
+export function recordModelSuccess(model: string, namespace?: string): void {
+  clearDeadReport(model, modelHealthNamespace(namespace));
+  const u = getUsage(model, namespace);
   u.cooldownUntil = 0;
   u.lastError = undefined;
   // R2-P3-S04-L1: a served success is stronger evidence than an earlier
@@ -1762,18 +1927,18 @@ export function recordModelSuccess(model: string): void {
   // served daily/RPM budgets (non-OpenRouter caps are served-based).
   noteServedRequest(u, Date.now());
   // A20 (M89): one served request against the shared OpenRouter pool.
-  if (isOpenRouterModel(model)) noteOpenRouterServedRequest();
+  if (isOpenRouterModel(model)) noteOpenRouterServedRequest(namespace);
 }
 
-export function recordModelFailure(model: string, status?: number, retryAfter?: string | null, message?: string | null): void {
-  const u = getUsage(model);
+export function recordModelFailure(model: string, status?: number, retryAfter?: string | null, message?: string | null, namespace?: string): void {
+  const u = getUsage(model, namespace);
   const now = Date.now();
   // A20 (M89): a real provider HTTP response counts as one served
   // OpenRouter request even when it is an error (429/5xx/404 — the
   // provider received and counted it). A client-side timeout (408) or
   // a transport failure (no status) never reached the provider, so it
   // does not count.
-  if (isOpenRouterModel(model) && status !== undefined && status !== 408) noteOpenRouterServedRequest();
+  if (isOpenRouterModel(model) && status !== undefined && status !== 408) noteOpenRouterServedRequest(namespace);
   // S04 M5: a provider HTTP response is a served request (success or
   // error — the provider received and counted it), so it counts
   // toward the served daily/RPM budgets. A client-side timeout (408)
@@ -1789,7 +1954,9 @@ export function recordModelFailure(model: string, status?: number, retryAfter?: 
     // 429 after an earlier TPM 429 was misclassified `tpm` and parked
     // only 65 s instead of until midnight Pacific (and vice versa).
     // No message means 'unknown' → the short RPM cooldown.
-    const kind = classifyRateLimit(status, message);
+    let kind = classifyRateLimit(status, message);
+    // C03-L6: a short Retry-After contradicts an RPD classification.
+    if (kind === 'rpd' && ra !== null && ra <= 120) kind = 'rpm';
     u.lastLimitKind = kind;
     u.lastLimitAt = now;
     if (kind === 'rpd') {
@@ -1802,12 +1969,13 @@ export function recordModelFailure(model: string, status?: number, retryAfter?: 
     } else {
       // RPM/TPM: per-minute budget, rolling reset. Short cooldown; the
       // chain rotates to the next key/model immediately.
-      const waitSec = Math.max(65, ra ?? 65);
+      // C03-L6: RPM/TPM park capped at 120 s (RPD handled above).
+      const waitSec = Math.min(120, Math.max(65, ra ?? 65));
       u.cooldownUntil = now + waitSec * 1000;
       u.lastError = `${limitLabel(kind, waitSec)}${ra ? ` (Retry-After ${String(ra)}s)` : ''}`;
     }
   } else if (status === 404) {
-    globalDeadModels.set(model, Date.UTC(new Date(now).getUTCFullYear(), new Date(now).getUTCMonth(), new Date(now).getUTCDate() + 1));
+    noteDeadReport(model, modelHealthNamespace(namespace), Date.UTC(new Date(now).getUTCFullYear(), new Date(now).getUTCMonth(), new Date(now).getUTCDate() + 1));
     u.dead = true;
     u.deadUntil = undefined;
     u.lastError = 'HTTP 404 — model unavailable';
@@ -1821,7 +1989,7 @@ export function recordModelFailure(model: string, status?: number, retryAfter?: 
     // from every chain until the UTC day rolls over. With no message
     // the fault is unprovable, so it is treated as request-fault.
     if (isModelFault400(message)) {
-      globalDeadModels.set(model, Date.UTC(new Date(now).getUTCFullYear(), new Date(now).getUTCMonth(), new Date(now).getUTCDate() + 1));
+      noteDeadReport(model, modelHealthNamespace(namespace), Date.UTC(new Date(now).getUTCFullYear(), new Date(now).getUTCMonth(), new Date(now).getUTCDate() + 1));
       u.dead = true;
       u.deadUntil = undefined;
       u.lastError = 'HTTP 400 — model unavailable';
@@ -1849,15 +2017,18 @@ export function recordModelFailure(model: string, status?: number, retryAfter?: 
 export function isModelFault400(message?: string | null): boolean {
   const m = (message ?? '').toLowerCase();
   if (!m) return false;
+  // C03-H3: capability/schema rejections ("model does not support
+  // tools/response_format/image…") are request faults, never dead-park.
+  if (/(tool|function|schema|response_format|image|modality|parameter)/.test(m)) return false;
   if (/no endpoints found/.test(m)) return true;
-  if (/model[^]{0,100}(not found|not valid|unavailable|not supported|does not exist|doesn't exist|unknown|not available|no longer)/.test(m)) return true;
+  if (/model[^]{0,100}(not found|not a valid model|invalid model|does not exist|doesn't exist|no longer (available|exists))/.test(m)) return true;
   if (/(not found|does not exist|doesn't exist)[^]{0,60}model/.test(m)) return true;
   return false;
 }
 
-function isHealthy(id: string): boolean {
+function isHealthy(id: string, namespace?: string): boolean {
   if (isGloballyDead(id)) return false;
-  const u = peekUsage(id);
+  const u = peekUsage(id, namespace);
   // An RPD park expires at midnight Pacific; after that the model is live again.
   if (u.dead && u.deadUntil && Date.now() >= u.deadUntil) {
     u.dead = false;
@@ -1875,7 +2046,7 @@ function isHealthy(id: string): boolean {
     // S04 M6: the published OpenRouter free limit is a SHARED 20 RPM
     // across all :free models — with N healthy models in a chain each
     // could otherwise send 20/min (3 models = 60/min) before any 429.
-    if (openRouterMinuteServedCount() >= 20) return false;
+    if (openRouterMinuteServedCount(namespace) >= 20) return false;
   } else {
     // S04 M5: non-OpenRouter caps count SERVED requests, not attempts
     // — timeouts / 5xx / transport failures never reached the provider
@@ -1885,7 +2056,7 @@ function isHealthy(id: string): boolean {
     if (u.servedMinuteStamps.length >= rpmCap(id)) return false;
     if (u.servedDayCount >= dailyCap(id)) return false;
   }
-  if (isOpenRouterModel(id) && openRouterPoolExhausted()) {
+  if (isOpenRouterModel(id) && openRouterPoolExhausted(namespace)) {
     return false; // OpenRouter free 50/day shared pool exhausted (persisted)
   }
   return true;
@@ -1896,8 +2067,14 @@ function isHealthy(id: string): boolean {
  * getChainForTask applies, so a caller-constrained chain stops
  * re-attempting a parked head model across every key on every
  * sub-call. */
-export function isModelHealthy(id: string): boolean {
-  return isHealthy(id);
+export function isModelHealthy(id: string, namespace?: string): boolean {
+  return isHealthy(id, namespace);
+}
+/** C03-M1: serving-key health namespace (key owner uid, else shared). */
+export function servingKeyNamespace(googleSub?: string | null, addedBy?: string | null): string {
+  if (googleSub) return `g:${googleSub}`;
+  if (addedBy && addedBy !== 'legacy') return `p:${addedBy}`;
+  return 'shared';
 }
 
 // ---------------------------------------------------------------------------
@@ -2060,6 +2237,11 @@ export function isSelectableFreeModel(
   // was prepended to every vision chain and failed before failover.
   if (opts?.task === 'vision' && !isVisionCapableFreeModel(clean, providerOf(clean))) {
     return { ok: false, reason: `Model ${clean} cannot read images and cannot be the vision model.` };
+  }
+  // C03-M5: an unkeyed seed is selectable only with proof of a key.
+  if (catalog.get(clean)?.seededUnkeyed && opts?.keyedProviders && !opts.keyedProviders.has(providerOf(clean))) {
+    const label = KEYED_PROVIDER_LABELS[providerOf(clean)] ?? providerOf(clean);
+    return { ok: false, reason: `Model ${clean} needs a ${label} key — add one in the Keys tab to use it.` };
   }
   if (opts?.keyedProviders) {
     const provider = providerOf(clean);
@@ -2266,6 +2448,7 @@ export function getAllModelsByTask(opts: { voiceModels?: readonly string[]; ttsM
   const baseSelectable: Array<{ id: string; provider: string; healthy: boolean; limitLabel?: string; selectable: boolean; needsKeyLabel?: string }> = [];
   for (const [id] of catalog) {
     if (id.startsWith('auto:')) continue;
+    // Admissibility only here; keyed-ness drives visible-but-unselectable below.
     if (!isSelectableFreeModel(id).ok) continue;
     const provider = providerOf(id);
     // R2P1 L5: with the caller's keyed providers threaded, a model
@@ -2275,7 +2458,7 @@ export function getAllModelsByTask(opts: { voiceModels?: readonly string[]; ttsM
     // time. Without keyedProviders the old behaviour stands (all
     // selectable).
     const keyed = opts.keyedProviders;
-    const needsKey = keyed !== undefined && KEYED_PROVIDERS.has(provider) && !keyed.has(provider);
+    const needsKey = KEYED_PROVIDERS.has(provider) && !(keyed?.has(provider) ?? false) && (keyed !== undefined || catalog.get(id)?.seededUnkeyed === true);
     const u = peekUsage(id);
     const inCooldown = u.cooldownUntil > now;
     baseSelectable.push({

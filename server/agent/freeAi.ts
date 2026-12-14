@@ -66,18 +66,27 @@ export type FreeAiTask = 'coding' | 'cheap' | 'chat' | 'planning';
 export const FREEAI_MODEL_EXPIRY: Readonly<Record<string, string>> = Object.freeze({
   'muse-ember-1.1': '2026-12-15',
 });
+/** C03-L9: exact expiry instants, aligned with modelChain
+ * (muse-ember free window ends 11:59pm PT 15 Dec 2026 =
+ * 2026-12-16T08:00:00Z). Bare ids carry a re-verify deadline:
+ * fail closed after it until the $0 listing is rechecked. */
+export const FREEAI_MODEL_EXPIRY_MS: Readonly<Record<string, number>> = Object.freeze({
+  'muse-ember-1.1': Date.UTC(2026, 11, 16, 8, 0, 0),
+  'nemotron-3.5-lightning-free': Date.UTC(2027, 0, 14, 0, 0, 0),
+  'flint-v1.1': Date.UTC(2027, 0, 14, 0, 0, 0),
+});
 export function freeAiChain(task: FreeAiTask, nowMs: number = Date.now()): string[] {
   const chain = task === 'cheap' || task === 'chat' ? [...FREEAI_CHEAP_CHAIN] : [...FREEAI_CODING_CHAIN];
   return chain.filter((m) => {
-    const exp = FREEAI_MODEL_EXPIRY[m];
-    return !exp || Date.parse(`${exp}T23:59:59Z`) >= nowMs;
+    const exp = FREEAI_MODEL_EXPIRY_MS[m];
+    return exp === undefined || exp > nowMs;
   });
 }
 
 export function isFreeAiModel(model: string | null | undefined, nowMs: number = Date.now()): boolean {
   if (typeof model !== 'string' || !FREEAI_MODEL_ALLOWLIST.has(model)) return false;
-  const exp = FREEAI_MODEL_EXPIRY[model];
-  return !exp || Date.parse(`${exp}T23:59:59Z`) >= nowMs;
+  const exp = FREEAI_MODEL_EXPIRY_MS[model];
+  return exp === undefined || exp > nowMs;
 }
 
 /** Synthetic-key id prefix. The attempt loop, accounting helpers and
@@ -342,6 +351,21 @@ function contentToText(content: unknown): string {
   return '';
 }
 
+// C03-L9: own breaker/pacing for the direct chat path.
+let freeAiFailures = 0;
+let freeAiParkedUntilMs = 0;
+let freeAiInFlight = 0;
+let freeAiLastSendMs = 0;
+export function resetFreeAiBreakerForTests(): void {
+  freeAiFailures = 0; freeAiParkedUntilMs = 0; freeAiInFlight = 0; freeAiLastSendMs = 0;
+}
+function noteFreeAiFailure(nowMs: number): void {
+  freeAiFailures += 1;
+  if (freeAiFailures >= 3) {
+    freeAiParkedUntilMs = nowMs + Math.min(60 * 60_000, 5 * 60_000 * 2 ** (freeAiFailures - 3));
+  }
+}
+
 export async function freeAiChatOnce(opts: {
   system?: string;
   user: string;
@@ -356,6 +380,12 @@ export async function freeAiChatOnce(opts: {
   if (!isFreeAiConfigured(env)) {
     const err = new Error(FREE_TIER_UNAVAILABLE_MESSAGE_BN) as Error & { code: string };
     err.code = FREEAI_UNAVAILABLE_CODE;
+    throw err;
+  }
+  if (Date.now() < freeAiParkedUntilMs || freeAiInFlight >= 2) {
+    const err = new Error(FREE_TIER_UNAVAILABLE_MESSAGE_BN) as Error & { code: string; retryAfterSeconds?: number };
+    err.code = FREEAI_UNAVAILABLE_CODE;
+    err.retryAfterSeconds = Math.max(1, Math.ceil((freeAiParkedUntilMs - Date.now()) / 1000));
     throw err;
   }
   const fetchFn = opts.fetchFn ?? fetch;
@@ -378,6 +408,11 @@ export async function freeAiChatOnce(opts: {
     if (!isFreeAiModel(model)) continue; // allowlist is the boundary
     for (const maxTokens of [baseMaxTokens, 16_000]) {
       let res: Response;
+      // Pacing: >=250 ms between sends on the shared token.
+      const paceWait = freeAiLastSendMs + 250 - Date.now();
+      if (paceWait > 0) await new Promise((r) => setTimeout(r, paceWait));
+      freeAiLastSendMs = Date.now();
+      freeAiInFlight += 1;
       try {
         res = await fetchFn(url, {
           method: 'POST',
@@ -397,9 +432,12 @@ export async function freeAiChatOnce(opts: {
             : AbortSignal.timeout(Math.max(1, deadlineMs - Date.now())),
         });
       } catch {
+        freeAiInFlight -= 1;
+        noteFreeAiFailure(Date.now());
         lastStatus = null; // network/timeout — try next model, no detail leaks
         break;
       }
+      freeAiInFlight -= 1;
       if (!res.ok) {
         lastStatus = res.status;
         const raRaw = res.headers.get('retry-after');
@@ -412,6 +450,7 @@ export async function freeAiChatOnce(opts: {
         // request material). 401/403 = token problem: every model
         // will fail the same way, so stop walking the chain.
         await cancelResponseBody(res);
+        if (res.status === 429 || res.status >= 500) noteFreeAiFailure(Date.now());
         if (res.status === 401 || res.status === 403) {
           const err = new Error(FREE_TIER_UNAVAILABLE_MESSAGE_BN) as Error & { code: string; status: number };
           err.code = FREEAI_UNAVAILABLE_CODE;
@@ -440,6 +479,7 @@ export async function freeAiChatOnce(opts: {
               : Math.max(0, Math.floor(usageRaw.prompt_tokens) || 0),
           }
         : undefined;
+      freeAiFailures = 0; freeAiParkedUntilMs = 0;
       return { text, model, ...(usage ? { usage } : {}) };
     }
   }

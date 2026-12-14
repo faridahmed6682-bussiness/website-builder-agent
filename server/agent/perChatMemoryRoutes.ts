@@ -20,6 +20,8 @@ import {
   type ChatTurn,
 } from './perChatMemory.ts';
 import { ensureSessionAccess, hasSessionAccessNoClaim, ownerKeyForPairing } from './sessionOwnership.ts';
+import { getGoogleIdentity } from './googleSignIn.ts';
+import { runWithTurnIdentity } from './turnIdentity.ts';
 
 function errorMessage(e: unknown): string {
   return scrubKeyMaterial(e instanceof Error && e.message ? e.message : 'Request failed.');
@@ -111,7 +113,10 @@ export function registerPerChatMemoryRoutes(app: Express): void {
           res.status(403).json({ error: 'This conversation belongs to another browser.' });
           return;
         }
-        const memory = await recordChatTurn(req.params.conversationId || '', turn, { ownerKey: owner });
+        const pairingId = resolvePairingId(req);
+        const googleSub = pairingId ? (await getGoogleIdentity(pairingId).catch(() => null))?.uid ?? null : null;
+        const memory = await runWithTurnIdentity({ ownerKey: owner, googleSub }, () =>
+          recordChatTurn(req.params.conversationId || '', turn, { ownerKey: owner, googleSub }));
         res.json({ ok: true, updatedAtMs: memory ? memory.updatedAtMs : null });
       } catch (e) {
         res.status(errorStatus(e)).json({ error: errorMessage(e) });

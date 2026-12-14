@@ -885,8 +885,9 @@ export interface AddPoolKeysInput {
 }
 
 export interface AddPoolKeysResult {
-  added: MaskedPoolKey[];
-  rejected: Array<{ hint: string; reason: string }>;
+  /** C03-M9: per-input index so bulk callers never match by hint. */
+  added: Array<MaskedPoolKey & { index: number }>;
+  rejected: Array<{ hint: string; reason: string; index: number }>;
 }
 
 /** Add keys to this user's pool (live-test-before-save happens in the
@@ -906,38 +907,39 @@ export async function addKeysToPool(
   // within-batch dedupe do not depend on the stored doc, so they stay
   // outside it. Dedupe against the stored pool and the cap happen
   // INSIDE mutatePool, against the doc the transaction read.
-  const candidates: Array<{ value: string; hint: string; projectId?: string; group?: string; name: string }> = [];
+  const candidates: Array<{ value: string; hint: string; projectId?: string; group?: string; name: string; index: number }> = [];
   const rejected: AddPoolKeysResult['rejected'] = [];
   const seenIds = new Set<string>();
   const now = Date.now();
-  for (const raw of raws) {
+  for (let index = 0; index < raws.length; index++) {
+    const raw = raws[index];
     const value = (raw.key || '').trim();
     const hint = value.length > 8 ? `${value.slice(0, 4)}…` : '…';
     if (!value) {
-      rejected.push({ hint, reason: 'Key value is empty.' });
+      rejected.push({ hint, index, reason: 'Key value is empty.' });
       continue;
     }
     if (!isValidPoolKeyFormat(provider, value)) {
-      rejected.push({ hint, reason: 'Unrecognized key format for this provider.' });
+      rejected.push({ hint, index, reason: 'Unrecognized key format for this provider.' });
       continue;
     }
     const id = poolKeyIdForValue(value, clean);
     if (seenIds.has(id)) {
-      rejected.push({ hint, reason: 'This key is already in the pool.' });
+      rejected.push({ hint, index, reason: 'This key is already in the pool.' });
       continue;
     }
     const projectId = normalizePoolLabel(raw.projectId);
     const group = normalizePoolLabel(raw.group);
     if (raw.projectId !== undefined && raw.projectId.trim() !== '' && !projectId) {
-      rejected.push({ hint, reason: 'Project label may only use letters, numbers, ".", "_", "@" and "-", at most 40 characters.' });
+      rejected.push({ hint, index, reason: 'Project label may only use letters, numbers, ".", "_", "@" and "-", at most 40 characters.' });
       continue;
     }
     if (raw.group !== undefined && raw.group.trim() !== '' && !group) {
-      rejected.push({ hint, reason: 'Group label may only use letters, numbers, ".", "_", "@" and "-", at most 40 characters.' });
+      rejected.push({ hint, index, reason: 'Group label may only use letters, numbers, ".", "_", "@" and "-", at most 40 characters.' });
       continue;
     }
     candidates.push({
-      value, hint: safeKeyHint(value),
+      value, hint: safeKeyHint(value), index,
       name: ((raw.name || '').trim() || `${provider} key`).slice(0, MAX_POOL_KEY_NAME_CHARS),
       ...(projectId ? { projectId } : {}), ...(group ? { group } : {}),
     });
@@ -946,8 +948,8 @@ export async function addKeysToPool(
   if (candidates.length === 0) return { added: [], rejected };
   const encKey = await getPrimaryEncryptionKey();
   const decryptionKeys = await getDecryptionKeys();
-  let landed: MaskedPoolKey[] = [];
-  let blocked: Array<{ hint: string; reason: string }> = [];
+  let landed: Array<MaskedPoolKey & { index: number }> = [];
+  let blocked: Array<{ hint: string; reason: string; index: number }> = [];
   await mutatePool(clean, provider, (doc) => {
     const existing: UserKeyPoolDoc = doc ?? {
       ownerUid: clean,
@@ -961,8 +963,8 @@ export async function addKeysToPool(
     }
     const ids = new Set(existing.keys.map((k) => k.id));
     const nextKeys = [...existing.keys];
-    const landedNow: MaskedPoolKey[] = [];
-    const blockedNow: Array<{ hint: string; reason: string }> = [];
+    const landedNow: Array<MaskedPoolKey & { index: number }> = [];
+    const blockedNow: Array<{ hint: string; reason: string; index: number }> = [];
     // Value dedupe INSIDE the transaction against ALL rows incl.
     // disabled (decrypting them) and legacy ids (B02-M5).
     const existingValues = new Map<string, UserPoolKeyEntry>();
@@ -974,13 +976,13 @@ export async function addKeysToPool(
     for (const cand of candidates) {
       const id = poolKeyIdForValue(cand.value, clean);
       if (ids.has(id) || existingValues.has(cand.value)) {
-        blockedNow.push({ hint: `${cand.hint}…`, reason: undecryptableIds.has(id)
+        blockedNow.push({ hint: `${cand.hint}…`, index: cand.index, reason: undecryptableIds.has(id)
           ? 'A stored copy of this key cannot be decrypted — delete it first, then re-add.'
           : 'This key is already in the pool.' });
         continue;
       }
       if (nextKeys.length >= MAX_KEYS_PER_PROVIDER) {
-        blockedNow.push({ hint: `${cand.hint}…`, reason: `Pool cap of ${String(MAX_KEYS_PER_PROVIDER)} keys reached.` });
+        blockedNow.push({ hint: `${cand.hint}…`, index: cand.index, reason: `Pool cap of ${String(MAX_KEYS_PER_PROVIDER)} keys reached.` });
         continue;
       }
       const entry: UserPoolKeyEntry = {
@@ -993,7 +995,7 @@ export async function addKeysToPool(
       nextKeys.push(entry);
       ids.add(id);
       existingValues.set(cand.value, entry);
-      landedNow.push(toMasked(entry, provider));
+      landedNow.push({ ...toMasked(entry, provider), index: cand.index });
     }
     landed = landedNow;
     blocked = blockedNow;

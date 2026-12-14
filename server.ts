@@ -51,7 +51,7 @@ import { startDeploy, getDeployJob, deployStatus, restoreDeployJobs, cancelDeplo
 import { deployHtmlFile, refreshBlogRssForSessionDir } from './server/agent/websiteDeployer.ts';
 import {
   initModelChain,
-  refreshCatalog,
+  refreshCatalog, catalogRefreshAgeMs,
   scheduleCatalogRefreshAfterKeyAdd,
   getChainForTask,
   catalogStatus,
@@ -7583,7 +7583,8 @@ service cloud.firestore {
       chain: getChainForTask(task),
       catalog: catalogStatus(),
       models: modelChainStatus(),
-      byTask: getAllModelsByTask({ voiceModels: VOICE_LIVE_MODELS, ttsModels: TTS_MODELS, ...(keyedProviders ? { keyedProviders } : {}) }),
+      // C03-M5: unreadable key listing fails closed (empty set).
+      byTask: getAllModelsByTask({ voiceModels: VOICE_LIVE_MODELS, ttsModels: TTS_MODELS, keyedProviders: keyedProviders ?? new Set<string>() }),
       preferences: isOwnerRequest(req) ? getTaskModelPreferences() : {},
     });
   }));
@@ -7617,7 +7618,7 @@ service cloud.firestore {
       // silently ignored at turn time. A null keyed set (key listing
       // unreadable) leaves the gate off.
       const keyedProviders = await keyedProvidersForRequest(req);
-      const saved = await setTaskModelPreferences(entries, keyedProviders ? { keyedProviders } : undefined);
+      const saved = await setTaskModelPreferences(entries, { keyedProviders: keyedProviders ?? new Set<string>() });
       if (!saved.ok) return res.status(400).json({ error: saved.reason });
       return res.json({ success: true, preferences: saved.preferences });
     }
@@ -7629,7 +7630,7 @@ service cloud.firestore {
     const model = rawModel === null ? '' : typeof rawModel === 'string' ? rawModel : '';
     // R2P1 L5: same keyed-provider gate as the batch path above.
     const keyedProviders = await keyedProvidersForRequest(req);
-    const result = await setTaskModelPreference(task, model, keyedProviders ? { keyedProviders } : undefined);
+    const result = await setTaskModelPreference(task, model, { keyedProviders: keyedProviders ?? new Set<string>() });
     if (!result.ok) {
       return res.status(400).json({ error: result.reason });
     }
@@ -7653,6 +7654,11 @@ service cloud.firestore {
   app.post('/api/models/refresh', toAsyncHandler(async (req, res) => {
     if (!isOwnerRequest(req)) {
       return res.status(403).json({ error: 'Refreshing the model catalog belongs to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
+    }
+    // C03-M4: 60 s minimum interval after a completed refresh.
+    if (!modelsRefreshInFlight && catalogRefreshAgeMs() < 60_000) {
+      res.setHeader('Retry-After', String(Math.max(1, Math.ceil((60_000 - catalogRefreshAgeMs()) / 1000))));
+      return res.status(429).json({ success: false, error: 'Model catalog was just refreshed — try again shortly.' });
     }
     try {
       // A28-M8: coalesce concurrent refreshes into one upstream walk.

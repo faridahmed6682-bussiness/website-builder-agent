@@ -826,8 +826,24 @@ const laneBreakers = new Map<string, LaneBreaker>();
 const laneAttemptTimes = new Map<string, number[]>();
 const laneFailureCounts = new Map<string, number>();
 const laneInFlight = new Map<string, number>();
+/** C03-M10: shared lane concurrency accounting for walker + coders. */
+export function freeLaneSlotAvailable(providerId: string): boolean {
+  const p = freeProviderById(providerId);
+  if (!p) return false;
+  return (laneInFlight.get(providerId) ?? 0) < (p.limits.concurrency ?? 2);
+}
+export function acquireFreeLaneSlot(keyId: string | null | undefined): string | null {
+  const p = freeProviderForKeyId(keyId);
+  if (!p) return null;
+  laneInFlight.set(p.id, (laneInFlight.get(p.id) ?? 0) + 1);
+  return p.id;
+}
+export function releaseFreeLaneSlot(providerId: string | null): void {
+  if (!providerId) return;
+  laneInFlight.set(providerId, Math.max(0, (laneInFlight.get(providerId) ?? 1) - 1));
+}
 // B11-M7: per-model breaker for model-shaped faults.
-const modelBreakers = new Map<string, { failures: number; untilMs: number }>();
+const modelBreakers = new Map<string, { failures: number; untilMs: number; lastFailureMs?: number }>();
 export function isFreeModelParked(providerId: string, modelId: string, nowMs: number = Date.now()): boolean {
   const b = modelBreakers.get(`${providerId}:${modelId}`);
   return !!b && b.untilMs > nowMs;
@@ -891,8 +907,10 @@ export function noteFreeProviderFailure(
     if (input.model) {
       const k = `${p.id}:${input.model}`;
       const prev = modelBreakers.get(k);
-      const n = (prev && prev.untilMs > nowMs ? prev.failures : (prev?.failures ?? 0)) + 1;
-      modelBreakers.set(k, { failures: n, untilMs: n >= 2 ? nowMs + Math.min(30 * 60_000, 5 * 60_000 * 2 ** (n - 2)) : 0 });
+      // C03-M10: failure count decays after 1 h quiet.
+      const decayed = prev && prev.lastFailureMs !== undefined && nowMs - prev.lastFailureMs > 60 * 60_000;
+      const n = (decayed ? 0 : (prev?.failures ?? 0)) + 1;
+      modelBreakers.set(k, { failures: n, lastFailureMs: nowMs, untilMs: n >= 2 ? nowMs + Math.min(30 * 60_000, 5 * 60_000 * 2 ** (n - 2)) : 0 });
       if (modelBreakers.size > 500) modelBreakers.delete(modelBreakers.keys().next().value as string);
     }
     return;
@@ -908,7 +926,8 @@ export function noteFreeProviderFailure(
   }
   if (status === 403) {
     // Bounded park (WAF/model-permission transients), not permanent.
-    if (!preserveDisabled) laneBreakers.set(p.id, { untilMs: Math.max(existing?.untilMs ?? 0, nowMs + Math.min(30 * 60_000 * 2 ** Math.min(failures - 1, 5), 24 * 60 * 60_000)), updatedAtMs: nowMs });
+    // C03-M10: 403 park capped at 2 h (content-shaped 403s included).
+    if (!preserveDisabled) laneBreakers.set(p.id, { untilMs: Math.max(existing?.untilMs ?? 0, nowMs + Math.min(30 * 60_000 * 2 ** Math.min(failures - 1, 2), 2 * 60 * 60_000)), updatedAtMs: nowMs });
     return;
   }
   if (status === 429) {
@@ -1064,6 +1083,16 @@ interface DiscoveryCacheEntry {
 }
 
 const discoveryCache = new Map<string, DiscoveryCacheEntry>();
+/** C03-L10: bounded cache; rotation evicts other fingerprints. */
+function setDiscoveryCache(cacheKey: string, entry: DiscoveryCacheEntry): void {
+  const lanePrefix = `${cacheKey.split(':')[0]}:`;
+  for (const [k, v] of discoveryCache) {
+    const ttl = v.failed ? DISCOVERY_FAILURE_TTL_MS : DISCOVERY_TTL_MS;
+    if (k !== cacheKey && (k.startsWith(lanePrefix) || Date.now() - v.atMs >= ttl)) discoveryCache.delete(k);
+  }
+  discoveryCache.set(cacheKey, entry);
+  while (discoveryCache.size > 128) discoveryCache.delete(discoveryCache.keys().next().value as string);
+}
 const discoveryInFlight = new Map<string, Promise<FreeModel[]>>();
 const DISCOVERY_TTL_MS = 60 * 60_000;
 const DISCOVERY_FAILURE_TTL_MS = 5 * 60_000;
@@ -1097,6 +1126,13 @@ function entryPrice(entry: Record<string, unknown>): number | null {
   const a = priceValue(entry.pricing.prompt ?? entry.pricing.input);
   const b = priceValue(entry.pricing.completion ?? entry.pricing.output);
   return a === null || b === null ? null : a + b;
+}
+/** C03-M10: any single nonzero price component vetoes free-only. */
+function hasNonzeroPriceComponent(entry: Record<string, unknown>): boolean {
+  if (!isRecord(entry.pricing)) return false;
+  const a = priceValue(entry.pricing.prompt ?? entry.pricing.input);
+  const b = priceValue(entry.pricing.completion ?? entry.pricing.output);
+  return (a !== null && a > 0) || (b !== null && b > 0);
 }
 function truthyFlag(v: unknown): boolean {
   return v === true || v === 1 || (typeof v === 'string' && ['true','yes','1'].includes(v.trim().toLowerCase()));
@@ -1145,7 +1181,7 @@ export function parseDiscoveredModels(p: FreeProvider, payload: unknown): FreeMo
     const toolsSupported = supported?.includes('tools') === true;
     if (isNonChatEntry(entry, id)) continue;
     const price = entryPrice(entry);
-    const nonzeroPriced = price !== null && price > 0;
+    const nonzeroPriced = hasNonzeroPriceComponent(entry);
     if (p.id === 'kilo') {
       if (nonzeroPriced) continue; // B11-M4: pricing vetoes :free
       // Keyless only for :free models (plus the documented auto
@@ -1213,7 +1249,12 @@ export async function discoverFreeProviderModels(
     if (nowMs - cached.atMs < ttl) return cached.models;
   }
   const inFlight = discoveryInFlight.get(cacheKey);
-  if (inFlight) return inFlight;
+  if (inFlight) {
+    // C03-M10: a joiner must not inherit the first caller's abort.
+    const joined = await inFlight;
+    if (joined.length || opts.signal?.aborted || discoveryCache.has(cacheKey)) return joined;
+    return discoverFreeProviderModels(p, opts);
+  }
   const fetchFn = opts.fetchFn ?? fetch;
   const timeoutMs = opts.deadlineMs !== undefined
     ? Math.max(1, Math.min(DISCOVERY_TIMEOUT_MS, opts.deadlineMs - Date.now()))
@@ -1228,16 +1269,16 @@ export async function discoverFreeProviderModels(
       });
       if (!res.ok) {
         await cancelResponseBody(res);
-        discoveryCache.set(cacheKey, { atMs: nowMs, models: [], failed: true });
+        setDiscoveryCache(cacheKey, { atMs: nowMs, models: [], failed: true });
         return [];
       }
       const payload: unknown = await readCappedJson(res);
       const models = parseDiscoveredModels(p, payload);
-      discoveryCache.set(cacheKey, { atMs: nowMs, models, failed: models.length === 0 });
+      setDiscoveryCache(cacheKey, { atMs: nowMs, models, failed: models.length === 0 });
       return models;
     } catch {
       // Caller-abort failures are not cached for everyone.
-      if (!opts.signal?.aborted) discoveryCache.set(cacheKey, { atMs: nowMs, models: [], failed: true });
+      if (!opts.signal?.aborted) setDiscoveryCache(cacheKey, { atMs: nowMs, models: [], failed: true });
       return [];
     } finally {
       discoveryInFlight.delete(cacheKey);
@@ -1355,17 +1396,15 @@ export function freeProviderStripParamsForKeyId(id: string | null | undefined): 
  * rows, the discovery cache, and Kilo's :free shape. Anything
  * else (a slug-switch suggestion, a visitor-picked id) is refused
  * so a free turn can never be steered onto a paid/foreign model. */
-export function isFreeLaneModel(keyId: string | null | undefined, model: string, nowMs: number = Date.now()): boolean {
+export function isFreeLaneModel(keyId: string | null | undefined, model: string, nowMs: number = Date.now(), env: EnvLike = process.env): boolean {
   const p = freeProviderForKeyId(keyId);
   if (!p || !model) return false;
   if (isFreeModelParked(p.id, model, nowMs)) return false;
   if (p.models.some((m) => m.id === model && !isFreeModelExpired(m, nowMs))) return true;
-  // Discovery cache: any env fingerprint for this lane, fresh only.
-  for (const [k, cached] of discoveryCache) {
-    if (!k.startsWith(`${p.id}:`)) continue;
-    if (nowMs - cached.atMs >= (cached.failed ? DISCOVERY_FAILURE_TTL_MS : DISCOVERY_TTL_MS)) continue;
-    if (cached.models.some((m) => m.id === model && !isFreeModelExpired(m, nowMs))) return true;
-  }
+  // C03-L10: current env fingerprint only, fresh only.
+  const cached = discoveryCache.get(discoveryCacheKey(p, env));
+  if (cached && nowMs - cached.atMs < (cached.failed ? DISCOVERY_FAILURE_TTL_MS : DISCOVERY_TTL_MS)
+    && cached.models.some((m) => m.id === model && !isFreeModelExpired(m, nowMs))) return true;
   // Only static/discovered (vetted) models — an upstream suggestion
   // can never steer a free turn to an unvetted :free id.
   return false;

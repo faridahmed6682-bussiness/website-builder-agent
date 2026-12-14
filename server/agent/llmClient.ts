@@ -36,7 +36,7 @@
 // full tool output. If the cheap model makes bad tool choices, the guardrail
 // escalates that turn to an OpenRouter free model (see apiOrchestrator.ts).
 // Hydrogen is never the escalation target.
-import { getChainForTask, verifyLive, noteModelAttempt, recordModelSuccess, recordModelFailure, isModelFault400, getPreferredModelForTask, isModelHealthy, isExplicitModelAdmissible, validateFreeLlmApiUrl, type TaskKind } from './modelChain.ts';
+import { getChainForTask, verifyLive, noteModelAttempt, recordModelSuccess, recordModelFailure, isModelFault400, getPreferredModelForTask, isModelHealthy, isExplicitModelAdmissible, validateFreeLlmApiUrl, servingKeyNamespace, type TaskKind } from './modelChain.ts';
 import { scrubKeyMaterial } from './keyScrub.ts';
 import { readCappedBodyTextOrThrow } from './cappedBody.ts';
 import { isOwnerPairing } from './pairingRegistry.ts';
@@ -213,13 +213,14 @@ function verifiedEnvChain(varName: string): string[] | null {
   const override = envChain(varName);
   if (!override.length) return null;
   const verified = verifyLive(override);
-  const dropped = override.filter((m) => !verified.includes(m) && !m.startsWith('auto:'));
-  if (dropped.length) console.warn(`[llm] Env ${varName} models not in the live catalog, dropped: ${dropped.join(', ')}`);
+  const KNOWN_AUTO = new Set(['auto:smart', 'auto:balanced', 'auto:fast', 'auto:reliable', 'auto:cheap']);
+  const dropped = override.filter((m) => (m.startsWith('auto:') ? !KNOWN_AUTO.has(m) : !verified.includes(m)));
+  if (dropped.length) console.warn(`[llm] Env ${varName} models not in the live catalog / unknown auto profile, dropped: ${dropped.join(', ')}`);
   // R2-P2-S03-L5: preserve the operator's order (an auto: entry placed
   // first stays first) and dedupe, first occurrence wins — the old
   // [...verified, ...auto] moved auto: entries to the end and kept
   // duplicates, so one model could be attempted twice per call.
-  const kept = [...new Set(override.filter((m) => m.startsWith('auto:') || verified.includes(m)))];
+  const kept = [...new Set(override.filter((m) => (m.startsWith('auto:') ? KNOWN_AUTO.has(m) : verified.includes(m))))].slice(0, 16);
   return kept.length ? kept : null;
 }
 
@@ -420,9 +421,12 @@ export async function chatOnce(rawOpts: ChatOnceOptions): Promise<{ text: string
   // acts for the owner ('legacy' slot). A visitor turn always enters
   // a turn identity in apiOrchestrator, so visitor sub-calls keep
   // their own identity and never gain env/external access here.
+  // C03-M2/H4: 'legacy' is not internal proof; googleSub present
+  // also disqualifies the unfiltered internal grant.
   const internalCall = rawOpts.internal === true && !turnIdn
     && rawOpts.isOwnerOrAdmin === undefined
-    && (rawOpts.ownerKey === undefined || rawOpts.ownerKey === 'legacy');
+    && rawOpts.ownerKey === undefined
+    && (rawOpts.googleSub === undefined || rawOpts.googleSub === null);
   const opts: ChatOnceOptions = {
     ...rawOpts,
     ownerKey: rawOpts.ownerKey ?? turnIdn?.ownerKey ?? (internalCall ? 'legacy' : undefined),
@@ -450,7 +454,7 @@ export async function chatOnce(rawOpts: ChatOnceOptions): Promise<{ text: string
   }
   const useEmbeddedRouter = !baseUrl || !apiKey || !externalAllowed;
   const maxTokens = Math.max(1, Math.min(128_000, Math.floor(opts.maxTokens || 4000)));
-  const rawChain = [...new Set(opts.chain?.length ? opts.chain : chatChain())];
+  const rawChain = [...new Set(opts.chain?.length ? opts.chain : chatChain())].slice(0, 16); // C03-M12 cap
   // B03 admissibility gates the EMBEDDED router only; external
   // FreeLLMAPI ids are that router's own namespace (auto:*/ext-*).
   const chain = useEmbeddedRouter
@@ -602,8 +606,10 @@ export async function chatOnce(rawOpts: ChatOnceOptions): Promise<{ text: string
   // failure, so a dead network walked the whole chain burning a timeout
   // per model.
   let transportFailures = 0;
-  const externalChain = [...chain.filter((m) => m.startsWith('auto:') || isModelHealthy(m)),
-    ...chain.filter((m) => !m.startsWith('auto:') && !isModelHealthy(m))];
+  // C03-M12: parked entries dropped when a healthy entry exists;
+  // bounded last-resort list only when all are unhealthy.
+  const healthyExternal = chain.filter((m) => m.startsWith('auto:') || isModelHealthy(m));
+  const externalChain = healthyExternal.length ? healthyExternal : chain.slice(0, 4);
   for (const model of externalChain) {
     // R2-P2-S03-L3: a pre-aborted caller signal counts no phantom
     // attempt — check before noteModelAttempt, not after the fetch
@@ -621,9 +627,11 @@ export async function chatOnce(rawOpts: ChatOnceOptions): Promise<{ text: string
     // call, here — the effort retry below re-sends the same attempt,
     // so counting inside the loop double-counted it against the
     // per-model RPM throttle and the daily attempt count.
-    noteModelAttempt(model);
     const effortAttempts = opts.reasoningEffort ? [opts.reasoningEffort, undefined] : [undefined];
     for (const effort of effortAttempts) {
+      // C03-M12: count each actual send (effort retry = second send).
+      if (opts.signal?.aborted) throw opts.signal.reason;
+      noteModelAttempt(model, undefined, servingKeyNamespace(opts.googleSub, opts.ownerKey));
       // ORC-M7: per-attempt timeout — declared here so the catch below
       // can name it in the timeout message.
       let attemptTimeoutMs = timeoutMs;
@@ -697,17 +705,17 @@ export async function chatOnce(rawOpts: ChatOnceOptions): Promise<{ text: string
           // record the model failure and move to the next model instead
           // of aborting the whole chain (the old code threw here).
           if (res.status === 401) {
-            recordModelFailure(model, 401, null, text);
+            recordModelFailure(model, 401, null, text, servingKeyNamespace(opts.googleSub, opts.ownerKey));
             lastErr = new Error(`Model ${model} rejected the API key (401); trying next in chain.`);
             break; // next model
           }
           if (isModelError(res.status, text)) {
-            recordModelFailure(model, res.status, null, text);
+            recordModelFailure(model, res.status, null, text, servingKeyNamespace(opts.googleSub, opts.ownerKey));
             lastErr = new Error(`Model ${model} unavailable (${String(res.status)}); trying next in chain.`);
             break; // next model
           }
           if (res.status === 429) {
-            recordModelFailure(model, 429, res.headers.get('retry-after'), text);
+            recordModelFailure(model, 429, res.headers.get('retry-after'), text, servingKeyNamespace(opts.googleSub, opts.ownerKey));
             lastErr = new Error(`Model ${model} rate-limited (429); trying next in chain.`);
             break;
           }
@@ -721,7 +729,7 @@ export async function chatOnce(rawOpts: ChatOnceOptions): Promise<{ text: string
           // oversized request.) Only truly unrecoverable responses
           // (below) throw.
           if (res.status === 402 || res.status === 408 || res.status === 403 || res.status >= 500) {
-            recordModelFailure(model, res.status, null, text);
+            recordModelFailure(model, res.status, null, text, servingKeyNamespace(opts.googleSub, opts.ownerKey));
             lastErr = new Error(`Model ${model} failed (${String(res.status)}); trying next in chain.`);
             break; // next model
           }
@@ -738,13 +746,13 @@ export async function chatOnce(rawOpts: ChatOnceOptions): Promise<{ text: string
         try {
           body = JSON.parse(text);
         } catch {
-          recordModelFailure(model, res.status, null, text.slice(0, 200));
+          recordModelFailure(model, res.status, null, text.slice(0, 200), servingKeyNamespace(opts.googleSub, opts.ownerKey));
           lastErr = new Error(`Model ${model} returned unparseable JSON; trying next in chain.`);
           break; // next model
         }
         const finishReason = isRecord(body) && Array.isArray(body.choices) && isRecord(body.choices[0]) ? body.choices[0].finish_reason : undefined;
         if (finishReason === 'length') {
-          recordModelFailure(model, res.status, null, 'truncated reply');
+          recordModelFailure(model, res.status, null, 'truncated reply', servingKeyNamespace(opts.googleSub, opts.ownerKey));
           lastErr = new Error(`Model ${model} returned a truncated reply; trying next in chain.`);
           break;
         }
@@ -754,11 +762,11 @@ export async function chatOnce(rawOpts: ChatOnceOptions): Promise<{ text: string
         // nor returned as an answer; record the failure and try the next
         // model instead (vision.ts used to have to guard this per-caller).
         if (!out.trim()) {
-          recordModelFailure(model, res.status, null, 'empty reply');
+          recordModelFailure(model, res.status, null, 'empty reply', servingKeyNamespace(opts.googleSub, opts.ownerKey));
           lastErr = new Error(`Model ${model} returned an empty reply; trying next in chain.`);
           break; // next model
         }
-        recordModelSuccess(model);
+        recordModelSuccess(model, servingKeyNamespace(opts.googleSub, opts.ownerKey));
         // Provider-reported usage when present (real numbers for the UI);
         // callers fall back to estimates when it is absent.
         const usage = extractUsage(body);
@@ -773,7 +781,7 @@ export async function chatOnce(rawOpts: ChatOnceOptions): Promise<{ text: string
           // abort (the per-attempt controller, or the body-read timer —
           // neither sets opts.signal) records a 408 and moves on.
           if (opts.signal?.aborted) throw err;
-          recordModelFailure(model, 408);
+          recordModelFailure(model, 408, null, null, servingKeyNamespace(opts.googleSub, opts.ownerKey));
           lastErr = new Error(`Model ${model} timed out after ${String(attemptTimeoutMs)}ms; trying next in chain.`);
           break; // next model (don't retry a timeout with/without effort)
         }
@@ -781,7 +789,7 @@ export async function chatOnce(rawOpts: ChatOnceOptions): Promise<{ text: string
         // failure, not a fatal error — record it and move to the next
         // model instead of rethrowing and abandoning the chain.
         if (caughtName(err) === 'SyntaxError') {
-          recordModelFailure(model, 502, null, caughtMessage(err) || 'unparseable JSON');
+          recordModelFailure(model, 502, null, caughtMessage(err) || 'unparseable JSON', servingKeyNamespace(opts.googleSub, opts.ownerKey));
           lastErr = new Error(`Model ${model} returned unparseable JSON; trying next in chain.`);
           break; // next model
         }
@@ -791,7 +799,7 @@ export async function chatOnce(rawOpts: ChatOnceOptions): Promise<{ text: string
         // unparseable JSON above (without this the generic `throw
         // lastErr` below would abandon the whole chain).
         if (/exceeds the \d+ MB size cap/.test(caughtMessage(err))) {
-          recordModelFailure(model, 502, null, caughtMessage(err));
+          recordModelFailure(model, 502, null, caughtMessage(err), servingKeyNamespace(opts.googleSub, opts.ownerKey));
           lastErr = new Error(`Model ${model} returned an oversized response body; trying next in chain.`);
           break; // next model
         }
@@ -807,7 +815,7 @@ export async function chatOnce(rawOpts: ChatOnceOptions): Promise<{ text: string
         // the chain. Record a no-status failure so the dead head model
         // does not keep its health and head the next call too.
         if (/fetch failed|network error|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EPIPE|socket hang ?up|connection (reset|aborted|closed)|undici|terminated/i.test(caughtMessage(err))) {
-          recordModelFailure(model, undefined, null, caughtMessage(err));
+          recordModelFailure(model, undefined, null, caughtMessage(err), servingKeyNamespace(opts.googleSub, opts.ownerKey));
           transportFailures += 1;
           if (transportFailures >= 2) throw lastErr;
           break; // next model, once
@@ -984,17 +992,20 @@ export function modeTurnTask(mode: string | undefined, prompt: string, routingOf
  * here is the TaskKind spelling of classifyTask's 'reasoning'.
  */
 export function routeTurnModel(prompt: string, configuredDefault: string, taskOverride?: TaskKind): string {
-  if ((process.env.FREE_LLM_API_ROUTING || '').toLowerCase() === 'off') return configuredDefault;
+  // C03-M13: routing-off never returns an inadmissible stored model.
+  const safeDefault = isExplicitModelAdmissible(configuredDefault) || configuredDefault.startsWith('auto:')
+    ? configuredDefault : (cheapChain()[0] || 'auto:fast');
+  if ((process.env.FREE_LLM_API_ROUTING || '').toLowerCase() === 'off') return safeDefault;
   const task = taskOverride ?? classifyTask(prompt);
   if (task === 'reasoning' || task === 'planning') {
     const chain = planningChain();
-    return chain[0] || configuredDefault;
+    return chain[0] || safeDefault;
   }
   const idn = currentTurnIdentity();
   const taskPref = (idn?.isOwnerOrAdmin || isOwnerPairing(idn?.ownerKey))
     ? getPreferredModelForTask(task === 'coding' ? 'coding' : 'chat') : undefined;
   if (taskPref && isModelHealthy(taskPref)) return taskPref;
-  return cheapChain()[0] || configuredDefault;
+  return cheapChain()[0] || safeDefault;
 }
 
 /** reasoning_effort for the turn's streaming call: 'high' for reasoning turns, unset otherwise (model default).

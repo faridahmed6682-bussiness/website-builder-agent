@@ -34,7 +34,7 @@ import {
   freeProviderStripParamsForKeyId, isFreeLaneModel,
   isFreeProviderCircuitOpen, noteFreeProviderFailure,
   noteFreeProviderSuccess, buildFreeProviderKeyConfigs, noteFreeProviderAttempt, freeProviderById,
-  freeProviderChatOnce, FREE_TIER_UNAVAILABLE_CODE,
+  freeProviderChatOnce, FREE_TIER_UNAVAILABLE_CODE, freeLaneSlotAvailable, acquireFreeLaneSlot, releaseFreeLaneSlot,
 } from "./freeProviders.ts";
 import {
   admitFreeTurn, recordFreeTurnUsage, freeTierEnabled,
@@ -153,6 +153,7 @@ import {
   parseRetryAfter, degradationBetween, handoffNote, isModelLive, isModelExcluded, isNonGenerativeModel, isExpiredFreeModel, isExplicitModelAdmissible,
   classifyRateLimit, limitLabel, nextMidnightPacificMs, firstOpenRouterFreeModel, listCatalogIds,
   getPreferredModelForTask, providerOf, CATALOG_FETCH_MAX_BYTES, CATALOG_MAX_ID_LENGTH, validateFreeLlmApiUrl,
+  isFreeAllowlistedModel, isModelHealthy, expectedProviderForModelId, servingKeyNamespace,
   type TaskKind, type RateLimitKind,
 } from "./modelChain.ts";
 import { getGoogleIdentity, verifyFirebaseIdToken, revalidateCheckpointUid, roleForEmail, isDeployedEnvironment } from './googleSignIn.ts';
@@ -1424,8 +1425,10 @@ export function getFreeLLMAPIUrl(): string {
 }
 
 export function getFreeLLMAPIKey(): string {
+  // C03-L3: external key only with a VALID external URL; an invalid
+  // URL falls back to the embedded router + internal key together.
   const env = (process.env.FREE_LLM_API_KEY || '').trim().replace(/^["']|["']$/g, '');
-  if (env) return env;
+  if (env && validateFreeLlmApiUrl(process.env.FREE_LLM_API_URL)) return env;
   // MERGE: no external key -> the internal router key (env ROUTER_API_KEY
   // when set, else a boot-generated key held in memory only).
   return getRouterApiKey();
@@ -1451,8 +1454,8 @@ export async function providerEndpointFetch(
   const host = u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
   const isLoopback = host === 'localhost' || host === '127.0.0.1' || host === '::1';
   if (isLoopback) {
-    const embedded = provider === 'freellmapi' && !baseUrl && !(process.env.FREE_LLM_API_URL || '').trim();
-    const operatorEnv = provider === 'freellmapi' && !baseUrl && Boolean((process.env.FREE_LLM_API_URL || '').trim());
+    const embedded = provider === 'freellmapi' && !baseUrl && !validateFreeLlmApiUrl(process.env.FREE_LLM_API_URL);
+    const operatorEnv = provider === 'freellmapi' && !baseUrl && Boolean(validateFreeLlmApiUrl(process.env.FREE_LLM_API_URL));
     const localUser = provider === 'freellmapi' && Boolean(baseUrl) && !isDeployedEnvironment() && u.protocol === 'http:';
     const localDirect = !provider && !isDeployedEnvironment();
     if (embedded || operatorEnv || localUser || localDirect) {
@@ -1633,8 +1636,9 @@ export async function fetchLiveProviderModels(
             // R2P1 L1: expired time-limited free ids are dropped too.
             if (!id || id.length > CATALOG_MAX_ID_LENGTH) return false;
             if (isModelExcluded(id) || isNonGenerativeModel(id) || isExpiredFreeModel(id)) return false;
-            const pricing = isRecord(m.pricing) ? m.pricing : undefined;
-            return id.endsWith(':free') || id === 'openrouter/free' || (pricing?.prompt === '0' && pricing.completion === '0');
+            // C03-M13: allowlist shape only — $0 pricing fields on a
+            // bare id never admit it.
+            return isFreeAllowlistedModel(id) && (id.endsWith(':free') || id === 'openrouter/free');
           })
           .slice(0, 40)
           .map(m => {
@@ -1676,7 +1680,7 @@ export async function fetchLiveProviderModels(
           // M5 (R1): paid/retired/non-generative ids are dropped by the
           // exclusion gate HERE, before returning — never by the caller.
           // R2P1 L1: expired time-limited free ids are dropped too.
-          .filter((m) => !isModelExcluded(m.id) && !isNonGenerativeModel(m.id) && !isExpiredFreeModel(m.id));
+          .filter((m) => !isModelExcluded(m.id) && !isNonGenerativeModel(m.id) && !isExpiredFreeModel(m.id) && isFreeAllowlistedModel(m.id) && expectedProviderForModelId(m.id) === 'gemini');
         // STEP 16 (a): NO cap on the live list. The old `.slice(0, 25)`
         // silently dropped any free model past position 25; the full
         // live list is returned (paid/retired ids are dropped by the
@@ -1699,6 +1703,10 @@ export async function fetchLiveProviderModels(
           // M5 (R1): same exclusion gate as the other live branches.
           // R2P1 L1: expired time-limited free ids are dropped too.
           .filter((id) => !isModelExcluded(id) && !isNonGenerativeModel(id) && !isExpiredFreeModel(id))
+          // C03-M13: non-custom live lists are curated/allowlisted only.
+          .filter((id) => provider === 'custom'
+            || (curated[provider] ?? []).some((c) => c.id === id)
+            || (provider === 'freellmapi' && isExplicitModelAdmissible(id)))
           .map((id) => ({ id, label: id, badge: `Live · ${provider}` }))
           .slice(0, 35);
         if (list.length > 0) return list;
@@ -1714,7 +1722,9 @@ export async function fetchLiveProviderModels(
   // curated list is the fallback exactly when the live fetch fails, so
   // without this the retired id would be offered until a refresh
   // finally succeeded.
-  return (curated[provider] ?? curated.custom).filter((m) => !isModelExcluded(m.id) && !isNonGenerativeModel(m.id) && !isExpiredFreeModel(m.id));
+  return (curated[provider] ?? curated.custom).filter((m) => !isModelExcluded(m.id) && !isNonGenerativeModel(m.id) && !isExpiredFreeModel(m.id)
+    && (!curated[provider] || provider === 'custom' || provider === 'cerebras' || provider === 'mistral' || provider === 'grok'
+      || isFreeAllowlistedModel(m.id) || m.id.startsWith('auto:')));
 }
 
 // Normalize any model name according to active @google/genai & free provider guidelines
@@ -1767,41 +1777,47 @@ export function normalizeModelName(provider: string, model?: string): string {
     // (and a stored key model rewritten on every loadSecrets).
     if (isModelLive(model)) return model;
     if (validGeminiModels.includes(model)) return model;
-    return model.startsWith('gemini-') ? model : 'gemini-3.8-flash';
+    return isFreeAllowlistedModel(model) && expectedProviderForModelId(model) === 'gemini' ? model : 'gemini-3.8-flash';
   }
   if (provider === 'openrouter') {
     // R2P2 S04 M1: a stored model past its free window falls back to
     // the auto-router instead of being attempted first every turn.
-    if (!model || model.trim() === '' || model.includes('gemini-2.0-flash-lite:free') || isExpiredFreeModel(model.trim())) {
+    const m = (model || '').trim();
+    if (!m || m.includes('gemini-2.0-flash-lite:free') || !isExplicitModelAdmissible(m)
+      || !(m.endsWith(':free') || m === 'openrouter/free')) {
       return 'openrouter/free';
     }
-    return model.trim();
+    return m;
   }
   if (provider === 'groq') {
     // M5 (R1): llama-3.3-70b-versatile's free access ended 16 Aug 2026 —
     // the default is now the verified-free gpt-oss-120b.
     // R2P2 S04 M1: same expiry fallback as OpenRouter above.
-    if (!model || model.trim() === '' || isExpiredFreeModel(model.trim())) return 'openai/gpt-oss-120b';
-    return model.trim();
+    const m = (model || '').trim();
+    return ['openai/gpt-oss-120b', 'openai/gpt-oss-20b', 'qwen/qwen3.8-27b'].includes(m) ? m : 'openai/gpt-oss-120b';
   }
   if (provider === 'cerebras') {
-    if (!model || model.trim() === '') return 'llama-3.3-70b';
-    return model.trim();
+    const m = (model || '').trim();
+    return (CURATED_PROVIDER_MODELS['cerebras'] ?? []).some((c) => c.id === m) ? m : 'llama-3.3-70b';
   }
   if (provider === 'mistral') {
-    if (!model || model.trim() === '') return 'codestral-latest';
-    return model.trim();
+    const m = (model || '').trim();
+    return (CURATED_PROVIDER_MODELS['mistral'] ?? []).some((c) => c.id === m) ? m : 'codestral-latest';
   }
   if (provider === 'grok') {
-    if (!model || model.trim() === '') return 'grok-2-latest';
-    return model.trim();
+    const m = (model || '').trim();
+    return (CURATED_PROVIDER_MODELS['grok'] ?? []).some((c) => c.id === m) ? m : 'grok-2-latest';
   }
   if (provider === 'freellmapi') {
     // FreeLLMAPI router model strings: auto:<strategy> blends every enabled
     // free model (balanced = default), auto:<profile> uses a named chain,
     // or any explicit provider model id the router knows.
-    if (!model || model.trim() === '' || isExpiredFreeModel(model.trim())) return 'auto:balanced';
-    return model.trim();
+    const m = (model || '').trim();
+    if (!m) return 'auto:balanced';
+    if (m.startsWith('auto:')) {
+      return ['auto:smart', 'auto:balanced', 'auto:fast', 'auto:reliable', 'auto:cheap'].includes(m) ? m : 'auto:balanced';
+    }
+    return isExplicitModelAdmissible(m) ? m : 'auto:balanced';
   }
   if (provider === 'custom') {
     return (model || 'gpt-4o-mini').trim();
@@ -1845,7 +1861,30 @@ export function shouldDropGeminiModel(hitKeyIds: Set<string>, allGeminiKeyIds: S
 // Pure function so the gate is unit-testable (scripts/step16-proof.mts).
 export function gateGeminiPrimary(primary?: string | null): string | null {
   if (!primary) return null;
-  return isModelExcluded(primary) || isNonGenerativeModel(primary) ? null : primary;
+  // C03-M13: admissibility + Gemini shape, not exclusion alone.
+  return isExplicitModelAdmissible(primary) && expectedProviderForModelId(primary) === 'gemini' ? primary : null;
+}
+
+/** C03-H1: upstream slug suggestion admissibility — never a paid slug. */
+export function isSlugRetryAdmissible(slug: string, provider: string | undefined): boolean {
+  if (!slug || slug.length > CATALOG_MAX_ID_LENGTH) return false;
+  if (provider === 'openrouter') {
+    return isExplicitModelAdmissible(slug) && (slug.endsWith(':free') || slug === 'openrouter/free');
+  }
+  if (provider === 'groq') {
+    return ['openai/gpt-oss-120b', 'openai/gpt-oss-20b', 'qwen/qwen3.8-27b'].includes(slug);
+  }
+  if (provider === 'gemini') {
+    return isExplicitModelAdmissible(slug) && expectedProviderForModelId(slug) === 'gemini';
+  }
+  if (provider === 'freellmapi') {
+    return ['auto:smart', 'auto:balanced', 'auto:fast', 'auto:reliable', 'auto:cheap'].includes(slug)
+      || isExplicitModelAdmissible(slug);
+  }
+  if (provider === 'cerebras' || provider === 'mistral' || provider === 'grok') {
+    return (CURATED_PROVIDER_MODELS[provider] ?? []).some((c) => c.id === slug);
+  }
+  return false; // custom/unknown: never follow an upstream slug
 }
 
 // STEP 16 (c): the task class for a turn, derived from the user's own
@@ -1956,7 +1995,7 @@ export function isEnvSeededKeyId(id: string | null | undefined): boolean {
 // FREE_LLM_API_MODEL = router model, default auto:balanced (free-only blend).
 export function buildEnvFreeLLMAPIKey(): KeyConfig | null {
   const apiKey = getFreeLLMAPIKey();
-  const external = Boolean((process.env.FREE_LLM_API_URL || '').trim() && (process.env.FREE_LLM_API_KEY || '').trim());
+  const external = Boolean(validateFreeLlmApiUrl(process.env.FREE_LLM_API_URL) && (process.env.FREE_LLM_API_KEY || '').trim());
   return {
     id: 'env-freellmapi',
     provider: 'freellmapi',
@@ -2644,7 +2683,8 @@ export function selectBestKey(
   if (candidates.every(k => isFreeTierKeyId(k.id))) {
     const usable = candidates.filter(k => {
       const lane = freeProviderForKeyId(k.id);
-      return lane !== undefined && !isFreeProviderCircuitOpen(lane, process.env, now);
+      // C03-M10: lane concurrency shared with the chat walker.
+      return lane !== undefined && !isFreeProviderCircuitOpen(lane, process.env, now) && freeLaneSlotAvailable(lane.id);
     });
     if (usable.length === 0) {
       return { key: null, reason: 'All free lanes are temporarily unavailable.' };
@@ -6952,6 +6992,17 @@ export function accumulateStreamToolCallDelta(
 }
 
 export async function streamOpenAICompatible(
+  ...args: Parameters<typeof streamOpenAICompatibleInner>
+): Promise<string> {
+  // C03-M10: coding-loop lane slot accounting (released on any exit).
+  const slot = acquireFreeLaneSlot(args[11]?.id);
+  try {
+    return await streamOpenAICompatibleInner(...args);
+  } finally {
+    releaseFreeLaneSlot(slot);
+  }
+}
+async function streamOpenAICompatibleInner(
   endpoint: string,
   apiKey: string,
   model: string,
@@ -7521,7 +7572,7 @@ export async function streamOpenAICompatible(
       if (!roundCounted && checkpoint) { checkpoint.roundsCompleted++; roundCounted = true; }
     };
     elideExecutedWriteArgs(openAiMessages); // A04-M7
-    if (!freeTierLoop) noteModelAttempt(targetModel, trackedKey?.id);
+    if (!freeTierLoop) noteModelAttempt(targetModel, trackedKey?.id, servingKeyNamespace(trackedKey?.googleSub, trackedKey?.addedBy));
     // STEP 15 (c): the final round is the summary round — like the Gemini
     // loop since step 4, it sends NO tools (the full schema is ~8,700–
     // 10,400 tokens). Any tool call made here would be executed blind:
@@ -7560,6 +7611,13 @@ export async function streamOpenAICompatible(
       if (useTools) {
         payload.tools = openAiTools;
         payload.tool_choice = 'auto';
+      }
+      // C03-C1: embedded-router calls carry caller identity so the
+      // mount scopes to this turn's keys. Never sent externally.
+      if (trackedKey?.id === 'env-freellmapi'
+        && !(validateFreeLlmApiUrl(process.env.FREE_LLM_API_URL) && (process.env.FREE_LLM_API_KEY || '').trim())) {
+        if (execCtx?.pairingId) payload.ownerKey = execCtx.pairingId;
+        if (execCtx?.googleSub) payload.googleSub = execCtx.googleSub;
       }
       // Per-lane param hygiene: some free upstreams reject
       // reasoning_effort / stream_options outright (registry
@@ -7680,7 +7738,7 @@ The server will execute it immediately and send back the result so you can conti
               signal: turnAbort.signal,
               body: buildPayload(targetModel, false)
             }, trackedKey?.baseUrl);
-          } else if (slugMatch && slugMatch[1] && slugMatch[1] !== targetModel && (!freeTierLoop || isFreeLaneModel(trackedKey?.id, slugMatch[1]))) {
+          } else if (slugMatch && slugMatch[1] && slugMatch[1] !== targetModel && isSlugRetryAdmissible(slugMatch[1], trackedKey?.provider) && (!freeTierLoop || isFreeLaneModel(trackedKey?.id, slugMatch[1]))) {
             targetModel = slugMatch[1];
             sendEvent({
               type: "action",
@@ -7704,7 +7762,7 @@ The server will execute it immediately and send back the result so you can conti
             // Quality-ordered live chain (OpenRouter provider) — the old hardcoded
             // list (qwen3-coder:free, llama-3.3-70b:free, …) is stale: those
             // models are no longer free on OpenRouter (checked 26 Nov 2026).
-            recordModelFailure(targetModel, res.status, res.headers.get('retry-after'), msg);
+            recordModelFailure(targetModel, res.status, res.headers.get('retry-after'), msg, servingKeyNamespace(trackedKey?.googleSub, trackedKey?.addedBy));
             const next = nextAfterFailure(targetModel, turnTask, 'openrouter');
             if (next) {
               switchModel(next.model, `OpenRouter provider error (${String(res.status)})`);
@@ -7726,7 +7784,7 @@ The server will execute it immediately and send back the result so you can conti
             // FreeLLMAPI failover: the router already retries other providers
             // internally; if it still errors, walk the quality-ordered live
             // chain first, then rotate the auto strategy as the floor.
-            recordModelFailure(targetModel, res.status, res.headers.get('retry-after'), msg);
+            recordModelFailure(targetModel, res.status, res.headers.get('retry-after'), msg, servingKeyNamespace(trackedKey?.googleSub, trackedKey?.addedBy));
             const next = nextAfterFailure(targetModel, turnTask);
             if (next) {
               switchModel(next.model, `FreeLLMAPI error (${String(res.status)})`);
@@ -7978,7 +8036,7 @@ The server will execute it immediately and send back the result so you can conti
         // Quality-ordered live chain (OpenRouter provider) — never the stale
         // hardcoded list (qwen3-coder:free / llama-3.3-70b:free are no longer
         // free on OpenRouter, checked 26 Nov 2026).
-        recordModelFailure(targetModel, streamError.status, null, streamError.message);
+        recordModelFailure(targetModel, streamError.status, null, streamError.message, servingKeyNamespace(trackedKey?.googleSub, trackedKey?.addedBy));
         const next = nextAfterFailure(targetModel, turnTask, 'openrouter');
         if (round < 4 && next) {
           switchModel(next.model, `OpenRouter provider error (${String(streamError.status)})`);
@@ -7992,7 +8050,7 @@ The server will execute it immediately and send back the result so you can conti
         !calledAnyTool &&
         (/provider returned error/i.test(streamError.message) || [404, 429, 502, 503].includes(streamError.status));
       if (isFreeLLMAPIStreamError) {
-        recordModelFailure(targetModel, streamError.status, null, streamError.message);
+        recordModelFailure(targetModel, streamError.status, null, streamError.message, servingKeyNamespace(trackedKey?.googleSub, trackedKey?.addedBy));
         const next = nextAfterFailure(targetModel, turnTask);
         if (round < 4 && next) {
           switchModel(next.model, `FreeLLMAPI stream error (${String(streamError.status)})`);
@@ -8858,7 +8916,7 @@ The server will execute it immediately and send back the result so you can conti
   }
   if (teamEnabled) sendEvent({ type: 'agent_status', agent: 'coder', status: 'done' });
   // FreeAI ids stay out of the modelChain catalog/health store.
-  if (!freeTierLoop) recordModelSuccess(targetModel);
+  if (!freeTierLoop) recordModelSuccess(targetModel, servingKeyNamespace(trackedKey?.googleSub, trackedKey?.addedBy));
   return committedText;
 }
 
@@ -10230,7 +10288,7 @@ export async function runGeminiAgentLoop(
     throw new Error('The model returned an empty response (no text produced).');
   }
   if (geminiTeamEnabled) sendEvent({ type: 'agent_status', agent: 'coder', status: 'done' });
-  recordModelSuccess(targetModel);
+  recordModelSuccess(targetModel, servingKeyNamespace(trackedKey?.googleSub, trackedKey?.addedBy));
   return committedText;
 }
 
@@ -11874,7 +11932,7 @@ async function handleOrchestratedChatInner(
       sendEvent({ type: 'done', fullText: summaryText, model: 'repo-work', direct: false, apiCalls: 0 });
       await saveChatTurn(effectiveSessionId, initialLastMessage, summaryText).catch(() => {});
       if (sessionId) {
-        recordChatTurn(sessionId, { userText: initialLastMessage, assistantText: summaryText }, { ownerKey: turnOwnerKey }).catch(() => {});
+        recordChatTurn(sessionId, { userText: initialLastMessage, assistantText: summaryText }, { ownerKey: turnOwnerKey, googleSub: turnGoogleSub }).catch(() => {});
       }
       const totals = usageTotals(usageLedger);
       recordTurnUsage(effectiveSessionId, totals, usageLedger.startedAt);
@@ -12559,7 +12617,7 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
       // the turn counter (chat file) advances; a due summary refresh may
       // still run inside recordChatTurn. Fire-and-forget, never blocks.
       if (sessionId && !freeTierCandidate) {
-        recordChatTurn(sessionId, { userText: initialLastMessage, assistantText: text }, { ownerKey: turnOwnerKey }).catch(() => {});
+        recordChatTurn(sessionId, { userText: initialLastMessage, assistantText: text }, { ownerKey: turnOwnerKey, googleSub: turnGoogleSub }).catch(() => {});
       }
       const totals = usageTotals(usageLedger);
       recordTurnUsage(effectiveSessionId, totals, usageLedger.startedAt);
@@ -12679,7 +12737,7 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
     preloadedBuildContext?.perChatMem !== undefined ? Promise.resolve(preloadedBuildContext.perChatMem) : sessionId ? loadPerChatMemory(sessionId, turnOwnerKey).catch(() => undefined) : Promise.resolve(undefined),
     // R2-P3-S17-L7: .catch like every sibling pre-loop read — a summary
     // failure must degrade to window-only, never reject the whole batch.
-    sessionId && !freeTierCandidate ? ensureRollingSummary(sessionId, undefined, usageLedger).catch(() => null) : Promise.resolve(null),
+    sessionId && !freeTierCandidate ? ensureRollingSummary(sessionId, undefined, usageLedger, { ownerKey: turnOwnerKey, googleSub: turnGoogleSub }).catch(() => null) : Promise.resolve(null),
     preloadedBuildContext?.diskStack !== undefined ? Promise.resolve(preloadedBuildContext.diskStack) : !browserWork ? detectSessionDiskBuildStack(sessionId).catch(() => undefined) : Promise.resolve(undefined),
     preloadedBuildContext?.contextNotes !== undefined ? Promise.resolve(preloadedBuildContext.contextNotes) : !browserWork ? collectSessionWorkspaceNotes(sessionId).catch(() => [] as string[]) : Promise.resolve([] as string[]),
     rawTargetUrl
@@ -13246,7 +13304,11 @@ When modifying or adding features to the current session app, FIRST inspect the 
   // A20 L22: routing-off falls back to the text classification
   // (modeTurnTask's routingOff parameter).
   const turnTask = modeTurnTask(mode, initialLastMessage, (process.env.FREE_LLM_API_ROUTING || '').toLowerCase() === 'off');
-  const savedTaskPref = getPreferredModelForTask(turnTask);
+  // C03-H5: owner preferences are owner-only + admissible + healthy.
+  const rawSavedTaskPref = getPreferredModelForTask(turnTask);
+  const savedTaskPref = rawSavedTaskPref && isOwnerPairing(req.pairingId ?? null)
+    && isExplicitModelAdmissible(rawSavedTaskPref) && isModelHealthy(rawSavedTaskPref)
+    ? rawSavedTaskPref : undefined;
   if (effectivePreferredProvider === 'all') {
     const desiredModel = safeSelectedModel || savedTaskPref;
     if (desiredModel) {
@@ -14472,7 +14534,7 @@ When modifying or adding features to the current session app, FIRST inspect the 
       userText: initialLastMessage,
       assistantText: finalAssistantText || '',
       filesChanged: turnCheckpoint.mutatedFiles,
-    }, { ownerKey: turnOwnerKey }).catch(() => {});
+    }, { ownerKey: turnOwnerKey, googleSub: turnGoogleSub }).catch(() => {});
   }
   if (succeeded && sessionId) {
     await createVersion(sessionId, initialLastMessage).catch(() => {});
