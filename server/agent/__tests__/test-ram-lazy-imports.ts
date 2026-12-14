@@ -79,9 +79,13 @@ await check('no static vite/ts-morph import anywhere in the boot graph', () => {
 
 await check("server.ts dynamic-imports vite only inside the non-production branch", () => {
   const src = fs.readFileSync(path.join(REPO_ROOT, 'server.ts'), 'utf-8');
-  const branchIdx = src.indexOf("if (process.env.NODE_ENV !== 'production')");
+  // A15-M1: production static serving is the default when dist/
+  // exists; Vite requires explicit NODE_ENV=development, so the
+  // branch is `if (!serveProduction)`.
+  const branchIdx = src.indexOf('if (!serveProduction)');
   const importIdx = src.indexOf("await import('vite')");
   assert.ok(branchIdx !== -1, 'non-production branch not found');
+  assert.ok(src.includes("process.env.NODE_ENV !== 'development'"), 'Vite dev middleware must require explicit development');
   assert.ok(importIdx !== -1, "dynamic import('vite') not found");
   assert.ok(importIdx > branchIdx, "import('vite') must sit inside the non-production branch");
   assert.equal(src.split("import('vite')").length - 1, 1, 'exactly one vite dynamic import');

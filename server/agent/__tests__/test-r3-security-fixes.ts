@@ -10,8 +10,9 @@
 // shapes are now scrubbed, and sanitizeTestKeyError shares the one
 // regex so the two paths cannot drift again.
 // L1: listRouterKeys / readGeminiKeysFromStores failed open when
-// ownerKey was omitted — the full unfiltered pool came back. The
-// default is now env-only; the whole pool needs an explicit
+// ownerKey was omitted — the full unfiltered pool came back. Pass1
+// A02 tightened further: unscoped reads fail closed (env keys are
+// owner-pool only); the whole pool needs an explicit
 // { unfiltered: true } (server-side catalog reads only).
 //
 // Every check below is a NEGATIVE CONTROL where the finding allows
@@ -304,10 +305,9 @@ try {
   // -------------------------------------------------------------------------
   // L1 — key pools fail closed without an ownerKey
   // -------------------------------------------------------------------------
-  await check('L1: unscoped listRouterKeys is env-only (no pairing dashboard/secrets key)', async () => {
+  await check('L1: unscoped listRouterKeys fails closed (no env or pairing key)', async () => {
     const keys = await listRouterKeys('gemini');
-    assert.ok(keys.length > 0, 'env keys must still be returned unscoped');
-    assert.ok(keys.every((k) => k.source === 'env'), `unscoped pool must be env-only, got ${JSON.stringify(keys.map((k) => k.id))}`);
+    assert.equal(keys.length, 0, 'env keys are owner-pool only — unscoped reads get nothing');
     assert.ok(!keys.some((k) => k.id === 'rk-a' || k.id === 'rk-b' || k.id === 'sk-a' || k.id === 'sk-b'), 'no pairing key may leak to an unscoped read');
   });
 
@@ -324,16 +324,16 @@ try {
     assert.ok(ids.includes('rk-a') && ids.includes('rk-b'), `unfiltered pool must hold both pairings’ keys, got ${JSON.stringify(ids)}`);
   });
 
-  await check('L1: unscoped readGeminiKeysFromStores is env-only', async () => {
+  await check('L1: unscoped readGeminiKeysFromStores fails closed', async () => {
     const keys = await readGeminiKeysFromStores();
-    assert.ok(keys.includes(FAKE_ENV_GEMINI), 'env key must still be returned unscoped');
+    assert.ok(!keys.includes(FAKE_ENV_GEMINI), 'env key is owner-pool only — never returned unscoped');
     assert.ok(!keys.includes(FAKE_ROUTER_KEY_A) && !keys.includes(FAKE_ROUTER_KEY_B), 'no dashboard key may leak to an unscoped read');
     assert.ok(!keys.includes(FAKE_SECRET_KEY_A) && !keys.includes(FAKE_SECRET_KEY_B), 'no secrets-pool key may leak to an unscoped read');
   });
 
-  await check('L1: readGeminiKeysFromStores with an owner returns only that owner’s keys (+ env)', async () => {
+  await check('L1: readGeminiKeysFromStores with a non-owner returns only that owner’s keys', async () => {
     const bKeys = await readGeminiKeysFromStores(PAIRING_B);
-    assert.ok(bKeys.includes(FAKE_ENV_GEMINI), 'env keys stay shared for a scoped read');
+    assert.ok(!bKeys.includes(FAKE_ENV_GEMINI), 'env keys are owner-pool only — a visitor pairing never sees them');
     assert.ok(bKeys.includes(FAKE_ROUTER_KEY_B) && bKeys.includes(FAKE_SECRET_KEY_B), `B must see its own keys, got ${JSON.stringify(bKeys)}`);
     assert.ok(!bKeys.includes(FAKE_ROUTER_KEY_A) && !bKeys.includes(FAKE_SECRET_KEY_A), 'B must not see A’s keys');
   });

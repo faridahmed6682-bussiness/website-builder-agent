@@ -358,7 +358,7 @@ await check('projects serving: first path segment is ownership-checked before th
   // (symlink target + directory index.html), and every segment is
   // ownership-checked — stricter than the lexical first segment.
   assert.ok(
-    serverSrc.includes("if (seg && !ownerMatches(getSessionOwner(seg) ?? 'legacy', callerKey))"),
+    serverSrc.includes("if (seg && !shareOk && !ownerMatches(getSessionOwner(seg) ?? 'legacy', callerKey))"),
     'the /projects middleware must 403 a foreign session id (owner pairing may still fetch legacy-owned sessions, R3 S01 C-1)',
   );
   const projectsIdx = serverSrc.indexOf("app.use('/projects', express.static");

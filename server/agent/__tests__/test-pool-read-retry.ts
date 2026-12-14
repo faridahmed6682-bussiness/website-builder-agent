@@ -14,9 +14,9 @@
 //   - readPool makes EXACTLY 3 attempts total, then THROWS a coded
 //     error (code KEY_POOL_READ_FAILED, clean retryable message) —
 //     never a silent null, never a 4th attempt.
-//   - A missing doc / invalid-shape doc / wrong-owner doc still reads
-//     as null with exactly ONE .get() and no throw — those are
-//     not-found, not read failures, so no retry applies.
+//   - A missing doc reads as null with exactly ONE .get(); an
+//     invalid-shape / wrong-owner doc is corrupt pool data and fails
+//     closed (refusing to overwrite it) with one attempt, no retry.
 //   - The router gate (routeChatCompletion) maps the coded failure to
 //     an honest distinct-code error (KEY_POOL_READ_FAILED_MESSAGE /
 //     KEY_POOL_READ_FAILED_CODE) — never NO_PROVIDER_KEYS. The control
@@ -208,20 +208,20 @@ async function main(): Promise<void> {
       assert.equal(fake.state.getCalls, 1);
     });
 
-    await check('readPool: invalid-shape doc returns null with one attempt, no throw', async () => {
+    await check('readPool: invalid-shape doc fails closed with one attempt', async () => {
       const fake = new FakeFirestore();
       fake.store.set(poolDocPath('gemini'), { ownerUid: UID, provider: 'gemini' });
       setUserKeyPoolsCloudHandleForTests({ db: fake as unknown as Firestore, uid: UID });
-      assert.equal(await readPool(UID, 'gemini'), null);
-      assert.equal(fake.state.getCalls, 1, 'an invalid doc is not-found, not a read failure — no retry');
+      await assert.rejects(readPool(UID, 'gemini'), /unreadable — refusing to overwrite/);
+      assert.equal(fake.state.getCalls, 1, 'a corrupt doc is not a transient read failure — no retry');
     });
 
-    await check('readPool: wrong-owner doc returns null with one attempt, no throw', async () => {
+    await check('readPool: wrong-owner doc fails closed with one attempt', async () => {
       const fake = new FakeFirestore();
       fake.store.set(poolDocPath('gemini'), validPoolDoc(OTHER_UID));
       setUserKeyPoolsCloudHandleForTests({ db: fake as unknown as Firestore, uid: UID });
-      assert.equal(await readPool(UID, 'gemini'), null);
-      assert.equal(fake.state.getCalls, 1, 'a tampered ownerUid reads as not-found — no retry');
+      await assert.rejects(readPool(UID, 'gemini'), /unreadable — refusing to overwrite/);
+      assert.equal(fake.state.getCalls, 1, 'a tampered ownerUid is corrupt data — no retry, never overwritten');
     });
 
     // --- Router gate mapping ---------------------------------------------

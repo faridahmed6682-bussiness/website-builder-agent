@@ -72,6 +72,7 @@ const {
   GOOGLE_IDENTITY_READ_FAILED,
   GOOGLE_IDENTITY_TTL_MS,
   revalidateCheckpointUid,
+  invalidateGoogleIdentityCache,
 } = await import('../googleSignIn.ts');
 
 const { createJob, getJob } = await import('../jobs.ts');
@@ -215,8 +216,11 @@ async function main(): Promise<void> {
       // turn checkpointed (re-sign-in re-stored the slot). A resume
       // must see the new uid, not the checkpoint-era one.
       fake.store.set(identityDocPath(PAIRING_A), identityDoc(UID_B, 'b@example.com'));
+      // A real re-sign-in invalidates the short identity cache when it
+      // re-stores the slot; the direct fake-store write must do the same.
+      invalidateGoogleIdentityCache(PAIRING_A);
       assert.equal(await resolveTurnGoogleSub({ pairingId: PAIRING_A }), UID_B);
-      assert.equal(fake.state.getCalls, 2, 'each resolve is a fresh store read, not a cached/frozen value');
+      assert.equal(fake.state.getCalls, 2, 'after invalidation the resolve is a fresh store read, not a frozen value');
     });
 
     await check('resume: a checkpoint built without a stamped uid round-trips with none (the stamp is added only by the turn start)', async () => {
@@ -251,18 +255,18 @@ async function main(): Promise<void> {
       assert.ok(orchText.includes('export async function resolveCheckpointedUid('), 'resolveCheckpointedUid must exist (exported for tests) to revalidate the stamped uid at resume');
       const resumeAt = orchText.indexOf('export async function resumeInterruptedChatTurns()');
       assert.ok(resumeAt !== -1, 'resumeInterruptedChatTurns must exist');
-      const callAt = orchText.indexOf('void handleOrchestratedChat(', resumeAt);
-      assert.ok(callAt !== -1, 'resume must drive handleOrchestratedChat');
-      const callText = orchText.slice(callAt, orchText.indexOf('headlessRes,', callAt));
-      assert.ok(callText.includes('pairingId: cp.ownerKey'), 'resume hands the checkpoint pairingId to the turn');
-      assert.ok(callText.includes("cp.ownerKey !== 'legacy'"), 'resume never passes the legacy ownerKey as a pairingId');
-      assert.ok(callText.includes('googleSub: await resolveCheckpointedUid(cp)'), 'resume passes the checkpointed VERIFIED uid only after revalidation (Fix 4) — not a frozen ownerKey-derived uid — so a re-sign-in that minted a new pairing cannot strand the resume under the old slot');
+      const callAt = orchText.indexOf('const job = startDetachedChatTurn({', resumeAt);
+      assert.ok(callAt !== -1, 'resume must drive the detached turn registry');
+      const callText = orchText.slice(callAt, orchText.indexOf('resumeFromRestart: true,', callAt));
+      assert.ok(callText.includes("pairingId: cp.ownerKey && cp.ownerKey !== 'legacy' ? cp.ownerKey : null"), 'resume hands the checkpoint pairingId to the turn, never legacy as a pairingId');
+      assert.ok(orchText.slice(resumeAt, callAt).includes('resolveCheckpointedUid(cp)'), 'resume revalidates the checkpointed uid before launch');
+      assert.ok(callText.includes('googleSub: googleSubs[i]'), 'resume passes the checkpointed VERIFIED uid only after revalidation (Fix 4) — not a frozen ownerKey-derived uid — so a re-sign-in that minted a new pairing cannot strand the resume under the old slot');
       assert.equal(callText.includes('googleSub: checkpointedGoogleSub(cp)'), false, 'resume never passes the raw checkpointed uid without revalidation');
       assert.equal(callText.includes('googleSub: cp.ownerKey'), false, 'resume never derives the uid from the frozen ownerKey');
       // Identity resolution happens at the top of handleOrchestratedChat,
       // before the turn record is created and before the gate can emit
       // NO_PROVIDER_KEYS.
-      const resolveAt = orchText.indexOf('const turnGoogleSub = await resolveTurnGoogleSub(req);');
+      const resolveAt = orchText.indexOf('turnGoogleSub = await resolveTurnGoogleSub(req);');
       const createAt = orchText.indexOf('createActiveTurn({', resolveAt);
       const noKeysAt = orchText.indexOf("sendEvent({ type: 'text', text: NO_PROVIDER_KEYS_MESSAGE });", resolveAt);
       assert.ok(resolveAt !== -1 && createAt !== -1 && noKeysAt !== -1, 'resolver call, turn creation and NO_PROVIDER_KEYS emission must all exist');

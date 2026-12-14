@@ -695,7 +695,7 @@ await check('R1 H2: generate_image with a failing external endpoint still fails 
   try {
     const res = await executeServerTool('generate_image', { prompt: 'A blue logo' }, undefined, { sessionId: 'a20' }) as Record<string, unknown>;
     assert.strictEqual(typeof res.error, 'string', 'a failing external endpoint must fail honestly');
-    assert.ok((res.error as string).includes('No free image generation available'));
+    assert.ok((res.error as string).includes('Free image backend answered HTTP'), `error must name the backend failure, got ${String(res.error)}`);
     assert.strictEqual(res.imageUrl, undefined);
     // The configured external endpoint IS attempted (the stub 404s it);
     // the local router and the paid model are never attempted. The
