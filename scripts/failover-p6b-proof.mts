@@ -123,6 +123,8 @@ globalThis.fetch = (input: string | URL | Request, init?: RequestInit): Promise<
 };
 
 const { listRouterKeys, hasAnyRouterKey } = await import('../server/router/keys.ts');
+const { registerPairing } = await import('../server/agent/pairingRegistry.ts');
+registerPairing('p6b-proof-owner');
 const { routeChatCompletion } = await import('../server/router/index.ts');
 const {
   leaseKey, releaseKey, resetKeyStateCacheForTests, keyFingerprint,
@@ -239,9 +241,9 @@ try {
   assert.equal(await leaseKey('gemini', KEY_A, 'holder-x'), true);
   assert.equal(await leaseKey('gemini', KEY_B, 'holder-x'), true);
   await ok('hasAnyRouterKey: keyless without a holder, keyed with it', async () => {
-    assert.equal(await hasAnyRouterKey(), false, 'all keys leased to holder-x must read as keyless without a holder');
-    assert.equal(await hasAnyRouterKey('holder-x'), true, 'holder-x must still see its own keys');
-    assert.equal(await hasAnyRouterKey('holder-y'), false, 'another holder must still read as keyless');
+    assert.equal(await hasAnyRouterKey(undefined, 'p6b-proof-owner'), false, 'all keys leased to holder-x must read as keyless without a holder');
+    assert.equal(await hasAnyRouterKey('holder-x', 'p6b-proof-owner'), true, 'holder-x must still see its own keys');
+    assert.equal(await hasAnyRouterKey('holder-y', 'p6b-proof-owner'), false, 'another holder must still read as keyless');
   });
   await releaseKey('gemini', KEY_A, 'holder-x');
   await releaseKey('gemini', KEY_B, 'holder-x');

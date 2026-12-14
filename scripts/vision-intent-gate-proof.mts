@@ -157,6 +157,8 @@ globalThis.fetch = (input: string | URL | Request, init?: RequestInit): Promise<
 };
 
 const { handleOrchestratedChat } = await import('../server/agent/apiOrchestrator.ts');
+const { registerPairing } = await import('../server/agent/pairingRegistry.ts');
+registerPairing('vision-proof-owner');
 
 const fakeKey: KeyConfig = {
   id: 'fake-gemini-1',
@@ -173,7 +175,7 @@ function runTurn(sessionId: string, text: string, imageBase64?: string): Promise
     const timer = setTimeout(() => { reject(new Error(`turn "${text}" timed out after 120s`)); }, 120_000);
     const sink = makeSseSink(() => { clearTimeout(timer); resolve(sink.events); });
     handleOrchestratedChat(
-      { messages: [{ role: 'user', parts: [{ text }] }], userKeys: [fakeKey], sessionId, imageBase64, imageMime: 'image/jpeg' },
+      { messages: [{ role: 'user', parts: [{ text }] }], userKeys: [fakeKey], sessionId, pairingId: 'vision-proof-owner', imageBase64, imageMime: 'image/jpeg' },
       sink.res,
     ).catch((err: unknown) => { clearTimeout(timer); reject(err instanceof Error ? err : new Error('turn failed')); });
   });

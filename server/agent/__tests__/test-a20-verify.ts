@@ -49,6 +49,8 @@ const {
 } = await import('../geminiService.js');
 const { parseVisualQAVerdict, describeLiveView, visualQACheck } = await import('../vision.js');
 const { runVisualQA, truncateFindingsAtBullet, verifyBuiltSite } = await import('../apiOrchestrator.js');
+const { registerPairing } = await import('../pairingRegistry.ts');
+registerPairing('a20-verify-owner');
 
 const failures: string[] = [];
 async function check(name: string, fn: () => void | Promise<void>): Promise<void> {
@@ -623,7 +625,7 @@ await check('desktop fails but mobile still runs (independent passes)', async ()
   const counts = { screenshot: { desktop: 0, mobile: 0 }, vision: 0 };
   (globalThis as { fetch: typeof fetch }).fetch = makeVisualStub({ desktop: 'fail', mobile: 'ok', visionText: 'PASS', counts });
   try {
-    const r = await runVisualQA('/projects/proof/index.html', noEvent, { sessionId: 'proof', origin: 'https://site.test' });
+    const r = await runVisualQA('/projects/proof/index.html', noEvent, { sessionId: 'proof', pairingId: 'a20-verify-owner', origin: 'https://site.test' });
     assert.equal(r.ran, true, 'mobile ran, so QA ran');
     assert.equal(r.passed, true, 'mobile passed');
     assert.equal(counts.screenshot.mobile, 1, 'mobile pass must run even when desktop fails');
@@ -636,7 +638,7 @@ await check('a failed pass is retried once', async () => {
   const counts = { screenshot: { desktop: 0, mobile: 0 }, vision: 0 };
   (globalThis as { fetch: typeof fetch }).fetch = makeVisualStub({ desktop: 'fail-once', mobile: 'ok', visionText: 'PASS', counts });
   try {
-    const r = await runVisualQA('/projects/proof/index.html', noEvent, { sessionId: 'proof', origin: 'https://site.test' });
+    const r = await runVisualQA('/projects/proof/index.html', noEvent, { sessionId: 'proof', pairingId: 'a20-verify-owner', origin: 'https://site.test' });
     assert.equal(r.ran, true);
     assert.equal(r.passed, true, 'retry must recover the desktop pass');
     assert.equal(counts.screenshot.desktop, 2, `desktop screenshot attempted twice, got ${String(counts.screenshot.desktop)}`);
@@ -650,7 +652,7 @@ await check('both passes failing is an honest skip, not a pass', async () => {
   const counts = { screenshot: { desktop: 0, mobile: 0 }, vision: 0 };
   (globalThis as { fetch: typeof fetch }).fetch = makeVisualStub({ desktop: 'fail', mobile: 'fail', visionText: 'PASS', counts });
   try {
-    const r = await runVisualQA('/projects/proof/index.html', noEvent, { sessionId: 'proof', origin: 'https://site.test' });
+    const r = await runVisualQA('/projects/proof/index.html', noEvent, { sessionId: 'proof', pairingId: 'a20-verify-owner', origin: 'https://site.test' });
     assert.equal(r.ran, false);
     assert.equal(r.passed, false, 'a skip is never a pass');
     assert.ok(r.brief.includes('visual QA skipped'), `brief names the skip: ${r.brief}`);

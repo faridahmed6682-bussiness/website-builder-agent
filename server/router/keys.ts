@@ -147,10 +147,36 @@ function storedDashboardEntries(parsed: unknown): StoredDashboardKey[] | null {
 // — the same pattern jobs.ts already uses.
 let keysLoadPromise: Promise<void> | null = null;
 
+function syncEnvKeys(): void {
+  // Env lists are re-read on every load: tests/proofs (and a dashboard
+  // env edit + wake) set them after first import; the cached pool must
+  // not pin the boot-time env forever. Existing env entries keep their
+  // cooldown/uses; removed values drop out, new values join.
+  for (const provider of ['gemini', 'groq', 'openrouter'] as RouterProvider[]) {
+    const wanted = envProviderKeys(provider);
+    const wantedSet = new Set(wanted);
+    keys = keys.filter((k) => !(k.provider === provider && k.source === 'env' && !wantedSet.has(k.key)));
+    for (const value of wanted) {
+      if (keys.some((k) => k.provider === provider && k.key === value && (k.addedBy == null || k.addedBy === 'legacy') && !k.googleSub)) continue;
+      keys.push({
+        id: `${provider}-env-${String(keys.filter((k) => k.provider === provider).length + 1)}`,
+        provider,
+        name: `${provider} key ${String(keys.filter((k) => k.provider === provider).length + 1)} (env)`,
+        key: value,
+        source: 'env',
+        cooldownUntil: 0,
+        uses: 0,
+        addedBy: null,
+      });
+    }
+  }
+}
+
 async function loadKeys(): Promise<void> {
-  if (keysLoaded) return;
+  if (keysLoaded) { syncEnvKeys(); return; }
   if (!keysLoadPromise) keysLoadPromise = doLoadKeys();
   await keysLoadPromise;
+  syncEnvKeys();
 }
 
 // No provider keys at all: the chat must say so in Bengali and point at

@@ -201,7 +201,7 @@ assert.strictEqual(
   'projects/sess-1/index.html',
   'already-scoped path left as-is',
 );
-for (const f of [...parsed.keys()]) {
+for (const f of (result.files ?? []).map((x) => x.rel)) {
   assert.ok(
     sessionFileTarget(f, 'sess-1').startsWith('projects/sess-1/'),
     `${f} maps under projects/sess-1/`,

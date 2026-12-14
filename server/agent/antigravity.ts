@@ -578,9 +578,12 @@ async function downloadSnapshotInner(opts: {
   // ERR-M4: bound the download (a hung snapshot fetch used to stall
   // the task forever) and cap the bytes (a runaway sandbox must not
   // fill the disk before extraction).
-  const downloadTimeout = AbortSignal.timeout(
-    Math.max(1, Math.min(SNAPSHOT_DOWNLOAD_TIMEOUT_MS, remainingMs())),
-  );
+  const downloadCtl = new AbortController();
+  const downloadTimer = setTimeout(() => {
+    downloadCtl.abort(new Error('Antigravity snapshot download timed out'));
+  }, Math.max(1, Math.min(SNAPSHOT_DOWNLOAD_TIMEOUT_MS, remainingMs())));
+  downloadTimer.unref?.();
+  const downloadTimeout = downloadCtl.signal;
   const res = await opts.fetchImpl(url, {
     headers: { "x-goog-api-key": opts.apiKey },
     // R2-P2-S02-H1: a Stop during the download aborts the fetch too.
@@ -672,6 +675,7 @@ async function downloadSnapshotInner(opts: {
       },
     );
   } finally {
+    clearTimeout(downloadTimer);
     await rm(stageDir, { recursive: true, force: true });
   }
   return listFilesRecursive(opts.snapshotDir, opts.snapshotDir);

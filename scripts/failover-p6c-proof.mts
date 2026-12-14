@@ -82,7 +82,9 @@ const PLAN_3_PARTS = [
 ].join('\n');
 
 const HOLDER = parallelBuildLeaseHolder('p6c-proof');
-const keys = await assignDistinctKeys(3, HOLDER);
+const { registerPairing: registerP6c } = await import('../server/agent/pairingRegistry.ts');
+registerP6c('p6c-proof-owner');
+const keys = await assignDistinctKeys(3, HOLDER, 'p6c-proof-owner');
 assert.equal(keys.length, 3, `expected 3 assigned keys, got ${String(keys.length)}`);
 assert.ok(keys.every((k) => k.provider === 'gemini'),
   'Gemini-first: all assigned keys must be Gemini while Gemini keys remain (the Groq key is fallback-only, never picked alongside Gemini)');
@@ -156,7 +158,7 @@ await ok('ledger steps carry keyName — the pool key id pinned per coder', () =
 // or a worker rejects).
 const holder2 = parallelBuildLeaseHolder('p6c-proof-throw');
 knownHolders.add(holder2);
-const keys2 = await assignDistinctKeys(3, holder2);
+const keys2 = await assignDistinctKeys(3, holder2, 'p6c-proof-owner');
 for (const k of keys2) keyById.set(k.id, k);
 const failingCoder = async (o: { user: string; pinKeyId?: string }) => {
   if (o.user.includes('projects/styles.css')) throw new Error('stub coder boom');

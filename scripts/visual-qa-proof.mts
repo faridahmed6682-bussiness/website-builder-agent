@@ -61,6 +61,8 @@ assert.ok(ISOLATED_CWD.startsWith(os.tmpdir()), `isolated cwd must be under tmpd
 assert.notEqual(process.cwd(), REPO_ROOT, 'proof must not run from the repo root (data/ contamination)');
 
 const { runVisualQA } = await import('../server/agent/apiOrchestrator.ts');
+const { registerPairing } = await import('../server/agent/pairingRegistry.ts');
+registerPairing('visual-qa-proof-owner');
 const { visualQACheck } = await import('../server/agent/vision.ts');
 
 // Tiny 1x1 white JPEG (base64) — the vision call is stubbed, so the pixels
@@ -208,7 +210,7 @@ try {
     const calls = { n: 0 };
     globalThis.fetch = makeFetchStub({ screenshot: 'ok', visionText: 'PASS', visionCalls: calls });
     const { events, sendEvent } = collectEvents();
-    const r = await runVisualQA('/projects/proof/index.html', sendEvent, { sessionId: 'proof', origin: 'https://site.test' });
+    const r = await runVisualQA('/projects/proof/index.html', sendEvent, { sessionId: 'proof', pairingId: 'visual-qa-proof-owner', origin: 'https://site.test' });
     // M41: both passes fail independently and both reasons are recorded.
     assert.deepEqual(r, { ran: false, passed: false, brief: 'visual QA skipped: desktop screenshot unavailable; mobile 360px screenshot unavailable', skippedReasons: ['desktop screenshot unavailable', 'mobile 360px screenshot unavailable'] });
     assert.equal(calls.n, 0, 'vision must not be called when the worker is down/unconfigured');
@@ -228,7 +230,7 @@ try {
       visionCalls: calls,
     });
     const { events, sendEvent } = collectEvents();
-    const r = await runVisualQA('/projects/proof/index.html', sendEvent, { sessionId: 'proof', origin: 'https://site.test' });
+    const r = await runVisualQA('/projects/proof/index.html', sendEvent, { sessionId: 'proof', pairingId: 'visual-qa-proof-owner', origin: 'https://site.test' });
     assert.equal(r.ran, true);
     assert.equal(r.passed, false);
     assert.ok(r.brief.includes('hero heading overlaps the nav button'), `brief missing finding: ${r.brief}`);
@@ -245,7 +247,7 @@ try {
     const calls = { n: 0 };
     globalThis.fetch = makeFetchStub({ screenshot: 'ok', visionText: 'PASS', visionCalls: calls });
     const { events, sendEvent } = collectEvents();
-    const r = await runVisualQA('/projects/proof/index.html', sendEvent, { sessionId: 'proof', origin: 'https://site.test' });
+    const r = await runVisualQA('/projects/proof/index.html', sendEvent, { sessionId: 'proof', pairingId: 'visual-qa-proof-owner', origin: 'https://site.test' });
     // M41: the stub returns a desktop-wide shot (1280px) for the mobile
     // pass, so mobile is skipped — recorded, not silently dropped.
     assert.deepEqual(r, { ran: true, passed: true, brief: '', skippedReasons: ['mobile 360px screenshot unavailable'] });
@@ -258,7 +260,7 @@ try {
     const calls = { n: 0 };
     globalThis.fetch = makeFetchStub({ screenshot: 'fail', visionText: 'PASS', visionCalls: calls });
     const { events, sendEvent } = collectEvents();
-    const r = await runVisualQA('/projects/proof/index.html', sendEvent, { sessionId: 'proof', origin: 'https://site.test' });
+    const r = await runVisualQA('/projects/proof/index.html', sendEvent, { sessionId: 'proof', pairingId: 'visual-qa-proof-owner', origin: 'https://site.test' });
     // M41: both passes fail (each retried once) and both reasons are recorded.
     assert.deepEqual(r, { ran: false, passed: false, brief: 'visual QA skipped: desktop screenshot unavailable; mobile 360px screenshot unavailable', skippedReasons: ['desktop screenshot unavailable', 'mobile 360px screenshot unavailable'] });
     assert.equal(calls.n, 0, 'vision must not be called when the screenshot fails');
@@ -405,7 +407,7 @@ try {
         // landing page') — without this, this turn would be served that
         // proof's cached build with zero model calls, never write, and
         // never reach visual QA.
-        { messages: [{ role: 'user', parts: [{ text }] }], userKeys: [fakeKey], sessionId, origin: 'https://site.test', bypassCache: true },
+        { messages: [{ role: 'user', parts: [{ text }] }], userKeys: [fakeKey], sessionId, pairingId: 'visual-qa-proof-owner', origin: 'https://site.test', bypassCache: true },
         res,
       ).catch((err: unknown) => { clearTimeout(timer); reject(err instanceof Error ? err : new Error('turn failed')); });
     });
