@@ -4383,7 +4383,7 @@ export async function executeToolWithLiveEvents(
           try {
             if (isTurnCancelledFor(execCtx)) throw new Error('cancelled');
             const page = secondaryRes.value as { text: string };
-            const desc = await describeLivePageText(page.text, execCtx.browserWork.task, { ownerKey: ownerKeyForPairing(execCtx.pairingId ?? null), googleSub: execCtx.googleSub ?? null });
+            const desc = await describeLivePageText(page.text, execCtx.browserWork.task, { ownerKey: execCtx.pairingId ?? undefined, googleSub: execCtx.googleSub ?? null });
             execCtx.liveViewCount = (execCtx.liveViewCount || 0) + 1;
             toolResult = { liveView: `(login page, described from page text — no screenshot sent) ${desc.text.slice(0, 1200)}`, ...(liveElements ? { liveElements } : {}), ...toolResult };
             if (execCtx.usageLedger) {
@@ -4412,7 +4412,7 @@ export async function executeToolWithLiveEvents(
           const byteLen = Math.floor(b64.length * 0.75);
           if (b64 && byteLen <= LIVE_VIEW_MAX_FRAME_BYTES && !isTurnCancelledFor(execCtx)) {
             try {
-              const view = await describeLiveView(b64, execCtx.browserWork.task, { ownerKey: ownerKeyForPairing(execCtx.pairingId ?? null), googleSub: execCtx.googleSub ?? null });
+              const view = await describeLiveView(b64, execCtx.browserWork.task, { ownerKey: execCtx.pairingId ?? undefined, googleSub: execCtx.googleSub ?? null });
               execCtx.liveViewCount = (execCtx.liveViewCount || 0) + 1;
               if (view.text) {
                 toolResult = { liveView: view.text.slice(0, 1200), ...(liveElements ? { liveElements } : {}), ...toolResult };
@@ -4426,7 +4426,7 @@ export async function executeToolWithLiveEvents(
               try {
                 if (isTurnCancelledFor(execCtx)) throw new Error('cancelled');
                 const page = await livePageText(liveId);
-                const desc = await describeLivePageText(page.text, execCtx.browserWork.task, { ownerKey: ownerKeyForPairing(execCtx.pairingId ?? null), googleSub: execCtx.googleSub ?? null });
+                const desc = await describeLivePageText(page.text, execCtx.browserWork.task, { ownerKey: execCtx.pairingId ?? undefined, googleSub: execCtx.googleSub ?? null });
                 execCtx.liveViewCount = (execCtx.liveViewCount || 0) + 1;
                 toolResult = { liveView: `(described from page text — vision unavailable) ${desc.text.slice(0, 1200)}`, ...(liveElements ? { liveElements } : {}), ...toolResult };
                 if (execCtx.usageLedger) {
