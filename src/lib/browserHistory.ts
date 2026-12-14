@@ -63,16 +63,28 @@ export function normalizeHistoryUrl(raw: unknown): string | null {
     let afterKeyword = false;
     parsed.pathname = segments.map((seg) => {
       const decoded = (() => { try { return decodeURIComponent(seg); } catch { return seg; } })();
-      const keyword = /^(token|reset|magic|verify|auth|session|invite|confirm|activate|password|otp|code|key|secret)$/i.test(decoded);
-      const opaque = decoded.length >= 24 && /^[A-Za-z0-9._~+=-]+$/.test(decoded)
+      // Pass3 C07-L3: compound keyword segments (reset-password,
+      // magic-link, verify-email) count, and short-link prefixes
+      // (/p/<token>) mark the next segment as token-bearing.
+      const parts = decoded.toLowerCase().split(/[-_]+/);
+      const keyword = parts.some((part) => /^(token|reset|magic|verify|auth|session|invite|confirm|activate|password|otp|code|key|secret|link|email)$/.test(part))
+        || /^[a-z]$/i.test(decoded);
+      const opaque = decoded.length >= 20 && /^[A-Za-z0-9._~+=-]+$/.test(decoded)
         && /[0-9]/.test(decoded) && /[A-Za-z]/.test(decoded);
-      const drop = afterKeyword && decoded.length >= 8;
+      const drop = afterKeyword && decoded.length >= 6 && /^[A-Za-z0-9._~+=-]+$/.test(decoded);
       afterKeyword = keyword;
       return drop || opaque ? 'removed' : seg;
     }).join('/');
   }
   for (const key of [...parsed.searchParams.keys()]) {
-    if (isSensitiveQueryParam(key)) parsed.searchParams.delete(key);
+    if (isSensitiveQueryParam(key)) { parsed.searchParams.delete(key); continue; }
+    // Pass3 C07-L3: a long opaque value under an innocuous name is
+    // still a token — drop it (JWTs included).
+    const value = parsed.searchParams.get(key) || '';
+    if (/^[A-Za-z0-9._~+=-]+$/.test(value)
+      && ((value.length >= 24 && /[0-9]/.test(value) && /[A-Za-z]/.test(value)) || value.length >= 32)) {
+      parsed.searchParams.delete(key);
+    }
   }
   return parsed.toString();
 }

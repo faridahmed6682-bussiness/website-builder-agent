@@ -247,7 +247,7 @@ export function toggleAccountKeyActive(accountId: string, id: string): void {
 // account's own active keys, never the env keys and never the local
 // browser pool. Returns null when the fetch fails so the caller keeps
 // the previous count instead of flashing 0.
-export async function fetchServerAccountKeysCount(): Promise<number | null> {
+export async function fetchServerAccountKeysCount(provider?: string): Promise<number | null> {
   try {
     const res = await fetch('/api/secrets');
     const ct = res.headers.get('content-type') || '';
@@ -262,6 +262,8 @@ export async function fetchServerAccountKeysCount(): Promise<number | null> {
       const id = (k as { id?: unknown }).id;
       const isActive = (k as { isActive?: unknown }).isActive;
       const status = (k as { status?: unknown }).status;
+      const rowProvider = (k as { provider?: unknown }).provider;
+      if (provider && rowProvider !== provider) continue;
       if (typeof id === 'string' && !id.startsWith('env-') && id !== 'env-freellmapi' && isActive !== false && status === 'healthy') count += 1;
     }
     return count;

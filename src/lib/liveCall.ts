@@ -300,11 +300,12 @@ export function parseLiveServerMessage(data: unknown): LiveServerMessage | null 
  * so no server token can land in Render/proxy access logs. The `token`
  * parameter stays only so the signature is unchanged; pass ''. */
 export function buildLiveWsUrl(origin: string, token: string, conversationId?: string): string {
+  // Pass3 C08-L3: neither token nor conversationId rides the URL
+  // (access logs) — the config frame carries the conversation id.
+  void token;
+  void conversationId;
   const wsOrigin = origin.replace(/^http/, 'ws');
-  const url = new URL(LIVE_WS_PATH, wsOrigin);
-  if (token) url.searchParams.set('token', token);
-  if (conversationId) url.searchParams.set('conversationId', conversationId);
-  return url.toString();
+  return new URL(LIVE_WS_PATH, wsOrigin).toString();
 }
 
 // ---- Client ---------------------------------------------------------------
@@ -328,6 +329,8 @@ export class LiveCallClient {
   /** Pass2 B08-L7: after a local barge-in, drop model audio until
    * the turn ends — the server's interrupted frame races playback. */
   private suppressModelAudio = false;
+  private suppressModelAudioUntilMs = 0;
+  private lastPreReadyErrorCode: string | null = null;
   private ended = false;
   /** R2-P1-S18-M3: generation of the start() loop currently in
    * flight. start() captures its own epoch; end() bumps it, so a
@@ -455,23 +458,15 @@ export class LiveCallClient {
     // unmuted (field default false); setMuted owns the flag.
     this.poolFullMessage = null;
     this.lastPreReadyErrorMessage = null;
+    this.lastPreReadyErrorCode = null;
     this.authFailedMessage = null;
     this.lastInterimUser = '';
     this.lastInterimAssistant = '';
     this.setState('connecting');
 
-    // Mic first: a denied/unavailable mic fails fast, before burning a
-    // WS attempt (and the permission prompt follows the user's tap).
     const audio = this.audio ?? new BrowserLiveCallAudio();
     this.audioImpl = audio;
     this.audioOwnerEpoch = epoch;
-    if (!(await this.startMic(audio, epoch))) return false;
-    if (this.isEnded() || epoch !== this.startEpoch) {
-      // Mic opened after end()/a replacement start — stop only audio
-      // this run still owns, report nothing.
-      this.cleanupOwnAudio(epoch);
-      return false;
-    }
 
     if (this.prepareConnectFn) {
       let prep: { ok: true } | { ok: false; message: string };
@@ -494,6 +489,15 @@ export class LiveCallClient {
         this.fail(prep.message);
         return false;
       }
+    }
+
+    // Pass3 C08-L9: mic opens only after prepareConnect passes —
+    // a refused session no longer leaves a hot mic / permission
+    // prompt for a call that never starts.
+    if (!(await this.startMic(audio, epoch))) return false;
+    if (this.isEnded() || epoch !== this.startEpoch) {
+      this.cleanupOwnAudio(epoch);
+      return false;
     }
 
     for (let attempt = 1; attempt <= this.maxAttempts; attempt += 1) {
@@ -533,6 +537,12 @@ export class LiveCallClient {
       if (authFailedMessage) {
         this.cleanupOwnAudio(epoch);
         this.fail(authFailedMessage);
+        return false;
+      }
+      // Pass3 C08-M6: keys-unavailable retries at most once.
+      if (this.lastPreReadyErrorCode === 'keys-unavailable' && attempt >= 2) {
+        this.cleanupOwnAudio(epoch);
+        this.fail(this.takeLastPreReadyErrorMessage() ?? LIVE_CONNECT_FAILED_MESSAGE);
         return false;
       }
       if (attempt < this.maxAttempts) {
@@ -735,14 +745,16 @@ export class LiveCallClient {
               msg.code === 'pairing-revoked' ||
               msg.code === 'origin-forbidden' ||
               msg.code === 'upgrade-throttled' ||
-              msg.code === 'voice-gate-unavailable'
+              msg.code === 'voice-gate-unavailable' ||
+              // Pass3 C08-M6: deterministic pre-ready failures fail
+              // fast instead of burning wake retries.
+              msg.code === 'no-keys' ||
+              msg.code === 'setup-timeout'
             ) {
               this.authFailedMessage = msg.message || LIVE_CONNECT_FAILED_MESSAGE;
             } else if (msg.message) {
-              // R1 voice H2: keep the server's specific diagnosis for
-              // start()'s final failure — no-keys / keys-unavailable /
-              // setup-timeout tell the user what is actually wrong.
               this.lastPreReadyErrorMessage = msg.message;
+              this.lastPreReadyErrorCode = msg.code ?? null;
             }
             this.closeSocket();
             settle(false);
@@ -788,7 +800,12 @@ export class LiveCallClient {
       return;
     }
     if (msg.type === 'audio') {
-      // Pass2 B08-L7: suppressed after local barge-in until turn end.
+      // Pass3 C08-L5: suppression is time-bound — quiet speech that
+      // never triggers interrupted/turn-complete must not drop the
+      // rest of the reply.
+      if (this.suppressModelAudio && Date.now() > this.suppressModelAudioUntilMs) {
+        this.suppressModelAudio = false;
+      }
       if (this.suppressModelAudio) return;
       const pcm = decodePcm16Base64(msg.data);
       if (!pcm) return;
@@ -924,6 +941,7 @@ export class LiveCallClient {
     // locally (the server also barges in on its side).
     if (this.state === 'speaking' && level >= LIVE_BARGE_IN_LEVEL) {
       this.suppressModelAudio = true;
+      this.suppressModelAudioUntilMs = Date.now() + 3_000;
       this.audioImpl?.stopPlayback();
       this.setState('listening');
     }

@@ -483,7 +483,7 @@ export function usageRetainedStepCountForTests(): number {
   return n;
 }
 
-export function recordTurnUsage(sessionId: string, totals: UsageTotals, startedAt?: number): void {
+export function recordTurnUsage(sessionId: string, totals: UsageTotals, startedAt?: number, opts?: { googleSub?: string | null; owner?: string }): void {
   if (!sessionId) return;
   // Slice 1 (MEASURE FIRST): one observable per-build token breakdown
   // line per finished turn (planner/coder/reviewer/tester/verify,
@@ -522,7 +522,39 @@ export function recordTurnUsage(sessionId: string, totals: UsageTotals, startedA
   lastTurnStartedAt.set(sessionId, startedAt || Date.now());
   // Persist to disk for the Dashboard Usage tab (per-agent history).
   // Fire-and-forget: a save failure is logged, never fails the turn.
-  persistTurnUsage(sessionId, retained, startedAt).catch((e: unknown) => { console.error('[agent-usage] Failed to persist turn usage:', e); });
+  persistTurnUsage(sessionId, retained, startedAt, opts).catch((e: unknown) => { console.error('[agent-usage] Failed to persist turn usage:', e); });
+}
+
+/** Pass3 C08-M3: one estimated usage row for a voice surface call
+ * (TTS / transcribe / intent classification) — these spent provider
+ * quota with no Usage-tab row at all. Estimates are labelled. */
+export function recordVoiceUsageRow(input: {
+  sessionId: string;
+  ownerKey: string;
+  googleSub?: string | null;
+  model: string;
+  provider: string;
+  note: string;
+  promptTokens: number;
+  completionTokens: number;
+}): void {
+  try {
+    const turn = newTurnUsage(input.sessionId);
+    addLlmStep(turn, {
+      kind: 'llm',
+      model: input.model,
+      provider: input.provider,
+      tier: 2,
+      promptTokens: input.promptTokens,
+      completionTokens: input.completionTokens,
+      estimated: true,
+      note: input.note,
+    });
+    recordTurnUsage(input.sessionId, usageTotals(turn), turn.startedAt, {
+      googleSub: input.googleSub ?? null,
+      owner: input.ownerKey,
+    });
+  } catch { /* accounting must never fail the voice call */ }
 }
 
 /** The most recent finished turn for a session, with its start time —
@@ -798,17 +830,21 @@ async function savePersistedTurns(): Promise<void> {
 
 /** Append one finished turn to the on-disk history (fire-and-forget from
  * recordTurnUsage — a save failure is logged, never fails the turn). */
-export async function persistTurnUsage(sessionId: string, totals: UsageTotals, startedAt?: number): Promise<void> {
+export async function persistTurnUsage(sessionId: string, totals: UsageTotals, startedAt?: number, opts?: { googleSub?: string | null; owner?: string }): Promise<void> {
   await loadPersistedTurns();
   // R3 MEMORY M4: trim defensively (recordTurnUsage already trims, but
   // direct callers may pass a full step list) and persist the aggregates
   // so the summary stays exact after the trim.
   const retained = trimStepsForRetention(totals);
   const now = Date.now();
-  const turnGoogleSub = currentTurnIdentity()?.googleSub ?? undefined;
+  // Pass3 C08-L8: explicit identity wins over the ambient turn
+  // identity — voice rows are recorded outside any chat turn, so
+  // they used to persist with no googleSub (invisible to the
+  // account-scoped Usage view).
+  const turnGoogleSub = opts?.googleSub ?? currentTurnIdentity()?.googleSub ?? undefined;
   persistedTurns.push({
     sessionId,
-    owner: getSessionOwner(sessionId) ?? 'legacy',
+    owner: opts?.owner ?? getSessionOwner(sessionId) ?? 'legacy',
     ...(turnGoogleSub ? { googleSub: turnGoogleSub } : {}),
     startedAt: startedAt || now,
     endedAt: now,

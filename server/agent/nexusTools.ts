@@ -34,7 +34,8 @@ import * as googleApis from './googleApis.ts';
 import { startDeploy } from './deployService.ts';
 import { ownerKeyForPairing, getSessionOwner, ensureSessionAccess, isOwnerKey, claimSession, ownerMatches, releaseSessionClaim, projectDirStem } from './sessionOwnership.ts';
 import { getCheckpointsDir } from './turnState.ts';
-import { recordBrowseJob, getBrowseJob } from './browseJobRegistry.ts';
+import { recordBrowseJob, getBrowseJob, markBrowseJobStatus } from './browseJobRegistry.ts';
+import { getGoogleIdentity } from './googleSignIn.ts';
 import { parseBoltActions, BoltActionRunner, normalizeBoltAction } from './boltActions.ts';
 import { importedRepoIdsInUse } from './importUseRegistry.ts';
 import { isValidGitBranchName } from './repoWork.ts';
@@ -3658,6 +3659,11 @@ async function execBrowseJob(args: ToolArgs, execCtx?: LiveExecCtx): Promise<Too
       // B09-M2: ownership recorded at creation (before polling).
       onCreated: (jobId, workerUrl) => recordBrowseJob(jobId, execCtx?.pairingId ?? null, workerUrl),
     });
+    if (result.jobId) {
+      void markBrowseJobStatus(result.jobId,
+        ['paused', 'paused-needs-user', 'needs-user', 'waiting-user', 'challenge'].includes(result.status) ? 'paused' : 'terminal')
+        .catch(() => undefined);
+    }
     if (['done', 'completed', 'success'].includes(result.status)) {
       return { success: true, message: result.result || '(Job finished with no result text.)' };
     }
@@ -3944,7 +3950,11 @@ async function execBrowserGoto(args: ToolArgs, execCtx?: LiveExecCtx): Promise<T
     // S18-H8: the live session is owned by the pairing whose turn
     // opened it — the HTTP routes + WS proxy only let that pairing
     // drive it, and the per-pairing tab cap is enforced in the worker.
-    const session = await startLiveSession(url, ownerKeyForPairing(execCtx?.pairingId ?? null));
+    let isAdmin = false;
+    if (execCtx?.pairingId) {
+      try { isAdmin = (await getGoogleIdentity(execCtx.pairingId))?.role === 'admin'; } catch { /* not admin */ }
+    }
+    const session = await startLiveSession(url, ownerKeyForPairing(execCtx?.pairingId ?? null), { isAdmin });
     const tab: LiveTab = { id: session.id, url };
     tabs.push(tab);
     setActiveLiveTab(execCtx, tab);

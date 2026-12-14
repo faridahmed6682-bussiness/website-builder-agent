@@ -139,11 +139,11 @@ import {
 import { saveChatTurn } from './memory.ts';
 import { newTurnUsage, addLlmStep, usageTotals, recordTurnUsage, costTierOfModel, estimateTokens } from './usage.ts';
 import { recordChatTurn } from './perChatMemory.ts';
-import { claimSession, getSessionOwner, hasSessionAccessNoClaim, ownerKeyForPairing } from './sessionOwnership.ts';
+import { claimSession, getSessionOwner, getSessionOwnerUid, hasSessionAccessNoClaim, ownerKeyForPairing, bindSessionUid, canAdoptSessionForUid, adoptSessionForUid, isOwnerKey } from './sessionOwnership.ts';
 import { ensurePairingRegistryReady, isPairingRegistered, isPairingRevoked, isOwnerPairing } from './pairingRegistry.ts';
 import { claimUpgradeSocket } from './upgradeFallback.ts';
 import { resolvePairingId } from '../auth.ts';
-import { getGoogleIdentity, isGoogleIdentityReadError } from './googleSignIn.ts';
+import { getGoogleIdentity, isGoogleIdentityReadError, readLegacyIdentity } from './googleSignIn.ts';
 import { isKeyPoolReadFailed } from './userKeyPools.ts';
 import { scrubKeyMaterial } from './keyScrub.ts';
 import { SlidingWindowBuckets, clientIpFromForwarded, throttleIpKey, trustProxyEnabled } from './auditPass1Guards.ts';
@@ -366,13 +366,29 @@ export function voiceDefaultConversationId(ownerKey: string): string {
 export function bindVoiceConversationId(
   requested: string | undefined,
   ownerKey: string,
+  identity?: { uid: string | null; isAdmin: boolean; ownerSlotUid?: string | null },
 ): string | null {
   const owner = ownerKeyForPairing(ownerKey);
   if (!requested || !requested.trim()) return voiceDefaultConversationId(owner);
   const id = requested.trim().slice(0, 128);
   if (id === 'default' && owner !== 'legacy') return null;
   if (id === voiceDefaultConversationId(owner)) return id;
-  if (hasSessionAccessNoClaim(id, owner)) return id;
+  if (hasSessionAccessNoClaim(id, owner)) {
+    // Pass3 C08-M4: stamp the verified uid while the pairing still
+    // matches, like the typed path, so a later pairing change
+    // recovers by uid alone.
+    if (identity?.uid) bindSessionUid(id, owner, identity.uid, { isAdmin: identity.isAdmin });
+    return id;
+  }
+  // Pass3 C08-M4: uid recovery — the same adoption proof the typed
+  // path runs (bound uid / owner-slot uid / admin+legacy pool).
+  if (identity?.uid) {
+    const proof = { callerUid: identity.uid, isAdmin: identity.isAdmin, ownerSlotUid: identity.ownerSlotUid ?? null };
+    if (canAdoptSessionForUid({ recordedOwner: getSessionOwner(id), recordedUid: getSessionOwnerUid(id), ...proof })
+      && adoptSessionForUid(id, owner, proof)) {
+      return id;
+    }
+  }
   // Pass2 B08-H1: a brand-new chat exists only in IndexedDB until
   // its first typed turn claims it server-side, so refusing every
   // unclaimed id made the first live call in a new chat always fail
@@ -383,9 +399,42 @@ export function bindVoiceConversationId(
   // id with stored data is never claimed away (getSessionOwner
   // returns 'legacy', not null, and claimSession refuses it too).
   if (/^session_[0-9a-f]{32}$/.test(id) && getSessionOwner(id) === null && claimSession(id, owner)) {
+    if (identity?.uid) bindSessionUid(id, owner, identity.uid, { isAdmin: identity.isAdmin });
     return id;
   }
   return null;
+}
+
+/** Pass3 C08-M4: async bind resolving the caller's verified identity
+ * (pairing slot) and the recorded owner's slot uid, then running the
+ * same proof as the typed path. */
+export async function bindVoiceConversationIdAsync(
+  requested: string | undefined,
+  ownerKey: string,
+  knownIdentity?: { uid: string | null; isAdmin: boolean },
+): Promise<string | null> {
+  const owner = ownerKeyForPairing(ownerKey);
+  let identity = knownIdentity;
+  if (owner !== 'legacy' && (!identity?.uid || !identity.isAdmin)) {
+    try {
+      const slot = await getGoogleIdentity(owner);
+      if (slot && (!identity?.uid || slot.uid === identity.uid)) {
+        identity = { uid: slot.uid, isAdmin: slot.role === 'admin' || identity?.isAdmin === true };
+      }
+    } catch { /* no proof — sync rules decide */ }
+  }
+  let ownerSlotUid: string | null = null;
+  if (identity?.uid && requested && requested.trim()) {
+    const recordedOwner = getSessionOwner(requested.trim().slice(0, 128));
+    try {
+      if (recordedOwner !== null && isOwnerKey(recordedOwner)) {
+        ownerSlotUid = (await readLegacyIdentity())?.uid ?? null;
+      } else if (recordedOwner !== null) {
+        ownerSlotUid = (await getGoogleIdentity(recordedOwner))?.uid ?? null;
+      }
+    } catch { /* other proofs may hold */ }
+  }
+  return bindVoiceConversationId(requested, owner, identity ? { ...identity, ownerSlotUid } : undefined);
 }
 export const VOICE_LIVE_INPUT_SAMPLE_RATE = 16000;
 export const VOICE_LIVE_OUTPUT_SAMPLE_RATE = 24000;
@@ -490,11 +539,12 @@ export function mapLiveServerMessage(msg: LiveServerMessage): LiveInboundMessage
   // MEM-L5: the Live API reports cumulative session token usage here.
   if (msg.usageMetadata) {
     const u = msg.usageMetadata;
+    const finite = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : undefined);
     out.usageMetadata = {
-      promptTokenCount: typeof u.promptTokenCount === 'number' ? u.promptTokenCount : undefined,
-      responseTokenCount: typeof u.responseTokenCount === 'number' ? u.responseTokenCount : undefined,
-      cachedContentTokenCount: typeof u.cachedContentTokenCount === 'number' ? u.cachedContentTokenCount : undefined,
-      totalTokenCount: typeof u.totalTokenCount === 'number' ? u.totalTokenCount : undefined,
+      promptTokenCount: finite(u.promptTokenCount),
+      responseTokenCount: finite(u.responseTokenCount),
+      cachedContentTokenCount: finite(u.cachedContentTokenCount),
+      totalTokenCount: finite(u.totalTokenCount),
     };
   }
   if (!sc) return out;
@@ -936,6 +986,9 @@ export class VoiceLiveSession {
    * mic frames buffered across a resumption reconnect, goAway timer,
    * and per-leg usage accounting. */
   private queuedVoiceTurns = 0;
+  private runningVoiceTurn = false;
+  private requestedConversationId: string | undefined;
+  private lastConfigStatusAtMs = 0;
   private inboundFrameWindow: number[] = [];
   private reconnectAudioBuffer: string[] = [];
   private reconnectAudioBytes = 0;
@@ -972,6 +1025,7 @@ export class VoiceLiveSession {
     }
     // S18-M3: a foreign conversationId never lands here — an unusable
     // id falls back to the caller's own default conversation.
+    this.requestedConversationId = conversationId;
     this.conversationId = bindVoiceConversationId(conversationId, this.ownerKey)
       ?? voiceDefaultConversationId(this.ownerKey);
   }
@@ -1012,6 +1066,20 @@ export class VoiceLiveSession {
         this.resolvedGoogleSub = null;
       }
     }
+    // Pass3 C08-M4: re-bind with the verified identity — a chat the
+    // sync constructor bind refused (pairing changed, uid proof
+    // available) now recovers instead of silently re-homing the call.
+    if (this.requestedConversationId && this.resolvedGoogleSub) {
+      let isAdmin = false;
+      if (this.pairingId) {
+        try { isAdmin = (await getGoogleIdentity(this.pairingId))?.role === 'admin'; } catch { /* not admin */ }
+      }
+      const bound = await bindVoiceConversationIdAsync(this.requestedConversationId, this.ownerKey, {
+        uid: this.resolvedGoogleSub,
+        isAdmin,
+      }).catch(() => null);
+      if (bound) this.conversationId = bound;
+    }
     if (!this.hasInjectedKeyStore && this.resolvedGoogleSub) {
       this.deps.keyStore = createScopedLiveKeyStore(this.resolvedGoogleSub);
     }
@@ -1048,6 +1116,12 @@ export class VoiceLiveSession {
     }, this.deps.maxCallMs);
     const idleTimer = setInterval(() => {
       if (this.isClosed()) return;
+      // Pass3 C08-M1: a running/queued spoken task is activity —
+      // the idle close must not kill the call mid-build.
+      if (this.queuedVoiceTurns > 0 || this.runningVoiceTurn) {
+        this.lastActivityAtMs = Date.now();
+        return;
+      }
       if (Date.now() - this.lastActivityAtMs > this.deps.idleMs) {
         this.sendToBrowser({ type: 'error', code: 'idle-timeout', message: 'Live call ended after inactivity.', fallback: 'push-to-talk' });
         void this.close('idle-timeout');
@@ -1101,6 +1175,7 @@ export class VoiceLiveSession {
       void this.close(reason);
       return;
     }
+    if (this.goAwayTimer) { clearTimeout(this.goAwayTimer); this.goAwayTimer = null; }
     this.reconnecting = true;
     this.resumeAttempts += 1;
     // Pass2 B08-M2: bank this leg's usage; the resumed leg reports
@@ -1129,7 +1204,18 @@ export class VoiceLiveSession {
     const buffered = this.reconnectAudioBuffer;
     this.reconnectAudioBuffer = [];
     this.reconnectAudioBytes = 0;
+    // Pass3 C08-L2: muted audio never replays; each frame is
+    // re-validated and charged to the byte bucket like live audio.
+    if (this.muted) return;
     for (const data of buffered) {
+      if (data.length > MAX_AUDIO_CHUNK_B64_CHARS || data.length % 4 !== 0 || !BASE64_SHAPE.test(data)) continue;
+      const estimatedBytes = Math.floor((data.length * 3) / 4);
+      const nowMs = Date.now();
+      const refill = ((nowMs - this.audioBucketAtMs) / 1000) * this.deps.audioBytesPerSecond;
+      this.audioBucketBytes = Math.min(128 * 1024, this.audioBucketBytes + refill);
+      this.audioBucketAtMs = nowMs;
+      if (estimatedBytes > this.audioBucketBytes) break;
+      this.audioBucketBytes -= estimatedBytes;
       try {
         this.liveHandle.sendRealtimeInput({ audio: { data, mimeType: `audio/pcm;rate=${VOICE_LIVE_INPUT_SAMPLE_RATE.toString()}` } });
       } catch { break; }
@@ -1156,6 +1242,18 @@ export class VoiceLiveSession {
    * backoff while the watchdog budget remains. Returns the first failure
    * reason when the budget is spent or no usable key exists at all.
    */
+  /** Pass3 C08-L4: bound keyStore awaits — a hung store held the
+   * setup watchdog and the session slot past every deadline. */
+  private async boundedKeyStore<T>(promise: Promise<T>, fallback: T): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        promise.catch(() => fallback),
+        new Promise<T>((resolve) => { timer = setTimeout(() => resolve(fallback), 10_000); }),
+      ]);
+    } finally { if (timer !== undefined) clearTimeout(timer); }
+  }
+
   private async connectWithFailover(): Promise<
     { ok: true } | { ok: false; code: string; message: string }
   > {
@@ -1207,9 +1305,11 @@ export class VoiceLiveSession {
           if (this.isClosed() || Date.now() >= deadline) {
             return { ok: false, code: 'setup-timeout', message: 'Live session did not open within 20 s — falling back to push-to-talk.' };
           }
-          if (!(await this.deps.keyStore.isUsable(key).catch(() => false))) continue;
-          if (await this.deps.keyStore.isOverBudget(key).catch(() => false)) continue;
-          if (!(await this.deps.keyStore.lease(key, this.holder).catch(() => false))) continue;
+          if (this.isClosed()) return { ok: false, code: 'closed', message: 'Session closed.' };
+          if (!(await this.boundedKeyStore(this.deps.keyStore.isUsable(key), false))) continue;
+          if (await this.boundedKeyStore(this.deps.keyStore.isOverBudget(key), false)) continue;
+          if (this.isClosed()) return { ok: false, code: 'closed', message: 'Session closed.' };
+          if (!(await this.boundedKeyStore(this.deps.keyStore.lease(key, this.holder), false))) continue;
           // MEM-L4: reserve one daily use BEFORE the Live connect — the
           // isOverBudget check above is check-then-send, so two
           // concurrent calls could both pass at 499/500 and both open.
@@ -1224,7 +1324,7 @@ export class VoiceLiveSession {
           const reserveDailyUse = this.deps.keyStore.reserveDailyUse?.bind(this.deps.keyStore);
           const reserveSupported = typeof reserveDailyUse === 'function';
           const reserved = reserveSupported
-            ? await reserveDailyUse(key).catch(() => false)
+            ? await this.boundedKeyStore(reserveDailyUse(key), false)
             : true;
           if (!reserved) {
             // Release THIS key's lease directly — leasedKey is not set
@@ -1512,9 +1612,17 @@ export class VoiceLiveSession {
       };
     }
     if (this.isClosed()) return;
-    // Pass2 B08-M1: idle tracks real audio/transcript activity, not
-    // any upstream frame (resumption updates / keepalives included).
-    if (msg.serverContent || msg.setupComplete) this.lastActivityAtMs = Date.now();
+    // Pass3 C08-M1: idle tracks REAL content only — an empty
+    // serverContent frame or setupComplete must not reset it.
+    {
+      const sc0 = msg.serverContent;
+      const hasContent = Boolean(sc0 && (
+        sc0.inputTranscription?.text?.trim()
+        || sc0.outputTranscription?.text?.trim()
+        || (sc0.modelTurn?.parts ?? []).some((part) => part.inlineData?.data || part.text?.trim())
+      ));
+      if (hasContent) this.lastActivityAtMs = Date.now();
+    }
     if (msg.sessionResumptionUpdate?.newHandle && msg.sessionResumptionUpdate.resumable !== false) {
       this.resumptionHandle = msg.sessionResumptionUpdate.newHandle;
     }
@@ -1535,9 +1643,12 @@ export class VoiceLiveSession {
         }, delayMs);
         this.goAwayTimer.unref?.();
       } else if (delayMs === 0) {
-        void this.reconnectLive('live-goaway');
+        // Pass3 C08-L2: content riding in the same frame is
+        // processed below first; reconnect after this message.
+        queueMicrotask(() => {
+          if (!this.isClosed() && this.ready && !this.reconnecting) void this.reconnectLive('live-goaway');
+        });
       }
-      return;
     }
     if (!this.ready) {
       // R4 voice R4-1: only the attempt currently awaiting setup may
@@ -1559,6 +1670,9 @@ export class VoiceLiveSession {
           this.leasedKeyReserved = false;
           void this.deps.keyStore.recordSuccess(this.leasedKey, { alreadyReserved }).catch(() => undefined);
         }
+        // Pass3 C08-M2: a successful resume resets the attempt
+        // budget — two lifetime reconnects used to end long calls.
+        if (this.everReady) this.resumeAttempts = 0;
         this.replayReconnectAudio();
         this.startLeaseHeartbeat();
         // A resumed session is already 'ready' client-side.
@@ -1575,7 +1689,7 @@ export class VoiceLiveSession {
     const sc = msg.serverContent;
     if (!sc) return;
     for (const part of sc.modelTurn?.parts ?? []) {
-      if (part.inlineData?.data) {
+      if (part.inlineData?.data && part.inlineData.data.length <= 512 * 1024) {
         // Audit A20 C3: the client never entered `speaking` because the
         // server never sent it — emit it on the first model-audio part
         // of a turn so the call bar / barge-in can work.
@@ -1583,11 +1697,15 @@ export class VoiceLiveSession {
           this.speaking = true;
           this.sendToBrowser({ type: 'speaking', speaking: true });
         }
+        // Pass3 C08-L9: trust the provider mime rate, not a
+        // hardcoded 24000 (a rate change played chipmunk/slow).
+        const rateMatch = /rate=(\d+)/.exec(part.inlineData.mimeType ?? '');
+        const parsedRate = rateMatch ? Number(rateMatch[1]) : VOICE_LIVE_OUTPUT_SAMPLE_RATE;
         this.sendToBrowser({
           type: 'audio',
           data: part.inlineData.data,
           mimeType: part.inlineData.mimeType ?? 'audio/pcm;rate=24000',
-          sampleRate: VOICE_LIVE_OUTPUT_SAMPLE_RATE,
+          sampleRate: parsedRate >= 8000 && parsedRate <= 48000 ? parsedRate : VOICE_LIVE_OUTPUT_SAMPLE_RATE,
         });
       }
       // R3 MEMORY M3: pending text is capped per turn (see
@@ -1706,10 +1824,17 @@ export class VoiceLiveSession {
       // (R1 voice H1: with the per-session turn counter, so a repeated
       // identical utterance is a new turn, not a replay).
       this.sendToBrowser({ type: 'transcript', role: 'user', text: user, final: true, turnId: voiceTurnId(this.id, 'user', user, this.turnSeq) });
-      this.currentUserTurnParts.push({ text: user, seq: this.turnSeq });
-      // Pass2 B08-M4: bound banked fragments of one turn.
-      if (this.currentUserTurnParts.length > 20) {
-        this.currentUserTurnParts.splice(0, this.currentUserTurnParts.length - 20);
+      // Pass3 C08-M7: byte-cap banked fragments keeping the
+      // BEGINNING (the old count cap dropped the head of the task).
+      {
+        const banked = this.currentUserTurnParts.reduce((n, part) => n + part.text.length, 0);
+        const room = 16_000 - banked;
+        if (room > 0) {
+          this.currentUserTurnParts.push({
+            text: user.length > room ? `${user.slice(0, room)} …[spoken task truncated]` : user,
+            seq: this.turnSeq,
+          });
+        }
       }
     }
     if (assistant) {
@@ -1749,6 +1874,27 @@ export class VoiceLiveSession {
       // during one long build queued them all to run after hangup.
       if (taskText && this.deps.executeTurn && this.state === 'live' && gateSnapshot && this.queuedVoiceTurns >= 3) {
         this.sendToBrowser({ type: 'status', message: 'Too many spoken tasks are already queued — wait for the current one.' });
+        // Pass3 C08-M7: the model already acked — tell the user by
+        // voice too, not only a status line they may never see.
+        if (this.liveHandle) {
+          const token: { timer: ReturnType<typeof setTimeout> | undefined } = { timer: undefined };
+          token.timer = setTimeout(() => {
+            const idx = this.deliveryQueue.indexOf(token);
+            if (idx >= 0) this.deliveryQueue.splice(idx, 1);
+          }, this.deps.deliveryStaleMs);
+          if (typeof token.timer.unref === 'function') token.timer.unref();
+          this.deliveryQueue.push(token);
+          try {
+            this.liveHandle.sendClientContent({
+              turns: [{ role: 'user', parts: [{ text: '[সার্ভার: অনেক কাজ ইতিমধ্যে লাইনে আছে, এই কাজটি নেওয়া হয়নি — ব্যবহারকারীকে মুখে সংক্ষেপে বাংলায় জানাও, বর্তমান কাজ শেষ হলে আবার বলতে বলো।]' }] }],
+              turnComplete: true,
+            });
+          } catch {
+            const idx = this.deliveryQueue.indexOf(token);
+            if (idx >= 0) this.deliveryQueue.splice(idx, 1);
+            if (token.timer !== undefined) clearTimeout(token.timer);
+          }
+        }
       } else if (taskText && this.deps.executeTurn && this.state === 'live' && gateSnapshot) {
         this.queuedVoiceTurns += 1;
         // R2-P2-S18-M2: mark the parts executed at ACCEPTANCE, not
@@ -1763,6 +1909,8 @@ export class VoiceLiveSession {
         this.turnQueue = this.turnQueue
           .then(async () => {
             this.queuedVoiceTurns = Math.max(0, this.queuedVoiceTurns - 1);
+            this.runningVoiceTurn = true;
+            try {
             // Pass2 B08-M4: a queued (not yet started) turn does not
             // execute after hangup — the RUNNING turn finishing is
             // the documented behaviour, queued ones are dropped and
@@ -1777,6 +1925,7 @@ export class VoiceLiveSession {
               return;
             }
             await this.runVoiceTurn(taskText, parts, gateSnapshot);
+            } finally { this.runningVoiceTurn = false; }
           })
           .catch((err: unknown) => {
             console.error('[voice-live] Voice turn failed:', err);
@@ -1993,14 +2142,19 @@ export class VoiceLiveSession {
     // generous headroom. Over-rate frames drop silently (no
     // reflection), except a sustained flood closes the session.
     {
-      const nowMs = Date.now();
-      this.inboundFrameWindow = this.inboundFrameWindow.filter((t) => nowMs - t < 10_000);
-      this.inboundFrameWindow.push(nowMs);
-      if (this.inboundFrameWindow.length > 600) {
-        void this.close('frame-flood');
-        return;
+      // Pass3 C08-L7: end/mute always process, even over the window
+      // (a flooded client could not hang up or mute).
+      const frameType = isRecord(msg) ? msg.type : undefined;
+      if (frameType !== 'end' && frameType !== 'mute') {
+        const nowMs = Date.now();
+        this.inboundFrameWindow = this.inboundFrameWindow.filter((t) => nowMs - t < 10_000);
+        this.inboundFrameWindow.push(nowMs);
+        if (this.inboundFrameWindow.length > 600) {
+          void this.close('frame-flood');
+          return;
+        }
+        if (this.inboundFrameWindow.length > 300) return;
       }
-      if (this.inboundFrameWindow.length > 300) return;
     }
     if (!isRecord(msg)) return;
     switch (msg.type) {
@@ -2008,25 +2162,28 @@ export class VoiceLiveSession {
         // Pass1 A08-08: config is pre-ready only — a mid-call switch
         // re-homed the transcript after turns were spoken.
         if (this.ready || this.turnSeq > 0 || this.pendingUser || this.pendingAssistant) {
-          // Pass2 B08-M6/H1: non-fatal status, not an error — an
-          // error reply per config frame was unbounded reflection
-          // and the client treats pre-ready errors as connect failure.
-          this.sendToBrowser({ type: 'status', message: 'The call conversation is already fixed for this call.' });
+          // Pass3 C08-L7: status reply rate-limited (reflection).
+          const nowMs = Date.now();
+          if (nowMs - this.lastConfigStatusAtMs >= 10_000) {
+            this.lastConfigStatusAtMs = nowMs;
+            this.sendToBrowser({ type: 'status', message: 'The call conversation is already fixed for this call.' });
+          }
           break;
         }
         if (typeof msg.conversationId === 'string' && msg.conversationId.trim()) {
-          // S18-M3: a mid-call conversation switch into another
-          // pairing's chat is refused — the call keeps recording into
-          // its own conversation and the client is told why.
-          const bound = bindVoiceConversationId(msg.conversationId, this.ownerKey);
-          if (bound === null) {
-            // Pass2 B08-H1: never kill a call already bound to the
-            // caller's own fallback conversation over a refused
-            // config — keep recording there and say so as status.
-            this.sendToBrowser({ type: 'status', message: 'That voice conversation belongs to another browser — this call stays in its own conversation.' });
-          } else {
-            this.conversationId = bound;
-          }
+          const requestedId = msg.conversationId;
+          void bindVoiceConversationIdAsync(requestedId, this.ownerKey, {
+            uid: this.resolvedGoogleSub ?? null,
+            isAdmin: false,
+          }).then((bound) => {
+            if (this.isClosed() || this.ready || this.turnSeq > 0) return;
+            if (bound === null) {
+              this.sendToBrowser({ type: 'status', message: 'That voice conversation belongs to another browser — this call stays in its own conversation.' });
+            } else {
+              this.conversationId = bound;
+              this.requestedConversationId = requestedId;
+            }
+          }).catch(() => undefined);
         }
         break;
       }
@@ -2070,8 +2227,21 @@ export class VoiceLiveSession {
           break;
         }
         if (buf.length === 0 || buf.length > MAX_AUDIO_CHUNK_BYTES) break;
-        // Pass2 B08-M1: accepted mic audio is real activity.
-        this.lastActivityAtMs = Date.now();
+        // Pass3 C08-M1: only speech-level audio resets idle — a
+        // silent mic streaming frames kept calls alive forever.
+        {
+          let sum = 0;
+          const samples = Math.floor(buf.length / 2);
+          const step = Math.max(1, Math.floor(samples / 512));
+          let counted = 0;
+          for (let i = 0; i + 1 < buf.length; i += step * 2) {
+            const v = buf.readInt16LE(i) / 32768;
+            sum += v * v;
+            counted += 1;
+          }
+          const rms = counted > 0 ? Math.sqrt(sum / counted) : 0;
+          if (rms >= 0.01) this.lastActivityAtMs = Date.now();
+        }
         try {
           this.liveHandle.sendRealtimeInput({
             audio: { data: buf.toString('base64'), mimeType: `audio/pcm;rate=${VOICE_LIVE_INPUT_SAMPLE_RATE.toString()}` },
@@ -2091,7 +2261,7 @@ export class VoiceLiveSession {
         // above, so a muted mic never reaches the Live session.
         if (typeof msg.muted === 'boolean') {
           this.muted = msg.muted;
-          this.lastActivityAtMs = Date.now();
+          // Pass3 C08-M1: mute toggle is not activity.
         }
         break;
       }
@@ -2174,10 +2344,12 @@ export class VoiceLiveSession {
    * measured number. Only for calls that actually went live — a
    * failed setup consumed no live tokens. */
   private recordLiveCallUsage(): void {
-    if (!this.ready) return;
+    // Pass3 C08-M3: everReady, not ready — a call ending during a
+    // reconnect (ready=false) lost its usage row.
+    if (!this.everReady) return;
     const model = this.connectedModel ?? this.deps.models[0] ?? 'gemini-3.8-flash';
     const u = newTurnUsage(this.conversationId);
-    if (this.liveUsage) {
+    if (this.liveUsage && (this.liveUsage.promptTokenCount > 0 || this.liveUsage.responseTokenCount > 0)) {
       const { promptTokenCount, responseTokenCount, cachedContentTokenCount } = this.liveUsage;
       addLlmStep(u, {
         kind: 'llm',
@@ -2204,7 +2376,10 @@ export class VoiceLiveSession {
       });
     }
     try {
-      recordTurnUsage(this.conversationId, usageTotals(u));
+      recordTurnUsage(this.conversationId, usageTotals(u), undefined, {
+        googleSub: this.resolvedGoogleSub ?? null,
+        owner: this.ownerKey,
+      });
     } catch {
       // Usage recording must never fail the close.
     }

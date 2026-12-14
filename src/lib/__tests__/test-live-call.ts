@@ -323,13 +323,13 @@ async function main(): Promise<void> {
     const url = buildLiveWsUrl('https://example.onrender.com', '');
     assert.strictEqual(url, 'wss://example.onrender.com/api/voice/live');
   });
-  check('ws url is ws on http and appends token once (legacy parameter only)', () => {
+  check('ws url is ws on http and never carries a token (Pass3 C08-L3)', () => {
     const url = buildLiveWsUrl('http://localhost:3000', 'tok123');
-    assert.strictEqual(url, 'ws://localhost:3000/api/voice/live?token=tok123');
+    assert.strictEqual(url, 'ws://localhost:3000/api/voice/live');
   });
-  check('ws url threads the conversationId (H34)', () => {
+  check('ws url never carries conversationId — config frame does (Pass3 C08-L3)', () => {
     const url = buildLiveWsUrl('https://example.onrender.com', 'tok123', 'chat-42');
-    assert.strictEqual(url, 'wss://example.onrender.com/api/voice/live?token=tok123&conversationId=chat-42');
+    assert.strictEqual(url, 'wss://example.onrender.com/api/voice/live');
   });
   check('the only production caller of buildLiveWsUrl passes no token (lock removed)', () => {
     const src = fs.readFileSync(
@@ -703,8 +703,8 @@ async function main(): Promise<void> {
       sleep: () => Promise.resolve(),
     });
     assert.strictEqual(await client.start(), false);
-    check('pre-ready no-keys error is retried, then reported verbatim (H2)', () => {
-      assert.strictEqual(fakes.length, 2);
+    check('pre-ready no-keys fails fast, reported verbatim (Pass3 C08-M6)', () => {
+      assert.strictEqual(fakes.length, 1);
       assert.strictEqual(cb.errors.length, 1);
       assert.strictEqual(cb.errors[0]?.message, 'No usable Gemini key is configured for live calls.');
       assert.strictEqual(cb.errors[0]?.fallback, true);

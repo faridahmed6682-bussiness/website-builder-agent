@@ -136,7 +136,7 @@ type LiveApiResponse = Record<string, unknown>;
  * the server answers 409 + `{ paused: true }` while the user drives,
  * and postLive carries the flag on the error so handlers branch on it
  * instead of regex-testing the worker's error text for "paused". */
-type LiveApiError = Error & { paused?: boolean };
+type LiveApiError = Error & { paused?: boolean; sessionGone?: boolean };
 
 /** True when a postLive error is a typed pause (R3 S03-L2). */
 function isPausedError(err: unknown): boolean {
@@ -168,12 +168,11 @@ async function getLiveJson(url: string, timeoutMs = 20_000): Promise<{ res: Resp
   return { res, json };
 }
 
-async function postLive(path: string, body: Record<string, unknown>): Promise<LiveApiResponse> {
-  // Pass2 B07-M6: time-bounded (start/translate/upload legitimately
-  // run long while the worker wakes / the model answers).
-  const timeoutMs = path === 'start' ? 150_000
+async function postLive(path: string, body: Record<string, unknown>, timeoutOverrideMs?: number): Promise<LiveApiResponse> {
+  const timeoutMs = timeoutOverrideMs ?? (path === 'start' ? 150_000
     : path === 'translate' || path === 'upload' ? 90_000
-      : 35_000;
+      : path === 'input' || path === 'action' ? 8_000
+        : 35_000);
   const res = await fetch(`/api/browser/live/${path}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -194,6 +193,7 @@ async function postLive(path: string, body: Record<string, unknown>): Promise<Li
     const err = new Error(errMsg || `Live browser ${path} failed (${String(res.status)})`) as LiveApiError;
     // R3 S03-L2: carry the server's typed pause flag on the error.
     if (json?.paused === true) err.paused = true;
+    if (json?.sessionGone === true) err.sessionGone = true;
     throw err;
   }
   return json ?? {};
@@ -482,11 +482,60 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     return true;
   };
   const endPoll = (key: string): void => { pollInFlightRef.current.delete(key); };
-  const inputQueueRef = useRef<Promise<unknown>>(Promise.resolve());
-  const enqueueInput = <T,>(fn: () => Promise<T>): Promise<T> => {
-    const run = inputQueueRef.current.then(fn, fn);
-    inputQueueRef.current = run.then(() => undefined, () => undefined);
-    return run;
+  // Pass3 C07-M4: bounded serial input queue — hover/scroll coalesce
+  // to the latest, stale coalescable inputs drop, depth is capped.
+  const inputJobsRef = useRef<Array<{
+    kind: string;
+    enqueuedAt: number;
+    fn: () => Promise<unknown>;
+    resolve: (v: never) => void;
+    reject: (e: unknown) => void;
+  }>>([]);
+  const inputRunningRef = useRef(false);
+  const pumpInputQueue = (): void => {
+    if (inputRunningRef.current) return;
+    const job = inputJobsRef.current.shift();
+    if (!job) return;
+    if ((job.kind === 'hover' || job.kind === 'scroll') && Date.now() - job.enqueuedAt > 2_000) {
+      job.resolve(undefined as never);
+      pumpInputQueue();
+      return;
+    }
+    inputRunningRef.current = true;
+    job.fn().then(
+      (v) => { inputRunningRef.current = false; job.resolve(v as never); pumpInputQueue(); },
+      (e: unknown) => { inputRunningRef.current = false; job.reject(e); pumpInputQueue(); },
+    );
+  };
+  const enqueueInput = <T,>(fn: () => Promise<T>, kind = 'other'): Promise<T> => {
+    const coalescable = kind === 'hover' || kind === 'scroll';
+    if (coalescable) {
+      const existing = inputJobsRef.current.findIndex((j) => j.kind === kind);
+      if (existing >= 0) {
+        const [old] = inputJobsRef.current.splice(existing, 1);
+        old?.resolve(undefined as never);
+      }
+    }
+    if (inputJobsRef.current.length >= 30) {
+      if (coalescable) return Promise.resolve(undefined as T);
+      const dropIdx = inputJobsRef.current.findIndex((j) => j.kind === 'hover' || j.kind === 'scroll');
+      if (dropIdx >= 0) {
+        const [old] = inputJobsRef.current.splice(dropIdx, 1);
+        old?.resolve(undefined as never);
+      } else if (inputJobsRef.current.length >= 60) {
+        return Promise.resolve(undefined as T);
+      }
+    }
+    return new Promise<T>((resolve, reject) => {
+      inputJobsRef.current.push({
+        kind,
+        enqueuedAt: Date.now(),
+        fn: fn as () => Promise<unknown>,
+        resolve: resolve as (v: never) => void,
+        reject,
+      });
+      pumpInputQueue();
+    });
   };
 
   // R2 S05 L-A: the single-row toolbar hides ~half its controls at 360px
@@ -800,6 +849,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ sessionIds: ids }),
+        signal: AbortSignal.timeout(10_000),
       }).catch(() => { /* best-effort — the active stream keeps its own tab alive */ });
     };
     report();
@@ -819,7 +869,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     const tabId = activeTab.id;
     setNavBusy(true);
     try {
-      const json = await postLive('action', { sessionId: tabId, action });
+      const json = await enqueueInput(() => postLive('action', { sessionId: tabId, action }));
       const result = (typeof json.result === 'object' && json.result !== null ? json.result : {}) as LiveApiResponse;
       const url = typeof result.url === 'string' ? result.url : undefined;
       onTabsChange((prev) => prev.map((t) => (t.id === tabId
@@ -987,6 +1037,19 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     // wake-retry / stalled paths must not fight it — a dead session
     // cannot be woken back, and Restore owns recovery from here.
     let sessionGoneLocal = false;
+    // Pass3 C07-L1: ONE teardown for both transports + timers, used
+    // by every fallback/error/cleanup path (WS+SSE used to run
+    // simultaneously after fallback).
+    const teardownTransports = (keepSse = false): void => {
+      if (wsOpenTimer) { clearTimeout(wsOpenTimer); wsOpenTimer = null; }
+      if (wsPingTimer) { clearInterval(wsPingTimer); wsPingTimer = null; }
+      try { ws?.close(); } catch { /* already closed */ }
+      ws = null;
+      if (!keepSse) {
+        try { es?.close(); } catch { /* already closed */ }
+        es = null;
+      }
+    };
 
     // Shared frame handling for both transports.
     const onFrameData = (data: LiveStreamMessage): void => {
@@ -1015,8 +1078,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
           setSessionGone(true);
           setStatus('error');
           setErrorMsg(data.error || 'Live browser session is gone.');
-          try { es?.close(); } catch { /* already closed */ }
-          try { ws?.close(); } catch { /* already closed */ }
+          teardownTransports();
         } else {
           setStatus('error');
           setErrorMsg(data.error || 'Live stream failed.');
@@ -1036,6 +1098,9 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
         return;
       }
       if (wakeRetryTimerRef.current) return;
+      // Close both transports before the wake-retry so EventSource
+      // auto-reconnect cannot stack against the retry.
+      teardownTransports();
       if (wakeAttemptRef.current < MAX_WAKE_RETRIES) {
         const delay = WAKE_RETRY_DELAYS_MS[wakeAttemptRef.current] ?? 30000;
         wakeAttemptRef.current += 1;
@@ -1051,7 +1116,6 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
         // stream in the background and a late frame would silently clear
         // this hard error. Restart owns recovery from here (the
         // session-gone branch already closes the transports this way).
-        try { es?.close(); } catch { /* already closed */ }
         setStatus('error');
         setErrorMsg('Could not connect to the live browser stream. Is the browser worker running?');
       }
@@ -1108,11 +1172,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       wsOpenTimer = setTimeout(() => {
         if (!hadFrameRef.current && !fellBack) {
           fellBack = true;
-          try {
-            socket.close();
-          } catch {
-            /* already closed */
-          }
+          teardownTransports();
           startSse();
         }
       }, 8000);
@@ -1156,6 +1216,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
         if (closed || sessionGoneLocal) return;
         if (!hadFrameRef.current && !fellBack) {
           fellBack = true;
+          teardownTransports();
           startSse();
         } else if (hadFrameRef.current) {
           // R1 S03 M3: the WS died mid-stream — fall back to SSE polling
@@ -1163,6 +1224,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
           // The stalled overlay stays as the last resort if SSE fails too.
           if (!fellBack) {
             fellBack = true;
+            teardownTransports();
             startSse();
           } else {
             onStalled();
@@ -1179,11 +1241,13 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
         if (closed || sessionGoneLocal) return;
         if (!hadFrameRef.current && !fellBack) {
           fellBack = true;
+          teardownTransports();
           startSse();
         } else if (hadFrameRef.current) {
           // R1 S03 M3: same mid-stream fallback as onerror above.
           if (!fellBack) {
             fellBack = true;
+            teardownTransports();
             startSse();
           } else {
             onStalled();
@@ -1194,18 +1258,11 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     startWs();
     return () => {
       closed = true;
-      if (wsOpenTimer) clearTimeout(wsOpenTimer);
-      if (wsPingTimer) clearInterval(wsPingTimer);
       if (wakeRetryTimerRef.current) {
         clearTimeout(wakeRetryTimerRef.current);
         wakeRetryTimerRef.current = null;
       }
-      try {
-        ws?.close();
-      } catch {
-        /* already closed */
-      }
-      es?.close();
+      teardownTransports();
     };
   }, [activeTabId, streamNonce]);
 
@@ -1258,7 +1315,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
         noteInputFailure();
         return false;
       }
-    });
+    }, event.type);
   }, [activeTabId, noteInputFailure]);
 
   // Map a pointer event on the displayed frame to page-viewport coords.
@@ -1322,7 +1379,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
         const pt = pageCoordsFromEvent(e);
         if (pt) {
           // Pass2 B07-M6: hover rides the same serial input queue.
-          void enqueueInput(() => postLive('action', { sessionId: activeTabId, action: 'hover', x: pt.x, y: pt.y }))
+          void enqueueInput(() => postLive('action', { sessionId: activeTabId, action: 'hover', x: pt.x, y: pt.y }), 'hover')
             .then(() => { inputFailCountRef.current = 0; inputFailNoticedRef.current = false; })
             .catch(() => { noteInputFailure(); /* hover is best-effort — a paused session rejects it */ });
         }
@@ -1399,7 +1456,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     setErrorMsg(null);
     try {
       if (activeTab) {
-        await postLive('action', { sessionId: activeTab.id, action: 'goto', url });
+        await enqueueInput(() => postLive('action', { sessionId: activeTab.id, action: 'goto', url }));
         // C-MED-8: functional upsert — the awaited call above means the
         // `tabs` prop may be stale (an agent-opened tab arrived meanwhile).
         onTabsChange((prev) => prev.map((t) => (t.id === activeTab.id ? { ...t, url } : t)));
@@ -1466,7 +1523,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       // stops a *later* agent turn from racing the user's clicks, so
       // claiming "You are driving" after a failed pause would let the
       // agent drive the same page. Surface the failure with a retry.
-      await postLive('action', { sessionId: activeTabId, action: 'pause' });
+      await enqueueInput(() => postLive('action', { sessionId: activeTabId, action: 'pause' }));
     } catch (err) {
       setBusy(false);
       showNotice(`Could not pause the agent — ${err instanceof Error ? err.message : 'pause failed'}. Tap the takeover button to retry.`);
@@ -1485,7 +1542,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
       // taken-over state — the worker stays paused, so the agent's next
       // actions would all fail 409 while the UI claimed it was driving.
       // Keep driving and surface the failure with a retry.
-      await postLive('action', { sessionId: activeTabId, action: 'resume' });
+      await enqueueInput(() => postLive('action', { sessionId: activeTabId, action: 'resume' }));
     } catch (err) {
       setBusy(false);
       showNotice(`Could not hand the browser back — ${err instanceof Error ? err.message : 'resume failed'}. Tap the give-back button to retry.`);
@@ -1501,8 +1558,16 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
     if (userInputLocked) return;
     try {
       await postLive('close', { sessionId: id });
-    } catch {
-      /* closing a dead session is fine */
+    } catch (err) {
+      // Pass3 C07-L6: only a gone session removes the tab — other
+      // failures keep it (the worker tab may still be signed in)
+      // and say so with a retry path (tap close again).
+      const gone = err instanceof Error
+        && ((err as LiveApiError).sessionGone === true || /session is gone|not found/i.test(err.message));
+      if (!gone) {
+        showNotice(`Could not close the tab — ${err instanceof Error ? err.message : 'close failed'}. Tap close again to retry.`);
+        return;
+      }
     }
     // A20 L48: the next active tab used to be computed from the stale
     // `tabs` prop captured before the awaited close — an agent-opened

@@ -206,6 +206,20 @@ export function registerLiveTabs(
 
 /** Pass1 A07-L8: stop one session's keep-alive at close, instead of
  * frame touches against a dead id until the stale sweep. */
+/** Pass3 C07-M2: stop every keep-alive owned by a pairing (revoke /
+ * unpair) — entries used to keep touching a revoked pairing's
+ * signed-in tabs until the stale sweep. Returns how many stopped. */
+export function unregisterLiveTabsForOwner(ownerKey: string): number {
+  let stopped = 0;
+  for (const [id, entry] of [...entries]) {
+    if (entry.ownerKey !== ownerKey) continue;
+    entries.delete(id);
+    try { entry.stop(); } catch { /* already stopped */ }
+    stopped++;
+  }
+  return stopped;
+}
+
 export function unregisterLiveTab(sessionId: string): void {
   const entry = entries.get(sessionId);
   if (!entry) return;

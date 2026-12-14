@@ -267,9 +267,8 @@ async function main(): Promise<void> {
     check('R3-1: the client sends the ensured session id as its first config message', () => {
       assert.deepStrictEqual(config, { type: 'config', conversationId: ensuredId });
     });
-    check('R3-1: the ensured session id rides the WS URL, never the shared default', () => {
-      assert.ok(wsUrl.includes('conversationId=' + ensuredId), 'WS URL must carry the ensured id, got ' + wsUrl);
-      assert.ok(!wsUrl.includes('conversationId=default'), 'WS URL must not bind the shared default');
+    check('R3-1/C08-L3: ensured id rides config frame only, never the WS URL', () => {
+      assert.ok(!wsUrl.includes('conversationId='), 'WS URL must not carry conversationId, got ' + wsUrl);
     });
     socket.emitMessage({ type: 'ready' });
     assert.strictEqual(await started, true, 'the call must still start with the ensured id');

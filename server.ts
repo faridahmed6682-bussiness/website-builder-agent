@@ -96,7 +96,7 @@ import { gitHardenedEnv, installChildEnv } from './server/agent/childEnv.ts';
 import { canonicalizePath, canonicalInside } from './server/agent/pathSafety.ts';
 import { createJob, listJobs, getJob, cancelJob, cancelJobsForPairing, deleteJobsForSession, startJobWorker, stopJobWorker, flushJobsToCloud, JOB_QUEUE_FULL_MESSAGE, JOB_PAIRING_QUOTA_MESSAGE, MAX_JOB_PROMPT_CHARS, JobDeferredError, referencedJobPairingIds, type Job } from './server/agent/jobs.ts';
 import { mountRouter, routerStatus, routerUsageSummary, flushRouterUsage } from './server/router/index.ts';
-import { agentUsageSummary, lastTurnUsage, byAgentPromptCompletion, flushPersistedUsage } from './server/agent/usage.ts';
+import { agentUsageSummary, lastTurnUsage, byAgentPromptCompletion, flushPersistedUsage, recordVoiceUsageRow } from './server/agent/usage.ts';
 import { addRouterKey, addRouterKeysBulk, isRouterKeyDuplicate, invalidatePoolDuplicateCache, removeRouterKey, routerKeyStatus, routerKeyCounts, isRouterKeyVisibleTo, hasAnyRouterKey, hasOwnRouterKey, type RouterProvider } from './server/router/keys.ts';
 import { classifyTask } from './server/agent/llmClient.ts';
 import { freeTierEnabled, shouldApplyFreeTierCaps, admitFreeTurn, releaseFreeSlot, ensureFreeTierCapsReady, noteFreeTierOwnerTurnStart, noteFreeTierOwnerTurnEnd, touchFreeTierOwnerTurn, touchFreeSlot, freeTierVisitorStatus, FREE_TIER_MESSAGES } from './server/agent/freeTierCaps.ts';
@@ -155,9 +155,9 @@ import { flushDirectCache } from './server/agent/directTools.ts';
 import { initDurableTurnStore, pruneDiskTurnCheckpoints, pruneDurableTurnCheckpoints } from './server/agent/durableTurnStore.ts';
 import { translateLivePage, normalizeTranslateLang } from './server/agent/liveTranslate.ts';
 import { runWithTurnIdentity } from './server/agent/turnIdentity.ts';
-import { registerLiveTabs, unregisterLiveTab } from './server/agent/liveKeepAlive.ts';
+import { registerLiveTabs, unregisterLiveTab, unregisterLiveTabsForOwner } from './server/agent/liveKeepAlive.ts';
 import { searchWeb } from './server/agent/webSearch.ts';
-import { attachVoiceLive, closeAllVoiceLiveSessions, closeVoiceLiveSessionsForOwner, bindVoiceConversationId, VOICE_LIVE_MODELS } from './server/agent/voiceLive.ts';
+import { attachVoiceLive, closeAllVoiceLiveSessions, closeVoiceLiveSessionsForOwner, bindVoiceConversationIdAsync, VOICE_LIVE_MODELS } from './server/agent/voiceLive.ts';
 import { registerPairing, removePairing, revokePairing, listPairings, adoptOwnerPairing, isPairingRegistered, isPairingRevoked, isOwnerPairing, ensurePairingRegistryReady, flushPairingRegistryToCloud, canOwnerCancelRevokedWork, relinquishOwnerPairing, waitForPairingRegistryHydrated, onPairingRegistryHydrated, listRevokedPairingIds, setPairingReferenceProvider, touchPairingLastSeen } from './server/agent/pairingRegistry.ts';
 import { attachLiveScreencast, closeLiveScreencastsForOwner, acquireLiveStreamSlot, releaseLiveStreamSlot } from './server/agent/liveScreencastProxy.ts';
 import { attachUnknownUpgradeFallback } from './server/agent/upgradeFallback.ts';
@@ -1934,7 +1934,7 @@ export async function startServer() {
     // THAT provider's own key (live/TTS = Gemini, transcribe = Groq).
     providers?: readonly RouterProvider[],
   ): Promise<'allow' | 'deny' | 'unknown'> {
-    if (isOwnerRequest(req)) return 'allow';
+    const ownerRequest = isOwnerRequest(req);
     const pairingId = resolvePairingId(req);
     let uid: string | null = null;
     let isAdmin = false;
@@ -1960,7 +1960,24 @@ export async function startServer() {
         return 'unknown';
       }
     }
-    if (isAdmin) return 'allow';
+    if (ownerRequest || isAdmin) {
+      // Pass3 C08-M5: the owner/admin bypass only holds when a usable
+      // key of THAT provider is actually visible to the caller (env
+      // keys are owner-pairing-only in the descriptors) — otherwise
+      // the surface failed deep with 'no Gemini key' after the UI
+      // had promised the call. No provider named = old bypass.
+      if (!providers || providers.length === 0) return 'allow';
+      try {
+        for (const provider of providers) {
+          if (provider !== 'gemini' && provider !== 'groq') continue;
+          const visible = await listProviderKeyDescriptors(provider, ownerKeyForPairing(pairingId), { googleSub: uid });
+          if (visible.length > 0) return 'allow';
+        }
+        return 'deny';
+      } catch {
+        return 'unknown';
+      }
+    }
     try {
       const hasOwnKeys = await hasOwnRouterKey(ownerKeyForPairing(pairingId), uid, providers);
       return hasOwnKeys ? 'allow' : 'deny';
@@ -2084,6 +2101,9 @@ export async function startServer() {
       } catch { /* unpair already recorded */ }
       closeVoiceLiveSessionsForOwner(unpairedOwner).catch(() => undefined);
       try { closeLiveScreencastsForOwner(unpairedOwner); } catch { /* unpair already recorded */ }
+      // Pass3 C07-M2: SSE streams + keep-alive entries die with the pairing.
+      try { closeLiveSseStreamsForOwner(unpairedOwner); } catch { /* unpair already recorded */ }
+      try { unregisterLiveTabsForOwner(unpairedOwner); } catch { /* unpair already recorded */ }
       for (const store of ['google', 'site'] as const) {
         if (getCookieStoreOwner(store) === unpairedOwner) releaseCookieStoreOwner(store);
       }
@@ -2151,6 +2171,8 @@ export async function startServer() {
     } catch { /* revocation already recorded */ }
     closeVoiceLiveSessionsForOwner(revokedOwner).catch(() => undefined);
     try { closeLiveScreencastsForOwner(revokedOwner); } catch { /* revocation already recorded */ }
+    try { closeLiveSseStreamsForOwner(revokedOwner); } catch { /* revocation already recorded */ }
+    try { unregisterLiveTabsForOwner(revokedOwner); } catch { /* revocation already recorded */ }
     await flushPairingRegistryToCloud();
     // R1 L9: revoking must also delete the pairing's stored GitHub
     // token — otherwise the encrypted token sits in Firestore under a
@@ -3478,6 +3500,15 @@ export async function startServer() {
     liveReadInflight.set(key, promise);
     return promise;
   }
+  // Pass3 C07-M2: live SSE streams by owner, so revoke/unpair can
+  // end them (they used to stream frames until the client left).
+  const liveSseStreams = new Map<string, Set<() => void>>();
+  function closeLiveSseStreamsForOwner(owner: string): void {
+    const set = liveSseStreams.get(owner);
+    if (!set) return;
+    liveSseStreams.delete(owner);
+    for (const close of [...set]) { try { close(); } catch { /* already gone */ } }
+  }
   const liveStartThrottle = new SlidingWindowBuckets();
   const liveHeavyThrottle = new SlidingWindowBuckets();
   const liveKeepaliveThrottle = new SlidingWindowBuckets();
@@ -3616,10 +3647,12 @@ export async function startServer() {
       res.on('close', onStartClose);
       let session: Awaited<ReturnType<typeof startLiveSession>>;
       try {
+        const startPairingId = resolvePairingId(req);
+        const startIdentity = await resolveVerifiedCallerIdentity(req, startPairingId);
         session = await startLiveSession(
           url,
-          ownerKeyForPairing(resolvePairingId(req)),
-          { width: width as number | undefined, height: height as number | undefined, signal: startDisconnect.signal },
+          ownerKeyForPairing(startPairingId),
+          { width: width as number | undefined, height: height as number | undefined, signal: startDisconnect.signal, isAdmin: startIdentity.isAdmin },
         );
       } finally {
         res.off('close', onStartClose);
@@ -3645,6 +3678,13 @@ export async function startServer() {
       // 400 — it is rejected before any worker call.
       if (/Viewport must be|Live browser URLs must/i.test(errMsg(err))) {
         res.status(400).json({ success: false, error: errMsg(err, 'Failed to start a live browser session') });
+        return;
+      }
+      // Pass3 C07-H1: the cookie-store gate's 403/503 reaches the
+      // panel as itself, not a generic worker 502.
+      const startErrStatus = (err as { status?: unknown })?.status;
+      if (startErrStatus === 403 || startErrStatus === 503) {
+        res.status(startErrStatus).json({ success: false, error: errMsg(err, 'Failed to start a live browser session') });
         return;
       }
       res.status(502).json({ success: false, error: errMsg(err, 'Failed to start a live browser session') });
@@ -4174,7 +4214,8 @@ export async function startServer() {
       if (!canAccessLiveSession(sessionId, owner)) {
         return res.status(403).json({ success: false, error: 'এই লাইভ ব্রাউজার সেশনটি অন্য ব্রাউজারের — নিজের ব্রাউজার থেকে আবার খুলুন।' });
       }
-      const adopted = await adoptLiveSession(popupSessionId, sessionId, owner);
+      const adoptIdentity = await resolveVerifiedCallerIdentity(req, resolvePairingId(req));
+      const adopted = await adoptLiveSession(popupSessionId, sessionId, owner, { isAdmin: adoptIdentity.isAdmin });
       // R3 L-2: forward the opener's secondary flag — a popup adopted
       // from a secondary opener runs on the secondary, and the panel
       // needs the flag to show the saved-sign-in banner for it.
@@ -4494,7 +4535,9 @@ export async function startServer() {
         // page re-sent ~6.7 MB every 600 ms); a comment heartbeat
         // every ~15 s keeps proxies/clients aware the stream lives.
         const image = typeof frame.image === 'string' ? frame.image : '';
-        const frameKey = `${String(image.length)}:${image.slice(0, 64)}:${image.slice(-64)}`;
+        // Pass3 C07-L7: hash the FULL frame — length+edges let a
+        // changed middle (typed text, a dialog) read as identical.
+        const frameKey = crypto.createHash('sha256').update(image).digest('hex');
         if (frameKey === state.lastFrameKey) {
           // Pass2 B07-M3: heartbeat as a DATA event the panel can
           // see (comment heartbeats never reach onmessage, so a
@@ -4533,7 +4576,46 @@ export async function startServer() {
     };
     const timer = setInterval(() => { void sendFrame(); }, 600);
     timer.unref();
-    res.on('close', () => { state.closed = true; clearInterval(timer); if (slotAcquired) releaseLiveStreamSlot(streamOwner, sessionId, 'sse'); });
+    // Pass3 C07-L7: heartbeat from its own timer — frame-fetch
+    // failures used to starve it and proxies killed the stream.
+    const heartbeatTimer = setInterval(() => {
+      if (isClosed()) return;
+      if (Date.now() - state.lastWriteAtMs > 5_000 && res.writableLength <= 8 * 1024 * 1024) {
+        state.lastWriteAtMs = Date.now();
+        res.write(`data: ${JSON.stringify({ type: 'heartbeat' })}\n\n`);
+      }
+    }, 5_000);
+    heartbeatTimer.unref();
+    // Pass3 C07-M2: periodic revocation/gate recheck — a stream
+    // opened before revoke/key-removal used to run indefinitely.
+    const recheckTimer = setInterval(() => {
+      void (async () => {
+        if (isClosed()) return;
+        const pairingId = resolvePairingId(req);
+        const stillAllowed = isOwnerRequest(req)
+          || (pairingId !== null && isPairingRegistered(pairingId) && !isPairingRevoked(pairingId)
+            && canAccessLiveSession(sessionId, streamOwner)
+            && (await ownKeyGateVerdict(req)) === 'allow');
+        if (!stillAllowed && !isClosed()) {
+          try { res.write(`data: ${JSON.stringify({ type: 'error', error: 'Live browser access was revoked.' })}\n\n`); } catch { /* gone */ }
+          endStream();
+        }
+      })().catch(() => undefined);
+    }, 30_000);
+    recheckTimer.unref();
+    const endStream = (): void => {
+      state.closed = true;
+      clearInterval(timer);
+      clearInterval(heartbeatTimer);
+      clearInterval(recheckTimer);
+      const set = liveSseStreams.get(streamOwner);
+      if (set) { set.delete(endStream); if (set.size === 0) liveSseStreams.delete(streamOwner); }
+      if (slotAcquired) { releaseLiveStreamSlot(streamOwner, sessionId, 'sse'); slotAcquired = false; }
+      try { res.end(); } catch { /* already gone */ }
+    };
+    if (!liveSseStreams.has(streamOwner)) liveSseStreams.set(streamOwner, new Set());
+    liveSseStreams.get(streamOwner)?.add(endStream);
+    res.on('close', () => { endStream(); });
     res.on('error', () => { /* client gone — 'close' handles teardown */ });
     await sendFrame();
   }));
@@ -8989,7 +9071,7 @@ service cloud.firestore {
         'audio/mpeg': 'voice.mp3',
         'audio/flac': 'voice.flac',
       };
-      const audioFileName = audioFileByMime[audioMime];
+      const audioFileName = Object.hasOwn(audioFileByMime, audioMime) ? audioFileByMime[audioMime] : undefined;
       if (!audioFileName) return res.status(400).json({ error: 'Unsupported audio type — send webm, ogg, m4a, wav, mp3 or flac audio.' });
       // Pass2 B08-M7/L5: client disconnect aborts upstream work;
       // the audio Blob is built once, not per key attempt.
@@ -8999,6 +9081,18 @@ service cloud.firestore {
       const audioBlob = new Blob([audioBody as unknown as BlobPart], { type: audioMime });
       const transcribeHolder = `transcribe-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
       let lastError: { status: number; message: string } | null = null;
+      // Pass3 C08-L1/L4: bounded keyStore awaits + failover accounting.
+      let consecutive403 = 0;
+      let skippedKeys = 0;
+      const boundedKeyStore = async <T,>(promise: Promise<T>, fallback: T): Promise<T> => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          return await Promise.race([
+            promise.catch(() => fallback),
+            new Promise<T>((resolve) => { timer = setTimeout(() => resolve(fallback), 10_000); }),
+          ]);
+        } finally { if (timer !== undefined) clearTimeout(timer); }
+      };
       // R1 voice M3: one deadline for the whole key loop — never start
       // a new attempt past it, and cap each attempt at the time left.
       const transcribeDeadline = Date.now() + TRANSCRIBE_OVERALL_TIMEOUT_MS;
@@ -9011,25 +9105,30 @@ service cloud.firestore {
         const keyOwner = desc.ownerUid;
         // M4: never send on a disabled/parked key, and reserve the
         // daily use atomically before sending (refund on failure).
-        if (!(await isKeyUsable('groq', groqKey, keyOwner).catch(() => false))) continue;
+        if (!(await boundedKeyStore(isKeyUsable('groq', groqKey, keyOwner), false))) { skippedKeys += 1; continue; }
         // Pass2 B08-L5: lease the Groq key (TTS/live lease Gemini) —
         // transcribe could share a key with a running chat turn and
         // park it via 429. Released in the finally below.
-        const leased = await leaseKey('groq', groqKey, transcribeHolder, 2 * 60 * 1000, keyOwner).catch(() => false);
-        if (!leased) continue;
+        if (disconnect.signal.aborted) break;
+        const leased = await boundedKeyStore(leaseKey('groq', groqKey, transcribeHolder, 2 * 60 * 1000, keyOwner), false);
+        if (!leased) { skippedKeys += 1; continue; }
         try {
         if (desc.projectId) await setProjectId('groq', groqKey, desc.projectId, keyOwner).catch(() => undefined);
         if (desc.group) await setKeyGroup('groq', groqKey, desc.group, keyOwner).catch(() => undefined);
-        const reserved = await reserveDailyUse('groq', groqKey, keyOwner).catch(() => false);
+        const reserved = await boundedKeyStore(reserveDailyUse('groq', groqKey, keyOwner), false);
         if (!reserved) {
           lastError = { status: 429, message: 'Groq daily budget reached — resets midnight Pacific.' };
           continue;
         }
         let refunded = false;
+        let fetchStarted = false;
         const refundOnce = async (): Promise<void> => {
           if (refunded) return;
           refunded = true;
-          await refundDailyUse('groq', groqKey, keyOwner).catch(() => undefined);
+          // Pass3 C08-L4: a disconnect after the provider request
+          // started may already have spent quota — no refund then.
+          if (fetchStarted && disconnect.signal.aborted) return;
+          await boundedKeyStore(refundDailyUse('groq', groqKey, keyOwner), undefined);
         };
         const form = new FormData();
         form.append('file', audioBlob, audioFileName);
@@ -9048,6 +9147,7 @@ service cloud.firestore {
           break;
         }
         let r: Awaited<ReturnType<typeof fetch>>;
+        fetchStarted = true;
         try {
           r = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', { method: 'POST', headers: { Authorization: `Bearer ${groqKey}` }, body: form, redirect: 'error', signal: AbortSignal.any([disconnect.signal, AbortSignal.timeout(Math.min(60000, Math.max(1, transcribeDeadline - Date.now())))]) });
         } catch (err: unknown) {
@@ -9083,7 +9183,17 @@ service cloud.firestore {
           }
           // SEC-M3: a transcription is a real Groq use — record it so
           // the daily-budget gate and the Keys tab see voice traffic.
-          await recordKeySuccess('groq', groqKey, { alreadyReserved: true }, keyOwner).catch(() => { /* accounting must never fail the transcription */ });
+          await boundedKeyStore(recordKeySuccess('groq', groqKey, { alreadyReserved: true }, keyOwner), undefined);
+          recordVoiceUsageRow({
+            sessionId: `voice-transcribe:${owner}`,
+            ownerKey: owner,
+            googleSub,
+            model: 'whisper-large-v3-turbo',
+            provider: 'groq',
+            note: 'voice-transcribe (estimate)',
+            promptTokens: Math.ceil(audioBody.length / 1600),
+            completionTokens: Math.ceil(j.text.length / 4),
+          });
           res.off('close', onTranscribeClose);
           return res.json({
             text: j.text,
@@ -9099,8 +9209,8 @@ service cloud.firestore {
         await refundOnce();
         // Pass1 A08-06: client-caused 4xx must not park a healthy
         // key — repeatable bad audio was a pool DoS.
-        if (r.status === 401 || r.status === 429 || r.status >= 500) {
-          await recordKeyFailure('groq', groqKey, { status: r.status, message: jErr || undefined }, keyOwner).catch(() => { /* accounting must never fail the transcription */ });
+        if (r.status === 401 || r.status === 403 || r.status === 429 || r.status >= 500) {
+          await boundedKeyStore(recordKeyFailure('groq', groqKey, { status: r.status, message: jErr || undefined }, keyOwner), undefined);
         }
         // R2-P3-S18-L3: 401 joins 429/5xx in failing over — the dead
         // key was just disabled by recordKeyFailure above, so the
@@ -9108,13 +9218,20 @@ service cloud.firestore {
         // user retrying once per dead key (the TTS path already
         // treats 401 this way). Only genuine bad-request statuses
         // (e.g. 400) return immediately below.
-        if (r.status === 401 || r.status === 429 || r.status >= 500) {
+        // Pass3 C08-L1: 403 (permission-dead key, parked above),
+        // 404 (model missing on that project) and 413 fail over
+        // like TTS, with 403s capped so a shared permission error
+        // does not burn the whole pool.
+        if (r.status === 403) consecutive403 += 1; else consecutive403 = 0;
+        if (r.status === 401 || r.status === 429 || r.status >= 500
+          || r.status === 404 || r.status === 413
+          || (r.status === 403 && consecutive403 < 3)) {
           lastError = { status: r.status, message: jErr || `Groq Whisper failed (HTTP ${String(r.status)}).` };
           continue;
         }
         return res.status(r.status).json({ error: jErr || `Groq Whisper failed (HTTP ${String(r.status)}).` });
         } finally {
-          await releaseKey('groq', groqKey, transcribeHolder, keyOwner).catch(() => undefined);
+          await boundedKeyStore(releaseKey('groq', groqKey, transcribeHolder, keyOwner), undefined);
         }
       }
       res.off('close', onTranscribeClose);
@@ -9126,6 +9243,9 @@ service cloud.firestore {
       if (Date.now() >= transcribeDeadline
         || (!lastError && transcribeDeadline - Date.now() < TRANSCRIBE_MIN_ATTEMPT_BUDGET_MS)) {
         return res.status(502).json({ error: 'Groq Whisper timed out (30 s failover deadline).' });
+      }
+      if (!lastError && skippedKeys > 0) {
+        return res.status(503).json({ error: 'All Groq keys are busy right now — please try again in a moment.' });
       }
       return res.status(lastError?.status === 429 ? 429 : 502).json({ error: scrubKeyMaterial(lastError?.message || 'Groq Whisper failed on every configured key.') });
     } catch (err: unknown) {
@@ -9149,15 +9269,23 @@ service cloud.firestore {
     voiceSpeakAfterFreeTierGate(req, res);
   });
   function voiceSpeakAfterFreeTierGate(req: Request, res: Response): void {
-    // S18-M3 (R1): a voice turn records into the named conversation —
-    // a pairing may only record into its own conversations, never
-    // another pairing's chat (and never the shared legacy 'default').
+    // S18-M3 (R1) + Pass3 C08-M4: async uid-recovery bind, same
+    // proof as the typed path.
     const conversationId = bodyRecord(req).conversationId;
     if (typeof conversationId === 'string' && conversationId.trim()) {
-      if (bindVoiceConversationId(conversationId, ownerKeyForPairing(resolvePairingId(req))) === null) {
-        res.status(403).json({ error: 'That voice conversation belongs to another browser.' });
-        return;
-      }
+      const pairingId = resolvePairingId(req);
+      void (async () => {
+        const identity = await resolveVerifiedCallerIdentity(req, pairingId);
+        const bound = await bindVoiceConversationIdAsync(conversationId, ownerKeyForPairing(pairingId), identity);
+        if (bound === null) {
+          if (!res.destroyed && !res.writableEnded) res.status(403).json({ error: 'That voice conversation belongs to another browser.' });
+          return;
+        }
+        await handleVoiceSpeak(req, res);
+      })().catch(() => {
+        if (!res.destroyed && !res.writableEnded) res.status(500).json({ error: 'Voice synthesis failed.' });
+      });
+      return;
     }
     void handleVoiceSpeak(req, res);
   }
@@ -10707,6 +10835,8 @@ service cloud.firestore {
         .catch(() => undefined);
       closeVoiceLiveSessionsForOwner(revokedOwner).catch(() => undefined);
       try { closeLiveScreencastsForOwner(revokedOwner); } catch { /* best-effort */ }
+      try { closeLiveSseStreamsForOwner(revokedOwner); } catch { /* best-effort */ }
+      try { unregisterLiveTabsForOwner(revokedOwner); } catch { /* best-effort */ }
       void (async () => {
         await ensureCookieStoreClaimsReady();
         let released = false;

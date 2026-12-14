@@ -740,6 +740,7 @@ export default function App() {
   const [showSecretsModal, setShowSecretsModal] = useState(false);
   const [showLogsModal, setShowLogsModal] = useState(false);
   const [activeKeysCount, setActiveKeysCount] = useState(0);
+  const [geminiKeysCount, setGeminiKeysCount] = useState(0);
   // Google sign-in (user order 2026-12-06 ~00:02: "রেন্ডার থেকে কি সরাও
   // আর গুগল সাইন ইন সিস্টেম করো"): one shared session for the drawer
   // account row, SecretsModal and the Dashboard Keys tab. The hook holds
@@ -824,6 +825,10 @@ export default function App() {
         if (!stillCurrent()) return;
         if (count !== null) {
           setActiveKeysCount(count);
+          // Pass3 C08-M5: live call needs a GEMINI key specifically.
+          const geminiCount = await fetchServerAccountKeysCount('gemini');
+          if (!stillCurrent()) return;
+          setGeminiKeysCount(geminiCount ?? 0);
           setKeysCountKnown(true);
           return;
         }
@@ -837,6 +842,7 @@ export default function App() {
     }
     const keys = getLocalKeys();
     setActiveKeysCount(keys.filter(k => k.isActive).length);
+    setGeminiKeysCount(keys.filter(k => k.isActive && k.provider === 'gemini').length);
     setKeysCountKnown(true);
   }, [googleAuth.user]);
   // Free tier (S4): optional public server signal (GET
@@ -4311,7 +4317,15 @@ export default function App() {
           // same state/callbacks as the fallback view's VoiceCall mount
           // below; only one mounts at a time, by mode.
           liveCallMode={liveCallMode}
-          onLiveCallModeChange={setLiveCallMode}
+          onLiveCallModeChange={(next: boolean) => {
+            // Pass3 C08-M5: CoderView Phone path gated identically.
+            if (next && keysCountKnown && geminiKeysCount === 0
+              && googleAuth.user?.role !== 'admin') {
+              setError('লাইভ কল ফ্রি সার্ভিসে চলবে না — Keys ট্যাবে নিজের Gemini API key যোগ করুন, অথবা লিখে মেসেজ পাঠান।');
+              return;
+            }
+            setLiveCallMode(next);
+          }}
           liveCallActive={liveCallActive}
           onLiveCallActiveChange={setLiveCallActive}
           liveCallControlRef={liveCallControlRef}
@@ -5136,7 +5150,7 @@ export default function App() {
                     void refreshActiveKeysCount();
                     return;
                   }
-                  if (!liveCallMode && keysCountKnown && activeKeysCount === 0
+                  if (!liveCallMode && keysCountKnown && geminiKeysCount === 0
                     && googleAuth.user?.role !== 'admin') {
                     setError('লাইভ কল ফ্রি সার্ভিসে চলবে না — Keys ট্যাবে নিজের Gemini API key যোগ করুন, অথবা লিখে মেসেজ পাঠান।');
                     return;
