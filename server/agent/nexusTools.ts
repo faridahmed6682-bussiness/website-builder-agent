@@ -1823,11 +1823,14 @@ export function validateReleaseUploadUrl(raw: unknown): string | null {
   return base;
 }
 
-/** Pass3 C10-M7: release asset scan. Format is SNIFFED from magic
- * bytes (a zip renamed site.bin/.apk/.jar used to skip the scan
- * entirely); entry names AND bounded text-entry contents are
- * key-scanned; >5000 entries, short reads, and unscannable text
- * refuse instead of silently passing. Returns error or null. */
+/** Pass3 C10-M7 + Pass4 M4: release asset scan. Format is SNIFFED
+ * from magic bytes (a zip renamed site.bin/.apk/.jar used to skip
+ * the scan entirely); entry names AND the contents of ALL entries
+ * are key-scanned — not only text-named ones (a key hidden in
+ * photo.png / data.bin used to pass unscanned). Scanning stays
+ * size-capped (1 MB per entry, 8 MB total) and anything beyond the
+ * caps, >5000 entries, or a short read refuses instead of silently
+ * passing. Returns error or null. */
 const RELEASE_SCAN_TEXT_EXT = new Set(['txt', 'md', 'json', 'js', 'mjs', 'cjs', 'ts', 'tsx', 'jsx', 'html', 'htm', 'css', 'xml', 'yml', 'yaml', 'toml', 'ini', 'cfg', 'conf', 'env', 'sh', 'py', 'rb', 'php', 'java', 'kt', 'go', 'rs', 'c', 'h', 'cpp', 'sql', 'properties', 'gradle', 'plist', 'pem', 'key', 'csv', 'log']);
 function releaseEntryIsText(name: string): boolean {
   const ext = name.split('.').pop()?.toLowerCase() || '';
@@ -1855,7 +1858,7 @@ async function scanReleaseArchive(
     let scannedBytes = 0;
     const scanContent = (name: string, data: Buffer): string | null => {
       scannedBytes += data.length;
-      if (scannedBytes > 8 * 1024 * 1024) return refuse('archive text content too large to inspect for key material.');
+      if (scannedBytes > 8 * 1024 * 1024) return refuse('archive content too large to inspect for key material.');
       if (containsKeyMaterialBytes(data)) {
         return refuse(`archive entry ${name} contains key material — remove it before publishing.`);
       }
@@ -1899,8 +1902,11 @@ async function scanReleaseArchive(
         const name = cd.subarray(off + 46, off + 46 + nameLen).toString('utf-8');
         const nameErr = checkName(name);
         if (nameErr) return nameErr;
-        if (!name.endsWith('/') && releaseEntryIsText(name)) {
-          if (rawSize > 1024 * 1024) return refuse(`archive entry ${name} is too large to inspect for key material.`);
+        if (!name.endsWith('/')) { // Pass4 M4: every entry, any name
+          // Cap BOTH sizes before allocating the read buffer: a
+          // lying central directory (rawSize small, compSize huge)
+          // must not force a giant allocation.
+          if (rawSize > 1024 * 1024 || compSize > 2 * 1024 * 1024) return refuse(`archive entry ${name} is too large to inspect for key material.`);
           const lh = await readExact(30, localOff);
           if (!lh || lh.readUInt32LE(0) !== 0x04034b50) return refuse('zip archive could not be inspected (bad local header).');
           const dataOff = localOff + 30 + lh.readUInt16LE(26) + lh.readUInt16LE(28);
@@ -1950,12 +1956,18 @@ async function scanReleaseArchive(
           ? (dataOff + size <= tar.length ? tar.subarray(dataOff, dataOff + size) : null)
           : readExact(size, dataOff);
         if (typeflag === 'L') { // GNU longname
+          if (size > 1024 * 1024) return refuse('tar archive entry is too large to inspect for key material.');
           const d = await readData();
           if (!d) return refuse('tar archive could not be inspected (short read).');
+          const contentErr = scanContent(rawName, Buffer.from(d)); // Pass4 M4
+          if (contentErr) return contentErr;
           pendingName = d.toString('utf-8').replace(/\0.*$/, '');
         } else if (typeflag === 'x' || typeflag === 'g') { // pax extended header
+          if (size > 1024 * 1024) return refuse('tar archive entry is too large to inspect for key material.');
           const d = await readData();
           if (!d) return refuse('tar archive could not be inspected (short read).');
+          const contentErr = scanContent(rawName, Buffer.from(d)); // Pass4 M4
+          if (contentErr) return contentErr;
           const m = d.toString('utf-8').match(/\d+ path=([^\n]*)\n/);
           if (m && typeflag === 'x') pendingName = m[1] as string;
         } else {
@@ -1963,7 +1975,7 @@ async function scanReleaseArchive(
           pendingName = null;
           const nameErr = checkName(name);
           if (nameErr) return nameErr;
-          if ((typeflag === '0' || typeflag === '\0') && releaseEntryIsText(name)) {
+          if (size > 0) { // Pass4 M4: every entry, any name/typeflag
             if (size > 1024 * 1024) return refuse(`archive entry ${name} is too large to inspect for key material.`);
             const d = await readData();
             if (!d) return refuse('tar archive could not be inspected (short read).');
@@ -2091,6 +2103,17 @@ async function execGithubRelease(args: ToolArgs, pairingId?: string | null, goog
       }
       assetHandle = handle;
     }
+    // Pass3 C10-M7 + Pass4 M4: scan EVERY asset (format sniffed
+    // inside) as part of local asset validation — before token
+    // resolution and any network call, so a secret-bearing archive
+    // is refused deterministically and never reaches GitHub.
+    if (assetHandle) {
+      const scanErr = await scanReleaseArchive(assetHandle, assetName);
+      if (scanErr) {
+        await assetHandle.close().catch(() => {});
+        return { error: scanErr };
+      }
+    }
     // Token resolution AFTER asset validation (rebase merge fix,
     // 2026-12-11): local input validation first — deterministic and
     // network-free — then the connected-state check (L2: friendly
@@ -2114,11 +2137,6 @@ async function execGithubRelease(args: ToolArgs, pairingId?: string | null, goog
       // rollback then deleted someone else's tag.
       if (errStatus(err) === 404) tagPreExisted = false;
       else tagPreExisted = true; // assume pre-existing: never delete
-    }
-    // Pass3 C10-M7: scan EVERY asset (format sniffed inside).
-    if (assetHandle) {
-      const scanErr = await scanReleaseArchive(assetHandle, assetName);
-      if (scanErr) return { error: scanErr };
     }
     const relKeyRefusal = keyMaterialRefusal(toolStringOr(args, 'name', tag), args.body ? toolString(args.body) : undefined);
     if (relKeyRefusal) return { error: relKeyRefusal };

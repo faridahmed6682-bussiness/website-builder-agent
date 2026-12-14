@@ -840,10 +840,34 @@ export function freeLaneSlotAvailable(providerId: string): boolean {
   if (!p) return false;
   return (laneInFlight.get(providerId) ?? 0) < (p.limits.concurrency ?? 2);
 }
+/** Pass4 M3: thrown when a coding-path acquire finds the lane at
+ * its concurrency cap. Distinct code (and NO http status) so the
+ * orchestrator rotates to the next lane WITHOUT noting a breaker
+ * failure — a busy lane is healthy, just full. Message avoids
+ * quota/429/unavailable wording for the same reason. */
+export const FREE_LANE_SLOT_BUSY_CODE = 'free_lane_slot_busy';
+export function isFreeLaneSlotBusyError(err: unknown): boolean {
+  return !!err && typeof err === 'object'
+    && (err as { code?: unknown }).code === FREE_LANE_SLOT_BUSY_CODE;
+}
+/** Atomic slot acquire (Pass4 M3): the cap check and the increment
+ * run in one synchronous step, so concurrent coding turns/coders
+ * cannot both pass a stale freeLaneSlotAvailable() check and exceed
+ * the lane cap. Non-free keys hold no slot (null, proceed); a free
+ * lane at cap FAILS the acquire instead of silently over-admitting. */
 export function acquireFreeLaneSlot(keyId: string | null | undefined): string | null {
   const p = freeProviderForKeyId(keyId);
   if (!p) return null;
-  laneInFlight.set(p.id, (laneInFlight.get(p.id) ?? 0) + 1);
+  const cap = p.limits.concurrency ?? 2;
+  const inFlight = laneInFlight.get(p.id) ?? 0;
+  if (inFlight >= cap) {
+    const err = new Error(
+      `Free lane ${p.id} is at its concurrency cap (${String(cap)} in flight) — failing over to the next lane.`,
+    ) as Error & { code: string };
+    err.code = FREE_LANE_SLOT_BUSY_CODE;
+    throw err;
+  }
+  laneInFlight.set(p.id, inFlight + 1);
   return p.id;
 }
 export function releaseFreeLaneSlot(providerId: string | null): void {

@@ -156,6 +156,7 @@ import {
 import { isStopRequest } from './lib/stopRequest';
 import { repoWorkStartBlockedMessage } from './lib/repoWorkBranch';
 import {
+  allowedChatImageUrl,
   BoundedCache,
   CoalescingSessionSaveQueue,
   PendingCloudPullStore,
@@ -395,9 +396,15 @@ export function sanitizeChatMessage(value: unknown): ChatMessage | null {
   const msg: ChatMessage = { role: value.role, parts: parts.length ? parts : [{ text: value.text as string }] };
   if (typeof value.id === 'string' && value.id) msg.id = value.id;
   if (typeof value.text === 'string') msg.text = value.text;
-  if (typeof value.imageUrl === 'string' && value.imageUrl) msg.imageUrl = value.imageUrl;
+  // Pass4 M5: image origins are allowlisted (data:/blob:/same-origin/
+  // app CDNs) — a poisoned record must not render a tracking beacon.
+  const imageUrl = allowedChatImageUrl(value.imageUrl);
+  if (imageUrl) msg.imageUrl = imageUrl;
   if (Array.isArray(value.imageUrls)) {
-    const urls = value.imageUrls.filter((u): u is string => typeof u === 'string' && Boolean(u)).slice(-12);
+    const urls = value.imageUrls
+      .map((u) => allowedChatImageUrl(u))
+      .filter((u): u is string => Boolean(u))
+      .slice(-12);
     if (urls.length) msg.imageUrls = urls;
   }
   if (typeof value.isFinished === 'boolean') msg.isFinished = value.isFinished;

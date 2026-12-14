@@ -35,7 +35,7 @@ import {
   isFreeProviderCircuitOpen, noteFreeProviderFailure,
   noteFreeProviderSuccess, buildFreeProviderKeyConfigs, noteFreeProviderAttempt, freeProviderById,
   freeProviderChatOnce, FREE_TIER_UNAVAILABLE_CODE, freeChatDisclosureLanes,
-  freeLaneSlotAvailable, acquireFreeLaneSlot, releaseFreeLaneSlot,
+  freeLaneSlotAvailable, acquireFreeLaneSlot, releaseFreeLaneSlot, isFreeLaneSlotBusyError,
 } from "./freeProviders.ts";
 import {
   admitFreeTurn, recordFreeTurnUsage, freeTierEnabled,
@@ -7440,7 +7440,10 @@ export function accumulateStreamToolCallDelta(
 export async function streamOpenAICompatible(
   ...args: Parameters<typeof streamOpenAICompatibleInner>
 ): Promise<string> {
-  // C03-M10: coding-loop lane slot accounting (released on any exit).
+  // C03-M10 + Pass4 M3: coding-loop lane slot accounting (released
+  // on any exit). The acquire is atomic and THROWS when the lane is
+  // at its concurrency cap, so this attempt fails over to the next
+  // lane instead of over-admitting past the cap.
   const slot = acquireFreeLaneSlot(args[11]?.id);
   try {
     return await streamOpenAICompatibleInner(...args);
@@ -14620,7 +14623,9 @@ When modifying or adding features to the current session app, FIRST inspect the 
         if (limitKind === 'rpd') sawDailyFreeLimit = true;
         const retryAfterMatch = /retry[- ]after\s*[:=]?\s*(\d+)|retry in\s+(\d+)\s*s/i.exec(errMsg);
         const retryAfterSec = retryAfterMatch ? Number(retryAfterMatch[1] || retryAfterMatch[2]) : parseRetryAfter(null);
-        if (isFreeTierKeyId(key.id)) {
+        // Pass4 M3: a lane at its concurrency cap is healthy, just
+        // full — rotate without noting a breaker failure.
+        if (isFreeTierKeyId(key.id) && !isFreeLaneSlotBusyError(err)) {
           // Per-lane circuit breaker: strict status only (a "401"
           // substring in a message must never disable a lane); 429
           // inferred only from the existing quota classification.
@@ -14731,7 +14736,7 @@ When modifying or adding features to the current session app, FIRST inspect the 
           }
           const friendly = kind
             ? limitLabel(kind, kind === 'rpd' ? undefined : cooldownSec)
-            : (isNetworkError ? 'network error — retrying with the next key' : (is429 ? 'rate limit — retrying shortly' : 'provider error'));
+            : (isFreeLaneSlotBusyError(err) ? 'free lane busy — trying the next free lane' : (isNetworkError ? 'network error — retrying with the next key' : (is429 ? 'rate limit — retrying shortly' : 'provider error')));
           recordTurnFailedApi(activeTurn, {
             keyId: key.id,
             keyName: key.name,

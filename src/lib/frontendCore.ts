@@ -601,6 +601,59 @@ export function base64FromDataUrl(dataUrl: string): string | null {
   return /^[A-Za-z0-9+/]+={0,2}$/.test(base64) ? base64 : null;
 }
 
+/** Pass4 M5: chat imageUrl origin allowlist. Persisted/cloud chat
+ * records are untrusted input — an arbitrary imageUrl rendered into
+ * <img> is a tracking/IP-leak beacon (and a javascript:/data:text
+ * smuggling surface). Only origins the app itself produces survive:
+ * data:image/* (user uploads, canvas JPEG), blob: (same-origin
+ * object URLs), same-origin paths/URLs (/generated/…), and the
+ * image CDNs the app itself uses (Pollinations generation,
+ * Unsplash template/media photos). Everything else is dropped.
+ * `origin` is injectable for tests; defaults to location.origin. */
+const CHAT_IMAGE_CDN_HOSTS = new Set(['image.pollinations.ai', 'images.unsplash.com']);
+const CHAT_IMAGE_DATA_RE = /^data:image\/(?:png|jpe?g|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon|svg\+xml)(?:;[^,]*)?,/i;
+export function allowedChatImageUrl(value: unknown, origin?: string): string | undefined {
+  if (typeof value !== 'string' || !value) return undefined;
+  // Browsers strip tabs/newlines inside URLs and treat backslashes
+  // as slashes — reject any such smuggling outright.
+  if (/[\s\\\u0000-\u001f\u007f]/.test(value)) return undefined;
+  if (/^data:/i.test(value)) {
+    // Uploads are downscaled canvas JPEGs; cap generously so a
+    // poisoned record cannot pin an unbounded string in state.
+    return value.length <= 16 * 1024 * 1024 && CHAT_IMAGE_DATA_RE.test(value) ? value : undefined;
+  }
+  if (value.length > 2048) return undefined;
+  const selfOrigin = origin
+    ?? (typeof location !== 'undefined' ? location.origin : undefined);
+  if (/^blob:/i.test(value)) {
+    // blob:<origin>/<uuid> — only this origin's object URLs.
+    const inner = value.slice('blob:'.length);
+    if (!selfOrigin) return undefined;
+    try {
+      return new URL(inner).origin === selfOrigin ? value : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  // Same-origin relative path (generated images: /generated/…).
+  // Protocol-relative //host and /\host are NOT same-origin.
+  if (value.startsWith('/')) {
+    return value.startsWith('//') ? undefined : value;
+  }
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return undefined;
+  }
+  if (url.username || url.password) return undefined;
+  if (selfOrigin && url.origin === selfOrigin) return value;
+  if (url.protocol === 'https:' && !url.port && CHAT_IMAGE_CDN_HOSTS.has(url.hostname)) {
+    return value;
+  }
+  return undefined;
+}
+
 /** Pass2 B16-M5: parse pixel dimensions from the image HEADER only
  * (PNG IHDR / GIF LSD / JPEG SOF / WebP VP8*) so a decompression
  * bomb is rejected before any full decode on a 4 GB phone.
