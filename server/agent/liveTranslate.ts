@@ -192,6 +192,10 @@ export async function translateText(
         // R2-P2-S03-L1: the overall translate budget caps the whole
         // chain on both paths, not just one external attempt.
         overallTimeoutMs: remainingMs,
+        // B03-H3 merge: server-internal sub-call; a live turn identity
+        // (owner/visitor) still wins inside chatOnce, so this only
+        // covers identity-less internal use, never a visitor turn.
+        internal: true,
       });
       translated = result.text;
     } catch {
