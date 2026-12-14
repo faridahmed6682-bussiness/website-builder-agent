@@ -630,7 +630,7 @@ async function writeKeyStateAtomic(): Promise<void> {
   // value — write it 0600 like the other secret stores (.secrets.json,
   // router-keys.json), not the default umask. The chmod after the
   // rename covers a pre-existing 0644 file.
-  await fs.writeFile(tmp, JSON.stringify(file, null, 2), { encoding: 'utf-8', mode: 0o600 });
+  await fs.writeFile(tmp, JSON.stringify(file), { encoding: 'utf-8', mode: 0o600 }); // B14-M5: no pretty-print
   await fs.rename(tmp, KEY_STATE_FILE);
   await fs.chmod(KEY_STATE_FILE, 0o600).catch(() => {});
 }
@@ -638,13 +638,28 @@ async function writeKeyStateAtomic(): Promise<void> {
 // Writes serialised through one in-process promise chain (the
 // saveSecretsQueue pattern) — concurrent recorders cannot interleave.
 let saveQueue: Promise<void> = Promise.resolve();
+// B14-M5: coalescing — at most one queued write behind the in-flight
+// one; N rapid saves collapse into <=2 full rewrites, and every
+// waiter resolves when a write that started after its mutation lands
+// (writeKeyStateAtomic snapshots state at write time).
+let queuedSave: Promise<void> | null = null;
 
 async function saveEntries(): Promise<void> {
-  const task = saveQueue.then(() => writeKeyStateAtomic());
+  if (queuedSave) return queuedSave;
+  const task = saveQueue.then(async () => {
+    if (queuedSave === task) queuedSave = null;
+    await writeKeyStateAtomic();
+  });
+  queuedSave = task;
   // The chain itself must never break on a failure — the caller still sees
   // the rejection via `task`, while the next save runs normally.
   saveQueue = task.catch(() => {});
   return task;
+}
+
+/** B20-H6: flush pending key-state writes on shutdown. */
+export async function flushKeyStateWrites(): Promise<void> {
+  await saveQueue.catch(() => undefined);
 }
 
 function getOrCreate(provider: string, apiKey: string, ownerUid?: string | null): KeyStateEntry {

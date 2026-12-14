@@ -112,7 +112,7 @@ import {
   writeMcpConfigDoc,
 } from '../configRoutes.ts';
 import { resolveServerEntry } from '../resolveEntry.ts';
-import type { McpRequiresAuth, McpServerDef, McpServerId } from '../types.ts';
+import { McpConfigTransientError, isMcpConfigTransientError, type McpRequiresAuth, type McpServerDef, type McpServerId } from '../types.ts';
 
 // ---------------------------------------------------------------------------
 // Def (contract with slice A)
@@ -398,12 +398,14 @@ export async function readSentryMcpConfig(
   let doc;
   try {
     doc = await readMcpConfigDocStrict(clean, SENTRY_MCP_ID);
-  } catch {
+  } catch (err) {
+    if (isMcpConfigTransientError(err)) throw err; // B06-M1
     return { enabled: false, configError: true, source: 'none' };
   }
   if (!doc) return null;
   const checked = await readMcpCredentialsForSpawnChecked(clean, SENTRY_MCP_ID)
-    .catch(() => ({ credentials: null, undecryptableFields: [] as string[], configError: true }));
+    .catch(() => ({ credentials: null, undecryptableFields: [] as string[], configError: true, transientError: false }));
+  if (checked.transientError) throw new McpConfigTransientError(); // B06-M1
   if (checked.configError) return { enabled: false, configError: true, source: 'none' };
   const creds = checked.credentials;
   const token = creds?.accessToken;

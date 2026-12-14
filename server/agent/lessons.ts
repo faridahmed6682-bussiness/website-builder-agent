@@ -135,6 +135,8 @@ export async function readLessons(ownerKey?: string): Promise<string> {
  * runs inside the chain, so a later call always reads the earlier
  * call's write. */
 let saveQueue: Promise<void> = Promise.resolve();
+/** B20-H6: shutdown flush. */
+export async function flushLessonsWrites(): Promise<void> { await saveQueue.catch(() => undefined); }
 
 export async function recordLesson(error: string, fix: string, context?: string, ownerKey?: string): Promise<void> {
   const task = saveQueue.then(() => recordLessonNow(error, fix, context, ownerKey));

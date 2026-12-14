@@ -267,6 +267,25 @@ function openDB(): Promise<IDBDatabase> {
 const FALLBACK_KEY = 'nexus_sessions_fallback';
 const FALLBACK_DELETED_KEY = 'nexus_sessions_fallback_deleted';
 
+/** B20-M8: cross-tab invalidation — other tabs reload the session
+ * list instead of holding (and re-saving) a stale copy. */
+let sessionChannel: BroadcastChannel | null = null;
+function notifySessionsChanged(id: string): void {
+  try {
+    sessionChannel ??= typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('nexus-sessions') : null;
+    sessionChannel?.postMessage({ id, at: Date.now() });
+  } catch { /* unsupported */ }
+}
+export function onSessionsChangedElsewhere(cb: (id: string) => void): () => void {
+  if (typeof BroadcastChannel === 'undefined') return () => undefined;
+  const ch = new BroadcastChannel('nexus-sessions');
+  ch.onmessage = (ev: MessageEvent) => {
+    const id = (ev.data as { id?: unknown } | null)?.id;
+    if (typeof id === 'string') cb(id);
+  };
+  return () => ch.close();
+}
+
 /** Parse the fallback snapshot — untrusted localStorage JSON, so a
  * non-array / malformed rows yield [] / are dropped instead of being
  * cast to ChatSession[] (R2-P2-S27-L8). */
@@ -283,9 +302,21 @@ export function parseFallbackSessions(raw: string | null): ChatSession[] {
       typeof (row as ChatSession).updatedAt === 'number' &&
       Array.isArray((row as ChatSession).messages));
   } catch {
-    // A20-M8: preserve corrupt fallback instead of clearing it.
-    try { if (raw) localStorage.setItem(`${FALLBACK_KEY}_corrupt_${String(Date.now())}`, raw); } catch { /* full */ }
-    console.warn('[db] corrupt localStorage fallback preserved under a _corrupt_ key');
+    // B20-M12: preserve ONCE under a single key, clear the corrupt
+    // source so it is not re-preserved on every read (the old
+    // timestamped key per read filled the quota), and prune older
+    // timestamped corrupt keys.
+    try {
+      if (raw) {
+        localStorage.setItem(`${FALLBACK_KEY}_corrupt`, raw);
+        localStorage.removeItem(FALLBACK_KEY);
+        for (let i = localStorage.length - 1; i >= 0; i--) {
+          const k = localStorage.key(i);
+          if (k && k.startsWith(`${FALLBACK_KEY}_corrupt_`)) localStorage.removeItem(k);
+        }
+      }
+    } catch { /* full/blocked */ }
+    console.warn('[db] corrupt localStorage fallback preserved once under the _corrupt key and cleared');
     return [];
   }
 }
@@ -597,27 +628,31 @@ export async function getSession(id: string): Promise<ChatSession | null> {
 }
 
 export async function saveSession(session: ChatSession): Promise<void> {
-  // A20-M8: stale save cannot roll back a newer local copy.
-  try {
-    const existing = await getSession(session.id).catch(() => null);
-    if (existing && (existing.updatedAt || 0) > (session.updatedAt || 0)) return;
-  } catch { /* proceed */ }
+  // B20-M8: stale-check + put in ONE readwrite transaction (the old
+  // getSession-then-put across transactions let two tabs both pass
+  // the check and the older copy land last).
   try {
     const db = await openDB();
     try {
       await new Promise<void>((resolve, reject) => {
         const transaction = db.transaction(STORE_NAME, 'readwrite');
         const store = transaction.objectStore(STORE_NAME);
-        const request = store.put(session);
-        // Do NOT resolve on request success — the put is only queued
-        // until the transaction commits (slice-24 L2).
-        request.onerror = () => { reject(request.error ?? new Error('IndexedDB request failed')); };
+        const getRequest = store.get(session.id) as IDBRequest<ChatSession | undefined>;
+        getRequest.onsuccess = () => {
+          const existing = getRequest.result;
+          if (existing && (existing.updatedAt || 0) > (session.updatedAt || 0)) return;
+          const request = store.put(session);
+          request.onerror = () => { reject(request.error ?? new Error('IndexedDB request failed')); };
+        };
+        getRequest.onerror = () => { reject(getRequest.error ?? new Error('IndexedDB request failed')); };
+        // Resolve only on transaction commit (slice-24 L2).
         transaction.oncomplete = () => { resolve(); };
         transaction.onerror = () => { reject(transaction.error ?? new Error('IndexedDB request failed')); };
         transaction.onabort = () => { reject(transaction.error ?? new Error('IndexedDB transaction aborted')); };
       });
     } finally { closeDB(db); }
     pruneFallbackEntry(session.id);
+    notifySessionsChanged(session.id);
     return;
   } catch (err) {
     console.warn('IndexedDB saveSession failed, saving to fallback:', err);
@@ -645,6 +680,7 @@ export async function deleteSession(id: string): Promise<void> {
       await deleteSessionStores(db, id);
     } finally { closeDB(db); }
     pruneFallbackEntry(id);
+    notifySessionsChanged(id);
     return;
   } catch (err) {
     console.warn('IndexedDB deleteSession failed:', err);
@@ -739,7 +775,10 @@ export function checkpointHistoryKey(sessionId: string, savedAt: number): string
     if (oldest === undefined) break;
     lastCheckpointKeyMs.delete(oldest);
   }
-  return `${sessionId}::${String(ms)}`;
+  // B20-L2: random suffix — the monotonic map resets on reload and
+  // another tab mints from its own map, so ms alone could collide.
+  const suffix = Math.random().toString(36).slice(2, 8);
+  return `${sessionId}::${String(ms)}::${suffix}`;
 }
 
 /** Short label for a history entry: the last user message, truncated to

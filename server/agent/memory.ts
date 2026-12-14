@@ -221,6 +221,10 @@ async function ensureDataDir(): Promise<void> {
 // The chain tail never rejects, so a failed write cannot poison later
 // ones. Lock keys are in-memory only; nothing here is re-entrant.
 const memoryWriteQueues = new Map<string, Promise<unknown>>();
+/** B20-H6: shutdown flush. */
+export async function flushMemoryWrites(): Promise<void> {
+  await Promise.allSettled([...memoryWriteQueues.values()]);
+}
 
 export function withMemoryWriteLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
   const prev = memoryWriteQueues.get(key) ?? Promise.resolve();
@@ -553,6 +557,17 @@ function legacyChatPath(sessionId: string): string {
 
 /** Raw chat-file text with the same new-then-legacy fallback (shared
  * by perChatMemory's summary/turn-count readers). */
+/** B20-H5: delete the local chat file(s) for a session. Legacy file
+ * only when the sanitiser does not rewrite the id (collision guard). */
+export async function deleteLocalChatFiles(sessionId: string): Promise<boolean> {
+  let ok = true;
+  await fs.rm(chatPath(sessionId), { force: true }).catch(() => { ok = false; });
+  if (sessionId === safeSessionId(sessionId)) {
+    await fs.rm(legacyChatPath(sessionId), { force: true }).catch(() => { ok = false; });
+  }
+  return ok;
+}
+
 export async function readChatFileRaw(sessionId: string): Promise<string | null> {
   try {
     return await fs.readFile(chatPath(sessionId), 'utf-8');

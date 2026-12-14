@@ -19,7 +19,7 @@ import path from 'path';
 import { newSessionId, ownerMatches } from './sessionOwnership.ts';
 import { isPairingRevoked } from './pairingRegistry.ts';
 import { TURN_ALREADY_RUNNING_ERROR_PREFIX } from './turnState.ts';
-import type { CloudMirror } from './cloudMirror.ts';
+import { CoalescingMirrorSaver, type CloudMirror, type MirrorFlushStatus } from './cloudMirror.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const JOBS_FILE = path.join(DATA_DIR, 'jobs.json');
@@ -118,6 +118,12 @@ let jobsMirror: CloudMirror<Job[]> | null = null;
 export function setJobsMirror(mirror: CloudMirror<Job[]> | null): void {
   jobsMirror = mirror;
 }
+/** B20-M9/H6: serialized coalescing mirror saves + shutdown flush. */
+const jobsSaver = new CoalescingMirrorSaver<Job[]>();
+export async function flushJobsToCloud(): Promise<MirrorFlushStatus> {
+  await saveQueue.catch(() => undefined);
+  return jobsSaver.flush();
+}
 
 /** Merge the cloud job list into the file list (union by id; the row
  * with the later activity timestamp wins), re-apply restart
@@ -134,7 +140,7 @@ export async function hydrateJobsFromCloud(): Promise<{ settled: boolean; fromCl
   if (!cloud) {
     // No cloud record yet: push the file list up so the next redeploy
     // has it.
-    if (jobs.length > 0) void jobsMirror.save(jobs.map((j) => ({ ...j })), Date.now()).catch(() => {});
+    if (jobs.length > 0) jobsSaver.enqueue(jobsMirror, jobs.map((j) => ({ ...j })), Date.now());
     return { settled: true, fromCloud: false };
   }
   const activity = (j: Job): number => Math.max(j.finishedAt ?? 0, j.startedAt ?? 0, j.createdAt ?? 0);
@@ -407,7 +413,7 @@ async function saveJobsNow(): Promise<void> {
   await fs.writeFile(tmp, JSON.stringify(jobs, null, 2), 'utf-8');
   await fs.rename(tmp, JOBS_FILE);
   // A09-M5: mirror every save to Firestore (best-effort, never throws).
-  if (jobsMirror) void jobsMirror.save(jobs.map((j) => ({ ...j })), Date.now()).catch(() => {});
+  if (jobsMirror) jobsSaver.enqueue(jobsMirror, jobs.map((j) => ({ ...j })), Date.now()); // B20-M9
 }
 
 /** Queue capacity. R2P1-S22-L1: the queue refuses new work when full

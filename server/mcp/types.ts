@@ -12,6 +12,24 @@
  * request to a spawned command. */
 export type McpServerId = 'github' | 'supabase' | 'context7' | 'sequential-thinking' | 'stripe' | 'sentry' | 'search-console' | 'railway';
 
+/** B06-M1: a TRANSIENT credential-resolution failure (Firestore/network
+ * blip) as opposed to malformed/disabled/undecryptable config. Hooks
+ * rethrow only this so remoteTransport can return 'resolver-error'
+ * (bounded-stale declarations / local fallback) instead of reading a
+ * blip as "not configured". Malformed docs stay fail-closed (null). */
+export class McpConfigTransientError extends Error {
+  readonly mcpConfigTransient = true;
+  constructor(message = 'MCP config read failed transiently') {
+    super(message);
+    this.name = 'McpConfigTransientError';
+  }
+}
+export function isMcpConfigTransientError(err: unknown): boolean {
+  return err instanceof McpConfigTransientError
+    || (typeof err === 'object' && err !== null
+      && (err as { mcpConfigTransient?: unknown }).mcpConfigTransient === true);
+}
+
 /** Which account a server's tools act as. 'github-oauth' = the user's
  * connected GitHub account (githubAuth.ts); 'supabase' = the user's
  * Supabase access token; 'stripe' = the user's Stripe restricted key;

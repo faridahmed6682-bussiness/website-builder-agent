@@ -47,6 +47,7 @@ import {
   type McpSpawnCredentials,
 } from '../mcp/types.ts';
 import { isKnownMcpTool, isMcpWriteTool } from '../mcp/knownTools.ts';
+import { enterHeavyChildMode, exitHeavyChildMode } from '../agent/childRamBudget.ts';
 
 /** One RPC request body (POST /internal/mcp/list | /internal/mcp/call).
  * `env`/`spawnArgs` are the per-call spawn credentials the API side
@@ -127,6 +128,9 @@ function workerBaseDef(def: McpServerDef): McpServerDef {
 
 let defaultManager: McpClientManager | null = null;
 let defaultBaseDefs: Map<string, McpServerDef> | null = null;
+/** B06-H1: verify RAM refcount, declared before executorState so a
+ * manager first created DURING a verify job inherits cap 1. */
+let verifyRamRefCount = 0;
 
 function executorState(deps?: McpExecutorDeps): {
   manager: McpClientManager;
@@ -140,12 +144,19 @@ function executorState(deps?: McpExecutorDeps): {
       defs: [...baseDefs.values()],
       transportFactory: deps.transportFactory,
     });
+    // B06-H1: apply any in-flight verify RAM mode at construction.
+    if (verifyRamRefCount > 0) manager.setVerifyRamMode(true);
     return { manager, baseDefs };
   }
   if (!defaultManager || !defaultBaseDefs) {
     defaultBaseDefs = new Map(listServerDefs().map((d) => [d.id, workerBaseDef(d)]));
     // Lazy singleton: constructing the manager spawns nothing.
     defaultManager = new McpClientManager({ defs: [...defaultBaseDefs.values()] });
+    // B06-H1: cap 1 from birth when created mid-verify (incl. after
+    // closeMcpExecutor nulled the previous manager mid-verify), and
+    // join the joint budget so later verify admissions evict it.
+    defaultManager.attachToChildRamBudget();
+    if (verifyRamRefCount > 0) defaultManager.setVerifyRamMode(true);
   }
   return { manager: defaultManager, baseDefs: defaultBaseDefs };
 }
@@ -475,12 +486,26 @@ export async function closeMcpExecutor(): Promise<void> {
 
 /** A06-H2/A14-M3 joint RAM budget: before a verify job, evict idle
  * MCP children so verify tree + MCP children never share 512MB.
- * Busy children (in-flight call) are left; verify queue is serial
- * and MCP spawns during verify are refused in handleMcp* via
- * setVerifyRunningForRamBudget. */
-let verifyRamRefCount = 0;
+ * Busy children (in-flight call) are left; verify queue is serial.
+ * B06-H1: spawns during verify are NOT refused — they are capped at
+ * 1 live child. The mode propagates to an existing manager here, is
+ * applied at construction in executorState, and is mirrored into the
+ * process-wide childRamBudget so any manager created mid-verify (or
+ * recreated after closeMcpExecutor) starts capped. */
 export function setVerifyRunningForRamBudget(running: boolean): void {
-  verifyRamRefCount = running ? verifyRamRefCount + 1 : Math.max(0, verifyRamRefCount - 1);
+  if (running) {
+    verifyRamRefCount += 1;
+    if (verifyRamRefCount === 1) {
+      defaultManager?.setVerifyRamMode(true);
+      void enterHeavyChildMode();
+    }
+  } else {
+    verifyRamRefCount = Math.max(0, verifyRamRefCount - 1);
+    if (verifyRamRefCount === 0) {
+      defaultManager?.setVerifyRamMode(false);
+      exitHeavyChildMode();
+    }
+  }
 }
 export function isVerifyRunningForRamBudget(): boolean { return verifyRamRefCount > 0; }
 export async function evictIdleMcpForVerify(): Promise<void> {
@@ -489,6 +514,5 @@ export async function evictIdleMcpForVerify(): Promise<void> {
 }
 
 export function clearVerifyRamMode(): void {
-  verifyRamRefCount = Math.max(0, verifyRamRefCount - 1);
-  if (verifyRamRefCount === 0) defaultManager?.setVerifyRamMode(false);
+  setVerifyRunningForRamBudget(false);
 }

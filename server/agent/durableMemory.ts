@@ -1126,6 +1126,33 @@ export async function listCloudConversationsDetailed(): Promise<{
   }
 }
 
+/** B20-H5: delete one durable-memory conversation entirely —
+ * messages subcollection, per-chat memory doc, and the conversation
+ * doc — so a deleted chat cannot resurrect via memory sync. Returns
+ * false only on a cloud failure (no cloud = nothing to delete). */
+export async function deleteCloudConversation(conversationId: string): Promise<boolean> {
+  try {
+    const db = getDb();
+    const uid = getUid();
+    if (!db || !uid || !conversationId) return true;
+    const ref = conversationsRef(db, uid).doc(conversationId);
+    for (const sub of ['messages', 'chatMemory']) {
+      for (;;) {
+        const snap = await ref.collection(sub).limit(400).get();
+        if (snap.docs.length === 0) break;
+        const batch = db.batch();
+        for (const d of snap.docs) batch.delete(d.ref);
+        await batch.commit();
+        if (snap.docs.length < 400) break;
+      }
+    }
+    await ref.delete();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function listCloudConversations(): Promise<CloudConversation[]> {
   return (await listCloudConversationsDetailed()).conversations;
 }

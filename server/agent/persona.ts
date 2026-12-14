@@ -502,6 +502,10 @@ export interface PersonaPatch {
  * fields. The cloud-win mirror write in loadPersonaWithSource runs
  * inside this same queue for the same reason. */
 const personaSaveQueues = new Map<string, Promise<unknown>>();
+/** B20-H6: shutdown flush. */
+export async function flushPersonaWrites(): Promise<void> {
+  await Promise.allSettled([...personaSaveQueues.values()]);
+}
 function withPersonaSaveQueue<T>(ownerKey: string, fn: () => Promise<T>): Promise<T> {
   const queueKey = !ownerKey || isOwnerKey(ownerKey) ? 'legacy' : ownerKey;
   const prev = personaSaveQueues.get(queueKey) ?? Promise.resolve();

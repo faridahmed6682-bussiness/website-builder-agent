@@ -381,6 +381,10 @@ export async function isMcpOwnerTurn(ctx: McpTurnContext, deps?: McpToolsDeps): 
  * passes through as parametersJsonSchema (the @google/genai
  * mcpToGeminiTool shape); outputSchema, when present, as
  * responseJsonSchema. */
+function cloneSchema<T>(schema: T): T {
+  try { return structuredClone(schema); } catch { return schema; }
+}
+
 export function mcpListedToolToDeclaration(serverId: string, tool: McpListedTool): FunctionDeclaration {
   // R2-P3-S21-L6 defence in depth: validateListedTool already
   // truncates, but a declaration built from an unvalidated listing
@@ -391,9 +395,11 @@ export function mcpListedToolToDeclaration(serverId: string, tool: McpListedTool
   const declaration: FunctionDeclaration = {
     name: mcpToolName(serverId, tool.name),
     ...(description ? { description } : {}),
-    parametersJsonSchema: tool.inputSchema,
+    // B06-L3: clone schemas — downstream mutation must not poison
+    // the cached listing this declaration was built from.
+    parametersJsonSchema: cloneSchema(tool.inputSchema),
   };
-  if (tool.outputSchema) declaration.responseJsonSchema = tool.outputSchema;
+  if (tool.outputSchema) declaration.responseJsonSchema = cloneSchema(tool.outputSchema);
   return declaration;
 }
 
@@ -697,6 +703,24 @@ export async function executeMcpTool(
         return { error: 'MCP GitHub cannot create or fork repositories — create them outside the agent.' };
       }
       return { error: `MCP GitHub write refused: the target repo is not in the allowed repos list. Add it in Keys → MCP Servers (GitHub) or GITHUB_MCP_ALLOWED_REPOS.` };
+    }
+    // B06-M3: key-material scan over EVERY string value in the args
+    // for ALL GitHub write tools — issue/PR/comment bodies could
+    // publish a secret into an allowed repo just as file content can.
+    {
+      const stack: unknown[] = [toolArgs];
+      let scanned = 0;
+      while (stack.length > 0 && scanned < 512) {
+        const cur = stack.pop();
+        scanned += 1;
+        if (typeof cur === 'string') {
+          if (containsKeyMaterial(cur)) {
+            logMcpCall(pairingId, parsed.serverId, realToolName, false, 'refused=key-material');
+            return { error: 'MCP GitHub write refused: the arguments contain key material (a private key or provider token shape) — remove it and use an env var/secret store.' };
+          }
+        } else if (Array.isArray(cur)) stack.push(...cur);
+        else if (cur && typeof cur === 'object') stack.push(...Object.values(cur as Record<string, unknown>));
+      }
     }
     // Pass1 A10-H2: the allowlist gate never looked at WHAT was being
     // written — push_files/create_or_update_file could publish .env,

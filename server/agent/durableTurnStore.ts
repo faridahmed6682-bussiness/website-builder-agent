@@ -120,6 +120,41 @@ export function turnRecordCloudBytes(record: PersistedTurnRecord): number {
   }
 }
 
+/** B20-L4: trim an oversized checkpoint to fit the cloud budget
+ * instead of skipping the cloud save entirely (the long/complex
+ * turns are exactly the ones whose resume matters). Tails are kept
+ * (newest text/steps/logs); identity/status/checkpoint scalars are
+ * never touched. Returns the trimmed record, or null when even the
+ * minimal shape does not fit. */
+export function trimTurnRecordForCloud(record: PersistedTurnRecord, maxBytes = TURN_CLOUD_MAX_BYTES): PersistedTurnRecord | null {
+  if (turnRecordCloudBytes(record) <= maxBytes) return record;
+  const out: PersistedTurnRecord = {
+    ...record,
+    committedText: record.committedText ?? '',
+    actionSteps: [...(record.actionSteps ?? [])],
+    activityLogs: [...(record.activityLogs ?? [])],
+    checkpoint: record.checkpoint ? { ...record.checkpoint } : undefined,
+  };
+  for (let round = 0; round < 24; round++) {
+    if (turnRecordCloudBytes(out) <= maxBytes) return out;
+    let shrank = false;
+    if (out.committedText.length > 4096) { out.committedText = out.committedText.slice(-Math.floor(out.committedText.length / 2)); shrank = true; }
+    if (out.actionSteps.length > 10) { out.actionSteps = out.actionSteps.slice(-Math.ceil(out.actionSteps.length / 2)); shrank = true; }
+    if (out.activityLogs.length > 10) { out.activityLogs = out.activityLogs.slice(-Math.ceil(out.activityLogs.length / 2)); shrank = true; }
+    if (out.checkpoint?.openAiTailMessages && out.checkpoint.openAiTailMessages.length > 4) {
+      out.checkpoint.openAiTailMessages = out.checkpoint.openAiTailMessages.slice(-Math.ceil(out.checkpoint.openAiTailMessages.length / 2));
+      shrank = true;
+    }
+    if (out.checkpoint?.geminiLastToolResults && out.checkpoint.geminiLastToolResults.length > 4096) {
+      out.checkpoint.geminiLastToolResults = out.checkpoint.geminiLastToolResults.slice(-4096);
+      shrank = true;
+    }
+    if (out.actionLog && out.actionLog.length > 4096) { out.actionLog = out.actionLog.slice(-4096); shrank = true; }
+    if (!shrank) break;
+  }
+  return turnRecordCloudBytes(out) <= maxBytes ? out : null;
+}
+
 const TURN_STATUSES = new Set(['running', 'done', 'exhausted', 'error', 'cancelled']);
 
 function asStringArray(value: unknown): string[] {
@@ -382,16 +417,21 @@ export function createFirestoreTurnStore(): DurableTurnStore | null {
       // turnRecordCloudBytes() twice (check + log line), building the
       // whole serialised record string twice.
       const recordBytes = turnRecordCloudBytes(data);
-      if (recordBytes > TURN_CLOUD_MAX_BYTES) {
+      // B20-L4: trim to fit rather than disk-only.
+      const toSave = recordBytes > TURN_CLOUD_MAX_BYTES ? trimTurnRecordForCloud(data) : data;
+      if (!toSave) {
         console.warn(
           `[durableTurnStore] Skipping cloud save for ${sessionId}: record is ` +
-            `${String(recordBytes)} bytes, over the ${String(TURN_CLOUD_MAX_BYTES)}-byte cloud budget; disk cache still holds it.`,
+            `${String(recordBytes)} bytes and cannot be trimmed under the ${String(TURN_CLOUD_MAX_BYTES)}-byte cloud budget; disk cache still holds it.`,
         );
         return;
       }
+      if (toSave !== data) {
+        console.warn(`[durableTurnStore] Trimmed oversized checkpoint for ${sessionId} (${String(recordBytes)} bytes) to fit the cloud budget; disk cache keeps the full record.`);
+      }
       listCache = null;
       const mirror = mirrorFor(sessionId);
-      if (mirror) await mirror.save(stripUndefinedDeep(data), updatedAtMs);
+      if (mirror) await mirror.save(stripUndefinedDeep(toSave), updatedAtMs);
     },
     async delete(sessionId: string) {
       listCache = null;
@@ -408,13 +448,24 @@ export function createFirestoreTurnStore(): DurableTurnStore | null {
       try {
         // A09-L2: prefix range query + cap instead of reading the
         // whole serverState collection.
-        const snap = await collectionRef
-          .where('__name__', '>=', TURN_CHECKPOINT_DOC_PREFIX)
-          .where('__name__', '<', `${TURN_CHECKPOINT_DOC_PREFIX}\uf8ff`)
-          .limit(500)
-          .get();
+        // B20-M6: paginate (bounded 4x500) and keep the NEWEST 500 —
+        // an unordered limit(500) made records beyond the cut
+        // arbitrarily invisible to boot resume/prune.
+        const docs: Array<{ id: string; data: () => unknown }> = [];
+        let cursor: unknown = null;
+        for (let page = 0; page < 4; page++) {
+          let query = collectionRef
+            .where('__name__', '>=', TURN_CHECKPOINT_DOC_PREFIX)
+            .where('__name__', '<', `${TURN_CHECKPOINT_DOC_PREFIX}\uf8ff`)
+            .limit(500);
+          if (cursor) query = query.startAfter(cursor as never);
+          const snap = await query.get();
+          docs.push(...snap.docs);
+          if (snap.docs.length < 500) break;
+          cursor = snap.docs[snap.docs.length - 1];
+        }
         const out: Array<{ sessionId: string; docId?: string; updatedAtMs: number; data: PersistedTurnRecord }> = [];
-        for (const doc of snap.docs) {
+        for (const doc of docs) {
           if (!doc.id.startsWith(TURN_CHECKPOINT_DOC_PREFIX)) continue;
           const raw: unknown = doc.data() ?? {};
           if (!isRecord(raw)) continue;
@@ -424,8 +475,10 @@ export function createFirestoreTurnStore(): DurableTurnStore | null {
           if (!data) continue;
           out.push({ sessionId: data.sessionId, docId: doc.id, updatedAtMs: Math.min(updatedAtMs, Date.now() + 300_000), data });
         }
-        listCache = { at: Date.now(), value: out };
-        return out;
+        out.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+        const newest = out.slice(0, 500);
+        listCache = { at: Date.now(), value: newest };
+        return newest;
       } catch {
         return [];
       }

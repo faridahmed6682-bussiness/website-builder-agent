@@ -139,6 +139,22 @@ export function resolveWorkerSecret(raw: string | undefined | null): string | un
   return trimmed.length >= WORKER_SECRET_MIN_LENGTH ? trimmed : undefined;
 }
 
+/** B06-M5: the unauthenticated health HMAC is an offline verifier for
+ * the worker secret, so a human passphrase can be dictionary-attacked
+ * from one captured proof. Length alone is not entropy: flag secrets
+ * that do not look like >=32 random bytes (64 hex / 43+ base64 chars,
+ * or a long mixed-class string with many distinct characters). The
+ * boot path warns loudly; it does not refuse (refusing would brick a
+ * deployed pair whose secret is merely weak — rotate instead). */
+export function workerSecretLooksLowEntropy(secret: string): boolean {
+  const s = secret.trim();
+  if (/^[0-9a-fA-F]{64,}$/.test(s)) return false; // >=32 random bytes hex
+  if (/^[A-Za-z0-9+/=_-]{43,}$/.test(s) && new Set(s).size >= 24) return false; // base64-ish
+  const classes = [/[a-z]/, /[A-Z]/, /[0-9]/, /[^A-Za-z0-9]/].filter((re) => re.test(s)).length;
+  if (s.length >= 48 && classes >= 3 && new Set(s).size >= 24) return false;
+  return true;
+}
+
 /** Constant-time, length-safe secret comparison. Hashing both sides
  * first means timingSafeEqual always compares 32-byte digests: no
  * length leak, no early-exit content leak. An unset, whitespace-only
@@ -751,6 +767,10 @@ export function registerInternalRoutes(app: Express, opts: InternalRoutesOptions
     // message does not say which case (unset/whitespace/too short)
     // and never includes the value or its length.
     log(`[worker] ERROR: WORKER_SHARED_SECRET is missing or shorter than ${String(WORKER_SECRET_MIN_LENGTH)} characters — internal POST routes will refuse every call (401); health remains up.`);
+  } else if (workerSecretLooksLowEntropy(secret)) {
+    // B06-M5: health proof = offline verifier; a passphrase secret
+    // can be brute-forced from one captured HMAC.
+    log('[worker] WARNING: WORKER_SHARED_SECRET looks low-entropy (not >=32 random bytes as hex/base64). The unauthenticated health proof lets an attacker test guesses offline — rotate to a generated secret (e.g. 32+ random bytes, hex) on BOTH services.');
   }
 
   const rateBuckets = new SlidingWindowBuckets(WORKER_RATE_MAX_BUCKETS);

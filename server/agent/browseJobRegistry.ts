@@ -27,7 +27,7 @@
 
 import fs from 'fs';
 import path from 'path';
-import type { CloudMirror } from './cloudMirror.ts';
+import { CoalescingMirrorSaver, type CloudMirror, type MirrorFlushStatus } from './cloudMirror.ts';
 
 export interface BrowseJobRecord {
   jobId: string;
@@ -60,6 +60,12 @@ let browseJobs = new Map<string, BrowseJobRecord>();
 let browseJobsMirror: CloudMirror<Record<string, BrowseJobRecord>> | null = null;
 export function setBrowseJobsMirror(mirror: CloudMirror<Record<string, BrowseJobRecord>> | null): void {
   browseJobsMirror = mirror;
+}
+/** B20-M9/H6: serialized coalescing mirror saves + shutdown flush. */
+const browseJobsSaver = new CoalescingMirrorSaver<Record<string, BrowseJobRecord>>();
+export async function flushBrowseJobsToCloud(): Promise<MirrorFlushStatus> {
+  await saveBrowseJobsChain.catch(() => undefined);
+  return browseJobsSaver.flush();
 }
 export async function hydrateBrowseJobsFromCloud(): Promise<{ settled: boolean; fromCloud: boolean }> {
   if (!browseJobsMirror) return { settled: true, fromCloud: false };
@@ -199,7 +205,7 @@ async function doSaveBrowseJobs(): Promise<void> {
     const tmp = `${file}.tmp-${String(process.pid)}-${String(Date.now())}-${Math.random().toString(36).slice(2, 8)}`;
     await fs.promises.writeFile(tmp, JSON.stringify(snapshot, null, 2), 'utf-8');
     await fs.promises.rename(tmp, file);
-    if (browseJobsMirror) void browseJobsMirror.save(snapshot, Date.now()).catch(() => {});
+    if (browseJobsMirror) browseJobsSaver.enqueue(browseJobsMirror, snapshot, Date.now()); // B20-M9
   } catch (err: unknown) {
     console.error('[browse-jobs] Failed to persist browse-jobs.json (resumes may fail closed until the job is recreated):', err);
   }

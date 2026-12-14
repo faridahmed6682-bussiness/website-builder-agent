@@ -36,7 +36,7 @@ import {
   type McpConfigDoc,
   type McpCredentialsChecked,
 } from './configRoutes.ts';
-import type { McpServerDef, McpServerId } from './types.ts';
+import { McpConfigTransientError, isMcpConfigTransientError, type McpServerDef, type McpServerId } from './types.ts';
 
 export type { McpConfigDoc, McpCredentialsChecked };
 export { readMcpConfigDoc, readMcpConfigDocStrict, readMcpCredentialsForSpawn, readMcpCredentialsForSpawnChecked, mcpServerEnabledForSpawn };
@@ -94,10 +94,15 @@ export async function resolveMcpCredential(
   const clean = (uid || '').trim();
   if (!clean) return null;
   try {
-    const creds = await readMcpCredentialsForSpawn(clean, serverId);
-    const value = creds?.[credentialField];
+    // B06-M1: use the checked read so a transient failure rethrows
+    // (resolver-error) instead of reading as "not configured";
+    // malformed/undecryptable still reads as null (fail-closed).
+    const checked = await readMcpCredentialsForSpawnChecked(clean, serverId);
+    if (checked.transientError) throw new McpConfigTransientError();
+    const value = checked.credentials?.[credentialField];
     return typeof value === 'string' && value ? value : null;
-  } catch {
+  } catch (err) {
+    if (isMcpConfigTransientError(err)) throw err;
     return null;
   }
 }

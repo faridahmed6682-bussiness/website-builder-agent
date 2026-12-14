@@ -38,7 +38,7 @@ export interface CloudMirror<T> {
   /** Delete the cloud record. Optional: registries that never delete
    * need not implement it. Never throws — a failed delete resolves
    * and the next prune retries it. */
-  delete?(): Promise<void>;
+  delete?(): Promise<void | boolean>;
 }
 
 export type MirrorFlushStatus = 'saved' | 'gated' | 'timed-out' | 'failed' | 'idle';

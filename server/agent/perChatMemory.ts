@@ -340,6 +340,22 @@ function memoryRef(db: Firestore, uid: string, conversationId: string) {
     .doc('memory');
 }
 
+/** B20-H5: delete per-chat memory (local files + cloud doc). */
+export async function deletePerChatMemory(conversationId: string): Promise<boolean> {
+  let ok = true;
+  for (const file of [memoryFilePath(conversationId), legacyMemoryFilePath(conversationId)]) {
+    await fs.rm(file, { force: true }).catch(() => { ok = false; });
+  }
+  try {
+    const db = getFirestoreDb();
+    const uid = getCloudUid();
+    if (db && uid && /^[A-Za-z0-9_-]{1,256}$/.test(conversationId)) {
+      await memoryRef(db, uid, conversationId).delete();
+    }
+  } catch { ok = false; }
+  return ok;
+}
+
 async function readCloudMemory(conversationId: string): Promise<PerChatMemory | null> {
   try {
     const db = getFirestoreDb();
