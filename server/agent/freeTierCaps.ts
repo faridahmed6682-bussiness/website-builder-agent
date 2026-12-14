@@ -879,7 +879,10 @@ export function acquireFreeSlot(
 ): FreeAdmission {
   const nowMs = opts?.nowMs ?? Date.now();
   if (!freeTierEnabled()) return refuse('FREE_TIER_DISABLED');
-  if (!input.pairingId) return refuse('FREE_TIER_PAIRING_REQUIRED');
+  // A verified Firebase uid is an identity on its own (the app's
+  // Bearer-only free-completions path); anonymous callers still
+  // need a pairing.
+  if (!input.pairingId && !input.uid) return refuse('FREE_TIER_PAIRING_REQUIRED');
   const cfg = freeTierCapsConfig();
   const hashed = hashTurnIdentity(input);
   const blocked = concurrencyRefusal(hashed, input.isBuild === true, cfg, nowMs);
@@ -924,9 +927,10 @@ export function admitFreeTurn(
   const nowMs = opts?.nowMs ?? Date.now();
   if (!freeTierEnabled()) return refuse('FREE_TIER_DISABLED');
   // Cookie-less legacy must never enter owner scope via the free
-  // tier (R03 §1.3): the route mints a non-owner visitor pairing
-  // first; a direct caller without one is refused here.
-  if (!input.pairingId) return refuse('FREE_TIER_PAIRING_REQUIRED');
+  // tier (R03 §1.3): the chat route mints a non-owner visitor
+  // pairing first; a direct caller with neither a pairing nor a
+  // server-verified uid (app Bearer path) is refused here.
+  if (!input.pairingId && !input.uid) return refuse('FREE_TIER_PAIRING_REQUIRED');
 
   const cfg = freeTierCapsConfig();
   const s = loadState(nowMs);
@@ -963,7 +967,7 @@ export function admitFreeTurn(
   // past the bound instead of refusing anyone.
   day.turns += 1;
   if (isBuild) day.builds += 1;
-  for (const key of [hashed.pairing as string, hashed.ip, ...(hashed.uid ? [hashed.uid] : [])]) {
+  for (const key of [...(hashed.pairing ? [hashed.pairing] : []), hashed.ip, ...(hashed.uid ? [hashed.uid] : [])]) {
     const existing = day.identities[key];
     if (existing) {
       existing.turns += 1;

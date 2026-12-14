@@ -98,7 +98,8 @@ import { mountRouter, routerStatus, routerUsageSummary, flushRouterUsage } from 
 import { agentUsageSummary, lastTurnUsage, byAgentPromptCompletion, flushPersistedUsage, recordVoiceUsageRow } from './server/agent/usage.ts';
 import { addRouterKey, addRouterKeysBulk, isRouterKeyDuplicate, invalidatePoolDuplicateCache, removeRouterKey, routerKeyStatus, routerKeyCounts, isRouterKeyVisibleTo, hasAnyRouterKey, hasOwnRouterKey, type RouterProvider } from './server/router/keys.ts';
 import { classifyTask } from './server/agent/llmClient.ts';
-import { freeTierEnabled, shouldApplyFreeTierCaps, admitFreeTurn, releaseFreeSlot, ensureFreeTierCapsReady, noteFreeTierOwnerTurnStart, noteFreeTierOwnerTurnEnd, touchFreeTierOwnerTurn, touchFreeSlot, freeTierVisitorStatus, FREE_TIER_MESSAGES } from './server/agent/freeTierCaps.ts';
+import { freeTierEnabled, shouldApplyFreeTierCaps, admitFreeTurn, releaseFreeSlot, ensureFreeTierCapsReady, noteFreeTierOwnerTurnStart, noteFreeTierOwnerTurnEnd, touchFreeTierOwnerTurn, touchFreeSlot, freeTierVisitorStatus, recordFreeTurnUsage, FREE_TIER_MESSAGES } from './server/agent/freeTierCaps.ts';
+import { registerFreeChatRoute } from './server/agent/freeChatRoute.ts';
 import { freeProviderLaneStatus, validateFreeProviderRegistryAtBoot, isFreeTierConfigured } from './server/agent/freeProviders.ts';
 import { recordKeySuccess, recordKeyFailure, normalizeKeyGroup, isKeyUsable, reserveDailyUse, refundDailyUse, setProjectId, setKeyGroup, leaseKey, releaseKey } from './server/agent/keyState.ts';
 export { normalizeKeyGroup } from './server/agent/keyState.ts';
@@ -2032,6 +2033,27 @@ export async function startServer() {
   // Audit F4: light dual pairing+IP throttle (30/min) — the status
   // route does identity work (token verify + identity read) per hit.
   const freeTierStatusThrottle = new SlidingWindowBuckets();
+  // OpenAI-compatible free-lane completions for the app
+  // (POST /api/free/chat/completions): registered pairing header
+  // OR Firebase Bearer, owner allowed, registry-priority lane
+  // walk with native tools + SSE passthrough (freeChatRoute.ts).
+  registerFreeChatRoute(app, {
+    resolvePairingId,
+    isPairingRegistered,
+    isPairingRevoked,
+    isOwnerPairing,
+    ensurePairingRegistryReady,
+    verifyFirebaseIdToken,
+    roleForEmail,
+    freeTierEnabled,
+    ensureFreeTierCapsReady,
+    admitFreeTurn,
+    releaseFreeSlot,
+    touchFreeSlot,
+    noteOwnerTurnStart: noteFreeTierOwnerTurnStart,
+    noteOwnerTurnEnd: noteFreeTierOwnerTurnEnd,
+    recordUsageTokens: recordFreeTurnUsage,
+  });
   app.get('/api/free-tier/status', toAsyncHandler(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     // Audit F4: enabled check BEFORE any identity work — a disabled

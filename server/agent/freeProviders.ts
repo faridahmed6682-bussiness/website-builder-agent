@@ -49,6 +49,7 @@ import {
   isFreeAiKeyId,
 } from './freeAi.ts';
 import { cancelResponseBody, readCappedJson } from './cappedBody.ts';
+import { scrubDeep } from './keyScrub.ts';
 
 export type FreeToolCalling = 'native' | 'emulated' | 'none';
 export type FreeServeVisitors = 'allowed' | 'caution' | 'blocked' | 'unknown';
@@ -1715,6 +1716,500 @@ export async function freeProviderChatOnce(opts: {
   const retryAfterSeconds = freeProviderRetryAfterSeconds();
   if (retryAfterSeconds !== undefined) err.retryAfterSeconds = retryAfterSeconds;
   throw err;
+}
+
+// ---------------------------------------------------------------------------
+// OpenAI-compatible free chat completions (POST /api/free/chat/completions)
+// ---------------------------------------------------------------------------
+//
+// The app-facing twin of freeProviderChatOnce: full messages/tools
+// forwarding instead of one casual prompt. Lane order is registry
+// priority (configuredFreeProviders); model 'free:auto' walks that
+// order, 'free:<laneId>' tries that lane first and then the same
+// fallback order. Kill switches (FREE_TIER_ENABLED / per-lane),
+// circuit breakers, pacing and lane concurrency all reuse the
+// machinery above — a parked/full/killed lane is skipped, never
+// waited on, and there is no owner/env-pool fallback: lane keys
+// come only from server env (laneHeaders) and are scrubbed out of
+// every returned body. Morph is excluded (specialist lane, no
+// general chat — same fence as the casual walker). When tools are
+// forwarded only native-tool models are eligible, so chat-fenced
+// lanes can never receive a tool payload they cannot honour.
+
+export interface FreeChatCompletionInput {
+  /** 'free:auto' (default) or 'free:<laneId>'. */
+  requestedModel?: string;
+  messages: unknown[];
+  tools?: unknown[];
+  toolChoice?: unknown;
+  parallelToolCalls?: boolean;
+  stream?: boolean;
+  maxTokens?: number;
+  temperature?: number;
+  topP?: number;
+  reasoningEffort?: string;
+  streamOptions?: { include_usage?: boolean };
+}
+
+type FreeChatStreamOutcome = 'success' | 'failure' | 'cancelled';
+
+export type FreeChatCompletionResult =
+  | {
+    kind: 'json';
+    body: Record<string, unknown>;
+    providerId: string;
+    providerLabel: string;
+    model: string;
+    usageTokens?: number;
+  }
+  | {
+    kind: 'stream';
+    response: Response;
+    providerId: string;
+    providerLabel: string;
+    model: string;
+    /** Exactly-once settle: releases the lane slot and notes the
+     * breaker outcome. The route MUST call it on every path. */
+    settle: (outcome: FreeChatStreamOutcome) => void;
+  };
+
+export class FreeChatCompletionError extends Error {
+  readonly code: string;
+  readonly status: number;
+  readonly retryAfterSeconds?: number;
+  constructor(message: string, code: string, status: number, retryAfterSeconds?: number) {
+    super(message);
+    this.name = 'FreeChatCompletionError';
+    this.code = code;
+    this.status = status;
+    if (retryAfterSeconds !== undefined) this.retryAfterSeconds = retryAfterSeconds;
+  }
+}
+
+/** Preferred lane id from a requested model, or null for auto.
+ * Throws FreeChatCompletionError(400) on any other model shape —
+ * a caller can never steer this endpoint onto a paid/foreign
+ * model id; only the registry lanes exist here. */
+function freeChatPreferredLaneId(requestedModel: string | undefined): string | null {
+  const model = (requestedModel ?? 'free:auto').trim();
+  if (model === 'free:auto' || model === 'auto') return null;
+  const match = /^free:([a-z][a-z0-9]*)$/.exec(model);
+  if (match && freeProviderById(match[1])) return match[1];
+  throw new FreeChatCompletionError(
+    'Model must be "free:auto" or "free:<laneId>" for a registered free lane.',
+    'invalid_model', 400,
+  );
+}
+
+/** Lane walk order for a completion: registry priority, preferred
+ * lane first, morph fenced out. Breaker/pacing state is checked
+ * per attempt in the walker (it moves while walking). */
+export function freeChatCompletionLaneOrder(
+  requestedModel: string | undefined,
+  env: EnvLike = process.env,
+  nowMs: number = Date.now(),
+): FreeProvider[] {
+  const preferred = freeChatPreferredLaneId(requestedModel);
+  const lanes = configuredFreeProviders(env, nowMs).filter((p) => p.id !== 'morph');
+  if (!preferred) return lanes;
+  const head = lanes.filter((p) => p.id === preferred);
+  return [...head, ...lanes.filter((p) => p.id !== preferred)];
+}
+
+const FREE_CHAT_MAX_ATTEMPTS = 32;
+const FREE_CHAT_MODELS_PER_LANE = 3;
+const FREE_CHAT_ATTEMPT_TIMEOUT_MS = 90_000;
+const FREE_CHAT_RESPONSE_CAP_BYTES = 4 * 1024 * 1024;
+
+function freeChatModelRank(m: FreeModel, withTools: boolean): number {
+  if (withTools) return m.task === 'coding' ? 0 : m.task === 'cheap' ? 1 : m.task === 'planning' ? 2 : 3;
+  return m.task === 'cheap' ? 0 : m.task === 'chat' ? 1 : m.task === 'coding' ? 2 : 3;
+}
+
+/** Scrub a parsed upstream body before it leaves the server: the
+ * exact lane key first (raw + JSON-escaped spellings), then the
+ * shared deep key-material scrubber. */
+function scrubFreeChatBody(body: Record<string, unknown>, laneKey: string): Record<string, unknown> {
+  let parsed: unknown = body;
+  if (laneKey && laneKey.length >= 4) {
+    let text = JSON.stringify(body);
+    const escaped = JSON.stringify(laneKey).slice(1, -1);
+    if (text.includes(laneKey)) text = text.split(laneKey).join('[key-redacted]');
+    if (escaped !== laneKey && text.includes(escaped)) text = text.split(escaped).join('[key-redacted]');
+    try { parsed = JSON.parse(text) as unknown; } catch { parsed = body; }
+  }
+  const scrubbed = scrubDeep(parsed, 0, { nodes: 200_000 });
+  return isRecord(scrubbed) ? scrubbed : {};
+}
+
+function freeChatChoice(body: unknown): Record<string, unknown> | null {
+  if (!isRecord(body) || !Array.isArray(body.choices) || body.choices.length === 0) return null;
+  const choice: unknown = body.choices[0];
+  return isRecord(choice) ? choice : null;
+}
+
+function freeChatChoiceHasOutput(choice: Record<string, unknown>): boolean {
+  const message = isRecord(choice.message) ? choice.message : null;
+  if (!message) return false;
+  if (Array.isArray(message.tool_calls) && message.tool_calls.length > 0) return true;
+  return contentToText(message.content).trim().length > 0;
+}
+
+function freeChatUsageTokens(body: Record<string, unknown>): number | undefined {
+  const usage = isRecord(body.usage) ? body.usage : null;
+  const total = usage?.total_tokens;
+  return typeof total === 'number' && Number.isFinite(total) && total > 0
+    ? Math.min(20_000_000, Math.floor(total)) : undefined;
+}
+
+/** One OpenAI-compatible completion over the free lanes, with
+ * native tool forwarding and SSE passthrough. Throws
+ * FreeChatCompletionError on exhaustion (429 when every attempt
+ * was rate-limited, 400 when every lane rejected the payload
+ * shape, 503 when the tier is closed/parked, else 502). */
+export async function freeProviderChatCompletion(
+  input: FreeChatCompletionInput,
+  opts: {
+    env?: EnvLike;
+    fetchFn?: FetchFn;
+    nowMs?: number;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+  } = {},
+): Promise<FreeChatCompletionResult> {
+  const env = opts.env ?? process.env;
+  const fetchFn = opts.fetchFn ?? fetch;
+  const stream = input.stream === true;
+  const withTools = Array.isArray(input.tools) && input.tools.length > 0 && input.toolChoice !== 'none';
+  const timeoutMs = Math.min(
+    Math.max(opts.timeoutMs ?? (stream ? 600_000 : 180_000), 1), 600_000,
+  );
+  const deadlineMs = Date.now() + timeoutMs;
+  // Throws 400 on an unregistered model shape before any lane work.
+  const lanes = freeChatCompletionLaneOrder(input.requestedModel, env, opts.nowMs ?? Date.now());
+  const attemptStatuses: number[] = [];
+  let attempts = 0;
+  let lastRetryAfterSeconds: number | undefined;
+
+  const abortedError = (): FreeChatCompletionError => new FreeChatCompletionError(
+    'Client disconnected.', 'client_aborted', 499,
+  );
+
+  for (const p of lanes) {
+    if (opts.signal?.aborted) throw abortedError();
+    if (Date.now() >= deadlineMs || attempts >= FREE_CHAT_MAX_ATTEMPTS) break;
+    if (isFreeProviderCircuitOpen(p, env)) continue;
+    const laneConcurrency = p.limits.concurrency ?? 2;
+    if ((laneInFlight.get(p.id) ?? 0) >= laneConcurrency) continue;
+    // Reserve synchronously before any await (walker parity).
+    laneInFlight.set(p.id, (laneInFlight.get(p.id) ?? 0) + 1);
+    let slotTransferred = false;
+    try {
+      const models = (await resolveFreeProviderModels(p, {
+        env, fetchFn, nowMs: opts.nowMs, deadlineMs, signal: opts.signal,
+      }))
+        .filter((m) => !withTools || m.toolCalling === 'native')
+        .sort((a, b) => freeChatModelRank(a, withTools) - freeChatModelRank(b, withTools))
+        .slice(0, FREE_CHAT_MODELS_PER_LANE);
+      for (const model of models) {
+        if (opts.signal?.aborted) throw abortedError();
+        if (Date.now() >= deadlineMs || attempts >= FREE_CHAT_MAX_ATTEMPTS) break;
+        if (isFreeProviderCircuitOpen(p, env)) break;
+        const floor = model.maxTokensFloor ?? 0;
+        const cap = model.maxTokensCap
+          ?? (p.freeKind === 'starter' ? 4096 : 32_768);
+        let maxTokens = Math.min(cap, Math.max(floor, Math.floor(input.maxTokens ?? 4096), 1));
+        for (let emptyRetry = 0; emptyRetry < 2; emptyRetry += 1) {
+          if (opts.signal?.aborted) throw abortedError();
+          if (Date.now() >= deadlineMs || attempts >= FREE_CHAT_MAX_ATTEMPTS) break;
+          if (attempts > 0 && isFreeProviderCircuitOpen(p, env)) break;
+          attempts += 1;
+          const attemptStartedAtMs = Date.now();
+          const payload: Record<string, unknown> = {
+            model: model.id,
+            messages: input.messages,
+            stream,
+            max_tokens: maxTokens,
+          };
+          if (withTools) {
+            payload.tools = input.tools;
+            if (input.toolChoice !== undefined) payload.tool_choice = input.toolChoice;
+            if (input.parallelToolCalls !== undefined) payload.parallel_tool_calls = input.parallelToolCalls;
+          }
+          if (input.temperature !== undefined) payload.temperature = input.temperature;
+          if (input.topP !== undefined) payload.top_p = input.topP;
+          if (input.reasoningEffort !== undefined) payload.reasoning_effort = input.reasoningEffort;
+          if (stream && input.streamOptions !== undefined) payload.stream_options = input.streamOptions;
+          for (const param of p.stripParams ?? []) delete payload[param];
+
+          // Per-attempt deadline linked to the caller + overall
+          // deadline; cleared once stream headers arrive so a
+          // long stream is bounded only by the overall deadline.
+          const attemptAbort = new AbortController();
+          const onCallerAbort = (): void => { attemptAbort.abort(); };
+          if (opts.signal) {
+            if (opts.signal.aborted) attemptAbort.abort();
+            else opts.signal.addEventListener('abort', onCallerAbort, { once: true });
+          }
+          const attemptTimer = setTimeout(
+            () => { attemptAbort.abort(); },
+            Math.max(1, Math.min(FREE_CHAT_ATTEMPT_TIMEOUT_MS, deadlineMs - Date.now())),
+          );
+          attemptTimer.unref();
+          let res: Response;
+          try {
+            res = await fetchFn(freeProviderChatCompletionsUrl(p, env), {
+              method: 'POST',
+              headers: laneHeaders(p, env),
+              body: JSON.stringify(payload),
+              signal: attemptAbort.signal,
+            });
+          } catch {
+            clearTimeout(attemptTimer);
+            opts.signal?.removeEventListener('abort', onCallerAbort);
+            if (opts.signal?.aborted) throw abortedError();
+            attemptStatuses.push(0);
+            noteFreeProviderFailure(p.id, { model: model.id }, env);
+            break; // next model/lane; no detail leaks
+          }
+          if (!res.ok) {
+            clearTimeout(attemptTimer);
+            opts.signal?.removeEventListener('abort', onCallerAbort);
+            attemptStatuses.push(res.status);
+            const retryAfterSeconds = parseRetryAfterSeconds(res.headers.get('retry-after'));
+            if (retryAfterSeconds !== undefined) lastRetryAfterSeconds = retryAfterSeconds;
+            await cancelResponseBody(res); // cancel, never drain
+            noteFreeProviderFailure(p.id, { status: res.status, retryAfterSeconds, model: model.id }, env);
+            break;
+          }
+          if (stream) {
+            const contentType = (res.headers.get('content-type') || '').toLowerCase();
+            if (contentType.includes('application/json')) {
+              // Upstream ignored stream:true and answered JSON —
+              // synthesise one SSE chunk so the client contract
+              // holds instead of failing over a good answer.
+              const data: unknown = await readCappedJson(res, FREE_CHAT_RESPONSE_CAP_BYTES)
+                .catch(() => null);
+              clearTimeout(attemptTimer);
+              opts.signal?.removeEventListener('abort', onCallerAbort);
+              const choice = freeChatChoice(data);
+              if (!choice || !freeChatChoiceHasOutput(choice) || !isRecord(data)) {
+                attemptStatuses.push(502);
+                noteFreeProviderFailure(p.id, { status: 502, model: model.id }, env);
+                break;
+              }
+              noteFreeProviderSuccess(p.id, attemptStartedAtMs, model.id);
+              const body = scrubFreeChatBody(data, laneApiKey(p, env));
+              const safeChoice = freeChatChoice(body) ?? choice;
+              const message = isRecord(safeChoice.message) ? safeChoice.message : {};
+              const chunk = {
+                id: typeof body.id === 'string' ? body.id : `chatcmpl-free-${p.id}`,
+                object: 'chat.completion.chunk',
+                created: typeof body.created === 'number' ? body.created : Math.floor(Date.now() / 1000),
+                model: typeof body.model === 'string' ? body.model : model.id,
+                choices: [{
+                  index: 0,
+                  delta: {
+                    role: 'assistant',
+                    ...(typeof message.content === 'string' ? { content: message.content } : {}),
+                    ...(Array.isArray(message.tool_calls) ? { tool_calls: message.tool_calls } : {}),
+                  },
+                  finish_reason: typeof safeChoice.finish_reason === 'string' ? safeChoice.finish_reason : 'stop',
+                }],
+                ...(isRecord(body.usage) ? { usage: body.usage } : {}),
+              };
+              const sse = `data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`;
+              return {
+                kind: 'stream',
+                response: new Response(sse, {
+                  status: 200,
+                  headers: { 'Content-Type': 'text/event-stream' },
+                }),
+                providerId: p.id,
+                providerLabel: p.label,
+                model: model.id,
+                settle: () => { /* already settled; no slot held */ },
+              };
+            }
+            // SSE passthrough: peek the first chunk so an empty
+            // stream fails over instead of committing the client
+            // to a dead lane. The per-attempt timer stays armed
+            // during the peek (headers alone are not progress);
+            // after the first chunk only the overall deadline +
+            // caller abort bound the body.
+            const reader = res.body?.getReader();
+            if (!reader) {
+              clearTimeout(attemptTimer);
+              opts.signal?.removeEventListener('abort', onCallerAbort);
+              attemptStatuses.push(502);
+              noteFreeProviderFailure(p.id, { status: 502, model: model.id }, env);
+              break;
+            }
+            // Peek until the first full line (bounded) so an
+            // empty stream, an SSE error event, or a non-SSE
+            // error page fails over instead of committing the
+            // client to a dead lane.
+            const peekChunks: Uint8Array[] = [];
+            let peekText = '';
+            let peekDone = false;
+            try {
+              const decoder = new TextDecoder();
+              while (!peekText.includes('\n') && peekText.length < 8192) {
+                const part = await reader.read();
+                if (part.done) { peekDone = true; break; }
+                if (part.value && part.value.byteLength > 0) {
+                  peekChunks.push(part.value);
+                  peekText += decoder.decode(part.value, { stream: true });
+                }
+              }
+            } catch {
+              clearTimeout(attemptTimer);
+              opts.signal?.removeEventListener('abort', onCallerAbort);
+              if (opts.signal?.aborted) throw abortedError();
+              attemptStatuses.push(0);
+              noteFreeProviderFailure(p.id, { model: model.id }, env);
+              break;
+            }
+            const peekHead = peekText.trimStart();
+            const peekIsSse = peekHead.startsWith('data:') || peekHead.startsWith(':')
+              || peekHead.startsWith('event:') || peekHead.startsWith('id:')
+              || peekHead.startsWith('retry:');
+            const peekIsError = /"error"\s*:/.test(peekText) && !peekText.includes('"choices"');
+            if (peekChunks.length === 0 || (peekDone && !peekText.trim())
+              || !peekIsSse || peekIsError) {
+              clearTimeout(attemptTimer);
+              opts.signal?.removeEventListener('abort', onCallerAbort);
+              await reader.cancel().catch(() => {});
+              attemptStatuses.push(502);
+              noteFreeProviderFailure(p.id, { status: 502, model: model.id }, env);
+              break;
+            }
+            clearTimeout(attemptTimer);
+            const deadlineTimer = setTimeout(
+              () => { attemptAbort.abort(); },
+              Math.max(1, deadlineMs - Date.now()),
+            );
+            deadlineTimer.unref();
+            let peekIndex = 0;
+            const bodyStream = new ReadableStream<Uint8Array>({
+              async pull(controller) {
+                if (peekIndex < peekChunks.length) {
+                  controller.enqueue(peekChunks[peekIndex]);
+                  peekIndex += 1;
+                  return;
+                }
+                const next = await reader.read();
+                if (next.done) controller.close();
+                else controller.enqueue(next.value);
+              },
+              async cancel(reason) {
+                await reader.cancel(reason).catch(() => {});
+              },
+            });
+            slotTransferred = true;
+            let settled = false;
+            return {
+              kind: 'stream',
+              response: new Response(bodyStream, {
+                status: 200,
+                headers: { 'Content-Type': 'text/event-stream' },
+              }),
+              providerId: p.id,
+              providerLabel: p.label,
+              model: model.id,
+              settle: (outcome) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(deadlineTimer);
+                opts.signal?.removeEventListener('abort', onCallerAbort);
+                laneInFlight.set(p.id, Math.max(0, (laneInFlight.get(p.id) ?? 1) - 1));
+                if (outcome === 'success') {
+                  noteFreeProviderSuccess(p.id, attemptStartedAtMs, model.id);
+                } else if (outcome === 'failure') {
+                  noteFreeProviderFailure(p.id, { status: 502, model: model.id }, env);
+                } else {
+                  // Client cancelled: count pacing, never park
+                  // a healthy lane for a disconnect.
+                  noteFreeProviderAttempt(p.id);
+                }
+              },
+            };
+          }
+          // Non-stream: body read stays under the attempt timer.
+          const data: unknown = await readCappedJson(res, FREE_CHAT_RESPONSE_CAP_BYTES)
+            .catch(() => null);
+          clearTimeout(attemptTimer);
+          opts.signal?.removeEventListener('abort', onCallerAbort);
+          if (opts.signal?.aborted) throw abortedError();
+          const choice = freeChatChoice(data);
+          if (!choice || !isRecord(data)) {
+            attemptStatuses.push(502);
+            noteFreeProviderFailure(p.id, { status: 502, model: model.id }, env);
+            break;
+          }
+          if (!freeChatChoiceHasOutput(choice)) {
+            // Reasoning models can burn the whole budget thinking
+            // (finish_reason=length, empty content): one retry at
+            // a bigger budget on the same model, walker parity.
+            const bigger = Math.min(cap, Math.max(maxTokens * 2, 16_000));
+            if (choice.finish_reason === 'length' && bigger > maxTokens && emptyRetry === 0) {
+              maxTokens = bigger;
+              continue;
+            }
+            attemptStatuses.push(502);
+            noteFreeProviderFailure(p.id, { status: 502, model: model.id }, env);
+            break;
+          }
+          noteFreeProviderSuccess(p.id, attemptStartedAtMs, model.id);
+          const body = scrubFreeChatBody(data, laneApiKey(p, env));
+          if (typeof body.id !== 'string' || !body.id) body.id = `chatcmpl-free-${p.id}-${String(Date.now())}`;
+          if (typeof body.object !== 'string' || !body.object) body.object = 'chat.completion';
+          if (typeof body.created !== 'number') body.created = Math.floor(Date.now() / 1000);
+          if (typeof body.model !== 'string' || !body.model) body.model = model.id;
+          const usageTokens = freeChatUsageTokens(body);
+          return {
+            kind: 'json',
+            body,
+            providerId: p.id,
+            providerLabel: p.label,
+            model: model.id,
+            ...(usageTokens !== undefined ? { usageTokens } : {}),
+          };
+        }
+      }
+    } finally {
+      if (!slotTransferred) {
+        laneInFlight.set(p.id, Math.max(0, (laneInFlight.get(p.id) ?? 1) - 1));
+      }
+    }
+  }
+
+  if (opts.signal?.aborted) throw abortedError();
+  const retryAfterSeconds = freeProviderRetryAfterSeconds() ?? lastRetryAfterSeconds;
+  if (attemptStatuses.length > 0 && attemptStatuses.every((s) => s === 429)) {
+    throw new FreeChatCompletionError(
+      'Free lanes are rate-limited right now — please retry shortly.',
+      'rate_limit_exceeded', 429, retryAfterSeconds ?? 60,
+    );
+  }
+  if (attemptStatuses.length > 0
+    && attemptStatuses.every((s) => s === 400 || s === 404 || s === 422)) {
+    throw new FreeChatCompletionError(
+      'Every free lane rejected this request shape — check messages/tools/tool_choice.',
+      'upstream_bad_request', 400,
+    );
+  }
+  if (lanes.length === 0 || attemptStatuses.length === 0) {
+    // Kill switch / nothing configured / every lane parked or full.
+    throw new FreeChatCompletionError(
+      FREE_TIER_UNAVAILABLE_MESSAGE_BN,
+      FREE_TIER_UNAVAILABLE_CODE, 503, retryAfterSeconds ?? 120,
+    );
+  }
+  throw new FreeChatCompletionError(
+    'Free lanes could not complete this request right now — please retry shortly.',
+    'upstream_error', 502, retryAfterSeconds,
+  );
 }
 
 /** Boot-time registry validation (B11-L2): log problems once;

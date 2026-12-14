@@ -1,0 +1,494 @@
+// POST /api/free/chat/completions — OpenAI-compatible free-lane
+// completions for the app (2026-12-15).
+//
+// Auth (either credential, owner allowed):
+// - x-nexus-pairing header (or the pairing cookie) naming a
+//   REGISTERED, non-revoked pairing — an invented 32-hex id is
+//   not a credential and gets 401;
+// - Firebase ID token as Authorization: Bearer, verified
+//   server-side. A presented-but-invalid Bearer never falls back
+//   to a pairing slot identity (B01-L8 parity); the recorded
+//   owner pairing alone may continue past a stale token, exactly
+//   like ownKeyGateVerdict in server.ts.
+// No credential / bad credential => 401 OpenAI-shaped error.
+//
+// Admission: owner/admin bypass free-tier caps (owner priority is
+// still noted so free builds are not admitted beside them);
+// everyone else goes through admitFreeTurn (concurrency 1 +
+// owner priority, no turn limit) and holds the slot for the whole
+// completion, stream included. Lane kill switches / breakers /
+// pacing live in freeProviders.ts (freeProviderChatCompletion).
+// Lane keys are server env only and never leave in a response:
+// JSON bodies are scrubbed in the core, SSE lines are scrubbed
+// here (line-buffered, so a key split across chunks is still
+// caught whole).
+import type { Express, Request, Response as ExpressResponse } from 'express';
+import {
+  FreeChatCompletionError,
+  freeProviderChatCompletion,
+  type FreeChatCompletionInput,
+  type FreeChatCompletionResult,
+} from './freeProviders.ts';
+import { scrubKeyMaterial } from './keyScrub.ts';
+import type { FreeAdmission, FreeTurnIdentity } from './freeTierCaps.ts';
+
+export interface FreeChatRouteDeps {
+  resolvePairingId: (req: Request) => string | null;
+  isPairingRegistered: (pairingId: string | null | undefined) => boolean;
+  isPairingRevoked: (pairingId: string | null | undefined) => boolean;
+  isOwnerPairing: (pairingId: string | null | undefined) => boolean;
+  ensurePairingRegistryReady: () => Promise<boolean>;
+  verifyFirebaseIdToken: (token: string) => Promise<{
+    uid: string; email: string; email_verified: boolean;
+  }>;
+  roleForEmail: (email: string, emailVerified: boolean) => 'admin' | 'user';
+  freeTierEnabled: () => boolean;
+  ensureFreeTierCapsReady: () => Promise<boolean>;
+  admitFreeTurn: (input: FreeTurnIdentity) => FreeAdmission;
+  releaseFreeSlot: (slotId: string | null | undefined) => boolean;
+  touchFreeSlot: (slotId: string | null | undefined) => void;
+  noteOwnerTurnStart: () => void;
+  noteOwnerTurnEnd: () => void;
+  recordUsageTokens: (input: FreeTurnIdentity & { tokens: number }) => void;
+  chatCompletion?: (
+    input: FreeChatCompletionInput,
+    opts: { signal?: AbortSignal },
+  ) => Promise<FreeChatCompletionResult>;
+}
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function serializedSize(v: unknown): number {
+  try { return JSON.stringify(v)?.length ?? 0; } catch { return Number.POSITIVE_INFINITY; }
+}
+
+export type FreeChatValidation =
+  | { ok: true; input: FreeChatCompletionInput }
+  | { ok: false; status: number; message: string; param: string };
+
+const MESSAGE_ROLES = new Set(['system', 'developer', 'user', 'assistant', 'tool', 'function']);
+
+/** Pure request validation/normalisation (exported for tests).
+ * Allowlist only: unknown fields are dropped, never forwarded —
+ * a caller cannot smuggle provider-specific params (or a model
+ * id) past the registry. */
+export function validateFreeChatRequest(body: unknown): FreeChatValidation {
+  const bad = (message: string, param: string, status = 400): FreeChatValidation => (
+    { ok: false, status, message, param }
+  );
+  if (!isRecord(body)) return bad('Request body must be a JSON object.', 'body');
+  if (body.model !== undefined
+    && (typeof body.model !== 'string' || !body.model.trim() || body.model.length > 64)) {
+    return bad('Model must be "free:auto" or "free:<laneId>".', 'model');
+  }
+  if (!Array.isArray(body.messages) || body.messages.length === 0 || body.messages.length > 500) {
+    return bad('Messages must be a non-empty array (max 500).', 'messages');
+  }
+  for (const message of body.messages) {
+    if (!isRecord(message) || typeof message.role !== 'string' || !MESSAGE_ROLES.has(message.role)) {
+      return bad('Each message needs a valid role (system/developer/user/assistant/tool).', 'messages');
+    }
+    const content = message.content;
+    if (content !== undefined && content !== null
+      && typeof content !== 'string' && !Array.isArray(content)) {
+      return bad('Message content must be a string or an array of parts.', 'messages');
+    }
+    if (message.tool_calls !== undefined
+      && (!Array.isArray(message.tool_calls) || message.tool_calls.length > 64)) {
+      return bad('Message tool_calls must be an array (max 64).', 'messages');
+    }
+    if (message.tool_call_id !== undefined
+      && (typeof message.tool_call_id !== 'string' || message.tool_call_id.length > 256)) {
+      return bad('Message tool_call_id must be a short string.', 'messages');
+    }
+  }
+  if (serializedSize(body.messages) > 1_800_000) {
+    return bad('Messages payload too large.', 'messages', 413);
+  }
+  let tools: unknown[] | undefined;
+  const toolNames = new Set<string>();
+  if (body.tools !== undefined) {
+    if (!Array.isArray(body.tools) || body.tools.length > 128) {
+      return bad('Tools must be an array (max 128).', 'tools');
+    }
+    for (const tool of body.tools) {
+      if (!isRecord(tool)) return bad('Each tool must be an object.', 'tools');
+      if (tool.type !== undefined && tool.type !== 'function') {
+        return bad('Only function tools are supported.', 'tools');
+      }
+      const fn = isRecord(tool.function) ? tool.function : null;
+      if (!fn || typeof fn.name !== 'string' || !fn.name.trim() || fn.name.length > 128) {
+        return bad('Each tool needs function.name.', 'tools');
+      }
+      if (fn.description !== undefined
+        && (typeof fn.description !== 'string' || fn.description.length > 8192)) {
+        return bad('Tool description too large.', 'tools');
+      }
+      if (fn.parameters !== undefined && !isRecord(fn.parameters)) {
+        return bad('Tool function.parameters must be an object.', 'tools');
+      }
+      toolNames.add(fn.name);
+    }
+    if (serializedSize(body.tools) > 512_000) return bad('Tools payload too large.', 'tools', 413);
+    if (body.tools.length > 0) tools = body.tools;
+  }
+  let toolChoice: unknown;
+  if (body.tool_choice !== undefined) {
+    const tc = body.tool_choice;
+    if (tc === 'auto' || tc === 'none' || tc === 'required') {
+      toolChoice = tc;
+    } else if (isRecord(tc) && tc.type === 'function' && isRecord(tc.function)
+      && typeof tc.function.name === 'string' && tc.function.name.length <= 128) {
+      toolChoice = tc;
+      if (tools && !toolNames.has(tc.function.name)) {
+        return bad('tool_choice names a tool that is not in tools.', 'tool_choice');
+      }
+    } else {
+      return bad('tool_choice must be auto/none/required or a function choice.', 'tool_choice');
+    }
+    if (!tools && toolChoice !== 'none' && toolChoice !== 'auto') {
+      return bad('tool_choice requires tools.', 'tool_choice');
+    }
+  }
+  if (body.stream !== undefined && typeof body.stream !== 'boolean') {
+    return bad('stream must be a boolean.', 'stream');
+  }
+  const maxTokensRaw = body.max_tokens ?? body.max_completion_tokens;
+  if (maxTokensRaw !== undefined
+    && (!Number.isInteger(maxTokensRaw) || (maxTokensRaw as number) <= 0
+      || (maxTokensRaw as number) > 128_000)) {
+    return bad('max_tokens must be an integer between 1 and 128000.', 'max_tokens');
+  }
+  if (body.temperature !== undefined
+    && (typeof body.temperature !== 'number' || !Number.isFinite(body.temperature)
+      || body.temperature < 0 || body.temperature > 2)) {
+    return bad('temperature must be between 0 and 2.', 'temperature');
+  }
+  if (body.top_p !== undefined
+    && (typeof body.top_p !== 'number' || !Number.isFinite(body.top_p)
+      || body.top_p < 0 || body.top_p > 1)) {
+    return bad('top_p must be between 0 and 1.', 'top_p');
+  }
+  if (body.parallel_tool_calls !== undefined && typeof body.parallel_tool_calls !== 'boolean') {
+    return bad('parallel_tool_calls must be a boolean.', 'parallel_tool_calls');
+  }
+  if (body.reasoning_effort !== undefined
+    && !['none', 'minimal', 'low', 'medium', 'high', 'xhigh'].includes(String(body.reasoning_effort))) {
+    return bad('reasoning_effort is not a recognised value.', 'reasoning_effort');
+  }
+  let streamOptions: { include_usage?: boolean } | undefined;
+  if (body.stream_options !== undefined) {
+    if (!isRecord(body.stream_options)
+      || (body.stream_options.include_usage !== undefined
+        && typeof body.stream_options.include_usage !== 'boolean')) {
+      return bad('stream_options.include_usage must be a boolean.', 'stream_options');
+    }
+    streamOptions = { include_usage: body.stream_options.include_usage === true };
+  }
+  return {
+    ok: true,
+    input: {
+      requestedModel: typeof body.model === 'string' ? body.model.trim() : undefined,
+      messages: body.messages,
+      ...(tools ? { tools } : {}),
+      ...(toolChoice !== undefined ? { toolChoice } : {}),
+      ...(body.parallel_tool_calls !== undefined
+        ? { parallelToolCalls: body.parallel_tool_calls as boolean } : {}),
+      stream: body.stream === true,
+      ...(maxTokensRaw !== undefined ? { maxTokens: maxTokensRaw as number } : {}),
+      ...(body.temperature !== undefined ? { temperature: body.temperature as number } : {}),
+      ...(body.top_p !== undefined ? { topP: body.top_p as number } : {}),
+      ...(body.reasoning_effort !== undefined
+        ? { reasoningEffort: String(body.reasoning_effort) } : {}),
+      ...(streamOptions ? { streamOptions } : {}),
+    },
+  };
+}
+
+function sendError(
+  res: ExpressResponse,
+  status: number,
+  message: string,
+  code: string,
+  type: string,
+  extra?: { param?: string; retryAfterSeconds?: number },
+): void {
+  if (res.headersSent || res.writableEnded) return;
+  if (extra?.retryAfterSeconds !== undefined) {
+    res.setHeader('Retry-After', String(Math.max(1, Math.ceil(extra.retryAfterSeconds))));
+  }
+  res.status(status).json({
+    error: {
+      message: scrubKeyMaterial(message).slice(0, 500),
+      type,
+      code,
+      ...(extra?.param ? { param: extra.param } : {}),
+      ...(extra?.retryAfterSeconds !== undefined
+        ? { retryAfterSeconds: Math.max(1, Math.ceil(extra.retryAfterSeconds)) } : {}),
+    },
+  });
+}
+
+const FREE_CHAT_STREAM_CAP_BYTES = 8 * 1024 * 1024;
+const FREE_CHAT_STREAM_STALL_MS = 60_000;
+
+/** Relay an upstream SSE body line-buffered + scrubbed, with
+ * backpressure, a stall bound and a total byte cap. Returns the
+ * settle outcome for the lane breaker. */
+async function relayFreeChatStream(
+  upstream: Response,
+  res: ExpressResponse,
+  signal: AbortSignal,
+): Promise<'success' | 'failure' | 'cancelled'> {
+  const reader = upstream.body?.getReader();
+  if (!reader) return 'failure';
+  const decoder = new TextDecoder();
+  let pending = '';
+  let totalBytes = 0;
+  let sawData = false;
+  let sawError = false;
+  const writeLine = async (line: string): Promise<boolean> => {
+    if (res.destroyed || res.writableEnded) return false;
+    if (line.startsWith('data:')) {
+      sawData = true;
+      if (/"error"\s*:/.test(line) && !line.includes('"choices"')) sawError = true;
+    }
+    if (!res.write(`${scrubKeyMaterial(line)}\n`)) {
+      const outcome = await new Promise<'drained' | 'closed' | 'timeout'>((resolve) => {
+        const timer = setTimeout(() => { cleanup(); resolve('timeout'); }, FREE_CHAT_STREAM_STALL_MS);
+        timer.unref();
+        const cleanup = (): void => {
+          clearTimeout(timer);
+          res.off('drain', onDrain);
+          res.off('close', onClose);
+        };
+        const onDrain = (): void => { cleanup(); resolve('drained'); };
+        const onClose = (): void => { cleanup(); resolve('closed'); };
+        res.once('drain', onDrain);
+        res.once('close', onClose);
+      });
+      if (outcome !== 'drained') return false;
+    }
+    return true;
+  };
+  try {
+    for (;;) {
+      if (signal.aborted) {
+        await reader.cancel().catch(() => {});
+        return 'cancelled';
+      }
+      let timer: NodeJS.Timeout | undefined;
+      let chunk: ReadableStreamReadResult<Uint8Array>;
+      try {
+        chunk = await Promise.race([
+          reader.read(),
+          new Promise<never>((_resolve, reject) => {
+            timer = setTimeout(
+              () => { reject(new Error('upstream stream stalled')); },
+              FREE_CHAT_STREAM_STALL_MS,
+            );
+            timer.unref();
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+      if (chunk.done) break;
+      totalBytes += chunk.value.byteLength;
+      if (totalBytes > FREE_CHAT_STREAM_CAP_BYTES) {
+        await reader.cancel().catch(() => {});
+        return 'failure';
+      }
+      pending += decoder.decode(chunk.value, { stream: true });
+      let newline = pending.indexOf('\n');
+      while (newline !== -1) {
+        const line = pending.slice(0, newline).replace(/\r$/, '');
+        pending = pending.slice(newline + 1);
+        if (line.length > 1024 * 1024) {
+          await reader.cancel().catch(() => {});
+          return 'failure';
+        }
+        if (!(await writeLine(line))) {
+          await reader.cancel().catch(() => {});
+          return signal.aborted || res.destroyed ? 'cancelled' : 'failure';
+        }
+        newline = pending.indexOf('\n');
+      }
+      if (pending.length > 1024 * 1024) {
+        await reader.cancel().catch(() => {});
+        return 'failure';
+      }
+    }
+    pending += decoder.decode();
+    if (pending.trim()) {
+      if (!(await writeLine(pending.replace(/\r$/, '')))) return 'cancelled';
+    }
+    return sawData && !sawError ? 'success' : 'failure';
+  } catch {
+    await reader.cancel().catch(() => {});
+    if (signal.aborted) return 'cancelled';
+    // Headers are already sent: close the stream with an SSE
+    // error event instead of hanging the client.
+    try {
+      if (!res.destroyed && !res.writableEnded) {
+        res.write(`data: ${JSON.stringify({
+          error: { message: 'Upstream free lane stream failed — please retry.', type: 'server_error', code: 'upstream_error' },
+        })}\n\n`);
+      }
+    } catch { /* client already gone */ }
+    return 'failure';
+  }
+}
+
+export function registerFreeChatRoute(app: Express, deps: FreeChatRouteDeps): void {
+  const chatCompletion = deps.chatCompletion
+    ?? ((input, opts) => freeProviderChatCompletion(input, opts));
+  app.post('/api/free/chat/completions', (req, res) => {
+    void (async () => {
+      res.setHeader('Cache-Control', 'no-store');
+      // --- auth -----------------------------------------------------
+      await deps.ensurePairingRegistryReady().catch(() => false);
+      const pairingId = deps.resolvePairingId(req);
+      const pairingValid = pairingId !== null
+        && deps.isPairingRegistered(pairingId)
+        && !deps.isPairingRevoked(pairingId);
+      const isOwner = pairingValid && deps.isOwnerPairing(pairingId);
+      let uid: string | null = null;
+      let isAdmin = false;
+      const authHeader = req.headers.authorization;
+      const bearer = typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
+        ? authHeader.slice('Bearer '.length).trim() : '';
+      if (bearer) {
+        try {
+          const profile = await deps.verifyFirebaseIdToken(bearer);
+          uid = profile.uid;
+          isAdmin = deps.roleForEmail(profile.email, profile.email_verified) === 'admin';
+        } catch {
+          // Invalid Bearer: no pairing-slot fallback (B01-L8). The
+          // recorded owner pairing is an independent credential
+          // and may continue past a stale token (server.ts parity).
+          if (!isOwner) {
+            sendError(res, 401, 'Invalid or expired Firebase token.', 'unauthorized', 'invalid_request_error');
+            return;
+          }
+        }
+      }
+      if (!pairingValid && !uid) {
+        sendError(
+          res, 401,
+          'Authentication required — present a registered x-nexus-pairing header or a Firebase ID token in the Authorization header.',
+          'unauthorized', 'invalid_request_error',
+        );
+        return;
+      }
+      // --- validation -------------------------------------------------
+      const validation = validateFreeChatRequest(req.body ?? {});
+      if (!validation.ok) {
+        sendError(res, validation.status, validation.message, 'invalid_request', 'invalid_request_error', {
+          param: validation.param,
+        });
+        return;
+      }
+      const input = validation.input;
+      // --- admission --------------------------------------------------
+      if (!deps.freeTierEnabled()) {
+        sendError(
+          res, 503,
+          'Free service is currently switched off.',
+          'FREE_TIER_DISABLED', 'server_error', { retryAfterSeconds: 300 },
+        );
+        return;
+      }
+      const privileged = isOwner || isAdmin;
+      let slotId: string | null = null;
+      let ownerTracked = false;
+      const identity: FreeTurnIdentity = {
+        pairingId: pairingValid ? pairingId : null,
+        ip: req.ip ?? null,
+        uid,
+        isBuild: Boolean(input.tools && input.tools.length > 0 && input.toolChoice !== 'none'),
+      };
+      if (privileged) {
+        deps.noteOwnerTurnStart();
+        ownerTracked = true;
+      } else {
+        if (!(await deps.ensureFreeTierCapsReady().catch(() => false))) {
+          sendError(
+            res, 503, 'Free service is temporarily unavailable — please retry shortly.',
+            'FREE_TIER_UPSTREAM_DOWN', 'server_error', { retryAfterSeconds: 120 },
+          );
+          return;
+        }
+        const admission = deps.admitFreeTurn(identity);
+        if (!admission.ok) {
+          const status = admission.code === 'FREE_TIER_DISABLED'
+            || admission.code === 'FREE_TIER_UPSTREAM_DOWN' ? 503 : 429;
+          sendError(
+            res, status,
+            admission.messageEn || 'Free service is busy — please retry shortly.',
+            admission.code || 'FREE_TIER_BUSY',
+            status === 429 ? 'rate_limit_error' : 'server_error',
+            { retryAfterSeconds: admission.retryAfterSeconds ?? 60 },
+          );
+          return;
+        }
+        slotId = admission.slotId ?? null;
+      }
+      const heartbeat = slotId
+        ? setInterval(() => { deps.touchFreeSlot(slotId); }, 60_000) : null;
+      heartbeat?.unref();
+      const abort = new AbortController();
+      const onClose = (): void => { if (!res.writableEnded) abort.abort(); };
+      res.once('close', onClose);
+      try {
+        const result = await chatCompletion(input, { signal: abort.signal });
+        res.setHeader('X-Free-Lane', result.providerId);
+        res.setHeader('X-Free-Model', scrubKeyMaterial(result.model).slice(0, 200));
+        if (result.kind === 'json') {
+          if (result.usageTokens !== undefined && !privileged) {
+            try { deps.recordUsageTokens({ ...identity, tokens: result.usageTokens }); } catch { /* metrics only */ }
+          }
+          if (!res.destroyed && !res.writableEnded) res.status(200).json(result.body);
+          return;
+        }
+        res.status(200);
+        res.setHeader('Content-Type', 'text/event-stream');
+        res.setHeader('Cache-Control', 'no-cache');
+        res.setHeader('Connection', 'keep-alive');
+        res.setHeader('X-Accel-Buffering', 'no');
+        res.flushHeaders();
+        const outcome = await relayFreeChatStream(result.response, res, abort.signal);
+        result.settle(outcome);
+        if (!res.destroyed && !res.writableEnded) res.end();
+      } catch (err) {
+        if (abort.signal.aborted || res.destroyed) return;
+        if (err instanceof FreeChatCompletionError) {
+          const type = err.status === 400 ? 'invalid_request_error'
+            : err.status === 429 ? 'rate_limit_error' : 'server_error';
+          sendError(res, err.status, err.message, err.code, type, {
+            ...(err.code === 'invalid_model' ? { param: 'model' } : {}),
+            ...(err.retryAfterSeconds !== undefined
+              ? { retryAfterSeconds: err.retryAfterSeconds } : {}),
+          });
+          return;
+        }
+        sendError(
+          res, 502, 'Free lanes could not complete this request — please retry shortly.',
+          'upstream_error', 'server_error',
+        );
+      } finally {
+        if (heartbeat) clearInterval(heartbeat);
+        res.off('close', onClose);
+        if (slotId) deps.releaseFreeSlot(slotId);
+        if (ownerTracked) deps.noteOwnerTurnEnd();
+      }
+    })().catch(() => {
+      // Last-resort guard: never hang or leak internals.
+      try {
+        sendError(res, 500, 'Internal error.', 'internal_error', 'server_error');
+      } catch { /* socket already gone */ }
+    });
+  });
+}
