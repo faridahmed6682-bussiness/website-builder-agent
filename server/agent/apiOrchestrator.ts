@@ -1,5 +1,5 @@
 import { GoogleGenAI, Type, ThinkingLevel, FunctionResponse, type FunctionDeclaration, type FunctionCall, type GenerateContentConfig, type Content, type Part } from "@google/genai";
-import { fetchAllowlisted, jinaReaderUrl, stripUrlCredentials } from './ssrfFetch.ts';
+import { fetchAllowlisted, jinaReaderUrl, stripUrlCredentials, redactUrlForLog , isSsrfRefusal } from './ssrfFetch.ts';
 import { wrapUntrustedWebContent } from './untrustedContent.ts';
 import { readCappedBodyText, readCappedBodyTextOrThrow } from './cappedBody.ts';
 import { envProviderKeys, cleanEnvKeyValue } from './envKeys.ts';
@@ -155,7 +155,7 @@ import {
   getPreferredModelForTask, providerOf, CATALOG_FETCH_MAX_BYTES, CATALOG_MAX_ID_LENGTH, validateFreeLlmApiUrl,
   type TaskKind, type RateLimitKind,
 } from "./modelChain.ts";
-import { getGoogleIdentity, verifyFirebaseIdToken, revalidateCheckpointUid, roleForEmail } from './googleSignIn.ts';
+import { getGoogleIdentity, verifyFirebaseIdToken, revalidateCheckpointUid, roleForEmail, isDeployedEnvironment } from './googleSignIn.ts';
 import { readPoolKeysForCall, isKeyPoolReadFailed, isKeyPoolDocInvalid, KEY_POOL_READ_FAILED_CODE, type UserKeyProvider } from './userKeyPools.ts';
 import {
   getKeyState as getPersistedKeyState,
@@ -1405,6 +1405,40 @@ export function getFreeLLMAPIKey(): string {
   return getRouterApiKey();
 }
 
+/** B17-H1: fetch a provider endpoint without SSRF. User-supplied
+ * custom/freellmapi baseUrls go through fetchAllowlisted (DNS
+ * checked + pinned, redirects re-validated, credential headers
+ * stripped cross-origin; https public only — parseKeyConfigs
+ * already refused private/loopback spellings). The embedded
+ * FreeLLMAPI router (loopback, this process) and an operator-set
+ * FREE_LLM_API_URL loopback are the only loopback legs, fetched
+ * with manual redirects. http loopback user baseUrl: freellmapi
+ * local mode only. */
+export async function providerEndpointFetch(
+  provider: string,
+  endpoint: string,
+  init: RequestInit,
+  baseUrl?: string,
+): Promise<Response> {
+  let u: URL;
+  try { u = new URL(endpoint); } catch { throw new Error('Invalid provider endpoint URL.'); }
+  const host = u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  const isLoopback = host === 'localhost' || host === '127.0.0.1' || host === '::1';
+  if (isLoopback) {
+    const embedded = provider === 'freellmapi' && !baseUrl && !(process.env.FREE_LLM_API_URL || '').trim();
+    const operatorEnv = provider === 'freellmapi' && !baseUrl && Boolean((process.env.FREE_LLM_API_URL || '').trim());
+    const localUser = provider === 'freellmapi' && Boolean(baseUrl) && !isDeployedEnvironment() && u.protocol === 'http:';
+    const localDirect = !provider && !isDeployedEnvironment();
+    if (embedded || operatorEnv || localUser || localDirect) {
+      return fetch(endpoint, { ...init, redirect: 'manual' });
+    }
+    throw new Error('Refusing to fetch a loopback provider endpoint (SSRF guard).');
+  }
+  if (u.protocol !== 'https:') {
+    throw new Error('Refusing to fetch a non-https provider endpoint (SSRF guard).');
+  }
+  return fetchAllowlisted(endpoint, init);
+}
 export function getOpenAICompatibleEndpoint(provider: string, baseUrl?: string): string {
   if (provider === 'openrouter') return 'https://openrouter.ai/api/v1/chat/completions';
   if (provider === 'groq') return 'https://api.groq.com/openai/v1/chat/completions';
@@ -1626,10 +1660,10 @@ export async function fetchLiveProviderModels(
     } else if (['groq', 'cerebras', 'mistral', 'grok', 'custom', 'freellmapi'].includes(provider) && apiKey) {
       const chatUrl = getOpenAICompatibleEndpoint(provider, baseUrl);
       const modelsUrl = chatUrl.replace(/\/chat\/completions$/, '/models');
-      const res = await fetch(modelsUrl, {
+      const res = await providerEndpointFetch(provider, modelsUrl, {
         headers: { Authorization: `Bearer ${apiKey}` },
         signal: AbortSignal.timeout(8000),
-      });
+      }, baseUrl);
       if (res.ok) {
         const json: unknown = JSON.parse(await readCappedBodyTextOrThrow(res, CATALOG_FETCH_MAX_BYTES, 'Provider catalog response'));
         const rawData: unknown[] = isRecord(json) && Array.isArray(json.data) ? json.data : [];
@@ -3104,7 +3138,7 @@ export async function testApiKey(
       const extraHeaders: Record<string, string> = provider === 'openrouter'
         ? { 'HTTP-Referer': 'https://nexus-ai.local', 'X-Title': 'Nexus AI' }
         : {};
-      const res = await fetch(endpoint, {
+      const res = await providerEndpointFetch(provider, endpoint, {
         method: 'POST',
         headers: {
           'Authorization': `Bearer ${apiKey}`,
@@ -3118,7 +3152,7 @@ export async function testApiKey(
         }),
         // R-MED-2: a hung provider call used to block the test forever.
         signal: AbortSignal.timeout(30000),
-      });
+      }, baseUrl);
       const latencyMs = Date.now() - start;
       if (!res.ok) {
         const errorData: unknown = await res.json().catch(() => ({}));
@@ -5032,7 +5066,9 @@ const PARALLEL_SAFE_READ_TOOLS = new Set([
   'read_multiple_files', 'analyze_project', 'git_status', 'git_diff',
   'compute_file_diff', 'file_grep', 'ast_grep_search', 'read_memory',
   'web_search', 'read_page', 'search_web', 'webFetch',
-  'github_repos', 'github_file', 'github_issues', 'github_prs', 'github_code_search', 'detect_secrets',
+  // B10-M7: github_issues is NOT here — its write actions
+  // (comment/close/reopen/labels) were prefetched in parallel.
+  'github_repos', 'github_file', 'github_prs', 'github_code_search', 'detect_secrets',
 ]);
 
 /** R2-P2-S01-M1: length of the LEADING run of parallel-safe reads in a
@@ -6590,7 +6626,7 @@ export async function runReviewerPass(
     return { approved: false, skipped: true, findings: 'reviewer skipped — daily budget reached for this key' };
   }
   try {
-    const res = await fetch(endpoint, {
+    const res = await providerEndpointFetch(trackedKey?.provider ?? '', endpoint, {
       method: 'POST',
       headers: {
         'Authorization': `Bearer ${apiKey}`,
@@ -6607,7 +6643,7 @@ export async function runReviewerPass(
         stream: false,
       }),
       signal: AbortSignal.timeout(60000),
-    });
+    }, trackedKey?.baseUrl);
     // Any HTTP reply means the request reached the provider — the
     // reserved use is delivered and stays counted.
     if (!res.ok) {
@@ -7498,7 +7534,7 @@ export async function streamOpenAICompatible(
       // timeout, and Stop aborts the in-flight stream immediately.
       turnAbort = makeTurnAbortSignal(execCtx.sessionId, 120_000, execCtx.jobId, execCtx.turnId);
       try {
-        let res = await fetch(endpoint, {
+        let res = await providerEndpointFetch(trackedKey?.provider ?? '', endpoint, {
           method: 'POST',
           headers: {
             'Authorization': `Bearer ${apiKey}`,
@@ -7507,7 +7543,7 @@ export async function streamOpenAICompatible(
           },
           signal: turnAbort.signal,
           body: buildPayload(targetModel, sendToolsThisRound)
-        });
+        }, trackedKey?.baseUrl);
 
         if (!res.ok) {
           const errorJson: unknown = await res.json().catch(() => null);
@@ -7552,7 +7588,7 @@ export async function streamOpenAICompatible(
               type: 'action',
               action: `⚡ ${targetModel} does not accept stream usage reporting — continuing with estimated usage.`,
             });
-            res = await fetch(endpoint, {
+            res = await providerEndpointFetch(trackedKey?.provider ?? '', endpoint, {
               method: 'POST',
               headers: {
                 'Authorization': `Bearer ${apiKey}`,
@@ -7561,7 +7597,7 @@ export async function streamOpenAICompatible(
               },
               signal: turnAbort.signal,
               body: buildPayload(targetModel, sendToolsThisRound)
-            });
+            }, trackedKey?.baseUrl);
           } else if (isToolsUnsupported) {
             toolsEnabled = false;
             const sysContent = typeof openAiMessages[0]?.content === 'string' ? openAiMessages[0].content : '';
@@ -7576,7 +7612,7 @@ The server will execute it immediately and send back the result so you can conti
               type: "action",
               action: `⚡ ${targetModel} switched to structured <tool_call> execution protocol...`
             });
-            res = await fetch(endpoint, {
+            res = await providerEndpointFetch(trackedKey?.provider ?? '', endpoint, {
               method: 'POST',
               headers: {
                 'Authorization': `Bearer ${apiKey}`,
@@ -7585,14 +7621,14 @@ The server will execute it immediately and send back the result so you can conti
               },
               signal: turnAbort.signal,
               body: buildPayload(targetModel, false)
-            });
+            }, trackedKey?.baseUrl);
           } else if (slugMatch && slugMatch[1] && slugMatch[1] !== targetModel && (!freeTierLoop || isFreeLaneModel(trackedKey?.id, slugMatch[1]))) {
             targetModel = slugMatch[1];
             sendEvent({
               type: "action",
               action: `Switching to available model: ${targetModel}...`
             });
-            res = await fetch(endpoint, {
+            res = await providerEndpointFetch(trackedKey?.provider ?? '', endpoint, {
               method: 'POST',
               headers: {
                 'Authorization': `Bearer ${apiKey}`,
@@ -7601,7 +7637,7 @@ The server will execute it immediately and send back the result so you can conti
               },
               signal: turnAbort.signal,
               body: buildPayload(targetModel, sendToolsThisRound)
-            });
+            }, trackedKey?.baseUrl);
           } else if (
             endpoint.includes('openrouter.ai') &&
             !/free-models-per-day/i.test(msg) &&
@@ -7614,7 +7650,7 @@ The server will execute it immediately and send back the result so you can conti
             const next = nextAfterFailure(targetModel, turnTask, 'openrouter');
             if (next) {
               switchModel(next.model, `OpenRouter provider error (${String(res.status)})`);
-              res = await fetch(endpoint, {
+              res = await providerEndpointFetch(trackedKey?.provider ?? '', endpoint, {
                 method: 'POST',
                 headers: {
                   'Authorization': `Bearer ${apiKey}`,
@@ -7623,7 +7659,7 @@ The server will execute it immediately and send back the result so you can conti
                 },
                 signal: turnAbort.signal,
                 body: buildPayload(targetModel, sendToolsThisRound)
-              });
+              }, trackedKey?.baseUrl);
             }
           } else if (
             trackedKey?.provider === 'freellmapi' &&
@@ -7636,7 +7672,7 @@ The server will execute it immediately and send back the result so you can conti
             const next = nextAfterFailure(targetModel, turnTask);
             if (next) {
               switchModel(next.model, `FreeLLMAPI error (${String(res.status)})`);
-              res = await fetch(endpoint, {
+              res = await providerEndpointFetch(trackedKey?.provider ?? '', endpoint, {
                 method: 'POST',
                 headers: {
                   'Authorization': `Bearer ${apiKey}`,
@@ -7645,12 +7681,12 @@ The server will execute it immediately and send back the result so you can conti
                 },
                 signal: turnAbort.signal,
                 body: buildPayload(targetModel, sendToolsThisRound)
-              });
+              }, trackedKey?.baseUrl);
             } else {
               const strategies = FREELLMAPI_AUTO_STRATEGIES.filter(m => m !== targetModel);
               if (strategies.length > 0) {
                 switchModel(strategies[round % strategies.length], 'FreeLLMAPI error — rotating auto strategy');
-                res = await fetch(endpoint, {
+                res = await providerEndpointFetch(trackedKey?.provider ?? '', endpoint, {
                   method: 'POST',
                   headers: {
                     'Authorization': `Bearer ${apiKey}`,
@@ -7659,7 +7695,7 @@ The server will execute it immediately and send back the result so you can conti
                   },
                   signal: turnAbort.signal,
                   body: buildPayload(targetModel, sendToolsThisRound)
-                });
+                }, trackedKey?.baseUrl);
               }
             }
           }
@@ -12541,7 +12577,7 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
   if (rawTargetUrl) {
     sendEvent({
       type: "action",
-      action: `🔍 Analyzing reference website: ${rawTargetUrl}...`
+      action: `🔍 Analyzing reference website: ${redactUrlForLog(rawTargetUrl)}...`
     });
   }
 
@@ -12579,6 +12615,33 @@ const bwCtx: ToolExecutionContext = { sessionId, pairingId: req.pairingId ?? nul
             // credential-stripped before it is handed to the Jina
             // reader proxy — a private/credentialed URL is refused,
             // never proxied.
+            // B17-M1: direct fetch FIRST (SSRF-gated); the Jina
+            // proxy is only a fallback, and a refusal for the
+            // target itself is final — never proxied around.
+            try {
+              const direct = await fetchAllowlisted(stripUrlCredentials(rawTargetUrl), {
+                headers: { 'Accept': 'text/html,text/plain,text/markdown,*/*' },
+                signal: AbortSignal.timeout(9000),
+                allowedPorts: [80, 443],
+              });
+              if (direct.ok) {
+                const cappedDirect = await readCappedBodyText(direct, REFERENCE_SCRAPE_MAX_BYTES);
+                const text = cappedDirect.text
+                  .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+                  .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+                  .replace(/<[^>]+>/g, ' ')
+                  .replace(/\s+/g, ' ')
+                  .trim();
+                if (text.length > 80) {
+                  return { ok: true, markdown: text.slice(0, REFERENCE_SCRAPE_MAX_CHARS), ...(cappedDirect.truncated ? { truncated: true } : {}) };
+                }
+              } else {
+                void direct.body?.cancel().catch(() => undefined);
+              }
+            } catch (directErr) {
+              if (isSsrfRefusal(directErr)) return { ok: false };
+              // otherwise fall through to the proxy fallback
+            }
             const jina = await jinaReaderUrl(rawTargetUrl);
             if ('refusal' in jina) return { ok: false };
             const jinaRes = await fetchAllowlisted(jina.url, {

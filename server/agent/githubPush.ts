@@ -8,7 +8,7 @@ import { constants as fsConstants } from 'fs';
 import path from 'path';
 import type { Octokit } from 'octokit';
 import { loadOctokit } from './lazyDeps.ts';
-import { getGitHubConnection, getGitHubToken, normalizePairingId } from './githubAuth.ts';
+import { normalizePairingId } from './githubAuth.ts';
 import { isOwnerPairing } from './pairingRegistry.ts';
 import { isArchiveExcludedBasename, isSecretDirName, isSecretPath } from './secretDenyList.ts';
 
@@ -135,6 +135,24 @@ export function sanitizeRepoPath(raw: string): string | null {
  * into Octokit ref templates ({+ref}) — a branch like
  * `x/../../tags/v1` or one with `..`/`~`/`^`/`:`/spaces must never
  * reach the API. Returns a refusal string or null. */
+/** B10-L1: one git branch-name validator shared by push/PR/actions.
+ * Mirrors git check-ref-format for refs/heads/<name>: no control
+ * chars, space, ~ ^ : ? * [ \, no .., @{, //, component starting
+ * with '.' or ending '.lock', no leading/trailing slash or dot,
+ * not '@'/'HEAD', no leading '-' (option-shaped). Legal '+', '@'
+ * (not leading @{), '_', ']' etc. are allowed. */
+export function isValidGitBranchName(name: string): boolean {
+  if (!name || name.length > 200) return false;
+  if (name === '@' || name === 'HEAD') return false;
+  if (name.startsWith('-') || name.startsWith('/') || name.endsWith('/') || name.endsWith('.')) return false;
+  if (/[\x00-\x20\x7f~^:?*[\\]/.test(name)) return false;
+  if (name.includes('..') || name.includes('@{') || name.includes('//')) return false;
+  for (const comp of name.split('/')) {
+    if (!comp || comp.startsWith('.') || comp.endsWith('.lock')) return false;
+  }
+  return true;
+}
+
 export function githubRefRefusal(owner: string, repo: string, branch?: string): string | null {
   if (!/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/.test(owner)) {
     return `Invalid GitHub owner "${owner}" — use the account/org login only.`;
@@ -142,12 +160,8 @@ export function githubRefRefusal(owner: string, repo: string, branch?: string): 
   if (!/^[A-Za-z0-9._-]{1,100}$/.test(repo) || repo === '.' || repo === '..' || repo.endsWith('.git')) {
     return `Invalid repository name "${repo}".`;
   }
-  if (branch !== undefined) {
-    if (!/^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/.test(branch)
-      || branch.includes('..') || branch.includes('//') || branch.endsWith('/')
-      || branch.endsWith('.lock') || branch.includes('@{')) {
-      return `Invalid branch name "${branch}".`;
-    }
+  if (branch !== undefined && !isValidGitBranchName(branch)) {
+    return `Invalid branch name "${branch}".`;
   }
   return null;
 }
@@ -160,16 +174,39 @@ export function githubRefRefusal(owner: string, repo: string, branch?: string): 
  * deliberately NOT matched — they are public by design and the
  * firebase.js/ts basenames are already excluded. */
 const KEY_MATERIAL_PATTERNS: RegExp[] = [
-  /-----BEGIN (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY-----/,
-  /\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}/,
-  /\bgh[pousr]_[A-Za-z0-9]{30,}/,
+  // B10-M2: aligned with keyScrub.ts shapes (bearer, gsk_, password
+  // assignments, AWS secret, ENCRYPTED/DSA keys, shorter ghp_).
+  /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----/,
+  /\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}/,
+  /\bgh[pousr]_[A-Za-z0-9]{10,}/,
   /\bgithub_pat_[A-Za-z0-9_]{20,}/,
   /\bAKIA[0-9A-Z]{16}\b/,
   /\bxox[baprs]-[A-Za-z0-9-]{10,}/,
+  /\bgsk_[A-Za-z0-9]{20,}/,
   /\bAIza[0-9A-Za-z_-]{35}\b(?![\s\S]{0,200}(?:authDomain|projectId|storageBucket))/,
+  /\bAuthorization\s*:\s*(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/i,
+  /\bBearer\s+[A-Za-z0-9._~+/=-]{16,}/,
+  /(?:aws_secret_access_key|aws_session_token)\s*[:=]\s*['"]?[A-Za-z0-9/+=]{16,}/i,
+  /(?:password|passwd|client_secret|api[_-]?key|access[_-]?token|auth[_-]?token|secret)\s*[:=]\s*['"][^'"\s]{8,}['"]/i,
+  /^(?:PASSWORD|PASSWD|CLIENT_SECRET|API_KEY|ACCESS_TOKEN|AUTH_TOKEN|SECRET|AWS_SECRET_ACCESS_KEY)\s*=\s*\S{8,}/im,
+  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/,
+  /\b(?:sbp_|sntrys_|whsec_|hf_|xai-|csk-|GOCSPX-)[A-Za-z0-9_-]{10,}/,
 ];
 export function containsKeyMaterial(text: string): boolean {
   return KEY_MATERIAL_PATTERNS.some((re) => re.test(text));
+}
+
+/** B10-M2: scan raw bytes / base64-decoded content. The isBinary
+ * flag and the NUL sniff are model/file-controlled, so neither may
+ * skip the scan: decode and scan the text view regardless. */
+export function containsKeyMaterialBytes(buf: Buffer): boolean {
+  return containsKeyMaterial(buf.toString('utf-8'));
+}
+export function containsKeyMaterialBase64(b64: string): boolean {
+  const clean = b64.replace(/\s+/g, '');
+  // Buffer.from never throws on garbage — validate the alphabet.
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(clean) || clean.length % 4 === 1) return true;
+  return containsKeyMaterialBytes(Buffer.from(clean, 'base64'));
 }
 
 function isBinaryPath(p: string, content: Buffer): boolean {
@@ -263,34 +300,14 @@ async function apiCall<T>(fn: () => Promise<T>, attempts = 3): Promise<T> {
  * lives in getGitHubToken, so every caller here inherits it). */
 export async function resolveGitHubToken(provided?: string, pairingId?: string | null): Promise<string> {
   if (provided) return provided;
-  // R2-P2-S06-L9: live-verify before resolving — a stored token
-  // revoked at GitHub (or stripped of `repo` scope) used to be
-  // handed to the push and fail mid-deploy, while the connection
-  // endpoint already said reconnect. getGitHubConnection /
-  // getGitHubToken carry the C1b gate: a null/malformed/revoked
-  // pairing verifies/resolves nothing (no legacy, no env).
-  const connection = await getGitHubConnection(pairingId ?? null);
-  if (connection.connected) {
-    const connected = await getGitHubToken(pairingId ?? null);
-    if (connected) return connected.token;
-  } else if (connection.error && /could not be reached|rate-limited/i.test(connection.error)) {
-    // GitHub unreachable OR rate-limiting (R2-P3-S06-L6): verification
-    // cannot tell — a rate-limit proves nothing about the token, and
-    // the env-token path already keeps its token in exactly that
-    // case. Hand the stored token to the push, which fails loudly
-    // if it is really unusable (same cannot-tell discipline as the
-    // env-token check). For a null/malformed pairing getGitHubToken
-    // still resolves nothing.
-    const connected = await getGitHubToken(pairingId ?? null);
-    if (connected) return connected.token;
-  } else if (connection.error) {
-    throw new Error(`GitHub is not connected. ${connection.error}`);
-  }
-  // R4-F4 + C1b: the GITHUB_TOKEN env var is owner-only (L-R2-10) —
-  // anyone else (including a null/malformed pairing) cannot use it,
-  // so do not offer it as an alternative. The message keeps the
-  // "GitHub is not connected" prefix the deploy catch maps to a
-  // setup-needed job.
+  // B10-M3: one live-verifying resolution (getGitHubTokenWithError
+  // falls through proven-dead slots and returns the verified token;
+  // a transient cannot-tell returns the stored token so the push
+  // fails loudly if it is really unusable).
+  const { getGitHubTokenWithError } = await import('./githubAuth.ts');
+  const resolved = await getGitHubTokenWithError(pairingId ?? null);
+  if (resolved.token) return resolved.token.token;
+  if (resolved.error) throw new Error(`GitHub is not connected. ${resolved.error}`);
   if (!isOwnerPairing(normalizePairingId(pairingId ?? null))) {
     throw new Error(
       'GitHub is not connected. Connect GitHub once with the "Connect GitHub" button (OAuth or PAT), then press Deploy again.',
@@ -328,7 +345,7 @@ export async function ensureRepo(
   octokit: Octokit,
   owner: string,
   repo: string,
-  isPrivate: boolean,
+  isPrivate: boolean | undefined,
   description?: string,
 ): Promise<string> {
   try {
@@ -336,7 +353,9 @@ export async function ensureRepo(
     // R2-H5: the old code returned the existing repo without checking its
     // visibility — a deploy that asked for a private repo silently pushed
     // to a public one (and vice versa). Refuse on mismatch.
-    if (typeof data.private === 'boolean' && data.private !== isPrivate) {
+    // B10-L3: omitted isPrivate means 'existing repo, any visibility'
+    // (private only decides creation), not 'must be public'.
+    if (isPrivate !== undefined && typeof data.private === 'boolean' && data.private !== isPrivate) {
       throw new Error(
         `Repo ${owner}/${repo} already exists as ${data.private ? 'private' : 'public'} but this deploy asked for ${isPrivate ? 'private' : 'public'} — pick a different repo name or match the existing visibility.`,
       );
@@ -371,7 +390,7 @@ export async function ensureRepo(
       const { data } = await apiCall(() =>
         octokit.rest.repos.createForAuthenticatedUser({
           name: repo,
-          private: isPrivate,
+          private: Boolean(isPrivate),
           description: description || 'Built with Nexus AI Studio',
           auto_init: false,
         }),
@@ -408,6 +427,8 @@ export async function pushFilesToGitHub(opts: {
   files: PushFileInput[];
   isPrivate?: boolean;
   description?: string;
+  /** B10-M1: per-user allowlist identity (Firestore allowedRepos). */
+  googleSub?: string | null;
 }): Promise<PushResult> {
   const branch = opts.branch || 'main';
   const repo = opts.repo;
@@ -444,7 +465,7 @@ export async function pushFilesToGitHub(opts: {
     }
     // Pass1 A10-M2: content scan for inline text (lazy files are
     // scanned at upload time below).
-    if (f.content !== undefined && !f.isBinary && containsKeyMaterial(f.content)) {
+    if (f.content !== undefined && (f.isBinary ? containsKeyMaterialBase64(f.content) : containsKeyMaterial(f.content))) {
       skipped.push(`${clean} (contains key material)`);
       continue;
     }
@@ -463,7 +484,24 @@ export async function pushFilesToGitHub(opts: {
   const Octokit = await loadOctokit();
   const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
   const owner = opts.owner || (await getGitHubLogin(token));
-  const repoUrl = await ensureRepo(octokit, owner, repo, Boolean(opts.isPrivate), opts.description);
+  // B10-M1: allowlist checked HERE, after owner resolution, so an
+  // omitted owner, github_create_repo-then-push, and the deploy
+  // push path cannot bypass it. Opt-in tightening preserved: only
+  // when an allowlist is configured (env and/or per-user doc).
+  {
+    const envList = (process.env.GITHUB_MCP_ALLOWED_REPOS || '').split(',').map((x) => x.trim().toLowerCase()).filter(Boolean);
+    let allowed = envList;
+    if (opts.googleSub) {
+      try {
+        const { resolveGitHubAllowedRepos } = await import('../mcp/servers/github.ts');
+        allowed = await resolveGitHubAllowedRepos(opts.googleSub);
+      } catch { allowed = envList; }
+    }
+    if (allowed.length > 0 && !allowed.includes(`${owner}/${repo}`.toLowerCase())) {
+      throw new Error(`Refusing GitHub push to ${owner}/${repo}: it is not in the GitHub allow-list. Add it in Keys → MCP Servers (GitHub) or GITHUB_MCP_ALLOWED_REPOS.`);
+    }
+  }
+  const repoUrl = await ensureRepo(octokit, owner, repo, opts.isPrivate, opts.description);
 
   // Base commit/tree (if the branch exists yet).
   let headSha: string | null = null;
@@ -549,8 +587,9 @@ export async function pushFilesToGitHub(opts: {
       const buf = lazy.buf;
       isBinary = isBinary ?? isBinaryPath(f.repoPath, buf);
       content = isBinary ? buf.toString('base64') : buf.toString('utf-8');
-      // Pass1 A10-M2: lazy files get the same key-material scan.
-      if (!isBinary && containsKeyMaterial(content)) {
+      // B10-M2: lazy files scanned on raw bytes regardless of the
+      // binary sniff (a NUL byte must not skip the scan).
+      if (containsKeyMaterialBytes(buf)) {
         skipped.push(`${f.repoPath} (contains key material)`);
         continue;
       }
@@ -653,7 +692,14 @@ export async function collectProjectDir(dir: string): Promise<{ files: PushFileI
       noteCapHit(rel);
       return;
     }
-    const entries = await fs.readdir(current, { withFileTypes: true });
+    let entries;
+    try {
+      entries = await fs.readdir(current, { withFileTypes: true });
+    } catch {
+      // B10-L9: one unreadable directory must not abort the collect.
+      skipped.push(`${rel || '.'} (unreadable directory)`);
+      return;
+    }
     for (const entry of entries) {
       // L5-cap: re-check the 500-file cap INSIDE the walk loop — the
       // entry-only check above let one readdir batch push far past 500.
@@ -672,6 +718,15 @@ export async function collectProjectDir(dir: string): Promise<{ files: PushFileI
       // project dir and are still served at runtime.
       if (isArchiveExcludedBasename(entry.name)) {
         skipped.push(`${relPath} (excluded: carries key material)`);
+        continue;
+      }
+      if (entry.isSymbolicLink()) {
+        // B10-L9: report dropped symlinks instead of silent loss.
+        skipped.push(`${relPath} (symlink skipped)`);
+        continue;
+      }
+      if (entry.name === '.gitmodules') {
+        skipped.push(`${relPath} (submodules are not collected)`);
         continue;
       }
       if (entry.isDirectory()) {
@@ -697,6 +752,17 @@ export async function collectProjectDir(dir: string): Promise<{ files: PushFileI
           skipped.push(`${relPath} (>1 MB)`);
           sizeSkippedPaths.add(relPath);
           continue;
+        }
+        if (size <= 1024) {
+          // B10-L9: LFS pointer files must not be pushed over real
+          // content; detect the pointer header on small files.
+          try {
+            const head = await fs.readFile(abs, 'utf-8');
+            if (head.startsWith('version https://git-lfs.github.com/spec/')) {
+              skipped.push(`${relPath} (Git LFS pointer, content not collected)`);
+              continue;
+            }
+          } catch { /* unreadable handled by stat path above */ }
         }
         if (totalBytes + size > COLLECT_MAX_TOTAL_BYTES) {
           skipped.push(`${relPath} (over ${String(COLLECT_MAX_TOTAL_BYTES / (1024 * 1024))} MB deploy budget)`);

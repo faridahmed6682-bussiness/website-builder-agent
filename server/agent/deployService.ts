@@ -561,7 +561,9 @@ function stringField(value: unknown, key: string): string | undefined {
 }
 
 async function triggerRenderHook(hookUrl: string): Promise<{ deployId?: string }> {
-  const res = await fetch(hookUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', signal: AbortSignal.timeout(30_000) });
+  // B17-M5/L3: hook URL is env-configured and may carry a key in
+  // the query — never follow a redirect with it.
+  const res = await fetch(hookUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', redirect: 'manual', signal: AbortSignal.timeout(30_000) });
   const { text } = await readCappedBodyText(res, 64 * 1024);
   if (!res.ok) throw new Error(`Render deploy hook failed (HTTP ${String(res.status)}): ${scrubKeyMaterial(text).slice(0, 200)}`);
   let body: unknown = {};
@@ -1604,6 +1606,8 @@ export function startDeploy(opts: {
    * and Render trigger — runs under that pairing; no other pairing's
    * token is ever consulted. */
   pairingId?: string | null;
+  /** B10-M1: per-user GitHub allowlist identity for the push. */
+  googleSub?: string | null;
 }): Promise<DeployJob> {
   // R2-H9: a deploy for the same (pairing, repo, branch) that is still
   // running is returned instead of started again — the Deploy button
@@ -1759,6 +1763,7 @@ export function startDeploy(opts: {
         message: opts.commitMessage || `Deploy site from Nexus AI Studio (${new Date().toISOString().slice(0, 10)})`,
         files,
         isPrivate: opts.isPrivate,
+        googleSub: opts.googleSub ?? null,
       });
       // M-s09: the push guard can withhold files collectProjectDir
       // collected (e.g. a `secret` path segment) — count those too,
@@ -2057,6 +2062,7 @@ export function startDeploy(opts: {
             try {
               const probe = await globalThis.fetch(url, { signal: AbortSignal.timeout(10000) });
               probeStatus = probe.status;
+              void probe.body?.cancel().catch(() => undefined); // B17-L3
             } catch {
               probeStatus = null;
             }

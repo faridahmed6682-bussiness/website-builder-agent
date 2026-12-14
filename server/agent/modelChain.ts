@@ -954,6 +954,7 @@ async function fetchFreeLLMAPI(): Promise<string[]> {
   const apiKey = process.env.FREE_LLM_API_KEY || '';
   if (!baseUrl || !apiKey) return [];
   const res = await fetch(`${baseUrl}/models`, {
+    redirect: 'manual',
     headers: { Authorization: `Bearer ${apiKey}` },
     signal: AbortSignal.timeout(20000),
   });
@@ -993,6 +994,7 @@ export async function fetchGeminiModels(apiKey: string): Promise<string[]> {
   for (let page = 0; page < 10; page++) {
     const url = `https://generativelanguage.googleapis.com/v1beta/models?pageSize=100${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`;
     const res = await fetch(url, {
+      redirect: 'manual',
       headers: { Accept: 'application/json', 'x-goog-api-key': apiKey },
       signal: AbortSignal.timeout(20000),
     });
