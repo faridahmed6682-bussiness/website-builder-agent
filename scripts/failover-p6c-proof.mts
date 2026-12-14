@@ -161,7 +161,7 @@ knownHolders.add(holder2);
 const keys2 = await assignDistinctKeys(3, holder2, 'p6c-proof-owner');
 for (const k of keys2) keyById.set(k.id, k);
 const failingCoder = async (o: { user: string; pinKeyId?: string }) => {
-  if (o.user.includes('projects/styles.css')) throw new Error('stub coder boom');
+  if (o.user.includes('styles.css')) throw new Error('stub coder boom');
   return stubCoder(o);
 };
 const result2 = await runParallelCoders({

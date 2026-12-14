@@ -254,8 +254,9 @@ const strictFor = (files: string[], bodies: Record<string, string>): string => f
 
   check('Gap-C (a/run): the scaffold coder prompt in the live run names the session target', () => {
     assert.strictEqual(calls.length, 2, `exactly 2 coder calls expected, got ${String(calls.length)}`);
-    assert.ok(calls[0].user.includes(`- ${PKG_TARGET}`), 'scaffold prompt must name projects/session_de30/package.json');
-    assert.ok(!calls[0].user.split('\n').some((l) => l.trim() === '- package.json'), 'scaffold prompt must not name bare package.json');
+    const scaffoldCall = calls.find((c) => c.user.includes('package.json'));
+    assert.ok(scaffoldCall?.user.includes(`- ${PKG_TARGET}`), 'scaffold prompt must name projects/session_de30/package.json');
+    assert.ok(!scaffoldCall?.user.split('\n').some((l) => l.trim() === '- package.json'), 'scaffold prompt must not name bare package.json');
   });
   check('Gap-C (c): mergePart writes projects/<session>/package.json to disk with the emitted content', () => {
     assert.ok(result.writtenFiles.includes(PKG_TARGET), `writtenFiles must include ${PKG_TARGET}, got ${JSON.stringify(result.writtenFiles)}`);

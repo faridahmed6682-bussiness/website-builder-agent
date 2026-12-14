@@ -628,7 +628,9 @@ const KS_ORCH = 'AIzaFAKEKEYSTATEORCH';
   await disableKey('gemini', 'AIzaFAKEKEYONE', 'gate test disable');
   await disableKey('gemini', 'AIzaFAKEKEYTWO', 'gate test disable');
   await disableKey('groq', 'gsk_FAKEGROQKEY', 'gate test disable');
-  const gateAllDisabled = await hasAnyRouterKey();
+  const { registerPairing: registerFailoverOwner } = await import('../server/agent/pairingRegistry.ts');
+  registerFailoverOwner('failover-proof-owner');
+  const gateAllDisabled = await hasAnyRouterKey(undefined, 'failover-proof-owner');
   ok('gate: all-disabled pool fails hasAnyRouterKey', () => {
     assert.equal(gateAllDisabled, false, 'disabled pool must fail the gate');
   });
@@ -644,7 +646,7 @@ const KS_ORCH = 'AIzaFAKEKEYSTATEORCH';
     assert.equal(gateErr.code, KEYS_UNSELECTABLE_CODE, `expected code ${KEYS_UNSELECTABLE_CODE}, got ${String(gateErr.code)}`);
   });
   await enableKey('gemini', 'AIzaFAKEKEYTWO');
-  const gateOneLive = await hasAnyRouterKey();
+  const gateOneLive = await hasAnyRouterKey(undefined, 'failover-proof-owner');
   ok('gate: re-enabling one key passes hasAnyRouterKey again', () => {
     assert.equal(gateOneLive, true, 'one live key must pass the gate');
   });

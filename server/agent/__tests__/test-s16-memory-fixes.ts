@@ -383,7 +383,7 @@ await checkAsync('F8: a claim during a hung hydrate does not roll back the cloud
         const stored = ref.docPath ? cloudStore.get(ref.docPath) : undefined;
         if (stored) return { exists: true, data: () => stored };
         if (ref.docPath?.endsWith('/session-owners')) {
-          return { exists: true, data: () => ({ updatedAtMs: Date.now() + 60_000, schemaVersion: 1, version: 1, data: { other: { owner: 'legacy', createdAt: 1 } } }) };
+          return { exists: true, data: () => ({ updatedAtMs: Date.now() + 60_000, schemaVersion: 1, version: 0, data: { other: { owner: 'legacy', createdAt: 1 } } }) };
         }
         return { exists: false, data: () => null };
       },
@@ -439,7 +439,7 @@ await checkAsync('F8: a claim during a hung hydrate does not roll back the cloud
       data: { other: { owner: 'legacy', createdAt: 1 } },
     }),
   });
-  for (const docId of ['cookie-store-owners', 'pairings', 'live-session-owners']) {
+  for (const docId of ['cookie-store-owners', 'pairings', 'live-session-owners', 'background-jobs', 'browse-jobs']) {
     release(docId, { exists: false, data: () => null });
   }
   const result = await initP;

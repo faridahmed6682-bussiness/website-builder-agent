@@ -419,6 +419,8 @@ export interface StartAntigravityTaskOptions {
 
 const sleep = (ms: number) =>
   new Promise<void>((resolve) => setTimeout(resolve, ms));
+const unrefSleep = (ms: number) =>
+  new Promise<void>((resolve) => { const t = setTimeout(resolve, ms); t.unref?.(); });
 /** A18-M2/L2: cleanup must not hold abort/timeout rejection hostage. */
 async function boundedCleanup(work: Promise<unknown>, ms = 5000): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -729,7 +731,7 @@ export async function startAntigravityTask(
 
   const client = await raceWithAbort(Promise.race([
     Promise.resolve(clientFactory(apiKey)),
-    sleep(Math.max(1, timeoutMs - (Date.now() - startedAt))).then(() => { throw new Error(`Antigravity client creation timed out after ${String(timeoutMs)}ms`); }),
+    unrefSleep(Math.max(1, timeoutMs - (Date.now() - startedAt))).then(() => { throw new Error(`Antigravity client creation timed out after ${String(timeoutMs)}ms`); }),
   ]), signal);
   // NOTE: the SDK types AntigravityAgentConfig.max_total_tokens as a string
   // (int64 wire format); the brief's "<number>" is sent as String(budget).
