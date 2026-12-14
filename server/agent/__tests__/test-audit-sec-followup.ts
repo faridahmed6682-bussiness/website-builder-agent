@@ -404,7 +404,7 @@ await check('F1: a failed hash-file write leaves the legacy chat file intact (sa
   // legacy file — so the turn runs against the only copy.
   const hashPath = path.join(chatsDir(), `${memory.chatFileStem(sessionId)}.json`);
   await fs.promises.mkdir(hashPath);
-  await memory.saveChatTurn(sessionId, 'new turn', 'new reply');
+  await assert.rejects(memory.saveChatTurn(sessionId, 'new turn', 'new reply'));
   assert.ok(fs.existsSync(legacyFile), 'a failed hash-file write must NOT delete the legacy file — it is the only copy of the chat');
   assert.equal(await fs.promises.readFile(legacyFile, 'utf-8'), legacyBody, 'the legacy file must be byte-identical (the failed turn wrote nothing over it)');
   // Unblock and retry: the turn now lands in the hash file and the
@@ -422,7 +422,7 @@ await check('F1: a failed hash-file write leaves the legacy chat file intact (up
   await fs.promises.writeFile(legacyFile, legacyBody, 'utf-8');
   const hashPath = path.join(chatsDir(), `${memory.chatFileStem(sessionId)}.json`);
   await fs.promises.mkdir(hashPath);
-  await memory.updateChatSummary(sessionId, 'a summary', 1);
+  await assert.rejects(memory.updateChatSummary(sessionId, 'a summary', 1));
   assert.ok(fs.existsSync(legacyFile), 'a failed hash-file write must NOT delete the legacy file');
   assert.equal(await fs.promises.readFile(legacyFile, 'utf-8'), legacyBody, 'the legacy file must be byte-identical');
   await fs.promises.rm(hashPath, { recursive: true });
@@ -505,14 +505,16 @@ await check('L2: trust proxy is set so the pair throttle keys on the real client
   assert.ok(src.includes('ip:${req.ip'), 'the pair throttle still keys on req.ip (now the real client IP)');
 });
 await check('L4: both rejectUpgrade implementations end the socket instead of write+destroy', async () => {
-  for (const rel of ['server/agent/liveScreencastProxy.ts', 'server/agent/voiceLive.ts']) {
-    const src = await readRepo(rel);
-    const idx = src.indexOf('function rejectUpgrade(');
-    assert.ok(idx >= 0, `${rel} must define rejectUpgrade`);
-    const body = src.slice(idx, src.indexOf('\n}\n', idx));
-    assert.ok(body.includes('socket.end('), `${rel} rejectUpgrade must flush with socket.end`);
-    assert.ok(!body.includes('socket.destroy()'), `${rel} rejectUpgrade must not destroy the socket before the flush`);
-  }
+  const proxySrc = await readRepo('server/agent/liveScreencastProxy.ts');
+  const idx = proxySrc.indexOf('function rejectUpgrade(');
+  assert.ok(idx >= 0, 'liveScreencastProxy must define rejectUpgrade');
+  const body = proxySrc.slice(idx, proxySrc.indexOf('\n}\n', idx));
+  assert.ok(body.includes('socket.end('), 'rejectUpgrade must flush with socket.end');
+  assert.ok(!body.includes('socket.destroy()'), 'rejectUpgrade must not destroy the socket before the flush');
+  // Pass1 A08: voice rejections are accepted upgrades with a coded
+  // pre-close error (rejectCoded), never a bare write+destroy.
+  const voiceSrc = await readRepo('server/agent/voiceLive.ts');
+  assert.ok(voiceSrc.includes('const rejectCoded ='), 'voiceLive must reject via coded pre-close errors');
 });
 
 // ---------------------------------------------------------------- summary

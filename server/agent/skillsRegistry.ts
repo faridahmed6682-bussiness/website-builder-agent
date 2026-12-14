@@ -8055,6 +8055,7 @@ const BENGALI_CORE_TRIGGERS: Record<string, string[]> = {
   'applet-seo': ['এসইও', 'গুগলে আসবে'],
   'image-generation': ['ছবি বানাও', 'ছবি তৈরি', 'ব্যানার'],
   'bd-business-frontend': ['বুকিং', 'সেলুন', 'ব্যবসা', 'booking'],
+  'bd-blog-frontend': ['ব্লগ', 'blog'],
 };
 for (const skill of CODING_SKILLS_REGISTRY) {
   skill.triggers = [...new Set(skill.triggers.map((t) => t.trim()).filter(Boolean))]

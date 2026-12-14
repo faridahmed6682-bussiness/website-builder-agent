@@ -2221,7 +2221,7 @@ export async function runParallelCoders(opts: {
         activeCoders.add(i);
         partStartedAt.set(i, s);
         emitCoderStep(i, coderLaunchLabel(i), 'running', withGroup(renderFileSummary(i), keyForPart(i)?.group));
-        const userPrompt = coderUserPrompt(opts.task, partArchitectures[i], i, n, part, await readExistingSeeds(part.files));
+        const userPrompt = coderUserPrompt(opts.task, partArchitectures[i], i, n, { ...part, files: part.files.map(sessionTargetFile) }, await readExistingSeeds(part.files));
         try {
           const callRes = await coderFn({
             system: CODER_SYSTEM,
@@ -2625,7 +2625,7 @@ export async function runParallelCoders(opts: {
         // is one (an Aider SEARCH miss tells the retry exactly which
         // SEARCH text to fix); otherwise the parser diagnosis.
         const hint = retryableErrorByPart[i] ?? (diagnosis ? diagnosis.hint : 'coder call failed');
-        const userPrompt = coderRetryPrompt(opts.task, partArchitectures[i], i, n, retryPart, hint, await readExistingSeeds(retryFiles));
+        const userPrompt = coderRetryPrompt(opts.task, partArchitectures[i], i, n, { ...retryPart, files: retryPart.files.map(sessionTargetFile) }, hint, await readExistingSeeds(retryFiles));
         // Cheap-chain CHAT retry (retryCoderFn) — never a second
         // Antigravity interaction, even when the first attempt ran on
         // Antigravity.

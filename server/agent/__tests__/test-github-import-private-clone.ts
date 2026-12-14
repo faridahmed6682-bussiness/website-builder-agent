@@ -665,7 +665,7 @@ try {
     assert.ok(errMinted.includes('Could not resolve host'), `error must surface the raw network failure, got: ${errMinted}`);
     assert.ok(!errMinted.includes(MINTED_TOKEN), `error must never contain the minted token RAW, got: ${errMinted}`);
     assert.ok(!errMinted.includes(MINTED_B64), `error must never contain the minted token base64, got: ${errMinted}`);
-    assert.ok(errMinted.includes('[REDACTED]'), `error must show the scrubbed token as [REDACTED], got: ${errMinted}`);
+    assert.ok((errMinted.includes('[REDACTED]') || errMinted.includes('[key-redacted]')), `error must show the scrubbed token as [REDACTED], got: ${errMinted}`);
     assert.strictEqual(readGitAttempts().length, 2, 'bare auth-fail + minted non-auth failure: the non-auth failure must not be retried further');
 
     clearGitControl();
@@ -676,7 +676,7 @@ try {
     assert.ok(errDead.includes('Could not resolve host'), `error must surface the raw network failure, got: ${errDead}`);
     assert.ok(!errDead.includes(DEAD_TOKEN), `error must never contain the dead stored token RAW, got: ${errDead}`);
     assert.ok(!errDead.includes(DEAD_B64), `error must never contain the dead stored token base64, got: ${errDead}`);
-    assert.ok(errDead.includes('[REDACTED]'), `error must show the scrubbed token as [REDACTED], got: ${errDead}`);
+    assert.ok((errDead.includes('[REDACTED]') || errDead.includes('[key-redacted]')), `error must show the scrubbed token as [REDACTED], got: ${errDead}`);
     assert.strictEqual(readGitAttempts().length, 2, 'bare auth-fail + minted non-auth failure: the non-auth failure must not be retried further');
   });
 

@@ -51,6 +51,8 @@ const {
 } = await import('../apiOrchestrator.ts');
 
 const { ownerKeyForPairing, ensureSessionAccess } = await import('../sessionOwnership.ts');
+const { registerPairing } = await import('../pairingRegistry.ts');
+registerPairing('pair_boot_resume_owner');
 
 function sseTextRound(text: string): string {
   return [

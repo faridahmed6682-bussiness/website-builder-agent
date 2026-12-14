@@ -173,7 +173,7 @@ console.log('ERR-M4 — Antigravity timeouts:');
 await check('poll get, snapshot download, tar and factory are all bounded', async () => {
   const src = await readRepo('server/agent/antigravity.ts');
   assert.ok(src.includes('POLL_GET_TIMEOUT_MS = 30000'), 'poll GET timeout constant must exist');
-  assert.ok(src.includes('get(interactionId, undefined, { timeout: POLL_GET_TIMEOUT_MS })'), 'the poll GET must pass its timeout in the options arg');
+  assert.ok(src.includes('get(interactionId, undefined, { timeout: Math.max(1, Math.min(POLL_GET_TIMEOUT_MS,'), 'the poll GET must pass its timeout in the options arg');
   // R2-P3-S20: the download timeout is also capped by the run's
   // remaining budget and combined with the caller signal.
   assert.ok(src.includes('Math.max(1, Math.min(SNAPSHOT_DOWNLOAD_TIMEOUT_MS, remainingMs()))'), 'the snapshot download must carry an abort signal capped by the remaining budget');

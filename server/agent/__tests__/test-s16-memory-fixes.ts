@@ -169,6 +169,13 @@ class FakeFirestore {
   collection(name: string): FakeCollection {
     return new FakeCollection(this.store, name, this.flags);
   }
+
+  async runTransaction<T>(fn: (tx: { get: (ref: FakeRef) => Promise<unknown>; set: (ref: FakeRef, data: Record<string, unknown>, opts?: { merge?: boolean }) => void }) => Promise<T>): Promise<T> {
+    return fn({
+      get: (ref) => ref.get(),
+      set: (ref, data, opts) => { void ref.set(data, opts); },
+    });
+  }
 }
 
 const failures: string[] = [];
@@ -371,12 +378,24 @@ await checkAsync('F8: a claim during a hung hydrate does not roll back the cloud
   const pending = new Map<string, (snap: unknown) => void>();
   const cloudStore = new Map<string, unknown>();
   const deferredDb = {
+    runTransaction: async (fn: (tx: unknown) => Promise<unknown>) => fn({
+      get: async (ref: { docPath?: string }) => {
+        const stored = ref.docPath ? cloudStore.get(ref.docPath) : undefined;
+        if (stored) return { exists: true, data: () => stored };
+        if (ref.docPath?.endsWith('/session-owners')) {
+          return { exists: true, data: () => ({ updatedAtMs: Date.now() + 60_000, schemaVersion: 1, version: 1, data: { other: { owner: 'legacy', createdAt: 1 } } }) };
+        }
+        return { exists: false, data: () => null };
+      },
+      set: (ref: { set: (d: Record<string, unknown>) => Promise<void> }, data: Record<string, unknown>) => { void ref.set(data); },
+    }),
     collection: (_name: string) => ({
       doc: (_uid: string) => ({
         collection: (_coll: string) => ({
           doc: (docId: string) => {
             const docPath = `nexus_users/test-uid/serverState/${docId}`;
             return {
+              docPath,
               get: (): Promise<unknown> =>
                 new Promise((resolve) => {
                   pending.set(docPath, resolve);

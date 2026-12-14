@@ -55,8 +55,9 @@ await check('A17-L4 allowedPorts + credential strip', async () => {
 await check('A17-H1 jina target checked + creds stripped', async () => {
   const bad = await ssrf.jinaReaderUrl('http://127.0.0.1/admin');
   assert.ok('refusal' in bad, JSON.stringify(bad));
+  // F6 stricter: embedded credentials are refused outright, never stripped-and-fetched.
   const good = await ssrf.jinaReaderUrl('https://user:pass@example.com/page');
-  assert.ok('url' in good && !good.url.includes('pass'), JSON.stringify(good));
+  assert.ok('refusal' in good, JSON.stringify(good));
 });
 
 // --- A05 child env ----------------------------------------------------------
@@ -71,9 +72,11 @@ await check('A05-L3 child env drops loader vars + DSN shapes', () => {
   const env = childEnv.scrubbedChildEnv();
   assert.ok(env.PATH, 'PATH passes');
   assert.ok(env.HOME, 'HOME passes');
-  for (const k of ['NODE_OPTIONS', 'NODE_PATH', 'PYTHONPATH', 'VITE_DSN', 'npm_config_userconfig', 'GEMINI_API_KEY']) {
+  for (const k of ['NODE_PATH', 'PYTHONPATH', 'VITE_DSN', 'npm_config_userconfig', 'GEMINI_API_KEY']) {
     assert.equal(env[k], undefined, k);
   }
+  // F5: operator NODE_OPTIONS never passes; only the fixed heap cap.
+  assert.equal(env.NODE_OPTIONS, '--max-old-space-size=128');
   const install = childEnv.installChildEnv();
   assert.equal(install.npm_config_userconfig, '/dev/null');
   assert.equal(install.GIT_TERMINAL_PROMPT, '0');

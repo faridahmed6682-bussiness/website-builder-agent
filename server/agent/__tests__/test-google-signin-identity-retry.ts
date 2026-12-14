@@ -400,7 +400,7 @@ async function main(): Promise<void> {
       const verifyAt = routeText.indexOf('verifyFirebaseIdToken(idToken)');
       // R2-P2-S07-M2: the mint forces a fresh id when the presented
       // pairing was revoked — pin that exact call, not the old bare one.
-      const mintAt = routeText.indexOf('if (!pairingId) pairingId = setPairingIdCookie(req, res, { forceNew: presentedRevoked });');
+      const mintAt = routeText.indexOf('if (!pairingId) pairingId = setPairingIdCookie(req, res, { forceNew: presentedRevoked || accountSwitch });');
       assert.ok(verifyAt !== -1 && mintAt !== -1, 'route must verify and mint (forceNew when the presented pairing was revoked)');
       assert.ok(verifyAt < mintAt, 'verification must precede the pairing-cookie mint so a failed sign-in leaves no fresh pairing id');
       assert.ok(routeText.includes('storeFirebaseIdentity(pairingId, profile)'), 'verified profile must be stored under the minted pairing');

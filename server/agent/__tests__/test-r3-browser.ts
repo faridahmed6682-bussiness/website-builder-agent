@@ -458,7 +458,7 @@ await check('M2 static: browse_resume checks session ownership before harvesting
   assert.ok(checkAt >= 0, 'execBrowseResume must check canAccessLiveSession');
   assert.ok(fn.includes('const callerKey = ownerKeyForPairing(execCtx?.pairingId ?? null);'), 'the check must use the turn pairing as the caller key');
   assert.ok(checkAt < fn.indexOf('getLiveSessionCookies(sessionId)'), 'the ownership check must run BEFORE the harvest');
-  assert.ok(fn.includes("এই লাইভ ব্রাউজার সেশনটি অন্য ব্রাউজারের"), 'a foreign session must get the standard refusal');
+  assert.ok(fn.includes('belongs to another browser'), 'a foreign session/job must get the standard refusal');
 });
 
 // ---------------------------------------------------------------------------

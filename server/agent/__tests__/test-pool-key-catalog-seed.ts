@@ -171,7 +171,7 @@ async function main(): Promise<void> {
       const verifyAt = serverText.indexOf('const profile = await verifyFirebaseIdToken(idToken);');
       // R2-P2-S07-M2: a revoked presented pairing mints a FRESH id
       // (forceNew) instead of re-storing identity under the dead id.
-      const mintAt = serverText.indexOf('if (!pairingId) pairingId = setPairingIdCookie(req, res, { forceNew: presentedRevoked });');
+      const mintAt = serverText.indexOf('if (!pairingId) pairingId = setPairingIdCookie(req, res, { forceNew: presentedRevoked || accountSwitch });');
       assert.ok(verifyAt !== -1, 'sign-in must verify the Firebase ID token first');
       assert.ok(mintAt !== -1, 'sign-in must mint a pairing id when the browser presents none (pairing via /api/auth/pair is dead since the lock removal), forcing a fresh id when the presented pairing was revoked');
       assert.ok(
