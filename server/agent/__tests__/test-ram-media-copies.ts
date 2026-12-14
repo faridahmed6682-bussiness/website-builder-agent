@@ -364,13 +364,13 @@ await check('server twin: parseOrchestratedChatRequest strips data-URL imageUrls
       { role: 'user', parts: [{ text: 'hi' }], imageUrl: dataUrl },
       { role: 'model', parts: [{ text: 'yo' }], imageUrl: '/generated/x.png' },
     ],
-    imageBase64: 'BBBB',
+    imageBase64: '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////2wBDAf//////////////////////////////////////////////////////////////////////////////////////wAARCAABAAEDASIAAhEBAxEB/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/xAAUAQEAAAAAAAAAAAAAAAAAAAAA/8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAwDAQACEQMRAD8AvwH/2Q==',
     imageMime: 'image/jpeg',
   });
   const msgs = parsed.messages as Array<Record<string, unknown>>;
   assert.strictEqual(msgs[0].imageUrl, 'attached-image', 'old clients cannot pin the duplicate either');
   assert.strictEqual(msgs[1].imageUrl, '/generated/x.png');
-  assert.strictEqual(parsed.imageBase64, 'BBBB', 'the one real vision copy still arrives');
+  assert.ok(typeof parsed.imageBase64 === 'string' && parsed.imageBase64.startsWith('/9j/'), 'the one real vision copy still arrives (Pass2 B16-M6: magic-checked)');
 });
 
 // ---------------------------------------------------------------------------

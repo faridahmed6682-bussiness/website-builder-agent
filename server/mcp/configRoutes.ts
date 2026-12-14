@@ -701,6 +701,17 @@ function errorMessage(err: unknown): string {
   return scrubKeyMaterial(err instanceof Error && err.message ? err.message : 'Request failed.');
 }
 
+function errorStatus(e: unknown): number {
+  const rec = (typeof e === 'object' && e !== null ? e : {}) as Record<string, unknown>;
+  const declared = typeof rec.status === 'number' ? rec.status
+    : typeof rec.statusCode === 'number' ? rec.statusCode : undefined;
+  if (declared && declared >= 400 && declared < 600) return declared;
+  const msg = e instanceof Error ? e.message : '';
+  if (/not found|no such|does not exist/i.test(msg)) return 404;
+  if (/invalid|must be|required|too (large|long|many)|exceeds|malformed/i.test(msg)) return 400;
+  return 500;
+}
+
 export function registerMcpConfigRoutes(app: Express): void {
   app.get('/api/mcp/config', (req: Request, res: Response) => {
     void (async () => {
@@ -729,7 +740,7 @@ export function registerMcpConfigRoutes(app: Express): void {
         }
         res.json({ servers });
       } catch (err) {
-        res.status(500).json({ error: errorMessage(err) });
+        res.status(errorStatus(err)).json({ error: errorMessage(err) });
       }
     })();
   });
@@ -1030,7 +1041,7 @@ export function registerMcpConfigRoutes(app: Express): void {
         const status = await serverStatus(identity.uid, serverId, githubConnected);
         res.json({ success: true, server: status });
       } catch (err) {
-        res.status(500).json({ error: errorMessage(err) });
+        res.status(errorStatus(err)).json({ error: errorMessage(err) });
       }
     })();
   });

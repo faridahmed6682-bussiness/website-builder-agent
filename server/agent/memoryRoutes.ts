@@ -19,6 +19,18 @@ function errorMessage(e: unknown): string {
   return scrubKeyMaterial(e instanceof Error && e.message ? e.message : 'Request failed.');
 }
 
+/** B23-L3: validation/not-found throws are client errors, not 500. */
+function errorStatus(e: unknown): number {
+  const rec = (typeof e === 'object' && e !== null ? e : {}) as Record<string, unknown>;
+  const declared = typeof rec.status === 'number' ? rec.status
+    : typeof rec.statusCode === 'number' ? rec.statusCode : undefined;
+  if (declared && declared >= 400 && declared < 600) return declared;
+  const msg = e instanceof Error ? e.message : '';
+  if (/not found|no such|does not exist/i.test(msg)) return 404;
+  if (/invalid|must be|required|too (large|long|many)|exceeds|malformed/i.test(msg)) return 400;
+  return 500;
+}
+
 export function registerMemoryRoutes(app: Express): void {
   app.get('/api/memory/status', (req: Request, res: Response) => {
     void (async () => {
@@ -27,7 +39,7 @@ export function registerMemoryRoutes(app: Express): void {
         // second pairing never sees the owner's fact counts.
         res.json(await getStatus(ownerKeyForPairing(resolvePairingId(req))));
       } catch (e) {
-        res.status(500).json({ error: errorMessage(e) });
+        res.status(errorStatus(e)).json({ error: errorMessage(e) });
       }
     })();
   });
@@ -54,7 +66,7 @@ export function registerMemoryRoutes(app: Express): void {
         const status = await getStatus(ownerKey);
         res.json({ down, up, lastSyncAtMs: status.lastSyncAtMs, mode: status.mode });
       } catch (e) {
-        res.status(500).json({ error: errorMessage(e) });
+        res.status(errorStatus(e)).json({ error: errorMessage(e) });
       }
     })();
   });

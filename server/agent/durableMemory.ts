@@ -41,6 +41,7 @@ import { claimSession, filterOwnedSessionIds, getSessionOwner, isOwnerKey, owner
 import { chatWriteLockKey, parseStoredChat, serialiseChatWithinBudget, trimUserMemoryToBudget, withMemoryWriteLock } from './memory.ts';
 import { getOwnerPairingIds } from './pairingRegistry.ts';
 import { atomicWriteFile } from './atomicFile.ts';
+import { scrubKeyMaterial } from './keyScrub.ts';
 
 // ---------------------------------------------------------------------------
 // Shapes (verbatim app shapes — docs/CHAT_AGENT_SITE.md)
@@ -695,7 +696,7 @@ function toIdentityDoc(data: Record<string, unknown>, uid: string): IdentityDoc 
         .filter((s) => Boolean(s) && typeof s === 'object' && typeof s.summary === 'string')
         .map((s) => ({
           conversationId: typeof s.conversationId === 'string' ? s.conversationId : '',
-          summary: String(s.summary),
+          summary: scrubKeyMaterial(String(s.summary)),
           summarizedUpToMs: num(s.summarizedUpToMs),
           summarizedTurnCount: num(s.summarizedTurnCount),
           updatedAtMs: num(s.updatedAtMs),

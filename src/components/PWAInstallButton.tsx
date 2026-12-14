@@ -88,7 +88,7 @@ export const PWAInstallButton: React.FC = () => {
         ref={triggerRef}
         onClick={() => { void handleInstallClick(); }}
         className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1 sm:py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-full sm:rounded-xl text-[11px] font-semibold transition-all shadow-md shadow-emerald-600/20 cursor-pointer flex-shrink-0"
-        title="মোবাইলে Nexus AI অ্যাপ ইন্সটল করুন"
+        title="মোবাইলে Nexus AI অ্যাপ ইনস্টল করুন"
       >
         <Download className="w-3.5 h-3.5" />
         <span className="hidden sm:inline">Install App</span>
@@ -111,7 +111,7 @@ export const PWAInstallButton: React.FC = () => {
                   <Smartphone className="w-4 h-4" />
                 </div>
                 <div>
-                  <h3 className="text-sm font-bold text-white">{isIOS || isMobile ? 'মোবাইলে অ্যাপ ইন্সটল করুন' : 'কম্পিউটারে অ্যাপ ইন্সটল করুন'}</h3>
+                  <h3 className="text-sm font-bold text-white">{isIOS || isMobile ? 'মোবাইলে অ্যাপ ইনস্টল করুন' : 'কম্পিউটারে অ্যাপ ইনস্টল করুন'}</h3>
                   <p className="text-[11px] text-slate-400">Nexus AI PWA App</p>
                 </div>
               </div>
@@ -127,11 +127,11 @@ export const PWAInstallButton: React.FC = () => {
 
             {isIOS ? (
               <div className="space-y-2.5 text-xs text-slate-300 leading-relaxed">
-                <p className="text-slate-200 font-medium">iPhone / iPad (Safari) থেকে ইন্সটল করতে:</p>
+                <p className="text-slate-200 font-medium">iPhone / iPad (Safari) থেকে ইনস্টল করতে:</p>
                 <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 space-y-2">
                   <div className="flex items-center gap-2">
                     <Share className="w-4 h-4 text-sky-400 flex-shrink-0" />
-                    <span>১. Safari-র নিচে বা উপরে <strong>Share</strong> বাটনে চাপুন।</span>
+                    <span>১. Safari-র নিচে বা উপরে <strong>Share</strong> বোতামে চাপুন।</span>
                   </div>
                   <div className="flex items-center gap-2">
                     <Download className="w-4 h-4 text-emerald-400 flex-shrink-0" />
@@ -141,7 +141,7 @@ export const PWAInstallButton: React.FC = () => {
               </div>
             ) : !isMobile ? (
               <div className="space-y-2.5 text-xs text-slate-300 leading-relaxed">
-                <p className="text-slate-200 font-medium">কম্পিউটারে (Chrome / Edge) ইন্সটল করতে:</p>
+                <p className="text-slate-200 font-medium">কম্পিউটারে (Chrome / Edge) ইনস্টল করতে:</p>
                 <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 space-y-2">
                   <div className="flex items-center gap-2">
                     <Download className="w-4 h-4 text-sky-400 flex-shrink-0" />
@@ -155,11 +155,11 @@ export const PWAInstallButton: React.FC = () => {
               </div>
             ) : (
               <div className="space-y-2.5 text-xs text-slate-300 leading-relaxed">
-                <p className="text-slate-200 font-medium">Android (Chrome / Edge) থেকে ইন্সটল করতে:</p>
+                <p className="text-slate-200 font-medium">Android (Chrome / Edge) থেকে ইনস্টল করতে:</p>
                 <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 space-y-2">
                   <div className="flex items-center gap-2">
                     <MoreVertical className="w-4 h-4 text-sky-400 flex-shrink-0" />
-                    <span>১. ব্রাউজারের ডানদিকের উপরে <strong>⋮ (Menu)</strong> বাটনে চাপুন।</span>
+                    <span>১. ব্রাউজারের ডানদিকের উপরে <strong>⋮ (Menu)</strong> বোতামে চাপুন।</span>
                   </div>
                   <div className="flex items-center gap-2">
                     <Download className="w-4 h-4 text-emerald-400 flex-shrink-0" />
@@ -167,7 +167,7 @@ export const PWAInstallButton: React.FC = () => {
                   </div>
                 </div>
                 <p className="text-[11px] text-slate-400">
-                  টিপস: সরাসরি Render-এর লাইভ HTTPS লিংক থেকে Chrome-এ খুললে এক ক্লিকেই নেটিভ ইন্সটল পপআপ আসবে।
+                  টিপস: সরাসরি Render-এর লাইভ HTTPS লিংক থেকে Chrome-এ খুললে এক ক্লিকেই নেটিভ ইনস্টল পপআপ আসবে।
                 </p>
               </div>
             )}

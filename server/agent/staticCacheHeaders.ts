@@ -25,7 +25,7 @@ import path from 'node:path';
 export const IMMUTABLE_CACHE_CONTROL = 'public, max-age=31536000, immutable';
 export const NO_CACHE_CONTROL = 'no-cache';
 export const GENERATED_NAMED_CACHE_CONTROL = 'private, max-age=86400';
-export const GENERATED_IMMUTABLE_CACHE_CONTROL = 'private, max-age=31536000, immutable';
+export const GENERATED_IMMUTABLE_CACHE_CONTROL = 'private, max-age=604800, immutable'; // B16-L6: matches the 7-day TTL
 
 /** Minimal structural type so this module needs no express import. */
 interface HeaderSink {
@@ -63,7 +63,7 @@ export function distCacheControl(filePath: string, distPath: string): string | n
  * (geminiService default). Anything else may be overwritten. */
 export function isUuidGeneratedName(name: string): boolean {
   // Pass1 A16-L1: current names are image-<8hex-sessionTag>-<uuid>.<ext>.
-  return /^(?:image-(?:[0-9a-f]{8}|shared)-|image-|img_)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:\.[a-z0-9]+)?$/i.test(
+  return /^(?:image-(?:[of]-)?(?:[0-9a-f]{8}|shared)-|image-|img_)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:\.[a-z0-9]+)?$/i.test(
     baseName(name),
   );
 }

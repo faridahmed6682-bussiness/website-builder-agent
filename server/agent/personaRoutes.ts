@@ -30,6 +30,18 @@ function errorMessage(e: unknown): string {
   return scrubKeyMaterial(e instanceof Error && e.message ? e.message : 'Request failed.');
 }
 
+/** B23-L3: validation/not-found throws are client errors, not 500. */
+function errorStatus(e: unknown): number {
+  const rec = (typeof e === 'object' && e !== null ? e : {}) as Record<string, unknown>;
+  const declared = typeof rec.status === 'number' ? rec.status
+    : typeof rec.statusCode === 'number' ? rec.statusCode : undefined;
+  if (declared && declared >= 400 && declared < 600) return declared;
+  const msg = e instanceof Error ? e.message : '';
+  if (/not found|no such|does not exist/i.test(msg)) return 404;
+  if (/invalid|must be|required|too (large|long|many)|exceeds|malformed/i.test(msg)) return 400;
+  return 500;
+}
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
 }
@@ -43,7 +55,7 @@ export function registerPersonaRoutes(app: Express): void {
         const { snapshot, source } = await loadPersonaWithSource(ownerKeyForPairing(resolvePairingId(req)));
         res.json({ snapshot, source });
       } catch (e) {
-        res.status(500).json({ error: errorMessage(e) });
+        res.status(errorStatus(e)).json({ error: errorMessage(e) });
       }
     })();
   });
@@ -99,7 +111,7 @@ export function registerPersonaRoutes(app: Express): void {
         const { source } = await loadPersonaWithSource(ownerKeyForPairing(resolvePairingId(req)));
         res.json({ snapshot, source });
       } catch (e) {
-        res.status(500).json({ error: errorMessage(e) });
+        res.status(errorStatus(e)).json({ error: errorMessage(e) });
       }
     })();
   });

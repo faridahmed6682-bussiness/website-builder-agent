@@ -329,7 +329,7 @@ function readKeyList(storageKey: string): KeyConfig[] {
     }
     return out;
   } catch (err) {
-    console.error('Failed to parse local API keys:', err);
+    console.error('Failed to parse local API keys:', err instanceof Error ? err.name : 'unknown'); // B23-M1: never log the error object beside stored keys
     return [];
   }
 }
@@ -374,7 +374,7 @@ function persistKeyList(storageKey: string, keys: KeyConfig[]): void {
       body: JSON.stringify({ keys }),
     }).catch(() => {});
   } catch (err) {
-    console.error('Failed to save local API keys:', err);
+    console.error('Failed to save local API keys:', err instanceof Error ? err.name : 'unknown');
   }
 }
 

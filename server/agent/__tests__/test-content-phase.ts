@@ -101,7 +101,7 @@ const rssPath = path.join(sessionDir, 'rss.xml');
 assert.ok(fs.existsSync(rssPath), 'rss.xml generated');
 const rss = fs.readFileSync(rssPath, 'utf-8');
 assert.equal((rss.match(/<item>/g) || []).length, 6, 'RSS has 6 items');
-assert.ok(rss.includes('<title>মেহেদীর ডায়েরি — গল্প, ব্যবসা ও জীবন</title>'), 'RSS channel title from index.html');
+assert.ok(rss.includes('<title>আমার ডায়েরি — গল্প, ব্যবসা ও জীবন</title>'), 'RSS channel title from index.html');
 assert.ok(rss.includes('post.html?slug=choto-dokan-online-shop'), 'RSS item links to the post page');
 assert.ok(rss.includes('<link>https://example.com/projects/sess-blog-test/</link>'), 'RSS channel link is session-scoped');
 assert.ok(rss.includes('https://example.com/projects/sess-blog-test/post.html?slug=choto-dokan-online-shop'), 'RSS item link is session-scoped');

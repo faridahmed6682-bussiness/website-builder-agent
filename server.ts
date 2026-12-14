@@ -12,7 +12,7 @@ import { pathToFileURL } from 'url';
 import dotenv from 'dotenv';
 import { loadOctokit } from './server/agent/lazyDeps.ts';
 import { checkServerAuthToken, getServerAuthToken, setServerAuthCookie, clearServerAuthCookie, resolvePairingId, isOwnerRequest, setPairingIdCookie, clearPairingIdCookie, SERVER_AUTH_REQUIRED_CODE } from './server/auth.ts';
-import { scrubKeyMaterial } from './server/agent/keyScrub.ts';
+import { scrubKeyMaterial, installConsoleScrub, scrubbedErrorText } from './server/agent/keyScrub.ts';
 import { formatMemoryUsage, heapLimitsSummary, startMemorySampler } from './server/agent/memoryInstrumentation.ts';
 import {
   executeServerTool,
@@ -731,12 +731,29 @@ export function parseOrchestratedChatRequest(body: Record<string, unknown>): Orc
     stickyKeyId: typeof body.stickyKeyId === 'string' || body.stickyKeyId === null ? body.stickyKeyId : undefined,
     // Pass1 A16-M3: mime allowlist + base64 shape — a crafted mime was
     // interpolated into the provider data URL verbatim.
-    ...((): { imageBase64?: string; imageMime?: string } => {
+    ...((): { imageBase64?: string; imageMime?: string; imageDroppedReason?: string } => {
       const mime = typeof body.imageMime === 'string' ? body.imageMime.toLowerCase() : '';
       const b64 = typeof body.imageBase64 === 'string' ? body.imageBase64 : '';
-      if (!b64 || !['image/jpeg', 'image/png', 'image/webp', 'image/gif'].includes(mime)) return {};
-      if (b64.length > 2_800_000 || !/^[A-Za-z0-9+/=\s]+$/.test(b64)) return {};
-      return { imageBase64: b64.replace(/\s+/g, ''), imageMime: mime };
+      if (!b64 && !mime) return {};
+      // B16-M6: a dropped image is announced, never silent; magic
+      // bytes must agree with the claimed mime; cap fits the 2 MB
+      // JSON body limit so the message is image-specific.
+      if (!b64 || !['image/jpeg', 'image/png', 'image/webp', 'image/gif'].includes(mime)) {
+        return { imageDroppedReason: 'সমর্থিত ফরম্যাট নয় (JPG/PNG/WebP/GIF)' };
+      }
+      if (b64.length > 1_400_000) return { imageDroppedReason: 'ছবিটি অনেক বড়' };
+      if (!/^[A-Za-z0-9+/=\s]+$/.test(b64)) return { imageDroppedReason: 'ছবির ডেটা নষ্ট' };
+      const clean = b64.replace(/\s+/g, '');
+      const head = Buffer.from(clean.slice(0, 64), 'base64');
+      const magicOk = mime === 'image/jpeg'
+        ? head[0] === 0xff && head[1] === 0xd8
+        : mime === 'image/png'
+          ? head[0] === 0x89 && head[1] === 0x50 && head[2] === 0x4e && head[3] === 0x47
+          : mime === 'image/gif'
+            ? head.toString('ascii', 0, 4) === 'GIF8'
+            : head.toString('ascii', 0, 4) === 'RIFF' && head.toString('ascii', 8, 12) === 'WEBP';
+      if (!magicOk) return { imageDroppedReason: 'ছবির ডেটা ফরম্যাটের সঙ্গে মেলেনি' };
+      return { imageBase64: clean, imageMime: mime };
     })(),
     bypassCache: typeof body.bypassCache === 'boolean' ? body.bypassCache : undefined,
     // Part A explicit repo-work request (Keys tab "Connect repo"
@@ -1020,6 +1037,7 @@ export async function startServer() {
   // voice/screencast WS — so it starts with only SERVICE_ROLE +
   // WORKER_SHARED_SECRET set and no dist/index.html. The shared secret
   // is never logged; only whether it is configured.
+  installConsoleScrub();
   const serviceRole = resolveServiceRole();
   if (serviceRole === 'worker') {
     // Shared worker boot (P07): identical surface/wiring/shutdown
@@ -1031,17 +1049,6 @@ export async function startServer() {
   }
 
   const app = express();
-  // Pass1 A23-M2: scrub every console.error/warn argument at the
-  // boundary — raw error objects (stack/cause/props, key-bearing URLs)
-  // must never reach Render logs verbatim.
-  for (const level of ['error', 'warn'] as const) {
-    const orig = console[level].bind(console);
-    console[level] = (...args: unknown[]) => {
-      orig(...args.map((a) => a instanceof Error
-        ? scrubKeyMaterial(a.stack || a.message).slice(0, 2000)
-        : typeof a === 'string' ? scrubKeyMaterial(a) : a));
-    };
-  }
   // S05: in api/all role the internal tree does not exist — 404 before
   // CORS, body parsers and the SPA catch-all can answer it (the
   // catch-all would otherwise serve index.html for /internal/health).
@@ -2718,7 +2725,7 @@ export async function startServer() {
     // A09-M7: project to client-used fields only (no checkpoint/persona/uid).
     const r = served as unknown as Record<string, unknown>;
     const projected: Record<string, unknown> = { exists: true };
-    for (const k of ['turnId','sessionId','status','startedAt','updatedAt','finishedAt','prompt','mode','actionSteps','activityLogs','actionLog','modifiedFiles','committedText','latestImageUrl','previewUrl','keyInfo','teamStatuses','pendingQuestion','usage','doneFiles','pendingFiles','failedFiles','finalError','isAuthError','isExhausted','freeTierCode','messageBn']) {
+    for (const k of ['turnId','sessionId','status','startedAt','updatedAt','finishedAt','prompt','mode','actionSteps','activityLogs','actionLog','modifiedFiles','committedText','latestImageUrl','imageUrls','previewUrl','keyInfo','teamStatuses','pendingQuestion','usage','doneFiles','pendingFiles','failedFiles','finalError','isAuthError','isExhausted','freeTierCode','messageBn']) {
       if (r[k] !== undefined) projected[k] = r[k];
     }
     return res.json({ ...projected, ...(detachedJob ? { detachedJob } : {}) });
@@ -3302,7 +3309,7 @@ export async function startServer() {
       }
       // A20 H20: an over-cap download is the caller's 413, not a 502.
       if (err instanceof Error && /exceeds the .* MB cap/.test(err.message)) {
-        res.status(413).json({ success: false, error: err.message });
+        res.status(413).json({ success: false, error: errMsg(err) });
         return;
       }
       if (isWorkerSessionGoneError(err)) {
@@ -3586,7 +3593,7 @@ export async function startServer() {
       if (pausedResponse(res, err)) return;
       // A20 H20: an over-cap PDF is the caller's 413, not a 502.
       if (err instanceof Error && /exceeds the .* MB cap/.test(err.message)) {
-        res.status(413).json({ success: false, error: err.message });
+        res.status(413).json({ success: false, error: errMsg(err) });
         return;
       }
       res.status(502).json({ success: false, error: errMsg(err, 'Failed to print the live browser page as PDF') });
@@ -8396,14 +8403,20 @@ service cloud.firestore {
   // as-is; the registry is static for the life of the process, so the
   // cached bytes never go stale.
   let cachedSkillsPayload: Buffer | null = null;
+  let cachedPublicSkillsPayload: Buffer | null = null;
   app.get('/api/skills', (req, res) => {
     // A01-L3: full registry + tool schemas are owner-only;
     // other callers get names/descriptions only.
+    // B21-M2/L3: private cache (same URL, owner-dependent body) and
+    // the non-owner payload is cached too, not re-mapped per poll.
+    res.setHeader('Cache-Control', 'private, max-age=300');
+    res.setHeader('Vary', 'Cookie');
     if (!isOwnerRequest(req)) {
-      return res.json({
+      cachedPublicSkillsPayload ??= Buffer.from(JSON.stringify({
         skills: CODING_SKILLS_REGISTRY.map((sk) => ({ name: sk.name, description: sk.description })),
         tools: serverTools.map((t) => ({ name: t.name, description: t.description })),
-      });
+      }), 'utf-8');
+      return res.type('application/json').send(cachedPublicSkillsPayload);
     }
     cachedSkillsPayload ??= Buffer.from(
       JSON.stringify({
@@ -8418,7 +8431,6 @@ service cloud.firestore {
       }),
       'utf-8',
     );
-    res.setHeader('Cache-Control', 'public, max-age=300');
     res.type('application/json').send(cachedSkillsPayload);
   });
 
@@ -8426,7 +8438,8 @@ service cloud.firestore {
     if (!isOwnerRequest(req)) return res.status(403).json({ error: 'Skill details belong to the owner.', code: OWNER_PAIRING_REQUIRED_CODE });
     const skill = getSkillByName(req.params.name);
     if (!skill) return res.status(404).json({ error: 'Skill not found' });
-    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.setHeader('Cache-Control', 'private, max-age=300');
+    res.setHeader('Vary', 'Cookie');
     res.json(await inlineSkillFullText(skill));
   }));
 
@@ -9221,12 +9234,14 @@ process.on('unhandledRejection', (reason) => {
   // keeps serving after an unhandled rejection is in an unknown state.
   // BVF plan §5 step 5: memory snapshot on crash, for the same reason
   // as the SIGTERM line above — a heap-OOM crash must be recognizable.
-  console.error('[unhandledRejection]', scrubKeyMaterial(errMsg(reason)), formatMemoryUsage());
+  installConsoleScrub();
+  console.error('[unhandledRejection]', scrubbedErrorText(reason), formatMemoryUsage());
   process.exit(1);
 });
 process.on('uncaughtException', (err) => {
   // ERR-M2 + ERR-M5: scrub, then exit — same unknown-state rule.
-  console.error('[uncaughtException]', scrubKeyMaterial(errMsg(err)), formatMemoryUsage());
+  installConsoleScrub();
+  console.error('[uncaughtException]', scrubbedErrorText(err), formatMemoryUsage());
   process.exit(1);
 });
 

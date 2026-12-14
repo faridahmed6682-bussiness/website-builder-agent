@@ -37,7 +37,7 @@ export const FreeTierBanner: React.FC<FreeTierBannerProps> = ({ status, googleAu
   return (
     <div
       role="note"
-      aria-label="ফ্রি টিয়ার চালু আছে"
+      aria-label="ফ্রি সার্ভিস চালু আছে"
       className="flex-shrink-0 border-b border-emerald-500/25 bg-emerald-500/10 px-3 py-2.5 sm:px-4"
     >
       <div className="mx-auto flex w-full max-w-2xl xl:max-w-4xl items-start gap-2.5">
@@ -64,7 +64,7 @@ export const FreeTierBanner: React.FC<FreeTierBannerProps> = ({ status, googleAu
           onClick={dismiss}
           className="-mr-1 flex min-h-10 min-w-10 flex-shrink-0 items-start justify-center p-1.5 text-emerald-200/70 transition-colors hover:text-emerald-100 sm:min-h-0 sm:min-w-0"
           title="বন্ধ করুন"
-          aria-label="ফ্রি টিয়ারের নোট বন্ধ করুন"
+          aria-label="ফ্রি সার্ভিসের নোট বন্ধ করুন"
         >
           <X className="h-4 w-4" aria-hidden="true" />
         </button>

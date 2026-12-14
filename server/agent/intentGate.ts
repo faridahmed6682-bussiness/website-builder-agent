@@ -29,7 +29,7 @@ export type Intent = 'casual' | 'task' | 'unclear';
 // Bengali stays substring: JS \b is ASCII-only and never matches around
 // Bengali letters.
 export const TASK_VERBS =
-  /(\b(build|make|create|fix|repair|debug|deploy|publish|search|find|look\s*up|write|edit|change|update|add|remove|delete|open|show|list|read|run|test|check|convert|clone|import|export|push|install|upload|download|generate|design|improve|refactor|move|rename|copy|count|compare|analyse|analyze|plan|review|website|web\s*site|web\s*app|app|page|landing|shop|store|dashboard|portfolio|game|code|coding|html|css|javascript|typescript|react|component|function|api|database|firebase|button|form|layout|repo|github|preview|responsive|pwa)\b|বানাও|বানান|তৈরি\s*করো|তৈরি\s*কর|ঠিক\s*করো|ঠিক\s*কর|খুঁজে|খোঁজো|দেখাও|দেখান|তালিকা|খোলো|খুলো|চালাও|চালু|ডিপ্লয়|আপলোড|ডাউনলোড|যোগ\s*করো|মুছে|সরাও|পরিবর্তন|লিখো|এডিট|সাইট|অ্যাপ|কোড|ওয়েবসাইট|দোকান|গেম|ড্যাশবোর্ড)/i;
+  /(\b(build|make|create|fix|repair|debug|deploy|publish|search|find|look\s*up|write|edit|change|update|add|remove|delete|open|show|list|read|run|test|check|convert|clone|import|export|push|install|upload|download|generate|design|improve|refactor|move|rename|copy|count|compare|analyse|analyze|plan|review|website|web\s*site|web\s*app|app|page|landing|shop|store|dashboard|portfolio|game|code|coding|html|css|javascript|typescript|react|component|function|api|database|firebase|button|form|layout|repo|github|preview|responsive|pwa)\b|বানাও|বানান|তৈরি\s*করো|তৈরি\s*কর|ঠিক\s*করো|ঠিক\s*কর|খুঁজে|খোঁজো|দেখাও|দেখান|তালিকা|খোলো|খুলো|চালাও|চালু|ডিপ্লয়|আপলোড|ডাউনলোড|যোগ\s*করো|মুছে|সরাও|পরিবর্তন|লিখো|এডিট|সাইট|অ্যাপ|কোড|ওয়েবসাইট|দোকান|গেম|ড্যাশবোর্ড)/i;
 
 // A20-M22: the prose-write exemption, shared with the plan-first guard
 // (apiOrchestrator isActionOrBuildPrompt imports isProseWritePrompt
@@ -43,7 +43,7 @@ export const TASK_VERBS =
 const PROSE_WRITE_RE =
   /\bwrite\b[^.?!]{0,80}?\b(a\s+|an\s+|the\s+)?(poem|poetry|story|email|letter|essay|note|message|blog\s+post|article|speech|song|lyrics)\b/i;
 const WORKSPACE_ARTIFACT_RE =
-  /\b(file|files|site|website|web\s*site|web\s*app|app|page|code|component|repo|project|shop|store|dashboard|landing|game|database|api|endpoint|button|form|layout|html|css|javascript|typescript|react|firebase|github|preview|pwa|script|function|folder|branch|package)\b|বানাও|বানান|তৈরি\s*করো|তৈরি\s*কর|ঠিক\s*করো|ঠিক\s*কর|পরিবর্তন|লিখো|এডিট|সাইট|অ্যাপ|কোড|ওয়েবসাইট|দোকান|গেম|ড্যাশবোর্ড/i;
+  /\b(file|files|site|website|web\s*site|web\s*app|app|page|code|component|repo|project|shop|store|dashboard|landing|game|database|api|endpoint|button|form|layout|html|css|javascript|typescript|react|firebase|github|preview|pwa|script|function|folder|branch|package)\b|বানাও|বানান|তৈরি\s*করো|তৈরি\s*কর|ঠিক\s*করো|ঠিক\s*কর|পরিবর্তন|লিখো|এডিট|সাইট|অ্যাপ|কোড|ওয়েবসাইট|দোকান|গেম|ড্যাশবোর্ড/i;
 
 /** Shared prose-write exemption (A20-M22): true when the prompt asks
  * to write prose (poem/story/email/...) without naming a workspace
@@ -64,7 +64,7 @@ const EXPLAIN_RE =
 // Bengali explain phrases: NO \b boundaries — JS \b is ASCII-only, so it
 // never matches around Bengali letters and would silently miss these.
 const EXPLAIN_BN_RE =
-  /(ব্যাখ্যা|বুঝিয়ে|বুঝিয়ে|কীভাবে কাজ করে|কিভাবে কাজ করে|কী জিনিস|কি জিনিস)/;
+  /(ব্যাখ্যা|বুঝিয়ে|বুঝিয়ে|কীভাবে কাজ করে|কিভাবে কাজ করে|কী জিনিস|কি জিনিস)/;
 
 // R1 F-01 (HIGH): the old BUILD_CHANGE_RE repeated the H34
 // unbounded-verb bug — "explain what a list/test is" routed to the
@@ -127,27 +127,27 @@ const EXPLAIN_WORK_OBJECT_TAIL_RE =
   /\b(build|make|create|fix|repair|change|update|edit|improve|modify|upgrade)\b[^.?!]{0,50}?\b(of|for|on)\s+(my\s+|the\s+|this\s+)?(site|page|app|website|web\s*site|design|colour|color)\b/i;
 // A20-M22: Bengali work-object shape for "how to build/make a site",
 // mirroring EXPLAIN_WORK_OBJECT_RE. Bengali word order varies — the
-// object can sit before the verb ("কিভাবে সাইট বানাতে হয়") or after
-// it ("কিভাবে বানাতে হয় সাইট") — so both orders match. Without this,
+// object can sit before the verb ("কিভাবে সাইট বানাতে হয়") or after
+// it ("কিভাবে বানাতে হয় সাইট") — so both orders match. Without this,
 // the same question built a site in English but got a one-shot text
 // answer in Bengali ("বানাতে" is not in BUILD_CHANGE_BN_RE).
 const EXPLAIN_WORK_OBJECT_BN_RE =
-  /(কিভাবে|কীভাবে|কেমন করে|কী করে|কি করে)[^.?!]{0,80}?(বানাতে|বানানো|তৈরি করতে|তৈরি করা|বানাবো|তৈরি করবো)[^.?!]{0,40}?(সাইট|ওয়েবসাইট|অ্যাপ|পেজ|ওয়েব অ্যাপ)|(কিভাবে|কীভাবে|কেমন করে|কী করে|কি করে)[^.?!]{0,80}?(সাইট|ওয়েবসাইট|অ্যাপ|পেজ|ওয়েব অ্যাপ)[^.?!]{0,40}?(বানাতে|বানানো|তৈরি করতে|তৈরি করা|বানাবো|তৈরি করবো)/;
+  /(কিভাবে|কীভাবে|কেমন করে|কী করে|কি করে)[^.?!]{0,80}?(বানাতে|বানানো|তৈরি করতে|তৈরি করা|বানাবো|তৈরি করবো)[^.?!]{0,40}?(সাইট|ওয়েবসাইট|অ্যাপ|পেজ|ওয়েব অ্যাপ)|(কিভাবে|কীভাবে|কেমন করে|কী করে|কি করে)[^.?!]{0,80}?(সাইট|ওয়েবসাইট|অ্যাপ|পেজ|ওয়েব অ্যাপ)[^.?!]{0,40}?(বানাতে|বানানো|তৈরি করতে|তৈরি করা|বানাবো|তৈরি করবো)/;
 // ambiguous (a request to build something, or a topic question) —
 // route it to the fast-model classifier instead of the casual
 // one-shot answer. Topic nouns ("explain what a build is") do not
 // match: they have no "how to" + verb shape.
 const EXPLAIN_BARE_BUILD_RE = /\bhow to\s+(build|make|create)\s*[?.!]*$/i;
 const BUILD_CHANGE_BN_RE =
-  /(বানাও|বানান|তৈরি\s*করো|তৈরি\s*কর|ঠিক\s*করো|ঠিক\s*কর|খুঁজে|খোঁজো|দেখাও|দেখান|তালিকা|খোলো|খুলো|চালাও|চালু|ডিপ্লয়|আপলোড|ডাউনলোড|যোগ\s*করো|মুছে|সরাও|পরিবর্তন|লিখো|এডিট)/;
+  /(বানাও|বানান|তৈরি\s*করো|তৈরি\s*কর|ঠিক\s*করো|ঠিক\s*কর|খুঁজে|খোঁজো|দেখাও|দেখান|তালিকা|খোলো|খুলো|চালাও|চালু|ডিপ্লয়|আপলোড|ডাউনলোড|যোগ\s*করো|মুছে|সরাও|পরিবর্তন|লিখো|এডিট)/;
 
 const GREETING_RE =
   /^(hi+|hello+|hey+|helo+|yo+|hola|salam|assalamu\s*alaikum|nomoshkar|namaste|good\s*(morning|afternoon|evening|night)|thanks?|thank\s*you|thx|ok|okay|bye|goodbye|হাই|হ্যালো|হেলো|সালাম|আসসালামু\s*আলাইকুম|নমস্কার|কেমন\s*আছো|কেমন\s*আছেন|কি\s*খবর|কী\s*খবর|ভালো\s*আছো|ধন্যবাদ|শুভ\s*(সকাল|দুপুর|সন্ধ্যা|রাত্রি)|ঠিক\s*আছে|ওকে)$/i;
 
 const CASUAL_QUESTION_RE =
-  /^(who are you|what can you do|how are you|what is your name|what'?s up|তুমি কে|আপনি কে|কি করতে পারো|কী করতে পারো|তুমি কি পারো|পরিচয় দাও|তুমি কেমন আছো)/i;
+  /^(who are you|what can you do|how are you|what is your name|what'?s up|তুমি কে|আপনি কে|কি করতে পারো|কী করতে পারো|তুমি কি পারো|পরিচয় দাও|তুমি কেমন আছো)/i;
 
-const CONFIRM_RE = /^(yes|yeah|yep|sure|go ahead|continue|proceed|resume|retry|try again|finish it|do it|ok|okay|হ্যাঁ|হ্যা|হুম|ঠিক আছে|এগিয়ে যাও|করো|চালিয়ে যাও|আবার চেষ্টা করো|পরের ধাপ করো|বাকি কাজ করো|বাকিগুলো করো|হ্যাঁ করো)[!?.।\s]*$/i;
+const CONFIRM_RE = /^(yes|yeah|yep|sure|go ahead|continue|proceed|resume|retry|try again|finish it|do it|ok|okay|হ্যাঁ|হ্যা|হুম|ঠিক আছে|এগিয়ে যাও|করো|চালিয়ে যাও|আবার চেষ্টা করো|পরের ধাপ করো|বাকি কাজ করো|বাকিগুলো করো|হ্যাঁ করো)[!?.।\s]*$/i;
 
 // M2 (slice 11): the old bare-slash alternative `[/\\][\w.-]+` matched
 // any "/" followed by word characters — "and/or", "yes/no", "50/50",
@@ -316,7 +316,7 @@ function isPureDefinitionQuestion(prompt: string): boolean {
 }
 // R4 M2: the Bengali mirror of the English pure-definition carve-out
 // (R3 M1) — "X মানে কি", "X কি / X কী", "X এর মানে কি", "X বলতে কি
-// বোঝায়", "X কি জিনিস". The আপডেট token in such a question is the
+// বোঝায়", "X কি জিনিস". The আপডেট token in such a question is the
 // TOPIC noun, not a recency signal. No \b — JS \b is ASCII-only and
 // never matches around Bengali letters (same reason EXPLAIN_BN_RE
 // avoids it). Two shapes are deliberately narrow:
@@ -334,7 +334,7 @@ function isPureDefinitionQuestion(prompt: string): boolean {
 //   request, not a live question. A কি + verb tail (এসেছে, দেবে)
 //   is NOT in the tail set, so those stay tasks.
 const PURE_DEFINITION_BN_RE =
-  /(মানে|অর্থ)\s*(কি|কী)(?:\s|$|[?।!])|(বলতে)\s*(কি|কী)\s*(বোঝা[য়য]|বুঝা[য়য])|আপডেট(ের)?\s*(কি|কী)(?:\s*(?:বলতে পারো|বলো|বলুন|বলবেন|বোঝাও))?\s*[?।!]*$|(কি|কী)\s*(জিনিস)(?:\s|$|[?।!])/;
+  /(মানে|অর্থ)\s*(কি|কী)(?:\s|$|[?।!])|(বলতে)\s*(কি|কী)\s*(বোঝা[য়য]|বুঝা[য়য])|আপডেট(ের)?\s*(কি|কী)(?:\s*(?:বলতে পারো|বলো|বলুন|বলবেন|বোঝাও))?\s*[?।!]*$|(কি|কী)\s*(জিনিস)(?:\s|$|[?।!])/;
 export function isPureDefinitionQuestionBn(prompt: string): boolean {
   return PURE_DEFINITION_BN_RE.test(prompt);
 }
@@ -359,7 +359,7 @@ function isExplainWithoutWorkObject(prompt: string): boolean {
     !BUILD_CHANGE_BN_RE.test(prompt)
   );
 }
-const CURRENT_TOPIC_BN = new Set(['খবর', 'দাম', 'আবহাওয়া', 'ফলাফল', 'স্কোর']);
+const CURRENT_TOPIC_BN = new Set(['খবর', 'দাম', 'আবহাওয়া', 'ফলাফল', 'স্কোর']);
 // Words that mark a topic question as a pure explanation, not a subject.
 const CURRENT_EXPLAIN_WORDS = new Set([
   'mean', 'means', 'meaning', 'define', 'definition', 'explain', 'explains',
@@ -383,7 +383,7 @@ function bengaliTokens(text: string): string[] {
 const TIME_WORD_DEFINITION_RE =
   /\bwhat does (?:today|now|latest|current|tonight|tomorrow|yesterday) mean\b|\b(?:explain|define)\b[^.?!]{0,40}?\b(?:today|now|latest|current|tonight|tomorrow|yesterday)\b[^.?!]{0,20}?\b(?:mean|means|meaning|definition)\b|\bwhat (?:is|are) (?:a |an |the )?(?:today|now|latest|current|tonight|tomorrow|yesterday|this week|this month)\s*[?.!]*$|\b(?:today|latest|current|tonight|tomorrow|yesterday)\s+(?:mean|means|meaning|definition)\b|^\s*(?:define|meaning of|definition of)\s+(?:today|now|latest|current|tonight|tomorrow|yesterday)\b/i;
 const PURE_DEFINITION_BN_STRONG_RE =
-  /(মানে|অর্থ)\s*(কি|কী)(?:\s|$|[?।!])|(বলতে)\s*(কি|কী)\s*(বোঝা[য়য]|বুঝা[য়য])|(কি|কী)\s*(জিনিস)(?:\s|$|[?।!])/;
+  /(মানে|অর্থ)\s*(কি|কী)(?:\s|$|[?।!])|(বলতে)\s*(কি|কী)\s*(বোঝা[য়য]|বুঝা[য়য])|(কি|কী)\s*(জিনিস)(?:\s|$|[?।!])/;
 
 /**
  * True when the prompt is a time-sensitive question that needs the
@@ -525,7 +525,7 @@ export function classifyIntentLocal(prompt: string, history: HistoryTurn[] = [],
   // Short messages with no task verb and no greeting pattern are ambiguous.
   if (wordCount <= 3) return 'unclear';
   // Longer messages without any task verb are usually questions/explanations.
-  if (wordCount > 3 && /^(what|why|how|when|where|is|are|can|could|should|do|does|কি|কী|কেন|কীভাবে|কখন|কোথায়|কোন)/i.test(clean)) {
+  if (wordCount > 3 && /^(what|why|how|when|where|is|are|can|could|should|do|does|কি|কী|কেন|কীভাবে|কখন|কোথায়|কোন)/i.test(clean)) {
     return 'casual';
   }
   return 'unclear';

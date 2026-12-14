@@ -600,3 +600,81 @@ export function base64FromDataUrl(dataUrl: string): string | null {
   const base64 = dataUrl.slice(comma + 1);
   return /^[A-Za-z0-9+/]+={0,2}$/.test(base64) ? base64 : null;
 }
+
+/** Pass2 B16-M5: parse pixel dimensions from the image HEADER only
+ * (PNG IHDR / GIF LSD / JPEG SOF / WebP VP8*) so a decompression
+ * bomb is rejected before any full decode on a 4 GB phone.
+ * Returns null when the header is unrecognised/truncated. */
+export function imageHeaderDimensions(bytes: Uint8Array): { width: number; height: number } | null {
+  const u16le = (o: number): number => bytes[o] | (bytes[o + 1] << 8);
+  const u16be = (o: number): number => (bytes[o] << 8) | bytes[o + 1];
+  const u32be = (o: number): number =>
+    ((bytes[o] << 24) | (bytes[o + 1] << 16) | (bytes[o + 2] << 8) | bytes[o + 3]) >>> 0;
+  const ascii = (o: number, n: number): string =>
+    String.fromCharCode(...bytes.subarray(o, o + n));
+  if (bytes.length >= 24 && bytes[0] === 0x89 && ascii(1, 3) === 'PNG' && ascii(12, 4) === 'IHDR') {
+    return { width: u32be(16), height: u32be(20) };
+  }
+  if (bytes.length >= 10 && (ascii(0, 6) === 'GIF87a' || ascii(0, 6) === 'GIF89a')) {
+    return { width: u16le(6), height: u16le(8) };
+  }
+  if (bytes.length >= 30 && ascii(0, 4) === 'RIFF' && ascii(8, 4) === 'WEBP') {
+    const kind = ascii(12, 4);
+    if (kind === 'VP8X' && bytes.length >= 30) {
+      const w = 1 + (bytes[24] | (bytes[25] << 8) | (bytes[26] << 16));
+      const h = 1 + (bytes[27] | (bytes[28] << 8) | (bytes[29] << 16));
+      return { width: w, height: h };
+    }
+    if (kind === 'VP8L' && bytes.length >= 25) {
+      const bits = bytes[21] | (bytes[22] << 8) | (bytes[23] << 16) | (bytes[24] << 24);
+      return { width: 1 + (bits & 0x3fff), height: 1 + ((bits >> 14) & 0x3fff) };
+    }
+    if (kind === 'VP8 ' && bytes.length >= 30) {
+      return { width: u16le(26) & 0x3fff, height: u16le(28) & 0x3fff };
+    }
+    return null;
+  }
+  if (bytes.length >= 4 && bytes[0] === 0xff && bytes[1] === 0xd8) {
+    let o = 2;
+    while (o + 9 < bytes.length) {
+      if (bytes[o] !== 0xff) return null;
+      const marker = bytes[o + 1];
+      if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+        return { width: u16be(o + 7), height: u16be(o + 5) };
+      }
+      const len = u16be(o + 2);
+      if (len < 2) return null;
+      o += 2 + len;
+    }
+  }
+  return null;
+}
+
+/** Pixel-count ceiling for uploads (40 MP ≈ a big phone photo). */
+export const MAX_IMAGE_PIXELS = 40_000_000;
+
+export function imagePixelError(dims: { width: number; height: number } | null): string | null {
+  if (!dims) return null;
+  if (dims.width <= 0 || dims.height <= 0 || dims.width * dims.height > MAX_IMAGE_PIXELS) {
+    return 'ছবিটির মাপ অনেক বড় — ছোট মাপের ছবি পাঠান। (Image dimensions are too large.)';
+  }
+  return null;
+}
+
+/** Animated GIF/WebP detection for the first-frame notice (B16-L3). */
+export function isAnimatedImage(bytes: Uint8Array): boolean {
+  const ascii = (o: number, n: number): string =>
+    String.fromCharCode(...bytes.subarray(o, o + n));
+  if (bytes.length >= 6 && ascii(0, 4) === 'GIF8') {
+    let frames = 0;
+    for (let i = 0; i < bytes.length; i++) {
+      if (bytes[i] === 0x21 && bytes[i + 1] === 0xf9) frames += 1;
+      if (frames > 1) return true;
+    }
+    return false;
+  }
+  if (bytes.length >= 21 && ascii(0, 4) === 'RIFF' && ascii(8, 4) === 'WEBP') {
+    return ascii(12, 4) === 'VP8X' && (bytes[20] & 0x02) !== 0;
+  }
+  return false;
+}

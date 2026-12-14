@@ -81,7 +81,7 @@ assert.ok(!tuition.html.includes('রফিকুল ইসলাম'), 'M66: no
 const event = template('event');
 assert.ok(!event.html.includes('মেহেদী ❤️ ফাতেমা'), 'L74: no invented partner names');
 assert.ok(!event.html.includes('১২ ডিসেম্বর ২০২৬'), 'L74: no invented wedding date');
-assert.ok(event.html.includes('(বিয়ের তারিখ বসান)'), 'L74: date is a fill-in slot');
+assert.ok(event.html.includes('তারিখ শীঘ্রই জানানো হবে'), 'L74/B29-M3: no visible fill-in placeholder');
 const soon = template('coming-soon');
 assert.ok(soon.html.includes('var target=null;'), 'L2 (R1): coming-soon countdown is a null placeholder, not a hardcoded date');
 assert.ok(!soon.html.includes('var target=new Date'), 'L2 (R1): no hardcoded launch date drives the countdown');
@@ -312,18 +312,18 @@ function docStub(elements: Map<string, FakeEl>, meta: Map<string, string>): Reco
   assert.ok(Shop.validateOrder(goodForm).some((e) => e.includes('কার্ট খালি')), 'M68: validateOrder rejects an empty cart');
   assert.throws(() => Shop.buildOrder(goodForm), /কার্ট খালি/, 'M68: buildOrder throws on an empty cart');
   // L66: qty clamping + re-pricing from PRODUCTS.
-  Shop.addToCart('guard-12', -3);
+  Shop.addToCart('razor-12', -3);
   assert.equal(Shop.cartCount(), 1, 'L66: negative qty clamps to 1');
-  Shop.addToCart('guard-12', 2.7);
+  Shop.addToCart('razor-12', 2.7);
   assert.equal(Shop.cartCount(), 3, 'L66: fractional qty floors to 2');
-  Shop.setQty('guard-12', 1.9);
+  Shop.setQty('razor-12', 1.9);
   assert.equal(Shop.cartCount(), 1, 'L66: setQty floors fractional qty');
   Shop.products[0].price = 999;
   assert.equal(Shop.cartSubtotal(), 999, 'L66: cart re-prices from PRODUCTS');
   Shop.products[0].price = 240;
   // L65: colliding order id is skipped.
   const ymd = isoOf(new Date()).replace(/-/g, '');
-  store.set('shop-orders-munsi-store-v1', JSON.stringify([{ id: `ORD-${ymd}-1000` }]));
+  store.set('shop-orders-amar-dokan-v1', JSON.stringify([{ id: `ORD-${ymd}-1000` }]));
   randomQueue.push(0, 0.5);
   const order = Shop.buildOrder(goodForm);
   assert.notEqual(order.id, `ORD-${ymd}-1000`, 'L65: colliding order id skipped');
@@ -337,7 +337,7 @@ function docStub(elements: Map<string, FakeEl>, meta: Map<string, string>): Reco
   const gridHtml = elements.get('grid')?.innerHTML || '';
   assert.ok(!gridHtml.includes('onclick'), 'M59: product cards have no inline onclick');
   assert.ok(gridHtml.includes('data-shop-id="test-latin"'), 'M59: card button carries data-shop-id');
-  store.set('shop-cart-munsi-store-v1', JSON.stringify({ "x');alert(1);//": { id: "x');alert(1);//", name: 'Evil', price: 1, qty: 1 } }));
+  store.set('shop-cart-amar-dokan-v1', JSON.stringify({ "x');alert(1);//": { id: "x');alert(1);//", name: 'Evil', price: 1, qty: 1 } }));
   Shop.renderCartPage();
   const cartHtml = elements.get('cartItems')?.innerHTML || '';
   assert.ok(!cartHtml.includes('onclick'), 'M59: cart rows have no inline onclick');
@@ -353,22 +353,22 @@ function docStub(elements: Map<string, FakeEl>, meta: Map<string, string>): Reco
   assert.ok((elements.get('deliveryNote')?.textContent || '').includes('৳৭০'), 'M62: delivery note follows deliveryDhaka');
   assert.ok((elements.get('deliveryNote')?.textContent || '').includes('২,০০০'), 'M62: delivery note follows freeDeliveryOver');
   // L68: success page carries the WhatsApp-not-set note.
-  store.set('shop-cart-munsi-store-v1', JSON.stringify({}));
-  Shop.addToCart('guard-12', 1);
+  store.set('shop-cart-amar-dokan-v1', JSON.stringify({}));
+  Shop.addToCart('razor-12', 1);
   const order2 = Shop.buildOrder(goodForm);
   Shop.saveOrder(order2);
   Shop.initOrderSuccess();
   assert.ok((elements.get('orderDetail')?.innerHTML || '').includes('WhatsApp নম্বর এখনো বসানো হয়নি'), 'L68: success page carries the WhatsApp note');
   // R2 L4: a tampered cart entry for an unknown product id is dropped
   // — its stored name/price never reach the order or WhatsApp text.
-  store.set('shop-cart-munsi-store-v1', JSON.stringify({ evil: { id: 'evil', name: '<script>alert(1)</script>', price: 1, qty: 5 } }));
+  store.set('shop-cart-amar-dokan-v1', JSON.stringify({ evil: { id: 'evil', name: '<script>alert(1)</script>', price: 1, qty: 5 } }));
   assert.deepEqual(Shop.cartItems(), [], 'R2 L4: unknown product id is dropped from cartItems');
   assert.equal(Shop.cartSubtotal(), 0, 'R2 L4: tampered entry adds nothing to the subtotal');
   assert.throws(() => Shop.buildOrder(goodForm), /কার্ট খালি/, 'R2 L4: an order of only tampered items is rejected');
   // A tampered price on a REAL product is still corrected from the catalog.
-  store.set('shop-cart-munsi-store-v1', JSON.stringify({ 'guard-12': { id: 'guard-12', name: 'জিলেট গার্ড রেজার (১২ পিস)', price: 1, qty: 2 } }));
+  store.set('shop-cart-amar-dokan-v1', JSON.stringify({ 'razor-12': { id: 'razor-12', name: 'জিলেট গার্ড রেজার (১২ পিস)', price: 1, qty: 2 } }));
   assert.equal(Shop.cartSubtotal(), 480, 'R2 L4: known product re-prices from the catalog, not the stored price');
-  store.set('shop-cart-munsi-store-v1', JSON.stringify({}));
+  store.set('shop-cart-amar-dokan-v1', JSON.stringify({}));
   // R2 L5: no unverified strikethrough "old" prices anywhere.
   assert.ok(Shop.products.every((p) => !('old' in p)), 'R2 L5: no product carries an unverified old price');
   Shop.renderProducts('grid', { q: '', cat: 'all', sort: '' });

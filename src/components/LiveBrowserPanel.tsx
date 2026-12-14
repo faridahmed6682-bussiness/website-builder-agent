@@ -2146,7 +2146,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
           {activeTab && (status === 'connecting' || status === 'waking') && !frame && (
             <div className="text-center">
               <RefreshCw className="w-5 h-5 text-slate-500 mx-auto mb-1 animate-spin" />
-              <p className="text-slate-400 text-[11px]">{status === 'waking' ? 'ব্রাউজার জেগে উঠছে — একটু অপেক্ষা করুন…' : 'Connecting…'}</p>
+              <p className="text-slate-400 text-[11px]">{status === 'waking' ? 'ব্রাউজার জেগে উঠছে — একটু অপেক্ষা করুন…' : 'যুক্ত হচ্ছে…'}</p>
             </div>
           )}
           {activeTab && status === 'error' && !frame && (
@@ -2944,7 +2944,7 @@ export const LiveBrowserPanel: React.FC<LiveBrowserPanelProps> = ({
         {activeTab && (status === 'connecting' || status === 'waking') && !frame && (
           <div className="text-center">
             <RefreshCw className="w-6 h-6 text-slate-500 mx-auto mb-2 animate-spin" />
-            <p className="text-slate-400 text-xs">{status === 'waking' ? 'ব্রাউজার জেগে উঠছে — একটু অপেক্ষা করুন…' : 'Connecting to the live browser…'}</p>
+            <p className="text-slate-400 text-xs">{status === 'waking' ? 'ব্রাউজার জেগে উঠছে — একটু অপেক্ষা করুন…' : 'লাইভ ব্রাউজারে যুক্ত হচ্ছে…'}</p>
           </div>
         )}
         {activeTab && status === 'error' && !frame && (

@@ -12,15 +12,27 @@
 // The uploaded image is shown in the conversation (client) and stored with
 // the chat turn (server memory), never sent anywhere except the model call.
 import { chatOnce, planningChain, cheapChain } from './llmClient.ts';
-import { verifyLive, getPreferredModelForTask } from './modelChain.ts';
+import { verifyLive, getPreferredModelForTask, isVisionCapableModel } from './modelChain.ts';
 
 export interface VisionOwner { ownerKey?: string; googleSub?: string | null }
 /** Pass1 A16-M5: only vision-capable models may receive an image.
  * auto:* profiles and text-only free models (nemotron/gpt-oss) are
  * dropped — a text model ignoring the image part invents a description. */
 export function visionCapableChain(chain: string[]): string[] {
-  const kept = chain.filter((m) => /gemini|gemma/i.test(m));
-  return kept.length ? kept : ['gemini-3.8-flash', 'gemini-3.5-flash-lite'];
+  // Pass2 B16-M7: capability by model metadata, not name regex —
+  // text-only/embedding/TTS Gemini ids drop out, vision-capable
+  // non-Gemini models (Qwen-VL class) stay. Fallback seeds are
+  // verifyLive-filtered, never assumed alive/keyed.
+  const kept = chain.filter((m) => isVisionCapableModel(m));
+  return kept.length ? kept : verifyLive(['gemini-3.8-flash', 'gemini-3.5-flash-lite']);
+}
+
+/** Preference through the same capability filter (stale/text-only
+ * stored prefs must not head every vision chain). */
+function withVisionPreference(base: string[]): string[] {
+  const pref = getPreferredModelForTask('vision');
+  if (!pref || !isVisionCapableModel(pref)) return base;
+  return [pref, ...base.filter((m) => m !== pref)];
 }
 const VISION_SYSTEM = `You are a UI designer describing a screenshot/design image so a website builder can recreate it as a working site. Describe ONLY what you can see. Be concrete and structured:
 
@@ -62,9 +74,8 @@ export async function describeImage(
   // model answers", and no image means no answer is possible.
   if (!imageBase64 || !imageBase64.trim()) throw new Error('No image provided to describe.');
   const forBuild = opts.forBuild !== false;
-  const visionPref = getPreferredModelForTask('vision');
   const baseChain = visionCapableChain(forBuild ? planningChain() : browserVisionChain());
-  const chain = visionPref ? [visionPref, ...baseChain.filter((m) => m !== visionPref)] : baseChain;
+  const chain = withVisionPreference(baseChain);
   const { text, model, usage } = await chatOnce({
     system: forBuild ? VISION_SYSTEM : CASUAL_IMAGE_SYSTEM,
     user: forBuild
@@ -143,8 +154,7 @@ export function browserVisionChain(): string[] {
   // resolves through the coding chain and appended Hydrogen (the exact
   // quota this chain exists to save) once the vision seeds failed.
   const base = visionCapableChain(verifyLive(BROWSER_VISION_SEED));
-  const visionPref = getPreferredModelForTask('vision');
-  return visionPref ? [visionPref, ...base.filter((m) => m !== visionPref)] : base;
+  return withVisionPreference(base);
 }
 
 /** Browser-accuracy (Item 3) — a vision model refusing to describe a
@@ -533,7 +543,7 @@ const IMAGE_NOUN_RE = /\b(image|picture|photo|screenshot|pic)\b|\b(?:this|that)\
 // what/describe verb, so the casual turn answered blind.
 // R2-P3-S11-M3: transcribe / summarize / analyse / check join them
 // ("transcribe this" answered blind).
-const IMAGE_QUESTION_RE = /[?？]|\b(what|describe|tell|show|explain|look|see|how|why|read|translate|ocr|transcribe|summarize|summarise|analyse|analyze|check)\b|কী|কি|ব্যাখ্যা|বুঝিয়ে|বুঝিয়ে|দেখো|বলো|পড়ো|পড়ুন|অনুবাদ/i;
+const IMAGE_QUESTION_RE = /[?？]|\b(what|describe|tell|show|explain|look|see|how|why|read|translate|ocr|transcribe|summarize|summarise|analyse|analyze|check)\b|কী|কি|ব্যাখ্যা|বুঝিয়ে|বুঝিয়ে|দেখো|বলো|পড়ো|পড়ুন|অনুবাদ/i;
 // R2-P1-S11-M2: deictic reference to the attached image — "this" /
 // "that", এইটা / এটা / ওইটা. The most natural questions about an
 // uploaded image use a pronoun, not an image noun ("what is this?",
@@ -558,7 +568,7 @@ const IMAGE_NONVISUAL_SUBJECT_RE = /\b(?:this|that)\s+(noise|sound|smell|song|mu
 // sentence over-triggered ("tell me a joke, this is boring").
 // R2-P3-S11-M3: transcribe / summarize / analyse / check join the
 // imperative set here too.
-const IMAGE_DEICTIC_QUESTION_RE = /[?？]|\b(what|describe|explain|look|see|read|translate|ocr|transcribe|summarize|summarise|analyse|analyze|check)\b|কী|কি|ব্যাখ্যা|বুঝিয়ে|বুঝিয়ে|দেখো|বলো|পড়ো|পড়ুন|অনুবাদ/i;
+const IMAGE_DEICTIC_QUESTION_RE = /[?？]|\b(what|describe|explain|look|see|read|translate|ocr|transcribe|summarize|summarise|analyse|analyze|check)\b|কী|কি|ব্যাখ্যা|বুঝিয়ে|বুঝিয়ে|দেখো|বলো|পড়ো|পড়ুন|অনুবাদ/i;
 // R2-P2-S11-M2: bare shapes that only make sense about the attached
 // image — "কী লেখা আছে?" / "what is written?" / "what color?" / a
 // bare "explain" / "read" / "translate".

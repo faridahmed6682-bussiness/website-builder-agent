@@ -8,6 +8,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { canonicalizePath } from './pathSafety.ts';
+import { projectDirStem } from './sessionOwnership.ts';
 import { generatedImageExtension } from './auditPass1Guards.ts';
 
 export const GENERATED_MAX_BYTES = 10 * 1024 * 1024;
@@ -24,24 +25,36 @@ const GLOBAL_MAX_BYTES = 200 * 1024 * 1024;
 const SESSION_MAX_FILES = 50;
 const SESSION_MAX_BYTES = 40 * 1024 * 1024;
 const TTL_MS = 7 * 24 * 3600_000;
+// Pass2 B16-H1: owner-reserved partition — non-owner (free visitor)
+// images may use at most this much of the store, so rotating
+// session ids can never fill the owner's share. Identity tag is
+// hashed from pairing/uid (not the rotatable session id) and a
+// per-identity 24h cap bounds free generation rate.
+const NON_OWNER_MAX_FILES = 300;
+const NON_OWNER_MAX_BYTES = 120 * 1024 * 1024;
+const NON_OWNER_DAILY_MAX = 20;
+const GENERATED_NAME_RE = /^image-(?:([of])-)?([0-9a-f]{8}|shared)-[0-9a-f-]{36}\.(?:png|jpg|webp|gif)$/i;
 
 export type GeneratedImageExt = 'png' | 'jpg' | 'webp' | 'gif';
 
 /** Magic-byte sniff; returns null for anything that is not a real
  * png/jpeg/webp/gif (SVG/HTML masquerading as .png is refused). */
 export function sniffImageExt(buf: Buffer): GeneratedImageExt | null {
-  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'png';
-  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'jpg';
-  if (buf.length >= 6 && buf.toString('ascii', 0, 4) === 'GIF8') return 'gif';
-  if (buf.length >= 12 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') return 'webp';
-  return null;
+  const ext = generatedImageExtension(buf);
+  return ext === 'png' || ext === 'jpg' || ext === 'webp' || ext === 'gif' ? ext : null;
 }
 
 /** Stream-capped body read; cancels the reader on overflow (A16-L7). */
 export async function readBodyCapped(res: Response, cap = GENERATED_MAX_BYTES): Promise<Buffer> {
+  const overCap = (): Error => new Error(`response over the ${String(Math.round(cap / 1024 / 1024))} MB cap`);
   if (!res.body) {
+    // B16-L5: refuse up front when the declared length is over cap;
+    // a body-less response with no length is read once and checked
+    // (fetch always provides a stream for real network bodies).
+    const declared = Number(res.headers.get('content-length'));
+    if (Number.isFinite(declared) && declared > cap) throw overCap();
     const buf = Buffer.from(await res.arrayBuffer());
-    if (buf.length > cap) throw new Error(`response over the ${String(Math.round(cap / 1024 / 1024))} MB cap`);
+    if (buf.length > cap) throw overCap();
     return buf;
   }
   const reader = res.body.getReader();
@@ -50,14 +63,15 @@ export async function readBodyCapped(res: Response, cap = GENERATED_MAX_BYTES): 
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
-    bytes += value.byteLength;
-    if (bytes > cap) {
+    if (bytes + value.byteLength > cap) {
       await reader.cancel().catch(() => {});
-      throw new Error(`response over the ${String(Math.round(cap / 1024 / 1024))} MB cap`);
+      throw overCap();
     }
-    chunks.push(Buffer.from(value));
+    // View, not copy — Buffer.concat below makes the single copy.
+    chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+    bytes += value.byteLength;
   }
-  return Buffer.concat(chunks);
+  return Buffer.concat(chunks, bytes);
 }
 
 /** A05-M8 capped read: null (not a throw) when the cap is crossed. */
@@ -75,9 +89,11 @@ export async function readCappedImageBody(
 // In-flight reservations (A16-M1): concurrent calls reserve a slot
 // before fetching, so check-then-write cannot overshoot the quotas.
 const inFlight = new Map<string, number>();
-export function reserveGeneratedSlot(sessionTag: string): (() => void) | null {
+export function reserveGeneratedSlot(sessionTag: string, owner = false): (() => void) | null {
   const total = [...inFlight.values()].reduce((a, b) => a + b, 0);
-  if (total >= 4 || (inFlight.get(sessionTag) ?? 0) >= 2) return null;
+  // B16-H1 fairness: non-owners may hold at most 3 of 4 slots, so
+  // the owner always has a lane.
+  if (total >= 4 || (!owner && total >= 3) || (inFlight.get(sessionTag) ?? 0) >= 2) return null;
   inFlight.set(sessionTag, (inFlight.get(sessionTag) ?? 0) + 1);
   let released = false;
   return () => {
@@ -108,17 +124,17 @@ export interface SavedGeneratedImage {
 
 export async function saveGeneratedImage(
   buf: Buffer,
-  opts?: { sessionId?: string | null; label?: string },
+  opts?: { sessionId?: string | null; label?: string; owner?: boolean; identityKey?: string | null },
 ): Promise<SavedGeneratedImage>;
 export async function saveGeneratedImage(
   buf: Buffer,
   claimedExt: string,
-  opts?: { sessionId?: string | null; namePrefix?: string },
+  opts?: { sessionId?: string | null; namePrefix?: string; owner?: boolean; identityKey?: string | null },
 ): Promise<SavedGeneratedImage | { error: string }>;
 export async function saveGeneratedImage(
   buf: Buffer,
-  optsOrExt: { sessionId?: string | null; label?: string } | string = {},
-  maybeOpts: { sessionId?: string | null; namePrefix?: string } = {},
+  optsOrExt: { sessionId?: string | null; label?: string; owner?: boolean; identityKey?: string | null } | string = {},
+  maybeOpts: { sessionId?: string | null; namePrefix?: string; owner?: boolean; identityKey?: string | null } = {},
 ): Promise<SavedGeneratedImage | { error: string }> {
   // A05-M8 call shape (buf, claimedExt, opts) reports failures as
   // { error }; the A16 shape (buf, opts) throws. Both share the
@@ -134,10 +150,48 @@ export async function saveGeneratedImage(
   }
 }
 
+// Pass2 B16-M3: saves are serialised — quota scan + write is one
+// critical section, so concurrent saves cannot overshoot.
+let saveChain: Promise<unknown> = Promise.resolve();
+function withSaveLock<T>(fn: () => Promise<T>): Promise<T> {
+  const task = saveChain.then(fn, fn);
+  saveChain = task.catch(() => undefined);
+  return task;
+}
+
+interface StoreCounts {
+  totalFiles: number; totalBytes: number;
+  nonOwnerFiles: number; nonOwnerBytes: number;
+  identityFiles: number; identityBytes: number; identityToday: number;
+}
+
+/** Scan one generated dir: TTL-prune generated-shaped names and
+ * count the rest toward the quotas (B16-H2: project copies count
+ * and prune exactly like the public copy). */
+async function scanGeneratedDir(dir: string, tag: string, counts: StoreCounts): Promise<void> {
+  for (const name of await fs.readdir(dir).catch(() => [] as string[])) {
+    const st = await fs.stat(path.join(dir, name)).catch(() => null);
+    if (!st?.isFile()) continue;
+    const m = GENERATED_NAME_RE.exec(name);
+    if (m && Date.now() - st.mtimeMs > TTL_MS) {
+      await fs.unlink(path.join(dir, name)).catch(() => {});
+      continue;
+    }
+    counts.totalFiles += 1;
+    counts.totalBytes += st.size;
+    if (!m || m[1] !== 'o') { counts.nonOwnerFiles += 1; counts.nonOwnerBytes += st.size; }
+    if (m && m[2] === tag) {
+      counts.identityFiles += 1;
+      counts.identityBytes += st.size;
+      if (Date.now() - st.mtimeMs < 24 * 3600_000) counts.identityToday += 1;
+    }
+  }
+}
+
 async function saveGeneratedImageChecked(
   buf: Buffer,
   claimedExt: string | null,
-  opts: { sessionId?: string | null; label?: string; namePrefix?: string },
+  opts: { sessionId?: string | null; label?: string; namePrefix?: string; owner?: boolean; identityKey?: string | null },
 ): Promise<SavedGeneratedImage> {
   const ext = sniffImageExt(buf);
   if (!ext || generatedImageExtension(buf) !== ext) {
@@ -146,54 +200,65 @@ async function saveGeneratedImageChecked(
   if (claimedExt !== null && claimedExt !== ext) {
     throw new Error('Generated image data is not a valid image of the claimed type.');
   }
-  if (buf.length < 1024) throw new Error('Generated image is empty or truncated. Try a different prompt.');
+  // B16-L2: structural sniff above is the validity gate; the old
+  // flat 1 KB floor rejected legitimate tiny icons/logos.
+  if (buf.length < 32) throw new Error('Generated image is empty or truncated. Try a different prompt.');
   if (buf.length > GENERATED_MAX_BYTES) throw new Error('generated image over the 10 MB cap');
-  const tag = generatedSessionTag(opts.sessionId);
-  const publicDir = path.resolve(process.cwd(), 'public');
-  const dir = path.join(publicDir, 'generated');
-  await fs.mkdir(dir, { recursive: true });
-  // A05-M8: a symlinked public/generated escaping public/ is refused.
-  const realDir = canonicalizePath(dir);
-  const realPublic = canonicalizePath(publicDir);
-  if (realDir !== realPublic && !realDir.startsWith(realPublic + path.sep)) {
-    throw new Error('Generated-image directory resolves outside public/ — refusing to write through a symlink.');
-  }
-  let totalBytes = 0;
-  let fileCount = 0;
-  let sessionBytes = 0;
-  let sessionCount = 0;
-  for (const name of await fs.readdir(dir).catch(() => [] as string[])) {
-    const st = await fs.stat(path.join(dir, name)).catch(() => null);
-    if (!st?.isFile()) continue;
-    // A22-M2: TTL-prune only generated-shaped names — never another
-    // session's (or a hand-placed) named asset.
-    if (Date.now() - st.mtimeMs > TTL_MS && /-[0-9a-f]{8}-[0-9a-f-]{36}\.(?:png|jpg|webp|gif)$/i.test(name)) {
-      await fs.unlink(path.join(dir, name)).catch(() => {});
-      continue;
+  const owner = opts.owner === true;
+  const tag = generatedSessionTag(opts.identityKey || opts.sessionId);
+  return withSaveLock(async () => {
+    const publicDir = path.resolve(process.cwd(), 'public');
+    const dir = path.join(publicDir, 'generated');
+    await fs.mkdir(dir, { recursive: true });
+    const realDir = canonicalizePath(dir);
+    const realPublic = canonicalizePath(publicDir);
+    if (realDir !== realPublic && !realDir.startsWith(realPublic + path.sep)) {
+      throw new Error('Generated-image directory resolves outside public/ — refusing to write through a symlink.');
     }
-    totalBytes += st.size;
-    fileCount += 1;
-    if (name.startsWith(`image-${tag}-`)) { sessionBytes += st.size; sessionCount += 1; }
-  }
-  if (fileCount >= GLOBAL_MAX_FILES || totalBytes + buf.length > GLOBAL_MAX_BYTES) {
-    throw new Error('Generated-image storage is full right now — try again later.');
-  }
-  if (sessionCount >= SESSION_MAX_FILES || sessionBytes + buf.length > SESSION_MAX_BYTES) {
-    throw new Error('This session has reached its generated-image limit — reuse an earlier image or start a new chat.');
-  }
-  const fileName = `image-${tag}-${crypto.randomUUID()}.${ext}`;
-  await fs.writeFile(path.join(dir, fileName), buf);
-  let projectPath: string | undefined;
-  const sessionId = (opts.sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '');
-  if (sessionId) {
-    try {
-      const projDir = path.resolve(process.cwd(), 'projects', sessionId, 'generated');
-      await fs.mkdir(projDir, { recursive: true });
-      await fs.writeFile(path.join(projDir, fileName), buf);
-      projectPath = `generated/${fileName}`;
-    } catch { /* preview copy still works; project copy is best-effort */ }
-  }
-  return { fileName, imageUrl: `/generated/${fileName}`, url: `/generated/${fileName}`, projectPath, bytes: buf.length, ext };
+    const counts: StoreCounts = {
+      totalFiles: 0, totalBytes: 0, nonOwnerFiles: 0, nonOwnerBytes: 0,
+      identityFiles: 0, identityBytes: 0, identityToday: 0,
+    };
+    await scanGeneratedDir(dir, tag, counts);
+    // B16-H2: project copies are counted + TTL-pruned too. Bounded
+    // scan (first 500 project dirs); each save also prunes its own.
+    const projectsDir = path.resolve(process.cwd(), 'projects');
+    const projectNames = await fs.readdir(projectsDir).catch(() => [] as string[]);
+    for (const proj of projectNames.slice(0, 500)) {
+      await scanGeneratedDir(path.join(projectsDir, proj, 'generated'), tag, counts);
+    }
+    // The new image lands twice (public + project) when a session
+    // exists — account for both copies up front.
+    const copies = opts.sessionId ? 2 : 1;
+    if (counts.totalFiles + copies > GLOBAL_MAX_FILES
+      || counts.totalBytes + buf.length * copies > GLOBAL_MAX_BYTES) {
+      throw new Error('Generated-image storage is full right now — try again later.');
+    }
+    if (!owner && (counts.nonOwnerFiles + copies > NON_OWNER_MAX_FILES
+      || counts.nonOwnerBytes + buf.length * copies > NON_OWNER_MAX_BYTES)) {
+      throw new Error('Free image storage is full right now — try again later. (The owner reserve is protected.)');
+    }
+    if (!owner && counts.identityToday >= NON_OWNER_DAILY_MAX * copies) {
+      throw new Error('আজকের ফ্রি ছবির সীমা শেষ — কাল আবার চেষ্টা করুন। (Daily free-image limit reached — try again tomorrow.)');
+    }
+    if (counts.identityFiles >= SESSION_MAX_FILES * copies
+      || counts.identityBytes + buf.length * copies > SESSION_MAX_BYTES * copies) {
+      throw new Error('This session has reached its generated-image limit — reuse an earlier image or start a new chat.');
+    }
+    const fileName = `image-${owner ? 'o' : 'f'}-${tag}-${crypto.randomUUID()}.${ext}`;
+    await fs.writeFile(path.join(dir, fileName), buf);
+    let projectPath: string | undefined;
+    if (opts.sessionId) {
+      try {
+        // B16-L4: same stem rule as every other project dir.
+        const projDir = path.resolve(process.cwd(), 'projects', projectDirStem(opts.sessionId), 'generated');
+        await fs.mkdir(projDir, { recursive: true });
+        await fs.writeFile(path.join(projDir, fileName), buf);
+        projectPath = `generated/${fileName}`;
+      } catch { /* preview copy still works; project copy is best-effort */ }
+    }
+    return { fileName, imageUrl: `/generated/${fileName}`, url: `/generated/${fileName}`, projectPath, bytes: buf.length, ext };
+  });
 }
 
 /** Surrogate-safe prompt slice (A16-L2). */

@@ -8046,9 +8046,10 @@ const GENERIC_TRIGGERS = new Set([
   'management', 'advanced', 'modern', 'professional', 'quality', 'best',
   'practices', 'guide', 'complete', 'full', 'new', 'help', 'work', 'research',
   'writing', 'content', 'page', 'website', 'site', 'app', 'email',
+  'make', 'makes', 'making', 'democratizes', 'get', 'set', 'add', 'way', 'thing',
 ]);
 const BENGALI_CORE_TRIGGERS: Record<string, string[]> = {
-  'frontend-design': ['ওয়েবসাইট', 'ওয়েবসাইট', 'ল্যান্ডিং পেজ', 'ডিজাইন', 'হোমপেজ', 'পোর্টফোলিও', 'landing page', 'homepage'],
+  'frontend-design': ['ওয়েবসাইট', 'ওয়েবসাইট', 'ল্যান্ডিং পেজ', 'ডিজাইন', 'হোমপেজ', 'পোর্টফোলিও', 'landing page', 'homepage'],
   'frontend-developer': ['ওয়েবসাইট বানাও', 'সাইট বানাও', 'ওয়েব অ্যাপ', 'রিঅ্যাক্ট'],
   'bd-shop-frontend': ['দোকান', 'শপ', 'ই-কমার্স', 'পণ্য', 'অর্ডার'],
   'motion-brew-components': ['অ্যানিমেশন', 'এনিমেশন', 'মোশন', 'animation', 'animated'],
@@ -8200,7 +8201,19 @@ export const BUILD_FIX_ONLY_SKILLS = new Set<string>([
  * matchSkillsForPrompt). Kept to exactly the words whose bare
  * single-word triggers this slice drops, so no other skill's
  * name-part matching changes. */
-const GENERIC_NAME_PARTS = new Set(['research', 'spec', 'constraint', 'agent', 'design', 'expert', 'developer', 'development', 'management', 'system', 'tool', 'tools', 'pro', 'app', 'web', 'code', 'data', 'test', 'testing', 'build', 'builder', 'general', 'advanced', 'modern']);
+const GENERIC_NAME_PARTS = new Set(['research', 'spec', 'constraint', 'agent', 'design', 'expert', 'developer', 'development', 'management', 'system', 'tool', 'tools', 'pro', 'app', 'web', 'code', 'data', 'test', 'testing', 'build', 'builder', 'general', 'advanced', 'modern', 'manager', 'senior', 'engineer', 'make', 'ship', 'audit', 'review', 'security', 'performance', 'architecture', 'optimize', 'python', 'railway', 'write']);
+
+// Pass2 B21-M1: a single-word trigger shared by many skills is not a
+// signal ('optimize' x23, 'architecture' x18, 'railway' x13...).
+// Frequency is computed once at load; common single words score
+// weakly and never count as "strong" on their own.
+const TRIGGER_FREQUENCY = new Map<string, number>();
+for (const skill of CODING_SKILLS_REGISTRY) {
+  for (const t of new Set(skill.triggers.map((x) => x.toLowerCase().trim()))) {
+    TRIGGER_FREQUENCY.set(t, (TRIGGER_FREQUENCY.get(t) ?? 0) + 1);
+  }
+}
+const COMMON_TRIGGER_FREQ = 5;
 
 export function matchSkillsForPrompt(
   prompt: string,
@@ -8230,6 +8243,12 @@ export function matchSkillsForPrompt(
         // word in the matched trigger adds +2, so an exact phrase
         // outscores any single-word trigger + name-part combination.
         const words = t.split(/\s+/).length;
+        const commonSingle = words === 1 && (TRIGGER_FREQUENCY.get(t) ?? 0) > COMMON_TRIGGER_FREQ
+          && !BENGALI_CORE_TRIGGERS[skill.name]?.includes(t);
+        if (commonSingle) {
+          score += 1;
+          continue;
+        }
         if (words > 1 || t.length >= 8 || skill.name.split('-').includes(t) || BUILD_FIX_ONLY_SKILLS.has(skill.name)) { strong = true; score += 1; }
         // Core build skills' curated triggers outrank vendored duplicates.
         if (BENGALI_CORE_TRIGGERS[skill.name]?.includes(t)) score += 4;

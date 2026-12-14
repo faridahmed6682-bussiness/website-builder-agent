@@ -9,7 +9,7 @@
 // list, and test-ram-slim-worker pins the bundle externals.
 
 import http from 'node:http';
-import { scrubKeyMaterial } from '../agent/keyScrub.ts';
+import { scrubKeyMaterial, installConsoleScrub, scrubbedErrorText } from '../agent/keyScrub.ts';
 import { formatMemoryUsage } from '../agent/memoryInstrumentation.ts';
 import { createWorkerApp, resolveWorkerSecret } from './internalRoutes.ts';
 import { wireWorkerExecutors } from './wireExecutors.ts';
@@ -48,6 +48,7 @@ let crashHandlersRegistered = false;
  * the same UID can read /proc/<pid>/environ there; the slim entry
  * exists partly to close that). */
 export function startWorker(opts: { secret?: string } = {}): http.Server {
+  installConsoleScrub();
   const raw = (process.env.SERVICE_ROLE ?? '').trim().toLowerCase();
   if (raw !== '' && raw !== 'worker') {
     throw new Error('worker entry requires SERVICE_ROLE=worker (or unset)');
@@ -61,13 +62,13 @@ export function startWorker(opts: { secret?: string } = {}): http.Server {
     process.on('unhandledRejection', (reason) => {
       console.error(
         '[worker] [unhandledRejection]',
-        scrubKeyMaterial(reason instanceof Error ? reason.message : String(reason)),
+        scrubbedErrorText(reason),
         formatMemoryUsage(),
       );
       process.exit(1);
     });
     process.on('uncaughtException', (err) => {
-      console.error('[worker] [uncaughtException]', scrubKeyMaterial(err.message), formatMemoryUsage());
+      console.error('[worker] [uncaughtException]', scrubbedErrorText(err), formatMemoryUsage());
       process.exit(1);
     });
   }

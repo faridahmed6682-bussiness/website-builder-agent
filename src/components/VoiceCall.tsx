@@ -62,12 +62,12 @@ interface VoiceCallProps {
 const WAVE_BARS = [0.6, 1, 0.8, 0.9, 0.7];
 
 function stateLabel(state: LiveCallState, detail?: string): string {
-  if (state === 'waking') return detail ?? 'Waking up…';
-  if (state === 'connecting') return detail ?? 'Connecting…';
-  if (state === 'listening') return 'Listening… speak now';
-  if (state === 'speaking') return 'Speaking…';
-  if (state === 'error') return 'Call failed';
-  return 'Live call';
+  if (state === 'waking') return detail ?? 'সার্ভার জেগে উঠছে…';
+  if (state === 'connecting') return detail ?? 'যুক্ত হচ্ছে…';
+  if (state === 'listening') return 'শুনছি… এখন বলুন';
+  if (state === 'speaking') return 'বলছি…';
+  if (state === 'error') return 'কলটি হয়নি';
+  return 'লাইভ কল';
 }
 
 /** Ensure the browser has an authenticated session cookie (pairingId cookie or

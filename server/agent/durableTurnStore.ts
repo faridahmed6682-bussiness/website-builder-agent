@@ -317,7 +317,8 @@ export function validatePersistedTurnRecord(value: unknown): PersistedTurnRecord
   if (typeof value.finishedAt === 'number' && Number.isFinite(value.finishedAt)) {
     record.finishedAt = value.finishedAt;
   }
-  if (typeof value.latestImageUrl === 'string') record.latestImageUrl = value.latestImageUrl;
+  if (typeof value.latestImageUrl === 'string') record.latestImageUrl = scrubKeyMaterial(value.latestImageUrl);
+  if (Array.isArray(value.imageUrls)) record.imageUrls = value.imageUrls.filter((u): u is string => typeof u === 'string').slice(-12).map((u) => scrubKeyMaterial(u));
   if (typeof value.previewUrl === 'string') record.previewUrl = value.previewUrl;
   if (isRecord(value.keyInfo)) {
     const ki: Record<string, unknown> = {};

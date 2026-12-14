@@ -5748,13 +5748,39 @@ export async function inlineSkillFullText(skill: {
   const m = skill.instructions.match(/server\/agent\/skills\/[A-Za-z0-9_./-]+\/SKILL\.md/);
   if (!m) return { ...skill, fullTextIncluded: false };
   const rel = m[0];
-  // Pass1 A21-M3: resolve from this module, not process.cwd(); realpath
-  // containment so a symlink inside skills/ cannot escape the root.
-  const skillsRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), 'skills');
+  const stopStub = {
+    ...skill,
+    instructions: `STOP — the full text of this skill (${rel}) could not be read; do not act on this stub alone. Retry read_skill, or pick another skill.\n${skill.instructions}`,
+    fullTextIncluded: false as const,
+  };
+  // Pass2 B21-C1: production runs the esbuild bundle in dist-server/,
+  // so <module>/skills only exists when the build copies it there
+  // (scripts/copy-skills.mjs, wired into build:api/build:server).
+  // Also try the repo layout relative to the bundle and cwd, so a
+  // bundle run from the repo root works even without the copy.
+  // Realpath containment so a symlink cannot escape the root.
+  const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+  const rootCandidates = [
+    path.join(moduleDir, 'skills'),
+    path.join(moduleDir, '..', 'server', 'agent', 'skills'),
+    path.join(process.cwd(), 'server', 'agent', 'skills'),
+    path.join(process.cwd(), 'dist-server', 'skills'),
+  ];
+  let skillsRoot: string | null = null;
+  for (const cand of rootCandidates) {
+    try {
+      const real = await fs.realpath(cand);
+      await fs.access(path.join(real, rel.replace(/^server\/agent\/skills\//, '')));
+      skillsRoot = real;
+      break;
+    } catch { /* try next candidate */ }
+  }
+  if (!skillsRoot) return stopStub;
   const abs = path.resolve(skillsRoot, rel.replace(/^server\/agent\/skills\//, ''));
   try {
     const [realRoot, realAbs] = await Promise.all([fs.realpath(skillsRoot), fs.realpath(abs)]);
-    if (!realAbs.startsWith(realRoot + path.sep)) return { ...skill, fullTextIncluded: false };
+    // B21-M4: containment escape gets the same STOP treatment.
+    if (!realAbs.startsWith(realRoot + path.sep)) return stopStub;
     const st = await fs.stat(realAbs);
     let stripped = skillTextCache.get(realAbs)?.mtimeMs === st.mtimeMs
       ? skillTextCache.get(realAbs)?.text
@@ -5784,11 +5810,7 @@ export async function inlineSkillFullText(skill: {
       ...(nextOffset !== undefined ? { nextOffset } : {}),
     };
   } catch {
-    return {
-      ...skill,
-      instructions: `STOP — the full text of this skill (${rel}) could not be read; do not act on this stub alone. Retry read_skill, or pick another skill.\n${skill.instructions}`,
-      fullTextIncluded: false,
-    };
+    return stopStub;
   }
 }
 
@@ -8935,18 +8957,20 @@ export async function executeServerTool(
           const query = (strField(toolArgs, 'SkillQuery') || strField(toolArgs, 'query') || '').trim().toLowerCase();
           const all = listAllSkillsSummary();
           const matched = query
-            ? all.filter((sk) => sk.name.includes(query) || sk.category.toLowerCase() === query
+            ? all.filter((sk) => sk.name.includes(query) || sk.category.toLowerCase().includes(query)
               || sk.description.toLowerCase().includes(query)
               || sk.triggers.some((t) => t.toLowerCase().includes(query)))
             : all;
-          const page = matched.slice(0, 40).map(({ name, category, description }) => ({ name, category, description }));
+          const listOffsetRaw = toolArgs.SkillOffset ?? toolArgs.skillOffset ?? toolArgs.offset;
+          const listOffset = Math.max(0, Math.trunc(Number(listOffsetRaw)) || 0);
+          const page = matched.slice(listOffset, listOffset + 40).map(({ name, category, description }) => ({ name, category, description }));
+          const nextListOffset = listOffset + page.length < matched.length ? listOffset + page.length : undefined;
           return {
             availableSkills: page,
             totalSkills: all.length,
             matchedSkills: matched.length,
-            note: query
-              ? `Showing ${String(page.length)} of ${String(matched.length)} skills matching "${query}". Refine SkillQuery for more, or read_skill an exact name.`
-              : `Showing first ${String(page.length)} of ${String(all.length)} skills. Pass SkillQuery (keyword or category) to search, or read_skill an exact name from the system-prompt list.`,
+            ...(nextListOffset !== undefined ? { nextOffset: nextListOffset } : {}),
+            note: `Showing ${String(page.length)} of ${String(matched.length)} skills${query ? ` matching "${query}"` : ''} from offset ${String(listOffset)}.${nextListOffset !== undefined ? ` Call read_skill 'list' again with SkillOffset ${String(nextListOffset)} for the next page, or refine SkillQuery.` : ''} Read an exact name for full text.`,
           };
         }
         const skill = getSkillByName(skillName);
@@ -8959,7 +8983,7 @@ export async function executeServerTool(
         }
         const offsetRaw = toolArgs.SkillOffset ?? toolArgs.skillOffset ?? toolArgs.offset;
         const offset = typeof offsetRaw === 'number' ? offsetRaw : Number(offsetRaw) || 0;
-        return await inlineSkillFullText(skill, { offset });
+        return await inlineSkillFullText(skill, { offset, maxChars: 16_000 }); // B21-H2: page fits the 20k tool cap incl. nextOffset
       }
 
       case 'analyze_project': {
@@ -10247,7 +10271,8 @@ export async function executeServerTool(
 
       case 'generate_image': {
         const toolArgs = args as Record<string, unknown>;
-        const rawPrompt = (typeof toolArgs.Prompt === 'string' && toolArgs.Prompt) || (typeof toolArgs.prompt === 'string' && toolArgs.prompt) || 'Modern web application interface';
+        const rawPrompt = ((typeof toolArgs.Prompt === 'string' && toolArgs.Prompt) || (typeof toolArgs.prompt === 'string' && toolArgs.prompt) || '').trim();
+        if (!rawPrompt) return { error: 'generate_image needs a Prompt describing the image.' };
         const { text: prompt, truncated: promptTruncated } = slicePrompt(rawPrompt, 1000);
         // Pass1 A16-M2: ImageName is a label only — the file name is
         // always UUID-minted, so sessions cannot overwrite each other.
@@ -10256,11 +10281,13 @@ export async function executeServerTool(
         const sizeByAspect: Record<string, string> = {
           '1:1': '1024x1024', '16:9': '1024x576', '4:3': '1024x768', '9:16': '576x1024', '3:4': '768x1024',
         };
+        const aspectKnown = aspect in sizeByAspect;
         const size = sizeByAspect[aspect] ?? '1024x1024';
         const freeLlmKey = (process.env.FREE_LLM_API_KEY || '').trim();
         const freeLlmImageUrl = (process.env.FREE_LLM_API_URL || '').trim();
         if (freeLlmKey && freeLlmImageUrl) {
-          const release = reserveGeneratedSlot(generatedSessionTag(execCtx?.sessionId));
+          const imgOwner = execCtx?.pairingId == null || isOwnerKey(ownerKeyForPairing(execCtx.pairingId));
+          const release = reserveGeneratedSlot(generatedSessionTag(execCtx?.pairingId || execCtx?.googleSub || execCtx?.sessionId), imgOwner);
           if (!release) return { error: 'Too many image generations in flight right now — wait for one to finish, then retry.', prompt };
           try {
             const base = freeLlmImageUrl.replace(/\/+$/, '').replace(/\/chat\/completions$/, '');
@@ -10295,14 +10322,14 @@ export async function executeServerTool(
               buf = await readBodyCapped(imgRes);
             }
             if (!buf) return { error: 'Free image backend returned no image data — try generate_image_pollinations instead.', prompt };
-            const saved = await saveGeneratedImage(buf, { sessionId: execCtx?.sessionId, label });
+            const saved = await saveGeneratedImage(buf, { sessionId: execCtx?.sessionId, label, owner: imgOwner, identityKey: execCtx?.pairingId || execCtx?.googleSub || execCtx?.sessionId });
             return {
               imageUrl: saved.imageUrl,
               ...(saved.projectPath ? { projectPath: saved.projectPath } : {}),
               ...(label ? { label } : {}),
               prompt,
               size,
-              description: `Generated image saved to ${saved.imageUrl} (FreeLLMAPI, ${size}).${saved.projectPath ? ` Project copy at ${saved.projectPath} — reference that relative path from the built site.` : ''}${promptTruncated ? ' Note: prompt was truncated to 1000 chars.' : ''}`,
+              description: `Generated image saved to ${saved.imageUrl} (FreeLLMAPI, ${size}).${saved.projectPath ? ` Project copy at ${saved.projectPath} — reference that relative path from the built site.` : ''}${promptTruncated ? ' Note: prompt was truncated to 1000 chars.' : ''}${aspectKnown ? '' : ` Note: unknown AspectRatio "${aspect}" — used 1:1 (${size}).`}`,
             };
           } catch (imgErr: unknown) {
             const msg = scrubKeyMaterial(imgErr instanceof Error ? imgErr.message : String(imgErr)).slice(0, 200);

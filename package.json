@@ -6,9 +6,9 @@
   "scripts": {
     "dev": "tsx server.ts",
     "build": "npm run lint:build && vite build && npm run build:server",
-    "build:api": "npm run lint:build && vite build && esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-server/server.js",
+    "build:api": "npm run lint:build && vite build && esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-server/server.js && node scripts/copy-skills.mjs",
     "build:worker": "npm run lint:build && esbuild server/workerMain.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-server/worker.js && esbuild server/workerAppMain.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-server/worker-app.js",
-    "build:server": "esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-server/server.js && esbuild server/workerMain.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-server/worker.js && esbuild server/workerAppMain.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-server/worker-app.js",
+    "build:server": "esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-server/server.js && esbuild server/workerMain.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-server/worker.js && esbuild server/workerAppMain.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-server/worker-app.js && node scripts/copy-skills.mjs",
     "start": "node dist-server/server.js",
     "start:worker": "node dist-server/worker.js",
     "preview": "vite preview",
@@ -18,7 +18,8 @@
     "lint:eslint": "eslint .",
     "knip": "knip",
     "test": "tsx scripts/run-all-tests.mts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "copy:skills": "node scripts/copy-skills.mjs"
   },
   "dependencies": {
     "@codesandbox/sandpack-react": "^2.20.0",

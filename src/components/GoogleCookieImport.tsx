@@ -246,7 +246,7 @@ const CookieImportSection: React.FC<CookieImportSectionProps> = ({
           : clearedMessage,
       });
     } catch (err: unknown) {
-      setMsg({ kind: 'err', text: errorMessage(err, 'মুছতে পারা যায়নি — আবার চেষ্টা করুন।') });
+      setMsg({ kind: 'err', text: errorMessage(err, 'মুছে ফেলা যায়নি — আবার চেষ্টা করুন।') });
     } finally {
       setClearing(false);
     }

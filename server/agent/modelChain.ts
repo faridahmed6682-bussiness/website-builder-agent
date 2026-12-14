@@ -2146,6 +2146,14 @@ function labelForModel(id: string): string {
   return id.replace(/:free$/i, ' (:free)');
 }
 
+export function isVisionCapableModel(id: string): boolean {
+  const clean = (id || '').trim();
+  if (!clean || clean.startsWith('auto:')) return false;
+  // Non-generative media ids are never vision chat models.
+  if (/(tts|embedding|embed|live|imagen|image-generation|veo|lyria|audio|whisper|music)/i.test(clean)) return false;
+  return isVisionCapableFreeModel(clean, providerOf(clean));
+}
+
 function isVisionCapableFreeModel(id: string, provider: string): boolean {
   // A gemini-* generative model is multimodal by family, whatever
   // provider label the catalog entry carries (a test seed, or a
@@ -2155,8 +2163,8 @@ function isVisionCapableFreeModel(id: string, provider: string): boolean {
   // Media/non-generative gemini ids (tts/live/image/embedding) are
   // already excluded by isSelectableFreeModel before this runs.
   if (/^gemini-/i.test(id)) return true;
-  if (provider === 'gemini' && /^gemma-4/i.test(id)) return true;
-  return /(vl|omni|vision|multimodal|gemma-4)/i.test(id);
+  if (provider === 'gemini' && /^gemma-[34]/i.test(id)) return true;
+  return /(vl|omni|vision|multimodal|gemma-[34])/i.test(id);
 }
 
 export function getAllModelsByTask(opts: { voiceModels?: readonly string[]; ttsModels?: readonly string[]; keyedProviders?: Set<string> } = {}): Record<AllModelTask, AllModelOption[]> {

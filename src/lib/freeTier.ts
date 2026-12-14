@@ -152,7 +152,7 @@ export function freeTierBannerCopy(
   signedIn: boolean,
 ): FreeTierBannerCopy {
   const training = status?.trainingLanes?.length
-    ? ` এখন চালু ফ্রি লেনের মধ্যে ${status.trainingLanes.join(', ')} প্রম্পট শেখার কাজে ব্যবহার করতে পারে; কোনো কোনো লেনে প্রম্পট কিছুদিন লগ থাকতে বা অন্য দেশের সার্ভার ঘুরতে পারে — গোপন বা ব্যক্তিগত কোড এখানে দেবেন না।`
+    ? ` এখন চালু ফ্রি লেনগুলোর মধ্যে ${status.trainingLanes.join(', ')} লেন আপনার প্রম্পট শেখার কাজে ব্যবহার করতে পারে; কোনো কোনো লেনে প্রম্পট কিছুদিন লগ থাকতে বা অন্য দেশের সার্ভার ঘুরতে পারে — গোপন বা ব্যক্তিগত কোড এখানে দেবেন না।`
     : ' কিছু ফ্রি মডেল প্রম্পট শেখার কাজে ব্যবহার করতে পারে, কোনো কোনো লেনে প্রম্পট কিছুদিন লগ থাকতে বা অন্য দেশের সার্ভার ঘুরতে পারে — গোপন বা ব্যক্তিগত কোড এখানে দেবেন না। ছবি বানাতে দিলে ছবির বর্ণনা (prompt) Pollinations-এর কাছে যায়।';
   const limits = 'ফ্রি টার্নের সংখ্যার সীমা নেই, তবে ফ্রি সার্ভিসে কিছু টুল নেই: ওয়েবসাইটের শেষ যাচাই (verify), deploy, GitHub, ব্রাউজার, ভয়েস/লাইভ কল, ব্যাকগ্রাউন্ড জব আর পাঠানো ছবি পড়া ফ্রিতে হয় না (ছবি বানানো আর ওয়েব সার্চ হয়)। একসঙ্গে সীমিত সংখ্যক ফ্রি কাজ চলতে পারে এবং কোনো লাইন নেই — জায়গা ব্যস্ত থাকলে পরে নিজে আবার চেষ্টা করতে হবে।';
   const ownKey = 'Keys ট্যাবে নিজের API key যোগ করলে ফ্রি জায়গার অপেক্ষা লাগে না এবং বেশি টুল পাওয়া যায়, তবে সেই key-এর নিজের ফ্রি সীমা (RPM/RPD) থাকে।';
@@ -166,7 +166,7 @@ export function freeTierBannerCopy(
     when the server sent a code without its own messageBn. Friendly,
     states the reset, offers the own-key path; never mentions IPs,
     bots, status codes or upstream names. */
-const FREE_TIER_CAP_MESSAGES: Record<FreeTierCode, string> = {
+export const FREE_TIER_CAP_MESSAGES: Record<FreeTierCode, string> = {
   // Legacy codes: no turn/build cap emits them any more.
   FREE_TIER_DAILY_CAP:
     'ফ্রি সার্ভিস এখন ব্যস্ত আছে। কিছুক্ষণ পর আবার চেষ্টা করুন।',

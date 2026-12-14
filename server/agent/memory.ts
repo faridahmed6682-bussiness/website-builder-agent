@@ -24,6 +24,7 @@ import { claimSession, filterOwnedSessionIds, getSessionOwner, isOwnerKey, owner
 import { isArchiveExcludedBasename, isSecretBasename } from './secretDenyList.ts';
 import { SkippedList, StreamingZipWriter, ZIP_ENTRY_MAX_BYTES, ZIP_MAX_ENTRIES } from './streamZip.ts';
 import { atomicWriteFile } from './atomicFile.ts';
+import { scrubKeyMaterial } from './keyScrub.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 export const MEMORY_FILE = path.join(DATA_DIR, 'memory.md');
@@ -722,7 +723,7 @@ export async function saveChatTurn(sessionId: string, userText: string, assistan
       chat.messages.push(m);
     };
     push({ role: 'user', text: truncateStoredText(userText), at: now, ...(imageRef ? { image: imageRef } : {}) });
-    push({ role: 'model', text: truncateStoredText(assistantText), at: now });
+    push({ role: 'model', text: truncateStoredText(scrubKeyMaterial(assistantText)), at: now }); // B23-M4: assistant text scrubbed at write (user text verbatim)
     // Cap history at 500 messages (oldest dropped) so the file stays small.
     // R3 MEMORY L3: a dropped message's image file goes with it — the old
     // code left orphaned files in data/chat-images/ forever.
@@ -852,7 +853,7 @@ export async function updateChatSummary(sessionId: string, summary: string, upTo
   return withMemoryWriteLock(chatWriteLockKey(sessionId), async () => {
     const chat = await loadChat(sessionId);
     if (!chat) return;
-    chat.summary = summary.slice(0, CHAT_MAX_SUMMARY_CHARS);
+    chat.summary = scrubKeyMaterial(summary).slice(0, CHAT_MAX_SUMMARY_CHARS);
     chat.summaryUpTo = upTo;
     chat.updatedAt = Date.now();
     const { serialised, dropped } = trimChatToBudget(chat);

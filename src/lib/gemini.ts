@@ -27,6 +27,8 @@ export interface ChatMessage {
    * path). Stripped from the send copy when it is a data-URL — see
    * trimMessagesToWindow. */
   imageUrl?: string;
+  /** All generated images of the turn (B16-M2); imageUrl = latest. */
+  imageUrls?: string[];
 }
 
 /** One clarifying question from the server's `ask_question` SSE event —
@@ -53,6 +55,7 @@ export interface TurnStatusSnapshot {
   modifiedFiles?: string[];
   committedText?: string;
   latestImageUrl?: string;
+  imageUrls?: string[];
   previewUrl?: string;
   keyInfo?: KeyMetadata;
   teamStatuses?: Array<{ agent: string; status: string; detail?: string }>;
@@ -191,7 +194,7 @@ export interface ChatAIOptions {
 }
 
 export interface TurnStreamCallbacks {
-  onUpdateText: (text: string, imageUrl?: string) => void;
+  onUpdateText: (text: string, imageUrl?: string, imageUrls?: string[]) => void;
   onAction: (action: string) => void;
   onRotateKey: (keyId: string, cooldownSec: number) => void;
   onPreviewReady: (url: string, html?: string, sessionId?: string) => void;
@@ -301,6 +304,7 @@ async function consumeTurnSseResponse(
   let buffer = '';
   let accumulatedText = initialText;
   let latestImageUrl: string | undefined = initialImageUrl;
+  const imageUrls: string[] = initialImageUrl ? [initialImageUrl] : [];
   let sawDone = false;
   // A12-M1: stream_gap bookkeeping — dropped events are resynced from
   // the turn snapshot before this function returns.
@@ -370,12 +374,15 @@ async function consumeTurnSseResponse(
 
       case 'text':
         if (typeof event.text === 'string') accumulatedText = event.text;
-        callbacks.onUpdateText(accumulatedText, latestImageUrl);
+        callbacks.onUpdateText(accumulatedText, latestImageUrl, [...imageUrls]);
         break;
 
       case 'image':
-        if (typeof event.imageUrl === 'string') latestImageUrl = event.imageUrl;
-        callbacks.onUpdateText(accumulatedText, latestImageUrl);
+        if (typeof event.imageUrl === 'string') {
+          latestImageUrl = event.imageUrl;
+          if (!imageUrls.includes(event.imageUrl)) imageUrls.push(event.imageUrl);
+        }
+        callbacks.onUpdateText(accumulatedText, latestImageUrl, [...imageUrls]);
         break;
 
       case 'action':
@@ -537,7 +544,7 @@ async function consumeTurnSseResponse(
         if (typeof event.fullText === 'string' && event.fullText
           && event.fullText !== accumulatedText) {
           accumulatedText = event.fullText;
-          callbacks.onUpdateText(accumulatedText, latestImageUrl);
+          callbacks.onUpdateText(accumulatedText, latestImageUrl, [...imageUrls]);
         }
         if (event.cancelled === true) callbacks.onCancelled?.();
         const doneKeyId =
@@ -606,10 +613,11 @@ async function consumeTurnSseResponse(
       if (!snapshot) return false;
       if (snapshot.committedText && snapshot.committedText !== accumulatedText) {
         accumulatedText = snapshot.committedText;
-        callbacks.onUpdateText(accumulatedText, snapshot.latestImageUrl ?? latestImageUrl);
+        for (const u of snapshot.imageUrls ?? []) if (!imageUrls.includes(u)) imageUrls.push(u);
+        callbacks.onUpdateText(accumulatedText, snapshot.latestImageUrl ?? latestImageUrl, [...imageUrls]);
       } else if (snapshot.latestImageUrl && snapshot.latestImageUrl !== latestImageUrl) {
         latestImageUrl = snapshot.latestImageUrl;
-        callbacks.onUpdateText(accumulatedText, latestImageUrl);
+        callbacks.onUpdateText(accumulatedText, latestImageUrl, [...imageUrls]);
       }
       for (const step of snapshot.actionSteps ?? []) callbacks.onActionStep?.(step);
       for (const filePath of snapshot.modifiedFiles ?? []) {
@@ -702,6 +710,8 @@ export function parseTurnStatusSnapshot(value: unknown): TurnStatusSnapshot | nu
   if (modifiedFiles) snapshot.modifiedFiles = modifiedFiles;
   if (typeof value.committedText === 'string') snapshot.committedText = value.committedText;
   if (typeof value.latestImageUrl === 'string') snapshot.latestImageUrl = value.latestImageUrl;
+  const snapImageUrls = asStringArray(value.imageUrls);
+  if (snapImageUrls) snapshot.imageUrls = snapImageUrls.slice(-12);
   if (typeof value.previewUrl === 'string') snapshot.previewUrl = value.previewUrl;
   if (isRecord(value.keyInfo)) {
     const keyInfo: KeyMetadata = {};

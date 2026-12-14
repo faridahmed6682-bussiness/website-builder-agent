@@ -39,7 +39,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport, getDefaultEnvironment } from '@modelcontextprotocol/sdk/client/stdio.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { resolveServerEntry } from './resolveEntry.ts';
-import { scrubKeyMaterial } from '../agent/keyScrub.ts';
+import { scrubKeyMaterial, scrubDeep } from '../agent/keyScrub.ts';
 import { resolveMcpCredential } from './config.ts';
 import { listServerDefs } from './registry.ts';
 import {
@@ -184,8 +184,8 @@ export function capStructuredContent(value: unknown): Record<string, unknown> | 
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
   let json: string;
   try { json = JSON.stringify(value); } catch { return undefined; }
-  if (json.length <= MCP_MAX_TOOL_TEXT_CHARS) return value as Record<string, unknown>;
-  return { truncated: true, preview: json.slice(0, MCP_MAX_TOOL_TEXT_CHARS) };
+  if (json.length <= MCP_MAX_TOOL_TEXT_CHARS) return scrubDeep(value) as Record<string, unknown>;
+  return { truncated: true, preview: scrubKeyMaterial(json.slice(0, MCP_MAX_TOOL_TEXT_CHARS)) };
 }
 
 /** Race a promise against a timeout that is CLEARED on settle (low

@@ -25,6 +25,18 @@ function errorMessage(e: unknown): string {
   return scrubKeyMaterial(e instanceof Error && e.message ? e.message : 'Request failed.');
 }
 
+/** B23-L3: validation/not-found throws are client errors, not 500. */
+function errorStatus(e: unknown): number {
+  const rec = (typeof e === 'object' && e !== null ? e : {}) as Record<string, unknown>;
+  const declared = typeof rec.status === 'number' ? rec.status
+    : typeof rec.statusCode === 'number' ? rec.statusCode : undefined;
+  if (declared && declared >= 400 && declared < 600) return declared;
+  const msg = e instanceof Error ? e.message : '';
+  if (/not found|no such|does not exist/i.test(msg)) return 404;
+  if (/invalid|must be|required|too (large|long|many)|exceeds|malformed/i.test(msg)) return 400;
+  return 500;
+}
+
 function parseTurn(body: unknown): ChatTurn | null {
   if (!body || typeof body !== 'object') return null;
   const b = body as Record<string, unknown>;
@@ -61,7 +73,7 @@ export function registerPerChatMemoryRoutes(app: Express): void {
         // so other pairings' chats are never counted.
         res.json(await getPerChatMemoryStatus(ownerKeyForPairing(resolvePairingId(req))));
       } catch (e) {
-        res.status(500).json({ error: errorMessage(e) });
+        res.status(errorStatus(e)).json({ error: errorMessage(e) });
       }
     })();
   });
@@ -80,7 +92,7 @@ export function registerPerChatMemoryRoutes(app: Express): void {
         const memory = await loadPerChatMemory(req.params.conversationId || '', owner);
         res.json({ memory });
       } catch (e) {
-        res.status(500).json({ error: errorMessage(e) });
+        res.status(errorStatus(e)).json({ error: errorMessage(e) });
       }
     })();
   });
@@ -103,7 +115,7 @@ export function registerPerChatMemoryRoutes(app: Express): void {
         const memory = await recordChatTurn(req.params.conversationId || '', turn, { ownerKey: owner });
         res.json({ ok: true, updatedAtMs: memory ? memory.updatedAtMs : null });
       } catch (e) {
-        res.status(500).json({ error: errorMessage(e) });
+        res.status(errorStatus(e)).json({ error: errorMessage(e) });
       }
     })();
   });

@@ -430,7 +430,7 @@ await check('L3: order-success offers a WhatsApp retry', () => {
   const Shop = (sandbox as { Shop?: ShopApi }).Shop;
   assert.ok(Shop, 'Shop global exposed');
   Shop.config.whatsappNumber = '8801712345678';
-  Shop.addToCart('guard-12', 1);
+  Shop.addToCart('razor-12', 1);
   const order = Shop.buildOrder({ name: 'ফরিদ', phone: '01712345678', address: 'রংপুর সদর', area: 'dhaka', payment: 'cod', txnId: '' });
   Shop.saveOrder(order);
   Shop.initOrderSuccess();

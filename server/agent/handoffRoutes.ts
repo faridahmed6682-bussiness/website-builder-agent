@@ -28,13 +28,24 @@ function errorMessage(e: unknown): string {
   return scrubKeyMaterial(e instanceof Error && e.message ? e.message : 'Request failed.');
 }
 
+function errorStatus(e: unknown): number {
+  const rec = (typeof e === 'object' && e !== null ? e : {}) as Record<string, unknown>;
+  const declared = typeof rec.status === 'number' ? rec.status
+    : typeof rec.statusCode === 'number' ? rec.statusCode : undefined;
+  if (declared && declared >= 400 && declared < 600) return declared;
+  const msg = e instanceof Error ? e.message : '';
+  if (/not found|no such|does not exist/i.test(msg)) return 404;
+  if (/invalid|must be|required|too (large|long|many)|exceeds|malformed/i.test(msg)) return 400;
+  return 500;
+}
+
 export function registerHandoffRoutes(app: Express): void {
   app.get('/api/handoff/conversations', (req: Request, res: Response) => {
     void (async () => {
       try {
         res.json({ conversations: await listCloudConversations(ownerKeyForPairing(resolvePairingId(req))) });
       } catch (e) {
-        res.status(500).json({ error: errorMessage(e) });
+        res.status(errorStatus(e)).json({ error: errorMessage(e) });
       }
     })();
   });
@@ -50,10 +61,10 @@ export function registerHandoffRoutes(app: Express): void {
         res.json(await continueInSite(req.params.id, sessionId, ownerKeyForPairing(resolvePairingId(req))));
       } catch (e) {
         if (e instanceof HandoffError) {
-          res.status(e.status).json({ error: e.message });
+          res.status(e.status).json({ error: scrubKeyMaterial(e.message) });
           return;
         }
-        res.status(500).json({ error: errorMessage(e) });
+        res.status(errorStatus(e)).json({ error: errorMessage(e) });
       }
     })();
   });
@@ -63,7 +74,7 @@ export function registerHandoffRoutes(app: Express): void {
       try {
         res.json(await getHandoffStatus(ownerKeyForPairing(resolvePairingId(req))));
       } catch (e) {
-        res.status(500).json({ error: errorMessage(e) });
+        res.status(errorStatus(e)).json({ error: errorMessage(e) });
       }
     })();
   });

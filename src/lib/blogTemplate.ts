@@ -115,9 +115,9 @@ const escapeBlogXml = (t: string): string =>
 export const BLOG_RSS_XML = `<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0" xml:base="./">
   <channel>
-    <title>মেহেদীর ডায়েরি — গল্প, ব্যবসা ও জীবন</title>
+    <title>আমার ডায়েরি — গল্প, ব্যবসা ও জীবন</title>
     <link>./index.html</link>
-    <description>মেহেদীর ডায়েরি: রংপুরের এক ছোট ব্যবসায়ীর গল্প, ব্যবসা আর জীবনের কথা — বাংলায় ও ইংরেজিতে।</description>
+    <description>আমার ডায়েরি: গল্প, ব্যবসা আর জীবনের কথা — বাংলায় ও ইংরেজিতে।</description>
 ${SEED_POSTS.map((p) => `    <item>
       <title>${escapeBlogXml(p.title)}</title>
       <description>${escapeBlogXml(p.excerpt)}</description>
@@ -129,7 +129,7 @@ ${SEED_POSTS.map((p) => `    <item>
 `;
 
 
-export const BLOG_JS = `/* মেহেদীর ডায়েরি — শেয়ার্ড ব্লগ স্ক্রিপ্ট (blog.js)
+export const BLOG_JS = `/* আমার ডায়েরি — শেয়ার্ড ব্লগ স্ক্রিপ্ট (blog.js)
    ব্লগ সেটআপ: নিচের BLOG_CONFIG-এ আপনার ব্লগের নাম ও বিবরণ বসান।
    - baseUrl: আপনার সাইটের ঠিকানা (যেমন https://example.com) — RSS
      ফিডের লিংকের জন্য দরকার; খালি রাখলে RSS-এ আপেক্ষিক লিংক যাবে।
@@ -137,8 +137,8 @@ export const BLOG_JS = `/* মেহেদীর ডায়েরি — শ�
    কোনো অ্যাকাউন্ট বা সার্ভার লাগে না। */
 var BLOG_CONFIG = {
   slug: 'mehedir-diary',
-  blogName: 'মেহেদীর ডায়েরি',
-  description: 'রংপুরের এক ছোট ব্যবসায়ীর গল্প, ব্যবসা আর জীবনের কথা।',
+  blogName: 'আমার ডায়েরি',
+  description: 'গল্প, ব্যবসা আর জীবনের কথা।',
   baseUrl: '',
   defaultLang: 'bn'
 };
@@ -614,26 +614,26 @@ ${noindex ? '<meta name="robots" content="noindex">' : ''}
 <meta property="og:title" content="${title}">
 <meta property="og:description" content="${desc}">
 <meta property="og:type" content="website">
-<link rel="alternate" type="application/rss+xml" title="মেহেদীর ডায়েরি — RSS" href="./rss.xml">
+<link rel="alternate" type="application/rss+xml" title="আমার ডায়েরি — RSS" href="./rss.xml">
 <link rel="stylesheet" href="./blog.css">
 </head>
 `;
 
 const BLOG_HEADER = (on: string): string => `<body>
-<header><div class="nav"><div class="logo">✍️ মেহেদীর ডায়েরি</div><nav class="nav-links"><a href="./index.html"${on === 'home' ? ' class="on"' : ''} data-i18n="home">হোম</a><a href="./blog.html"${on === 'blog' ? ' class="on"' : ''} data-i18n="allPosts">সব লেখা</a><a href="./search.html"${on === 'search' ? ' class="on"' : ''} data-i18n="search">খুঁজুন</a><a href="./editor.html"${on === 'editor' ? ' class="on"' : ''} data-i18n="editor">সম্পাদনা</a><button class="lang-btn" id="langToggle" onclick="Blog.setLang(Blog.getLang()==='bn'?'en':'bn')" data-i18n="langToggle">🌐 English</button></nav></div></header>
+<header><div class="nav"><div class="logo">✍️ আমার ডায়েরি</div><nav class="nav-links"><a href="./index.html"${on === 'home' ? ' class="on"' : ''} data-i18n="home">হোম</a><a href="./blog.html"${on === 'blog' ? ' class="on"' : ''} data-i18n="allPosts">সব লেখা</a><a href="./search.html"${on === 'search' ? ' class="on"' : ''} data-i18n="search">খুঁজুন</a><a href="./editor.html"${on === 'editor' ? ' class="on"' : ''} data-i18n="editor">সম্পাদনা</a><button class="lang-btn" id="langToggle" onclick="Blog.setLang(Blog.getLang()==='bn'?'en':'bn')" data-i18n="langToggle">🌐 English</button></nav></div></header>
 `;
 
-const BLOG_FOOTER = `<footer><div>© ২০২৬ মেহেদীর ডায়েরি • রংপুর</div><div style="margin-top:6px"><a href="./rss.xml">RSS ফিড</a> • <a href="./about.html" data-i18n="aboutTitle">লেখক সম্পর্কে</a></div></footer>
+const BLOG_FOOTER = `<footer><div>© ২০২৬ আমার ডায়েরি</div><div style="margin-top:6px"><a href="./rss.xml">RSS ফিড</a> • <a href="./about.html" data-i18n="aboutTitle">লেখক সম্পর্কে</a></div></footer>
 <script src="./blog.js"></script>
 </body>
 </html>`;
 
-export const BLOG_INDEX_HTML = BLOG_HEAD('মেহেদীর ডায়েরি — গল্প, ব্যবসা ও জীবন', 'মেহেদীর ডায়েরি: রংপুরের এক ছোট ব্যবসায়ীর গল্প, ব্যবসা আর জীবনের কথা — বাংলায় ও ইংরেজিতে।') + BLOG_HEADER('home') + `<div class="hero"><h1>গল্প, ব্যবসা আর জীবনের কথা</h1><p>রংপুরের এক ছোট ব্যবসায়ীর দৈনন্দিন অভিজ্ঞতা — সফলতা, ব্যর্থতা আর শেখার গল্প।</p></div>
+export const BLOG_INDEX_HTML = BLOG_HEAD('আমার ডায়েরি — গল্প, ব্যবসা ও জীবন', 'আমার ডায়েরি: গল্প, ব্যবসা আর জীবনের কথা — বাংলায় ও ইংরেজিতে।') + BLOG_HEADER('home') + `<div class="hero"><h1>গল্প, ব্যবসা আর জীবনের কথা</h1><p>দৈনন্দিন অভিজ্ঞতা — সফলতা, ব্যর্থতা আর শেখার গল্প।</p></div>
 <div class="wrap">
 <div class="search-row"><input type="text" id="homeSearch" data-i18n-ph="searchPlaceholder" aria-label="লেখা খুঁজুন"><button onclick="goSearch()" data-i18n="searchButton">খুঁজুন</button></div>
 <h2 style="font-size:20px;margin-bottom:14px" data-i18n="latestPosts">সাম্প্রতিক লেখা</h2>
 <div class="posts" id="featuredGrid"></div>
-<div class="about"><h2 data-i18n="aboutTeaser">লেখক সম্পর্কে</h2><p>মেহেদী হাসান — রংপুরের ছোট ব্যবসায়ী ও ওয়েব ডেভেলপার। ব্যবসা, প্রযুক্তি আর জীবন নিয়ে লিখতে ভালোবাসি।</p><p style="margin-top:10px"><a href="./about.html" style="color:#fff;text-decoration:underline">আরও জানুন →</a></p></div>
+<div class="about"><h2 data-i18n="aboutTeaser">লেখক সম্পর্কে</h2><p>ব্যবসা, প্রযুক্তি আর জীবন নিয়ে লিখতে ভালোবাসি। নিজের নাম ও পরিচয় এখানে বসান।</p><p style="margin-top:10px"><a href="./about.html" style="color:#fff;text-decoration:underline">আরও জানুন →</a></p></div>
 </div>
 <script>
 function goSearch() {
@@ -645,7 +645,7 @@ document.addEventListener('DOMContentLoaded', function () { Blog.renderFeatured(
 </script>
 ` + BLOG_FOOTER;
 
-export const BLOG_LIST_HTML = BLOG_HEAD('সব লেখা — মেহেদীর ডায়েরি', 'মেহেদীর ডায়েরির সব লেখা: ব্যবসা, জীবন ও প্রযুক্তি — ক্যাটাগরি দিয়ে সাজান বা খুঁজুন।') + BLOG_HEADER('blog') + `<div class="wrap">
+export const BLOG_LIST_HTML = BLOG_HEAD('সব লেখা — আমার ডায়েরি', 'আমার ডায়েরির সব লেখা: ব্যবসা, জীবন ও প্রযুক্তি — ক্যাটাগরি দিয়ে সাজান বা খুঁজুন।') + BLOG_HEADER('blog') + `<div class="wrap">
 <h1 data-i18n="allPosts">সব লেখা</h1>
 <p class="sub">ক্যাটাগরি বাছুন বা খুঁজুন — নতুন লেখা সম্পাদনা পাতা থেকে যোগ করা যায়।</p>
 <div class="search-row"><input type="text" id="listSearch" data-i18n-ph="searchPlaceholder" aria-label="লেখা খুঁজুন"><button onclick="applyListFilters()" data-i18n="searchButton">খুঁজুন</button></div>
@@ -674,7 +674,7 @@ document.addEventListener('DOMContentLoaded', function () { Blog.renderPostList(
 </script>
 ` + BLOG_FOOTER;
 
-export const BLOG_POST_HTML = BLOG_HEAD('লেখা — মেহেদীর ডায়েরি', 'মেহেদীর ডায়েরির একটি লেখা পড়ুন ও মন্তব্য করুন।') + BLOG_HEADER('blog') + `<div class="wrap">
+export const BLOG_POST_HTML = BLOG_HEAD('লেখা — আমার ডায়েরি', 'আমার ডায়েরির একটি লেখা পড়ুন ও মন্তব্য করুন।') + BLOG_HEADER('blog') + `<div class="wrap">
 <div class="article"><h1 id="postTitle">লেখা লোড হচ্ছে…</h1><div class="meta" id="postMeta"></div><div id="postBody"></div></div>
 <div class="box" id="commentsBox"><h2 data-i18n="comments">মন্তব্য</h2><div id="commentsList"></div>
 <form id="commentForm" onsubmit="return submitComment(event)">
@@ -710,7 +710,7 @@ function submitComment(ev) {
 </script>
 ` + BLOG_FOOTER;
 
-export const BLOG_SEARCH_HTML = BLOG_HEAD('খুঁজুন — মেহেদীর ডায়েরি', 'মেহেদীর ডায়েরিতে লেখা খুঁজুন — শিরোনাম, লেখা বা ক্যাটাগরি দিয়ে।', true) + BLOG_HEADER('search') + `<div class="wrap">
+export const BLOG_SEARCH_HTML = BLOG_HEAD('খুঁজুন — আমার ডায়েরি', 'আমার ডায়েরিতে লেখা খুঁজুন — শিরোনাম, লেখা বা ক্যাটাগরি দিয়ে।', true) + BLOG_HEADER('search') + `<div class="wrap">
 <h1 data-i18n="search">খুঁজুন</h1>
 <p class="sub">শিরোনাম, লেখা বা ক্যাটাগরি দিয়ে খুঁজুন।</p>
 <div class="search-row"><input type="text" id="searchInput" data-i18n-ph="searchPlaceholder" aria-label="লেখা খুঁজুন"><button onclick="goSearchPage()" data-i18n="searchButton">খুঁজুন</button></div>
@@ -732,7 +732,7 @@ document.addEventListener('DOMContentLoaded', function () {
 </script>
 ` + BLOG_FOOTER;
 
-export const BLOG_EDITOR_HTML = BLOG_HEAD('লেখা সম্পাদনা — মেহেদীর ডায়েরি', 'মেহেদীর ডায়েরিতে নতুন লেখা যোগ করুন, পুরনো লেখা বদলান বা মুছুন — সব এই ডিভাইসেই সংরক্ষিত হয়।', true) + BLOG_HEADER('editor') + `<div class="wrap">
+export const BLOG_EDITOR_HTML = BLOG_HEAD('লেখা সম্পাদনা — আমার ডায়েরি', 'আমার ডায়েরিতে নতুন লেখা যোগ করুন, পুরনো লেখা বদলান বা মুছুন — সব এই ডিভাইসেই সংরক্ষিত হয়।', true) + BLOG_HEADER('editor') + `<div class="wrap">
 <h1 data-i18n="editPost">লেখা সম্পাদনা করুন</h1>
 <p class="sub">নতুন লেখা যোগ করুন বা পুরনো লেখা বদলান — সব এই ডিভাইসেই সংরক্ষিত হয়।</p>
 <div class="setup" data-i18n="rssNote">নতুন লেখা RSS ফিডে দেখাতে বিল্ডারে posts.json সহ লেখাগুলো আবার প্রকাশ করুন।</div>
@@ -816,9 +816,9 @@ function savePostForm(ev) {
 </script>
 ` + BLOG_FOOTER;
 
-export const BLOG_ABOUT_HTML = BLOG_HEAD('লেখক সম্পর্কে — মেহেদীর ডায়েরি', 'মেহেদী হাসান — রংপুরের ছোট ব্যবসায়ী ও ওয়েব ডেভেলপার। ব্যবসা, প্রযুক্তি আর জীবন নিয়ে লিখতে ভালোবাসি।') + BLOG_HEADER('home') + `<div class="wrap">
+export const BLOG_ABOUT_HTML = BLOG_HEAD('লেখক সম্পর্কে — আমার ডায়েরি', 'ব্যবসা, প্রযুক্তি আর জীবন নিয়ে লিখতে ভালোবাসি। নিজের নাম ও পরিচয় এখানে বসান।') + BLOG_HEADER('home') + `<div class="wrap">
 <h1 data-i18n="aboutTitle">লেখক সম্পর্কে</h1>
-<p class="sub">মেহেদী হাসান — রংপুরের ছোট ব্যবসায়ী ও ওয়েব ডেভেলপার। ব্যবসা, প্রযুক্তি আর জীবন নিয়ে লিখতে ভালোবাসি।</p>
+<p class="sub">ব্যবসা, প্রযুক্তি আর জীবন নিয়ে লিখতে ভালোবাসি। নিজের নাম ও পরিচয় এখানে বসান।</p>
 <div class="box"><h2>আমার গল্প</h2>
 <p>রংপুরে ছোট একটি দোকান দিয়ে ব্যবসা শুরু। দোকানের পাশাপাশি অনলাইনে বিক্রি, নিজের ওয়েবসাইট বানানো, আর প্রতিদিনের শেখা — এই ব্লগে সেসব গল্পই লিখি।</p>
 <p style="margin-top:12px">ব্যবসা নিয়ে লেখা পড়তে <a href="./blog.html" style="color:#7c3aed;font-weight:700">সব লেখা</a> পাতাটি দেখুন।</p>

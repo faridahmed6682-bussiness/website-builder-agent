@@ -381,7 +381,7 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
         } else if (res.status === 404) {
           // Explicit nothing-to-clone — local fallback below.
         } else {
-          setContinueError('কপি করা যায়নি — সার্ভার থেকে উত্তর আসেনি (সার্ভার জেগে উঠতে পারে)। আবার চেষ্টা করুন।');
+          setContinueError('কপি করা যায়নি — সার্ভার থেকে উত্তর আসেনি (সার্ভার জেগে উঠছে)। আবার চেষ্টা করুন।');
           return;
         }
       } catch {
@@ -479,7 +479,7 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
               onClose();
             }}
             disabled={sessionSwitchDisabled || actionBusyId !== null}
-            title={sessionSwitchDisabled ? 'End the live call to start a new chat' : undefined}
+            title={sessionSwitchDisabled ? 'নতুন চ্যাট শুরু করতে লাইভ কল শেষ করুন' : undefined}
             className="w-full py-2.5 px-3.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-xl font-semibold text-xs flex items-center justify-center gap-2 transition-all shadow-lg shadow-indigo-600/20 cursor-pointer"
           >
             <Plus className="w-4 h-4" />
@@ -516,7 +516,7 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
                   // never role="button" wrapping real buttons
                   // (nested interactive is invalid ARIA).
                   aria-current={isSelected ? 'true' : undefined}
-                  title={sessionSwitchDisabled ? 'End the live call to switch chats' : undefined}
+                  title={sessionSwitchDisabled ? 'চ্যাট বদলাতে লাইভ কল শেষ করুন' : undefined}
                   className={`group flex items-center justify-between p-2.5 rounded-xl transition-all ${
                     sessionSwitchDisabled
                       ? 'opacity-50 cursor-not-allowed'
@@ -560,7 +560,7 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
                       onClick={(e) => { void handleContinueCloud(e, row.id); }}
                       disabled={continuingId === row.id || sessionSwitchDisabled || actionBusyId !== null}
                       className="flex-shrink-0 px-2 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-[11px] font-semibold transition-colors cursor-pointer"
-                      title={sessionSwitchDisabled ? 'End the live call to switch chats' : 'অ্যাপের এই কথোপকথনটি এখানে চালিয়ে যান'}
+                      title={sessionSwitchDisabled ? 'চ্যাট বদলাতে লাইভ কল শেষ করুন' : 'অ্যাপের এই কথোপকথনটি এখানে চালিয়ে যান'}
                     >
                       {continuingId === row.id ? 'খোলা হচ্ছে…' : 'চালিয়ে যান'}
                     </button>
@@ -576,8 +576,8 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
                         onClick={(e) => { void handleCloneSession(e, row.id); }}
                         disabled={sessionSwitchDisabled || actionBusyId !== null}
                         className="p-1.5 text-slate-500 hover:text-indigo-400 disabled:opacity-50 rounded transition-opacity"
-                        title={sessionSwitchDisabled ? 'End the live call to switch chats' : 'Clone / remix this project'}
-                        aria-label={sessionSwitchDisabled ? 'End the live call to switch chats' : 'Clone / remix this project'}
+                        title={sessionSwitchDisabled ? 'চ্যাট বদলাতে লাইভ কল শেষ করুন' : 'এই প্রজেক্টের কপি বানান'}
+                        aria-label={sessionSwitchDisabled ? 'চ্যাট বদলাতে লাইভ কল শেষ করুন' : 'এই প্রজেক্টের কপি বানান'}
                       >
                         <Copy className="w-3.5 h-3.5" />
                       </button>

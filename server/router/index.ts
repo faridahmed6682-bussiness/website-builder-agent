@@ -1431,7 +1431,7 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
                 // R2-P3-S23-L2: carry the body's status class so the
                 // catch can mirror the HTTP-status path (400/404
                 // breaks to the next model, parks nothing).
-                throw new ProviderErrorBodyError(`Model ${model} failed: ${scrubKeyMaterial(errMsg).slice(0, 200)}`, providerErrorBodyStatus(body));
+                throw new ProviderErrorBodyError(`Model ${model} failed: ${scrubKeyMaterial(errMsg, [key.key]).slice(0, 200)}`, providerErrorBodyStatus(body));
               }
             }
             // R2-P2-S03-M2: validate BEFORE recording success. An
@@ -1546,7 +1546,7 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
         // out through the /v1 mount catch below. Scrub at the throw
         // boundary; recordModelFailure / recordRouterKeyFailure above
         // already scrub at their own stores.
-        lastErr = new Error(`Model ${model} failed (HTTP ${String(res.status)}): ${scrubKeyMaterial(errText).slice(0, 200)}`);
+        lastErr = new Error(`Model ${model} failed (HTTP ${String(res.status)}): ${scrubKeyMaterial(errText, [key.key]).slice(0, 200)}`);
         noteAttemptFailure(res.status, parseRetryAfter(retryAfter));
         throwIfCallerAborted();
         // Model unavailable for every key — stop burning keys on it.
