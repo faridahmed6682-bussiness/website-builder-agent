@@ -84,9 +84,10 @@ jobs:
           test "$src_count" = "$dst_count"
           test "$dst_count" = "629"
           # C14-L6: assert minified server bundle size (unminified was 4.3MB).
+          # Pass 3 (452 findings, +15k lines) grew it to 2,855,313 B; cap re-ratcheted to 3.0MB.
           size=$(stat -c%s dist-server/server.js)
           echo "dist-server/server.js: $size bytes"
-          if [ "$size" -gt 2621440 ]; then echo "server bundle over 2.5MB — minification regressed"; exit 1; fi
+          if [ "$size" -gt 3145728 ]; then echo "server bundle over 3.0MB — minification regressed"; exit 1; fi
           # Api build must not produce worker bundles.
           test ! -e dist-server/worker.js
           test ! -e dist-server/worker-app.js
