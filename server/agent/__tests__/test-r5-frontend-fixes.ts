@@ -93,13 +93,13 @@ check('N1: proof pins the real h-11 (44px) header and the on-screen ZIP / Edit /
   mustContain(proofSrc, "zip.closest('div.h-11')", 'header lookup uses the real h-11 top bar');
   mustContain(proofSrc, 'headerRect.height === 44', 'header assert pins 44px');
   mustContain(proofSrc, 'M69: Download All (ZIP) menu item must be on-screen', 'ZIP on-screen assert');
-  mustContain(proofSrc, '[title="Edit file"]', 'Edit found by title="Edit file"');
+  mustContain(proofSrc, '[aria-label="Edit file"]', 'Edit found by aria-label (title is Bengali, B29)');
   mustContain(proofSrc, '[aria-label="Copy file contents"]', 'Copy found by aria-label');
   // The Edit button carries title="Edit file" only once its file has
   // loaded; before that the same button reads "Waiting for file to
   // load…". The proof never sends a message, so no file ever loads —
   // the fallback keeps H30 measurable instead of timing out.
-  mustContain(proofSrc, '[title="Waiting for file to load…"]', 'Edit waiting-state title fallback');
+  mustContain(proofSrc, '[aria-label="Waiting for file to load…"]', 'Edit waiting-state aria-label fallback');
 });
 check('N1: proof closes the Export menu afterwards, and the Send / VoiceCall pins still hold', () => {
   // The menu's fixed inset-0 backdrop would swallow the next section's
