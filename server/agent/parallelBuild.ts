@@ -2143,12 +2143,12 @@ export async function runParallelCoders(opts: {
         aiderByFile.set(e.file, list);
       }
       let wroteAny = false;
+      let wroteCount = 0; // files THIS merge newly wrote (label credit)
       // L3: a part whose files were ALL already written by an overlapping
       // coder wrote nothing itself, but its files exist on disk — it is
       // done, not failed. Tracked so the caller reports `done` instead
       // of `failed` with a nonsense diagnose hint.
       let allWrittenElsewhere = files.length > 0;
-      const writtenBefore = writtenSet.size;
       let writeError: string | undefined;
       let retryableError: string | undefined;
       const perFileErrors: Record<string, string> = {};
@@ -2281,6 +2281,7 @@ export async function runParallelCoders(opts: {
             emitCoderStep(i, coderLaunchLabel(i), 'running', renderFileSummary(i));
           } else {
             wroteAny = true;
+            wroteCount++;
             markWritten(f);
             const cleanPath = resObj && typeof resObj.cleanPath === 'string' && resObj.cleanPath ? resObj.cleanPath : f;
             writtenFiles.push(cleanPath);
@@ -2306,7 +2307,11 @@ export async function runParallelCoders(opts: {
           emitCoderStep(i, coderLaunchLabel(i), 'running', renderFileSummary(i));
         }
       }
-      const wroteCount = writtenSet.size - writtenBefore;
+      // C18-L5 follow-up: disjoint parts merge concurrently, so the old
+      // global writtenSet delta credited sibling writes to this coder
+      // (wrote 2/2 for a part with one failed file). wroteCount above
+      // counts only files this merge itself newly wrote — a file
+      // written by another coder is done, never re-credited (L2/G).
       const activeGroupName = groupNameOverride === '' ? undefined : (groupNameOverride ?? keyForPart(i)?.group);
       emitCoderStep(
         i,

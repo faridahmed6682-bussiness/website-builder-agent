@@ -128,7 +128,7 @@ await check('L7: non-string summary / non-number summaryUpTo / non-array message
 await check('L7: ensureRollingSummary call site has a .catch like its sibling reads', () => {
   const here = path.dirname(fileURLToPath(import.meta.url));
   const src = fs.readFileSync(path.join(here, '..', 'apiOrchestrator.ts'), 'utf-8');
-  assert.match(src, /ensureRollingSummary\(sessionId, undefined, usageLedger\)\.catch\(/,
+  assert.match(src, /ensureRollingSummary\(sessionId, undefined, usageLedger(?:, \{[^}]*\})?\)\.catch\(/, // owner-scope opts arg added post-pin
     'pre-loop Promise.all must not reject on a summary failure');
 });
 

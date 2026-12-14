@@ -617,10 +617,9 @@ export async function chatOnce(rawOpts: ChatOnceOptions): Promise<{ text: string
     }
     // One attempt with reasoning_effort, plus one retry without it if the
     // router rejects the value (HTTP 400) — never burn the chain on it.
-    // R2-P1-S03-L4: noteModelAttempt runs ONCE per model per chatOnce
-    // call, here — the effort retry below re-sends the same attempt,
-    // so counting inside the loop double-counted it against the
-    // per-model RPM throttle and the daily attempt count.
+    // C03-M12 supersedes R2-P1-S03-L4: each actual send counts (the
+    // effort retry is a second provider request against the RPM
+    // budget), so noteModelAttempt runs inside the send loop below.
     const effortAttempts = opts.reasoningEffort ? [opts.reasoningEffort, undefined] : [undefined];
     for (const effort of effortAttempts) {
       // C03-M12: count each actual send (effort retry = second send).

@@ -86,7 +86,7 @@ if (settled.filter((s) => s.status === 'fulfilled').length !== 1) failures.push(
 // abort/budget exit inside the reserve window counts a phantom attempt.
 const routerSrc = fs.readFileSync(path.join(REPO_ROOT, 'server/router/index.ts'), 'utf-8');
 const reserveAt = routerSrc.indexOf('const reserved = await reserveDailyUseSafe(');
-const attemptAt = routerSrc.indexOf('noteModelAttempt(model, key.id)');
+const attemptAt = routerSrc.indexOf('noteModelAttempt(model, key.id, healthNs)'); // C03-M1 namespace arg
 const attemptedAt = routerSrc.indexOf('attemptedAnyKey = true;');
 if (!(reserveAt >= 0 && attemptAt > reserveAt)) failures.push('noteModelAttempt must run after the daily-use reserve');
 if (!(reserveAt >= 0 && attemptedAt > reserveAt)) failures.push('attemptedAnyKey must be set after the daily-use reserve');

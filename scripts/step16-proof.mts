@@ -51,10 +51,12 @@ delete process.env.FREE_LLM_API_KEY;
 
 // --- Stubbed 30-model Gemini list ------------------------------------------
 // 30 generateContent-capable free models: positions 26-30 are the ones the
-// old .slice(0, 25) silently dropped. Names are synthetic (gemini-9.N-flash, B03-M4 allowlisted shape)
+// old .slice(0, 25) silently dropped. Names are synthetic known-generation
+// ids (gemini-3.8-flash-N; C03-L1 admits known generations only, so the
+// old gemini-9.N-flash stubs are now refused at ingestion by design)
 // so nothing here can be mistaken for a real model id.
 const stubModels = Array.from({ length: 30 }, (_, i) => ({
-  name: `models/gemini-9.${String(i + 1)}-flash`,
+  name: `models/gemini-3.8-flash-${String(i + 1)}`,
   supportedGenerationMethods: ['generateContent'],
 }));
 // One paid + one retired entry mixed in: they must be dropped by the
@@ -91,8 +93,8 @@ ok('(a) fetchGeminiModels returns all 31 generateContent models (no slice)', () 
   // exclude (exclusion happens at ingestion in refreshCatalog); the
   // retired 1.5 entry is dropped by the generation filter.
   assert.equal(fetched.length, 31, `expected 31, got ${String(fetched.length)}`);
-  assert.ok(fetched.includes('gemini-9.26-flash'), 'position 26 must survive');
-  assert.ok(fetched.includes('gemini-9.30-flash'), 'position 30 must survive');
+  assert.ok(fetched.includes('gemini-3.8-flash-26'), 'position 26 must survive');
+  assert.ok(fetched.includes('gemini-3.8-flash-30'), 'position 30 must survive');
   assert.ok(!fetched.some((m) => m.includes('1.5')), 'retired 1.5 dropped by the generation filter');
 });
 
@@ -102,7 +104,7 @@ ok('(a) fetchLiveProviderModels returns all 30 stubbed models (argon excluded at
   // at ingestion); the proof's own refreshCatalog block below asserts
   // the same 30. R3 L5: the old 31 pin contradicted that block.
   assert.equal(live.length, 30, `expected 30, got ${String(live.length)}`);
-  assert.ok(live.some((m) => m.id === 'gemini-9.30-flash'), 'position 30 must survive');
+  assert.ok(live.some((m) => m.id === 'gemini-3.8-flash-30'), 'position 30 must survive');
 });
 
 const counts = await refreshCatalog();
