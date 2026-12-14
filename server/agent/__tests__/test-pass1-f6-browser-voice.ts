@@ -165,7 +165,7 @@ async function main(): Promise<void> {
     const cleaned = cleanLiveSessionCookies([
       { name: 'a', value: 'v', domain: '.example.com', path: '/', expires: 1893456000, httpOnly: true, url: 'https://evil.example' },
     ]);
-    assert.deepStrictEqual(cleaned, [{ name: 'a', value: 'v', domain: '.example.com', path: '/', expires: 1893456000 }]);
+    assert.deepStrictEqual(cleaned, [{ name: 'a', value: 'v', domain: '.example.com', path: '/', expires: 1893456000, httpOnly: true }]); // Pass2 B07-H2: flags preserved, url stripped
   });
 
   // A07-L10 import pre-validation.

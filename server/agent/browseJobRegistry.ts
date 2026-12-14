@@ -83,15 +83,24 @@ export async function hydrateBrowseJobsFromCloud(): Promise<{ settled: boolean; 
   return { settled: true, fromCloud: true };
 }
 /** A09-L1: cap/validate one stored record (disk or cloud). */
+/** Pass2 B07-L3: ONE id/pairing validator at record, disk load,
+ * and cloud hydration — the registry accepted ids it later refused
+ * to reload, silently losing paused jobs across restart. */
+export function isValidBrowseJobId(id: unknown): id is string {
+  return typeof id === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(id);
+}
+
 function sanitizeBrowseJobRecord(id: string, rec: unknown): BrowseJobRecord | null {
-  if (!id || id.length > 200 || !rec || typeof rec !== 'object') return null;
+  if (!isValidBrowseJobId(id) || !rec || typeof rec !== 'object') return null;
   const r = rec as Record<string, unknown>;
   if (typeof r.workerUrl !== 'string' || !r.workerUrl || r.workerUrl.length > 512) return null;
   if (typeof r.createdAtMs !== 'number' || !Number.isFinite(r.createdAtMs)
     || r.createdAtMs <= 0 || r.createdAtMs > Date.now() + 60_000) return null;
+  if (r.pairingId !== null && r.pairingId !== undefined && !isValidBrowseJobId(r.pairingId)) return null;
+  if (!validWorkerUrl(r.workerUrl)) return null;
   return {
     jobId: id,
-    pairingId: typeof r.pairingId === 'string' && r.pairingId.length <= 200 ? r.pairingId : null,
+    pairingId: typeof r.pairingId === 'string' ? r.pairingId : null,
     workerUrl: r.workerUrl,
     createdAtMs: r.createdAtMs,
   };
@@ -166,10 +175,8 @@ async function doLoadBrowseJobs(): Promise<void> {
       const nowMs = Date.now();
       for (const [id, rec] of Object.entries(parsed as Record<string, unknown>)) {
         if (next.size >= BROWSE_JOBS_MAX_RECORDS) break;
-        if (!/^[A-Za-z0-9_-]{1,128}$/.test(id)) continue;
         const clean = sanitizeBrowseJobRecord(id, rec);
-        if (clean && validWorkerUrl(clean.workerUrl)
-          && (clean.pairingId === null || /^[A-Za-z0-9_-]{1,128}$/.test(clean.pairingId))) {
+        if (clean) {
           next.set(id, { ...clean, createdAtMs: Math.min(clean.createdAtMs, nowMs) });
         }
       }
@@ -228,11 +235,7 @@ async function doSaveBrowseJobs(): Promise<void> {
  * (a worker re-issuing an id is the same job); oldest records drop
  * past the cap. */
 export async function recordBrowseJob(jobId: string, pairingId: string | null, workerUrl: string): Promise<boolean> {
-  // B09-M2: same ID shape the loader accepts (128 chars, charset) —
-  // recording an id the loader would drop promised a resume that
-  // could never work. Returns success so callers can warn honestly.
-  if (!/^[A-Za-z0-9_-]{1,128}$/.test(jobId) || !validWorkerUrl(workerUrl)) return false;
-  if (pairingId !== null && !/^[A-Za-z0-9_-]{1,128}$/.test(pairingId)) return false;
+  if (!isValidBrowseJobId(jobId) || (pairingId !== null && !isValidBrowseJobId(pairingId)) || !validWorkerUrl(workerUrl)) return false;
   await loadBrowseJobs();
   browseJobs.set(jobId, { jobId, pairingId: pairingId ?? null, workerUrl, createdAtMs: Date.now() });
   pruneBrowseJobs();

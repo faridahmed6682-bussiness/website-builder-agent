@@ -308,7 +308,7 @@ async function run(): Promise<void> {
   });
 
   check('voiceTts scopes keyStore and key reads by googleSub', () => {
-    assert.ok(ttsSrc.includes('createScopedTtsKeyStore'));
+    assert.ok(!ttsSrc.includes('createScopedTtsKeyStore')); // Pass2 B08-L9: dead export removed; lease/release are scoped inline by keyOwner
     assert.ok(ttsSrc.includes('googleSub?: string | null'));
   });
 

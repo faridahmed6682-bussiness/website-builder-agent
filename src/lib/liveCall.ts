@@ -325,6 +325,9 @@ export class LiveCallClient {
   private socket: LiveSocket | null = null;
   private audioImpl: LiveCallAudio | null = null;
   private muted = false;
+  /** Pass2 B08-L7: after a local barge-in, drop model audio until
+   * the turn ends — the server's interrupted frame races playback. */
+  private suppressModelAudio = false;
   private ended = false;
   /** R2-P1-S18-M3: generation of the start() loop currently in
    * flight. start() captures its own epoch; end() bumps it, so a
@@ -711,6 +714,10 @@ export class LiveCallClient {
             return;
           }
           if (msg.type === 'error') {
+            // Pass2 B08-H1 defence: config refusals from an older
+            // server are non-fatal — the call proceeds on the
+            // caller's own conversation; never burn wake retries.
+            if (msg.code === 'forbidden-conversation' || msg.code === 'config-locked') return;
             // Server rejected the session before it opened. Non-retryable
             // conditions (pool-full, auth-required, identity/pool read error,
             // model-unavailable) fail fast instead of burning wake-retries.
@@ -781,6 +788,8 @@ export class LiveCallClient {
       return;
     }
     if (msg.type === 'audio') {
+      // Pass2 B08-L7: suppressed after local barge-in until turn end.
+      if (this.suppressModelAudio) return;
       const pcm = decodePcm16Base64(msg.data);
       if (!pcm) return;
       // Gemini Live audio is 24 kHz unless the proxy says otherwise.
@@ -795,12 +804,14 @@ export class LiveCallClient {
       return;
     }
     if (msg.type === 'speaking') {
+      if (!msg.speaking) this.suppressModelAudio = false;
       if (this.state === 'listening' || this.state === 'speaking') {
         this.setState(msg.speaking ? 'speaking' : 'listening');
       }
       return;
     }
     if (msg.type === 'interrupted') {
+      this.suppressModelAudio = false;
       // Server-side barge-in (audit A20 C3): the model was cut off — stop
       // playback now instead of letting queued audio play over the user.
       this.audioImpl?.stopPlayback();
@@ -810,6 +821,7 @@ export class LiveCallClient {
       return;
     }
     if (msg.type === 'turn-complete') {
+      this.suppressModelAudio = false;
       if (this.state === 'speaking') this.setState('listening');
       return;
     }
@@ -842,6 +854,7 @@ export class LiveCallClient {
       return;
     }
     if (msg.type === 'error') {
+      if (msg.code === 'forbidden-conversation' || msg.code === 'config-locked') return;
       const message = msg.message || LIVE_ENDED_MESSAGE;
       this.end();
       this.fail(message);
@@ -910,6 +923,7 @@ export class LiveCallClient {
     // Barge-in: user speech while the model speaks mutes model playback
     // locally (the server also barges in on its side).
     if (this.state === 'speaking' && level >= LIVE_BARGE_IN_LEVEL) {
+      this.suppressModelAudio = true;
       this.audioImpl?.stopPlayback();
       this.setState('listening');
     }

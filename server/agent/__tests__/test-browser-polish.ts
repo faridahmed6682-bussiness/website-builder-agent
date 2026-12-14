@@ -127,7 +127,7 @@ globalThis.fetch = (input: unknown, init?: { body?: unknown; method?: string }):
       if (expression.includes("querySelector('article')")) {
         return Promise.resolve(jsonResponse({ ok: true, result: { title: 'Test Article', text: 'Article body text.' } }));
       }
-      if (expression.includes('innerText')) {
+      if (expression.includes('innerText') || expression.includes('createTreeWalker')) { // Pass2 B07-M8: capped walk
         // livePageText: a long page for the 'long' session.
         if (sessionId === 'long') {
           return Promise.resolve(jsonResponse({ ok: true, result: 'x'.repeat(8001) }));

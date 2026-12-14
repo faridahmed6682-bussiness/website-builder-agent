@@ -54,12 +54,16 @@ interface SpeechRecognitionEvent extends Event {
   readonly results: SpeechRecognitionResultList;
 }
 
+interface SpeechRecognitionErrorEvent extends Event {
+  readonly error?: string;
+}
+
 interface SpeechRecognitionInstance {
   lang: string;
   interimResults: boolean;
   maxAlternatives: number;
   onresult: ((event: SpeechRecognitionEvent) => void) | null;
-  onerror: (() => void) | null;
+  onerror: ((event: SpeechRecognitionErrorEvent) => void) | null;
   onend: (() => void) | null;
   start(): void;
   stop(): void;
@@ -127,6 +131,10 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({
   const transcribeAbortRef = useRef<AbortController | null>(null);
   const recordTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mountedRef = useRef(true);
+  // Pass2 B08-L9: async SR service failure disables SR for the
+  // session and falls back to the Whisper recorder.
+  const srUnavailableRef = useRef(false);
+  const startRef = useRef<(() => Promise<void>) | null>(null);
   const onTranscriptRef = useRef(onTranscript);
   onTranscriptRef.current = onTranscript;
 
@@ -269,7 +277,7 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({
     const isCurrent = () => mountedRef.current && gen === generationRef.current;
     const win = window as unknown as WindowWithSpeechRecognition;
     const SR = win.SpeechRecognition || win.webkitSpeechRecognition;
-    if (SR) {
+    if (SR && !srUnavailableRef.current) {
       try {
         startingRef.current = true;
         const recog = new SR();
@@ -292,12 +300,27 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({
           setState('idle');
           if (text) onTranscriptRef.current(text);
         };
-        recog.onerror = () => {
+        recog.onerror = (ev: SpeechRecognitionErrorEvent) => {
           if (settled || !isCurrent()) return;
           settled = true;
           clearRecordTimer();
           startingRef.current = false;
           if (recogRef.current === recog) recogRef.current = null;
+          // Pass2 B08-L9: service-side SR failure (network /
+          // service-not-allowed / language) falls back to the
+          // Whisper recorder instead of dead-ending every retry.
+          const kind = ev?.error || '';
+          if (kind === 'network' || kind === 'service-not-allowed'
+            || kind === 'language-not-supported' || kind === 'audio-capture') {
+            srUnavailableRef.current = true;
+            setState('idle');
+            setTimeout(() => { if (mountedRef.current) void startRef.current?.(); }, 0);
+            return;
+          }
+          if (kind === 'no-speech' || kind === 'aborted') {
+            setState('idle');
+            return;
+          }
           setState('error');
           setError('Speech recognition failed — try again.');
         };
@@ -383,6 +406,8 @@ export const VoiceInput: React.FC<VoiceInputProps> = ({
       startingRef.current = false;
     }
   };
+
+  startRef.current = start;
 
   // C-MED-10: recognition errors render VISIBLY near the button (a bubble
   // above it), not in an sr-only span nobody can see.

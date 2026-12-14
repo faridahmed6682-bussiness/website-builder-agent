@@ -826,7 +826,7 @@ await check('L3 static: onWorkerGone closes unconditionally (no !hadFrame guard 
   const from = proxySrc.indexOf('const onWorkerGone');
   assert.ok(from >= 0, 'onWorkerGone must exist');
   const fn = proxySrc.slice(from, proxySrc.indexOf('workerWs.on(\'open\'', from));
-  assert.ok(fn.includes("ws.close(1011, 'Worker stream unavailable')"), 'onWorkerGone must close the browser socket');
+  assert.ok(fn.includes("closeBrowserSocket(ws, 1011, 'Worker stream unavailable')"), 'onWorkerGone must close the browser socket (Pass2 B07-L2: terminate-grace helper)');
 });
 
 await check('L3: worker WS dies after frames flowed -> browser socket closes with 1011', async () => {

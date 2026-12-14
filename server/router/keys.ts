@@ -438,11 +438,19 @@ export function isOwnRouterKey(
  * then fails honestly as keys-unavailable, not as free-tier). A
  * pool-read failure throws KEY_POOL_READ_FAILED, like hasAnyRouterKey,
  * never a false "keyless". */
-export async function hasOwnRouterKey(ownerKey: string, googleSub?: string | null): Promise<boolean> {
+export async function hasOwnRouterKey(
+  ownerKey: string,
+  googleSub?: string | null,
+  // Pass2 B08-M5: provider-specific own-key check (voice surfaces
+  // spend Gemini/Groq specifically — an OpenRouter-only holder
+  // passed the any-key gate then failed 'no Gemini key').
+  providers?: readonly RouterProvider[],
+): Promise<boolean> {
+  const wanted = (provider: string): boolean => !providers || providers.includes(provider as RouterProvider);
   await loadKeys();
-  if (keys.some((k) => isOwnRouterKey(k, ownerKey, googleSub))) return true;
+  if (keys.some((k) => wanted(k.provider) && isOwnRouterKey(k, ownerKey, googleSub))) return true;
   const secrets = await readSecretsPool();
-  if (secrets.some((s) => isOwnRouterKey(
+  if (secrets.some((s) => wanted(s.provider) && isOwnRouterKey(
     { id: s.id, source: 'secrets', addedBy: s.addedBy ?? null, googleSub: s.googleSub ?? null },
     ownerKey,
     googleSub,
@@ -450,6 +458,7 @@ export async function hasOwnRouterKey(ownerKey: string, googleSub?: string | nul
   if (googleSub) {
     let poolReadFailed: unknown = null;
     for (const provider of USER_KEY_PROVIDERS) {
+      if (!wanted(provider)) continue;
       try {
         // Configured presence incl. disabled/undecryptable (B02-M2).
         if ((await listMaskedPool(googleSub, provider)).length > 0) return true;

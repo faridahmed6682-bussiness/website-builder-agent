@@ -8,7 +8,6 @@
 //   - LIVE_TRANSLATE_MODELS order: gemini-4-live-translate first,
 //     gemini-3.5-live-translate-preview second; liveTranslateModels()
 //     returns a copy in the same order
-//   - VOICE_TRANSCRIBE_LIVE_MODELS lists only gemini-3.5-transcribe-live
 //   - NO Live API model id appears in any text chain: the seed chains
 //     (CODING / PLANNING / CHAT / CHEAP) and the cold-boot getters
 //     (cheapChain / chatChain / codingChain / planningChain) contain
@@ -41,7 +40,7 @@ process.env.FIREBASE_SERVICE_ACCOUNT_JSON = '';
 process.env.AGENT_FIRESTORE_UID = '';
 
 const { LIVE_TRANSLATE_MODELS, liveTranslateModels } = await import('../liveTranslate.ts');
-const { VOICE_LIVE_MODELS, VOICE_TRANSCRIBE_LIVE_MODELS } = await import('../voiceLive.ts');
+const { VOICE_LIVE_MODELS } = await import('../voiceLive.ts');
 const { TTS_MODELS } = await import('../voiceTts.ts');
 const {
   isModelExcluded,
@@ -76,7 +75,7 @@ function check(name: string, fn: () => void): void {
 const LIVE_API_MODEL_IDS: readonly string[] = [
   ...VOICE_LIVE_MODELS,
   ...LIVE_TRANSLATE_MODELS,
-  ...VOICE_TRANSCRIBE_LIVE_MODELS,
+  'gemini-3.5-transcribe-live',
 ];
 
 function assertNoLiveModels(chain: readonly string[], label: string): void {
@@ -103,10 +102,8 @@ check('liveTranslateModels() returns a copy in the same order', () => {
   assert.strictEqual(LIVE_TRANSLATE_MODELS.length, 2);
 });
 
-// 3. Live transcription list: the 3.5 transcribe-live model only.
-check('VOICE_TRANSCRIBE_LIVE_MODELS lists only gemini-3.5-transcribe-live', () => {
-  assert.deepStrictEqual([...VOICE_TRANSCRIBE_LIVE_MODELS], ['gemini-3.5-transcribe-live']);
-});
+// 3. (Pass2 B08-L9: the dead VOICE_TRANSCRIBE_LIVE_MODELS export was
+// removed; the transcribe-live id stays in LIVE_API_MODEL_IDS above.)
 
 // 4. No Live API model id in any text-chain SEED.
 check('no Live API model id in any text-chain seed', () => {
@@ -135,7 +132,7 @@ check('no Live API model id in the TTS chain', () => {
 // 7. The three Live lists are disjoint — a model id belongs to exactly
 //    one Live surface, so a future session can never pick the wrong one.
 check('Live, Live Translate and Live Transcribe lists are disjoint', () => {
-  const all = [...VOICE_LIVE_MODELS, ...LIVE_TRANSLATE_MODELS, ...VOICE_TRANSCRIBE_LIVE_MODELS];
+  const all = [...VOICE_LIVE_MODELS, ...LIVE_TRANSLATE_MODELS, 'gemini-3.5-transcribe-live'];
   assert.strictEqual(new Set(all).size, all.length, 'a Live model id appears in two lists');
 });
 

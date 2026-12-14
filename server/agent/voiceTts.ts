@@ -8,7 +8,8 @@
 // server — the client only ever receives audio bytes.
 //
 //   POST /api/voice/speak  { text, voice?, conversationId?, userText? }
-//     -> { audio, mimeType, sampleRateHz, model, voice, format: 'pcm16' }
+//     -> { audio, mimeType, sampleRateHz, voice, format: 'pcm16' }
+//     (model names never reach the client — Pass2 B08-L8)
 //
 // `audio` is base64 PCM16 mono (24 kHz) the client plays through one
 // shared AudioContext (src/components/voiceTtsPlayer.ts).
@@ -96,15 +97,6 @@ export interface TtsKeyStore {
   release(apiKey: string, holder: string): Promise<void>;
 }
 
-export function createScopedTtsKeyStore(ownerUid?: string | null): TtsKeyStore {
-  return {
-    lease: (key, holder) => leaseKey('gemini', key, holder, TTS_LEASE_TTL_MS, ownerUid),
-    release: (key, holder) => releaseKey('gemini', key, holder, ownerUid),
-  };
-}
-
-export const defaultTtsKeyStore: TtsKeyStore = createScopedTtsKeyStore();
-
 export interface TtsResult {
   audioBase64: string;
   mimeType: string;
@@ -152,6 +144,9 @@ export interface SpeakOptions {
   overallTimeoutMs?: number;
   /** Test seam: key-usability check (defaults to keyState). */
   keyUsable?: (apiKey: string) => Promise<boolean>;
+  /** Pass2 B08-M7: client-disconnect signal — aborts upstream work
+   * and stops the failover loop instead of synthesizing for nobody. */
+  signal?: AbortSignal;
 }
 
 // ---- Unknown-value narrowing helpers (repo style: no `any`) -------------
@@ -243,6 +238,8 @@ async function generateTtsAudio(
   try {
     res = await fetchImpl(url, {
       method: 'POST',
+      // Pass2 B07-L8: never follow a redirect with the API-key header.
+      redirect: 'error',
       headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
       body: JSON.stringify({
         contents: [{ parts: [{ text }] }],
@@ -339,7 +336,9 @@ export async function speakText(text: string, opts: SpeakOptions = {}): Promise<
   // TTS_MIN_ATTEMPT_BUDGET_MS), scaled so an explicitly small
   // overall deadline still gets its first attempt.
   const minAttemptBudgetMs = Math.max(0, Math.min(TTS_MIN_ATTEMPT_BUDGET_MS, overallMs / 2));
-  const deadlineSignal = AbortSignal.timeout(overallMs);
+  const deadlineSignal = opts.signal
+    ? AbortSignal.any([AbortSignal.timeout(overallMs), opts.signal])
+    : AbortSignal.timeout(overallMs);
   const timeoutError = (): TtsUpstreamError =>
     new TtsUpstreamError(502, `Gemini TTS timed out (${String(Math.round(overallMs / 1000))} s failover deadline).`);
   /** Race a pre-loop await against the deadline. */
@@ -410,6 +409,9 @@ export async function speakText(text: string, opts: SpeakOptions = {}): Promise<
 
   let lastError: TtsUpstreamError | null = null;
   const retiredModels: string[] = [];
+  // Pass2 B07-M5/B08-L1: consecutive same-status 403s are a shared
+  // permission failure, not per-key bad luck — cap them.
+  let consecutive403 = 0;
   // Audit A20 M76 + R2-P2-S18-L2: the one deadline armed above
   // covers listing, the usability scan, and the whole failover loop.
   let leasedAny = false;
@@ -424,6 +426,7 @@ export async function speakText(text: string, opts: SpeakOptions = {}): Promise<
       // Audit A20 M76 + R2-P3-S18-L2: never start a new attempt past
       // the deadline — or with so little budget left that the
       // deadline abort is a foregone conclusion.
+      if (opts.signal?.aborted) break outer;
       if (deadline - Date.now() < minAttemptBudgetMs) break outer;
       // Audit A20 M75: a key leased by another holder (e.g. a live call)
       // is skipped, not shared. M4: the lease is in the key's own
@@ -509,7 +512,17 @@ export async function speakText(text: string, opts: SpeakOptions = {}): Promise<
             await disableKey('gemini', key, INVALID_KEY_MESSAGE, keyOwner).catch(() => undefined);
           }
         }
-        // Other 4xx: bad request, not a bad key — move on unrecorded.
+        // Pass2 B07-M5/B08-L1: deterministic 4xx (400 blocked text,
+        // 403 permission) used to retry every key x both models.
+        // 400/other non-key 4xx stop the whole loop at once; 403
+        // gets a small consecutive cap (a per-key permission error
+        // can differ, a shared one cannot succeed hundreds of times).
+        if (err.status === 403) {
+          consecutive403 += 1;
+          if (consecutive403 >= 3) break outer;
+          continue;
+        }
+        if (err.status >= 400 && err.status < 500 && err.status !== 401 && err.status !== 429) break outer;
       } finally {
         if (opts.keyStore) await opts.keyStore.release(key, holder).catch(() => undefined);
         else await releaseKey('gemini', key, holder, keyOwner).catch(() => undefined);
@@ -605,18 +618,19 @@ export async function handleVoiceSpeak(
       return;
     }
     const conversationId = asOptionalString(body, 'conversationId');
-    const userText = asOptionalString(body, 'userText');
+    const rawUserText = asOptionalString(body, 'userText');
     // R1 voice L7: a chunked client reply sends the FULL reply text for
     // the memory record (the spoken `text` is only one chunk) — the
     // record stays one entry with the whole reply, never one per chunk
     // and never just the first chunk.
-    const recordText = asOptionalString(body, 'recordText');
-    // Pass1 A08-13: memory-record fields are bounded (generous caps —
-    // a chunked client sends the full reply as recordText).
-    if ((userText && userText.length > 20_000) || (recordText && recordText.length > 50_000)) {
-      res.status(400).json({ error: 'Voice turn text is too long to record.' });
-      return;
-    }
+    const rawRecordText = asOptionalString(body, 'recordText');
+    // Pass2 B08-L2/B07-L7: over-cap record fields are SLICED, not a
+    // 400 that silences the whole reply — a >50k-char reply still
+    // gets speech, with a bounded memory record. `text` itself is
+    // likewise capped for the record (speech slices to 5000 inside
+    // speakText; the record used the uncapped text before).
+    const userText = rawUserText ? rawUserText.slice(0, 20_000) : undefined;
+    const recordText = rawRecordText ? rawRecordText.slice(0, 50_000) : undefined;
 
     // R1 M2: the voice turn runs on the caller's own Gemini keys (+
     // shared env keys) — the same owner key is reused below for the
@@ -635,9 +649,19 @@ export async function handleVoiceSpeak(
         googleSub = null;
       }
     }
-    const result = googleSub
-      ? await speakText(text, { voice, ownerKey, googleSub })
-      : await speakText(text, { voice, ownerKey });
+    // Pass2 B08-M7: client disconnect aborts synthesis.
+    const disconnect = new AbortController();
+    const onClose = (): void => { if (!res.writableEnded) disconnect.abort(); };
+    res.on('close', onClose);
+    let result;
+    try {
+      result = googleSub
+        ? await speakText(text, { voice, ownerKey, googleSub, signal: disconnect.signal })
+        : await speakText(text, { voice, ownerKey, signal: disconnect.signal });
+    } finally {
+      res.off('close', onClose);
+    }
+    if (res.destroyed || res.writableEnded) return;
     // Voice turn in per-chat memory (best-effort, never blocks the audio):
     // the orchestrator already records the turn itself, but a casual
     // no-work voice turn records nothing there unless a summary refresh
@@ -654,7 +678,7 @@ export async function handleVoiceSpeak(
             recordChatTurn(id, turn, { ownerKey: owner }));
         void record(bound, {
           userText,
-          assistantText: recordText ?? text,
+          assistantText: recordText ?? text.slice(0, 50_000),
         }, ownerKey).catch(() => undefined);
       }
     }
@@ -662,7 +686,6 @@ export async function handleVoiceSpeak(
       audio: result.audioBase64,
       mimeType: result.mimeType,
       sampleRateHz: result.sampleRateHz,
-      model: result.model,
       voice: result.voice,
       format: 'pcm16',
       truncated: result.truncated === true,

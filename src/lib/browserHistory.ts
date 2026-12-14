@@ -54,6 +54,23 @@ export function normalizeHistoryUrl(raw: unknown): string | null {
   parsed.hash = '';
   parsed.username = '';
   parsed.password = '';
+  // Pass2 B07-L4: token-bearing PATH segments (magic-link /
+  // password-reset tokens) must not persist either. A long opaque
+  // segment, or a segment after a token-ish keyword segment, is
+  // replaced; ordinary slugs/ids stay.
+  {
+    const segments = parsed.pathname.split('/');
+    let afterKeyword = false;
+    parsed.pathname = segments.map((seg) => {
+      const decoded = (() => { try { return decodeURIComponent(seg); } catch { return seg; } })();
+      const keyword = /^(token|reset|magic|verify|auth|session|invite|confirm|activate|password|otp|code|key|secret)$/i.test(decoded);
+      const opaque = decoded.length >= 24 && /^[A-Za-z0-9._~+=-]+$/.test(decoded)
+        && /[0-9]/.test(decoded) && /[A-Za-z]/.test(decoded);
+      const drop = afterKeyword && decoded.length >= 8;
+      afterKeyword = keyword;
+      return drop || opaque ? 'removed' : seg;
+    }).join('/');
+  }
   for (const key of [...parsed.searchParams.keys()]) {
     if (isSensitiveQueryParam(key)) parsed.searchParams.delete(key);
   }
@@ -95,6 +112,13 @@ export function loadAddressHistory(store: AddressHistoryStore | null | undefined
       if (url && !out.includes(url)) out.push(url);
       if (out.length >= MAX_ADDRESS_HISTORY) break;
     }
+    // Pass2 B07-L4: rewrite storage after cleaning — old entries
+    // were cleaned in memory only, leaving tokens on disk until a
+    // new address was recorded.
+    try {
+      const cleaned = JSON.stringify(out);
+      if (cleaned !== raw) store.setItem(ADDRESS_HISTORY_KEY, cleaned);
+    } catch { /* best-effort */ }
     return out;
   } catch {
     return [];

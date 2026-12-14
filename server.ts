@@ -87,7 +87,7 @@ import { addRouterKey, addRouterKeysBulk, removeRouterKey, routerKeyStatus, rout
 import { classifyTask } from './server/agent/llmClient.ts';
 import { freeTierEnabled, shouldApplyFreeTierCaps, admitFreeTurn, releaseFreeSlot, ensureFreeTierCapsReady, noteFreeTierOwnerTurnStart, noteFreeTierOwnerTurnEnd, touchFreeTierOwnerTurn, touchFreeSlot, freeTierVisitorStatus, FREE_TIER_MESSAGES } from './server/agent/freeTierCaps.ts';
 import { freeProviderLaneStatus, validateFreeProviderRegistryAtBoot, isFreeTierConfigured } from './server/agent/freeProviders.ts';
-import { recordKeySuccess, recordKeyFailure, normalizeKeyGroup, isKeyUsable, reserveDailyUse, refundDailyUse, setProjectId, setKeyGroup } from './server/agent/keyState.ts';
+import { recordKeySuccess, recordKeyFailure, normalizeKeyGroup, isKeyUsable, reserveDailyUse, refundDailyUse, setProjectId, setKeyGroup, leaseKey, releaseKey } from './server/agent/keyState.ts';
 export { normalizeKeyGroup } from './server/agent/keyState.ts';
 import {
   handleOrchestratedChat,
@@ -1808,6 +1808,9 @@ export async function startServer() {
   // voice/live fail closed on it, free-tier job gating does not.
   async function ownKeyGateVerdict(
     req: { headers: { cookie?: string | string[]; authorization?: string | string[] } },
+    // Pass2 B08-M5: surfaces that spend a specific provider gate on
+    // THAT provider's own key (live/TTS = Gemini, transcribe = Groq).
+    providers?: readonly RouterProvider[],
   ): Promise<'allow' | 'deny' | 'unknown'> {
     if (isOwnerRequest(req)) return 'allow';
     const pairingId = resolvePairingId(req);
@@ -1837,7 +1840,7 @@ export async function startServer() {
     }
     if (isAdmin) return 'allow';
     try {
-      const hasOwnKeys = await hasOwnRouterKey(ownerKeyForPairing(pairingId), uid);
+      const hasOwnKeys = await hasOwnRouterKey(ownerKeyForPairing(pairingId), uid, providers);
       return hasOwnKeys ? 'allow' : 'deny';
     } catch (err: unknown) {
       console.warn('[free-tier-gate] key-pool read failed, failing closed:', scrubKeyMaterial(errMsg(err)).slice(0, 200));
@@ -1855,7 +1858,7 @@ export async function startServer() {
   // Voice gate for attachVoiceLive: own-key-only regardless of the
   // free tier, fail closed (throw) on eligibility-unknown.
   async function voiceCallerGated(req: { headers: { cookie?: string | string[]; authorization?: string | string[] } }): Promise<boolean> {
-    const verdict = await ownKeyGateVerdict(req);
+    const verdict = await ownKeyGateVerdict(req, ['gemini']);
     if (verdict === 'unknown') throw new Error('voice gate eligibility unknown');
     return verdict === 'deny';
   }
@@ -3254,11 +3257,21 @@ export async function startServer() {
       }
       // S18-H8: the new live session is owned by the calling pairing
       // (per-pairing tab cap enforced inside startLiveSession).
-      const session = await startLiveSession(
-        url,
-        ownerKeyForPairing(resolvePairingId(req)),
-        { width: width as number | undefined, height: height as number | undefined },
-      );
+      // Pass2 B07-M4: disconnect while queued/waking drops the start.
+      const startDisconnect = new AbortController();
+      const onStartClose = (): void => { if (!res.writableEnded) startDisconnect.abort(); };
+      res.on('close', onStartClose);
+      let session: Awaited<ReturnType<typeof startLiveSession>>;
+      try {
+        session = await startLiveSession(
+          url,
+          ownerKeyForPairing(resolvePairingId(req)),
+          { width: width as number | undefined, height: height as number | undefined, signal: startDisconnect.signal },
+        );
+      } finally {
+        res.off('close', onStartClose);
+      }
+      if (res.destroyed || res.writableEnded) return;
       res.json({ success: true, sessionId: session.id, url: session.url, width: session.width, height: session.height, ...(session.createdOnSecondary ? { createdOnSecondary: true } : {}) });
     } catch (err: unknown) {
       // Per-pairing tab cap (S18-H8): a clean 429 with the caller's own
@@ -4129,9 +4142,12 @@ export async function startServer() {
         const image = typeof frame.image === 'string' ? frame.image : '';
         const frameKey = `${String(image.length)}:${image.slice(0, 64)}:${image.slice(-64)}`;
         if (frameKey === state.lastFrameKey) {
-          if (Date.now() - state.lastWriteAtMs > 15_000) {
+          // Pass2 B07-M3: heartbeat as a DATA event the panel can
+          // see (comment heartbeats never reach onmessage, so a
+          // static page read as 'stalled' after 10 s).
+          if (Date.now() - state.lastWriteAtMs > 5_000) {
             state.lastWriteAtMs = Date.now();
-            res.write(': heartbeat\n\n');
+            res.write(`data: ${JSON.stringify({ type: 'heartbeat' })}\n\n`);
           }
           return;
         }
@@ -8231,7 +8247,8 @@ service cloud.firestore {
   // bound — 20 concurrent 10 MB transcribes could OOM the instance.
   let voiceHttpInFlight = 0;
   const VOICE_HTTP_MAX_CONCURRENT = 3;
-  function voiceGateGuard(req: Request, res: Response, next: NextFunction): void {
+  function voiceGateGuard(provider: RouterProvider) {
+    return (req: Request, res: Response, next: NextFunction): void => {
     void (async (): Promise<void> => {
       await ensurePairingRegistryReady();
       if (!isOwnerRequest(req)) {
@@ -8243,7 +8260,7 @@ service cloud.firestore {
           res.status(403).json({ success: false, error: FREE_TIER_VOICE_MESSAGE_BN, code: 'FREE_TIER_DISABLED', messageBn: FREE_TIER_VOICE_MESSAGE_BN });
           return;
         }
-        const verdict = await ownKeyGateVerdict(req);
+        const verdict = await ownKeyGateVerdict(req, [provider]);
         if (verdict === 'unknown') {
           res.status(503).json({ success: false, error: 'Could not verify your keys — please try again.', code: 'VOICE_GATE_UNAVAILABLE' });
           return;
@@ -8253,6 +8270,11 @@ service cloud.firestore {
           return;
         }
       }
+      // Pass2 B08-H2/B07-M1: a client that disconnected during the
+      // async gate already emitted 'close' — incrementing now and
+      // attaching release listeners after would leak the slot
+      // forever (3 leaks = transcribe+speak 429 until restart).
+      if (res.destroyed || res.writableEnded || req.aborted) return;
       if (voiceHttpInFlight >= VOICE_HTTP_MAX_CONCURRENT) {
         res.setHeader('Retry-After', '5');
         res.status(429).json({ error: 'Too many voice requests at once — retry in a few seconds.' });
@@ -8267,12 +8289,17 @@ service cloud.firestore {
       };
       res.on('finish', release);
       res.on('close', release);
+      // Re-check after attaching: a close in between already fired
+      // the listener if it landed after attach; if the socket died
+      // before attach, destroyed is set and we release at once.
+      if (res.destroyed) { release(); return; }
       next();
     })().catch(() => {
-      if (!res.headersSent) res.status(503).json({ success: false, error: 'Could not verify your keys — please try again.', code: 'VOICE_GATE_UNAVAILABLE' });
+      if (!res.headersSent && !res.destroyed) res.status(503).json({ success: false, error: 'Could not verify your keys — please try again.', code: 'VOICE_GATE_UNAVAILABLE' });
     });
+    };
   }
-  app.post('/api/voice/transcribe', voiceThrottleGuard, voiceGateGuard, express.raw({ type: 'audio/*', limit: '10mb' }), toAsyncHandler(async (req, res) => {
+  app.post('/api/voice/transcribe', voiceThrottleGuard, voiceGateGuard('groq'), express.raw({ type: 'audio/*', limit: '10mb' }), toAsyncHandler(async (req, res) => {
     try {
       // Pass1 A08-01: registered + own-key gate ran in voiceGateGuard
       // before the body parse.
@@ -8309,11 +8336,19 @@ service cloud.firestore {
       };
       const audioFileName = audioFileByMime[audioMime];
       if (!audioFileName) return res.status(400).json({ error: 'Unsupported audio type — send webm, ogg, m4a, wav, mp3 or flac audio.' });
+      // Pass2 B08-M7/L5: client disconnect aborts upstream work;
+      // the audio Blob is built once, not per key attempt.
+      const disconnect = new AbortController();
+      const onTranscribeClose = (): void => { if (!res.writableEnded) disconnect.abort(); };
+      res.on('close', onTranscribeClose);
+      const audioBlob = new Blob([audioBody as unknown as BlobPart], { type: audioMime });
+      const transcribeHolder = `transcribe-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
       let lastError: { status: number; message: string } | null = null;
       // R1 voice M3: one deadline for the whole key loop — never start
       // a new attempt past it, and cap each attempt at the time left.
       const transcribeDeadline = Date.now() + TRANSCRIBE_OVERALL_TIMEOUT_MS;
       for (const desc of groqKeys) {
+        if (disconnect.signal.aborted) break;
         // R2-P3-S18-L2: past the deadline, or too little budget left
         // for a real attempt — stop instead of starting a doomed one.
         if (transcribeDeadline - Date.now() < TRANSCRIBE_MIN_ATTEMPT_BUDGET_MS) break;
@@ -8322,6 +8357,12 @@ service cloud.firestore {
         // M4: never send on a disabled/parked key, and reserve the
         // daily use atomically before sending (refund on failure).
         if (!(await isKeyUsable('groq', groqKey, keyOwner).catch(() => false))) continue;
+        // Pass2 B08-L5: lease the Groq key (TTS/live lease Gemini) —
+        // transcribe could share a key with a running chat turn and
+        // park it via 429. Released in the finally below.
+        const leased = await leaseKey('groq', groqKey, transcribeHolder, 2 * 60 * 1000, keyOwner).catch(() => false);
+        if (!leased) continue;
+        try {
         if (desc.projectId) await setProjectId('groq', groqKey, desc.projectId, keyOwner).catch(() => undefined);
         if (desc.group) await setKeyGroup('groq', groqKey, desc.group, keyOwner).catch(() => undefined);
         const reserved = await reserveDailyUse('groq', groqKey, keyOwner).catch(() => false);
@@ -8336,7 +8377,7 @@ service cloud.firestore {
           await refundDailyUse('groq', groqKey, keyOwner).catch(() => undefined);
         };
         const form = new FormData();
-        form.append('file', new Blob([audioBody as unknown as BlobPart], { type: audioMime }), audioFileName);
+        form.append('file', audioBlob, audioFileName);
         form.append('model', 'whisper-large-v3-turbo');
         // R2 voice N6: NO `language` param — Whisper auto-detects the
         // spoken language. Forcing 'bn' mistranscribed English speech
@@ -8353,9 +8394,11 @@ service cloud.firestore {
         }
         let r: Awaited<ReturnType<typeof fetch>>;
         try {
-          r = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', { method: 'POST', headers: { Authorization: `Bearer ${groqKey}` }, body: form, signal: AbortSignal.timeout(Math.min(60000, Math.max(1, transcribeDeadline - Date.now()))) });
+          r = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', { method: 'POST', headers: { Authorization: `Bearer ${groqKey}` }, body: form, redirect: 'error', signal: AbortSignal.any([disconnect.signal, AbortSignal.timeout(Math.min(60000, Math.max(1, transcribeDeadline - Date.now())))]) });
         } catch (err: unknown) {
           await refundOnce();
+          // Pass2 B08-M7: client gone — stop, never park the key.
+          if (disconnect.signal.aborted) break;
           // R2-P3-S18-L2: the fetch signal IS the remaining overall
           // budget, so an abort at/past the deadline is our own
           // deadline firing — not a provider/key failure. Do not
@@ -8376,12 +8419,20 @@ service cloud.firestore {
           try { j = JSON.parse(capped.text) as unknown; } catch { j = null; }
         }
         if (r.ok) {
+          // Pass2 B07-L6: a 200 with truncated/invalid JSON is a
+          // retryable provider failure, not empty-text success.
+          if (!isRecord(j) || typeof j.text !== 'string') {
+            await refundOnce();
+            lastError = { status: 502, message: 'Groq Whisper returned an unreadable response.' };
+            continue;
+          }
           // SEC-M3: a transcription is a real Groq use — record it so
           // the daily-budget gate and the Keys tab see voice traffic.
           await recordKeySuccess('groq', groqKey, { alreadyReserved: true }, keyOwner).catch(() => { /* accounting must never fail the transcription */ });
+          res.off('close', onTranscribeClose);
           return res.json({
-            text: isRecord(j) && typeof j.text === 'string' ? j.text : '',
-            language: isRecord(j) && typeof j.language === 'string' ? j.language : 'bn',
+            text: j.text,
+            language: typeof j.language === 'string' ? j.language : 'bn',
           });
         }
         // SEC-M3: the provider error text reaches the client verbatim
@@ -8407,7 +8458,12 @@ service cloud.firestore {
           continue;
         }
         return res.status(r.status).json({ error: jErr || `Groq Whisper failed (HTTP ${String(r.status)}).` });
+        } finally {
+          await releaseKey('groq', groqKey, transcribeHolder, keyOwner).catch(() => undefined);
+        }
       }
+      res.off('close', onTranscribeClose);
+      if (disconnect.signal.aborted) return;
       // R1 voice M3 + R2-P3-S18-L2: the overall deadline spent the
       // budget (or left less than one attempt's minimum window with
       // nothing tried) — say so plainly instead of blaming the last
@@ -8431,7 +8487,7 @@ service cloud.firestore {
   // Keys stay server-side (modelChain pool + keyState failover, see
   // server/agent/voiceTts.ts); public since the server lock was removed
   // 2026-12-05, like /api/voice/transcribe.
-  app.post('/api/voice/speak', voiceThrottleGuard, voiceGateGuard, (req, res) => {
+  app.post('/api/voice/speak', voiceThrottleGuard, voiceGateGuard('gemini'), (req, res) => {
     // Free tier: no voice model use (R04 §5). Checked before any
     // conversation binding or key loading.
     // Pass1 A08-01: gate ran in voiceGateGuard (fail-closed).
@@ -10125,7 +10181,15 @@ service cloud.firestore {
   // worker WS (key server-side); the Browser tab gets change-driven
   // frames instead of 600 ms polling, with SSE fallback when the WS is
   // down. Mounted before listen() like the voice proxy.
-  attachLiveScreencast(httpServer);
+  attachLiveScreencast(httpServer, {
+    // Pass2 B07-L2: same own-key gate as the HTTP live routes.
+    ownKeyGate: async (upgradeReq) => {
+      if (isOwnerRequest(upgradeReq)) return false;
+      const verdict = await ownKeyGateVerdict(upgradeReq);
+      if (verdict === 'unknown') throw new Error('live gate eligibility unknown');
+      return verdict === 'deny';
+    },
+  });
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Server running on http://localhost:${String(PORT)}`);

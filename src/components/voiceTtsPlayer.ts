@@ -259,8 +259,8 @@ export async function speakReply(text: string, opts: SpeakOptions = {}): Promise
         // the FULL reply for that record, so a chunked reply is
         // recorded whole (handleVoiceSpeak prefers it over the chunk).
         ...(chunkIndex === 0 && opts.conversationId ? { conversationId: opts.conversationId } : {}),
-        ...(chunkIndex === 0 && opts.userText ? { userText: opts.userText } : {}),
-        ...(chunkIndex === 0 && chunks.length > 1 ? { recordText: spoken } : {}),
+        ...(chunkIndex === 0 && opts.userText ? { userText: opts.userText.slice(0, 20_000) } : {}),
+        ...(chunkIndex === 0 && chunks.length > 1 ? { recordText: spoken.slice(0, 50_000) } : {}),
       }),
       // Audit A20 M76: stopSpeaking's abort + the 30 s overall timeout —
       // whichever fires first ends the fetch.

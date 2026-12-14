@@ -36,6 +36,10 @@ export interface LiveScreencastProxyOptions {
   workerOpenTimeoutMs?: number;
   /** Keep-alive starter (default startLiveKeepAlive) — injectable for tests. */
   startKeepAlive?: (sessionId: string, intervalMs?: number) => () => void;
+  /** Pass2 B07-L2: own-key gate recheck on upgrade (true = gated).
+   * HTTP live routes re-check; the WS stream checked ownership only,
+   * so a session kept streaming after the caller's keys were removed. */
+  ownKeyGate?: (req: http.IncomingMessage) => Promise<boolean>;
 }
 
 /** Worker screencast URL for a session: http(s) -> ws(s), key as a query
@@ -356,6 +360,19 @@ export function attachLiveScreencast(
       rejectUpgrade(socket, 403, 'Forbidden', 'This browser is not paired with the server. Pair again to continue.');
       return;
     }
+    if (options.ownKeyGate) {
+      let gated = false;
+      try {
+        gated = await options.ownKeyGate(req);
+      } catch {
+        rejectUpgrade(socket, 503, 'Service Unavailable', 'Could not verify your keys — please try again.');
+        return;
+      }
+      if (gated) {
+        rejectUpgrade(socket, 403, 'Forbidden', 'Live browser needs your own API key — add one in the Keys tab.');
+        return;
+      }
+    }
     // S18-H8: the screencast stream shows the live page — a second
     // pairing must never be able to watch (or keep-alive) a session it
     // did not open. Sessions that predate ownership tracking belong to
@@ -429,11 +446,7 @@ export function attachLiveScreencast(
         activeSockets.delete(ws);
         socketOwners.delete(ws);
         socketSlots.delete(ws);
-        try {
-          ws.close(1011, 'Worker stream unavailable');
-        } catch {
-          /* already closed */
-        }
+        closeBrowserSocket(ws, 1011, 'Worker stream unavailable');
         return;
       }
       let workerOpen = false;
@@ -442,11 +455,7 @@ export function attachLiveScreencast(
       // falls back to SSE polling instead of hanging on a dead WS.
       const openTimer = setTimeout(() => {
         if (!workerOpen) {
-          try {
-            ws.close(1011, 'Worker stream unavailable');
-          } catch {
-            /* already closed */
-          }
+          closeBrowserSocket(ws, 1011, 'Worker stream unavailable');
           try {
             workerWs.close();
           } catch {
@@ -489,11 +498,7 @@ export function attachLiveScreencast(
         clearTimeout(openTimer);
         stopKeepAliveIfRunning();
         if (ws.readyState === WebSocket.OPEN) {
-          try {
-            ws.close(1011, 'Worker stream unavailable');
-          } catch {
-            /* already closed */
-          }
+          closeBrowserSocket(ws, 1011, 'Worker stream unavailable');
         }
       };
       workerWs.on('open', () => {
@@ -515,6 +520,7 @@ export function attachLiveScreencast(
       });
       workerWs.on('close', onWorkerGone);
       workerWs.on('error', onWorkerGone);
+      let lastPingForwardAtMs = 0;
       ws.on('message', (data) => {
         // The panel sends nothing but pings; forward them so the worker
         // answers pong. Anything else is ignored (no input rides the WS —
@@ -525,7 +531,11 @@ export function attachLiveScreencast(
         if (rawLength > LIVE_WS_BROWSER_MAX_PAYLOAD_BYTES) return;
         try {
           const msg = JSON.parse(wsDataToString(data)) as { type?: string };
-          if (msg.type === 'ping' && workerWs.readyState === WebSocket.OPEN) {
+          // Pass2 B07-L2: ping forwarding is rate-limited (panel
+          // pings every 5 s; 1/s is generous).
+          if (msg.type === 'ping' && workerWs.readyState === WebSocket.OPEN
+            && Date.now() - lastPingForwardAtMs >= 1000) {
+            lastPingForwardAtMs = Date.now();
             workerWs.send(JSON.stringify({ type: 'ping' }));
           }
         } catch {
