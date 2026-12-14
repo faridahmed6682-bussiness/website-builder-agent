@@ -7546,7 +7546,7 @@ export function scriptInvokesTsc(script: string): boolean {
 }
 
 export function scriptUsesWatchMode(script: string): boolean {
-  script = script.replace(/--watch(All)?=(?:false|0|no)/gi, '');
+  script = script.replace(/--watch(All)?=(?:false|0|no)\b/gi, '');
   // C19-L2: segment-head detection — cross-env prefixes stripped,
   // npx tsc -w / vite --host / next dev / npm run dev caught, and
   // `echo --watch` no longer refused.
