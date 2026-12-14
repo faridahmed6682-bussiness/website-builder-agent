@@ -257,8 +257,15 @@ async function getDecryptionKeys(): Promise<Buffer[]> {
 }
 
 /** Try each candidate key in order; null when none decrypts the payload. */
-function tryDecrypt(stored: StoredTokenFile, keys: Buffer[]): string | null {
+function tokenAad(pairingId: string | null, meta: GitHubConnectionMeta): Buffer {
+  // B10-L8: bind ciphertext to slot + authenticated meta.
+  return Buffer.from(`github-token|${pairingId ?? 'legacy'}|${meta.source}|${meta.login}|${meta.oauthClientId ?? ''}`, 'utf8');
+}
+function tryDecrypt(stored: StoredTokenFile, keys: Buffer[], pairingId: string | null = null): string | null {
   for (const key of keys) {
+    try {
+      return decryptToken(key, stored, tokenAad(pairingId, stored.meta));
+    } catch { /* try legacy no-AAD record below */ }
     try {
       return decryptToken(key, stored);
     } catch {
@@ -268,15 +275,17 @@ function tryDecrypt(stored: StoredTokenFile, keys: Buffer[]): string | null {
   return null;
 }
 
-function encryptToken(key: Buffer, token: string): { iv: string; tag: string; data: string } {
+function encryptToken(key: Buffer, token: string, aad?: Buffer): { iv: string; tag: string; data: string } {
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  if (aad) cipher.setAAD(aad);
   const data = Buffer.concat([cipher.update(token, 'utf8'), cipher.final()]);
   return { iv: iv.toString('base64'), tag: cipher.getAuthTag().toString('base64'), data: data.toString('base64') };
 }
 
-function decryptToken(key: Buffer, stored: StoredTokenFile): string {
+function decryptToken(key: Buffer, stored: StoredTokenFile, aad?: Buffer): string {
   const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(stored.iv, 'base64'));
+  if (aad) decipher.setAAD(aad);
   decipher.setAuthTag(Buffer.from(stored.tag, 'base64'));
   return Buffer.concat([
     decipher.update(Buffer.from(stored.data, 'base64')),
@@ -369,7 +378,7 @@ async function readTokenFromFirestore(pairingId: string | null): Promise<StoredG
       return { token: null, meta: null, error: 'Stored GitHub token in Firestore is malformed. Reconnect GitHub.' };
     }
     const keys = await getDecryptionKeys();
-    const token = tryDecrypt(stored, keys);
+    const token = tryDecrypt(stored, keys, pairingId);
     if (token === null || token === '') {
       // D15: a stored token that cannot be decrypted used to return null
       // silently — record the failure loudly and surface it via the
@@ -476,6 +485,22 @@ export function tokenRepoScope(headers: unknown): boolean | null {
  * then push/deploy with. A valid pairing (owner or not) stores into
  * its OWN slot only; the legacy slot is read-only legacy state now,
  * reachable solely through the owner fallthrough above. */
+const githubSlotLocks = new Map<string, Promise<unknown>>();
+async function withGitHubSlotLock<T>(pairingId: string | null, fn: () => Promise<T>): Promise<T> {
+  // B10-L8: connect/disconnect for one pairing are serialised.
+  const key = pairingId ?? 'legacy';
+  const prev = githubSlotLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const mine = new Promise<void>((r) => { release = r; });
+  const chained = prev.then(() => mine);
+  githubSlotLocks.set(key, chained);
+  await prev.catch(() => undefined);
+  try { return await fn(); } finally {
+    release();
+    if (githubSlotLocks.get(key) === chained) githubSlotLocks.delete(key);
+  }
+}
+
 export async function storeGitHubToken(
   token: string,
   source: 'oauth' | 'pat',
@@ -485,7 +510,7 @@ export async function storeGitHubToken(
   if (!access) {
     throw new Error('Pair this browser first, then connect GitHub — a GitHub token can only be stored for a paired browser.');
   }
-  return writeStoredGitHubToken(token, source, access.pairing);
+  return withGitHubSlotLock(access.pairing, () => writeStoredGitHubToken(token, source, access.pairing));
 }
 
 /** Test-only seam: seed the pre-C1b legacy slot (a token stored
@@ -542,7 +567,7 @@ async function writeStoredGitHubToken(
       : {}),
   };
   const key = await getPrimaryEncryptionKey();
-  const enc = encryptToken(key, token);
+  const enc = encryptToken(key, token, tokenAad(pairing, meta));
   const file: StoredTokenFile = { ...enc, meta };
   // One clear path per environment: Firestore when cloud is configured
   // (survives redeploys), the local file otherwise. If the Firestore
@@ -616,7 +641,7 @@ export async function readStoredGitHubTokenWithError(pairingId?: string | null):
     const stored: unknown = JSON.parse(raw);
     if (!isStoredTokenFile(stored)) throw new Error('Malformed stored token file.');
     const keys = await getDecryptionKeys();
-    const token = tryDecrypt(stored, keys);
+    const token = tryDecrypt(stored, keys, pairing);
     if (token === null || token === '') throw new Error('Decryption failed with every candidate key.');
     return { token, meta: stored.meta, error: null };
   } catch (err) {
@@ -717,6 +742,15 @@ export interface GitHubDisconnectResult {
  *   rule the route already applied to the delete step).
  */
 export async function disconnectGitHubToken(
+  pairingId?: string | null,
+  options?: { force?: boolean },
+): Promise<GitHubDisconnectResult> {
+  const access0 = githubTokenAccess(pairingId ?? null);
+  if (!access0) return disconnectGitHubTokenInner(pairingId, options);
+  return withGitHubSlotLock(access0.pairing, () => disconnectGitHubTokenInner(pairingId, options));
+}
+
+async function disconnectGitHubTokenInner(
   pairingId?: string | null,
   options?: { force?: boolean },
 ): Promise<GitHubDisconnectResult> {
@@ -887,210 +921,165 @@ function connectionErrorClass(err: unknown): ReturnType<typeof classifyGitHubCon
   return classifyGitHubConnectionError(e?.status, e?.response?.headers ?? {});
 }
 
-export async function getGitHubTokenWithError(pairingId?: string | null): Promise<{ token: { token: string; source: GitHubTokenSource } | null; error: string | null }> {
-  // C1b: the shared resolution gate (see githubTokenAccess). A
-  // null/malformed/revoked pairing resolves nothing — the legacy
-  // stored token and the env var are the owner's credential, and
-  // cookie-absence must never select them.
-  const access = githubTokenAccess(pairingId ?? null);
-  if (!access) return { token: null, error: null };
-  const stored = await readStoredGitHubTokenWithError(access.pairing);
-  if (stored.token) return { token: { token: stored.token, source: (stored.meta as GitHubConnectionMeta).source }, error: null };
-  // R3 M1 (D15): a stored token that failed to decrypt is a real
-  // problem, not "not connected" — never fall through to the env token
-  // here, or a push would silently deploy under the env token's
-  // account while /api/github/status reports a decrypt error. The
-  // caller (resolveGitHubToken) then fails loudly as "not connected".
-  // The error comes from THIS read (M1) — never from module state.
-  if (stored.error) return { token: null, error: stored.error };
-  // L-R2-10 + C1b: the legacy stored token and the GITHUB_TOKEN env
-  // var are the OWNER's fallback only — a non-owner pairing with no
-  // stored token used to silently push with the owner's env token,
-  // and /api/github/status reported that pairing as connected under
-  // the owner's login. Per-pairing isolation holds only when a
-  // pairing's token is its own. The owner pairing keeps the legacy
-  // flow: own slot (above), then the legacy stored token, then env.
-  if (!access.mayUseLegacy) return { token: null, error: null };
-  const legacy = await readStoredGitHubTokenWithError(null);
-  if (legacy.token) return { token: { token: legacy.token, source: (legacy.meta as GitHubConnectionMeta).source }, error: null };
-  if (legacy.error) return { token: null, error: legacy.error };
-  const envToken = process.env.GITHUB_TOKEN?.trim(); // S09: whitespace-only env is no token
-  if (envToken) {
-    // L7: apply the `repo` scope check to the env token too — status
-    // used to report it not-connected for lacking scope while deploys
-    // still attempted with it and failed at push time. Only a PROVEN
-    // lack of scope refuses the token, and so does a 401/403 from
-    // GitHub (dead-token refusal, 2026-12-10: the token is expired or
-    // revoked — see the catch below). When GitHub cannot be reached
-    // (network, 5xx, timeout) the token is still returned and the
-    // push fails loudly if it is really unusable.
+type GitHubVerifyResult =
+  | { kind: 'ok'; login: string; avatarUrl?: string }
+  | { kind: 'dead'; error: string }
+  | { kind: 'transient'; error: string };
+
+/** B10-L8: concurrent verifications of the same token share one
+ * GitHub call (in-flight dedupe; no result cache, so a revocation
+ * is never masked). Keyed by token hash, never the token itself. */
+const verifyInFlight = new Map<string, Promise<GitHubVerifyResult>>();
+/** Tokens PROVEN dead by a live check (hash → when). The unverified
+ * spawn-time walk skips these, so a 401 refusal sticks without a
+ * live call per spawn. */
+const provenDeadTokenHashes = new Map<string, number>();
+function tokenHash(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+function isProvenDead(token: string): boolean {
+  const at = provenDeadTokenHashes.get(tokenHash(token));
+  return at !== undefined && Date.now() - at < 10 * 60_000;
+}
+function verifyGitHubTokenLive(token: string, label: string): Promise<GitHubVerifyResult> {
+  const key = crypto.createHash('sha256').update(token).digest('hex');
+  const existing = verifyInFlight.get(key);
+  if (existing) return existing;
+  const run = (async (): Promise<GitHubVerifyResult> => {
     try {
       const Octokit = await loadOctokit();
-      const octokit = new Octokit({ auth: envToken, request: { timeout: 30_000 } });
+      const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
       const userRes = await octokit.rest.users.getAuthenticated();
       if (tokenRepoScope(userRes.headers) === false) {
-        console.error('[github-auth] GITHUB_TOKEN env token does not have the `repo` scope — refusing it for deploys. Replace it with a token that has repo scope.');
-        return { token: null, error: null };
+        return { kind: 'dead', error: `${label} does not have the \`repo\` scope — deploys need it. Reconnect GitHub with a token that has repo scope.` };
       }
-    } catch (err: unknown) {
-      // Dead-token refusal (live 2026-12-10 ~21:48): a 401/403 DOES
-      // tell — the env token is expired or revoked. Returning it used
-      // to send a bad Authorization header on every clone/push, and
-      // GitHub 401s a bad credential even for PUBLIC repos, so even a
-      // public clone failed with git's username prompt. Refuse it
-      // instead: the caller falls back (mint / bare) or reports
-      // not-connected. Anything else (network unreachable, 5xx,
-      // timeout) still falls through — the token may be fine and
-      // GitHub unreachable. Same 401/403 discipline as
-      // getGitHubConnection below.
-      const status = (err as { status?: unknown })?.status;
-      // L2: only a 401 proves the token dead. A 403 is at least as
-      // likely rate-limiting/abuse/SSO — refusing a valid env token
-      // on it broke every clone until the window passed.
-      if (status === 401) {
-        console.error(`[github-auth] GITHUB_TOKEN env token was rejected by GitHub (HTTP ${String(status)}) — it is expired or revoked. Replace it in the Render dashboard env vars.`);
-        return { token: null, error: `The GITHUB_TOKEN env token was rejected by GitHub (HTTP ${String(status)}) — it is expired or revoked. Replace it in the Render dashboard env vars.` };
-      }
-      if (isGitHubRateLimitError(err)) {
-        console.warn('[github-auth] GitHub rate-limited the GITHUB_TOKEN env token check (HTTP 403/429) — keeping the token; it is not proven dead.');
-      }
-      // Cannot tell — fall through and return the token.
+      return { kind: 'ok', login: userRes.data.login, avatarUrl: userRes.data.avatar_url };
+    } catch (err) {
+      const cls = connectionErrorClass(err);
+      if (cls === 'rejected') return { kind: 'dead', error: `${label} was rejected by GitHub (HTTP 401) — it may have been revoked. Reconnect GitHub.` };
+      if (cls === 'rate-limited') return { kind: 'transient', error: `GitHub rate-limited the connection check — ${label} is not proven dead. Wait a few minutes and try again.` };
+      if (cls === 'cannot-tell') return { kind: 'transient', error: `GitHub returned HTTP 403 for the token check — this is usually SSO enforcement, abuse detection, or throttling, and ${label} is not proven dead. Wait a few minutes, check SSO authorization, and try again.` };
+      return { kind: 'transient', error: `GitHub could not be reached to verify ${label} — try again.` };
     }
-    return { token: { token: envToken, source: 'env' }, error: null };
+  })();
+  verifyInFlight.set(key, run);
+  void run.finally(() => { if (verifyInFlight.get(key) === run) verifyInFlight.delete(key); });
+  return run;
+}
+
+interface ResolvedGitHubCredential {
+  token: string | null;
+  source: GitHubTokenSource | null;
+  login: string | null;
+  avatarUrl?: string;
+  createdAt?: string;
+  error: string | null;
+  storedToken: boolean;
+  /** Token returned unverified because GitHub could not tell. */
+  transient: boolean;
+}
+
+/** B10-M3: ONE resolution path for connection + token. Slots are
+ * tried own → legacy (owner only) → env (owner only); a PROVEN-dead
+ * token in ANY slot falls through to the next (the old split:
+ * connection fell through, token resolution returned the dead
+ * own-slot token; a dead legacy slot blocked env). The token
+ * returned is the token that was verified (or, on a transient
+ * cannot-tell, the first stored token with `transient` set —
+ * connection reporting says not-connected, push fails loudly). */
+async function resolveGitHubCredential(pairingId?: string | null): Promise<ResolvedGitHubCredential> {
+  const none: ResolvedGitHubCredential = { token: null, source: null, login: null, error: null, storedToken: false, transient: false };
+  const access = githubTokenAccess(pairingId ?? null);
+  if (!access) return none;
+  const slots: Array<string | null> = access.mayUseLegacy ? [access.pairing, null] : [access.pairing];
+  let deadError: string | null = null;
+  let sawStored = false;
+  for (const slot of slots) {
+    const stored = await readStoredGitHubTokenWithError(slot);
+    if (stored.error) {
+      // D15: decrypt/read failure never falls through silently.
+      return { ...none, error: stored.error, storedToken: true };
+    }
+    if (!stored.token) continue;
+    sawStored = true;
+    const meta = stored.meta as GitHubConnectionMeta;
+    const verdict = await verifyGitHubTokenLive(stored.token, 'The stored GitHub token');
+    if (verdict.kind === 'ok') {
+      return { token: stored.token, source: meta.source, login: verdict.login || meta.login, avatarUrl: verdict.avatarUrl ?? meta.avatarUrl, createdAt: meta.createdAt, error: null, storedToken: true, transient: false };
+    }
+    if (verdict.kind === 'transient') {
+      return { token: stored.token, source: meta.source, login: meta.login, avatarUrl: meta.avatarUrl, createdAt: meta.createdAt, error: verdict.error, storedToken: true, transient: true };
+    }
+    provenDeadTokenHashes.set(tokenHash(stored.token), Date.now());
+    deadError = verdict.error; // proven dead: fall through
   }
-  return { token: null, error: null };
+  if (!access.mayUseLegacy) {
+    return { ...none, error: deadError, storedToken: sawStored };
+  }
+  const envToken = process.env.GITHUB_TOKEN?.trim();
+  if (envToken) {
+    const verdict = await verifyGitHubTokenLive(envToken, 'The GITHUB_TOKEN env token');
+    if (verdict.kind === 'ok') {
+      return { token: envToken, source: 'env', login: verdict.login, avatarUrl: verdict.avatarUrl, error: null, storedToken: sawStored, transient: false };
+    }
+    if (verdict.kind === 'transient') {
+      return { token: envToken, source: 'env', login: null, error: verdict.error, storedToken: sawStored, transient: true };
+    }
+    provenDeadTokenHashes.set(tokenHash(envToken), Date.now());
+    return { ...none, error: verdict.error, storedToken: sawStored };
+  }
+  return { ...none, error: deadError, storedToken: sawStored };
+}
+
+export async function getGitHubTokenWithError(pairingId?: string | null): Promise<{ token: { token: string; source: GitHubTokenSource } | null; error: string | null }> {
+  const resolved = await resolveGitHubCredential(pairingId ?? null);
+  if (resolved.token && resolved.source) {
+    // Transient cannot-tell: token still returned, no credential error
+    // (500/network fall through — only a proven-dead 401 refuses).
+    return { token: { token: resolved.token, source: resolved.source }, error: null };
+  }
+  return { token: null, error: resolved.error };
 }
 
 export async function getGitHubToken(pairingId?: string | null): Promise<{ token: string; source: GitHubTokenSource } | null> {
-  return (await getGitHubTokenWithError(pairingId ?? null)).token;
+  // Unverified slot walk (own → legacy → env) for spawn-time callers
+  // (GitHub MCP): no live GitHub call per spawn. Verified resolution
+  // with dead-slot fallthrough is getGitHubTokenWithError /
+  // getGitHubConnection above (B10-M3).
+  const access = githubTokenAccess(pairingId ?? null);
+  if (!access) return null;
+  const slots: Array<string | null> = access.mayUseLegacy ? [access.pairing, null] : [access.pairing];
+  for (const slot of slots) {
+    const stored = await readStoredGitHubTokenWithError(slot);
+    if (stored.error) return null;
+    if (stored.token && stored.meta && !isProvenDead(stored.token)) return { token: stored.token, source: stored.meta.source };
+  }
+  if (access.mayUseLegacy) {
+    const envToken = process.env.GITHUB_TOKEN?.trim();
+    if (envToken && !isProvenDead(envToken)) return { token: envToken, source: 'env' };
+  }
+  return null;
 }
 
 export async function getGitHubConnection(pairingId?: string | null): Promise<
   | { connected: true; source: GitHubTokenSource; login: string; avatarUrl?: string; createdAt?: string }
-  // R2-P3-S06-L5: storedToken marks "a stored record exists but is
-  // not a usable connection" so the UI keeps disconnect (incl. the
-  // force path) reachable for a dead/stranded record instead of
-  // showing only Connect.
   | { connected: false; error?: string; storedToken?: boolean }
 > {
-  // C1b: same shared gate as getGitHubTokenWithError — a
-  // null/malformed/revoked pairing is simply not connected (never
-  // the owner's legacy login), a non-owner sees only its own slot,
-  // and the owner pairing falls through own → legacy → env.
-  const access = githubTokenAccess(pairingId ?? null);
-  if (!access) return { connected: false };
-  const slots: Array<string | null> = access.mayUseLegacy ? [access.pairing, null] : [access.pairing];
-  // Pass1 A10-L2: a DEAD own-slot token (revoked / scope removed)
-  // used to block the owner's legacy/env fallback entirely — the
-  // owner read as not-connected while a working fallback existed.
-  // Dead (proven) own-slot now falls through; transient failures
-  // (rate-limit/unreachable/cannot-tell) still return immediately so
-  // the account never silently switches on a network blip. D15
-  // decrypt errors still return (never fall through silently).
-  let deadSlotError: string | null = null;
-  for (const slot of slots) {
-  const stored = await readStoredGitHubTokenWithError(slot);
-  if (stored.token) {
-    const meta = stored.meta as GitHubConnectionMeta;
-    // R2-P1-S06-L4: a stored token used to be reported connected from
-    // its stored meta alone — a token revoked at GitHub, or with its
-    // `repo` scope removed after connect, still read as connected
-    // until a deploy failed at push time (and /api/github/status,
-    // which live-checks, disagreed with this endpoint). Live-verify
-    // it like the env path below: a rejected token is a reconnect
-    // error, a provably scope-less token is not a usable connection,
-    // and an unreachable GitHub is reported as such instead of
-    // "connected". A missing `x-oauth-scopes` header (fine-grained
-    // PATs, installation tokens) still accepts the token — it fails
-    // loudly at push time if it really lacks access.
-    let liveLogin = meta.login;
-    let liveAvatar = meta.avatarUrl;
-    try {
-      const Octokit = await loadOctokit();
-      const octokit = new Octokit({ auth: stored.token, request: { timeout: 30_000 } });
-      const userRes = await octokit.rest.users.getAuthenticated();
-      if (tokenRepoScope(userRes.headers) === false) {
-        if (access.mayUseLegacy && slot !== null) {
-          deadSlotError = 'The stored GitHub token does not have the `repo` scope — deploys need it. Reconnect GitHub with a token that has repo scope.';
-          continue;
-        }
-        return { connected: false, storedToken: true, error: 'The stored GitHub token does not have the `repo` scope — deploys need it. Reconnect GitHub with a token that has repo scope.' };
-      }
-      // R2-P2-S06-L9: report the LIVE login/avatar — a renamed
-      // GitHub account used to keep showing its connect-time login.
-      if (userRes.data.login) liveLogin = userRes.data.login;
-      if (userRes.data.avatar_url) liveAvatar = userRes.data.avatar_url;
-    } catch (err) {
-      const cls = connectionErrorClass(err);
-      if (cls === 'rate-limited') {
-        return { connected: false, storedToken: true, error: 'GitHub rate-limited the connection check — the stored token is not proven dead. Wait a few minutes and try again.' };
-      }
-      if (cls === 'rejected') {
-        if (access.mayUseLegacy && slot !== null) {
-          deadSlotError = 'The stored GitHub token was rejected by GitHub — it may have been revoked. Reconnect GitHub.';
-          continue;
-        }
-        return { connected: false, storedToken: true, error: 'The stored GitHub token was rejected by GitHub — it may have been revoked. Reconnect GitHub.' };
-      }
-      if (cls === 'cannot-tell') {
-        return { connected: false, storedToken: true, error: 'GitHub returned HTTP 403 for the stored token check — this is usually SSO enforcement, abuse detection, or throttling, and the token is not proven dead. Wait a few minutes, check SSO authorization, and try again.' };
-      }
-      return { connected: false, storedToken: true, error: 'GitHub could not be reached to verify the stored GitHub token — try again.' };
-    }
+  const resolved = await resolveGitHubCredential(pairingId ?? null);
+  if (resolved.token && resolved.source && !resolved.transient) {
     return {
       connected: true,
-      source: meta.source,
-      login: liveLogin,
-      avatarUrl: liveAvatar,
-      createdAt: meta.createdAt,
+      source: resolved.source,
+      login: resolved.login ?? '',
+      avatarUrl: resolved.avatarUrl,
+      createdAt: resolved.createdAt,
     };
   }
-  // D15: a stored token that failed to decrypt is a real problem, not
-  // "not connected" — surface it so the UI can say so. The error comes
-  // from THIS read (M1) — never from module state.
-  if (stored.error) {
-    return { connected: false, storedToken: true, error: stored.error };
-  }
-  }
-  // L-R2-10 + C1b: the env fallback is owner-only (see
-  // getGitHubToken) — a non-owner pairing with no stored token is not
-  // connected, even when the owner has GITHUB_TOKEN set.
-  if (!access.mayUseLegacy) return { connected: false };
-  const envToken = process.env.GITHUB_TOKEN?.trim(); // S09: whitespace-only env is no token
-  if (envToken) {
-    try {
-      const Octokit = await loadOctokit();
-      const octokit = new Octokit({ auth: envToken, request: { timeout: 30_000 } });
-      const userRes = await octokit.rest.users.getAuthenticated();
-      const user = userRes.data;
-      void deadSlotError; // fallback connected — dead own-slot no longer blocks (L2)
-      // L-R2-9 (env path): an env token without `repo` scope is not a
-      // usable connection for deploys — say so instead of reporting
-      // connected and failing at push time.
-      if (tokenRepoScope(userRes.headers) === false) {
-        return { connected: false, error: 'The GITHUB_TOKEN env token does not have the `repo` scope — deploys need it. Replace it with a token that has repo scope.' };
-      }
-      return { connected: true, source: 'env', login: user.login, avatarUrl: user.avatar_url };
-    } catch (err) {
-      // L7: every Octokit throw used to read as plain "not connected",
-      // so a GitHub outage reported the same as no token. Tell the two
-      // apart: a rejected token is a credential problem, anything else
-      // is GitHub being unreachable.
-      const cls = connectionErrorClass(err);
-      if (cls === 'rate-limited') {
-        return { connected: false, error: 'GitHub rate-limited the connection check — the GITHUB_TOKEN env token is not proven dead. Wait a few minutes and try again.' };
-      }
-      if (cls === 'rejected') {
-        return { connected: false, error: 'The GITHUB_TOKEN env token was rejected by GitHub — check it is still valid.' };
-      }
-      if (cls === 'cannot-tell') {
-        return { connected: false, error: 'GitHub returned HTTP 403 for the GITHUB_TOKEN env token check — this is usually SSO enforcement, abuse detection, or throttling, and the token is not proven dead. Wait a few minutes and try again.' };
-      }
-      return { connected: false, error: 'GitHub could not be reached to verify the GITHUB_TOKEN env token — try again.' };
-    }
-  }
-  if (deadSlotError) return { connected: false, storedToken: true, error: deadSlotError };
-  return { connected: false };
+  return {
+    connected: false,
+    ...(resolved.error ? { error: resolved.error } : {}),
+    ...(resolved.storedToken ? { storedToken: true } : {}),
+  };
 }
 
 // ---------------------------------------------------------------------------

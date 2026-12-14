@@ -40,7 +40,7 @@ import {
 } from './server/agent/geminiService.ts';
 import { CODING_SKILLS_REGISTRY, getSkillByName } from './server/agent/skillsRegistry.ts';
 import { getFirebaseStatus, storeFirebaseConfig, deleteFirebaseConfig, parseFirebaseWebConfig, parseGoogleServicesJson, addFirebaseToProject, deployFirebaseHosting } from './server/agent/firebaseConnect.ts';
-import { getGitHubConnection, getGitHubToken, getGitHubTokenWithError, isOAuthConfigured, getOAuthCallbackUrl, newOAuthState, consumeOAuthStateOwner, peekOAuthStateOwner, burnOAuthState, buildAuthorizeUrl, exchangeCodeForToken, storeGitHubToken, deleteStoredGitHubToken, disconnectGitHubToken, tokenRepoScope } from './server/agent/githubAuth.ts';
+import { getGitHubConnection, getGitHubToken, getGitHubTokenWithError, isOAuthConfigured, getOAuthCallbackUrl, newOAuthState, consumeOAuthStateOwner, peekOAuthStateOwner, burnOAuthState, buildAuthorizeUrl, exchangeCodeForToken, storeGitHubToken, deleteStoredGitHubToken, disconnectGitHubToken, tokenRepoScope, revokeOAuthToken } from './server/agent/githubAuth.ts';
 import { isGoogleSignInConfigured, verifyFirebaseIdToken, storeFirebaseIdentity, getGoogleConnection, disconnectFirebaseIdentity, getGoogleIdentity, isGoogleIdentityReadError, GOOGLE_IDENTITY_READ_FAILED, adoptLegacyIdentityForPairing, isDeployedEnvironment, roleForEmail, readLegacyIdentity } from './server/agent/googleSignIn.ts';
 import { canRestoreServerKeys, isKeyPoolReadFailed, isPoolStoreAvailable, probeKeyPoolStore } from './server/agent/userKeyPools.ts';
 import { listCloudSessions, getCloudSession, saveCloudSession, deleteCloudSession } from './server/agent/cloudSessions.ts';
@@ -143,7 +143,8 @@ import { flushStoreSave } from './server/agent/nexusStore.ts';
 import { flushBuildCache } from './server/agent/buildCache.ts';
 import { handleVoiceSpeak, TTS_MODELS } from './server/agent/voiceTts.ts';
 import { createVoiceTurnExecutor } from './server/agent/voiceTaskBridge.ts';
-import { fetchAllowlisted, isSsrfRefusal } from './server/agent/ssrfFetch.ts';
+import { fetchAllowlisted, isSsrfRefusal, isPrivateOrReservedIp } from './server/agent/ssrfFetch.ts';
+import net from 'node:net';
 import { readCappedBodyText } from './server/agent/cappedBody.ts';
 import { registerInternalRoutes, resolveServiceRole } from './server/worker/internalRoutes.ts';
 import { startWorker } from './server/worker/workerBoot.ts';
@@ -648,7 +649,31 @@ function parseKeyConfigs(raw: unknown[]): KeyConfig[] {
     if (!['gemini','groq','openrouter','cerebras','mistral','grok','custom','freellmapi'].includes(provider)) continue;
     const rawBase = typeof item.baseUrl === 'string' ? item.baseUrl.trim() : undefined;
     let baseUrl: string | undefined;
-    if (rawBase) { try { const u = new URL(rawBase); if ((u.protocol !== 'https:' && !(u.protocol === 'http:' && ['localhost','127.0.0.1','::1'].includes(u.hostname))) || u.username || u.password) continue; baseUrl = rawBase; } catch { continue; } }
+    if (rawBase) {
+      // B17-H1: user-supplied provider baseUrl is an SSRF surface.
+      // Only custom/freellmapi may carry one; https to a public host
+      // only (IP-literal private/loopback/metadata and local names
+      // refused here, DNS checked + pinned at fetch time in
+      // apiOrchestrator). http loopback only for freellmapi in
+      // explicit local (non-deployed) mode — never custom, never
+      // deployed. Other providers' endpoints are fixed; drop theirs.
+      if (provider !== 'custom' && provider !== 'freellmapi') {
+        baseUrl = undefined;
+      } else {
+        try {
+          const u = new URL(rawBase);
+          const host = u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+          const isLoopback = host === 'localhost' || host === '127.0.0.1' || host === '::1';
+          const localMode = !isDeployedEnvironment();
+          const httpLoopbackOk = provider === 'freellmapi' && localMode && u.protocol === 'http:' && isLoopback;
+          const httpsPublicOk = u.protocol === 'https:' && !isLoopback
+            && !host.endsWith('.localhost') && !host.endsWith('.local')
+            && !(net.isIP(host) && isPrivateOrReservedIp(host));
+          if (u.username || u.password || (!httpLoopbackOk && !httpsPublicOk)) continue;
+          baseUrl = rawBase;
+        } catch { continue; }
+      }
+    }
     out.push({
       id: strVal(item.id).slice(0,160),
       provider: provider as ApiProviderId,
@@ -5860,14 +5885,27 @@ export async function startServer() {
       // secret force-added to the index earlier (or a removed
       // .gitignore entry) would otherwise be staged and force-pushed.
       // Unstage + refuse instead of pushing.
-      const { stdout: cached } = await execFilePromise('git', ['diff', '--cached', '--name-only'], { cwd: process.cwd(), timeout: 60_000, env: gitHardenedEnv() }).catch(() => ({ stdout: '' }));
-      const stagedSecret = cached.split('\n').map((s) => s.trim()).filter(Boolean)
+      // B10-M5: fail CLOSED on diff error; -z names (no quoting).
+      let cached: string;
+      try {
+        ({ stdout: cached } = await execFilePromise('git', ['diff', '--cached', '--name-only', '-z'], { cwd: process.cwd(), timeout: 60_000, env: gitHardenedEnv() }));
+      } catch {
+        return res.status(500).json({ error: 'Refusing to sync: the staged-file secret check could not run, so nothing was pushed.' });
+      }
+      const stagedSecret = cached.split('\0').filter(Boolean)
         .filter((f) => isSecretBasename(path.basename(f)) || isForbiddenToolFile(f));
       if (stagedSecret.length > 0) {
         await execFilePromise('git', ['reset', '-q', '--', ...stagedSecret], { cwd: process.cwd(), timeout: 60_000, env: gitHardenedEnv() }).catch(() => {});
         return res.status(400).json({ error: `Refusing to sync: these files hold key material and were unstaged: ${stagedSecret.join(', ')}` });
       }
-      await execFilePromise('git', ['commit', '-m', commitMessage], { cwd: process.cwd(), timeout: 60_000, env: gitHardenedEnv() }).catch(() => { /* nothing to commit */ });
+      // B10-M5: only "nothing to commit" is benign; hook/signing/
+      // lock failures must not force-push old HEAD as success.
+      try {
+        await execFilePromise('git', ['commit', '-m', commitMessage], { cwd: process.cwd(), timeout: 60_000, env: gitHardenedEnv() });
+      } catch (commitErr: unknown) {
+        const out = `${String((commitErr as { stdout?: unknown })?.stdout ?? '')}\n${String((commitErr as { stderr?: unknown })?.stderr ?? '')}`;
+        if (!/nothing to commit/i.test(out)) throw commitErr;
+      }
 
       // Configure remote and push. A20-H39: the token NEVER persists in
       // .git/config (the old code embedded it in the remote URL, readable
@@ -6211,7 +6249,14 @@ service cloud.firestore {
       res.redirect(oauthRefusalRedirectTarget(new Error('Pair this browser first, then connect GitHub.')));
       return;
     }
-    const state = await newOAuthState(pairingId);
+    // B10-L5: cap/per-pairing refusal redirects, not bare 500.
+    let state: string;
+    try {
+      state = await newOAuthState(pairingId);
+    } catch (err: unknown) {
+      res.redirect(oauthRefusalRedirectTarget(err));
+      return;
+    }
     res.redirect(buildAuthorizeUrl(callbackUrl, state));
   }));
   app.get('/api/github/oauth/callback', toAsyncHandler(async (req, res) => {
@@ -6259,9 +6304,17 @@ service cloud.firestore {
     try {
       const callbackUrl = getOAuthCallbackUrl(req.headers.origin || '', req.headers.host);
       const token = await exchangeCodeForToken(code, callbackUrl);
-      const consumed = await consumeOAuthStateOwner(state);
-      if (!consumed.ok) { redirect('error=invalid_state'); return; }
+      // B10-L5: store BEFORE consuming — a store failure must not
+      // strand the user with code and state both spent. A consume
+      // race loser revokes its exchanged token instead of dropping
+      // a live credential on the floor.
       const meta = await storeGitHubToken(token, 'oauth', bound.pairingId);
+      const consumed = await consumeOAuthStateOwner(state);
+      if (!consumed.ok) {
+        await revokeOAuthToken(token).catch(() => undefined);
+        redirect('error=invalid_state');
+        return;
+      }
       // R2-P3-S21-M2: a warm runtime holds the previous account's
       // token — retire it so the next turn spawns as this account.
       await closeGitHubMcpRuntimeForPairing(bound.pairingId);
@@ -6746,7 +6799,7 @@ service cloud.firestore {
       if (!dualThrottleCheck(deployThrottle, HEAVY_ROUTE_THROTTLE_MAX, HEAVY_ROUTE_THROTTLE_WINDOW_MS, req).allowed) {
         return res.status(429).json({ error: 'Too many deploys — please wait a minute and try again.' });
       }
-      const job = await startDeploy({ sessionId, repo, branch, isPrivate, commitMessage, pairingId: resolvePairingId(req) });
+      const job = await startDeploy({ sessionId, repo, branch, isPrivate, commitMessage, pairingId: resolvePairingId(req), googleSub: await googleSubForRequest(req).catch(() => null) });
       res.status(202).json({ jobId: job.id, stage: job.stage });
     } catch (err: unknown) { res.status(400).json({ error: errMsg(err) }); }
   }));
@@ -8092,6 +8145,8 @@ service cloud.firestore {
         throw err;
       }
       const latency = Date.now() - start;
+      // B17-L3: status only — release the socket.
+      void response.body?.cancel().catch(() => undefined);
       res.json({ status: response.status, latencyMs: latency, reachable: response.ok });
     } catch (error: unknown) {
       res.status(500).json({ error: errMsg(error), reachable: false });
@@ -8258,6 +8313,7 @@ service cloud.firestore {
         if (isSsrfRefusal(err)) return res.status(400).json({ error: errMsg(err) });
         throw err;
       }
+      void response.body?.cancel().catch(() => undefined);
       res.json({ success: response.ok, status: response.status });
     } catch (error: unknown) {
       res.status(500).json({ error: errMsg(error) });

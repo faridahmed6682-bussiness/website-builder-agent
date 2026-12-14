@@ -30,7 +30,8 @@ import { getCheckpointsDir, sanitizeCheckpointSessionId, RESUME_STALENESS_MS } f
 import { scrubKeyMaterial } from './keyScrub.ts';
 import { ensureSessionAccess } from './sessionOwnership.ts';
 import { isSafePublishPath as isSafeRepoWorkPushPath } from './secretDenyList.ts';
-import { containsKeyMaterial } from './githubPush.ts';
+import { containsKeyMaterial, isValidGitBranchName as isValidGitBranchNameCore } from './githubPush.ts';
+import { constants as fsConstants } from 'node:fs';
 import { atomicWriteFile } from './atomicFile.ts';
 
 // ---------------------------------------------------------------------------
@@ -498,16 +499,10 @@ export function isProtectedBranch(name: string): boolean {
  */
 export function isValidGitBranchName(branch: string): boolean {
   const clean = (branch ?? '').trim();
-  if (!clean) return false;
-  if (clean.includes('..')) return false;
+  // B10-L1: shared core validator (githubPush) + '%' refusal here
+  // (percent-encoded dot-segment traversal in URL handling).
   if (clean.includes('%')) return false;
-  if (/[\s\u0000-\u001f\u007f~^:?*[\]\\]/.test(clean)) return false;
-  if (clean.startsWith('/') || clean.endsWith('/')) return false;
-  if (clean.endsWith('.lock')) return false;
-  for (const segment of clean.split('/')) {
-    if (segment === '' || segment === '.' || segment === '..') return false;
-  }
-  return true;
+  return isValidGitBranchNameCore(clean);
 }
 
 /** Per-file publish JSON budget (one push_files call). Defined here so
@@ -680,6 +675,7 @@ export async function collectRepoWorkPublishFiles(
     try {
       const st = await fs.lstat(abs);
       if (st.isDirectory()) { directories.push(rel); continue; }
+      if (!st.isFile()) { binary.push(rel); continue; }
       // M1/M4: refuse oversize from stat, before reading content.
       if (st.size > MAX_FILE_BYTES) {
         throw new Error(
@@ -693,7 +689,29 @@ export async function collectRepoWorkPublishFiles(
       // executable script would silently strip its +x bit in the PR.
       // Refuse loudly, naming it, instead.
       if ((st.mode & 0o111) !== 0) { executables.push(rel); continue; }
-      buf = await fs.readFile(abs);
+      // B10-M6: O_NOFOLLOW + O_NONBLOCK handle read (same pattern as
+      // githubPush.readLazyUploadFile) — a FIFO cannot hang collect
+      // and a symlink swapped in after the segment checks cannot be
+      // followed outside the import dir.
+      {
+        const handle = await fs.open(abs, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK | (fsConstants.O_NOFOLLOW ?? 0));
+        try {
+          const fst = await handle.stat();
+          if (!fst.isFile()) { binary.push(rel); continue; }
+          if (fst.size > MAX_FILE_BYTES) throw new Error(`Repo-work publish refused: file "${rel}" is too large to publish (${String(fst.size)} bytes). Nothing was pushed.`);
+          const capped = Buffer.alloc(MAX_FILE_BYTES + 1);
+          let off = 0;
+          while (off < capped.length) {
+            const { bytesRead } = await handle.read(capped, off, capped.length - off, off);
+            if (bytesRead === 0) break;
+            off += bytesRead;
+          }
+          if (off > MAX_FILE_BYTES) throw new Error(`Repo-work publish refused: file "${rel}" is too large to publish. Nothing was pushed.`);
+          buf = capped.subarray(0, off);
+        } finally {
+          await handle.close().catch(() => {});
+        }
+      }
     } catch (err) {
       if (err instanceof Error && /too large to publish/.test(err.message)) throw err;
       if ((err as NodeJS.ErrnoException)?.code === 'EISDIR') directories.push(rel);

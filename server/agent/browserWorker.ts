@@ -294,7 +294,9 @@ async function workerFetch(
     else externalSignal.addEventListener('abort', onExternalAbort, { once: true });
   }
   try {
+    // B17-M5: x-api-key must not ride a redirect to another origin.
     const res = await fetch(`${baseUrl}${path}`, {
+      redirect: 'manual',
       ...fetchOpts,
       headers: { 'x-api-key': cfg.apiKey, 'Content-Type': 'application/json', ...toHeaderRecord(opts.headers) },
       signal: controller.signal,
@@ -527,6 +529,7 @@ async function workerFetchBinary(
   }
   try {
     const res = await fetch(`${baseUrl}${path}`, {
+      redirect: 'manual',
       headers: { 'x-api-key': cfg.apiKey },
       signal: controller.signal,
     });
@@ -2079,7 +2082,10 @@ export async function assertBrowserNavigationUrl(
   }
   const urlError = validateLiveUrl(url);
   if (urlError) throw new Error(urlError);
-  const refusal = await fetchUrlRefusal(url);
+  // B17-M2: standard ports only. Residual: DNS resolution and
+  // redirects/subresources happen at the worker; worker-side
+  // request interception is the external half of this fix.
+  const refusal = await fetchUrlRefusal(url, { allowedPorts: [80, 443] });
   if (refusal) {
     throw new Error(`Live browser URLs must be public http(s) URLs — ${refusal}`);
   }

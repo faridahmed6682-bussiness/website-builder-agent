@@ -31,7 +31,8 @@
 // module (no imports), so this static import cannot create a cycle.
 import { searchWorkerSitesDetailed } from './browserWorker.ts';
 import { readCappedBodyText } from './cappedBody.ts';
-import { fetchAllowlisted } from './ssrfFetch.ts';
+import { fetchAllowlisted, isPrivateOrReservedIp } from './ssrfFetch.ts';
+import net from 'node:net';
 import { wrapUntrustedWebContent } from './untrustedContent.ts';
 
 export interface WebSearchResult {
@@ -379,6 +380,13 @@ function cleanResult(title: unknown, url: unknown, snippet: unknown): WebSearchR
     // the Sources footer.
     parsed.username = '';
     parsed.password = '';
+    // B17-L4: never surface private/loopback or non-standard-port
+    // result URLs to model/user.
+    const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) return null;
+    if (net.isIP(host) && isPrivateOrReservedIp(host)) return null;
+    const port = parsed.port ? Number(parsed.port) : (parsed.protocol === 'https:' ? 443 : 80);
+    if (port !== 80 && port !== 443) return null;
     const cleanUrl = parsed.toString();
     return { title: t || cleanUrl, url: cleanUrl, snippet: s };
   } catch {
@@ -617,19 +625,33 @@ const SEARCH_MAX_IN_FLIGHT = 4;
 const searchWaiters: Array<() => void> = [];
 
 export async function searchWeb(query: string, opts: SearchWebOptions = {}): Promise<WebSearchOutcome> {
+  // B17-M4: real semaphore — a waiter runs only when a slot is
+  // actually handed to it (slot transfer, no increment race), the
+  // queue is capped, and a timed-out waiter removes itself instead
+  // of leaking and starving later waiters. Fail fast as 'none'
+  // rather than exceeding the cap under sustained load.
   if (searchInFlight >= SEARCH_MAX_IN_FLIGHT) {
-    await Promise.race([
-      new Promise<void>((resolve) => { searchWaiters.push(resolve); }),
-      sleep(5000),
-    ]);
+    if (searchWaiters.length >= 16) return { provider: 'none', results: [] };
+    const granted = await new Promise<boolean>((resolve) => {
+      const waiter = (): void => { clearTimeout(timer); resolve(true); };
+      const timer = setTimeout(() => {
+        const idx = searchWaiters.indexOf(waiter);
+        if (idx >= 0) searchWaiters.splice(idx, 1);
+        resolve(false);
+      }, 5000);
+      searchWaiters.push(waiter);
+    });
+    if (!granted) return { provider: 'none', results: [] };
+    // Slot was transferred by the releaser (searchInFlight unchanged).
+  } else {
+    searchInFlight += 1;
   }
-  searchInFlight += 1;
   try {
     return await searchWebInner(query, opts);
   } finally {
-    searchInFlight -= 1;
     const next = searchWaiters.shift();
-    if (next) next();
+    if (next) next(); // transfer slot
+    else searchInFlight -= 1;
   }
 }
 

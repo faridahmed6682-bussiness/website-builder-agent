@@ -69,8 +69,9 @@ function parseInstallations(body: unknown): InstallationRecord[] {
   for (const item of list) {
     if (!isRecord(item)) continue;
     const rawId: unknown = item.installationId ?? item.id;
-    const id = typeof rawId === 'number' ? rawId : parseInt(String(rawId ?? ''), 10);
-    if (!Number.isInteger(id) || id <= 0) continue;
+    // B10-L4: strict id parse ('123abc' is not 123; unsafe integers refused).
+    const id = typeof rawId === 'number' ? rawId : (/^\d+$/.test(String(rawId ?? '')) ? Number(rawId) : NaN);
+    if (!Number.isSafeInteger(id) || id <= 0) continue;
     const account: unknown = item.account;
     const login = isRecord(account) && typeof account.login === 'string' ? account.login : undefined;
     out.push({ installationId: id, accountLogin: login });
@@ -93,7 +94,7 @@ function parseInstallations(body: unknown): InstallationRecord[] {
  * absent. */
 export async function resolveGitHubAppInstallationId(owner: string): Promise<number> {
   const envIdRaw = (process.env.GITHUB_APP_INSTALLATION_ID || '').trim();
-  const envId = /^\d+$/.test(envIdRaw) ? Number(envIdRaw) : NaN;
+  const envId = /^\d+$/.test(envIdRaw) && Number.isSafeInteger(Number(envIdRaw)) ? Number(envIdRaw) : NaN;
   const cfg = getWorkerConfig();
   if (Number.isInteger(envId) && envId > 0) {
     // Pass1 A10-L1: the env id used to be used for ANY owner — a
@@ -177,6 +178,7 @@ export async function resolveGitHubAppInstallationId(owner: string): Promise<num
 export async function mintGitHubAppInstallationToken(
   owner: string,
   pairingId: string | null | undefined,
+  repo?: string,
 ): Promise<string> {
   if (!isOwnerPairing(pairingId ?? null)) {
     throw new Error(
@@ -197,7 +199,11 @@ export async function mintGitHubAppInstallationToken(
     ({ body } = await workerFetchWithFallback(
       cfg,
       '/api/github/installation-token',
-      { method: 'POST', body: JSON.stringify({ installationId }) },
+      // B10-L4: request narrowing to the one repo + read-only
+      // contents permission. Residual: the worker must honour
+      // these fields when it calls GitHub's token endpoint; a
+      // worker that ignores them still mints full-installation.
+      { method: 'POST', body: JSON.stringify({ installationId, ...(repo ? { repositoryNames: [repo], permissions: { contents: 'read' } } : {}) }) },
       WORKER_TIMEOUT_MS,
     ));
   } catch (err: unknown) {

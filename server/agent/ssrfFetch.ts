@@ -104,6 +104,8 @@ export function isPrivateOrReservedIp(ip: string): boolean {
     // fake-IP resolvers on some networks answer public names with
     // 198.18.x.x, so blocking it would refuse every hostname there;
     // it is not a private target on the worker either.
+    if (a === 192 && b === 88 && c === 99) return true; // 192.88.99.0/24 deprecated 6to4 relay anycast
+    if (a === 192 && b === 175 && c === 48) return true; // 192.175.48.0/24 direct-delegation AS112
     if (a === 0 || a >= 224) return true; // "this host" / multicast / reserved
     return false;
   }
@@ -159,6 +161,15 @@ export function isPrivateOrReservedIp(ip: string): boolean {
     if (g0 === 0x2002) return true; // 6to4
     if (g0 === 0x0100 && g1 === 0 && vals[2] === 0 && vals[3] === 0) return true; // discard
     if (g0 === 0x2001 && g1 === 0x0002 && vals[2] === 0) return true; // benchmarking
+    // B17-L1: IPv6 is an allowlist, not a denylist — only global
+    // unicast 2000::/3 may pass (mapped/NAT64/SIIT forms above were
+    // already judged by their embedded IPv4). This refuses ORCHID,
+    // documentation 3fff::/20, SRv6 5f00::/16, unallocated space, etc.
+    if (g0 < 0x2000 || g0 >= 0x4000) return true;
+    if (g0 === 0x2001 && g1 >= 0x0010 && g1 <= 0x002f) return true; // ORCHID/ORCHIDv2 2001:10::/28+2001:20::/28
+    if (g0 === 0x2001 && (g1 === 0x0001 || g1 === 0x0003 || g1 === 0x0004 || g1 === 0x0005)) return true; // PCP/AMT/AS112/EID special registries
+    if (g0 === 0x3fff) return true; // documentation (inside 2000::/3 spelling range check above keeps it explicit)
+    if (g0 === 0x2620 && g1 === 0x004f) return true; // direct-delegation AS112
     return false;
   }
   // Pass1 A17-L1: not an IP at all — fail closed. Callers pass DNS
@@ -317,13 +328,48 @@ export function stripUrlCredentials(rawUrl: string): string {
  * verbatim. Credentials are stripped; the caller must refuse (not
  * fall through to a direct fetch) when this returns a refusal for
  * a private target. */
+/** B17-L2: URL safe for errors/logs/model results — credentials
+ * removed and credential-shaped query values redacted. */
+export function redactUrlForLog(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    u.username = '';
+    u.password = '';
+    for (const k of [...u.searchParams.keys()]) {
+      if (/token|secret|password|passwd|api[-_]?key|auth|credential|signature|sig|session|key/i.test(k)) {
+        u.searchParams.set(k, 'REDACTED');
+      }
+    }
+    return u.toString();
+  } catch {
+    return String(rawUrl).replace(/([?&][^=&#]*(?:token|secret|password|api[-_]?key|auth|signature)[^=&#]*=)[^&#]*/gi, '$1REDACTED');
+  }
+}
+
 export async function jinaReaderUrl(
   targetUrl: string,
   opts: FetchUrlRefusalOptions = {},
 ): Promise<{ url: string } | { refusal: string }> {
   const refusal = await fetchUrlRefusal(targetUrl, { allowedPorts: [80, 443], ...opts });
   if (refusal) return { refusal };
-  return { url: `https://r.jina.ai/${stripUrlCredentials(targetUrl)}` };
+  // B17-M1: never forward credential-shaped query params (signed /
+  // tokenised URLs) to the third-party proxy. Residual, documented:
+  // the proxy resolves and follows redirects on ITS network, which
+  // this server cannot pin or re-validate; callers should fetch
+  // directly first and use Jina only as a fallback.
+  let clean = stripUrlCredentials(targetUrl);
+  try {
+    const u = new URL(clean);
+    let changed = false;
+    for (const k of [...u.searchParams.keys()]) {
+      if (/token|secret|password|passwd|api[-_]?key|auth|credential|signature|sig|session|expires|key/i.test(k)) {
+        u.searchParams.delete(k);
+        changed = true;
+      }
+    }
+    if (changed) clean = u.toString();
+  } catch { /* refusal check above owns parse errors */ }
+  return { url: `https://r.jina.ai/${clean}` };
 }
 
 /** Thrown by fetchAllowlisted when the URL — or a redirect target —
@@ -389,7 +435,12 @@ function loadUndici(): Promise<UndiciModule | null> {
         const m = mod as Partial<UndiciModule>;
         return typeof m.Agent === 'function' ? (m as UndiciModule) : null;
       })
-      .catch(() => null);
+      .catch(() => {
+        // B17-L5: pinning silently disabling reopens the rebinding
+        // TOCTOU — say so loudly, once.
+        console.warn('[ssrf] undici import unavailable: DNS pinning disabled, rebinding TOCTOU residual applies');
+        return null;
+      });
   }
   return undiciModulePromise;
 }
@@ -415,7 +466,13 @@ async function pinnedDispatcher(host: string, addrs: string[]): Promise<PinnedAg
         const wanted = options.family
           ? pinned.filter((p) => p.family === options.family)
           : pinned;
-        const usable = wanted.length > 0 ? wanted : pinned;
+        // B17-L5: wrong-family fallback could connect somewhere the
+        // caller did not ask for — fail instead.
+        if (options.family && wanted.length === 0) {
+          callback(new Error('no pinned address for requested family'));
+          return;
+        }
+        const usable = wanted;
         if (options.all) {
           callback(null, usable);
         } else {
@@ -430,7 +487,12 @@ async function pinnedDispatcher(host: string, addrs: string[]): Promise<PinnedAg
     if (oldest === undefined) break;
     const evicted = pinnedAgents.get(oldest);
     pinnedAgents.delete(oldest);
-    void evicted?.close?.().catch(() => undefined);
+    // B17-L5: closing immediately can kill an in-flight request on
+    // the evicted agent; defer the close.
+    if (evicted?.close) {
+      const t = setTimeout(() => { void evicted.close?.().catch(() => undefined); }, 30_000);
+      (t as { unref?: () => void }).unref?.();
+    }
   }
   pinnedAgents.set(key, agent);
   return agent;
@@ -494,7 +556,7 @@ export async function fetchAllowlisted(
     // the socket to drain on its own.
     void res.body?.cancel().catch(() => undefined);
     if (hops >= maxRedirects) {
-      throw new SsrfRefusalError(`refusing to fetch ${current}: too many redirects (over ${String(maxRedirects)})`);
+      throw new SsrfRefusalError(`refusing to fetch ${redactUrlForLog(current)}: too many redirects (over ${String(maxRedirects)})`);
     }
     hops += 1;
     let next: URL;
@@ -521,9 +583,20 @@ export async function fetchAllowlisted(
     const currentUrl = new URL(current);
     const crossOrigin = next.origin !== currentUrl.origin;
     const downgrade = currentUrl.protocol === 'https:' && next.protocol === 'http:';
-    if (downgrade && CREDENTIAL_HEADERS.some((h) => headers.has(h))) {
+    // B17-M3: a downgrade must not carry a body or ANY header beyond
+    // a small safe set in plaintext (custom X-…-Auth headers are not
+    // in CREDENTIAL_HEADERS). Cross-origin 307/308 must not re-POST
+    // the body to a different origin.
+    const SAFE_REDIRECT_HEADERS = new Set(['accept', 'accept-language', 'user-agent', 'content-type', 'content-length']);
+    const hasBody = body !== undefined && body !== null && body !== '';
+    if (downgrade && (hasBody || [...headers.keys()].some((h) => !SAFE_REDIRECT_HEADERS.has(h.toLowerCase())))) {
       throw new SsrfRefusalError(
-        `refusing to follow redirect from ${currentUrl.origin} to plain http with credential headers attached`,
+        `refusing to follow redirect from ${currentUrl.origin} to plain http with a body or non-allowlisted headers attached`,
+      );
+    }
+    if (crossOrigin && (status === 307 || status === 308) && hasBody) {
+      throw new SsrfRefusalError(
+        `refusing to re-send request body across origins on ${String(status)} redirect to ${next.origin}`,
       );
     }
     if (crossOrigin || downgrade) {

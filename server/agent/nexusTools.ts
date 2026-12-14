@@ -9,7 +9,7 @@ import { Type, type FunctionDeclaration } from '@google/genai';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 const execFilePromise = promisify(execFile);
-import { fetchAllowlisted, stripUrlCredentials } from './ssrfFetch.ts';
+import { fetchAllowlisted, stripUrlCredentials, redactUrlForLog } from './ssrfFetch.ts';
 import { gitHardenedEnv } from './childEnv.ts';
 import { wrapUntrustedWebContent } from './untrustedContent.ts';
 import { spendWebToolBudget, type WebToolBudget } from './webToolBudget.ts';
@@ -235,17 +235,17 @@ async function fetchText(url: string, timeoutMs = 20000): Promise<string> {
     });
     if (!res.ok) {
       void res.body?.cancel().catch(() => undefined);
-      throw new Error(`HTTP ${String(res.status)} fetching ${url}`);
+      throw new Error(`HTTP ${String(res.status)} fetching ${redactUrlForLog(url)}`);
     }
     const contentLength = Number(res.headers.get('content-length') || '0');
     if (Number.isFinite(contentLength) && contentLength > FETCH_TEXT_MAX_BYTES) {
-      throw new Error(`Page too large (${String(contentLength)} bytes > 2 MB cap) fetching ${url}`);
+      throw new Error(`Page too large (${String(contentLength)} bytes > 2 MB cap) fetching ${redactUrlForLog(url)}`);
     }
     // Stream the body and stop the moment the cap is crossed, so an
     // unbounded (or lying Content-Length) response is never buffered.
     if (!res.body) {
       const text = await res.text();
-      if (text.length > FETCH_TEXT_MAX_BYTES) throw new Error(`Page too large (over 2 MB cap) fetching ${url}`);
+      if (text.length > FETCH_TEXT_MAX_BYTES) throw new Error(`Page too large (over 2 MB cap) fetching ${redactUrlForLog(url)}`);
       return text;
     }
     const reader = res.body.getReader();
@@ -258,7 +258,7 @@ async function fetchText(url: string, timeoutMs = 20000): Promise<string> {
       bytes += value.byteLength;
       if (bytes > FETCH_TEXT_MAX_BYTES) {
         await reader.cancel().catch(() => undefined);
-        throw new Error(`Page too large (over 2 MB cap) fetching ${url}`);
+        throw new Error(`Page too large (over 2 MB cap) fetching ${redactUrlForLog(url)}`);
       }
       text += decoder.decode(value, { stream: true });
     }
@@ -357,12 +357,33 @@ async function githubClient(pairingId?: string | null): Promise<Octokit> {
  * honour the same allowlist as the MCP gate. Unset = no change
  * (the workflows/secret path blocks in sanitizeRepoPath always
  * apply). Returns a refusal or null. */
-function directGithubWriteRefusal(owner: string, repo: string): string | null {
-  const raw = (process.env.GITHUB_MCP_ALLOWED_REPOS || '').trim();
-  if (!raw || !owner || !repo) return null;
-  const allowed = new Set(raw.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean));
-  if (allowed.has(`${owner}/${repo}`.toLowerCase())) return null;
-  return `Refusing direct GitHub write to ${owner}/${repo}: it is not in GITHUB_MCP_ALLOWED_REPOS. Add it to the allowlist or use a repo-work draft PR.`;
+async function directGithubWriteRefusal(owner: string, repo: string, googleSub?: string | null): Promise<string | null> {
+  if (!owner || !repo) return null;
+  // B10-M1(d): honour the per-user Firestore allowedRepos list (the
+  // MCP gate's read path), not only the env var.
+  let allowed: string[] = (process.env.GITHUB_MCP_ALLOWED_REPOS || '').split(',').map((x) => x.trim().toLowerCase()).filter(Boolean);
+  if (googleSub) {
+    try {
+      const { resolveGitHubAllowedRepos } = await import('../mcp/servers/github.ts');
+      allowed = await resolveGitHubAllowedRepos(googleSub);
+    } catch { /* env list stands */ }
+  }
+  if (!allowed.length) return null; // opt-in tightening, as before
+  if (allowed.includes(`${owner}/${repo}`.toLowerCase())) return null;
+  return `Refusing direct GitHub write to ${owner}/${repo}: it is not in the GitHub allow-list. Add it in Keys → MCP Servers (GitHub) or GITHUB_MCP_ALLOWED_REPOS, or use a repo-work draft PR.`;
+}
+
+/** B10-L2: string-boolean coercion — "false"/"0"/"no"/"off" are
+ * false, not Boolean("false") === true. Undefined stays undefined. */
+function toolBool(v: unknown): boolean | undefined {
+  if (v === undefined || v === null) return undefined;
+  if (typeof v === 'string') {
+    const t = v.trim().toLowerCase();
+    if (['false', '0', 'no', 'off', ''].includes(t)) return false;
+    if (['true', '1', 'yes', 'on'].includes(t)) return true;
+    return false;
+  }
+  return Boolean(v);
 }
 
 // ---------------------------------------------------------------------------
@@ -454,10 +475,16 @@ async function collectRagPassages(execCtx?: LiveExecCtx): Promise<Passage[]> {
   }
   const passages: Passage[] = [];
   const files: Array<{ abs: string; rel: string; mtime: number }> = [];
+  // B05-M4: bounded walk (same shape as file_grep): entry cap,
+  // deadline, and stop collecting far past the 20 used.
+  let ragVisited = 0;
+  const ragDeadline = Date.now() + 10_000;
   async function walk(dir: string, rel: string) {
     let entries: Dirent[] = [];
     try { entries = await fs.readdir(dir, { withFileTypes: true }); } catch { return; }
     for (const e of entries) {
+      ragVisited += 1;
+      if (ragVisited > 2000 || Date.now() > ragDeadline) return;
       if (SKIP_RAG_DIRS.has(e.name)) continue;
       const abs = path.join(dir, e.name);
       const r = rel ? `${rel}/${e.name}` : e.name;
@@ -478,7 +505,7 @@ async function collectRagPassages(execCtx?: LiveExecCtx): Promise<Passage[]> {
         try {
           const st = await fs.stat(abs);
           if (st.size > 200 * 1024) continue;
-          files.push({ abs, rel: r, mtime: st.mtimeMs });
+          if (files.length < 200) files.push({ abs, rel: r, mtime: st.mtimeMs });
         } catch { /* skip */ }
       }
     }
@@ -853,7 +880,8 @@ async function deshCached<T>(key: string, ttlMs: number, fetcher: () => Promise<
 const DESH_MAX_BYTES = 1_000_000;
 
 async function deshGet(pathname: string): Promise<unknown> {
-  const res = await fetch(`${DESH_API_BASE}${pathname}`, {
+  // B17-M5: env-overridable base — redirect-safe fetch.
+  const res = await fetchAllowlisted(`${DESH_API_BASE}${pathname}`, {
     headers: { 'User-Agent': 'NexusAIStudio/1.0 (Desh API tools; Node)' },
     signal: AbortSignal.timeout(20000),
   });
@@ -1346,7 +1374,7 @@ function stripCodeFences(text: string): string {
   return t.trim();
 }
 
-async function execGithubPush(args: ToolArgs, pairingId?: string | null): Promise<ToolResult> {
+async function execGithubPush(args: ToolArgs, pairingId?: string | null, googleSub?: string | null): Promise<ToolResult> {
   // R2-P3-S19-L4: validate the declared-required fields up front —
   // an empty repo/message used to sail through to a confusing
   // downstream GitHub error (and an empty branch defeated the
@@ -1362,7 +1390,7 @@ async function execGithubPush(args: ToolArgs, pairingId?: string | null): Promis
     return {
       repoPath: toolString(rec.repoPath),
       content: toolString(rec.content),
-      isBinary: Boolean(rec.isBinary),
+      isBinary: toolBool(rec.isBinary) ?? false,
     };
   });
   // Pass1 A10-M3: caps + validation BEFORE any side effect (the old
@@ -1386,7 +1414,7 @@ async function execGithubPush(args: ToolArgs, pairingId?: string | null): Promis
   const pushRepo = toolString(args.repo).trim();
   if (pushOwner) {
     try { parseOwnerRepo(`${pushOwner}/${pushRepo}`); } catch (err: unknown) { return { error: errMsg(err) }; }
-    const allowRefusal = directGithubWriteRefusal(pushOwner, pushRepo);
+    const allowRefusal = await directGithubWriteRefusal(pushOwner, pushRepo, googleSub);
     if (allowRefusal) return { error: allowRefusal };
   }
   try {
@@ -1396,7 +1424,8 @@ async function execGithubPush(args: ToolArgs, pairingId?: string | null): Promis
       branch: pushBranch,
       message: toolString(args.message).trim(),
       files,
-      isPrivate: Boolean(args.isPrivate),
+      isPrivate: toolBool(args.isPrivate),
+      googleSub: googleSub ?? null,
       // C4 (2026-12-02): push with THIS pairing's token, never the legacy one.
       pairingId: pairingId ?? null,
     });
@@ -1464,7 +1493,7 @@ function toolLabels(args: ToolArgs): string[] | undefined {
   return labels.length ? labels : undefined;
 }
 
-async function execGithubCreateRepo(args: ToolArgs, pairingId?: string | null): Promise<ToolResult> {
+async function execGithubCreateRepo(args: ToolArgs, pairingId?: string | null, googleSub?: string | null): Promise<ToolResult> {
   const name = toolString(args.name, '').trim();
   // L2: GitHub repo-name rules + connected state, before the API call.
   if (!name || name.length > 100 || !/^[A-Za-z0-9._-]+$/.test(name) || name === '.' || name === '..' || name.includes('..') || name.startsWith('-') || name.endsWith('-') || name.endsWith('.git')) {
@@ -1475,10 +1504,17 @@ async function execGithubCreateRepo(args: ToolArgs, pairingId?: string | null): 
     if (!token) return { error: GITHUB_NOT_CONNECTED };
     const Octokit = await loadOctokit();
     const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
+    // B10-M1(c): create-then-push must not reach a non-allowlisted
+    // repo — check the would-be full name before creating.
+    {
+      const { data: me } = await octokit.rest.users.getAuthenticated();
+      const allowRefusal = await directGithubWriteRefusal(me.login, name, googleSub);
+      if (allowRefusal) return { error: allowRefusal };
+    }
     const { data } = await octokit.rest.repos.createForAuthenticatedUser({
       name,
-      description: typeof args.description === 'string' && args.description ? args.description : 'Built with Nexus AI Studio',
-      private: Boolean(args.private),
+      description: typeof args.description === 'string' && args.description ? args.description.slice(0, 350) : 'Built with Nexus AI Studio',
+      private: toolBool(args.private) ?? false,
       auto_init: false,
     });
     return { success: true, message: `Created repository ${data.full_name}: ${data.html_url}` };
@@ -1493,19 +1529,23 @@ async function execGithubCreateRepo(args: ToolArgs, pairingId?: string | null): 
 async function execGithubRepos(args: ToolArgs, pairingId?: string | null): Promise<ToolResult> {
   try {
     if (args.username) {
+      // B10-L6: validate username shape; list up to 100 with a
+      // truncation note instead of a silent 30 cap.
+      const username = toolString(args.username).trim();
+      if (!/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/.test(username)) return { error: 'username must be a GitHub login.' };
       // Pass1 A10-L7: another user's PUBLIC repos are listed
       // anonymously — the authenticated client spent the caller's
       // rate limit (and identity) for a public read.
       const Octokit = await loadOctokit();
       const anon = new Octokit({ request: { timeout: 30_000 } });
-      const { data } = await anon.rest.repos.listForUser({ username: toolString(args.username), per_page: 30, sort: 'updated' });
+      const { data } = await anon.rest.repos.listForUser({ username, per_page: 100, sort: 'updated' });
       if (!data.length) return { success: true, message: `No public repos for ${toolString(args.username)}.` };
       return { success: true, message: data.map((r) => `• ${r.full_name} — ${r.description || ''}`).join('\n') };
     }
     const token = await resolveGitHubToken(undefined, pairingId ?? null).catch(() => '');
     if (!token) return { error: GITHUB_NOT_CONNECTED };
     const octokit = await githubClient(pairingId);
-    const { data } = await octokit.rest.repos.listForAuthenticatedUser({ per_page: 30, sort: 'updated' });
+    const { data } = await octokit.rest.repos.listForAuthenticatedUser({ per_page: 100, sort: 'updated' });
     if (!data.length) return { success: true, message: 'No repos yet.' };
     return { success: true, message: data.map((r) => `• ${r.full_name} — ${r.description || ''}`).join('\n') };
   } catch (err: unknown) {
@@ -1516,6 +1556,10 @@ async function execGithubRepos(args: ToolArgs, pairingId?: string | null): Promi
 async function execGithubFile(args: ToolArgs, pairingId?: string | null): Promise<ToolResult> {
   const missing = missingGithubField(args, ['owner', 'repo', 'path']);
   if (missing) return { error: `${missing} is required.` };
+  // B10-M8: never hand secret files to the model.
+  if (isSecretPath(toolString(args.path)) || isArchiveExcludedBasename(toolString(args.path))) {
+    return { error: 'Refusing to read a secret file through github_file.' };
+  }
   try {
     const octokit = await githubClient(pairingId);
     const { data } = await octokit.rest.repos.getContent({
@@ -1529,7 +1573,7 @@ async function execGithubFile(args: ToolArgs, pairingId?: string | null): Promis
     }
     const buf = Buffer.from(data.content.replace(/\n/g, ''), 'base64');
     if (buf.includes(0)) return { error: 'That file is binary — github_file only reads text files.' };
-    return { success: true, message: cap(buf.toString('utf-8')) };
+    return { success: true, message: cap(scrubKeyMaterial(buf.toString('utf-8'))) };
   } catch (err: unknown) {
     // Pass1 A10-L3: a 404 may mean "private repo, no usable token"
     // — say so instead of a bare not-found.
@@ -1545,17 +1589,17 @@ async function execGithubIssues(args: ToolArgs, kind: 'issues' | 'prs', pairingI
     const listFn = kind === 'issues' ? octokit.rest.issues.listForRepo : octokit.rest.pulls.list;
     const { data } = await listFn({ owner: toolString(args.owner), repo: toolString(args.repo), state: 'open', per_page: 10 });
     if (!data.length) return { success: true, message: `No open ${kind}.` };
-    return { success: true, message: data.map((i) => `• #${String(i.number)} ${i.title}`).join('\n') };
+    return { success: true, message: data.map((i) => `• #${String(i.number)} ${'pull_request' in i && i.pull_request ? '[PR] ' : ''}${i.title}`).join('\n') };
   } catch (err: unknown) {
     return { error: errMsg(err) };
   }
 }
 
-async function execGithubCreateIssue(args: ToolArgs, pairingId?: string | null): Promise<ToolResult> {
+async function execGithubCreateIssue(args: ToolArgs, pairingId?: string | null, googleSub?: string | null): Promise<ToolResult> {
   try {
     const missing = missingGithubField(args, ['owner', 'repo', 'title']);
     if (missing) return { error: `${missing} is required.` };
-    const allowRefusal = directGithubWriteRefusal(toolString(args.owner), toolString(args.repo));
+    const allowRefusal = await directGithubWriteRefusal(toolString(args.owner), toolString(args.repo), googleSub);
     if (allowRefusal) return { error: allowRefusal };
     const token = await githubWriteToken(pairingId);
     if (!token) return { error: GITHUB_NOT_CONNECTED };
@@ -1563,7 +1607,7 @@ async function execGithubCreateIssue(args: ToolArgs, pairingId?: string | null):
     const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
     const { data } = await octokit.rest.issues.create({
       owner: toolString(args.owner), repo: toolString(args.repo),
-      title: toolString(args.title), body: args.body ? toolString(args.body) : undefined,
+      title: toolString(args.title).slice(0, 256), body: args.body ? toolString(args.body).slice(0, 65536) : undefined,
       // L2: declared labels were never passed through.
       labels: toolLabels(args),
     });
@@ -1573,14 +1617,21 @@ async function execGithubCreateIssue(args: ToolArgs, pairingId?: string | null):
   }
 }
 
-async function execGithubCreatePr(args: ToolArgs, pairingId?: string | null): Promise<ToolResult> {
+async function execGithubCreatePr(args: ToolArgs, pairingId?: string | null, googleSub?: string | null): Promise<ToolResult> {
   try {
     const missing = missingGithubField(args, ['owner', 'repo', 'title', 'head']);
     if (missing) return { error: `${missing} is required.` };
-    const allowRefusal = directGithubWriteRefusal(toolString(args.owner), toolString(args.repo));
+    const allowRefusal = await directGithubWriteRefusal(toolString(args.owner), toolString(args.repo), googleSub);
     if (allowRefusal) return { error: allowRefusal };
-    if (!isValidGitBranchName(toolString(args.head)) || !isValidGitBranchName(toolStringOr(args, 'base', 'main'))) {
-      return { error: 'head/base must be valid branch names.' };
+    {
+      // B10-L1: cross-fork head form user:branch is legal.
+      const headRaw = toolString(args.head);
+      const colon = headRaw.indexOf(':');
+      const headBranch = colon > 0 ? headRaw.slice(colon + 1) : headRaw;
+      const headUserOk = colon <= 0 || /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/.test(headRaw.slice(0, colon));
+      if (!headUserOk || !isValidGitBranchName(headBranch) || !isValidGitBranchName(toolStringOr(args, 'base', 'main'))) {
+        return { error: 'head/base must be valid branch names (head may be user:branch for a fork).' };
+      }
     }
     const token = await githubWriteToken(pairingId);
     if (!token) return { error: GITHUB_NOT_CONNECTED };
@@ -1588,7 +1639,7 @@ async function execGithubCreatePr(args: ToolArgs, pairingId?: string | null): Pr
     const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
     const { data } = await octokit.rest.pulls.create({
       owner: toolString(args.owner), repo: toolString(args.repo),
-      title: toolString(args.title), body: args.body ? toolString(args.body) : undefined,
+      title: toolString(args.title).slice(0, 256), body: args.body ? toolString(args.body).slice(0, 65536) : undefined,
       head: toolString(args.head), base: toolStringOr(args, 'base', 'main'),
       draft: toolDraft(args),
     });
@@ -1598,13 +1649,13 @@ async function execGithubCreatePr(args: ToolArgs, pairingId?: string | null): Pr
   }
 }
 
-async function execGithubPullRequest(args: ToolArgs, pairingId?: string | null): Promise<ToolResult> {
+async function execGithubPullRequest(args: ToolArgs, pairingId?: string | null, googleSub?: string | null): Promise<ToolResult> {
   try {
     const action = toolStringOr(args, 'action', 'list');
     // R2-P1-S19-M3: any action other than "create" used to fall through
     // to a list — a typo like "creat" silently did the wrong operation.
     if (action !== 'create' && action !== 'list') return { error: `Unknown github_pull_request action "${action}" — use "create" or "list".` };
-    if (action === 'create') return await execGithubCreatePr(args, pairingId);
+    if (action === 'create') return await execGithubCreatePr(args, pairingId, googleSub);
     const missing = missingGithubField(args, ['owner', 'repo']);
     if (missing) return { error: `${missing} is required.` };
     const octokit = await githubClient(pairingId);
@@ -1616,26 +1667,29 @@ async function execGithubPullRequest(args: ToolArgs, pairingId?: string | null):
   }
 }
 
-async function execGithubIssuesUnified(args: ToolArgs, pairingId?: string | null): Promise<ToolResult> {
+async function execGithubIssuesUnified(args: ToolArgs, pairingId?: string | null, googleSub?: string | null): Promise<ToolResult> {
   const action = toolStringOr(args, 'action', 'list');
   try {
     // L2: unknown action used to silently list (the M3 bug, sibling tool).
     if (action !== 'create' && action !== 'comment' && action !== 'list') {
       return { error: `Unknown github_issues action "${action}" — use "list", "create" or "comment".` };
     }
-    if (action === 'create') return await execGithubCreateIssue(args, pairingId);
+    if (action === 'create') return await execGithubCreateIssue(args, pairingId, googleSub);
     if (action === 'comment') {
       const missing = missingGithubField(args, ['owner', 'repo', 'body']);
       if (missing) return { error: `${missing} is required.` };
       const number = Number(args.number);
       if (!Number.isInteger(number) || number <= 0) return { error: 'number must be a positive issue number to comment on an issue.' };
+      // B10-M1(b): comment is a write — allowlist applies.
+      const allowRefusal = await directGithubWriteRefusal(toolString(args.owner), toolString(args.repo), googleSub);
+      if (allowRefusal) return { error: allowRefusal };
       const token = await githubWriteToken(pairingId);
       if (!token) return { error: GITHUB_NOT_CONNECTED };
       const Octokit = await loadOctokit();
       const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
       const { data } = await octokit.rest.issues.createComment({
         owner: toolString(args.owner), repo: toolString(args.repo),
-        issue_number: number, body: toolString(args.body),
+        issue_number: number, body: toolString(args.body).slice(0, 65536),
       });
       return { success: true, message: `Comment added: ${data.html_url}` };
     }
@@ -1645,7 +1699,7 @@ async function execGithubIssuesUnified(args: ToolArgs, pairingId?: string | null
   }
 }
 
-async function execGithubActions(args: ToolArgs, pairingId?: string | null): Promise<ToolResult> {
+async function execGithubActions(args: ToolArgs, pairingId?: string | null, googleSub?: string | null): Promise<ToolResult> {
   try {
     const action = toolStringOr(args, 'action', 'list_runs');
     // L2: unknown action used to silently list runs.
@@ -1660,7 +1714,7 @@ async function execGithubActions(args: ToolArgs, pairingId?: string | null): Pro
       const workflow = toolString(args.workflow, '').trim();
       if (!workflow) return { error: 'workflow is required to trigger a run (e.g. "ci.yml").' };
       const ref = toolStringOr(args, 'ref', 'main');
-      const allowRefusal = directGithubWriteRefusal(owner, repo);
+      const allowRefusal = await directGithubWriteRefusal(owner, repo, googleSub);
       if (allowRefusal) return { error: allowRefusal };
       if (!isValidGitBranchName(ref)) return { error: 'ref must be a valid branch name.' };
       const token = await githubWriteToken(pairingId);
@@ -1714,7 +1768,83 @@ export function validateReleaseUploadUrl(raw: unknown): string | null {
   return base;
 }
 
-async function execGithubRelease(args: ToolArgs, pairingId?: string | null): Promise<ToolResult> {
+/** B10-L7: list archive entry NAMES (zip central directory / tar
+ * headers, bounded reads via explicit positions so the upload
+ * stream is undisturbed) and refuse secret entries. Returns an
+ * error string or null. Unparseable archive = refuse (fail closed
+ * for a publish path). */
+async function scanReleaseArchive(
+  handle: Awaited<ReturnType<typeof fs.open>>,
+  assetName: string,
+): Promise<string | null> {
+  try {
+    const st = await handle.stat();
+    const names: string[] = [];
+    if (/\.zip$/i.test(assetName)) {
+      const tailLen = Math.min(st.size, 1024 * 1024);
+      const tail = Buffer.alloc(tailLen);
+      await handle.read(tail, 0, tailLen, st.size - tailLen);
+      let eocd = -1;
+      for (let i = tailLen - 22; i >= 0; i--) {
+        if (tail.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
+      }
+      if (eocd < 0) return 'assetPath refused: zip archive could not be inspected for secret entries.';
+      const cdSize = tail.readUInt32LE(eocd + 12);
+      const cdOffset = tail.readUInt32LE(eocd + 16);
+      if (cdSize > 8 * 1024 * 1024) return 'assetPath refused: zip central directory too large to inspect.';
+      const cd = Buffer.alloc(cdSize);
+      await handle.read(cd, 0, cdSize, cdOffset);
+      let off = 0;
+      while (off + 46 <= cd.length && cd.readUInt32LE(off) === 0x02014b50 && names.length < 5000) {
+        const nameLen = cd.readUInt16LE(off + 28);
+        const extraLen = cd.readUInt16LE(off + 30);
+        const commentLen = cd.readUInt16LE(off + 32);
+        names.push(cd.subarray(off + 46, off + 46 + nameLen).toString('utf-8'));
+        off += 46 + nameLen + extraLen + commentLen;
+      }
+    } else {
+      // tar / tgz: plain tar headers only; gzip needs decompression
+      // of the whole stream — refuse .tgz/.tar.gz unless small
+      // enough to gunzip in memory (5 MB compressed cap for scan).
+      if (/\.(tgz|tar\.gz)$/i.test(assetName)) {
+        if (st.size > 5 * 1024 * 1024) return 'assetPath refused: compressed archive too large to inspect for secret entries — publish the files uncompressed or split the asset.';
+        const { gunzipSync } = await import('node:zlib');
+        const raw = Buffer.alloc(st.size);
+        await handle.read(raw, 0, st.size, 0);
+        const tar = gunzipSync(raw, { maxOutputLength: 64 * 1024 * 1024 });
+        for (let off = 0; off + 512 <= tar.length && names.length < 5000;) {
+          const name = tar.subarray(off, off + 100).toString('utf-8').replace(/\0.*$/, '');
+          if (!name) break;
+          names.push(name);
+          const size = parseInt(tar.subarray(off + 124, off + 136).toString('ascii').trim() || '0', 8) || 0;
+          off += 512 + Math.ceil(size / 512) * 512;
+        }
+      } else {
+        let off = 0;
+        const hdr = Buffer.alloc(512);
+        while (off + 512 <= st.size && names.length < 5000) {
+          await handle.read(hdr, 0, 512, off);
+          const name = hdr.subarray(0, 100).toString('utf-8').replace(/\0.*$/, '');
+          if (!name) break;
+          names.push(name);
+          const size = parseInt(hdr.subarray(124, 136).toString('ascii').trim() || '0', 8) || 0;
+          off += 512 + Math.ceil(size / 512) * 512;
+        }
+      }
+    }
+    for (const n of names) {
+      const clean = n.replace(/^\.\//, '');
+      if (isSecretPath(clean) || isArchiveExcludedBasename(clean)) {
+        return `assetPath refused: archive contains a secret file (${clean}) — remove it before publishing.`;
+      }
+    }
+    return null;
+  } catch {
+    return 'assetPath refused: archive could not be inspected for secret entries.';
+  }
+}
+
+async function execGithubRelease(args: ToolArgs, pairingId?: string | null, googleSub?: string | null): Promise<ToolResult> {
   try {
     const missing = missingGithubField(args, ['owner', 'repo', 'tag']);
     if (missing) return { error: `${missing} is required.` };
@@ -1768,7 +1898,7 @@ async function execGithubRelease(args: ToolArgs, pairingId?: string | null): Pro
       }
       // L9: assetName must be a plain filename; empty means basename.
       const rawAssetName = typeof args.assetName === 'string' ? args.assetName.trim() : '';
-      if (rawAssetName && (/[/\\]/.test(rawAssetName) || rawAssetName === '.' || rawAssetName === '..')) {
+      if (rawAssetName && (rawAssetName.length > 255 || /[\x00-\x1f\x7f]/.test(rawAssetName) || /[/\\]/.test(rawAssetName) || rawAssetName === '.' || rawAssetName === '..')) {
         return { error: 'assetName must be a plain filename without "/" or "\\".' };
       }
       assetName = rawAssetName || path.basename(realPath);
@@ -1820,18 +1950,30 @@ async function execGithubRelease(args: ToolArgs, pairingId?: string | null): Pro
     // network-free — then the connected-state check (L2: friendly
     // message, not the raw resolver throw).
     try {
-    const allowRefusal = directGithubWriteRefusal(owner, repo);
+    const allowRefusal = await directGithubWriteRefusal(owner, repo, googleSub);
     if (allowRefusal) return { error: allowRefusal };
     const token = await githubWriteToken(pairingId);
     if (!token) return { error: GITHUB_NOT_CONNECTED };
     const Octokit = await loadOctokit();
     const octokit = new Octokit({ auth: token, request: { timeout: 30_000 } });
+    // B10-M4: record whether the tag pre-existed; rollback may
+    // delete only a tag this call created.
+    let tagPreExisted = false;
+    try {
+      await octokit.rest.git.getRef({ owner, repo, ref: `tags/${tag}` });
+      tagPreExisted = true;
+    } catch { tagPreExisted = false; }
+    // B10-L7: scan archive entry names for secret files.
+    if (assetHandle && /\.(zip|tar|tgz|tar\.gz)$/i.test(assetName)) {
+      const scanErr = await scanReleaseArchive(assetHandle, assetName);
+      if (scanErr) return { error: scanErr };
+    }
     const { data: rel } = await octokit.rest.repos.createRelease({
       owner, repo, tag_name: tag,
       name: toolStringOr(args, 'name', tag),
       body: args.body ? toolString(args.body) : undefined,
       // Pass1 A10-L4: draft option (default published, as before).
-      draft: Boolean(args.draft),
+      draft: toolBool(args.draft) ?? false,
     });
     let assetMsg = '';
     if (assetHandle) {
@@ -1883,7 +2025,7 @@ async function execGithubRelease(args: ToolArgs, pairingId?: string | null): Pro
         // (best-effort; a pre-existing tag pointing elsewhere is
         // still removed only when the release rollback succeeded).
         let tagDeleted = false;
-        if (rolledBack) {
+        if (rolledBack && !tagPreExisted) {
           tagDeleted = await octokit.rest.git
             .deleteRef({ owner, repo, ref: `tags/${tag}` })
             .then(() => true)
@@ -1910,7 +2052,10 @@ async function execGithubCodeSearch(args: ToolArgs, pairingId?: string | null): 
   try {
     let q = toolString(args.query, '').trim();
     if (!q) return { error: 'query is required.' };
-    if (q.length > 256) return { error: 'query is too long (256 character cap).' };
+    // B10-L6: a query carrying its own repo:/user:/org: qualifier
+    // must not broaden past the intended limit.
+    q = q.replace(/\b(?:repo|user|org):\S+/gi, '').replace(/\s+/g, ' ').trim();
+    if (!q) return { error: 'query is required (repo:/user:/org: qualifiers are not accepted; use the repo argument).' };
     if (args.repo) {
       // L2: args.repo was interpolated raw into the search query, so
       // spaces injected extra qualifiers (language:, user:, …).
@@ -1923,6 +2068,7 @@ async function execGithubCodeSearch(args: ToolArgs, pairingId?: string | null): 
       }
       q += ` repo:${parsed.owner}/${parsed.repo}`;
     }
+    if (q.length > 256) return { error: 'query is too long (256 character cap, including the repo limit).' };
     const octokit = await githubClient(pairingId);
     const { data } = await octokit.rest.search.code({ q, per_page: 5 });
     if (!data.items.length) return { success: true, message: 'No code matches found.' };
@@ -2246,6 +2392,7 @@ async function execGithubImportInner(args: ToolArgs, pairingId?: string | null):
           GIT_CONFIG_VALUE_0: `Authorization: Basic ${Buffer.from(`x-access-token:${tok}`).toString('base64')}`,
         }
       : gitHardenedEnv());
+    const cloneDeadline = Date.now() + 90_000;
     let attemptToken = token;
     let mintedAttempted = false; // Pass1 A10-L1: mint only after an auth failure
     let retriedBareAfterCredential = false;
@@ -2314,7 +2461,10 @@ async function execGithubImportInner(args: ToolArgs, pairingId?: string | null):
       const sizeWatch = watchSize();
       let cloneError: unknown = null;
       try {
-        await execFilePromise('git', cloneArgs, { timeout: 60000, env: envForToken(attemptToken), signal: abortCtl.signal });
+        // B10-L9: whole credential chain shares a 90 s budget, not
+        // 60 s per attempt.
+        const remainingCloneMs = Math.max(5_000, cloneDeadline - Date.now());
+        await execFilePromise('git', cloneArgs, { timeout: Math.min(60000, remainingCloneMs), env: envForToken(attemptToken), signal: abortCtl.signal });
       } catch (err: unknown) { cloneError = err; } finally { cloneDone = true; }
       void sizeWatch;
       // M6: the watchdog may have fired while git still exited 0 —
@@ -2343,7 +2493,7 @@ async function execGithubImportInner(args: ToolArgs, pairingId?: string | null):
         mintedAttempted = true;
         await fs.rm(destDir, { recursive: true, force: true }).catch(() => {});
         try {
-          mintedToken = await mintGitHubAppInstallationToken(owner, validPairingId);
+          mintedToken = await mintGitHubAppInstallationToken(owner, validPairingId, repo);
         } catch (mintErr: unknown) {
           console.warn(`[github-import] installation-token mint failed for ${owner}/${repo}: ${errMsg(mintErr).slice(0, 200)}`);
           mintedToken = '';
@@ -2454,6 +2604,13 @@ async function execGithubImportInner(args: ToolArgs, pairingId?: string | null):
           await fs.rm(abs, { recursive: true, force: true }).catch(() => {});
           continue;
         }
+        if (!e.isDirectory() && e.name === '.gitmodules') {
+          // B10-L9: submodules import empty; strip + report instead
+          // of pretending the content is present.
+          strippedAtImport.push(`${childRel} (submodules not imported)`);
+          await fs.unlink(abs).catch(() => {});
+          continue;
+        }
         if (!e.isDirectory() && (isSecretPath(childRel) || isArchiveExcludedBasename(e.name) || e.name === '.npmrc')) {
           strippedAtImport.push(childRel);
           await fs.unlink(abs).catch(() => {});
@@ -2464,6 +2621,15 @@ async function execGithubImportInner(args: ToolArgs, pairingId?: string | null):
           let size = 0;
           try { size = (await fs.lstat(abs)).size; } catch { /* unreadable file: count it, skip its bytes */ }
           if (size > IMPORT_MAX_FILE_BYTES) { limitBreach = `file ${e.name} is over the 200 KB per-file limit`; return; }
+          if (size <= 1024) {
+            // B10-L9: LFS pointers are not content.
+            const head = await fs.readFile(abs, 'utf-8').catch(() => '');
+            if (head.startsWith('version https://git-lfs.github.com/spec/')) {
+              strippedAtImport.push(`${childRel} (Git LFS pointer, content not imported)`);
+              await fs.unlink(abs).catch(() => {});
+              continue;
+            }
+          }
           if (size > 48_000 && publishOversizeFiles.length < 5) publishOversizeFiles.push(childRel);
           importedCount++;
           importedBytes += size;
@@ -2473,6 +2639,12 @@ async function execGithubImportInner(args: ToolArgs, pairingId?: string | null):
       }
     };
     await walk(destDir, '');
+    if (!limitBreach && importedCount === 0) {
+      // B10-L9: empty repo is not a successful import.
+      await fs.rm(destDir, { recursive: true, force: true }).catch(() => {});
+      releaseImportClaim();
+      return { error: `GitHub import failed: ${owner}/${repo} contains no importable files (empty repository, or everything was stripped for safety). Nothing was kept.` };
+    }
     if (limitBreach) {
       await fs.rm(destDir, { recursive: true, force: true }).catch(() => {});
       releaseImportClaim();
@@ -2880,6 +3052,7 @@ async function execDeploySite(args: ToolArgs, execCtx?: LiveExecCtx): Promise<To
     commitMessage: 'Deploy site from Nexus AI Studio',
     // C4 (2026-12-02): deploy with THIS pairing's token, never the legacy one.
     pairingId: execCtx?.pairingId ?? null,
+    googleSub: execCtx?.googleSub ?? null,
   });
   // L6: return immediately with the job id — do NOT block the turn polling
   // the job for up to 6 minutes. The UI's Deploy button already polls
@@ -2941,7 +3114,9 @@ async function execGenerateImage(args: ToolArgs, execCtx?: LiveExecCtx): Promise
   if (!release) return { error: 'Too many image generations in flight right now — wait for one to finish, then retry.' };
   try {
     const url = `https://image.pollinations.ai/prompt/${encodeURIComponent(prompt)}?width=${String(width)}&height=${String(height)}&model=flux&nologo=true`;
-    const res = await fetch(url, {
+    // B17-M5: fixed host, but a redirect to private must not be followed.
+    const res = await fetchAllowlisted(url, {
+      allowedPorts: [80, 443],
       headers: { 'User-Agent': 'NexusAI/1.1' },
       signal: AbortSignal.timeout(90000),
     });
@@ -4554,17 +4729,17 @@ export async function executeNexusTool(
       // its token with the turn's pairing id (execCtx.pairingId) — before
       // this they all ran as the owner's legacy token and a second user's
       // connected token was ignored.
-      case 'github_push': return await execGithubPush(args, execCtx?.pairingId);
-      case 'github_create_repo': return await execGithubCreateRepo(args, execCtx?.pairingId);
+      case 'github_push': return await execGithubPush(args, execCtx?.pairingId, execCtx?.googleSub);
+      case 'github_create_repo': return await execGithubCreateRepo(args, execCtx?.pairingId, execCtx?.googleSub);
       case 'github_repos': return await execGithubRepos(args, execCtx?.pairingId);
       case 'github_file': return await execGithubFile(args, execCtx?.pairingId);
-      case 'github_issues': return await execGithubIssuesUnified(args, execCtx?.pairingId);
+      case 'github_issues': return await execGithubIssuesUnified(args, execCtx?.pairingId, execCtx?.googleSub);
       case 'github_prs': return await execGithubIssues(args, 'prs', execCtx?.pairingId);
-      case 'github_create_issue': return await execGithubCreateIssue(args, execCtx?.pairingId);
-      case 'github_create_pr': return await execGithubCreatePr(args, execCtx?.pairingId);
-      case 'github_pull_request': return await execGithubPullRequest(args, execCtx?.pairingId);
-      case 'github_actions': return await execGithubActions(args, execCtx?.pairingId);
-      case 'github_release': return await execGithubRelease(args, execCtx?.pairingId);
+      case 'github_create_issue': return await execGithubCreateIssue(args, execCtx?.pairingId, execCtx?.googleSub);
+      case 'github_create_pr': return await execGithubCreatePr(args, execCtx?.pairingId, execCtx?.googleSub);
+      case 'github_pull_request': return await execGithubPullRequest(args, execCtx?.pairingId, execCtx?.googleSub);
+      case 'github_actions': return await execGithubActions(args, execCtx?.pairingId, execCtx?.googleSub);
+      case 'github_release': return await execGithubRelease(args, execCtx?.pairingId, execCtx?.googleSub);
       case 'github_code_search': return await execGithubCodeSearch(args, execCtx?.pairingId);
       case 'github_import': return await execGithubImport(args, execCtx?.pairingId);
       case 'build_page': return await execBuildPage(args, execCtx);
