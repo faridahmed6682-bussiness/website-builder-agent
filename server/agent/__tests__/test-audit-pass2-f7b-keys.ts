@@ -24,11 +24,11 @@ process.env.AGENT_FIRESTORE_UID = '';
 // entry with no id at all.
 fs.mkdirSync(path.join(TMP_DIR, 'data'), { recursive: true });
 fs.writeFileSync(path.join(TMP_DIR, 'data', 'router-keys.json'), JSON.stringify([
-  { provider: 'gemini', key: GEM, id: 'dashboard-gemini-1' },
+  { provider: 'gemini', key: GEM, id: 'dashboard-gemini-1', addedBy: 'pair-test' },
 ]));
 fs.writeFileSync(path.join(TMP_DIR, '.secrets.json'), JSON.stringify([
-  { provider: 'gemini', apiKey: GEM, name: 'dup secrets' },
-  { provider: 'groq', apiKey: GROQ, name: 'no id groq' },
+  { provider: 'gemini', apiKey: GEM, name: 'dup secrets', addedBy: 'pair-test' },
+  { provider: 'groq', apiKey: GROQ, name: 'no id groq', addedBy: 'pair-test' },
 ]));
 const usageRow = (sessionId: string, googleSub?: string) => ({
   sessionId,
@@ -56,7 +56,7 @@ async function check(name: string, fn: () => Promise<void>): Promise<void> {
 
 // B13-M3: one row per provider+value, deletable dashboard row wins.
 await check('routerKeyStatus dedupes same value across stores', async () => {
-  const list = await routerKeys.routerKeyStatus('legacy', null);
+  const list = await routerKeys.routerKeyStatus('pair-test', null);
   const gemini = list.filter((k) => k.provider === 'gemini');
   assert.strictEqual(gemini.length, 1);
   assert.strictEqual(gemini[0].source, 'dashboard');
@@ -72,9 +72,9 @@ await check('routerKeyStatus dedupes same value across stores', async () => {
 
 // B13-M1: duplicate detected before any verify.
 await check('isRouterKeyDuplicate sees visible stores only', async () => {
-  assert.strictEqual(await routerKeys.isRouterKeyDuplicate('gemini', GEM, 'legacy', null), true);
-  assert.strictEqual(await routerKeys.isRouterKeyDuplicate('groq', GROQ, 'legacy', null), true);
-  assert.strictEqual(await routerKeys.isRouterKeyDuplicate('gemini', `AIza${'Z'.repeat(35)}`, 'legacy', null), false);
+  assert.strictEqual(await routerKeys.isRouterKeyDuplicate('gemini', GEM, 'pair-test', null), true);
+  assert.strictEqual(await routerKeys.isRouterKeyDuplicate('groq', GROQ, 'pair-test', null), true);
+  assert.strictEqual(await routerKeys.isRouterKeyDuplicate('gemini', `AIza${'Z'.repeat(35)}`, 'pair-test', null), false);
 });
 
 // B13-M8: signed-in usage scoped to the account's stamped turns.

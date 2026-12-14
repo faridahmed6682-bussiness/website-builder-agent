@@ -69,6 +69,8 @@ await check('B20-H4 cloud session LWW rejects stale snapshot', async () => {
     pathKey,
     collection: (name: string) => ({
       doc: (id: string) => makeRef(`${pathKey}/${name}/${id}`),
+      // Pass2 merge: F1 quota scan reads coll.limit(500).get().
+      limit: () => ({ get: () => Promise.resolve({ docs: [] }) }),
       get: () => Promise.resolve({ docs: [] }),
     }),
     get: () => Promise.resolve({
