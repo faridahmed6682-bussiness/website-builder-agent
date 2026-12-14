@@ -11,6 +11,14 @@
     "server/agent/__tests__",
     "server/worker/__tests__",
     "src/lib/__tests__",
-    "scripts"
+    "scripts",
+    // B30-L1: reference-only dead modules (kept for regression
+    // guards, bannered in-file) — not shipped, so the production
+    // build gate does not pay to typecheck them. Full `npm run
+    // lint` still covers them.
+    "server/agent/motionBrew.ts",
+    "server/agent/openCodeReview.ts",
+    "server/agent/roleTools.ts",
+    "server/agent/templates/index.ts"
   ]
 }

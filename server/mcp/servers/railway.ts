@@ -137,7 +137,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { sessionDirFor } from '../../agent/ensureScaffold.ts';
-import { isOwnerRequest } from '../../auth.ts';
 import { getFirestoreDb } from '../../agent/durableMemory.ts';
 import { encryptSecretString, decryptSecretString } from '../../agent/userKeyPools.ts';
 import { resolveServerEntry } from '../resolveEntry.ts';
@@ -984,7 +983,7 @@ export function railwayMcpState(config: RailwayMcpConfig | null): RailwayMcpStat
  * what the standalone spawn uses (and what the drift test spawns).
  * The registry hook returns extraArgs [] — the client appends
  * def.args itself. */
-export function buildRailwaySpawnArgs(config: RailwayMcpConfig): string[] {
+export function buildRailwaySpawnArgs(_config: RailwayMcpConfig): string[] {
   const entry = resolveRailwayEntryPoint();
   if (!entry) return [];
   return [entry, 'mcp', 'local'];

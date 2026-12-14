@@ -1,0 +1,19 @@
+{
+  // B15-L9: worker deploy typecheck scope. build:worker used to run
+  // lint:build over ALL production sources including src/App.tsx —
+  // the worker never ships the frontend. This config covers the
+  // server graph only (workerMain + workerAppMain entries).
+  "extends": "./tsconfig.json",
+  "include": ["server/**/*.ts"],
+  "exclude": [
+    "dist",
+    "server/agent/skills",
+    "server/agent/scaffold",
+    "server/agent/templates",
+    "server/agent/__tests__",
+    "server/worker/__tests__",
+    "server/agent/motionBrew.ts",
+    "server/agent/openCodeReview.ts",
+    "server/agent/roleTools.ts"
+  ]
+}

@@ -216,13 +216,6 @@ export function dhakaDayKey(nowMs: number): string {
   return new Date(nowMs + 6 * 3_600_000).toISOString().slice(0, 10);
 }
 
-function secondsUntilDhakaMidnight(nowMs: number): number {
-  const day = dhakaDayKey(nowMs);
-  // Dhaka midnight = 18:00 UTC on the previous UTC day.
-  const [y, m, d] = day.split('-').map(Number);
-  const nextMidnightUtcMs = Date.UTC(y, m - 1, d + 1) - 6 * 3_600_000;
-  return Math.max(1, Math.ceil((nextMidnightUtcMs - nowMs) / 1000));
-}
 
 // ---------------------------------------------------------------------------
 // Persisted state

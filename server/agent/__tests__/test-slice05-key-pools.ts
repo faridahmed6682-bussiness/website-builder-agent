@@ -167,7 +167,7 @@ class R2FakeCollectionRef {
   doc(id: string): R2FakeDocRef { return new R2FakeDocRef(this.db, `${this.path}/${id}`); }
 }
 class R2FakeTx {
-  constructor(private readonly db: R2FakeFirestore) {}
+  constructor(_db: R2FakeFirestore) {}
   async get(ref: R2FakeDocRef): Promise<R2FakeSnapshot> { return ref.get(); }
   async set(ref: R2FakeDocRef, data: AnyRecord, _options?: { merge?: boolean }): Promise<void> { return ref.set(data, _options); }
 }

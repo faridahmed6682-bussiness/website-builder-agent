@@ -9,7 +9,6 @@ import {
   ChevronDown, 
   Square, 
   ArrowUp, 
-  CheckCircle2, 
   Flag, 
   Copy, 
   Check, 

@@ -29,7 +29,6 @@ const DATA_DIR = path.resolve(process.cwd(), 'data');
 const CACHE_FILE = path.join(DATA_DIR, 'build-cache.json');
 /** R2-P1-S14-L3: atomic-persist staging file (same directory, so the
  * rename onto the live file is atomic) and previous-generation backup. */
-const CACHE_FILE_TMP = `${CACHE_FILE}.tmp`;
 const CACHE_FILE_BAK = `${CACHE_FILE}.bak`;
 
 export const BUILD_CACHE_MAX_ENTRIES = 20;

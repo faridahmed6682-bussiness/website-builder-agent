@@ -29,7 +29,6 @@ process.env.NODE_ENV = 'test';
 // verify_live_preview executor resolves session dirs from process.cwd().
 // TMPDIR under home, never /tmp (os.tmpdir() honours TMPDIR; the
 // home fallback covers a runner that never set it).
-const repoRoot = process.cwd();
 const tmpBase = process.env.TMPDIR || path.join(os.homedir(), 'tmp-shop-preview-gate');
 fs.mkdirSync(tmpBase, { recursive: true });
 const tmpDir = fs.mkdtempSync(path.join(tmpBase, 'shop-preview-gate-'));

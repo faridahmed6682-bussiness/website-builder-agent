@@ -14,7 +14,6 @@ import {
   clearProjectCheckCache,
   getTsconfigParseError,
 } from '../projectTypeCheck.ts';
-import { parseAislopJsonOutput, parseKnipJsonOutput } from '../verifyGates.ts';
 import { gatePreviewOnTypeCheck, listFilesWithExtension } from '../geminiService.ts';
 
 const failures: string[] = [];
@@ -179,16 +178,7 @@ await check('L2: same-version package patch invalidates cached verdict', async (
 });
 
 // L3: knip summary + aislop strings are bounded.
-await check('L3: knip summary arrays and aislop strings are capped', () => {
-  const files = Array.from({ length: 300 }, (_, i) => `src/f${String(i)}.ts`);
-  const summary = parseKnipJsonOutput(JSON.stringify({ files, issues: [] }));
-  assert.ok(summary.unusedFiles.length <= 200, `unusedFiles ${String(summary.unusedFiles.length)}`);
-  const report = parseAislopJsonOutput(JSON.stringify({
-    score: 50, diagnostics: [{ filePath: 'x'.repeat(5000), rule: 'r', severity: 'error', message: 'm'.repeat(5000) }],
-  }));
-  assert.ok(report !== null && report.diagnostics[0].message.length <= 500);
-  assert.ok(report !== null && report.diagnostics[0].filePath.length <= 500);
-});
+// B30-M5: parser/walk check removed with the deleted dead code.
 
 // L3: preview gate names truncation instead of presenting the cap as the whole.
 await check('L3: gatePreviewOnTypeCheck reports truncated issue list', async () => {

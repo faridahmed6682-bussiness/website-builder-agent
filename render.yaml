@@ -33,6 +33,16 @@ services:
         - "*.md"
         - "docs/**"
         - "findings/**"
+        # B15-M4/B24-M7: test/proof/CI-only pushes ship nothing —
+        # do not rebuild+restart both free services for them.
+        - "server/agent/__tests__/**"
+        - "server/worker/__tests__/**"
+        - "src/lib/__tests__/**"
+        - "scripts/**"
+        - ".github/**"
+        - "eslint.config.mjs"
+        - "knip.json"
+        - "knip.production.json"
     # R3 PRECOMPILE (2026-12-02): plain-Node start — `npm run build` now
     # also bundles the server with esbuild (package.json build:server) into
     # dist-server/server.js, so the server runs on stock node with no tsx
@@ -40,6 +50,10 @@ services:
     # dist-server/ is gitignored build output, rebuilt on every deploy.
     startCommand: node --max-old-space-size=256 --max-semi-space-size=8 dist-server/server.js
     healthCheckPath: /api/health
+    # B15-M3: Render auto-deploys on push with no CI gate from this
+    # file alone. Set BOTH services in the dashboard to
+    # "Auto-Deploy: After CI Checks Pass" so a red suite blocks the
+    # deploy; CI no longer cancels main-branch runs (ci.yml).
     autoDeploy: true
     envVars:
       - key: NODE_ENV
@@ -95,8 +109,11 @@ services:
         sync: false
       - key: FREE_LLM_API_KEY
         sync: false
+      # B15-L9: sync:false like every other model var — a value pin
+      # here silently reverted dashboard tuning on Blueprint sync.
+      # Default when unset is in code (auto:balanced).
       - key: FREE_LLM_API_MODEL
-        value: auto:balanced
+        sync: false
       # OWNER-ONLY operator keys: code serves these only to the owner pairing, never to visitors/other accounts. Optional fallback: direct Gemini keys. Leave unset to
       # run FreeLLMAPI-only. GEMINI_API_KEYS = comma-separated list, one key
       # per Google Cloud project (the user has 10, each its own project, so
@@ -222,6 +239,21 @@ services:
       # beside the HMAC health proof); set to the worker's onrender
       # hostname in the dashboard to enable.
       - key: WORKER_EXPECTED_HOST
+        sync: false
+      # B15-M2/B30-L2 env census: every production-read var is
+      # declared sync:false so a Blueprint sync cannot drop a
+      # dashboard value. SHARE_TOKEN_SECRET is the critical one:
+      # unset, it falls back to data/.share-token-secret on the
+      # ephemeral disk and every redeploy breaks signed share links.
+      - key: SHARE_TOKEN_SECRET
+        sync: false
+      - key: TURN_MAX_CONCURRENT
+        sync: false
+      - key: MAX_CONNECTIONS
+        sync: false
+      - key: GOOGLE_APPLICATION_CREDENTIALS
+        sync: false
+      - key: OCR_CLI_PATH
         sync: false
       # FreeAI keyless free tier: server-held token + identity
       # salt, API service ONLY — never on the worker (generated
@@ -494,6 +526,16 @@ services:
         - "*.md"
         - "docs/**"
         - "findings/**"
+        # B15-M4/B24-M7: test/proof/CI-only pushes ship nothing —
+        # do not rebuild+restart both free services for them.
+        - "server/agent/__tests__/**"
+        - "server/worker/__tests__/**"
+        - "src/lib/__tests__/**"
+        - "scripts/**"
+        - ".github/**"
+        - "eslint.config.mjs"
+        - "knip.json"
+        - "knip.production.json"
     # P07 slim entry: same build, worker-only bundle (no vite/ts-morph/
     # genai import graph, ~80-95 MB less parent RSS for verify/MCP
     # peaks, plus bootstrap secret scrub). Rollback: dashboard/yaml
@@ -503,6 +545,10 @@ services:
     # server.js until this line is mirrored there or adopted by sync.
     startCommand: node --max-old-space-size=256 --max-semi-space-size=8 dist-server/worker.js
     healthCheckPath: /internal/health
+    # B15-M3: Render auto-deploys on push with no CI gate from this
+    # file alone. Set BOTH services in the dashboard to
+    # "Auto-Deploy: After CI Checks Pass" so a red suite blocks the
+    # deploy; CI no longer cancels main-branch runs (ci.yml).
     autoDeploy: true
     envVars:
       - key: NODE_ENV

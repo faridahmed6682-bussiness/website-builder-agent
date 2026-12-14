@@ -44,7 +44,7 @@
 //  - Honest degradation: the tier of the model that answers is compared with
 //    the tier the turn started at; a drop is surfaced to the UI, never hidden.
 import fs from 'fs/promises';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
 import path from 'path';
 import { isOwnerPairing } from './pairingRegistry.ts';
 import { envProviderKeys } from './envKeys.ts';

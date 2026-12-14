@@ -1188,7 +1188,7 @@ async function main(): Promise<void> {
       // R3 voice R3-4: when set, the fetch for that chunk index rejects
       // (quota / 502) instead of returning audio.
       let failFetchIndex: number | null = null;
-      g.fetch = (async (input: unknown, init?: { body?: string }): Promise<unknown> => {
+      g.fetch = (async (_input: unknown, init?: { body?: string }): Promise<unknown> => {
         const body = JSON.parse(init?.body ?? '{}') as { text?: string };
         const idx = fetchCalls.length;
         fetchCalls.push({ text: body.text ?? '' });

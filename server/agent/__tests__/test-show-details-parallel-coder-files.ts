@@ -66,11 +66,6 @@ const fakeKey = (id: string, provider: 'gemini' | 'groq' | 'openrouter'): { id: 
 );
 
 let checks = 0;
-function check(name: string, fn: () => void): void {
-  fn();
-  checks++;
-  console.log(`ok - ${name}`);
-}
 
 async function runScenario(name: string, script: (partIndex: number, callNo: number) => string, opts: { sessionId: string; coderEngine?: 'chat' | 'antigravity'; setup?: () => void; parts?: typeof PARTS; planText?: string; isCancelled?: () => boolean; spareKeys?: Array<ReturnType<typeof fakeKey>> } = { sessionId: 'show-details-x' }): Promise<{ steps: Step[]; result: Awaited<ReturnType<typeof runParallelCoders>> }> {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'show-details-parallel-coder-'));

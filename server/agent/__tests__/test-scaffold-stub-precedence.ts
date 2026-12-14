@@ -40,7 +40,6 @@ const rootPkgBefore = fs.readFileSync(rootPkgPath, 'utf-8');
 const {
   ensureScaffold,
   ensureScaffoldForInstall,
-  ensureMinimalPackageJson,
   minimalPackageJson,
   isMinimalPackageJson,
   isScriptOnlyStub,

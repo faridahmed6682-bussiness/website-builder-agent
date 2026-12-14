@@ -65,7 +65,7 @@ import {
 import { wireNexusScheduler } from './server/agent/nexusTools.ts';
 import { readUserMemory, appendUserMemory, setUserMemory, USER_MEMORY_MAX_BYTES, loadChat, listChats, listProjects, cloneProject, streamBackup } from './server/agent/memory.ts';
 import { SkippedList, StreamingZipWriter, ZIP_ENTRY_MAX_BYTES, ZIP_MAX_ENTRIES } from './server/agent/streamZip.ts';
-import { distStaticSetHeaders, generatedStaticSetHeaders, isMissingStaticAssetPath, NO_CACHE_CONTROL } from './server/agent/staticCacheHeaders.ts';
+import { distStaticSetHeaders, generatedStaticSetHeaders, isMissingStaticAssetPath, NO_CACHE_CONTROL, distFileEtag, distNotModified } from './server/agent/staticCacheHeaders.ts';
 import { registerPersonaRoutes } from './server/agent/personaRoutes.ts';
 import { registerMemoryRoutes } from './server/agent/memoryRoutes.ts';
 import { registerPerChatMemoryRoutes } from './server/agent/perChatMemoryRoutes.ts';
@@ -81,7 +81,7 @@ import { canonicalizePath, canonicalInside } from './server/agent/pathSafety.ts'
 import { createJob, listJobs, getJob, cancelJob, cancelJobsForPairing, startJobWorker, stopJobWorker, JOB_QUEUE_FULL_MESSAGE, JOB_PAIRING_QUOTA_MESSAGE, MAX_JOB_PROMPT_CHARS, JobDeferredError, referencedJobPairingIds, type Job } from './server/agent/jobs.ts';
 import { mountRouter, routerStatus, routerUsageSummary } from './server/router/index.ts';
 import { agentUsageSummary, lastTurnUsage, byAgentPromptCompletion, flushPersistedUsage } from './server/agent/usage.ts';
-import { addRouterKey, removeRouterKey, routerKeyStatus, routerKeyCounts, isRouterKeyVisibleTo, hasAnyConfiguredRouterKey, hasAnyRouterKey, hasOwnRouterKey, type RouterProvider } from './server/router/keys.ts';
+import { addRouterKey, removeRouterKey, routerKeyStatus, routerKeyCounts, isRouterKeyVisibleTo, hasAnyRouterKey, hasOwnRouterKey, type RouterProvider } from './server/router/keys.ts';
 import { classifyTask } from './server/agent/llmClient.ts';
 import { freeTierEnabled, shouldApplyFreeTierCaps, admitFreeTurn, releaseFreeSlot, ensureFreeTierCapsReady, noteFreeTierOwnerTurnStart, noteFreeTierOwnerTurnEnd, touchFreeTierOwnerTurn, touchFreeSlot, freeTierVisitorStatus, FREE_TIER_MESSAGES } from './server/agent/freeTierCaps.ts';
 import { freeProviderLaneStatus } from './server/agent/freeProviders.ts';
@@ -8895,17 +8895,26 @@ service cloud.firestore {
     // A14-L1: gzip text assets (no compression middleware before).
     app.use((req, res, next) => {
       if (req.method !== 'GET' || !/\bgzip\b/.test(String(req.headers['accept-encoding'] ?? ''))) { next(); return; }
-      if (!/\.(?:js|css|html|json|svg|txt|map)$/.test(req.path)) { next(); return; }
+      // B15-L5: no .map (sourcemaps must not be served if a future
+      // build emits them into dist).
+      if (!/\.(?:js|css|html|json|svg|txt)$/.test(req.path)) { next(); return; }
       const filePath = path.join(distPath, req.path === '/' ? 'index.html' : req.path);
       if (!filePath.startsWith(distPath + path.sep)) { next(); return; }
       let st;
       try { st = statSync(filePath); } catch { next(); return; }
       if (!st.isFile() || st.size < 1024) { next(); return; }
-      const types: Record<string, string> = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html', '.json': 'application/json', '.svg': 'image/svg+xml', '.txt': 'text/plain', '.map': 'application/json' };
+      const types: Record<string, string> = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html', '.json': 'application/json', '.svg': 'image/svg+xml', '.txt': 'text/plain' };
+      // B15-L5: ETag/Last-Modified + conditional 304, and a default
+      // Cache-Control when the dist policy returns null (robots.txt
+      // etc. used to get heuristic caching).
+      res.setHeader('ETag', distFileEtag(st.size, st.mtimeMs));
+      res.setHeader('Last-Modified', new Date(st.mtimeMs).toUTCString());
+      distStaticSetHeaders(distPath)(res, filePath);
+      if (!res.getHeader('Cache-Control')) res.setHeader('Cache-Control', NO_CACHE_CONTROL);
+      if (distNotModified(req.headers, st.size, st.mtimeMs)) { res.status(304).end(); return; }
       res.setHeader('Content-Type', types[path.extname(filePath)] ?? 'application/octet-stream');
       res.setHeader('Content-Encoding', 'gzip');
       res.setHeader('Vary', 'Accept-Encoding');
-      distStaticSetHeaders(distPath)(res, filePath);
       createReadStream(filePath).pipe(createGzip()).pipe(res);
     });
     app.use(express.static(distPath, { setHeaders: distStaticSetHeaders(distPath) }));

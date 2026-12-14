@@ -229,7 +229,7 @@ const images = await import('../generatedImages.ts');
 await check('A05-M8 saveGeneratedImage caps + quota shape', async () => {
   const tiny = await images.saveGeneratedImage(Buffer.alloc(10), 'png', {});
   assert.ok('error' in tiny, 'tiny image refused');
-  const huge = await images.saveGeneratedImage(Buffer.alloc(images.MAX_GENERATED_IMAGE_BYTES + 1), 'png', {});
+  const huge = await images.saveGeneratedImage(Buffer.alloc(images.GENERATED_MAX_BYTES + 1), 'png', {});
   assert.ok('error' in huge, 'oversize image refused');
 });
 

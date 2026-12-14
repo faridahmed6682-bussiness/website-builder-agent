@@ -1957,7 +1957,6 @@ export async function runParallelCoders(opts: {
         }
         allWrittenElsewhere = false;
         let content = parsed.get(f);
-        let fromAider = false;
         if (content === undefined) {
           const edits = aiderByFile.get(f) ?? aiderByFile.get(f.replace(/^[/\\]+/, ''));
           if (edits?.length) {
@@ -2012,7 +2011,6 @@ export async function runParallelCoders(opts: {
             } else {
               try {
                 content = applyAiderEdits(baseContent ?? '', edits);
-                fromAider = true;
               } catch (e) {
                 content = undefined;
                 recordError(f, `Aider edit failed for ${f}: ${e instanceof Error ? e.message : 'SEARCH text not found'}`, true);

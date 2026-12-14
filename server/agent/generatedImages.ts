@@ -12,7 +12,7 @@ import { generatedImageExtension } from './auditPass1Guards.ts';
 
 export const GENERATED_MAX_BYTES = 10 * 1024 * 1024;
 /** A05-M8 name for the same cap (both generators share one store). */
-export const MAX_GENERATED_IMAGE_BYTES = GENERATED_MAX_BYTES;
+// B30-L3: one name only (GENERATED_MAX_BYTES); the duplicate alias was removed.
 export const IMAGE_EXT_BY_CONTENT_TYPE: Record<string, string> = {
   'image/png': 'png',
   'image/jpeg': 'jpg',

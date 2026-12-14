@@ -1,6 +1,11 @@
 # Dependabot: weekly dependency updates (npm + GitHub Actions).
 # NOTE: this file lives at .github/dependabot.yml (NOT .github/workflows/),
 # so it can be pushed with the GitHub App installation token.
+# B15-L6/B24-L5: minor+patch updates are GROUPED into one PR per
+# ecosystem (was up to 10 PRs/week, each triggering the full CI), and
+# major bumps of express/typescript/vite are ignored until taken
+# deliberately (express 5 breaks app.get('*'); TS/vite majors are
+# toolchain events, not drive-by updates).
 version: 2
 updates:
   - package-ecosystem: "npm"
@@ -13,6 +18,20 @@ updates:
     open-pull-requests-limit: 5
     labels:
       - "dependencies"
+    groups:
+      minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"
+    ignore:
+      - dependency-name: "express"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "typescript"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "@typescript/native"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "vite"
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
@@ -23,3 +42,7 @@ updates:
     open-pull-requests-limit: 5
     labels:
       - "dependencies"
+    groups:
+      actions:
+        patterns:
+          - "*"

@@ -46,16 +46,12 @@ import { isMcpServerEnabledForUser } from './config.ts';
 import { callMcpToolWithWorkerFallback, isMcpWorkerConfigured, listMcpToolsWithWorkerFallback } from './remoteTransport.ts';
 import { KNOWN_MCP_TOOLS, isKnownMcpTool } from './knownTools.ts';
 import { getServerDef, listServerDefs } from './registry.ts';
-import { GITHUB_MCP_TOOLS, isGitHubWriteTool, isGitHubWriteAllowed, resolveGitHubAllowedRepos } from './servers/github.ts';
+import { isGitHubWriteTool, isGitHubWriteAllowed, resolveGitHubAllowedRepos } from './servers/github.ts';
 import { sanitizeRepoPath, containsKeyMaterial } from '../agent/githubPush.ts';
-import { SUPABASE_MCP_TOOLS, isSupabaseWriteTool, isSupabaseWriteEnabledForTurn } from './servers/supabase.ts';
-import { SENTRY_MCP_INSPECT_TOOLS, SENTRY_MCP_WRITE_TOOLS_EXCLUDED_BY_SKILL, isSentryWriteTool } from './servers/sentry.ts';
-import { STRIPE_MCP_TOOLS, isStripeWriteTool, isStripeWriteEnabledForTurn } from './servers/stripe.ts';
-import { CONTEXT7_MCP_TOOLS } from './servers/context7.ts';
-import { SEQUENTIAL_THINKING_MCP_TOOLS } from './servers/sequential-thinking.ts';
-import { SEARCH_CONSOLE_MCP_TOOLS } from './servers/search-console.ts';
+import { isSupabaseWriteTool, isSupabaseWriteEnabledForTurn } from './servers/supabase.ts';
+import { SENTRY_MCP_INSPECT_TOOLS, isSentryWriteTool } from './servers/sentry.ts';
+import { isStripeWriteTool, isStripeWriteEnabledForTurn } from './servers/stripe.ts';
 import {
-  RAILWAY_MCP_TOOLS,
   isRailwayDestructiveTool,
   isRailwayWriteTool,
   isRailwayWriteEnabledForTurn,

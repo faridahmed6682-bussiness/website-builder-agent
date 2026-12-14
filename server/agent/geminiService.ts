@@ -36,8 +36,7 @@ import { fetchAllowlisted, isSsrfRefusal, isPrivateOrReservedIp, jinaReaderUrl, 
 import { wrapUntrustedWebContent } from "./untrustedContent.ts";
 import { spendWebToolBudget, WEB_TOOL_TURN_CAPS, type WebToolBudget } from "./webToolBudget.ts";
 export { spendWebToolBudget, WEB_TOOL_TURN_CAPS, type WebToolBudget };
-import { cancelResponseBody, readCappedBodyText, readCappedBodyTextOrThrow, readCappedBytes, readCappedJson } from "./cappedBody.ts";
-import { generatedImageExtension, sessionScopedImageName } from "./auditPass1Guards.ts";
+import { readCappedBodyText, readCappedBodyTextOrThrow } from "./cappedBody.ts";
 import { recordLesson } from "./lessons.ts";
 import { readBodyCapped, reserveGeneratedSlot, saveGeneratedImage, generatedSessionTag, slicePrompt, GENERATED_MAX_BYTES } from "./generatedImages.ts";
 import { scrubKeyMaterial } from "./keyScrub.ts";
@@ -1665,9 +1664,9 @@ export const serverTools: FunctionDeclaration[] = [
 
 // ---------------------------------------------------------------------------
 // STEP 4 (P0): the single shared tool allowlist for BOTH agent loops.
-// The Gemini path used to send all 98 serverTools declarations on every
+// The Gemini path used to send every serverTools declaration on every
 // call (~10,400 tokens of schema); the OpenAI-compatible path only ever
-// sent the 100 tools below (toOpenAITools, apiOrchestrator.ts). Both loops
+// sent the CORE_TOOL_NAMES subset below (toOpenAITools, apiOrchestrator.ts). Both loops
 // now filter through CORE_TOOL_NAMES, so the Gemini path matches the
 // OpenAI path exactly. The 18 tools NOT in this set are excluded from
 // both loops' native declarations:

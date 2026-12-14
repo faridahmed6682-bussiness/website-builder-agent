@@ -43,7 +43,7 @@ const {
   emitActionStep,
 } = await import('../apiOrchestrator.js');
 const { resolveEditFile, getCachedToolResult, setCachedToolResult } = await import('../directTools.js');
-const { runAislopGate, hasScoreableJsTsFiles } = await import('../verifyGates.js');
+const { runAislopGate } = await import('../verifyGates.js');
 const { splitPlanIntoParts, runParallelCoders } = await import('../parallelBuild.js');
 
 const failures: string[] = [];
@@ -326,10 +326,7 @@ await check('R2-P3-S12-C1 runAislopGate: package.json alone still skips (gate di
   assert.ok(res.skippedReason?.includes('R2-P3-S12-C1'), `disabled reason must fire, got: ${res.skippedReason}`);
 });
 
-await check('M8 hasScoreableJsTsFiles: static dir false, JS/TS dir true', async () => {
-  assert.strictEqual(await hasScoreableJsTsFiles(path.join(tmpDir, 'static-only')), false);
-  assert.strictEqual(await hasScoreableJsTsFiles(path.join(tmpDir, 'with-js')), true);
-});
+// B30-M5: hasScoreableJsTsFiles walk deleted with the disabled gates' dead code.
 
 // ---------------------------------------------------------------------------
 // L14: splitPlanIntoParts dedupe (structured path) + merge label counts

@@ -1,3 +1,5 @@
+> **HISTORICAL (2026-12-02 audit)** — most findings here are long fixed; do not read as current truth. Current audit state lives in the pass reports.
+
 # Slice 09 — Browser parity, site-side (read-only audit)
 
 Summary: 5 files read (browserWorker.ts, liveScreencastProxy.ts, liveTranslate.ts, LiveBrowserPanel.tsx, server.ts live-route block + liveKeepAlive.ts + heads of test-s18-isolation.ts / test-r3-browser.ts).

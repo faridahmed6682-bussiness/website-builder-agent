@@ -33,7 +33,7 @@ fs.writeFileSync(
 fs.chmodSync(path.join(tmpRoot, 'node_modules', '.bin', 'tsc'), 0o755);
 
 const { checkProjectImportsAndTypes, clearProjectCheckCache } = await import('../projectTypeCheck.ts');
-const { executeServerTool, runDebugErrorAnalysis, runLazyCodex, runOmoCoordinate, runClawDoctor, execTimedOut, installedVersionSatisfies, normalizePackageSpecs, clearTscRunCache } = await import('../geminiService.ts');
+const { executeServerTool, runDebugErrorAnalysis, runLazyCodex, runOmoCoordinate, execTimedOut, installedVersionSatisfies, normalizePackageSpecs, clearTscRunCache } = await import('../geminiService.ts');
 
 const failures: string[] = [];
 let checks = 0;

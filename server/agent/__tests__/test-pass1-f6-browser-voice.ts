@@ -82,7 +82,7 @@ async function main(): Promise<void> {
   // A07-M1 cross-origin redirect strips credential-shaped headers.
   await checkAsync('cross-origin redirect strips pairing/api-key headers', async () => {
     const seen: Array<Record<string, string>> = [];
-    const fetchImpl = async (url: string, init?: RequestInit): Promise<Response> => {
+    const fetchImpl = async (_url: string, init?: RequestInit): Promise<Response> => {
       const headers: Record<string, string> = {};
       new Headers(init?.headers).forEach((v, k) => { headers[k] = v; });
       seen.push(headers);

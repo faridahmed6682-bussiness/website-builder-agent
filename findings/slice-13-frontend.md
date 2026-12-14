@@ -1,3 +1,5 @@
+> **HISTORICAL (2026-12-02 audit)** — most findings here are long fixed; do not read as current truth. Current audit state lives in the pass reports.
+
 # Audit Slice 13 — Frontend UI + 360px (read-only)
 
 - Files read: `src/App.tsx`, `src/components/GoogleAIStudioCoderView.tsx`, `src/components/LiveBrowserPanel.tsx`, `src/index.css` (plus two small grounding reads: `src/components/VoiceInput.tsx`, `src/lib/sessionId.ts` — read-only, to size two width findings).

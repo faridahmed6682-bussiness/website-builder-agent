@@ -112,7 +112,7 @@ import {
   writeMcpConfigDoc,
 } from '../configRoutes.ts';
 import { resolveServerEntry } from '../resolveEntry.ts';
-import type { McpRequiresAuth, McpServerDef, McpServerId } from '../types.ts';
+import type { McpServerDef, McpServerId } from '../types.ts';
 
 // ---------------------------------------------------------------------------
 // Def (contract with slice A)

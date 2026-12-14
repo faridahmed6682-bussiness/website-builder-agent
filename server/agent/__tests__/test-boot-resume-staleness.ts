@@ -193,7 +193,7 @@ await check('3. Mixed-age boot resume: only the young checkpoint is re-driven', 
   await seedCheckpoint(makeRecord(stale10dSession, stale10dTurn, 'MARKER-STALE-10D', now - 10 * 24 * HOUR_MS));
 
   const origFetch = globalThis.fetch;
-  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+  globalThis.fetch = (async (_input: RequestInfo | URL, _init?: RequestInit) => {
     return new Response(sseTextRound('Resumed after restart and completed.'), {
       status: 200,
       headers: { 'Content-Type': 'text/event-stream' },

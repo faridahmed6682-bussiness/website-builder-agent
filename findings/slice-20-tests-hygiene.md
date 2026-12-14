@@ -1,3 +1,5 @@
+> **HISTORICAL (2026-12-02 audit)** — most findings here are long fixed; do not read as current truth. Current audit state lives in the pass reports.
+
 # Slice 20 — Tests + repo hygiene (READ-ONLY audit)
 
 ## Summary (3 lines)

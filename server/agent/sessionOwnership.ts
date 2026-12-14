@@ -194,7 +194,6 @@ let ownersMirror: CloudMirror<SessionOwnersSnapshot> | null | undefined = undefi
 let ownersHydrated = false;
 let ownersHydratePromise: Promise<{ settled: boolean; fromCloud: boolean }> | null = null;
 let ownersLastHydrateAttemptMs = 0;
-let pendingOwnersCloudSave: Promise<void> | null = null;
 /** S07-H1: counts local registry writes (claim/prune). A hydrate that
  * started before a write landed must never clobber that write with a
  * stale whole-document cloud snapshot — see
@@ -631,7 +630,6 @@ const ownersSaver = new CoalescingMirrorSaver<SessionOwnersSnapshot>();
 function queueOwnersCloudSave(snapshot: SessionOwnersSnapshot, updatedAtMs: number): void {
   const mirror = ownersMirror; if (!mirror) return;
   ownersSaver.enqueue(mirror, snapshot, updatedAtMs);
-  pendingOwnersCloudSave = ownersSaver.promise();
 }
 
 /** Reset the in-memory registry (tests only — the file is untouched).

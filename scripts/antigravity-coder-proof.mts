@@ -50,7 +50,7 @@ const {
 const { antigravityCoderFn } = await import(
   '../server/agent/antigravityCoder.ts'
 );
-const { parseCoderOutput, sessionFileTarget } = await import(
+const { sessionFileTarget } = await import(
   '../server/agent/parallelBuild.ts'
 );
 const { parseOrchestratedChatRequest } = await import('../server.ts');

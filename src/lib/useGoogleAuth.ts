@@ -564,7 +564,7 @@ export function useGoogleAuth(): GoogleAuthState {
           ...(idToken ? { headers: { Authorization: `Bearer ${idToken}` } } : {}),
         },
       );
-      const data = await parseJsonSafe(res).catch(() => null);
+      await parseJsonSafe(res).catch(() => null);
       // R2-P3-S06-L2: a disconnect 401 means no pairing id was
       // presented, i.e. there is no stored slot to delete —
       // regardless of whether a Firebase user remains. Tolerating

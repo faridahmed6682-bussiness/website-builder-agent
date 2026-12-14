@@ -51,7 +51,6 @@
 import { readGeminiKeyDescriptorsFromStores, recordModelFailure, recordModelSuccess, isModelParkedOrCoolingDown, type ProviderKeyDescriptor } from './modelChain.ts';
 import { getKeyState, getKeyLease, isProjectOverDailyBudget, reserveDailyUse, refundDailyUse, recordKeySuccess, recordKeyFailure } from './keyState.ts';
 import { readCappedBodyTextOrThrow } from './cappedBody.ts';
-import { scrubKeyMaterial } from './keyScrub.ts';
 import { isKeyPoolReadFailed, KEY_POOL_READ_FAILED_CODE } from './userKeyPools.ts';
 import { currentTurnIdentity } from './turnIdentity.ts';
 
