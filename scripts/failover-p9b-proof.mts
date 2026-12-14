@@ -168,7 +168,7 @@ const stubFetch: typeof fetch = (input, init) => {
   calls.push({ url, model, key: key.slice(0, 16) });
 
   // Catalog discovery (same stub list as scripts/failover-proof.mts).
-  if (url.startsWith('https://generativelanguage.googleapis.com/v1beta/models?key=')) {
+  if (url.startsWith('https://generativelanguage.googleapis.com/v1beta/models?')) {
     return Promise.resolve(new Response(JSON.stringify({ models: [
       { name: 'models/gemini-4-hydrogen', supportedGenerationMethods: ['generateContent'] },
       { name: 'models/gemini-3.8-flash', supportedGenerationMethods: ['generateContent'] },

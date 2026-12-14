@@ -1314,7 +1314,11 @@ export async function routeChatCompletion(req: RouterChatRequest): Promise<Route
     const excluded = new Set(req.excludeKeyFingerprints ?? []);
     const notSibling = pinnedOrdered.filter((k) => !excluded.has(keyFingerprint(k.key)));
     const healthyKeys = notSibling.filter((k) => k.cooldownUntil <= Date.now());
-    const orderedKeys = healthyKeys.length > 0 ? healthyKeys : notSibling;
+    const parkedKeys = notSibling.filter((k) => k.cooldownUntil > Date.now());
+    // Parked keys are last resort on THIS model before dropping to the
+    // next model (a 429 on every healthy key rotates to the parked
+    // key, same model — p9f), never before a healthy key.
+    const orderedKeys = [...healthyKeys, ...parkedKeys];
     for (let keyIdx = 0; keyIdx < orderedKeys.length; keyIdx++) {
       throwIfCallerAborted();
       const key = orderedKeys[keyIdx];

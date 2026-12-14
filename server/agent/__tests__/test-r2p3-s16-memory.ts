@@ -271,7 +271,7 @@ await check('M2: fact deleted during syncDown is not resurrected', async () => {
   await deleteP;
   const local = fs.readFileSync(path.join(tmp, 'data', 'memory.md'), 'utf-8');
   assert.ok(!local.includes('M2 doomed fact.'), 'deleted fact resurrected locally');
-  assert.ok(!fake.store.has('nexus_users/test-uid/facts/m2-fact'), 'deleted fact still in cloud');
+  assert.equal((fake.store.get('nexus_users/test-uid/facts/m2-fact') as { deleted?: boolean } | undefined)?.deleted, true, 'deleted fact must be tombstoned in cloud');
 });
 
 // L6 — out-of-order unfed turn is fed, not excluded by the stamp.

@@ -100,7 +100,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 const realFetch = globalThis.fetch;
 globalThis.fetch = (input: string | URL | Request): Promise<Response> => {
   const url = input instanceof Request ? input.url : String(input);
-  if (url.startsWith('https://generativelanguage.googleapis.com/v1beta/models?key=')) {
+  if (url.startsWith('https://generativelanguage.googleapis.com/v1beta/models?')) {
     return Promise.resolve(new Response(JSON.stringify({ models: [
       { name: 'models/gemini-4-hydrogen', supportedGenerationMethods: ['generateContent'] },
       { name: 'models/gemini-3.8-flash', supportedGenerationMethods: ['generateContent'] },

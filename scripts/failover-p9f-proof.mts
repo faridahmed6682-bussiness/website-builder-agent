@@ -135,7 +135,7 @@ globalThis.fetch = (input: RequestInfo | URL, init?: RequestInit): Promise<Respo
   const record = (status: number): void => { calls.push({ url, model, key, status }); };
 
   // Catalog discovery (same stub list as scripts/failover-proof.mts).
-  if (url.startsWith('https://generativelanguage.googleapis.com/v1beta/models?key=')) {
+  if (url.startsWith('https://generativelanguage.googleapis.com/v1beta/models?')) {
     record(200);
     return Promise.resolve(new Response(JSON.stringify({ models: [
       { name: 'models/gemini-4-hydrogen', supportedGenerationMethods: ['generateContent'] },

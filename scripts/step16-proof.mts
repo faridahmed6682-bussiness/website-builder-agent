@@ -67,7 +67,7 @@ stubModels.push(
 const realFetch = globalThis.fetch;
 globalThis.fetch = (input: string | URL | Request): Promise<Response> => {
   const url = fetchInputUrl(input);
-  if (url.startsWith('https://generativelanguage.googleapis.com/v1beta/models?key=')) {
+  if (url.startsWith('https://generativelanguage.googleapis.com/v1beta/models?')) {
     return Promise.resolve(new Response(JSON.stringify({ models: stubModels }),
       { status: 200, headers: { 'Content-Type': 'application/json' } }));
   }

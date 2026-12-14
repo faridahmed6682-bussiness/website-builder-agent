@@ -54,7 +54,7 @@ const stubFetch: typeof fetch = (input, init) => {
   const auth = new Headers(init?.headers).get('authorization') ?? '';
   const key = auth.startsWith('Bearer ') ? auth.slice(7) : auth;
   calls.push({ url, model: isRecord(body) && typeof body.model === 'string' ? body.model : undefined, key });
-  if (url.startsWith('https://generativelanguage.googleapis.com/v1beta/models?key=')) {
+  if (url.startsWith('https://generativelanguage.googleapis.com/v1beta/models?')) {
     return Promise.resolve(new Response(JSON.stringify({ models: [
       { name: 'models/gemini-4-hydrogen', supportedGenerationMethods: ['generateContent'] },
       { name: 'models/gemini-3.8-flash', supportedGenerationMethods: ['generateContent'] },

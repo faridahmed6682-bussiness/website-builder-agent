@@ -22,7 +22,7 @@ class FakeRef {
     return { exists: data !== undefined, id: this.refPath.split('/').pop() || '', data: () => data };
   }
   async set(data: Doc, opts?: { merge?: boolean }): Promise<void> {
-    if (this.flags.failSet) throw new Error('fake write failed');
+    if (this.flags.failSet || (this.flags.failDelete && data.deleted === true)) throw new Error('fake write failed');
     const prev = opts?.merge ? this.store.get(this.refPath) ?? {} : {};
     this.store.set(this.refPath, { ...prev, ...data });
   }

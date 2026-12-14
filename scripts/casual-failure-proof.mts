@@ -53,7 +53,7 @@ globalThis.fetch = (input: string | URL | Request, init?: RequestInit): Promise<
   const body = typeof init?.body === 'string' ? parseJsonObject(init.body) : null;
 
   // Catalog discovery (router + chain verification).
-  if (url.startsWith('https://generativelanguage.googleapis.com/v1beta/models?key=')) {
+  if (url.startsWith('https://generativelanguage.googleapis.com/v1beta/models?')) {
     return Promise.resolve(new Response(JSON.stringify({ models: [
       { name: 'models/gemini-4-hydrogen', supportedGenerationMethods: ['generateContent'] },
       { name: 'models/gemini-3.8-flash', supportedGenerationMethods: ['generateContent'] },
