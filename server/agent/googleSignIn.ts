@@ -122,6 +122,7 @@ function getAdminAuth(): Auth | null {
 let authOverride: Auth | null | undefined;
 export function setAdminAuthForTests(auth: Auth | null | undefined): void {
   authOverride = auth;
+  invalidateGoogleIdentityCache();
 }
 
 /** True when the Firebase Admin SDK is available — i.e. sign-in can be

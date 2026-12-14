@@ -928,9 +928,9 @@ export async function listRouterKeys(provider: RouterProvider, opts?: { leaseHol
     // not count them as the visitor's own keys; unscoped reads fail
     // closed entirely (env keys are not handed out unscoped either).
     if (opts?.excludeEnv && (entry.source === 'env' || entry.id.startsWith('env-'))) return false;
-    if (opts?.ownerKey === undefined && opts?.unfiltered !== true) return false;
-    if (opts?.ownerKey !== undefined) return isRouterKeyVisibleTo(entry, opts.ownerKey, opts.googleSub);
-    return true;
+    if (opts?.unfiltered === true) return true;
+    if (opts?.ownerKey === undefined) return false;
+    return isRouterKeyVisibleTo(entry, opts.ownerKey, opts.googleSub);
   };
   for (const k of keys.filter((x) => x.provider === provider)) {
     if (!visibleForCaller(k)) continue;
@@ -1029,7 +1029,7 @@ export async function listRouterKeys(provider: RouterProvider, opts?: { leaseHol
   }
   const selectableChecks = await Promise.all(out.map(async (k): Promise<RouterKey | null> => {
     if (opts?.ownerKey === undefined && opts?.unfiltered !== true) return null;
-    if (opts?.ownerKey !== undefined && !isRouterKeyVisibleTo(k, opts.ownerKey, opts.googleSub)) return null;
+    if (opts?.unfiltered !== true && opts?.ownerKey !== undefined && !isRouterKeyVisibleTo(k, opts.ownerKey, opts.googleSub)) return null;
     const ownerSub = k.googleSub ?? undefined;
     const [overBudget, state, lease] = await Promise.all([
       k.provider === 'gemini'

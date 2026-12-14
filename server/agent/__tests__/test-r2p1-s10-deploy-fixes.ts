@@ -572,7 +572,7 @@ try {
   // on the network and persist a job into data/ while rm was running
   // (ENOTEMPTY).
   process.chdir(ORIGINAL_CWD);
-  await fs.rm(TMP_DIR, { recursive: true, force: true });
+  await fs.rm(TMP_DIR, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   globalThis.fetch = realFetch;
   setDeployServicesCloudHandleForTests(null);
   for (const [k, v] of Object.entries(savedEnv)) setEnv(k, v);

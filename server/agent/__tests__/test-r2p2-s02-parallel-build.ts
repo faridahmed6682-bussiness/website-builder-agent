@@ -40,6 +40,8 @@ const { runParallelCoders, tryRunParallelBuild, sessionFileTarget, normalizeCode
 const { antigravityCoderFn } = await import('../antigravityCoder.ts');
 const { startAntigravityTask } = await import('../antigravity.ts');
 const { leaseKey, getKeyLease } = await import('../keyState.ts');
+const { registerPairing } = await import('../pairingRegistry.ts');
+registerPairing('s02-owner');
 
 let checks = 0;
 async function check(name: string, fn: () => Promise<void>): Promise<void> {
@@ -158,7 +160,7 @@ await check('M1: memory cap 0 mid-run defers remaining parts (tryRun-originated 
   const result = await runParallelCoders({
     task: 't', architecture: 'a', parts,
     keys: [fakeKey('m1k1'), fakeKey('m1k2'), fakeKey('m1k3'), fakeKey('m1k4')],
-    spareKeys: [], sessionId, execCtx: { sessionId } as never,
+    spareKeys: [], sessionId, execCtx: { sessionId, pairingId: 's02-owner' } as never,
     deferOnMemoryCapZero: true,
     memoryCapFn: () => caps.shift() ?? 0,
     coderFn: async (o: { user: string; pinKeyId?: string }) => { calls++; return { text: strictFor(parts[partIndexOf(o.user)].files), model: 'm' }; },
@@ -182,7 +184,7 @@ await check('M1: memory cap 0 before the retry wave defers retries', async () =>
     task: 't', architecture: 'a', parts,
     keys: [fakeKey('m1rk1'), fakeKey('m1rk2')],
     spareKeys: [fakeKey('m1rs1', 'groq'), fakeKey('m1rs2', 'groq')],
-    sessionId, execCtx: { sessionId } as never,
+    sessionId, execCtx: { sessionId, pairingId: 's02-owner' } as never,
     deferOnMemoryCapZero: true,
     memoryCapFn: () => caps.shift() ?? 0,
     coderFn: async () => { calls++; return { text: 'no files here', model: 'm' }; },
@@ -203,7 +205,7 @@ await check('M2: concurrent runs share one global coder-slot budget', async () =
     return runParallelCoders({
       task: 't', architecture: 'a', parts,
       keys: [1, 2, 3, 4].map((i) => fakeKey(`${tag}k${String(i)}`)),
-      spareKeys: [], sessionId, execCtx: { sessionId } as never,
+      spareKeys: [], sessionId, execCtx: { sessionId, pairingId: 's02-owner' } as never,
       coderFn: async (o: { user: string; pinKeyId?: string }) => {
         concurrent++;
         maxConcurrent = Math.max(maxConcurrent, concurrent);
@@ -227,7 +229,7 @@ await check('M3: more parts than keys reuses keys across waves instead of droppi
   const result = await runParallelCoders({
     task: 't', architecture: 'a', parts,
     keys: [fakeKey('m3k1'), fakeKey('m3k2')],
-    spareKeys: [], sessionId, execCtx: { sessionId } as never,
+    spareKeys: [], sessionId, execCtx: { sessionId, pairingId: 's02-owner' } as never,
     memoryCapFn: () => 2,
     coderFn: async (o: { user: string; pinKeyId?: string }) => { pins.push(o.pinKeyId); return { text: strictFor(parts[partIndexOf(o.user)].files), model: 'm' }; },
   } as never);
@@ -244,7 +246,7 @@ await check('M3: tryRunParallelBuild memory cap limits concurrency, not part cou
   const plan = 'ARCHITECTURE: site.\nPARTS:\n1. A — files: a1.html\n2. B — files: b1.html\n3. C — files: c1.html\n4. D — files: d1.html\n';
   const result = await tryRunParallelBuild({
     planText: plan, task: 'build', sessionId,
-    execCtx: { sessionId } as never,
+    execCtx: { sessionId, pairingId: 's02-owner' } as never,
     memoryCapFn: () => 2,
     coderFn: async (o: { user: string; pinKeyId?: string }) => {
       concurrent++;
@@ -294,7 +296,7 @@ await check('M4: a malformed coder result fails its part, not the run', async ()
     task: 't', architecture: 'a', parts,
     keys: [fakeKey('m4bk1'), fakeKey('m4bk2')],
     spareKeys: [fakeKey('m4bs1', 'groq')],
-    sessionId, execCtx: { sessionId } as never,
+    sessionId, execCtx: { sessionId, pairingId: 's02-owner' } as never,
     coderFn: async (o: { user: string; pinKeyId?: string }) => {
       const i = partIndexOf(o.user);
       if (i === 0) return { text: 12345, model: 'm' } as never;
@@ -369,7 +371,7 @@ await check('M6: leases are refreshed at the top of later waves', async () => {
   let laterExpiry = 0;
   const result = await runParallelCoders({
     task: 't', architecture: 'a', parts, keys,
-    spareKeys: [], sessionId, execCtx: { sessionId } as never,
+    spareKeys: [], sessionId, execCtx: { sessionId, pairingId: 's02-owner' } as never,
     coderFn: async (o: { user: string; pinKeyId?: string }) => {
       const i = partIndexOf(o.user);
       if (i === 0) firstExpiry = (await getKeyLease('gemini', keys[4].key))?.expiresAt ?? 0;
@@ -397,11 +399,11 @@ await check('L1: concurrent tryRunParallelBuild for one session runs only once',
     return { text: strictFor([['la.html'], ['lb.html']][partIndexOf(o.user)]), model: 'm' };
   };
   const first = tryRunParallelBuild({
-    planText: plan, task: 'build', sessionId, execCtx: { sessionId } as never, coderFn,
+    planText: plan, task: 'build', sessionId, execCtx: { sessionId, pairingId: 's02-owner' } as never, coderFn,
   } as never);
   await sleep(80);
   const second = await Promise.race([
-    tryRunParallelBuild({ planText: plan, task: 'build', sessionId, execCtx: { sessionId } as never, coderFn } as never),
+    tryRunParallelBuild({ planText: plan, task: 'build', sessionId, execCtx: { sessionId, pairingId: 's02-owner' } as never, coderFn } as never),
     sleep(400).then(() => 'TIMED-OUT' as const),
   ]);
   releaseGate();
@@ -418,7 +420,7 @@ await check('L2: closing agent_status is emitted for cancelled-before-launch and
   const plan = 'ARCHITECTURE: site.\nPARTS:\n1. A — files: ca.html\n2. B — files: cb.html\n';
   const events: Array<Record<string, unknown>> = [];
   const result = await tryRunParallelBuild({
-    planText: plan, task: 'build', sessionId, execCtx: { sessionId } as never,
+    planText: plan, task: 'build', sessionId, execCtx: { sessionId, pairingId: 's02-owner' } as never,
     isCancelled: () => true,
     sendEvent: (e: Record<string, unknown>) => { events.push(e); },
     coderFn: async () => ({ text: '', model: 'm' }),
@@ -455,7 +457,7 @@ await check('L3: excess handed keys and unused spares are released', async () =>
   await runParallelCoders({
     task: 't', architecture: 'a', parts,
     keys: [fakeKey('l3k1'), fakeKey('l3k2'), excess],
-    spareKeys: [spare], sessionId, execCtx: { sessionId } as never,
+    spareKeys: [spare], sessionId, execCtx: { sessionId, pairingId: 's02-owner' } as never,
     coderFn: async (o: { user: string; pinKeyId?: string }) => ({ text: strictFor(parts[partIndexOf(o.user)].files), model: 'm' }),
   } as never);
   assert.strictEqual(await getKeyLease(excess.provider, excess.key), null, 'excess key lease must be released');
@@ -499,7 +501,7 @@ await check('L5: rejected retry adds its duration to the part result', async () 
     task: 't', architecture: 'a', parts,
     keys: [fakeKey('l5k1'), fakeKey('l5k2')],
     spareKeys: [fakeKey('l5s1', 'groq'), fakeKey('l5s2', 'groq')],
-    sessionId, execCtx: { sessionId } as never,
+    sessionId, execCtx: { sessionId, pairingId: 's02-owner' } as never,
     coderFn: async (o: { user: string; pinKeyId?: string }) => {
       const i = partIndexOf(o.user);
       counts[i]++;
@@ -521,7 +523,7 @@ await check('L5: cancelled fulfilled retry adds duration and tokens', async () =
     task: 't', architecture: 'a', parts,
     keys: [fakeKey('l5bk1'), fakeKey('l5bk2')],
     spareKeys: [fakeKey('l5bs1', 'groq'), fakeKey('l5bs2', 'groq')],
-    sessionId, execCtx: { sessionId } as never,
+    sessionId, execCtx: { sessionId, pairingId: 's02-owner' } as never,
     isCancelled: () => cancelled,
     coderFn: async (o: { user: string; pinKeyId?: string }) => {
       const i = partIndexOf(o.user);
@@ -552,7 +554,7 @@ await check('L6: alias spellings of one file do not overwrite each other', async
   const result = await runParallelCoders({
     task: 't', architecture: 'a', parts,
     keys: [fakeKey('l6k1'), fakeKey('l6k2')],
-    spareKeys: [], sessionId, execCtx: { sessionId } as never,
+    spareKeys: [], sessionId, execCtx: { sessionId, pairingId: 's02-owner' } as never,
     coderFn: async (o: { user: string; pinKeyId?: string }) => {
       const i = partIndexOf(o.user);
       return { text: strictFor(parts[i].files, i === 0 ? '<h1>first</h1>' : '<h1>second</h1>'), model: 'm' };
@@ -590,7 +592,7 @@ await check('L8: launch-event throw releases handed leases', async () => {
   await assert.rejects(runParallelCoders({
     task: 't', architecture: 'a',
     parts: [{ title: 'A', files: ['ga.html'] }, { title: 'B', files: ['gb.html'] }],
-    keys: [k1, k2], spareKeys: [], sessionId, execCtx: { sessionId } as never,
+    keys: [k1, k2], spareKeys: [], sessionId, execCtx: { sessionId, pairingId: 's02-owner' } as never,
     sendEvent: (e: Record<string, unknown>) => {
       if (String(e.action ?? '').includes('Launching')) throw new Error('event bus exploded');
     },
@@ -605,7 +607,7 @@ await check('L8: tryRunParallelBuild post-assignment throw releases assigned key
   const sessionId = nextSession('l8b');
   const plan = 'ARCHITECTURE: site.\nPARTS:\n1. A — files: ha.html\n2. B — files: hb.html\n';
   await assert.rejects(tryRunParallelBuild({
-    planText: plan, task: 'build', sessionId, execCtx: { sessionId } as never,
+    planText: plan, task: 'build', sessionId, execCtx: { sessionId, pairingId: 's02-owner' } as never,
     sendEvent: (e: Record<string, unknown>) => {
       if (e.type === 'agent_status' && e.agent === 'parallel-coder' && e.status === 'working') {
         throw new Error('status bus exploded');
