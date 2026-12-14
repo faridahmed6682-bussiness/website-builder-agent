@@ -144,14 +144,18 @@ export const FREE_PROVIDERS: readonly FreeProvider[] = Object.freeze([
     auth: 'bearer',
     chatCompletionsPath: '/chat/completions',
     models: [
-      { id: 'glm-4.7-flash', task: 'coding', toolCalling: 'native' },
-      { id: 'glm-4.5-flash', task: 'cheap', toolCalling: 'native' },
+      // GLM Flash reasons before answering: below 8000 max_tokens
+      // it can return empty content (same floor as FreeAI, R01).
+      { id: 'glm-4.7-flash', task: 'coding', toolCalling: 'native', maxTokensFloor: 8000 },
+      { id: 'glm-4.5-flash', task: 'cheap', toolCalling: 'native', maxTokensFloor: 8000 },
     ],
     freeKind: 'recurring',
     limits: { concurrency: 2, reset: 'none', note: 'GLM Flash models permanent $0; unpublished concurrency throttling (429 under load)' },
     terms: { serveVisitors: 'allowed', note: 'Terms cover end-user/API services; competing-model ban only' },
     priority: 10,
-    stripParams: ['reasoning_effort'],
+    // Z.ai rejects stream_options (and reasoning_effort) outright;
+    // strip both rather than burn an attempt on a 400.
+    stripParams: ['reasoning_effort', 'stream_options'],
     rpmLimit: 10,
   },
   {

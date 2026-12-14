@@ -252,6 +252,57 @@ await check('coding entries with no env: only Kilo (keyless native), still label
   assert.ok(keys.every((k) => k.name.includes('may train on prompts')));
 });
 
+await check('zai hardening: stream_options stripped, both GLM models floored at 8000', async () => {
+  fp.resetFreeProvidersForTests();
+  const zai = fp.freeProviderById('zai');
+  assert.ok(zai);
+  // Registry: Z.ai rejects stream_options + reasoning_effort.
+  assert.deepEqual(zai.stripParams, ['reasoning_effort', 'stream_options']);
+  // Both GLM Flash models carry the reasoning floor.
+  assert.deepEqual(
+    zai.models.map((m) => [m.id, m.maxTokensFloor]),
+    [['glm-4.7-flash', 8000], ['glm-4.5-flash', 8000]],
+  );
+  // Coding-loop seam: the synthetic entry carries the floor, and
+  // the strip list the orchestrator deletes from the payload
+  // includes stream_options.
+  const env = { ZAI_API_KEY: 'zai-test-key', FREE_PROVIDER_KILO_ENABLED: 'false' };
+  const keys = await fp.buildFreeProviderKeyConfigs({ env, fetchFn: discoveryFetch([]) });
+  const entry = keys.find((k) => fp.freeProviderIdForKeyId(k.id) === 'zai');
+  assert.ok(entry);
+  assert.equal(entry.model, 'glm-4.7-flash');
+  assert.equal(entry.maxTokensFloor, 8000);
+  assert.ok(fp.freeProviderStripParamsForKeyId(entry.id).includes('stream_options'));
+  assert.ok(fp.freeProviderStripParamsForKeyId(entry.id).includes('reasoning_effort'));
+  // Chat walker: even a tiny requested budget is floored to 8000
+  // on the wire (cheap glm-4.5-flash first), with no stripped
+  // params present.
+  const bodies: Array<Record<string, unknown>> = [];
+  const fetchFn = (async (url: string, init: RequestInit) => {
+    assert.ok(String(url).includes('api.z.ai'), String(url));
+    bodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+    return jsonResponse({ choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }] });
+  }) as typeof fetch;
+  const out = await fp.freeProviderChatOnce({
+    user: 'hi',
+    maxTokens: 100,
+    env: {
+      ...env,
+      FREE_PROVIDER_UNCLOSEAI_ENABLED: 'false',
+      FREE_PROVIDER_POLLINATIONS_ENABLED: 'false',
+      FREE_PROVIDER_AIHORDE_ENABLED: 'false',
+    },
+    fetchFn,
+  });
+  assert.equal(out.providerId, 'zai');
+  assert.equal(bodies.length, 1);
+  assert.equal(bodies[0]?.model, 'glm-4.5-flash');
+  assert.ok(Number(bodies[0]?.max_tokens) >= 8000, `max_tokens floored: ${String(bodies[0]?.max_tokens)}`);
+  assert.ok(!('stream_options' in (bodies[0] ?? {})), 'stream_options stripped');
+  assert.ok(!('reasoning_effort' in (bodies[0] ?? {})), 'reasoning_effort stripped');
+  fp.resetFreeProvidersForTests();
+});
+
 await check('owner fencing: eligibility denies owner/admin/has-keys for every lane', () => {
   // Lanes are reachable only through the free-tier eligibility
   // seam; there is no lane-level owner path to test beyond it.
