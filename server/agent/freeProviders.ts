@@ -187,6 +187,7 @@ export const FREE_PROVIDERS: readonly FreeProvider[] = Object.freeze([
     envKeyName: 'AGNES_API_KEY',
     auth: 'bearer',
     models: [
+      { id: 'agnes-3.0-flash', task: 'coding', toolCalling: 'native', contextTokens: 256_000 },
       { id: 'agnes-2.5-flash', task: 'coding', toolCalling: 'native', contextTokens: 256_000 },
       { id: 'agnes-2.0-flash', task: 'cheap', toolCalling: 'native', contextTokens: 256_000 },
     ],
@@ -209,7 +210,7 @@ export const FREE_PROVIDERS: readonly FreeProvider[] = Object.freeze([
     // Global beta pool (6.8 Flash-Lite class, native tools per
     // research); exact free ids rotate, so discover provably-free
     // models only — no invented static id.
-    models: [],
+    models: [{ id: 'sensenova-6.8-flash', task: 'coding', toolCalling: 'native' }],
     freeKind: 'beta-recurring',
     limits: { reset: 'rolling-5h', note: 'Beta: ~1,500 req/model/5h reported (global pool); limits changeable anytime, paid tiers coming' },
     terms: { serveVisitors: 'caution', note: 'Beta caution; no explicit visitor permission; HK/CN jurisdiction — no sensitive prompts' },
@@ -251,8 +252,21 @@ export const FREE_PROVIDERS: readonly FreeProvider[] = Object.freeze([
     // model-dependent on Workers AI; argument shape varies by
     // family, so this lane sits behind the proven lanes).
     models: [
+      { id: '@cf/zai-org/glm-4.7-flash', task: 'coding', toolCalling: 'native' },
       { id: '@cf/qwen/qwen2.5-coder-32b-instruct', task: 'coding', toolCalling: 'native' },
+      { id: '@cf/openai/gpt-oss-120b', task: 'coding', toolCalling: 'native' },
+      { id: '@cf/openai/gpt-oss-20b', task: 'cheap', toolCalling: 'native' },
+      { id: '@cf/google/gemma-4-26b-a4b-it', task: 'coding', toolCalling: 'native' },
+      { id: '@cf/qwen/qwen3.8-27b', task: 'coding', toolCalling: 'native' },
+      { id: '@cf/qwen/qwen3-30b-a3b-fp8', task: 'cheap', toolCalling: 'native' },
+      { id: '@cf/ibm-granite/granite-4.0-h-micro', task: 'cheap', toolCalling: 'native' },
+      { id: '@cf/moonshotai/kimi-k2.5', task: 'coding', toolCalling: 'native' },
       { id: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', task: 'cheap', toolCalling: 'native' },
+      { id: '@cf/meta/llama-4-scout-17b-16e-instruct', task: 'cheap', toolCalling: 'native' },
+      { id: '@cf/mistralai/mistral-small-3.1-24b-instruct', task: 'cheap', toolCalling: 'native' },
+      { id: '@cf/meta/llama-3.1-8b-instruct-fp8-fast', task: 'cheap', toolCalling: 'native' },
+      { id: '@cf/meta/llama-3.2-3b-instruct', task: 'chat', toolCalling: 'none' },
+      { id: '@cf/meta/llama-3.2-1b-instruct', task: 'chat', toolCalling: 'none' },
     ],
     freeKind: 'recurring',
     limits: { rpm: 20, reset: 'daily', note: '10,000 Neurons/day shared across models, reset 00:00 UTC, hard stop on Free (no surprise bill)' },
@@ -269,6 +283,8 @@ export const FREE_PROVIDERS: readonly FreeProvider[] = Object.freeze([
     auth: 'bearer',
     models: [
       { id: 'gpt-oss-120b', task: 'coding', toolCalling: 'native' },
+      { id: 'MiniMax-M3.1-Flash', task: 'coding', toolCalling: 'native' },
+      { id: 'GLM-5.3', task: 'coding', toolCalling: 'native' },
       { id: 'gemma-4-31B-it', task: 'cheap', toolCalling: 'native' },
     ],
     freeKind: 'recurring',
@@ -276,6 +292,9 @@ export const FREE_PROVIDERS: readonly FreeProvider[] = Object.freeze([
     terms: { serveVisitors: 'caution', note: 'All models Preview — evaluation/experimentation, not production; removable at short notice' },
     priority: 45,
     stripParams: ['reasoning_effort'],
+    discoverModels: true,
+    discoverTask: 'coding',
+    discoverFreeOnly: false,
     rpmLimit: 10,
   },
   {
@@ -329,6 +348,9 @@ export const FREE_PROVIDERS: readonly FreeProvider[] = Object.freeze([
     terms: { serveVisitors: 'allowed', note: 'No training by default, end-user use allowed; promo model can graduate to paid' },
     priority: 48,
     stripParams: ['reasoning_effort'],
+    discoverModels: true,
+    discoverTask: 'coding',
+    discoverFreeOnly: false,
     rpmLimit: 10,
   },
   {
@@ -500,7 +522,7 @@ export const FREE_PROVIDERS: readonly FreeProvider[] = Object.freeze([
     stripParams: ['reasoning_effort', 'stream_options'],
     discoverModels: true,
     discoverTask: 'chat',
-    discoverFreeOnly: true,
+    discoverFreeOnly: false,
     rpmLimit: 10,
   },
   {
@@ -511,7 +533,7 @@ export const FREE_PROVIDERS: readonly FreeProvider[] = Object.freeze([
     auth: 'bearer',
     // Hosted-API tool calling unverified — chat fenced.
     models: [
-      { id: 'aisingapore/Qwen-SEA-LION-v4.5-27B-IT', task: 'chat', toolCalling: 'none', contextTokens: 262_000 },
+      { id: 'aisingapore/Qwen-SEA-LION-v4.5-27B-IT', task: 'coding', toolCalling: 'native', contextTokens: 262_000 },
       { id: 'aisingapore/Llama-SEA-LION-v3.5-70B-R', task: 'chat', toolCalling: 'none', contextTokens: 131_000 },
     ],
     freeKind: 'recurring',
@@ -519,6 +541,9 @@ export const FREE_PROVIDERS: readonly FreeProvider[] = Object.freeze([
     terms: { serveVisitors: 'caution', note: 'Free API POC-only, not production workloads' },
     priority: 97,
     stripParams: ['reasoning_effort', 'stream_options'],
+    discoverModels: true,
+    discoverTask: 'chat',
+    discoverFreeOnly: false,
     rpmLimit: 10,
   },
   {
@@ -593,6 +618,9 @@ export const FREE_PROVIDERS: readonly FreeProvider[] = Object.freeze([
     terms: { serveVisitors: 'caution', note: 'Commercial terms not stated; tiny utility budget' },
     priority: 101,
     stripParams: ['reasoning_effort', 'stream_options'],
+    discoverModels: true,
+    discoverTask: 'chat',
+    discoverFreeOnly: false,
     rpmLimit: 5,
   },
   {
@@ -623,7 +651,7 @@ export const FREE_PROVIDER_IDS: readonly string[] = FREE_PROVIDERS.map((p) => p.
 export const FREE_FALLBACK_PROVIDER_IDS: ReadonlySet<string> = new Set([
   'uncloseai', 'pollinations', 'aihorde',
   // Tool calling unverified/mixed/specialist — chat fenced.
-  'nara', 'sealion', 'longcat', 'nscale', 'publicai', 'bytez', 'morph',
+  'nara', 'longcat', 'nscale', 'publicai', 'bytez', 'morph',
 ]);
 
 /** Redistribution/data-sharing caution lanes: labelled, lowest
@@ -1144,7 +1172,7 @@ const discoveryInFlight = new Map<string, Promise<FreeModel[]>>();
 const DISCOVERY_TTL_MS = 60 * 60_000;
 const DISCOVERY_FAILURE_TTL_MS = 5 * 60_000;
 const DISCOVERY_TIMEOUT_MS = 8_000;
-const DISCOVERY_MODEL_CAP = 4;
+const DISCOVERY_MODEL_CAP = 128; // all free models, not a sample
 
 type FetchFn = typeof fetch;
 
@@ -1168,10 +1196,17 @@ function priceValue(value: unknown): number | null {
   return null;
 }
 /** Prompt+completion per-token price, or null when unpriced/partial. */
+function nestedPrice(v: unknown): number | null {
+  if (isRecord(v)) { const pm = priceValue(v.price_per_million_t ?? v.per_million); if (pm !== null) return pm / 1_000_000; return priceValue(v.price); }
+  return priceValue(v);
+}
 function entryPrice(entry: Record<string, unknown>): number | null {
-  if (!isRecord(entry.pricing)) return null;
-  const a = priceValue(entry.pricing.prompt ?? entry.pricing.input);
-  const b = priceValue(entry.pricing.completion ?? entry.pricing.output);
+  if (!isRecord(entry.pricing)) {
+    const directA = priceValue(entry.input_price); const directB = priceValue(entry.output_price);
+    return directA !== null && directB !== null ? directA + directB : null;
+  }
+  const a = nestedPrice(entry.pricing.prompt ?? entry.pricing.input);
+  const b = nestedPrice(entry.pricing.completion ?? entry.pricing.output);
   if (a === null || b === null) return null;
   // C11-M4: declared per-1M pricing normalises to per-token.
   const unit = String(entry.pricing.unit ?? entry.pricing.units ?? '').toLowerCase();
@@ -1191,9 +1226,12 @@ export function isExpiredPromoModel(id: string, nowMs: number = Date.now()): boo
 }
 /** C03-M10: any single nonzero price component vetoes free-only. */
 function hasNonzeroPriceComponent(entry: Record<string, unknown>): boolean {
-  if (!isRecord(entry.pricing)) return false;
-  const a = priceValue(entry.pricing.prompt ?? entry.pricing.input);
-  const b = priceValue(entry.pricing.completion ?? entry.pricing.output);
+  if (!isRecord(entry.pricing)) {
+    const a = priceValue(entry.input_price); const b = priceValue(entry.output_price);
+    return (a !== null && a > 0) || (b !== null && b > 0);
+  }
+  const a = nestedPrice(entry.pricing.prompt ?? entry.pricing.input) ?? priceValue(entry.input_price);
+  const b = nestedPrice(entry.pricing.completion ?? entry.pricing.output) ?? priceValue(entry.output_price);
   return (a !== null && a > 0) || (b !== null && b > 0);
 }
 function truthyFlag(v: unknown): boolean {
@@ -1240,7 +1278,10 @@ export function parseDiscoveredModels(p: FreeProvider, payload: unknown, nowMs: 
     const supported = Array.isArray(entry.supported_parameters)
       ? entry.supported_parameters.filter((x): x is string => typeof x === 'string')
       : null;
-    const toolsSupported = supported?.includes('tools') === true;
+    const caps = isRecord(entry.capabilities) ? entry.capabilities : null;
+    const toolsSupported = supported?.includes('tools') === true
+      || truthyFlag(entry.supports_tool_calling) || truthyFlag(entry.supports_tools)
+      || truthyFlag(caps?.tools) || truthyFlag(caps?.function_call) || truthyFlag(caps?.tool_calling);
     if (isNonChatEntry(entry, id)) continue;
     if (isExpiredPromoModel(id, nowMs)) continue; // C11-M9
     if (pricingMalformed(entry)) continue; // C11-M8
@@ -1274,19 +1315,31 @@ export function parseDiscoveredModels(p: FreeProvider, payload: unknown, nowMs: 
       // and never called. Starter lanes spend their credit on
       // the catalog as listed, bounded by caps + the 402 breaker.
       const zeroPriced = price === 0;
-      const freeFlag = [entry.free, entry.is_free, entry.isFree, entry.free_tier].some(truthyFlag);
+      const freeFlag = [entry.free, entry.is_free, entry.isFree, entry.free_tier].some(truthyFlag) || entry.access_tier === 'free' || id.endsWith('-free');
       if (p.discoverFreeOnly) {
         if (nonzeroPriced) continue; // pricing vetoes :free/free-flag
         if (!id.endsWith(':free') && !zeroPriced && !freeFlag) continue;
-      } else {
+      } else if (p.freeKind === 'starter') {
         // Starter credit: require known pricing under the ceiling;
         // unpriced is treated as paid-and-refused (B11-H3).
         if (price === null || price > STARTER_PRICE_CEILING_PER_TOKEN) continue;
       }
+      // else: recurring free-tier lane whose whole catalog is
+      // free-quota covered (SambaNova/Nara/SEA-LION) — accept all,
+      // unless the catalog itself prices the model nonzero.
+      else if (nonzeroPriced) continue;
       if (trainFlagOf(entry) && !p.cautionLabel) continue;
       if (p.discoverTask === 'coding') {
-        // Unverified tool support never enters the coding loop.
-        if (!toolsSupported) continue;
+        // Unverified tool support never enters the coding loop —
+        // except bazaarlink, whose catalog omits the field entirely
+        // (gateway tool flow verified; a model that rejects tools
+        // fails over to the next model/lane).
+        if (!toolsSupported) {
+          // BazaarLink catalog omits tool fields: chat-only until
+          // a probe proves native tool_calls (never coding loop).
+          if (p.id === 'bazaarlink' && supported === null && !caps) out.push({ id, task: 'chat', toolCalling: 'none' });
+          continue;
+        }
         out.push({ id, task: 'coding', toolCalling: 'native' });
       } else {
         out.push({ id, task: 'chat', toolCalling: 'none' });
@@ -1485,7 +1538,7 @@ export function isFreeLaneModel(keyId: string | null | undefined, model: string,
   return false;
 }
 
-const CODING_ENTRY_CAP = 16; // M1 audit: 8 made last-resort lanes unreachable when many lanes configured
+const CODING_ENTRY_CAP = 64; // M1 audit: 8 made last-resort lanes unreachable when many lanes configured
 
 /** Synthetic entries for the coding tool loop: native-tool coding
  * models only, lanes in priority order, round-robin (first model
@@ -1623,7 +1676,7 @@ export async function freeProviderChatOnce(opts: {
   for (const p of chatLaneOrder(env, opts.nowMs ?? Date.now())) {
     const laneConcurrency = p.limits.concurrency ?? 2;
     if ((laneInFlight.get(p.id) ?? 0) >= laneConcurrency) continue;
-    if (Date.now() >= deadlineMs || attempts >= 24) break;
+    if (Date.now() >= deadlineMs || attempts >= 48) break;
     // Reserve synchronously before any await (B03-M11/B11-M9).
     laneInFlight.set(p.id, (laneInFlight.get(p.id) ?? 0) + 1);
     try {
@@ -1633,9 +1686,9 @@ export async function freeProviderChatOnce(opts: {
         const rank = (m: FreeModel): number => (m.task === 'cheap' ? 0 : m.task === 'chat' ? 1 : 2);
         return rank(a) - rank(b);
       })
-      .slice(0, 3);
+      .slice(0, 8);
     for (const model of models) {
-      if (Date.now() >= deadlineMs || attempts >= 24 || opts.signal?.aborted) break;
+      if (Date.now() >= deadlineMs || attempts >= 48 || opts.signal?.aborted) break;
       if (isFreeProviderCircuitOpen(p, env)) break;
       const floor = model.maxTokensFloor ?? 0;
       const cap = model.maxTokensCap ?? Number.MAX_SAFE_INTEGER;
@@ -1816,8 +1869,8 @@ export function freeChatCompletionLaneOrder(
   return [...head, ...lanes.filter((p) => p.id !== preferred)];
 }
 
-const FREE_CHAT_MAX_ATTEMPTS = 32;
-const FREE_CHAT_MODELS_PER_LANE = 3;
+const FREE_CHAT_MAX_ATTEMPTS = 64;
+const FREE_CHAT_MODELS_PER_LANE = 8;
 const FREE_CHAT_ATTEMPT_TIMEOUT_MS = 90_000;
 const FREE_CHAT_RESPONSE_CAP_BYTES = 4 * 1024 * 1024;
 

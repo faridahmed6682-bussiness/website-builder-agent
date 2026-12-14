@@ -13673,7 +13673,7 @@ When modifying or adding features to the current session app, FIRST inspect the 
   } catch { /* no preview yet — any file afterwards is this turn's work */ }
   let lastUsedModel: string | null = null;
 
-  const maxAttempts = activePool.length * 2;
+  const maxAttempts = Math.min(activePool.length * 2, 48); // bounded failover even with all free models in pool
   let attempts = 0;
   // STEP 15 (a): one checkpoint for the whole turn — every key attempt
   // resumes from it, and reload/restart/exhaustion persist & resume from it.

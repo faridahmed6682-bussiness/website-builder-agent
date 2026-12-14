@@ -107,7 +107,7 @@ await check('registry valid: 24 lanes, spec fields, env names exact', () => {
   }
   assert.equal(fp.freeProviderById('tokenharbor')?.terms.trainOnPrompts, true);
   // Chat-fenced lanes carry no native coding model.
-  for (const id of ['nara', 'sealion', 'longcat', 'nscale', 'publicai', 'bytez', 'morph']) {
+  for (const id of ['nara', 'longcat', 'nscale', 'publicai', 'bytez', 'morph']) {
     assert.ok(fp.FREE_FALLBACK_PROVIDER_IDS.has(id), id);
     assert.ok(!(fp.freeProviderById(id)?.models ?? [])
       .some((m) => m.task === 'coding' && m.toolCalling === 'native'), id);
@@ -212,7 +212,7 @@ await check('coding entries: native only, lane priority, Kilo last+labelled, fal
   fp.resetFreeProvidersForTests();
   const calls: string[] = [];
   const keys = await fp.buildFreeProviderKeyConfigs({ env: ALL_ENV, fetchFn: discoveryFetch(calls) });
-  assert.ok(keys.length > 0 && keys.length <= 16, `cap: ${String(keys.length)}`);
+  assert.ok(keys.length > 0 && keys.length <= 64, `cap: ${String(keys.length)}`);
   const laneOf = (id: string) => fp.freeProviderIdForKeyId(id);
   // Round-robin by lane priority: first entries are each lane's head.
   assert.deepEqual(keys.slice(0, 6).map((k) => laneOf(k.id)),
@@ -638,6 +638,27 @@ await check('F2/F4: deferred admission hydrates first; status checks enabled + t
   const identityAt = handler.indexOf('verifyFirebaseIdToken');
   assert.ok(enabledAt > 0 && throttleAt > enabledAt && identityAt > throttleAt,
     'status: enabled check + throttle before identity work');
+});
+
+await check('all-models discovery: access_tier/-free/direct+nested pricing, paid veto all shapes', () => {
+  const xkiro = fp.freeProviderById('xkiro')!;
+  const models = fp.parseDiscoveredModels(xkiro, { data: [
+    { id: 'cohere/command-a', access_tier: 'free', capabilities: { tools: true } },
+    { id: 'z-ai/glm-flash-free', pricing: { prompt: '0', completion: '0' }, supported_parameters: ['tools'] },
+    { id: 'paid/model', access_tier: 'paid', pricing: { prompt: '0.001', completion: '0.002' }, supported_parameters: ['tools'] },
+    { id: 'sneaky-free', input_price: 0.001, output_price: 0.002, supported_parameters: ['tools'] },
+  ] });
+  assert.deepEqual(models.map((m) => m.id), ['cohere/command-a', 'z-ai/glm-flash-free']);
+  const routeway = fp.freeProviderById('routeway')!;
+  assert.deepEqual(fp.parseDiscoveredModels(routeway, { data: [
+    { id: 'a:free', pricing: { input: { price_per_million_t: 0 }, output: { price_per_million_t: 0 } }, capabilities: { function_call: true } },
+    { id: 'b:free', pricing: { prompt: { amount: 5 }, completion: { amount: 5 } }, input_price: 0, output_price: 0, supported_parameters: ['tools'] },
+  ] }).map((m) => m.id), ['a:free']);
+  const bazaar = fp.freeProviderById('bazaarlink')!;
+  const bz = fp.parseDiscoveredModels(bazaar, { data: [
+    { id: 'x/y:free', pricing: { prompt: '0', completion: '0' } },
+  ] });
+  assert.equal(bz[0]?.task, 'chat'); // no tool field => never coding loop
 });
 
 console.log(`\nfree-providers: ${String(passed)} checks passed`);
